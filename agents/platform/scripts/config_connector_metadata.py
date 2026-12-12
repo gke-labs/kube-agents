@@ -1,27 +1,35 @@
-"""Config Connector node metadata in the gke MCP server's Kubernetes reads.
+"""Config Connector VM metadata in the broker's Kubernetes reads.
 
 The rule is written once, in docs/designs/config-connector-node-metadata.md:
-a read of a Config Connector ``ContainerCluster`` or ``ContainerNodePool``
-returns each ``spec.nodeConfig.metadata`` value as ``[REDACTED]`` with its key
-kept, and every annotation value replaced, keys kept, except Config
+a read of a Config Connector kind that carries VM instance metadata
+(`METADATA_KINDS`, ``ContainerCluster`` and ``ComputeInstance`` among them)
+returns each metadata value at that kind's paths as ``[REDACTED]`` with its
+key kept, and every annotation value replaced, keys kept, except Config
 Connector's settings and the watch-list bookmark marker. kube-proxy applies it
 to ``kubectl``; this module applies it to the broker's MCP relay, for the gke
 server's ``get_k8s_resource`` and ``describe_k8s_resource``, and to the
 ``kubectl`` the broker runs (`kubectl_refusal`, `kubectl_argv`,
-`kubectl_redact_output`, at the end of this file), for every caller.
+`kubectl_redact_output`, at the end of this file), for every caller. The
+table comes from a sweep of Config Connector's CRDs
+(hack/kcc-instance-metadata-sweep.py), and so does the list of the other
+kinds in the same API groups (`UNCOVERED_KINDS`).
 
-A call reaches the two kinds when its ``resourceType`` is any spelling the
-server could resolve to them (`reaches_by_arguments`). For such a call:
+A call reaches the kinds when its ``resourceType`` is any spelling the server
+could resolve to them (`reaches_by_arguments`). A spelling in one of their API
+groups reaches unless it names one of that group's other kinds, so a kind a
+later Config Connector release adds to such a group is treated as one of the
+kinds until the sweep is run again. For a call that reaches the kinds:
 
 - ``describe_k8s_resource`` is refused: its answer is free text.
 - ``get_k8s_resource`` with ``customColumns`` is refused: a column can name a
   spec field.
-- a YAML or JSON ``output`` is parsed, and each object of the two kinds is
-  redacted. Output that can't be parsed is refused.
-- a table ``output`` passes when each section that may list the two kinds has
-  only the Namespace and Name columns and the CRDs' printer columns, and each
-  row's cells sit under them. A section whose rows name another kind passes as
-  it came.
+- a YAML or JSON ``output`` is parsed, and each object of the kinds is
+  redacted. Output that can't be parsed is refused, and so is an object of an
+  unknown kind in one of their groups.
+- a table ``output`` passes when each section that may list the kinds has
+  only the Namespace and Name columns and the CRDs' printer columns, in that
+  order, and each row's cells sit under them. A section whose rows name
+  another kind passes as it came.
 - an error's message is withheld. A JSON-RPC error and a response's
   ``errors`` keep their codes; an error result's text is withheld whole.
 
@@ -29,38 +37,42 @@ Argument names are read as the server may read them, in any letter case and
 with or without underscores (``resourceType``, ``ResourceType``,
 ``resource_type``); a call that names one argument twice that way, or names
 one with a character outside ASCII, is refused. A ``resourceType`` with a
-character outside ASCII reaches the two kinds, since Go folds some of those
+character outside ASCII reaches the kinds, since Go folds some of those
 characters onto ASCII letters,
 and so is a ``get_k8s_resource`` call with an ``outputFormat`` outside table,
 wide, yaml and json, whatever its kind.
 
-A reply that names the two kinds' API group (`names_the_group`) is read too,
-for a spelling the first test misses. Such a reply may as well be about
+A reply that names one of the kinds' API groups (`names_the_group`) is read
+too, for a spelling the first test misses. Such a reply may as well be about
 something else that names the group (the CRDs themselves, a role's rules), so
-only what can be about the two kinds is judged: a YAML or JSON object of the
-two kinds is redacted, a describe whose object is one of them is refused, and
-so is a table read with ``customColumns``.
+only what can be about the kinds is judged: a YAML or JSON object of the kinds
+is redacted, a describe whose object is one of them is refused, and so is a
+table read with ``customColumns``.
 
-Output with no object of the two kinds passes as it came. In a reply that
-reaches the two kinds, keys this module doesn't know are dropped, a JSON-RPC
-error keeps only its code, and any shape it can't read is refused.
+Output with no object of the kinds passes as it came. In a reply that reaches
+the kinds, keys this module doesn't know are dropped, a JSON-RPC error keeps
+only its code, and any shape it can't read is refused.
 
 Every check returns None, or a refusal the relay answers with.
 
 The broker's ``kubectl`` is read the same way. A ``get``, ``describe`` or
-``wait`` reaches the two kinds when a word that isn't a flag is one of their
-spellings, or a token names their group (a ``--raw`` path). For such a read,
-``describe``, a format other than a table, ``wide``, ``name``, ``yaml`` or
-``json``, ``--template``, a watch, a sort on another field than name,
-namespace or creation time, and ``wait --for=jsonpath`` are refused. A table
-runs with ``--show-kind`` and its header, so its sections are judged as the
-MCP tables are, with the label columns kubectl adds allowed too. YAML, JSON
-and raw output is parsed and redacted. Output cut short, or that can't be
-read, is withheld.
+``wait`` reaches the kinds when a word the flag walk leaves (not a flag or a
+flag's value) is one of their spellings, by the same group test, when a
+``--raw`` path names one of them or a resource it can't tell, or when ``-f``
+or ``-k`` names the objects. For such a read, ``describe``, a format other
+than a table, ``wide``, ``name``, ``yaml`` or ``json``, ``--template``, a
+watch, a sort on another field than name, namespace or creation time, and
+``wait --for=jsonpath`` are refused. A table runs with ``--show-kind`` and its
+header, so its sections are judged as the MCP tables are, with the label
+columns kubectl adds after the printer columns allowed too. YAML, JSON and raw
+output is parsed and redacted, and so is the YAML or JSON output of any other
+``get`` or ``wait`` that names one of the groups. Output cut short, or that
+can't be read, is withheld.
 """
 
 from __future__ import annotations
 
+import functools
 import json
 import re
 from typing import Any
@@ -312,14 +324,20 @@ RESOURCE_TYPES = frozenset(
 # The words a table row of the kinds starts with (`computeinstance.<group>/name`,
 # with or without a version).
 ROW_WORDS = frozenset(kind.casefold() for kind in KINDS)
-# The keys a reply may carry; others are dropped from a reply that reaches the two kinds.
+# The keys a reply may carry; others are dropped from a reply that reaches the kinds.
 REPLY_KEYS = frozenset({"jsonrpc", "id", "result", "error"})
 RESULT_KEYS = frozenset({"content", "structuredContent", "isError"})
 RESPONSE_KEYS = {GET_TOOL: frozenset({"output", "errors"}), DESCRIBE_TOOL: frozenset({"description", "errors"})}
 
-# A table section of the two kinds may carry only these columns: the API
+# A table section of the kinds may carry only these columns: the API
 # server's Name and the CRDs' printer columns, none of which reads spec.
 TABLE_COLUMNS = frozenset({"NAMESPACE", "NAME", "AGE", "READY", "STATUS", "STATUS AGE"})
+# The columns kubectl prints, in order: the namespace under all namespaces,
+# the name, the CRD's printer columns, then each -L column in the caller's
+# order, then LABELS for --show-labels.
+NAMESPACE_COLUMN = "NAMESPACE"
+NAME_COLUMN = "NAME"
+PRINTER_COLUMNS = TABLE_COLUMNS - {NAMESPACE_COLUMN, NAME_COLUMN}
 TABLE_FORMATS = frozenset({"", "table", "wide"})
 PARSED_FORMATS = frozenset({"json", "yaml"})
 NO_RESOURCES = re.compile(r"^No resources found( in \S+ namespace)?\.?$")
@@ -345,18 +363,18 @@ INITIAL_EVENTS_END = "k8s.io/initial-events-end"
 # (a CRD's `Names:` block) is indented.
 DESCRIBED_KIND = re.compile(r"^Kind:\s+(?:" + "|".join(sorted(KINDS)) + r")\s*$", re.MULTILINE)
 
-WITHHELD_ERROR = "The error's message is withheld: the call reads Config Connector clusters or node pools."
+WITHHELD_ERROR = "The error's message is withheld: the call reads the Config Connector kinds that carry VM metadata."
 
 REFUSED_DESCRIBE = (
     RULE,
-    "describe_k8s_resource is refused for Config Connector clusters and node pools, since its "
-    "free text can carry node metadata values. Use get_k8s_resource with outputFormat json or "
+    "describe_k8s_resource is refused for the Config Connector kinds that carry VM metadata, since its "
+    "free text can carry VM metadata values. Use get_k8s_resource with outputFormat json or "
     "yaml, which returns them with those values redacted.",
 )
 REFUSED_COLUMNS = (
     RULE,
-    "get_k8s_resource with customColumns is refused for Config Connector clusters and node pools, "
-    "since a column can name a node metadata value. Leave customColumns out, or use outputFormat "
+    "get_k8s_resource with customColumns is refused for the Config Connector kinds that carry VM metadata, "
+    "since a column can name a VM metadata value. Leave customColumns out, or use outputFormat "
     "json or yaml.",
 )
 REFUSED_ARGUMENTS = (
@@ -370,7 +388,7 @@ REFUSED_FORMAT = (
 )
 REFUSED_REPLY = (
     "UPSTREAM_UNREADABLE",
-    "the upstream reply for Config Connector clusters or node pools could not be read",
+    "the upstream reply for the Config Connector kinds that carry VM metadata could not be read",
 )
 
 
@@ -380,14 +398,14 @@ KUBECTL_GET = "get"
 KUBECTL_DESCRIBE = "describe"
 KUBECTL_WAIT = "wait"
 KUBECTL_OBJECT_VERBS = frozenset({KUBECTL_GET, KUBECTL_DESCRIBE, KUBECTL_WAIT})
-# The output formats each verb may print the two kinds in: a table (""/wide),
+# The output formats each verb may print the kinds in: a table (""/wide),
 # names, or YAML or JSON that the broker parses. wait prints no table.
 KUBECTL_FORMATS = {
     KUBECTL_GET: frozenset({"", "wide", "name", "yaml", "json"}),
     KUBECTL_WAIT: frozenset({"", "name", "yaml", "json"}),
 }
 KUBECTL_TABLE_FORMATS = frozenset({"", "wide"})
-# The sort keys a read of the two kinds may take: a sort on another field
+# The sort keys a read of the kinds may take: a sort on another field
 # orders the rows by its value. kubectl takes both spellings.
 KUBECTL_SORT_KEYS = frozenset(
     spelling
@@ -460,44 +478,44 @@ TRUE_WORDS = frozenset({"1", "t", "T", "TRUE", "true", "True"})
 FALSE_WORDS = frozenset({"0", "f", "F", "FALSE", "false", "False"})
 
 WITHHELD_KUBECTL_OUTPUT = (
-    "The output is withheld: it reads Config Connector clusters or node pools, and the broker "
-    "could not take their node metadata values out of it.\n"
+    "The output is withheld: it reads the Config Connector kinds that carry VM metadata, and the broker "
+    "could not take their VM metadata values out of it.\n"
 )
 REFUSED_KUBECTL_DESCRIBE = (
     RULE,
-    "kubectl describe is refused for Config Connector clusters and node pools, since its free "
-    "text can carry node metadata values. Use kubectl get with -o yaml or -o json, which returns "
+    "kubectl describe is refused for the Config Connector kinds that carry VM metadata, since its free "
+    "text can carry VM metadata values. Use kubectl get with -o yaml or -o json, which returns "
     "them with those values redacted.",
 )
 REFUSED_KUBECTL_FORMAT = (
     RULE,
-    "kubectl reads of Config Connector clusters and node pools take only a table, -o wide, "
+    "kubectl reads of the Config Connector kinds that carry VM metadata take only a table, -o wide, "
     "-o name, -o yaml or -o json, with no --template, since another format can print a node "
     "metadata value.",
 )
 REFUSED_KUBECTL_WATCH = (
     RULE,
-    "kubectl --watch is refused for Config Connector clusters and node pools. Read them once.",
+    "kubectl --watch is refused for the Config Connector kinds that carry VM metadata. Read them once.",
 )
 REFUSED_KUBECTL_SORT = (
     RULE,
-    "kubectl --sort-by is refused for Config Connector clusters and node pools on a field other "
+    "kubectl --sort-by is refused for the Config Connector kinds that carry VM metadata on a field other "
     "than .metadata.name, .metadata.namespace or .metadata.creationTimestamp, since the order "
-    "can tell a node metadata value.",
+    "can tell a VM metadata value.",
 )
 REFUSED_KUBECTL_WAIT = (
     RULE,
-    "kubectl wait --for=jsonpath is refused for Config Connector clusters and node pools, since "
-    "its answer can tell a node metadata value. Wait for a condition instead.",
+    "kubectl wait --for=jsonpath is refused for the Config Connector kinds that carry VM metadata, since "
+    "its answer can tell a VM metadata value. Wait for a condition instead.",
 )
 REFUSED_KUBECTL_VERBOSITY = (
     RULE,
-    "kubectl -v, --v and --vmodule are refused for Config Connector clusters and node pools, since "
+    "kubectl -v, --v and --vmodule are refused for the Config Connector kinds that carry VM metadata, since "
     "a verbose log prints each response whole.",
 )
 REFUSED_KUBECTL_ARGUMENTS = (
     RULE,
-    "kubectl reads of Config Connector clusters and node pools are refused when the broker can't "
+    "kubectl reads of the Config Connector kinds that carry VM metadata are refused when the broker can't "
     "read every flag. Spell each flag out.",
 )
 
@@ -575,7 +593,7 @@ def names_the_group(body: bytes) -> bool:
 
 
 def check_call(server_name: str, message: Any) -> tuple[str, str] | None:
-    """The refusal for a call that reaches the two kinds in a form that can't be redacted."""
+    """The refusal for a call that reaches the kinds in a form that can't be redacted."""
     try:
         call = _call(server_name, message)
     except Ambiguous:
@@ -748,10 +766,16 @@ def _no_duplicates(pairs: list[tuple[Any, Any]]) -> dict[Any, Any]:
     return obj
 
 
+@functools.cache
 def _yaml_loader() -> Any:
     import yaml  # lazy: keeps the module importable without pyyaml, as elsewhere in this directory
 
-    class Loader(yaml.SafeLoader):
+    # libyaml's parser where pyyaml was built with it: the pure Python one
+    # takes seconds on output near the broker's cap. The constructors are the
+    # same Python ones either way.
+    base = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+    class Loader(base):  # type: ignore[misc,valid-type]
         """SafeLoader that refuses a repeated mapping key, which it would otherwise read last-wins."""
 
     def mapping(loader: Any, node: Any, deep: bool = False) -> Any:
@@ -764,29 +788,48 @@ def _yaml_loader() -> Any:
     # A bare `=` resolves to YAML 1.1's value tag, which SafeLoader can't
     # construct; it is the string kubectl printed.
     Loader.add_constructor("tag:yaml.org,2002:value", yaml.SafeLoader.construct_yaml_str)
+    # So does a bare `<<` as a value (the merge tag); as a key, flatten_mapping
+    # reads it before any constructor runs.
+    Loader.add_constructor("tag:yaml.org,2002:merge", yaml.SafeLoader.construct_yaml_str)
     return Loader
 
 
-def _redact_parsed(output: str, output_format: str) -> str:
-    if NO_RESOURCES.match(output.strip()):
-        return output
+def _parsed_documents(output: str, output_format: str) -> list[Any]:
+    """The documents of a JSON or YAML output, parsed once; a repeated key is Unreadable."""
     if output_format == "json":
         try:
-            doc = json.loads(output, object_pairs_hook=_no_duplicates)
+            return [json.loads(output, object_pairs_hook=_no_duplicates)]
         except ValueError as exc:
             raise Unreadable("the output is not JSON") from exc
-        if not redact_document(doc):
-            return output
-        return json.dumps(doc, indent=4)
     import yaml  # lazy: keeps the module importable without pyyaml, as elsewhere in this directory
 
     try:
-        docs = [doc for doc in yaml.load_all(output, Loader=_yaml_loader()) if doc is not None]  # noqa: S506 - a SafeLoader subclass
+        return [doc for doc in yaml.load_all(output, Loader=_yaml_loader()) if doc is not None]  # noqa: S506 - a SafeLoader subclass
     except yaml.YAMLError as exc:
         raise Unreadable("the output is not YAML") from exc
+
+
+def _redact_parsed(output: str, output_format: str, named: bool = False) -> str:
+    """`output` with each document's values redacted, or `output` itself when
+    none needed it. With `named`, a document that names no kind and
+    apiVersion is Unreadable: kubectl names both on every document it prints,
+    and one that names neither (YAML cut inside a list's items, which sort
+    before its kind) can't be judged.
+    """
+    if NO_RESOURCES.match(output.strip()):
+        return output
+    docs = _parsed_documents(output, output_format)
+    if named:
+        for doc in docs:
+            if not (isinstance(doc, dict) and isinstance(doc.get("kind"), str) and isinstance(doc.get("apiVersion"), str)):
+                raise Unreadable("a document that names no kind")
     if not sum(redact_document(doc) for doc in docs):
         return output
-    return yaml.safe_dump_all(docs, sort_keys=False)
+    if output_format == "json":
+        return json.dumps(docs[0], indent=4)
+    import yaml  # lazy: keeps the module importable without pyyaml, as elsewhere in this directory
+
+    return yaml.dump_all(docs, Dumper=getattr(yaml, "CSafeDumper", yaml.SafeDumper), sort_keys=False)
 
 
 def _cells_under(row: str, header: str) -> bool:
@@ -805,9 +848,28 @@ def _cells_under(row: str, header: str) -> bool:
     return True
 
 
-def check_table(output: str, label_columns: frozenset[str] = frozenset()) -> None:
-    """Refuse a table with a section of the two kinds whose columns aren't all
-    TABLE_COLUMNS, or label columns kubectl added (`label_columns`).
+def _columns_in_place(columns: list[str], label_columns: tuple[frozenset[str], ...]) -> bool:
+    """Whether a header is the namespace (optional) and name, then printer
+    columns, each at most once, then exactly one column per `label_columns`
+    entry in that order, each one of the headers its entry allows."""
+    index = 1 if columns[:1] == [NAMESPACE_COLUMN] else 0
+    if columns[index:index + 1] != [NAME_COLUMN]:
+        return False
+    index += 1
+    seen: set[str] = set()
+    while index < len(columns) and columns[index] in PRINTER_COLUMNS - seen:
+        seen.add(columns[index])
+        index += 1
+    rest = columns[index:]
+    return len(rest) == len(label_columns) and all(column in allowed for column, allowed in zip(rest, label_columns))
+
+
+def check_table(output: str, label_columns: tuple[frozenset[str], ...] = ()) -> None:
+    """Refuse a table with a section of the kinds whose columns aren't in
+    place (`_columns_in_place`): TABLE_COLUMNS, then the label columns kubectl
+    added (`label_columns`, one entry per column, in order). A header is
+    judged by position, so a label column can't stand in for a printer
+    column the CRD adds later.
 
     Sections are separated by blank lines. A section passes as it came only
     when every row names another kind (`kind/name`, as the server writes rows
@@ -820,14 +882,13 @@ def check_table(output: str, label_columns: frozenset[str] = frozenset()) -> Non
             continue
         # Under all namespaces the first column is the namespace, and the
         # kind/name word is the second.
-        word = 1 if COLUMN_GAP.split(lines[0].strip())[0].strip() == "NAMESPACE" else 0
+        word = 1 if COLUMN_GAP.split(lines[0].strip())[0].strip() == NAMESPACE_COLUMN else 0
         rows = [(line.split() + ["", ""])[word] for line in lines[1:]]
         if rows and all("/" in row and row.casefold().split(".", 1)[0].split("/", 1)[0] not in ROW_WORDS for row in rows):
             continue
         columns = [column.strip() for column in COLUMN_GAP.split(lines[0].strip())]
-        unexpected = [column for column in columns if column not in TABLE_COLUMNS | label_columns]
-        if unexpected:
-            raise Unreadable(f"unexpected table columns {unexpected!r}")
+        if not _columns_in_place(columns, label_columns):
+            raise Unreadable(f"unexpected table columns {columns!r}")
         # The printer starts each cell where its column's header starts and
         # pads every column but the last to its widest cell, so a cell that
         # starts anywhere else, runs up to the next column, or holds more than
@@ -840,7 +901,7 @@ def check_table(output: str, label_columns: frozenset[str] = frozenset()) -> Non
 def _redact_response(tool: str, response: Any, output_format: str, by_arguments: bool, custom_columns: bool) -> Any:
     """One carrier's response document, redacted.
 
-    `by_arguments` is whether the call's resourceType reaches the two kinds;
+    `by_arguments` is whether the call's resourceType reaches the kinds;
     when it doesn't, the reply only names their group, and a describe or a
     table is judged by the narrower test the module docstring gives.
     """
@@ -884,10 +945,10 @@ def _redact_response(tool: str, response: Any, output_format: str, by_arguments:
 
 
 def redact_reply(server_name: str, message: Any, body: bytes) -> tuple[bytes, bool] | None:
-    """A gke k8s-resource reply with the rule applied, and whether the call reached the two kinds.
+    """A gke k8s-resource reply with the rule applied, and whether the call reached the kinds.
 
     Returns the body unchanged for a call this module doesn't read or that
-    doesn't reach the two kinds. None means the reply can't be redacted and
+    doesn't reach the kinds. None means the reply can't be redacted and
     the relay refuses it. Both carriers are redacted and written back in the
     form they came in: ``content[].text`` holding the response as a JSON
     document, and ``structuredContent``. An error result (``isError``) has its
@@ -1039,7 +1100,7 @@ class KubectlFlags:
             raise Unreadable(f"unknown flag {name}")
         on = self._boolean(name, separator, value)
         if name in KUBECTL_WATCH_FLAGS:
-            # Any spelling, even `=false`: no read of the two kinds needs one.
+            # Any spelling, even `=false`: no read of the kinds needs one.
             self.watch = True
         elif name == KUBECTL_NO_HEADERS_FLAG:
             self.no_headers = on
@@ -1113,13 +1174,16 @@ class KubectlFlags:
     def output_format(self) -> str:
         return self.output.strip().casefold()
 
-    def label_headers(self) -> frozenset[str]:
-        """The headers kubectl may print for --show-labels and -L columns (the key, or its last segment, upper case)."""
-        headers = {column.rsplit("/", 1)[-1].upper() for column in self.label_columns if column}
-        headers |= {column.upper() for column in self.label_columns if column}
+    def label_headers(self) -> tuple[frozenset[str], ...]:
+        """The headers kubectl may print for each -L column, in order (the key,
+        or its last segment, upper case), then LABELS for --show-labels."""
+        headers = [
+            frozenset({column.rsplit("/", 1)[-1].upper(), column.upper()})
+            for column in self.label_columns if column
+        ]
         if self.show_labels:
-            headers.add(KUBECTL_LABELS_COLUMN)
-        return frozenset(headers)
+            headers.append(frozenset({KUBECTL_LABELS_COLUMN}))
+        return tuple(headers)
 
 
 def _kubectl_verb(argv: list[str]) -> str | None:
@@ -1238,7 +1302,7 @@ def kubectl_reaches(argv: list[str]) -> bool:
 
 
 def kubectl_refusal(argv: list[str]) -> tuple[str, str] | None:
-    """The refusal for a kubectl read of the two kinds in a form that can't be redacted, or None."""
+    """The refusal for a kubectl read of the kinds in a form that can't be redacted, or None."""
     verb = _kubectl_verb(argv)
     if verb is None or not kubectl_reaches(argv):
         return None
@@ -1278,7 +1342,7 @@ def _kubectl_table(argv: list[str]) -> KubectlFlags | None:
 
 
 def kubectl_argv(argv: list[str]) -> tuple[list[str], bool]:
-    """The argv the broker runs for a table read of the two kinds, and
+    """The argv the broker runs for a table read of the kinds, and
     whether the caller asked for no header.
 
     The read runs with each row's kind (``--show-kind``) and its header (no
@@ -1294,20 +1358,6 @@ def kubectl_argv(argv: list[str]) -> tuple[list[str], bool]:
     kept = [token for index, token in enumerate(argv) if index not in dropped]
     end = kept.index("--") if "--" in kept else len(kept)
     return kept[:end] + [KUBECTL_SHOW_KIND_FLAG] + kept[end:], flags.no_headers
-
-
-def _check_named(output: str, output_format: str) -> None:
-    if NO_RESOURCES.match(output.strip()):
-        return
-    if output_format == "json":
-        docs = [json.loads(output, object_pairs_hook=_no_duplicates)]
-    else:
-        import yaml  # lazy: keeps the module importable without pyyaml, as elsewhere in this directory
-
-        docs = [doc for doc in yaml.load_all(output, Loader=_yaml_loader()) if doc is not None]  # noqa: S506 - a SafeLoader subclass
-    for doc in docs:
-        if not (isinstance(doc, dict) and isinstance(doc.get("kind"), str) and isinstance(doc.get("apiVersion"), str)):
-            raise Unreadable("a document that names no kind")
 
 
 def _json_documents(output: str) -> list[str]:
@@ -1340,6 +1390,22 @@ def _without_headers(output: str) -> str:
     )
 
 
+def _parsed_output_names_the_group(argv: list[str], verb: str, stdout: str) -> bool:
+    """Whether a get or wait the argv doesn't show to reach the kinds printed
+    JSON or YAML that names one of their groups. Such output is redacted as a
+    reaching read's is: the word lists are one Config Connector release's, and
+    a name they don't know (a short name a later release adds) still prints
+    each object's apiVersion. An argv whose flags can't be read counts when
+    the output names a group."""
+    if verb not in (KUBECTL_GET, KUBECTL_WAIT) or GROUP_WORD.search(stdout) is None:
+        return False
+    try:
+        flags = KubectlFlags(argv)
+    except Unreadable:
+        return True
+    return ("json" if flags.raw else flags.output_format) in PARSED_FORMATS
+
+
 def kubectl_redact_output(
     argv: list[str], stdout: str, cut: bool, drop_headers: bool = False,
 ) -> tuple[str, str | None]:
@@ -1347,13 +1413,16 @@ def kubectl_redact_output(
 
     `argv` is the argv that ran, after `kubectl_argv`; `drop_headers` is the
     second value `kubectl_argv` returned. The second value is
-    None for a read that doesn't reach the two kinds (stdout as it came),
+    None for a read that doesn't reach the kinds and printed no JSON or YAML
+    that names their groups (`_parsed_output_names_the_group`; stdout as it came),
     "kept" when nothing needed redacting, "redacted", or "withheld" when the
     output can't be read (cut short, unparseable, or a table section of the
-    two kinds with a column this doesn't know).
+    kinds with a column this doesn't know).
     """
     verb = _kubectl_verb(argv)
-    if verb in (None, KUBECTL_DESCRIBE) or not kubectl_reaches(argv) or not stdout:
+    if verb in (None, KUBECTL_DESCRIBE) or not stdout:
+        return stdout, None
+    if not kubectl_reaches(argv) and not _parsed_output_names_the_group(argv, verb, stdout):
         return stdout, None
     try:
         if cut:
@@ -1366,18 +1435,12 @@ def kubectl_redact_output(
         output_format = "json" if flags.raw else flags.output_format
         if verb == KUBECTL_WAIT and output_format == "json":
             documents = _json_documents(stdout)
-            for document in documents:
-                _check_named(document, output_format)
-            redacted_documents = [_redact_parsed(document, output_format) for document in documents]
+            redacted_documents = [_redact_parsed(document, output_format, named=True) for document in documents]
             if all(after is before for after, before in zip(redacted_documents, documents)):
                 return stdout, "kept"
             return "\n".join(redacted_documents) + "\n", "redacted"
         if output_format in PARSED_FORMATS:
-            # kubectl and the API name the kind and apiVersion of every
-            # document they print; one that names neither (YAML cut inside a
-            # list's items, which sort before its kind) can't be judged.
-            _check_named(stdout, output_format)
-            redacted = _redact_parsed(stdout, output_format)
+            redacted = _redact_parsed(stdout, output_format, named=True)
             return redacted, "kept" if redacted is stdout else "redacted"
         if verb == KUBECTL_GET and output_format in KUBECTL_TABLE_FORMATS:
             check_table(stdout, flags.label_headers())
