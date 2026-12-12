@@ -368,8 +368,10 @@ class FindingIdMatch(BaseModel):
     @field_validator("id_contains")
     @classmethod
     def _fragments_say_something(cls, value: list[str]) -> list[str]:
-        if any(not fragment for fragment in value):
+        if any(not fragment.strip() for fragment in value):
             raise ValueError("an empty id_contains fragment matches every finding")
+        if any(fragment != fragment.strip() for fragment in value):
+            raise ValueError("an id_contains fragment with spaces around it matches no finding id")
         return value
 
     def matches(self, finding_id: str) -> bool:

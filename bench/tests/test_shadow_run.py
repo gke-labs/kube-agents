@@ -369,7 +369,13 @@ def test_every_required_and_forbidden_entry_is_held_at_once(root):
 
 @pytest.mark.parametrize(
     "entry",
-    [{"id_contains": []}, {"id_contains": ["no-pdb.", ""]}, {"id_contains": ["no-pdb."], "severity": "high"}],
+    [
+        {"id_contains": []},
+        {"id_contains": ["no-pdb.", ""]},
+        {"id_contains": ["no-pdb.", "  "]},
+        {"id_contains": ["no-pdb. "]},
+        {"id_contains": ["no-pdb."], "severity": "high"},
+    ],
 )
 @pytest.mark.parametrize("field", ["required_findings", "forbidden_findings"])
 def test_a_finding_entry_that_names_nothing_or_more_than_ids_is_refused(field, entry):
