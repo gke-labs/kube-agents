@@ -1,18 +1,22 @@
 ---
 title: kube-agents
-description: An autonomous agentic harness for Kubernetes. Proactive fleet audits, declarative GitOps remediation, and ChatOps in one place.
-template: doc
+description: An open-source GKE operations teammate in the gke-labs organization. Read-only fleet audits, upgrade readiness, and reviewed GitOps pull requests.
+template: splash
 tableOfContents: false
 hero:
   title: kube-agents
-  tagline: An autonomous agentic harness for Kubernetes. Watchdogs run in the background, remediation lands as pull requests, and Chat notifies you when it does.
+  tagline: An always-on GKE operations teammate. Read-only in your clusters, every fix a reviewed pull request, and your choice of model tokens.
   actions:
     - text: Quick start
       link: /kube-agents/install/quickstart-gke/
       icon: right-arrow
       variant: primary
-    - text: Concepts
-      link: /kube-agents/concepts/platform-agent/
+    - text: Explore docs
+      link: /kube-agents/overview/what-is-kube-agents/
+      icon: right-arrow
+      variant: secondary
+    - text: Watch demos
+      link: "#see-it-in-action"
       icon: right-arrow
       variant: secondary
     - text: GitHub
@@ -21,131 +25,299 @@ hero:
       variant: minimal
 ---
 
-import { Aside, CardGrid, LinkCard } from "@astrojs/starlight/components";
 import ChatDemo from "../../components/ChatDemo.astro";
+import WebConsoleDemos from "../../components/WebConsoleDemos.astro";
 
 <ChatDemo />
 
-## What it is
+<section class="ka-section not-content">
+  <div class="ka-section-header">
+    <span class="ka-eyebrow">What platform owners are measured on</span>
+    <h2>Three goals, in priority order</h2>
+    <p>
+      kube-agents runs continuously inside your GKE environment to give your
+      platform team more reach on each goal while keeping your engineers in control.
+    </p>
+  </div>
+  <div class="ka-grid-3">
+    <div class="ka-card">
+      <span class="ka-card-tag">A · Priority 1</span>
+      <h3>Keep production healthy</h3>
+      <p>
+        Checks every cluster against upgrade-readiness rules and watches drift,
+        stalled controllers, crash loops, security posture, and capacity around the clock.
+      </p>
+    </div>
+    <div class="ka-card">
+      <span class="ka-card-tag">B · Priority 2</span>
+      <h3>Developer velocity</h3>
+      <p>
+        Developers ask in Google Chat, Slack, or the Web Console why a pod is failing or
+        how to scale a service, and get a grounded answer or a pull request to approve.
+      </p>
+    </div>
+    <div class="ka-card">
+      <span class="ka-card-tag">C · Priority 3</span>
+      <h3>Team efficiency</h3>
+      <p>
+        Takes on routine upgrade checks, security patches, and repeat triage across your
+        fleet so platform engineers focus on architecture and hard incidents.
+      </p>
+    </div>
+  </div>
+  <div class="ka-control-bar">
+    <strong>Your team stays in control:</strong> read-only in your clusters, isolated
+    credentials in an Envoy broker, and every production change delivered as a reviewed
+    pull request in Git.
+  </div>
+</section>
 
-`kube-agents` runs autonomous agents inside your Kubernetes cluster: a **Planning Agent** front door that listens on Google Chat (and optionally Slack or Microsoft Teams) and turns what you ask for into work, a **Platform Agent** specialist it delegates that work to over a shared kanban board, and read-only per-cluster **Cluster Agents** the Platform Agent creates for the clusters it manages. The Platform Agent executes a growing library of Kubernetes skills on demand, and on its own schedule runs background watchdogs that audit the fleet and propose the mergeable fixes as GitHub pull requests you review.
+<section class="ka-section" id="see-it-in-action">
+  <span id="demo-reliability" aria-hidden="true"></span>
+  <span id="demo-capacity" aria-hidden="true"></span>
+  <span id="demo-security" aria-hidden="true"></span>
+  <span id="demo-upgrades" aria-hidden="true"></span>
+  <span id="demo-cost" aria-hidden="true"></span>
+  <span id="demo-rollback" aria-hidden="true"></span>
+  <div class="ka-section-header not-content">
+    <span class="ka-eyebrow">Live Web Console demos</span>
+    <h2>See it work across six GKE domains</h2>
+    <p>
+      Real cluster investigations from the Web Console: root-cause triage, manifest and
+      ComputeClass fixes, security posture audits, upgrade checks, cost right-sizing, and
+      degraded canary rollbacks.
+    </p>
+  </div>
+  <WebConsoleDemos />
+</section>
 
-It ships as a small set of components:
+<section class="ka-section not-content">
+  <div class="ka-section-header">
+    <span class="ka-eyebrow">Architecture overview</span>
+    <h2>Read-only in your clusters. Every change a pull request.</h2>
+    <p>
+      kube-agents never mutates a cluster directly. Six steps from alert or
+      question to a merged GitOps change.
+    </p>
+  </div>
+  <div class="ka-flow">
+    <div class="ka-step">
+      <div class="ka-step-num">1</div>
+      <h3>Ask or get alerted</h3>
+      <p>Google Chat, Slack, Microsoft Teams, Web Console, or 24/7 watchdogs.</p>
+    </div>
+    <div class="ka-step">
+      <div class="ka-step-num">2</div>
+      <h3>Read your fleet</h3>
+      <p>Read-only Kubernetes and GKE APIs with Secret values redacted.</p>
+    </div>
+    <div class="ka-step">
+      <div class="ka-step-num">3</div>
+      <h3>Reason with a model</h3>
+      <p>One LiteLLM gateway: Gemini default, Claude, GPT, SAP AI Core, or Gemma.</p>
+    </div>
+    <div class="ka-step">
+      <div class="ka-step-num">4</div>
+      <h3>Open a pull request</h3>
+      <p>Short-lived Cloud KMS token (GitHub, GHES) or scoped access token (GitLab, Bitbucket, Gitea).</p>
+    </div>
+    <div class="ka-step">
+      <div class="ka-step-num">5</div>
+      <h3>Review and merge</h3>
+      <p>Your team approves every change; the broker has no merge verb.</p>
+    </div>
+    <div class="ka-step">
+      <div class="ka-step-num">6</div>
+      <h3>GitOps applies</h3>
+      <p>Argo CD, Flux, or Config Sync reconciles the approved change.</p>
+    </div>
+  </div>
+</section>
 
-- A **Kubernetes operator** (`k8s-operator`, Go / Kubebuilder) that reconciles a `PlatformAgent` custom resource.
-- An **agent Deployment** (running the [Hermes runtime](https://github.com/NousResearch/hermes-agent), `nousresearch/hermes-agent`) hosting co-located profiles: the Planning Agent (chat ingress, planning, and delegation), the Platform Agent (an opinionated persona, an MCP-based Kubernetes toolset, and a library of skills), and per-cluster Cluster Agents scaffolded on demand.
-- An **inference gateway** — [LiteLLM](https://litellm.ai) for hosted models (Gemini, Anthropic, OpenAI) or [vLLM](https://vllm.ai) for local models on GPU nodes.
-- The **A2A stack**, which every install puts in front of the agent: a NATS JetStream message bus and the A2A gateway that holds the chat backend.
+<section class="ka-section not-content">
+  <div class="ka-section-header">
+    <span class="ka-eyebrow">Why you can trust it</span>
+    <h2>Built for production boundaries, tested every release</h2>
+    <p>
+      Connecting a bot to chat is easy. Keeping an operations agent contained,
+      verifiable, and current across GKE releases is the hard part.
+    </p>
+  </div>
+  <div class="ka-grid-3">
+    <div class="ka-card">
+      <span class="ka-card-tag is-green">Open Benchmark Suite</span>
+      <h3>Built and tested in the open</h3>
+      <p>
+        Apache 2.0 open source in the <code>gke-labs</code> GitHub organization. Ships
+        GKE operational skills tested against hands-on <code>devops-bench</code> failure
+        scenarios.
+      </p>
+    </div>
+    <div class="ka-card">
+      <span class="ka-card-tag is-green">Read-Only by Default</span>
+      <h3>Human-in-the-loop GitOps</h3>
+      <p>
+        Wire-level read-only Kubernetes proxy by default, gVisor credentialless shell
+        sandbox, and a deterministic pre-push check on every pull request.
+      </p>
+    </div>
+    <div class="ka-card">
+      <span class="ka-card-tag is-green">Install-Wide Controls</span>
+      <h3>Three autonomy levels</h3>
+      <p>
+        Run in <strong>Explain</strong> (read-only audits), <strong>Propose fixes</strong>
+        (reviewed GitOps PRs, default), or opt-in non-prod <strong>Auto-merge</strong>
+        gated by repository policy and post-merge checks.
+      </p>
+    </div>
+  </div>
+</section>
 
-<Aside type="note">
-  Today's shipping skills, install path, and MCP integrations target GKE. The
-  Platform Agent architecture — the agent Deployment, operator, inference
-  gateway, ChatOps ingress — is not GKE-specific and can extend to other
-  Kubernetes distributions as skills and toolsets are added.
-</Aside>
+<section class="ka-section not-content">
+  <div class="ka-section-header">
+    <span class="ka-eyebrow">Bring Your Own Tokens (BYOT)</span>
+    <h2>$0 software license, co-exists on any GKE cluster</h2>
+    <p>
+      Apache 2.0 open source with no license fee or token markup. Installs into its own
+      <code>kubeagents-system</code> namespace on an existing GKE Standard or Autopilot
+      cluster, billing model usage directly to your own provider account.
+    </p>
+  </div>
+  <div class="ka-cost-strip">
+    <div class="ka-metric">
+      <div class="ka-metric-val">$0</div>
+      <div class="ka-metric-label">Software license</div>
+      <div class="ka-metric-sub">
+        Apache 2.0 open source. Pay only standard GKE compute and your own LLM tokens.
+      </div>
+    </div>
+    <div class="ka-metric">
+      <div class="ka-metric-val">BYOT</div>
+      <div class="ka-metric-label">One gateway, any model</div>
+      <div class="ka-metric-sub">
+        Gemini (default), Anthropic Claude, OpenAI GPT, SAP AI Core, or self-hosted Gemma.
+      </div>
+    </div>
+    <div class="ka-metric">
+      <div class="ka-metric-val">Built-in</div>
+      <div class="ka-metric-label">Caching &amp; spend caps</div>
+      <div class="ka-metric-sub">
+        Automatic prompt caching on supported providers, configurable spend caps, and install-wide spend telemetry.
+      </div>
+    </div>
+  </div>
+</section>
 
-## Two ways to think about it
+<section class="ka-section not-content" id="explore-the-documentation">
+  <div class="ka-section-header">
+    <span class="ka-eyebrow">Documentation</span>
+    <h2>Explore the documentation</h2>
+    <p>
+      Start with the overview pages to understand how kube-agents fits your fleet, then jump into quick-start deployment or the skill catalog.
+    </p>
+  </div>
+  <div class="ka-doc-grid">
+    <a class="ka-doc-card" href="/kube-agents/overview/what-is-kube-agents/">
+      <div>
+        <h3>Why kube-agents</h3>
+        <p>
+          Platform goals, why home-built SRE agents stall, and urgent care vs. preventive fleet care alongside IDE coding agents.
+        </p>
+      </div>
+      <span class="ka-doc-link">Read overview →</span>
+    </a>
+    <a class="ka-doc-card" href="/kube-agents/overview/models-and-cost/">
+      <div>
+        <h3>Models, cost, and BYOT</h3>
+        <p>
+          Supported model providers, Vertex AI Workload Identity, automatic prompt caching, and optional spend caps.
+        </p>
+      </div>
+      <span class="ka-doc-link">Compare providers →</span>
+    </a>
+    <a class="ka-doc-card" href="/kube-agents/overview/trust-and-autonomy/">
+      <div>
+        <h3>Trust, security, and autonomy</h3>
+        <p>
+          Read-only RBAC boundaries, open devops-bench exams, two-layer memory, and the three autonomy levels.
+        </p>
+      </div>
+      <span class="ka-doc-link">Review boundaries →</span>
+    </a>
+    <a class="ka-doc-card" href="/kube-agents/overview/day-in-the-life/">
+      <div>
+        <h3>A day with kube-agents</h3>
+        <p>
+          From hour-one fleet scan to day-one audits, team memory, and pull requests across real operational scenarios.
+        </p>
+      </div>
+      <span class="ka-doc-link">Follow the scenarios →</span>
+    </a>
+    <a class="ka-doc-card" href="/kube-agents/overview/architecture/">
+      <div>
+        <h3>Architecture</h3>
+        <p>
+          Component map, request flows, pod topology, and GKE deployment footprint.
+        </p>
+      </div>
+      <span class="ka-doc-link">See the diagram →</span>
+    </a>
+    <a class="ka-doc-card" href="/kube-agents/skills/">
+      <div>
+        <h3>Skill catalog</h3>
+        <p>
+          GKE skills across reliability, security, upgrades, capacity, cost, and fleet audits, linked directly to source.
+        </p>
+      </div>
+      <span class="ka-doc-link">Browse skills →</span>
+    </a>
+  </div>
+  <div class="ka-control-bar">
+    <strong>GKE-first today:</strong> shipping skills, install workflows, and MCP integrations target GKE. The operator, inference gateway, and ChatOps architecture can extend to other Kubernetes distributions as skills and toolsets are added.
+  </div>
+</section>
 
-<CardGrid>
-  <LinkCard
-    title="Proactive autonomy"
-    description="Scheduled watchdogs (blueprint sync, compliance audit, security patches, cost analysis, capacity orchestration…) run without prompting. Findings become a standing ledger issue on your GitOps repo and PRs you review."
-    href="/kube-agents/overview/proactive-autonomy/"
-  />
-  <LinkCard
-    title="ChatOps interface"
-    description="Ask the agent things in Google Chat, Slack or Microsoft Teams. The Planning Agent works out what your request needs and hands it to the Platform Agent, which runs skills, inspects clusters through the Kubernetes MCP server, and reports back."
-    href="/kube-agents/concepts/chatops/"
-  />
-</CardGrid>
-
-## What the agent can do out of the box
-
-The [skill catalog](/kube-agents/skills/) lists every skill the Platform, Cluster and GKE Support Agents ship, grouped by area, with its description and a link to its source.
-
-## Architecture at a glance
-
-```mermaid
-flowchart LR
-    subgraph Users
-        GC[Google Chat]
-        SL[Slack]
-    end
-
-    subgraph Autonomy
-        CR[cron watchdogs]
-    end
-
-    subgraph Cluster
-        OP[k8s-operator]
-        subgraph A2A["A2A stack"]
-            GW[A2A gateway]
-            BUS[(NATS JetStream bus)]
-        end
-        subgraph Pod["Agent pod (k8s-deployment)"]
-            BR[hermes-bridge]
-            CA["Planning Agent<br/>(default profile)"]
-            PA["Platform Agent<br/>(platform profile)"]
-            CL["Cluster Agents<br/>(cluster-* profiles)"]
-        end
-        LM[LiteLLM / vLLM]
-        MT[Minty<br/>GitHub token minter]
-    end
-
-    subgraph External
-        LLM[Gemini / Anthropic / OpenAI / Gemma]
-        GH[GitHub<br/>GitOps repo]
-    end
-
-    GC -->|Pub/Sub| GW
-    SL -->|Socket Mode| GW
-    GW -->|task| BUS
-    BUS --> BR
-    BR -->|turn| CA
-    CA -->|kanban card| PA
-    PA -->|kanban card| CL
-    CR -->|scheduled prompts| PA
-    OP -->|reconciles PlatformAgent CR| Pod
-    OP -->|renders| A2A
-    Pod -->|Completions API| LM
-    LM --> LLM
-    PA -->|submit-suggestion skill| MT
-    MT -->|short-lived token| GH
-    PA -->|Kubernetes MCP| K8S[Kubernetes API]
-    GW -.->|proactive alert / relayed progress| GC
-    GW -.->|proactive alert / relayed progress| SL
-```
-
-The diagram shows a stock install ([the quick start](/kube-agents/install/quickstart-gke/#verify-the-a2a-stack)). The gateway serves Google Chat and Slack, either or both. Full walkthrough on the [Architecture](/kube-agents/overview/architecture/) page.
-
-## Install
-
-The fastest way to install `kube-agents` is from an official release:
+<section class="ka-section" id="install">
+  <div class="ka-section-header not-content">
+    <span class="ka-eyebrow">Get started</span>
+    <h2>Install on GKE</h2>
+    <p>
+      Run a release-pinned installer directly in Google Cloud Shell or your terminal. Co-exists in its own namespace on an existing GKE cluster, or provisions a new cluster for you.
+    </p>
+  </div>
+  <div class="ka-install-box">
+    <p class="ka-install-label not-content">
+      Release-pinned installer (substitute <code>&lt;RELEASE_VERSION&gt;</code> from <a href="https://github.com/gke-labs/kube-agents/releases">GitHub Releases</a>)
+    </p>
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/gke-labs/kube-agents/<RELEASE_VERSION>/install.sh | bash
+VER="<RELEASE_VERSION>" # latest tag on GitHub Releases
+RAW="https://raw.githubusercontent.com/gke-labs/kube-agents"
+curl -fsSL "${RAW}/${VER}/install.sh" | bash
 ```
 
-_Substitute `<RELEASE_VERSION>` with the desired version tag from [GitHub Releases](https://github.com/gke-labs/kube-agents/releases) (for example, `0.19.0`)._
-
-To install from an unpacked release archive (recommended):
+    <p class="ka-install-sub not-content">
+      Prefer to download and inspect the self-contained release archive first?
+    </p>
 
 ```bash
-curl -fsSL https://github.com/gke-labs/kube-agents/releases/download/<RELEASE_VERSION>/kube-agents-<RELEASE_VERSION>.tar.gz | tar -xz
-cd kube-agents-<RELEASE_VERSION>
-./install.sh
+VER="<RELEASE_VERSION>" # latest tag on GitHub Releases
+BASE="https://github.com/gke-labs/kube-agents/releases/download"
+curl -fsSL "${BASE}/${VER}/kube-agents-${VER}.tar.gz" | tar -xz
+cd "kube-agents-${VER}" && ./install.sh
 ```
 
-Alternatively, if you require a Git checkout, clone pinned to an official release tag:
+    <p class="ka-install-foot not-content">
+      See <a href="/kube-agents/install/quickstart-gke/">Quick start (GKE)</a> for prerequisites, existing-cluster options, and non-interactive flags.
+    </p>
+  </div>
+</section>
 
-```bash
-git clone --branch <RELEASE_VERSION> https://github.com/gke-labs/kube-agents.git
-cd kube-agents
-./install.sh
-```
-
-The installer bootstraps a GKE cluster, the operator CRDs, IAM bindings, Google Chat Pub/Sub, Kubernetes secrets, and the Platform Agent itself — one `terraform apply` through `terraform/examples/full-install`. See the [Quick start](/kube-agents/install/quickstart-gke/) for a step-by-step breakdown.
-
-## Disclaimer
-
-This is not an officially supported Google product.
+<section class="ka-disclaimer not-content" id="disclaimer">
+  <p>
+    This is not an officially supported Google product. This project is not eligible for the Google Open Source Software Vulnerability Rewards Program.
+  </p>
+  <p>
+    Google, Google Cloud, Google Kubernetes Engine, Vertex AI, and Gemini are trademarks of Google LLC. All other company and product names are trademarks of the companies with which they are associated.
+  </p>
+</section>

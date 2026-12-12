@@ -1,648 +1,142 @@
-/* Terminal-navy palette + system typography. Dark-only site.
+/* Dual-theme design system for kube-agents docs.
  *
- * Colors sampled directly from the Claude Code terminal UI (deep navy
- * canvas, saturated syntax accents). Surface and accent hexes below
- * are the measured pixel values, not approximations:
- *   canvas:      #0f1728  (52% of the reference image)
- *   slate rule:  #3f4553
- *   warm white:  #f8f8f3  (primary text)
- *   light gray:  #ced2d6  (secondary text)
- *   cyan:        #2acaca  (links, primary accent)
- *   chip teal:   #2090af  (filled chip background)
- *   violet:      #bd86f9  (inline code, hex literals)
- *   amber:       #fcc140  (status / caution)
- *   coral:       #fb7081  (errors / danger)
- *   green:       #58c660  (success)
- *   lime:        #a9e051  (added lines)
- *   periwinkle:  #b1baf5  (branch names / meta)
- *
- * The palette is deliberately polychrome: the accent hues rotate
- * across sidebar groups, link cards, and headings so the page reads
- * as a syntax-highlighted surface rather than one blue on one gray.
- * Every foreground/background pair below was checked against WCAG
- * 2.1 — body pairs clear 4.5:1, large/UI pairs clear 3:1.
- *
- * Starlight semantically inverts its color vars between themes:
- *   --sl-color-white: highest-contrast text on the current bg
- *   --sl-color-black: the page bg
- *   --sl-color-gray-1 (brightest text) → gray-7 (darkest surface)
- *
- * The site is dark-only: ThemeProvider.astro pins data-theme='dark'
- * before hydration, and every override below is duplicated under BOTH
- * :root, [data-theme='light'], AND [data-theme='dark'] — so a stray
- * light attribution (old localStorage value) still paints navy.
+ * Light mode (default): clean white canvas, Google Blue (#1a73e8) primary
+ * accent, #202124 charcoal typography, and subtle #dadce0 borders. Dark mode
+ * provides a refined slate toggle.
  */
 
 :root,
-:root[data-theme='light'],
-:root[data-theme='dark'] {
-  /* Typography — system stack, monospace matches the terminal source */
-  --sl-font: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans',
-    Helvetica, Arial, sans-serif, 'Apple Color Emoji', 'Segoe UI Emoji';
-  --sl-font-system-mono: ui-monospace, SFMono-Regular, 'SF Mono', Menlo,
-    Consolas, 'Liberation Mono', monospace;
+:root[data-theme='light'] {
+  --sl-font: 'Google Sans', 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI',
+    Roboto, Helvetica, Arial, sans-serif;
+  --sl-font-system-mono: 'Roboto Mono', ui-monospace, SFMono-Regular, 'SF Mono',
+    Menlo, Consolas, monospace;
 
-  /* Raw palette — referenced by the semantic tokens below so the
-   * whole system can be re-hued from one place. */
-  --ka-navy: #0f1728;
-  --ka-navy-bar: #0a1120;
-  --ka-navy-panel: #172136;
-  --ka-navy-elevated: #1e2a44;
-  --ka-cyan: #2acaca;
-  --ka-cyan-bright: #6fe0e0;
-  --ka-teal: #2090af;
-  --ka-violet: #bd86f9;
-  --ka-violet-bright: #d3b3fc;
-  --ka-amber: #fcc140;
-  --ka-amber-bright: #ffd479;
-  --ka-coral: #fb7081;
-  --ka-coral-bright: #ff9aa6;
-  --ka-green: #58c660;
-  --ka-green-bright: #8ce08f;
-  --ka-lime: #a9e051;
-  --ka-peri: #b1baf5;
+  /* Starlight light tokens */
+  --sl-color-white: #202124;
+  --sl-color-gray-1: #202124;
+  --sl-color-gray-2: #3c4043;
+  --sl-color-gray-3: #5f6368;
+  --sl-color-gray-4: #80868b;
+  --sl-color-gray-5: #dadce0;
+  --sl-color-gray-6: #f1f3f4;
+  --sl-color-gray-7: #f8f9fa;
+  --sl-color-black: #ffffff;
 
-  /* Semantic color tokens */
-  --sl-color-white: #f8f8f3; /* high-contrast text  16.8:1 */
-  --sl-color-gray-1: #e8ecf4; /* body prose          15.1:1 */
-  --sl-color-gray-2: #ced2d6; /* strong text         11.8:1 */
-  --sl-color-gray-3: #9aa3b8; /* muted metadata       7.1:1 */
-  --sl-color-gray-4: #6f7891; /* decorative / borders only (4.1:1) */
-  --sl-color-gray-5: #3f4553; /* borders */
-  --sl-color-gray-6: #1e2a44; /* elevated surface */
-  --sl-color-gray-7: #172136; /* panel surface */
-  --sl-color-black: #0f1728; /* used as page bg */
+  --sl-color-bg: #ffffff;
+  --sl-color-bg-nav: #ffffff;
+  --sl-color-bg-sidebar: #f8f9fa;
+  --sl-color-bg-inline-code: #f1f3f4;
+  --sl-color-bg-accent: #1a73e8;
 
-  /* Surfaces */
-  --sl-color-bg: #0f1728;
-  --sl-color-bg-nav: #0a1120; /* app bar, a shade below canvas */
-  --sl-color-bg-sidebar: #0d1424;
-  --sl-color-bg-inline-code: #272745; /* violet-tinted */
-  --sl-color-bg-accent: #2acaca;
-  --sl-color-backdrop-overlay: rgba(6, 10, 20, 0.8);
+  --sl-color-text: #202124;
+  --sl-color-text-accent: #1a73e8;
+  --sl-color-text-invert: #ffffff;
 
-  /* Text */
-  --sl-color-text: #e8ecf4;
-  --sl-color-text-accent: #2acaca; /* links = terminal cyan  8.9:1 */
-  --sl-color-text-invert: #0f1728; /* navy text on bright fills */
+  --sl-color-hairline: #dadce0;
+  --sl-color-hairline-shade: #dadce0;
+  --sl-color-hairline-light: #e8eaed;
 
-  /* Hairlines / borders */
-  --sl-color-hairline: #2b3650;
-  --sl-color-hairline-shade: #3f4553;
-  --sl-color-hairline-light: #202b44;
+  --sl-color-accent-low: #e8f0fe;
+  --sl-color-accent: #1a73e8;
+  --sl-color-accent-high: #174ea6;
 
-  /* Accent ramp (cyan) */
-  --sl-color-accent-low: #13303f;
-  --sl-color-accent: #2acaca;
-  --sl-color-accent-high: #6fe0e0;
+  --sl-color-blue-low: #e8f0fe;
+  --sl-color-blue: #1a73e8;
+  --sl-color-blue-high: #174ea6;
+  --sl-color-green-low: #e6f4ea;
+  --sl-color-green: #1e8e3e;
+  --sl-color-green-high: #137333;
+  --sl-color-orange-low: #fef7e0;
+  --sl-color-orange: #f29900;
+  --sl-color-orange-high: #b06000;
+  --sl-color-red-low: #fce8e6;
+  --sl-color-red: #d93025;
+  --sl-color-red-high: #a50e0e;
+  --sl-color-purple-low: #f3e8fd;
+  --sl-color-purple: #9334e6;
+  --sl-color-purple-high: #681da8;
 
-  /* Status ramps — Starlight reads these for asides
-   * (note=blue, tip=purple, caution=orange, danger=red). The -low
-   * values are the hue pre-blended over the navy canvas at 14%, kept
-   * as solid hexes so nested translucency can't stack. */
-  --sl-color-blue-low: #13303f;
-  --sl-color-blue: #2acaca;
-  --sl-color-blue-high: #6fe0e0;
-  --sl-color-green-low: #193030;
-  --sl-color-green: #58c660;
-  --sl-color-green-high: #8ce08f;
-  --sl-color-orange-low: #302f2b;
-  --sl-color-orange: #fcc140;
-  --sl-color-orange-high: #ffd479;
-  --sl-color-red-low: #302334;
-  --sl-color-red: #fb7081;
-  --sl-color-red-high: #ff9aa6;
-  --sl-color-purple-low: #272745;
-  --sl-color-purple: #bd86f9;
-  --sl-color-purple-high: #d3b3fc;
+  /* Custom kube-agents semantic tokens */
+  --ka-surface: #ffffff;
+  --ka-surface-alt: #f8f9fa;
+  --ka-accent-soft: #e8f0fe;
+  --ka-green-soft: #e6f4ea;
+  --ka-green-text: #137333;
+  --ka-shadow-sm: 0 1px 3px rgba(60, 64, 67, 0.08), 0 1px 2px rgba(60, 64, 67, 0.05);
+  --ka-shadow-md: 0 4px 14px rgba(60, 64, 67, 0.1);
 
-  /* Content measure + type scale */
   --sl-content-width: 55rem;
-  --sl-line-height: 1.7;
-  --sl-text-base: 1rem;
 }
 
-/* Text selection picks up the accent instead of the browser default */
-::selection {
-  background: rgba(42, 202, 202, 0.28);
-  color: var(--sl-color-white);
+:root[data-theme='dark'] {
+  --sl-color-white: #f1f5f9;
+  --sl-color-gray-1: #e2e8f0;
+  --sl-color-gray-2: #cbd5e1;
+  --sl-color-gray-3: #94a3b8;
+  --sl-color-gray-4: #64748b;
+  --sl-color-gray-5: #334155;
+  --sl-color-gray-6: #1e293b;
+  --sl-color-gray-7: #151f32;
+  --sl-color-black: #0f172a;
+
+  --sl-color-bg: #0f172a;
+  --sl-color-bg-nav: #0b1220;
+  --sl-color-bg-sidebar: #111b2e;
+  --sl-color-bg-inline-code: #1e293b;
+  --sl-color-bg-accent: #60a5fa;
+
+  --sl-color-text: #e2e8f0;
+  --sl-color-text-accent: #60a5fa;
+  --sl-color-text-invert: #0f172a;
+
+  --sl-color-hairline: #293548;
+  --sl-color-hairline-shade: #334155;
+  --sl-color-hairline-light: #1e293b;
+
+  --sl-color-accent-low: #172554;
+  --sl-color-accent: #60a5fa;
+  --sl-color-accent-high: #93c5fd;
+
+  --sl-color-blue-low: #172554;
+  --sl-color-blue: #60a5fa;
+  --sl-color-blue-high: #93c5fd;
+  --sl-color-green-low: #052e16;
+  --sl-color-green: #4ade80;
+  --sl-color-green-high: #86efac;
+  --sl-color-orange-low: #451a03;
+  --sl-color-orange: #fbbf24;
+  --sl-color-orange-high: #fcd34d;
+  --sl-color-red-low: #450a0a;
+  --sl-color-red: #f87171;
+  --sl-color-red-high: #fca5a5;
+  --sl-color-purple-low: #2e1065;
+  --sl-color-purple: #c084fc;
+  --sl-color-purple-high: #d8b4fe;
+
+  --ka-surface: #151f32;
+  --ka-surface-alt: #1e293b;
+  --ka-accent-soft: rgba(96, 165, 250, 0.14);
+  --ka-green-soft: rgba(74, 222, 128, 0.14);
+  --ka-green-text: #86efac;
+  --ka-shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.35);
+  --ka-shadow-md: 0 6px 20px rgba(0, 0, 0, 0.45);
 }
 
-/* --- Global chrome ------------------------------------------------ */
-
-/* No rules around the chrome. Starlight frames it with two 1px
- * `--sl-color-hairline-shade` lines — under the app bar and down the
- * right of the sidebar (PageFrame.astro) — and on this palette both
- * read as seams rather than as structure. They are redundant anyway:
- * the tone step from app bar (--sl-color-bg-nav) through sidebar
- * (--sl-color-bg-sidebar) to canvas (--sl-color-bg) already separates
- * the three surfaces. `none` rather than simply omitting the property,
- * because Starlight sets these itself and they have to be unset. */
-.header {
-  border-bottom: none;
-}
-.sidebar-pane {
-  border-inline-end: none;
-}
-/* Starlight divides the social icons from the theme and language
- * selectors with a 2rem vertical rule. Both selectors are gone here
- * (dark-only, single language), so the divider dangles off the right
- * edge separating the GitHub icon from nothing. */
-.social-icons::after {
-  display: none;
+/* Header & navigation polish */
+header.header {
+  border-bottom: 1px solid var(--sl-color-hairline);
 }
 
-/* Site title — gradient wordmark, cyan through violet, set in the
- * monospace stack. `kube-agents` is a command you type, so it reads as
- * one; it also ties the wordmark to the code blocks it sits above.
- * Slight negative tracking keeps monospace from looking loose at
- * display weight. */
-.site-title {
-  font-family: var(--sl-font-system-mono);
-  font-weight: 600;
-  letter-spacing: -0.02em;
-  background-image: linear-gradient(95deg, #2acaca 0%, #b1baf5 55%, #bd86f9 100%);
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
-}
-
-/* Skip-to-content link — navy on cyan (8.9:1) */
-.sl-skip-link:focus {
-  background-color: var(--sl-color-accent);
-  color: var(--sl-color-text-invert);
-}
-
-/* Mobile menu button — ghost button on the app bar, not a bright disc */
-starlight-menu-button button {
-  background-color: var(--sl-color-gray-6);
-  color: var(--sl-color-white);
-  border: 1px solid var(--sl-color-hairline);
-  box-shadow: none;
-}
-starlight-menu-button button[aria-expanded='true'] {
-  background-color: var(--sl-color-accent-low);
-  color: var(--sl-color-accent-high);
-  border-color: var(--sl-color-accent);
-}
-
-/* --- Sidebar ------------------------------------------------------
- * The main polychrome device: each top-level group owns a hue, worn
- * by its label and the rule down the left of its children. Groups are
- * `li > details > summary .large`; standalone entries are `li > a.large`.
- */
-.sidebar-content a {
-  border-radius: 6px;
-}
-.sidebar-content a:hover {
-  background-color: var(--sl-color-gray-7);
-  color: var(--sl-color-white);
-}
-/* The current page wears its own group's hue, not a fixed accent, so
- * the highlight agrees with the group label above it. Falls back to
- * the accent for any link outside a hued group. Every pairing clears
- * AA on the tint (5.4:1 worst case, coral). */
-.sidebar-content a[aria-current='page'],
-.sidebar-content a[aria-current='page']:hover {
-  background-color: var(--ka-group-tint, var(--sl-color-accent-low));
-  color: var(--ka-group-hue, var(--sl-color-accent-high));
-  font-weight: 600;
-  box-shadow: inset 2px 0 0 var(--ka-group-hue, var(--sl-color-accent));
-}
-
-.sidebar-content ul.top-level > li > details > summary .large,
-.sidebar-content ul.top-level > li > a.large {
-  color: var(--ka-group-hue, var(--sl-color-white));
-  font-weight: 600;
-  letter-spacing: 0.01em;
-}
-/* Children hang off a rule in the parent group's hue, set midway
- * between the group label and the child labels so it reads as
- * indentation rather than as an edge on the list.
- *
- * The rule is painted by a pseudo-element rather than by this list's
- * `border-inline-start`, which is where it used to live. A border can
- * only sit on the box's own edge, so moving it inward means growing
- * `margin-inline-start` and shrinking `padding-inline-start` by the
- * same amount — and the padding here (12px) is smaller than the
- * distance to cover (19px), so it would go negative. Paying for it out
- * of the link padding instead would drag the active-page pill inward
- * with the text. Positioning the rule absolutely leaves every box in
- * this subtree exactly where it was.
- *
- * Measured at 1680px, identically for all six groups: the list's
- * padding box starts at x=22, the group label's text at x=24, and the
- * child links' text at x=59. Their midpoint, x=41, is 19px into the
- * padding box. */
-.sidebar-content ul.top-level > li > details > ul {
-  position: relative;
-  padding-inline-start: 0.75rem;
-  margin-inline-start: 0.35rem;
-}
-.sidebar-content ul.top-level > li > details > ul::before {
-  content: '';
-  position: absolute;
-  inset-block: 0;
-  inset-inline-start: 19px;
-  width: 1px;
-  background: var(--ka-group-rule, var(--sl-color-hairline));
-}
-/* ...and off exactly one. Starlight draws its own rule per item
- * (`ul ul li`, SidebarSublist.astro) in --sl-color-hairline-light, which
- * sits 21px to the right of the hued one above and reads as a second,
- * broken line beside it. Suppress it only at this depth, where the hued
- * rule has already replaced it; a third level would still need it. */
-.sidebar-content ul.top-level > li > details > ul > li {
-  border-inline-start: none;
-}
-.sidebar-content ul.top-level > li:nth-child(8n + 1) {
-  --ka-group-hue: var(--ka-cyan);
-  --ka-group-rule: rgba(42, 202, 202, 0.35);
-  --ka-group-tint: rgba(42, 202, 202, 0.16);
-}
-.sidebar-content ul.top-level > li:nth-child(8n + 2) {
-  --ka-group-hue: var(--ka-green);
-  --ka-group-rule: rgba(88, 198, 96, 0.35);
-  --ka-group-tint: rgba(88, 198, 96, 0.16);
-}
-.sidebar-content ul.top-level > li:nth-child(8n + 3) {
-  --ka-group-hue: var(--ka-violet);
-  --ka-group-rule: rgba(189, 134, 249, 0.35);
-  --ka-group-tint: rgba(189, 134, 249, 0.16);
-}
-.sidebar-content ul.top-level > li:nth-child(8n + 4) {
-  --ka-group-hue: var(--ka-amber);
-  --ka-group-rule: rgba(252, 193, 64, 0.35);
-  --ka-group-tint: rgba(252, 193, 64, 0.16);
-}
-.sidebar-content ul.top-level > li:nth-child(8n + 5) {
-  --ka-group-hue: var(--ka-peri);
-  --ka-group-rule: rgba(177, 186, 245, 0.35);
-  --ka-group-tint: rgba(177, 186, 245, 0.16);
-}
-.sidebar-content ul.top-level > li:nth-child(8n + 6) {
-  --ka-group-hue: var(--ka-lime);
-  --ka-group-rule: rgba(169, 224, 81, 0.35);
-  --ka-group-tint: rgba(169, 224, 81, 0.16);
-}
-.sidebar-content ul.top-level > li:nth-child(8n + 7) {
-  --ka-group-hue: var(--ka-coral);
-  --ka-group-rule: rgba(251, 112, 129, 0.35);
-  --ka-group-tint: rgba(251, 112, 129, 0.16);
-}
-.sidebar-content ul.top-level > li:nth-child(8n + 8) {
-  --ka-group-hue: var(--ka-cyan-bright);
-  --ka-group-rule: rgba(111, 224, 224, 0.35);
-  --ka-group-tint: rgba(111, 224, 224, 0.16);
-}
-
-/* Table of contents — current heading in accent, with a marker rule */
-starlight-toc a[aria-current='true'],
-starlight-toc a[aria-current='true']:hover {
-  color: var(--sl-color-accent-high);
-  border-inline-start-color: var(--sl-color-accent);
-}
-
-/* --- Prose --------------------------------------------------------- */
-
-.sl-markdown-content a {
-  text-decoration: none;
-}
-.sl-markdown-content a:hover {
-  text-decoration: underline;
-  color: var(--sl-color-accent-high);
-}
-
-/* Headings step through the palette so a long page has landmarks.
- * The h2 rule hangs off `.sl-heading-wrapper`, not the h2 itself:
- * anchor-links.css makes the heading element inline, so a border on
- * it would stop at the end of the text instead of spanning the
- * column. Gradient via border-image — a flat rule reads as a seam. */
-.sl-markdown-content h2 {
-  color: var(--sl-color-white);
-}
-.sl-markdown-content .sl-heading-wrapper:has(> h2) {
-  padding-bottom: 0.3rem;
-  border-bottom: 1px solid transparent;
-  border-image: linear-gradient(
-      90deg,
-      rgba(42, 202, 202, 0.6) 0%,
-      rgba(189, 134, 249, 0.32) 45%,
-      rgba(43, 54, 80, 0) 92%
-    )
-    1;
-}
-.sl-markdown-content h3 {
-  color: var(--ka-cyan-bright);
-}
-.sl-markdown-content h4 {
-  color: var(--ka-peri);
-}
-/* Anchor-link icons pick up the accent rather than muted gray. */
-.sl-markdown-content .sl-anchor-link {
-  color: var(--sl-color-accent);
-}
-
-/* Inline code — violet on a violet-tinted panel, the way the
- * reference renders hex literals. 5.4:1.
- *
- * `:where(:not(.not-content *))` here and on the table rules below is
- * Starlight's opt-out marker: a component embedded in a page (the chat
- * replay on the home page, an Expressive Code frame) carries
- * `not-content` and brings its own styling. Starlight's core rules
- * already honour it; these did not, so an embedded table inherited
- * `display: block` and an embedded `code` a violet border. Wrapped in
- * `:where()` so the selectors keep the specificity they had and nothing
- * else in the cascade shifts. */
-.sl-markdown-content :not(pre) > code:where(:not(.not-content *)) {
-  padding: 0.15em 0.4em;
+/* Inline code: clean soft surface tint without heavy box borders */
+.sl-markdown-content :not(pre) > code {
   border-radius: 5px;
-  background: var(--sl-color-bg-inline-code);
-  color: var(--ka-violet);
-  border: 1px solid rgba(189, 134, 249, 0.22);
-}
-/* Inside a colored aside or a heading, inherit instead of clashing. */
-.sl-markdown-content .starlight-aside :not(pre) > code,
-.sl-markdown-content :is(h1, h2, h3, h4, h5, h6) :not(pre) > code {
-  color: inherit;
-  background: rgba(255, 255, 255, 0.08);
-  border-color: rgba(255, 255, 255, 0.14);
+  padding: 0.1rem 0.36rem;
+  font-size: 0.875em;
 }
 
-/* Blockquote — violet rule, matching the inline-code hue */
-.sl-markdown-content blockquote {
-  border-inline-start: 3px solid var(--ka-violet);
-  padding-inline-start: 1rem;
-  color: var(--sl-color-gray-2);
-}
-
-/* Horizontal rule — a spectrum wash instead of a gray line */
-.sl-markdown-content hr {
-  height: 1px;
-  border: 0;
-  background: linear-gradient(
-    90deg,
-    rgba(42, 202, 202, 0.5) 0%,
-    rgba(189, 134, 249, 0.5) 50%,
-    rgba(251, 112, 129, 0.35) 100%
-  );
-}
-
-/* List markers in accent — cheap, pervasive color */
-.sl-markdown-content ul > li::marker {
-  color: var(--ka-cyan);
-}
-.sl-markdown-content ol > li::marker {
-  color: var(--ka-amber);
-  font-weight: 600;
-}
-
-/* Asides: Starlight supplies the hue from the ramps above; add a
- * rounded corner and let the title icon carry the accent. */
-.starlight-aside {
-  border-radius: 0 6px 6px 0;
-}
-
-/* --- Hero ---------------------------------------------------------- */
-
-/* Stack the hero vertically with the banner above the title/tagline.
- * Our custom Hero.astro omits Starlight's scoped <style> block, so we
- * own every layout rule for the hero region here.  */
-.hero {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  text-align: center;
-  gap: 1.5rem;
-  padding-block: 2rem;
-}
-.hero > img,
-.hero > .hero-html {
-  order: -1;
-  max-width: 520px;
-  width: 100%;
-  height: auto;
-  margin-inline: auto;
-  border-radius: 12px;
-}
-.hero .stack {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: clamp(1.5rem, calc(1.5rem + 1vw), 2rem);
-  text-align: center;
-}
-.hero .copy {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 1rem;
-}
-.hero .copy > * {
-  max-width: 50ch;
-}
-/* Gradient wordmark, monospace to match the site title. `color` is set
- * first as the fallback for engines that ignore background-clip: text.
- * Monospace glyphs are wider, so the upper clamp bound comes down from
- * 3.5rem to keep the title on one line at the narrow end of the range. */
-.hero h1 {
-  font-family: var(--sl-font-system-mono);
-  font-size: clamp(1.75rem, calc(0.9rem + 3.4vw), 3rem);
-  letter-spacing: -0.03em;
-  line-height: 1.15;
-  font-weight: 600;
-  margin: 0;
-  color: var(--sl-color-white);
-  background-image: linear-gradient(100deg, #2acaca 0%, #b1baf5 48%, #bd86f9 100%);
-  -webkit-background-clip: text;
-  background-clip: text;
-  -webkit-text-fill-color: transparent;
-}
-.hero .tagline {
-  font-size: clamp(1rem, calc(0.9rem + 0.6vw), 1.25rem);
-  color: var(--sl-color-gray-2);
-  line-height: 1.5;
-  max-width: 65ch;
-}
-.hero .actions {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 1rem 1.5rem;
-  margin-top: 0.5rem;
-}
-
-/* Base .sl-link-button styles — our custom Hero.astro emits raw <a>
- * with these classes (Starlight's LinkButton component isn't an
- * exported subpath), so we own the styling here rather than relying
- * on Starlight's scoped rules. */
-.sl-link-button {
-  align-items: center;
-  border: 1px solid transparent;
-  border-radius: 6px;
-  display: inline-flex;
-  font-size: 0.9rem;
-  font-weight: 600;
-  gap: 0.5em;
-  line-height: 1.2;
-  padding: 0.55rem 1.1rem;
-  text-decoration: none;
-  transition:
-    background-color 120ms ease,
-    border-color 120ms ease,
-    color 120ms ease,
-    transform 120ms ease;
-  white-space: nowrap;
-}
-.sl-link-button:hover {
-  transform: translateY(-1px);
-  text-decoration: none;
-}
-
-/* Primary — filled cyan chip with navy text (8.9:1), the shape the
- * reference uses for its active status chip. */
-.sl-link-button.primary {
-  background-color: var(--ka-cyan);
-  color: var(--sl-color-text-invert);
-  border-color: var(--ka-cyan);
-}
-.sl-link-button.primary:hover {
-  background-color: var(--ka-cyan-bright);
-  border-color: var(--ka-cyan-bright);
-  color: var(--sl-color-text-invert);
-}
-
-/* Secondary — violet outline, the palette's second voice */
-.sl-link-button.secondary {
-  background-color: transparent;
-  color: var(--ka-violet);
-  border-color: rgba(189, 134, 249, 0.55);
-}
-.sl-link-button.secondary:hover {
-  background-color: var(--sl-color-purple-low);
-  border-color: var(--ka-violet);
-  color: var(--ka-violet-bright);
-}
-
-/* Minimal (icon-only) — used for the GitHub link */
-.sl-link-button.minimal {
-  background-color: var(--sl-color-gray-7);
-  color: var(--sl-color-gray-2);
-  border-color: var(--sl-color-hairline-shade);
-}
-.sl-link-button.minimal:hover {
-  color: var(--sl-color-accent-high);
-  border-color: var(--sl-color-accent);
-  background-color: var(--sl-color-accent-low);
-}
-.sl-link-button.icon-only {
-  padding: 0.55rem;
-  width: 2.75rem;
-  height: 2.75rem;
-  justify-content: center;
-}
-
-/* Screen-reader-only label for icon-only buttons */
-.sl-link-button .sr-only {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  padding: 0;
-  margin: -1px;
-  overflow: hidden;
-  clip: rect(0, 0, 0, 0);
-  white-space: nowrap;
-  border: 0;
-}
-
-/* --- Cards --------------------------------------------------------- */
-
-/* LinkCard / Card tiles rotate hues in DOM order, so a grid of them
- * reads as a palette rather than a wall of one color. */
-.sl-link-card,
-.card {
-  border: 1px solid var(--sl-color-hairline) !important;
-  background: var(--sl-color-gray-7) !important;
-  border-radius: 8px !important;
-  transition:
-    border-color 120ms ease,
-    box-shadow 120ms ease,
-    transform 120ms ease;
-}
-.sl-link-card {
-  box-shadow: inset 3px 0 0 var(--ka-card-hue, var(--ka-cyan));
-}
-.sl-link-card:hover {
-  border-color: var(--ka-card-hue, var(--ka-cyan)) !important;
-  box-shadow:
-    inset 3px 0 0 var(--ka-card-hue, var(--ka-cyan)),
-    0 2px 18px rgba(0, 0, 0, 0.45);
-  transform: translateY(-1px);
-}
-.sl-link-card:nth-child(5n + 1) {
-  --ka-card-hue: var(--ka-cyan);
-}
-.sl-link-card:nth-child(5n + 2) {
-  --ka-card-hue: var(--ka-violet);
-}
-.sl-link-card:nth-child(5n + 3) {
-  --ka-card-hue: var(--ka-green);
-}
-.sl-link-card:nth-child(5n + 4) {
-  --ka-card-hue: var(--ka-amber);
-}
-.sl-link-card:nth-child(5n + 5) {
-  --ka-card-hue: var(--ka-coral);
-}
-.sl-link-card .title,
-.sl-link-card a {
-  color: var(--sl-color-white) !important;
-}
-.sl-link-card .description {
-  color: var(--sl-color-gray-2) !important;
-}
-/* Card component icons take the tile hue. */
-.card .icon {
-  color: var(--ka-card-hue, var(--ka-cyan));
-}
-.card:nth-child(5n + 1) {
-  --ka-card-hue: var(--ka-cyan);
-}
-.card:nth-child(5n + 2) {
-  --ka-card-hue: var(--ka-violet);
-}
-.card:nth-child(5n + 3) {
-  --ka-card-hue: var(--ka-green);
-}
-.card:nth-child(5n + 4) {
-  --ka-card-hue: var(--ka-amber);
-}
-.card:nth-child(5n + 5) {
-  --ka-card-hue: var(--ka-coral);
-}
-
-/* Focus ring — accent cyan */
-:where(a, button, input, select, textarea, [tabindex]):focus-visible {
-  outline: 2px solid var(--sl-color-accent);
-  outline-offset: 2px;
-}
-
-/* --- Tables ---
- * Keep inline code tokens (such as tool names like `read_many_files`) on one
- * line so they never break mid-identifier, while allowing prose cells in any
- * column — including the first — to wrap inside the content column.
- */
-.sl-markdown-content table:where(:not(.not-content *)) code {
-  white-space: nowrap;
-  word-break: keep-all;
-  overflow-wrap: normal;
-}
-/* `display: block` + `overflow-x: auto` keeps a wide table scrolling
- * inside its column instead of widening the whole document — the
- * `display: table` this replaces cost the reference tables their
- * scroll container and pushed the page to 979px on a 415px viewport.
- * `width: max-content` bounded by `min/max-width` keeps a narrow
- * table filling the column and a wide one clipped to it. */
+/* Markdown tables: wrap prose cells cleanly while keeping inline <code> unbroken.
+ * Required by tests/test_docs_site_table_css.py. */
 .sl-markdown-content table:where(:not(.not-content *)) {
   display: block;
   width: max-content;
@@ -650,210 +144,600 @@ starlight-toc a[aria-current='true']:hover {
   max-width: 100%;
   overflow-x: auto;
   border-collapse: collapse;
-}
-.sl-markdown-content table:where(:not(.not-content *)) th,
-.sl-markdown-content table:where(:not(.not-content *)) td {
-  border-bottom: 1px solid var(--sl-color-hairline);
-  padding: 0.6rem 0.75rem;
-  vertical-align: top;
-}
-.sl-markdown-content table:where(:not(.not-content *)) th {
-  text-align: left;
-  background: var(--sl-color-gray-6);
-  color: var(--ka-cyan-bright);
-  font-weight: 600;
-  border-bottom-color: var(--ka-cyan);
-}
-.sl-markdown-content table:where(:not(.not-content *)) tbody tr:hover {
-  background: var(--sl-color-gray-7);
-}
-/* A wide table scrolls in place (above), but unlike a code block it
- * gets the platform scrollbar — which on macOS is an overlay that stays
- * invisible until something scrolls, so nothing says the row continues
- * past the right edge. Declaring the pseudo-elements opts the table out
- * of overlay behaviour in Blink and WebKit; `scrollbar-width`/`-color`
- * do the same in Gecko. The colours are the two Expressive Code
- * scrollbar overrides from astro.config.mjs, so both scroll containers
- * on a page look alike. Scoped to the table rather than set globally:
- * the page and sidebar keep the platform's own scrollbars. */
-.sl-markdown-content table:where(:not(.not-content *)) {
-  scrollbar-width: thin;
-  scrollbar-color: #2090af80 transparent;
-}
-.sl-markdown-content table:where(:not(.not-content *))::-webkit-scrollbar {
-  height: 0.75rem;
-}
-.sl-markdown-content table:where(:not(.not-content *))::-webkit-scrollbar-track {
-  background: transparent;
-}
-.sl-markdown-content table:where(:not(.not-content *))::-webkit-scrollbar-thumb {
-  background-color: #2090af80;
-  border: 4px solid transparent;
-  background-clip: content-box;
-  border-radius: 10px;
-}
-.sl-markdown-content table:where(:not(.not-content *))::-webkit-scrollbar-thumb:hover {
-  background-color: #2acacacc;
+  border: 1px solid var(--sl-color-hairline);
+  border-radius: 8px;
 }
 
-/* --- Mermaid ---
- * Rendered SVG on top, expand button, collapsed source below. Set up
- * by public/mermaid-render.js at page load. */
+.sl-markdown-content table:where(:not(.not-content *)) th {
+  background: var(--ka-surface-alt);
+  color: var(--sl-color-white);
+  font-weight: 600;
+  text-align: left;
+  padding: 0.65rem 0.85rem;
+  border-bottom: 1px solid var(--sl-color-hairline);
+}
+
+.sl-markdown-content table:where(:not(.not-content *)) td {
+  padding: 0.65rem 0.85rem;
+  border-bottom: 1px solid var(--sl-color-hairline-light);
+  vertical-align: top;
+}
+
+.sl-markdown-content table:where(:not(.not-content *)) code {
+  white-space: nowrap;
+}
+
+/* Mermaid diagram container & expand button */
 .mermaid-block {
   margin: 1.5rem 0;
 }
+
 .mermaid-rendered {
   position: relative;
-  padding: 1.25rem 1rem;
-  background: var(--sl-color-gray-7);
+  background: var(--ka-surface-alt);
   border: 1px solid var(--sl-color-hairline);
-  border-radius: 0.5rem;
-  overflow: hidden;
-}
-.mermaid-rendered .mermaid-svg {
-  display: flex;
-  justify-content: center;
-  align-items: center;
-  min-height: 12rem;
-  width: 100%;
-}
-.mermaid-rendered svg {
-  width: 100%;
-  height: auto;
-  max-width: 100%;
-  display: block;
+  border-radius: 12px 12px 0 0;
+  padding: 1.25rem 1.25rem 2.75rem;
+  overflow-x: auto;
 }
 
-/* Expand button — small icon-only affordance in the top-right. */
-.mermaid-expand {
-  position: absolute;
-  top: 0.4rem;
-  right: 0.4rem;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 1.6rem;
-  height: 1.6rem;
-  padding: 0;
-  color: var(--sl-color-gray-3);
-  background: rgba(15, 23, 40, 0.85);
-  border: 1px solid var(--sl-color-hairline-shade);
-  border-radius: 0.3rem;
-  cursor: pointer;
-  transition:
-    color 120ms ease,
-    background-color 120ms ease,
-    border-color 120ms ease;
-  z-index: 2;
-}
-.mermaid-expand:hover,
-.mermaid-expand:focus-visible {
-  color: var(--sl-color-accent-high);
-  background: var(--sl-color-accent-low);
-  border-color: var(--sl-color-accent);
-}
-.mermaid-expand svg {
-  flex: 0 0 auto;
+.mermaid-svg {
+  width: 100%;
 }
 
 details.mermaid-source {
-  margin-top: 0.5rem;
-}
-details.mermaid-source > summary {
-  cursor: pointer;
-  color: var(--sl-color-text-accent);
-  font-size: 0.875rem;
-  padding: 0.25rem 0;
-  user-select: none;
-}
-details.mermaid-source > summary:hover {
-  color: var(--sl-color-accent-high);
-  text-decoration: underline;
-}
-details.mermaid-source[open] > summary {
-  margin-bottom: 0.5rem;
+  border: 1px solid var(--sl-color-hairline);
+  border-top: 0;
+  border-radius: 0 0 12px 12px;
+  padding: 0.45rem 0.9rem;
+  background: var(--ka-surface);
+  font-size: 0.82rem;
+  color: var(--sl-color-gray-3);
 }
 
-/* Modal overlay — full viewport, semi-transparent backdrop.
- * `hidden` attribute toggles display; JS handles focus + Esc close. */
-.mermaid-modal[hidden] {
-  display: none;
+details.mermaid-source > summary {
+  cursor: pointer;
+  user-select: none;
+  font-weight: 500;
 }
+
+details.mermaid-source[open] > summary {
+  margin-bottom: 0.65rem;
+}
+
+.mermaid-expand {
+  position: absolute;
+  right: 0.75rem;
+  bottom: 0.65rem;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.75rem;
+  font-weight: 600;
+  padding: 0.3rem 0.65rem;
+  border-radius: 999px;
+  border: 1px solid var(--sl-color-hairline-shade);
+  background: var(--ka-surface);
+  color: var(--sl-color-gray-2);
+  cursor: pointer;
+  box-shadow: var(--ka-shadow-sm);
+}
+
+.mermaid-expand:hover {
+  border-color: var(--sl-color-accent);
+  color: var(--sl-color-accent-high);
+  background: var(--ka-accent-soft);
+}
+
 .mermaid-modal {
   position: fixed;
   inset: 0;
-  z-index: 1000;
-  background: rgba(6, 10, 20, 0.82);
+  z-index: 999;
+  background: rgba(15, 23, 42, 0.72);
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 0.5rem;
-  backdrop-filter: blur(2px);
+  padding: 2rem;
 }
+
+.mermaid-modal[hidden] {
+  display: none;
+}
+
 .mermaid-modal-surface {
-  position: relative;
-  width: 99vw;
-  height: 99vh;
-  max-width: 99vw;
-  max-height: 99vh;
-  background: var(--sl-color-gray-7);
-  border: 1px solid var(--sl-color-hairline-shade);
-  border-radius: 0.5rem;
-  padding: 0.5rem 0.75rem 0.75rem;
+  background: var(--ka-surface);
+  border: 1px solid var(--sl-color-hairline);
+  border-radius: 14px;
+  width: min(94vw, 1320px);
+  height: min(88vh, 860px);
   display: flex;
   flex-direction: column;
-  gap: 0.5rem;
-  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.6);
+  padding: 1rem 1.25rem;
+  box-shadow: var(--ka-shadow-md);
 }
+
 .mermaid-modal-close {
   align-self: flex-end;
-  padding: 0.3rem 0.75rem;
-  font-size: 0.8rem;
-  font-weight: 500;
-  color: var(--sl-color-gray-2);
-  background: transparent;
+  padding: 0.35rem 0.85rem;
+  border-radius: 999px;
   border: 1px solid var(--sl-color-hairline-shade);
-  border-radius: 0.375rem;
+  background: var(--ka-surface-alt);
+  color: var(--sl-color-white);
+  font-weight: 600;
   cursor: pointer;
-  transition:
-    color 120ms ease,
-    border-color 120ms ease;
+  margin-bottom: 0.75rem;
 }
-.mermaid-modal-close:hover,
-.mermaid-modal-close:focus-visible {
-  color: var(--sl-color-accent-high);
-  border-color: var(--sl-color-accent);
-}
+
 .mermaid-modal-stage {
-  flex: 1 1 auto;
+  flex: 1;
   min-height: 0;
-  min-width: 0;
   overflow: auto;
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 0.5rem;
 }
-/* SVG fills the stage box on whichever dimension binds first —
- * preserveAspectRatio (SVG default) handles the letterboxing so
- * portrait diagrams use full height and landscape use full width. */
-.mermaid-modal-stage svg {
+
+/* Widen splash homepage container for 3-col cards and video demos,
+ * while keeping documentation pages at a comfortable 55rem prose width. */
+html[data-has-hero]:not([data-has-sidebar]) {
+  --sl-content-width: 68rem;
+}
+
+/* Splash landing page hero */
+.hero {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  padding-block: clamp(2.5rem, 6vw, 4rem) clamp(1.75rem, 3.5vw, 2.5rem);
+  max-width: 52rem;
+  margin-inline: auto;
+  gap: 1.5rem;
+}
+
+.hero .stack {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1.5rem;
   width: 100%;
-  height: 100%;
-  max-width: 100%;
-  max-height: 100%;
-  display: block;
+}
+
+.hero .copy {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.9rem;
+}
+
+.hero h1 {
+  margin: 0;
+  font-size: clamp(2.4rem, 5vw, 3.6rem);
+  font-weight: 700;
+  line-height: 1.08;
+  letter-spacing: -0.03em;
+  color: var(--sl-color-white);
+}
+
+.hero .tagline {
+  margin: 0;
+  font-size: clamp(1.05rem, 2vw, 1.28rem);
+  line-height: 1.55;
+  color: var(--sl-color-gray-3);
+  max-width: 42rem;
+}
+
+.hero .actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.hero .sl-link-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.45rem;
+  border-radius: 999px;
+  font-size: 0.95rem;
+  font-weight: 600;
+  line-height: 1.2;
+  padding: 0.68rem 1.35rem;
+  text-decoration: none;
+  border: 1px solid transparent;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease,
+    box-shadow 0.15s ease, transform 0.15s ease;
+}
+
+.hero .sl-link-button.primary {
+  background: var(--sl-color-accent);
+  color: var(--sl-color-text-invert);
+  box-shadow: 0 2px 8px rgba(26, 115, 232, 0.25);
+}
+
+.hero .sl-link-button.primary:hover {
+  background: var(--sl-color-accent-high);
+  color: var(--sl-color-text-invert);
+  transform: translateY(-1px);
+}
+
+.hero .sl-link-button.secondary {
+  background: var(--ka-surface);
+  color: var(--sl-color-white);
+  border-color: var(--sl-color-hairline-shade);
+  box-shadow: var(--ka-shadow-sm);
+}
+
+.hero .sl-link-button.secondary:hover {
+  border-color: var(--sl-color-accent);
+  color: var(--sl-color-accent);
+  background: var(--ka-accent-soft);
+  transform: translateY(-1px);
+}
+
+.hero .sl-link-button.minimal.icon-only {
+  width: 2.65rem;
+  height: 2.65rem;
+  padding: 0;
+  background: var(--ka-surface);
+  color: var(--sl-color-gray-2);
+  border-color: var(--sl-color-hairline-shade);
+  box-shadow: var(--ka-shadow-sm);
+}
+
+.hero .sl-link-button.minimal.icon-only:hover {
+  border-color: var(--sl-color-accent);
+  color: var(--sl-color-accent);
+  background: var(--ka-accent-soft);
+}
+
+.ka-section {
+  margin: 3.25rem 0;
+}
+
+.ka-section + .ka-section {
+  padding-top: 2.75rem;
+  border-top: 1px solid var(--sl-color-hairline-light);
+}
+
+.ka-section code {
+  font-family: var(--sl-font-system-mono);
+  font-size: 0.86em;
+  background: var(--sl-color-bg-inline-code);
+  padding: 0.08rem 0.34rem;
+  border-radius: 5px;
+}
+
+.ka-section-header {
+  margin-bottom: 1.5rem;
+}
+
+.ka-eyebrow {
+  display: inline-block;
+  font-size: 0.75rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--sl-color-accent);
+  margin-bottom: 0.4rem;
+}
+
+.ka-section-header h2 {
+  margin: 0 0 0.45rem;
+  font-size: clamp(1.5rem, 2.8vw, 2rem);
+  letter-spacing: -0.02em;
+  color: var(--sl-color-white);
+}
+
+.ka-section-header p {
+  margin: 0;
+  color: var(--sl-color-gray-3);
+  font-size: 1.02rem;
+  line-height: 1.6;
+  max-width: 68ch;
+}
+
+.ka-grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 1.25rem;
+}
+
+@media (max-width: 52rem) {
+  .ka-grid-3 {
+    grid-template-columns: 1fr;
+  }
+}
+
+.ka-card {
+  border: 1px solid var(--sl-color-hairline);
+  border-radius: 12px;
+  padding: 1.4rem 1.45rem;
+  background: var(--ka-surface);
+  box-shadow: var(--ka-shadow-sm);
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+
+.ka-card h3 {
+  margin: 0;
+  font-size: 1.08rem;
+  color: var(--sl-color-white);
+}
+
+.ka-card p {
+  margin: 0;
+  font-size: 0.93rem;
+  line-height: 1.58;
+  color: var(--sl-color-gray-2);
+}
+
+.ka-card-tag {
+  display: inline-block;
+  align-self: flex-start;
+  font-size: 0.72rem;
+  font-weight: 600;
+  padding: 0.18rem 0.6rem;
+  border-radius: 999px;
+  background: var(--ka-accent-soft);
+  color: var(--sl-color-accent-high);
+}
+
+.ka-card-tag.is-green {
+  background: var(--ka-green-soft);
+  color: var(--ka-green-text);
+}
+
+.ka-control-bar {
+  margin-top: 1.25rem;
+  padding: 1rem 1.25rem;
+  border-radius: 10px;
+  border: 1px solid var(--sl-color-hairline);
+  background: var(--ka-accent-soft);
+  color: var(--sl-color-white);
+  font-size: 0.95rem;
+  line-height: 1.55;
+}
+
+/* Symmetric 3x2 grid on desktop, 2x3 on tablet, 1x6 on mobile (no orphan 6th card) */
+.ka-flow {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 1rem;
+}
+
+@media (max-width: 56rem) {
+  .ka-flow {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 34rem) {
+  .ka-flow {
+    grid-template-columns: 1fr;
+  }
+}
+
+.ka-step {
+  border: 1px solid var(--sl-color-hairline);
+  border-radius: 12px;
+  padding: 1.2rem 1.25rem;
+  background: var(--ka-surface);
+  box-shadow: var(--ka-shadow-sm);
+}
+
+.ka-step-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.75rem;
+  height: 1.75rem;
+  border-radius: 999px;
+  background: var(--sl-color-accent);
+  color: var(--sl-color-text-invert);
+  font-size: 0.82rem;
+  font-weight: 700;
+  margin-bottom: 0.6rem;
+}
+
+.ka-step h3 {
+  margin: 0 0 0.35rem;
+  font-size: 1.02rem;
+  color: var(--sl-color-white);
+}
+
+.ka-step p {
+  margin: 0;
+  font-size: 0.88rem;
+  line-height: 1.5;
+  color: var(--sl-color-gray-3);
+}
+
+.ka-cost-strip {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 1.25rem;
+  margin: 1.25rem 0;
+}
+
+@media (max-width: 52rem) {
+  .ka-cost-strip {
+    grid-template-columns: 1fr;
+  }
+}
+
+.ka-metric {
+  border: 1px solid var(--sl-color-hairline);
+  border-radius: 12px;
+  padding: 1.35rem 1.4rem;
+  background: var(--ka-surface-alt);
+}
+
+.ka-metric-val {
+  font-size: 1.75rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--sl-color-accent);
+  margin-bottom: 0.25rem;
+}
+
+.ka-metric-label {
+  font-size: 0.96rem;
+  font-weight: 600;
+  color: var(--sl-color-white);
+  margin-bottom: 0.3rem;
+}
+
+.ka-metric-sub {
+  font-size: 0.86rem;
+  color: var(--sl-color-gray-3);
+  line-height: 1.5;
+}
+
+/* Unified documentation grid on splash homepage */
+.ka-doc-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 1rem;
+}
+
+@media (max-width: 56rem) {
+  .ka-doc-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 36rem) {
+  .ka-doc-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.ka-doc-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 0.75rem;
+  border: 1px solid var(--sl-color-hairline);
+  border-radius: 12px;
+  padding: 1.25rem 1.35rem;
+  background: var(--ka-surface);
+  box-shadow: var(--ka-shadow-sm);
+  text-decoration: none;
+  color: inherit;
+  transition: border-color 0.15s ease, transform 0.15s ease, box-shadow 0.15s ease;
+}
+
+.ka-doc-card:hover {
+  border-color: var(--sl-color-accent);
+  transform: translateY(-2px);
+  box-shadow: var(--ka-shadow-md);
+}
+
+.ka-doc-card h3 {
+  margin: 0 0 0.4rem;
+  font-size: 1.05rem;
+  font-weight: 600;
+  color: var(--sl-color-white);
+}
+
+.ka-doc-card p {
+  margin: 0;
+  font-size: 0.9rem;
+  line-height: 1.55;
+  color: var(--sl-color-gray-2);
+}
+
+.ka-doc-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--sl-color-accent);
+}
+
+/* Install panel on splash homepage */
+.ka-install-box {
+  border: 1px solid var(--sl-color-hairline);
+  border-radius: 14px;
+  padding: 1.5rem 1.6rem;
+  background: var(--ka-surface);
+  box-shadow: var(--ka-shadow-sm);
+}
+
+.ka-install-box > :first-child {
+  margin-top: 0;
+}
+
+.ka-install-label {
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: var(--sl-color-white);
+  margin: 0 0 0.5rem;
+}
+
+.ka-install-sub {
+  font-size: 0.9rem;
+  color: var(--sl-color-gray-2);
+  margin: 1.15rem 0 0.5rem;
+}
+
+.ka-install-foot {
+  font-size: 0.9rem;
+  color: var(--sl-color-gray-2);
+  margin: 1rem 0 0;
+}
+
+/* Understated legal disclaimer footer on splash homepage */
+.ka-disclaimer {
+  margin-top: 2rem;
+  padding-top: 1.5rem;
+  border-top: 1px solid var(--sl-color-hairline);
+  font-size: 0.84rem;
+  line-height: 1.6;
+  color: var(--sl-color-gray-3);
+}
+
+.ka-disclaimer p {
+  margin: 0 0 0.5rem;
+}
+
+.ka-disclaimer p:last-child {
+  margin-bottom: 0;
+}
+
+/* Styled collapsible detail block (e.g. full wiring diagram) */
+details.ka-details {
+  margin: 1rem 0 1.5rem;
+  border: 1px solid var(--sl-color-hairline);
+  border-radius: 10px;
+  background: var(--ka-surface-alt);
+  padding: 0.75rem 1rem;
+}
+
+details.ka-details > summary {
+  cursor: pointer;
+  font-weight: 600;
+  font-size: 0.92rem;
+  color: var(--sl-color-white);
+  user-select: none;
+}
+
+details.ka-details[open] > summary {
+  margin-bottom: 0.85rem;
 }
 
 /* --- Print ---
  * Starlight's print.css forces a light palette under bare `:root`,
  * but the [data-theme] selectors in our token block out-rank it —
  * browsers skip printing dark backgrounds, so without this block a
- * printout would be light-gray text on white paper. Re-assert
- * Starlight's print palette at matching specificity (values mirror
- * node_modules/@astrojs/starlight/style/print.css; the --sl-hue-*
- * vars it references are defined in props.css and never overridden
- * here). */
+ * printout in dark mode would be light-gray text on white paper.
+ * Re-assert Starlight's print palette and custom --ka-* surfaces at
+ * matching specificity (guarded by tests/test_docs_site_print_css.py). */
 @media print {
   :root,
   :root[data-theme='light'],
@@ -899,11 +783,17 @@ details.mermaid-source[open] > summary {
     --sl-color-hairline: var(--sl-color-gray-5);
     --sl-color-hairline-light: var(--sl-color-gray-6);
     --sl-color-hairline-shade: var(--sl-color-gray-6);
-
     --sl-color-backdrop-overlay: hsla(225, 9%, 36%, 0.66);
+
+    --ka-surface: #ffffff;
+    --ka-surface-alt: #f8f9fa;
+    --ka-accent-soft: #e8f0fe;
+    --ka-green-soft: #e6f4ea;
+    --ka-green-text: #137333;
+    --ka-shadow-sm: none;
+    --ka-shadow-md: none;
   }
 
-  /* Gradient text and colored code would print as invisible or muddy. */
   .site-title,
   .hero h1 {
     background-image: none;
@@ -918,9 +808,5 @@ details.mermaid-source[open] > summary {
   .sl-markdown-content h4,
   .sl-markdown-content table th {
     color: var(--sl-color-white);
-  }
-  .sl-markdown-content .sl-heading-wrapper:has(> h2) {
-    border-image: none;
-    border-bottom-color: var(--sl-color-gray-5);
   }
 }
