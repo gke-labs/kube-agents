@@ -40,15 +40,15 @@ class TestSkillSize(unittest.TestCase):
         self.write("agents/platform/skills/s/scripts/README.md", 41)
         self.assertEqual(oversized(self.repo, limit=40), [(ref, 41)])
 
-    def test_every_shipped_root_is_read_and_others_are_not(self):
-        shipped = [
+    def test_every_shipped_and_repo_root_is_read_and_third_party_is_not(self):
+        checked = [
             self.write("agents/cluster/skills/a/SKILL.md", 41),
             self.write("a2a/persona/platform/skills/b/SKILL.md", 41),
             self.write("agentplugins/p/files/skills/c/SKILL.md", 41),
+            self.write(".agents/skills/d/SKILL.md", 41),
         ]
-        self.write(".agents/skills/d/SKILL.md", 41)
         self.write("third_party/google-skills/e/SKILL.md", 41)
-        self.assertEqual(sorted(p for p, _ in oversized(self.repo, limit=40)), sorted(shipped))
+        self.assertEqual(sorted(p for p, _ in oversized(self.repo, limit=40)), sorted(checked))
 
     def test_a_directory_without_skill_md_is_not_a_skill(self):
         self.write("agents/platform/skills/notes/big.md", 41)

@@ -6699,9 +6699,9 @@ validate_non_interactive_minter_config() {
 #
 # A .pem deleted after a successful import is the documented end state, not an
 # error: docs/site/src/content/docs/deploy/token-minter.md and
-# .agents/skills/install-kube-agents/SKILL.md both tell the operator to remove
-# it. So a missing file is fatal only when the signing key has no ENABLED
-# version to fall back on.
+# .agents/skills/install-kube-agents/references/gitops-forges.md both tell the
+# operator to remove it. So a missing file is fatal only when the signing key
+# has no ENABLED version to fall back on.
 #
 # A function rather than a block inside main(), because reaching step 8 costs a
 # live project and a cluster: inverting the ENABLED test below left all 398
