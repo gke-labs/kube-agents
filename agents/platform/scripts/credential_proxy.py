@@ -21944,7 +21944,11 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     exec_argv, result.stdout, result.stdout_truncated or result.timed_out,
                 )
                 if metadata_count:
-                    result = replace(result, stdout=metadata_stdout, stdout_cut_at=None)
+                    # bytesWritten counts what goes back, as below.
+                    result = replace(
+                        result, stdout=metadata_stdout, stdout_cut_at=None,
+                        stdout_bytes=len(metadata_stdout.encode("utf-8")),
+                    )
                     LOGGER.info("command metadata values redacted request_id=%s values=%d", request_id, metadata_count)
                 # A Config Connector cluster or node pool read's node metadata
                 # values go here, for every caller (config_connector_metadata).

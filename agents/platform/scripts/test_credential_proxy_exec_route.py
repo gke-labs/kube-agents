@@ -790,6 +790,19 @@ class ExecInstanceMetadataTest(unittest.TestCase):
                 self.assertEqual("startup-script", json.loads(body["stdout"])["metadata"]["items"][0]["key"])
                 self.assertFalse(any(self.VALUE in line for line in logs.output), logs.output)
 
+    def test_bytes_written_counts_what_comes_back_not_the_value_it_replaced(self):
+        written = set()
+        for value in ("short", "a-much-longer-script-value-of-forty-chars"):
+            instance = {"name": "n", "metadata": {"items": [{"key": "startup-script", "value": value}]}}
+            self.gcloud_that(f"printf '%s' '{json.dumps(instance)}'")
+            status, body = self.exec_as(credential_proxy.CALLER_ROLE_SESSION,
+                                        ["gcloud", "compute", "instances", "describe", "n", "--zone=z", "--format=json"])
+            self.assertEqual(200, status, body)
+            self.assertNotIn(value, body["stdout"])
+            self.assertEqual(len(body["stdout"].encode("utf-8")), body["bytesWritten"])
+            written.add(body["bytesWritten"])
+        self.assertEqual(1, len(written))
+
     def test_a_callers_format_never_reaches_gcloud(self):
         # Whatever format the caller asks for, gcloud runs with --format=json
         # and the answer is the redacted JSON.

@@ -4427,6 +4427,52 @@ class A3ConfigConnectorKubectlReadsReturnNoNodeMetadataValues(unittest.TestCase)
             with self.subTest(argv=argv, cut=cut):
                 self.assertEqual(withheld, ccm.kubectl_redact_output(argv, out, cut))
 
+    def test_A3_every_kind_of_the_table_reaches_the_rule_and_the_other_kinds_of_their_groups_pass(self) -> None:
+        ccm = h.config_connector_metadata
+        jsonpath = "jsonpath={.items[*].metadata.name}"
+        for (group, kind), (plural, _paths) in ccm.METADATA_KINDS.items():
+            for word in (plural, "gcp" + kind.lower(), f"{plural}.{group}"):
+                with self.subTest(word=word):
+                    self.assertEqual(ccm.REFUSED_KUBECTL_FORMAT, ccm.kubectl_refusal(["kubectl", "get", word, "-o", jsonpath]))
+        for group, kinds in ccm.UNCOVERED_KINDS.items():
+            for _kind, plural, _short in kinds:
+                with self.subTest(word=f"{plural}.{group}"):
+                    self.assertIsNone(ccm.kubectl_refusal(["kubectl", "get", f"{plural}.{group}", "-A", "-o", jsonpath]))
+        # A word in one of the groups that names no kind the review saw counts
+        # as one of the kinds, and so does a raw path kubectl would clean, and
+        # a read from a file.
+        for argv in (["kubectl", "get", "computenewthings.compute.cnrm.cloud.google.com", "-o", jsonpath],
+                     ["kubectl", "get", "--raw", "/apis/compute.cnrm.cloud.google.com/v1beta1/computedisks/../computeinstances"],
+                     ["kubectl", "get", "-f", "objects.yaml", "-o", jsonpath]):
+            with self.subTest(argv=argv):
+                self.assertTrue(ccm.kubectl_reaches(argv))
+        # A flag's value is not a resource word.
+        for argv in (["kubectl", "get", "pods", "-n", "gcp", "-o", jsonpath],
+                     ["kubectl", "get", "namespace", "gcp", "-o", "name"]):
+            with self.subTest(argv=argv):
+                self.assertIsNone(ccm.kubectl_refusal(argv))
+        self.assertFalse(ccm.kubectl_reaches(["kubectl", "get", "pods", "-n", "gcp", "-o", jsonpath]))
+
+    def test_A3_json_or_yaml_that_names_a_group_of_the_kinds_is_redacted_whatever_the_word(self) -> None:
+        ccm = h.config_connector_metadata
+        instance = {"apiVersion": "compute.cnrm.cloud.google.com/v1beta1", "kind": "ComputeInstance",
+                    "metadata": {"name": "vm"}, "spec": {"metadata": [{"key": "k", "value": self.PLANTED}],
+                                                         "metadataStartupScript": self.PLANTED}}
+        argv = ["kubectl", "get", "gcpci", "-o", "json"]
+        self.assertFalse(ccm.kubectl_reaches(argv))
+        got, outcome = ccm.kubectl_redact_output(argv, json.dumps(instance), False)
+        self.assertEqual("redacted", outcome)
+        self.assertNotIn(self.PLANTED, got)
+        unknown = dict(instance, kind="ComputeNewThing")
+        self.assertEqual((ccm.WITHHELD_KUBECTL_OUTPUT, "withheld"),
+                         ccm.kubectl_redact_output(argv, json.dumps(unknown), False))
+        # A label column is judged after the printer columns, in the order asked:
+        # it can't stand in for a printer column the CRD adds later.
+        labels = ["kubectl", "get", "containerclusters", "-L", "startup", "--show-kind"]
+        table = ("NAME                                                 STARTUP   AGE   READY   STATUS     STATUS AGE   STARTUP\n"
+                 "containercluster.container.cnrm.cloud.google.com/x   " + self.PLANTED + "   5m    True    UpToDate   5m           v\n")
+        self.assertEqual((ccm.WITHHELD_KUBECTL_OUTPUT, "withheld"), ccm.kubectl_redact_output(labels, table, False))
+
     def test_A3_the_exec_route_applies_the_rule_for_every_caller(self) -> None:
         source = h.text("credential_proxy")
         # The broker's own POST handler: the one that runs /v1/exec.
@@ -4455,6 +4501,12 @@ class A3ConfigConnectorKubectlReadsReturnNoNodeMetadataValues(unittest.TestCase)
         # bytesWritten is the length of what goes back, not of the output before the redaction.
         self.assertIn(
             "                        result, stdout=node_stdout, stdout_cut_at=None, stdout_bytes=len(node_stdout.encode(\"utf-8\")),\n",
+            route,
+        )
+        # So is the gcloud metadata path's, ahead of it.
+        self.assertIn(
+            "                        result, stdout=metadata_stdout, stdout_cut_at=None,\n"
+            "                        stdout_bytes=len(metadata_stdout.encode(\"utf-8\")),\n",
             route,
         )
         # Output the drain or a signal cut short counts as cut.
