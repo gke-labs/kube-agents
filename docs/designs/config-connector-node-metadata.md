@@ -1,7 +1,7 @@
 # Config Connector node metadata: what a read returns
 
-**Status:** the rule below is in effect in kube-proxy for every kind in the table, and in the broker's
-MCP relay and the broker's own `kubectl` for `ContainerCluster` and `ContainerNodePool`.
+**Status:** the rule below is in effect for every kind in the table, in kube-proxy, the broker's MCP
+relay and the broker's own `kubectl`.
 
 ## Context
 
@@ -79,24 +79,33 @@ A Table of these kinds may have only the API server's Name column and the CRDs' 
 (Age, Ready, Status, Status Age), none of which reads spec. A Table with any other column is
 refused, so a printer column added to the CRD later can't carry a value in a cell. Each row may
 have no more cells than the Table has columns. The broker's paths read the printed table, so they
-also allow kubectl's `NAMESPACE` column (and, on the broker's `kubectl`, the label columns), and
-each row's cells must sit under those columns, one word each.
+also allow kubectl's `NAMESPACE` column (and, on the broker's `kubectl`, the label columns after the
+printer columns, in the order the read asked for them), and each row's cells must sit under those
+columns, one word each.
 
 A reply the path can't read is refused, not passed through. That means a body that isn't JSON,
 an object of some other kind, or any step on a metadata path of the wrong type. kube-proxy
 answers with a 502 Status (a watch ends with an ERROR event), as its Secret redaction does.
 
-The broker's `kubectl` can't redact every form a read takes, so on `ContainerCluster` and
-`ContainerNodePool` it refuses `describe`, output formats other than a table, `name`, `yaml`, `json`
-and (for `get`) `wide`, watches, `--sort-by` on a field other than name, namespace or creation time,
-`wait --for=jsonpath`, the verbosity flags `-v` and `--vmodule` (a verbose log prints each response
-whole), and arguments it can't read. A read counts as one of these two kinds when a word in it that
-isn't a flag names either kind, `gcp` or `all`, or when any word names their group, so a few reads of
-other objects are refused too. It reads the arguments as kubectl's flag parser does, so the token
-after a flag that takes a value is that flag's value. A help request passes, since kubectl then reads
-nothing. A raw read of their collections, which the broker's raw path rule admits for Config
-Connector groups, is parsed as JSON and redacted, and must name its kind. Output it can't read, or
-that was cut short, is withheld: the command's output is replaced by a note.
+The broker's `kubectl` can't redact every form a read takes, so on these kinds it refuses
+`describe`, output formats other than a table, `name`, `yaml`, `json` and (for `get`) `wide`,
+watches, `--sort-by` on a field other than name, namespace or creation time, `wait --for=jsonpath`,
+the verbosity flags `-v` and `--vmodule` (a verbose log prints each response whole), and arguments
+it can't read. It reads the arguments as kubectl's flag parser does, so the token after a flag that
+takes a value is that flag's value, not a resource word. A read counts as one of the kinds when a
+resource word in it names one of them, `gcp` or `all`, or when it reads from a file (`-f`, `-k`).
+A help request passes, since kubectl then reads nothing. A raw read of their collections, which the
+broker's raw path rule admits for Config Connector groups, is parsed as JSON and redacted, and must
+name its kind. The JSON or YAML output of any other `get` or `wait` that names one of the kinds' API
+groups is redacted the same way. Output it can't read, or that was cut short, is withheld: the
+command's output is replaced by a note.
+
+Both broker paths decide by the kinds' API groups. A word in one of those groups counts as one of
+the kinds unless it names another kind of that group in the same review (the record below lists
+them, with their short names), so the other kinds read as before. **A kind that a newer Config
+Connector adds to one of these groups is refused, in the forms above, until the review is run again
+and the record lists it.** An object of an unknown kind in one of the groups is withheld for the
+same reason.
 
 The rule is a list of kinds.
 
@@ -110,15 +119,18 @@ others, and why, are in `k8s-api-proxy/pkg/k8sapiproxy/testdata/kcc-instance-met
 kube-proxy's tests hold the table to.
 
 To review a newer Config Connector, run `hack/kcc-instance-metadata-sweep.py` on a checkout of it
-with `--check` against that file. It prints each candidate the record doesn't account for.
+with `--check` against that file. It prints each candidate the record doesn't account for, each
+other kind of the table's groups the record doesn't list, and each kind of the table whose CRD gives
+it a name the broker's word list doesn't derive. The broker's tables
+(`agents/platform/scripts/config_connector_metadata.py`) are held to the same record by its tests.
 
 ## Where it applies
 
 | Path             | Callers                                                             | Kinds                                      | Where                                                                                                                          |
 | ---------------- | ------------------------------------------------------------------- | ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------ |
 | kube-proxy       | `kubectl` in the shell sandbox and session pods                     | every kind in the table                    | `k8s-api-proxy/pkg/k8sapiproxy/nodemetadata.go`, on unless `KUBE_PROXY_REDACT_SECRETS` is false (the operator sets it to true) |
-| broker MCP relay | `get_k8s_resource` and `describe_k8s_resource` naming these kinds   | `ContainerCluster` and `ContainerNodePool` | `agents/platform/scripts/config_connector_metadata.py`, hooked in the broker's MCP relay for every caller                      |
-| broker `kubectl` | every caller of `/v1/exec`, a profile worker's `kubectl` among them | `ContainerCluster` and `ContainerNodePool` | `agents/platform/scripts/config_connector_metadata.py`, hooked in the broker's exec route for every caller                     |
+| broker MCP relay | `get_k8s_resource` and `describe_k8s_resource` naming these kinds   | every kind in the table                    | `agents/platform/scripts/config_connector_metadata.py`, hooked in the broker's MCP relay for every caller                      |
+| broker `kubectl` | every caller of `/v1/exec`, a profile worker's `kubectl` among them | every kind in the table                    | `agents/platform/scripts/config_connector_metadata.py`, hooked in the broker's exec route for every caller                     |
 
 kube-proxy asks the API server for JSON on these resources, with no content encoding. The
 caller keeps the view it asked for (a Table, PartialObjectMetadata or the object), always in its
