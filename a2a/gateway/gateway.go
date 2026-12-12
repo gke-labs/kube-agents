@@ -22,6 +22,7 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/lib/chatmsg"
 	"github.com/gke-labs/kube-agents/a2a/lib/chattext"
+	"github.com/gke-labs/kube-agents/a2a/memory"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 )
@@ -448,10 +449,15 @@ type Gateway struct {
 	// bucket's minter (tests: a mint that fails).
 	triggerMint func(ctx context.Context, taskID string, e capability.Entry) (capability.Ref, error)
 	// homeReporters post a schedule trigger's report to the install's home
-	// channel (scheduled_reports.go), the chat.notify routes of this term
+	// channel or the schedule's destination (reportRoute,
+	// schedule_destinations.go), the chat.notify routes of this term
 	// (SetHomeReporters); guarded by homeReportersMu.
 	homeReportersMu sync.Mutex
 	homeReporters   []homeReporter
+	// scheduleDestinationsFile is the operator's table of schedule
+	// destinations (schedule_destinations.go): ScheduleDestinationsFile
+	// when empty, unless a test points it at its own.
+	scheduleDestinationsFile string
 	// scheduledRetry is how long a terminal whose scheduled report failed
 	// to post waits before it is redelivered: scheduledPostRetryDelay, per
 	// gateway so a test can shorten it on its own.
@@ -484,6 +490,16 @@ type Gateway struct {
 	// resolvedScope reads the scope publisher's ConfigMap (SetResolvedScope);
 	// nil when none is configured.
 	resolvedScope resolvedScopeSource
+	// projectQueryFn, managedReposFn and projectReposFn stand in for the
+	// curator round trip and the two repository lists in tests
+	// (project_recall.go); nil uses the bus, /etc/gitops/managed_repos and
+	// /etc/gitops/project_repos.
+	projectQueryFn func(context.Context, memory.ProjectQueryRequest) (memory.MemoryQueryResponse, error)
+	managedReposFn func() ([]string, error)
+	projectReposFn func() ([]string, error)
+	// projectRecallPausedUntil is when the project recall may run again
+	// (UnixNano), after a round trip that timed out or found no curator.
+	projectRecallPausedUntil atomic.Int64
 	// schedules is the AgentSchedule watch the schedule check reads
 	// (SetScheduleSource, Config.ScheduleCheck); nil until armed, which
 	// answers every schedule submission unavailable while the check is on.
@@ -4489,6 +4505,13 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 				threadReportRead = seq
 			}
 		}
+	}
+	// A task to the project planner carries the project records its
+	// question recalls, kept to those whose sources its asker could already
+	// see (project_recall.go). Only a profile task the gateway holds a grant
+	// for qualifies; every miss attaches nothing.
+	if ts.Route != nil {
+		extra = append(extra, g.projectRecallParts(ctx, taskID, ts.Route.Profile, ts.Route.Scope, ts.Route.Tier, ts.Text, capRef != nil)...)
 	}
 	payload, err := submissionPayload(ts.Text, taskID, rec.ContextID, ts.Route, ts.ChangeRequested, extra...)
 	if err != nil {

@@ -140,7 +140,7 @@ func TestTheBrokerIdentityHoldsTurnEndsAndScheduleAsksAlone(t *testing.T) {
 // account leaves the revocation entry out rather than breaking the map.
 func TestACollidingBrokerServiceAccountLeavesTheRevocationEntryOut(t *testing.T) {
 	agent := identityTestAgent()
-	for _, sa := range []string{a2aVerifierName(agent), a2aSessionServiceAccountName(agent), "default"} {
+	for _, sa := range []string{a2aVerifierName(agent), a2aSessionServiceAccountName(agent), webConsoleServiceAccountName(agent), "default"} {
 		agent.Spec.Security = &agentv1alpha1.SecuritySpec{ServiceAccountName: sa}
 		for _, id := range a2aIdentities(agent) {
 			if id.user == a2aSessionRevocationsUser {
@@ -445,3 +445,26 @@ func TestTheBrokerRunsNoRevocationProcessWithoutSessionCredentials(t *testing.T)
 
 // a2aSysTestUser is sysIdentity's user.
 const a2aSysTestUser = "sys"
+
+// The web console's ServiceAccount carries its bus principal (#9208): no
+// profile or broker override may take the name, and no other identity is
+// keyed on it.
+func TestTheWebConsoleServiceAccountIsReservedAndKeysOnePrincipal(t *testing.T) {
+	agent := identityTestAgent()
+	sa := webConsoleServiceAccountName(agent)
+	if sa != agent.Name+"-web-console" {
+		t.Fatalf("webConsoleServiceAccountName = %q; the chart names it <agent>-web-console", sa)
+	}
+	if _, reserved := reservedProfileServiceAccounts(agent)[sa]; !reserved {
+		t.Errorf("%s is not in reservedProfileServiceAccounts, so a profile or a broker override could claim it", sa)
+	}
+	var keyed []string
+	for _, id := range a2aIdentities(agent) {
+		if id.serviceAccount == a2aServiceAccountName(agent.Namespace, sa) {
+			keyed = append(keyed, id.user)
+		}
+	}
+	if !slices.Equal(keyed, []string{a2aWebConsoleBusUser}) {
+		t.Errorf("principals keyed on %s = %v, want [%s]", sa, keyed, a2aWebConsoleBusUser)
+	}
+}

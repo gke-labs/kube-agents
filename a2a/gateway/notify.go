@@ -234,7 +234,13 @@ type Notifier struct {
 	// word, so a home shared or archived after it was learned receives no
 	// post; a check that cannot be made posts as before.
 	homeVerify func(ctx context.Context, home string) (refused string, err error)
-	poster     notifyPoster
+	// destinationVerify, when set, checks a schedule's destination before
+	// each post to it (schedule_destinations.go, checkDestination), and
+	// destinationUnchecked marks a backend with no such check (Teams). A
+	// route with neither posts to no destination.
+	destinationVerify    func(ctx context.Context, channel string) (refused string, err error)
+	destinationUnchecked bool
+	poster               notifyPoster
 	// backend names the route's backend on the posts it keeps
 	// (notify_refused.go): lib's NotifyPlatform name.
 	backend string
@@ -351,7 +357,7 @@ func NewTeamsNotifier(poster notifyPoster, home string, log *slog.Logger) (*Noti
 		log = slog.Default()
 	}
 	n := &Notifier{subject: lib.NotifySubjectTeams, home: home, poster: poster, log: log,
-		convPrefix: teamsKeyPrefix, backend: lib.NotifyPlatformTeams}
+		convPrefix: teamsKeyPrefix, backend: lib.NotifyPlatformTeams, destinationUnchecked: true}
 	n.threadOK = teamsThreadInHome
 	return n, nil
 }
@@ -506,6 +512,10 @@ type notifyJob struct {
 	// postConsole resolved it for the frame; "" when it named none. reply
 	// keeps the post under it.
 	rootTask string
+	// destination marks a scheduled report's post to its schedule's
+	// destination (postDestinationReport): home is then that channel, which
+	// passes checkDestination and not the home channel's check.
+	destination bool
 	// failed, when set, is handed the error behind a refusal just before the
 	// job is answered, so a requester in this process (postHomeReport) can
 	// read the error's type; the answer itself carries only its text.
@@ -895,7 +905,10 @@ func (n *Notifier) post(job notifyJob) {
 			return
 		}
 	}
-	if job.req.Conversation == "" && n.home == "" && job.home != "" && n.homeVerify != nil {
+	if job.destination && !n.checkDestination(job) {
+		return
+	}
+	if !job.destination && job.req.Conversation == "" && n.home == "" && job.home != "" && n.homeVerify != nil {
 		// One check per job, on the worker, for a home the file named: the
 		// CR's value is the install's word and is not checked.
 		ctx, cancel := context.WithTimeout(context.Background(), notifyHomeCheckTimeout)
@@ -962,7 +975,7 @@ func (n *Notifier) post(job notifyJob) {
 		}
 		if err != nil {
 			hint := ""
-			if job.req.Conversation == "" {
+			if job.req.Conversation == "" && !job.destination {
 				hint = n.homePostHint(err)
 			}
 			n.log.Error("notify post failed", "home", job.home, "thread", thread, "chunk", i+1, "err", err, "hint", hint)

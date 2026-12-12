@@ -123,6 +123,14 @@ global:
   # pulls from the mirror. (The fluent-bit logging sidecar follows
   # thirdPartyImageRegistry below).
   imageRegistry: ""
+  # On a release chart, the shipped profiles' persona and worker images render
+  # as repository:tag@sha256:<digest>, from the digests the release recorded
+  # (kube-agents.profileImage). Under imageRegistry the repository is rewritten
+  # to the mirror and the digest kept, which is right for a mirror that copies
+  # images byte for byte (make mirror-images does with crane or skopeo; its
+  # docker fallback changes digests). Set false for a mirror whose copies have
+  # other digests: those profiles then render by tag.
+  imageRegistryKeepsDigest: true
   # Registry prefix for images this project does not build (LiteLLM,
   # fluent-bit, the NATS bus's four images, GitHub token minter, Hindsight).
   # Empty leaves them on their upstream registries; set it only when the
@@ -881,11 +889,12 @@ litellm:
     # shadow, the default, saves and serves nothing. record also saves each
     # answer under cacheDir, for a trusted nightly (job.kind nightly) to
     # publish. replay serves saved answers instead of calling the model, for
-    # the replay lane (job.kind replay-lane) only, and needs allowServe: true
-    # as well; the schema refuses either of those two without the other, so
-    # one value set by mistake can't serve an answer. hack/ci-env.sh decides
-    # the mode (resolve_replay_shadow). cacheDir is one directory in the data
-    # volume, beside the proxy's logs/ and store/.
+    # the replay lane (job.kind replay-lane) and, with a non-empty serveCases,
+    # a pull request's run (job.kind presubmit, EVAL_REPLAY_PRESUBMIT), and
+    # needs allowServe: true as well; the schema refuses either of those two
+    # without the other, so one value set by mistake can't serve an answer.
+    # hack/ci-env.sh decides the mode (resolve_replay_shadow). cacheDir is one
+    # directory in the data volume, beside the proxy's logs/ and store/.
     mode: shadow
     cacheDir: /data/replay-cache
     allowServe: false
@@ -2786,8 +2795,9 @@ profiles:
   # (`agents/fleet-audit/persona`). It reads no cluster itself: each cluster's
   # checks run as a delegated `cluster` task, so the cluster profile must list
   # `unattended` for a scheduled run's children. Off by default; while on, the
-  # operator runs the compliance-audit-canary and fleet-consistency-drift-canary
-  # built-ins (shadow runs) on it.
+  # operator runs the compliance-audit-canary, ai-security-audit-canary,
+  # fleet-consistency-drift-canary and upgrade-retrospective-canary built-ins
+  # (shadow runs) on it.
   fleetAudit:
     enabled: false
     description: >-
@@ -2860,6 +2870,10 @@ profiles:
     lifecycle:
       activeDeadlineSeconds: 3000
       ttlSecondsAfterFinished: 600
+    # One at a time, on purpose. The real limit is the install's: unattended
+    # runs share the dispatcher slots its reserves leave (2 at the default
+    # ceiling), with fleet-audit's schedules among them. More here would let
+    # helper scripts fill those slots and starve fleet-audit's runs.
     concurrency: 1
     resources:
       requests:

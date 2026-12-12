@@ -1716,6 +1716,29 @@ class SubmitSuggestionTestCase(unittest.TestCase):
         self.assertEqual(out, raced["url"])
         self.assertEqual(self.broker.proposals[0]["title"], "t")
 
+    def test_a_draft_mode_refusal_is_not_taken_for_a_racing_run(self):
+        prepared = self.prepare()
+        self.edit(prepared)
+        opened = self.existing_proposal("platform-agent/scale-web")
+        # The forge opened the proposal ready for review and the broker refused:
+        # the lookup by branch finds the proposal this create just opened.
+        self.broker.create_fails_with = vcs_client.VcsError(
+            f"Proposal {opened['number']} is open and is not a draft. It is at {opened['url']}.",
+            code="DRAFT_NOT_MADE",
+        )
+        updates = len(self.broker.payloads("proposal-update"))
+        with mock.patch.object(submit_suggestion, "open_proposal", side_effect=[None, opened]):
+            with self.assertRaises(vcs_client.VcsError) as caught:
+                self.run_subject("submit", "--branch", "platform-agent/scale-web", "--title", "t", "--body", "b")
+        self.assertEqual(caught.exception.code, "DRAFT_NOT_MADE")
+        self.assertIn(opened["url"], str(caught.exception))
+        self.assertEqual(len(self.broker.payloads("proposal-update")), updates)
+
+    def test_the_draft_mode_code_is_the_brokers(self):
+        import vcs_broker
+
+        self.assertEqual(submit_suggestion.DRAFT_NOT_MADE_CODE, vcs_broker.DRAFT_NOT_MADE_CODE)
+
     def test_a_create_that_fails_for_another_reason_is_not_swallowed(self):
         prepared = self.prepare()
         self.edit(prepared)

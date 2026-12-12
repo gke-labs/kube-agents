@@ -58,7 +58,7 @@ ARG HERMES_AGENT_IMAGE=nousresearch/hermes-agent
 ARG ENVOY_VERSION=v1.39.6
 ARG ENVOY_IMAGE=envoyproxy/envoy
 ARG GOLANG_IMAGE=golang
-ARG GOLANG_VERSION=1.27-alpine
+ARG GOLANG_VERSION=1.27.5-alpine
 # The credential-proxy image's base: the Python the inventory already pins for
 # the shell sandbox, not the Hermes image. See the proxy-tools stage.
 ARG PYTHON_IMAGE=python
@@ -3438,9 +3438,8 @@ RUN set -eu; \
 # /opt outside the venv, mcp-remote's packages and the document skills' suites,
 # which stay. The comment above hermes-cleaned says why neither ships and where
 # each is left out; this is the check that sees this repository's own trees,
-# where a pattern dropped from .dockerignore would show. A `testdata` directory
-# is not a test here: this repository's fixtures ship, because an eval case has
-# the agent read one from the image.
+# where a pattern dropped from .dockerignore would show. A `testdata` or
+# `fixtures` directory is not a test here: their files ship.
 #
 # The same --build-check also reads the terminal tool's default call timeout out
 # of this Hermes (TERMINAL_TIMEOUT in tools/terminal_tool.py) and fails the build

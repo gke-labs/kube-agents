@@ -186,8 +186,9 @@ the broker also runs deterministic git risk classification (`proposal-risk-label
 
 A pull request that carries a label and no longer qualifies loses it when re-evaluated, which
 includes after the switch is turned back to `off` or if a pull request is retargeted. A change of
-switch value swaps one label for the other. While the autonomy dial is below Auto-merge,
-`kube-agents:auto-merge` is held back and a carried one comes off. The broker reads all of this
+switch value swaps one label for the other. While the autonomy dial is below Auto-merge, or
+[draft mode](/kube-agents/reference/security-and-iam/#draft-mode) is on, `kube-agents:auto-merge`
+is held back and a carried one comes off. The broker reads all of this
 itself, verifies the head commit SHA before and after applying labels, and refuses any caller request
 to add, remove, or create `kube-agents:*` auto-merge or `risk:*` labels.
 

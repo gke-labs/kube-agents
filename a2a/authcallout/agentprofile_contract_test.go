@@ -65,6 +65,8 @@ func TestTheOperatorsProfilesMapParses(t *testing.T) {
 		"gateway": "",
 		// The credential broker's revocation process.
 		"session-revocations": "",
+		// The web console server (#9208), unnarrowed, in CONSOLE.
+		"web-console": "",
 	}
 	for _, id := range m.Identities {
 		narrowing, ok := want[id.User]

@@ -97,6 +97,19 @@ type MCPServer struct {
 // calls and the next was refused.
 const ReasonMaxTurns = "max_turns"
 
+// The values of a failed read_file result's ErrorClass.
+const (
+	// ErrorClassMissing is a path that doesn't exist.
+	ErrorClassMissing = "missing"
+	// ErrorClassRefused is a read the file system's permissions, the tool
+	// policy or core-agent's permission gate refused, where the error says
+	// so in a form the harness can test (a sentinel, not its text).
+	ErrorClassRefused = "refused"
+	// ErrorClassOther is any other failure, a gate refusal with no
+	// sentinel included.
+	ErrorClassOther = "other"
+)
+
 // Event types, one JSON object per stdout line.
 const (
 	TypeInit       = "init"
@@ -134,6 +147,11 @@ type Event struct {
 	// reason the worker reports on its own (ReasonMaxTurns); empty for any
 	// other failure.
 	Reason string `json:"reason,omitempty"`
+	// ErrorClass is why a failed read_file result failed, as the harness
+	// read it from the tool's error (ErrorClassMissing, ErrorClassRefused,
+	// ErrorClassOther), for the worker's per-tool log line. Set on a failed
+	// read_file result alone; an older harness sets none.
+	ErrorClass string `json:"errorClass,omitempty"`
 	// Usage is set on the result: the turn's token counts.
 	Usage *Usage `json:"usage,omitempty"`
 	// Event is an event line's conversation event, opaque to the adapter.

@@ -515,6 +515,17 @@ check "unmirrored_third_party_images" {
   }
 }
 
+# A warning rather than a precondition: a release install with another image
+# tag still works, by tag. The chart pins the shipped profiles' persona and
+# worker images by the digests the release recorded only when the image tag is
+# the chart's appVersion (kube-agents.profileImage); image_tag is that tag.
+check "profile_images_pinned_by_digest" {
+  assert {
+    condition     = !local.kube_agents_chart_has_digests || contains(["", local.kube_agents_chart_app_version], var.image_tag)
+    error_message = "var.image_tag is ${var.image_tag}, but this chart is release ${local.kube_agents_chart_app_version} and records that release's profile image digests. The shipped profiles' persona and worker images will render by tag, not by digest. Set image_tag = \"${local.kube_agents_chart_app_version}\" to pin them."
+  }
+}
+
 # A warning rather than a precondition: an install that enables Slack before
 # the Slack app exists is a legitimate order of operations, and the empty keys
 # above keep the pod running until the tokens land. What is not legitimate is
@@ -1226,6 +1237,11 @@ locals {
   # The chart's own version, which the release states so the provider never
   # infers it (see helm_release.kube_agents) and the output hands on.
   kube_agents_chart_version = yamldecode(file("${local.kube_agents_chart_dir}/Chart.yaml")).version
+  # The chart's appVersion, and whether the chart records its release's
+  # profile image digests (the release stamp writes release-digests.yaml; a
+  # checkout of main has none). Read by check.profile_images_pinned_by_digest.
+  kube_agents_chart_app_version = tostring(yamldecode(file("${local.kube_agents_chart_dir}/Chart.yaml")).appVersion)
+  kube_agents_chart_has_digests = fileexists("${local.kube_agents_chart_dir}/release-digests.yaml")
 
   kube_agents_helm_values = [yamlencode({
     # Reaches every image this release pulls, including the two the chart

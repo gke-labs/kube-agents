@@ -16,7 +16,7 @@
 # Bases come from images.json, spelled the way Dockerfile.verifier spells them
 # so `make mirror-images` and the pinning there cover this build too.
 ARG GOLANG_IMAGE=golang
-ARG GOLANG_VERSION=1.27-alpine
+ARG GOLANG_VERSION=1.27.5-alpine
 ARG DISTROLESS_IMAGE=gcr.io/distroless/static
 ARG DISTROLESS_VERSION=nonroot
 

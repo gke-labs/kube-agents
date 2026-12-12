@@ -23,11 +23,15 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode"
+
+	"github.com/gke-labs/kube-agents/a2a/lib/chattext"
 )
 
 const testKey = "test-api-key"
@@ -1471,11 +1475,104 @@ func pageSnippet(t *testing.T, start, end string) string {
 func TestPageSkillPillsNeedAKnownSkill(t *testing.T) {
 	script := `const SKILL_BY_NAME = { "gke-cost-analysis": { name: "gke-cost-analysis", cat: "fleet", desc: "" } };
 const skillUsage = new Map([["custom-skill", {}]]);
-` + pageJS(t, "escapeHtml", "skillInfo", "linkLabelMisnamesHost", "renderInline") + `
+` + pageJS(t, "LABEL_IGNORABLE", "escapeHtml", "skillInfo", "linkLabelMisnamesHost", "renderInline") + `
 const pills = s => (renderInline(s).match(/class="skill-pill/g) || []).length;
 console.log(JSON.stringify([pills("costs $120/month"), pills("set $pod_name first"), pills("use $gke-cost-analysis now"), pills("ran $custom-skill")]));`
 	if got, want := runPageJS(t, script), "[0,0,1,1]"; got != want {
 		t.Errorf("skill pills for [dollar amount, shell variable, catalog skill, reported skill] = %s, want %s", got, want)
+	}
+}
+
+// TestPageLabelHostCheckMatchesTheGoRule: the page's linkLabelMisnamesHost
+// answers every case in the vector the Go rule is held to
+// (a2a/lib/chattext/testdata/label-host-cases.json), so a label that draws
+// one host and links another stays text in the console as in chat, a
+// character that draws nothing included (#9316).
+// TestPageIgnorableSetMatchesTheGoRule: the page's LABEL_IGNORABLE and
+// chattext.LabelIgnorable drop the same code points, every one of them, so a
+// Go or Node upgrade that moves one reader's Unicode tables can't let the two
+// drift apart unseen (#9316).
+func TestPageIgnorableSetMatchesTheGoRule(t *testing.T) {
+	var goSet []int
+	for r := rune(0); r <= unicode.MaxRune; r++ {
+		if (r < 0xD800 || r > 0xDFFF) && (r == '*' || r == '_' || r == '`' || chattext.LabelIgnorable(r)) {
+			goSet = append(goSet, int(r))
+		}
+	}
+	script := pageJS(t, "LABEL_IGNORABLE") + `
+const out = [];
+for (let r = 0; r <= 0x10ffff; r++) {
+  if (r >= 0xd800 && r <= 0xdfff) continue;
+  LABEL_IGNORABLE.lastIndex = 0;
+  if (LABEL_IGNORABLE.test(String.fromCodePoint(r))) out.push(r);
+}
+console.log(JSON.stringify(out));`
+	var jsSet []int
+	if err := json.Unmarshal([]byte(runPageJS(t, script)), &jsSet); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if !slices.Equal(goSet, jsSet) {
+		goOnly, jsOnly := diffSorted(goSet, jsSet), diffSorted(jsSet, goSet)
+		t.Errorf("the sets differ: Go only %U, page only %U (first 10 each)", firstRunes(goOnly), firstRunes(jsOnly))
+	}
+}
+
+func diffSorted(a, b []int) []int {
+	var out []int
+	for _, x := range a {
+		if _, found := slices.BinarySearch(b, x); !found {
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
+func firstRunes(xs []int) []rune {
+	var out []rune
+	for i, x := range xs {
+		if i == 10 {
+			break
+		}
+		out = append(out, rune(x))
+	}
+	return out
+}
+
+// TestPageLabelIgnorableIsWrittenAsRanges: the page's LABEL_IGNORABLE names
+// its characters as code-point ranges with the u flag, never as Unicode
+// properties or with the v flag: a property reads the reader's browser's
+// Unicode tables, and the v flag is a syntax error in older browsers that
+// stops the page's whole script. The set comparison runs in Node and can't
+// see either (#9316).
+func TestPageLabelIgnorableIsWrittenAsRanges(t *testing.T) {
+	decl := pageJS(t, "LABEL_IGNORABLE")
+	if strings.Contains(decl, `\p{`) || !strings.HasSuffix(strings.TrimSpace(decl), "/gu;") {
+		t.Errorf("LABEL_IGNORABLE = %s, want code-point ranges with the u flag", strings.TrimSpace(decl))
+	}
+}
+
+func TestPageLabelHostCheckMatchesTheGoRule(t *testing.T) {
+	raw, err := os.ReadFile("../../lib/chattext/testdata/label-host-cases.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := pageJS(t, "LABEL_IGNORABLE", "linkLabelMisnamesHost") + `
+const cases = ` + string(raw) + `;
+console.log(JSON.stringify(cases.map((c) => ({ name: c.name, want: c.misnames, got: linkLabelMisnamesHost(c.label, c.dest) }))));`
+	var got []struct {
+		Name      string `json:"name"`
+		Want, Got bool
+	}
+	if err := json.Unmarshal([]byte(runPageJS(t, script)), &got); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(got) < 10 {
+		t.Fatalf("the page answered %d cases", len(got))
+	}
+	for _, c := range got {
+		if c.Got != c.Want {
+			t.Errorf("%s: linkLabelMisnamesHost = %v, want %v (the Go rule's answer)", c.Name, c.Got, c.Want)
+		}
 	}
 }
 
@@ -1486,7 +1583,7 @@ console.log(JSON.stringify([pills("costs $120/month"), pills("set $pod_name firs
 func TestPageRendersMarkdownLinksInsideAndOutsideBold(t *testing.T) {
 	script := `const SKILL_BY_NAME = { "gke-cost-analysis": { name: "gke-cost-analysis", cat: "fleet", desc: "" } };
 const skillUsage = new Map();
-` + pageJS(t, "escapeHtml", "skillInfo", "linkLabelMisnamesHost", "renderInline") + `
+` + pageJS(t, "LABEL_IGNORABLE", "escapeHtml", "skillInfo", "linkLabelMisnamesHost", "renderInline") + `
 const cases = {
   boldLink: "**No pods in ` + "`kube-system`" + ` on [seeded-a](https://console.cloud.google.com/k/seeded-a?project=p&x=1) restarted.**",
   plainLink: "see [seeded-a](https://example.com/a) now",
