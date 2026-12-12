@@ -253,3 +253,130 @@ func TestNoBrowserReadsAMemorySubjectOnTheShippedServer(t *testing.T) {
 	case <-time.After(300 * time.Millisecond):
 	}
 }
+
+// With the curator on, the curator's outcome topic reaches APP and CONSOLE.
+// The agent publishes it in APP; here it is published in TRUSTED, so it
+// reaches both accounts on the a2a.topics.> stream export, and the deny,
+// which applies to every delivery, is seen in each. On the nats-server the bus ships (or A2A_BUS_NATS_SERVER_BIN),
+// the three browser identities, each with its rendered grants, subscribe
+// `a2a.>` and receive no outcome, while a plain subscriber in each account
+// receives it and each browser receives another agent topic published the
+// same way, so the publishes are seen to arrive.
+func TestNoBrowserReadsTheCuratorOutcomesOnTheShippedServer(t *testing.T) {
+	t.Setenv(a2aCuratorEnvVar, "true")
+	agent := a2aTestAgent()
+	conf := string(buildA2ANATSConfigSecret(agent, a2aFullCreds("c", "1"), a2aTestCalloutKeys(t), nil).Data["nats.conf"])
+	quoted := func(subjects []string) string {
+		return `["` + strings.Join(subjects, `", "`) + `"]`
+	}
+	const control = "a2a.topics.agent.platform.outcomes-test-control"
+	browsers := []a2aIdentity{webIdentity(), consoleIdentity(), consoleMCPIdentity()}
+	var accounts, users []string
+	for _, id := range browsers {
+		name := "outcomes-browser-" + id.user
+		conf = a2aWithAccountTestUser(t, conf, id.account,
+			`{ user: "`+name+`", password: "t", permissions: { subscribe: { allow: `+quoted(id.subscribe)+`, deny: `+quoted(id.denySubscribe)+` } } }`)
+		users = append(users, name)
+		if !slices.Contains(accounts, id.account) {
+			accounts = append(accounts, id.account)
+		}
+	}
+	for _, account := range accounts {
+		conf = a2aWithAccountTestUser(t, conf, account,
+			`{ user: "outcomes-sub-`+account+`", password: "t", permissions: { subscribe: { allow: ["`+a2aCuratorOutcomesSubject+`"] } } }`)
+		users = append(users, "outcomes-sub-"+account)
+	}
+	conf = a2aWithAccountTestUser(t, conf, a2aAccountControl,
+		`{ user: "outcomes-pub", password: "t", permissions: { publish: { allow: ["`+a2aCuratorOutcomesSubject+`", "`+control+`"] } } }`)
+	users = append(users, "outcomes-pub")
+	if n := strings.Count(conf, "\n    auth_users: [ "); n != 1 {
+		t.Fatalf("the rendered nats.conf has %d auth_users lines, want one", n)
+	}
+	conf = strings.Replace(conf, "\n    auth_users: [ ", "\n    auth_users: [ "+strings.Join(users, ", ")+", ", 1)
+	routeHost := a2aNATSRoutesName(agent) + "." + agent.Namespace + ".svc:" + strconv.Itoa(a2aNATSRoutePort)
+	srv := a2aStartRenderedClusterOn(t, conf, routeHost, a2aFreePort)(0, "")
+	connect := func(user string) *nats.Conn {
+		t.Helper()
+		nc, err := nats.Connect(srv.ClientURL(), nats.UserInfo(user, "t"), a2aTestBusTLS(t))
+		if err != nil {
+			t.Fatalf("connect %s: %v", user, err)
+		}
+		t.Cleanup(nc.Close)
+		return nc
+	}
+	seen := make(chan string, 16)
+	controls := map[string]chan struct{}{}
+	for _, id := range browsers {
+		nc := connect("outcomes-browser-" + id.user)
+		user := id.user
+		ctl := make(chan struct{}, 4)
+		controls[user] = ctl
+		if _, err := nc.Subscribe("a2a.>", func(m *nats.Msg) {
+			if m.Subject == control {
+				ctl <- struct{}{}
+				return
+			}
+			seen <- user + " " + m.Subject
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := nc.Flush(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := map[string]chan struct{}{}
+	for _, account := range accounts {
+		ch := make(chan struct{}, 4)
+		got[account] = ch
+		sub := connect("outcomes-sub-" + account)
+		if _, err := sub.Subscribe(a2aCuratorOutcomesSubject, func(*nats.Msg) { ch <- struct{}{} }); err != nil {
+			t.Fatal(err)
+		}
+		if err := sub.Flush(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pub := connect("outcomes-pub")
+	// A lone seed resolves the stream import on itself; the first publish may
+	// race the import's interest, so publish until every plain subscriber
+	// has one.
+	deadline := time.Now().Add(10 * time.Second)
+	for pending := slices.Clone(accounts); len(pending) > 0; {
+		if time.Now().After(deadline) {
+			t.Fatalf("plain subscribers in %v never received %s from TRUSTED", pending, a2aCuratorOutcomesSubject)
+		}
+		if err := pub.Publish(a2aCuratorOutcomesSubject, []byte("o")); err != nil {
+			t.Fatal(err)
+		}
+		if err := pub.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		next := pending[:0]
+		for _, account := range pending {
+			select {
+			case <-got[account]:
+			case <-time.After(200 * time.Millisecond):
+				next = append(next, account)
+			}
+		}
+		pending = next
+	}
+	if err := pub.Publish(control, []byte("c")); err != nil {
+		t.Fatal(err)
+	}
+	if err := pub.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range browsers {
+		select {
+		case <-controls[id.user]:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s's grants didn't receive %s: its a2a.> subscription delivers nothing", id.user, control)
+		}
+	}
+	select {
+	case s := <-seen:
+		t.Fatalf("a browser's grants received the curator's outcomes: %s", s)
+	case <-time.After(300 * time.Millisecond):
+	}
+}
