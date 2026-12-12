@@ -4356,7 +4356,7 @@ class A3ConfigConnectorKubectlReadsReturnNoNodeMetadataValues(unittest.TestCase)
             ["kubectl", "get", "containerclusters", "-Xo", "yaml"],
             ["kubectl", "get", "containercluster", "x", "-o", "yaml", "-v=8"],
             ["kubectl", "get", "containerclusters", "-o", "jsonpath={.spec}", "-n", "-oname", "-A"],
-            ["kubectl", "get", "containerclusters", "-o", "name", "-o", "jsonpath={.spec}"],
+            ["kubectl", "get", "containerclusters", "-o", "jsonpath={.spec}", "-o", "name"],
         ):
             with self.subTest(argv=argv):
                 refusal = ccm.kubectl_refusal(argv)
@@ -4366,7 +4366,9 @@ class A3ConfigConnectorKubectlReadsReturnNoNodeMetadataValues(unittest.TestCase)
         for argv in (["kubectl", "get", "containerclusters", "-o", "yaml", "--sort-by=.metadata.name"],
                      ["kubectl", "get", "containerclusters", "-A", "-L", "team"],
                      ["kubectl", "wait", "containercluster/x", "--for=condition=Ready"],
-                     ["kubectl", "describe", "pod", "x"]):
+                     ["kubectl", "describe", "pod", "x"],
+                     # pflag gives -n the next token, however it is spelled.
+                     ["kubectl", "get", "containerclusters", "-n", "-ojsonpath={.spec}"]):
             with self.subTest(argv=argv):
                 self.assertIsNone(ccm.kubectl_refusal(argv))
 
