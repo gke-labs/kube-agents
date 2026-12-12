@@ -409,6 +409,29 @@ class CollectFieldCarryTest(_LaneFixture):
         self.assertIn("16", later["builds"])
         self.assertEqual(parse_z(later["read_at"]), NOW + vc.RETRY_AFTER + timedelta(minutes=1))
 
+    def test_a_failed_first_read_waits_out_the_retry_window(self):
+        # No usable prior and a failed read (the lane's first weekend): bar is None, and that must not skip the window.
+        self.add(JOB, 16, cases={"a": passes(2)})
+        self.bucket.fail_cp.add(f"{LOGS}/{JOB}/16/artifacts")
+        failed = self.field()
+        self.assertTrue(failed["error"])
+        self.bucket.fail_cp.clear()
+        self.bucket.calls.clear()
+        field = self.field(prior=failed, now=NOW + vc.RETRY_AFTER - timedelta(minutes=1))
+        self.assertEqual(field, failed)
+        self.assertEqual(self.copies(), [])
+
+    def test_a_failed_read_under_an_old_bar_waits_out_the_retry_window(self):
+        self.add(JOB, 16, cases={"a": passes(2)})
+        self.bucket.fail_cp.add(f"{LOGS}/{JOB}/16/artifacts")
+        failed = self.field(prior=self.prior)
+        self.bucket.fail_cp.clear()
+        self.bucket.calls.clear()
+        with mock.patch.object(vcl, "PASS_FRACTION", (9, 10)):
+            field = self.field(prior=failed, now=NOW + vc.RETRY_AFTER - timedelta(minutes=1))
+        self.assertEqual(field, failed)
+        self.assertEqual(self.copies(), [])
+
     def test_the_retry_window_is_an_hour(self):
         self.assertEqual(vc.RETRY_AFTER, timedelta(hours=1))
 
