@@ -628,7 +628,11 @@ type taskStepState struct {
 	// statusSeen is, per task, the newest status write (Events.statusSeq)
 	// already shown on a step, so a status line or late notice is shown
 	// once (statusNotices).
-	statusSeen           map[string]uint64
+	statusSeen map[string]uint64
+	// windowLeft counts, per trimmed text, the send window's notices
+	// (notices) not yet matched on a step: each hides one copy of itself,
+	// so a later notice that repeats it word for word still shows.
+	windowLeft           map[string]int
 	startedAt            time.Time
 	prevReportedSteps    int
 	lastReportedSteps    int
@@ -2063,6 +2067,12 @@ func (b *NATSBus) statusNoticesLocked(st *taskStepState, root TaskRef) []string 
 	if st.statusSeen == nil {
 		st.statusSeen = map[string]uint64{}
 	}
+	if st.windowLeft == nil {
+		st.windowLeft = map[string]int{}
+		for _, n := range st.notices {
+			st.windowLeft[strings.TrimSpace(n)]++
+		}
+	}
 	var out []string
 	seen := map[string]bool{}
 	for _, ref := range tasks {
@@ -2084,12 +2094,17 @@ func (b *NATSBus) statusNoticesLocked(st *taskStepState, root TaskRef) []string 
 		}
 		newest = max(newest, lineSeq)
 		for _, n := range notices {
-			// One the send window already returned (st.notices) isn't shown
-			// again.
-			if n.seq > shown && !slices.Contains(st.notices, strings.TrimSpace(n.text)) {
-				out = append(out, n.text)
+			if n.seq <= shown {
+				continue
 			}
 			newest = max(newest, n.seq)
+			// The copy the send window already returned (st.notices) isn't
+			// shown again; a later repeat of it is.
+			if text := strings.TrimSpace(n.text); st.windowLeft[text] > 0 {
+				st.windowLeft[text]--
+				continue
+			}
+			out = append(out, n.text)
 		}
 		st.statusSeen[ref.TaskID] = newest
 	}

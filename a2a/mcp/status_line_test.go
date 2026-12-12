@@ -398,6 +398,25 @@ func TestASendWindowNoticeIsNotShownAgain(t *testing.T) {
 	}
 }
 
+// The send window's notice hides only the copy the window returned: a
+// later notice that repeats it word for word, such as a second steering
+// acknowledgement, still shows on a step.
+func TestARepeatOfASendWindowNoticeStillShows(t *testing.T) {
+	e := statusEvents(t, "tok")
+	b := &NATSBus{events: e}
+	ack := "✏️ steering sent — task task-a has shown nothing on its event stream yet"
+	st := &taskStepState{token: "tok", notices: []string{ack}}
+	root := TaskRef{Addressee: "cluster", TaskID: "task-a"}
+	put(e, "tok", ConsoleOutFrame{MessageID: "n-1", Text: ack})
+	if got := b.statusNoticesLocked(st, root); len(got) != 0 {
+		t.Fatalf("the send window's own copy showed again: %q", got)
+	}
+	put(e, "tok", ConsoleOutFrame{MessageID: "n-2", Text: ack})
+	if got := b.statusNoticesLocked(st, root); len(got) != 1 || got[0] != ack {
+		t.Fatalf("step notices = %q, want the repeat once", got)
+	}
+}
+
 // quoteLines drops a trailing newline before quoting, and the send-window
 // check compares trimmed text, as noticeText trims what the window kept.
 func TestQuotingAndTheTrimmedSendWindowCheck(t *testing.T) {
