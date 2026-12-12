@@ -505,8 +505,8 @@ class RenderNotesTest(unittest.TestCase):
         )
         self.assertIn("The document has 1 statement about", notes)
         self.assertIn(
-            "- `CVE-2026-11111` in `platform-agent`: not affected (`vulnerable_code_not_in_execute_path`). "
-            "`The image never starts the affected daemon.`",
+            "- `CVE-2026-11111` in `platform-agent`: not affected (`vulnerable_code_not_in_execute_path`).\n\n"
+            "  The image never starts the affected daemon.",
             notes,
         )
         self.assertNotIn("No OpenVEX statement applies", notes)
@@ -519,15 +519,33 @@ class RenderNotesTest(unittest.TestCase):
         self.assertNotIn(bundle, self._notes([NOT_AFFECTED], refs))
 
     def test_statement_text_is_not_read_as_markdown(self):
-        text = "Upgrade @babel/traverse, see #12 <!-- and the rest"
+        text = r"Upgrade @babel/traverse *v1* _x_ ~2~ [link](u) & #12 <!-- <tag> > quote \end"
         notes = self._notes([dict(AFFECTED, action_statement=text)], self.ALL_REFS)
-        self.assertIn(f"affected, no upstream fix. `{text}`\n", notes)
-        # Outside a code span the text appears nowhere.
-        self.assertEqual(notes.count("@babel/traverse"), 1)
-        self.assertEqual(notes.count("<!--"), 1)
-        self.assertIn("### Known Issues", notes.split("<!--")[1])
+        self.assertIn(
+            "affected, no upstream fix.\n\n"
+            r"  Upgrade &#64;babel/traverse \*v1\* \_x\_ \~2\~ \[link\](u) &amp; &#35;12 &lt;!-- &lt;tag&gt; &gt; quote \\end"
+            "\n",
+            notes,
+        )
+        # Raw unescaped triggers never appear in the rendered notes.
+        self.assertNotIn("@babel/traverse", notes)
+        self.assertNotIn("#12", notes)
+        self.assertNotIn("<!--", notes)
+        self.assertIn("### Known Issues", notes.split("&lt;!--")[1])
 
-    def test_text_from_a_document_with_a_backtick_stays_inside_its_code_span(self):
+    def test_leading_block_markers_are_escaped_in_subparagraph(self):
+        for raw, expected in (
+            ("- list item", r"\- list item"),
+            ("+ plus item", r"\+ plus item"),
+            ("---", r"\---"),
+            ("1. ordered item", r"1\. ordered item"),
+            ("2) paren item", r"2\) paren item"),
+            ("~~~note", r"\~\~\~note"),
+        ):
+            notes = self._notes([dict(AFFECTED, action_statement=raw)], self.ALL_REFS)
+            self.assertIn(f"affected, no upstream fix.\n\n  {expected}\n", notes)
+
+    def test_text_from_a_document_with_a_backtick_is_escaped_in_prose(self):
         # The validator refuses a backtick, but the notes are rendered from the
         # document, and a document is whatever is in the dist directory.
         document = {
@@ -541,9 +559,9 @@ class RenderNotesTest(unittest.TestCase):
             ]
         }
         notes = release_vex.render_notes(VERSION, REPO, document, [])
-        self.assertIn("fix. ``close ` then @someone and a second line``\n", notes)
+        self.assertIn("fix.\n\n  close \\` then &#64;someone and a second line\n", notes)
         ends = dict(document["statements"][0], action_statement="ends with `")
-        self.assertIn("fix. `` ends with ` ``\n", release_vex.render_notes(VERSION, REPO, {"statements": [ends]}, []))
+        self.assertIn("fix.\n\n  ends with \\`\n", release_vex.render_notes(VERSION, REPO, {"statements": [ends]}, []))
 
     def test_one_file_is_singular(self):
         notes = self._notes([], [], assets=["k8s-operator-0.3.0.spdx.json"])
@@ -564,8 +582,8 @@ class RenderNotesTest(unittest.TestCase):
         notes = self._notes([AFFECTED, NOT_AFFECTED], refs + _refs(("platform-agent", REGISTRY, DIGEST_A)))
         self.assertIn("The document has 2 statements about", notes)
         self.assertIn(
-            "- `GHSA-2c3f-4g5h-6j7m` in `k8s-operator`, `web-console`: affected, no upstream fix. "
-            "`No upstream fix exists. Keep the console behind the cluster's ingress policy.`",
+            "- `GHSA-2c3f-4g5h-6j7m` in `k8s-operator`, `web-console`: affected, no upstream fix.\n\n"
+            "  No upstream fix exists. Keep the console behind the cluster's ingress policy.",
             notes,
         )
 
