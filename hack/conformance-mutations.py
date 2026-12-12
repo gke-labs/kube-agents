@@ -2394,6 +2394,28 @@ MUTATIONS: list[Mutation] = [
         'read output the drain or a signal cut short as whole',
     ),
     Mutation(
+        'A3-kcc-kubectl-verbosity-admitted',
+        'agents/platform/scripts/config_connector_metadata.py',
+        ('    if flags.verbose:\n        return REFUSED_KUBECTL_VERBOSITY\n',
+         '    if False:\n        return REFUSED_KUBECTL_VERBOSITY\n'),
+        'test_A3_forms_that_cant_be_redacted_are_refused',
+        'admit -v on a read of the two kinds, whose verbose log prints each response body on stderr',
+    ),
+    Mutation(
+        'A3-kcc-kubectl-detached-value-read-as-flag',
+        'agents/platform/scripts/config_connector_metadata.py',
+        ('            index += 2 if took else 1\n', '            index += 1\n'),
+        'test_A3_forms_that_cant_be_redacted_are_refused',
+        'read the token pflag gives a flag as its value as a flag of its own, so -n -oname hides -o jsonpath',
+    ),
+    Mutation(
+        'A3-kcc-kubectl-second-output-kept',
+        'agents/platform/scripts/config_connector_metadata.py',
+        ('            if self._outputs > 1:\n', '            if False:\n'),
+        'test_A3_forms_that_cant_be_redacted_are_refused',
+        'keep the last of two output formats instead of refusing them',
+    ),
+    Mutation(
         'A3-kcc-table-namespace-column-read-as-kind',
         'agents/platform/scripts/config_connector_metadata.py',
         ('        word = 1 if COLUMN_GAP.split(lines[0].strip())[0].strip() == "NAMESPACE" else 0\n',

@@ -979,6 +979,16 @@ class ExecConfigConnectorTest(unittest.TestCase):
                     self.assertEqual((403, rule), (status, body.get("rule")), body)
                     self.assertFalse(ran.exists())
 
+    def test_a_verbose_read_and_a_format_behind_a_detached_value_are_refused_before_they_run(self):
+        ran = Path(self.temp_dir.name) / "kubectl-ran"
+        self.kubectl_that(f"touch '{ran}'")
+        for argv in (["kubectl", "get", "containercluster", "c", "-o", "yaml", "-v=8"],
+                     ["kubectl", "get", "containerclusters", "-o", "jsonpath={.spec}", "-n", "-oname", "-A"]):
+            with self.subTest(argv=argv):
+                status, body = self.exec_as(credential_proxy.CALLER_ROLE_SHELL, argv)
+                self.assertEqual((403, config_connector_metadata.RULE), (status, body.get("rule")), body)
+                self.assertFalse(ran.exists())
+
     def test_other_reads_run_and_come_back_as_they_came(self):
         args = self.recorded("pods\n")
         status, body = self.exec_as(self.ROLES[1], ["kubectl", "get", "pods", "--no-headers"])

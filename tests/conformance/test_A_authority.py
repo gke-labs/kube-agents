@@ -4354,6 +4354,9 @@ class A3ConfigConnectorKubectlReadsReturnNoNodeMetadataValues(unittest.TestCase)
             ["kubectl", "get", "containerclusters", "--sort-by=.spec.nodeConfig.metadata.k"],
             ["kubectl", "wait", "containercluster/x", "--for=jsonpath={.spec.nodeConfig.metadata.k}=v"],
             ["kubectl", "get", "containerclusters", "-Xo", "yaml"],
+            ["kubectl", "get", "containercluster", "x", "-o", "yaml", "-v=8"],
+            ["kubectl", "get", "containerclusters", "-o", "jsonpath={.spec}", "-n", "-oname", "-A"],
+            ["kubectl", "get", "containerclusters", "-o", "name", "-o", "jsonpath={.spec}"],
         ):
             with self.subTest(argv=argv):
                 refusal = ccm.kubectl_refusal(argv)

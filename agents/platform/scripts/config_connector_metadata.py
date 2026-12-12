@@ -571,9 +571,39 @@ KUBECTL_SORT_KEYS = frozenset(
     for spelling in (field, "." + field, "{." + field + "}", "{" + field + "}")
 )
 # pflag's shorthands, for the three verbs: those that take a value, and the
-# boolean ones. A shorthand in neither set makes the argv unreadable.
-KUBECTL_VALUE_SHORTHANDS = frozenset("olLnsvfk")
+# boolean ones. A shorthand in neither set makes the argv unreadable. `-v`
+# (klog's verbosity) is in neither: it is refused (KUBECTL_VERBOSITY_FLAGS).
+KUBECTL_VALUE_SHORTHANDS = frozenset("olLnsfk")
 KUBECTL_BOOLEAN_SHORTHANDS = frozenset("ARwh")
+KUBECTL_HELP_SHORTHAND = "h"
+KUBECTL_HELP_FLAG = "--help"
+# klog's verbosity flags. At level 8 and above client-go logs each response
+# body on stderr, which the broker returns as it came.
+KUBECTL_VERBOSITY_FLAGS = frozenset({"-v", "--v", "--vmodule"})
+# The long flags of kubectl get and wait, and kubectl's global ones, that take
+# a value or are boolean (k8s.io/kubectl v0.37). pflag gives a value-taking
+# flag written without `=` the next token, whatever it looks like. A long flag
+# in none of these sets, or in KUBECTL_READ_FLAGS below, makes the argv
+# unreadable.
+KUBECTL_VALUE_FLAGS = frozenset(
+    {
+        "--namespace", "--context", "--cluster", "--kubeconfig", "--server", "--user", "--token",
+        "--request-timeout", "--cache-dir", "--certificate-authority", "--client-certificate",
+        "--client-key", "--tls-server-name", "--username", "--password", "--kuberc", "--profile",
+        "--profile-output", "--log-flush-frequency",
+        "--selector", "--field-selector", "--filename", "--kustomize", "--chunk-size",
+        "--subresource", "--timeout",
+    }
+)
+KUBECTL_BOOLEAN_FLAGS = frozenset(
+    {
+        "--insecure-skip-tls-verify", "--disable-compression", "--match-server-version",
+        "--warnings-as-errors",
+        "--all-namespaces", "--ignore-not-found", "--show-managed-fields", "--server-print",
+        "--recursive", "--allow-missing-template-keys", "--output-watch-events", "--all", "--local",
+    }
+)
+KUBECTL_END_OF_FLAGS = "--"
 KUBECTL_WATCH_FLAGS = frozenset({"--watch", "--watch-only"})
 KUBECTL_WATCH_SHORTHAND = "w"
 KUBECTL_TEMPLATE_FLAG = "--template"
@@ -632,6 +662,11 @@ REFUSED_KUBECTL_WAIT = (
     "kubectl wait --for=jsonpath is refused for Config Connector clusters and node pools, since "
     "its answer can tell a node metadata value. Wait for a condition instead.",
 )
+REFUSED_KUBECTL_VERBOSITY = (
+    RULE,
+    "kubectl -v, --v and --vmodule are refused for Config Connector clusters and node pools, since "
+    "a verbose log prints each response whole.",
+)
 REFUSED_KUBECTL_ARGUMENTS = (
     RULE,
     "kubectl reads of Config Connector clusters and node pools are refused when the broker can't "
@@ -642,9 +677,10 @@ REFUSED_KUBECTL_ARGUMENTS = (
 class KubectlFlags:
     """The flags of a kubectl get, describe or wait argv this module reads.
 
-    Every token is read as a flag when it looks like one, also one that pflag
-    may take as the value of the flag before it: a misreading then refuses
-    more, never less.
+    The argv is walked as pflag walks it: a value-taking flag written without
+    `=` takes the next token as its value, whatever it looks like, and `--`
+    ends the flags. A flag this doesn't know, a second output format, or a
+    value-taking flag with no value makes the argv unreadable.
     """
 
     def __init__(self, argv: list[str]) -> None:
@@ -660,50 +696,84 @@ class KubectlFlags:
         self.show_kind = False
         self.show_labels = False
         self.label_columns: list[str] = []
+        self.verbose = False
+        self.help = False
+        # Indexes in the argv of the --no-headers flags (not of a value spelled so).
+        self.no_headers_at: list[int] = []
+        self._outputs = 0
         tokens = command_policy.kubectl_canonical_flag_names(argv)
-        for index, token in enumerate(tokens[1:], start=1):
+        index = 1
+        while index < len(tokens):
+            token = tokens[index]
             following = tokens[index + 1] if index + 1 < len(tokens) else None
+            if token == KUBECTL_END_OF_FLAGS:
+                break
+            took = False
             if token.startswith("--"):
-                self._long(token, following)
+                took = self._long(token, following, index)
             elif token.startswith("-") and len(token) > 1:
-                self._shorthands(token[1:], following)
+                took = self._shorthands(token[1:], following)
+            index += 2 if took else 1
 
-    def _long(self, token: str, following: str | None) -> None:
+    def _long(self, token: str, following: str | None, index: int) -> bool:
+        """Read one long flag; whether it took the next token as its value."""
         name, separator, value = token.partition("=")
-        if name in KUBECTL_READ_FLAGS:
+        if name in KUBECTL_VERBOSITY_FLAGS:
+            self.verbose = True
+            return not separator and following is not None
+        if name in KUBECTL_READ_FLAGS or name in KUBECTL_VALUE_FLAGS:
             if not separator:
                 if following is None:
                     raise Unreadable(f"{name} has no value")
                 value = following
-            self._value(name, value)
-        elif name in KUBECTL_BOOLEAN_READ_FLAGS:
-            on = True
-            if separator:
-                if value in TRUE_WORDS:
-                    on = True
-                elif value in FALSE_WORDS:
-                    on = False
-                else:
-                    raise Unreadable(f"{name} takes true or false")
-            if name in KUBECTL_WATCH_FLAGS:
-                # Any spelling, even `=false`: no read of the two kinds needs one.
-                self.watch = True
-            elif name == KUBECTL_NO_HEADERS_FLAG:
-                self.no_headers = on
-            elif name == KUBECTL_SHOW_KIND_FLAG:
-                self.show_kind = on
-            else:
-                self.show_labels = on
+            if name in KUBECTL_READ_FLAGS:
+                self._value(name, value)
+            return not separator
+        if name == KUBECTL_HELP_FLAG:
+            self.help = self._boolean(name, separator, value)
+            return False
+        if name in KUBECTL_BOOLEAN_FLAGS:
+            self._boolean(name, separator, value)
+            return False
+        if name not in KUBECTL_BOOLEAN_READ_FLAGS:
+            raise Unreadable(f"unknown flag {name}")
+        on = self._boolean(name, separator, value)
+        if name in KUBECTL_WATCH_FLAGS:
+            # Any spelling, even `=false`: no read of the two kinds needs one.
+            self.watch = True
+        elif name == KUBECTL_NO_HEADERS_FLAG:
+            self.no_headers = on
+            self.no_headers_at.append(index)
+        elif name == KUBECTL_SHOW_KIND_FLAG:
+            self.show_kind = on
+        else:
+            self.show_labels = on
+        return False
 
-    def _shorthands(self, cluster: str, following: str | None) -> None:
+    @staticmethod
+    def _boolean(name: str, separator: str, value: str) -> bool:
+        if not separator or value in TRUE_WORDS:
+            return True
+        if value in FALSE_WORDS:
+            return False
+        raise Unreadable(f"{name} takes true or false")
+
+    def _shorthands(self, cluster: str, following: str | None) -> bool:
+        """Read one cluster of shorthands; whether it took the next token as a value."""
         for position, letter in enumerate(cluster):
             if letter in KUBECTL_BOOLEAN_SHORTHANDS:
                 if letter == KUBECTL_WATCH_SHORTHAND:
                     self.watch = True
+                elif letter == KUBECTL_HELP_SHORTHAND:
+                    self.help = True
                 continue
+            if "-" + letter in KUBECTL_VERBOSITY_FLAGS:
+                self.verbose = True
+                return position + 1 == len(cluster) and following is not None
             if letter not in KUBECTL_VALUE_SHORTHANDS:
                 raise Unreadable(f"unknown shorthand -{letter}")
             rest = cluster[position + 1:]
+            took = False
             if rest.startswith("="):
                 value = rest[1:]
             elif rest:
@@ -711,14 +781,19 @@ class KubectlFlags:
             elif following is None:
                 raise Unreadable(f"-{letter} has no value")
             else:
-                value = following
+                value, took = following, True
             for name, shorthand in KUBECTL_READ_FLAGS.items():
                 if shorthand == letter:
                     self._value(name, value)
-            return
+            return took
+        return False
 
     def _value(self, name: str, value: str) -> None:
         if name == "--output":
+            # pflag keeps the last one; two are refused rather than judged.
+            self._outputs += 1
+            if self._outputs > 1:
+                raise Unreadable("more than one output format")
             self.output = value
         elif name == "--label-columns":
             self.label_columns.extend(part.strip() for part in value.split(","))
@@ -789,12 +864,17 @@ def kubectl_refusal(argv: list[str]) -> tuple[str, str] | None:
     verb = _kubectl_verb(argv)
     if verb is None or not kubectl_reaches(argv):
         return None
-    if verb == KUBECTL_DESCRIBE:
-        return REFUSED_KUBECTL_DESCRIBE
     try:
         flags = KubectlFlags(argv)
     except Unreadable:
-        return REFUSED_KUBECTL_ARGUMENTS
+        return REFUSED_KUBECTL_DESCRIBE if verb == KUBECTL_DESCRIBE else REFUSED_KUBECTL_ARGUMENTS
+    if flags.help:
+        # kubectl prints its usage and reads nothing.
+        return None
+    if verb == KUBECTL_DESCRIBE:
+        return REFUSED_KUBECTL_DESCRIBE
+    if flags.verbose:
+        return REFUSED_KUBECTL_VERBOSITY
     if flags.watch:
         return REFUSED_KUBECTL_WATCH
     if flags.template or flags.output_format not in KUBECTL_FORMATS[verb]:
@@ -814,7 +894,7 @@ def _kubectl_table(argv: list[str]) -> KubectlFlags | None:
         flags = KubectlFlags(argv)
     except Unreadable:
         return None
-    if flags.raw or flags.output_format not in KUBECTL_TABLE_FORMATS:
+    if flags.help or flags.verbose or flags.raw or flags.output_format not in KUBECTL_TABLE_FORMATS:
         return None
     return flags
 
@@ -834,8 +914,8 @@ def kubectl_argv(argv: list[str]) -> tuple[list[str], bool]:
         return argv, False
     import command_policy  # lazy: keeps the MCP half importable on its own
 
-    canonical = command_policy.kubectl_canonical_flag_names(argv)
-    kept = [token for token, name in zip(argv, canonical) if name.partition("=")[0] != KUBECTL_NO_HEADERS_FLAG]
+    dropped = set(flags.no_headers_at)
+    kept = [token for index, token in enumerate(argv) if index not in dropped]
     end = kept.index("--") if "--" in kept else len(kept)
     return kept[:end] + [KUBECTL_SHOW_KIND_FLAG] + kept[end:], flags.no_headers
 
@@ -881,6 +961,10 @@ def kubectl_redact_output(
         if cut:
             raise Unreadable("the output was cut short")
         flags = KubectlFlags(argv)
+        if flags.help:
+            return stdout, "kept"
+        if flags.verbose:
+            raise Unreadable("a verbose read")
         output_format = "json" if flags.raw else flags.output_format
         if output_format in PARSED_FORMATS:
             # kubectl and the API name the kind and apiVersion of every

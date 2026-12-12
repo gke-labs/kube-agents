@@ -653,6 +653,62 @@ class KubectlReviewFixesTest(unittest.TestCase):
 
 
 
+class KubectlFlagWalkTest(unittest.TestCase):
+    """The argv is read as pflag reads it (review round 1 on the first commit)."""
+
+    def test_a_detached_value_spelled_like_an_output_flag_is_the_value(self):
+        for argv in (
+            kubectl("get", "containerclusters", "-o", "jsonpath={.spec.nodeConfig.metadata}", "-n", "-oname", "-A"),
+            kubectl("get", "containerclusters", "-o", "jsonpath={.spec}", "-L", "-oname"),
+            kubectl("get", "containerclusters", "-o", "jsonpath={.spec}", "--namespace", "-oname"),
+            kubectl("get", "containerclusters", "-o", "jsonpath={.spec}", "-l", "--output=name"),
+        ):
+            self.assertEqual(ccm.kubectl_refusal(argv), ccm.REFUSED_KUBECTL_FORMAT, argv)
+        for argv in (kubectl("get", "containerclusters", "-o", "yaml", "-n", "-oname", "-A"),
+                     kubectl("get", "containercluster", "c", "-o", "yaml", "--ignore-not-found", "--", "-oname")):
+            self.assertIsNone(ccm.kubectl_refusal(argv), argv)
+            out, outcome = ccm.kubectl_redact_output(argv, yaml.safe_dump(CLUSTER), False)
+            self.assertEqual(outcome, "redacted", argv)
+            self.assertNotIn(PLANTED, out)
+
+    def test_two_output_formats_and_unknown_flags_are_refused(self):
+        for argv in (kubectl("get", "containerclusters", "-o", "name", "-o", "jsonpath={.spec}"),
+                     kubectl("get", "containerclusters", "-oname", "--output=yaml"),
+                     kubectl("get", "containerclusters", "--frobnicate", "-o", "yaml"),
+                     kubectl("get", "containerclusters", "-o", "yaml", "-n")):
+            self.assertEqual(ccm.kubectl_refusal(argv), ccm.REFUSED_KUBECTL_ARGUMENTS, argv)
+
+    def test_a_no_headers_value_is_left_where_it_is(self):
+        argv = kubectl("get", "containerclusters", "-L", "--no-headers")
+        self.assertEqual(ccm.kubectl_argv(argv), (argv + ["--show-kind"], False))
+        argv = kubectl("get", "containerclusters", "--no-headers", "-L", "--no-headers")
+        self.assertEqual(ccm.kubectl_argv(argv),
+                         (kubectl("get", "containerclusters", "-L", "--no-headers", "--show-kind"), True))
+
+    def test_verbosity_is_refused_and_a_verbose_read_withheld(self):
+        for words in (["-v=8"], ["-v8"], ["-v", "8"], ["--v=8"], ["--v", "9"], ["--vmodule=round_trippers=9"],
+                      ["-Av8"], ["-o", "yaml", "-v9"]):
+            argv = kubectl("get", "containercluster", "c", *words)
+            self.assertEqual(ccm.kubectl_refusal(argv), ccm.REFUSED_KUBECTL_VERBOSITY, argv)
+            self.assertEqual(ccm.kubectl_argv(argv), (argv, False))
+            self.assertEqual(ccm.kubectl_redact_output(argv, yaml.safe_dump(CLUSTER), False)[1], "withheld")
+        self.assertIsNone(ccm.kubectl_refusal(kubectl("get", "pods", "-v=8")))
+
+    def test_help_passes_as_it_came(self):
+        usage = "Display one or many resources.\n\nUsage:\n  kubectl get [flags]\n"
+        for argv in (kubectl("describe", "containercluster", "--help"), kubectl("get", "containerclusters", "-h"),
+                     kubectl("get", "containerclusters", "-o", "yaml", "--help")):
+            self.assertIsNone(ccm.kubectl_refusal(argv), argv)
+            self.assertEqual(ccm.kubectl_argv(argv), (argv, False))
+        for argv in (kubectl("get", "containerclusters", "-h"), kubectl("get", "containerclusters", "-o", "yaml", "--help")):
+            self.assertEqual(ccm.kubectl_redact_output(argv, usage, False), (usage, "kept"), argv)
+        # A help flag pflag takes as another flag's value is no help.
+        self.assertEqual(ccm.kubectl_refusal(kubectl("describe", "containercluster", "-n", "--help")),
+                         ccm.REFUSED_KUBECTL_DESCRIBE)
+        self.assertEqual(ccm.kubectl_refusal(kubectl("describe", "containercluster", "--help=false")),
+                         ccm.REFUSED_KUBECTL_DESCRIBE)
+
+
 # Tables printed by kubectl's own table printer (k8s.io/cli-runtime v0.37.2 printers.NewTablePrinter,
 # with --show-kind as the broker runs it) from the ContainerCluster CRD's columns, with invented values:
 # empty READY and STATUS cells, labels, <none>, and the padding kubectl leaves at the end of a row.
