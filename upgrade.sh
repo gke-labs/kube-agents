@@ -719,8 +719,9 @@ harness_retag_keys() {
 # the whole upgrade (#2109).
 #
 # A key is dropped only where Helm would refuse it: under an object the schema
-# closes with `additionalProperties: false`. An open object keeps everything,
-# and a node using a keyword the walk does not model (`$ref`, `allOf`, ...) is
+# closes with `additionalProperties: false` (including through a local
+# `#/...` `$ref`). An open object keeps everything,
+# and a node using a keyword the walk does not model (`allOf`, `anyOf`, ...) is
 # left for Helm to judge. A chart without a schema drops nothing. Names are
 # printed, never values: the recorded values carry the install's credentials.
 # A name is printed through `echo -e`, so its backslashes and unprintable
@@ -770,7 +771,8 @@ import json
 import re
 import sys
 
-UNMODELLED_KEYWORDS = ("$ref", "allOf", "anyOf", "oneOf", "not", "if", "patternProperties", "dependencies")
+UNMODELLED_KEYWORDS = ("allOf", "anyOf", "oneOf", "not", "if", "patternProperties", "dependencies")
+LOCAL_REF_PREFIX = "#/"
 BELOW_ASTRAL = re.compile("[\u007f-\uffff]")
 PLATFORM_AGENT_KEY = "platformAgent"
 DEPLOYMENT_KEY = "deployment"
@@ -810,7 +812,22 @@ def visible(key):
     return "".join(out)
 
 
+def deref(node_schema):
+    if not isinstance(node_schema, dict) or "$ref" not in node_schema:
+        return node_schema
+    ref = node_schema.get("$ref")
+    if not isinstance(ref, str) or not ref.startswith(LOCAL_REF_PREFIX):
+        return None
+    target = schema
+    for part in ref[len(LOCAL_REF_PREFIX) :].split("/"):
+        if not isinstance(target, dict):
+            return None
+        target = target.get(part)
+    return target if isinstance(target, dict) else None
+
+
 def prune(node, node_schema, path):
+    node_schema = deref(node_schema)
     if not isinstance(node_schema, dict) or any(k in node_schema for k in UNMODELLED_KEYWORDS):
         return
     if isinstance(node, dict):

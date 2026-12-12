@@ -19,6 +19,18 @@ metadata:
       name: platformagent
       uid: ""
 ---
+apiVersion: kubeagents.x-k8s.io/v1alpha1
+kind: ScheduleRunners
+metadata:
+  name: kube-agents-schedule-runners
+  namespace: kubeagents-system
+  ownerReferences:
+    - apiVersion: kubeagents.x-k8s.io/v1alpha1
+      kind: PlatformAgent
+      name: platformagent
+      uid: ""
+spec: {}
+---
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -3186,13 +3198,11 @@ spec:
               kubeagents.x-k8s.io/a2a-component: nats
   ingress:
     - from:
-        - podSelector: {}
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: web-console
       ports:
-        - port: 8642
-          protocol: TCP
         - port: 8643
-          protocol: TCP
-        - port: 9119
           protocol: TCP
     - from:
         - podSelector:
@@ -3235,6 +3245,11 @@ spec:
               app.kubernetes.io/name: kube-agents-operator
       ports:
         - port: 9097
+          protocol: TCP
+    - from:
+        - podSelector: {}
+      ports:
+        - port: 9119
           protocol: TCP
   podSelector:
     matchLabels:

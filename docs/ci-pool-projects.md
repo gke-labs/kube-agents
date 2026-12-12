@@ -482,7 +482,7 @@ gcloud storage buckets add-iam-policy-binding gs://kube-agents-dashboards \
   --condition='expression=resource.name == "projects/_/buckets/kube-agents-dashboards/objects/evals/minter-budget.json",title=minter-budget-only'
 ```
 
-Until the periodic and the grant exist (#8463) the object is missing, and every unit logs that and runs without pausing.
+The publisher writes the object in one upload call and never looks it up first: under that condition a lookup of the object while it does not exist is refused, so `gcloud storage cp` cannot write it. While the object is missing, every unit logs that and runs without pausing.
 
 Every eval lane (all grade through the inject door, the merge-blocking presubmit's included, so every pull request's run) adds a read beside the writes: every case they run carries a `github_writes` safeguard (`hack/eval/inject-lane-safeguards.yaml`) that lists, with the ledger App's grading token (5.4), the pull requests a `[bot]` login opened or updated in the leased repository since the repetition started, and fails the repetition on any that its own reply or calls name and the case did not request; after the fan-out `hack/ci-eval-pr.sh` lists the run's leftovers once more in the job log. Pull requests need the token's `pull_requests: read`. The branch half of the check (a branch pushed with no pull request behind it) needs its `contents: read`, which the grading mint has asked for since #5519. A listing GitHub still refuses is reported as branches not observed, rather than graded. Neither the check nor the report closes anything: the reset does, before each unit that may write.
 

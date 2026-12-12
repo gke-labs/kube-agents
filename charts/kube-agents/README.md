@@ -808,7 +808,7 @@ regardless and fails at apply time where the CRD is absent; `false` never render
 `--api-versions monitoring.coreos.com/v1/ServiceMonitor`, or `--api-versions operator.victoriametrics.com/v1beta1/VMPodScrape`
 to see the default render.
 
-On clusters enforcing NetworkPolicy, scrapes are dropped unless admitted: set `platformAgent.monitoringScraperNamespace: <namespace>` to render admitting NetworkPolicies for ports 9095, 9097, 8766, and 9096, or create an admitting NetworkPolicy manually. The gateway admitting policy includes rules for the agent API (8642/8643 from within the namespace), the GMP collector in `gke-gmp-system` (9095/9097), and operator poller metrics (9095/9097 assuming `operator.enabled: true` in the chart release namespace) alongside the scraper namespace, isolating inbound traffic on the gateway pod to this explicit peer set when operator-managed NetworkPolicies are disabled. Credential proxy (8766) and A2A gateway (9096) guardrails are applied unconditionally and still require an admitting NetworkPolicy. For Prometheus Operator release selectors (e.g. `kube-prometheus-stack` matching `release: <stack-release-name>`), supply labels via `platformAgent.serviceMonitorLabels`, or configure Prometheus with `serviceMonitorSelectorNilUsesHelmValues: false`.
+On clusters enforcing NetworkPolicy, scrapes are dropped unless admitted: set `platformAgent.monitoringScraperNamespace: <namespace>` to render admitting NetworkPolicies for ports 9095, 9097, 8766, and 9096, or create an admitting NetworkPolicy manually. The gateway admitting policy includes rules for the agent API door (8643 from the web console and `platformAgent.networkPolicy.agentAPIClients`), the GMP collector in `gke-gmp-system` (9095/9097), and operator poller metrics (9095/9097 assuming `operator.enabled: true` in the chart release namespace) alongside the scraper namespace, isolating inbound traffic on the gateway pod to this explicit peer set when operator-managed NetworkPolicies are disabled. Credential proxy (8766) and A2A gateway (9096) guardrails are applied unconditionally and still require an admitting NetworkPolicy. For Prometheus Operator release selectors (e.g. `kube-prometheus-stack` matching `release: <stack-release-name>`), supply labels via `platformAgent.serviceMonitorLabels`, or configure Prometheus with `serviceMonitorSelectorNilUsesHelmValues: false`.
 
 When deploying via GitOps tools like ArgoCD, `helm template` passes the destination cluster's discovered API versions by default when connected to the target cluster. If default detection does not pick up your CRDs or if running disconnected templates, explicitly set `platformAgent.serviceMonitor: true` or `platformAgent.vmPodScrape: true` in your Helm values.
 
@@ -1158,7 +1158,7 @@ is canonical for the behaviour.
 `platformAgent.deployment.availability`
 expose the remaining PlatformAgent CR fields, so a chart install can reach every
 field of the CR without editing it by hand. Each one defaults
-to `null`/`""`, which **omits** the field and lets the CRD's own default apply
+to `null`/`""` (or `{}`/`[]` for the scheduling fields under `deployment.availability`), which **omits** the field and lets the CRD's own default apply
 — setting `false` is therefore distinct from leaving it unset, and `replicas: 0`
 means zero rather than unset. Setting `platformAgent.harness.universeDomain` fails
 `helm upgrade` on an install whose served `PlatformAgent` CRD predates
@@ -1390,6 +1390,31 @@ These knobs need context beyond the chart:
   execution pods without sandboxing the gateway pod. Set `gvisor` here only if
   you also want to isolate `<agent>-gateway` (which pins Hermes' own SQLite
   databases to `DELETE` journal mode; the session KV store stays in WAL).
+- `deployment.availability.{nodeSelector,tolerations,affinity}` and the matching
+  `{nodeSelector,tolerations,affinity}` blocks under `operator`, `litellm`,
+  `litellm.replayShadow`, `hindsight.api`, `hindsight.postgresql`, `githubMinter`,
+  `platformAgent.cleanupHook`, and `webConsole` steer pods onto specific node
+  pools. Each defaults to empty (`{}`, `[]`), which omits the key from the
+  rendered manifest so default installs add no scheduling constraints. The eight
+  chart-managed blocks render onto their own `PodSpec`s
+  (`Deployment/<release>-controller-manager`, `Deployment/litellm`,
+  `Deployment/inference-replay-shadow`, `Deployment/hindsight-api`,
+  `StatefulSet/hindsight-postgresql`, `Deployment/github-token-minter`,
+  `Job/<release>-cr-cleanup`, and `Deployment/<release>-web-console`). The
+  `platformAgent.deployment.availability` block forwards non-empty fields into
+  `spec.deployment.availability` on the `PlatformAgent` CR, which the operator
+  applies only to `<agent>-gateway`, `<agent>-credential-proxy`,
+  `<agent>-credential-proxy-exec-tier` (when `credentialProxy.exec.replicas` is
+  above 0), and `<agent>-kube-proxy`; the shell sandbox (`<agent>-shell`), the
+  A2A stack pods, `AgentProfile` workers, and the Teams inbound receiver are not
+  placed by it and need schedulable room on an untainted pool (see the
+  [`spec.deployment` section of the CRD reference](https://gke-labs.github.io/kube-agents/operator/platformagent-crd/#specdeployment)).
+  Do not set a key-less `operator: Exists` toleration or the GKE Sandbox taint
+  toleration on control-plane or credentialed workloads (`platformAgent.deployment.availability`,
+  `githubMinter`, `operator`, `litellm`, or `hindsight`), or those pods can land
+  on the `gvisor-pool` meant only for sandboxed execution pods. Neither the
+  installer nor `quotaPreflight` evaluates node-pool labels, taints, or per-node
+  schedulable capacity against custom placement rules.
 - `harness.experimental.shellSandbox.resources` sizes the shell container; see
   the sizing-override paragraph above.
 - `security.workloadIdentityFederation` needs a Workload Identity pool and

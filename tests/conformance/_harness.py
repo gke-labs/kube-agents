@@ -239,6 +239,22 @@ SOURCES: dict[str, Source] = {
         "agents/platform/scripts/task_confinement.py",
         ("RULE_TASK_TARGET", "RULE_PROFILE_LOG_READ", "def confine(", "class ConfinementRefusal("),
     ),
+    # A3 reads kube-proxy's Config Connector node metadata redaction for its
+    # wiring; the suite runs no Go, so the redaction's behaviour is in
+    # k8s-api-proxy/pkg/k8sapiproxy/nodemetadata_test.go.
+    "k8s_api_proxy_nodemetadata_go": Source(
+        "k8s-api-proxy/pkg/k8sapiproxy/nodemetadata.go",
+        ("func isKCCNodeMetadataResource(", "func redactKCCObject(", "func redactAnnotations(",
+         "func redactNodeMetadataObject("),
+    ),
+    "k8s_api_proxy_handler_go": Source(
+        "k8s-api-proxy/pkg/k8sapiproxy/handler.go",
+        ("baseRoundTrip := func(", "return cache.roundTrip(req, baseRoundTrip)"),
+    ),
+    "k8s_api_proxy_policy_go": Source(
+        "k8s-api-proxy/pkg/k8sapiproxy/policy.go",
+        ("func (p Policy) Evaluate(",),
+    ),
     "k8s_api_proxy_server_go": Source(
         "k8s-api-proxy/pkg/proxyserver/server.go",
         ("sessionAudienceEnv", "sessionCallersEnv", "func parseSessionAudienceCallers("),
@@ -273,6 +289,10 @@ SOURCES: dict[str, Source] = {
     "operator_leader_election_role": Source(
         "k8s-operator/config/rbac/leader_election_role.yaml",
         ("kind: Role", "leader-election-role"),
+    ),
+    "operator_schedule_runners": Source(
+        "k8s-operator/internal/controller/schedule_runners.go",
+        ("func scheduleRunnersUsername", "func a2aGatewayRendered"),
     ),
     "chart_operator_rbac": Source(
         "charts/kube-agents/templates/operator-rbac.yaml",
