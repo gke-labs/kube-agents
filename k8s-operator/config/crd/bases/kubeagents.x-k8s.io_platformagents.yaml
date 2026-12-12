@@ -12305,8 +12305,8 @@ spec:
                             MCP server's in-cluster tools. Spell entries by project ID: one spelled
                             by project number refuses its location and name in any project. A GCP
                             metadata read that names it is refused too (a cluster describe, a
-                            node-pool read, the gke MCP server's get_cluster, get_node_pool and
-                            list_node_pools), and a logging read leaves out its entries. Its nodes'
+                            node-pool read, the gke MCP server's get_cluster, get_node_pool,
+                            list_node_pools and run_preflight_check), and a logging read leaves out its entries. Its nodes'
                             own entries (serial console logs, audit entries about the node) carry no
                             cluster name and are matched by the node's instance name, which starts
                             with the cluster's name, or its first 16 characters when longer: the
