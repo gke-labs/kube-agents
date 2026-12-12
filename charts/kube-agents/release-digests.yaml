@@ -1,0 +1,12 @@
+# Written by the release stamp (scripts/release/common.sh, stamp_release_image_digests).
+# The digests of this release's shipped profile images, which the chart renders
+# as repository:tag@sha256:<digest> (kube-agents.profileImage). Not on main.
+appVersion: "0.57.0"
+images:
+  persona-tse: sha256:dc96759441f7644fd8bf53441b7659676adf7268537b04e33cd5c7affd1ac23c
+  persona-cluster: sha256:2734e5877068e233f30035e9b53af22a8bfcec948213106dff0c6524e20987df
+  persona-fleet-audit: sha256:f7a72e164103cc823dd16d569295730142dc6c4b108cda72a6befd7d98cac438
+  persona-helpers: sha256:93b60913790b43dcf4b1eb210d5426d4abfa7a9fdec4bfde3d56aa91d4962b32
+  persona-helpers-cluster: sha256:802125486b52f8e69a61952715c8bb4366405490d9b7d6ebcc599e0b0ef4744e
+  persona-project-planner: sha256:50086582bd987ec67fa02bd073861113743717373fb7d8fe12df5508bcc50bc0
+  a2a-worker: sha256:744adf27ee2b8fd4543645fc5ef4671db6e7764400d8feb77af418e36e4dba3a
