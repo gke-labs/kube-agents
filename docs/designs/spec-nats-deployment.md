@@ -168,6 +168,12 @@ annotation, so a real roll is never undone. The record keeps its meaning, so an 
 doesn't know the annotation is guarded as before. With the annotation absent (state from before
 this release) it is seeded from the record, so a record stranded then is not lowered: it still
 needs the hand edit the upgrade notes give: the record set to the version every server's `/varz` shows.
+A writer that leaves the record's value as it stands goes unseen: if an older operator,
+after a rollback, rolls every server to the version already recorded and a person then sets the
+StatefulSet back to an older image by hand, the record is lowered after the roll forward, and the
+hold that would report that downgrade doesn't appear. A pinned image that won't pull leaves its
+pod's server unread, so the record isn't lowered and the bus stays held, as before: set the
+StatefulSet's server image back by hand, and once that server answers, the record lowers itself.
 
 **Amended 11/13 (#5708):** with `A2A_NATS_DEBUG=true` in the operator's own environment, the
 bus config carries `debug: true`. CI sets it through `operator.extraEnv`, so a failing run's
