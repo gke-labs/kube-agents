@@ -10484,8 +10484,8 @@ spec:
                                 script, which runs no model). While it is above 0 a script run waits
                                 for the share and never takes a ceiling slot, so helper scripts can't
                                 crowd out scheduled model runs; a script child still counts as a child
-                                on Ceiling. The profile namespace's Job pod quota grows by it under
-                                Job mode, where script runs run. Absent means 2 when any bound profile
+                                on Ceiling. The profile namespace's Job pod quota grows by twice it
+                                under Job mode, where script runs run. Absent means 2 when any bound profile
                                 declares spec.scripts, 0 otherwise. 0 puts script runs back on the
                                 ceiling's shared slots.
                               maximum: 100
