@@ -2545,6 +2545,8 @@ spec:
               value: agent
             - name: A2A_NOTIFY_CONVERSATIONS
               value: google_chat
+            - name: CHAT_INTEGRATION_ENABLED
+              value: "true"
             - name: A2A_ACTIVITY_SECRET
               valueFrom:
                 secretKeyRef:
@@ -2835,6 +2837,8 @@ spec:
               value: /etc/a2a-nats-ca/ca.crt
             - name: A2A_NOTIFY_CONVERSATIONS
               value: google_chat
+            - name: CHAT_INTEGRATION_ENABLED
+              value: "true"
             - name: PATH
               value: /opt/hermes/.venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
             - name: PYTHONPATH

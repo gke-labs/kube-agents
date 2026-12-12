@@ -2062,6 +2062,11 @@ class TestActivePlatformFallback(unittest.TestCase):
         env = patch.dict(os.environ)
         env.start()
         self.addCleanup(env.stop)
+        data_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(data_tmp.cleanup)
+        feed_root_patch = patch.object(session_kv_server, "_feed_data_root", return_value=Path(data_tmp.name))
+        feed_root_patch.start()
+        self.addCleanup(feed_root_patch.stop)
         for key in self._KEYS:
             os.environ.pop(key, None)
         # No managed scope, which is what a `docker run` off the image has and
@@ -2175,6 +2180,11 @@ class TestEnabledChatPlatforms(unittest.TestCase):
         env = patch.dict(os.environ)
         env.start()
         self.addCleanup(env.stop)
+        data_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(data_tmp.cleanup)
+        feed_root_patch = patch.object(session_kv_server, "_feed_data_root", return_value=Path(data_tmp.name))
+        feed_root_patch.start()
+        self.addCleanup(feed_root_patch.stop)
         for key in self._KEYS:
             os.environ.pop(key, None)
         self._point("MANAGED_CONFIG_PATH", None)
@@ -2399,6 +2409,11 @@ class TestSlackHomeChannelResolution(unittest.TestCase):
         env = patch.dict(os.environ)
         env.start()
         self.addCleanup(env.stop)
+        data_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(data_tmp.cleanup)
+        feed_root_patch = patch.object(session_kv_server, "_feed_data_root", return_value=Path(data_tmp.name))
+        feed_root_patch.start()
+        self.addCleanup(feed_root_patch.stop)
         os.environ.pop("SLACK_HOME_CHANNEL", None)
         self._point("MANAGED_CONFIG_PATH", None)
         self._point("CONFIG_PATH", None)
@@ -5069,6 +5084,11 @@ class TestCronReportRelay(unittest.TestCase):
         env = patch.dict(os.environ)
         env.start()
         self.addCleanup(env.stop)
+        data_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(data_tmp.cleanup)
+        feed_root_patch = patch.object(session_kv_server, "_feed_data_root", return_value=Path(data_tmp.name))
+        feed_root_patch.start()
+        self.addCleanup(feed_root_patch.stop)
         for key in PLATFORM_SIGNAL_KEYS:
             os.environ.pop(key, None)
         os.environ["SLACK_HOME_CHANNEL"] = "C0123456789"
@@ -5579,6 +5599,11 @@ class TestRelayReachesEveryEnabledPlatform(unittest.TestCase):
         env = patch.dict(os.environ)
         env.start()
         self.addCleanup(env.stop)
+        data_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(data_tmp.cleanup)
+        feed_root_patch = patch.object(session_kv_server, "_feed_data_root", return_value=Path(data_tmp.name))
+        feed_root_patch.start()
+        self.addCleanup(feed_root_patch.stop)
         for key in PLATFORM_SIGNAL_KEYS:
             os.environ.pop(key, None)
         os.environ["SLACK_RELAY_URL"] = "http://127.0.0.1:8765"
@@ -5744,6 +5769,11 @@ class TestRelayWithNoChatRoute(unittest.TestCase):
         env = patch.dict(os.environ)
         env.start()
         self.addCleanup(env.stop)
+        data_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(data_tmp.cleanup)
+        feed_root_patch = patch.object(session_kv_server, "_feed_data_root", return_value=Path(data_tmp.name))
+        feed_root_patch.start()
+        self.addCleanup(feed_root_patch.stop)
         for key in PLATFORM_SIGNAL_KEYS + (
             chat_notify.NOTIFY_PLATFORM_ENV, chat_notify.NOTIFY_CONVERSATIONS_ENV,
         ):
@@ -5916,6 +5946,11 @@ class TestTheFanOutSkipsWhatTheSchedulerAlreadySent(unittest.TestCase):
         env = patch.dict(os.environ)
         env.start()
         self.addCleanup(env.stop)
+        data_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(data_tmp.cleanup)
+        feed_root_patch = patch.object(session_kv_server, "_feed_data_root", return_value=Path(data_tmp.name))
+        feed_root_patch.start()
+        self.addCleanup(feed_root_patch.stop)
         for key in PLATFORM_SIGNAL_KEYS:
             os.environ.pop(key, None)
         # A home channel each, which is what makes this a dual-platform install
@@ -6882,6 +6917,11 @@ class TestBoardHealthCardRelay(unittest.TestCase):
         env = patch.dict(os.environ)
         env.start()
         self.addCleanup(env.stop)
+        data_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(data_tmp.cleanup)
+        feed_root_patch = patch.object(session_kv_server, "_feed_data_root", return_value=Path(data_tmp.name))
+        feed_root_patch.start()
+        self.addCleanup(feed_root_patch.stop)
         for key in PLATFORM_SIGNAL_KEYS + ("KAGE_SLACK_UX", "SLACK_RELAY_URL", "A2A_NOTIFY_PLATFORM"):
             os.environ.pop(key, None)
         os.environ["SESSION_KV_API_KEY"] = API_KEY
@@ -7076,6 +7116,11 @@ class TestFindingsNudgeCardRelay(unittest.TestCase):
         env = patch.dict(os.environ)
         env.start()
         self.addCleanup(env.stop)
+        data_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(data_tmp.cleanup)
+        feed_root_patch = patch.object(session_kv_server, "_feed_data_root", return_value=Path(data_tmp.name))
+        feed_root_patch.start()
+        self.addCleanup(feed_root_patch.stop)
         for key in PLATFORM_SIGNAL_KEYS + (
             "KAGE_SLACK_UX",
             "SLACK_RELAY_URL",
@@ -7282,6 +7327,11 @@ class TestSlackAuditHeadline(unittest.TestCase):
         env = patch.dict(os.environ)
         env.start()
         self.addCleanup(env.stop)
+        data_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(data_tmp.cleanup)
+        feed_root_patch = patch.object(session_kv_server, "_feed_data_root", return_value=Path(data_tmp.name))
+        feed_root_patch.start()
+        self.addCleanup(feed_root_patch.stop)
         for key in PLATFORM_SIGNAL_KEYS + ("KAGE_SLACK_UX",):
             os.environ.pop(key, None)
         os.environ["SLACK_HOME_CHANNEL"] = self.HOME
@@ -14271,6 +14321,11 @@ class TestDriftBacklog(unittest.TestCase):
         env = patch.dict(os.environ)
         env.start()
         self.addCleanup(env.stop)
+        data_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(data_tmp.cleanup)
+        feed_root_patch = patch.object(session_kv_server, "_feed_data_root", return_value=Path(data_tmp.name))
+        feed_root_patch.start()
+        self.addCleanup(feed_root_patch.stop)
         for key in PLATFORM_SIGNAL_KEYS + (chat_notify.NOTIFY_PLATFORM_ENV, chat_notify.NOTIFY_CONVERSATIONS_ENV):
             os.environ.pop(key, None)
         tmp = tempfile.TemporaryDirectory()
@@ -16353,6 +16408,245 @@ class TestCleanMergesRoute(unittest.TestCase):
         resp = self.client.get("/v1/post-merge/clean-merges")
         self.assertEqual(resp.status_code, 503, resp.text)
         self.assertIn("human_edited", resp.json()["detail"])
+
+
+class ScheduledWebConsoleFallbackTest(unittest.TestCase):
+    def setUp(self) -> None:
+        # Isolate host env vars and /etc/kube-agents/chat-home so tests never
+        # depend on container/host state.
+        clean_env = {k: v for k, v in os.environ.items() if k not in session_kv_server.CHAT_CONFIGURED_ENV_KEYS}
+        self._env_patch = patch.dict(os.environ, clean_env, clear=True)
+        self._env_patch.start()
+        self.addCleanup(self._env_patch.stop)
+        self._chat_home_patch = patch.object(
+            session_kv_server, "CHAT_HOME_PROJECTION_DIR", "/nonexistent/chat-home-test-isolated"
+        )
+        self._chat_home_patch.start()
+        self.addCleanup(self._chat_home_patch.stop)
+
+    @staticmethod
+    def _create_state_db(path: Path) -> None:
+        conn = sqlite3.connect(str(path))
+        conn.executescript(
+            """
+            CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                source TEXT,
+                title TEXT,
+                started_at REAL,
+                last_activity_at REAL,
+                message_count INTEGER DEFAULT 0
+            );
+            CREATE TABLE messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT,
+                timestamp REAL
+            );
+            """
+        )
+        conn.commit()
+        conn.close()
+
+    def test_persists_new_and_repeat_reports_matching_web_console_contract(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "state.db"
+            self._create_state_db(db)
+            sid = session_kv_server._cron_report_session_id("platform", "compliance-audit", "2026-12-10")
+            self.assertEqual(sid, "cron-platform-compliance-audit-20261210")
+
+            with patch.dict(os.environ, {"API_SERVER_ENABLED": "true"}, clear=False), \
+                 patch.object(session_kv_server, "_chat_platforms_disabled", return_value=True), \
+                 patch.object(session_kv_server.chat_notify, "gateway_platforms", return_value=[]), \
+                 patch.object(session_kv_server, "_feed_data_root", return_value=Path(tmp)):
+                err1, undel1 = session_kv_server.relay_cron_report(
+                    sid, "platform", "compliance-audit", "Compliance Audit", "All 24 clusters compliant."
+                )
+                err2, undel2 = session_kv_server.relay_cron_report(
+                    sid, "platform", "compliance-audit", "Compliance Audit", "Second run: 1 warning."
+                )
+
+            self.assertIsNone(err1)
+            self.assertEqual(undel1, [])
+            self.assertIsNone(err2)
+            self.assertEqual(undel2, [])
+
+            conn = sqlite3.connect(str(db))
+            try:
+                sess = conn.execute(
+                    "SELECT id, source, title, message_count FROM sessions WHERE id = ?", (sid,)
+                ).fetchone()
+                self.assertEqual(sess, (sid, "api_server", f"Triage {sid}", 4))
+                msgs = conn.execute(
+                    "SELECT role, content FROM messages WHERE session_id = ? ORDER BY id ASC", (sid,)
+                ).fetchall()
+                self.assertEqual(len(msgs), 4)
+                self.assertEqual(msgs[0], ("user", "[scheduled]\nCompliance Audit"))
+                self.assertEqual(msgs[1], ("assistant", "All 24 clusters compliant."))
+                self.assertEqual(msgs[3], ("assistant", "Second run: 1 warning."))
+            finally:
+                conn.close()
+
+    def test_missing_state_db_preserves_no_chat_route_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(session_kv_server, "_chat_platforms_disabled", return_value=True), \
+                 patch.object(session_kv_server, "_feed_data_root", return_value=Path(tmp)):
+                err, undel = session_kv_server.relay_cron_report(
+                    "cron-platform-compliance-audit-20261210",
+                    "platform",
+                    "compliance-audit",
+                    "Compliance Audit",
+                    "Report body",
+                )
+            self.assertIsNotNone(err)
+            self.assertEqual(undel, [])
+
+    def test_corrupt_state_db_fails_closed_to_no_chat_route_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "state.db"
+            sqlite3.connect(str(db)).close()
+            with patch.object(session_kv_server, "_chat_platforms_disabled", return_value=True), \
+                 patch.object(session_kv_server, "_feed_data_root", return_value=Path(tmp)):
+                err, undel = session_kv_server.relay_cron_report(
+                    "cron-platform-compliance-audit-20261210",
+                    "platform",
+                    "compliance-audit",
+                    "Compliance Audit",
+                    "Report body",
+                )
+            self.assertIsNotNone(err)
+            self.assertEqual(undel, [])
+
+    def test_truncation_notice_is_prepended_on_chat_disabled_install(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "state.db"
+            self._create_state_db(db)
+            sid = session_kv_server._cron_report_session_id("platform", "audit", "2026-12-10")
+            notice = "[truncated] full report saved.\n\n"
+            with patch.dict(os.environ, {"API_SERVER_ENABLED": "true"}, clear=False), \
+                 patch.object(session_kv_server, "_chat_platforms_disabled", return_value=True), \
+                 patch.object(session_kv_server.chat_notify, "gateway_platforms", return_value=[]), \
+                 patch.object(session_kv_server, "_feed_data_root", return_value=Path(tmp)):
+                err, undel = session_kv_server.relay_cron_report(
+                    sid, "platform", "audit", "Daily Audit", "Body text", truncation_notice=notice
+                )
+            self.assertIsNone(err)
+            self.assertEqual(undel, [])
+            conn = sqlite3.connect(str(db))
+            try:
+                content = conn.execute(
+                    "SELECT content FROM messages WHERE session_id = ? AND role = 'assistant'", (sid,)
+                ).fetchone()[0]
+                self.assertEqual(content, notice + "Body text")
+            finally:
+                conn.close()
+
+    def test_chat_enabled_relay_also_persists_to_state_db(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "state.db"
+            self._create_state_db(db)
+            sid = session_kv_server._cron_report_session_id("platform", "audit", "2026-12-10")
+            with patch.object(session_kv_server, "_chat_platforms_disabled", return_value=False), \
+                 patch.object(session_kv_server, "enabled_chat_platforms", return_value=["google_chat"]), \
+                 patch.object(session_kv_server, "_feed_data_root", return_value=Path(tmp)), \
+                 patch.object(session_kv_server, "_send_to_chat", return_value="spaces/AAA/threads/T1"):
+                err, undel = session_kv_server.relay_cron_report(
+                    sid, "platform", "audit", "Daily Audit", "Fleet healthy."
+                )
+            self.assertIsNone(err)
+            self.assertEqual(undel, [])
+            conn = sqlite3.connect(str(db))
+            try:
+                msgs = conn.execute(
+                    "SELECT role, content FROM messages WHERE session_id = ? ORDER BY id ASC", (sid,)
+                ).fetchall()
+                self.assertEqual(msgs, [("user", "[scheduled]\nDaily Audit"), ("assistant", "Fleet healthy.")])
+            finally:
+                conn.close()
+
+    def test_honours_hermes_gateway_profile_state_db(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            profile_dir = Path(tmp) / "profiles" / "platform"
+            profile_dir.mkdir(parents=True)
+            db = profile_dir / "state.db"
+            self._create_state_db(db)
+            sid = session_kv_server._cron_report_session_id("platform", "audit", "2026-12-10")
+            with patch.dict(os.environ, {session_kv_server.GATEWAY_PROFILE_ENV: "platform", "API_SERVER_ENABLED": "true"}), \
+                 patch.object(session_kv_server, "_chat_platforms_disabled", return_value=True), \
+                 patch.object(session_kv_server.chat_notify, "gateway_platforms", return_value=[]), \
+                 patch.object(session_kv_server, "_feed_data_root", return_value=Path(tmp)):
+                err, undel = session_kv_server.relay_cron_report(
+                    sid, "platform", "audit", "Daily Audit", "Profile-scoped report."
+                )
+            self.assertIsNone(err)
+            self.assertEqual(undel, [])
+            conn = sqlite3.connect(str(db))
+            try:
+                row = conn.execute("SELECT id, message_count FROM sessions WHERE id = ?", (sid,)).fetchone()
+                self.assertEqual(row, (sid, 2))
+            finally:
+                conn.close()
+
+    def test_scrubs_credentials_before_persisting_to_state_db(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "state.db"
+            self._create_state_db(db)
+            sid = session_kv_server._cron_report_session_id("platform", "audit", "2026-12-10")
+            fake_bearer = "ghp_1234567890abcdef1234567890abcdef1234"
+            with patch.dict(os.environ, {"API_SERVER_ENABLED": "true"}, clear=False), \
+                 patch.object(session_kv_server, "_chat_platforms_disabled", return_value=True), \
+                 patch.object(session_kv_server.chat_notify, "gateway_platforms", return_value=[]), \
+                 patch.object(session_kv_server, "_feed_data_root", return_value=Path(tmp)):
+                err, undel = session_kv_server.relay_cron_report(
+                    sid, "platform", "audit", "Daily Audit", f"Found leaked token {fake_bearer}"
+                )
+            self.assertIsNone(err)
+            self.assertEqual(undel, [])
+            conn = sqlite3.connect(str(db))
+            try:
+                content = conn.execute(
+                    "SELECT content FROM messages WHERE session_id = ? AND role = 'assistant'", (sid,)
+                ).fetchone()[0]
+                self.assertNotIn(fake_bearer, content)
+            finally:
+                conn.close()
+
+    def test_malformed_home_channel_persists_but_still_returns_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "state.db"
+            self._create_state_db(db)
+            sid = session_kv_server._cron_report_session_id("platform", "audit", "2026-12-10")
+            # Operator-managed pod with malformed homeChannel: no *_HOME_CHANNEL or
+            # A2A_NOTIFY_CONVERSATIONS env var is rendered, only CHAT_INTEGRATION_ENABLED=true.
+            with patch.dict(
+                os.environ,
+                {"API_SERVER_ENABLED": "true", "CHAT_INTEGRATION_ENABLED": "true"},
+                clear=False,
+            ), \
+                 patch.object(session_kv_server, "_chat_platforms_disabled", return_value=True), \
+                 patch.object(session_kv_server.chat_notify, "gateway_platforms", return_value=[]), \
+                 patch.object(session_kv_server, "_feed_data_root", return_value=Path(tmp)):
+                err, undel = session_kv_server.relay_cron_report(
+                    sid, "platform", "audit", "Daily Audit", "Report body"
+                )
+            self.assertIsNotNone(err)
+            self.assertEqual(undel, [])
+            conn = sqlite3.connect(str(db))
+            try:
+                row = conn.execute("SELECT id, message_count FROM sessions WHERE id = ?", (sid,)).fetchone()
+                self.assertEqual(row, (sid, 2))
+            finally:
+                conn.close()
+
+    def test_chat_home_projection_dir_blocks_web_console_only_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            chat_home = Path(tmp) / "chat-home"
+            chat_home.mkdir()
+            with patch.dict(os.environ, {"API_SERVER_ENABLED": "true"}, clear=True), \
+                 patch.object(session_kv_server.chat_notify, "gateway_platforms", return_value=[]), \
+                 patch.object(session_kv_server, "CHAT_HOME_PROJECTION_DIR", str(chat_home)):
+                self.assertFalse(session_kv_server._is_web_console_only_install())
 
 
 if __name__ == "__main__":

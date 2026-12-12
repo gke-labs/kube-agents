@@ -285,6 +285,22 @@ TASK_STEP_DETAIL_MAX_CHARS = 4000
 WORKER_PROMPT_PREFIX = worker_transcript.WORKER_PROMPT_PREFIX
 HERMES_JSON_CONTENT_PREFIX = "\x00json:"
 HERMES_STATE_DB_FILENAME = worker_transcript.HERMES_STATE_DB_FILENAME
+SCHEDULED_REPORT_MARKER = "[scheduled]"
+SCHEDULED_SESSION_SOURCE = "api_server"
+STATE_DB_WRITE_TIMEOUT_S = 10.0
+MESSAGES_PER_SCHEDULED_REPORT = 2
+API_SERVER_ENABLED_ENV = "API_SERVER_ENABLED"
+TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes"})
+CHAT_HOME_PROJECTION_DIR = "/etc/kube-agents/chat-home"
+CHAT_CONFIGURED_ENV_KEYS = (
+    "CHAT_INTEGRATION_ENABLED",
+    "GOOGLE_CHAT_HOME_CHANNEL",
+    "SLACK_HOME_CHANNEL",
+    "TEAMS_HOME_CHANNEL",
+    "GOOGLE_CHAT_RELAY_URL",
+    "SLACK_RELAY_URL",
+    "SLACK_BOT_TOKEN",
+)
 # Fail-closed placeholder returned for every worker step kind (`thinking`,
 # `tool_call`, `tool_result`, `reply`) and card text field whenever
 # `AuditRedactor` cannot be loaded or structural recursion exceeds Python's limit.
@@ -5786,8 +5802,9 @@ def _cron_report_session_id(profile: str, job_id: str, day: str) -> str:
     """Deterministic routing id for one job's reports on one UTC day.
 
     It keys the routing row, so consecutive reports from the same job share a
-    thread for the day instead of opening a new one every tick, and the
-    24-hour report index. No gateway session is created under it. Yesterday's
+    thread for the day instead of opening a new one every tick, the 24-hour
+    report index, and the gateway `state.db` session read by the Web Console's
+    `#scheduled` channel. Yesterday's
     thread does not go dark when the day rolls over — `incident_context` resolves a reply
     by (chat_id, thread_id) out of the `incidents` table, which is keyed on the
     thread rather than on this id and lives for CLEANUP_TTL_DAYS.
@@ -6813,6 +6830,103 @@ def _record_failure_posted(profile: str, job_id: str, reason: str | None) -> Non
         logger.error(f"Relay for {profile}/{job_id}: posted failure not recorded: {exc!r}")
 
 
+def _is_web_console_only_install() -> bool:
+    """True when the gateway serves the Web Console API with no chat platform configured.
+
+    Distinguishes an intentional chat-less Web Console install from a chat-enabled
+    install whose ``homeChannel`` failed validation: if any gateway chat backend,
+    chat integration env var (including operator-rendered ``CHAT_INTEGRATION_ENABLED``),
+    or mounted ``/etc/kube-agents/chat-home`` projection directory is present,
+    scheduled delivery must still surface ``_no_chat_route_error()`` so
+    ``chat_delivery_watch`` catches it.
+    """
+    if os.environ.get(API_SERVER_ENABLED_ENV, "").strip().lower() not in TRUTHY_ENV_VALUES:
+        return False
+    if chat_notify.gateway_platforms():
+        return False
+    if os.path.isdir(CHAT_HOME_PROJECTION_DIR):
+        return False
+    return not any(os.environ.get(k, "").strip() for k in CHAT_CONFIGURED_ENV_KEYS)
+
+
+def _gateway_state_db_path() -> Optional[Path]:
+    """Return the gateway's ``state.db`` path, honouring ``HERMES_GATEWAY_PROFILE``."""
+    data_root = _feed_data_root()
+    gateway_profile = os.environ.get(GATEWAY_PROFILE_ENV, "").strip()
+    if gateway_profile and gateway_profile != DEFAULT_PROFILE:
+        return _profile_state_db(data_root, gateway_profile)
+    candidate = data_root / HERMES_STATE_DB_FILENAME
+    return candidate if candidate.is_file() else None
+
+
+def _persist_cron_report_to_state_db(
+    session_id: str,
+    title: str,
+    report: str,
+    *,
+    state_db_path: Optional[Path] = None,
+    now: Optional[float] = None,
+) -> bool:
+    """Persist a scheduled cron report into Hermes' ``state.db`` for Web Console ``#scheduled``.
+
+    Scrubs both prompt and report through :func:`_scrub_worker_step_text` before
+    writing so raw credentials never reach ``state.db``. Returns ``True`` when
+    the report was written into an existing ``state.db``, or ``False`` when no
+    ``state.db`` is present or the write fails (failing closed so headless
+    installs without a gateway store preserve their existing no-chat-route error).
+    """
+    if not session_id or not report:
+        return False
+    try:
+        db_path = state_db_path if state_db_path is not None else _gateway_state_db_path()
+    except Exception:
+        return False
+    if db_path is None or not db_path.is_file():
+        return False
+    ts = time.time() if now is None else now
+    raw_prompt = f"{SCHEDULED_REPORT_MARKER}\n{title.strip()}" if title and title.strip() else SCHEDULED_REPORT_MARKER
+    prompt_text = _scrub_worker_step_text("reply", raw_prompt)
+    scrubbed_report = _scrub_worker_step_text("reply", report)
+    session_title = f"{TRIAGE_SESSION_TITLE_PREFIX}{session_id}"
+    conn = None
+    in_tx = False
+    try:
+        conn = sqlite3.connect(str(db_path), timeout=STATE_DB_WRITE_TIMEOUT_S, isolation_level=None)
+        conn.execute("PRAGMA synchronous=FULL")
+        conn.execute("BEGIN IMMEDIATE")
+        in_tx = True
+        conn.execute(
+            "INSERT INTO sessions (id, source, title, started_at, last_activity_at, message_count) "
+            "VALUES (?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET "
+            "message_count = COALESCE(message_count, 0) + excluded.message_count, "
+            "last_activity_at = excluded.last_activity_at",
+            (session_id, SCHEDULED_SESSION_SOURCE, session_title, ts, ts, MESSAGES_PER_SCHEDULED_REPORT),
+        )
+        conn.execute(
+            "INSERT INTO messages (session_id, role, content, timestamp) VALUES (?, 'user', ?, ?)",
+            (session_id, prompt_text, ts),
+        )
+        conn.execute(
+            "INSERT INTO messages (session_id, role, content, timestamp) VALUES (?, 'assistant', ?, ?)",
+            (session_id, scrubbed_report, ts),
+        )
+        conn.execute("COMMIT")
+        in_tx = False
+        return True
+    except sqlite3.Error as exc:
+        if conn is not None and in_tx:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+        logger.warning(f"Relay: failed persisting scheduled report {session_id} to state.db: {exc!r}")
+        return False
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 def relay_cron_report(
     session_id: str,
     profile: str,
@@ -6854,9 +6968,11 @@ def relay_cron_report(
     leave that channel with nothing at all.
 
     Returns `(error, undelivered)`. `error` is None when the report
-    reached at least one chat platform, else a short description of what went
-    wrong; the caller turns that into a non-2xx and the string ends up in the
-    job's `last_delivery_error` — see :func:`submit_cron_report`.
+    reached at least one chat platform or—on a chat-disabled install with a
+    gateway `state.db`—persisted to the Web Console `#scheduled` session store,
+    else a short description of what went wrong; the caller turns that into a
+    non-2xx and the string ends up in the job's `last_delivery_error` — see
+    :func:`submit_cron_report`.
 
     `undelivered` names the platforms this report did not reach while another one
     did. Delivering to one audience of two is how #1094 lost seven days of
@@ -6868,7 +6984,9 @@ def relay_cron_report(
     `also_delivered_to` are not in it: the scheduler is posting there itself, so
     they are skipped rather than missed.
 
-    An install with no chat route gets no send at all, where the fallback to
+    An install with no chat route persists the report to the gateway's
+    `state.db` when present (feeding the Web Console `#scheduled` channel) and
+    otherwise returns :func:`_no_chat_route_error`, where the fallback to
     DEFAULT_CHAT_PLATFORM would post to a platform it may not have (#3385): one
     with no armed route. An armed route with no home channel is routed through
     the fallback, sends, and the gateway refuses and keeps the post. The
@@ -6883,6 +7001,14 @@ def relay_cron_report(
     `incident_context` replays, not from a session the turn left behind.
     """
     if _chat_platforms_disabled():
+        console_body = truncation_notice + report
+        persisted = _persist_cron_report_to_state_db(session_id, title or job_id, console_body)
+        if persisted and _is_web_console_only_install():
+            logger.info(
+                f"Relay for {profile}/{job_id}: persisted scheduled report to "
+                f"{session_id} for web console (#scheduled)"
+            )
+            return None, []
         error = _no_chat_route_error()
         logger.error(f"Relay for {profile}/{job_id}: report not sent: {error}")
         return error, []
@@ -7053,6 +7179,7 @@ def relay_cron_report(
     undelivered = [p for p in platforms if p not in threads and p not in unthreaded]
     if not threads:
         if unthreaded:
+            _persist_cron_report_to_state_db(session_id, title or job_id, message)
             return None, undelivered
         # chat_delivery_watch's HARD_UNDELIVERED_RE matches on this wording.
         return f"composed but not delivered to {', '.join(platforms)}", undelivered
@@ -7110,6 +7237,7 @@ def relay_cron_report(
             f"Relay for {profile}/{job_id}: delivered to {', '.join(threads)} but not to "
             f"{', '.join(undelivered)}"
         )
+    _persist_cron_report_to_state_db(session_id, title or job_id, message)
     return None, undelivered
 
 

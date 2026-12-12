@@ -831,6 +831,12 @@ const (
 	// routed_platforms) reads it too, as a comma-separated list: the home-post
 	// fallback when no armed route has a home channel.
 	a2aNotifyConversationsEnvVar = "A2A_NOTIFY_CONVERSATIONS"
+	// Set to "true" on the platform-agent container whenever any chat
+	// integration (Slack, Google Chat, or Teams) is enabled in the CR,
+	// regardless of whether homeChannel passed validation. Lets the cron
+	// relay distinguish a chat-less Web Console install from a chat install
+	// with a malformed homeChannel.
+	chatIntegrationEnabledEnvVar = "CHAT_INTEGRATION_ENABLED"
 	// The prefix of a Chat space resource name.
 	a2aGchatSpacePrefix      = "spaces/"
 	a2aChatDisplayModeEnvVar = "A2A_CHAT_DISPLAY_MODE"
