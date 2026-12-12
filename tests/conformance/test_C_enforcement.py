@@ -2785,6 +2785,37 @@ class C1IsolationIsStructural(unittest.TestCase):
             "compiled list does not name",
         )
 
+    def test_C1_the_a2a_doors_absent_delegation_list_is_nobody(self) -> None:
+        """The A2A door's delegation lists fail closed (gke-labs#2478).
+
+        Unlike the target lists above, the door's own lists
+        (A2A_TARGET_ALLOWED_USERS_A2A, _A2A_GOOGLE, _A2A_ENTRA) read an absent
+        list as nobody: the door admits programs, so a door caller's session
+        delegates only under a list an operator wrote for that class. The
+        gateway's tests pin the behaviour; this pins the shape they rely on,
+        so a future "fix" that makes the door fail open like a chat backend,
+        or drops a class from the rule, is a visible change.
+        """
+        allowlist = h.text("a2a_gateway_allowlist")
+        body = _go_code(allowlist, "doorRefusal")
+        self.assertIn("if set == nil {", body, "doorRefusal lost its absent-list branch")
+        self.assertIn(
+            "return ruleDelegationDoorUnlisted",
+            body.split("if set == nil {")[1].split("}")[0],
+            "doorRefusal answers an absent door list with something other than refusal",
+        )
+        self.assertIn(
+            'if subject == "" || !set[subject] {',
+            body,
+            "doorRefusal's membership check changed; a looser join or a dropped "
+            "blank-subject guard could admit a door caller the list does not name",
+        )
+        classes = _go_code(allowlist, "isA2ADoorBackend")
+        for backend in ("a2aBackend", "a2aGoogleBackend", "a2aEntraBackend"):
+            with self.subTest(backend=backend):
+                self.assertIn(backend, classes, "%s fell out of the door's rule" % backend)
+        self.assertNotIn("injectBackend", classes, "the inject door is deliberately not held to the door's rule")
+
     def test_C1_the_tier_membership_env_name_agrees_across_the_module_boundary(self) -> None:
         """Tier membership crosses the same boundary (#3659).
 

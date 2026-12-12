@@ -461,9 +461,16 @@ type Config struct {
 	// backend -> ids in that backend's vocabulary. Only "platform" is
 	// populated from env today (EnvTargetAllowedUsersGchat/Slack); an absent
 	// pair means all authenticated users, and a present pair whose list is
-	// empty means nobody. The A2A door's backend ("a2a") is the exception:
-	// no pair for it means nobody (doorUnlisted). See allowlist.go.
+	// empty means nobody. The A2A door's backends are held to their own
+	// lists instead (DoorDelegateAllowedUsers). See allowlist.go.
 	TargetAllowedUsers map[string]map[string][]string
+	// DoorDelegateAllowedUsers is the A2A door's delegation lists, by door
+	// backend (a2a, a2a-google, a2a-entra) -> ids in that class's
+	// vocabulary (EnvTargetAllowedUsersA2A, ...A2AGoogle, ...A2AEntra). A
+	// listed caller's session may delegate to any target its other checks
+	// allow; no entry for a backend means nobody from it may, and a present
+	// entry whose list is empty means nobody too (doorRefusal).
+	DoorDelegateAllowedUsers map[string][]string
 	// TierMembership maps a person, by backend and plaintext user id, to the
 	// tier their AgentProfile tasks run at (#3659, Tier 2c): the operator
 	// renders the PlatformAgent's spec.tiers.membership into
@@ -1299,6 +1306,18 @@ func FromEnv() (*Config, error) {
 	}
 	if len(platformLists) > 0 {
 		cfg.TargetAllowedUsers[targetPlatform] = platformLists
+	}
+	// The door's lists, read the same way: set, even set empty, is a list;
+	// unset is none, which for the door is nobody.
+	cfg.DoorDelegateAllowedUsers = map[string][]string{}
+	for backend, env := range map[string]string{
+		a2aBackend:       EnvTargetAllowedUsersA2A,
+		a2aGoogleBackend: EnvTargetAllowedUsersA2AGoogle,
+		a2aEntraBackend:  EnvTargetAllowedUsersA2AEntra,
+	} {
+		if raw, ok := os.LookupEnv(env); ok {
+			cfg.DoorDelegateAllowedUsers[backend] = append([]string{}, splitList(raw)...)
+		}
 	}
 	members, err := parseTierMembership(os.Getenv(EnvTierMembership))
 	if err != nil {
