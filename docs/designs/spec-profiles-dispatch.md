@@ -351,7 +351,16 @@ paths:
   dispatcher tells them apart by the submission's requester: the trigger ingress writes
   `trigger`, and every task below copies its parent's. A child the dispatcher re-adopts after a
   restart counts as an unattended chain's until it ends. So a trigger's run and its children
-  never hold the slots people need (a user schedule's run takes its creator's tier, as before). When admission stalls over a cap, the
+  never hold the slots people need (a user schedule's run takes its creator's tier, as before). Amended 12/11 (#9351): a
+  script share (`scriptReserve`) sits outside the ceiling, for top-level script runs only (a
+  trigger naming a profile script, which runs no model). While it is above 0 a script run waits
+  for the share and never takes a ceiling slot, and no other task takes the share; a script
+  child is a child, placed on the ceiling. It defaults to 2 when a bound profile declares
+  `spec.scripts`, and 0 otherwise, which keeps script runs on the shared slots as before. A
+  script run the dispatcher re-adopts after a restart goes back into the share when its lease
+  record says it held a slot there; a record from an older dispatcher puts it on the ceiling.
+  Under Job mode the profile namespace's Job pod quota is twice the ceiling and the share
+  together. When admission stalls over a cap, the
   dispatcher's warning names the cap and counts the tasks holding slots by kind and side.
 - ~~Each durable counts against the TASKS consumer budget (#2077), so that formula includes
   them.~~ Amended 10/28: the durables live on `PROFILE_SUBMITS`, whose `max_consumers` is
@@ -364,7 +373,7 @@ leave open:
 
 - **Settings.** The operator renders a dispatch ConfigMap, `<agent>-a2a-dispatch`, from
   `spec.harness.tuning.profiles` and the bound profiles, every value resolved, and the
-  dispatcher watches it. It carries the ceiling and both reserves, each profile's tiers,
+  dispatcher watches it. It carries the ceiling, both reserves and the script share, each profile's tiers,
   concurrency, queue timeout and deadline (the dispatcher derives each profile's durables from
   its tiers and draining tiers, and the config is written compact; #5479), and four intervals: `leaseSeconds`
   (default 90), `renewSeconds` (20; a lease is at least three renewals),

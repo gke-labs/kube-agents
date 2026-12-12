@@ -670,16 +670,20 @@ func dispatcherGrantNamesErr(agent *agentv1alpha1.PlatformAgent, profiles []agen
 // a2aDispatchConfig is lib.DispatchConfig as this module renders it; the
 // dispatch-config test decodes the render into lib's type.
 type a2aDispatchConfig struct {
-	Version              string `json:"version"`
-	Namespace            string `json:"namespace"`
-	ProfileNamespace     string `json:"profileNamespace"`
-	Ceiling              int    `json:"ceiling"`
-	InteractiveReserve   int    `json:"interactiveReserve"`
-	ChildReserve         int    `json:"childReserve"`
-	LeaseSeconds         int    `json:"leaseSeconds"`
-	RenewSeconds         int    `json:"renewSeconds"`
-	RestartGraceSeconds  int    `json:"restartGraceSeconds"`
-	AcceptTimeoutSeconds int    `json:"acceptTimeoutSeconds"`
+	Version            string `json:"version"`
+	Namespace          string `json:"namespace"`
+	ProfileNamespace   string `json:"profileNamespace"`
+	Ceiling            int    `json:"ceiling"`
+	InteractiveReserve int    `json:"interactiveReserve"`
+	ChildReserve       int    `json:"childReserve"`
+	// ScriptReserve is lib.DispatchConfig's (#9351): the script share,
+	// resolveProfileScriptReserve. 0 is left out, as an older operator's
+	// config has it, which keeps script runs on the shared slots.
+	ScriptReserve        int `json:"scriptReserve,omitempty"`
+	LeaseSeconds         int `json:"leaseSeconds"`
+	RenewSeconds         int `json:"renewSeconds"`
+	RestartGraceSeconds  int `json:"restartGraceSeconds"`
+	AcceptTimeoutSeconds int `json:"acceptTimeoutSeconds"`
 	// SubmitRetentionSeconds is lib.DispatchConfig's: PROFILE_SUBMITS' max
 	// age, the longer of the constant the provision script creates it with
 	// and the live stream's as its Job reports it (dispatchSubmitRetentionSeconds).
@@ -829,6 +833,7 @@ func desiredDispatchConfigDraining(agent *agentv1alpha1.PlatformAgent, profiles 
 // nothing new is dispatched for it.
 func desiredDispatchConfigWith(agent *agentv1alpha1.PlatformAgent, profiles []agentv1alpha1.AgentProfile, jobTemplates map[string]profileJobTemplates, draining []a2aDispatchProfile) (a2aDispatchConfig, error) {
 	cfg := dispatchConfigHeader(agent)
+	cfg.ScriptReserve = resolveProfileScriptReserve(agent, profiles)
 	resolved := resolveAgentProfileIdentities(agent, profiles)
 	for i := range profiles {
 		p := &profiles[i]

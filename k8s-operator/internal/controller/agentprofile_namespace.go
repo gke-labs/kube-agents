@@ -122,6 +122,22 @@ func resolveProfileCeiling(agent *agentv1alpha1.PlatformAgent) int {
 	return min(resolveKanbanMaxInProgress(agent), agentv1alpha1.MaxProfileCeiling)
 }
 
+// resolveProfileScriptReserve is the script share (#9351): the CR's
+// spec.harness.tuning.profiles.scriptReserve, or, absent,
+// DefaultProfileScriptReserve when any of profiles declares spec.scripts and
+// 0 otherwise, so an install with no helper scripts sees no change.
+func resolveProfileScriptReserve(agent *agentv1alpha1.PlatformAgent, profiles []agentv1alpha1.AgentProfile) int {
+	if t := profileTuning(agent); t != nil && t.ScriptReserve != nil {
+		return *t.ScriptReserve
+	}
+	for i := range profiles {
+		if len(profiles[i].Spec.Scripts) > 0 {
+			return agentv1alpha1.DefaultProfileScriptReserve
+		}
+	}
+	return 0
+}
+
 // profileTuning is spec.harness.tuning.profiles, or nil.
 func profileTuning(agent *agentv1alpha1.PlatformAgent) *agentv1alpha1.ProfileTuning {
 	if t := agentTuning(agent); t != nil {
@@ -220,14 +236,15 @@ func profileInteractiveTiers(profile *agentv1alpha1.AgentProfile) int {
 // pods covers the three kinds of pod the namespace runs: the warm workers
 // (resolveProfileWarmReplicas for each interactive (profile, tier)), one rollout surge pod
 // per warm pool, and the Job pods (unattended tasks', and at any tier
-// permit-carrying ones', #5646), which the dispatcher holds to the ceiling. Interactive tasks run in the warm workers, so they
+// permit-carrying ones', #5646), which the dispatcher holds to the ceiling and the script share. Interactive tasks run in the warm workers, so they
 // add no pods. Like the session quota, the key is `pods`, which counts
 // non-terminal pods only, and a pod in its deletion grace period is not yet
 // terminal. Where Job mode can run (the chart's Job policy signal and any
 // bound profile, since every profile has Job templates), a task's slot is free once its Job
 // is deleted, so the next Job's pod can start while the last one's still
 // terminates: a second ceiling's worth covers one terminating Job pod per
-// slot. It is the only key for now; requests.cpu and
+// slot. The script share's runs (#9351) run on Jobs outside the ceiling, so
+// the share joins the ceiling in both. It is the only key for now; requests.cpu and
 // requests.memory join the map once the sizing budget gives them values,
 // and adding one is a line here.
 func profileQuotaHard(agent *agentv1alpha1.PlatformAgent, profiles []agentv1alpha1.AgentProfile) map[corev1.ResourceName]int64 {
@@ -240,9 +257,10 @@ func profileQuotaHard(agent *agentv1alpha1.PlatformAgent, profiles []agentv1alph
 	jobs := resolveProfileCeiling(agent)
 	// Under Job mode every profile has Job templates (its unattended tasks',
 	// and at every tier its permit-carrying ones', #5646), so the Job pods'
-	// budget doubles whenever any profile is bound.
+	// budget doubles whenever any profile is bound. The script share's runs
+	// (#9351) run only there, outside the ceiling, so it grows by them too.
 	if dispatcherJobPolicyRendered() && len(profiles) > 0 {
-		jobs *= 2
+		jobs = 2 * (jobs + resolveProfileScriptReserve(agent, profiles))
 	}
 	return map[corev1.ResourceName]int64{
 		corev1.ResourcePods: int64(warm + pools + jobs),

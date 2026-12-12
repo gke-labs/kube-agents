@@ -162,7 +162,7 @@ func dispatcherIdentityShare(agent *agentv1alpha1.PlatformAgent, base int, p *ag
 // one more byte for the comma it takes in the array: exact for every entry
 // after the first, one over for the first, never under.
 func a2aDispatchConfigShares(agent *agentv1alpha1.PlatformAgent, profiles []*agentv1alpha1.AgentProfile) (base int, shares []int, err error) {
-	m := newDispatchConfigMeasure(agent)
+	m := newDispatchConfigMeasure(agent, profiles)
 	if base, err = m.bytes(nil); err != nil {
 		return 0, nil, err
 	}
@@ -184,14 +184,28 @@ type dispatchConfigMeasure struct {
 	jobMode bool
 }
 
-func newDispatchConfigMeasure(agent *agentv1alpha1.PlatformAgent) dispatchConfigMeasure {
+func newDispatchConfigMeasure(agent *agentv1alpha1.PlatformAgent, profiles []*agentv1alpha1.AgentProfile) dispatchConfigMeasure {
 	m := dispatchConfigMeasure{agent: agent, header: dispatchConfigHeader(agent), jobMode: dispatcherJobPolicyRendered()}
 	// The Version is a fixed-width hex digest (desiredDispatchConfigWith).
 	m.header.Version = strings.Repeat("0", 2*dispatchConfigVersionBytes)
 	if m.jobMode {
 		m.header.JobLabels = dispatchJobLabels(agent)
 	}
+	// The script share (#9351), resolved as the written config resolves it.
+	// The config is written for these profiles or fewer, so a share
+	// defaulted from a profile's spec.scripts is never counted short.
+	m.header.ScriptReserve = resolveProfileScriptReserve(agent, derefProfiles(profiles))
 	return m
+}
+
+// derefProfiles is profiles by value, as resolveProfileScriptReserve takes
+// them.
+func derefProfiles(profiles []*agentv1alpha1.AgentProfile) []agentv1alpha1.AgentProfile {
+	out := make([]agentv1alpha1.AgentProfile, 0, len(profiles))
+	for _, p := range profiles {
+		out = append(out, *p)
+	}
+	return out
 }
 
 // bytes is the config's size with these entries.
@@ -277,7 +291,7 @@ func dispatcherCeilingCut(agent *agentv1alpha1.PlatformAgent, bound []*agentv1al
 		return dispatcherCut{}, err
 	}
 	idBase := idUsed
-	m := newDispatchConfigMeasure(agent)
+	m := newDispatchConfigMeasure(agent, bound)
 	cfgUsed, err := m.bytes(nil)
 	if err != nil {
 		return dispatcherCut{}, err
