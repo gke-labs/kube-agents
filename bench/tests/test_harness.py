@@ -1544,6 +1544,24 @@ def test_a_connection_dropped_in_flight_is_retried(
     assert recorded_pf_resets == [stub_agent.server_address[1]]
 
 
+def test_a_dropped_connection_through_agent_url_pauses_before_the_retry(
+    stub_agent: _StubAgentServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With ``AGENT_URL`` there is no tunnel respawn to wait on, so the retry
+    itself must give the caller's relay time to recover: two drops spent in
+    milliseconds would end a run on a blip the relay rides out."""
+    stub_agent.drop_on = frozenset({1, 2})
+    pauses: list[tuple[int, float]] = []
+    monkeypatch.setattr(harness.time, "sleep", lambda seconds: pauses.append((len(stub_agent.requests), seconds)))
+
+    result = KubeAgentsHarness().run("Provision operator agent in cluster mercury-09.")
+
+    assert result.output == _FINAL_TEXT
+    assert len(stub_agent.requests) == 3
+    for attempt in (1, 2):
+        assert sum(seconds for n, seconds in pauses if n == attempt) >= 1.0, pauses
+
+
 def test_a_failed_respawn_is_absorbed_and_the_ceiling_still_ends_the_run(
     stub_agent: _StubAgentServer, owned_tunnel: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
