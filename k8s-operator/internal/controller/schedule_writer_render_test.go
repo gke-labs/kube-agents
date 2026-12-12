@@ -8,6 +8,8 @@ import (
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
@@ -15,6 +17,7 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
@@ -36,8 +39,9 @@ func gatewayScheduleWriteVerbs(agent *agentv1alpha1.PlatformAgent) []string {
 	return verbs
 }
 
-// The schedule tool's writer: the gateway's Role gains create, update and delete on
-// AgentSchedules, never patch or the status, and only while it mints
+// The schedule tool's writer: the gateway's Role gains update and delete on
+// AgentSchedules (create rides on the creator policy's uid, below), never
+// patch or the status, and only while it mints
 // run claims; the broker gets the tool's switch under the same verdict; and
 // the gateway gets the task-signing public key under it too.
 func TestTheScheduleWriterRendersOnlyWithRunClaims(t *testing.T) {
@@ -60,7 +64,7 @@ func TestTheScheduleWriterRendersOnlyWithRunClaims(t *testing.T) {
 			verbs := gatewayScheduleWriteVerbs(c.agent)
 			want := []string(nil)
 			if c.on {
-				want = []string{"create", "delete", "update"}
+				want = []string{"delete", "update"}
 			}
 			if !slices.Equal(verbs, want) {
 				t.Errorf("gateway AgentSchedule write verbs %v, want %v", verbs, want)
@@ -133,19 +137,46 @@ func TestTheExecTierDropsTheBrokersScheduleSwitch(t *testing.T) {
 	}
 }
 
-// The gateway is handed the live creator policy's uid, for the confirmed
-// create's provenance, only while the schedule writer is rendered and the
-// chart signalled the policy; with no policy to read it gets nothing, and
-// refuses create and update.
-func TestTheGatewayGetsTheCreatorPolicyUIDOnlyForTheWriter(t *testing.T) {
+// creatorPolicyFixture is the creator policy and binding as the chart
+// renders them in the runners shape, and the namespace's list naming the A2A
+// gateway, as the API server stores them; paramless renders the shape
+// without the param instead.
+func creatorPolicyFixture(t *testing.T, agent *agentv1alpha1.PlatformAgent, paramless bool) []client.Object {
+	t.Helper()
+	file := agentScheduleCreatorPolicyFile
+	if paramless {
+		file = agentScheduleCreatorPolicyFallbackFile
+	}
+	policy, binding := creatorPolicyFromFile(t, file)
+	policy.UID = "policy-uid-live"
+	objs := []client.Object{policy, binding}
+	if !paramless {
+		// The list counts only a live agent's rendered gateway.
+		objs = append(objs, agent.DeepCopy())
+		objs = append(objs, renderedGateway(agent)...)
+		objs = append(objs, &agentv1alpha1.ScheduleRunners{
+			ObjectMeta: metav1.ObjectMeta{Name: agentv1alpha1.ScheduleRunnersName, Namespace: agent.Namespace},
+			Spec:       agentv1alpha1.ScheduleRunnersSpec{Usernames: []string{scheduleRunnersUsername(agent)}},
+		})
+	}
+	return objs
+}
+
+// The gateway is handed the live creator policy's uid, and its Role the
+// create verb, only while the schedule writer is rendered and the creator
+// policy is in place in the runners shape with this namespace's list. A
+// read that fails other than absent or forbidden fails the pass instead, so
+// a blip never drops the uid.
+func TestTheGatewayGetsTheCreatorPolicyUIDAndCreateOnlyWithTheRunnersPolicy(t *testing.T) {
 	runClaimsTestEnv(t, runClaimsTestOperator)
 	t.Setenv(AgentSchedulesEnvVar, "true")
 	t.Setenv(a2aSessionClusterViewEnvVar, "true")
+	t.Setenv(AgentScheduleCreatorPolicyEnvVar, "true")
 	scheme := runtime.NewScheme()
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
-	policy := &admissionregistrationv1.ValidatingAdmissionPolicy{ObjectMeta: metav1.ObjectMeta{Name: agentScheduleCreatorPolicyName, UID: "policy-uid-live"}}
-	withPolicy := fake.NewClientBuilder().WithScheme(scheme).WithObjects(policy).Build()
-	without := fake.NewClientBuilder().WithScheme(scheme).Build()
+	utilruntime.Must(agentv1alpha1.AddToScheme(scheme))
+	writer := runClaimsTestAgent(ptr.To(true))
+	writer.UID = "agent-uid"
 	uidEnv := func(dep *appsv1.Deployment) string {
 		for _, c := range dep.Spec.Template.Spec.Containers {
 			if c.Name != a2aGatewayContainerName {
@@ -159,25 +190,54 @@ func TestTheGatewayGetsTheCreatorPolicyUIDOnlyForTheWriter(t *testing.T) {
 		}
 		return ""
 	}
+	hasCreate := func(role *rbacv1.Role) bool {
+		for _, r := range role.Rules {
+			if slices.Contains(r.Resources, "agentschedules") && slices.Contains(r.Verbs, "create") {
+				return true
+			}
+		}
+		return false
+	}
+	self := func(context.Context) (string, error) { return testOperatorUsername, nil }
 	for name, c := range map[string]struct {
-		agent     *agentv1alpha1.PlatformAgent
-		signalled string
-		reader    client.Client
-		want      string
+		agent *agentv1alpha1.PlatformAgent
+		objs  []client.Object
+		want  string
 	}{
-		"writer, policy":        {runClaimsTestAgent(ptr.To(true)), "true", withPolicy, "policy-uid-live"},
-		"writer, no policy":     {runClaimsTestAgent(ptr.To(true)), "true", without, ""},
-		"writer, not signalled": {runClaimsTestAgent(ptr.To(true)), "", withPolicy, ""},
-		"no writer":             {runClaimsTestAgent(nil), "true", withPolicy, ""},
+		"runners policy and list": {writer, creatorPolicyFixture(t, writer, false), "policy-uid-live"},
+		"paramless policy":        {writer, creatorPolicyFixture(t, writer, true), ""},
+		"no list":                 {writer, creatorPolicyFixture(t, writer, false)[:5], ""},
+		"no policy":               {writer, nil, ""},
+		"no writer":               {runClaimsTestAgent(nil), creatorPolicyFixture(t, writer, false), ""},
 	} {
 		t.Run(name, func(t *testing.T) {
-			t.Setenv(AgentScheduleCreatorPolicyEnvVar, c.signalled)
-			r := &PlatformAgentReconciler{Client: c.reader, APIReader: c.reader}
+			cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(c.objs...).Build()
+			r := &PlatformAgentReconciler{Client: cl, APIReader: cl, OperatorUsername: self}
+			uid, err := r.agentScheduleCreatorPolicyUID(context.Background(), c.agent)
+			if err != nil {
+				t.Fatal(err)
+			}
 			dep := buildA2AGatewayDeployment(c.agent)
-			withA2AGatewayCreatorPolicyUID(c.agent, dep, r.agentScheduleCreatorPolicyUID(context.Background(), c.agent))
+			withA2AGatewayCreatorPolicyUID(c.agent, dep, uid)
 			if got := uidEnv(dep); got != c.want {
 				t.Errorf("%s = %q, want %q", a2aGatewayCreatorPolicyUIDEnvVar, got, c.want)
 			}
+			if got := hasCreate(withA2AGatewayScheduleCreate(c.agent, buildA2AGatewayRole(c.agent), uid)); got != (c.want != "") {
+				t.Errorf("the Role grants create = %v, want %v", got, c.want != "")
+			}
 		})
 	}
+	t.Run("a transient read error fails the pass", func(t *testing.T) {
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(creatorPolicyFixture(t, writer, false)...).
+			WithInterceptorFuncs(interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*admissionregistrationv1.ValidatingAdmissionPolicy); ok {
+					return apierrors.NewServiceUnavailable("etcd blip")
+				}
+				return c.Get(ctx, key, obj, opts...)
+			}}).Build()
+		r := &PlatformAgentReconciler{Client: cl, APIReader: cl, OperatorUsername: self}
+		if uid, err := r.agentScheduleCreatorPolicyUID(context.Background(), writer); err == nil {
+			t.Fatalf("a transient error read as %q, want an error so the pass requeues and the rendered env stays", uid)
+		}
+	})
 }

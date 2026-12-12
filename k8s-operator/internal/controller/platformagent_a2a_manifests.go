@@ -56,6 +56,7 @@ import (
 
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
+	authenticationv1 "k8s.io/api/authentication/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
@@ -7340,11 +7341,13 @@ func buildA2AGatewayRole(agent *agentv1alpha1.PlatformAgent) *rbacv1.Role {
 	// reconciler that submits them (AgentSchedulesEnabled), so the grant
 	// never outlives its caller. A Role, so no other namespace's schedules.
 	//
-	// Create, update and delete for the schedule tool's writer (cron epic
-	// #4685, piece 4; a2a/gateway/schedule_writer.go and schedule_confirm.go),
-	// which acts as this account on a person's own schedules: a create or an
-	// update the person confirmed, pause and resume (spec.suspend), and
-	// delete. Never the status. The creator admission policy
+	// Update and delete for the schedule tool's writer (cron epic #4685,
+	// piece 4; a2a/gateway/schedule_writer.go and schedule_confirm.go),
+	// which acts as this account on a person's own schedules: an update the
+	// person confirmed, pause and resume (spec.suspend), and delete. Never
+	// the status. Create is granted beside it only while the creator policy
+	// is in place with this namespace's runners list
+	// (withA2AGatewayScheduleCreate). The creator admission policy
 	// (kube-agents-agentschedule-creator) lets this account, while the
 	// namespace's ScheduleRunners lists it, stamp a creator on create and
 	// change a creator's schedule's spec only with the creator unchanged
@@ -7360,7 +7363,7 @@ func buildA2AGatewayRole(agent *agentv1alpha1.PlatformAgent) *rbacv1.Role {
 			role.Rules = append(role.Rules, rbacv1.PolicyRule{
 				APIGroups: []string{agentv1alpha1.GroupVersion.Group},
 				Resources: []string{"agentschedules"},
-				Verbs:     []string{"create", "update", "delete"},
+				Verbs:     []string{"update", "delete"},
 			})
 		}
 	}
@@ -9391,6 +9394,14 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 		state.kvCompactRequeue = r.reconcileA2ASessionStateCompact(ctx, agent, a2aKVCompactClock())
 	}
 
+	// The creator policy's uid, once for the pass: the Role's create and
+	// the gateway's copy of the uid rest on the same reading. A read that
+	// fails other than absent or forbidden fails the pass, so a blip never
+	// drops the uid and rolls the gateway.
+	creatorPolicyUID, err := r.agentScheduleCreatorPolicyUID(ctx, agent)
+	if err != nil {
+		return state, err
+	}
 	// Identity before workload: the gateway pod must not start before the
 	// ServiceAccount its pod spec names exists.
 	// The home-channel record and its projection ride with them: the Role
@@ -9400,7 +9411,7 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	// pass's read of the record, so the file and the condition agree.
 	for _, obj := range []client.Object{
 		buildA2AGatewayServiceAccount(agent),
-		buildA2AGatewayRole(agent),
+		withA2AGatewayScheduleCreate(agent, buildA2AGatewayRole(agent), creatorPolicyUID),
 		buildA2AGatewayRoleBinding(agent),
 		buildHomeChannelRecord(agent),
 		buildHomeChannelProjection(agent, state.homeRecord),
@@ -9484,7 +9495,7 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	// negative that gatewayHeld's requeue clears.
 	dep := buildA2AGatewayDeployment(agent)
 	withA2AGatewayTaskSigningKeys(agent, dep, taskSigningKey.Public)
-	withA2AGatewayCreatorPolicyUID(agent, dep, r.agentScheduleCreatorPolicyUID(ctx, agent))
+	withA2AGatewayCreatorPolicyUID(agent, dep, creatorPolicyUID)
 	if err := ctrl.SetControllerReference(agent, dep, r.Scheme); err != nil {
 		return state, err
 	}
@@ -10727,36 +10738,87 @@ func scheduleWriterRendered(agent *agentv1alpha1.PlatformAgent) bool {
 	return runClaimsDecide(agent).on && a2aSessionClusterViewEnabled(agent)
 }
 
-// withA2AGatewayTaskSigningKeys hands the gateway the task-signing public key
-// (A2A_TASK_SIGNING_PUBLIC_KEYS, the callout's variable) while it mints run
-// claims (runClaimsDecide): the schedule tool's writer verifies a dispatcher's
-// claims-only credential with it (a2a/gateway/schedule_writer.go). The public
-// half only, as the callout and the broker get it. Off, or with no key, the
-// gateway gets nothing, renders the Deployment it had, and verifies session
-// turn credentials alone.
 // a2aGatewayCreatorPolicyUIDEnvVar is the gateway's copy of the AgentSchedule
 // creator admission policy's uid (a2a/gateway/config.go, EnvCreatorPolicyUID).
 const a2aGatewayCreatorPolicyUIDEnvVar = "A2A_AGENTSCHEDULE_CREATOR_POLICY_UID"
 
 // agentScheduleCreatorPolicyUID is the live creator admission policy's uid,
 // for the schedule tool's writer to stamp as a creator's provenance, or ""
-// when the writer isn't rendered, the chart didn't render the policy, or the
-// policy can't be read. The gateway then refuses create and update, as it
-// does with no confirm: a stamp under no live uid would read NeedsAdoption.
-// The operator reads the policy by name already (creatorPolicyInPlace), so
-// the gateway is handed the uid rather than a grant on the cluster-scoped
-// policy. A reinstall that recreates the policy changes the uid, and with it
-// the gateway's template, so the gateway rolls onto the new one.
-func (r *PlatformAgentReconciler) agentScheduleCreatorPolicyUID(ctx context.Context, agent *agentv1alpha1.PlatformAgent) string {
-	if !AgentSchedulesEnabled() || !scheduleWriterRendered(agent) || !agentScheduleCreatorPolicySignalled() {
-		return ""
+// when the writer isn't rendered, or the policy isn't in place as shipped
+// with this namespace's ScheduleRunners list naming the A2A gateway
+// (creatorPolicyInPlace, and the param shape: creatorPolicyTakesRunners).
+// Absent and forbidden read as not in place; any other read error is
+// returned, for a requeue. With "", the gateway refuses create and update,
+// as it does with no confirm: a stamp under no live uid would read
+// NeedsAdoption. The operator reads the policy by name already, so the
+// gateway is handed the uid rather than a grant on the cluster-scoped
+// policy. A reinstall that recreates the policy changes the uid, and with
+// it the gateway's template, so the gateway rolls onto the new one.
+func (r *PlatformAgentReconciler) agentScheduleCreatorPolicyUID(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (string, error) {
+	if !AgentSchedulesEnabled() || !scheduleWriterRendered(agent) {
+		return "", nil
+	}
+	reader := r.a2aReader()
+	uid, why, err := creatorPolicyInPlace(ctx, agentScheduleCreatorPolicySignalled(), reader, r.creatorPolicyOperator, agent.Namespace)
+	if err != nil {
+		return "", err
+	}
+	if uid == "" {
+		logf.FromContext(ctx).V(1).Info("the schedule writer gets no creator policy uid", "why", why)
+		return "", nil
 	}
 	var policy admissionregistrationv1.ValidatingAdmissionPolicy
-	if err := r.a2aReader().Get(ctx, types.NamespacedName{Name: agentScheduleCreatorPolicyName}, &policy); err != nil {
-		logf.FromContext(ctx).V(1).Info("the schedule writer gets no creator policy uid", "policy", agentScheduleCreatorPolicyName, "err", err)
-		return ""
+	if err := reader.Get(ctx, types.NamespacedName{Name: agentScheduleCreatorPolicyName}, &policy); err != nil {
+		if _, _, err := creatorPolicyReadFailure("ValidatingAdmissionPolicy", err); err != nil {
+			return "", err
+		}
+		return "", nil
 	}
-	return string(policy.UID)
+	// The paramless shape is in place too, but it lets no gateway stamp a
+	// creator, so a create under it would be refused at admission.
+	if policy.UID != uid || !creatorPolicyTakesRunners(&policy) {
+		return "", nil
+	}
+	return string(uid), nil
+}
+
+// creatorPolicyOperator is the operator's own username, for the creator
+// policy check: OperatorUsername when set (tests), otherwise asked of the
+// API server once and kept.
+func (r *PlatformAgentReconciler) creatorPolicyOperator(ctx context.Context) (string, error) {
+	if r.OperatorUsername != nil {
+		return r.OperatorUsername(ctx)
+	}
+	r.selfMu.Lock()
+	defer r.selfMu.Unlock()
+	if r.selfName != "" {
+		return r.selfName, nil
+	}
+	review := &authenticationv1.SelfSubjectReview{}
+	if err := r.Create(ctx, review); err != nil {
+		return "", err
+	}
+	if review.Status.UserInfo.Username == "" {
+		return "", fmt.Errorf("the API server reported no username")
+	}
+	r.selfName = review.Status.UserInfo.Username
+	return r.selfName, nil
+}
+
+// withA2AGatewayScheduleCreate adds create on AgentSchedules to role, the
+// gateway's, only while the writer is rendered and the creator policy's uid
+// is known (agentScheduleCreatorPolicyUID): the grant and the stamp it
+// makes come and go together.
+func withA2AGatewayScheduleCreate(agent *agentv1alpha1.PlatformAgent, role *rbacv1.Role, creatorPolicyUID string) *rbacv1.Role {
+	if creatorPolicyUID == "" || !AgentSchedulesEnabled() || !scheduleWriterRendered(agent) {
+		return role
+	}
+	role.Rules = append(role.Rules, rbacv1.PolicyRule{
+		APIGroups: []string{agentv1alpha1.GroupVersion.Group},
+		Resources: []string{"agentschedules"},
+		Verbs:     []string{"create"},
+	})
+	return role
 }
 
 // withA2AGatewayCreatorPolicyUID renders uid on the gateway, while the
@@ -10774,6 +10836,13 @@ func withA2AGatewayCreatorPolicyUID(agent *agentv1alpha1.PlatformAgent, dep *app
 	}
 }
 
+// withA2AGatewayTaskSigningKeys hands the gateway the task-signing public key
+// (A2A_TASK_SIGNING_PUBLIC_KEYS, the callout's variable) while it mints run
+// claims (runClaimsDecide): the schedule tool's writer verifies a dispatcher's
+// claims-only credential with it (a2a/gateway/schedule_writer.go). The public
+// half only, as the callout and the broker get it. Off, or with no key, the
+// gateway gets nothing, renders the Deployment it had, and verifies session
+// turn credentials alone.
 func withA2AGatewayTaskSigningKeys(agent *agentv1alpha1.PlatformAgent, dep *appsv1.Deployment, public string) {
 	if public == "" || !scheduleWriterRendered(agent) {
 		return

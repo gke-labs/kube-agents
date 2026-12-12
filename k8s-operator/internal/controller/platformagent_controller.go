@@ -604,6 +604,13 @@ type PlatformAgentReconciler struct {
 	Scheme          *runtime.Scheme
 	DiscoveryClient discovery.DiscoveryInterface
 
+	// OperatorUsername overrides how the operator learns its own username
+	// for the AgentSchedule creator policy check (creatorPolicyOperator);
+	// nil asks the API server.
+	OperatorUsername func(context.Context) (string, error)
+	selfMu           sync.Mutex
+	selfName         string
+
 	// prunedUsageStatus records, per CR, when the served CRD was last seen to
 	// drop status.usage on a write: the operator is running ahead of its CRD.
 	// While the record is fresh the Ready writer stops gating on
