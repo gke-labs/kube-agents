@@ -179,6 +179,73 @@ class A1AuthorityIsNotObtainableThroughUs(unittest.TestCase):
                 self.assertTrue(decision.message.strip())
 
 
+class A3TextTheBrokerPostsToGitLabActsAsNothing(unittest.TestCase):
+    """A3: the broker's credential acts only through its verbs. GitLab runs a
+    line that starts with `/` in a note or a description as a quick action
+    under the credential that posted it, so no text the broker posts there may
+    carry one."""
+
+    TEXT = "/approve\nPin the chart.\r\n/label ~x\n/approve\r/close"
+
+    VERBS = ("proposal_create", "proposal_update", "proposal_comment", "issue_create", "issue_update", "issue_comment")
+
+    # Writes whose text GitLab doesn't read for quick actions, each with why.
+    NOT_QUICK_ACTION_TEXT = {
+        "label_ensure": "a label's description",
+        "commit_status_set": "a commit status's description",
+        "proposal_acknowledge": "an award emoji on a note, no text",
+    }
+
+    @staticmethod
+    def _forge():
+        import providers
+
+        cls = next(c for c in providers.AVAILABLE if c.name == "gitlab")
+        return cls("gitlab.com", "/var/run/forge/token", ())
+
+    def _posted(self, verb: str, payload: dict) -> list[str]:
+        sent: list[str] = []
+
+        def api(method, path, *, params=None, body=None, raw=None, with_headers=False):
+            for key in ("body", "description"):
+                if isinstance(body, dict) and isinstance(body.get(key), str):
+                    sent.append(body[key])
+            return {"iid": 1, "id": 1, "state": "opened", "author": {"username": "u"}, "labels": []}
+
+        getattr(self._forge(), verb)(api, "acme/infra", payload)
+        return sent
+
+    def test_A3_every_gitlab_text_write_is_covered(self) -> None:
+        import inspect
+
+        cls = type(self._forge())
+        writers = set()
+        for name, fn in inspect.getmembers(cls, inspect.isfunction):
+            if fn.__module__ != cls.__module__:
+                continue
+            src = inspect.getsource(fn)
+            if ('"POST"' in src or '"PUT"' in src) and ('"description"' in src or "/notes" in src or "_text_fields" in src):
+                writers.add(name)
+        self.assertEqual(set(), writers - set(self.VERBS) - set(self.NOT_QUICK_ACTION_TEXT),
+                         "a GitLab write that sends text is in neither list")
+
+    def test_A3_no_text_posted_to_gitlab_starts_a_line_with_a_slash(self) -> None:
+        for verb, payload in (
+            ("proposal_create", {"title": "t", "body": self.TEXT, "source": "platform-agent/x", "target": "main"}),
+            ("proposal_update", {"number": 1, "body": self.TEXT}),
+            ("proposal_comment", {"number": 1, "body": self.TEXT}),
+            ("issue_create", {"title": "t", "body": self.TEXT}),
+            ("issue_update", {"number": 1, "body": self.TEXT}),
+            ("issue_comment", {"number": 1, "body": self.TEXT}),
+        ):
+            with self.subTest(verb=verb):
+                sent = self._posted(verb, payload)
+                self.assertTrue(sent, f"{verb} posted no text")
+                for text in sent:
+                    lines = re.split(r"\r\n|\r|\n", text)
+                    self.assertFalse([line for line in lines if line.startswith("/")], f"{verb} posted {text!r}")
+
+
 class A3ThePrincipalComesFromAVerifiedChannel(unittest.TestCase):
     """A3: identity is set by the broker, never asserted by the caller."""
 

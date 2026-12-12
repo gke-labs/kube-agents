@@ -873,5 +873,72 @@ class RegistryTest(unittest.TestCase):
         self.assertEqual(("gitlab", "acme/infra"), (forge_.name, repo))
 
 
+class QuickActionLineTest(unittest.TestCase):
+    """A line that starts with `/` in a note or a description is a quick action
+    GitLab runs; every text this forge posts has such lines moved one space in."""
+
+    @staticmethod
+    def plain(text):
+        """What an issue description of `text` is posted as."""
+        api = Api({"iid": 3, "state": "opened"})
+        forge().issue_create(api, "acme/infra", {"title": "t", "body": text})
+        return api.calls[0][3]["description"]
+
+    TEXT = "Pin the chart.\n/label ~x\nsee a/b and /etc at the end"
+    POSTED = "Pin the chart.\n /label ~x\nsee a/b and /etc at the end"
+
+    def test_lines_that_start_with_a_slash_are_moved_in(self):
+        plain = self.plain
+        for text, want in (
+            ("/merge", " /merge"),
+            ("a\n/approve", "a\n /approve"),
+            ("a\r\n/approve\r\n", "a\r\n /approve\r\n"),
+            ("a\r/close", "a\r /close"),
+            ("a\n\n/x\n/y", "a\n\n /x\n /y"),
+            ("a\n//two", "a\n //two"),
+            ("```\n/in a fence\n```", "```\n /in a fence\n```"),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(want, plain(text))
+
+    def test_other_slashes_are_left_alone(self):
+        plain = self.plain
+        for text in ("", "a/b", "see /etc/hosts", " /already in", "\t/tabbed", "a\n x /y"):
+            with self.subTest(text=text):
+                self.assertEqual(text, plain(text))
+
+    def test_a_merge_request_description_on_create(self):
+        api = Api(mr())
+        forge().proposal_create(api, "acme/infra", {
+            "title": "t", "body": self.TEXT, "source": "platform-agent/x", "target": "main",
+        })
+        self.assertEqual(self.POSTED, api.calls[0][3]["description"])
+
+    def test_a_merge_request_description_on_update(self):
+        api = Api(mr())
+        forge().proposal_update(api, "acme/infra", {"number": 1, "body": self.TEXT})
+        self.assertEqual(("PUT", self.POSTED), (api.calls[0][0], api.calls[0][3]["description"]))
+
+    def test_a_merge_request_note(self):
+        api = Api({"id": 9, "body": self.POSTED, "author": {"username": "u"}})
+        forge().proposal_comment(api, "acme/infra", {"number": 1, "body": self.TEXT})
+        self.assertEqual({"body": self.POSTED}, api.calls[0][3])
+
+    def test_an_issue_description_on_create(self):
+        api = Api({"iid": 3, "state": "opened"})
+        forge().issue_create(api, "acme/infra", {"title": "t", "body": self.TEXT})
+        self.assertEqual(self.POSTED, api.calls[0][3]["description"])
+
+    def test_an_issue_description_on_update(self):
+        api = Api({"iid": 3, "state": "opened"})
+        forge().issue_update(api, "acme/infra", {"number": 3, "body": self.TEXT})
+        self.assertEqual(self.POSTED, api.calls[0][3]["description"])
+
+    def test_an_issue_note(self):
+        api = Api({"id": 9, "body": self.POSTED, "author": {"username": "u"}})
+        forge().issue_comment(api, "acme/infra", {"number": 3, "body": self.TEXT})
+        self.assertEqual({"body": self.POSTED}, api.calls[0][3])
+
+
 if __name__ == "__main__":
     unittest.main()

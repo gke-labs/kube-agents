@@ -30,6 +30,7 @@ where it is absorbed:
 
 from __future__ import annotations
 
+import re
 from typing import Any, Callable, Iterable, Mapping
 from urllib.parse import quote
 
@@ -81,6 +82,25 @@ TOKEN_HEADER = "PRIVATE-TOKEN"
 #: The colour a label is created with when the caller names none. GitLab
 #: requires one; GitHub picks one itself.
 DEFAULT_LABEL_COLOR = "#6699cc"
+
+#: A line that starts with `/` in a note or a description: GitLab reads it as
+#: a quick action and runs it under the credential that posted it. The line
+#: starts the text or follows a `\n`. GitLab deletes `\r` before it reads the
+#: text, so a `\r` on its own is no line break there; it is treated as one here
+#: anyway, which costs a space and closes the case if that ever changes.
+QUICK_ACTION_LINE = re.compile(r"(\A|[\r\n])/")
+
+#: What goes in front of such a line so GitLab no longer reads it as a quick
+#: action. Markdown ignores up to three spaces before a paragraph line, so a
+#: reader sees the line as written; inside a code block the space shows.
+QUICK_ACTION_GUARD = " "
+
+
+def plain_text(text: str) -> str:
+    """`text` with every line that starts with `/` moved one space in, so
+    GitLab posts it as text rather than running it."""
+    return QUICK_ACTION_LINE.sub(lambda m: m.group(1) + QUICK_ACTION_GUARD + "/", text)
+
 
 #: The emoji `proposal-acknowledge` awards: the same "seen" GitHub's reaction
 #: says.
@@ -160,7 +180,9 @@ class GitLabForge(Forge):
     labels = True
     commit_statuses = True
     # A `/label ~x` line in a note or a description is a quick action GitLab
-    # runs under the credential that posted it.
+    # runs under the credential that posted it. Text this forge posts has such
+    # lines moved in (`plain_text`); the flag still says what GitLab does with
+    # text written any other way.
     text_sets_labels = True
     # `/ready` and `/draft` lines are quick actions too, and set what their
     # names say on the merge request the text is posted to. `/title` sets the
@@ -470,7 +492,7 @@ class GitLabForge(Forge):
         if payload.get("title") is not None:
             body["title"] = validate_text(payload.get("title"), "title").strip()
         if payload.get("body") is not None:
-            body["description"] = validate_text(payload.get("body"), "body", required=False)
+            body["description"] = plain_text(validate_text(payload.get("body"), "body", required=False))
         return body
 
     def can_write(
@@ -527,7 +549,7 @@ class GitLabForge(Forge):
             title = f"Draft: {title}"
         body = {
             "title": title,
-            "description": validate_text(payload.get("body"), "body", required=False),
+            "description": plain_text(validate_text(payload.get("body"), "body", required=False)),
             "source_branch": validate_branch(payload.get("source"), "source"),
             "target_branch": validate_branch(payload.get("target"), "target"),
         }
@@ -712,7 +734,7 @@ class GitLabForge(Forge):
         node = api(
             "POST",
             f"{self._project(repo)}/merge_requests/{number}/notes",
-            body={"body": validate_text(payload.get("body"), "body")},
+            body={"body": plain_text(validate_text(payload.get("body"), "body"))},
         )
         return {"comment": translate.comment(node)}
 
@@ -858,7 +880,7 @@ class GitLabForge(Forge):
     def issue_create(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
         body: dict[str, Any] = {
             "title": validate_text(payload.get("title"), "title").strip(),
-            "description": validate_text(payload.get("body"), "body", required=False),
+            "description": plain_text(validate_text(payload.get("body"), "body", required=False)),
         }
         labels = validate_labels(payload.get("labels"))
         if labels:
@@ -910,7 +932,7 @@ class GitLabForge(Forge):
         node = api(
             "POST",
             f"{self._project(repo)}/issues/{number}/notes",
-            body={"body": validate_text(payload.get("body"), "body")},
+            body={"body": plain_text(validate_text(payload.get("body"), "body"))},
         )
         return {"comment": translate.comment(node)}
 

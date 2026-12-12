@@ -1,0 +1,2 @@
+change: "text the broker posts to GitLab can no longer trigger quick actions"
+meets: "Installs with a GitLab forge. In a merge request or issue description or comment the broker posts, a line that starts with `/` is posted one space in, so GitLab shows it as text and doesn't run it as a quick action. Inside a code block the extra space shows. Nothing else changes, and a rollback posts text as written again."

@@ -7851,6 +7851,46 @@ Mutation(
         "render kube-proxy with redaction off, which turns off the node "
         "metadata redaction with the Secret one",
     ),
+    Mutation(
+        "A3-gitlab-text-posted-as-written",
+        "agents/platform/scripts/providers/gitlab/forge.py",
+        ('    return QUICK_ACTION_LINE.sub(lambda m: m.group(1) + QUICK_ACTION_GUARD + "/", text)\n',
+         "    return text\n"),
+        "test_A3_no_text_posted_to_gitlab_starts_a_line_with_a_slash",
+        "post a caller's text exactly as written, which is what every other "
+        "text field does",
+    ),
+    Mutation(
+        "A3-gitlab-text-guard-not-at-start",
+        "agents/platform/scripts/providers/gitlab/forge.py",
+        ('QUICK_ACTION_LINE = re.compile(r"(\\A|[\\r\\n])/")\n',
+         'QUICK_ACTION_LINE = re.compile(r"([\\r\\n])/")\n'),
+        "test_A3_no_text_posted_to_gitlab_starts_a_line_with_a_slash",
+        "guard only lines after a line break, missing the text's first line",
+    ),
+    Mutation(
+        "A3-gitlab-note-unguarded",
+        "agents/platform/scripts/providers/gitlab/forge.py",
+        ('            f"{self._project(repo)}/merge_requests/{number}/notes",\n'
+         '            body={"body": plain_text(validate_text(payload.get("body"), "body"))},\n',
+         '            f"{self._project(repo)}/merge_requests/{number}/notes",\n'
+         '            body={"body": validate_text(payload.get("body"), "body")},\n'),
+        "test_A3_no_text_posted_to_gitlab_starts_a_line_with_a_slash",
+        "leave a merge request note as written, since a note isn't a "
+        "description",
+    ),
+    Mutation(
+        "A3-gitlab-new-text-write-unlisted",
+        "agents/platform/scripts/providers/gitlab/forge.py",
+        ("    def proposal_close(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:\n",
+         "    def proposal_comment_edit(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:\n"
+         "        path = f\"{self._project(repo)}/merge_requests/{payload.get('number')}/notes/{payload.get('id')}\"\n"
+         "        return api(\"PUT\", path, body={\"body\": payload.get(\"body\")})\n"
+         "\n"
+         "    def proposal_close(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:\n"),
+        "test_A3_every_gitlab_text_write_is_covered",
+        "add a verb that edits a note, posting the caller's text as written",
+    ),
 ]
 
 
