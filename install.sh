@@ -76,6 +76,9 @@ readonly ALERT_DAILY_LIMIT_DEFAULT_CRITICAL=10
 readonly ALERT_DAILY_LIMIT_DEFAULT_WARNING=5
 readonly ALERT_DAILY_LIMIT_DEFAULT_DRIFT=20
 readonly ALERT_DAILY_LIMIT_DOCS_URL="https://gke-labs.github.io/kube-agents/concepts/chatops/#daily-alert-ceiling"
+# Where the closing summary sends an operator whose Helm values open the web
+# console to an ingress gateway. The installer does not read those values.
+readonly WEB_CONSOLE_GATEWAY_DOCS_URL="https://gke-labs.github.io/kube-agents/deploy/web-console/#open-it-to-an-ingress-gateway"
 # What the closing summary reads from the first PlatformAgent of the
 # namespace, with | between the fields: its name,
 # spec.harness.eventWatcher.enabled, spec.harness.driftDetector.enabled, the
@@ -1026,6 +1029,9 @@ Flags for AI Agents & Automation:
   --enable-web-console[=true|false]
                                 Deploy the in-cluster web console, a browser chat
                                 page for the agent reached by kubectl port-forward.
+                                To also reach it through your ingress gateway, set
+                                the Helm value webConsole.gateway in
+                                TF_VAR_extra_helm_values in install.env.
                                 Requires NetworkPolicy enforcement on the cluster
                                 (cannot be combined with --accept-no-network-policy)
                                 (default: DEFAULT_ENABLE_WEB_CONSOLE, currently false)
@@ -1667,12 +1673,14 @@ require_creatable_cluster_mode() {
 # webConsole.gateway, it is reached only by port-forward: its Service is
 # ClusterIP behind a deny-all NetworkPolicy, and it answers only on localhost.
 # The console pod is not sandboxed, so port-forward reaches it even when the
-# agent runs under gVisor.
+# agent runs under gVisor. The installer does not read webConsole.gateway, so
+# the last line is worded to hold whether or not it is set.
 print_web_console_access() {
   local namespace=$1
   echo -e "  • ${C_CYAN}Web Console:${C_RESET} ${C_GREEN}Enabled${C_RESET}"
   echo -e "    ${C_YELLOW}Workstation Access Command:${C_RESET} kubectl port-forward svc/${WEB_CONSOLE_SERVICE} -n ${namespace} ${WEB_CONSOLE_PORT}:${WEB_CONSOLE_PORT}"
   echo -e "    ${C_YELLOW}Browser URL:${C_RESET} ${C_UNDERLINE}http://localhost:${WEB_CONSOLE_PORT}${C_RESET}"
+  echo -e "    If the Helm values set webConsole.gateway, it also answers through your ingress gateway on the hosts in webConsole.gateway.hosts: ${C_UNDERLINE}${WEB_CONSOLE_GATEWAY_DOCS_URL}${C_RESET}"
 }
 
 # The five fields of EVENT_WATCHER_STATE_JSONPATH on the live PlatformAgent,
