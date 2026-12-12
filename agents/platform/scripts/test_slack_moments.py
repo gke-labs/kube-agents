@@ -251,6 +251,27 @@ class PrOpenedTest(unittest.TestCase):
         self.assertEqual(_contexts(blocks), ["Opened PR #412 &lt;!channel&gt;"])
         self.assertNotIn("<!channel>", text)
 
+    def test_a_draft_says_so_and_a_merged_one_says_it_merged(self):
+        blocks, text = m.pr_opened(PR, "fleet-config", "412", f"Opened PR {PR}", draft=True)
+        headline = "*I opened draft PR #412 in fleet-config. It's yours to review and mark ready.*"
+        self.assertEqual(blocks[0]["text"]["text"], headline)
+        self.assertEqual(text.split("\n")[0], headline)
+        mr_blocks, _ = m.pr_opened(MR, "infra", "12", f"Opened MR {MR}", state="open", draft=True)
+        self.assertEqual(
+            mr_blocks[0]["text"]["text"],
+            "*I opened draft merge request !12 in infra. It's yours to review and mark ready.*",
+        )
+        self.assertEqual(
+            m.pr_headline(PR, "fleet-config", "412", state="merged", draft=True),
+            "I opened PR #412 in fleet-config and it auto-merged.",
+        )
+        for not_true in (False, None, "true", 1):
+            with self.subTest(draft=not_true):
+                self.assertEqual(
+                    m.pr_headline(PR, "fleet-config", "412", draft=not_true),
+                    "I opened PR #412 in fleet-config. It's yours to review.",
+                )
+
     def test_merged_state_uses_auto_merged_headline_and_open_or_missing_asks_for_review(self):
         for state in ("merged", " MERGED "):
             with self.subTest(state=state):

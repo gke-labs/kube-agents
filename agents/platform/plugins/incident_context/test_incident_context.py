@@ -419,7 +419,7 @@ class ApplyRecordingTest(unittest.TestCase):
                 self.assertEqual(result["action"], "rewrite", "the reply still reaches the agent with its report")
 
     def test_a_reply_that_only_mentions_apply_is_not_recorded(self):
-        # An option button's reply is among these: the hook has no branch for
+        # An option led by its label is among these: the hook has no branch for
         # it, so it is read as typed (the A2A gateway's `gateway` column).
         for case in APPLY_CASES["cases"]:
             if case["hook"]:

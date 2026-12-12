@@ -874,7 +874,7 @@ func dialBusWith(ctx context.Context, cfg Config, auth []nats.Option) (*busConns
 // newTaskAdapter is one task's run state over the pod's bus. cfg.TaskID names
 // the task.
 func newTaskAdapter(cfg Config, b *busConns) *adapter {
-	return &adapter{
+	a := &adapter{
 		cfg:      cfg,
 		log:      cfg.Logger,
 		c:        b.c,
@@ -885,6 +885,11 @@ func newTaskAdapter(cfg Config, b *busConns) *adapter {
 		tools:    newToolLog(cfg.Logger, cfg.TaskID, cfg.ToolLines),
 		verbatim: newVerbatimCapture(cfg.VerbatimResults),
 	}
+	if a.tools != nil {
+		// A failed read's path goes through the task's scrub (#9028).
+		a.tools.scrub = a.scrub
+	}
+	return a
 }
 
 // turnPlan is what one task's run is handed besides its submission: the

@@ -100,6 +100,8 @@ CLAIM_FIELD = "claim"
 
 #: The claim answer's field carrying the forge's proposal state (``open`` or ``merged``).
 STATE_FIELD = "state"
+#: The claim answer's field that is true when the forge holds the proposal as a draft.
+DRAFT_FIELD = "draft"
 
 #: The record's field that names the managed repository the broker resolved for
 #: the create (``vcs_client.REPO_FIELD``). The claim is sent to it; the broker
@@ -386,9 +388,10 @@ class ClaimUnanswered(Exception):
 
 
 def claim(record, timeout_s=None):
-    """The forge's ``{url, number, title, state}`` when the broker accepts ``record``'s token, else None.
+    """The forge's ``{url, number, title, state, draft}`` when the broker accepts ``record``'s token, else None.
 
-    ``state`` is included when the broker returned it (``open`` or ``merged``).
+    ``state`` is included when the broker returned it (``open`` or ``merged``),
+    and ``draft`` when the broker said the proposal is one.
 
     ``timeout_s`` is the ceiling on the broker call, passed to ``forge.call``;
     None keeps its default. A call that times out is an unanswered hop.
@@ -431,6 +434,8 @@ def claim(record, timeout_s=None):
     state = answer.get(STATE_FIELD)
     if isinstance(state, str) and state.strip():
         claimed[STATE_FIELD] = state.strip()
+    if answer.get(DRAFT_FIELD) is True:
+        claimed[DRAFT_FIELD] = True
     return claimed
 
 

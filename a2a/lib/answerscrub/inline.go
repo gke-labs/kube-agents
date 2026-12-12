@@ -15,9 +15,20 @@ const (
 	// kvSeparators are the bytes inlineKVSecretPattern takes between a key
 	// and its value.
 	kvSeparators = "=:"
+	// gluedKeyMaxLen bounds how long a key glued onto a token may be: the
+	// credential keys text writes are well under it, and it bounds the key
+	// tests run per token.
+	gluedKeyMaxLen = 40
+	// gluedKeyValueStops are the bytes that cannot start the value after a
+	// glued key's separator (gluedKeySeparatorAt).
+	gluedKeyValueStops = " \t\r\n=:"
 )
 
 var (
+	// gluedKeyStems are the stems every strong key (strongSecretKey) holds, in
+	// lower case: hasGluedKeyStem gates gluedKeyStart's key tests on them.
+	gluedKeyStems = []string{"token", "secret", "pass", "authorization", "cookie", "key", "credential", "cred", "id_rsa", "id_ed25519", "id_ecdsa", "dockercfg", "dockerconfigjson", "certificate", "pem", "crt", "p12", "pfx", "dsn", "private"}
+
 	inlineTokenValuePattern = regexp.MustCompile(`(?:gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{16,}|ya29\.[A-Za-z0-9._-]{16,}|1//[0-9A-Za-z_-]{20,}|AIza[A-Za-z0-9_-]{20,}|xox[abposr]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[A-Z0-9]{12,}|glpat-[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9_-]{16,}|r8_[A-Za-z0-9]{20,}|npm_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{20,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,})`)
 	// A private-key armour header ends in "PRIVATE KEY-----" (PEM, OpenSSH,
 	// PKCS#8, EC, RSA, DSA) or "PRIVATE KEY BLOCK-----" (PGP).
@@ -701,9 +712,7 @@ var inlineScrubRules = []inlineScrubRule{
 	{"token-wrapped", scrubWrappedTokens},
 	{"auth-scheme-wrapped", scrubWrappedAuthSchemeCredentials},
 	{"yaml-secret-block", func(s string, _ secretSink) string { return scrubYAMLSecretBlocks(s) }},
-	{"token-prefix", func(s string, sink secretSink) string {
-		return redactSubmatchTo(inlineTokenValuePattern, s, 0, nil, sink)
-	}},
+	{"token-prefix", scrubPrefixedTokens},
 	{"auth-header-pair", func(s string, sink secretSink) string {
 		return redactSubmatchTo(authHeaderPairPattern, s, 1, nil, sink)
 	}},
@@ -1483,6 +1492,127 @@ func scrubInlineTo(s string, sink secretSink) string {
 		}
 	}
 	return s
+}
+
+// scrubPrefixedTokens redacts each match of inlineTokenValuePattern and
+// hands it to sink. A token's body may end in letters, so a credential key
+// glued straight onto a token ("<token>password=<value>") is read as part
+// of it (#9310). Where gluedKeyStart finds such a key, only the token
+// before the key is redacted and handed to sink; the key and its separator
+// stay in the text for the key-value rule, which then reads the value.
+func scrubPrefixedTokens(s string, sink secretSink) string {
+	ms := inlineTokenValuePattern.FindAllStringIndex(s, -1)
+	if ms == nil {
+		return s
+	}
+	var sb strings.Builder
+	last := 0
+	for _, m := range ms {
+		lo, hi := m[0], m[1]
+		if s[lo:hi] == Redacted {
+			continue
+		}
+		if k := gluedKeyStart(s, lo, hi); k > lo {
+			hi = k
+		}
+		sb.WriteString(s[last:lo])
+		sb.WriteString(Redacted)
+		sink.emit(s[lo:hi])
+		last = hi
+	}
+	sb.WriteString(s[last:])
+	return sb.String()
+}
+
+// hasGluedKeyStem says whether s holds one of gluedKeyStems, ignoring case.
+func hasGluedKeyStem(s string) bool {
+	l := strings.ToLower(s)
+	for _, w := range gluedKeyStems {
+		if strings.Contains(l, w) {
+			return true
+		}
+	}
+	return false
+}
+
+// gluedKeyStart returns where a credential key glued onto the end of the
+// token s[lo:hi] starts, or -1. The key is read as the key-value rule reads
+// one (letters, digits, "_", "." and "-", trailing "_" trimmed) from inside
+// the token on to a separator and a value (gluedKeySeparatorAt), and may
+// run past hi where the token's alphabet stops short of a key byte. It is
+// the shortest strong key (secretKeyClassOf) ending there, which may start
+// with a "." or "_" (".key", ".pem"); a start inside the token counts only when the bytes before it are
+// still a whole token by their own shape. A key starting at or past hi
+// leaves the token whole. At most gluedKeyMaxLen starts are read, behind a
+// hasGluedKeyStem gate, so a match costs time in proportion to its length.
+func gluedKeyStart(s string, lo, hi int) int {
+	// The key may run past the token's end when the token's alphabet stops
+	// short of a key byte ("_" after an npm_ or AKIA body): read it on to the
+	// separator.
+	e := hi
+	for e < len(s) && e-hi < gluedKeyMaxLen && (markerGlueWordByte(s[e]) || s[e] == '.' || s[e] == '-') {
+		e++
+	}
+	if !gluedKeySeparatorAt(s, e) {
+		return -1
+	}
+	// A cheap gate before the key tests: a strong key holds one of these
+	// stems, so a tail without one is no glued key.
+	if !hasGluedKeyStem(s[max(lo, e-gluedKeyMaxLen):e]) {
+		return -1
+	}
+	// The shortest strong key ending at e is the key: bytes before it are
+	// not part of it ("E_token" is "token" with a token's last byte in
+	// front). One starting at or past hi leaves the token whole, and the
+	// key-value rule reads the key after it.
+	for k := e - 1; k > lo && k >= e-gluedKeyMaxLen; k-- {
+		if k < hi {
+			if c := s[k]; !(markerGlueWordByte(c) || c == '.' || c == '-') {
+				return -1
+			}
+		}
+		// Only a strong key (secretKeyClassOf): the key-value rule then masks
+		// its value whatever it is, so the cut never shows token bytes beside
+		// a value that stays.
+		key := strings.TrimRight(s[k:e], "_")
+		if key == "" || !inlineSecretKey(key) || secretKeyClassOf(key) != strongSecretKeyClass {
+			continue
+		}
+		if k >= hi {
+			return -1
+		}
+		if tok := s[lo:k]; inlineTokenValuePattern.FindString(tok) == tok {
+			return k
+		}
+	}
+	return -1
+}
+
+// gluedKeySeparatorAt says whether a key's separator and a value start at
+// s[i]: blanks (or a "*" or "_" left as text, as the key-value rule allows),
+// a "=" or ":", then a byte that is not a blank, a line break, "=" or ":".
+// Blanks may come between a ":" and the value, and between a "=" and the
+// value when blanks came before the "=" too. A "=" with nothing, a blank or
+// another "=" straight after it is not read as a separator, so a token
+// ending in a key-like word and base64 padding ("<body>key==") is redacted
+// whole.
+func gluedKeySeparatorAt(s string, i int) bool {
+	blankBefore := false
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '*' || s[i] == '_') {
+		blankBefore = blankBefore || s[i] == ' ' || s[i] == '\t'
+		i++
+	}
+	if i >= len(s) || s[i] != '=' && s[i] != ':' {
+		return false
+	}
+	sep := s[i]
+	i++
+	if sep == ':' || blankBefore {
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+			i++
+		}
+	}
+	return i < len(s) && strings.IndexByte(gluedKeyValueStops, s[i]) < 0
 }
 
 // redactSubmatch replaces group of each match of re in s with the marker,

@@ -150,6 +150,12 @@ DEFAULT_LLM_TIMEOUT_SECONDS = 30.0
 DEFAULT_LOCAL_HINDSIGHT_URL = "http://localhost:8888"
 DEFAULT_CURATOR_BIN = "/usr/local/bin/curator"
 CURATOR_RECALL_SUBPROC_TIMEOUT_SECONDS = 10
+# The operator sets this on the agent container, to this value, only when it renders the
+# curator (k8s-operator a2aCuratorAgentEnvVar/a2aCuratorAgentEnvValue), the same condition under
+# which the agent's bus identity holds the curator subjects. Without it the bus refuses `curator
+# recall`, so recall goes straight to Hindsight over HTTP instead of waiting out a refused call.
+CURATOR_DEPLOYED_ENV = "A2A_CURATOR_ENABLED"
+CURATOR_DEPLOYED_VALUE = "true"
 ROLE_MANAGED = "managed"
 ROLE_CONTEXT = "context"
 OUTCOME_BACKFILL = "backfill"
@@ -1957,7 +1963,7 @@ class Hindsight:
     def recall(self, query: str, tag_groups: Optional[List[Dict[str, Any]]] = None,
                budget: str = "mid", max_tokens: int = DEFAULT_RECALL_MAX_TOKENS,
                records_by_id: Optional[Dict[str, Record]] = None) -> List[Dict[str, Any]]:
-        if os.environ.get("NATS_URL"):
+        if os.environ.get("NATS_URL") and curator_deployed():
             curator_bin = shutil.which("curator") or (
                 DEFAULT_CURATOR_BIN if os.path.exists(DEFAULT_CURATOR_BIN) else None
             )
@@ -1994,6 +2000,11 @@ class Hindsight:
         resp = self._req("POST", "/memories/recall", body)
         raw_hits = list((resp or {}).get("results") or [])
         return [_frame_recall_hit(r, records_by_id) for r in raw_hits]
+
+
+def curator_deployed() -> bool:
+    """Whether the operator rendered the curator, so the bus grants this agent `curator recall`."""
+    return os.environ.get(CURATOR_DEPLOYED_ENV, "").strip() == CURATOR_DEPLOYED_VALUE
 
 
 def _id_from_tags(tags: Iterable[str]) -> Optional[str]:
