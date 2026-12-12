@@ -176,12 +176,18 @@ func (g *Gateway) refuseFreshAnswer(conversation string, msg InboundMessage, bac
 // setAsideFresh closes an open "/new" prompt when a message starts a task
 // instead: the prompt's line says so, and nothing else changes.
 func (g *Gateway) setAsideFresh(rec *SessionRecord) {
+	g.closeFresh(rec, noticeFreshSetAside)
+}
+
+// closeFresh closes an open "/new" prompt with notice: the line is edited to
+// it, which takes the buttons off, and the record forgets the prompt.
+func (g *Gateway) closeFresh(rec *SessionRecord, notice string) {
 	p := rec.FreshPrompt
 	if p == nil {
 		return
 	}
 	rec.FreshPrompt = nil
-	g.editLine(rec.Key, p.MessageID, noticeFreshSetAside, "")
+	g.editLine(rec.Key, p.MessageID, notice, "")
 }
 
 // expireFreshPrompt closes a "/new" prompt nobody answered in time (the
@@ -295,6 +301,7 @@ const (
 	noticeFreshPromptButtons = "🆕 start a fresh conversation here? it ends this conversation's session and its history"
 	noticeFreshAlreadyAsked  = "ℹ️ the `/new` above is still waiting for an answer"
 	noticeFreshSetAside      = "↩️ `/new` set aside: a new message started a task; nothing changed"
+	noticeFreshRouteOff      = "↩️ `/new` set aside: the session route is off; nothing changed"
 )
 
 // freshPromptTTL is how long a "/new" prompt waits for its asker's answer
@@ -2094,11 +2101,13 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	// A press on the "/new" prompt's buttons answers that prompt or nothing
 	// (a confirm card's press is the proposal branch's, above whatever else):
 	// nobody typed its bare yes or no, so a press the answer case below won't
-	// take (the route turned off, a task running, a turn parked at the cap)
-	// is dropped, before it can be parked, queued or started as a task.
+	// take (the route turned off, a task running) is dropped, before it can
+	// be queued, steer a task or start one. A press behind a turn parked at
+	// the session cap takes the line as a typed yes or no does, and answers
+	// the prompt when it is replayed, unless a task it meets has set it aside.
 	answersFresh := msg.Intent == "" && rec.FreshPrompt != nil && rec.SessionRouted &&
 		(active == nil || active.Detached) && freshAnswer(msg.Text) != 0
-	dropPress := msg.GatewayPressOn != "" && !proposalAnswer && (!answersFresh || (msg.capRetry == 0 && g.parkedAtCap(rec.Key)))
+	dropPress := msg.GatewayPressOn != "" && !proposalAnswer && !answersFresh
 	refusedClick := !proposalAnswer && !dropPress && isOptionClick(msg) && !g.leftCapLine(rec.Key, msg) &&
 		((active != nil && !active.Detached) || (msg.capRetry == 0 && g.parkedAtCap(rec.Key)))
 	parked := !proposalAnswer && !dropPress && !refusedClick && g.routeParked(rec, msg, backend, stopping)
@@ -3410,6 +3419,9 @@ func (g *Gateway) sessionCommand(ctx context.Context, rec *SessionRecord, msg In
 		rec.Profile = ""
 		rec.BusSession = ""
 		rec.Addressee = g.cfg.DefaultAddressee
+		// An open "/new" prompt answers only on the session route, so it is
+		// closed with it, its buttons taken off (closeFresh).
+		g.closeFresh(rec, noticeFreshRouteOff)
 		g.log.Info("session route off", "conversation", rec.Key, "addressee", rec.Addressee)
 		g.post(rec.Key, "↩️ session route off — back to `"+g.cfg.DefaultAddressee+"`")
 		return true
