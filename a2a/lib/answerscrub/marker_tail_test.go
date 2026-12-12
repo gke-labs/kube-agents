@@ -307,6 +307,7 @@ func TestScrubKeepsTheNextFieldAfterAMarkerInATable(t *testing.T) {
 		"  NAME    SECRET       NODE\r\n  app-a   [Redacted]   " + pod + "\r\n",
 		"TOKEN        POD\n[REDACTED]   " + pod + "\n[REDACTED]   " + pod,
 		"NAME    TOKEN        POD\napp-a   [REDACTED]   " + pod + "   \n",
+		"NAME    TOKEN        POD\napp-a   [REDACTED]   " + pod + "\nUSER    PASSWORD     NODE\nadmin   [REDACTED]   " + pod + "\n",
 	}
 	keep = append(keep,
 		"NAME    TOKEN        POD \napp-a   [REDACTED]   "+pod+" ",
@@ -339,9 +340,11 @@ func TestScrubKeepsTheNextFieldAfterAMarkerInATable(t *testing.T) {
 // space, the marker is keyed in its cell or by the cell before it, or has
 // text glued onto it, the
 // header holds a token-shaped word or a marker or is in lower case, a
-// second listing's header starts its own block (a header-ish line with a
-// token-shaped cell, a marker or a cell with no letter in it does not),
-// the row's indent is not
+// second listing's header starts its own block but keeps no column the
+// header before it does not (so a data row of upper-case words keeps
+// nothing more), a header-ish line with a token-shaped cell, a marker or a
+// cell with no letter in it starts no block, a column of ages sits under
+// the marker's field, the row's indent is not
 // the header's, a key cell keys the marker across a wide gap, a field
 // earlier in the run was masked outside a credential column, the next
 // column's header
@@ -395,6 +398,11 @@ func TestScrubStillReadsAfterAMarkerOutsideATable(t *testing.T) {
 		"NAME    DATA         ROLE   OWNER\napp-a   x-1          y-1    z-1\nUSER    PASSWORD     POD    [REDACTED]\nadmin   [REDACTED]   " + pod + "   z-1": "NAME    DATA         ROLE   OWNER\napp-a   x-1          y-1    z-1\nUSER    PASSWORD     POD    [REDACTED]\nadmin   [REDACTED]   " + r + "   z-1",
 		"NAME    DATA         ROLE\napp-a   x-1          y-1\n1.      PASSWORD     POD\nadmin   [REDACTED]   " + pod:                                         "NAME    DATA         ROLE\napp-a   x-1          y-1\n1.      PASSWORD     POD\nadmin   [REDACTED]   " + r,
 		"Password   Status\n[REDACTED]   " + pod:                                                                                                             "Password   Status\n[REDACTED]   " + r,
+		"USER    PASSWORD     API KEY\nADMIN   TOKEN        STATUS\nbob     [REDACTED]   " + "a1b2c3d4-e5f6a7b8-c9d0e1f2":                                    "USER    PASSWORD     API KEY\nADMIN   TOKEN        STATUS\nbob     [REDACTED]   " + r,
+		"ENV    TOKEN        RECOVERY CODE\nPROD   SECRET       REGION\nprod   [REDACTED]   " + "a1b2c3d4-e5f6a7b8-c9d0e1f2":                                 "ENV    TOKEN        RECOVERY CODE\nPROD   SECRET       REGION\nprod   [REDACTED]   " + r,
+		"USER   PASSWORD     OTP SEED\nNAME   PASSWORD     STATE\nbob    [REDACTED]   " + "a1b2c3d4-e5f6a7b8-c9d0e1f2":                                       "USER   PASSWORD     OTP SEED\nNAME   PASSWORD     STATE\nbob    [REDACTED]   " + r,
+		"NAME    TOKEN        AGE\napp-a   [REDACTED]   " + pod:                                                                                              "NAME    TOKEN        AGE\napp-a   [REDACTED]   " + r,
+		"  NAME    TOKEN        POD\n    app-a   [REDACTED]   " + pod:                                                                                        "  NAME    TOKEN        POD\n    app-a   [REDACTED]   " + r,
 		"The password is [REDACTED] " + pod + " restarted.":                                                                                                  "The password is [REDACTED] " + r + " restarted.",
 	}
 	checkMarkerRows(t, rows)

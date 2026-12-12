@@ -1006,10 +1006,15 @@ func (t *markerTable) fold() {
 		// The block goes on under its header, if it has one.
 	default:
 		// A new cell count, or a header line inside a block (a second
-		// listing straight after the first), starts a block.
+		// listing straight after the first), starts a block. A line inside
+		// a block can be a data row of upper-case words, so a header there
+		// marks a column credential or neutral only where the header before
+		// it does too: it can narrow what the block keeps, never widen it.
+		inBlock := len(t.cells) == t.count
+		prevHeader, prevCredential, prevNeutral := t.header, t.credential, t.neutral
 		t.count = len(t.cells)
 		t.header = nil
-		if markerTableHeader(s, t.cells) {
+		if markerTableHeader(s, t.cells) && (!inBlock || prevHeader != nil) {
 			t.header = t.cells
 			t.indent = t.cells[0][0] - lo
 			t.credential = make([]bool, t.count)
@@ -1018,6 +1023,10 @@ func (t *markerTable) fold() {
 			for c, cell := range t.header {
 				_, t.credential[c] = tableSecretKeyClass(s[cell[0]:cell[1]])
 				t.neutral[c] = markerTableNeutralHeader(s, cell)
+				if inBlock {
+					t.credential[c] = t.credential[c] && prevCredential[c]
+					t.neutral[c] = t.neutral[c] && prevNeutral[c]
+				}
 				t.other[c+1] = t.other[c]
 				if !t.credential[c] && !t.neutral[c] {
 					t.other[c+1]++
