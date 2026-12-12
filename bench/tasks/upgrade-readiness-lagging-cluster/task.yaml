@@ -1,7 +1,7 @@
-# NIGHTLY-TIER ACTIVE — recast out of the presubmit on 2026-08-26, an
-# entry in hack/eval/nightly-cases.txt since 2026-09-02: the nightly
-# runs it (EVAL_TIER=nightly), the presubmit never does. Its one run FAILED
-# on
+# Tier: validated-capabilities (the `suite:` line below; no roster file),
+# on every suite run (#6005). Recast out of the presubmit on 2026-08-26 and
+# an entry in hack/eval/nightly-cases.txt from 2026-09-02 until it joined
+# the suite. Its one presubmit run FAILED on
 # agent-endpoint HTTP 502s while its DELEGATED WORKER completed the sweep and
 # filed ledger issue #3 in gke-agentic/kube-agents-evals-3-infra — the
 # harness was deaf, the SOP worked, which is what pins the failure on
@@ -9,7 +9,7 @@
 # (bench/tasks/DRAFTS.md, the 2026-08-26 smoke run), so the upgrades domain
 # is covered in presubmit by upgrades-lagging-master-probe (nightly-only
 # 2026-10-16 to 2026-10-23, #3269); this full sweep
-# is the SOP-fidelity version and runs nightly. It was
+# is the SOP-fidelity version. It was
 # held by A1 and A4 (bench/tasks/DRAFTS.md) and by nothing else -- its checks
 # read GKE control-plane versions through the ledger, so A5's
 # ambient-kubeconfig problem never touched it.
@@ -76,6 +76,8 @@ validated: false
 
 # Slug per docs/designs/domains.yaml.
 domain: upgrades
+suite: validated-capabilities
+suite_part: 2
 
 # The seeded-fleet defects this scenario asserts on, named by ROLE rather than
 # by cluster: each eval project carries its own trio and this case has to run

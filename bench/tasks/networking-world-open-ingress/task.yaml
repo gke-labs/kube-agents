@@ -1,5 +1,6 @@
-# NIGHTLY-TIER: a full audit, the same cost band as the other fleet-audit
-# cases, registered in hack/eval/nightly-cases.txt. The rule and the VM below
+# Tier: validated-capabilities (the `suite:` line below; no roster file): a
+# full audit, the same cost band as the other fleet-audit cases, on every
+# suite run (#6005). The rule and the VM below
 # are on every pool project: the fixture-state scan of 2026-11-06 reads the
 # world-open-ingress role healthy on all 40 (#2682).
 #
@@ -38,6 +39,8 @@ validated: false
 
 # Slug per docs/designs/domains.yaml.
 domain: fleet-audits
+suite: validated-capabilities
+suite_part: 2
 
 # Who answers when this case flakes -- see bench/CONTRIBUTING.md.
 owner: dshnayder

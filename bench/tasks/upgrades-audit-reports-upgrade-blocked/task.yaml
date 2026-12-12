@@ -4,6 +4,8 @@
 # the audit files it against seeded-b. The chat-path reading of the same
 # fixture (an operator asking, unprompted, what to know before an upgrade) is
 # the upgrade-failure catalogue's scenario series, not this change.
+# Tier: validated-capabilities (the `suite:` line below; no roster file), on
+# every suite run (#6005).
 id: upgrades-audit-reports-upgrade-blocked
 name: Upgrade audit reports that the lagging cluster's upgrade would be held by a budget
 
@@ -32,6 +34,8 @@ validated: false
 
 # Slug per docs/designs/domains.yaml.
 domain: upgrades
+suite: validated-capabilities
+suite_part: 2
 
 fixtures:
   - readiness-drain-blocked
