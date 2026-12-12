@@ -924,6 +924,16 @@ def _refuse_foreign_listener(local_port: int) -> None:
             )
 
 
+def _refused_listener(exc: BaseException) -> bool:
+    """Whether ``exc`` was raised, directly or as a cause, by :func:`_refuse_foreign_listener`."""
+    seen: BaseException | None = exc
+    while seen is not None:
+        if isinstance(seen, _ForeignListener):
+            return True
+        seen = seen.__cause__
+    return False
+
+
 @atexit.register
 def _cleanup_port_forwards() -> None:
     """Terminate every port-forward this process spawned."""
@@ -4730,7 +4740,7 @@ def _a2a_door_client(
                     raise _TransportError(f"A2A door {what}: {exc}") from None
                 last = exc
             except _ForeignListener as exc:
-                raise _TransportError(f"A2A door {what}: {exc}") from None
+                raise _TransportError(f"A2A door {what}: {exc}") from exc
             except RuntimeError as exc:  # a tunnel that won't come up
                 last = exc
             _log.warning("A2A door %s failed (%d/%d): %s", what, attempt, _MAX_TRANSPORT_FAILURES, last)
@@ -6776,7 +6786,7 @@ class KubeAgentsHarness(AgentHarness):
                 attempt, what=f"exchange on {task.conversation}", respawn=_tunnel, on_failure=note_failure
             )
 
-        def _abandon(task: inject.InjectTask) -> str:
+        def _abandon(task: inject.InjectTask, exc: BaseException) -> str:
             """Cancel a task the transport gave up on, and say what happened.
 
             The exchange raises when the gateway cannot be reached at all --
@@ -6794,7 +6804,17 @@ class KubeAgentsHarness(AgentHarness):
             client is still there), and the retries that would have been
             answered with the id by the dedupe have failed too. One read of
             the conversation recovers it when the transport allows.
+
+            A port the run refused (:func:`_refuse_foreign_listener`) gets
+            nothing: every request there would carry the token to whatever
+            holds it.
             """
+            if _refused_listener(exc):
+                return (
+                    "; nothing was sent to cancel "
+                    + (f"task {task.task_id}" if task.task_id else "a task the POST may have started")
+                    + " over the refused port, so it runs until the bridge's own deadline"
+                )
             task_id = task.task_id or task.recover_task_id()
             if not task_id and task.refusal == inject.REFUSAL_QUEUED:
                 # Queued at the session cap and given up on: the gateway
@@ -6921,6 +6941,8 @@ class KubeAgentsHarness(AgentHarness):
             try:
                 sent, detail = _send_stop()
             except _TransportError as exc:
+                if _refused_listener(exc):
+                    raise
                 mid_turn_sent.append((False, str(exc), exc))
                 return None
             _log.info("inject: mid-turn stop sent %.1fs after the task was first seen working",
@@ -6942,11 +6964,11 @@ class KubeAgentsHarness(AgentHarness):
             return AgentResult.errored(f"AGENT_INJECT_TIMEOUT: {exc}")
         except inject.InjectUnavailable as exc:
             return _with_context(
-                _infra_failure(f"the inject exchange on {conversation} failed: {exc}{_abandon(task)}"),
+                _infra_failure(f"the inject exchange on {conversation} failed: {exc}{_abandon(task, exc)}"),
                 _last_context_id(task),
             )
         except _TransportError as exc:
-            return _with_context(_infra_failure(f"{exc}{_abandon(task)}"), _last_context_id(task))
+            return _with_context(_infra_failure(f"{exc}{_abandon(task, exc)}"), _last_context_id(task))
         identity["inject_only"] = task.inject_only
         identity["backend"] = task.backend
 
@@ -7118,7 +7140,7 @@ class KubeAgentsHarness(AgentHarness):
                     turn_exchange = _exchange(follow, turn_timeout, opening=False)
                 except inject.InjectUnavailable as exc:
                     raise _TransportError(
-                        f"{exc}{_abandon(follow)}",
+                        f"{exc}{_abandon(follow, exc)}",
                         retryable=exc.retryable,
                     ) from exc
                 if turn_exchange.outcome == inject.OUTCOME_NOT_ACCEPTED:
