@@ -36,6 +36,12 @@ variable "cluster_prefix" {
   default     = "seeded"
 }
 
+variable "use_dns_endpoint" {
+  description = "Enable external traffic on each seeded cluster's GKE DNS control plane endpoint (*.gke.goog) and connect the Kubernetes providers over it instead of the public IP."
+  type        = bool
+  default     = false
+}
+
 variable "fleet_reader_token_creators" {
   description = "IAM members that may mint an access token as the seeded-fleet reader service account, in `serviceAccount:...`/`user:...`/`group:...` form. Three callers need it. Two are the identities that run hack/ci-eval-pr.sh in a leased pool project, the presubmit's Prow runner and the nightly periodic's recorder: hack/fleet-kubeconfigs.sh calls `gcloud auth print-access-token --impersonate-service-account` as whichever is running, so without its entry here that runner cannot assume the read-only account, hack/fleet-kubeconfigs.sh writes nothing and exits 3, and a run that leases the project stops at its fleet step. The third is the CI health bot (eval-dashboard-publisher@kube-agents-prow), whose hourly fixture-state scan (.github/workflows/ci-health.yml, docs/ci-health.md) runs every gcloud and kubectl read as the reader and holds no grant of its own on the project, so a project without its entry scans as 'not checked'. Defaults to all three -- the same three accounts in every pool project, kept equal to FLEET_READER_TOKEN_CREATORS in scripts/verify_ci_pool_project.py by its tests. Override it when applying this stack outside the CI pool."
   type        = list(string)

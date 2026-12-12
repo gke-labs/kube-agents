@@ -55,6 +55,8 @@ has both, it changes nothing.
 Local validation without credentials: `tofu init -backend=false && tofu validate`.
 A plan or apply needs `gke-gcloud-auth-plugin` on `PATH`: the stack's Kubernetes providers authenticate through it, as gcloud's active credential, on every call rather than with a token read at plan time, which expired mid-apply when a project's apply crossed the hour (the Prow jobs check for it before they start).
 
+For sandboxed or non-authorized-network runners (such as eval-runner), pass `-var="use_dns_endpoint=true"` (default `false`) to connect via each GKE cluster's IAM-authenticated DNS endpoint (`*.gke.goog`) with system root CAs instead of the public IP endpoint.
+
 Drift is corrected by re-applying this stack with `hack/fleet_reconcile.py`, the fleet's only
 writer: from `main`, under a Boskos lease per project, creates and in-place updates only, plus
 the deletes and replaces `reconcile-allow.json` beside this file declares (one entry per

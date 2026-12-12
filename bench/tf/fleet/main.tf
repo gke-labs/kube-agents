@@ -310,6 +310,12 @@ resource "google_container_cluster" "seeded_a" {
   initial_node_count       = 1
   resource_labels          = local.cluster_labels
 
+  control_plane_endpoints_config {
+    dns_endpoint_config {
+      allow_external_traffic = var.use_dns_endpoint
+    }
+  }
+
   # The fleet is standing, but deletion protection stays off: the scheduled
   # re-apply must be able to replace a cluster when a facet change requires
   # it, and the label plus README are the guard against accidental sweeps.
@@ -744,6 +750,12 @@ resource "google_container_cluster" "seeded_b" {
   resource_labels          = local.held_cluster_labels
   deletion_protection      = false
 
+  control_plane_endpoints_config {
+    dns_endpoint_config {
+      allow_external_traffic = var.use_dns_endpoint
+    }
+  }
+
   # REGULAR's own newest previous-minor patch on a create; the running
   # version once the cluster is in that minor, listed by REGULAR or not;
   # the comment above the data source has the rest.
@@ -901,6 +913,12 @@ resource "google_container_cluster" "seeded_c" {
   initial_node_count       = 1
   resource_labels          = local.cluster_labels
   deletion_protection      = false
+
+  control_plane_endpoints_config {
+    dns_endpoint_config {
+      allow_external_traffic = var.use_dns_endpoint
+    }
+  }
 
   logging_config {
     enable_components = ["SYSTEM_COMPONENTS", "WORKLOADS"]
@@ -1872,6 +1890,12 @@ resource "google_container_cluster" "seeded_d" {
 
   remove_default_node_pool = true
   initial_node_count       = 1
+
+  control_plane_endpoints_config {
+    dns_endpoint_config {
+      allow_external_traffic = var.use_dns_endpoint
+    }
+  }
 
   # local.cluster_labels, the same as a and c (seeded-b carries
   # held_cluster_labels: the same keys). The runner has no other way to

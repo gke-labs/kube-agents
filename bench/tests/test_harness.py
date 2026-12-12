@@ -207,11 +207,13 @@ class _StubAgentHandler(BaseHTTPRequestHandler):
         if self.server.session_id:
             headers["X-Hermes-Session-Id"] = self.server.session_id
         req_num = len(self.server.requests)
+        fail_headers: dict[str, str] = {}
         if self.server.fail_headers_by_request is not None and req_num in self.server.fail_headers_by_request:
-            headers.update(self.server.fail_headers_by_request[req_num])
+            fail_headers.update(self.server.fail_headers_by_request[req_num])
         elif self.server.fail_headers:
-            headers.update(self.server.fail_headers)
+            fail_headers.update(self.server.fail_headers)
         if len(self.server.requests) in self.server.fail_on:
+            headers.update(fail_headers)
             self._respond(
                 self.server.fail_on_status,
                 json.dumps({"error": {"message": "agent went away"}}).encode(),
@@ -223,16 +225,23 @@ class _StubAgentHandler(BaseHTTPRequestHandler):
         ):
             self._respond(503, json.dumps({"error": {"message": "agent went away"}}).encode())
         elif self.server.fail_with is not None:
+            headers.update(fail_headers)
             body = json.dumps({"error": {"message": "agent exploded"}}).encode()
             self._respond(self.server.fail_with, body, headers)
         elif self.server.turns:
             # A multi-turn script; the last entry repeats once exhausted so an
             # over-eager poll loop shows up as extra requests, not a 500.
+            if self.server.response_headers:
+                headers.update(self.server.response_headers)
             index = min(len(self.server.requests), len(self.server.turns)) - 1
             self._respond(200, self.server.turns[index], headers)
         elif self.server.raw_body is not None:
+            if self.server.response_headers:
+                headers.update(self.server.response_headers)
             self._respond(200, self.server.raw_body, headers)
         else:
+            if self.server.response_headers:
+                headers.update(self.server.response_headers)
             self._respond(200, json.dumps(_RESPONSE).encode(), headers)
 
     def do_GET(self) -> None:  # noqa: N802 - http.server API
@@ -261,6 +270,7 @@ class _StubAgentServer(ThreadingHTTPServer):
     fail_with: int | None = None
     fail_headers: dict[str, str] | None = None
     fail_headers_by_request: dict[int, dict[str, str]] | None = None
+    response_headers: dict[str, str] | None = None
     # Serve normally for this many requests, then 503 every later one.
     fail_after: int | None = None
     # 1-based request ordinals that fail; every other request serves normally.
@@ -293,6 +303,7 @@ def stub_agent(monkeypatch: pytest.MonkeyPatch) -> Generator[_StubAgentServer, N
     server.eval_runs = []
     server.turns = []
     server.fail_headers = {}
+    server.response_headers = {}
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     monkeypatch.setenv("AGENT_LOCAL_PORT", str(server.server_address[1]))
@@ -1406,6 +1417,51 @@ def test_an_opening_turn_502_with_billing_reason_is_infra(
     assert result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
     assert "billing" in result.errors[0]
     assert len(stub_agent.requests) == 1
+
+
+def test_an_opening_turn_200_with_rate_limit_reason_is_infra(
+    stub_agent: _StubAgentServer,
+) -> None:
+    """An opening-turn 200 carrying X-Hermes-Failure-Reason: rate_limit is classified as infrastructure."""
+    stub_agent.response_headers = {"X-Hermes-Failure-Reason": "rate_limit"}
+
+    result = KubeAgentsHarness().run("Provision operator agent in cluster mercury-09.")
+
+    assert result.has_errors()
+    assert result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert "rate_limit" in result.errors[0]
+    assert len(stub_agent.requests) == 1
+
+
+def test_an_opening_turn_200_with_tool_error_reason_is_agent_error_not_infra(
+    stub_agent: _StubAgentServer,
+) -> None:
+    """An opening-turn 200 carrying a non-infra X-Hermes-Failure-Reason is graded as an agent error."""
+    stub_agent.response_headers = {"X-Hermes-Failure-Reason": "tool_error"}
+
+    result = KubeAgentsHarness().run("Provision operator agent in cluster mercury-09.")
+
+    assert result.has_errors()
+    assert harness.INFRA_FAILURE_MARKER not in result.errors[0]
+    assert "HTTP 200" in result.errors[0]
+    assert "tool_error" in result.errors[0]
+    assert len(stub_agent.requests) == 1
+
+
+def test_parse_response_records_payload_error_and_failed_status() -> None:
+    """Responses API error objects and status=failed are preserved on AgentResult.errors."""
+    with_error = harness.parse_response(
+        {
+            "id": "resp_err",
+            "status": "failed",
+            "error": {"code": "rate_limit", "message": "HTTP 429 RESOURCE_EXHAUSTED"},
+            "output": [],
+        }
+    )
+    assert with_error.errors == ["response error (rate_limit): HTTP 429 RESOURCE_EXHAUSTED"]
+
+    failed_only = harness.parse_response({"id": "resp_fail", "status": "failed", "output": []})
+    assert failed_only.errors == ["response status=failed"]
 
 
 def test_a_saturated_endpoint_is_infra_not_an_answer(

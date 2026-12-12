@@ -3381,6 +3381,7 @@ def _post_turn(
         with _OPENER.open(request, timeout=timeout) as response:
             payload = json.loads(response.read().decode("utf-8"))
             session_id = response.headers.get(_SESSION_ID_HEADER, "")
+            failure_reason = response.headers.get(_FAILURE_REASON_HEADER)
     except urllib.error.HTTPError as exc:
         failure_reason = (
             exc.headers.get(_FAILURE_REASON_HEADER) if exc.headers else None
@@ -3406,6 +3407,28 @@ def _post_turn(
             f"{type(exc).__name__}: {exc}",
             retryable=False,
         ) from exc
+
+    if failure_reason is not None:
+        failure_reason = failure_reason.strip()
+        if failure_reason:
+            detail = ""
+            if isinstance(payload, dict):
+                raw_error = payload.get("error")
+                if isinstance(raw_error, dict) and raw_error.get("message"):
+                    detail = str(raw_error["message"])
+                elif raw_error:
+                    detail = str(raw_error)
+            message = (
+                f"HTTP 200 from agent endpoint ({failure_reason}): {detail}"
+                if detail
+                else f"HTTP 200 from agent endpoint ({failure_reason})"
+            )
+            raise _TransportError(
+                message,
+                retryable=False,
+                failure_reason=failure_reason,
+                status_code=200,
+            )
 
     if not isinstance(payload, dict):
         raise _TransportError(

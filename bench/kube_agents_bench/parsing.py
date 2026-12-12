@@ -258,6 +258,20 @@ def parse_response(payload: dict[str, Any]) -> AgentResult:
         if payload.get(key) is not None:
             metadata[f"response_{key}"] = payload[key]
 
+    raw_error = payload.get("error")
+    if raw_error:
+        if isinstance(raw_error, dict):
+            error_message = raw_error.get("message") or json.dumps(raw_error, default=str)
+            error_code = raw_error.get("code")
+            if error_code and str(error_code) not in str(error_message):
+                parse_errors.append(f"response error ({error_code}): {error_message}")
+            else:
+                parse_errors.append(f"response error: {error_message}")
+        else:
+            parse_errors.append(f"response error: {raw_error}")
+    elif payload.get("status") == "failed":
+        parse_errors.append("response status=failed")
+
     return AgentResult(
         output=output_text,
         trajectory=[entry.to_dict() for entry in trajectory],

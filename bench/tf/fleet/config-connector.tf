@@ -87,8 +87,8 @@ resource "terraform_data" "config_connector" {
     interpreter = ["python3"]
     command     = "${path.module}/config_connector.py"
     environment = {
-      K8S_HOST                = "https://${google_container_cluster.seeded_a.endpoint}"
-      K8S_CA_BASE64           = google_container_cluster.seeded_a.master_auth[0].cluster_ca_certificate
+      K8S_HOST                = "https://${var.use_dns_endpoint ? google_container_cluster.seeded_a.control_plane_endpoints_config[0].dns_endpoint_config[0].endpoint : google_container_cluster.seeded_a.endpoint}"
+      K8S_CA_BASE64           = var.use_dns_endpoint ? "" : google_container_cluster.seeded_a.master_auth[0].cluster_ca_certificate
       CONFIG_CONNECTOR_NAME   = local.config_connector_name
       CONFIG_CONNECTOR_MODE   = local.config_connector_mode
       CONFIG_CONNECTOR_LABELS = jsonencode(local.fleet_labels)

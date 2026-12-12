@@ -121,6 +121,24 @@ class RepoSyncApplyTest(unittest.TestCase):
         self.assertIn('name      = "repo-sync"', stack)
         self.assertIn(f'apiVersion = "{repo_sync.API_VERSION}"', stack)
 
+    def test_gke_dns_endpoint_uses_system_roots_without_ca_env(self):
+        api = _Api()
+        env = {"K8S_HOST": "https://gke-seeded-a.us-central1.gke.goog", "K8S_CA_BASE64": "", "REPO_SYNC_MANIFEST": json.dumps(MANIFEST)}
+        with patch.dict(os.environ, env), patch.object(repo_sync, "access_token", return_value="t0ken"), patch.object(
+            repo_sync.urllib.request, "urlopen", api
+        ), patch.object(repo_sync.ssl, "create_default_context", return_value=None) as ctx_factory, patch("sys.stdout", io.StringIO()):
+            self.assertEqual(0, repo_sync.main())
+        ctx_factory.assert_called_once_with()
+        self.assertEqual(1, len(api.requests))
+
+    def test_ip_endpoint_still_requires_ca_env(self):
+        api = _Api()
+        env = {"K8S_HOST": "https://10.0.0.1", "K8S_CA_BASE64": "", "REPO_SYNC_MANIFEST": json.dumps(MANIFEST)}
+        with patch.dict(os.environ, env), patch.object(repo_sync.urllib.request, "urlopen", api), patch("sys.stderr", io.StringIO()) as err:
+            self.assertEqual(1, repo_sync.main())
+        self.assertIn("K8S_CA_BASE64", err.getvalue())
+        self.assertEqual([], api.requests)
+
 
 if __name__ == "__main__":
     unittest.main()

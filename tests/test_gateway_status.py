@@ -157,6 +157,25 @@ class GatewayStatusTest(unittest.TestCase):
             self.assertEqual(gateway_status.main(), 1)
         self.assertEqual(api.patches, {})
 
+    def test_gke_dns_endpoint_uses_system_roots_without_ca_env(self):
+        dns_host = "https://gke-seeded-a.us-central1.gke.goog"
+        api = FakeApi()
+        with patch.dict(os.environ, {**ENV, "K8S_HOST": dns_host, "K8S_CA_BASE64": ""}), patch.dict(ENV, {"K8S_HOST": dns_host}), patch.object(
+            gateway_status, "access_token", return_value="t0ken"
+        ), patch.object(gateway_status.urllib.request, "urlopen", api), patch.object(
+            gateway_status.ssl, "create_default_context", return_value=None
+        ) as ctx_factory, patch("sys.stdout", io.StringIO()):
+            self.assertEqual(gateway_status.main(), 0)
+        ctx_factory.assert_called_once_with()
+        self.assertIn(GATEWAY_PATH + "/status", api.patches)
+
+    def test_ip_endpoint_still_requires_ca_env(self):
+        api = FakeApi()
+        with patch.dict(os.environ, {**ENV, "K8S_CA_BASE64": ""}), patch.object(gateway_status.urllib.request, "urlopen", api), patch("sys.stderr", io.StringIO()) as err:
+            self.assertEqual(gateway_status.main(), 1)
+        self.assertIn("K8S_CA_BASE64", err.getvalue())
+        self.assertEqual(api.patches, {})
+
 
 class StatusWriterTriggerTest(unittest.TestCase):
     def test_a_changed_script_re_runs_the_writer(self):

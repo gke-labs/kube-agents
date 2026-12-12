@@ -27,6 +27,7 @@ import datetime
 import json
 import os
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -151,8 +152,10 @@ def github_http(token: Callable[[], str], sleep: Callable[[float], None] = time.
     """A GitHub REST call: `(method, path, body)` to `(status, parsed body)`."""
 
     def once(method: str, path: str, body: dict | None) -> tuple[int, object]:
+        api_root = (os.environ.get("BENCH_GITHUB_API_ROOT") or GITHUB_API).rstrip("/")
+        ca_file = os.environ.get("BENCH_FORGE_CA_FILE", "").strip()
         request = urllib.request.Request(
-            GITHUB_API + path,
+            api_root + path,
             data=json.dumps(body).encode() if body is not None else None,
             method=method,
             headers={
@@ -161,8 +164,11 @@ def github_http(token: Callable[[], str], sleep: Callable[[float], None] = time.
                 "Content-Type": "application/json",
             },
         )
+        urlopen_kwargs: dict[str, object] = {"timeout": HTTP_TIMEOUT_S}
+        if ca_file:
+            urlopen_kwargs["context"] = ssl.create_default_context(cafile=ca_file)
         try:
-            with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_S) as response:
+            with urllib.request.urlopen(request, **urlopen_kwargs) as response:
                 text = response.read().decode()
                 return response.status, json.loads(text) if text else None
         except urllib.error.HTTPError as exc:
