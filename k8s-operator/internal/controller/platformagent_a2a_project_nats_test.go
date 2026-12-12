@@ -134,6 +134,10 @@ func TestNoBrowserReadsAMemorySubjectOnTheShippedServer(t *testing.T) {
 		return `["` + strings.Join(subjects, `", "`) + `"]`
 	}
 	browsers := []a2aIdentity{webIdentity(), consoleIdentity(), consoleMCPIdentity()}
+	// A publish outside a2a.memory, one subject per account, shows each
+	// browser's `a2a.>` subscription delivering a publish made in its own
+	// account.
+	const controlPrefix = "a2a.topics.memory-test-control."
 	accounts := []string{}
 	var users []string
 	for _, id := range browsers {
@@ -147,7 +151,7 @@ func TestNoBrowserReadsAMemorySubjectOnTheShippedServer(t *testing.T) {
 	}
 	for _, account := range accounts {
 		conf = a2aWithAccountTestUser(t, conf, account,
-			`{ user: "memory-pub-`+account+`", password: "t", permissions: { publish: { allow: ["`+a2aMemorySubjects+`", "a2a.topics.memory-test-control"] } } }`)
+			`{ user: "memory-pub-`+account+`", password: "t", permissions: { publish: { allow: ["`+a2aMemorySubjects+`", "`+controlPrefix+`>"] } } }`)
 		conf = a2aWithAccountTestUser(t, conf, account,
 			`{ user: "memory-sub-`+account+`", password: "t", permissions: { subscribe: { allow: ["`+a2aMemorySubjects+`"] } } }`)
 		users = append(users, "memory-pub-"+account, "memory-sub-"+account)
@@ -167,19 +171,19 @@ func TestNoBrowserReadsAMemorySubjectOnTheShippedServer(t *testing.T) {
 		t.Cleanup(nc.Close)
 		return nc
 	}
-	// A publish outside a2a.memory reaches every browser, so their `a2a.>`
-	// subscriptions are seen to deliver.
-	const control = "a2a.topics.memory-test-control"
 	seen := make(chan string, 64)
-	controls := map[string]chan struct{}{}
+	controls := map[string]chan string{}
 	for _, id := range browsers {
 		nc := connect("memory-browser-" + id.user)
 		user := id.user
-		ctl := make(chan struct{}, 1)
+		ctl := make(chan string, 16)
 		controls[user] = ctl
 		if _, err := nc.Subscribe("a2a.>", func(m *nats.Msg) {
-			if m.Subject == control {
-				ctl <- struct{}{}
+			if strings.HasPrefix(m.Subject, controlPrefix) {
+				select {
+				case ctl <- m.Subject:
+				default:
+				}
 				return
 			}
 			seen <- user + " " + m.Subject
@@ -216,6 +220,7 @@ func TestNoBrowserReadsAMemorySubjectOnTheShippedServer(t *testing.T) {
 				t.Fatalf("a plain subscriber in %s didn't receive every memory publish", account)
 			}
 		}
+		control := controlPrefix + account
 		if err := pub.Publish(control, []byte("c")); err != nil {
 			t.Fatal(err)
 		}
@@ -226,10 +231,19 @@ func TestNoBrowserReadsAMemorySubjectOnTheShippedServer(t *testing.T) {
 			if id.account != account {
 				continue
 			}
-			select {
-			case <-controls[id.user]:
-			case <-time.After(5 * time.Second):
-				t.Fatalf("%s's grants didn't receive %s: its a2a.> subscription delivers nothing", id.user, control)
+			// Only this account's own control counts: another account's
+			// can reach it relayed through TRUSTED.
+			deadline := time.After(5 * time.Second)
+		wait:
+			for {
+				select {
+				case s := <-controls[id.user]:
+					if s == control {
+						break wait
+					}
+				case <-deadline:
+					t.Fatalf("%s's grants didn't receive %s: its a2a.> subscription delivers nothing", id.user, control)
+				}
 			}
 		}
 	}
