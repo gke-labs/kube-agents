@@ -819,7 +819,8 @@ _PF_PROCESSES: dict[int, subprocess.Popen[bytes]] = {}
 # aimed where it wants.
 _PF_TARGETS: dict[int, str] = {}
 _PF_PORT_LOCKS: dict[int, threading.Lock] = {}
-# Every port this process has spawned a forward on, live or not.
+# Every port this process has spawned a forward on, live or not, for the
+# life of the process: the door request guard reads it to the end.
 _PF_SPAWNED: set[int] = set()
 _PF_LOG_DIR: Path | None = None
 # True while _PF_LOG_DIR is this process's own temp directory, and therefore
@@ -930,7 +931,7 @@ def _refuse_foreign_listener(local_port: int) -> None:
 
 
 def _door_request_refusal(port: int) -> str | None:
-    """Why a request to ``port`` must not be sent (:data:`inject.LOOPBACK_GUARD`),
+    """Why a request to ``port`` must not be sent (:data:`inject.PORT_GUARD`),
     or ``None``.
 
     Only a token door's port this process once forwarded is guarded: once
@@ -963,7 +964,6 @@ def _cleanup_port_forwards() -> None:
     global _PF_LOG_DIR
     with _PF_LOCK:
         _PF_TARGETS.clear()
-        _PF_SPAWNED.clear()
         while _PF_PROCESSES:
             port, proc = _PF_PROCESSES.popitem()
             if proc.poll() is None:
@@ -4794,7 +4794,7 @@ class KubeAgentsHarness(AgentHarness):
         from kube_agents_bench.cancel import install_cancel_scoring_guard
 
         install_cancel_scoring_guard()
-        inject.LOOPBACK_GUARD = _door_request_refusal
+        inject.PORT_GUARD = _door_request_refusal
 
     # The purge's floor (:func:`_pod_start`), set by :meth:`run`; ``None`` for
     # a run that could not read it, or an ``_execute`` called without ``run``.
