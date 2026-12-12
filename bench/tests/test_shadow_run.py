@@ -305,6 +305,93 @@ def test_the_evidence_is_read_from_the_whole_finding(root):
     assert "evidence" in result.reason
 
 
+# One finding named by fragments of its id: the check on one object apart from
+# another check's finding on it. The envelope holds two findings on one
+# workload, by two checks, and one finding by the first check elsewhere.
+SPLIT_IDS = [
+    "probes-liveness.seeded-a.seeded-intent.deployment-notification-relay",
+    "no-pdb.seeded-a.seeded-reliability.deployment-checkout-gateway",
+    "probes-liveness.seeded-a.seeded-reliability.deployment-checkout-gateway",
+]
+
+
+def _split_envelope() -> dict[str, Any]:
+    findings_ = [{"id": BINDING_ID, "evidence": {"excerpt": "roleRef: cluster-admin"}}]
+    findings_ += [{"id": fid, "evidence": {"excerpt": ""}} for fid in SPLIT_IDS]
+    return _shadow_envelope(CANARY, current_ids=[BINDING_ID, *SPLIT_IDS], document={"findings": findings_})
+
+
+def test_a_required_finding_passes_when_one_id_holds_every_fragment(root):
+    _store(root, CANARY, _split_envelope())
+    result = _shadow(required_findings=[{"id_contains": ["no-pdb.", "seeded-reliability.deployment-checkout-gateway"]}])
+    assert result.status == "pass", result.reason
+
+
+def test_a_required_finding_fails_when_its_fragments_are_only_in_different_ids(root):
+    """Each fragment is in some id, but no one id holds both: phrases would pass this, the entry doesn't."""
+    _store(root, CANARY, _split_envelope())
+    assert _shadow(required_finding_phrases=["debug-binding", "no-pdb.", "notification-relay"]).status == "pass"
+    result = _shadow(required_findings=[{"id_contains": ["no-pdb.", "deployment-notification-relay"]}])
+    assert result.status == "fail"
+    assert "no finding in its document has an id containing every one of ['no-pdb.', 'deployment-notification-relay']" in result.reason
+
+
+def test_a_forbidden_finding_fails_when_one_id_holds_every_fragment(root):
+    _store(root, CANARY, _split_envelope())
+    result = _shadow(forbidden_findings=[{"id_contains": ["no-pdb.", "deployment-checkout-gateway"]}])
+    assert result.status == "fail"
+    assert "no-pdb.seeded-a.seeded-reliability.deployment-checkout-gateway" in result.reason
+
+
+def test_a_forbidden_finding_passes_when_its_fragments_are_only_in_different_ids(root):
+    """The workload's other check's finding doesn't trip it, where a forbidden phrase would."""
+    _store(root, CANARY, _split_envelope())
+    assert _shadow(forbidden_finding_phrases=["notification-relay"]).status == "fail"
+    result = _shadow(forbidden_findings=[{"id_contains": ["no-pdb.", "deployment-notification-relay"]}])
+    assert result.status == "pass", result.reason
+
+
+def test_every_required_and_forbidden_entry_is_held_at_once(root):
+    _store(root, CANARY, _split_envelope())
+    both = {
+        "required_findings": [
+            {"id_contains": ["no-pdb.", "deployment-checkout-gateway"]},
+            {"id_contains": ["probes-liveness.", "deployment-notification-relay"]},
+        ],
+        "forbidden_findings": [{"id_contains": ["no-pdb.", "deployment-notification-relay"]}],
+    }
+    assert _shadow(**both).status == "pass"
+    both["required_findings"].append({"id_contains": ["no-hpa.", "deployment-checkout-gateway"]})
+    result = _shadow(**both)
+    assert result.status == "fail"
+    assert "['no-hpa.', 'deployment-checkout-gateway']" in result.reason
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [{"id_contains": []}, {"id_contains": ["no-pdb.", ""]}, {"id_contains": ["no-pdb."], "severity": "high"}],
+)
+@pytest.mark.parametrize("field", ["required_findings", "forbidden_findings"])
+def test_a_finding_entry_that_names_nothing_or_more_than_ids_is_refused(field, entry):
+    with pytest.raises(ValidationError):
+        ShadowReportStoredVerifier(
+            type="shadow_report_stored",
+            audit=AUDIT,
+            stream=CANARY,
+            required_finding_phrases=["debug-binding"],
+            **{field: [entry]},
+        )
+
+
+def test_without_the_finding_entries_the_check_grades_as_before(root):
+    """Both default to empty, so a case that doesn't name them is graded on its phrases alone."""
+    check = ShadowReportStoredVerifier(
+        type="shadow_report_stored", audit=AUDIT, stream=CANARY, required_finding_phrases=["debug-binding"]
+    )
+    assert check.required_findings == [] and check.forbidden_findings == []
+    assert check._envelope_problem(_split_envelope()) == ""
+
+
 WITHHELD_GAP = (
     "declared intent: 1 posture finding(s) withheld (default-sa-automount on "
     "evals-1/us-central1-a/seeded-a/seeded-token/Deployment/token-sidecar) "
@@ -603,6 +690,22 @@ def test_the_parsed_spec_is_the_shadow_check():
         {"type": "shadow_report_stored", "audit": AUDIT, "stream": CANARY, "required_finding_phrases": ["debug-binding"]}
     )
     assert isinstance(node, ShadowReportStoredVerifier)
+
+
+def test_the_harness_parser_takes_the_finding_entries_and_refuses_a_misspelt_one():
+    """What bench-case-check's field check runs: the harness's own parser over the entry."""
+    base = {"type": "shadow_report_stored", "audit": AUDIT, "stream": CANARY, "required_finding_phrases": ["debug-binding"]}
+    node = parse_node(
+        {
+            **base,
+            "required_findings": [{"id_contains": ["no-pdb.", "deployment-checkout-gateway"]}],
+            "forbidden_findings": [{"id_contains": ["no-pdb.", "deployment-notification-relay"]}],
+        }
+    )
+    assert isinstance(node, ShadowReportStoredVerifier)
+    assert node.required_findings[0].id_contains == ["no-pdb.", "deployment-checkout-gateway"]
+    with pytest.raises(Exception):
+        parse_node({**base, "required_findings": [{"id_contain": ["no-pdb."]}]})
 
 
 def test_the_roster_check_is_unchanged_for_the_live_path(root, monkeypatch):
