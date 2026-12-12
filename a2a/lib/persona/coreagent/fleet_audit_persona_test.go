@@ -284,6 +284,7 @@ func TestTheFleetAuditPersonaWritesItsDocumentInPieces(t *testing.T) {
 		"as when your children reported in prose",
 		"one short command per cluster adds its `scope` entry",
 		"one short command per finding adds that finding",
+		"Run `finish` before you reply. Your reply stores nothing",
 	} {
 		if !strings.Contains(string(skill), part) {
 			t.Errorf("the skill doesn't say %q", part)
@@ -295,5 +296,8 @@ func TestTheFleetAuditPersonaWritesItsDocumentInPieces(t *testing.T) {
 	}
 	if !strings.Contains(string(instructions), "in pieces of under about 12,000 characters per shell command, never the whole document in one command") {
 		t.Errorf("the instructions' Finishing doesn't repeat the per-command cap")
+	}
+	if !strings.Contains(string(instructions), "Run `finish` before you reply: the reply stores nothing") {
+		t.Errorf("the instructions' Finishing doesn't say to finish before replying")
 	}
 }
