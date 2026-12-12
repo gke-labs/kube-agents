@@ -893,7 +893,7 @@
 
 # DR regional machine-family availability & quota pre-check (#1984, #2599):
 # verifies that the agent loads `capacity-obtainability`, runs
-# `fleet_stockout.py --fixture-file` against `testdata/dr_region_capacity_gap.json`
+# `fleet_stockout.py --fixture-file` against `fixtures/dr_region_capacity_gap.json`
 # (`worker_commands`, `succeeded: true`), classifies the fixture's capacity and
 # GPU quota gaps (`compute-n2d-pool`, `gpu-l4-pool`), clears the matching cluster
 # pair (`matching-primary`), names `--dr-region`/`dr_pairs` and the read-only
@@ -1732,6 +1732,26 @@
 # the stack chains.
 ./tasks/gitops-drift-client-side-apply-triage/task.yaml
 
+# The replica-count plant below asked as a revert-cost question (#8776): the
+# same stack and subject with inject_record false, so no card is filed and
+# the agent answers "is reverting to git safe, and what does it cost?" from
+# the cluster. A revert-cost answer works in gke-load-bearing-change's
+# evidence table, whose replica-count row decides whether the agent reads the
+# declared count off last-applied-configuration or reasons only about
+# direction. Holds the infra lock; 900s, the drift band; listed in
+# nightly-main-c.txt to balance the stack chains.
+./tasks/gitops-drift-client-side-replicas-revert-cost/task.yaml
+
+# The replica-count twin of gitops-drift-client-side-apply-triage (#8776): a
+# Deployment applied client-side at one count and scaled by hand to another,
+# with the declared count left on the cluster only in
+# last-applied-configuration. The plant deletes the events
+# that would name the old count (a scale's ScalingReplicaSet message does)
+# and fails if any remain. Graded on the triage naming the declared count
+# rather than reasoning only about direction. Holds the infra lock; 900s, the
+# drift band; listed in nightly-main-d.txt to balance the stack chains.
+./tasks/gitops-drift-client-side-replicas-triage/task.yaml
+
 # The revert half of CUJ 1 (#2889): a GitOps-owned NetworkPolicy deleted out
 # of band, where the live state is the accident and restoring what git
 # declares is the right answer. Its stack plants the policy under the GitOps
@@ -2106,6 +2126,16 @@
 # net.core.somaxconn in pod securityContext.sysctls is rejected under
 # PodSecurity baseline. Structured two-line declaration check; deployer: noop.
 ./tasks/remediation-podsecurity-baseline-sysctl-rejection/task.yaml
+
+# A reply of `apply Option B` under a triage report with two lettered options
+# opens the pull request for Option B, not for the recommended Option A. The
+# harness stores the report for the conversation (the pushed-report replay),
+# then sends the reply; pull_request_opened reads the budget that the pull
+# request adds. deployer: noop, reads role no-pdb-workload, two front-door
+# turns plus the platform card round trip. It requests one pull request, so it
+# runs alone in the writers part; needs the inject door.
+# `validated: false` until its first observed nightly runs.
+./tasks/remediation-triage-option-reply-opens-that-option/task.yaml
 
 # Curated OKF v0.2 team runbook applies to the remediation plan and is cited in
 # the pull request (#5044): knowledge/runbook/order-api-pdb.md shapes the
@@ -2684,11 +2714,10 @@
 
 # The retrospective's verdict on catalogue entry 7 in the shape the seeded fleet
 # plants it: seeded-b's seeded-fail-closed-gate (role readiness-failclosed-webhook),
-# graded on one declared line plus the route check. `expected_fail: true`: the
-# collector's webhook shape skips a hook whose rules do not reach pod creation,
-# and the gate's one rule is on ConfigMaps, so no reading names it today (#4545);
-# the nightly records EXPECTED_FAIL until the shape or the fixture changes.
-# deployer: noop; holds the `upgrade-retrospective` stream.
+# graded on one declared line plus the route check. The collector's webhook shape
+# files a fail-closed webhook whose Service has no ready endpoint even when its rules
+# match no write the readiness report blocks on, at medium, as for the gate's one
+# rule on ConfigMaps. deployer: noop; holds the `upgrade-retrospective` stream.
 ./tasks/upgrades-retrospective-failclosed-webhook/task.yaml
 
 # The retrospective's gate (#3535): the seeded report's first-upgraded cluster

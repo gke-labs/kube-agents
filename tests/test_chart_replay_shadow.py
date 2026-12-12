@@ -321,6 +321,8 @@ _RECORD = tuple(s for s in _ON if not s.startswith("litellm.replayShadow.job.kin
 _REPLAY = tuple(s for s in _ON if not s.startswith("litellm.replayShadow.job.kind")) + (
     "litellm.replayShadow.job.kind=replay-lane", "litellm.replayShadow.mode=replay",
     "litellm.replayShadow.allowServe=true")
+# A pull request's run in replay mode (EVAL_REPLAY_PRESUBMIT), before its case list.
+_PRESUBMIT_REPLAY = (*_ON, "litellm.replayShadow.mode=replay", "litellm.replayShadow.allowServe=true")
 _MODE_VARS = ("REPLAY_MODE", "REPLAY_CACHE_DIR", "REPLAY_ALLOW_SERVE")
 _SAFE_TO_EVICT = "cluster-autoscaler.kubernetes.io/safe-to-evict"
 
@@ -436,6 +438,27 @@ class ModesTest(unittest.TestCase):
                 res = _render([*_REPLAY, f"litellm.replayShadow.serveCases={cases}"])
                 self.assertNotEqual(res.returncode, 0)
                 self.assertIn("/litellm/replayShadow/serveCases", res.stderr)
+
+    def test_a_presubmit_replays_only_with_a_case_list(self):
+        """EVAL_REPLAY_PRESUBMIT (hack/ci-env.sh): a pull request's proxy serves, and only the listed cases.
+
+        The proxy serves every request when REPLAY_SERVE_CASES is empty, so the
+        schema refuses a presubmit in replay mode without a list. The values are
+        set the way replay_shadow_helm_args sets them, one indexed string each."""
+        presubmit = [*_PRESUBMIT_REPLAY, "litellm.replayShadow.serveCases[0]=case-a",
+                     "litellm.replayShadow.serveCases[1]=case.b_2"]
+        env = _proxy_env(presubmit)
+        self.assertEqual((env["REPLAY_MODE"], env["REPLAY_ALLOW_SERVE"], env["REPLAY_JOB_KIND"], env["REPLAY_SERVE_CASES"]),
+                         ("replay", "yes", "presubmit", "case-a,case.b_2"))
+        self.assertEqual(_proxy_pod_annotations(presubmit).get(_SAFE_TO_EVICT), "false")
+        res = _render(_PRESUBMIT_REPLAY)
+        self.assertNotEqual(res.returncode, 0, "the default empty list")
+        self.assertIn("/litellm/replayShadow", res.stderr)
+        for kind in ("nightly", "nightly-untrusted"):
+            with self.subTest(kind=kind):
+                res = _render([*presubmit, f"litellm.replayShadow.job.kind={kind}"])
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("/litellm/replayShadow", res.stderr)
 
 
 class ModeValuesTextTest(unittest.TestCase):

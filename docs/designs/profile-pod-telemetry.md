@@ -112,7 +112,7 @@ B is the option that declares it for each profile.
 | Messages               | No new record. The task's messages stay on the bus, and the delivery of a result has its own records.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | None.                                                                                                                                                                                                                                                                | Nothing.                                                      |
 | The join of one task   | The task id and the `correlationId` in each log line of the adapter, the dispatcher and the gateway. This needs no exporter. The broker record carries the task id; see "The task keys" for its join.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | None.                                                                                                                                                                                                                                                                | The adapter, the dispatcher, the gateway, the broker.         |
 | Spans                  | Spans for a task and its hops, from the gateway and the dispatcher. No span from inside the worker (question 2).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | An egress rule for those two to the collector in the cluster. The gateway's egress policy has none today. The dispatcher's pods have an ingress fence for the metrics port alone ("The dispatcher's metrics port"); neither pod has an egress rule to the collector. | The gateway, the dispatcher, the operator's policies.         |
-| Metrics                | A counter and a duration at the dispatcher, by profile, tier, kind and end. The dispatcher knows the ends that it writes itself (failed by deadline or lease, canceled, rejected) and "finished" from the last renewal of the worker, which has no state. The split of finished into completed and failed is by a new state field on that renewal. Three rules hold for the split: it is labelled as the worker's own word; no alert and no gate reads it; the new field is optional in both directions. The approver's words: "the completed/failed split is the worker's own word. Label it that way, and keep alerts and gates off it. The new field is optional in both directions." ([the answer](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7560592123)). The dispatcher gets a metrics port and a PodMonitoring. No scrape of profile pods, and no change of the gateway's task counter. | A scrape of the dispatcher. For the split: a field on the renewal (question 6).                                                                                                                                                                                      | The dispatcher, the adapter, the chart's monitoring template. |
+| Metrics                | A counter and a duration at the dispatcher, by profile, tier, kind and end. The dispatcher knows the ends that it writes itself (failed by deadline or lease, canceled, rejected) and "finished" from the last renewal of the worker, which had no state. The split of finished into completed and failed is by a new state field on that renewal. Three rules hold for the split: it is labelled as the worker's own word; no alert and no gate reads it; the new field is optional in both directions. The approver's words: "the completed/failed split is the worker's own word. Label it that way, and keep alerts and gates off it. The new field is optional in both directions." ([the answer](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7560592123)). The dispatcher gets a metrics port and a PodMonitoring. No scrape of profile pods, and no change of the gateway's task counter. | A scrape of the dispatcher. For the split: a field on the renewal (question 6).                                                                                                                                                                                      | The dispatcher, the adapter, the chart's monitoring template. |
 | Health rules           | One rule from the dispatcher's counter: the share of task ends that the dispatcher failed, for each profile.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | None.                                                                                                                                                                                                                                                                | The chart's health rules.                                     |
 
 The gateway's task counter does not change, for two reasons: its series come from closed lists,
@@ -121,6 +121,11 @@ only; no usage reading takes it. The health rule does not read the split of fini
 and failed.
 
 ### The task keys
+
+Decided by bnaylor
+([the answer of 2026-12-11](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7629509104)):
+the keys of this section are the right set, and the trigger's name can be a key of a log line
+(question 7).
 
 A person who looks for one task must find it in each signal. We propose that each log line and
 each record of a task carries the task id and the `correlationId`, each under one name, with the
@@ -132,7 +137,7 @@ from a value that the pod sends.
 The task credential carries the task, the profile, the tier and the trigger today, not the
 `correlationId`. So the broker record carries the task id and the `jti`, and a reader joins
 through the mint line of the dispatcher, which has the `jti`. A `correlationId` claim is a change
-of `a2a/taskcred` and of both verifiers (question 7).
+of `a2a/taskcred` and of both verifiers, and the credential gets none now (question 7).
 
 The write-permit design ([`unattended-write-permit.md`](unattended-write-permit.md)) has a row for
 the broker's line of an admitted unattended write. That line and the record of this document must
@@ -165,6 +170,9 @@ What the trail is and is not:
 
 - It is the worker's own word. It has the trust of the platform's tool record, and it is not an
   audit record. It does not use the `audit_event` key, so no reader takes it for one.
+- The answer of bnaylor to question 4 has a condition: "It's the worker's own word, so label it
+  that way and keep alerts and gates off it."
+  ([the answer of 2026-12-11](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7629509104)).
 - Its source, a result and an event from a hook are questions of the hooks group
   ([#6671](https://github.com/gke-labs/kube-agents/issues/6671)), not of this document.
 - A script run has its own line and no activity entry.
@@ -225,8 +233,10 @@ The counter is `kubeagents_a2a_dispatcher_task_ends_total` by `profile`, `tier`,
 `failed_deadline`, `failed_lease`, `failed_no_worker`, `failed_queue_timeout` (no slot or ready worker
 took it before its queue timeout), `failed_other`, `canceled` and `rejected`.
 The health rule, `KubeAgentsProfileTasksFailing`, reads the `failed_` ends over every end, for each
-profile. The split of `finished` by the worker's state field is a later change; the rule does not
-read it.
+profile. The split of `finished` is `kubeagents_a2a_dispatcher_task_worker_states_total`, by
+`worker_state`: the state field (`state`) the worker sets on its final renewal, the worker's own
+word. The field is optional in both directions, a final renewal without it counts as `unstated`, and
+no alert, gate or breaker reads it.
 
 ## The open fact
 
@@ -273,9 +283,11 @@ no profile worker pod ran there in the two days of the read.
 For the security approver:
 
 bnaylor decided questions 1, 2, 3 and 6 on 2026-12-09
-([the answer](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7560592123)),
-and each of the four states its result. Each other question has our recommendation after it. Two
-more points were open for the decider in the text. bnaylor decided both on 2026-11-26
+([the answer](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7560592123))
+and questions 4 and 7 on 2026-12-11
+([the answer of 2026-12-11](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7629509104)).
+Each of the six states its result. Questions 5 and 8 are open, and each has our recommendation
+after it. Two more points were open for the decider in the text. bnaylor decided both on 2026-11-26
 ([#7308](https://github.com/gke-labs/kube-agents/issues/7308)): one line for a tool call ("The
 activity of a task"), and the scope of log reads ("Who can read these lines").
 
@@ -289,18 +301,20 @@ activity of a task"), and the scope of log reads ("Who can read these lines").
 3. The broker's record is the record of authority for profile work, and it also gets a record
    on the version-control route, the MCP relay and the audit-report store. The keys of that
    record are question 7.
-4. Is the per-tool line wanted as the trail on stderr, given that it is the worker's own word?
+4. The per-tool line is the trail on stderr, and it is the worker's own word. The answer of
+   bnaylor: "yes, with the same condition as last time. It's the worker's own word, so label it that
+   way and keep alerts and gates off it."
+   ([the answer of 2026-12-11](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7629509104)).
    The decision on one line for a tool call makes it the only trail, and row 2 of the hooks design
    is the same question. The other choices are no trail outside the bus, or an exporter on the bus
-   (option C). Recommendation: yes.
+   (option C).
 5. Does the Admin Console show profile work in this group? Recommendation: no; later, from the
    broker's record.
 6. The scrape is a scrape of the dispatcher, which gets a metrics port; a profile pod gets no
    scrape target. The split of "finished" into completed and failed is by a state field on the
    last renewal. The row "Metrics" of the proposal has the rules of the split.
-7. Are the keys of "The task keys" the right set, may the trigger's name be a key of a log line,
-   and does the task credential get a `correlationId` claim? Recommendation: yes, yes, and no
-   claim now: the `jti` joins.
+7. The keys of "The task keys" are the right set, and the trigger's name can be a key of a log
+   line. The task credential gets no `correlationId` claim now: the `jti` joins.
 8. Is the retention of the log bucket sufficient for a line of profile work, with no rule of our
    own? Recommendation: yes.
 
@@ -318,7 +332,7 @@ For #6674:
 - A call of a profile task on each broker route that the profile role reaches has a broker audit
   record with keys for the profile and the task, with a test.
 - The adapter writes the per-tool line of the hooks design with the task keys, and copies no
-  activity entry to stderr, with a test; or the approver's "no" to question 4 is recorded here.
+  activity entry to stderr, with a test. No alert and no gate reads the line.
 - The gateway and the dispatcher export a span for a task and its hops, and their egress rule is
   named here.
 - The dispatcher exports a task counter by profile, tier, kind and end, and one health rule reads
@@ -331,4 +345,4 @@ For #6674:
 What these lines need from other work: the broker lines and the log-read line change
 `credential_proxy.py`. The per-tool line
 of the hooks design ([`profile-worker-hooks.md`](profile-worker-hooks.md)) is in the adapter with
-the task id; its other task keys wait for "The task keys".
+the task id; its other task keys follow "The task keys" (question 7).

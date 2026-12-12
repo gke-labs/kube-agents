@@ -1,0 +1,182 @@
+package memory
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/nats-io/nats.go"
+)
+
+// projectReplyBytes is a project reply carrying one record whose text is
+// text, as the curator would send it.
+func projectReplyBytes(t *testing.T, schema, text string) []byte {
+	t.Helper()
+	src := []RecordSource{{Type: SourceTypePR, Ref: "acme/app#1"}}
+	b, err := json.Marshal(MemoryQueryResponse{Schema: schema, Backend: "hindsight", Bank: ProjectBankID,
+		Results: []HindsightRecallResult{{ID: "r1", DocumentID: "okf:acme/app:d1", Repo: "acme/app", Text: text, Source: &src}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// serveRepliesOnRawReply answers each project query with every body in
+// replies, in order, onto the request's reply subject: a responder that
+// answers twice or late, which the server doesn't stop (there is no
+// server-enforced single reply on the curator's service replies).
+func serveRepliesOnRawReply(t *testing.T, url string, gap time.Duration, replies ...[]byte) chan []byte {
+	t.Helper()
+	got := make(chan []byte, 1)
+	nc := connectAs(t, url, "curator", "c")
+	if _, err := nc.Subscribe(SubjectProjectQuery, func(m *nats.Msg) {
+		select {
+		case got <- m.Data:
+		default:
+		}
+		for i, body := range replies {
+			if i > 0 {
+				time.Sleep(gap)
+			}
+			_ = nc.Publish(m.Reply, body)
+		}
+		_ = nc.Flush()
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := nc.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
+// The gateway's request crosses accounts and comes back with the curator's
+// first reply. A second reply to the same request, sent at once or after the
+// first was read, never reaches the caller: the next request gets its own
+// answer, not the earlier request's straggler.
+func TestRequestProjectQueryKeepsOnlyTheFirstReply(t *testing.T) {
+	for _, gap := range []time.Duration{0, 200 * time.Millisecond} {
+		t.Run(gap.String(), func(t *testing.T) {
+			url := startProjectBus(t, curatorRendersPublish)
+			serveRepliesOnRawReply(t, url, gap,
+				projectReplyBytes(t, ProjectReplySchema, "first"),
+				projectReplyBytes(t, ProjectReplySchema, "second"))
+			gw := connectAs(t, url, "gateway", "g")
+			for round := range 2 {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				resp, err := RequestProjectQuery(ctx, gw, ProjectQueryRequest{Query: "who owns the rollout?", Task: "task-1"})
+				cancel()
+				if err != nil {
+					t.Fatalf("round %d: %v", round, err)
+				}
+				if len(resp.Results) != 1 || resp.Results[0].Text != "first" {
+					t.Fatalf("round %d: results %+v, want only the first reply's record", round, resp.Results)
+				}
+				// Let a late second reply land before the next request.
+				time.Sleep(gap + 100*time.Millisecond)
+			}
+		})
+	}
+}
+
+// The request carries exactly the agreed fields under the project schema,
+// with the query trimmed, so the curator's strict decode takes it.
+func TestRequestProjectQuerySendsTheAgreedRequest(t *testing.T) {
+	url := startProjectBus(t, curatorRendersPublish)
+	got := serveRepliesOnRawReply(t, url, 0, projectReplyBytes(t, ProjectReplySchema, "x"))
+	gw := connectAs(t, url, "gateway", "g")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if _, err := RequestProjectQuery(ctx, gw, ProjectQueryRequest{Schema: "other", Query: "  q  ", MaxRecords: 10, Task: "task-1"}); err != nil {
+		t.Fatal(err)
+	}
+	raw := <-got
+	req, err := decodeProjectQuery(raw)
+	if err != nil {
+		t.Fatalf("the curator's decode refused the request: %v", err)
+	}
+	if req.Schema != ProjectQuerySchema || req.Query != "q" || req.MaxRecords != 10 || req.Task != "task-1" {
+		t.Fatalf("request %+v", req)
+	}
+}
+
+// A reply that isn't the project reply's schema (a shared-path reply) is
+// refused, and an empty query is never sent.
+func TestRequestProjectQueryRefusesAnotherSchemaAndAnEmptyQuery(t *testing.T) {
+	url := startProjectBus(t, curatorRendersPublish)
+	got := serveRepliesOnRawReply(t, url, 0, projectReplyBytes(t, MemoryQueryReplySchema, "shared"))
+	gw := connectAs(t, url, "gateway", "g")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if _, err := RequestProjectQuery(ctx, gw, ProjectQueryRequest{Query: " \n "}); err == nil {
+		t.Fatal("an empty query was accepted")
+	}
+	select {
+	case <-got:
+		t.Fatal("an empty query was published")
+	case <-time.After(100 * time.Millisecond):
+	}
+	if _, err := RequestProjectQuery(ctx, gw, ProjectQueryRequest{Query: "q"}); !errors.Is(err, ErrProjectReplySchema) {
+		t.Fatalf("err = %v, want ErrProjectReplySchema", err)
+	}
+}
+
+// With nothing answering, the request ends at its deadline.
+func TestRequestProjectQueryEndsAtItsDeadline(t *testing.T) {
+	url := startProjectBus(t, curatorRendersPublish)
+	gw := connectAs(t, url, "gateway", "g")
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	if _, err := RequestProjectQuery(ctx, gw, ProjectQueryRequest{Query: "q"}); err == nil {
+		t.Fatal("no error with nothing answering")
+	}
+}
+
+// The managed list reads from GITOPS_STATE_PATH's directory; a missing list
+// is empty.
+func TestConfiguredManagedRepos(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv(gitopsStateEnv, dir)
+	if got, err := ConfiguredManagedRepos(); err != nil || len(got) != 0 {
+		t.Fatalf("missing list: %v %v", got, err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, defaultManagedReposFile), []byte(`["acme/app","https://github.com/Acme/Web"]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ConfiguredManagedRepos()
+	if err != nil || len(got) != 2 {
+		t.Fatalf("list: %v %v", got, err)
+	}
+}
+
+// The project list reads as the managed one does, beside it: missing is
+// empty, listed entries come back as written, and one that can't be read is
+// an error, never an empty list.
+func TestConfiguredProjectRepos(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv(gitopsStateEnv, dir)
+	if got, err := ConfiguredProjectRepos(); err != nil || len(got) != 0 {
+		t.Fatalf("missing list: %v %v", got, err)
+	}
+	path := filepath.Join(dir, defaultProjectReposFile)
+	if err := os.WriteFile(path, []byte(`["acme/plans","https://github.com/Acme/Roadmap"]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ConfiguredProjectRepos()
+	if err != nil || len(got) != 2 {
+		t.Fatalf("list: %v %v", got, err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := ConfiguredProjectRepos(); err == nil {
+		t.Fatalf("an unreadable list read as %v, want an error", got)
+	}
+}

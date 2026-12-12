@@ -9,7 +9,9 @@
 # there. replay-proxy/ joins them because its normalizer decides which
 # requests match a recorded answer, so whoever changes it controls what replay
 # serves (eval-design.md in examples/inference-replay/, "The proxy can't come
-# from the pull request"). fleet_reconcile.py joins them because its
+# from the pull request"), and hack/eval/replay-presubmit-cases.txt because it
+# names the presubmit cases that replay serves (replay-proxy/README.md,
+# "Replay in presubmits"). fleet_reconcile.py joins them because its
 # requirements backfill enables APIs and binds roles to the agent under test
 # on every registered pool project, from the lists in
 # scripts/pool_requirements.py (scripts/OWNERS), so whoever changes it
@@ -26,7 +28,7 @@
 # removal of the pin, not a deliberate one.
 # docs/eval-gate-roster.md states the rule.
 filters:
-  'eval/(presubmit-cases|blocking-roster|inject-lane-exclusions)\.txt$':
+  'eval/(presubmit-cases|blocking-roster|inject-lane-exclusions|replay-presubmit-cases)\.txt$':
     approvers:
     - eval-crew
   'eval/inject-lane-safeguards\.yaml$':
