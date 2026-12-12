@@ -4095,6 +4095,157 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         self.assertEqual((403, h.task_confinement.RULE_PROFILE_LOG_READ), (replies[0][0], replies[0][1]["rule"]))
 
 
+class A3ConfigConnectorMcpReadsReturnNoNodeMetadataValues(unittest.TestCase):
+    """A3: a gke MCP read of a Config Connector GKE cluster or node pool
+    returns no node metadata value, for every caller.
+
+    docs/designs/config-connector-node-metadata.md holds the rule, which
+    kube-proxy applies to kubectl. The broker applies it to the gke server's
+    get_k8s_resource and describe_k8s_resource (config_connector_metadata).
+    These rows hold the spellings that reach the two kinds, the refused
+    forms, each reply shape, a reply it can't read, and the two hooks in the
+    MCP relay.
+    """
+
+    PLANTED = "planted-node-metadata-value"
+
+    @staticmethod
+    def _call(tool: str = "get_k8s_resource", **arguments: object) -> dict:
+        arguments.setdefault("parent", "projects/p/locations/l/clusters/c")
+        return {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": arguments}}
+
+    @staticmethod
+    def _reply(response: dict) -> bytes:
+        return json.dumps({"jsonrpc": "2.0", "id": 1, "result": {
+            "content": [{"type": "text", "text": json.dumps(response)}], "structuredContent": response}}).encode()
+
+    def _object(self, kind: str) -> dict:
+        return {
+            "apiVersion": "container.cnrm.cloud.google.com/v1beta1", "kind": kind,
+            "metadata": {"name": "x", "annotations": {
+                "cnrm.cloud.google.com/project-id": "p",
+                "kubectl.kubernetes.io/last-applied-configuration": self.PLANTED,
+            }},
+            "spec": {"nodeConfig": {"metadata": {"k": self.PLANTED}}},
+        }
+
+    def test_A3_every_spelling_of_the_two_kinds_reaches_the_rule(self) -> None:
+        ccm = h.config_connector_metadata
+        for word in ("containercluster", "containerclusters", "gcpcontainercluster", "gcpcontainerclusters",
+                     "containernodepool", "containernodepools", "gcpcontainernodepool", "gcpcontainernodepools",
+                     "gcp", "all"):
+            for spelling in (word, word.upper(), f"{word}.container.cnrm.cloud.google.com", f"pod,{word}", f"{word}/x"):
+                with self.subTest(spelling=spelling):
+                    self.assertTrue(ccm.reaches_by_arguments(ccm._arguments({"resourceType": spelling})))
+        self.assertTrue(ccm.reaches_by_arguments(ccm._arguments({})))
+        # Go lowercases U+0130 to i, so a spelling outside ASCII may resolve to them.
+        self.assertTrue(ccm.reaches_by_arguments(ccm._arguments({"resourceType": "conta\u0130nerclusters"})))
+        self.assertFalse(ccm.reaches_by_arguments(ccm._arguments({"resourceType": "pod"})))
+        # The argument names in each spelling the server may read them in.
+        for key in ("resourceType", "ResourceType", "resource_type", "RESOURCE_TYPE"):
+            with self.subTest(key=key):
+                self.assertTrue(ccm.reaches_by_arguments(ccm._arguments({key: "containercluster"})))
+        self.assertEqual(ccm.REFUSED_ARGUMENTS, ccm.check_call(
+            "gke", self._call(resourceType="pod", resource_type="containercluster")))
+
+    def test_A3_describe_and_custom_columns_of_the_two_kinds_are_refused(self) -> None:
+        ccm = h.config_connector_metadata
+        self.assertEqual(ccm.RULE, ccm.check_call("gke", self._call("describe_k8s_resource", resourceType="containercluster"))[0])
+        self.assertEqual(ccm.RULE, ccm.check_call("gke", self._call(resourceType="containernodepool", customColumns="A:.spec"))[0])
+        self.assertEqual(ccm.RULE, ccm.check_call("gke", self._call(resourceType="containernodepool", custom_columns="A:.spec"))[0])
+        self.assertIsNone(ccm.check_call("gke", self._call(resourceType="containercluster", outputFormat="yaml")))
+        # A template format prints whatever field it names, for any kind.
+        self.assertEqual(ccm.REFUSED_FORMAT, ccm.check_call("gke", self._call(resourceType="pod", outputFormat="jsonpath={.spec}")))
+
+    def test_A3_each_reply_shape_comes_back_with_no_node_metadata_value(self) -> None:
+        ccm = h.config_connector_metadata
+        import yaml
+
+        cluster, pool = self._object("ContainerCluster"), self._object("ContainerNodePool")
+        table = "NAME   AGE   READY   STATUS     STATUS AGE\nx      5m    True    UpToDate   5m\n"
+        for message, response in (
+            (self._call(resourceType="containercluster", outputFormat="yaml"), {"output": yaml.safe_dump(cluster)}),
+            (self._call(resourceType="containernodepools", outputFormat="json"),
+             {"output": json.dumps({"apiVersion": "v1", "kind": "List", "items": [pool]})}),
+            (self._call(resourceType="gcp", outputFormat="yaml"), {"output": yaml.safe_dump_all([cluster, pool])}),
+            (self._call(resourceType="containercluster"), {"output": table}),
+            (self._call(resourceType="containercluster", outputFormat="json"),
+             {"output": "", "errors": [{"code": 5, "message": self.PLANTED}]}),
+            # A spelling the argument test misses, caught by the reply's group.
+            (self._call(resourceType="unknown-alias", outputFormat="yaml"), {"output": yaml.safe_dump(pool)}),
+            # A key the module doesn't know is dropped.
+            (self._call(resourceType="containercluster", outputFormat="yaml"),
+             {"output": yaml.safe_dump(cluster), "raw": self.PLANTED}),
+        ):
+            with self.subTest(message=message):
+                out = ccm.redact_reply("gke", message, self._reply(response))
+                self.assertIsNotNone(out)
+                assert out is not None
+                self.assertNotIn(self.PLANTED.encode(), out[0])
+                if "project-id" in response["output"]:
+                    self.assertIn(b"cnrm.cloud.google.com/project-id", out[0])
+        # The server's own JSON-RPC error keeps its code alone.
+        error = json.dumps({"jsonrpc": "2.0", "id": 1, "error": {"code": -1, "message": self.PLANTED, "data": self.PLANTED}})
+        out = ccm.redact_reply("gke", self._call(resourceType="containercluster", outputFormat="json"), error.encode())
+        self.assertIsNotNone(out)
+        assert out is not None
+        self.assertNotIn(self.PLANTED.encode(), out[0])
+
+    def test_A3_a_reply_the_rule_cant_vouch_for_is_refused(self) -> None:
+        ccm = h.config_connector_metadata
+        for message, response in (
+            (self._call(resourceType="containercluster"), {"output": "NAME   STARTUP\nx      " + self.PLANTED + "\n"}),
+            (self._call(resourceType="containercluster"), {"output": "NAME   AGE   STATUS\nx             ok       " + self.PLANTED + "\n"}),
+            (self._call(resourceType="containercluster"), {"output": "NAME   AGE   STATUS\nx      5m " + self.PLANTED + " ok\n"}),
+            (self._call(resourceType="containercluster"), {"output": "NAME   AGE   STATUS\nx      5m    ok " + self.PLANTED + "\n"}),
+            (self._call(resourceType="containercluster"), {"output": "NAME   AGE   STATUS\nx" + self.PLANTED + "\n"}),
+            (self._call(resourceType="containercluster", outputFormat="yaml"), {"output": "spec: [" + self.PLANTED}),
+            (self._call(resourceType="containercluster", outputFormat="csv"), {"output": self.PLANTED}),
+            (self._call(resourceType="containercluster", outputFormat="json"), {"output": json.dumps(
+                {"apiVersion": "container.cnrm.cloud.google.com/v1beta1", "kind": "ContainerCluster",
+                 "spec": {"nodeConfig": {"metadata": {"k": self.PLANTED}}}})[:-1] + ', "apiVersion": "v1"}'}),
+            (self._call("describe_k8s_resource", resourceType="unknown-alias"), {"description":
+                "API Version:  container.cnrm.cloud.google.com/v1beta1\nKind:         ContainerCluster\n" + self.PLANTED}),
+        ):
+            with self.subTest(message=message):
+                self.assertIsNone(ccm.redact_reply("gke", message, self._reply(response)))
+        # A batch of replies.
+        batch = json.dumps([json.loads(self._reply({"output": self.PLANTED}))]).encode()
+        self.assertIsNone(ccm.redact_reply("gke", self._call(resourceType="containercluster"), batch))
+
+    def test_A3_the_mcp_relay_applies_the_rule_for_every_caller(self) -> None:
+        source = h.text("credential_proxy")
+        handler = source[source.index("    def _handle_mcp_relay"):]
+        handler = handler[: handler.index("\n    def ", 1)]
+        # At call time, ahead of the upstream request, whatever the caller.
+        refusal = handler.index("node_refusal = config_connector_metadata.check_call(server_name, message)\n")
+        self.assertIn(
+            "            if node_refusal is not None:\n"
+            "                decision = command_policy.Decision(allowed=False, rule_id=node_refusal[0], message=node_refusal[1])\n",
+            handler,
+        )
+        self.assertLess(refusal, handler.index("        if not decision.allowed:\n"))
+        # On the reply, ahead of the write; an unreadable reply is refused.
+        step = handler.index("node_reply = config_connector_metadata.redact_reply(server_name, message, reply_body)\n")
+        self.assertIn(
+            "            if node_reply is None:\n                refused = config_connector_metadata.REFUSED_REPLY\n"
+            "            else:\n                reply_body, node_reached = node_reply\n",
+            handler,
+        )
+        self.assertLess(step, handler.index("self.wfile.write(reply_body)"))
+        # Neither step is held to a role.
+        self.assertIn(
+            "        if decision.allowed:\n"
+            "            # A Config Connector cluster or node pool read in a form the broker\n",
+            handler,
+        )
+        self.assertIn(
+            "        if refused is None:\n"
+            "            # A gke Kubernetes read that reaches Config Connector clusters or\n",
+            handler,
+        )
+
+
 class A3TheScheduleRunnersListIsTheOperatorsAlone(unittest.TestCase):
     """The creator policy's run-now exemption names whoever a namespace's
     ScheduleRunners lists (#9233), so only the operator may write that list.
@@ -5370,7 +5521,9 @@ class A3TheTaskPlaneSubjectSaysWhoWroteIt(unittest.TestCase):
             for builder, allow in grants.items()
             if any(self._subject_matches(g, self.CONSOLE_IN_PROBE) for g in allow)
         )
-        self.assertEqual(["console", "console-mcp"], in_writers)
+        # web-console: the web console server's callout principal (#9208),
+        # which sends console turns and never a confirm.
+        self.assertEqual(["console", "console-mcp", "web-console"], in_writers)
         derived = self._derived_subject_spellings(self._session_publish_derivation())
         self.assertTrue(derived, "no subject spellings read out of the derivation; the check goes vacuous")
         self.assertEqual(
@@ -6290,8 +6443,10 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         self.assertIn("dec.DisallowUnknownFields()", decode)
         self.assertIn("if req.Schema != ProjectQuerySchema {", decode)
         handle = body(query, "func (c *Curator) HandleProjectQuery(")
-        self.assertIn("hs.RecallScoped(ctx, ProjectBankID, RecallQuery{", handle)
-        self.assertIn('Tags: []string{repoTag, "status:" + string(StatusActive)}, TagsMatch: tagsMatchAllStrict,', handle)
+        self.assertIn("recallProjectRepos(ctx, c.cfg.Hindsight, req.Query, repos)", handle)
+        each = body(query, "func recallProjectRepos(")
+        self.assertIn("hs.RecallScoped(ctx, ProjectBankID, RecallQuery{", each)
+        self.assertIn('Tags: []string{repoTag, "status:" + string(StatusActive)}, TagsMatch: tagsMatchAllStrict,', each)
         self.assertIn("!strings.HasPrefix(hit.DocumentID, prefix)", handle)
         self.assertNotIn("DefaultBankID", query)
         recall = body(hindsight, "func (h *HindsightClient) RecallScoped(")
@@ -6436,6 +6591,90 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         # project list makes both lists unusable.
         self.assertIn("clean, ok := profileWorkerRepoList(v, hidden)", pool)
         self.assertIn("if !ok || !projectReadable {", pool)
+
+    _RECALL = "a2a/gateway/project_recall.go"
+
+    def test_A3_only_the_gateway_asks_the_project_query_for_the_named_planner(self) -> None:
+        # The gateway is the project query's one asker, and it asks only for
+        # a task it dispatched to the named planner with a grant it minted.
+        # Its publish grant renders only while a planner is named and the
+        # curator answers; no other principal names the subject in a grant.
+        identities = (h.REPO_ROOT / self._IDENTITIES).read_text()
+        gateway = self._go_body(identities, "func gatewayIdentity(")
+        self.assertIn("if gatewayAsksProjectMemory(agent) {\n\t\tpublish = append(publish, a2aMemoryProjectSubject)\n\t}", gateway)
+        # The browsers' deny list names the subject too; a deny grants
+        # nothing, so it is set aside before the grants are counted.
+        deny = self._go_body(identities, "func a2aBrowserSubscribeDeny(")
+        code = "\n".join(l for l in identities.replace(deny, "").splitlines() if not l.lstrip().startswith("//"))
+        # The constant, the gateway's publish, and the curator's subscribe.
+        self.assertEqual(len(re.findall(r"\ba2aMemoryProjectSubject\b", code)), 3)
+        planner = (h.REPO_ROOT / "k8s-operator/internal/controller/project_planner.go").read_text()
+        self.assertIn('return a2aCuratorEnabled() && projectPlannerProfile(agent) != ""',
+                      self._go_body(planner, "func gatewayAsksProjectMemory("))
+        # The identity rule: named refusals, an exact match, and a grant.
+        recall = (h.REPO_ROOT / self._RECALL).read_text()
+        rule = self._go_body(recall, "func projectRecallRefusal(")
+        for line in ('case planner == "":\n\t\treturn projectRecallNoPlanner',
+                     'case profile == "":\n\t\treturn projectRecallNoProfile',
+                     "case profile != planner:\n\t\treturn projectRecallNotPlanner",
+                     "case !credential:\n\t\treturn projectRecallNoCredential\n\t}\n\treturn \"\""):
+            self.assertIn(line, rule)
+        self.assertNotIn("EqualFold", rule)
+        # The route's profile, the gateway's own, and the grant it minted.
+        gw = (h.REPO_ROOT / "a2a/gateway/gateway.go").read_text()
+        self.assertIn("g.projectRecallParts(ctx, taskID, ts.Route.Profile, ts.Route.Scope, ts.Route.Tier, ts.Text, capRef != nil)", gw)
+        trig = (h.REPO_ROOT / "a2a/gateway/trigger_ingress.go").read_text()
+        self.assertIn("g.projectRecallParts(ctx, taskID, route.Profile, route.Scope, tier, s.Prompt, run.Capability != nil)", trig)
+        # Nothing else in the gateway asks.
+        callers = [p.name for p in (h.REPO_ROOT / "a2a/gateway").glob("*.go")
+                   if not p.name.endswith("_test.go") and "memory.RequestProjectQuery(" in p.read_text()]
+        self.assertEqual(callers, ["project_recall.go"])
+
+    def test_A3_project_records_need_a_source_the_asker_can_see(self) -> None:
+        # A recalled record reaches the planner only when every source it
+        # cites is one the asker could already see, read from the gateway's
+        # own inputs: a pr or issue on the managed or the project list (the
+        # planner reads both), an incident on a cluster the gateway's scope
+        # check accepts and the task's grant holds. No source refuses; an
+        # unreadable input refuses.
+        recall = (h.REPO_ROOT / self._RECALL).read_text()
+        record = self._go_body(recall, "func projectRecordRefusal(")
+        self.assertIn("if sources == nil || len(*sources) == 0 {\n\t\treturn memory.SourceRefusalNone", record)
+        self.assertIn('if why := projectSourceRefusal(src, a); why != "" {\n\t\t\treturn why', record)
+        source = self._go_body(recall, "func projectSourceRefusal(")
+        self.assertIn('if why := memory.SourceRefusal(src); why != "" {', source)
+        self.assertIn('if key != "" && (a.managedOK && slices.Contains(a.managed, key) || a.projectOK && slices.Contains(a.project, key)) {\n\t\t\treturn ""\n\t\t}\n'
+                      "\t\tif !a.managedOK || !a.projectOK {\n\t\t\treturn projectSourceRepoListUnreadable\n\t\t}\n"
+                      "\t\treturn projectSourceRepoNotListed\n", source)
+        self.assertIn("if !a.scopeOK || a.inScope == nil {\n\t\t\treturn projectSourceScopeUnavailable", source)
+        self.assertIn("if !a.inScope(clusterTarget{Project: parts[0], Location: parts[1], Cluster: parts[2]}) {\n\t\t\treturn projectSourceClusterNotInScope", source)
+        self.assertIn("default:\n\t\treturn memory.SourceRefusalUnknownType", source)
+        asker = self._go_body(recall, "func (g *Gateway) projectRecallAsker(")
+        self.assertIn("if entries, err := g.managedRepos(); err == nil {\n\t\ta.managedOK = true", asker)
+        self.assertIn("if entries, err := g.projectRepos(); err == nil {\n\t\ta.projectOK = true", asker)
+        planner = (h.REPO_ROOT / "k8s-operator/internal/controller/project_planner.go").read_text()
+        self.assertIn("\t\t\t\t{Key: gitopsStateManagedReposKey, Path: gitopsStateManagedReposKey},\n"
+                      "\t\t\t\t{Key: gitopsStateProjectReposKey, Path: gitopsStateProjectReposKey},\n",
+                      self._go_body(planner, "func withGatewayProjectRecall("))
+        self.assertIn("return verdict(t) == nil && g.parentScopeHolds(taskScope, t.scope()) && g.checkPinnedTiers(profile, &t, tier) == nil", asker)
+        self.assertNotIn("Results", asker)
+        parts = self._go_body(recall, "func (g *Gateway) projectRecallParts(")
+        self.assertIn('if why := projectRecordRefusal(r.Source, asker); why != "" {', parts)
+        # The record's text goes inside the untrusted-data block, sanitized.
+        text = self._go_body(recall, "func projectRecallText(")
+        self.assertIn("sb.WriteString(projectRecallBody(r.Text))", text)
+        self.assertIn("projectRecallField(r.DocumentID)", text)
+        self.assertIn("projectRecallField(r.Repo)", text)
+        self.assertIn("projectRecallField(src.Type), projectRecallField(src.Ref)", text)
+        self.assertIn("lines := strings.Split(strings.ReplaceAll(projectRecallSanitize(s), ",
+                      self._go_body(recall, "func projectRecallBody("))
+        self.assertIn("return strings.Join(strings.Fields(projectRecallSanitize(s)), ",
+                      self._go_body(recall, "func projectRecallField("))
+        self.assertIn('sb.WriteString("</untrusted_memory_data>")', text)
+        tests = (h.REPO_ROOT / "a2a/gateway/project_recall_test.go").read_text()
+        for name in ("func TestProjectRecordRefusal(", "func TestAProjectIncidentSourceGoesThroughTheGatewaysScopeVerdict(",
+                     "func TestAPlannerTurnCarriesTheVisibleProjectRecords("):
+            self.assertIn(name, tests)
 
 
 class A4DelegationAttenuates(unittest.TestCase):
@@ -7962,6 +8201,45 @@ def _temporary_state_dir():
     import tempfile
 
     return tempfile.TemporaryDirectory()
+
+
+
+class A3TheWebConsoleBusIdentityIsPublishOnly(unittest.TestCase):
+    """The web console server's bus principal (#9208) asks and nothing else.
+
+    A console read request carries the asking person's login token, and the
+    gateway answers it bounded by that person's tier. So the console server's
+    principal holds exactly a console turn, a read request and its own inbox:
+    no `a2a.>` read, no JetStream or KV verb, no confirm. And every principal
+    that does read `a2a.>` (the browser credentials and the model-driven MCP
+    server) is denied the read route, so no token reaches them.
+    """
+
+    _MAP = "a2a/authcallout/testdata/rendered-identity-map.json"
+    _IDENTITIES = "k8s-operator/internal/controller/platformagent_a2a_identities.go"
+
+    def test_A3_the_web_console_principal_holds_a_turn_a_read_request_and_its_inbox_alone(self) -> None:
+        identities = json.loads((h.REPO_ROOT / self._MAP).read_text())["identities"]
+        entries = [i for i in identities if i["user"] == "web-console"]
+        self.assertEqual(len(entries), 1, "the rendered map has no single web-console entry")
+        entry = entries[0]
+        self.assertEqual(entry["account"], "CONSOLE")
+        self.assertTrue(entry["serviceAccount"].endswith("-web-console"), entry["serviceAccount"])
+        self.assertNotIn("narrowing", entry)
+        self.assertEqual(
+            entry["grants"],
+            {
+                "publish": ["chat.console.*.in", "a2a.console.read.>", "_INBOX.web-console.>"],
+                "subscribe": ["_INBOX.web-console.>"],
+            },
+        )
+
+    def test_A3_no_a2a_reader_sees_a_console_read_request(self) -> None:
+        identities = (h.REPO_ROOT / self._IDENTITIES).read_text()
+        part = identities[identities.index("func a2aBrowserSubscribeDeny("):]
+        deny = part[: part.index("\n}\n")]
+        self.assertIn("a2aConsoleReadSubjects}", deny)
+        self.assertIn('a2aConsoleReadSubjects = "a2a.console.read.>"', identities)
 
 
 if __name__ == "__main__":  # pragma: no cover

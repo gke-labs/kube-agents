@@ -731,7 +731,9 @@ never sees the `helm_release.kube_agents` values, but the composition passes
 (`cert-manager-controller`, `-cainjector`, `-webhook`, `-acmesolver`,
 `-startupapicheck`) are pulled as `<prefix>/<name>:<tag>` — the layout
 `make mirror-images` writes from `images.json`, which carries all five
-entries. Empty leaves them on `quay.io`. `image_pull_secrets` does **not** reach it, so a mirror that needs
+entries. Empty leaves them on `quay.io`, each pulled by the tag and digest `images.json` pins
+(`local.cert_manager_pin_values`) while `cert_manager_version` is the version those pins name;
+at another version, the chart pulls its own tags. `image_pull_secrets` does **not** reach it, so a mirror that needs
 credentials means installing cert-manager yourself (below). Also not covered
 is the chart itself: it is fetched over the network from
 `https://charts.jetstack.io`, which an air-gapped runner cannot

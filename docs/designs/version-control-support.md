@@ -3648,7 +3648,9 @@ credential answers `NoCredential` and the clone proceeds as before.
 The write gate does not consult the context role, so a context repository stays refused
 by every `/v1/vcs` verb but `capabilities` and `snapshot`, and by the refresh
 route. A repository under `project_repos` is never managed, whatever else lists
-it, so the write gate refuses it too. Only the install's named planner profile
+it, so the write gate refuses it too. Being never managed is about verbs alone: the
+gateway's project recall counts a project repository as visible when a
+project record cites it, because the planner, its only asker, reads it. Only the install's named planner profile
 (`clone`; the profile role reaches no `snapshot`) and the curator (`snapshot`)
 read it, on the read-only credential. The proposal-readings sweep leaves it
 out too. The read-only credential is minted under the request's own memory

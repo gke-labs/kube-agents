@@ -50,8 +50,9 @@ RUN CGO_ENABLED=0 GOOS=linux \
 COPY agents/cluster/skills/ /skills/
 RUN go run ./cmd/session-persona -skills /skills -persona persona/session/persona.md \
     -core-agent-out /out/core-agent-session
-# The license and NOTICE of each Go module in the two binaries, and this
-# repository's LICENSE, for the image to ship (hack/licenses/notices.sh). The
+# The license of each Go module in the two binaries, with the other license
+# and notice files beside it, and this repository's LICENSE, for the image to
+# ship (hack/licenses/notices.sh). The
 # build fails if a dependency's license is not on hack/licenses/allowed-licenses.txt.
 COPY hack/licenses/notices.sh hack/licenses/allowed-licenses.txt /licenses/
 COPY LICENSE /licenses/LICENSE
@@ -255,6 +256,8 @@ COPY --chmod=0644 agents/platform/skills/fleet-audit/scripts/audit_report.py \
      agents/platform/scripts/broker_admission.py \
      agents/platform/scripts/declared_intent_search.py \
      agents/platform/skills/fleet-audit/scripts/fleet_drift.py \
+     agents/platform/skills/fleet-audit/scripts/upgrade_retrospective.py \
+     agents/platform/skills/fleet-audit/scripts/fleet_waste.py \
      /opt/kube-agents/scripts/fleet-audit/
 # The collector commands whose record a delegated child's worker returns as the
 # command printed it, not as its model retyped it (#5620,
@@ -275,6 +278,11 @@ COPY --chmod=0644 agents/platform/skills/fleet-audit/scripts/verbatim-results.js
 # beyond collect.py's closure: each cluster child prints its cluster's record
 # (--cluster-record) and the parent votes over them (--vote-records), which
 # reads no cluster.
+# The upgrade retrospective's collector (upgrade_retrospective.py, #5620) adds
+# fleet_waste.py, whose Monitoring session it shares: each cluster child
+# reviews its one cluster over the parent's slice of the state
+# (--cluster-review), and the parent runs over the state with every read
+# answered from the children's records (--merge-reviews), reading no cluster.
 COPY --chmod=0644 agents/platform/skills/fleet-upgrade-verification/scripts/upgrade_readiness.py \
      agents/platform/skills/fleet-upgrade-verification/scripts/upgrade_shape_tables.py \
      agents/platform/skills/fleet-upgrade-verification/scripts/known_issues.json \
@@ -293,6 +301,7 @@ RUN cd /opt/kube-agents/scripts/fleet-audit \
     && PYTHONDONTWRITEBYTECODE=1 python3 audit_report.py finish --help | grep -q -- --dry-run \
     && PYTHONDONTWRITEBYTECODE=1 python3 collect.py --help | grep -q -- compliance-audit \
     && PYTHONDONTWRITEBYTECODE=1 python3 fleet_drift.py --help | grep -q -- --vote-records \
+    && PYTHONDONTWRITEBYTECODE=1 python3 upgrade_retrospective.py --help | grep -q -- --merge-reviews \
     && su node -s /bin/sh -c 'cd /opt/kube-agents/scripts/fleet-audit && PYTHONDONTWRITEBYTECODE=1 python3 -c "import sys; sys.path[:0] = [\".\"]; import collect; assert collect._upgrade_readiness() is not None"'
 # git for that skill's local half: the working copy `clone` unpacks from a
 # bundle, and `commit` and `publish` on it. It holds no credential; the profile

@@ -523,21 +523,25 @@ card) or is the next human turn that opens in a thread the gateway kept a report
 one; `taskId` absent; once that turn is on the bus the gateway forgets the reports it read, and a
 message steered into the thread's running task empties them once the steer is on the bus, so the
 turn after falls back to the lookup below, and an alert's triage report is hidden for that one turn
-and no longer); the bridge frames that text and looks nothing up. The relay outranks the store by design: the gateway posted the report, so what it kept is what
+and no longer; a click on a choice button is not such a turn: it carries the report the gateway kept
+as the message the click was made on, or none, whatever the newest is, so a click on an alert's option
+falls back to the lookup below and reads the alert's own triage report); the bridge frames that text and looks nothing up. The relay outranks the store by design: the gateway posted the report, so what it kept is what
 the person read; it holds reports only, and when two reports share one root (two cards from one
-turn) or one thread the reply carries the newest. This is how a card filed in a delegated
+turn) or one thread a typed reply carries the newest. This is how a card filed in a delegated
 child's turn is answered: its row is in the child's pod's session-kv, which the pod answering the
 reply never reads, and the relay carries the report across. The relay rides a human turn on every
 route; this executor frames it on the platform route (the install's default), and a conversation
 on its own session pod (the a2a-worker) frames it the same way (`lib.FrameReport`, the frame below),
 with no lookup behind it. There the gateway does not forget the report once a turn is on the bus:
-every opening turn in the thread carries its newest report within the 14 days below, and the pod
-frames it once per context. The gateway also stores each report it keeps in its
+every opening typed turn in the thread carries its newest report within the 14 days below, and the pod
+frames it once per context; a click there carries the report kept as its message, or none. The gateway also stores each report it keeps in its
 session-state bucket for 14 days (a thread's newest at the thread's `(chat_id, thread_id)`, a console report at
-`(key, key#root)`, the addresses below), so a gateway restart or failover does not lose it: the first opening turn in
-a thread after one carries the thread's newest report once more. A report the inject door's eval-only plant route
+`(key, key#root)`, the addresses below), so a gateway restart or failover does not lose it: the first opening typed turn in
+a thread after one carries the thread's newest report once more. A click reads the gateway's memory alone, since a
+stored report names no message, so a click after a restart carries no part. A report the inject door's eval-only plant route
 planted is kept in memory alone and never stored. Then, with no relayed part (the post was one
-the gateway does not keep, the thread's turn already carried it, or the gateway could not read its bucket), the bridge asks session-kv for the row the poster stored
+the gateway does not keep, the thread's turn already carried it, a click was made on a message whose report the
+gateway's memory no longer holds, or the gateway could not read its bucket), the bridge asks session-kv for the row the poster stored
 (`GET /v1/incidents/by-thread`, same URL and key; this read alone, not the hook's recent-reports
 index or its Google Chat first-reply recovery): first, when the submission carries a `replyTo`
 part, by the Hermes session and `<conversation key>#<task>`, which is how the notifier keys a
@@ -559,7 +563,7 @@ prompt as typed; a steer queued during the task is not looked up, since its sess
 report, and a later message on the conversation is a new task and is.
 
 When the opening reply under an alert's report is an `apply` of its proposed fix (`lib.IsIncidentApply`: the hook's
-`_is_apply`, typed `apply`, `apply Option B` or `apply B: <option text>`, plus an option button's
+`_is_apply`, typed `apply`, `apply Option B` or `apply B: <option text>`, plus an option led by its label,
 `<label> — apply Option B` whose label is the title of the option it names, or `<label> — apply` whose label is the
 report's single proposed fix, both read from the report's "What to do" bullets as the buttons are made; a title the
 presenter rewrites, such as one holding a link, does not match and is not recorded), the bridge also records it, as the hook does
