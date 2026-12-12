@@ -262,27 +262,14 @@ const shadowNoScheduleWatch = "a shadow envelope with no schedule watch to check
 // envelope at all for the run's stream.
 const reportStoreNoneMiss = "none in the store"
 
-// envelopeMismatch says why env is not ref's run's report, "" when it is:
-// it must be this audit's, and stamped by the broker as written by this
-// run's own task. latest may still be an earlier run's when this one's
-// store write failed, and an on-demand run of the same audit (the shell, or
-// another task) writes the same stream.
-//
-// A shadow canary's envelope names its audit, not its stream
-// (shadowCanaryMismatch): it is read from the canary's own stream, as every
-// envelope is read from the run's, and the broker's writer stamp below
-// still ties it to this run's task.
-// It is both checks together, the reason a store read posts the result text.
-func (g *Gateway) envelopeMismatch(env *reportEnvelope, ref TaskRef) string {
-	if why := g.envelopeNotTheRuns(env, ref); why != "" {
-		return why
-	}
-	return envelopeReportUnusable(env)
-}
-
 // envelopeNotTheRuns says why env was not written by ref's run, "" when it
 // was: it must be this audit's (or this canary's, shadowCanaryMismatch) and
-// carry the broker's stamp for this run's task.
+// carry the broker's stamp for this run's task. latest may still be an
+// earlier run's when this one's store write failed, and an on-demand run of
+// the same audit (the shell, or another task) writes the same stream. A
+// shadow canary's envelope names its audit, not its stream: it is read from
+// the canary's own stream, as every envelope is read from the run's, and the
+// writer stamp still ties it to this run's task.
 func (g *Gateway) envelopeNotTheRuns(env *reportEnvelope, ref TaskRef) string {
 	if env.AuditID != ref.TriggerStream {
 		if !env.Shadow {
