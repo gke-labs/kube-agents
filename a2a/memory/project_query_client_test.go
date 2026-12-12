@@ -137,34 +137,26 @@ func TestRequestProjectQueryEndsAtItsDeadline(t *testing.T) {
 	}
 }
 
-// The managed list reads from GITOPS_STATE_PATH's directory; a missing list
-// is empty.
-func TestConfiguredManagedRepos(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv(gitopsStateEnv, dir)
-	if got, err := ConfiguredManagedRepos(); err != nil || len(got) != 0 {
-		t.Fatalf("missing list: %v %v", got, err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, defaultManagedReposFile), []byte(`["acme/app","https://github.com/Acme/Web"]`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	got, err := ConfiguredManagedRepos()
-	if err != nil || len(got) != 2 {
-		t.Fatalf("list: %v %v", got, err)
-	}
+// Both repository lists the gateway reads, project and managed, read as the
+// credential broker reads them: missing or empty is an empty list, a JSON
+// array of {type, url} objects gives each url, and a list that can't be read,
+// or holds any other shape, is an error, never a list (the broker would
+// count none of it).
+func TestConfiguredProjectRepos(t *testing.T) {
+	testRepoListReadsInTheBrokersShape(t, defaultProjectReposFile, ConfiguredProjectRepos)
 }
 
-// The project list reads as the credential broker reads it: missing or empty
-// is an empty list, a JSON array of {type, url} objects gives each url, and a
-// list that can't be read, or holds any other shape, is an error, never a
-// list (the broker would let the planner read none of it).
-func TestConfiguredProjectRepos(t *testing.T) {
+func TestConfiguredManagedRepos(t *testing.T) {
+	testRepoListReadsInTheBrokersShape(t, defaultManagedReposFile, ConfiguredManagedRepos)
+}
+
+func testRepoListReadsInTheBrokersShape(t *testing.T, file string, read func() ([]string, error)) {
 	dir := t.TempDir()
 	t.Setenv(gitopsStateEnv, dir)
-	if got, err := ConfiguredProjectRepos(); err != nil || len(got) != 0 {
+	if got, err := read(); err != nil || len(got) != 0 {
 		t.Fatalf("missing list: %v %v", got, err)
 	}
-	path := filepath.Join(dir, defaultProjectReposFile)
+	path := filepath.Join(dir, file)
 	write := func(v string) {
 		t.Helper()
 		if err := os.WriteFile(path, []byte(v), 0o600); err != nil {
@@ -173,12 +165,12 @@ func TestConfiguredProjectRepos(t *testing.T) {
 	}
 	for name, v := range map[string]string{"empty": "", "blank": " \n", "an empty array": "[]"} {
 		write(v)
-		if got, err := ConfiguredProjectRepos(); err != nil || len(got) != 0 {
+		if got, err := read(); err != nil || len(got) != 0 {
 			t.Fatalf("%s: %v %v, want an empty list", name, got, err)
 		}
 	}
 	write(`[{"type":"github","url":"https://github.com/acme/plans"},{"type":"github","url":" https://github.com/Acme/Roadmap ","ref":"main"}]`)
-	got, err := ConfiguredProjectRepos()
+	got, err := read()
 	if err != nil || !slices.Equal(got, []string{"https://github.com/acme/plans", "https://github.com/Acme/Roadmap"}) {
 		t.Fatalf("list: %v %v", got, err)
 	}
@@ -196,7 +188,7 @@ func TestConfiguredProjectRepos(t *testing.T) {
 		"a nested list":         `[[{"type":"github","url":"https://github.com/acme/other"}]]`,
 	} {
 		write(v)
-		if got, err := ConfiguredProjectRepos(); err == nil {
+		if got, err := read(); err == nil {
 			t.Errorf("%s: read as %v, want an error", name, got)
 		}
 	}
@@ -206,7 +198,7 @@ func TestConfiguredProjectRepos(t *testing.T) {
 	if err := os.Mkdir(path, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := ConfiguredProjectRepos(); err == nil {
+	if got, err := read(); err == nil {
 		t.Fatalf("an unreadable list read as %v, want an error", got)
 	}
 }

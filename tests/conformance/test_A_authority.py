@@ -6654,12 +6654,14 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         # is an error, so the gateway never counts visible a repository the
         # broker would not let the planner read.
         client = (h.REPO_ROOT / "a2a/memory/project_query_client.go").read_text()
-        self.assertTrue(self._go_body(client, "func ConfiguredProjectRepos(").endswith("\treturn parseProjectReposStrict(raw)"))
-        strict = self._go_body(client, "func parseProjectReposStrict(")
-        self.assertIn("if trimmed[0] != '[' || json.Unmarshal(trimmed, &items) != nil {\n\t\treturn nil, errProjectReposShape", strict)
-        self.assertIn('if strings.TrimSpace(repoType) == "" || strings.TrimSpace(url) == "" {\n\t\t\treturn nil, errProjectReposShape', strict)
+        self.assertTrue(self._go_body(client, "func ConfiguredProjectRepos(").endswith("\treturn parseRepoListStrict(raw, errProjectReposShape)"))
+        self.assertTrue(self._go_body(client, "func ConfiguredManagedRepos(").endswith("\treturn parseRepoListStrict(raw, errManagedReposShape)"))
+        strict = self._go_body(client, "func parseRepoListStrict(")
+        self.assertIn("if trimmed[0] != '[' || json.Unmarshal(trimmed, &items) != nil {\n\t\treturn nil, errShape", strict)
+        self.assertIn('if strings.TrimSpace(repoType) == "" || strings.TrimSpace(url) == "" {\n\t\t\treturn nil, errShape', strict)
         tests = (h.REPO_ROOT / "a2a/memory/project_query_client_test.go").read_text()
         self.assertIn("func TestConfiguredProjectRepos(", tests)
+        self.assertIn("func TestConfiguredManagedRepos(", tests)
         planner = (h.REPO_ROOT / "k8s-operator/internal/controller/project_planner.go").read_text()
         self.assertIn("\t\t\t\t{Key: gitopsStateManagedReposKey, Path: gitopsStateManagedReposKey},\n"
                       "\t\t\t\t{Key: gitopsStateProjectReposKey, Path: gitopsStateProjectReposKey},\n",

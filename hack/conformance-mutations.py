@@ -1407,11 +1407,20 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-project-list-read-leniently",
         "a2a/memory/project_query_client.go",
-        ("\treturn parseProjectReposStrict(raw)\n}", "\tentries, _ := parseRepoStateEntries(raw)\n\treturn entries, nil\n}"),
+        ("\treturn parseRepoListStrict(raw, errProjectReposShape)\n}", "\tentries, _ := parseRepoStateEntries(raw)\n\treturn entries, nil\n}"),
         "test_A3_project_records_need_a_source_the_asker_can_see",
         "read project_repos with the curator's parser, as the managed list is "
         "read -- bare names and untyped entries then count as visible, though "
         "the broker lets the planner read none of them",
+    ),
+    Mutation(
+        "A3-managed-list-read-leniently",
+        "a2a/memory/project_query_client.go",
+        ("\treturn parseRepoListStrict(raw, errManagedReposShape)\n}", "\tentries, _ := parseRepoStateEntries(raw)\n\treturn entries, nil\n}"),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "keep the managed list on the curator's parser, since the operator "
+        "writes it -- a hand-edited value of bare names then counts as "
+        "managed, though the broker reads it as naming nothing",
     ),
     Mutation(
         "A3-project-source-project-list-not-mounted",
