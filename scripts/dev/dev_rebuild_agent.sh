@@ -62,6 +62,8 @@ source "${INSTALLER_DIR}/common.sh" "$@"
 # ─── Argument Parsing ─────────────────────────────────────────────────────────
 USE_LOCAL_BUILD=0
 CLEAR_SANDBOX_PIN=0
+# Set by the redeploy once a PlatformAgent carries the sandbox pin.
+SANDBOX_PINNED=0
 SELECTED_AGENT=""
 for arg in "$@"; do
   case $arg in
@@ -286,6 +288,7 @@ execute_redeploy() {
         print_info "Updating Custom Resource '${name}' (${CR_KIND}) in namespace '${ns}' to use image '${IMAGE_BASE}' tag '${DEV_TAG}' and sandbox '${SANDBOX_IMAGE_URI}'..."
         kubectl patch "${CR_RESOURCE}" "${name}" -n "${ns}" --type='merge' -p '{"spec":{"deployment":{"image":"'"${IMAGE_BASE}"'","tag":"'"${DEV_TAG}"'"},"harness":{"experimental":{"shellSandbox":{"image":"'"${SANDBOX_IMAGE_URI}"'"}}}}}' || return 1
         cr_found=1
+        SANDBOX_PINNED=1
       done
     fi
   fi
@@ -422,8 +425,12 @@ run_step "4. Trigger Redeployment in GKE" verify_redeploy execute_redeploy 0
 
 echo -e "\n${C_GREEN}${C_BOLD}🚀 Fast iteration update complete for ${SELECTED_AGENT}!${C_RESET}"
 echo -e "  ${C_CYAN}New agent image deployed:${C_RESET} ${IMAGE_URI}"
-echo -e "  ${C_CYAN}New shell sandbox image pinned:${C_RESET} ${SANDBOX_IMAGE_URI}"
-echo -e "  ${C_CYAN}Before handing the install back to a release:${C_RESET} make dev-rebuild-agent ARGS=\"platform --clear-sandbox-pin\""
+if [ "$SANDBOX_PINNED" -eq 1 ]; then
+  echo -e "  ${C_CYAN}New shell sandbox image pinned:${C_RESET} ${SANDBOX_IMAGE_URI}"
+  echo -e "  ${C_CYAN}Before handing the install back to a release:${C_RESET} make dev-rebuild-agent ARGS=\"platform --clear-sandbox-pin\""
+else
+  echo -e "  ${C_CYAN}New shell sandbox image built (not pinned: no PlatformAgent was patched):${C_RESET} ${SANDBOX_IMAGE_URI}"
+fi
 echo -e "  ${C_CYAN}New credential proxy image deployed:${C_RESET} ${PROXY_IMAGE_URI}"
 echo -e "  ${C_CYAN}New Hermes bridge image built:${C_RESET} ${BRIDGE_IMAGE_URI}"
 echo ""
