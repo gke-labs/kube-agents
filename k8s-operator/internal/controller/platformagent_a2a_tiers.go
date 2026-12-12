@@ -122,7 +122,13 @@ func (r *PlatformAgentReconciler) applyA2ATiers(ctx context.Context, agent *agen
 	if err := r.applyManaged(ctx, agent, cm); err != nil {
 		return fmt.Errorf("failed to apply the tiers ConfigMap: %w", err)
 	}
-	return nil
+	// With Tiers unreadable the list is empty, which would read as "no tier
+	// sets permissions" and remove every tier's narrowing: leave what was
+	// rendered last in place instead.
+	if r.tiersUnreadable {
+		return nil
+	}
+	return r.applyTierPermissions(ctx, agent, list.Items)
 }
 
 // a2aTiersVolumeAndMount is the tiers file's volume and mount. The volume is

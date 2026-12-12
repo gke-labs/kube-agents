@@ -986,6 +986,8 @@ spec:
               value: /var/run/secrets/kubernetes.io/serviceaccount/token
             - name: KUBE_DEFAULT_NAMESPACE
               value: kubeagents-system
+            - name: KUBE_PROXY_TIER_PERMISSIONS_FILE
+              value: /etc/a2a-tier-permissions/tier-permissions.json
             - name: OTEL_SERVICE_NAME
               value: platformagent-kube-proxy
             - name: OTEL_SDK_DISABLED
@@ -1050,6 +1052,9 @@ spec:
             - mountPath: /var/run/secrets/kubeagents/profile-identities
               name: profile-identities
               readOnly: true
+            - mountPath: /etc/a2a-tier-permissions
+              name: a2a-tier-permissions
+              readOnly: true
       dnsConfig:
         options:
           - name: ndots
@@ -1096,6 +1101,10 @@ spec:
                 path: identities.json
             optional: true
             secretName: platformagent-profile-identities
+        - configMap:
+            name: platformagent-a2a-tier-permissions
+            optional: true
+          name: a2a-tier-permissions
         - name: kube-proxy-tls
           secret:
             defaultMode: 288
@@ -1705,6 +1714,8 @@ spec:
               value: /etc/kube-agents/scope/scope.json
             - name: CREDENTIAL_PROXY_HOLD_FILE
               value: /etc/kube-agents/hold/hold.json
+            - name: CREDENTIAL_PROXY_TIER_PERMISSIONS_FILE
+              value: /etc/a2a-tier-permissions/tier-permissions.json
             - name: CREDENTIAL_PROXY_A2A_REPORTS_AUDIENCE
               value: kubeagents-credential-proxy-a2a-reports
             - name: CREDENTIAL_PROXY_A2A_REPORTS_CALLERS
@@ -1809,6 +1820,9 @@ spec:
             - mountPath: /var/run/secrets/kubeagents/profile-identities
               name: profile-identities
               readOnly: true
+            - mountPath: /etc/a2a-tier-permissions
+              name: a2a-tier-permissions
+              readOnly: true
             - mountPath: /var/run/secrets/kubeagents/audit-report-store
               name: audit-report-store-ksa
               readOnly: true
@@ -1899,6 +1913,10 @@ spec:
                 path: identities.json
             optional: true
             secretName: platformagent-profile-identities
+        - configMap:
+            name: platformagent-a2a-tier-permissions
+            optional: true
+          name: a2a-tier-permissions
         - name: audit-report-store-ksa
           projected:
             defaultMode: 256

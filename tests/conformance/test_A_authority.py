@@ -7584,6 +7584,7 @@ class A3TheA2AChatRoleIsTheA2AGatewaysAlone(unittest.TestCase):
             authorize,
             r"\tif target != attrs\.ClusterID \{\n\t\treturn refuseTarget\([^\n]*\)\n\t\}\n"
             r"\tif err := checkLogRead\(attrs, g\.cfg\.PlatformNamespace\); err != nil \{\n\t\treturn err\n\t\}\n"
+            r"(?:\tif err := checkTierPermissions\([^\n]*\); err != nil \{\n\t\treturn err\n\t\}\n)?"
             r"\n\tg\.logger\.Info\(admittedMessage",
         )
 
@@ -7611,6 +7612,65 @@ class A3TheA2AChatRoleIsTheA2AGatewaysAlone(unittest.TestCase):
                 if env["name"] == variable
             ]
             self.assertEqual([proxies[0]["metadata"]["namespace"]], values, fixture)
+
+
+    def test_A3_kube_proxy_holds_a_profile_workers_requests_to_its_tiers_permissions(self) -> None:
+        # A tier with its own permissions narrows what its tasks read (#9367).
+        # kube-proxy's gate holds a routed worker's requests to the tier's
+        # rules; kube-proxy/taskgate/tierrule_test.go holds the rule's
+        # behaviour. The broker sees only a kubectl command line, so it runs
+        # no kubectl for such a tier (tier_permissions.py, whose tests hold
+        # that). This row holds the wiring: the gate's tier check is the last
+        # statement before its admission log, under the broker's rule id; the
+        # operator renders the file's path on kube-proxy and on the broker,
+        # under the names each reads, and mounts the ConfigMap in both.
+        authorize = h.go_function_body(h.text("kube_proxy_taskgate_go"), "authorize")
+        self.assertRegex(
+            authorize,
+            r"\tif err := checkTierPermissions\(attrs, g\.cfg\.TierPermissions, identity\.Tier\); err != nil \{\n"
+            r"\t\treturn err\n\t\}\n\n\tg\.logger\.Info\(admittedMessage",
+        )
+        import tier_permissions
+
+        rule = h.text("kube_proxy_tierrule_go")
+        self.assertIn(
+            'ReasonTierPermissions k8sapiproxy.RejectionReason = "%s"' % tier_permissions.RULE_TIER_PERMISSIONS, rule
+        )
+        self.assertEqual(tier_permissions.RULE_TIER_PERMISSIONS, h.credential_proxy.RULE_TIER_PERMISSIONS)
+        proxy_variable = re.search(r'TierPermissionsFileEnv = "([^"]+)"', rule).group(1)
+        broker_variable = tier_permissions.TIER_PERMISSIONS_FILE_ENV
+        for fixture, documents in h.golden_documents().items():
+            # The broker's exec tier runs copies of the broker, which read the file too.
+            for suffixes, variable in (
+                (("-kube-proxy",), proxy_variable),
+                (("-credential-proxy", "-credential-proxy-exec-tier"), broker_variable),
+            ):
+                deployments = [
+                    d for d in h.objects_of_kind(documents, "Deployment") if d["metadata"]["name"].endswith(suffixes)
+                ]
+                self.assertTrue(deployments, (fixture, suffixes))
+                for deployment in deployments:
+                    values = [
+                        env.get("value")
+                        for container in h.containers_of(deployment)
+                        for env in container.get("env") or []
+                        if env["name"] == variable
+                    ]
+                    self.assertEqual(
+                        ["/etc/a2a-tier-permissions/tier-permissions.json"], values, (fixture, deployment["metadata"]["name"])
+                    )
+                    volumes = deployment["spec"]["template"]["spec"].get("volumes") or []
+                    sources = [v.get("configMap", {}) for v in volumes if v["name"] == "a2a-tier-permissions"]
+                    self.assertEqual(1, len(sources), (fixture, deployment["metadata"]["name"]))
+                    self.assertTrue(sources[0].get("optional"), (fixture, deployment["metadata"]["name"]))
+                    mounts = [
+                        m["mountPath"]
+                        for container in h.containers_of(deployment)
+                        if any(env["name"] == variable for env in container.get("env") or [])
+                        for m in container.get("volumeMounts") or []
+                        if m["name"] == "a2a-tier-permissions"
+                    ]
+                    self.assertEqual(["/etc/a2a-tier-permissions"], mounts, (fixture, deployment["metadata"]["name"]))
 
 
 # The file that records, for each rule the broker applies to a profile caller's

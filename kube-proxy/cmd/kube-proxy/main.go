@@ -32,7 +32,8 @@ const (
 
 	// gateUnconfiguredMessage is logged when the identity file is set without the profile
 	// audience: the proxy serves, and admits no worker.
-	gateUnconfiguredMessage = "the task credential gate is unconfigured: the profile identity map file is set without the profile audience, so no profile worker is admitted until both are set"
+	tierStreamsClosedMessage = "closed the open streams of workers whose tier's permissions changed"
+	gateUnconfiguredMessage  = "the task credential gate is unconfigured: the profile identity map file is set without the profile audience, so no profile worker is admitted until both are set"
 
 	// workersNotAdmittedFormat is the startup error of a gate whose workers the server
 	// cannot admit for the profile audience. Its arguments are the profile audience's
@@ -123,11 +124,48 @@ func options(args []string, getenv func(string) string, logger *slog.Logger) (pr
 		return opts, noReload, nil
 	}
 	if cfg != nil {
+		streams := k8sapiproxy.NewStreams()
+		reload := withTierPermissions(cfg, streams, getenv, logger)
+		if cfg.TierPermissions != nil {
+			// Tracked only for the tier reloader to close; without a tier file the
+			// server runs as it did.
+			opts.Streams = streams
+		}
 		opts.Authorize = taskgate.FromConfig(*cfg, logger)
 		opts.AudienceCallers = map[string][]string{cfg.ProfileAudience: cfg.WorkerUsernames()}
 		opts.CallerLimits = cfg.CallerLimits()
+		return opts, reload, nil
 	}
 	return opts, noReload, nil
+}
+
+// withTierPermissions sets cfg's tier table from TierPermissionsFileEnv's file, when it
+// is set, and returns the func that re-reads it until its context ends. A reload that
+// changes a tier's entry closes the open streams of that tier's workers, so a watch or a
+// log follow opened under the old rules doesn't outlive them: the worker's kubectl opens it
+// again and meets the new ones.
+func withTierPermissions(cfg *taskgate.Config, streams *k8sapiproxy.Streams, getenv func(string) string, logger *slog.Logger) func(context.Context) {
+	path := strings.TrimSpace(getenv(taskgate.TierPermissionsFileEnv))
+	if path == "" {
+		return func(context.Context) {}
+	}
+	tiers := taskgate.NewFileTierPermissions(path, 0, logger)
+	cfg.TierPermissions = tiers.Live()
+	gate := *cfg
+	tiers.OnChange(func(changed map[string]struct{}, all bool) {
+		closed := streams.Close(func(c *k8sapiproxy.CallerIdentity) bool {
+			tier, worker := gate.TierOf(c.Username)
+			if !worker {
+				return false
+			}
+			_, hit := changed[tier]
+			return all || hit
+		})
+		if closed > 0 {
+			logger.Info(tierStreamsClosedMessage, "closed", closed, "all_tiers", all, "tiers", len(changed))
+		}
+	})
+	return tiers.Run
 }
 
 // fileOptions are options for a gate whose identity map is IdentitiesFileEnv's file at
@@ -159,12 +197,16 @@ func fileOptions(opts proxyserver.Options, path string, args []string, getenv fu
 		opts.Authorize = refuseAll
 		return opts, noReload, nil
 	}
+	reloadTiers := withTierPermissions(cfg, files.Streams(), getenv, logger)
 	opts.Authorize = taskgate.FromConfig(*cfg, logger)
 	opts.ReloadableAudienceCallers = map[string]tokenreview.CallerSet{cfg.ProfileAudience: files.Callers()}
 	opts.CallerLimits = cfg.CallerLimits()
 	opts.Streams = files.Streams()
 	opts.Collectors = files.Collectors()
-	return opts, files.Run, nil
+	return opts, func(ctx context.Context) {
+		go reloadTiers(ctx)
+		files.Run(ctx)
+	}, nil
 }
 
 // asksForVersionOrHelp reports whether args hold the version flag, set true, or a help

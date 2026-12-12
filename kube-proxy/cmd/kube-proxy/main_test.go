@@ -2,16 +2,21 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/gke-labs/kube-agents/a2a/taskcred"
 	"github.com/gke-labs/kube-agents/k8s-api-proxy/pkg/k8sapiproxy"
 	"github.com/gke-labs/kube-agents/k8s-api-proxy/pkg/proxyserver"
 	"github.com/gke-labs/kube-agents/kube-proxy/taskgate"
@@ -489,5 +494,94 @@ func TestKubeProxyStampsOutboundUserAgent(t *testing.T) {
 	want := kubectlUA + " kube-agents/0.53.0"
 	if sawUA != want {
 		t.Errorf("upstream User-Agent = %q, want %q", sawUA, want)
+	}
+}
+
+// The binary's gate follows the tier permissions file while it runs: a file written after
+// startup narrows the worker's tier from the next request, on both of the binary's paths
+// (the identity map in the environment and in a file). The table's own rules are in
+// taskgate/tierrule_test.go.
+func TestTheGateFollowsTheTierPermissionsFile(t *testing.T) {
+	kp, err := taskcred.NewSigningKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := kp.PublicKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const pod, podUID = "auditor-read-x7k2p", "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0"
+	credential, err := taskcred.Mint(kp, taskcred.Claims{
+		Task: "task-1", Profile: "auditor", Tier: "read", Pod: pod, PodUID: podUID,
+		Audience: taskcred.AudienceCredentialProxy, Expires: time.Now().Add(time.Hour),
+		Target: &taskcred.Target{Project: "proj-a", Location: "us-central1", Cluster: "cluster-a"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	attrs := func() k8sapiproxy.AuthorizeAttributes {
+		req := httptest.NewRequest(http.MethodGet, "/clusters/"+testClusterID+"/api/v1/namespaces/default/configmaps", nil)
+		req.Header.Set(taskgate.CredentialHeader, credential)
+		info, err := k8sapiproxy.NewRequestInfoFactory().NewRequestInfo(httptest.NewRequest(http.MethodGet, "/api/v1/namespaces/default/configmaps", nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k8sapiproxy.AuthorizeAttributes{
+			Request: req, ClusterID: testClusterID, RequestInfo: info,
+			Caller: &k8sapiproxy.CallerIdentity{Username: testWorker, Extra: map[string][]string{
+				"authentication.kubernetes.io/pod-name": {pod}, "authentication.kubernetes.io/pod-uid": {podUID},
+			}},
+		}
+	}
+	for name, identities := range map[string]func(dir string) map[string]string{
+		"the map in the environment": func(string) map[string]string {
+			return map[string]string{taskgate.IdentitiesEnv: testIdentityMap}
+		},
+		"the map in a file": func(dir string) map[string]string {
+			path := filepath.Join(dir, "identities.json")
+			if err := os.WriteFile(path, []byte(testIdentityMap), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return map[string]string{taskgate.IdentitiesFileEnv: path}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			tierFile := filepath.Join(dir, "tier-permissions.json")
+			env := identities(dir)
+			env[taskgate.SigningKeysEnv] = pub
+			env[taskgate.ProfileAudienceEnv] = testAudience
+			env[taskgate.TierPermissionsFileEnv] = tierFile
+			opts, run, err := options(nil, envOf(env), slog.New(slog.DiscardHandler))
+			if err != nil {
+				t.Fatalf("options: %v", err)
+			}
+			if opts.Streams == nil {
+				t.Error("no stream set for the tier reloader to close")
+			}
+			if err := opts.Authorize(attrs()); err != nil {
+				t.Fatalf("with no tier file, the worker's read = %v, want admitted", err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			go run(ctx)
+			// The read tier may now read pods alone, not configmaps.
+			rules := `{"tiers":[{"name":"read","hash":"h","kubernetes":{"rules":[{"apiGroups":[""],"resources":["pods"],"verbs":["get"]}]}}]}`
+			if err := os.WriteFile(tierFile, []byte(rules), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			deadline := time.Now().Add(10 * time.Second)
+			for {
+				err := opts.Authorize(attrs())
+				var authz *k8sapiproxy.AuthorizeError
+				if errors.As(err, &authz) && authz.Reason == taskgate.ReasonTierPermissions {
+					return
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("after the tier file was written, the worker's configmaps read = %v, want the tier refusal", err)
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+		})
 	}
 }
