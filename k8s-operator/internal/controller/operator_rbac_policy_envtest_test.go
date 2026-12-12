@@ -176,6 +176,9 @@ func TestTheOperatorRBACPolicyHoldsTheOperatorToItsOwnObjects(t *testing.T) {
 		buildA2ACalloutRole(agent, 1),
 		buildA2ACalloutRoleBinding(agent),
 		buildA2AGatewayRole(agent),
+		// The same Role with the schedule writer's create, as it renders
+		// while the creator policy's uid is known.
+		withA2AGatewayScheduleCreate(agent, buildA2AGatewayRole(agent), "creator-policy-uid"),
 		buildA2AGatewayRoleBinding(agent),
 		buildA2ADispatcherConfigRole(agent),
 		buildA2ADispatcherConfigRoleBinding(agent),

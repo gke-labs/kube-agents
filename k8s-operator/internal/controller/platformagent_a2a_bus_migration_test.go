@@ -1768,6 +1768,7 @@ func TestNoRenderedPrincipalCanMakeOrBorrowAMigrationIdentity(t *testing.T) {
 		"buildA2ADispatcherConfigRole":         buildA2ADispatcherConfigRole(agent).Rules,
 		"buildA2ADispatcherPodsRole":           buildA2ADispatcherPodsRole(agent).Rules,
 		"buildA2AGatewayRole":                  buildA2AGatewayRole(agent).Rules,
+		"withA2AGatewayScheduleCreate":         withA2AGatewayScheduleCreate(agent, buildA2AGatewayRole(agent), "creator-policy-uid").Rules,
 		"buildCredentialBrokerTokenReviewRole": buildCredentialBrokerTokenReviewRole(agent).Rules,
 		"buildCredentialBrokerPodReadRole":     buildCredentialBrokerPodReadRole(agent, agent.Namespace).Rules,
 		"buildKubeProxyPodReadRole":            buildKubeProxyPodReadRole(agent).Rules,
@@ -1797,7 +1798,9 @@ func TestNoRenderedPrincipalCanMakeOrBorrowAMigrationIdentity(t *testing.T) {
 			if grants(r, "serviceaccounts", "create") || grants(r, "serviceaccounts/token", "create") {
 				t.Errorf("%s may create ServiceAccounts or their tokens: %+v", name, r)
 			}
-			if grants(r, "pods", "create") && name != "buildA2AGatewayRole" {
+			// The gateway's Role, with or without the schedule writer's
+			// create, spawns session pods under the gateway pod policy.
+			if grants(r, "pods", "create") && name != "buildA2AGatewayRole" && name != "withA2AGatewayScheduleCreate" {
 				t.Errorf("%s may create pods, and so run one as any ServiceAccount: %+v", name, r)
 			}
 		}
