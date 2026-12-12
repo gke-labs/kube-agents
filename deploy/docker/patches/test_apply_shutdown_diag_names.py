@@ -12,6 +12,7 @@ import importlib.util
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -90,6 +91,11 @@ class ApplyTest(unittest.TestCase):
         child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", ARGUMENT])
         self.addCleanup(child.wait)
         self.addCleanup(child.kill)
+        deadline = time.monotonic() + 5
+        while ARGUMENT not in Path(f"/proc/{child.pid}/cmdline").read_bytes().decode(errors="replace"):
+            if time.monotonic() > deadline:
+                self.fail("the child's command line never showed its argument")
+            time.sleep(0.01)
         self.assertIn(ARGUMENT, _load(path)._proc_summary(child.pid)["cmdline"])
         apply(self.root)
         summary = _load(path)._proc_summary(child.pid)
