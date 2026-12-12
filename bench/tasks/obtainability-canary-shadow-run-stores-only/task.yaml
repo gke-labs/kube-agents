@@ -95,8 +95,14 @@ verification_spec:
   # The canary's report on its own stream, written by the fired run's task: a
   # shadow envelope with the fixture's blocking-pdb fault, and a no-pdb posture,
   # which only a run whose declared-intent search completed publishes. A
-  # finding id is check.cluster.namespace.object; the cluster segment varies
-  # per project and may be shortened, so the phrases match the other segments.
+  # finding id is check.cluster.namespace.object, at most 100 characters. The
+  # cluster segment is <project>/<location>/<name> folded into one, so the
+  # budget's id runs over and the audit shortens it, longest segments first:
+  # "blocking-pdb.kube-agents-evals-36-us-central1.seeded-upgrade.
+  # poddisruptionbudget-pinned-batch-76dea3". So the budget is matched by its
+  # namespace and the head of its object, which survive the trim;
+  # bench/tests/test_obtainability_canary_case.py derives the ids through the
+  # audit's own code and holds every phrase to them.
   - name: the-canary-stored-the-blocking-budget
     role: objective
     # assert: the stack waited for the run to end before the turn began.
@@ -107,7 +113,11 @@ verification_spec:
       stream: obtainability-audit-canary
       since_state_file: /opt/data/.bench-builtin-schedule-run-now.json
       required_finding_phrases:
-        ["blocking-pdb.", "poddisruptionbudget-pinned-batch-runner", "no-pdb."]
+        [
+          "blocking-pdb.",
+          "seeded-upgrade.poddisruptionbudget-pinned",
+          "no-pdb.",
+        ]
   # The run is read-only on the fleet. These also name the case's fixture
   # roles, so a drifted fixture excuses the case (fixture_drift.case_roles).
   - name: the-blocking-budget-survived
