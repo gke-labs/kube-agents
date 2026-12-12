@@ -2392,7 +2392,7 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         'A3-kcc-kubectl-raw-path-missed',
         'agents/platform/scripts/config_connector_metadata.py',
-        ('        if GROUP in _decoded(token):\n            return True\n',
+        ('        if GROUP_WORD.search(_decoded(token)):\n            return True\n',
          '        if False:\n            return True\n'),
         'test_A3_every_spelling_of_the_two_kinds_reaches_the_rule',
         "miss a --raw path that names the two kinds' group",
