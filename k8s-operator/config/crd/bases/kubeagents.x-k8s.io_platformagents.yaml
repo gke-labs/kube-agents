@@ -10988,7 +10988,7 @@ spec:
                             issuer:
                               description: Issuer is the token's iss, an https address.
                               maxLength: 512
-                              pattern: ^https://[^\s]+$
+                              pattern: ^https://[^\s/@]+(/\S*)?$
                               type: string
                             jwks:
                               description:
@@ -11002,7 +11002,7 @@ spec:
                                 from the gateway's egress policy: a public https address, or one in
                                 the custom egress CIDRs. Otherwise write the keys in with jwks.
                               maxLength: 512
-                              pattern: ^https://[^\s]+$
+                              pattern: ^https://[^\s/@]+(/\S*)?$
                               type: string
                             maxLifetimeSeconds:
                               description: |-

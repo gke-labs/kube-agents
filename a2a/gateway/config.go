@@ -543,6 +543,9 @@ type Config struct {
 	// and a console turn. Nil checks none: reads are refused and console
 	// turns stay the shared principal's.
 	ConsoleIdentity *ConsoleIdentityConfig
+	// ConsoleIdentityErr is why A2A_CONSOLE_IDENTITY_TOKEN was refused, when
+	// it was: the gateway then checks no console login.
+	ConsoleIdentityErr error
 
 	// A2ADoorToken is the bearer token the door requires on every RPC
 	// request (A2A_DOOR_TOKEN); the agent card is the one unauthenticated
@@ -1340,11 +1343,10 @@ func FromEnv() (*Config, error) {
 	cfg.ConsoleDoor = os.Getenv("A2A_CONSOLE_DOOR") == "true"
 	cfg.ConsoleRead = os.Getenv("A2A_CONSOLE_READ") == "true"
 	if raw := strings.TrimSpace(os.Getenv("A2A_CONSOLE_IDENTITY_TOKEN")); raw != "" {
-		ci, err := parseConsoleIdentity(raw)
-		if err != nil {
-			return nil, err
-		}
-		cfg.ConsoleIdentity = ci
+		// A setting the gateway can't use fails closed and doesn't stop the
+		// gateway: every chat backend rides on it, the console's login is
+		// one feature (ConsoleIdentityErr is logged at start).
+		cfg.ConsoleIdentity, cfg.ConsoleIdentityErr = parseConsoleIdentity(raw)
 	}
 	cfg.A2ADoorToken = strings.TrimSpace(os.Getenv("A2A_DOOR_TOKEN"))
 	cfg.A2ADoorPrincipalMapPath = envOr("A2A_DOOR_PRINCIPAL_MAP", defaultA2ADoorPrincipalMapPath)

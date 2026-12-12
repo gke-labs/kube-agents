@@ -19,8 +19,8 @@ import (
 // a2a.console.read.<op>, for one person's conversations, a conversation's
 // metadata or its transcript, with the ingress login token it read for that
 // person. The gateway checks the token itself and answers only from the
-// conversations that person owns (SessionRecord.Owner), on the asker's own
-// inbox. A refused or unchecked token, an ask naming a conversation someone
+// conversations that person owns (SessionRecord.Owner), on the reply subject
+// the ask names in a2a.console.reply.>. A refused or unchecked token, an ask naming a conversation someone
 // else owns or none owns, and an ask with no token setting all get a refusal
 // and nothing about any conversation.
 

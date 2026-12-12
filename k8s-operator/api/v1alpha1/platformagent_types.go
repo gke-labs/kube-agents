@@ -505,7 +505,7 @@ type ConsoleIntegrationSpec struct {
 // +kubebuilder:validation:XValidation:rule="has(self.jwksUri) != has(self.jwks)",message="set exactly one of jwksUri and jwks"
 type ConsoleIdentityTokenSpec struct {
 	// Issuer is the token's iss, an https address.
-	// +kubebuilder:validation:Pattern=`^https://[^\s]+$`
+	// +kubebuilder:validation:Pattern=`^https://[^\s/@]+(/\S*)?$`
 	// +kubebuilder:validation:MaxLength=512
 	Issuer string `json:"issuer"`
 
@@ -521,7 +521,7 @@ type ConsoleIdentityTokenSpec struct {
 	// JWKSURI is where the issuer publishes its keys. It must be reachable
 	// from the gateway's egress policy: a public https address, or one in
 	// the custom egress CIDRs. Otherwise write the keys in with jwks.
-	// +kubebuilder:validation:Pattern=`^https://[^\s]+$`
+	// +kubebuilder:validation:Pattern=`^https://[^\s/@]+(/\S*)?$`
 	// +kubebuilder:validation:MaxLength=512
 	// +optional
 	JWKSURI string `json:"jwksUri,omitempty"`

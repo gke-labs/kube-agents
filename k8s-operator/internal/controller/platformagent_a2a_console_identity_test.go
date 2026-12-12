@@ -72,6 +72,7 @@ func TestAConsoleIdentityTheGatewayCannotUseRendersNothing(t *testing.T) {
 		want        string
 	}{
 		"jwks not JSON":      {base("", "{not json"), nil, "not JSON"},
+		"jwks with no key":   {base("", `{"keys":[]}`), nil, "no RSA or EC key"},
 		"cluster-local host": {base("https://dex.auth.svc.cluster.local/keys", ""), nil, "cluster-local"},
 		"bare host":          {base("https://dex/keys", ""), nil, "cluster-local"},
 		"private address":    {base("https://10.1.2.3/keys", ""), nil, "private address"},
@@ -91,7 +92,7 @@ func TestAConsoleIdentityTheGatewayCannotUseRendersNothing(t *testing.T) {
 		t.Errorf("a private address inside the custom egress CIDRs: env %v, reason %q", env, why)
 	}
 	// Inline keys need no egress at all.
-	if env, why := a2aConsoleIdentityEnv(consoleIdentityAgent(base("", `{"keys":[]}`), nil)); env == nil || why != "" {
+	if env, why := a2aConsoleIdentityEnv(consoleIdentityAgent(base("", `{"keys":[{"kty":"RSA","kid":"k1","n":"x","e":"AQAB"}]}`), nil)); env == nil || why != "" {
 		t.Errorf("inline jwks: env %v, reason %q", env, why)
 	}
 }
