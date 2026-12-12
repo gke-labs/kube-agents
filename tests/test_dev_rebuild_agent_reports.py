@@ -362,6 +362,24 @@ class DevRebuildAgentReportsTest(unittest.TestCase):
         proc = self.clear(f"kubeagents-system:platform-agent:{self.PINNED}", self.RELEASED, STUB_POD_IMAGE=self.PINNED)
         self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
+    def test_clearing_leaves_a_pin_the_rebuild_did_not_write(self):
+        for pin in (f"{REGISTRY}/agent-sandbox:0.56.0", "mirror.example/agent-sandbox:v1"):
+            with self.subTest(pin=pin):
+                self.calls.unlink(missing_ok=True)
+                proc = self.clear(f"kubeagents-system:platform-agent:{pin}", self.RELEASED)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertEqual(self.patches(), [])
+                self.assertIn(pin, proc.stdout)
+                waits = [c for c in self.calls.read_text().splitlines() if c.startswith(("get statefulset", "rollout status", "get pod"))]
+                self.assertEqual(waits, [])
+
+    def test_clearing_patches_only_the_cr_with_a_dev_pin(self):
+        crs = f"kubeagents-system:platform-agent:{self.PINNED}\\nmirror-ns:mirrored-agent:mirror.example/agent-sandbox:v1"
+        proc = self.clear(crs, f"{self.PINNED}\\n{self.RELEASED}")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        [patch] = self.patches()
+        self.assertEqual(patch[1:5], [CR_RESOURCE, "platform-agent", "-n", "kubeagents-system"])
+
     def test_clearing_with_no_crd_warns_and_patches_nothing(self):
         proc = self.run_script("platform", "--clear-sandbox-pin")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
