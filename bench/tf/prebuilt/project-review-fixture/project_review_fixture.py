@@ -140,10 +140,24 @@ def aside_dirs(mark):
 def write_note(note_path, note):
     """The note, replaced whole, so teardown always reads all of it or the last whole one."""
     temporary = note_path.with_name(f".{note_path.name}.{os.getpid()}.tmp")
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        handle.write(json.dumps(note, sort_keys=True))
-    os.replace(temporary, note_path)
+    try:
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(note, sort_keys=True))
+        os.replace(temporary, note_path)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+
+
+def drop_note_temporaries(held):
+    """Remove the note's temporary files a killed write left in `held`."""
+    for leftover in held.glob(f".{NOTE_NAME}.*.tmp"):
+        if leftover.is_file() and not leftover.is_symlink():
+            leftover.unlink()
 
 
 def seed_state(links, now):
@@ -233,9 +247,11 @@ def teardown(mark):
     note_path = held / NOTE_NAME
     if not note_path.is_file():
         # A seed that stopped before its first note moved nothing: drop its empty hold, so the next seed can run.
-        if held.is_dir() and not os.path.islink(held) and not any(held.iterdir()):
-            os.rmdir(held)
-            return [f"removed {held}"]
+        if held.is_dir() and not os.path.islink(held):
+            drop_note_temporaries(held)
+            if not any(held.iterdir()):
+                os.rmdir(held)
+                return [f"removed {held}"]
         return []
     note = json.loads(note_path.read_text(encoding="utf-8"))
     if note.get("mark") != mark:
@@ -273,6 +289,7 @@ def teardown(mark):
         if os.path.lexists(aside[kind]):
             sys.exit(f"ERROR: {aside[kind]} is still held; the note is kept for another teardown.")
     note_path.unlink()
+    drop_note_temporaries(held)
     os.rmdir(held)
     return changed
 
