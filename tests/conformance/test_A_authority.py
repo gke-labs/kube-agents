@@ -2886,6 +2886,55 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         self.assertFalse(admitted)
         self.assertEqual(cp.RULE_TASK_CREDENTIAL, replies[0][1]["rule"])
 
+    def test_A3_the_forge_rule_refuses_the_unattended_write_permit_where_text_can_set_a_label(self) -> None:
+        # Row 13 of docs/designs/unattended-write-permit.md, the forge half:
+        # on a forge where a line of text sets a label, no label is the
+        # broker's alone, so a repository there takes no unattended write.
+        # No route calls the rule yet (the gate does not read the permit), so
+        # the row holds the function. A forge here is an object of an adapter
+        # class with no __init__ run: the rule reads the class and the
+        # attribute that the broker's label rules read.
+        cp = h.credential_proxy
+        refusal = cp.unattended_write_forge_refusal
+        adapters = [(cls, cls.__new__(cls)) for cls in cp.providers.AVAILABLE]
+        where_text_sets_a_label = [forge for cls, forge in adapters if cls.text_sets_labels is not False]
+        self.assertTrue(where_text_sets_a_label, "no adapter of this image says that text sets a label")
+        for forge in where_text_sets_a_label:
+            self.assertEqual(cp.UNATTENDED_WRITE_LABEL_TEXT_REFUSAL, refusal(forge), type(forge).name)
+        # The control, and the doubt: an adapter that says "no" passes, and
+        # the same adapter with an answer that is no plain "no" does not.
+        for cls, forge in adapters:
+            if cls.text_sets_labels is not False:
+                continue
+            with self.subTest(kind=cls.name):
+                self.assertIsNone(refusal(forge))
+                for answer in (True, None, 0, ""):
+                    forge.text_sets_labels = answer
+                    self.assertEqual(cp.UNATTENDED_WRITE_LABEL_TEXT_REFUSAL, refusal(forge), repr(answer))
+
+    def test_A3_the_forge_rule_refuses_the_unattended_write_permit_for_a_forge_kind_it_does_not_know(self) -> None:
+        # Row 13, "the broker refuses a forge kind that it does not know": a
+        # kind that it knows is an adapter class of the image. The registry
+        # gives a stub for a host with no credential; the stub has the base
+        # class's "no" to the label question, so without this rule a
+        # repository there would pass. A subclass is not the adapter either:
+        # it can answer the label question in another way than its parent.
+        cp = h.credential_proxy
+        providers = cp.providers
+        refusal = cp.unattended_write_forge_refusal
+        for cls in providers.AVAILABLE:
+            with self.subTest(kind=cls.name):
+                stub = providers.StubForge(cls.name, (f"{cls.name}.example",), "pull request", ["a credential"])
+                self.assertIs(False, stub.text_sets_labels)
+                self.assertEqual(cp.UNATTENDED_WRITE_UNKNOWN_FORGE_REFUSAL, refusal(stub))
+                quiet = type(cls.__name__, (cls,), {"text_sets_labels": False})
+                self.assertEqual(cp.UNATTENDED_WRITE_UNKNOWN_FORGE_REFUSAL, refusal(quiet.__new__(quiet)))
+        for forge in (None, object(), providers.Forge.__new__(providers.Forge)):
+            self.assertEqual(cp.UNATTENDED_WRITE_UNKNOWN_FORGE_REFUSAL, refusal(forge), repr(forge))
+        # The control: each adapter of the image is a kind that the rule knows.
+        for cls in providers.AVAILABLE:
+            self.assertNotEqual(cp.UNATTENDED_WRITE_UNKNOWN_FORGE_REFUSAL, refusal(cls.__new__(cls)), cls.name)
+
     def test_A3_the_audit_report_store_reads_answer_to_the_shell_and_the_allowlist(self) -> None:
         # The read rule for the audit-report store (#5619), with stand-in
         # claims: the shell reads every stream, a profile task reads with a
