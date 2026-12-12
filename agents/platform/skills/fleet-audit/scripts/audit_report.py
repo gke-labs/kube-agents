@@ -1987,8 +1987,9 @@ MAX_EXCERPT_CHARS = 2000
 MAX_COMMAND_CHARS = 2000
 MAX_TEXT_CHARS = 1500
 MAX_NOTE_CHARS = 2000
-# A target's `notes`: what the collector read but could not show, written for
-# the reader and never counted as a coverage gap (`scope_notes`): the GCE
+# A target's `notes`: what the collector read but could not show, or set aside
+# for a lasting reason, written for the reader and never counted as a coverage
+# gap (`scope_notes`): the GCE
 # collector's rotated serial consoles and what its conntrack check could not
 # see, and the networking collector's unmeasured host ranges and undecided
 # `firewall-orphaned-service-rule` rules, and the compliance collector's

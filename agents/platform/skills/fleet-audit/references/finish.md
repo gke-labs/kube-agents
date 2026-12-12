@@ -84,7 +84,7 @@ findings a clean run was refused its close over (empty on every other outcome; s
 of the previous findings a clean close retired unread because their cluster was in neither scope
 list (see [The clean run](clean-run.md#the-clean-run)). On every status, the line also carries `notes` when a
 target has one: a list of `{target, note}`, each one a sentence from the collector about what a check
-read on that target but could not see, or set aside for a lasting reason. A note is not a coverage gap: `partial` does not count it.
+read on that target but could not see. A note is not a coverage gap: `partial` does not count it.
 The set of noted objects speaks once: a scheduled run is not silent when its set of noted objects
 is different from the set of the last scheduled run — a new noted object, or one whose note
 cleared — and its line then carries `noted_changed: true`, with `noted_cleared`, the ids of the
