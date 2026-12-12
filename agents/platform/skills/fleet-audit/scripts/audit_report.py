@@ -1991,8 +1991,8 @@ MAX_NOTE_CHARS = 2000
 # the reader and never counted as a coverage gap (`scope_notes`): the GCE
 # collector's rotated serial consoles and what its conntrack check could not
 # see, and the networking collector's unmeasured host ranges and undecided
-# `firewall-orphaned-service-rule` rules
-# (docs/designs/fleet-audit-collector-manifest.md).
+# `firewall-orphaned-service-rule` rules, and the compliance collector's
+# §2.14 set aside by a group grant (docs/designs/fleet-audit-collector-manifest.md).
 SCOPE_NOTES_KEY = "notes"
 # The key on `finish`'s JSON line that holds the targets' notes as
 # `{target, note}` objects (`notes_payload`). It is on the line only when a

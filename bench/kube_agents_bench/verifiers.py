@@ -11997,7 +11997,10 @@ class AuditReportStoredVerifier(_StoredReportVerifier):
     of its ``coverage_gaps`` that holds every ``required_gap_phrases`` entry
     (what the run recorded it did not cover or withheld, which no finding
     carries: a posture ``finish`` withheld pending the declared-intent search
-    is one). ``current_ids`` is not read: it
+    is one), and no entry that holds a ``forbidden_gap_phrases`` entry; and,
+    with ``required_note_phrases``, one target's ``notes`` in the document's
+    ``scope.clusters`` that holds every entry (a lasting posture the collector
+    notes, never a gap). ``current_ids`` is not read: it
     also carries ids a run held without finding them.
     ``finding`` reads one finding's title, severity, recommendation and remediation as data
     (:class:`StoredFindingCheck`).

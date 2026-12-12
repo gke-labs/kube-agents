@@ -84,7 +84,7 @@ findings a clean run was refused its close over (empty on every other outcome; s
 of the previous findings a clean close retired unread because their cluster was in neither scope
 list (see [The clean run](clean-run.md#the-clean-run)). On every status, the line also carries `notes` when a
 target has one: a list of `{target, note}`, each one a sentence from the collector about what a check
-read on that target but could not see. A note is not a coverage gap: `partial` does not count it.
+read on that target but could not see, or set aside for a lasting reason. A note is not a coverage gap: `partial` does not count it.
 The set of noted objects speaks once: a scheduled run is not silent when its set of noted objects
 is different from the set of the last scheduled run — a new noted object, or one whose note
 cleared — and its line then carries `noted_changed: true`, with `noted_cleared`, the ids of the
@@ -100,7 +100,7 @@ they are the last lines of the report — and do not report the objects it
 names as clean. On `NO_FORGE` and `STORE_LEDGER` there is no `report_notes`: the report is
 `summary` verbatim, and `summary` already carries the notes. The one exception is a scheduled run with `silent_ok: true`: it
 answers `[SILENT]` and does not report the notes in chat, and they stay in the stored report. On
-any other scheduled run the chat relay posts the report `finish` leaves, which lists the notes too. A previous finding on such an object did not go away in this run's
+any other scheduled run the chat relay posts the report `finish` leaves, which lists the notes too. A previous finding on an object the collector lists under `noted_objects` did not go away in this run's
 sight: report it again from the previous finding, because `finish` refuses a `resolved_because`
 entry for it. A `finish` that follows an earlier `finish` of the same
 repository in the run also carries `refinish: true`; when that earlier `finish` wrote the report
