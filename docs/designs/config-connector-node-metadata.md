@@ -140,6 +140,10 @@ isn't the shape the table gives it, and each kind of the table whose CRD gives i
 broker's word list doesn't derive. The broker's tables
 (`agents/platform/scripts/config_connector_metadata.py`) are held to the same record by its tests.
 
+Re-run `hack/kcc-instance-metadata-sweep.py --check` against the latest Config Connector release
+monthly, and on any Config Connector bump. Customers' Config Connector versions move without us, and
+a bare short name a newer release adds is only caught by this re-run outside JSON and YAML output.
+
 ## Where it applies
 
 | Path             | Callers                                                             | Kinds                   | Where                                                                                                                          |
