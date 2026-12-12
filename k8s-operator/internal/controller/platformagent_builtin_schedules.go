@@ -127,7 +127,7 @@ const (
 const (
 	obtainabilityAuditCanaryName     = "obtainability-audit" + builtinCanarySuffix
 	obtainabilityAuditCanarySchedule = "50 6 * * *"
-	obtainabilityAuditCanaryPrompt   = "Run the obtainability-audit fleet audit (audit id obtainability-audit) on every cluster the delegate tool lists as in scope."
+	obtainabilityAuditCanaryPrompt   = "Run the ai-security-audit fleet audit (audit id ai-security-audit) on every cluster the delegate tool lists as in scope."
 )
 
 // The ai-security-audit canary (#5620): the AI workload security audit in shadow on the
