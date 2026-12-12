@@ -11696,22 +11696,25 @@ NEAR_MISS_RUN = 12
 def stored_ids_note(ids: list[str], missed: list[str] = ()) -> str:
     """What a miss's reason appends: the envelope's finding ids, the first STORED_IDS_LISTED of them.
 
-    Ids that share a long run of characters with a dot-separated part of a
-    ``missed`` phrase or fragment come first, the longest run first, so the
-    near miss (a misspelt id, or one the audit shortened past the phrase) is in
-    the list whatever its place in the document. The rest keep their stored order.
+    Ids that share a long run of characters with the dot-separated parts of the
+    ``missed`` phrases or fragments come first, scored by the runs of every part
+    they share added up, so the near miss (a misspelt id, or one the audit
+    shortened past the phrase) is in the list whatever its place in the
+    document: it shares the resource's part as well as the check's, where
+    another finding of the same check shares only the check's. The rest keep
+    their stored order.
     """
     if not ids:
         return " (its document holds no finding)"
     parts = [part for phrase in missed for part in str(phrase).split(".") if part]
 
     def shared(fid: str) -> int:
-        best = 0
+        total = 0
         for part in parts:
             run = difflib.SequenceMatcher(None, part, fid, autojunk=False).find_longest_match(0, len(part), 0, len(fid)).size
             if run >= min(len(part), NEAR_MISS_RUN):
-                best = max(best, run)
-        return best
+                total += run
+        return total
 
     ordered = sorted(ids, key=shared, reverse=True)
     shown = ", ".join(fid or "<no id>" for fid in ordered[:STORED_IDS_LISTED])

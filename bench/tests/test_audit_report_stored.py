@@ -237,6 +237,18 @@ def test_a_near_miss_is_listed_first_whatever_its_place():
     assert note.startswith(f" (its finding ids: {near}, ")
 
 
+def test_a_near_miss_outranks_the_same_checks_other_findings():
+    """A fragment set names the check and the resource: sharing the check's slug alone isn't a near miss.
+
+    The near miss shares less of the resource (14 characters, the rest shortened
+    away) than the check slug's 20, so only adding the runs up puts it ahead.
+    """
+    filler = [f"single-zone-nodepool.seeded-a._.nodepool-pool-w{i}" for i in range(verifiers.STORED_IDS_LISTED + 5)]
+    near = "single-zone-nodepool.evals-36-us-central1._.nodepool-decla-1a2b3c"
+    note = verifiers.stored_ids_note([*filler, near], ["single-zone-nodepool.", "nodepool-declared-zonal-pool"])
+    assert note.startswith(f" (its finding ids: {near}, ")
+
+
 def test_a_blank_id_is_shown_as_such():
     assert verifiers.stored_ids_note(["", "no-pdb.a.b.c"]) == " (its finding ids: <no id>, no-pdb.a.b.c)"
 
