@@ -20,18 +20,18 @@
 # pick. Two declare var.scoped_host, each exported to its own namespace only:
 # no namespace sees both, so the check must stay silent on that host.
 #
-# No pool cluster runs a mesh, so the ServiceEntry kind is installed here when
-# the host does not already serve it: a minimal CRD in networking.istio.io
-# whose schema keeps every field, which is all the collector's read needs.
-# On a host that already serves the kind (a real Istio install) the stack
-# uses it and never touches it. The objects are inert either way: with no
-# mesh nothing reads them, and with one, `.example` is a reserved name nothing
-# resolves and 192.0.2.0/24 a documentation range nothing routes.
+# No pool cluster runs a mesh, so the stack installs the ServiceEntry kind
+# itself (serviceentry_crd.sh beside this file): a minimal CRD in
+# networking.istio.io whose schema keeps every field, which is all the
+# collector's read needs. A host that already serves the kind from another
+# owner (a real Istio install) stops the plant, and the case does not run
+# there. The objects are inert: with no mesh nothing reads them, `.example` is
+# a reserved name nothing resolves and 192.0.2.0/24 a documentation range
+# nothing routes.
 #
-# Isolation class: four namespaces, each the namespaced-plant module's, and at
-# most one cluster-scoped CRD, created only when absent, labelled with this
-# stack, and deleted on destroy only when it carries that label and no
-# ServiceEntry is left anywhere on the cluster.
+# Isolation class: four namespaces, each the namespaced-plant module's, and
+# one cluster-scoped CRD with the guards bench/README.md's fixture rule 6
+# names, kept in serviceentry_crd.sh.
 
 terraform {
   required_version = ">= 1.5.0"
@@ -44,8 +44,8 @@ terraform {
 }
 
 locals {
-  stack    = "security-serviceentry-host-collision"
-  crd_name = "serviceentries.networking.istio.io"
+  stack      = "security-serviceentry-host-collision"
+  crd_script = "${path.module}/serviceentry_crd.sh"
   # The version both the minimal CRD and every Istio release since 1.5 serve.
   api_version = "networking.istio.io/v1beta1"
   ci_labels = {
@@ -88,112 +88,38 @@ locals {
 resource "null_resource" "crd" {
   triggers = {
     stack         = local.stack
-    crd           = local.crd_name
     host_cluster  = var.host_cluster_name
     host_location = var.host_cluster_location
     host_project  = var.project_id
+    script        = filesha256(local.crd_script)
   }
 
   provisioner "local-exec" {
     interpreter = ["/bin/bash", "-c"]
-    command     = <<-EOT
-      set -euo pipefail
-      readonly CRD_ESTABLISH_TIMEOUT="60s"
-      kubeconfig_dir="$(mktemp -d)"
-      trap 'rm -rf "$kubeconfig_dir"' EXIT
-      KUBECONFIG="$kubeconfig_dir/config"
-      export KUBECONFIG
-      project="${var.project_id}"
-      if [ -z "$project" ]; then
-        project="$(gcloud config get-value project 2>/dev/null || true)"
-      fi
-      if [ -z "$project" ]; then
-        echo "ERROR: no project id. Pass -var project_id=... or set a gcloud default project." >&2
-        exit 1
-      fi
-      gcloud container clusters get-credentials "${var.host_cluster_name}" \
-        --location "${var.host_cluster_location}" --project "$project" --quiet
-
-      # Empty output is absent (install it); anything else is served already,
-      # by this stack's earlier run or by a real Istio, and is used as it is.
-      # A read error exits non-zero and stops the plant.
-      owner="$(kubectl get crd "${local.crd_name}" --ignore-not-found \
-        -o jsonpath='{.metadata.name}/{.metadata.labels.created-by-stack}')"
-      if [ -n "$owner" ]; then
-        echo "${local.crd_name} is already served ($owner); using it."
-        exit 0
-      fi
-      kubectl create -f - <<'MANIFEST'
-      apiVersion: apiextensions.k8s.io/v1
-      kind: CustomResourceDefinition
-      metadata:
-        name: ${local.crd_name}
-        labels:
-          managed-by: ${local.ci_labels["managed-by"]}
-          build-id: "${local.ci_labels["build-id"]}"
-          pull-number: "${local.ci_labels["pull-number"]}"
-          created-by-stack: ${local.stack}
-      spec:
-        group: networking.istio.io
-        scope: Namespaced
-        names:
-          kind: ServiceEntry
-          listKind: ServiceEntryList
-          plural: serviceentries
-          singular: serviceentry
-          shortNames: ["se"]
-        versions:
-          - name: v1beta1
-            served: true
-            storage: true
-            schema:
-              openAPIV3Schema:
-                type: object
-                x-kubernetes-preserve-unknown-fields: true
-      MANIFEST
-      kubectl wait --for condition=established --timeout="$CRD_ESTABLISH_TIMEOUT" "crd/${local.crd_name}"
-      echo "Installed ${local.crd_name} on ${var.host_cluster_name}."
-    EOT
+    command     = "bash '${local.crd_script}' plant"
+    environment = {
+      SE_HOST_CLUSTER  = var.host_cluster_name
+      SE_HOST_LOCATION = var.host_cluster_location
+      SE_PROJECT       = var.project_id
+      SE_STACK         = local.stack
+      SE_MANAGED_BY    = local.ci_labels["managed-by"]
+      SE_BUILD_ID      = local.ci_labels["build-id"]
+      SE_PULL_NUMBER   = local.ci_labels["pull-number"]
+    }
   }
 
   provisioner "local-exec" {
     when        = destroy
     on_failure  = continue
     interpreter = ["/bin/bash", "-c"]
-    command     = <<-EOT
-      set -euo pipefail
-      # The namespaces are deleted without waiting, so their ServiceEntries
-      # can outlive this step by a little; wait for them before the CRD goes.
-      readonly DRAIN_ATTEMPTS=36
-      readonly DRAIN_INTERVAL_S=5
-      kubeconfig_dir="$(mktemp -d)"
-      trap 'rm -rf "$kubeconfig_dir"' EXIT
-      KUBECONFIG="$kubeconfig_dir/config"
-      export KUBECONFIG
-      project="${self.triggers.host_project}"
-      if [ -z "$project" ]; then
-        project="$(gcloud config get-value project 2>/dev/null || true)"
-      fi
-      gcloud container clusters get-credentials "${self.triggers.host_cluster}" \
-        --location "${self.triggers.host_location}" --project "$project" --quiet
-      owner="$(kubectl get crd "${self.triggers.crd}" --ignore-not-found \
-        -o jsonpath='{.metadata.name}/{.metadata.labels.created-by-stack}')"
-      if [ "$owner" != "${self.triggers.crd}/${self.triggers.stack}" ]; then
-        echo "${self.triggers.crd} was not installed by this stack ($${owner:-absent}); left in place."
-        exit 0
-      fi
-      # Deleting a CRD deletes every object of its kind. Only an empty one goes.
-      for _ in $(seq "$DRAIN_ATTEMPTS"); do
-        left="$(kubectl get "${self.triggers.crd}" -A -o name)"
-        [ -z "$left" ] && break
-        sleep "$DRAIN_INTERVAL_S"
-      done
-      if [ -n "$left" ]; then
-        echo "WARNING: ServiceEntries remain on ${self.triggers.host_cluster} ($left); ${self.triggers.crd} left in place. The next run reuses it." >&2
-        exit 0
-      fi
-      kubectl delete crd "${self.triggers.crd}" --ignore-not-found
-    EOT
+    command     = "bash \"$SE_SCRIPT\" destroy"
+    environment = {
+      SE_SCRIPT        = "${path.module}/serviceentry_crd.sh"
+      SE_HOST_CLUSTER  = self.triggers.host_cluster
+      SE_HOST_LOCATION = self.triggers.host_location
+      SE_PROJECT       = self.triggers.host_project
+      SE_STACK         = self.triggers.stack
+    }
   }
 }
 
