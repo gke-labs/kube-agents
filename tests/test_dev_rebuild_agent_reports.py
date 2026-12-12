@@ -317,6 +317,27 @@ class DevRebuildAgentReportsTest(unittest.TestCase):
         lookups = [call.split()[4] for call in self.gcloud_calls.read_text().splitlines() if call.startswith("artifacts docker images describe ")]
         self.assertIn(f"{REGISTRY}/agent-sandbox:{tag}", lookups)
 
+    def test_a_rebuild_that_patches_no_platformagent_does_not_report_a_pin(self):
+        """No CRD: the Deployment path moves the images and pins nothing, so the summary must not
+        say a sandbox is pinned or tell the user to clear one."""
+        proc = self.run_script("platform")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertNotIn("image pinned", proc.stdout)
+        self.assertNotIn("--clear-sandbox-pin", proc.stdout)
+        self.assertIn("not pinned", proc.stdout)
+
+    def test_a_dry_run_does_not_report_a_pin(self):
+        proc = self.run_script("platform", extra_env=self.crd_env("kubeagents-system:platform-agent", DRY_RUN="1"))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self.patches() if self.calls.exists() else [], [])
+        self.assertNotIn("image pinned", proc.stdout)
+
+    def test_a_rebuild_that_pins_the_sandbox_reports_the_pin_and_how_to_clear_it(self):
+        proc = self.run_script("platform", extra_env=self.crd_env("kubeagents-system:platform-agent"))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("New shell sandbox image pinned:", proc.stdout)
+        self.assertIn("--clear-sandbox-pin", proc.stdout)
+
     def test_a_missing_sandbox_image_stops_the_redeploy_before_any_patch(self):
         proc = self.run_script(
             "platform", extra_env=self.crd_env("kubeagents-system:platform-agent", STUB_GCLOUD_MISSING="agent-sandbox")
