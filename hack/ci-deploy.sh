@@ -2364,7 +2364,11 @@ A2A_OPERATOR_ENV_ARGS=(
 # change to the chart's defaults.
 EVAL_FLEET_AUDIT_LANE="${EVAL_FLEET_AUDIT_LANE:-false}"
 FLEET_AUDIT_LANE_HELM_SETS=()
-case "${EVAL_FLEET_AUDIT_LANE}" in
+# DO NOT MERGE: twin-only. ci-env.sh exports EVAL_FLEET_AUDIT_LANE=false on a
+# presubmit, so the install's switches read their own variable, always on here;
+# the eval side (ci-eval-pr.sh) still reads the exported false.
+TWIN_FLEET_AUDIT_LANE_DEPLOY="true"
+case "${TWIN_FLEET_AUDIT_LANE_DEPLOY}" in
   false) ;;
   true)
     # The next free operator env index: the array above also carries the
