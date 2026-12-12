@@ -208,6 +208,19 @@ func reportWriteAddress(conversation, root string) (lib.ReportAddress, bool) {
 // the report in the bucket when there is one. The stored row names no
 // message.
 func (p *pushedReports) put(conversation, root, message, text string) {
+	if store, _ := p.keepMemory(conversation, root, message, text); store != nil {
+		store()
+	}
+}
+
+// keepMemory records text in memory as a report posted into conversation as
+// message on root's behalf, cut to the cap, and returns the durable bucket
+// write when one is owed (nil otherwise) along with a rollback closure that
+// undoes the memory write if the post itself fails to go out. The notify route
+// can thus record the report before emitting a frame or answering the
+// requester, roll it back if emitting the frame fails, and write the bucket
+// after answering. The stored row names no message.
+func (p *pushedReports) keepMemory(conversation, root, message, text string) (store, rollback func()) {
 	if len(text) > lib.PushedReportTextCap {
 		// truncateRunes appends its one-rune mark, so the budget leaves room
 		// for it as well as the note.
@@ -215,30 +228,72 @@ func (p *pushedReports) put(conversation, root, message, text string) {
 	}
 	postedAt := p.clock()
 	p.mu.Lock()
-	p.keepLocked(conversation, root, message, text, postedAt)
+	var evicted *pushedReport
+	if posts := p.byConversation[conversation]; len(posts) >= pushedReportsPerConversation {
+		first := posts[0]
+		evicted = &first
+	}
+	seq := p.keepLocked(conversation, root, message, text, postedAt)
+	durable := p.durable != nil
 	p.mu.Unlock()
-	if p.durable == nil {
-		return
+	rollback = func() {
+		p.unkeepMemory(conversation, seq, evicted)
+	}
+	if !durable {
+		return nil, rollback
 	}
 	addr, ok := reportWriteAddress(conversation, root)
 	if !ok {
+		return nil, rollback
+	}
+	store = func() {
+		p.mu.Lock()
+		p.dropMissLocked(addr.Key())
+		p.dropHitLocked(addr.Key())
+		p.mu.Unlock()
+		ctx, cancel := context.WithTimeout(context.Background(), reportRowTimeout)
+		defer cancel()
+		err := p.durable.PutReport(ctx, &lib.ReportRecord{
+			Text: text, Source: lib.ReportSourceRelay, PostedAt: postedAt,
+			Conversation: strings.TrimSpace(conversation), Root: root,
+			ChatID: addr.ChatID, ThreadID: addr.ThreadID,
+		})
+		if err != nil {
+			p.logger().Warn("pushed report not stored; it is kept in memory alone and a restart forgets it",
+				"conversation", conversation, "root", root, "key", addr.Key(), "err", err)
+		}
+	}
+	return store, rollback
+}
+
+// unkeepMemory removes the report numbered seq from conversation's in-memory
+// cache after a post that pre-recorded it failed to go out, restoring evicted
+// when the append shifted the oldest report off at the per-conversation cap.
+func (p *pushedReports) unkeepMemory(conversation string, seq uint64, evicted *pushedReport) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	posts := p.byConversation[conversation]
+	idx := -1
+	for i := len(posts) - 1; i >= 0; i-- {
+		if posts[i].seq == seq {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
 		return
 	}
-	p.mu.Lock()
-	p.dropMissLocked(addr.Key())
-	p.dropHitLocked(addr.Key())
-	p.mu.Unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), reportRowTimeout)
-	defer cancel()
-	err := p.durable.PutReport(ctx, &lib.ReportRecord{
-		Text: text, Source: lib.ReportSourceRelay, PostedAt: postedAt,
-		Conversation: strings.TrimSpace(conversation), Root: root,
-		ChatID: addr.ChatID, ThreadID: addr.ThreadID,
-	})
-	if err != nil {
-		p.logger().Warn("pushed report not stored; it is kept in memory alone and a restart forgets it",
-			"conversation", conversation, "root", root, "key", addr.Key(), "err", err)
+	p.bytes -= len(posts[idx].text)
+	posts = slices.Delete(posts, idx, idx+1)
+	if evicted != nil && len(posts) < pushedReportsPerConversation && (len(posts) == 0 || evicted.seq < posts[0].seq) {
+		posts = append([]pushedReport{*evicted}, posts...)
+		p.bytes += len(evicted.text)
 	}
+	if len(posts) == 0 {
+		p.forgetLocked(conversation)
+		return
+	}
+	p.byConversation[conversation] = posts
 }
 
 // keepLocked appends a report to conversation's and forgets what the bounds
