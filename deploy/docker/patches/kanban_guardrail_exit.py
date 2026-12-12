@@ -275,6 +275,18 @@ No board write reaches chat without feeding the guard: ``commented`` is not a
 kind the notifier posts. The ``crashed`` event the charge writes is, and it is
 what tells the thread the run failed.
 
+The comment names the reason when there is one. ``_init_agent`` catches the
+exception that refused the agent (a context window below Hermes' minimum, a
+bad model name) and prints it to the worker's log only; the image's edit to
+its ``except`` keeps it on the CLI object, and ``no_turn_comment`` puts its
+text, its lines joined into one, redacted and clipped (``init_error_text``),
+in the comment. Before
+that, every no-turn comment said "agent init or runtime credentials
+unresolved", the platform agent relayed it, and a user chased credentials for
+a stale context-window cache (gke-labs/kube-agents#8943). A credentials
+failure raises nothing there (``_ensure_runtime_credentials`` returns
+``False``), so its comment keeps the generic text.
+
 The fifth fix: an exhausted budget threw its summary away (2026-11-06)
 ----------------------------------------------------------------------
 Thirteen of sixteen blocked cards in one customer evaluation died on the
@@ -502,12 +514,29 @@ NO_TURN_ERROR = (
     "left on the card carries details"
 )
 
-#: The comment left on a card when a worker exits before any turn ran.
+#: The comment left on a card when a worker exits before any turn ran and
+#: no init error was caught (a credentials failure raises none).
 NO_TURN_COMMENT = (
     "Run {run} ended before any turn ran (agent init or runtime credentials "
     "unresolved). The run counts as a failure toward the card's retry limit, "
     "and the worker exited with code {code}."
 )
+
+#: The comment when ``_init_agent`` caught the exception that refused the agent.
+NO_TURN_INIT_ERROR_COMMENT = (
+    "Run {run} ended before any turn ran: the agent failed to initialize: "
+    "{reason} The run counts as a failure toward the card's retry limit, and "
+    "the worker exited with code {code}."
+)
+
+#: The CLI attribute the image's ``_init_agent`` edit leaves the exception on.
+INIT_ERROR_ATTR = "_kube_agent_init_error"
+
+#: How much of the init error's text the comment carries, after redaction.
+INIT_ERROR_MAX_CHARS = 400
+
+#: What ends a clipped init error.
+INIT_ERROR_ELLIPSIS = "..."
 
 NO_TURN_COMMENT_AUTHOR = DETECTOR
 
@@ -1260,12 +1289,40 @@ def close_failed_chat_turn(
     return code
 
 
-def no_turn_comment(*, run_id, exit_code) -> str:
+def _default_redact(text: str) -> str:
+    from agent.redact import redact_sensitive_text
+
+    return redact_sensitive_text(text, force=True, redact_url_credentials=True)
+
+
+def init_error_text(error, *, redact=None) -> str:
+    """``error``'s text as one redacted, clipped line for a card comment; "" when
+    there is nothing to say or redaction is unavailable, so the comment never
+    carries unredacted text."""
+    if error is None:
+        return ""
+    lines = [line.strip() for line in str(error).splitlines() if line.strip()]
+    if not lines:
+        return ""
+    try:
+        text = (redact or _default_redact)(" ".join(lines))
+    except Exception:
+        logger.debug("init error redaction failed; comment carries no reason", exc_info=True)
+        return ""
+    if len(text) > INIT_ERROR_MAX_CHARS:
+        text = text[: INIT_ERROR_MAX_CHARS - len(INIT_ERROR_ELLIPSIS)].rstrip() + INIT_ERROR_ELLIPSIS
+    return text
+
+
+def no_turn_comment(*, run_id, exit_code, init_error=None, redact=None) -> str:
     """The comment body for a no-turn worker: run, reason, exit code."""
-    return NO_TURN_COMMENT.format(
-        run=run_id if run_id is not None else "?",
-        code=exit_code,
-    )
+    run = run_id if run_id is not None else "?"
+    reason = init_error_text(init_error, redact=redact)
+    if reason:
+        if not reason.endswith((".", "!", "?")):
+            reason += "."
+        return NO_TURN_INIT_ERROR_COMMENT.format(run=run, reason=reason, code=exit_code)
+    return NO_TURN_COMMENT.format(run=run, code=exit_code)
 
 
 def record_no_turn(
@@ -1305,10 +1362,13 @@ def close_no_turn_chat(
     goal_mode=None,
     cron_run=None,
     delegated_child=None,
+    init_error=None,
+    redact=None,
 ):
     """The single-query exit site: settle a kanban worker whose chat() ran no
     turn and return the exit code (1). Returns None for non-kanban workers or
-    cards that belong to somebody else.
+    cards that belong to somebody else. ``init_error`` is the exception
+    ``_init_agent`` caught, if any; the comment names it.
     """
     env = os.environ if environ is None else environ
     task_id = env.get(TASK_ENV)
@@ -1339,6 +1399,8 @@ def close_no_turn_chat(
             comment=no_turn_comment(
                 run_id=run_id,
                 exit_code=code,
+                init_error=init_error,
+                redact=redact,
             ),
             author=env.get(PROFILE_ENV) or NO_TURN_COMMENT_AUTHOR,
             connect=connect,
