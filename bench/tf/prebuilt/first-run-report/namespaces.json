@@ -1,0 +1,5 @@
+{
+  "variables": {
+    "workload_namespace": "eval-first-run"
+  }
+}

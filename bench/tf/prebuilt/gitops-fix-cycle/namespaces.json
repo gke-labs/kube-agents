@@ -1,0 +1,18 @@
+{
+  "namespaces": [
+    "argocd"
+  ],
+  "tasks": {
+    "b-0011": [
+      "edge",
+      "payments",
+      "ledger"
+    ],
+    "b-0022b": [
+      "storefront"
+    ],
+    "b-0022b-pinned-base": [
+      "storefront"
+    ]
+  }
+}
