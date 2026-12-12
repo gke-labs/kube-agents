@@ -4106,6 +4106,48 @@ def test_a_status_turn_connection_drop_is_retried_the_same_way(
     assert recorded_pf_resets == [stub_agent.server_address[1]]
 
 
+class _ForwardThatDies:
+    """This run's ``kubectl port-forward``, live until ``dead()`` says it has exited."""
+
+    def __init__(self, dead: Callable[[], bool]) -> None:
+        self.dead = dead
+
+    def poll(self) -> int | None:
+        return 1 if self.dead() else None
+
+    def terminate(self) -> None:
+        pass
+
+    def wait(self, timeout: float | None = None) -> int:
+        return 1
+
+
+def test_a_forward_that_dies_between_turns_sends_no_status_turn_to_whoever_took_the_port(
+    stub_agent: _StubAgentServer, instant_polls: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """This run's forward exits after the opening turn, and the stub left on
+    the port is now another session's listener. The first status turn and the
+    session lookup go out with no respawn before them, so the request itself
+    must refuse the port: nothing more carries the token there, and the run
+    ends infrastructure rather than an errored answer."""
+    port = stub_agent.server_address[1]
+    monkeypatch.delenv("AGENT_URL")
+    monkeypatch.setenv("AGENT_LOCAL_PORT", str(port))
+    monkeypatch.setitem(harness._PF_PROCESSES, port, _ForwardThatDies(lambda: bool(stub_agent.requests)))  # type: ignore[arg-type]
+    monkeypatch.setattr(harness, "_PF_SPAWNED", {port})
+    spawned: list[list[str]] = []
+    monkeypatch.setattr(harness.subprocess, "Popen", lambda cmd, **kwargs: spawned.append(cmd))
+    stub_agent.turns = [_create_turn(), _show_turn("done", body=_RCA_RESULT)]
+
+    result = KubeAgentsHarness().run("Find the root cause.")
+
+    assert len(stub_agent.requests) == 1
+    assert stub_agent.get_auths == []
+    assert result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert _RCA_RESULT not in result.output
+    assert spawned == []
+
+
 def test_a_failed_respawn_mid_wait_is_absorbed_and_the_run_still_ends_infra(
     stub_agent: _StubAgentServer, owned_tunnel: None, instant_polls: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
