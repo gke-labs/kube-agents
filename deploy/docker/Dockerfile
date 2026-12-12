@@ -3148,6 +3148,11 @@ COPY --chown=hermes:hermes agents/tse/ /opt/tse-template/
 # too. The module loads the bench's shell reader when it is imported, and the
 # assert fails the build when that reader is not the copy in
 # /opt/defaults/scripts.
+#
+# The masked_log.py run rides along for the layer budget too. It starts a
+# child the way the entrypoint starts the session store's server, and fails the
+# build if the child's output reaches the log without the real redactor's
+# masking, or does not reach it at all.
 COPY deploy/shared/defaults/config.yaml /tmp/platform-config/base.yaml
 COPY agents/platform/config.yaml \
      deploy/docker/merge_configs.py \
@@ -3172,6 +3177,10 @@ assert cfg.get('agent', {}).get('max_turns') == 150, 'worker iteration budget lo
     cd /opt/hermes && PYTHONPATH=/opt/defaults/scripts /opt/hermes/.venv/bin/python3 -c "\
 import worker_transcript as w; \
 assert w.SHELL_READER_PATH == '/opt/defaults/scripts/shell_words.py', 'shell reader loaded from %r' % w.SHELL_READER_PATH" && \
+    cd /opt/hermes && PYTHONPATH=/opt/defaults/scripts /opt/hermes/.venv/bin/python3 /opt/defaults/scripts/masked_log.py /tmp/platform-config/masked.log -- \
+        /opt/hermes/.venv/bin/python3 -c "print('token ya29.' + 'A' * 40 + ' masked-log-check')" && \
+    grep -q 'masked-log-check' /tmp/platform-config/masked.log && \
+    ! grep -qE 'ya29\.[A-Za-z0-9_.-]{20,}' /tmp/platform-config/masked.log && \
     rm -rf /tmp/platform-config
 
 # Plugins land in the shared plugin root regardless of which profile owns them —

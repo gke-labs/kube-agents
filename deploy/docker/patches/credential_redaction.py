@@ -459,6 +459,250 @@ def install_or_report() -> bool:
         return False
 
 
+
+# --- Raw server output on its way to a log file ------------------------------
+#
+# Two files under ``logs/`` take a child process's output straight from its
+# file descriptor, with no logging formatter in the way: ``mcp-stderr.log``,
+# which upstream's ``tools/mcp_tool_config.py`` hands to every stdio MCP
+# server as its stderr, and ``session_kv_server.log``, which the session store
+# writes. :func:`open_masked_log` and :func:`pump_masked` put the same
+# ``force=True`` redactor between that output and the file. A child still gets
+# a real descriptor (the write end of a pipe); a thread in the reading process
+# masks what arrives, one line at a time, and appends it.
+#
+# The reader must never stop reading, because a writer whose pipe fills blocks
+# on its next write, and these writers are servers. Any failure to mask or to
+# write switches the pump to dropping: it writes one warning line, if it still
+# can, and goes on draining without writing. Nothing is ever written unmasked.
+
+#: How much the pump reads from the pipe at once.
+PUMP_READ_BYTES = 64 * 1024
+
+#: Written once to the log, in place of output, when masking or writing fails.
+PUMP_DROPPING_LINE = (
+    "kube-agents: output masking failed; dropping the rest of this output\n"
+)
+
+#: Logged when :func:`open_masked_log` cannot set up the pipe; the caller falls
+#: back to discarding the output, not to writing it raw.
+PUMP_SETUP_FAILURE_PREFIX = "kube-agents: could not start output masking for "
+
+#: The head and tail of a PEM private key. Upstream's ``_PRIVATE_KEY_RE`` masks
+#: a block only when it sees both in one text, and this pump sees one line at
+#: a time, so it drops the block's lines itself.
+#: The key type between BEGIN and PRIVATE KEY is bounded (``RSA``, ``EC``,
+#: ``ENCRYPTED``, ``OPENSSH`` are all short), so a marker always fits inside
+#: :data:`_PEM_MARKER_HOLD` and the line cap can be kept from splitting one.
+_PEM_KEY_TYPE_MAX = 40
+_PEM_BEGIN_HEAD = "-----BEGIN"
+_PEM_BEGIN_RE = re.compile(r"-----BEGIN[A-Z ]{0,%d}PRIVATE KEY-----" % _PEM_KEY_TYPE_MAX)
+_PEM_END_RE = re.compile(r"-----END[A-Z ]{0,%d}PRIVATE KEY-----" % _PEM_KEY_TYPE_MAX)
+PEM_REDACTED = "[REDACTED PRIVATE KEY]"
+#: A BEGIN line with no END within this many lines stops dropping, so a stray
+#: BEGIN cannot silence the rest of the log.
+PEM_MAX_LINES = 200
+
+#: How far back from the cap a piece's end may move so that it doesn't cut a
+#: ``-----BEGIN ... PRIVATE KEY-----`` marker in two: longer than the longest
+#: marker the pattern above admits.
+_PEM_MARKER_HOLD = len("-----BEGIN") + _PEM_KEY_TYPE_MAX + len("PRIVATE KEY-----") + 8
+
+
+def _piece_end(pending: str) -> int:
+    """Where to cut a held line that passed the cap: at the cap, or earlier, at
+    the start of a ``-----BEGIN ... PRIVATE KEY-----`` marker the cap would
+    split or that may still be arriving, so the marker goes whole into the next
+    piece. A marker is shorter than :data:`_PEM_MARKER_HOLD`, so one that
+    crosses the cap starts inside the last that many characters before it."""
+    k = MAX_PENDING_CHARS - _PEM_MARKER_HOLD
+    while True:
+        k = pending.find("-", k, MAX_PENDING_CHARS)
+        if k < 0:
+            return MAX_PENDING_CHARS
+        head = pending[k : k + len(_PEM_BEGIN_HEAD)]
+        if not _PEM_BEGIN_HEAD.startswith(head):
+            k += 1
+            continue
+        match = _PEM_BEGIN_RE.match(pending, k)
+        if match is not None:
+            if match.end() > MAX_PENDING_CHARS:
+                return k
+            k = match.end()
+            continue
+        if len(pending) - k < _PEM_MARKER_HOLD:
+            return k  # a marker's start, its end not here yet
+        k += 1
+
+class MaskingLineWriter:
+    """Masks text fed in arbitrary pieces, a line at a time, onto ``sink``.
+
+    Holds a partial line until its newline, or until it passes
+    :data:`MAX_PENDING_CHARS`, as :class:`RedactingTextStream` does. Lines
+    inside a PEM private key block are dropped and the block is written as
+    :data:`PEM_REDACTED`. Not thread-safe: one pump owns one writer.
+    """
+
+    def __init__(self, sink: TextIO, redact: Redactor) -> None:
+        self._sink = sink
+        self._redact = redact
+        self._pending = ""
+        self._pem_lines = -1  # -1: outside a key block
+
+    def feed(self, text: str) -> None:
+        self._pending += text
+        head, sep, tail = self._pending.rpartition(LINE_TERMINATOR)
+        out: list[str] = []
+        if sep:
+            self._pending = tail
+            block = head + sep
+            if self._pem_lines < 0 and "PRIVATE KEY-----" not in block:
+                out.append(self._redact(block))
+            else:
+                for line in block.split(LINE_TERMINATOR)[:-1]:
+                    out.append(self._mask(line + LINE_TERMINATOR))
+        while len(self._pending) > MAX_PENDING_CHARS:
+            cut = _piece_end(self._pending)
+            piece = self._pending[:cut]
+            self._pending = self._pending[cut:]
+            out.append(self._mask(piece))
+        self._write("".join(out))
+
+    def close(self) -> None:
+        if self._pending:
+            piece, self._pending = self._pending, ""
+            self._write(self._mask(piece))
+
+    def _write(self, text: str) -> None:
+        if text:
+            self._sink.write(text)
+            self._sink.flush()
+
+    def _mask(self, line: str) -> str:
+        """``line`` masked, with every private key block in it, or begun or
+        ended by it, replaced; a line may close one block and open another."""
+        newline = LINE_TERMINATOR if line.endswith(LINE_TERMINATOR) else ""
+        out: list[str] = []
+        pos = 0
+        opened_here = False
+        while True:
+            if self._pem_lines >= 0:
+                end = _PEM_END_RE.search(line, pos)
+                if end is None:
+                    if not opened_here:  # the BEGIN line isn't one of the block's lines
+                        self._pem_lines += 1
+                    if self._pem_lines >= PEM_MAX_LINES:
+                        self._pem_lines = -1
+                    # The block's line is dropped; the line's own end stays
+                    # only where something before the block was written.
+                    return "".join(out) + (newline if out else "")
+                self._pem_lines = -1
+                pos = end.end()
+                continue
+            begin = _PEM_BEGIN_RE.search(line, pos)
+            if begin is None:
+                rest = line[pos:]
+                if pos and not rest.strip():
+                    return "".join(out) + newline
+                out.append(self._redact(rest))
+                return "".join(out)
+            out.append(self._redact(line[pos : begin.start()]) + PEM_REDACTED)
+            self._pem_lines = 0
+            opened_here = True
+            pos = begin.end()
+
+def pump_masked(fd: int, sink: TextIO, redact: Redactor | None = None) -> None:
+    """Read ``fd`` to end of file, masking each line onto ``sink``.
+
+    Returns at end of file, or when ``fd`` can no longer be read. A failure to
+    mask or write never stops the reading: the pump writes
+    :data:`PUMP_DROPPING_LINE` once and discards everything after it.
+    """
+    import codecs
+
+    decoder = codecs.getincrementaldecoder("utf-8")(BINARY_DECODE_ERRORS)
+    writer: MaskingLineWriter | None = None
+    dropping = False
+    try:
+        writer = MaskingLineWriter(sink, redact if redact is not None else _forced_redactor())
+    except Exception:  # noqa: BLE001 - the redactor would not load
+        dropping = _start_dropping(sink)
+    while True:
+        try:
+            chunk = os.read(fd, PUMP_READ_BYTES)
+        except InterruptedError:
+            continue
+        except OSError:
+            # The descriptor itself is gone (EBADF, EIO): nothing more can be
+            # read, so writers on it may block. Said, since it can't be fixed here.
+            logging.getLogger(__name__).warning(
+                "kube-agents: output masking stopped: the pipe can no longer be read", exc_info=True
+            )
+            break
+        if dropping:
+            if not chunk:
+                break
+            continue
+        try:
+            if chunk:
+                writer.feed(decoder.decode(chunk))
+            else:
+                writer.feed(decoder.decode(b"", final=True))
+                writer.close()
+                break
+        except Exception:  # noqa: BLE001 - keep draining whatever went wrong
+            dropping = _start_dropping(sink)
+            if not chunk:
+                break
+
+
+def _start_dropping(sink: TextIO) -> bool:
+    logging.getLogger(__name__).warning(PUMP_DROPPING_LINE.strip(), exc_info=True)
+    try:
+        sink.write(PUMP_DROPPING_LINE)
+        sink.flush()
+    except Exception:  # noqa: BLE001, S110 - the warning above is logged already
+        pass
+    return True
+
+
+def open_masked_log(path, redact: Redactor | None = None) -> TextIO:
+    """A line-buffered text stream with a real descriptor whose output reaches
+    ``path`` masked.
+
+    The stream is the write end of a pipe; a daemon thread runs
+    :func:`pump_masked` on the read end and appends to ``path``. Raises, after
+    logging a warning, when the pipe or the thread cannot be set up: the
+    caller then discards the output instead of writing it raw.
+    """
+    sink = None
+    read_fd = write_fd = -1
+    try:
+        redactor = redact if redact is not None else _forced_redactor()
+        sink = open(path, "a", encoding="utf-8", errors=BINARY_DECODE_ERRORS, buffering=1)
+        read_fd, write_fd = os.pipe()
+        thread = threading.Thread(
+            target=pump_masked,
+            args=(read_fd, sink, redactor),
+            name=f"kube-agents-mask:{os.path.basename(str(path))}",
+            daemon=True,
+        )
+        thread.start()
+        read_fd = -1  # the pump's now; it closes nothing, and neither may we
+        return os.fdopen(write_fd, "w", encoding="utf-8", errors=BINARY_DECODE_ERRORS, buffering=1)
+    except Exception as exc:
+        logging.getLogger(__name__).warning("%s%s: %r", PUMP_SETUP_FAILURE_PREFIX, path, exc)
+        for fd in (read_fd, write_fd):
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:  # noqa: S110 - already closed
+                    pass
+        if sink is not None:
+            sink.close()
+        raise
+
+
 # --- The operator's rules, on disk (issue #1985) -----------------------------
 #
 # ``litellm.redaction`` masks or pseudonymises IP literals and operator-named
