@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	adkmodel "google.golang.org/adk/v2/model"
 	"google.golang.org/genai"
@@ -85,6 +86,82 @@ func TestANegativeTurnCapIsRefused(t *testing.T) {
 	res := evs[len(evs)-1]
 	if res.Type != coreagentwire.TypeResult || !res.Failed || f.n != 0 {
 		t.Errorf("result %+v after %d model calls, want a refusal before any", res, f.n)
+	}
+}
+
+// A negative deadline is refused, not read as none.
+func TestANegativeDeadlineIsRefused(t *testing.T) {
+	f := &fakeLLM{}
+	prev := newModel
+	newModel = func(context.Context, string, bool) (adkmodel.LLM, error) { return f, nil }
+	t.Cleanup(func() { newModel = prev })
+	evs := runTurnFailing(t, coreagentwire.Envelope{Message: "hi", DeadlineSeconds: -5})
+	res := evs[len(evs)-1]
+	if res.Type != coreagentwire.TypeResult || !res.Failed || f.n != 0 {
+		t.Errorf("result %+v after %d model calls, want a refusal before any", res, f.n)
+	}
+}
+
+// Budget instruction states the turn's hard limits when advertised, and the
+// late wrap-up notice fires at most once at 80% of MaxTurns.
+func TestTheBudgetInstructionAndSingleLateTurnNotice(t *testing.T) {
+	if got := budgetInstruction(0, 0); got != "" {
+		t.Fatalf("budgetInstruction(0, 0) = %q, want empty", got)
+	}
+	if got := budgetInstruction(90, 1770); !strings.Contains(got, "90 model calls") || !strings.Contains(got, "1770 seconds") {
+		t.Fatalf("budgetInstruction(90, 1770) = %q, want both limits", got)
+	}
+
+	pl, err := turnCapPlugin(10, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	noticeCalls := []int{}
+	for call := 1; call <= 10; call++ {
+		req := &adkmodel.LLMRequest{Config: &genai.GenerateContentConfig{SystemInstruction: genai.NewContentFromText("base", genai.RoleUser)}}
+		if _, err := pl.BeforeModelCallback()(nil, req); err != nil {
+			t.Fatalf("call %d unexpected error: %v", call, err)
+		}
+		for _, p := range req.Config.SystemInstruction.Parts {
+			if strings.Contains(p.Text, "Budget notice:") {
+				noticeCalls = append(noticeCalls, call)
+			}
+		}
+	}
+	if len(noticeCalls) != 1 || noticeCalls[0] != 8 {
+		t.Fatalf("late budget notice fired on calls %v, want once on call [8]", noticeCalls)
+	}
+}
+
+// The late wrap-up notice also fires once when 80% of the wall-clock deadline
+// has elapsed, even when MaxTurns has not been approached.
+func TestTheLateNoticeFiresOnceAtEightyPercentOfDeadline(t *testing.T) {
+	now := time.Unix(1000, 0)
+	prev := budgetNow
+	budgetNow = func() time.Time { return now }
+	t.Cleanup(func() { budgetNow = prev })
+
+	pl, err := turnCapPlugin(0, 100*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var noticeCalls []int
+	for i, step := range []time.Duration{0, 50 * time.Second, 80 * time.Second, 95 * time.Second} {
+		now = time.Unix(1000, 0).Add(step)
+		req := &adkmodel.LLMRequest{}
+		if _, err := pl.BeforeModelCallback()(nil, req); err != nil {
+			t.Fatalf("step %d unexpected error: %v", i, err)
+		}
+		if req.Config != nil && req.Config.SystemInstruction != nil {
+			for _, p := range req.Config.SystemInstruction.Parts {
+				if strings.Contains(p.Text, "Budget notice:") {
+					noticeCalls = append(noticeCalls, i)
+				}
+			}
+		}
+	}
+	if len(noticeCalls) != 1 || noticeCalls[0] != 2 {
+		t.Fatalf("deadline notice fired on steps %v, want once on step [2]", noticeCalls)
 	}
 }
 
