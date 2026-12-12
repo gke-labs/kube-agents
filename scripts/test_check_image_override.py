@@ -116,7 +116,10 @@ class MainTest(unittest.TestCase):
         rc, _, err = _main(["--agent-image", f"{AR}/platform-agent:t1", "--sandbox-image", f"{AR}/agent-sandbox:t1"], runner)
         self.assertEqual(rc, 1)
         self.assertIn(f"MISSING shell sandbox: {AR}/agent-sandbox:t1", err)
-        self.assertIn("spec.harness.experimental.shellSandbox.image", err)
+        self.assertIn("spec.harness.experimental.shellSandbox.image: <repository>:<tag>", err)
+        # The sandbox is a CR field, not a chart value: its fix is not a --set-string flag.
+        [line] = [line for line in err.splitlines() if line.startswith("MISSING shell sandbox")]
+        self.assertNotIn("--set-string", line)
 
     def test_a_sandbox_pin_to_an_existing_image_passes(self):
         runner = FakeRunner(existing={f"{AR}/credential-proxy:t1", f"{AR}/hermes-bridge:t1", f"{AR}/agent-sandbox:t1"})

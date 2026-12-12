@@ -33,6 +33,7 @@ CR_RESOURCE = "platformagents.kubeagents.x-k8s.io"
 # a missing image; every other lookup prints nothing, which the image check reads as "not checked".
 STUB_GCLOUD = """#!/usr/bin/env bash
 printf '%s\\n' "$*" >> "$GCLOUD_CALLS"
+printf 'gcloud %s\\n' "$*" >> "$ALL_CALLS"
 case "$*" in
   "config get-value project"*) echo "dev-project" ;;
   "artifacts docker images describe "*)
@@ -45,19 +46,36 @@ exit 0
 # No CRD unless STUB_WITH_CRD=1, so by default the Deployment path is the only one that moves the
 # image; `set image` answers with the exit code the test chooses. With the CRD, the PlatformAgent
 # list is $STUB_CRS (one `ns:name[:pin]` per line); the sandbox StatefulSet's template answers
-# with the next line of $STUB_STS_IMAGES on each read (the last one repeats), and its pod with
-# $STUB_POD_IMAGE, or the template's last answer when unset.
+# with the next line of $STUB_STS_IMAGES on each read (the last one repeats) or, when that is
+# unset, with the sandbox image of the last merge patch, as an operator that has reconciled it;
+# its pod answers with $STUB_POD_IMAGE, or the template's answer when unset.
 STUB_KUBECTL = """#!/usr/bin/env bash
 printf '%s\\n' "$*" >> "$KUBECTL_CALLS"
+printf 'kubectl %s\\n' "$*" >> "$ALL_CALLS"
 case "$*" in
-  "config current-context"*) echo "gke_dev-project_us-east4_dev-cluster" ;;
+  "config current-context"*) echo "${STUB_CONTEXT:-gke_dev-project_us-east4_dev-cluster}" ;;
   "get crd"*) [ "${STUB_WITH_CRD:-0}" -eq 1 ] || exit 1 ;;
+  "patch "*"--type=json"*)
+    if [ "${STUB_JSON_PATCH_EXIT:-0}" -ne 0 ]; then
+      echo 'Error from server (Forbidden): platformagents is forbidden' >&2
+      exit "$STUB_JSON_PATCH_EXIT"
+    fi ;;
   "get platformagents.kubeagents.x-k8s.io -A"*) printf '%b\\n' "${STUB_CRS:-}" ;;
   "get statefulset "*)
-    reads=$(grep -c '^get statefulset ' "$KUBECTL_CALLS")
-    printf '%b\\n' "$STUB_STS_IMAGES" | sed -n "${reads}p;\\$p" | head -n 1 ;;
+    if [ -n "${STUB_STS_IMAGES:-}" ]; then
+      reads=$(grep -c '^get statefulset ' "$KUBECTL_CALLS")
+      printf '%b\\n' "$STUB_STS_IMAGES" | sed -n "${reads}p;\\$p" | head -n 1
+    else
+      grep -o '"shellSandbox":{"image":"[^"]*"' "$KUBECTL_CALLS" | tail -n 1 | sed 's/.*"image":"//; s/"$//'
+    fi ;;
   "get pod "*)
-    printf '%s\\n' "${STUB_POD_IMAGE:-$(printf '%b\\n' "$STUB_STS_IMAGES" | tail -n 1)}" ;;
+    if [ -n "${STUB_POD_IMAGE:-}" ]; then
+      printf '%s\\n' "$STUB_POD_IMAGE"
+    elif [ -n "${STUB_STS_IMAGES:-}" ]; then
+      printf '%b\\n' "$STUB_STS_IMAGES" | tail -n 1
+    else
+      grep -o '"shellSandbox":{"image":"[^"]*"' "$KUBECTL_CALLS" | tail -n 1 | sed 's/.*"image":"//; s/"$//'
+    fi ;;
   "get deployments -A"*)
     echo "kubeagents-system:platform-agent-gateway"
     [ "${STUB_WITH_CALLOUT:-0}" -eq 1 ] && echo "kubeagents-system:platform-agent-a2a-callout" ;;
@@ -132,6 +150,7 @@ class DevRebuildAgentReportsTest(unittest.TestCase):
         self.gcloud_calls = self.root / "gcloud-calls.log"
         self.docker_calls = self.root / "docker-calls.log"
         self.sleep_calls = self.root / "sleep-calls.log"
+        self.all_calls = self.root / "all-calls.log"
         self.env = {
             **{k: v for k, v in os.environ.items() if k in ("TMPDIR", "LANG", "LC_ALL")},
             "PATH": f"{stub_bin}:/usr/bin:/bin",
@@ -143,6 +162,7 @@ class DevRebuildAgentReportsTest(unittest.TestCase):
             "GCLOUD_CALLS": str(self.gcloud_calls),
             "DOCKER_CALLS": str(self.docker_calls),
             "SLEEP_CALLS": str(self.sleep_calls),
+            "ALL_CALLS": str(self.all_calls),
         }
 
     def run_script(self, *args, set_image_exit=0, with_callout=False, get_deployment_exit=0, extra_env=None):
@@ -338,6 +358,28 @@ class DevRebuildAgentReportsTest(unittest.TestCase):
         self.assertIn("New shell sandbox image pinned:", proc.stdout)
         self.assertIn("--clear-sandbox-pin", proc.stdout)
 
+    def sandbox_waits(self) -> list[list[str]]:
+        return [call.split()[:3] for call in self.calls.read_text().splitlines() if call.startswith(("patch ", "get statefulset", "rollout status", "get pod"))]
+
+    def test_the_redeploy_waits_for_the_sandbox_to_run_the_pinned_image(self):
+        proc = self.run_script("platform", extra_env=self.crd_env("kubeagents-system:platform-agent"))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        waits = self.sandbox_waits()
+        self.assertEqual(waits[0], ["patch", CR_RESOURCE, "platform-agent"])
+        self.assertEqual(waits[-2:], [["rollout", "status", "statefulset/platform-agent-shell"], ["get", "pod", "platform-agent-shell-0"]])
+        self.assertTrue(waits[1:-2] and all(w == ["get", "statefulset", "platform-agent-shell"] for w in waits[1:-2]), waits)
+
+    def test_the_redeploy_fails_when_the_sandbox_never_takes_the_pinned_image(self):
+        proc = self.run_script("platform", extra_env=self.crd_env("kubeagents-system:platform-agent", STUB_STS_IMAGES=self.RELEASED))
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("platform-agent-shell", proc.stdout + proc.stderr)
+        self.assertFalse([c for c in self.calls.read_text().splitlines() if c.startswith("rollout status")])
+        self.assertNotIn("image pinned", proc.stdout)
+
+    def test_the_redeploy_fails_when_the_sandbox_pod_runs_another_image(self):
+        proc = self.run_script("platform", extra_env=self.crd_env("kubeagents-system:platform-agent", STUB_POD_IMAGE=self.RELEASED))
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
     def test_a_missing_sandbox_image_stops_the_redeploy_before_any_patch(self):
         proc = self.run_script(
             "platform", extra_env=self.crd_env("kubeagents-system:platform-agent", STUB_GCLOUD_MISSING="agent-sandbox")
@@ -387,7 +429,8 @@ class DevRebuildAgentReportsTest(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
     def test_clearing_leaves_a_pin_the_rebuild_did_not_write(self):
-        for pin in (f"{REGISTRY}/agent-sandbox:0.56.0", "mirror.example/agent-sandbox:v1"):
+        # A dev tag on another image is not a sandbox pin this script wrote either.
+        for pin in (f"{REGISTRY}/agent-sandbox:0.56.0", "mirror.example/agent-sandbox:v1", f"{REGISTRY}/other-image:dev-20261211-000000"):
             with self.subTest(pin=pin):
                 self.calls.unlink(missing_ok=True)
                 proc = self.clear(f"kubeagents-system:platform-agent:{pin}", self.RELEASED)
@@ -409,6 +452,27 @@ class DevRebuildAgentReportsTest(unittest.TestCase):
         self.assertEqual(patch[1:5], [CR_RESOURCE, "platform-agent", "-n", "kubeagents-system"])
         self.assertIn("Cleared 1", proc.stdout)
         self.assertIn("left 1", proc.stdout)
+
+    def test_clearing_connects_to_the_cluster_before_it_patches(self):
+        # The current context is another cluster, so the connect step must fetch credentials.
+        self.clear(f"kubeagents-system:platform-agent:{self.PINNED}", self.RELEASED, STUB_CONTEXT="gke_other-project_us-east4_other")
+        calls = self.all_calls.read_text().splitlines()
+        connect = [i for i, c in enumerate(calls) if c.startswith("gcloud container clusters get-credentials")]
+        patch = [i for i, c in enumerate(calls) if c.startswith("kubectl patch ")]
+        self.assertTrue(connect and patch, calls)
+        self.assertLess(connect[0], patch[0])
+
+    def test_a_refused_pin_removal_fails_before_any_wait(self):
+        proc = self.clear(f"kubeagents-system:platform-agent:{self.PINNED}", self.RELEASED, STUB_JSON_PATCH_EXIT="1")
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertFalse([c for c in self.calls.read_text().splitlines() if c.startswith(("get statefulset", "rollout status", "get pod"))])
+
+    def test_a_dry_run_clear_changes_nothing_and_says_so(self):
+        proc = self.clear(f"kubeagents-system:platform-agent:{self.PINNED}", self.RELEASED, DRY_RUN="1")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self.patches() if self.calls.exists() else [], [])
+        self.assertIn("not read", proc.stdout)
+        self.assertNotIn("Cleared", proc.stdout)
 
     def test_clearing_with_no_crd_warns_and_patches_nothing(self):
         proc = self.run_script("platform", "--clear-sandbox-pin")
