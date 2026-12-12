@@ -89,7 +89,7 @@ ENV PYTHONDONTWRITEBYTECODE=1
 # take the newest version the base's sources (trixie, trixie-updates and
 # trixie-security) offer when the layer is built. A build that reuses this
 # layer from a cache (deploy/sandbox/cloudbuild.yaml passes --cache-from) gets
-# the versions of the day the layer was first built, until the base tag or
+# the versions of the day the layer was first built, until the base pin or
 # these lines change; the release build and the pull request build use no
 # cache.
 RUN apt-get update && \

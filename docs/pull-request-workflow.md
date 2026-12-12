@@ -306,7 +306,8 @@ digest, and leaves a pin that is current. Upstream builds the tags of the `pytho
 `distroless-static`, `golang` and `debian` entries again when their operating system packages get
 fixes, and the tag does not change: the new digest is the only signal, and the digest pin holds
 each image build to the old packages until the refresh moves it. Move such a pin with
-`crane digest <repository>:<tag>`, the `ARG` default of each Dockerfile, and `make docs-generate`. A
+`crane digest <repository>:<tag>`: write the digest to `images.json`, to the `ARG` default of each
+Dockerfile and to the two copies with the digest named above, then run `make docs-generate`. A
 Critical or High fix in a base image does not wait for the cadence: move the digest at once.
 [`image-pin-report.yml`](../.github/workflows/image-pin-report.yml) runs each Monday and lists in
 its job summary the age of each pin, a newer patch release or release line where the registry has
@@ -365,8 +366,9 @@ build accepts. The builder tag names a Go patch, so the images do not take a new
 themselves. On each Go patch release, move the `toolchain` line of every `go.mod`, the `golang` tag
 of `images.json` and each `GOLANG_VERSION` default together in one change;
 `tests/test_go_toolchain_floor.py` fails when they name different patches. Check first that the
-mirror the presubmit build pulls `golang` from has that tag at the digest of the pin
-(`crane digest mirror.gcr.io/library/golang:<tag>`). Raise the floor, and `_GO_FLOOR` in
+mirror the presubmit build pulls `golang` from serves the digest of the pin
+(`crane manifest mirror.gcr.io/library/golang@sha256:<digest>`). The build pulls by digest, so the
+tag of the mirror can be older and the build still passes. Raise the floor, and `_GO_FLOOR` in
 `tests/test_sandbox_yq_from_source.py`, in the same change when the patch corrects a finding that a
 scanner reports for yq. A kubectl bump also moves `KUBERNETES_TAR_SHA256` in each Dockerfile that
 has it: the sha256 of the `kubernetes.tar.gz` of that version, from the `.sha256` file beside it on
