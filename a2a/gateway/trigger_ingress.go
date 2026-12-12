@@ -633,7 +633,11 @@ func (g *Gateway) publishTriggerRun(ctx context.Context, rec *SessionRecord, s l
 	// worker to apply below its own (#8121).
 	taskRoute := *route
 	taskRoute.MaxTurns = s.MaxTurns
-	payload, err := submissionPayload(triggerTaskText(s), taskID, rec.ContextID, &taskRoute, false, g.profileTargetsParts(rec, entry, taskID)...)
+	extra := g.profileTargetsParts(rec, entry, taskID)
+	// A run of the project planner (its tick) carries the project records
+	// its prompt recalls, as a turn's task does (project_recall.go).
+	extra = append(extra, g.projectRecallParts(ctx, taskID, route.Profile, route.Scope, tier, s.Prompt, run.Capability != nil)...)
+	payload, err := submissionPayload(triggerTaskText(s), taskID, rec.ContextID, &taskRoute, false, extra...)
 	if err != nil {
 		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, "the task's message could not be built")
 	}
@@ -962,9 +966,10 @@ func triggerConversationKey(source string, s lib.ScheduleRef) string {
 // unpostableTrigger reports whether conversation is a trigger's own, which
 // no chat backend owns: the relay posts nothing there (a backend handed the
 // key would refuse it, or worse, read it as one of its own). A schedule's
-// result goes to the home channel, into a thread the gateway opened there,
-// or nowhere, by the record's Delivery (deliverScheduledReport, from
-// relayTerminal).
+// result goes to the home channel, to its schedule's destination, into a
+// thread the gateway opened in the home channel, or nowhere, by the record's
+// Delivery and the operator's destinations table (deliverScheduledReport,
+// from relayTerminal).
 func (g *Gateway) unpostableTrigger(conversation string) bool {
 	if !strings.HasPrefix(conversation, triggerConversationPrefix) {
 		return false

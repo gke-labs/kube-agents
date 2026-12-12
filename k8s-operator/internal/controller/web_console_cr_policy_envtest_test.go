@@ -42,7 +42,8 @@ var webConsoleCRPolicyFile = filepath.Join("..", "..", "config", "admission", "w
 const (
 	webConsoleCRPolicyNamespace = "web-console-cr-policy"
 	webConsoleCRPolicyAgent     = "platform-agent"
-	// The chart names the console's ServiceAccount `<release>-web-console`.
+	// The chart names the console's ServiceAccount `<agent>-web-console`
+	// (`<release>-web-console` before #9208); the policy matches the suffix.
 	webConsoleCRPolicyConsole = "kube-agents-web-console"
 	// How long the API server may take to start enforcing a policy it just stored.
 	webConsoleCRPolicyActivation = 30 * time.Second

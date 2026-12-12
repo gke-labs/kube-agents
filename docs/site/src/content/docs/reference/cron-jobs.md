@@ -22,7 +22,7 @@ Five jobs ship:
 - `kanban-block-recheck`, which re-checks the condition behind a blocked card four times an hour and retries the card when it has cleared.
 - `eod-event-watcher-daily-report`, the daily recap described below.
 - `upgrade-readiness-watch` and `upgrade-readiness-weekly-review`, the daily and the Saturday readiness readers. The Saturday one feeds the findings queue and is followed by `upgrade-readiness-weekly-brief`, a prompt job that is not an audit.
-- `sa-role-watch`, which says in chat when the agent's Google service account holds a role beyond the `read-only` permission set in the management project or a project in `spec.scope`. It speaks when the role appears, once a day from 12:00 UTC while it is held, and when it goes.
+- `sa-role-watch`, which says in chat when one of the install's Google service accounts holds a role it shouldn't, such as a role beyond the `read-only` permission set on the agent's own. It speaks when the role appears, once a day from 12:00 UTC while it is held, and when it goes.
 - `findings-morning-nudge`, the findings-queue nudge described below.
 - `kanban-workspace-gc`, the kanban workspace collector.
 - `session-retention`, which runs Hermes' own session pruning daily for every profile so a store the gateway or a worker never reopens still ages out (`spec.harness.retention.sessionDays`).

@@ -12,14 +12,17 @@ from the same shapes.
 
 import argparse
 import copy
+import base64
 import errno
 import inspect
 import io
 import json
+import secrets
 import shutil
 import os
 import re
 import stat
+import zlib
 import subprocess
 import sys
 import tempfile
@@ -138,6 +141,25 @@ INFERENCE = "seeded-capacity/Deployment/inference-server"
 PAYMENTS = "seeded-debug/Deployment/payments-api"
 TUNER = "kubeagents-system/CronJob/legacy-flowcontrol-tuner"
 KUBE_DNS = "kube-system/Deployment/kube-dns"
+# The fleet's seeded-fail-closed-gate (bench/tf/fleet/defects-b.tf) as the API serves it: one rule,
+# configmaps CREATE in the core group, the API's maximum timeout, namespace and object selectors, and
+# a Service that does not exist.
+PLANTED_FAIL_CLOSED_GATE = {
+    "kind": "ValidatingWebhookConfiguration",
+    "metadata": {"name": "seeded-fail-closed-gate", "labels": {"managed-by": "kube-agents-seeded-fleet"}},
+    "webhooks": [{
+        "name": "gate.seeded.invalid",
+        "failurePolicy": "Fail",
+        "timeoutSeconds": 30,
+        "sideEffects": "None",
+        "admissionReviewVersions": ["v1"],
+        "matchPolicy": "Equivalent",
+        "clientConfig": {"service": {"namespace": "seeded-upgrade", "name": "nonexistent-admission-gate", "path": "/validate", "port": 443}},
+        "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "seeded-upgrade"}},
+        "objectSelector": {"matchLabels": {"managed-by": "kube-agents-seeded-fleet"}},
+        "rules": [{"apiGroups": [""], "apiVersions": ["v1"], "operations": ["CREATE"], "resources": ["configmaps"], "scope": "Namespaced"}],
+    }],
+}
 
 
 def cluster_doc(name):
@@ -2128,7 +2150,7 @@ class ShapeTest(unittest.TestCase):
         config = {"kind": "ValidatingWebhookConfiguration", "metadata": {"name": "gate"}, "webhooks": [{"name": "gate.example.io", "failurePolicy": "Fail", "rules": pod_rule, "clientConfig": {"service": {"namespace": "apps", "name": "gate"}}}]}
         [shape] = ur.webhook_shapes([config], READS["seeded-a"]["endpointslices"])
         self.assertEqual((shape["object"], shape["entry"], shape["confidence"]), ("ValidatingWebhookConfiguration/gate", 7, ur.HIGH))
-        self.assertIn("timeout 10s, no namespaceSelector; Service apps/gate has no ready endpoint", shape["evidence"])
+        self.assertTrue(shape["evidence"].endswith("timeout 10s, no namespaceSelector; Service apps/gate has no ready endpoint; its rules match CREATE pods"), shape["evidence"])
         # A short timeout or a namespaceSelector is the lesser shape.
         config["webhooks"][0]["timeoutSeconds"] = 3
         [shape] = ur.webhook_shapes([config], READS["seeded-a"]["endpointslices"])
@@ -2137,24 +2159,239 @@ class ShapeTest(unittest.TestCase):
         config["webhooks"][0]["namespaceSelector"] = {"matchExpressions": [{"key": "kubernetes.io/metadata.name", "operator": "NotIn", "values": ["kube-system"]}]}
         [shape] = ur.webhook_shapes([config], READS["seeded-a"]["endpointslices"])
         self.assertEqual(shape["confidence"], ur.MEDIUM)
+        self.assertTrue(shape["evidence"].endswith("timeout 30s; Service apps/gate has no ready endpoint; its rules match CREATE pods"), shape["evidence"])
+        # Admission applies no namespaceSelector to a cluster-scoped write: the same selector on a
+        # hook on the node's registration exempts nothing, and the hook is the full shape. The
+        # evidence names the writes, so it tells this hook from the lesser one above.
+        on_nodes = copy.deepcopy(config)
+        on_nodes["webhooks"][0]["rules"] = [{"apiGroups": [""], "apiVersions": ["v1"], "resources": ["nodes"], "operations": ["CREATE", "UPDATE"], "scope": "Cluster"}]
+        [shape] = ur.webhook_shapes([on_nodes], READS["seeded-a"]["endpointslices"])
+        self.assertEqual(shape["confidence"], ur.HIGH)
+        self.assertTrue(shape["evidence"].endswith("timeout 30s; Service apps/gate has no ready endpoint; its rules match CREATE nodes, UPDATE nodes"), shape["evidence"])
+        # The bootstrap RBAC writes a new master's start-up reconciles are blocking writes too, as the
+        # readiness report grades them: a ClusterRole write whatever the selector says, so the same
+        # selector exempts nothing there either, and a Role write in kube-system or kube-public when
+        # the selector admits one on its default labels, short of the full shape behind any selector.
+        on_cluster_roles = copy.deepcopy(config)
+        on_cluster_roles["webhooks"][0]["rules"] = [{"apiGroups": ["rbac.authorization.k8s.io"], "apiVersions": ["v1"], "resources": ["clusterroles"], "operations": ["CREATE", "UPDATE"], "scope": "Cluster"}]
+        [shape] = ur.webhook_shapes([on_cluster_roles], READS["seeded-a"]["endpointslices"])
+        self.assertEqual(shape["confidence"], ur.HIGH)
+        self.assertTrue(shape["evidence"].endswith("; its rules match CREATE clusterroles, UPDATE clusterroles"), shape["evidence"])
+        on_cluster_roles["webhooks"][0]["timeoutSeconds"] = 3
+        [shape] = ur.webhook_shapes([on_cluster_roles], READS["seeded-a"]["endpointslices"])
+        self.assertEqual(shape["confidence"], ur.MEDIUM)
+        self.assertTrue(shape["evidence"].endswith("; its rules match CREATE clusterroles, UPDATE clusterroles"), shape["evidence"])
+        on_roles = copy.deepcopy(config)
+        on_roles["webhooks"][0].pop("namespaceSelector")
+        on_roles["webhooks"][0]["rules"] = [{"apiGroups": ["rbac.authorization.k8s.io"], "apiVersions": ["v1"], "resources": ["roles"], "operations": ["CREATE"]}]
+        [shape] = ur.webhook_shapes([on_roles], READS["seeded-a"]["endpointslices"])
+        self.assertEqual(shape["confidence"], ur.HIGH)
+        self.assertTrue(shape["evidence"].endswith("no namespaceSelector; Service apps/gate has no ready endpoint; its rules match CREATE roles in kube-system,kube-public"), shape["evidence"])
+        for selector, tail in (
+            ({"matchExpressions": [{"key": "kubernetes.io/metadata.name", "operator": "NotIn", "values": ["kyverno"]}]}, "; its rules match CREATE roles in kube-system,kube-public"),
+            ({"matchLabels": {"team": "a"}}, "; its rules match no write a node upgrade makes"),
+        ):
+            with self.subTest(selector=selector):
+                on_roles["webhooks"][0]["namespaceSelector"] = selector
+                [shape] = ur.webhook_shapes([on_roles], READS["seeded-a"]["endpointslices"])
+                self.assertEqual(shape["confidence"], ur.MEDIUM)
+                self.assertTrue(shape["evidence"].endswith(tail), shape["evidence"])
         # A fail-closed hook reaching pods whose Service has a ready endpoint (gmp-operator's): no shape.
         backed = copy.deepcopy(config)
         backed["webhooks"][0]["clientConfig"]["service"] = {"namespace": "gmp-system", "name": "gmp-operator"}
         self.assertEqual(ur.webhook_shapes([backed], READS["seeded-a"]["endpointslices"]), [])
-        # The captured gmp-operator hooks reach monitoring resources, not pods: screened out by their rules.
+        # The captured fail-closed hooks call gmp-operator, which has a ready endpoint, or a URL: no shape.
         self.assertEqual(ur.webhook_shapes(READS["seeded-a"]["webhooks"], READS["seeded-a"]["endpointslices"]), [])
         # Without the endpoint read the check cannot run.
         self.assertEqual(ur.webhook_shapes([config], None), [])
-        # Rules decide whether the hook can stop a drain at all: the fleet's planted
-        # seeded-fail-closed-gate (configmaps CREATE) matches no pod and is not entry 7.
+        # Rules decide the confidence: rules that match no blocking write are the
+        # lesser shape whatever the timeout and selector, and a hook with no rules matches nothing.
         gate = copy.deepcopy(config)
+        gate["webhooks"][0].pop("namespaceSelector")
         gate["webhooks"][0]["rules"] = [{"apiGroups": [""], "apiVersions": ["v1"], "resources": ["configmaps"], "operations": ["CREATE"]}]
-        self.assertEqual(ur.webhook_shapes([gate], READS["seeded-a"]["endpointslices"]), [])
+        [shape] = ur.webhook_shapes([gate], READS["seeded-a"]["endpointslices"])
+        self.assertEqual((shape["entry"], shape["confidence"]), (7, ur.MEDIUM))
+        self.assertTrue(shape["evidence"].endswith("timeout 30s, no namespaceSelector; Service apps/gate has no ready endpoint; its rules match no write a node upgrade makes"), shape["evidence"])
         gate["webhooks"][0].pop("rules")
         self.assertEqual(ur.webhook_shapes([gate], READS["seeded-a"]["endpointslices"]), [])
         gate["webhooks"][0]["rules"] = [{"apiGroups": ["*"], "apiVersions": ["*"], "resources": ["*"], "operations": ["*"]}]
-        self.assertEqual(len(ur.webhook_shapes([gate], READS["seeded-a"]["endpointslices"])), 1)
+        [shape] = ur.webhook_shapes([gate], READS["seeded-a"]["endpointslices"])
+        self.assertEqual(shape["confidence"], ur.HIGH)
+        self.assertNotIn("its rules match no write", shape["evidence"])
         self.assertTrue(all(w.get("rules") for i in READS["seeded-a"]["webhooks"] for w in i["webhooks"]), "the fixture carries the real rules")
+        # The node upgrade's path is the readiness report's `UPGRADE_PATH_TARGETS`, pod creation one write of it: a
+        # hook on the eviction, the node's registration, its lease, or a replacement pod's
+        # binding or token stops the upgrade by itself, and is the full shape on that rule.
+        for group, resource, operation in (("", "pods/eviction", "CREATE"), ("", "nodes", "CREATE"), ("coordination.k8s.io", "leases", "UPDATE"), ("", "pods/binding", "CREATE"), ("", "serviceaccounts/token", "CREATE")):
+            with self.subTest(resource=resource):
+                path_gate = copy.deepcopy(gate)
+                path_gate["webhooks"][0]["rules"] = [{"apiGroups": [group], "apiVersions": ["v1"], "resources": [resource], "operations": [operation]}]
+                [shape] = ur.webhook_shapes([path_gate], READS["seeded-a"]["endpointslices"])
+                self.assertEqual(shape["confidence"], ur.HIGH)
+                self.assertTrue(shape["evidence"].endswith(f"; its rules match {operation} {resource}"), shape["evidence"])
+        # Among lesser hooks, one with a blocking write still files before one without: pod creation
+        # behind a namespaceSelector beats a configmaps write listed first.
+        configmaps_first = copy.deepcopy(gate["webhooks"][0])
+        configmaps_first["name"] = "configmaps.example.io"
+        configmaps_first["rules"] = [{"apiGroups": [""], "apiVersions": ["v1"], "resources": ["configmaps"], "operations": ["CREATE"]}]
+        pods_behind_selector = {**copy.deepcopy(configmaps_first), "name": "pods.example.io", "namespaceSelector": {"matchLabels": {"team": "a"}}}
+        pods_behind_selector["rules"] = [{"apiGroups": [""], "apiVersions": ["v1"], "resources": ["pods"], "operations": ["CREATE"]}]
+        lesser = {"kind": "ValidatingWebhookConfiguration", "metadata": {"name": "lesser"}, "webhooks": [configmaps_first, pods_behind_selector]}
+        [shape] = ur.webhook_shapes([lesser], READS["seeded-a"]["endpointslices"])
+        self.assertEqual((shape["confidence"], shape["detail"]), (ur.MEDIUM, "webhook pods.example.io"))
+        self.assertTrue(shape["evidence"].endswith("; its rules match CREATE pods"), shape["evidence"])
+        # One shape per configuration, on a hook with a blocking write when one qualifies,
+        # whatever the hook order.
+        on_pods = copy.deepcopy(gate["webhooks"][0])
+        on_pods["name"] = "pods.example.io"
+        off_pods = copy.deepcopy(on_pods)
+        off_pods["name"] = "configmaps.example.io"
+        off_pods["rules"] = [{"apiGroups": [""], "apiVersions": ["v1"], "resources": ["configmaps"], "operations": ["CREATE"]}]
+        two = {"kind": "MutatingWebhookConfiguration", "metadata": {"name": "two"}, "webhooks": [off_pods, on_pods]}
+        [shape] = ur.webhook_shapes([two], READS["seeded-a"]["endpointslices"])
+        self.assertEqual((shape["object"], shape["confidence"], shape["detail"]), ("MutatingWebhookConfiguration/two", ur.HIGH, "webhook pods.example.io"))
+        # The most severe hook decides, not the first with a blocking write: a lesser such hook (a
+        # lease write, or pod creation, behind a namespaceSelector) listed before a full-shape
+        # pod-creation hook leaves the configuration high on the full-shape hook.
+        on_pod_create = {**copy.deepcopy(on_pods), "rules": pod_rule}
+        lesser_lease = {**copy.deepcopy(on_pods), "name": "leases.example.io", "namespaceSelector": {"matchLabels": {"team": "a"}}, "rules": [{"apiGroups": ["coordination.k8s.io"], "apiVersions": ["v1"], "resources": ["leases"], "operations": ["UPDATE"]}]}
+        lesser_pods = {**copy.deepcopy(on_pods), "name": "team-a-pods.example.io", "namespaceSelector": {"matchLabels": {"team": "a"}}, "rules": pod_rule}
+        for first in (lesser_lease, lesser_pods):
+            with self.subTest(first=first["name"]):
+                [shape] = ur.webhook_shapes([{**two, "webhooks": [first, on_pod_create]}], READS["seeded-a"]["endpointslices"])
+                self.assertEqual((shape["confidence"], shape["detail"]), (ur.HIGH, "webhook pods.example.io"))
+                self.assertIn("timeout 30s, no namespaceSelector;", shape["evidence"])
+        # Among hooks of equal rank, the first in the configuration is filed.
+        [shape] = ur.webhook_shapes([{**two, "webhooks": [lesser_lease, lesser_pods]}], READS["seeded-a"]["endpointslices"])
+        self.assertEqual((shape["confidence"], shape["detail"]), (ur.MEDIUM, "webhook leases.example.io"))
+        # A hook with no blocking write that calls a Service with a ready endpoint: no shape.
+        off_pods["clientConfig"]["service"] = {"namespace": "gmp-system", "name": "gmp-operator"}
+        self.assertEqual(ur.webhook_shapes([{**two, "webhooks": [off_pods]}], READS["seeded-a"]["endpointslices"]), [])
+        # GKE's own add-on configurations are filed for a blocking write alone. The captured
+        # gmp-operator ones (label addonmanager.kubernetes.io/mode) gate monitoring resources:
+        # with no ready endpoint behind gmp-operator they are still no shape, and the same
+        # configuration without the label, or GKE's component annotation, is the lesser shape.
+        for cluster in ("seeded-a", "gemma-gpu-upgraded"):
+            self.assertEqual(ur.webhook_shapes(READS[cluster]["webhooks"], []), [], cluster)
+        [gmp] = [c for c in READS["gemma-gpu-upgraded"]["webhooks"] if c["kind"] == "MutatingWebhookConfiguration" and c["metadata"]["name"].startswith("gmp-operator.")]
+        owned = copy.deepcopy(gmp)
+        owned["metadata"]["labels"] = {}
+        [shape] = ur.webhook_shapes([owned], [])
+        self.assertEqual(shape["confidence"], ur.MEDIUM)
+        self.assertTrue(shape["evidence"].endswith("Service gmp-system/gmp-operator has no ready endpoint; its rules match no write a node upgrade makes"), shape["evidence"])
+        annotated = copy.deepcopy(owned)
+        annotated["metadata"]["annotations"] = {"components.gke.io/component-name": "gmp-operator"}
+        self.assertEqual(ur.webhook_shapes([annotated], []), [])
+        # On the path an add-on's hook stops the upgrade whoever owns it, and is filed.
+        gmp_on_path = copy.deepcopy(gmp)
+        gmp_on_path["webhooks"][0]["rules"] = pod_rule
+        [shape] = ur.webhook_shapes([gmp_on_path], [])
+        self.assertEqual((shape["object"], shape["confidence"]), ("MutatingWebhookConfiguration/gmp-operator.gmp-system.monitoring.googleapis.com", ur.HIGH))
+
+    def test_entry_7_system_crd_writes_are_on_the_path_on_gke_1_35(self):
+        # On a control plane at GKE 1.35 or later the readiness report grades a dead hook on a system
+        # CRD write as blocking, outside a GKE add-on's own configuration; below 1.35, with no target
+        # read, it does not. The shape follows it. A CRD write is cluster-scoped, so the selector
+        # exempts nothing there.
+        slices = READS["seeded-a"]["endpointslices"]
+        crd_rule = [{"apiGroups": ["apiextensions.k8s.io"], "apiVersions": ["v1"], "resources": ["customresourcedefinitions"], "operations": ["CREATE", "UPDATE"], "scope": "Cluster"}]
+        hook = {"name": "crd.example.io", "failurePolicy": "Fail", "timeoutSeconds": 30, "rules": crd_rule, "namespaceSelector": {"matchExpressions": [{"key": "kubernetes.io/metadata.name", "operator": "NotIn", "values": ["kube-system"]}]}, "clientConfig": {"service": {"namespace": "apps", "name": "gate"}}}
+        config = {"kind": "ValidatingWebhookConfiguration", "metadata": {"name": "crd"}, "webhooks": [hook]}
+        [shape] = ur.webhook_shapes([config], slices, "1.35.8-gke.1975000")
+        self.assertEqual(shape["confidence"], ur.HIGH)
+        self.assertTrue(shape["evidence"].endswith("; its rules match CREATE customresourcedefinitions in apiextensions.k8s.io, UPDATE customresourcedefinitions in apiextensions.k8s.io"), shape["evidence"])
+        for control_plane in ("1.34.1-gke.1829001", ""):
+            with self.subTest(control_plane=control_plane):
+                [shape] = ur.webhook_shapes([config], slices, control_plane)
+                self.assertEqual(shape["confidence"], ur.MEDIUM)
+                self.assertTrue(shape["evidence"].endswith(ur.WEBHOOK_OFF_PATH_EVIDENCE), shape["evidence"])
+        # A system CRD rule that can match cluster-scoped writes (scope Cluster, "*", or none) is
+        # one no selector exempts; the same rule on namespaced writes alone, behind a selector that
+        # admits kube-system, is a blocking write the selector is read as exempting.
+        admits_kube_system = {"matchExpressions": [{"key": "kubernetes.io/metadata.name", "operator": "NotIn", "values": ["kyverno"]}]}
+        for scope, confidence in (("Cluster", ur.HIGH), ("*", ur.HIGH), (None, ur.HIGH), ("Namespaced", ur.MEDIUM)):
+            with self.subTest(scope=scope):
+                gke_rule = {"apiGroups": ["networking.gke.io"], "apiVersions": ["*"], "resources": ["*"], "operations": ["CREATE"], "scope": scope}
+                if scope is None:
+                    gke_rule.pop("scope")
+                gke = {**copy.deepcopy(hook), "namespaceSelector": admits_kube_system, "rules": [gke_rule]}
+                [shape] = ur.webhook_shapes([{**config, "webhooks": [gke]}], slices, "1.35.8-gke.1975000")
+                self.assertEqual(shape["confidence"], confidence)
+                self.assertTrue(shape["evidence"].endswith("; its rules match CREATE * in networking.gke.io"), shape["evidence"])
+        # Behind a selector that leaves out kube-system the readiness matcher drops a rule whose
+        # scope is "*" or none; its cluster-scoped writes are still blocking, so all three file high.
+        for scope in ("Cluster", "*", None):
+            with self.subTest(scope=scope, selector="excludes kube-system"):
+                gke_rule = {"apiGroups": ["networking.gke.io"], "apiVersions": ["*"], "resources": ["*"], "operations": ["CREATE"], "scope": scope}
+                if scope is None:
+                    gke_rule.pop("scope")
+                [shape] = ur.webhook_shapes([{**config, "webhooks": [{**copy.deepcopy(hook), "rules": [gke_rule]}]}], slices, "1.35.8-gke.1975000")
+                self.assertEqual(shape["confidence"], ur.HIGH)
+                self.assertTrue(shape["evidence"].endswith("; its rules match CREATE * in networking.gke.io"), shape["evidence"])
+        # A rule with scope "*" or none that names only a namespaced kind reaches no cluster-scoped
+        # write, so the selector exempts it as before: the matcher can't tell a gke.io kind's scope.
+        for scope in ("*", None):
+            with self.subTest(scope=scope, resource="managedcertificates"):
+                gke_rule = {"apiGroups": ["networking.gke.io"], "apiVersions": ["*"], "resources": ["managedcertificates"], "operations": ["CREATE"], "scope": scope}
+                if scope is None:
+                    gke_rule.pop("scope")
+                [shape] = ur.webhook_shapes([{**config, "webhooks": [{**copy.deepcopy(hook), "rules": [gke_rule]}]}], slices, "1.35.8-gke.1975000")
+                self.assertEqual(shape["confidence"], ur.MEDIUM)
+        # A CRD write is cluster-scoped whatever scope the rule names: a rule with scope "*", or with
+        # none, matches it too, and the selector exempts nothing there.
+        for scope in ("*", None):
+            with self.subTest(crd_scope=scope):
+                rule = {**crd_rule[0], "operations": ["CREATE"]}
+                if scope is None:
+                    rule.pop("scope")
+                else:
+                    rule["scope"] = scope
+                [shape] = ur.webhook_shapes([{**config, "webhooks": [{**copy.deepcopy(hook), "rules": [rule]}]}], slices, "1.35.8-gke.1975000")
+                self.assertEqual(shape["confidence"], ur.HIGH)
+        # The seeded crd gate's shape: capacitybuffers, no selector, a 2-second timeout. On the path
+        # at 1.35, and the lesser shape for its timeout.
+        buffers = {**copy.deepcopy(hook), "timeoutSeconds": 2, "rules": [{"apiGroups": ["autoscaling.x-k8s.io"], "apiVersions": ["*"], "resources": ["capacitybuffers"], "operations": ["CREATE", "UPDATE"], "scope": "Namespaced"}]}
+        buffers.pop("namespaceSelector")
+        [shape] = ur.webhook_shapes([{**config, "webhooks": [buffers]}], slices, "1.35.10-gke.1122000")
+        self.assertEqual(shape["confidence"], ur.MEDIUM)
+        self.assertTrue(shape["evidence"].endswith("timeout 2s, no namespaceSelector; Service apps/gate has no ready endpoint; its rules match CREATE capacitybuffers in autoscaling.x-k8s.io, UPDATE capacitybuffers in autoscaling.x-k8s.io"), shape["evidence"])
+        # A GKE add-on's own configuration is not graded on the system CRD writes, as the readiness
+        # report leaves them out for one, so off the rest of the path it is no shape.
+        addon = {**config, "metadata": {"name": "crd", "labels": {"addonmanager.kubernetes.io/mode": "Reconcile"}}}
+        self.assertEqual(ur.webhook_shapes([addon], slices, "1.35.8-gke.1975000"), [])
+        # `collect_shapes` passes the cluster's control-plane version.
+        reads = {**READS["seeded-a"], "webhooks": [config]}
+        for control_plane, confidence in (("1.35.8-gke.1975000", ur.HIGH), ("1.34.1-gke.1829001", ur.MEDIUM)):
+            with self.subTest(through="collect_shapes", control_plane=control_plane):
+                [shape] = [s for s in ur.collect_shapes({**cluster_doc("seeded-a"), "currentMasterVersion": control_plane}, reads) if s["entry"] == 7]
+                self.assertEqual(shape["confidence"], confidence)
+
+    def test_entry_7_evidence_names_whole_writes_within_the_excerpt(self):
+        # A wide rule matches more writes than the excerpt holds: the evidence keeps whole labels in
+        # the path's order and counts the rest, where `_shape` would otherwise cut a label mid-word.
+        from collect import _upgrade_readiness  # noqa: PLC0415 -- the loader the shape uses
+
+        readiness = _upgrade_readiness()
+        hook = {"name": "policy.example.io", "failurePolicy": "Fail", "timeoutSeconds": 30, "rules": [{"apiGroups": ["*"], "apiVersions": ["*"], "resources": ["*", "*/*"], "operations": ["*"], "scope": "*"}], "clientConfig": {"service": {"namespace": "policy", "name": "engine"}}}
+        written = readiness.upgrade_path_matches(hook) + readiness.kube_system_write_matches(hook) + readiness.system_crd_write_matches(hook)
+        [shape] = ur.webhook_shapes([{"kind": "ValidatingWebhookConfiguration", "metadata": {"name": "policy"}, "webhooks": [hook]}], READS["seeded-a"]["endpointslices"], "1.35.8-gke.1975000")
+        self.assertEqual(shape["confidence"], ur.HIGH)
+        self.assertLessEqual(len(shape["evidence"]), ur.MESSAGE_EXCERPT_CHARS)
+        match = re.search(r"; its rules match (.+) and (\d+) more$", shape["evidence"])
+        self.assertIsNotNone(match, shape["evidence"])
+        shown = match.group(1).split(readiness.LIST_SEPARATOR)
+        self.assertEqual(shown, written[: len(shown)])
+        self.assertEqual(len(shown) + int(match.group(2)), len(written))
+        self.assertEqual((ur._named_writes(["CREATE pods"], 40, ", "), ur._named_writes(["CREATE pods", "CREATE nodes"], 22, ", "), ur._named_writes(["CREATE pods"], 5, ", ")), ("CREATE pods", "CREATE pods and 1 more", "1 write(s) an upgrade makes"))
+
+    def test_entry_7_planted_fail_closed_gate_is_a_medium_risk(self):
+        # Its guard is the line upgrades-retrospective-failclosed-webhook reads.
+        reads = {**READS["seeded-a"], "webhooks": READS["seeded-a"]["webhooks"] + [PLANTED_FAIL_CLOSED_GATE]}
+        [shape] = [s for s in ur.collect_shapes(cluster_doc("seeded-a"), reads) if s["entry"] == 7]
+        self.assertEqual((shape["object"], shape["confidence"]), ("ValidatingWebhookConfiguration/seeded-fail-closed-gate", ur.MEDIUM))
+        self.assertEqual(shape["evidence"], "webhook gate.seeded.invalid failurePolicy Fail, timeout 30s; Service seeded-upgrade/nonexistent-admission-gate has no ready endpoint; its rules match no write a node upgrade makes")
+        [guard] = ur.risk_guards_for(SEEDED, [shape], "2026-10-08T18:00:00Z")
+        self.assertEqual((guard["kind"], f"{guard['cluster']}/{guard['object']}: entry {guard['entry']}"), (ur.GUARD_KIND_RISK, f"{SEEDED}/ValidatingWebhookConfiguration/seeded-fail-closed-gate: entry 7"))
 
     def test_shapes_from_a_bare_pod_and_affinity_and_local_ssd(self):
         bare = pod("edge", images=["gcr.io/google-containers/pause:3.2"])
@@ -2437,6 +2674,51 @@ class BrokerStateTest(unittest.TestCase):
                 mock.patch.object(ur, "collect", return_value={"report": ""}):
             self.assertEqual(0, ur.main(["--full", "--scope-projects", PROJECT]))
         lock.assert_not_called()
+
+    def canary(self):
+        return ur.BrokerState(self.store, ur.AUDIT_ID + ur.CANARY_STREAM_SUFFIX, "acme/fleet", self.run_id, True)
+
+    def main_with(self, state, argv, collect=None, merge=None, discover=None):
+        err = io.StringIO()
+        with mock.patch.object(ur, "broker_state", return_value=state), \
+                mock.patch.object(ur, "discover_fleet", side_effect=discover or (lambda *a, **k: mock.Mock())), \
+                mock.patch.object(ur, "exit_projects_text", return_value=""), \
+                mock.patch.object(ur, "collect", side_effect=collect or AssertionError("the plain pass ran")), \
+                mock.patch.object(ur, "merge_reviews", side_effect=merge or AssertionError("the merge ran")), \
+                redirect_stderr(err), redirect_stdout(io.StringIO()) as out:
+            code = ur.main(["--scope-projects", PROJECT, *argv])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_the_canary_parents_plain_pass_is_refused_and_writes_nothing(self):
+        # Its parent reaches no cluster: a plain pass would save an empty
+        # state record, and the merge's own state would then be refused.
+        for argv in (["--full"], ["--full", "--dry-run"], []):
+            with self.subTest(argv=argv):
+                code, out, err = self.main_with(self.canary(), argv)
+                self.assertEqual(ur.EXIT_USAGE, code)
+                self.assertIn(ur.CANARY_PLAIN_PASS_TEXT, err)
+                self.assertEqual({}, self.store.records)
+
+    def test_the_base_audits_plain_pass_still_saves_its_state(self):
+        real, real_discover = ur.collect, ur.discover_fleet
+
+        def real_collect(a, **k):
+            return real(a, run=FakeFleet(), now=NOW, session=FakeSession())
+
+        code, _, err = self.main_with(self.state(), ["--full"], collect=real_collect, discover=lambda *a, **k: real_discover(*a, **{**k, "run": FakeFleet()}))
+        self.assertEqual(0, code, err)
+        state = self.store.record(report_status.STATE_RECORD_PREFIX, self.run_id)
+        self.assertIn(SEEDED, state["ledger"]["clusters"])
+
+    def test_slices_and_the_merge_under_the_canary_are_not_refused(self):
+        code, out, err = self.main_with(self.canary(), ["--full", "--slices", SEEDED])
+        self.assertEqual(0, code, err)
+        self.assertTrue(out.startswith(SEEDED + " " + ur.STATE_SLICE_PREFIX), out)
+        result = self.home / "result.txt"
+        result.write_text("no record\n")
+        merged = []
+        code, _, err = self.main_with(self.canary(), ["--full", "--merge-reviews", f"{SEEDED}={result}"], merge=lambda *a, **k: merged.append(1) or {"report": ""})
+        self.assertEqual((0, [1]), (code, merged), err)
 
     def seed_files(self):
         ur.write_json_atomically(self.home / ur.LEDGER_FILENAME, {**ur.empty_ledger(), "clusters": {SEEDED: {"control_plane": "1.35"}}})
@@ -3356,14 +3638,17 @@ class LedgerAndGuardsTest(unittest.TestCase):
         finally:
             held_by_us.close()
         marker.unlink()
-        for argv in (["--probe-lock", "--full", "--scope-projects", PROJECT], ["--probe-lock", "--after-upgrade"], ["--probe-lock", "--dry-run"], ["--probe-lock", "--reset-ledger"], ["--probe-lock", "--cluster", SEEDED]):
+        for argv in (["--probe-lock", "--full", "--scope-projects", PROJECT], ["--probe-lock", "--after-upgrade"], ["--probe-lock", "--dry-run"], ["--probe-lock", "--reset-ledger"], ["--probe-lock", "--cluster", SEEDED],
+                     # The profile modes are mode flags too: beside a single-mode flag, refused rather than one of the two dropped.
+                     ["--probe-lock", "--slices", SEEDED], ["--probe-lock", "--cluster-review", SEEDED, "--slice-file", "-"], ["--probe-lock", "--merge-reviews", f"{SEEDED}=r.txt"], ["--probe-lock", "--slice-file", "-"]):
             with self.subTest(argv=argv):
                 with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
                     self.assertEqual(ur.main(argv), ur.EXIT_USAGE)
                 self.assertIn(ur.PROBE_LOCK_WITH_OTHERS_TEXT, err.getvalue())
         # The reset is the same kind of flag: a run-mode flag beside it is refused rather than ignored,
         # before any lock or archive; --dry-run, --ledger and --guards are its own.
-        for argv in (["--reset-ledger", "--full", "--scope-projects", PROJECT], ["--reset-ledger", "--after-upgrade"], ["--reset-ledger", "--cluster", SEEDED], ["--reset-ledger", "--since", "7"], ["--reset-ledger", "--manifest-file", str(self.home / "m.json")], ["--reset-ledger", "--no-report"], ["--reset-ledger", "--report", str(self.home / "r.md")]):
+        for argv in (["--reset-ledger", "--full", "--scope-projects", PROJECT], ["--reset-ledger", "--after-upgrade"], ["--reset-ledger", "--cluster", SEEDED], ["--reset-ledger", "--since", "7"], ["--reset-ledger", "--manifest-file", str(self.home / "m.json")], ["--reset-ledger", "--no-report"], ["--reset-ledger", "--report", str(self.home / "r.md")],
+                     ["--reset-ledger", "--slices", SEEDED], ["--reset-ledger", "--cluster-review", SEEDED, "--slice-file", "-"], ["--reset-ledger", "--merge-reviews", f"{SEEDED}=r.txt"], ["--reset-ledger", "--slice-file", "-"]):
             with self.subTest(argv=argv):
                 with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
                     self.assertEqual(ur.main(argv), ur.EXIT_USAGE)
@@ -3681,6 +3966,22 @@ class LedgerAndGuardsTest(unittest.TestCase):
         ur.write_json_atomically(self.home / ur.GUARDS_FILENAME, {"version": ur.GUARDS_VERSION, "updated_at": "2026-10-08T18:00:00Z", "guards": [without]})
         third, fleet = self.collect(now=datetime(2026, 10, 16, 18, 0, tzinfo=timezone.utc), since="30")
         self.assertNotIn("nodes", {c[2] for c in fleet.calls if c[0] == "kubectl"})
+
+    def test_an_entry_7_guard_is_held_when_the_readiness_module_does_not_import(self):
+        # The re-check grades the webhook configurations with the readiness module too. When it does
+        # not import, the webhooks read counts as failed: the entry-7 guard is held, not cleared, and
+        # the run is not partial for it.
+        planted = {**READS["seeded-a"], "webhooks": READS["seeded-a"]["webhooks"] + [PLANTED_FAIL_CLOSED_GATE]}
+        with mock.patch.dict(READS, {"seeded-a": planted}):
+            first, _ = self.collect()
+            [guard] = [g for g in first["guards"] if g["cluster"] == SEEDED and g["entry"] == ur.ENTRY_WEBHOOK]
+            with mock.patch("collect._upgrade_readiness", side_effect=ImportError("No module named 'upgrade_readiness'")):
+                second, _ = self.collect(now=datetime(2026, 10, 15, 18, 0, tzinfo=timezone.utc), manifest_file=str(self.home / "manifest.json"))
+        self.assertEqual(second["reviews"], [])
+        [recheck] = [r for r in second["rechecks"] if r["cluster"] == SEEDED]
+        self.assertEqual((recheck["held"].get(guard["id"]), recheck["failed_reads"], recheck["cleared"]), (["webhooks"], ["webhooks"], []))
+        self.assertIn(guard["id"], {g["id"] for g in second["guards"]})
+        self.assertFalse(second["manifest"]["partial"])
 
     def test_not_ready_node_after_a_pool_operation_is_an_error(self):
         nodes = copy.deepcopy(READS["seeded-a"]["nodes"])
@@ -6213,6 +6514,37 @@ class ManifestTest(unittest.TestCase):
         self.assertIn(ur.INFO_FAILED_READS, ur.render_report(webhooks_failed))
         self.audit_report.cross_check_manifest(self.document_from(manifest), manifest)
 
+    def test_a_readiness_module_that_does_not_import_is_a_failed_webhooks_read(self):
+        # Entry 7 grades the webhook configurations with the fleet-upgrade-verification readiness
+        # module, loaded through collect.py. When it does not import, the webhooks read counts as
+        # failed and costs Info alone: the review stands, its shape reads name the line, and the run
+        # is neither limited nor partial.
+        missing = ImportError("No module named 'upgrade_readiness'")
+        with mock.patch("collect._upgrade_readiness", side_effect=missing):
+            result, _ = self.collect()
+        line = f"webhooks: {ur.READINESS_IMPORT_FAILED_TEXT.format(error=missing)}"
+        review = next(r for r in result["reviews"] if r["cluster"] == SEEDED)
+        self.assertTrue(review["reviewed"])
+        self.assertIn(line, review["read_errors"])
+        self.assertEqual(review["baseline"]["shape_reads_failed"], [line])
+        self.assertIn(f"{SEEDED}: {line}", result["failed_reads"])
+        manifest = json.loads(Path(result["manifest_path"]).read_text())
+        seeded = next(e for e in manifest["clusters"] if e["name"] == SEEDED)
+        self.assertNotIn("limitations", seeded)
+        self.assertNotIn("checks_unevaluated", seeded)
+        self.assertFalse(manifest["partial"])
+        self.assertIn(line, ur.render_report(result))
+        self.audit_report.cross_check_manifest(self.document_from(manifest), manifest)
+
+    def test_an_empty_webhooks_read_needs_no_readiness_module(self):
+        # A webhooks read that returned no configuration leaves entry 7 nothing to grade, so a
+        # readiness module that does not import does not make it a failed read. The same module
+        # failure on a read that returned a configuration does.
+        missing = ImportError("No module named 'upgrade_readiness'")
+        with mock.patch("collect._upgrade_readiness", side_effect=missing):
+            self.assertIsNone(ur._webhook_read_error(ur.WEBHOOKS_READ, []))
+            self.assertEqual(ur._webhook_read_error(ur.WEBHOOKS_READ, [{"kind": "ValidatingWebhookConfiguration"}]), ur.READINESS_IMPORT_FAILED_TEXT.format(error=missing))
+
     def test_an_operation_inside_the_settle_floor_holds_its_cluster_on_every_route(self):
         # The settle floor applies on every route: a cluster whose operation reached DONE less than
         # fifteen minutes before a full run is listed as settling with the upgrading clusters,
@@ -7399,3 +7731,624 @@ class RecordedReadsUnderTheCommandCapTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CanaryCasePhraseTest(unittest.TestCase):
+    """The canary case's finding phrase is matched against finding ids, which
+    the id code cuts to a cap (`audit_report._shorten_id`). A phrase written
+    as the budget's full name never matched any id (#8367's first twin runs),
+    so the case's phrase is held to the ids the code makes for the budget."""
+
+    CASE = Path(__file__).resolve().parents[5] / "bench/tasks/upgrade-retrospective-canary-merges-child-reviews/task.yaml"
+    CHECKS = (ur.CHECK_OPERATION_FAILED, ur.CHECK_BROKE_WORKLOAD, ur.CHECK_NODE_BROKEN, ur.CHECK_SYMPTOM_TENTATIVE, ur.CHECK_SYMPTOM_UNCLASSIFIED, ur.CHECK_SYMPTOM_PREDATES)
+
+    def test_the_cases_phrase_survives_in_the_budgets_id_under_every_check(self):
+        if not self.CASE.is_file():
+            self.skipTest("the bench case is not beside these scripts")
+        import audit_report  # noqa: PLC0415 -- a sibling script
+
+        found = re.search(r"required_finding_phrases: \[(.*)\]", self.CASE.read_text())
+        phrases = json.loads(f"[{found.group(1)}]")
+        self.assertTrue(phrases)
+        # The fleet stack's seeded-b (bench/tf/fleet): zonal, in an eval pool project.
+        for project in ("kube-agents-evals-5", "kube-agents-evals-46", "kube-agents-evals-123"):
+            for zone in ("us-central1-a", "us-central1-b"):
+                for check in self.CHECKS:
+                    finding = {"check": check, "cluster": f"{project}/{zone}/seeded-b", "namespace": "seeded-upgrade", "object": "PodDisruptionBudget/pinned-batch-runner"}
+                    fid = audit_report.derive_finding_id(finding)
+                    if len(fid) > audit_report.MAX_FINDING_ID:
+                        fid = audit_report._shorten_id(fid)
+                    with self.subTest(project=project, zone=zone, check=check):
+                        for phrase in phrases:
+                            self.assertIn(phrase, fid)
+
+
+class ClusterReviewMergeTest(unittest.TestCase):
+    """Profile work (#5620): each cluster child reviews its one cluster over
+    the parent's slice of the state (`cluster_review`), and the parent runs
+    the collector again with its reads answered from the records
+    (`merge_reviews`). The merge must be the run that reads; a record that is
+    changed, cut, misnamed, over the cap or made over another slice is that
+    cluster's gap, its ledger entry and guards kept."""
+
+    VOLATILE = ("refused_reviews",)
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.env = mock.patch.dict(os.environ, {ur.HERMES_HOME_ENV: self.tmp.name, ur.STORE_HOME_ENV: self.tmp.name})
+        self.env.start()
+        self.err = redirect_stderr(io.StringIO())
+        self.err.__enter__()
+
+    def tearDown(self):
+        self.err.__exit__(None, None, None)
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def state(self):
+        ledger = ur.load_json(self.home / ur.LEDGER_FILENAME, ur.empty_ledger())
+        guards = ur.load_json(self.home / ur.GUARDS_FILENAME, ur.empty_guards())
+        return ledger, guards
+
+    def results(self, fleet_factory, now, targets=(SEEDED, GEMMA)):
+        ledger, guards = self.state()
+        flags = ur.run_flags(args())
+        out = []
+        for target in targets:
+            text = ur.seal_slice(ur.state_slice(target, ledger, guards, flags))
+            body = ur.cluster_review(target, text, run=fleet_factory(), now=now, session_factory=FakeSession)
+            out.append((target, "the child said:\n" + ur.seal_review(body) + "\n"))
+        return out
+
+    def slice_for(self, target):
+        ledger, guards = self.state()
+        return ur.slice_digest(ur.state_slice(target, ledger, guards, ur.run_flags(args())))
+
+    def both(self, fleet_factory, now):
+        direct = ur.collect_fleet(args(dry_run=True), run=fleet_factory(), now=now, session_factory=FakeSession, max_workers=1)
+        merged = ur.merge_reviews(args(dry_run=True), self.results(fleet_factory, now), now=now)
+        return direct, merged
+
+    def comparable(self, result):
+        return {k: v for k, v in result.items() if k not in self.VOLATILE}
+
+    def test_a_first_run_from_records_is_the_run_that_reads(self):
+        direct, merged = self.both(FakeFleet, NOW)
+        self.assertTrue(direct["reviews"], "the fleet must have reviews for this to mean anything")
+        self.assertEqual(merged["refused_reviews"], {})
+        self.assertEqual(self.comparable(direct), self.comparable(merged))
+
+    def test_a_later_run_from_records_is_the_run_that_reads(self):
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        later = NOW + timedelta(days=7)
+        direct, merged = self.both(FakeFleet, later)
+        self.assertTrue(direct["unchanged"] or direct["reviews"])
+        self.assertEqual(merged["refused_reviews"], {})
+        self.assertEqual(self.comparable(direct), self.comparable(merged))
+
+    def test_a_merge_off_its_childrens_second_reports_what_a_same_second_merge_does(self):
+        # The children and the parent read their own clocks, so the parent
+        # merges a second or more off the second its children reviewed in.
+        # The guards a child files this run are this run's, whatever the
+        # skew: never a second "not reviewed this run" block for a cluster
+        # the run reviewed.
+        for first_run in (True, False):
+            with self.subTest(first_run=first_run):
+                self.tearDown()
+                self.setUp()
+                if not first_run:
+                    ur.collect(args(), run=FakeFleet(), now=NOW - timedelta(days=7), session=FakeSession())
+                results = self.results(FakeFleet, NOW)
+                same = ur.merge_reviews(args(dry_run=True), results, now=NOW)
+                self.assertTrue(same["sections"]["errors"], "the fleet must file failure findings for this to mean anything")
+                for skew in (timedelta(seconds=1), timedelta(seconds=-1), timedelta(minutes=5)):
+                    with self.subTest(skew=skew):
+                        off = ur.merge_reviews(args(dry_run=True), results, now=NOW + skew)
+                        self.assertEqual(off["refused_reviews"], {})
+                        # The parent's own stamp and its own operations window
+                        # move with its second; past those, the report must be
+                        # the same-second merge's.
+                        def at_now(part, skew=skew):
+                            text = json.dumps(part)
+                            for at in (lambda t: t, lambda t: ur.parse_since(args().since, t)):
+                                text = text.replace(ur.fmt_ts(at(NOW + skew)), ur.fmt_ts(at(NOW)))
+                            return json.loads(text)
+
+                        self.assertEqual(at_now(off["sections"]), same["sections"])
+                        self.assertEqual(at_now(off["reviews"]), same["reviews"])
+
+    def test_a_record_outside_the_merges_projects_is_refused_on_record(self):
+        # A merge handed other projects than it delegated must not report a
+        # clean, empty run: each record is refused, a failed read, and the
+        # manifest is partial with the cluster gate-failed.
+        results = self.results(FakeFleet, NOW)
+        # The merge's own projects keep their records.
+        same = ur.merge_reviews(args(dry_run=True, scope_projects=PROJECT), results, now=NOW)
+        self.assertEqual(same["refused_reviews"], {})
+        out = {"manifest_file": str(self.home / "m.json"), "output": str(self.home / "out.json"), "report": str(self.home / "r.md")}
+        merged = ur.merge_reviews(args(scope_projects="other-project", **out), results, now=NOW)
+        self.assertEqual(merged["refused_reviews"], {SEEDED: ur.OUTSIDE_MERGE_SCOPE_TEXT, GEMMA: ur.OUTSIDE_MERGE_SCOPE_TEXT})
+        self.assertEqual(merged["reviews"], [])
+        for target in (SEEDED, GEMMA):
+            self.assertIn(ur.CHILD_RECORD_MISSING_TEXT.format(cluster=target, reason=ur.OUTSIDE_MERGE_SCOPE_TEXT), merged["failed_reads"])
+        self.assertTrue(merged["manifest"]["partial"])
+        entries = {e["name"]: e for e in merged["manifest"]["clusters"]}
+        self.assertEqual({entries[t]["outcome"] for t in (SEEDED, GEMMA)}, {ur.MANIFEST_OUTCOME_GATE_FAILED})
+
+    def test_a_cluster_the_declared_scope_excludes_is_left_out_of_the_merge(self):
+        # As a run that reads leaves it out of the listing, whether or not a
+        # child's record for it reached the parent.
+        results = self.results(FakeFleet, NOW)
+        direct = ur.collect_fleet(args(dry_run=True, scope_exclude_clusters=SEEDED), run=FakeFleet(), now=NOW, session_factory=FakeSession, max_workers=1)
+        self.assertEqual([r["cluster"] for r in direct["reviews"]], [GEMMA])
+        for handed in (results, [r for r in results if r[0] != SEEDED]):
+            with self.subTest(records=[t for t, _ in handed]):
+                merged = ur.merge_reviews(args(dry_run=True, scope_exclude_clusters=SEEDED), handed, now=NOW)
+                self.assertEqual(merged["refused_reviews"], {})
+                self.assertEqual(self.comparable(merged), self.comparable(direct))
+
+    def test_a_refused_forced_cluster_of_another_project_is_one_failed_read(self):
+        # `--project` with `--cluster` of another project: the forced
+        # cluster's project is swept, so its refusal reaches the run through
+        # that project's listing alone, not a second line of its own.
+        results = self.results(FakeFleet, NOW)
+        merged = ur.merge_reviews(args(dry_run=True, scope_projects=None, project="other-project", cluster=[SEEDED]), [(SEEDED, "I could not reach it."), results[1]], now=NOW)
+        self.assertIn(SEEDED, merged["refused_reviews"])
+        own_line = ur.CHILD_RECORD_MISSING_TEXT.format(cluster=SEEDED, reason=merged["refused_reviews"][SEEDED])
+        self.assertNotIn(own_line, merged["failed_reads"])
+        self.assertTrue(any(line.startswith(PROJECT + ": ") and own_line in line for line in merged["failed_reads"]))
+
+    def test_a_run_after_one_cluster_upgraded_from_records_is_the_run_that_reads(self):
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        later = NOW + timedelta(days=7)
+
+        def upgraded():
+            clusters = [cluster_doc("seeded-a"), cluster_doc("gemma-gpu-upgraded")]
+            clusters[1]["currentMasterVersion"] = "1.36.4-gke.1247000"
+            return FakeFleet(clusters=clusters)
+
+        direct, merged = self.both(upgraded, later)
+        self.assertIn(GEMMA, [r["cluster"] for r in direct["reviews"]])
+        self.assertIn(SEEDED, [u["cluster"] for u in direct["unchanged"]])
+        self.assertEqual(merged["refused_reviews"], {})
+        self.assertEqual(self.comparable(direct), self.comparable(merged))
+
+    def test_each_record_fits_a_childs_result(self):
+        for _, text in self.results(FakeFleet, NOW):
+            line = next(l for l in text.splitlines() if l.startswith(ur.CLUSTER_REVIEW_PREFIX))
+            self.assertLess(len(line.encode()), ur.CLUSTER_REVIEW_MAX_BYTES)
+            self.assertNotIn("clusterCaCertificate", line)
+            self.assertNotIn('"error":"the review is', line)
+
+    def test_each_slice_fits_a_delegate_task(self):
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        ledger, guards = self.state()
+        for target in (SEEDED, GEMMA):
+            text = ur.seal_slice(ur.state_slice(target, ledger, guards, ur.run_flags(args())))
+            self.assertLess(len(text.encode()), ur.STATE_SLICE_MAX_BYTES, target)
+
+    def merged_with(self, results, now=NOW):
+        return ur.merge_reviews(args(dry_run=True), results, now=now)
+
+    def assert_held(self, merged, target, reason):
+        self.assertIn(target, merged["refused_reviews"])
+        self.assertIn(reason, merged["refused_reviews"][target])
+        self.assertNotIn(target, [r["cluster"] for r in merged["reviews"]])
+        self.assertTrue(any(target in line for line in merged["failed_reads"]), merged["failed_reads"])
+
+    def test_a_refused_record_is_its_clusters_gap_and_the_rest_still_merge(self):
+        good = self.results(FakeFleet, NOW)
+        # One character changed on the way: in a sealed field, and in the
+        # encoded reads (which no longer decode, or decode to other reads).
+        at = good[1][1].index('"checks_revision":"') + len('"checks_revision":"')
+        bad_line = good[1][1][:at] + ("0" if good[1][1][at] != "0" else "1") + good[1][1][at + 1:]
+        at = good[1][1].index('"calls":"') + len('"calls":"') + 40
+        bad_reads = good[1][1][:at] + ("A" if good[1][1][at] != "A" else "B") + good[1][1][at + 1:]
+        cases = {
+            "changed": ((GEMMA, bad_line), "digest"),
+            "changed reads": ((GEMMA, bad_reads), "the review's reads"),
+            "cut short": ((GEMMA, good[1][1][: len(good[1][1]) // 2]), "not JSON"),
+            "missing": ((GEMMA, "I could not reach it."), "no review"),
+            "another cluster's": ((GEMMA, good[0][1]), "another cluster"),
+            "two reviews": ((GEMMA, good[1][1] + good[1][1]), "2 reviews"),
+        }
+        for name, (pair, reason) in cases.items():
+            with self.subTest(case=name):
+                merged = self.merged_with([good[0], pair])
+                self.assert_held(merged, GEMMA, reason)
+                self.assertIn(SEEDED, [r["cluster"] for r in merged["reviews"]])
+
+    def test_a_record_over_another_slice_is_refused(self):
+        stale = self.results(FakeFleet, NOW)
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        merged = self.merged_with(stale, now=NOW + timedelta(days=7))
+        self.assert_held(merged, SEEDED, "another state slice")
+
+    def test_a_held_cluster_keeps_its_ledger_entry_and_guards(self):
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        ledger, guards = self.state()
+        later = NOW + timedelta(days=7)
+        good = self.results(FakeFleet, later)
+        with mock.patch.dict(os.environ, {}):
+            merged = ur.merge_reviews(args(), [good[0], (GEMMA, "no record")], now=later)
+        self.assertIn(GEMMA, merged["refused_reviews"])
+        after, after_guards = self.state()
+        self.assertEqual(after["clusters"][GEMMA], ledger["clusters"][GEMMA])
+        self.assertEqual([g for g in after_guards["guards"] if g["cluster"] == GEMMA], [g for g in guards["guards"] if g["cluster"] == GEMMA])
+
+    def test_a_review_whose_json_is_over_the_cap_fits_encoded_and_round_trips(self):
+        # A live lane cluster's reads came to 66 KB as JSON (12-05); the
+        # listing's node pools and the review repeat their keys.
+        pools = [{"name": f"nap-{i}", "config": {"machineType": "e2-standard-4", "diskSizeGb": 100, "imageType": "COS_CONTAINERD",
+                  "oauthScopes": ["https://www.googleapis.com/auth/cloud-platform"], "shieldedInstanceConfig": {"enableIntegrityMonitoring": True}},
+                  "version": "1.33.5-gke.1000", "status": "RUNNING", "autoscaling": {"enabled": True, "autoprovisioned": True}} for i in range(200)]
+        calls = {"review": {"cluster": SEEDED, "pools": pools}}
+        self.assertGreater(len(json.dumps(calls)), ur.CLUSTER_REVIEW_MAX_BYTES)
+        body = {"kind": ur.CLUSTER_REVIEW_KIND, "version": ur.CLUSTER_REVIEW_VERSION, "checks_revision": ur.CHECKS_REVISION, "target": SEEDED, "slice_digest": "x", "calls": calls, "error": None}
+        line = ur.seal_review(body)
+        self.assertLess(len(line.encode()), ur.CLUSTER_REVIEW_MAX_BYTES)
+        sealed = json.loads(line[len(ur.CLUSTER_REVIEW_PREFIX):])
+        self.assertIsNone(sealed["error"])
+        self.assertEqual(ur._decode_calls(sealed["calls"]), calls)
+
+    def test_reads_that_dont_decode_are_refused_not_read(self):
+        def encoded(raw: bytes) -> str:
+            return base64.b64encode(raw).decode()
+
+        whole = zlib.compress(b'{"review":{}}')
+        cases = {
+            "not a string": {"review": {}},
+            "not base64": "!!not base64!!",
+            "base64 of nothing compressed": encoded(b"plain text"),
+            "a cut-short stream": encoded(whole[: len(whole) // 2]),
+            "data after the stream": encoded(whole + b"tail"),
+            "past the decompressed cap": encoded(zlib.compress(b"0" * (ur.REVIEW_CALLS_DECODED_MAX_BYTES + 10))),
+            "not JSON": encoded(zlib.compress(b"{not json")),
+            "nested past the interpreter": encoded(zlib.compress(b"[" * 200000 + b"]" * 200000)),
+            "nested past the depth cap": encoded(zlib.compress(b'{"a":' * (ur.REVIEW_CALLS_MAX_DEPTH + 1) + b"1" + b"}" * (ur.REVIEW_CALLS_MAX_DEPTH + 1))),
+        }
+        for name, value in cases.items():
+            with self.subTest(case=name), self.assertRaises(ValueError):
+                ur._decode_calls(value)
+        # Through parse_review: a record around a small zlib bomb (a few KB
+        # that inflate past the cap) is refused with the reason, never
+        # truncated and merged.
+        bomb = cases["past the decompressed cap"]
+        self.assertLess(len(bomb), 4096)
+        body = {"kind": ur.CLUSTER_REVIEW_KIND, "version": ur.CLUSTER_REVIEW_VERSION, "checks_revision": ur.CHECKS_REVISION, "target": SEEDED, "slice_digest": "x", "calls": bomb, "error": None, "digest": "0" * 64}
+        parsed, reason = ur.parse_review(ur.CLUSTER_REVIEW_PREFIX + ur._canonical(body), SEEDED, "x")
+        self.assertIsNone(parsed)
+        self.assertIn("past the cap", reason)
+
+    def test_a_resealed_record_from_another_collector_revision_is_refused(self):
+        # A mixed rollout: the child's image runs another collector revision,
+        # and its record is sealed whole, so only the revision check stands
+        # between it and the merge. It is held with that reason; the sibling
+        # still merges.
+        ledger, guards = self.state()
+        text = ur.seal_slice(ur.state_slice(GEMMA, ledger, guards, ur.run_flags(args())))
+        body = ur.cluster_review(GEMMA, text, run=FakeFleet(), now=NOW, session_factory=FakeSession)
+        other = "f" * 64 if ur.CHECKS_REVISION != "f" * 64 else "e" * 64
+        resealed = "the child said:\n" + ur.seal_review({**body, "checks_revision": other}) + "\n"
+        parsed, reason = ur.parse_review(resealed, GEMMA, self.slice_for(GEMMA))
+        self.assertIsNone(parsed)
+        self.assertIn("collector revision", reason)
+        good = self.results(FakeFleet, NOW, targets=(SEEDED,))
+        merged = self.merged_with([good[0], (GEMMA, resealed)])
+        self.assert_held(merged, GEMMA, "collector revision")
+        self.assertIn(SEEDED, [r["cluster"] for r in merged["reviews"]])
+
+    def test_a_refused_record_for_a_cluster_new_to_the_ledger_has_its_own_manifest_entry(self):
+        # A first run: no ledger cluster, so no listing line names GEMMA, and
+        # its sibling's accepted record already carries the project. The
+        # manifest still holds GEMMA, with the refusal as its error, so
+        # `finish` requires it in the document's scope.
+        self.assertFalse(self.state()[0].get("clusters"))
+        good = self.results(FakeFleet, NOW)
+        manifest_path = self.home / "m.json"
+        merged = ur.merge_reviews(args(manifest_file=str(manifest_path), output=str(self.home / "out.json"), report=str(self.home / "r.md")), [good[0], (GEMMA, "I could not reach it.")], now=NOW)
+        self.assertIn(GEMMA, merged["refused_reviews"])
+        entries = {e["name"]: e for e in merged["manifest"]["clusters"]}
+        self.assertIn(SEEDED, entries)
+        self.assertIn(GEMMA, entries)
+        self.assertEqual(entries[GEMMA]["outcome"], ur.MANIFEST_OUTCOME_GATE_FAILED)
+        self.assertIn("the child's review was not used", entries[GEMMA]["error"])
+        self.assertIn("no review", entries[GEMMA]["error"])
+
+    def test_a_record_nested_deep_is_refused_not_a_crash(self):
+        # Deep enough that re-encoding it for the digest would overflow the
+        # interpreter, small enough to pass the size caps.
+        deep = b"[" * 20000 + b"]" * 20000
+        calls = base64.b64encode(zlib.compress(deep, 9)).decode()
+        body = {"kind": ur.CLUSTER_REVIEW_KIND, "version": ur.CLUSTER_REVIEW_VERSION, "checks_revision": ur.CHECKS_REVISION, "target": SEEDED, "slice_digest": "x", "calls": calls, "error": None, "digest": "0" * 64}
+        parsed, reason = ur.parse_review(ur.CLUSTER_REVIEW_PREFIX + ur._canonical(body), SEEDED, "x")
+        self.assertIsNone(parsed)
+        self.assertIn("nest deeper", reason)
+        # Its peers still merge.
+        good = self.results(FakeFleet, NOW, targets=(SEEDED,))
+        merged = self.merged_with([good[0], (GEMMA, "the child said:\n" + ur.CLUSTER_REVIEW_PREFIX + ur._canonical({**body, "target": GEMMA}) + "\n")])
+        self.assertIn(GEMMA, merged["refused_reviews"])
+        self.assertIn(SEEDED, [r["cluster"] for r in merged["reviews"]])
+
+    def test_the_decode_cap_is_the_parents_own_state_cap(self):
+        import report_status  # noqa: PLC0415
+        self.assertLessEqual(ur.REVIEW_CALLS_DECODED_MAX_BYTES, report_status.STATE_MAX_BYTES)
+
+    def test_the_digest_covers_the_decoded_reads(self):
+        good = self.results(FakeFleet, NOW)
+        line = next(l for l in good[1][1].splitlines() if l.startswith(ur.CLUSTER_REVIEW_PREFIX))
+        sealed = json.loads(line[len(ur.CLUSTER_REVIEW_PREFIX):])
+        calls = ur._decode_calls(sealed["calls"])
+        # The same reads compressed another way keep the seal.
+        recompressed = {**sealed, "calls": base64.b64encode(zlib.compress(ur._canonical(calls).encode(), 1)).decode()}
+        self.assertNotEqual(recompressed["calls"], sealed["calls"])
+        parsed, reason = ur.parse_review(ur.CLUSTER_REVIEW_PREFIX + ur._canonical(recompressed), GEMMA, self.slice_for(GEMMA))
+        self.assertEqual(reason, "")
+        self.assertEqual(parsed["calls"], calls)
+        # Other reads under the same digest are refused.
+        changed = copy.deepcopy(calls)
+        changed["enumerate"][0][0]["status"] = "STOPPING"
+        swapped = {**sealed, "calls": ur._encode_calls(changed)}
+        parsed, reason = ur.parse_review(ur.CLUSTER_REVIEW_PREFIX + ur._canonical(swapped), GEMMA, self.slice_for(GEMMA))
+        self.assertIsNone(parsed)
+        self.assertIn("digest", reason)
+
+    def test_an_oversized_review_is_replaced_by_one_naming_the_cap(self):
+        # Hex doesn't compress below half its length, so this is over the cap encoded.
+        pad = secrets.token_hex(ur.CLUSTER_REVIEW_MAX_BYTES)
+        body = {"kind": ur.CLUSTER_REVIEW_KIND, "version": ur.CLUSTER_REVIEW_VERSION, "checks_revision": ur.CHECKS_REVISION, "target": SEEDED, "slice_digest": "x", "calls": {"review": {"cluster": SEEDED, "pad": pad}}, "error": None}
+        line = ur.seal_review(body)
+        self.assertLess(len(line.encode()), ur.CLUSTER_REVIEW_MAX_BYTES)
+        parsed, reason = ur.parse_review(line, SEEDED, "x")
+        self.assertIsNone(parsed)
+        self.assertIn("over the", reason)
+
+    def test_a_slice_for_another_cluster_or_with_another_clusters_state_is_refused(self):
+        ledger, guards = ur.empty_ledger(), ur.empty_guards()
+        flags = ur.run_flags(args())
+        other = ur.seal_slice(ur.state_slice(GEMMA, ledger, guards, flags))
+        body = ur.cluster_review(SEEDED, other, run=FakeFleet(), now=NOW)
+        self.assertIn("not " + SEEDED, body["error"])
+        widened = ur.state_slice(SEEDED, ledger, guards, flags)
+        widened["guards"]["guards"] = [{"cluster": GEMMA, "id": "g"}]
+        body = ur.cluster_review(SEEDED, ur.seal_slice(widened), run=FakeFleet(), now=NOW)
+        self.assertIn("another cluster", body["error"])
+
+    def test_the_parent_runs_no_command(self):
+        results = self.results(FakeFleet, NOW)
+
+        def no_commands(argv, **_k):
+            raise AssertionError(f"the parent ran {argv}")
+
+        with mock.patch.object(ur, "default_run", no_commands):
+            merged = self.merged_with(results)
+        self.assertEqual(merged["refused_reviews"], {})
+
+    def test_the_cli_round_trips_slices_reviews_and_the_merge(self):
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        out = io.StringIO()
+        with redirect_stdout(out), mock.patch.object(ur, "broker_state", return_value=None):
+            self.assertEqual(ur.main(["--scope-projects", PROJECT, "--full", "--slices", SEEDED, GEMMA]), 0)
+        slices = dict(line.split(" ", 1) for line in out.getvalue().splitlines())
+        self.assertEqual(sorted(slices), sorted([SEEDED, GEMMA]))
+        pairs = []
+        for target in (SEEDED, GEMMA):
+            slice_path = self.home / f"slice-{target.replace('/', '_')}"
+            slice_path.write_text("the parent's slice:\n" + slices[target] + "\n")
+            out = io.StringIO()
+            with redirect_stdout(out), mock.patch.object(ur, "default_run", FakeFleet()), mock.patch.object(ur, "default_monitoring_session", FakeSession):
+                self.assertEqual(ur.main(["--scope-projects", PROJECT, "--cluster-review", target, "--slice-file", str(slice_path)]), 0)
+            result_path = self.home / f"result-{target.replace('/', '_')}"
+            result_path.write_text(out.getvalue())
+            pairs.append(f"{target}={result_path}")
+        out = io.StringIO()
+
+        def no_commands(argv, **_k):
+            raise AssertionError(f"the parent ran {argv}")
+
+        with redirect_stdout(out), mock.patch.object(ur, "default_run", no_commands), mock.patch.object(ur, "broker_state", return_value=None):
+            self.assertEqual(ur.main(["--scope-projects", PROJECT, "--full", "--dry-run", "--merge-reviews", *pairs]), 0)
+        self.assertIn("unchanged", out.getvalue().lower())
+
+    def test_the_cli_refuses_a_malformed_pair_or_a_stray_slice_file(self):
+        for argv in (["--merge-reviews", "results.txt"], ["--merge-reviews", f"{SEEDED}="], ["--slice-file", "x"]):
+            with self.subTest(argv=argv), redirect_stderr(io.StringIO()):
+                self.assertEqual(ur.main(["--scope-projects", PROJECT, *argv]), ur.EXIT_USAGE)
+
+    def _resealed(self, text, mutate):
+        line = next(l for l in text.splitlines() if l.startswith(ur.CLUSTER_REVIEW_PREFIX))
+        body = json.loads(line[len(ur.CLUSTER_REVIEW_PREFIX):])
+        body.pop("digest")
+        body["calls"] = ur._decode_calls(body["calls"])
+        mutate(body["calls"])
+        return ur.seal_review(body)
+
+    def test_a_record_cannot_reach_another_clusters_state(self):
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        later = NOW + timedelta(days=7)
+        _, guards = self.state()
+        gemma_guard = next(g["id"] for g in guards["guards"] if g["cluster"] == GEMMA)
+
+        def clear_a_peers_guard(calls):
+            calls["recheck"]["cleared"] = list(calls["recheck"]["cleared"]) + [gemma_guard]
+
+        def other_server_config(calls):
+            calls["server_config"][0]["defaultClusterVersion"] = "9.9.9-gke.1"
+
+        good = self.results(FakeFleet, later)
+        merged = self.merged_with([(SEEDED, self._resealed(good[0][1], clear_a_peers_guard)), good[1]], now=later)
+        self.assert_held(merged, SEEDED, "outside its cluster")
+        self.assertIn(gemma_guard, [g["id"] for g in merged["guards"]])
+        merged = self.merged_with([(SEEDED, self._resealed(good[0][1], other_server_config)), good[1]], now=later)
+        self.assertTrue(any("disagree on its server config" in line for line in merged["failed_reads"]), merged["failed_reads"])
+        self.assertNotIn("9.9.9", json.dumps(merged["unchanged"]))
+
+        def guard_with_a_peers_id(calls):
+            calls["recheck"]["refreshed"] = [gemma_guard]
+
+        def guards_not_a_list(calls):
+            calls["recheck"]["cleared"] = {"x": 1}
+
+        for mutate, reason in ((guard_with_a_peers_id, "outside its cluster"), (guards_not_a_list, "not lists of guard ids")):
+            merged = self.merged_with([(SEEDED, self._resealed(good[0][1], mutate)), good[1]], now=later)
+            self.assert_held(merged, SEEDED, reason)
+
+    def test_a_resealed_record_of_the_wrong_shape_is_held_never_a_crash(self):
+        # A child that recomputes the digest can send any shape. Each one
+        # below broke the merge for every cluster before it was checked: now
+        # it holds its own cluster and its peer merges.
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        later = NOW + timedelta(days=7)
+        good = self.results(FakeFleet, later)
+
+        def setter(part, value):
+            def mutate(calls):
+                calls[part] = value
+            return mutate
+
+        def op_field(calls):
+            calls["operations"] = [[{"name": "op-1", "targetLink": 5}], None]
+
+        shapes = {
+            "enumerate not a pair": setter("enumerate", 5),
+            "enumerate one element": setter("enumerate", [[{"project": PROJECT}]]),
+            "operations an object": setter("operations", {"a": 1}),
+            "operations three elements": setter("operations", [[], None, 1]),
+            "operation link a number": op_field,
+            "enumerate error a number": setter("enumerate", [[], 5]),
+            "server config a number": setter("server_config", 5),
+        }
+        for name, mutate in shapes.items():
+            with self.subTest(shape=name):
+                merged = self.merged_with([(SEEDED, self._resealed(good[0][1], mutate)), good[1]], now=later)
+                self.assertIn(SEEDED, merged["refused_reviews"])
+                self.assertNotIn(GEMMA, merged["refused_reviews"])
+
+    def test_records_that_still_break_the_merge_hold_every_cluster_and_the_manifest_prints(self):
+        # Records that pass every check but still raise inside the run (a
+        # shape no check foresaw): the safety net runs it again with every
+        # record refused. The first run is made to raise here.
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        later = NOW + timedelta(days=7)
+        good = self.results(FakeFleet, later)
+        real, calls = ur.collect_fleet, []
+
+        def first_raises(*a, **k):
+            calls.append(1)
+            if len(calls) == 1:
+                raise KeyError("project")
+            return real(*a, **k)
+
+        with mock.patch.object(ur, "collect_fleet", side_effect=first_raises):
+            merged = self.merged_with(good, now=later)
+        self.assertEqual(len(calls), 2)
+        for cluster in (SEEDED, GEMMA):
+            self.assertIn("the merge could not use the children's reviews", merged["refused_reviews"].get(cluster, ""))
+        self.assertIn("report", merged)
+
+    def test_the_safety_net_never_reruns_a_state_error_or_a_run_that_began_writing(self):
+        # Neither is the children's records: a second run would replace the
+        # real cause with the crash record the first one set aside, or write
+        # the store's state again after it was saved.
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        later = NOW + timedelta(days=7)
+        good = self.results(FakeFleet, later)
+        real = ur.collect_fleet
+        raises = {
+            "a state error": lambda *a, **k: (_ for _ in ()).throw(ur.StateUnreadable("the real cause")),
+            "a store path it may not use": lambda *a, **k: (_ for _ in ()).throw(PermissionError("denied")),
+            "after a write began": lambda *a, **k: (k["on_write"](), (_ for _ in ()).throw(KeyError("project")))[1],
+        }
+        for name, first in raises.items():
+            calls = []
+
+            def counted(*a, first=first, **k):
+                calls.append(1)
+                return first(*a, **k) if len(calls) == 1 else real(*a, **k)
+
+            with self.subTest(case=name), mock.patch.object(ur, "collect_fleet", side_effect=counted):
+                with self.assertRaises((ur.StateUnreadable, PermissionError, KeyError)) as caught:
+                    ur.merge_reviews(args(), good, now=later)
+                self.assertEqual(len(calls), 1)
+                if name == "a state error":
+                    self.assertEqual(str(caught.exception), "the real cause")
+
+    def test_the_write_hook_fires_before_the_first_write_and_never_on_a_dry_run(self):
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        later = NOW + timedelta(days=7)
+        good = self.results(FakeFleet, later)
+        for dry_run in (True, False):
+            told = []
+            real = ur.collect_fleet
+
+            def watched(*a, **k):
+                inner = k["on_write"]
+
+                def hook():
+                    told.append((ur.LEDGER_FILENAME, json.loads((self.home / ur.LEDGER_FILENAME).read_text())["clusters"]))
+                    inner()
+                k["on_write"] = hook
+                return real(*a, **k)
+
+            before = json.loads((self.home / ur.LEDGER_FILENAME).read_text())["clusters"]
+            with self.subTest(dry_run=dry_run), mock.patch.object(ur, "collect_fleet", side_effect=watched):
+                ur.merge_reviews(args(dry_run=dry_run), good, now=later)
+                self.assertEqual(len(told), 0 if dry_run else 1)
+                if told:
+                    self.assertEqual(told[0][1], before)
+
+    def test_slices_refuse_the_states_the_collector_refuses(self):
+        ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
+        ledger, guards = self.home / ur.LEDGER_FILENAME, self.home / ur.GUARDS_FILENAME
+
+        def slices():
+            err = io.StringIO()
+            with redirect_stdout(io.StringIO()) as out, redirect_stderr(err), mock.patch.object(ur, "broker_state", return_value=None):
+                code = ur.main(["--scope-projects", PROJECT, "--full", "--slices", SEEDED])
+            return code, out.getvalue(), err.getvalue()
+
+        saved = guards.read_bytes()
+        guards.unlink()
+        code, out, err = slices()
+        self.assertEqual((code, out), (ur.EXIT_USAGE, ""))
+        self.assertIn("is absent beside a live", err)
+        guards.write_bytes(saved)
+        # A ledger set aside by an earlier run: with guards beside no
+        # ledger, only the crash-record check stands between the slices
+        # and an empty baseline.
+        crash = self.home / (ur.LEDGER_FILENAME + ".unreadable-20261208T000000Z")
+        ledger.rename(crash)
+        code, out, err = slices()
+        self.assertEqual((code, out), (ur.EXIT_USAGE, ""))
+        self.assertIn("a crash record", err)
+        crash.rename(ledger)
+        self.assertEqual(slices()[0], 0)
+        link = self.home.parent / (self.home.name + "-link")
+        link.symlink_to(self.home)
+        try:
+            with mock.patch.object(ur, "data_dir", return_value=link):
+                code, out, err = slices()
+        finally:
+            link.unlink()
+        self.assertEqual((code, out), (ur.EXIT_USAGE, ""))
+        self.assertIn("is a symbolic link", err)
+
+    def test_a_result_nested_past_the_interpreter_is_refused_not_a_crash(self):
+        # Under the line cap, and deep enough that json.loads raises
+        # RecursionError on the interpreters the worker image may carry.
+        deep = ur.CLUSTER_REVIEW_PREFIX + "[" * 30000 + "]" * 30000
+        parsed, reason = ur.parse_review(deep, SEEDED, "x")
+        self.assertIsNone(parsed)
+        self.assertTrue(reason)
+        with mock.patch.object(ur.json, "loads", side_effect=RecursionError):
+            parsed, reason = ur.parse_review(ur.CLUSTER_REVIEW_PREFIX + "{}", SEEDED, "x")
+        self.assertIsNone(parsed)
+        self.assertIn("not JSON", reason)
+
+    def test_an_operation_guard_is_answered_by_its_own_clusters_operation_alone(self):
+        guard = {"id": f"{SEEDED}#failure#op#operation/op-1", "cluster": SEEDED, "entry": ur.ENTRY_OPERATION, "object": "operation/op-1"}
+        peer_op = {"project": PROJECT, "name": "op-1", "operationType": "UPGRADE_MASTER", "status": "DONE", "targetLink": f"https://container.googleapis.com/v1/projects/{PROJECT}/locations/{LOCATION}/clusters/gemma-gpu-upgraded", "startTime": "2026-10-08T00:00:00Z", "endTime": "2026-10-08T01:00:00Z"}
+        out = ur.recheck_operation_guards([guard], [peer_op], {PROJECT}, set(), "2026-10-09T00:00:00Z")
+        self.assertNotIn(guard["id"], [c["id"] for c in out["cleared"]])
+        self.assertIn(guard["id"], [c["id"] for c in out["unlisted"]])

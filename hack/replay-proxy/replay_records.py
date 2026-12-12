@@ -35,7 +35,9 @@ when they name exactly one. A line none of these name (an untagged auxiliary cal
 a retried attempt's tag) counts toward no run. A line with no `ts`, or one
 that is not a finite number, joins no conversation, since conversations are
 grouped in `ts` order; it still counts toward the run its own cards or tag
-name, and annotate's log says how many there were (`undated_lines`).
+name, and annotate's log says how many there were (`undated_lines`). A
+dated line that would reach its run only through an undated one (a cardless
+opening whose continuation has no `ts`) counts toward no run either.
 lane_report.py counts its lane runs with the same join, without the tag.
 
 Writing is idempotent: each call replaces the five fields and keeps every
