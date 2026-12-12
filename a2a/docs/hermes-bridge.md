@@ -1182,6 +1182,8 @@ nothing of it follows the final event. What of the input is published is the sam
 
 In a run of `key=value` pairs with no blank between them (joined by a mark such as `&`, `|`, `/` or `#`), the scrub's `key=value` rule reads a later pair whose value opens with a quote as its own pair, the value under its own key; a quote that closes a quoted text on its line opens no value. The rule also reads a key that stands straight after a backslash escape of a line break, a carriage return or a tab (`\n`, `\r`, `\t`), as text inside a JSON, Go or shell string has them: the pair is read as with the character itself in the escape's place, so a key after `\n` opens a line and its value ends where the line does.
 
+Where the value behind a prose credential noun and verb is the key of a pair (`the token is API_TOKEN='…'`, or `The password is:` with `password: …` on the next line), the scrub redacts that key as the prose value, and more with it: under a credential key, the pair's value as the `key=value` rule redacts it there; under any other key, the first word of the pair's value when that word is token-shaped and starts no pair of a credential key. Where the pair's value is a second pair or holds one (`the token is API_TOKEN: token: …`), the value of the second pair is redacted under its own key as well.
+
 In both modes, values under keys with `token`, `secret`, `password`,
 `passwd`, `authorization`, `passphrase`, `api_key`/`api-key`, `private_key`, `ssh_key`,
 `signing_key`, `key_data`, `cookie` or `credential` as a whole component (`access_token`,
