@@ -7616,6 +7616,11 @@ class A3ConfigConnectorReadsReturnNoNodeMetadataValues(unittest.TestCase):
         self.assertIn("\t\t\tif !kccTableColumns.Has(name) {\n\t\t\t\treturn fmt.Errorf(", check)
         self.assertIn("\t\ts.columnsJudged, s.columns = true, len(columns)\n\t} else if !s.columnsJudged {\n\t\treturn errors.New(", check)
         self.assertRegex(check, r"\t\tif len\(cells\) > s\.columns \{\n(\t\t\t//[^\n]*\n)*\t\t\treturn fmt\.Errorf\(")
+        # Rows and cells of another type are refused, not passed uncounted.
+        for shape in ("rows, ok := table[fieldRows].([]any)\n\tif !ok && table[fieldRows] != nil {",
+                      "row, ok := r.(map[string]any)\n\t\tif !ok {",
+                      "cells, ok := row[fieldCells].([]any)\n\t\tif !ok {"):
+            self.assertRegex(check, re.escape(shape) + r"\n\t*return errors\.New\(")
         self.assertIn("\tstream := &nodeMetadataStream{}\n", h.go_function_body(source, "redactNodeMetadataResponse"))
         # Each kind by its own entry, a typed list's items by the list's kind, a metadata-only
         # view by its annotations, and any other kind refused.

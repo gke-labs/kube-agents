@@ -174,6 +174,14 @@ func TestRedactNodeMetadataObject(t *testing.T) {
 		}
 	})
 
+	t.Run("a single partial metadata object loses its annotation values", func(t *testing.T) {
+		partial := `{"apiVersion":"meta.k8s.io/v1","kind":"PartialObjectMetadata",
+			"metadata":{"name":"c","annotations":{"kubectl.kubernetes.io/last-applied-configuration":"{\"spec\":{\"metadataStartupScript\":\"planted-node-metadata-value\"}}"}}}`
+		if _, err := redactedNodeMetadataJSON(t, partial); err != nil {
+			t.Fatal(err)
+		}
+	})
+
 	t.Run("an object without node metadata is unmarked", func(t *testing.T) {
 		obj, err := redactedNodeMetadataJSON(t, `{"apiVersion":"container.cnrm.cloud.google.com/v1beta1","kind":"ContainerCluster","metadata":{"name":"c"},"spec":{"location":"x"}}`)
 		if err != nil {

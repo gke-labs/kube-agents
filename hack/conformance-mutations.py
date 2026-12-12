@@ -7820,7 +7820,7 @@ Mutation(
         "A3-kcc-list-items-unredacted",
         "k8s-api-proxy/pkg/k8sapiproxy/nodemetadata.go",
         ("\t\t\treturn eachItem(obj, func(item map[string]any) error { return redactKCCObject(item, k) })\n",
-         "\t\t\treturn nil\n"),
+         "\t\t\t_ = k\n\t\t\treturn nil\n"),
         "test_A3_kube_proxy_redacts_node_metadata_in_config_connector_reads",
         "pass a typed list of these kinds whole",
     ),
@@ -7875,10 +7875,18 @@ Mutation(
         "pass a Table row with a cell past its columns, so that cell crosses unjudged",
     ),
     Mutation(
+        "A3-kcc-table-cells-any-shape",
+        "k8s-api-proxy/pkg/k8sapiproxy/nodemetadata.go",
+        ("\t\tcells, ok := row[fieldCells].([]any)\n\t\tif !ok {\n",
+         "\t\tcells, ok := row[fieldCells].([]any)\n\t\tif false && !ok {\n"),
+        "test_A3_kube_proxy_redacts_node_metadata_in_config_connector_reads",
+        "pass a Table row whose cells aren't an array, so its values cross uncounted",
+    ),
+    Mutation(
         "A3-kcc-bookmark-marker-any-value",
         "k8s-api-proxy/pkg/k8sapiproxy/nodemetadata.go",
         ('\t\tif key == initialEventsEndAnnotation && value == "true" {\n',
-         '\t\tif key == initialEventsEndAnnotation {\n'),
+         '\t\tif key == initialEventsEndAnnotation && (value == "true" || value != "true") {\n'),
         "test_A3_kube_proxy_redacts_node_metadata_in_config_connector_reads",
         "keep the bookmark marker annotation whatever its value, so a copy "
         "under that key comes back",

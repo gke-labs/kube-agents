@@ -324,8 +324,8 @@ func redactKCCValue(node map[string]any, field string, value any, shape kccMetad
 // a printer column added to the CRD later can't carry a value out in a cell.
 var kccTableColumns = sets.New("Name", "Age", "Ready", "Status", "Status Age")
 
-// checkTable refuses a Table whose columns aren't all kccTableColumns, or with a row that has
-// more cells than columns. A Table with no column definitions passes only after an earlier
+// checkTable refuses a Table whose columns aren't all kccTableColumns, whose rows or cells aren't
+// arrays, or with a row that has more cells than columns. A Table with no column definitions passes only after an earlier
 // Table of the same stream had its definitions judged: a watch's later events, whose rows follow
 // the columns already sent, and are counted against them. A first Table, or the one Table of a
 // buffered body, with none is refused, and definitions on a later event are judged again.
@@ -346,10 +346,19 @@ func (s *nodeMetadataStream) checkTable(table map[string]any) error {
 	} else if !s.columnsJudged {
 		return errors.New("table column definitions are missing")
 	}
-	rows, _ := table[fieldRows].([]any)
+	rows, ok := table[fieldRows].([]any)
+	if !ok && table[fieldRows] != nil {
+		return errors.New("table rows are not an array")
+	}
 	for _, r := range rows {
-		row, _ := r.(map[string]any)
-		cells, _ := row[fieldCells].([]any)
+		row, ok := r.(map[string]any)
+		if !ok {
+			return errors.New("a table row is not an object")
+		}
+		cells, ok := row[fieldCells].([]any)
+		if !ok {
+			return errors.New("a table row's cells are not an array")
+		}
 		if len(cells) > s.columns {
 			// kubectl's printer drops such a cell, but it would still cross this proxy.
 			return fmt.Errorf("a table row has %d cells for %d columns", len(cells), s.columns)

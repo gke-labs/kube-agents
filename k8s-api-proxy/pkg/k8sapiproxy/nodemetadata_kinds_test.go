@@ -245,6 +245,22 @@ func TestKCCTableRowsAreCountedAgainstTheColumns(t *testing.T) {
 	if err := redactNodeMetadataObject(table(columns+",", 6)); err == nil {
 		t.Error("a row with a cell past the columns was passed")
 	}
+	// Rows and cells of the wrong type are refused, not passed uncounted.
+	for name, rows := range map[string]string{
+		"rows not an array":   `"rows":{"cells":["x"]}`,
+		"a row not an object": `"rows":["x"]`,
+		"cells an object":     `"rows":[{"cells":{"a":"x","b":"x"}}]`,
+		"cells a string":      `"rows":[{"cells":"x"}]`,
+		"cells missing":       `"rows":[{"object":{}}]`,
+	} {
+		obj, err := parseJSONObject([]byte(`{"apiVersion":"meta.k8s.io/v1","kind":"Table",` + columns + `,` + rows + `}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := redactNodeMetadataObject(obj); err == nil {
+			t.Errorf("%s: passed", name)
+		}
+	}
 	// In a watch the later events' rows are counted against the columns the first one sent.
 	stream := &nodeMetadataStream{}
 	if err := stream.redactInStream(table(columns+",", 5)); err != nil {
