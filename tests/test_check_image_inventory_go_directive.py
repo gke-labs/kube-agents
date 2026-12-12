@@ -43,6 +43,9 @@ _CALL_SITES = (
 _TOOLCHAIN_PIN = "ENV GOTOOLCHAIN=local"
 _BUILDER_FROM = "FROM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS builder"
 
+# The digest of a pin, after its tag: the version is read from the tag half.
+_DIGEST = "@sha256:" + "a" * 64
+
 # (builder tag, go directive, expected to pass, fragment the failure names).
 # Pass cases: equal major.minor, whatever the patch; a patch or pre-release
 # tag at or above the directive. Fail cases: either side ahead on major.minor,
@@ -55,6 +58,11 @@ _CASES = (
     ("1.27.3-alpine", "1.27.3", True, ""),
     ("1.28rc1-alpine", "1.28rc1", True, ""),
     ("1.28-alpine", "1.28rc1", True, ""),
+    ("1.27.3-alpine" + _DIGEST, "1.27.3", True, ""),
+    ("1.27.3" + _DIGEST, "1.27.3", True, ""),
+    ("1.27-alpine" + _DIGEST, "1.27.3", True, ""),
+    ("1.27.0-alpine" + _DIGEST, "1.27.3", False, "below the 'go 1.27.3' floor"),
+    ("1.26-alpine" + _DIGEST, "1.27.0", False, "Move both together"),
     ("1.27-alpine", "1.28.0", False, "Move both together"),
     ("1.26-alpine", "1.27.0", False, "Move both together"),
     ("1.28.0-alpine", "1.27.0", False, "Move both together"),
