@@ -418,5 +418,9 @@
     "VertexAITrainingPipeline aiplatform status.observedState.trainingTaskMetadata",
     "VertexAITuningJob aiplatform status.observedState.tuningDataStats.supervisedTuningDataStats.userDatasetExamples[].parts[].videoMetadata",
     "VisionAIApplication visionai spec.applicationConfigs.nodes[].nodeConfig.vertexCustomConfig.attachApplicationMetadata"
-  ]
+  ],
+  "notes": {
+    "NetworkConnectivityServiceConnectionMap networkconnectivity spec.consumerPSCConfigs[].producerInstanceMetadata": "Private Service Connect producer instance metadata on a service connection map, not metadata a customer sets on VMs; redacting it would hide PSC details for no gain.",
+    "NetworkConnectivityServiceConnectionMap networkconnectivity status.observedState.consumerPSCConnections[].producerInstanceMetadata": "Private Service Connect producer instance metadata on a service connection map, not metadata a customer sets on VMs; redacting it would hide PSC details for no gain."
+  }
 }
