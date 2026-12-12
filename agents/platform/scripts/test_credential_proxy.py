@@ -10324,7 +10324,15 @@ class KeepAliveTest(_CredentialedUnixServer):
         with mock.patch.object(credential_proxy, "KEEPALIVE_IDLE_SECONDS", _SHORT_IDLE_SECONDS):
             for shape, sent_whole, dripped, named in shapes:
                 with self.subTest(shape=shape):
+                    # Waited for, not timed: with no whole-request window the
+                    # per-read timeout never trips on the drip, and the
+                    # connection is held until the drip ends, so half the
+                    # drip's length tells the window from its absence, and a
+                    # loaded runner can't reach it by stalling (#9467).
+                    close_bound = len(dripped) * _DRIP_INTERVAL_SECONDS / 2
+                    self.assertGreater(close_bound, 5 * _SHORT_IDLE_SECONDS, "the drip must far outlast the window")
                     sock = self.connect()
+                    sock.settimeout(close_bound)
                     stop = threading.Event()
                     self.addCleanup(stop.set)
                     with self.assertLogs(credential_proxy.LOGGER, level="DEBUG") as logs:
@@ -10332,8 +10340,11 @@ class KeepAliveTest(_CredentialedUnixServer):
                             sock.sendall(sent_whole)
                         _drip(sock, dripped, stop)
                         started = time.monotonic()
-                        self.assertTrue(self.closed_by_server(sock), "the dripping connection was not closed")
-                        self.assertLess(time.monotonic() - started, _CLOSE_WAIT_SECONDS)
+                        try:
+                            self.assertTrue(self.closed_by_server(sock), "the dripping connection was not closed")
+                        except TimeoutError:
+                            self.fail(f"the dripping connection was still open after {close_bound}s: no window ended it")
+                        self.assertLess(time.monotonic() - started, close_bound)
                         stop.set()
                         time.sleep(_RESET_SETTLE_SECONDS)  # the handler thread logs after the close
                     stalled = [line for line in logs.output if "request stalled" in line]
