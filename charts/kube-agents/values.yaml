@@ -123,6 +123,14 @@ global:
   # pulls from the mirror. (The fluent-bit logging sidecar follows
   # thirdPartyImageRegistry below).
   imageRegistry: ""
+  # On a release chart, the shipped profiles' persona and worker images render
+  # as repository:tag@sha256:<digest>, from the digests the release recorded
+  # (kube-agents.profileImage). Under imageRegistry the repository is rewritten
+  # to the mirror and the digest kept, which is right for a mirror that copies
+  # images byte for byte (make mirror-images does with crane or skopeo; its
+  # docker fallback changes digests). Set false for a mirror whose copies have
+  # other digests: those profiles then render by tag.
+  imageRegistryKeepsDigest: true
   # Registry prefix for images this project does not build (LiteLLM,
   # fluent-bit, the NATS bus's four images, GitHub token minter, Hindsight).
   # Empty leaves them on their upstream registries; set it only when the
@@ -2787,8 +2795,9 @@ profiles:
   # (`agents/fleet-audit/persona`). It reads no cluster itself: each cluster's
   # checks run as a delegated `cluster` task, so the cluster profile must list
   # `unattended` for a scheduled run's children. Off by default; while on, the
-  # operator runs the compliance-audit-canary and fleet-consistency-drift-canary
-  # built-ins (shadow runs) on it.
+  # operator runs the compliance-audit-canary, ai-security-audit-canary,
+  # fleet-consistency-drift-canary and upgrade-retrospective-canary built-ins
+  # (shadow runs) on it.
   fleetAudit:
     enabled: false
     description: >-

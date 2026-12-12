@@ -1353,6 +1353,98 @@ MUTATIONS: list[Mutation] = [
         "project answer the curator sends, the gateway's included",
     ),
     Mutation(
+        "A3-gateway-asks-with-no-planner",
+        "k8s-operator/internal/controller/platformagent_a2a_identities.go",
+        ("if gatewayAsksProjectMemory(agent) {", "if a2aCuratorEnabled() {"),
+        "test_A3_only_the_gateway_asks_the_project_query_for_the_named_planner",
+        "render the gateway's project query grant whenever the curator runs -- "
+        "harmless-looking, and the gate on a named planner is gone from the bus",
+    ),
+    Mutation(
+        "A3-project-recall-folds-case",
+        "a2a/gateway/project_recall.go",
+        ("\tcase profile != planner:\n", "\tcase !strings.EqualFold(profile, planner):\n"),
+        "test_A3_only_the_gateway_asks_the_project_query_for_the_named_planner",
+        "compare the planner's name case-insensitively -- a second profile "
+        "differing only in case reads the planner's records",
+    ),
+    Mutation(
+        "A3-project-record-no-source-passes",
+        "a2a/gateway/project_recall.go",
+        ("if sources == nil || len(*sources) == 0 {\n\t\treturn memory.SourceRefusalNone",
+         "if sources == nil || len(*sources) == 0 {\n\t\treturn \"\""),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "let a record with no source through -- nothing then says the asker could see it",
+    ),
+    Mutation(
+        "A3-project-source-any-repository",
+        "a2a/gateway/project_recall.go",
+        ('\t\treturn projectSourceRepoNotListed\n', '\t\treturn ""\n'),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "accept a pr or issue on any repository once both lists are read -- a "
+        "record built from an unlisted repository's history reaches the planner",
+    ),
+    Mutation(
+        "A3-project-source-managed-list-ignored",
+        "a2a/gateway/project_recall.go",
+        ("(a.managedOK && slices.Contains(a.managed, key) || a.projectOK", "(a.projectOK"),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "check a cited repository against the project list alone, since the "
+        "records come from there -- a record citing a managed repository's "
+        "pull request is then dropped",
+    ),
+    Mutation(
+        "A3-project-source-unreadable-list-passes",
+        "a2a/gateway/project_recall.go",
+        ('\t\t\treturn projectSourceRepoListUnreadable\n', '\t\t\treturn ""\n'),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "let a source through when a list can't be read, since the other list "
+        "was checked -- the unread list might not have named it",
+    ),
+    Mutation(
+        "A3-project-source-unreadable-project-list-trusted",
+        "a2a/gateway/project_recall.go",
+        ("a.projectOK && slices.Contains(a.project, key)", "slices.Contains(a.project, key)"),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "check the project list's entries without asking whether it was read "
+        "-- the asker's list then speaks for a list that failed to load",
+    ),
+    Mutation(
+        "A3-project-source-project-list-not-mounted",
+        "k8s-operator/internal/controller/project_planner.go",
+        ("\t\t\t\t{Key: gitopsStateProjectReposKey, Path: gitopsStateProjectReposKey},\n", ""),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "mount the managed list alone, as before -- a record citing its own "
+        "project repository is then never attached",
+    ),
+    Mutation(
+        "A3-project-incident-outside-the-grant",
+        "a2a/gateway/project_recall.go",
+        ("return verdict(t) == nil && g.parentScopeHolds(taskScope, t.scope()) && g.checkPinnedTiers(profile, &t, tier) == nil",
+         "return verdict(t) == nil && g.checkPinnedTiers(profile, &t, tier) == nil"),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "check an incident's cluster against the install's scope alone -- a task "
+        "granted one cluster reads incidents from every cluster",
+    ),
+    Mutation(
+        "A3-project-incident-ignores-the-tier",
+        "a2a/gateway/project_recall.go",
+        ("return verdict(t) == nil && g.parentScopeHolds(taskScope, t.scope()) && g.checkPinnedTiers(profile, &t, tier) == nil",
+         "return verdict(t) == nil && g.parentScopeHolds(taskScope, t.scope())"),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "drop the pinned-tier check -- a task at a tier a cluster's pinned "
+        "profile refuses still reads that cluster's incidents",
+    ),
+    Mutation(
+        "A3-project-record-id-unsanitized",
+        "a2a/gateway/project_recall.go",
+        ('fmt.Fprintf(&sb, "record: %s\\n", projectRecallField(r.DocumentID))',
+         'fmt.Fprintf(&sb, "record: %s\\n", r.DocumentID)'),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "write a record's id raw -- its newlines and tags then open a line, or "
+        "close the block, outside the record's indented text",
+    ),
+    Mutation(
         "A3-browser-reads-the-project-query",
         "k8s-operator/internal/controller/platformagent_a2a_identities.go",
         ("\t\tdeny = append(deny, a2aMemoryProjectSubject)\n", "\t\tdeny = deny[:len(deny):len(deny)]\n"),
@@ -6099,6 +6191,32 @@ Mutation(
         "admit every pod in the namespace to the report store, since the "
         "listener checks the broker's token anyway -- the sandbox and every "
         "session pod then reach the fleet-audit memory on the pod network",
+    ),
+    Mutation(
+        "A3-web-console-bus-reads-the-bus",
+        "a2a/authcallout/testdata/rendered-identity-map.json",
+        ('        "subscribe": [\n          "_INBOX.web-console.>"\n', '        "subscribe": [\n          "a2a.>",\n          "_INBOX.web-console.>"\n'),
+        "test_A3_the_web_console_principal_holds_a_turn_a_read_request_and_its_inbox_alone",
+        "let the web console server subscribe a2a.>, since the retired console "
+        "read the bus directly -- it then reads every task off the bus instead "
+        "of through the gateway's tier-bounded route",
+    ),
+    Mutation(
+        "A3-web-console-bus-gets-jetstream",
+        "a2a/authcallout/testdata/rendered-identity-map.json",
+        ('          "a2a.console.read.>",\n', '          "a2a.console.read.>",\n          "$JS.API.>",\n'),
+        "test_A3_the_web_console_principal_holds_a_turn_a_read_request_and_its_inbox_alone",
+        "give the web console server the JetStream API for a transcript read "
+        "-- it then reads any stream, KV_session-state included, past the tier",
+    ),
+    Mutation(
+        "A3-console-read-route-visible-to-a2a-readers",
+        "k8s-operator/internal/controller/platformagent_a2a_identities.go",
+        ('a2aDispatchStopPrefix + ">", a2aConsoleReadSubjects}', 'a2aDispatchStopPrefix + ">"}'),
+        "test_A3_no_a2a_reader_sees_a_console_read_request",
+        "drop the read route from the browsers' deny list, since they never "
+        "publish there -- every a2a.> reader, console-mcp included, then "
+        "receives each person's login token",
     ),
     Mutation(
         "C1-agent-api-door-admits-every-pod",

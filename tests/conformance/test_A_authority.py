@@ -5521,7 +5521,9 @@ class A3TheTaskPlaneSubjectSaysWhoWroteIt(unittest.TestCase):
             for builder, allow in grants.items()
             if any(self._subject_matches(g, self.CONSOLE_IN_PROBE) for g in allow)
         )
-        self.assertEqual(["console", "console-mcp"], in_writers)
+        # web-console: the web console server's callout principal (#9208),
+        # which sends console turns and never a confirm.
+        self.assertEqual(["console", "console-mcp", "web-console"], in_writers)
         derived = self._derived_subject_spellings(self._session_publish_derivation())
         self.assertTrue(derived, "no subject spellings read out of the derivation; the check goes vacuous")
         self.assertEqual(
@@ -6441,8 +6443,10 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         self.assertIn("dec.DisallowUnknownFields()", decode)
         self.assertIn("if req.Schema != ProjectQuerySchema {", decode)
         handle = body(query, "func (c *Curator) HandleProjectQuery(")
-        self.assertIn("hs.RecallScoped(ctx, ProjectBankID, RecallQuery{", handle)
-        self.assertIn('Tags: []string{repoTag, "status:" + string(StatusActive)}, TagsMatch: tagsMatchAllStrict,', handle)
+        self.assertIn("recallProjectRepos(ctx, c.cfg.Hindsight, req.Query, repos)", handle)
+        each = body(query, "func recallProjectRepos(")
+        self.assertIn("hs.RecallScoped(ctx, ProjectBankID, RecallQuery{", each)
+        self.assertIn('Tags: []string{repoTag, "status:" + string(StatusActive)}, TagsMatch: tagsMatchAllStrict,', each)
         self.assertIn("!strings.HasPrefix(hit.DocumentID, prefix)", handle)
         self.assertNotIn("DefaultBankID", query)
         recall = body(hindsight, "func (h *HindsightClient) RecallScoped(")
@@ -6587,6 +6591,90 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         # project list makes both lists unusable.
         self.assertIn("clean, ok := profileWorkerRepoList(v, hidden)", pool)
         self.assertIn("if !ok || !projectReadable {", pool)
+
+    _RECALL = "a2a/gateway/project_recall.go"
+
+    def test_A3_only_the_gateway_asks_the_project_query_for_the_named_planner(self) -> None:
+        # The gateway is the project query's one asker, and it asks only for
+        # a task it dispatched to the named planner with a grant it minted.
+        # Its publish grant renders only while a planner is named and the
+        # curator answers; no other principal names the subject in a grant.
+        identities = (h.REPO_ROOT / self._IDENTITIES).read_text()
+        gateway = self._go_body(identities, "func gatewayIdentity(")
+        self.assertIn("if gatewayAsksProjectMemory(agent) {\n\t\tpublish = append(publish, a2aMemoryProjectSubject)\n\t}", gateway)
+        # The browsers' deny list names the subject too; a deny grants
+        # nothing, so it is set aside before the grants are counted.
+        deny = self._go_body(identities, "func a2aBrowserSubscribeDeny(")
+        code = "\n".join(l for l in identities.replace(deny, "").splitlines() if not l.lstrip().startswith("//"))
+        # The constant, the gateway's publish, and the curator's subscribe.
+        self.assertEqual(len(re.findall(r"\ba2aMemoryProjectSubject\b", code)), 3)
+        planner = (h.REPO_ROOT / "k8s-operator/internal/controller/project_planner.go").read_text()
+        self.assertIn('return a2aCuratorEnabled() && projectPlannerProfile(agent) != ""',
+                      self._go_body(planner, "func gatewayAsksProjectMemory("))
+        # The identity rule: named refusals, an exact match, and a grant.
+        recall = (h.REPO_ROOT / self._RECALL).read_text()
+        rule = self._go_body(recall, "func projectRecallRefusal(")
+        for line in ('case planner == "":\n\t\treturn projectRecallNoPlanner',
+                     'case profile == "":\n\t\treturn projectRecallNoProfile',
+                     "case profile != planner:\n\t\treturn projectRecallNotPlanner",
+                     "case !credential:\n\t\treturn projectRecallNoCredential\n\t}\n\treturn \"\""):
+            self.assertIn(line, rule)
+        self.assertNotIn("EqualFold", rule)
+        # The route's profile, the gateway's own, and the grant it minted.
+        gw = (h.REPO_ROOT / "a2a/gateway/gateway.go").read_text()
+        self.assertIn("g.projectRecallParts(ctx, taskID, ts.Route.Profile, ts.Route.Scope, ts.Route.Tier, ts.Text, capRef != nil)", gw)
+        trig = (h.REPO_ROOT / "a2a/gateway/trigger_ingress.go").read_text()
+        self.assertIn("g.projectRecallParts(ctx, taskID, route.Profile, route.Scope, tier, s.Prompt, run.Capability != nil)", trig)
+        # Nothing else in the gateway asks.
+        callers = [p.name for p in (h.REPO_ROOT / "a2a/gateway").glob("*.go")
+                   if not p.name.endswith("_test.go") and "memory.RequestProjectQuery(" in p.read_text()]
+        self.assertEqual(callers, ["project_recall.go"])
+
+    def test_A3_project_records_need_a_source_the_asker_can_see(self) -> None:
+        # A recalled record reaches the planner only when every source it
+        # cites is one the asker could already see, read from the gateway's
+        # own inputs: a pr or issue on the managed or the project list (the
+        # planner reads both), an incident on a cluster the gateway's scope
+        # check accepts and the task's grant holds. No source refuses; an
+        # unreadable input refuses.
+        recall = (h.REPO_ROOT / self._RECALL).read_text()
+        record = self._go_body(recall, "func projectRecordRefusal(")
+        self.assertIn("if sources == nil || len(*sources) == 0 {\n\t\treturn memory.SourceRefusalNone", record)
+        self.assertIn('if why := projectSourceRefusal(src, a); why != "" {\n\t\t\treturn why', record)
+        source = self._go_body(recall, "func projectSourceRefusal(")
+        self.assertIn('if why := memory.SourceRefusal(src); why != "" {', source)
+        self.assertIn('if key != "" && (a.managedOK && slices.Contains(a.managed, key) || a.projectOK && slices.Contains(a.project, key)) {\n\t\t\treturn ""\n\t\t}\n'
+                      "\t\tif !a.managedOK || !a.projectOK {\n\t\t\treturn projectSourceRepoListUnreadable\n\t\t}\n"
+                      "\t\treturn projectSourceRepoNotListed\n", source)
+        self.assertIn("if !a.scopeOK || a.inScope == nil {\n\t\t\treturn projectSourceScopeUnavailable", source)
+        self.assertIn("if !a.inScope(clusterTarget{Project: parts[0], Location: parts[1], Cluster: parts[2]}) {\n\t\t\treturn projectSourceClusterNotInScope", source)
+        self.assertIn("default:\n\t\treturn memory.SourceRefusalUnknownType", source)
+        asker = self._go_body(recall, "func (g *Gateway) projectRecallAsker(")
+        self.assertIn("if entries, err := g.managedRepos(); err == nil {\n\t\ta.managedOK = true", asker)
+        self.assertIn("if entries, err := g.projectRepos(); err == nil {\n\t\ta.projectOK = true", asker)
+        planner = (h.REPO_ROOT / "k8s-operator/internal/controller/project_planner.go").read_text()
+        self.assertIn("\t\t\t\t{Key: gitopsStateManagedReposKey, Path: gitopsStateManagedReposKey},\n"
+                      "\t\t\t\t{Key: gitopsStateProjectReposKey, Path: gitopsStateProjectReposKey},\n",
+                      self._go_body(planner, "func withGatewayProjectRecall("))
+        self.assertIn("return verdict(t) == nil && g.parentScopeHolds(taskScope, t.scope()) && g.checkPinnedTiers(profile, &t, tier) == nil", asker)
+        self.assertNotIn("Results", asker)
+        parts = self._go_body(recall, "func (g *Gateway) projectRecallParts(")
+        self.assertIn('if why := projectRecordRefusal(r.Source, asker); why != "" {', parts)
+        # The record's text goes inside the untrusted-data block, sanitized.
+        text = self._go_body(recall, "func projectRecallText(")
+        self.assertIn("sb.WriteString(projectRecallBody(r.Text))", text)
+        self.assertIn("projectRecallField(r.DocumentID)", text)
+        self.assertIn("projectRecallField(r.Repo)", text)
+        self.assertIn("projectRecallField(src.Type), projectRecallField(src.Ref)", text)
+        self.assertIn("lines := strings.Split(strings.ReplaceAll(projectRecallSanitize(s), ",
+                      self._go_body(recall, "func projectRecallBody("))
+        self.assertIn("return strings.Join(strings.Fields(projectRecallSanitize(s)), ",
+                      self._go_body(recall, "func projectRecallField("))
+        self.assertIn('sb.WriteString("</untrusted_memory_data>")', text)
+        tests = (h.REPO_ROOT / "a2a/gateway/project_recall_test.go").read_text()
+        for name in ("func TestProjectRecordRefusal(", "func TestAProjectIncidentSourceGoesThroughTheGatewaysScopeVerdict(",
+                     "func TestAPlannerTurnCarriesTheVisibleProjectRecords("):
+            self.assertIn(name, tests)
 
 
 class A4DelegationAttenuates(unittest.TestCase):
@@ -8113,6 +8201,45 @@ def _temporary_state_dir():
     import tempfile
 
     return tempfile.TemporaryDirectory()
+
+
+
+class A3TheWebConsoleBusIdentityIsPublishOnly(unittest.TestCase):
+    """The web console server's bus principal (#9208) asks and nothing else.
+
+    A console read request carries the asking person's login token, and the
+    gateway answers it bounded by that person's tier. So the console server's
+    principal holds exactly a console turn, a read request and its own inbox:
+    no `a2a.>` read, no JetStream or KV verb, no confirm. And every principal
+    that does read `a2a.>` (the browser credentials and the model-driven MCP
+    server) is denied the read route, so no token reaches them.
+    """
+
+    _MAP = "a2a/authcallout/testdata/rendered-identity-map.json"
+    _IDENTITIES = "k8s-operator/internal/controller/platformagent_a2a_identities.go"
+
+    def test_A3_the_web_console_principal_holds_a_turn_a_read_request_and_its_inbox_alone(self) -> None:
+        identities = json.loads((h.REPO_ROOT / self._MAP).read_text())["identities"]
+        entries = [i for i in identities if i["user"] == "web-console"]
+        self.assertEqual(len(entries), 1, "the rendered map has no single web-console entry")
+        entry = entries[0]
+        self.assertEqual(entry["account"], "CONSOLE")
+        self.assertTrue(entry["serviceAccount"].endswith("-web-console"), entry["serviceAccount"])
+        self.assertNotIn("narrowing", entry)
+        self.assertEqual(
+            entry["grants"],
+            {
+                "publish": ["chat.console.*.in", "a2a.console.read.>", "_INBOX.web-console.>"],
+                "subscribe": ["_INBOX.web-console.>"],
+            },
+        )
+
+    def test_A3_no_a2a_reader_sees_a_console_read_request(self) -> None:
+        identities = (h.REPO_ROOT / self._IDENTITIES).read_text()
+        part = identities[identities.index("func a2aBrowserSubscribeDeny("):]
+        deny = part[: part.index("\n}\n")]
+        self.assertIn("a2aConsoleReadSubjects}", deny)
+        self.assertIn('a2aConsoleReadSubjects = "a2a.console.read.>"', identities)
 
 
 if __name__ == "__main__":  # pragma: no cover

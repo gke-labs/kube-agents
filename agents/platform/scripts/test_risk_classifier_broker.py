@@ -513,6 +513,26 @@ class RiskBrokerIntegrationTests(unittest.TestCase):
             self.assertTrue(r1_prac["labelled"])
             self.assertEqual(r1_prac["label"], automerge_eligibility.PRACTICE_LABEL)
 
+        # Draft mode holds the `on` label the same way, with its own reason.
+        self.assertTrue(self._risk_label(broker, 1)["labelled"])
+        with mock.patch.dict(os.environ, {vcs_broker.PROPOSAL_DRAFT_ENV: "on"}):
+            r1_draft = self._risk_label(broker, 1)
+            self.assertFalse(r1_draft["labelled"])
+            self.assertEqual(r1_draft["reason"], vcs_broker.DRAFT_MODE_AUTOMERGE_REASON)
+            self.assertEqual(self.forge.proposals[1]["labels"], ["risk:low"])
+
+        # A green status with no label beside it (a status-only forge, or the
+        # practice step took the label off first) is taken back as well.
+        self.assertTrue(self._risk_label(broker, 1)["labelled"])
+        am_key = (self.forge.proposals[1]["sourceRevision"], vcs_broker.RISK_AUTOMERGE_STATUS_CONTEXT)
+        self.assertEqual(self.forge.statuses[am_key][0], "success")
+        self.forge.proposals[1]["labels"] = ["risk:low"]
+        with mock.patch.dict(os.environ, {vcs_broker.PROPOSAL_DRAFT_ENV: "on"}):
+            self.assertFalse(self._risk_label(broker, 1)["labelled"])
+        am_state, am_desc = self.forge.statuses[am_key]
+        self.assertEqual(am_state, "pending")
+        self.assertTrue(am_desc.startswith("held: "), am_desc)
+
     def test_merged_pr_and_deleted_branch_classify_accurate_historical_delta(self) -> None:
         # Commit PR 10: bump dev-c1 replicas 3 -> 4, merge it to main, delete its branch,
         # then commit a LATER change on main scaling replicas 4 -> 11.
@@ -575,6 +595,26 @@ class RiskBrokerIntegrationTests(unittest.TestCase):
             res = broker.proposal_practice_label({"repository": "acme/infra", "number": 12})
         self.assertTrue(res["labelled"])
         self.assertIn("kube-agents:auto-merge", self.forge.proposals[12]["labels"])
+
+    def test_practice_label_in_draft_mode_takes_back_the_green_status_with_the_label(self) -> None:
+        sha = self._push_branch("platform-agent/dev-bump", {"clusters/dev-c1/web.yaml": DEPLOY_V1.replace("replicas: 3", "replicas: 4")})
+        self.forge.proposals[13] = {
+            "number": 13, "state": "open", "author": "kube-agents-bot",
+            "source": "platform-agent/dev-bump", "sourceRepo": "acme/infra",
+            "sourceRevision": sha, "target": "main", "labels": [],
+        }
+        broker = self._make_broker(switch="on")
+        am_key = (sha, vcs_broker.RISK_AUTOMERGE_STATUS_CONTEXT)
+        with mock.patch.object(vcs_broker, "dial_allows_automerge", return_value=True):
+            self.assertTrue(self._risk_label(broker, 13)["labelled"])
+            self.assertEqual(self.forge.statuses[am_key][0], "success")
+            with mock.patch.dict(os.environ, {vcs_broker.PROPOSAL_DRAFT_ENV: "on"}):
+                res = broker.proposal_practice_label({"repository": "acme/infra", "number": 13})
+        self.assertFalse(res["labelled"])
+        self.assertNotIn("kube-agents:auto-merge", self.forge.proposals[13]["labels"])
+        am_state, am_desc = self.forge.statuses[am_key]
+        self.assertEqual(am_state, "pending")
+        self.assertTrue(am_desc.startswith(vcs_broker.DM_STATUS_HELD_PREFIX), am_desc)
 
     def test_auto_label_risk_on_proposal_create_and_cluster_spoof_refusal(self) -> None:
         sha = self._push_branch("platform-agent/auto-open", {"clusters/dev-c1/web.yaml": DEPLOY_V1.replace("replicas: 3", "replicas: 4")})
