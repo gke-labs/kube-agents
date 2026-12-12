@@ -94,7 +94,7 @@ class GcpTest(unittest.TestCase):
         }).encode()
         projected = json.loads(w.project_cluster(body))
         self.assertEqual(projected["masterAuth"], {"clusterCaCertificate": "CA"})
-        self.assertEqual(set(projected), set(w.CLUSTER_FIELDS) | {"masterAuth"})
+        self.assertEqual(set(projected), set(w.CLUSTER_FIELDS) | {"masterAuth", "nodePools"})
 
     def test_an_answer_that_is_not_a_cluster_object_is_not_projected(self):
         for body in (b"not json", b"[]", b'"x"'):
@@ -547,10 +547,19 @@ class K8sTest(unittest.TestCase):
 
     def test_the_cluster_projection_keeps_the_node_count_and_drops_the_rest(self):
         relayed = json.loads(w.project_cluster(json.dumps({
-            "name": "c", "currentNodeCount": 7, "nodePools": [{"name": "default-pool"}],
+            "name": "c", "currentNodeCount": 7,
+            "nodePools": [{"name": "default-pool", "config": {"serviceAccount": "sa@proj.iam"}}],
             "masterAuth": {"clusterCaCertificate": "CA", "clientKey": "KEY"},
         }).encode()))
-        self.assertEqual(relayed, {"name": "c", "currentNodeCount": 7, "masterAuth": {"clusterCaCertificate": "CA"}})
+        self.assertEqual(
+            relayed,
+            {
+                "name": "c",
+                "currentNodeCount": 7,
+                "masterAuth": {"clusterCaCertificate": "CA"},
+                "nodePools": [{"name": "default-pool"}],
+            },
+        )
 
     def test_a_malformed_target_is_refused(self):
         for rest in ("kagents-dev/us-east4/Fleet_A/api/v1/events", "KAGENTS/us-east4/c/api/v1/events", "a/b/c"):

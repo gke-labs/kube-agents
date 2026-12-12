@@ -13913,6 +13913,40 @@ spec:
                         watcher merely observed are not counted.
                       format: int64
                       type: integer
+                    fleetControllers:
+                      description: |-
+                        FleetControllers is the total count of Deployments, StatefulSets, DaemonSets
+                        and CronJobs across watched clusters from the event watcher's latest
+                        fleet-shape probe (k8s_event_watcher_fleet_controllers).
+                      format: int64
+                      type: integer
+                    fleetMaxClusterPods:
+                      description: |-
+                        FleetMaxClusterPods is the pod count of the largest single watched cluster
+                        from the event watcher's latest fleet-shape probe
+                        (k8s_event_watcher_fleet_max_cluster_pods).
+                      format: int64
+                      type: integer
+                    fleetNodePools:
+                      description: |-
+                        FleetNodePools is the total node pool count across watched clusters from the
+                        event watcher's latest fleet-shape probe (k8s_event_watcher_fleet_node_pools).
+                        Absent until the first probe counts at least one cluster or while the watcher is off.
+                      format: int64
+                      type: integer
+                    fleetNodes:
+                      description: |-
+                        FleetNodes is the total node count across watched clusters from the event
+                        watcher's latest fleet-shape probe (k8s_event_watcher_fleet_nodes). Absent
+                        until the first probe counts at least one cluster or while the watcher is off.
+                      format: int64
+                      type: integer
+                    fleetPods:
+                      description: |-
+                        FleetPods is the total pod count across watched clusters from the event
+                        watcher's latest fleet-shape probe (k8s_event_watcher_fleet_pods).
+                      format: int64
+                      type: integer
                     inputTokensTotal:
                       description: |-
                         InputTokensTotal is the cumulative count of prompt tokens the inference

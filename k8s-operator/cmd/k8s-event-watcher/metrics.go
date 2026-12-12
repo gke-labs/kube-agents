@@ -147,6 +147,7 @@ type metrics struct {
 	// beside a failed count above zero is read as partial. All six are 0
 	// until the first probe finishes, which counted=0 says.
 	fleetNodes           prometheus.Gauge
+	fleetNodePools       prometheus.Gauge
 	fleetMaxClusterNodes prometheus.Gauge
 	fleetControllers     prometheus.Gauge
 	fleetPods            prometheus.Gauge
@@ -298,6 +299,10 @@ func newMetrics() *metrics {
 			Name: "k8s_event_watcher_fleet_nodes",
 			Help: "Nodes across the clusters counted in the last fleet-shape probe: each cluster's currentNodeCount from its GKE description, summed. The direct cluster contributes 0 until a profile names it. 0 until the first probe finishes.",
 		}),
+		fleetNodePools: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "k8s_event_watcher_fleet_node_pools",
+			Help: "Node pools across the clusters counted in the last fleet-shape probe: len(nodePools) from each cluster's GKE description, summed. 0 until the first probe finishes or when descriptions omit nodePools.",
+		}),
 		fleetMaxClusterNodes: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "k8s_event_watcher_fleet_max_cluster_nodes",
 			Help: "The largest single cluster's node count in the last fleet-shape probe.",
@@ -356,6 +361,7 @@ func newMetrics() *metrics {
 		m.relists,
 		m.processStart,
 		m.fleetNodes,
+		m.fleetNodePools,
 		m.fleetMaxClusterNodes,
 		m.fleetControllers,
 		m.fleetPods,
@@ -406,9 +412,10 @@ func (m *metrics) publishWatchSet(clusters []targetCluster) {
 	m.watchSetReady.Set(1)
 }
 
-// publishFleetShape sets the six fleet gauges from one probe's reading.
+// publishFleetShape sets the fleet gauges from one probe's reading.
 func (m *metrics) publishFleetShape(shape fleetShape) {
 	m.fleetNodes.Set(float64(shape.nodes))
+	m.fleetNodePools.Set(float64(shape.nodePools))
 	m.fleetMaxClusterNodes.Set(float64(shape.maxClusterNodes))
 	m.fleetControllers.Set(float64(shape.controllers))
 	m.fleetPods.Set(float64(shape.pods))

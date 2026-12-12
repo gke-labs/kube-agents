@@ -1070,6 +1070,31 @@ func (in *AgentUsageStatus) DeepCopyInto(out *AgentUsageStatus) {
 		*out = new(int64)
 		**out = **in
 	}
+	if in.FleetNodes != nil {
+		in, out := &in.FleetNodes, &out.FleetNodes
+		*out = new(int64)
+		**out = **in
+	}
+	if in.FleetNodePools != nil {
+		in, out := &in.FleetNodePools, &out.FleetNodePools
+		*out = new(int64)
+		**out = **in
+	}
+	if in.FleetControllers != nil {
+		in, out := &in.FleetControllers, &out.FleetControllers
+		*out = new(int64)
+		**out = **in
+	}
+	if in.FleetPods != nil {
+		in, out := &in.FleetPods, &out.FleetPods
+		*out = new(int64)
+		**out = **in
+	}
+	if in.FleetMaxClusterPods != nil {
+		in, out := &in.FleetMaxClusterPods, &out.FleetMaxClusterPods
+		*out = new(int64)
+		**out = **in
+	}
 	if in.ActiveInterfaces != nil {
 		in, out := &in.ActiveInterfaces, &out.ActiveInterfaces
 		*out = make([]string, len(*in))

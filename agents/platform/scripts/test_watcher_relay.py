@@ -304,7 +304,7 @@ class WatcherRelayOverTheSocketTest(unittest.TestCase):
         self.assertEqual(status, 200, body)
         cluster = json.loads(body)
         self.assertEqual(cluster["masterAuth"], {"clusterCaCertificate": "Q0EtUEVN"})
-        self.assertEqual(set(cluster), {"name", "endpoint", "controlPlaneEndpointsConfig", "masterAuth"})
+        self.assertEqual(set(cluster), {"name", "endpoint", "controlPlaneEndpointsConfig", "masterAuth", "nodePools"})
         self.assertNotIn(b"S0VZ", body)
 
     def test_a_query_key_beyond_alt_and_prettyprint_is_refused(self):

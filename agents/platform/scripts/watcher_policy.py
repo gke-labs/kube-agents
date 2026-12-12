@@ -306,6 +306,7 @@ CLUSTER_FIELDS = frozenset(
     {"name", "location", "status", "endpoint", "controlPlaneEndpointsConfig", "autopilot", "currentNodeCount"}
 )
 CLUSTER_MASTER_AUTH_FIELDS = frozenset({"clusterCaCertificate"})
+CLUSTER_NODE_POOL_FIELDS = frozenset({"name"})
 
 
 def project_pod_metadata(body: bytes) -> bytes | None:
@@ -359,6 +360,13 @@ def project_cluster(body: bytes) -> bytes | None:
     master_auth = cluster.get("masterAuth")
     if isinstance(master_auth, dict):
         kept["masterAuth"] = {k: v for k, v in master_auth.items() if k in CLUSTER_MASTER_AUTH_FIELDS}
+    node_pools = cluster.get("nodePools")
+    if isinstance(node_pools, list):
+        kept["nodePools"] = [
+            {k: v for k, v in pool.items() if k in CLUSTER_NODE_POOL_FIELDS}
+            for pool in node_pools
+            if isinstance(pool, dict)
+        ]
     return json.dumps(kept, separators=(",", ":")).encode()
 
 

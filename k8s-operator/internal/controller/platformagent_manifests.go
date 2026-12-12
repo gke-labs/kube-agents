@@ -2946,6 +2946,9 @@ type renderOptions struct {
 	// inference gateway key (inference_key_callers.go). The zero value gives
 	// none, so it renders the agent as an install without keys.
 	inferenceKeys inferenceKeyCallers
+	// autopilot reports whether the host cluster is GKE Autopilot, used to
+	// select Autopilot-sized requests on medium/fleet tiers for agent-api-auth.
+	autopilot bool
 }
 
 const enabledProfilesEnvVar = "KUBE_AGENTS_ENABLED_PROFILES"
@@ -3952,7 +3955,7 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 	// buildAgentAPIAuthSidecar stays because it hosts the k8s-event-watcher as
 	// well as the front door, and the watcher posts to the Session KV server on
 	// this Pod's loopback with nowhere else to deliver.
-	initContainers = append(initContainers, asNativeSidecar(buildAgentAPIAuthSidecar(agent, homeDir)))
+	initContainers = append(initContainers, asNativeSidecar(buildAgentAPIAuthSidecarFor(agent, homeDir, opts.autopilot)))
 	// The agent reaches the runtime over the network now, so it has to present a
 	// token to be served.
 	mountIntoContainer(containers, "platform-agent", corev1.VolumeMount{
@@ -4740,7 +4743,11 @@ func asNativeSidecar(c corev1.Container) corev1.Container {
 // quota preflight carry. ValidateAgentAPIAuthResources reads the same merged
 // result.
 func resolveAgentAPIAuthResources(deployment *agentv1alpha1.DeploymentSpec, tier sizingTier) corev1.ResourceRequirements {
-	resolved := agentAPIAuthTierResources(tier)
+	return resolveAgentAPIAuthResourcesFor(deployment, false, tier)
+}
+
+func resolveAgentAPIAuthResourcesFor(deployment *agentv1alpha1.DeploymentSpec, autopilot bool, tier sizingTier) corev1.ResourceRequirements {
+	resolved := agentAPIAuthTierResourcesFor(tier, autopilot)
 	if deployment == nil || deployment.AgentAPIAuth == nil || deployment.AgentAPIAuth.Resources == nil {
 		return resolved
 	}
@@ -4750,6 +4757,9 @@ func resolveAgentAPIAuthResources(deployment *agentv1alpha1.DeploymentSpec, tier
 	}
 	for name, quantity := range override.Limits {
 		resolved.Limits[name] = quantity.DeepCopy()
+	}
+	if autopilot {
+		clampAutopilotOverrideRequests(&resolved, override)
 	}
 	return resolved
 }
@@ -4777,6 +4787,10 @@ func resolveAgentAPIAuthResources(deployment *agentv1alpha1.DeploymentSpec, tier
 // see credential_proxy_manifests.go — so this is what the gateway Pod carries
 // on every install.
 func buildAgentAPIAuthSidecar(agent *agentv1alpha1.PlatformAgent, homeDir string) corev1.Container {
+	return buildAgentAPIAuthSidecarFor(agent, homeDir, false)
+}
+
+func buildAgentAPIAuthSidecarFor(agent *agentv1alpha1.PlatformAgent, homeDir string, autopilot bool) corev1.Container {
 	image := resolveCredentialProxyImage(agent.Spec.Deployment)
 	pullPolicy := corev1.PullAlways
 	if agent.Spec.Deployment != nil && agent.Spec.Deployment.ImagePullPolicy != nil {
@@ -4914,7 +4928,7 @@ func buildAgentAPIAuthSidecar(agent *agentv1alpha1.PlatformAgent, homeDir string
 		// delivered (watcher.go, Run). The event watcher reads the memory limit
 		// through EVENT_WATCHER_MEMORY_LIMIT_BYTES below and sets GOMEMLIMIT to
 		// half of it, so a raised limit raises the soft limit with no other change.
-		Resources: resolveAgentAPIAuthResources(agent.Spec.Deployment, renderedSizingTier(agent)),
+		Resources: resolveAgentAPIAuthResourcesFor(agent.Spec.Deployment, autopilot, renderedSizingTier(agent)),
 		VolumeMounts: []corev1.VolumeMount{
 			// No policy mount: the executor it configures is not built in this
 			// role, and a policy file here would only be misleading.

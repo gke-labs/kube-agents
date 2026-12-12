@@ -2060,15 +2060,22 @@ maxUnavailable: {{ $unavail }}
           "requests" (dict "cpu" "1" "memory" "4Gi")
           "autopilotRequests" (dict "cpu" "2" "memory" "4Gi")
           "limits" (dict "cpu" "2" "memory" "4Gi"))
-        "agentAPIAuth" (dict "limits" (dict "memory" "4Gi"))
-        "shellSandbox" (dict))
+        "agentAPIAuth" (dict
+          "autopilotRequests" (dict "cpu" "500m" "memory" "2Gi")
+          "limits" (dict "memory" "4Gi"))
+        "shellSandbox" (dict
+          "autopilotRequests" (dict "cpu" "500m" "memory" "2Gi")))
       "fleet" (dict
         "credentialProxy" (dict
           "requests" (dict "cpu" "4" "memory" "8Gi")
           "autopilotRequests" (dict "cpu" "4" "memory" "8Gi")
           "limits" (dict "cpu" "8" "memory" "8Gi" "ephemeral-storage" "8Gi"))
-        "agentAPIAuth" (dict "limits" (dict "memory" "8Gi"))
-        "shellSandbox" (dict "limits" (dict "memory" "4Gi")))
+        "agentAPIAuth" (dict
+          "autopilotRequests" (dict "cpu" "1" "memory" "4Gi")
+          "limits" (dict "memory" "8Gi"))
+        "shellSandbox" (dict
+          "autopilotRequests" (dict "cpu" "1" "memory" "4Gi")
+          "limits" (dict "memory" "4Gi")))
    | toJson -}}
 {{- end }}
 
@@ -2113,6 +2120,10 @@ maxUnavailable: {{ $unavail }}
 {{- $row := (index $rows (.tier | default "small")) | default dict -}}
 {{- $figures := (index $row .container) | default dict -}}
 {{- $requests := (index $figures "requests") | default dict -}}
+{{- if .autopilot -}}
+{{- $apReq := (index $figures "autopilotRequests") | default dict -}}
+{{- if $apReq -}}{{- $requests = $apReq -}}{{- end -}}
+{{- end -}}
 {{- $limits := (index $figures "limits") | default dict -}}
 {{- with index $requests "cpu" -}}{{- $_ := set $workload "cpuMillisRequest" (include "kube-agents.parseCpuMillis" . | int64) -}}{{- end -}}
 {{- with index $requests "memory" -}}{{- $_ := set $workload "memoryBytesRequest" (include "kube-agents.parseBytes" . | int64) -}}{{- end -}}
@@ -2416,6 +2427,9 @@ true
   {{- /* */ -}}
   {{- $aaRow := include "kube-agents.agentAPIAuthRow" . | fromJson -}}
   {{- $aaReqRow := index $aaRow "requests" -}}
+  {{- if and (include "kube-agents.gkeAutopilot" .) (index $aaRow "autopilotRequests") -}}
+  {{- $aaReqRow = index $aaRow "autopilotRequests" -}}
+  {{- end -}}
   {{- $aaLimRow := index $aaRow "limits" -}}
   {{- $rowCpuReq := include "kube-agents.parseCpuMillis" (index $aaReqRow "cpu") | int64 -}}
   {{- $rowCpuLim := include "kube-agents.parseCpuMillis" (index $aaLimRow "cpu") | int64 -}}
@@ -2573,7 +2587,7 @@ true
               "ephemeralStorageBytesLimit" (div ($workload.ephemeralStorageBytesLimit | default 0 | int64) $n) -}}
       {{- end -}}
       {{- if and (or (eq $key "credentialProxy") (eq $key "shellSandbox")) (ne $sizingTier "small") -}}
-        {{- $workload = include "kube-agents.sizingTierFootprintEntry" (dict "workload" $workload "tier" $sizingTier "container" $key) | fromJson -}}
+        {{- $workload = include "kube-agents.sizingTierFootprintEntry" (dict "workload" $workload "tier" $sizingTier "container" $key "autopilot" $proxyAutopilot) | fromJson -}}
       {{- end -}}
       {{- if and (eq $key "credentialProxy") (or $proxyOverride $proxyAutopilot) -}}
         {{- $workload = include "kube-agents.credentialProxyFootprint" (dict "workload" $workload "override" $proxyOverride "autopilot" $proxyAutopilot "tier" $sizingTier) | fromJson -}}
