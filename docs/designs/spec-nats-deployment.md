@@ -1824,7 +1824,9 @@ and the property is what conformance tests.
   thundering herd against the callout service and the API server behind its TokenReviews.
   Each dial the server refuses is a callout request too. So once a rebuild's dials have
   been refused for 25 seconds in a row, the cap rises from 5 to 30 seconds; a shorter refusal is
-  redialed as before (#8752). Test: force a reconnect storm across N clients; assert
+  redialed as before (#8752). The worker adapter's raw connection reconnects on the same curve
+  (`lib.RawRedial`), except while a profile worker holds a task, when it keeps the 5-second cap
+  so the task's lease renewals resume within the lease. Test: force a reconnect storm across N clients; assert
   attempt timestamps spread rather than align.
 
 ## Conformance

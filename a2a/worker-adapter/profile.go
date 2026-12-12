@@ -601,12 +601,21 @@ func (w *profileWorker) answer(task string, accepted bool, reason string) {
 }
 
 // hold takes the offered task and starts renewing its lease, which the
-// contract runs from acceptance.
+// contract runs from acceptance. Until the renewals stop, the raw connection
+// they go out on redials on today's delay rather than backing off to the
+// longer cap a lasting refusal earns: the lease lapses after a gap in
+// renewals as long as the lease, and the dispatcher doesn't run a task whose
+// lease lapsed again.
 func (w *profileWorker) hold(ctx context.Context, m lib.DispatchMessage, origin *lib.Envelope) *held {
 	renewCtx, stop := context.WithCancel(ctx)
 	h := &held{offer: m, origin: origin, stopRenew: stop, renewDone: make(chan struct{}), abandon: make(chan string, 1)}
+	release := func() {}
+	if w.b != nil {
+		release = w.b.redial.Hold()
+	}
 	go func() {
 		defer close(h.renewDone)
+		defer release()
 		t := time.NewTicker(time.Duration(m.RenewSeconds) * time.Second)
 		defer t.Stop()
 		for {

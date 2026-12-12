@@ -1535,3 +1535,26 @@ sleep 30
 		t.Errorf("progress %q carries an abandoned task's held tail", got)
 	}
 }
+
+// While the worker holds a task, the raw connection's redial is held to
+// today's delay, and the hold ends with the renewals.
+func TestHoldingATaskHoldsTheRawRedialToTodaysDelay(t *testing.T) {
+	url := startServer(t)
+	nc, err := nats.Connect(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(nc.Close)
+	redial := lib.NewRawRedial()
+	w := &profileWorker{cfg: Config{Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Profile: "p", PodName: "pod"},
+		pw: ProfileWorkerConfig{Tier: pwTier}, b: &busConns{nc: nc, redial: redial}}
+	h := w.hold(context.Background(), lib.DispatchMessage{TaskID: "t", RenewSeconds: 1}, nil)
+	if redial.Held() != 1 {
+		t.Fatalf("holding a task: %d holds on the redial, want 1", redial.Held())
+	}
+	h.stopRenew()
+	<-h.renewDone
+	if redial.Held() != 0 {
+		t.Fatalf("after the renewals stopped: %d holds, want 0", redial.Held())
+	}
+}

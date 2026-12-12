@@ -726,12 +726,20 @@ type busConns struct {
 	c  *lib.Client
 	nc *nats.Conn
 	js jetstream.JetStream
+	// redial is the raw connection's reconnect delay, which a profile
+	// worker holds to today's curve while it holds a task (profile.go).
+	redial *lib.RawRedial
 }
 
 // rawConnTestOptions go on the raw connection after its own. Only tests set
 // them, to shorten nats.go's reconnect wait so that an outage longer than
-// its default budget takes a second rather than two minutes.
+// its default budget takes a second rather than two minutes. One that sets
+// nats.ReconnectErrHandler would replace the raw connection's refusal timing.
 var rawConnTestOptions []nats.Option
+
+// newRawRedial makes the raw connection's reconnect delay; a test may record
+// the one it makes. Set it before dialBus.
+var newRawRedial = lib.NewRawRedial
 
 // dialBus opens the pod's two bus connections with its credential.
 func dialBus(ctx context.Context, cfg Config) (*busConns, func(), error) {
@@ -820,7 +828,12 @@ func dialBusWith(ctx context.Context, cfg Config, auth []nats.Option) (*busConns
 	// shutdown isn't logged as a loss: LastError keeps the last transient
 	// error, a permission violation for one, until a reconnect clears it.
 	var closing atomic.Bool
-	rawOpts := append(natsOpts, nats.Timeout(lib.DialTimeout), lib.ReconnectDelay, nats.MaxReconnects(-1),
+	// The reconnect delay is the lib client's rebuild curve: backed off to
+	// a longer cap once the bus has refused this connection's credential
+	// for a while, since each refused attempt is a request to the auth
+	// callout (#8752).
+	redial := newRawRedial()
+	rawOpts := append(natsOpts, nats.Timeout(lib.DialTimeout), nats.MaxReconnects(-1),
 		// nats.go also closes a connection for good when a server refuses it
 		// twice in a row with the same authentication error, whatever
 		// MaxReconnects says. A bus that restarts ahead of the auth callout
@@ -839,6 +852,7 @@ func dialBusWith(ctx context.Context, cfg Config, auth []nats.Option) (*busConns
 			}
 		}),
 		nats.ReconnectHandler(func(nc *nats.Conn) {
+			redial.Reconnected()
 			log.Info("the bus connection is back", "conn", "raw", "url", nc.ConnectedUrlRedacted())
 		}),
 		// A close that isn't the pod's own ends the task watcher
@@ -852,6 +866,7 @@ func dialBusWith(ctx context.Context, cfg Config, auth []nats.Option) (*busConns
 			}
 		}),
 	)
+	rawOpts = append(rawOpts, redial.Options()...)
 	rawOpts = append(rawOpts, rawConnTestOptions...)
 	nc, err := nats.Connect(cfg.NATSURL, append(rawOpts, lib.TLSOptions()...)...)
 	if err != nil {
@@ -864,7 +879,7 @@ func dialBusWith(ctx context.Context, cfg Config, auth []nats.Option) (*busConns
 		c.Close()
 		return nil, nil, fmt.Errorf("jetstream: %w", err)
 	}
-	return &busConns{c: c, nc: nc, js: js}, func() {
+	return &busConns{c: c, nc: nc, js: js, redial: redial}, func() {
 		closing.Store(true)
 		nc.Close()
 		c.Close()

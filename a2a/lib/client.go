@@ -286,12 +286,140 @@ func (r *refusalTimer) observe(err error, now time.Time) time.Duration {
 // reset ends the run after a dial that connects.
 func (r *refusalTimer) reset() { r.since = time.Time{} }
 
-// ReconnectDelay is the library's jittered reconnect delay option (NR-6),
-// exported for a caller that opens a raw nats.Conn beside its Client.
+// ReconnectDelay is the library's jittered reconnect delay option (NR-6). A
+// caller that opens a raw nats.Conn beside its Client uses RawRedial, which
+// gives the same delay until the server refuses the connection for a while.
 func ReconnectDelay(o *nats.Options) error {
 	return nats.CustomReconnectDelay(func(attempts int) time.Duration {
 		return fullJitterBackoff(attempts)
 	})(o)
+}
+
+// RawRedial is the reconnect delay for a raw nats.Conn a caller opens beside
+// its Client, on the curve the Client's rebuild redials on (#8752): the
+// jittered delay ReconnectDelay gives, until the server has refused the
+// connection's credential for refusedBackoffAfter, then capped at
+// refusedBackoffCap. nats.go tells a reconnect delay only the attempt
+// count, so the failures reach it through the reconnect error callback.
+//
+// Use one per connection: pass Options to nats.Connect, and call Reconnected
+// from the connection's reconnect handler. It matters only on a connection
+// that keeps reconnecting after a refusal (nats.IgnoreAuthErrorAbort); nats.go
+// otherwise closes one on its second. nats.go asks for a delay once per pass
+// over its server pool, and any failure that isn't a refusal ends the run, so
+// a pool where one server refuses and another can't be dialed keeps today's
+// delay. The error callback is queued before the delay is asked for and runs
+// on nats.go's callback goroutine, so a run crossing refusedBackoffAfter can
+// take the longer cap one pass late.
+type RawRedial struct {
+	mu         sync.Mutex
+	timer      refusalTimer
+	last       error
+	refusedFor time.Duration
+	delays     int
+	holds      int
+	now        func() time.Time
+	// delayFn is what the connection's reconnect delay calls; a test may
+	// wrap it, before the connection is opened.
+	delayFn func(attempts int) time.Duration
+}
+
+// NewRawRedial returns a RawRedial with no failure seen.
+func NewRawRedial() *RawRedial {
+	r := &RawRedial{now: time.Now}
+	r.delayFn = r.delay
+	return r
+}
+
+// Options sets the connection's reconnect delay and its reconnect error
+// handler. A later nats.ReconnectErrHandler replaces the handler, and the
+// longer cap with it.
+func (r *RawRedial) Options() []nats.Option {
+	return []nats.Option{
+		nats.CustomReconnectDelay(func(attempts int) time.Duration { return r.delayFn(attempts) }),
+		nats.ReconnectErrHandler(r.failed),
+	}
+}
+
+// Hold keeps the connection on today's delay, whatever its refusals, until
+// the returned release is called; release is safe to call more than once.
+// A caller holds it while a reconnect delayed to the longer cap would cost
+// more than the attempts it saves: a profile worker holding a task, whose
+// lease lapses after a gap in renewals as long as the lease. A nil RawRedial
+// holds nothing.
+func (r *RawRedial) Hold() (release func()) {
+	if r == nil {
+		return func() {}
+	}
+	r.mu.Lock()
+	r.holds++
+	r.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			r.mu.Lock()
+			r.holds--
+			r.mu.Unlock()
+		})
+	}
+}
+
+// Held is how many holds are in force.
+func (r *RawRedial) Held() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.holds
+}
+
+// Reconnected ends a run of refusals.
+func (r *RawRedial) Reconnected() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.timer.reset()
+	r.last, r.refusedFor = nil, 0
+}
+
+// RefusedFor is how long the connection's reconnects have been refused in a
+// row, as of the last failed attempt: zero after a reconnect or any other
+// failure.
+func (r *RawRedial) RefusedFor() time.Duration {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.refusedFor
+}
+
+// LastFailure is the error of the last failed reconnect attempt since the
+// connection last reconnected; nil when there is none.
+func (r *RawRedial) LastFailure() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.last
+}
+
+// Delays is how many reconnect delays the connection has asked for.
+func (r *RawRedial) Delays() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.delays
+}
+
+// failed records a reconnect attempt that failed with err.
+func (r *RawRedial) failed(_ *nats.Conn, err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.last = err
+	r.refusedFor = r.timer.observe(err, r.now())
+}
+
+// delay is the delay before reconnect attempt attempts.
+func (r *RawRedial) delay(attempts int) time.Duration {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.delays++
+	if r.holds > 0 {
+		return fullJitterBackoff(attempts)
+	}
+	return redialDelay(attempts, r.last, r.refusedFor)
 }
 
 // msgIDHeaderOverhead is the wire cost of the Nats-Msg-Id header beyond the
