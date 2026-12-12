@@ -1965,6 +1965,7 @@ list_argv = collector_run.list_argv
 failed_page_text = collector_run.failed_page_text
 listing_fields = collector_run.listing_fields
 listed_node_pools = collector_run.listed_node_pools
+LISTED_NODE_POOLS_KEY = collector_run.LISTED_NODE_POOLS_KEY
 
 
 RunFn = Callable[..., Run]
@@ -9418,7 +9419,7 @@ def heavy_list_pod_cidrs(cluster: dict) -> tuple[str, ...]:
     if _pod_network(own) is None:
         return ()
     cidrs = [own]
-    pools = cluster.get(collector_run.LISTED_NODE_POOLS_KEY)
+    pools = cluster.get(LISTED_NODE_POOLS_KEY)
     for pool in pools if isinstance(pools, list) else []:
         config = pool.get(NODE_POOL_NETWORK_CONFIG_FIELD) if isinstance(pool, dict) else None
         cidr = str((config if isinstance(config, dict) else {}).get(NODE_POOL_POD_CIDR_FIELD) or "")
