@@ -59,22 +59,30 @@ func a2aConsoleIdentityEnv(agent *agentv1alpha1.PlatformAgent) ([]corev1.EnvVar,
 		}
 		// The gateway refuses a set with no signing key it can use; refuse
 		// the shape here so the reason is on the CR, not in its log.
+		// The same rules as a2a/lib/identitytoken's parseKeySet: a key id,
+		// a signing use (or none), and an RSA key or a P-256 one. The
+		// modulus and the point are the gateway's to check.
 		var set struct {
 			Keys []struct {
 				Kty string `json:"kty"`
 				Kid string `json:"kid"`
+				Use string `json:"use"`
+				Crv string `json:"crv"`
 			} `json:"keys"`
 		}
 		usable := false
 		if json.Unmarshal([]byte(spec.JWKS), &set) == nil {
 			for _, k := range set.Keys {
-				if k.Kid != "" && (k.Kty == "RSA" || k.Kty == "EC") {
+				if k.Kid == "" || (k.Use != "" && k.Use != "sig") {
+					continue
+				}
+				if k.Kty == "RSA" || (k.Kty == "EC" && k.Crv == "P-256") {
 					usable = true
 				}
 			}
 		}
 		if !usable {
-			return nil, "spec.integration.console.identityToken.jwks holds no RSA or EC key with a key id"
+			return nil, "spec.integration.console.identityToken.jwks holds no RSA or P-256 signing key with a key id"
 		}
 		doc.JWKS = json.RawMessage(spec.JWKS)
 	}
@@ -126,20 +134,28 @@ func consoleJWKSUnreachable(agent *agentv1alpha1.PlatformAgent, jwksURI string) 
 	if ip == nil || !consolePrivateAddress(ip) {
 		return ""
 	}
-	for _, cidr := range customEgressCIDRs(agent) {
-		if _, n, err := net.ParseCIDR(cidr); err == nil && n.Contains(ip) {
+	// The same entries, read the same way, as the egress policy admits
+	// them (apiServerEgressTargets): the custom egress CIDRs and the API
+	// server's, bare addresses as /32 or /128, and a range wider than the
+	// floor dropped.
+	for _, cidr := range egressTargetEntries(agent) {
+		if n, ok := normalizeCIDRTarget(cidr, true); ok && n.Contains(ip) {
 			return ""
 		}
 	}
 	return "spec.integration.console.identityToken.jwksUri is a private address outside the custom egress CIDRs, which the gateway's egress policy does not reach; list it there or write the keys in with jwks"
 }
 
-// customEgressCIDRs is the install's custom egress CIDRs annotation, split.
-func customEgressCIDRs(agent *agentv1alpha1.PlatformAgent) []string {
+// egressTargetEntries is the custom egress CIDRs and the API server CIDRs
+// annotations, split: the entries the gateway's egress policy admits on 443
+// besides public addresses.
+func egressTargetEntries(agent *agentv1alpha1.PlatformAgent) []string {
 	var out []string
-	for _, c := range strings.Split(agent.Annotations[AnnotationCustomEgressCIDRs], ",") {
-		if c = strings.TrimSpace(c); c != "" {
-			out = append(out, c)
+	for _, ann := range []string{AnnotationCustomEgressCIDRs, AnnotationAPIServerCIDR} {
+		for _, c := range strings.Split(agent.Annotations[ann], ",") {
+			if c = strings.TrimSpace(c); c != "" {
+				out = append(out, c)
+			}
 		}
 	}
 	return out

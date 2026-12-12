@@ -57,7 +57,7 @@ func (g *Gateway) startConsoleReads(ctx context.Context) {
 			sub, err := g.client.SubscribeCore(lib.ConsoleReadWildcard, func(m *nats.Msg) {
 				op, err := lib.ParseConsoleReadSubject(m.Subject)
 				if err != nil || !lib.ValidConsoleReadReplySubject(m.Reply) {
-					g.log.Info("console read ask dropped: unknown op, or no reply subject in the web console's inbox", "subject", m.Subject)
+					g.log.Info("console read ask dropped: unknown op, or a reply subject outside a2a.console.reply.>", "subject", m.Subject)
 					return
 				}
 				if inFlight.Add(1) > consoleReadInFlight {
@@ -201,8 +201,19 @@ func consoleRead(ctx context.Context, identity *identitytoken.Verifier, ps *Pseu
 		}
 		entries := make([]lib.ConsoleTranscriptEntry, 0, len(rec.Tasks))
 		for _, ref := range rec.Tasks {
+			// One entry per turn a person sent: a chain's root. Its children
+			// and the wakes that answer them are the gateway's own; the
+			// turn's answer is the chain's last task's, as the status read
+			// takes it (probeConversation).
+			if !consoleTurnRoot(ref) {
+				continue
+			}
+			read := ref
+			if last, ok := rec.chainLast(ref); ok {
+				read = last
+			}
 			entry := lib.ConsoleTranscriptEntry{TaskID: ref.ID, Asked: ref.StartedAt, Ask: ref.Request}
-			task, err := r.TasksGet(ctx, ref.Addressee, ref.ID)
+			task, err := r.TasksGet(ctx, read.Addressee, read.ID)
 			var a2aErr *lib.A2AError
 			switch {
 			case errors.As(err, &a2aErr) && a2aErr.Code == lib.CodeTaskNotFound:
@@ -210,9 +221,12 @@ func consoleRead(ctx context.Context, identity *identitytoken.Verifier, ps *Pseu
 			case err != nil:
 				return unavailable
 			default:
+				// The answer is the result artifact, as streamed; the
+				// terminal status message is the executor's reason, which
+				// is the gateway's to render and never the answer.
 				entry.State = string(task.State)
-				if task.FinalMessage != nil {
-					entry.Answer, _ = textOf(task.FinalMessage.Parts)
+				if res := task.Artifact(lib.ArtifactResult); res != nil {
+					entry.Answer = joinTextParts(res.Parts)
 				}
 			}
 			entries = append(entries, entry)
@@ -223,5 +237,17 @@ func consoleRead(ctx context.Context, identity *identitytoken.Verifier, ps *Pseu
 }
 
 func consoleConversationOf(rec *SessionRecord) lib.ConsoleConversation {
-	return lib.ConsoleConversation{Key: rec.Key, LastActivity: rec.LastActivity, Turns: len(rec.Tasks)}
+	turns := 0
+	for _, ref := range rec.Tasks {
+		if consoleTurnRoot(ref) {
+			turns++
+		}
+	}
+	return lib.ConsoleConversation{Key: rec.Key, LastActivity: rec.LastActivity, Turns: turns}
+}
+
+// consoleTurnRoot reports whether ref is a turn a person sent, not a child
+// the gateway delegated or a wake it started.
+func consoleTurnRoot(ref TaskRef) bool {
+	return ref.Role != taskRoleChild && ref.Role != taskRoleWake
 }

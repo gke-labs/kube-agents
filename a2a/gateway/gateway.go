@@ -214,32 +214,38 @@ func (g *Gateway) startFresh(ctx context.Context, rec *SessionRecord, promptID s
 	return true
 }
 
-// keepOptIn re-creates a "/session" opt-in that startFresh's delete took with
-// the record. Where the default route is not the session route, the opt-in
-// lives only on the record, and the next message's mint would put the
-// conversation back on the default; the fresh record carries the route and a
-// new context, and nothing else. A record a racing message minted first is
-// left as it is.
+// keepOptIn re-creates what startFresh's delete took with the record and the
+// next message's mint would not put back: a "/session" opt-in where the default
+// route is not the session route, and a console conversation's owner (#9208),
+// whatever the route. The fresh record carries those and a new context, and
+// nothing else; without an owner kept, the next verified turn on the key, by
+// anyone, would own it. A record a racing message minted first is left as it
+// is.
 func (g *Gateway) keepOptIn(ctx context.Context, old *SessionRecord) {
-	if !old.SessionRouted || (g.spawner != nil && g.cfg.DefaultAddressee == RouteSession) {
+	keepRoute := old.SessionRouted && !(g.spawner != nil && g.cfg.DefaultAddressee == RouteSession)
+	if !keepRoute && old.Owner == nil {
 		return
 	}
 	rec := &SessionRecord{
-		Key:           old.Key,
-		ContextID:     "ctx-" + randHex(contextIDHexWidth),
-		Addressee:     old.Addressee,
-		Kind:          old.Kind,
-		LastActivity:  time.Now().UTC(),
-		SessionRouted: true,
-		Profile:       old.Profile,
-		// A console conversation's owner outlives "/new" (#9208).
-		Owner: old.Owner,
+		Key:          old.Key,
+		ContextID:    "ctx-" + randHex(contextIDHexWidth),
+		Addressee:    g.cfg.DefaultAddressee,
+		Kind:         old.Kind,
+		LastActivity: time.Now().UTC(),
+		Owner:        old.Owner,
 	}
-	if rec.Profile == "" {
-		rec.Profile = sessionProfile
+	switch {
+	case keepRoute:
+		rec.Addressee, rec.SessionRouted, rec.Profile = old.Addressee, true, old.Profile
+		if rec.Profile == "" {
+			rec.Profile = sessionProfile
+		}
+	case g.spawner != nil && rec.Addressee == RouteSession:
+		// What mintSession would give the next message.
+		rec.SessionRouted, rec.Profile = true, "chat"
 	}
 	if err := g.reg.Create(ctx, rec); err != nil {
-		g.log.Warn("fresh conversation: session route opt-in not kept", "conversation", old.Key, "err", err)
+		g.log.Warn("fresh conversation: session route opt-in or owner not kept", "conversation", old.Key, "err", err)
 	}
 }
 

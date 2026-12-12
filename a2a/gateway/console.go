@@ -611,7 +611,9 @@ func (a *ConsoleAdapter) inbound(m *nats.Msg) (InboundMessage, string, bool) {
 		cancel()
 		if err != nil || subject == "" {
 			a.log.Warn("console frame dropped", "reason", "login token", "conversation", conversation, "messageId", f.MessageID, "err", err)
-			return InboundMessage{}, "⚠️ your login could not be checked, so this message was not sent; reload the page to sign in again", false
+			// msg, not an empty message: Run posts the notice to
+			// msg.Conversation, as the oversize refusal below does.
+			return msg, "⚠️ your login could not be checked, so this message was not sent; reload the page to sign in again", false
 		}
 		msg.ConsolePerson = subject
 		msg.AuthorID = consolePersonPrefix + subject
