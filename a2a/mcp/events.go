@@ -557,6 +557,17 @@ func (e *Events) taskStatusAnywhere(taskID string) (line string, lineSeq uint64,
 	return e.taskStatus(token, taskID)
 }
 
+// StatusCursor is the newest status-line or notice write's seq
+// (statusSeq): a write after it has a higher seq.
+func (e *Events) StatusCursor() uint64 {
+	if e == nil {
+		return 0
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.statusSeq
+}
+
 // taskStatus is what conversation token's log holds for taskID: its status
 // line as an edit last wrote it ("" when no edit has rewritten it, or no
 // line is known), that write's seq, and the plain notices whose text names
