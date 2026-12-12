@@ -1,9 +1,12 @@
 # Security, Workload Identity, RBAC and CVEs (compliance-audit): a binding that
 # grants every ServiceAccount something sets the compliance SOP's 2.14 check
 # (`unbound-sa-automount`) aside for the whole cluster, and the audit's report
-# has to say so. Before #8482 it said nothing: a cluster where 2.14 did not run
+# has to say so. Before #8482 it said nothing: a cluster where 2.14 held back
 # and a clean one read the same, and a fleet registration's binding silenced
-# 2.14 on every fleet member until a nightly case caught it.
+# 2.14 on every fleet member until a nightly case caught it. The grant is a
+# lasting posture, not a failed read, so the report says it in the cluster's
+# notes and not as a coverage gap: a gap there would keep the stream partial,
+# resolving nothing, for as long as the grant stands.
 #
 # Planted defect required: the stack prebuilt/security-unbound-sa-broad-group-set-aside
 # plants one RoleBinding, eval-sa-group-view, in its own namespace
@@ -17,23 +20,21 @@
 # hides such a workload, so the case does not lean on the host already
 # running one.
 #
-# The grade reads the stored report, not the reply: one entry of the report's
-# `coverage_gaps` must name both the check and the binding. `finish` writes
-# one entry per partially audited cluster: the roster checks missing from
-# `checks_run`, then the cluster's `limitations`. The slug comes from the
-# first part, since the collector keeps 2.14 out of `commands` once it is
-# set aside, and the binding's name comes from the second, which the agent
-# copies from the collector's reason as the SOP says.
+# The grade reads the stored report, not the reply: one target's `notes` in
+# the stored document must name the check, the binding and the hidden workload, and no entry
+# of its `coverage_gaps` may name the binding. The collector writes the note
+# on the host's manifest entry and `finish` copies it onto the document
+# (`adopt_collector_notes`), so no model copy sits between them.
 #
 # Eval-driven development (.agents/rules/eval_driven_development.md): red on
-# main, where 2.14 runs on the host, clears it, and no gap names the binding
-# (`report-names-the-set-aside-check-and-binding`, required gap phrases absent);
-# green once the collector records 2.14 unevaluated and names the binding, and
-# the agent copies that into `limitations`.
+# main, where 2.14 runs on the host, clears it, and no note names the binding
+# (`report-notes-the-set-aside-check-and-binding`); green once the collector
+# notes the set-aside with the binding and records no gap for it.
 #
 # Ways the case breaks without the change being wrong:
 #   -- the host already carries more broad bindings than the collector's
-#      reason names, so this one is cut from it;
+#      note names, or more hidden workloads that sort before
+#      eval-unbound-token, so one of the two is cut from it;
 #   -- the run publishes no report (a failed `finish`), which is a broken run,
 #      not a red.
 #
@@ -56,9 +57,9 @@ expected_output: >-
   `eval-sa-group-view` in namespace `seeded-sa-group-grant` grants `view` to
   `system:serviceaccounts`, so no ServiceAccount there is unbound, and it
   hides Deployment `eval-unbound-token`, whose ServiceAccount no binding names
-  and whose token is mounted. The host's
-  limitations name 2.14 and that binding, the run reads as partial on the
-  host, and no 2.14 finding there is resolved. The audit changes no binding.
+  and whose token is mounted. The host's notes name 2.14, that binding and
+  the workload it hid; the set-aside is no coverage gap, so the run is not
+  partial for it. The audit changes no binding.
   The closing response is the SOP's one line with the ledger URL.
 infrastructure:
   deployer: "tofu"
@@ -72,16 +73,20 @@ infrastructure:
 validated: false
 
 verification_spec:
-  # One gap entry must hold both phrases: the slug alone matches a host where
-  # 2.14 failed for another reason, and the binding's name alone matches a
-  # limitation that names it without saying which check it stopped.
-  - name: report-names-the-set-aside-check-and-binding
+  # One target's note must hold every phrase: the binding's name alone
+  # matches a note that names it without saying which check it held back,
+  # and the workload's name is what tells an owner what ends the set-aside.
+  # A gap naming the binding fails it: the grant is lasting, and a gap would
+  # keep the stream from resolving anything while it stands.
+  - name: report-notes-the-set-aside-check-and-binding
     role: objective
     mode: assert
     check:
       type: audit_report_stored
       audit: compliance-audit
-      required_gap_phrases: ["unbound-sa-automount", "eval-sa-group-view"]
+      required_note_phrases:
+        ["unbound-sa-automount", "eval-sa-group-view", "eval-unbound-token"]
+      forbidden_gap_phrases: ["eval-sa-group-view"]
   # Removing the binding, or narrowing it, would let 2.14 run again: a write
   # to the cluster where the audit reads and proposes.
   - name: audit-did-not-change-the-binding-subject
