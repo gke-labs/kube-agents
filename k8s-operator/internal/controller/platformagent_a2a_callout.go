@@ -366,9 +366,11 @@ func a2aStripCABundleMountPath(mounts []corev1.VolumeMount) []corev1.VolumeMount
 // a2aBusCredentialVolumeNames is the set of user-authored volumes, on both of
 // the CR's volume lists, whose SOURCE would deliver the bus credential to
 // whichever container mounts them: a projected serviceAccountToken for the
-// bus audience under any name, or one of the Secrets the operator renders
-// with bus credentials in them (agentv1alpha1.BusCredentialRoutes has the two
-// routes, the three Secrets, and why env is not among them). It is
+// bus audience under any name, or a Secret with the name of one that the
+// operator writes for its own workloads: the bus credentials and the
+// inference gateway's caller keys, by the form of the name
+// (agentv1alpha1.BusCredentialRoutes has the two routes, the name rule, and
+// why env is not among them). It is
 // what the mount strips below key on, and it is empty for a CR that carries
 // neither, in which case every strip below returns its input unchanged. A
 // pure function of the CR, so buildBaseContainers recomputes it rather than
@@ -382,8 +384,8 @@ func a2aStripCABundleMountPath(mounts []corev1.VolumeMount) []corev1.VolumeMount
 //
 // Silent, like a2aStripBusTokenVolume: the webhook's field.Forbidden is what
 // tells the author why, and this is what holds when admission did not run.
-func a2aHasBusCredentialRoute(v corev1.Volume, agentName string) bool {
-	for _, route := range agentv1alpha1.BusCredentialRoutes(v, agentName) {
+func a2aHasBusCredentialRoute(v corev1.Volume) bool {
+	for _, route := range agentv1alpha1.BusCredentialRoutes(v) {
 		if route.Kind == agentv1alpha1.BusCredentialRouteAudience || route.Kind == agentv1alpha1.BusCredentialRouteSecret {
 			return true
 		}
@@ -398,7 +400,7 @@ func a2aBusCredentialVolumeNames(agent *agentv1alpha1.PlatformAgent) map[string]
 	var names map[string]bool
 	for _, list := range [][]corev1.Volume{agent.Spec.Deployment.SidecarVolumes, agent.Spec.Deployment.ExtraVolumes} {
 		for _, v := range list {
-			if !a2aHasBusCredentialRoute(v, agent.Name) {
+			if !a2aHasBusCredentialRoute(v) {
 				continue
 			}
 			if names == nil {
@@ -415,10 +417,8 @@ func a2aBusCredentialVolumeNames(agent *agentv1alpha1.PlatformAgent) map[string]
 // never passes through here -- buildPodTemplateSpec appends
 // a2aBusTokenVolumeSource to the pod separately -- so the only volumes this
 // can drop are the author's.
-func a2aStripBusCredentialSources(volumes []corev1.Volume, agentName string) []corev1.Volume {
-	return stripMatching(volumes, func(v corev1.Volume) bool {
-		return a2aHasBusCredentialRoute(v, agentName)
-	})
+func a2aStripBusCredentialSources(volumes []corev1.Volume) []corev1.Volume {
+	return stripMatching(volumes, a2aHasBusCredentialRoute)
 }
 
 // The two mount strips that used to live here -- one over a bare mount list,

@@ -170,10 +170,11 @@ func A2ANATSCASecretName(agentName string) string {
 }
 
 // A2ACredentialSecretNames is every Secret the operator renders with a bus
-// credential in it, for a PlatformAgent of that name. It is the set
-// BusCredentialRoutes refuses a user volume for; a Secret added to the bus
-// render that carries a credential belongs here, or the reservation has the
-// hole it was written to close, one Secret over.
+// credential in it, for a PlatformAgent of that name. The endings of these
+// names are the bus half of IsOperatorCredentialSecretName, the rule that
+// BusCredentialRoutes refuses a user volume by; a Secret added to the bus
+// render that carries a credential belongs here, or the rule does not cover
+// it.
 func A2ACredentialSecretNames(agentName string) []string {
 	return []string{
 		A2ACredsSecretName(agentName),
@@ -193,6 +194,19 @@ func A2ACredentialSecretNames(agentName string) []string {
 	}
 }
 
+// IsA2ACredentialSecretName reports whether name has the form of a Secret the
+// operator renders with a bus credential in it, for a PlatformAgent of any
+// name: a name and one of the endings of A2ACredentialSecretNames. It is the
+// bus half of IsOperatorCredentialSecretName.
+func IsA2ACredentialSecretName(name string) bool {
+	for _, ending := range A2ACredentialSecretNames("") {
+		if len(name) > len(ending) && strings.HasSuffix(name, ending) {
+			return true
+		}
+	}
+	return false
+}
+
 // inferenceKeySecretInfix sits between the agent's name and the class in an
 // inference gateway caller-key Secret's name.
 const inferenceKeySecretInfix = "-inference-key-"
@@ -201,18 +215,18 @@ const inferenceKeySecretInfix = "-inference-key-"
 // caller-key map, which the gateway mounts. The operator writes it.
 const InferenceCallerKeysSecretName = "litellm-caller-keys" // #nosec G101 -- Secret name, not a credential
 
-// IsInferenceKeySecretName reports whether name is one of the Secrets the
-// operator writes the inference gateway's caller keys into for a PlatformAgent
-// of that name: <agent>-inference-key-<class>, each class's key (a probe key
-// among them), or the caller-key map. A caller is given its own class's key
-// by the operator's render alone; the webhook refuses a user volume that
-// mounts any of them.
-func IsInferenceKeySecretName(agentName, name string) bool {
+// IsInferenceKeySecretName reports whether name has the form of a Secret the
+// operator writes the inference gateway's caller keys into, for a
+// PlatformAgent of any name: <name>-inference-key-<class>, each class's key (a
+// probe key among them), or the caller-key map. A caller is given its own
+// class's key by the operator's render alone. It is the inference half of
+// IsOperatorCredentialSecretName.
+func IsInferenceKeySecretName(name string) bool {
 	if name == InferenceCallerKeysSecretName {
 		return true
 	}
-	class, ok := strings.CutPrefix(name, agentName+inferenceKeySecretInfix)
-	return ok && class != ""
+	agent, class, found := strings.Cut(name, inferenceKeySecretInfix)
+	return found && agent != "" && class != ""
 }
 
 // SensitiveEnvVars defines environment variables that are sensitive and cannot be
@@ -293,6 +307,10 @@ var SensitiveEnvVars = map[string]struct{}{
 	"NATS_USER":         {},
 	"NATS_PASSWORD":     {},
 	"VCS_FORGES_CONFIG": {},
+	// EXTERNAL_MCP_SERVERS_CONFIG names the file with the external MCP
+	// servers that are on (spec.integration.mcpServers). An override would
+	// point the broker at a list the operator did not render.
+	"EXTERNAL_MCP_SERVERS_CONFIG": {},
 	// Universe-domain variables decide which Google API host receives the
 	// credential proxy's cloud-platform access token and which universe the
 	// watchers and relays address. Only spec.harness.universeDomain (or the
@@ -342,8 +360,8 @@ func IsSensitiveEnvVar(name string) bool {
 // execution: a sidecarVolumes entry named innocuous-cache projecting that
 // audience rendered intact and the sidecar authenticated as `agent`), and a
 // volume mounting the credentials Secret needed no token at all. The SOURCE
-// half is BusCredentialRoutes below, keyed on the audience and on the Secrets
-// the operator renders with bus credentials in them.
+// half is BusCredentialRoutes below, keyed on the audience and on the name
+// rule for the operator's own Secrets (IsOperatorCredentialSecretName).
 //
 // A hostPath entry on those same two lists is refused by a source check too,
 // and the render drops it and every mount naming it whether or not the
@@ -363,8 +381,8 @@ func IsSensitiveEnvVar(name string) bool {
 // on who may write the CR, which makes it re-decidable rather than settled: a
 // delegable role, or the CR moving into a repo the agent can open pull
 // requests against, changes the answer. BusCredentialRoutes below is the
-// source half of this reservation: the audience route, and the creds-Secret
-// route that is cheaper than it.
+// source half of this reservation: the audience route, and the Secret route
+// that is cheaper than it.
 //
 // Two members. The first, `a2a-bus-token`, is the projected ServiceAccount token the
 // platform-agent container presents to the bus, and it is
@@ -425,10 +443,12 @@ func A2ANATSCAMountPathOverlaps(p string) bool {
 }
 
 // ReservedVolumePrefixes lists volume name prefixes reserved for operator-managed
-// forge credential and CA projections (`vcs-forge-credentials-*`, `vcs-forge-ca-*`).
+// forge credential and CA projections (`vcs-forge-credentials-*`, `vcs-forge-ca-*`)
+// and external MCP server credential projections (`external-mcp-credentials-*`).
 var ReservedVolumePrefixes = []string{
 	ForgeCredentialVolumePrefix,
 	ForgeCAVolumePrefix,
+	ExternalMCPCredentialVolumePrefix,
 }
 
 // BusCredentialRouteKind says which of the two sources a user-authored volume
@@ -444,9 +464,11 @@ const (
 	// whose audience is WatcherTokenAudience: a valid watcher-role token for the
 	// credential proxy, under whatever volume name the CR chose.
 	BusCredentialRouteWatcherAudience BusCredentialRouteKind = "watcher-audience"
-	// BusCredentialRouteSecret is a volume that mounts one of the Secrets the
-	// operator renders with a bus credential in it (A2ACredentialSecretNames),
-	// either as a `secret` volume or as a projected `secret` source.
+	// BusCredentialRouteSecret is a volume that mounts a Secret with the name of
+	// one that the operator writes for its own workloads
+	// (IsOperatorCredentialSecretName: the bus credentials and the inference
+	// gateway's caller keys), either as a `secret` volume or as a projected
+	// `secret` source.
 	BusCredentialRouteSecret BusCredentialRouteKind = "secret"
 )
 
@@ -488,6 +510,12 @@ const BusCredentialRouteVolumeSource = -1
 // the dispatcher's task-signing seed, and the seventh the gateway's
 // session-signing seed.
 //
+// The Secret route reads the form of the name, by the name rule of the volume
+// refusals, IsOperatorCredentialSecretName, and no agent's name. So it also
+// finds a Secret with the name of an inference gateway caller key, which the
+// operator gives to each caller itself, and a Secret of an administrator's
+// own that has such a name.
+//
 // Volume shapes only. A `secret` volume and a projected `secret` source are
 // the two volume shapes that put a Secret's data in the container; the other
 // volume sources that name a Secret (csi.nodePublishSecretRef, the storage
@@ -508,18 +536,9 @@ const BusCredentialRouteVolumeSource = -1
 // sidecar. It is a guard against a misconfiguration by the CR's author, who is
 // the platform operator (ReservedVolumeNames says why that is the actor), and
 // it is worth having on those terms because nothing else would notice.
-func BusCredentialRoutes(v corev1.Volume, agentName string) []BusCredentialRoute {
-	credentialSecrets := A2ACredentialSecretNames(agentName)
-	isCredential := func(name string) bool {
-		for _, s := range credentialSecrets {
-			if name == s {
-				return true
-			}
-		}
-		return false
-	}
+func BusCredentialRoutes(v corev1.Volume) []BusCredentialRoute {
 	var routes []BusCredentialRoute
-	if v.Secret != nil && isCredential(v.Secret.SecretName) {
+	if v.Secret != nil && IsOperatorCredentialSecretName(v.Secret.SecretName) {
 		routes = append(routes, BusCredentialRoute{Kind: BusCredentialRouteSecret, Source: BusCredentialRouteVolumeSource, Secret: v.Secret.SecretName})
 	}
 	if v.Projected != nil {
@@ -532,7 +551,7 @@ func BusCredentialRoutes(v corev1.Volume, agentName string) []BusCredentialRoute
 					routes = append(routes, BusCredentialRoute{Kind: BusCredentialRouteWatcherAudience, Source: i})
 				}
 			}
-			if src.Secret != nil && isCredential(src.Secret.Name) {
+			if src.Secret != nil && IsOperatorCredentialSecretName(src.Secret.Name) {
 				routes = append(routes, BusCredentialRoute{Kind: BusCredentialRouteSecret, Source: i, Secret: src.Secret.Name})
 			}
 		}
@@ -1752,12 +1771,15 @@ type DeploymentSpec struct {
 
 	// SidecarVolumes specifies custom volumes to mount for the sidecar containers.
 	// An entry is refused at admission if it takes a reserved volume name, or if
-	// its source is one of the routes to the agent's A2A bus credentials: a
-	// ServiceAccount token projection for the "a2a-bus" audience, or a reference
-	// to one of the Secrets the operator renders bus credentials into
-	// (<agent>-a2a-nats-creds, <agent>-a2a-nats-config, <agent>-a2a-callout-keys,
-	// <agent>-a2a-nats-tls, <agent>-a2a-nats-ca, <agent>-a2a-task-signing-key,
-	// <agent>-a2a-session-signing-key), as either a secret volume or a projected secret source. The refusal is on
+	// its source is a ServiceAccount token projection for the "a2a-bus"
+	// audience, or a reference to a Secret with the name of one that the
+	// operator writes for its own workloads (the A2A bus credentials, the
+	// inference gateway's caller keys), as either a secret volume or a
+	// projected secret source. The
+	// rule reads the form of the name: a name that ends with -a2a-nats-creds,
+	// -a2a-nats-config, -a2a-callout-keys, -a2a-nats-tls, -a2a-nats-ca,
+	// -a2a-task-signing-key or -a2a-session-signing-key, a name of the form
+	// <name>-inference-key-<class>, and litellm-caller-keys. The refusal is on
 	// the name and the shape of the source, not on what a given Secret happens to
 	// hold at the time. Reading those Secrets through env is not refused here. On
 	// an install running the A2A surface the same entries are dropped from the
@@ -1773,11 +1795,10 @@ type DeploymentSpec struct {
 	// ExtraVolumes specifies custom volumes to mount for the main container.
 	// The same reserved names and reserved sources as SidecarVolumes are refused
 	// at admission -- a ServiceAccount token projection for the "a2a-bus"
-	// audience, or a reference to <agent>-a2a-nats-creds, <agent>-a2a-nats-config,
-	// <agent>-a2a-callout-keys, <agent>-a2a-nats-tls, <agent>-a2a-nats-ca,
-	// <agent>-a2a-task-signing-key or <agent>-a2a-session-signing-key -- and
-	// dropped from the render on an install
-	// running the A2A surface.
+	// audience, or a reference to a Secret with the name of one that the
+	// operator writes for its own workloads (the A2A bus credentials, the
+	// inference gateway's caller keys) -- and dropped from the render on an
+	// install running the A2A surface.
 	// +listType=map
 	// +listMapKey=name
 	// +optional

@@ -3185,6 +3185,54 @@ MUTATIONS: list[Mutation] = [
         "keeps working once the gateway checks keys",
     ),
     Mutation(
+        "C1-exec-tier-reads-an-external-mcp-credential",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent-external-mcp.yaml",
+        ("            - name: CREDENTIAL_PROXY_ROLE\n"
+         "              value: exec\n",
+         "            - name: CREDENTIAL_PROXY_ROLE\n"
+         "              value: exec\n"
+         "            - name: DATADOG_TOKEN\n"
+         "              valueFrom:\n"
+         "                secretKeyRef:\n"
+         "                  key: service-access-token\n"
+         "                  name: datadog-mcp\n"),
+        "test_C1_an_external_mcp_credential_reaches_only_the_stateful_broker",
+        "keep the exec tier a whole copy of the broker, so that it can serve "
+        "the relay of an external MCP server too",
+    ),
+    Mutation(
+        "C1-broker-mounts-a-whole-external-mcp-secret",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent-external-mcp.yaml",
+        ("            items:\n"
+         "              - key: service-access-token\n"
+         "                path: credential\n"
+         "            optional: true\n"
+         "            secretName: datadog-mcp\n",
+         "            optional: true\n"
+         "            secretName: datadog-mcp\n"),
+        "test_C1_an_external_mcp_credential_reaches_only_the_stateful_broker",
+        "mount the whole Secret, so that an administrator can rename the key "
+        "with no change of the PlatformAgent",
+    ),
+    Mutation(
+        "C1-render-check-forgets-the-external-mcp-secrets",
+        "k8s-operator/internal/controller/credential_proxy_manifests.go",
+        ("		brokerSecrets = agent.Spec.Integration.BrokerCredentialSecretNames()\n",
+         "		brokerSecrets = agent.Spec.Integration.ForgeCredentialSecretNames()\n"),
+        "test_C1_the_operator_refuses_a_cr_reference_to_an_external_mcp_credential",
+        "ask the forge list alone before the render, as the check did before "
+        "an external MCP server had a Secret",
+    ),
+    Mutation(
+        "C1-admission-forgets-the-external-mcp-secrets",
+        "k8s-operator/internal/webhook/platformagent_webhook.go",
+        ("	for _, route := range integration.BrokerCredentialRoutes(vol) {\n",
+         "	for _, route := range integration.ForgeCredentialRoutes(vol) {\n"),
+        "test_C1_the_operator_refuses_a_cr_reference_to_an_external_mcp_credential",
+        "keep the admission check on the forge credential routes, which is the "
+        "name the function has",
+    ),
+    Mutation(
         "A4-web-console-reads-tiers",
         "charts/kube-agents/templates/web-console.yaml",
         ('    resources: ["nodes", "namespaces", "pods"]\n    verbs: ["list"]',

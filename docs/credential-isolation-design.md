@@ -1278,7 +1278,11 @@ runtime's own identity. The code table in `agents/platform/scripts/mcp_policy.py
 server and the exact tools it may call; each server in the table today is a Google API host. A
 proposal to add servers that are not Google's, with a credential that only this runtime mounts, is
 in [`designs/external-mcp-servers.md`](designs/external-mcp-servers.md). Of it, `mcp_policy.py` has the
-form of such an entry; the table holds none, and the relay serves none.
+form of such an entry, and the operator part is built: `spec.integration.mcpServers` mounts one key
+of a Secret into this runtime and gives it the list of the servers that are on. The table holds no
+such entry. In this tree, no code outside the operator, the chart, the tests and the docs names the
+variable `EXTERNAL_MCP_SERVERS_CONFIG`, the list key `external-mcp-servers.json` or the mount folder
+`/var/run/kube-agents/external-mcp-credentials`.
 
 ### Chat
 

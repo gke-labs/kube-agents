@@ -31,8 +31,9 @@ import (
 // A CR may not mount a Secret the operator writes inference gateway caller
 // keys into: a container holding another class's key would be admitted by the
 // gateway as that class. Every class's key Secret and the caller-key map are
-// refused, as a secret volume and as a projected source, on both volume lists;
-// another agent's key Secrets and unrelated Secrets are not.
+// refused, as a secret volume and as a projected source, on both volume lists.
+// The rule reads the form of the name (<name>-inference-key-<class>), with
+// any name in front; unrelated Secrets are not refused.
 //
 // Literal Secret names, so a rename of the operator's names fails here on
 // behaviour rather than compiling past it.
@@ -90,6 +91,8 @@ func TestInferenceKeySecretsAreRefusedOnBothVolumeLists(t *testing.T) {
 			".secret.secretName", "litellm-caller-keys"},
 		{"a key as a second projected source", corev1.Volume{Name: "bundle", VolumeSource: projectedSecret("my-tls", "platform-agent-inference-key-agent")},
 			".projected.sources[1].secret.name", "platform-agent-inference-key-agent"},
+		{"the key form with another name in front", corev1.Volume{Name: "cache", VolumeSource: secretVolume("other-agent-inference-key-agent")},
+			".secret.secretName", "other-agent-inference-key-agent"},
 	}
 	for _, list := range []string{"extraVolumes", "sidecarVolumes"} {
 		index := "[0]"
@@ -109,6 +112,9 @@ func TestInferenceKeySecretsAreRefusedOnBothVolumeLists(t *testing.T) {
 					if cause.Field == wantField && !strings.Contains(cause.Message, `"`+tc.secret+`"`) {
 						t.Errorf("the refusal on %s does not name Secret %s: %q", wantField, tc.secret, cause.Message)
 					}
+					if cause.Field == wantField && !strings.Contains(cause.Message, "inference gateway caller keys") {
+						t.Errorf("the refusal on %s is not the text for a caller key Secret: %q", wantField, cause.Message)
+					}
 				}
 			})
 		}
@@ -119,8 +125,8 @@ func TestInferenceKeySecretsAreRefusedOnBothVolumeLists(t *testing.T) {
 		vol  corev1.Volume
 	}{
 		{"another Secret", corev1.Volume{Name: "tls", VolumeSource: secretVolume("my-tls")}},
-		{"another agent's key", corev1.Volume{Name: "cache", VolumeSource: secretVolume("other-agent-inference-key-agent")}},
-		{"the bare prefix", corev1.Volume{Name: "cache", VolumeSource: secretVolume("platform-agent-inference-key-")}},
+		{"the key form with no class", corev1.Volume{Name: "cache", VolumeSource: secretVolume("platform-agent-inference-key-")}},
+		{"the key form with no name in front", corev1.Volume{Name: "cache", VolumeSource: secretVolume("-inference-key-agent")}},
 		{"a projected source for another Secret", corev1.Volume{Name: "bundle", VolumeSource: projectedSecret("my-tls")}},
 	}
 	for _, list := range []string{"extraVolumes", "sidecarVolumes"} {

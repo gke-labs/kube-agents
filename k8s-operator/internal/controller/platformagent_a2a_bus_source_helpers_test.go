@@ -51,10 +51,10 @@ func TestTheNameHalfAndTheSourceHalfAreTwoDifferentChecks(t *testing.T) {
 			t.Errorf("a2aBusCredentialVolumeNames misses %q", name)
 		}
 	}
-	if kept := a2aStripBusCredentialSources(agent.Spec.Deployment.SidecarVolumes, agent.Name); len(kept) != 1 || kept[0].Name != busSourceKeptProjection {
+	if kept := a2aStripBusCredentialSources(agent.Spec.Deployment.SidecarVolumes); len(kept) != 1 || kept[0].Name != busSourceKeptProjection {
 		t.Errorf("sidecarVolumes after the source strip = %v, want only %s", kept, busSourceKeptProjection)
 	}
-	if kept := a2aStripBusCredentialSources(agent.Spec.Deployment.ExtraVolumes, agent.Name); len(kept) != 1 || kept[0].Name != busSourceKeptSecret {
+	if kept := a2aStripBusCredentialSources(agent.Spec.Deployment.ExtraVolumes); len(kept) != 1 || kept[0].Name != busSourceKeptSecret {
 		t.Errorf("extraVolumes after the source strip = %v, want only %s", kept, busSourceKeptSecret)
 	}
 	// Empty set, unchanged input: a clean CR renders the bytes it always did.
@@ -70,7 +70,7 @@ func TestTheNameHalfAndTheSourceHalfAreTwoDifferentChecks(t *testing.T) {
 	if got := a2aBusCredentialVolumeNames(watcherOnly); got != nil {
 		t.Errorf("a2aBusCredentialVolumeNames matched a watcher-audience volume: %v", got)
 	}
-	if kept := a2aStripBusCredentialSources(watcherOnly.Spec.Deployment.SidecarVolumes, watcherOnly.Name); len(kept) != 1 {
+	if kept := a2aStripBusCredentialSources(watcherOnly.Spec.Deployment.SidecarVolumes); len(kept) != 1 {
 		t.Errorf("a2aStripBusCredentialSources dropped a watcher-audience volume: %v", kept)
 	}
 	in := clean.Spec.Deployment.Sidecars

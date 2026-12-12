@@ -1614,11 +1614,10 @@ spec:
                         ExtraVolumes specifies custom volumes to mount for the main container.
                         The same reserved names and reserved sources as SidecarVolumes are refused
                         at admission -- a ServiceAccount token projection for the "a2a-bus"
-                        audience, or a reference to <agent>-a2a-nats-creds, <agent>-a2a-nats-config,
-                        <agent>-a2a-callout-keys, <agent>-a2a-nats-tls, <agent>-a2a-nats-ca,
-                        <agent>-a2a-task-signing-key or <agent>-a2a-session-signing-key -- and
-                        dropped from the render on an install
-                        running the A2A surface.
+                        audience, or a reference to a Secret with the name of one that the
+                        operator writes for its own workloads (the A2A bus credentials, the
+                        inference gateway's caller keys) -- and dropped from the render on an
+                        install running the A2A surface.
                       items:
                         description:
                           Volume represents a named volume in a pod that
@@ -5499,12 +5498,15 @@ spec:
                       description: |-
                         SidecarVolumes specifies custom volumes to mount for the sidecar containers.
                         An entry is refused at admission if it takes a reserved volume name, or if
-                        its source is one of the routes to the agent's A2A bus credentials: a
-                        ServiceAccount token projection for the "a2a-bus" audience, or a reference
-                        to one of the Secrets the operator renders bus credentials into
-                        (<agent>-a2a-nats-creds, <agent>-a2a-nats-config, <agent>-a2a-callout-keys,
-                        <agent>-a2a-nats-tls, <agent>-a2a-nats-ca, <agent>-a2a-task-signing-key,
-                        <agent>-a2a-session-signing-key), as either a secret volume or a projected secret source. The refusal is on
+                        its source is a ServiceAccount token projection for the "a2a-bus"
+                        audience, or a reference to a Secret with the name of one that the
+                        operator writes for its own workloads (the A2A bus credentials, the
+                        inference gateway's caller keys), as either a secret volume or a
+                        projected secret source. The
+                        rule reads the form of the name: a name that ends with -a2a-nats-creds,
+                        -a2a-nats-config, -a2a-callout-keys, -a2a-nats-tls, -a2a-nats-ca,
+                        -a2a-task-signing-key or -a2a-session-signing-key, a name of the form
+                        <name>-inference-key-<class>, and litellm-caller-keys. The refusal is on
                         the name and the shape of the source, not on what a given Secret happens to
                         hold at the time. Reading those Secrets through env is not refused here. On
                         an install running the A2A surface the same entries are dropped from the
@@ -11386,6 +11388,88 @@ spec:
                           rule:
                             "!has(self.enabled) || self.enabled == false || (has(self.projectId)
                             && has(self.topicName) && has(self.subscriptionName))"
+                    mcpServers:
+                      description: |-
+                        MCPServers turns on external MCP servers behind the credential broker.
+                        An item in the list is the switch for one server that the broker's code
+                        names: it gives the site and the Secret key with the credential. Empty,
+                        the default, turns on none. An item turns a server on only on a broker
+                        image that serves the server it names.
+                      items:
+                        description: |-
+                          ExternalMCPServerSpec turns on one external MCP server behind the
+                          credential broker. The server's host, path, tools and credential mode are in
+                          the broker's code; this item gives only the site and the credential.
+                        properties:
+                          credentialsRef:
+                            description: |-
+                              CredentialsRef names the Secret key that holds the credential the broker
+                              sends to the server. For this reference the operator mounts that one
+                              key into the stateful credential broker's pod only. It mounts the key
+                              for each item that it gives to the broker, also on a broker image that
+                              has no code that reads it. It may not name the Secret of a forge's
+                              credentialsRef, or a Secret with one of these name forms: a name that
+                              ends with -a2a-nats-creds, -a2a-nats-config, -a2a-callout-keys,
+                              -a2a-nats-tls, -a2a-nats-ca, -a2a-task-signing-key,
+                              -a2a-session-signing-key, -a2a-mcp-token, -a2a-inject, -a2a-door,
+                              -kube-proxy-tls, -credential-proxy-control or -profile-identities, a
+                              name of the form <name>-inference-key-<class> or <name>-bus-run-<run>,
+                              and litellm-caller-keys. The operator leaves such an item out.
+                            properties:
+                              key:
+                                description: Key is the Secret key that holds the credential.
+                                maxLength: 253
+                                minLength: 1
+                                pattern: ^[-._a-zA-Z0-9]+$
+                                type: string
+                              name:
+                                description:
+                                  "Name is the Secret's name: a lowercase
+                                  DNS subdomain."
+                                maxLength: 253
+                                minLength: 1
+                                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                                type: string
+                            required:
+                              - key
+                              - name
+                            type: object
+                            x-kubernetes-validations:
+                              - message:
+                                  credentialsRef.key may not be . or start with
+                                  ..
+                                rule: "!(self.key == '.' || self.key.startsWith('..'))"
+                          name:
+                            description: Name is the code entry to turn on.
+                            enum:
+                              - datadog
+                            type: string
+                          site:
+                            description: |-
+                              Site selects one host from the closed list of the entry. For datadog it
+                              is the site domain of the organization, such as datadoghq.eu.
+                            maxLength: 253
+                            minLength: 1
+                            type: string
+                        required:
+                          - credentialsRef
+                          - name
+                          - site
+                        type: object
+                        x-kubernetes-validations:
+                          - message:
+                              "site is not a Datadog site with a hosted MCP server:
+                              use datadoghq.com, us3.datadoghq.com, us5.datadoghq.com,
+                              datadoghq.eu, ap1.datadoghq.com, ap2.datadoghq.com or uk1.datadoghq.com"
+                            rule:
+                              self.name != 'datadog' || self.site in ['datadoghq.com',
+                              'us3.datadoghq.com', 'us5.datadoghq.com', 'datadoghq.eu',
+                              'ap1.datadoghq.com', 'ap2.datadoghq.com', 'uk1.datadoghq.com']
+                      maxItems: 8
+                      type: array
+                      x-kubernetes-list-map-keys:
+                        - name
+                      x-kubernetes-list-type: map
                     repositories:
                       description: |-
                         Repositories declares the repositories this agent works with, each on

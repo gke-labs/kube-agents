@@ -93,6 +93,12 @@ func TestBusCredentialSourcesAreRefusedOnBothVolumeLists(t *testing.T) {
 		{"the creds Secret as a projected source", corev1.Volume{Name: "bundle", VolumeSource: projected(
 			corev1.VolumeProjection{Secret: &corev1.SecretProjection{LocalObjectReference: corev1.LocalObjectReference{Name: credsSecret}}})},
 			".projected.sources[0].secret.name", `"` + credsSecret + `"`},
+		// The rule reads the form of the name, with any name in front.
+		{"the creds Secret form with another name in front", corev1.Volume{Name: "cache", VolumeSource: secretVolume("other-agent-a2a-nats-creds")},
+			".secret.secretName", `"other-agent-a2a-nats-creds"`},
+		// A name with both forms gets the text of the bus Secrets.
+		{"the creds Secret form after a name with the caller key form", corev1.Volume{Name: "cache", VolumeSource: secretVolume("a-inference-key-b-a2a-nats-creds")},
+			".secret.secretName", `"a-inference-key-b-a2a-nats-creds"`},
 	}
 	for _, list := range []string{"extraVolumes", "sidecarVolumes"} {
 		index := "[0]"
@@ -115,6 +121,9 @@ func TestBusCredentialSourcesAreRefusedOnBothVolumeLists(t *testing.T) {
 					if !strings.Contains(cause.Message, tc.mentions) {
 						t.Errorf("the refusal on %s does not name %s; the author cannot tell which source did it: %q", wantField, tc.mentions, cause.Message)
 					}
+					if strings.Contains(tc.field, "secret") && !strings.Contains(cause.Message, "A2A bus credentials") {
+						t.Errorf("the refusal on %s is not the text for a bus Secret: %q", wantField, cause.Message)
+					}
 					if strings.Contains(cause.Message, "reserved") {
 						t.Errorf("the refusal on %s reads as the name reservation; this volume is not called a2a-bus-token: %q", wantField, cause.Message)
 					}
@@ -133,7 +142,7 @@ func TestBusCredentialSourcesAreRefusedOnBothVolumeLists(t *testing.T) {
 		{"a projection for another audience", corev1.Volume{Name: "vault-token", VolumeSource: projected(tokenFor("vault"))}},
 		{"a projection for the API server's own audience", corev1.Volume{Name: "sa-token", VolumeSource: projected(tokenFor(""))}},
 		{"another Secret", corev1.Volume{Name: "tls", VolumeSource: secretVolume("my-tls")}},
-		{"another agent's creds Secret", corev1.Volume{Name: "cache", VolumeSource: secretVolume("other-agent-a2a-nats-creds")}},
+		{"an ending of the creds Secret with no name in front", corev1.Volume{Name: "cache", VolumeSource: secretVolume("-a2a-nats-creds")}},
 		{"a projected source for another Secret", corev1.Volume{Name: "bundle", VolumeSource: projected(
 			corev1.VolumeProjection{Secret: &corev1.SecretProjection{LocalObjectReference: corev1.LocalObjectReference{Name: "my-tls"}}})}},
 	}

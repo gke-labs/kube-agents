@@ -1165,6 +1165,7 @@ spec:
   {{- $providers := include "kube-agents.forgeProviders" . }}
   {{- $forges := $integ.forges | default list }}
   {{- $repos := $integ.repositories | default list }}
+  {{- $mcpServers := $integ.mcpServers | default list }}
   {{- /* `gitRepo: None` alone still renders, as it does without forges. */}}
   {{- $githubSet := and $integ.github (or $integ.github.org $integ.github.gitRepo) }}
   {{- /*
@@ -1304,7 +1305,7 @@ spec:
   {{- end }}
   {{- end }}
   {{- end }}
-  {{- if or (and $asAlias (or $aliasOrg $aliasRepo)) $listed $githubSet $integ.googleChat.enabled $integ.slack.enabled $integ.teams.enabled $integ.billingExport }}
+  {{- if or (and $asAlias (or $aliasOrg $aliasRepo)) $listed $githubSet $mcpServers $integ.googleChat.enabled $integ.slack.enabled $integ.teams.enabled $integ.billingExport }}
   integration:
     {{- if and $asAlias (or $aliasOrg $aliasRepo) }}
     github:
@@ -1371,6 +1372,17 @@ spec:
       {{- end }}
       {{- if $integ.github.gitRepo }}
       gitRepo: {{ $integ.github.gitRepo | quote }}
+      {{- end }}
+    {{- end }}
+    {{- with $mcpServers }}
+    {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.integration.mcpServers" "path" (list "integration") "field" "mcpServers") }}
+    mcpServers:
+      {{- range . }}
+      - name: {{ .name | quote }}
+        site: {{ .site | quote }}
+        credentialsRef:
+          name: {{ .credentialsRef.name | quote }}
+          key: {{ .credentialsRef.key | quote }}
       {{- end }}
     {{- end }}
     {{- if $integ.googleChat.enabled }}
