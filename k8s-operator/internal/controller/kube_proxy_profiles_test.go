@@ -482,6 +482,69 @@ func TestProfileWorkersAreNotPointedAtKubeProxyUnlessRouted(t *testing.T) {
 	}
 }
 
+// The two ways a worker stays off kube-proxy, the rollback switch and a keep
+// pass whose live object is unrouted, render the broker's URL and no
+// KUBE_PROXY_URL on the worker container: the pair on which
+// deploy/sandbox/session-kubectl.sh sends kubectl to the broker, whose
+// /v1/exec applies the Config Connector node metadata rule
+// (config_connector_metadata.kubectl_refusal and kubectl_redact_output).
+func TestBothWaysOffTheKubeProxyRouteSendAWorkersKubectlToTheBroker(t *testing.T) {
+	t.Setenv(a2aSessionClusterViewEnvVar, "true")
+	agent := a2aTestAgent()
+	gate := profileBrokerConfig()
+	ready := kubeProxyProfileState{gate: gate, read: true, fenced: true, objects: true, rolledOut: true}
+	rolling := kubeProxyProfileState{gate: gate, read: true, fenced: true, objects: true}
+	key, _, err := generateA2ATaskSigningKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct {
+		switchValue string
+		state       kubeProxyProfileState
+		live        bool
+	}{
+		"the switch off, live routed":         {"false", ready, true},
+		"the switch off, live unrouted":       {"false", ready, false},
+		"keep, with the live object unrouted": {"", rolling, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(a2aProfileKubeProxyEnvVar, tc.switchValue)
+			route := tc.state.route().workers
+			if route.routed(tc.live) {
+				t.Fatalf("route %v routes a worker whose live object is routed %v", route, tc.live)
+			}
+			p := testAgentProfile(agent.Namespace, "auditor")
+			pool := buildProfilePool(agent, &p, "read", agentProfileServiceAccountName(&p, "read"), true).Spec.Template.Spec
+			withProfileWorkerKubeProxy(&pool, agent, route.routed(tc.live))
+			templates := map[string]profileJobTemplates{p.Name: {"job": buildProfileJobTemplateAt(agent, &p, "read", true, key.Public)}}
+			withProfileJobTemplatesKubeProxy(templates, agent, route, map[string]bool{"job": tc.live})
+			for what, spec := range map[string]corev1.PodSpec{"warm pool": pool, "job template": templates[p.Name]["job"].Spec} {
+				var worker *corev1.Container
+				for i := range spec.Containers {
+					if spec.Containers[i].Name == profileWorkerContainer {
+						worker = &spec.Containers[i]
+					}
+				}
+				if worker == nil {
+					t.Fatalf("%s renders no %s container", what, profileWorkerContainer)
+				}
+				broker := ""
+				for _, env := range worker.Env {
+					if env.Name == kubeProxyURLEnv {
+						t.Errorf("%s: the worker carries %s=%q", what, env.Name, env.Value)
+					}
+					if env.Name == "CREDENTIAL_PROXY_URL" {
+						broker = env.Value
+					}
+				}
+				if broker != credentialProxyURL(agent) {
+					t.Errorf("%s: the worker's CREDENTIAL_PROXY_URL is %q, want the broker's %q", what, broker, credentialProxyURL(agent))
+				}
+			}
+		})
+	}
+}
+
 // Routed, the worker container gets kube-proxy's URL, the CA file and the
 // proxy's mode, and the CA copy in the profile namespace mounted read-only.
 // The warm pool and the Job template get the same, nothing else about the pod

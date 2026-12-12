@@ -236,7 +236,7 @@ jobs:
           # letting it skip while the job stays green (#8614).
           A2A_BUS_REAL_SERVER_REQUIRED: "1"
         run: |
-          go test -count=3 -run '^(TestTheNamedBinaryIsTheServerTheTestsReach|TestKillSendsOneSIGKILLAndNoGracefulStop|TestStartFormsAClusterWithOneMetaLeader|TestARestartedServerKeepsItsAddressAndItsStreams|TestOneToThreeKeepsTheBus|TestAppendMissingSubjectsOnARealServer|TestTheRenderedClusterFormsOverVerifiedRoutes|TestRenderedClusterStartRetriesWhenTheSeedRoutePortIsTaken|TestTheGateReadsARealServerAtItsVersion|TestTheRenderedProjectQueryCrossesAccountsOnTheShippedServer)$' \
+          go test -count=3 -run '^(TestTheNamedBinaryIsTheServerTheTestsReach|TestKillSendsOneSIGKILLAndNoGracefulStop|TestStartFormsAClusterWithOneMetaLeader|TestARestartedServerKeepsItsAddressAndItsStreams|TestOneToThreeKeepsTheBus|TestAppendMissingSubjectsOnARealServer|TestTheRenderedClusterFormsOverVerifiedRoutes|TestRenderedClusterStartRetriesWhenTheSeedRoutePortIsTaken|TestTheGateReadsARealServerAtItsVersion|TestTheRenderedProjectQueryCrossesAccountsOnTheShippedServer|TestNoBrowserReadsAMemorySubjectOnTheShippedServer)$' \
             ./internal/bustest/ ./internal/busmigrate/ ./internal/controller/
 
       # Runs after a red operator step too, so one run shows both modules, but
