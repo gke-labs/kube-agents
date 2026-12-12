@@ -546,9 +546,10 @@ func (r *AgentScheduleReconciler) accept(ctx context.Context, sched *agentv1alph
 		meta.SetStatusCondition(&sched.Status.Conditions, cond)
 		return nil, nil, false, nil
 	}
-	// A schedule fires only in an install's namespace: one PlatformAgent per
-	// cluster, whose gateway takes its runs. Elsewhere it would submit as the
-	// install's trigger under a name nothing there owns.
+	// A schedule fires only in an install's namespace, through the active
+	// PlatformAgent's gateway (activeAgentOf: a newer agent there is parked).
+	// Elsewhere it would submit as the install's trigger under a name nothing
+	// there owns.
 	var agents agentv1alpha1.PlatformAgentList
 	if err := r.List(ctx, &agents, client.InNamespace(sched.Namespace)); err != nil {
 		return nil, nil, false, err
@@ -560,7 +561,7 @@ func (r *AgentScheduleReconciler) accept(ctx context.Context, sched *agentv1alph
 		meta.SetStatusCondition(&sched.Status.Conditions, cond)
 		return nil, nil, false, nil
 	}
-	agent := &agents.Items[0]
+	agent := activeAgentOf(agents.Items)
 	origin := agentScheduleOrigin(sched, agent, r.builtinNames(agent))
 	pass.origin = origin
 	if msg := agentScheduleScriptProblem(sched, origin); msg != "" {

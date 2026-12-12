@@ -472,9 +472,14 @@ func (p *UsageCounterPoller) pollOnce(parent context.Context) {
 	// order with a cursor is what lets a standing budget cut make deterministic
 	// progress through the list instead of reading the CRs behind the blockage
 	// by chance.
-	ordered := make([]*agentv1alpha1.PlatformAgent, len(list.Items))
+	// A parked agent (a newer one in a namespace with an older, #9261) runs
+	// no pods to read counters from, so it isn't polled.
+	active := activeAgentKeys(list.Items)
+	ordered := make([]*agentv1alpha1.PlatformAgent, 0, len(list.Items))
 	for i := range list.Items {
-		ordered[i] = &list.Items[i]
+		if active[client.ObjectKeyFromObject(&list.Items[i])] {
+			ordered = append(ordered, &list.Items[i])
+		}
 	}
 	sort.Slice(ordered, func(i, j int) bool { return usagePollKey(ordered[i]) < usagePollKey(ordered[j]) })
 	start := 0

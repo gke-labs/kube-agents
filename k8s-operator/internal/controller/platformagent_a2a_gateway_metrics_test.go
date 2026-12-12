@@ -32,6 +32,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/yaml"
@@ -337,7 +338,13 @@ func TestTheA2AGatewayMetricsSurfaceOnTheAPIServerEnvtest(t *testing.T) {
 	if _, _, err := r.reconcileA2ANetworkFences(ctx, agent); err != nil {
 		t.Fatalf("reconcileA2ANetworkFences: %v", err)
 	}
-	if err := r.applyA2AGatewayDeployment(ctx, agent, buildA2AGatewayDeployment(agent)); err != nil {
+	// Owned as reconcileA2A owns it: the fence step fences only a gateway
+	// Deployment the agent controls.
+	gateway := buildA2AGatewayDeployment(agent)
+	if err := ctrl.SetControllerReference(agent, gateway, scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.applyA2AGatewayDeployment(ctx, agent, gateway); err != nil {
 		t.Fatalf("applyA2AGatewayDeployment: %v", err)
 	}
 	if _, _, err := r.reconcileA2ANetworkFences(ctx, agent); err != nil {

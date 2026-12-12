@@ -364,3 +364,26 @@ func TestProbeSkipsTheAgentProfileListWhenNoPlatformAgentExists(t *testing.T) {
 		t.Fatalf("the probe listed AgentProfiles %d time(s) in a context with no PlatformAgent", n)
 	}
 }
+
+// A PlatformAgent the operator parked (an older one shares its namespace)
+// runs nothing, so discovery leaves it out; any other Ready reason keeps it.
+func TestAParkedPlatformAgentIsNotADeployment(t *testing.T) {
+	for _, tc := range []struct {
+		json   string
+		parked bool
+	}{
+		{`{"status":{"conditions":[{"type":"Ready","status":"False","reason":"AnotherPlatformAgentInNamespace"}]}}`, true},
+		{`{"status":{"conditions":[{"type":"Ready","status":"False","reason":"ReservedServiceAccountName"}]}}`, false},
+		{`{"status":{"conditions":[{"type":"Ready","status":"True","reason":"Reconciled"}]}}`, false},
+		{`{"status":{"conditions":[{"type":"Other","status":"False","reason":"AnotherPlatformAgentInNamespace"}]}}`, false},
+		{`{}`, false},
+	} {
+		var item k8sPlatformAgentItem
+		if err := json.Unmarshal([]byte(tc.json), &item); err != nil {
+			t.Fatal(err)
+		}
+		if got := platformAgentParked(item); got != tc.parked {
+			t.Errorf("%s: parked = %v, want %v", tc.json, got, tc.parked)
+		}
+	}
+}

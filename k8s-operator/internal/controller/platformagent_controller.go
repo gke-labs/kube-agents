@@ -58,6 +58,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
@@ -879,6 +880,12 @@ type PlatformAgentReconciler struct {
 	// nowFn overrides wall-clock time for deterministic soak/cooldown tests.
 	nowFn func() time.Time
 
+	// parkedSince is when this operator process first saw each parked agent
+	// (platformagent_park.go), by UID. In memory: a restart starts the
+	// settle period again, which only delays a wind-down.
+	parkedMu    sync.Mutex
+	parkedSince map[types.UID]time.Time
+
 	// busConfigLoadTime stands in for reading a bus server's config_load_time
 	// from its /varz (a2aBusReadVarz), in tests. Nil reads it.
 	busConfigLoadTime func(ctx context.Context, agent *agentv1alpha1.PlatformAgent, pod *corev1.Pod) (string, error)
@@ -1314,6 +1321,7 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// 1. Intercept Deletion
 	if !instance.ObjectMeta.DeletionTimestamp.IsZero() {
 		r.forgetA2ABusWalk(instance)
+		r.forgetParked(instance.UID)
 		return r.handleDeletion(ctx, instance)
 	}
 
@@ -1415,6 +1423,16 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		// (TestDispatcherJobModeOutlivesTheStatusWritersOfItsPass).
 		exitWrite(dispatcherJobModeCondition, r.syncDispatcherJobMode(ctx, instance, dispatcherJobMode))
 	}()
+
+	// 2y. One PlatformAgent per namespace (platformagent_park.go): a newer
+	// agent in a namespace that holds an older one is parked. It renders
+	// nothing below, winds down what it already runs, and acts on nothing
+	// of the active agent's. After 2a (the namespace's ScheduleRunners lists
+	// only the active agent's gateway) and the status steps above, before
+	// any refusal or render.
+	if parked, res, err := r.parkIfNotActive(ctx, instance); parked {
+		return res, err
+	}
 
 	// 2z. Refuse an override that names one of the operator's own
 	// ServiceAccounts, before step 3 writes it with the broker's Workload
@@ -2247,6 +2265,14 @@ func (r *PlatformAgentReconciler) handleDeletion(ctx context.Context, agent *age
 			return ctrl.Result{}, err
 		}
 		if err := r.cleanupAgentRBAC(ctx, agent, true); err != nil {
+			return ctrl.Result{}, err
+		}
+		// With another agent in the namespace, this one's profile fence goes
+		// too, once that agent's own profile fence is in place: it selects
+		// every pod in the profile namespace, so left behind it widens the
+		// remaining agent's fence (platformagent_park.go). A lone agent's is
+		// left for the chart's uninstall (removeProfileQuotaOnDeletion).
+		if err := r.deleteProfileFenceBesideAnotherAgent(ctx, agent); err != nil {
 			return ctrl.Result{}, err
 		}
 
@@ -7790,6 +7816,28 @@ func (r *PlatformAgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		}
 		return reqs
 	}
+
+	// A PlatformAgent's deletion promotes the next oldest agent in its
+	// namespace, which is parked until then (platformagent_park.go): enqueue
+	// the others so that one renders without waiting for its park requeue.
+	bld = bld.Watches(
+		&agentv1alpha1.PlatformAgent{},
+		handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, obj client.Object) []reconcile.Request {
+			var others []reconcile.Request
+			for _, req := range enqueueAgentsInNamespace(ctx, obj.GetNamespace()) {
+				if req.Name != obj.GetName() {
+					others = append(others, req)
+				}
+			}
+			return others
+		}),
+		builder.WithPredicates(predicate.Funcs{
+			CreateFunc:  func(event.CreateEvent) bool { return false },
+			UpdateFunc:  func(event.UpdateEvent) bool { return false },
+			DeleteFunc:  func(event.DeleteEvent) bool { return true },
+			GenericFunc: func(event.GenericEvent) bool { return false },
+		}),
+	)
 
 	// Only register AgentPlugin watch if CRD exists in cluster RESTMapper
 	gvk := agentv1alpha1.GroupVersion.WithKind("AgentPlugin")

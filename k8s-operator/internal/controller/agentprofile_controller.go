@@ -100,7 +100,6 @@ const (
 const (
 	reasonAgentProfileRendered   = "Rendered"
 	reasonAgentProfileNoAgent    = "NoPlatformAgent"
-	reasonAgentProfileManyAgents = "MultiplePlatformAgents"
 	reasonAgentProfileRefused    = "ServiceAccountRefused"
 	reasonAgentProfileInvalid    = "InvalidProfile"
 	reasonAgentProfileSANotFound = "ServiceAccountNotFound"
@@ -399,20 +398,18 @@ func (r *AgentProfileReconciler) busResult(busErr error) (ctrl.Result, error) {
 	return ctrl.Result{RequeueAfter: agentProfileResync}, nil
 }
 
-// boundAgent finds the profile's PlatformAgent: the only one in its namespace.
+// boundAgent finds the profile's PlatformAgent: the active one in its
+// namespace (activeAgentOf). A newer agent in the same namespace is parked and
+// never binds a profile, so its existence changes nothing here.
 func (r *AgentProfileReconciler) boundAgent(ctx context.Context, namespace string) (*agentv1alpha1.PlatformAgent, string, string, error) {
-	var agents agentv1alpha1.PlatformAgentList
-	if err := r.List(ctx, &agents, client.InNamespace(namespace)); err != nil {
+	active, err := activeAgent(ctx, r, namespace)
+	if err != nil {
 		return nil, "", "", err
 	}
-	switch len(agents.Items) {
-	case 0:
+	if active == nil {
 		return nil, reasonAgentProfileNoAgent, "no PlatformAgent in namespace " + namespace + "; an AgentProfile binds to the one in its namespace", nil
-	case 1:
-		return &agents.Items[0], "", "", nil
-	default:
-		return nil, reasonAgentProfileManyAgents, fmt.Sprintf("%d PlatformAgents in namespace %s; an AgentProfile binds to the one in its namespace and cannot choose", len(agents.Items), namespace), nil
 	}
+	return active, "", "", nil
 }
 
 // renderNothing is the path with no bound PlatformAgent: remove what this

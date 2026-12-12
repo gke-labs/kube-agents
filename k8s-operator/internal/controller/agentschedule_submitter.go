@@ -190,10 +190,11 @@ func (s *natsScheduleSubmitter) agentFor(ctx context.Context, namespace string) 
 	if err := s.reader.List(ctx, &agents, client.InNamespace(namespace)); err != nil {
 		return nil, fmt.Errorf("%w: listing PlatformAgents: %v", ErrScheduleGatewayUnavailable, err)
 	}
-	if len(agents.Items) != 1 {
-		return nil, fmt.Errorf("%w: %d PlatformAgents in namespace %s, want 1", ErrScheduleGatewayUnavailable, len(agents.Items), namespace)
+	active := activeAgentOf(agents.Items)
+	if active == nil {
+		return nil, fmt.Errorf("%w: no PlatformAgent in namespace %s", ErrScheduleGatewayUnavailable, namespace)
 	}
-	return &agents.Items[0], nil
+	return active, nil
 }
 
 // request sends body on subject with a reply subject in the operator's reply

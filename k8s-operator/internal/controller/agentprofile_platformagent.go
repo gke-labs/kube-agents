@@ -38,17 +38,17 @@ import (
 // second writer would be two controllers racing on one ConfigMap.
 
 // boundAgentProfiles lists the AgentProfiles this agent renders identities for:
-// every profile in its namespace, provided the agent is the only PlatformAgent
-// there. The spec's field table has no agentRef, so the binding is the
-// namespace; with two agents in one namespace (possible only with the
-// singleton webhook off) a profile cannot say which it belongs to, and
-// neither renders it. A cluster without the AgentProfile CRD has no profiles.
+// every profile in its namespace, provided the agent is the namespace's active
+// PlatformAgent (activeAgentOf). The spec's field table has no agentRef, so the
+// binding is the namespace; a newer agent in the same namespace (possible only
+// with the admission webhook off) is parked and renders none. A cluster
+// without the AgentProfile CRD has no profiles.
 func boundAgentProfiles(ctx context.Context, c client.Reader, agent *agentv1alpha1.PlatformAgent, tiersUnreadable bool) ([]agentv1alpha1.AgentProfile, error) {
 	var agents agentv1alpha1.PlatformAgentList
 	if err := c.List(ctx, &agents, client.InNamespace(agent.Namespace)); err != nil {
 		return nil, err
 	}
-	if len(agents.Items) != 1 {
+	if !isActiveAgent(agent, agents.Items) {
 		return nil, nil
 	}
 	var profiles agentv1alpha1.AgentProfileList
