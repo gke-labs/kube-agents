@@ -3862,7 +3862,10 @@ func TestGatewayHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 
 	if sub, want := a2aGrantSubjects(t, conf, "gateway", "subscribe"), []string{
 		"a2a.tasks.*.*.events", "a2a.tasks.*.*.supervisor", "a2a.tasks.p.*.*.supervisor", "a2a.agents.>",
-		"agents.hb.>", "$KV.session-state.>", "$KV.feedback.>", "$KV.people.>", "chat.console.*.in", a2aConsoleConfirmSubject, "chat.notify.gchat", "chat.notify.slack", "chat.notify.teams", "chat.notify.console",
+		"agents.hb.>", "$KV.session-state.>", "$KV.feedback.>", "$KV.people.>", "chat.console.*.in", a2aConsoleConfirmSubject,
+		// The web console's read asks (#9208), read only.
+		a2aConsoleReadSubjects,
+		"chat.notify.gchat", "chat.notify.slack", "chat.notify.teams", "chat.notify.console",
 		"chat.board.reply.gateway.>",
 		// Attested trigger ingress (#5617): every source's submissions and
 		// status queries, read only.
@@ -3921,7 +3924,9 @@ func TestGatewayHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 	// The profile cards' start-up read: the directory's subject list and a
 	// direct get per card subject, and no consumer.
 	want = append(want, "$JS.API.STREAM.INFO.DIRECTORY", "$JS.API.DIRECT.GET.DIRECTORY.a2a.agents.*")
-	want = append(want, "$JS.ACK.TASKS.>", "$JS.FC.>", "_INBOX.gateway.>")
+	want = append(want, "$JS.ACK.TASKS.>", "$JS.FC.>", "_INBOX.gateway.>",
+		// The console read route's answers (#9208).
+		a2aConsoleReplySubjects)
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("gateway publish allow-list changed.\n got: %q\nwant: %q", got, want)
 	}
