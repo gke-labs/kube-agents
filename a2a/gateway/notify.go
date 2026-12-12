@@ -160,9 +160,11 @@ type notifyReportKeeper interface {
 // notifyMemoryReportKeeper is the optional extension a notifyReportKeeper
 // implements when keeping a report has a durable bucket write that can run
 // after the notify reply is sent: KeepReportMemory records the report in
-// memory at once and returns the bucket write to run after job.answer.
+// memory at once and returns the bucket write to run after job.answer along
+// with a rollback closure that undoes the memory write if emitting the post
+// fails.
 type notifyMemoryReportKeeper interface {
-	KeepReportMemory(conversation, root, message, text string) func()
+	KeepReportMemory(conversation, root, message, text string) (store, rollback func())
 }
 
 // notifyPostFeedback is the optional extension NotifyConversations
@@ -546,7 +548,8 @@ func (j notifyJob) fail(err error) {
 // bucket write to run after job.answer (nil when there is none).
 func (n *Notifier) keepReport(conversation, root, message, text string) func() {
 	if keeper, ok := n.conv.(notifyMemoryReportKeeper); ok {
-		return keeper.KeepReportMemory(conversation, root, message, text)
+		store, _ := keeper.KeepReportMemory(conversation, root, message, text)
+		return store
 	}
 	if keeper, ok := n.conv.(notifyReportKeeper); ok {
 		keeper.KeepReport(conversation, root, message, text)
@@ -1065,15 +1068,22 @@ func (n *Notifier) postConsole(job notifyJob) {
 		cancel()
 	}
 	job.rootTask = replyTo
+	var rollbackReport func()
 	if job.req.Report && job.rootTask != "" {
 		// Kept in memory before the frame goes out, as handlePlantReport
 		// does, so a reader woken by the frame finds the report at once;
-		// the durable bucket write runs in reply after job.answer.
-		job.storeReport = n.keepReport(conversation, job.rootTask, messageID, job.req.Text)
-		job.reportKept = true
+		// the durable bucket write runs in reply after job.answer, and a
+		// failed frame rolls the memory entry back.
+		if keeper, ok := n.conv.(notifyMemoryReportKeeper); ok {
+			job.storeReport, rollbackReport = keeper.KeepReportMemory(conversation, job.rootTask, messageID, job.req.Text)
+			job.reportKept = true
+		}
 	}
 	message, err := n.frames.PostNotifyFrame(conversation, messageID, job.req.Text, replyTo, job.req.Report, edit)
 	if err != nil {
+		if rollbackReport != nil {
+			rollbackReport()
+		}
 		n.log.Error("notify post failed", "conversation", conversation, "update", key, "err", err)
 		n.reply(job, lib.NotifyReply{Error: "post failed: " + err.Error()})
 		return
@@ -1780,8 +1790,9 @@ func (c gatewayConversations) KeepReport(conversation, root, message, text strin
 }
 
 // KeepReportMemory records a report in memory at once and returns the
-// durable bucket write to run after job.answer (notifyMemoryReportKeeper).
-func (c gatewayConversations) KeepReportMemory(conversation, root, message, text string) func() {
+// durable bucket write to run after job.answer along with a rollback
+// closure if emitting the post fails (notifyMemoryReportKeeper).
+func (c gatewayConversations) KeepReportMemory(conversation, root, message, text string) (func(), func()) {
 	return c.g.reports.keepMemory(conversation, root, message, text)
 }
 
