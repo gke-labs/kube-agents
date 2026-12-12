@@ -336,6 +336,12 @@ KNOWN_UNREGISTERED = {
     "fleet-drift-canary-votes-over-child-records": (
         "#5620: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which only the fleet-audit lane sets; joins its file once measured"
     ),
+    # The ai-security-audit canary's case (#5620), on the drift canary's terms
+    # above: the same install needs, which only the fleet-audit lane sets. The
+    # entry goes when the case joins hack/eval/fleet-audit-lane-cases.txt.
+    "ai-security-canary-shadow-run-stores-only": (
+        "#5620: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which only the fleet-audit lane sets; joins its cases file once its greens are recorded"
+    ),
     # The upgrade retrospective canary's case, parked for the same reason;
     # its entry goes when it joins the lane's file (#8996).
     "upgrade-retrospective-canary-merges-child-reviews": (

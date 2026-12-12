@@ -3812,7 +3812,8 @@ SESSION_KUBECTL_VALUE_FLAGS: frozenset[str] = frozenset({
     "--api-group", "--template",
     # A paged collection read. Its value is judged by command_policy's
     # `kubernetes.raw-path` rule downstream, the same gate the shell's raw
-    # reads pass: a relative collection path on an allowlisted kind, on `get`.
+    # reads pass: a relative collection path on an allowlisted kind or in a
+    # Config Connector group, on `get`.
     # The rule's exact endpoints (`/metrics`, `KUBECTL_RAW_ENDPOINTS`) are
     # not a session's: the rule takes no role, so `_session_value_refused`
     # refuses a `--raw` whose decoded path names one, and the API server's
@@ -20881,10 +20882,15 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         writer: str | None = None
         if write:
             # The install's key is read only for a caller that could pass: a
-            # role refused anyway is refused without the ConfigMap read.
+            # role refused anyway is refused without the ConfigMap read, and
+            # so is a profile caller with no task (no credential, or a
+            # claims-only one), which every write rule refuses with
+            # RULE_REPORT_NO_TASK before it looks at a key. The read can fall
+            # back to kubectl with a 30s timeout, which a caller holding
+            # nothing must not be able to start (#9218).
             gitops_key: str | None = None
             registered: frozenset[str] = frozenset()
-            if role in (CALLER_ROLE_SHELL, CALLER_ROLE_PROFILE):
+            if role == CALLER_ROLE_SHELL or (role == CALLER_ROLE_PROFILE and task is not None):
                 try:
                     gitops_key, registered = report_install_store_keys()
                 except ReportStoreUnavailable as exc:
