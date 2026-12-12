@@ -228,6 +228,12 @@ SOURCES: dict[str, Source] = {
         "kube-proxy/taskgate/logrule.go",
         ("func checkLogRead(", "PlatformNamespaceEnv", "ReasonProfileLogRead"),
     ),
+    # A3 reads the tier permission rule's wiring the same way; its behaviour is
+    # in kube-proxy/taskgate/tierrule_test.go.
+    "kube_proxy_tierrule_go": Source(
+        "kube-proxy/taskgate/tierrule.go",
+        ("func checkTierPermissions(", "TierPermissionsFileEnv", "ReasonTierPermissions"),
+    ),
     # A3 holds each rule the broker applies to a profile caller's kubectl to an
     # entry of this file: its kube-proxy counterpart, an exemption or a gap.
     # The row derives the broker's side from the three policy modules; the

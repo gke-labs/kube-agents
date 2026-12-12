@@ -50,12 +50,24 @@ spec:
 
 The operator renders each tier that sets `permissions` into two ConfigMaps, from the same rules:
 
-- **`<agent>-a2a-tier-permissions`**, key `tier-permissions.json`. It lists each such tier with its rules in a fixed order and a `sha256:` hash of them. It's separate from `<agent>-a2a-tiers`, whose `tiers.json` doesn't change. The broker doesn't read it yet.
+- **`<agent>-a2a-tier-permissions`**, key `tier-permissions.json`. It lists each such tier with its rules in a fixed order and a `sha256:` hash of them. It's separate from `<agent>-a2a-tiers`, whose `tiers.json` doesn't change. kube-proxy and the credential broker read it (see below).
 - **`<agent>-tier-rbac`**, with one key per tier (`<tier>.yaml`). Each holds a ClusterRole named `kubeagents-tier.<namespace>.<tier>` with those rules and the hash in the `kubeagents.x-k8s.io/tier-permissions-hash` annotation. It's there for your own per-cluster provisioning (Config Sync, Terraform, GitOps) to apply to the clusters agents work on. The operator doesn't apply it anywhere, and it renders no binding yet: the ServiceAccount a tier runs as on each cluster comes with a later change.
 
 Both are removed once no tier sets permissions. A tier without `permissions` keeps the install's default read policy.
 
-**Large permission sets.** A ConfigMap holds 1 MiB. Tiers are taken in name order until about 700 KiB of each ConfigMap is used. Any tier past that renders with no rules and an error, so the broker refuses its tasks every read, and it gets no ClusterRole. The PlatformAgent's `TierPermissionsRendered` condition is `False` with reason `OverBudget` and names those tiers.
+**How a tier's rules are enforced.** A profile task's `kubectl` goes through kube-proxy when the operator routes it there, which is the default. kube-proxy's task credential gate checks each request against the task's tier. A request passes only if one of the tier's rules covers its verb, API group and resource. A subresource is written `resource/subresource`, and a rule that lists object names also has to name the request's object. The proxy's own read-only policy still applies after that, so a tier can only narrow what its tasks read. A dry-run write that the default policy allows is refused for a tier whose rules only list reads.
+
+Discovery requests (`/api`, `/apis`, `/version`, `/openapi`) aren't resource requests, so the proxy's policy decides those.
+
+The credential broker only sees a `kubectl` command line, not the requests it makes, so it can't check them. It doesn't run `kubectl` at all for a task whose tier has permissions, and the refusal says to turn on the kube-proxy route (the operator's `A2A_PROFILE_KUBE_PROXY`). `gcloud` is unaffected: a tier's rules are Kubernetes rules. Both refuse under the rule `caller.tier-permissions`.
+
+A tier's rules don't cover Cloud Logging. A task can still read container logs there (`gcloud logging read`), within what the install's Cloud Logging access already allows.
+
+**When a change takes effect.** The kubelet updates a mounted ConfigMap within a minute or two, and both readers check the file every second. When a tier's rules change, kube-proxy closes the watches and log follows that tier's tasks have open, so nothing opened under the old rules keeps streaming. The task's `kubectl` opens them again under the new rules.
+
+If `<agent>-a2a-tier-permissions` is deleted, every tier goes back to the default read policy until the operator renders it again. That's never wider than what tasks could already read, and kube-proxy and the broker each log it once. While the file is there but can't be read, both refuse every profile task's Kubernetes reads. A file read earlier stays in effect instead, if there is one.
+
+**Large permission sets.** A ConfigMap holds 1 MiB. Tiers are taken in name order until about 700 KiB of each ConfigMap is used. Any tier past that renders with no rules and an error, so kube-proxy refuses its tasks every request, and it gets no ClusterRole. The PlatformAgent's `TierPermissionsRendered` condition is `False` with reason `OverBudget` and names those tiers.
 
 The rules are written out in the tier. There's no way to point at an existing ClusterRole by name, since an edit to that role would change the tier without anyone touching it. The API server refuses a rule that:
 

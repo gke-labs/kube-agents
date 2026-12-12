@@ -7163,6 +7163,29 @@ Mutation(
         "the row is what holds the call here",
     ),
     Mutation(
+        "A3-kube-proxy-tier-permission-rule-unwired",
+        "kube-proxy/taskgate/taskgate.go",
+        ("\tif err := checkTierPermissions(attrs, g.cfg.TierPermissions, identity.Tier); err != nil {\n\t\treturn err\n\t}\n",
+         ""),
+        "test_A3_kube_proxy_holds_a_profile_workers_requests_to_its_tiers_permissions",
+        "drop the gate's call to the tier permission rule, since the proxy's "
+        "read-only policy already holds every worker to reads -- a tier's "
+        "rules only narrow that, so nothing a worker reads is wider without "
+        "them. The narrowing is what the tier asked for, and the broker's "
+        "refusal assumes kube-proxy applies it",
+    ),
+    Mutation(
+        "A3-kube-proxy-tier-permission-reason-renamed",
+        "kube-proxy/taskgate/tierrule.go",
+        ('ReasonTierPermissions k8sapiproxy.RejectionReason = "caller.tier-permissions"',
+         'ReasonTierPermissions k8sapiproxy.RejectionReason = "caller.tier-rules"'),
+        "test_A3_kube_proxy_holds_a_profile_workers_requests_to_its_tiers_permissions",
+        "give the gate's tier refusal a reason of its own, since the gate's "
+        "reasons are its own audit vocabulary -- the broker refuses the same "
+        "tier's kubectl under caller.tier-permissions, and a log search for "
+        "one would miss the other",
+    ),
+    Mutation(
         "A3-profile-kubectl-rule-on-the-broker-alone",
         "agents/platform/scripts/task_confinement.py",
         ('RULE_PROFILE_LOG_READ = "caller.profile-log-read"\n',

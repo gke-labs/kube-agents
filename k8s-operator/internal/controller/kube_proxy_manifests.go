@@ -301,6 +301,9 @@ func buildKubeProxyDeploymentWithGateEnv(agent *agentv1alpha1.PlatformAgent, otl
 		// (kube-proxy/taskgate, PlatformNamespaceEnv), so it renders with or
 		// without the gate's own variables.
 		{Name: kubeProxyPlatformNamespaceEnv, Value: agent.Namespace},
+		// The tier permissions file: the gate holds a worker's requests to its
+		// tier's rules there (#9367). A missing file narrows no tier.
+		{Name: kubeProxyTierPermissionsFileEnv, Value: tierPermissionsFilePath()},
 	}
 	if a2aSessionClusterViewEnabled(agent) {
 		envVars = append(envVars,
@@ -344,12 +347,14 @@ func buildKubeProxyDeploymentWithGateEnv(agent *agentv1alpha1.PlatformAgent, otl
 		scopeConfigMount(brokerScopeDir),
 		holdMount(),
 		profileIdentitiesMount(),
+		tierPermissionsMount(),
 	}
 
 	volumes := []corev1.Volume{
 		scopeConfigVolume(agent),
 		holdVolume(agent),
 		profileIdentitiesVolume(agent, kubeProxySecretDefaultMode),
+		tierPermissionsVolumeSource(agent),
 		{
 			Name: kubeProxyTLSVolumeName,
 			VolumeSource: corev1.VolumeSource{

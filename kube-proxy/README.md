@@ -234,14 +234,15 @@ above. It lets the map change without restarting the proxy. When it is set:
 
 ## Refusals
 
-A refused request gets `403 Forbidden` with a fixed message. The audit record carries one of three
+A refused request gets `403 Forbidden` with a fixed message (the tier rule's names the tier). The audit record carries one of four
 reasons in `rejection_reason`, and the cause in `error`:
 
-| Reason                    | Cause                                                                                                                                                                                             |
-| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `caller.task-credential`  | No credential, more than one, one that does not verify, one for another pod, profile or tier, or one that names no cluster; or a former worker a reload of the identity file took out of the map. |
-| `caller.task-target`      | A valid credential for this caller that names a different cluster from the one the request addresses.                                                                                             |
-| `caller.profile-log-read` | A read of a pod's `log` subresource in the profile namespace or the platform namespace, or one the gate cannot place.                                                                             |
+| Reason                    | Cause                                                                                                                                                                                                      |
+| ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `caller.task-credential`  | No credential, more than one, one that does not verify, one for another pod, profile or tier, or one that names no cluster; or a former worker a reload of the identity file took out of the map.          |
+| `caller.task-target`      | A valid credential for this caller that names a different cluster from the one the request addresses.                                                                                                      |
+| `caller.profile-log-read` | A read of a pod's `log` subresource in the profile namespace or the platform namespace, or one the gate cannot place.                                                                                      |
+| `caller.tier-permissions` | A request the worker's tier's permissions don't cover (`KUBE_PROXY_TIER_PERMISSIONS_FILE`), every request of a tier rendered deny-all, or every worker request while the file exists but has never loaded. |
 
 The credential is never logged. An admitted request logs `task credential admitted` at `INFO` with
 the task id and the credential's `jti`.

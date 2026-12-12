@@ -66,7 +66,7 @@
         "sites": [
           "rule:task_confinement.RULE_TASK_TARGET",
           "call:task_confinement.confine",
-          "branch:credential_proxy.CredentialProxyHandler.do_POST*3",
+          "branch:credential_proxy.CredentialProxyHandler.do_POST*4",
           "refusal:task_confinement._confine_kubectl: --context must name this task's cluster, {}",
           "refusal:task_confinement._confine_kubectl: --kubeconfig must name this task's cluster, {}",
           "refusal:task_confinement._confine_kubectl: the kubeconfig's context must be this task's clu",
@@ -337,7 +337,7 @@
       "broker": {
         "file": "agents/platform/scripts/credential_proxy.py",
         "symbol": "WRITE_REFUSAL_KEY = \"write_refusal\"",
-        "sites": ["branch:credential_proxy.CredentialProxyHandler.do_POST*3"]
+        "sites": ["branch:credential_proxy.CredentialProxyHandler.do_POST*4"]
       },
       "counterpart": {
         "file": "deploy/sandbox/session-kubectl.sh",
@@ -578,6 +578,21 @@
           "document": "docs/designs/kube-proxy.md",
           "heading": "### 5a. Task credential gate for profile workers (`kube-proxy/taskgate`)"
         }
+      }
+    },
+    {
+      "id": "tier-permissions",
+      "rule": "A task whose tier has its own permissions (the Tier's spec.permissions) reads only what those rules and the read-only policy both allow.",
+      "broker": {
+        "file": "agents/platform/scripts/tier_permissions.py",
+        "symbol": "RULE_TIER_PERMISSIONS = \"caller.tier-permissions\"",
+        "sites": ["rule:credential_proxy.RULE_TIER_PERMISSIONS", "call:self.tier_permissions.decide"]
+      },
+      "counterpart": {
+        "file": "kube-proxy/taskgate/tierrule.go",
+        "symbol": "ReasonTierPermissions k8sapiproxy.RejectionReason = \"caller.tier-permissions\"",
+        "corresponds": "different-mechanism",
+        "how": "The gate holds each request to the tier's rules by verb, group, resource and name. The broker sees only a kubectl command line, so it refuses such a tier's kubectl outright."
       }
     }
   ],

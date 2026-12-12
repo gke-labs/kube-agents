@@ -15,6 +15,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
@@ -74,6 +75,42 @@ func a2aTierPermissionsName(agent *agentv1alpha1.PlatformAgent) string {
 }
 
 func tierRBACName(agent *agentv1alpha1.PlatformAgent) string { return agent.Name + "-tier-rbac" }
+
+// The tier permissions file's mount in kube-proxy, whose task credential gate
+// holds a profile worker's requests to its tier's rules (#9367), and in the
+// credential broker, which refuses a narrowed tier's kubectl when it can't
+// go through kube-proxy. The volume is optional: the ConfigMap exists only
+// while some tier sets permissions, and a missing file narrows no tier. It's
+// mounted as a whole directory (no subPath), so an edit reaches the file
+// without a restart.
+const (
+	tierPermissionsVolume    = "a2a-tier-permissions"
+	tierPermissionsMountPath = "/etc/a2a-tier-permissions"
+	// kubeProxyTierPermissionsFileEnv is taskgate.TierPermissionsFileEnv.
+	kubeProxyTierPermissionsFileEnv = "KUBE_PROXY_TIER_PERMISSIONS_FILE"
+	// brokerTierPermissionsFileEnv is credential_proxy.py's
+	// TIER_PERMISSIONS_FILE_ENV.
+	brokerTierPermissionsFileEnv = "CREDENTIAL_PROXY_TIER_PERMISSIONS_FILE"
+)
+
+// tierPermissionsFilePath is where the file is read in either container.
+func tierPermissionsFilePath() string {
+	return tierPermissionsMountPath + "/" + a2aTierPermissionsKey
+}
+
+func tierPermissionsVolumeSource(agent *agentv1alpha1.PlatformAgent) corev1.Volume {
+	return corev1.Volume{
+		Name: tierPermissionsVolume,
+		VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
+			LocalObjectReference: corev1.LocalObjectReference{Name: a2aTierPermissionsName(agent)},
+			Optional:             ptr.To(true),
+		}},
+	}
+}
+
+func tierPermissionsMount() corev1.VolumeMount {
+	return corev1.VolumeMount{Name: tierPermissionsVolume, MountPath: tierPermissionsMountPath, ReadOnly: true}
+}
 
 // a2aTierPermissionsFile is tier-permissions.json: each tier that sets
 // permissions, sorted by name.

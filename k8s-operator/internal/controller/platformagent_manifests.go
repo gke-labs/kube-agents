@@ -5252,6 +5252,10 @@ func buildCredentialProxyEnvForPlugins(agent *agentv1alpha1.PlatformAgent, agent
 	// (a2aMCPBrokerEnabled), so an install without it confers no mcp role.
 	envVars = append(envVars, a2aMCPBrokerEnv(agent, owned.mcp)...)
 	envVars = append(envVars, scopeBrokerEnv(agent, owned.scope)...)
+	// The tier permissions file: a profile task whose tier has its own
+	// permissions runs no kubectl through the broker (tier_permissions.py,
+	// #9367). A missing file narrows no tier.
+	envVars = append(envVars, corev1.EnvVar{Name: brokerTierPermissionsFileEnv, Value: tierPermissionsFilePath()})
 	// The A2A gateway's report-reader audience and its binding, on every
 	// install (a2a_report_reader.go).
 	envVars = append(envVars, a2aReportsBrokerEnv(agent)...)
