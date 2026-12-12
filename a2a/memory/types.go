@@ -73,8 +73,9 @@ const (
 	// when sending request-reply queries to the Curator (a2a.memory.reply.<caller>.>).
 	SubjectMemoryReplyPrefix = "a2a.memory.reply."
 
-	// SubjectCuratorOutcomes is the durable journal-class NATS outcome subject
-	// within the agent principal's reserved a2a.topics.agent.> namespace on TOPICS-JOURNAL.
+	// SubjectCuratorOutcomes is the NATS outcome subject, within the agent
+	// principal's reserved a2a.topics.agent.> namespace. No JetStream stream
+	// captures it; the browser credentials' subscribe deny names it.
 	SubjectCuratorOutcomes = "a2a.topics.agent.platform.curator-outcomes"
 
 	// TagTrustUntrusted marks recalled records that originate from untrusted sources.

@@ -602,6 +602,15 @@ class KubectlRawPathTest(unittest.TestCase):
                 decision = self.refused(argv)
                 self.assertIn("limit is not a positive integer", decision.message)
 
+    def test_a_group_that_only_looks_like_config_connector_is_refused(self):
+        for path in (
+            "/apis/pubsub.cnrm.cloud.google.com.example.dev/v1beta1/pubsubtopics",
+            "/apis/pubsubcnrm.cloud.google.com/v1beta1/pubsubtopics",
+            "/apis/pubsub.cnrm.cloud.google.com/v1beta1/namespaces/infra/pubsubtopics/fleet-events",
+        ):
+            with self.subTest(path=path):
+                self.refused(["kubectl", "get", "--raw", path])
+
     def test_the_refusal_names_the_boundary_and_the_shape(self):
         decision = self.refused(["kubectl", "get", "--raw", "/api/v1/secrets"])
         self.assertIn("relative /api/v1/<resource>", decision.message)

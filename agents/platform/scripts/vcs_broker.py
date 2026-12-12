@@ -708,6 +708,17 @@ def _login_key(login: str) -> str:
     return _AUTOMATION_MARKING.sub("", (login or "").strip()).casefold()
 
 
+class ProposalOpenedNotDraft(WorkspaceError):
+    """Draft mode is on and the forge opened the proposal ready for review.
+
+    A refusal for a write that landed: `created` is the forge's answer to the
+    create. Its own type so the HTTP layer can record the proposal for the
+    task that opened it and write its audit line before answering the 409.
+    """
+
+    created: Any = None
+
+
 class ProposalNotOurs(WorkspaceError):
     """A profile caller's write names a proposal or branch this install does not own.
 
@@ -1140,6 +1151,11 @@ class VcsBroker:
         self._allowed_commit_emails = allowed_commit_emails
         self._auto_label_risk = bool(auto_label_risk)
         self._track_record_reader = track_record_reader
+        # Draft mode, per configured forge (`_draft_support_key`): the monotonic
+        # time to ask again, whether it makes drafts, and whether "it does not"
+        # was learned from a proposal it opened ready for review.
+        self._draft_support: dict[tuple[str, tuple[str, ...]], tuple[float, bool, bool]] = {}
+        self._draft_support_lock = threading.Lock()
         self._cluster_exclusions = (
             cluster_exclusions if cluster_exclusions is not None else scope_exclude.Exclusions()
         )
@@ -3548,10 +3564,15 @@ class VcsBroker:
         verb: str,
         payload: dict[str, Any],
         pinned_target: bool = False,
+        draft_only: bool = False,
     ) -> dict[str, Any]:
         if verb in WRITE_VERBS:
             refuse_dial_gated_labels(payload)
         bound = self._bind(payload)
+        if verb in DRAFT_TEXT_VERBS and proposal_draft_mode():
+            # Before any forge call: what the forge then answers about a draft
+            # is not something this text could have caused.
+            refuse_draft_quick_actions(bound.forge, payload)
         # The broker's own label is no caller's to write, on any forge, and the
         # refusal makes no call (`proposal_practice_label` writes it directly).
         reserved = automerge_eligibility.reserved_label_refusal(verb, payload)
@@ -3571,6 +3592,10 @@ class VcsBroker:
             base = self._refuse_off_base(bound.forge, bound.repo, payload.get("target"))
             if base is not None:
                 payload = {**payload, "target": base}
+        if draft_only:
+            # After every refusal the request alone decides, so a request that
+            # was going to be refused does not spend the call this can make.
+            self._refuse_where_no_draft(bound)
         method = getattr(bound.forge, verb.replace("-", "_"))
         return bound.stamp(method(bound.api, bound.repo, payload))
 
@@ -3595,7 +3620,23 @@ class VcsBroker:
     def proposal_create(self, payload):
         self._refuse_decision_override_labels(payload)
         send_payload = self._strip_spoofed_track_record(payload)
-        created = self._forge_verb("proposal-create", send_payload, pinned_target=True)
+        draft_mode = proposal_draft_mode()
+        if draft_mode:
+            # The install's rule, not the caller's choice: every proposal, a
+            # revert included, opens as a draft. A forge known not to make
+            # one is refused inside `_forge_verb`, before anything is opened.
+            send_payload = {**send_payload, "draft": True}
+            try:
+                created = self._forge_verb("proposal-create", send_payload, pinned_target=True, draft_only=True)
+            except WorkspaceError as exc:
+                if exc.status != DRAFT_REFUSED_STATUS:
+                    raise
+                # The forge's own line stays in `detail`; this says why a draft was asked for.
+                raise WorkspaceError(f"{exc} {DRAFT_MODE_REFUSED_NOTE}", status=exc.status, **exc.fields) from exc
+            not_a_draft = self._not_a_draft(send_payload, created)
+        else:
+            created = self._forge_verb("proposal-create", send_payload, pinned_target=True)
+            not_a_draft = None
         if isinstance(created, dict):
             prop = created.get("proposal")
             num = prop.get("number") if isinstance(prop, dict) else None
@@ -3614,10 +3655,107 @@ class VcsBroker:
                                 prop["labels"] = list(risk_res["applied_labels"])
                 if self._track_record_reader is not None:
                     self._best_effort_track_record(self._bind(send_payload), send_payload, prop)
+        if not_a_draft is not None:
+            # Raised only now: the proposal is open on the forge, so it has
+            # had its risk verdict and track record like any other.
+            raise not_a_draft
         return created
 
+    @staticmethod
+    def _draft_support_key(forge: Any) -> tuple[str, tuple[str, ...]]:
+        """One configured forge: its provider and the hosts it serves.
+
+        Not the provider's name alone: two hosts of one provider are two
+        instances, on releases of their own.
+        """
+        return (forge.name, tuple(sorted(forge.hosts)))
+
+    def _makes_drafts(self, bound: Binding) -> bool | None:
+        """Whether the bound forge can open a draft: remembered per forge, asked when the memory is old.
+
+        `None` is "could not tell" and is never remembered, so the next
+        proposal asks again. A "cannot" learned from a proposal the forge
+        opened ready for review does not grow old: only that forge reading
+        its own release and answering that it can lifts it.
+        """
+        forge = bound.forge
+        key = self._draft_support_key(forge)
+        with self._draft_support_lock:
+            known = self._draft_support.get(key)
+        seen_opened = known is not None and known[2]
+        if known is not None and time.monotonic() < known[0]:
+            return known[1]
+        if seen_opened and not forge.reads_draft_support:
+            # Its answer is a constant that the opened proposal already disproved.
+            return False
+        try:
+            verdict = forge.makes_drafts(bound.api, bound.repo)
+        except Exception as exc:  # noqa: BLE001 -- not knowing is an answer; the create still asks for a draft
+            LOGGER.info("draft mode: could not ask forge=%s whether it makes drafts type=%s: %s",
+                        forge.name, type(exc).__name__, str(exc)[:DRAFT_SUPPORT_LOG_CHARS])
+            verdict = None
+        if verdict is None:
+            if not seen_opened:
+                return None
+            # Still unable, and not asked again on every refusal.
+            self._remember_draft_support(forge, False, opened_ready=True)
+            return False
+        self._remember_draft_support(forge, bool(verdict), opened_ready=seen_opened and not verdict)
+        return bool(verdict)
+
+    def _remember_draft_support(self, forge: Any, verdict: bool, opened_ready: bool = False) -> None:
+        """Keep one forge's answer for `DRAFT_SUPPORT_MEMORY_SECONDS`, and log only when it changes."""
+        key = self._draft_support_key(forge)
+        with self._draft_support_lock:
+            known = self._draft_support.get(key)
+            self._draft_support[key] = (time.monotonic() + DRAFT_SUPPORT_MEMORY_SECONDS, verdict, opened_ready)
+        before = known[1] if known is not None else True
+        hosts = ",".join(key[1])
+        if before and not verdict:
+            LOGGER.warning("draft mode: forge=%s hosts=%s cannot open a draft, so every proposal there is refused "
+                           "while %s is on", forge.name, hosts, PROPOSAL_DRAFT_ENV)
+        elif verdict and not before:
+            LOGGER.warning("draft mode: forge=%s hosts=%s can open a draft again; proposals there are no longer "
+                           "refused", forge.name, hosts)
+
+    def _refuse_where_no_draft(self, bound: Binding) -> None:
+        """Refuse a proposal, before it is opened, on a forge known not to make drafts."""
+        if self._makes_drafts(bound) is False:
+            raise WorkspaceError(DRAFT_UNSUPPORTED_REFUSAL, status=409, code=DRAFT_UNSUPPORTED_CODE)
+
+    def _not_a_draft(self, payload: dict[str, Any], created: Any) -> ProposalOpenedNotDraft | None:
+        """The refusal to raise when the forge opened the proposal ready for review while draft mode is on.
+
+        None when it is a draft. Returned, not raised, so the caller finishes
+        what follows every create first; it carries the forge's answer in
+        `created` for the HTTP layer, which records the write it was.
+
+        Reached only where the check before the create could not tell. The
+        proposal is left as the forge made it, for a person to close or
+        review; the forge is remembered as unable, and that memory does not
+        grow old (`_makes_drafts`), so the next one is refused unopened.
+        """
+        prop = created.get("proposal") if isinstance(created, dict) else None
+        if isinstance(prop, dict) and prop.get("draft") is True:
+            return None
+        self._remember_draft_support(self._bind(payload).forge, False, opened_ready=True)
+        number = prop.get("number") if isinstance(prop, dict) else None
+        url = prop.get("url") if isinstance(prop, dict) else None
+        fields: dict[str, Any] = {"code": DRAFT_NOT_MADE_CODE}
+        if type(number) is int and number > 0:
+            where = DRAFT_NOT_MADE_OPEN.format(number=number)
+            fields["number"] = number
+        else:
+            where = DRAFT_NOT_MADE_OPEN_UNNUMBERED
+        if isinstance(url, str) and url:
+            where = f"{where} {DRAFT_NOT_MADE_URL.format(url=url)}"
+            fields["url"] = url
+        refusal = ProposalOpenedNotDraft(f"{DRAFT_NOT_MADE_LEAD} {where} {DRAFT_NOT_MADE_NEXT}", status=409, **fields)
+        refusal.created = created
+        return refusal
+
     def proposal_claim(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """`{url, number, title, state}` when the forge says this install just opened the proposal.
+        """`{url, number, title, state, draft}` when the forge says this install just opened the proposal.
 
         Reached through the HTTP layer only with a claim token it minted for
         a `proposal-create` answer, and with that answer's url, number and
@@ -3672,6 +3810,7 @@ class VcsBroker:
             "number": number,
             "title": str(view.get("title") or "")[:CLAIM_TITLE_MAX],
             "state": state,
+            "draft": view.get("draft") is True,
         }
 
     def proposal_list(self, payload):
@@ -3900,10 +4039,12 @@ class VcsBroker:
             # earlier `practice` or `on` left.
             reason = "KUBEAGENTS_AUTOMERGE is off"
         want = automerge_eligibility.LABEL_FOR_SWITCH.get(switch) if reason is None else None
-        if want == automerge_eligibility.AUTOMERGE_LABEL and not dial_allows_automerge():
-            # The dial below Auto-merge holds back the label a pipeline merges
-            # on, and takes a carried one off; `practice`'s label is unaffected.
-            reason, want = "the autonomy dial is below Auto-merge", None
+        hold = automerge_label_hold() if want == automerge_eligibility.AUTOMERGE_LABEL else None
+        if hold is not None:
+            # The dial below Auto-merge, or draft mode, holds back the label a
+            # pipeline merges on, and takes a carried one off; `practice`'s
+            # label is unaffected.
+            reason, want = hold, None
         carried = _reserved_labels_on(proposal)
         after: dict[str, Any] | None = None
         added = False
@@ -5197,8 +5338,9 @@ class VcsBroker:
         """Evaluate switch, autonomy dial, stale-base guard, cluster env, rules, reconciler safety guard, and OKF."""
         if switch not in automerge_eligibility.LABELLING_SWITCH_VALUES:
             return None, "KUBEAGENTS_AUTOMERGE is off"
-        if switch == "on" and not dial_allows_automerge():
-            return None, "the autonomy dial is below Auto-merge"
+        hold = automerge_label_hold() if switch == "on" else None
+        if hold is not None:
+            return None, hold
         if stale_base:
             return None, "base branch modified the same file since this PR branched; rebase required"
         if not verdict.supported:
@@ -5320,7 +5462,13 @@ class VcsBroker:
             elif (
                 want is None
                 and switch == "on"
-                and reason in (DECISION_MEMORY_HOLDBACK_ERROR_REASON, _decision_memory_automerge_holdback(dm_out))
+                and reason
+                in (
+                    DECISION_MEMORY_HOLDBACK_ERROR_REASON,
+                    _decision_memory_automerge_holdback(dm_out),
+                    # Draft mode: the green status goes with the label this step removes.
+                    DRAFT_MODE_AUTOMERGE_REASON,
+                )
                 and getattr(bound.forge, "commit_statuses", False)
                 and _OBJECT_ID.fullmatch(head_rev)
             ):
@@ -5577,7 +5725,7 @@ class VcsBroker:
                 checks: list[dict] = []
                 if self._practice_refusal(bound, payload, viewer, proposal, view_diff.get("diff"), checks) is None:
                     recipe_want = automerge_eligibility.LABEL_FOR_SWITCH.get(switch)
-                    if recipe_want and (recipe_want != automerge_eligibility.AUTOMERGE_LABEL or dial_allows_automerge()):
+                    if recipe_want and (recipe_want != automerge_eligibility.AUTOMERGE_LABEL or automerge_label_hold() is None):
                         keep_auto.add(recipe_want)
             except Exception:  # noqa: BLE001
                 pass
@@ -5642,6 +5790,10 @@ class VcsBroker:
                         and bool(eval_reason)
                         and eval_reason in (DECISION_MEMORY_HOLDBACK_ERROR_REASON, _decision_memory_automerge_holdback(dm_out))
                     )
+                    # Draft mode takes back a green status an earlier judgement
+                    # left on this head, label or no label: a status-only forge
+                    # carries none, and the practice step may have removed it.
+                    or eval_reason == DRAFT_MODE_AUTOMERGE_REASON
                     or any(
                         lbl.casefold() == automerge_eligibility.AUTOMERGE_LABEL.casefold()
                         for lbl in carried_auto
@@ -5980,6 +6132,69 @@ _dial_reported = False
 # a test holds the two equal). Below Auto-merge no write verb may add it.
 DIAL_GATED_LABELS = frozenset({"kube-agents:auto-merge"})
 DIAL_ADDING_LABEL_FIELDS = ("labels", "labelsAdd")
+DIAL_BELOW_AUTOMERGE_REASON = "the autonomy dial is below Auto-merge"
+
+# The install's draft mode for proposals. On, the broker opens every proposal
+# as a draft whatever the caller sent, and holds back the auto-merge label: a
+# person marks the proposal ready on the forge. Unset, empty or `off` is off.
+# Any other value is on: a setting someone wrote to hold proposals back must
+# not lift the hold because it was misspelt. Read from the broker's env on
+# every request (the broker gets spec.deployment.env).
+PROPOSAL_DRAFT_ENV = "KUBEAGENTS_PROPOSAL_DRAFT"
+PROPOSAL_DRAFT_OFF = "off"
+DRAFT_MODE_AUTOMERGE_REASON = f"{PROPOSAL_DRAFT_ENV} is on, so a proposal opens as a draft and none is labelled to merge on its own"
+DRAFT_MODE_AUTOMERGE_CODE = "DRAFT_MODE_AUTOMERGE_OFF"
+DRAFT_MODE_LABEL_REFUSAL = (
+    f"{PROPOSAL_DRAFT_ENV} is on, so every proposal opens as a draft for a person to mark ready, and no pull "
+    "request or issue may carry the auto-merge label. Leave the label off."
+)
+# The verbs whose `body` reaches a proposal's description or a comment on it,
+# where a forge with `draft_quick_actions` runs a line of it as a command.
+# Draft mode refuses such a line, so only a person marks a proposal ready.
+DRAFT_TEXT_VERBS = frozenset({"proposal-create", "proposal-update", "proposal-comment"})
+DRAFT_TEXT_FIELD = "body"
+DRAFT_QUICK_ACTION_CODE = "DRAFT_MODE_QUICK_ACTION"
+DRAFT_QUICK_ACTION_REFUSAL = (
+    f"{PROPOSAL_DRAFT_ENV} is on, so only a person marks a proposal ready or draft, on the forge. The text has a "
+    "line that starts with `{command}`, which this forge runs as a command that can change that, so the "
+    "broker sent nothing. Send the text again without that line; to change a title, send the new title as "
+    "the proposal's title."
+)
+# What would let a proposal be opened on a forge that makes no draft: the last
+# sentence of each refusal below.
+DRAFT_MODE_WAY_FORWARD = (
+    "An install admin turns draft mode off, or the forge is upgraded to a release that has drafts."
+)
+# The status a forge answers when it rejects a field of the create.
+DRAFT_REFUSED_STATUS = 422
+DRAFT_MODE_REFUSED_NOTE = (
+    f"{PROPOSAL_DRAFT_ENV} is on, so the broker asked the forge for a draft. If the forge's answer says this "
+    "repository cannot have drafts, no proposal can be opened here while draft mode is on: report that and "
+    f"stop. {DRAFT_MODE_WAY_FORWARD}"
+)
+DRAFT_NOT_MADE_CODE = "DRAFT_NOT_MADE"
+DRAFT_NOT_MADE_LEAD = f"{PROPOSAL_DRAFT_ENV} is on and the forge opened the proposal ready for review, not as a draft."
+DRAFT_NOT_MADE_OPEN = "Proposal {number} is open and is not a draft."
+# The forge's answer carried no number to name it by.
+DRAFT_NOT_MADE_OPEN_UNNUMBERED = "The proposal is open and is not a draft."
+DRAFT_NOT_MADE_URL = "It is at {url}."
+DRAFT_NOT_MADE_NEXT = (
+    "Report that, so a person closes it or reviews it, and stop: open no other proposal on this forge. "
+    f"{DRAFT_MODE_WAY_FORWARD}"
+)
+# A forge that says, before anything is opened, that it cannot make a draft.
+DRAFT_UNSUPPORTED_CODE = "DRAFT_UNSUPPORTED"
+DRAFT_UNSUPPORTED_REFUSAL = (
+    f"{PROPOSAL_DRAFT_ENV} is on and this forge cannot open a draft, so the broker opened nothing. No proposal "
+    "can be opened on this forge while draft mode is on. Do not retry and do not try another repository of "
+    f"this forge: report this once and stop. {DRAFT_MODE_WAY_FORWARD}"
+)
+# How long one forge's answer to "can you make a draft" is kept. A refusal
+# costs no forge call inside it, and an upgraded forge is noticed after it.
+# A "cannot" learned from a proposal the forge opened ready for review is the
+# exception: it is kept until that forge reads its release and says it can.
+DRAFT_SUPPORT_MEMORY_SECONDS = 600
+DRAFT_SUPPORT_LOG_CHARS = 400
 
 
 def dial_enabled(environ: Mapping[str, str] | None = None) -> bool:
@@ -6145,8 +6360,59 @@ def dial_allows_automerge(environ: Mapping[str, str] | None = None) -> bool:
     return level is None or level == DIAL_AUTOMERGE
 
 
+def proposal_draft_mode(environ: Mapping[str, str] | None = None) -> bool:
+    """Whether the install opens every proposal as a draft: any value of the env but unset, empty or `off`."""
+    value = (os.environ if environ is None else environ).get(PROPOSAL_DRAFT_ENV, "").strip().lower()
+    return bool(value) and value != PROPOSAL_DRAFT_OFF
+
+
+def draft_quick_action(forge: Any, text: Any) -> str | None:
+    """The first line of `text` that `forge` would run as a command that can mark a proposal ready or draft, or None.
+
+    Wider than what such a forge runs, never narrower. The forge drops every
+    carriage return, then takes a line that starts with `/`, the command's
+    name in any case, and then a space and an argument or only whitespace to
+    the end of the line; it skips lines inside a code block, a quote or an
+    HTML block. This drops carriage returns the same way and also takes a line
+    with spaces or tabs before the `/`, any whitespace after the name, and a
+    line inside such a block: telling those blocks apart is the forge's
+    Markdown parser's work, and reading one differently from the forge would
+    let a command through. A name followed by anything else (`/ready-check`,
+    `/draft/x`) or met mid-line is not a command to either.
+    """
+    names = getattr(forge, "draft_quick_actions", ())
+    if not names or not isinstance(text, str):
+        return None
+    command = re.compile(rf"[ \t]*(/(?:{'|'.join(map(re.escape, names))}))(?=\s|$)", re.IGNORECASE)
+    for line in text.replace("\r", "").split("\n"):
+        found = command.match(line)
+        if found:
+            return found.group(1)
+    return None
+
+
+def refuse_draft_quick_actions(forge: Any, payload: Mapping[str, Any]) -> None:
+    """Refuse text `forge` would run as a command that can mark a proposal ready or draft; draft mode calls this."""
+    command = draft_quick_action(forge, payload.get(DRAFT_TEXT_FIELD))
+    if command is not None:
+        raise WorkspaceError(
+            DRAFT_QUICK_ACTION_REFUSAL.format(command=command),
+            status=403,
+            code=DRAFT_QUICK_ACTION_CODE,
+        )
+
+
+def automerge_label_hold(environ: Mapping[str, str] | None = None) -> str | None:
+    """Why no proposal may be given the auto-merge label now, or None when one may."""
+    if proposal_draft_mode(environ):
+        return DRAFT_MODE_AUTOMERGE_REASON
+    if not dial_allows_automerge(environ):
+        return DIAL_BELOW_AUTOMERGE_REASON
+    return None
+
+
 def refuse_dial_gated_labels(payload: Mapping[str, Any], environ: Mapping[str, str] | None = None) -> None:
-    """Refuse a write that adds the auto-merge label while the dial is below Auto-merge.
+    """Refuse a write that adds the auto-merge label while the dial is below Auto-merge or draft mode is on.
 
     Compared folded and stripped: a forge matches label names that way, so a
     spelling that differs only in case is the same label to the pipeline. Each
@@ -6154,13 +6420,16 @@ def refuse_dial_gated_labels(payload: Mapping[str, Any], environ: Mapping[str, s
     commas and its forge reads that as several labels. Removing it is always
     allowed, and a read (a list filter) never comes here.
     """
-    if dial_allows_automerge(environ):
+    draft_mode = proposal_draft_mode(environ)
+    if not draft_mode and dial_allows_automerge(environ):
         return
     for field in DIAL_ADDING_LABEL_FIELDS:
         values = payload.get(field)
         values = [values] if isinstance(values, str) else values if isinstance(values, (list, tuple)) else []
         names = [part for v in values if isinstance(v, str) for part in v.split(",")]
         if any(name.strip().casefold() in DIAL_GATED_LABELS for name in names):
+            if draft_mode:
+                raise WorkspaceError(DRAFT_MODE_LABEL_REFUSAL, status=403, code=DRAFT_MODE_AUTOMERGE_CODE)
             raise WorkspaceError(
                 "the autonomy dial is not at Auto-merge proven fixes, so no pull request or issue may carry "
                 "the auto-merge label. Leave the label off; an install admin raises the dial on the Slack "
@@ -6293,6 +6562,7 @@ __all__ = [
     "VCS_VERBS",
     "AGENT_BRANCH_PREFIX",
     "ProposalNotOurs",
+    "ProposalOpenedNotDraft",
     "ProfileLabelsRefused",
     "ScheduleBranchRefused",
     "ROLE_CONTEXT",
@@ -6301,6 +6571,7 @@ __all__ = [
     "ROLE_UNREGISTERED",
     "UNGATED_VERBS",
     "PROPOSE_VERBS",
+    "PROPOSAL_DRAFT_ENV",
     "WRITE_MODE_ENV",
     "WRITE_MODE_NONE",
     "WRITE_MODE_PROPOSE",
@@ -6319,8 +6590,11 @@ __all__ = [
     "TRACK_RECORD_STATE_FILE",
     "set_track_record",
     "read_track_record",
+    "automerge_label_hold",
     "dial_allows_automerge",
+    "proposal_draft_mode",
     "refuse_dial_gated_labels",
+    "refuse_draft_quick_actions",
     "write_mode",
     "write_mode_detail",
     "max_bundle_bytes",

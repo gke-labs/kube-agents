@@ -974,7 +974,7 @@ state is that small on purpose: the claim proves that this install opened the
 proposal, which no caller-supplied field can prove.
 
 The broker checks what the create kept with the token, never a repository or
-number the caller sends. The claim answers 200 with `{url, number, title, state}` when
+number the caller sends. The claim answers 200 with `{url, number, title, state, draft}` when
 the forge confirms the proposal: open or already merged, at that url, authored by this
 credential, and created inside the window. It answers 404 `CLAIM_UNKNOWN` for a
 token that is unknown, already burned or expired, or whose `url` does not
@@ -993,7 +993,7 @@ it; `ROLE_VCS_VERBS` refuses it to the `mcp` role.
 | `snapshot`                           | `{repository, ref?, paths?, maxBytes?}`                              | `{forge, repo, role, ref, revision, size, archiveBase64, history: "none"}`               |
 | `publish`                            | `{repository, branch, target, baseRevision, bundleBase64, advance?}` | `{forge, repo, branch, revision, decisionMemoryMarkdown?}`                               |
 | `proposal-create`                    | `{repository, source, target, title, body?, draft?}`                 | `{proposal, forge, repo, claim?}`                                                        |
-| `proposal-claim`                     | `{claim, url}`                                                       | `{url, number, title, state}`                                                            |
+| `proposal-claim`                     | `{claim, url}`                                                       | `{url, number, title, state, draft}`                                                     |
 | `proposal-practice-label`            | `{repository, number}`                                               | `{labelled, label, switch, reason, checks}`                                              |
 | `proposal-list`                      | `{repository, state?, limit?, page?, labels?, source?, target?}`     | `{proposals, count, truncated}`                                                          |
 | `issue-list`                         | `{repository, state?, limit?, labels?, excludeLabels?, query?}`      | `{issues, count, truncated}`                                                             |
@@ -1221,6 +1221,91 @@ A forge may not run a subprocess, and it does not have to: **the forge chooses
 the strategy, the strategy names the privileged operation, the executor performs
 it.** So no shared file names a forge, and nothing inside a forge package can
 execute anything.
+
+### Draft mode
+
+An install can hold every proposal back as a draft. With `KUBEAGENTS_PROPOSAL_DRAFT` set in
+`spec.deployment.env`, the broker sets `draft` on every `proposal-create`, whatever the caller
+sent. The rule sits in the broker because the callers differ: the model chooses `draft` on a
+version-control proposal, the post-merge offer always sets it, and the fleet audit's fixes, the
+step-down's reverts and the auto-merge switch never do. One rule in the broker covers them all,
+reverts included, and no caller can leave it out.
+
+Unset, empty or `off` is off, and the caller's `draft` passes through as before. Any other value is
+on, so a misspelt setting holds proposals back instead of releasing them. The broker reads its own
+environment on every request, as it does for `KUBEAGENTS_WRITE_MODE`, so the setting applies once
+the operator has rolled the broker.
+
+Only a person marks a draft ready, on the forge. No verb does it, and an update of a proposal's
+text keeps the draft marker on every forge: GitHub leaves `draft` alone, GitLab and Gitea keep the
+title prefix, and the two Bitbucket providers send `draft` back as they read it.
+
+Text is the other way a caller could reach the marker. GitLab runs a `/ready`, `/draft` or `/title`
+line of a description or a comment as a quick action, under the credential that posted it. The
+first two set the draft state, and `/title` replaces the title, whose prefix is the draft marker.
+While draft mode is on, the broker refuses a `proposal-create`, `proposal-update` or
+`proposal-comment` whose `body` has such a line, with `DRAFT_MODE_QUICK_ACTION`, before it asks the
+forge anything. The refusal names the command, says to send the text without that line, and says
+that a new title goes in the proposal's title, where an update keeps the prefix. A provider
+declares the commands (`draft_quick_actions`), and only GitLab has any. The broker's match is wider
+than GitLab's, never narrower: GitLab takes a line that starts with the slash and skips code
+blocks, quotes and HTML blocks, and the broker also refuses a line with spaces or tabs before the
+slash and a line inside such a block, because telling those blocks apart is GitLab's Markdown
+parser's work. A mention inside a sentence passes, and so does a title, which GitLab does not run.
+With this, a proposal the forge opens ready for review under draft mode is the forge's doing, never
+the text's.
+
+On a forge that cannot make drafts, draft mode ends with the broker refusing to open proposals
+there. Where the broker can tell beforehand, nothing opens. Where it cannot, one proposal can still
+open ready for review: the broker leaves it open, reports it with its number and link, and from
+then on refuses to open proposals on that forge. That refusal lifts on Bitbucket Data Center once
+the broker reads a release that makes drafts, and on every other forge only when the broker
+restarts. An operator lets proposals through again by turning the setting off or upgrading the
+forge. The paragraphs below give the mechanics.
+
+The broker never closes a proposal it opened. Before the create, the broker asks the provider whether the forge makes drafts. Most providers
+answer yes without a call; Bitbucket Data Center reads the instance's release, because a release
+before 8.18 ignores the field and opens the pull request ready for review. On a no, the broker
+refuses with `DRAFT_UNSUPPORTED` and opens nothing; the refusal tells the caller to report once and
+stop, and what would let a proposal through: draft mode turned off, or the forge upgraded. The
+check runs after the refusals the request alone decides (a reserved label, a target that is not the
+pinned base), so a request that was going to be refused spends no call on it. The broker keeps the
+answer for ten minutes for each configured forge, one host apart from another of the same provider,
+so the refusals that follow cost no forge call and an upgraded forge is noticed within that time.
+It logs one warning when a forge is first found unable and one when it can again. Where the forge
+rejects the create, the broker answers the forge's refusal and adds that a draft was asked for. A
+GitHub repository that cannot have draft pull requests rejects each create this way, and the broker
+does not remember it: the next proposal there asks GitHub again.
+
+Where the provider cannot tell, the create goes ahead. If the forge then opens the proposal ready
+for review, the broker leaves it as it is and answers `DRAFT_NOT_MADE` with its number and URL, so
+a person closes or reviews it. The refusal is raised after the steps that follow every create (the
+risk verdict, the track record), and the HTTP layer records the proposal for the task that opened
+it and writes its write log line before it answers. The post-merge step-down reports this refusal
+and `DRAFT_UNSUPPORTED` in its comment instead of retrying. Its answer lists the proposals refused
+this way under `draftRefused`, and the driver tells the next attempt (`--draft-refused`), so an
+attempt that finds such a proposal still open and not a draft on its branch reports the refusal
+again and does not name it as the one it opened. The post-merge offer answers either refusal as no
+offer, and never comments on an offer that is open and not a draft. `submit-suggestion` and the
+fleet audit pass the refusal on and do not take the opened proposal for one a racing run left. The broker
+remembers that forge as unable, and this memory does not lapse after ten minutes: every later proposal there is refused unopened until the provider reads the
+forge's release and answers that it makes drafts, or the broker restarts. A provider that answers
+yes without a call cannot lift it, because the opened proposal has already shown that answer wrong.
+
+Draft mode wins over auto-merge. While it is on, the broker withholds the `kube-agents:auto-merge`
+label and its commit status, takes a carried label off when it next judges the proposal, and
+refuses a write that adds the label with `DRAFT_MODE_AUTOMERGE_OFF`. A green
+`kube-agents/auto-merge` status an earlier judgement left on the proposal's head is set to pending
+at that next judgement, with or without a label beside it, so a pipeline that reads the status
+alone stops as well. The practice label is
+unaffected.
+
+The chat announcement says "draft". The broker's `proposal-claim` answer carries the forge's
+`draft`, the `pr_opened` event carries it on, and the headline reads "I opened draft PR #N".
+
+Counts do not change. A draft is an open proposal: it counts toward the limit on open triage
+proposals, and one nobody acts on is counted in `kubeagents_vcs_proposals_ignored`, as a ready
+proposal is.
 
 ### Replacing `gh`
 

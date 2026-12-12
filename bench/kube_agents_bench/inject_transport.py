@@ -1748,10 +1748,34 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+# Called with the port of every request that names one, before it is sent;
+# returns why it must not go, or None. The harness sets it so that a tunnel
+# port another process has taken over gets no request carrying the door's
+# bearer token.
+PORT_GUARD: Callable[[int], str | None] | None = None
+
+
+class _PortGuard(urllib.request.BaseHandler):
+    """Refuses a request ``PORT_GUARD`` names before anything is sent.
+
+    The refusal is a ``URLError``, so callers classify it as they do a
+    connection that never opened.
+    """
+
+    def http_request(self, request: urllib.request.Request) -> urllib.request.Request:
+        guard = PORT_GUARD
+        port = urllib.parse.urlsplit(request.full_url).port
+        if guard is not None and port:
+            reason = guard(port)
+            if reason:
+                raise urllib.error.URLError(reason)
+        return request
+
+
 # ProxyHandler({}): the destination is always a loopback port-forward, and
 # urllib would otherwise honour http_proxy with no bypass for it. Same
 # reasoning as the harness's own opener.
-_OPENER = urllib.request.build_opener(_NoRedirect, urllib.request.ProxyHandler({}))
+_OPENER = urllib.request.build_opener(_NoRedirect, urllib.request.ProxyHandler({}), _PortGuard)
 
 
 def _retry_after(exc: urllib.error.HTTPError) -> float | None:

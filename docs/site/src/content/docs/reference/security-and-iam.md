@@ -506,6 +506,44 @@ under the same chat-role-only guard, and the broker deterministically stamps (or
 request bodies on the forge. Below Auto-merge proven fixes the broker also withholds the `kube-agents/auto-merge` commit status and refuses any write that
 adds the `kube-agents:auto-merge` label, with the code `DIAL_AUTOMERGE_OFF`. `session-kv` reports the stored level (defaulting to Propose fixes) on startup and every minute while `KUBEAGENTS_DIAL` is `on`, and the Slack Home tab raises or lowers it.
 
+### Draft mode
+
+Set `KUBEAGENTS_PROPOSAL_DRAFT` to `on` to have every pull request the agent opens start as a draft
+(a draft merge request on GitLab). Set it where you set `KUBEAGENTS_WRITE_MODE`; it applies once the
+operator has rolled the broker. Unset, empty or `off` is off, the default. Any other value is
+treated as `on`.
+
+The credential broker makes the draft, so the rule covers every pull request, reverts included, and
+the agent cannot leave it out. The agent cannot mark a draft ready: a person does that on the forge.
+On GitLab a line `/ready`, `/draft` or `/title` in a description or a comment is a command GitLab
+runs, and each can change whether the merge request is a draft. While draft mode is on the broker
+refuses text that carries such a line, with the code `DRAFT_MODE_QUICK_ACTION`, and the agent sends
+the text again without it. The chat message for the pull request says it is a draft.
+
+While draft mode is on the broker withholds the `kube-agents:auto-merge` label and its commit
+status, takes a carried label off when it next judges the pull request, and refuses a write that
+adds the label with the code `DRAFT_MODE_AUTOMERGE_OFF`. A green `kube-agents/auto-merge` status
+already on a pull request is set back to pending at that next judgement.
+
+On a forge that cannot have drafts, draft mode stops the agent opening pull requests there. Where
+the broker can tell beforehand, nothing opens and the agent reports why: Bitbucket Data Center has
+drafts from 8.18, and the broker reads the instance's release before it opens anything.
+
+Where the broker cannot tell beforehand, one pull request can still open ready for review. The
+broker leaves that pull request open, the agent reports it with its number and link, and from then
+on the broker refuses to open pull requests on that forge. The refusal lifts on Bitbucket Data
+Center once the broker reads a release that has drafts, and on every other forge only when the
+broker restarts. To let pull requests through again, turn draft mode off or upgrade the forge.
+
+A GitHub repository that cannot have draft pull requests rejects each one the agent tries to open.
+The broker passes GitHub's error back and does not remember it, so the next pull request there is
+tried again.
+
+A draft still counts as an open pull request: toward the
+[limit on open triage pull requests](/kube-agents/concepts/chatops/#limiting-the-open-triage-pull-requests),
+and in
+`kubeagents_vcs_proposals_ignored` when nobody acts on it.
+
 ## Change control & safety
 
 - **No direct cluster writes.** Enforced by RBAC (above) and by the persona's automation-first stance — the agent does not `kubectl apply`; a change you asked for becomes a pull request, and a diagnostic request gets its fix in the reply rather than on your repository. On an [explain-only](#explain-only-mode) install the broker refuses that pull request. See [Platform Agent](/kube-agents/concepts/platform-agent/) and [Declarative workflow](/kube-agents/concepts/declarative-workflow/).

@@ -129,9 +129,9 @@ _before the define, above:_ `{{- define "kube-agents.thirdPartyImage" -}}`
 
 ```text
 A complete third-party image reference: mirrored installs pull <prefix>/<name>:<tag>
-with any @sha256 digest dropped — `make mirror-images` pushes by tag, and the
-copy's digest differs from the upstream one, so keeping it would break every
-mirrored pull — while unmirrored installs pull the inventory's full pin,
+with any @sha256 digest dropped — `make mirror-images` pushes by tag, and a
+copy made by its docker fallback has another digest, so keeping it would break
+those mirrored pulls — while unmirrored installs pull the inventory's full pin,
 digest and all.
 
 `name` is the images.json entry name, which is what mirror_images.sh names the
@@ -146,6 +146,40 @@ so a float64 is written as the whole number it is (the schema refuses any other
 number).
 
 Takes a dict: {repository, tag, name (optional), root (the root context)}.
+```
+
+## kube-agents.profileImage
+
+_before the define, above:_ `{{- define "kube-agents.profileImage" -}}`
+
+```text
+A shipped profile's persona or worker image, as JSON {ref, pinned, reason}.
+ref is repository:tag@sha256:<digest> when every condition holds, else
+repository:tag as before:
+- the chart carries release-digests.yaml (the release stamp writes it; main
+  has none) and its appVersion is the chart's;
+- it records a sha256 digest for `name`;
+- the profile sets no tag of its own, and the tag in effect
+  (platformAgent.deployment.image.tag, else appVersion) is appVersion exactly;
+- the repository is the chart's default, ghcr.io/gke-labs/kube-agents/<name>;
+- under global.imageRegistry, global.imageRegistryKeepsDigest is not false
+  (the repository is rewritten to the mirror and the digest kept).
+The digests come from a chart file, never values, so a --set cannot hand the
+chart a digest. reason says, when not pinned, the first condition that failed.
+
+Takes a dict: {root, repository, tag, name}.
+```
+
+## kube-agents.profileImagePin
+
+_before the define, above:_ `{{- define "kube-agents.profileImagePin" -}}`
+
+```text
+The kubeagents.x-k8s.io/image-pin annotation's text for one profile: for each
+of its images (kube-agents.profileImage results), "pinned by digest" or
+"by tag (<reason>)", joined by "; ".
+
+Takes a dict: {images}, a map of role (persona, worker) to profileImage result.
 ```
 
 ## kube-agents.releaseImageSibling

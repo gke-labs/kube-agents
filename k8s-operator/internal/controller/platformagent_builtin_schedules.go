@@ -116,6 +116,17 @@ const (
 		"and finish with `--manifest-file` naming it."
 )
 
+// The ai-security-audit canary (#5620): the AI workload security audit in shadow on the
+// fleet-audit profile, on the compliance canary's terms above. Each child runs the stream's
+// collector (`collect.py ai-security-audit`, already in the worker image) for its one cluster.
+// It runs at the Hermes job's time (agents/platform/cron/jobs.json: ai-security-audit,
+// "50 8 * * *") so the two runs see the same fleet.
+const (
+	aiSecurityAuditCanaryName     = "ai-security-audit" + builtinCanarySuffix
+	aiSecurityAuditCanarySchedule = "50 8 * * *"
+	aiSecurityAuditCanaryPrompt   = "Run the ai-security-audit fleet audit (audit id ai-security-audit) on every cluster the delegate tool lists as in scope."
+)
+
 // The upgrade-retrospective canary (#5620): the weekly upgrade retrospective in shadow on the
 // fleet-audit profile, beside the Hermes job. The collector keeps state (a ledger and guards) in the
 // report store, which only the parent reaches, and its review reads more of a cluster than a
@@ -166,6 +177,16 @@ func builtinSchedules(*agentv1alpha1.PlatformAgent) []builtinSchedule {
 			Schedule:              fleetDriftCanarySchedule,
 			ProfileRef:            agentv1alpha1.AgentScheduleProfileRef{Name: fleetAuditProfileName},
 			Prompt:                fleetDriftCanaryPrompt,
+			ActiveDeadlineSeconds: ptrInt64(3600),
+		},
+	}, {
+		Name:         aiSecurityAuditCanaryName,
+		Canary:       true,
+		StoredReport: true,
+		Spec: agentv1alpha1.AgentScheduleSpec{
+			Schedule:              aiSecurityAuditCanarySchedule,
+			ProfileRef:            agentv1alpha1.AgentScheduleProfileRef{Name: fleetAuditProfileName},
+			Prompt:                aiSecurityAuditCanaryPrompt,
 			ActiveDeadlineSeconds: ptrInt64(3600),
 		},
 	}, {
