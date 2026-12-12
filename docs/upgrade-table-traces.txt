@@ -52,3 +52,37 @@ db81adc7c74b5793ceed351a0274332281b46c17 a TeamBinding member's `user` with Unic
 b99543f65074f2ac5bdedf79c7c8b3f31cae20bf only a named principal may create or change a TeamBinding
 e2c94c823dae1e8c307331b75cedcecc43556c01 Microsoft Teams can receive messages without a public address (preview)
 63420fc21dbfb930a3fe33c1cc69e1e583ae8b45 the warm pool of a profile with `spec.targetShape: namespace` restarts its worker after each task
+81089f52349c422fd8393d516a5a1cadba175a27 a scheduled run's report credential can read repositories for a schedule the broker lists
+5dfda43edd641a3e794c012c1f9c25a5211a634a the A2A bus gains the `SCHEDULE_PROPOSALS` bucket, for confirming a schedule before it is written
+9c1244ff6ddf566698209760aa200d0de60143e0 a held A2A bus pauses its StatefulSet roll instead of letting an unsafe image keep rolling
+d2aac2635be909cf8d306faac6072713d83db14b the A2A bus reports Current only once every bus server runs the operator's NATS version, and holds bus migrations until then
+ed15a65bd38580c13673f46e5be072e600d35da8 the agent API admits the web console's pods alone
+f118756c971a40a822587b736faa38ff5d77c3cc the agent images drop Debian's `python3-venv` and its `pip` and `setuptools` wheels
+a9392834f202c65c4941f2950e1f361ea91e6aef the `platform-agent` image leaves out the `pillow-heif` Python package and its bundled `libx265`, `libheif` and `libde265`
+0991c2444050d4f6a79b79f7063f8a463b54a12c the operator refuses an AgentProfile with `spec.targetShape` that lists a tier of the unattended mode
+60e6ba5487c31f3013ffd6a05f9a61c20e18df7f binding an AgentProfile no longer restarts kube-proxy or the credential proxy
+a64e326a059bd6c46267551835d01007b495793b the credential broker's bus identity may publish schedule tool requests on `credential.schedule.ask.*`, and the gateway may read them and answer under `credential.schedule.reply.>`, which the broker alone reads
+2318d1cfd30d3f63a7287574677eb3e9167ba55f the chart can render the project planner profile
+18c82761a0f278d214df7b3df0f7017d0cf1fa48 Config Connector cluster and node pool reads leave out node metadata values
+345ff98b852a6eed1ad7a1884962eb880c05dd84 a PlatformAgent init container or sidecar named like an attached AgentPlugin's staging container is left out of the agent Pod
+345ff98b852a6eed1ad7a1884962eb880c05dd84 a PlatformAgent init container or sidecar under the name of one of the operator's containers is left out of the agent Pod and refused by the webhook
+22cafc519acf1cf4c2b23ac412cc6730ed23c952 a `risk: high` scheduled run refuses more reads
+ef4b3ce13bea8aca1ec5771a9173159f824e3e3b the gateway records the home-channel threads its keyed notify posts open
+879e89a13c47cedca3e515ed609baf97afccbb57 gke MCP reads of Config Connector clusters and node pools leave out node metadata values
+4085189e21449858b07c629001a01d79d554934b an enabled helpers-cluster AgentProfile lists the unattended tier, scripts only
+5c346c8879ced1ad5e102c31b55cd287decd0056 hindsight's API no longer restarts when its database moves
+ecf86b77ea8375c9986be6f66db80edbf4a9534f a click on an option of an incident alert sends a fixed reply
+1ad052ad0b6cba9f7a3a452030638e9df3a8de77 a newly bound AgentProfile waits until every proxy replica has loaded it
+2b785c8df90a24d1ecb984680f460f9a09a4d9e8 the project-planner persona declares how its answer opens
+e4493a2f6fb7e806036c9e62fcdb982ae7c08565 request redaction at the gateway is on by default, with IP literals left alone
+a5bcdf58962d7fe8cf25b2bd49ba7c909c25aa49 the operator writes a ScheduleRunners object in each namespace with a PlatformAgent, ahead of the gateway running a person's schedule now
+42ad0ee83dcba2d0e152c73025823c1f04f0047f a built-in fleet-audit run that completes without storing its report reads Failed, reason no-stored-report
+a67b6328cb914d7729c2b19f90850430071ca78b a session turn that delegates no longer posts its bare `delegated to platform` message, and a door's answer after a delegation starts with the opening the question asked for
+07899a2a8b451e174b6d328fe41e72a52ddad452 a storage whose volume is an attached AgentPlugin's volume name is left out of the agent Pod
+07899a2a8b451e174b6d328fe41e72a52ddad452 a storage whose name is no valid claim name is left out of the agent Pod and refused by the webhook; the spec's mounts of an invalid storage's volume are left out with it
+1e5a60e9a1d1aff50cb9b594e3ccef8a6ba74917 a storage whose volume the API server would refuse is left out of the agent Pod and refused by the webhook
+33dc9060a553a2df6acd76335848ebb5a44d55bc the memory curator answers the project query on the bus
+17e4a91fe5cf91aafec959a4990accfac654b450 LiteLLM, fluent-bit, the GitHub token minter and cert-manager are pinned by version and digest
+4559da25e93f33c520c58d4a14d26fcbdc05f312 a tier member's `user` with Unicode white space is refused
+40813aa9d269eeae2aac08d35c54bd102a35936c a PlatformAgent volume source may not name a claim the operator or the chart manages for another component
+2bd1823e33f8a3c573e365b4f05181ce31ffd194 a PlatformAgent volume named like an attached AgentPlugin's volume is left out of the agent Pod
