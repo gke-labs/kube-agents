@@ -65,6 +65,41 @@ class Mutation:
 MUTATIONS: list[Mutation] = [
     # ---- A. Authority ---------------------------------------------------
     Mutation(
+        "A3-creator-stamp-on-update-too",
+        "k8s-operator/config/admission/agentschedule-creator-policy.yaml",
+        ("          request.operation == 'CREATE')\n", "          true)\n"),
+        "test_A3_a_listed_gateway_stamps_a_creator_on_create_alone",
+        "let the schedule tool's writer re-stamp a creator on update too, as "
+        "an adoption -- it could then change created-by-subject and move "
+        "anyone's schedule to another person",
+    ),
+    Mutation(
+        "A3-creator-spec-change-drops-the-equality",
+        "k8s-operator/config/admission/agentschedule-creator-policy.yaml",
+        ("          variables.creatorKeys.all(k, k in variables.newAnnotations && k in variables.oldAnnotations &&\n"
+         "            variables.newAnnotations[k] == variables.oldAnnotations[k]))\n",
+         "          variables.creatorKeys.all(k, k in variables.newAnnotations))\n"),
+        "test_A3_a_listed_gateway_changes_a_spec_only_with_the_creator_unchanged",
+        "require only that a gateway's spec change keeps a creator, not the "
+        "same one -- a rewrite could then name someone else as its creator",
+    ),
+    Mutation(
+        "A3-creator-policy-allows-a-missing-list",
+        "k8s-operator/config/admission/agentschedule-creator-policy.yaml",
+        ("    parameterNotFoundAction: Deny\n", "    parameterNotFoundAction: Allow\n"),
+        "test_A3_the_binding_asks_for_its_own_namespaces_list_and_denies_without_it",
+        "let schedules be written in a namespace before the operator writes "
+        "its runner list -- a missing list then switches the creator rules off",
+    ),
+    Mutation(
+        "A3-creator-policy-reads-one-namespaces-list",
+        "k8s-operator/config/admission/agentschedule-creator-policy.yaml",
+        ("    name: kube-agents-schedule-runners\n", "    name: kube-agents-schedule-runners\n    namespace: kubeagents-system\n"),
+        "test_A3_the_binding_asks_for_its_own_namespaces_list_and_denies_without_it",
+        "point every namespace at the release namespace's runner list, so it "
+        "is written once -- one namespace's gateways would then run everyone's",
+    ),
+    Mutation(
         "A3-schedule-runners-wildcard-in-a-chart-role",
         "charts/kube-agents/templates/platform-agent-cr-cleanup.yaml",
         ('    resources: ["platformagents", "agentprofiles"]\n', '    resources: ["*"]\n'),
