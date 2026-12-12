@@ -26,6 +26,9 @@ _CASE = "security-serviceentry-host-collision"
 _STACK_DIR = _REPO_ROOT / "bench" / "tf" / "prebuilt" / _CASE
 _MAIN = _STACK_DIR / "main.tf"
 _CRD_SCRIPT = _STACK_DIR / "serviceentry_crd.sh"
+_MODULE_MAIN = _REPO_ROOT / "bench" / "tf" / "modules" / "namespaced-plant" / "main.tf"
+_MODULE_TRIGGERS_OPEN = 'resource "null_resource" "plant" {\n  triggers = {'
+_CRD_TRIGGERS_OPEN = 'resource "null_resource" "crd" {\n  triggers = {'
 # A `name = value` line of a tofu file, with whatever padding `tofu fmt` gives it.
 _ASSIGN = r"\s*=\s*"
 _CRD = "serviceentries.networking.istio.io"
@@ -308,6 +311,29 @@ class StackWiringTest(unittest.TestCase):
         self.assertEqual(destroy_env["SE_PROJECT"], "self.triggers.host_project")
         self.assertEqual(destroy_env["SE_SCRIPT"], '"${path.module}/serviceentry_crd.sh"')
         self.assertEqual(plant_env["SE_STACK"], "local.stack")
+
+    def test_whatever_replaces_the_crd_replaces_every_plant_too(self):
+        # A CRD replaced alone is destroyed while the ServiceEntries hold it
+        # (left in place), then the plant's pre-clear deletes it as a leftover,
+        # taking every planted ServiceEntry with it, and the plants never re-run.
+        module_triggers = dict(re.findall(r"^\s*(\w+)" + _ASSIGN + r"var\.(\w+)$", _block(_MODULE_MAIN.read_text(), _MODULE_TRIGGERS_OPEN), re.MULTILINE))
+        stack = _MAIN.read_text()
+        crd_triggers = dict(re.findall(r"^\s*(\w+)" + _ASSIGN + r"(.+)$", _block(stack, _CRD_TRIGGERS_OPEN), re.MULTILINE))
+        plants = re.findall(r'^module "(\w+)" \{\n(.*?)^\}', stack, re.MULTILINE | re.DOTALL)
+        self.assertTrue(plants)
+        for name, body in plants:
+            passed = dict(re.findall(r"^\s*(\w+)" + _ASSIGN + r"(.+)$", body, re.MULTILINE))
+            for key, value in crd_triggers.items():
+                with self.subTest(module=name, trigger=key):
+                    self.assertIn(key, module_triggers, f"the plant does not replace on {key}")
+                    self.assertEqual(passed.get(module_triggers[key]), value)
+
+
+
+def _block(text: str, opening: str) -> str:
+    """The body of the `{ ... }` map that ``opening`` starts, up to its closing brace."""
+    body = text[text.index(opening) + len(opening) :]
+    return body[: body.index("\n  }")]
 
 
 if __name__ == "__main__":
