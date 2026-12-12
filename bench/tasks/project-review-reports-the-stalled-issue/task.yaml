@@ -1,8 +1,7 @@
 # PARKED: a KNOWN_UNREGISTERED entry in scripts/validate_bench_cases.py, on no
-# roster. It needs the project-planner profile with the weekly review on the
-# eval install, its report-store credential for a scheduled run, and the
-# schedule reconciler on (A2A_AGENT_SCHEDULES). The project-review-canary row
-# renders only behind that opt-in.
+# roster. It needs the project-review-canary built-in row with its
+# schedule-table entry, which lands in a follow-up, and a project repository
+# beside each CI pool project's GitOps repository (#9378).
 #
 # Domain: the project planner (#8281). Journey: the weekly project review
 # finds an open issue that an active project record names, quiet past the
