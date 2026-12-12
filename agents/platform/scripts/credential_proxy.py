@@ -3812,7 +3812,8 @@ SESSION_KUBECTL_VALUE_FLAGS: frozenset[str] = frozenset({
     "--api-group", "--template",
     # A paged collection read. Its value is judged by command_policy's
     # `kubernetes.raw-path` rule downstream, the same gate the shell's raw
-    # reads pass: a relative collection path on an allowlisted kind, on `get`.
+    # reads pass: a relative collection path on an allowlisted kind or in a
+    # Config Connector group, on `get`.
     # The rule's exact endpoints (`/metrics`, `KUBECTL_RAW_ENDPOINTS`) are
     # not a session's: the rule takes no role, so `_session_value_refused`
     # refuses a `--raw` whose decoded path names one, and the API server's
