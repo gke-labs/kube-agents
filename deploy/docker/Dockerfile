@@ -1795,7 +1795,7 @@ RUN /opt/hermes/.venv/bin/python3 /tmp/kanban-result/apply_kanban_report_format.
 #
 # Edits 7-10 hold one worker slot for each class of card, user and background:
 # at a cap of 2 or more, background cards (event triage, cron relays) and user
-# cards may each hold every slot but one; a full cap records what holds the slots on the
+# background work is capped at half the slots at 4+ (with at most 2 per cluster) while user cards may hold every slot but one; a full cap records what holds the slots on the
 # DispatchResult; and a user card left waiting gets one `queued` event per
 # wait. Their runtime is hermes_cli/kanban_priority.py, installed here with
 # `install -m 0644` inside the RUN rather than by a COPY of its own, to add no

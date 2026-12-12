@@ -834,12 +834,16 @@ priority afterwards. So are the children Hermes' auto-decompose files for a card
 `triage: true`: they are written at priority 0, so a user card filed that way runs its decomposed
 work as background.
 
-At a cap of 2 or more, background cards may hold every slot but one, so a question asked in chat
-starts at once even while triage is running, and user cards may hold every slot but one, so a
-door's fan-out cannot silence alerts. The slots between go to whoever is first, and user cards
-sort first. At the default of 6 that is one slot for each class and four shared. The price is that
-a burst of alerts drains more slowly than it would with every slot open to it, and a burst of user
-work likewise.
+At a cap of 2 or more, user cards may hold every slot except the one guaranteed to background
+triage, so a door's fan-out cannot silence alerts. Background cards may hold `cap - 1` slots at a
+cap of 2 or 3, and `cap // 2` slots at a cap of 4 or more, keeping half the worker pool open for
+interactive user requests during alert storms.
+
+Background triage targeting any single `cluster-*` profile is also capped at 2 concurrent workers so
+one noisy cluster cannot starve other clusters. At the default of 6, background may hold at most 3
+slots (at most 2 per cluster) and user cards may hold up to 5. The slots between go to whoever is
+first, with user cards sorting first. The trade-off is that a burst of alerts or user work drains
+more slowly than it would with every slot open to it.
 
 At a cap of 2 each class gets exactly one. At a cap of 1 nothing is held: a user card still goes
 ahead of waiting triage, but it waits for the running card to finish. A top-level user card that
@@ -857,13 +861,14 @@ A full board is logged as what it is. When every slot is busy for six ticks in a
 logs, at most every five minutes:
 
 ```text
-kanban dispatcher saturated: 6/6 worker slots busy (5 background, 1 user: t_ab12 @cluster-prod 14m [k8s-evt-], t_cd34 @cluster-prod 9m [k8s-evt-]); 1 user card(s) and 2 background card(s) waiting
+kanban dispatcher saturated: 6/6 worker slots busy (3 background, 3 user: t_ab12 @cluster-prod 14m [k8s-evt-], t_cd34 @cluster-prod 9m [k8s-evt-]); 1 user card(s) and 2 background card(s) waiting
 ```
 
 The card list is shortened here. The real line names up to five cards that hold slots, oldest first
 within each board, boards in turn; a coordinator only waiting on its own children is left out,
 because it is not counted as running.
-The line gets `; N background card(s) held back because one slot is reserved for user cards` or
+The line gets `; N background card(s) held back because one slot is reserved for user cards` (at
+cap 2–3), `; N background card(s) held back by the background slot cap` (at cap 4 or more), or
 `; N user card(s) held back because one slot is reserved for background triage` added when a held
 slot is what stopped them. When the only free slot is the one held for the other class, the line
 starts `kanban dispatcher holding background cards:` or `kanban dispatcher holding user cards:`

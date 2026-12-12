@@ -72,11 +72,11 @@ origin module. The edits therefore land in two files:
     9. ``_dispatch_once_locked``'s ``if not may_spawn`` return — tell user
        cards left waiting by a full cap that they are queued.
    10. The ready loop, two anchors — build the tick's ``ReservedSlot`` at the
-       loop head; skip a row once its class (user or background) holds
-       ``max_in_progress - 1`` slots and charge each spawn against its class
-       at the spawn; after the loop, record saturation and the queued
-       notices. Modelled on upstream's review-lane reservation a few lines
-       above it. The logic and the reasons are in ``kanban_priority.py``.
+       loop head; skip a row once its class (or per-cluster background cap) is
+       full and charge each spawn against its class at the spawn; after the
+       loop, record saturation and the queued notices. Modelled on upstream's
+       review-lane reservation a few lines above it. The logic and the reasons
+       are in ``kanban_priority.py``.
 
 Edits 2-4 must stay ordered before 5 for reading rather than for correctness:
 the fence decides which cards reach the breaker at all, and the charge it adds
@@ -556,8 +556,8 @@ RESULT_FIELDS_PATCHED = RESULT_FIELDS_ANCHOR + (
     "    # kube-agents patch: user cards ahead of background triage, with\n"
     "    # a slot held for each class. See hermes_cli/kanban_priority.py.\n"
     "    skipped_reserved: list[str] = field(default_factory=list)\n"
-    '    """Ready task ids held back because their class already holds every\n'
-    "    slot but the one guaranteed to the other class (user or background).\n"
+    '    """Ready task ids held back by their class share or per-cluster\n'
+    "    background cap (user or background).\n"
     '    Picked up on a later tick; NOT stuck."""\n'
     "    saturation: Optional[dict] = None\n"
     '    """What held the slots when this tick left cards waiting: running count,\n'
@@ -635,8 +635,8 @@ RESERVE_HEAD_ANCHOR = (
 
 RESERVE_HEAD_PATCHED = (
     "    spawned = 0\n"
-    "    # kube-agents patch: at a cap of 2 or more, each class of card (user,\n"
-    "    # background) may hold every slot but one, so neither starves the other.\n"
+    "    # kube-agents patch: at a cap of 2 or more, enforce class shares and\n"
+    "    # per-cluster background caps so neither class starves the other.\n"
     "    # See hermes_cli/kanban_priority.py.\n"
     "    _kanban_slot = _kanban_reserved_slot(conn, max_in_progress, board)\n"
     "    for row in ready_rows:\n"
