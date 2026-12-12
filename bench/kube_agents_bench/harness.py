@@ -1350,8 +1350,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 # ProxyHandler({}): urllib's default handler honours ``http_proxy`` and has no
 # implicit loopback bypass, so a proxy set in the environment would receive the
-# bearer token in cleartext. The destination is 127.0.0.1 or the listener
-# AGENT_URL names. PortGuard: see _token_port_refusal.
+# bearer token in cleartext.
 _OPENER = urllib.request.build_opener(_NoRedirect, urllib.request.ProxyHandler({}), inject.PortGuard)
 
 _SESSION_ID_HEADER = "X-Hermes-Session-Id"

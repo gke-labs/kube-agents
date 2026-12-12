@@ -1759,9 +1759,7 @@ class PortGuard(urllib.request.BaseHandler):
     """Refuses a request ``PORT_GUARD`` names before anything is sent.
 
     The refusal is a ``URLError`` over a ``ConnectionRefusedError``, so
-    callers classify it as they do a connection that never opened, and the
-    api transport's retry resets the tunnel, which then refuses the port.
-    Shared by this module's opener and the harness's.
+    callers classify it as they do a connection that never opened.
     """
 
     def http_request(self, request: urllib.request.Request) -> urllib.request.Request:
