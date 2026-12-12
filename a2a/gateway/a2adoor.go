@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -209,8 +210,20 @@ type a2aTask struct {
 	// rather than seeing it start (recoverTask), so its posts and rolling
 	// line aren't there; metadata.recovered says so.
 	recovered bool
-	created   time.Time
-	updated   time.Time
+	// chainRead: the delegation chain under this task was read from the
+	// session record once the task ended (readChainOnce), and
+	// childAddressees and childCount are what it held: whom the chain
+	// delegated to, by name, and how many child tasks it minted
+	// (chainChildAddressees, chainChildCount). childCount nil is no
+	// record, or one that no longer lists the task (a long conversation's
+	// history trim): kept as read, with neither key rendered. Names and a
+	// count only: no child task ids, results or errors. Any later render
+	// of the task to its caller carries them once read.
+	chainRead       bool
+	childAddressees []string
+	childCount      *int
+	created         time.Time
+	updated         time.Time
 }
 
 // a2aConversation is one caller's context: the turn accounting message/send
@@ -359,6 +372,9 @@ type A2ADoor struct {
 	// locate is the gateway's door task index (TaskLocatorSink), under mu:
 	// how a task this door didn't see start is found (recoverTask).
 	locate TaskLocator
+	// readChain is the gateway's record-only chain read (ChainReaderSink),
+	// under mu: tasks/get's childAddressees and childCount (readChainOnce).
+	readChain ChainReader
 
 	// listener, when set, is an already-bound listener Run serves on. Test
 	// injection only.
@@ -906,7 +922,13 @@ func (d *A2ADoor) get(r *http.Request, verified string, req rpcRequest) rpcRespo
 	if strings.TrimSpace(params.ID) == "" {
 		return rpcFail(req.ID, rpcInvalidParams, "id is required", nil)
 	}
-	if _, ok := d.heldOrRecovered(r.Context(), params.ID, caller); !ok {
+	task, ok := d.heldOrRecovered(r.Context(), params.ID, caller)
+	if !ok {
+		return d.a2aTaskNotHeld(req.ID, params.ID, caller)
+	}
+	d.readChainOnce(r.Context(), task)
+	if _, ok := d.taskFor(params.ID, caller); !ok {
+		// Evicted while the chain was read: not found, as before the read.
 		return d.a2aTaskNotHeld(req.ID, params.ID, caller)
 	}
 	obj := d.taskObject(params.ID)
@@ -1763,6 +1785,10 @@ func (d *A2ADoor) taskObjectLocked(task *a2aTask) a2aTaskObject {
 	}
 	if task.recovered {
 		metadata["recovered"] = true
+	}
+	if task.chainRead && task.childCount != nil {
+		metadata["childAddressees"] = slices.Clone(task.childAddressees)
+		metadata["childCount"] = *task.childCount
 	}
 	return a2aTaskObject{
 		ID: task.id, ContextID: task.contextID, Status: status,

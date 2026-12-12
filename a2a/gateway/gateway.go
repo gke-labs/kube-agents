@@ -701,6 +701,9 @@ type Gateway struct {
 	// targetAllowed is Config.TargetAllowedUsers compiled for lookup: the
 	// platform agent's own lists, checked when a session asks to delegate.
 	targetAllowed targetAllowed
+	// doorDelegators is Config.DoorDelegateAllowedUsers compiled for lookup:
+	// the A2A door's own delegation lists (doorRefusal).
+	doorDelegators doorDelegators
 	// tierMembers is the tier each listed person's AgentProfile tasks run
 	// at, by requester (tier_membership.go, #3659 Tier 2c).
 	tierMembers map[TaskRequester]capability.Tier
@@ -907,6 +910,10 @@ func New(o Options) (*Gateway, error) {
 		return nil, fmt.Errorf("people keyer: %w", err)
 	}
 	targetAllowed := buildTargetAllowed(o.Config, ps)
+	doorDelegators := buildDoorDelegators(o.Config, ps)
+	for b, set := range doorDelegators {
+		log.Info("A2A door delegation list loaded", "backend", b, "entries", len(set))
+	}
 	tierMembers := buildTierMembers(o.Config.TierMembership, ps)
 	if len(tierMembers) > 0 {
 		log.Info("tier membership loaded", "entries", len(tierMembers))
@@ -1002,6 +1009,7 @@ func New(o Options) (*Gateway, error) {
 		gchatAllowed:     gchatAllowed,
 		gchatAllowAll:    o.Config.GchatAllowAllUsers,
 		targetAllowed:    targetAllowed,
+		doorDelegators:   doorDelegators,
 		tierMembers:      tierMembers,
 		slackAllowed:     slackAllowed,
 		slackAllowAll:    o.Config.SlackAllowAllUsers,
@@ -1034,6 +1042,11 @@ func New(o Options) (*Gateway, error) {
 	// see start (a handover): see TaskLocator.
 	if sink, ok := o.Adapter.(TaskLocatorSink); ok {
 		sink.SetTaskLocator(g.reg.LocateDoorTask)
+	}
+	// The record's delegation chain under a task, for the A2A door's
+	// tasks/get: see ChainReader.
+	if sink, ok := o.Adapter.(ChainReaderSink); ok {
+		sink.SetChainReader(g.readChain)
 	}
 	// The record's task list, for a door that rebuilds a conversation it
 	// didn't hold (a handover): see ConversationTasks.
@@ -3187,6 +3200,21 @@ func chainChildAddressees(rec *SessionRecord, taskID string) []string {
 		out = append(out, t.Addressee)
 	}
 	return out
+}
+
+// readChain is the ChainReader: the record's chain under taskID's root, read
+// from conversation's record alone, owned the way probeConversation owns a
+// named task (TaskRefFor in that record). No record, or a record that
+// doesn't list taskID, is nil names and a nil count.
+func (g *Gateway) readChain(ctx context.Context, conversation, taskID string) ([]string, *int, error) {
+	rec, err := g.reg.Get(ctx, conversation)
+	if err != nil {
+		return nil, nil, fmt.Errorf("session lookup: %w", err)
+	}
+	if rec == nil {
+		return nil, nil, nil
+	}
+	return chainChildAddressees(rec, taskID), chainChildCount(rec, taskID), nil
 }
 
 // chainChildCount is how many child tasks the delegation chain rooted at

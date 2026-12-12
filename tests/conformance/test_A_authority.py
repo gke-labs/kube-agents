@@ -484,7 +484,7 @@ class A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn(unittest.TestCase):
       class above). The A2A doors are off the list even where they verify a
       person (the Google and Entra classes): the person reaches the door
       through a program, and a door caller is held to a rule of its own
-      (doorUnlisted, delegation.go). A backend added later mints nothing
+      (doorRefusal, allowlist.go). A backend added later mints nothing
       until a decision lists it;
     - `interactive` lands on the turn's own root task alone. A task below the
       turn (a child, a wake, a profile task's child) carries the requester

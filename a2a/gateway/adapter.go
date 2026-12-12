@@ -696,6 +696,20 @@ type SubmissionObserver interface {
 	SubmissionMatched(ctx context.Context, conversation, taskID string) bool
 }
 
+// ChainReader reads, from conversation's session record alone, whom the
+// delegation chain under taskID's root delegated to and how many child tasks
+// it minted (chainChildAddressees, chainChildCount): no stream read. count is
+// nil when the record doesn't list taskID, or there is no record. The caller
+// decides whose conversation it may name: the A2A door names only its
+// caller's own (readChainOnce).
+type ChainReader func(ctx context.Context, conversation, taskID string) (addressees []string, count *int, err error)
+
+// ChainReaderSink is the optional extension a door implements to receive the
+// gateway's ChainReader, as ProbeSink receives the probe.
+type ChainReaderSink interface {
+	SetChainReader(ChainReader)
+}
+
 // TaskLocatorSink is the optional extension a door implements to find a
 // task it didn't see start, as after a gateway handover (#7454).
 type TaskLocatorSink interface {
@@ -894,13 +908,15 @@ type ConversationState struct {
 	// each in the order delegated (chainChildAddressees), empty when it
 	// delegated nothing, nil when the task is unknown. Read from the
 	// record, so it costs no stream read. Only the inject door's read
-	// route carries it, for a harness grading which agent a turn chose.
+	// route carries it from here; the A2A door reads the same values
+	// through its ChainReader. Both are for a harness grading which agent
+	// a turn chose.
 	ChildAddressees []string
 	// ChildCount is how many child tasks the chain minted under TaskID's
 	// root (chainChildCount): every delegation, so it counts the repeats
 	// ChildAddressees names once. Zero when the chain delegated nothing,
-	// nil when the task is unknown. Read from the record, and carried only
-	// by the inject door's read route, like ChildAddressees.
+	// nil when the task is unknown. Read from the record, and carried where
+	// ChildAddressees is.
 	ChildCount *int
 	// Route is the install's front door, RouteSession or "platform"
 	// (Config.DefaultAddressee), and SessionPod the session pod that ran
@@ -908,8 +924,8 @@ type ConversationState struct {
 	// ran on none (the platform, or an earlier pod), nil when the task is
 	// unknown (turnSessionPod). A warm-pool pod carries no session-key
 	// annotation, so this is how a caller names the pod that ran a turn
-	// (#7653). Carried only by the inject door's read route, like
-	// ChildAddressees: no other door or route reports a pod name.
+	// (#7653). Carried only by the inject door's read route: no other door
+	// or route reports a pod name.
 	Route      string
 	SessionPod *string
 	// Children is each child task the chain minted under TaskID's root, in

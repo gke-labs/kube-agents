@@ -151,3 +151,101 @@ func TestTeamsTargetSubjectsAreLowercased(t *testing.T) {
 		t.Fatal("an unlisted Teams requester was allowed under a list")
 	}
 }
+
+// TestTheDoorsListsParseFromEnv: each door class's list is read from its own
+// variable, set (even set empty) is a list, and unset is none, which the door
+// reads as nobody (doorRefusal).
+func TestTheDoorsListsParseFromEnv(t *testing.T) {
+	setBaseEnv(t)
+	t.Setenv(EnvTargetAllowedUsersA2A, " external-agent ,,bench")
+	t.Setenv(EnvTargetAllowedUsersA2AGoogle, "Dev@Example.com")
+	t.Setenv(EnvTargetAllowedUsersA2AEntra, "")
+	cfg, err := FromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := cfg.DoorDelegateAllowedUsers
+	if l := got[a2aBackend]; len(l) != 2 || l[0] != "external-agent" || l[1] != "bench" {
+		t.Fatalf("a2a list = %v", l)
+	}
+	if l := got[a2aGoogleBackend]; len(l) != 1 || l[0] != "Dev@Example.com" {
+		t.Fatalf("a2a-google list = %v", l)
+	}
+	if l, present := got[a2aEntraBackend]; !present || len(l) != 0 {
+		t.Fatalf("a2a-entra list = %v (present=%v), want present and empty", l, present)
+	}
+	if _, present := cfg.TargetAllowedUsers[targetPlatform]; present {
+		t.Fatalf("the door's lists leaked into the platform target's: %v", cfg.TargetAllowedUsers)
+	}
+	os.Unsetenv(EnvTargetAllowedUsersA2A)
+	os.Unsetenv(EnvTargetAllowedUsersA2AGoogle)
+	os.Unsetenv(EnvTargetAllowedUsersA2AEntra)
+	cfg, err = FromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.DoorDelegateAllowedUsers) != 0 {
+		t.Fatalf("unset env parsed as door lists: %v", cfg.DoorDelegateAllowedUsers)
+	}
+}
+
+// TestTheDoorsRuleTable: the door's rule by class and list, for every
+// target alike. No list is nobody under the door's own rule; a list that
+// doesn't name the person is nobody under the caller's rule; chat backends
+// and the inject door never fall under it.
+func TestTheDoorsRuleTable(t *testing.T) {
+	cfg := &Config{DoorDelegateAllowedUsers: map[string][]string{
+		a2aBackend:       {"external-agent"},
+		a2aGoogleBackend: {" dev@example.com "},
+		a2aEntraBackend:  {" ", ""},
+	}}
+	g := &Gateway{cfg: cfg, doorDelegators: buildDoorDelegators(cfg, allowlistTestPS)}
+	const caller = "rule-under-test"
+	for _, tc := range []struct {
+		backend, author, want string
+	}{
+		{a2aBackend, "external-agent", ""},
+		{a2aBackend, "bench", caller},
+		{a2aBackend, "", caller}, // a blank subject is never a member
+		{a2aGoogleBackend, a2aGoogleCaller("dev@example.com"), ""},
+		{a2aGoogleBackend, "dev@example.com", caller},                                     // unwrapped: not how the door stamps it
+		{a2aEntraBackend, a2aEntraCaller("1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d"), caller}, // a list of blanks
+		{discordBackend, "1001", ""},
+		{injectBackend, "devops-bench", ""},
+	} {
+		subject := ""
+		if tc.author != "" {
+			subject = subjectOf(tc.backend, tc.author)
+		}
+		if got := g.doorRefusal(tc.backend, subject, caller); got != tc.want {
+			t.Errorf("doorRefusal(%q, %q) = %q, want %q", tc.backend, tc.author, got, tc.want)
+		}
+	}
+	none := &Gateway{cfg: &Config{}}
+	for _, b := range []string{a2aBackend, a2aGoogleBackend, a2aEntraBackend} {
+		if got := none.doorRefusal(b, subjectOf(b, "anyone"), caller); got != ruleDelegationDoorUnlisted {
+			t.Errorf("%s with no list: %q, want %q", b, got, ruleDelegationDoorUnlisted)
+		}
+	}
+}
+
+// TestTheDoorsListsAndTierMembershipKeyOnePersonAlike: a person listed in
+// both is matched by both, whatever class: the two key through one function
+// (listedSubject), so they can't drift.
+func TestTheDoorsListsAndTierMembershipKeyOnePersonAlike(t *testing.T) {
+	for _, m := range []TierMember{
+		{Backend: a2aGoogleBackend, User: "dev@example.com", Tier: "write"},
+		{Backend: a2aEntraBackend, User: "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d", Tier: "write"},
+	} {
+		tiers := buildTierMembers([]TierMember{m}, allowlistTestPS)
+		lists := buildDoorDelegators(&Config{DoorDelegateAllowedUsers: map[string][]string{m.Backend: {m.User}}}, allowlistTestPS)
+		for r := range tiers {
+			if !lists[m.Backend][r.Subject] {
+				t.Errorf("%s %q: tier membership keys %q, the door's list does not", m.Backend, m.User, r.Subject)
+			}
+		}
+		if len(tiers) != 1 || len(lists[m.Backend]) != 1 {
+			t.Errorf("%s: %d tier keys and %d list keys, want one each", m.Backend, len(tiers), len(lists[m.Backend]))
+		}
+	}
+}

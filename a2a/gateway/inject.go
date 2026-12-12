@@ -586,8 +586,9 @@ type probeReport struct {
 	// since it comes from the record: [] when the chain delegated nothing,
 	// null when the read had no task to look at (no record, no task, or a
 	// read that failed), and absent only on a door older than
-	// the field, so a harness can tell "none" from "can't say". The inject
-	// door's alone: no chat surface or the console reports it.
+	// the field, so a harness can tell "none" from "can't say". No chat
+	// surface or the console reports it; the A2A door's tasks/get carries
+	// the same values once a task has ended (readChainOnce).
 	ChildAddressees []string `json:"childAddressees"`
 	// ChildCount is how many child tasks the chain minted, every
 	// delegation counted, so a chain that delegated to platform twice

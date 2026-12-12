@@ -575,8 +575,18 @@ admits nobody, the rule #2207 already holds for the Chat ingress list. The A2A d
 its principal map admits programs, and its sign-in classes' lists are the door's own, not people
 the target listed, so a delegation checked against anyone who came in through it - requester,
 steer author or incarnation-set member - needs a list for that backend, and no list is nobody
-(`delegation.door-unlisted`). Nothing renders one yet (#2478 is the CR field), so a door turn
-cannot delegate today. The inject door is deliberately not held to that rule: it exists only where
+(`delegation.door-unlisted`). Those lists are the door's own, one per class
+(`A2A_TARGET_ALLOWED_USERS_A2A`, `_A2A_GOOGLE`, `_A2A_ENTRA`), and each covers every target:
+a caller one names may have their session delegate to `platform` or to any AgentProfile their
+tier admits, as a chat requester may, and a wake only to an AgentProfile; a caller it doesn't
+name is refused as an off-list chat author is (`delegation.allowed-users`, or the steer or
+incarnation rule). Entries are in each class's vocabulary: the eval class's caller name (its
+principal-map key without `a2a:`), a Google-verified email, an Entra object id, each keyed the
+way tier membership keys that class, and compared exactly: an entry matches only the spelling the
+caller's token carries, where the door's sign-in allowlists admit any case. A target's own
+`AllowedUsers` never admits a door caller. Nothing renders the door's lists yet, and the operator
+re-asserts the gateway Deployment it owns, so outside a hand-run gateway a door turn cannot
+delegate yet. The inject door is deliberately not held to that rule: it exists only where
 an operator arms it on a dev or eval install, its principal map already names who may use it, and
 live runs and evals delegate through it. The target's `AllowedUsers`
 is checked three times before a mint: against the turn's own
@@ -626,7 +636,7 @@ already submitted. A batch runs whole or not at all. Every refusal names the tar
 so the room reads "delegated to platform" first and the refusal after it; the audit line carries
 the rule, the backend, and the hashed subject that failed it. A steer into the running child is
 checked the same way before it is recorded or published (`delegation.child-steer`, or
-`delegation.door-unlisted` for a door the target does not list): the child runs on `platform`'s
+`delegation.door-unlisted` when the author's door class has no list): the child runs on `platform`'s
 executor, which acts on a steer as a further turn (on its `api` executor), so an author the target's list refuses is
 refused here, with the same target-only notice and an audit line, and nothing reaches the child.
 
@@ -1672,7 +1682,7 @@ not be silent about it.
   arrival order per artifact, which is stream order for an executor that appends to one artifact
   id, present as `[]` when the executor called nothing and absent when no stream was
   read, because the relay never posts that artifact and this is the harness's only view of it, newest 1000 entries when a run has more, with `activityDropped` counting the rest)
-  and the progress artifact's latest line (`progress`), whom the chain delegated to (`childAddressees`, each child task's addressee once in the order delegated, the profile its address resolved to or `platform`, from the record: `[]` when nothing was delegated and `null` when the read had no task to look at; the inject door's alone), how many child tasks the chain minted (`childCount`, every delegation counted, so a repeated addressee counts each time: `0` when nothing was delegated and `null` when the read had no task to look at, also the inject door's alone), the install's front door (`route`, `session` or `platform`) and the session pod that ran the read's task (`sessionPod`: its name, `""` when the task ran on none, `null` when the read had no task to look at; a warm-pool pod carries no session-key annotation, so this is how a caller names it, #7653; both the inject door's alone, so no chat surface, the console or the A2A door reports a pod name), and, on a read that asks for it (`usage=chain`), the chain's cost (`childUsage`, the chain's
+  and the progress artifact's latest line (`progress`), whom the chain delegated to (`childAddressees`, each child task's addressee once in the order delegated, the profile its address resolved to or `platform`, from the record: `[]` when nothing was delegated and `null` when the read had no task to look at; the inject door's, and the A2A door's `tasks/get` once a task has ended), how many child tasks the chain minted (`childCount`, every delegation counted, so a repeated addressee counts each time: `0` when nothing was delegated and `null` when the read had no task to look at, carried where `childAddressees` is), the install's front door (`route`, `session` or `platform`) and the session pod that ran the read's task (`sessionPod`: its name, `""` when the task ran on none, `null` when the read had no task to look at; a warm-pool pod carries no session-key annotation, so this is how a caller names it, #7653; both the inject door's alone, so no chat surface, the console or the A2A door reports a pod name), and, on a read that asks for it (`usage=chain`), the chain's cost (`childUsage`, the chain's
   child tasks' usage artifacts summed; `usagePartial` when a link's stream could not be read, so
   the sums are short of it; and `usage`, the usage
   artifact's parts summed over the task and, for a delegation chain's root, every wake that
@@ -3959,7 +3969,15 @@ past it the oldest tasks are gone whole, the protocol's `not found`, as under th
 A turn's reply is assembled from a per-conversation log bounded in bytes too, and a reply whose
 head fell off it says so in `metadata.postsEvicted`. A completed task the relay
 handed nothing for (a non-text result) renders no artifact. `metadata.terminalSource` carries whose word the terminal
-is, for the reason the inject door's read route carries it. A2A clients read exactly `status`,
+is, for the reason the inject door's read route carries it. Once a task has ended, `tasks/get`
+also carries `metadata.childAddressees` and `metadata.childCount`: whom the chain under it
+delegated to, by name (a profile or `platform`), and how many child tasks it minted, read once
+from the session record alone (no stream read) and kept. Any later render of the task to its
+caller (a retried `message/send`, `tasks/cancel`) carries them once read. They answer only the task's
+own caller, under the same check as its artifacts; another caller's `tasks/get` is the `not found`
+an unknown id gets. Names and a count only, no child task ids, results or errors: caller-visible,
+low-sensitivity metadata, there so a harness can grade which agent a door turn chose. A running
+task carries neither, and a task the record doesn't list carries neither. A2A clients read exactly `status`,
 `artifacts` and `history`, so nothing here is invented for them. Not mapped yet: an executor's
 non-final `input-required` reaches `history` as the relay's ask line, not `status.state`, which
 stays `working`; no executor in this tree publishes it, and the streaming change carries status

@@ -12,6 +12,7 @@ var (
 	_ InboundObserver     = (*A2ADoor)(nil)
 	_ ProbeSink           = (*A2ADoor)(nil)
 	_ TaskLocatorSink     = (*A2ADoor)(nil)
+	_ ChainReaderSink     = (*A2ADoor)(nil)
 	_ SubmissionObserver  = (*A2ADoor)(nil)
 
 	_ TaskObserver        = (*sideDoorAdapter)(nil)
@@ -22,6 +23,7 @@ var (
 	_ MarkObserver        = (*sideDoorAdapter)(nil)
 	_ ProbeSink           = (*sideDoorAdapter)(nil)
 	_ TaskLocatorSink     = (*sideDoorAdapter)(nil)
+	_ ChainReaderSink     = (*sideDoorAdapter)(nil)
 	_ SubmissionObserver  = (*sideDoorAdapter)(nil)
 	// What the composite forwards to its primary, the chat adapter behind
 	// the doors: a drift here would stop the primary being handed a gate or
