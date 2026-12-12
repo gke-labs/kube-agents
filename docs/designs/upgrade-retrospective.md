@@ -452,7 +452,9 @@ Each has one read that decides it and a set of reads that feed it:
   (the window's anchors). A failure there is the check unevaluated with the read in
   `limitations`, and the cluster's gate `pending`.
 - Info alone, no limitation: the server config (the next upgrade) and the storage, webhook and
-  endpoint-slice lists (the risks table); a failure there is a "Reads that failed" line.
+  endpoint-slice lists (the risks table); a failure there is a "Reads that failed" line. The
+  webhook list also counts as failed when it returned a configuration and the readiness module
+  that entry 7 grades it with does not import.
 
 The rules for a failed read follow from the map. A deciding read that ran and failed, in a review
 or in a re-check, puts its checks in `checks_unevaluated[]` with the read, names the read in
@@ -958,6 +960,24 @@ volume retires, seeds the live stream's `state-seed` and `report-seed` from the 
 the lock. The seed is never pruned. A stream whose runs published without saving a record, and
 that has no seed, stops with nothing written rather than starting from an empty state.
 
+On the fleet-audit profile's canary (`upgrade-retrospective-canary`, #5620) the run is split, because
+the parent holds the state and reaches no cluster, and a child reaches its one cluster and holds no
+state. The parent prints each cluster's slice of the state (`--slices`). Each `cluster` child
+reviews its cluster over its slice and prints one sealed record (`--cluster-review`). The parent
+then runs over the whole state with every read answered from the records (`--merge-reviews`),
+reading no cluster. A record line is at most 60 KiB; its reads, compressed in the record, decode to
+at most 1 MiB and nest at most 64 levels; its digest covers the decoded record; and its
+`checks_revision` must be this collector's. A record that is missing, refused or from another
+revision holds its cluster: its state is kept and the cluster is named as not reviewed. A held
+cluster also leaves its project's listing and operations read incomplete, so nothing in that
+project is pruned and its operation guards are held that week. A record reaches the merge only
+as the file the worker saves for each child's result (#8359), never as the model's copy of it,
+which a long record doesn't survive. A report with no saved file, as on a worker from before
+#8359, leaves its cluster held. On the child's side the record skips the model too: the
+collector's `--cluster-review` command is on the worker's verbatim-record allowlist (#8653), so
+the child's worker returns the record line as the command printed it. The canary is not yet compared with the Hermes `upgrade-retrospective`
+job.
+
 ### 3.7 What the run may not do
 
 Read only. The collector runs `gcloud … list|describe` and `kubectl get`; the SOP's only writes are
@@ -1184,7 +1204,7 @@ comes from the collector's JSON, which keeps the per-cluster data and the same t
   lines (`<cluster>/<object>: entry <n>`), red on `main` where the report does not exist, green
   three times on the branch; one case for the on-demand route, a generic question ("did anything
   break in the last upgrades") that must be answered from the report; registered in the nightly
-  roster. The gate and the families add two cases on a recorded-weeks report the stack `bench/tf/prebuilt/upgrade-retro-recorded-weeks` seeds in the store (the collector's own rendering of a synthetic run, pinned to the renderer by a unit test): the per-cluster gate line (`upgrades-retrospective-log-volume-gate`) and the rollout orchestration SOP's family line (`upgrades-rollout-family-held-by-canary-gate`); a third case grades the precheck's line against a standing RolloutSequence (`upgrades-readiness-rollout-sequence-precheck`, parked until the pool projects carry the fixture); the six after-upgrade cases (entries 7, 10, 14, 15, 16, 18) grade the report's lines for the seeded shapes, four of them `expected_fail` until the collector carries a shape for their entry or the fixture's webhook gate reaches pod creation. The out-of-the-box path (collector alone, no model) is a test, not an
+  roster. The gate and the families add two cases on a recorded-weeks report the stack `bench/tf/prebuilt/upgrade-retro-recorded-weeks` seeds in the store (the collector's own rendering of a synthetic run, pinned to the renderer by a unit test): the per-cluster gate line (`upgrades-retrospective-log-volume-gate`) and the rollout orchestration SOP's family line (`upgrades-rollout-family-held-by-canary-gate`); a third case grades the precheck's line against a standing RolloutSequence (`upgrades-readiness-rollout-sequence-precheck`, parked until the pool projects carry the fixture); the six after-upgrade cases (entries 7, 10, 14, 15, 16, 18) grade the report's lines for the seeded shapes, and a case whose entry the collector has no shape for is marked `expected_fail` until it has one. The out-of-the-box path (collector alone, no model) is a test, not an
   eval.
 - **Live.** The first run on a dev install: the first-run stage producing the baseline report; a
   weekend tick after an upgrade producing an incident with all four parts; a guard appearing in the

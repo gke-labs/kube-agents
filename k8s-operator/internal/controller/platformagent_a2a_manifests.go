@@ -131,6 +131,9 @@ const (
 	// a2aScheduleThreadsBucket is lib.ScheduleThreadsBucket: each
 	// schedule's home-channel thread for a UTC day, the gateway's alone.
 	a2aScheduleThreadsBucket = "SCHEDULE_THREADS"
+	// a2aNotifyThreadsBucket is lib.NotifyThreadsBucket: the home-channel
+	// threads the gateway opened with a keyed notify post, its alone.
+	a2aNotifyThreadsBucket = "NOTIFY_THREADS"
 	// a2aScheduleProposalsBucket is lib.ScheduleProposalsBucket: a schedule
 	// change awaiting the confirm of the person who asked, the gateway's
 	// alone.
@@ -1795,8 +1798,8 @@ func a2aInjectNotifyImportLines() string {
 // minted per request by the server in APP (a2aServiceReplySubjects), so
 // nothing in APP holds a grant on a TRUSTED subject. It is APP's only service
 // export, which is what keeps every _R_ reply in APP the project query's.
-// Inert until a TRUSTED user may publish the subject (the gateway's grant
-// ships separately).
+// Inert until a TRUSTED user may publish the subject: the gateway's grant
+// renders only when a planner is named too (gatewayAsksProjectMemory).
 func a2aMemoryProjectExportLines() string {
 	if !a2aCuratorEnabled() {
 		return ""
@@ -2399,7 +2402,7 @@ var a2aProvisionedStreams = []string{
 	"TASKS", "DIRECTORY", "TOPICS-STATE", "TOPICS-JOURNAL",
 	"KV_runtime-state", "KV_session-state", "KV_cap", "KV_feedback", "KV_people",
 	"KV_PROFILE_LEASES", "PROFILE_SUBMITS", "DISPATCH_STOPS", "KV_SCHEDULED_REPORTS",
-	"KV_SCHEDULE_THREADS", "KV_SCHEDULE_PROPOSALS",
+	"KV_SCHEDULE_THREADS", "KV_NOTIFY_THREADS", "KV_SCHEDULE_PROPOSALS",
 }
 
 // a2aSeedJetStreamGrants is seed's publish allow-list for the JetStream API,
@@ -2683,6 +2686,11 @@ func a2aAgentJetStreamGrants() []string {
 //     the thread's update and a failed claim's delete are publishes on
 //     $KV.SCHEDULE_THREADS.>.
 //
+//   - KV_NOTIFY_THREADS, the home-channel threads the gateway opened with a
+//     keyed notify post (a2a/gateway/notify_threads.go): the same two verbs,
+//     STREAM.INFO to bind it and DIRECT.GET for a thread's entry. The
+//     record's put is a publish on $KV.NOTIFY_THREADS.>.
+//
 //   - KV_SCHEDULE_PROPOSALS, a schedule change awaiting the confirm of the
 //     person who asked: the same two verbs, STREAM.INFO to bind it and
 //     DIRECT.GET for one entry. Its writes are publishes on
@@ -2773,6 +2781,7 @@ func a2aGatewayJetStreamGrants() []string {
 	kvPeople := a2aKVStreamPrefix + a2aPeopleBucket
 	kvScheduledReports := a2aKVStreamPrefix + a2aScheduledReportsBucket
 	kvScheduleThreads := a2aKVStreamPrefix + a2aScheduleThreadsBucket
+	kvNotifyThreads := a2aKVStreamPrefix + a2aNotifyThreadsBucket
 	kvScheduleProposals := a2aKVStreamPrefix + a2aScheduleProposalsBucket
 	return []string{
 		"$JS.API.STREAM.INFO." + a2aTasksStream,
@@ -2798,6 +2807,8 @@ func a2aGatewayJetStreamGrants() []string {
 		"$JS.API.DIRECT.GET." + kvScheduledReports + ".>",
 		"$JS.API.STREAM.INFO." + kvScheduleThreads,
 		"$JS.API.DIRECT.GET." + kvScheduleThreads + ".>",
+		"$JS.API.STREAM.INFO." + kvNotifyThreads,
+		"$JS.API.DIRECT.GET." + kvNotifyThreads + ".>",
 		"$JS.API.STREAM.INFO." + kvScheduleProposals,
 		"$JS.API.DIRECT.GET." + kvScheduleProposals + ".>",
 	}
@@ -4631,6 +4642,13 @@ $NATS kv info SCHEDULED_REPORTS >/dev/null 2>&1 || $NATS kv add SCHEDULED_REPORT
 # value is capped at 4KiB.
 $NATS kv info SCHEDULE_THREADS >/dev/null 2>&1 || $NATS kv add SCHEDULE_THREADS --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=8388608 --max-value-size=4096 --ttl=48h
 
+# NOTIFY_THREADS: the home-channel threads the gateway opened with a keyed
+# chat.notify post (an alert's), keyed <platform>.<hash of chat and thread>
+# (a2a/gateway/notify_threads.go). Written and read only by the gateway: a
+# thread delivery must name a thread on it. History 1; a 7-day max age
+# outlives an alert's triage and its replies. An entry is a few hundred
+# bytes: 8MiB holds tens of thousands, and a value is capped at 1KiB.
+$NATS kv info NOTIFY_THREADS >/dev/null 2>&1 || $NATS kv add NOTIFY_THREADS --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=8388608 --max-value-size=1024 --ttl=168h
 # SCHEDULE_PROPOSALS: a schedule change awaiting the confirm of the person
 # who asked for it, written and read only by the gateway, so a failover keeps
 # a pending confirm. History 1; the 1h max age clears an entry after that. An
@@ -8371,6 +8389,8 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 	}
 	withA2ATiersFile(agent, &dep.Spec.Template.Spec, a2aGatewayContainerName)
 	withA2AProfileNamesFile(agent, &dep.Spec.Template.Spec, a2aGatewayContainerName)
+	// The project memory recall's inputs (project_planner.go), only while it runs.
+	withGatewayProjectRecall(agent, &dep.Spec.Template.Spec, a2aGatewayContainerName)
 	// The session-signing seed (platformagent_a2a_sessionsigningkey.go),
 	// mounted for the gateway alone, which signs session turn credentials
 	// with it behind A2A_MINT_RUN_CLAIMS (a2a/gateway/session_credential.go).

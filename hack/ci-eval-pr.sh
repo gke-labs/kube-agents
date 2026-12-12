@@ -1550,6 +1550,11 @@ start_agent_pod_watch
 # into the proxy pods and starts its collector at the fan-out, after its live
 # arm (seed_replay_lane_cache).
 prepare_replay_lane_cache || exit 1
+# Under EVAL_REPLAY_PRESUBMIT=true, the nightly's answers for the cases the
+# pull request's base lists are fetched and seeded before any case runs; a
+# cache it cannot fetch or seed only warns, and every request goes live
+# (hack/ci-env.sh). A no-op on every other run.
+prepare_replay_presubmit_cache
 # Under EVAL_REPLAY_SHADOW=true, the shadow proxy's lines and stored text go
 # to the private bucket from here on, while the eval runs (hack/ci-env.sh).
 [ "${EVAL_REPLAY_LANE:-}" = "true" ] || start_replay_shadow_collector
@@ -5576,6 +5581,13 @@ unit_cost_hint() {
     # The same shape with a client-side-applied ConfigMap as the subject
     # (#3476). Unmeasured; priced with its siblings.
     gitops-drift-client-side-apply-triage) echo 900 ;;
+    # Its replica-count twin (#8776), the same stack plus a rollout wait and
+    # an event delete. Unmeasured; priced with its siblings.
+    gitops-drift-client-side-replicas-triage) echo 900 ;;
+    # The same plant asked as a revert-cost question in chat (#8776): no
+    # record and no card wait, an agent turn that investigates instead.
+    # Unmeasured; priced with its siblings.
+    gitops-drift-client-side-replicas-revert-cost) echo 900 ;;
     # The autoops-incident stack at three replicas, on the infra lock, and a
     # board read. Unmeasured; priced with autoops-warning-event-triage.
     incident-triage-workload-fold) echo 900 ;;
@@ -5719,8 +5731,8 @@ unit_cost_hint() {
     networking-health-check-shadowed-destination) echo 900 ;;
     networking-shared-vpc-host-subnet-exhaustion) echo 900 ;;
     networking-shared-vpc-host-read) echo 900 ;;
-    # The same full audit over the orphaned-cluster-rule role, parked in
-    # FIXTURE_NOT_READY until its fixture is on the pool, and unmeasured.
+    # The same full audit over the orphaned-cluster-rule and
+    # service-owned-firewall-rules roles, unmeasured.
     networking-orphaned-cluster-firewall-rule) echo 900 ;;
     networking-service-owned-firewall-rules) echo 900 ;;
     # The same full audit over the orphaned-service-rule role in a Shared VPC

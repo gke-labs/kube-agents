@@ -269,11 +269,14 @@ func TestSystemUsersAckGrantsAreScopedPerStream(t *testing.T) {
 		// The broker's revocation process: one core subscription and no
 		// JetStream at all.
 		a2aSessionRevocationsUser: nil,
-		"seed":                    nil,
-		"web":                     nil,
-		"console":                 nil,
-		a2aConsoleMCPUser:         nil,
-		"sys":                     nil,
+		// The web console server: core publishes and its own inbox, no
+		// JetStream at all (#9208).
+		a2aWebConsoleBusUser: nil,
+		"seed":               nil,
+		"web":                nil,
+		"console":            nil,
+		a2aConsoleMCPUser:    nil,
+		"sys":                nil,
 	}
 
 	for _, id := range a2aIdentities(agent) {
@@ -2477,6 +2480,9 @@ func TestPluginCannotOverrideBusEnv(t *testing.T) {
 				{Name: enabledProfilesEnvVar, Value: "tse"},
 				{Name: "NATS_USER", Value: "gateway"},
 				{Name: "NATS_PASSWORD", Value: "hunter2"},
+				// The operator's curator signal (#9190): a plugin must not turn the scan gate's
+				// curator calls on where the bus would refuse them.
+				{Name: a2aCuratorAgentEnvVar, Value: a2aCuratorAgentEnvValue},
 				{Name: "PLUGIN_OWN_KEY", Value: "kept"},
 			},
 		},
@@ -2522,7 +2528,7 @@ func TestPluginCannotOverrideBusEnv(t *testing.T) {
 	// KUBE_AGENTS_ENABLED_PROFILES is the sixth: no optional Hermes profile is
 	// bound on this install, so the operator renders no value, and a plugin's
 	// would scaffold an unapproved specialist profile on the gateway pod.
-	for _, name := range []string{"NATS_USER", "NATS_PASSWORD", a2aBusTokenFileEnv, a2aNotifyPlatformEnvVar, a2aNotifyConversationsEnvVar, enabledProfilesEnvVar} {
+	for _, name := range []string{"NATS_USER", "NATS_PASSWORD", a2aBusTokenFileEnv, a2aNotifyPlatformEnvVar, a2aNotifyConversationsEnvVar, enabledProfilesEnvVar, a2aCuratorAgentEnvVar} {
 		if counts[name] != 0 {
 			t.Errorf("a plugin's %s survived into the agent env", name)
 		}
@@ -3885,6 +3891,8 @@ func TestGatewayHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 		"$KV.SCHEDULED_REPORTS.>",
 		// A schedule's thread for the day.
 		"$KV.SCHEDULE_THREADS.>",
+		// The threads its keyed notify posts opened.
+		"$KV.NOTIFY_THREADS.>",
 		// A conversation's open schedule proposal.
 		"$KV.SCHEDULE_PROPOSALS.>",
 		"chat.console.*.out",
@@ -4057,6 +4065,9 @@ func TestGatewayHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 		// A schedule's thread for the day: the same.
 		"$JS.API.STREAM.INFO." + a2aKVStreamPrefix + a2aScheduleThreadsBucket:       true,
 		"$JS.API.DIRECT.GET." + a2aKVStreamPrefix + a2aScheduleThreadsBucket + ".>": true,
+		// The threads its keyed notify posts opened: the same.
+		"$JS.API.STREAM.INFO." + a2aKVStreamPrefix + a2aNotifyThreadsBucket:       true,
+		"$JS.API.DIRECT.GET." + a2aKVStreamPrefix + a2aNotifyThreadsBucket + ".>": true,
 		// A conversation's open schedule proposal: the same.
 		"$JS.API.STREAM.INFO." + a2aKVStreamPrefix + a2aScheduleProposalsBucket:       true,
 		"$JS.API.DIRECT.GET." + a2aKVStreamPrefix + a2aScheduleProposalsBucket + ".>": true,
@@ -4137,6 +4148,9 @@ func TestGatewayGrantCoversEveryJetStreamSubjectItsCallersEmit(t *testing.T) {
 		// gateway schedule threads, over the SCHEDULE_THREADS bucket.
 		{"threadStore js.KeyValue", "$JS.API.STREAM.INFO." + a2aKVStreamPrefix + a2aScheduleThreadsBucket},
 		{"getScheduleThread kv.Get", "$JS.API.DIRECT.GET." + a2aKVStreamPrefix + a2aScheduleThreadsBucket + ".$KV." + a2aScheduleThreadsBucket + ".compliance-audit.2026-11-16"},
+		// gateway notify threads, over the NOTIFY_THREADS bucket.
+		{"notifyThreadStore js.KeyValue", "$JS.API.STREAM.INFO." + a2aKVStreamPrefix + a2aNotifyThreadsBucket},
+		{"notifyThreadKnown kv.Get", "$JS.API.DIRECT.GET." + a2aKVStreamPrefix + a2aNotifyThreadsBucket + ".$KV." + a2aNotifyThreadsBucket + ".slack.0123456789abcdef0123456789abcdef01234567"},
 		// a gateway entry in the SCHEDULE_PROPOSALS bucket, bound and read by key.
 		{"proposals js.KeyValue", "$JS.API.STREAM.INFO." + a2aKVStreamPrefix + a2aScheduleProposalsBucket},
 		{"proposals kv.Get", "$JS.API.DIRECT.GET." + a2aKVStreamPrefix + a2aScheduleProposalsBucket + ".$KV." + a2aScheduleProposalsBucket + ".schedule.0123456789abcdef0123456789abcdef"},
@@ -4180,7 +4194,7 @@ func TestGatewayGrantNamesTheBucketItsDataPlaneWritesTo(t *testing.T) {
 	grants := a2aGrantSubjects(t, conf, "gateway", "publish")
 
 	known := []string{a2aTasksStream}
-	for _, bucket := range []string{a2aSessionStateBucket, a2aFeedbackBucket, a2aPeopleBucket, a2aScheduledReportsBucket, a2aScheduleThreadsBucket, a2aScheduleProposalsBucket} {
+	for _, bucket := range []string{a2aSessionStateBucket, a2aFeedbackBucket, a2aPeopleBucket, a2aScheduledReportsBucket, a2aScheduleThreadsBucket, a2aNotifyThreadsBucket, a2aScheduleProposalsBucket} {
 		dataPlane := "$KV." + bucket + ".>"
 		if !slices.Contains(grants, dataPlane) {
 			t.Errorf("the gateway's publish list has no %q; its JetStream grants name bucket %q, so the two no longer describe one bucket",
@@ -4696,6 +4710,8 @@ func TestEveryNATSUserGrantIsEnumeratedAndStreamScoped(t *testing.T) {
 				a2aKVStreamPrefix + a2aScheduledReportsBucket: {"KV", "STREAM.INFO", "DIRECT.GET"},
 				// A schedule's thread for the day: the same three.
 				a2aKVStreamPrefix + a2aScheduleThreadsBucket: {"KV", "STREAM.INFO", "DIRECT.GET"},
+				// The threads its keyed notify posts opened: the same three.
+				a2aKVStreamPrefix + a2aNotifyThreadsBucket: {"KV", "STREAM.INFO", "DIRECT.GET"},
 				// A conversation's open schedule proposal: the same three.
 				a2aKVStreamPrefix + a2aScheduleProposalsBucket: {"KV", "STREAM.INFO", "DIRECT.GET"},
 				// Minting, and only minting. The grant is
@@ -4793,6 +4809,13 @@ func TestEveryNATSUserGrantIsEnumeratedAndStreamScoped(t *testing.T) {
 			// stream verb and no account-level JetStream subject.
 			callout:   true,
 			noReplies: true,
+		},
+		a2aWebConsoleBusUser: {
+			// The web console server (#9208): core publishes only, a console
+			// turn and a read request, and its own inbox for the replies. No
+			// stream verb and no account-level JetStream subject: it reads
+			// conversations through the gateway, never off the bus.
+			callout: true,
 		},
 	}
 	var staticRows, calloutRows []string
@@ -5187,7 +5210,11 @@ func consoleDoorViolations(ids []a2aIdentity) []string {
 		owners        []string
 		grants        func(a2aIdentity) []string
 	}{
-		{"publish", consoleInbound, []string{"console", a2aConsoleMCPUser}, func(id a2aIdentity) []string { return id.publish }},
+		{"publish", consoleInbound, []string{"console", a2aConsoleMCPUser, a2aWebConsoleBusUser}, func(id a2aIdentity) []string { return id.publish }},
+		// The console read route (#9208): only the web console asks; the
+		// gateway answers on the asker's inbox (served from step 2).
+		{"publish", a2aConsoleReadSubjects, []string{a2aWebConsoleBusUser}, func(id a2aIdentity) []string { return id.publish }},
+		{"subscribe", a2aConsoleReadSubjects, []string{"gateway"}, func(id a2aIdentity) []string { return id.subscribe }},
 		{"publish", consoleConfirm, []string{"console"}, func(id a2aIdentity) []string { return id.publish }},
 		{"publish", consoleOutbound, []string{"gateway"}, func(id a2aIdentity) []string { return id.publish }},
 		{"subscribe", consoleInbound, []string{"gateway"}, func(id a2aIdentity) []string { return id.subscribe }},
@@ -5198,6 +5225,12 @@ func consoleDoorViolations(ids []a2aIdentity) []string {
 	for _, id := range ids {
 		for _, r := range rules {
 			if slices.Contains(r.owners, id.user) {
+				continue
+			}
+			// A subscribe the identity's own deny list removes for the whole
+			// pattern reaches nothing there (a2aBrowserSubscribeDeny keeps
+			// the console read route's tokens off every a2a.> reader).
+			if r.verb == "subscribe" && slices.Contains(id.denySubscribe, r.pattern) {
 				continue
 			}
 			for _, g := range r.grants(id) {

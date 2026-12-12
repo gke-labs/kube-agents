@@ -302,7 +302,7 @@ func TestAPlatformChildGetsNoLineOnAStatusShowingBackend(t *testing.T) {
 	if err := exec.PublishStatus(ctx, lib.StateCompleted, true); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "the delegating turn's answer", postedContaining(r, "delegated to platform"))
+	waitParentTerminalRelayed(t, r, "delegated to platform")
 	cexec := r.execFor(t, child, "platform")
 	if err := cexec.PublishStatus(ctx, lib.StateWorking, false); err != nil {
 		t.Fatal(err)

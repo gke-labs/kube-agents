@@ -67,11 +67,61 @@ imagePullSecrets:
 {{/* doc: docs/helpers.md#kube-agentsthirdpartyimage */}}
 {{- define "kube-agents.thirdPartyImage" -}}
 {{- $registry := include "kube-agents.thirdPartyImageRegistry" .root -}}
+{{- $tag := ternary (.tag | int64 | toString) (toString .tag) (kindIs "float64" .tag) -}}
 {{- if $registry -}}
-{{- printf "%s/%s:%s" $registry (.name | default (.repository | splitList "/" | last)) (.tag | splitList "@" | first) -}}
+{{- printf "%s/%s:%s" $registry (.name | default (.repository | splitList "/" | last)) ($tag | splitList "@" | first) -}}
 {{- else -}}
-{{- printf "%s:%s" .repository .tag -}}
+{{- printf "%s:%s" .repository $tag -}}
 {{- end -}}
+{{- end }}
+
+{{/* doc: docs/helpers.md#kube-agentsprofileimage */}}
+{{- define "kube-agents.profileImage" -}}
+{{- $r := .root -}}
+{{- $name := .name -}}
+{{- $registry := include "kube-agents.imageRegistry" $r -}}
+{{- $repo := include "kube-agents.imageRepository" (dict "repository" .repository "registry" $registry) -}}
+{{- $defaultTag := ($r.Values.platformAgent.deployment.image.tag | default $r.Chart.AppVersion) | toString -}}
+{{- $tag := (.tag | default $defaultTag) | toString -}}
+{{- $out := dict "ref" (printf "%s:%s" $repo $tag) "pinned" false "reason" "" -}}
+{{- $digests := ($r.Files.Get "release-digests.yaml" | fromYaml) | default dict -}}
+{{- $images := $digests.images | default dict -}}
+{{- $digest := (index $images $name | default "") | toString -}}
+{{- $g := $r.Values.global | default dict -}}
+{{- $keep := true -}}
+{{- if hasKey $g "imageRegistryKeepsDigest" -}}{{- $keep = $g.imageRegistryKeepsDigest -}}{{- end -}}
+{{- if not $images -}}
+{{- $_ := set $out "reason" "this chart records no release digests" -}}
+{{- else if ne (toString $digests.appVersion) (toString $r.Chart.AppVersion) -}}
+{{- $_ := set $out "reason" "the recorded digests are for another chart version" -}}
+{{- else if not (regexMatch "^sha256:[a-f0-9]{64}$" $digest) -}}
+{{- $_ := set $out "reason" (printf "no digest is recorded for %s" $name) -}}
+{{- else if .tag -}}
+{{- $_ := set $out "reason" "the profile sets its own image tag" -}}
+{{- else if ne $tag (toString $r.Chart.AppVersion) -}}
+{{- $_ := set $out "reason" (printf "the image tag %s is not the chart's appVersion" $tag) -}}
+{{- else if ne (toString .repository) (printf "ghcr.io/gke-labs/kube-agents/%s" $name) -}}
+{{- $_ := set $out "reason" "the image repository is not the chart's default" -}}
+{{- else if and $registry (not $keep) -}}
+{{- $_ := set $out "reason" "global.imageRegistry is set and global.imageRegistryKeepsDigest is false" -}}
+{{- else -}}
+{{- $_ := set $out "ref" (printf "%s:%s@%s" $repo $tag $digest) -}}
+{{- $_ := set $out "pinned" true -}}
+{{- end -}}
+{{- toJson $out -}}
+{{- end }}
+
+{{/* doc: docs/helpers.md#kube-agentsprofileimagepin */}}
+{{- define "kube-agents.profileImagePin" -}}
+{{- $parts := list -}}
+{{- range $role, $img := .images -}}
+{{- if $img.pinned -}}
+{{- $parts = append $parts (printf "%s: pinned by digest" $role) -}}
+{{- else -}}
+{{- $parts = append $parts (printf "%s: by tag (%s)" $role $img.reason) -}}
+{{- end -}}
+{{- end -}}
+{{- join "; " $parts -}}
 {{- end }}
 
 {{/* doc: docs/helpers.md#kube-agentsreleaseimagesibling */}}

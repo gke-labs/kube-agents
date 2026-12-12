@@ -456,6 +456,14 @@ readonly NAMESPACE_CONDITIONS_JSONPATH='{range .status.conditions[*]}{.type}={.s
 readonly A2A_NATS_STATEFULSET_NAME="${PLATFORM_AGENT_CR_NAME}-a2a-nats"
 readonly A2A_NATS_CLAIM_NAME_RE="^persistentvolumeclaim/data-${A2A_NATS_STATEFULSET_NAME}-[0-9]+\$"
 readonly A2A_NATS_CLAIM_DELETE_TIMEOUT="60s"
+# The shell sandbox StatefulSet the operator renders, and its two claims,
+# data-<statefulset>-<ordinal> and sshd-<statefulset>-<ordinal> (shellSandboxName,
+# shellSandboxDataVolume and shellSandboxSshdVolume in shell_sandbox_manifests.go).
+# They are retained on deletion too, and nothing reaps them; a pair an earlier
+# lease left would hand this install's sandbox that lease's /opt/data (#1730).
+# 5b‴ deletes them while no StatefulSet owns them.
+readonly SHELL_SANDBOX_STATEFULSET_NAME="${PLATFORM_AGENT_CR_NAME}-shell"
+readonly SHELL_SANDBOX_CLAIM_NAME_RE="^persistentvolumeclaim/(data|sshd)-${SHELL_SANDBOX_STATEFULSET_NAME}-[0-9]+\$"
 # The Slack lane's nightly (EVAL_SLACK_LANE=1 on ci-kube-agents-eval-nightly-slack): the install gets Slack through the eval Slack app, and
 # hack/ci-eval-pr.sh runs hack/slack-lane/run.sh in place of the matrix. The app's
 # tokens, the CI channel and the test user's member id live in Secret Manager in
@@ -1058,18 +1066,25 @@ A2A_OPERATOR_ENV_ARGS=()
 # refuses it on the release-candidate path, which builds nothing. Its mode is
 # record on a trusted nightly and replay on the replay lane (EVAL_REPLAY_LANE),
 # both of which build from main's checkout: the lane refuses any pull-request
-# ref, and a presubmit stays in shadow mode.
+# ref. A presubmit stays in shadow mode unless EVAL_REPLAY_PRESUBMIT replays
+# the cases its base lists, with the proxy built from that base.
 REPLAY_SHADOW_PROXY_URI=""
 REPLAY_SHADOW_HELM_ARGS=()
 if [ "${REPLAY_SHADOW_ACTIVE:-false}" = "true" ]; then
   REPLAY_SHADOW_PROXY_URI="${AR_REPO}/${REPLAY_SHADOW_IMAGE_NAME}:${TAG}"
-  replay_shadow_helm_args "${AR_REPO}/${REPLAY_SHADOW_IMAGE_NAME}" "${TAG}"
-  echo "Shadow replay proxy: goes in front of LiteLLM (${REPLAY_SHADOW_KIND}, ${REPLAY_SHADOW_MODE} mode, build ${REPLAY_SHADOW_BUILD}); EVAL_REPLAY_SHADOW=false turns it off"
 fi
 # EVAL_REPLAY_PROXY_FROM_BASE=true builds that image from PULL_BASE_SHA's
 # files, extracted under the directory step 4 uploads (the build's `.`);
 # stage_replay_proxy_base in ci-env.sh. Off, it sets nothing.
 stage_replay_proxy_base . || exit 1
+# EVAL_REPLAY_PRESUBMIT=true: the cases PULL_BASE_SHA lists decide replay or
+# shadow (resolve_replay_presubmit_cases in ci-env.sh), after the stage above
+# has the base in the checkout. Off, it sets nothing.
+resolve_replay_presubmit_cases . || exit 1
+if [ "${REPLAY_SHADOW_ACTIVE:-false}" = "true" ]; then
+  replay_shadow_helm_args "${AR_REPO}/${REPLAY_SHADOW_IMAGE_NAME}" "${TAG}" || exit 1
+  echo "Shadow replay proxy: goes in front of LiteLLM (${REPLAY_SHADOW_KIND}, ${REPLAY_SHADOW_MODE} mode, build ${REPLAY_SHADOW_BUILD}); EVAL_REPLAY_SHADOW=false turns it off"
+fi
 # Per-request eval run tags ride the proxy: on with it, off without it
 # (eval_run_tags_helm_args), and EVAL_RUN_TAGS=false turns them off alone.
 eval_run_tags_helm_args
@@ -2341,8 +2356,8 @@ A2A_OPERATOR_ENV_ARGS=(
 # `unattended` on the cluster profile's card, since a scheduled run's
 # children are offered only profiles that list it and run at read. The
 # canaries' built-in schedules (compliance-audit-canary daily, and
-# fleet-consistency-drift-canary weekly, both rendered with the fleet-audit
-# profile) are suspended: their crons would otherwise fire real runs in the
+# fleet-consistency-drift-canary and upgrade-retrospective-canary weekly, all
+# rendered with the fleet-audit profile) are suspended: their crons would otherwise fire real runs in the
 # middle of the shard, and a case fires one by run-now, which runs a
 # suspended schedule. This is a CI opt-in for this install, not a
 # change to the chart's defaults.
@@ -2370,8 +2385,10 @@ case "${EVAL_FLEET_AUDIT_LANE}" in
       --set "platformAgent.schedules.overrides[0].suspend=true"
       --set-string "platformAgent.schedules.overrides[1].name=fleet-consistency-drift-canary"
       --set "platformAgent.schedules.overrides[1].suspend=true"
+      --set-string "platformAgent.schedules.overrides[2].name=upgrade-retrospective-canary"
+      --set "platformAgent.schedules.overrides[2].suspend=true"
     )
-    echo "EVAL_FLEET_AUDIT_LANE=true: the install turns on the fleet-audit profile, A2A_AGENT_SCHEDULES (operator env ${fleet_audit_env_index}) and the cluster profile's unattended tier, and suspends the compliance-audit and drift canaries' crons (a case fires one by run-now)"
+    echo "EVAL_FLEET_AUDIT_LANE=true: the install turns on the fleet-audit profile, A2A_AGENT_SCHEDULES (operator env ${fleet_audit_env_index}) and the cluster profile's unattended tier, and suspends the compliance-audit, drift and upgrade-retrospective canaries' crons (a case fires one by run-now)"
     ;;
   *)
     echo "ERROR: EVAL_FLEET_AUDIT_LANE must be 'true' or 'false', got '${EVAL_FLEET_AUDIT_LANE}'." >&2
@@ -2755,6 +2772,45 @@ delete_orphaned_nats_claims() {
   done <<<"${claims}"
 }
 delete_orphaned_nats_claims
+
+# ─── 5b‴. Delete shell sandbox claims no StatefulSet owns ──────────────────
+# The same, for the shell sandbox's data and sshd claims: teardown deletes them
+# (hack/ci-teardown.sh Step 7), and this takes any a pool project already holds
+# with no StatefulSet, such as the claims of an install from before Step 7. It
+# does not cover a run killed before its teardown: that run leaves its
+# StatefulSet standing, the claims are then its data and stay, and this lease's
+# sandbox starts on them until this lease's teardown reaps them. Never fatal.
+#
+# The delete does not wait, as teardown's does not: a pod left from an
+# interrupted recreate can still hold a claim (kubernetes.io/pvc-protection),
+# and the claim goes when that pod does.
+delete_orphaned_shell_sandbox_claims() {
+  local sts claims
+  if ! sts="$(kubectl get statefulset "${SHELL_SANDBOX_STATEFULSET_NAME}" -n "${NAMESPACE}" \
+    --ignore-not-found -o name 2>&1)"; then
+    echo "WARNING: could not check for statefulset/${SHELL_SANDBOX_STATEFULSET_NAME} (${sts}); leaving any shell sandbox claims in place."
+    return 0
+  fi
+  if [ -n "${sts}" ]; then
+    echo "statefulset/${SHELL_SANDBOX_STATEFULSET_NAME} exists; leaving its claims in place."
+    return 0
+  fi
+  if ! claims="$(kubectl get persistentvolumeclaims -n "${NAMESPACE}" -o name 2>&1)"; then
+    echo "WARNING: could not list claims in ${NAMESPACE} (${claims}); leaving any shell sandbox claims in place."
+    return 0
+  fi
+  claims="$(grep -E "${SHELL_SANDBOX_CLAIM_NAME_RE}" <<<"${claims}" || true)"
+  if [ -z "${claims}" ]; then
+    return 0
+  fi
+  while IFS= read -r claim; do
+    echo "WARNING: ${claim} outlived its StatefulSet (a previous lease left it, #1730); deleting it."
+    if ! kubectl delete -n "${NAMESPACE}" "${claim}" --ignore-not-found --wait=false; then
+      echo "WARNING: could not delete ${claim}; this install's shell sandbox may start on the last lease's files."
+    fi
+  done <<<"${claims}"
+}
+delete_orphaned_shell_sandbox_claims
 
 # ─── 5c. Deploy the chart ─────────────────────────────────────────────────────
 # Named in the build log so a run's dispatcher behaviour can be read against

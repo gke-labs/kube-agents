@@ -367,7 +367,7 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 	// not walking, every server that answered the last read at the record,
 	// its pods unchanged since) isn't read.
 	var srv a2aBusServers
-	steady := recErr == nil && rec != nil && wantVersioned && rec.Version == wantV && live == want && r.a2aBusWalkDone(agent, wantV) && r.a2aBusServersSettled(agent)
+	steady := recErr == nil && rec != nil && wantVersioned && rec.Version == wantV && live == want && r.a2aBusWalkDone(agent, wantV) && !a2aBusRollFrozen(stsRead) && r.a2aBusServersSettled(agent)
 	if podsChanged := stsRead != nil && r.a2aBusPodsChanged(ctx, agent); stsRead != nil && (!steady || podsChanged) {
 		srv = r.readA2ABusServers(ctx, agent, stsRead)
 	}
@@ -521,6 +521,56 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 			}
 		}
 	}
+	// The roll freeze (#8688), judged on the image in the StatefulSet's spec
+	// now, never on one this pass may apply: frozen at the lowest ordinal on
+	// the new revision while that image would move a server that answered
+	// against the hold rule and a roll is pending; released only once every
+	// server answers and it is safe for each; otherwise left as it is.
+	freezeNote := ""
+	if stsRead != nil && srv.read && srv.anyRead {
+		floor, hasFloor := a2aBusFloor(rec, srv)
+		unsafeLive := a2aBusSpecImageMovesUnsafely(live, floor, hasFloor, rec != nil || recErr != nil, srv)
+		switch {
+		case unsafeLive && stsRead.Spec.UpdateStrategy.Type == appsv1.OnDeleteStatefulSetStrategyType:
+			freezeNote = fmt.Sprintf(a2aBusRollOnDeleteNote, stsRead.Name)
+		case unsafeLive:
+			frozenAt := int32(-1)
+			if a2aBusRollFrozen(stsRead) {
+				frozenAt = a2aBusRollPartition(stsRead)
+			}
+			partition, whole, pending, err := r.a2aBusFreezePartition(ctx, agent, stsRead, frozenAt)
+			if err != nil {
+				return a2aBusGuard{}, err
+			}
+			if pending {
+				if err := r.setA2ABusRollFreeze(ctx, agent, stsRead, a2aBusRollFreeze, partition); err != nil {
+					return a2aBusGuard{}, err
+				}
+				freezeNote = fmt.Sprintf(a2aBusRollFreezeNote, stsRead.Name, partition)
+				if whole {
+					freezeNote += a2aBusRollFreezeWholeNote
+				}
+			} else if frozenAt >= 0 {
+				freezeNote = fmt.Sprintf(a2aBusRollFreezeNote, stsRead.Name, frozenAt)
+			}
+		case !unsafeLive && srv.known:
+			if err := r.setA2ABusRollFreeze(ctx, agent, stsRead, a2aBusRollRelease, 0); err != nil {
+				return a2aBusGuard{}, err
+			}
+		case a2aBusRollFrozen(stsRead):
+			freezeNote = fmt.Sprintf(a2aBusRollFreezeNote, stsRead.Name, a2aBusRollPartition(stsRead))
+		}
+	}
+	// A freeze stands on a pass that couldn't judge it (no server answered):
+	// still reported.
+	if freezeNote == "" && a2aBusRollFrozen(stsRead) && !(srv.read && srv.anyRead && srv.known) {
+		freezeNote = fmt.Sprintf(a2aBusRollFreezeNote, stsRead.Name, a2aBusRollPartition(stsRead))
+	}
+	// A freeze that stands with no hold to report it (a server that doesn't
+	// answer keeps it from being released) is reported here.
+	if freezeNote != "" && d.Refused == "" {
+		version = a2aBusVersionState{status: metav1.ConditionFalse, reason: a2aBusVersionReasonRollPaused, message: freezeNote}
+	}
 	if settledNow && requeue == 0 && !pinned && r.a2aBusWalkHoldsARequest(ctx, agent) {
 		// This read is what a busReplicas change or a reshape held as a walk
 		// under way (a2aBusWalking) waits for, and the hold is decided before
@@ -560,6 +610,9 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 		rec = d.Record
 	}
 	msg := a2aBusImageHeldMessage(want, d, rec, recErr)
+	if freezeNote != "" {
+		msg += " " + freezeNote
+	}
 	if existing := meta.FindStatusCondition(agent.Status.Conditions, a2aBusImageHeldConditionType); existing == nil || existing.Message != msg {
 		r.recordEvent(agent, corev1.EventTypeWarning, a2aBusImageHeldReason, msg)
 	}
