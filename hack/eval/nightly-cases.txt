@@ -2215,7 +2215,8 @@
 # #8482: a RoleBinding of `view` to system:serviceaccounts, planted by its own
 # stack in its own namespace on the host cluster, sets compliance-audit 2.14
 # (unbound-sa-automount) aside for the whole host; graded on the stored
-# report's coverage gap naming the check and the binding.
+# report's host notes naming the check, the binding and the workload it hid,
+# with no coverage gap naming the binding.
 ./tasks/security-unbound-sa-broad-group-set-aside/task.yaml
 
 # #6004: compliance-audit 2.14 (unbound-sa-automount) on the seeded fleet's
