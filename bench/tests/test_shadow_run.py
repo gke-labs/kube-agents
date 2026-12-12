@@ -374,6 +374,9 @@ def test_every_required_and_forbidden_entry_is_held_at_once(root):
         {"id_contains": ["no-pdb.", ""]},
         {"id_contains": ["no-pdb.", "  "]},
         {"id_contains": ["no-pdb. "]},
+        {"id_contains": ["no-pdb. deployment-checkout-gateway"]},
+        {"id_contains": ["Deployment/checkout-gateway"]},
+        {"id_contains": ["NO-PDB."]},
         {"id_contains": ["no-pdb."], "severity": "high"},
     ],
 )
@@ -387,6 +390,18 @@ def test_a_finding_entry_that_names_nothing_or_more_than_ids_is_refused(field, e
             required_finding_phrases=["debug-binding"],
             **{field: [entry]},
         )
+
+
+def test_the_fragment_alphabet_is_the_finding_ids():
+    """Every id the audit derives passes its own pattern, and every fragment of one is accepted."""
+    spec = importlib.util.spec_from_file_location(
+        "audit_report_for_fragments", REPO / "agents/platform/skills/fleet-audit/scripts/audit_report.py"
+    )
+    audit_report = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(audit_report)
+    for fid in [BINDING_ID, *SPLIT_IDS]:
+        assert audit_report.FINDING_ID_RE.match(fid), fid
+        shadow_run.FindingIdMatch(id_contains=fid.split(".") + [fid])
 
 
 def test_without_the_finding_entries_the_check_grades_as_before(root):

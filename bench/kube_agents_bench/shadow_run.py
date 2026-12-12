@@ -351,6 +351,13 @@ def read_shadow_report(
     return [entry for entry in envelopes if isinstance(entry, dict)], None
 
 
+# The characters a stored finding id may hold: audit_report.py's FINDING_ID_RE
+# (validate_finding_id) holds every derived id to them. A fragment with any
+# other character (an uppercase kind, a `/`, a space) matches no id, so a
+# forbidden entry holding one would never fire.
+_FINDING_ID_FRAGMENT_RE = re.compile(r"[a-z0-9._-]+")
+
+
 class FindingIdMatch(BaseModel):
     """One finding of a stored document, named by fragments of its id.
 
@@ -368,10 +375,15 @@ class FindingIdMatch(BaseModel):
     @field_validator("id_contains")
     @classmethod
     def _fragments_say_something(cls, value: list[str]) -> list[str]:
-        if any(not fragment.strip() for fragment in value):
+        if any(not fragment for fragment in value):
             raise ValueError("an empty id_contains fragment matches every finding")
-        if any(fragment != fragment.strip() for fragment in value):
-            raise ValueError("an id_contains fragment with spaces around it matches no finding id")
+        odd = [fragment for fragment in value if not _FINDING_ID_FRAGMENT_RE.fullmatch(fragment)]
+        if odd:
+            raise ValueError(
+                f"id_contains fragment(s) {odd} hold a character no finding id has (ids are lowercase "
+                "letters, digits, '.', '_' and '-', with an object written kind-name, e.g. "
+                "deployment-checkout-gateway), so they match no finding"
+            )
         return value
 
     def matches(self, finding_id: str) -> bool:
