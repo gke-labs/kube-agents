@@ -21956,7 +21956,11 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     node_drop_headers,
                 )
                 if node_outcome is not None and node_stdout is not result.stdout:
-                    result = replace(result, stdout=node_stdout, stdout_cut_at=None)
+                    # bytesWritten counts what goes back, so it can't tell the
+                    # length of a value it replaced.
+                    result = replace(
+                        result, stdout=node_stdout, stdout_cut_at=None, stdout_bytes=len(node_stdout.encode("utf-8")),
+                    )
                 if node_outcome in ("redacted", "withheld"):
                     LOGGER.info("command config connector output %s request_id=%s", node_outcome, request_id)
                 # Its stderr too: gcloud prints an answer it could not decode

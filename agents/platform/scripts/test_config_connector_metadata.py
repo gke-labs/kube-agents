@@ -7,6 +7,8 @@ import yaml
 
 import config_connector_metadata as ccm
 
+CONTAINER_GROUP = "container.cnrm.cloud.google.com"
+
 PLANTED = "planted-node-metadata-value"
 
 CLUSTER = {
@@ -246,7 +248,7 @@ class RedactReplyTest(unittest.TestCase):
         table = "NAME   " + PLANTED + "\nnp     x\n"
         self.assertIsNone(ccm.redact_reply(
             "gke", call(resourceType="cc-unknown-alias", customColumns="X:.spec"),
-            reply({"output": table, "errors": [{"code": 3, "message": ccm.GROUP}]})))
+            reply({"output": table, "errors": [{"code": 3, "message": CONTAINER_GROUP}]})))
 
     def test_a_reply_about_something_else_that_names_the_group_passes(self):
         # The CRDs themselves, and a role whose rules name the group.
@@ -257,7 +259,7 @@ class RedactReplyTest(unittest.TestCase):
                          "Spec:\n  Group:  container.cnrm.cloud.google.com\n  Names:\n    Kind:  ContainerCluster\n")
         role_yaml = yaml.safe_dump({"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRole",
                                     "metadata": {"name": "r"},
-                                    "rules": [{"apiGroups": [ccm.GROUP], "resources": ["*"], "verbs": ["get"]}]})
+                                    "rules": [{"apiGroups": [CONTAINER_GROUP], "resources": ["*"], "verbs": ["get"]}]})
         for message, response in (
             (call(resourceType="crd"), {"output": crd_table}),
             (call(resourceType="customresourcedefinition", outputFormat="wide"), {"output": crd_table}),

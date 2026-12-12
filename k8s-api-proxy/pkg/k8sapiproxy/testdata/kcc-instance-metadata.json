@@ -422,5 +422,1249 @@
   "notes": {
     "NetworkConnectivityServiceConnectionMap networkconnectivity spec.consumerPSCConfigs[].producerInstanceMetadata": "Private Service Connect producer instance metadata on a service connection map, not metadata a customer sets on VMs; redacting it would hide PSC details for no gain.",
     "NetworkConnectivityServiceConnectionMap networkconnectivity status.observedState.consumerPSCConnections[].producerInstanceMetadata": "Private Service Connect producer instance metadata on a service connection map, not metadata a customer sets on VMs; redacting it would hide PSC details for no gain."
-  }
+  },
+  "uncovered_kinds": [
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "AIPlatformAgentAnomalyDetectionScope",
+      "resource": "aiplatformagentanomalydetectionscopes",
+      "short_names": [
+        "gcpaiplatformagentanomalydetectionscope",
+        "gcpaiplatformagentanomalydetectionscopes"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "AIPlatformArtifact",
+      "resource": "aiplatformartifacts",
+      "short_names": [
+        "gcpaiplatformartifact",
+        "gcpaiplatformartifacts"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "AIPlatformBatchPredictionJob",
+      "resource": "aiplatformbatchpredictionjobs",
+      "short_names": [
+        "gcpaiplatformbatchpredictionjob",
+        "gcpaiplatformbatchpredictionjobs"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "AIPlatformCachedContent",
+      "resource": "aiplatformcachedcontents",
+      "short_names": [
+        "gcpaiplatformcachedcontent",
+        "gcpaiplatformcachedcontents"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "AIPlatformContext",
+      "resource": "aiplatformcontexts",
+      "short_names": [
+        "gcpaiplatformcontext",
+        "gcpaiplatformcontexts"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "AIPlatformCustomJob",
+      "resource": "aiplatformcustomjobs",
+      "short_names": [
+        "gcpaiplatformcustomjob",
+        "gcpaiplatformcustomjobs"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "AIPlatformExecution",
+      "resource": "aiplatformexecutions",
+      "short_names": [
+        "gcpaiplatformexecution",
+        "gcpaiplatformexecutions"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "AIPlatformFeatureView",
+      "resource": "aiplatformfeatureviews",
+      "short_names": [
+        "gcpaiplatformfeatureview",
+        "gcpaiplatformfeatureviews"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "AIPlatformHyperparameterTuningJob",
+      "resource": "aiplatformhyperparametertuningjobs",
+      "short_names": [
+        "gcpaiplatformhyperparametertuningjob",
+        "gcpaiplatformhyperparametertuningjobs"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "AIPlatformMetadataSchema",
+      "resource": "aiplatformmetadataschemas",
+      "short_names": [
+        "gcpaiplatformmetadataschema",
+        "gcpaiplatformmetadataschemas"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "AIPlatformModel",
+      "resource": "aiplatformmodels",
+      "short_names": [
+        "gcpaiplatformmodel",
+        "gcpaiplatformmodels"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "AIPlatformModelDeploymentMonitoringJob",
+      "resource": "aiplatformmodeldeploymentmonitoringjobs",
+      "short_names": [
+        "gcpaiplatformmodeldeploymentmonitoringjob",
+        "gcpaiplatformmodeldeploymentmonitoringjobs"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "AIPlatformModelMonitor",
+      "resource": "aiplatformmodelmonitors",
+      "short_names": [
+        "gcpaiplatformmodelmonitor",
+        "gcpaiplatformmodelmonitors"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "AIPlatformNasJob",
+      "resource": "aiplatformnasjobs",
+      "short_names": [
+        "gcpaiplatformnasjob",
+        "gcpaiplatformnasjobs"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "AIPlatformNotebookExecutionJob",
+      "resource": "aiplatformnotebookexecutionjobs",
+      "short_names": [
+        "gcpaiplatformnotebookexecutionjob",
+        "gcpaiplatformnotebookexecutionjobs"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "AIPlatformOnlineEvaluator",
+      "resource": "aiplatformonlineevaluators",
+      "short_names": [
+        "gcpaiplatformonlineevaluator",
+        "gcpaiplatformonlineevaluators"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "AIPlatformPersistentResource",
+      "resource": "aiplatformpersistentresources",
+      "short_names": [
+        "gcpaiplatformpersistentresource",
+        "gcpaiplatformpersistentresources"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "AIPlatformPipelineJob",
+      "resource": "aiplatformpipelinejobs",
+      "short_names": [
+        "gcpaiplatformpipelinejob",
+        "gcpaiplatformpipelinejobs"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "AIPlatformRAGCorpus",
+      "resource": "aiplatformragcorpuses",
+      "short_names": [
+        "gcpaiplatformragcorpora",
+        "gcpaiplatformragcorpus"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "AIPlatformRAGEngineConfig",
+      "resource": "aiplatformragengineconfigs",
+      "short_names": [
+        "gcpaiplatformragengineconfig",
+        "gcpaiplatformragengineconfigs"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "AIPlatformRAGFile",
+      "resource": "aiplatformragfiles",
+      "short_names": [
+        "gcpaiplatformragfile",
+        "gcpaiplatformragfiles"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "AIPlatformReasoningEngine",
+      "resource": "aiplatformreasoningengines",
+      "short_names": [
+        "gcpaiplatformreasoningengine",
+        "gcpaiplatformreasoningengines"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "AIPlatformSchedule",
+      "resource": "aiplatformschedules",
+      "short_names": [
+        "gcpaiplatformschedule",
+        "gcpaiplatformschedules"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "AIPlatformSpecialistPool",
+      "resource": "aiplatformspecialistpools",
+      "short_names": [
+        "gcpaiplatformspecialistpool",
+        "gcpaiplatformspecialistpools"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "VertexAIFeatureOnlineStore",
+      "resource": "vertexaifeatureonlinestores",
+      "short_names": [
+        "gcpvertexaifeatureonlinestore",
+        "gcpvertexaifeatureonlinestores"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "VertexAIStudy",
+      "resource": "vertexaistudies",
+      "short_names": [
+        "gcpvertexaistudies",
+        "gcpvertexaistudy"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "VertexAITrainingPipeline",
+      "resource": "vertexaitrainingpipelines",
+      "short_names": [
+        "gcpvertexaitrainingpipeline",
+        "gcpvertexaitrainingpipelines"
+      ]
+    },
+    {
+      "group": "aiplatform.cnrm.cloud.google.com",
+      "kind": "VertexAITuningJob",
+      "resource": "vertexaituningjobs",
+      "short_names": [
+        "gcpvertexaituningjob",
+        "gcpvertexaituningjobs"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeAddress",
+      "resource": "computeaddresses",
+      "short_names": [
+        "gcpcomputeaddress",
+        "gcpcomputeaddresses"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeAutoscaler",
+      "resource": "computeautoscalers",
+      "short_names": [
+        "gcpcomputeautoscaler",
+        "gcpcomputeautoscalers"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeBackendBucket",
+      "resource": "computebackendbuckets",
+      "short_names": [
+        "gcpcomputebackendbucket",
+        "gcpcomputebackendbuckets"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeBackendBucketSignedURLKey",
+      "resource": "computebackendbucketsignedurlkeys",
+      "short_names": [
+        "gcpcomputebackendbucketsignedurlkey",
+        "gcpcomputebackendbucketsignedurlkeys"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeBackendService",
+      "resource": "computebackendservices",
+      "short_names": [
+        "gcpcomputebackendservice",
+        "gcpcomputebackendservices"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeBackendServiceSignedURLKey",
+      "resource": "computebackendservicesignedurlkeys",
+      "short_names": [
+        "gcpcomputebackendservicesignedurlkey",
+        "gcpcomputebackendservicesignedurlkeys"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeCompositeHealthCheck",
+      "resource": "computecompositehealthchecks",
+      "short_names": [
+        "gcpcomputecompositehealthcheck",
+        "gcpcomputecompositehealthchecks"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeCrossSiteNetwork",
+      "resource": "computecrosssitenetworks",
+      "short_names": [
+        "gcpcomputecrosssitenetwork",
+        "gcpcomputecrosssitenetworks"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeDisk",
+      "resource": "computedisks",
+      "short_names": [
+        "gcpcomputedisk",
+        "gcpcomputedisks"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeDiskResourcePolicyAttachment",
+      "resource": "computediskresourcepolicyattachments",
+      "short_names": [
+        "gcpcomputediskresourcepolicyattachment",
+        "gcpcomputediskresourcepolicyattachments"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeExternalVPNGateway",
+      "resource": "computeexternalvpngateways",
+      "short_names": [
+        "gcpcomputeexternalvpngateway",
+        "gcpcomputeexternalvpngateways"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeFirewall",
+      "resource": "computefirewalls",
+      "short_names": [
+        "gcpcomputefirewall",
+        "gcpcomputefirewalls"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeFirewallPolicy",
+      "resource": "computefirewallpolicies",
+      "short_names": [
+        "gcpcomputefirewallpolicies",
+        "gcpcomputefirewallpolicy"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeFirewallPolicyAssociation",
+      "resource": "computefirewallpolicyassociations",
+      "short_names": [
+        "gcpcomputefirewallpolicyassociation",
+        "gcpcomputefirewallpolicyassociations"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeFirewallPolicyRule",
+      "resource": "computefirewallpolicyrules",
+      "short_names": [
+        "gcpcomputefirewallpolicyrule",
+        "gcpcomputefirewallpolicyrules"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeForwardingRule",
+      "resource": "computeforwardingrules",
+      "short_names": [
+        "gcpcomputeforwardingrule",
+        "gcpcomputeforwardingrules"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeFutureReservation",
+      "resource": "computefuturereservations",
+      "short_names": [
+        "gcpcomputefuturereservation",
+        "gcpcomputefuturereservations"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeGlobalFrontendSetting",
+      "resource": "computeglobalfrontendsettings",
+      "short_names": [
+        "gcpcomputeglobalfrontendsetting",
+        "gcpcomputeglobalfrontendsettings"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeGlobalNetworkEndpoint",
+      "resource": "computeglobalnetworkendpoints",
+      "short_names": [
+        "gcpcomputeglobalnetworkendpoint",
+        "gcpcomputeglobalnetworkendpoints"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeGlobalNetworkEndpointGroup",
+      "resource": "computeglobalnetworkendpointgroups",
+      "short_names": [
+        "gcpcomputeglobalnetworkendpointgroup",
+        "gcpcomputeglobalnetworkendpointgroups"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeGlobalVMExtensionPolicy",
+      "resource": "computeglobalvmextensionpolicies",
+      "short_names": [
+        "gcpcomputeglobalvmextensionpolicies",
+        "gcpcomputeglobalvmextensionpolicy"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeHTTPHealthCheck",
+      "resource": "computehttphealthchecks",
+      "short_names": [
+        "gcpcomputehttphealthcheck",
+        "gcpcomputehttphealthchecks"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeHTTPSHealthCheck",
+      "resource": "computehttpshealthchecks",
+      "short_names": [
+        "gcpcomputehttpshealthcheck",
+        "gcpcomputehttpshealthchecks"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeHealthAggregationPolicy",
+      "resource": "computehealthaggregationpolicies",
+      "short_names": [
+        "gcpcomputehealthaggregationpolicies",
+        "gcpcomputehealthaggregationpolicy"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeHealthCheck",
+      "resource": "computehealthchecks",
+      "short_names": [
+        "gcpcomputehealthcheck",
+        "gcpcomputehealthchecks"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeHealthCheckService",
+      "resource": "computehealthcheckservices",
+      "short_names": [
+        "gcpcomputehealthcheckservice",
+        "gcpcomputehealthcheckservices"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeHealthSource",
+      "resource": "computehealthsources",
+      "short_names": [
+        "gcpcomputehealthsource",
+        "gcpcomputehealthsources"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeImage",
+      "resource": "computeimages",
+      "short_names": [
+        "gcpcomputeimage",
+        "gcpcomputeimages"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeInstanceGroup",
+      "resource": "computeinstancegroups",
+      "short_names": [
+        "gcpcomputeinstancegroup",
+        "gcpcomputeinstancegroups"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeInstanceGroupManager",
+      "resource": "computeinstancegroupmanagers",
+      "short_names": [
+        "gcpcomputeinstancegroupmanager",
+        "gcpcomputeinstancegroupmanagers"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeInstanceGroupManagerResizeRequest",
+      "resource": "computeinstancegroupmanagerresizerequests",
+      "short_names": [
+        "gcpcomputeinstancegroupmanagerresizerequest",
+        "gcpcomputeinstancegroupmanagerresizerequests"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeInstanceGroupNamedPort",
+      "resource": "computeinstancegroupnamedports",
+      "short_names": [
+        "gcpcomputeinstancegroupnamedport",
+        "gcpcomputeinstancegroupnamedports"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeInstantSnapshot",
+      "resource": "computeinstantsnapshots",
+      "short_names": [
+        "gcpcomputeinstantsnapshot",
+        "gcpcomputeinstantsnapshots"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeInstantSnapshotGroup",
+      "resource": "computeinstantsnapshotgroups",
+      "short_names": [
+        "gcpcomputeinstantsnapshotgroup",
+        "gcpcomputeinstantsnapshotgroups"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeInterconnect",
+      "resource": "computeinterconnects",
+      "short_names": [
+        "gcpcomputeinterconnect",
+        "gcpcomputeinterconnects"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeInterconnectAttachment",
+      "resource": "computeinterconnectattachments",
+      "short_names": [
+        "gcpcomputeinterconnectattachment",
+        "gcpcomputeinterconnectattachments"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeInterconnectAttachmentGroup",
+      "resource": "computeinterconnectattachmentgroups",
+      "short_names": [
+        "gcpcomputeinterconnectattachmentgroup",
+        "gcpcomputeinterconnectattachmentgroups"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeInterconnectGroup",
+      "resource": "computeinterconnectgroups",
+      "short_names": [
+        "gcpcomputeinterconnectgroup",
+        "gcpcomputeinterconnectgroups"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeLicense",
+      "resource": "computelicenses",
+      "short_names": [
+        "gcpcomputelicense",
+        "gcpcomputelicenses"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeMachineImage",
+      "resource": "computemachineimages",
+      "short_names": [
+        "gcpcomputemachineimage",
+        "gcpcomputemachineimages"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeManagedSSLCertificate",
+      "resource": "computemanagedsslcertificates",
+      "short_names": [
+        "gcpcomputemanagedsslcertificate",
+        "gcpcomputemanagedsslcertificates"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeNetwork",
+      "resource": "computenetworks",
+      "short_names": [
+        "gcpcomputenetwork",
+        "gcpcomputenetworks"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeNetworkAttachment",
+      "resource": "computenetworkattachments",
+      "short_names": [
+        "gcpcomputenetworkattachment",
+        "gcpcomputenetworkattachments"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeNetworkEdgeSecurityService",
+      "resource": "computenetworkedgesecurityservices",
+      "short_names": [
+        "gcpcomputenetworkedgesecurityservice",
+        "gcpcomputenetworkedgesecurityservices"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeNetworkEndpoint",
+      "resource": "computenetworkendpoints",
+      "short_names": [
+        "gcpcomputenetworkendpoint",
+        "gcpcomputenetworkendpoints"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeNetworkEndpointGroup",
+      "resource": "computenetworkendpointgroups",
+      "short_names": [
+        "gcpcomputenetworkendpointgroup",
+        "gcpcomputenetworkendpointgroups"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeNetworkFirewallPolicy",
+      "resource": "computenetworkfirewallpolicies",
+      "short_names": [
+        "gcpcomputenetworkfirewallpolicies",
+        "gcpcomputenetworkfirewallpolicy"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeNetworkFirewallPolicyAssociation",
+      "resource": "computenetworkfirewallpolicyassociations",
+      "short_names": [
+        "gcpcomputenetworkfirewallpolicyassociation",
+        "gcpcomputenetworkfirewallpolicyassociations"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeNetworkFirewallPolicyRule",
+      "resource": "computenetworkfirewallpolicyrules",
+      "short_names": [
+        "gcpcomputenetworkfirewallpolicyrule",
+        "gcpcomputenetworkfirewallpolicyrules"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeNetworkPeering",
+      "resource": "computenetworkpeerings",
+      "short_names": [
+        "gcpcomputenetworkpeering",
+        "gcpcomputenetworkpeerings"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeNetworkPeeringRoutesConfig",
+      "resource": "computenetworkpeeringroutesconfigs",
+      "short_names": [
+        "gcpcomputenetworkpeeringroutesconfig",
+        "gcpcomputenetworkpeeringroutesconfigs"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeNodeGroup",
+      "resource": "computenodegroups",
+      "short_names": [
+        "gcpcomputenodegroup",
+        "gcpcomputenodegroups"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeNodeTemplate",
+      "resource": "computenodetemplates",
+      "short_names": [
+        "gcpcomputenodetemplate",
+        "gcpcomputenodetemplates"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeNotificationEndpoint",
+      "resource": "computenotificationendpoints",
+      "short_names": [
+        "gcpcomputenotificationendpoint",
+        "gcpcomputenotificationendpoints"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeOrganizationSecurityPolicy",
+      "resource": "computeorganizationsecuritypolicies",
+      "short_names": [
+        "gcpcomputeorganizationsecuritypolicies",
+        "gcpcomputeorganizationsecuritypolicy"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeOrganizationSecurityPolicyAssociation",
+      "resource": "computeorganizationsecuritypolicyassociations",
+      "short_names": [
+        "gcpcomputeorganizationsecuritypolicyassociation",
+        "gcpcomputeorganizationsecuritypolicyassociations"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeOrganizationSecurityPolicyRule",
+      "resource": "computeorganizationsecuritypolicyrules",
+      "short_names": [
+        "gcpcomputeorganizationsecuritypolicyrule",
+        "gcpcomputeorganizationsecuritypolicyrules"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputePacketMirroring",
+      "resource": "computepacketmirrorings",
+      "short_names": [
+        "gcpcomputepacketmirroring",
+        "gcpcomputepacketmirrorings"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputePreviewFeature",
+      "resource": "computepreviewfeatures",
+      "short_names": [
+        "gcpcomputepreviewfeature",
+        "gcpcomputepreviewfeatures"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputePublicAdvertisedPrefix",
+      "resource": "computepublicadvertisedprefixes",
+      "short_names": [
+        "gcpcomputepublicadvertisedprefix",
+        "gcpcomputepublicadvertisedprefixes"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeRegionAutoscaler",
+      "resource": "computeregionautoscalers",
+      "short_names": [
+        "gcpcomputeregionautoscaler",
+        "gcpcomputeregionautoscalers"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeRegionDiskResourcePolicyAttachment",
+      "resource": "computeregiondiskresourcepolicyattachments",
+      "short_names": [
+        "gcpcomputeregiondiskresourcepolicyattachment",
+        "gcpcomputeregiondiskresourcepolicyattachments"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeRegionNetworkEndpointGroup",
+      "resource": "computeregionnetworkendpointgroups",
+      "short_names": [
+        "gcpcomputeregionnetworkendpointgroup",
+        "gcpcomputeregionnetworkendpointgroups"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeRegionSSLPolicy",
+      "resource": "computeregionsslpolicies",
+      "short_names": [
+        "gcpcomputeregionsslpolicies",
+        "gcpcomputeregionsslpolicy"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeReservation",
+      "resource": "computereservations",
+      "short_names": [
+        "gcpcomputereservation",
+        "gcpcomputereservations"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeResourcePolicy",
+      "resource": "computeresourcepolicies",
+      "short_names": [
+        "gcpcomputeresourcepolicies",
+        "gcpcomputeresourcepolicy"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeRolloutPlan",
+      "resource": "computerolloutplans",
+      "short_names": [
+        "gcpcomputerolloutplan",
+        "gcpcomputerolloutplans"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeRoute",
+      "resource": "computeroutes",
+      "short_names": [
+        "gcpcomputeroute",
+        "gcpcomputeroutes"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeRoutePolicy",
+      "resource": "computeroutepolicies",
+      "short_names": [
+        "gcpcomputeroutepolicies",
+        "gcpcomputeroutepolicy"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeRouter",
+      "resource": "computerouters",
+      "short_names": [
+        "gcpcomputerouter",
+        "gcpcomputerouters"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeRouterInterface",
+      "resource": "computerouterinterfaces",
+      "short_names": [
+        "gcpcomputerouterinterface",
+        "gcpcomputerouterinterfaces"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeRouterNAT",
+      "resource": "computerouternats",
+      "short_names": [
+        "gcpcomputerouternat",
+        "gcpcomputerouternats"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeRouterPeer",
+      "resource": "computerouterpeers",
+      "short_names": [
+        "gcpcomputerouterpeer",
+        "gcpcomputerouterpeers"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeSSLCertificate",
+      "resource": "computesslcertificates",
+      "short_names": [
+        "gcpcomputesslcertificate",
+        "gcpcomputesslcertificates"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeSSLPolicy",
+      "resource": "computesslpolicies",
+      "short_names": [
+        "gcpcomputesslpolicies",
+        "gcpcomputesslpolicy"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeSecurityPolicy",
+      "resource": "computesecuritypolicies",
+      "short_names": [
+        "gcpcomputesecuritypolicies",
+        "gcpcomputesecuritypolicy"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeServiceAttachment",
+      "resource": "computeserviceattachments",
+      "short_names": [
+        "gcpcomputeserviceattachment",
+        "gcpcomputeserviceattachments"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeSharedVPCHostProject",
+      "resource": "computesharedvpchostprojects",
+      "short_names": [
+        "gcpcomputesharedvpchostproject",
+        "gcpcomputesharedvpchostprojects"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeSharedVPCServiceProject",
+      "resource": "computesharedvpcserviceprojects",
+      "short_names": [
+        "gcpcomputesharedvpcserviceproject",
+        "gcpcomputesharedvpcserviceprojects"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeSnapshot",
+      "resource": "computesnapshots",
+      "short_names": [
+        "gcpcomputesnapshot",
+        "gcpcomputesnapshots"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeSnapshotSetting",
+      "resource": "computesnapshotsettings",
+      "short_names": [
+        "gcpcomputesnapshotsetting",
+        "gcpcomputesnapshotsettings"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeStoragePool",
+      "resource": "computestoragepools",
+      "short_names": [
+        "gcpcomputestoragepool",
+        "gcpcomputestoragepools"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeSubnetwork",
+      "resource": "computesubnetworks",
+      "short_names": [
+        "gcpcomputesubnetwork",
+        "gcpcomputesubnetworks"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeTargetGRPCProxy",
+      "resource": "computetargetgrpcproxies",
+      "short_names": [
+        "gcpcomputetargetgrpcproxies",
+        "gcpcomputetargetgrpcproxy"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeTargetHTTPProxy",
+      "resource": "computetargethttpproxies",
+      "short_names": [
+        "gcpcomputetargethttpproxies",
+        "gcpcomputetargethttpproxy"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeTargetHTTPSProxy",
+      "resource": "computetargethttpsproxies",
+      "short_names": [
+        "gcpcomputetargethttpsproxies",
+        "gcpcomputetargethttpsproxy"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeTargetInstance",
+      "resource": "computetargetinstances",
+      "short_names": [
+        "gcpcomputetargetinstance",
+        "gcpcomputetargetinstances"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeTargetPool",
+      "resource": "computetargetpools",
+      "short_names": [
+        "gcpcomputetargetpool",
+        "gcpcomputetargetpools"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeTargetSSLProxy",
+      "resource": "computetargetsslproxies",
+      "short_names": [
+        "gcpcomputetargetsslproxies",
+        "gcpcomputetargetsslproxy"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeTargetTCPProxy",
+      "resource": "computetargettcpproxies",
+      "short_names": [
+        "gcpcomputetargettcpproxies",
+        "gcpcomputetargettcpproxy"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeTargetVPNGateway",
+      "resource": "computetargetvpngateways",
+      "short_names": [
+        "gcpcomputetargetvpngateway",
+        "gcpcomputetargetvpngateways"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeURLMap",
+      "resource": "computeurlmaps",
+      "short_names": [
+        "gcpcomputeurlmap",
+        "gcpcomputeurlmaps"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeVMExtensionPolicy",
+      "resource": "computevmextensionpolicies",
+      "short_names": [
+        "gcpcomputevmextensionpolicies",
+        "gcpcomputevmextensionpolicy"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeVPNGateway",
+      "resource": "computevpngateways",
+      "short_names": [
+        "gcpcomputevpngateway",
+        "gcpcomputevpngateways"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeVPNTunnel",
+      "resource": "computevpntunnels",
+      "short_names": [
+        "gcpcomputevpntunnel",
+        "gcpcomputevpntunnels"
+      ]
+    },
+    {
+      "group": "compute.cnrm.cloud.google.com",
+      "kind": "ComputeWireGroup",
+      "resource": "computewiregroups",
+      "short_names": [
+        "gcpcomputewiregroup",
+        "gcpcomputewiregroups"
+      ]
+    },
+    {
+      "group": "dataproc.cnrm.cloud.google.com",
+      "kind": "DataprocAutoscalingPolicy",
+      "resource": "dataprocautoscalingpolicies",
+      "short_names": [
+        "gcpdataprocautoscalingpolicies",
+        "gcpdataprocautoscalingpolicy"
+      ]
+    },
+    {
+      "group": "dataproc.cnrm.cloud.google.com",
+      "kind": "DataprocBatch",
+      "resource": "dataprocbatches",
+      "short_names": [
+        "gcpdataprocbatch",
+        "gcpdataprocbatches"
+      ]
+    },
+    {
+      "group": "dataproc.cnrm.cloud.google.com",
+      "kind": "DataprocJob",
+      "resource": "dataprocjobs",
+      "short_names": [
+        "gcpdataprocjob",
+        "gcpdataprocjobs"
+      ]
+    },
+    {
+      "group": "dataproc.cnrm.cloud.google.com",
+      "kind": "DataprocNodeGroup",
+      "resource": "dataprocnodegroups",
+      "short_names": [
+        "gcpdataprocnodegroup",
+        "gcpdataprocnodegroups"
+      ]
+    },
+    {
+      "group": "dataproc.cnrm.cloud.google.com",
+      "kind": "DataprocSession",
+      "resource": "dataprocsessions",
+      "short_names": [
+        "gcpdataprocsession",
+        "gcpdataprocsessions"
+      ]
+    },
+    {
+      "group": "dataproc.cnrm.cloud.google.com",
+      "kind": "DataprocSessionTemplate",
+      "resource": "dataprocsessiontemplates",
+      "short_names": [
+        "gcpdataprocsessiontemplate",
+        "gcpdataprocsessiontemplates"
+      ]
+    },
+    {
+      "group": "notebooks.cnrm.cloud.google.com",
+      "kind": "NotebooksEnvironment",
+      "resource": "notebooksenvironments",
+      "short_names": [
+        "gcpnotebooksenvironment",
+        "gcpnotebooksenvironments"
+      ]
+    },
+    {
+      "group": "notebooks.cnrm.cloud.google.com",
+      "kind": "NotebooksExecution",
+      "resource": "notebooksexecutions",
+      "short_names": [
+        "gcpnotebooksexecution",
+        "gcpnotebooksexecutions"
+      ]
+    },
+    {
+      "group": "notebooks.cnrm.cloud.google.com",
+      "kind": "NotebooksSchedule",
+      "resource": "notebooksschedules",
+      "short_names": [
+        "gcpnotebooksschedule",
+        "gcpnotebooksschedules"
+      ]
+    },
+    {
+      "group": "tpu.cnrm.cloud.google.com",
+      "kind": "TPUNode",
+      "resource": "tpunodes",
+      "short_names": [
+        "gcptpunode",
+        "gcptpunodes"
+      ]
+    },
+    {
+      "group": "vmmigration.cnrm.cloud.google.com",
+      "kind": "VMMigrationDatacenterConnector",
+      "resource": "vmmigrationdatacenterconnectors",
+      "short_names": [
+        "gcpvmmigrationdatacenterconnector",
+        "gcpvmmigrationdatacenterconnectors"
+      ]
+    },
+    {
+      "group": "vmmigration.cnrm.cloud.google.com",
+      "kind": "VMMigrationGroup",
+      "resource": "vmmigrationgroups",
+      "short_names": [
+        "gcpvmmigrationgroup",
+        "gcpvmmigrationgroups"
+      ]
+    },
+    {
+      "group": "vmmigration.cnrm.cloud.google.com",
+      "kind": "VMMigrationSource",
+      "resource": "vmmigrationsources",
+      "short_names": [
+        "gcpvmmigrationsource",
+        "gcpvmmigrationsources"
+      ]
+    },
+    {
+      "group": "vmmigration.cnrm.cloud.google.com",
+      "kind": "VMMigrationTargetProject",
+      "resource": "vmmigrationtargetprojects",
+      "short_names": [
+        "gcpvmmigrationtargetproject",
+        "gcpvmmigrationtargetprojects"
+      ]
+    }
+  ]
 }

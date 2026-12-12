@@ -72,25 +72,246 @@ TOOLS = frozenset({GET_TOOL, DESCRIBE_TOOL})
 
 RULE = "gcp.config-connector-node-metadata"
 
-GROUP = "container.cnrm.cloud.google.com"
-# The group as a word of its own: not the end of another group's name, such as
-# `edgecontainer.cnrm.cloud.google.com`.
-GROUP_WORD = re.compile(r"(?<![A-Za-z0-9-])" + re.escape(GROUP))
-KINDS = frozenset({"ContainerCluster", "ContainerNodePool"})
-LIST_KINDS = frozenset(kind + "List" for kind in KINDS)
-LIST_KIND = "List"
+# The Config Connector kinds that hold Compute Engine VM metadata, and where:
+# the same table as kube-proxy's kccMetadataKinds
+# (k8s-api-proxy/pkg/k8sapiproxy/nodemetadata.go), from the review recorded in
+# k8s-api-proxy/pkg/k8sapiproxy/testdata/kcc-instance-metadata.json. Each path
+# is dotted, a step ending in `[]` is each item of a list, and its shape is
+# SHAPE_MAP (a map of key to value: each value replaced), SHAPE_PAIRS (a list
+# of key/value objects: each value replaced) or SHAPE_STRING (a script:
+# replaced whole).
+SHAPE_MAP, SHAPE_PAIRS, SHAPE_STRING = "map", "pairs", "string"
+EACH_ITEM = "[]"
+_COMPUTE, _CONTAINER, _DATAPROC, _NOTEBOOKS, _TPU = (
+    f"{name}.cnrm.cloud.google.com" for name in ("compute", "container", "dataproc", "notebooks", "tpu")
+)
+METADATA_KINDS: dict[tuple[str, str], tuple[str, tuple[tuple[str, str], ...]]] = {
+    (_CONTAINER, "ContainerCluster"): ("containerclusters", (("spec.nodeConfig.metadata", SHAPE_MAP),)),
+    (_CONTAINER, "ContainerNodePool"): ("containernodepools", (("spec.nodeConfig.metadata", SHAPE_MAP),)),
+    (_COMPUTE, "ComputeInstance"): (
+        "computeinstances", (("spec.metadata", SHAPE_PAIRS), ("spec.metadataStartupScript", SHAPE_STRING)),
+    ),
+    (_COMPUTE, "ComputeInstanceTemplate"): (
+        "computeinstancetemplates", (("spec.metadata", SHAPE_PAIRS), ("spec.metadataStartupScript", SHAPE_STRING)),
+    ),
+    (_COMPUTE, "ComputeProjectMetadata"): ("computeprojectmetadatas", (("spec.metadata", SHAPE_MAP),)),
+    (_COMPUTE, "ComputeInstanceSetting"): ("computeinstancesettings", (("spec.metadata.items", SHAPE_MAP),)),
+    (_COMPUTE, "ComputePerInstanceConfig"): (
+        "computeperinstanceconfigs", (("spec.preservedState.metadata", SHAPE_MAP),),
+    ),
+    (_COMPUTE, "ComputeRegionPerInstanceConfig"): (
+        "computeregionperinstanceconfigs", (("spec.preservedState.metadata", SHAPE_MAP),),
+    ),
+    (_DATAPROC, "DataprocCluster"): ("dataprocclusters", (("spec.config.gceClusterConfig.metadata", SHAPE_MAP),)),
+    (_DATAPROC, "DataprocWorkflowTemplate"): (
+        "dataprocworkflowtemplates",
+        (("spec.placement.managedCluster.config.gceClusterConfig.metadata", SHAPE_MAP),),
+    ),
+    (_NOTEBOOKS, "NotebookInstance"): ("notebookinstances", (("spec.metadata", SHAPE_MAP),)),
+    (_NOTEBOOKS, "NotebookInstanceV2"): ("notebookinstancev2s", (("spec.gceSetup.metadata", SHAPE_MAP),)),
+    (_NOTEBOOKS, "NotebooksRuntime"): (
+        "notebooksruntimes", (("spec.virtualMachine.virtualMachineConfig.metadata", SHAPE_MAP),),
+    ),
+    (_TPU, "TPUVirtualMachine"): ("tpuvirtualmachines", (("spec.metadata", SHAPE_MAP),)),
+    (_TPU, "TPUQueuedResource"): ("tpuqueuedresources", (("spec.tpu.nodeSpec[].node.metadata", SHAPE_MAP),)),
+    ("vmmigration.cnrm.cloud.google.com", "VMMigrationMigratingVM"): (
+        "vmmigrationmigratingvms",
+        (
+            ("spec.computeEngineTargetDefaults.metadata", SHAPE_MAP),
+            ("status.observedState.recentCloneJobs[].computeEngineTargetDetails.metadata", SHAPE_MAP),
+            ("status.observedState.recentCutoverJobs[].computeEngineTargetDetails.metadata", SHAPE_MAP),
+        ),
+    ),
+    ("hypercomputecluster.cnrm.cloud.google.com", "HypercomputeClusterCluster"): (
+        "hypercomputeclusterclusters",
+        (
+            ("spec.orchestrator.slurm.loginNodes.startupScript", SHAPE_STRING),
+            ("spec.orchestrator.slurm.nodeSets[].computeInstance.startupScript", SHAPE_STRING),
+        ),
+    ),
+    ("aiplatform.cnrm.cloud.google.com", "AIPlatformNotebookRuntimeTemplate"): (
+        "aiplatformnotebookruntimetemplates",
+        (("spec.softwareConfig.postStartupScriptConfig.postStartupScript", SHAPE_STRING),),
+    ),
+}
+# The other kinds of those groups, as UNCOVERED_KINDS lists them: the review's
+# `uncovered_kinds` (kind, plural, short names). A word in one of the groups
+# reaches the kinds above unless it is one of these kinds' names, so a kind
+# Config Connector adds to such a group counts as covered until it's reviewed.
+UNCOVERED_KINDS: dict[str, tuple[tuple[str, str, tuple[str, ...]], ...]] = {
+    "aiplatform.cnrm.cloud.google.com": (
+        ("AIPlatformAgentAnomalyDetectionScope", "aiplatformagentanomalydetectionscopes", ("gcpaiplatformagentanomalydetectionscope", "gcpaiplatformagentanomalydetectionscopes")),
+        ("AIPlatformArtifact", "aiplatformartifacts", ("gcpaiplatformartifact", "gcpaiplatformartifacts")),
+        ("AIPlatformBatchPredictionJob", "aiplatformbatchpredictionjobs", ("gcpaiplatformbatchpredictionjob", "gcpaiplatformbatchpredictionjobs")),
+        ("AIPlatformCachedContent", "aiplatformcachedcontents", ("gcpaiplatformcachedcontent", "gcpaiplatformcachedcontents")),
+        ("AIPlatformContext", "aiplatformcontexts", ("gcpaiplatformcontext", "gcpaiplatformcontexts")),
+        ("AIPlatformCustomJob", "aiplatformcustomjobs", ("gcpaiplatformcustomjob", "gcpaiplatformcustomjobs")),
+        ("AIPlatformExecution", "aiplatformexecutions", ("gcpaiplatformexecution", "gcpaiplatformexecutions")),
+        ("AIPlatformFeatureView", "aiplatformfeatureviews", ("gcpaiplatformfeatureview", "gcpaiplatformfeatureviews")),
+        ("AIPlatformHyperparameterTuningJob", "aiplatformhyperparametertuningjobs", ("gcpaiplatformhyperparametertuningjob", "gcpaiplatformhyperparametertuningjobs")),
+        ("AIPlatformMetadataSchema", "aiplatformmetadataschemas", ("gcpaiplatformmetadataschema", "gcpaiplatformmetadataschemas")),
+        ("AIPlatformModel", "aiplatformmodels", ("gcpaiplatformmodel", "gcpaiplatformmodels")),
+        ("AIPlatformModelDeploymentMonitoringJob", "aiplatformmodeldeploymentmonitoringjobs", ("gcpaiplatformmodeldeploymentmonitoringjob", "gcpaiplatformmodeldeploymentmonitoringjobs")),
+        ("AIPlatformModelMonitor", "aiplatformmodelmonitors", ("gcpaiplatformmodelmonitor", "gcpaiplatformmodelmonitors")),
+        ("AIPlatformNasJob", "aiplatformnasjobs", ("gcpaiplatformnasjob", "gcpaiplatformnasjobs")),
+        ("AIPlatformNotebookExecutionJob", "aiplatformnotebookexecutionjobs", ("gcpaiplatformnotebookexecutionjob", "gcpaiplatformnotebookexecutionjobs")),
+        ("AIPlatformOnlineEvaluator", "aiplatformonlineevaluators", ("gcpaiplatformonlineevaluator", "gcpaiplatformonlineevaluators")),
+        ("AIPlatformPersistentResource", "aiplatformpersistentresources", ("gcpaiplatformpersistentresource", "gcpaiplatformpersistentresources")),
+        ("AIPlatformPipelineJob", "aiplatformpipelinejobs", ("gcpaiplatformpipelinejob", "gcpaiplatformpipelinejobs")),
+        ("AIPlatformRAGCorpus", "aiplatformragcorpuses", ("gcpaiplatformragcorpora", "gcpaiplatformragcorpus")),
+        ("AIPlatformRAGEngineConfig", "aiplatformragengineconfigs", ("gcpaiplatformragengineconfig", "gcpaiplatformragengineconfigs")),
+        ("AIPlatformRAGFile", "aiplatformragfiles", ("gcpaiplatformragfile", "gcpaiplatformragfiles")),
+        ("AIPlatformReasoningEngine", "aiplatformreasoningengines", ("gcpaiplatformreasoningengine", "gcpaiplatformreasoningengines")),
+        ("AIPlatformSchedule", "aiplatformschedules", ("gcpaiplatformschedule", "gcpaiplatformschedules")),
+        ("AIPlatformSpecialistPool", "aiplatformspecialistpools", ("gcpaiplatformspecialistpool", "gcpaiplatformspecialistpools")),
+        ("VertexAIFeatureOnlineStore", "vertexaifeatureonlinestores", ("gcpvertexaifeatureonlinestore", "gcpvertexaifeatureonlinestores")),
+        ("VertexAIStudy", "vertexaistudies", ("gcpvertexaistudies", "gcpvertexaistudy")),
+        ("VertexAITrainingPipeline", "vertexaitrainingpipelines", ("gcpvertexaitrainingpipeline", "gcpvertexaitrainingpipelines")),
+        ("VertexAITuningJob", "vertexaituningjobs", ("gcpvertexaituningjob", "gcpvertexaituningjobs")),
+    ),
+    "compute.cnrm.cloud.google.com": (
+        ("ComputeAddress", "computeaddresses", ("gcpcomputeaddress", "gcpcomputeaddresses")),
+        ("ComputeAutoscaler", "computeautoscalers", ("gcpcomputeautoscaler", "gcpcomputeautoscalers")),
+        ("ComputeBackendBucket", "computebackendbuckets", ("gcpcomputebackendbucket", "gcpcomputebackendbuckets")),
+        ("ComputeBackendBucketSignedURLKey", "computebackendbucketsignedurlkeys", ("gcpcomputebackendbucketsignedurlkey", "gcpcomputebackendbucketsignedurlkeys")),
+        ("ComputeBackendService", "computebackendservices", ("gcpcomputebackendservice", "gcpcomputebackendservices")),
+        ("ComputeBackendServiceSignedURLKey", "computebackendservicesignedurlkeys", ("gcpcomputebackendservicesignedurlkey", "gcpcomputebackendservicesignedurlkeys")),
+        ("ComputeCompositeHealthCheck", "computecompositehealthchecks", ("gcpcomputecompositehealthcheck", "gcpcomputecompositehealthchecks")),
+        ("ComputeCrossSiteNetwork", "computecrosssitenetworks", ("gcpcomputecrosssitenetwork", "gcpcomputecrosssitenetworks")),
+        ("ComputeDisk", "computedisks", ("gcpcomputedisk", "gcpcomputedisks")),
+        ("ComputeDiskResourcePolicyAttachment", "computediskresourcepolicyattachments", ("gcpcomputediskresourcepolicyattachment", "gcpcomputediskresourcepolicyattachments")),
+        ("ComputeExternalVPNGateway", "computeexternalvpngateways", ("gcpcomputeexternalvpngateway", "gcpcomputeexternalvpngateways")),
+        ("ComputeFirewall", "computefirewalls", ("gcpcomputefirewall", "gcpcomputefirewalls")),
+        ("ComputeFirewallPolicy", "computefirewallpolicies", ("gcpcomputefirewallpolicies", "gcpcomputefirewallpolicy")),
+        ("ComputeFirewallPolicyAssociation", "computefirewallpolicyassociations", ("gcpcomputefirewallpolicyassociation", "gcpcomputefirewallpolicyassociations")),
+        ("ComputeFirewallPolicyRule", "computefirewallpolicyrules", ("gcpcomputefirewallpolicyrule", "gcpcomputefirewallpolicyrules")),
+        ("ComputeForwardingRule", "computeforwardingrules", ("gcpcomputeforwardingrule", "gcpcomputeforwardingrules")),
+        ("ComputeFutureReservation", "computefuturereservations", ("gcpcomputefuturereservation", "gcpcomputefuturereservations")),
+        ("ComputeGlobalFrontendSetting", "computeglobalfrontendsettings", ("gcpcomputeglobalfrontendsetting", "gcpcomputeglobalfrontendsettings")),
+        ("ComputeGlobalNetworkEndpoint", "computeglobalnetworkendpoints", ("gcpcomputeglobalnetworkendpoint", "gcpcomputeglobalnetworkendpoints")),
+        ("ComputeGlobalNetworkEndpointGroup", "computeglobalnetworkendpointgroups", ("gcpcomputeglobalnetworkendpointgroup", "gcpcomputeglobalnetworkendpointgroups")),
+        ("ComputeGlobalVMExtensionPolicy", "computeglobalvmextensionpolicies", ("gcpcomputeglobalvmextensionpolicies", "gcpcomputeglobalvmextensionpolicy")),
+        ("ComputeHTTPHealthCheck", "computehttphealthchecks", ("gcpcomputehttphealthcheck", "gcpcomputehttphealthchecks")),
+        ("ComputeHTTPSHealthCheck", "computehttpshealthchecks", ("gcpcomputehttpshealthcheck", "gcpcomputehttpshealthchecks")),
+        ("ComputeHealthAggregationPolicy", "computehealthaggregationpolicies", ("gcpcomputehealthaggregationpolicies", "gcpcomputehealthaggregationpolicy")),
+        ("ComputeHealthCheck", "computehealthchecks", ("gcpcomputehealthcheck", "gcpcomputehealthchecks")),
+        ("ComputeHealthCheckService", "computehealthcheckservices", ("gcpcomputehealthcheckservice", "gcpcomputehealthcheckservices")),
+        ("ComputeHealthSource", "computehealthsources", ("gcpcomputehealthsource", "gcpcomputehealthsources")),
+        ("ComputeImage", "computeimages", ("gcpcomputeimage", "gcpcomputeimages")),
+        ("ComputeInstanceGroup", "computeinstancegroups", ("gcpcomputeinstancegroup", "gcpcomputeinstancegroups")),
+        ("ComputeInstanceGroupManager", "computeinstancegroupmanagers", ("gcpcomputeinstancegroupmanager", "gcpcomputeinstancegroupmanagers")),
+        ("ComputeInstanceGroupManagerResizeRequest", "computeinstancegroupmanagerresizerequests", ("gcpcomputeinstancegroupmanagerresizerequest", "gcpcomputeinstancegroupmanagerresizerequests")),
+        ("ComputeInstanceGroupNamedPort", "computeinstancegroupnamedports", ("gcpcomputeinstancegroupnamedport", "gcpcomputeinstancegroupnamedports")),
+        ("ComputeInstantSnapshot", "computeinstantsnapshots", ("gcpcomputeinstantsnapshot", "gcpcomputeinstantsnapshots")),
+        ("ComputeInstantSnapshotGroup", "computeinstantsnapshotgroups", ("gcpcomputeinstantsnapshotgroup", "gcpcomputeinstantsnapshotgroups")),
+        ("ComputeInterconnect", "computeinterconnects", ("gcpcomputeinterconnect", "gcpcomputeinterconnects")),
+        ("ComputeInterconnectAttachment", "computeinterconnectattachments", ("gcpcomputeinterconnectattachment", "gcpcomputeinterconnectattachments")),
+        ("ComputeInterconnectAttachmentGroup", "computeinterconnectattachmentgroups", ("gcpcomputeinterconnectattachmentgroup", "gcpcomputeinterconnectattachmentgroups")),
+        ("ComputeInterconnectGroup", "computeinterconnectgroups", ("gcpcomputeinterconnectgroup", "gcpcomputeinterconnectgroups")),
+        ("ComputeLicense", "computelicenses", ("gcpcomputelicense", "gcpcomputelicenses")),
+        ("ComputeMachineImage", "computemachineimages", ("gcpcomputemachineimage", "gcpcomputemachineimages")),
+        ("ComputeManagedSSLCertificate", "computemanagedsslcertificates", ("gcpcomputemanagedsslcertificate", "gcpcomputemanagedsslcertificates")),
+        ("ComputeNetwork", "computenetworks", ("gcpcomputenetwork", "gcpcomputenetworks")),
+        ("ComputeNetworkAttachment", "computenetworkattachments", ("gcpcomputenetworkattachment", "gcpcomputenetworkattachments")),
+        ("ComputeNetworkEdgeSecurityService", "computenetworkedgesecurityservices", ("gcpcomputenetworkedgesecurityservice", "gcpcomputenetworkedgesecurityservices")),
+        ("ComputeNetworkEndpoint", "computenetworkendpoints", ("gcpcomputenetworkendpoint", "gcpcomputenetworkendpoints")),
+        ("ComputeNetworkEndpointGroup", "computenetworkendpointgroups", ("gcpcomputenetworkendpointgroup", "gcpcomputenetworkendpointgroups")),
+        ("ComputeNetworkFirewallPolicy", "computenetworkfirewallpolicies", ("gcpcomputenetworkfirewallpolicies", "gcpcomputenetworkfirewallpolicy")),
+        ("ComputeNetworkFirewallPolicyAssociation", "computenetworkfirewallpolicyassociations", ("gcpcomputenetworkfirewallpolicyassociation", "gcpcomputenetworkfirewallpolicyassociations")),
+        ("ComputeNetworkFirewallPolicyRule", "computenetworkfirewallpolicyrules", ("gcpcomputenetworkfirewallpolicyrule", "gcpcomputenetworkfirewallpolicyrules")),
+        ("ComputeNetworkPeering", "computenetworkpeerings", ("gcpcomputenetworkpeering", "gcpcomputenetworkpeerings")),
+        ("ComputeNetworkPeeringRoutesConfig", "computenetworkpeeringroutesconfigs", ("gcpcomputenetworkpeeringroutesconfig", "gcpcomputenetworkpeeringroutesconfigs")),
+        ("ComputeNodeGroup", "computenodegroups", ("gcpcomputenodegroup", "gcpcomputenodegroups")),
+        ("ComputeNodeTemplate", "computenodetemplates", ("gcpcomputenodetemplate", "gcpcomputenodetemplates")),
+        ("ComputeNotificationEndpoint", "computenotificationendpoints", ("gcpcomputenotificationendpoint", "gcpcomputenotificationendpoints")),
+        ("ComputeOrganizationSecurityPolicy", "computeorganizationsecuritypolicies", ("gcpcomputeorganizationsecuritypolicies", "gcpcomputeorganizationsecuritypolicy")),
+        ("ComputeOrganizationSecurityPolicyAssociation", "computeorganizationsecuritypolicyassociations", ("gcpcomputeorganizationsecuritypolicyassociation", "gcpcomputeorganizationsecuritypolicyassociations")),
+        ("ComputeOrganizationSecurityPolicyRule", "computeorganizationsecuritypolicyrules", ("gcpcomputeorganizationsecuritypolicyrule", "gcpcomputeorganizationsecuritypolicyrules")),
+        ("ComputePacketMirroring", "computepacketmirrorings", ("gcpcomputepacketmirroring", "gcpcomputepacketmirrorings")),
+        ("ComputePreviewFeature", "computepreviewfeatures", ("gcpcomputepreviewfeature", "gcpcomputepreviewfeatures")),
+        ("ComputePublicAdvertisedPrefix", "computepublicadvertisedprefixes", ("gcpcomputepublicadvertisedprefix", "gcpcomputepublicadvertisedprefixes")),
+        ("ComputeRegionAutoscaler", "computeregionautoscalers", ("gcpcomputeregionautoscaler", "gcpcomputeregionautoscalers")),
+        ("ComputeRegionDiskResourcePolicyAttachment", "computeregiondiskresourcepolicyattachments", ("gcpcomputeregiondiskresourcepolicyattachment", "gcpcomputeregiondiskresourcepolicyattachments")),
+        ("ComputeRegionNetworkEndpointGroup", "computeregionnetworkendpointgroups", ("gcpcomputeregionnetworkendpointgroup", "gcpcomputeregionnetworkendpointgroups")),
+        ("ComputeRegionSSLPolicy", "computeregionsslpolicies", ("gcpcomputeregionsslpolicies", "gcpcomputeregionsslpolicy")),
+        ("ComputeReservation", "computereservations", ("gcpcomputereservation", "gcpcomputereservations")),
+        ("ComputeResourcePolicy", "computeresourcepolicies", ("gcpcomputeresourcepolicies", "gcpcomputeresourcepolicy")),
+        ("ComputeRolloutPlan", "computerolloutplans", ("gcpcomputerolloutplan", "gcpcomputerolloutplans")),
+        ("ComputeRoute", "computeroutes", ("gcpcomputeroute", "gcpcomputeroutes")),
+        ("ComputeRoutePolicy", "computeroutepolicies", ("gcpcomputeroutepolicies", "gcpcomputeroutepolicy")),
+        ("ComputeRouter", "computerouters", ("gcpcomputerouter", "gcpcomputerouters")),
+        ("ComputeRouterInterface", "computerouterinterfaces", ("gcpcomputerouterinterface", "gcpcomputerouterinterfaces")),
+        ("ComputeRouterNAT", "computerouternats", ("gcpcomputerouternat", "gcpcomputerouternats")),
+        ("ComputeRouterPeer", "computerouterpeers", ("gcpcomputerouterpeer", "gcpcomputerouterpeers")),
+        ("ComputeSSLCertificate", "computesslcertificates", ("gcpcomputesslcertificate", "gcpcomputesslcertificates")),
+        ("ComputeSSLPolicy", "computesslpolicies", ("gcpcomputesslpolicies", "gcpcomputesslpolicy")),
+        ("ComputeSecurityPolicy", "computesecuritypolicies", ("gcpcomputesecuritypolicies", "gcpcomputesecuritypolicy")),
+        ("ComputeServiceAttachment", "computeserviceattachments", ("gcpcomputeserviceattachment", "gcpcomputeserviceattachments")),
+        ("ComputeSharedVPCHostProject", "computesharedvpchostprojects", ("gcpcomputesharedvpchostproject", "gcpcomputesharedvpchostprojects")),
+        ("ComputeSharedVPCServiceProject", "computesharedvpcserviceprojects", ("gcpcomputesharedvpcserviceproject", "gcpcomputesharedvpcserviceprojects")),
+        ("ComputeSnapshot", "computesnapshots", ("gcpcomputesnapshot", "gcpcomputesnapshots")),
+        ("ComputeSnapshotSetting", "computesnapshotsettings", ("gcpcomputesnapshotsetting", "gcpcomputesnapshotsettings")),
+        ("ComputeStoragePool", "computestoragepools", ("gcpcomputestoragepool", "gcpcomputestoragepools")),
+        ("ComputeSubnetwork", "computesubnetworks", ("gcpcomputesubnetwork", "gcpcomputesubnetworks")),
+        ("ComputeTargetGRPCProxy", "computetargetgrpcproxies", ("gcpcomputetargetgrpcproxies", "gcpcomputetargetgrpcproxy")),
+        ("ComputeTargetHTTPProxy", "computetargethttpproxies", ("gcpcomputetargethttpproxies", "gcpcomputetargethttpproxy")),
+        ("ComputeTargetHTTPSProxy", "computetargethttpsproxies", ("gcpcomputetargethttpsproxies", "gcpcomputetargethttpsproxy")),
+        ("ComputeTargetInstance", "computetargetinstances", ("gcpcomputetargetinstance", "gcpcomputetargetinstances")),
+        ("ComputeTargetPool", "computetargetpools", ("gcpcomputetargetpool", "gcpcomputetargetpools")),
+        ("ComputeTargetSSLProxy", "computetargetsslproxies", ("gcpcomputetargetsslproxies", "gcpcomputetargetsslproxy")),
+        ("ComputeTargetTCPProxy", "computetargettcpproxies", ("gcpcomputetargettcpproxies", "gcpcomputetargettcpproxy")),
+        ("ComputeTargetVPNGateway", "computetargetvpngateways", ("gcpcomputetargetvpngateway", "gcpcomputetargetvpngateways")),
+        ("ComputeURLMap", "computeurlmaps", ("gcpcomputeurlmap", "gcpcomputeurlmaps")),
+        ("ComputeVMExtensionPolicy", "computevmextensionpolicies", ("gcpcomputevmextensionpolicies", "gcpcomputevmextensionpolicy")),
+        ("ComputeVPNGateway", "computevpngateways", ("gcpcomputevpngateway", "gcpcomputevpngateways")),
+        ("ComputeVPNTunnel", "computevpntunnels", ("gcpcomputevpntunnel", "gcpcomputevpntunnels")),
+        ("ComputeWireGroup", "computewiregroups", ("gcpcomputewiregroup", "gcpcomputewiregroups")),
+    ),
+    "dataproc.cnrm.cloud.google.com": (
+        ("DataprocAutoscalingPolicy", "dataprocautoscalingpolicies", ("gcpdataprocautoscalingpolicies", "gcpdataprocautoscalingpolicy")),
+        ("DataprocBatch", "dataprocbatches", ("gcpdataprocbatch", "gcpdataprocbatches")),
+        ("DataprocJob", "dataprocjobs", ("gcpdataprocjob", "gcpdataprocjobs")),
+        ("DataprocNodeGroup", "dataprocnodegroups", ("gcpdataprocnodegroup", "gcpdataprocnodegroups")),
+        ("DataprocSession", "dataprocsessions", ("gcpdataprocsession", "gcpdataprocsessions")),
+        ("DataprocSessionTemplate", "dataprocsessiontemplates", ("gcpdataprocsessiontemplate", "gcpdataprocsessiontemplates")),
+    ),
+    "notebooks.cnrm.cloud.google.com": (
+        ("NotebooksEnvironment", "notebooksenvironments", ("gcpnotebooksenvironment", "gcpnotebooksenvironments")),
+        ("NotebooksExecution", "notebooksexecutions", ("gcpnotebooksexecution", "gcpnotebooksexecutions")),
+        ("NotebooksSchedule", "notebooksschedules", ("gcpnotebooksschedule", "gcpnotebooksschedules")),
+    ),
+    "tpu.cnrm.cloud.google.com": (
+        ("TPUNode", "tpunodes", ("gcptpunode", "gcptpunodes")),
+    ),
+    "vmmigration.cnrm.cloud.google.com": (
+        ("VMMigrationDatacenterConnector", "vmmigrationdatacenterconnectors", ("gcpvmmigrationdatacenterconnector", "gcpvmmigrationdatacenterconnectors")),
+        ("VMMigrationGroup", "vmmigrationgroups", ("gcpvmmigrationgroup", "gcpvmmigrationgroups")),
+        ("VMMigrationSource", "vmmigrationsources", ("gcpvmmigrationsource", "gcpvmmigrationsources")),
+        ("VMMigrationTargetProject", "vmmigrationtargetprojects", ("gcpvmmigrationtargetproject", "gcpvmmigrationtargetprojects")),
+    ),
+}
 
-# Every `resourceType` word that resolves to one of the two CRDs: the singular,
-# plural and short names in their `spec.names` (Config Connector v1.158.0),
-# their category, and `all`. Matched case-folded, before any `.group` suffix.
-RESOURCE_TYPES = frozenset({
-    "containercluster", "containerclusters", "gcpcontainercluster", "gcpcontainerclusters",
-    "containernodepool", "containernodepools", "gcpcontainernodepool", "gcpcontainernodepools",
-    "gcp", "all",
-})
-# The words a table row of the two kinds starts with (`containercluster.<group>/name`,
+GROUPS = frozenset(group for group, _ in METADATA_KINDS)
+KINDS = frozenset(kind for _, kind in METADATA_KINDS)
+LIST_KIND_SUFFIX = "List"
+LIST_KIND = "List"
+# A group as a word of its own: not the end of another group's name, such as
+# `edgecontainer.cnrm.cloud.google.com`.
+GROUP_WORD = re.compile(r"(?<![A-Za-z0-9-])(?:" + "|".join(re.escape(group) for group in sorted(GROUPS)) + ")")
+
+# Every `resourceType` word that resolves to one of the kinds: the singular,
+# plural and short names in their CRDs' `spec.names` (each kind's are its
+# singular and plural, and both with `gcp` in front), their one category,
+# `gcp`, and `all`. Matched case-folded, before any `.group` suffix.
+RESOURCE_TYPES = frozenset(
+    word
+    for (_, kind), (resource, _) in METADATA_KINDS.items()
+    for name in (kind.casefold(), resource)
+    for word in (name, "gcp" + name)
+) | {"gcp", "all"}
+# The words a table row of the kinds starts with (`computeinstance.<group>/name`,
 # with or without a version).
-ROW_WORDS = frozenset({"containercluster", "containernodepool"})
+ROW_WORDS = frozenset(kind.casefold() for kind in KINDS)
 # The keys a reply may carry; others are dropped from a reply that reaches the two kinds.
 REPLY_KEYS = frozenset({"jsonrpc", "id", "result", "error"})
 RESULT_KEYS = frozenset({"content", "structuredContent", "isError"})
@@ -207,6 +428,10 @@ KUBECTL_BOOLEAN_FLAGS = frozenset(
     }
 )
 KUBECTL_END_OF_FLAGS = "--"
+# Flags that read the objects from a file or a kustomize directory, which the
+# broker can't see: a read with one may be of the kinds.
+KUBECTL_SOURCE_FLAGS = frozenset({"--filename", "--kustomize"})
+KUBECTL_SOURCE_SHORTHANDS = frozenset("fk")
 KUBECTL_WATCH_FLAGS = frozenset({"--watch", "--watch-only"})
 KUBECTL_WATCH_SHORTHAND = "w"
 KUBECTL_TEMPLATE_FLAG = "--template"
@@ -339,18 +564,14 @@ def reaches_by_arguments(arguments: dict[str, Any]) -> bool:
     that isn't a string reaches them: the server's reading of it is unknown.
     """
     value = arguments.get("resourcetype")
-    if not isinstance(value, str) or not value.isascii():
+    if not isinstance(value, str):
         return True
-    for part in value.split(","):
-        word = part.split("/", 1)[0].strip().casefold().split(".", 1)[0]
-        if word in RESOURCE_TYPES:
-            return True
-    return False
+    return _word_reaches(value)
 
 
 def names_the_group(body: bytes) -> bool:
-    """Whether a reply names the two kinds' API group anywhere."""
-    return GROUP.encode() in body
+    """Whether a reply names one of the kinds' API groups, as a word of its own."""
+    return GROUP_WORD.search(body.decode("utf-8", "replace")) is not None
 
 
 def check_call(server_name: str, message: Any) -> tuple[str, str] | None:
@@ -390,21 +611,72 @@ def _redact_annotations(obj: dict[str, Any]) -> bool:
     return redacted
 
 
-def redact_object(obj: dict[str, Any]) -> None:
-    """Redact one ContainerCluster or ContainerNodePool in place."""
+def _redact_value(value: Any, shape: str, at: str) -> bool:
+    """Replace the metadata values in `value`, a path's last step, in place; whether any was."""
+    if shape == SHAPE_MAP:
+        if not isinstance(value, dict):
+            raise Unreadable(f"{at} is not a map")
+        for key in value:
+            value[key] = REDACTED
+        return bool(value)
+    if shape == SHAPE_PAIRS:
+        if not isinstance(value, list):
+            raise Unreadable(f"{at} is not a list")
+        redacted = False
+        for pair in value:
+            if not isinstance(pair, dict):
+                raise Unreadable(f"an item of {at} is not an object")
+            other = set(pair) - {"key", "value"}
+            if other:
+                raise Unreadable(f"an item of {at} has another field {sorted(other)[0]!r}")
+            if "value" in pair:
+                pair["value"] = REDACTED
+                redacted = True
+        return redacted
+    if not isinstance(value, str):
+        raise Unreadable(f"{at} is not a string")
+    return True
+
+
+def _redact_path(node: dict[str, Any], steps: list[str], shape: str, at: str = "") -> bool:
+    """Redact the metadata at `steps` under `node` in place; whether anything was.
+
+    A missing or null step is nothing to redact. A step of the wrong type is
+    unreadable. A step ending in EACH_ITEM is each item of a list, a null item
+    skipped.
+    """
+    step, rest = steps[0], steps[1:]
+    field = step.removesuffix(EACH_ITEM)
+    here = f"{at}.{field}" if at else field
+    value = node.get(field)
+    if value is None:
+        return False
+    if not rest:
+        replaced = _redact_value(value, shape, here)
+        if shape == SHAPE_STRING:
+            node[field] = REDACTED
+        return replaced
+    if step.endswith(EACH_ITEM):
+        if not isinstance(value, list):
+            raise Unreadable(f"{here} is not a list")
+        redacted = False
+        for item in value:
+            if item is None:
+                continue
+            if not isinstance(item, dict):
+                raise Unreadable(f"an item of {here} is not an object")
+            redacted = _redact_path(item, rest, shape, here + EACH_ITEM) or redacted
+        return redacted
+    if not isinstance(value, dict):
+        raise Unreadable(f"{here} is not an object")
+    return _redact_path(value, rest, shape, here)
+
+
+def redact_object(obj: dict[str, Any], paths: tuple[tuple[str, str], ...]) -> None:
+    """Redact one object of the kinds in place, at its kind's `paths` (METADATA_KINDS)."""
     redacted = _redact_annotations(obj)
-    spec = obj.get("spec")
-    if spec is not None and not isinstance(spec, dict):
-        raise Unreadable("spec is not an object")
-    node_config = spec.get("nodeConfig") if isinstance(spec, dict) else None
-    if node_config is not None and not isinstance(node_config, dict):
-        raise Unreadable("spec.nodeConfig is not an object")
-    metadata = node_config.get("metadata") if isinstance(node_config, dict) else None
-    if metadata is not None and not isinstance(metadata, dict):
-        raise Unreadable("spec.nodeConfig.metadata is not a map")
-    for key in metadata or {}:
-        metadata[key] = REDACTED
-        redacted = True
+    for path, shape in paths:
+        redacted = _redact_path(obj, path.split("."), shape) or redacted
     if redacted:
         meta = obj.setdefault("metadata", {})
         if not isinstance(meta, dict):
@@ -415,44 +687,56 @@ def redact_object(obj: dict[str, Any]) -> None:
         annotations[REDACTED_ANNOTATION] = REDACTED_ANNOTATION_TEXT
 
 
-def _is_kind(obj: dict[str, Any], kinds: frozenset[str]) -> bool:
+def _group_and_kind(obj: dict[str, Any]) -> tuple[str | None, Any]:
     api_version = obj.get("apiVersion")
     group = api_version.split("/", 1)[0] if isinstance(api_version, str) else None
-    return group == GROUP and obj.get("kind") in kinds
+    return group, obj.get("kind")
 
 
 def redact_document(doc: Any) -> int:
-    """Redact every object of the two kinds in one parsed document, in place.
+    """Redact every object of the kinds in one parsed document, in place.
 
-    An object of the two kinds, their lists (each item as the list's kind),
-    and a generic List's items are walked. Any other object passes as it came; one that names the two kinds'
-    group as its own but isn't a kind this reads is unreadable. Returns how
-    many objects of the two kinds it read.
+    An object of the kinds, their typed lists (each item as the list's kind),
+    and a generic List's items are walked. Any other object passes as it came,
+    other kinds of the same groups among them. Returns how many objects of the
+    kinds it read.
     """
     if not isinstance(doc, dict):
         raise Unreadable("the document is not an object")
-    if _is_kind(doc, KINDS):
-        redact_object(doc)
+    group, kind = _group_and_kind(doc)
+    entry = METADATA_KINDS.get((group, kind)) if isinstance(group, str) and isinstance(kind, str) else None
+    if entry is not None:
+        redact_object(doc, entry[1])
         return 1
-    if _is_kind(doc, LIST_KINDS) or doc.get("kind") == LIST_KIND:
+    if kind == LIST_KIND:
         items = doc.get("items")
         if items is None:
             return 0
         if not isinstance(items, list):
             raise Unreadable("items is not a list")
-        if doc.get("kind") == LIST_KIND:
-            return sum(redact_document(item) for item in items)
-        # A list of one of the two kinds: each item is that kind, whether or
-        # not it names its own (an API list's items can leave it out).
-        for item in items:
-            if not isinstance(item, dict):
-                raise Unreadable("a list item is not an object")
-            redact_object(item)
-        return len(items)
-    api_version = doc.get("apiVersion")
-    if isinstance(api_version, str) and api_version.split("/", 1)[0] == GROUP:
-        raise Unreadable(f"unexpected kind {doc.get('kind')!r} in {api_version!r}")
-    return 0
+        return sum(redact_document(item) for item in items)
+    list_entry = (
+        METADATA_KINDS.get((group, kind.removesuffix(LIST_KIND_SUFFIX)))
+        if isinstance(group, str) and isinstance(kind, str) and kind.endswith(LIST_KIND_SUFFIX)
+        else None
+    )
+    if list_entry is None:
+        if isinstance(group, str) and group in GROUPS and _kind_word(kind) not in UNCOVERED_KIND_NAMES.get(group, frozenset()):
+            # A kind of one of the groups that the review didn't see counts as one of the kinds.
+            raise Unreadable(f"unexpected kind {kind!r} in {group!r}")
+        return 0
+    items = doc.get("items")
+    if items is None:
+        return 0
+    if not isinstance(items, list):
+        raise Unreadable("items is not a list")
+    # A typed list: each item is the list's kind, whether or not it names its
+    # own (an API list's items can leave it out).
+    for item in items:
+        if not isinstance(item, dict):
+            raise Unreadable("a list item is not an object")
+        redact_object(item, list_entry[1])
+    return len(items)
 
 
 def _no_duplicates(pairs: list[tuple[Any, Any]]) -> dict[Any, Any]:
@@ -704,6 +988,11 @@ class KubectlFlags:
         self.label_columns: list[str] = []
         self.verbose = False
         self.help = False
+        # The words left once the flags and their values are taken out, the
+        # --raw paths, and whether a file or kustomize directory names the objects.
+        self.positional: list[str] = []
+        self.raw_paths: list[str] = []
+        self.files = False
         # Indexes in the argv of the --no-headers flags (not of a value spelled so).
         self.no_headers_at: list[int] = []
         self._outputs = 0
@@ -713,12 +1002,15 @@ class KubectlFlags:
             token = tokens[index]
             following = tokens[index + 1] if index + 1 < len(tokens) else None
             if token == KUBECTL_END_OF_FLAGS:
+                self.positional.extend(tokens[index + 1:])
                 break
             took = False
             if token.startswith("--"):
                 took = self._long(token, following, index)
             elif token.startswith("-") and len(token) > 1:
                 took = self._shorthands(token[1:], following)
+            else:
+                self.positional.append(token)
             index += 2 if took else 1
 
     def _long(self, token: str, following: str | None, index: int) -> bool:
@@ -734,6 +1026,8 @@ class KubectlFlags:
                 value = following
             if name in KUBECTL_READ_FLAGS:
                 self._value(name, value)
+            elif name in KUBECTL_SOURCE_FLAGS:
+                self.files = True
             return not separator
         if name == KUBECTL_HELP_FLAG:
             self.help = self._boolean(name, separator, value)
@@ -791,6 +1085,8 @@ class KubectlFlags:
             for name, shorthand in KUBECTL_READ_FLAGS.items():
                 if shorthand == letter:
                     self._value(name, value)
+            if letter in KUBECTL_SOURCE_SHORTHANDS:
+                self.files = True
             return took
         return False
 
@@ -811,6 +1107,7 @@ class KubectlFlags:
             self.for_values.append(value)
         else:
             self.raw = True
+            self.raw_paths.append(value)
 
     @property
     def output_format(self) -> str:
@@ -843,27 +1140,101 @@ def _decoded(token: str) -> str:
     return urllib.parse.unquote(token).casefold()
 
 
-def kubectl_reaches(argv: list[str]) -> bool:
-    """Whether a kubectl argv may read either kind.
+# A word in one of the groups (`resource.group`, `resource.version.group`, or
+# a --raw path's resource) reaches the kinds unless it names one of
+# UNCOVERED_KINDS in that group (REACH_BY_GROUP_ALONE False), so another kind
+# of the group, such as compute's ComputeNetwork, reads as before, and a word
+# the review didn't see counts as one of the kinds. True would count every word
+# in one of the groups.
+REACH_BY_GROUP_ALONE = False
+UNCOVERED_WORDS = {
+    group: frozenset(
+        word.casefold() for kind, resource, short_names in kinds for word in (kind, resource, *short_names)
+    )
+    for group, kinds in UNCOVERED_KINDS.items()
+}
+# The kinds of UNCOVERED_KINDS by name, for a document's `kind`.
+UNCOVERED_KIND_NAMES = {group: frozenset(kind for kind, _, _ in kinds) for group, kinds in UNCOVERED_KINDS.items()}
+API_PATH_PREFIX = "apis"
 
-    Any word that isn't a flag is read as a resource type, as
-    `reaches_by_arguments` reads `resourceType`: comma-separated, before any
-    ``/name``, case-folded, cut at its first dot. So is one with a character
-    outside ASCII. A token that names the two kinds' API group reaches them too
-    (a ``--raw`` path), when the group is a word of its own and not the end of
-    another group's name.
+
+def _kind_word(kind: Any) -> Any:
+    """A document's kind, or its items' kind for a typed list."""
+    return kind.removesuffix(LIST_KIND_SUFFIX) if isinstance(kind, str) and kind != LIST_KIND_SUFFIX else kind
+NAMESPACES_SEGMENT = "namespaces"
+DOT_SEGMENTS = frozenset({".", ".."})
+
+
+def _raw_resource(path: str, group: str) -> str | None:
+    """The resource segment of a decoded --raw path in `group`, or None if it names none.
+
+    `/apis/<group>/<version>/<resource>...` or
+    `/apis/<group>/<version>/namespaces/<namespace>/<resource>...`.
     """
-    for token in argv[1:]:
-        if not token.isascii():
+    segments = [segment for segment in path.split("?", 1)[0].split("/") if segment]
+    if DOT_SEGMENTS.intersection(segments):
+        # kubectl cleans the path before it sends it, so what a dot segment
+        # names isn't what is read.
+        return None
+    for index in range(len(segments) - 1):
+        if segments[index] == API_PATH_PREFIX and segments[index + 1] == group:
+            rest = segments[index + 3:]
+            if rest[:1] == [NAMESPACES_SEGMENT]:
+                rest = rest[2:]
+            return rest[0] if rest else None
+    return None
+
+
+def names_a_kind_by_group(decoded: str) -> bool:
+    """Whether a decoded, case-folded word or --raw path in one of the groups may
+    read one of the kinds: unless REACH_BY_GROUP_ALONE, when what it names is
+    not one of that group's UNCOVERED_KINDS. A path whose resource can't be
+    told (discovery, a path this doesn't read) reaches.
+    """
+    for match in GROUP_WORD.finditer(decoded):
+        if REACH_BY_GROUP_ALONE:
             return True
-        if GROUP_WORD.search(_decoded(token)):
+        group = match.group(0)
+        if decoded.startswith("/"):
+            word = _raw_resource(decoded, group)
+        else:
+            word = decoded.split("/", 1)[0].split(".", 1)[0]
+        if not word or word not in UNCOVERED_WORDS.get(group, frozenset()):
             return True
-        if token.startswith("-"):
-            continue
-        for part in token.split(","):
-            if part.split("/", 1)[0].strip().casefold().split(".", 1)[0] in RESOURCE_TYPES:
-                return True
     return False
+
+
+def _word_reaches(token: str) -> bool:
+    """Whether one resource-type word or --raw path may read one of the kinds."""
+    if not token.isascii():
+        return True
+    decoded = _decoded(token)
+    if decoded.startswith("/"):
+        return names_a_kind_by_group(decoded)
+    for part in decoded.split(","):
+        part = part.strip()
+        if names_a_kind_by_group(part) or part.split("/", 1)[0].split(".", 1)[0] in RESOURCE_TYPES:
+            return True
+    return False
+
+
+def kubectl_reaches(argv: list[str]) -> bool:
+    """Whether a kubectl argv may read one of the kinds.
+
+    The words the flag walk leaves (`KubectlFlags.positional`) are read as
+    resource types, as `reaches_by_arguments` reads `resourceType`, and each
+    --raw path by its resource (`names_a_kind_by_group`). A flag's value isn't
+    a resource type. A read from a file or kustomize directory reaches, since
+    the broker can't see which kinds it names, and so does an argv whose flags
+    can't be read, every token of it then read as a word.
+    """
+    try:
+        flags = KubectlFlags(argv)
+    except Unreadable:
+        return any(_word_reaches(token) for token in argv[1:] if not token.startswith("-"))
+    if flags.files:
+        return True
+    return any(_word_reaches(token) for token in flags.positional + flags.raw_paths)
 
 
 def kubectl_refusal(argv: list[str]) -> tuple[str, str] | None:

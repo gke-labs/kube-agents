@@ -14,12 +14,20 @@ To review a newer Config Connector, check out its repository
     python3 hack/kcc-instance-metadata-sweep.py <checkout>/config/crds/resources \\
         --check k8s-api-proxy/pkg/k8sapiproxy/testdata/kcc-instance-metadata.json
 
-It prints each candidate field the record doesn't account for and exits 1 if
-there are any. Judge each one: a field that holds VM metadata goes into the
+It prints each candidate field the record doesn't account for, and each
+difference in the record's "uncovered_kinds" (below), and exits 1 if there are
+any. Judge each one: a field that holds VM metadata goes into the
 kinds table (kccMetadataKinds in nodemetadata.go) and the record's "kinds";
 any other goes into "reviewed_not_instance_metadata". Then set "kcc_commit" to
-the commit read. Without --check it prints every candidate, one per line:
-kind, group, version, path, shape.
+the commit read, and "uncovered_kinds" to what --uncovered prints. Without
+--check or --uncovered it prints every candidate, one per line: kind, group,
+version, path, shape.
+
+"uncovered_kinds" lists every other kind in the groups the table covers, each
+with its plural and short names. The broker's kubectl reads a word in one of
+those groups as one of the table's kinds unless it names one of these, so a
+kind Config Connector adds to such a group is treated as covered until it's
+reviewed.
 
 A candidate is a schema property, at any depth of any served version, whose
 name is `metadata` (other than the object's own), ends in `metadata`
@@ -95,6 +103,30 @@ def sweep(crd_dir: Path) -> list[tuple[str, str, str, str, str]]:
     return found
 
 
+def uncovered_kinds(crd_dir: Path, record: dict[str, Any]) -> list[dict[str, Any]]:
+    """Each kind of crd_dir in a group the record's kinds use, other than those kinds, with its names."""
+    groups = {kind["group"] for kind in record["kinds"]}
+    covered = {(kind["group"], kind["kind"]) for kind in record["kinds"]}
+    found = []
+    for crd_file in sorted(crd_dir.glob("*.yaml")):
+        for doc in yaml.safe_load_all(crd_file.read_text(encoding="utf-8")):
+            if not isinstance(doc, dict) or doc.get("kind") != "CustomResourceDefinition":
+                continue
+            spec = doc["spec"]
+            names = spec["names"]
+            if spec["group"] not in groups or (spec["group"], names["kind"]) in covered:
+                continue
+            if not any(version.get("served") for version in spec.get("versions") or []):
+                continue
+            found.append({
+                "group": spec["group"],
+                "kind": names["kind"],
+                "resource": names["plural"],
+                "short_names": sorted(names.get("shortNames") or []),
+            })
+    return sorted(found, key=lambda kind: (kind["group"], kind["kind"]))
+
+
 def unaccounted(found: list[tuple[str, str, str, str, str]], record: dict[str, Any]) -> list[str]:
     """The candidates the record neither covers nor reviewed, one line each."""
     covered = {
@@ -123,7 +155,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0])
     parser.add_argument("crd_dir", type=Path, help="config/crds/resources of a Config Connector checkout")
     parser.add_argument("--check", type=Path, help="the reviewed record to compare against")
+    parser.add_argument("--uncovered", type=Path, help="print the record's uncovered_kinds for this record's kinds")
     args = parser.parse_args(argv)
+    if args.uncovered is not None:
+        record = json.loads(args.uncovered.read_text(encoding="utf-8"))
+        print(json.dumps(uncovered_kinds(args.crd_dir, record), indent=2))
+        return 0
     found = sweep(args.crd_dir)
     if not found:
         print(f"no CRDs with candidate fields under {args.crd_dir}", file=sys.stderr)
@@ -132,7 +169,14 @@ def main(argv: list[str] | None = None) -> int:
         for row in found:
             print("\t".join(row))
         return 0
-    lines = unaccounted(found, json.loads(args.check.read_text(encoding="utf-8")))
+    record = json.loads(args.check.read_text(encoding="utf-8"))
+    lines = unaccounted(found, record)
+    want = uncovered_kinds(args.crd_dir, record)
+    have = record.get("uncovered_kinds", [])
+    lines += sorted(
+        {f"uncovered_kinds: missing {json.dumps(kind, sort_keys=True)}" for kind in want if kind not in have}
+        | {f"uncovered_kinds: not in the CRDs {json.dumps(kind, sort_keys=True)}" for kind in have if kind not in want}
+    )
     for line in lines:
         print(line)
     return 1 if lines else 0
