@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"testing"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
@@ -626,11 +627,46 @@ func TestASwitchToRecreateChangesTheReplicaCountFirst(t *testing.T) {
 		{"Recreate, count matches: one write", deployment(rc, 1, 5, 4), true, render, a2aGatewayApplyAll},
 		{"no live Deployment: one write", &appsv1.Deployment{}, false, render, a2aGatewayApplyAll},
 		{"a render on RollingUpdate (scale-out): one write", deployment(rc, 1, 5, 4), true, deployment(ru, 2, 0, 0), a2aGatewayApplyAll},
+		{"RollingUpdate live and rendered, count differs: one write", deployment(ru, 1, 5, 5), true, deployment(ru, 2, 0, 0), a2aGatewayApplyAll},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := a2aGatewayRecreateStepFor(tc.live, tc.exists, tc.render); got != tc.want {
 				t.Errorf("step %d, want %d", got, tc.want)
 			}
 		})
+	}
+}
+
+// A held switch says so at Info once, after a2aGatewayScaleSettleWarnAfter on
+// the same generation, and starts its clock again on a new one.
+func TestAHeldSwitchToRecreateIsLoggedOnceAfterTheWarnDelay(t *testing.T) {
+	r := &PlatformAgentReconciler{}
+	agent := &agentv1alpha1.PlatformAgent{}
+	agent.Name, agent.Namespace = "platform-agent", "kubeagents-system"
+	live := &appsv1.Deployment{}
+	live.Generation = 7
+	held := func() a2aGatewayScaleHold {
+		v, ok := r.gatewayScaleHeld.Load(client.ObjectKeyFromObject(agent))
+		if !ok {
+			t.Fatal("no hold recorded")
+		}
+		return v.(a2aGatewayScaleHold)
+	}
+	t0 := time.Date(2026, 12, 12, 15, 0, 0, 0, time.UTC)
+	ctx := context.Background()
+	r.noteA2AGatewayScaleHold(ctx, agent, live, t0)
+	r.noteA2AGatewayScaleHold(ctx, agent, live, t0.Add(a2aGatewayScaleSettleWarnAfter-time.Second))
+	if h := held(); h.logged || !h.since.Equal(t0) {
+		t.Fatalf("before the delay: %+v, want not logged, since %v", h, t0)
+	}
+	r.noteA2AGatewayScaleHold(ctx, agent, live, t0.Add(a2aGatewayScaleSettleWarnAfter))
+	if h := held(); !h.logged {
+		t.Fatalf("at the delay: %+v, want logged", h)
+	}
+	live.Generation = 8
+	t1 := t0.Add(3 * a2aGatewayScaleSettleWarnAfter)
+	r.noteA2AGatewayScaleHold(ctx, agent, live, t1)
+	if h := held(); h.logged || !h.since.Equal(t1) || h.generation != 8 {
+		t.Fatalf("a new generation: %+v, want a fresh hold from %v", h, t1)
 	}
 }
