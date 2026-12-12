@@ -1038,7 +1038,7 @@ before stage 3 of the rollout (turning replay on):
    they hold ("Who can write to the cache" names this). That doesn't matter while the lane only
    measures. For presubmit replay (stage 3) it is not settled:
    [#9151](https://github.com/gke-labs/kube-agents/issues/9151) (presubmit jobs can reach every
-   eval pool project) is still open, and until it closes the gap is accepted only for the initial
+   eval pool project) tracks it, and until that is fixed the gap is accepted only for the initial
    read-only cases. Recording only on projects no presubmit can lease would close it. The periodic's Prow job, in `oss-test-infra`, runs daily
    ([`docs/ci-pool-projects.md`](../../docs/ci-pool-projects.md), "The replay lane"). **Not
    built:** the merge copy job and a pull request's own saved answers. The estimate the decision rests on
