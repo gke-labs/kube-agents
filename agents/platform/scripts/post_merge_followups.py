@@ -72,6 +72,10 @@ FIELD_CHARS = 200
 GIVE_UP_WINDOW = 2 * FOLLOWUP_WINDOW
 RETRY = "retry"
 FAILED = "failed"
+#: ``post_merge_stepdown.DRAFT_REFUSED_NAMES``; equal, as a test pins. A step-down's answer lists
+#: under ``draftRefused`` the pull requests the forge opened ready for review although draft mode
+#: is on, and the next attempt is told (``--draft-refused``), so it does not take them for its own.
+DRAFT_REFUSED_NAMES = ("revert", "stepDown")
 
 FOLLOWUP_COLUMNS = ("url", "repo", "number", "kind", "environment", "outcome", "outcome_at", "followup_state",
                     "followup_attempts", "followup_detail")
@@ -195,6 +199,12 @@ def _give_up(record: dict, answer: dict, comment: Comment, has_marker: HasMarker
     return "commented"
 
 
+def _draft_refused(answer: dict) -> list[str]:
+    """The names in ``answer``'s ``draftRefused`` that are :data:`DRAFT_REFUSED_NAMES`."""
+    listed = answer.get("draftRefused")
+    return [name for name in DRAFT_REFUSED_NAMES if isinstance(listed, list) and name in listed]
+
+
 def _detail(answer: dict) -> str:
     """``answer`` as ``followup_detail``: whole JSON within :data:`DETAIL_CHARS`, never cut mid-document."""
     bounded = {key: (value[:FIELD_CHARS] if isinstance(value, str) else value) for key, value in answer.items()}
@@ -205,6 +215,8 @@ def _detail(answer: dict) -> str:
         return text
     # stepDown is how the autonomy dial follows the deny rule (dial_state.step_downs).
     keep = {key: bounded[key] for key in ("action", "revert", "stepDown", "gaveUp") if isinstance(bounded.get(key), str)}
+    if _draft_refused(bounded):
+        keep["draftRefused"] = _draft_refused(bounded)
     return json.dumps({**keep, "reason": _reason(answer)}, sort_keys=True)
 
 
@@ -254,9 +266,11 @@ def run_followups(conn: sqlite3.Connection, script: SandboxScript = sandbox_scri
         else:
             base = ["--repo", record["repo"], "--number", record["number"], "--kind", record["kind"],
                     "--environment", record["environment"]]
+            draft_refused = _draft_refused(_load_detail(record["followup_detail"]))
             try:
                 if record["outcome"] == STILL_BROKEN:
-                    answer = script(STEPDOWN_SCRIPT, [*base, "--outcome", STILL_BROKEN])
+                    told = ["--draft-refused", ",".join(draft_refused)] if draft_refused else []
+                    answer = script(STEPDOWN_SCRIPT, [*base, "--outcome", STILL_BROKEN, *told])
                 else:
                     earned = ready_in(conn, repo=record["repo"], kind=record["kind"],
                                       environment=record["environment"], now=now)
@@ -275,6 +289,9 @@ def run_followups(conn: sqlite3.Connection, script: SandboxScript = sandbox_scri
                 earlier = _load_detail(record["followup_detail"]).get("revert")
                 if isinstance(earlier, str) and earlier and not answer.get("revert"):
                     answer = {**answer, "revert": earlier}
+                # So is what an earlier attempt learned about a draft the forge did not make.
+                if draft_refused and not _draft_refused(answer):
+                    answer = {**answer, "draftRefused": draft_refused}
             give_up = action == RETRY and attempts >= FOLLOWUP_ATTEMPTS
         state = FAILED if give_up else action
         if give_up and record["outcome"] == STILL_BROKEN:

@@ -166,7 +166,7 @@ func toolPolicyPlugin(permitted map[string]bool, log io.Writer, shell []string) 
 				return nil, fmt.Errorf("a tool call without a tool")
 			}
 			if !permitted[t.Name()] {
-				return nil, fmt.Errorf("tool %q %s", t.Name(), notInGrant)
+				return nil, fmt.Errorf("tool %q %w", t.Name(), errNotInGrant)
 			}
 			return nil, nil
 		},
@@ -221,6 +221,10 @@ func builtinSwitch(b *tools.BuiltinTools, name string) *bool {
 
 // notInGrant ends the plugin's own refusal.
 const notInGrant = "is not in this turn's grant"
+
+// errNotInGrant is the plugin's own refusal, which the refusal wraps so a
+// caller can test for it (readErrorClass) without reading its text.
+var errNotInGrant = errors.New(notInGrant)
 
 // refusalReasons are the refusals logRefusal names, each by a phrase of
 // its error: the plugin's, then core-agent's gate in allow mode. The

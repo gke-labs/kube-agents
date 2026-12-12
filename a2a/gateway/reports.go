@@ -25,7 +25,10 @@ import (
 // instead): the executor's session keeps what it was shown, and a later
 // turn is as likely to be about the next report, or the alert the thread
 // hangs under, as about this one; the executor's own lookup may still serve
-// it, as before this relay (a2a/docs/hermes-bridge.md).
+// it, as before this relay (a2a/docs/hermes-bridge.md). A click on a button
+// is not such a turn: it names the message it was made on, so the turn it
+// opens in a thread is under the report posted as that message, or under
+// none the gateway kept, whatever the thread's newest is (relayedReport).
 //
 // Process memory is the first read, as notifyUpdates is, and bounded. Each
 // report is also written to the session-state bucket (reportstore.go), so
@@ -43,10 +46,12 @@ import (
 // back. A new process has no such note, so the first turn in a thread after
 // a restart carries the thread's newest report once, as the bridge's own
 // lookup serves it to every reply there. A Slack DM thread has no thread
-// address, so its reports stay in memory alone, as before.
+// address, so its reports stay in memory alone, as before. A click reads
+// memory alone (byMessage): a stored row names no message, so it is never
+// the report of a click.
 //
 // A thread on the session-pod route (SessionRecord.SessionRouted) is the
-// exception to the once: every opening human turn there carries the
+// exception to the once: every opening typed turn there carries the
 // thread's newest report kept within reportRetention (current), memory
 // first and then the bucket, and neither the turn nor a steer forgets it,
 // which is what the hermes-bridge does for every reply on the platform
@@ -108,7 +113,8 @@ const (
 )
 
 // pushedReports is the cache: per conversation, its last reports in order,
-// each with the root of the task it reported on.
+// each with the root of the task it reported on and the id of the message
+// it was posted as.
 type pushedReports struct {
 	mu             sync.Mutex
 	byConversation map[string][]pushedReport
@@ -160,9 +166,9 @@ type reportHit struct {
 }
 
 type pushedReport struct {
-	root, text string
-	seq        uint64
-	postedAt   time.Time
+	root, message, text string
+	seq                 uint64
+	postedAt            time.Time
 }
 
 func (p *pushedReports) logger() *slog.Logger {
@@ -197,10 +203,11 @@ func reportWriteAddress(conversation, root string) (lib.ReportAddress, bool) {
 	return lib.ReportAddress{ChatID: key, ThreadID: key + lib.ReportReplyTaskSep + root}, true
 }
 
-// put keeps text as a report posted into conversation on root's behalf,
-// cut to the cap, forgets what the bounds no longer hold, and stores the
-// report in the bucket when there is one.
-func (p *pushedReports) put(conversation, root, text string) {
+// put keeps text as a report posted into conversation as message on root's
+// behalf, cut to the cap, forgets what the bounds no longer hold, and stores
+// the report in the bucket when there is one. The stored row names no
+// message.
+func (p *pushedReports) put(conversation, root, message, text string) {
 	if len(text) > lib.PushedReportTextCap {
 		// truncateRunes appends its one-rune mark, so the budget leaves room
 		// for it as well as the note.
@@ -208,7 +215,7 @@ func (p *pushedReports) put(conversation, root, text string) {
 	}
 	postedAt := p.clock()
 	p.mu.Lock()
-	p.keepLocked(conversation, root, text, postedAt)
+	p.keepLocked(conversation, root, message, text, postedAt)
 	p.mu.Unlock()
 	if p.durable == nil {
 		return
@@ -235,14 +242,16 @@ func (p *pushedReports) put(conversation, root, text string) {
 }
 
 // keepLocked appends a report to conversation's and forgets what the bounds
-// no longer hold, returning the report's number. Under p.mu.
-func (p *pushedReports) keepLocked(conversation, root, text string, postedAt time.Time) uint64 {
+// no longer hold, returning the report's number. message is the id of the
+// message the report was posted as; "" for a row read back from the bucket,
+// which names none. Under p.mu.
+func (p *pushedReports) keepLocked(conversation, root, message, text string, postedAt time.Time) uint64 {
 	if p.byConversation == nil {
 		p.byConversation = map[string][]pushedReport{}
 	}
 	posts, known := p.byConversation[conversation]
 	p.seq++
-	posts = append(posts, pushedReport{root: root, text: text, seq: p.seq, postedAt: postedAt})
+	posts = append(posts, pushedReport{root: root, message: message, text: text, seq: p.seq, postedAt: postedAt})
 	p.bytes += len(text)
 	if len(posts) > pushedReportsPerConversation {
 		p.bytes -= len(posts[0].text)
@@ -300,7 +309,27 @@ func (p *pushedReports) latestOrStored(conversation string) (string, uint64, boo
 		newest := posts[len(posts)-1]
 		return newest.text, newest.seq, true
 	}
-	return rec.Text, p.keepLocked(conversation, rec.Root, rec.Text, rec.PostedAt), true
+	return rec.Text, p.keepLocked(conversation, rec.Root, "", rec.Text, rec.PostedAt), true
+}
+
+// byMessage is the report kept for conversation that was posted as message
+// (the newest, when an edit put a later report on the same message), and
+// that report's number, for forgetThrough: what a click on a button of that
+// message is under. An empty message names none. Memory alone is read: a
+// stored row names no message, and a row read back is kept under none.
+func (p *pushedReports) byMessage(conversation, message string) (string, uint64, bool) {
+	if message == "" {
+		return "", 0, false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	posts := p.byConversation[conversation]
+	for i := len(posts) - 1; i >= 0; i-- {
+		if posts[i].message == message {
+			return posts[i].text, posts[i].seq, true
+		}
+	}
+	return "", 0, false
 }
 
 // current is the newest report kept for a session-routed thread posted
@@ -508,8 +537,8 @@ func (p *pushedReports) noteConsumedLocked(conversation string, through time.Tim
 }
 
 // forgetThrough drops the reports kept for conversation up to and including
-// the one numbered seq: the ones a turn read (latest), once that turn is on
-// the bus. A report kept since the read has a higher number and stays for
+// the one numbered seq: the ones a turn read (latest, byMessage), once that
+// turn is on the bus. A report kept since the read has a higher number and stays for
 // the next turn, whether or not the cap evicted older reports in between.
 // The newest posting time dropped is noted (consumed), so the bucket's copy
 // of what was dropped is not read back.
@@ -616,13 +645,37 @@ func (p *pushedReports) byRootOrStored(conversation, root string) (string, bool)
 // byRootOrStored): by the chain's root for a turn naming a task, the root a
 // console report is stored under.
 //
+// A click in a chat thread (click, with clicked the id of the message it
+// was made on) is under the report kept as that message and no other, so
+// that the letter of its reply ("apply Option B") is read against the
+// report of the clicked message. Memory alone is read for it (byMessage):
+// a stored row names no message, so the bucket is not read for a click, on
+// either route. The number returned is the clicked report's, so the forget
+// once the click is on the bus drops that report and the older ones, and a
+// newer one stays; on the session-pod route the number is 0, as for every
+// turn there. With no report kept as that message (an alert's triage, which
+// the route does not keep; one forgotten, or lost to a restart) the click
+// carries none, the thread's kept reports stay for the next typed turn, and
+// on the platform route the executor's own lookup reads the report stored
+// for the thread: the alert's triage, in an alert's thread (a session pod
+// has no lookup). An incident option's click that finds a task running
+// opens no turn: it is refused (routeTurn).
+//
 // A thread on the session-pod route (rec.SessionRouted) is under its newest
-// report within reportRetention on every turn (current), and the number is
-// 0, so the turn forgets nothing: the pod frames a report once per context.
-func (g *Gateway) relayedReport(rec *SessionRecord, replyTo string) (lib.PushedReport, uint64, bool) {
+// report within reportRetention on every typed turn (current), and the
+// number is 0, so the turn forgets nothing: the pod frames a report once
+// per context.
+func (g *Gateway) relayedReport(rec *SessionRecord, replyTo string, click bool, clicked string) (lib.PushedReport, uint64, bool) {
 	if replyTo == "" {
 		if !lib.ThreadKeyedConversation(rec.Key) {
 			return lib.PushedReport{}, 0, false
+		}
+		if click {
+			text, seq, ok := g.reports.byMessage(rec.Key, clicked)
+			if rec.SessionRouted {
+				seq = 0
+			}
+			return lib.PushedReport{Text: text}, seq, ok
 		}
 		if rec.SessionRouted {
 			text, ok := g.reports.current(rec.Key)

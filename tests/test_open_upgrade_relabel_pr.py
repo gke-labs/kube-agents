@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -31,6 +32,7 @@ COPIED = (
 )
 SCRIPT = "scripts/release/open_upgrade_relabel_pr.sh"
 BRANCH = "relabel-upgrade-table/pending"
+FRAGMENTS = "docs/upgrade-pending"
 ISOLATED_ENV_VARS = ("GIT_USER_NAME", "GIT_USER_EMAIL", "STUB_OPEN_PR")
 # The template the review bot holds every description to. The body the script writes is read
 # against the repository's own copy, so a section added there fails here until the script answers it.
@@ -81,6 +83,14 @@ class OpenUpgradeRelabelPrTest(unittest.TestCase):
         clean.update(PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}", RELEASE_VERSION=version, **env)
         return subprocess.run(["bash", SCRIPT], cwd=self.repo.root, capture_output=True, text=True, env=clean)
 
+    def add_fragment(self, message: str, change: str) -> str:
+        """Commit a fragment (docs/upgrade-pending/<slug>.yaml) for `change`, a change that has not shipped."""
+        slug = re.sub(r"[^a-z0-9]+", "-", change.lower()).strip("-")
+        path = self.repo.root / FRAGMENTS / f"{slug}.yaml"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"change: {json.dumps(change)}\nmeets: \"x\"\n", encoding="utf-8")
+        return self.repo.commit(message)
+
     def calls(self) -> list[str]:
         return self.log.read_text(encoding="utf-8").splitlines()
 
@@ -94,17 +104,17 @@ class OpenUpgradeRelabelPrTest(unittest.TestCase):
             check=True, capture_output=True, text=True,
         ).stdout.splitlines()
 
-    def test_a_shipped_pending_row_is_pushed_and_a_pull_request_opened(self):
-        self.repo.commit("feat: shipped", row=row("pending", "a shipped change"))
+    def test_a_shipped_fragment_is_pushed_and_a_pull_request_opened(self):
+        self.add_fragment("feat: shipped", "a shipped change")
         self.repo.tag("1.0.0")
-        self.repo.commit("feat: not yet", row=row("pending", "an unshipped change"))
+        self.add_fragment("feat: not yet", "an unshipped change")
         result = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(self.origin_has(f"refs/heads/{BRANCH}"))
         pushed = subprocess.run(["git", "--git-dir", str(self.origin), "show", f"{BRANCH}:{PAGE}"],
                                 check=True, capture_output=True, text=True).stdout
-        self.assertIn("| 1.0.0   | a shipped change | x |", pushed)
-        self.assertIn("| pending | an unshipped change | x |", pushed)
+        self.assertIn("| 1.0.0 | a shipped change | x |", pushed)
+        self.assertNotIn("an unshipped change", pushed)  # still a fragment: no release contains it
         self.assertEqual(
             self.origin_commit_identity(),
             [
@@ -118,7 +128,7 @@ class OpenUpgradeRelabelPrTest(unittest.TestCase):
         self.assertEqual(len(create), 1, self.calls())
         self.assertIn("--base main", create[0])
         self.assertIn(f"--head {BRANCH}", create[0])
-        self.assertIn("relabel the pending rows 1.0.0 shipped", create[0])
+        self.assertIn("move the pending rows 1.0.0 shipped into the table", create[0])
         self.assertNotIn("fixing main's Documentation Checks", create[0])
         self.assertIn("`a shipped change` → 1.0.0", self.log.read_text(encoding="utf-8"))
         self.assertTrue(any(c.startswith("npx --yes prettier@3.9.6 --write") for c in self.calls()))
@@ -136,7 +146,7 @@ class OpenUpgradeRelabelPrTest(unittest.TestCase):
         return self.body_given_to("gh pr create")
 
     def test_the_body_answers_every_section_of_the_pull_request_template(self):
-        self.repo.commit("feat: shipped", row=row("pending", "a shipped change"))
+        self.add_fragment("feat: shipped", "a shipped change")
         self.repo.tag("1.0.0")
         result = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -154,7 +164,7 @@ class OpenUpgradeRelabelPrTest(unittest.TestCase):
                 self.assertTrue(after and not HEADING_RE.match(after[0]), f"{heading} is left empty")
 
     def test_the_body_says_the_page_was_not_live_tested_and_ticks_the_ux_box(self):
-        self.repo.commit("feat: shipped", row=row("pending", "a shipped change"))
+        self.add_fragment("feat: shipped", "a shipped change")
         self.repo.tag("1.0.0")
         result = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -163,11 +173,24 @@ class OpenUpgradeRelabelPrTest(unittest.TestCase):
         after_live = [line for line in body[body.index(LIVE_VALIDATION_HEADING) + 1:] if line.strip()]
         self.assertTrue(after_live[0].startswith(NOT_LIVE_TESTED_PREFIX), after_live[0])
 
+    def test_the_self_review_names_every_path_the_commit_may_hold(self):
+        self.add_fragment("feat: shipped", "a shipped change")
+        self.repo.tag("1.0.0")
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        body = self.opened_body()
+        after = [line for line in body[body.index("## Self-Review") + 1:] if line.strip()]
+        for path in ("the breaking-changes table", "docs/upgrade-pending/", "docs/upgrade-table-traces.txt"):
+            with self.subTest(path=path):
+                self.assertIn(path, after[0])
+
     def test_a_later_release_rewrites_the_open_pull_requests_title_and_description(self):
-        self.repo.commit("feat: first", row=row("pending", "the first change"))
+        self.add_fragment("feat: first", "the first change")
         self.repo.tag("1.0.0")
         self.assertEqual(self.run_script("1.0.0").returncode, 0)
-        self.repo.commit("feat: second", row=row("pending", "the second change"))
+        # The release job runs from a fresh clone of main, where the first fragment is still unmoved.
+        self.repo.git("checkout", "-q", "main")
+        self.add_fragment("feat: second", "the second change")
         self.repo.tag("1.1.0")
         self.log.write_text("", encoding="utf-8")
         result = self.run_script("1.1.0", STUB_OPEN_PR="42")
@@ -175,7 +198,7 @@ class OpenUpgradeRelabelPrTest(unittest.TestCase):
         edit = [c for c in self.calls() if c.startswith("gh pr edit")]
         self.assertEqual(len(edit), 1, self.calls())
         self.assertIn("gh pr edit 42 ", edit[0])
-        self.assertIn("relabel the pending rows 1.0.0, 1.1.0 shipped", edit[0])
+        self.assertIn("move the pending rows 1.0.0, 1.1.0 shipped into the table", edit[0])
         body = self.body_given_to("gh pr edit")
         self.assertIn("- `the first change` → 1.0.0", body)
         self.assertIn("- `the second change` → 1.1.0", body)
@@ -183,7 +206,7 @@ class OpenUpgradeRelabelPrTest(unittest.TestCase):
         self.assertFalse(any(c.startswith("gh pr create") for c in self.calls()))
 
     def test_prettier_from_npm_never_sees_the_token(self):
-        self.repo.commit("feat: shipped", row=row("pending", "a shipped change"))
+        self.add_fragment("feat: shipped", "a shipped change")
         self.repo.tag("1.0.0")
         result = self.run_script(GH_TOKEN="a-test-token")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -191,7 +214,7 @@ class OpenUpgradeRelabelPrTest(unittest.TestCase):
         self.assertNotIn("a-test-token", self.log.read_text(encoding="utf-8"))
 
     def test_nothing_to_relabel_pushes_nothing_and_opens_nothing(self):
-        self.repo.commit("feat: not yet", row=row("pending", "an unshipped change"))
+        self.add_fragment("feat: not yet", "an unshipped change")
         self.repo.tag("1.0.0", "HEAD~1")
         result = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -200,7 +223,7 @@ class OpenUpgradeRelabelPrTest(unittest.TestCase):
         self.assertEqual(self.calls(), [])
 
     def test_a_re_run_updates_the_open_pull_request_rather_than_opening_another(self):
-        self.repo.commit("feat: shipped", row=row("pending", "a shipped change"))
+        self.add_fragment("feat: shipped", "a shipped change")
         self.repo.tag("1.0.0")
         result = self.run_script(STUB_OPEN_PR="4242")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -209,23 +232,23 @@ class OpenUpgradeRelabelPrTest(unittest.TestCase):
         self.assertFalse(any(c.startswith("gh pr create") for c in self.calls()))
 
     def test_a_later_release_names_each_rows_own_release_and_reuses_the_branch(self):
-        """A row 1.0.0 shipped, still pending because its relabel has not merged, keeps 1.0.0 when 1.1.0's
-        run relabels it with a row 1.1.0 shipped, and the run reuses the one branch."""
-        self.repo.commit("feat: first", row=row("pending", "a first change"))
+        """A fragment 1.0.0 shipped, still in place because its relabel has not merged, keeps 1.0.0 when
+        1.1.0's run moves it with a fragment 1.1.0 shipped, and the run reuses the one branch."""
+        self.add_fragment("feat: first", "a first change")
         self.repo.tag("1.0.0")
-        self.repo.commit("feat: second", row=row("pending", "a second change"))
+        self.add_fragment("feat: second", "a second change")
         self.repo.tag("1.1.0")
         result = self.run_script(version="1.1.0")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(self.origin_has(f"refs/heads/{BRANCH}"))
         create = [c for c in self.calls() if c.startswith("gh pr create")]
-        self.assertIn("relabel the pending rows 1.0.0, 1.1.0 shipped", create[0])
+        self.assertIn("move the pending rows 1.0.0, 1.1.0 shipped into the table", create[0])
         log = self.log.read_text(encoding="utf-8")
         self.assertIn("`a first change` → 1.0.0", log)
         self.assertIn("`a second change` → 1.1.0", log)
 
     def test_a_change_cell_with_a_code_span_is_fenced_with_two_backticks(self):
-        self.repo.commit("feat: code", row=row("pending", "the `spec.mode` field moves"))
+        self.add_fragment("feat: code", "the `spec.mode` field moves")
         self.repo.tag("1.0.0")
         self.run_script()
         self.assertIn("- `` the `spec.mode` field moves `` → 1.0.0", self.log.read_text(encoding="utf-8"))
@@ -254,7 +277,7 @@ class OpenUpgradeRelabelPrTest(unittest.TestCase):
     def test_a_staged_file_outside_the_relabels_own_stops_the_commit(self):
         """The commit takes the whole index, so a file staged by anything but the relabel stops the run
         instead of riding into the bot's pull request."""
-        self.repo.commit("feat: shipped", row=row("pending", "a shipped change"))
+        self.add_fragment("feat: shipped", "a shipped change")
         self.repo.tag("1.0.0")
         stray = self.repo.root / "stray.txt"
         stray.write_text("not the relabel's\n", encoding="utf-8")
@@ -271,7 +294,7 @@ class OpenUpgradeRelabelPrTest(unittest.TestCase):
         self.assertEqual(self.calls(), [])
 
     def test_commit_identity_ignores_caller_git_env_and_honours_git_user_overrides(self):
-        self.repo.commit("feat: shipped", row=row("pending", "a shipped change"))
+        self.add_fragment("feat: shipped", "a shipped change")
         self.repo.tag("1.0.0")
         self.repo.git("config", "author.name", "wrong-config-author")
         self.repo.git("config", "committer.email", "wrong-config@example.invalid")

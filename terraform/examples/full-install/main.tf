@@ -351,8 +351,8 @@ locals {
   # Mirrored image overrides for helm_release.cert_manager below. Destination
   # names follow images.json (<prefix>/<name>:<tag>) — the contract
   # `make mirror-images` writes. The tag stays the chart's own appVersion,
-  # which is what images.json pins for the cert-manager entries. Empty when not mirroring,
-  # so a default install's release values are byte-identical.
+  # which is the tag half of what images.json pins for the cert-manager
+  # entries. Empty when not mirroring.
   cert_manager_mirror_values = local.third_party_registry == "" ? [] : [yamlencode({
     image      = { repository = "${local.third_party_registry}/cert-manager-controller" }
     webhook    = { image = { repository = "${local.third_party_registry}/cert-manager-webhook" } }
@@ -361,6 +361,42 @@ locals {
     startupapicheck = {
       image = { repository = "${local.third_party_registry}/cert-manager-startupapicheck" }
     }
+  })]
+
+  # The cert-manager pins of images.json (tag@sha256:<digest>), by entry name.
+  # The file is read by its path inside this repository or a release bundle,
+  # as the chart is below.
+  images_inventory_repo_path  = "images.json"
+  cert_manager_name_prefix    = "cert-manager-"
+  cert_manager_version_prefix = "v"
+  cert_manager_pins = {
+    for image in jsondecode(file("${path.module}/../../../${local.images_inventory_repo_path}")).images :
+    trimprefix(image.name, local.cert_manager_name_prefix) => image.tag
+    if startswith(image.name, local.cert_manager_name_prefix)
+  }
+
+  # The pins as helm_release.cert_manager's image tags, so each cert-manager
+  # image is pulled by tag and digest together: the chart joins repository and
+  # tag with a colon, and the kubelet resolves the digest. Empty in two cases,
+  # where the chart keeps its own tag (its appVersion):
+  #   - on a mirrored install, as every other third-party image is pulled from
+  #     a mirror by tag alone: a copy made with `docker` has another digest;
+  #   - when cert_manager_version names another version than the pins do. The
+  #     digests are those of one version's images, and no other version has
+  #     pins in images.json. Helm fetches the same chart for 1.2.3 as for
+  #     v1.2.3, so the two are compared without that prefix.
+  cert_manager_pin_values = (
+    local.third_party_registry != "" ||
+    anytrue([
+      for pin in values(local.cert_manager_pins) :
+      trimprefix(split("@", pin)[0], local.cert_manager_version_prefix) != trimprefix(var.cert_manager_version, local.cert_manager_version_prefix)
+    ])
+    ) ? [] : [yamlencode({
+      image           = { tag = local.cert_manager_pins["controller"] }
+      webhook         = { image = { tag = local.cert_manager_pins["webhook"] } }
+      cainjector      = { image = { tag = local.cert_manager_pins["cainjector"] } }
+      acmesolver      = { image = { tag = local.cert_manager_pins["acmesolver"] } }
+      startupapicheck = { image = { tag = local.cert_manager_pins["startupapicheck"] } }
   })]
 
   # Whether the CR this composition renders will say the drift detector is on,
@@ -476,6 +512,17 @@ check "unmirrored_third_party_images" {
   assert {
     condition     = trimsuffix(var.image_registry, "/") == "" || local.third_party_registry != ""
     error_message = "var.image_registry is set (${var.image_registry}), but var.third_party_image_registry is empty. Third-party images (cert-manager, LiteLLM, fluent-bit, the NATS bus, the GitHub token minter and Hindsight) will still be pulled from their upstream public registries. If this cluster is restricted or air-gapped, set var.third_party_image_registry (commonly the same prefix) to pull third-party images from your mirror too."
+  }
+}
+
+# A warning rather than a precondition: a release install with another image
+# tag still works, by tag. The chart pins the shipped profiles' persona and
+# worker images by the digests the release recorded only when the image tag is
+# the chart's appVersion (kube-agents.profileImage); image_tag is that tag.
+check "profile_images_pinned_by_digest" {
+  assert {
+    condition     = !local.kube_agents_chart_has_digests || contains(["", local.kube_agents_chart_app_version], var.image_tag)
+    error_message = "var.image_tag is ${var.image_tag}, but this chart is release ${local.kube_agents_chart_app_version} and records that release's profile image digests. The shipped profiles' persona and worker images will render by tag, not by digest. Set image_tag = \"${local.kube_agents_chart_app_version}\" to pin them."
   }
 }
 
@@ -1104,8 +1151,9 @@ resource "google_pubsub_subscription_iam_member" "stockout_agent_viewer" {
 # output.cert_manager_helm_release, which a pipeline that installs the charts
 # itself (install_helm_releases = false) reads. Helm deep-merges the docs in
 # order, so the mirror overrides (second doc, present only on a mirrored
-# install) reach the image repositories without disturbing the resource
-# patches here.
+# install) reach the image repositories, and the pins (second doc on an
+# install that is not mirrored, at the version the pins name) reach the image
+# tags, without disturbing the resource patches here.
 locals {
   cert_manager_helm_values = concat([yamlencode({
     # cert-manager 1.15+'s spelling; 1.14 and earlier called it installCRDs.
@@ -1129,7 +1177,7 @@ locals {
     webhook = {
       resources = local.cert_manager_resources
     }
-  })], local.cert_manager_mirror_values)
+  })], local.cert_manager_mirror_values, local.cert_manager_pin_values)
 }
 
 # cert-manager, the certificate source for the operator's admission webhooks.
@@ -1189,6 +1237,11 @@ locals {
   # The chart's own version, which the release states so the provider never
   # infers it (see helm_release.kube_agents) and the output hands on.
   kube_agents_chart_version = yamldecode(file("${local.kube_agents_chart_dir}/Chart.yaml")).version
+  # The chart's appVersion, and whether the chart records its release's
+  # profile image digests (the release stamp writes release-digests.yaml; a
+  # checkout of main has none). Read by check.profile_images_pinned_by_digest.
+  kube_agents_chart_app_version = tostring(yamldecode(file("${local.kube_agents_chart_dir}/Chart.yaml")).appVersion)
+  kube_agents_chart_has_digests = fileexists("${local.kube_agents_chart_dir}/release-digests.yaml")
 
   kube_agents_helm_values = [yamlencode({
     # Reaches every image this release pulls, including the two the chart
