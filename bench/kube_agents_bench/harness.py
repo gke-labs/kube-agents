@@ -819,6 +819,8 @@ _PF_PROCESSES: dict[int, subprocess.Popen[bytes]] = {}
 # aimed where it wants.
 _PF_TARGETS: dict[int, str] = {}
 _PF_PORT_LOCKS: dict[int, threading.Lock] = {}
+# Every port this process has spawned a forward on, live or not.
+_PF_SPAWNED: set[int] = set()
 _PF_LOG_DIR: Path | None = None
 # True while _PF_LOG_DIR is this process's own temp directory, and therefore
 # ours to delete. Under ARTIFACTS it is Prow's, and deleting it at exit would
@@ -927,6 +929,24 @@ def _refuse_foreign_listener(local_port: int) -> None:
             )
 
 
+def _door_request_refusal(port: int) -> str | None:
+    """Why a request to ``port`` must not be sent (:data:`inject.LOOPBACK_GUARD`),
+    or ``None``.
+
+    Only a token door's port this process once forwarded is guarded: once
+    that forward is gone, whatever answers there is not this run's tunnel,
+    and every request carries the door's token.
+    """
+    with _PF_LOCK:
+        if port not in _PF_SPAWNED:
+            return None
+    try:
+        _refuse_foreign_listener(port)
+    except _ForeignListener:
+        return f"port {port}: this run's port-forward there is gone, so the request was not sent"
+    return None
+
+
 def _refused_listener(exc: BaseException) -> bool:
     """Whether ``exc`` was raised, directly or as a cause, by :func:`_refuse_foreign_listener`."""
     seen: BaseException | None = exc
@@ -943,6 +963,7 @@ def _cleanup_port_forwards() -> None:
     global _PF_LOG_DIR
     with _PF_LOCK:
         _PF_TARGETS.clear()
+        _PF_SPAWNED.clear()
         while _PF_PROCESSES:
             port, proc = _PF_PROCESSES.popitem()
             if proc.poll() is None:
@@ -1230,6 +1251,7 @@ def _ensure_port_forward(
         with _PF_LOCK:
             _PF_PROCESSES[local_port] = proc
             _PF_TARGETS[local_port] = cmd[2]
+            _PF_SPAWNED.add(local_port)
 
         try:
             deadline = time.monotonic() + 15
@@ -1282,7 +1304,8 @@ def _reset_port_forward(
 
     A forward this process did not spawn is left alone (nothing is registered
     to kill), and the re-establish is then a no-op -- someone else owns the
-    tunnel and terminating it is not ours to do.
+    tunnel and terminating it is not ours to do -- or, on a token door's
+    port, refused (:func:`_refuse_foreign_listener`).
 
     Raises:
         RuntimeError: The replacement forward could not be established.
@@ -3827,6 +3850,8 @@ class _InjectPlantTransport:
                 respawn(reset=True)
                 _read_conversation(base_url, token, conversation, respawn)
                 break
+            except _ForeignListener as exc:
+                raise planted_report.PlantUnavailable(str(exc)) from exc
             except (RuntimeError, inject.InjectUnavailable) as exc:
                 if self._clock() >= deadline:
                     raise planted_report.PlantUnavailable(
@@ -3970,7 +3995,8 @@ def _transport_retrying(
     :data:`_MAX_TRANSPORT_FAILURES` attempts in all, a failure the retry set
     does not cover raised at once, a standby's Retry-After waited first, and
     ``respawn(reset=True, after_standby=...)`` before each retry (a respawn
-    that fails is counted, not raised: the ceiling ends it). ``on_failure``
+    that fails is counted, not raised: the ceiling ends it; a refused port
+    ends it at once). ``on_failure``
     sees each failure before it is counted.
     """
     failures = 0
@@ -4768,6 +4794,7 @@ class KubeAgentsHarness(AgentHarness):
         from kube_agents_bench.cancel import install_cancel_scoring_guard
 
         install_cancel_scoring_guard()
+        inject.LOOPBACK_GUARD = _door_request_refusal
 
     # The purge's floor (:func:`_pod_start`), set by :meth:`run`; ``None`` for
     # a run that could not read it, or an ``_execute`` called without ``run``.
