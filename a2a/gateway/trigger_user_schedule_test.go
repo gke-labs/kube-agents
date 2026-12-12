@@ -292,6 +292,12 @@ func TestAUserSchedulesRunsChildCarriesTheCreatorAndTheSchedule(t *testing.T) {
 	if strings.Contains(string(childEnv.Authority), `"interactive"`) {
 		t.Fatalf("the child's block names interactive: %s", childEnv.Authority)
 	}
+	// The block's requester stays the trigger's, so the dispatcher reads the
+	// child as below an unattended run (unattendedChainChild) and mints it no
+	// repository-read credential, as below a built-in schedule's run.
+	if backend, err := capability.RequesterBackendFromAuthority(childEnv.Authority); err != nil || backend != capability.TriggerRequesterBackend {
+		t.Fatalf("the child's block requester backend = %q, %v; want %q", backend, err, capability.TriggerRequesterBackend)
+	}
 }
 
 // runClaimsFor below a user run: the creator and the schedule, never

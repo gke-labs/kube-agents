@@ -4,7 +4,7 @@ The persona of the `project-planner` AgentProfile: a read-only profile that a ch
 
 It's published as the `persona-project-planner` image (`a2a/Dockerfile.persona-project-planner`): this directory under `/files`, on the base image that `images.json` pins for the persona images, as `persona-cluster`, `persona-tse` and `persona-fleet-audit` are. The chart renders the profile when `profiles.projectPlanner.enabled` is set (`charts/kube-agents/README.md`).
 
-`persona.yaml` declares the answer's opening lines (`answer.opensWith`): the three verdict lines `instructions.md` tells the model to start with. The worker withholds a reply that opens any other way, so working written ahead of the answer never reaches the asker (see `answer.opensWith` in the [persona format](../../../a2a/lib/persona/README.md)). `project_planner_persona_test.go` keeps the list and the verdict lines the same. A harness image older than the field refuses the persona at load, so move the persona and harness images together.
+`persona.yaml` declares the answer's opening lines (`answer.opensWith`): the lines `instructions.md` tells the model to start with, which are a question's three verdict lines, the weekly review's digest header, `[SILENT]` and its failure line, and a record proposal's two openings. The worker withholds a reply that opens any other way, so working written ahead of the answer never reaches the asker (see `answer.opensWith` in the [persona format](../../../a2a/lib/persona/README.md)). `project_planner_persona_test.go` keeps the list and those lines the same. A harness image older than the field refuses the persona at load, so move the persona and harness images together.
 
 `skills_manifest.sha256` is this directory's content manifest, which the profile worker checks the image's files against at start ([Content manifest](../../../a2a/lib/persona/README.md#content-manifest)). After changing any file here, run `make persona-manifests` (or `make docs-generate`, which runs it) from the repository root; `a2a/cmd/persona`'s tests fail until the manifest matches.
 
@@ -12,6 +12,8 @@ It's published as the `persona-project-planner` image (`a2a/Dockerfile.persona-p
 
 - [`skills/version-control/`](skills/version-control/SKILL.md) is a copy of the cluster persona's skill, `SKILL.md` and `scripts/vcs.py`, byte for byte. `a2a/lib/persona/coreagent/project_planner_persona_test.go` holds the copy to its source. The instructions forbid its write verbs. The broker refuses them unless the task's credential carries the change permit.
 - [`skills/project-records/`](skills/project-records/SKILL.md) is the persona's own: where the GitOps repository keeps decision and lesson records and how to read their status.
+- [`skills/project-review/`](skills/project-review/SKILL.md) is the weekly review a built-in schedule runs: what to look for, the digest's shape, and `scripts/planner_state.py`, which keeps the review's state in the audit-report store between runs and holds the digest's caps. Its tests are in `agents/project-planner/scripts/`, outside the image.
+- [`skills/record-proposal/`](skills/record-proposal/SKILL.md) answers a person who asks for a record: the ready-to-commit file, its path and a GitHub new-file link on the project repository, from `planner_state.py proposal`. The person opens the pull request; the persona writes nothing.
 
 ## What it needs before it runs
 

@@ -29,8 +29,9 @@ var projectPlannerVendored = map[string]string{
 }
 
 // The persona loads and renders for core-agent with read_file and shell
-// alone (no web search, no MCP server), its two skills, and no parameters:
-// a consult names no target.
+// alone (no web search, no MCP server), its four skills, and one optional
+// parameter, dry_run, which the review's canary sets: a consult names no
+// target, and neither does the weekly review.
 func TestTheProjectPlannerPersonaRendersWhole(t *testing.T) {
 	p := load(t, projectPlannerPersonaDir)
 	grantsExactly(t, renderShipped(t, p), persona.ToolReadFile, persona.ToolShell)
@@ -39,11 +40,11 @@ func TestTheProjectPlannerPersonaRendersWhole(t *testing.T) {
 		skills = append(skills, s.Name)
 	}
 	slices.Sort(skills)
-	if want := []string{"project-records", "version-control"}; !slices.Equal(skills, want) {
+	if want := []string{"project-records", "project-review", "record-proposal", "version-control"}; !slices.Equal(skills, want) {
 		t.Errorf("skills = %v, want %v", skills, want)
 	}
-	if len(p.Manifest.Parameters) != 0 {
-		t.Errorf("parameters = %+v, want none", p.Manifest.Parameters)
+	if ps := p.Manifest.Parameters; len(ps) != 1 || ps[0].Name != "dry_run" || ps[0].Required {
+		t.Errorf("parameters = %+v, want dry_run alone, not required", ps)
 	}
 	if len(p.MCP.Servers) != 0 {
 		t.Errorf("MCP servers = %v, want none", p.MCP.Servers)
@@ -112,25 +113,121 @@ func TestTheProjectPlannerPersonaNamesNoPlatformHomeOrCluster(t *testing.T) {
 	}
 }
 
+// The weekly review and the chat proposal keep the lines that hold them to
+// no write (a person commits a proposed record) and keep a candidate
+// in the digest to its links and label.
+func TestTheProjectPlannerReviewAndProposalSkillsWriteNothing(t *testing.T) {
+	p := load(t, projectPlannerPersonaDir)
+	text := map[string]string{}
+	for _, s := range p.Skills {
+		for _, f := range s.Files {
+			if persona.IsMarkdown(f.Path) {
+				text[s.Name] += string(f.Data)
+			}
+		}
+	}
+	for name, lines := range map[string][]string{
+		"project-review": {
+			"answer exactly `[SILENT]`",
+			"Never quote, paraphrase or draft the record it would become",
+			"python3 \"$S\" save --file state.json --digest digest.md",
+		},
+		"record-proposal": {
+			"Never push, publish, branch, commit, or open, comment on or update a pull request or an issue",
+			"The script writes nothing.",
+			"Never put this in the weekly digest.",
+		},
+	} {
+		for _, line := range lines {
+			if !strings.Contains(text[name], line) {
+				t.Errorf("%s no longer says %q", name, line)
+			}
+		}
+	}
+	for _, name := range []string{"project-review", "record-proposal"} {
+		for _, verb := range []string{"\" publish", "\" commit", "proposal create", "issue comment", "\" branch "} {
+			if strings.Contains(text[name], verb) {
+				t.Errorf("%s names the write verb %q", name, verb)
+			}
+		}
+	}
+}
+
+// A review that couldn't read what it needs says so with its declared failure
+// opening, and is never mistaken for a quiet week: [SILENT] is for a review
+// whose reads all worked. A record proposal, which a chat task follows without
+// the review's steps, locates the script itself.
+func TestTheProjectPlannerReviewSaysWhenItWasBlind(t *testing.T) {
+	p := load(t, projectPlannerPersonaDir)
+	text := map[string]string{}
+	for _, s := range p.Skills {
+		for _, f := range s.Files {
+			if persona.IsMarkdown(f.Path) {
+				text[s.Name] += string(f.Data)
+			}
+		}
+	}
+	review := text["project-review"]
+	for _, sentence := range strings.SplitAfter(review, ". ") {
+		blind := strings.Contains(sentence, "refuses any read") || strings.Contains(sentence, "If a clone fails") ||
+			strings.Contains(sentence, "store didn't answer") || strings.Contains(sentence, "couldn't read")
+		if blind && !strings.Contains(review[strings.Index(review, sentence):], "`Project review failed:`") {
+			t.Errorf("project-review sends a blind review nowhere: %q", sentence)
+		}
+	}
+	for _, line := range []string{
+		"If a clone fails, or the forge refuses any read this review makes",
+		"answer with one line that starts `Project review failed:` and names what couldn't be read",
+		"A blind review never answers `[SILENT]`",
+		"If every read worked and there are no items",
+		"answer with one line that starts `Project review failed:` and says the review couldn't read or keep its state",
+	} {
+		if !strings.Contains(review, line) {
+			t.Errorf("project-review no longer says %q", line)
+		}
+	}
+	if strings.Contains(review, "If there are no items, or") {
+		t.Error("project-review answers [SILENT] on no items without asking whether its reads worked")
+	}
+	if !strings.Contains(text["record-proposal"], "set `S` to the absolute path of `../project-review/scripts/planner_state.py`") {
+		t.Error("record-proposal runs \"$S\" without setting it; a chat task never follows the review's steps")
+	}
+	for _, id := range []string{"LES-2026-NNN", "DEC-2026-NNN"} {
+		if strings.Contains(text["record-proposal"], id) {
+			t.Errorf("record-proposal fixes the year in %s; the id takes the year of today's date", id)
+		}
+	}
+}
+
 // The answer contract (persona.yaml's answer.opensWith) and the verdict lines
 // the instructions tell the model to open with are the same set, both ways:
 // a verdict line the contract lacks would have every answer that uses it
 // withheld, and an opening the instructions never name would let a reply
 // through that no rule asks for. Each verdict line, written as the
-// instructions show it (bold and quoted), opens as declared. A second answer
-// shape with its own openings (a scheduled review's, say) adds its opening
-// line here as well, or the both-ways compare fails.
+// instructions show it (bold and quoted), opens as declared. Each answer
+// shape with its own openings has its own lead sentence, counted below, or
+// the both-ways compare fails.
 func TestTheProjectPlannerAnswerContractMatchesItsVerdictLines(t *testing.T) {
 	p := load(t, projectPlannerPersonaDir)
 	if p.Manifest.Answer == nil {
 		t.Fatal("persona.yaml declares no answer contract")
 	}
-	const lead = "Start with one line: "
-	i := strings.Index(p.Instructions, lead)
-	if i < 0 {
-		t.Fatalf("instructions no longer say %q", lead)
+	// A question's answer, then each other kind of task's: the weekly review
+	// and a record proposal.
+	var lines []string
+	for lead, want := range map[string]int{"Start with one line: ": 1, "Its answer starts with one line: ": 2} {
+		rest := p.Instructions
+		for n := 0; n < want; n++ {
+			i := strings.Index(rest, lead)
+			if i < 0 {
+				t.Fatalf("instructions say %q %d times, want %d", lead, n, want)
+			}
+			var line string
+			line, rest, _ = strings.Cut(rest[i+len(lead):], "\n")
+			lines = append(lines, line)
+		}
 	}
-	line, _, _ := strings.Cut(p.Instructions[i+len(lead):], "\n")
+	line := strings.Join(lines, " ")
 	var verdicts, openings []string
 	for _, part := range strings.Split(line, "**")[1:] {
 		if !strings.HasPrefix(part, "\"") || !strings.HasSuffix(part, "\"") {
@@ -151,5 +248,37 @@ func TestTheProjectPlannerAnswerContractMatchesItsVerdictLines(t *testing.T) {
 	slices.Sort(want)
 	if !slices.Equal(got, want) {
 		t.Errorf("answer.opensWith = %q, want the instructions' verdict lines %q (from %q)", p.Manifest.Answer.OpensWith, openings, verdicts)
+	}
+}
+
+// The skills state the openings the answer contract declares, word for word:
+// a skill that told the model to open `Proposed record:` would have its reply
+// withheld, and each declared opening a skill names must match persona.yaml.
+func TestTheProjectPlannerSkillsStateTheDeclaredOpenings(t *testing.T) {
+	p := load(t, projectPlannerPersonaDir)
+	declared := map[string]bool{}
+	for _, o := range p.Manifest.Answer.OpensWith {
+		declared[o] = true
+	}
+	text := map[string]string{}
+	for _, s := range p.Skills {
+		for _, f := range s.Files {
+			if persona.IsMarkdown(f.Path) {
+				text[s.Name] += string(f.Data)
+			}
+		}
+	}
+	for skill, openings := range map[string][]string{
+		"record-proposal": {"Record proposal:", "No record to offer:"},
+		"project-review":  {"Project review failed:", "[SILENT]"},
+	} {
+		for _, o := range openings {
+			if !declared[o] {
+				t.Errorf("%q isn't in persona.yaml's answer.opensWith", o)
+			}
+			if !strings.Contains(text[skill], "`"+o+"`") {
+				t.Errorf("the %s skill doesn't state the opening `%s`", skill, o)
+			}
+		}
 	}
 }

@@ -907,6 +907,20 @@ func TestTheDriftCanaryRunsTheRecordAndTheVote(t *testing.T) {
 	}
 }
 
+// With the schedule reconciler off (A2A_AGENT_SCHEDULES=false; it's on by default), the shipped
+// table renders nothing.
+func TestTheShippedTableRendersNothingWithSchedulesOff(t *testing.T) {
+	t.Setenv(AgentSchedulesEnvVar, "false")
+	r := &PlatformAgentReconciler{}
+	if rows := r.builtinScheduleRows(builtinTestAgent()); len(rows) != 0 {
+		t.Errorf("with schedules off, rows %v", builtinScheduleNames(rows))
+	}
+	t.Setenv(AgentSchedulesEnvVar, "true")
+	if names := builtinScheduleNames(r.builtinScheduleRows(builtinTestAgent())); !slices.Contains(names, "compliance-audit-canary") {
+		t.Errorf("with schedules on, rows %v, want compliance-audit-canary among them", names)
+	}
+}
+
 // A profile worker has no fleet_scope tool and mounts no scope file, so every collector command a
 // built-in prompt gives it names the projects itself (--scope-projects): a collector handed no
 // scope flags on a worker whose pod says the install declares a scope refuses to run. The drift

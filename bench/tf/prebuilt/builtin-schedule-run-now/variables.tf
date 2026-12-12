@@ -92,3 +92,14 @@ variable "delivery_wait" {
   description = "Seconds to wait, after the run ends, for the gateway to say how its report was delivered; the operator asks for ten minutes after a run ends"
   default     = 660
 }
+
+variable "state_file" {
+  type        = string
+  description = "Path, in the gateway's agent container, of the file this apply records the fire in: what a case reads as since_state_file. A stack that fires the same schedule twice gives each fire its own."
+  default     = "/opt/data/.bench-builtin-schedule-run-now.json"
+
+  validation {
+    condition     = can(regex("^/opt/data/\\.bench-[a-z0-9-]+\\.json$", var.state_file))
+    error_message = "state_file must be /opt/data/.bench-<name>.json."
+  }
+}
