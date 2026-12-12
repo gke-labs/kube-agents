@@ -86,30 +86,26 @@ func a2aGatewayRendered(ctx context.Context, reader client.Reader, agent *agentv
 
 // scheduleRunnersFor is the A2A gateway username of the namespace's active
 // PlatformAgent, if its gateway is rendered (a2aGatewayRendered), read
-// uncached, and the live agents. The active agent is the oldest
-// (creationTimestamp, then name, a terminating one included), the rule for
-// one PlatformAgent per namespace (#9261): a newer agent is parked and its
-// gateway is never listed, so no gateway can stamp, change or run another
-// agent's schedules. The list names one gateway at most. While the active
-// agent is on its way out (a deletion timestamp) it names none: its gateway
-// stops being listed the moment it starts to go, and a newer agent's isn't
-// listed until the older one is gone. The set is empty with no rendered
-// active gateway: the list then names no one, and the gateway alternatives
-// have no runner.
+// uncached, and every PlatformAgent there, a terminating one included (the
+// list's owners). The active agent is the oldest (creationTimestamp, then
+// name, a terminating one included), the rule for one PlatformAgent per
+// namespace (#9261): a newer agent is parked and its gateway is never listed,
+// so no gateway can stamp, change or run another agent's schedules. The list
+// names one gateway at most. While the active agent is on its way out (a
+// deletion timestamp) it names none: its gateway stops being listed the
+// moment it starts to go, and a newer agent's isn't listed until the older
+// one is gone. The set is empty with no rendered active gateway: the list
+// then names no one, and the gateway alternatives have no runner.
 func scheduleRunnersFor(ctx context.Context, reader client.Reader, namespace string) ([]string, []agentv1alpha1.PlatformAgent, error) {
 	var agents agentv1alpha1.PlatformAgentList
 	if err := reader.List(ctx, &agents, client.InNamespace(namespace)); err != nil {
 		return nil, nil, fmt.Errorf("list the PlatformAgents in namespace %s: %w", namespace, err)
 	}
-	var live []agentv1alpha1.PlatformAgent
 	var active *agentv1alpha1.PlatformAgent
 	for i := range agents.Items {
 		agent := &agents.Items[i]
-		if active == nil || olderPlatformAgent(agent, active) {
+		if active == nil || runnersAgentIsOlder(agent, active) {
 			active = agent
-		}
-		if agent.DeletionTimestamp.IsZero() {
-			live = append(live, *agent)
 		}
 	}
 	usernames := []string{}
@@ -122,13 +118,14 @@ func scheduleRunnersFor(ctx context.Context, reader client.Reader, namespace str
 			usernames = append(usernames, scheduleRunnersUsername(active))
 		}
 	}
-	return usernames, live, nil
+	return usernames, agents.Items, nil
 }
 
-// olderPlatformAgent is whether a was created before b: the earlier
-// creationTimestamp, then the lower name. #9434 carries the same rule for
-// the operator's one-agent-per-namespace park; the two agree.
-func olderPlatformAgent(a, b *agentv1alpha1.PlatformAgent) bool {
+// runnersAgentIsOlder is whether a was created before b: the earlier
+// creationTimestamp, then the lower name. #9434 carries the same rule for the
+// operator's one-agent-per-namespace park under its own name; the two agree,
+// and either may be folded into the other once both are on main.
+func runnersAgentIsOlder(a, b *agentv1alpha1.PlatformAgent) bool {
 	if !a.CreationTimestamp.Equal(&b.CreationTimestamp) {
 		return a.CreationTimestamp.Before(&b.CreationTimestamp)
 	}
@@ -136,11 +133,18 @@ func olderPlatformAgent(a, b *agentv1alpha1.PlatformAgent) bool {
 }
 
 // reconcileScheduleRunners writes namespace's ScheduleRunners from the
-// PlatformAgents there: the active agent's gateway username (scheduleRunnersFor), and an owner reference to
-// each (none a controller), so garbage collection removes the object once the
-// last of them is gone. With no live agent it deletes it. Run first on every
-// pass and on deletion, so a schedule reconcile never reads a list that names
-// a gateway whose agent left.
+// PlatformAgents there: the active agent's gateway username
+// (scheduleRunnersFor), and an owner reference to every PlatformAgent object
+// there, a terminating one included (none a controller), so garbage
+// collection removes the list once the last of them is gone. While any
+// PlatformAgent object exists the list stays, empty when none is live: the
+// creator policy's binding refuses every AgentSchedule write in a namespace
+// with no list, the garbage collector's owner-reference patch of an orphaned
+// built-in schedule and the operator's own writes included, so deleting it
+// under a terminating agent would leave that agent stuck. With no
+// PlatformAgent object left it deletes the list. Run first on every pass and
+// on deletion, so a schedule reconcile never reads a list that names a
+// gateway whose agent left.
 func (r *PlatformAgentReconciler) reconcileScheduleRunners(ctx context.Context, namespace string) error {
 	err := r.writeScheduleRunners(ctx, namespace)
 	switch {
@@ -172,6 +176,8 @@ func (r *PlatformAgentReconciler) writeScheduleRunners(ctx context.Context, name
 		return fmt.Errorf("read ScheduleRunners %s: %w", key, getErr)
 	}
 	if len(agents) == 0 {
+		// No PlatformAgent object left in the namespace: nothing here can
+		// write a schedule the operator runs, so the list goes.
 		if getErr == nil {
 			return client.IgnoreNotFound(r.Delete(ctx, &existing))
 		}

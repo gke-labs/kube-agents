@@ -25,6 +25,7 @@ import (
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -458,5 +459,156 @@ func TestASkippedReleaseAdmitsSchedulesOnceTheListIsWritten(t *testing.T) {
 	}
 	if uid, why, err := creatorPolicyInPlace(ctx, true, admin, self, ns); err != nil || uid == "" {
 		t.Errorf("after the list was written, the policy reads as not in place: %s %v", why, err)
+	}
+}
+
+// TestAnOrphanedLastAgentReleasesItsSchedules is `kubectl delete
+// --cascade=orphan` of a namespace's last PlatformAgent under the shipped
+// creator policy. The binding refuses every AgentSchedule write in a
+// namespace with no list, so the list must outlive the agent's deletion pass:
+// while the agent object exists the operator keeps it (empty, since no agent
+// is live), and the garbage collector's patch that drops the agent's owner
+// reference from a built-in schedule is admitted, as is the operator's own
+// write. Without the list the patch would be refused and the agent would
+// stay Terminating. envtest runs no garbage collector, so the test makes its
+// patch as its ServiceAccount.
+func TestAnOrphanedLastAgentReleasesItsSchedules(t *testing.T) {
+	cfg, scheme := startEnvtestConfig(t)
+	admin, err := client.New(cfg, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	const ns, operatorSA, writerSA = agentScheduleBuiltinPolicyNamespace, "kubeagents-controller", "schedule-writer"
+	const gcNS, gcSA = "kube-system", "generic-garbage-collector"
+	mustCreate(ctx, t, admin, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}})
+	for _, sa := range []string{operatorSA, writerSA} {
+		mustCreate(ctx, t, admin, &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: sa, Namespace: ns}})
+	}
+	mustCreate(ctx, t, admin, &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: gcSA, Namespace: gcNS}})
+	mustCreate(ctx, t, admin, &rbacv1.Role{
+		ObjectMeta: metav1.ObjectMeta{Name: "schedules", Namespace: ns},
+		Rules: []rbacv1.PolicyRule{{
+			APIGroups: []string{agentv1alpha1.GroupVersion.Group}, Resources: []string{"agentschedules"},
+			Verbs: []string{"get", "create", "update", "patch"},
+		}},
+	})
+	mustCreate(ctx, t, admin, &rbacv1.RoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "schedules", Namespace: ns},
+		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: "schedules"},
+		Subjects: []rbacv1.Subject{
+			{Kind: "ServiceAccount", Name: operatorSA, Namespace: ns},
+			{Kind: "ServiceAccount", Name: writerSA, Namespace: ns},
+			{Kind: "ServiceAccount", Name: gcSA, Namespace: gcNS},
+		},
+	})
+	agent := &agentv1alpha1.PlatformAgent{
+		ObjectMeta: metav1.ObjectMeta{Name: "platform-agent", Namespace: ns, Finalizers: []string{platformAgentFinalizer}},
+		Spec: agentv1alpha1.PlatformAgentSpec{Harness: &agentv1alpha1.HarnessSpec{
+			ProjectID: envtestHarnessProject, Location: envtestHarnessLocation, ClusterName: envtestHarnessCluster,
+		}},
+	}
+	mustCreate(ctx, t, admin, agent)
+	r := &PlatformAgentReconciler{Client: admin, APIReader: admin, Scheme: scheme}
+	if err := r.reconcileScheduleRunners(ctx, ns); err != nil {
+		t.Fatal(err)
+	}
+	applyAdmissionPolicyFile(ctx, t, admin, agentScheduleCreatorPolicyFile)
+
+	operator := impersonatedClientWith(t, cfg, scheme, ns, operatorSA)
+	gc := impersonatedClientWith(t, cfg, scheme, gcNS, gcSA)
+	writer := impersonatedClientWith(t, cfg, scheme, ns, writerSA)
+	builtin := &agentv1alpha1.AgentSchedule{
+		ObjectMeta: metav1.ObjectMeta{Name: "compliance-audit", Namespace: ns,
+			Labels:          map[string]string{agentv1alpha1.AgentScheduleOriginLabel: agentv1alpha1.AgentScheduleOriginBuiltin},
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(agent, agentv1alpha1.GroupVersion.WithKind("PlatformAgent"))}},
+		Spec: agentv1alpha1.AgentScheduleSpec{
+			Schedule: "0 * * * *", ProfileRef: agentv1alpha1.AgentScheduleProfileRef{Name: "fleet-audit"}, Prompt: "Run the audit.",
+		},
+	}
+	mustAllow(t, operator.Create(ctx, builtin), "the operator's built-in schedule")
+	// The policy is enforced once a writer's forged creator is refused.
+	deadline := time.Now().Add(agentScheduleBuiltinPolicyActivation)
+	for {
+		probe := &agentv1alpha1.AgentSchedule{
+			ObjectMeta: metav1.ObjectMeta{Name: "probe", Namespace: ns, Annotations: creator("slack", testCreatorSubject),
+				Labels: map[string]string{agentv1alpha1.AgentScheduleOriginLabel: agentv1alpha1.AgentScheduleOriginUser}},
+			Spec: builtin.Spec,
+		}
+		err := writer.Create(ctx, probe)
+		if err != nil && strings.Contains(err.Error(), "may set or change an AgentSchedule's") {
+			break
+		}
+		if err == nil {
+			_ = admin.Delete(ctx, probe)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the creator policy was not enforced within %s (last: %v)", agentScheduleBuiltinPolicyActivation, err)
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+
+	// Orphan-cascade delete of the namespace's last agent; the operator's
+	// deletion pass then runs the list's reconcile, as handleDeletion does.
+	if err := admin.Delete(ctx, agent, client.PropagationPolicy(metav1.DeletePropagationOrphan)); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.reconcileScheduleRunners(ctx, ns); err != nil {
+		t.Fatal(err)
+	}
+	var list agentv1alpha1.ScheduleRunners
+	if err := admin.Get(ctx, client.ObjectKey{Namespace: ns, Name: agentv1alpha1.ScheduleRunnersName}, &list); err != nil {
+		t.Fatalf("the list went while the last agent was terminating: %v", err)
+	}
+	if len(list.Spec.Usernames) != 0 {
+		t.Fatalf("with no live agent the list names %v, want no one", list.Spec.Usernames)
+	}
+
+	// The garbage collector orphans the built-in schedule: admitted.
+	var s agentv1alpha1.AgentSchedule
+	if err := admin.Get(ctx, client.ObjectKeyFromObject(builtin), &s); err != nil {
+		t.Fatal(err)
+	}
+	orphaned := s.DeepCopy()
+	orphaned.OwnerReferences = nil
+	if err := gc.Patch(ctx, orphaned, client.MergeFrom(&s)); err != nil {
+		t.Fatalf("the garbage collector's orphaning patch was refused: %v", err)
+	}
+	// The operator's own write in that namespace: admitted.
+	if err := admin.Get(ctx, client.ObjectKeyFromObject(builtin), &s); err != nil {
+		t.Fatal(err)
+	}
+	s.Spec.Suspend = true
+	if err := operator.Update(ctx, &s); err != nil {
+		t.Fatalf("the operator's own write under a terminating last agent was refused: %v", err)
+	}
+
+	// The deletion completes once the finalizers are gone (the operator's,
+	// and the garbage collector's orphan finalizer, here removed by hand).
+	var gone agentv1alpha1.PlatformAgent
+	if err := admin.Get(ctx, client.ObjectKeyFromObject(agent), &gone); err != nil {
+		t.Fatal(err)
+	}
+	gone.Finalizers = nil
+	if err := admin.Update(ctx, &gone); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(10 * time.Second)
+	for {
+		err := admin.Get(ctx, client.ObjectKeyFromObject(agent), &gone)
+		if apierrors.IsNotFound(err) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the agent is still there after its finalizers went: %v", err)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func mustAllow(t *testing.T, err error, what string) {
+	t.Helper()
+	if err != nil {
+		t.Errorf("%s: %v", what, err)
 	}
 }

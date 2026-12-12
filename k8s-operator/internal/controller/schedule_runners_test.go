@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -45,17 +46,16 @@ func runnersCreatorPolicy(t *testing.T) (*admissionregistrationv1.ValidatingAdmi
 	return shippedCreatorPolicy(t)
 }
 
-// paramlessCreatorPolicy is the policy and binding as the release before
-// #9233's second step shipped them: no param, and the three paramless rules.
+// agentScheduleCreatorPolicyFallbackFile is the paramless policy and binding
+// the chart renders while the ScheduleRunners kind isn't served.
+var agentScheduleCreatorPolicyFallbackFile = filepath.Join("..", "..", "config", "admission", "fallback", "agentschedule-creator-policy-paramless.yaml")
+
+// paramlessCreatorPolicy is the policy and binding in
+// agentScheduleCreatorPolicyFallbackFile: the shape the release before
+// #9233's second step shipped, no param and the three paramless rules.
 func paramlessCreatorPolicy(t *testing.T) (*admissionregistrationv1.ValidatingAdmissionPolicy, *admissionregistrationv1.ValidatingAdmissionPolicyBinding) {
 	t.Helper()
-	p, b := shippedCreatorPolicy(t)
-	p.Spec.ParamKind = nil
-	for i := range p.Spec.Validations {
-		p.Spec.Validations[i].Expression = agentScheduleCreatorPolicyValidations[i]
-	}
-	b.Spec.ParamRef = nil
-	return p, b
+	return creatorPolicyFromFile(t, agentScheduleCreatorPolicyFallbackFile)
 }
 
 // The shipped policy takes ScheduleRunners, and its file's rules are the
@@ -82,7 +82,19 @@ func TestTheRunnersCreatorPolicyShapeIsInPlace(t *testing.T) {
 	}
 	old, oldBinding := paramlessCreatorPolicy(t)
 	if why := creatorPolicyLoosened(old, oldBinding, testOperatorUsername, "kubeagents-system"); why != "" {
-		t.Fatalf("the paramless shape reads as loosened: %s", why)
+		t.Fatalf("the paramless fallback reads as loosened: %s", why)
+	}
+	if old.Spec.ParamKind != nil || oldBinding.Spec.ParamRef != nil {
+		t.Fatal("the fallback names a param: with the kind unserved it would fail to configure")
+	}
+	for i, v := range old.Spec.Validations {
+		if normalizeCEL(v.Expression) != normalizeCEL(agentScheduleCreatorPolicyValidations[i]) {
+			t.Errorf("the fallback's rule %d isn't the paramless rule", i+1)
+		}
+	}
+	// Everything but the param and the alternatives is the shipped file's.
+	if len(old.Spec.Variables) != len(p.Spec.Variables) || old.Spec.MatchConditions[0].Expression != p.Spec.MatchConditions[0].Expression {
+		t.Error("the fallback's variables or match condition drifted from the shipped file's")
 	}
 }
 
@@ -568,8 +580,10 @@ func TestTheOperatorWritesTheNamespacesScheduleRunners(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, _ = read()
-	if len(got.Spec.Usernames) != 0 || len(got.OwnerReferences) != 1 {
-		t.Fatalf("while the active agent is going: usernames %v owners %d, want none and 1", got.Spec.Usernames, len(got.OwnerReferences))
+	// Its owner reference stays while its object does, so the list is never
+	// left without the agents that keep it.
+	if len(got.Spec.Usernames) != 0 || len(got.OwnerReferences) != 2 {
+		t.Fatalf("while the active agent is going: usernames %v owners %d, want none and 2", got.Spec.Usernames, len(got.OwnerReferences))
 	}
 
 	// Gone: the newer agent is active, and its gateway is listed.
@@ -588,8 +602,41 @@ func TestTheOperatorWritesTheNamespacesScheduleRunners(t *testing.T) {
 		t.Fatalf("after the older agent is gone: usernames %v owners %d, want %v and 1", got.Spec.Usernames, len(got.OwnerReferences), want)
 	}
 
-	// The last agent goes: the list goes.
-	if err := c.Delete(ctx, b2); err != nil {
+	// The last agent starts to go: the list stays, empty, while its object
+	// does (the creator policy's binding refuses every schedule write in a
+	// namespace with no list, the garbage collector's orphaning patch and the
+	// operator's own writes included).
+	var last agentv1alpha1.PlatformAgent
+	if err := c.Get(ctx, client.ObjectKeyFromObject(b2), &last); err != nil {
+		t.Fatal(err)
+	}
+	last.Finalizers = []string{platformAgentFinalizer}
+	if err := c.Update(ctx, &last); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Delete(ctx, &last); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.reconcileScheduleRunners(ctx, ns); err != nil {
+		t.Fatal(err)
+	}
+	got, err = read()
+	if err != nil {
+		t.Fatalf("the list went while the last agent was still terminating: %v", err)
+	}
+	if len(got.Spec.Usernames) != 0 || len(got.OwnerReferences) != 1 {
+		t.Fatalf("while the last agent is going: usernames %v owners %d, want none and 1", got.Spec.Usernames, len(got.OwnerReferences))
+	}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(b2), &last); err != nil {
+		t.Fatal(err)
+	}
+	last.Finalizers = nil
+	if err := c.Update(ctx, &last); err != nil {
+		t.Fatal(err)
+	}
+
+	// The last agent is gone: the list goes.
+	if err := c.Delete(ctx, b2); client.IgnoreNotFound(err) != nil {
 		t.Fatal(err)
 	}
 	if err := r.reconcileScheduleRunners(ctx, ns); err != nil {
