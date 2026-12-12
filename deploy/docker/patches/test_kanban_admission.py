@@ -18,7 +18,9 @@ import signal
 import sqlite3
 import tempfile
 import types
+import os
 import unittest
+import unittest.mock
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1462,6 +1464,163 @@ class CapSpawnBudgetTest(unittest.TestCase):
             admission.cap_spawn_budget(self._result(640, 443), 5)
         self.assertEqual([r.levelname for r in logs.records], ["WARNING"])
         self.assertIn("headroom of 197 MiB bounds this tick to 0 new worker(s)", logs.output[0])
+
+    def test_drain_burst_borrows_one_slot_only_when_parent_waiting(self):
+        """Issue #9257: when usage exhausts memory_budget_mib (4096) and the
+        hard limit (8192) still has >=512 MiB below 75% (6144), cap_spawn_budget
+        allows 1 drain worker ONLY when a running parent is waiting on children."""
+        result_no_parent = types.SimpleNamespace()
+        setattr(result_no_parent, admission.RESULT_ATTR, {
+            admission.RECORD_BUDGET_MIB: 4096,
+            admission.RECORD_USAGE_MIB: 4104,
+            admission.RECORD_CGROUP_LIMIT_MIB: 8192,
+            admission.RECORD_LIMITED: True,
+        })
+        # Without a waiting parent (conn=None or count_waiting_on_children==0), no burst.
+        self.assertEqual(admission.cap_spawn_budget(result_no_parent, 6), 0)
+
+        result = types.SimpleNamespace()
+        setattr(result, admission.RESULT_ATTR, {
+            admission.RECORD_BUDGET_MIB: 4096,
+            admission.RECORD_USAGE_MIB: 4104,
+            admission.RECORD_CGROUP_LIMIT_MIB: 8192,
+            admission.RECORD_LIMITED: True,
+        })
+        with unittest.mock.patch.object(admission, "_has_waiting_parent", return_value=True), \
+             self.assertLogs(admission.logger, level="WARNING") as logs:
+            cap = admission.cap_spawn_budget(result, 6, conn=object())
+        self.assertEqual(cap, 1)
+        self.assertTrue(getattr(result, admission.RESULT_ATTR)[admission.RECORD_DRAIN_BURST])
+        self.assertTrue(getattr(result, admission.RESULT_ATTR)[admission.RECORD_LIMITED])
+        self.assertIn("borrowing 1 drain slot under 8,192 MiB cgroup limit", logs.output[0])
+
+    def test_drain_burst_stops_at_ceiling_ratio_or_equal_limit(self):
+        with unittest.mock.patch.object(admission, "_has_waiting_parent", return_value=True):
+            # At 5700 MiB against 8192 MiB limit (75% = 6144 -> 444 MiB < 512 MiB), no burst.
+            near_ceiling = types.SimpleNamespace()
+            setattr(near_ceiling, admission.RESULT_ATTR, {
+                admission.RECORD_BUDGET_MIB: 4096,
+                admission.RECORD_USAGE_MIB: 5700,
+                admission.RECORD_CGROUP_LIMIT_MIB: 8192,
+            })
+            self.assertEqual(admission.cap_spawn_budget(near_ceiling, 6, conn=object()), 0)
+
+            # Guaranteed QoS (cgroup limit == budget): no burst.
+            equal_limit = types.SimpleNamespace()
+            setattr(equal_limit, admission.RESULT_ATTR, {
+                admission.RECORD_BUDGET_MIB: 4096,
+                admission.RECORD_USAGE_MIB: 4104,
+                admission.RECORD_CGROUP_LIMIT_MIB: 4096,
+            })
+            self.assertEqual(admission.cap_spawn_budget(equal_limit, 6, conn=object()), 0)
+
+    def test_pressure_level_downgrades_critical_to_elevated_only_when_parent_waiting(self):
+        settings = types.SimpleNamespace(memory_budget_mib=4096, fail_closed=True)
+        fake_sample = lambda budget: {
+            admission.TOTAL_KEY: budget * admission.KIB_PER_MIB,
+            admission.AVAILABLE_KEY: 0,
+            admission.USAGE_KEY: 4104 * admission.KIB_PER_MIB,
+            admission.CGROUP_LIMIT_KEY: 8192,
+            admission.SOURCE_KEY: admission.SOURCE_CGROUP_V2,
+        }
+        engine = types.SimpleNamespace(
+            classify=lambda avail, total: admission.LEVEL_CRITICAL,
+            upstream_pressure_level=lambda: admission.LEVEL_OK,
+        )
+        # No waiting parent -> stays CRITICAL.
+        res_no_parent = types.SimpleNamespace()
+        self.assertEqual(
+            admission.pressure_level_for_tick(res_no_parent, settings=settings, sample_fn=fake_sample, engine=engine),
+            admission.LEVEL_CRITICAL,
+        )
+        # Waiting parent -> downgrades to ELEVATED with drain_burst=True.
+        res_waiting = types.SimpleNamespace()
+        with unittest.mock.patch.object(admission, "_has_waiting_parent", return_value=True):
+            level = admission.pressure_level_for_tick(
+                res_waiting, conn=object(), settings=settings, sample_fn=fake_sample, engine=engine
+            )
+        self.assertEqual(level, admission.LEVEL_ELEVATED)
+        rec = getattr(res_waiting, admission.RESULT_ATTR)
+        self.assertTrue(rec[admission.RECORD_DRAIN_BURST])
+        self.assertTrue(rec[admission.RECORD_LIMITED])
+
+    def test_container_memory_sample_reads_cgroup_v2_limit_and_ignores_max(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            usage = Path(tmp) / "memory.current"
+            stat = Path(tmp) / "memory.stat"
+            limit = Path(tmp) / "memory.max"
+            usage.write_text(str(2000 * 1024 * 1024))
+            stat.write_text("inactive_file 0\n")
+            limit.write_text(str(8192 * 1024 * 1024))
+            with unittest.mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop(admission.ENV_MEMORY_LIMIT_MIB, None)
+                sample = admission.container_memory_sample(
+                    4096,
+                    cgroup_v1_path="/nonexistent/v1",
+                    cgroup_v2_path=str(usage),
+                    cgroup_v2_stat_path=str(stat),
+                    cgroup_v2_limit_path=str(limit),
+                )
+                self.assertEqual(sample[admission.CGROUP_LIMIT_KEY], 8192)
+                limit.write_text("max\n")
+                sample_max = admission.container_memory_sample(
+                    4096,
+                    cgroup_v1_path="/nonexistent/v1",
+                    cgroup_v2_path=str(usage),
+                    cgroup_v2_stat_path=str(stat),
+                    cgroup_v2_limit_path=str(limit),
+                )
+                self.assertIsNone(sample_max[admission.CGROUP_LIMIT_KEY])
+
+    def test_drain_burst_logs_with_elevated_spawn_budget_one_and_respects_zero(self):
+        with unittest.mock.patch.object(admission, "_has_waiting_parent", return_value=True):
+            result_one = types.SimpleNamespace()
+            setattr(result_one, admission.RESULT_ATTR, {
+                admission.RECORD_BUDGET_MIB: 4096,
+                admission.RECORD_USAGE_MIB: 4104,
+                admission.RECORD_CGROUP_LIMIT_MIB: 8192,
+            })
+            with self.assertLogs(admission.logger, level="WARNING") as logs:
+                self.assertEqual(admission.cap_spawn_budget(result_one, 1, conn=object()), 1)
+            rec = getattr(result_one, admission.RESULT_ATTR)
+            self.assertEqual(rec[admission.RECORD_SPAWN_CAP], 1)
+            self.assertTrue(rec[admission.RECORD_DRAIN_BURST])
+            self.assertIn("borrowing 1 drain slot", logs.output[0])
+
+            result_zero = types.SimpleNamespace()
+            setattr(result_zero, admission.RESULT_ATTR, {
+                admission.RECORD_BUDGET_MIB: 4096,
+                admission.RECORD_USAGE_MIB: 4104,
+                admission.RECORD_CGROUP_LIMIT_MIB: 8192,
+            })
+            self.assertEqual(admission.cap_spawn_budget(result_zero, 0, conn=object()), 0)
+            self.assertFalse(getattr(result_zero, admission.RESULT_ATTR).get(admission.RECORD_DRAIN_BURST, False))
+
+    def test_cgroup_v1_ignores_sandbox_limit_unless_explicit_env_set(self):
+        """GKE Sandbox exposes 10.25 GiB in cgroup v1 memory.limit_in_bytes;
+        container_memory_sample must ignore it and only use KANBAN_ADMISSION_MEMORY_LIMIT_MIB."""
+        with tempfile.TemporaryDirectory() as tmp:
+            usage = Path(tmp) / "memory.usage_in_bytes"
+            stat = Path(tmp) / "memory.stat"
+            usage.write_text(str(2000 * 1024 * 1024))
+            stat.write_text("total_inactive_file 0\n")
+            with unittest.mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop(admission.ENV_MEMORY_LIMIT_MIB, None)
+                sample = admission.container_memory_sample(
+                    4096,
+                    cgroup_v1_path=str(usage),
+                    cgroup_v1_stat_path=str(stat),
+                    cgroup_v2_path="/nonexistent/v2",
+                )
+                self.assertIsNone(sample[admission.CGROUP_LIMIT_KEY])
+            with unittest.mock.patch.dict(os.environ, {admission.ENV_MEMORY_LIMIT_MIB: "8192"}, clear=False):
+                sample_env = admission.container_memory_sample(
+                    4096,
+                    cgroup_v1_path=str(usage),
+                    cgroup_v1_stat_path=str(stat),
+                    cgroup_v2_path="/nonexistent/v2",
+                )
+                self.assertEqual(sample_env[admission.CGROUP_LIMIT_KEY], 8192)
 
 
 if __name__ == "__main__":
