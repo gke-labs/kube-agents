@@ -1401,13 +1401,26 @@ MUTATIONS: list[Mutation] = [
         "let a source through when a list can't be read, since the other list "
         "was checked -- the unread list might not have named it",
     ),
+    # No mutation drops `a.projectOK &&` from the source check: the asker
+    # fills the project list only on a successful read, so removing the guard
+    # changes no behaviour and only the source-text assertion would notice.
     Mutation(
-        "A3-project-source-unreadable-project-list-trusted",
-        "a2a/gateway/project_recall.go",
-        ("a.projectOK && slices.Contains(a.project, key)", "slices.Contains(a.project, key)"),
+        "A3-project-list-read-leniently",
+        "a2a/memory/project_query_client.go",
+        ("\treturn parseRepoListStrict(raw, errProjectReposShape)\n}", "\tentries, _ := parseRepoStateEntries(raw)\n\treturn entries, nil\n}"),
         "test_A3_project_records_need_a_source_the_asker_can_see",
-        "check the project list's entries without asking whether it was read "
-        "-- the asker's list then speaks for a list that failed to load",
+        "read project_repos with the curator's parser, as the managed list is "
+        "read -- bare names and untyped entries then count as visible, though "
+        "the broker lets the planner read none of them",
+    ),
+    Mutation(
+        "A3-managed-list-read-leniently",
+        "a2a/memory/project_query_client.go",
+        ("\treturn parseRepoListStrict(raw, errManagedReposShape)\n}", "\tentries, _ := parseRepoStateEntries(raw)\n\treturn entries, nil\n}"),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "keep the managed list on the curator's parser, since the operator "
+        "writes it -- a hand-edited value of bare names then counts as "
+        "managed, though the broker reads it as naming nothing",
     ),
     Mutation(
         "A3-project-source-project-list-not-mounted",

@@ -527,3 +527,51 @@ func TestAnUnreadableRepositoryListRefusesTheRecordsItWouldPass(t *testing.T) {
 		})
 	}
 }
+
+// The project list the gateway reads from disk is the broker's shape or
+// nothing: a hand-edited list of bare names reads as unreadable, so a record
+// citing a repository on it is refused as repo-list-unreadable rather than
+// counted visible on a list the broker would let the planner read none of.
+func TestAProjectListOutsideTheBrokersShapeIsUnreadable(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("GITOPS_STATE_PATH", dir)
+	r := startPlannerRig(t, &fakeProjectQuery{resp: plannerReply()})
+	r.g.projectReposFn = nil
+	own := srcs(memory.RecordSource{Type: memory.SourceTypePR, Ref: "acme/plans#7"})
+	for name, c := range map[string]struct{ list, want string }{
+		"the broker's shape": {`[{"type":"github","url":"https://github.com/acme/plans"}]`, ""},
+		"bare names":         {`["acme/plans"]`, projectSourceRepoListUnreadable},
+		"one a line":         {"acme/plans\n", projectSourceRepoListUnreadable},
+	} {
+		if err := os.WriteFile(filepath.Join(dir, "project_repos"), []byte(c.list), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := projectRecordRefusal(own, r.g.projectRecallAsker("planner", "", capability.TierRead)); got != c.want {
+			t.Errorf("%s: refusal = %q, want %q", name, got, c.want)
+		}
+	}
+}
+
+// The managed list the gateway reads from disk is held to the same shape: a
+// hand-edited list of bare names reads as unreadable, so a record citing a
+// managed repository is refused as repo-list-unreadable rather than counted
+// visible on a list the broker reads as naming nothing.
+func TestAManagedListOutsideTheBrokersShapeIsUnreadable(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("GITOPS_STATE_PATH", dir)
+	r := startPlannerRig(t, &fakeProjectQuery{resp: plannerReply()})
+	r.g.managedReposFn = nil
+	managed := srcs(memory.RecordSource{Type: memory.SourceTypeIssue, Ref: "acme/app#3"})
+	for name, c := range map[string]struct{ list, want string }{
+		"the broker's shape": {`[{"type":"github","url":"https://github.com/acme/app"}]`, ""},
+		"bare names":         {`["acme/app"]`, projectSourceRepoListUnreadable},
+		"no type":            {`[{"url":"https://github.com/acme/app"}]`, projectSourceRepoListUnreadable},
+	} {
+		if err := os.WriteFile(filepath.Join(dir, "managed_repos"), []byte(c.list), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := projectRecordRefusal(managed, r.g.projectRecallAsker("planner", "", capability.TierRead)); got != c.want {
+			t.Errorf("%s: refusal = %q, want %q", name, got, c.want)
+		}
+	}
+}
