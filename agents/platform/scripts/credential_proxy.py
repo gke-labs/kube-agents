@@ -12891,6 +12891,20 @@ GIT_PUSH_RECURSE_SUBMODULES_REFUSAL = (
     "inside each submodule too, and the broker judges only the repository that the command names."
 )
 
+# A push option (`-o`, `--push-option`) is sent to the remote, which may act on
+# it; the push guard does not read it, so a push that carries one is refused, in
+# each spelling git takes: `-o` alone or in a cluster of short options, and each
+# prefix of `--push-option` that names it alone (`--pu` and longer). The repository
+# setting `push.pushOption` sends options with no flag in argv; `GIT_FORCED_CONFIG`
+# pins it empty, which resets git's list. The text is fixed.
+GIT_PUSH_OPTION_FLAG = "--push-option"
+GIT_PUSH_OPTION_SHORTHAND = "o"
+GIT_PUSH_OPTION_SHORTEST_PREFIX = len("--pu")
+GIT_PUSH_OPTION_REFUSAL = (
+    "`git push -o` and `--push-option` are refused: a push option is sent to the remote, "
+    "which may act on it, and the broker does not read it."
+)
+
 # The remote a push is judged against when it names none, or names one that
 # `_detect_repo_default_branch` cannot look up.
 GIT_DEFAULT_REMOTE = "origin"
@@ -13196,6 +13210,13 @@ GIT_FORCED_CONFIG: tuple[tuple[str, str], ...] = (
     # also outranks the pin; the push guard refuses it
     # (`GIT_PUSH_RECURSE_SUBMODULES_REFUSAL`).
     ("push.recurseSubmodules", "no"),
+    # The same reason: `push.pushOption` in `.git/config` sends each value as a
+    # push option with every plain `git push`, and the push guard refuses the
+    # flag (`GIT_PUSH_OPTION_REFUSAL`) but sees no config. An empty value resets
+    # git's list of push options, and this layer is read after each config
+    # file, so the pin leaves none. `-o` on the command line is read after the
+    # pin; the push guard refuses it.
+    ("push.pushOption", ""),
 )
 
 
@@ -13841,20 +13862,13 @@ def git_push_violation(argv: list[str], cwd: Path | str | None = None) -> str | 
         if arg.startswith("--repo="):
             idx += 1
             continue
-        if arg == "-o":
-            if idx + 1 < len(push_args):
-                idx += 2
-                continue
-            idx += 1
-            continue
-        if arg.startswith("-o") and len(arg) > 2:
-            idx += 1
-            continue
         if arg == "--":
             positional.extend(push_args[idx + 1:])
             break
         if arg.startswith("--"):
             opt_name, sep, opt_value = arg.partition("=")
+            if len(opt_name) >= GIT_PUSH_OPTION_SHORTEST_PREFIX and GIT_PUSH_OPTION_FLAG.startswith(opt_name):
+                return GIT_PUSH_OPTION_REFUSAL
             if (
                 len(opt_name) > 2
                 and any(
@@ -13881,6 +13895,10 @@ def git_push_violation(argv: list[str], cwd: Path | str | None = None) -> str | 
             idx += 1
             continue
         if arg.startswith("-"):
+            # A cluster of short options: each of git push's but `-o` is boolean,
+            # so `-o` anywhere in it takes the rest, or the next word, as an option.
+            if GIT_PUSH_OPTION_SHORTHAND in arg[1:]:
+                return GIT_PUSH_OPTION_REFUSAL
             idx += 1
             continue
         positional.append(arg)

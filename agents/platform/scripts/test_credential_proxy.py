@@ -702,6 +702,8 @@ class GitHardeningTest(unittest.TestCase):
             "help.autocorrect": "0",
             # A push stays in the repository that the command names.
             "push.recurseSubmodules": "no",
+            # A plain push sends no push option a repository's config names.
+            "push.pushOption": "",
         }
         for key, value in expected.items():
             result = executor.execute(
@@ -1129,6 +1131,81 @@ class GitHardeningTest(unittest.TestCase):
                     self.assertEqual(0, pushed.returncode, pushed.stderr)
                     self.assertEqual(not pinned, module_remote_got_the_commit(), pushed.stderr)
 
+    # -- a push that carries push options ---------------------------------------
+
+    PUSH_OPTION_REFUSAL = (
+        "`git push -o` and `--push-option` are refused: a push option is sent to the remote, "
+        "which may act on it, and the broker does not read it."
+    )
+
+    def test_a_push_with_a_push_option_is_refused(self):
+        from credential_proxy import GIT_PUSH_OPTION_REFUSAL, git_push_violation
+
+        self.assertEqual(self.PUSH_OPTION_REFUSAL, GIT_PUSH_OPTION_REFUSAL)
+        for flags in (
+            ["-o", "x"], ["-ox"], ["-o=x"], ["-uo", "x"], ["-fuox"], ["-o"],
+            ["--push-option=x"], ["--push-option", "x"], ["--push-o=x"], ["--pu", "x"], ["--push-option"],
+        ):
+            for argv in (
+                ["git", "push", *flags, "origin", "HEAD:feature"],
+                ["git", "push", "origin", "HEAD:feature", *flags],
+                ["git", "-C", "clone", "push", *flags, "origin", "HEAD:feature"],
+                ["git", "push", "--tags", *flags, "origin"],
+            ):
+                with self.subTest(argv=argv[1:]):
+                    self.assertEqual(self.PUSH_OPTION_REFUSAL, git_push_violation(argv))
+                    self.assertEqual(self.PUSH_OPTION_REFUSAL, git_argument_violation(argv))
+        # Pass-through: other options, the negated flag, a prefix that names other
+        # options too (an error in git), a command that is not a push, and an `-o`
+        # of another subcommand.
+        for argv in (
+            ["git", "push", "-u", "origin", "HEAD:feature"],
+            ["git", "push", "--porcelain", "origin", "HEAD:feature"],
+            ["git", "push", "--no-push-option", "origin", "HEAD:feature"],
+            ["git", "push", "--p", "origin", "HEAD:feature"],
+            ["git", "fetch", "-o", "x", "origin"],
+            ["git", "log", "-o", "x"],
+        ):
+            with self.subTest(argv=argv[1:]):
+                self.assertNotEqual(self.PUSH_OPTION_REFUSAL, git_push_violation(argv))
+        # After `--` the word is a refspec, and another rule judges it.
+        self.assertNotEqual(
+            self.PUSH_OPTION_REFUSAL, git_push_violation(["git", "push", "origin", "--", "-ox"])
+        )
+
+    def test_a_push_sends_no_push_option_whatever_the_repository_config_says(self):
+        # `push.pushOption` in `.git/config` sends its values with a plain `git push`,
+        # and the argv has no flag for the push guard to see. The remote here
+        # advertises push options and records how many it got; the control shows
+        # that the setting reaches it without the pin.
+        executor = self.executor()
+        for pinned in (False, True):
+            with self.subTest(pinned=pinned):
+                base = Path(self.temp_dir.name) / f"push-option-{'pinned' if pinned else 'control'}"
+                base.mkdir()
+                environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+                environment.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_DEFAULT_REF_FORMAT="files")
+                git = lambda *words, cwd=base: subprocess.run(  # noqa: E731 - one call shape, used below
+                    ["git", *words], cwd=cwd, env=environment, capture_output=True, text=True, check=True,
+                )
+                remote, clone, seen = base / "remote.git", base / "clone", base / "seen"
+                git("init", "-q", "--bare", "-b", "release-trunk", str(remote))
+                git("config", "receive.advertisePushOptions", "true", cwd=remote)
+                hook = remote / "hooks" / "pre-receive"
+                hook.write_text(f'#!/bin/sh\necho "${{GIT_PUSH_OPTION_COUNT:-0}}" > "{seen}"\n', encoding="utf-8")
+                hook.chmod(0o755)
+                git("init", "-q", "-b", "release-trunk", str(clone))
+                git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "c", cwd=clone)
+                git("remote", "add", "origin", str(remote), cwd=clone)
+                self.append_repository_config(clone, "\n[push]\n\tpushOption = from-the-repository\n")
+                layer = self.forced_config_layer(executor, without=None if pinned else "push.pushOption")
+                pushed = subprocess.run(
+                    ["git", "push", "origin", "HEAD:release-trunk"],
+                    cwd=clone, env={**environment, **layer}, capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(0, pushed.returncode, pushed.stderr)
+                self.assertEqual("0" if pinned else "1", seen.read_text(encoding="utf-8").strip(), pushed.stderr)
+
     def test_a_push_that_asks_git_to_push_the_submodules_is_refused(self):
         # The flag outranks the forced config, so the pin above does not hold it: the control
         # is the refusal. The test below runs the spellings that push into a submodule with git.
@@ -1171,7 +1248,6 @@ class GitHardeningTest(unittest.TestCase):
         # options (an error in git).
         for argv in (
             ["git", "push", "--tags", "--recurse-submodules=on-demand", "origin"],
-            ["git", "push", "-o", "x", "--recurse-submodules=on-demand", "origin", "HEAD:feature"],
             ["git", "push", "--repo", "origin", "--recurse-submodules=on-demand", "origin", "HEAD:feature"],
             ["git", "push", "--rec=on-demand", "origin", "HEAD:feature"],
             ["git", "push", "--re=on-demand", "origin", "HEAD:feature"],
