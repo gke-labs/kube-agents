@@ -30,6 +30,8 @@ func withScriptReserve(agent *agentv1alpha1.PlatformAgent, n int) *agentv1alpha1
 // config it did; the CR's own value wins either way, 0 included.
 func TestTheScriptShareDefaultsToTwoOnlyWithAScriptProfile(t *testing.T) {
 	plain := testAgentProfile("kubeagents-system", "cluster")
+	emptyScripts := testAgentProfile("kubeagents-system", "helpers")
+	emptyScripts.Spec.Scripts = []agentv1alpha1.AgentProfileScript{}
 	for _, tc := range []struct {
 		name     string
 		agent    *agentv1alpha1.PlatformAgent
@@ -39,6 +41,8 @@ func TestTheScriptShareDefaultsToTwoOnlyWithAScriptProfile(t *testing.T) {
 		{"no profiles", a2aTestAgent(), nil, 0},
 		{"no scripts", a2aTestAgent(), []agentv1alpha1.AgentProfile{plain}, 0},
 		{"a script profile", a2aTestAgent(), []agentv1alpha1.AgentProfile{plain, scriptProfile("helpers")}, agentv1alpha1.DefaultProfileScriptReserve},
+		{"two script profiles", a2aTestAgent(), []agentv1alpha1.AgentProfile{scriptProfile("helpers"), scriptProfile("helpers-cluster")}, agentv1alpha1.DefaultProfileScriptReserve},
+		{"an empty scripts list", a2aTestAgent(), []agentv1alpha1.AgentProfile{emptyScripts}, 0},
 		{"CR 5, no scripts", withScriptReserve(a2aTestAgent(), 5), []agentv1alpha1.AgentProfile{plain}, 5},
 		{"CR 0, a script profile", withScriptReserve(a2aTestAgent(), 0), []agentv1alpha1.AgentProfile{scriptProfile("helpers")}, 0},
 	} {
