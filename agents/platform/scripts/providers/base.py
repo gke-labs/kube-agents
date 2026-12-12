@@ -355,6 +355,17 @@ class Forge:
     # can, no label is the broker's alone, so the broker applies none it
     # reserves (`vcs_broker.VcsBroker.proposal_practice_label`).
     text_sets_labels = False
+    # The commands this forge runs from a line of a proposal's description or
+    # of a comment on it, under the credential that posted the text, that can
+    # mark the proposal ready or draft (a `/ready` or `/draft` quick action,
+    # or one that rewrites a title whose prefix is the draft marker), without
+    # the slash. The broker's draft mode refuses text that
+    # carries one (`vcs_broker.refuse_draft_quick_actions`).
+    draft_quick_actions: tuple[str, ...] = ()
+    # Whether `makes_drafts` asks the instance, not answers a constant. The
+    # broker's draft mode lets only an answer that was read lift a "cannot"
+    # it learned from a proposal this forge opened ready for review.
+    reads_draft_support = False
     # The routes that spend a separate, smaller search quota, which the
     # readings sweep paces (`vcs_readings.VCS_READINGS_SEARCH_CALLS_PER_MINUTE`).
     search_routes: frozenset[str] = frozenset()
@@ -371,6 +382,16 @@ class Forge:
 
     def __init__(self) -> None:
         self.credential: Credential = NoCredential()
+
+    def makes_drafts(self, api: Callable, repo: str) -> bool | None:
+        """Whether this forge can open a proposal as a draft; `None` when it cannot tell.
+
+        Asked by the broker's draft mode before it opens a proposal. A forge
+        whose every supported version makes drafts keeps this answer and
+        spends no call; one that has to ask its instance sets
+        `reads_draft_support`.
+        """
+        return True
 
     def reach(self, api: Callable) -> tuple[list[str], bool] | None:
         """The repositories this forge's credential can reach, and whether the

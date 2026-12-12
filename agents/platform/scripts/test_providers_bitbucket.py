@@ -800,6 +800,16 @@ class WriteTest(CloudCase):
         self.verb("proposal-update", number=7, title="t")
         put = next(r for r in self.mock.requests if r["method"] == "PUT")
         self.assertEqual([{"uuid": "{r1}"}, {"uuid": "{r2}"}], put["body"]["reviewers"])
+        self.assertNotIn("draft", put["body"])
+
+    def test_update_of_a_draft_sends_draft_back(self):
+        # So new text cannot mark a draft ready.
+        self.mock.routes[("GET", f"{self.PATH}/7")] = pull(7, draft=True)
+        self.mock.routes[("PUT", f"{self.PATH}/7")] = pull(7, draft=True)
+        answer = self.verb("proposal-update", number=7, title="t")
+        put = next(r for r in self.mock.requests if r["method"] == "PUT")
+        self.assertIs(True, put["body"]["draft"])
+        self.assertIs(True, answer["proposal"]["draft"])
 
     def test_close_declines(self):
         self.mock.routes[("POST", f"{self.PATH}/7/decline")] = pull(7, "DECLINED")

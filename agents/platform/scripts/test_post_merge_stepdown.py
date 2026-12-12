@@ -211,6 +211,82 @@ class TestStepDown(unittest.TestCase):
         body = next(p for v, p in forge.calls if v == "proposal-comment")["body"]
         self.assertTrue(body.startswith("Still broken after merge. I did not open a revert"))
 
+    def test_a_revert_the_forge_opened_ready_is_not_reused_as_one_this_opened(self):
+        # Attempt one: the broker refuses the revert's create after the forge opened it ready for
+        # review, and the comment then fails. Attempt two finds that pull request on the branch.
+        class Refused(FakeOpen):
+            def __call__(self, forge, repo, branch, *rest):
+                if branch == "platform-agent/revert-7":
+                    raise pms.DraftRefused("the forge opened the proposal ready for review", opened=True)
+                return super().__call__(forge, repo, branch, *rest)
+
+        class NoComment(FakeForge):
+            def __call__(self, verb, payload):
+                if verb == "proposal-comment":
+                    raise RuntimeError("502")
+                return super().__call__(verb, payload)
+
+        first = run(NoComment(), Refused())
+        self.assertEqual((first["action"], first["draftRefused"]), ("retry", ["revert"]))
+        self.assertNotIn("revert", first)
+
+        class Listing(FakeForge):
+            def __call__(self, verb, payload):
+                if verb == "proposal-list":
+                    self.calls.append((verb, payload))
+                    found = self.existing.get(payload["source"])
+                    return {"proposals": [found] if found else []}
+                return super().__call__(verb, payload)
+
+        ready = {"url": "R", "state": "open", "draft": False}
+        forge = Listing(existing={"platform-agent/revert-7": ready})
+        second = pms.step_down(REPO, 7, "no-pdb", "dev", "still_broken", automerge="on", forge=forge,
+                               open_proposal=FakeOpen(), draft_refused=tuple(first["draftRefused"]))
+        self.assertEqual(second["action"], "stepped-down")
+        self.assertNotIn("revert", second)
+        self.assertEqual(second["draftRefused"], ["revert"])
+        self.assertIn("not as a draft. It is open at R", second["refused"]["revert"])
+        body = next(p for v, p in forge.calls if v == "proposal-comment")["body"]
+        self.assertIn("I did not open a revert: KUBEAGENTS_PROPOSAL_DRAFT is on", body)
+        self.assertNotIn("I opened a revert", body)
+
+        # Reused as before: without the earlier refusal, once it is a draft, or once it is closed.
+        for name, told, found in (("not told", (), ready), ("now a draft", ("revert",), {**ready, "draft": True}),
+                                  ("closed", ("revert",), {**ready, "state": "closed"})):
+            with self.subTest(name):
+                forge = Listing(existing={"platform-agent/revert-7": found})
+                result = pms.step_down(REPO, 7, "no-pdb", "dev", "still_broken", automerge="on", forge=forge,
+                                       open_proposal=FakeOpen(), draft_refused=told)
+                self.assertEqual(result["revert"], "R")
+                self.assertNotIn("revert", result.get("refused", {}))
+
+    def test_the_step_down_pull_request_the_forge_opened_ready_is_not_reused_either(self):
+        class Listing(FakeForge):
+            def __call__(self, verb, payload):
+                if verb == "proposal-list":
+                    found = self.existing.get(payload["source"])
+                    return {"proposals": [found] if found else []}
+                return super().__call__(verb, payload)
+
+        forge = Listing(existing={"platform-agent/automerge-step-down-7": {"url": "S", "state": "open", "draft": False}})
+        result = pms.step_down(REPO, 7, "no-pdb", "dev", "still_broken", automerge="on", forge=forge,
+                               open_proposal=FakeOpen(), draft_refused=("stepDown", "unknown"))
+        self.assertNotIn("stepDown", result)
+        self.assertEqual(result["draftRefused"], ["stepDown"])
+        self.assertIn("It is open at S", result["refused"]["stepDown"])
+
+    def test_the_cli_takes_what_an_earlier_attempt_was_refused(self):
+        import io
+        from contextlib import redirect_stdout
+
+        with unittest.mock.patch.object(pms, "step_down", return_value={"action": "none"}) as called, \
+                redirect_stdout(io.StringIO()):
+            pms.main(["--repo", REPO, "--number", "7", "--kind", "no-pdb", "--environment", "dev",
+                      "--outcome", "still_broken", "--draft-refused", "revert,stepDown"])
+            pms.main(["--repo", REPO, "--number", "7", "--kind", "no-pdb", "--environment", "dev",
+                      "--outcome", "still_broken"])
+        self.assertEqual([c.kwargs["draft_refused"] for c in called.call_args_list], [("revert", "stepDown"), ("",)])
+
     def test_a_transient_failure_waits_for_the_next_run(self):
         class Flaky(FakeOpen):
             def __call__(self, forge, repo, branch, *rest):
@@ -433,6 +509,30 @@ class TestOpen(unittest.TestCase):
             pms._open(forge, REPO, "b", "main", "t", "b", lambda *a: None, draft=True)
             pms._open(forge, REPO, "b", "main", "t", "b", lambda *a: None)
         self.assertEqual([c["draft"] for c in created], [True, None])
+
+    def test_a_draft_mode_refusal_of_the_create_is_a_refusal_not_a_retry(self):
+        import vcs_broker
+        import vcs_client
+
+        self.assertEqual(
+            pms.DRAFT_MODE_REFUSAL_CODES, {vcs_broker.DRAFT_NOT_MADE_CODE, vcs_broker.DRAFT_UNSUPPORTED_CODE}
+        )
+        fake = types.ModuleType("vcs_client")
+        for code in (*sorted(pms.DRAFT_MODE_REFUSAL_CODES), "FORGE_REJECTED"):
+            def forge(verb, payload, code=code):
+                if verb == "branch-view":
+                    return {"branch": {"exists": True}}
+                raise vcs_client.VcsError("no draft here", code=code)
+
+            raised = vcs_client.VcsError if code == "FORGE_REJECTED" else pms.DraftRefused
+            with self.subTest(code=code), unittest.mock.patch.dict("sys.modules", {"vcs_client": fake}):
+                with self.assertRaises(raised) as caught:
+                    pms._open(forge, REPO, "b", "main", "t", "b", lambda *a: None)
+                self.assertIn("no draft here", str(caught.exception))
+                if raised is pms.DraftRefused:
+                    # Only the one that leaves a pull request open is told to the next attempt.
+                    self.assertIsInstance(caught.exception, pms.StepDownError)
+                    self.assertEqual(caught.exception.opened, code == vcs_broker.DRAFT_NOT_MADE_CODE)
 
 
 if __name__ == "__main__":
