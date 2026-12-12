@@ -827,7 +827,7 @@ turn; `/session off` releases the incarnation (refused while a session task runs
 first) and re-homes to the default addressee. The conversation's `contextId` is unchanged by
 either. On the session route, a bare `/new` (alias `/reset`, or `/hermes new`) ends the
 conversation's session instead (#8880). It asks first, as the platform front door does: a
-prompt (`SessionRecord.FreshPrompt`) only its asker can answer, lapsing after five minutes, and set aside by a message that starts a task. It is plain text with no buttons, answered by a typed yes or no: a chat adapter settles a message with buttons as its own question on any press (#8959). A yes
+prompt (`SessionRecord.FreshPrompt`) only its asker can answer, lapsing after five minutes, and set aside by a message that starts a task. Its two answers are buttons the gateway owns (`chatmsg.Choice.Gateway`, #8959, #9106) as well as a typed yes or no, so a press reaches the gateway as the presser's answer and no adapter settles the prompt; a backend that draws no buttons gets its text. A non-asker's answer is refused and leaves the prompt open and unedited; a Google Chat press tells the presser alone (`PrivatePoster`, the click's `Viewer`), as a refused Stop press does. A press on a gateway prompt (`InboundMessage.GatewayPress`) with no prompt open, after it is answered, lapsed or set aside, is dropped rather than read as a turn, since nobody typed it. `/session off` sets an open prompt aside, its buttons taken off, and a press the prompt can't take while a task runs is dropped too; one behind a turn parked at the session cap takes the line as a typed answer does. A yes
 retires the incarnation and the record, so the next message mints a fresh record with a new
 `contextId` and no history; a conversation opted in by `/session` where the default is not the session route gets that fresh record at once, still marked, so the opt-in survives. It is refused while a session task runs. Off the session route the text reaches the platform front door as typed, whose own
 command it is. Without a spawner the on-forms answer with a note and change nothing, and the way back
@@ -3042,7 +3042,9 @@ edit. The mark rides in the button, so any press can carry it,
 and it is never authority. It only sends the press to the gateway as the presser's text, where
 the gateway's own checks decide: who may answer, a prompt still open, a reply it recognises.
 A message's choices are all the gateway's or none (`chatmsg.GatewayOwned`), so a mixed one
-isn't drawn. Only the gateway's own messages set it: `Validate` refuses it on a carried message.
+isn't drawn. Only the gateway's own messages set it: `Validate` refuses it on a carried message. A gateway-owned press also names the message it was made on (`InboundMessage.GatewayPressOn`), and Google Chat's names its clicker (`Viewer`) for a private notice.
+
+**A press of a confirm card (scheduling section 6).** A message reading `Confirm proposal <id>` or `Cancel proposal <id>` (the card's buttons' replies), or the short typed form a text-only card asks for, is the gateway's and never a turn. It is read after the sender is verified and before the session-cap line, so a conversation with a turn waiting still has its press answered once. The stored proposal decides whether it counts: only its requester's press, on its own card, before it lapses. A stop withdraws the stopper's own open proposal, and `/new` withdraws every open proposal in the conversation.
 
 **Every armed backend in one gateway process.** Config lists the armed backends
 (`Backends()`: gchat, slack, teams and discord, in that order) and refuses only half a Slack

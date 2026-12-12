@@ -419,13 +419,18 @@ func (a *GoogleChatAdapter) classifyClick(ev *gchatEvent) (InboundMessage, strin
 		bound := a.clickConversationLocked(ev)
 		a.rememberUserLocked(click.User)
 		a.mu.Unlock()
+		// The clicker's user name travels beside the email, for the line a
+		// refused answer tells them alone (InboundMessage.Viewer), as a
+		// Stop press's does (gchat_stop.go).
 		return InboundMessage{
-			Conversation: bound,
-			Kind:         kind,
-			AuthorID:     click.User.Email,
-			MessageID:    id,
-			Text:         reply,
-			Click:        true,
+			Conversation:   bound,
+			Kind:           kind,
+			AuthorID:       click.User.Email,
+			MessageID:      id,
+			Text:           reply,
+			Click:          true,
+			GatewayPressOn: ev.Message.Name,
+			Viewer:         gatewayPressViewer(click.User.Name),
 		}, ""
 	}
 	if ux.answered[ev.Message.Name] {
@@ -474,6 +479,16 @@ func (a *GoogleChatAdapter) classifyClick(ev *gchatEvent) (InboundMessage, strin
 		Click:        true,
 		Clicked:      ev.Message.Name,
 	}, ""
+}
+
+// gatewayPressViewer is a gateway-owned press's clicker as Chat addresses a
+// private message (InboundMessage.Viewer), as the Stop press reads it: a
+// name that is not a user's is no viewer.
+func gatewayPressViewer(name string) string {
+	if !strings.HasPrefix(name, gchatUsersToken) {
+		return ""
+	}
+	return name
 }
 
 // clickConversationLocked is the conversation a click on ev's message binds
