@@ -6352,8 +6352,9 @@ def test_extract_infra_failure_reason():
     assert harness._extract_infra_failure_reason(None) is None
 
 
-def test_rate_limit_reason_prefix_matches_guardrail_constant():
-    """_RATE_LIMIT_REASON_PREFIX must exactly match the guardrail exit constant."""
+def _load_guardrail_patch():
+    """deploy/docker/patches/kanban_guardrail_exit.py, loaded the way the image
+    loads it: its sibling patches (``kanban_ownership``) importable by bare name."""
     import importlib.util
     import pathlib
     import sys
@@ -6366,6 +6367,12 @@ def test_rate_limit_reason_prefix_matches_guardrail_constant():
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    return mod
+
+
+def test_rate_limit_reason_prefix_matches_guardrail_constant():
+    """_RATE_LIMIT_REASON_PREFIX must exactly match the guardrail exit constant."""
+    mod = _load_guardrail_patch()
 
     assert harness._RATE_LIMIT_REASON_PREFIX == mod.RATE_LIMIT_REASON_PREFIX
     reason_line = mod.rate_limit_block_reason("rate_limit", "429")
@@ -6373,14 +6380,7 @@ def test_rate_limit_reason_prefix_matches_guardrail_constant():
 
 
 def test_guardrail_block_kind_matches_the_patch_constant():
-    import importlib.util
-    import pathlib
-
-    path = pathlib.Path(__file__).resolve().parents[2] / "deploy/docker/patches/kanban_guardrail_exit.py"
-    spec = importlib.util.spec_from_file_location("kanban_guardrail_exit", path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    mod = _load_guardrail_patch()
     assert harness._GUARDRAIL_BLOCK_KIND == mod.RATE_LIMIT_BLOCK_KIND
 
 
