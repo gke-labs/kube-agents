@@ -317,12 +317,23 @@ const (
 	// the container above.
 	a2aBridgeUser = "bridge"
 
-	// a2aConsoleConfUser is the static user the console server logs in as.
+	// a2aConsoleConfUser is the retired static user the console server logged
+	// in as (#8701); the name stays reserved.
 	// The operator renders it into the server's env too, and
 	// TestTheConsoleServerLogsInAsTheConsoleIdentity holds the two together.
 	// It lives in this file because tests/conformance resolves each
 	// identity's user name out of this file and no other.
 	a2aConsoleConfUser = "console"
+
+	// a2aWebConsoleBusUser is the web console server's bus principal
+	// (a2a/cmd/web-console, #9208): a callout principal keyed on the console
+	// pod's own ServiceAccount, not the retired static `console` login.
+	a2aWebConsoleBusUser = "web-console"
+
+	// a2aConsoleReadSubjects is the gateway's console read route (#9208):
+	// requests the web console publishes and the gateway answers on the
+	// requester's inbox.
+	a2aConsoleReadSubjects = "a2a.console.read.>"
 
 	// a2aConsoleMCPUser is the static user the MCP server (a2a/cmd/mcp)
 	// logs in as, separated from console so its inbox prefix and
@@ -350,6 +361,9 @@ const (
 	// request's reply subject in APP under a2aServiceReplySubjects, and the
 	// curator answers there.
 	a2aMemoryProjectSubject = "a2a.memory.project"
+	// a2aMemorySubjects is every memory subject: the shared query, its
+	// replies and the project query.
+	a2aMemorySubjects = "a2a.memory.>"
 	// a2aServiceReplySubjects is where the server mints the reply subject of
 	// a request imported into APP as a service. The curator may publish here
 	// to answer the project query; APP exports one service (the project
@@ -635,6 +649,7 @@ func a2aIdentities(agent *agentv1alpha1.PlatformAgent) []a2aIdentity {
 		webIdentity(),
 		consoleIdentity(),
 		consoleMCPIdentity(),
+		webConsoleBusIdentity(agent, ns),
 		sysIdentity(),
 	)
 }
@@ -774,6 +789,16 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 		"$JS.FC.>",
 		"_INBOX.gateway.>",
 	)
+	// The project memory query (a2a/gateway/project_recall.go): the
+	// gateway asks it for a task it submits to the named project planner,
+	// and its reply comes back on _INBOX.gateway.> (subscribed below) through
+	// the service import. Only while the curator answers it
+	// (a2aMemoryProjectImportLines) and a planner is named, so an install
+	// that names none renders the grants it had. No other principal holds
+	// it: the gateway is the subject's one asker.
+	if gatewayAsksProjectMemory(agent) {
+		publish = append(publish, a2aMemoryProjectSubject)
+	}
 
 	id := a2aIdentity{
 		user:    a2aGatewayUser,
@@ -1552,16 +1577,18 @@ func webIdentity() a2aIdentity {
 
 // a2aBrowserSubscribeDeny is what web, console and console-mcp may not read
 // under their `a2a.>`: the verifier's subjects (see webIdentity), the
-// dispatcher's hand-off, the stop records, and, with the curator on, the
-// project memory query. A project query crosses APP's service export into
-// APP, where every APP subscriber on its subject receives it: the planner's
-// query text, its task id and the reply the server minted. Only the curator
-// may read it. With the curator off nothing sends it, and the list is as
-// before, so those installs' bus config doesn't change.
+// dispatcher's hand-off, the stop records, and, with the curator on, every
+// memory subject (a2aMemorySubjects): the shared query, its replies and the
+// project query. No browser asks or answers on them. With the curator off
+// nothing publishes there, and the list is unchanged, so those installs' bus
+// config doesn't change.
 func a2aBrowserSubscribeDeny() []string {
-	deny := []string{"a2a.cap.>", "a2a.dispatch.>", a2aDispatchStopPrefix + ">"}
+	// a2aConsoleReadSubjects: a console read request carries the asking
+	// person's login token (#9208), so no principal that reads a2a.> may see
+	// one, the model-driven console-mcp above all.
+	deny := []string{"a2a.cap.>", "a2a.dispatch.>", a2aDispatchStopPrefix + ">", a2aConsoleReadSubjects}
 	if a2aCuratorEnabled() {
-		deny = append(deny, a2aMemoryProjectSubject)
+		deny = append(deny, a2aMemorySubjects)
 	}
 	return deny
 }
@@ -1690,6 +1717,56 @@ func consoleMCPIdentity() a2aIdentity {
 		denySubscribe: a2aBrowserSubscribeDeny(),
 		// Off the TASKS durables the provision Job pre-creates (#4173).
 		denyPublish: withTasksFixedDurableDeny(nil),
+	}
+}
+
+// webConsoleServiceAccountName is the web console pod's ServiceAccount. The
+// chart renders the console (charts/kube-agents/templates/web-console.yaml)
+// and runs it as this name, derived from the agent's name so the operator can
+// key the console's bus principal on it without a field of its own.
+func webConsoleServiceAccountName(agent *agentv1alpha1.PlatformAgent) string {
+	return agent.Name + "-web-console"
+}
+
+// web-console: the web console server's bus principal (#9208, step 1).
+//
+// CALLOUT, keyed on the console pod's own ServiceAccount: the server is a pod
+// with a Kubernetes identity, so by this file's rule it holds no static
+// password. It presents a token projected for the bus audience, which the API
+// server will not accept, and the pod's default token, which the environment
+// page uses against the API server, is not one the callout accepts. Anyone who
+// can create a pod running as that ServiceAccount in the agent's namespace
+// gets this principal: the same trust as creating a pod there.
+//
+// Publish-only on its two subjects and subscribed to nothing but its own
+// inbox. chat.console.*.in carries a console turn to the gateway's console
+// adapter; a2a.console.read.> carries a read request the gateway answers on
+// the requester's inbox. No a2a.> subscription and no JetStream or KV verb:
+// the console reads conversations through the gateway, which bounds each read
+// by the asker's tier, never off the bus itself.
+//
+// Inert until the console dials the bus (#9208 step 4): the chart mounts the
+// token, but nothing reads it yet, and the gateway does not serve the read
+// route yet (step 2).
+func webConsoleBusIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity {
+	return a2aIdentity{
+		user:    a2aWebConsoleBusUser,
+		account: a2aAccountConsole,
+		comment: "the web console server (a2a/cmd/web-console): console turns on chat.console.*.in and\n" +
+			"read requests on a2a.console.read.>, replies on its own inbox. No a2a.> subscription,\n" +
+			"no JetStream or KV verb.",
+		auth:           a2aAuthCallout,
+		serviceAccount: a2aServiceAccountName(ns, webConsoleServiceAccountName(agent)),
+		// Its own inbox in both lists, as every principal here holds it
+		// (one inbox prefix per user): publishing there reaches only itself.
+		publish: []string{
+			"chat.console.*.in",
+			a2aConsoleReadSubjects,
+			"_INBOX." + a2aWebConsoleBusUser + ".>",
+		},
+		subscribe: []string{
+			"_INBOX." + a2aWebConsoleBusUser + ".>",
+		},
 	}
 }
 

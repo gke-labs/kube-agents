@@ -258,7 +258,7 @@ It does not cover an install where it is not applied: there, the gateway's `crea
 
 The [web console](/kube-agents/deploy/web-console/)'s ServiceAccount holds `get` and `patch` on the `PlatformAgent`, and RBAC cannot limit `patch` to fields. A fourth `ValidatingAdmissionPolicy`, `kube-agents-web-console-cr`, refuses any update by that ServiceAccount that changes something other than the console's own `kubeagents.x-k8s.io/` annotations and `spec.integration.forges`, `repositories` and `github`. The rest of the spec, the chat integrations' settings among it, and the labels, finalizers and owner references stay out of the console's reach.
 
-The source is [`k8s-operator/config/admission/web-console-cr-policy.yaml`](https://github.com/gke-labs/kube-agents/blob/main/k8s-operator/config/admission/web-console-cr-policy.yaml). The chart installs it with `admissionPolicy.enabled` on Kubernetes 1.30 or later, where the console and its environment page are on. It selects the console by its ServiceAccount name, `<release>-web-console`.
+The source is [`k8s-operator/config/admission/web-console-cr-policy.yaml`](https://github.com/gke-labs/kube-agents/blob/main/k8s-operator/config/admission/web-console-cr-policy.yaml). The chart installs it with `admissionPolicy.enabled` on Kubernetes 1.30 or later, where the console and its environment page are on. It selects the console by its ServiceAccount name, `<agent>-web-console` (any name ending `-web-console`).
 
 Inside `forges`, it keeps each existing forge's host, port, scheme, provider, `credentialsRef`, `caBundleRef` and `identity`, and the namespace of a forge with a `credentialsRef`. A forge the console adds may carry no `credentialsRef` or `caBundleRef`, and a GitHub forge it adds must sit at a host a GitHub forge already uses. The install's GitHub host, where the broker spends the GitHub App token, stays as it is.
 
@@ -506,6 +506,44 @@ under the same chat-role-only guard, and the broker deterministically stamps (or
 request bodies on the forge. Below Auto-merge proven fixes the broker also withholds the `kube-agents/auto-merge` commit status and refuses any write that
 adds the `kube-agents:auto-merge` label, with the code `DIAL_AUTOMERGE_OFF`. `session-kv` reports the stored level (defaulting to Propose fixes) on startup and every minute while `KUBEAGENTS_DIAL` is `on`, and the Slack Home tab raises or lowers it.
 
+### Draft mode
+
+Set `KUBEAGENTS_PROPOSAL_DRAFT` to `on` to have every pull request the agent opens start as a draft
+(a draft merge request on GitLab). Set it where you set `KUBEAGENTS_WRITE_MODE`; it applies once the
+operator has rolled the broker. Unset, empty or `off` is off, the default. Any other value is
+treated as `on`.
+
+The credential broker makes the draft, so the rule covers every pull request, reverts included, and
+the agent cannot leave it out. The agent cannot mark a draft ready: a person does that on the forge.
+On GitLab a line `/ready`, `/draft` or `/title` in a description or a comment is a command GitLab
+runs, and each can change whether the merge request is a draft. While draft mode is on the broker
+refuses text that carries such a line, with the code `DRAFT_MODE_QUICK_ACTION`, and the agent sends
+the text again without it. The chat message for the pull request says it is a draft.
+
+While draft mode is on the broker withholds the `kube-agents:auto-merge` label and its commit
+status, takes a carried label off when it next judges the pull request, and refuses a write that
+adds the label with the code `DRAFT_MODE_AUTOMERGE_OFF`. A green `kube-agents/auto-merge` status
+already on a pull request is set back to pending at that next judgement.
+
+On a forge that cannot have drafts, draft mode stops the agent opening pull requests there. Where
+the broker can tell beforehand, nothing opens and the agent reports why: Bitbucket Data Center has
+drafts from 8.18, and the broker reads the instance's release before it opens anything.
+
+Where the broker cannot tell beforehand, one pull request can still open ready for review. The
+broker leaves that pull request open, the agent reports it with its number and link, and from then
+on the broker refuses to open pull requests on that forge. The refusal lifts on Bitbucket Data
+Center once the broker reads a release that has drafts, and on every other forge only when the
+broker restarts. To let pull requests through again, turn draft mode off or upgrade the forge.
+
+A GitHub repository that cannot have draft pull requests rejects each one the agent tries to open.
+The broker passes GitHub's error back and does not remember it, so the next pull request there is
+tried again.
+
+A draft still counts as an open pull request: toward the
+[limit on open triage pull requests](/kube-agents/concepts/chatops/#limiting-the-open-triage-pull-requests),
+and in
+`kubeagents_vcs_proposals_ignored` when nobody acts on it.
+
 ## Change control & safety
 
 - **No direct cluster writes.** Enforced by RBAC (above) and by the persona's automation-first stance — the agent does not `kubectl apply`; a change you asked for becomes a pull request, and a diagnostic request gets its fix in the reply rather than on your repository. On an [explain-only](#explain-only-mode) install the broker refuses that pull request. See [Platform Agent](/kube-agents/concepts/platform-agent/) and [Declarative workflow](/kube-agents/concepts/declarative-workflow/).
@@ -594,9 +632,11 @@ adds the `kube-agents:auto-merge` label, with the code `DIAL_AUTOMERGE_OFF`. `se
 - **`upgrade-readiness-weekly-review` reads the budgets, workloads, admission webhooks, pods, nodes and storage objects of every cluster in scope every Saturday, whatever its version, and `upgrade-readiness-weekly-brief` is a model turn over what it wrote.** Once a week a `no_agent` script runs the same readiness report as the daily watch, one run per project on its roster. The roster is the projects the Cluster Agent profiles name and the management project, or `UPGRADE_READINESS_PROJECTS`, with the declared scope refusing a project outside it. Per project that is the three `gcloud` list reads plus `compute regions describe` per Standard cluster region and, per cluster not excluded, the `get-credentials`, the `kubectl` reads and the conditional `gcloud logging read` the watch's bullet above lists.
   - It registers each blocker and risk on the findings queue through the Session KV server's `/v1/findings` route on the agent pod. The budget, pool, exclusion and webhook names are the queue's object, and the report's fields and text are the detail. Tenant-written names therefore reach the queue, the report under `upgrade-readiness/weekly/` on the agent volume, a copy under `/opt/data/upgrade-readiness/weekly/` in the shell sandbox, and the brief in chat. They reach the brief by queue id (which embeds the namespace and object names) and in the one clause each line builds from them.
   - An hour later the brief job reads that copy and the queue as data and composes one message. Its turn holds the terminal tool alone and no MCP server (the entry's `enabled_toolsets` carries `no_mcp`), so `register_findings`, `update_finding` and the rest of `platform_control` are not in it, nor the file tools' writes. So nothing a tenant-written name says can make it register or decide a finding. The queue reads it needs are made before the turn by a pre-run script whose output the scheduler puts above the prompt. At `risk: high` its terminal is held to read-only inspection commands. The message carries the ids and object names and cites the report's path for the rest.
-- **`sa-role-watch` says when the agent's GSA holds more than `read-only`.** Every hour a `no_agent` script reads, through the shell sandbox and the credential broker, the `PlatformAgent` and its ServiceAccount in the agent's namespace and then `gcloud projects get-iam-policy` for the management project and every project in the resolved `spec.scope`. It names in chat each role that the `read-only` set does not carry, bound to the GSA the ServiceAccount's Workload Identity annotation names, and to the one the broker impersonates when federation is armed. It speaks when the role appears, again once a day from 12:00 UTC while it is held, and when it goes. With `billingExport` set, the [billing export's job role](/kube-agents/deploy/billing-queries/#roles-and-bindings) on the job project is not named.
+- **`sa-role-watch` says when one of the install's GSAs holds more than it should.** Every hour a `no_agent` script reads, through the shell sandbox and the credential broker, the `PlatformAgent` and the ServiceAccounts of the agent's namespace and its profiles namespace. It then runs `gcloud projects get-iam-policy` for the management project, every project in the resolved `spec.scope`, and the projects the scoped pool GSAs are mapped to, up to the scope's `maxProjects`. It speaks when a role appears, again once a day from 12:00 UTC while it is held, and when it goes.
+  - It names each role beyond the `read-only` set bound to the GSA the agent's ServiceAccount names for Workload Identity, the one the `PlatformAgent` declares there, and the one the broker impersonates when federation is armed. Any GSA another ServiceAccount in those namespaces names is checked the same way. A helper in the agent's namespace may also hold what Terraform grants it, such as LiteLLM's `roles/aiplatform.user`, under the chart's default name or the `app.kubernetes.io/name: litellm` label the chart gives a renamed one.
+  - Each scoped pool GSA is checked in its own project as well as the management project and the scope, and may hold no role. With Chat on, the Google Chat GSA is checked in the management project and the scope. Its own project isn't read, since the agent holds no role there, and the watch says so once. With `billingExport` set, the [billing export's job role](/kube-agents/deploy/billing-queries/#roles-and-bindings) held by the agent's own GSAs on the job project is not named.
   - The installer warns about an admin role in a `custom` set only when the set is chosen; this catches one granted any time after. It reads project-level bindings only, so a role granted on a folder, the organisation or a group the account belongs to is not seen, and a `custom` set chosen on purpose is reported like any other grant. It changes nothing.
-  - Its drift lines carry only account emails, project IDs and role IDs. An annotation or CR value that does not look like a service account email is refused rather than quoted, and a conditional grant is marked as one without the condition's free-text title. A role bound to `allUsers` or `allAuthenticatedUsers`, which every account holds, is named for the agent's accounts and marked public. Its failure lines quote one line of the failing command's error output inside a code span, cut short and with backticks replaced so the text cannot leave it. So nothing a policy author writes, and no formatting a command's output carries, reaches the Planning Agent's turn that posts it, and the entry declares `risk: low`.
+  - Its drift lines carry only account emails, project IDs and role IDs. An annotation or CR value that does not look like a service account email is refused rather than quoted, and a conditional grant is marked as one without the condition's free-text title. A role bound to `allUsers` or `allAuthenticatedUsers`, which every account holds, is named, marked public, for each checked account not allowed it. Its failure lines quote one line of the failing command's error output inside a code span, cut short and with backticks replaced so the text cannot leave it. So nothing a policy author writes, and no formatting a command's output carries, reaches the Planning Agent's turn that posts it, and the entry declares `risk: low`.
 - **Bounded recovery.** The agent retries a transient blocker through its recovery ladder (roughly five iterations or ~10 minutes) before escalating to a human instead of looping indefinitely; an authorization denial is reported at once, not retried.
 - **Read-only log access by default.** Every built-in permission set grants the agent `roles/logging.viewer`, not admin — it cannot tamper with the audit-log sinks. (The Terraform engine adds its roles as non-authoritative `google_project_iam_member` bindings, so a legacy `roles/logging.admin` grant made outside it is not removed automatically; audit and revoke such grants yourself.) Stronger environments should route an immutable log copy to a separate security project (see [User attribution](/kube-agents/reference/attribution/#trust-boundary)).
 - **`AgentPlugin` create/update is an administrative privilege.** Treat the permission to create an `AgentPlugin` as equivalent to running code inside the agent pod, because that is what it does. The plugin's OCI image is mounted into the agent container and Hermes imports it, so the plugin executes with the gateway Pod's ServiceAccount, `<name>-gateway-agent`, and its access to the credential proxy. The controls below constrain what a plugin can declare _in the CR_; none of them sandbox the plugin code itself. Restrict `agentplugins` RBAC to the same set of principals you would trust to change the agent's container image.

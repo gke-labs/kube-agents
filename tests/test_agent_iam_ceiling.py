@@ -706,6 +706,54 @@ class RuntimeRoleWatchTest(unittest.TestCase):
     def test_the_watch_allows_no_role_the_ceiling_forbids(self):
         self.assertEqual(set(), set(self.watch.READ_ONLY_ROLES) & FORBIDDEN_ROLES)
 
+    def test_each_helper_baseline_is_the_grant_terraform_makes(self):
+        # The LiteLLM gateway's account: its ServiceAccount name and its one
+        # project role, as the composition and the chart write them.
+        main = TF_MAIN.read_text(encoding="utf-8")
+        ksa = re.search(r'^\s*litellm_ksa\s*=\s*"([^"]+)"', main, re.M)
+        self.assertIsNotNone(ksa, "local.litellm_ksa moved")
+        self.assertEqual(ksa.group(1), self.watch.LITELLM_SERVICE_ACCOUNT)
+        chart = (REPO_ROOT / "charts" / "kube-agents" / "templates" / "litellm.yaml").read_text(encoding="utf-8")
+        self.assertIn(f'serviceAccountName | default "{self.watch.LITELLM_SERVICE_ACCOUNT}"', chart)
+        # Renamed, the account is known by the label the chart gives it.
+        account = re.search(r"kind: ServiceAccount\nmetadata:\n  name: \{\{ \$vertexSA \| quote \}\}.*?\n  labels:\n((?:    .*\n)+)", chart, re.S)
+        self.assertIsNotNone(account, "the chart's LiteLLM ServiceAccount moved")
+        label = [k for k, v in self.watch.HELPER_BY_LABEL.items() if v == self.watch.LITELLM_SERVICE_ACCOUNT]
+        self.assertEqual(1, len(label))
+        self.assertIn(f"    {self.watch.HELPER_LABEL}: {label[0]}\n", account.group(1))
+        grant = re.search(r'resource "google_project_iam_member" "litellm_vertex_user" \{(.*?)\n\}', main, re.S)
+        self.assertIsNotNone(grant, "the LiteLLM Vertex grant moved")
+        roles = re.findall(r'^\s*role\s*=\s*"([^"]+)"', grant.group(1), re.M)
+        self.assertEqual(roles, list(self.watch.HELPER_BASELINES[self.watch.LITELLM_SERVICE_ACCOUNT]))
+        self.assertEqual([self.watch.LITELLM_SERVICE_ACCOUNT], list(self.watch.HELPER_BASELINES))
+
+    def test_a_scoped_pool_account_is_given_no_project_role(self):
+        # scoped_pool.tf provisions the accounts with no grant of their own,
+        # which is why the watch allows them none: no project, folder or
+        # organisation IAM resource in the module, or in the full install that
+        # consumes its output, names a pool account.
+        module = REPO_ROOT / "terraform" / "modules" / "kube-agents-iam"
+        files = [*sorted(module.glob("*.tf")), REPO_ROOT / "terraform" / "examples" / "full-install" / "main.tf"]
+        start = re.compile(r'(?m)^resource "google_(project|folder|organization)_iam_(member|binding|policy)" "[^"]*"\s*\{')
+        pool_ref = re.compile(r"google_service_account\.scoped\b|scoped_service_accounts\b")
+        blocks = 0
+        for tf in files:
+            text = tf.read_text(encoding="utf-8")
+            for match in start.finditer(text):
+                depth, end = 1, match.end()
+                while depth and end < len(text):
+                    depth += {"{": 1, "}": -1}.get(text[end], 0)
+                    end += 1
+                blocks += 1
+                with self.subTest(file=tf.name, at=match.start()):
+                    self.assertNotRegex(text[match.start():end], pool_ref)
+        self.assertGreater(blocks, 0, "no IAM resource found; the pattern no longer matches the Terraform")
+        self.assertEqual((), tuple(self.watch.SCOPED_POOL_ALLOWED_ROLES))
+
+    def test_the_profiles_namespace_suffix_is_the_operators(self):
+        go = (REPO_ROOT / "k8s-operator" / "internal" / "controller" / "agentprofile_namespace.go").read_text(encoding="utf-8")
+        self.assertRegex(go, r'profileNamespaceSuffix\s*=\s*"%s"' % re.escape(self.watch.PROFILES_NAMESPACE_SUFFIX))
+
 
 if __name__ == "__main__":
     unittest.main()

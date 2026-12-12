@@ -6,7 +6,7 @@
 # Bases come from images.json, the repository's image inventory, spelled as
 # a2a/Dockerfile.verifier spells them, so `make images-check` covers them.
 ARG GOLANG_IMAGE=golang
-ARG GOLANG_VERSION=1.27-alpine
+ARG GOLANG_VERSION=1.27.5-alpine
 ARG DISTROLESS_IMAGE=gcr.io/distroless/static
 ARG DISTROLESS_VERSION=nonroot
 

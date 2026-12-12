@@ -196,6 +196,7 @@ PAIRED_MARKUP = re.compile(
 
 PR_HEADLINE = "I opened PR #{number} in {repo}. It's yours to review."
 PR_MERGED_HEADLINE = "I opened PR #{number} in {repo} and it auto-merged."
+PR_DRAFT_HEADLINE = "I opened draft PR #{number} in {repo}. It's yours to review and mark ready."
 PR_REF = "PR #{number}"
 #: The url in the worker's line, with a "PR" or "PR #412:" already in front of
 #: it, so "Opened PR <url>" reads "Opened PR #412" rather than "Opened PR PR
@@ -219,6 +220,7 @@ FILES_CHANGED = "Files changed ↗"
 FILES_PATH = "/files"
 MR_HEADLINE = "I opened merge request !{number} in {repo}. It's yours to review."
 MR_MERGED_HEADLINE = "I opened merge request !{number} in {repo} and it auto-merged."
+MR_DRAFT_HEADLINE = "I opened draft merge request !{number} in {repo}. It's yours to review and mark ready."
 #: The forge proposal state that replaces "It's yours to review." with auto-merged wording.
 MERGED_STATE = "merged"
 OPEN_MR = "Open MR ↗"
@@ -523,22 +525,27 @@ def _ref_markup(match: re.Match) -> str:
     return before[: -len(close)] if close and before.endswith(close) else before + close
 
 
-def pr_headline(url: str, repo: str, number: str, state: str = "") -> str:
-    """Headline for a PR or merge request; notes auto-merge when ``state`` is :data:`MERGED_STATE`."""
+def pr_headline(url: str, repo: str, number: str, state: str = "", draft: bool = False) -> str:
+    """Headline for a PR or merge request; notes auto-merge when ``state`` is
+    :data:`MERGED_STATE`, else a draft when ``draft`` is true."""
     merge_request = MR_URL.match(url) is not None
     if isinstance(state, str) and state.strip().lower() == MERGED_STATE:
         template = MR_MERGED_HEADLINE if merge_request else PR_MERGED_HEADLINE
+    elif draft is True:
+        template = MR_DRAFT_HEADLINE if merge_request else PR_DRAFT_HEADLINE
     else:
         template = MR_HEADLINE if merge_request else PR_HEADLINE
     return template.format(number=number, repo=repo)
 
 
-def pr_opened(url: str, repo: str, number: str, line: str, state: str = "") -> tuple[list[dict], str]:
+def pr_opened(
+    url: str, repo: str, number: str, line: str, state: str = "", draft: bool = False
+) -> tuple[list[dict], str]:
     """Blocks and fallback text for an opened PR or merge request; ``line`` is the
     worker's, the url shortened."""
     merge_request = MR_URL.match(url) is not None
     _, ref_format, lead, open_label, files_path = MR_LAYOUT if merge_request else PR_LAYOUT
-    headline = pr_headline(url, repo, number, state=state)
+    headline = pr_headline(url, repo, number, state=state, draft=draft)
     ref = PR_REF_URL.format(url=re.escape(url), tail=PR_URL_TAIL)
     span = re.compile(PR_REF_SPAN.format(lead=lead.format(number=number), ref=ref), re.IGNORECASE)
     shortened = span.sub(lambda m: ref_format.format(number=number) + _ref_markup(m), line)

@@ -3813,7 +3813,8 @@ SESSION_KUBECTL_VALUE_FLAGS: frozenset[str] = frozenset({
     "--api-group", "--template",
     # A paged collection read. Its value is judged by command_policy's
     # `kubernetes.raw-path` rule downstream, the same gate the shell's raw
-    # reads pass: a relative collection path on an allowlisted kind, on `get`.
+    # reads pass: a relative collection path on an allowlisted kind or in a
+    # Config Connector group, on `get`.
     # The rule's exact endpoints (`/metrics`, `KUBECTL_RAW_ENDPOINTS`) are
     # not a session's: the rule takes no role, so `_session_value_refused`
     # refuses a `--raw` whose decoded path names one, and the API server's
@@ -20882,10 +20883,15 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         writer: str | None = None
         if write:
             # The install's key is read only for a caller that could pass: a
-            # role refused anyway is refused without the ConfigMap read.
+            # role refused anyway is refused without the ConfigMap read, and
+            # so is a profile caller with no task (no credential, or a
+            # claims-only one), which every write rule refuses with
+            # RULE_REPORT_NO_TASK before it looks at a key. The read can fall
+            # back to kubectl with a 30s timeout, which a caller holding
+            # nothing must not be able to start (#9218).
             gitops_key: str | None = None
             registered: frozenset[str] = frozenset()
-            if role in (CALLER_ROLE_SHELL, CALLER_ROLE_PROFILE):
+            if role == CALLER_ROLE_SHELL or (role == CALLER_ROLE_PROFILE and task is not None):
                 try:
                     gitops_key, registered = report_install_store_keys()
                 except ReportStoreUnavailable as exc:
@@ -21601,6 +21607,12 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         # same keys in JSON, so its node metadata can be read and redacted
         # (container_metadata.forced_json).
         argv = container_metadata.forced_json(argv)
+        # A table read of Config Connector clusters or node pools runs with
+        # each row's kind and its header, so their rows can be told and their
+        # columns judged, for every caller (config_connector_metadata.kubectl_argv);
+        # also before confinement. The header goes after, when the caller
+        # asked for none.
+        argv, node_drop_headers = config_connector_metadata.kubectl_argv(argv)
         # A profile caller's argv is held to its task's target before any
         # policy reads it, so every check below judges the command that will
         # run: the injected --project, the target's context.
@@ -21846,6 +21858,15 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             except instance_metadata.MetadataRefusal as exc:
                 self._refuse_instance_metadata(exc, request_id, audit, count)
                 return
+            # A kubectl read of Config Connector clusters or node pools in a
+            # form whose node metadata values can't be taken out (describe, a
+            # template, a watch, a sort on a value), for every caller
+            # (config_connector_metadata); kube-proxy applies the same rule to
+            # a profile worker's kubectl when it is routed there.
+            kubectl_node_refusal = config_connector_metadata.kubectl_refusal(exec_argv)
+            if kubectl_node_refusal is not None:
+                self._refuse_config_connector(kubectl_node_refusal, request_id, audit, count)
+                return
             # It already carries the broker's --format, or a pinned GCE audit
             # format (forced_json, above confinement), so redact_output always
             # reads JSON.
@@ -21940,6 +21961,19 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 if metadata_count:
                     result = replace(result, stdout=metadata_stdout, stdout_cut_at=None)
                     LOGGER.info("command metadata values redacted request_id=%s values=%d", request_id, metadata_count)
+                # A Config Connector cluster or node pool read's node metadata
+                # values go here, for every caller (config_connector_metadata).
+                node_stdout, node_outcome = config_connector_metadata.kubectl_redact_output(
+                    exec_argv, result.stdout,
+                    # Cut by the cap, a timeout, the drain stopping it, or a
+                    # signal: any of them can end YAML at an item boundary.
+                    result.stdout_truncated or result.timed_out or result.stdout_cut_at is not None or result.exit_code < 0,
+                    node_drop_headers,
+                )
+                if node_outcome is not None and node_stdout is not result.stdout:
+                    result = replace(result, stdout=node_stdout, stdout_cut_at=None)
+                if node_outcome in ("redacted", "withheld"):
+                    LOGGER.info("command config connector output %s request_id=%s", node_outcome, request_id)
                 # Its stderr too: gcloud prints an answer it could not decode
                 # whole there (instance_metadata.redact_stderr).
                 metadata_stderr, withheld_stderr = instance_metadata.redact_stderr(exec_argv, result.stderr)
@@ -24425,6 +24459,14 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     # under, and never part of whether the verb is allowed.
                     with self._forge_job():
                         result = route(payload)
+                except vcs_broker.ProposalOpenedNotDraft as exc:
+                    # Refused, and the proposal is open on the forge all the
+                    # same: the task owns it and the write is logged, as on a
+                    # create that was answered. No claim token: it is not announced.
+                    if role == CALLER_ROLE_PROFILE and verb == PROPOSAL_CREATE_VERB:
+                        self._record_task_proposal(principal, exc.created, task_key)
+                    self._log_profile_write(principal, verb, exc.created, task_key)
+                    raise
                 except BaseException:
                     if fresh_branch is not None:
                         # The publish that would have made the branch failed;
@@ -25208,6 +25250,24 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         self._json(
             HTTPStatus.FORBIDDEN,
             {"status": "blocked", "code": "SECURITY_POLICY_BLOCKED", "rule": exc.rule, "message": str(exc)},
+        )
+
+    def _refuse_config_connector(
+        self, refusal: tuple[str, str], request_id: str, audit: Callable, count: Callable,
+    ) -> None:
+        """Answer a kubectl read of Config Connector clusters or node pools in a
+        form whose node metadata values the broker can't take out
+        (config_connector_metadata.kubectl_refusal). The message is the
+        module's own text; it never echoes the caller's argv."""
+        rule, message = refusal
+        LOGGER.warning(
+            "config connector refusal request_id=%s rule=%s", request_id, rule,
+            extra=audit(AUDIT_STATUS_BLOCKED, rule=rule),
+        )
+        count(TOOL_STATUS_BLOCKED)
+        self._json(
+            HTTPStatus.FORBIDDEN,
+            {"status": "blocked", "code": "SECURITY_POLICY_BLOCKED", "rule": rule, "message": message},
         )
 
     def _refuse_excluded_cluster(

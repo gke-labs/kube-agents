@@ -13693,6 +13693,31 @@ class TestOpenRemediationPr(HarnessTestCase):
         with self.assertRaises(audit_report.ForgeError):
             self.open_it()
 
+    def test_a_draft_mode_refusal_is_not_adopted_as_a_remediation_pr(self):
+        # Draft mode on, and the forge opened the pull request ready for review:
+        # the broker refuses, and the lookup by branch would find the pull
+        # request this very create opened.
+        self.harness.replies = {
+            f"proposal-list source={self.branch}": proposals_view([pr(8, self.branch)]),
+        }
+        real_forge = audit_report.forge
+
+        def refusing(verb, repo, payload, target=None):
+            if verb != "proposal-create":
+                return real_forge(verb, repo, payload, target)
+            audit_report._LAST_REFUSAL[repo] = audit_report.DRAFT_NOT_MADE_CODE
+            raise audit_report.ForgeError(
+                "proposal-create on acme/fleet failed [DRAFT_NOT_MADE]: Proposal 8 is open and is not a draft. "
+                "It is at https://github.com/acme/fleet/pull/8."
+            )
+
+        self.patch_attr("forge", refusing)
+        with self.assertRaises(audit_report.ForgeError) as caught:
+            self.open_it()
+        self.assertIn("https://github.com/acme/fleet/pull/8", str(caught.exception))
+        self.assertEqual(self.harness.forge_calls("proposal-update", number=8), [])
+        self.assertEqual(self.harness.forge_calls("proposal-list"), [])
+
 
 class TestOpenRefreshIsUnreachable(BaseTestCase):
     """Why `sync_remediation_labels` alone could not have fixed anything.

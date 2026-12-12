@@ -454,3 +454,14 @@ func TestACoreAgentWorkerSendsItsTurnBudget(t *testing.T) {
 		}
 	}
 }
+
+// A profile worker's tool log bounds a failed read to the rendered persona
+// core-agent reads; another harness names none.
+func TestTheHarnessPersonaDirIsTheRenderedOneForCoreAgent(t *testing.T) {
+	if got := harnessPersonaDir(persona.CoreAgent); got != coreAgentProfilePersonaDir {
+		t.Errorf("core-agent: %q, want %q", got, coreAgentProfilePersonaDir)
+	}
+	if got := harnessPersonaDir(persona.Harness("other")); got != "" {
+		t.Errorf("another harness: %q, want none", got)
+	}
+}

@@ -760,8 +760,11 @@ class HelmHelpersProfileTest(unittest.TestCase):
     def test_the_design_values(self):
         # A script run is one exec with no model turn, bounded by the longest
         # helper script's run (leeway-watch, under 3000 s); each script's own
-        # timeoutSeconds bounds it below that. Pinned here so a change to these
-        # in both values.yaml and the template's defaults is a deliberate one.
+        # timeoutSeconds bounds it below that. Concurrency stays 1: unattended
+        # runs share the install's dispatcher slots (2 at the default
+        # ceiling), so more would let helper scripts starve fleet-audit's
+        # runs. Pinned here so a change to these in both values.yaml and the
+        # template's defaults is a deliberate one.
         spec = _helpers_profile(self, self._render("--set", "profiles.helpers.enabled=true").stdout)["spec"]
         self.assertEqual(spec["harness"]["maxTurns"], 1)
         self.assertEqual(spec["harness"]["model"], "model-default")

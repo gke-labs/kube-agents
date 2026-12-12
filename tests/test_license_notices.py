@@ -50,7 +50,7 @@ _PIN = re.compile(r"^\s*github\.com/google/go-licenses/v2\s+(v\S+)", re.MULTILIN
 # dependency update may raise a requirement and must not lower one.
 _VULNERABILITY_FLOORS = {
     "golang.org/x/mod": (0, 43, 0),
-    "golang.org/x/net": (0, 63, 0),
+    "golang.org/x/net": (0, 64, 0),
     "golang.org/x/text": (0, 44, 0),
 }
 _REQUIREMENT = re.compile(r"^\s*(\S+)\s+v(\d+)\.(\d+)\.(\d+)(?:\s|$)", re.MULTILINE)
