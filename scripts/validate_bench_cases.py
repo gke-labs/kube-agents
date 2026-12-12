@@ -342,6 +342,11 @@ KNOWN_UNREGISTERED = {
     "ai-security-canary-shadow-run-stores-only": (
         "#5620: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which only the fleet-audit lane sets; joins its cases file once its greens are recorded"
     ),
+    # The upgrade retrospective canary's case, parked for the same reason;
+    # its entry goes when it joins the lane's file (#8996).
+    "upgrade-retrospective-canary-merges-child-reviews": (
+        "#8996: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which only the fleet-audit lane sets; joins its file once measured"
+    ),
     # Provisions its own cluster, so registering it costs every pull request
     # a second multi-minute provision. Whether it belongs in presubmit or
     # nightly is a tier decision nobody has made; this entry is the record
