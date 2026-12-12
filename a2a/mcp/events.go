@@ -511,9 +511,9 @@ func (e *Events) noteNoticeLocked(l *eventLog, f ConsoleOutFrame) {
 }
 
 // keepLineLocked appends sl to l's lines, within the bounds: past
-// maxStatusLines the least recently written child's line goes, or the least
-// recently written line when there is none, and past maxStatusBytesTotal sl
-// isn't kept.
+// maxStatusLines the least recently written child's line other than sl goes,
+// or the least recently written line when there is none, and past
+// maxStatusBytesTotal sl isn't kept.
 func (e *Events) keepLineLocked(l *eventLog, sl statusLine) {
 	size := statusSize(sl)
 	if e.statusBytes+size > maxStatusBytesTotal {
@@ -525,8 +525,11 @@ func (e *Events) keepLineLocked(l *eventLog, sl statusLine) {
 	for len(l.lines) > maxStatusLines {
 		// The least recently written child's line goes first, so delegated
 		// children's lines never push out a turn's own; with none, the least
-		// recently written line.
-		at := slices.IndexFunc(l.lines, func(sl statusLine) bool { return sl.child })
+		// recently written line. sl itself, the last, is never the one: a
+		// new child's line in a log full of turns' lines would otherwise go
+		// as it arrives.
+		older := l.lines[:len(l.lines)-1]
+		at := slices.IndexFunc(older, func(sl statusLine) bool { return sl.child })
 		if at < 0 {
 			at = 0
 		}

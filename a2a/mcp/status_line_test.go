@@ -363,6 +363,24 @@ func TestAChildsLineIsDroppedBeforeATurnsOwn(t *testing.T) {
 	}
 }
 
+// A child's line that arrives in a log full of turns' lines is kept, and
+// its edit lands: the least recently written turn line goes instead.
+func TestANewChildsLineIsKeptInALogFullOfTurns(t *testing.T) {
+	e := statusEvents(t, "tok")
+	for i := range maxStatusLines {
+		id := fmt.Sprintf("task-r%02d", i)
+		put(e, "tok", lineFrame("line-"+id, id, "⏳ submitted…"))
+	}
+	put(e, "tok", childLineFrame("line-child", "task-child", "⏳ submitted…"))
+	put(e, "tok", ConsoleOutFrame{MessageID: "line-child", Text: "⏳ waiting child", Edit: true})
+	if line, _, _ := e.taskStatusAnywhere("task-child"); line != "⏳ waiting child" {
+		t.Fatalf("a new child's line in a full log = %q, want its edit", line)
+	}
+	if line, _, _ := e.taskStatus("tok", "task-r00"); line != "" {
+		t.Fatalf("the oldest turn line stayed: %q", line)
+	}
+}
+
 // A child's line never sets the turn's task: noticedTask takes only a line
 // that names the turn's own frame (#9238).
 func TestAChildsLineNeverSetsTheTurnsTask(t *testing.T) {
