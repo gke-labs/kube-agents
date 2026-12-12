@@ -137,6 +137,12 @@ class ConfigurationTest(unittest.TestCase):
         self.assertEqual("acme/infra", built.parse("https://www.gitlab.com/acme/infra"))
         self.assertEqual(("gitlab.example.com",), GitLabForge("gitlab.example.com", "/t").hosts)
 
+    def test_ready_draft_and_title_are_declared_as_commands_text_can_run(self):
+        # The broker's draft mode refuses text that carries one (`vcs_broker.refuse_draft_quick_actions`).
+        # `/title` too: the draft marker is the title's prefix.
+        self.assertEqual(("ready", "draft", "title"), GitLabForge.draft_quick_actions)
+        self.assertEqual(("ready", "draft", "title"), forge().draft_quick_actions)
+
     def test_the_whole_host_is_allowed_only_when_asked_for(self):
         # Review: omitting allowedPaths silently granted the whole host.
         with self.assertRaises(ValueError) as caught:

@@ -184,8 +184,11 @@ type gatewayScenario struct {
 	// another profile (a delegate artifact) and then finishes with its own
 	// result, as a profile parent does once its children end.
 	profileDelegates bool
-	decoys           bool      // before the root: another conversation's turn, a delegated child here, an earlier turn's late submission, and a cancel here
-	frames           *frameLog // when set, every frame the gateway reads is recorded
+	// profileHeld, on an addressed turn: nothing reaches the root's stream,
+	// as for a profile task held in its queue.
+	profileHeld bool
+	decoys      bool      // before the root: another conversation's turn, a delegated child here, an earlier turn's late submission, and a cancel here
+	frames      *frameLog // when set, every frame the gateway reads is recorded
 	// after, when set, runs once the turn's tasks are published, on its
 	// own goroutine, with the gateway's connection: a card's posts come
 	// from there (publishNotify).
@@ -302,6 +305,9 @@ func runFakeGateway(t *testing.T, url string, js jetstream.JetStream, sc gateway
 				publishArtifact(t, js, addressed.Addressee, root, lib.ArtifactDelegate, "cluster: look at the node pool")
 				publishResult(t, js, addressed.Addressee, root, answerText)
 				publishStatus(t, js, addressed.Addressee, root, lib.StateCompleted, true)
+				return
+			}
+			if sc.profileHeld {
 				return
 			}
 			publishRun(t, js, addressed.Addressee, root, answerText, sc.finish)

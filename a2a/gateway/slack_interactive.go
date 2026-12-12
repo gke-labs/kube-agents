@@ -21,7 +21,10 @@ import (
 // clicker: its text is the choice's reply (the button's value), or its label
 // when it has none, handed to the gateway exactly like a typed message, so it
 // passes the principal map and the allowlist like one and carries no intent
-// of its own (spec-a2a-payloads.md, "choices"). Once the gateway says the
+// of its own (spec-a2a-payloads.md, "choices"). One reply is cut first: an
+// incident option that an earlier release drew still sends its label ahead of
+// its fixed option reply, and the turn is that reply alone
+// (chattext.CutLedOptionReply). Once the gateway says the
 // clicker is verified (VerifiedObserver), the clicked message is rewritten:
 // its choice buttons removed and "✓ <name>: <label>" added, the clicker
 // named by their Slack display name, never by a mention or an id. A click
@@ -562,6 +565,9 @@ func (s *SlackAdapter) interactive(raw json.RawMessage) (InboundMessage, bool) {
 	if text == "" {
 		text = action.Text.Text
 	}
+	// A button drawn before an incident option's reply named the option
+	// alone still sends its label ahead of the reply; the turn is the reply.
+	text = chattext.CutLedOptionReply(text, action.Text.Text)
 	if strings.TrimSpace(text) == "" {
 		return InboundMessage{}, false
 	}
@@ -602,6 +608,7 @@ func (s *SlackAdapter) interactive(raw json.RawMessage) (InboundMessage, bool) {
 	s.addPendingLocked(slackPendingKey(conversation, p.ActionTS), slackPending{conversation: conversation,
 		author: p.User.ID, text: text, click: true, label: action.Text.Text, question: q})
 	s.mu.Unlock()
+	turn.Clicked = p.Message.TS
 	return turn, true
 }
 

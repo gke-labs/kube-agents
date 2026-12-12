@@ -139,6 +139,7 @@ func sessionRevocationsIdentityFor(agent *agentv1alpha1.PlatformAgent, ns string
 		scopePublisherName(agent),
 		a2aDispatcherName(agent),
 		teamsInboundName(agent),
+		webConsoleServiceAccountName(agent),
 	} {
 		if broker == other {
 			return a2aIdentity{}, false

@@ -160,6 +160,19 @@ func TestScrubReadsLongTextAfterAMarkerInLinearTime(t *testing.T) {
 			return repeat("the token is [REDACTED]token", "-a")(size) + "='a1b2c3d4e5'"
 		}},
 		{"markers in prose", repeat("", "the pod is [REDACTED] a1b2c3d4e5f6 ")},
+		{"a table with a marker in every row", repeat("NAME    TOKEN        POD\n", "app-a   [REDACTED]   a1b2c3d4e5f6\n")},
+		{"one long row of marker cells", func(size int) string {
+			var h, r strings.Builder
+			for h.Len()+r.Len() < size {
+				h.WriteString("TOKEN        ")
+				r.WriteString("[REDACTED]   ")
+			}
+			return h.String() + "POD\n" + r.String() + "a1b2c3d4e5f6"
+		}},
+		{"rows whose cell counts change line by line", repeat("", "TOKEN   POD\n[REDACTED]   a1b2c3d4e5f6   x\n")},
+		{"a long header", func(size int) string {
+			return repeat("", "TOKEN   POD   ")(size) + "\n[REDACTED]   a1b2c3d4e5f6"
+		}},
 	}
 	for _, sh := range shapes {
 		short, long := sh.text(shortSize), sh.text(shortSize*sizeRatio)
@@ -274,4 +287,117 @@ func TestScrubCutsAGluedValueFromAKeyJoinedByADashOrADot(t *testing.T) {
 		"the token is [REDACTED]" + w + "-pwd: " + v:                  "the token is [redacted]-pwd: [redacted]",
 		"the token is [REDACTED]" + w + "-auth='" + v + "'":           "the token is [redacted]-auth='[redacted]'",
 	})
+}
+
+// In a plain-text table, a command's listing with its cells split by a tab
+// or two or more spaces, the cell after a marker that is a whole cell
+// under a credential column's header is the row's next field when its own
+// column's header names a resource or its state and the word reads as a
+// resource's name: it is kept. The marker written for
+// a value in a credential column between them is read the same way, and a
+// marker after a kept field is read as one after a marker, so a second
+// scrub changes nothing.
+func TestScrubKeepsTheNextFieldAfterAMarkerInATable(t *testing.T) {
+	const v = markerTailValue
+	const pod = "web-7f9c8d6b5-x2k4q"
+	keep := []string{
+		"NAME    TOKEN        POD\napp-a   [REDACTED]   " + pod + "\n",
+		"NAME\tPASSWORD\tPOD\tSTATUS\napp-a\t[REDACTED]\t" + pod + "\tRunning",
+		"NAME    API KEY      POD                   AGE\napp-a   [REDACTED]   " + pod + "   5d\napp-b   [redacted]   " + pod + "   6d\n",
+		"  NAME    SECRET       NODE\r\n  app-a   [Redacted]   " + pod + "\r\n",
+		"TOKEN        POD\n[REDACTED]   " + pod + "\n[REDACTED]   " + pod,
+		"NAME    TOKEN        POD\napp-a   [REDACTED]   " + pod + "   \n",
+	}
+	rows := map[string]string{}
+	for _, in := range keep {
+		rows[in] = in
+	}
+	rows["TOKEN        API KEY      POD\n[REDACTED]   "+v+"   "+pod] = "TOKEN        API KEY      POD\n[REDACTED]   [redacted]   " + pod
+	rows["TOKEN        STATUS                CLIENT SECRET   PASSWORD\n[REDACTED]   "+pod+"   [redacted]      "+v] = "TOKEN        STATUS                CLIENT SECRET   PASSWORD\n[REDACTED]   " + pod + "   [redacted]      [redacted]"
+	// A credential column after the kept field is still read.
+	rows["TOKEN        POD                   PASSWORD\n[REDACTED]   "+pod+"   "+v] = "TOKEN        POD                   PASSWORD\n[REDACTED]   " + pod + "   [redacted]"
+	// The marker written for a value in a credential column keeps the
+	// field after it on a second scrub, as on the first.
+	rows["TOKEN        API KEY      POD\n[redacted]   [redacted]   "+pod] = "TOKEN        API KEY      POD\n[redacted]   [redacted]   " + pod
+	rows["TOKEN        PASSWORD     POD\n[REDACTED]   [REDACTED]   "+pod] = "TOKEN        PASSWORD     POD\n[REDACTED]   [REDACTED]   " + pod
+	checkMarkerRows(t, rows)
+}
+
+// Outside that shape a word after a marker is read as before: the
+// marker's column names no credential, the next column holds values or
+// credentials, there is no header or a blank line or another line splits
+// it off, a row's cells differ in number from its header's, the gap is one
+// space, the marker is keyed in its cell or by the cell before it, or has
+// text glued onto it, the
+// header holds a token-shaped word or a marker, the next column's header
+// has a word other than one naming a resource or its state or a column
+// that names neither stands between, the word is
+// not the whole cell or reads as a token (no joiner, a long part, a
+// UUID), and in prose.
+func TestScrubStillReadsAfterAMarkerOutsideATable(t *testing.T) {
+	const pod = "web-7f9c8d6b5-x2k4q"
+	const r = "[redacted]"
+	rows := map[string]string{
+		"NAME    DATA         POD\napp-a   [REDACTED]   " + pod:                                                                   "NAME    DATA         POD\napp-a   [REDACTED]   " + r,
+		"NAME    ROLE         POD\napp-a   [REDACTED]   " + pod:                                                                   "NAME    ROLE         POD\napp-a   [REDACTED]   " + r,
+		"NAME    TOKEN        VALUE\napp-a   [REDACTED]   " + pod:                                                                 "NAME    TOKEN        VALUE\napp-a   [REDACTED]   " + r,
+		"NAME    TOKEN        SECRET NAME\napp-a   [REDACTED]   " + pod:                                                           "NAME    TOKEN        SECRET NAME\napp-a   [REDACTED]   " + r,
+		"NAME    TOKEN        PASS\napp-a   [REDACTED]   " + pod:                                                                  "NAME    TOKEN        PASS\napp-a   [REDACTED]   " + r,
+		"app-a   [REDACTED]   " + pod:                                                                                             "app-a   [REDACTED]   " + r,
+		"NAME    TOKEN        POD\n\napp-a   [REDACTED]   " + pod:                                                                 "NAME    TOKEN        POD\n\napp-a   [REDACTED]   " + r,
+		"NAME    TOKEN        POD\nsome note\napp-a   [REDACTED]   " + pod:                                                        "NAME    TOKEN        POD\nsome note\napp-a   [REDACTED]   " + r,
+		"NAME    TOKEN        POD\napp-a   [REDACTED]   " + pod + "   5d":                                                         "NAME    TOKEN        POD\napp-a   [REDACTED]   " + r + "   5d",
+		"NAME  TOKEN POD\napp-a  [REDACTED] " + pod:                                                                               "NAME  TOKEN POD\napp-a  [REDACTED] " + r,
+		"NAME    TOKEN               POD\napp-a   Bearer [REDACTED]   " + pod:                                                     "NAME    TOKEN               POD\napp-a   Bearer [REDACTED]   " + r,
+		"NAME    TOKEN        POD\napp-a   [REDACTED]a1b2c3d4e5f6   " + pod:                                                       "NAME    TOKEN        POD\napp-a   " + r + "   " + r,
+		"NAME    TOKEN        POD9a8b7c6d5\napp-a   [REDACTED]   " + pod:                                                          "NAME    TOKEN        " + r + "\napp-a   [REDACTED]   " + r,
+		"NAME    TOKEN        [REDACTED]\napp-a   [REDACTED]   " + pod:                                                            "NAME    TOKEN        [REDACTED]\napp-a   [REDACTED]   " + r,
+		"NAME    TOKEN        ROLE\napp-a   [REDACTED]   " + pod:                                                                  "NAME    TOKEN        ROLE\napp-a   [REDACTED]   " + r,
+		"NAME    TOKEN        POD\napp-a   [REDACTED]   '" + pod + "'":                                                            "NAME    TOKEN        POD\napp-a   [REDACTED]   '" + r + "'",
+		"NAME    TOKEN        POD\napp-a   [REDACTED]   " + pod + " x":                                                            "NAME    TOKEN        POD\napp-a   [REDACTED]   " + r + " x",
+		"SCHEME   TOKEN        POD\nBearer   [REDACTED]   " + pod:                                                                 "SCHEME   TOKEN        POD\nBearer   [REDACTED]   " + r,
+		"NAME    KEY      TOKEN        POD\napp-a   token:   [REDACTED]   " + pod:                                                 "NAME    KEY      TOKEN        POD\napp-a   token:   [REDACTED]   " + r,
+		"*TOKEN*      POD\n[REDACTED]   " + pod:                                                                                   "*TOKEN*      POD\n[REDACTED]   " + r,
+		"NAME    TOKEN        DESCRIPTION\napp-a   [REDACTED]   " + pod:                                                           "NAME    TOKEN        DESCRIPTION\napp-a   [REDACTED]   " + r,
+		"NAME    TOKEN        POD\napp-a   [REDACTED]   Web-7f9c8d6b5-X2k4q":                                                      "NAME    TOKEN        POD\napp-a   [REDACTED]   " + r,
+		"NAME    TOKEN        POD\napp-a   [REDACTED]   a1b2c3d4e5f6":                                                             "NAME    TOKEN        POD\napp-a   [REDACTED]   " + r,
+		"NAME    TOKEN        POD\napp-a   [REDACTED]   9f2c4e1a7b3d5f60a8c2e4b6d1f3a5c7":                                         "NAME    TOKEN        POD\napp-a   [REDACTED]   " + r,
+		"NAME    TOKEN        POD\napp-a   [REDACTED]   web-9f2c4e1a7b3d5f60a8c2":                                                 "NAME    TOKEN        POD\napp-a   [REDACTED]   " + r,
+		"NAME    TOKEN        POD\napp-a   [REDACTED]   9f2c4e1a-7b3d-4f60-a8c2-e4b6d1f3a5c7":                                     "NAME    TOKEN        POD\napp-a   [REDACTED]   " + r,
+		"TOKEN                    TOKEN        DATA            POD\n[REDACTED]abc123def456   [redacted]   Ab3dEf9hJk2Lm   " + pod: "TOKEN                    TOKEN        DATA            POD\n[redacted]   [redacted]   [redacted]   " + r,
+		"TOKEN        DATA            POD\n[REDACTED]   Ab3dEf9hJk2Lm   " + pod:                                                   "TOKEN        DATA            POD\n[REDACTED]   [redacted]   " + r,
+		"The password is [REDACTED] " + pod + " restarted.":                                                                       "The password is [REDACTED] " + r + " restarted.",
+	}
+	checkMarkerRows(t, rows)
+}
+
+// A tracked value in a table's credential column whose rest an answer
+// wrapped onto the lines below goes whole, its rest included, and the
+// table rule keeps nothing after a marker but a resource's name in a
+// neutral column, on the first scrub and the second.
+func TestScrubKeepsATrackedWrappedValueWholeInATable(t *testing.T) {
+	const result = "v: xoxb-SYNTH1-FAKE22-\nVALUE3-\nNOT4A-\nZZ99"
+	const wrapped = "xoxb-SYNTH1-FAKE22-\nVALUE3-\nNOT4A-\nZZ99"
+	const pod = "web-7f9c8d6b5-x2k4q"
+	s := collectedFrom(t, result)
+	rows := map[string]string{
+		"NAME    TOKEN                 POD\napp-a   " + wrapped + "\napp-b   [REDACTED]            " + pod: "NAME    TOKEN                 POD\napp-a   [redacted]\napp-b   [REDACTED]            [redacted]",
+		"NAME    TOKEN                 POD\napp-b   [REDACTED]            " + pod + "\napp-a   " + wrapped: "NAME    TOKEN                 POD\napp-b   [REDACTED]            " + pod + "\napp-a   [redacted]",
+		"TOKEN        PASSWORD              POD\n[REDACTED]   " + wrapped:                                  "TOKEN        PASSWORD              POD\n[REDACTED]   [redacted]",
+		"NAME    POD                   TOKEN\napp-a   " + pod + "   " + wrapped:                            "NAME    POD                   TOKEN\napp-a   " + pod + "   [redacted]",
+	}
+	for in, want := range rows {
+		got := Scrub(in, s)
+		if got != want {
+			t.Errorf("Scrub(%q)\n got %q\nwant %q", in, got, want)
+		}
+		for _, part := range []string{"SYNTH1", "FAKE22", "VALUE3", "NOT4A", "ZZ99"} {
+			if strings.Contains(got, part) {
+				t.Errorf("Scrub(%q) = %q keeps %q", in, got, part)
+			}
+		}
+		if again := Scrub(got, s); again != got {
+			t.Errorf("Scrub is not idempotent on %q: %q, then %q", in, got, again)
+		}
+	}
 }

@@ -1018,6 +1018,13 @@ KUBECTL_RAW_COLLECTIONS: frozenset[str] = frozenset(
         "/apis/storage.k8s.io/v1/storageclasses",
     }
 )
+# Config Connector's kinds, for fleet-audit §2.12 (kcc_health.py): the
+# collector finds them through discovery, a few hundred kinds across one API
+# group per Google Cloud service, so they are admitted by group rather than
+# listed. Every collection in a group ending in one of these suffixes may be
+# paged; a plain `kubectl get <kind> -A -o json` already reads the same
+# objects, so the raw path reads nothing a get does not.
+KUBECTL_RAW_GROUP_SUFFIXES: tuple[str, ...] = (".cnrm.cloud.google.com",)
 # Read-only endpoints that are not collections and that shipped skills name
 # verbatim: gke-upgrades reads the API server's own metrics through
 # `kubectl get --raw /metrics`. Admitted as exact paths, with no query, so the
@@ -1034,7 +1041,7 @@ _RAW_SEGMENT = r"[a-z0-9][a-z0-9-]*"
 _RAW_GROUP = r"[a-z0-9][a-z0-9.-]*"
 _RAW_VERSION = r"v[0-9]+(?:(?:alpha|beta)[0-9]+)?"
 _RAW_PATH_RE = re.compile(
-    rf"^(?P<prefix>/api/v1|/apis/{_RAW_GROUP}/{_RAW_VERSION})"
+    rf"^(?P<prefix>/api/v1|/apis/(?P<group>{_RAW_GROUP})/{_RAW_VERSION})"
     rf"(?:/namespaces/{_RAW_SEGMENT})?/(?P<resource>{_RAW_SEGMENT})$"
 )
 # What a selector or a continue token is made of once percent-decoded: label
@@ -1067,7 +1074,9 @@ _RAW_QUERY_SEPARATOR = "?"
 _RAW_SHAPE = (
     "kubectl get --raw reads one API collection: a relative /api/v1/<resource> or "
     "/apis/<group>/<version>/<resource> path, optionally under /namespaces/<name>, on a "
-    "kind the fleet collectors page through, with only the list query keys "
+    "kind the fleet collectors page through or in a Config Connector group "
+    "(" + ", ".join(f"*{suffix}" for suffix in KUBECTL_RAW_GROUP_SUFFIXES) + "), "
+    "with only the list query keys "
     + ", ".join(sorted(KUBECTL_RAW_QUERY_KEYS))
     + "; or exactly "
     + ", ".join(sorted(KUBECTL_RAW_ENDPOINTS))
@@ -1761,7 +1770,10 @@ def _kubectl_raw_path_problem(value: str | None) -> str | None:
     if match is None:
         return f"{decoded!r} is not a relative collection path"
     collection = f"{match.group('prefix')}/{match.group('resource')}"
-    if collection not in KUBECTL_RAW_COLLECTIONS:
+    group = match.group("group")
+    if collection not in KUBECTL_RAW_COLLECTIONS and not (
+        group is not None and group.endswith(KUBECTL_RAW_GROUP_SUFFIXES)
+    ):
         return f"{collection} is not a collection a raw read may page"
     seen: set[str] = set()
     for key, item in _query_pairs(query):

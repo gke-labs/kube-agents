@@ -162,6 +162,10 @@ class GitLabForge(Forge):
     # A `/label ~x` line in a note or a description is a quick action GitLab
     # runs under the credential that posted it.
     text_sets_labels = True
+    # `/ready` and `/draft` lines are quick actions too, and set what their
+    # names say on the merge request the text is posted to. `/title` sets the
+    # title, and the draft marker is the title's prefix.
+    draft_quick_actions = ("ready", "draft", "title")
     whoami_route = ("user", "username")
     # What an install that has not configured GitLab answers for gitlab.com: a
     # named gap rather than "not a forge this install serves".

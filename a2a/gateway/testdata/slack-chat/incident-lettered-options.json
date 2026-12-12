@@ -258,7 +258,7 @@
               "type": "plain_text"
             },
             "type": "button",
-            "value": "Roll back to 14:02 — apply Option A"
+            "value": "apply Option A"
           },
           {
             "action_id": "kage.choice.1",
@@ -269,7 +269,7 @@
               "type": "plain_text"
             },
             "type": "button",
-            "value": "Restore the secret — apply Option B"
+            "value": "apply Option B"
           },
           {
             "action_id": "kage.link.0",

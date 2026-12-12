@@ -29,9 +29,10 @@ the ``incidents`` row below.
 
 A button's text is the option's title, with `` (recommended)`` after the
 recommended one's (the single-fix shape has none); its value is the reply the
-report's call to action asks for, ``apply Option B: <title>`` (``apply:
-<title>`` for the single-fix shape), and that is what ``slack_ux_clicks``
-sends as the clicker's message in the thread. When the report's ``To
+report's call to action asks for, ``apply Option B`` (``apply`` for the
+single-fix shape), and that is what ``slack_ux_clicks`` sends as the
+clicker's message in the thread. The title is display only: it is never
+part of what a click sends. When the report's ``To
 authorize:`` bullet states that the recommended or single fix's Pull Request is
 already being opened automatically (``INCIDENT_TRIAGE_OPEN_PULL_REQUEST=true``), :func:`parse_triage` strips that recommended or single choice from
 ``choices`` so Slack renders buttons only for non-recommended alternatives (or
@@ -76,9 +77,9 @@ is a ``kube-agents.chat/v1`` message (:func:`chat_triage`) sent with the
 thread as :func:`alert_title` finds it), so the gateway edits the alert in place. The
 fold is the report's markdown up to the same divider, laid out by the
 renderer. Each button is the option's title, the recommended one primary, and
-its reply starts with that title: "<title> — apply Option B" (or "<title> —
-apply" for the single fix), so a click both names what was clicked and asks
-for what the report's call to action asks for.
+its reply is the same fixed text: "apply Option B" (or "apply" for the single
+fix), which asks for what the report's call to action asks for and holds no
+word of the title.
 """
 
 from __future__ import annotations
@@ -134,9 +135,12 @@ FOLD_TITLE_DRIFT = "diff"
 OPTION_LABEL = "{title}"
 SINGLE_LABEL = "{title}"
 RECOMMENDED_SUFFIX = " (recommended)"
-#: What a click sends, and what the fallback text offers to type.
-OPTION_REPLY = "apply Option {letter}: {title}"
-SINGLE_REPLY = "apply: {title}"
+#: What a click sends: the report's call to action, naming the option and nothing else. The
+#: option's title is display only and is never part of it.
+OPTION_REPLY = "apply Option {letter}"
+SINGLE_REPLY = "apply"
+#: What the fallback text offers to type: the reply, then the option's title.
+OFFER = "{reply}: {title}"
 #: Where ``session_kv_server._record_alert_title`` puts the thread's session title.
 ALERT_TITLE_KEY = "title"
 #: Where it marks a drift alert (``session_kv_server.ALERT_KIND_KEY`` / ``ALERT_KIND_DRIFT``).
@@ -269,24 +273,33 @@ def _unfenced(text: str) -> list[str]:
     return out
 
 
-def _option_choice(letter: str, title: str, recommended: bool) -> tuple[str, str, bool]:
-    """A lettered option's ``(label, reply, recommended)``; the title is clipped before the suffix, so it shows.
+def _own_title(title: str) -> str:
+    """``title`` without a trailing recommended suffix of its own.
 
-    A title's own trailing suffix is dropped: a click strips the suffix from any
-    incident label, and could not tell that one from the one added here.
+    A click strips the suffix from any incident label, and could not tell a
+    title's own from the one :func:`_option_choice` adds.
     """
     while title.endswith(RECOMMENDED_SUFFIX):
         title = title.removesuffix(RECOMMENDED_SUFFIX)
-    label = OPTION_LABEL.format(title=title)
+    return title
+
+
+def _option_choice(letter: str, title: str, recommended: bool) -> tuple[str, str, bool]:
+    """A lettered option's ``(label, reply, recommended)``; the title is clipped before the suffix, so it shows.
+
+    The label alone carries the title (:func:`_own_title`); the reply names the option by its letter.
+    """
+    label = OPTION_LABEL.format(title=_own_title(title))
     if recommended:
         label = _presenter._clip(label, _presenter.BUTTON_TEXT_MAX - len(RECOMMENDED_SUFFIX)) + RECOMMENDED_SUFFIX
-    return label, OPTION_REPLY.format(letter=letter, title=title), recommended
+    return label, OPTION_REPLY.format(letter=letter), recommended
 
 
 def parse_triage(report: str) -> dict | None:
     """The headline, choices and links of a triage report, or None if it has no option.
 
-    ``choices`` are ``(label, reply, recommended)`` triples in the report's order.
+    ``choices`` are ``(label, reply, recommended)`` triples in the report's order, and
+    ``titles`` holds each choice's whole title, for display.
     """
     sections = _sections(report)
     starts = [i for i, (heading, _body) in enumerate(sections) if WHAT_TO_DO.search(heading)]
@@ -309,6 +322,7 @@ def parse_triage(report: str) -> dict | None:
             options.append((letter, _presenter._plain(option.group(2))))
     choices = [_option_choice(letter, title, bool(recommended) and recommended.group(1) == letter)
                for letter, title in options]
+    titles = [_own_title(title) for _letter, title in options]
     # Fenced lines and headings count here: neither may hide an option from the guard.
     named = "\n".join(f"{heading}\n{body}" for heading, body in sections[starts[0]:]) if starts else ""
     if not set(OPTION_NAMED.findall(named)) <= seen:
@@ -322,7 +336,8 @@ def parse_triage(report: str) -> dict | None:
         fixes = [m for m in map(PROPOSED_FIX_LINE.match, lines) if m]
         if len(fixes) == 1 and len(PROPOSED_FIX_NAMED.findall(named)) == 1:
             title = _presenter._plain(fixes[0].group(1))
-            choices.append((SINGLE_LABEL.format(title=title), SINGLE_REPLY.format(title=title), True))
+            choices.append((SINGLE_LABEL.format(title=title), SINGLE_REPLY, True))
+            titles.append(title)
     if not choices:
         return None
     headline, _body = _presenter.split_answer(_section(sections, WHATS_WRONG))
@@ -330,10 +345,12 @@ def parse_triage(report: str) -> dict | None:
         return None
     fold_title = FOLD_TITLE_OPTIONS if len(choices) > 1 else FOLD_TITLE_SINGLE
     if OPENING_PULL_REQUEST.search(what_to_do):
-        choices = [choice for choice in choices if not choice[2]]
+        kept = [i for i, choice in enumerate(choices) if not choice[2]]
+        choices, titles = [choices[i] for i in kept], [titles[i] for i in kept]
     return {
         "headline": headline,
         "choices": choices,
+        "titles": titles,
         # A link the presenter would not make a button of is dropped, an overlong one included,
         # since a clipped url is a dead one; the fold still has it.
         "links": [
@@ -431,9 +448,9 @@ def drift_triage(triage: dict, report: str) -> dict:
         **triage,
         "fold_title": FOLD_TITLE_DRIFT,
         "detail": _presenter._clip(detail, _presenter.ROW_TEXT_MAX) if detail else "",
-        # Rebuilt from the reply's title: the recommended label was clipped short to fit the suffix.
-        "choices": [(_presenter._clip(reply.split(": ", 1)[-1], _presenter.BUTTON_TEXT_MAX), reply, recommended)
-                    for _label, reply, recommended in triage["choices"]],
+        # Rebuilt from the whole title: the recommended label was clipped short to fit the suffix.
+        "choices": [(_presenter._clip(title, _presenter.BUTTON_TEXT_MAX), reply, recommended)
+                    for (_label, reply, recommended), title in zip(triage["choices"], triage["titles"])],
     }
 
 
@@ -466,10 +483,11 @@ def blocks_triage(triage: dict, fold_blocks: list[dict]) -> list[dict]:
 
 
 def fallback_text(triage: dict) -> str:
-    """The headline, any detail, the links and the replies, as mrkdwn; :func:`message_text` starts with it."""
+    """The headline, any detail, the links and each reply with its option's title, as mrkdwn; :func:`message_text` starts with it."""
+    offers = [OFFER.format(reply=reply, title=title)
+              for (_label, reply, _rec), title in zip(triage["choices"], triage["titles"])]
     return _presenter.fallback_text(
-        triage["headline"], links=triage["links"], choices=[reply for _label, reply, _rec in triage["choices"]],
-        after_rows=triage.get("detail") or "",
+        triage["headline"], links=triage["links"], choices=offers, after_rows=triage.get("detail") or "",
     )
 
 

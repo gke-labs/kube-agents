@@ -25,7 +25,8 @@
 # GitHub App token.
 #
 # WHAT IT CHECKS, for an UPDATE of a PlatformAgent whose requester is a ServiceAccount named
-# `<release>-web-console` in the CR's own namespace (the console's identity):
+# `<agent>-web-console` in the CR's own namespace (the console's identity; before #9208
+# `<release>-web-console`, which the same suffix match covers):
 #
 #   1. Every `spec` field except `integration` is unchanged: none added, removed or changed. Under
 #      `integration`, every key except `forges`, `repositories` and `github` is unchanged, so the
