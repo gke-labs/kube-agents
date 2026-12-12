@@ -498,11 +498,14 @@ func TestAPressAfterSessionOffIsDropped(t *testing.T) {
 	conv := "discord:g1/thread-new-press-off"
 	finishSessionTurn(t, r, spawn, conv, "po-1", "/session first task")
 	sendAs(r, conv, "po-2", "1001", "/new")
-	freshPromptID(t, r, conv)
+	prompt := freshPromptID(t, r, conv)
 	sendAs(r, conv, "po-3", "1001", "/session off")
 	waitFor(t, "off ack", postedContaining(r, "session route off"))
+	// The prompt is set aside with the route, so its buttons don't stay
+	// drawn over a question nobody can answer any more.
+	waitFor(t, "the prompt set aside", promptEditedTo(r, conv, prompt, noticeFreshRouteOff))
 	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "po-4", Text: freshYes, Click: true, GatewayPress: true}
-	waitFor(t, "the press dropped", loggedContaining(r, "dropping a press on a gateway prompt it can't answer"))
+	waitFor(t, "the press dropped", loggedContaining(r, "dropping a press on a gateway prompt"))
 	// The typed message after it is the sync point: the inbox is ordered,
 	// and it is the platform's first turn here.
 	sendAs(r, conv, "po-5", "1001", "what's next?")
