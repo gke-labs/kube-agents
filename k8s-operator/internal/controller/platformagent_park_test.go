@@ -847,9 +847,24 @@ func TestThePollersSkipAParkedAgent(t *testing.T) {
 	if got(newer) == nil {
 		t.Error("the bus stream poller wrote the parked agent's status")
 	}
-	keys := activeAgentKeys([]agentv1alpha1.PlatformAgent{*older, *newer})
-	if !keys[client.ObjectKeyFromObject(older)] || keys[client.ObjectKeyFromObject(newer)] {
-		t.Errorf("the usage poller's set = %v, want the active agent alone", keys)
+	// The usage poller itself: a poll writes each polled agent's usage
+	// ConfigMap, so the parked agent must end up with none.
+	up := &UsageCounterPoller{
+		r:          r,
+		source:     &stubUsageSource{},
+		now:        func() time.Time { return parkT0 },
+		pollBudget: func() time.Duration { return usageCountersPollInterval },
+		streaks:    map[usageStreakKey]*usageScrapeStreak{},
+	}
+	up.pollOnce(context.Background())
+	usageCM := func(a *agentv1alpha1.PlatformAgent) bool {
+		return parkObjExists(t, cl, types.NamespacedName{Namespace: a.Namespace, Name: a.Name + usageCountersConfigMapSuffix}, &corev1.ConfigMap{})
+	}
+	if !usageCM(older) {
+		t.Fatal("precondition: the usage poller didn't write the active agent's ConfigMap")
+	}
+	if usageCM(newer) {
+		t.Error("the usage poller polled the parked agent")
 	}
 }
 
@@ -890,5 +905,135 @@ func TestTheActiveAgentRemovesAGoneAgentsStaleProfileFence(t *testing.T) {
 	}
 	if !parkObjExists(t, cl, client.ObjectKeyFromObject(own), &networkingv1.NetworkPolicy{}) {
 		t.Error("the active agent deleted its own profile fence")
+	}
+}
+
+// windDownPasses runs the parked agent's first pass (which starts its settle
+// period) and then n more passes, each past the settle period.
+func windDownPasses(t *testing.T, r *PlatformAgentReconciler, agent *agentv1alpha1.PlatformAgent, n int) {
+	t.Helper()
+	now := parkT0.Add(24 * time.Hour)
+	r.nowFn = func() time.Time { return now }
+	for pass := 0; pass <= n; pass++ {
+		if _, err := reconcileAgent(t, r, agent); err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(parkSettle + time.Second)
+	}
+}
+
+// A bus migration's bare pod (its hash or stream steps), which the agent
+// controls directly and no workload selects, is deleted at the park and
+// holds the agent's grants until it is gone.
+func TestAParkedAgentDeletesAndWaitsForItsBareBusMigrationPod(t *testing.T) {
+	older, newer := parkPair("b-agent")
+	migration := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name: newer.Name + "-bus-hash-1-abc", Namespace: newer.Namespace,
+		Labels: a2aLabels(newer, busMigrationComponent), OwnerReferences: ownedBy(newer),
+	}}
+	foreign := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name: older.Name + "-bus-hash-1-abc", Namespace: older.Namespace,
+		Labels: a2aLabels(older, busMigrationComponent), OwnerReferences: ownedBy(older),
+	}}
+	crb := &rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{
+		Name: "kubeagents:platform:test-ns:b-agent",
+		Labels: map[string]string{
+			"kubeagents.x-k8s.io/agent-name":      newer.Name,
+			"kubeagents.x-k8s.io/agent-namespace": newer.Namespace,
+		},
+	}}
+	r, cl := newSplitReconciler(t, newer, older, migration, foreign, crb)
+	windDownPasses(t, r, newer, 1)
+	if parkObjExists(t, cl, client.ObjectKeyFromObject(migration), &corev1.Pod{}) {
+		t.Error("the parked agent's bare bus migration pod stayed")
+	}
+	if !parkObjExists(t, cl, client.ObjectKeyFromObject(crb), &rbacv1.ClusterRoleBinding{}) {
+		t.Error("the grants went in the same pass that found the migration pod still running")
+	}
+	if !parkObjExists(t, cl, client.ObjectKeyFromObject(foreign), &corev1.Pod{}) {
+		t.Error("the parked agent deleted the active agent's migration pod")
+	}
+	if _, err := reconcileAgent(t, r, newer); err != nil {
+		t.Fatal(err)
+	}
+	if parkObjExists(t, cl, client.ObjectKeyFromObject(crb), &rbacv1.ClusterRoleBinding{}) {
+		t.Error("the grants stayed after the migration pod was gone")
+	}
+}
+
+// The callout's TokenReview ClusterRoleBinding, which cleanupAgentRBAC's
+// sweeps don't reach, goes with the parked agent's other grants. The active
+// agent's own stays.
+func TestAParkedAgentRemovesItsCalloutTokenReviewBinding(t *testing.T) {
+	older, newer := parkPair("b-agent")
+	callout := func(a *agentv1alpha1.PlatformAgent) *rbacv1.ClusterRoleBinding {
+		return &rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{
+			Name: a2aCalloutClusterRoleBindingName(a), Labels: a2aLabels(a, "callout"),
+		}}
+	}
+	own, active := callout(newer), callout(older)
+	r, cl := newSplitReconciler(t, newer, older, own, active)
+	windDownPasses(t, r, newer, 1)
+	if parkObjExists(t, cl, client.ObjectKeyFromObject(own), &rbacv1.ClusterRoleBinding{}) {
+		t.Error("the parked agent's callout TokenReview ClusterRoleBinding stayed")
+	}
+	if !parkObjExists(t, cl, client.ObjectKeyFromObject(active), &rbacv1.ClusterRoleBinding{}) {
+		t.Error("the parked agent deleted the active agent's callout binding")
+	}
+}
+
+// Two agents whose namespace-and-name strings share their first 63
+// characters have the same instance label but different profile fences. A
+// gone agent's fence is stale by its name, whatever its label.
+func TestAStaleProfileFenceIsFoundByNameNotByTheCutInstanceLabel(t *testing.T) {
+	stem := strings.Repeat("a", 60)
+	agent := brokerPodAgent()
+	agent.Name = stem + "-live"
+	gone := &agentv1alpha1.PlatformAgent{ObjectMeta: metav1.ObjectMeta{Name: stem + "-gone", Namespace: agent.Namespace}}
+	if instanceLabel(agent.Namespace, agent.Name) != instanceLabel(gone.Namespace, gone.Name) {
+		t.Fatal("precondition: the two agents' instance labels differ")
+	}
+	ns := profileNamespaceName(agent)
+	own := &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: profileNetpolName(agent), Namespace: ns, Labels: a2aLabels(agent, profileNetpolComponent)}}
+	stale := &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: profileNetpolName(gone), Namespace: ns, Labels: a2aLabels(gone, profileNetpolComponent)}}
+	r, cl := newSplitReconciler(t, agent, own, stale)
+	r.removeStaleProfileFences(context.Background(), agent, []agentv1alpha1.PlatformAgent{*agent})
+	if parkObjExists(t, cl, client.ObjectKeyFromObject(stale), &networkingv1.NetworkPolicy{}) {
+		t.Error("a gone agent's fence stayed because its cut instance label matched a live agent's")
+	}
+	if !parkObjExists(t, cl, client.ObjectKeyFromObject(own), &networkingv1.NetworkPolicy{}) {
+		t.Error("the live agent's own fence was deleted")
+	}
+}
+
+// A long-named agent's KV compaction Job has a shortened name that doesn't
+// start with the agent's name. It is still the agent's (controlled by UID),
+// so the park deletes it and waits for its pod.
+func TestAParkedAgentWindsDownAJobWhoseNameTheHelperShortened(t *testing.T) {
+	older, newer := parkPair(strings.Repeat("b", 50))
+	name := a2aKVCompactJobName(newer, parkT0)
+	if strings.HasPrefix(name, newer.Name+"-") {
+		t.Fatalf("precondition: %q isn't shortened", name)
+	}
+	sel := map[string]string{"job-name": name}
+	job := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: newer.Namespace, OwnerReferences: ownedBy(newer)},
+		Spec:       batchv1.JobSpec{Selector: &metav1.LabelSelector{MatchLabels: sel}},
+	}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name + "-x", Namespace: newer.Namespace, Labels: sel}}
+	crb := &rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{
+		Name: "kubeagents:platform:test-ns:" + newer.Name,
+		Labels: map[string]string{
+			"kubeagents.x-k8s.io/agent-name":      newer.Name,
+			"kubeagents.x-k8s.io/agent-namespace": newer.Namespace,
+		},
+	}}
+	r, cl := newSplitReconciler(t, newer, older, job, pod, crb)
+	windDownPasses(t, r, newer, 1)
+	if parkObjExists(t, cl, client.ObjectKeyFromObject(job), &batchv1.Job{}) {
+		t.Error("the parked agent left its shortened-name Job")
+	}
+	if !parkObjExists(t, cl, client.ObjectKeyFromObject(crb), &rbacv1.ClusterRoleBinding{}) {
+		t.Error("the grants went while the shortened-name Job's pod was still running")
 	}
 }

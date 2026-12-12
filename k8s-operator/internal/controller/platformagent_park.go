@@ -149,9 +149,8 @@ func parkedMessage(agent, active *agentv1alpha1.PlatformAgent) string {
 }
 
 // parkedAgentMayTouch reports whether a parked agent may act on obj: it
-// controls obj (controller owner reference, by UID), obj's name is one of its
-// own (its name, or its name and a dash), and no other agent in the namespace
-// renders that exact name (agentRendersName: agents "x" and "x-a2a" both
+// controls obj (controller owner reference, by UID), and no other agent in
+// the namespace renders that exact name (agentRendersName: agents "x" and "x-a2a" both
 // render "x-a2a-gateway"; agents "kube-agents" and "kube-agents-2" share no
 // name). An object another agent also renders is left alone, whoever
 // controls it now.
@@ -159,7 +158,21 @@ func parkedAgentMayTouch(obj metav1.Object, agent *agentv1alpha1.PlatformAgent, 
 	if !metav1.IsControlledBy(obj, agent) {
 		return false
 	}
-	return parkedAgentOwnsName(obj.GetName(), agent, others)
+	// Controlled by UID is ownership. No prefix test on the name: some
+	// helpers shorten the agent's name to fit 63 characters
+	// (a2aKVCompactJobName, busMigrationWorkloadName), and their objects are
+	// still this agent's. A name another agent also renders stays skipped.
+	return !anotherAgentRendersName(obj.GetName(), others)
+}
+
+// anotherAgentRendersName reports whether any of others renders name.
+func anotherAgentRendersName(name string, others []agentv1alpha1.PlatformAgent) bool {
+	for i := range others {
+		if agentRendersName(&others[i], name) {
+			return true
+		}
+	}
+	return false
 }
 
 // parkedAgentOwnsName reports whether name is one of agent's own names that no
@@ -168,12 +181,7 @@ func parkedAgentOwnsName(name string, agent *agentv1alpha1.PlatformAgent, others
 	if name != agent.Name && !strings.HasPrefix(name, agent.Name+"-") {
 		return false
 	}
-	for i := range others {
-		if agentRendersName(&others[i], name) {
-			return false
-		}
-	}
-	return true
+	return !anotherAgentRendersName(name, others)
 }
 
 // agentRendersName reports whether the operator renders an object named name
@@ -346,14 +354,47 @@ func (r *PlatformAgentReconciler) windDownParkedAgent(ctx context.Context, agent
 			return 0, fmt.Errorf("delete Job %s of parked PlatformAgent %s: %w", j.Name, agent.Name, err)
 		}
 	}
+	// The bus migration's bare pods (its snapshot, hash, clear, restore and
+	// rollback steps: buildBusHashPod, buildBusStreamPod), which the agent
+	// controls directly and no workload above selects. Deleted, and counted
+	// until they're gone, so its grants outlive them.
+	n, err := r.windDownBusMigrationPods(ctx, agent, others)
+	if err != nil {
+		return 0, err
+	}
+	pods += n
 	// The session pods its A2A gateway spawned: the gateway Deployment owns
 	// them (a2a/gateway/spawn.go), so they go when it's scaled down only
 	// as their tasks end. Counted until they're gone.
-	n, err := r.ownedSessionPods(ctx, agent, deployments.Items, others)
+	n, err = r.ownedSessionPods(ctx, agent, deployments.Items, others)
 	if err != nil {
 		return 0, err
 	}
 	return pods + n, nil
+}
+
+// windDownBusMigrationPods deletes the bus migration pods the parked agent
+// controls and returns how many are left, terminating ones included.
+func (r *PlatformAgentReconciler) windDownBusMigrationPods(ctx context.Context, agent *agentv1alpha1.PlatformAgent, others []agentv1alpha1.PlatformAgent) (int, error) {
+	var pods corev1.PodList
+	if err := r.podReader().List(ctx, &pods, client.InNamespace(agent.Namespace), client.MatchingLabels{a2aComponentLabel: busMigrationComponent}); err != nil {
+		return 0, fmt.Errorf("list bus migration pods to wind down: %w", err)
+	}
+	n := 0
+	for i := range pods.Items {
+		p := &pods.Items[i]
+		if !parkedAgentMayTouch(p, agent, others) {
+			continue
+		}
+		n++
+		if !p.DeletionTimestamp.IsZero() {
+			continue
+		}
+		if err := client.IgnoreNotFound(r.Delete(ctx, p)); err != nil {
+			return 0, fmt.Errorf("delete bus migration pod %s of parked PlatformAgent %s: %w", p.Name, agent.Name, err)
+		}
+	}
+	return n, nil
 }
 
 // ownedSessionPods counts the session pods in agent's namespace owned by one
@@ -422,6 +463,12 @@ func (r *PlatformAgentReconciler) podsSelectedBy(ctx context.Context, namespace 
 func (r *PlatformAgentReconciler) removeParkedAgentGrants(ctx context.Context, agent, active *agentv1alpha1.PlatformAgent, others []agentv1alpha1.PlatformAgent) error {
 	if err := r.cleanupAgentRBAC(ctx, agent, true); err != nil {
 		return err
+	}
+	// The callout's TokenReview ClusterRoleBinding, which cleanupAgentRBAC's
+	// sweeps don't reach (handleDeletion removes it the same way). Its name
+	// carries the namespace and the agent's full name.
+	if err := r.deleteA2ACalloutClusterRoleBinding(ctx, agent); err != nil {
+		return fmt.Errorf("delete callout ClusterRoleBinding of parked PlatformAgent %s: %w", agent.Name, err)
 	}
 	// Roles and RoleBindings are read uncached, as everywhere else: the
 	// controller watches neither kind.
@@ -592,17 +639,19 @@ func (r *PlatformAgentReconciler) deleteProfileFenceBesideAnotherAgent(ctx conte
 // older agent deleted while this one was parked, whose fence was kept because
 // this one had none yet). It carries no owner reference, so garbage
 // collection never takes it, and it selects every pod there, widening this
-// agent's fence. Only while this agent's own fence is in place; a fence whose
-// instance label matches a live agent in the namespace is never touched. A
+// agent's fence. Only while this agent's own fence is in place; a fence named
+// as a live agent's profile fence in the namespace is never touched. A
 // failed read leaves everything as it is.
 func (r *PlatformAgentReconciler) removeStaleProfileFences(ctx context.Context, agent *agentv1alpha1.PlatformAgent, agents []agentv1alpha1.PlatformAgent) {
 	ns := profileNamespaceName(agent)
 	if !r.fenceInPlace(ctx, types.NamespacedName{Namespace: ns, Name: profileNetpolName(agent)}) {
 		return
 	}
+	// Keyed by fence name, not by instance label: the label is cut at 63
+	// characters, so two agents' labels can match while their fences don't.
 	live := map[string]bool{}
 	for i := range agents {
-		live[instanceLabel(agents[i].Namespace, agents[i].Name)] = true
+		live[profileNetpolName(&agents[i])] = true
 	}
 	var fences networkingv1.NetworkPolicyList
 	if err := r.a2aReader().List(ctx, &fences, client.InNamespace(ns), client.MatchingLabels{a2aComponentLabel: profileNetpolComponent}); err != nil {
@@ -610,8 +659,7 @@ func (r *PlatformAgentReconciler) removeStaleProfileFences(ctx context.Context, 
 	}
 	for i := range fences.Items {
 		f := &fences.Items[i]
-		inst := f.Labels[labelInstance]
-		if inst == "" || live[inst] || len(f.OwnerReferences) > 0 || !f.DeletionTimestamp.IsZero() {
+		if live[f.Name] || len(f.OwnerReferences) > 0 || !f.DeletionTimestamp.IsZero() {
 			continue
 		}
 		if err := client.IgnoreNotFound(r.Delete(ctx, f)); err != nil {
