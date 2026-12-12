@@ -1,8 +1,6 @@
 # NIGHTLY-TIER: a full audit, the same cost band as the other fleet-audit
-# cases. Parked in FIXTURE_NOT_READY (scripts/validate_bench_cases.py) until
-# the postsubmit fleet reconcile has applied the fixture role
-# health-check-shadowed-destination (bench/tf/fleet) to every pool project; a
-# follow-up then registers the case.
+# cases. Registered in hack/eval/nightly-cases.txt; its fixture role
+# health-check-shadowed-destination (bench/tf/fleet) is on every pool project.
 #
 # The check this case grades is `firewall-health-check-shadowed`, networking
 # SOP §2.8, on a DENY with `destinationRanges`. Such a DENY counts at an

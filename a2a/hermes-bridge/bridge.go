@@ -212,6 +212,12 @@ type Config struct {
 	// session-kv store, before a route, origin or pushed-report request
 	// fails (storeDo); zero is DefaultAPIConnectRetry.
 	APIConnectRetry time.Duration
+	// APIRunCapRetry is how long a turn the API server refused before the
+	// turn started, at its concurrent-run cap or while its gateway drains, is
+	// retried (sendTurn). The retry ends sooner at half the time the task's
+	// deadline (or a card synthesis turn's own timeout) leaves, and on a
+	// cancel or a shutdown. Zero is DefaultAPIRunCapRetry.
+	APIRunCapRetry time.Duration
 	// ActivitySecret signs the API executor's hook deliveries: the pod's
 	// managed config carries one hooks.outbound entry for the whole
 	// gateway with secret_env A2A_ACTIVITY_SECRET, and the door attributes
@@ -321,6 +327,9 @@ func (c *Config) defaults() {
 	}
 	if c.APIConnectRetry <= 0 {
 		c.APIConnectRetry = DefaultAPIConnectRetry
+	}
+	if c.APIRunCapRetry <= 0 {
+		c.APIRunCapRetry = DefaultAPIRunCapRetry
 	}
 	if c.CardWaitStoreRestart <= 0 {
 		c.CardWaitStoreRestart = DefaultCardWaitStoreRestart
@@ -467,10 +476,11 @@ type taskRun struct {
 	// cardsCarried says a card this task filed is still running as far as
 	// its card waits know: the last wait left one running, or gave up on
 	// the board with an earlier turn's card carried. Set by the api
-	// executor after each console or A2A door turn's wait (runTaskAPI),
-	// where cardsFiled is cleared at every turn's start, so it says nothing
-	// of an earlier turn's card; never by the cli one or on a chat turn,
-	// whose cardsFiled nothing clears.
+	// executor after the wait of each turn that waits on its cards
+	// (waitsForCardsInTurn: console, MCP, A2A door, a session's single
+	// delegated child with via.waitCards on any route; runTaskAPI), where cardsFiled is cleared at every turn's
+	// start, so it says nothing of an earlier turn's card; never by the cli
+	// one or on any other chat turn, whose cardsFiled nothing clears.
 	cardsCarried atomic.Bool
 }
 
@@ -2241,11 +2251,12 @@ func (b *Bridge) publishTerminal(ctx context.Context, run *taskRun, state lib.Ta
 // which the bridge reads from the agent environment it inherits, and only
 // when the task's route was recorded, without which no card post reaches the
 // conversation. Anywhere else the terminal keeps the default and takes the
-// ask off. It reads cardsFiled alone: a Slack turn never waits on its
-// cards, so nothing clears it there (cardsCarried is the waiting doors').
+// ask off. It reads what publishHandoff reads: a session's single delegated
+// child (via.waitCards) on a Slack route waits on its cards (waitsForCardsInTurn), so its turns clear
+// cardsFiled, and a card an earlier turn left running is cardsCarried.
 func cardsMark(run *taskRun, state lib.TaskState) (lib.Part, bool) {
 	a := run.act.Load()
-	if state != lib.StateCompleted || a == nil || !a.cardsFiled.Load() || !run.routeRecorded.Load() ||
+	if state != lib.StateCompleted || a == nil || !(a.cardsFiled.Load() || run.cardsCarried.Load()) || !run.routeRecorded.Load() ||
 		!cardsSettleTheAsk(run.origin) {
 		return lib.Part{}, false
 	}
@@ -2257,11 +2268,10 @@ func cardsMark(run *taskRun, state lib.TaskState) (lib.Part, bool) {
 // completed task any of whose turns filed kanban cards whose reports can
 // reach the conversation (the route was recorded): the same task-wide fact
 // cardsMark carries, so the wake's note reads the same on every route. A
-// card an earlier turn left running counts (cardsCarried): a console turn
-// clears cardsFiled when it starts, and a wait that gives up on the board
-// leaves it cleared. cardsMark
-// carries the same fact only where the cards also settle
-// the ask (Slack with KAGE_SLACK_UX on), so a Google Chat conversation, or
+// card an earlier turn left running counts (cardsCarried): a turn that
+// waits on its cards clears cardsFiled when it starts, and a wait that gives
+// up on the board leaves it cleared. cardsMark carries the same fact only
+// where the cards also settle the ask (Slack with KAGE_SLACK_UX on), so a Google Chat conversation, or
 // Slack with the flag off, would wake a delegating session with the
 // acknowledgement and no word that a card is still running (#3258).
 // Best-effort, like every artifact but the result, and on the result's

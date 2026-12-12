@@ -566,10 +566,13 @@ func TestIncidentFrame_MatchesTheIncidentContextHook(t *testing.T) {
 	}
 }
 
-// incidentApplyReport is a triage report with options, as the notifier stores one.
-const incidentApplyReport = "## Triage\nOOMKilled at 64Mi.\n\n" +
-	"**Option A: Raise the memory limit to 128Mi** (recommended)\n" +
-	"**Option B: Restore the secret**\n"
+// incidentApplyReport is a triage report with options, as the notifier stores
+// one, in the bullet shape the option buttons are made from
+// (slack_ux_incident.OPTION_LINE), so a button's reply names one of them.
+const incidentApplyReport = "## What's wrong\nOOMKilled at 64Mi.\n\n## What to do\n" +
+	"- **Option A (Raise the memory limit to 128Mi):** edit the limit.\n" +
+	"- **Option B (Restore the secret):** restore it from the backup.\n" +
+	"- ✅ **Recommended: Option A**\n"
 
 // #4381: an `apply` under an incident's report is recorded for the
 // recurrence hold, naming the incident by the thread it was found at and the

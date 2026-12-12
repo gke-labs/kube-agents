@@ -2107,14 +2107,17 @@ func TestBuildNetworkPolicy(t *testing.T) {
 	if len(netpol.Spec.PolicyTypes) != 2 {
 		t.Errorf("expected 2 PolicyTypes, got %d", len(netpol.Spec.PolicyTypes))
 	}
-	if len(netpol.Spec.Ingress) != 4 {
-		t.Fatalf("expected 4 Ingress rules (the agent namespace, the broker to the audit-report store, the managed-Prometheus collector on the watcher's port and on the chat plugin's), got %d", len(netpol.Spec.Ingress))
+	if len(netpol.Spec.Ingress) != 5 {
+		t.Fatalf("expected 5 Ingress rules (the agent API door, the broker to the audit-report store, the managed-Prometheus collector on the watcher's port and on the chat plugin's, and the dashboard port), got %d", len(netpol.Spec.Ingress))
 	}
 	if !reflect.DeepEqual(netpol.Spec.Ingress[1], auditReportStoreIngressRule(agent)) {
 		t.Errorf("expected the second Ingress rule to be the audit-report store's, got %v", netpol.Spec.Ingress[1])
 	}
-	if len(netpol.Spec.Ingress[0].Ports) != 3 {
-		t.Errorf("expected 3 ports in agent namespace ingress rule when dashboard enabled, got %d", len(netpol.Spec.Ingress[0].Ports))
+	if !reflect.DeepEqual(netpol.Spec.Ingress[0], agentAPIIngressRule(agent)) {
+		t.Errorf("expected the first Ingress rule to be the agent API door's, got %v", netpol.Spec.Ingress[0])
+	}
+	if dash := netpol.Spec.Ingress[len(netpol.Spec.Ingress)-1]; len(dash.Ports) != 1 || dash.Ports[0].Port.IntVal != dashboardPort {
+		t.Errorf("expected the last Ingress rule to be the dashboard port's when enabled, got %v", dash)
 	}
 	// The collector's rule: the watcher's metrics port alone, from the
 	// gke-gmp-system namespace and nothing narrower, matching the LiteLLM
@@ -2237,8 +2240,68 @@ func TestBuildNetworkPolicy_DashboardDisabled(t *testing.T) {
 	if !reflect.DeepEqual(netpol.Spec.Ingress[1], auditReportStoreIngressRule(agent)) {
 		t.Errorf("expected the second Ingress rule to be the audit-report store's, got %v", netpol.Spec.Ingress[1])
 	}
-	if len(netpol.Spec.Ingress[0].Ports) != 2 {
-		t.Errorf("expected 2 ports in agent namespace ingress rule when dashboard disabled, got %d", len(netpol.Spec.Ingress[0].Ports))
+	for _, rule := range netpol.Spec.Ingress {
+		for _, p := range rule.Ports {
+			if p.Port != nil && p.Port.IntVal == dashboardPort {
+				t.Errorf("a rule admits the dashboard port with the dashboard disabled: %v", rule)
+			}
+		}
+	}
+}
+
+// The agent API door (#4235): port 8643 alone, from the web console's pods
+// and the pods spec.networkPolicy.agentAPIClients names, and from no other
+// pod. 8642, the harness's own loopback port, takes no pod-network traffic,
+// so no rule admits it.
+func TestTheAgentAPIDoorAdmitsTheWebConsoleAndTheNamedClientsAlone(t *testing.T) {
+	agent := &agentv1alpha1.PlatformAgent{ObjectMeta: metav1.ObjectMeta{Name: "test-agent", Namespace: "test-ns"}}
+	rule := agentAPIIngressRule(agent)
+	if len(rule.Ports) != 1 || rule.Ports[0].Port == nil || rule.Ports[0].Port.IntVal != 8643 {
+		t.Fatalf("door ports = %v, want 8643 alone", rule.Ports)
+	}
+	want := []map[string]string{{"app.kubernetes.io/name": "web-console"}}
+	got := func(r networkingv1.NetworkPolicyIngressRule) []map[string]string {
+		var out []map[string]string
+		for _, p := range r.From {
+			if p.NamespaceSelector != nil || p.IPBlock != nil || p.PodSelector == nil ||
+				len(p.PodSelector.MatchExpressions) > 0 || len(p.PodSelector.MatchLabels) == 0 {
+				t.Fatalf("door peer %+v is not a namespace-local pod selector by labels", p)
+			}
+			out = append(out, p.PodSelector.MatchLabels)
+		}
+		return out
+	}
+	if g := got(rule); !reflect.DeepEqual(g, want) {
+		t.Fatalf("door peers with no clients named = %v, want the web console alone", g)
+	}
+
+	agent.Spec.NetworkPolicy = &agentv1alpha1.NetworkPolicySpec{AgentAPIClients: []agentv1alpha1.AgentAPIClient{
+		{PodLabels: map[string]string{"app": "chat-bridge", "tier": "integration"}},
+		{PodLabels: map[string]string{}},
+		// Refused by the API server; kept, it would fail the whole policy's apply.
+		{PodLabels: map[string]string{"my app": "x"}},
+		{PodLabels: map[string]string{"app": "not a value"}},
+	}}
+	want = append(want, map[string]string{"app": "chat-bridge", "tier": "integration"})
+	if g := got(agentAPIIngressRule(agent)); !reflect.DeepEqual(g, want) {
+		t.Fatalf("door peers with one client named = %v, want the web console and that client alone", g)
+	}
+
+	netpol := buildNetworkPolicy(agent, nil, defaultTestNetpolProfile(), false, "", false)
+	for _, r := range netpol.Spec.Ingress {
+		for _, p := range r.Ports {
+			if p.Port == nil {
+				continue
+			}
+			switch p.Port.IntVal {
+			case 8642:
+				t.Errorf("a rule admits 8642, the harness's loopback port: %v", r)
+			case 8643:
+				if !reflect.DeepEqual(got(r), want) {
+					t.Errorf("a rule admits 8643 from %v, not the door's peers", got(r))
+				}
+			}
+		}
 	}
 }
 
@@ -3764,6 +3827,7 @@ func TestUpdatePluginStatuses_StagingFailureIsReported(t *testing.T) {
 			Namespace: "test-ns",
 			Labels:    map[string]string{"app": "target-agent-gateway"},
 		},
+		Spec: operatorStagingPodSpec(failingPlugin, healthyPlugin),
 		Status: corev1.PodStatus{
 			Phase: corev1.PodPending,
 			InitContainerStatuses: []corev1.ContainerStatus{
@@ -3835,6 +3899,7 @@ func TestUpdatePluginStatuses_StagingFailure_MissingShell(t *testing.T) {
 			Namespace: "test-ns",
 			Labels:    map[string]string{"app": "target-agent-gateway"},
 		},
+		Spec: operatorStagingPodSpec(plugin),
 		Status: corev1.PodStatus{
 			Phase: corev1.PodPending,
 			InitContainerStatuses: []corev1.ContainerStatus{
@@ -3904,6 +3969,7 @@ func TestUpdatePluginStatuses_StagingFailure_RunContainerError_MissingShell(t *t
 			Namespace: "test-ns",
 			Labels:    map[string]string{"app": "target-agent-gateway"},
 		},
+		Spec: operatorStagingPodSpec(plugin),
 		Status: corev1.PodStatus{
 			Phase: corev1.PodPending,
 			InitContainerStatuses: []corev1.ContainerStatus{

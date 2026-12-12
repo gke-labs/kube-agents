@@ -281,7 +281,7 @@ func registerFlags(fs *flag.FlagSet, cfg *proxyConfig) {
 	fs.StringVar(&cfg.upstreamCAFile, upstreamCAFileFlag, envOrDefault(upstreamCAFileEnv, ""), "PEM bundle of the root CAs the https:// --"+upstreamURLFlag+" server is verified against, re-read when it changes (empty uses the system roots)")
 	fs.BoolVar(&cfg.denyStreaming, "deny-streaming", envBoolOrDefault(denyStreamingEnv, false), "Refuse watch requests, pod log follow streams, and protocol upgrades")
 	fs.StringVar(&cfg.hostClusterID, "host-cluster-id", envOrDefault(hostClusterIDEnv, ""), "Optional gke_ cluster ID to route through the in-cluster ServiceAccount instead of Google credentials")
-	fs.BoolVar(&cfg.redactSecrets, "redact-secrets", envBoolOrDefault(redactSecretsEnv, true), "Redact core/v1 Secret payloads and rewrite Accept headers to PartialObjectMetadata")
+	fs.BoolVar(&cfg.redactSecrets, "redact-secrets", envBoolOrDefault(redactSecretsEnv, true), "Redact core/v1 Secret payloads and rewrite Accept headers to PartialObjectMetadata, and redact Config Connector cluster and node pool node metadata")
 	fs.BoolVar(&cfg.allowUpgradeSubresources, "allow-upgrade-subresources", envBoolOrDefault(allowUpgradesEnv, false), "Allow exec, attach, portforward, and proxy subresources when mode is read-write")
 	fs.StringVar(&cfg.kubeAPIServer, "kube-api-server", envOrDefault(kubeAPIServerEnv, defaultKubeAPISrv), "Host cluster Kubernetes API server URL")
 	fs.StringVar(&cfg.kubeCAFile, "kube-ca-file", envOrDefault(kubeCAFileEnv, defaultKubeCAFile), "Host cluster CA bundle PEM file")

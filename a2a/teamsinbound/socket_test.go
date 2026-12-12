@@ -1105,7 +1105,9 @@ func TestASocketURLOutsideTheAllowedHostsIsRefused(t *testing.T) {
 		"https://[::1%25.service.signalr.net]:8443/":        false,
 		"https://[fe80::1%25x.service.signalr.net]/client/": false,
 		"https://[::1]/client/":                             false,
-		"":                                                  false,
+		// No bracket: only the refused-characters half refuses it.
+		"https://amer%25.service.signalr.net/": false,
+		"":                                     false,
 	} {
 		if _, err := allowedSocketURL(raw); (err == nil) != ok {
 			t.Errorf("allowedSocketURL(%q): err = %v, want allowed = %v", raw, err, ok)

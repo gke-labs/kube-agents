@@ -1129,6 +1129,11 @@ What a reviewer should weigh, stated without softening:
    say `https`; a peer that writes `https` passes. Where `identityToken` is
    set, each console also receives every person's login token, which it must never log or pass
    on, and makes a new outgoing call to fetch the issuer's keys; both are new for the consoles.
+   **Amended 12/11 (#9208):** one recipient is allowed: the web console passes the token on to
+   the platform gateway alone, over the TLS bus on its console read route and console turns,
+   never logged or stored. The gateway checks it as the console does (signature, issuer,
+   audience, expiry and the same `requiredClaims`) and prefers a gateway-audience token where
+   the issuer can mint one.
 9. **The agent's own tools and credentials do not change**, with one consequence to weigh. On an
    install whose role set lets the agent create pods on its own cluster, the agent could be
    steered into creating a pod with the product's label in the ingress gateway's namespace. That pod

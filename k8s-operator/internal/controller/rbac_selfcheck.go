@@ -216,6 +216,12 @@ var requiredPermissions = []requiredPermission{
 	{Group: "kubeagents.x-k8s.io", Resources: []string{"agentschedules"}, Verbs: rbacReadVerbs},
 	{Group: "kubeagents.x-k8s.io", Resources: []string{"agentschedules"}, Verbs: agentScheduleWriteVerbs, Namespaced: true},
 	{Group: "kubeagents.x-k8s.io", Resources: []string{"agentschedules/status"}, Verbs: []string{"get", "update"}},
+	// schedulerunners: the PlatformAgent reconciler writes each namespace's
+	// list of gateways the creator policy lets run a schedule now, and the
+	// AgentSchedule reconciler reads it (schedule_runners.go, #9233). The
+	// operator alone writes the kind: no aggregated role grants it.
+	{Group: "kubeagents.x-k8s.io", Resources: []string{"schedulerunners"}, Verbs: rbacReadVerbs},
+	{Group: "kubeagents.x-k8s.io", Resources: []string{"schedulerunners"}, Verbs: rbacNamespacedWriteVerbs, Namespaced: true},
 	// Every rendered kind is two tuples: the reads cluster-wide, for the
 	// informers and for escalation prevention, and the writes namespaced, in
 	// the Role document (the markers carry `namespace=`), which both install
@@ -713,6 +719,23 @@ func TierAccessDenied(c *RBACChecker) []string {
 // (agentScheduleWriteVerbs, on the namespaced Role) don't, so an older Role that lacks them
 // keeps the schedule controller running, and the renderer reports the
 // refusal itself (reconcileBuiltinSchedules).
+// ScheduleRunnersReadDenied is the read verbs on schedulerunners the
+// operator's role lacks: with any of them missing the ScheduleRunners watch
+// would never sync, so it isn't registered.
+func ScheduleRunnersReadDenied(c *RBACChecker) []string {
+	denied := c.Denied()
+	if len(denied) == 0 {
+		return nil
+	}
+	var out []string
+	for _, tuple := range flattenRequiredPermissions() {
+		if tuple.resource == "schedulerunners" && slices.Contains(rbacReadVerbs, tuple.verb) && slices.Contains(denied, tuple.label) {
+			out = append(out, tuple.label)
+		}
+	}
+	return out
+}
+
 func AgentScheduleAccessDenied(c *RBACChecker) []string {
 	denied := c.Denied()
 	if len(denied) == 0 {

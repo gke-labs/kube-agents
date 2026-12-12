@@ -35,7 +35,8 @@
 # Hermes pins certifi, pillow and pyjwt exactly in its core requirements, and
 # aiohttp, brotlicffi, httpx2, mcp and pyasn1 in its extras, so `uv pip check`
 # reports the first three against hermes-agent; the build expects those
-# reports and fails on any other. Hermes also compares what is installed with
+# reports, and one "is not installed" report for each package of
+# python-excluded-packages.txt, and fails on any other. Hermes also compares what is installed with
 # exact pins in its own source (tools/lazy_deps.py and two Google helpers) and
 # reports a feature as not installed when they differ; the build rewrites
 # those pins to the versions here, and fails if one is left.

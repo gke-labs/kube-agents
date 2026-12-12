@@ -33,6 +33,7 @@ from unittest import mock
 import yaml
 
 import command_policy
+import forge_budget
 import credential_proxy
 import scoped_sa_pool
 import vcs_readings
@@ -748,6 +749,78 @@ class BrokerFailureLabelsTest(unittest.TestCase):
         self.assertEqual(1, _series(families, self.FAMILY, kind="exec_timeout", tool="other"))
 
 
+class ForgeBudgetSeriesTest(unittest.TestCase):
+    """The forge-call budget's series: calls sent by priority and provider,
+    calls held by priority, and the quota a provider last reported."""
+
+    CALLS = "kubeagents_vcs_forge_calls_total"
+    HELD = "kubeagents_vcs_forge_calls_held_total"
+    LIMIT = "kubeagents_vcs_forge_quota_limit"
+    REMAINING = "kubeagents_vcs_forge_quota_remaining"
+
+    def test_no_budget_renders_no_series(self):
+        families = _parse(ProxyMetrics().render())
+        for family in (self.CALLS, self.HELD, self.LIMIT, self.REMAINING):
+            self.assertNotIn(family, families)
+
+    def test_calls_holds_and_the_least_remaining_quota_are_rendered(self):
+        metrics = ProxyMetrics()
+        budget = metrics.forge_budget = forge_budget.ForgeBudget(clock=lambda: 1_800_000_000.0)
+        acme = forge_budget.QuotaKey("github.com", "acme")
+        for _ in range(3):
+            budget.admit(acme, "github")
+        budget.admit(forge_budget.QuotaKey("gogs.example.com"), "gogs")
+        budget.observe(acme, "github", types.SimpleNamespace(limit=5000, remaining=400, reset_at=1_800_000_600.0))
+        budget.observe(
+            forge_budget.QuotaKey("github.com", "other"), "github",
+            types.SimpleNamespace(limit=12500, remaining=9000, reset_at=1_800_000_600.0),
+        )
+        with budget.named("readings-sweep"), self.assertRaises(Exception):
+            budget.admit(acme, "github")
+        families = _parse(metrics.render())
+        self.assertEqual(3, _series(families, self.CALLS, priority="1", provider="github"))
+        self.assertEqual(1, _series(families, self.CALLS, priority="1", provider="other"))
+        self.assertEqual(1, _series(families, self.HELD, priority="4"))
+        self.assertEqual(0, _series(families, self.HELD, priority="2"))
+        self.assertEqual(3, len(families[self.HELD]))
+        self.assertEqual(5000, _series(families, self.LIMIT, provider="github", resource="core"))
+        self.assertEqual(400, _series(families, self.REMAINING, provider="github", resource="core"))
+        self.assertEqual(1, len(families[self.REMAINING]))
+
+    def test_each_quota_a_provider_counts_apart_is_its_own_series(self):
+        metrics = ProxyMetrics()
+        budget = metrics.forge_budget = forge_budget.ForgeBudget(clock=lambda: 1_800_000_000.0)
+        for resource, limit, remaining in (("core", 5000, 4812), ("search", 30, 0), ("graphql", 5000, 4990)):
+            budget.observe(
+                forge_budget.QuotaKey("github.com", "acme", resource), "github",
+                types.SimpleNamespace(limit=limit, remaining=remaining, reset_at=1_800_000_600.0),
+            )
+        # A second owner's search quota with more left: the least remaining is the one shown.
+        budget.observe(
+            forge_budget.QuotaKey("github.com", "other", "search"), "github",
+            types.SimpleNamespace(limit=30, remaining=29, reset_at=1_800_000_600.0),
+        )
+        families = _parse(metrics.render())
+        self.assertEqual(4812, _series(families, self.REMAINING, provider="github", resource="core"))
+        self.assertEqual(0, _series(families, self.REMAINING, provider="github", resource="search"))
+        self.assertEqual(30, _series(families, self.LIMIT, provider="github", resource="search"))
+        self.assertEqual(4990, _series(families, self.REMAINING, provider="github", resource="graphql"))
+        self.assertEqual(3, len(families[self.REMAINING]))
+        self.assertEqual(3, len(families[self.LIMIT]))
+
+    def test_a_quota_name_no_shipped_provider_declares_is_labelled_other(self):
+        metrics = ProxyMetrics()
+        budget = metrics.forge_budget = forge_budget.ForgeBudget(clock=lambda: 1_800_000_000.0)
+        for name, remaining in (("made-up-1", 7), ("made-up-2", 5)):
+            budget.observe(
+                forge_budget.QuotaKey("github.com", "acme", name), "github",
+                types.SimpleNamespace(limit=10, remaining=remaining, reset_at=1_800_000_600.0),
+            )
+        families = _parse(metrics.render())
+        self.assertEqual(5, _series(families, self.REMAINING, provider="github", resource="other"))
+        self.assertEqual(1, len(families[self.REMAINING]))
+
+
 class VcsProviderLabelsTest(unittest.TestCase):
     """The version-control family carries a provider beside verb and status:
     the built forge a request resolved to, `none` on every exit before one
@@ -1012,6 +1085,42 @@ class VcsRequestCountingTest(_BrokerFixture):
         self.assertEqual(200, status)
         self.assert_vcs_count("proposal-create", "success", provider="github")
         self.assertIsNone(_series(self.families(), "kubeagents_vcs_requests_total", verb="proposal-create", status="success", provider="none"))
+
+    def test_the_job_header_names_the_job_of_the_routes_forge_calls_and_a_hold_is_answered_with_its_time(self):
+        budget = forge_budget.ForgeBudget()
+        seen = []
+
+        def route(payload):
+            seen.append(budget.current_job())
+            if budget.current_job():
+                raise forge_budget.held(1_800_000_600.0)
+            return {"number": 7}
+
+        def post(headers):
+            request = urllib.request.Request(
+                self.endpoint + "/v1/vcs/proposal-list",
+                data=json.dumps({"repository": "github:example.com/o/r"}).encode("utf-8"),
+                headers={"Content-Type": "application/json", **headers},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(request) as response:
+                    return response.status, json.loads(response.read())
+            except urllib.error.HTTPError as error:
+                return error.code, json.loads(error.read())
+
+        with self.gated_route("proposal-list", route):
+            CredentialProxyHandler.vcs.forge_budget = budget
+            self.assertEqual(200, post({})[0])
+            status, answer = post({forge_budget.JOB_HEADER: "Issue-Poll"})
+            self.assertEqual(429, status)
+            self.assertEqual("FORGE_RATE_LIMITED", answer["code"])
+            self.assertEqual(1_800_000_600, answer["retry_at"])
+            self.assertEqual("broker", answer["held_by"])
+            # A name off the list is counted as the last priority's, never refused for it.
+            self.assertEqual(429, post({forge_budget.JOB_HEADER: "made-up"})[0])
+        self.assertEqual(["", "issue-poll", "other"], seen)
+        self.assertEqual("", budget.current_job())
 
     def test_a_request_refused_before_a_forge_resolved_carries_provider_none(self):
         # A body that is not an object is refused before the resolve; a host no

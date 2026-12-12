@@ -375,6 +375,64 @@ class GatesTest(unittest.TestCase):
         self.assertIn("changed shape", str(raised.exception))
 
 
+class ExcludedTest(unittest.TestCase):
+    MISSING = "The package `hermes-agent` requires `pillow-heif>=1.4.0,<2`, but it's not installed\n"
+    EXCLUDED = frozenset({"pillow-heif"})
+
+    def test_names_comments_and_blanks(self):
+        text = "# why\n\npillow-heif\n  # indented comment\nmcp\n"
+        self.assertEqual({"pillow-heif", "mcp"}, overrides.parse_excluded(text))
+
+    def test_a_line_that_is_not_a_name_as_freeze_prints_it_is_refused(self):
+        for line in (
+            "pillow-heif==1.5.0",
+            "pillow-heif>=1",
+            "pillow_heif",
+            "Pillow-Heif",
+            " pillow-heif",
+            "pillow-heif  # why",
+            "pillow-heif[extra]",
+            "pillow-heif\npillow-heif",
+        ):
+            with self.subTest(line=line), self.assertRaises(SystemExit):
+                overrides.parse_excluded(line + "\n")
+
+    def test_the_missing_requirement_of_an_excluded_package_is_expected(self):
+        self.assertEqual([], overrides.unexpected_conflicts(self.MISSING, {}, self.EXCLUDED))
+        self.assertEqual([], overrides.excluded_problems(self.MISSING, {"pillow": "13.0.0"}, self.EXCLUDED))
+
+    def test_without_the_line_the_missing_requirement_is_reported(self):
+        self.assertEqual([self.MISSING.strip()], overrides.unexpected_conflicts(self.MISSING, {}))
+        self.assertEqual([self.MISSING.strip()], overrides.unexpected_conflicts(self.MISSING, {}, frozenset({"mcp"})))
+
+    def test_another_package_that_misses_an_excluded_package_is_reported(self):
+        check = "The package `some-plugin` requires `pillow-heif`, but it's not installed\n"
+        self.assertEqual([check.strip()], overrides.unexpected_conflicts(check, {}, self.EXCLUDED))
+
+    def test_a_version_conflict_on_an_excluded_package_is_reported(self):
+        check = "The package `hermes-agent` requires `pillow-heif>=1.4.0,<2`, but `2.0.0` is installed\n"
+        self.assertEqual([check.strip()], overrides.unexpected_conflicts(check, {}, self.EXCLUDED))
+
+    def test_an_excluded_package_that_is_installed_is_reported(self):
+        self.assertEqual(
+            ["left out of the image and installed again: pillow-heif==1.8.1"],
+            overrides.excluded_problems("All installed packages are compatible\n", {"pillow-heif": "1.8.1"}, self.EXCLUDED),
+        )
+
+    def test_a_line_hermes_no_longer_requires_is_reported(self):
+        for check in (
+            "All installed packages are compatible\n",
+            "The package `some-plugin` requires `pillow-heif`, but it's not installed\n",
+        ):
+            with self.subTest(check=check):
+                problems = overrides.excluded_problems(check, {}, self.EXCLUDED)
+                self.assertEqual(1, len(problems))
+                self.assertIn("drop the line", problems[0])
+
+    def test_no_line_asks_nothing(self):
+        self.assertEqual([], overrides.excluded_problems(self.MISSING, {"pillow-heif": "1.5.0"}, frozenset()))
+
+
 class ImportsTest(unittest.TestCase):
     def test_the_modules_come_from_the_installed_metadata(self):
         self.assertIn("packaging", overrides.import_names({"packaging": "0"}))

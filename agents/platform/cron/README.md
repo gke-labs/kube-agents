@@ -416,7 +416,7 @@ Why the queue and not a weekly chat line per finding: a line is read once; the q
 until a person answers, keeps the answer, and stops. That is the contract the review needs for a
 finding a user may have missed, and the one that lets a user say "ignore this" once.
 
-## `sa-role-watch` says when the agent's account holds more than `read-only`
+## `sa-role-watch` says when an install's Google account holds more than it should
 
 The install grants the agent's Google service account the `read-only`
 permission set, and the installer warns about an admin role in a `custom` set,
@@ -433,16 +433,44 @@ container's own credentials resolve to; the CR's
 `spec.security.workloadIdentityFederation`, when both its fields are set, is the
 one the broker impersonates instead, and both are checked. With federation
 armed, an absent annotation is said once, since the agent container then has no
-Google credential of its own; with neither, there is no account to check and the
-job reports a check failure, once. A role bound to the ServiceAccount's own
-Workload Identity principal is not checked (#3450). Then `gcloud projects get-iam-policy` runs for the management project and
+Google credential of its own; with no annotation, declaration or federation,
+there is no account to check and the job reports a check failure, once. The
+account the CR itself declares in `spec.security.serviceAccountAnnotations` stays
+checked whatever the live ServiceAccount says, since a namespace admin can edit
+that annotation. A live annotation that is absent, names another account or is
+not an email is said once, and so is its return to agreeing with the CR.
+
+The install's other Google identities are checked beside those two:
+
+- each account in `spec.security.scopedServiceAccountPool`, in the project it is
+  mapped to as well as the management project and the scope (a mapped project past
+  the scope's `maxProjects` is not read), and allowed no role at all, since
+  Terraform provisions it with no grant of its own;
+- with Chat on, the Google Chat account the broker impersonates
+  (`spec.integration.googleChat.serviceAccountEmail`), in the management project
+  and the scope. Its own project isn't read, since the agent holds no role there;
+  the watch says so once, and again only if the account or project changes;
+- every ServiceAccount in the agent's namespace and its profiles namespace whose
+  `iam.gke.io/gcp-service-account` annotation names a Google service account, such
+  as the LiteLLM gateway's, checked like the agent's own. A helper in the agent's
+  namespace may also hold the roles Terraform grants it (`HELPER_BASELINES`:
+  `roles/aiplatform.user` for LiteLLM, by the chart's default name or, renamed
+  through `litellm.vertex.serviceAccountName`, by the chart's
+  `app.kubernetes.io/name: litellm` label). LiteLLM's grant goes to the Vertex AI
+  serving project, which the chart's values name and the CR does not; that
+  project is checked only when it is the management project or in the scope.
+
+An account named in two places is checked by the stricter rule. A role bound to a
+ServiceAccount's own Workload Identity principal is not checked (#3450). Then
+`gcloud projects get-iam-policy` runs for the management project and
 each project in the resolved `spec.scope` (`fleet_scope_targets`), four at a
 time, and every role bound to one of those accounts that is not in the script's
-`READ_ONLY_ROLES` is a finding, with one exception: on an install that sets
+`READ_ONLY_ROLES` (or the account's own allowance above) is a finding, with one exception: on an install that sets
 `spec.integration.billingExport`, the custom role `kubeAgentsBillingExportJobs` is
-expected on that setting's `jobProject`, matched by its name, whether the project or an
+expected of the agent's own accounts on that setting's `jobProject`, matched by its name, whether the project or an
 organisation owns the role. `tests/test_agent_iam_ceiling.py` holds that
-list equal to `read_only_roles` in the full-install composition.
+list equal to `read_only_roles` in the full-install composition, and each helper
+baseline and the scoped pool's empty one to what Terraform grants.
 
 It keeps a ledger at `profiles/platform/cron/sa_role_watch.json`, the way
 `stall-watch` does, so chat hears a role on the tick it first appears and again
@@ -452,7 +480,7 @@ with no line. A role still held is said again once a day, on the first tick from
 stuck card weekly: a grant said once in a busy channel can be missed, and nothing else would raise it
 again. Any other tick on an unchanged account prints nothing. That is why it can run
 hourly: a fresh install or a new grant is named within the hour, and a quiet
-hour costs one `kubectl` pair and one policy read per project, no model turn. A
+hour costs four `kubectl` reads and one policy read per project, no model turn. A
 project whose policy cannot be read keeps its last answer and its failure is
 said once. So does a project missing from a scope the tick could read only in part (the
 render unreadable, or members the reconcile has not resolved), and the partial
@@ -1310,8 +1338,18 @@ tier default fail-closed to `"high"` under `cron_run_scope.py` and `cron_risk_ga
   `github-repo-watcher`), as well as unannotated dispatches. For agentic (prompt-driven) jobs,
   this applies a fail-closed read-only command policy (`cron_command_policy_block`): every command
   segment must be an allowlisted inspection command (`kubectl get/describe/logs/top`, `gcloud … list/describe`,
-  read-only text utilities, `--dry-run` validations); mutating, unknown, or unanalyzable commands
-  are refused while the run continues. For `no_agent: true` jobs like `github-repo-watcher`, there is
+  read-only text utilities, `--dry-run=client` or `--dry-run=server` validations); mutating, unknown, or unanalyzable commands
+  are refused while the run continues. A listed verb is still refused with a flag that changes the
+  identity or the server or writes a file (`--as`, `--token`, `--server`, `--profile-output` and
+  `--cache-dir` among them), with a `--raw` path outside the credential broker's collections and
+  `/metrics`, with a flag in front of the verb, written without `=`, that the gate does not know
+  for that tool, or with shell syntax the gate does not follow: brace expansion, a `${VAR:-x}` form,
+  a pattern that can match a flag, or a line continuation. A `kubectl`, `gcloud`, `gh`, `helm`, `oc` or
+  `bq` command with a `$VAR` in any argument is refused, because the shell splits the value into
+  words after the gate reads the line; `printf -v`, which sets a variable, is refused too. A text
+  utility (`grep $NAME`) can take a variable. `kubectl config view --raw` is refused. The gate removes
+  a `#` comment before it reads the words, so a read with a comment after it still runs.
+  For `no_agent: true` jobs like `github-repo-watcher`, there is
   no agent loop and therefore no tool-approval surface to gate; `"high"` is a threat classification of
   the untrusted input the subprocess ingests (runtime isolation is tracked in #913; today the tier is
   metadata only for those jobs).

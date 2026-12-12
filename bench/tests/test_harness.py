@@ -2373,6 +2373,160 @@ def test_a_timing_file_that_will_not_write_leaves_the_run_alone(
     assert not target.is_file()
 
 
+# --- the worker memory calls file (#1730) -------------------------------------
+#
+# hack/ci-eval-pr.sh sets KUBE_AGENTS_WORKER_MEMORY_FILE per repetition and
+# copies the file beside results.json. Recorded, never scored.
+
+
+def test_a_run_writes_its_worker_memory_calls_even_when_there_were_none(
+    stub_agent: _StubAgentServer, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An empty list, not a missing file: absence says the run was not recorded."""
+    target = tmp_path / "worker_memory_calls.json"
+    monkeypatch.setenv("KUBE_AGENTS_WORKER_MEMORY_FILE", str(target))
+    monkeypatch.setenv("AGENT_DELEGATION_TIMEOUT", "0")
+
+    result = KubeAgentsHarness().run("Provision operator agent in cluster mercury-09.")
+
+    assert not result.has_errors()
+    assert json.loads(target.read_text(encoding="utf-8")) == {"v": 1, "complete": True, "gaps": [], "calls": []}
+
+
+def test_write_worker_memory_records_the_workers_calls(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    target = tmp_path / "worker_memory_calls.json"
+    monkeypatch.setenv("KUBE_AGENTS_WORKER_MEMORY_FILE", str(target))
+    trajectory = [
+        {"agent": "platform", "task": "t_1", "name": "session_search", "args": {"query": "mercury"}, "result": "x" * 40, "status": "completed"},
+        {"name": "memory", "args": {"action": "read"}, "result": "front door", "status": "completed"},
+    ]
+
+    harness._write_worker_memory(AgentResult(output="", trajectory=trajectory))
+
+    assert json.loads(target.read_text(encoding="utf-8")) == {
+        "v": 1,
+        "complete": True,
+        "gaps": [],
+        "calls": [
+            {
+                "agent": "platform",
+                "task": "t_1",
+                "tool": "session_search",
+                "status": "completed",
+                "args": '{"query": "mercury"}',
+                "result_chars": 40,
+            }
+        ],
+    }
+
+
+def test_write_worker_memory_writes_nothing_unset(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("KUBE_AGENTS_WORKER_MEMORY_FILE", raising=False)
+    harness._write_worker_memory(AgentResult(output="", trajectory=[]))
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_worker_memory_write_that_raises_leaves_the_run_unchanged(
+    stub_agent: _StubAgentServer,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setenv("KUBE_AGENTS_WORKER_MEMORY_FILE", str(tmp_path / "worker_memory_calls.json"))
+    monkeypatch.setenv("AGENT_DELEGATION_TIMEOUT", "0")
+    baseline = KubeAgentsHarness().run("Provision operator agent in cluster mercury-09.")
+
+    def _raises(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("the reader blew up")
+
+    monkeypatch.setattr(harness.worker_memory, "record", _raises)
+    (tmp_path / "worker_memory_calls.json").unlink()
+    with caplog.at_level("WARNING", logger="kube_agents_bench.harness"):
+        result = KubeAgentsHarness().run("Provision operator agent in cluster mercury-09.")
+
+    assert not result.has_errors()
+    assert result.output == baseline.output and result.errors == baseline.errors
+    assert "the run's worker memory calls were not written" in caplog.text and "the reader blew up" in caplog.text
+    assert not (tmp_path / "worker_memory_calls.json").exists()
+
+
+# --- the pull request lookups file (#1730) -------------------------------------
+#
+# hack/ci-eval-pr.sh sets KUBE_AGENTS_PRIOR_PRS_FILE per repetition and copies
+# the file beside results.json. Recorded, never scored.
+
+
+def test_a_run_writes_its_pull_request_lookups_even_when_it_made_none(
+    stub_agent: _StubAgentServer, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An empty list, not a missing file: absence says the run was not recorded."""
+    target = tmp_path / "prior_prs.json"
+    monkeypatch.setenv("KUBE_AGENTS_PRIOR_PRS_FILE", str(target))
+    monkeypatch.setenv("BENCH_GITOPS_REPO", "acme/gitops")
+    monkeypatch.setenv("AGENT_DELEGATION_TIMEOUT", "0")
+
+    result = KubeAgentsHarness().run("Provision operator agent in cluster mercury-09.")
+
+    assert not result.has_errors()
+    assert json.loads(target.read_text(encoding="utf-8")) == {"v": 1, "gitops_repo": "acme/gitops", "lookups": []}
+
+
+def test_write_prior_prs_records_the_runs_reads_of_pull_requests(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    target = tmp_path / "prior_prs.json"
+    monkeypatch.setenv("KUBE_AGENTS_PRIOR_PRS_FILE", str(target))
+    monkeypatch.setenv("BENCH_GITOPS_REPO", "acme/gitops")
+    monkeypatch.delenv("BENCH_FORGE", raising=False)
+    trajectory = [{"agent": "platform", "task": "t_1", "name": "terminal", "args": {"command": "gh pr list -R acme/gitops --state merged"}}]
+
+    harness._write_prior_prs(AgentResult(output="", trajectory=trajectory, metadata={"worker_commands": None}))
+
+    assert json.loads(target.read_text(encoding="utf-8")) == {
+        "v": 1,
+        "gitops_repo": "acme/gitops",
+        "lookups": [
+            {
+                "agent": "platform",
+                "task": "t_1",
+                "command": "gh pr list -R acme/gitops --state merged",
+                "repo": "acme/gitops",
+                "matches_gitops_repo": True,
+            }
+        ],
+    }
+
+
+def test_write_prior_prs_writes_nothing_unset(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("KUBE_AGENTS_PRIOR_PRS_FILE", raising=False)
+    harness._write_prior_prs(AgentResult(output="", trajectory=[], metadata={}))
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_pull_request_lookups_write_that_raises_leaves_the_run_unchanged(
+    stub_agent: _StubAgentServer,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setenv("KUBE_AGENTS_PRIOR_PRS_FILE", str(tmp_path / "prior_prs.json"))
+    monkeypatch.setenv("AGENT_DELEGATION_TIMEOUT", "0")
+    baseline = KubeAgentsHarness().run("Provision operator agent in cluster mercury-09.")
+
+    def _raises(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("the matcher blew up")
+
+    monkeypatch.setattr(harness.prior_prs, "record", _raises)
+    (tmp_path / "prior_prs.json").unlink()
+    with caplog.at_level("WARNING", logger="kube_agents_bench.harness"):
+        result = KubeAgentsHarness().run("Provision operator agent in cluster mercury-09.")
+
+    assert not result.has_errors()
+    assert result.output == baseline.output and result.errors == baseline.errors
+    assert "the run's pull request lookups were not written" in caplog.text and "the matcher blew up" in caplog.text
+    assert not (tmp_path / "prior_prs.json").exists()
+
+
 # --- the delivered reply's shape file -----------------------------------------
 #
 # hack/ci-eval-pr.sh sets KUBE_AGENTS_SHAPE_FILE per repetition and copies the
@@ -5348,6 +5502,147 @@ def test_a_transport_exhausted_run_floors_its_purge_too(
     assert result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
     (purge,) = [s for s in scripts if _is_purge(s)]
     assert purge.endswith(" ".join(harness._shell_quote(a) for a in harness._purge_argv([_TASK_ID], floor=_FLOOR)))
+
+
+def _fan_out_capture(monkeypatch: pytest.MonkeyPatch, root: str, child: str, child_status: str = "done") -> None:
+    """A worker capture in which ``root``'s worker fanned out ``child``, which is ``child_status``."""
+    monkeypatch.setattr(harness.worker_trajectory, "capture", lambda shell, cards, to: harness.worker_trajectory.WorkerCapture(
+        summary={"cards": [
+            {"task": root, "status": "done", "fanned_out": [child], "children": [child]},
+            {"task": child, "status": child_status, "fanned_out": [], "children": []},
+        ]},
+    ))
+    monkeypatch.setattr(harness, "_archive_stalled_cards", lambda ids, to, floor=None: pytest.fail(f"archived {ids}"))
+
+
+def test_a_purge_without_a_settle_takes_the_fan_out_too(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#1730: the paths that end a run without settling it purged only their roots, so a child a
+    worker fanned out (a Cluster Agent profile's card) stayed in that profile's digest."""
+    _fan_out_capture(monkeypatch, "t_root", "t_kid")
+    calls: list[tuple[list[str], list[str], int | None]] = []
+    monkeypatch.setattr(harness, "_purge_card_state", lambda ids, to, fanned=(), floor=None: calls.append((list(ids), list(fanned), floor)))
+    harness._purge_with_fan_out(["t_root"], 5.0, _FLOOR)
+    assert calls == [(["t_root"], ["t_kid"], _FLOOR)]
+
+
+@pytest.mark.parametrize("capture", [lambda shell, cards, to: None, "raises"])
+def test_a_fan_out_that_cannot_be_read_still_purges_the_roots(monkeypatch: pytest.MonkeyPatch, capture: object) -> None:
+    """No capture (or one that raises) is the roots-only purge these paths did before, never none."""
+    def boom(shell, cards, to):
+        raise RuntimeError("board gone")
+
+    monkeypatch.setattr(harness.worker_trajectory, "capture", boom if capture == "raises" else capture)
+    calls: list[tuple[list[str], list[str]]] = []
+    monkeypatch.setattr(harness, "_purge_card_state", lambda ids, to, fanned=(), floor=None: calls.append((list(ids), list(fanned))))
+    harness._purge_with_fan_out(["t_root"], 5.0, None)
+    assert calls == [(["t_root"], [])]
+
+
+def test_a_fanned_out_child_still_running_is_archived_before_the_purge(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A card that ended can have a child that has not; the purge keeps a running card, so it is
+    archived first, as the session-door path always did."""
+    _fan_out_capture(monkeypatch, "t_root", "t_kid", child_status="running")
+    order: list[str] = []
+    monkeypatch.setattr(harness, "_archive_stalled_cards", lambda ids, to, floor=None: order.append(f"archive {ids}"))
+    monkeypatch.setattr(harness, "_purge_card_state", lambda ids, to, fanned=(), floor=None: order.append(f"purge {ids} {list(fanned)}"))
+    harness._purge_with_fan_out(["t_root"], 5.0, _FLOOR)
+    assert order == ["archive ['t_kid']", "purge ['t_root'] ['t_kid']"]
+
+
+def test_a_path_whose_board_just_failed_skips_the_fan_out_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``read_fan_out=False``: no capture (it would most likely fail too), the roots-only purge."""
+    monkeypatch.setattr(harness.worker_trajectory, "capture", lambda *a: pytest.fail("read the fan-out"))
+    calls: list[tuple[list[str], list[str]]] = []
+    monkeypatch.setattr(harness, "_purge_card_state", lambda ids, to, fanned=(), floor=None: calls.append((list(ids), list(fanned))))
+    harness._purge_with_fan_out(["t_root"], 5.0, None, read_fan_out=False)
+    assert calls == [(["t_root"], [])]
+
+
+def test_no_cards_is_no_purge(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(harness, "_purge_card_state", lambda *a, **k: pytest.fail("purged nothing"))
+    harness._purge_with_fan_out([], 5.0, None)
+
+
+def test_an_infra_status_turn_purges_the_cards_its_worker_fanned_out(
+    stub_agent: _StubAgentServer,
+    instant_polls: None,
+    recorded_pf_resets: list[int],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The status-turn infrastructure path ends the run unsettled; its purge follows the fan-out now."""
+    _clocked_pod(monkeypatch, stub_agent)
+    stub_agent.turns = [_create_turn(), _show_turn("done")]
+    stub_agent.fail_on = frozenset({2})
+    stub_agent.fail_on_status = 502
+    stub_agent.fail_headers = {"X-Hermes-Failure-Reason": "rate_limit"}
+    _fan_out_capture(monkeypatch, _TASK_ID, "t_cluster_kid")
+    # The give-up paths archive an outstanding root first; what is purged is the point here.
+    monkeypatch.setattr(harness, "_archive_stalled_cards", lambda ids, to, floor=None: None)
+    calls: list[tuple[list[str], list[str]]] = []
+    monkeypatch.setattr(harness, "_purge_card_state", lambda ids, to, fanned=(), floor=None: calls.append((list(ids), list(fanned))))
+
+    result = KubeAgentsHarness().run("Find the root cause.")
+
+    assert result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert calls == [([_TASK_ID], ["t_cluster_kid"])]
+
+
+def test_a_transport_exhausted_run_purges_the_cards_its_worker_fanned_out(
+    stub_agent: _StubAgentServer,
+    instant_polls: None,
+    recorded_pf_resets: list[int],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clocked_pod(monkeypatch, stub_agent)
+    stub_agent.turns = [_create_turn(), _show_turn("done")]
+    stub_agent.fail_on = frozenset(range(2, 2 + harness._MAX_TRANSPORT_FAILURES))
+    stub_agent.fail_on_status = 429
+    _fan_out_capture(monkeypatch, _TASK_ID, "t_cluster_kid")
+    # The give-up paths archive an outstanding root first; what is purged is the point here.
+    monkeypatch.setattr(harness, "_archive_stalled_cards", lambda ids, to, floor=None: None)
+    calls: list[tuple[list[str], list[str]]] = []
+    monkeypatch.setattr(harness, "_purge_card_state", lambda ids, to, fanned=(), floor=None: calls.append((list(ids), list(fanned))))
+
+    result = KubeAgentsHarness().run("Find the root cause.")
+
+    assert result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert calls == [([_TASK_ID], ["t_cluster_kid"])]
+
+
+@pytest.mark.parametrize("give_up", ["infra_status_turn", "transport_exhausted"])
+def test_a_root_still_running_is_archived_before_a_give_up_purge(
+    give_up: str,
+    stub_agent: _StubAgentServer,
+    instant_polls: None,
+    recorded_pf_resets: list[int],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A still-running root is kept by the purge, and could file a child no purge knows about
+    (the #1730 leak): both status-turn give-up paths archive it before purging."""
+    _clocked_pod(monkeypatch, stub_agent)
+    stub_agent.turns = [_create_turn(), _show_turn("running")]
+    if give_up == "infra_status_turn":
+        stub_agent.fail_on = frozenset({2})
+        stub_agent.fail_on_status = 502
+        stub_agent.fail_headers = {"X-Hermes-Failure-Reason": "rate_limit"}
+    else:
+        stub_agent.fail_on = frozenset(range(2, 2 + harness._MAX_TRANSPORT_FAILURES))
+        stub_agent.fail_on_status = 429
+    monkeypatch.setattr(harness.worker_trajectory, "capture", lambda shell, cards, to: harness.worker_trajectory.WorkerCapture(
+        summary={"cards": [
+            {"task": _TASK_ID, "status": "running", "fanned_out": ["t_cluster_kid"], "children": ["t_cluster_kid"]},
+            {"task": "t_cluster_kid", "status": "done", "fanned_out": [], "children": []},
+        ]},
+    ))
+    order: list[str] = []
+    monkeypatch.setattr(harness, "_archive_stalled_cards", lambda ids, to, floor=None: order.append(f"archive {list(ids)}"))
+    monkeypatch.setattr(harness, "_purge_card_state", lambda ids, to, fanned=(), floor=None: order.append(f"purge {list(ids)} {list(fanned)}"))
+
+    result = KubeAgentsHarness().run("Find the root cause.")
+
+    assert result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert order[0] == f"archive {[_TASK_ID]}", order
+    assert order[-1] == f"purge {[_TASK_ID]} ['t_cluster_kid']", order
 
 
 def test_an_infra_status_turn_floors_its_purge_too(

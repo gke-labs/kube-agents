@@ -1406,11 +1406,12 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 	// observeEnded below and by the read route).
 	g.settleHandOff(rec, taskID, evidence)
 
-	// A schedule trigger's run, recorded before anything else of its end:
-	// nothing else is posted to the trigger's conversation (unpostableTrigger).
-	// A run the gateway canceled (a stop) delivers no report, as a canceled
-	// task posts nothing anywhere; its stop is its record.
-	if isScheduleConversation(rec.Key) && ref.Role != taskRoleChild && !muted {
+	// A schedule trigger's run, or an event trigger's thread delivery,
+	// recorded before anything else of its end: nothing else is posted to
+	// the trigger's conversation (unpostableTrigger). A run the gateway
+	// canceled (a stop) delivers no report, as a canceled task posts nothing
+	// anywhere; its stop is its record.
+	if deliversRunReport(rec, ref) && ref.Role != taskRoleChild && !muted {
 		if g.deliverScheduledReport(ctx, rec, ref, taskID, s, result, try) {
 			return true
 		}
@@ -1494,6 +1495,14 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 		} else if !isConsoleConversation(rec.Key) {
 			if ref.TerminalObserved && result == completedNonTextResult {
 				// The heal already posted the status card; skip completedNonTextResult.
+			} else if rec.handOffOnly(taskID, result) {
+				// A turn that minted a child ended on its hand-off line
+				// ("delegated to platform"). The child's status line already
+				// says where the ask went, and the answer follows from the
+				// child or the wake; posted, the line led the room's reply
+				// ahead of an answer whose opening the person had fixed
+				// (#8908).
+				g.log.Info("hand-off line not posted: the turn delegated", "taskId", taskID)
 			} else if doneLine != "" && (toCards || (rs.turnsStarted == 0 && rs.steersSent == 0 && g.answersWholeOnLine(rec.Key, answer))) && result != completedNonTextResult {
 				// The task's live message becomes the acknowledgement, or
 				// the whole answer where the backend takes one that fits

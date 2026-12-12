@@ -134,6 +134,13 @@ KEY_PREVIOUS = "previous"
 KEY_DRIFTED = "drifted"
 KEY_READER = "reader"
 KEY_ERROR = "error"
+# Seconds each step of a project's scan took, the ones that ran: the per-project
+# ceiling covers the runner and the state check together, so a timeout's
+# reason alone does not say which of them used it.
+KEY_STEPS = "steps_s"
+STEP_MINT = "mint"
+STEP_RUNNER = "kubeconfigs"
+STEP_STATE = "state"
 # What the document covers: the whole mapping (the hourly job), or the ids a
 # hand run named with --projects. The health rule reads a project absent from
 # a pool-scoped document as retired from the mapping; from a selected one, as
@@ -351,12 +358,13 @@ def _all_roles(roles: dict[str, str], state: str, detail: list[str]) -> dict[str
     return {role: {KEY_STATE: state, KEY_DETAIL: list(detail)} for role in roles}
 
 
-def _project_entry(roles_out: dict[str, dict], reader: str | None, started: float, error: str | None = None) -> dict:
+def _project_entry(roles_out: dict[str, dict], reader: str | None, started: float, error: str | None = None, steps: dict[str, int] | None = None) -> dict:
     counts = collections.Counter(entry[KEY_STATE] for entry in roles_out.values())
     entry = {
         KEY_ROLES: roles_out,
         KEY_SUMMARY: {state: counts.get(state, 0) for state in ROLE_STATES},
         KEY_DURATION: int(time.monotonic() - started),
+        KEY_STEPS: dict(steps or {}),
         KEY_READER: reader,
     }
     if error:
@@ -388,45 +396,50 @@ def scan_project(
     fleet_dir.parent.mkdir(parents=True, exist_ok=True)
     env = dict(environ)
     env.update({RUNNER_PROJECT_ENV: project, RUNNER_DIR_ENV: str(fleet_dir), RUNNER_CATALOG_ENV: str(catalog)})
+    steps: dict[str, int] = {}
+
+    def timed(step: str, cmd: list[str], limit: float) -> tuple[int, str, str]:
+        began = time.monotonic()
+        try:
+            return _run(cmd, env, limit, runner)
+        finally:
+            steps[step] = int(time.monotonic() - began)
+
+    def not_checked(reason: str) -> dict:
+        return _project_entry(_all_roles(roles, ROLE_NOT_CHECKED, [reason]), reader, started, reason, steps)
+
     if reader:
         env[IMPERSONATE_ENV] = reader
         env[RUNNER_READER_ENV] = reader
-        rc, _, err = _run(["gcloud", "auth", "print-access-token", f"--impersonate-service-account={reader}"], env, IMPERSONATE_TIMEOUT_S, runner)
+        rc, _, err = timed(STEP_MINT, ["gcloud", "auth", "print-access-token", f"--impersonate-service-account={reader}"], IMPERSONATE_TIMEOUT_S)
         if rc != 0:
-            reason = REASON_CANNOT_IMPERSONATE.format(reader=reader, error=_error_summary(err))
-            return _project_entry(_all_roles(roles, ROLE_NOT_CHECKED, [reason]), reader, started, reason)
+            return not_checked(REASON_CANNOT_IMPERSONATE.format(reader=reader, error=_error_summary(err)))
     else:
         env[RUNNER_ALLOW_OWN_CREDENTIAL_ENV] = "1"
 
     deadline = time.monotonic() + timeout
-    rc, _, runner_err = _run(["bash", str(runner_script)], env, timeout, runner)
+    rc, _, runner_err = timed(STEP_RUNNER, ["bash", str(runner_script)], timeout)
     if rc == 124:
-        reason = REASON_RUNNER_TIMEOUT.format(seconds=int(timeout))
-        return _project_entry(_all_roles(roles, ROLE_NOT_CHECKED, [reason]), reader, started, reason)
+        return not_checked(REASON_RUNNER_TIMEOUT.format(seconds=int(timeout)))
     if rc != 0:
-        reason = REASON_RUNNER_FAILED.format(rc=rc, error=_error_summary(runner_err))
-        return _project_entry(_all_roles(roles, ROLE_NOT_CHECKED, [reason]), reader, started, reason)
+        return not_checked(REASON_RUNNER_FAILED.format(rc=rc, error=_error_summary(runner_err)))
     warnings = runner_warnings(runner_err)
 
     report = workdir / project / REPORT_FILE
     remaining = max(deadline - time.monotonic(), 1.0)
-    rc, _, state_err = _run(
+    rc, _, state_err = timed(
+        STEP_STATE,
         ["python3", str(state_script), "--dir", str(fleet_dir), "--catalog", str(catalog), "--project", project, "--wait", "0", "--report", str(report)],
-        env,
         remaining,
-        runner,
     )
     if rc == 124:
-        reason = REASON_STATE_TIMEOUT.format(seconds=int(remaining))
-        return _project_entry(_all_roles(roles, ROLE_NOT_CHECKED, [reason]), reader, started, reason)
+        return not_checked(REASON_STATE_TIMEOUT.format(seconds=int(remaining)))
     if rc != 0:
-        reason = REASON_STATE_FAILED.format(rc=rc, error=_error_summary(state_err))
-        return _project_entry(_all_roles(roles, ROLE_NOT_CHECKED, [reason]), reader, started, reason)
+        return not_checked(REASON_STATE_FAILED.format(rc=rc, error=_error_summary(state_err)))
     try:
         verdicts = json.loads(report.read_text(encoding="utf-8")).get(KEY_ROLES) or {}
     except (OSError, ValueError, AttributeError):
-        reason = REASON_NO_REPORT
-        return _project_entry(_all_roles(roles, ROLE_NOT_CHECKED, [reason]), reader, started, reason)
+        return not_checked(REASON_NO_REPORT)
 
     roles_out = {}
     for role, slot in roles.items():
@@ -440,7 +453,7 @@ def scan_project(
         elif kind == REPORT_VERDICT_NO_STATE:
             detail = [REASON_NO_STATE]
         roles_out[role] = {KEY_STATE: state, KEY_DETAIL: detail}
-    return _project_entry(roles_out, reader, started)
+    return _project_entry(roles_out, reader, started, steps=steps)
 
 
 # --------------------------------------------------------------------------- #

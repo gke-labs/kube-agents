@@ -274,7 +274,7 @@ Both the chart and the kustomize base still load a pre-call hook that drops repl
 
 Everything the agent observes on a cluster goes up in the next request: pod IPs, cluster and project names, and whatever credential material a command printed. The gateway is the one point every provider request transits, so it is where redaction runs.
 
-`litellm.redaction.enabled=true` in the chart values mounts the shared redactor module (a copy of the chat plugins' `AuditRedactor`, kept identical by a test) and a LiteLLM pre-call hook beside `config.yaml`.
+Request redaction is on by default, and `litellm.redaction.enabled=false` turns it off. On, the chart mounts the shared redactor module (a copy of the chat plugins' `AuditRedactor`, kept identical by a test) and a LiteLLM pre-call hook beside `config.yaml`.
 
 Before LiteLLM calls the provider, the hook rewrites every top-level field of the request except generation settings and the gateway's own bookkeeping. That covers:
 
@@ -299,14 +299,12 @@ A request the hook cannot walk is refused with 400, since the same request is re
 
 Content the provider holds from elsewhere, such as a cached-content or uploaded-file reference, is not something this hook sees.
 
-The rendered default config does not change while the value is off.
-
 Three layers run, in this order:
 
 1. **The built-in credential patterns**, always on. They match:
    - GCP API keys and OAuth tokens, PEM private keys, bearer and basic auth values;
    - GitHub, OpenAI, Anthropic and Slack tokens, AWS access key IDs, JWTs;
-   - a GCP, fine-grained GitHub, Anthropic, OpenAI project or Slack token or a JWT wrapped across lines, whole, when each part but the last ends in `-`, `_` or `.` and each line after holds only its part. Whether it is a token is read from its first two lines, so one wrapped so narrowly that they fall short of its shape is not taken. A lone word ending in `-`, `_` or `.` after the token, and the lone word on the line after it, go with it;
+   - a GCP, fine-grained GitHub, Anthropic, OpenAI project or Slack token or a JWT wrapped across lines, whole, when each part but the last ends in `-`, `_` or `.` and each line after holds only its part. Spaces or tabs may follow that last character. Whether it is a token is read from its first two lines, so one wrapped so narrowly that they fall short of its shape is not taken. A lone word ending in `-`, `_` or `.` after the token, and the lone word on the line after it, go with it;
    - the password in a URL (`scheme://user:password@host`, unless it holds `,`, `;`, a quote or an unencoded `/`, `?` or `#`; a JSON escape such as `\u0026` counts as one character);
    - secret-shaped key/value pairs (a block scalar's lines included), and container env entries whose name is secret-shaped (in YAML and in JSON);
    - Kubernetes Secret `data:` blocks and the `data`/`stringData` objects of JSON that holds a Secret;
@@ -314,7 +312,7 @@ Three layers run, in this order:
 
    These are masked (`[REDACTED_SECRET]`, `[REDACTED_PRIVATE_KEY]`, `[REDACTED_EMAIL]`). A `true`, `false`, `null` or `none` value, or an env reference such as `$(DB_PASSWORD)`, is left as it is under a secret-shaped name, so `automountServiceAccountToken: false` still reads as a boolean. JSON held inside a JSON string, such as the `kubectl.kubernetes.io/last-applied-configuration` annotation in `kubectl get -o json`, is decoded and redacted the same way.
 
-2. **IP literals**, IPv4 and IPv6, under `litellm.redaction.ip`. `action: pseudonym` (the default) replaces each with `[ip:<12 hex>]`; `mask` replaces each with `[REDACTED_IP]`; `"off"` leaves them alone, and it has to be quoted because YAML reads the bare word as a boolean, which the render refuses. `allowCidrs` lists the networks the model must still see, such as `127.0.0.0/8` or a service range.
+2. **IP literals**, IPv4 and IPv6, under `litellm.redaction.ip`. With `action` unset, the default, they are left alone, so a default install redacts the built-in patterns above only: credentials and e-mail addresses. An install that sets `enabled: true` explicitly, with `action` unset, keeps IP pseudonymisation as before; only the default, `enabled` unset, leaves IPs alone. An explicit `action` always wins. `action: pseudonym` replaces each with `[ip:<12 hex>]`; `mask` replaces each with `[REDACTED_IP]`; `"off"` leaves them alone, and it has to be quoted because YAML reads the bare word as a boolean, which the render refuses. `allowCidrs` lists the networks the model must still see, such as `127.0.0.0/8` or a service range. [Hiding IP addresses from the model provider](/kube-agents/install/quickstart-gke/#hiding-ip-addresses-from-the-model-provider) shows how to turn it on.
 3. **Operator rules** under `litellm.redaction.rules`. Each has a `name` (a letter or digit, then letters, digits, `_`, `.`, `-`) and exactly one of `literal` (an exact string) or `pattern` (a Python regular expression), both non-empty. Its `action` is `mask` (default) or `pseudonym` (`[<name>:<12 hex>]`). A mask marker is the name upper-cased with punctuation folded to `_`, so the `cluster-name` rule below masks as `[REDACTED_CLUSTER_NAME]`.
 
 ```yaml
@@ -332,15 +330,15 @@ litellm:
         pattern: "my-proj-[0-9]+"
 ```
 
-Through `install.sh`, set `LITELLM_REDACTION_ENABLED=true` in `install.env` or pass `--litellm-redaction`. `LITELLM_REDACTION_IP_ACTION` (`--litellm-redaction-ip-action`) and `LITELLM_REDACTION_IP_ALLOW_CIDRS` (`--litellm-redaction-ip-allow-cidrs`, comma- or space-separated) set the IP layer, and `LITELLM_REDACTION_RULES` holds the rules as a JSON array in single quotes, with no flag. The same settings as above:
+Through `install.sh`, redaction is on unless `LITELLM_REDACTION_ENABLED=false` is in `install.env` or `--litellm-redaction=false` is passed. `LITELLM_REDACTION_IP_ACTION` (`--litellm-redaction-ip-action`) and `LITELLM_REDACTION_IP_ALLOW_CIDRS` (`--litellm-redaction-ip-allow-cidrs`, comma- or space-separated) set the IP layer, and `LITELLM_REDACTION_RULES` holds the rules as a JSON array in single quotes, with no flag. The same settings as above:
 
 ```bash
-LITELLM_REDACTION_ENABLED=true
+LITELLM_REDACTION_IP_ACTION=pseudonym
 LITELLM_REDACTION_IP_ALLOW_CIDRS=127.0.0.0/8
 LITELLM_REDACTION_RULES='[{"name":"cluster-name","literal":"prod-eu-1","action":"pseudonym"},{"name":"project","pattern":"my-proj-[0-9]+"}]'
 ```
 
-They reach the Terraform example as its `litellm_redaction` variable (`enabled`, `ip_action`, `allow_cidrs`, `rules`), which renders the chart values above only while `enabled` is true; a `litellm.redaction` key in `extra_helm_values` still wins. On an installed system, set the keys in `install.env` and re-run `upgrade.sh`, or use `install.sh --menu` and **Save & Apply**; there is no menu entry for them. The kustomize dev copy (`make -C k8s-operator deploy-litellm`) carries no redaction: install through the chart or `install.sh` to have it.
+They reach the Terraform example as its `litellm_redaction` variable (`enabled`, `ip_action`, `allow_cidrs`, `rules`), on by default as in the chart; a `litellm.redaction` key in `extra_helm_values` still wins. On an installed system, set the keys in `install.env` and re-run `upgrade.sh`, or use `install.sh --menu` and **Save & Apply**; there is no menu entry for them. The kustomize dev copy (`make -C k8s-operator deploy-litellm`) carries no redaction: install through the chart or `install.sh` to have it.
 
 A pseudonym is the first twelve hex characters of an HMAC-SHA256 over the value, keyed by `SESSION_KV_SALT` from the credentials Secret (the same mechanism that pseudonymises chat identities). The same value maps to the same token in every request while the salt holds, so the model can still tell two pods apart and correlate an address across turns; nothing maps a token back. Without the salt the gateway still redacts, with a per-pod salt the redactor warns about, so tokens stop matching across replicas and restarts.
 
@@ -360,7 +358,7 @@ For offline evaluation, fine-tuning, latency analysis, and audit trails, `litell
 
 When enabled, the chart mounts `llm_trace_logger.py` and the shared `redactor.py` module beside `config.yaml` and registers `llm_trace_logger.proxy_handler_instance` under `litellm_settings.callbacks`. It passes `LITELLM_TRACE_LOG_PATH` (default: `/tmp/litellm_traces.jsonl`) plus `SESSION_KV_SALT` to the container. The path must reside under `/tmp/` because the gateway container runs with `readOnlyRootFilesystem: true` and only mounts an `emptyDir` at `/tmp`.
 
-Before any record is written to disk, `AuditRedactor` runs over `api_base`, `messages`, `tools`, `response`, and `error`. It masks built-in credential patterns, Kubernetes `Secret` `data:`/`stringData:` payloads, secret-shaped keys, and e-mail addresses, and it pseudonymises IP literals (plus any operator rules from `redaction.yaml` when `litellm.redaction.enabled` is also on). With `litellm.redaction.enabled` on, IP literals follow `litellm.redaction.ip` instead: `"off"` writes them verbatim, `mask` masks them, and addresses in `allowCidrs` pass through. Because `redaction.enabled` only rewrites outbound requests, running `AuditRedactor` inside the trajectory logger ensures assistant responses and reasoning traces are also scrubbed before hitting `/tmp`.
+Before any record is written to disk, `AuditRedactor` runs over `api_base`, `messages`, `tools`, `response`, and `error`. It masks built-in credential patterns, Kubernetes `Secret` `data:`/`stringData:` payloads, secret-shaped keys, and e-mail addresses, and it pseudonymises IP literals (plus any operator rules from `redaction.yaml` when `litellm.redaction.enabled` is on). With `litellm.redaction.enabled` on and `litellm.redaction.ip.action` set, IP literals follow it instead: `"off"` writes them verbatim, `mask` masks them, and addresses in `allowCidrs` pass through. While it is unset, the trace log keeps pseudonymising them even though the request hook leaves them alone. Because `redaction.enabled` only rewrites outbound requests, running `AuditRedactor` inside the trajectory logger ensures assistant responses and reasoning traces are also scrubbed before hitting `/tmp`.
 
 Every completed or failed LLM invocation appends one JSON object containing:
 

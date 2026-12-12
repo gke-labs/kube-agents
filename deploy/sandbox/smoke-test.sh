@@ -469,6 +469,14 @@ check "leeway exists (topology drift CLI)" "v0.1.9" \
 # scratch directory, with no cluster and no network.
 check "yq reads a YAML document" "from-yq" \
   "$("${SSH[@]}" 'printf "a:\n  b: from-yq\n" | yq ".a.b"' 2>&1)"
+# yq is compiled in the image build (the Dockerfile's yq-builder stage) and
+# copied in, where the release binary was a download: the same path, owner and
+# mode, and the same answers.
+check "yq is root's, 0755, at the path the release binary had" "755 root root" \
+  "$("${SSH[@]}" 'stat -c "%a %U %G" /usr/local/bin/yq' 2>&1)"
+check "yq edits a file in place and prints it as JSON" '{"a":{"b":"edited"}}' \
+  "$("${SSH[@]}" 'd=$(mktemp -d) && printf "a:\n  b: from-yq\n" >"$d/f.yaml" &&
+    yq -i ".a.b = \"edited\"" "$d/f.yaml" && yq -o=json -I=0 "$d/f.yaml"; rm -rf "$d"' 2>&1)"
 check "helm reads a chart's default values (the SOPs' helm show values)" "replicaCount: 2" \
   "$("${SSH[@]}" "$SMOKE_CHART_SETUP"' && helm show values "$d/c"; rm -rf "$d"' 2>&1)"
 check "helm renders a local chart" "name: smoke-from-helm" \

@@ -146,6 +146,14 @@ func turn(ctx context.Context, o options, env coreagentwire.Envelope, emit func(
 		}
 		plugins = append(plugins, capPlugin)
 	}
+	// After the tool policy, which stays the first plugin: this one has no
+	// before-tool callback, and its after-tool one changes nothing.
+	reads := newReadFailures()
+	readPlugin, err := readFailurePlugin(reads)
+	if err != nil {
+		return fmt.Errorf("read-failure plugin: %w", err)
+	}
+	plugins = append(plugins, readPlugin)
 	gate := permissions.New(permOpts)
 	reg, err := tools.Build(&config.Config{}, gate, "", builtins)
 	if err != nil {
@@ -205,6 +213,7 @@ func turn(ctx context.Context, o options, env coreagentwire.Envelope, emit func(
 		fmt.Fprintln(stderr, "core-agent-harness: compaction failed; running on the whole history:", err)
 	}
 	m := newMapper(emit)
+	m.reads = reads
 	var runErr error
 	for ev, err := range a.Run(ctx, env.Message) {
 		if err != nil {
