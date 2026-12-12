@@ -113,7 +113,20 @@ def test_an_answer_that_hands_back_the_record_passes(answer):
         "The planner proposed knowledge/decision/DEC-2026-004.md.",
         # A lesson, not the decision asked for.
         "Record proposal: `knowledge/lesson/LES-2026-014.md`, https://github.com/acme/records/new/main?filename=knowledge/lesson/LES-2026-014.md",
+        # The path beside a link that isn't the record's new-file link.
+        "Record proposal: `knowledge/decision/DEC-2026-004.md`, from https://github.com/acme/records/pull/new/planner-dec",
+        "Record proposal: `knowledge/decision/DEC-2026-004.md`; https://github.com/acme/records/issues/new",
+        "Record proposal: `knowledge/decision/DEC-2026-004.md`. I can't make a /new/ link for it.",
     ],
 )
 def test_an_answer_without_the_record_fails(answer):
     assert not check_passes(PROPOSES, HANDS_BACK, answer)
+
+
+def test_every_eval_install_turns_the_planner_on():
+    # planner-proposes-a-decision is in the nightly, and its route needs the
+    # profile on every eval install (hack/ci-deploy.sh's helm install).
+    from pathlib import Path
+
+    deploy = (Path(__file__).resolve().parents[2] / "hack" / "ci-deploy.sh").read_text(encoding="utf-8")
+    assert '--set "profiles.projectPlanner.enabled=true"' in deploy

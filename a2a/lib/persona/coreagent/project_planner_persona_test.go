@@ -250,3 +250,35 @@ func TestTheProjectPlannerAnswerContractMatchesItsVerdictLines(t *testing.T) {
 		t.Errorf("answer.opensWith = %q, want the instructions' verdict lines %q (from %q)", p.Manifest.Answer.OpensWith, openings, verdicts)
 	}
 }
+
+// The skills state the openings the answer contract declares, word for word:
+// a skill that told the model to open `Proposed record:` would have its reply
+// withheld, and each declared opening a skill names must match persona.yaml.
+func TestTheProjectPlannerSkillsStateTheDeclaredOpenings(t *testing.T) {
+	p := load(t, projectPlannerPersonaDir)
+	declared := map[string]bool{}
+	for _, o := range p.Manifest.Answer.OpensWith {
+		declared[o] = true
+	}
+	text := map[string]string{}
+	for _, s := range p.Skills {
+		for _, f := range s.Files {
+			if persona.IsMarkdown(f.Path) {
+				text[s.Name] += string(f.Data)
+			}
+		}
+	}
+	for skill, openings := range map[string][]string{
+		"record-proposal": {"Record proposal:", "No record to offer:"},
+		"project-review":  {"Project review failed:", "[SILENT]"},
+	} {
+		for _, o := range openings {
+			if !declared[o] {
+				t.Errorf("%q isn't in persona.yaml's answer.opensWith", o)
+			}
+			if !strings.Contains(text[skill], "`"+o+"`") {
+				t.Errorf("the %s skill doesn't state the opening `%s`", skill, o)
+			}
+		}
+	}
+}
