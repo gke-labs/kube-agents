@@ -346,11 +346,11 @@ func restoreChecked(ctx context.Context, nc *nats.Conn, cfg nats.StreamConfig, s
 // no chunk (processStreamRestore's activity interval), plus margin for the
 // clustered path to apply the cleanup. A stream restored under the same name
 // within that window can be deleted when the abandoned one is cleaned up:
-// measured on 2.11.17 in about half of the runs of TestOneToThreeKeepsTheBus,
-// and seen on 2.15.3 in CI (TestAFailedThreeToOneRunIsUndone). It is a margin,
-// not a confirmation: the server says nothing when the cleanup has been
-// applied, so a meta leader slow enough to apply it later still could, and
-// verifyRestoredStreams is the check after it. A var so tests can shorten it.
+// measured on 2.11.17 in about half of the runs of TestOneToThreeKeepsTheBus.
+// It is a margin, not a confirmation: the server says nothing when the
+// cleanup has been applied, so a meta leader slow enough to apply it later
+// still could, and verifyRestoredStreams is the check after it. A var so
+// tests can shorten it.
 var abandonedRestoreWait = 7 * time.Second
 
 // waitOutAbandonedRestore waits abandonedRestoreWait, or until ctx ends.
