@@ -589,10 +589,11 @@ AUDITS: dict[str, AuditSpec] = {
             "firewall-health-check-shadowed",
             "firewall-orphaned-cluster-rule",
             "firewall-orphaned-service-rule",
+            "firewall-default-deny-missing-gke-rules",
         ),
         # SOP §2's target rule: one `<project>/<region>/<subnet>` entry per
         # subnet for the IPAM check, one `project/<id>` entry for the other
-        # nine. This stream enumerates no clusters.
+        # ten. This stream enumerates no clusters.
         scopes=(
             ("subnet", ("subnet-ip-exhaustion",)),
             (
@@ -607,6 +608,7 @@ AUDITS: dict[str, AuditSpec] = {
                     "firewall-health-check-shadowed",
                     "firewall-orphaned-cluster-rule",
                     "firewall-orphaned-service-rule",
+                    "firewall-default-deny-missing-gke-rules",
                 ),
             ),
         ),
@@ -614,14 +616,15 @@ AUDITS: dict[str, AuditSpec] = {
         # sets, each peered network's MTU, and reads nothing live, so the only
         # one a repository declaration may keep off the ledger (a jumbo-frame
         # network peered with a 1460 one on purpose). One arm, one object kind
-        # (`NetworkPeering/<a>--<b>`), so no arm rule. The other nine are
+        # (`NetworkPeering/<a>--<b>`), so no arm rule. The other ten are
         # faults no declaration excuses: a range under 15% free, a VM at its
         # NAT port ceiling, a rejected PSC connection, a preview or duplicate
         # Cloud Armor rule on a production backend, a management port open to
         # the internet on a live external address, a Standard cluster without
         # NodeLocal DNSCache, a DENY that blocks the health-check probes of
         # live backends, a GKE rule left by a deleted cluster, a GKE rule left
-        # by a deleted Service.
+        # by a deleted Service, a cluster on a default-deny VPC missing
+        # required GKE firewall rules.
         declarable=("mtu-packet-fragmentation",),
     ),
     "gce-compute-fleet-audit": AuditSpec(
@@ -1546,6 +1549,7 @@ CHECK_PHRASES = {
     "firewall-health-check-shadowed": "{object} firewall rule blocks load-balancer health checks",
     "firewall-orphaned-cluster-rule": "{object} firewall rule outlived its GKE cluster",
     "firewall-orphaned-service-rule": "{object} firewall rule outlived its Service",
+    "firewall-default-deny-missing-gke-rules": "{object} cluster is missing required GKE firewall rules in a default-deny VPC",
     # GCE Compute Engine and MIG Fleet Audit
     "gce-startup-script-status": "{object} startup script failed",
     "mig-convergence-stalled": "{object} instance group isn't converging",
