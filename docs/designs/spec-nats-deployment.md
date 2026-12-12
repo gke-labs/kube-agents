@@ -533,8 +533,12 @@ Eight KV buckets ride the same JetStream deployment:
   bus poll reads an existing bucket's age under the bound, the operator raises it with a
   one-shot Job (#8958). The Job runs as its own per-run principal, holding only
   `$JS.API.STREAM.INFO.KV_cap`, `$JS.API.STREAM.UPDATE.KV_cap` and its own inbox, and the
-  identity expires with the run. It changes only the max age, never lowers it, and reads it
-  back. The operator removes its ServiceAccount, Job and identity when the run ends. The Job also checks the bucket's fixed
+  identity expires with the run: it holds the update only inside its run's 15-minute window. It
+  sends back the config it read with only the max age changed, never lowers the age it read, and
+  reads it back; a config change that lands between its read and its update is overwritten. The
+  operator removes its ServiceAccount, Job and identity when the run ends. Outside a run, the
+  bucket's stream update is held by the bus migration's step principal in its Pinning,
+  Unpinning, Restoring and RollbackRestoring phases. The provision Job also checks the bucket's fixed
   limits on every run (the deny on deletes, discard=new, its subject, one value per key, a
   byte limit not below the render's) and fails if one is gone. The `A2ACapBucketHealthy`
   condition turns False at 80% full; at 100% new mints are refused. That asymmetry is

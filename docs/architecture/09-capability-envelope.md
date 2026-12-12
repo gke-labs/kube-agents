@@ -717,7 +717,10 @@ outlives the request. Do not read it as expiry. **Amended 10/9:** that moment ha
 pod serves every turn of its conversation (#2825), so an earlier turn's root names a principal that
 stays live for the rest of the conversation, up to `A2A_SESSION_MAX_LIFETIME`. **Amended 12/9
 (#8910):** the bucket has a max age, so it no longer keeps every entry. A new bucket gets it at
-create, and the operator gives an existing one the same age with a one-shot Job (#8958). The age is the
+create, and the operator gives an existing one the same age with a one-shot Job (#8958), whose
+per-run principal holds the bucket's stream update only inside its run's 15-minute window; the bus
+migration's step principal holds the same update in its Pinning, Unpinning, Restoring and
+RollbackRestoring phases, and the verifier holds read only. The age is the
 longest an entry can still be used, at least 7 days. It bounds the bucket's size, not a
 capability's life: a root stays a valid parent for that whole window. Do not read it as expiry
 either.
