@@ -3,7 +3,9 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -343,5 +345,50 @@ func TestScheduleCreate_ThePersonsPressCreatesIt(t *testing.T) {
 	u, _ := r.store.Get(context.Background(), "pressed")
 	if b, s, uid := ownedAnnotations(u); b != rigRequester.Backend || s != rigRequester.Subject || uid != testCreatorPolicyUID {
 		t.Fatalf("stamped %s/%s under %s", b, s, uid)
+	}
+}
+
+// Confirms in different conversations, at once, can't take a person past
+// the cap: the count and the create are one step per requester.
+func TestScheduleCommit_ConcurrentCreatesHoldTheCap(t *testing.T) {
+	t.Parallel()
+	mine := TaskRequester{Backend: rigRequester.Backend, Subject: rigRequester.Subject}
+	var items []*unstructured.Unstructured
+	for i := 0; i < ScheduleCapPerRequester-1; i++ {
+		items = append(items, schedule(fmt.Sprintf("mine-%02d", i), &mine, false))
+	}
+	r := startConfirmScheduleRig(t, "discord:g1/t-confirm-race", "chat-otter-0310", items...)
+	var proposals []Proposal
+	for i := 0; i < 3; i++ {
+		c := applyScheduleArguments(scheduleContent{Name: fmt.Sprintf("race-%d", i)}, scheduleWriteArguments{
+			Schedule: strPtr("0 6 * * *"), Prompt: strPtr("p"), ProfileRef: &struct {
+				Name string `json:"name"`
+			}{Name: "fleet-audit"},
+		})
+		canonical, err := canonicalSchedule(scheduleActionCreate, c, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		proposals = append(proposals, Proposal{ID: fmt.Sprintf("schedule-race-%d", i), Canonical: canonical, Requester: mine})
+	}
+	r.store.listDelay = 50 * time.Millisecond
+	var wg sync.WaitGroup
+	for _, p := range proposals {
+		wg.Add(1)
+		go func(p Proposal) {
+			defer wg.Done()
+			r.g.commitScheduleProposal(context.Background(), p)
+		}(p)
+	}
+	wg.Wait()
+	all, _ := r.store.List(context.Background())
+	n := 0
+	for i := range all {
+		if scheduleOwnedBy(&all[i], mine) {
+			n++
+		}
+	}
+	if n != ScheduleCapPerRequester {
+		t.Fatalf("%d schedules after three concurrent confirms, want the cap, %d", n, ScheduleCapPerRequester)
 	}
 }

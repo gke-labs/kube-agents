@@ -36,6 +36,9 @@ type fakeScheduleStore struct {
 	nreads    int
 	failGet   bool
 	updateErr error
+	// listDelay slows List, as a real read is slow, so a race between two
+	// commits' count and write shows.
+	listDelay time.Duration
 }
 
 func newFakeScheduleStore(items ...*unstructured.Unstructured) *fakeScheduleStore {
@@ -48,11 +51,15 @@ func newFakeScheduleStore(items ...*unstructured.Unstructured) *fakeScheduleStor
 
 func (s *fakeScheduleStore) List(context.Context) ([]unstructured.Unstructured, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	var out []unstructured.Unstructured
 	for _, u := range s.items {
 		out = append(out, *u.DeepCopy())
 	}
+	delay := s.listDelay
+	s.mu.Unlock()
+	// The answer is read, then delivered late: what it counts may be stale
+	// by the time the caller acts on it.
+	time.Sleep(delay)
 	return out, nil
 }
 

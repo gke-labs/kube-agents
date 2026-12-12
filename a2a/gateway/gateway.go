@@ -562,6 +562,10 @@ type Gateway struct {
 	// (schedule_writer.go); nil until SetScheduleSource, and then the tool
 	// answers not available.
 	scheduleStore scheduleStore
+	// scheduleCommitLocks serialize one requester's confirmed creates, so
+	// the per-person cap is counted and the schedule written as one step
+	// (schedule_confirm.go). The elected gateway alone commits.
+	scheduleCommitLocks sync.Map // requester key -> *sync.Mutex
 	// schedulePub is the session-signing seed's public half, derived once
 	// per version of the seed file (sessionPubCache).
 	schedulePub sessionPubCache

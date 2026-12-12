@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
@@ -486,6 +487,10 @@ func (g *Gateway) commitScheduleProposal(ctx context.Context, p Proposal) Commit
 	defer cancel()
 	switch form.Action {
 	case scheduleActionCreate:
+		// One requester's creates one at a time: two confirms in different
+		// conversations could each count under the cap and both write.
+		unlock := g.lockScheduleCommits(p.Requester)
+		defer unlock()
 		items, err := g.scheduleStore.List(ctx)
 		if err != nil {
 			return CommitOutcome{Line: notDone + "your schedules could not be read."}
@@ -521,6 +526,14 @@ func (g *Gateway) commitScheduleProposal(ctx context.Context, p Proposal) Commit
 		g.log.Info("schedule changed from a confirmed proposal", "proposal", p.ID, "name", c.Name, "requester", p.Requester.Subject, "backend", p.Requester.Backend)
 		return CommitOutcome{Done: true, Line: fmt.Sprintf("✅ Changed schedule %s.", c.Name)}
 	}
+}
+
+// lockScheduleCommits takes requester's commit lock, returning its release.
+func (g *Gateway) lockScheduleCommits(requester TaskRequester) func() {
+	m, _ := g.scheduleCommitLocks.LoadOrStore(requester.Backend+"\x00"+requester.Subject, &sync.Mutex{})
+	mu := m.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
 }
 
 // newUserSchedule is a new user schedule with content c, its creator
