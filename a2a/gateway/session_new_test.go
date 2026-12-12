@@ -3,11 +3,13 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/chatmsg"
 )
 
 // finishSessionTurn runs one session turn to its end on rig r and returns
@@ -257,17 +259,129 @@ func TestNewOffTheSessionRouteReachesThePlatform(t *testing.T) {
 	}
 }
 
-// The "/new" prompt is one line with no buttons: a chat adapter takes a
-// message with buttons for a question it settles by its own rules (a
-// bystander's press), so only the gateway reads the asker's typed answer.
-func TestTheNewPromptCarriesNoButtons(t *testing.T) {
+// The "/new" prompt offers its two answers as buttons the gateway owns
+// (chatmsg.Choice.Gateway on each, #8959): a press reaches the gateway as
+// the presser's yes or no, and no adapter settles the message. Its text
+// still names the typed answers, for a backend that draws no buttons.
+func TestTheNewPromptOffersGatewayOwnedButtons(t *testing.T) {
 	m := freshPromptMessage()
-	if m.Chat != nil {
-		t.Fatalf("the prompt carries a chat layout %+v, want plain text", m.Chat)
-	}
 	if !strings.Contains(m.Text, freshYes) || !strings.Contains(m.Text, freshNo) {
 		t.Fatalf("the prompt %q doesn't name its answers %q and %q", m.Text, freshYes, freshNo)
 	}
+	if m.Chat == nil || len(m.Chat.Choices) != 2 {
+		t.Fatalf("the prompt's layout = %+v, want two choices", m.Chat)
+	}
+	if owned, err := chatmsg.GatewayOwned(m.Chat.Choices); err != nil || !owned {
+		t.Fatalf("the prompt's choices are not all the gateway's: %+v (%v)", m.Chat.Choices, err)
+	}
+	replies := []string{m.Chat.Choices[0].Reply, m.Chat.Choices[1].Reply}
+	if freshAnswer(replies[0]) != 1 || freshAnswer(replies[1]) != -1 {
+		t.Fatalf("the choices reply %q, want a yes then a no", replies)
+	}
+}
+
+// On a backend that draws buttons the prompt is laid out with them; on one
+// that draws none it is posted as its text, as before.
+func TestTheNewPromptIsPostedWithOrWithoutButtons(t *testing.T) {
+	t.Parallel()
+	for _, renders := range []bool{true, false} {
+		r, spawn := startRigWithSpawnerRoute(t, RouteSession)
+		r.adapter.mu.Lock()
+		r.adapter.rendersChat = renders
+		r.adapter.mu.Unlock()
+		conv := fmt.Sprintf("discord:g1/thread-new-buttons-%v", renders)
+		finishSessionTurn(t, r, spawn, conv, "b-1", "first")
+		sendAs(r, conv, "b-2", "1001", "/new")
+		freshPromptID(t, r, conv)
+		r.adapter.mu.Lock()
+		laid := len(r.adapter.chatPosts)
+		r.adapter.mu.Unlock()
+		if renders && laid != 1 {
+			t.Fatalf("a drawing backend got %d laid-out posts, want the prompt's", laid)
+		}
+		if !renders && laid != 0 {
+			t.Fatalf("a text backend got %d laid-out posts, want none", laid)
+		}
+	}
+}
+
+// End to end in the gateway (#9106): a press on the prompt by someone other
+// than the asker is refused. The prompt stays open and unedited, and nothing
+// edits it. The asker's press then settles it, and that edit is the only one.
+// A press after it is settled is dropped: nobody typed it, so it is no turn.
+func TestABystandersPressIsRefusedAndTheAskersSettlesThePrompt(t *testing.T) {
+	t.Parallel()
+	r, spawn := startRigWithSpawnerRoute(t, RouteSession)
+	r.adapter.mu.Lock()
+	r.adapter.rendersChat = true
+	r.adapter.mu.Unlock()
+	conv := "discord:g1/thread-new-press"
+	ctx := context.Background()
+	finishSessionTurn(t, r, spawn, conv, "p-1", "first")
+	sendAs(r, conv, "p-2", "1001", "/new")
+	prompt := freshPromptID(t, r, conv)
+	m := freshPromptMessage()
+	press := func(id, author string, choice int) {
+		r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: author, MessageID: id, Text: m.Chat.Choices[choice].Reply, Click: true, GatewayPress: true}
+	}
+	editsOfPrompt := func() int {
+		r.adapter.mu.Lock()
+		defer r.adapter.mu.Unlock()
+		n := 0
+		for _, e := range r.adapter.edits {
+			if e.Conversation == conv && e.MessageID == prompt {
+				n++
+			}
+		}
+		return n
+	}
+
+	press("p-3", "1002", 0)
+	waitFor(t, "the bystander refused", postedContaining(r, noticeFreshNotYours))
+	if rec, _ := r.g.reg.Get(ctx, conv); rec == nil || rec.FreshPrompt == nil {
+		t.Fatalf("the bystander's press closed the prompt: %+v", rec)
+	}
+	if n := editsOfPrompt(); n != 0 {
+		t.Fatalf("the prompt was edited %d times after a bystander's press, want none", n)
+	}
+
+	press("p-4", "1001", 1)
+	waitFor(t, "the prompt kept", promptEditedTo(r, conv, prompt, noticeFreshKept))
+	if n := editsOfPrompt(); n != 1 {
+		t.Fatalf("the prompt was edited %d times, want the asker's one", n)
+	}
+
+	// A stale press on the settled prompt is dropped: no task starts.
+	before := len(spawn.calls())
+	press("p-5", "1001", 0)
+	waitFor(t, "the stale press dropped", loggedContaining(r, "dropping a press on a gateway prompt that is no longer open"))
+	if rec, _ := r.g.reg.Get(ctx, conv); rec == nil || rec.ActiveTask != nil || len(spawn.calls()) != before {
+		t.Fatalf("a stale press started something: %+v, spawns %d -> %d", rec, before, len(spawn.calls()))
+	}
+	if n := editsOfPrompt(); n != 1 {
+		t.Fatalf("a stale press edited the settled prompt: %d edits", n)
+	}
+}
+
+// A refused press on Google Chat, where a click names its presser, tells the
+// presser alone by a private post rather than the thread (as a refused Stop
+// press does); a typed refusal, or one on a backend without private posts,
+// is the thread post as before.
+func TestARefusedPressTellsThePresserAloneWhereItCan(t *testing.T) {
+	t.Parallel()
+	r := startRig(t)
+	conv := "gchat:spaces/S1/threads/T1"
+	click := InboundMessage{Conversation: conv, Kind: sessionKindGroup, Click: true, Viewer: "users/2"}
+	r.g.refuseFreshAnswer(conv, click, gchatBackend)
+	if got := r.adapter.privatePosts(); len(got) != 1 || got[0].Text != noticeFreshNotYours || got[0].Viewer != "users/2" {
+		t.Fatalf("private posts = %+v, want the refusal to users/2", got)
+	}
+	if hasPost(r.adapter, noticeFreshNotYours) {
+		t.Fatal("a refused click on Google Chat was also posted to the thread")
+	}
+	typed := InboundMessage{Conversation: conv, Kind: sessionKindGroup, Viewer: ""}
+	r.g.refuseFreshAnswer(conv, typed, gchatBackend)
+	waitFor(t, "a typed refusal in the thread", postedContaining(r, noticeFreshNotYours))
 }
 
 // A message that starts a task while a "/new" prompt is open sets the
@@ -372,5 +486,35 @@ func TestAYesAfterAnOptInKeepsTheSessionRoute(t *testing.T) {
 	fresh := waitForRecord(t, r, conv, "a fresh record", func(rec *SessionRecord) bool { return len(rec.Tasks) == 1 })
 	if !fresh.SessionRouted || fresh.ContextID == old.ContextID {
 		t.Fatalf("the conversation after /new: routed=%v context %q (was %q)", fresh.SessionRouted, fresh.ContextID, old.ContextID)
+	}
+}
+
+// A press on the prompt that the answer case won't take is dropped, not run:
+// after /session off the prompt is still on screen, and a press on it must
+// not start a task reading "yes" on the default route, as a typed yes does.
+func TestAPressAfterSessionOffIsDropped(t *testing.T) {
+	t.Parallel()
+	r, spawn := startRigWithSpawner(t)
+	conv := "discord:g1/thread-new-press-off"
+	finishSessionTurn(t, r, spawn, conv, "po-1", "/session first task")
+	sendAs(r, conv, "po-2", "1001", "/new")
+	prompt := freshPromptID(t, r, conv)
+	sendAs(r, conv, "po-3", "1001", "/session off")
+	waitFor(t, "off ack", postedContaining(r, "session route off"))
+	// The prompt is set aside with the route, so its buttons don't stay
+	// drawn over a question nobody can answer any more.
+	waitFor(t, "the prompt set aside", promptEditedTo(r, conv, prompt, noticeFreshRouteOff))
+	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "po-4", Text: freshYes, Click: true, GatewayPress: true}
+	waitFor(t, "the press dropped", loggedContaining(r, "dropping a press on a gateway prompt"))
+	// The typed message after it is the sync point: the inbox is ordered,
+	// and it is the platform's first turn here.
+	sendAs(r, conv, "po-5", "1001", "what's next?")
+	task := r.awaitTask(t, "platform")
+	var m lib.Message
+	if err := json.Unmarshal(task.Payload, &m); err != nil {
+		t.Fatal(err)
+	}
+	if got := joinTextParts(m.Parts); got != "what's next?" {
+		t.Fatalf("the platform's first turn = %q, want the typed message (the press must not have run)", got)
 	}
 }
