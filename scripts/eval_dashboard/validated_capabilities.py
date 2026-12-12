@@ -25,6 +25,7 @@ except ImportError:
     import validated_capabilities_list as vcl
 
 RETRY_AFTER = datetime.timedelta(hours=1)
+DATA_FIELD = "validated_capabilities"
 GIT_COMMIT_TIME_FORMAT = "--format=%cI"
 UTC_SUFFIX = "Z"
 UTC_OFFSET = "+00:00"
@@ -34,6 +35,7 @@ FIELD_RELEASE = "release"
 FIELD_COMMIT = "commit"
 FIELD_BUILDS = "builds"
 FIELD_NEWEST_BUILDS = "newest_builds"
+FIELD_PARTS = "parts"
 FIELD_READ_AT = "read_at"
 FIELD_BAR = "bar"
 FIELD_VALIDATED = "validated"
@@ -71,11 +73,12 @@ def newest_build_ids(jobs=None, logs_root: str | None = None, runner=subprocess.
     return newest
 
 
-def newest_graded_release(jobs=None, logs_root: str | None = None, runner=subprocess.run) -> tuple[str, str]:
+def releases_by_job(jobs=None, logs_root: str | None = None, runner=subprocess.run) -> dict[str, tuple[str, str] | None]:
     jobs = vcl.LANE_JOBS if jobs is None else jobs
     logs_root = vcl.LOGS_ROOT if logs_root is None else logs_root
-    named: dict[str, set[str]] = {}
+    named: dict[str, tuple[str, str] | None] = {}
     for job in jobs:
+        named[job] = None
         for walked, build in enumerate(vcl._builds_newest_first(job, logs_root, runner)):
             if walked >= vcl.MAX_BUILDS_WALKED:
                 break
@@ -89,18 +92,30 @@ def newest_graded_release(jobs=None, logs_root: str | None = None, runner=subpro
                 under_test = vcl._read_json(pathlib.Path(scratch) / vcl.RELEASE_FILE)
             if not isinstance(under_test, dict) or not under_test.get(vcl.KEY_RELEASE):
                 raise vcl.FetchError(f"build {build} of {job} has an unreadable {vcl.RELEASE_FILE}")
-            named.setdefault(str(under_test[vcl.KEY_RELEASE]), set()).add(str(under_test.get(vcl.KEY_COMMIT) or ""))
+            named[job] = (str(under_test[vcl.KEY_RELEASE]), str(under_test.get(vcl.KEY_COMMIT) or ""))
             break
-    if not named:
+    return named
+
+
+def _newest_of(named: dict[str, tuple[str, str] | None]) -> tuple[str, str]:
+    commits_by_release: dict[str, set[str]] = {}
+    for found in named.values():
+        if found is not None:
+            commits_by_release.setdefault(found[0], set()).add(found[1])
+    if not commits_by_release:
         raise vcl.FetchError(f"no build among the newest {vcl.MAX_BUILDS_WALKED} of each lane job names a release")
-    release = max(named, key=_ga_version)
-    commits = named[release]
+    release = max(commits_by_release, key=_ga_version)
+    commits = commits_by_release[release]
     if len(commits) > 1:
         raise vcl.FetchError(f"the lane jobs name release {release} with more than one commit: {sorted(commits)}")
     commit = commits.pop()
     if not commit:
         raise vcl.FetchError(f"the lane's {vcl.RELEASE_FILE} for release {release} names no commit")
     return release, commit
+
+
+def newest_graded_release(jobs=None, logs_root: str | None = None, runner=subprocess.run) -> tuple[str, str]:
+    return _newest_of(releases_by_job(jobs, logs_root, runner))
 
 
 def commit_time(commit: str, repo_root: pathlib.Path, git_runner=subprocess.run) -> datetime.datetime:
@@ -143,6 +158,8 @@ def tally(case: str, builds: list[vcl.Build]) -> dict:
         TALLY_PARTIAL_PASSES: kinds.count(vcl.KIND_PARTIAL_PASS),
         TALLY_UNSCORED: sum(kinds.count(k) for k in UNSCORED_KINDS),
     }
+
+
 def _iso_utc(moment: datetime.datetime) -> str:
     return moment.astimezone(datetime.timezone.utc).isoformat().replace(UTC_OFFSET, UTC_SUFFIX)
 
@@ -163,6 +180,7 @@ def _empty_field() -> dict:
         FIELD_COMMIT: None,
         FIELD_BUILDS: [],
         FIELD_NEWEST_BUILDS: None,
+        FIELD_PARTS: {},
         FIELD_READ_AT: None,
         FIELD_BAR: None,
         FIELD_VALIDATED: [],
@@ -176,17 +194,21 @@ def _usable(prior) -> bool:
     return isinstance(prior, dict) and isinstance(prior.get(FIELD_NEWEST_BUILDS), dict)
 
 
+def _bar() -> dict:
+    return {BAR_RUNS_REQUIRED: vcl.RUNS_REQUIRED, BAR_PASS_FRACTION: list(vcl.PASS_FRACTION)}
+
+
 def _failed(prior, message: str, now: datetime.datetime, newest: dict | None) -> dict:
     field = dict(prior) if _usable(prior) else _empty_field()
     field[FIELD_ERROR] = message
     field[FIELD_ERROR_AT] = _iso_utc(now)
-    if newest is not None:
-        field[FIELD_NEWEST_BUILDS] = newest
+    field[FIELD_NEWEST_BUILDS] = newest
     return field
 
 
 def read_field(newest: dict, now: datetime.datetime, repo_root: pathlib.Path, runner=subprocess.run, git_runner=subprocess.run) -> dict:
-    release, commit = newest_graded_release(runner=runner)
+    named = releases_by_job(runner=runner)
+    release, commit = _newest_of(named)
     not_before = commit_time(commit, repo_root, git_runner)
     with tempfile.TemporaryDirectory() as scratch:
         lane_dir = pathlib.Path(scratch) / LANE_COPY_DIR
@@ -200,8 +222,9 @@ def read_field(newest: dict, now: datetime.datetime, repo_root: pathlib.Path, ru
         FIELD_COMMIT: listed[vcl.OUT_COMMIT],
         FIELD_BUILDS: listed[vcl.OUT_BUILDS],
         FIELD_NEWEST_BUILDS: newest,
+        FIELD_PARTS: {job: found[0] if found else None for job, found in named.items()},
         FIELD_READ_AT: _iso_utc(now),
-        FIELD_BAR: {BAR_RUNS_REQUIRED: vcl.RUNS_REQUIRED, BAR_PASS_FRACTION: list(vcl.PASS_FRACTION)},
+        FIELD_BAR: _bar(),
         FIELD_VALIDATED: listed[vcl.OUT_CASES],
         FIELD_CASES: [tally(case, of_release) for case in cases],
         FIELD_ERROR: None,
@@ -213,8 +236,8 @@ def collect_field(prior, now: datetime.datetime, repo_root: pathlib.Path, runner
     try:
         newest = newest_build_ids(runner=runner)
     except vcl.FetchError as exc:
-        return _failed(prior, str(exc), now, None)
-    if _usable(prior) and prior[FIELD_NEWEST_BUILDS] == newest:
+        return _failed(prior, str(exc), now, {} if _usable(prior) else None)
+    if _usable(prior) and prior[FIELD_NEWEST_BUILDS] == newest and prior.get(FIELD_BAR) == _bar():
         if not prior.get(FIELD_ERROR):
             return prior
         failed_at = _parse_iso(prior.get(FIELD_ERROR_AT))

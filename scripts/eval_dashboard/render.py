@@ -126,6 +126,7 @@ import yaml
 
 try:
     from . import classify, forge_lane, ghcli, links, nightly, post_health, tiers, trend
+    from . import validated_capabilities as validated_record
     from .health import POOL_BREACH, POOL_STALE, POOL_UNMEASURED
 except ImportError:  # run as a script: python3 scripts/eval_dashboard/render.py
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -137,6 +138,7 @@ except ImportError:  # run as a script: python3 scripts/eval_dashboard/render.py
     import post_health
     import tiers
     import trend
+    import validated_capabilities as validated_record
     from health import POOL_BREACH, POOL_STALE, POOL_UNMEASURED
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -161,8 +163,8 @@ TREND_PAGE = trend.TREND_PAGE
 VALIDATED_PAGE = "validated.html"
 # data.json's validated-capabilities record (collect.py --validated-capabilities), and the key
 # the page does not read: the lane listing a tick compares to decide whether to re-read.
-VALIDATED_FIELD = "validated_capabilities"
-VALIDATED_INTERNAL_KEYS = ("newest_builds",)
+VALIDATED_FIELD = validated_record.DATA_FIELD
+VALIDATED_INTERNAL_KEYS = (validated_record.FIELD_NEWEST_BUILDS,)
 # The validated-capabilities lane's cron (periodics.py): Saturday at 14:00 UTC, Sunday the backup,
 # as JavaScript getUTCDay numbers for the page's "next scheduled run".
 VALIDATED_LANE_SCHEDULE = {"weekdays_utc": [6, 0], "hour_utc": 14}

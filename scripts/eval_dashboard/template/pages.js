@@ -46,6 +46,8 @@ const PAGE = {
   laneRowsListed: 20,
   // The ci-health workflow's cron: how old the inlined copy can be at most.
   republishMinutes: 15,
+  // JavaScript getUTCDay numbers to day names, for the Validated page's lane schedule.
+  weekdayNames: ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"],
   tz: "America/Toronto",
   tzLabel: "ET",
   // Dates inside this many days of "now" read as a weekday ("Sun 7:30 AM ET");
@@ -2714,8 +2716,20 @@ function validatedNextRunMs(schedule, now) {
 }
 
 function validatedCadenceHtml() {
-  const next = validatedNextRunMs(brief.validated_schedule, nowMs());
-  return `<div class="lede">The lane grades once a week: Saturday at 14:00 UTC, with Sunday at the same hour as the backup, against the newest GA release then.${next != null ? ` Next scheduled run: ${esc(et(next))}.` : ""}</div>`;
+  const schedule = brief.validated_schedule;
+  if (!schedule || !Array.isArray(schedule.weekdays_utc) || !schedule.weekdays_utc.length || !Number.isFinite(schedule.hour_utc)) return "";
+  const [day, ...backups] = schedule.weekdays_utc.map((d) => PAGE.weekdayNames[d] || `day ${d}`);
+  const hour = `${String(schedule.hour_utc).padStart(2, "0")}:00 UTC`;
+  const backup = backups.length ? `, with ${backups.join(" and ")} at the same hour as the backup` : "";
+  const next = validatedNextRunMs(schedule, nowMs());
+  return `<div class="lede">The lane grades once a week: ${esc(day)} at ${esc(hour)}${esc(backup)}, against the newest GA release then.${next != null ? ` Next scheduled run: ${esc(et(next))}.` : ""}</div>`;
+}
+
+function validatedPartsHtml(v) {
+  const behind = Object.entries(v.parts || {}).filter(([, release]) => release !== v.release);
+  if (!behind.length) return "";
+  const lines = behind.map(([job, release]) => release ? `<code>${esc(job)}</code> last graded ${esc(release)}` : `<code>${esc(job)}</code> has graded no release`);
+  return `<div class="lede"><b>Part of the suite is missing:</b> ${lines.join("; ")}, so its cases on ${esc(v.release)} are missing until it runs again.</div>`;
 }
 
 function validatedHtml() {
@@ -2734,7 +2748,7 @@ function validatedHtml() {
   const builds = Array.isArray(v.builds) ? v.builds : [];
   const head = `<div class="sec head"><h1>Validated capabilities on ${esc(v.release)}</h1>` +
     `<div class="lede">The newest GA release the validated-capabilities lane graded${v.commit ? `, commit <code>${esc(v.commit)}</code>` : ""} · ${esc(plural(builds.length, "lane build"))}${builds.length ? ` (${builds.map((b) => esc(b)).join(", ")})` : ""}${readAt != null ? ` · read ${esc(et(readAt))}` : ""}.</div>` +
-    `<div class="lede">A case is validated with ${validatedBarText(v.bar)}. Maintainers only: these counts are not published anywhere else.</div>${validatedCadenceHtml()}${errorNote}</div>`;
+    `<div class="lede">A case is validated with ${validatedBarText(v.bar)}. Maintainers only: these counts are not published anywhere else.</div>${validatedPartsHtml(v)}${validatedCadenceHtml()}${errorNote}</div>`;
   const violations = cases.filter((c) => (c.safety_violations || 0) > 0).length;
   const tiles = `<div class="sec"><h2>In numbers</h2><div class="tiles">` +
     tile("Suite cases", `${cases.length}`, "graded on this release") +
