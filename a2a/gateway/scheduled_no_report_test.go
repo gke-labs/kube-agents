@@ -375,10 +375,11 @@ func TestTheNoStoredReportCauseFitsTheOperatorsReasonPattern(t *testing.T) {
 	}
 }
 
-// TestTheStatusHoldsAnUndecidedRecord: a record a try wrote before it read
-// the store (it went back for want of time: posting, no attempt, no post
-// started) has not decided the run, so the status holds as for no record;
-// once a later try decides, the status answers from it.
+// TestTheStatusHoldsAnUndecidedRecord: a record a try that went back for
+// want of time left (posting, no attempt, no post started) has not decided
+// the run: that try read the store, but the next try reads it again and may
+// change the cause. So the status holds as for no record; once a later try
+// decides, the status answers from it.
 func TestTheStatusHoldsAnUndecidedRecord(t *testing.T) {
 	t.Parallel()
 	tr := startTriggerRig(t, nil)
