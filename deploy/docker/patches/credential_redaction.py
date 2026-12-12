@@ -589,7 +589,12 @@ class MaskingLineWriter:
             if self._pem_lines >= 0:
                 end = _PEM_END_RE.search(line, pos)
                 if end is None:
-                    if not opened_here:  # the BEGIN line isn't one of the block's lines
+                    if _PEM_BEGIN_RE.search(line, pos) is not None:
+                        # A new block opens inside one never closed (a stray
+                        # BEGIN, or an END the line cap split): count from it,
+                        # so the first one's limit can't run out mid-key.
+                        self._pem_lines = 0
+                    elif not opened_here:  # the BEGIN line isn't one of the block's lines
                         self._pem_lines += 1
                     if self._pem_lines >= PEM_MAX_LINES:
                         self._pem_lines = -1

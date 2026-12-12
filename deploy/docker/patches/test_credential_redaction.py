@@ -1522,6 +1522,18 @@ class MaskingLineWriterTest(unittest.TestCase):
         self.writer.close()
         self.assertEqual(len(self.sink.getvalue()), cr.MAX_PENDING_CHARS * 2 + 3)
 
+    def test_a_key_after_a_stray_begin_is_dropped_whole(self):
+        # The stray BEGIN's line limit would run out partway through the real
+        # key's body unless the real BEGIN starts the count again.
+        self.writer.feed("quoting -----BEGIN PRIVATE KEY----- in an error\n")
+        self.writer.feed("".join(f"filler {i}\n" for i in range(cr.PEM_MAX_LINES - 10)))
+        self.writer.feed("-----BEGIN RSA PRIVATE KEY-----\n")
+        self.writer.feed("".join("MIIB" + "Q" * 60 + "\n" for _ in range(30)))
+        self.writer.feed("-----END RSA PRIVATE KEY-----\nafter\n")
+        out = self.sink.getvalue()
+        self.assertNotIn("MIIB", out)
+        self.assertTrue(out.endswith("after\n"), out[-200:])
+
     def test_a_whole_block_in_one_line_is_replaced(self):
         self.writer.feed("a -----BEGIN EC PRIVATE KEY-----abc-----END EC PRIVATE KEY----- b\n")
         self.assertEqual(self.sink.getvalue(), "a [REDACTED PRIVATE KEY] b\n")

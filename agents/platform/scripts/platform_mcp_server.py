@@ -37,6 +37,10 @@ from profile_scaffold import profiles_base
 import fleet_scope_targets
 
 DEFAULT_SESSION_KV_DB_PATH = "/var/lib/kube-agents/session/session_kv.db"
+# The image's masking wrapper the session store's server runs under, as the
+# entrypoint runs it; its log, appended to as before.
+MASKED_LOG_WRAPPER = "/opt/defaults/scripts/masked_log.py"
+SESSION_KV_LOG = "/opt/data/logs/session_kv_server.log"
 # `gcloud logging read --freshness` adds its time bound only to a filter that
 # does not hold FILTER_TIME_WORD, and the cluster name in audit_log_searcher's
 # filter can hold it. Such a filter gets the bound written into it, so the read
@@ -1650,9 +1654,6 @@ def get_cron_runs(job_id: str, on: str = "", limit: int = cron_runs.DEFAULT_LIMI
     return json.dumps(result, separators=(",", ":"))
 
 
-MASKED_LOG_WRAPPER = "/opt/defaults/scripts/masked_log.py"
-
-
 def start_session_kv_server() -> None:
     """Start the session metadata HTTP resolver when the MCP server starts."""
     try:
@@ -1673,7 +1674,7 @@ def start_session_kv_server() -> None:
                 "/opt/hermes/.venv/bin/python3",
                 MASKED_LOG_WRAPPER,
                 "--append",
-                "/opt/data/logs/session_kv_server.log",
+                SESSION_KV_LOG,
                 "--",
                 "/opt/hermes/.venv/bin/python3",
                 "-m",
