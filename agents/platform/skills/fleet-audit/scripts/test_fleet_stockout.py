@@ -3428,6 +3428,7 @@ class CollectClusterTest(unittest.TestCase):
                 fs.GPU_POOL_MISSING_TAINT,
                 fs.NAP_MULTIFAMILY_NODE_AFFINITY,
                 fs.TPU_NAP_LIMIT_UNSET,
+                fs.GPU_ZONAL_CAPACITY_SKEW,
             },
         )
         self.assertIn("Autopilot", declared["single-zone-nodepool"])
@@ -3578,6 +3579,62 @@ class CollectClusterTest(unittest.TestCase):
         self.assertIn(fs.GPU_POOL_MISSING_TAINT, fs.GPU_POOL_POOLS_UNREAD_CLAUSE)
         self.assertIn(fs.GPU_POOL_POOLS_UNREAD_CLAUSE, entry["limitations"])
         self.assertNotIn(fs.GPU_POOL_MISSING_TAINT, {c["check"] for c in entry["commands"]})
+
+    def test_collect_cluster_reports_gpu_zonal_capacity_skew_and_handles_autopilot_and_failed_pools(self):
+        skew_nodes = [
+            {
+                "kind": "Node",
+                "metadata": {
+                    "name": f"gke-gpu-a-{idx}",
+                    "labels": {
+                        fs.NODEPOOL_LABEL: "gpu",
+                        fs.ZONE_LABEL: "us-central1-a",
+                    },
+                },
+            }
+            for idx in range(5)
+        ] + [
+            {
+                "kind": "Node",
+                "metadata": {
+                    "name": "gke-gpu-b-0",
+                    "labels": {
+                        fs.NODEPOOL_LABEL: "gpu",
+                        fs.ZONE_LABEL: "us-central1-b",
+                    },
+                },
+            }
+        ]
+        tainted_gpu = {
+            **self.UNTAINTED_GPU_POOL,
+            "config": {
+                **self.UNTAINTED_GPU_POOL["config"],
+                "taints": [{"key": "nvidia.com/gpu", "value": "present", "effect": "NO_SCHEDULE"}],
+            },
+        }
+        entry = self.run_with(dump_items=skew_nodes, pools=[tainted_gpu, self.PLAIN_POOL])
+        (candidate,) = [c for c in entry["candidates"] if c["check"] == fs.GPU_ZONAL_CAPACITY_SKEW]
+        self.assertEqual(candidate["object"], "NodePool/gpu")
+        self.assertEqual(candidate["severity"], "major")
+        self.assertIn("80% zonal capacity skew", candidate["excerpt"])
+        skew_cmd_rec = next(c for c in entry["commands"] if c["check"] == fs.GPU_ZONAL_CAPACITY_SKEW)
+        self.assertIn("node-pools", skew_cmd_rec["command"])
+        self.assertIn("'/api/v1/nodes?limit=100'", skew_cmd_rec["command"])
+        self.assertEqual(
+            skew_cmd_rec["command"],
+            audit_report.validate_check_command(skew_cmd_rec["command"], "clusters[0]", fs.GPU_ZONAL_CAPACITY_SKEW),
+        )
+
+        ap_entry = self.run_with(cluster={**self.CLUSTER, "autopilot": True})
+        ap_declared = {e["check"]: e["reason"] for e in ap_entry.get("checks_not_applicable") or []}
+        self.assertEqual(ap_declared[fs.GPU_ZONAL_CAPACITY_SKEW], fs.GPU_ZONAL_SKEW_AUTOPILOT_REASON)
+        self.assertNotIn(fs.GPU_ZONAL_CAPACITY_SKEW, {c["check"] for c in ap_entry["commands"]})
+
+        failed_entry = self.run_with(pools_rc=1, pools_stderr="PERMISSION_DENIED on container.nodePools.list")
+        unevaluated = {e["check"]: e["reason"] for e in failed_entry["checks_unevaluated"]}
+        self.assertIn("PERMISSION_DENIED", unevaluated[fs.GPU_ZONAL_CAPACITY_SKEW])
+        self.assertIn(fs.GPU_ZONAL_SKEW_POOLS_UNREAD_CLAUSE, failed_entry["limitations"])
+        self.assertNotIn(fs.GPU_ZONAL_CAPACITY_SKEW, {c["check"] for c in failed_entry["commands"]})
 
     def test_a_standard_cluster_with_no_pools_ran_the_check(self):
         """The other half of the same conflation: zero pools is an answer, and
@@ -4022,7 +4079,13 @@ class CollectClusterTest(unittest.TestCase):
         self.assertNotIn("spot-scarcity-risk", self.declared_not_applicable(entry))
         self.assertEqual(
             {e["check"] for e in entry["checks_unevaluated"]},
-            {"reservation-mismatch-risk", "single-zone-nodepool", "spot-scarcity-risk", fs.GPU_POOL_MISSING_TAINT},
+            {
+                "reservation-mismatch-risk",
+                "single-zone-nodepool",
+                "spot-scarcity-risk",
+                fs.GPU_POOL_MISSING_TAINT,
+                fs.GPU_ZONAL_CAPACITY_SKEW,
+            },
         )
         self.assertIn("spot-scarcity-risk read no Spot node pool", entry["limitations"])
 
@@ -10235,6 +10298,236 @@ class SharedReservationConsumerSideTest(unittest.TestCase):
         sop = Path(__file__).resolve().parents[3] / "governance" / "stockout_prevention_sop.md"
         section = sop.read_text().split("(`reservation-mismatch-risk`)")[1].split("\n#### ")[0]
         self.assertIn("a consumer project names it as", section)
+
+
+class GpuZonalCapacitySkewTest(unittest.TestCase):
+    """§3.18 (`gpu-zonal-capacity-skew`): multi-zone GPU node pool with uneven
+    live node counts across its configured zones.
+
+    Note: the GKE API node pool JSON objects (`name`, `locations`,
+    `config.machineType`, `config.accelerators`, `config.labels`) and Kubernetes
+    API `Node` JSON objects (`metadata.name`,
+    `metadata.labels["cloud.google.com/gke-nodepool"]`,
+    `metadata.labels["topology.kubernetes.io/zone"]`, and
+    `metadata.labels["failure-domain.beta.kubernetes.io/zone"]`) below are
+    written by hand in the form of the GKE API and Kubernetes API and are not a
+    capture from #7348.
+    """
+
+    @staticmethod
+    def hand_written_gpu_pool(
+        name: str = "gpu-pool",
+        locations: tuple[str, ...] = ("us-central1-a", "us-central1-b"),
+        machine_type: str = "g2-standard-8",
+        accelerators: list[dict] | None = None,
+        labels: dict[str, str] | None = None,
+        resource_labels: dict[str, str] | None = None,
+        omit_accelerators: bool = False,
+    ) -> dict:
+        """Hand-written GKE API node pool JSON object (not a capture from #7348)."""
+        config: dict = {"machineType": machine_type}
+        if not omit_accelerators:
+            config["accelerators"] = (
+                accelerators
+                if accelerators is not None
+                else [{"acceleratorType": "nvidia-l4", "acceleratorCount": "1"}]
+            )
+        if labels is not None:
+            config["labels"] = dict(labels)
+        if resource_labels is not None:
+            config["resourceLabels"] = dict(resource_labels)
+        return {
+            "name": name,
+            "locations": list(locations),
+            "config": config,
+            "autoscaling": {"enabled": True, "minNodeCount": 0, "maxNodeCount": 24},
+        }
+
+    @staticmethod
+    def hand_written_nodes(
+        pool_name: str,
+        zone_counts: dict[str, int],
+        *,
+        use_legacy_zone_label: bool = False,
+    ) -> list[dict]:
+        """Hand-written Kubernetes API `Node` JSON objects (not a capture from #7348)."""
+        zone_key = fs.LEGACY_ZONE_LABEL if use_legacy_zone_label else fs.ZONE_LABEL
+        items: list[dict] = []
+        for zone, count in zone_counts.items():
+            for idx in range(count):
+                items.append(
+                    {
+                        "kind": "Node",
+                        "metadata": {
+                            "name": f"gke-{pool_name}-{zone}-{idx:02d}",
+                            "labels": {
+                                fs.NODEPOOL_LABEL: pool_name,
+                                zone_key: zone,
+                            },
+                        },
+                    }
+                )
+        return items
+
+    def test_minor_skew_between_25_and_50_percent_with_at_least_two_node_difference(self):
+        """20 nodes in us-central1-a vs 14 in us-central1-b -> 30% skew (diff=6 >= 2) -> minor."""
+        pool = self.hand_written_gpu_pool()
+        nodes = self.hand_written_nodes("gpu-pool", {"us-central1-a": 20, "us-central1-b": 14})
+        hit = fs.check_gpu_zonal_capacity_skew(pool, nodes=nodes)
+        self.assertIsNotNone(hit)
+        emitted = fs._emit(fs.GPU_ZONAL_CAPACITY_SKEW, hit)
+        self.assertEqual(emitted["object"], "NodePool/gpu-pool")
+        self.assertEqual(emitted["namespace"], "")
+        self.assertEqual(emitted["severity"], "minor")
+        self.assertIn("30% zonal capacity skew", emitted["excerpt"])
+        self.assertIn("us-central1-a=20, us-central1-b=14", emitted["excerpt"])
+        self.assertIn("largest=20, smallest=14, difference=6", emitted["excerpt"])
+
+    def test_major_skew_above_50_percent(self):
+        """10 nodes in us-central1-a vs 4 in us-central1-b -> 60% skew (diff=6 >= 2) -> major."""
+        pool = self.hand_written_gpu_pool(
+            name="g4-inference-pool",
+            machine_type="g4-standard-48",
+            accelerators=[{"acceleratorType": "nvidia-rtx-pro-6000", "acceleratorCount": "1"}],
+        )
+        nodes = self.hand_written_nodes("g4-inference-pool", {"us-central1-a": 10, "us-central1-b": 4})
+        hit = fs.check_gpu_zonal_capacity_skew(pool, nodes=nodes)
+        self.assertIsNotNone(hit)
+        emitted = fs._emit(fs.GPU_ZONAL_CAPACITY_SKEW, hit)
+        self.assertEqual(emitted["object"], "NodePool/g4-inference-pool")
+        self.assertEqual(emitted["severity"], "major")
+        self.assertIn("60% zonal capacity skew", emitted["excerpt"])
+        self.assertIn("g4-standard-48, 1 x nvidia-rtx-pro-6000", emitted["excerpt"])
+        self.assertIn("us-central1-a=10, us-central1-b=4", emitted["excerpt"])
+
+    def test_empty_configured_zone_counts_as_zero_and_grades_major(self):
+        """A configured zone in `locations` with zero live nodes counts as 0 -> 100% skew -> major."""
+        pool = self.hand_written_gpu_pool(locations=("us-central1-a", "us-central1-b", "us-central1-c"))
+        nodes = self.hand_written_nodes("gpu-pool", {"us-central1-a": 4, "us-central1-b": 4})
+        hit = fs.check_gpu_zonal_capacity_skew(pool, nodes=nodes)
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["severity"], "major")
+        self.assertIn("100% zonal capacity skew", hit["excerpt"])
+        self.assertIn("us-central1-a=4, us-central1-b=4, us-central1-c=0", hit["excerpt"])
+        self.assertIn("largest=4, smallest=0, difference=4", hit["excerpt"])
+
+    def test_nodes_in_unconfigured_zones_do_not_alter_skew_across_configured_zones(self):
+        """Nodes with a zone label outside `pool["locations"]` do not alter `largest` or `smallest`."""
+        pool = self.hand_written_gpu_pool(locations=("us-central1-a", "us-central1-b"))
+        balanced_with_leftover = self.hand_written_nodes(
+            "gpu-pool",
+            {"us-central1-a": 10, "us-central1-b": 10, "us-central1-c": 1},
+        )
+        self.assertIsNone(fs.check_gpu_zonal_capacity_skew(pool, nodes=balanced_with_leftover))
+
+        skewed_with_leftover = self.hand_written_nodes(
+            "gpu-pool",
+            {"us-central1-a": 20, "us-central1-b": 14, "us-central1-c": 1},
+        )
+        hit = fs.check_gpu_zonal_capacity_skew(pool, nodes=skewed_with_leftover)
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["severity"], "minor")
+        self.assertIn("30% zonal capacity skew", hit["excerpt"])
+        self.assertIn("us-central1-a=20, us-central1-b=14", hit["excerpt"])
+        self.assertNotIn("us-central1-c", hit["excerpt"])
+        self.assertIn("largest=20, smallest=14, difference=6", hit["excerpt"])
+
+    def test_difference_under_two_nodes_is_not_flagged(self):
+        """2 vs 1 (50% relative difference, diff=1) and 1 vs 0 (100%, diff=1) are odd-count rounding, not skew."""
+        pool = self.hand_written_gpu_pool()
+        for counts in (
+            {"us-central1-a": 2, "us-central1-b": 1},
+            {"us-central1-a": 1, "us-central1-b": 0},
+            {"us-central1-a": 0, "us-central1-b": 0},
+        ):
+            with self.subTest(counts=counts):
+                nodes = self.hand_written_nodes("gpu-pool", counts)
+                self.assertIsNone(fs.check_gpu_zonal_capacity_skew(pool, nodes=nodes))
+
+    def test_skew_at_or_below_25_percent_is_not_flagged(self):
+        """8 vs 6 is exactly 25% (diff=2) and 10 vs 8 is 20% (diff=2) -> neither exceeds 25%."""
+        pool = self.hand_written_gpu_pool()
+        for counts in (
+            {"us-central1-a": 8, "us-central1-b": 6},
+            {"us-central1-a": 10, "us-central1-b": 8},
+            {"us-central1-a": 6, "us-central1-b": 6},
+        ):
+            with self.subTest(counts=counts):
+                nodes = self.hand_written_nodes("gpu-pool", counts)
+                self.assertIsNone(fs.check_gpu_zonal_capacity_skew(pool, nodes=nodes))
+
+    def test_single_zone_pool_and_non_gpu_pool_are_not_flagged(self):
+        """Single-zone pools belong to §3.9 `single-zone-nodepool`; CPU-only pools are out of scope."""
+        single_zone = self.hand_written_gpu_pool(locations=("us-central1-a",))
+        nodes_single = self.hand_written_nodes("gpu-pool", {"us-central1-a": 6})
+        self.assertIsNone(fs.check_gpu_zonal_capacity_skew(single_zone, nodes=nodes_single))
+
+        cpu_pool = self.hand_written_gpu_pool(
+            name="cpu-pool",
+            machine_type="e2-standard-8",
+            omit_accelerators=True,
+        )
+        nodes_cpu = self.hand_written_nodes("cpu-pool", {"us-central1-a": 8, "us-central1-b": 1})
+        self.assertIsNone(fs.check_gpu_zonal_capacity_skew(cpu_pool, nodes=nodes_cpu))
+
+    def test_fixed_gpu_machine_family_without_accelerators_list_and_legacy_zone_label(self):
+        """Fixed-GPU families (`g4-*`, `g2-*`, `a2-*`, `a3-*`, `a4-*`) and legacy zone labels are covered."""
+        pool = self.hand_written_gpu_pool(
+            name="g4-fixed",
+            machine_type="g4-standard-48",
+            omit_accelerators=True,
+        )
+        nodes = self.hand_written_nodes(
+            "g4-fixed",
+            {"us-central1-a": 6, "us-central1-b": 2},
+            use_legacy_zone_label=True,
+        )
+        hit = fs.check_gpu_zonal_capacity_skew(pool, nodes=nodes)
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["severity"], "major")
+        self.assertIn("g4-standard-48, 1 x nvidia-rtx-pro-6000", hit["excerpt"])
+        self.assertIn("66.7% zonal capacity skew", hit["excerpt"])
+
+        for machine_type, expected_accel in (
+            ("g4-standard-6", ("nvidia-rtx-pro-6000", 1)),
+            ("g4-standard-24", ("nvidia-rtx-pro-6000", 1)),
+            ("g4-standard-48", ("nvidia-rtx-pro-6000", 1)),
+            ("a4-highgpu-8g", ("nvidia-b200", 8)),
+        ):
+            with self.subTest(machine_type=machine_type):
+                fixed_pool = self.hand_written_gpu_pool(machine_type=machine_type, omit_accelerators=True)
+                self.assertEqual(fs._dr_pool_accelerators(fixed_pool), [expected_accel])
+
+    def test_non_production_and_opted_out_pools_are_excluded(self):
+        nodes = self.hand_written_nodes("gpu-pool-staging", {"us-central1-a": 6, "us-central1-b": 1})
+        staging_pool = self.hand_written_gpu_pool(name="gpu-pool-staging")
+        self.assertIsNone(fs.check_gpu_zonal_capacity_skew(staging_pool, nodes=nodes))
+
+        opted_out = self.hand_written_gpu_pool(
+            labels={fs.OPT_OUT_LABEL: fs.OPT_OUT_VALUE},
+        )
+        opted_out_nodes = self.hand_written_nodes("gpu-pool", {"us-central1-a": 6, "us-central1-b": 1})
+        self.assertIsNone(fs.check_gpu_zonal_capacity_skew(opted_out, nodes=opted_out_nodes))
+
+    def test_wiring_in_audit_report_and_sop(self):
+        import audit_report
+
+        spec = audit_report.AUDITS["stockout-prevention"]
+        self.assertIn(fs.GPU_ZONAL_CAPACITY_SKEW, spec.checks)
+        cluster_scope = dict(spec.scopes)["cluster"]
+        self.assertIn(fs.GPU_ZONAL_CAPACITY_SKEW, cluster_scope)
+        self.assertIn(fs.GPU_ZONAL_CAPACITY_SKEW, audit_report.CHECK_PHRASES)
+        self.assertIn(fs.GPU_ZONAL_CAPACITY_SKEW, audit_report.UNNAMESPACED_CHECKS)
+        self.assertEqual(audit_report.GPU_ZONAL_SKEW_CHECK, fs.GPU_ZONAL_CAPACITY_SKEW)
+
+        sop = (Path(__file__).resolve().parents[3] / "governance" / "stockout_prevention_sop.md").read_text()
+        self.assertIn(f"(`{fs.GPU_ZONAL_CAPACITY_SKEW}`)", sop)
+        section = sop.split(f"(`{fs.GPU_ZONAL_CAPACITY_SKEW}`)")[1].split("\n### ")[0]
+        self.assertIn(f'"{fs.IMPACT[fs.GPU_ZONAL_CAPACITY_SKEW]}"', section)
+        self.assertIn(audit_report.CHECK_PHRASES[fs.GPU_ZONAL_CAPACITY_SKEW].format(object="<name>"), section)
+        self.assertIn("location.locationPolicy: ANY", section)
+        self.assertIn("whenUnsatisfiable: ScheduleAnyway", section)
+        self.assertNotIn("locationPolicy: Balanced", section)
 
 
 if __name__ == "__main__":

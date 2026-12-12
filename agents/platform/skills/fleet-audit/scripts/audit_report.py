@@ -114,6 +114,7 @@ from declared_intent_search import (  # noqa: E402
     FRONTMATTER_END_DELIMITERS,
     GLOB_METACHARACTERS,
     GPU_POOL_TAINT_CHECK,
+    GPU_ZONAL_SKEW_CHECK,
     HEADING_RE,
     HEADING_TRAILER_CHARS,
     ID_EMPTY_SEGMENT,
@@ -532,6 +533,7 @@ AUDITS: dict[str, AuditSpec] = {
             "gpu-pool-missing-taint",
             "nap-multifamily-node-affinity",
             "tpu-nap-limit-unset",
+            "gpu-zonal-capacity-skew",
         ),
         # §4's manifest note: the `project/<id>` entry carries the two
         # project-scoped checks. `reservation-mismatch-risk` sits under both
@@ -557,6 +559,7 @@ AUDITS: dict[str, AuditSpec] = {
                     "gpu-pool-missing-taint",
                     "nap-multifamily-node-affinity",
                     "tpu-nap-limit-unset",
+                    "gpu-zonal-capacity-skew",
                 ),
             ),
             ("project", ("quota-exhaustion-risk", "reservation-mismatch-risk")),
@@ -569,7 +572,7 @@ AUDITS: dict[str, AuditSpec] = {
         # finding; the join tells the arms apart by the collector's excerpt
         # (`ZONE_LOCKED_ARM_MARK` opening it, `CEILING_ARM_MARK` absent), the
         # validator cannot, and the SOP's step carries that distinction. The
-        # other sixteen are capacity faults no
+        # other seventeen are capacity faults no
         # declaration excuses: a quota near its limit, a ComputeClass with no
         # fallback, a Spot shape that gets preempted, an autoscaler that
         # already failed to add a node.
@@ -1535,6 +1538,7 @@ CHECK_PHRASES = {
     "gpu-pool-missing-taint": "Node pool `{object}` lets workloads without a GPU take its GPU machines",
     "nap-multifamily-node-affinity": "`{object}` lists multiple machine families in nodeAffinity on a NAP cluster",
     "tpu-nap-limit-unset": "{object} cannot auto-provision TPUs because cluster NAP TPU resourceLimits are unset or too low",
+    "gpu-zonal-capacity-skew": "Node pool `{object}` has uneven GPU node counts across zones",
     # GCP Networking Fabric & VPC IPAM Audit
     "subnet-ip-exhaustion": "subnet is running out of IP addresses",
     "cloud-nat-exhaustion": "Cloud NAT is running out of ports",
