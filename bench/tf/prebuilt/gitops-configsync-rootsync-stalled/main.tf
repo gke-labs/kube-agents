@@ -212,7 +212,7 @@ locals {
 }
 
 # No script hash among the triggers: replacing this resource alone would have
-# the plant's pre-clear delete the CRD, and with it the RootSync the plant
+# rootsync_crd.sh's own pre-clear delete the CRD, and with it the RootSync the plant
 # module holds, which nothing replaces. Every trigger here is one the module
 # carries too, so a trigger change that replaces the CRD replaces it after
 # (an explicit -replace or taint of this resource alone still does not).
