@@ -320,7 +320,10 @@ ingress gap above.
   Lease, so a pin to one stays at one replica. The same check covers an install upgrading across
   the election in one roll: its old gateway holds no
   Lease, so that roll is one replica and `Recreate`, and two follow once the elected gateway has
-  taken it. A surge pod needs room under the agent
+  taken it. Going back from two replicas to one on `Recreate` takes two writes. The replica count
+  goes first, under the rolling update. `Recreate` and the new template follow once the
+  Deployment controller has observed the count. The controller never rolls out one write that sets
+  `Recreate` and changes the count while a rolling update has two ReplicaSets active (#9399). A surge pod needs room under the agent
   namespace's quota; where there's none, the rollout waits, which is the reason `Recreate` was
   chosen. The operator renders `maxSurge: 0`, `maxUnavailable: 1` instead when the CR asks for one
   replica. The ReplicaSet may stop the active pod before the standby, which costs a second, graceful
