@@ -2643,6 +2643,15 @@ webConsole:
   #     requiredClaims:
   #       hd:
   #         - example.com
+  #     # The A2A gateway checks the same token when the console forwards it
+  #     # (#9208); the chart gives it this setting as the PlatformAgent's
+  #     # spec.integration.console.identityToken. Two keys are the gateway's
+  #     # alone: gatewayAudiences, an audience minted for the gateway where the
+  #     # issuer can mint one (default: audiences), and maxLifetimeSeconds, the
+  #     # longest life the gateway accepts on a token (default: an hour).
+  #     gatewayAudiences:
+  #       - kube-agents-gateway
+  #     maxLifetimeSeconds: 600
   image:
     repository: ghcr.io/gke-labs/kube-agents/web-console
     tag: "" # defaults to platformAgent.deployment.image.tag, then Chart.appVersion
