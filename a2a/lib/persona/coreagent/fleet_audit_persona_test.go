@@ -263,11 +263,13 @@ func TestTheFleetAuditPersonaDelegatesBeforeItReads(t *testing.T) {
 }
 
 // The parent writes its findings document in pieces (#9058): a command's text
-// reaches the worker only whole, and the obtainability canary's parent, which
-// wrote its document in one command, went silent past the gateway proxy's
-// idle bound on every run and stored nothing. The persona has only a shell to
+// reaches the worker only whole, and the obtainability-audit canary's parent
+// (#9462's row, held twin #9466), which wrote its document in one command,
+// went silent past the gateway proxy's idle bound on every run and stored
+// nothing. The persona has only a shell to
 // write with, so the skill caps each shell command, bans the whole document in
-// one, names the two ways to write it, and the instructions repeat the cap.
+// one (scope entries included, since each carries every check's command),
+// names the two ways to write it, and the instructions repeat the cap.
 func TestTheFleetAuditPersonaWritesItsDocumentInPieces(t *testing.T) {
 	skill, err := os.ReadFile(filepath.Join(fleetAuditPersonaDir, "skills", "fleet-audit", "SKILL.md"))
 	if err != nil {
@@ -275,10 +277,12 @@ func TestTheFleetAuditPersonaWritesItsDocumentInPieces(t *testing.T) {
 	}
 	for _, part := range []string{
 		"keep every shell command under about 12,000 characters",
-		"never put the whole document, or a block of its findings, in one command",
+		"or a block of findings in one command",
 		"write no report text in your reply",
-		"(`Saved verbatim to <path>`)",
-		"one short command per finding that loads `findings.json`, adds that finding and writes it back",
+		"a cluster's whole `scope` entry with its `checks_run`",
+		"a short Python script that reads the manifest and writes `findings.json`",
+		"one short command per cluster adds its `scope` entry",
+		"one short command per finding adds that finding",
 	} {
 		if !strings.Contains(string(skill), part) {
 			t.Errorf("the skill doesn't say %q", part)
