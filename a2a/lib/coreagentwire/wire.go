@@ -130,9 +130,14 @@ type Event struct {
 	// Session and Model are set on init.
 	Session string `json:"session,omitempty"`
 	Model   string `json:"model,omitempty"`
-	// Text is a thinking or text delta, a tool result's output, or the
-	// result's final text.
+	// Text is a thinking or text delta (or a whole block, marked Whole), a
+	// tool result's output, or the result's final text.
 	Text string `json:"text,omitempty"`
+	// Whole marks a text or thinking line that carries a whole block, sent
+	// when no streamed piece carried it, rather than a piece of one. A
+	// harness that predates it never sets it, and every text line then
+	// reads as a piece.
+	Whole bool `json:"whole,omitempty"`
 	// ID, Tool and Input identify a tool call; a tool result carries the
 	// call's ID and Tool. Every tool call gets exactly one tool result, an
 	// erroring step included.
