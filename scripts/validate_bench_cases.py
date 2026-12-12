@@ -633,12 +633,6 @@ FIXTURE_NOT_READY = {
         "fleet question reaches the ten-card fan-out bound; the seeded fleet and "
         "every dev install have five or fewer"
     ),
-    "upgrades-readiness-lb-drain-timeout": (
-        "#3524: needs bench/tf/fleet's drain-timeout backend service on seeded-b's default "
-        "pool (the readiness-lb-drain-timeout role) applied to every pool project (fleet "
-        "re-apply); no pool project has a backend service draining longer than the 600 s "
-        "GKE waits per node"
-    ),
     "b-0011-gitops": (
         "#1307: the GitOps fix-cycle pilot; needs a leaderboard GitOps repository "
         "and its credentials in the pool projects (the case takes the repository, "

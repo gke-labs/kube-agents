@@ -19,8 +19,7 @@ copied from `bench/tf/fleet/`, which remains the source of truth for all of them
 
 The original eight roles were checked against the live fleet in `kube-agents-evals` and
 `kube-agents-evals-2`, and where the audit and the README disagreed the audit won. The
-`readiness-*` and `zonal-skew-*` roles were verified on a development project instead, and
-describe the stack as written until the pool is re-applied with them. Two
+`readiness-*` and `zonal-skew-*` roles were verified on a development project instead. Two
 such disagreements are recorded in place: the version pin under
 [A finding nobody declared](#a-finding-nobody-declared), and the HPA replica count in the
 role table. Each is a correction the operator document still needs; recorded here so a
