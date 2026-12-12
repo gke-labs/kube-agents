@@ -262,7 +262,7 @@ The source is [`k8s-operator/config/admission/web-console-cr-policy.yaml`](https
 
 Inside `forges`, it keeps each existing forge's host, port, scheme, provider, `credentialsRef`, `caBundleRef` and `identity`, and the namespace of a forge with a `credentialsRef`. A forge the console adds may carry no `credentialsRef` or `caBundleRef`, and a GitHub forge it adds must sit at a host a GitHub forge already uses. The install's GitHub host, where the broker spends the GitHub App token, stays as it is.
 
-While the declaration has a forge the operator refuses in a way that could move that host, the console may not change `forges` at all until an administrator fixes it. The same holds while GitHub forges name two different CA bundles, because the broker trusts the first one's for that host. Adding a repository on a forge with a credential still widens the paths that forge's token may reach.
+While the declaration has a forge the operator refuses in a way that could move that host, the console may not change `forges` at all until an administrator fixes it. The same holds while GitHub forges name two different CA bundles, because the broker trusts the first one's for that host. It also holds while two forges of providers other than GitHub declare one host, because the operator serves one forge for a host. There the console may change neither the forges nor the repositories on those two until an administrator declares one. Adding a repository on a forge with a credential still widens the paths that forge's token may reach.
 
 ### The admission policy on the operator's RBAC writes
 
