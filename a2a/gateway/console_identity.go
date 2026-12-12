@@ -64,8 +64,25 @@ func newConsoleIdentityVerifier(ci *ConsoleIdentityConfig, log *slog.Logger) (*i
 	})
 }
 
-// NewConsoleIdentityVerifier is newConsoleIdentityVerifier for cmd/gateway,
-// which hands the verifier to the console adapter.
+// consoleIdentityOrNone is the gateway's check, or none when the setting is
+// unset or unusable. Unusable fails closed (no console reads, console turns
+// the shared principal's) and is logged, rather than stopping a gateway every
+// chat backend rides on.
+func consoleIdentityOrNone(cfg *Config, log *slog.Logger) *identitytoken.Verifier {
+	if cfg.ConsoleIdentityErr != nil {
+		log.Error("console login check off: the setting was refused", "err", cfg.ConsoleIdentityErr)
+		return nil
+	}
+	v, err := newConsoleIdentityVerifier(cfg.ConsoleIdentity, log)
+	if err != nil {
+		log.Error("console login check off: the setting was refused", "err", fmt.Errorf("A2A_CONSOLE_IDENTITY_TOKEN: %w", err))
+		return nil
+	}
+	return v
+}
+
+// NewConsoleIdentityVerifier is consoleIdentityOrNone for cmd/gateway, which
+// hands the verifier to the console adapter.
 func NewConsoleIdentityVerifier(cfg *Config, log *slog.Logger) (*identitytoken.Verifier, error) {
-	return newConsoleIdentityVerifier(cfg.ConsoleIdentity, log)
+	return consoleIdentityOrNone(cfg, log), nil
 }

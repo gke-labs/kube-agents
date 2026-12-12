@@ -228,3 +228,38 @@ func TestTheConsoleAdapterAttributesAFrameOnlyToAVerifiedToken(t *testing.T) {
 		t.Fatalf("no token with a verifier: ok=%v person=%q author=%q, want the shared principal", ok, msg.ConsolePerson, msg.AuthorID)
 	}
 }
+
+// Through the real turn path (handleInbound, verifySender, routeTurn): a
+// verified console turn reaches the router and owns its conversation, and
+// another person's turn on it is refused with the notice and starts nothing.
+func TestAVerifiedConsoleTurnOwnsItsConversationThroughTheTurnPath(t *testing.T) {
+	t.Parallel()
+	r := startRig(t)
+	ctx := context.Background()
+	conv := "console:" + crTokenA
+	turn := func(sub, id string) InboundMessage {
+		return InboundMessage{Conversation: conv, Backend: consoleBackend, Kind: "dm",
+			AuthorID: consolePersonPrefix + sub, ConsolePerson: sub, MessageID: id, Text: "hello from " + sub}
+	}
+	r.adapter.inbox <- turn("alice", "m1")
+	alice := TaskRequester{Backend: consoleBackend, Subject: requesterSubject(r.g.ps, consoleBackend, consolePersonPrefix+"alice")}
+	waitFor(t, "alice owns the conversation", func() bool {
+		rec, err := r.g.reg.Get(ctx, conv)
+		return err == nil && rec != nil && rec.Owner != nil && *rec.Owner == alice && len(rec.Tasks) == 1
+	})
+	r.adapter.inbox <- turn("bob", "m2")
+	waitFor(t, "bob is told the conversation isn't his", func() bool {
+		r.adapter.mu.Lock()
+		defer r.adapter.mu.Unlock()
+		for _, p := range r.adapter.posts {
+			if p.Conversation == conv && p.Text == consoleOwnerNotice {
+				return true
+			}
+		}
+		return false
+	})
+	rec, err := r.g.reg.Get(ctx, conv)
+	if err != nil || rec == nil || *rec.Owner != alice || len(rec.Tasks) != 1 {
+		t.Fatalf("after bob's turn: owner %v, tasks %d (err %v); want alice and one task", rec.Owner, len(rec.Tasks), err)
+	}
+}

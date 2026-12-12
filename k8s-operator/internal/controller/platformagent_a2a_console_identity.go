@@ -57,6 +57,25 @@ func a2aConsoleIdentityEnv(agent *agentv1alpha1.PlatformAgent) ([]corev1.EnvVar,
 		if !json.Valid([]byte(spec.JWKS)) {
 			return nil, "spec.integration.console.identityToken.jwks is not JSON"
 		}
+		// The gateway refuses a set with no signing key it can use; refuse
+		// the shape here so the reason is on the CR, not in its log.
+		var set struct {
+			Keys []struct {
+				Kty string `json:"kty"`
+				Kid string `json:"kid"`
+			} `json:"keys"`
+		}
+		usable := false
+		if json.Unmarshal([]byte(spec.JWKS), &set) == nil {
+			for _, k := range set.Keys {
+				if k.Kid != "" && (k.Kty == "RSA" || k.Kty == "EC") {
+					usable = true
+				}
+			}
+		}
+		if !usable {
+			return nil, "spec.integration.console.identityToken.jwks holds no RSA or EC key with a key id"
+		}
 		doc.JWKS = json.RawMessage(spec.JWKS)
 	}
 	if reason := consoleJWKSUnreachable(agent, spec.JWKSURI); reason != "" {

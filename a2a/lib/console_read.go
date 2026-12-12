@@ -9,7 +9,7 @@ import (
 
 // The console read route (#9208): the web console server asks the gateway for
 // one person's conversations, a conversation's metadata or its transcript,
-// and the gateway answers on the asker's own inbox, bounded by the person the
+// and the gateway answers in a2a.console.reply.>, bounded by the person the
 // forwarded login token names. The web console's bus principal is the only
 // publisher on the asks and holds no other read of the bus; every principal
 // that reads a2a.> is denied the asks, since each carries a login token.

@@ -8279,7 +8279,7 @@ class A3TheConsoleReadsOnlyItsOwnersConversations(unittest.TestCase):
         self.assertIn("if msg.ConsolePerson != \"\" {", body)
         route = h.go_function_body(src, "routeTurn")
         check = route.index("g.consoleOwnerCheck(rec, msg)")
-        self.assertLess(check, route.index("rec.LastActivity = time.Now().UTC()"), "the owner check runs after the record is touched")
+        self.assertLess(check, route.index("rec.LastActivity = time.Now().UTC()"), "the owner check must run before the record is touched")
 
 
 if __name__ == "__main__":  # pragma: no cover

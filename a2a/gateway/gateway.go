@@ -232,6 +232,8 @@ func (g *Gateway) keepOptIn(ctx context.Context, old *SessionRecord) {
 		LastActivity:  time.Now().UTC(),
 		SessionRouted: true,
 		Profile:       old.Profile,
+		// A console conversation's owner outlives "/new" (#9208).
+		Owner: old.Owner,
 	}
 	if rec.Profile == "" {
 		rec.Profile = sessionProfile
@@ -910,10 +912,7 @@ func New(o Options) (*Gateway, error) {
 	if err != nil {
 		return nil, fmt.Errorf("people keyer: %w", err)
 	}
-	consoleIdentity, err := newConsoleIdentityVerifier(o.Config.ConsoleIdentity, log)
-	if err != nil {
-		return nil, fmt.Errorf("console identity: %w", err)
-	}
+	consoleIdentity := consoleIdentityOrNone(o.Config, log)
 	targetAllowed := buildTargetAllowed(o.Config, ps)
 	tierMembers := buildTierMembers(o.Config.TierMembership, ps)
 	if len(tierMembers) > 0 {
