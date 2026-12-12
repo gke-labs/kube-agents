@@ -1037,3 +1037,76 @@ func TestAParkedAgentWindsDownAJobWhoseNameTheHelperShortened(t *testing.T) {
 		t.Error("the grants went while the shortened-name Job's pod was still running")
 	}
 }
+
+// The parked agent deletes its Jobs in Foreground, so a Job stays, marked
+// for deletion, until its pods are gone, and its selector keeps counting
+// them: the grants outlast the Job's last pod. The fake client models a
+// Foreground delete the way the API server does, with the foregroundDeletion
+// finalizer holding the object; a Background delete removes it at once.
+func TestAForegroundDeletedJobsPodKeepsTheParkedAgentsGrants(t *testing.T) {
+	older, newer := parkPair("b-agent")
+	sel := map[string]string{"job-name": "b-agent-a2a-kv-compact-x"}
+	job := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{Name: "b-agent-a2a-kv-compact-x", Namespace: newer.Namespace, OwnerReferences: ownedBy(newer)},
+		Spec:       batchv1.JobSpec{Selector: &metav1.LabelSelector{MatchLabels: sel}},
+	}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "b-agent-a2a-kv-compact-x-1", Namespace: newer.Namespace, Labels: sel}}
+	crb := &rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{
+		Name: "kubeagents:platform:test-ns:b-agent",
+		Labels: map[string]string{
+			"kubeagents.x-k8s.io/agent-name":      newer.Name,
+			"kubeagents.x-k8s.io/agent-namespace": newer.Namespace,
+		},
+	}}
+	funcs := ssaApplyInterceptor()
+	funcs.Delete = func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+		if j, ok := obj.(*batchv1.Job); ok {
+			do := &client.DeleteOptions{}
+			do.ApplyOptions(opts)
+			if do.PropagationPolicy != nil && *do.PropagationPolicy == metav1.DeletePropagationForeground {
+				live := &batchv1.Job{}
+				if err := c.Get(ctx, client.ObjectKeyFromObject(j), live); err != nil {
+					return err
+				}
+				live.Finalizers = append(live.Finalizers, metav1.FinalizerDeleteDependents)
+				if err := c.Update(ctx, live); err != nil {
+					return err
+				}
+			}
+		}
+		return c.Delete(ctx, obj, opts...)
+	}
+	scheme := setupScheme()
+	cl := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(newer, shellSandboxKeysSecret(newer), older, job, pod, crb).
+		WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
+		WithInterceptorFuncs(funcs).
+		Build()
+	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
+	windDownPasses(t, r, newer, 2)
+	live := &batchv1.Job{}
+	if err := cl.Get(context.Background(), client.ObjectKeyFromObject(job), live); err != nil {
+		t.Fatalf("the Job went at once (not a Foreground delete): %v", err)
+	}
+	if live.DeletionTimestamp.IsZero() {
+		t.Fatal("the parked agent didn't delete its Job")
+	}
+	if !parkObjExists(t, cl, client.ObjectKeyFromObject(crb), &rbacv1.ClusterRoleBinding{}) {
+		t.Fatal("the grants went while the deleted Job's pod was still running")
+	}
+	// The garbage collector removes the pod, then the Job's finalizer.
+	if err := cl.Delete(context.Background(), pod); err != nil {
+		t.Fatal(err)
+	}
+	live.Finalizers = nil
+	if err := cl.Update(context.Background(), live); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reconcileAgent(t, r, newer); err != nil {
+		t.Fatal(err)
+	}
+	if parkObjExists(t, cl, client.ObjectKeyFromObject(crb), &rbacv1.ClusterRoleBinding{}) {
+		t.Error("the grants stayed after the Job's pod was gone")
+	}
+}

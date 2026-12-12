@@ -350,7 +350,11 @@ func (r *PlatformAgentReconciler) windDownParkedAgent(ctx context.Context, agent
 		if !j.DeletionTimestamp.IsZero() {
 			continue
 		}
-		if err := client.IgnoreNotFound(r.Delete(ctx, j, client.PropagationPolicy(metav1.DeletePropagationBackground))); err != nil {
+		// Foreground: the Job object stays, marked for deletion, until its pods
+		// are gone, so its selector above keeps counting them and the agent's
+		// grants outlive them. A Background delete would drop the Job at once
+		// and leave its terminating pods uncounted.
+		if err := client.IgnoreNotFound(r.Delete(ctx, j, client.PropagationPolicy(metav1.DeletePropagationForeground))); err != nil {
 			return 0, fmt.Errorf("delete Job %s of parked PlatformAgent %s: %w", j.Name, agent.Name, err)
 		}
 	}
