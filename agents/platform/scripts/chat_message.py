@@ -26,6 +26,7 @@ button. The shared cases in ``tests/conformance/chat/`` are the contract;
 
 from __future__ import annotations
 
+import bisect
 import re
 import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
@@ -69,7 +70,48 @@ TOKEN = re.compile(r"[a-z0-9-]{1,16}")
 LABEL_URL = re.compile(r"https?://[^\t\n\f\r /?#&<>|'\")]*", re.IGNORECASE)
 LABEL_MARKS = frozenset("*_`")
 LABEL_HOST_TRAILING = ".,;!"
+#: The category a button's text and reply may not hold (``chatmsg.ButtonText``).
 FORMAT_CATEGORY = "Cf"
+#: The characters the validator drops from a label before reading it for a URL
+#: (``chattext.LabelIgnorable``): the format characters and the other
+#: Default_Ignorable_Code_Points, less the Hangul fillers, as inclusive ranges.
+#: Copied from ``a2a/lib/chattext/testdata/label-ignorable-ranges.json``, which a
+#: Go test keeps current; ``test_chat_message.py`` checks this copy against it, so
+#: the two can't drift with a Unicode upgrade (#9316). Python's own ``unicodedata``
+#: has no Default_Ignorable property and may carry another Unicode version.
+LABEL_IGNORABLE_RANGES: tuple[tuple[int, int], ...] = (
+    (0x00AD, 0x00AD),
+    (0x034F, 0x034F),
+    (0x0600, 0x0605),
+    (0x061C, 0x061C),
+    (0x06DD, 0x06DD),
+    (0x070F, 0x070F),
+    (0x0890, 0x0891),
+    (0x08E2, 0x08E2),
+    (0x17B4, 0x17B5),
+    (0x180B, 0x180F),
+    (0x200B, 0x200F),
+    (0x202A, 0x202E),
+    (0x2060, 0x206F),
+    (0xFE00, 0xFE0F),
+    (0xFEFF, 0xFEFF),
+    (0xFFF0, 0xFFFB),
+    (0x110BD, 0x110BD),
+    (0x110CD, 0x110CD),
+    (0x13430, 0x1343F),
+    (0x1BCA0, 0x1BCA3),
+    (0x1D173, 0x1D17A),
+    (0xE0000, 0xE0FFF),
+)
+LABEL_IGNORABLE_STARTS = tuple(start for start, _ in LABEL_IGNORABLE_RANGES)
+#: The Hangul fillers, which browsers draw as a blank: a label holding one
+#: beside "http" misnames its destination (``chattext.unsafeClaim``).
+HANGUL_FILLERS = frozenset("\u115f\u1160\u3164\uffa0")
+#: The bidirectional controls that reorder runs of text: a label holding one
+#: misnames its destination whatever else it holds (``chattext.unsafeClaim``).
+BIDI_REORDERS = frozenset("\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
+#: The implicit direction marks, honest in right-to-left prose: only beside a URL's marks.
+BIDI_MARKS = frozenset("\u061c\u200e\u200f")
 
 #: ``slack_presenter.arrival_reaction``'s emoji names, as ``mark.ask`` tokens.
 ASK_BY_REACTION = {
@@ -99,14 +141,12 @@ NOTE_STATUSES = frozenset({_status.TASK_RUNNING, _status.TASK_ERROR})
 #: Today's suffix on the recommended incident option's label; on next the
 #: choice is primary instead.
 RECOMMENDED_SUFFIX = " (recommended)"
-#: An incident choice's reply starts with its label, which the spec requires
-#: of every reply: the option's title, then what the report's call to action
-#: asks for. Today's reply ("apply Option B: <title>") does not.
-TRIAGE_REPLY = "{label} — {action}"
-TRIAGE_OPTION_ACTION = "apply Option {letter}"
-TRIAGE_SINGLE_ACTION = "apply"
-#: Today's option reply, ``slack_ux_incident.OPTION_REPLY``, read back for its letter.
-TRIAGE_OPTION_REPLY = re.compile(r"^apply Option ([A-Z]):")
+#: The fixed option replies, ``slack_ux_incident.OPTION_REPLY`` and ``SINGLE_REPLY``: what the
+#: report's call to action asks for, naming the option and nothing else. The one reply the spec
+#: lets leave its label out (``a2a/lib/chattext`` ``IsOptionReply``); matched whole.
+FIXED_OPTION_REPLY = re.compile(r"apply(?: Option [A-Z])?")
+#: An incident option in the text fallback: its label, then the reply that asks for it.
+TRIAGE_OFFER = "{label} — {reply}"
 #: A triage link's label, ``slack_ux_incident.LINK_LABEL``.
 TRIAGE_LINK_LABEL = "{label} ↗"
 #: The failure reply's offer, ``slack_ux_failure.OFFER_LABEL``.
@@ -231,7 +271,7 @@ def _choice(label: str, reply: str = "", primary: bool = False, next_step: bool 
     # a format character removed from between two spaces leaves them doubled in both,
     # and the reply must still contain the label.
     reply = _HORIZONTAL_RUN.sub(" ", _button_text(reply))
-    if reply and (text not in reply or len(reply) > REPLY_MAX):
+    if reply and ((text not in reply and not FIXED_OPTION_REPLY.fullmatch(reply)) or len(reply) > REPLY_MAX):
         return None
     if command_word(text) or (reply and command_word(reply)):
         return None
@@ -245,6 +285,12 @@ def _choice(label: str, reply: str = "", primary: bool = False, next_step: bool 
     return choice
 
 
+def _label_ignorable(c: str) -> bool:
+    """Whether the validator drops ``c`` from a label before reading it (``LABEL_IGNORABLE_RANGES``)."""
+    i = bisect.bisect_right(LABEL_IGNORABLE_STARTS, ord(c)) - 1
+    return i >= 0 and ord(c) <= LABEL_IGNORABLE_RANGES[i][1]
+
+
 def _label_misnames_host(label: str, url: str) -> bool:
     """Whether ``label`` carries a URL whose host is not ``url``'s, which the validator refuses.
 
@@ -252,7 +298,12 @@ def _label_misnames_host(label: str, url: str) -> bool:
     host or carries userinfo misnames, so a link kept here is never the one that
     drops the message.
     """
-    rendered = "".join(c for c in label if c not in LABEL_MARKS and unicodedata.category(c) != FORMAT_CATEGORY)
+    rendered = "".join(c for c in label if c not in LABEL_MARKS and not _label_ignorable(c))
+    if BIDI_REORDERS.intersection(label):
+        return True
+    lowered = rendered.lower()
+    if (HANGUL_FILLERS | BIDI_MARKS).intersection(label) and ("http" in lowered or "ptth" in lowered or "//" in lowered):
+        return True
     claims = LABEL_URL.findall(rendered)
     if not claims:
         return False
@@ -626,26 +677,27 @@ def failure_message(reply: str, offer: bool, label: str = "") -> dict | None:
     return message(headline=headline, detail=detail, choices=[choice] if choice else None)
 
 
-def _triage_reply(label: str, reply: str) -> str:
-    """An incident choice's reply led by its label: "<label> — apply Option B"."""
-    letter = TRIAGE_OPTION_REPLY.match(str(reply))
-    action = TRIAGE_OPTION_ACTION.format(letter=letter.group(1)) if letter else TRIAGE_SINGLE_ACTION
-    return TRIAGE_REPLY.format(label=label, action=action)
+def _triage_label(label: Any) -> str:
+    """An incident choice's label: the option's title on one line, without the recommended suffix, clipped."""
+    return _presenter._clip(_line(str(label).removesuffix(RECOMMENDED_SUFFIX)), _presenter.BUTTON_TEXT_MAX)
 
 
 def triage_message(triage: Mapping[str, Any], fold_text: str) -> dict | None:
     """``slack_ux_incident.parse_triage``'s result as the alert's edit, or None when it cannot fold.
 
-    Each label is the option's title, the recommended one primary rather than suffixed, and its reply
-    starts with that label: "<label> — apply Option B". A ``detail`` (a drift alert's what, who and
-    when, ``slack_ux_incident.drift_triage``) sits under the headline.
+    Each label is the option's title, the recommended one primary rather than suffixed. The title is
+    display only: a click sends the choice's reply, one of the fixed option replies ("apply Option B",
+    or "apply" for the single fix), and a choice whose reply is any other text makes no message. A
+    ``detail`` (a drift alert's what, who and when, ``slack_ux_incident.drift_triage``) sits under
+    the headline.
     """
     if len(fold_text) > FOLD_TEXT_MAX:
         return None
     choices = []
     for label, reply, recommended in triage["choices"]:
-        text = _presenter._clip(_line(str(label).removesuffix(RECOMMENDED_SUFFIX)), _presenter.BUTTON_TEXT_MAX)
-        choice = _choice(text, _triage_reply(text, reply), primary=bool(recommended))
+        if not FIXED_OPTION_REPLY.fullmatch(str(reply)):
+            return None
+        choice = _choice(_triage_label(label), str(reply), primary=bool(recommended))
         if choice is None:
             return None
         choices.append(choice)
@@ -661,8 +713,7 @@ def triage_message(triage: Mapping[str, Any], fold_text: str) -> dict | None:
 
 
 def triage_text(triage: Mapping[str, Any], report: str) -> str:
-    """The alert edit's fallback: the headline, what each button sends, then the report."""
-    replies = [_triage_reply(_presenter._clip(_line(str(label).removesuffix(RECOMMENDED_SUFFIX)), _presenter.BUTTON_TEXT_MAX), reply)
-               for label, reply, _rec in triage["choices"]]
-    head = "\n".join([_headline(triage["headline"]), *([triage["detail"]] if triage.get("detail") else []), *replies])
+    """The alert edit's fallback: the headline, each option with the reply that asks for it, then the report."""
+    offers = [TRIAGE_OFFER.format(label=_triage_label(label), reply=reply) for label, reply, _rec in triage["choices"]]
+    head = "\n".join([_headline(triage["headline"]), *([triage["detail"]] if triage.get("detail") else []), *offers])
     return f"{head}\n\n{report}"

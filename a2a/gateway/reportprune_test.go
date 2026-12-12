@@ -196,7 +196,7 @@ func TestASteerIntoASessionRoutedThreadKeepsItsReport(t *testing.T) {
 	if err := r.g.reg.Put(context.Background(), rec); err != nil {
 		t.Fatal(err)
 	}
-	r.g.reports.put(thread, "", "card report: np-quartz-7 is at 92%")
+	r.g.reports.put(thread, "", "", "card report: np-quartz-7 is at 92%")
 	busyTurn(r, thread, "slack", "apply option B")
 	waitFor(t, "the steer on the bus", func() bool {
 		for _, e := range inSubjectEnvelopes(t, r.url, "platform") {

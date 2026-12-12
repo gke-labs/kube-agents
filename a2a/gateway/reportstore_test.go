@@ -118,21 +118,21 @@ func TestAnEmptyBucketReadsAsMemoryAlone(t *testing.T) {
 	r := startRig(t)
 	g := r.g
 	const thread = "slack:C9/1800.1"
-	if got, n, ok := g.relayedReport(&SessionRecord{Key: thread}, ""); ok || n != 0 {
+	if got, n, ok := g.relayedReport(&SessionRecord{Key: thread}, "", false, ""); ok || n != 0 {
 		t.Fatalf("empty bucket: %+v %d", got, n)
 	}
 	console := &SessionRecord{Key: "console:tab-e", Tasks: []TaskRef{{ID: "task-a"}}}
-	if _, _, ok := g.relayedReport(console, "task-a"); ok {
+	if _, _, ok := g.relayedReport(console, "task-a", false, ""); ok {
 		t.Fatal("empty bucket: a console reply found a report")
 	}
-	g.reports.put(thread, "", "the first card's report")
-	g.reports.put(thread, "", "the second card's report")
-	got, seq, ok := g.relayedReport(&SessionRecord{Key: thread}, "")
+	g.reports.put(thread, "", "", "the first card's report")
+	g.reports.put(thread, "", "", "the second card's report")
+	got, seq, ok := g.relayedReport(&SessionRecord{Key: thread}, "", false, "")
 	if !ok || got.Text != "the second card's report" {
 		t.Fatalf("relayedReport = %+v %v", got, ok)
 	}
 	g.reports.forgetThrough(thread, seq)
-	if _, _, ok := g.relayedReport(&SessionRecord{Key: thread}, ""); ok {
+	if _, _, ok := g.relayedReport(&SessionRecord{Key: thread}, "", false, ""); ok {
 		t.Fatal("the thread's report came back after the turn carried it")
 	}
 }
@@ -144,10 +144,10 @@ func TestAStoredReportOutlivesARestart(t *testing.T) {
 	t.Parallel()
 	r, _ := startRigWithSpawnerCap(t, "platform", 0, nil)
 	const thread = "slack:C1/1900.1"
-	r.g.reports.put(thread, "", "an older card's report")
-	r.g.reports.put(thread, "task-x", "card report: np-quartz-7 is at 92%")
-	r.g.reports.put("console:tab-rs", "task-root", "the console report")
-	r.g.reports.put("console:tab-rs", "task-two", "another console report")
+	r.g.reports.put(thread, "", "", "an older card's report")
+	r.g.reports.put(thread, "task-x", "", "card report: np-quartz-7 is at 92%")
+	r.g.reports.put("console:tab-rs", "task-root", "", "the console report")
+	r.g.reports.put("console:tab-rs", "task-two", "", "another console report")
 
 	r2, _ := restartRig(t, r)
 	console := &SessionRecord{Key: "console:tab-rs", Tasks: []TaskRef{
@@ -155,12 +155,12 @@ func TestAStoredReportOutlivesARestart(t *testing.T) {
 		{ID: "task-child", Role: taskRoleChild, ParentTaskID: "task-root", RootTaskID: "task-root"},
 	}}
 	for i := 0; i < 2; i++ {
-		got, n, ok := r2.g.relayedReport(console, "task-child")
+		got, n, ok := r2.g.relayedReport(console, "task-child", false, "")
 		if !ok || n != 0 || got != (lib.PushedReport{TaskID: "task-root", Text: "the console report"}) {
 			t.Fatalf("console read %d after the restart: %+v %d %v", i, got, n, ok)
 		}
 	}
-	if _, _, ok := r2.g.relayedReport(console, "task-other"); ok {
+	if _, _, ok := r2.g.relayedReport(console, "task-other", false, ""); ok {
 		t.Fatal("a root nothing was posted on found a stored report")
 	}
 
@@ -172,7 +172,7 @@ func TestAStoredReportOutlivesARestart(t *testing.T) {
 	}
 	// The turn is on the bus: this process does not carry it again, though
 	// the row stays for the next process.
-	if _, _, ok := r2.g.relayedReport(&SessionRecord{Key: thread}, ""); ok {
+	if _, _, ok := r2.g.relayedReport(&SessionRecord{Key: thread}, "", false, ""); ok {
 		t.Fatal("the stored report was read back after the turn carried it")
 	}
 	addr, _ := lib.ReportThreadAddress(thread)
@@ -180,8 +180,8 @@ func TestAStoredReportOutlivesARestart(t *testing.T) {
 		t.Fatalf("the thread's row after the turn: %+v %v, want it kept", rec, ok)
 	}
 	// A report posted since is carried as before.
-	r2.g.reports.put(thread, "", "a newer card's report")
-	if got, _, ok := r2.g.relayedReport(&SessionRecord{Key: thread}, ""); !ok || got.Text != "a newer card's report" {
+	r2.g.reports.put(thread, "", "", "a newer card's report")
+	if got, _, ok := r2.g.relayedReport(&SessionRecord{Key: thread}, "", false, ""); !ok || got.Text != "a newer card's report" {
 		t.Fatalf("a newer report: %+v %v", got, ok)
 	}
 }
@@ -198,7 +198,7 @@ func TestAPlantedReportIsNeverStoredAndDoesNotOutliveARestart(t *testing.T) {
 	const planted = plantRootPrefix + "0a1b2c3d"
 	gatewayConversations{g: r.g}.KeepPlantedReport(conv, planted, "a planted report: np-quartz-7 is at 92%")
 	rec := &SessionRecord{Key: conv}
-	if got, _, ok := r.g.relayedReport(rec, planted); !ok || got.Text != "a planted report: np-quartz-7 is at 92%" {
+	if got, _, ok := r.g.relayedReport(rec, planted, false, ""); !ok || got.Text != "a planted report: np-quartz-7 is at 92%" {
 		t.Fatalf("the plant before the restart: %+v %v", got, ok)
 	}
 	addr := lib.ReportAddress{ChatID: conv, ThreadID: conv + lib.ReportReplyTaskSep + planted}
@@ -206,13 +206,13 @@ func TestAPlantedReportIsNeverStoredAndDoesNotOutliveARestart(t *testing.T) {
 		t.Fatalf("the plant was stored: %+v", row)
 	}
 	const shaped = plantRootPrefix + "notify-kept"
-	r.g.reports.put(conv, shaped, "kept by the notify route")
+	r.g.reports.put(conv, shaped, "", "kept by the notify route")
 
 	r2, _ := restartRig(t, r)
-	if got, _, ok := r2.g.relayedReport(rec, planted); ok {
+	if got, _, ok := r2.g.relayedReport(rec, planted, false, ""); ok {
 		t.Fatalf("the plant outlived the restart: %+v", got)
 	}
-	if got, _, ok := r2.g.relayedReport(rec, shaped); ok {
+	if got, _, ok := r2.g.relayedReport(rec, shaped, false, ""); ok {
 		t.Fatalf("a stored report under a planted-shaped root was attached as a plant: %+v", got)
 	}
 }
@@ -257,7 +257,7 @@ func TestStoredThreadReportsAndWhatThisProcessForgot(t *testing.T) {
 	tick := func() time.Time { clock = clock.Add(time.Second); return clock }
 	first := &pushedReports{durable: store, now: tick}
 	const thread = "gchat:spaces/A/threads/B"
-	first.put(thread, "", "the report")
+	first.put(thread, "", "", "the report")
 
 	second := &pushedReports{durable: store, now: tick}
 	text, seq, ok := second.latestOrStored(thread)
@@ -277,7 +277,7 @@ func TestStoredThreadReportsAndWhatThisProcessForgot(t *testing.T) {
 	if _, _, ok := third.latestOrStored(thread); ok {
 		t.Fatal("a steer did not forget the report only the bucket held")
 	}
-	third.put(thread, "", "posted after the steer")
+	third.put(thread, "", "", "posted after the steer")
 	third.mu.Lock()
 	third.forgetLocked(thread) // as the bounds evict it
 	third.mu.Unlock()
@@ -290,7 +290,7 @@ func TestStoredThreadReportsAndWhatThisProcessForgot(t *testing.T) {
 	if _, _, ok := broken.latestOrStored(thread); ok {
 		t.Fatal("a failed read found a report")
 	}
-	broken.put(thread, "", "kept in memory")
+	broken.put(thread, "", "", "kept in memory")
 	if text, _, ok := broken.latestOrStored(thread); !ok || text != "kept in memory" {
 		t.Fatalf("after a failed write: %q %v", text, ok)
 	}
@@ -303,11 +303,11 @@ func TestStoredThreadReportsAndWhatThisProcessForgot(t *testing.T) {
 func TestWhatTheRelayStores(t *testing.T) {
 	store := &fakeReports{}
 	p := &pushedReports{durable: store}
-	p.put("slack:C1/1.1", "task-a", "thread report")
-	p.put("console:tab", "task-r", "console report")
-	p.put("console:tab", "", "no task")
-	p.put("gchat:space/spaces/A", "task-b", "whole space")
-	p.put("slack:dm/D1/1.1", "", "dm thread")
+	p.put("slack:C1/1.1", "task-a", "", "thread report")
+	p.put("console:tab", "task-r", "", "console report")
+	p.put("console:tab", "", "", "no task")
+	p.put("gchat:space/spaces/A", "task-b", "", "whole space")
+	p.put("slack:dm/D1/1.1", "", "", "dm thread")
 	if len(store.rows) != 2 {
 		t.Fatalf("rows = %+v, want two", store.rows)
 	}
@@ -351,7 +351,7 @@ func TestPutReportReplacesOnlyItsOwnSource(t *testing.T) {
 		t.Fatalf("the foreign row was replaced: %+v", rec)
 	}
 	// Through the relay: memory keeps it, the row stands.
-	r.g.reports.put("slack:C2/2.2", "", "relayed through put")
+	r.g.reports.put("slack:C2/2.2", "", "", "relayed through put")
 	if text, _, ok := r.g.reports.latest("slack:C2/2.2"); !ok || text != "relayed through put" {
 		t.Fatalf("memory after a refused write: %q %v", text, ok)
 	}
@@ -611,7 +611,7 @@ func TestABucketMissIsCachedUntilAWriteOrTheTTL(t *testing.T) {
 	if n := store.reads.Load(); n != 2 {
 		t.Fatalf("the renewed miss was not cached (%d reads)", n)
 	}
-	p.put(thread, "", "a report")
+	p.put(thread, "", "", "a report")
 	p.mu.Lock()
 	p.forgetLocked(thread) // as the bounds evict it
 	p.mu.Unlock()
@@ -658,11 +658,11 @@ func TestASessionRoutedThreadCarriesItsReportOnEveryTurn(t *testing.T) {
 	g := &Gateway{reports: pushedReports{durable: store, now: tick}}
 	const thread = "slack:C8/1950.1"
 	session := &SessionRecord{Key: thread, SessionRouted: true}
-	g.reports.put(thread, "task-x", "card report: np-quartz-7 is at 92%")
+	g.reports.put(thread, "task-x", "", "card report: np-quartz-7 is at 92%")
 	// turn plays one opening turn as startTaskWith does: read, then forget
 	// through the number once the turn is on the bus.
 	turn := func(g *Gateway, rec *SessionRecord) (lib.PushedReport, bool) {
-		report, seq, ok := g.relayedReport(rec, "")
+		report, seq, ok := g.relayedReport(rec, "", false, "")
 		if seq > 0 {
 			g.reports.forgetThrough(rec.Key, seq)
 		}
@@ -705,7 +705,7 @@ func TestASessionRoutedThreadCarriesItsReportOnEveryTurn(t *testing.T) {
 
 	// A platform-routed thread keeps the once.
 	const other = "slack:C8/1951.1"
-	g.reports.put(other, "", "the platform thread's report")
+	g.reports.put(other, "", "", "the platform thread's report")
 	platform := &SessionRecord{Key: other}
 	if got, ok := turn(g, platform); !ok || got.Text != "the platform thread's report" {
 		t.Fatalf("platform thread, first turn: %+v %v", got, ok)
@@ -724,7 +724,7 @@ func TestAFoundReportRowIsCachedUntilAPutOrTheTTL(t *testing.T) {
 	clock := time.Date(2026, 11, 23, 9, 0, 0, 0, time.UTC)
 	writer := &pushedReports{durable: store, now: func() time.Time { return clock }}
 	const thread = "gchat:spaces/A/threads/C"
-	writer.put(thread, "", "v1")
+	writer.put(thread, "", "", "v1")
 
 	p := &pushedReports{durable: store, now: func() time.Time { return clock }}
 	read := func(want string, reads int32) {
@@ -743,10 +743,10 @@ func TestAFoundReportRowIsCachedUntilAPutOrTheTTL(t *testing.T) {
 	read("v1", 2)
 
 	// Another writer's newer row is not seen until the TTL ...
-	writer.put(thread, "", "v2")
+	writer.put(thread, "", "", "v2")
 	read("v1", 2)
 	// ... but this process's own put drops its cached row at once.
-	p.put(thread, "", "v3")
+	p.put(thread, "", "", "v3")
 	p.mu.Lock()
 	p.forgetLocked(thread) // as the bounds evict it
 	p.mu.Unlock()
@@ -755,7 +755,7 @@ func TestAFoundReportRowIsCachedUntilAPutOrTheTTL(t *testing.T) {
 
 	for i := 0; i < reportHitsMax+10; i++ {
 		key := fmt.Sprintf("slack:C9/%d.1", i)
-		writer.put(key, "", "r")
+		writer.put(key, "", "", "r")
 		p.current(key)
 	}
 	p.mu.Lock()
@@ -774,7 +774,7 @@ func TestASessionRoutedThreadsEveryTurnCarriesTheRelayedReport(t *testing.T) {
 	r, spawn := startRigWithSpawnerRoute(t, RouteSession)
 	const thread = "slack:C8/1960.1"
 	const report = "card report: np-quartz-7 is at 92%"
-	r.g.reports.put(thread, "task-x", report)
+	r.g.reports.put(thread, "task-x", "", report)
 	seen := map[string]bool{}
 	// turn runs one opening turn and returns its submission, then ends the
 	// task so the next turn opens a task of its own.

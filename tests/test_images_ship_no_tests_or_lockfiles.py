@@ -9,8 +9,8 @@ comment above its `hermes-cleaned` stage has the reasoning):
 - `hermes-pruned`'s copy of the Hermes files excludes them and checks the copy;
 - `mcp-remote-builder` removes them from the tree it builds and checks it;
 - the root `.dockerignore` keeps this repository's own test modules out of
-  the build context, so no `COPY` of a directory brings one in. Its `testdata`
-  fixtures ship: an eval case has the agent read one from the image;
+  the build context, so no `COPY` of a directory brings one in. Its fixtures
+  (`testdata/`, `fixtures/`) ship;
 - `proxy-tools` removes gsutil's tests in the layer that installs gsutil, and
   then starts gsutil;
 - the last `RUN` of `platform` and of `credential-proxy` looks over the
@@ -215,7 +215,7 @@ _IGNORE_LINES = {
 # has the agent read from the image.
 _FIXTURE_PATTERN = "agents/**/testdata"
 _FIXTURE = (
-    "agents/platform/skills/fleet-audit/scripts/testdata/dr_region_capacity_gap.json"
+    "agents/platform/skills/fleet-audit/scripts/fixtures/dr_region_capacity_gap.json"
 )
 
 # Where a name is looked for: the files under agents/ that an image holds, and

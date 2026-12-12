@@ -675,7 +675,7 @@ litellm:
     # copies: a chart pinned to a version the mirror was never populated with
     # is an ImagePullBackOff. This pin sat a release behind the kustomize base
     # for exactly that reason.
-    tag: v1.108.18
+    tag: "v1.108.18@sha256:1b20db644161125f239a8ed50b8c5f7a337ffdea730260099861190cc6bb8080"
     pullPolicy: IfNotPresent
   replicaCount: 2
   # Rollout strategy — the canonical home for this argument. The chart template
@@ -881,11 +881,12 @@ litellm:
     # shadow, the default, saves and serves nothing. record also saves each
     # answer under cacheDir, for a trusted nightly (job.kind nightly) to
     # publish. replay serves saved answers instead of calling the model, for
-    # the replay lane (job.kind replay-lane) only, and needs allowServe: true
-    # as well; the schema refuses either of those two without the other, so
-    # one value set by mistake can't serve an answer. hack/ci-env.sh decides
-    # the mode (resolve_replay_shadow). cacheDir is one directory in the data
-    # volume, beside the proxy's logs/ and store/.
+    # the replay lane (job.kind replay-lane) and, with a non-empty serveCases,
+    # a pull request's run (job.kind presubmit, EVAL_REPLAY_PRESUBMIT), and
+    # needs allowServe: true as well; the schema refuses either of those two
+    # without the other, so one value set by mistake can't serve an answer.
+    # hack/ci-env.sh decides the mode (resolve_replay_shadow). cacheDir is one
+    # directory in the data volume, beside the proxy's logs/ and store/.
     mode: shadow
     cacheDir: /data/replay-cache
     allowServe: false
@@ -1089,7 +1090,7 @@ githubMinter:
   # Keep in step with images.json.
   image:
     repository: us-docker.pkg.dev/abcxyz-artifacts/docker-images/github-token-minter-server
-    tag: v2.7.1-amd64
+    tag: "v2.7.1-amd64@sha256:bd15ac2cb770d7e4fa62e2de3e4a9a3188a1cb2581faa093e2e5453c66b63e3e"
     pullPolicy: IfNotPresent
   replicaCount: 2
   # Sized from Cloud Monitoring history at 5-minute resolution: a week on the
@@ -1132,7 +1133,7 @@ githubMinter:
 fluentBit:
   image:
     repository: docker.io/fluent/fluent-bit
-    tag: "5.2.1"
+    tag: "5.2.1@sha256:8db4e4fc1009fd6dabac7e6a3366ad006ca0c3a140ea938db79044d52964943d"
 
 # The A2A NATS bus the operator renders for every install: the nats-server
 # StatefulSet, the nats-box provision Job it runs against it, and the config
@@ -2786,8 +2787,8 @@ profiles:
   # (`agents/fleet-audit/persona`). It reads no cluster itself: each cluster's
   # checks run as a delegated `cluster` task, so the cluster profile must list
   # `unattended` for a scheduled run's children. Off by default; while on, the
-  # operator runs the compliance-audit-canary and fleet-consistency-drift-canary
-  # built-ins (shadow runs) on it.
+  # operator runs the compliance-audit-canary, fleet-consistency-drift-canary
+  # and upgrade-retrospective-canary built-ins (shadow runs) on it.
   fleetAudit:
     enabled: false
     description: >-
@@ -2860,6 +2861,10 @@ profiles:
     lifecycle:
       activeDeadlineSeconds: 3000
       ttlSecondsAfterFinished: 600
+    # One at a time, on purpose. The real limit is the install's: unattended
+    # runs share the dispatcher slots its reserves leave (2 at the default
+    # ceiling), with fleet-audit's schedules among them. More here would let
+    # helper scripts fill those slots and starve fleet-audit's runs.
     concurrency: 1
     resources:
       requests:

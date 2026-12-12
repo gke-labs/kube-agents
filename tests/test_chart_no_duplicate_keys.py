@@ -166,7 +166,7 @@ _ENVIRONMENT_OBJECTS = [
     ("ClusterRoleBinding", f"{_RELEASE}-web-console-environment"),
     ("Role", f"{_RELEASE}-web-console-environment"),
     ("RoleBinding", f"{_RELEASE}-web-console-environment"),
-    ("ServiceAccount", f"{_RELEASE}-web-console"),
+    ("ServiceAccount", "platform-agent-web-console"),  # named from the agent (#9208)
 ]
 _INSTANCE_LABEL = "app.kubernetes.io/instance"
 _YAML_MERGE_TAG = "tag:yaml.org,2002:merge"
