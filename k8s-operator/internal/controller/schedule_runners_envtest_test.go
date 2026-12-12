@@ -123,6 +123,11 @@ func TestTheRunnersCreatorPolicyLetsOnlyThisNamespacesGatewayRunNow(t *testing.T
 	}
 
 	applyAdmissionPolicyFile(ctx, t, admin, agentScheduleCreatorPolicyFile)
+	var storedPolicy admissionregistrationv1.ValidatingAdmissionPolicy
+	if err := admin.Get(ctx, client.ObjectKey{Name: agentScheduleCreatorPolicyName}, &storedPolicy); err != nil {
+		t.Fatal(err)
+	}
+	livePolicyUID := string(storedPolicy.UID)
 	// As the API server stores them, the operator reads the runners shape as
 	// in place in a namespace whose list it wrote.
 	self := func(context.Context) (string, error) { return testOperatorUsername, nil }
@@ -148,7 +153,7 @@ func TestTheRunnersCreatorPolicyLetsOnlyThisNamespacesGatewayRunNow(t *testing.T
 	}
 	stamped := func() map[string]string {
 		ann := creator("slack", testCreatorSubject)
-		ann[agentv1alpha1.AgentScheduleCreatedUnderPolicyAnnotation] = "the-live-policy-uid"
+		ann[agentv1alpha1.AgentScheduleCreatedUnderPolicyAnnotation] = livePolicyUID
 		return ann
 	}
 	const setRefusal, specRefusal, runNowRefusal = "may set or change an AgentSchedule's kubeagents.x-k8s.io/created-by-backend",
@@ -171,8 +176,10 @@ func TestTheRunnersCreatorPolicyLetsOnlyThisNamespacesGatewayRunNow(t *testing.T
 		deadline := time.Now().Add(agentScheduleBuiltinPolicyActivation)
 		probe := as(namespace, writerSA)
 		for {
+			// Enforced once the policy itself refuses: its own message, or its
+			// binding's refusal for want of the list (a namespace with none).
 			err := probe.Create(ctx, schedule(namespace, "probe", stamped()))
-			if err != nil {
+			if err != nil && (strings.Contains(err.Error(), setRefusal) || strings.Contains(err.Error(), "no params found")) {
 				return
 			}
 			_ = admin.Delete(ctx, schedule(namespace, "probe", nil))
@@ -241,6 +248,15 @@ func TestTheRunnersCreatorPolicyLetsOnlyThisNamespacesGatewayRunNow(t *testing.T
 	refusedWith(update(gateway, ns, "gw-created", func(s *agentv1alpha1.AgentSchedule) {
 		s.Annotations[agentv1alpha1.AgentScheduleCreatedUnderPolicyAnnotation] = "another-policy-uid"
 	}), setRefusal, "the gateway moving a schedule's provenance by an update")
+
+	// The gateway can't adopt: adding a creator to a creatorless schedule on
+	// UPDATE is refused.
+	allowed(writer.Create(ctx, schedule(ns, "plain", nil)), "a writer's schedule with no creator")
+	refusedWith(update(gateway, ns, "plain", func(s *agentv1alpha1.AgentSchedule) {
+		for k, v := range stamped() {
+			s.Annotations[k] = v
+		}
+	}), setRefusal, "the gateway adding a creator to a creatorless schedule")
 
 	// A spec change on UPDATE: this namespace's gateway, with every creator
 	// key exactly as it was.
@@ -394,6 +410,10 @@ func TestASkippedReleaseAdmitsSchedulesOnceTheListIsWritten(t *testing.T) {
 	})
 	// The N+2 chart's policy, with no list in the namespace.
 	applyAdmissionPolicyFile(ctx, t, admin, agentScheduleCreatorPolicyFile)
+	var storedPolicy admissionregistrationv1.ValidatingAdmissionPolicy
+	if err := admin.Get(ctx, client.ObjectKey{Name: agentScheduleCreatorPolicyName}, &storedPolicy); err != nil {
+		t.Fatal(err)
+	}
 
 	operator := impersonatedClientWith(t, cfg, scheme, ns, operatorSA)
 	writer := impersonatedClientWith(t, cfg, scheme, ns, writerSA)
@@ -408,7 +428,7 @@ func TestASkippedReleaseAdmitsSchedulesOnceTheListIsWritten(t *testing.T) {
 	}
 	stamped := func() map[string]string {
 		ann := creator("slack", testCreatorSubject)
-		ann[agentv1alpha1.AgentScheduleCreatedUnderPolicyAnnotation] = "the-live-policy-uid"
+		ann[agentv1alpha1.AgentScheduleCreatedUnderPolicyAnnotation] = string(storedPolicy.UID)
 		return ann
 	}
 	const noParams = "no params found"
