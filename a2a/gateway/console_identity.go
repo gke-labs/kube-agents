@@ -81,8 +81,8 @@ func consoleIdentityOrNone(cfg *Config, log *slog.Logger) *identitytoken.Verifie
 	return v
 }
 
-// NewConsoleIdentityVerifier is consoleIdentityOrNone for cmd/gateway, which
-// hands the verifier to the console adapter.
-func NewConsoleIdentityVerifier(cfg *Config, log *slog.Logger) (*identitytoken.Verifier, error) {
-	return consoleIdentityOrNone(cfg, log), nil
+// ConsoleIdentity is the gateway's console login check, or nil when it checks
+// none; cmd/gateway hands it to the console adapter so both share one.
+func (g *Gateway) ConsoleIdentity() *identitytoken.Verifier {
+	return g.consoleIdentity
 }

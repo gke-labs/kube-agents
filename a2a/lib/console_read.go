@@ -3,6 +3,7 @@ package lib
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"strings"
 	"time"
 )
@@ -133,6 +134,10 @@ func DecodeConsoleReadAsk(data []byte) (ConsoleReadAsk, error) {
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&ask); err != nil {
 		return ConsoleReadAsk{}, errors.New("the ask does not decode")
+	}
+	// One object and nothing after it.
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return ConsoleReadAsk{}, errors.New("the ask has bytes after its object")
 	}
 	return ask, nil
 }

@@ -72,7 +72,10 @@ func TestAConsoleIdentityTheGatewayCannotUseRendersNothing(t *testing.T) {
 		want        string
 	}{
 		"jwks not JSON":      {base("", "{not json"), nil, "not JSON"},
-		"jwks with no key":   {base("", `{"keys":[]}`), nil, "no RSA or EC key"},
+		"jwks with no key":   {base("", `{"keys":[]}`), nil, "no RSA or P-256 signing key"},
+		"an encryption key":  {base("", `{"keys":[{"kty":"RSA","kid":"k","use":"enc"}]}`), nil, "no RSA or P-256 signing key"},
+		"a P-384 key":        {base("", `{"keys":[{"kty":"EC","kid":"k","crv":"P-384"}]}`), nil, "no RSA or P-256 signing key"},
+		"a range too wide":   {base("https://10.1.2.3/keys", ""), map[string]string{AnnotationCustomEgressCIDRs: "10.0.0.0/8"}, "private address"},
 		"cluster-local host": {base("https://dex.auth.svc.cluster.local/keys", ""), nil, "cluster-local"},
 		"bare host":          {base("https://dex/keys", ""), nil, "cluster-local"},
 		"private address":    {base("https://10.1.2.3/keys", ""), nil, "private address"},
@@ -90,6 +93,16 @@ func TestAConsoleIdentityTheGatewayCannotUseRendersNothing(t *testing.T) {
 	env, why := a2aConsoleIdentityEnv(consoleIdentityAgent(base("https://10.1.2.3/keys", ""), map[string]string{AnnotationCustomEgressCIDRs: "10.1.0.0/16"}))
 	if env == nil || why != "" {
 		t.Errorf("a private address inside the custom egress CIDRs: env %v, reason %q", env, why)
+	}
+	// A bare address in the custom CIDRs, and one in the API server CIDRs,
+	// are what the egress policy admits too.
+	for name, ann := range map[string]map[string]string{
+		"bare custom address": {AnnotationCustomEgressCIDRs: "10.1.2.3"},
+		"API server CIDR":     {AnnotationAPIServerCIDR: "10.1.2.0/24"},
+	} {
+		if env, why := a2aConsoleIdentityEnv(consoleIdentityAgent(base("https://10.1.2.3/keys", ""), ann)); env == nil || why != "" {
+			t.Errorf("%s: env %v, reason %q", name, env, why)
+		}
 	}
 	// Inline keys need no egress at all.
 	if env, why := a2aConsoleIdentityEnv(consoleIdentityAgent(base("", `{"keys":[{"kty":"RSA","kid":"k1","n":"x","e":"AQAB"}]}`), nil)); env == nil || why != "" {

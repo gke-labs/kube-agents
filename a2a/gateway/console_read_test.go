@@ -110,12 +110,26 @@ func TestTheConsoleReadsOnlyTheAskersOwnConversations(t *testing.T) {
 	reader := fakeConsoleReader{
 		recs: map[string]*SessionRecord{
 			"console:" + crTokenA: {Key: "console:" + crTokenA, Owner: crPerson("alice"), LastActivity: now,
-				Tasks: []TaskRef{{ID: "t1", Addressee: "platform", Request: "how many pods?"}, {ID: "t-old", Addressee: "platform", Request: "old"}}},
+				Tasks: []TaskRef{
+					{ID: "t1", Addressee: "platform", Request: "how many pods?"},
+					{ID: "t-old", Addressee: "platform", Request: "old"},
+					// A delegating turn: root, its child, the wake that answers.
+					{ID: "t2", Addressee: "platform", Request: "check the cluster", Children: []string{"c2"}},
+					{ID: "c2", Addressee: "cluster", Role: taskRoleChild, ParentTaskID: "t2"},
+					{ID: "w2", Addressee: "platform", Role: taskRoleWake, ParentTaskID: "c2"},
+				}},
 			"console:" + crTokenB:              {Key: "console:" + crTokenB, Owner: crPerson("bob"), LastActivity: now},
 			"console:" + "aaaa" + crTokenA[4:]: {Key: "console:aaaa" + crTokenA[4:], LastActivity: now}, // unowned
 			"slack:C1/1":                       {Key: "slack:C1/1", Owner: crPerson("alice")},           // not a console key
 		},
-		tasks: map[string]*lib.Task{"t1": {ID: "t1", State: lib.TaskState("completed"), FinalMessage: &lib.Message{Parts: []lib.Part{{Kind: "text", Text: "42"}}}}},
+		tasks: map[string]*lib.Task{
+			// As executors finish: the answer in the result artifact, the
+			// terminal message the executor's reason.
+			"t1": {ID: "t1", State: lib.TaskState("completed"), FinalMessage: &lib.Message{Parts: []lib.Part{{Kind: "text", Text: "reason: done"}}},
+				Artifacts: []lib.Artifact{{Name: lib.ArtifactResult, Parts: []lib.Part{{Kind: "text", Text: "4"}, {Kind: "text", Text: "2"}}}}},
+			"t2": {ID: "t2", State: lib.TaskState("completed"), Artifacts: []lib.Artifact{{Name: lib.ArtifactResult, Parts: []lib.Part{{Kind: "text", Text: "delegated to cluster"}}}}},
+			"w2": {ID: "w2", State: lib.TaskState("completed"), Artifacts: []lib.Artifact{{Name: lib.ArtifactResult, Parts: []lib.Part{{Kind: "text", Text: "all 3 nodes Ready"}}}}},
+		},
 	}
 	alice := keys.token(t, "alice", nil)
 
@@ -124,8 +138,21 @@ func TestTheConsoleReadsOnlyTheAskersOwnConversations(t *testing.T) {
 		t.Fatalf("alice's list = %+v, want her one console conversation alone", ans)
 	}
 	ans = consoleRead(context.Background(), keys.v, crPS, reader, lib.ConsoleReadTranscript, crAsk(t, lib.ConsoleReadAsk{Token: alice, Conversation: "console:" + crTokenA}))
-	if ans.Code != "" || len(ans.Transcript) != 2 || ans.Transcript[0].Ask != "how many pods?" || ans.Transcript[0].Answer != "42" || !ans.Transcript[1].Expired {
-		t.Fatalf("alice's transcript = %+v", ans)
+	if ans.Code != "" || len(ans.Transcript) != 3 {
+		t.Fatalf("alice's transcript = %+v, want her three turns and not the child or the wake", ans)
+	}
+	if e := ans.Transcript[0]; e.Ask != "how many pods?" || e.Answer != "42" {
+		t.Errorf("turn 1 = %+v, want the result artifact's text and not the reason", e)
+	}
+	if !ans.Transcript[1].Expired {
+		t.Errorf("turn 2 = %+v, want expired", ans.Transcript[1])
+	}
+	if e := ans.Transcript[2]; e.TaskID != "t2" || e.Ask != "check the cluster" || e.Answer != "all 3 nodes Ready" {
+		t.Errorf("the delegating turn = %+v, want the chain's last answer (the wake's)", e)
+	}
+	ans = consoleRead(context.Background(), keys.v, crPS, reader, lib.ConsoleReadConversation, crAsk(t, lib.ConsoleReadAsk{Token: alice, Conversation: "console:" + crTokenA}))
+	if ans.Conversation == nil || ans.Conversation.Turns != 3 {
+		t.Errorf("alice's conversation = %+v, want 3 turns", ans.Conversation)
 	}
 	for name, conv := range map[string]string{"bob's": "console:" + crTokenB, "unowned": "console:aaaa" + crTokenA[4:]} {
 		for _, op := range []string{lib.ConsoleReadConversation, lib.ConsoleReadTranscript} {
@@ -161,6 +188,10 @@ func TestTheConsoleReadRefusesWithoutAGoodToken(t *testing.T) {
 	ans := consoleRead(context.Background(), keys.v, crPS, reader, lib.ConsoleReadConversations, []byte(`{"token":"x","extra":1}`))
 	if ans.Code != lib.ConsoleReadMalformed {
 		t.Errorf("an ask with an unknown field: %+v, want malformed", ans)
+	}
+	ans = consoleRead(context.Background(), keys.v, crPS, reader, lib.ConsoleReadConversations, []byte(`{"token":"x"} {"token":"y"}`))
+	if ans.Code != lib.ConsoleReadMalformed {
+		t.Errorf("an ask with bytes after its object: %+v, want malformed", ans)
 	}
 }
 
@@ -217,8 +248,8 @@ func TestTheConsoleAdapterAttributesAFrameOnlyToAVerifiedToken(t *testing.T) {
 		t.Fatalf("a good token: ok=%v person=%q author=%q", ok, msg.ConsolePerson, msg.AuthorID)
 	}
 	msg, notice, ok := a.inbound(frame(other.token(t, "alice", nil)))
-	if ok || msg.ConsolePerson != "" || notice == "" {
-		t.Fatalf("a forged token: ok=%v person=%q notice=%q, want dropped with a notice", ok, msg.ConsolePerson, notice)
+	if ok || msg.ConsolePerson != "" || notice == "" || msg.Conversation != "console:"+crTokenA {
+		t.Fatalf("a forged token: ok=%v person=%q notice=%q conversation=%q, want dropped with a notice to its conversation", ok, msg.ConsolePerson, notice, msg.Conversation)
 	}
 	if bytes.Contains(logs.Bytes(), []byte(other.token(t, "alice", nil)[:20])) {
 		t.Error("the refused token reached the log")
@@ -261,5 +292,28 @@ func TestAVerifiedConsoleTurnOwnsItsConversationThroughTheTurnPath(t *testing.T)
 	rec, err := r.g.reg.Get(ctx, conv)
 	if err != nil || rec == nil || *rec.Owner != alice || len(rec.Tasks) != 1 {
 		t.Fatalf("after bob's turn: owner %v, tasks %d (err %v); want alice and one task", rec.Owner, len(rec.Tasks), err)
+	}
+}
+
+// A console conversation's owner survives "/new" on either route (#9208): the
+// record startFresh deletes comes back with the owner, so the next verified
+// turn on the key, by anyone, can't take it.
+func TestAConsoleOwnerSurvivesANewConversationOnEitherRoute(t *testing.T) {
+	t.Parallel()
+	for _, route := range []string{RouteSession, "platform"} {
+		r, _ := startRigWithSpawnerRoute(t, route)
+		ctx := context.Background()
+		key := "console:" + crTokenA
+		owner := crPerson("alice")
+		old := &SessionRecord{Key: key, Kind: "dm", Owner: owner, Tasks: []TaskRef{{ID: "t1"}}}
+		g := r.g
+		g.keepOptIn(ctx, old)
+		rec, err := g.reg.Get(ctx, key)
+		if err != nil || rec == nil || rec.Owner == nil || *rec.Owner != *owner || len(rec.Tasks) != 0 {
+			t.Fatalf("route %s: after /new the record is %+v (err %v), want alice still the owner and no turns", route, rec, err)
+		}
+		if route == RouteSession && !rec.SessionRouted {
+			t.Errorf("route %s: the kept record isn't on the session route, which the next mint would give it", route)
+		}
 	}
 }

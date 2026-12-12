@@ -1748,22 +1748,21 @@ func webConsoleServiceAccountName(agent *agentv1alpha1.PlatformAgent) string {
 // can create a pod running as that ServiceAccount in the agent's namespace
 // gets this principal: the same trust as creating a pod there.
 //
-// Publish-only on its two subjects and subscribed to nothing but its own
-// inbox. chat.console.*.in carries a console turn to the gateway's console
-// adapter; a2a.console.read.> carries a read request the gateway answers on
-// the requester's inbox. No a2a.> subscription and no JetStream or KV verb:
-// the console reads conversations through the gateway, which bounds each read
-// by the asker's tier, never off the bus itself.
+// Publish-only on its two subjects, and subscribed to the gateway's answers
+// (a2a.console.reply.>) and its own inbox. chat.console.*.in carries a console
+// turn to the gateway's console adapter; a2a.console.read.> carries a read ask
+// the gateway answers in a2a.console.reply.>. No a2a.> subscription and no
+// JetStream or KV verb: the console reads conversations through the gateway,
+// which bounds each read by the asker, never off the bus itself.
 //
 // Inert until the console dials the bus (#9208 step 4): the chart mounts the
-// token, but nothing reads it yet, and the gateway does not serve the read
-// route yet (step 2).
+// token, but nothing reads it yet.
 func webConsoleBusIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity {
 	return a2aIdentity{
 		user:    a2aWebConsoleBusUser,
 		account: a2aAccountConsole,
 		comment: "the web console server (a2a/cmd/web-console): console turns on chat.console.*.in and\n" +
-			"read requests on a2a.console.read.>, replies on its own inbox. No a2a.> subscription,\n" +
+			"read asks on a2a.console.read.>, answers on a2a.console.reply.>. No a2a.> subscription,\n" +
 			"no JetStream or KV verb.",
 		auth:           a2aAuthCallout,
 		serviceAccount: a2aServiceAccountName(ns, webConsoleServiceAccountName(agent)),
