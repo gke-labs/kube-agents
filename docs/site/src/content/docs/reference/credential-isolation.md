@@ -123,7 +123,7 @@ A gke read reply that reaches these two kinds, or names their group, is rewritte
 
 The broker applies the same rule to the `kubectl` it runs, for every caller. That is a profile worker's `kubectl` when the operator hasn't routed it through `<name>-kube-proxy`. A `get` or `wait` of the two kinds in `yaml` or `json` comes back with each value as `[REDACTED]`. A raw API path to them is refused by the broker's raw path rule.
 
-On these two kinds, a table runs with `--show-kind`. The broker withholds it if it has a column other than the two kinds' printer columns and the label columns of `--show-labels` and `-L`. The broker refuses `describe`, a `jsonpath`, `custom-columns` or template format, `--watch`, `--sort-by` on another field than name, namespace or creation time, `wait --for=jsonpath`, and arguments it can't read. Output it can't read, or that was cut short, is withheld.
+On these two kinds, a table runs with `--show-kind`. The broker withholds it if it has a column other than the two kinds' printer columns and the label columns of `--show-labels` and `-L`. The broker refuses `describe`, a `jsonpath`, `custom-columns` or template format, `--watch`, `--sort-by` on another field than name, namespace or creation time, `wait --for=jsonpath`, `-v` and `--vmodule`, and arguments it can't read. Output it can't read, or that was cut short, is withheld.
 
 With `spec.integration.teams.inbound` enabled, it names the Teams inbound receiver's ServiceAccount too, bound to `kubeagents-credential-proxy-teams-inbound` through `CREDENTIAL_PROXY_TEAMS_INBOUND_CALLERS`.
 

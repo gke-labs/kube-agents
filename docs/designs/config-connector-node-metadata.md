@@ -62,9 +62,11 @@ answers with a 502 Status (a watch ends with an ERROR event), as its Secret reda
 The broker's `kubectl` can't redact every form a read takes, so on these two kinds it refuses
 `describe`, output formats other than a table, `name`, `yaml`, `json` and (for `get`) `wide`,
 watches, `--sort-by` on a field other than name, namespace or creation time, `wait --for=jsonpath`,
-and arguments it can't read. A raw API path to them is already refused by the broker's raw path
-rule. Output it can't read, or that was cut short, is withheld: the command's output is replaced by
-a note.
+the verbosity flags `-v` and `--vmodule` (a verbose log prints each response whole), and arguments
+it can't read. It reads the arguments as kubectl's flag parser does, so the token after a flag that
+takes a value is that flag's value. A help request passes, since kubectl then reads nothing. A raw
+API path to them is already refused by the broker's raw path rule. Output it can't read, or that
+was cut short, is withheld: the command's output is replaced by a note.
 
 The rule is a list of two kinds. It is not a walk of every custom resource, and other Config
 Connector kinds pass unchanged.
