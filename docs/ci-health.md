@@ -1896,6 +1896,8 @@ run passes with is said the other way round: the verifier lists those in
 the lease and exports no traces; the one case that reads those traces,
 `observability-trace-latency-brokered`, runs in the nightly and fails its report
 check on such a cluster, while a presubmit run still passes the lease;
+`gke/host-autopilot`, a Standard host cluster, which serves and grades the lease
+on other capacity than the rest of the pool;
 `iam/compute-sweeper/missing`, which fails only the Compute plant sweep;
 `iam/platform-gsa/missing/calendar-mode-advice-role`, a project whose agent
 lacks the one permission only a nightly-only case exercises; and

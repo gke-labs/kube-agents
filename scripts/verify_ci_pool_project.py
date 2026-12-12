@@ -485,6 +485,23 @@ REPAIR_HOST_OTEL_SCOPE = (
     f"--managed-otel-scope={HOST_OTEL_SCOPE} (docs/ci-pool-projects.md section 2)"
 )
 FINDING_HOST_OTEL_SCOPE = "gke/host-otel-scope"
+# The host cluster must be Autopilot: scripts/provision_ci_pool_project.sh
+# writes no cluster_mode, so full-install builds its default, "autopilot", and
+# the eval install's settings assume it (hack/ci-deploy.sh sizes the
+# credential-proxy memory limit for Autopilot with bursting). A Standard host
+# grades a leased case on different capacity and shows the fleet-wide reads a
+# different host, so a result depends on which project Boskos hands out.
+# `value(autopilot.enabled)` prints this for an Autopilot cluster and nothing
+# for a Standard one. GKE cannot change a cluster's mode in place, so the
+# repair is a rebuild, which takes the cluster away first.
+HOST_AUTOPILOT_ENABLED = "True"
+FINDING_HOST_AUTOPILOT = "gke/host-autopilot"
+REPAIR_HOST_AUTOPILOT = (
+    f"{REPAIR_CONFIRM_PREFIX}GKE cannot change a cluster's mode in place: while Boskos holds the project, "
+    f"delete {HOST_CLUSTER} and recreate it as Autopilot (full-install's default cluster_mode) per "
+    "docs/ci-pool-projects.md section 2, then set the managed-OTel scope again (Terraform cannot); the recreate "
+    "issues a new api_server_key, so no run may hold the lease (section 8)"
+)
 # A missing Compute plant sweeper grant fails the hourly sweep, not a leased
 # run: the sweeper holds nothing an eval run uses.
 FINDING_COMPUTE_SWEEPER_MISSING = "iam/compute-sweeper/missing"
@@ -534,6 +551,9 @@ REPAIR_CALENDAR_MODE_ROLE_ENABLE = (
 # from the pool-state scan (health.py rule 3e), not from runs, so a nightly
 # red of that case on a project with only this finding is the case's record
 # and not a reason to reclassify.
+# A Standard host cluster is here too: an install on it serves and grades the
+# lease (three pool projects ran that way for months), so the finding is no
+# 403 or missing resource; what it costs is comparability across leases.
 # A missing Compute plant sweeper grant is here too: it fails only the sweep.
 # So is a project without the calendar-mode advice role, which serves the
 # presubmit in full: no case on the blocking roster runs `gcloud beta compute
@@ -545,6 +565,7 @@ REPAIR_CALENDAR_MODE_ROLE_ENABLE = (
 # whoever seats it to weigh, and moves this finding out of the set.
 LEASE_SILENT_FINDINGS = frozenset({
     FINDING_HOST_OTEL_SCOPE,
+    FINDING_HOST_AUTOPILOT,
     FINDING_COMPUTE_SWEEPER_MISSING,
     FINDING_PLATFORM_CALENDAR_MODE_ROLE,
 })
@@ -2811,9 +2832,9 @@ def check_artifact_registry(project_id: str, project_number: str, location: str 
 
 
 def check_gke_and_state(project_id: str) -> CheckResult:
-    """Verify the host cluster, its CMEK state and managed-OTel scope, the seeded clusters' names, and the state bucket.
+    """Verify the host cluster, its CMEK state, managed-OTel scope and Autopilot mode, the seeded clusters' names, and the state bucket.
 
-    Names, encryption and the host's telemetry scope only. Whether those clusters hold the planted fixtures is
+    Names, encryption and the host's telemetry scope and cluster mode only. Whether those clusters hold the planted fixtures is
     check_seeded_fleet_fixtures() below, and the two are far apart: an apply
     that created the clusters and died before the Kubernetes provider ran
     satisfies every assertion here.
@@ -2826,20 +2847,20 @@ def check_gke_and_state(project_id: str) -> CheckResult:
     clusters_checked = False
     bucket_checked = False
 
-    # name, encryption state and managed-OTel scope in one listing: a separate
+    # name, encryption state, managed-OTel scope and Autopilot mode in one listing: a separate
     # describe would need the cluster's location, which this call is what
     # would have told us.
     rc, out, err = run_cmd([
         "gcloud", "container", "clusters", "list",
         f"--project={project_id}",
-        "--format=value(name,databaseEncryption.state,managedOpentelemetryConfig.scope)",
+        "--format=value(name,databaseEncryption.state,managedOpentelemetryConfig.scope,autopilot.enabled)",
     ])
     if rc != 0:
         if not _record_unreadable(
             err,
             f"Failed listing clusters: {err.strip()}",
             f"Could not list the clusters in {project_id}, so neither the four expected clusters nor "
-            f"{HOST_CLUSTER}'s CMEK state and managed-OTel scope were checked",
+            f"{HOST_CLUSTER}'s CMEK state, managed-OTel scope and cluster mode were checked",
             details,
             warnings,
         ):
@@ -2848,13 +2869,14 @@ def check_gke_and_state(project_id: str) -> CheckResult:
         partial = next((line.strip() for line in err.splitlines() if PARTIAL_LISTING_RE.search(line)), err.strip())
         warnings.append(Unread(
             f"Could not list all the clusters in {project_id} ({partial}), so neither the four expected "
-            f"clusters nor {HOST_CLUSTER}'s CMEK state and managed-OTel scope were checked"
+            f"clusters nor {HOST_CLUSTER}'s CMEK state, managed-OTel scope and cluster mode were checked"
         ))
     else:
         clusters_checked = True
 
     encryption_by_cluster = {}
     otel_scope_by_cluster = {}
+    autopilot_by_cluster = {}
     if clusters_checked:
         for line in out.splitlines():
             if not line.strip():
@@ -2865,6 +2887,7 @@ def check_gke_and_state(project_id: str) -> CheckResult:
             fields = line.split("\t")
             encryption_by_cluster[fields[0]] = fields[1] if len(fields) > 1 else ""
             otel_scope_by_cluster[fields[0]] = fields[2] if len(fields) > 2 else ""
+            autopilot_by_cluster[fields[0]] = fields[3] if len(fields) > 3 else ""
 
         missing_clusters = EXPECTED_CLUSTERS - set(encryption_by_cluster)
         if missing_clusters:
@@ -2894,6 +2917,15 @@ def check_gke_and_state(project_id: str) -> CheckResult:
                     f"{HOST_OTEL_SCOPE}; an install on it finds no managed collector and exports no traces",
                     REPAIR_HOST_OTEL_SCOPE.format(project_id=project_id),
                 )
+            if autopilot_by_cluster[HOST_CLUSTER] != HOST_AUTOPILOT_ENABLED:
+                passed = False
+                _drift(
+                    details, findings, FINDING_HOST_AUTOPILOT,
+                    f"{HOST_CLUSTER} is a Standard cluster (autopilot.enabled is "
+                    f"'{autopilot_by_cluster[HOST_CLUSTER] or 'unset'}'), not Autopilot as full-install builds it; "
+                    "a case leased here grades on other capacity than on the rest of the pool",
+                    REPAIR_HOST_AUTOPILOT,
+                )
 
     # `buckets describe` needs storage.buckets.get, which `storage ls` does not,
     # so this is the call most likely to be refused for a caller who can see the
@@ -2916,11 +2948,11 @@ def check_gke_and_state(project_id: str) -> CheckResult:
     if not passed:
         message = "GKE/state resources missing"
     elif clusters_checked and bucket_checked:
-        message = f"All {len(EXPECTED_CLUSTERS)} clusters ({', '.join(sorted(EXPECTED_CLUSTERS))}), CMEK, managed-OTel scope, and state bucket present"
+        message = f"All {len(EXPECTED_CLUSTERS)} clusters ({', '.join(sorted(EXPECTED_CLUSTERS))}), CMEK, managed-OTel scope, Autopilot mode, and state bucket present"
     else:
         verified = []
         unchecked = []
-        (verified if clusters_checked else unchecked).append("clusters, CMEK and managed-OTel scope")
+        (verified if clusters_checked else unchecked).append("clusters, CMEK, managed-OTel scope and Autopilot mode")
         (verified if bucket_checked else unchecked).append("state bucket")
         prefix = f"{'; '.join(verified)} present; " if verified else ""
         message = f"{prefix}{'; '.join(unchecked)} not checked"
