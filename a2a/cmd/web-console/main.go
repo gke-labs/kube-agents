@@ -56,7 +56,9 @@ limitations under the License.
 // (activity.go) returns the text of an event triage, scheduled check or
 // console session, and refuses every other session, Slack and Google Chat
 // included. GET /api/channels/{name}/posts (channels.go) lists the event
-// triage sessions as #alerts and the scheduled checks as #scheduled.
+// triage sessions as #alerts and the scheduled checks as #scheduled, and
+// GET /api/channels/{name}/stream pushes live Server-Sent Events when posts,
+// pipeline stages, traces, or PR links change.
 // GET /api/scope (scope.go) enriches the gateway's fleet scope snapshot with
 // cluster connectivity outcomes, Event Watcher status, and the next scheduled
 // daily fleet audit.
@@ -75,6 +77,7 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -151,9 +154,9 @@ const (
 	shutdownTimeout      = 5 * time.Second
 	probeTimeout         = 3 * time.Second
 	sessionCreateTimeout = 15 * time.Second
-	sessionListTimeout   = 10 * time.Second
-	messagesTimeout      = 10 * time.Second
-	sessionLookupTimeout = 10 * time.Second
+	sessionListTimeout   = 20 * time.Second
+	messagesTimeout      = 30 * time.Second
+	sessionLookupTimeout = 20 * time.Second
 
 	// defaultDelegationPollInterval is how often runTurn polls session
 	// messages while waiting for a kanban_create card filed during the turn
@@ -521,7 +524,9 @@ type server struct {
 	model        modelCache
 	fetchModel   func(ctx context.Context, baseURL string) (modelInfo, error)
 
-	summaries summaryCache
+	summaries      summaryCache
+	channelCacheMu sync.Mutex
+	channelCache   map[string]channelSnapshotEntry
 
 	// kube reads the Kubernetes API for /api/environment and the
 	// PlatformAgent's usage totals for /api/insights; nil when the pod has no
@@ -598,6 +603,7 @@ func (s *server) routes() http.Handler {
 	mux.Handle("GET /api/sessions/{id}/messages", s.requireLocalHost(http.HandlerFunc(s.handleSessionMessages)))
 	mux.Handle("GET /api/sessions/{id}/transcript", s.requireLocalHost(http.HandlerFunc(s.handleTranscript)))
 	mux.Handle("GET /api/channels/{name}/posts", s.requireLocalHost(http.HandlerFunc(s.handleChannelPosts)))
+	mux.Handle("GET /api/channels/{name}/stream", s.requireLocalHost(http.HandlerFunc(s.handleChannelStream)))
 	mux.Handle("GET /api/insights", s.requireLocalHost(http.HandlerFunc(s.handleInsights)))
 	mux.Handle("GET /api/scope", s.requireLocalHost(http.HandlerFunc(s.handleScope)))
 	mux.Handle("GET /api/repositories", s.requireLocalHost(http.HandlerFunc(s.handleRepositoriesGet)))
@@ -616,7 +622,43 @@ func (s *server) routes() http.Handler {
 	mux.Handle("POST /api/assist", s.requireLocalHost(s.requireConsoleRequest(http.HandlerFunc(s.handleAssist))))
 	mux.Handle("POST /api/chat", s.requireLocalHost(s.requireConsoleRequest(http.HandlerFunc(s.handleChat))))
 	mux.Handle("POST /api/chat/stream", s.requireLocalHost(s.requireConsoleRequest(http.HandlerFunc(s.handleChatStream))))
-	return denyFraming(mux)
+	return gzipResponses(denyFraming(mux))
+}
+
+type gzipResponseWriter struct {
+	http.ResponseWriter
+	gz *gzip.Writer
+}
+
+func (g *gzipResponseWriter) Write(b []byte) (int, error) {
+	return g.gz.Write(b)
+}
+
+func (g *gzipResponseWriter) Flush() {
+	_ = g.gz.Flush()
+	if f, ok := g.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (g *gzipResponseWriter) Unwrap() http.ResponseWriter {
+	return g.ResponseWriter
+}
+
+// gzipResponses compresses non-streaming HTTP responses when the client accepts gzip.
+func gzipResponses(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/stream") || !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		w.Header().Add("Vary", "Accept-Encoding")
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Del("Content-Length")
+		gz := gzip.NewWriter(w)
+		defer gz.Close()
+		next.ServeHTTP(&gzipResponseWriter{ResponseWriter: w, gz: gz}, r)
+	})
 }
 
 // denyFraming stops any other page from loading the console in a frame.
