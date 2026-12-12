@@ -4509,14 +4509,21 @@ class A3TheScheduleWriterChecksTheCallerItself(unittest.TestCase):
         self.assertIn("schedule_tool.not_available(", body, "no answer from the relay no longer fails closed")
 
     def test_A3_the_gateway_may_create_update_and_delete_schedules_only_for_the_writer(self) -> None:
-        """Its Role's AgentSchedule writes are create, update and delete, only where run claims are on and a broker can relay."""
+        """Update and delete only where run claims are on and a broker can relay; create only with the creator policy's uid besides."""
         body = h.go_function_body(h.text("a2a_gateway_role"), "buildA2AGatewayRole")
         rules = re.findall(r'Resources:\s*\[\]string\{"agentschedules"\},\s*Verbs:\s*\[\]string\{([^}]*)\}', body)
         verbs = sorted({v.strip().strip('"') for r in rules for v in r.split(",") if v.strip()})
-        self.assertEqual(["create", "delete", "get", "list", "update", "watch"], verbs, "the gateway's AgentSchedule verbs")
-        write = body.index('Verbs:     []string{"create", "update", "delete"}')
+        self.assertEqual(["delete", "get", "list", "update", "watch"], verbs, "the gateway Role's AgentSchedule verbs")
+        write = body.index('Verbs:     []string{"update", "delete"}')
         self.assertIn("scheduleWriterRendered(agent)", body[max(0, write - 400):write],
                       "the gateway's schedule writes are granted without the schedule writer's condition")
+        create = re.sub(r"\s+", " ", h.go_function_body(h.text("a2a_gateway_role"), "withA2AGatewayScheduleCreate"))
+        self.assertIn('if creatorPolicyUID == "" || !AgentSchedulesEnabled() || !scheduleWriterRendered(agent) { return role }', create,
+                      "create on AgentSchedules is granted without the creator policy's uid")
+        self.assertIn('Verbs: []string{"create"}', create)
+        uid = re.sub(r"\s+", " ", h.go_function_body(h.text("a2a_gateway_role"), "agentScheduleCreatorPolicyUID"))
+        self.assertIn("!creatorPolicyTakesRunners(&policy)", uid,
+                      "the uid, and with it create, is handed out under a policy that lets no gateway stamp a creator")
         cond = re.sub(r"\s+", " ", h.go_function_body(h.text("a2a_gateway_role"), "scheduleWriterRendered"))
         self.assertIn("return runClaimsDecide(agent).on && a2aSessionClusterViewEnabled(agent)", cond,
                       "the schedule writer's condition no longer needs both run claims and a broker that relays")

@@ -1105,6 +1105,16 @@ MUTATIONS: list[Mutation] = [
         "person's confirm",
     ),
     Mutation(
+        "A3-schedule-gateway-create-without-the-uid",
+        "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
+        ("\tif creatorPolicyUID == \"\" || !AgentSchedulesEnabled() || !scheduleWriterRendered(agent) {\n",
+         "\tif !AgentSchedulesEnabled() || !scheduleWriterRendered(agent) {\n"),
+        "test_A3_the_gateway_may_create_update_and_delete_schedules_only_for_the_writer",
+        "grant the gateway create on AgentSchedules with no creator policy in "
+        "place -- a create whose stamp counts for nothing, or one admission "
+        "would refuse",
+    ),
+    Mutation(
         "A3-schedule-writer-ignores-revocation",
         "a2a/gateway/schedule_writer.go",
         ("\t\tif cred := rec.Tasks[i].SessionCredential; cred == nil || cred.ID != c.ID {\n",
@@ -1151,8 +1161,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-schedule-gateway-may-patch-schedules",
         "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
-        ("\t\t\t\tVerbs:     []string{\"create\", \"update\", \"delete\"},\n",
-         "\t\t\t\tVerbs:     []string{\"create\", \"update\", \"delete\", \"patch\"},\n"),
+        ("\t\t\t\tVerbs:     []string{\"update\", \"delete\"},\n",
+         "\t\t\t\tVerbs:     []string{\"update\", \"delete\", \"patch\"},\n"),
         "test_A3_the_gateway_may_create_update_and_delete_schedules_only_for_the_writer",
         "let the gateway patch AgentSchedules -- a write the schedule tool's "
         "code paths don't take, and that no test holds to the creator rules",

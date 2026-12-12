@@ -857,7 +857,11 @@ SOURCES: dict[str, Source] = {
     # The gateway's Role, whose AgentSchedule grant the writer acts under.
     "a2a_gateway_role": Source(
         "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
-        ("func buildA2AGatewayRole(",),
+        (
+            "func buildA2AGatewayRole(",
+            "func withA2AGatewayScheduleCreate(",
+            "func (r *PlatformAgentReconciler) agentScheduleCreatorPolicyUID(",
+        ),
     ),
     "a2a_session_revocations": Source(
         "k8s-operator/internal/controller/credential_proxy_session_revocations.go",
