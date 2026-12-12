@@ -65,6 +65,8 @@ import report_status  # noqa: E402
 _spec = importlib.util.spec_from_file_location("project_review_fixture", STACK / "project_review_fixture.py")
 fixture = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(fixture)
+WRITE_NOTE = fixture.write_note
+REPLACE = fixture.os.replace
 
 
 def planner_state():
@@ -183,6 +185,75 @@ def test_a_note_naming_another_directory_removes_nothing(store):
             fixture.teardown(MARK)
         assert snapshot(store) == during
         assert note_path.is_file()
+
+
+def fail_moves_into(target_dir: Path, kind: str, monkeypatch):
+    """os.replace in the fixture raises for `kind`'s move into `target_dir`; other moves and the note's writes work."""
+    real = fixture.os.replace
+
+    def replace(src, dst):
+        if Path(dst).parent == target_dir and Path(dst).name == kind:
+            raise OSError("injected: the move failed")
+        return real(src, dst)
+
+    monkeypatch.setattr(fixture.os, "replace", replace)
+
+
+@pytest.mark.parametrize("kind", fixture.KINDS)
+def test_a_move_that_failed_leaves_the_original_where_it_was(store, monkeypatch, kind):
+    # The kinds moved before it come back; it and the kinds after it were never moved.
+    earlier_runs(store)
+    before = snapshot(store)
+    fail_moves_into(Path(fixture.ASIDE_ROOT) / MARK, kind, monkeypatch)
+    with pytest.raises(OSError, match="injected"):
+        fixture.seed(audit_report, MARK, None, NOW)
+    monkeypatch.setattr(fixture.os, "replace", REPLACE)
+    fixture.teardown(MARK)
+    assert snapshot(store) == before
+    assert not list(Path(fixture.ASIDE_ROOT).iterdir())
+
+
+def test_a_seed_that_stopped_before_its_note_leaves_no_hold(store, monkeypatch):
+    earlier_runs(store)
+    before = snapshot(store)
+    monkeypatch.setattr(fixture, "write_note", lambda *a: (_ for _ in ()).throw(OSError("injected: no note")))
+    with pytest.raises(OSError, match="injected"):
+        fixture.seed(audit_report, MARK, None, NOW)
+    assert (Path(fixture.ASIDE_ROOT) / MARK).is_dir()
+    monkeypatch.setattr(fixture, "write_note", WRITE_NOTE)
+    fixture.teardown(MARK)
+    assert snapshot(store) == before
+    assert not list(Path(fixture.ASIDE_ROOT).iterdir())
+    fixture.seed(audit_report, MARK, None, NOW)
+    fixture.teardown(MARK)
+    assert snapshot(store) == before
+
+
+def test_state_directories_a_seed_made_before_it_stopped_are_removed(store, monkeypatch):
+    real = fixture.os.mkdir
+    made = []
+
+    def mkdir(path, *args):
+        if made:
+            raise OSError("injected: the second directory failed")
+        real(path, *args)
+        if Path(path).is_relative_to(store):
+            made.append(path)
+
+    monkeypatch.setattr(fixture.os, "mkdir", mkdir)
+    with pytest.raises(OSError, match="injected"):
+        fixture.seed(audit_report, MARK, LINKS, NOW)
+    assert made
+    monkeypatch.setattr(fixture.os, "mkdir", real)
+    fixture.teardown(MARK)
+    assert snapshot(store) == {}
+    assert not list(Path(fixture.ASIDE_ROOT).iterdir())
+
+
+def test_a_store_name_with_the_listeners_separator_is_one_segment():
+    assert fixture.SEGMENT_RE.match("group%2Fproject")
+    for name in ("group%2fproject", "group%project", "..", ".", "a/b"):
+        assert not fixture.SEGMENT_RE.match(name), name
 
 
 def test_another_marks_teardown_changes_nothing(store):
