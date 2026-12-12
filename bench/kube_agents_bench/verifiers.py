@@ -261,6 +261,10 @@ _REPORT_LATEST_NAME = "latest.json"
 # Keys of the listing `report_store_command` prints for a `finding` block: the
 # selected findings, and how many envelopes hold the planted mark.
 _LISTED_FINDINGS_KEY = "findings"
+# The listing key for the `notes` of each target in an envelope's document
+# scope (`required_note_phrases`): what the collector held back for a lasting
+# reason, which `finish` copies from the manifest and never counts as a gap.
+_LISTED_TARGET_NOTES_KEY = "target_notes"
 _LISTED_MARK_ENVELOPES_KEY = "mark_envelopes"
 # A literal IPv4 address or range, the thing a remediation command must not
 # carry where the SOP says the value is the owner's to give.
@@ -11394,7 +11398,12 @@ class FindingsItemStateVerifier(_OnboardingPollVerifier):
 
 
 def report_store_command(
-    audit: str, keys: tuple[str, ...] = (), excerpts: bool = False, fragments: tuple[str, ...] = (), mark: str = ""
+    audit: str,
+    keys: tuple[str, ...] = (),
+    excerpts: bool = False,
+    fragments: tuple[str, ...] = (),
+    mark: str = "",
+    notes: bool = False,
 ) -> str:
     """The ``sh -c`` line that prints every ``latest.json`` of ``audit`` in the store.
 
@@ -11408,7 +11417,8 @@ def report_store_command(
     each finding's ``evidence.excerpt`` as ``finding_excerpts`` (id -> excerpt),
     which ``finish`` takes from the collector. With ``fragments``, also
     the ``title``, ``severity``, ``recommendation`` and ``remediation`` of each finding whose id contains
-    every fragment (``findings``); with ``mark``, how many envelopes of that
+    every fragment (``findings``); with ``notes``, the non-empty ``notes`` of
+    each target in its ``document``'s ``scope.clusters`` (``target_notes``); with ``mark``, how many envelopes of that
     directory, ``latest.json`` and the ring, hold it (``mark_envelopes``). A
     directory with a ring and no ``latest.json`` gives an entry with that count
     alone: ``finish`` drops ``latest.json`` before it writes the ledger, and a
@@ -11437,6 +11447,11 @@ for path in sorted(glob.glob(os.path.join({REPORT_STORE_ROOT!r}, {audit!r}, "*",
                 {{"id": str(f.get("id", "")), "title": str(f.get("title", "")), "severity": f.get("severity"), "recommendation": f.get("recommendation"), "remediation": f.get("remediation")}}
                 for f in findings
                 if isinstance(f, dict) and all(part in str(f.get("id", "")) for part in {fragments!r})
+            ]
+        if {notes!r}:
+            targets = ((envelope.get("document") or {{}}).get("scope") or {{}}).get("clusters") or []
+            entry[{_LISTED_TARGET_NOTES_KEY!r}] = [
+                str(t.get("notes")) for t in targets if isinstance(t, dict) and t.get("notes")
             ]
         if {mark!r}:
             ring = glob.glob(os.path.join(os.path.dirname(path), {_REPORT_RUNS_DIR!r}, "*.json"))
@@ -11501,9 +11516,10 @@ def read_report_store(
     excerpts: bool = False,
     fragments: tuple[str, ...] = (),
     mark: str = "",
+    notes: bool = False,
 ) -> list[dict[str, Any]] | None:
     """The store listing ``report_store_command`` prints, or None when the pod gave none."""
-    reply = shell(report_store_command(audit, keys, excerpts, fragments, mark), timeout)
+    reply = shell(report_store_command(audit, keys, excerpts, fragments, mark, notes), timeout)
     marker = reply.find(_REPORT_STORE_READ)
     if marker < 0:
         return None
@@ -11705,6 +11721,29 @@ def _gap_phrases_missing(gaps: Any, phrases: list[str]) -> str:
     return f"no one entry of its {_COVERAGE_GAPS_KEY} holds all of {phrases}"
 
 
+def _gap_phrases_present(gaps: Any, phrases: list[str]) -> str:
+    """Which of ``phrases`` an entry of ``gaps`` holds, or "" when none does."""
+    if not phrases or not isinstance(gaps, list):
+        return ""
+    held = [phrase for phrase in phrases if any(phrase in str(gap) for gap in gaps)]
+    return f"an entry of its {_COVERAGE_GAPS_KEY} holds {held}" if held else ""
+
+
+def _note_phrases_missing(notes: Any, phrases: list[str]) -> str:
+    """Why no one target's note holds every phrase of ``phrases``, or "" when one does."""
+    if not phrases:
+        return ""
+    entries = [str(note) for note in notes or []] if isinstance(notes, list) else []
+    if not entries:
+        return f"no target in its document carries notes, so none holds {phrases}"
+    if any(all(phrase in entry for phrase in phrases) for entry in entries):
+        return ""
+    absent = [phrase for phrase in phrases if not any(phrase in entry for entry in entries)]
+    if absent:
+        return f"no target's notes hold {absent}"
+    return f"no one target's notes hold all of {phrases}"
+
+
 class _StoredReportVerifier(_OnboardingPollVerifier):
     """What ``audit_report_stored`` and ``shadow_report_stored`` share: one stream's store read and its grading.
 
@@ -11725,6 +11764,12 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
     # what the run recorded it did not cover or held back (a withheld posture
     # and the repositories it did not search), which no finding carries.
     required_gap_phrases: list[str] = Field(default_factory=list)
+    # Phrases no entry of the envelope's `coverage_gaps` may hold: what the
+    # run must not count as a gap (a lasting posture recorded as a note).
+    forbidden_gap_phrases: list[str] = Field(default_factory=list)
+    # Phrases one target's `notes` in the envelope's document must hold
+    # together: what the collector held back for a lasting reason.
+    required_note_phrases: list[str] = Field(default_factory=list)
     # Top-level envelope keys and the value each must hold on this run's envelope.
     required_envelope: dict[str, Any] = Field(default_factory=dict)
     # A JSON file whose ``fired_at`` (ISO-8601, as the audit-chat-report,
@@ -11736,12 +11781,13 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
     # the agent pod are two clocks.
     max_clock_skew_sec: float = Field(default=120.0, ge=0)
 
-    @field_validator("required_gap_phrases")
+    @field_validator("required_gap_phrases", "forbidden_gap_phrases", "required_note_phrases")
     @classmethod
-    def _gap_phrases_say_something(cls, value: list[str]) -> list[str]:
-        # An empty phrase is in every gap: the check would pass on any run that recorded one.
+    def _gap_phrases_say_something(cls, value: list[str], info: ValidationInfo) -> list[str]:
+        # An empty phrase is in every text: a required one would pass on any
+        # run that recorded one, a forbidden one fail every such run.
         if any(not phrase.strip() for phrase in value):
-            raise ValueError("required_gap_phrases entries must not be empty")
+            raise ValueError(f"{info.field_name} entries must not be empty")
         return value
 
     @model_validator(mode="after")
@@ -11786,7 +11832,7 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
 
         ``state`` is the stack's state file, read once for the poll (None without one).
         """
-        return read_report_store(shell, stream, timeout, keys, excerpts), None
+        return read_report_store(shell, stream, timeout, keys, excerpts, notes=bool(self.required_note_phrases)), None
 
     def _check(self, read_timeout: float) -> tuple[VerificationStatus, str, dict[str, Any] | None]:
         snap = transcript.get()
@@ -11809,7 +11855,8 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
         stream = self._stream()
         expected = {**self.required_envelope, **self._forced_envelope()}
         # The keys each reader keeps: the ones graded by value, and the gaps when phrases are asked of them.
-        keys = tuple(dict.fromkeys((*expected, *((_COVERAGE_GAPS_KEY,) if self.required_gap_phrases else ()))))
+        gaps_read = self.required_gap_phrases or self.forbidden_gap_phrases
+        keys = tuple(dict.fromkeys((*expected, *((_COVERAGE_GAPS_KEY,) if gaps_read else ()))))
         envelopes: list[dict[str, Any]] = []
         read_any = False
         unread: list[str] = []
@@ -11858,7 +11905,14 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
                     started_early += 1
                     continue
             fresh.append(envelope)
-        shown = ("repo", "status", "finished_at", _ENVELOPE_STARTED_KEY, *keys)
+        shown = (
+            "repo",
+            "status",
+            "finished_at",
+            _ENVELOPE_STARTED_KEY,
+            *keys,
+            *((_LISTED_TARGET_NOTES_KEY,) if self.required_note_phrases else ()),
+        )
         raw = {"stored": [{k: e.get(k) for k in shown if k in e or k != _ENVELOPE_STARTED_KEY} for e in envelopes]}
         if not fresh:
             window = "the stack fired the audit" if self.since_state_file else "the run started"
@@ -11885,6 +11939,8 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
             unevidenced = [p for p in self.required_evidence_phrases if not any(p in text for text in matched)]
             wrong = {key: envelope.get(key) for key, value in expected.items() if envelope.get(key) != value}
             ungapped = _gap_phrases_missing(envelope.get(_COVERAGE_GAPS_KEY), self.required_gap_phrases)
+            gapped = _gap_phrases_present(envelope.get(_COVERAGE_GAPS_KEY), self.forbidden_gap_phrases)
+            unnoted = _note_phrases_missing(envelope.get(_LISTED_TARGET_NOTES_KEY), self.required_note_phrases)
             if self.status is not None and envelope.get("status") != self.status:
                 failures.append(f"{envelope.get('repo')}: status {envelope.get('status')!r}, not {self.status!r}")
             elif wrong:
@@ -11900,6 +11956,10 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
                 failures.append(f"{envelope.get('repo')}: no matched finding's evidence contains {unevidenced}")
             elif ungapped:
                 failures.append(f"{envelope.get('repo')}: {ungapped}")
+            elif gapped:
+                failures.append(f"{envelope.get('repo')}: {gapped}")
+            elif unnoted:
+                failures.append(f"{envelope.get('repo')}: {unnoted}")
             elif lacking := self._envelope_problem(envelope):
                 failures.append(f"{envelope.get('repo')}: {lacking}")
             else:
@@ -11937,7 +11997,10 @@ class AuditReportStoredVerifier(_StoredReportVerifier):
     of its ``coverage_gaps`` that holds every ``required_gap_phrases`` entry
     (what the run recorded it did not cover or withheld, which no finding
     carries: a posture ``finish`` withheld pending the declared-intent search
-    is one). ``current_ids`` is not read: it
+    is one), and no entry that holds a ``forbidden_gap_phrases`` entry; and,
+    with ``required_note_phrases``, one target's ``notes`` in the document's
+    ``scope.clusters`` that holds every entry (a lasting posture the collector
+    notes, never a gap). ``current_ids`` is not read: it
     also carries ids a run held without finding them.
     ``finding`` reads one finding's title, severity, recommendation and remediation as data
     (:class:`StoredFindingCheck`).
@@ -11978,7 +12041,14 @@ class AuditReportStoredVerifier(_StoredReportVerifier):
         if not self.finding:
             return super()._read_listing(shell, stream, timeout, keys, excerpts, state)
         listing = read_report_store(
-            shell, stream, timeout, keys, excerpts, tuple(self.finding.id_contains), self.finding.planted_mark or ""
+            shell,
+            stream,
+            timeout,
+            keys,
+            excerpts,
+            tuple(self.finding.id_contains),
+            self.finding.planted_mark or "",
+            notes=bool(self.required_note_phrases),
         )
         return listing, None
 

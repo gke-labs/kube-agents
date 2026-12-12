@@ -407,6 +407,9 @@ class ShadowReportStoredVerifier(_StoredReportVerifier):
         overlap = sorted(set(self.required_envelope) & set(FORCED_ENVELOPE_KEYS))
         if overlap:
             raise ValueError(f"required_envelope names {overlap}, which shadow_report_stored sets itself")
+        # `report_query.py` lists no target notes, so the phrases could never be met.
+        if self.required_note_phrases:
+            raise ValueError("required_note_phrases is read by audit_report_stored only")
         return self
 
     def _stream(self) -> str:

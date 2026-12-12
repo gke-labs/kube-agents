@@ -1275,6 +1275,9 @@ _FLEET_MEMBERSHIP_READER_ROLE = "membership-reader"
 _FLEET_MEMBERSHIP_API_GROUP = "hub.gke.io"
 _FLEET_MEMBERSHIP_RESOURCE = "memberships"
 _READ_ONLY_VERBS = frozenset({"get", "list", "watch"})
+# How many bindings, and how many hidden workloads, a §2.14 set-aside note
+# names before it gives a count for the rest, so the line stays readable.
+_SET_ASIDE_NAMES_SHOWN = 5
 # The same finding on a cluster where a group binding grants every
 # ServiceAccount a read of its own fleet membership and the check treated that
 # read as no grant (`_is_fleet_membership_reader`). It says what it set aside.
@@ -10102,7 +10105,7 @@ def _is_fleet_membership_reader(role_ref: dict, context: dict) -> bool:
     return True
 
 
-def _sa_groups_granted(context: dict) -> tuple[bool, set[str], list[str]]:
+def _sa_groups_granted(context: dict) -> tuple[list[str], dict[str, list[str]], list[str]]:
     """Which ServiceAccounts this cluster grants something by group.
 
     §2.14's whole claim is "no binding grants this ServiceAccount anything",
@@ -10112,11 +10115,14 @@ def _sa_groups_granted(context: dict) -> tuple[bool, set[str], list[str]]:
     browsable -- and on such a cluster every finding this check could emit
     would be false.
 
-    Returns `(universal, namespaces, fleet_reads)`: `universal` when a group in
-    `_UNIVERSAL_SA_GROUPS` is granted anything, which covers every
-    ServiceAccount; `namespaces` for each `system:serviceaccounts:<ns>` group
-    granted anything, which covers only the ServiceAccounts in `<ns>` -- one
+    Returns `(universal, namespaces, fleet_reads)`: `universal` names each
+    binding (`Kind/[namespace/]name`) that grants a group in
+    `_UNIVERSAL_SA_GROUPS` anything, which covers every ServiceAccount, and is
+    empty when none does; `namespaces` maps each `<ns>` whose
+    `system:serviceaccounts:<ns>` group is granted anything to the bindings
+    that grant it, which covers only the ServiceAccounts in `<ns>` -- one
     namespace's grant must not silence the check for the rest of the cluster.
+    The names are what `_unbound_sa_set_aside` writes into the manifest's `notes`.
     `fleet_reads` names each ClusterRoleBinding of GKE's fleet membership read
     grant to one of the universal groups that was set aside
     (`_is_fleet_membership_reader`), so a finding can say what the check did
@@ -10129,62 +10135,100 @@ def _sa_groups_granted(context: dict) -> tuple[bool, set[str], list[str]]:
     (`_is_fleet_membership_reader`): counted, it silenced the check on every
     fleet member.
     """
-    universal = False
-    namespaces: set[str] = set()
+    universal: set[str] = set()
+    namespaces: dict[str, set[str]] = {}
     fleet_reads: set[str] = set()
     for binding in (context.get("clusterrolebindings") or []) + (context.get("rolebindings") or []):
         role_ref = binding.get("roleRef") or {}
         if role_ref.get("name") in _BASELINE_AUTHENTICATED_ROLES:
             continue
         fleet_read = _is_fleet_membership_reader(role_ref, context)
+        meta = binding.get("metadata") or {}
+        ns_part = f"{meta['namespace']}/" if meta.get("namespace") else ""
+        ref = f"{binding.get('kind')}/{ns_part}{meta.get('name')}"
         for subject in binding.get("subjects") or []:
             if subject.get("kind") != "Group":
                 continue
             name = subject.get("name") or ""
             if fleet_read and binding.get("kind") == "ClusterRoleBinding" and name in _UNIVERSAL_SA_GROUPS:
-                fleet_reads.add(f"ClusterRoleBinding/{(binding.get('metadata') or {}).get('name')}")
+                fleet_reads.add(ref)
             elif name in _UNIVERSAL_SA_GROUPS:
-                universal = True
+                universal.add(ref)
             elif name.startswith(_SA_NAMESPACE_GROUP_PREFIX):
-                namespaces.add(name[len(_SA_NAMESPACE_GROUP_PREFIX):])
-    return universal, namespaces, sorted(fleet_reads)
+                namespaces.setdefault(name[len(_SA_NAMESPACE_GROUP_PREFIX):], set()).add(ref)
+    return sorted(universal), {ns: sorted(refs) for ns, refs in namespaces.items()}, sorted(fleet_reads)
 
 
-def check_unbound_sa_automount(context: dict) -> list[dict]:
-    """§2.14 -- a token mounted for a ServiceAccount nothing has granted.
+def _name_first(refs: list[str]) -> str:
+    """The first `_SET_ASIDE_NAMES_SHOWN` names, then a count of the rest."""
+    shown = ", ".join(refs[:_SET_ASIDE_NAMES_SHOWN])
+    more = len(refs) - _SET_ASIDE_NAMES_SHOWN
+    return f"{shown} and {more} more" if more > 0 else shown
 
-    §2.7 covers the `default` ServiceAccount and stops there, which was the
-    right scope when it was written and is no longer where the shape lives. A
-    chart that follows current practice creates a ServiceAccount of its own,
-    so `serviceAccountName` is set and §2.7 goes quiet -- and then most charts
-    bind that ServiceAccount to nothing, because the workload never calls the
-    API server, and leave `automountServiceAccountToken` alone, because it
-    defaults to on. The result is a credential in the container filesystem
-    that exists for no reason, on a workload §2.7 by construction cannot see.
 
-    The unbound test is what makes this safe to open a pull request against.
-    "This workload does not use its token" is not readable from a manifest and
-    a finding asserting it is one an owner can refute from memory, which is
-    why §2.7's impact sentence deliberately does not claim it. "Nothing has
-    granted this ServiceAccount anything" is a different statement: it is
-    provable from the RBAC dump, and it means the API server gives the token
-    nothing. It does not prove that nothing else reads the token: an external
-    verifier that reviews it with its own identity -- Vault's `kubernetes`
-    auth method, fed by the Vault Agent injector's sidecar -- needs no binding
-    here. The injector announces itself on the pod template, so that case is
-    skipped; any other such consumer is what the remediation's `risk` tells
-    the reviewer to rule out.
+def _name_hidden(workloads: list[dict]) -> str:
+    """How many workloads a set-aside hid, and the first of them."""
+    noun = "workload" if len(workloads) == 1 else "workloads"
+    refs = [f"{wl['kind']}/{wl['ns']}/{wl['name']}" for wl in workloads]
+    return f"it hid {len(workloads)} {noun}: {_name_first(refs)}"
 
-    An explicit projected `serviceAccountToken` volume is unaffected by
-    `automountServiceAccountToken` and is therefore not an exclusion: a
-    workload federating to an external audience through its own declared
-    volume keeps working across this fix (the Vault Agent sidecar reads the
-    default mount, hence the skip above). GKE Workload Identity likewise reaches Google Cloud
-    through the metadata server rather than this token.
+
+def _unbound_sa_set_aside(context: dict) -> str:
+    """The manifest `notes` sentence for what §2.14 set aside on this cluster.
+
+    Without it a cluster where a broad group grant silenced the check and a
+    clean cluster read the same: no candidate, and a command recorded as run.
+
+    A grant to a group covering every ServiceAccount (`_sa_groups_granted`'s
+    `universal`) sets the check aside for the cluster; a
+    `system:serviceaccounts:<ns>` grant, for that namespace. The sentence
+    names the bindings and the workloads the check would otherwise have
+    reported, and is empty when the grant hid none.
+
+    A note, not a coverage gap: such a grant is a lasting posture, and as a
+    gap it would hold every run partial and stop `finish` resolving any
+    finding in the stream for as long as it stands. The check did run, so
+    an open 2.14 finding on the cluster resolves: with the grant in place
+    its claim that nothing grants the ServiceAccount anything no longer
+    holds.
     """
-    universal, granted_namespaces, fleet_reads = _sa_groups_granted(context)
+    universal, granted_namespaces, _ = _sa_groups_granted(context)
+    shielded = [wl for wl, _ in _unbound_sa_workloads(context, granted_namespaces={})]
     if universal:
-        return []
+        if not shielded:
+            return ""
+        verb = "grants" if len(universal) == 1 else "grant"
+        return (
+            f"§2.14 (unbound-sa-automount) was set aside: {_name_first(universal)} {verb} a role "
+            "to every ServiceAccount by group, so the check's claim that nothing has granted a "
+            f"ServiceAccount anything is false on this cluster; {_name_hidden(shielded)}. The "
+            "note goes when the grant does, or once each of these workloads turns its token "
+            "off or gets a binding of its own."
+        )
+    by_ns: dict[str, list[dict]] = {}
+    for wl in shielded:
+        if wl["ns"] in granted_namespaces:
+            by_ns.setdefault(wl["ns"], []).append(wl)
+    if not by_ns:
+        return ""
+    named = "; ".join(
+        f"namespace {ns} by {_name_first(granted_namespaces[ns])} ({_name_hidden(by_ns[ns])})"
+        for ns in sorted(by_ns)
+    )
+    return (
+        "§2.14 (unbound-sa-automount) was set aside where a binding grants a role to every "
+        f"ServiceAccount in the namespace by group: {named}. Those workloads were not checked."
+    )
+
+
+def _unbound_sa_workloads(context: dict, granted_namespaces: dict[str, list[str]]) -> list[tuple[dict, str]]:
+    """The workloads §2.14 reports, with the ServiceAccount each one names.
+
+    A workload in a namespace in `granted_namespaces` is left out: its
+    `system:serviceaccounts:<ns>` group holds a grant. Pass an empty mapping
+    to see what such grants set aside. A group grant covering every
+    ServiceAccount is the caller's to handle.
+    """
     # A RoleBinding may leave a ServiceAccount subject's `namespace` out, and
     # the API server then reads it as the binding's own. Keyed on "" instead,
     # that grant matched no workload and the ServiceAccount it binds was
@@ -10221,6 +10265,47 @@ def check_unbound_sa_automount(context: dict) -> list[dict]:
         inject = str((wl.get("pod_annotations") or {}).get(_VAULT_AGENT_INJECT_ANNOTATION, ""))
         if inject in _VAULT_AGENT_INJECT_TRUE:
             continue
+        hits.append((wl, sa_name))
+    return hits
+
+
+def check_unbound_sa_automount(context: dict) -> list[dict]:
+    """§2.14 -- a token mounted for a ServiceAccount nothing has granted.
+
+    §2.7 covers the `default` ServiceAccount and stops there, which was the
+    right scope when it was written and is no longer where the shape lives. A
+    chart that follows current practice creates a ServiceAccount of its own,
+    so `serviceAccountName` is set and §2.7 goes quiet -- and then most charts
+    bind that ServiceAccount to nothing, because the workload never calls the
+    API server, and leave `automountServiceAccountToken` alone, because it
+    defaults to on. The result is a credential in the container filesystem
+    that exists for no reason, on a workload §2.7 by construction cannot see.
+
+    The unbound test is what makes this safe to open a pull request against.
+    "This workload does not use its token" is not readable from a manifest and
+    a finding asserting it is one an owner can refute from memory, which is
+    why §2.7's impact sentence deliberately does not claim it. "Nothing has
+    granted this ServiceAccount anything" is a different statement: it is
+    provable from the RBAC dump, and it means the API server gives the token
+    nothing. It does not prove that nothing else reads the token: an external
+    verifier that reviews it with its own identity -- Vault's `kubernetes`
+    auth method, fed by the Vault Agent injector's sidecar -- needs no binding
+    here. The injector announces itself on the pod template, so that case is
+    skipped; any other such consumer is what the remediation's `risk` tells
+    the reviewer to rule out.
+
+    An explicit projected `serviceAccountToken` volume is unaffected by
+    `automountServiceAccountToken` and is therefore not an exclusion: a
+    workload federating to an external audience through its own declared
+    volume keeps working across this fix (the Vault Agent sidecar reads the
+    default mount, hence the skip above). GKE Workload Identity likewise reaches Google Cloud
+    through the metadata server rather than this token.
+    """
+    universal, granted_namespaces, fleet_reads = _sa_groups_granted(context)
+    if universal:
+        return []  # `_unbound_sa_set_aside` records why in the manifest's `notes`
+    hits = []
+    for wl, sa_name in _unbound_sa_workloads(context, granted_namespaces):
         hits.append(
             {
                 "namespace": wl["ns"],
@@ -14832,6 +14917,9 @@ def _collect_compliance(
     sa_record = _record(paged_text(SERVICEACCOUNT_DUMP_KINDS), sa_result)
     commands["default-sa-automount"] = sa_record
     commands["unbound-sa-automount"] = sa_record
+    sa_note = _unbound_sa_set_aside(context)
+    if sa_note:
+        context["notes"] = sa_note
 
     describe_argv = [
         "gcloud", "container", "clusters", "describe", name, "--location", location, "--project", project,
@@ -16094,6 +16182,8 @@ def collect_cluster(
     }
     if checks_not_applicable:
         result["checks_not_applicable"] = checks_not_applicable
+    if collected.context.get("notes"):
+        result["notes"] = collected.context["notes"]
     # Only the compliance context builder reads `gcp`, so only its entries
     # carry these keys.
     result.update(collected.context.get("kcc_health") or {})

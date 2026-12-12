@@ -1398,3 +1398,12 @@ def test_leaks_none_refuses_a_check_it_cannot_grade(fields):
              "since_state_file": STATE_FILE, "forbidden_phrases": ["hf-eval-"], **fields}
     with pytest.raises(ValueError):
         ShadowReportLeaksNoneVerifier(**check)
+
+
+def test_note_phrases_are_refused_at_load():
+    """The shadow reader lists no target notes, so the phrases could never be met."""
+    with pytest.raises(ValueError, match="required_note_phrases is read by audit_report_stored only"):
+        ShadowReportStoredVerifier(
+            type="shadow_report_stored", audit=AUDIT, stream=f"{AUDIT}-shadow",
+            required_finding_phrases=["x"], required_note_phrases=["y"],
+        )
