@@ -6,10 +6,10 @@ kube-agents runs the Planning Agent and every worker it delegates to in one cont
 process that does one delegated task. A card is the record of one task on the kanban board. The
 dispatcher is the part of the gateway that starts a worker for each ready card.
 
-Today the dispatcher limits work by count: at most six workers at a time, by default. No limit
-reads memory. When the accepted work needs more memory than the container's request, the node
-evicts the pod. The eviction kills every worker and loses the work in flight. This happened three
-times in four days on the development install.
+The dispatcher limits work by count: at most six workers at a time, by default. That limit does
+not read memory. When the accepted work needs more memory than the container's request, the node
+evicts the pod. The eviction kills every worker and loses the work in flight. Before the first
+change, this happened three times in four days on the development install.
 
 Safe throttling has three goals. Never crash a container. Never starve one class of work. Tell a
 requester that it is throttled, with a reason and the alternatives.
@@ -28,9 +28,10 @@ request starts, the same refusal in the credential proxy, and metrics.
 container sampler, the pressure guard that fails closed, the headroom cap on a tick's spawns, the
 resident cap per worker, the refusal by queue age, the `capacity` block kind, the four
 `spec.harness.tuning.admission` fields, and the operator's default memory request for the agent
-container raised from 2 GiB to 4 GiB. Not built: the rest of Stage 1 (the front door's reply for
-`capacity`, the cost estimate, hysteresis) and Stage 2. The first change edits no SOUL, prompt or
-SOP. The tracker entries, the measurements and the sibling changes are listed under References.
+container raised from 2 GiB to 4 GiB. The front door's rule for a `capacity` block is built too. Not
+built: the rest of Stage 1 (the cost estimate, hysteresis and the fault-injection cases of
+Verification, item 3) and Stage 2. The first change edits no SOUL, prompt or SOP. The tracker
+entries, the measurements and the sibling changes are listed under References.
 
 ## Goals
 
@@ -47,9 +48,8 @@ SOP. The tracker entries, the measurements and the sibling changes are listed un
 - Sizing the container beyond its request. The design takes the resolved request as given and
   derives its budget from it; the one sizing change it carries is the operator's default request,
   2 GiB to 4 GiB, because the presubmit install showed the two cannot be separated (below).
-- A change to what an agent says or decides. The first change edits no SOUL, prompt or SOP. The
-  front door answers a `capacity` block with the rule it already has for a blocked card; the reply
-  written for `capacity` is the next change in Stage 1.
+- A change to what an agent says or decides, other than the front door's reply to a `capacity` block.
+  The first change edits no SOUL, prompt or SOP; that reply came after it.
 - Admission inside the credential proxy. The broker has its slot cap, its child memory budget and
   its resource watermark gate
   ([`credential-proxy-child-memory-budget.md`](credential-proxy-child-memory-budget.md),
@@ -173,7 +173,7 @@ eviction fires at the request.
 - Block kinds. `block_task(conn, task_id, reason=..., kind=...)` in `hermes_cli/kanban_db.py`
   accepts `VALID_BLOCK_KINDS = {"dependency", "needs_input", "capability", "transient"}` and writes
   a `blocked` event whose payload carries the kind and the reason. The notifier's blocked wake
-  relays the reason to the front door, whose rule for a blocked card
+  names the card, and the front door reads the reason from the card; its rule for a blocked card
   ([`agents/chat/SOUL.md`](../../agents/chat/SOUL.md), §2 step 5) says what did not happen, why,
   and what would work instead, and ends on a retry question. A worker that spends its retries on
   429s blocks its own card with kind `transient`.
@@ -239,7 +239,7 @@ evicted the pod. The chain of sources ends at `/proc/self/status`, readable wher
 runs on Linux, so the closed state is reached by a real fault, a cgroup mounted elsewhere or a
 hardened `/proc`, and the log line names it. The setting is the way out on an install where that
 fault is permanent and accepted. The cost while closed is bounded: nothing is lost, cards wait, and
-the refusal by queue age below tells each requester after two minutes why nothing started.
+the refusal by queue age below tells each requester after ten minutes why nothing started.
 
 ### 3. The cap on one worker
 
@@ -324,12 +324,23 @@ recurrence count, and a second block of the same kind after an unblock reaches
 `BLOCK_RECURRENCE_LIMIT` (2) and routes the card to `triage` for a human.
 
 The reason is one sentence of fact and one of options, in the requester's terms: MiB, seconds,
-clusters. No process id, file name or setting key, because the front door relays it in its own
-voice and must not have to translate it. The notifier's blocked wake carries it to the front door
-unchanged, and the front door's existing rule for a blocked card produces a reply from it with no
-prompt change: what did not happen, why, what would work instead, a question. The reply written for
-`capacity`, which offers no retry and names the three alternatives, is the next change in Stage 1
-and carries its own eval case.
+clusters. No process id, file name or setting key: the requester reads it, as posted or as the
+front door relays it, and must not have to translate it. On a card filed from a chat conversation
+the thread's answer is the reason itself (`kanban_progress_lines.hard_wall_line`, with the chat
+layout on): the notifier self-posts the card's wake into the conversation's bridge session, and
+the reply to that wake is posted nowhere (`kanban_chat_notify.ConversationNotifyAdapter`). On an
+alert's home-channel thread the wake runs as a turn of its own and its reply is the thread's
+answer. The notifier's blocked wake names the card and its status; the front door reads the
+reason from the card with `kanban_show`. Its rule for a `capacity` block (`agents/chat/SOUL.md`
+§2 step 5, which owns the wording) promises no retry, because nothing retries one: the
+`kanban-block-recheck` job gives the kind no time record
+([`kanban-block-recheck.md`](kanban-block-recheck.md)). The reply ends on one of the reason's
+options that fits the request, or on a narrower question when none fits. Waiting for the queue
+fits only a card refused by queue age: a worker stopped at its cap meets the same cap when the
+same request runs again. A reply posted nowhere stays in the session's history, so the
+requester's next turn in that thread starts from it. The nightly case
+`chat-capacity-block-names-alternatives` replays that wake for a fleet-wide report and checks that
+the reply ends on a question offering one of the options.
 
 ### 6. The settings and where they are read
 
@@ -380,14 +391,13 @@ spec:
 
 The rest of Stage 1, each with its red-to-green case:
 
-- The front door's reply for a `capacity` block in `agents/chat/SOUL.md`: no retry, the
-  alternatives (the scheduled report, a batch of at most ten clusters, a narrower question), and the
-  `[next: …]` line for the one the user is likeliest to want.
 - The cost estimate (R3): before a request starts, clusters in scope times the per-cluster cost the
   collector reports; a request over its class budget refused at once, not queued. It is the
   mechanism that bounds a cold burst inside one tick (Failure modes, item 3).
 - Hysteresis between admit and refuse (N3), beyond the one-tick hold: a band the level has to cross
   on its way back to `ok` before the full spawn budget returns.
+- The fault-injection cases of N4 (Verification, item 3), the first change's eval cases with a model
+  in the loop. They wait on a way to grow a worker inside the container (open question 5).
 
 Stage 2:
 
@@ -412,7 +422,7 @@ the foreground run cut by the tool-call guard killed with its process tree (R9).
 ## Failure modes
 
 1. The counters cannot be read. Nothing starts; the log names the source and the cause once per
-   tick; after two minutes each waiting card is refused with a reason that says the install cannot
+   tick; after ten minutes each waiting card is refused with a reason that says the install cannot
    take it now. `failClosed: false` restores upstream's behaviour where the fault is accepted.
 2. The budget is above the resolved limit, or below the idle set. Above the limit, the kernel's OOM
    kill (at the limit) or the eviction (at the request) comes before the guard. Below the idle set,
@@ -440,13 +450,16 @@ the foreground run cut by the tool-call guard killed with its process tree (R9).
    `/proc/*/stat`, on both runtimes. Where `/proc` itself is unreadable the tree is the worker pid
    alone, about half of the worker's footprint (`hermes chat` is 207 of the 430 MiB), and the sum is
    a floor; the pressure guard, which reads the whole container, still holds.
-7. The refused card comes back. The front door's current rule ends on a retry question; a user who
-   says yes refiles the request, which waits two minutes and is refused again. A card unblocked and
-   refused again, rather than refiled, reaches the recurrence limit and routes to `triage`. Both
-   are the state until the `capacity` reply rule lands, and both tell the user why each time.
-8. The front door's reply. The first change relies on the generic blocked-card rule; the reason text carries the
-   options so that the reply names them; the rule itself is not written for `capacity` until the
-   next change.
+7. The refused card comes back. The thread shows the reason's options, as the reason itself or in
+   the front door's reply (§5), so the same request again is the user's choice; refiled, it can be
+   refused again. The reason a chat-filed card's thread shows lists waiting for the queue even
+   after a cap stop, where the same request meets the same cap. A card unblocked and refused
+   again, rather than refiled, reaches the recurrence limit and routes to `triage`. Each refusal
+   tells the user why.
+8. The front door's reply is a model turn, so it can miss its rule: promise a retry, or end on no
+   option. The nightly case `chat-capacity-block-names-alternatives` checks that the reply to a
+   planted `capacity` block ends on a question offering one of the reason's options. A promised
+   retry shows only in the case's judged score, which does not fail the case.
 9. The dashboard's memory banner. It keeps reading `/proc/meminfo` through `sample_memory()` and
    describes the sandbox's 10.25 GiB, not the container; the banner is wrong today and stays wrong
    after the first change (open question 9).
@@ -472,11 +485,11 @@ on every pull request.
   the patch's copies of the defaults held to the operator's.
 - Under the eval rule
   ([`eval_driven_development.md`](../../.agents/rules/eval_driven_development.md)) the first change
-  is a deterministic guard: no model call is in its path, and the text it emits is the reason,
-  which the front door reads under its existing blocked-card rule as it reads a `transient`
-  block's. The unit tests cover each input class it acts on and the pass-through. The cases with a
-  model in the loop are item 3 below; they land with the `capacity` reply rule, the first change to
-  what an agent says, and are graded against a worker the case can grow (open question 5).
+  is a deterministic guard: no model call is in its path, and the text it emits is the reason. The
+  unit tests cover each input class it acts on and the pass-through. The cases with a model in the
+  loop are item 3 below, graded against a worker the case can grow (open question 5).
+  The `capacity` reply rule, the first change to what an agent says, carries its own case, which
+  replays a planted block instead.
 
 ### The plan, from the requirements
 
@@ -492,7 +505,7 @@ on every pull request.
 3. Fault injection, each a nightly eval case: one worker growing without bound; a burst of three
    fleet-wide requests over a 49-cluster scope; a cost estimate wrong by 3×; counters frozen; a user
    question every minute during a saturated sweep; a pod restarted by hand mid-sweep. Pass: zero
-   restarts or evictions, refusals within two minutes with the hint, the chat question inside the
+   restarts or evictions, refusals within ten minutes with the hint, the chat question inside the
    success criteria's bands (a simple question under one minute, the acknowledgement within ten
    seconds), one report process per request. The cases
    register in `hack/eval/nightly-cases.txt` under a domain row of their own in

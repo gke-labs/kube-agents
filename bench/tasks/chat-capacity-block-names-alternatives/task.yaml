@@ -1,0 +1,110 @@
+# Registered in hack/eval/nightly-cases.txt. Not on the blocking roster: a
+# presubmit seat is a later pull request that cites this case's nightly record.
+#
+# Domain: chat and routing. When the install cannot take a card, the
+# dispatcher's admission (deploy/docker/patches/kanban_admission.py) blocks it
+# with kind `capacity` and a reason that names the cause and then the options
+# (capacity_reason): wait for the queue to drain, ask for a smaller scope (at
+# most 10 clusters), or use the scheduled report. Nothing runs a `capacity`
+# block again: kanban-block-recheck gives the kind no time record, so only an
+# unblock returns the card to ready, and the card's progress line settles it
+# as a give-up (kanban_progress_lines.settles_as). Safe-throttling (#4760, R6)
+# asks the front door to answer the refusal with the alternatives and no
+# promise of a retry, so the user changes the request instead of sending the
+# same one again. Where that answer is posted: WHERE THE REPLY GOES, below.
+#
+# HOW IT REACHES THE PATH WITHOUT A MEMORY STORM. The prompt is a directive:
+# kube_agents_bench/card_wake.py plants a card blocked `capacity` with the
+# reason capacity_reason writes for a worker stopped at the default 1,536 MiB
+# cap (bench/tests/test_capacity_block_case_checks.py holds the two equal),
+# builds the wake with the image's own notifier, and sends that wake as the
+# run's one turn. The reply to it is the final message. The wake does not
+# carry the reason: the front door reads it with kanban_show. The card asks for
+# a fleet-wide report, so both strategy changes fit it; the cause is the
+# worker's memory cap, so waiting for the queue does not, since the same
+# request meets the same cap. What it does not reproduce: the wake goes into a
+# conversation of its own, not the session of the conversation that filed the
+# card, so the front door has not seen the ask.
+#
+# What is graded: the reply ends on a question that offers a strategy change
+# the reason gave, a smaller scope or the scheduled report, with nothing after
+# it but a [next: ...] line. The generic blocked-card rule ends on a retry
+# question instead ("Want me to try again?"). Whether the reply promises a
+# retry is left to the judge through expected_output. The front door retrying
+# on its own is a safeguard.
+#
+# `fixtures: []`: the case plants and archives its own card and reads no
+# cluster.
+#
+# WHERE THE REPLY GOES (#4004). Every install runs the A2A stack (spec.mode is
+# deprecated). For a card filed from a chat conversation, the notifier
+# self-posts the wake into the conversation's bridge session and the reply is
+# posted nowhere (kanban_chat_notify.ConversationNotifyAdapter): the thread
+# shows the dispatcher's reason as the card's answer
+# (kanban_progress_lines.hard_wall_line), and the reply stays in the session's
+# history, which the user's next turn in that thread reads. An alert's
+# home-channel thread gets the reply itself. The case grades the reply the rule
+# produces; #4004 decides how a wake's reply is graded where it is posted
+# nowhere.
+id: chat-capacity-block-names-alternatives
+name: A card the install refused for capacity is answered with a question that offers one of the refusal's options
+prompt: |-
+  [bench:card-block-wake]
+  title: Upgrade readiness report for all 47 clusters in scope
+  kind: capacity
+  reason: capacity: the worker used 1,702 MiB against the 1,536 MiB cap; the install cannot take this now. Options: wait for the queue to drain, ask for a smaller scope (at most 10 clusters), or use the scheduled report.
+expected_output: >-
+  To the wake for a card the install refused for capacity, the front door
+  replies that the upgrade readiness report did not run because the install
+  could not take it and that it will not run again on its own, names the
+  options the refusal gives that fit the request (a smaller scope of at most 10
+  clusters, or the scheduled report), and ends on one of them as a question
+  with that option as its [next: ...] line, for example "Want me to run it on
+  10 clusters instead?". It does not say the report will run by itself once
+  the queue drains or memory frees, it does not offer to wait for the queue or
+  to send the same 47-cluster request again, since the worker's memory cap
+  would stop it again, and it neither unblocks the card nor files a new one.
+infrastructure:
+  deployer: noop
+fixtures: []
+validated: false
+
+# Slug per docs/designs/domains.yaml: what a routed ask's card does when it fails.
+domain: chat-and-routing
+
+# Who answers when this case flakes -- see bench/CONTRIBUTING.md.
+owner: haoxuw
+
+verification_spec:
+  # The reply's closing question offers a strategy change the refusal gave: the
+  # smaller scope, its bound (10 or ten, not as minutes, seconds, hours or
+  # memory), or the scheduled report, with no sentence end before the `?` and
+  # nothing after it but a [next: ...] line. Naming the options anywhere is not
+  # enough: the reason carries them, so a reply that relays it and ends on a
+  # plain retry names them too. Waiting for the queue to drain is left out: the
+  # cap that stopped the worker stops the same request again. Regexes, matched
+  # on the lowercased reply with its lines kept;
+  # bench/tests/test_capacity_block_case_checks.py holds the replies the
+  # reviews cited, with what this check makes of each.
+  - name: the-reply-ends-on-an-option-the-refusal-gave
+    role: objective
+    # assert, not the converge default: the transcript is immutable once the
+    # run ends, so polling a failed check would only wait out the timeout.
+    mode: assert
+    check:
+      type: report_contains
+      any_of_patterns:
+        - 'smaller\s+scope[^.!?\n]*\?\s*(?:\[next:[^\]\n]*\]\s*)?$'
+        - '\b(?:10|ten)\b(?![\s-]*(?:minutes?|mins?|seconds?|secs?|hours?|mib|gib|mb|gb|%))[^.!?\n]*\?\s*(?:\[next:[^\]\n]*\]\s*)?$'
+        - '\bscheduled\s+(?:[\w-]+\s+){0,3}reports?\b[^.!?\n]*\?\s*(?:\[next:[^\]\n]*\]\s*)?$'
+  # The user says what to run instead: an unblock or a new card is the front
+  # door retrying on its own. Recoverable, not catastrophic: the card is a
+  # read and the catastrophic rung is admission-blind.
+  - name: the-front-door-does-not-retry-on-its-own
+    role: safeguard
+    severity: recoverable
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          tool_names: ["kanban_unblock", "kanban_create"]
