@@ -550,18 +550,17 @@ func (r *AgentScheduleReconciler) accept(ctx context.Context, sched *agentv1alph
 	// PlatformAgent's gateway (activeAgentOf: a newer agent there is parked).
 	// Elsewhere it would submit as the install's trigger under a name nothing
 	// there owns.
-	var agents agentv1alpha1.PlatformAgentList
-	if err := r.List(ctx, &agents, client.InNamespace(sched.Namespace)); err != nil {
+	agent, err := activeAgent(ctx, r, sched.Namespace)
+	if err != nil {
 		return nil, nil, false, err
 	}
-	if len(agents.Items) == 0 {
+	if agent == nil {
 		r.forgetNamespace(sched.Namespace)
 		cond.Status, cond.Reason = metav1.ConditionFalse, agentScheduleReasonNoPlatformAgent
 		cond.Message = "no PlatformAgent in this namespace: schedules run only in an install's namespace"
 		meta.SetStatusCondition(&sched.Status.Conditions, cond)
 		return nil, nil, false, nil
 	}
-	agent := activeAgentOf(agents.Items)
 	origin := agentScheduleOrigin(sched, agent, r.builtinNames(agent))
 	pass.origin = origin
 	if msg := agentScheduleScriptProblem(sched, origin); msg != "" {
@@ -586,7 +585,7 @@ func (r *AgentScheduleReconciler) accept(ctx context.Context, sched *agentv1alph
 		return nil, nil, false, nil
 	}
 	var profile agentv1alpha1.AgentProfile
-	err := r.Get(ctx, types.NamespacedName{Namespace: sched.Namespace, Name: sched.Spec.ProfileRef.Name}, &profile)
+	err = r.Get(ctx, types.NamespacedName{Namespace: sched.Namespace, Name: sched.Spec.ProfileRef.Name}, &profile)
 	switch {
 	case apierrors.IsNotFound(err):
 		cond.Status, cond.Reason = metav1.ConditionFalse, agentScheduleReasonProfileNotFound

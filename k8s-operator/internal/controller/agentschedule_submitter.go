@@ -183,14 +183,13 @@ func newNATSScheduleSubmitter(bus *natsCardPublisher, reader client.Reader) *nat
 	return &natsScheduleSubmitter{bus: bus, reader: reader, now: time.Now}
 }
 
-// agentFor is the one PlatformAgent in namespace, whose bus the schedule's
+// agentFor is the active PlatformAgent in namespace (activeAgent), whose bus the schedule's
 // runs go to.
 func (s *natsScheduleSubmitter) agentFor(ctx context.Context, namespace string) (*agentv1alpha1.PlatformAgent, error) {
-	var agents agentv1alpha1.PlatformAgentList
-	if err := s.reader.List(ctx, &agents, client.InNamespace(namespace)); err != nil {
+	active, err := activeAgent(ctx, s.reader, namespace)
+	if err != nil {
 		return nil, fmt.Errorf("%w: listing PlatformAgents: %v", ErrScheduleGatewayUnavailable, err)
 	}
-	active := activeAgentOf(agents.Items)
 	if active == nil {
 		return nil, fmt.Errorf("%w: no PlatformAgent in namespace %s", ErrScheduleGatewayUnavailable, namespace)
 	}
