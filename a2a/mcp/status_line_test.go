@@ -417,6 +417,30 @@ func TestARepeatOfASendWindowNoticeStillShows(t *testing.T) {
 	}
 }
 
+// A second steer of a task returns the same acknowledgement as the first:
+// the first steer's copy, written before the second was sent, doesn't use
+// up the second window's count, so the second's copy isn't shown again.
+func TestASecondSteersAcknowledgementIsNotShownAgain(t *testing.T) {
+	e := statusEvents(t, "tok")
+	b := &NATSBus{events: e}
+	ack := "✏️ steering sent — task task-a has shown nothing on its event stream yet"
+	root := TaskRef{Addressee: "cluster", TaskID: "task-a"}
+	put(e, "tok", ConsoleOutFrame{MessageID: "n-1", Text: ack})
+	first := &taskStepState{token: "tok", notices: []string{ack}}
+	if got := b.statusNoticesLocked(first, root); len(got) != 0 {
+		t.Fatalf("the first steer's step showed its own ack: %q", got)
+	}
+	second := &taskStepState{token: "tok", notices: []string{ack}, windowSince: e.StatusCursor()}
+	put(e, "tok", ConsoleOutFrame{MessageID: "n-2", Text: ack})
+	if got := b.statusNoticesLocked(second, root); len(got) != 0 {
+		t.Fatalf("the second steer's step showed an ack its send already returned: %q", got)
+	}
+	put(e, "tok", ConsoleOutFrame{MessageID: "n-3", Text: ack})
+	if got := b.statusNoticesLocked(second, root); len(got) != 1 {
+		t.Fatalf("a later repeat after the second steer = %q, want it once", got)
+	}
+}
+
 // quoteLines drops a trailing newline before quoting, and the send-window
 // check compares trimmed text, as noticeText trims what the window kept.
 func TestQuotingAndTheTrimmedSendWindowCheck(t *testing.T) {

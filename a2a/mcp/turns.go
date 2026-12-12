@@ -630,9 +630,13 @@ type taskStepState struct {
 	// once (statusNotices).
 	statusSeen map[string]uint64
 	// windowLeft counts, per trimmed text, the send window's notices
-	// (notices) not yet matched on a step: each hides one copy of itself,
-	// so a later notice that repeats it word for word still shows.
+	// (notices) not yet matched on a step: each hides one copy of itself
+	// written after windowSince, so a later notice that repeats it word for
+	// word still shows. A copy written before the send (windowSince), such
+	// as an earlier steer's identical acknowledgement, is hidden too but
+	// takes no count.
 	windowLeft           map[string]int
+	windowSince          uint64
 	startedAt            time.Time
 	prevReportedSteps    int
 	lastReportedSteps    int
@@ -883,6 +887,7 @@ func (c *Conversations) initTaskStepState(ref TaskRef, token, alias string, byTo
 		failedTasks: map[TaskRef]error{},
 	}
 	if w != nil {
+		st.windowSince = w.statusSince
 		st.active.Store(true)
 		st.watchTimer = time.AfterFunc(MaxTurnWait, st.closeAll)
 	}
@@ -1266,7 +1271,11 @@ type turnWatch struct {
 	texts     []string
 	// since is the event cursor before the turn was sent: a card's report
 	// on this turn comes after it.
-	since       uint64
+	since uint64
+	// statusSince is the status cursor (Events.StatusCursor) before the
+	// turn was sent: a copy of a send-window notice written after it is
+	// the copy the window returned.
+	statusSince uint64
 	subs        chan *nats.Msg
 	notices     chan *nats.Msg
 	unsubscribe func()
@@ -1500,6 +1509,7 @@ func (b *NATSBus) SendTurn(ctx context.Context, convs *Conversations, token, tex
 	}
 	w.unpin = unpin
 	w.since = b.events.Cursor()
+	w.statusSince = b.events.StatusCursor()
 	w.addressed = to.Addressee != ""
 	// From here the watch holds the lock, and closing it releases it.
 	var once sync.Once
@@ -2099,8 +2109,13 @@ func (b *NATSBus) statusNoticesLocked(st *taskStepState, root TaskRef) []string 
 			}
 			newest = max(newest, n.seq)
 			// The copy the send window already returned (st.notices) isn't
-			// shown again; a later repeat of it is.
-			if text := strings.TrimSpace(n.text); st.windowLeft[text] > 0 {
+			// shown again; a later repeat of it is. One written before the
+			// send repeats it from an earlier window and isn't shown either.
+			text := strings.TrimSpace(n.text)
+			if n.seq <= st.windowSince && slices.Contains(st.notices, text) {
+				continue
+			}
+			if st.windowLeft[text] > 0 {
 				st.windowLeft[text]--
 				continue
 			}
