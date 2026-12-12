@@ -197,7 +197,7 @@ then re-evaluates the pushed head SHA. Your auto-merge pipeline should require t
 `kube-agents/auto-merge` commit status on the current head SHA (plus up-to-date base branches or a merge
 queue), rather than merging on the `kube-agents:auto-merge` label alone.
 
-GitHub, GitLab, and Bitbucket branch protection cannot exempt pull requests from required human approvals by path or label. GitHub auto-merge and merge queues also enforce required review counts even for ruleset bypass actors. Unattended `max_risk` auto-merge therefore requires a dedicated zero-approval `dev` or `test` branch or repository gated on CI and the `kube-agents/auto-merge` commit status.
+GitHub, GitLab, and Bitbucket branch protection cannot exempt pull requests from required human approvals by path or label. GitHub auto-merge and merge queues also enforce required review counts even for ruleset bypass actors. Without a ruleset-bypass merge workflow or a separate approver App, unattended `max_risk` auto-merge requires a dedicated zero-approval `dev` or `test` branch or repository gated on CI and the `kube-agents/auto-merge` commit status. For compliant GitHub setups on approval-gated branches and an auditor summary, see [Unattended-merge compliance](/kube-agents/reference/unattended-merge-compliance/).
 
 Commit statuses (`kube-agents/risk` and `kube-agents/auto-merge`) are posted on GitHub, Gitea, GitLab, Bitbucket Cloud, and Bitbucket Data Center. Pull request labels are applied only on GitHub and Gitea. Bitbucket has no labels, and on GitLab a `/label` line in a comment or a description sets a
 label, so no label there is kube-agents' alone. Under `practice` the label is the whole effect:
