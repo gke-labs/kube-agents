@@ -926,6 +926,12 @@ type Config struct {
 	// writer logs that it is set when it starts serving schedule asks
 	// (warnTaskSigningKeysInvalid), without the error, which quotes the value.
 	TaskSigningPublicKeysInvalid error
+	// CreatorPolicyUID (A2A_AGENTSCHEDULE_CREATOR_POLICY_UID) is the live
+	// AgentSchedule creator admission policy's metadata.uid, which the
+	// operator renders while the schedule writer is rendered. The schedule
+	// tool's create stamps it as the creator's provenance; unset, create and
+	// update stay refused, since no stamp would count.
+	CreatorPolicyUID string
 
 	// MaxSessions caps how many session pods run concurrently, gateway-wide
 	// (A2A_MAX_SESSIONS). "Delegate:" makes pod creation user-triggerable and
@@ -1159,6 +1165,10 @@ const EnvSessionSigningSeedFile = "A2A_SESSION_SIGNING_SEED_FILE"
 // (Config.TaskSigningPublicKeys), the callout's variable.
 const EnvTaskSigningPublicKeys = "A2A_TASK_SIGNING_PUBLIC_KEYS"
 
+// EnvCreatorPolicyUID names the creator admission policy's uid
+// (Config.CreatorPolicyUID).
+const EnvCreatorPolicyUID = "A2A_AGENTSCHEDULE_CREATOR_POLICY_UID"
+
 // maxTaskCredentialMaxLifetime is the most A2A_TASK_CREDENTIAL_MAX_LIFETIME
 // may be, the callout's ceiling on it.
 const maxTaskCredentialMaxLifetime = 7 * 24 * time.Hour
@@ -1341,6 +1351,7 @@ func FromEnv() (*Config, error) {
 			cfg.TaskSigningPublicKeys = nil
 		}
 	}
+	cfg.CreatorPolicyUID = strings.TrimSpace(os.Getenv(EnvCreatorPolicyUID))
 	if cfg.InjectConfirm && cfg.InjectListen == "" {
 		return nil, fmt.Errorf("A2A_INJECT_CONFIRM is set but the inject door is not armed (A2A_INJECT_LISTEN)")
 	}

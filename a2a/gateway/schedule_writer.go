@@ -61,7 +61,8 @@ const (
 	// scheduleAsksInFlight caps the asks handled at once, across every pod.
 	scheduleAsksInFlight = 16
 	// ScheduleCapPerRequester is how many user schedules one person may have
-	// (scheduleCapRefusal). Create, which isn't served yet, will check it.
+	// (scheduleCapRefusal), checked when create is proposed and again when it is
+	// confirmed.
 	ScheduleCapPerRequester = 20
 )
 
@@ -95,6 +96,8 @@ type scheduleStore interface {
 	List(ctx context.Context) ([]unstructured.Unstructured, error)
 	Get(ctx context.Context, name string) (*unstructured.Unstructured, error)
 	Update(ctx context.Context, u *unstructured.Unstructured) error
+	// Create creates u, and fails if its name is taken: never an upsert.
+	Create(ctx context.Context, u *unstructured.Unstructured) error
 	Delete(ctx context.Context, name string, uid types.UID, resourceVersion string) error
 }
 
@@ -123,6 +126,11 @@ func (s dynamicScheduleStore) Update(ctx context.Context, u *unstructured.Unstru
 	return err
 }
 
+func (s dynamicScheduleStore) Create(ctx context.Context, u *unstructured.Unstructured) error {
+	_, err := s.r.Create(ctx, u, metav1.CreateOptions{})
+	return err
+}
+
 func (s dynamicScheduleStore) Delete(ctx context.Context, name string, uid types.UID, resourceVersion string) error {
 	return s.r.Delete(ctx, name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid, ResourceVersion: &resourceVersion}})
 }
@@ -148,6 +156,7 @@ var errScheduleAskRefused = errors.New("the server refused the schedule ask subs
 // loses it, so the subscription is the leader's alone and drains on handover.
 func (g *Gateway) startScheduleAsks(ctx context.Context) {
 	g.warnTaskSigningKeysInvalid()
+	g.registerScheduleProposals(ctx)
 	inFlight := newSessionCredentialAsks(scheduleAsksInFlight)
 	denied := make(chan struct{}, 1)
 	remove := g.client.OnAsyncError(func(err error) {
@@ -252,9 +261,16 @@ func (g *Gateway) handleScheduleAsk(ctx context.Context, pod string, data []byte
 		g.log.Warn("schedule ask refused", append(logArgs, "reason", reason)...)
 		return scheduleRefused(lib.ScheduleCodeRefused, reason)
 	}
-	if reason := g.scheduleTaskRefusal(ctx, claims, session, pod); reason != "" {
+	conversation, reason := g.scheduleTaskRefusal(ctx, claims, session, pod)
+	if reason != "" {
 		g.log.Warn("schedule ask refused", append(logArgs, "reason", reason)...)
 		return scheduleRefused(lib.ScheduleCodeRefused, reason)
+	}
+	if ask.Action == scheduleActionCreate || ask.Action == scheduleActionUpdate {
+		call := scheduleCall{requester: requester, taskID: claims.Task, conversation: conversation}
+		ans := g.proposeScheduleWrite(ctx, call, ask.Action, ask.Arguments)
+		g.log.Info("schedule ask answered", append(logArgs, "code", ans.Code)...)
+		return ans
 	}
 	var args scheduleArguments
 	if len(ask.Arguments) > 0 {
@@ -288,21 +304,21 @@ func scheduleCallerRefusal(c taskcred.Claims, pod string) string {
 
 // scheduleTaskRefusal is why claims' task isn't live in the gateway's own
 // records, or "": see the file's comment.
-func (g *Gateway) scheduleTaskRefusal(ctx context.Context, c taskcred.Claims, session bool, pod string) string {
+func (g *Gateway) scheduleTaskRefusal(ctx context.Context, c taskcred.Claims, session bool, pod string) (string, string) {
 	const notLive = "the credential's turn isn't live"
 	key, err := g.lookupTaskSession(ctx, c.Task)
 	if err != nil {
-		return "the turn could not be read"
+		return "", "the turn could not be read"
 	}
 	if key == "" {
-		return notLive
+		return "", notLive
 	}
 	rec, err := g.reg.Get(ctx, key)
 	if err != nil {
-		return "the turn could not be read"
+		return "", "the turn could not be read"
 	}
 	if rec == nil {
-		return notLive
+		return "", notLive
 	}
 	i := -1
 	for j := range rec.Tasks {
@@ -312,23 +328,23 @@ func (g *Gateway) scheduleTaskRefusal(ctx context.Context, c taskcred.Claims, se
 		}
 	}
 	if i < 0 || rec.Tasks[i].TerminalObserved || rec.Tasks[i].Canceled {
-		return notLive
+		return "", notLive
 	}
 	if r := rec.Tasks[i].Requester; r == nil || r.Backend != c.Requester.Backend || r.Subject != c.Requester.Subject {
-		return notLive
+		return "", notLive
 	}
 	if session {
 		if rec.ActiveTask == nil || rec.ActiveTask.TaskID != c.Task || rec.ActiveTask.Detached {
-			return notLive
+			return "", notLive
 		}
 		if cred := rec.Tasks[i].SessionCredential; cred == nil || cred.ID != c.ID {
-			return "the credential was revoked"
+			return "", "the credential was revoked"
 		}
 		if sessionTurnCredentialPod(rec, pod) != pod {
-			return "the credential isn't bound to the calling pod"
+			return "", "the credential isn't bound to the calling pod"
 		}
 	}
-	return ""
+	return key, ""
 }
 
 // verifyScheduleCredential verifies token with the gateway's own keys: its
@@ -482,6 +498,7 @@ func scheduleOK(text string, result any) lib.ScheduleAnswer {
 func (g *Gateway) scheduleAction(ctx context.Context, requester TaskRequester, action string, args scheduleArguments) lib.ScheduleAnswer {
 	switch action {
 	case scheduleActionCreate, scheduleActionUpdate:
+		// Proposed, never written here (proposeScheduleWrite).
 		return scheduleRefused(lib.ScheduleCodeConfirmNotAvailable, scheduleConfirmNotAvailableText)
 	case scheduleActionRun:
 		// The creator admission policy holds a run-now on a schedule that

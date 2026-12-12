@@ -92,6 +92,21 @@ func (s *fakeScheduleStore) Update(_ context.Context, u *unstructured.Unstructur
 	return nil
 }
 
+// Create refuses a taken name, as the API server does.
+func (s *fakeScheduleStore) Create(_ context.Context, u *unstructured.Unstructured) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.items[u.GetName()]; ok {
+		return apierrors.NewAlreadyExists(schema.GroupResource{Group: "kubeagents.x-k8s.io", Resource: "agentschedules"}, u.GetName())
+	}
+	next := u.DeepCopy()
+	next.SetResourceVersion("1")
+	next.SetUID(types.UID("uid-" + u.GetName()))
+	s.items[u.GetName()] = next
+	s.writes = append(s.writes, "create "+u.GetName())
+	return nil
+}
+
 // Delete holds the preconditions: a uid or resourceVersion that isn't the
 // stored one is a conflict, and an empty one is refused here so a caller
 // that drops its preconditions fails a test.

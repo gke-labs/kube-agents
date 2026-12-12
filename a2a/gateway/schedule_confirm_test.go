@@ -1,0 +1,339 @@
+package gateway
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gke-labs/kube-agents/a2a/lib"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+)
+
+const testCreatorPolicyUID = "policy-uid-live"
+
+// startConfirmScheduleRig is a schedule rig whose gateway knows the creator
+// policy's uid and has the schedule kind registered, as the elected gateway
+// does while it serves the asks.
+func startConfirmScheduleRig(t *testing.T, key, pod string, items ...*unstructured.Unstructured) *scheduleRig {
+	t.Helper()
+	r := startScheduleRig(t, key, pod, items...)
+	r.g.cfg.CreatorPolicyUID = testCreatorPolicyUID
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	r.g.registerScheduleProposals(ctx)
+	return r
+}
+
+func (r *scheduleRig) callWith(t *testing.T, action string, args map[string]any) lib.ScheduleAnswer {
+	t.Helper()
+	raw, _ := json.Marshal(args)
+	data, err := json.Marshal(lib.ScheduleAsk{Credential: r.token, Action: action, Arguments: raw})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r.g.handleScheduleAsk(context.Background(), r.pod, data)
+}
+
+func (r *scheduleRig) openProposal(t *testing.T) Proposal {
+	t.Helper()
+	kv, err := r.g.proposalStore(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, _, err := readProposal(context.Background(), kv, proposalKey(ProposalSchedule, r.key))
+	if err != nil || p == nil {
+		t.Fatalf("no proposal recorded for %s: %v", r.key, err)
+	}
+	return *p
+}
+
+func newScheduleArgs(name string) map[string]any {
+	return map[string]any{
+		"name": name, "schedule": "0 9 * * 1", "prompt": "Check the fleet\r\nfor drift.  ",
+		"profileRef": map[string]any{"name": "fleet-audit"},
+		"parameters": map[string]any{"cluster": "prod"},
+		"skills":     []any{"drift"},
+		"delivery":   map[string]any{"mode": "chat"},
+	}
+}
+
+func ownedAnnotations(u *unstructured.Unstructured) (string, string, string) {
+	a := u.GetAnnotations()
+	return a[agentScheduleCreatedByBackendAnnotation], a[agentScheduleCreatedBySubjectAnnotation], a[agentScheduleCreatedUnderPolicyAnnotation]
+}
+
+// Create proposes and writes nothing; the confirmed proposal creates the
+// schedule, stamped from the record's requester with the live policy's uid.
+func TestScheduleCreate_ProposesThenTheConfirmCreatesItStampedFromTheRecord(t *testing.T) {
+	t.Parallel()
+	r := startConfirmScheduleRig(t, "discord:g1/t-confirm-create", "chat-otter-0301")
+	args := newScheduleArgs("weekly-drift")
+	// A field naming a creator is not an argument the tool reads.
+	args["createdBySubject"] = otherRequester.Subject
+	ans := r.callWith(t, "create", args)
+	if ans.Code != lib.ScheduleCodeOK || ans.Text != scheduleProposedText {
+		t.Fatalf("create = %+v, want the proposed answer", ans)
+	}
+	if w := r.store.written(); len(w) != 0 {
+		t.Fatalf("create wrote %v before any confirm", w)
+	}
+	p := r.openProposal(t)
+	form, err := parseScheduleCanonical(p.Canonical)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if form.Spec.Prompt != "Check the fleet\nfor drift." {
+		t.Errorf("the prompt wasn't normalized: %q", form.Spec.Prompt)
+	}
+	out := r.g.commitScheduleProposal(context.Background(), p)
+	if !out.Done || out.Line != "✅ Created schedule weekly-drift." {
+		t.Fatalf("commit = %+v", out)
+	}
+	u, err := r.store.Get(context.Background(), "weekly-drift")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, s, uid := ownedAnnotations(u)
+	if b != rigRequester.Backend || s != rigRequester.Subject || uid != testCreatorPolicyUID {
+		t.Fatalf("stamped %s/%s under %s, want the record's requester under the live uid", b, s, uid)
+	}
+	if got, _, _ := unstructured.NestedString(u.Object, "spec", "schedule"); got != "0 9 * * 1" {
+		t.Errorf("schedule = %q", got)
+	}
+}
+
+// The commit takes the creator from the record, whatever else the record's
+// change says: a proposal whose requester is another person stamps that
+// person, never the caller who happens to be serving.
+func TestScheduleCommit_StampsTheRecordsRequesterAlone(t *testing.T) {
+	t.Parallel()
+	r := startConfirmScheduleRig(t, "discord:g1/t-confirm-record", "chat-otter-0302")
+	c := applyScheduleArguments(scheduleContent{Name: "theirs-new"}, scheduleWriteArguments{
+		Schedule: strPtr("0 6 * * *"), Prompt: strPtr("p"), ProfileRef: &struct {
+			Name string `json:"name"`
+		}{Name: "fleet-audit"},
+	})
+	canonical, err := canonicalSchedule(scheduleActionCreate, c, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := r.g.commitScheduleProposal(context.Background(), Proposal{ID: "schedule-x", Canonical: canonical, Requester: otherRequester})
+	if !out.Done {
+		t.Fatalf("commit = %+v", out)
+	}
+	u, _ := r.store.Get(context.Background(), "theirs-new")
+	if b, s, _ := ownedAnnotations(u); b != otherRequester.Backend || s != otherRequester.Subject {
+		t.Fatalf("stamped %s/%s, want the record's requester", b, s)
+	}
+}
+
+func strPtr(s string) *string { return &s }
+
+// Create is create-only: a name taken between the proposal and the confirm
+// isn't overwritten.
+func TestScheduleCommit_CreateNeverOverwrites(t *testing.T) {
+	t.Parallel()
+	r := startConfirmScheduleRig(t, "discord:g1/t-confirm-taken", "chat-otter-0303")
+	if ans := r.callWith(t, "create", newScheduleArgs("taken")); ans.Code != lib.ScheduleCodeOK {
+		t.Fatalf("create = %+v", ans)
+	}
+	p := r.openProposal(t)
+	_ = r.store.Create(context.Background(), schedule("taken", &otherRequester, false))
+	out := r.g.commitScheduleProposal(context.Background(), p)
+	if out.Done || !strings.HasPrefix(out.Line, "Not created: ") {
+		t.Fatalf("commit over a taken name = %+v, want not created", out)
+	}
+	u, _ := r.store.Get(context.Background(), "taken")
+	if _, s, _ := ownedAnnotations(u); s != otherRequester.Subject {
+		t.Fatal("the commit overwrote another person's schedule")
+	}
+}
+
+// The cap is held at the proposal and again at the commit.
+func TestScheduleCreate_TheCapHoldsAtProposalAndAtCommit(t *testing.T) {
+	t.Parallel()
+	mine := TaskRequester{Backend: rigRequester.Backend, Subject: rigRequester.Subject}
+	var items []*unstructured.Unstructured
+	for i := 0; i < ScheduleCapPerRequester-1; i++ {
+		items = append(items, schedule("mine-"+string(rune('a'+i)), &mine, false))
+	}
+	r := startConfirmScheduleRig(t, "discord:g1/t-confirm-cap", "chat-otter-0304", items...)
+	if ans := r.callWith(t, "create", newScheduleArgs("one-more")); ans.Code != lib.ScheduleCodeOK {
+		t.Fatalf("create under the cap = %+v", ans)
+	}
+	p := r.openProposal(t)
+	_ = r.store.Create(context.Background(), schedule("mine-z", &mine, false))
+	if out := r.g.commitScheduleProposal(context.Background(), p); out.Done {
+		t.Fatalf("a commit past the cap = %+v, want refused", out)
+	}
+	if ans := r.callWith(t, "create", newScheduleArgs("two-more")); ans.Code != lib.ScheduleCodeRefused {
+		t.Fatalf("create at the cap = %+v, want refused", ans)
+	}
+}
+
+// Update proposes the whole resulting content at the version it read; the
+// commit keeps the creator and provenance, and refuses a schedule that moved.
+func TestScheduleUpdate_KeepsTheCreatorAndHoldsTheVersion(t *testing.T) {
+	t.Parallel()
+	mine := TaskRequester{Backend: rigRequester.Backend, Subject: rigRequester.Subject}
+	own := schedule("mine", &mine, false)
+	a := own.GetAnnotations()
+	a[agentScheduleCreatedUnderPolicyAnnotation] = testCreatorPolicyUID
+	own.SetAnnotations(a)
+	_ = unstructured.SetNestedField(own.Object, "job-key-kept", "spec", "delivery", "jobKey")
+	r := startConfirmScheduleRig(t, "discord:g1/t-confirm-update", "chat-otter-0305", own)
+	if ans := r.callWith(t, "update", map[string]any{"name": "mine", "prompt": "a new prompt"}); ans.Code != lib.ScheduleCodeOK {
+		t.Fatalf("update = %+v", ans)
+	}
+	p := r.openProposal(t)
+	form, _ := parseScheduleCanonical(p.Canonical)
+	if form.Metadata.ResourceVersion != "1" || form.Spec.Schedule != "0 9 * * *" || form.Spec.Prompt != "a new prompt" {
+		t.Fatalf("the update's canonical = %+v, want the whole content at version 1", form)
+	}
+	if out := r.g.commitScheduleProposal(context.Background(), p); !out.Done {
+		t.Fatalf("commit = %+v", out)
+	}
+	u, _ := r.store.Get(context.Background(), "mine")
+	if b, s, uid := ownedAnnotations(u); b != mine.Backend || s != mine.Subject || uid != testCreatorPolicyUID {
+		t.Fatalf("the update changed the creator: %s/%s %s", b, s, uid)
+	}
+	if k, _, _ := unstructured.NestedString(u.Object, "spec", "delivery", "jobKey"); k != "job-key-kept" {
+		t.Error("the update dropped a spec field the person doesn't set")
+	}
+	// The same proposal again: the schedule is at a newer version now.
+	if out := r.g.commitScheduleProposal(context.Background(), p); out.Done || !strings.Contains(out.Line, "changed after it was proposed") {
+		t.Fatalf("a stale commit = %+v, want refused", out)
+	}
+}
+
+// A person's schedule stamped under an earlier policy reads NeedsAdoption,
+// and the gateway can't adopt it: update is refused, with a line saying so.
+func TestScheduleUpdate_RefusesAScheduleUnderAnEarlierPolicy(t *testing.T) {
+	t.Parallel()
+	mine := TaskRequester{Backend: rigRequester.Backend, Subject: rigRequester.Subject}
+	stale := schedule("stale", &mine, false)
+	a := stale.GetAnnotations()
+	a[agentScheduleCreatedUnderPolicyAnnotation] = "policy-uid-earlier"
+	stale.SetAnnotations(a)
+	r := startConfirmScheduleRig(t, "discord:g1/t-confirm-stale", "chat-otter-0306", stale)
+	ans := r.callWith(t, "update", map[string]any{"name": "stale", "prompt": "x"})
+	if ans.Code != lib.ScheduleCodeRefused || !strings.Contains(ans.Text, "delete it and create it again") {
+		t.Fatalf("update of a stale schedule = %+v", ans)
+	}
+}
+
+// Without the policy's uid, or with the kind not registered, create and
+// update stay refused as before, and nothing is proposed.
+func TestScheduleCreate_StaysRefusedWithoutThePolicyUID(t *testing.T) {
+	t.Parallel()
+	r := startScheduleRig(t, "discord:g1/t-confirm-nouid", "chat-otter-0307")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r.g.registerScheduleProposals(ctx)
+	ans := r.callWith(t, "create", newScheduleArgs("x"))
+	if ans.Code != lib.ScheduleCodeConfirmNotAvailable {
+		t.Fatalf("create with no policy uid = %+v, want the confirm refusal", ans)
+	}
+	r.g.cfg.CreatorPolicyUID = testCreatorPolicyUID
+	if ans := r.callWith(t, "create", newScheduleArgs("x")); ans.Code != lib.ScheduleCodeConfirmNotAvailable {
+		t.Fatalf("create with the kind unregistered = %+v, want the confirm refusal", ans)
+	}
+}
+
+// The kind is the elected gateway's alone: it goes when the lease does.
+func TestScheduleProposals_UnregisterWhenTheLeaseEnds(t *testing.T) {
+	t.Parallel()
+	r := startScheduleRig(t, "discord:g1/t-confirm-lease", "chat-otter-0308")
+	r.g.cfg.CreatorPolicyUID = testCreatorPolicyUID
+	ctx, cancel := context.WithCancel(context.Background())
+	r.g.registerScheduleProposals(ctx)
+	if !r.g.scheduleConfirmReady() {
+		t.Fatal("the kind isn't registered while the lease is held")
+	}
+	cancel()
+	deadline := time.Now().Add(5 * time.Second)
+	for r.g.scheduleConfirmReady() {
+		if time.Now().After(deadline) {
+			t.Fatal("the kind outlived the lease")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// The canonicalizer: normalization, and the refusals a card can't show.
+func TestScheduleContent_NormalizesAndRefuses(t *testing.T) {
+	t.Parallel()
+	if got := normalizeScheduleText("a\u00a0b\u00ad c  \r\nd\t\r\n "); got != "a b c\nd" {
+		t.Errorf("normalize = %q", got)
+	}
+	ok := scheduleContent{Name: "n", Schedule: "0 9 * * *", Prompt: "p", Profile: "fleet-audit"}
+	if r := scheduleContentRefusal(ok); r != "" {
+		t.Fatalf("a valid schedule refused: %s", r)
+	}
+	for name, change := range map[string]func(*scheduleContent){
+		"no name":         func(c *scheduleContent) { c.Name = "" },
+		"bad name":        func(c *scheduleContent) { c.Name = "Bad_Name" },
+		"four fields":     func(c *scheduleContent) { c.Schedule = "0 9 * *" },
+		"no prompt":       func(c *scheduleContent) { c.Prompt = "" },
+		"no profile":      func(c *scheduleContent) { c.Profile = "" },
+		"bad delivery":    func(c *scheduleContent) { c.DeliveryMode = "email" },
+		"dotted param":    func(c *scheduleContent) { c.Parameters = map[string]string{"a.b": "x"} },
+		"empty param":     func(c *scheduleContent) { c.Parameters = map[string]string{"a": ""} },
+		"duplicate skill": func(c *scheduleContent) { c.Skills = []string{"s", "s"} },
+	} {
+		c := ok
+		change(&c)
+		if scheduleContentRefusal(c) == "" {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	a, _ := canonicalSchedule(scheduleActionCreate, scheduleContent{Name: "n", Schedule: "0 9 * * *", Prompt: "p", Profile: "x",
+		Parameters: map[string]string{"b": "2", "a": "1"}}, "")
+	b, _ := canonicalSchedule(scheduleActionCreate, scheduleContent{Name: "n", Schedule: "0 9 * * *", Prompt: "p", Profile: "x",
+		Parameters: map[string]string{"a": "1", "b": "2"}}, "")
+	if string(a) != string(b) {
+		t.Error("the same content gave two canonical forms")
+	}
+	if _, err := parseScheduleCanonical([]byte(`{"version":2,"action":"create","metadata":{"name":"n"},"spec":{"schedule":"s","prompt":"p","profileRef":{"name":"x"}}}`)); err == nil {
+		t.Error("a later form was read")
+	}
+	if _, err := parseScheduleCanonical([]byte(`{"version":1,"action":"update","metadata":{"name":"n"},"spec":{"schedule":"s","prompt":"p","profileRef":{"name":"x"}}}`)); err == nil {
+		t.Error("an update with no version was read")
+	}
+	labels := scheduleProposalLabels(a)
+	if labels.Keys["spec.parameters.a"] == "" || labels.Keys["spec.parameters.b"] == "" {
+		t.Error("a parameter has no label, so its card would be refused")
+	}
+}
+
+// End to end: the tool's create proposes, the person's own press on the card
+// commits, and the schedule exists stamped from the record. Another person's
+// press commits nothing.
+func TestScheduleCreate_ThePersonsPressCreatesIt(t *testing.T) {
+	t.Parallel()
+	r := startConfirmScheduleRig(t, "discord:g1/t-confirm-press", "chat-otter-0309")
+	if ans := r.callWith(t, "create", newScheduleArgs("pressed")); ans.Code != lib.ScheduleCodeOK {
+		t.Fatalf("create = %+v", ans)
+	}
+	p := r.openProposal(t)
+	press := func(author, messageID string) {
+		r.adapter.inbox <- InboundMessage{Conversation: r.key, Kind: "group", AuthorID: author, MessageID: messageID,
+			Text: proposalConfirmPrefix + p.ID, Click: true, Viewer: "viewer-" + author, GatewayPressOn: p.MessageID}
+	}
+	press("1002", "press-other")
+	time.Sleep(300 * time.Millisecond)
+	if w := r.store.written(); len(w) != 0 {
+		t.Fatalf("another person's press wrote %v", w)
+	}
+	press("1001", "press-mine")
+	waitFor(t, "the confirmed schedule", func() bool {
+		u, err := r.store.Get(context.Background(), "pressed")
+		return err == nil && u != nil
+	})
+	u, _ := r.store.Get(context.Background(), "pressed")
+	if b, s, uid := ownedAnnotations(u); b != rigRequester.Backend || s != rigRequester.Subject || uid != testCreatorPolicyUID {
+		t.Fatalf("stamped %s/%s under %s", b, s, uid)
+	}
+}
