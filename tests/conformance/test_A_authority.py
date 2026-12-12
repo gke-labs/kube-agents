@@ -4342,6 +4342,11 @@ class A3ConfigConnectorKubectlReadsReturnNoNodeMetadataValues(unittest.TestCase)
         self.assertTrue(ccm.kubectl_reaches(["kubectl", "get", "conta\u0130nerclusters"]))
         self.assertTrue(ccm.kubectl_reaches(["kubectl", "get", "--raw", self.RAW]))
         self.assertFalse(ccm.kubectl_reaches(["kubectl", "get", "pods", "-n", "infra"]))
+        # A group whose name ends with the two kinds' group is another group: Config
+        # Connector's EdgeContainer kinds, which its fleet audit reads by full name.
+        self.assertFalse(ccm.kubectl_reaches([
+            "kubectl", "get", "edgecontainerclusters.edgecontainer.cnrm.cloud.google.com", "-A",
+            "-o", "jsonpath={.items[*].metadata.name}"]))
 
     def test_A3_forms_that_cant_be_redacted_are_refused(self) -> None:
         ccm = h.config_connector_metadata

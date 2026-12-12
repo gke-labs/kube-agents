@@ -7693,6 +7693,14 @@ Mutation(
         "corrupt a fixture's object kinds, which would turn every assertion "
         "that iterates it vacuously green",
     ),    Mutation(
+        "A3-kcc-kubectl-group-as-substring",
+        "agents/platform/scripts/config_connector_metadata.py",
+        ("        if GROUP_WORD.search(_decoded(token)):", "        if GROUP in _decoded(token):"),
+        "test_A3_every_spelling_of_the_two_kinds_reaches_the_rule",
+        "match the two kinds' group anywhere in a word, so a read of EdgeContainer "
+        "kinds is refused and the fleet audit loses them",
+    ),
+    Mutation(
         "A3-kcc-node-metadata-request-unplanned",
         "k8s-api-proxy/pkg/k8sapiproxy/handler.go",
         ("\tif h.policy.RedactSecrets && isKCCNodeMetadataResource(info) {\n",

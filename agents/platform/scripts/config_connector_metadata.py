@@ -73,6 +73,9 @@ TOOLS = frozenset({GET_TOOL, DESCRIBE_TOOL})
 RULE = "gcp.config-connector-node-metadata"
 
 GROUP = "container.cnrm.cloud.google.com"
+# The group as a word of its own: not the end of another group's name, such as
+# `edgecontainer.cnrm.cloud.google.com`.
+GROUP_WORD = re.compile(r"(?<![A-Za-z0-9-])" + re.escape(GROUP))
 KINDS = frozenset({"ContainerCluster", "ContainerNodePool"})
 LIST_KINDS = frozenset(kind + "List" for kind in KINDS)
 LIST_KIND = "List"
@@ -846,13 +849,14 @@ def kubectl_reaches(argv: list[str]) -> bool:
     Any word that isn't a flag is read as a resource type, as
     `reaches_by_arguments` reads `resourceType`: comma-separated, before any
     ``/name``, case-folded, cut at its first dot. So is one with a character
-    outside ASCII. A token that names the two kinds' API group reaches them
-    too (a ``--raw`` path).
+    outside ASCII. A token that names the two kinds' API group reaches them too
+    (a ``--raw`` path), when the group is a word of its own and not the end of
+    another group's name.
     """
     for token in argv[1:]:
         if not token.isascii():
             return True
-        if GROUP in _decoded(token):
+        if GROUP_WORD.search(_decoded(token)):
             return True
         if token.startswith("-"):
             continue

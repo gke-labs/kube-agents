@@ -368,7 +368,12 @@ class KubectlCheckTest(unittest.TestCase):
         self.assertTrue(ccm.kubectl_reaches(kubectl(
             "get", "--raw", "/apis/container%2ecnrm.cloud.google.com/v1beta1/containerclusters")))
         for argv in (kubectl("get", "pods"), kubectl("get", "-n", "infra", "deploy/web"),
-                     kubectl("api-resources", "-o", "wide"), kubectl("get", "storagebuckets")):
+                     kubectl("api-resources", "-o", "wide"), kubectl("get", "storagebuckets"),
+                     # Groups whose names end with the two kinds' group are other groups.
+                     kubectl("get", "edgecontainerclusters.edgecontainer.cnrm.cloud.google.com", "-A",
+                             "-o", "jsonpath={.items[*].metadata.name}"),
+                     kubectl("get", "--raw", "/apis/edgecontainer.cnrm.cloud.google.com/v1beta1/edgecontainerclusters"),
+                     kubectl("get", "x.edge-container.cnrm.cloud.google.com")):
             self.assertFalse(ccm.kubectl_reaches(argv), argv)
 
     def test_forms_that_cant_be_redacted_are_refused(self):

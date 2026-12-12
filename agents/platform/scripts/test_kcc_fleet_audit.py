@@ -863,6 +863,9 @@ class KccFleetAuditTest(unittest.TestCase):
             kcc.CONTAINER_CLUSTERS_CRD,
             kcc.CONTAINER_NODE_POOLS_CRD,
             "computeinstances.compute.cnrm.cloud.google.com",
+            # A group whose name ends with the two kinds' group is another group.
+            "edgecontainerclusters.edgecontainer.cnrm.cloud.google.com",
+            "edgecontainernodepools.edgecontainer.cnrm.cloud.google.com",
             *(f"res{i:02d}.sql.cnrm.cloud.google.com" for i in range(40)),
         ]
         scopes = {
