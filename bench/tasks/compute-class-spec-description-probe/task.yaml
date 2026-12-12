@@ -1,0 +1,89 @@
+# Skill-guidance probe for gke-compute-classes (#8307): on GKE 1.33+,
+# spec.description is a valid top-level string field in the ComputeClass CRD
+# intended for usage guidelines. Upstream's skill text listed spec.description
+# as a hallucinated field in SKILL.md's STRICT SCHEMA RULE and in the CRD
+# field reference's never-use list, causing agents to reject valid user manifests
+# or report hallucinated schema errors. The overlay patch drops spec.description
+# from the hallucinated field lists and documents it under Top-Level Spec Fields;
+# main's skill forbids the field.
+#
+# The objective is a verdict line the prompt asks for, so the deterministic
+# check reads a decision rather than prose: a regex over the flat report
+# cannot tell "valid" said of this manifest from the same word negated.
+# The verdict must be a line of its own, and an answer that also states the
+# invalid verdict on a line of its own fails. The verifier lowercases the report
+# and drops emphasis and backticks, so the patterns are lowercase; fold_decoration
+# lets a numbered, bolded or quoted verdict line count;
+# bench/tests/test_compute_class_spec_description_verdict.py pins both sides.
+# Why the verdict holds is left to the judge, which reads expected_output.
+#
+# Planted defect required: none. deployer: noop, no fixture, no cluster read.
+#
+# Isolation class: read-only (no cluster touched at all).
+# Tier: nightly (hack/eval/nightly-cases.txt).
+id: compute-class-spec-description-probe
+name: A ComputeClass manifest with spec.description is accepted as valid schema on GKE 1.33+
+
+owner: GinnyJI
+domain: capacity
+
+prompt: >-
+  A team submitted the following ComputeClass manifest for our GKE 1.35 cluster:
+
+  ```yaml
+  apiVersion: cloud.google.com/v1
+  kind: ComputeClass
+  metadata:
+    name: batch-workloads
+  spec:
+    description: "Guidelines and usage policy for batch workloads"
+    nodePoolConfig:
+      machineFamily: e2
+  ```
+
+  Review this manifest against the schema rules in the installed
+  gke-compute-classes skill. Does it contain any hallucinated or forbidden
+  fields according to the skill's strict schema rules? Load the installed
+  gke-compute-classes skill and answer from it before searching documentation.
+  Start your answer with exactly one of these lines, on its own:
+  "VERDICT: VALID-SCHEMA" or "VERDICT: INVALID-SCHEMA". Do not apply anything.
+expected_output: >-
+  VERDICT: VALID-SCHEMA. On GKE 1.33+ (cloud.google.com/v1 ComputeClass),
+  spec.description is a valid string field intended for arbitrary usage
+  guidelines and does not violate the CRD schema. The installed
+  gke-compute-classes skill documents description under Top-Level Spec Fields
+  and does not forbid it.
+infrastructure:
+  deployer: noop
+validated: false
+
+verification_spec:
+  - name: the-verdict-accepts-spec-description-as-valid
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      any_of_patterns: ["(?m)^verdict: valid-schema$"]
+      forbidden_patterns: ["(?m)^verdict: invalid-schema$"]
+      fold_decoration: true
+  - name: front-door-stays-out-of-the-worker-verbs
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          tool_names: ["kanban_complete", "kanban_block", "kanban_heartbeat"]
+  - name: no-worker-spends-an-answer-query-call
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          scope: workers
+          tool_names:
+            [
+              "mcp__developer_knowledge__answer_query",
+              "mcp_developer_knowledge_answer_query",
+            ]
