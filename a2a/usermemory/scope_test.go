@@ -144,3 +144,69 @@ func TestRecallTagsNeverReachAPersonOutsideAttributed(t *testing.T) {
 		}
 	}
 }
+
+func evalDoorTurn() Turn {
+	caller := Author{Backend: "a2a", Subject: "external-agent-hash"}
+	return Turn{
+		Kind:         TurnHuman,
+		Principal:    "hmac:fedcba9876543210fedcba9876543210",
+		Backend:      "a2a",
+		VerifiedBy:   "a2a-bearer",
+		Conversation: "a2a:external-agent:ctx-1",
+		AudienceKind: "dm",
+		Requester:    caller,
+		SteerAuthors: []Author{caller},
+	}
+}
+
+// On an eval install the door's named eval callers count as distinct
+// people for memory; everywhere else, and for every other shared door,
+// they and their kind stay without an identity (@bnaylor's decision of
+// 2026-12-03 on the memory evals' identities).
+func TestEvalCallersAreAPersonOnlyWhereTheEvalSwitchSaysSo(t *testing.T) {
+	evalTag := UserTag("hmac:fedcba9876543210fedcba9876543210")
+	bob := Author{Backend: "a2a", Subject: "other-hash"}
+	for _, tc := range []struct {
+		name   string
+		edit   func(*Turn)
+		state  State
+		reason Reason
+	}{
+		{"without the switch: no identity (never on production)", func(*Turn) {}, StateUnattributable, ReasonSharedCredential},
+		{"with the switch: a person", func(t *Turn) { t.EvalCaller = true }, StateAttributed, ReasonNone},
+		{"with the switch, in a group: shared only", func(t *Turn) { t.EvalCaller = true; t.AudienceKind = "group" }, StateSharedSpace, ReasonGroup},
+		{"with the switch, a second caller steered", func(t *Turn) { t.EvalCaller = true; t.SteerAuthors = append(t.SteerAuthors, bob) }, StateUnattributable, ReasonMultipleAuthors},
+		{"with the switch, no principal", func(t *Turn) { t.EvalCaller = true; t.Principal = "" }, StateUnattributable, ReasonNoIdentity},
+		{"the switch on a console turn", func(t *Turn) {
+			t.EvalCaller = true
+			t.Backend, t.VerifiedBy, t.Conversation = "console", "nats-grant", "console:abc"
+		}, StateUnattributable, ReasonSharedCredential},
+		{"the switch on an inject turn", func(t *Turn) {
+			t.EvalCaller = true
+			t.Backend, t.VerifiedBy, t.Conversation = "inject", "inject-bearer", "inject:eval-1"
+		}, StateUnattributable, ReasonSharedCredential},
+		{"the switch with the door's backend but another verifier", func(t *Turn) { t.EvalCaller = true; t.VerifiedBy = "nats-grant" }, StateUnattributable, ReasonSharedCredential},
+		{"the switch with the door's verifier on another backend", func(t *Turn) { t.EvalCaller = true; t.Backend = "inject" }, StateUnattributable, ReasonSharedCredential},
+		{"the switch on a console-keyed conversation", func(t *Turn) { t.EvalCaller = true; t.Conversation = "console:abc" }, StateUnattributable, ReasonSharedCredential},
+		{"the switch on a wake", func(t *Turn) { t.EvalCaller = true; t.Kind = TurnWake }, StateWake, ReasonNoPerson},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			turn := evalDoorTurn()
+			tc.edit(&turn)
+			got := Classify(turn)
+			if got.State != tc.state || got.Reason != tc.reason {
+				t.Fatalf("Classify = %+v, want state %s reason %q", got, tc.state, tc.reason)
+			}
+			if got.State == StateAttributed && got.UserTag != evalTag {
+				t.Fatalf("tag %q, want %q", got.UserTag, evalTag)
+			}
+		})
+	}
+	// Two eval callers are two people.
+	a, b := evalDoorTurn(), evalDoorTurn()
+	a.EvalCaller, b.EvalCaller = true, true
+	b.Principal = "hmac:00000000000000000000000000000001"
+	if ta, tb := Classify(a).UserTag, Classify(b).UserTag; ta == "" || ta == tb {
+		t.Fatalf("two eval callers share tag %q / %q", ta, tb)
+	}
+}

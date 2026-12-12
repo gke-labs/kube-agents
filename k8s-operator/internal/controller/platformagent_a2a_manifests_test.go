@@ -6529,15 +6529,19 @@ func TestA2AAgentDoorRendersUnderTheFlag(t *testing.T) {
 	if err := cl.Get(ctx, types.NamespacedName{Name: a2aDoorName(agent), Namespace: agent.Namespace}, cm); err != nil {
 		t.Fatalf("door principal map: %v", err)
 	}
-	lines := strings.Fields(strings.TrimSpace(cm.Data[a2aDoorPrincipalMapKey]))
-	if len(cm.Data) != 1 || len(lines) != 2 {
-		t.Fatalf("the map is %q under %d keys, want one prefixed entry", cm.Data[a2aDoorPrincipalMapKey], len(cm.Data))
+	entries := strings.Split(strings.TrimSpace(cm.Data[a2aDoorPrincipalMapKey]), "\n")
+	if len(cm.Data) != 1 || len(entries) != 2 {
+		t.Fatalf("the map is %q under %d keys, want two prefixed entries", cm.Data[a2aDoorPrincipalMapKey], len(cm.Data))
 	}
-	if lines[0] != a2aDoorPrincipalPrefix+a2aDoorCaller {
-		t.Errorf("the map's key is %q, want it qualified with %q", lines[0], a2aDoorPrincipalPrefix)
-	}
-	if !strings.HasPrefix(lines[1], "eval:") {
-		t.Errorf("the map admits %q, which is not an eval identity", lines[1])
+	for i, want := range []string{a2aDoorCaller, a2aDoorOtherCaller} {
+		fields := strings.Fields(entries[i])
+		if len(fields) != 2 || fields[0] != a2aDoorPrincipalPrefix+want {
+			t.Errorf("entry %d is %q, want the key %q qualified with %q", i, entries[i], want, a2aDoorPrincipalPrefix)
+			continue
+		}
+		if !strings.HasPrefix(fields[1], "eval:") {
+			t.Errorf("the map admits %q, which is not an eval identity", fields[1])
+		}
 	}
 
 	secret := &corev1.Secret{}
@@ -8046,5 +8050,55 @@ func TestBuildA2AGatewayDeploymentForwardsLiteralProxyEnv(t *testing.T) {
 		if a2aGatewayProxyEnvNames[ev.Name] {
 			t.Errorf("unexpected proxy env %s rendered without proxy settings", ev.Name)
 		}
+	}
+}
+
+// TestTheA2ADoorsDelegationListsReachTheGateway: each door class with an
+// entry renders its own variable, ids trimmed and their case kept (the
+// gateway compares them exactly); a class with none renders nothing, which
+// the gateway reads as nobody; and nothing renders without the door.
+func TestTheA2ADoorsDelegationListsReachTheGateway(t *testing.T) {
+	t.Setenv(a2aAgentDoorEnvVar, "true")
+	agent := &agentv1alpha1.PlatformAgent{Spec: agentv1alpha1.PlatformAgentSpec{Integration: &agentv1alpha1.PlatformAgentIntegrationSpec{
+		A2ADoor: &agentv1alpha1.A2ADoorSpec{DelegateAllowedUsers: []agentv1alpha1.A2ADoorCaller{
+			{Backend: a2aDoorEvalBackend, User: " external-agent "},
+			{Backend: a2aDoorGoogleBackend, User: "Dev@Example.com"},
+			{Backend: a2aDoorEvalBackend, User: "bench"},
+		}},
+	}}}
+	env := envMapOf(a2aDoorDelegateAllowlistEnv(agent))
+	if got := env[a2aTargetAllowedUsersA2AEnvVar].Value; got != "external-agent,bench" {
+		t.Errorf("%s = %q", a2aTargetAllowedUsersA2AEnvVar, got)
+	}
+	if got := env[a2aTargetAllowedUsersA2AGoogleEnvVar].Value; got != "Dev@Example.com" {
+		t.Errorf("%s = %q, want the case kept", a2aTargetAllowedUsersA2AGoogleEnvVar, got)
+	}
+	if _, ok := env[a2aTargetAllowedUsersA2AEntraEnvVar]; ok {
+		t.Errorf("%s rendered for a class with no entries", a2aTargetAllowedUsersA2AEntraEnvVar)
+	}
+	agent.Spec.Integration.A2ADoor = nil
+	if got := a2aDoorDelegateAllowlistEnv(agent); len(got) != 0 {
+		t.Errorf("no a2aDoor section rendered %v", got)
+	}
+	agent.Spec.Integration.A2ADoor = &agentv1alpha1.A2ADoorSpec{DelegateAllowedUsers: []agentv1alpha1.A2ADoorCaller{{Backend: a2aDoorEvalBackend, User: "x"}}}
+	t.Setenv(a2aAgentDoorEnvVar, "")
+	if got := a2aDoorDelegateAllowlistEnv(agent); len(got) != 0 {
+		t.Errorf("rendered without the door: %v", got)
+	}
+}
+
+// TestTheA2ADoorsDelegationListsReachTheGatewayDeployment: the lists ride
+// the gateway Deployment's env, beside the target lists.
+func TestTheA2ADoorsDelegationListsReachTheGatewayDeployment(t *testing.T) {
+	t.Setenv(a2aAgentDoorEnvVar, "true")
+	t.Setenv(a2aInjectBackendEnvVar, "")
+	agent := a2aTestAgent()
+	if agent.Spec.Integration == nil {
+		agent.Spec.Integration = &agentv1alpha1.PlatformAgentIntegrationSpec{}
+	}
+	agent.Spec.Integration.A2ADoor = &agentv1alpha1.A2ADoorSpec{DelegateAllowedUsers: []agentv1alpha1.A2ADoorCaller{{Backend: a2aDoorEvalBackend, User: a2aDoorCaller}}}
+	env := envMapOf(buildA2AGatewayDeployment(agent).Spec.Template.Spec.Containers[0].Env)
+	if got := env[a2aTargetAllowedUsersA2AEnvVar].Value; got != a2aDoorCaller {
+		t.Errorf("%s on the gateway = %q, want %q", a2aTargetAllowedUsersA2AEnvVar, got, a2aDoorCaller)
 	}
 }

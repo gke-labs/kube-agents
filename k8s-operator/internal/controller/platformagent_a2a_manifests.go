@@ -391,6 +391,19 @@ const (
 	a2aTargetAllowedUsersSlackEnvVar = "A2A_TARGET_ALLOWED_USERS_SLACK"
 	a2aTargetAllowedUsersTeamsEnvVar = "A2A_TARGET_ALLOWED_USERS_TEAMS"
 
+	// The A2A door's delegation lists, one per door class, rendered from
+	// spec.integration.a2aDoor.delegateAllowedUsers (a2aDoorDelegateAllowlistEnv).
+	// Unlike the lists above, an unset variable is nobody, not everyone.
+	a2aTargetAllowedUsersA2AEnvVar       = "A2A_TARGET_ALLOWED_USERS_A2A"
+	a2aTargetAllowedUsersA2AGoogleEnvVar = "A2A_TARGET_ALLOWED_USERS_A2A_GOOGLE"
+	a2aTargetAllowedUsersA2AEntraEnvVar  = "A2A_TARGET_ALLOWED_USERS_A2A_ENTRA"
+
+	// The door classes, as spec.integration.a2aDoor.delegateAllowedUsers and
+	// the gateway name them.
+	a2aDoorEvalBackend   = "a2a"
+	a2aDoorGoogleBackend = "a2a-google"
+	a2aDoorEntraBackend  = "a2a-entra"
+
 	// a2aTierMembershipEnvVar carries spec.tiers.membership to the gateway
 	// as backend:user=tier, comma-separated, plaintext like the allowlists:
 	// the gateway HMACs the ids. Spelled the same in a2a/gateway/
@@ -485,6 +498,13 @@ const (
 	// the switch that renders THAT is a different decision from this one.
 	a2aAgentDoorEnvVar = "A2A_AGENT_DOOR"
 
+	// a2aEvalMemoryCallersEnvVar is the gateway's switch for the door's
+	// named eval callers counting as people for memory, and for the door's
+	// caller echo (a2a/gateway/config.go, EvalMemoryCallers). Rendered only
+	// with both a2aAgentDoorEnvVar and a2aInjectBackendEnvVar, the
+	// eval-install marker.
+	a2aEvalMemoryCallersEnvVar = "A2A_EVAL_MEMORY_CALLERS"
+
 	// The door's listen address: the pod's loopback on its own port, beside
 	// the inject door's, so the two can be armed together. Reached the way
 	// the inject door is, by `kubectl port-forward` to the ClusterIP below;
@@ -503,7 +523,7 @@ const (
 	// runs a gateway, and the MCP server always has one behind it.
 	a2aConsoleDoorEnvVar = "A2A_CONSOLE_DOOR"
 
-	// The one caller the door admits and the principal it stands for. The
+	// The first of the two callers the door admits and the principal it stands for. The
 	// key carries the door's prefix and the value is an eval identity, and
 	// the gateway refuses anything else (resolveA2APrincipal in
 	// a2a/gateway/gchat.go), which is what keeps a door that takes its
@@ -513,6 +533,12 @@ const (
 	a2aDoorCaller          = "external-agent"
 	a2aDoorPrincipalPrefix = "a2a:"
 	a2aDoorPrincipal       = "eval:external-agent"
+
+	// A second caller under the same token and the same eval namespace, so
+	// an eval can drive two distinct door callers: one on the door's
+	// delegation list and one off it.
+	a2aDoorOtherCaller    = "external-agent-other"
+	a2aDoorOtherPrincipal = "eval:external-agent-other"
 
 	// The door's own map, mounted at its own path and named to the gateway
 	// by its own env: never the chat map, never the inject map.
@@ -1852,6 +1878,36 @@ func a2aTargetAllowlistEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
 	// an empty list with the switch off renders empty and admits nobody.
 	if a2aTeamsArmed(agent) && !(integ.Teams.AllowAllUsers != nil && *integ.Teams.AllowAllUsers) {
 		env = append(env, corev1.EnvVar{Name: a2aTargetAllowedUsersTeamsEnvVar, Value: join(integ.Teams.AllowedUsers, true)})
+	}
+	return env
+}
+
+// a2aDoorDelegateAllowlistEnv renders spec.integration.a2aDoor.delegateAllowedUsers
+// for the gateway: one variable per door class that has an entry, each a
+// comma-joined list of that class's ids, trimmed and with their case kept
+// (the gateway compares them exactly, as the caller's token spells them). A
+// class with no entry renders nothing, which the gateway reads as nobody
+// from that class may delegate. Nothing renders on an install without the
+// door (a2aAgentDoorEnabled): there is no caller to list.
+func a2aDoorDelegateAllowlistEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
+	if !a2aAgentDoorEnabled() || agent.Spec.Integration == nil || agent.Spec.Integration.A2ADoor == nil {
+		return nil
+	}
+	byBackend := map[string][]string{}
+	for _, c := range agent.Spec.Integration.A2ADoor.DelegateAllowedUsers {
+		if id := strings.TrimSpace(c.User); id != "" {
+			byBackend[c.Backend] = append(byBackend[c.Backend], id)
+		}
+	}
+	var env []corev1.EnvVar
+	for _, v := range []struct{ backend, name string }{
+		{a2aDoorEvalBackend, a2aTargetAllowedUsersA2AEnvVar},
+		{a2aDoorGoogleBackend, a2aTargetAllowedUsersA2AGoogleEnvVar},
+		{a2aDoorEntraBackend, a2aTargetAllowedUsersA2AEntraEnvVar},
+	} {
+		if ids, ok := byBackend[v.backend]; ok {
+			env = append(env, corev1.EnvVar{Name: v.name, Value: strings.Join(ids, ",")})
+		}
 	}
 	return env
 }
@@ -7523,9 +7579,9 @@ func buildA2ADoorService(agent *agentv1alpha1.PlatformAgent) *corev1.Service {
 	}
 }
 
-// buildA2ADoorPrincipalMap is the one-entry map that admits the door's one
-// caller, prefixed and eval-only for the reason buildA2AInjectPrincipalMap
-// gives.
+// buildA2ADoorPrincipalMap is the map that admits the door's two eval
+// callers (one for an eval to list for delegation, one to leave off),
+// prefixed and eval-only for the reason buildA2AInjectPrincipalMap gives.
 func buildA2ADoorPrincipalMap(agent *agentv1alpha1.PlatformAgent) *corev1.ConfigMap {
 	return &corev1.ConfigMap{
 		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
@@ -7535,8 +7591,9 @@ func buildA2ADoorPrincipalMap(agent *agentv1alpha1.PlatformAgent) *corev1.Config
 			Labels:    a2aLabels(agent, "door"),
 		},
 		Data: map[string]string{
-			a2aDoorPrincipalMapKey: fmt.Sprintf("%s%s %s\n",
-				a2aDoorPrincipalPrefix, a2aDoorCaller, a2aDoorPrincipal),
+			a2aDoorPrincipalMapKey: fmt.Sprintf("%s%s %s\n%s%s %s\n",
+				a2aDoorPrincipalPrefix, a2aDoorCaller, a2aDoorPrincipal,
+				a2aDoorPrincipalPrefix, a2aDoorOtherCaller, a2aDoorOtherPrincipal),
 		},
 	}
 }
@@ -7861,6 +7918,15 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 				Key:                  a2aDoorTokenKey,
 			}}},
 		)
+		// The door's named eval callers count as distinct people for
+		// per-user memory, and the door echoes each task's caller: only on
+		// an eval install, which the inject backend's switch marks (nothing
+		// sets it by default; hack/ci-deploy.sh does). The door's own flag
+		// alone is not enough: the door may be armed on a real install for
+		// real callers.
+		if a2aInjectBackendEnabled() {
+			injectEnv = append(injectEnv, corev1.EnvVar{Name: a2aEvalMemoryCallersEnvVar, Value: "true"})
+		}
 		injectPorts = append(injectPorts, corev1.ContainerPort{Name: "a2a", ContainerPort: a2aDoorPort})
 		injectMounts = append(injectMounts, corev1.VolumeMount{
 			Name: "a2a-door-principal-map", MountPath: a2aDoorPrincipalMapDir, ReadOnly: true,
@@ -8254,6 +8320,7 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 	env = append(env, injectEnv...)
 	env = append(env, clusterViewEnv...)
 	env = append(env, a2aTargetAllowlistEnv(agent)...)
+	env = append(env, a2aDoorDelegateAllowlistEnv(agent)...)
 	env = append(env, a2aTierMembershipEnv(agent)...)
 	if scopePublisherRendered(agent) {
 		env = append(env, corev1.EnvVar{Name: a2aResolvedScopeConfigMapEnvVar, Value: scopeResolvedConfigMapName(agent)})

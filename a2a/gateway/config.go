@@ -105,6 +105,9 @@ const defaultScopeFile = "/etc/kube-agents/scope.json"
 // relay-audience ServiceAccount token when the gchat backend is armed.
 const defaultGchatTokenPath = "/var/run/secrets/a2a-chat-relay/token" // #nosec G101 -- a path, not a credential
 
+// envEvalMemoryCallers is Config.EvalMemoryCallers's variable.
+const envEvalMemoryCallers = "A2A_EVAL_MEMORY_CALLERS"
+
 // envGchatHomeChannel carries the Chat home space the chat.notify route posts
 // to (notify.go); the operator renders it from googleChat.homeChannel.
 const envGchatHomeChannel = "A2A_GCHAT_HOME_CHANNEL"
@@ -461,9 +464,16 @@ type Config struct {
 	// backend -> ids in that backend's vocabulary. Only "platform" is
 	// populated from env today (EnvTargetAllowedUsersGchat/Slack); an absent
 	// pair means all authenticated users, and a present pair whose list is
-	// empty means nobody. The A2A door's backend ("a2a") is the exception:
-	// no pair for it means nobody (doorUnlisted). See allowlist.go.
+	// empty means nobody. The A2A door's backends are held to their own
+	// lists instead (DoorDelegateAllowedUsers). See allowlist.go.
 	TargetAllowedUsers map[string]map[string][]string
+	// DoorDelegateAllowedUsers is the A2A door's delegation lists, by door
+	// backend (a2a, a2a-google, a2a-entra) -> ids in that class's
+	// vocabulary (EnvTargetAllowedUsersA2A, ...A2AGoogle, ...A2AEntra). A
+	// listed caller's session may delegate to any target its other checks
+	// allow; no entry for a backend means nobody from it may, and a present
+	// entry whose list is empty means nobody too (doorRefusal).
+	DoorDelegateAllowedUsers map[string][]string
 	// TierMembership maps a person, by backend and plaintext user id, to the
 	// tier their AgentProfile tasks run at (#3659, Tier 2c): the operator
 	// renders the PlatformAgent's spec.tiers.membership into
@@ -843,6 +853,17 @@ type Config struct {
 	// window (72h at the dev default) after the split reaches the install.
 	StrictEventsWriter bool
 
+	// EvalMemoryCallers is the eval install's memory switch
+	// (A2A_EVAL_MEMORY_CALLERS=true). It echoes each static-token task's
+	// caller on the door's read route. For per-user memory it is what the
+	// gateway's recall puts on usermemory.Turn.EvalCaller, so the door's
+	// named eval callers count as distinct people; that takes effect once
+	// the gateway recalls per-user memory (#8071). Memory only: tiers,
+	// delegation and everything else treat them as before. The operator
+	// renders it only on an eval install with the A2A door armed; any other
+	// install never sets it.
+	EvalMemoryCallers bool
+
 	// AuthorityTier and AuthorityScope are what the gateway mints a task's
 	// root capability at: the ceiling for this agent, from which every hop
 	// can only narrow.
@@ -1204,6 +1225,7 @@ func FromEnv() (*Config, error) {
 
 		SessionServiceAccount:  os.Getenv("A2A_SESSION_SERVICE_ACCOUNT"),
 		StrictEventsWriter:     os.Getenv("A2A_STRICT_EVENTS_WRITER") == "true",
+		EvalMemoryCallers:      os.Getenv(envEvalMemoryCallers) == envTrue,
 		SessionClusterView:     os.Getenv("A2A_SESSION_CLUSTER_VIEW") == "true",
 		CredentialProxyURL:     os.Getenv("A2A_CREDENTIAL_PROXY_URL"),
 		CredentialProxyExecURL: os.Getenv("A2A_CREDENTIAL_PROXY_EXEC_URL"),
@@ -1299,6 +1321,18 @@ func FromEnv() (*Config, error) {
 	}
 	if len(platformLists) > 0 {
 		cfg.TargetAllowedUsers[targetPlatform] = platformLists
+	}
+	// The door's lists, read the same way: set, even set empty, is a list;
+	// unset is none, which for the door is nobody.
+	cfg.DoorDelegateAllowedUsers = map[string][]string{}
+	for backend, env := range map[string]string{
+		a2aBackend:       EnvTargetAllowedUsersA2A,
+		a2aGoogleBackend: EnvTargetAllowedUsersA2AGoogle,
+		a2aEntraBackend:  EnvTargetAllowedUsersA2AEntra,
+	} {
+		if raw, ok := os.LookupEnv(env); ok {
+			cfg.DoorDelegateAllowedUsers[backend] = append([]string{}, splitList(raw)...)
+		}
 	}
 	members, err := parseTierMembership(os.Getenv(EnvTierMembership))
 	if err != nil {

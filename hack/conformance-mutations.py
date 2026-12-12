@@ -6454,6 +6454,53 @@ Mutation(
         "comments sees the check changed",
     ),
     Mutation(
+        "C1-door-absent-list-admits",
+        "a2a/gateway/allowlist.go",
+        ('\tif set == nil {\n\t\treturn ruleDelegationDoorUnlisted\n\t}',
+         '\tif set == nil {\n\t\treturn ""\n\t}'),
+        "test_C1_the_a2a_doors_absent_delegation_list_is_nobody",
+        "make the A2A door fail open like a chat backend: no list for a door "
+        "class admits every caller its principal map or sign-in list lets "
+        "through, so every door session delegates",
+    ),
+    Mutation(
+        "C1-door-membership-ignores-the-subject",
+        "a2a/gateway/allowlist.go",
+        ('\tif subject == "" || !set[subject] {\n\t\treturn rule\n\t}',
+         '\tif subject == "" {\n\t\treturn rule\n\t}'),
+        "test_C1_the_a2a_doors_absent_delegation_list_is_nobody",
+        "drop the membership test under a door list: any list, even one "
+        "naming someone else, admits every caller of that class",
+    ),
+    Mutation(
+        "C1-door-rule-drops-the-entra-class",
+        "a2a/gateway/allowlist.go",
+        ('return backend == a2aBackend || backend == a2aGoogleBackend || backend == a2aEntraBackend',
+         'return backend == a2aBackend || backend == a2aGoogleBackend'),
+        "test_C1_the_a2a_doors_absent_delegation_list_is_nobody",
+        "take the Entra sign-in class out of the door's rule; its callers "
+        "then delegate under the chat backends' absent-list rule, everyone",
+    ),
+    Mutation(
+        "C1-door-list-env-renamed-on-the-operator-side",
+        "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
+        ('a2aTargetAllowedUsersA2AGoogleEnvVar = "A2A_TARGET_ALLOWED_USERS_A2A_GOOGLE"',
+         'a2aTargetAllowedUsersA2AGoogleEnvVar = "A2A_TARGET_ALLOWED_USERS_GOOGLE"'),
+        "test_C1_the_a2a_doors_delegation_list_env_names_agree_across_the_module_boundary",
+        "rename the Google class's delegation list in the module that renders "
+        "it; the gateway reads no list for the class and refuses every listed "
+        "caller, with both Go suites green",
+    ),
+    Mutation(
+        "C1-door-list-render-swaps-two-classes",
+        "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
+        ('{a2aDoorGoogleBackend, a2aTargetAllowedUsersA2AGoogleEnvVar},\n\t\t{a2aDoorEntraBackend, a2aTargetAllowedUsersA2AEntraEnvVar},',
+         '{a2aDoorGoogleBackend, a2aTargetAllowedUsersA2AEntraEnvVar},\n\t\t{a2aDoorEntraBackend, a2aTargetAllowedUsersA2AGoogleEnvVar},'),
+        "test_C1_the_a2a_doors_delegation_list_env_names_agree_across_the_module_boundary",
+        "render the Google class's entries into the Entra variable and back: "
+        "the names still agree, but each class is checked against the other's ids",
+    ),
+    Mutation(
         "C1-relay-spells-the-delegate-artifact-by-hand",
         "a2a/gateway/relay.go",
         ('case lib.ArtifactDelegate:', 'case "delegate":'),

@@ -1074,3 +1074,14 @@ func TestA2ADoorOptionsCarryEverySignInClass(t *testing.T) {
 		t.Error("no logger")
 	}
 }
+
+// The eval switch reaches the door's caller echo, and its absence leaves the
+// echo off.
+func TestA2ADoorOptionsCarryTheEvalCallerEcho(t *testing.T) {
+	if a2aDoorOptions(&gateway.Config{}, slog.Default()).EvalCallerEcho {
+		t.Fatal("the echo is on without the eval switch")
+	}
+	if !a2aDoorOptions(&gateway.Config{EvalMemoryCallers: true}, slog.Default()).EvalCallerEcho {
+		t.Fatal("the eval switch doesn't reach the door")
+	}
+}
