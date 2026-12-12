@@ -401,8 +401,10 @@ class ComputeAuditClauseTest(unittest.TestCase):
     def test_only_listed_compute_methods_come_back(self):
         service = instance_metadata.COMPUTE_SERVICE_TERM
         prefix = f"NOT ({service} AND NOT protoPayload.methodName=~"
-        self.assertTrue(self.CLAUSE.startswith(prefix), self.CLAUSE)
-        pattern = self.CLAUSE[len(prefix):].removesuffix(")").strip('"')
+        compute = instance_metadata._compute_audit_clause(instance_metadata.KEPT_COMPUTE_METHODS)
+        self.assertTrue(self.CLAUSE.startswith(f"{compute} AND "), self.CLAUSE)
+        self.assertTrue(compute.startswith(prefix), compute)
+        pattern = compute[len(prefix):].removesuffix(")").strip('"')
         for method in instance_metadata.KEPT_COMPUTE_METHODS:
             with self.subTest(method=method):
                 self.assertRegex(f"v1.compute.{method}", pattern)
@@ -415,6 +417,29 @@ class ComputeAuditClauseTest(unittest.TestCase):
                        "v1.compute.instances.aMethodAddedLater", "compute.instances.update", ""):
             with self.subTest(method=method):
                 self.assertNotRegex(method, pattern)
+
+    def test_only_listed_container_methods_come_back(self):
+        service = instance_metadata.CONTAINER_SERVICE_TERM
+        prefix = f"NOT ({service} AND NOT protoPayload.methodName=~"
+        container = instance_metadata._container_audit_clause(instance_metadata.KEPT_CONTAINER_METHODS)
+        self.assertTrue(self.CLAUSE.endswith(f" AND {container}"), self.CLAUSE)
+        self.assertTrue(container.startswith(prefix), container)
+        pattern = container[len(prefix):].removesuffix(")").strip('"')
+        for method in instance_metadata.KEPT_CONTAINER_METHODS:
+            with self.subTest(method=method):
+                self.assertRegex(f"google.container.v1.ClusterManager.{method}", pattern)
+                self.assertRegex(f"google.container.v1beta1.ClusterManager.{method}", pattern)
+        for method in ("google.container.v1.ClusterManager.CreateCluster",
+                       "google.container.v1.ClusterManager.CreateNodePool",
+                       "google.container.v1.ClusterManager.UpdateCluster",
+                       "google.container.v1.ClusterManager.UpdateNodePool",
+                       "google.container.v1.ClusterManager.SetNodePoolSizeX",
+                       "google.container.v1.ClusterManager.AMethodAddedLater", ""):
+            with self.subTest(method=method):
+                self.assertNotRegex(method, pattern)
+
+    def test_an_empty_container_list_leaves_out_every_container_entry(self):
+        self.assertEqual(f"NOT {instance_metadata.CONTAINER_SERVICE_TERM}", instance_metadata._container_audit_clause(()))
 
     def test_an_empty_list_leaves_out_every_compute_entry(self):
         self.assertEqual(f"NOT {instance_metadata.COMPUTE_SERVICE_TERM}", instance_metadata._compute_audit_clause(()))

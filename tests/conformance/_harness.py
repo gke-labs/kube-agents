@@ -58,6 +58,7 @@ if str(_SCRIPTS_DIR) not in sys.path:
 # invisible precondition that turns into a skipped test later.
 import cluster_metadata_scope  # noqa: E402
 import config_connector_metadata  # noqa: E402
+import container_metadata  # noqa: E402
 import instance_metadata  # noqa: E402
 import command_policy  # noqa: E402
 import credential_proxy  # noqa: E402

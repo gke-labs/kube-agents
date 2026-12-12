@@ -7,6 +7,7 @@ import argparse
 import base64
 import cluster_metadata_scope
 import config_connector_metadata
+import container_metadata
 import instance_metadata
 import codecs
 import collections
@@ -21559,6 +21560,15 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 },
             )
             return
+        # A GKE cluster or node-pool read's --filter, as the caller wrote it,
+        # holds only the characters this broker and gcloud read alike, for
+        # every caller (container_metadata.check_filter_characters). It runs
+        # before the scope clause below is added to the filter.
+        try:
+            container_metadata.check_filter_characters(argv)
+        except instance_metadata.MetadataRefusal as exc:
+            self._refuse_instance_metadata(exc, request_id, audit, count)
+            return
         # A `logging read` filter gets the clause that drops the install's
         # excluded clusters' entries, for every caller, before confinement and
         # policy read it, so each judges the command that will run
@@ -21575,8 +21585,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             except scope_exclude.ExcludedCluster as exc:
                 self._refuse_excluded_cluster(exc, request_id, audit, count)
                 return
-        # Every caller's `logging read` leaves out Compute Engine audit
-        # entries other than the kept methods, whose requests carry no
+        # Every caller's `logging read` leaves out Compute Engine and GKE
+        # audit entries other than the kept methods, whose requests carry no
         # metadata (instance_metadata.without_compute_audit_entries).
         try:
             argv = instance_metadata.without_compute_audit_entries(argv)
@@ -21593,6 +21603,10 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         # caller (instance_metadata.forced_json). It is applied here, before
         # confinement, so a profile task's confined argv is the one that runs.
         argv = instance_metadata.forced_json(argv)
+        # A GKE cluster or node-pool read whose output is YAML runs with the
+        # same keys in JSON, so its node metadata can be read and redacted
+        # (container_metadata.forced_json).
+        argv = container_metadata.forced_json(argv)
         # A table read of Config Connector clusters or node pools runs with
         # each row's kind and its header, so their rows can be told and their
         # columns judged, for every caller (config_connector_metadata.kubectl_argv);
@@ -21840,6 +21854,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             try:
                 instance_metadata.check_argv(exec_argv)
                 instance_metadata.check_log_read(exec_argv)
+                container_metadata.check_argv(exec_argv)
             except instance_metadata.MetadataRefusal as exc:
                 self._refuse_instance_metadata(exc, request_id, audit, count)
                 return
@@ -21965,6 +21980,18 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 if withheld_stderr:
                     result = replace(result, stderr=metadata_stderr, stderr_cut_at=None)
                     LOGGER.info("command metadata stderr withheld request_id=%s", request_id)
+                # A GKE cluster or node-pool read's node metadata values, and
+                # its stderr, the same way (container_metadata).
+                node_stdout, node_count = container_metadata.redact_output(
+                    exec_argv, result.stdout, result.stdout_truncated or result.timed_out,
+                )
+                if node_count:
+                    result = replace(result, stdout=node_stdout, stdout_cut_at=None)
+                    LOGGER.info("command node metadata values redacted request_id=%s values=%d", request_id, node_count)
+                node_stderr, node_withheld = container_metadata.redact_stderr(exec_argv, result.stderr)
+                if node_withheld:
+                    result = replace(result, stderr=node_stderr, stderr_cut_at=None)
+                    LOGGER.info("command node metadata stderr withheld request_id=%s", request_id)
                 # A profile or session caller's output loses its credential
                 # shapes here (REDACTED_OUTPUT_ROLES); the log carries the
                 # count, never what was replaced.
@@ -22799,7 +22826,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             # logging read` does (withhold_own_logs), whether or not the install
             # excludes a cluster; a filter the clause can't go on is refused.
             try:
-                # ... and Compute Engine audit entries other than the kept
+                # ... and Compute Engine and GKE audit entries other than the kept
                 # methods (instance_metadata), as its `gcloud logging read` does.
                 parsed[api_policy.LOGGING_FILTER] = instance_metadata.with_compute_audit_clause(
                     cluster_metadata_scope.filter_without_namespace_logs(
@@ -22831,7 +22858,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         elif rule_id == api_policy.LOGGING_ENTRIES_LIST_RULE:
             # The same clauses `gcloud logging read` gets: an excluded
             # cluster's entries never come back (cluster_metadata_scope), and
-            # neither do Compute Engine audit entries other than the kept
+            # neither do Compute Engine and GKE audit entries other than the kept
             # methods (instance_metadata), for every caller.
             caller_filter = parsed.get(api_policy.LOGGING_FILTER, "")
             scoped_filter = caller_filter
@@ -23097,6 +23124,25 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 refused = ("UPSTREAM_UNREADABLE", "the upstream tools/list reply could not be read")
             else:
                 reply_body = filtered
+        if (
+            refused is None
+            and container_metadata.mcp_tool(server_name, message) is not None
+        ):
+            # A gke reply that carries a cluster or a node pool loses its node
+            # metadata values, for every caller; a 2xx reply the broker can't
+            # read is refused rather than relayed whole (container_metadata).
+            # So is an error status's body that may hold an object it can't
+            # read; another error body is relayed as it came.
+            node_redacted = container_metadata.redact_mcp_reply(reply_body)
+            failed = upstream.status >= HTTPStatus.MULTIPLE_CHOICES
+            if node_redacted is None and failed and not container_metadata.opens_object(reply_body.decode("utf-8", "replace")):
+                node_redacted = (reply_body, 0)
+            if node_redacted is None:
+                refused = ("UPSTREAM_UNREADABLE", "the upstream cluster or node-pool reply could not be read")
+            else:
+                reply_body, node_count = node_redacted
+                if node_count:
+                    LOGGER.info("mcp node metadata values redacted request_id=%s values=%d", request_id, node_count)
         if refused is None:
             # A gke Kubernetes read that reaches Config Connector clusters or
             # node pools loses their node metadata values, for every caller; a
