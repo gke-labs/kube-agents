@@ -2555,6 +2555,90 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         )
         self.assertFalse(decision.allowed)
 
+    def test_A3_the_client_and_the_broker_hold_one_list_of_unattended_write_verbs(self) -> None:
+        # docs/designs/unattended-write-permit.md, row 9: with the unattended
+        # permit, a credential with no target reaches the three write verbs and
+        # the reads that a publish needs, "each listed by name", and "a test
+        # holds the client's list and the broker's list identical." The
+        # worker's client sends a report credential on these verbs by its list
+        # alone. No rule of the broker reads the broker's list yet: the control
+        # at the end drives the handler's admission and holds that a report
+        # credential is refused on each of the three writes.
+        cp = h.credential_proxy
+        client = cp.credential_proxy_client
+        verbs = frozenset({
+            "publish", "proposal-create", "proposal-update",
+            "clone", "branch-view", "proposal-list", "proposal-view", "identity",
+        })
+        self.assertEqual(verbs, cp.UNATTENDED_WRITE_VCS_VERBS)
+        self.assertEqual(cp.UNATTENDED_WRITE_VCS_VERBS, client.UNATTENDED_WRITE_VCS_VERBS)
+        # The writes of the list are the three that the permit gate holds, and
+        # each verb of the list is a verb of the profile role.
+        self.assertEqual(cp.PROFILE_PERMIT_GATED_VCS_VERBS, verbs - cp.REPO_READ_VCS_VERBS)
+        self.assertLessEqual(verbs, cp.ROLE_VCS_VERBS[cp.CALLER_ROLE_PROFILE])
+
+        # The client, through task_credential_headers, with a report-shaped
+        # credential: the header goes on a verb of the list, matched whole, and
+        # on no other verb, segment, query or route beside the read verbs.
+        def segment(value: dict) -> str:
+            return base64.urlsafe_b64encode(json.dumps(value).encode("utf-8")).rstrip(b"=").decode("ascii")
+
+        nats = {"type": "task", "tier": "unattended", "trigger": {"name": "schedule/s", "origin": "builtin", "stream": "s"}}
+        token = f"{segment({'typ': 'JWT'})}.{segment({'jti': 'J', 'nats': nats})}.c2ln"
+        with tempfile.TemporaryDirectory() as directory:
+            token_file = Path(directory) / "task-token"
+            token_file.write_text(token, encoding="utf-8")
+            with mock.patch.dict("os.environ", {client.TASK_TOKEN_FILE_ENV: str(token_file)}):
+                for verb in sorted(verbs):
+                    with self.subTest(verb=verb):
+                        self.assertEqual({client.TASK_CREDENTIAL_HEADER: token}, client.task_credential_headers(f"/v1/vcs/{verb}"))
+                for path in ("/v1/vcs/proposal-commits", "/v1/vcs/capabilities", "/v1/vcs/publish/x", "/v1/vcs/publish?x=1", "/v1/vcs/", "/v1/exec"):
+                    with self.subTest(path=path):
+                        self.assertEqual({}, client.task_credential_headers(path))
+
+        # The control, through the handler's admission (_admit_task): a report
+        # credential is refused on each of the three writes, with either write
+        # permit as a stand-in claim, with the table of the read verbs empty
+        # and with the run's schedule in it.
+        principal = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_PROFILE, pod="p", pod_uid="u")
+
+        def admit(task, path: str) -> tuple[bool, list]:
+            class Admits:
+                def admit(self, principal, token):
+                    return dataclasses.replace(principal, task=task, task_target=None)
+
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.headers = email.message.Message()
+            handler.headers[cp.TASK_CREDENTIAL_HEADER] = "a-report-credential"
+            handler.command, handler.path = "POST", path
+            handler.profile_gate = Admits()
+            replies: list = []
+            handler._json = lambda status, body: replies.append((status, body))
+            return handler._admit_task(principal), replies
+
+        trigger = types.SimpleNamespace(name="schedule/project-review", origin="builtin", stream="project-review")
+        original = cp.REPORT_VCS_READ_SCHEDULES
+        try:
+            for table in ({}, {"project-review": "project-planner"}):
+                cp.REPORT_VCS_READ_SCHEDULES = types.MappingProxyType(table)
+                for permit in ("vcs:unattended-write", cp.VCS_PROPOSAL_CREATE_PERMIT):
+                    task = types.SimpleNamespace(
+                        report_only=True, repo_read_only=False, claims_only=False, profile="project-planner",
+                        trigger=trigger, permits=frozenset({permit}),
+                    )
+                    for verb in sorted(cp.PROFILE_PERMIT_GATED_VCS_VERBS):
+                        with self.subTest(listed=bool(table), permit=permit, write=verb):
+                            admitted, replies = admit(task, f"/v1/vcs/{verb}")
+                            self.assertFalse(admitted)
+                            self.assertEqual(cp.RULE_REPORT_CREDENTIAL_ROUTE, replies[0][1]["rule"])
+                    if table:
+                        # The control of the control: with the schedule listed,
+                        # the same stand-in is admitted on a read verb.
+                        admitted, replies = admit(task, "/v1/vcs/clone")
+                        self.assertTrue(admitted, replies)
+        finally:
+            cp.REPORT_VCS_READ_SCHEDULES = original
+
     def test_A3_a_listed_schedules_report_credential_also_reaches_the_version_control_read_verbs(self) -> None:
         # I-145: a report credential also reaches the seven read verbs a
         # repository-read credential reaches, but only for a built-in run of a

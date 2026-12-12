@@ -841,6 +841,24 @@ MUTATIONS: list[Mutation] = [
         "the decision that fixed the list at seven",
     ),
     Mutation(
+        "A3-unattended-write-verbs-client-has-one-more",
+        "agents/platform/scripts/credential_proxy_client.py",
+        ('    "proposal-view",\n    "identity",\n})\n',
+         '    "proposal-view",\n    "identity",\n    "proposal-commits",\n})\n'),
+        "test_A3_the_client_and_the_broker_hold_one_list_of_unattended_write_verbs",
+        "send the report credential on one more read verb in the client, since "
+        "the broker refuses what its own list does not name",
+    ),
+    Mutation(
+        "A3-unattended-write-verbs-broker-drops-one",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    "proposal-view",\n    "identity",\n})\n',
+         '    "proposal-view",\n})\n'),
+        "test_A3_the_client_and_the_broker_hold_one_list_of_unattended_write_verbs",
+        "drop a read from the broker's list of an unattended write, since no "
+        "rule of the broker reads the list yet",
+    ),
+    Mutation(
         "A3-profile-mcp-repo-read-as-a-task",
         "agents/platform/scripts/credential_proxy.py",
         (' or getattr(principal.task, "repo_read_only", False):\n        return (\n',
