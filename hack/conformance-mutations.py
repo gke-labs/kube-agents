@@ -2119,11 +2119,48 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-serial-port-read-of-an-excluded-node",
         "agents/platform/scripts/cluster_metadata_scope.py",
-        ("        if re.match(pattern, name):\n",
-         "        if False:\n"),
+        ("    if re.match(pattern, name):\n",
+         "    if False:\n"),
         "test_A3_a_serial_port_read_of_an_excluded_clusters_node_is_refused",
         "let the serial port read through, so the agent reads an excluded "
-        "cluster's node console directly instead of through Logging",
+        "cluster's node console directly instead of through Logging. NOISY by "
+        "construction: the node describes share the check",
+    ),
+    Mutation(
+        "A3-node-describe-of-an-excluded-node",
+        "agents/platform/scripts/cluster_metadata_scope.py",
+        ("    for describe in NODE_DESCRIBES:\n",
+         "    for describe in ():\n"),
+        "test_A3_a_describe_of_an_excluded_clusters_node_disk_or_group_is_refused",
+        "let a describe of an excluded cluster's node, boot disk or instance "
+        "group through",
+    ),
+    Mutation(
+        "A3-serial-port-read-by-id-passes",
+        "agents/platform/scripts/cluster_metadata_scope.py",
+        ("            ids_pass=False,\n",
+         "            ids_pass=True,\n"),
+        "test_A3_a_serial_port_read_of_an_excluded_clusters_node_is_refused",
+        "let a serial port read by numeric id through, as a describe by id is, "
+        "though the port's text is the node's own log",
+    ),
+    Mutation(
+        "A3-node-describe-second-name-unread",
+        "agents/platform/scripts/cluster_metadata_scope.py",
+        ("    if len(names) > 1:\n",
+         "    if False:\n"),
+        "test_A3_a_describe_of_an_excluded_clusters_node_disk_or_group_is_refused",
+        "read only the first name, so an id before a node's name lets the node "
+        "be described if gcloud ever takes two",
+    ),
+    Mutation(
+        "A3-node-describe-unreadable-name-passes",
+        "agents/platform/scripts/cluster_metadata_scope.py",
+        ("    if not scope_exclude.INSTANCE_NAME.fullmatch(name):\n",
+         "    if False:\n"),
+        "test_A3_a_describe_of_an_excluded_clusters_node_disk_or_group_is_refused",
+        "let a describe name its resource in a spelling the broker can't "
+        "check, so a node is described under another form of its name",
     ),
     Mutation(
         'A3-kcc-mcp-describe-admitted',

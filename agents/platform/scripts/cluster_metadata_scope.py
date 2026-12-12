@@ -35,6 +35,15 @@ include_holds).
     among them) is refused while anything is excluded, and every serial port
     read while the scope file can't be read.
 
+  - `compute instances describe`, `compute disks describe` and `compute
+    instance-groups managed describe` are refused, for every caller, when the
+    name (or the last segment of a URL or resource name) is named as an
+    excluded cluster's node: GKE names a node's boot disk and its pool's
+    instance group as it names the node. A numeric id names no node to
+    check and passes (#8391). Another spelling the broker can't read, or a
+    describe naming more than one resource, is refused while anything is
+    excluded.
+
   - `container clusters list` and `container operations list`, for the callers
     credential_proxy.LISTING_FILTERED_ROLES names (sessions and profile tasks),
     get a `--filter` clause that drops excluded clusters by name, in any
@@ -117,6 +126,9 @@ _TARGET_WORD_SETS = (
     frozenset({"node-pools"}),
     frozenset({"logging", "read"}),
     frozenset({"get-serial-port-output"}),
+    frozenset({"instances", "describe"}),
+    frozenset({"disks", "describe"}),
+    frozenset({"instance-groups", "describe"}),
 )
 
 # The Logging query language's string quote, escape and grouping characters.
@@ -149,6 +161,23 @@ UNREADABLE_INSTANCE = (
 )
 EXCLUDED_NODE_SERIAL_PORT = (
     "instance {name} is named as a node of a cluster this install excludes, so its serial port is not read"
+)
+# The reads that name one node resource (#8391).
+NODE_DESCRIBES = (
+    ("compute", "instances", "describe"),
+    ("compute", "disks", "describe"),
+    ("compute", "instance-groups", "managed", "describe"),
+)
+# A Compute resource's numeric id, which a describe also takes.
+RESOURCE_ID = re.compile(r"^[0-9]{1,20}$")
+UNREADABLE_NODE_RESOURCE = (
+    "this install excludes clusters, and the broker can't read this describe's name as a Compute"
+    " resource name or id to tell whether it is an excluded cluster's node, boot disk or node group;"
+    " name the resource"
+)
+EXCLUDED_NODE_RESOURCE = (
+    "{name} is named as a node, boot disk or node group of a cluster this install excludes, so it is"
+    " not described"
 )
 
 # Cloud Logging's resource type for a container's log entries, and its label
@@ -445,8 +474,9 @@ def filter_without_namespace_logs(
 
 def check_cluster_reads(argv: list[str], exclusions: scope_exclude.Exclusions) -> None:
     """Raise scope_exclude.ExcludedCluster when a describe or node-pool read names
-    an excluded cluster, a serial port read names one's node, names it in a spelling the broker can't read while any
-    is excluded, or leaves it to gcloud's default while any is.
+    an excluded cluster, a serial port read or a node resource describe names
+    one's node, boot disk or node group, names it in a spelling the broker can't
+    read while any is excluded, or leaves it to gcloud's default while any is.
 
     Called after task confinement and the policy gates, on the argv that will
     run: a profile caller's then carries its target's project, location and
@@ -464,20 +494,18 @@ def check_cluster_reads(argv: list[str], exclusions: scope_exclude.Exclusions) -
     if _is_help(argv):
         return
     if words[:len(SERIAL_PORT_READ)] == SERIAL_PORT_READ:
-        instances = words[len(SERIAL_PORT_READ):]
-        pattern = exclusions.node_name_pattern()
-        if not instances or pattern is None:
-            return
-        # gcloud also takes the instance's URL or relative resource name; its
-        # last segment is the name.
-        name = instances[0].rstrip(_RESOURCE_SEPARATOR).rsplit(_RESOURCE_SEPARATOR, 1)[-1]
-        if not scope_exclude.INSTANCE_NAME.fullmatch(name):
-            raise scope_exclude.ExcludedCluster(scope_exclude.RULE_EXCLUDED_CLUSTER, UNREADABLE_INSTANCE)
-        if re.match(pattern, name):
-            raise scope_exclude.ExcludedCluster(
-                scope_exclude.RULE_EXCLUDED_CLUSTER, EXCLUDED_NODE_SERIAL_PORT.format(name=name)
-            )
+        _check_node_name(
+            exclusions, words[len(SERIAL_PORT_READ):], UNREADABLE_INSTANCE, EXCLUDED_NODE_SERIAL_PORT,
+            ids_pass=False,
+        )
         return
+    for describe in NODE_DESCRIBES:
+        if words[:len(describe)] == describe:
+            _check_node_name(
+                exclusions, words[len(describe):], UNREADABLE_NODE_RESOURCE, EXCLUDED_NODE_RESOURCE,
+                ids_pass=True,
+            )
+            return
     if words[:len(CLUSTERS_DESCRIBE)] == CLUSTERS_DESCRIBE:
         names = words[len(CLUSTERS_DESCRIBE):]
         if names:
@@ -502,6 +530,32 @@ def check_cluster_reads(argv: list[str], exclusions: scope_exclude.Exclusions) -
             # gcloud's container/cluster default, which the broker can't see.
             exclusions.check_unnamed(include_holds=False)
         return
+
+
+def _check_node_name(
+    exclusions: scope_exclude.Exclusions, names: tuple[str, ...], unreadable: str, excluded: str,
+    *, ids_pass: bool,
+) -> None:
+    """Refuse a read of one Compute resource whose name starts like an excluded
+    cluster's node's (its instance, boot disk or instance group, which GKE names
+    alike). A name the broker can't read as one, or more than one name, is
+    refused while anything is excluded; a numeric id passes when `ids_pass`
+    says so."""
+    pattern = exclusions.node_name_pattern()
+    if not names or pattern is None:
+        return
+    if len(names) > 1:
+        # Each of these reads takes one resource; the check reads one.
+        raise scope_exclude.ExcludedCluster(scope_exclude.RULE_EXCLUDED_CLUSTER, unreadable)
+    # gcloud also takes the resource's URL or relative resource name; its last
+    # segment is the name.
+    name = names[0].rstrip(_RESOURCE_SEPARATOR).rsplit(_RESOURCE_SEPARATOR, 1)[-1]
+    if ids_pass and RESOURCE_ID.fullmatch(name):
+        return
+    if not scope_exclude.INSTANCE_NAME.fullmatch(name):
+        raise scope_exclude.ExcludedCluster(scope_exclude.RULE_EXCLUDED_CLUSTER, unreadable)
+    if re.match(pattern, name):
+        raise scope_exclude.ExcludedCluster(scope_exclude.RULE_EXCLUDED_CLUSTER, excluded.format(name=name))
 
 
 def _gcloud_walk(argv: list[str]) -> tuple[dict[str, str], list[tuple[int, str]], tuple[str, ...]] | None:
