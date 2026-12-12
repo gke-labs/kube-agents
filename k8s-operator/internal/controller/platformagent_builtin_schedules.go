@@ -116,6 +116,19 @@ const (
 		"and finish with `--manifest-file` naming it."
 )
 
+// The obtainability-audit canary (#5620): the obtainability audit in shadow on the fleet-audit
+// profile, on the compliance canary's terms above. Each child runs the stream's collector
+// (`collect.py obtainability-audit`, already in the worker image) for its one cluster. Its four
+// declarable postures are withheld in shadow until the parent can run a declared-intent search
+// (#7950), and its Cloud Monitoring check is a coverage gap, since the relay is closed to profiles.
+// It runs at the Hermes job's time (agents/platform/cron/jobs.json: obtainability-audit,
+// "50 6 * * *") so the two runs see the same fleet.
+const (
+	obtainabilityAuditCanaryName     = "obtainability-audit" + builtinCanarySuffix
+	obtainabilityAuditCanarySchedule = "50 6 * * *"
+	obtainabilityAuditCanaryPrompt   = "Run the obtainability-audit fleet audit (audit id obtainability-audit) on every cluster the delegate tool lists as in scope."
+)
+
 // The ai-security-audit canary (#5620): the AI workload security audit in shadow on the
 // fleet-audit profile, on the compliance canary's terms above. Each child runs the stream's
 // collector (`collect.py ai-security-audit`, already in the worker image) for its one cluster.
@@ -197,6 +210,16 @@ func builtinSchedules(*agentv1alpha1.PlatformAgent) []builtinSchedule {
 			Schedule:              upgradeRetroCanarySchedule,
 			ProfileRef:            agentv1alpha1.AgentScheduleProfileRef{Name: fleetAuditProfileName},
 			Prompt:                upgradeRetroCanaryPrompt,
+			ActiveDeadlineSeconds: ptrInt64(3600),
+		},
+	}, {
+		Name:         obtainabilityAuditCanaryName,
+		Canary:       true,
+		StoredReport: true,
+		Spec: agentv1alpha1.AgentScheduleSpec{
+			Schedule:              obtainabilityAuditCanarySchedule,
+			ProfileRef:            agentv1alpha1.AgentScheduleProfileRef{Name: fleetAuditProfileName},
+			Prompt:                obtainabilityAuditCanaryPrompt,
 			ActiveDeadlineSeconds: ptrInt64(3600),
 		},
 	}}
