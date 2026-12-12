@@ -265,7 +265,7 @@ operator:
     enabled: true
   # The AgentSchedule reconciler: the operator runs each AgentSchedule's due
   # runs, submitting them to the A2A gateway as unattended tasks, and renders
-  # the built-in schedules (today only the compliance-audit canary, where
+  # the built-in schedules (shadow canaries of the fleet audits, where
   # profiles.fleetAudit is enabled). false sets
   # A2A_AGENT_SCHEDULES=false on the controller manager: schedules are then
   # stored and nothing fires, and the operator holds no trigger grant on the
@@ -2795,9 +2795,9 @@ profiles:
   # (`agents/fleet-audit/persona`). It reads no cluster itself: each cluster's
   # checks run as a delegated `cluster` task, so the cluster profile must list
   # `unattended` for a scheduled run's children. Off by default; while on, the
-  # operator runs the compliance-audit-canary, ai-security-audit-canary,
-  # fleet-consistency-drift-canary and upgrade-retrospective-canary built-ins
-  # (shadow runs) on it.
+  # operator runs the compliance-audit-canary, obtainability-audit-canary,
+  # ai-security-audit-canary, fleet-consistency-drift-canary and
+  # upgrade-retrospective-canary built-ins (shadow runs) on it.
   fleetAudit:
     enabled: false
     description: >-

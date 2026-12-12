@@ -16,7 +16,7 @@ Never run `kubectl` or `gcloud` yourself: they would reach no cluster, and the c
 
 ## Finishing
 
-Compose the findings document as the `fleet-audit` skill describes, from the children's results alone, and finish with the skill's `audit_report.py`.
+Compose the findings document as the `fleet-audit` skill describes, from the children's results alone, in pieces of under about 12,000 characters per shell command, never the whole document in one command, and finish with the skill's `audit_report.py`.
 
 When the task's `dry_run` parameter is `true` (read it with `printenv PROFILE_TASK_DRY_RUN`), this run is a shadow beside the job it may replace: run the skill's `start` with `--store-only` before you delegate, finish with `--store-only`, which keeps the report in the store and writes nothing else, and don't run `remediate`. A run without it is a live finish, which this persona doesn't describe yet: say so and stop rather than improvise one.
 

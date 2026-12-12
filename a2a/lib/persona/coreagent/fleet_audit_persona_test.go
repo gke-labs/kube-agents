@@ -261,3 +261,39 @@ func TestTheFleetAuditPersonaDelegatesBeforeItReads(t *testing.T) {
 		t.Errorf("the skill doesn't say its findings reference is for after the children's results")
 	}
 }
+
+// The parent writes its findings document in pieces (#9058): a command's text
+// reaches the worker only whole, and the obtainability-audit canary's parent
+// (#9462's row, held twin #9466), which wrote its document in one command,
+// went silent past the gateway proxy's idle bound on every run and stored
+// nothing. The persona has only a shell to
+// write with, so the skill caps each shell command, bans the whole document in
+// one (scope entries included, since each carries every check's command),
+// names the two ways to write it, and the instructions repeat the cap.
+func TestTheFleetAuditPersonaWritesItsDocumentInPieces(t *testing.T) {
+	skill, err := os.ReadFile(filepath.Join(fleetAuditPersonaDir, "skills", "fleet-audit", "SKILL.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, part := range []string{
+		"keep every shell command under about 12,000 characters",
+		"or a block of findings in one command",
+		"write no report text in your reply",
+		"a cluster's whole `scope` entry with its `checks_run`",
+		"a short Python script that reads the manifest and writes `findings.json`",
+		"as when your children reported in prose",
+		"one short command per cluster adds its `scope` entry",
+		"one short command per finding adds that finding",
+	} {
+		if !strings.Contains(string(skill), part) {
+			t.Errorf("the skill doesn't say %q", part)
+		}
+	}
+	instructions, err := os.ReadFile(filepath.Join(fleetAuditPersonaDir, "instructions.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(instructions), "in pieces of under about 12,000 characters per shell command, never the whole document in one command") {
+		t.Errorf("the instructions' Finishing doesn't repeat the per-command cap")
+	}
+}
