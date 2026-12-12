@@ -11,6 +11,11 @@ This skill turns what your `cluster` children found into the audit's report. You
 
 Write `findings.json` exactly as the skill's findings-document reference describes, once every child's result is in: delegating needs nothing in it, so don't open it before you delegate. It isn't in your working directory: load it with `load_skill_resource` (`skill_name` `fleet-audit`, `resource_path` `references/findings-document.md`), or read `/var/lib/agent-persona/skills/fleet-audit/references/findings-document.md`. Each finding names the cluster it came from, as the child that found it named it. A cluster no child covered is a gap, not a clean cluster: list it as not inspected, with the reason.
 
+Write the document in pieces, and keep every shell command under about 12,000 characters. A command's text reaches the worker only when the call is complete, and a call that large is cut before then: the run stores nothing and fails. So never put the whole document, or a block of its findings, in one command (a heredoc, a `python3 -c`, an `echo`), and write no report text in your reply. Do it one of two ways:
+
+- a short Python script that reads the children's results from the files their reports name (`Saved verbatim to <path>`) and writes `findings.json`; or
+- one short command that writes the document's skeleton (scope and an empty `findings` list), then one short command per finding that loads `findings.json`, adds that finding and writes it back.
+
 ## Finishing
 
 The scripts are in the worker image, under `/opt/kube-agents/scripts/fleet-audit`:
