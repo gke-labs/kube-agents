@@ -114,6 +114,7 @@ JSON_READ_CRDS: frozenset[str] = frozenset({
 # to one object. One object always fits: the API server stores at most 1.5 MiB per
 # object (etcd's request limit), and the cap is 4 MiB at its smallest.
 RAW_PAGE_LIMIT = 50
+REPEATED_CONTINUE_ERROR = "the API server gave the same continue token twice"
 RAW_API_PREFIX = "/apis"
 RAW_NAMESPACES_SEGMENT = "namespaces"
 NO_SERVED_VERSION_ERROR = "the CRD listing named no served version to read it by"
@@ -495,11 +496,13 @@ def read_json_kind_paged(
     """Every object of one `JSON_READ_CRDS` kind, read a page at a time (`RAW_PAGE_LIMIT`).
 
     A page the credential proxy cut is asked for again with half the limit; a
-    page that fails otherwise, or is cut at one object, fails the read. The
-    wall-clock budget ends the loop as it ends any read.
+    page that fails otherwise, or is cut at one object, fails the read, and so
+    does a continue token the server already gave. The wall-clock budget ends
+    the loop as it ends any read.
     """
     items: list[dict] = []
     token: str | None = None
+    tokens: set[str] = set()
     limit = page_limit
     while True:
         page: dict[str, str | None] = {}
@@ -525,6 +528,9 @@ def read_json_kind_paged(
         token = page.get("continue")
         if not token:
             return 0, items, ""
+        if token in tokens:
+            return 1, [], REPEATED_CONTINUE_ERROR
+        tokens.add(token)
 
 
 def collect_kcc_objects(

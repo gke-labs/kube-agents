@@ -928,6 +928,19 @@ class KccFleetAuditTest(unittest.TestCase):
             {f"{resource}.{group}" for (group, _kind), (resource, _paths) in ccm.METADATA_KINDS.items()},
         )
 
+    def test_json_read_pages_stop_on_a_repeated_continue_token(self) -> None:
+        listing = json.dumps({
+            "apiVersion": "compute.cnrm.cloud.google.com/v1beta1", "kind": "ComputeInstanceList",
+            "metadata": {"continue": "same"}, "items": [{"kind": "ComputeInstance", "metadata": {"name": "a"}}],
+        })
+        with mock.patch("subprocess.run", return_value=_completed(0, stdout=listing)) as run:
+            code, items, err = kcc.read_json_kind_paged(
+                "computeinstances.compute.cnrm.cloud.google.com", kcc.CRD_SCOPE_NAMESPACED, "v1beta1", {},
+                time.monotonic() + 60, time.monotonic, None,
+            )
+        self.assertEqual((code, items, err), (1, [], kcc.REPEATED_CONTINUE_ERROR))
+        self.assertEqual(run.call_count, 2)
+
     def test_json_read_pages_halves_a_cut_page_and_fails_closed(self) -> None:
         crd = "computeinstances.compute.cnrm.cloud.google.com"
         token = "eyJ2IjoibWV0YS5rOHMuaW8vdjEiLCJzdGFydCI6ImEifQ=="

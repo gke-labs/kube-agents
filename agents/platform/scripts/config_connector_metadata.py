@@ -897,7 +897,7 @@ def check_table(output: str, label_columns: tuple[frozenset[str], ...] = ()) -> 
         # kind/name word is the second.
         word = 1 if COLUMN_GAP.split(lines[0].strip())[0].strip() == NAMESPACE_COLUMN else 0
         rows = [(line.split() + ["", ""])[word] for line in lines[1:]]
-        if rows and all("/" in row and row.casefold().split(".", 1)[0].split("/", 1)[0] not in ROW_WORDS for row in rows):
+        if rows and all(_row_names_another_kind(row) for row in rows):
             continue
         columns = [column.strip() for column in COLUMN_GAP.split(lines[0].strip())]
         if not _columns_in_place(columns, label_columns):
@@ -946,7 +946,7 @@ def _redact_response(tool: str, response: Any, output_format: str, by_arguments:
     if not isinstance(output, str):
         raise Unreadable("output is not a string")
     if output_format in PARSED_FORMATS:
-        response["output"] = _redact_parsed(output, output_format)
+        response["output"] = _redact_parsed(output, output_format, named=True)
     elif output_format in TABLE_FORMATS:
         if by_arguments:
             check_table(output)
@@ -1233,6 +1233,8 @@ UNCOVERED_WORDS = {
 # The kinds of UNCOVERED_KINDS by name, for a document's `kind`.
 UNCOVERED_KIND_NAMES = {group: frozenset(kind for kind, _, _ in kinds) for group, kinds in UNCOVERED_KINDS.items()}
 API_PATH_PREFIX = "apis"
+# The --raw paths whose output is the API's JSON.
+RAW_API_PATH_PREFIXES = ("/api/", "/apis/")
 
 
 def _kind_word(kind: Any) -> Any:
@@ -1395,6 +1397,16 @@ def _json_documents(output: str) -> list[str]:
         index = end
 
 
+def _row_names_another_kind(row: str) -> bool:
+    """Whether a table row's `kind/name` word names a kind other than these:
+    not one of their words, and not a kind of their groups that the record
+    doesn't list as another kind (`names_a_kind_by_group`)."""
+    if "/" not in row:
+        return False
+    kind = row.casefold().split("/", 1)[0]
+    return kind.split(".", 1)[0] not in ROW_WORDS and not names_a_kind_by_group(kind)
+
+
 def _without_headers(output: str) -> str:
     sections = re.split(r"(\n\s*\n)", output)
     return "".join(
@@ -1408,15 +1420,19 @@ def _parsed_output_names_the_group(argv: list[str], verb: str, stdout: str) -> b
     JSON or YAML that names one of their groups. Such output is redacted as a
     reaching read's is: the word lists are one Config Connector release's, and
     a name they don't know (a short name a later release adds) still prints
-    each object's apiVersion. An argv whose flags can't be read counts when
-    the output names a group."""
+    each object's apiVersion. A --raw read counts only for a path under the
+    API (`/api/`, `/apis/`): another raw endpoint, such as the API server's
+    `/metrics`, prints text that names the groups in its labels. An argv
+    whose flags can't be read counts when the output names a group."""
     if verb not in (KUBECTL_GET, KUBECTL_WAIT) or GROUP_WORD.search(stdout) is None:
         return False
     try:
         flags = KubectlFlags(argv)
     except Unreadable:
         return True
-    return ("json" if flags.raw else flags.output_format) in PARSED_FORMATS
+    if flags.raw:
+        return any(_decoded(path).startswith(RAW_API_PATH_PREFIXES) for path in flags.raw_paths)
+    return flags.output_format in PARSED_FORMATS
 
 
 def kubectl_redact_output(

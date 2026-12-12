@@ -4206,6 +4206,10 @@ class A3ConfigConnectorMcpReadsReturnNoNodeMetadataValues(unittest.TestCase):
                  "spec": {"nodeConfig": {"metadata": {"k": self.PLANTED}}}})[:-1] + ', "apiVersion": "v1"}'}),
             (self._call("describe_k8s_resource", resourceType="unknown-alias"), {"description":
                 "API Version:  container.cnrm.cloud.google.com/v1beta1\nKind:         ContainerCluster\n" + self.PLANTED}),
+            # YAML cut inside a list's items, which sort before its kind: a document that names no kind.
+            (self._call(resourceType="containercluster", outputFormat="yaml"), {"output": "apiVersion: v1\nitems:\n" + "\n".join(
+                "  " + line if i else "- " + line for i, line in enumerate(
+                    json.dumps(self._object("ContainerCluster"), indent=1).splitlines())) + "\n"}),
         ):
             with self.subTest(message=message):
                 self.assertIsNone(ccm.redact_reply("gke", message, self._reply(response)))
@@ -4419,6 +4423,9 @@ class A3ConfigConnectorKubectlReadsReturnNoNodeMetadataValues(unittest.TestCase)
             (["kubectl", "get", "containerclusters", "-o", "yaml"], "spec: [" + self.PLANTED, False),
             (["kubectl", "get", "containerclusters", "-o", "yaml"], yaml.safe_dump(self._object("ContainerCluster")), True),
             (["kubectl", "get", "--raw", self.RAW], json.dumps({"items": [self._object("ContainerCluster")]}), False),
+            # A row of a kind of the groups the record doesn't list is judged as the kinds' rows are.
+            (["kubectl", "get", "computefuture.compute.cnrm.cloud.google.com", "--show-kind"],
+             "NAME   STARTUP\ncomputefuture.compute.cnrm.cloud.google.com/x   " + self.PLANTED + "\n", False),
             # YAML cut inside a list's items, which kubectl prints before its kind.
             (["kubectl", "get", "containerclusters,pods", "-o", "yaml"],
              "apiVersion: v1\nitems:\n" + "\n".join("  " + line if i else "- " + line for i, line in enumerate(

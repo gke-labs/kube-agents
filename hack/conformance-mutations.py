@@ -7766,6 +7766,22 @@ Mutation(
         "allow a label column's header anywhere, so it can stand in for a printer column the CRD adds later",
     ),
     Mutation(
+        "A3-kcc-mcp-unnamed-document-read",
+        "agents/platform/scripts/config_connector_metadata.py",
+        ('        response["output"] = _redact_parsed(output, output_format, named=True)\n',
+         '        response["output"] = _redact_parsed(output, output_format)\n'),
+        "test_A3_a_reply_the_rule_cant_vouch_for_is_refused",
+        "read a gke reply document that names no kind, such as YAML cut inside a list's items, as nothing to redact",
+    ),
+    Mutation(
+        "A3-kcc-kubectl-unknown-kind-row-passed",
+        "agents/platform/scripts/config_connector_metadata.py",
+        ("    return kind.split(\".\", 1)[0] not in ROW_WORDS and not names_a_kind_by_group(kind)\n",
+         "    return kind.split(\".\", 1)[0] not in ROW_WORDS\n"),
+        "test_A3_output_the_rule_cant_vouch_for_is_withheld",
+        "pass a table row of a kind of the groups the record doesn't list without judging its columns",
+    ),
+    Mutation(
         "A3-kcc-script-list-items-kept",
         "k8s-api-proxy/pkg/k8sapiproxy/nodemetadata.go",
         ("\t\t\titems[i] = redactedNodeMetadataValue\n", "\t\t\t_ = i\n"),

@@ -944,5 +944,32 @@ class AllKindsTest(unittest.TestCase):
                "    name: web\n    annotations:\n      example.com/note: <<\n")
         self.assertEqual(ccm.kubectl_redact_output(kubectl("get", "all", "-o", "yaml"), out, False), (out, "kept"))
 
+
+class SecondReviewFixesTest(unittest.TestCase):
+    def test_a_raw_read_outside_the_api_passes_as_it_came(self):
+        metrics = ('# TYPE apiserver_request_total counter\n'
+                   'apiserver_request_total{group="compute.cnrm.cloud.google.com",resource="computeinstances"} 3\n')
+        self.assertEqual(ccm.kubectl_redact_output(kubectl("get", "--raw", "/metrics"), metrics, False), (metrics, None))
+        # A raw read under the API that names a group is still read as JSON.
+        api = kubectl("get", "--raw", "/api/v1/namespaces/default/configmaps")
+        self.assertEqual(ccm.kubectl_redact_output(api, metrics, False)[1], "withheld")
+
+    def test_an_mcp_yaml_reply_with_a_document_that_names_no_kind_is_refused(self):
+        item = {"apiVersion": "compute.cnrm.cloud.google.com/v1beta1", "kind": "ComputeInstance",
+                "metadata": {"name": "vm"}, "spec": {"metadataStartupScript": PLANTED}}
+        for doc in ({"apiVersion": "v1", "items": [item]}, {"items": [item]}):
+            with self.subTest(doc=doc):
+                body = reply({"output": yaml.safe_dump(doc)})
+                self.assertIsNone(ccm.redact_reply("gke", call(resourceType="computeinstances", outputFormat="yaml"), body))
+
+    def test_a_table_row_of_an_unknown_kind_in_a_group_of_the_kinds_is_judged(self):
+        argv = kubectl("get", "computefuture.compute.cnrm.cloud.google.com", "--show-kind")
+        bad = "NAME                                              STARTUP\ncomputefuture.compute.cnrm.cloud.google.com/x   " + PLANTED + "\n"
+        self.assertEqual(ccm.kubectl_redact_output(argv, bad, False)[1], "withheld")
+        # A reviewed other kind of the group still passes as it came.
+        other = kubectl("get", "computenetworks,computeinstances", "--show-kind")
+        net = "NAME                                             AGE\ncomputenetwork.compute.cnrm.cloud.google.com/n   5d\n"
+        self.assertEqual(ccm.kubectl_redact_output(other, net, False), (net, "kept"))
+
 if __name__ == "__main__":
     unittest.main()
