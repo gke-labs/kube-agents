@@ -4,6 +4,9 @@ import (
 	"regexp"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/gke-labs/kube-agents/a2a/lib/chatmsg"
+	"github.com/gke-labs/kube-agents/a2a/lib/chattext"
 )
 
 // Slack's mrkdwn has no headings, rules, list markers or tables, and an
@@ -11,20 +14,22 @@ import (
 // raw: "### Pods", "---", "* item", and a table's pipes and ":---" row. This
 // pass rewrites those line-level forms before toMrkdwn escapes the text and
 // translates bold and links: a heading becomes a bold line, a rule goes, a
-// bullet becomes "•", and a table becomes a monospace block whose columns
-// line up. Google Chat's text format has the same gaps bar one, so the Google
-// Chat adapter runs the same pass (rewriteLineForms, from toGchatText) with
-// its own list marker: Chat draws a bulleted list from "- " and "* " itself,
-// so there every marker becomes "- " and nothing else changes. A line any
-// part of which sits in a fenced block (mdCodeSpanRE, so a fence opened
-// mid-line counts) is left as written. It runs on the raw text, before
-// escaping, so a table's column widths are measured on what Slack will
-// display (Slack decodes the escaped &, < and > back). Widths are counted in
-// runes, so a cell holding East Asian wide characters or emoji pads short.
-// The relay chunks a long answer before this runs and each chunk is
-// rewritten alone; a table the chunker cuts gets its header and
-// delimiter rows again at the head of the next chunk (chatChunks), so each
-// part renders as a block.
+// bullet becomes "•", and a compact plain table becomes a monospace block
+// whose columns line up; a Slack table wider than slackTableWidthMax or
+// holding a live link becomes a bullet list so its header rule does not wrap
+// in Slack's thread pane and its links stay clickable. Google Chat's text
+// format has the same gaps bar one, so the Google Chat adapter runs the same
+// pass (rewriteLineForms, from toGchatText) with its own list marker and
+// monospace tables: Chat draws a bulleted list from "- " and "* " itself, so
+// there every marker becomes "- ". A line any part of which sits in a fenced
+// block (mdCodeSpanRE, so a fence opened mid-line counts) is left as written.
+// It runs on the raw text, before escaping, so a table's column widths are
+// measured on what Slack will display (Slack decodes the escaped &, < and >
+// back). Widths are counted in runes, so a cell holding East Asian wide
+// characters or emoji pads short. The relay chunks a long answer before this
+// runs and each chunk is rewritten alone; a table the chunker cuts gets its
+// header and delimiter rows again at the head of the next chunk (chatChunks),
+// so each part renders cleanly.
 var (
 	// slackHeadingRE is an ATX heading: up to three spaces, one to six #,
 	// whitespace, the text, and an optional closing run of # set off by
@@ -97,29 +102,53 @@ const (
 	slackTablePipe       = "|"
 	slackEscapedPipe     = `\|`
 	slackPipePlaceholder = "\x00"
-	// slackCellLinkForm sets a link's URL after its label in a table cell
-	// (slackLinkRE's groups): inside the code block a table becomes, Slack
-	// renders no link, so the destination is shown rather than lost.
-	// chatNativeCellLinkForm does the same for a link written in the
-	// surfaces' own <url|text> form (chatNativeLinkRE's groups, URL first).
+	// slackCellLinkForm sets a link's URL after its label in a monospace table
+	// cell (slackLinkRE's groups): inside a code block neither Slack nor Google
+	// Chat renders a link, so the destination is shown rather than lost (on
+	// Slack, tables with live body links switch to a bullet list instead, so
+	// this applies to header links, refused links, and Google Chat).
+	// chatNativeCellLinkForm does the same for a link written in the surfaces'
+	// own <url|text> form (chatNativeLinkRE's groups, URL first).
 	slackCellLinkForm      = "$1 ($2)"
 	chatNativeCellLinkForm = "$2 ($1)"
-	// slackBoldPairText keeps a bold pair's content (mdBoldRE's second group)
-	// and drops its marks.
-	slackBoldPairText = "${2}"
+	// slackTableWidthMax is the widest monospace table Slack draws as a code
+	// block before switching to a bullet list: past this width the header
+	// rule wraps in Slack's thread pane and breaks column alignment.
+	slackTableWidthMax = 60
+	// slackTableItemSep separates a bullet-rendered table row's fields, and
+	// slackTableLabelSep separates a column header from its cell on tables of
+	// slackTableLabeledMinCols or more columns.
+	slackTableItemSep        = " · "
+	slackTableLabelSep       = ": "
+	slackTableLabeledMinCols = 3
+	// tableModeOff leaves pipe tables as written; tableModeMonospace renders
+	// every pipe table as an aligned monospace block (Google Chat);
+	// tableModeSlack uses monospace for compact plain tables and a bullet
+	// list for tables past slackTableWidthMax or holding a live link.
+	tableModeOff = iota
+	tableModeMonospace
+	tableModeSlack
 )
 
 // rewriteSlackBlocks applies the line-level rewrites above to text, leaving
 // fenced code blocks as written.
 func rewriteSlackBlocks(text string) string {
-	return rewriteLineForms(text, slackBullet, true)
+	return rewriteLineFormsMode(text, slackBullet, tableModeSlack)
 }
 
-// rewriteLineForms is the pass itself, for either chat surface: bullet is
-// what a list item's marker becomes, and tables is whether a pipe table
-// becomes a fenced block (the Google Chat adapter turns it off for a chunk
-// whose padded table would run past Chat's message cap, toGchatText).
+// rewriteLineForms is the pass itself for Google Chat: bullet is what a list
+// item's marker becomes, and tables is whether a pipe table becomes a fenced
+// monospace block (the Google Chat adapter turns it off for a chunk whose
+// padded table would run past Chat's message cap, toGchatText).
 func rewriteLineForms(text, bullet string, tables bool) string {
+	mode := tableModeOff
+	if tables {
+		mode = tableModeMonospace
+	}
+	return rewriteLineFormsMode(text, bullet, mode)
+}
+
+func rewriteLineFormsMode(text, bullet string, mode int) string {
 	lines := strings.Split(text, "\n")
 	for i, line := range lines {
 		lines[i] = strings.TrimSuffix(line, slackLineCR)
@@ -142,8 +171,19 @@ func rewriteLineForms(text, bullet string, tables bool) string {
 			out[len(out)-1] = slackBoldLine(out[len(out)-1])
 			continue
 		}
-		if end := tableEnd(lines, code, i); tables && end > i {
-			out = append(out, renderSlackTable(lines[i], lines[i+2:end])...)
+		if end := tableEnd(lines, code, i); mode != tableModeOff && end > i {
+			if mode == tableModeSlack {
+				t := parseSlackTable(lines[i], lines[i+2:end])
+				if t.needsList {
+					for _, item := range t.listItems() {
+						out = append(out, bullet+formatSlackTableItemMrkdwn(item))
+					}
+				} else {
+					out = append(out, renderTableCells(t.plainRows)...)
+				}
+			} else {
+				out = append(out, renderSlackTable(lines[i], lines[i+2:end])...)
+			}
 			i = end - 1
 			continue
 		}
@@ -258,6 +298,215 @@ func tableEnd(lines []string, code []bool, i int) int {
 	return end
 }
 
+// slackTableField is one cell after the lead (or the sole cell on a
+// single-column or header-only row) in a bullet-rendered Slack table.
+type slackTableField struct {
+	// label is the plain header name (for literal rich_text elements), and
+	// mdLabel is the header with bold pairs shed and inline code spans kept
+	// (for mrkdwn bullets, so header code spans are not re-parsed as markdown).
+	label   string
+	mdLabel string
+	value   string
+}
+
+// slackTableItem is one row of a bullet-rendered Slack table, structured so
+// slackRichDocument builds rich_text elements directly without round-tripping
+// through markdown bold markers and rewriteLineFormsMode formats a mrkdwn
+// bullet line from the same parsed rows.
+type slackTableItem struct {
+	lead   string
+	fields []slackTableField
+}
+
+// parsedSlackTable holds one pipe table parsed once so Slack callers can pick
+// monospace vs. bullet-list rendering and emit either without re-parsing rows.
+type parsedSlackTable struct {
+	rawHeader []string
+	rawBody   [][]string
+	plainRows [][]string
+	needsList bool
+}
+
+// parseSlackTable splits a markdown table's header and body once and decides
+// whether Slack should render it as a bullet list: when any body cell (or any
+// header cell on a header-only table) holds a live link outside code spans, or
+// when its padded monospace width exceeds slackTableWidthMax.
+func parseSlackTable(header string, body []string) parsedSlackTable {
+	rawHeader := tableCells(header)
+	rawBody := make([][]string, len(body))
+	plainRows := make([][]string, 0, 1+len(body))
+	plainRows = append(plainRows, cellTextsFromRaw(rawHeader))
+	hasLink := false
+	for i, line := range body {
+		cells := tableCells(line)
+		rawBody[i] = cells
+		plainRows = append(plainRows, cellTextsFromRaw(cells))
+		if !hasLink {
+			for _, cell := range cells {
+				if cellHasLink(cell) {
+					hasLink = true
+					break
+				}
+			}
+		}
+	}
+	if len(rawBody) == 0 {
+		for _, cell := range rawHeader {
+			if cellHasLink(cell) {
+				hasLink = true
+				break
+			}
+		}
+	}
+	return parsedSlackTable{
+		rawHeader: rawHeader,
+		rawBody:   rawBody,
+		plainRows: plainRows,
+		needsList: hasLink || tableWidth(plainRows) > slackTableWidthMax,
+	}
+}
+
+// cellHasLink reports whether a raw table cell holds a live markdown or
+// <url|text> link outside code spans, under the code-span, URL-safety, and
+// label-host rules keepChatLinks, rewriteLinks, and slackRichSpan enforce.
+func cellHasLink(cell string) bool {
+	code := mdCodeSpanRE.FindAllStringIndex(cell, -1)
+	for _, m := range chatLinksOutsideCode(cell, code) {
+		dest, label := cell[m[2]:m[3]], cell[m[4]:m[5]]
+		if chatmsg.SafeURL(dest) == nil && !chattext.LinkLabelMisnamesHost(label, dest) {
+			return true
+		}
+	}
+	for _, m := range slackLinkRE.FindAllStringSubmatchIndex(cell, -1) {
+		dest := cell[m[4]:m[5]]
+		if chatmsg.SafeURL(dest) == nil && !linkRefused(cell, m, code, nil) {
+			return true
+		}
+	}
+	return false
+}
+
+// listItems builds one structured item per non-empty body row. A 1-column
+// table keeps each cell as written; a 2-column table sets column 0 as lead and
+// joins column 1 with slackTableItemSep; tables whose header has at least
+// slackTableLabeledMinCols columns also attach each column's header name to
+// cells after the lead. Header-only tables (or tables whose body rows are all
+// empty) emit the non-empty header cells joined with slackTableItemSep.
+func (t parsedSlackTable) listItems() []slackTableItem {
+	plainHeader := t.plainRows[0]
+	labelCols := len(plainHeader) >= slackTableLabeledMinCols
+	mdHeader := make([]string, len(t.rawHeader))
+	for i, h := range t.rawHeader {
+		mdHeader[i] = strings.TrimSpace(shedBoldPairs(h))
+	}
+	var items []slackTableItem
+	for _, cells := range t.rawBody {
+		cols := max(len(plainHeader), len(cells))
+		if cols == 1 {
+			if len(cells) > 0 && cells[0] != "" {
+				items = append(items, slackTableItem{fields: []slackTableField{{value: cells[0]}}})
+			}
+			continue
+		}
+		var item slackTableItem
+		if len(cells) > 0 && cells[0] != "" {
+			item.lead = cells[0]
+		}
+		for c := 1; c < len(cells); c++ {
+			if cells[c] == "" {
+				continue
+			}
+			field := slackTableField{value: cells[c]}
+			if labelCols && c < len(plainHeader) && strings.TrimSpace(plainHeader[c]) != "" {
+				field.label = strings.TrimSpace(plainHeader[c])
+				field.mdLabel = mdHeader[c]
+			}
+			item.fields = append(item.fields, field)
+		}
+		if item.lead != "" || len(item.fields) > 0 {
+			items = append(items, item)
+		}
+	}
+	if len(items) == 0 {
+		var fields []slackTableField
+		for _, h := range t.rawHeader {
+			if h != "" {
+				fields = append(fields, slackTableField{value: h})
+			}
+		}
+		if len(fields) > 0 {
+			items = append(items, slackTableItem{fields: fields})
+		}
+	}
+	return items
+}
+
+// formatSlackTableItemMrkdwn renders one slackTableItem as a markdown line
+// (without a leading bullet marker) for the toMrkdwn path.
+func formatSlackTableItemMrkdwn(item slackTableItem) string {
+	var parts []string
+	if item.lead != "" {
+		parts = append(parts, slackTableLead(item.lead))
+	}
+	for _, f := range item.fields {
+		if f.mdLabel != "" {
+			parts = append(parts, f.mdLabel+slackTableLabelSep+f.value)
+		} else {
+			parts = append(parts, f.value)
+		}
+	}
+	return strings.Join(parts, slackTableItemSep)
+}
+
+// slackTableLead bolds a bullet-rendered table row's lead cell while keeping
+// a cell that sheds to nothing or that rewriteBoldPairs would leave unwrapped
+// (such as a single * one character before the end, like "cluster-a (*)") as
+// plain text so raw ** marks never leak on toMrkdwn.
+func slackTableLead(cell string) string {
+	plain := strings.TrimSpace(shedBoldPairs(cell))
+	if plain == "" {
+		return cell
+	}
+	wrapped := slackBoldLine(cell)
+	if !strings.HasPrefix(wrapped, mdBoldMark) || !strings.HasSuffix(wrapped, mdBoldMark) {
+		return wrapped
+	}
+	code := mdCodeSpanRE.FindAllStringIndex(wrapped, -1)
+	if rewriteBoldPairs(wrapped, code, chatLinksOutsideCode(wrapped, code), slackLinkRE) == wrapped {
+		return plain
+	}
+	return wrapped
+}
+
+// tableColumnWidths returns the widest rune count per column across rows.
+func tableColumnWidths(rows [][]string) []int {
+	cols := 0
+	for _, r := range rows {
+		cols = max(cols, len(r))
+	}
+	widths := make([]int, cols)
+	for _, r := range rows {
+		for c, cell := range r {
+			widths[c] = max(widths[c], utf8.RuneCountInString(cell))
+		}
+	}
+	return widths
+}
+
+// tableWidth returns the rendered monospace width in runes of rows (matching
+// renderTableCells's header rule).
+func tableWidth(rows [][]string) int {
+	widths := tableColumnWidths(rows)
+	if len(widths) == 0 {
+		return 0
+	}
+	total := (len(widths) - 1) * utf8.RuneCountInString(slackTableColSep)
+	for _, w := range widths {
+		total += max(w, 1)
+	}
+	return total
+}
+
 // renderSlackTable renders a markdown table (its header line and body rows;
 // the delimiter row is dropped) as a fenced monospace block with its columns
 // padded to line up.
@@ -275,16 +524,8 @@ func renderSlackTable(header string, body []string) []string {
 // Google Chat renderer runs on a chat message's table as it is, whose cells
 // are plain and read by nothing.
 func renderTableCells(rows [][]string) []string {
-	cols := 0
-	for _, r := range rows {
-		cols = max(cols, len(r))
-	}
-	widths := make([]int, cols)
-	for _, r := range rows {
-		for c, cell := range r {
-			widths[c] = max(widths[c], utf8.RuneCountInString(cell))
-		}
-	}
+	widths := tableColumnWidths(rows)
+	cols := len(widths)
 	render := func(r []string) string {
 		cells := make([]string, cols)
 		for c := range cells {
@@ -331,8 +572,12 @@ func tableCells(line string) []string {
 // block: a code span keeps its content and loses its backticks, a link
 // becomes its label and URL, and bold marks outside code spans go.
 func cellTexts(line string) []string {
-	cells := tableCells(line)
-	for i, cell := range cells {
+	return cellTextsFromRaw(tableCells(line))
+}
+
+func cellTextsFromRaw(raw []string) []string {
+	cells := make([]string, len(raw))
+	for i, cell := range raw {
 		var b strings.Builder
 		end := 0
 		for _, r := range mdCodeSpanRE.FindAllStringIndex(cell, -1) {
@@ -354,9 +599,28 @@ func cellProse(s string) string {
 }
 
 // shedBoldPairs removes the marks of every closed bold pair (mdBoldRE) outside
-// code spans, keeping the text between them: a heading is about to be bolded
-// whole, and a table cell is about to sit in a code block. A `**` that is not
-// half of a pair, as in `**kwargs` or `**/*.yaml`, stays.
+// code spans and link destinations, keeping the text between them: a heading
+// or table lead is about to be bolded whole, and a monospace table cell is
+// about to sit in a code block. A `**` that is not half of a pair, as in
+// `**kwargs` or `**/*.yaml`, or inside a link's URL, stays untouched.
 func shedBoldPairs(s string) string {
-	return rewriteOutsideCode(s, func(t string) string { return mdBoldRE.ReplaceAllString(t, slackBoldPairText) })
+	code := mdCodeSpanRE.FindAllStringIndex(s, -1)
+	protected := append([][]int(nil), code...)
+	for _, m := range chatLinksOutsideCode(s, code) {
+		protected = append(protected, []int{m[2], m[3]})
+	}
+	for _, m := range slackLinkRE.FindAllStringSubmatchIndex(s, -1) {
+		if !insideAny(m[0], code) && !insideAny(m[1]-1, code) {
+			protected = append(protected, []int{m[4], m[5]})
+		}
+	}
+	var b strings.Builder
+	end := 0
+	for _, m := range mdBoldRE.FindAllStringSubmatchIndex(maskRanges(s, protected), -1) {
+		b.WriteString(s[end:m[0]])
+		b.WriteString(s[m[4]:m[5]])
+		end = m[1]
+	}
+	b.WriteString(s[end:])
+	return b.String()
 }

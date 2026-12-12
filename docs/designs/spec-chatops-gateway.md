@@ -3070,10 +3070,10 @@ where it is. A line pass runs first, outside fenced blocks, for the forms mrkdwn
 syntax for: a heading, ATX or setext, becomes a bold line (shedding any bold pairs
 inside it, and left plain when a `**` that is not half of a pair remains), a
 thematic break is dropped, a list marker
-becomes `•`, and a pipe table becomes a fenced block with its columns padded (a cell
+becomes `•`, and a pipe table becomes a fenced block with its columns padded when it fits within 60 runes and holds no live body link (a cell
 keeps a code span's content without its backticks, sheds the marks of closed bold pairs, and shows a link,
 markdown or `<url|text>`, as its label and URL, since a code block renders no link; only an
-escaped `\|` and the pipe of a `<url|text>` link stay inside a cell). A table the chunker cuts gets its header and delimiter rows again at the head of the next chunk, so each part renders as a table. A
+escaped `\|` and the pipe of a `<url|text>` link stay inside a cell). On Slack, a table wider than 60 runes or holding a live body link (or header link on a header-only table) outside code spans becomes a `• ` bullet list instead (1-column rows as written, 2-column rows bolding column 0 before ` · `, and 3+-column rows also prefixing later cells with their header name) so the header rule does not wrap in a thread pane and links stay clickable. A table the chunker cuts gets its header and delimiter rows again at the head of the next chunk, so each part renders cleanly. A
 heading run onto the end of a sentence with no line break is moved to its own line
 first, in prose: a `.#` inside a link's label, markdown or `<url|text>`, is the label's. Bold and links are translated after it. The translation leaves
 code spans as written, converts bold only on a closed `**` pair, never alters a
@@ -3089,7 +3089,7 @@ unfurled into a preview card under it. Everything else posted is escaped first (
 `<`, `>`), a kept link's URL and text included - relayed text is executor-authored, ie
 model output, and an unescaped `<!channel>` in a result would ping the room. The Google
 Chat adapter runs the same line pass first, with `- ` for a list marker, since Chat draws
-a bulleted list from that marker itself; its mention defang runs before the pass, so a
+a bulleted list from that marker itself, and with every pipe table rendered as a fenced monospace block; its mention defang runs before the pass, so a
 table's cells are measured as they post. The pass is measured after it runs: a padded table
 can take a chunk the relay cut under 1,900 bytes past Chat's 32,000-byte message cap, which
 Chat would refuse along with the rest of the answer, so a chunk whose rendering runs past
@@ -3158,8 +3158,8 @@ no buttons it has no bar, and its tone shows nowhere (the text states the fact e
 in the detail and the fold's text is drawn as rich text (`slackRichDocument`): a heading as a bold
 line, a fenced block as `rich_text_preformatted` (one inside a list item loses the item's indent),
 bullet and numbered lists as `rich_text_list` with their nesting as its `indent` and a numbered
-list's first number less one as its `offset`, a quote as `rich_text_quote`, a table as a preformatted block
-with its columns lined up, a rule dropped, and paragraphs a blank line apart. Inline, it and the
+list's first number less one as its `offset`, a quote as `rich_text_quote`, a compact plain table as a preformatted block
+with its columns lined up and a table wider than 60 runes or holding a live body link (or header link on a header-only table) as a `rich_text_list` bullet list, a rule dropped, and paragraphs a blank line apart. Inline, it and the
 rows and `after` keep code spans, bold, italic, strike and links whose url passes the links rule,
 the label check included; anything else shows as written. Every field goes out as `rich_text` or
 `plain_text`, which Slack shows as written, so a `<!here>` or a bare `@here` in one is inert text;

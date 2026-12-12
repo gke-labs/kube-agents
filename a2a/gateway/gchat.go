@@ -1400,7 +1400,7 @@ func decodeGchatEvent(data string) (*gchatEvent, error) {
 // rules (bold pairs, code spans, links, the label-host refusal) are the ones
 // markdown.go holds for both chat surfaces.
 //
-// Before any of it, the line pass the Slack adapter runs (rewriteLineForms,
+// Before any of it, the monospace line pass (rewriteLineForms,
 // slack_blocks.go) rewrites the forms Chat's text format has no syntax for
 // either: a heading becomes a bold line, a rule goes, a pipe table becomes a
 // fenced block with its columns padded, and a list marker becomes the one
