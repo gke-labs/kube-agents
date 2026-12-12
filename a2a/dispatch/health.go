@@ -86,7 +86,7 @@ const (
 	holdingUnattended       = "unattended"
 	holdingChildInteractive = "child of an interactive chain"
 	holdingChildUnattended  = "child of an unattended chain"
-	holdingScriptShare      = "script run in the script share"
+	holdingScriptShare      = "script-share run"
 )
 
 // overCapReport is, for the over-cap stalled durables, the cap each one's

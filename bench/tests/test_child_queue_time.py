@@ -198,3 +198,16 @@ def test_a_timestamp_without_a_zone_is_utc():
     aware = cqt.parse_time("2026-11-24T02:05:30.025947Z")
     assert (aware - naive).total_seconds() == 1.0
 
+
+
+def test_a_holder_name_is_not_counted_as_a_cap_reason():
+    # The over-cap warning names its cap and its holders by kind; a script run
+    # holding the script share (#9351) is a holder, not a refusal by the share.
+    dispatcher = cqt.Dispatcher()
+    dispatcher.read(cqt.log_records([
+        line(DP, time=at(10), msg="admission stalled: submissions waiting over a cap with no admission",
+             caps={"profile-cluster-read-top": "install ceiling"}, holding={"script-share run": 2, "unattended": 2}),
+    ]))
+    report = cqt.analyse(cqt.Gateway(), dispatcher, "cluster", None)
+    assert report["binds"]["cap_reason_lines"]["install ceiling"] == 1
+    assert report["binds"]["cap_reason_lines"]["the script share"] == 0
