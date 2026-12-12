@@ -1735,11 +1735,17 @@ class ProfileRouteTableTest(unittest.TestCase):
                 credential_proxy._validate_role_vcs_verbs(
                     {credential_proxy.CALLER_ROLE_PROFILE: frozenset({"proposal-view", verb})}
                 )
-        for verb in ("snapshot", "capabilities"):
-            with self.subTest(verb=verb), self.assertRaisesRegex(ValueError, "does not manage"):
-                credential_proxy._validate_role_vcs_verbs(
-                    {credential_proxy.CALLER_ROLE_PROFILE: frozenset({"proposal-view", verb})}
-                )
+        with self.assertRaisesRegex(ValueError, "does not manage"):
+            credential_proxy._validate_role_vcs_verbs(
+                {credential_proxy.CALLER_ROLE_PROFILE: frozenset({"proposal-view", "snapshot"})}
+            )
+        # `capabilities` passes only while vcs_verb_asks_managed_list, the
+        # question that the dispatch asks, says yes for the profile role and the
+        # verb: with an answer of no, it is refused.
+        ungated = {credential_proxy.CALLER_ROLE_PROFILE: frozenset({"proposal-view", "capabilities"})}
+        credential_proxy._validate_role_vcs_verbs(ungated)
+        with self.assertRaisesRegex(ValueError, "not held to the managed list"):
+            credential_proxy._validate_role_vcs_verbs(ungated, asks_managed_list=lambda role, verb: False)
         credential_proxy._validate_role_vcs_verbs(credential_proxy.ROLE_VCS_VERBS)
 
     def test_a_profile_write_outside_the_ownership_check_is_refused_at_import(self):
