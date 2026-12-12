@@ -13873,7 +13873,7 @@ def git_push_violation(argv: list[str], cwd: Path | str | None = None) -> str | 
                 len(opt_name) > 2
                 and any(
                     opt.startswith(opt_name)
-                    for opt in ("--repo", "--receive-pack", "--exec", "--push-option", GIT_PUSH_RECURSE_SUBMODULES_OPTION)
+                    for opt in ("--repo", "--receive-pack", "--exec", GIT_PUSH_RECURSE_SUBMODULES_OPTION)
                 )
             ):
                 # git takes the value in the same word or in the next one, and takes each
