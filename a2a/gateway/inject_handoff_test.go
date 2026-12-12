@@ -131,3 +131,95 @@ func TestTheRelayLogsACompletedTurnsHandOffRead(t *testing.T) {
 	completeTask(t, exec, "reviewing inference-gpu.")
 	waitFor(t, "the hand-off read logged", loggedContaining(r, "completed turn's hand-off read", origin.TaskID, "handoffArtifact=true", "toCards=true"))
 }
+
+// The mark rides only a completed terminal: a chain that handed off and then
+// failed or was canceled ends unmarked, as the console frames its mark only on
+// a completed terminal.
+func TestInjectMarksOnlyACompletedTerminal(t *testing.T) {
+	t.Parallel()
+	adapter, err := NewInjectAdapter("127.0.0.1:0", injectTestToken, injectTestGrace, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := injectKeyPrefix + "cards-states"
+	for _, tc := range []struct {
+		task  string
+		state lib.TaskState
+		want  bool
+	}{
+		{"task-done", lib.StateCompleted, true},
+		{"task-failed", lib.StateFailed, false},
+		{"task-canceled", lib.StateCanceled, false},
+	} {
+		adapter.TaskStarted(key, tc.task)
+		adapter.TaskHandedOff(key, tc.task)
+		adapter.TaskTerminal(key, tc.task, tc.state, TerminalFromExecutor, "")
+	}
+	entries, _, _ := adapter.snapshot(key, 0, "")
+	got := map[string]bool{}
+	for _, e := range entries {
+		if e.Kind == InjectEntryTerminal {
+			got[e.TaskID] = e.Cards
+		}
+	}
+	if !got["task-done"] || got["task-failed"] || got["task-canceled"] {
+		t.Fatalf("terminal cards = %v, want only the completed one marked", got)
+	}
+}
+
+// The heal's path marks a hand-off too: a terminal the relay missed, found on
+// the stream when the next turn arrives, carries the mark.
+func TestTheHealMarksAHandOffTheRelayMissed(t *testing.T) {
+	t.Parallel()
+	r := startInjectRig(t)
+	ctx := context.Background()
+	reply := r.inject(t, "case-handoff-heal", injectTestAuthor, "why is inference-gpu pending?")
+	origin := r.awaitTask(t, "platform")
+	exec := r.execFor(t, origin, "platform")
+	if err := exec.PublishArtifact(ctx, lib.Artifact{Name: lib.ArtifactHandoff, Parts: []lib.Part{{Kind: "text", Text: lib.HandoffCards}}}); err != nil {
+		t.Fatal(err)
+	}
+	completeTask(t, exec, "reviewing inference-gpu.")
+	waitFor(t, "the turn released", func() bool {
+		rec, _ := r.g.reg.Get(ctx, reply.Conversation)
+		return rec != nil && rec.ActiveTask == nil
+	})
+	// As if the relay had missed the terminal: the next turn finds it on the
+	// stream and heals it.
+	putInjectRecord(t, r, reply.Conversation, func(rec *SessionRecord) {
+		rec.ActiveTask = &ActiveTask{TaskID: origin.TaskID, CorrelationID: origin.CorrelationID}
+		for i := range rec.Tasks {
+			if rec.Tasks[i].ID == origin.TaskID {
+				rec.Tasks[i].TerminalObserved = false
+			}
+		}
+	})
+	r.inject(t, "case-handoff-heal", injectTestAuthor, "and now?")
+	waitFor(t, "a healed terminal marked", func() bool {
+		entries, _, _ := r.adapter.snapshot(reply.Conversation, 0, "")
+		n := 0
+		for _, e := range entries {
+			if e.Kind == InjectEntryTerminal && e.TaskID == origin.TaskID && e.Cards {
+				n++
+			}
+		}
+		return n >= 2
+	})
+}
+
+// putInjectRecord edits conv's record on an inject rig under its lock.
+func putInjectRecord(t *testing.T, r *injectRig, conv string, edit func(*SessionRecord)) {
+	t.Helper()
+	ctx := context.Background()
+	l := r.g.lockSession(conv)
+	l.Lock()
+	defer l.Unlock()
+	rec, err := r.g.reg.Get(ctx, conv)
+	if err != nil || rec == nil {
+		t.Fatalf("record: %v %v", rec, err)
+	}
+	edit(rec)
+	if err := r.g.reg.Put(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+}

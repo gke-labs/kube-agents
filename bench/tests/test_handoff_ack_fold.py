@@ -12,7 +12,7 @@ nothing changes.
 
 from __future__ import annotations
 
-from kube_agents_bench import harness
+from kube_agents_bench import chat_shape, harness, verifiers
 from kube_agents_bench import inject_transport as inject
 from devops_bench.agents import AgentResult
 
@@ -20,11 +20,14 @@ ACK = "reviewing inference-gpu."
 REPORT = "Result of delegated task card-1:\n**inference-gpu is pending on a full L4 pool.**"
 
 
-def _fold(*, cards: bool | None, route: str = "platform") -> inject.Fold:
+ACK_SECTION = f"Acknowledgement from delegating task root:\n{ACK}"
+
+
+def _fold(*, cards: bool | None, route: str = "platform", state: str = "completed") -> inject.Fold:
     fold = inject.Fold("root")
     fold.apply({"seq": 1, "kind": inject.ENTRY_TASK, "taskId": "root"})
     fold.apply({"seq": 2, "kind": inject.ENTRY_POST, "text": ACK, "messageId": "m-2"})
-    terminal = {"seq": 3, "kind": inject.ENTRY_TERMINAL, "taskId": "root", "state": "completed", "source": "executor"}
+    terminal = {"seq": 3, "kind": inject.ENTRY_TERMINAL, "taskId": "root", "state": state, "source": "executor"}
     if cards is not None:
         terminal[inject.ENTRY_CARDS_FIELD] = cards
     fold.apply(terminal)
@@ -51,8 +54,31 @@ def test_the_door_mark_is_read_off_the_turns_own_terminal() -> None:
 def test_a_marked_acknowledgement_follows_the_report_once_one_is_delivered() -> None:
     result = _result(f"{ACK}\n\n{REPORT}")
     harness._lift_handoff_ack(result, _fold(cards=True), profile=False)
-    assert result.metadata["final_message"] == f"{REPORT}\n\n{ACK}"
-    assert result.output == f"{REPORT}\n\n{ACK}"
+    assert result.metadata["final_message"] == f"{REPORT}\n\n{ACK_SECTION}"
+    assert result.output == f"{REPORT}\n\n{ACK_SECTION}"
+
+
+def test_the_moved_acknowledgement_is_its_own_section_no_parser_reads_as_the_report() -> None:
+    """Under its own header, the acknowledgement ends the report's section: the
+    answer, the delivered results and the message count read as they did with
+    the acknowledgement ahead."""
+    before = f"{ACK}\n\n{REPORT}"
+    result = _result(before)
+    harness._lift_handoff_ack(result, _fold(cards=True), profile=False)
+    after = result.metadata["final_message"]
+    assert chat_shape.answer_text(after) == chat_shape.answer_text(before)
+    assert chat_shape.bot_messages(after) == chat_shape.bot_messages(before) == 2
+    assert verifiers._delivered_results(after) == verifiers._delivered_results(before)
+
+
+def test_a_marked_turn_that_did_not_complete_keeps_its_text() -> None:
+    """The mark rides only a completed terminal; a failed or canceled chain's
+    text leads as before."""
+    for state in ("failed", "canceled"):
+        text = f"{ACK}\n\n{REPORT}"
+        result = _result(text)
+        harness._lift_handoff_ack(result, _fold(cards=True, state=state), profile=False)
+        assert result.metadata["final_message"] == text
 
 
 def test_a_turn_that_answered_and_filed_a_card_keeps_what_it_said() -> None:

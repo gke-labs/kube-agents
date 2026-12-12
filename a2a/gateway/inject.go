@@ -1184,7 +1184,7 @@ func (a *InjectAdapter) TaskTerminal(conversation, taskID string, state lib.Task
 		// answered with the publish-failed refusal.
 		conv.publishFailed.add(taskID)
 	}
-	cards := conv.handedOff[taskID]
+	cards := conv.handedOff[taskID] && state == lib.StateCompleted
 	delete(conv.handedOff, taskID)
 	a.appendLocked(conv, InjectEntry{
 		Kind: InjectEntryTerminal, TaskID: taskID, State: string(state), Source: string(source),
