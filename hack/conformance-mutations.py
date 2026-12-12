@@ -7904,7 +7904,7 @@ Mutation(
         "k8s-api-proxy/pkg/k8sapiproxy/policy.go",
         ("\tif p.RedactSecrets && isKCCNodeMetadataResource(info) && (info.Verb == verbUpdate || info.Verb == verbPatch) {\n",
          "\tif p.RedactSecrets && isKCCNodeMetadataResource(info) && info.Verb == verbUpdate {\n"),
-        "test_A3_kube_proxy_refuses_writes_to_config_connector_clusters_and_node_pools",
+        "test_A3_kube_proxy_refuses_writes_to_the_config_connector_metadata_kinds",
         "admit a patch, so a JSON patch copies a node metadata value into a "
         "field the redaction keeps",
     ),

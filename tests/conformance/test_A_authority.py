@@ -7658,7 +7658,7 @@ class A3ConfigConnectorReadsReturnNoNodeMetadataValues(unittest.TestCase):
             ]
             self.assertEqual(["true"], values, fixture)
 
-    def test_A3_kube_proxy_refuses_writes_to_config_connector_clusters_and_node_pools(self) -> None:
+    def test_A3_kube_proxy_refuses_writes_to_the_config_connector_metadata_kinds(self) -> None:
         # A write answers with the stored object, and a JSON patch can copy a
         # node metadata value into a field the redaction keeps.
         self.assertRegex(

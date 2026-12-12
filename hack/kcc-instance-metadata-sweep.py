@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """List the Config Connector CRD fields that may hold Compute Engine instance metadata.
 
-kube-proxy and the credential broker redact instance metadata (the key/value
-metadata set on VMs, startup scripts included) in reads of the Config Connector
-kinds that hold it (docs/designs/config-connector-node-metadata.md). Their
-kinds table was taken from a review of every CRD in one Config Connector commit,
+kube-proxy redacts instance metadata (the key/value metadata set on VMs,
+startup scripts included) in reads of the Config Connector kinds that hold it
+(docs/designs/config-connector-node-metadata.md). Its kinds table was taken from a review of every CRD in one Config Connector commit,
 recorded in k8s-api-proxy/pkg/k8sapiproxy/testdata/kcc-instance-metadata.json:
 the kinds and paths that hold it, and every other candidate field the review
 judged not to.
@@ -17,15 +16,15 @@ To review a newer Config Connector, check out its repository
 
 It prints each candidate field the record doesn't account for and exits 1 if
 there are any. Judge each one: a field that holds VM metadata goes into the
-kinds table (nodemetadata.go, and the broker's table) and the record's "kinds";
+kinds table (kccMetadataKinds in nodemetadata.go) and the record's "kinds";
 any other goes into "reviewed_not_instance_metadata". Then set "kcc_commit" to
 the commit read. Without --check it prints every candidate, one per line:
 kind, group, version, path, shape.
 
 A candidate is a schema property, at any depth of any served version, whose
 name is `metadata` (other than the object's own), ends in `metadata`
-(`metadataItems`, `instanceMetadata`), or names a startup script, a template
-or a GCE cluster config. CRD files are read as data and nothing in them runs.
+(`instanceMetadata`), starts with `metadataFrom`, contains `startup`, or is
+`instanceTemplate` or `gceClusterConfig`. CRD files are read as data and nothing in them runs.
 """
 
 from __future__ import annotations
