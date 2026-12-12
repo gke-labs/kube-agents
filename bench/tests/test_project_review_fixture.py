@@ -229,6 +229,44 @@ def test_a_seed_that_stopped_before_its_note_leaves_no_hold(store, monkeypatch):
     assert snapshot(store) == before
 
 
+@pytest.mark.parametrize("failing_write", [1, 2])
+def test_a_note_write_that_failed_leaves_nothing_that_stops_the_next_seed(store, monkeypatch, failing_write):
+    # The write fails after its temporary file exists (a full volume while it's written).
+    earlier_runs(store)
+    before = snapshot(store)
+    real_dumps = fixture.json.dumps
+    calls = []
+
+    def dumps(obj, *args, **kwargs):
+        if isinstance(obj, dict) and "moved" in obj:
+            calls.append(obj)
+            if len(calls) == failing_write:
+                raise OSError("injected: no space left on device")
+        return real_dumps(obj, *args, **kwargs)
+
+    monkeypatch.setattr(fixture.json, "dumps", dumps)
+    # The second write is the state directories' note, so give the seed state to reach it.
+    with pytest.raises(OSError, match="injected"):
+        fixture.seed(audit_report, MARK, LINKS, NOW)
+    monkeypatch.setattr(fixture.json, "dumps", real_dumps)
+    fixture.teardown(MARK)
+    assert snapshot(store) == before
+    assert not list(Path(fixture.ASIDE_ROOT).iterdir())
+
+
+def test_a_temporary_note_a_killed_write_left_doesnt_keep_the_hold(store):
+    earlier_runs(store)
+    before = snapshot(store)
+    held = Path(fixture.ASIDE_ROOT) / MARK
+    held.mkdir(parents=True)
+    (held / f".{fixture.NOTE_NAME}.4242.tmp").write_text("{")
+    fixture.teardown(MARK)
+    assert not held.exists()
+    fixture.seed(audit_report, MARK, None, NOW)
+    fixture.teardown(MARK)
+    assert snapshot(store) == before
+
+
 def test_state_directories_a_seed_made_before_it_stopped_are_removed(store, monkeypatch):
     real = fixture.os.mkdir
     made = []
