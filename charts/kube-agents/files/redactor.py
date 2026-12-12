@@ -42,7 +42,7 @@ import re
 import secrets
 import threading
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
 logger = logging.getLogger("hermes.plugin.common.redactor")
 
@@ -103,6 +103,10 @@ EMAIL_MARKER = "[REDACTED_EMAIL]"
 # holds one is left alone rather than masked again, which is what used to turn
 # a blanked `password: [REDACTED_SECRET]` line into `[REDACTED_SECRET]]`.
 REDACTED_MARKER_PREFIX = "[REDACTED_"
+# A value that is nothing but redaction markers is already masked. One that
+# starts with a marker and holds more is not: an earlier pass masked a token
+# at its start (a glued-key head, #9136) and the rest may be a secret.
+ALREADY_MASKED_VALUE_PATTERN = re.compile(r"(?:\[REDACTED_[A-Z0-9_]*\]\s*)+")
 WHOLE_MARKER_PATTERN = re.compile(r"^\[REDACTED_[A-Z0-9_]+\]$")
 #: A marker this module writes, wherever it sits in a text: a mask ``[REDACTED_<NAME>]``
 #: or a pseudonym ``[<name>:<hex>]``. ``apply_rules`` never rewrites one, so a second
@@ -235,7 +239,8 @@ class AuditRedactor:
     GCP_OAUTH_TOKEN_PATTERN = re.compile(r"ya29\.[0-9A-Za-z\-_.]{20,}")
     # A credential key glued to an open-ended token's end (#8714, #8828): the
     # token's body takes the key's letters, so its mask leaves the key/value
-    # rule no key. GLUED_TOKEN_PATTERNS, below, lists those tokens.
+    # rule no key. GLUED_TOKEN_PATTERNS, below, lists those tokens; a JWT is
+    # read the same way (`_glued_token_matches`, #9136).
     # The sign after a token match, as the key/value rule's separator allows
     # it, and the credential name word that ends the match.
     GLUED_KEY_SIGN_PATTERN = re.compile(r"[\"']?[ \t]*[:=]")
@@ -309,10 +314,11 @@ class AuditRedactor:
     SLACK_TOKEN_PATTERN = re.compile(r"xox[baprs]-[A-Za-z0-9\-]{10,}")
     # The token patterns whose open-ended body takes a glued key's letters
     # (#8714, #8828): `_redact_glued_kv_pairs` masks each such token up to the
-    # key first. Not covered: a key glued to a JWT's last segment, whose mask
-    # takes the key, and one glued to a bearer or basic value with no listed
-    # token in it (`Bearer <value>token: v`), whose mask takes the key with the
-    # value; in both the value after the sign stays. Nor is an AWS access key
+    # key first, and a JWT too (`_glued_token_matches`, #9136), whose last
+    # part takes a glued key's letters the same way. Not covered: a key glued
+    # to a bearer or basic value with no listed token in it
+    # (`Bearer <value>token: v`), whose mask takes the key with the value, so
+    # the value after the sign stays. Nor is an AWS access key
     # id with a key glued on (`AKIA<16>token=v`): its pattern's `\b` refuses
     # the match, so the id stays and only the value is masked.
     GLUED_TOKEN_PATTERNS = (
@@ -388,7 +394,9 @@ class AuditRedactor:
     # does not lose its line break to the mask, and never starts with `[`, so
     # a list under the key (`"tokens": [`) and an existing marker are left
     # alone. The name's prefix is capped so a long hyphenated run is not
-    # rescanned from every word boundary in it.
+    # rescanned from every word boundary in it. `_redact_kv_pairs` also ends
+    # an unquoted value at a credential key glued onto it (`_glued_next_key`,
+    # #9277).
     SECRET_KV_PATTERN = re.compile(
         r"(?i)\b([\w.\-]{0,64}?" + CREDENTIAL_NAME_WORDS + r")\b"
         r"([\"']?[ \t]*[:=][ \t]*)"
@@ -404,6 +412,10 @@ class AuditRedactor:
     #   reads them, with no value: reading the value here would read it
     #   again from every word inside it, which is quadratic on a long one;
     # - one character of the prefix's alphabet, for the walk back.
+    # SECRET_KV_PATTERN read from a key glued straight onto the value before
+    # it (#9277): the same grammar without the leading `\b`, which a glued key
+    # has no word boundary for. Used only where `_glued_next_key` split a value.
+    SECRET_KV_GLUED_PATTERN = re.compile(SECRET_KV_PATTERN.pattern.replace(r"(?i)\b(", "(?i)(", 1))
     SECRET_KV_NAME_START_PATTERN = re.compile(r"(?i)(?=" + CREDENTIAL_NAME_WORDS + r")")
     SECRET_KV_SEPARATOR_PATTERN = re.compile(r"(?i)" + CREDENTIAL_NAME_WORDS + r"\b[\"']?[ \t]*[:=]")
     SECRET_KV_NAME_CHAR_PATTERN = re.compile(r"[\w.\-]")
@@ -620,10 +632,12 @@ class AuditRedactor:
         """False for what a credential-named field can hold that is not one.
 
         A block scalar indicator is one of those: the value is on the lines
-        below it, which the block rules mask.
+        below it, which the block rules mask. So is a value that is only
+        redaction markers (ALREADY_MASKED_VALUE_PATTERN); one that only starts
+        with a marker is still masked whole.
         """
         return bool(value) and not (
-            value.startswith(REDACTED_MARKER_PREFIX)
+            ALREADY_MASKED_VALUE_PATTERN.fullmatch(value)
             or value.lower() in NON_CREDENTIAL_VALUES
             or ENV_REFERENCE_PATTERN.match(value)
             or BLOCK_SCALAR_PATTERN.match(value)
@@ -1176,24 +1190,44 @@ class AuditRedactor:
 
     @classmethod
     def _has_glued_key(cls, text: str) -> bool:
-        """True when a token of ``GLUED_TOKEN_PATTERNS`` runs straight into
-        ``=`` or ``:``.
+        """True when a token of ``GLUED_TOKEN_PATTERNS``, or a JWT, runs
+        straight into ``=`` or ``:`` (`_glued_token_matches`).
 
         Linear in the text for each pattern: one pattern's matches don't
-        overlap, and each sign match reads only the whitespace after one of
-        them. A regex with the sign after the token would rescan the rest of a
+        overlap (JWTs are found by `_search_jwt`, linear itself), and each
+        sign match reads only the whitespace after one of them. A regex with the sign after the token would rescan the rest of a
         long run from every token start inside it.
         """
         return any(
             cls.GLUED_KEY_SIGN_PATTERN.match(text, cls.GLUED_KEY_TAIL_PATTERN.match(text, found.end()).end())
-            for pattern in cls.GLUED_TOKEN_PATTERNS
-            for found in pattern.finditer(text)
+            for found in cls._glued_token_matches(text)
         )
 
     @classmethod
+    def _glued_token_matches(cls, text: str) -> Iterator["re.Match[str]"]:
+        """Each match of a token a glued key may end: every pattern of
+        ``GLUED_TOKEN_PATTERNS``, then each JWT (#9136).
+
+        A JWT's last part takes a glued key's letters as the open-ended token
+        bodies do, so its mask took the key and the value after the sign stayed.
+        JWTs are found by `_search_jwt`, not JWT_PATTERN.finditer, so the search
+        stays linear in a long run of `eyJ` with no `.`; one pattern's matches
+        don't overlap, as `finditer`'s don't.
+        """
+        for pattern in cls.GLUED_TOKEN_PATTERNS:
+            yield from pattern.finditer(text)
+        position = 0
+        while True:
+            found = cls._search_jwt(text, position)
+            if found is None:
+                return
+            yield found
+            position = found.end()
+
+    @classmethod
     def _mask_glued_token_heads(cls, line: str) -> str:
-        """Each token of ``GLUED_TOKEN_PATTERNS`` that a credential key is
-        glued to, masked up to the key, which stays: ``ya29.<body>token=v``
+        """Each token of ``GLUED_TOKEN_PATTERNS``, and each JWT, that a
+        credential key is glued to, masked up to the key, which stays: ``ya29.<body>token=v``
         becomes ``[REDACTED_SECRET]token=v``. The key/value rule can then find
         the key whatever the token's length; its walk back from the key's name
         stops after SECRET_KV_PREFIX_MAX characters, short of a real token's
@@ -1203,23 +1237,22 @@ class AuditRedactor:
         followed by `github_pat_<body>`) is masked to its own key too.
         """
         spans = []
-        for pattern in cls.GLUED_TOKEN_PATTERNS:
-            for found in pattern.finditer(line):
-                key_end = cls.GLUED_KEY_TAIL_PATTERN.match(line, found.end()).end()
-                if not cls.GLUED_KEY_SIGN_PATTERN.match(line, key_end):
-                    continue
-                name = cls.GLUED_KEY_NAME_PATTERN.search(line, found.start(), key_end)
-                if name is not None:
-                    # Masked up to the key's name. Text between the token's end
-                    # and the name (`ghp_<body>-<more>_token=v`) goes with the
-                    # mask: left, inside a bearer value it stayed, since
-                    # BEARER_INTO_GLUED_HEAD_PATTERN takes the value only up to
-                    # the mask. A gap of only `_` and `-` (`ghp_<body>_token=v`)
-                    # stays, as before.
-                    kept_from = name.start()
-                    if kept_from > found.end() and not line[found.end():kept_from].strip("_-"):
-                        kept_from = found.end()
-                    spans.append((found.start(), kept_from))
+        for found in cls._glued_token_matches(line):
+            key_end = cls.GLUED_KEY_TAIL_PATTERN.match(line, found.end()).end()
+            if not cls.GLUED_KEY_SIGN_PATTERN.match(line, key_end):
+                continue
+            name = cls.GLUED_KEY_NAME_PATTERN.search(line, found.start(), key_end)
+            if name is not None:
+                # Masked up to the key's name. Text between the token's end
+                # and the name (`ghp_<body>-<more>_token=v`) goes with the
+                # mask: left, inside a bearer value it stayed, since
+                # BEARER_INTO_GLUED_HEAD_PATTERN takes the value only up to
+                # the mask. A gap of only `_` and `-` (`ghp_<body>_token=v`)
+                # stays, as before.
+                kept_from = name.start()
+                if kept_from > found.end() and not line[found.end():kept_from].strip("_-"):
+                    kept_from = found.end()
+                spans.append((found.start(), kept_from))
         spans.sort()
         out: List[str] = []
         last = 0
@@ -1239,7 +1272,7 @@ class AuditRedactor:
     def _redact_glued_kv_pairs(cls, text: str) -> str:
         """The key/value rule, ahead of the token masks, on each line where a
         credential key is glued to the end of a token of
-        ``GLUED_TOKEN_PATTERNS`` (#8714, #8828).
+        ``GLUED_TOKEN_PATTERNS`` (#8714, #8828) or of a JWT (#9136).
 
         The token's body takes the key's letters, so masking the token first
         leaves the key/value rule no key, and the value after the sign would
@@ -1271,7 +1304,10 @@ class AuditRedactor:
     @classmethod
     def _redact_kv_pairs(cls, text: str) -> str:
         """``SECRET_KV_PATTERN.sub(cls._mask_kv_value, text)``, the same result
-        in time near one scan of the text (#8467).
+        in time near one scan of the text (#8467), except where a credential
+        key is glued onto an unquoted value (#9277): there the value ends at
+        that key (`_glued_next_key`) and the key's pair is read from it
+        (SECRET_KV_GLUED_PATTERN).
 
         A match needs a credential-name word followed by its separator
         (SECRET_KV_SEPARATOR_PATTERN), and starts at the leftmost word boundary
@@ -1285,25 +1321,89 @@ class AuditRedactor:
         """
         out: List[str] = []
         last = 0
+        glued_at = -1
         for found in cls.SECRET_KV_NAME_START_PATTERN.finditer(text):
             word = found.start()
             if word < last or cls.SECRET_KV_SEPARATOR_PATTERN.match(text, word) is None:
                 continue
-            floor, start = max(last, word - cls.SECRET_KV_PREFIX_MAX), word
-            while start > floor and cls.SECRET_KV_NAME_CHAR_PATTERN.match(text, start - 1):
-                start -= 1
-            while start <= word and not cls.WORD_BOUNDARY_PATTERN.match(text, start):
-                start += 1
-            match = cls.SECRET_KV_PATTERN.match(text, start) if start <= word else None
+            if word == glued_at:
+                # The key a split left glued to the value before it.
+                match = cls.SECRET_KV_GLUED_PATTERN.match(text, word)
+            else:
+                floor, start = max(last, word - cls.SECRET_KV_PREFIX_MAX), word
+                while start > floor and cls.SECRET_KV_NAME_CHAR_PATTERN.match(text, start - 1):
+                    start -= 1
+                while start <= word and not cls.WORD_BOUNDARY_PATTERN.match(text, start):
+                    start += 1
+                match = cls.SECRET_KV_PATTERN.match(text, start) if start <= word else None
             if match is None:
                 continue
             out.append(text[last:match.start()])
-            out.append(cls._mask_kv_value(match))
-            last = match.end()
+            split = cls._glued_next_key(text, match) if match.group("bare") is not None else None
+            if split is None:
+                out.append(cls._mask_kv_value(match))
+                last = match.end()
+                continue
+            # The bare value runs into the next credential key (#9277): mask
+            # it up to that key, and read the key and its value from there.
+            value_start = match.start("bare")
+            value = text[value_start:split]
+            out.append(text[match.start():value_start])
+            # Masked whenever the whole value would have been, so a split
+            # never leaves in the clear what one mask covered.
+            masked = cls._is_credential_value(value) or cls._is_credential_value(match.group("bare"))
+            out.append(REDACTED_SECRET_MARKER if masked else value)
+            last = glued_at = split
         if not out:
             return text
         out.append(text[last:])
         return "".join(out)
+
+    @classmethod
+    def _glued_next_key(cls, text: str, match: "re.Match[str]") -> Optional[int]:
+        """Where a credential key glued onto a bare value's end starts, or None (#9277).
+
+        A bare value runs to whitespace, a quote, `,{}]` or a JSON escape, so a
+        key glued straight onto it with no separator between them
+        (`v1token = v2`) is read as part of the value, and the next pair has
+        no key left. The
+        value ends at the rightmost credential-name word inside it, after at
+        least one value character, that the key separator follows
+        (SECRET_KV_SEPARATOR_PATTERN, read past the value's end), and only
+        when that key reads as a pair of its own with an unquoted value
+        (SECRET_KV_GLUED_PATTERN) that takes in no further credential key.
+        Nothing masked as one value is left in the clear: the first part keeps
+        its mask, and the second is masked by the key/value rule as any value
+        is. The value is read once, and the loop
+        resumes forward from the split, so the pass stays linear.
+        """
+        value_start, value_end = match.start("bare"), match.end("bare")
+        split = None
+        for found in cls.SECRET_KV_NAME_START_PATTERN.finditer(text, value_start + 1, value_end):
+            if cls.SECRET_KV_SEPARATOR_PATTERN.match(text, found.start()) is not None:
+                split = found.start()
+        if split is None:
+            return None
+        # Only where the glued key reads as a pair of its own, and its value
+        # takes in no further credential key (a quote paired with a later
+        # key's opening quote would hide that key's value): otherwise the
+        # value is masked whole, as before.
+        glued = cls.SECRET_KV_GLUED_PATTERN.match(text, split)
+        # Only an unquoted value: a quote opened after a glued key may pair
+        # with one the text meant for something else (a later key, a later
+        # command-line flag), and the mask between them would hide what the
+        # rules after this one read there.
+        if glued is None or glued.group("bare") is None:
+            return None
+        # A glued value the key/value rule leaves (an env reference, `true`,
+        # `none`) would stay in the clear after a split, where the whole value
+        # was masked: no split then.
+        if not cls._is_credential_value(glued.group("bare")):
+            return None
+        for found in cls.SECRET_KV_NAME_START_PATTERN.finditer(text, glued.start("bare"), glued.end("bare")):
+            if cls.SECRET_KV_SEPARATOR_PATTERN.match(text, found.start()) is not None:
+                return None
+        return split
 
     @classmethod
     def _redact_emails(cls, text: str) -> str:

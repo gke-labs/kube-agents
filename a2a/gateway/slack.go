@@ -1023,8 +1023,8 @@ func (s *SlackAdapter) EditNotifyMessage(channel, thread, messageID string, m Ou
 	return s.EditMessage(slackConversationID(slackChannelTypeChannel, channel, thread), messageID, m)
 }
 
-// slackIsHomeChannelID is lib.SlackIsHomeChannelID, the shape the Hermes
-// bridge holds a schedule destination to as well: a public ("C...") or
+// slackIsHomeChannelID is lib.SlackIsHomeChannelID, the shape a schedule
+// destination is held to as well, by this gateway and by the Hermes bridge: a public ("C...") or
 // private ("G...") channel id. A DM ("D...") is not a home channel.
 func slackIsHomeChannelID(id string) bool { return lib.SlackIsHomeChannelID(id) }
 

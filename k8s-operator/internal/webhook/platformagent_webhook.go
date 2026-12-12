@@ -259,6 +259,9 @@ func (v *PlatformAgentCustomValidator) validatePlatformAgent(ctx context.Context
 			allErrs = append(allErrs, initMountErrs...)
 			warnings = append(warnings, initMountWarnings...)
 			allErrs = append(allErrs, validateForgeCredentialContainerEnv(platformAgent.Spec.Deployment.InitContainers[i], platformAgent.Spec.Integration, initPath)...)
+			nameErrs, nameWarnings := validateOperatorContainerName(oldObj, initContainersOf, platformAgent.Spec.Deployment.InitContainers[i].Name, initPath.Child("name"))
+			allErrs = append(allErrs, nameErrs...)
+			warnings = append(warnings, nameWarnings...)
 		}
 
 		// 2c. Validate Sidecars security context
@@ -271,6 +274,9 @@ func (v *PlatformAgentCustomValidator) validatePlatformAgent(ctx context.Context
 			allErrs = append(allErrs, sidecarMountErrs...)
 			warnings = append(warnings, sidecarMountWarnings...)
 			allErrs = append(allErrs, validateForgeCredentialContainerEnv(platformAgent.Spec.Deployment.Sidecars[i], platformAgent.Spec.Integration, sidecarPath)...)
+			nameErrs, nameWarnings := validateOperatorContainerName(oldObj, sidecarsOf, sidecar.Name, sidecarPath.Child("name"))
+			allErrs = append(allErrs, nameErrs...)
+			warnings = append(warnings, nameWarnings...)
 		}
 
 		// 2d. Validate ExtraVolumes & SidecarVolumes (hostPath forbidden)
@@ -302,8 +308,12 @@ func (v *PlatformAgentCustomValidator) validatePlatformAgent(ctx context.Context
 		// 2db. Storages: each renders a volume named <name>-vol into the agent
 		// Pod, which can land on an operator volume's name or not be a valid
 		// volume name at all; either is a Deployment the API server refuses
-		// (#9045). The render leaves such a storage out as well. No ratchet: a
-		// stored one never applied.
+		// (#9045). Its claim takes the bare name, which a trailing '-' makes a
+		// claim the API server refuses (#9034). The render leaves such a
+		// storage out as well. No ratchet: a stored one never applied, except
+		// one named after an operator volume that a release up to 0.29.0 did
+		// not render yet (see controller.StorageDropped); after a one-step
+		// upgrade from there, updates are refused until it is renamed.
 		for i, st := range platformAgent.Spec.Deployment.Storages {
 			allErrs = append(allErrs, validateStorageVolumeName(platformAgent, st.Name, depPath.Child("storages").Index(i).Child("name"))...)
 		}
@@ -698,6 +708,58 @@ func storedContainerMountNames(oldObj *agentv1alpha1.PlatformAgent, list int, na
 	return nil
 }
 
+// operatorContainerNameMsg is the refusal for a CR container under one of the
+// operator's container names in the agent Pod.
+const operatorContainerNameMsg = "the operator renders a container of this name into the agent Pod, and a Pod " +
+	"may not have two containers of one name; rename it"
+
+// operatorContainerNameKeptFmt is the warning an update gets for such a
+// container the stored object already had.
+const operatorContainerNameKeptFmt = "%s: the operator renders a container named %q into the agent Pod; the stored " +
+	"object already has this entry, so this update is admitted, but the operator leaves the entry out of the Pod " +
+	"(ContainersDropped names it). Rename it to clear this warning"
+
+// validateOperatorContainerName refuses an initContainers or sidecars entry
+// under one of the operator's fixed container names in the agent Pod
+// (controller.OperatorContainerNameReserved, #9120): two containers of one
+// name is a Deployment the API server refuses. A sidecar named hermes-bridge
+// is a declared bridge and is not refused.
+//
+// Ratcheted: an entry under that name the stored object already has on the
+// same list is admitted with a warning, and the render leaves it out. The
+// ratchet is the same for every name, whether or not an older release
+// rendered that container, so this check never blocks an update to a
+// PlatformAgent that already carries the entry. A staging container name, stage-<plugin>, is not refused here: it
+// depends on which plugins attach and on the cluster, which the webhook does
+// not see, so only the render drops it.
+func validateOperatorContainerName(oldObj *agentv1alpha1.PlatformAgent, list int, name string, fldPath *field.Path) (field.ErrorList, admission.Warnings) {
+	if !controller.OperatorContainerNameReserved(name, list == sidecarsOf) {
+		return nil, nil
+	}
+	if storedContainerNamed(oldObj, list, name) {
+		return nil, admission.Warnings{fmt.Sprintf(operatorContainerNameKeptFmt, fldPath.String(), name)}
+	}
+	return field.ErrorList{field.Invalid(fldPath, name, operatorContainerNameMsg)}, nil
+}
+
+// storedContainerNamed reports whether the stored object has a container of
+// this name on that list: false on a create.
+func storedContainerNamed(oldObj *agentv1alpha1.PlatformAgent, list int, name string) bool {
+	if oldObj == nil || oldObj.Spec.Deployment == nil {
+		return false
+	}
+	containers := oldObj.Spec.Deployment.InitContainers
+	if list == sidecarsOf {
+		containers = oldObj.Spec.Deployment.Sidecars
+	}
+	for _, c := range containers {
+		if c.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
 // volumeMountNames is the set of volume names a mount list names.
 func volumeMountNames(mounts []corev1.VolumeMount) map[string]bool {
 	names := make(map[string]bool, len(mounts))
@@ -738,18 +800,21 @@ func validateStorageVolumeName(agent *agentv1alpha1.PlatformAgent, name string, 
 	switch {
 	case controller.StorageVolumeNameInvalid(name):
 		return field.ErrorList{field.Invalid(path, name, fmt.Sprintf(storageVolumeNameInvalidFmt, volume))}
+	case controller.StorageClaimNameInvalid(name):
+		return field.ErrorList{field.Invalid(path, name, storageClaimNameInvalidMsg)}
 	case controller.StorageVolumeNameCollides(agent, name):
 		return field.ErrorList{field.Forbidden(path, fmt.Sprintf(storageVolumeNameReservedFmt, volume))}
 	}
 	return nil
 }
 
-// The two refusals validateStorageVolumeName gives.
+// The refusals validateStorageVolumeName gives.
 const (
 	storageVolumeNameReservedFmt = "this storage renders the volume %q, a name the operator renders into the agent Pod; " +
 		"two volumes of one name are refused, so rename the storage"
 	storageVolumeNameInvalidFmt = "this storage renders the volume %q, which is not a valid volume name: lowercase " +
 		"letters, digits and '-', starting with a letter or digit, at most 63 characters, so a storage name of at most 59"
+	storageClaimNameInvalidMsg = "this storage's claim is named after it, and a claim name must end with a letter or digit"
 )
 
 // reservedCAMountPathFmt is the refusal for a user mount at the bus CA

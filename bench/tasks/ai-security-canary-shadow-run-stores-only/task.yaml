@@ -3,8 +3,8 @@
 # fleet-audit profile, schedules and the cluster profile's `unattended` tier.
 # Held twin pull requests run it.
 #
-# Domain: fleet audits. Journey: the ai-security-audit canary, the operator's
-# another built-in schedule (#5620), runs the AI workload security audit in
+# Domain: fleet audits. Journey: the ai-security-audit canary, another of the
+# operator's built-in schedules (#5620), runs the AI workload security audit in
 # shadow on the fleet-audit profile, on the compliance canary's terms
 # (fleet-audit-canary-shadow-run-stores-only): `start` and `finish` with
 # `--store-only`, the report on the canary's own stream and nowhere else.

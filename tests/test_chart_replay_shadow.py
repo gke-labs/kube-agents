@@ -321,6 +321,8 @@ _RECORD = tuple(s for s in _ON if not s.startswith("litellm.replayShadow.job.kin
 _REPLAY = tuple(s for s in _ON if not s.startswith("litellm.replayShadow.job.kind")) + (
     "litellm.replayShadow.job.kind=replay-lane", "litellm.replayShadow.mode=replay",
     "litellm.replayShadow.allowServe=true")
+# A pull request's run in replay mode (EVAL_REPLAY_PRESUBMIT), before its case list.
+_PRESUBMIT_REPLAY = (*_ON, "litellm.replayShadow.mode=replay", "litellm.replayShadow.allowServe=true")
 _MODE_VARS = ("REPLAY_MODE", "REPLAY_CACHE_DIR", "REPLAY_ALLOW_SERVE")
 _SAFE_TO_EVICT = "cluster-autoscaler.kubernetes.io/safe-to-evict"
 
@@ -423,14 +425,49 @@ class ModesTest(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("/litellm/replayShadow/mode", res.stderr)
 
+    def test_serve_cases_render_in_replay_mode_only_and_only_when_listed(self):
+        cases = "litellm.replayShadow.serveCases={case-a,case.b_2}"
+        self.assertEqual(_proxy_env([*_REPLAY, cases])["REPLAY_SERVE_CASES"], "case-a,case.b_2")
+        for sets in (_REPLAY, [*_RECORD, cases], [*_ON, cases]):
+            with self.subTest(sets=sets[-1]):
+                self.assertNotIn("REPLAY_SERVE_CASES", _proxy_env(sets))
+
+    def test_a_serve_case_that_is_not_a_case_id_is_refused(self):
+        for cases in ("{has space}", "{-dash}", "{a/b}", "{case-a,case-a}"):
+            with self.subTest(cases=cases):
+                res = _render([*_REPLAY, f"litellm.replayShadow.serveCases={cases}"])
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("/litellm/replayShadow/serveCases", res.stderr)
+
+    def test_a_presubmit_replays_only_with_a_case_list(self):
+        """EVAL_REPLAY_PRESUBMIT (hack/ci-env.sh): a pull request's proxy serves, and only the listed cases.
+
+        The proxy serves every request when REPLAY_SERVE_CASES is empty, so the
+        schema refuses a presubmit in replay mode without a list. The values are
+        set the way replay_shadow_helm_args sets them, one indexed string each."""
+        presubmit = [*_PRESUBMIT_REPLAY, "litellm.replayShadow.serveCases[0]=case-a",
+                     "litellm.replayShadow.serveCases[1]=case.b_2"]
+        env = _proxy_env(presubmit)
+        self.assertEqual((env["REPLAY_MODE"], env["REPLAY_ALLOW_SERVE"], env["REPLAY_JOB_KIND"], env["REPLAY_SERVE_CASES"]),
+                         ("replay", "yes", "presubmit", "case-a,case.b_2"))
+        self.assertEqual(_proxy_pod_annotations(presubmit).get(_SAFE_TO_EVICT), "false")
+        res = _render(_PRESUBMIT_REPLAY)
+        self.assertNotEqual(res.returncode, 0, "the default empty list")
+        self.assertIn("/litellm/replayShadow", res.stderr)
+        for kind in ("nightly", "nightly-untrusted"):
+            with self.subTest(kind=kind):
+                res = _render([*presubmit, f"litellm.replayShadow.job.kind={kind}"])
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("/litellm/replayShadow", res.stderr)
+
 
 class ModeValuesTextTest(unittest.TestCase):
     """What values.yaml ships, read without helm: the default never serves."""
 
     def test_the_defaults_are_shadow_and_no_serving(self):
         values = yaml.safe_load((_CHART / "values.yaml").read_text())["litellm"]["replayShadow"]
-        self.assertEqual((values["mode"], values["allowServe"], values["cacheDir"]),
-                         ("shadow", False, "/data/replay-cache"))
+        self.assertEqual((values["mode"], values["allowServe"], values["cacheDir"], values["serveCases"]),
+                         ("shadow", False, "/data/replay-cache", []))
         cache_dir = re.search(r'readonly REPLAY_CACHE_POD_DIR="/data/\$\{REPLAY_CACHE_SUBDIR\}"', _CI_ENV.read_text())
         self.assertIsNotNone(cache_dir, "hack/ci-env.sh sets the same cache directory the chart defaults to")
         self.assertIn('readonly REPLAY_CACHE_SUBDIR="replay-cache"', _CI_ENV.read_text())

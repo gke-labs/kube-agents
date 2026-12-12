@@ -463,25 +463,32 @@ const (
 	// storageDroppedMessageFormat is the same condition's report of the
 	// storages StorageDropped leaves out (#9045), each with why. The webhook
 	// refuses them, so a CR reaches this only when admission did not run.
-	storageDroppedMessageFormat = "Storages whose volume the API server would refuse are left out of the Pod template " +
-		"the operator renders, with their mount: %s. No claim is created for them; one an earlier operator created stays " +
-		"until the PlatformAgent is deleted. Each storage renders a volume named after it with \"" + storageVolumeNameSuffix +
-		"\" appended. That name must not be one the operator renders into the agent Pod, and must be a valid volume name: " +
-		"lowercase letters, digits and '-', starting with a letter or digit, at most 63 characters, so a storage name of " +
-		"at most 59. Rename or remove the storage to clear this condition."
-	// storageDroppedEntryFormat names one dropped storage, its volume name and why.
-	storageDroppedEntryFormat = "%s[%d] %q (volume %q %s)"
-	storageCollidesWhy        = "is an operator volume"
-	storageInvalidWhy         = "is not a valid volume name"
+	storageDroppedMessageFormat = "Storages whose volume or claim the API server would refuse are left out of the Pod " +
+		"template the operator renders, with their mount, and the mounts of an invalid name's volume on the spec's " +
+		"containers: %s. No claim is created for them; one an earlier operator created stays until the PlatformAgent is " +
+		"deleted. Each storage renders a volume named after it with \"" + storageVolumeNameSuffix + "\" appended, and a " +
+		"claim named after it. The volume name must not be one the operator renders into the agent Pod, and must be a " +
+		"valid volume name: lowercase letters, digits and '-', starting with a letter or digit, at most 63 characters, so " +
+		"a storage name of at most 59. The claim name must also end with a letter or digit. Rename or remove the storage " +
+		"to clear this condition."
+	// storageDroppedEntryFormat names one dropped storage, its volume name and
+	// why; storageClaimDroppedEntryFormat one dropped for its claim name.
+	storageDroppedEntryFormat      = "%s[%d] %q (volume %q %s)"
+	storageClaimDroppedEntryFormat = "%s[%d] %q (claim %q is not a valid claim name)"
+	storageCollidesWhy             = "is an operator volume"
+	storageInvalidWhy              = "is not a valid volume name"
 	// pluginVolumeDroppedMessageFormat is the same condition's report of the
 	// entries the render drops for an attached plugin's volume name (#9034).
 	// The webhook cannot refuse them: plugins attach through their own
 	// spec.agentRef, so the collision exists only once one is attached.
+	// A storage is named with the volume it renders, since that is the name
+	// that collides; its claim is still created.
 	pluginVolumeDroppedEntryFormat   = "%s[%d] %q (volume of AgentPlugin %q)"
+	pluginStorageDroppedEntryFormat  = "%s[%d] %q (volume %q of AgentPlugin %q)"
 	pluginVolumeDroppedMessageFormat = "Entries under the volume name of an attached AgentPlugin are left out of the " +
 		"Pod template the operator renders, along with every volumeMount naming them: %s. The plugin's volume " +
-		"keeps the name, and a second volume under it is refused by the API server. Rename the volumes, and the " +
-		"mounts naming them, to clear this condition."
+		"keeps the name, and a second volume under it is refused by the API server. A storage keeps its claim. " +
+		"Rename the volumes or storages, and the mounts naming them, to clear this condition."
 	hostPathDroppedEntrySeparator = ", "
 	// hostPathDroppedEntryBudget bounds the joined entries, and
 	// hostPathDroppedOverflowFormat counts whatever did not fit. Volume names
@@ -1453,6 +1460,10 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// The same list, for the status writers' report of the CR volumes the
 	// render drops under a plugin's volume name (#9034).
 	ctx = withAttachedPlugins(ctx, agentPlugins)
+	// And the image-volume answer, resolved once here for the render and the
+	// status writers both, so the writers report the staging-name drop the
+	// render made (#9120).
+	ctx = withImageVolumeSupport(ctx, r.imageVolumeSupported(instance))
 
 	// 5b. Which callers send their inference gateway key on this pass, read
 	// once, before the first render that depends on it (the managed config
@@ -3485,7 +3496,10 @@ func (r *PlatformAgentReconciler) reconcileEventWatcherAlertExcludeConfigMap(ctx
 }
 
 func (r *PlatformAgentReconciler) reconcileWorkload(ctx context.Context, agent *agentv1alpha1.PlatformAgent, configHash, fluentBitHash, settingsHash, policyHash string, agentPlugins []*agentv1alpha1.AgentPlugin, otlpEndpoint string, otlpDisabled bool) error {
-	imageVolumeSupported := r.imageVolumeSupported(agent)
+	imageVolumeSupported, ok := imageVolumeSupportFrom(ctx)
+	if !ok {
+		imageVolumeSupported = r.imageVolumeSupported(agent)
+	}
 	r.updatePluginStatuses(ctx, agent, agentPlugins, imageVolumeSupported)
 
 	opts := renderOptions{imageVolumeSupported: imageVolumeSupported, otlpEndpoint: otlpEndpoint, otlpDisabled: otlpDisabled,
@@ -5963,6 +5977,11 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	attachedPluginVols := attachedPluginVolumesFrom(ctx)
 	hostPathDroppedMsg := hostPathDroppedMessage(agent, workloadRollIncomplete, attachedPluginVols)
 	hostPathDroppedUnchanged := hostPathDroppedConditionCurrent(agent, hostPathDroppedMsg, attachedPluginVols)
+	// ContainersDropped, on the same terms: the CR containers the render left
+	// out under an operator container's name (#9120).
+	attachedStaging := attachedPluginStagingFrom(ctx)
+	containersDroppedMsg := containersDroppedMessage(agent, attachedStaging)
+	containersDroppedUnchanged := containersDroppedConditionCurrent(agent, containersDroppedMsg, attachedStaging)
 	// A full pass: no failure means a clean one, so the condition goes.
 	profileNamespaceMsg := profileNamespaceFailuresFrom(ctx).message()
 	profileNamespaceUnchanged := profileNamespaceConditionCurrent(agent, profileNamespaceMsg, true)
@@ -6107,6 +6126,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 		noChatPlatformUnchanged &&
 		sandboxPinnedUnchanged &&
 		hostPathDroppedUnchanged &&
+		containersDroppedUnchanged &&
 		profileNamespaceUnchanged &&
 		replicasLimitedUnchanged &&
 		execReadyUnchanged &&
@@ -6195,6 +6215,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	setNoChatPlatformCondition(agent, noChatPlatformMsgNow, now)
 	setShellSandboxImagePinnedCondition(agent, sandboxPinnedMsg, now)
 	setHostPathDroppedCondition(agent, hostPathDroppedMsg, now, attachedPluginVols)
+	setContainersDroppedCondition(agent, containersDroppedMsg, now, attachedStaging)
 	setProfileNamespaceCondition(agent, profileNamespaceMsg, true, now)
 	setReplicasLimitedCondition(agent, replicasLimitedMsg, now)
 	setCredentialProxyExecReadyCondition(agent, execReady, now)
@@ -6822,26 +6843,30 @@ func hostPathDroppedMessage(agent *agentv1alpha1.PlatformAgent, oldPods oldPodsP
 }
 
 // storageDroppedEntries names, field and index, each storage StorageDropped
-// leaves out, with its volume name and why. The same predicate as
-// renderedStorages, read back against the spec.
+// leaves out, with its volume or claim name and why, then each mount of an
+// invalid name's volume on the spec's containers. The same predicates as
+// renderedStorages and the render's mount strip, read back against the spec.
 func storageDroppedEntries(agent *agentv1alpha1.PlatformAgent) []string {
 	if agent.Spec.Deployment == nil {
 		return nil
 	}
 	var entries []string
 	for i, st := range agent.Spec.Deployment.Storages {
-		why := ""
 		switch {
 		case StorageVolumeNameInvalid(st.Name):
-			why = storageInvalidWhy
+			entries = append(entries, fmt.Sprintf(storageDroppedEntryFormat, storagesField, i, st.Name, StorageVolumeName(st.Name), storageInvalidWhy))
+		case StorageClaimNameInvalid(st.Name):
+			entries = append(entries, fmt.Sprintf(storageClaimDroppedEntryFormat, storagesField, i, st.Name, st.Name))
 		case StorageVolumeNameCollides(agent, st.Name):
-			why = storageCollidesWhy
-		default:
-			continue
+			entries = append(entries, fmt.Sprintf(storageDroppedEntryFormat, storagesField, i, st.Name, StorageVolumeName(st.Name), storageCollidesWhy))
 		}
-		entries = append(entries, fmt.Sprintf(storageDroppedEntryFormat, storagesField, i, st.Name, StorageVolumeName(st.Name), why))
 	}
-	return entries
+	// A mount the managed-claim part already names is not named again.
+	mounts := storageDroppedVolumeNames(agent)
+	for name := range managedClaimVolumeNames(agent) {
+		delete(mounts, name)
+	}
+	return append(entries, volumeMountDroppedEntries(agent, mounts)...)
 }
 
 // caBundleDroppedEntries names, field and index, each user entry the render
@@ -7471,10 +7496,10 @@ const (
 // degradedStatusCurrent reports whether the given PlatformAgent's status matches
 // what updateStatusDegraded would write. The comparison is keyed on phase, the Ready
 // condition's status, reason, message, and observedGeneration, plus the rendered-gated
-// VolumesDropped and ReplicasLimited conditions, the DataVolumeNotExpanded condition,
+// VolumesDropped, ContainersDropped and ReplicasLimited conditions, the DataVolumeNotExpanded condition,
 // which is not gated, and the CredentialProxyExecReady condition, which execReady
 // leaves out (known false) on a pass that did not reconcile the broker.
-func degradedStatusCurrent(agent *agentv1alpha1.PlatformAgent, reason, message string, rendered workloadRenderState, hostPathDroppedMsg string, pv pluginVolumes, replicasLimitedMsg, dataVolumeMsg string, dataVolumeKnown bool, execReady credentialProxyExecReadyRead) bool {
+func degradedStatusCurrent(agent *agentv1alpha1.PlatformAgent, reason, message string, rendered workloadRenderState, hostPathDroppedMsg string, pv pluginVolumes, containersDroppedMsg string, ps pluginStaging, replicasLimitedMsg, dataVolumeMsg string, dataVolumeKnown bool, execReady credentialProxyExecReadyRead) bool {
 	existing := meta.FindStatusCondition(agent.Status.Conditions, "Ready")
 	if existing == nil ||
 		agent.Status.Phase != "Degraded" ||
@@ -7497,6 +7522,7 @@ func degradedStatusCurrent(agent *agentv1alpha1.PlatformAgent, reason, message s
 		return true
 	}
 	return hostPathDroppedConditionCurrent(agent, hostPathDroppedMsg, pv) &&
+		containersDroppedConditionCurrent(agent, containersDroppedMsg, ps) &&
 		replicasLimitedConditionCurrent(agent, replicasLimitedMsg)
 }
 
@@ -7569,6 +7595,13 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 		}
 		hostPathDroppedMsg = hostPathDroppedMessage(agent, oldPods, attachedPluginVols)
 	}
+	// ContainersDropped rides along on the same terms as VolumesDropped: the
+	// drop happens at render (#9120).
+	containersDroppedMsg := ""
+	attachedStaging := attachedPluginStagingFrom(ctx)
+	if rendered == workloadRendered {
+		containersDroppedMsg = containersDroppedMessage(agent, attachedStaging)
+	}
 	// ReplicasLimited rides along on the same terms as VolumesDropped: the cap
 	// happens at render, so only a pass that rendered writes or clears it.
 	replicasLimitedMsg := ""
@@ -7594,7 +7627,7 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	// A park reached few of the profile-namespace sites, so it writes a
 	// failure it hit and never clears one.
 	profileNamespaceMsg := profileNamespaceFailuresFrom(ctx).message()
-	if degradedStatusCurrent(agent, reason, message, rendered, hostPathDroppedMsg, attachedPluginVols, replicasLimitedMsg, dataVolumeMsg, dataVolumeKnown, execReady) &&
+	if degradedStatusCurrent(agent, reason, message, rendered, hostPathDroppedMsg, attachedPluginVols, containersDroppedMsg, attachedStaging, replicasLimitedMsg, dataVolumeMsg, dataVolumeKnown, execReady) &&
 		profileNamespaceConditionCurrent(agent, profileNamespaceMsg, false) {
 		return nil
 	}
@@ -7602,7 +7635,7 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	// If the cached agent missed the status condition due to watch event lag,
 	// check the live object before attempting an Update that would conflict (409).
 	if r.liveAgentSatisfies(ctx, agent, func(live *agentv1alpha1.PlatformAgent) bool {
-		return degradedStatusCurrent(live, reason, message, rendered, hostPathDroppedMsg, attachedPluginVols, replicasLimitedMsg, dataVolumeMsg, dataVolumeKnown, execReady) &&
+		return degradedStatusCurrent(live, reason, message, rendered, hostPathDroppedMsg, attachedPluginVols, containersDroppedMsg, attachedStaging, replicasLimitedMsg, dataVolumeMsg, dataVolumeKnown, execReady) &&
 			profileNamespaceConditionCurrent(live, profileNamespaceMsg, false)
 	}) {
 		return nil
@@ -7624,6 +7657,7 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	meta.SetStatusCondition(&agent.Status.Conditions, condition)
 	if rendered == workloadRendered {
 		setHostPathDroppedCondition(agent, hostPathDroppedMsg, now, attachedPluginVols)
+		setContainersDroppedCondition(agent, containersDroppedMsg, now, attachedStaging)
 		setReplicasLimitedCondition(agent, replicasLimitedMsg, now)
 	}
 	setCredentialProxyExecReadyCondition(agent, execReady, now)
@@ -8407,10 +8441,21 @@ func (r *PlatformAgentReconciler) detectPluginFailures(ctx context.Context, agen
 		if !pod.DeletionTimestamp.IsZero() {
 			continue
 		}
-		// 1. Check init container statuses for staging failures or image pull issues
+		// 1. Check init container statuses for staging failures or image pull
+		// issues: only those of the staging containers the operator rendered
+		// in this pod. A CR init container under a staging name is not the
+		// plugin's, and its failure is not the plugin's either (#9120).
+		staging := map[string]bool{}
+		for _, c := range pod.Spec.InitContainers {
+			for _, plugin := range plugins {
+				if isOperatorStagingContainer(c, plugin) {
+					staging[c.Name] = true
+				}
+			}
+		}
 		for _, cs := range pod.Status.InitContainerStatuses {
 			for _, plugin := range plugins {
-				if cs.Name != buildPluginStagingContainerName(plugin.Name) {
+				if cs.Name != buildPluginStagingContainerName(plugin.Name) || !staging[cs.Name] {
 					continue
 				}
 				if w := cs.State.Waiting; w != nil {

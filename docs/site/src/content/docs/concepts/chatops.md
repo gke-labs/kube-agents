@@ -320,7 +320,9 @@ With `KAGE_SLACK_UX` on, the alert for a crash-looping workload reads as one lin
 
 A drift alert's triage adds a line under the headline saying what changed, who changed it and when, and marks the recommended button by its highlight alone. Its usual buttons are **Put Git's version back** and **Keep it · update Git**, each of which opens a pull request, and its fold is titled **diff**, since the report opens on the changed field's value before and after.
 
-Clicking an option answers as if you had replied in the thread yourself with `apply Option B: <its title>`, or `apply: <its title>` when there is a single fix. The agent replaces the option buttons with a line such as "✓ <your name>: <its title>", your Slack name in plain text (or, if Slack refuses that edit, posts that line in the thread). Your reply passes the same user and channel checks a typed reply does. A click never needs an @-mention.
+Clicking an option answers as if you had replied in the thread yourself with `apply Option B`, or `apply` when there is a single fix. The reply does not hold the button's title. While a task is still running in the alert's thread, a click on an option starts nothing: the gateway answers `⚠️ not started: a task is still running here; click the option again once it has finished`, and the buttons stay. Otherwise the agent replaces the option buttons with a line such as "✓ <your name>: <its title>", your Slack name in plain text (or, if Slack refuses that edit, posts that line in the thread). Your reply passes the same user and channel checks a typed reply does. A click never needs an @-mention.
+
+A task that you stopped does not hold a click back: after `stop`, a click starts its own turn. A click that the gateway refuses at once because the session workers are at their limit also starts nothing and keeps its buttons. A click that waits in line for a session worker has its buttons replaced when it is queued. If it leaves the line before it starts, nothing started, and you type the reply. If a task is running when its turn comes, the queued message changes to ``🚦 not started — a task is still running here; reply `apply Option B` once it has finished``.
 
 A typed reply in the alert's thread needs one only where the Slack adapter is set to require a mention in threads, or, in a channel that requires a mention, to ignore every message without one. Where it is set to ignore a message addressed to someone else, a typed reply that opens by mentioning another person is ignored unless it also mentions the agent.
 
@@ -452,7 +454,7 @@ An install with `adaptiveCards: false` gets the text with no buttons; type the a
 
 ### Follow-ups while a task runs
 
-A conversation runs one task at a time. A message sent while its task runs, other than the commands below, goes to that task as a follow-up, and the gateway answers `✏️ got it, I'll take that next`. The agent finishes the turn it is on, then takes each follow-up in the order it arrived as a further turn in the same session, so it answers with the earlier turns in context. Each turn's answer posts as soon as the next turn starts, and the last one closes the task. A task takes at most 16 follow-ups.
+A conversation runs one task at a time. A message sent while its task runs, other than the commands below and a click that sends `apply` or `apply Option <letter>`, as an alert's option button does ([Alert buttons](#alert-buttons)), goes to that task as a follow-up, and the gateway answers `✏️ got it, I'll take that next`. The agent finishes the turn it is on, then takes each follow-up in the order it arrived as a further turn in the same session, so it answers with the earlier turns in context. Each turn's answer posts as soon as the next turn starts, and the last one closes the task. A task takes at most 16 follow-ups.
 
 One the agent cannot take is answered `⚠️ not taken: <why>. Send it again after the answer.`, for one of these reasons:
 
@@ -881,6 +883,8 @@ An entry named `INCIDENT_WORKLOAD_DEDUP_SECONDS` in `platformAgent.deployment.en
 With folding on, a workload that breaks again after the window, while the pull request the agent opened automatically to fix one of its recent incidents (`INCIDENT_TRIAGE_OPEN_PULL_REQUEST`) is still open for review, also starts no new triage turn. This covers any object that comes back under the same workload: a new pod of the same owning workload (a Deployment's, StatefulSet's, DaemonSet's or Job's), and a bare pod or other object that comes back under the same name. If the watcher cannot read a pod's owner, any pod that comes back under the same name is held too. A pull request a person opened by hand, or one opened for anything else asked in the incident's thread, does not count.
 
 A fix opened by replying `apply` or clicking an option button in the incident's own thread holds a recurrence the same way. The hold counts the first card for the Platform Agent filed from that thread within 30 minutes of the reply. A later card in the thread does not count, and neither does an `apply` typed in the main space or the first reply in a Google Chat direct message, which is answered at top level. This works on every chat platform. An `apply` in a conversation that runs on its own session pod is not recorded and does not hold.
+
+In Google Chat, an `apply` sent as a quote-reply (**Quote in reply**) is not recorded, even when it quotes the alert. Reply in the thread without the quote, or click the option's button.
 
 With folding on by default, an install that opens fix pull requests runs this lookup for every new incident. The search is bounded, and a forge that does not answer in time announces the event as a new incident.
 

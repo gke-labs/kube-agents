@@ -53,6 +53,42 @@ admissionPolicy:
   # finalizer. templates/teambinding-admission-policy.yaml has the details.
   teamBindingPrincipals: []
 
+# The TeamBindings of the install: the chart renders one TeamBinding for each
+# entry, in the release namespace (templates/teambindings.yaml). An entry has
+# a name, the people of the team (members) and the team's namespaces on its
+# clusters (clusters), in the form of the kind's spec:
+#
+#   teamBindings:
+#     - name: payments
+#       members:
+#         - backend: slack
+#           user: U0ABC123
+#       clusters:
+#         - name: prod
+#           cluster:
+#             projectId: your-project
+#             location: us-central1
+#             clusterName: prod-cluster
+#           namespaces:
+#             - payments
+#
+# The chart refuses to render with an entry here while
+# admissionPolicy.teamBindingPrincipals names no principal. Where the
+# admission policy of the kind is in force, the API server checks each create
+# and each change of a binding against the list that the policy in the
+# cluster has at that time. So name the principals in one upgrade and add the
+# entries in the next one, and name the principal that applies this chart.
+# With Helm 3.22, one `helm upgrade` that brings the first name and an entry
+# together fails at the binding, and the policy keeps its empty list.
+# A binding from this list is an object of the Helm release: an entry that
+# leaves the list, and an uninstall, delete it. Its labels do not change with
+# the chart version, so another version of the chart renders the same binding
+# for the same entry.
+# A `helm upgrade` applies no CRD: on an install from before the kind, apply
+# the chart's crds/ first, or an upgrade with an entry fails on the unknown
+# kind.
+teamBindings: []
+
 # Preflight ResourceQuota validation at chart render time (#749).
 # When enabled and running against a live cluster (`helm install` or `helm upgrade`),
 # the chart queries namespace ResourceQuotas via `lookup`. If any un-scoped quota lacks
@@ -181,6 +217,19 @@ operator:
   # chart cannot see and the hint would fight it.
   topologySpread:
     enabled: true
+  # Pod placement onto specific node pools — the canonical home for these three
+  # knobs; litellm, litellm.replayShadow, hindsight.api, hindsight.postgresql,
+  # githubMinter, platformAgent.cleanupHook and webConsole defer here. Empty
+  # values omit each field from the rendered PodSpec, so a default render adds
+  # no scheduling constraints. Neither the installer nor the chart's quota
+  # preflight checks node-pool labels, taints, or per-node schedulable capacity
+  # against custom placement rules. Avoid a key-less `operator: Exists`
+  # toleration or the GKE Sandbox taint toleration on control-plane and
+  # credentialed pods, or they can schedule onto a dedicated `gvisor-pool` meant
+  # only for sandboxed execution pods.
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
   # The MCP server (<agent>-a2a-mcp), a Model Context Protocol endpoint that lets
   # an external coding agent or IDE talk to the install over its message bus.
   # Rendered beside every PlatformAgent the operator manages: Deployment,
@@ -626,7 +675,7 @@ litellm:
     # copies: a chart pinned to a version the mirror was never populated with
     # is an ImagePullBackOff. This pin sat a release behind the kustomize base
     # for exactly that reason.
-    tag: v1.108.18
+    tag: "v1.108.18@sha256:1b20db644161125f239a8ed50b8c5f7a337ffdea730260099861190cc6bb8080"
     pullPolicy: IfNotPresent
   replicaCount: 2
   # Rollout strategy — the canonical home for this argument. The chart template
@@ -673,6 +722,9 @@ litellm:
     # Renders maxSkew: 1 over kubernetes.io/hostname at the default
     # replicaCount of 2, same rationale as operator.topologySpread.
     enabled: true
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
   # The memory request is sized from this gateway's Cloud Monitoring history,
   # not from a round number. A week on the reference install put it at p50
   # 870Mi, p95 978Mi, peak 1098Mi per replica; thirty days across six more
@@ -829,14 +881,19 @@ litellm:
     # shadow, the default, saves and serves nothing. record also saves each
     # answer under cacheDir, for a trusted nightly (job.kind nightly) to
     # publish. replay serves saved answers instead of calling the model, for
-    # the replay lane (job.kind replay-lane) only, and needs allowServe: true
-    # as well; the schema refuses either of those two without the other, so
-    # one value set by mistake can't serve an answer. hack/ci-env.sh decides
-    # the mode (resolve_replay_shadow). cacheDir is one directory in the data
-    # volume, beside the proxy's logs/ and store/.
+    # the replay lane (job.kind replay-lane) and, with a non-empty serveCases,
+    # a pull request's run (job.kind presubmit, EVAL_REPLAY_PRESUBMIT), and
+    # needs allowServe: true as well; the schema refuses either of those two
+    # without the other, so one value set by mistake can't serve an answer.
+    # hack/ci-env.sh decides the mode (resolve_replay_shadow). cacheDir is one
+    # directory in the data volume, beside the proxy's logs/ and store/.
     mode: shadow
     cacheDir: /data/replay-cache
     allowServe: false
+    # Replay mode only: the eval case ids whose requests may be served
+    # (REPLAY_SERVE_CASES). A request whose eval run tag names another case,
+    # carries none or is malformed goes to the model. Empty serves every request.
+    serveCases: []
     # Stamped on every log line (REPLAY_JOB_*). kind is nightly,
     # nightly-untrusted, presubmit or replay-lane (hack/ci-env.sh,
     # resolve_replay_shadow), and is required when the proxy is on: an
@@ -859,6 +916,9 @@ litellm:
         cpu: "1"
         memory: 2Gi
         ephemeral-storage: 2304Mi
+    nodeSelector: {}
+    tolerations: []
+    affinity: {}
 
 # The Hindsight memory store: the API the agents call for long-term memory,
 # the Postgres/pgvector StatefulSet behind it, NetworkPolicies isolating the
@@ -942,6 +1002,9 @@ hindsight:
       #     - to: [{ cidr: "10.200.0.0/16" }]
       #       ports: [{ protocol: TCP, port: 443 }]
       additionalEgress: []
+    nodeSelector: {}
+    tolerations: []
+    affinity: {}
   postgresql:
     # Keep in step with images.json (`make mirror-images` copies from it), where
     # the entry is named hindsight-postgresql and carries the constraints on
@@ -971,6 +1034,9 @@ hindsight:
     # its install notes when the store renders without it.
     networkPolicy:
       enabled: true
+    nodeSelector: {}
+    tolerations: []
+    affinity: {}
   # The umbrella over both Hindsight NetworkPolicies: false renders neither,
   # whatever api.networkPolicy.enabled and postgresql.networkPolicy.enabled
   # say. When litellm.enabled=false and api.networkPolicy.additionalEgress is
@@ -1024,7 +1090,7 @@ githubMinter:
   # Keep in step with images.json.
   image:
     repository: us-docker.pkg.dev/abcxyz-artifacts/docker-images/github-token-minter-server
-    tag: v2.7.1-amd64
+    tag: "v2.7.1-amd64@sha256:bd15ac2cb770d7e4fa62e2de3e4a9a3188a1cb2581faa093e2e5453c66b63e3e"
     pullPolicy: IfNotPresent
   replicaCount: 2
   # Sized from Cloud Monitoring history at 5-minute resolution: a week on the
@@ -1056,6 +1122,9 @@ githubMinter:
     # Renders maxSkew: 1 over kubernetes.io/hostname at the default
     # replicaCount of 2, same rationale as operator.topologySpread.
     enabled: true
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
 
 # The logging sidecar the operator injects into every agent pod. The chart
 # never renders this container itself — it passes the reference to the
@@ -1064,7 +1133,7 @@ githubMinter:
 fluentBit:
   image:
     repository: docker.io/fluent/fluent-bit
-    tag: "5.2.1"
+    tag: "5.2.1@sha256:8db4e4fc1009fd6dabac7e6a3366ad006ca0c3a140ea938db79044d52964943d"
 
 # The A2A NATS bus the operator renders for every install: the nats-server
 # StatefulSet, the nats-box provision Job it runs against it, and the config
@@ -1291,6 +1360,12 @@ platformAgent:
       # How long the A2A gateway's Slack connection reads down before the
       # alert fires; with Slack only.
       slackDisconnectedFor: 5m
+      # The share of one profile's task ends in a day that the dispatcher
+      # failed (a lost worker, a passed deadline, no worker for a Job, a queue
+      # timeout), and
+      # the ends a day must have before that share is read.
+      profileTasksFailedRatio: 0.2
+      profileTasksFailedMinTasks: 5
       # Friction
       stalledOnboardingDays: 5
       stalledOnboardingSilentDays: 30
@@ -1312,8 +1387,9 @@ platformAgent:
       ratiosFor: 1h
   # Namespace where Prometheus Operator or VictoriaMetrics scrapers run.
   # When set, the chart renders NetworkPolicies admitting ingress on the agent's
-  # metrics ports (9095, 9097, 8766, 9096) from this namespace. The gateway
-  # admitting policy also carries baseline rules for the agent API (8642/8643),
+  # metrics ports (9095, 9097, 8766, 9096, 9098) from this namespace. The gateway
+  # admitting policy also carries baseline rules for the agent API door (8643,
+  # from the web console and networkPolicy.agentAPIClients below),
   # the GMP collector in gke-gmp-system (9095/9097), and the operator poller
   # (9095/9097 assuming operator.enabled: true in the chart release namespace),
   # isolating inbound traffic on the gateway pod to this explicit peer set when
@@ -1631,6 +1707,15 @@ platformAgent:
       # want to isolate the gateway pod itself (which pins Hermes' SQLite
       # databases to DELETE journal mode; the session KV store stays in WAL).
       runtimeClassName: ""
+      # Pod placement forwarded to spec.deployment.availability on the
+      # PlatformAgent CR when non-empty. The operator applies these three
+      # fields to <agent>-gateway, <agent>-credential-proxy,
+      # <agent>-credential-proxy-exec-tier (when credentialProxy.exec.replicas
+      # is above 0), and <agent>-kube-proxy; they do not reach <agent>-shell,
+      # the A2A stack pods, AgentProfile workers, or the Teams inbound receiver.
+      nodeSelector: {}
+      tolerations: []
+      affinity: {}
     # Extra environment for the agent container, applied after the operator's own
     # values so it overrides them. Telemetry is the case this exists for, though
     # a cluster with no collector no longer needs it: when discovery completes
@@ -1931,6 +2016,9 @@ platformAgent:
     # Bounds the Job itself (image pull, scheduling) above the combined
     # agentProfileTimeout + timeout waits.
     activeDeadlineSeconds: 300
+    nodeSelector: {}
+    tolerations: []
+    affinity: {}
   security:
     # Kubernetes ServiceAccount the credential broker pod runs as; the agent
     # gateway pod runs as its own unannotated `<name>-gateway-agent`, which the
@@ -2143,6 +2231,9 @@ platformAgent:
   #     additionalEgress:
   #       - to: [{ cidr: "10.200.0.0/16" }]
   #         ports: [{ protocol: TCP, port: 5432 }]
+  #     agentAPIClients:           # in-namespace pods, besides the web console,
+  #       - podLabels:             # admitted to the agent API on 8643; the API
+  #           app: my-client       # key is still required
   #
   # Reference: docs/site/src/content/docs/operator/platformagent-crd.md
   networkPolicy: {}
@@ -2590,6 +2681,9 @@ webConsole:
     capabilities:
       drop:
         - ALL
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
 
 # Optional built-in specialist AgentProfiles deployed into the cluster.
 # `profiles.cluster` is the generic cluster agent, described at its key below.
@@ -2767,6 +2861,10 @@ profiles:
     lifecycle:
       activeDeadlineSeconds: 3000
       ttlSecondsAfterFinished: 600
+    # One at a time, on purpose. The real limit is the install's: unattended
+    # runs share the dispatcher slots its reserves leave (2 at the default
+    # ceiling), with fleet-audit's schedules among them. More here would let
+    # helper scripts fill those slots and starve fleet-audit's runs.
     concurrency: 1
     resources:
       requests:

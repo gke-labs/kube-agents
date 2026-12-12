@@ -230,6 +230,13 @@ readonly EVAL_SHAPE_FILE="shape.json"
 # results.json (harness.py, KUBE_AGENTS_EVAL_RUN_FILE), so a retried
 # repetition's attempt is told apart from the first in the replay proxy's log.
 readonly EVAL_RUN_TAG_FILE="eval_run.json"
+# Each call a kanban worker made to session_search, a memory tool or the
+# decision-memory script, beside results.json (harness.py,
+# KUBE_AGENTS_WORKER_MEMORY_FILE), so a run whose workers read what earlier
+# runs left is visible (#1730). Recorded, never scored: neither bench-gate
+# nor the scorer reads it.
+readonly EVAL_WORKER_MEMORY_FILE="worker_memory_calls.json"
+
 # The run's reads of pull requests, each with the repository it named, beside
 # results.json (harness.py, KUBE_AGENTS_PRIOR_PRS_FILE), so a run that looked
 # up an earlier run's pull request in the shared GitOps repository is visible
@@ -1543,6 +1550,11 @@ start_agent_pod_watch
 # into the proxy pods and starts its collector at the fan-out, after its live
 # arm (seed_replay_lane_cache).
 prepare_replay_lane_cache || exit 1
+# Under EVAL_REPLAY_PRESUBMIT=true, the nightly's answers for the cases the
+# pull request's base lists are fetched and seeded before any case runs; a
+# cache it cannot fetch or seed only warns, and every request goes live
+# (hack/ci-env.sh). A no-op on every other run.
+prepare_replay_presubmit_cache
 # Under EVAL_REPLAY_SHADOW=true, the shadow proxy's lines and stored text go
 # to the private bucket from here on, while the eval runs (hack/ci-env.sh).
 [ "${EVAL_REPLAY_LANE:-}" = "true" ] || start_replay_shadow_collector
@@ -5569,6 +5581,13 @@ unit_cost_hint() {
     # The same shape with a client-side-applied ConfigMap as the subject
     # (#3476). Unmeasured; priced with its siblings.
     gitops-drift-client-side-apply-triage) echo 900 ;;
+    # Its replica-count twin (#8776), the same stack plus a rollout wait and
+    # an event delete. Unmeasured; priced with its siblings.
+    gitops-drift-client-side-replicas-triage) echo 900 ;;
+    # The same plant asked as a revert-cost question in chat (#8776): no
+    # record and no card wait, an agent turn that investigates instead.
+    # Unmeasured; priced with its siblings.
+    gitops-drift-client-side-replicas-revert-cost) echo 900 ;;
     # The autoops-incident stack at three replicas, on the infra lock, and a
     # board read. Unmeasured; priced with autoops-warning-event-triage.
     incident-triage-workload-fold) echo 900 ;;
@@ -5712,8 +5731,8 @@ unit_cost_hint() {
     networking-health-check-shadowed-destination) echo 900 ;;
     networking-shared-vpc-host-subnet-exhaustion) echo 900 ;;
     networking-shared-vpc-host-read) echo 900 ;;
-    # The same full audit over the orphaned-cluster-rule role, parked in
-    # FIXTURE_NOT_READY until its fixture is on the pool, and unmeasured.
+    # The same full audit over the orphaned-cluster-rule and
+    # service-owned-firewall-rules roles, unmeasured.
     networking-orphaned-cluster-firewall-rule) echo 900 ;;
     networking-service-owned-firewall-rules) echo 900 ;;
     # The same full audit over the orphaned-service-rule role in a Shared VPC
@@ -6974,6 +6993,9 @@ run_one_unit() { # <task-path> <task-name> <rep> <reuse:true|empty> <has-stack:t
   # The same for the eval run tag (harness.py, KUBE_AGENTS_EVAL_RUN_FILE).
   local eval_run="${STATE_DIR}/${name}.rep${rep}.${EVAL_RUN_TAG_FILE}"
   rm -f "${eval_run}"
+  # The same for the workers' memory calls (harness.py, KUBE_AGENTS_WORKER_MEMORY_FILE).
+  local worker_memory="${STATE_DIR}/${name}.rep${rep}.${EVAL_WORKER_MEMORY_FILE}"
+  rm -f "${worker_memory}"
   # The same for the run's pull request lookups (harness.py, KUBE_AGENTS_PRIOR_PRS_FILE).
   local prior_prs="${STATE_DIR}/${name}.rep${rep}.${EVAL_PRIOR_PRS_FILE}"
   rm -f "${prior_prs}"
@@ -7001,7 +7023,7 @@ run_one_unit() { # <task-path> <task-name> <rep> <reuse:true|empty> <has-stack:t
   local token_file="${STATE_DIR}/${name}.rep${rep}.ledger-token"
   start_ledger_token_renewal "${name} rep ${rep}" "${token_file}"
   start="$(_now_ms)"
-  (cd "${BENCH_DIR}" && KUBE_AGENTS_TIMING_FILE="${timing}" KUBE_AGENTS_SHAPE_FILE="${shape}" KUBE_AGENTS_EVAL_RUN_FILE="${eval_run}" KUBE_AGENTS_PRIOR_PRS_FILE="${prior_prs}" uv run devops-bench "${run_task}" --agent-type kubeagents 2>&1 | _ts_lines > "${log}") || true
+  (cd "${BENCH_DIR}" && KUBE_AGENTS_TIMING_FILE="${timing}" KUBE_AGENTS_SHAPE_FILE="${shape}" KUBE_AGENTS_EVAL_RUN_FILE="${eval_run}" KUBE_AGENTS_WORKER_MEMORY_FILE="${worker_memory}" KUBE_AGENTS_PRIOR_PRS_FILE="${prior_prs}" uv run devops-bench "${run_task}" --agent-type kubeagents 2>&1 | _ts_lines > "${log}") || true
   end="$(_now_ms)"
   stop_ledger_token_renewal "${token_file}"
   if [ -n "${gitops_writer}" ]; then
@@ -7023,6 +7045,9 @@ run_one_unit() { # <task-path> <task-name> <rep> <reuse:true|empty> <has-stack:t
   fi
   if [ -n "${dir}" ] && [ -f "${eval_run}" ]; then
     cp "${eval_run}" "${dir}/${EVAL_RUN_TAG_FILE}" 2>/dev/null || true
+  fi
+  if [ -n "${dir}" ] && [ -f "${worker_memory}" ]; then
+    cp "${worker_memory}" "${dir}/${EVAL_WORKER_MEMORY_FILE}" 2>/dev/null || true
   fi
   if [ -n "${dir}" ] && [ -f "${prior_prs}" ]; then
     cp "${prior_prs}" "${dir}/${EVAL_PRIOR_PRS_FILE}" 2>/dev/null || true

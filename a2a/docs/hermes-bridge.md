@@ -463,6 +463,24 @@ without `API_SERVER_KEY`, so the executor needs it. The rendered bridge sets it 
 trace. With no key the bridge is refused at start, whether `BRIDGE_EXECUTOR` is `api` or
 unset.
 
+A 429 at the API server's concurrent-run cap, `gateway.api_server.max_concurrent_runs`, and a 503
+while the Hermes gateway drains its work refuse a request before the agent runs anything and ask the
+client to send it again. Neither names a failure reason (`X-Hermes-Failure-Reason`), and each
+names its own error code: `rate_limit_exceeded` and `gateway_draining`. The bridge sends such a
+request again for up to five minutes (`DefaultAPIRunCapRetry` in `api.go`): the first wait is a
+second, each wait doubles up to ten seconds, and no wait is shorter than the `Retry-After` the
+server sends. The waits also end inside the first half of the time the task's deadline leaves at
+the first refusal, so a turn the server admits late keeps the other half. Every attempt carries the
+request's `Idempotency-Key`; at the Hermes release `tags.env` pins, the server answers both
+refusals before it reads the key, so a refused attempt leaves nothing stored under it. While it
+waits, the task is `working` and holds its worker, and the heartbeat counts the wait as running
+time. A cancel or a shutdown ends the wait. A wait that would end past either limit is not
+started, and the last refusal ends the task: a 429 as `hermes-rate-limited`, a 503 as
+`hermes-api-refused`. The card synthesis turn ("Activity" below) retries the same way, so it waits
+at most two minutes of its own four-minute limit (`cardSynthesisTimeout` in `kanban.go`), and
+falls back to the cards' joined reports when the wait runs out. A 429 or a 503 that names a
+failure reason or another error code is not retried.
+
 A kanban card the persona creates completes after the turn has answered, and the API server
 has no channel to push that completion back. So before a task's first turn the bridge records the
 conversation its session answers (the platform, the gateway's conversation key from the task's
@@ -505,21 +523,25 @@ card) or is the next human turn that opens in a thread the gateway kept a report
 one; `taskId` absent; once that turn is on the bus the gateway forgets the reports it read, and a
 message steered into the thread's running task empties them once the steer is on the bus, so the
 turn after falls back to the lookup below, and an alert's triage report is hidden for that one turn
-and no longer); the bridge frames that text and looks nothing up. The relay outranks the store by design: the gateway posted the report, so what it kept is what
+and no longer; a click on a choice button is not such a turn: it carries the report the gateway kept
+as the message the click was made on, or none, whatever the newest is, so a click on an alert's option
+falls back to the lookup below and reads the alert's own triage report); the bridge frames that text and looks nothing up. The relay outranks the store by design: the gateway posted the report, so what it kept is what
 the person read; it holds reports only, and when two reports share one root (two cards from one
-turn) or one thread the reply carries the newest. This is how a card filed in a delegated
+turn) or one thread a typed reply carries the newest. This is how a card filed in a delegated
 child's turn is answered: its row is in the child's pod's session-kv, which the pod answering the
 reply never reads, and the relay carries the report across. The relay rides a human turn on every
 route; this executor frames it on the platform route (the install's default), and a conversation
 on its own session pod (the a2a-worker) frames it the same way (`lib.FrameReport`, the frame below),
 with no lookup behind it. There the gateway does not forget the report once a turn is on the bus:
-every opening turn in the thread carries its newest report within the 14 days below, and the pod
-frames it once per context. The gateway also stores each report it keeps in its
+every opening typed turn in the thread carries its newest report within the 14 days below, and the pod
+frames it once per context; a click there carries the report kept as its message, or none. The gateway also stores each report it keeps in its
 session-state bucket for 14 days (a thread's newest at the thread's `(chat_id, thread_id)`, a console report at
-`(key, key#root)`, the addresses below), so a gateway restart or failover does not lose it: the first opening turn in
-a thread after one carries the thread's newest report once more. A report the inject door's eval-only plant route
+`(key, key#root)`, the addresses below), so a gateway restart or failover does not lose it: the first opening typed turn in
+a thread after one carries the thread's newest report once more. A click reads the gateway's memory alone, since a
+stored report names no message, so a click after a restart carries no part. A report the inject door's eval-only plant route
 planted is kept in memory alone and never stored. Then, with no relayed part (the post was one
-the gateway does not keep, the thread's turn already carried it, or the gateway could not read its bucket), the bridge asks session-kv for the row the poster stored
+the gateway does not keep, the thread's turn already carried it, a click was made on a message whose report the
+gateway's memory no longer holds, or the gateway could not read its bucket), the bridge asks session-kv for the row the poster stored
 (`GET /v1/incidents/by-thread`, same URL and key; this read alone, not the hook's recent-reports
 index or its Google Chat first-reply recovery): first, when the submission carries a `replyTo`
 part, by the Hermes session and `<conversation key>#<task>`, which is how the notifier keys a
@@ -541,13 +563,17 @@ prompt as typed; a steer queued during the task is not looked up, since its sess
 report, and a later message on the conversation is a new task and is.
 
 When the opening reply under an alert's report is an `apply` of its proposed fix (`lib.IsIncidentApply`: the hook's
-`_is_apply`, typed `apply`, `apply Option B` or `apply B: <option text>`, plus an option button's
-`<label> — apply Option B` whose label is one of the report's options), the bridge also records it, as the hook does
+`_is_apply`, typed `apply`, `apply Option B` or `apply B: <option text>`, plus an option led by its label,
+`<label> — apply Option B` whose label is the title of the option it names, or `<label> — apply` whose label is the
+report's single proposed fix, both read from the report's "What to do" bullets as the buttons are made; a title the
+presenter rewrites, such as one holding a link, does not match and is not recorded), the bridge also records it, as the hook does
 on the Hermes gateway: `POST /v1/incidents/apply` with the thread the key names (only a Slack, Google Chat or
 Teams thread; a session-keyed row is no alert's incident) and the address a card filed in this session carries,
 `card_chat_id` the session and `card_thread_id` the key, so the recurrence hold can find the fix card
 (`agents/platform/docs/session_management.md`, the workload fold). Best effort, with the lookup's timeout: a
-refused or failed record is logged and the turn goes on.
+refused or failed record is logged and the turn goes on. A Google Chat quote-reply is not recorded: its prompt is the
+ask the gateway composes around the quoted message (`InboundMessage.Quoted`), the member's words followed by the quote,
+so nothing in it reads as an `apply`. That fails closed: no fix is recorded and the recurrence is announced.
 
 Hermes can also run a wake turn in the session that filed a card: a synthetic message saying how the card ended, with the worker's result. On a conversation with no notify route, Slack included, a finished card (or one sent for review) wakes the session. On Google Chat only a card that failed, timed out or blocked does, because #2734 posts the finished card's report itself. The wake turn's reply isn't delivered anywhere, since the bridge only reads answers to its own task turns, but it stays in the session's history for the next turn. The wake turn can't file a card: in an `a2a-ctx-*` session, or one descended from it such as its compressed continuation, `kanban_create` refuses on a wake turn and says to wait for the person to ask (#2610, `deploy/docker/patches/kanban_wake_guard.py`). So does `kanban_unblock`: a blocked card's question is for the person, and their reply, a turn of its own, can unblock it.
 
@@ -609,7 +635,8 @@ or task id (`t_` and eight hex characters) when the turn's prompt, the user's wo
 card, board or kanban is asked for again, once, with a fixed user message in the same session under
 the turn's Idempotency-Key plus `/restate-card-id`, and the restated reply is the turn's answer; a
 restated reply that still names an id is delivered as it is, with a `card-id-restated` warning in
-the log. The chat UX rule keeps ids out of user text outside a board read, the Planning Agent's SOUL
+the log, and so is the first reply when a shutdown ends the restatement before the server runs it,
+in the wait after a refusal or in the connect retry. The chat UX rule keeps ids out of user text outside a board read, the Planning Agent's SOUL
 says so, and in a thread whose earlier replies carry an id the model copied them all the same
 (`card_id_leak.go`). The CLI executor has no such step. Output that never passes the bridge is not guarded: a kanban card's result
 posted by the notifier, a reply from Hermes's own gateway platform (Teams), and cron deliveries on every leg, `report_to_chat` included. The scheduled `deliver: "chat"` report of a
@@ -825,7 +852,10 @@ route gives every turn running in that session upstream's hard interrupt and pro
 pair `/v1/runs/{run_id}/stop` uses, interrupts a turn whose agent did not exist yet as soon as it
 does, and answers once they have ended or after 10 s; the bridge waits up to 15 s and holds the
 session's turn meanwhile. A stopped turn's `kanban_create` is refused. A server without the
-route answers 404, logged, and the turn runs on. A shutdown and the deadline send no stop.
+route answers 404, logged, and the turn runs on. A shutdown sends no stop, and neither does a
+cancel that ends the wait between two refused attempts ("Executors" above), since the server
+started no turn. The deadline sends one only to the card synthesis turn ("Activity" below), as
+that turn's own four-minute limit does.
 Turns on one session run one at a time; a task still waiting for the previous turn
 when its deadline passes ends `reason: session-busy - waited <d> for the session's previous
 turn; no request was sent`, and one cancelled while waiting ends `canceled-before-start`. The
@@ -833,11 +863,11 @@ failures name themselves in the status message:
 
 | Reason                          | When                                                                                                                                                                                                 | Eval harness class |
 | ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------ |
-| `hermes-rate-limited`           | the server answered 429 (its concurrent-run cap), or `X-Hermes-Failure-Reason` names the provider's rate limit or billing                                                                            | infrastructure     |
-| `hermes-api-unreachable`        | no response: still refused after the two-minute retry, the task's deadline passed before any connection, or the connection failed                                                                    | infrastructure     |
-| `hermes-api-refused`            | any other 4xx answer: the server refused the request before running a turn                                                                                                                           | infrastructure     |
+| `hermes-rate-limited`           | the run cap's 429 once its retry runs out, any other 429, or `X-Hermes-Failure-Reason` naming the provider's rate limit or billing                                                                   | infrastructure     |
+| `hermes-api-unreachable`        | no response: a connection still refused after the two-minute retry, the task's deadline passed before any connection, or the connection failed                                                       | infrastructure     |
+| `hermes-api-refused`            | the drain's 503 once its retry runs out, or a 4xx answer other than a 429: the server refused the request before running a turn                                                                      | infrastructure     |
 | `session-busy`                  | the deadline passed while the task waited for the session's previous turn; no request was sent                                                                                                       | infrastructure     |
-| `hermes-api-failed`             | a 5xx answer, or a 200 whose turn Hermes marks failed; the message carries the status, session and the error or a body tail                                                                          | persona            |
+| `hermes-api-failed`             | any other 5xx answer, or a 200 whose turn Hermes marks failed; the message carries the status, session and the error or a body tail                                                                  | persona            |
 | `hermes-api-unreadable`         | a 2xx answer that is not a chat completion with at least one choice                                                                                                                                  | persona            |
 | `hermes-api-read-failed`        | the response body broke off mid-read                                                                                                                                                                 | persona            |
 | `hermes-api-oversize`           | a 2xx body over the 8 MiB read cap (`apiResponseCap` in `api.go`); refused rather than truncated, with the limit named                                                                               | persona            |
@@ -1148,7 +1178,7 @@ nothing of it follows the final event. What of the input is published is the sam
   `<key n, N chars>`, numbers, booleans and the redaction markers kept, and one exception, the nested tool names of hermes's `tool_call`
   wrapper (`calls[].name` at the wrapper's own level), which is all the graders read (a tool's
   name, a wrapper's nested names). No string value rides the trace under any key, under either executor, and no tool results are included (the one exception is `BRIDGE_DEBUG_ERROR_TEXT`'s scrubbed error line, a maintainer's debugging switch, below).
-- **Under `api` (attribution on the same entry):** the entry additionally carries a human-readable `title` (the step title the call was planned under, else one built from the tool's name and the short identifier it acts on: a cluster, a file's tail, a search query, a card's title), `sessionId`, `worker` (`platform` for the coordinator session, `card:<id> (<title>)` or `card:<id>` for a session mapped to a Kanban card, or `worker:<session-prefix>` otherwise), `cardId` when associated with a card, and `resultPreview` = `card_id=<id>` on a successful `kanban_create` only. Nothing else of a tool's result is published, and neither is a failed call's error text: a failure is its `status` and hermes's own `errorType` word. For debugging only, setting `BRIDGE_DEBUG_ERROR_TEXT=true` on the bridge container adds `errorMessage`: the first line of the error, scrubbed by `answerscrub.ScrubInline` (`a2a/lib/answerscrub`) and capped at 320 bytes. It applies under both executors and is off by default. An AgentPlugin's env reaches the agent container unfiltered, so the rendered bridge drops any copy it would inherit and sets it `false` itself, which also overrides an `envFrom` key. A maintainer turns it on by editing the Deployment while the operator is paused, since a reconcile reverts it. A bridge the CR declares as its own sidecar is the CR author's container and keeps whatever env it's given. The model's reasoning is read for the step boundary it marks and is not published. The identifier a title names is the one argument-derived value on the bus. Its whitespace (line breaks and tabs included) becomes single spaces and its other non-printing characters are dropped, then it gets the task's full scrub (`answerscrub.Scrub` with the run's seen values, as the answer does, and as the worker adapter's titles do) as a net rather than a contract, before any cap. Its classes are credential tokens by prefix, a credential after an HTTP auth scheme word or in an `Authorization` header or header pair, CLI secret flags (long and single-dash names, attached and quoted short values, `user:password` arguments, a flag and its value as separate argument-list items), private-key blocks, YAML Secret `data`/`stringData` blocks, URL userinfo (the password by shape: everything up to the `@` a host follows), libpq password-file entries, a Kubernetes env entry's literal value under a credential name (with a YAML comment on its line that reads as a value, as a commented-out value does), prose secrets, markdown tables and `key=value` secrets. A token-shaped value after a redaction marker (the broker's `[REDACTED]` or this scrub's own `[redacted]`) is redacted too, glued on or after a blank, a `,`, a `>` or an opening quote; after the marker the seen pass writes in prose, only where that marker stands as a value (after a credential key, a scheme word, a flag or another marker). The prose and `key=value` rules read through the markdown around a key or a value (paired bold, italic and code-span marks, a short parenthetical before the colon, an arrow used as a separator) and redact the value where it stands, a code-spanned value bounded by its backticks, and prose may say "decodes to" or "the password in secret X is". A table's value cells are redacted in a row whose first cell is a credential key, unless its headers show a listing of resources or checks, and under a header that is one. After an explicit credential word (a prose credential noun and verb, or a key whose last component is the credential word, a digit suffix or a value qualifier such as `_hash`, `_value` or `Confirm` allowed) a value is redacted unless it is a short list of state words, a literal, a placeholder or a short number, so a passphrase is redacted. A credential after `Bearer` or `Basic` is redacted unless it is one of the dictionary words prose puts there ("Basic Authentication"), while after the scheme words that are also ordinary English, and under a key that carries the credential word elsewhere (a container or proxy name, a field path, a TTL), the value must be token-shaped. The ambiguous keys `pass`, `pwd` and `auth` keep a path or prose (#5032). The same function scrubs the answer ("What of an answer reaches TASKS" above).
+- **Under `api` (attribution on the same entry):** the entry additionally carries a human-readable `title` (the step title the call was planned under, else one built from the tool's name and the short identifier it acts on: a cluster, a file's tail, a search query, a card's title), `sessionId`, `worker` (`platform` for the coordinator session, `card:<id> (<title>)` or `card:<id>` for a session mapped to a Kanban card, or `worker:<session-prefix>` otherwise), `cardId` when associated with a card, and `resultPreview` = `card_id=<id>` on a successful `kanban_create` only. Nothing else of a tool's result is published, and neither is a failed call's error text: a failure is its `status` and hermes's own `errorType` word. For debugging only, setting `BRIDGE_DEBUG_ERROR_TEXT=true` on the bridge container adds `errorMessage`: the first line of the error, scrubbed by `answerscrub.ScrubInline` (`a2a/lib/answerscrub`) and capped at 320 bytes. It applies under both executors and is off by default. An AgentPlugin's env reaches the agent container unfiltered, so the rendered bridge drops any copy it would inherit and sets it `false` itself, which also overrides an `envFrom` key. A maintainer turns it on by editing the Deployment while the operator is paused, since a reconcile reverts it. A bridge the CR declares as its own sidecar is the CR author's container and keeps whatever env it's given. The model's reasoning is read for the step boundary it marks and is not published. The identifier a title names is the one argument-derived value on the bus. Its whitespace (line breaks and tabs included) becomes single spaces and its other non-printing characters are dropped, then it gets the task's full scrub (`answerscrub.Scrub` with the run's seen values, as the answer does, and as the worker adapter's titles do) as a net rather than a contract, before any cap. Its classes are credential tokens by prefix, a credential after an HTTP auth scheme word or in an `Authorization` header or header pair, CLI secret flags (long and single-dash names, attached and quoted short values, `user:password` arguments, a flag and its value as separate argument-list items), private-key blocks, YAML Secret `data`/`stringData` blocks, URL userinfo (the password by shape: everything up to the `@` a host follows), libpq password-file entries, a Kubernetes env entry's literal value under a credential name (with a YAML comment on its line that reads as a value, as a commented-out value does), prose secrets, markdown tables and `key=value` secrets. A token-shaped value after a redaction marker (the broker's `[REDACTED]` or this scrub's own `[redacted]`) is redacted too, glued on or after a blank, a `,`, a `>` or an opening quote; after the marker the seen pass writes in prose, only where that marker stands as a value (after a credential key, a scheme word, a flag or another marker). In a plain-text listing (cells split by a tab or two or more spaces, under a header line), a cell after a marker that fills its cell under a credential header is kept when its own column's header names a resource or its state and the cell reads as a resource's name. The prose and `key=value` rules read through the markdown around a key or a value (paired bold, italic and code-span marks, a short parenthetical before the colon, an arrow used as a separator) and redact the value where it stands, a code-spanned value bounded by its backticks, and prose may say "decodes to" or "the password in secret X is". A table's value cells are redacted in a row whose first cell is a credential key, unless its headers show a listing of resources or checks, and under a header that is one. After an explicit credential word (a prose credential noun and verb, or a key whose last component is the credential word, a digit suffix or a value qualifier such as `_hash`, `_value` or `Confirm` allowed) a value is redacted unless it is a short list of state words, a literal, a placeholder or a short number, so a passphrase is redacted. A credential after `Bearer` or `Basic` is redacted unless it is one of the dictionary words prose puts there ("Basic Authentication"), while after the scheme words that are also ordinary English, and under a key that carries the credential word elsewhere (a container or proxy name, a field path, a TTL), the value must be token-shaped. The ambiguous keys `pass`, `pwd` and `auth` keep a path or prose (#5032). The same function scrubs the answer ("What of an answer reaches TASKS" above).
 
 In a run of `key=value` pairs with no blank between them (joined by a mark such as `&`, `|`, `/` or `#`), the scrub's `key=value` rule reads a later pair whose value opens with a quote as its own pair, the value under its own key; a quote that closes a quoted text on its line opens no value. The rule also reads a key that stands straight after a backslash escape of a line break, a carriage return or a tab (`\n`, `\r`, `\t`), as text inside a JSON, Go or shell string has them: the pair is read as with the character itself in the escape's place, so a key after `\n` opens a line and its value ends where the line does.
 

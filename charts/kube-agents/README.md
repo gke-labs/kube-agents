@@ -207,6 +207,8 @@ mirrored path instead; the operator's `PLATFORM_AGENT_IMAGE`, `AGENT_SANDBOX_IMA
 `FLUENT_BIT_IMAGE` and the four `A2A_NATS_*`/`A2A_PROVISION_IMAGE` variables are
 rendered from those values either way, and `CREDENTIAL_PROXY_IMAGE` and `A2A_BRIDGE_IMAGE`
 from `credentialProxy.image` and `hermesBridge.image` when those are set.
+Set `*.image.tag` to the tag alone too, unless the copy keeps the upstream digest: the default tag
+carries the upstream digest, and only the registry prefix drops it.
 
 Anything in `operator.extraEnv` is appended after the env vars above and
 therefore wins.
@@ -787,17 +789,17 @@ pods that serves metrics: the gateway pod, so GKE Managed Prometheus scrapes the
 event watcher's `k8s_event_watcher_*` metrics from the `agent-api-auth` sidecar's port 9095 on every replica, and, under a second `PodMonitoring` that selects the leader label alone, the chat plugin's `kubeagents_chat_*` series (`kubeagents_chat_messages_inbound_total` among them) from the `platform-agent` container's port 9097 on the one pod that runs Hermes, and the credential-proxy pod (plus its exec tier on port 8766 while `platformAgent.deployment.credentialProxy.exec.replicas` is above 0), so it scrapes the broker's `kubeagents_*`
 tool-invocation, request and version-control metrics from its port 8766 (which also serves bearer-authenticated `/control/*` handoff endpoints under `sizingProfile: auto` in-cluster), and the A2A
 gateway pod, so it scrapes the gateway's inbound-message,
-task terminal and Google Chat pull counters from its metrics-only port 9096, and the kube-proxy pod on port 8444, and `<name>-curator-monitoring`, so it scrapes the OKF memory curator (`<name>-curator`) `kubeagents_curator_*` series from port 8080 when operator env `A2A_CURATOR=true` renders the curator pod (matching no pod while `A2A_CURATOR` is off), and `<name>-a2a-nats-monitoring` on port 7777 when the A2A NATS exporter renders.
+task terminal and Google Chat pull counters from its metrics-only port 9096, the profile dispatcher's task counter from its port 9098 (`<name>-a2a-dispatcher-monitoring`), and the kube-proxy pod on port 8444, and `<name>-curator-monitoring`, so it scrapes the OKF memory curator (`<name>-curator`) `kubeagents_curator_*` series from port 8080 when operator env `A2A_CURATOR=true` renders the curator pod (matching no pod while `A2A_CURATOR` is off), and `<name>-a2a-nats-monitoring` on port 7777 when the A2A NATS exporter renders.
 The operator's policies on those pods admit the
 collector's namespace, `gke-gmp-system`, and the operator's own pods on those ports
 either way; the value only decides
 whether a scrape is configured, and the operator's own read of the counters and
 cluster gauges into `status.usage` does not depend on it.
 
-Non-GMP clusters scrape the gateway, credential-proxy (including exec tier when `credentialProxy.exec.replicas > 0`), A2A gateway, and kube-proxy pods (ports 9095, 9097, 8766, 9096, and 8444) through the corresponding alternative knobs (`<name>-a2a-nats-monitoring` on port 7777 and `<name>-curator-monitoring` on port 8080 are `PodMonitoring`-only):
+Non-GMP clusters scrape the gateway, credential-proxy (including exec tier when `credentialProxy.exec.replicas > 0`), A2A gateway, profile dispatcher, and kube-proxy pods (ports 9095, 9097, 8766, 9096, 9098, and 8444) through the corresponding alternative knobs (`<name>-a2a-nats-monitoring` on port 7777 and `<name>-curator-monitoring` on port 8080 are `PodMonitoring`-only):
 
-- `platformAgent.serviceMonitor` renders Prometheus Operator `ServiceMonitor` objects and headless metrics `Service`s for the gateway, credential-proxy, A2A gateway, and kube-proxy pods (selects `monitoring.coreos.com/v1/ServiceMonitor`).
-- `platformAgent.vmPodScrape` renders VictoriaMetrics Operator `VMPodScrape` objects for the gateway, credential-proxy, A2A gateway, and kube-proxy pods (selects `operator.victoriametrics.com/v1beta1/VMPodScrape`).
+- `platformAgent.serviceMonitor` renders Prometheus Operator `ServiceMonitor` objects and headless metrics `Service`s for the gateway, credential-proxy, A2A gateway, profile dispatcher, and kube-proxy pods (selects `monitoring.coreos.com/v1/ServiceMonitor`).
+- `platformAgent.vmPodScrape` renders VictoriaMetrics Operator `VMPodScrape` objects for the gateway, credential-proxy, A2A gateway, profile dispatcher, and kube-proxy pods (selects `operator.victoriametrics.com/v1beta1/VMPodScrape`).
 
 Each monitoring knob (`podMonitoring`, `serviceMonitor`, `vmPodScrape`) is an independent tri-state:
 `null`, the default, renders them when the cluster serves the corresponding API and
@@ -808,7 +810,7 @@ regardless and fails at apply time where the CRD is absent; `false` never render
 `--api-versions monitoring.coreos.com/v1/ServiceMonitor`, or `--api-versions operator.victoriametrics.com/v1beta1/VMPodScrape`
 to see the default render.
 
-On clusters enforcing NetworkPolicy, scrapes are dropped unless admitted: set `platformAgent.monitoringScraperNamespace: <namespace>` to render admitting NetworkPolicies for ports 9095, 9097, 8766, and 9096, or create an admitting NetworkPolicy manually. The gateway admitting policy includes rules for the agent API (8642/8643 from within the namespace), the GMP collector in `gke-gmp-system` (9095/9097), and operator poller metrics (9095/9097 assuming `operator.enabled: true` in the chart release namespace) alongside the scraper namespace, isolating inbound traffic on the gateway pod to this explicit peer set when operator-managed NetworkPolicies are disabled. Credential proxy (8766) and A2A gateway (9096) guardrails are applied unconditionally and still require an admitting NetworkPolicy. For Prometheus Operator release selectors (e.g. `kube-prometheus-stack` matching `release: <stack-release-name>`), supply labels via `platformAgent.serviceMonitorLabels`, or configure Prometheus with `serviceMonitorSelectorNilUsesHelmValues: false`.
+On clusters enforcing NetworkPolicy, scrapes are dropped unless admitted: set `platformAgent.monitoringScraperNamespace: <namespace>` to render admitting NetworkPolicies for ports 9095, 9097, 8766, 9096, and 9098, or create an admitting NetworkPolicy manually. The gateway admitting policy includes rules for the agent API door (8643 from the web console and `platformAgent.networkPolicy.agentAPIClients`), the GMP collector in `gke-gmp-system` (9095/9097), and operator poller metrics (9095/9097 assuming `operator.enabled: true` in the chart release namespace) alongside the scraper namespace, isolating inbound traffic on the gateway pod to this explicit peer set when operator-managed NetworkPolicies are disabled. Credential proxy (8766), A2A gateway (9096) and profile dispatcher (9098) guardrails are applied unconditionally and still require an admitting NetworkPolicy. For Prometheus Operator release selectors (e.g. `kube-prometheus-stack` matching `release: <stack-release-name>`), supply labels via `platformAgent.serviceMonitorLabels`, or configure Prometheus with `serviceMonitorSelectorNilUsesHelmValues: false`.
 
 When deploying via GitOps tools like ArgoCD, `helm template` passes the destination cluster's discovered API versions by default when connected to the target cluster. If default detection does not pick up your CRDs or if running disconnected templates, explicitly set `platformAgent.serviceMonitor: true` or `platformAgent.vmPodScrape: true` in your Helm values.
 
@@ -831,8 +833,8 @@ a release that predates `operator.metrics` renders with the listener off until t
 
 `platformAgent.healthRules.enabled: true` renders `<name>-health-rules`, a Managed Prometheus
 `Rules` object in the release namespace with the install's At-Risk and Friction alerts over the
-operator's gauges (plus one over the A2A gateway's Slack connection gauge and one over the scrape
-jobs' `up`), and the recording rules for their ratios; the alerts are listed on
+operator's gauges (plus one over the A2A gateway's Slack connection gauge, one over the profile
+dispatcher's task counter and one over the scrape jobs' `up`), and the recording rules for their ratios; the alerts are listed on
 [Observability](https://gke-labs.github.io/kube-agents/concepts/observability/#health-cohorts-and-alerts).
 Off by default, and a plain boolean rather than the tri-state above: on means alerts fire,
 into Managed Prometheus's managed Alertmanager, which routes them by the `alertmanager` Secret
@@ -843,9 +845,10 @@ sample floor is a value under `platformAgent.healthRules.thresholds`, with its d
 string, which the schema refuses). A `helm upgrade --reuse-values` from a release that predates
 the key keeps the rules off; turning them on from such a release needs `--reset-then-reuse-values`, which applies the new
 defaults and keeps the release's values, or every threshold set; the schema requires the whole
-block and the template says so when it is missing. `slackDisconnectedFor` is the exception: it is
-optional and defaults to `5m`, so a `--reuse-values` upgrade from a release without it keeps
-rendering. The rules read the operator's scrape, so
+block and the template says so when it is missing. Three keys are the exception:
+`slackDisconnectedFor` (default `5m`), `profileTasksFailedRatio` (`0.2`) and
+`profileTasksFailedMinTasks` (`5`) are optional, so a `--reuse-values` upgrade from a release
+without them keeps rendering. The rules read the operator's scrape, so
 enabling them with `operator.metrics` off, or where the `PodMonitoring` CRD is absent, fails at
 render with a message. The two proposal alerts read the forge's proposal readings, and a fall in
 `proposalsAuthored` (a repository leaving the managed list, or a deleted proposal) silences them for two weeks; see
@@ -1158,7 +1161,7 @@ is canonical for the behaviour.
 `platformAgent.deployment.availability`
 expose the remaining PlatformAgent CR fields, so a chart install can reach every
 field of the CR without editing it by hand. Each one defaults
-to `null`/`""`, which **omits** the field and lets the CRD's own default apply
+to `null`/`""` (or `{}`/`[]` for the scheduling fields under `deployment.availability`), which **omits** the field and lets the CRD's own default apply
 — setting `false` is therefore distinct from leaving it unset, and `replicas: 0`
 means zero rather than unset. Setting `platformAgent.harness.universeDomain` fails
 `helm upgrade` on an install whose served `PlatformAgent` CRD predates
@@ -1390,6 +1393,31 @@ These knobs need context beyond the chart:
   execution pods without sandboxing the gateway pod. Set `gvisor` here only if
   you also want to isolate `<agent>-gateway` (which pins Hermes' own SQLite
   databases to `DELETE` journal mode; the session KV store stays in WAL).
+- `deployment.availability.{nodeSelector,tolerations,affinity}` and the matching
+  `{nodeSelector,tolerations,affinity}` blocks under `operator`, `litellm`,
+  `litellm.replayShadow`, `hindsight.api`, `hindsight.postgresql`, `githubMinter`,
+  `platformAgent.cleanupHook`, and `webConsole` steer pods onto specific node
+  pools. Each defaults to empty (`{}`, `[]`), which omits the key from the
+  rendered manifest so default installs add no scheduling constraints. The eight
+  chart-managed blocks render onto their own `PodSpec`s
+  (`Deployment/<release>-controller-manager`, `Deployment/litellm`,
+  `Deployment/inference-replay-shadow`, `Deployment/hindsight-api`,
+  `StatefulSet/hindsight-postgresql`, `Deployment/github-token-minter`,
+  `Job/<release>-cr-cleanup`, and `Deployment/<release>-web-console`). The
+  `platformAgent.deployment.availability` block forwards non-empty fields into
+  `spec.deployment.availability` on the `PlatformAgent` CR, which the operator
+  applies only to `<agent>-gateway`, `<agent>-credential-proxy`,
+  `<agent>-credential-proxy-exec-tier` (when `credentialProxy.exec.replicas` is
+  above 0), and `<agent>-kube-proxy`; the shell sandbox (`<agent>-shell`), the
+  A2A stack pods, `AgentProfile` workers, and the Teams inbound receiver are not
+  placed by it and need schedulable room on an untainted pool (see the
+  [`spec.deployment` section of the CRD reference](https://gke-labs.github.io/kube-agents/operator/platformagent-crd/#specdeployment)).
+  Do not set a key-less `operator: Exists` toleration or the GKE Sandbox taint
+  toleration on control-plane or credentialed workloads (`platformAgent.deployment.availability`,
+  `githubMinter`, `operator`, `litellm`, or `hindsight`), or those pods can land
+  on the `gvisor-pool` meant only for sandboxed execution pods. Neither the
+  installer nor `quotaPreflight` evaluates node-pool labels, taints, or per-node
+  schedulable capacity against custom placement rules.
 - `harness.experimental.shellSandbox.resources` sizes the shell container; see
   the sizing-override paragraph above.
 - `security.workloadIdentityFederation` needs a Workload Identity pool and
@@ -1601,6 +1629,37 @@ own list has no effect, and an uninstall of the first release removes the hold
 for both. On Kubernetes 1.29, or with `admissionPolicy.enabled=false`, the chart
 renders no policy, and each principal with a role for the kind can write a
 binding.
+
+`teamBindings` is a list of bindings that the chart renders, one `TeamBinding`
+per entry in the release namespace
+([TeamBinding CRD](https://gke-labs.github.io/kube-agents/operator/teambinding-crd/)).
+An entry has a `name`, `members` and `clusters`, in the form of the kind's
+spec, and the values schema holds it to the limits of the kind's CRD in this
+chart. With an entry and no name in `admissionPolicy.teamBindingPrincipals` the
+chart refuses to render. The check reads this release's list alone, also where
+the policy does not render.
+
+Where the policy is in force, the API server checks each create and each
+change of a binding against the list that the policy in the cluster has at
+that time, and it refuses a principal that the list does not name; the upgrade
+then fails at that binding. So name the principals in one upgrade and add the
+entries in the next one, and name the principal that applies the chart. In a
+cluster with a second release, the list that counts is the one of the release
+that installs the policy.
+
+With Helm 3.22 on an install whose policy has the empty list, one `helm
+upgrade` that brings the first name and an entry together creates the binding
+ahead of the change of the policy: the upgrade fails at the binding (`UPGRADE
+FAILED: failed to create resource`), the policy keeps the empty list, and the
+same upgrade fails again. The two upgrades above pass. The Terraform provider
+that `install.sh` uses and Helm 4 were not tested.
+
+A rendered binding is an object of the Helm release: an entry that leaves the
+list, and an uninstall, delete it. Its labels do not change with the chart
+version, so another version of the chart renders the same binding for the
+same entry. A `helm upgrade` applies no CRDs: on an install from before the
+kind, apply `crds/` first, or an upgrade with an entry fails on the unknown
+kind.
 
 Another, `kube-agents-web-console-cr`, is generated from
 `k8s-operator/config/admission/web-console-cr-policy.yaml` and renders where the

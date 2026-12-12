@@ -23,7 +23,9 @@ import (
 // section 4): when a schedule trigger's top-level task ends, the relay
 // records the run in SCHEDULED_REPORTS and, per the delivery the trigger
 // ingress recorded on the run's entry (TaskRef.Delivery), posts the
-// report to the install's home channel or keeps it. The record is written
+// report to the install's home channel, or to the schedule's destination
+// when the operator's table names one (schedule_destinations.go), or keeps
+// it. The record is written
 // before any post, so a run that never posts is still on record, and a
 // redelivered terminal reads it back rather than posting twice.
 
@@ -36,14 +38,16 @@ const (
 	scheduledLocal = "local"
 	// scheduledSilent: a clean run of a silent-when-clean schedule.
 	scheduledSilent = "silent"
-	// scheduledStoredNoHome: chat delivery on an install with no home
-	// channel (the chat.notify route's notifyNoHome); kept for a reader to
-	// find once one is set, and the task is not failed for it.
+	// scheduledStoredNoHome: chat delivery when no route of the gateway has
+	// a channel for the run: no home channel (the chat.notify route's
+	// notifyNoHome), and no destination for the schedule. Kept for a reader
+	// to find once one is set, and the task is not failed for it.
 	scheduledStoredNoHome = "stored_no_home"
 	// scheduledPosting: the post is being tried, or will be again when the
 	// terminal is redelivered.
 	scheduledPosting = "posting"
-	// scheduledPosted: the report is in the home channel.
+	// scheduledPosted: the report is in the channel it was posted to (the
+	// record's ChatID).
 	scheduledPosted = "posted"
 	// scheduledPostFailed: every attempt failed; nothing more is tried.
 	scheduledPostFailed = "post_failed"
@@ -129,7 +133,8 @@ const (
 	scheduledSourceStore = "store"
 	// scheduledCauseNoStoredReport is a record's Cause, and its run's status
 	// reason, when the run's schedule stores its report (expectsStoredReport),
-	// the run completed, and the report store holds no report of that run's.
+	// the run completed, and the report store holds no envelope that run
+	// wrote (storedReportFor's miss).
 	// It fits the AgentSchedule's run reason pattern.
 	scheduledCauseNoStoredReport = "no-stored-report"
 	// scheduledOutcomeLostNote is the LastError of a record left saying a
@@ -231,6 +236,25 @@ func isScheduleConversation(key string) bool {
 	return strings.HasPrefix(key, triggerConversationPrefix+lib.TriggerSourceSchedule+"/")
 }
 
+// deliversRunReport reports whether a top-level run's terminal goes through
+// the scheduled delivery (deliverScheduledReport): every run of a schedule
+// trigger, and an event trigger's run that named a thread delivery, whose
+// conversation is its own (trigger:<source>/<kind>/<token>) and posts
+// nothing by the ordinary paths (unpostableTrigger).
+func deliversRunReport(rec *SessionRecord, ref TaskRef) bool {
+	if isScheduleConversation(rec.Key) {
+		return true
+	}
+	if !strings.HasPrefix(rec.Key, triggerConversationPrefix) {
+		return false
+	}
+	d := ref.Delivery
+	if d == nil {
+		d = rec.Delivery
+	}
+	return d != nil && d.Mode == lib.ScheduleDeliveryThread
+}
+
 // scheduledStatusFor is a new record's status for delivery d and whether the
 // run was clean.
 func scheduledStatusFor(d *lib.ScheduleDelivery, silent bool) string {
@@ -264,7 +288,8 @@ func scheduledReportFrom(state lib.TaskState, result, reason string) (text strin
 	return result, false
 }
 
-// homePost is where a home-channel post landed.
+// homePost is where a post to the home channel, or to a schedule's
+// destination, landed.
 type homePost struct {
 	Platform  string
 	ChatID    string
@@ -280,16 +305,27 @@ type homePost struct {
 type homeReporter interface {
 	homeChannel() string
 	postHomeReport(ctx context.Context, home, thread, text string, chat json.RawMessage) (homePost, error)
+	// Backend is the route's platform, lib's NotifyPlatform name.
+	Backend() string
 }
 
 // SetHomeReporters points scheduled reports at this term's chat.notify
-// routes, the first with a home channel taking the post. Call it before
-// RunWith, and again each term.
+// routes, in the gateway's order: the first whose platform the schedule's
+// destination names takes the post, else the first with a home channel
+// (reportRoute, schedule_destinations.go). Call it before RunWith, and again
+// each term.
 func (g *Gateway) SetHomeReporters(routes ...*Notifier) {
 	reporters := make([]homeReporter, 0, len(routes))
 	for _, n := range routes {
 		if n != nil && n.poster != nil {
 			reporters = append(reporters, n)
+			// The threads its keyed home posts open, for a thread
+			// delivery to name (notify_threads.go): only on an install
+			// that takes the mode from some source, so the rest write
+			// nothing and need no bucket.
+			if len(g.cfg.TriggerThreadSources) > 0 {
+				n.setThreadRecorder(g.recordNotifyThread)
+			}
 		}
 	}
 	g.setHomeReporters(reporters...)
@@ -301,13 +337,18 @@ func (g *Gateway) setHomeReporters(reporters ...homeReporter) {
 	g.homeReporters = reporters
 }
 
-// homeReporter is the route a scheduled report posts through and its home
-// channel, or nil when no route has one: the install has no home channel.
-func (g *Gateway) homeReporter() (homeReporter, string) {
+// homeReporterFor is the route serving platform and its home channel, or
+// nil when no route serves it or it has no home channel. A thread delivery
+// names its platform, so it posts through that platform's route whatever
+// route a plain report would take first (reportRoute).
+func (g *Gateway) homeReporterFor(platform string) (homeReporter, string) {
 	g.homeReportersMu.Lock()
 	reporters := append([]homeReporter(nil), g.homeReporters...)
 	g.homeReportersMu.Unlock()
 	for _, r := range reporters {
+		if r.Backend() != platform {
+			continue
+		}
 		if home := r.homeChannel(); home != "" {
 			return r, home
 		}
@@ -413,10 +454,19 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 			g.log.Warn("scheduled run ended without its report", append(logArgs, "cause", report.Cause, "why", miss)...)
 		}
 	}
-	var reporter homeReporter
-	var home string
+	// The route and its channel: the schedule's destination when the
+	// operator's table names one for a route of this gateway, else the home
+	// channel (schedule_destinations.go).
+	var route reportRoute
 	if report.Status == scheduledPosting {
-		if reporter, home = g.homeReporter(); reporter == nil {
+		if d.Mode == lib.ScheduleDeliveryThread {
+			// A thread delivery posts into the thread it names, in the home
+			// channel of its platform: no destination is looked up for it.
+			route.reporter, route.channel = g.homeReporterFor(d.Platform)
+		} else {
+			route = g.reportRoute(rec, ref, logArgs)
+		}
+		if route.none() {
 			report.Status = scheduledStoredNoHome
 		}
 	}
@@ -453,10 +503,17 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 	}
 
 	// Into the schedule's thread for the UTC day, or a new one
-	// (schedule_threads.go).
+	// (schedule_threads.go); a thread delivery into the thread it names
+	// (notify_threads.go).
 	postCtx, cancel := context.WithTimeout(ctx, postTimeout)
-	canWait := try.redeliverable && report.Attempts+1 < scheduledPostAttempts && try.delivery < scheduledPostAttempts
-	post, postErr := g.postScheduledReport(postCtx, reporter, home, report, canWait)
+	var post homePost
+	var postErr error
+	if d.Mode == lib.ScheduleDeliveryThread {
+		post, postErr = g.postThreadDelivery(postCtx, route.reporter, route.channel, *d, report)
+	} else {
+		canWait := try.redeliverable && report.Attempts+1 < scheduledPostAttempts && try.delivery < scheduledPostAttempts
+		post, postErr = g.postScheduledReport(postCtx, route, report, canWait)
+	}
 	cancel()
 	report.Attempts++
 	report.PostStartedAt = time.Time{}
@@ -883,11 +940,23 @@ func (n *Notifier) homeChannel() string {
 // route's other requests rather than posted here, since the worker alone
 // owns the route's state.
 func (n *Notifier) postHomeReport(ctx context.Context, home, thread, text string, chat json.RawMessage) (homePost, error) {
+	return n.postReport(ctx, home, thread, text, chat, false)
+}
+
+// postReport is postHomeReport for home, or, with destination set, for a
+// schedule's destination, which the worker checks with the platform before
+// it posts (checkDestination). Either way the thread is held to the channel
+// being posted to.
+func (n *Notifier) postReport(ctx context.Context, home, thread, text string, chat json.RawMessage, destination bool) (homePost, error) {
 	answers := make(chan lib.NotifyReply, 1)
-	// A thread is held to the home channel and put in the form the poster
-	// takes, as validate does for a chat.notify request's.
+	// A thread is held to the channel being posted to and put in the form the
+	// poster takes, as validate does for a chat.notify request's.
 	if thread != "" && n.threadOK != nil && !n.threadOK(thread, home) {
-		return homePost{}, fmt.Errorf("thread %q is not a thread of the home channel", thread)
+		refusal := reportThreadNotHome
+		if destination {
+			refusal = reportThreadNotDestination
+		}
+		return homePost{}, fmt.Errorf(refusal, thread)
 	}
 	if thread != "" && n.threadTS != nil {
 		thread = n.threadTS(thread)
@@ -895,7 +964,7 @@ func (n *Notifier) postHomeReport(ctx context.Context, home, thread, text string
 	// cause is the error behind a refusal, written by the route's worker
 	// before it answers and read here only after the answer arrives.
 	var cause error
-	job := notifyJob{req: lib.NotifyRequest{Text: text, Thread: thread, Chat: chat}, home: home, dropLate: true,
+	job := notifyJob{req: lib.NotifyRequest{Text: text, Thread: thread, Chat: chat}, home: home, dropLate: true, destination: destination,
 		answer: func(r lib.NotifyReply) { answers <- r },
 		failed: func(err error) { cause = err }}
 	if dl, ok := ctx.Deadline(); ok {
@@ -942,12 +1011,14 @@ type homePosterError struct{ err error }
 func (e *homePosterError) Error() string { return e.err.Error() }
 func (e *homePosterError) Unwrap() error { return e.err }
 
-// errHomeChannelRefused marks a home post the route's own check of the
-// channel refused before posting (Notifier.homeVerify).
+// errHomeChannelRefused marks a post the route's own check of the channel
+// refused before posting: a home channel's (Notifier.homeVerify) or a
+// schedule destination's (Notifier.checkDestination).
 var errHomeChannelRefused = errors.New("the home channel check refused the channel")
 
-// errNotifyRouteUnavailable marks a home post the notify route did not take:
-// it is stopping, not started, or its queue is full.
+// errNotifyRouteUnavailable marks a post the notify route did not take: it is
+// stopping, not started, or its queue is full, or it holds no check for a
+// schedule's destination.
 var errNotifyRouteUnavailable = errors.New("the notify route did not take the post")
 
 // keepHomeReport keeps a scheduled report that landed for the reply under it,
@@ -965,7 +1036,7 @@ func (n *Notifier) keepHomeReport(home string, r lib.NotifyReply, text string) {
 		return
 	}
 	if keeper, ok := n.conv.(notifyReportKeeper); ok {
-		keeper.KeepReport(conversation, "", text)
+		keeper.KeepReport(conversation, "", r.MessageID, text)
 	}
 }
 

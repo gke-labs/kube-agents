@@ -200,6 +200,10 @@ func TestARefusedSixTokenTerminalIsBoundedAndNeverFallsBack(t *testing.T) {
 	if rec, ok := b.tombstones()[key]; !ok || !rec.Finished() {
 		t.Errorf("no tombstone under %s: %v", key, b.records())
 	}
+	// Given up on, the end is still the one the dispatcher decided.
+	if n := endsOf(t, d.Metrics(), "tse", "read", lib.SubmitKindTop, EndRejected); n != 1 {
+		t.Errorf("rejected ends = %v, want 1", n)
+	}
 }
 
 // The held-task path (publishTerminalRetry) is bounded the same way on a
@@ -223,6 +227,11 @@ func TestAHeldTasksRefusedTerminalSettlesAfterTheBound(t *testing.T) {
 	waitFor(t, 60*time.Second, "the held task settled without a terminal", func() bool {
 		return d.Health().SupervisorGiveUps == 1 && d.Health().Running["tse"] == 0 && len(b.leases()) == 0
 	})
+	// Given up on, the end is still the one the dispatcher decided
+	// (publishTerminalRetry sets it on the give-up too).
+	if n := endsOf(t, d.Metrics(), "tse", "read", lib.SubmitKindTop, EndFailedLease); n != 1 {
+		t.Errorf("failed_lease ends = %v, want 1", n)
+	}
 	for _, subject := range []string{lib.TaskSupervisorSubject("tse", "task-held"), lib.ProfileSupervisorSubject("tse", "task-held")} {
 		if n := b.storedOn(subject); n != 0 {
 			t.Errorf("%d messages on %s, want none", n, subject)

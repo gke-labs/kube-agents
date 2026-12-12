@@ -456,6 +456,14 @@ readonly NAMESPACE_CONDITIONS_JSONPATH='{range .status.conditions[*]}{.type}={.s
 readonly A2A_NATS_STATEFULSET_NAME="${PLATFORM_AGENT_CR_NAME}-a2a-nats"
 readonly A2A_NATS_CLAIM_NAME_RE="^persistentvolumeclaim/data-${A2A_NATS_STATEFULSET_NAME}-[0-9]+\$"
 readonly A2A_NATS_CLAIM_DELETE_TIMEOUT="60s"
+# The shell sandbox StatefulSet the operator renders, and its two claims,
+# data-<statefulset>-<ordinal> and sshd-<statefulset>-<ordinal> (shellSandboxName,
+# shellSandboxDataVolume and shellSandboxSshdVolume in shell_sandbox_manifests.go).
+# They are retained on deletion too, and nothing reaps them; a pair an earlier
+# lease left would hand this install's sandbox that lease's /opt/data (#1730).
+# 5b‴ deletes them while no StatefulSet owns them.
+readonly SHELL_SANDBOX_STATEFULSET_NAME="${PLATFORM_AGENT_CR_NAME}-shell"
+readonly SHELL_SANDBOX_CLAIM_NAME_RE="^persistentvolumeclaim/(data|sshd)-${SHELL_SANDBOX_STATEFULSET_NAME}-[0-9]+\$"
 # The Slack lane's nightly (EVAL_SLACK_LANE=1 on ci-kube-agents-eval-nightly-slack): the install gets Slack through the eval Slack app, and
 # hack/ci-eval-pr.sh runs hack/slack-lane/run.sh in place of the matrix. The app's
 # tokens, the CI channel and the test user's member id live in Secret Manager in
@@ -594,6 +602,15 @@ readonly PUBSUB_RELAY_DIAG_LOG_LINES=200
 readonly SHIPPED_PLUGINS_IMAGE_DIR="/opt/defaults/plugins"
 readonly SHIPPED_PLUGINS_HOME_DIR="/opt/data/plugins"
 readonly SHIPPED_PLUGINS_CONTAINER="${PUBSUB_RELAY_GATEWAY_CONTAINER}"
+# Where step 7e runs agent_tool_surface.py: the image's Hermes checkout and
+# interpreter, and the homes it reads (#9065).
+readonly AGENT_TOOL_SURFACE_HERMES_DIR="/opt/hermes"
+readonly AGENT_TOOL_SURFACE_PYTHON="/opt/hermes/.venv/bin/python3"
+# label=home, read in this order: the gateway's own home, which the inject
+# door's turn runs under, then the platform profile's, which its workers read.
+readonly AGENT_TOOL_SURFACE_HOMES=("default=/opt/data" "platform=/opt/data/profiles/platform")
+readonly AGENT_TOOL_SURFACE_MARKER="AGENT_TOOL_SURFACE "
+readonly AGENT_TOOL_SURFACE_TIMEOUT_SECONDS=120
 readonly SHIPPED_PLUGINS_READ_ATTEMPTS=3
 readonly SHIPPED_PLUGINS_READ_INTERVAL_SECONDS=5
 # The maxSessions section 2b sizes for the rendered bridge's workers goes
@@ -671,8 +688,10 @@ readonly BRIDGE_EXECUTOR_EXPECTED="api"
 # never approaches it, so the bound below catches a typo, not a sizing. Under
 # the api executor each worker's turn also counts against the pod's Hermes API
 # server cap, gateway.api_server.max_concurrent_runs (10 by default at the
-# pinned hermes-agent tag), which kanban card-completion wakes share; a turn
-# refused there ends `hermes-rate-limited`, infrastructure, not graded.
+# pinned hermes-agent tag), which kanban card-completion wakes share; the
+# bridge retries a turn refused there for up to five minutes
+# (DefaultAPIRunCapRetry in a2a/hermes-bridge/api.go), and one still refused
+# ends `hermes-rate-limited`, infrastructure, not graded.
 readonly EVAL_TASK_PARALLELISM_DEFAULT=4
 readonly BRIDGE_QUEUE_CAPACITY=1024
 # The TASKS consumer budget's terms, as the operator sizes it
@@ -1047,18 +1066,25 @@ A2A_OPERATOR_ENV_ARGS=()
 # refuses it on the release-candidate path, which builds nothing. Its mode is
 # record on a trusted nightly and replay on the replay lane (EVAL_REPLAY_LANE),
 # both of which build from main's checkout: the lane refuses any pull-request
-# ref, and a presubmit stays in shadow mode.
+# ref. A presubmit stays in shadow mode unless EVAL_REPLAY_PRESUBMIT replays
+# the cases its base lists, with the proxy built from that base.
 REPLAY_SHADOW_PROXY_URI=""
 REPLAY_SHADOW_HELM_ARGS=()
 if [ "${REPLAY_SHADOW_ACTIVE:-false}" = "true" ]; then
   REPLAY_SHADOW_PROXY_URI="${AR_REPO}/${REPLAY_SHADOW_IMAGE_NAME}:${TAG}"
-  replay_shadow_helm_args "${AR_REPO}/${REPLAY_SHADOW_IMAGE_NAME}" "${TAG}"
-  echo "Shadow replay proxy: goes in front of LiteLLM (${REPLAY_SHADOW_KIND}, ${REPLAY_SHADOW_MODE} mode, build ${REPLAY_SHADOW_BUILD}); EVAL_REPLAY_SHADOW=false turns it off"
 fi
 # EVAL_REPLAY_PROXY_FROM_BASE=true builds that image from PULL_BASE_SHA's
 # files, extracted under the directory step 4 uploads (the build's `.`);
 # stage_replay_proxy_base in ci-env.sh. Off, it sets nothing.
 stage_replay_proxy_base . || exit 1
+# EVAL_REPLAY_PRESUBMIT=true: the cases PULL_BASE_SHA lists decide replay or
+# shadow (resolve_replay_presubmit_cases in ci-env.sh), after the stage above
+# has the base in the checkout. Off, it sets nothing.
+resolve_replay_presubmit_cases . || exit 1
+if [ "${REPLAY_SHADOW_ACTIVE:-false}" = "true" ]; then
+  replay_shadow_helm_args "${AR_REPO}/${REPLAY_SHADOW_IMAGE_NAME}" "${TAG}" || exit 1
+  echo "Shadow replay proxy: goes in front of LiteLLM (${REPLAY_SHADOW_KIND}, ${REPLAY_SHADOW_MODE} mode, build ${REPLAY_SHADOW_BUILD}); EVAL_REPLAY_SHADOW=false turns it off"
+fi
 # Per-request eval run tags ride the proxy: on with it, off without it
 # (eval_run_tags_helm_args), and EVAL_RUN_TAGS=false turns them off alone.
 eval_run_tags_helm_args
@@ -2747,6 +2773,45 @@ delete_orphaned_nats_claims() {
 }
 delete_orphaned_nats_claims
 
+# ─── 5b‴. Delete shell sandbox claims no StatefulSet owns ──────────────────
+# The same, for the shell sandbox's data and sshd claims: teardown deletes them
+# (hack/ci-teardown.sh Step 7), and this takes any a pool project already holds
+# with no StatefulSet, such as the claims of an install from before Step 7. It
+# does not cover a run killed before its teardown: that run leaves its
+# StatefulSet standing, the claims are then its data and stay, and this lease's
+# sandbox starts on them until this lease's teardown reaps them. Never fatal.
+#
+# The delete does not wait, as teardown's does not: a pod left from an
+# interrupted recreate can still hold a claim (kubernetes.io/pvc-protection),
+# and the claim goes when that pod does.
+delete_orphaned_shell_sandbox_claims() {
+  local sts claims
+  if ! sts="$(kubectl get statefulset "${SHELL_SANDBOX_STATEFULSET_NAME}" -n "${NAMESPACE}" \
+    --ignore-not-found -o name 2>&1)"; then
+    echo "WARNING: could not check for statefulset/${SHELL_SANDBOX_STATEFULSET_NAME} (${sts}); leaving any shell sandbox claims in place."
+    return 0
+  fi
+  if [ -n "${sts}" ]; then
+    echo "statefulset/${SHELL_SANDBOX_STATEFULSET_NAME} exists; leaving its claims in place."
+    return 0
+  fi
+  if ! claims="$(kubectl get persistentvolumeclaims -n "${NAMESPACE}" -o name 2>&1)"; then
+    echo "WARNING: could not list claims in ${NAMESPACE} (${claims}); leaving any shell sandbox claims in place."
+    return 0
+  fi
+  claims="$(grep -E "${SHELL_SANDBOX_CLAIM_NAME_RE}" <<<"${claims}" || true)"
+  if [ -z "${claims}" ]; then
+    return 0
+  fi
+  while IFS= read -r claim; do
+    echo "WARNING: ${claim} outlived its StatefulSet (a previous lease left it, #1730); deleting it."
+    if ! kubectl delete -n "${NAMESPACE}" "${claim}" --ignore-not-found --wait=false; then
+      echo "WARNING: could not delete ${claim}; this install's shell sandbox may start on the last lease's files."
+    fi
+  done <<<"${claims}"
+}
+delete_orphaned_shell_sandbox_claims
+
 # ─── 5c. Deploy the chart ─────────────────────────────────────────────────────
 # Named in the build log so a run's dispatcher behaviour can be read against
 # the cap it was given without opening the rendered CR.
@@ -3951,6 +4016,55 @@ STEP_START=$SECONDS
 echo "=== [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Dry-running the rendered templates against this cluster's admission (advisory) ==="
 python3 "${SCRIPT_DIR}/autopilot_dry_run.py" --namespace "${NAMESPACE}" --profiles-namespace "${NAMESPACE}${PROFILES_NAMESPACE_SUFFIX}" --out "${DEPLOY_ARTIFACT_DIR}/autopilot-dry-run.json" || echo "note: the template dry-run did not complete; see above"
 echo "✓ Template dry-run finished in $((SECONDS - STEP_START))s"
+
+# ─── 7e. The tools the gateway's Hermes profiles offer the model (advisory) ───
+# A model turn's tool list is built at request time, so a tool that drops out
+# shows in no log and in no check above (#9065). agent_tool_surface.py asks the
+# image's own Hermes, in the gateway's platform-agent container, for the
+# api_server and cli routes' tool lists, the terminal requirement check, and
+# which TERMINAL_* keys are set, once per home: the gateway's own (default),
+# which the bridge's API turn and so the inject door run under, and the
+# platform profile's, which its kanban workers read. Names only, no tool schema
+# and no value. Advisory: it never stops the deploy. The reports, keyed by
+# home, are platform-agent-tools.json in the artifacts.
+STEP_START=$SECONDS
+echo "=== [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Reading the tools the gateway's Hermes profiles offer the model (advisory) ==="
+agent_tool_surface_dir="$(mktemp -d)"
+for agent_tool_surface_entry in "${AGENT_TOOL_SURFACE_HOMES[@]}"; do
+  agent_tool_surface_label="${agent_tool_surface_entry%%=*}"
+  agent_tool_surface_home="${agent_tool_surface_entry#*=}"
+  # Bounded: the read imports the gateway's plugins in the live pod, and a hang
+  # there must not hold the deploy. Its stderr (Hermes prints import errors with
+  # their text) stays out of the job log; only the marked report line is kept,
+  # and the result is judged by that line, not by the pipeline's status, so a
+  # report printed before a timeout still counts.
+  # shellcheck disable=SC2016 # the script is for the pod's shell, not this one
+  timeout "${AGENT_TOOL_SURFACE_TIMEOUT_SECONDS}" kubectl exec -i -n "${NAMESPACE}" "deployment/${AGENT_DEPLOYMENT_NAME}" -c "${SHIPPED_PLUGINS_CONTAINER}" -- \
+    sh -c 'cd "$1" && HERMES_HOME="$2" "$3" -' sh "${AGENT_TOOL_SURFACE_HERMES_DIR}" "${agent_tool_surface_home}" "${AGENT_TOOL_SURFACE_PYTHON}" \
+    < "${SCRIPT_DIR}/agent_tool_surface.py" 2>/dev/null | sed -n "s/^${AGENT_TOOL_SURFACE_MARKER}//p" | tail -n 1 > "${agent_tool_surface_dir}/${agent_tool_surface_label}.json" || true
+  if [ ! -s "${agent_tool_surface_dir}/${agent_tool_surface_label}.json" ]; then
+    rm -f "${agent_tool_surface_dir}/${agent_tool_surface_label}.json"
+    echo "note: the ${agent_tool_surface_label} home's tool list could not be read (kubectl exec failed, timed out after ${AGENT_TOOL_SURFACE_TIMEOUT_SECONDS}s, or printed no report)"
+  fi
+done
+python3 -c 'import json, os, sys
+d = sys.argv[1]
+reports = {}
+for name in sorted(os.listdir(d)):
+    label = name[:-len(".json")]
+    try:
+        reports[label] = json.load(open(os.path.join(d, name)))
+    except ValueError:
+        print("note: the %s home'"'"'s tool report did not parse" % label)
+json.dump(reports, open(sys.argv[2], "w"), sort_keys=True)
+for label, r in sorted(reports.items()):
+    routes = r.get("routes", {})
+    print("Tools offered (%s home): " % label + "; ".join("%s terminal=%s (%d tools)" % (k, v.get("terminal"), len(v.get("tools", []))) for k, v in sorted(routes.items()))
+          + "; terminal requirements=%s, backend=%s" % (r.get("terminal_requirements"), r.get("terminal_backend"))
+          + ("" if r.get("config_loaded", True) else "; Hermes config did not load")
+          + ("; error=%s" % r["error"] if "error" in r else ""))' "${agent_tool_surface_dir}" "${DEPLOY_ARTIFACT_DIR}/platform-agent-tools.json" 2>/dev/null || echo "note: the tool reports could not be merged; see the job log above"
+rm -rf "${agent_tool_surface_dir}"
+echo "✓ Tool read finished in $((SECONDS - STEP_START))s"
 
 TOTAL_DURATION=$((SECONDS - START_TIME))
 echo "=== [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Deployment Ready in Namespace: ${NAMESPACE} (Total Duration: ${TOTAL_DURATION}s) ==="

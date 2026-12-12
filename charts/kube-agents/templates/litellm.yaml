@@ -460,6 +460,9 @@ spec:
       {{- with (include "kube-agents.topologySpreadConstraints" (dict "enabled" (.Values.litellm.topologySpread | default dict).enabled "replicas" .Values.litellm.replicaCount "selectorLabels" "app: litellm")) }}
       {{- . | nindent 6 }}
       {{- end }}
+      {{- with (include "kube-agents.podScheduling" .Values.litellm) }}
+      {{- . | nindent 6 }}
+      {{- end }}
       {{- /* Point at "default" when not on vertex_ai: omitting the field lets
              Helm's three-way merge drop serviceAccountName on a switch away from
              vertex_ai while Kubernetes back-fills it from the deprecated
@@ -503,7 +506,7 @@ spec:
         # this container's log; model calls through the proxy then fail on its
         # certificate.
         - name: outbound-ca-trust
-          image: "{{ include "kube-agents.imageRepository" (dict "repository" .Values.litellm.image.repository "registry" (include "kube-agents.thirdPartyImageRegistry" .)) }}:{{ .Values.litellm.image.tag }}"
+          image: "{{ include "kube-agents.thirdPartyImage" (dict "repository" .Values.litellm.image.repository "tag" .Values.litellm.image.tag "root" .) }}"
           imagePullPolicy: {{ .Values.litellm.image.pullPolicy }}
           command:
             - sh
@@ -543,7 +546,7 @@ spec:
       {{- end }}
       containers:
         - name: litellm-container
-          image: "{{ include "kube-agents.imageRepository" (dict "repository" .Values.litellm.image.repository "registry" (include "kube-agents.thirdPartyImageRegistry" .)) }}:{{ .Values.litellm.image.tag }}"
+          image: "{{ include "kube-agents.thirdPartyImage" (dict "repository" .Values.litellm.image.repository "tag" .Values.litellm.image.tag "root" .) }}"
           imagePullPolicy: {{ .Values.litellm.image.pullPolicy }}
           args: ["--config", "/app/config.yaml", "--port", "8080"]
           securityContext:
@@ -1007,6 +1010,9 @@ spec:
       {{- with (include "kube-agents.topologySpreadConstraints" (dict "enabled" (.Values.litellm.topologySpread | default dict).enabled "replicas" .Values.litellm.replayShadow.replicaCount "selectorLabels" (include "kube-agents.replayShadowSelectorLabels" .))) }}
       {{- . | nindent 6 }}
       {{- end }}
+      {{- with (include "kube-agents.podScheduling" $replayShadow) }}
+      {{- . | nindent 6 }}
+      {{- end }}
       serviceAccountName: "default"
       # The proxy calls no Kubernetes API.
       automountServiceAccountToken: false
@@ -1058,7 +1064,7 @@ spec:
             - name: REPLAY_LITELLM_CONFIG_CHECKSUM
               value: {{ $checksumInput | sha256sum | quote }}
             - name: REPLAY_LITELLM_IMAGE
-              value: "{{ include "kube-agents.imageRepository" (dict "repository" .Values.litellm.image.repository "registry" (include "kube-agents.thirdPartyImageRegistry" .)) }}:{{ .Values.litellm.image.tag }}"
+              value: "{{ include "kube-agents.thirdPartyImage" (dict "repository" .Values.litellm.image.repository "tag" .Values.litellm.image.tag "root" .) }}"
             - name: REPLAY_JOB_KIND
               value: {{ $replayShadowJob.kind | default "" | quote }}
             - name: REPLAY_JOB_PROJECT
@@ -1077,6 +1083,10 @@ spec:
             # Replay mode refuses to start without it (hack/replay-proxy/README.md, "Modes").
             - name: REPLAY_ALLOW_SERVE
               value: "yes"
+            {{- with $replayShadow.serveCases }}
+            - name: REPLAY_SERVE_CASES
+              value: {{ join "," . | quote }}
+            {{- end }}
             {{- end }}
           ports:
             - containerPort: 8080

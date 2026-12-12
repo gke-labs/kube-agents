@@ -140,6 +140,11 @@ where the two agree. Passing it explicitly is what lets an image like
 hindsight-postgresql (docker.io/pgvector/pgvector) render correctly under a
 mirror.
 
+The tag may be an integer, which the values schema allows: `--set` gives an
+int64 and a values file a float64, which toString would write as 2.0261201e+07,
+so a float64 is written as the whole number it is (the schema refuses any other
+number).
+
 Takes a dict: {repository, tag, name (optional), root (the root context)}.
 ```
 
@@ -1224,6 +1229,23 @@ exists to prevent. Every image pin, config checksum or resource change is a
 rollout, so this is ordinary use. pod-template-hash is the label the
 Deployment controller stamps per revision; the field is on by default from
 Kubernetes 1.27, inside the chart's 1.29 floor.
+```
+
+## kube-agents.podScheduling
+
+_before the define, above:_ `{{- define "kube-agents.podScheduling" -}}`
+
+```text
+Pod-level nodeSelector, tolerations and affinity for a component values block,
+or nothing at all when all three are empty or unset.
+
+Returns the non-empty keys as a YAML map, so callers write
+`{{- with (include "kube-agents.podScheduling" <block>) }}{{ . | nindent N }}{{- end }}`
+on a PodSpec (or under spec.deployment.availability on the PlatformAgent CR)
+and default empty values add no key and no blank line.
+
+Takes a component values map (for example .Values.operator or
+.Values.platformAgent.deployment.availability).
 ```
 
 ## kube-agents.replayShadowSelectorLabels

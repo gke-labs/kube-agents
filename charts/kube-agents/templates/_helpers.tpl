@@ -67,10 +67,11 @@ imagePullSecrets:
 {{/* doc: docs/helpers.md#kube-agentsthirdpartyimage */}}
 {{- define "kube-agents.thirdPartyImage" -}}
 {{- $registry := include "kube-agents.thirdPartyImageRegistry" .root -}}
+{{- $tag := ternary (.tag | int64 | toString) (toString .tag) (kindIs "float64" .tag) -}}
 {{- if $registry -}}
-{{- printf "%s/%s:%s" $registry (.name | default (.repository | splitList "/" | last)) (.tag | splitList "@" | first) -}}
+{{- printf "%s/%s:%s" $registry (.name | default (.repository | splitList "/" | last)) ($tag | splitList "@" | first) -}}
 {{- else -}}
-{{- printf "%s:%s" .repository .tag -}}
+{{- printf "%s:%s" .repository $tag -}}
 {{- end -}}
 {{- end }}
 
@@ -979,6 +980,24 @@ topologySpreadConstraints:
       matchLabels:
         {{- .selectorLabels | nindent 8 }}
 {{- end }}
+{{- end }}
+
+{{/* doc: docs/helpers.md#kube-agentspodscheduling */}}
+{{- define "kube-agents.podScheduling" -}}
+{{- $v := . | default dict -}}
+{{- $out := dict -}}
+{{- with $v.nodeSelector -}}
+{{- $_ := set $out "nodeSelector" . -}}
+{{- end -}}
+{{- with $v.tolerations -}}
+{{- $_ := set $out "tolerations" . -}}
+{{- end -}}
+{{- with $v.affinity -}}
+{{- $_ := set $out "affinity" . -}}
+{{- end -}}
+{{- if $out -}}
+{{- toYaml $out -}}
+{{- end -}}
 {{- end }}
 
 {{/* doc: docs/helpers.md#kube-agentsreplayshadowselectorlabels */}}
