@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nats-io/nats.go"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -87,6 +88,10 @@ func (s *fakeScheduleStore) Update(_ context.Context, u *unstructured.Unstructur
 	}
 	next := u.DeepCopy()
 	next.SetResourceVersion(bumpVersion(cur.GetResourceVersion()))
+	// The API server moves the generation only when the spec changes.
+	if !equality.Semantic.DeepEqual(cur.Object["spec"], u.Object["spec"]) {
+		next.SetGeneration(cur.GetGeneration() + 1)
+	}
 	s.items[u.GetName()] = next
 	s.writes = append(s.writes, "update "+u.GetName())
 	return nil
@@ -101,6 +106,7 @@ func (s *fakeScheduleStore) Create(_ context.Context, u *unstructured.Unstructur
 	}
 	next := u.DeepCopy()
 	next.SetResourceVersion("1")
+	next.SetGeneration(1)
 	next.SetUID(types.UID("uid-" + u.GetName()))
 	s.items[u.GetName()] = next
 	s.writes = append(s.writes, "create "+u.GetName())
@@ -144,7 +150,7 @@ func (s *fakeScheduleStore) written() []string {
 func schedule(name string, creator *TaskRequester, builtin bool) *unstructured.Unstructured {
 	u := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "kubeagents.x-k8s.io/v1alpha1", "kind": "AgentSchedule",
-		"metadata": map[string]any{"name": name, "namespace": "ns", "uid": "uid-" + name, "resourceVersion": "1"},
+		"metadata": map[string]any{"name": name, "namespace": "ns", "uid": "uid-" + name, "resourceVersion": "1", "generation": int64(1)},
 		"spec":     map[string]any{"schedule": "0 9 * * *", "profileRef": map[string]any{"name": "fleet-audit"}, "prompt": "p"},
 	}}
 	if creator != nil {

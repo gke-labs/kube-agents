@@ -4469,8 +4469,8 @@ class A3TheScheduleWriterChecksTheCallerItself(unittest.TestCase):
         self.assertIn("g.scheduleStore.Create(ctx, u)", create)
         self.assertNotIn("g.scheduleStore.Update(", create, "the confirmed create can overwrite an existing schedule")
         update = commit[commit.index("default:"):]
-        self.assertIn("u.GetResourceVersion() != form.Metadata.ResourceVersion", update,
-                      "the confirmed update writes over a schedule that changed since the proposal")
+        self.assertIn("u.GetGeneration() != form.Metadata.Generation", update,
+                      "the confirmed update writes over a schedule whose spec changed since the proposal")
         self.assertIn("!scheduleOwnedBy(u, p.Requester)", update)
         self.assertIn("scheduleAdoptionRefusal(u, g.cfg.CreatorPolicyUID)", update,
                       "the confirmed update can re-stamp a schedule under an earlier policy")

@@ -115,7 +115,7 @@ func TestScheduleCommit_StampsTheRecordsRequesterAlone(t *testing.T) {
 			Name string `json:"name"`
 		}{Name: "fleet-audit"},
 	})
-	canonical, err := canonicalSchedule(scheduleActionCreate, c, "")
+	canonical, err := canonicalSchedule(scheduleActionCreate, c, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -189,9 +189,16 @@ func TestScheduleUpdate_KeepsTheCreatorAndHoldsTheVersion(t *testing.T) {
 	}
 	p := r.openProposal(t)
 	form, _ := parseScheduleCanonical(p.Canonical)
-	if form.Metadata.ResourceVersion != "1" || form.Spec.Schedule != "0 9 * * *" || form.Spec.Prompt != "a new prompt" {
-		t.Fatalf("the update's canonical = %+v, want the whole content at version 1", form)
+	if form.Metadata.Generation != 1 || form.Spec.Schedule != "0 9 * * *" || form.Spec.Prompt != "a new prompt" {
+		t.Fatalf("the update's canonical = %+v, want the whole content at generation 1", form)
 	}
+	// A status write meanwhile moves the resourceVersion, not the generation:
+	// the confirm still applies.
+	cur, _ := r.store.Get(context.Background(), "mine")
+	cur.SetResourceVersion("7")
+	r.store.mu.Lock()
+	r.store.items["mine"] = cur
+	r.store.mu.Unlock()
 	if out := r.g.commitScheduleProposal(context.Background(), p); !out.Done {
 		t.Fatalf("commit = %+v", out)
 	}
@@ -202,7 +209,7 @@ func TestScheduleUpdate_KeepsTheCreatorAndHoldsTheVersion(t *testing.T) {
 	if k, _, _ := unstructured.NestedString(u.Object, "spec", "delivery", "jobKey"); k != "job-key-kept" {
 		t.Error("the update dropped a spec field the person doesn't set")
 	}
-	// The same proposal again: the schedule is at a newer version now.
+	// The same proposal again: the spec is at a newer generation now.
 	if out := r.g.commitScheduleProposal(context.Background(), p); out.Done || !strings.Contains(out.Line, "changed after it was proposed") {
 		t.Fatalf("a stale commit = %+v, want refused", out)
 	}
@@ -291,9 +298,9 @@ func TestScheduleContent_NormalizesAndRefuses(t *testing.T) {
 		}
 	}
 	a, _ := canonicalSchedule(scheduleActionCreate, scheduleContent{Name: "n", Schedule: "0 9 * * *", Prompt: "p", Profile: "x",
-		Parameters: map[string]string{"b": "2", "a": "1"}}, "")
+		Parameters: map[string]string{"b": "2", "a": "1"}}, 0)
 	b, _ := canonicalSchedule(scheduleActionCreate, scheduleContent{Name: "n", Schedule: "0 9 * * *", Prompt: "p", Profile: "x",
-		Parameters: map[string]string{"a": "1", "b": "2"}}, "")
+		Parameters: map[string]string{"a": "1", "b": "2"}}, 0)
 	if string(a) != string(b) {
 		t.Error("the same content gave two canonical forms")
 	}

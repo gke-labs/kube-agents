@@ -1089,7 +1089,7 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-schedule-confirm-update-ignores-its-version",
         "a2a/gateway/schedule_confirm.go",
-        ("\t\tif u.GetResourceVersion() != form.Metadata.ResourceVersion {\n", "\t\tif false {\n"),
+        ("\t\tif u.GetGeneration() != form.Metadata.Generation {\n", "\t\tif false {\n"),
         "test_A3_the_confirmed_create_only_creates_and_the_update_holds_its_version",
         "apply a confirmed update over a schedule that changed since the "
         "person saw it -- they confirm one schedule and another is written",

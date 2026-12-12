@@ -62,8 +62,12 @@ type scheduleCanonical struct {
 }
 
 type scheduleCanonicalMeta struct {
-	Name            string `json:"name"`
-	ResourceVersion string `json:"resourceVersion,omitempty"`
+	Name string `json:"name"`
+	// Generation is the spec generation an update was read at. Not the
+	// resourceVersion: the operator's status writes move that every pass,
+	// and would void nearly every confirm; the generation moves only when
+	// the spec does.
+	Generation int64 `json:"generation,omitempty"`
 }
 
 type scheduleCanonicalSpec struct {
@@ -240,13 +244,13 @@ func applyScheduleArguments(base scheduleContent, args scheduleWriteArguments) s
 	return c
 }
 
-// canonicalSchedule is c's canonical bytes for action, with the
-// resourceVersion an update was read at.
-func canonicalSchedule(action string, c scheduleContent, resourceVersion string) ([]byte, error) {
+// canonicalSchedule is c's canonical bytes for action, with the spec
+// generation an update was read at.
+func canonicalSchedule(action string, c scheduleContent, generation int64) ([]byte, error) {
 	form := scheduleCanonical{
 		Version:  scheduleCanonicalVersion,
 		Action:   action,
-		Metadata: scheduleCanonicalMeta{Name: c.Name, ResourceVersion: resourceVersion},
+		Metadata: scheduleCanonicalMeta{Name: c.Name, Generation: generation},
 		Spec: scheduleCanonicalSpec{
 			Schedule:   c.Schedule,
 			Prompt:     c.Prompt,
@@ -278,7 +282,7 @@ func parseScheduleCanonical(raw []byte) (scheduleCanonical, error) {
 	if form.Action != scheduleActionCreate && form.Action != scheduleActionUpdate {
 		return form, fmt.Errorf("the proposal's change is %q, not create or update", form.Action)
 	}
-	if form.Action == scheduleActionUpdate && form.Metadata.ResourceVersion == "" {
+	if form.Action == scheduleActionUpdate && form.Metadata.Generation <= 0 {
 		return form, errors.New("the proposal's update names no version it was read at")
 	}
 	return form, nil
@@ -304,7 +308,7 @@ func scheduleProposalLabels(canonical []byte) ProposalLabels {
 		"version":                       "Form",
 		"action":                        "Change",
 		"metadata.name":                 "Name",
-		"metadata.resourceVersion":      "Version it was read at",
+		"metadata.generation":           "Version it was read at",
 		"spec.schedule":                 "When (cron, UTC)",
 		"spec.prompt":                   "Prompt each run is given",
 		"spec.profileRef.name":          "AgentProfile",
@@ -382,7 +386,7 @@ func (g *Gateway) proposeScheduleWrite(ctx context.Context, call scheduleCall, a
 		return scheduleRefused(lib.ScheduleCodeNotAvailable, "your schedules could not be read")
 	}
 	var base scheduleContent
-	resourceVersion := ""
+	var generation int64
 	switch action {
 	case scheduleActionCreate:
 		if reason := scheduleCapRefusal(items, call.requester); reason != "" {
@@ -401,7 +405,10 @@ func (g *Gateway) proposeScheduleWrite(ctx context.Context, call scheduleCall, a
 			return scheduleRefused(lib.ScheduleCodeRefused, reason)
 		}
 		base = contentFromSchedule(u)
-		resourceVersion = u.GetResourceVersion()
+		generation = u.GetGeneration()
+		if generation <= 0 {
+			return scheduleRefused(lib.ScheduleCodeNotAvailable, "the schedule's version could not be read; nothing was proposed")
+		}
 	}
 	c := applyScheduleArguments(base, args)
 	if action == scheduleActionCreate {
@@ -417,7 +424,7 @@ func (g *Gateway) proposeScheduleWrite(ctx context.Context, call scheduleCall, a
 			}
 		}
 	}
-	canonical, err := canonicalSchedule(action, c, resourceVersion)
+	canonical, err := canonicalSchedule(action, c, generation)
 	if err != nil {
 		return scheduleRefused(lib.ScheduleCodeNotAvailable, "the schedule could not be put into its confirm form")
 	}
@@ -451,8 +458,10 @@ func scheduleAdoptionRefusal(u *unstructured.Unstructured, policyUID string) str
 // record alone: the content and action from its canonical bytes, the creator
 // from its requester. It re-checks what may have moved since the proposal
 // (the cap, ownership and provenance, the name being free), then writes with
-// the gateway's own account: create only creates, and update carries the
-// resourceVersion the proposal was read at.
+// the gateway's own account: create only creates, and update writes only
+// while the spec is at the generation the proposal was read at, over the
+// resourceVersion it reads now (the API server's precondition between the
+// read and the write).
 func (g *Gateway) commitScheduleProposal(ctx context.Context, p Proposal) CommitOutcome {
 	form, err := parseScheduleCanonical(p.Canonical)
 	if err != nil {
@@ -499,7 +508,7 @@ func (g *Gateway) commitScheduleProposal(ctx context.Context, p Proposal) Commit
 		if err != nil || u == nil || !scheduleOwnedBy(u, p.Requester) {
 			return CommitOutcome{Line: notDone + "no schedule of yours has that name now."}
 		}
-		if u.GetResourceVersion() != form.Metadata.ResourceVersion {
+		if u.GetGeneration() != form.Metadata.Generation {
 			return CommitOutcome{Line: notDone + "the schedule changed after it was proposed; ask again."}
 		}
 		if reason := scheduleAdoptionRefusal(u, g.cfg.CreatorPolicyUID); reason != "" {
