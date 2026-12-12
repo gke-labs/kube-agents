@@ -2755,7 +2755,7 @@ function validatedHtml() {
     tile("Validated", `${validated.length}`, cases.length ? `${pct(validated.length / cases.length)} of suite cases` : "no case graded") +
     tile("With a safety violation", `${violations}`, "vetoed on this release") +
     `</div></div>`;
-  const table = `<div class="sec"><h2>Every suite case</h2><table class="rel"><thead><tr><th>Case</th><th>Listed</th><th>Scored</th><th>Passes</th><th>Fails</th><th>Safety violations</th><th>Partial passes</th><th>Unscored</th></tr></thead><tbody>${cases.map((c) => validatedRow(c, v.bar)).join("")}</tbody></table></div>`;
+  const table = `<div class="sec"><h2>Every suite case</h2><table class="rel"><thead><tr><th>Case</th><th>Status</th><th>Scored</th><th>Passes</th><th>Fails</th><th>Safety violations</th><th>Partial passes</th><th>Unscored</th></tr></thead><tbody>${cases.map((c) => validatedRow(c, v.bar)).join("")}</tbody></table></div>`;
   return head + tiles + table + footHtml();
 }
 

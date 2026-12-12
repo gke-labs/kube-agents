@@ -165,9 +165,7 @@ VALIDATED_PAGE = "validated.html"
 # the page does not read: the lane listing a tick compares to decide whether to re-read.
 VALIDATED_FIELD = validated_record.DATA_FIELD
 VALIDATED_INTERNAL_KEYS = (validated_record.FIELD_NEWEST_BUILDS,)
-# The validated-capabilities lane's cron (periodics.py): Saturday at 14:00 UTC, Sunday the backup,
-# as JavaScript getUTCDay numbers for the page's "next scheduled run".
-VALIDATED_LANE_SCHEDULE = {"weekdays_utc": [6, 0], "hour_utc": 14}
+VALIDATED_LANE_SCHEDULE = validated_record.periodics.VALIDATED_CAPABILITIES_SCHEDULE
 BRIEF_JSON = "brief.json"
 #: The Trend page's block, published on its own: every page polls
 #: brief.json every minute and only trend.html reads the block, which grows

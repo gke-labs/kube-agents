@@ -3,8 +3,9 @@
 collect.py calls collect_field on every tick (--validated-capabilities) and writes what it returns to
 data.json's validated_capabilities field; render.py draws the Validated page from it. The release is the
 newest GA release the validated-capabilities lane has graded, read with validated_capabilities_list's
-fetch and bar. A tick reads the lane in full only when a lane job's newest build changed since the last
-read, or an hour after a failed one; otherwise it carries the field forward after one listing per job.
+fetch and bar. A tick reads the lane in full when a lane job's newest build changed since the last read
+(a failed listing records none, so the next good one re-reads), when the bar changed, or an hour after a
+failed read; otherwise it carries the field forward after one listing per job.
 The tallies are maintainer-only: they live in the private dashboard bucket and nowhere public.
 """
 
@@ -237,11 +238,11 @@ def collect_field(prior, now: datetime.datetime, repo_root: pathlib.Path, runner
         newest = newest_build_ids(runner=runner)
     except vcl.FetchError as exc:
         return _failed(prior, str(exc), now, {} if _usable(prior) else None)
-    if _usable(prior) and prior[FIELD_NEWEST_BUILDS] == newest and prior.get(FIELD_BAR) == _bar():
-        if not prior.get(FIELD_ERROR):
+    if _usable(prior) and prior[FIELD_NEWEST_BUILDS] == newest:
+        if not prior.get(FIELD_ERROR) and prior.get(FIELD_BAR) == _bar():
             return prior
         failed_at = _parse_iso(prior.get(FIELD_ERROR_AT))
-        if failed_at is not None and now - failed_at < RETRY_AFTER:
+        if prior.get(FIELD_ERROR) and failed_at is not None and now - failed_at < RETRY_AFTER:
             return prior
     try:
         return read_field(newest, now, repo_root, runner, git_runner)
