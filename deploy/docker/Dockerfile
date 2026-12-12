@@ -2228,6 +2228,14 @@ RUN /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_state_db_sync
 # with any of them; it rides in this group only for the layer budget below.
 # See the module docstring in deploy/docker/patches/kanban_comment_status.py.
 #
+# kanban_list's reply carries `total`, the cards matching its filters, and
+# `by_status` with no status filter, ahead of `tasks`. Upstream's `count` is
+# the page (200 rows at most), so a large board's count was unreadable, and a
+# full page spills to a file the front door has no tool to open (#9361). Own
+# COUNT with list_tasks' WHERE, on the handler's connection; order-independent
+# w.r.t. the other kanban_tools.py patches. See
+# deploy/docker/patches/kanban_list_total.py.
+#
 # Hotfix: the notifier delivered at-MOST-once. `claim_unseen_events_for_sub`
 # committed the subscription's cursor (now in `_Collector._claim_for_sub`,
 # gateway/kanban_watchers_notifier.py) and only then, in `deliver()`, tried to
@@ -2471,6 +2479,9 @@ COPY deploy/docker/patches/kanban_wake_nudge.py \
      deploy/docker/patches/kanban_comment_status.py \
      deploy/docker/patches/apply_kanban_comment_status.py \
      deploy/docker/patches/verify_kanban_comment_status.py \
+     deploy/docker/patches/kanban_list_total.py \
+     deploy/docker/patches/apply_kanban_list_total.py \
+     deploy/docker/patches/verify_kanban_list_total.py \
      deploy/docker/patches/kanban_notify_delivery.py \
      deploy/docker/patches/apply_kanban_notify_delivery.py \
      deploy/docker/patches/verify_kanban_notify_delivery.py \
@@ -2542,6 +2553,7 @@ COPY deploy/docker/patches/kanban_wake_nudge.py \
 RUN install -m 0644 /tmp/latency-patches/kanban_wake_nudge.py /opt/hermes/hermes_cli/kanban_wake_nudge.py && \
     cp /tmp/latency-patches/kanban_auto_subscribe.py /opt/hermes/tools/kanban_auto_subscribe.py && \
     cp /tmp/latency-patches/kanban_comment_status.py /opt/hermes/tools/kanban_comment_status.py && \
+    cp /tmp/latency-patches/kanban_list_total.py /opt/hermes/tools/kanban_list_total.py && \
     cp /tmp/latency-patches/kanban_notify_delivery.py /opt/hermes/gateway/kanban_notify_delivery.py && \
     cp /tmp/latency-patches/kanban_chat_notify.py /opt/hermes/gateway/kanban_chat_notify.py && \
     cp /tmp/latency-patches/kanban_event_routing.py /opt/hermes/tools/kanban_event_routing.py && \
@@ -2567,6 +2579,10 @@ RUN install -m 0644 /tmp/latency-patches/kanban_wake_nudge.py /opt/hermes/hermes
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/apply_kanban_comment_status.py /opt/hermes && \
     grep -qF '**_comment_delivery_fields(kb, conn, tid)' /opt/hermes/tools/kanban_tools.py && \
     grep -q "from tools.kanban_comment_status import" /opt/hermes/tools/kanban_tools.py && \
+    /opt/hermes/.venv/bin/python3 /tmp/latency-patches/apply_kanban_list_total.py /opt/hermes && \
+    grep -qF '**_kanban_list_totals(' /opt/hermes/tools/kanban_tools.py && \
+    grep -q "from tools.kanban_list_total import" /opt/hermes/tools/kanban_tools.py && \
+    grep -qF 'read `total`.' /opt/hermes/tools/kanban_tools_schemas.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/apply_kanban_event_routing.py /opt/hermes && \
     grep -qF 'platform, chat_id, thread_id = _kanban_event_route(' /opt/hermes/tools/kanban_tools.py && \
     grep -q "from tools.kanban_event_routing import" /opt/hermes/tools/kanban_tools.py && \
@@ -2652,6 +2668,7 @@ RUN install -m 0644 /tmp/latency-patches/kanban_wake_nudge.py /opt/hermes/hermes
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_wake_nudge.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_auto_subscribe.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_comment_status.py && \
+    /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_list_total.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_notify_delivery.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_chat_notify.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_event_routing.py && \
