@@ -2392,6 +2392,37 @@ platformAgent:
     # the PlatformAgent CRD from this chart: helm upgrade does not update
     # CRDs, so apply charts/kube-agents/crds/ first.
     repositories: []
+    # The external MCP servers that are on, behind the credential broker
+    # (PlatformAgent.spec.integration.mcpServers). An item is the switch for
+    # one server that the broker's code names; the first is `datadog`. `site`
+    # is one value from the closed list of that server: for datadog, the site
+    # domain of the organization. `credentialsRef` names the key of a Secret
+    # in the agent's namespace (the release namespace) that holds the
+    # credential the broker sends to the server; the operator mounts that one
+    # key into the credential broker's pod only. It may not name the Secret
+    # of a forge's credentialsRef, or a Secret with one of these name forms:
+    # a name that ends with -a2a-nats-creds, -a2a-nats-config,
+    # -a2a-callout-keys, -a2a-nats-tls, -a2a-nats-ca, -a2a-task-signing-key,
+    # -a2a-session-signing-key, -a2a-mcp-token, -a2a-inject, -a2a-door,
+    # -kube-proxy-tls, -credential-proxy-control or -profile-identities, a
+    # name of the form <name>-inference-key-<class> or <name>-bus-run-<run>,
+    # and litellm-caller-keys. Empty, the default,
+    # turns on none. An item turns a server on only on a broker image that
+    # serves the server it names; the operator mounts the key on each image. In this
+    # tree, no code outside the operator, the chart, the tests and the docs
+    # names the variable EXTERNAL_MCP_SERVERS_CONFIG, the list key
+    # external-mcp-servers.json or the mount folder
+    # /var/run/kube-agents/external-mcp-credentials.
+    # Needs the PlatformAgent CRD from this chart: helm upgrade does not
+    # update CRDs, so apply charts/kube-agents/crds/ first.
+    #
+    #   mcpServers:
+    #     - name: datadog
+    #       site: datadoghq.eu
+    #       credentialsRef:
+    #         name: datadog-mcp
+    #         key: token
+    mcpServers: []
     # Deprecated: use `forges` and `repositories` above. Kept so existing values files keep working.
     github:
       # Target GitHub Organization where the GitHub App is installed (optional).

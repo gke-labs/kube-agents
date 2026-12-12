@@ -3559,9 +3559,9 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 		// validateExtraVolumeMounts so buildPodTemplateSpec never renders a
 		// forge Secret into the platform-agent container even when called
 		// directly in unit tests.
-		var forgeSecrets []string
+		var brokerSecrets []string
 		if agent.Spec.Integration != nil {
-			forgeSecrets = agent.Spec.Integration.ForgeCredentialSecretNames()
+			brokerSecrets = agent.Spec.Integration.BrokerCredentialSecretNames()
 		}
 		kept = extEnvs[:0]
 		for _, e := range extEnvs {
@@ -3570,7 +3570,7 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 				e.Name == agentv1alpha1.KubeProxyUniverseDomainEnv || strings.HasPrefix(e.Name, agentv1alpha1.CloudSDKEndpointOverridesEnvPrefix) {
 				continue
 			}
-			if e.ValueFrom != nil && e.ValueFrom.SecretKeyRef != nil && slices.Contains(forgeSecrets, e.ValueFrom.SecretKeyRef.Name) {
+			if e.ValueFrom != nil && e.ValueFrom.SecretKeyRef != nil && slices.Contains(brokerSecrets, e.ValueFrom.SecretKeyRef.Name) {
 				continue
 			}
 			kept = append(kept, e)
@@ -4527,6 +4527,9 @@ func buildCredentialProxyPolicyConfigMap(agent *agentv1alpha1.PlatformAgent) *co
 	if billing := billingExportJSON(agent); billing != "" {
 		data[billingExportKey] = billing
 	}
+	if servers := externalMCPServersJSON(agent); servers != "" {
+		data[externalMCPServersKey] = servers
+	}
 	return &corev1.ConfigMap{
 		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
 		ObjectMeta: metav1.ObjectMeta{
@@ -5191,6 +5194,7 @@ func buildCredentialProxyEnvForPlugins(agent *agentv1alpha1.PlatformAgent, agent
 	// Reserved for the same reason: a CR env entry must not point the broker
 	// at a billing setting the operator did not render.
 	envVars = append(envVars, buildBillingExportEnv(agent)...)
+	envVars = append(envVars, buildExternalMCPServersEnv(agent)...)
 	// What the broker's own Pod changes about its configuration. The agent-API
 	// front door is gone — it stayed in the agent Pod, so none of its three
 	// variables are set here — Envoy listens on the Pod IP rather than loopback,

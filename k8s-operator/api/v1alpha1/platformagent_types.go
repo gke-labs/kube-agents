@@ -482,6 +482,17 @@ type PlatformAgentIntegrationSpec struct {
 	// cost queries against the install's Cloud Billing export.
 	// +optional
 	BillingExport *BillingExportSpec `json:"billingExport,omitempty"`
+
+	// MCPServers turns on external MCP servers behind the credential broker.
+	// An item in the list is the switch for one server that the broker's code
+	// names: it gives the site and the Secret key with the credential. Empty,
+	// the default, turns on none. An item turns a server on only on a broker
+	// image that serves the server it names.
+	// +listType=map
+	// +listMapKey=name
+	// +kubebuilder:validation:MaxItems=8
+	// +optional
+	MCPServers []ExternalMCPServerSpec `json:"mcpServers,omitempty"`
 }
 
 // GoogleChatSpec contains the configuration for the Google Chat integration,

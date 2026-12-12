@@ -1974,6 +1974,28 @@ The CRD schema holds the value to the branch names the broker accepts: up to 200
 
 So each base has one spelling, the one the broker targets and protects. Changing a base restarts the broker's pod and no other. The Helm chart key is `platformAgent.integration.repositories[].baseBranch`; because `helm upgrade` does not update CRDs, the chart refuses to render it against an installed CRD that lacks the field.
 
+### `spec.integration.mcpServers`
+
+Each item names one external MCP server for the credential broker, with its site and its credential. The server's host, path and tools belong to the broker's code, not to this resource. In this tree, no code outside the operator, the chart, the tests and the docs names the variable `EXTERNAL_MCP_SERVERS_CONFIG`, the list key `external-mcp-servers.json` or the mount folder `/var/run/kube-agents/external-mcp-credentials`. An item mounts the Secret and renders the list, and an agent has no route to the server through this broker.
+
+| Field            | Rules                                                                                                                                                                                                                                                         |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `name`           | Required. The server to turn on: `datadog`. Unique in the list.                                                                                                                                                                                               |
+| `site`           | Required. One value from the closed list of that server. For `datadog` it is the site domain of the organization: `datadoghq.com`, `us3.datadoghq.com`, `us5.datadoghq.com`, `datadoghq.eu`, `ap1.datadoghq.com`, `ap2.datadoghq.com` or `uk1.datadoghq.com`. |
+| `credentialsRef` | Required. `name` and `key`: the key of a Secret in the agent's namespace that holds the credential for the server.                                                                                                                                            |
+
+The API server refuses another `name` or `site`: the host that gets the credential is built from the site, so the list is closed.
+
+`credentialsRef` may not name the Secret of a forge's `credentialsRef`. It may not name a Secret with one of these forms: a name that ends with `-a2a-nats-creds`, `-a2a-nats-config`, `-a2a-callout-keys`, `-a2a-nats-tls`, `-a2a-nats-ca`, `-a2a-task-signing-key`, `-a2a-session-signing-key`, `-a2a-mcp-token`, `-a2a-inject`, `-a2a-door`, `-kube-proxy-tls`, `-credential-proxy-control` or `-profile-identities`, a name of the form `<name>-inference-key-<class>` or `<name>-bus-run-<run>`, and `litellm-caller-keys`. The operator writes its credential Secrets under these name forms: the A2A bus Secrets, the tokens of the A2A MCP server and the two A2A doors, the kube-proxy's serving key, the broker's control token, and the inference gateway's caller keys. `<name>-profile-identities` is the Secret with the profile identity map, which the credential broker and `kube-proxy` mount. `<name>-bus-run-<run>` is the Secret of a bus migration run.
+
+A Secret of your own with such a name is refused too. The admission webhook refuses such an item. On an install without the webhook the operator leaves the item out, mounts nothing for it, and writes an `IntegrationWarning` Event on the resource.
+
+The operator mounts the one key into the stateful credential broker's pod only, at `/var/run/kube-agents/external-mcp-credentials/<name>/credential`. It also gives that broker the list of the servers that are on, in the file that `EXTERNAL_MCP_SERVERS_CONFIG` names. The broker's exec tier, the agent's pod and the shell sandbox get neither. The mount is optional, so a Secret that does not exist yet does not stop the broker, and a change of the Secret needs no restart.
+
+A `spec.deployment` volume or env entry that names the same Secret is refused, as one for a forge's `credentialsRef` Secret is. A volume name that starts with `external-mcp-credentials-` is reserved, and `spec.deployment.env` cannot set `EXTERNAL_MCP_SERVERS_CONFIG`.
+
+An item turns a server on only on a broker image that serves the server it names. On an image that does not, the operator still mounts the Secret, and that broker does not read it. The Helm chart key is `platformAgent.integration.mcpServers`; because `helm upgrade` does not update CRDs, the chart refuses to render it against an installed CRD that lacks the field.
+
 ## `status`
 
 The operator writes observed state to the `status` subresource; [PlatformAgent fields → Status](/kube-agents/operator/platformagent-fields/#status) lists every field with its type. How the `usage` counters are produced, where `inference` comes from, and what each condition reports, follows.

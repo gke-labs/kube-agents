@@ -433,6 +433,38 @@ SOURCES: dict[str, Source] = {
         "platformagent-tagged.yaml",
         ("kind: Deployment",),
     ),
+    # One external MCP server on, beside the exec tier. Not in _GOLDEN_KEYS: a
+    # test that wants it reads it by name. The anchors are the server's Secret
+    # volume, the variable that names the list of the servers that are on, and
+    # the exec tier's Deployment: without one of them C1's row on the
+    # server's credential compares nothing.
+    "golden_external_mcp": Source(
+        "k8s-operator/internal/testing/testdata/platform/expected/"
+        "platformagent-external-mcp.yaml",
+        (
+            "secretName: datadog-mcp",
+            "name: EXTERNAL_MCP_SERVERS_CONFIG",
+            "name: platformagent-credential-proxy-exec-tier",
+        ),
+    ),
+    # The refusal of a CR reference to a Secret that only the broker's pod
+    # mounts: the list of those Secrets, and the two places that ask it
+    # (admission, and the check before the render).
+    "external_mcp_api_go": Source(
+        "k8s-operator/api/v1alpha1/external_mcp.go",
+        (
+            "func (in *PlatformAgentIntegrationSpec) BrokerCredentialSecretNames()",
+            "func (in *PlatformAgentIntegrationSpec) BrokerCredentialRoutes(",
+        ),
+    ),
+    "operator_webhook_go": Source(
+        "k8s-operator/internal/webhook/platformagent_webhook.go",
+        ("func validateForgeCredentialSource(", "func validateForgeCredentialEnvVars("),
+    ),
+    "broker_manifests_go": Source(
+        "k8s-operator/internal/controller/credential_proxy_manifests.go",
+        ("func validateExtraVolumeMounts(",),
+    ),
     # The CR that asks for availability.replicas: 3. The operator caps the
     # gateway at one replica, so this renders the single-replica shape: the
     # gateway Deployment on Recreate and a leader Role holding leases only.
