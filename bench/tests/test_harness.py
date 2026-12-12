@@ -179,6 +179,8 @@ class _StubAgentHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self) -> None:  # noqa: N802 - http.server API
+        # http.server folds a leading "//" out of self.path; the request line keeps it.
+        self.server.request_lines.append(self.requestline)
         length = int(self.headers.get("Content-Length", 0))
         self.server.last_request = json.loads(self.rfile.read(length))
         self.server.requests.append(self.server.last_request)
@@ -235,6 +237,7 @@ class _StubAgentHandler(BaseHTTPRequestHandler):
             self._respond(200, json.dumps(_RESPONSE).encode(), headers)
 
     def do_GET(self) -> None:  # noqa: N802 - http.server API
+        self.server.request_lines.append(self.requestline)
         self.server.session_lookups.append(self.path)
         # urllib rewrites a 302'd POST into a GET, so this is where a leaked
         # bearer token would surface on a redirect target.
@@ -277,6 +280,7 @@ class _StubAgentServer(ThreadingHTTPServer):
     session_fail_with: int | None = None
     session_raw_body: bytes | None = None
     session_lookups: list[str]
+    request_lines: list[str]
     get_auths: list[str | None]
     redirect_to: str | None = None
     requests: list[dict[str, Any]]
@@ -287,6 +291,7 @@ class _StubAgentServer(ThreadingHTTPServer):
 def stub_agent(monkeypatch: pytest.MonkeyPatch) -> Generator[_StubAgentServer, None, None]:
     server = _StubAgentServer(("127.0.0.1", 0), _StubAgentHandler)
     server.session_lookups = []
+    server.request_lines = []
     server.get_auths = []
     server.requests = []
     server.eval_runs = []
@@ -383,8 +388,58 @@ def test_agent_url_carries_the_turn_and_the_session_lookup_without_a_forward(
     assert result.output == _FINAL_TEXT
     assert spawned == []
     assert stub_agent.last_auth == "Bearer test-token"
-    assert stub_agent.session_lookups == [f"/api/sessions/{_SESSION_ID}"]
+    assert stub_agent.request_lines == [
+        "POST /v1/responses HTTP/1.1",
+        f"GET /api/sessions/{_SESSION_ID} HTTP/1.1",
+    ]
     assert stub_agent.get_auths == ["Bearer test-token"]
+
+
+@pytest.mark.parametrize("value", ["127.0.0.1:{port}", "//127.0.0.1:{port}", "/", " /  "])
+def test_an_agent_url_that_is_not_an_http_url_is_refused_before_any_request(
+    stub_agent: _StubAgentServer, monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    """A set ``AGENT_URL`` that is not an ``http(s)://`` URL is a
+    misconfiguration, not an unset one: no forward is spawned in its place and
+    no request carries the token anywhere."""
+    monkeypatch.setenv("AGENT_URL", value.format(port=stub_agent.server_address[1]))
+    spawned: list[list[str]] = []
+    monkeypatch.setattr(harness.subprocess, "Popen", lambda cmd, **kwargs: spawned.append(cmd))
+
+    result = KubeAgentsHarness().run("prompt")
+
+    assert result.has_errors()
+    assert not result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert "AGENT_URL" in result.errors[0]
+    assert stub_agent.request_lines == []
+    assert spawned == []
+
+
+def test_an_agent_url_with_surrounding_spaces_is_used(stub_agent: _StubAgentServer, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AGENT_URL", f"  http://127.0.0.1:{stub_agent.server_address[1]}/  ")
+
+    result = KubeAgentsHarness().run("prompt")
+
+    assert result.output == _FINAL_TEXT
+    assert stub_agent.request_lines[0] == "POST /v1/responses HTTP/1.1"
+
+
+def test_an_agent_url_outage_on_the_opening_turn_is_infra_with_no_tunnel_to_reset(
+    stub_agent: _StubAgentServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No forward was opened, so none is reset between the retries and the
+    infrastructure message cites no tunnel log."""
+    stub_agent.fail_with = 502
+    monkeypatch.setattr(harness.time, "sleep", lambda seconds: None)
+    resets: list[int] = []
+    monkeypatch.setattr(harness, "_reset_port_forward", resets.append)
+
+    result = KubeAgentsHarness().run("prompt")
+
+    assert result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert len(stub_agent.requests) == harness._MAX_TRANSPORT_FAILURES
+    assert "tunnel log" not in result.errors[0]
+    assert resets == []
 
 
 def test_run_parses_a_multi_call_response(stub_agent: _StubAgentServer) -> None:
@@ -4085,6 +4140,22 @@ def test_a_status_turn_429_clears_to_the_delegated_answer(
     assert result.output.endswith(_RCA_RESULT)
 
 
+def test_a_status_turn_502_through_agent_url_retries_without_a_tunnel_reset(
+    stub_agent: _StubAgentServer, instant_polls: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    resets: list[int] = []
+    monkeypatch.setattr(harness, "_reset_port_forward", resets.append)
+    stub_agent.turns = [_create_turn(), _show_turn("done", body=_RCA_RESULT)]
+    stub_agent.fail_on = frozenset({2})
+    stub_agent.fail_on_status = 502
+
+    result = KubeAgentsHarness().run("Find the root cause.")
+
+    assert result.output.endswith(_RCA_RESULT)
+    assert len(stub_agent.requests) == 3
+    assert resets == []
+
+
 def test_a_status_turn_502_recovers_through_a_fresh_tunnel(
     stub_agent: _StubAgentServer, instant_polls: None, recorded_pf_resets: list[int]
 ) -> None:
@@ -4156,12 +4227,24 @@ def test_a_forward_that_dies_between_turns_sends_no_status_turn_to_whoever_took_
     spawned: list[list[str]] = []
     monkeypatch.setattr(harness.subprocess, "Popen", lambda cmd, **kwargs: spawned.append(cmd))
     stub_agent.turns = [_create_turn(), _show_turn("done", body=_RCA_RESULT)]
+    resets: list[int] = []
+    real_reset = harness._reset_port_forward
+
+    def _reset(local_port: int, **kwargs: Any) -> None:
+        resets.append(local_port)
+        real_reset(local_port, **kwargs)
+
+    monkeypatch.setattr(harness, "_reset_port_forward", _reset)
 
     result = KubeAgentsHarness().run("Find the root cause.")
 
     assert len(stub_agent.requests) == 1
     assert stub_agent.get_auths == []
     assert result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    # The first respawn finds the port taken and ends the run there, naming
+    # the way to ride a listener on purpose, rather than spending the ceiling.
+    assert resets == [port]
+    assert "AGENT_URL" in result.errors[0]
     assert _RCA_RESULT not in result.output
     assert spawned == []
 
