@@ -1534,6 +1534,17 @@ class MaskingLineWriterTest(unittest.TestCase):
         self.assertNotIn("MIIB", out)
         self.assertTrue(out.endswith("after\n"), out[-200:])
 
+    def test_repeated_begins_cannot_silence_the_log_for_good(self):
+        # A BEGIN every so often keeps restarting the block's own count; the
+        # chain's ceiling still ends the dropping.
+        self.writer.feed("-----BEGIN PRIVATE KEY-----\n")
+        for i in range(cr.PEM_CHAIN_MAX_LINES + 50):
+            line = "-----BEGIN PRIVATE KEY-----\n" if i % 100 == 99 else f"line {i}\n"
+            self.writer.feed(line)
+        out = self.sink.getvalue()
+        self.assertIn(f"line {cr.PEM_CHAIN_MAX_LINES + 48}\n", out)
+        self.assertNotIn("line 150\n", out)
+
     def test_a_whole_block_in_one_line_is_replaced(self):
         self.writer.feed("a -----BEGIN EC PRIVATE KEY-----abc-----END EC PRIVATE KEY----- b\n")
         self.assertEqual(self.sink.getvalue(), "a [REDACTED PRIVATE KEY] b\n")

@@ -502,6 +502,11 @@ PEM_REDACTED = "[REDACTED PRIVATE KEY]"
 #: A BEGIN line with no END within this many lines stops dropping, so a stray
 #: BEGIN cannot silence the rest of the log.
 PEM_MAX_LINES = 200
+#: However many BEGINs open inside an unclosed block, dropping stops this many
+#: lines after the first, so output that keeps printing BEGIN can't silence a
+#: log for good. A real key (about 50 lines for RSA 4096) that starts inside a
+#: stray block still fits.
+PEM_CHAIN_MAX_LINES = 4 * PEM_MAX_LINES
 
 #: How far back from the cap a piece's end may move so that it doesn't cut a
 #: ``-----BEGIN ... PRIVATE KEY-----`` marker in two: longer than the longest
@@ -548,6 +553,7 @@ class MaskingLineWriter:
         self._redact = redact
         self._pending = ""
         self._pem_lines = -1  # -1: outside a key block
+        self._pem_chain = 0  # lines dropped since the first BEGIN of the open block
 
     def feed(self, text: str) -> None:
         self._pending += text
@@ -596,7 +602,9 @@ class MaskingLineWriter:
                         self._pem_lines = 0
                     elif not opened_here:  # the BEGIN line isn't one of the block's lines
                         self._pem_lines += 1
-                    if self._pem_lines >= PEM_MAX_LINES:
+                    if not opened_here:
+                        self._pem_chain += 1
+                    if self._pem_lines >= PEM_MAX_LINES or self._pem_chain >= PEM_CHAIN_MAX_LINES:
                         self._pem_lines = -1
                     # The block's line is dropped; the line's own end stays
                     # only where something before the block was written.
@@ -613,6 +621,7 @@ class MaskingLineWriter:
                 return "".join(out)
             out.append(self._redact(line[pos : begin.start()]) + PEM_REDACTED)
             self._pem_lines = 0
+            self._pem_chain = 0
             opened_here = True
             pos = begin.end()
 
