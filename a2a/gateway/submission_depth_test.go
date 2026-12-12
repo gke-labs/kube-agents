@@ -97,3 +97,25 @@ func TestAttributionLeavesTheDepthOut(t *testing.T) {
 		t.Fatalf("a top-level block names a depth: %s", raw)
 	}
 }
+
+// Only a profile child's block carries a depth: a top-level profile task (a
+// person's, a trigger's) and a task with no profile route get no key, and a
+// child whose record names none reads as depth 1.
+func TestOnlyAProfileChildsSubmissionHasADepth(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		ts   taskStart
+		want int
+	}{
+		{"a top-level profile task", taskStart{Route: &profileRoute{Kind: lib.SubmitKindTop}, Depth: 3}, 0},
+		{"a top-level profile task with no recorded depth", taskStart{Route: &profileRoute{Kind: lib.SubmitKindTop}}, 0},
+		{"no profile route", taskStart{Depth: 2}, 0},
+		{"a profile child", taskStart{Route: &profileRoute{Kind: lib.SubmitKindChild}, Depth: 2}, 2},
+		{"a profile child with no recorded depth", taskStart{Route: &profileRoute{Kind: lib.SubmitKindChild}}, 1},
+	} {
+		if got := submissionDepth(tc.ts); got != tc.want {
+			t.Errorf("%s: depth %d, want %d", tc.name, got, tc.want)
+		}
+	}
+}

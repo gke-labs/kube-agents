@@ -1181,7 +1181,10 @@ func (d *Dispatcher) reserve(snap lib.DispatchConfig, prof lib.DispatchProfile, 
 		// free shared slot: that one stays for a top-level run, so no
 		// scheduled fan-out, nor several together, can hold every shared
 		// slot (#9355). A grandchild may: its parent, a depth-1 child, is
-		// waiting on it, and holding it back could wedge the chain.
+		// waiting on it, and holding it back could wedge the chain. That
+		// helps only while the last slot is free: a second top-level run
+		// can take it first, and two fanned-out chains can then wait on
+		// each other until the queue timeout, as before #9355.
 		fits = childReserveFree || sharedUsed < shared-1 || (depth >= 2 && sharedUsed < shared)
 	case kind == lib.SubmitKindChild:
 		fits = childReserveFree || interactiveReserveFree || sharedUsed < shared

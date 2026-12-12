@@ -353,7 +353,9 @@ paths:
   restart counts as an unattended chain's until it ends. So a trigger's run and its children
   never hold the slots people need (a user schedule's run takes its creator's tier, as before). Amended 12/11 (#9355): a child below an unattended trigger's run never takes the last
   free shared slot, which stays for a top-level run, so one fan-out (or several) can't hold
-  every shared slot. A grandchild or deeper may take it, since its parent is waiting on it.
+  every shared slot. A grandchild or deeper may take it, since its parent is waiting on it. That
+  helps only while the slot is free: a second top-level run can take it first, and then two
+  fanned-out chains can each wait on the other until the queue timeout, as before this change.
   The gateway stamps the depth onto the submission's authority block from its own record of
   the chain, never from anything the submitting task sends, and a submission without one (an
   older gateway's) reads as depth 1. A user schedule's chain counts too: its run's block, like
