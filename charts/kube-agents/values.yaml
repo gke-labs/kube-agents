@@ -265,7 +265,7 @@ operator:
     enabled: true
   # The AgentSchedule reconciler: the operator runs each AgentSchedule's due
   # runs, submitting them to the A2A gateway as unattended tasks, and renders
-  # the built-in schedules (today only the compliance-audit canary, where
+  # the built-in schedules (shadow canaries of the fleet audits, where
   # profiles.fleetAudit is enabled). false sets
   # A2A_AGENT_SCHEDULES=false on the controller manager: schedules are then
   # stored and nothing fires, and the operator holds no trigger grant on the

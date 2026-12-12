@@ -722,7 +722,6 @@ GITOPS_INTENT_NOTE_CASES = (
     "compliance-declared-intent-no-finding",
     "compliance-declared-token-shields-siblings",
     "fleet-audit-canary-shadow-run-stores-only",
-    "obtainability-canary-shadow-run-stores-only",
     "patch-declared-intent-no-finding",
     "cost-declared-intent-no-finding",
     "stockout-declared-intent-no-finding",
