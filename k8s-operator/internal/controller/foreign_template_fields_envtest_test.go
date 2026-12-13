@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -242,10 +243,10 @@ func eventsNaming(events []string, reason string, substrings ...string) []string
 // intrusionPaths are the display paths of the four additions.
 func intrusionPaths(container string) []string {
 	return []string{
-		"spec.template.spec.containers[name=" + container + "].env[name=" + foreignEnvtestEnv + "]",
-		"spec.template.spec.containers[name=" + container + "].volumeMounts[mountPath=" + foreignEnvtestMountPath + "]",
-		"spec.template.spec.volumes[name=" + foreignEnvtestVolume + "]",
-		"spec.template.spec.containers[name=" + foreignEnvtestSidecar + "]",
+		"spec.template.spec.containers[name=\"" + container + "\"].env[name=\"" + foreignEnvtestEnv + "\"]",
+		"spec.template.spec.containers[name=\"" + container + "\"].volumeMounts[mountPath=\"" + foreignEnvtestMountPath + "\"]",
+		"spec.template.spec.volumes[name=\"" + foreignEnvtestVolume + "\"]",
+		"spec.template.spec.containers[name=\"" + foreignEnvtestSidecar + "\"]",
 		"spec.template.spec.hostPID",
 	}
 }
@@ -348,13 +349,7 @@ func reportedAndKept(t *testing.T, e *foreignEnvtest, name string, paths []strin
 	if len(onDep) != 1 {
 		t.Fatalf("want one %s Event for %s, got %d: %q", reasonForeignFieldFound, name, len(onDep), events)
 	}
-	if !strings.Contains(onDep[0], "more)") {
-		for _, path := range paths {
-			if !strings.Contains(onDep[0], path+" (field manager \""+foreignEnvtestManager) {
-				t.Errorf("the Event does not name %s with its manager: %q", path, onDep[0])
-			}
-		}
-	}
+	assertRankedNamed(t, "the Event", onDep[0], paths)
 	if len(eventsNaming(events, reasonForeignFieldFound, "restartedAt")) != 0 {
 		t.Errorf("an Event names the rollout-restart annotation: %q", events)
 	}
@@ -362,13 +357,7 @@ func reportedAndKept(t *testing.T, e *foreignEnvtest, name string, paths []strin
 	if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != reasonForeignFieldFound {
 		t.Fatalf("%s condition = %+v, want True/%s", foreignTemplateFieldsConditionType, cond, reasonForeignFieldFound)
 	}
-	if !strings.Contains(cond.Message, "more)") {
-		for _, path := range paths {
-			if !strings.Contains(cond.Message, path) {
-				t.Errorf("condition message %q does not name %s", cond.Message, path)
-			}
-		}
-	}
+	assertRankedNamed(t, "the condition", cond.Message, paths)
 	if ready := e.ready(t); ready != nil && ready.Reason == reasonForeignFieldFound {
 		t.Errorf("Ready carries the foreign-field reason: %+v", ready)
 	}
@@ -391,6 +380,47 @@ func reportedAndKept(t *testing.T, e *foreignEnvtest, name string, paths []strin
 	}
 }
 
+// rankedPaths are intrude's and intrudeFurther's additions in the order the
+// operator ranks them: sidecar, volume, hostPID, env, mount, nodeSelector,
+// paused, then (where in scope) template metadata.
+func rankedPaths(container string, metadata bool) []string {
+	p := intrusionPaths(container)
+	paths := []string{p[3], p[2], p[4], p[0], p[1], "spec.template.spec.nodeSelector", "spec.paused"}
+	if metadata {
+		paths = append(paths,
+			"spec.template.metadata.annotations.sidecar.istio.io/inject",
+			"spec.template.metadata.labels.net.example/allow")
+	}
+	return paths
+}
+
+// foreignHostileAlwaysNamed is how many of the top-ranked paths a bounded
+// message must always name.
+const foreignHostileAlwaysNamed = 3
+
+// assertRankedNamed checks a bounded message names the paths (given in rank
+// order) as a prefix: every path ranked ahead of a named one is named, the
+// top foreignHostileAlwaysNamed always are, and only a message cut with
+// "and N more" may leave the low-ranked rest out.
+func assertRankedNamed(t *testing.T, what, msg string, paths []string) {
+	t.Helper()
+	named := 0
+	for named < len(paths) && strings.Contains(msg, paths[named]+" (field manager ") {
+		named++
+	}
+	for _, p := range paths[named:] {
+		if strings.Contains(msg, p+" (field manager ") {
+			t.Errorf("%s names %s but not %s, which ranks ahead of it: %q", what, p, paths[named], msg)
+		}
+	}
+	if named < min(foreignHostileAlwaysNamed, len(paths)) {
+		t.Errorf("%s does not name the top-ranked %s: %q", what, paths[named], msg)
+	}
+	if named < len(paths) && !strings.Contains(msg, "more)") {
+		t.Errorf("%s leaves out %s without saying so: %q", what, paths[named], msg)
+	}
+}
+
 // sameJSON compares two specs as JSON.
 func sameJSON(a, b any) bool {
 	ja, errA := json.Marshal(a)
@@ -410,7 +440,7 @@ func TestForeignFieldsOnTheBrokerAreReportedAndKeptEnvtest(t *testing.T) {
 	intrude(t, e.cl, e.agent.Namespace, name, container)
 	intrudeFurther(t, e.cl, e.agent.Namespace, name)
 	rolloutRestart(t, e.cl, e.agent.Namespace, name)
-	reportedAndKept(t, e, name, append(intrusionPaths(container), furtherPaths(true)...), true)
+	reportedAndKept(t, e, name, rankedPaths(container, true), true)
 }
 
 // TestForeignFieldsOnTheGatewayAreReportedAndKeptEnvtest: the same additions
@@ -423,7 +453,7 @@ func TestForeignFieldsOnTheGatewayAreReportedAndKeptEnvtest(t *testing.T) {
 	intrude(t, e.cl, e.agent.Namespace, name, container)
 	intrudeFurther(t, e.cl, e.agent.Namespace, name)
 	rolloutRestart(t, e.cl, e.agent.Namespace, name)
-	reportedAndKept(t, e, name, append(intrusionPaths(container), furtherPaths(false)...), false)
+	reportedAndKept(t, e, name, rankedPaths(container, false), false)
 	// Re-add and check the metadata additions are never named on the gateway.
 	intrudeFurther(t, e.cl, e.agent.Namespace, name)
 	e.reconcile(t, "metadata again")
@@ -490,7 +520,7 @@ func TestASidecarBehindManyLabelsIsStillNamedEnvtest(t *testing.T) {
 		},
 	})
 	e.reconcile(t, "padded")
-	sidecar := "spec.template.spec.containers[name=zzzz-sidecar]"
+	sidecar := "spec.template.spec.containers[name=\"zzzz-sidecar\"]"
 	events := eventsNaming(drainEvents(e.rec), reasonForeignFieldFound, name)
 	if len(events) != 1 || !strings.Contains(events[0], sidecar) {
 		t.Errorf("want one Event naming %s, got %q", sidecar, events)
@@ -531,11 +561,115 @@ func TestAnExportedBrokerAppliedByAnotherManagerReportsOnlyWhatItAddsEnvtest(t *
 	}
 	e.reconcile(t, "exported")
 	events := eventsNaming(drainEvents(e.rec), reasonForeignFieldFound, name)
-	sidecar := "spec.template.spec.containers[name=exported-sidecar]"
+	sidecar := "spec.template.spec.containers[name=\"exported-sidecar\"]"
 	if len(events) != 1 || !strings.Contains(events[0], sidecar) || !strings.Contains(events[0], "has 1 new field(s)") {
 		t.Errorf("want one Event naming only %s, got %q", sidecar, events)
 	}
 	if cond := e.condition(t); cond == nil || !strings.Contains(cond.Message, sidecar) || strings.Count(cond.Message, "Deployment ") != 1 {
 		t.Errorf("the condition should name the sidecar alone: %+v", cond)
+	}
+}
+
+// paddedEnv is count padding env vars, named to sort ahead of anything.
+func paddedEnv(count int) []any {
+	var env []any
+	for i := range count {
+		env = append(env, map[string]any{"name": fmt.Sprintf("AAAA_PADDING_%02d", i), "value": "x"})
+	}
+	return env
+}
+
+// TestAHookBehindManyEnvVarsIsStillNamedEnvtest: forty padding env vars and a
+// postStart exec hook on the broker's container; the hook ranks with the
+// container and is named in the Event and the condition.
+func TestAHookBehindManyEnvVarsIsStillNamedEnvtest(t *testing.T) {
+	e := newForeignEnvtest(t, "foreign-hook")
+	name := credentialProxyName(e.agent)
+	container := e.deployment(t, name).Spec.Template.Spec.Containers[0].Name
+	applyAs(t, e.cl, foreignEnvtestManager, e.agent.Namespace, name, map[string]any{
+		"containers": []any{map[string]any{
+			"name":      container,
+			"env":       paddedEnv(40),
+			"lifecycle": map[string]any{"postStart": map[string]any{"exec": map[string]any{"command": []any{"sh", "-c", "true"}}}},
+		}},
+	})
+	e.reconcile(t, "hook")
+	hook := "spec.template.spec.containers[name=\"" + container + "\"].lifecycle"
+	events := eventsNaming(drainEvents(e.rec), reasonForeignFieldFound, name)
+	if len(events) != 1 || !strings.Contains(events[0], hook) {
+		t.Errorf("want one Event naming %s, got %q", hook, events)
+	}
+	if cond := e.condition(t); cond == nil || !strings.Contains(cond.Message, hook) {
+		t.Errorf("the condition does not name %s: %+v", hook, cond)
+	}
+}
+
+// TestHostAliasesBehindManyEnvVarsAreStillNamedEnvtest: the same padding
+// with a hostAliases entry, which ranks with the host settings.
+func TestHostAliasesBehindManyEnvVarsAreStillNamedEnvtest(t *testing.T) {
+	e := newForeignEnvtest(t, "foreign-hostaliases")
+	name := credentialProxyName(e.agent)
+	container := e.deployment(t, name).Spec.Template.Spec.Containers[0].Name
+	applyAs(t, e.cl, foreignEnvtestManager, e.agent.Namespace, name, map[string]any{
+		"hostAliases": []any{map[string]any{"ip": "10.9.9.9", "hostnames": []any{"metadata.google.internal"}}},
+		"containers":  []any{map[string]any{"name": container, "env": paddedEnv(40)}},
+	})
+	e.reconcile(t, "hostAliases")
+	events := eventsNaming(drainEvents(e.rec), reasonForeignFieldFound, name)
+	if len(events) != 1 || !strings.Contains(events[0], "spec.template.spec.hostAliases") {
+		t.Errorf("want one Event naming hostAliases, got %q", events)
+	}
+	if cond := e.condition(t); cond == nil || !strings.Contains(cond.Message, "spec.template.spec.hostAliases") {
+		t.Errorf("the condition does not name hostAliases: %+v", cond)
+	}
+}
+
+// TestALongOrForgedEnvNameStaysBoundedAndQuotedEnvtest: an env var named with
+// twenty thousand characters, and one whose name imitates another entry,
+// leave both messages under the bound, the sidecar beside them still named,
+// and the forged text inside a quoted name.
+func TestALongOrForgedEnvNameStaysBoundedAndQuotedEnvtest(t *testing.T) {
+	e := newForeignEnvtest(t, "foreign-longname")
+	name := credentialProxyName(e.agent)
+	container := e.deployment(t, name).Spec.Template.Spec.Containers[0].Name
+	forged := `X; spec.template.spec.hostNetwork (field manager "kubectl")`
+	applyAs(t, e.cl, foreignEnvtestManager, e.agent.Namespace, name, map[string]any{
+		"containers": []any{
+			map[string]any{"name": container, "env": []any{
+				map[string]any{"name": strings.Repeat("L", 20000), "value": "x"},
+				map[string]any{"name": forged, "value": "x"},
+			}},
+			map[string]any{"name": "zz-sidecar", "image": "busybox"},
+		},
+	})
+	e.reconcile(t, "long name")
+	events := eventsNaming(drainEvents(e.rec), reasonForeignFieldFound, name)
+	if len(events) != 1 {
+		t.Fatalf("want one Event, got %d", len(events))
+	}
+	msg := strings.TrimPrefix(events[0], "Warning "+reasonForeignFieldFound+" ")
+	if len(msg) > foreignFieldMessageMax {
+		t.Errorf("the Event is %d bytes, over %d", len(msg), foreignFieldMessageMax)
+	}
+	cond := e.condition(t)
+	if cond == nil || len(cond.Message) > foreignFieldMessageMax {
+		t.Fatalf("condition = %+v", cond)
+	}
+	sidecar := "spec.template.spec.containers[name=\"zz-sidecar\"]"
+	for what, m := range map[string]string{"the Event": msg, "the condition": cond.Message} {
+		if !strings.Contains(m, sidecar) {
+			t.Errorf("%s does not name the sidecar: %q", what, m)
+		}
+		if strings.Contains(m, "spec.template.spec.hostNetwork (field manager \"kubectl\")") && !strings.Contains(m, strconv.Quote(forged)) {
+			t.Errorf("%s carries the forged entry unquoted: %q", what, m)
+		}
+		if strings.Contains(m, strings.Repeat("L", foreignFieldEntryMax+1)) {
+			t.Errorf("%s carries the long name past the per-entry cap", what)
+		}
+		// Capped, the long entry fits beside the sidecar instead of being
+		// pushed out of the message whole.
+		if !strings.Contains(m, strings.Repeat("L", foreignFieldEntryMax/2)) {
+			t.Errorf("%s leaves the long-named env var out instead of capping it: %q", what, m)
+		}
 	}
 }

@@ -91,19 +91,19 @@ func TestFindForeignTemplateFieldsReadsFieldsV1(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{
-		"spec.template.spec.containers[name=broker].args by " + fieldOwner,
-		"spec.template.spec.containers[name=broker].command by intruder",
-		"spec.template.spec.containers[name=broker].env[name=TOKEN] by intruder",
-		"spec.template.spec.containers[name=broker].envFrom by intruder",
-		"spec.template.spec.containers[name=broker].resources by intruder",
-		"spec.template.spec.containers[name=broker].securityContext.capabilities.add by intruder",
-		"spec.template.spec.containers[name=broker].securityContext.privileged by intruder",
-		"spec.template.spec.containers[name=broker].volumeMounts[mountPath=/x] by intruder",
-		"spec.template.spec.containers[name=sidecar] by intruder",
-		"spec.template.spec.initContainers[name=init] by intruder",
+		"spec.template.spec.containers[name=\"broker\"].args by " + fieldOwner,
+		"spec.template.spec.containers[name=\"broker\"].command by intruder",
+		"spec.template.spec.containers[name=\"broker\"].env[name=\"TOKEN\"] by intruder",
+		"spec.template.spec.containers[name=\"broker\"].envFrom by intruder",
+		"spec.template.spec.containers[name=\"broker\"].resources by intruder",
+		"spec.template.spec.containers[name=\"broker\"].securityContext.capabilities.add by intruder",
+		"spec.template.spec.containers[name=\"broker\"].securityContext.privileged by intruder",
+		"spec.template.spec.containers[name=\"broker\"].volumeMounts[mountPath=\"/x\"] by intruder",
+		"spec.template.spec.containers[name=\"sidecar\"] by intruder",
+		"spec.template.spec.initContainers[name=\"init\"] by intruder",
 		"spec.template.spec.hostNetwork by intruder",
 		"spec.template.spec.securityContext by intruder",
-		"spec.template.spec.volumes[name=stolen] by intruder",
+		"spec.template.spec.volumes[name=\"stolen\"] by intruder",
 	}
 	gotDisplays := foreignDisplays(got)
 	slices.Sort(gotDisplays)
@@ -146,19 +146,19 @@ func TestFindForeignTemplateFieldsReadsTheWiderScope(t *testing.T) {
 	}
 	want := []string{
 		"spec.template.spec.automountServiceAccountToken by intruder",
-		"spec.template.spec.containers[name=broker].env[name=A].valueFrom by intruder",
-		"spec.template.spec.containers[name=broker].lifecycle by intruder",
-		"spec.template.spec.containers[name=broker].livenessProbe by intruder",
-		"spec.template.spec.containers[name=broker].readinessProbe.exec by intruder",
-		"spec.template.spec.containers[name=broker].volumeMounts[mountPath=/cfg].readOnly by intruder",
-		"spec.template.spec.containers[name=broker].volumeMounts[mountPath=/cfg].subPath by intruder",
+		"spec.template.spec.containers[name=\"broker\"].env[name=\"A\"].valueFrom by intruder",
+		"spec.template.spec.containers[name=\"broker\"].lifecycle by intruder",
+		"spec.template.spec.containers[name=\"broker\"].livenessProbe by intruder",
+		"spec.template.spec.containers[name=\"broker\"].readinessProbe.exec by intruder",
+		"spec.template.spec.containers[name=\"broker\"].volumeMounts[mountPath=\"/cfg\"].readOnly by intruder",
+		"spec.template.spec.containers[name=\"broker\"].volumeMounts[mountPath=\"/cfg\"].subPath by intruder",
 		"spec.template.spec.dnsConfig by intruder",
-		"spec.template.spec.hostAliases[ip=10.0.0.1] by intruder",
+		"spec.template.spec.hostAliases[ip=\"10.0.0.1\"] by intruder",
 		"spec.template.spec.hostIPC by intruder",
 		"spec.template.spec.hostNetwork by intruder",
 		"spec.template.spec.hostPID by intruder",
 		"spec.template.spec.shareProcessNamespace by intruder",
-		"spec.template.spec.volumes[name=cfg].configMap.items by intruder",
+		"spec.template.spec.volumes[name=\"cfg\"].configMap.items by intruder",
 	}
 	gotDisplays := foreignDisplays(got)
 	slices.Sort(gotDisplays)
@@ -203,8 +203,8 @@ func TestFindForeignTemplateFieldsCoversAnyPodSpecField(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{
-		"spec.template.spec.containers[name=broker].ports[containerPort=9999,protocol=TCP] by intruder",
-		"spec.template.spec.imagePullSecrets[name=stolen] by intruder",
+		"spec.template.spec.containers[name=\"broker\"].ports[containerPort=9999,protocol=\"TCP\"] by intruder",
+		"spec.template.spec.imagePullSecrets[name=\"stolen\"] by intruder",
 		"spec.template.spec.nodeSelector by intruder",
 		"spec.template.spec.tolerations by intruder",
 	}
@@ -285,9 +285,9 @@ func TestFindForeignTemplateFieldsRejectsBadFieldsV1(t *testing.T) {
 
 func TestDisplayFieldsV1Path(t *testing.T) {
 	for path, want := range map[string]string{
-		`f:spec|f:template|f:spec|f:containers|k:{"name":"X"}|f:env|k:{"name":"Y"}`:                "spec.template.spec.containers[name=X].env[name=Y]",
-		`f:spec|f:template|f:spec|f:containers|k:{"name":"X"}|f:volumeMounts|k:{"mountPath":"/x"}`: "spec.template.spec.containers[name=X].volumeMounts[mountPath=/x]",
-		`f:spec|f:ports|k:{"containerPort":80,"protocol":"TCP"}`:                                   "spec.ports[containerPort=80,protocol=TCP]",
+		`f:spec|f:template|f:spec|f:containers|k:{"name":"X"}|f:env|k:{"name":"Y"}`:                "spec.template.spec.containers[name=\"X\"].env[name=\"Y\"]",
+		`f:spec|f:template|f:spec|f:containers|k:{"name":"X"}|f:volumeMounts|k:{"mountPath":"/x"}`: "spec.template.spec.containers[name=\"X\"].volumeMounts[mountPath=\"/x\"]",
+		`f:spec|f:ports|k:{"containerPort":80,"protocol":"TCP"}`:                                   "spec.ports[containerPort=80,protocol=\"TCP\"]",
 	} {
 		if got := displayFieldsV1Path(strings.Split(path, "|")); got != want {
 			t.Errorf("displayFieldsV1Path(%s) = %q, want %q", path, got, want)
@@ -483,6 +483,10 @@ func TestForeignFieldRankPutsHostileFieldsFirst(t *testing.T) {
 		foreignPath(`f:hostPID`),
 		foreignPath(`f:volumes`, `k:{"name":"v"}`),
 		foreignPath(`f:containers`, `k:{"name":"zzz"}`),
+		foreignPath(`f:containers`, broker, `f:lifecycle`),
+		foreignPath(`f:containers`, broker, `f:livenessProbe`, `f:exec`),
+		foreignPath(`f:containers`, broker, `f:livenessProbe`, `f:periodSeconds`),
+		foreignPath(`f:hostAliases`),
 	}
 	sortForeignFields(fields)
 	var got []string
@@ -490,14 +494,18 @@ func TestForeignFieldRankPutsHostileFieldsFirst(t *testing.T) {
 		got = append(got, f.display())
 	}
 	want := []string{
-		"spec.template.spec.containers[name=zzz]",
-		"spec.template.spec.volumes[name=v]",
+		"spec.template.spec.containers[name=\"broker\"].lifecycle",
+		"spec.template.spec.containers[name=\"broker\"].livenessProbe.exec",
+		"spec.template.spec.containers[name=\"zzz\"]",
+		"spec.template.spec.volumes[name=\"v\"]",
+		"spec.template.spec.hostAliases",
 		"spec.template.spec.hostPID",
 		"spec.template.spec.securityContext",
-		"spec.template.spec.containers[name=broker].env[name=A]",
-		"spec.template.spec.containers[name=broker].volumeMounts[mountPath=/x]",
+		"spec.template.spec.containers[name=\"broker\"].env[name=\"A\"]",
+		"spec.template.spec.containers[name=\"broker\"].volumeMounts[mountPath=\"/x\"]",
 		"spec.template.spec.nodeSelector",
 		"spec.paused",
+		"spec.template.spec.containers[name=\"broker\"].livenessProbe.periodSeconds",
 		"spec.template.spec.priorityClassName",
 		"spec.template.metadata.labels.aaa",
 	}

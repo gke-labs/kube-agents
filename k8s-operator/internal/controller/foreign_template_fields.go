@@ -49,8 +49,9 @@ import (
 // the pod template survives every reconcile. On the Deployments that hold or
 // broker credentials that is a way around the CR. After each apply the live
 // object's managedFields are read, and every in-scope field owned only by
-// another manager is reported: one Warning Event per field while it stays,
-// and the ForeignPodTemplateFields condition on the PlatformAgent. Nothing is
+// another manager is reported: one Warning Event per Deployment when its
+// findings gain a field, and the ForeignPodTemplateFields condition on the
+// PlatformAgent. Nothing is
 // patched or removed, and Ready and the phase are untouched; a person removes
 // the field. A field the operator's apply also owns is the operator's.
 const (
@@ -61,12 +62,15 @@ const (
 	foreignTemplateFieldsConditionType = "ForeignPodTemplateFields"
 
 	// reasonForeignFieldFound is the condition's reason and the reason of the
-	// Event each finding writes.
+	// Event a Deployment writes when its findings gain a field.
 	reasonForeignFieldFound = "ForeignFieldFound"
 
-	// foreignFieldMessageMax bounds the condition's message, as
-	// profileNamespaceMessageMax does.
+	// foreignFieldMessageMax bounds the condition's and the Event's message,
+	// as profileNamespaceMessageMax does, and foreignFieldEntryMax each field
+	// named in them.
 	foreignFieldMessageMax = 1024
+	foreignFieldEntryMax   = 200
+	truncationMark         = "..."
 
 	// The fieldsV1 element prefixes this file reads: a struct field, a list
 	// entry by its key fields, a set member by value, a list entry by index,
@@ -202,7 +206,7 @@ func displayFieldsV1Path(path []string) string {
 			sort.Strings(names)
 			parts := make([]string, 0, len(names))
 			for _, k := range names {
-				parts = append(parts, fmt.Sprintf("%s=%v", k, keys[k]))
+				parts = append(parts, k+"="+displayKeyValue(keys[k]))
 			}
 			b.WriteString("[" + strings.Join(parts, ",") + "]")
 		default:
@@ -210,6 +214,35 @@ func displayFieldsV1Path(path []string) string {
 		}
 	}
 	return b.String()
+}
+
+// displayKeyValue prints a list key's value for display: a string quoted, so
+// a name holding "; ..." cannot pass for another entry in a joined list.
+func displayKeyValue(v any) string {
+	if s, ok := v.(string); ok {
+		return strconv.Quote(s)
+	}
+	return fmt.Sprint(v)
+}
+
+// boundedDisplay is display cut to foreignFieldEntryMax bytes on a rune
+// boundary: a list key can be as long as its writer likes, and one long
+// entry must not fill the Event or the condition.
+func (f foreignField) boundedDisplay() string {
+	return truncateOnRune(f.display(), foreignFieldEntryMax)
+}
+
+// truncateOnRune cuts s to at most max bytes on a rune boundary, marking a
+// cut with an ellipsis.
+func truncateOnRune(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	cut := max - len(truncationMark)
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + truncationMark
 }
 
 // parseFieldsV1Key decodes a k:{...} element into its key fields.
@@ -621,9 +654,11 @@ func imagePullPolicyDefault(image string) corev1.PullPolicy {
 
 // foreignFieldRank orders findings hostile-first, so a reader, and the
 // bounded Event and condition messages, see a sidecar or a hostPath before a
-// pile of labels: containers (and what runs in them), volumes, host
-// namespaces, security context and service account, env, mounts, scheduling,
-// spec.paused, everything else, then template metadata.
+// pile of env vars or labels: containers and what runs in them (image,
+// command, args, lifecycle hooks, a probe's exec, ports, restartPolicy);
+// volumes; host settings (host namespaces, hostAliases, DNS); security
+// context and service account; env; mounts; scheduling; spec.paused;
+// everything else; then template metadata.
 func foreignFieldRank(path []string) int {
 	if slices.Equal(path, fieldsV1PausedPath) {
 		return foreignRankPaused
@@ -638,6 +673,9 @@ func foreignFieldRank(path []string) int {
 	rel := path[n:]
 	if slices.Contains(foreignContainerListFields, rel[0]) {
 		if len(rel) <= 2 {
+			return foreignRankContainer
+		}
+		if slices.Contains(containerProbeFields, rel[2]) && (len(rel) == 3 || rel[3] == probeExecField) {
 			return foreignRankContainer
 		}
 		if rank, ok := foreignContainerFieldRanks[rel[2]]; ok {
@@ -666,8 +704,11 @@ const (
 
 var (
 	foreignContainerListFields = []string{"f:containers", "f:initContainers", "f:ephemeralContainers"}
+	// probeExecField is a probe's command, which runs in the container.
+	probeExecField             = "f:exec"
 	foreignContainerFieldRanks = map[string]int{
 		"f:image": foreignRankContainer, "f:command": foreignRankContainer, "f:args": foreignRankContainer,
+		"f:lifecycle": foreignRankContainer, "f:ports": foreignRankContainer, "f:restartPolicy": foreignRankContainer,
 		"f:securityContext": foreignRankPrivilege,
 		"f:env":             foreignRankEnv, "f:envFrom": foreignRankEnv,
 		"f:volumeMounts": foreignRankMount, "f:volumeDevices": foreignRankMount,
@@ -676,6 +717,7 @@ var (
 		"f:volumes":     foreignRankVolume,
 		"f:hostNetwork": foreignRankHost, "f:hostPID": foreignRankHost, "f:hostIPC": foreignRankHost,
 		"f:shareProcessNamespace": foreignRankHost, "f:hostUsers": foreignRankHost,
+		"f:hostAliases": foreignRankHost, "f:dnsConfig": foreignRankHost, "f:dnsPolicy": foreignRankHost,
 		"f:securityContext": foreignRankPrivilege, "f:serviceAccountName": foreignRankPrivilege,
 		"f:serviceAccount": foreignRankPrivilege, "f:automountServiceAccountToken": foreignRankPrivilege,
 		"f:nodeName": foreignRankScheduling, "f:nodeSelector": foreignRankScheduling, "f:affinity": foreignRankScheduling,
@@ -701,7 +743,7 @@ func describeForeignFields(prefix string, fields []foreignField, room int) strin
 	var b strings.Builder
 	b.WriteString(prefix)
 	for i, f := range fields {
-		entry := fmt.Sprintf("%s (field manager %s)", f.display(), quoteManagers(f.managers))
+		entry := fmt.Sprintf("%s (field manager %s)", f.boundedDisplay(), quoteManagers(f.managers))
 		if i > 0 {
 			entry = "; " + entry
 		}
@@ -816,8 +858,8 @@ func (r *PlatformAgentReconciler) reportForeignTemplateFields(ctx context.Contex
 	if len(fresh) > 0 {
 		sortForeignFields(fresh)
 		advice := foreignFieldAdvice(agent, dep)
-		r.recordEvent(agent, corev1.EventTypeWarning, reasonForeignFieldFound,
-			describeForeignFields(fmt.Sprintf("Deployment %s/%s has %d new field(s) another manager added, reported and kept: ", dep.Namespace, dep.Name, len(fresh)), fresh, len(advice)+1)+"."+advice)
+		msg := describeForeignFields(fmt.Sprintf("Deployment %s/%s has %d new field(s) another manager added, reported and kept: ", dep.Namespace, dep.Name, len(fresh)), fresh, len(advice)+1) + "." + advice
+		r.recordEvent(agent, corev1.EventTypeWarning, reasonForeignFieldFound, truncateOnRune(msg, foreignFieldMessageMax))
 	}
 	if len(present) == 0 {
 		delete(mem.reported, depKey)
@@ -913,7 +955,7 @@ func (c *foreignTemplateFields) message() string {
 	var b strings.Builder
 	b.WriteString("Fields another manager added, reported and kept: ")
 	for i, r := range recs {
-		entry := fmt.Sprintf("Deployment %s %s (field manager %s)", r.deployment, r.field.display(), quoteManagers(r.field.managers))
+		entry := fmt.Sprintf("Deployment %s %s (field manager %s)", r.deployment, r.field.boundedDisplay(), quoteManagers(r.field.managers))
 		if i > 0 {
 			entry = "; " + entry
 		}
