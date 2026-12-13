@@ -129,7 +129,10 @@ spec:
                     - projectId
                   type: object
                 concurrency:
-                  description: Concurrency is the most pods this profile runs at once.
+                  description: |-
+                    Concurrency is the most tasks of one kind this profile runs at once,
+                    across its tiers. Top-level tasks and delegated children are each held
+                    to it, so the profile can run this many of each at the same time.
                   format: int32
                   minimum: 1
                   type: integer

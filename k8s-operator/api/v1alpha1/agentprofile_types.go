@@ -154,7 +154,9 @@ type AgentProfileSpec struct {
 	// +optional
 	QueueTimeoutSeconds int32 `json:"queueTimeoutSeconds,omitempty"`
 
-	// Concurrency is the most pods this profile runs at once.
+	// Concurrency is the most tasks of one kind this profile runs at once,
+	// across its tiers. Top-level tasks and delegated children are each held
+	// to it, so the profile can run this many of each at the same time.
 	// +kubebuilder:validation:Minimum=1
 	// +required
 	Concurrency int32 `json:"concurrency"`
