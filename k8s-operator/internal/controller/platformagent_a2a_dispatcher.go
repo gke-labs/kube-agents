@@ -42,6 +42,7 @@ import (
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
@@ -1123,6 +1124,18 @@ func (r *PlatformAgentReconciler) reconcileA2ADispatcherDraining(ctx context.Con
 // since a step after the Jobs Role failing doesn't undo what the pass did to
 // it.
 func (r *PlatformAgentReconciler) reconcileA2ADispatcherWithJobMode(ctx context.Context, agent *agentv1alpha1.PlatformAgent, profiles []agentv1alpha1.AgentProfile, profileNamespaceReady bool, draining []a2aDispatchProfile, supervisorForm string) (jobModeVerdict *metav1.Condition, profileErr error, err error) {
+	return r.reconcileA2ADispatcherHolding(ctx, agent, profiles, profileNamespaceReady, false, draining, supervisorForm)
+}
+
+// reconcileA2ADispatcherHolding is reconcileA2ADispatcherWithJobMode for a
+// pass that may have dropped bound profiles only because the profile
+// namespace read absent (holdConfig, reconcileA2AStack's). Such a pass holds
+// what is there: the not-ready gate below already keeps the pools, their CA
+// bundle and the profile namespace's Roles, and an applied dispatch config
+// that lists live profiles is left as it is rather than rewritten without
+// them (gke-labs/kube-agents#9533). The pass after the namespace is back
+// renders it from the profiles again.
+func (r *PlatformAgentReconciler) reconcileA2ADispatcherHolding(ctx context.Context, agent *agentv1alpha1.PlatformAgent, profiles []agentv1alpha1.AgentProfile, profileNamespaceReady, holdConfig bool, draining []a2aDispatchProfile, supervisorForm string) (jobModeVerdict *metav1.Condition, profileErr error, err error) {
 	// Past the size one identity-map shard can carry, the map leaves the
 	// dispatcher's entry out, so it is torn down as though switched off; the
 	// DispatcherCeiling condition says why (gke-labs/kube-agents#5381). The
@@ -1325,6 +1338,19 @@ func (r *PlatformAgentReconciler) reconcileA2ADispatcherWithJobMode(ctx context.
 		// The fence before the pod whose listener it guards.
 		buildA2ADispatcherNetworkPolicy(agent),
 		dispatcher,
+	}
+	if holdConfig && !profileNamespaceReady {
+		// Only a config that lists live profiles has any to drop; an absent
+		// one, or one listing only draining profiles, is written as rendered.
+		live, err := r.dispatchConfigLiveProfiles(ctx, agent)
+		if err != nil {
+			return jobModeVerdict, nil, err
+		}
+		if len(live) > 0 {
+			owned = slices.DeleteFunc(owned, func(obj client.Object) bool { return obj == cm })
+			logf.FromContext(ctx).Info("profile namespace not ready; holding the applied dispatch config and its profiles rather than rewriting it without them",
+				"configmap", cm.Name, "namespace", profileNamespaceName(agent))
+		}
 	}
 	for _, obj := range owned {
 		if err := ctrl.SetControllerReference(agent, obj, r.Scheme); err != nil {
