@@ -112,6 +112,37 @@ class ShortenedPhraseMisses(unittest.TestCase):
         )
         self.assertEqual([m[2] for m in validator.shortened_phrase_misses(wrong)], ["seeded-token.deployment-token-sidecar"])
 
+    def test_the_example_is_the_id_shortened_least(self):
+        """With no slug named, the message shows the id that keeps the most, not the first slug's."""
+        spec = _case(_shadow(required_finding_phrases=["poddisruptionbudget-pinned-batch-runner"]))
+        ((*_, derived, stored),) = validator.shortened_phrase_misses(spec)
+        shortest = min(
+            (d for _, d, _ in validator._fixture_finding_ids("obtainability-audit", ["readiness-drain-blocked"]) if "pinned-batch-runner" in d),
+            key=len,
+        )
+        self.assertEqual(derived, shortest)
+        self.assertIn("poddisruptionbudget-pinned-batch-", stored)
+
+    def test_a_fragment_set_naming_its_own_slug_is_held_to_that_slug(self):
+        """Its own slug, not the one the required phrases name: cut under it, so reported."""
+        spec = _case(
+            {
+                "type": "audit_report_stored",
+                "audit": "compliance-audit",
+                "required_finding_phrases": ["default-sa-automount."],
+                "finding": {"id_contains": ["wi-gsa-iam-binding-unverifiable.", "seeded-token.deployment-token-sidecar"]},
+            },
+            ("declared-token-workload",),
+        )
+        self.assertEqual([m[1] for m in validator.shortened_phrase_misses(spec)], ["finding.id_contains"])
+
+    def test_the_longest_pool_project_is_what_the_check_derives_with(self):
+        """A cut that a three-digit project makes and a one-digit one doesn't."""
+        spec = _case({"type": "audit_report_stored", "audit": "obtainability-audit", "finding": {"id_contains": ["blocking-pdb.", "us-central1"]}})
+        self.assertEqual(len(validator.shortened_phrase_misses(spec)), 1)
+        with mock.patch.object(validator, "LONGEST_POOL_PROJECT", "kube-agents-evals-1"):
+            self.assertEqual(validator.shortened_phrase_misses(spec), [])
+
     def test_a_phrase_field_of_the_wrong_shape_is_left_to_the_field_check(self):
         for bad in (5, True, "blocking-pdb.", {"a": 1}):
             spec = _case(_shadow(required_finding_phrases=bad, forbidden_finding_phrases=bad, finding={"id_contains": bad}))

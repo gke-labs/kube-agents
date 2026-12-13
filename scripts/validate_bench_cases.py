@@ -1570,7 +1570,10 @@ def shortened_phrase_misses(spec: Any) -> list[tuple[str, str, str, str, str]]:
             pool = triples if own or not named else [t for t in triples if t[0] in named]
             whole = [(d, st) for _, d, st in pool if all(f in d for f in fragments)]
             if whole and not any(all(f in st for f in fragments) for _, _, st in pool):
-                misses.append((entry_name, field, " + ".join(fragments), whole[0][0], whole[0][1]))
+                # The example the message shows: the id shortened least, so the part it
+                # keeps is the most the entry could name, not a long slug's harder cut.
+                derived, stored = min(whole, key=lambda pair: (len(pair[0]), pair[0]))
+                misses.append((entry_name, field, " + ".join(fragments), derived, stored))
     return misses
 
 
