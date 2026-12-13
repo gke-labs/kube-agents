@@ -1090,6 +1090,59 @@ class PreflightDecisionTest(unittest.TestCase):
             for key in ("pods", "requestsEphemeral", "limitsEphemeral"):
                 self.assertEqual(got[key], base[key], key)
 
+    def test_autopilot_sidecar_and_shell_overrides_clamp_without_false_refusal(self) -> None:
+        """On Autopilot medium/fleet, agentAPIAuth and shellSandbox overrides are
+        refused against the Standard row (matching the operator), lower unset
+        requests to a lower limit, and clamp an unset CPU request to the 1 GiB/vCPU
+        Autopilot band floor."""
+        autopilot = ["--api-versions", _AUTOPILOT_API]
+        mi = 1024**2
+        gi = 1024**3
+        medium_on = self._without_publisher([f"{_SIZING_VALUE}=medium"], extra_args=autopilot)
+        fleet_on = self._without_publisher([f"{_SIZING_VALUE}=fleet"], extra_args=autopilot)
+
+        # agentAPIAuth on medium Autopilot: limits.memory=1Gi is >= Standard 384Mi
+        # (admitted), lowers request 2Gi -> 1Gi and limit 4Gi -> 1Gi, keeps 500m CPU.
+        aa_med_lim = self._without_publisher(
+            [f"{_SIZING_VALUE}=medium", f"{_AA_VALUE}.limits.memory=1Gi"], extra_args=autopilot,
+        )
+        self.assertEqual(aa_med_lim["requestsMemory"] - medium_on["requestsMemory"], -1 * gi)
+        self.assertEqual(aa_med_lim["limitsMemory"] - medium_on["limitsMemory"], -3 * gi)
+        self.assertEqual(aa_med_lim["requestsCpu"], medium_on["requestsCpu"])
+
+        # shellSandbox on medium Autopilot: limits.memory=1Gi is >= Standard 512Mi
+        # (admitted), lowers request 2Gi -> 1Gi and limit 2Gi -> 1Gi, keeps 500m CPU.
+        sh_med_lim = self._without_publisher(
+            [f"{_SIZING_VALUE}=medium", f"{_SHELL_VALUE}.limits.memory=1Gi"], extra_args=autopilot,
+        )
+        self.assertEqual(sh_med_lim["requestsMemory"] - medium_on["requestsMemory"], -1 * gi)
+        self.assertEqual(sh_med_lim["limitsMemory"] - medium_on["limitsMemory"], -1 * gi)
+        self.assertEqual(sh_med_lim["requestsCpu"], medium_on["requestsCpu"])
+
+        # fleet Autopilot: requests.memory=512Mi clamps unset CPU request 1000m -> 500m.
+        aa_fleet_req = self._without_publisher(
+            [f"{_SIZING_VALUE}=fleet", f"{_AA_VALUE}.requests.memory=512Mi"], extra_args=autopilot,
+        )
+        self.assertEqual(aa_fleet_req["requestsMemory"] - fleet_on["requestsMemory"], 512 * mi - 4 * gi)
+        self.assertEqual(aa_fleet_req["requestsCpu"] - fleet_on["requestsCpu"], -500)
+
+        sh_fleet_req = self._without_publisher(
+            [f"{_SIZING_VALUE}=fleet", f"{_SHELL_VALUE}.requests.memory=512Mi"], extra_args=autopilot,
+        )
+        self.assertEqual(sh_fleet_req["requestsMemory"] - fleet_on["requestsMemory"], 512 * mi - 4 * gi)
+        self.assertEqual(sh_fleet_req["requestsCpu"] - fleet_on["requestsCpu"], -500)
+
+        # Still refused when limit is below the Standard default request (384Mi / 512Mi):
+        # falls back to the full fleet Autopilot row.
+        aa_refused = self._without_publisher(
+            [f"{_SIZING_VALUE}=fleet", f"{_AA_VALUE}.limits.memory=256Mi"], extra_args=autopilot,
+        )
+        self.assertEqual(aa_refused, fleet_on)
+        sh_refused = self._without_publisher(
+            [f"{_SIZING_VALUE}=fleet", f"{_SHELL_VALUE}.limits.memory=256Mi"], extra_args=autopilot,
+        )
+        self.assertEqual(sh_refused, fleet_on)
+
     def test_agent_api_auth_memory_limit_override_moves_only_that_total(self) -> None:
         """The field's use case (#2648): raising the sidecar's memory limit is counted,
         so a namespace ResourceQuota sized to the preflight is not passed and then
