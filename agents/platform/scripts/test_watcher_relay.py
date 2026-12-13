@@ -8,6 +8,7 @@ only the connections are pointed at the fakes and the token is fixed.
 
 import http.client
 import json
+import select
 import socket
 import threading
 import time
@@ -81,6 +82,10 @@ class WatcherRelayOverTheSocketTest(unittest.TestCase):
         self.truncate_content_length = False
         self.slow_chunk_delay_s = 0.0
         self.stream_unread = False
+        self.idle_watch = False
+        self.idle_watch_closed = threading.Event()
+        self.idle_watch_release = threading.Event()
+        self.addCleanup(self.idle_watch_release.set)
         # The fake API server takes the request and closes with no status line.
         self.close_before_status = False
 
@@ -136,6 +141,23 @@ class WatcherRelayOverTheSocketTest(unittest.TestCase):
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Transfer-Encoding", "chunked")
                     self.end_headers()
+                    if owner.idle_watch:
+                        line = json.dumps({"type": "ADDED", "object": {"metadata": {"name": "e1"}}}).encode() + b"\n"
+                        self.wfile.write(b"%x\r\n%s\r\n" % (len(line), line))
+                        self.wfile.flush()
+                        poller = select.poll()
+                        fd = self.connection.fileno()
+                        poller.register(fd, select.POLLIN | select.POLLHUP | select.POLLERR)
+                        while not owner.idle_watch_release.is_set():
+                            ready = dict(poller.poll(50)).get(fd, 0)
+                            if ready & (select.POLLHUP | select.POLLERR):
+                                owner.idle_watch_closed.set()
+                                return
+                            if ready & select.POLLIN:
+                                if not self.connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT):
+                                    owner.idle_watch_closed.set()
+                                    return
+                        return
                     for name in ("e1", "e2"):
                         line = json.dumps({"type": "ADDED", "object": {"metadata": {"name": name}}}).encode() + b"\n"
                         self.wfile.write(b"%x\r\n%s\r\n" % (len(line), line))
@@ -436,6 +458,91 @@ class WatcherRelayOverTheSocketTest(unittest.TestCase):
         self.assertFalse(any("Traceback" in line for line in logs.output), logs.output)
         self.assertTrue(any("watcher k8s forwarded" in line for line in logs.output), logs.output)
         self.assertIn(("kagents-dev", "us-east4", "fleet-a"), CredentialProxyHandler.watcher_endpoints)
+
+    def test_an_idle_watch_closes_promptly_when_the_downstream_watcher_disconnects(self):
+        # When a watcher drops an idle watch stream (for example during a pod
+        # restart), the broker must detect the closed downstream socket and
+        # close the upstream API server connection promptly rather than pinning
+        # the handler thread until WATCHER_WATCH_READ_TIMEOUT_S.
+        self.idle_watch = True
+        path = "/v1/k8s/kagents-dev/us-east4/fleet-a/api/v1/events?watch=true"
+        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+            connection = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=10)
+            connection.request("GET", path, headers={"Authorization": "Bearer watcher-token"})
+            response = connection.getresponse()
+            self.assertEqual(response.status, 200)
+            first = response.readline()
+            self.assertEqual(json.loads(first)["object"]["metadata"]["name"], "e1")
+            response.close()
+            connection.close()
+            self.assertTrue(
+                self.idle_watch_closed.wait(timeout=CLOSE_WAIT_S),
+                "broker did not close the upstream watch connection after downstream disconnect",
+            )
+            time.sleep(SETTLE_S)
+        self.assertFalse(any("upstream failed" in line for line in logs.output), logs.output)
+        self.assertFalse(any("upstream timeout" in line for line in logs.output), logs.output)
+        self.assertIn(("kagents-dev", "us-east4", "fleet-a"), CredentialProxyHandler.watcher_endpoints)
+
+    def test_a_watch_keeps_streaming_across_idle_poll_timeouts(self):
+        # An active watch whose idle gap exceeds WATCHER_WATCH_POLL_INTERVAL_S
+        # wakes to poll the downstream socket, sees the peer is still connected,
+        # and delivers the remaining chunked events cleanly.
+        with mock.patch.object(credential_proxy, "WATCHER_WATCH_POLL_INTERVAL_S", EVENT_GAP_S / 4):
+            connection = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=10)
+            try:
+                connection.request(
+                    "GET",
+                    "/v1/k8s/kagents-dev/us-east4/fleet-a/api/v1/events?watch=true",
+                    headers={"Authorization": "Bearer watcher-token"},
+                )
+                response = connection.getresponse()
+                self.assertEqual(response.status, 200)
+                body = response.read()
+                self.assertEqual(
+                    ["e1", "e2"],
+                    [json.loads(line)["object"]["metadata"]["name"] for line in body.splitlines()],
+                )
+            finally:
+                connection.close()
+
+    def test_an_idle_watch_honours_read_timeout_and_max_duration(self):
+        # _wait_for_watch_read owns idle deadline enforcement in Python, so
+        # both WATCHER_WATCH_READ_TIMEOUT_S (logs upstream timeout) and
+        # WATCHER_WATCH_MAX_S (closes cleanly) must still cut an idle watch.
+        path = "/v1/k8s/kagents-dev/us-east4/fleet-a/api/v1/events?watch=true"
+        for label, overrides, expect_timeout_log in (
+            (
+                "read timeout",
+                {"WATCHER_WATCH_POLL_INTERVAL_S": 0.05, "WATCHER_WATCH_READ_TIMEOUT_S": 0.15},
+                True,
+            ),
+            (
+                "max duration",
+                {"WATCHER_WATCH_POLL_INTERVAL_S": 0.05, "WATCHER_WATCH_MAX_S": 0.15},
+                False,
+            ),
+        ):
+            with self.subTest(label):
+                self.idle_watch = True
+                self.idle_watch_closed.clear()
+                with mock.patch.multiple(credential_proxy, **overrides):
+                    with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+                        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=5)
+                        try:
+                            connection.request("GET", path, headers={"Authorization": "Bearer watcher-token"})
+                            response = connection.getresponse()
+                            self.assertEqual(response.status, 200)
+                            body = response.read()
+                            self.assertEqual(
+                                ["e1"],
+                                [json.loads(line)["object"]["metadata"]["name"] for line in body.splitlines()],
+                            )
+                            self.assertTrue(self.idle_watch_closed.wait(timeout=CLOSE_WAIT_S))
+                        finally:
+                            connection.close()
+                has_timeout = any("upstream timeout" in line for line in logs.output)
+                self.assertEqual(has_timeout, expect_timeout_log, logs.output)
 
     def test_a_get_carrying_a_body_on_the_cloud_passthrough_announces_its_close(self):
         # The Cloud API passthrough writes its response without _json, and a
