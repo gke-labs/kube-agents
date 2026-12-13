@@ -585,6 +585,10 @@ class BitbucketCloudForge(Forge):
             for reviewer in current.get("reviewers") or []
             if isinstance(reviewer, dict) and translate.actor(reviewer)
         ]
+        if current.get("draft"):
+            # Sent back as it was read, so an update of the text cannot mark a
+            # draft ready.
+            body["draft"] = True
         node = api("PUT", path, body=body)
         return {"proposal": self._proposal(api, repo, node or {})}
 

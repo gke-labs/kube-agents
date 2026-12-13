@@ -1798,8 +1798,8 @@ func a2aInjectNotifyImportLines() string {
 // minted per request by the server in APP (a2aServiceReplySubjects), so
 // nothing in APP holds a grant on a TRUSTED subject. It is APP's only service
 // export, which is what keeps every _R_ reply in APP the project query's.
-// Inert until a TRUSTED user may publish the subject (the gateway's grant
-// ships separately).
+// Inert until a TRUSTED user may publish the subject: the gateway's grant
+// renders only when a planner is named too (gatewayAsksProjectMemory).
 func a2aMemoryProjectExportLines() string {
 	if !a2aCuratorEnabled() {
 		return ""
@@ -8389,6 +8389,8 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 	}
 	withA2ATiersFile(agent, &dep.Spec.Template.Spec, a2aGatewayContainerName)
 	withA2AProfileNamesFile(agent, &dep.Spec.Template.Spec, a2aGatewayContainerName)
+	// The project memory recall's inputs (project_planner.go), only while it runs.
+	withGatewayProjectRecall(agent, &dep.Spec.Template.Spec, a2aGatewayContainerName)
 	// The session-signing seed (platformagent_a2a_sessionsigningkey.go),
 	// mounted for the gateway alone, which signs session turn credentials
 	// with it behind A2A_MINT_RUN_CLAIMS (a2a/gateway/session_credential.go).

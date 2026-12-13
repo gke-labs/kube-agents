@@ -1669,6 +1669,9 @@ CAPABILITY_VERBS_KEY = "verbs"
 CAPABILITY_LABELS_KEY = "labels"
 # The broker's refusal of a label field on a forge with no labels.
 LABELS_UNSUPPORTED_CODE = "LABELS_UNSUPPORTED"
+# The broker's refusal of a `proposal-create` in draft mode whose proposal the
+# forge opened ready for review (`vcs_broker.DRAFT_NOT_MADE_CODE`).
+DRAFT_NOT_MADE_CODE = "DRAFT_NOT_MADE"
 # The JSON line's and the envelope's key for why a store-ledger run could not
 # list its remediation proposals, and so ran with remediation off.
 REMEDIATION_REFUSED_KEY = "remediation_refused"
@@ -1987,12 +1990,13 @@ MAX_EXCERPT_CHARS = 2000
 MAX_COMMAND_CHARS = 2000
 MAX_TEXT_CHARS = 1500
 MAX_NOTE_CHARS = 2000
-# A target's `notes`: what the collector read but could not show, written for
-# the reader and never counted as a coverage gap (`scope_notes`): the GCE
+# A target's `notes`: what the collector read but could not show, or set aside
+# for a lasting reason, written for the reader and never counted as a coverage
+# gap (`scope_notes`): the GCE
 # collector's rotated serial consoles and what its conntrack check could not
 # see, and the networking collector's unmeasured host ranges and undecided
-# `firewall-orphaned-service-rule` rules
-# (docs/designs/fleet-audit-collector-manifest.md).
+# `firewall-orphaned-service-rule` rules, and the compliance collector's
+# §2.14 set aside by a group grant (docs/designs/fleet-audit-collector-manifest.md).
 SCOPE_NOTES_KEY = "notes"
 # The key on `finish`'s JSON line that holds the targets' notes as
 # `{target, note}` objects (`notes_payload`). It is on the line only when a
@@ -18554,6 +18558,11 @@ def open_remediation_pr(
             # without this every later run is refused the same way. Adopt it --
             # but only one this install opened: a person who opened their own
             # pull request from the branch wrote its title and description.
+            # Never the one the broker's draft-mode refusal just reported: this
+            # create opened it, and adopting it would pass the refusal off as a
+            # remediation pull request.
+            if _LAST_REFUSAL.get(repo) == DRAFT_NOT_MADE_CODE:
+                raise
             existing = open_proposal_on(repo, branch)
             if existing is None:
                 raise
