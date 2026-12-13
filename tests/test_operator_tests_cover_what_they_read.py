@@ -28,6 +28,7 @@ _COVERED_READS = {
     "a2a/authcallout/testdata": "a2a/authcallout/testdata/**",
     "a2a/lib/testdata": "a2a/lib/testdata/**",
     "a2a/dispatch/testdata": "a2a/dispatch/testdata/**",
+    "a2a/capability/testdata": "a2a/capability/testdata/**",
     "kube-proxy/testdata": "kube-proxy/testdata/**",
     "tests/scale/kwok/profiles": "tests/scale/kwok/profiles/**",
     "images.json": "images.json",
