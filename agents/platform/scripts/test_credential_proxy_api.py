@@ -3296,7 +3296,8 @@ class GoogleApiRelayCredentialTest(unittest.TestCase):
                 relay.authorization_header()
 
     def test_the_upstream_connection_is_tls_on_443_with_a_bounded_connect(self):
-        connection = credential_proxy.GoogleApiRelay().connection("monitoring.googleapis.com")
+        with mock.patch.dict(os.environ, {}, clear=True):
+            connection = credential_proxy.GoogleApiRelay().connection("monitoring.googleapis.com")
         self.assertIsInstance(connection, http.client.HTTPSConnection)
         self.assertEqual("monitoring.googleapis.com", connection.host)
         self.assertEqual(credential_proxy.API_RELAY_UPSTREAM_PORT, connection.port)
