@@ -3,6 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%231a73e8'/%3E%3Cpath d='M16 6l8.5 5v10L16 26l-8.5-5V11L16 6z' fill='none' stroke='%23fff' stroke-width='2.2'/%3E%3Ccircle cx='16' cy='16' r='3' fill='%23fff'/%3E%3C/svg%3E" />
     <title>kube-agents</title>
     <style>
       :root {
@@ -137,7 +138,10 @@
         color: var(--rail-text);
         font-size: 12px;
         cursor: pointer;
-        padding: 2px 6px;
+        padding: 4px 6px;
+        min-height: 24px;
+        display: inline-flex;
+        align-items: center;
         border-radius: 4px;
       }
 
@@ -337,8 +341,8 @@
         align-items: center;
         justify-content: flex-end;
         flex-wrap: wrap;
-        gap: 6px 10px;
-        padding: 6px 0;
+        gap: 5px 6px;
+        padding: 4px 0;
         min-width: 0;
         flex-shrink: 1;
       }
@@ -391,8 +395,8 @@
         background: var(--bg-surface);
         border: 1px solid var(--border-color);
         border-radius: 6px;
-        padding: 5px 12px;
-        font-size: 12.5px;
+        padding: 4px 9px;
+        font-size: 12px;
         color: var(--text-primary);
         cursor: pointer;
         flex-shrink: 0;
@@ -1136,7 +1140,8 @@
         align-items: center;
         gap: 5px;
         cursor: pointer;
-        padding: 0;
+        padding: 4px 2px;
+        min-height: 24px;
       }
 
       .rail-heading-toggle:hover {
@@ -1269,7 +1274,8 @@
         font-weight: 500;
         color: var(--text-primary);
         cursor: pointer;
-        padding: 1px 2px;
+        padding: 2px 4px;
+        min-height: 24px;
         max-width: 175px;
       }
       .header-reasoning-select {
@@ -1423,6 +1429,62 @@
       body.dense-mode .msg-card {
         padding: 7px 10px;
         gap: 4px;
+      }
+      .md-heading {
+        margin: 10px 0 4px;
+        font-size: 13.5px;
+        font-weight: 700;
+        color: var(--text-primary);
+      }
+      .md-heading:first-child { margin-top: 0; }
+      .md-table-wrap {
+        width: 100%;
+        overflow-x: auto;
+        -webkit-overflow-scrolling: touch;
+        margin: 8px 0;
+        border: 1px solid var(--border-color);
+        border-radius: 6px;
+      }
+      .md-table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 12.5px;
+        text-align: left;
+      }
+      .md-table th,
+      .md-table td {
+        padding: 6px 10px;
+        border-bottom: 1px solid var(--border-subtle);
+        vertical-align: top;
+      }
+      .md-table th {
+        background: #f8f9fa;
+        font-weight: 600;
+        color: var(--text-primary);
+        white-space: nowrap;
+      }
+      .md-table tr:last-child td {
+        border-bottom: none;
+      }
+      .next-step-chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        margin-top: 4px;
+        padding: 4px 10px;
+        border-radius: 999px;
+        border: 1px solid #d2e3fc;
+        background: #f1f6fe;
+        color: #1967d2;
+        font-size: 12px;
+        font-weight: 500;
+        cursor: pointer;
+        text-align: left;
+        max-width: 100%;
+      }
+      .next-step-chip:hover {
+        background: #e8f0fe;
+        border-color: #1a73e8;
       }
 
       /* Day separator and New messages unread divider */
@@ -2060,6 +2122,162 @@
         margin: 0;
         color: var(--text-primary);
       }
+      .mobile-menu-btn {
+        display: none;
+        align-items: center;
+        justify-content: center;
+        width: 34px;
+        height: 34px;
+        border: 1px solid var(--border-color);
+        border-radius: 6px;
+        background: var(--bg-surface);
+        color: var(--text-primary);
+        font-size: 18px;
+        cursor: pointer;
+        flex-shrink: 0;
+      }
+      .mobile-backdrop {
+        display: none;
+      }
+      @media (max-width: 900px) {
+        .active-skills-bar {
+          flex-wrap: nowrap;
+          overflow-x: auto;
+          -webkit-overflow-scrolling: touch;
+          padding-bottom: 6px;
+        }
+        .active-skills-bar > * {
+          flex: 0 0 auto;
+        }
+      }
+      @media (max-width: 768px) {
+        .app {
+          grid-template-columns: minmax(0, 1fr);
+        }
+        .rail {
+          position: fixed;
+          top: 0;
+          left: 0;
+          bottom: 0;
+          width: 260px;
+          z-index: 50;
+          visibility: hidden;
+          transform: translateX(-100%);
+          transition: transform 0.2s ease, visibility 0.2s ease;
+          box-shadow: 0 10px 30px rgba(15, 23, 42, 0.35);
+        }
+        body.rail-open .rail {
+          visibility: visible;
+          transform: translateX(0);
+        }
+        body.rail-open .mobile-backdrop {
+          display: block;
+          position: fixed;
+          inset: 0;
+          background: rgba(15, 23, 42, 0.45);
+          z-index: 45;
+        }
+        .mobile-menu-btn {
+          display: inline-flex;
+        }
+        .topbar {
+          flex-wrap: wrap;
+          gap: 8px;
+          padding: 10px 12px;
+        }
+        .view-head {
+          display: flex;
+          align-items: center;
+          gap: 10px;
+          flex: 1 1 100%;
+          min-width: 0;
+        }
+        .header-actions {
+          flex: 1 1 100%;
+          flex-wrap: nowrap;
+          overflow-x: auto;
+          -webkit-overflow-scrolling: touch;
+          scrollbar-width: none;
+          padding-bottom: 4px;
+          justify-content: flex-start;
+        }
+        .header-actions::-webkit-scrollbar,
+        .active-skills-bar::-webkit-scrollbar,
+        .prompt-chips-bar::-webkit-scrollbar {
+          display: none;
+        }
+        .active-skills-bar,
+        .prompt-chips-bar {
+          scrollbar-width: none;
+        }
+        .header-actions > * {
+          flex: 0 0 auto;
+        }
+        .header-actions .dropdown-menu {
+          position: fixed;
+          top: 94px;
+          right: 12px;
+          z-index: 60;
+        }
+        .insights {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+        .insights .tile {
+          min-width: 0;
+          padding: 8px 10px;
+        }
+        .insights .tile-value {
+          font-size: 14px;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+        }
+        .side-pane:not([hidden]) {
+          position: fixed;
+          inset: 0;
+          z-index: 48;
+          width: 100%;
+          border-left: none;
+        }
+        .prompt-chips-bar {
+          flex-wrap: nowrap;
+          overflow-x: auto;
+          -webkit-overflow-scrolling: touch;
+          padding-bottom: 6px;
+        }
+        .prompt-chips-bar > * {
+          flex: 0 0 auto;
+        }
+        .composer {
+          padding: 8px 10px;
+          gap: 8px;
+        }
+        .input-box {
+          min-height: 40px;
+          padding: 9px 11px;
+          font-size: 13.5px;
+          line-height: 1.35;
+        }
+        .btn-send {
+          height: 40px;
+          padding: 0 14px;
+        }
+        .chat-stream {
+          padding: 10px 10px;
+          gap: 12px;
+        }
+        .message-row {
+          gap: 8px;
+        }
+        .avatar {
+          width: 24px;
+          height: 24px;
+          font-size: 11px;
+        }
+        body.view-thread .insights {
+          display: none;
+        }
+      }
     </style>
   </head>
   <body>
@@ -2229,11 +2447,15 @@
         </div>
       </nav>
 
+      <div class="mobile-backdrop" id="mobile-backdrop"></div>
       <div class="workspace">
         <header class="topbar">
           <div class="view-head">
-            <div class="view-title" id="view-title"># alerts</div>
-            <div class="view-sub" id="view-sub"></div>
+            <button type="button" class="mobile-menu-btn" id="mobile-menu-btn" aria-label="Toggle navigation" aria-expanded="false">&#9776;</button>
+            <div style="min-width: 0; flex: 1;">
+              <h1 class="view-title" id="view-title" style="margin:0;"># alerts</h1>
+              <div class="view-sub" id="view-sub"></div>
+            </div>
           </div>
           <div class="header-actions">
             <div
@@ -2546,7 +2768,7 @@
                   class="input-box"
                   id="prompt-input"
                   rows="1"
-                  placeholder="Ask a question, type @ for agents, $ for skills, or / for commands"
+                  placeholder="Ask a question (@agent, $skill, /cmd)…"
                 ></textarea>
                 <button type="button" class="btn-send" id="btn-send">
                   Send
@@ -2621,7 +2843,7 @@
                   class="input-box"
                   id="side-input"
                   rows="1"
-                  placeholder="Reply in this thread (@ for agents, $ for skills, / for commands)"
+                  placeholder="Reply in thread (@agent, $skill, /cmd)…"
                 ></textarea>
                 <button type="button" class="btn-send" id="side-send">
                   Reply
@@ -4266,11 +4488,29 @@
         return t;
       }
 
+      const DISMISSED_THREADS_KEY = "kube_agents_dismissed_threads_v1";
+      function loadDismissedThreads() {
+        try {
+          const arr = JSON.parse(localStorage.getItem(DISMISSED_THREADS_KEY) || "[]");
+          return new Set(Array.isArray(arr) ? arr.filter((x) => typeof x === "string") : []);
+        } catch (e) {
+          return new Set();
+        }
+      }
+      function saveDismissedThreads(set) {
+        try {
+          localStorage.setItem(DISMISSED_THREADS_KEY, JSON.stringify([...set].slice(-200)));
+        } catch (e) {}
+      }
+      const dismissedThreads = loadDismissedThreads();
+
       // Removes a thread from this list only. The agent's session stays.
       function removeThread(id) {
         const t = findThread(id);
         if (inflight[id] || isThreadBusy(t)) return false;
         threads = threads.filter((item) => item.id !== id);
+        dismissedThreads.add(id);
+        saveDismissedThreads(dismissedThreads);
         delete notices[id];
         if (activeId === id) activeId = threads[0] ? threads[0].id : "";
         saveThreads();
@@ -4855,7 +5095,18 @@
       // link patterns allow (chatLinkURLPattern), and a label never takes in
       // an earlier [ on the line.
       function renderInline(text) {
-        let html = escapeHtml(String(text).replace(/[\u0000\u0001]/g, ""));
+        let html = escapeHtml(String(text).replace(/[\u0000\u0001\u0002]/g, ""));
+        // Extract [next: ...] lines while text is strictly escaped plain text
+        // so inline code/bold/mentions/links cannot break data-next-prompt.
+        const nextChips = [];
+        html = html.replace(/^\[next:\s*([^\n]+?)\]$/gim, (m0, action) => {
+          const trimmed = action.trim();
+          if (!trimmed) return m0;
+          nextChips.push(
+            `<button type="button" class="next-step-chip" data-next-prompt="${trimmed}" title="Fill composer with suggested next step">&#8594; Next: ${trimmed}</button>`,
+          );
+          return `\u0002${nextChips.length - 1}\u0002`;
+        });
         const codeSpans = [];
         html = html.replace(/`([^`\n]+)`/g, (m0, code) => {
           codeSpans.push(code);
@@ -4896,9 +5147,39 @@
           /\u0000(\d+)\u0000/g,
           (m0, i) => `<code>${codeSpans[Number(i)]}</code>`,
         );
+        html = html.replace(/\u0002(\d+)\u0002/g, (m0, i) => nextChips[Number(i)]);
+        const renderTextLines = (rawLines) => {
+          const lines = rawLines.map((line) => {
+            const hm = line.match(/^#{1,4}\s+(.+)$/);
+            if (hm) return `<h4 class="md-heading">${hm[1]}</h4>`;
+            return line;
+          });
+          if (lines.length === 1 && (lines[0].startsWith("<h4 ") || lines[0].startsWith("<button "))) {
+            return lines[0];
+          }
+          return `<p>${lines.join("<br>")}</p>`;
+        };
         return html
           .split(/\n{2,}/)
-          .map((p) => `<p>${p.replace(/\n/g, "<br>")}</p>`)
+          .map((block) => {
+            const rawLines = block.split("\n");
+            const isPipeRow = (l) => /^\s*\|.+\|\s*$/.test(l);
+            const isSepRow = (l) => /^\s*\|[\s:|-]+\|\s*$/.test(l);
+            if (rawLines.length >= 2 && isPipeRow(rawLines[0]) && isSepRow(rawLines[1])) {
+              const splitCells = (l) =>
+                l.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
+              const headers = splitCells(rawLines[0]);
+              let endIdx = 2;
+              while (endIdx < rawLines.length && isPipeRow(rawLines[endIdx])) endIdx++;
+              const bodyRows = rawLines.slice(2, endIdx).map(splitCells);
+              const thead = `<thead><tr>${headers.map((h) => `<th>${h}</th>`).join("")}</tr></thead>`;
+              const tbody = `<tbody>${bodyRows.map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join("")}</tr>`).join("")}</tbody>`;
+              const tableHtml = `<div class="md-table-wrap"><table class="md-table">${thead}${tbody}</table></div>`;
+              const trailing = rawLines.slice(endIdx).filter((l) => l.trim());
+              return trailing.length > 0 ? tableHtml + renderTextLines(trailing) : tableHtml;
+            }
+            return renderTextLines(rawLines);
+          })
           .join("");
       }
 
@@ -5187,6 +5468,14 @@
       let centreLastDay = "";
 
       function appendTo(container, role, text, tag, at, card, meta, msg) {
+        if (
+          (role === "agent" || role === "assistant") &&
+          !card &&
+          typeof text === "string" &&
+          text.trim().toUpperCase() === "[SILENT]"
+        ) {
+          return null;
+        }
         if (card) recordSpecialistFromCard(card);
         const centre = container === $("chat-stream");
         // Rows a turn adds locally (the typed message, the working row, the
@@ -5525,11 +5814,12 @@
                 ? `<span class="thread-dot unread" title="New messages"></span>`
                 : "";
             const title = t.title || "New chat";
+            const shortLabel = shortThreadTitle(title);
             const isPinned = pinnedIds.has(t.id);
             return `
           <div class="thread${onScreen(t.id) ? " active" : ""}">
             <button type="button" class="${classes.join(" ")}" data-thread="${escapeHtml(t.id)}" title="${escapeHtml(title)}">
-              ${dot}<span class="rail-label">${escapeHtml(title)}</span>
+              ${dot}<span class="rail-label">${escapeHtml(shortLabel)}</span>
               <span class="rail-time">${escapeHtml(t.started ? relativeTime(t.updated) : "")}</span>
             </button>
             <button type="button" class="thread-pin${isPinned ? " pinned" : ""}" data-pin="${escapeHtml(t.id)}" title="${isPinned ? "Unpin thread" : "Pin thread"}">${isPinned ? "&#9733;" : "&#9734;"}</button>
@@ -5539,9 +5829,31 @@
           .join("");
       }
 
+      function cleanPreviewText(raw) {
+        return String(raw || "")
+          .replace(/^#{1,6}\s+/gm, "")
+          .replace(/\[([^\]]+)\]\((https?:\/\/[^)]*)\)?/g, "$1")
+          .replace(/`([^`]+)`/g, "$1")
+          .replace(/\*\*([^*]+)\*\*/g, "$1")
+          .replace(/(^|\s)_([^_]+)_(\s|$)/g, "$1$2$3")
+          .replace(/\*\*|__|`/g, "")
+          .replace(/\s+/g, " ")
+          .trim();
+      }
+
+      function shortThreadTitle(raw) {
+        const s = String(raw || "").trim();
+        if (!s) return "New chat";
+        const stripped = s
+          .replace(/^Open a GitOps (?:pull|merge) request (?:in [^\s]+ )?to\s+/i, "PR: ")
+          .replace(/^Please\s+/i, "");
+        return stripped || s;
+      }
+
       function showView(name) {
         $("feed-view").hidden = name !== "feed";
         $("thread-view").hidden = name !== "thread";
+        document.body.classList.toggle("view-thread", name === "thread");
       }
 
       // ---- Channels ----
@@ -5579,7 +5891,7 @@
               ${feedNew.has(p.id) ? `<span class="post-new">new</span>` : ""}
             </div>
             <div class="post-subject${head.muted ? " muted" : ""}">${escapeHtml(head.text)}</div>
-            ${latest ? `<div class="post-reply"><b>Agent:</b> ${escapeHtml(latest)}</div>` : ""}
+            ${latest ? `<div class="post-reply"><b>Agent:</b> ${escapeHtml(cleanPreviewText(latest))}</div>` : ""}
             ${skillRowHtml(p.summary && p.summary.skills, "Skills")}
             <div class="post-foot">
               <button type="button" class="post-open" data-post="${escapeHtml(p.id)}">${escapeHtml(label)}</button>
@@ -6063,8 +6375,10 @@
               undefined,
               meta,
             );
-            replyRow.dataset.fallbackReply = "1";
-            replyRow.dataset.fallbackUserText = text;
+            if (replyRow) {
+              replyRow.dataset.fallbackReply = "1";
+              replyRow.dataset.fallbackUserText = text;
+            }
           }
         }
         updateSideComposer();
@@ -7049,6 +7363,53 @@
           data = await resp.json();
         } catch (e) {
           return;
+        }
+        // Hydrate server-side web-console threads so fresh browsers or mobile
+        // devices see recent console conversations instead of "No threads yet".
+        const serverConsole = (data.sessions || []).filter(
+          (s) => s.kind === "console" && s.id && SESSION_ID_RE.test(s.id),
+        );
+        if (serverConsole.length > 0) {
+          let changed = false;
+          for (const s of serverConsole) {
+            if (dismissedThreads.has(s.id)) continue;
+            const existing = findThread(s.id);
+            const rawSubject =
+              (s.summary && cleanPreviewText(s.summary.subject)) || "";
+            const serverTitle = rawSubject || s.title || "";
+            const serverUpdated = Math.floor(s.last_active || s.started_at || 0);
+            if (!existing) {
+              threads.push(
+                cleanThread({
+                  id: s.id,
+                  title: serverTitle,
+                  updated: serverUpdated || Math.floor(Date.now() / 1000),
+                  started: true,
+                  mark: 0,
+                  markKnown: false,
+                  unread: false,
+                }),
+              );
+              changed = true;
+            } else {
+              const isGenericTitle =
+                !existing.title || /^Web console [a-f0-9]{16,}$/i.test(existing.title);
+              if (isGenericTitle && serverTitle && serverTitle !== existing.title) {
+                existing.title = serverTitle;
+                changed = true;
+              }
+              if (serverUpdated > (existing.updated || 0)) {
+                existing.updated = serverUpdated;
+                changed = true;
+              }
+            }
+          }
+          if (changed) {
+            threads.sort((a, b) => (b.updated || 0) - (a.updated || 0));
+            capThreads();
+            saveThreads();
+            renderThreads();
+          }
         }
         const chats = (data.sessions || []).filter((s) => s.kind === "chat");
         $("chat-section").hidden = chats.length === 0;
@@ -11220,11 +11581,13 @@
           }
         });
 
-        // 4. Incident & Scheduled Posts
+        // 4. Incident & Scheduled Posts (search all loaded posts)
         CHANNEL_NAMES.forEach((name) => {
-          channelPosts[name].slice(0, 20).forEach((p) => {
+          const posts = q ? channelPosts[name] : channelPosts[name].slice(0, 15);
+          posts.forEach((p) => {
             const subj = postSubject(p);
-            if (match(subj, p.id)) {
+            const latest = (p.summary && p.summary.latest) || "";
+            if (match(subj, `${p.id} ${latest}`)) {
               out.push({
                 group: "Incidents & Checks",
                 label: subj,
@@ -11368,6 +11731,44 @@
         chip.addEventListener("click", () =>
           submitMessage(chip.dataset.prompt),
         );
+      });
+      function setMobileRailOpen(open) {
+        document.body.classList.toggle("rail-open", !!open);
+        if ($("mobile-menu-btn")) {
+          $("mobile-menu-btn").setAttribute("aria-expanded", open ? "true" : "false");
+        }
+      }
+      if ($("mobile-menu-btn")) {
+        $("mobile-menu-btn").addEventListener("click", () => {
+          setMobileRailOpen(!document.body.classList.contains("rail-open"));
+        });
+      }
+      if ($("mobile-backdrop")) {
+        $("mobile-backdrop").addEventListener("click", () => {
+          setMobileRailOpen(false);
+        });
+      }
+      document.addEventListener("click", (e) => {
+        if (document.body.classList.contains("rail-open") && e.target.closest(".rail .rail-item, #btn-new-chat")) {
+          setMobileRailOpen(false);
+        }
+        const nextBtn = e.target.closest(".next-step-chip[data-next-prompt]");
+        if (!nextBtn) return;
+        const promptText = nextBtn.dataset.nextPrompt || "";
+        if (!promptText) return;
+        const inp =
+          nextBtn.closest("#side-body") &&
+          $("side-thread") &&
+          !$("side-thread").hidden &&
+          $("side-input") &&
+          !$("side-input").disabled
+            ? $("side-input")
+            : $("prompt-input");
+        if (inp) {
+          inp.value = promptText;
+          inp.focus();
+          inp.dispatchEvent(new Event("input", { bubbles: true }));
+        }
       });
       $("btn-new-chat").addEventListener("click", newChat);
       document.querySelectorAll("[data-channel]").forEach((b) => {
@@ -11862,6 +12263,14 @@
           }
           if (!$("submit-pr-modal").hidden) {
             closeSubmitPRModal();
+            return;
+          }
+          if (!$("export-menu").hidden) {
+            $("export-menu").hidden = true;
+            return;
+          }
+          if (document.body.classList.contains("rail-open")) {
+            setMobileRailOpen(false);
             return;
           }
           if (pane.mode) closeSide();
