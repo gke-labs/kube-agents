@@ -168,7 +168,8 @@ type ScheduledReport struct {
 	// run's result.
 	Source string `json:"source,omitempty"`
 	// Cause is why a run that completed is failed all the same:
-	// scheduledCauseNoStoredReport, or empty. The task's own terminal stays
+	// scheduledCauseNoStoredReport, scheduledCauseNoClusterInScope when the
+	// install's scope holds no cluster, or empty. The task's own terminal stays
 	// completed; the trigger status reply answers failed with Cause as its
 	// reason (handleTriggerStatus). A gateway from before the field ignores
 	// it.
@@ -921,9 +922,14 @@ func (g *Gateway) expectsStoredReport(rec *SessionRecord, ref TaskRef) bool {
 // keeps scheduledCauseNoStoredReport: a scope file that doesn't read or
 // declares no boundary; a resolved document that is missing, not ok, not
 // current for the declaration or older than its bound; a member row whose
-// outcome isn't ok or whose confirmation is stale; no cluster listing; a
-// project in scope the listing doesn't carry; or any listed cluster in a
-// project in scope that exclude.clusters doesn't name.
+// outcome isn't ok or whose confirmation is stale; a carried member that is
+// not otherwise a project in scope (a Metrics Scope number no run named); a
+// count of projects that reaches the cap, where the publisher may have left
+// over-cap members out; no cluster listing; a project in scope the listing
+// doesn't carry or carries from a listing older than the bound; or any
+// listed cluster in a project in scope that exclude.clusters doesn't name.
+// The management project is in scope whatever exclude.projects says
+// (checkTargetScope), so an exclusion never skips it.
 func (g *Gateway) scopeHoldsNoCluster() bool {
 	decl, err := loadScope(g.cfg.ScopeFile)
 	if err != nil || decl == nil || !decl.Present {
@@ -953,16 +959,40 @@ func (g *Gateway) scopeHoldsNoCluster() bool {
 		candidates = append(candidates, r.ID)
 	}
 	slices.Sort(candidates)
-	for _, project := range slices.Compact(candidates) {
+	candidates = slices.Compact(candidates)
+	if len(doc.Carried) > 0 {
+		var carried []struct {
+			ID string `json:"id"`
+		}
+		if json.Unmarshal(doc.Carried, &carried) != nil {
+			return false
+		}
+		for _, c := range carried {
+			if _, found := slices.BinarySearch(candidates, c.ID); !found {
+				return false
+			}
+		}
+	}
+	// The publisher drops over-cap members without a trace, which happens
+	// only once the counted set reaches the cap; with no management project
+	// named its slot is still reserved.
+	counted := len(candidates)
+	if g.cfg.ManagementProject == "" {
+		counted++
+	}
+	if counted >= scopeMaxProjects(decl) {
+		return false
+	}
+	for _, project := range candidates {
 		excluded, err := projectExcluded(project, decl.Exclude.Projects)
 		if err != nil {
 			return false
 		}
-		if excluded || idx.excluded[project] {
+		if project != g.cfg.ManagementProject && (excluded || idx.excluded[project]) {
 			continue
 		}
 		entry, listed := listing[project]
-		if !listed {
+		if !listed || !freshWithin(entry.At, now, idx.bound) {
 			return false
 		}
 		for _, pair := range entry.Clusters {

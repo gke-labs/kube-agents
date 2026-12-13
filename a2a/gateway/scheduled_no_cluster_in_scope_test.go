@@ -28,12 +28,17 @@ type scopeDoc struct {
 	memberCluster []string // a cluster member-b's listing holds
 	memberMissing bool     // member-b's listing is absent
 	noMap         bool     // the `clusters` map was left out
+	listingAgo    time.Duration
+	carried       []string // IDs in the publisher's `carried` key
+	carriedBad    bool     // `carried` isn't a list of rows
+	mgmtCluster   []string // a cluster the management project's listing holds
 }
 
 func (o scopeDoc) render(t *testing.T, decl *scopeDeclaration, now time.Time) string {
 	t.Helper()
 	resolved := now.Add(-o.resolvedAgo).UTC().Format(time.RFC3339)
 	stamp := now.UTC().Format(time.RFC3339)
+	listed := now.Add(-o.listingAgo).UTC().Format(time.RFC3339)
 	outcome := o.memberOutcome
 	if outcome == "" {
 		outcome = "ok"
@@ -51,14 +56,28 @@ func (o scopeDoc) render(t *testing.T, decl *scopeDeclaration, now time.Time) st
 		if o.memberCluster != nil {
 			member = append(member, o.memberCluster)
 		}
+		mgmt := [][]string{}
+		if o.mgmtCluster != nil {
+			mgmt = append(mgmt, o.mgmtCluster)
+		}
 		clusters := map[string]any{
 			"explicit-a":     map[string]any{"at": stamp, "clusters": [][]string{}},
-			scTestManagement: map[string]any{"at": stamp, "clusters": [][]string{}},
+			scTestManagement: map[string]any{"at": stamp, "clusters": mgmt},
 		}
 		if !o.memberMissing {
-			clusters["member-b"] = map[string]any{"at": stamp, "clusters": member}
+			clusters["member-b"] = map[string]any{"at": listed, "clusters": member}
 		}
 		doc["clusters"] = clusters
+	}
+	if o.carried != nil {
+		carried := []any{}
+		for _, id := range o.carried {
+			carried = append(carried, map[string]any{"id": id, "via": []string{"folders/123"}, "outcome": "ok"})
+		}
+		doc["carried"] = carried
+	}
+	if o.carriedBad {
+		doc["carried"] = 5
 	}
 	raw, err := json.Marshal(doc)
 	if err != nil {
@@ -99,7 +118,13 @@ func startScopedReportRig(t *testing.T, scope string, doc func(*scopeDeclaration
 // probe listed. A run's own narrower scope plays no part.
 func TestARunWithNoClusterInScopeIsFailedForThat(t *testing.T) {
 	t.Parallel()
+	// The scope with the management project excluded, and with a cap the
+	// three projects in scope reach or stay under.
+	mgmtExcluded := `{"present":true,"projects":["explicit-a"],"folders":["123"],"exclude":{"projects":["` + scTestManagement + `"]}}`
+	atCap := `{"present":true,"projects":["explicit-a"],"folders":["123"],"maxProjects":3}`
+	underCap := `{"present":true,"projects":["explicit-a"],"folders":["123"],"maxProjects":4}`
 	cases := map[string]struct {
+		scope string
 		doc   scopeDoc
 		tweak func(*SessionRecord)
 		want  string
@@ -112,11 +137,25 @@ func TestARunWithNoClusterInScopeIsFailedForThat(t *testing.T) {
 		"a member that can't be read":         {doc: scopeDoc{memberOutcome: "denied"}, want: scheduledCauseNoStoredReport},
 		"a member no probe has listed":        {doc: scopeDoc{memberMissing: true}, want: scheduledCauseNoStoredReport},
 		"no cluster listing":                  {doc: scopeDoc{noMap: true}, want: scheduledCauseNoStoredReport},
+		"a member's listing two days old":     {doc: scopeDoc{listingAgo: 48 * time.Hour}, want: scheduledCauseNoStoredReport},
+		"an unnamed member carried":           {doc: scopeDoc{carried: []string{"123456789"}}, want: scheduledCauseNoStoredReport},
+		"a carried key that doesn't read":     {doc: scopeDoc{carriedBad: true}, want: scheduledCauseNoStoredReport},
+		"an explicit project carried":         {doc: scopeDoc{carried: []string{"explicit-a"}}, want: scheduledCauseNoClusterInScope},
+		"the management project, excluded, holds a cluster": {
+			scope: mgmtExcluded, doc: scopeDoc{mgmtCluster: []string{"us-east1", "ops"}}, want: scheduledCauseNoStoredReport,
+		},
+		"the management project, excluded, holds none": {scope: mgmtExcluded, want: scheduledCauseNoClusterInScope},
+		"the projects in scope reach the cap":          {scope: atCap, want: scheduledCauseNoStoredReport},
+		"the projects in scope under the cap":          {scope: underCap, want: scheduledCauseNoClusterInScope},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			tr := startScopedReportRig(t, emptyScopeTest, func(d *scopeDeclaration) string { return tc.doc.render(t, d, time.Now()) })
+			scope := tc.scope
+			if scope == "" {
+				scope = emptyScopeTest
+			}
+			tr := startScopedReportRig(t, scope, func(d *scopeDeclaration) string { return tc.doc.render(t, d, time.Now()) })
 			s := goodScheduleSubmit()
 			taskID := runScheduled(t, tr, s, "There was nothing to audit.", tc.tweak)
 			rep := waitForScheduledReport(t, tr.rig, "compliance-audit", taskID, "the record", func(*ScheduledReport) bool { return true })
