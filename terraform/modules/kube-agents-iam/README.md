@@ -11,6 +11,10 @@ module's defaults mirror them: the GSA `kubeagents-platform-gsa` and the namespa
 through `install.env`), the KSA `kubeagents-platform-agent` as a constant in
 `scripts/installer/common.sh` for the dev tooling.
 
+The `service_account_email` output is the GSA's email. `broker_service_account_unique_id` is the
+same account's numeric unique ID: the GSA is the identity the credential broker reaches clusters
+as, and the ID is for a binding that names the account by its ID rather than its email.
+
 By default the module grants the read-only role set (the composition's
 `permission_set = "read-only"`, also the installer's default). Pass `project_roles = []` to grant
 nothing and manage roles yourself — but note the agent fails every GCP call until an
@@ -139,7 +143,8 @@ input plans, with and without `manage_iam_in_projects` (`tftests/billing_export.
 from a declaration, keyed on the project, a container's listed members among them and bound
 nowhere else, the `scoped_pool_max_accounts` refusal and the refusal of an armed pool beside a
 container `scope_container_members` has no entry for
-(`tftests/scoped_pool.tftest.hcl`); the role set is read from the module's own `scope_roles`
+(`tftests/scoped_pool.tftest.hcl`); that `broker_service_account_unique_id` is the agent account's
+`unique_id` and names the same account as `service_account_email` (`tftests/outputs.tftest.hcl`); the role set is read from the module's own `scope_roles`
 rather than spelled out. `make terraform-test` runs them, as the `validate` job in `validate.yml`
 does on every pull request; the suites need the Terraform the Makefile's
 `TERRAFORM_TEST_MIN_VERSION` names, above the floor the module declares for an install. The repository's `tests/test_scope_iam.py` pins what a plan cannot see, the allowlist

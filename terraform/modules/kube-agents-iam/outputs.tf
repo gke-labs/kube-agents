@@ -3,6 +3,15 @@ output "service_account_email" {
   value       = google_service_account.agent.email
 }
 
+output "broker_service_account_unique_id" {
+  description = <<-EOT
+    Numeric unique ID of the created IAM service account, the identity the
+    credential broker reaches clusters as, for a binding that names the
+    account by its ID rather than its email.
+  EOT
+  value       = google_service_account.agent.unique_id
+}
+
 output "agent_project_roles" {
   description = <<-EOT
     Project-level roles actually granted to the agent's own service account.
