@@ -27,6 +27,10 @@ const (
 	gkeProjectsPath  = "/v1/projects/"
 	gkeLocationsPath = "/locations/"
 	gkeClustersPath  = "/clusters/"
+	// gkeClusterFieldsQuery asks the Container API for only the endpoint and
+	// CA fields selectEndpoint reads, omitting nodePools so clusters with
+	// hundreds of node pools stay well under maxClusterResponse.
+	gkeClusterFieldsQuery = "?fields=endpoint,masterAuth/clusterCaCertificate,controlPlaneEndpointsConfig"
 )
 
 var discoverBufPool = sync.Pool{
@@ -123,7 +127,8 @@ func (t *Transport) discover(ctx context.Context, c gkeCluster) (endpoint, error
 	// url.PathEscape returns its input without allocating when no byte needs escaping.
 	u := t.containerAPIURL + gkeProjectsPath + url.PathEscape(c.project) +
 		gkeLocationsPath + url.PathEscape(c.location) +
-		gkeClustersPath + url.PathEscape(c.name)
+		gkeClustersPath + url.PathEscape(c.name) +
+		gkeClusterFieldsQuery
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return endpoint{}, err
