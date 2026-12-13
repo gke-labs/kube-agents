@@ -2,12 +2,12 @@
 """Report a newer release of the tool pins of the image Dockerfiles, with a patch file.
 
 The tools are helm, yq and tofu (`deploy/sandbox/Dockerfile`) and gh
-(`deploy/docker/Dockerfile`). helm, tofu and gh have three `ARG` lines: a
-version and the sha256 of its download for amd64 and for arm64. gh has a
-fourth: the sha256 of the license text that the image ships, which the build
-reads from the source repository at the tag of the version. yq has two: a
-version and the sum of its Go module (the `h1:` hash of a go.sum line), because
-the image build compiles yq from that module for each arch. For each tool, the
+(`deploy/docker/Dockerfile`). gh has three `ARG` lines: a version and the
+sha256 of its download for amd64 and for arm64, plus a fourth: the sha256 of
+the license text that the image ships, which the build reads from the source
+repository at the tag of the version. helm, yq and tofu have two: a version and
+the sum of their Go module (the `h1:` hash of a go.sum line), because the image
+build downloads and compiles each from its Go module. For each tool, the
 report shows:
 
 - the pin;
@@ -30,15 +30,15 @@ Before a pin goes into the patch, the script downloads the release file of each
 arch, computes its sha256, and requires that sum in the checksum file that the
 release publishes. A checksum file has the same origin as its download, so this
 shows a broken download and not a bad release; the cooldown and the person who
-reads the patch are the defence against a bad release. The module of yq is
-the same with other names: the script downloads the zip file of the module from
-the Go module proxy, which is the address that the build reads, computes the
-module sum as Go does, and requires that sum in the answer of the Go checksum
-database for the module at that version. The image build does not read that
-database; this read, when a pin moves, is the one comparison with it. The script
-looks for the line of the module in that answer and does not verify the signed
-tree that follows the lines, so the comparison trusts the host and the https
-transport. A license
+reads the patch are the defence against a bad release. The modules of helm, yq and tofu work the same way: the script downloads the zip
+file of the module from the Go module proxy, which is the address that the
+build reads, computes the module sum as Go does, and requires that sum in the
+answer of the Go checksum database for the module at that version. `yq-builder`
+does not read that database (this read, when a yq pin moves, is the one
+comparison with it), while `helm-builder` and `tofu-builder` also read it when
+updating patched dependencies via `go get`. The script looks for the line of
+the module in that answer and does not verify the signed tree that follows the
+lines, so the comparison trusts the host and the https transport. A license
 text has no published checksum: its sum is the sum of the text at the tag of
 the release, which is the address that the build reads.
 The line changes in the patch only when the text changed, and the person who
@@ -103,9 +103,7 @@ TOOLS = (
         "dockerfile": "deploy/sandbox/Dockerfile",
         "arg": "HELM",
         "repo": "helm/helm",
-        "file": "helm-v{version}-linux-{arch}.tar.gz",
-        "url": "https://get.helm.sh/{file}",
-        "checksums": "{file}.sha256sum",
+        "module": "helm.sh/helm/v3",
     },
     {
         "name": "yq",
@@ -119,9 +117,7 @@ TOOLS = (
         "dockerfile": "deploy/sandbox/Dockerfile",
         "arg": "OPENTOFU",
         "repo": "opentofu/opentofu",
-        "file": "tofu_{version}_linux_{arch}.tar.gz",
-        "url": GITHUB_DOWNLOAD_URL,
-        "checksums": "tofu_{version}_SHA256SUMS",
+        "module": "github.com/opentofu/opentofu",
     },
     {
         "name": "gh",

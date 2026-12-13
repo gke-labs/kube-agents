@@ -25,16 +25,17 @@
 # not optional here. Taking one that is already in the inventory costs nothing
 # and adds no new upstream to mirror.
 #
-# The golang pair is the builder of the yq-builder stage below, the same pin
-# the other Go builder stages of the repository take. Nothing of that stage
-# ships but the one binary it compiles and the license text of its source.
+# The golang pair is the builder of the Go CLI builder stages below, the same
+# pin the other Go builder stages of the repository take. Nothing of those
+# stages ships but the compiled binaries and the license text of their sources.
 ARG PYTHON_IMAGE=python
 ARG PYTHON_VERSION=3.14-slim@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e
 ARG GOLANG_IMAGE=golang
 ARG GOLANG_VERSION=1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1
 # `base` is the start of the image: the python base and the apt layer. The
-# image itself continues from it at the last FROM of this file; the yq-builder
-# stage is between the two, and the image takes two files from it.
+# image itself continues from it at the last FROM of this file; the Go CLI
+# builder stages sit between the two, and the image takes the binaries and
+# licenses from them.
 FROM ${PYTHON_IMAGE}:${PYTHON_VERSION} AS base
 
 # No bytecode caches from any process the container's own environment reaches,
@@ -231,6 +232,135 @@ RUN YQ_MODULE=github.com/mikefarah/yq/v4 && \
         exit 1; \
     fi
 
+# helm, leeway, and tofu are compiled from their pinned Go modules with
+# patched dependency pins (`go get`) so their binaries carry the builder's
+# Go standard library and zero fixable Go module CVEs. Upstream's prebuilt
+# release archives ship older Go stdlib and unpatched indirect dependencies
+# (CVE-2026-78663 in tofu, golang.org/x/net and oras-go/v2 advisories in
+# helm and leeway). Each stage checks the upstream module's `go.mod` and zip
+# against its pinned `h1:` sum with `GOSUMDB=off`, copies the source to a
+# writable directory, bumps only the affected modules (`go get` verified via
+# sum.golang.org), and compiles with `CGO_ENABLED=0` and `-trimpath`.
+FROM --platform=$BUILDPLATFORM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS helm-builder
+ENV GOTOOLCHAIN=local
+ARG HELM_VERSION=3.22.2
+ARG HELM_MODULE_SUM=h1:xLBTac1nqYXxAhQMZvKjwXnHkNUI1VTYgPrntDPsbic=
+ARG HELM_MIN_GO_VERSION=1.27.5
+ARG TARGETOS
+ARG TARGETARCH
+RUN HELM_MODULE=helm.sh/helm/v3 && \
+    export CGO_ENABLED=0 GOOS="${TARGETOS:-linux}" GOARCH="${TARGETARCH:-amd64}" && \
+    MODULE_SUM="$(GOSUMDB=off go mod download -json "${HELM_MODULE}@v${HELM_VERSION}" | tee /dev/stderr | sed -n 's/^[[:space:]]*"Sum": "\([^"]*\)".*$/\1/p')" && \
+    if [ -z "${MODULE_SUM}" ] || [ "${MODULE_SUM}" != "${HELM_MODULE_SUM}" ]; then \
+        echo "the module ${HELM_MODULE}@v${HELM_VERSION} has the sum '${MODULE_SUM}', not HELM_MODULE_SUM (${HELM_MODULE_SUM})" >&2; \
+        exit 1; \
+    fi && \
+    MODULE_CACHE="$(go env GOMODCACHE)" && \
+    if ! cmp -s "${MODULE_CACHE}/cache/download/${HELM_MODULE}/@v/v${HELM_VERSION}.mod" "${MODULE_CACHE}/${HELM_MODULE}@v${HELM_VERSION}/go.mod"; then \
+        echo "the go.mod file the module proxy gave for ${HELM_MODULE}@v${HELM_VERSION} is not the go.mod of the checked module" >&2; \
+        exit 1; \
+    fi && \
+    cp -r "${MODULE_CACHE}/${HELM_MODULE}@v${HELM_VERSION}" /tmp/helm-src && \
+    chmod -R u+w /tmp/helm-src && \
+    mkdir -p /out && \
+    (cd /tmp/helm-src && \
+        for req in golang.org/x/net@v0.62.0 oras.land/oras-go/v2@v2.6.4; do \
+            pkg="${req%@*}"; floor="${req#*@}"; \
+            cur="$(go list -m -f '{{.Version}}' "${pkg}" 2>/dev/null || true)"; \
+            if [ -z "${cur}" ] || [ "$(printf '%s\n%s\n' "${floor#v}" "${cur#v}" | sort -V | head -n1)" != "${floor#v}" ]; then \
+                go get "${req}"; \
+            fi; \
+        done && \
+        go build -trimpath -ldflags="-s -w -X helm.sh/helm/v3/internal/version.version=v${HELM_VERSION} -X helm.sh/helm/v3/internal/version.metadata=" -o /out/helm ./cmd/helm) && \
+    cp /tmp/helm-src/LICENSE /out/LICENSE && \
+    rm -rf /tmp/helm-src && \
+    go version -m /out/helm && \
+    BUILT_GO="$(go version /out/helm | sed -n 's/^.*: go\([0-9][0-9.]*\)$/\1/p')" && \
+    if [ -z "${BUILT_GO}" ] || [ "$(printf '%s\n%s\n' "${HELM_MIN_GO_VERSION}" "${BUILT_GO}" | sort -V | head -n1)" != "${HELM_MIN_GO_VERSION}" ]; then \
+        echo "helm was built with Go '${BUILT_GO}', below the floor ${HELM_MIN_GO_VERSION}: use a GOLANG_IMAGE and GOLANG_VERSION at or above it" >&2; \
+        exit 1; \
+    fi
+
+FROM --platform=$BUILDPLATFORM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS leeway-builder
+ENV GOTOOLCHAIN=local
+ARG LEEWAY_VERSION=0.1.9
+ARG LEEWAY_MODULE_SUM=h1:HDIqqACkRWwiJ5R6yV7bshu5L30Sdjl8zheEnSaaYvM=
+ARG LEEWAY_MIN_GO_VERSION=1.27.5
+ARG TARGETOS
+ARG TARGETARCH
+RUN LEEWAY_MODULE=github.com/go-steer/leeway && \
+    export CGO_ENABLED=0 GOOS="${TARGETOS:-linux}" GOARCH="${TARGETARCH:-amd64}" && \
+    MODULE_SUM="$(GOSUMDB=off go mod download -json "${LEEWAY_MODULE}@v${LEEWAY_VERSION}" | tee /dev/stderr | sed -n 's/^[[:space:]]*"Sum": "\([^"]*\)".*$/\1/p')" && \
+    if [ -z "${MODULE_SUM}" ] || [ "${MODULE_SUM}" != "${LEEWAY_MODULE_SUM}" ]; then \
+        echo "the module ${LEEWAY_MODULE}@v${LEEWAY_VERSION} has the sum '${MODULE_SUM}', not LEEWAY_MODULE_SUM (${LEEWAY_MODULE_SUM})" >&2; \
+        exit 1; \
+    fi && \
+    MODULE_CACHE="$(go env GOMODCACHE)" && \
+    if ! cmp -s "${MODULE_CACHE}/cache/download/${LEEWAY_MODULE}/@v/v${LEEWAY_VERSION}.mod" "${MODULE_CACHE}/${LEEWAY_MODULE}@v${LEEWAY_VERSION}/go.mod"; then \
+        echo "the go.mod file the module proxy gave for ${LEEWAY_MODULE}@v${LEEWAY_VERSION} is not the go.mod of the checked module" >&2; \
+        exit 1; \
+    fi && \
+    cp -r "${MODULE_CACHE}/${LEEWAY_MODULE}@v${LEEWAY_VERSION}" /tmp/leeway-src && \
+    chmod -R u+w /tmp/leeway-src && \
+    mkdir -p /out && \
+    (cd /tmp/leeway-src && \
+        for req in golang.org/x/net@v0.62.0; do \
+            pkg="${req%@*}"; floor="${req#*@}"; \
+            cur="$(go list -m -f '{{.Version}}' "${pkg}" 2>/dev/null || true)"; \
+            if [ -z "${cur}" ] || [ "$(printf '%s\n%s\n' "${floor#v}" "${cur#v}" | sort -V | head -n1)" != "${floor#v}" ]; then \
+                go get "${req}"; \
+            fi; \
+        done && \
+        go build -trimpath -ldflags="-s -w -X github.com/go-steer/leeway/internal/version.Version=v${LEEWAY_VERSION}" -o /out/leeway ./cmd/leeway) && \
+    cp /tmp/leeway-src/LICENSE /out/LICENSE && \
+    rm -rf /tmp/leeway-src && \
+    go version -m /out/leeway && \
+    BUILT_GO="$(go version /out/leeway | sed -n 's/^.*: go\([0-9][0-9.]*\)$/\1/p')" && \
+    if [ -z "${BUILT_GO}" ] || [ "$(printf '%s\n%s\n' "${LEEWAY_MIN_GO_VERSION}" "${BUILT_GO}" | sort -V | head -n1)" != "${LEEWAY_MIN_GO_VERSION}" ]; then \
+        echo "leeway was built with Go '${BUILT_GO}', below the floor ${LEEWAY_MIN_GO_VERSION}: use a GOLANG_IMAGE and GOLANG_VERSION at or above it" >&2; \
+        exit 1; \
+    fi
+
+FROM --platform=$BUILDPLATFORM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS tofu-builder
+ENV GOTOOLCHAIN=local
+ARG OPENTOFU_VERSION=1.13.11
+ARG OPENTOFU_MODULE_SUM=h1:cdmWmKtuiw/C2ym09ujSKwicxLlPvcjbaILpBjui2+0=
+ARG OPENTOFU_MIN_GO_VERSION=1.27.5
+ARG TARGETOS
+ARG TARGETARCH
+RUN OPENTOFU_MODULE=github.com/opentofu/opentofu && \
+    export CGO_ENABLED=0 GOOS="${TARGETOS:-linux}" GOARCH="${TARGETARCH:-amd64}" && \
+    MODULE_SUM="$(GOSUMDB=off go mod download -json "${OPENTOFU_MODULE}@v${OPENTOFU_VERSION}" | tee /dev/stderr | sed -n 's/^[[:space:]]*"Sum": "\([^"]*\)".*$/\1/p')" && \
+    if [ -z "${MODULE_SUM}" ] || [ "${MODULE_SUM}" != "${OPENTOFU_MODULE_SUM}" ]; then \
+        echo "the module ${OPENTOFU_MODULE}@v${OPENTOFU_VERSION} has the sum '${MODULE_SUM}', not OPENTOFU_MODULE_SUM (${OPENTOFU_MODULE_SUM})" >&2; \
+        exit 1; \
+    fi && \
+    MODULE_CACHE="$(go env GOMODCACHE)" && \
+    if ! cmp -s "${MODULE_CACHE}/cache/download/${OPENTOFU_MODULE}/@v/v${OPENTOFU_VERSION}.mod" "${MODULE_CACHE}/${OPENTOFU_MODULE}@v${OPENTOFU_VERSION}/go.mod"; then \
+        echo "the go.mod file the module proxy gave for ${OPENTOFU_MODULE}@v${OPENTOFU_VERSION} is not the go.mod of the checked module" >&2; \
+        exit 1; \
+    fi && \
+    cp -r "${MODULE_CACHE}/${OPENTOFU_MODULE}@v${OPENTOFU_VERSION}" /tmp/tofu-src && \
+    chmod -R u+w /tmp/tofu-src && \
+    mkdir -p /out && \
+    (cd /tmp/tofu-src && \
+        for req in golang.org/x/net@v0.62.0 golang.org/x/mod@v0.41.0 github.com/go-jose/go-jose/v4@v4.1.6 github.com/klauspost/compress@v1.20.2 google.golang.org/grpc@v1.83.2 oras.land/oras-go/v2@v2.6.4; do \
+            pkg="${req%@*}"; floor="${req#*@}"; \
+            cur="$(go list -m -f '{{.Version}}' "${pkg}" 2>/dev/null || true)"; \
+            if [ -z "${cur}" ] || [ "$(printf '%s\n%s\n' "${floor#v}" "${cur#v}" | sort -V | head -n1)" != "${floor#v}" ]; then \
+                go get "${req}"; \
+            fi; \
+        done && \
+        go build -trimpath -ldflags="-s -w -X github.com/opentofu/opentofu/version.dev=no" -o /out/tofu ./cmd/tofu) && \
+    cp /tmp/tofu-src/LICENSE /out/LICENSE && \
+    rm -rf /tmp/tofu-src && \
+    go version -m /out/tofu && \
+    BUILT_GO="$(go version /out/tofu | sed -n 's/^.*: go\([0-9][0-9.]*\)$/\1/p')" && \
+    if [ -z "${BUILT_GO}" ] || [ "$(printf '%s\n%s\n' "${OPENTOFU_MIN_GO_VERSION}" "${BUILT_GO}" | sort -V | head -n1)" != "${OPENTOFU_MIN_GO_VERSION}" ]; then \
+        echo "tofu was built with Go '${BUILT_GO}', below the floor ${OPENTOFU_MIN_GO_VERSION}: use a GOLANG_IMAGE and GOLANG_VERSION at or above it" >&2; \
+        exit 1; \
+    fi
+
 # The image continues here, on the apt layer above.
 FROM base
 
@@ -264,25 +394,21 @@ FROM base
 ARG KUBECTL_VERSION=1.36.8
 ARG KUBECTL_SHA256_AMD64=ce77dd448bc306a1dee7b5913fa805b2dd1d6039340b8032b17be1b1c0c79f4d
 ARG KUBECTL_SHA256_ARM64=3ad73beb978d0457a1f5368c79dd8bbc0b2205bce24ed74c7a14c305bb7b7beb
-# helm is pinned and checked per architecture like kubectl above: its hash is
-# the archive's, from the `.sha256sum` file beside it on get.helm.sh, and a
-# version bump moves both hashes with it. yq has no download here: it is the
-# binary the yq-builder stage compiled, copied in below at the path, owner
-# (root) and mode (0755) the release binary had. Its pins are in the yq-builder
-# stage.
+# helm and yq have no download here: they are the binaries the helm-builder and
+# yq-builder stages compiled, copied in below at the paths, owner (root), and
+# mode (0755) the release binaries had. Their pins are in those builder stages.
 #
 # helm stays on the 3.x line. No skill renders or installs with it; the
 # governance SOPs read a chart's defaults with `helm show values`, which Helm 4
 # keeps, but a major bump changes more than this image's CVE count and is its
 # own change. 3.22 is the last Helm 3 minor.
-ARG HELM_VERSION=3.22.2
-ARG HELM_SHA256_AMD64=ceb5ab7ba9f8e973a79c23fe68b5932dbf4f943cb2de0679aaf54e68794a9ffd
-ARG HELM_SHA256_ARM64=1206981b10ab2ec836a94c9b9041712baf465d58bf89841d57366d4e04c80e7d
 COPY --from=yq-builder --chmod=0755 /out/yq /usr/local/bin/yq
 COPY --from=yq-builder --chmod=0644 /out/LICENSE /usr/share/licenses/yq/LICENSE
-# The license files of the three, under /usr/share/licenses/<tool>. helm's
-# LICENSE is in its archive. yq's is the LICENSE of the checked module the
-# binary is compiled from (the yq-builder stage). kubectl's are the LICENSES tree
+COPY --from=helm-builder --chmod=0755 /out/helm /usr/local/bin/helm
+COPY --from=helm-builder --chmod=0644 /out/LICENSE /usr/share/licenses/helm/LICENSE
+# The license files of the three, under /usr/share/licenses/<tool>. helm's and
+# yq's are the LICENSE of each checked module the binaries are compiled from
+# (the helm-builder and yq-builder stages). kubectl's are the LICENSES tree
 # of kubernetes.tar.gz, the small archive of the same release on dl.k8s.io:
 # Kubernetes' own license and the license of each module it vendors, which is
 # more modules than kubectl links. The archive is checked against a digest
@@ -309,11 +435,11 @@ COPY deploy/sandbox/check_kubectl_base_path.py /tmp/check_kubectl_base_path.py
 COPY --chmod=0755 deploy/sandbox/kubectl_context_registered.sh /usr/local/libexec/kubectl-context-registered
 RUN ARCH=$(dpkg --print-architecture) && \
     case "${ARCH}" in \
-      amd64) KUBECTL_SHA256="${KUBECTL_SHA256_AMD64}"; HELM_SHA256="${HELM_SHA256_AMD64}" ;; \
-      arm64) KUBECTL_SHA256="${KUBECTL_SHA256_ARM64}"; HELM_SHA256="${HELM_SHA256_ARM64}" ;; \
-      *) echo "no kubectl and helm checksums pinned for ${ARCH}" >&2; exit 1 ;; \
+      amd64) KUBECTL_SHA256="${KUBECTL_SHA256_AMD64}" ;; \
+      arm64) KUBECTL_SHA256="${KUBECTL_SHA256_ARM64}" ;; \
+      *) echo "no kubectl checksum pinned for ${ARCH}" >&2; exit 1 ;; \
     esac && \
-    install -d -m 0755 /usr/share/licenses/kubectl /usr/share/licenses/helm && \
+    install -d -m 0755 /usr/share/licenses/kubectl && \
     curl -sSLf --retry 8 --retry-all-errors -o /tmp/kubernetes.tar.gz "https://dl.k8s.io/v${KUBECTL_VERSION}/kubernetes.tar.gz" && \
     echo "${KUBERNETES_TAR_SHA256}  /tmp/kubernetes.tar.gz" | sha256sum -c - && \
     tar -xzf /tmp/kubernetes.tar.gz --no-same-owner --strip-components=2 -C /usr/share/licenses/kubectl kubernetes/LICENSES && \
@@ -339,12 +465,6 @@ RUN ARCH=$(dpkg --print-architecture) && \
       'exec python3 -I /usr/local/libexec/kubectl-admit "$@"' \
       >/usr/local/bin/kubectl && \
     chmod 0755 /usr/local/bin/kubectl && \
-    curl -sSLf --retry 5 --retry-all-errors -o /tmp/helm.tar.gz "https://get.helm.sh/helm-v${HELM_VERSION}-linux-${ARCH}.tar.gz" && \
-    echo "${HELM_SHA256}  /tmp/helm.tar.gz" | sha256sum -c - && \
-    tar -xzf /tmp/helm.tar.gz --no-same-owner -C /tmp && \
-    mv /tmp/linux-${ARCH}/helm /usr/local/bin/helm && \
-    mv /tmp/linux-${ARCH}/LICENSE /usr/share/licenses/helm/LICENSE && \
-    rm -rf /tmp/helm.tar.gz /tmp/linux-${ARCH} && \
     chmod -R u=rwX,go=rX /usr/share/licenses/yq /usr/share/licenses/kubectl /usr/share/licenses/helm && \
     test -s /usr/share/licenses/yq/LICENSE && test -s /usr/share/licenses/helm/LICENSE && \
     test -s /usr/share/licenses/kubectl/LICENSE && test -d /usr/share/licenses/kubectl/vendor && \
@@ -366,27 +486,13 @@ RUN ARCH=$(dpkg --print-architecture) && \
 # stock `kubectl` on `PATH` (`/usr/local/bin/kubectl`, which reaches
 # `<name>-kube-proxy` over HTTPS with the sandbox's credential-free kubeconfig)
 # rather than dialing the Kubernetes API server directly through `client-go`.
-# Pinned and checked against the release's SHA256SUMS, per architecture; a
-# version bump moves the hashes and the `leeway version` check in
-# deploy/sandbox/smoke-test.sh with it. The archive's LICENSE goes to
+# Built from its checked Go module in `leeway-builder`; a version bump moves
+# LEEWAY_VERSION / LEEWAY_MODULE_SUM there and the `leeway version` check in
+# deploy/sandbox/smoke-test.sh with it. The module's LICENSE goes to
 # /usr/share/licenses/leeway.
-ARG LEEWAY_VERSION=0.1.9
-ARG LEEWAY_SHA256_AMD64=ad897d43404d88273d41a8bcf81a63a05b654a596550961f11f356a1e5c2318f
-ARG LEEWAY_SHA256_ARM64=7b4148fb91ee3b091cbd9b697fc1104f822cb2b4f25b43a86e7c9528098d8d28
-RUN ARCH=$(dpkg --print-architecture) && \
-    case "${ARCH}" in \
-      amd64) LEEWAY_SHA256="${LEEWAY_SHA256_AMD64}" ;; \
-      arm64) LEEWAY_SHA256="${LEEWAY_SHA256_ARM64}" ;; \
-      *) echo "no leeway checksum pinned for ${ARCH}" >&2; exit 1 ;; \
-    esac && \
-    curl -sSLf --retry 8 --retry-all-errors -o /tmp/leeway.tar.gz \
-      "https://github.com/go-steer/leeway/releases/download/v${LEEWAY_VERSION}/leeway_v${LEEWAY_VERSION}_linux_${ARCH}.tar.gz" && \
-    echo "${LEEWAY_SHA256}  /tmp/leeway.tar.gz" | sha256sum -c - && \
-    tar -xzf /tmp/leeway.tar.gz --no-same-owner -C /usr/local/bin leeway && \
-    install -d -m 0755 /usr/share/licenses/leeway && \
-    tar -xzf /tmp/leeway.tar.gz --no-same-owner -C /usr/share/licenses/leeway LICENSE && \
-    chmod 0644 /usr/share/licenses/leeway/LICENSE && test -s /usr/share/licenses/leeway/LICENSE && \
-    rm -f /tmp/leeway.tar.gz && \
+COPY --from=leeway-builder --chmod=0755 /out/leeway /usr/local/bin/leeway
+COPY --from=leeway-builder --chmod=0644 /out/LICENSE /usr/share/licenses/leeway/LICENSE
+RUN test -s /usr/share/licenses/leeway/LICENSE && \
     leeway version
 
 # OpenTofu, for one command: `tofu fmt -check -diff`, the gcp-terraform skill's
@@ -398,27 +504,13 @@ RUN ARCH=$(dpkg --print-architecture) && \
 # the skill never runs them (agents/platform/scripts/test_command_policy.py). Like
 # helm, tofu is not one of the tools the command policy governs, because there
 # is nothing here for it to reach. OpenTofu rather than Terraform for its MPL
-# licence. Pinned and checked against the release's SHA256SUMS, per
-# architecture. hack/install-opentofu.sh, CI's installer, pins the same three
-# values; tests/test_install_opentofu.py fails until both move together. The
-# archive's LICENSE goes to /usr/share/licenses/tofu.
-ARG OPENTOFU_VERSION=1.13.11
-ARG OPENTOFU_SHA256_AMD64=a1a6709a90d0e83a8ad8108df9a1aeec7e9d33127670e5a4ccbe244125a79e44
-ARG OPENTOFU_SHA256_ARM64=f161e2190a1b1c743748bc73acb2a0d9f139e01334d10fbf5213ced0cf7484aa
-RUN ARCH=$(dpkg --print-architecture) && \
-    case "${ARCH}" in \
-      amd64) TOFU_SHA256="${OPENTOFU_SHA256_AMD64}" ;; \
-      arm64) TOFU_SHA256="${OPENTOFU_SHA256_ARM64}" ;; \
-      *) echo "no OpenTofu checksum pinned for ${ARCH}" >&2; exit 1 ;; \
-    esac && \
-    curl -sSLf --retry 8 --retry-all-errors -o /tmp/tofu.tar.gz \
-      "https://github.com/opentofu/opentofu/releases/download/v${OPENTOFU_VERSION}/tofu_${OPENTOFU_VERSION}_linux_${ARCH}.tar.gz" && \
-    echo "${TOFU_SHA256}  /tmp/tofu.tar.gz" | sha256sum -c - && \
-    tar -xzf /tmp/tofu.tar.gz --no-same-owner -C /usr/local/bin tofu && \
-    install -d -m 0755 /usr/share/licenses/tofu && \
-    tar -xzf /tmp/tofu.tar.gz --no-same-owner -C /usr/share/licenses/tofu LICENSE && \
-    chmod 0644 /usr/share/licenses/tofu/LICENSE && test -s /usr/share/licenses/tofu/LICENSE && \
-    rm -f /tmp/tofu.tar.gz && \
+# licence. Built from its checked Go module in `tofu-builder`;
+# hack/install-opentofu.sh, CI's installer, pins the same OPENTOFU_VERSION,
+# and tests/test_install_opentofu.py fails if they drift apart. The module's
+# LICENSE goes to /usr/share/licenses/tofu.
+COPY --from=tofu-builder --chmod=0755 /out/tofu /usr/local/bin/tofu
+COPY --from=tofu-builder --chmod=0644 /out/LICENSE /usr/share/licenses/tofu/LICENSE
+RUN test -s /usr/share/licenses/tofu/LICENSE && \
     tofu version
 
 # In the agent container `python3` resolves through PATH into the Hermes venv,
