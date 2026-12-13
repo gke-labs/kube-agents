@@ -8130,6 +8130,10 @@ class ClusterReviewMergeTest(unittest.TestCase):
             "a truthy non-dict guards": sealed(guards="x"),
             "a non-list guards.guards": sealed(guards={"guards": 5}),
             "a non-dict guard entry": sealed(guards={"guards": ["x"]}),
+            "a null ledger": sealed(ledger=None),
+            "a null guards": sealed(guards=None),
+            "an empty-list guards": sealed(guards=[]),
+            "guards without its list": sealed(guards={}),
             "a slice nested past the parser's depth": ur.STATE_SLICE_PREFIX + "[" * 100000 + "]" * 100000,
         }
         for name, text in shapes.items():

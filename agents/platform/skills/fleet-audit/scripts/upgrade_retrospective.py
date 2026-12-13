@@ -7812,16 +7812,18 @@ def parse_slice(text: str, target: str) -> dict:
         raise ValueError("the slice is not a state slice")
     if state["target"] != target:
         raise ValueError(f"the slice is for {state['target']}, not {target}")
-    ledger = state["ledger"] or {}
+    # The collector writes both as objects (state_slice); the child's run
+    # reads them as such, so anything else is refused here, not there.
+    ledger = state["ledger"]
     if not isinstance(ledger, dict):
         raise ValueError("the slice's ledger is not a ledger")
     clusters = ledger.get("clusters")
     if not isinstance(clusters, dict) or set(clusters) - {target}:
         raise ValueError("the slice's ledger names another cluster")
-    guards = state["guards"] or {}
+    guards = state["guards"]
     if not isinstance(guards, dict):
         raise ValueError("the slice's guards are not a guard file")
-    entries = guards.get("guards") or []
+    entries = guards.get("guards")
     if not isinstance(entries, list) or not all(isinstance(g, dict) for g in entries):
         raise ValueError("the slice's guards are not a list of guards")
     if any(g.get("cluster") != target for g in entries):
