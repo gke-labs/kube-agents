@@ -6486,9 +6486,18 @@ Mutation(
         "transcript",
     ),
     Mutation(
+        "A3-console-owner-claimed-behind-a-parked-turn",
+        "a2a/gateway/gateway.go",
+        (" && (msg.capRetry != 0 || !g.parkedAtCap(rec.Key)) {", " {"),
+        "test_A3_only_a_verified_first_turn_owns_a_console_conversation",
+        "let any first-looking message claim the owner, since the record has "
+        "no tasks yet -- a message behind an opening turn waiting at the cap "
+        "then takes the conversation from the person who opened it",
+    ),
+    Mutation(
         "A3-console-owner-claimed-late",
         "a2a/gateway/gateway.go",
-        ("if person != nil && len(rec.Tasks) == 0 && rec.ActiveTask == nil {", "if person != nil {"),
+        ("if person != nil && len(rec.Tasks) == 0 && rec.ActiveTask == nil && (msg.capRetry != 0 || !g.parkedAtCap(rec.Key)) {", "if person != nil {"),
         "test_A3_only_a_verified_first_turn_owns_a_console_conversation",
         "set the owner on any verified turn of an unowned conversation -- the "
         "first person to sign in on an old shared conversation takes its "

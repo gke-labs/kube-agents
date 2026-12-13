@@ -6709,7 +6709,7 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         self.assertRegex(identities, r'(?m)^\ta2aMemorySubjects = "a2a\.memory\.>"$')
         deny = self._go_body(identities, "func a2aBrowserSubscribeDeny(")
         self.assertIn(
-            '\tdeny := []string{"a2a.cap.>", "a2a.dispatch.>", a2aDispatchStopPrefix + ">", a2aConsoleReadSubjects}\n'
+            '\tdeny := []string{"a2a.cap.>", "a2a.dispatch.>", a2aDispatchStopPrefix + ">", a2aConsoleSubjects}\n'
             "\tif a2aCuratorEnabled() {\n\t\tdeny = append(deny, a2aMemorySubjects, a2aCuratorOutcomesSubject)\n\t}\n\treturn deny",
             deny,
         )
@@ -6719,7 +6719,7 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         curator_test = (h.REPO_ROOT / "k8s-operator/internal/controller/platformagent_a2a_curator_test.go").read_text()
         grants = self._go_body(curator_test, "func TestNoBrowserReadsAMemorySubject(")
         self.assertIn("browsers := func() []a2aIdentity { return []a2aIdentity{webIdentity(), consoleIdentity(), consoleMCPIdentity()} }", grants)
-        self.assertIn('base := []string{"a2a.cap.>", "a2a.dispatch.>", a2aDispatchStopPrefix + ">", a2aConsoleReadSubjects}', grants)
+        self.assertIn('base := []string{"a2a.cap.>", "a2a.dispatch.>", a2aDispatchStopPrefix + ">", a2aConsoleSubjects}', grants)
         self.assertIn('wc := webConsoleBusIdentity(a2aTestAgent(), "kubeagents-system")', grants)
         self.assertIn('t.Errorf("%s may read %s", wc.user, subj)', grants)
         self.assertIn("!slices.Equal(got, base)", grants)
@@ -8493,7 +8493,9 @@ class A3TheConsoleReadsOnlyItsOwnersConversations(unittest.TestCase):
         body = h.go_function_body(src, "consoleOwnerCheck")
         self.assertIn("if person == nil || *person != *rec.Owner {", body)
         self.assertIn("return consoleOwnerNotice, false", body)
-        self.assertIn("if person != nil && len(rec.Tasks) == 0 && rec.ActiveTask == nil {", body)
+        # A first turn, and not a message behind an opening turn that waits at
+        # the session cap (only that turn's own retry claims it).
+        self.assertIn("if person != nil && len(rec.Tasks) == 0 && rec.ActiveTask == nil && (msg.capRetry != 0 || !g.parkedAtCap(rec.Key)) {", body)
         self.assertIn("if msg.ConsolePerson != \"\" {", body)
         route = h.go_function_body(src, "routeTurn")
         # The refusal stops the turn: nothing after the notice runs.
