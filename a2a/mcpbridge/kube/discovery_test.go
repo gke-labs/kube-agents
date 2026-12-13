@@ -387,3 +387,67 @@ func TestAParkedPlatformAgentIsNotADeployment(t *testing.T) {
 		}
 	}
 }
+
+// Discovery drops a PlatformAgent the operator parked before it routes or
+// lists profiles: with an active and a parked agent only the active one comes
+// back, and with only a parked one the context has no deployment and the
+// AgentProfile list isn't paid for.
+func TestDiscoveryLeavesOutAParkedPlatformAgent(t *testing.T) {
+	agent := func(name, status, reason string) map[string]any {
+		return map[string]any{
+			"metadata": map[string]any{"name": name, "namespace": testNamespace},
+			"spec":     map[string]any{"mode": "next"},
+			"status": map[string]any{"conditions": []map[string]any{
+				{"type": "Ready", "status": status, "reason": reason},
+			}},
+		}
+	}
+	active := agent("platform-agent", "True", "Reconciled")
+	parked := agent("platform-agent-2", "False", "AnotherPlatformAgentInNamespace")
+	for _, tc := range []struct {
+		name         string
+		items        []map[string]any
+		want         []string
+		wantProfiles bool
+	}{
+		{"an active and a parked agent", []map[string]any{active, parked}, []string{"platform-agent"}, true},
+		{"only a parked agent", []map[string]any{parked}, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var profileLists atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case crdAbsPathPlatformAgents:
+					_ = json.NewEncoder(w).Encode(map[string]any{"items": tc.items})
+				case crdAbsPathAgentProfiles:
+					profileLists.Add(1)
+					_, _ = w.Write([]byte(`{"items":[]}`))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			kc := fmt.Sprintf("apiVersion: v1\nkind: Config\nclusters:\n- name: c\n  cluster:\n    server: %s\ncontexts:\n- name: two-agents\n  context:\n    cluster: c\ncurrent-context: two-agents\n", srv.URL)
+			kcPath := filepath.Join(t.TempDir(), "kubeconfig")
+			if err := os.WriteFile(kcPath, []byte(kc), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("KUBECONFIG", kcPath)
+			entries, err := probeKubeContext(context.Background(), "two-agents")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, e := range entries {
+				got = append(got, e.PlatformAgentName)
+			}
+			if fmt.Sprint(got) != fmt.Sprint(tc.want) {
+				t.Fatalf("discovered agents = %v; want %v (a parked agent must not be routed to)", got, tc.want)
+			}
+			if listed := profileLists.Load() > 0; listed != tc.wantProfiles {
+				t.Fatalf("AgentProfile list fetched = %v; want %v", listed, tc.wantProfiles)
+			}
+		})
+	}
+}
