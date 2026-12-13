@@ -1563,6 +1563,23 @@ class MaskingLineWriterTest(unittest.TestCase):
         self.assertNotIn("MIIB", out)
         self.assertTrue(out.endswith("after\n"), out[-200:])
 
+    def test_a_closed_block_leaves_the_next_block_its_own_restarts(self):
+        # A block that used up its restarts and then closed doesn't spend the
+        # next block's: a key behind a later stray BEGIN is still dropped whole.
+        self.writer.feed("-----BEGIN PRIVATE KEY-----\n")
+        for _ in range(cr.PEM_MAX_RESTARTS):
+            self.writer.feed("filler\n-----BEGIN PRIVATE KEY-----\n")
+        self.writer.feed("-----END PRIVATE KEY-----\nbetween\n")
+        self.writer.feed("-----BEGIN PRIVATE KEY-----\n")
+        self.writer.feed("".join(f"filler\n" for _ in range(cr.PEM_MAX_LINES - 5)))
+        self.writer.feed("-----BEGIN RSA PRIVATE KEY-----\n")
+        self.writer.feed("".join("MIIB" + "Q" * 60 + "\n" for _ in range(60)))
+        self.writer.feed("-----END RSA PRIVATE KEY-----\nafter\n")
+        out = self.sink.getvalue()
+        self.assertIn("between\n", out)
+        self.assertNotIn("MIIB", out)
+        self.assertTrue(out.endswith("after\n"), out[-200:])
+
     def test_a_whole_block_in_one_line_is_replaced(self):
         self.writer.feed("a -----BEGIN EC PRIVATE KEY-----abc-----END EC PRIVATE KEY----- b\n")
         self.assertEqual(self.sink.getvalue(), "a [REDACTED PRIVATE KEY] b\n")
