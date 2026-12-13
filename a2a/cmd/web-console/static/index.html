@@ -1424,6 +1424,27 @@
         padding: 7px 10px;
         gap: 4px;
       }
+      body.dense-mode .insights {
+        padding: 4px 12px;
+      }
+      body.dense-mode .insight {
+        padding: 6px 10px;
+      }
+      body.dense-mode .wb-row {
+        padding: 7px 10px;
+        gap: 3px;
+      }
+      body.dense-mode .wb-detail {
+        padding: 10px 12px;
+        gap: 8px;
+      }
+      body.dense-mode .wb-step {
+        padding: 5px 6px;
+      }
+      body.dense-mode .wb-hop {
+        padding: 3px 6px;
+        font-size: 11.5px;
+      }
 
       /* Day separator and New messages unread divider */
       .day-sep,
@@ -2123,6 +2144,12 @@
         padding: 3px 10px;
         border-radius: 999px;
         max-width: 340px;
+        min-width: 0;
+        overflow: hidden;
+      }
+      .pulse-active-ticker .live-dot { flex-shrink: 0; }
+      .pulse-ticker-text {
+        min-width: 0;
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
@@ -2328,10 +2355,12 @@
       .wb-pr-hero.running { border-color: #d2e3fc; background: #e8f0fe; color: #1967d2; }
       .wb-pr-hero.blocked { border-color: #fad2cf; background: #fce8e6; color: #a50e0e; }
       .wb-pr-hero.neutral { border-color: var(--border-color); background: #f8f9fa; color: var(--text); }
-      .wb-pr-hero-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+      .wb-pr-hero-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 200px; }
       .wb-pr-hero-title { font-size: 13px; font-weight: 700; }
       .wb-pr-hero-sub { font-size: 12px; opacity: 0.9; }
       .wb-pr-hero-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+      .panes.with-side .wb-stepper { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      .panes.with-side .alerts-workbench { grid-template-columns: minmax(220px, 290px) minmax(0, 1fr); }
       .wb-btn {
         display: inline-flex;
         align-items: center;
@@ -2405,6 +2434,10 @@
         .alerts-workbench.mobile-detail .wb-detail { display: flex; }
         .wb-mobile-back { display: inline-flex; }
         .wb-stepper { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+        .panes.with-side .alerts-workbench { grid-template-columns: 1fr; }
+        .pulse-active-ticker { max-width: 100%; }
+        .wb-row, body.dense-mode .wb-row { position: relative; padding-right: 26px; }
+        .wb-row::after { content: "›"; position: absolute; right: 10px; top: 50%; transform: translateY(-50%); color: var(--text-muted); font-size: 16px; font-weight: 600; }
       }
     </style>
   </head>
@@ -5879,18 +5912,62 @@
         model_to_dashboard: "Model → Dashboard",
       };
 
-      function alertPipelineStageOf(p) {
-        if (p && p.summary && p.summary.pipeline_stage)
+      const WB_STALE_ACTIVE_SECONDS = 7200;
+
+      function cleanPreviewText(raw) {
+        return String(raw || "")
+          .replace(/^#{1,6}\s+/gm, "")
+          .replace(/\[([^\]]+)\]\((https?:\/\/[^)]*)\)?/g, "$1")
+          .replace(/`([^`]+)`/g, "$1")
+          .replace(/\*\*([^*]+)\*\*/g, "$1")
+          .replace(/(^|\s)_([^_]+)_(\s|$)/g, "$1$2$3")
+          .replace(/\*\*|__|`/g, "")
+          .replace(/\s+/g, " ")
+          .trim();
+      }
+
+      function isStaleActiveAlert(p) {
+        const ts = (p && (p.last_active || p.started_at)) || 0;
+        if (!ts) return false;
+        const ageSec = Math.floor(Date.now() / 1000) - ts;
+        return ageSec > WB_STALE_ACTIVE_SECONDS;
+      }
+
+      function rawAlertPipelineStageOf(p) {
+        if (p && p.summary && p.summary.pipeline_stage) {
           return p.summary.pipeline_stage;
+        }
         if (
           p &&
           p.summary &&
           Array.isArray(p.summary.pull_requests) &&
           p.summary.pull_requests.length > 0
-        )
+        ) {
           return "pr_ready";
-        if (p && p.summary && p.summary.has_diagnosis) return "no_fix_needed";
+        }
+        if (p && p.summary && p.summary.has_diagnosis) {
+          return "no_fix_needed";
+        }
         return "routing";
+      }
+
+      function isStaleDemotedAlert(p) {
+        const raw = rawAlertPipelineStageOf(p);
+        return (
+          (raw === "routing" ||
+            raw === "diagnosing" ||
+            raw === "opening_pr" ||
+            raw === "merged_verifying") &&
+          isStaleActiveAlert(p)
+        );
+      }
+
+      function alertPipelineStageOf(p) {
+        const st = rawAlertPipelineStageOf(p);
+        if (isStaleDemotedAlert(p)) {
+          return "blocked";
+        }
+        return st;
       }
 
       function alertActionBucketOf(p) {
@@ -5976,26 +6053,36 @@
             const st = states[idx];
             const mark =
               st === "done"
-                ? "✓"
+                ? "✓ "
                 : st === "active"
-                  ? "●"
+                  ? "● "
                   : st === "blocked"
-                    ? "!"
-                    : `${idx + 1}`;
-            return `<div class="wb-step ${st}"><span class="wb-step-num">${mark} Step ${idx + 1}</span><span class="wb-step-label">${escapeHtml(lbl)}</span></div>`;
+                    ? "! "
+                    : "";
+            return `<div class="wb-step ${st}"><span class="wb-step-num">${mark}Step ${idx + 1}</span><span class="wb-step-label">${escapeHtml(lbl)}</span></div>`;
           })
           .join("")}</div>`;
       }
 
       function classifyBlockedAlert(p) {
         const raw = (p && p.summary && p.summary.latest) || "";
-        const clean = String(raw)
-          .replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, "$1")
-          .replace(/`([^`]+)`/g, "$1")
-          .replace(/\*\*([^*]+)\*\*/g, "$1")
-          .replace(/\s+/g, " ")
-          .trim();
+        const clean = cleanPreviewText(raw);
         const hasDiag = !!(p && p.summary && p.summary.has_diagnosis);
+        if (isStaleDemotedAlert(p)) {
+          const rawStage = rawAlertPipelineStageOf(p);
+          if (rawStage === "merged_verifying") {
+            return {
+              pill: "Stale",
+              title: "Deployment verification went stale",
+              sub: clean || "Merged PR verification has not reported back in over 2 hours.",
+            };
+          }
+          return {
+            pill: "Stale",
+            title: "Alert triage went stale",
+            sub: clean || "No update received for over 2 hours.",
+          };
+        }
         if (/pull request|gitops|repository|\bpr\b/i.test(clean)) {
           return {
             pill: "PR failed",
@@ -6052,16 +6139,20 @@
             }
           });
           if (stage === "verified_deployed") {
-            return `<div class="wb-pr-hero"><div class="wb-pr-hero-text"><div class="wb-pr-hero-title">&#10003; Pull request merged and verified deployed</div><div class="wb-pr-hero-sub">${escapeHtml((post.summary && post.summary.latest) || "Rollout healthy on cluster")}</div></div><div class="wb-pr-hero-actions">${actions.join("")}</div></div>`;
+            return `<div class="wb-pr-hero"><div class="wb-pr-hero-text"><div class="wb-pr-hero-title">&#10003; Pull request merged and verified deployed</div><div class="wb-pr-hero-sub">${escapeHtml(cleanPreviewText(post.summary && post.summary.latest) || "Rollout healthy on cluster")}</div></div><div class="wb-pr-hero-actions">${actions.join("")}</div></div>`;
           }
           if (stage === "merged_verifying") {
             return `<div class="wb-pr-hero running"><div class="wb-pr-hero-text"><div class="wb-pr-hero-title">Pull request merged &mdash; verifying live deployment&hellip;</div><div class="wb-pr-hero-sub">Checking GitOps sync, workload rollout, and pod readiness</div></div><div class="wb-pr-hero-actions">${actions.join("")}</div></div>`;
           }
           if (stage === "deploy_failed") {
-            return `<div class="wb-pr-hero blocked"><div class="wb-pr-hero-text"><div class="wb-pr-hero-title">&#9888; Merged PR failed deployment verification</div><div class="wb-pr-hero-sub">${escapeHtml((post.summary && post.summary.latest) || "Review the execution trace below for details.")}</div></div><div class="wb-pr-hero-actions">${actions.join("")}</div></div>`;
+            return `<div class="wb-pr-hero blocked"><div class="wb-pr-hero-text"><div class="wb-pr-hero-title">&#9888; Merged PR failed deployment verification</div><div class="wb-pr-hero-sub">${escapeHtml(cleanPreviewText(post.summary && post.summary.latest) || "Review the execution trace below for details.")}</div></div><div class="wb-pr-hero-actions">${actions.join("")}</div></div>`;
+          }
+          if (stage === "blocked") {
+            const blk = classifyBlockedAlert(post);
+            return `<div class="wb-pr-hero blocked"><div class="wb-pr-hero-text"><div class="wb-pr-hero-title">${escapeHtml(blk.title)}</div><div class="wb-pr-hero-sub">${escapeHtml(blk.sub)}</div></div><div class="wb-pr-hero-actions">${actions.join("")}</div></div>`;
           }
           if (stage === "no_fix_needed") {
-            return `<div class="wb-pr-hero neutral"><div class="wb-pr-hero-text"><div class="wb-pr-hero-title">Pull request closed without merging</div><div class="wb-pr-hero-sub">${escapeHtml((post.summary && post.summary.latest) || "No further action required.")}</div></div><div class="wb-pr-hero-actions">${actions.join("")}</div></div>`;
+            return `<div class="wb-pr-hero neutral"><div class="wb-pr-hero-text"><div class="wb-pr-hero-title">Pull request closed without merging</div><div class="wb-pr-hero-sub">${escapeHtml(cleanPreviewText(post.summary && post.summary.latest) || "No further action required.")}</div></div><div class="wb-pr-hero-actions">${actions.join("")}</div></div>`;
           }
           return `<div class="wb-pr-hero"><div class="wb-pr-hero-text"><div class="wb-pr-hero-title">Pull request ready to review and merge</div><div class="wb-pr-hero-sub">${escapeHtml(prs[0].repo_name || "GitOps repository")} &middot; opened automatically</div></div><div class="wb-pr-hero-actions">${actions.join("")}</div></div>`;
         }
@@ -6114,7 +6205,8 @@
                       : h.state === "blocked" || h.state === "failed"
                         ? "⚠ "
                         : "✓ ";
-                  return `<div class="wb-hop${stateCls}"><span class="wb-hop-dir ${escapeHtml(h.direction || "")}">${escapeHtml(dirLbl)}</span><div class="wb-hop-body"><div class="wb-hop-title">${prefix}${escapeHtml(h.label || "")}${h.actor ? ` · ${escapeHtml(h.actor)}` : ""}</div>${h.detail ? `<div class="wb-hop-detail" title="${escapeHtml(h.detail)}">${escapeHtml(h.detail)}</div>` : ""}</div></div>`;
+                  const detailClean = h.detail ? cleanPreviewText(h.detail) : "";
+                  return `<div class="wb-hop${stateCls}"><span class="wb-hop-dir ${escapeHtml(h.direction || "")}">${escapeHtml(dirLbl)}</span><div class="wb-hop-body"><div class="wb-hop-title">${prefix}${escapeHtml(h.label || "")}${h.actor ? ` · ${escapeHtml(h.actor)}` : ""}</div>${detailClean ? `<div class="wb-hop-detail" title="${escapeHtml(detailClean)}">${escapeHtml(detailClean)}</div>` : ""}</div></div>`;
                 })
                 .join("")
             : `<div class="wb-hop"><span class="wb-hop-dir dashboard_to_model">Dashboard → Model</span><div class="wb-hop-body"><div class="wb-hop-title">Alert queued for triage</div></div></div>`;
@@ -6127,7 +6219,7 @@
         }
         const headline = postSubject(post) || post.title || post.id;
         const latest =
-          (post.summary && post.summary.latest) ||
+          cleanPreviewText(post.summary && post.summary.latest) ||
           "Waiting for specialist diagnosis…";
         const isPinned = pinnedIds.has(post.id);
         return `
@@ -6201,6 +6293,7 @@
           ["active", `● Active (${counts.active})`, counts.active],
           ["pr_ready", `PR Ready (${counts.pr_ready})`, counts.pr_ready],
           ["blocked", `Blocked (${counts.blocked})`, counts.blocked],
+          ["settled", `Settled (${counts.settled})`, counts.settled],
         ]
           .map(
             ([key, label, n]) =>
@@ -6209,7 +6302,7 @@
           .join("");
 
         const tickerHtml = liveTickerPost
-          ? `<span class="pulse-active-ticker" title="${escapeHtml(postSubject(liveTickerPost))}"><span class="live-dot"></span>Working: ${escapeHtml(postSubject(liveTickerPost))}</span>`
+          ? `<span class="pulse-active-ticker" title="${escapeHtml(postSubject(liveTickerPost))}"><span class="live-dot"></span><span class="pulse-ticker-text">Working: ${escapeHtml(postSubject(liveTickerPost))}</span></span>`
           : "";
 
         toolbar.hidden = false;
@@ -6254,7 +6347,7 @@
 
         const top = feed.scrollTop;
         if (filtered.length === 0) {
-          feed.innerHTML = `<div class="empty-state">No alerts match the current filter.</div>`;
+          feed.innerHTML = `<div class="empty-state"><div>No alerts match the current filter.</div>${alertsFilter !== "all" ? `<button type="button" class="wb-btn" style="margin-top:10px;" data-wb-reset-filter="1">Show all ${allPosts.length} alerts</button>` : ""}</div>`;
         } else {
           const queueHtml = groups
             .map(
@@ -6285,7 +6378,7 @@
                       : prs.length > 0
                         ? `<span class="wb-stage-pill pr">${prs[0].kind === "MR" ? `MR !${escapeHtml(prs[0].number)}` : `PR #${escapeHtml(prs[0].number)}`}</span>`
                         : `<span class="wb-stage-pill ${stInfo.cls}">${escapeHtml(stInfo.text)}</span>`;
-                  return `<button type="button" class="wb-row${p.id === alertsSelectedId ? " selected" : ""}${isUnread ? " unread" : ""}${stageCls}" data-wb-select="${escapeHtml(p.id)}"><div class="wb-row-top"><span class="wb-row-title">${escapeHtml(postSubject(p) || p.title || p.id)}${newBadge}</span><span class="wb-row-age">${escapeHtml(relativeTime(p.last_active || p.started_at))}</span></div><div class="wb-row-sub">${escapeHtml((p.summary && p.summary.latest) || "Triaging…")}</div><div class="wb-row-foot">${pill}</div></button>`;
+                  return `<button type="button" class="wb-row${p.id === alertsSelectedId ? " selected" : ""}${isUnread ? " unread" : ""}${stageCls}" data-wb-select="${escapeHtml(p.id)}"><div class="wb-row-top"><span class="wb-row-title">${escapeHtml(postSubject(p) || p.title || p.id)}${newBadge}</span><span class="wb-row-age">${escapeHtml(relativeTime(p.last_active || p.started_at))}</span></div><div class="wb-row-sub">${escapeHtml(cleanPreviewText(p.summary && p.summary.latest) || "Triaging…")}</div><div class="wb-row-foot">${pill}</div></button>`;
                 })
                 .join("")}</div>`,
             )
@@ -11868,6 +11961,12 @@
         chip.addEventListener("click", () =>
           submitMessage(chip.dataset.prompt),
         );
+      });
+      document.addEventListener("click", (e) => {
+        const resetBtn = e.target.closest("[data-wb-reset-filter]");
+        if (!resetBtn) return;
+        alertsFilter = "all";
+        renderFeed(false);
       });
       $("btn-new-chat").addEventListener("click", newChat);
       document.querySelectorAll("[data-channel]").forEach((b) => {

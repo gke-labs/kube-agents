@@ -679,3 +679,15 @@ func TestSummarizeSilentWakeFallsBackToKanbanDiagnosis(t *testing.T) {
 		t.Fatalf("expected Latest to fall back to kanban diagnosis on [SILENT] wake, got %q", out.Latest)
 	}
 }
+
+func TestExtractPullRequestRefsSkipsNoPROpened(t *testing.T) {
+	noPR := "No Pull Request was opened because the workload is unmanaged. See upstream context https://github.com/gke-labs/kube-agents/pull/8743."
+	if refs := extractPullRequestRefs(noPR); len(refs) != 0 {
+		t.Fatalf("expected no PR refs when reply says no pull request was opened, got %+v", refs)
+	}
+	existingPR := "No new pull request was opened because PR #14 is already open at https://gitea.example.com/platform-ops/fleet-gitops/pulls/14."
+	refs := extractPullRequestRefs(existingPR)
+	if len(refs) != 1 || refs[0].Number != "14" {
+		t.Fatalf("expected existing PR #14 to be preserved, got %+v", refs)
+	}
+}

@@ -197,6 +197,12 @@ var (
 		"session_search":           true,
 		"memory":                   true,
 	}
+
+	// noPullRequestOpenedPattern matches assistant replies that explicitly
+	// state no pull/merge request (or PR/MR) was opened (distinct from "no new
+	// pull request", which still references an existing fix PR). Incidental
+	// upstream PR links in such replies must not classify the alert as pr_ready.
+	noPullRequestOpenedPattern = regexp.MustCompile(`(?i)\bno\s+(?:pull\s+request|merge\s+request|pr|mr)\s+(?:was\s+)?opened\b`)
 )
 
 // classifySession sorts a session into the list's groups. The console's own
@@ -280,7 +286,7 @@ type pullRequestRef struct {
 // extractPullRequestRefs parses HTTP(S) pull and merge request URLs from text
 // and derives each one's parent repository name and URL.
 func extractPullRequestRefs(text string) []pullRequestRef {
-	if text == "" {
+	if text == "" || noPullRequestOpenedPattern.MatchString(text) {
 		return nil
 	}
 	matches := httpURLPattern.FindAllString(text, -1)
@@ -605,6 +611,11 @@ func (s *server) summarizeWithCount(ctx context.Context, sid string, msgCount in
 	}
 	if newestKanbanDiag != "" || (postKanbanAssistant != "" && !isRoutingAck(postKanbanAssistant)) {
 		out.HasDiagnosis = true
+	}
+	if noPullRequestOpenedPattern.MatchString(out.Latest) ||
+		noPullRequestOpenedPattern.MatchString(postKanbanAssistant) ||
+		noPullRequestOpenedPattern.MatchString(newestKanbanDiag) {
+		prRefs = nil
 	}
 	out.Skills = skills
 	out.Agents = agents
