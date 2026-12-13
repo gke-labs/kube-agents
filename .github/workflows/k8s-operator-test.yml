@@ -66,6 +66,8 @@ on:
       # The dispatch fixture tests read these rendered fixtures the same way.
       - "a2a/lib/testdata/**"
       - "a2a/dispatch/testdata/**"
+      # The tiers file test holds the operator's tiers.json to this fixture, which a2a/capability parses.
+      - "a2a/capability/testdata/**"
       # kube_proxy_profiles_test.go holds the operator's render of kube-proxy's
       # task credential gate to this fixture, which the kube-proxy binary's
       # startup test reads too (kube-proxy-test.yml runs on kube-proxy/**).
@@ -134,6 +136,7 @@ jobs:
               - "charts/kube-agents/**"
               - "a2a/lib/testdata/**"
               - "a2a/dispatch/testdata/**"
+              - "a2a/capability/testdata/**"
               - "kube-proxy/testdata/**"
               - "tests/scale/kwok/profiles/**"
               - ".github/workflows/k8s-operator-test.yml"
