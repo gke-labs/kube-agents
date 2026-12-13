@@ -524,7 +524,7 @@ func (r *PlatformAgentReconciler) removeParkedAgentGrants(ctx context.Context, a
 }
 
 // deleteParkedProfileRBAC removes the parked agent's Roles and RoleBindings in
-// the profile namespace: the dispatcher's pod-read and Jobs pairs and the
+// the profile namespace, and nothing else there: the dispatcher's pod-read and Jobs pairs and the
 // broker's and kube-proxy's pod-read pairs. They can't carry an owner
 // reference (another namespace), so each existing helper matches them by this
 // agent's name and labels; a name another agent also renders is skipped.
@@ -534,7 +534,14 @@ func (r *PlatformAgentReconciler) deleteParkedProfileRBAC(ctx context.Context, a
 		run  func() error
 	}{
 		{a2aDispatcherName(agent), func() error { return r.deleteDispatcherPodReadRBAC(ctx, agent) }},
-		{a2aDispatcherJobsRoleName(agent), func() error { return r.deleteDispatcherJobResources(ctx, agent) }},
+		// The Jobs Role and binding only, by this agent's full name. The
+		// dispatcher's Jobs, budgets and templates in the profile namespace are
+		// left for handleDeletion: they are found by the instance label, which
+		// is cut at 63 characters and so can name another agent's too. Left
+		// behind, they take no new work: the parked agent's dispatcher is at
+		// zero, each Job runs one task, and the active dispatcher uses a
+		// template only while it carries its own reference's hash.
+		{a2aDispatcherJobsRoleName(agent), func() error { return r.revokeDispatcherJobsRole(ctx, agent) }},
 		{credentialBrokerPodReadName(agent), func() error { return r.deleteCredentialBrokerProfilePodRead(ctx, agent) }},
 		{kubeProxyPodReadName(agent), func() error { return r.deleteKubeProxyProfileNamespace(ctx, agent, false) }},
 	}

@@ -27,6 +27,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -1108,5 +1109,67 @@ func TestAForegroundDeletedJobsPodKeepsTheParkedAgentsGrants(t *testing.T) {
 	}
 	if parkObjExists(t, cl, client.ObjectKeyFromObject(crb), &rbacv1.ClusterRoleBinding{}) {
 		t.Error("the grants stayed after the Job's pod was gone")
+	}
+}
+
+// Two agents whose namespace-and-name strings share their first 63
+// characters carry the same cut instance label, so a label-matched sweep of
+// the profile namespace can't tell their objects apart. The park therefore
+// removes only the parked agent's Roles and RoleBindings there, by its own
+// names, and leaves every dispatcher Job, budget and template, the active
+// agent's and its own, to deletion (I-584 B).
+func TestAParkedAgentLeavesTheProfileNamespacesJobsAndTemplates(t *testing.T) {
+	stem := strings.Repeat("c", 60)
+	older := brokerPodAgent()
+	older.Name = stem + "-aaaa"
+	older.UID = types.UID("uid-older")
+	older.CreationTimestamp = metav1.NewTime(parkT0)
+	newer := brokerPodAgent()
+	newer.Name = stem + "-bbbb"
+	newer.UID = types.UID("uid-newer")
+	newer.CreationTimestamp = metav1.NewTime(parkT0.Add(10 * time.Minute))
+	if instanceLabel(older.Namespace, older.Name) != instanceLabel(newer.Namespace, newer.Name) {
+		t.Fatal("precondition: the two agents' instance labels differ")
+	}
+	ns := profileNamespaceName(newer)
+	var objs []client.Object
+	var kept []client.Object
+	for _, a := range []struct {
+		agent   *agentv1alpha1.PlatformAgent
+		profile string
+	}{{older, "pa"}, {newer, "pb"}} {
+		job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: a.profile + "-read-task-1", Namespace: ns, Labels: dispatchJobLabels(a.agent)}}
+		pdbLabels := a2aLabels(a.agent, "dispatcher")
+		pdbLabels[dispatchJobBudgetLabel] = "true"
+		pdbLabels[agentProfileNameLabel] = a.profile
+		pdbLabels[agentProfileTierLabel] = "read"
+		pdb := &policyv1.PodDisruptionBudget{ObjectMeta: metav1.ObjectMeta{Name: dispatchJobBudgetName(a.profile, "read"), Namespace: ns, Labels: pdbLabels}}
+		tmpl := &agentv1alpha1.DispatchJobTemplate{ObjectMeta: metav1.ObjectMeta{Name: dispatchJobTierTemplatePrefix + a.profile + ".read", Namespace: ns, Labels: dispatchJobParamLabels(a.agent)}}
+		kept = append(kept, job, pdb, tmpl)
+	}
+	// The one shared index carries the (common) cut label too.
+	index := &agentv1alpha1.DispatchJobTemplate{ObjectMeta: metav1.ObjectMeta{Name: dispatchJobIndexName, Namespace: ns, Labels: dispatchJobParamLabels(older)}}
+	kept = append(kept, index)
+	role := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: a2aDispatcherJobsRoleName(newer), Namespace: ns, Labels: a2aLabels(newer, "dispatcher")}}
+	binding := &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: a2aDispatcherJobsRoleName(newer), Namespace: ns, Labels: a2aLabels(newer, "dispatcher")}}
+	activeRole := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: a2aDispatcherJobsRoleName(older), Namespace: ns, Labels: a2aLabels(older, "dispatcher")}}
+	objs = append(objs, older)
+	objs = append(objs, kept...)
+	objs = append(objs, role, binding, activeRole)
+	r, cl := newSplitReconciler(t, newer, objs...)
+	windDownPasses(t, r, newer, 2)
+	for _, obj := range kept {
+		if !parkObjExists(t, cl, client.ObjectKeyFromObject(obj), obj.DeepCopyObject().(client.Object)) {
+			t.Errorf("the park deleted %T %s from the profile namespace", obj, obj.GetName())
+		}
+	}
+	if parkObjExists(t, cl, client.ObjectKeyFromObject(role), &rbacv1.Role{}) {
+		t.Error("the parked agent's Jobs Role stayed")
+	}
+	if parkObjExists(t, cl, client.ObjectKeyFromObject(binding), &rbacv1.RoleBinding{}) {
+		t.Error("the parked agent's Jobs RoleBinding stayed")
+	}
+	if !parkObjExists(t, cl, client.ObjectKeyFromObject(activeRole), &rbacv1.Role{}) {
+		t.Error("the parked agent deleted the active agent's Jobs Role")
 	}
 }
