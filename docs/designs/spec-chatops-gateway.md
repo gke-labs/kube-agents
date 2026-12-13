@@ -608,8 +608,8 @@ all. A child that can't be submitted partway through withdraws the batch: the ch
 submitted are canceled and dropped from the record, except one whose cancel couldn't be published, which stays on it, marked canceled with its cancel unsent, so it still counts as live and the next turn's heal sends its cancel again. A batch of one is a
 single child, which takes the active task as before. Width bounds what one conversation asks for,
 not what runs at once: children queue at the dispatcher, held to each profile's concurrency. At the
-`cluster` profile's default concurrency of 2, ten children run two at a time, about five rounds
-of one cluster task. A stop during a fan-out cancels the delegating turn and every child still
+`cluster` profile's default concurrency of 4, ten children run at most four at a time, fewer
+when the profile's warm pool has fewer pods. A stop during a fan-out cancels the delegating turn and every child still
 running or queued (Stop, above). The batch ends, and the conversation's next delegation can
 mint, once every child has ended: each stopped child's terminal counts it ended, stopped, and
 posts nothing (a child with no line of its own posts its one "🛑 canceled", as above), and when the last has ended no wake runs and the chain ends once, canceled. A
