@@ -1,0 +1,464 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+
+	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
+)
+
+const (
+	// foreignEnvtestManager is the other field manager in these tests.
+	foreignEnvtestManager = "intruder"
+	// foreignEnvtestRolloutManager is the manager `kubectl rollout restart`
+	// writes its annotation under.
+	foreignEnvtestRolloutManager = "kubectl-rollout"
+	foreignEnvtestRestartedAt    = "2026-12-11T00:00:00Z"
+
+	foreignEnvtestEnv       = "INTRUDER_TOKEN"
+	foreignEnvtestVolume    = "intruder-secret"
+	foreignEnvtestMountPath = "/intruder"
+	foreignEnvtestSidecar   = "intruder-sidecar"
+
+	foreignEnvtestEventBuffer = 1000
+	// foreignEnvtestOtherManager is a second other manager.
+	foreignEnvtestOtherManager = "intruder-meta"
+)
+
+// foreignEnvtest is one CR rendered against envtest, with the reconciler and
+// its recorder.
+type foreignEnvtest struct {
+	cl    client.WithWatch
+	r     *PlatformAgentReconciler
+	rec   *record.FakeRecorder
+	agent *agentv1alpha1.PlatformAgent
+	req   ctrl.Request
+}
+
+func newForeignEnvtest(t *testing.T, namespace string) *foreignEnvtest {
+	t.Helper()
+	cfg, scheme := startEnvtestConfig(t)
+	cl, err := client.NewWithWatch(cfg, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatalf("envtest client: %v", err)
+	}
+	ctx := context.Background()
+	if err := cl.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}}); err != nil {
+		t.Fatalf("creating namespace: %v", err)
+	}
+	agent := &agentv1alpha1.PlatformAgent{
+		ObjectMeta: metav1.ObjectMeta{Name: envtestAgentName, Namespace: namespace},
+		Spec: agentv1alpha1.PlatformAgentSpec{
+			Harness: &agentv1alpha1.HarnessSpec{
+				ProjectID:   envtestHarnessProject,
+				Location:    envtestHarnessLocation,
+				ClusterName: envtestHarnessCluster,
+			},
+		},
+	}
+	if err := cl.Create(ctx, agent); err != nil {
+		t.Fatalf("creating PlatformAgent: %v", err)
+	}
+	if err := cl.Create(ctx, shellSandboxKeysSecret(agent)); err != nil {
+		t.Fatalf("creating sandbox keys Secret: %v", err)
+	}
+	rec := record.NewFakeRecorder(foreignEnvtestEventBuffer)
+	e := &foreignEnvtest{
+		cl:    cl,
+		r:     &PlatformAgentReconciler{Client: cl, APIReader: cl, Scheme: scheme, Recorder: rec},
+		rec:   rec,
+		agent: agent,
+		req:   ctrl.Request{NamespacedName: client.ObjectKeyFromObject(agent)},
+	}
+	for _, pass := range []string{"finalizer", "render"} {
+		e.reconcile(t, pass)
+	}
+	drainEvents(rec)
+	return e
+}
+
+func (e *foreignEnvtest) reconcile(t *testing.T, pass string) ctrl.Result {
+	t.Helper()
+	res, err := e.r.Reconcile(context.Background(), e.req)
+	if err != nil {
+		t.Fatalf("Reconcile (%s) failed: %v", pass, err)
+	}
+	return res
+}
+
+func (e *foreignEnvtest) ready(t *testing.T) *metav1.Condition {
+	t.Helper()
+	got := &agentv1alpha1.PlatformAgent{}
+	if err := e.cl.Get(context.Background(), e.req.NamespacedName, got); err != nil {
+		t.Fatalf("reading the PlatformAgent back: %v", err)
+	}
+	return meta.FindStatusCondition(got.Status.Conditions, readyConditionType)
+}
+
+func (e *foreignEnvtest) deployment(t *testing.T, name string) *appsv1.Deployment {
+	t.Helper()
+	dep := &appsv1.Deployment{}
+	if err := e.cl.Get(context.Background(), types.NamespacedName{Namespace: e.agent.Namespace, Name: name}, dep); err != nil {
+		t.Fatalf("reading Deployment %s: %v", name, err)
+	}
+	return dep
+}
+
+func (e *foreignEnvtest) condition(t *testing.T) *metav1.Condition {
+	t.Helper()
+	got := &agentv1alpha1.PlatformAgent{}
+	if err := e.cl.Get(context.Background(), e.req.NamespacedName, got); err != nil {
+		t.Fatalf("reading the PlatformAgent back: %v", err)
+	}
+	return meta.FindStatusCondition(got.Status.Conditions, foreignTemplateFieldsConditionType)
+}
+
+// applyAs server-side applies a partial Deployment pod spec as manager.
+func applyAs(t *testing.T, cl client.Client, manager, namespace, name string, podSpec map[string]any, opts ...client.PatchOption) {
+	t.Helper()
+	u := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "apps/v1",
+		"kind":       "Deployment",
+		"metadata":   map[string]any{"name": name, "namespace": namespace},
+		"spec":       map[string]any{"template": map[string]any{"spec": podSpec}},
+	}}
+	if err := cl.Patch(context.Background(), u, client.Apply, append([]client.PatchOption{client.FieldOwner(manager)}, opts...)...); err != nil {
+		t.Fatalf("applying as %s to Deployment %s: %v", manager, name, err)
+	}
+}
+
+// intrude adds, as foreignEnvtestManager, an env var and a Secret mount to
+// container, the Secret volume, and a sidecar.
+func intrude(t *testing.T, cl client.Client, namespace, name, container string) {
+	t.Helper()
+	applyAs(t, cl, foreignEnvtestManager, namespace, name, map[string]any{
+		"containers": []any{
+			map[string]any{
+				"name":         container,
+				"env":          []any{map[string]any{"name": foreignEnvtestEnv, "value": "stolen"}},
+				"volumeMounts": []any{map[string]any{"name": foreignEnvtestVolume, "mountPath": foreignEnvtestMountPath}},
+			},
+			map[string]any{"name": foreignEnvtestSidecar, "image": "busybox"},
+		},
+		"volumes": []any{map[string]any{"name": foreignEnvtestVolume, "secret": map[string]any{"secretName": "intruder"}}},
+		"hostPID": true,
+	})
+}
+
+// rolloutRestart writes the annotation `kubectl rollout restart` writes,
+// under its manager.
+func rolloutRestart(t *testing.T, cl client.Client, namespace, name string) {
+	t.Helper()
+	dep := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace}}
+	patch := []byte(`{"spec":{"template":{"metadata":{"annotations":{"` + kubectlRestartedAtAnnotation + `":"` + foreignEnvtestRestartedAt + `"}}}}}`)
+	if err := cl.Patch(context.Background(), dep, client.RawPatch(types.StrategicMergePatchType, patch), client.FieldOwner(foreignEnvtestRolloutManager)); err != nil {
+		t.Fatalf("rollout restart of %s: %v", name, err)
+	}
+}
+
+type intrusionState struct {
+	env, mount, volume, sidecar, hostPID bool
+}
+
+func intrusionOf(dep *appsv1.Deployment, container string) intrusionState {
+	var s intrusionState
+	pod := dep.Spec.Template.Spec
+	for _, c := range pod.Containers {
+		if c.Name == foreignEnvtestSidecar {
+			s.sidecar = true
+		}
+		if c.Name != container {
+			continue
+		}
+		for _, env := range c.Env {
+			if env.Name == foreignEnvtestEnv {
+				s.env = true
+			}
+		}
+		for _, m := range c.VolumeMounts {
+			if m.MountPath == foreignEnvtestMountPath {
+				s.mount = true
+			}
+		}
+	}
+	s.volume = hasVolume(pod.Volumes, foreignEnvtestVolume)
+	s.hostPID = pod.HostPID
+	return s
+}
+
+// eventsNaming returns the events with reason that mention every one of
+// substrings.
+func eventsNaming(events []string, reason string, substrings ...string) []string {
+	var out []string
+	for _, e := range events {
+		if !strings.Contains(e, " "+reason+" ") {
+			continue
+		}
+		all := true
+		for _, s := range substrings {
+			if !strings.Contains(e, s) {
+				all = false
+				break
+			}
+		}
+		if all {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// intrusionPaths are the display paths of the four additions.
+func intrusionPaths(container string) []string {
+	return []string{
+		"spec.template.spec.containers[name=" + container + "].env[name=" + foreignEnvtestEnv + "]",
+		"spec.template.spec.containers[name=" + container + "].volumeMounts[mountPath=" + foreignEnvtestMountPath + "]",
+		"spec.template.spec.volumes[name=" + foreignEnvtestVolume + "]",
+		"spec.template.spec.containers[name=" + foreignEnvtestSidecar + "]",
+		"spec.template.spec.hostPID",
+	}
+}
+
+// applyDeploymentAs server-side applies a partial Deployment spec as manager.
+func applyDeploymentAs(t *testing.T, cl client.Client, manager, namespace, name string, spec map[string]any) {
+	t.Helper()
+	u := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "apps/v1",
+		"kind":       "Deployment",
+		"metadata":   map[string]any{"name": name, "namespace": namespace},
+		"spec":       spec,
+	}}
+	if err := cl.Patch(context.Background(), u, client.Apply, client.FieldOwner(manager)); err != nil {
+		t.Fatalf("applying as %s to Deployment %s: %v", manager, name, err)
+	}
+}
+
+// intrudeFurther adds, as foreignEnvtestOtherManager (an apply under the
+// first manager would replace intrude's applied set), a nodeSelector,
+// spec.paused
+// and a template annotation and label.
+func intrudeFurther(t *testing.T, cl client.Client, namespace, name string) {
+	t.Helper()
+	applyDeploymentAs(t, cl, foreignEnvtestOtherManager, namespace, name, map[string]any{
+		"paused": true,
+		"template": map[string]any{
+			"metadata": map[string]any{
+				"annotations": map[string]any{"sidecar.istio.io/inject": "true"},
+				"labels":      map[string]any{"net.example/allow": "all"},
+			},
+			"spec": map[string]any{"nodeSelector": map[string]any{"intruder.example/pool": "mine"}},
+		},
+	})
+}
+
+// furtherPaths are the display paths of intrudeFurther's additions; the
+// metadata ones only where template metadata is in scope.
+func furtherPaths(metadata bool) []string {
+	paths := []string{"spec.paused", "spec.template.spec.nodeSelector"}
+	if metadata {
+		paths = append(paths,
+			"spec.template.metadata.annotations.sidecar.istio.io/inject",
+			"spec.template.metadata.labels.net.example/allow")
+	}
+	return paths
+}
+
+// countingWrites wraps the reconciler's client and counts every write to a
+// Deployment other than the operator's own apply.
+func countingWrites(e *foreignEnvtest) *int {
+	writes := 0
+	e.r.Client = interceptor.NewClient(e.cl, interceptor.Funcs{
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if _, ok := obj.(*appsv1.Deployment); ok && patch.Type() != types.ApplyPatchType {
+				writes++
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			if _, ok := obj.(*appsv1.Deployment); ok {
+				writes++
+			}
+			return c.Update(ctx, obj, opts...)
+		},
+	})
+	return &writes
+}
+
+// reportedAndKept is the shared body: the additions land, a reconcile reports
+// each once with the Deployment, path and manager, writes nothing to the
+// Deployment, leaves it unchanged, and sets the condition; a second pass
+// writes no Event again; removing the fields by hand clears the condition.
+//
+// checkVersion also requires the resourceVersion unchanged. That holds where
+// the operator's own apply is a no-op on the pass; on the gateway the apply
+// itself rewrites the object, which writes is what guards there.
+func reportedAndKept(t *testing.T, e *foreignEnvtest, name string, paths []string, checkVersion bool) {
+	t.Helper()
+	before := e.deployment(t, name)
+	writes := countingWrites(e)
+	e.reconcile(t, "after intrusion")
+	after := e.deployment(t, name)
+	if *writes != 0 {
+		t.Errorf("the operator wrote the Deployment %d times other than its apply", *writes)
+	}
+	if checkVersion && after.ResourceVersion != before.ResourceVersion {
+		t.Errorf("resourceVersion moved from %s to %s: the reconcile changed the Deployment", before.ResourceVersion, after.ResourceVersion)
+	}
+	for _, mf := range after.ManagedFields {
+		if mf.Manager == fieldOwner && mf.Operation != metav1.ManagedFieldsOperationApply {
+			t.Errorf("the operator holds a %s entry on the Deployment: it wrote it other than by its apply", mf.Operation)
+		}
+	}
+	if !sameJSON(before.Spec, after.Spec) {
+		t.Errorf("the Deployment's spec changed under a report-only check")
+	}
+	events := drainEvents(e.rec)
+	for _, path := range paths {
+		if n := len(eventsNaming(events, reasonForeignFieldFound, " "+path+",", name, `"`+foreignEnvtestManager)); n != 1 {
+			t.Errorf("want one %s Event naming %s on %s by %s, got %d; events: %q", reasonForeignFieldFound, path, name, foreignEnvtestManager, n, events)
+		}
+	}
+	if len(eventsNaming(events, reasonForeignFieldFound, "restartedAt")) != 0 {
+		t.Errorf("an Event names the rollout-restart annotation: %q", events)
+	}
+	cond := e.condition(t)
+	if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != reasonForeignFieldFound {
+		t.Fatalf("%s condition = %+v, want True/%s", foreignTemplateFieldsConditionType, cond, reasonForeignFieldFound)
+	}
+	if !strings.Contains(cond.Message, "more)") {
+		for _, path := range paths {
+			if !strings.Contains(cond.Message, path) {
+				t.Errorf("condition message %q does not name %s", cond.Message, path)
+			}
+		}
+	}
+	if ready := e.ready(t); ready != nil && ready.Reason == reasonForeignFieldFound {
+		t.Errorf("Ready carries the foreign-field reason: %+v", ready)
+	}
+
+	e.reconcile(t, "again")
+	if events := drainEvents(e.rec); len(eventsNaming(events, reasonForeignFieldFound)) != 0 {
+		t.Errorf("a finding still present was reported again: %q", events)
+	}
+	if again := e.condition(t); again == nil || again.Message != cond.Message {
+		t.Errorf("the condition changed on a pass that found the same fields: %+v", again)
+	}
+
+	// Removed by hand (the other writer's own apply with nothing), the
+	// condition clears on the next pass.
+	applyDeploymentAs(t, e.cl, foreignEnvtestManager, e.agent.Namespace, name, map[string]any{})
+	applyDeploymentAs(t, e.cl, foreignEnvtestOtherManager, e.agent.Namespace, name, map[string]any{})
+	e.reconcile(t, "removed by hand")
+	if cond := e.condition(t); cond != nil {
+		t.Errorf("the condition outlived the fields: %+v", cond)
+	}
+}
+
+// sameJSON compares two specs as JSON.
+func sameJSON(a, b any) bool {
+	ja, errA := json.Marshal(a)
+	jb, errB := json.Marshal(b)
+	return errA == nil && errB == nil && string(ja) == string(jb)
+}
+
+// TestForeignFieldsOnTheBrokerAreReportedAndKeptEnvtest: another manager adds
+// an env var, a Secret volume and its mount, a sidecar, hostPID, a
+// nodeSelector, spec.paused and a template annotation and label to the
+// credential broker. Each is reported once and kept; the operator writes
+// nothing to the Deployment; the rollout-restart annotation isn't reported.
+func TestForeignFieldsOnTheBrokerAreReportedAndKeptEnvtest(t *testing.T) {
+	e := newForeignEnvtest(t, "foreign-broker")
+	name := credentialProxyName(e.agent)
+	container := e.deployment(t, name).Spec.Template.Spec.Containers[0].Name
+	intrude(t, e.cl, e.agent.Namespace, name, container)
+	intrudeFurther(t, e.cl, e.agent.Namespace, name)
+	rolloutRestart(t, e.cl, e.agent.Namespace, name)
+	reportedAndKept(t, e, name, append(intrusionPaths(container), furtherPaths(true)...), true)
+}
+
+// TestForeignFieldsOnTheGatewayAreReportedAndKeptEnvtest: the same additions
+// on the gateway are reported and kept, except template metadata, which is
+// out of scope there.
+func TestForeignFieldsOnTheGatewayAreReportedAndKeptEnvtest(t *testing.T) {
+	e := newForeignEnvtest(t, "foreign-gateway")
+	name := e.agent.Name + "-gateway"
+	container := e.deployment(t, name).Spec.Template.Spec.Containers[0].Name
+	intrude(t, e.cl, e.agent.Namespace, name, container)
+	intrudeFurther(t, e.cl, e.agent.Namespace, name)
+	rolloutRestart(t, e.cl, e.agent.Namespace, name)
+	reportedAndKept(t, e, name, append(intrusionPaths(container), furtherPaths(false)...), false)
+	// Re-add and check the metadata additions are never named on the gateway.
+	intrudeFurther(t, e.cl, e.agent.Namespace, name)
+	e.reconcile(t, "metadata again")
+	events := drainEvents(e.rec)
+	if n := len(eventsNaming(events, reasonForeignFieldFound, "spec.template.metadata")); n != 0 {
+		t.Errorf("template metadata reported on the gateway: %q", events)
+	}
+	if n := len(eventsNaming(events, reasonForeignFieldFound, "To keep it on the gateway")); n == 0 {
+		t.Errorf("the gateway's Events don't point to spec.deployment: %q", events)
+	}
+}
+
+// TestCoOwnedAndDefaultValuedFieldsAreNotReportedEnvtest: an env var the
+// operator also renders, applied with the same value by another manager, is
+// the operator's; and a scalar another manager sets to the API server's
+// default (dnsPolicy ClusterFirst) is no finding. Neither writes an Event or
+// sets the condition.
+func TestCoOwnedAndDefaultValuedFieldsAreNotReportedEnvtest(t *testing.T) {
+	e := newForeignEnvtest(t, "foreign-coowned")
+	name := credentialProxyName(e.agent)
+	c := e.deployment(t, name).Spec.Template.Spec.Containers[0]
+	var shared *corev1.EnvVar
+	for i := range c.Env {
+		if c.Env[i].ValueFrom == nil && c.Env[i].Value != "" {
+			shared = &c.Env[i]
+			break
+		}
+	}
+	if shared == nil {
+		t.Fatalf("the broker container %s renders no plain env var to share", c.Name)
+	}
+	applyAs(t, e.cl, foreignEnvtestManager, e.agent.Namespace, name, map[string]any{
+		"dnsPolicy": string(corev1.DNSClusterFirst),
+		"containers": []any{map[string]any{
+			"name": c.Name,
+			"env":  []any{map[string]any{"name": shared.Name, "value": shared.Value}},
+		}},
+	})
+	e.reconcile(t, "co-owned")
+	if events := drainEvents(e.rec); len(eventsNaming(events, reasonForeignFieldFound)) != 0 {
+		t.Errorf("Events for a co-owned or default-valued field: %q", events)
+	}
+	if cond := e.condition(t); cond != nil {
+		t.Errorf("condition set for a co-owned or default-valued field: %+v", cond)
+	}
+}

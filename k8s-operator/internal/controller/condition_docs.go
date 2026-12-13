@@ -250,6 +250,11 @@ var platformAgentConditionDocs = []conditionDoc{
 		Meaning: "`status: True`, `Reason: OperatorContainerEntryDropped`. The render leaves the named entries out of the Pod template the operator applies, and the operator's container keeps the name; the message lists them by field and index. Not `Degraded`: the Pod runs without them. Written and left as it stands on the same passes as `VolumesDropped`. Rename the entries to clear it.",
 	},
 	{
+		Type:    foreignTemplateFieldsConditionType,
+		Written: "After a pass that found a field another field manager owns, and the operator's apply does not, on one of the Deployments the operator checks: the credential broker, its exec tier, kube-proxy, the Teams inbound relay, the profile worker pools, the gateway Deployment and the A2A components. Other workloads, a StatefulSet gateway among them, aren't checked",
+		Meaning: "`status: True`, `Reason: ForeignFieldFound`. The message names each Deployment, field and field manager. Nothing is removed and `Ready` is unaffected; each field also writes one `ForeignFieldFound` Warning event while it stays. A value at the API server's default isn't reported. Remove the field with the tool that added it, or by hand, to clear it; removed by the next full pass that finds none, and a pass that parks early never clears it and writes what it found. [Fields another writer adds to a Deployment](/kube-agents/operator/#fields-another-writer-adds-to-a-deployment) has the scope and how to remove one.",
+	},
+	{
 		Type:    replicasLimitedConditionType,
 		Written: "Only while `spec.deployment.availability.replicas` is above 1, after a pass that rendered the gateway",
 		Meaning: "`status: True`, `Reason: HighAvailabilityNotSupported`. The operator runs the gateway as a single replica, whatever the field asks for; the message names the requested count and why a second replica does not start. Not `Degraded`: the single replica runs. Written on whichever status the pass ends on, on the same terms as `VolumesDropped`: a refusal that returns before the render neither writes nor clears it. Set the field to 1, or remove it, to clear it.",
