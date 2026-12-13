@@ -512,7 +512,7 @@ def render(rows, skip_cooldown, patch_name):
         "",
         "This report changes no pin. A pin moves only to a patch release on its own line; a newer line "
         f"is for a person. {cooldown} Each sha256 in the patch is computed from the download and is in "
-        "the checksum file of the release; the sum of a Go module (yq) is computed from the zip file of "
+        "the checksum file of the release; the sum of a Go module (helm, yq, tofu) is computed from the zip file of "
         "the Go module proxy and is in the answer of the Go checksum database. The steps are in "
         "`docs/pull-request-workflow.md` (Tool pins).",
         "",
