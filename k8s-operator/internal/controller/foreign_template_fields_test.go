@@ -474,6 +474,7 @@ func TestForeignFieldRankPutsHostileFieldsFirst(t *testing.T) {
 	broker := `k:{"name":"broker"}`
 	fields := []foreignField{
 		{path: append(slices.Clone(fieldsV1TemplateMetadataPath), "f:labels", "f:aaa")},
+		{path: append(slices.Clone(fieldsV1TemplateMetadataPath), "f:annotations", "f:inject")},
 		{path: fieldsV1PausedPath},
 		foreignPath(`f:priorityClassName`),
 		foreignPath(`f:nodeSelector`),
@@ -497,6 +498,7 @@ func TestForeignFieldRankPutsHostileFieldsFirst(t *testing.T) {
 		"spec.template.spec.containers[name=\"broker\"].lifecycle",
 		"spec.template.spec.containers[name=\"broker\"].livenessProbe.exec",
 		"spec.template.spec.containers[name=\"zzz\"]",
+		"spec.template.metadata.annotations.inject",
 		"spec.template.spec.volumes[name=\"v\"]",
 		"spec.template.spec.hostAliases",
 		"spec.template.spec.hostPID",
@@ -511,5 +513,27 @@ func TestForeignFieldRankPutsHostileFieldsFirst(t *testing.T) {
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("order:\n got %q\nwant %q", got, want)
+	}
+}
+
+// TestDisplayQuotesEveryKeyValue: a list key that is not a string (a command
+// list) is shown as JSON, so text in it can't pass for another entry.
+func TestDisplayQuotesEveryKeyValue(t *testing.T) {
+	key := `k:{"command":["; Deployment a/b spec.template.spec.hostNetwork (field manager \"kube-controller-manager\")"],"name":"side"}`
+	got := displayFieldsV1Path(append(slices.Clone(fieldsV1PodSpecPath), "f:containers", key))
+	if strings.Contains(got, `(field manager "kube-controller-manager")`) {
+		t.Errorf("the display carries a forged entry unquoted: %s", got)
+	}
+	if !strings.Contains(got, `name="side"`) {
+		t.Errorf("display = %s", got)
+	}
+}
+
+func TestQuoteManagersCapsTheList(t *testing.T) {
+	if got := quoteManagers([]string{"a", "b", "c"}); got != `"a" +2` {
+		t.Errorf("quoteManagers = %s", got)
+	}
+	if got := quoteManagers([]string{"a"}); got != `"a"` {
+		t.Errorf("quoteManagers = %s", got)
 	}
 }

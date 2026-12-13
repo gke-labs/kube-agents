@@ -339,15 +339,17 @@ func reportedAndKept(t *testing.T, e *foreignEnvtest, name string, paths []strin
 }
 
 // rankedPaths are intrude's and intrudeFurther's additions in the order the
-// operator ranks them: sidecar, volume, hostPID, env, mount, nodeSelector,
-// paused, then (where in scope) template metadata.
+// operator ranks them: sidecar, (where in scope) the template annotation,
+// volume, hostPID, env, mount, nodeSelector, paused, then the template label.
 func rankedPaths(container string, metadata bool) []string {
 	p := intrusionPaths(container)
-	paths := []string{p[3], p[2], p[4], p[0], p[1], "spec.template.spec.nodeSelector", "spec.paused"}
+	paths := []string{p[3]}
 	if metadata {
-		paths = append(paths,
-			"spec.template.metadata.annotations.sidecar.istio.io/inject",
-			"spec.template.metadata.labels.net.example/allow")
+		paths = append(paths, "spec.template.metadata.annotations.sidecar.istio.io/inject")
+	}
+	paths = append(paths, p[2], p[4], p[0], p[1], "spec.template.spec.nodeSelector", "spec.paused")
+	if metadata {
+		paths = append(paths, "spec.template.metadata.labels.net.example/allow")
 	}
 	return paths
 }
@@ -665,7 +667,83 @@ func TestAnUnappliedDeploymentKeepsItsFindingsEnvtest(t *testing.T) {
 		t.Errorf("a deleted Deployment's findings were kept: %q", msg)
 	}
 	mem := e.r.foreignFieldMemoryFor(e.agent)
-	if _, ok := mem.reported[types.NamespacedName{Namespace: e.agent.Namespace, Name: name}]; ok {
+	key := types.NamespacedName{Namespace: e.agent.Namespace, Name: name}
+	if _, ok := mem.reported[key]; ok {
 		t.Error("the deleted Deployment is still remembered")
+	}
+	if _, ok := mem.remembered[key]; ok {
+		t.Error("the deleted Deployment's findings are still remembered")
+	}
+}
+
+// TestARecheckedPoolKeepsItsScopeWhenItsLabelIsStrippedEnvtest: a profile
+// pool's findings are remembered; another writer strips the label that marks
+// it a pool. The recheck uses the remembered scope and still names them.
+func TestARecheckedPoolKeepsItsScopeWhenItsLabelIsStrippedEnvtest(t *testing.T) {
+	e := newForeignEnvtest(t, "foreign-pool-label")
+	ctx := withForeignTemplateFields(context.Background())
+	ns := profileNamespaceName(e.agent)
+	if err := e.cl.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}); err != nil {
+		t.Fatalf("creating the profile namespace: %v", err)
+	}
+	labels := profileWorkerLabels(e.agent, "p", "t")
+	pool := &appsv1.Deployment{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"},
+		ObjectMeta: metav1.ObjectMeta{Name: profilePoolName("p", "t"), Namespace: ns, Labels: labels},
+		Spec: appsv1.DeploymentSpec{
+			Selector: &metav1.LabelSelector{MatchLabels: labels},
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: labels},
+				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "worker", Image: "example.com/worker:v1"}}},
+			},
+		},
+	}
+	if err := e.r.applyManaged(ctx, e.agent, pool.DeepCopy()); err != nil {
+		t.Fatalf("applying the pool: %v", err)
+	}
+	applyAs(t, e.cl, foreignEnvtestManager, ns, pool.Name, map[string]any{
+		"containers": []any{map[string]any{"name": "worker", "env": []any{map[string]any{"name": foreignEnvtestEnv, "value": "x"}}}},
+	})
+	if err := e.r.applyManaged(ctx, e.agent, pool.DeepCopy()); err != nil {
+		t.Fatalf("re-applying the pool: %v", err)
+	}
+	strip := []byte(`{"metadata":{"labels":{"` + a2aComponentLabel + `":null}}}`)
+	if err := e.cl.Patch(ctx, &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: pool.Name, Namespace: ns}}, client.RawPatch(types.MergePatchType, strip), client.FieldOwner("label-stripper")); err != nil {
+		t.Fatalf("stripping the label: %v", err)
+	}
+	drainEvents(e.rec)
+
+	rctx := withForeignTemplateFields(context.Background())
+	e.r.recheckUnappliedForeignTemplateFields(rctx, e.agent)
+	if msg := foreignTemplateFieldsFrom(rctx).message(); !strings.Contains(msg, foreignEnvtestEnv) {
+		t.Errorf("the recheck dropped the pool's findings once its label was stripped: %q", msg)
+	}
+}
+
+// TestAnInjectionAnnotationBehindEnvVarsIsStillNamedEnvtest: ten padding env
+// vars and a sidecar-injection annotation on the broker; annotations rank
+// right after containers, so the annotation is named.
+func TestAnInjectionAnnotationBehindEnvVarsIsStillNamedEnvtest(t *testing.T) {
+	e := newForeignEnvtest(t, "foreign-annotation")
+	name := credentialProxyName(e.agent)
+	container := e.deployment(t, name).Spec.Template.Spec.Containers[0].Name
+	var env []any
+	for i := range 10 {
+		env = append(env, map[string]any{"name": fmt.Sprintf("AAAA_PADDING_ENV_VAR_WITH_A_LONGER_NAME_%02d", i), "value": "x"})
+	}
+	applyDeploymentAs(t, e.cl, foreignEnvtestManager, e.agent.Namespace, name, map[string]any{
+		"template": map[string]any{
+			"metadata": map[string]any{"annotations": map[string]any{"sidecar.istio.io/inject": "true"}},
+			"spec":     map[string]any{"containers": []any{map[string]any{"name": container, "env": env}}},
+		},
+	})
+	e.reconcile(t, "annotation")
+	annotation := "spec.template.metadata.annotations.sidecar.istio.io/inject"
+	events := eventsNaming(drainEvents(e.rec), reasonForeignFieldFound, name)
+	if len(events) != 1 || !strings.Contains(events[0], annotation) {
+		t.Errorf("want one Event naming %s, got %q", annotation, events)
+	}
+	if cond := e.condition(t); cond == nil || !strings.Contains(cond.Message, annotation) {
+		t.Errorf("the condition does not name %s: %+v", annotation, cond)
 	}
 }

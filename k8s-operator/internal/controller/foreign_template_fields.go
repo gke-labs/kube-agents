@@ -100,9 +100,11 @@ const (
 var (
 	fieldsV1PodSpecPath          = []string{"f:spec", "f:template", "f:spec"}
 	fieldsV1TemplateMetadataPath = []string{"f:spec", "f:template", "f:metadata"}
-	fieldsV1TemplateMetadataMaps = []string{"f:labels", "f:annotations"}
+	fieldsV1TemplateMetadataMaps = []string{"f:labels", fieldsV1TemplateAnnotationsField}
 	fieldsV1PausedPath           = []string{"f:spec", "f:paused"}
-	fieldsV1TemplateLabelsPath   = []string{"f:spec", "f:template", "f:metadata", "f:labels"}
+	// fieldsV1TemplateAnnotationsField ranks apart from the labels.
+	fieldsV1TemplateAnnotationsField = "f:annotations"
+	fieldsV1TemplateLabelsPath       = []string{"f:spec", "f:template", "f:metadata", "f:labels"}
 )
 
 // foreignFieldExclusions are the paths (fieldsV1 elements from the object
@@ -223,7 +225,13 @@ func displayKeyValue(v any) string {
 	if s, ok := v.(string); ok {
 		return strconv.Quote(s)
 	}
-	return fmt.Sprint(v)
+	// Anything else as JSON, whose strings are quoted and escaped too: a key
+	// that is a list (a command) must not forge an entry either.
+	j, err := json.Marshal(v)
+	if err != nil {
+		return strconv.Quote(fmt.Sprint(v))
+	}
+	return string(j)
 }
 
 // boundedDisplay is display cut to foreignFieldEntryMax bytes on a rune
@@ -657,9 +665,10 @@ func imagePullPolicyDefault(image string) corev1.PullPolicy {
 // bounded Event and condition messages, see a sidecar or a hostPath before a
 // pile of env vars or labels: containers and what runs in them (image,
 // command, args, lifecycle hooks, a probe's exec, ports, restartPolicy);
-// volumes; host settings (host namespaces, hostAliases, DNS); security
-// context and service account; env; mounts; scheduling; spec.paused;
-// everything else; then template metadata.
+// template annotations (one can make a webhook inject a container or set an
+// AppArmor profile); volumes; host settings (host namespaces, hostAliases,
+// DNS); security context and service account; env; mounts; scheduling;
+// spec.paused; everything else; then template labels.
 func foreignFieldRank(path []string) int {
 	if slices.Equal(path, fieldsV1PausedPath) {
 		return foreignRankPaused
@@ -667,6 +676,9 @@ func foreignFieldRank(path []string) int {
 	n := len(fieldsV1PodSpecPath)
 	if len(path) <= n || !slices.Equal(path[:n], fieldsV1PodSpecPath) {
 		if len(path) > len(fieldsV1TemplateMetadataPath) && slices.Equal(path[:len(fieldsV1TemplateMetadataPath)], fieldsV1TemplateMetadataPath) {
+			if path[len(fieldsV1TemplateMetadataPath)] == fieldsV1TemplateAnnotationsField {
+				return foreignRankAnnotation
+			}
 			return foreignRankMetadata
 		}
 		return foreignRankOther
@@ -692,6 +704,7 @@ func foreignFieldRank(path []string) int {
 
 const (
 	foreignRankContainer = iota
+	foreignRankAnnotation
 	foreignRankVolume
 	foreignRankHost
 	foreignRankPrivilege
@@ -791,14 +804,25 @@ type foreignFieldMemory struct {
 	mu       sync.Mutex
 	reported map[types.NamespacedName]map[string]bool
 	// remembered are the findings themselves, for a recheck that cannot read
-	// the Deployment.
+	// the Deployment, and scopes the scope each was found in, which a recheck
+	// uses rather than deriving it again from labels another writer can
+	// strip.
 	remembered map[types.NamespacedName][]foreignField
+	scopes     map[types.NamespacedName]foreignFieldScope
+}
+
+// forget drops a Deployment's record. The caller holds mu.
+func (m *foreignFieldMemory) forget(key types.NamespacedName) {
+	delete(m.reported, key)
+	delete(m.remembered, key)
+	delete(m.scopes, key)
 }
 
 func (r *PlatformAgentReconciler) foreignFieldMemoryFor(agent *agentv1alpha1.PlatformAgent) *foreignFieldMemory {
 	v, _ := r.foreignFieldMemory.LoadOrStore(client.ObjectKeyFromObject(agent), &foreignFieldMemory{
 		reported:   map[types.NamespacedName]map[string]bool{},
 		remembered: map[types.NamespacedName][]foreignField{},
+		scopes:     map[types.NamespacedName]foreignFieldScope{},
 	})
 	return v.(*foreignFieldMemory)
 }
@@ -817,14 +841,27 @@ func (r *PlatformAgentReconciler) reportForeignTemplateFields(ctx context.Contex
 	if !checked {
 		return
 	}
-	foreignTemplateFieldsFrom(ctx).markChecked(client.ObjectKeyFromObject(dep))
+	r.reportForeignTemplateFieldsInScope(ctx, agent, dep, scope)
+}
+
+// reportForeignTemplateFieldsInScope is reportForeignTemplateFields with the
+// scope given: from the render on an apply, or as remembered on a recheck.
+func (r *PlatformAgentReconciler) reportForeignTemplateFieldsInScope(ctx context.Context, agent *agentv1alpha1.PlatformAgent, dep *appsv1.Deployment, scope foreignFieldScope) {
+	depKey := client.ObjectKeyFromObject(dep)
+	collector := foreignTemplateFieldsFrom(ctx)
+	collector.markChecked(depKey)
+	mem := r.foreignFieldMemoryFor(agent)
 	log := logf.FromContext(ctx)
 	found, err := findForeignTemplateFields(dep.ManagedFields, scope)
 	if err != nil {
 		// A managedFields entry this cannot parse is the API server's bug, not
-		// a reason to stop the reconcile; say so and look again next pass.
+		// a reason to stop the reconcile; say so, keep what was found before,
+		// and look again next pass.
 		log.Error(err, "could not read the field managers of a Deployment; foreign pod-template fields are not checked on this pass",
 			"namespace", dep.Namespace, "name", dep.Name)
+		mem.mu.Lock()
+		collector.addRemembered(depKey, mem.remembered[depKey])
+		mem.mu.Unlock()
 		return
 	}
 	live, err := runtime.DefaultUnstructuredConverter.ToUnstructured(dep)
@@ -833,15 +870,12 @@ func (r *PlatformAgentReconciler) reportForeignTemplateFields(ctx context.Contex
 		return
 	}
 
-	depKey := client.ObjectKeyFromObject(dep)
-	mem := r.foreignFieldMemoryFor(agent)
 	mem.mu.Lock()
 	defer mem.mu.Unlock()
 	reported := mem.reported[depKey]
 	if reported == nil {
 		reported = map[string]bool{}
 	}
-	collector := foreignTemplateFieldsFrom(ctx)
 	present := map[string]bool{}
 	var fresh, kept []foreignField
 	for _, f := range found {
@@ -869,12 +903,12 @@ func (r *PlatformAgentReconciler) reportForeignTemplateFields(ctx context.Contex
 		r.recordEvent(agent, corev1.EventTypeWarning, reasonForeignFieldFound, truncateOnRune(msg, foreignFieldMessageMax))
 	}
 	if len(present) == 0 {
-		delete(mem.reported, depKey)
-		delete(mem.remembered, depKey)
+		mem.forget(depKey)
 		return
 	}
 	mem.reported[depKey] = present
 	mem.remembered[depKey] = kept
+	mem.scopes[depKey] = scope
 }
 
 // foreignFieldAdvice is what an Event tells its reader: on the gateway, the
@@ -887,12 +921,17 @@ func foreignFieldAdvice(agent *agentv1alpha1.PlatformAgent, dep *appsv1.Deployme
 	return " Remove a field from the Deployment if it isn't meant to be there (" + foreignFieldsDocsSection + ")."
 }
 
+// quoteManagers is the first manager quoted, and "+N" for the rest, so
+// co-owning managers can't fill a message.
 func quoteManagers(managers []string) string {
-	quoted := make([]string, 0, len(managers))
-	for _, m := range managers {
-		quoted = append(quoted, strconv.Quote(m))
+	if len(managers) == 0 {
+		return ""
 	}
-	return strings.Join(quoted, ", ")
+	out := strconv.Quote(managers[0])
+	if len(managers) > 1 {
+		out += fmt.Sprintf(" +%d", len(managers)-1)
+	}
+	return out
 }
 
 // foreignTemplateFields collects one pass's findings for the condition, the
@@ -934,6 +973,9 @@ func (c *foreignTemplateFields) wasChecked(key types.NamespacedName) bool {
 // still there. Each is read (uncached, as the profile namespace's
 // Deployments are) and checked as after an apply, with nothing written; one
 // that is gone is forgotten. An Event is written only if its findings grew.
+//
+// The memory is this process's: after an operator restart, a Deployment no
+// pass applies is not rechecked until one applies it again.
 func (r *PlatformAgentReconciler) recheckUnappliedForeignTemplateFields(ctx context.Context, agent *agentv1alpha1.PlatformAgent) {
 	collector := foreignTemplateFieldsFrom(ctx)
 	if collector == nil {
@@ -942,9 +984,11 @@ func (r *PlatformAgentReconciler) recheckUnappliedForeignTemplateFields(ctx cont
 	mem := r.foreignFieldMemoryFor(agent)
 	mem.mu.Lock()
 	var keys []types.NamespacedName
+	scopes := map[types.NamespacedName]foreignFieldScope{}
 	for key := range mem.reported {
 		if !collector.wasChecked(key) {
 			keys = append(keys, key)
+			scopes[key] = mem.scopes[key]
 		}
 	}
 	mem.mu.Unlock()
@@ -953,7 +997,7 @@ func (r *PlatformAgentReconciler) recheckUnappliedForeignTemplateFields(ctx cont
 		if err := r.a2aReader().Get(ctx, key, live); err != nil {
 			if apierrors.IsNotFound(err) {
 				mem.mu.Lock()
-				delete(mem.reported, key)
+				mem.forget(key)
 				mem.mu.Unlock()
 				continue
 			}
@@ -965,7 +1009,9 @@ func (r *PlatformAgentReconciler) recheckUnappliedForeignTemplateFields(ctx cont
 			mem.mu.Unlock()
 			continue
 		}
-		r.reportForeignTemplateFields(ctx, agent, live)
+		scope := scopes[key]
+		scope.selectorLabels = selectorLabelKeys(live)
+		r.reportForeignTemplateFieldsInScope(ctx, agent, live, scope)
 	}
 }
 
