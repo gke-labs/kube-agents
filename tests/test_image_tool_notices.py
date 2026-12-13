@@ -73,12 +73,13 @@ class Tool(typing.NamedTuple):
 
 KUBERNETES_TAR = Download("https://dl.k8s.io/v${KUBECTL_VERSION}/kubernetes.tar.gz", "/tmp/kubernetes.tar.gz", KUBERNETES_TAR_ARG)
 SANDBOX_TOOLS = (
-    # yq is compiled from its source archive (tests/test_sandbox_yq_from_source.py
-    # holds that archive's digest), and its LICENSE is the file of that archive.
+    # yq is compiled from its Go module (tests/test_sandbox_yq_from_source.py
+    # holds that module's sum), and its LICENSE is the file of that module, which
+    # the builder stage puts in /out.
     Tool(
         "yq",
         "yq --version ",
-        copy="COPY --from=yq-source --chmod=0644 /src/yq/LICENSE /usr/share/licenses/yq/LICENSE",
+        copy="COPY --from=yq-builder --chmod=0644 /out/LICENSE /usr/share/licenses/yq/LICENSE",
     ),
     Tool("kubectl", "-o /usr/local/libexec/kubectl ", (KUBERNETES_TAR,)),
     Tool("helm", "/usr/local/bin/helm "),
@@ -205,7 +206,7 @@ class ImageToolNoticesTest(unittest.TestCase):
                     self.assertNotEqual(faults(text.replace(f"test -s {LICENSES_ROOT}/{tool.name}/{license_file}", "true"), tool), [])
                 if tool.copy is not None:
                     self.assertNotEqual(faults(text.replace(tool.copy, "RUN true"), tool), [])
-                    self.assertNotEqual(faults(text.replace("--from=yq-source ", "--from=base "), tool), [])
+                    self.assertNotEqual(faults(text.replace(tool.copy, tool.copy.replace("--from=yq-builder ", "--from=base ")), tool), [])
                 for download in tool.downloads:
                     self.assertRegex(download.url, VERSION_IN_URL)
                     check = f'echo "${{{download.digest_arg}}}  {download.file}" | sha256sum -c -'

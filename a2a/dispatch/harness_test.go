@@ -775,7 +775,7 @@ func (w *fakeWorker) work(ctx context.Context, cancel context.CancelFunc, m lib.
 func (w *fakeWorker) finish(taskID string, state lib.TaskState) {
 	w.terminal(taskID, state)
 	if !w.skipFinal {
-		w.publish(lib.DispatchLeaseSubject(w.profile, w.tier, w.pod), lib.LeaseRenewal{TaskID: taskID, Final: true})
+		w.publish(lib.DispatchLeaseSubject(w.profile, w.tier, w.pod), lib.LeaseRenewal{TaskID: taskID, Final: true, State: state})
 	}
 }
 

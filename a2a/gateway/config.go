@@ -1027,6 +1027,12 @@ type Config struct {
 	// reaches. Empty leaves such a target unconfirmed.
 	ResolvedScopeConfigMap string
 
+	// ProjectPlannerProfile is the profile the project memory recall serves
+	// (A2A_PROJECT_PLANNER_PROFILE, stripped): a task the gateway submits to
+	// exactly this profile gets the project records its question recalls.
+	// Empty serves none.
+	ProjectPlannerProfile string
+
 	// ScheduleCheck arms the schedule check (A2A_SCHEDULE_CHECK, which the
 	// operator sets with the Role's AgentSchedules read): the trigger
 	// ingress holds each schedule submission to the AgentSchedule it names,
@@ -1217,6 +1223,7 @@ func FromEnv() (*Config, error) {
 		ResolvedScopeConfigMap: os.Getenv("A2A_RESOLVED_SCOPE_CONFIGMAP"),
 		ScheduleCheck:          strings.EqualFold(strings.TrimSpace(os.Getenv("A2A_SCHEDULE_CHECK")), "true"),
 	}
+	cfg.ProjectPlannerProfile = strings.TrimSpace(os.Getenv("A2A_PROJECT_PLANNER_PROFILE"))
 	cfg.GchatRelayURL = os.Getenv("A2A_GCHAT_RELAY_URL")
 	cfg.GchatTokenPath = envOr("A2A_GCHAT_TOKEN_PATH", defaultGchatTokenPath)
 	for _, u := range strings.Split(os.Getenv("A2A_GCHAT_ALLOWED_USERS"), ",") {

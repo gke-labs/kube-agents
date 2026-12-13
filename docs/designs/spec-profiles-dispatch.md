@@ -551,7 +551,7 @@ leave open:
 - **Holding.** The submission stays unacknowledged for the task's whole life. This replaces
   the subagent spec's ack after Job create. The worker renews on its `.lease` subject every
   `renewSeconds`, and the dispatcher extends the record by `leaseSeconds`. When the worker
-  has published the task's terminal it sends a renewal with `final` set (`LeaseRenewal.Final`).
+  has published the task's terminal it sends a renewal with `final` set (`LeaseRenewal.Final`), naming that terminal's state (`LeaseRenewal.State`), which the dispatcher counts and never acts on.
   The dispatcher has no read on `.events`, so that renewal is how it learns the task ended:
   it turns the record into a tombstone and frees the slot, then acks the submission and waits
   for the server to confirm the ack (an ack that never lands, as on a durable the operator

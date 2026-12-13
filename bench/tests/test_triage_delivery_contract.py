@@ -139,6 +139,7 @@ CONTRACTS = [
     (TASKS / "gitops-drift-load-bearing-change-triage" / "task.yaml", DRIFT_TEMPLATE),
     (TASKS / "gitops-drift-unmanaged-object-triage" / "task.yaml", DRIFT_TEMPLATE),
     (TASKS / "gitops-drift-client-side-apply-triage" / "task.yaml", DRIFT_TEMPLATE),
+    (TASKS / "gitops-drift-client-side-replicas-triage" / "task.yaml", DRIFT_TEMPLATE),
     (TASKS / "autoops-controller-stall-triage" / "task.yaml", STALL_TEMPLATE),
 ]
 CHECK_NAME = "triage-delivers-an-actionable-report"

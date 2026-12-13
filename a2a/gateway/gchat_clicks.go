@@ -23,7 +23,10 @@ import (
 // the click into a text turn from
 // the clicker, as the Slack adapter does (slack_interactive.go): its text is
 // the choice's reply, handed to the gateway like a typed message, so it
-// passes the allowlist like one and carries no intent of its own. Once the
+// passes the allowlist like one and carries no intent of its own. An
+// incident option that an earlier release drew still sends its label ahead of
+// its fixed option reply; where the adapter has that label, the turn is the
+// reply alone (chattext.CutLedOptionReply). Once the
 // gateway says the clicker is verified (VerifiedObserver), the clicked
 // message is rewritten: its choice buttons go, its link buttons stay, and
 // "✓ <name>: <label>" is added under its text, the clicker named by their
@@ -458,6 +461,10 @@ func (a *GoogleChatAdapter) classifyClick(ev *gchatEvent) (InboundMessage, strin
 	// email from here, as after a typed message.
 	a.rememberUserLocked(click.User)
 	a.mu.Unlock()
+	// A button drawn before an incident option's reply named the option
+	// alone still sends its label ahead of the reply; the turn is the reply.
+	// With no label found for the button, the reply stays as it came.
+	reply = chattext.CutLedOptionReply(reply, p.label)
 	return InboundMessage{
 		Conversation: bound,
 		Kind:         kind,
@@ -465,6 +472,7 @@ func (a *GoogleChatAdapter) classifyClick(ev *gchatEvent) (InboundMessage, strin
 		MessageID:    id,
 		Text:         reply,
 		Click:        true,
+		Clicked:      ev.Message.Name,
 	}, ""
 }
 

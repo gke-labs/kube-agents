@@ -731,6 +731,11 @@ def authorization_headers() -> dict[str, str]:
 # (credential_proxy.TASK_CREDENTIAL_HEADER).
 TASK_TOKEN_FILE_ENV = "CREDENTIAL_PROXY_TASK_TOKEN_FILE"
 TASK_CREDENTIAL_HEADER = "X-Kube-Agents-Task-Credential"
+# The header a `/v1/vcs/*` request names its job in, for the broker's
+# forge-call budget (forge_budget.JOB_HEADER): a job that walks the repository
+# list names itself and gives way when the forge's quota runs short. A request
+# that names none is treated as work someone is waiting on. It grants nothing.
+FORGE_JOB_HEADER = "X-Kube-Agents-Forge-Job"
 # The broker's own ceiling on the value (task_credential.MAX_TOKEN_BYTES).
 MAX_TASK_CREDENTIAL_BYTES = 8192
 _TASK_CREDENTIAL_SHAPE = re.compile(r"\A[A-Za-z0-9_.-]+\Z")
@@ -2935,8 +2940,12 @@ def vcs_call(
     sleep_fn=time.sleep,
     clock=time.monotonic,
     rng=random,
+    job: str = "",
 ) -> dict:
     """One `POST /v1/vcs/<verb>`, sent again after an admission refusal.
+
+    `job` names the caller's job to the broker's forge-call budget
+    (`FORGE_JOB_HEADER`); empty sends no name.
 
     Every `/v1/vcs/*` call stands alone and holds nothing across a session.
     Public, because the version-control skill is the caller and it lives
@@ -2958,7 +2967,7 @@ def vcs_call(
     attempts_made = 0
     while True:
         try:
-            return _vcs_call_once(endpoint, verb, payload)
+            return _vcs_call_once(endpoint, verb, payload, job)
         except WorkspaceRequestError as exc:
             if not vcs_refusal_retryable(exc.status, exc.headers, exc.json_body):
                 raise
@@ -2974,10 +2983,12 @@ def vcs_call(
             sleep_fn(delay)
 
 
-def _vcs_call_once(endpoint: str, verb: str, payload: dict) -> dict:
+def _vcs_call_once(endpoint: str, verb: str, payload: dict, job: str = "") -> dict:
     """One attempt of `vcs_call`."""
     body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     headers = {"Content-Type": "application/json"}
+    if job:
+        headers[FORGE_JOB_HEADER] = job
     # Same credential and same opener as `execute`: these routes spend the
     # broker's forge credential, so a cross-Pod call without the header earns a
     # 401, and the stock opener would put a total socket timeout on a clone

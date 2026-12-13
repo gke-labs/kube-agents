@@ -798,7 +798,14 @@ ORIGIN_SECTIONS: list[tuple[str, str, str]] = [
     (
         "third-party",
         "Pulled by an install, built elsewhere",
-        "Pinned here so `make mirror-images` and the install ask for the same version.",
+        "Pinned here so `make mirror-images` and the install ask for the same version. "
+        "Each pin is a tag and a digest together (`<tag>@sha256:<digest>`), so an install that pulls "
+        "from the upstream registries gets the image the pin names even if the tag later moves. "
+        "If a digest no longer resolves upstream, set that image's `image.tag` chart value to the tag alone. "
+        "The Terraform composition gives the cert-manager chart its five pins only when the install is "
+        "not mirrored and `cert_manager_version` is the version they name. In any other case the chart "
+        "pulls its own tags, so the ways out for cert-manager are a mirror (`third_party_image_registry`) "
+        "or another `cert_manager_version`.",
     ),
     (
         "build-time",

@@ -207,6 +207,8 @@ mirrored path instead; the operator's `PLATFORM_AGENT_IMAGE`, `AGENT_SANDBOX_IMA
 `FLUENT_BIT_IMAGE` and the four `A2A_NATS_*`/`A2A_PROVISION_IMAGE` variables are
 rendered from those values either way, and `CREDENTIAL_PROXY_IMAGE` and `A2A_BRIDGE_IMAGE`
 from `credentialProxy.image` and `hermesBridge.image` when those are set.
+Set `*.image.tag` to the tag alone too, unless the copy keeps the upstream digest: the default tag
+carries the upstream digest, and only the registry prefix drops it.
 
 Anything in `operator.extraEnv` is appended after the env vars above and
 therefore wins.
@@ -243,6 +245,24 @@ running to clear the CR's finalizer.
 It does not reach cert-manager, which this chart never renders and which
 `operator.webhooks.enabled` requires you to have installed already. Pull that
 one from the mirror through its own chart's values.
+
+### Shipped profile images by digest
+
+A release of the chart records the digest of each shipped profile's persona
+and worker image (`release-digests.yaml`, written by the release stamp in
+`scripts/release/common.sh`). It then renders those images as
+`repository:tag@sha256:<digest>` when the profile keeps the chart's own
+repository and sets no tag, and the image tag in effect
+(`platformAgent.deployment.image.tag`, else the chart's `appVersion`) is the
+chart's `appVersion` exactly. Anything else renders `repository:tag`, as before.
+A chart from a checkout of `main` records no digests. The digests come from that
+file, not from values, so no `--set` can supply one.
+
+Under `global.imageRegistry` the repository is rewritten to the mirror and the
+digest kept. Set `global.imageRegistryKeepsDigest: false` when the mirror's
+copies have other digests. Each `AgentProfile` carries a
+`kubeagents.x-k8s.io/image-pin` annotation saying which images are pinned and
+why the others are not, and the install notes say the same.
 
 ### A2A NATS bus images (`a2aBus.images`)
 
@@ -733,8 +753,9 @@ selects the LiteLLM pods so the console can read each replica's token and spend
 counters. `webConsole.agentIdentity.gcpServiceAccount` and `.roles` record the
 agent's Google Cloud identity for the console's About panel; the Terraform
 composition fills them from the IAM module, and the console never reads IAM
-itself. With `webConsole.environment.enabled` (the default) the chart also
-renders the console's ServiceAccount, a ClusterRole that lists nodes,
+itself. The console runs as its own ServiceAccount, `<platformAgent.name>-web-console`,
+which also carries its bus identity. With `webConsole.environment.enabled` (the default) the chart also
+binds it to a ClusterRole that lists nodes,
 namespaces, pods and workloads, and a namespaced Role that lists ReplicaSets and
 gets/patches the `PlatformAgent` resource (for repository topology, preferred
 model annotations, applied PR annotations, and the `status.usage` block behind
@@ -1955,8 +1976,9 @@ at. It has no `read` tier until its persona can do an on-demand run, since a
 `read` tier would make it a delegate target of every chat session. With it
 enabled and the operator's schedules on, the operator runs the
 `compliance-audit-canary` built-in on it daily and the
-`fleet-consistency-drift-canary` built-in weekly, shadow runs that keep their
-reports in the report store and post nothing. Its children go to the `cluster` profile,
+`fleet-consistency-drift-canary` and `upgrade-retrospective-canary` built-ins
+weekly, shadow runs that keep their reports in the report store (and the
+retrospective its ledger and guards) and post nothing. Its children go to the `cluster` profile,
 which must list `unattended` for a scheduled run's children.
 
 `profiles.helpers.enabled` (default `false`) renders `AgentProfile/helpers`, which

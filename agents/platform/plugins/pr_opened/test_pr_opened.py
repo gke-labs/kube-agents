@@ -115,8 +115,8 @@ class _Broker:
     Each token :meth:`mint` hands out is accepted once, for the url it was minted for.
     """
 
-    def __init__(self, title=TITLE, fail=None, refuse=None, state=None):
-        self.title, self.fail, self.refuse, self.state = title, fail, refuse, state
+    def __init__(self, title=TITLE, fail=None, refuse=None, state=None, draft=None):
+        self.title, self.fail, self.refuse, self.state, self.draft = title, fail, refuse, state, draft
         self.live = {}
         self.asked = []
         self.timeouts = []
@@ -146,6 +146,8 @@ class _Broker:
             answer = {"url": url, "number": int(url.rsplit("/", 1)[-1]), "title": test.title}
             if test.state is not None:
                 answer["state"] = test.state
+            if test.draft is not None:
+                answer["draft"] = test.draft
             return answer
 
         forge.call = call
@@ -350,6 +352,22 @@ class PrOpenedTest(unittest.TestCase):
                 self.assertEqual(
                     kanban.events,
                     [(TASK, "pr_opened", {"url": URL, "number": 99, "title": TITLE}, 7)],
+                )
+
+    def test_a_claimed_draft_is_carried_onto_the_pr_opened_event(self):
+        kanban, broker = _Kanban(), _Broker(state="open", draft=True)
+        self.run_hook(broker.line(), kanban, broker=broker)
+        self.assertEqual(
+            kanban.events,
+            [(TASK, "pr_opened", {"url": URL, "number": 99, "title": TITLE, "state": "open", "draft": True}, 7)],
+        )
+        for not_true in (False, "true", 1):
+            with self.subTest(draft=not_true):
+                kanban, broker = _Kanban(), _Broker(state="open", draft=not_true)
+                self.run_hook(broker.line(), kanban, broker=broker)
+                self.assertEqual(
+                    kanban.events,
+                    [(TASK, "pr_opened", {"url": URL, "number": 99, "title": TITLE, "state": "open"}, 7)],
                 )
 
     def test_records_past_the_cap_lose_their_token_unclaimed(self):

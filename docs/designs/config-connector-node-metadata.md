@@ -1,7 +1,7 @@
 # Config Connector node metadata: what a read returns
 
-**Status:** the rule below is in effect in kube-proxy. The broker's MCP relay and the broker's own
-`kubectl` are to follow, citing this document.
+**Status:** the rule below is in effect in kube-proxy and the broker's MCP relay. The broker's own
+`kubectl` is to follow, citing this document.
 
 ## Context
 
@@ -33,9 +33,10 @@ For a read of a `ContainerCluster` or `ContainerNodePool`, at any version:
   `remove-default-node-pool`. Nothing else under that prefix is kept. The one other kept
   annotation is the API server's `k8s.io/initial-events-end` on a watch-list bookmark, which a
   client reads to know its initial list is complete, and only with the value `"true"`.
-- An object that had something redacted gets
-  `kubeagents.x-k8s.io/redacted: "true (node metadata values are redacted by kube-proxy)"`, the
-  same annotation key the Secret redaction uses.
+- An object that had something redacted gets the annotation key the Secret redaction uses,
+  `kubeagents.x-k8s.io/redacted`, with a value naming the path:
+  `"true (node metadata values are redacted by kube-proxy)"` or
+  `"true (node metadata values are redacted by the credential proxy)"`.
 - Nothing else in the object changes.
 
 It covers every response that carries one of these objects: get, list, watch events, the `status`
@@ -49,7 +50,10 @@ these objects go through the customer's GitOps repo, not through `kubectl`.
 
 A Table of either kind may have only the API server's Name column and the CRDs' printer columns
 (Age, Ready, Status, Status Age), none of which reads spec. A Table with any other column is
-refused, so a printer column added to the CRD later can't carry a value in a cell.
+refused, so a printer column added to the CRD later can't carry a value in a cell. The broker's
+paths read the printed table, so they also allow kubectl's `NAMESPACE` column (and, on the
+broker's `kubectl`, the label columns), and each row's cells must sit under those columns, one
+word each.
 
 A reply the path can't read is refused, not passed through. That means a body that isn't JSON,
 an object of some other kind, or a `spec`, `nodeConfig` or `metadata` of the wrong type. kube-proxy
@@ -63,7 +67,7 @@ Connector kinds pass unchanged.
 | Path             | Callers                                                           | Where                                                                                                                          |
 | ---------------- | ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
 | kube-proxy       | `kubectl` in the shell sandbox and session pods                   | `k8s-api-proxy/pkg/k8sapiproxy/nodemetadata.go`, on unless `KUBE_PROXY_REDACT_SECRETS` is false (the operator sets it to true) |
-| broker MCP relay | `get_k8s_resource` and `describe_k8s_resource` naming these kinds | TBD, follow-up change                                                                                                          |
+| broker MCP relay | `get_k8s_resource` and `describe_k8s_resource` naming these kinds | `agents/platform/scripts/config_connector_metadata.py`, hooked in the broker's MCP relay for every caller                      |
 | broker `kubectl` | profile tasks via `/v1/exec`                                      | TBD, follow-up change                                                                                                          |
 
 kube-proxy asks the API server for JSON on these resources, with no content encoding. The

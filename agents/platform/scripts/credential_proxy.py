@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import base64
 import cluster_metadata_scope
+import config_connector_metadata
 import instance_metadata
 import codecs
 import collections
@@ -57,6 +58,7 @@ import billing_export
 import command_policy
 import credential_shapes
 import feedback_broker
+import forge_budget
 import mcp_policy
 import providers
 import repo_ref
@@ -425,6 +427,10 @@ BROKER_RESIDENT_RESERVE_BYTES = 192 * MEBIBYTE
 # output cap: the two capped stream buffers, their decoded text, the JSON body
 # and its encoding. Charged for the slots in use, not for the cap.
 OUTPUT_COPIES_PER_COMMAND = 6
+# Room above the output cap for the status line and headers a forge CLI prints
+# before the body when the broker reads its quota (`Forge.cli_headers_args`):
+# about 1.5 KB from `gh api --include`. A body that fit the cap still fits.
+FORGE_CLI_HEAD_ALLOWANCE_BYTES = 4096
 # The fewest requests a budget may admit at once and still be used. Under
 # this the broker treats the budget as absent and admits by slot alone, as it
 # did before the budget existed: a listing phase that cannot run two at once
@@ -1636,6 +1642,18 @@ VCS_REQUESTS_METRIC = "kubeagents_vcs_requests_total"
 VCS_VERB_LABEL = "verb"
 VCS_PROVIDER_LABEL = "provider"
 VCS_PROVIDER_NONE = "none"
+# The forge-call budget's series (`forge_budget`): API calls the broker sent to
+# a forge, by the priority of the job that asked and the provider; calls the
+# broker held for budget, by priority; and each request quota a provider last
+# reported, by provider and resource, of that quota's scopes the one with the
+# least remaining. Closed label sets: the four priorities, VCS_PROVIDERS else
+# LABEL_OTHER, and VCS_QUOTA_RESOURCES else LABEL_OTHER.
+VCS_FORGE_CALLS_METRIC = "kubeagents_vcs_forge_calls_total"
+VCS_FORGE_CALLS_HELD_METRIC = "kubeagents_vcs_forge_calls_held_total"
+VCS_FORGE_QUOTA_LIMIT_METRIC = "kubeagents_vcs_forge_quota_limit"
+VCS_FORGE_QUOTA_REMAINING_METRIC = "kubeagents_vcs_forge_quota_remaining"
+VCS_PRIORITY_LABEL = "priority"
+VCS_RESOURCE_LABEL = "resource"
 DECISION_MEMORY_CHECKS_METRIC = "kubeagents_credential_proxy_decision_memory_checks_total"
 DECISION_MEMORY_VERDICT_LABEL = "verdict"
 DECISION_MEMORY_VERDICT_ALLOW = "allow"
@@ -1664,6 +1682,9 @@ CLAIM_TOKEN_BYTES = 32
 # ships (providers.AVAILABLE), which is also the set the registry admits a
 # configured forge from, so a configured forge's name is always in it.
 VCS_PROVIDERS = frozenset(cls.name for cls in providers.AVAILABLE)
+# The quota names a quota gauge may carry as its `resource` label: the ones the
+# shipped providers declare (`Forge.quota_resources`).
+VCS_QUOTA_RESOURCES = frozenset(name for cls in providers.AVAILABLE for name in cls.quota_resources)
 # The label keys of the proposal readings the sweep sets (vcs_readings.py;
 # the series names live there, beside the vocabularies these keys carry). The
 # operator filters `state`, `actor`, `outcome`, `le` and `reading` by these
@@ -1937,6 +1958,10 @@ RULE_CALLER_VCS_OWNERSHIP = "caller.vcs-ownership"
 # A profile caller's proposal-update that edits labels (#3993): refused whoever
 # owns the proposal (vcs_broker.ProfileLabelsRefused).
 RULE_CALLER_VCS_LABELS = "caller.vcs-labels"
+# A profile caller's permitted write on a branch kept for a schedule's
+# unattended writes (vcs_broker.ScheduleBranchRefused;
+# docs/designs/unattended-write-permit.md, row 7).
+RULE_CALLER_VCS_SCHEDULE_BRANCH = "caller.vcs-schedule-branch"
 # A profile caller's issue-list whose `query` carries a search qualifier
 # (#6247): GitHub composes `query` ahead of its own `repo:` qualifier, so a
 # `repo:` or `org:` in it would widen the search past the managed repository.
@@ -3125,6 +3150,29 @@ REDACTED_REPORT_READ_ROLES: frozenset[str] = REDACTED_OUTPUT_ROLES | {CALLER_ROL
 # MCP tool's result, so the relay redacts the reply for both roles the route
 # admits.
 REDACTED_MCP_RELAY_ROLES: frozenset[str] = REDACTED_OUTPUT_ROLES | {CALLER_ROLE_CHAT}
+# What `exec_response` answers, for a role of REDACTED_OUTPUT_ROLES, in the
+# place of the command's output on a stream that holds a NUL character and in
+# which a credential shape shows once the NUL characters are taken out: this
+# note, with the stream's name. The shapes are read on a copy of the stream
+# without its NUL characters; a stream in whose copy none shows keeps its NUL
+# characters and is redacted as it is. A NUL character has three forms in a
+# stream (EXEC_OUTPUT_NUL_FORMS): the character, the JSON escape `\u0000` and
+# the YAML escape `\0`. No other escape is read. EXEC_OUTPUT_CUT_NUL_FORM is
+# such an escape that a cut left short at the end of a stream.
+EXEC_OUTPUT_NUL = "\x00"
+EXEC_OUTPUT_NUL_FORMS = re.compile(re.escape(EXEC_OUTPUT_NUL) + r"|\\u0000|\\0")
+EXEC_OUTPUT_CUT_NUL_FORM = re.compile(r"\\(?:u0{0,3})?\Z")
+# A line break with its indent directly before the escape `\0`: in a YAML
+# double-quoted scalar it stands in the place of a space, and in the copy it
+# counts as that space.
+EXEC_OUTPUT_FOLD = re.compile(r"\r?\n[ \t]+(?=\\0)")
+EXEC_OUTPUT_FOLD_SPACE = " "
+EXEC_OUTPUT_WITHHELD = (
+    "[the broker withheld this command's {stream}: it holds NUL characters, and a credential shape"
+    " shows in it once they are taken out]\n"
+)
+EXEC_STREAM_STDOUT = "stdout"
+EXEC_STREAM_STDERR = "stderr"
 
 # Which executables a role may hand to /v1/exec. A role absent here keeps
 # whatever the route carries (`EXEC_ROUTE_EXECUTABLES`); the profile role keeps
@@ -3504,6 +3552,58 @@ def profile_vcs_refusal(principal: Any, verb: str) -> str | None:
             f"this task's credential carries no {VCS_PROPOSAL_CREATE_PERMIT} permit; a change is "
             "published only for a request that asked for one"
         )
+    return None
+
+
+# The end of a canary row's schedule name: the operator's builtinCanarySuffix
+# and declared_intent_search.CANARY_STREAM_SUFFIX. Spelled here; a test holds
+# the three equal.
+UNATTENDED_WRITE_CANARY_SUFFIX = "-canary"
+
+# A schedule name is a DNS-1123 label of at most this many characters
+# (task_credential.MAX_LABEL; a test holds the two equal).
+UNATTENDED_WRITE_SCHEDULE_NAME_MAX = 63
+
+UNATTENDED_WRITE_NO_SCHEDULE_REFUSAL = (
+    "the unattended write permit is for a run that a built-in schedule started, "
+    "and the broker reads no one schedule name from this credential's trigger"
+)
+UNATTENDED_WRITE_CANARY_REFUSAL = (
+    f"a schedule whose name ends in {UNATTENDED_WRITE_CANARY_SUFFIX} is a canary, "
+    "and a canary never gets the unattended write permit"
+)
+
+
+def unattended_write_canary_refusal(trigger: Any) -> str | None:
+    """Why ``trigger`` may not hold the unattended write permit under the canary rule, or None.
+
+    Row 10 of docs/designs/unattended-write-permit.md: the broker refuses the
+    permit for a trigger whose schedule name ends in ``-canary``, whatever the
+    table says. So this reads the trigger of the verified task credential and
+    nothing else: no table, no opt-in. The schedule name is the part of the
+    trigger's name after ``schedule/``, and a name that ends in the suffix
+    refuses. A trigger from which this reads no one schedule name is refused
+    too, because the rule cannot say that such a run is no canary: a name that
+    is no label after ``schedule/``, or a stream that is there and is not that
+    name. The verifier admits neither.
+
+    Nothing calls this yet. The gate does not read the unattended permit
+    (``profile_vcs_refusal``), so no credential reaches a write under it; the
+    change that makes the gate read the permit asks this first.
+    """
+    name = getattr(trigger, "name", None)
+    stream = getattr(trigger, "stream", "")
+    source, _, schedule = name.partition("/") if isinstance(name, str) else ("", "", "")
+    if (
+        source != REPORT_TRIGGER_SCHEDULE_SOURCE
+        or not re.fullmatch(_REPORT_AUDIT_ID, schedule)
+        or len(schedule) > UNATTENDED_WRITE_SCHEDULE_NAME_MAX
+        or not isinstance(stream, str)
+        or (stream and stream != schedule)
+    ):
+        return UNATTENDED_WRITE_NO_SCHEDULE_REFUSAL
+    if schedule.endswith(UNATTENDED_WRITE_CANARY_SUFFIX):
+        return UNATTENDED_WRITE_CANARY_REFUSAL
     return None
 
 
@@ -12139,7 +12239,9 @@ def redact_tool_output(text: str, cut_at: int | None = None) -> tuple[str, int]:
     replaced and its prefix does not pass, and a private key whose END line
     the cut took goes from its BEGIN line to the cut
     (`credential_shapes.redact_cut_private_key`). Text after `cut_at` (the
-    broker's own note) gets the whole-shape pass alone.
+    broker's own note) gets the whole-shape pass alone. The exec reply reads
+    a stream with NUL characters once more and may answer a note in its place
+    (`_withheld_exec_stream`).
     """
     if cut_at is None:
         return credential_shapes.redact_tool_output_counted(text)
@@ -12150,14 +12252,51 @@ def redact_tool_output(text: str, cut_at: int | None = None) -> tuple[str, int]:
     return head + rest, key_count + head_count + tail_count + rest_count
 
 
+def _without_nul_forms(text: str) -> str:
+    """`text` with each form of a NUL character taken out, and a line break before the escape `\\0` as a space."""
+    return EXEC_OUTPUT_NUL_FORMS.sub("", EXEC_OUTPUT_FOLD.sub(EXEC_OUTPUT_FOLD_SPACE, text))
+
+
+def _withheld_exec_stream(text: str, cut_at: int | None, stream: str) -> tuple[str, int] | None:
+    """The note for an output stream with NUL characters in which a shape shows without them, or None.
+
+    `redact_tool_output` reads a stream as it is. A stream that holds a NUL
+    character, in one of its forms (EXEC_OUTPUT_NUL_FORMS), is read once more
+    here, on a copy with each form taken out (`_without_nul_forms`) and the
+    cut carried to its place in the copy; an escape the cut left short at its
+    end goes too
+    (EXEC_OUTPUT_CUT_NUL_FORM), so the copy ends where the command's text
+    does. When a shape shows in the copy, the answer is EXEC_OUTPUT_WITHHELD
+    in the place of the command's output on the stream, then the text after
+    the cut (the broker's own note, redacted as it is), and the count of the
+    copy's shapes. None is every other stream: one with no NUL character, and
+    one in whose copy no shape shows, which keeps what `redact_tool_output`
+    made of it.
+    """
+    if not EXEC_OUTPUT_NUL_FORMS.search(text):
+        return None
+    head, after_cut = (text, "") if cut_at is None else (text[:cut_at], text[cut_at:])
+    bare_head, bare_cut_at = _without_nul_forms(head), None
+    if cut_at is not None:
+        bare_head = EXEC_OUTPUT_CUT_NUL_FORM.sub("", bare_head)
+        bare_cut_at = len(bare_head)
+    _, shapes = redact_tool_output(bare_head + _without_nul_forms(after_cut), bare_cut_at)
+    if not shapes:
+        return None
+    return EXEC_OUTPUT_WITHHELD.format(stream=stream) + redact_tool_output(after_cut)[0], shapes
+
+
 def exec_response(result: ExecutionResult, role: str | None) -> tuple[dict[str, Any], int]:
     """The `/v1/exec` reply for a completed command, and how many shapes were redacted from it.
 
     For a role in REDACTED_OUTPUT_ROLES, stdout and stderr go through
-    `redact_tool_output`; every other role gets the command's text as it was
+    `redact_tool_output`, and a stream with NUL characters in which a shape
+    shows without them is EXEC_OUTPUT_WITHHELD and the broker's own text after
+    a cut (`_withheld_exec_stream`, its shapes in the count); every other role
+    gets the command's text as it was
     captured. Nothing else in the reply changes: the exit code, the flags, and
     `bytesWritten`, which counts the command's own stdout bytes the cap kept,
-    not the length of the redacted text.
+    not the length of the redacted text or of the note.
     """
     stdout, stderr, redacted = result.stdout, result.stderr, 0
     if role in REDACTED_OUTPUT_ROLES:
@@ -12166,6 +12305,12 @@ def exec_response(result: ExecutionResult, role: str | None) -> tuple[dict[str, 
             stdout_cut_at = len(stdout)
         stdout, stdout_count = redact_tool_output(stdout, stdout_cut_at)
         stderr, stderr_count = redact_tool_output(stderr, result.stderr_cut_at)
+        withheld_stdout = _withheld_exec_stream(result.stdout, stdout_cut_at, EXEC_STREAM_STDOUT)
+        withheld_stderr = _withheld_exec_stream(result.stderr, result.stderr_cut_at, EXEC_STREAM_STDERR)
+        if withheld_stdout is not None:
+            stdout, stdout_count = withheld_stdout
+        if withheld_stderr is not None:
+            stderr, stderr_count = withheld_stderr
         redacted = stdout_count + stderr_count
     response: dict[str, Any] = {
         "status": "completed",
@@ -16218,6 +16363,7 @@ class CommandExecutor:
             stdin=stdin,
             cwd=str(self.vcs_root),
             containment_root=self.vcs_root,
+            output_allowance_bytes=FORGE_CLI_HEAD_ALLOWANCE_BYTES,
         )
         return subprocess.CompletedProcess(
             argv, result.exit_code, result.stdout, result.stderr
@@ -17535,8 +17681,12 @@ class CommandExecutor:
         authors_kubeconfig: bool = False,
         stop: Callable[[], bool] | None = None,
         gcloud_attribution: str | None = None,
+        output_allowance_bytes: int = 0,
     ) -> ExecutionResult:
         """Run a command. `kubeconfig_path` is already resolved and trusted.
+
+        `output_allowance_bytes` is kept of each stream above the output cap,
+        for a command whose output opens with something that is not its answer.
 
         Callers hand this an absolute path the proxy itself owns; containment and
         regeneration happen in `execute` so that nothing reaching this point is
@@ -17698,7 +17848,7 @@ class CommandExecutor:
             captured = _capture_output(
                 process,
                 stdin=stdin.encode("utf-8") if stdin is not None else None,
-                limit=self.max_output_bytes,
+                limit=self.max_output_bytes + output_allowance_bytes,
                 timeout=effective_timeout,
                 caller=caller,
                 # The caller's own check (the snapshot clone's ceiling), or
@@ -17714,8 +17864,8 @@ class CommandExecutor:
                 executable if executable in self.ALLOWED_EXECUTABLES else LABEL_OTHER,
                 captured.peak_rss_bytes,
             )
-        stdout_text, stdout_cut = _bounded_text(captured.stdout, self.max_output_bytes)
-        stderr_text, stderr_cut = _bounded_text(captured.stderr, self.max_output_bytes)
+        stdout_text, stdout_cut = _bounded_text(captured.stdout, self.max_output_bytes + output_allowance_bytes)
+        stderr_text, stderr_cut = _bounded_text(captured.stderr, self.max_output_bytes + output_allowance_bytes)
         # Taken before the notes below are appended, which is where the output
         # was cut: by the cap, or by the kill of a command that timed out or was
         # stopped (the drain, a caller's ceiling) mid-write, which can end
@@ -17828,6 +17978,12 @@ def build_vcs_broker(
     assert_disjoint_roots(
         executor.vcs_root, executor.workspace_dir, purpose="version-control scratch"
     )
+    # One count for every API call this process sends to a forge: the request
+    # path's two transports, the readings sweep's, and the identity lookups
+    # each makes. The metrics endpoint reports it.
+    budget = forge_budget.ForgeBudget(calls_per_window=forge_budget.calls_per_hour_setting())
+    if metrics is not None:
+        metrics.forge_budget = budget
     broker = vcs_broker.VcsBroker(
         executor.vcs_root,
         git_runner=executor.execute_vcs_git,
@@ -17853,6 +18009,7 @@ def build_vcs_broker(
         cluster_exclusions=getattr(executor, "exclusions", None),
         auto_label_risk=True,
         track_record_reader=vcs_broker.read_track_record,
+        budget=budget,
         on_decision_memory_check=(
             metrics.record_decision_memory_check if metrics is not None else None
         ),
@@ -17904,7 +18061,14 @@ class _SweepTransport:
             return call()
 
 
-def sweep_transport_for(executor: CommandExecutor, forge, repo: str, *, opener: Callable[..., Any] | None = None):
+def sweep_transport_for(
+    executor: CommandExecutor,
+    forge,
+    repo: str,
+    *,
+    opener: Callable[..., Any] | None = None,
+    budget: forge_budget.ForgeBudget | None = None,
+):
     """The transport the readings sweep reads `repo` through, never the write credential's.
 
     GitHub, on either host: an in-process HTTP transport presenting the sweep
@@ -17948,10 +18112,15 @@ def sweep_transport_for(executor: CommandExecutor, forge, repo: str, *, opener: 
             ca_source=forge.ca_source,
             whoami_graphql=whoami_graphql,
             quota_from_headers=getattr(forge, "quota_from_headers", None),
+            resource_quota_from_headers=getattr(forge, "resource_quota_from_headers", None),
         )
-        return _SweepTransport(transport, lambda: executor.drop_sweep_credential(forge.name, repo))
+        # Counted inside the retry, so a call asked twice counts twice.
+        return _SweepTransport(
+            forge_budget.metered(budget, transport, forge, repo),
+            lambda: executor.drop_sweep_credential(forge.name, repo),
+        )
     if forge.transport == FORGE_HTTP_TRANSPORT and forge.api_url:
-        return providers.HttpTransport(
+        return forge_budget.metered(budget, providers.HttpTransport(
             forge.api_url,
             lambda: forge.credential.headers(repo),
             forge.error_overrides,
@@ -17965,7 +18134,8 @@ def sweep_transport_for(executor: CommandExecutor, forge, repo: str, *, opener: 
             ca_source=forge.ca_source,
             allow_http=(forge.scheme == FORGE_HTTP_SCHEME),
             quota_from_headers=getattr(forge, "quota_from_headers", None),
-        )
+            resource_quota_from_headers=getattr(forge, "resource_quota_from_headers", None),
+        ), forge, repo)
     raise providers.ForgeUnsupported(f"{forge.name} has no HTTP transport for the readings sweep")
 
 
@@ -18022,7 +18192,9 @@ def start_readings_sweep(executor: CommandExecutor, broker) -> None:
         return
     sweep = vcs_readings.ReadingsSweep(
         registry=broker.registry,
-        transport_for=lambda forge, repo: sweep_transport_for(executor, forge, repo),
+        transport_for=lambda forge, repo: sweep_transport_for(
+            executor, forge, repo, budget=getattr(broker, "forge_budget", None)
+        ),
         metrics=CredentialProxyHandler.metrics,
         managed_repositories=sweep_repositories,
         app_credential=sweep_app_credential,
@@ -18618,6 +18790,8 @@ class ProxyMetrics:
         self._tool_invocations: dict[tuple[str, str, str], int] = {}
         self._requests: dict[tuple[str, str], int] = {}
         self._vcs: dict[tuple[str, str, str], int] = {}
+        # The forge-call budget whose counts `render` reports; None renders none.
+        self.forge_budget: forge_budget.ForgeBudget | None = None
         self._decision_memory_checks: dict[str, int] = {}
         # The sweep's last reading of each kind, None until the first; a
         # withheld reading leaves the previous one here.
@@ -18953,6 +19127,55 @@ class ProxyMetrics:
         with self._lock:
             self._failures[(kind, tool)] = self._failures.get((kind, tool), 0) + 1
 
+    def _forge_budget_lines(self) -> list[str]:
+        """The forge-call budget's series, or none when no budget is wired."""
+        budget = self.forge_budget
+        if budget is None:
+            return []
+
+        def provider_label(provider: str) -> str:
+            return provider if provider in VCS_PROVIDERS else LABEL_OTHER
+
+        calls: dict[tuple[int, str], int] = {}
+        for (priority, provider), count in budget.calls().items():
+            key = (priority, provider_label(provider))
+            calls[key] = calls.get(key, 0) + count
+        lines = [
+            f"# HELP {VCS_FORGE_CALLS_METRIC} API calls the broker sent to a forge, by the priority of the job that asked (1 is a caller that named no job) and provider.",
+            f"# TYPE {VCS_FORGE_CALLS_METRIC} counter",
+        ]
+        for (priority, provider), count in sorted(calls.items()):
+            lines.append(
+                f'{VCS_FORGE_CALLS_METRIC}{{{VCS_PRIORITY_LABEL}="{priority}",'
+                f'{VCS_PROVIDER_LABEL}="{_escape_label_value(provider)}"}} {count}'
+            )
+        lines += [
+            f"# HELP {VCS_FORGE_CALLS_HELD_METRIC} Forge API calls the broker held to keep the request quota for higher priorities, by priority. A held call was not sent.",
+            f"# TYPE {VCS_FORGE_CALLS_HELD_METRIC} counter",
+        ]
+        held = budget.held_calls()
+        for priority in forge_budget.HELD_PRIORITIES:
+            lines.append(f'{VCS_FORGE_CALLS_HELD_METRIC}{{{VCS_PRIORITY_LABEL}="{priority}"}} {held.get(priority, 0)}')
+        quotas: dict[tuple[str, str], tuple[int, int]] = {}
+        for (provider, resource), (limit, remaining) in budget.quotas().items():
+            label = (provider_label(provider), resource if resource in VCS_QUOTA_RESOURCES else LABEL_OTHER)
+            if label not in quotas or remaining < quotas[label][1]:
+                quotas[label] = (limit, remaining)
+        for metric, index, what in (
+            (VCS_FORGE_QUOTA_LIMIT_METRIC, 0, "The limit of a request quota"),
+            (VCS_FORGE_QUOTA_REMAINING_METRIC, 1, "What is left of a request quota"),
+        ):
+            lines += [
+                f"# HELP {metric} {what} a provider last reported, by provider and by which of its quotas (resource): of that quota's scopes, the one with the least remaining. Absent until a forge answer reports one.",
+                f"# TYPE {metric} gauge",
+            ]
+            for (provider, resource), reading in sorted(quotas.items()):
+                lines.append(
+                    f'{metric}{{{VCS_PROVIDER_LABEL}="{_escape_label_value(provider)}",'
+                    f'{VCS_RESOURCE_LABEL}="{_escape_label_value(resource)}"}} {reading[index]}'
+                )
+        return lines
+
     def render(self) -> str:
         with self._lock:
             invocations = sorted(self._tool_invocations.items())
@@ -19086,6 +19309,7 @@ class ProxyMetrics:
                 f'{TOOL_STATUS_LABEL}="{_escape_label_value(status)}",'
                 f'{VCS_PROVIDER_LABEL}="{_escape_label_value(provider)}"}} {count}'
             )
+        lines += self._forge_budget_lines()
         lines += [
             f"# HELP {DECISION_MEMORY_CHECKS_METRIC} Stage B OKF decision-memory guard checks evaluated on /v1/vcs/publish, by verdict (allow, warn, block, error).",
             f"# TYPE {DECISION_MEMORY_CHECKS_METRIC} counter",
@@ -22734,6 +22958,12 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         decision, offered = mcp_relay_decision(principal, server_name, message)
         if decision.allowed:
             decision = self._mcp_exclusion_decision(server_name, message) or decision
+        if decision.allowed:
+            # A Config Connector cluster or node pool read in a form the broker
+            # can't redact, for every caller (config_connector_metadata).
+            node_refusal = config_connector_metadata.check_call(server_name, message)
+            if node_refusal is not None:
+                decision = command_policy.Decision(allowed=False, rule_id=node_refusal[0], message=node_refusal[1])
         if not decision.allowed:
             LOGGER.warning("mcp blocked request_id=%s rule=%s", request_id, decision.rule_id)
             reply = mcp_policy.refusal(message, decision) if entry is not None else None
@@ -22833,6 +23063,18 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 refused = ("UPSTREAM_UNREADABLE", "the upstream tools/list reply could not be read")
             else:
                 reply_body = filtered
+        if refused is None:
+            # A gke Kubernetes read that reaches Config Connector clusters or
+            # node pools loses their node metadata values, for every caller; a
+            # reply the broker can't redact is refused (config_connector_metadata,
+            # docs/designs/config-connector-node-metadata.md).
+            node_reply = config_connector_metadata.redact_reply(server_name, message, reply_body)
+            if node_reply is None:
+                refused = config_connector_metadata.REFUSED_REPLY
+            else:
+                reply_body, node_reached = node_reply
+                if node_reached:
+                    LOGGER.info("mcp config connector reply redacted request_id=%s", request_id)
         listing_tool = _mcp_listing_tool(server_name, message)
         if (
             refused is None
@@ -23810,6 +24052,19 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             return
         result[CLAIM_TOKEN_FIELD] = self.claim_tokens.mint(url, repository, number)
 
+    def _forge_job(self) -> "contextlib.AbstractContextManager[None]":
+        """The block in which this request's forge calls are its named job's.
+
+        A request with no job header, a handler built without headers (the
+        route tests) and a broker with no budget all run as they did.
+        """
+        budget = getattr(self.vcs, "forge_budget", None)
+        if not isinstance(budget, forge_budget.ForgeBudget):
+            return contextlib.nullcontext()
+        headers = getattr(self, "headers", None)
+        named = headers.get(forge_budget.JOB_HEADER) if headers is not None else None
+        return budget.named(forge_budget.job_from_header(named))
+
     def _dispatch_vcs_post(self, verb: str) -> str:
         """Answer one version-control request and return its outcome label.
 
@@ -24071,11 +24326,12 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     try:
                         self.vcs.require_agent_proposal(verb, payload)
                     except vcs_broker.ProposalNotOurs as exc:
-                        rule = (
-                            RULE_CALLER_VCS_LABELS
-                            if isinstance(exc, vcs_broker.ProfileLabelsRefused)
-                            else RULE_CALLER_VCS_OWNERSHIP
-                        )
+                        if isinstance(exc, vcs_broker.ProfileLabelsRefused):
+                            rule = RULE_CALLER_VCS_LABELS
+                        elif isinstance(exc, vcs_broker.ScheduleBranchRefused):
+                            rule = RULE_CALLER_VCS_SCHEDULE_BRANCH
+                        else:
+                            rule = RULE_CALLER_VCS_OWNERSHIP
                         LOGGER.warning(
                             "vcs write refused for a profile caller verb=%s rule=%s reason=%s",
                             _sanitize_for_logging(verb),
@@ -24118,7 +24374,19 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                         )
                         return TOOL_STATUS_BLOCKED
                 try:
-                    result = route(payload)
+                    # The job the caller named, for the forge-call budget: a
+                    # scheduling hint the route's forge calls are counted
+                    # under, and never part of whether the verb is allowed.
+                    with self._forge_job():
+                        result = route(payload)
+                except vcs_broker.ProposalOpenedNotDraft as exc:
+                    # Refused, and the proposal is open on the forge all the
+                    # same: the task owns it and the write is logged, as on a
+                    # create that was answered. No claim token: it is not announced.
+                    if role == CALLER_ROLE_PROFILE and verb == PROPOSAL_CREATE_VERB:
+                        self._record_task_proposal(principal, exc.created, task_key)
+                    self._log_profile_write(principal, verb, exc.created, task_key)
+                    raise
                 except BaseException:
                     if fresh_branch is not None:
                         # The publish that would have made the branch failed;
