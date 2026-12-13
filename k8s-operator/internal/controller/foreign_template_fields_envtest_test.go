@@ -18,7 +18,6 @@ package controller
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
@@ -299,7 +298,7 @@ func reportedAndKept(t *testing.T, e *foreignEnvtest, name string, paths []strin
 			t.Errorf("the operator holds a %s entry on the Deployment: it wrote it other than by its apply", mf.Operation)
 		}
 	}
-	if !sameJSON(before.Spec, after.Spec) {
+	if !jsonEqual(before.Spec, after.Spec) {
 		t.Errorf("the Deployment's spec changed under a report-only check")
 	}
 	events := drainEvents(e.rec)
@@ -379,13 +378,6 @@ func assertRankedNamed(t *testing.T, what, msg string, paths []string) {
 	if named < len(paths) && !strings.Contains(msg, "more)") {
 		t.Errorf("%s leaves out %s without saying so: %q", what, paths[named], msg)
 	}
-}
-
-// sameJSON compares two specs as JSON.
-func sameJSON(a, b any) bool {
-	ja, errA := json.Marshal(a)
-	jb, errB := json.Marshal(b)
-	return errA == nil && errB == nil && string(ja) == string(jb)
 }
 
 // TestForeignFieldsOnTheBrokerAreReportedAndKeptEnvtest: another manager adds
@@ -745,5 +737,50 @@ func TestAnInjectionAnnotationBehindEnvVarsIsStillNamedEnvtest(t *testing.T) {
 	}
 	if cond := e.condition(t); cond == nil || !strings.Contains(cond.Message, annotation) {
 		t.Errorf("the condition does not name %s: %+v", annotation, cond)
+	}
+}
+
+// TestEnvAddedByAnUpdateIsReportedPerEntryEnvtest: another manager adds env
+// through a merge patch (an Update operation, whose managedFields mark the
+// list it created with "."); the finding names each env var, and a second
+// one added later is a new Event naming it.
+func TestEnvAddedByAnUpdateIsReportedPerEntryEnvtest(t *testing.T) {
+	e := newForeignEnvtest(t, "foreign-update-env")
+	name := e.agent.Name + "-gateway"
+	dep := e.deployment(t, name)
+	idx := -1
+	for i, c := range dep.Spec.Template.Spec.Containers {
+		if len(c.Env) == 0 {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		t.Skip("every gateway container renders env; nothing to add a fresh list to")
+	}
+	container := dep.Spec.Template.Spec.Containers[idx].Name
+	addEnv := func(envName string) {
+		t.Helper()
+		live := e.deployment(t, name)
+		base := live.DeepCopy()
+		live.Spec.Template.Spec.Containers[idx].Env = append(live.Spec.Template.Spec.Containers[idx].Env, corev1.EnvVar{Name: envName, Value: "x"})
+		if err := e.cl.Patch(context.Background(), live, client.MergeFrom(base), client.FieldOwner(foreignEnvtestManager)); err != nil {
+			t.Fatalf("adding %s: %v", envName, err)
+		}
+	}
+	path := func(envName string) string {
+		return "spec.template.spec.containers[name=\"" + container + "\"].env[name=\"" + envName + "\"]"
+	}
+	addEnv("FIRST_FOREIGN")
+	e.reconcile(t, "first")
+	events := eventsNaming(drainEvents(e.rec), reasonForeignFieldFound, name)
+	if len(events) != 1 || !strings.Contains(events[0], path("FIRST_FOREIGN")) {
+		t.Fatalf("want one Event naming %s, got %q", path("FIRST_FOREIGN"), events)
+	}
+	addEnv("SECOND_FOREIGN")
+	e.reconcile(t, "second")
+	events = eventsNaming(drainEvents(e.rec), reasonForeignFieldFound, name)
+	if len(events) != 1 || !strings.Contains(events[0], path("SECOND_FOREIGN")) || strings.Contains(events[0], path("FIRST_FOREIGN")) {
+		t.Errorf("want one new Event naming only %s, got %q", path("SECOND_FOREIGN"), events)
 	}
 }

@@ -20,6 +20,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -460,7 +461,7 @@ func TestForeignTemplateFieldsMessageIsStableAndBounded(t *testing.T) {
 	for i := range 200 {
 		flood.add(dep, foreignPath(`f:volumes`, `k:{"name":"`+strings.Repeat("v", 40)+strings.Repeat("x", i)+`"}`))
 	}
-	if msg := flood.message(); len(msg) > foreignFieldMessageMax+len(" (and 200 more)") || !strings.Contains(msg, "more)") {
+	if msg := flood.message(); len(msg) > foreignFieldMessageMax || !strings.Contains(msg, "more)") {
 		t.Errorf("flood message is %d bytes (cap %d) or names no remainder", len(msg), foreignFieldMessageMax)
 	}
 	if (*foreignTemplateFields)(nil).message() != "" {
@@ -535,5 +536,47 @@ func TestQuoteManagersCapsTheList(t *testing.T) {
 	}
 	if got := quoteManagers([]string{"a"}); got != `"a"` {
 		t.Errorf("quoteManagers = %s", got)
+	}
+}
+
+// TestAKeyedListAnUpdateCreatedIsReportedPerEntry: an Update-operation
+// manager marks the list it created with "."; it is still read entry by
+// entry.
+func TestAKeyedListAnUpdateCreatedIsReportedPerEntry(t *testing.T) {
+	ours := managedEntry(fieldOwner, metav1.ManagedFieldsOperationApply, `{"f:spec":{"f:template":{"f:spec":{"f:containers":{"k:{\"name\":\"broker\"}":{".":{},"f:name":{}}}}}}}`)
+	foreign := managedEntry("kubectl-edit", metav1.ManagedFieldsOperationUpdate, `{"f:spec":{"f:template":{"f:spec":{"f:containers":{"k:{\"name\":\"broker\"}":{
+		"f:env":{".":{},"k:{\"name\":\"A\"}":{".":{},"f:name":{},"f:value":{}},"k:{\"name\":\"B\"}":{".":{},"f:name":{},"f:value":{}}}}}}}}}`)
+	got, err := findForeignTemplateFields([]metav1.ManagedFieldsEntry{ours, foreign}, foreignFieldScope{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"spec.template.spec.containers[name=\"broker\"].env[name=\"A\"] by kubectl-edit",
+		"spec.template.spec.containers[name=\"broker\"].env[name=\"B\"] by kubectl-edit",
+	}
+	if d := foreignDisplays(got); !slices.Equal(d, want) {
+		t.Errorf("got %q, want %q", d, want)
+	}
+}
+
+// TestJoinBoundedNeverPassesTheBound: whatever the entries, the joined text
+// with its " (and N more)" or a cut first entry stays within the bound.
+func TestJoinBoundedNeverPassesTheBound(t *testing.T) {
+	for _, entries := range [][]string{
+		{strings.Repeat("x", 5000)},
+		{strings.Repeat("x", 5000), "b", "c"},
+		slices.Repeat([]string{strings.Repeat("y", 97)}, 50),
+		slices.Repeat([]string{strings.Repeat("é", 60)}, 30),
+	} {
+		got := joinBounded("prefix: ", entries, foreignFieldMessageMax)
+		if len(got) > foreignFieldMessageMax {
+			t.Errorf("joined %d entries into %d bytes, over %d", len(entries), len(got), foreignFieldMessageMax)
+		}
+		if !utf8.ValidString(got) {
+			t.Errorf("joined text is not valid UTF-8")
+		}
+		if len(entries) > 1 && !strings.Contains(got, "more)") && len(got) > foreignFieldMessageMax/2 {
+			t.Errorf("a cut list does not say how many were left out: %q", got[len(got)-40:])
+		}
 	}
 }

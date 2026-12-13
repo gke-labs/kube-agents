@@ -247,6 +247,9 @@ func truncateOnRune(s string, max int) string {
 	if len(s) <= max {
 		return s
 	}
+	if max < len(truncationMark) {
+		return ""
+	}
 	cut := max - len(truncationMark)
 	for cut > 0 && !utf8.RuneStart(s[cut]) {
 		cut--
@@ -402,7 +405,9 @@ func walkForeignSubtree(foreign, ours fieldsTree, prefix []string, emit func([]s
 		}
 		if isKeyedListNode(child) {
 			for entry := range child {
-				emit(append(slices.Clone(path), entry))
+				if entry != fieldsV1SelfMarker {
+					emit(append(slices.Clone(path), entry))
+				}
 			}
 			continue
 		}
@@ -411,16 +416,22 @@ func walkForeignSubtree(foreign, ours fieldsTree, prefix []string, emit func([]s
 }
 
 // isKeyedListNode reports whether every child of t is a k: list entry.
+// isKeyedListNode reports whether t is a keyed list: at least one k: entry
+// and nothing else but the node's own "." marker, which an Update-operation
+// manager (kubectl edit, set env, a client Update) writes on a list it
+// created.
 func isKeyedListNode(t fieldsTree) bool {
-	if len(t) == 0 {
-		return false
-	}
+	keyed := false
 	for k := range t {
-		if !strings.HasPrefix(k, fieldsV1KeyPrefix) {
+		switch {
+		case k == fieldsV1SelfMarker:
+		case strings.HasPrefix(k, fieldsV1KeyPrefix):
+			keyed = true
+		default:
 			return false
 		}
 	}
-	return true
+	return keyed
 }
 
 // liveForeignValue is a finding's value in the live object (as unstructured
@@ -754,18 +765,42 @@ func sortForeignFields(fields []foreignField) {
 // rank order, cut under foreignFieldMessageMax (less room) with a count of
 // what was left out.
 func describeForeignFields(prefix string, fields []foreignField, room int) string {
+	entries := make([]string, 0, len(fields))
+	for _, f := range fields {
+		entries = append(entries, fmt.Sprintf("%s (field manager %s)", f.boundedDisplay(), quoteManagers(f.managers)))
+	}
+	return joinBounded(prefix, entries, foreignFieldMessageMax-room)
+}
+
+// joinBounded joins entries after prefix with "; ", within max bytes: an
+// entry goes in only while the " (and N more)" the rest would need still
+// fits after it, and a first entry too long on its own is cut on a rune
+// boundary to leave that room.
+func joinBounded(prefix string, entries []string, max int) string {
+	more := func(n int) string {
+		if n == 0 {
+			return ""
+		}
+		return fmt.Sprintf(" (and %d more)", n)
+	}
 	var b strings.Builder
 	b.WriteString(prefix)
-	for i, f := range fields {
-		entry := fmt.Sprintf("%s (field manager %s)", f.boundedDisplay(), quoteManagers(f.managers))
+	for i, e := range entries {
 		if i > 0 {
-			entry = "; " + entry
+			e = "; " + e
 		}
-		if b.Len()+len(entry) > foreignFieldMessageMax-room && i > 0 {
-			fmt.Fprintf(&b, " (and %d more)", len(fields)-i)
-			break
+		rest := more(len(entries) - i - 1)
+		if b.Len()+len(e)+len(rest) <= max {
+			b.WriteString(e)
+			continue
 		}
-		b.WriteString(entry)
+		if i == 0 {
+			b.WriteString(truncateOnRune(e, max-b.Len()-len(rest)))
+			b.WriteString(rest)
+		} else {
+			b.WriteString(more(len(entries) - i))
+		}
+		break
 	}
 	return b.String()
 }
@@ -1081,31 +1116,11 @@ func (c *foreignTemplateFields) message() string {
 		}
 		return recs[i].field.display() < recs[j].field.display()
 	})
-	var b strings.Builder
-	b.WriteString("Fields another manager added, reported and kept: ")
-	for i, r := range recs {
-		entry := fmt.Sprintf("Deployment %s %s (field manager %s)", r.deployment, r.field.boundedDisplay(), quoteManagers(r.field.managers))
-		if i > 0 {
-			entry = "; " + entry
-		}
-		if b.Len()+len(entry) > foreignFieldMessageMax {
-			if i == 0 {
-				cut := foreignFieldMessageMax - b.Len()
-				for cut > 0 && !utf8.RuneStart(entry[cut]) {
-					cut--
-				}
-				b.WriteString(entry[:cut] + "...")
-				if len(recs) > 1 {
-					fmt.Fprintf(&b, " (and %d more)", len(recs)-1)
-				}
-				break
-			}
-			fmt.Fprintf(&b, " (and %d more)", len(recs)-i)
-			break
-		}
-		b.WriteString(entry)
+	entries := make([]string, 0, len(recs))
+	for _, r := range recs {
+		entries = append(entries, fmt.Sprintf("Deployment %s %s (field manager %s)", r.deployment, r.field.boundedDisplay(), quoteManagers(r.field.managers)))
 	}
-	return b.String()
+	return joinBounded("Fields another manager added, reported and kept: ", entries, foreignFieldMessageMax)
 }
 
 // foreignTemplateFieldsConditionCurrent reports whether the condition already
