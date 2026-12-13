@@ -334,3 +334,128 @@ func TestSizingAutopilotOverrideBandAndStandardRefusal(t *testing.T) {
 	assertQuantity(t, gotShell.Requests, corev1.ResourceCPU, "500m")
 }
 
+func TestValidateAgentAPIAuthAndShellAutopilotWarnings(t *testing.T) {
+	t.Parallel()
+
+	// 1. No false band warning: medium Autopilot requests 500m CPU, so 3Gi memory
+	// is 6.0 GiB/vCPU (inside [1, 6.5]), whereas Standard 150m would warn 20 GiB/vCPU.
+	aaMed3Gi := sizingAgent(sizingProfileMedium, sizingProfileMedium, nil, nil)
+	aaMed3Gi.Spec.Deployment.AgentAPIAuth = &agentv1alpha1.AgentAPIAuthSpec{
+		Resources: &corev1.ResourceRequirements{
+			Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("3Gi")},
+		},
+	}
+	if errs, warns := ValidateAgentAPIAuthResources(aaMed3Gi, agentAPIAuthResourcesPath); len(errs) != 0 || len(warns) != 0 {
+		t.Fatalf("agentAPIAuth medium requests.memory=3Gi: errs=%v warns=%v, want none", errs, warns)
+	}
+
+	// 2. Limit-only clamp warning names the Autopilot 2Gi request, and emits no
+	// warning when limits.memory=2Gi matches the Autopilot request.
+	aaMedLim2Gi := sizingAgent(sizingProfileMedium, sizingProfileMedium, nil, nil)
+	aaMedLim2Gi.Spec.Deployment.AgentAPIAuth = &agentv1alpha1.AgentAPIAuthSpec{
+		Resources: &corev1.ResourceRequirements{
+			Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("2Gi")},
+		},
+	}
+	if errs, warns := ValidateAgentAPIAuthResources(aaMedLim2Gi, agentAPIAuthResourcesPath); len(errs) != 0 || len(warns) != 0 {
+		t.Fatalf("agentAPIAuth medium limits.memory=2Gi: errs=%v warns=%v, want none", errs, warns)
+	}
+
+	aaMedLim3Gi := sizingAgent(sizingProfileMedium, sizingProfileMedium, nil, nil)
+	aaMedLim3Gi.Spec.Deployment.AgentAPIAuth = &agentv1alpha1.AgentAPIAuthSpec{
+		Resources: &corev1.ResourceRequirements{
+			Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("3Gi")},
+		},
+	}
+	errs, warns := ValidateAgentAPIAuthResources(aaMedLim3Gi, agentAPIAuthResourcesPath)
+	if len(errs) != 0 || len(warns) != 1 || !strings.Contains(warns[0], "2Gi") {
+		t.Fatalf("agentAPIAuth medium limits.memory=3Gi: errs=%v warns=%v, want 1 warning naming 2Gi", errs, warns)
+	}
+
+	// 3. Missed band warning caught: fleet Autopilot requests 4Gi memory, so
+	// requests.cpu=100m alone is 40 GiB/vCPU (outside band).
+	aaFleetCPU := sizingAgent(sizingProfileFleet, sizingProfileFleet, nil, nil)
+	aaFleetCPU.Spec.Deployment.AgentAPIAuth = &agentv1alpha1.AgentAPIAuthSpec{
+		Resources: &corev1.ResourceRequirements{
+			Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m")},
+		},
+	}
+	errs, warns = ValidateAgentAPIAuthResources(aaFleetCPU, agentAPIAuthResourcesPath)
+	if len(errs) != 0 || len(warns) != 1 || !strings.Contains(warns[0], "4Gi") {
+		t.Fatalf("agentAPIAuth fleet requests.cpu=100m: errs=%v warns=%v, want 1 band warning naming 4Gi", errs, warns)
+	}
+
+	// Same Autopilot warning semantics for shellSandbox.
+	shMedLim3Gi := sizingAgent(sizingProfileMedium, sizingProfileMedium, nil, nil)
+	shMedLim3Gi.Spec.Harness = &agentv1alpha1.HarnessSpec{
+		Experimental: &agentv1alpha1.ExperimentalSpec{
+			ShellSandbox: &agentv1alpha1.ShellSandboxSpec{
+				Resources: &corev1.ResourceRequirements{
+					Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("3Gi")},
+				},
+			},
+		},
+	}
+	errs, warns = ValidateShellSandboxResources(shMedLim3Gi, shellSandboxResourcesPath)
+	if len(errs) != 0 || len(warns) != 1 || !strings.Contains(warns[0], "2Gi") {
+		t.Fatalf("shellSandbox medium limits.memory=3Gi: errs=%v warns=%v, want 1 warning naming 2Gi", errs, warns)
+	}
+
+	shFleetCPU := sizingAgent(sizingProfileFleet, sizingProfileFleet, nil, nil)
+	shFleetCPU.Spec.Harness = &agentv1alpha1.HarnessSpec{
+		Experimental: &agentv1alpha1.ExperimentalSpec{
+			ShellSandbox: &agentv1alpha1.ShellSandboxSpec{
+				Resources: &corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m")},
+				},
+			},
+		},
+	}
+	errs, warns = ValidateShellSandboxResources(shFleetCPU, shellSandboxResourcesPath)
+	if len(errs) != 0 || len(warns) != 1 || !strings.Contains(warns[0], "4Gi") {
+		t.Fatalf("shellSandbox fleet requests.cpu=100m: errs=%v warns=%v, want 1 band warning naming 4Gi", errs, warns)
+	}
+}
+
+func TestUsageFleetShapeClearsAfterAllProbesFailStreak(t *testing.T) {
+	t.Parallel()
+	poller := &UsageCounterPoller{r: &PlatformAgentReconciler{}}
+	agent := sizingAgent(sizingProfileAuto, sizingProfileSmall, nil, nil)
+	agent.Namespace = "default"
+	agent.Name = "fleet-agent"
+	allFailed := []usageScrapedPod{{Clusters: &usageClusterGauges{Registered: 3, Monitored: 3}}}
+
+	// Miss 1: holds prior fleet-shape reading across a single poll before first probe completes.
+	down := poller.noteFleetShapeReading(agent, false)
+	if down {
+		t.Fatalf("miss 1: noteFleetShapeReading = true, want false")
+	}
+	got, known := usageFleetShapeForPoll(agent, allFailed, down)
+	if known || got != nil {
+		t.Fatalf("miss 1: usageFleetShapeForPoll = (%v, %v), want (nil, false)", got, known)
+	}
+
+	// Miss 2 (reaches usageScrapeFailureEventStreak): clears stale fleet* fields.
+	down = poller.noteFleetShapeReading(agent, false)
+	if !down {
+		t.Fatalf("miss 2: noteFleetShapeReading = false, want true")
+	}
+	got, known = usageFleetShapeForPoll(agent, allFailed, down)
+	if !known || got != nil {
+		t.Fatalf("miss 2: usageFleetShapeForPoll = (%v, %v), want (nil, true)", got, known)
+	}
+
+	// Recovery resets the streak so a subsequent single miss holds again.
+	if poller.noteFleetShapeReading(agent, true) {
+		t.Fatalf("recovery: noteFleetShapeReading = true, want false")
+	}
+	if poller.noteFleetShapeReading(agent, false) {
+		t.Fatalf("post-recovery miss 1: noteFleetShapeReading = true, want false")
+	}
+
+	// Departed CR entries are pruned when a sweep finishes without them.
+	poller.forgetDepartedNewerFieldRecords(map[string]bool{})
+	if len(poller.fleetShapeMisses) != 0 {
+		t.Fatalf("fleetShapeMisses after prune = %v, want empty", poller.fleetShapeMisses)
+	}
+}

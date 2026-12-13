@@ -200,6 +200,13 @@ type UsageCounterPoller struct {
 	// memory, like streaks: a leader change delays the clear by one streak and
 	// never advances it.
 	gatewayMisses map[string]int
+	// fleetShapeMisses counts, per CR, consecutive polls in which the watcher is
+	// up with registered clusters (> 0) and no scraped replica exported a counted
+	// fleet-shape reading (every cluster's fleet-shape probe failed, or the first
+	// probe has not completed yet). At usageScrapeFailureEventStreak the poll
+	// clears the fleet* fields to absent rather than holding stale values and
+	// pinning the proactive sizing floor indefinitely.
+	fleetShapeMisses map[string]int
 	// readingMisses counts, per CR and per reading, the consecutive polls in
 	// which no body of the reading's target carried it: the target
 	// unreadable, or read without the reading's series. The cluster gauges'
@@ -367,6 +374,25 @@ func (p *UsageCounterPoller) noteGatewayReading(agent *agentv1alpha1.PlatformAge
 	return p.gatewayMisses[key] >= usageScrapeFailureEventStreak
 }
 
+// noteFleetShapeReading records whether this poll had a fleet-shape reading (or
+// an immediate-clear state: watcher off, watcher down, or zero registered
+// clusters) and reports whether consecutive misses have reached
+// usageScrapeFailureEventStreak.
+func (p *UsageCounterPoller) noteFleetShapeReading(agent *agentv1alpha1.PlatformAgent, read bool) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	key := usagePollKey(agent)
+	if read {
+		delete(p.fleetShapeMisses, key)
+		return false
+	}
+	if p.fleetShapeMisses == nil {
+		p.fleetShapeMisses = map[string]int{}
+	}
+	p.fleetShapeMisses[key]++
+	return p.fleetShapeMisses[key] >= usageScrapeFailureEventStreak
+}
+
 // noteReadings records, per reading, whether this poll's bodies carried it for
 // the CR, and returns each reading's run of misses: a reading read ends its
 // run. The people reading is not counted, and any run it had is dropped,
@@ -417,6 +443,11 @@ func (p *UsageCounterPoller) forgetDepartedNewerFieldRecords(swept map[string]bo
 	for key := range p.gatewayMisses {
 		if !swept[key] {
 			delete(p.gatewayMisses, key)
+		}
+	}
+	for key := range p.fleetShapeMisses {
+		if !swept[key] {
+			delete(p.fleetShapeMisses, key)
 		}
 	}
 	for key := range p.readingMisses {
@@ -639,7 +670,17 @@ func (p *UsageCounterPoller) pollAgent(ctx context.Context, cached *agentv1alpha
 	}
 	watcherDown := p.noteGatewayReading(cached, gatewayRead)
 	gauges, gaugesKnown := usageClusterGaugesForPoll(cached, scraped, watcherDown)
-	fleetShape, fleetShapeKnown := usageFleetShapeForPoll(cached, scraped, watcherDown)
+	fleetShapeRead := !eventWatcherEnabled(cached) || watcherDown || (gaugesKnown && gauges != nil && gauges.Registered == 0)
+	if !fleetShapeRead {
+		for _, s := range scraped {
+			if s.FleetShape != nil {
+				fleetShapeRead = true
+				break
+			}
+		}
+	}
+	fleetShapeDown := p.noteFleetShapeReading(cached, fleetShapeRead)
+	fleetShape, fleetShapeKnown := usageFleetShapeForPoll(cached, scraped, watcherDown || fleetShapeDown)
 	volume, volumeKnown := usageDataVolumeForPoll(cached, scraped, gatewayRead, watcherDown)
 	dispatcher := usageDispatcherForPoll(scraped)
 	forges := usageForgesForPoll(scraped)
@@ -748,13 +789,13 @@ func usageClusterGaugesForPoll(agent *agentv1alpha1.PlatformAgent, scraped []usa
 
 // usageFleetShapeForPoll is the fleet-shape reading this poll projects, on the
 // same rules as usageClusterGaugesForPoll: clears to nil when the watcher is off
-// or down for the event streak, or when the watcher is ready with zero
-// registered clusters (so stale fleet* readings and their proactive sizing floor
-// clear once all clusters are removed). Otherwise takes the largest of each
-// figure across gateway replicas that have completed at least one fleet-shape
-// probe.
-func usageFleetShapeForPoll(agent *agentv1alpha1.PlatformAgent, scraped []usageScrapedPod, watcherDown bool) (reading *usageFleetShape, known bool) {
-	if !eventWatcherEnabled(agent) || watcherDown {
+// or down for the event streak, when fleet-shape probes have missed for the
+// event streak, or immediately when the watcher is ready with zero registered
+// clusters (so stale fleet* readings and their proactive sizing floor clear).
+// Otherwise takes the largest of each figure across gateway replicas that have
+// completed at least one fleet-shape probe.
+func usageFleetShapeForPoll(agent *agentv1alpha1.PlatformAgent, scraped []usageScrapedPod, clearNow bool) (reading *usageFleetShape, known bool) {
+	if !eventWatcherEnabled(agent) || clearNow {
 		return nil, true
 	}
 	sawClusterGauge := false
