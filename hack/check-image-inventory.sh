@@ -40,7 +40,7 @@ readonly PLUGIN_DIR=agentplugins
 readonly DEBIAN_UPGRADE_RUN='RUN apt-get update -o APT::Update::Error-Mode=any && apt-get upgrade -y --no-install-recommends && held="$(apt-mark showhold)" && if [ -n "${held}" ]; then echo "held packages block the upgrade: ${held}" >&2; exit 1; fi && simulated="$(apt-get -s dist-upgrade)" && if printf "%s\n" "${simulated}" | grep "^Inst" >&2; then echo "the upgrade kept a package back" >&2; exit 1; fi && rm -rf /var/lib/apt/lists/*'
 # The Dockerfile a failure points to for the upgrade line, when the one it
 # read is the FROM and the COPY alone.
-readonly UPGRADE_RUN_EXAMPLE=a2a/Dockerfile.persona-cluster
+readonly UPGRADE_RUN_EXAMPLE=agentplugins/pubsub-platform/Dockerfile
 MIRROR=registry.example.invalid/mirror
 
 # The Terraform variable that picks the cert-manager chart version the
@@ -285,6 +285,18 @@ check_base_image golang a2a/Dockerfile.tools GOLANG_IMAGE GOLANG_VERSION
 check_base_image distroless-static a2a/Dockerfile.tools DISTROLESS_IMAGE DISTROLESS_VERSION
 check_base_image golang a2a/Dockerfile.teams-inbound GOLANG_IMAGE GOLANG_VERSION
 check_base_image distroless-static a2a/Dockerfile.teams-inbound DISTROLESS_IMAGE DISTROLESS_VERSION
+check_base_image golang a2a/Dockerfile.persona-cluster GOLANG_IMAGE GOLANG_VERSION
+check_base_image distroless-static a2a/Dockerfile.persona-cluster DISTROLESS_IMAGE DISTROLESS_VERSION
+check_base_image golang a2a/Dockerfile.persona-tse GOLANG_IMAGE GOLANG_VERSION
+check_base_image distroless-static a2a/Dockerfile.persona-tse DISTROLESS_IMAGE DISTROLESS_VERSION
+check_base_image golang a2a/Dockerfile.persona-fleet-audit GOLANG_IMAGE GOLANG_VERSION
+check_base_image distroless-static a2a/Dockerfile.persona-fleet-audit DISTROLESS_IMAGE DISTROLESS_VERSION
+check_base_image golang a2a/Dockerfile.persona-helpers GOLANG_IMAGE GOLANG_VERSION
+check_base_image distroless-static a2a/Dockerfile.persona-helpers DISTROLESS_IMAGE DISTROLESS_VERSION
+check_base_image golang a2a/Dockerfile.persona-helpers-cluster GOLANG_IMAGE GOLANG_VERSION
+check_base_image distroless-static a2a/Dockerfile.persona-helpers-cluster DISTROLESS_IMAGE DISTROLESS_VERSION
+check_base_image golang a2a/Dockerfile.persona-project-planner GOLANG_IMAGE GOLANG_VERSION
+check_base_image distroless-static a2a/Dockerfile.persona-project-planner DISTROLESS_IMAGE DISTROLESS_VERSION
 # The Hermes bridge sidecar (a2a/Dockerfile.hermes-bridge): the bridge binary
 # on the distroless base, like the a2a images above. The image itself is a
 # first-party inventory entry (hermes-bridge), published by the release
@@ -368,30 +380,19 @@ check_literal_from() {
 
 check_literal_from debian agentplugins/pubsub-platform/Dockerfile files/platforms/pubsub/
 check_literal_from debian agentplugins/gke-stockout-investigator/Dockerfile files/
-# A persona image has the same three-line shape, with the persona directory as
-# its build context and the payload under /files, where profilepod mounts it.
-check_literal_from debian a2a/Dockerfile.persona-cluster . /files/
-check_literal_from debian a2a/Dockerfile.persona-tse . /files/
-check_literal_from debian a2a/Dockerfile.persona-fleet-audit . /files/
-check_literal_from debian a2a/Dockerfile.persona-helpers . /files/
-check_literal_from debian a2a/Dockerfile.persona-helpers-cluster . /files/
-check_literal_from debian a2a/Dockerfile.persona-project-planner . /files/
 
 # The calls above name their files, so a third plugin copied from the pair
-# (agentplugins/README.md, "Adding a plugin"), or a second persona image copied
-# from a2a/Dockerfile.persona-cluster, would carry a pin nothing compares to
-# the inventory while this check stayed green. Every Dockerfile under
-# PLUGIN_DIR, and every a2a/Dockerfile.persona-*, must have been through
-# check_literal_from, which records
-# each file it is given before judging it, so a file that failed the fence is
-# reported once, as drift or shape, not again here.
+# (agentplugins/README.md, "Adding a plugin") would carry a pin nothing compares
+# to the inventory while this check stayed green. Every Dockerfile under
+# PLUGIN_DIR must have been through check_literal_from, which records each file
+# it is given before judging it, so a file that failed the fence is reported
+# once, as drift or shape, not again here.
 check_plugin_dockerfiles_are_fenced() {
   local dockerfile
-  for dockerfile in "$PLUGIN_DIR"/*/Dockerfile a2a/Dockerfile.persona-*; do
+  for dockerfile in "$PLUGIN_DIR"/*/Dockerfile; do
     [ -e "$dockerfile" ] || continue
-    case $dockerfile in *.dockerignore) continue ;; esac
     grep -qxF "$dockerfile" <<<"${fenced_plugin_dockerfiles:-}" ||
-      fail "$dockerfile has no check_literal_from call in hack/check-image-inventory.sh, so its FROM pin is not held in step with $INVENTORY. Add one beside the existing calls, naming the inventory entry and the COPY source (agentplugins/README.md, \"Adding a plugin\"), and for a persona image the COPY destination too."
+      fail "$dockerfile has no check_literal_from call in hack/check-image-inventory.sh, so its FROM pin is not held in step with $INVENTORY. Add one beside the existing calls, naming the inventory entry and the COPY source (agentplugins/README.md, \"Adding a plugin\")."
   done
 }
 check_plugin_dockerfiles_are_fenced

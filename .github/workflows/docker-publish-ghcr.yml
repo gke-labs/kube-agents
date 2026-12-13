@@ -330,6 +330,8 @@ jobs:
         with:
           context: agents/cluster/persona
           file: a2a/Dockerfile.persona-cluster
+          build-contexts: |
+            a2a=./a2a
           platforms: linux/amd64
           push: true
           tags: |
@@ -344,6 +346,8 @@ jobs:
         with:
           context: agents/tse/persona
           file: a2a/Dockerfile.persona-tse
+          build-contexts: |
+            a2a=./a2a
           platforms: linux/amd64
           push: true
           tags: |
@@ -357,6 +361,8 @@ jobs:
         with:
           context: agents/fleet-audit/persona
           file: a2a/Dockerfile.persona-fleet-audit
+          build-contexts: |
+            a2a=./a2a
           platforms: linux/amd64
           push: true
           tags: |
@@ -370,6 +376,8 @@ jobs:
         with:
           context: agents/helpers/persona
           file: a2a/Dockerfile.persona-helpers
+          build-contexts: |
+            a2a=./a2a
           platforms: linux/amd64
           push: true
           tags: |
@@ -382,6 +390,8 @@ jobs:
         with:
           context: agents/project-planner/persona
           file: a2a/Dockerfile.persona-project-planner
+          build-contexts: |
+            a2a=./a2a
           platforms: linux/amd64
           push: true
           tags: |
@@ -395,6 +405,8 @@ jobs:
         with:
           context: agents/helpers-cluster/persona
           file: a2a/Dockerfile.persona-helpers-cluster
+          build-contexts: |
+            a2a=./a2a
           platforms: linux/amd64
           push: true
           tags: |

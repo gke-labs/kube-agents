@@ -175,6 +175,36 @@ EXCEPTIONS = (
         "The apt signing key of the Google Cloud package repository: a key and not a binary. "
         "apt checks the packages against it.",
     ),
+    LineException(
+        "a2a/Dockerfile.persona-cluster",
+        "COPY --from=a2a ",
+        "Named local BuildKit context (--build-context a2a=a2a) pointing at the in-repo a2a directory.",
+    ),
+    LineException(
+        "a2a/Dockerfile.persona-tse",
+        "COPY --from=a2a ",
+        "Named local BuildKit context (--build-context a2a=a2a) pointing at the in-repo a2a directory.",
+    ),
+    LineException(
+        "a2a/Dockerfile.persona-fleet-audit",
+        "COPY --from=a2a ",
+        "Named local BuildKit context (--build-context a2a=a2a) pointing at the in-repo a2a directory.",
+    ),
+    LineException(
+        "a2a/Dockerfile.persona-helpers",
+        "COPY --from=a2a ",
+        "Named local BuildKit context (--build-context a2a=a2a) pointing at the in-repo a2a directory.",
+    ),
+    LineException(
+        "a2a/Dockerfile.persona-helpers-cluster",
+        "COPY --from=a2a ",
+        "Named local BuildKit context (--build-context a2a=a2a) pointing at the in-repo a2a directory.",
+    ),
+    LineException(
+        "a2a/Dockerfile.persona-project-planner",
+        "COPY --from=a2a ",
+        "Named local BuildKit context (--build-context a2a=a2a) pointing at the in-repo a2a directory.",
+    ),
 )
 
 # The Dockerfiles of the tree that the check does not read: files that this

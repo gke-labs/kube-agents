@@ -29,16 +29,17 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 RUN CGO_ENABLED=0 go build -trimpath -o /out/mcp ./cmd/mcp \
- && CGO_ENABLED=0 go build -trimpath -o /out/curator ./cmd/curator
+ && CGO_ENABLED=0 go build -trimpath -o /out/curator ./cmd/curator \
+ && CGO_ENABLED=0 go build -trimpath -o /out/stage-files ./cmd/stage-files
 # The build fails on a dependency whose license is not allowed; then the
 # license and NOTICE of each Go module in the image's binaries, Go's own, and
 # this repository's LICENSE (a2a/LICENSE, a copy of the root one that
 # tests/test_license_notices.py holds identical), as hack/licenses/notices.sh
 # writes them for the images built from the repository root, without the
 # other license and notice files that the script adds.
-RUN CGO_ENABLED=0 GOOS=linux go-licenses check ./cmd/mcp ./cmd/curator \
+RUN CGO_ENABLED=0 GOOS=linux go-licenses check ./cmd/mcp ./cmd/curator ./cmd/stage-files \
       --allowed_licenses="$GO_LICENSES_ALLOWED" --ignore github.com/gke-labs/kube-agents/ \
- && CGO_ENABLED=0 GOOS=linux go-licenses save ./cmd/mcp ./cmd/curator \
+ && CGO_ENABLED=0 GOOS=linux go-licenses save ./cmd/mcp ./cmd/curator ./cmd/stage-files \
       --ignore github.com/gke-labs/kube-agents/ --save_path /out/licenses/third_party \
  && mkdir -p /out/licenses/third_party/go \
  && cp "$(go env GOROOT)/LICENSE" "$(go env GOROOT)/PATENTS" /out/licenses/third_party/go/ \
@@ -47,7 +48,7 @@ RUN CGO_ENABLED=0 GOOS=linux go-licenses check ./cmd/mcp ./cmd/curator \
       "Licenses for the software in this image built from https://github.com/gke-labs/kube-agents." \
       "" \
       "LICENSE: kube-agents, Apache License 2.0." \
-      "third_party/: the license of each Go module compiled into mcp curator" \
+      "third_party/: the license of each Go module compiled into mcp, curator and stage-files" \
       "(by module path), with its NOTICE file where it has one; third_party/go/ is the Go" \
       "standard library and runtime, linked into each of them." \
       "" \
@@ -61,6 +62,7 @@ RUN CGO_ENABLED=0 GOOS=linux go-licenses check ./cmd/mcp ./cmd/curator \
 FROM ${DISTROLESS_IMAGE}:${DISTROLESS_VERSION}
 COPY --from=build /out/mcp /mcp
 COPY --from=build /out/curator /curator
+COPY --from=build /out/stage-files /stage-files
 COPY --from=build /out/licenses/ /usr/share/licenses/kube-agents/
 USER nonroot
 ENTRYPOINT ["/mcp"]

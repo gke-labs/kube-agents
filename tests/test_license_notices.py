@@ -152,7 +152,7 @@ class LicenseNoticesTest(unittest.TestCase):
         found = _module_context_dockerfiles()
         for name in _KNOWN_A2A_IMAGES:
             self.assertIn(f"a2a/Dockerfile.{name}", found)
-        self.assertNotIn("a2a/Dockerfile.persona-cluster", found)
+        self.assertIn("a2a/Dockerfile.persona-cluster", found)
 
     def test_each_image_built_from_a_module_root_ships_checked_notices(self):
         pinned, allowed = _pinned_version(), _allowed()

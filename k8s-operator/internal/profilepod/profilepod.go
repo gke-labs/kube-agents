@@ -9,8 +9,8 @@
 // An image's payload lives under PayloadDir (/files) inside the image, in both
 // mount modes, so one image works on every cluster: with image volumes the
 // mount selects that directory with a subPath, and when staged only that
-// directory is copied. The rest of the image (a /bin/sh the staging fallback
-// needs, say) never reaches the mount, so it can't land on PATH.
+// directory is copied. The rest of the image (/stage-files, say) never
+// reaches the mount, so it can't land on PATH.
 //
 // The package holds no controller state. Callers pass the profile and whether
 // the cluster can mount image volumes, and put the result into whichever pod
@@ -18,7 +18,6 @@
 package profilepod
 
 import (
-	"fmt"
 	"path"
 	"strings"
 
@@ -33,6 +32,7 @@ const (
 	// PersonaMountPath is where the persona image is mounted. The worker's
 	// persona adapter reads it from here.
 	PersonaMountPath = "/persona"
+	stageFilesBin    = "/stage-files"
 
 	// ToolsMountRoot is the parent of every tools image's mount.
 	ToolsMountRoot = "/opt/tools"
@@ -105,8 +105,8 @@ func ToolMountPath(name string) string {
 // With imageVolumesSupported, each image is an image volume, which the kubelet
 // mounts read-only, with PayloadDir as the mount's subPath. Without it (GKE
 // Autopilot, or Kubernetes below 1.35) each image gets an emptyDir and an init
-// container that copies PayloadDir into it, the way AgentPlugin images are
-// staged; such an image must then ship /bin/sh.
+// container that runs /stage-files to copy PayloadDir into it; such an image
+// must then ship /stage-files.
 func RenderPersonaAndTools(profile *agentv1alpha1.AgentProfile, imageVolumesSupported bool) Rendered {
 	var r Rendered
 	r.add(personaVolumeName, profile.Spec.Persona.Image, nil, PersonaMountPath, personaStagingSizeLimit, imageVolumesSupported)
@@ -147,35 +147,21 @@ func (r *Rendered) add(volume, image string, policy *corev1.PullPolicy, mountPat
 	r.Mounts = append(r.Mounts, mount)
 }
 
-// stagingContainer copies an image's PayloadDir into its emptyDir, entry by
-// entry. It never copies the directory itself onto the mount: cp -a would then
-// re-apply /files's mode and times to the kubelet-owned mount root, which GNU
-// cp treats as an error when the container is not root. It fails
-// when the image has no PayloadDir or the copy is empty, so a mis-built image
-// stops the pod instead of starting a harness with an empty mount. It copies
-// nothing else from the image: unlike AgentPlugin's staging there is no
-// top-level fallback, which would also have copied the mount into itself for
-// /persona.
+// stagingContainer copies an image's PayloadDir into its emptyDir via the
+// static /stage-files binary (so distroless persona and tools images need no
+// /bin/sh or cp). It never re-applies /files's mode onto the kubelet-owned
+// mount root, and fails when the image has no PayloadDir or the copy is empty.
 func stagingContainer(volume, image string, pullPolicy corev1.PullPolicy, mountPath, sizeLimit string) corev1.Container {
 	resources := *stagingResources.DeepCopy()
 	ephemeral := resource.MustParse(sizeLimit)
 	ephemeral.Add(resource.MustParse(stagingLogsAllowance))
 	resources.Requests[corev1.ResourceEphemeralStorage] = ephemeral
 	resources.Limits[corev1.ResourceEphemeralStorage] = ephemeral.DeepCopy()
-	script := fmt.Sprintf(`set -e
-src=/%s
-dst=%q
-[ -d "$src" ] || { echo "image has no $src directory; a persona or tools image keeps its payload there" >&2; exit 1; }
-for item in "$src"/* "$src"/.[!.]* "$src"/..?*; do
-  [ -e "$item" ] || [ -L "$item" ] || continue
-  cp -a "$item" "$dst"/
-done
-[ -n "$(ls -A "$dst")" ] || { echo "$src is empty" >&2; exit 1; }`, PayloadDir, mountPath)
 	return corev1.Container{
 		Name:            stagePrefix + volume,
 		Image:           image,
 		ImagePullPolicy: pullPolicy,
-		Command:         []string{"/bin/sh", "-c", script},
+		Command:         []string{stageFilesBin, "/" + PayloadDir, mountPath},
 		Resources:       resources,
 		SecurityContext: &corev1.SecurityContext{
 			AllowPrivilegeEscalation: ptr.To(false),

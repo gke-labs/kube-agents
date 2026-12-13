@@ -42,13 +42,6 @@ _LIFTED_FUNCTIONS = ("fail", "normalise", "check_literal_from")
 _CALL_SITES = (
     "check_literal_from debian agentplugins/pubsub-platform/Dockerfile files/platforms/pubsub/",
     "check_literal_from debian agentplugins/gke-stockout-investigator/Dockerfile files/",
-    # A persona image: the persona directory is the context, the payload /files/.
-    "check_literal_from debian a2a/Dockerfile.persona-cluster . /files/",
-    "check_literal_from debian a2a/Dockerfile.persona-tse . /files/",
-    "check_literal_from debian a2a/Dockerfile.persona-fleet-audit . /files/",
-    "check_literal_from debian a2a/Dockerfile.persona-helpers . /files/",
-    "check_literal_from debian a2a/Dockerfile.persona-helpers-cluster . /files/",
-    "check_literal_from debian a2a/Dockerfile.persona-project-planner . /files/",
 )
 
 # The sweep after the call sites: a plugin Dockerfile the fence never saw is
@@ -105,16 +98,14 @@ _DOCKERIGNORE_SUFFIX = ".dockerignore"
 _SHIPPED_DOCKERFILES = tuple(
     sorted(
         path.relative_to(_REPO_ROOT).as_posix()
-        for pattern in ("agentplugins/*/Dockerfile", "a2a/Dockerfile.persona-*")
-        for path in _REPO_ROOT.glob(pattern)
-        if path.suffix != _DOCKERIGNORE_SUFFIX
+        for path in _REPO_ROOT.glob("agentplugins/*/Dockerfile")
     )
 )
 # The Dockerfile a failure points to for the upgrade line, declared in the
 # script and lifted with the function that reads it.
 _EXAMPLE_CONSTANT = "UPGRADE_RUN_EXAMPLE"
 _EXAMPLE_DECLARATION = lift_constant(_EXAMPLE_CONSTANT, _SCRIPT.read_text(), _SCRIPT)
-_MISSING_RUN = "the upgrade RUN is missing: copy the RUN line from a2a/Dockerfile.persona-cluster"
+_MISSING_RUN = "the upgrade RUN is missing: copy the RUN line from agentplugins/pubsub-platform/Dockerfile"
 
 
 def _run_check(dockerfile: str, pin: str = _PIN, src: str = _SRC, dest: str = "") -> subprocess.CompletedProcess:
@@ -445,13 +436,6 @@ class CheckLiteralFromTest(unittest.TestCase):
                 result = _run_check(body, src=".", dest=dest)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(_SHAPE, result.stderr)
-
-    def test_an_unfenced_persona_dockerfile_fails_naming_it(self):
-        result = _run_persona_sweep(fenced=False)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn(f"a2a/Dockerfile.persona-x {_UNFENCED}", result.stderr)
-        self.assertEqual(_run_persona_sweep(fenced=True).returncode, 0)
-
 
 if __name__ == "__main__":
     unittest.main()

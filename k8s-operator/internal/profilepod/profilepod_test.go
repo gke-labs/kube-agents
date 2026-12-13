@@ -177,13 +177,16 @@ func runStage(t *testing.T, c corev1.Container, mountPath string, payload map[st
 			t.Fatal(err)
 		}
 	}
-	script := c.Command[2]
-	script = strings.Replace(script, "src=/files", "src="+filepath.Join(root, "files"), 1)
-	script = strings.Replace(script, `dst="`+mountPath+`"`, `dst="`+dst+`"`, 1)
-	if strings.Contains(script, mountPath) {
-		t.Fatalf("could not redirect the script's mount path: %s", script)
+	if len(c.Command) != 3 || c.Command[0] != "/stage-files" || c.Command[1] != "/files" || c.Command[2] != mountPath {
+		t.Fatalf("unexpected staging command %v", c.Command)
 	}
-	out, err := exec.Command("/bin/sh", "-c", script).CombinedOutput()
+	repoRoot, err := filepath.Abs(filepath.Join("..", "..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("go", "run", "./cmd/stage-files", filepath.Join(root, "files"), dst)
+	cmd.Dir = filepath.Join(repoRoot, "a2a")
+	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return string(out), err
 	}
