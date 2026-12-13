@@ -71,6 +71,7 @@ const (
 	// named in them.
 	foreignFieldMessageMax = 1024
 	foreignFieldEntryMax   = 200
+	foreignManagerNameMax  = 64
 	truncationMark         = "..."
 
 	// The fieldsV1 element prefixes this file reads: a struct field, a list
@@ -170,7 +171,7 @@ func (t fieldsTree) at(path ...string) fieldsTree {
 // under the same name replaces the operator's applied set, and the operator's
 // next apply removes whatever it added.
 func isOperatorFieldEntry(e metav1.ManagedFieldsEntry) bool {
-	return e.Manager == fieldOwner && e.Operation == metav1.ManagedFieldsOperationApply
+	return e.Manager == fieldOwner && e.Operation == metav1.ManagedFieldsOperationApply && e.Subresource == ""
 }
 
 // foreignField is one in-scope node that only other managers own.
@@ -298,8 +299,9 @@ func selectorLabelKeys(dep *appsv1.Deployment) map[string]bool {
 
 // findForeignTemplateFields reads managedFields and returns every in-scope
 // node owned by another manager and not by the operator's apply, sorted by
-// path. Entries for a subresource (status) are skipped; they cannot own the
-// template.
+// path. It sees only what an entry names: a field no entry names (an
+// admission mutation of the operator's own apply, or an entry its writer
+// removed before any pass saw it) is not found.
 func findForeignTemplateFields(managed []metav1.ManagedFieldsEntry, scope foreignFieldScope) ([]foreignField, error) {
 	ours := fieldsTree{}
 	type managerSet struct {
@@ -308,7 +310,10 @@ func findForeignTemplateFields(managed []metav1.ManagedFieldsEntry, scope foreig
 	}
 	var foreign []managerSet
 	for _, e := range managed {
-		if e.Subresource != "" || e.FieldsV1 == nil {
+		// An entry for a subresource is read like any other: the status
+		// entries the API server writes never name the template, and any
+		// writer can mark its own entry as one.
+		if e.FieldsV1 == nil {
 			continue
 		}
 		tree, err := parseFieldsV1(e.FieldsV1.Raw)
@@ -367,6 +372,20 @@ func findForeignTemplateFields(managed []metav1.ManagedFieldsEntry, scope foreig
 		return strings.Join(out[i].path, "\x00") < strings.Join(out[j].path, "\x00")
 	})
 	return out, nil
+}
+
+// operatorOwnedTree is the union of the operator's Apply entries.
+func operatorOwnedTree(managed []metav1.ManagedFieldsEntry) fieldsTree {
+	ours := fieldsTree{}
+	for _, e := range managed {
+		if e.FieldsV1 == nil || !isOperatorFieldEntry(e) {
+			continue
+		}
+		if tree, err := parseFieldsV1(e.FieldsV1.Raw); err == nil {
+			ours.merge(tree)
+		}
+	}
+	return ours
 }
 
 // isSelectorLabelPath reports whether full is a template label the selector
@@ -674,9 +693,9 @@ func imagePullPolicyDefault(image string) corev1.PullPolicy {
 
 // foreignFieldRank orders findings hostile-first, so a reader, and the
 // bounded Event and condition messages, see a sidecar or a hostPath before a
-// pile of env vars or labels: containers and what runs in them (image,
-// command, args, lifecycle hooks, a probe's exec, ports, restartPolicy);
-// template annotations (one can make a webhook inject a container or set an
+// pile of env vars or labels: whole containers and initContainers; what
+// runs in a container (image, command, args, lifecycle hooks, a probe's
+// exec, ports, restartPolicy); template annotations (one can make a webhook inject a container or set an
 // AppArmor profile); volumes; host settings (host namespaces, hostAliases,
 // DNS); security context and service account; env; mounts; scheduling;
 // spec.paused; everything else; then template labels.
@@ -700,7 +719,7 @@ func foreignFieldRank(path []string) int {
 			return foreignRankContainer
 		}
 		if slices.Contains(containerProbeFields, rel[2]) && (len(rel) == 3 || rel[3] == probeExecField) {
-			return foreignRankContainer
+			return foreignRankContainerField
 		}
 		if rank, ok := foreignContainerFieldRanks[rel[2]]; ok {
 			return rank
@@ -715,6 +734,7 @@ func foreignFieldRank(path []string) int {
 
 const (
 	foreignRankContainer = iota
+	foreignRankContainerField
 	foreignRankAnnotation
 	foreignRankVolume
 	foreignRankHost
@@ -732,8 +752,8 @@ var (
 	// probeExecField is a probe's command, which runs in the container.
 	probeExecField             = "f:exec"
 	foreignContainerFieldRanks = map[string]int{
-		"f:image": foreignRankContainer, "f:command": foreignRankContainer, "f:args": foreignRankContainer,
-		"f:lifecycle": foreignRankContainer, "f:ports": foreignRankContainer, "f:restartPolicy": foreignRankContainer,
+		"f:image": foreignRankContainerField, "f:command": foreignRankContainerField, "f:args": foreignRankContainerField,
+		"f:lifecycle": foreignRankContainerField, "f:ports": foreignRankContainerField, "f:restartPolicy": foreignRankContainerField,
 		"f:securityContext": foreignRankPrivilege,
 		"f:env":             foreignRankEnv, "f:envFrom": foreignRankEnv,
 		"f:volumeMounts": foreignRankMount, "f:volumeDevices": foreignRankMount,
@@ -750,7 +770,10 @@ var (
 	}
 )
 
-// sortForeignFields orders findings by rank, then path.
+// sortForeignFields orders findings by rank, then path, and then brings the
+// first of each rank class to the front, in rank order: fourteen ports on a
+// container must not push a hostPath volume or hostPID out of a bounded
+// message.
 func sortForeignFields(fields []foreignField) {
 	sort.SliceStable(fields, func(i, j int) bool {
 		ri, rj := foreignFieldRank(fields[i].path), foreignFieldRank(fields[j].path)
@@ -759,6 +782,23 @@ func sortForeignFields(fields []foreignField) {
 		}
 		return fields[i].display() < fields[j].display()
 	})
+	firstOfEachRank(fields, func(i int) int { return foreignFieldRank(fields[i].path) })
+}
+
+// firstOfEachRank reorders a slice already sorted by rank so the first item
+// of each rank comes first (in rank order), the rest after in their order.
+func firstOfEachRank[T any](items []T, rank func(int) int) {
+	var heads, rest []T
+	last := -1
+	for i, it := range items {
+		if r := rank(i); r != last {
+			heads = append(heads, it)
+			last = r
+			continue
+		}
+		rest = append(rest, it)
+	}
+	copy(items, append(heads, rest...))
 }
 
 // describeForeignFields is "path (field manager "m"); ..." for fields in
@@ -836,8 +876,10 @@ func foreignFieldScopeFor(agent *agentv1alpha1.PlatformAgent, dep *appsv1.Deploy
 // stretch they have been present. Lost on restart, which costs one more Event
 // per field.
 type foreignFieldMemory struct {
-	mu       sync.Mutex
-	reported map[types.NamespacedName]map[string]bool
+	mu sync.Mutex
+	// reported maps each Deployment's reported paths to their value digest
+	// (foreignValueDigest).
+	reported map[types.NamespacedName]map[string]string
 	// remembered are the findings themselves, for a recheck that cannot read
 	// the Deployment, and scopes the scope each was found in, which a recheck
 	// uses rather than deriving it again from labels another writer can
@@ -855,7 +897,7 @@ func (m *foreignFieldMemory) forget(key types.NamespacedName) {
 
 func (r *PlatformAgentReconciler) foreignFieldMemoryFor(agent *agentv1alpha1.PlatformAgent) *foreignFieldMemory {
 	v, _ := r.foreignFieldMemory.LoadOrStore(client.ObjectKeyFromObject(agent), &foreignFieldMemory{
-		reported:   map[types.NamespacedName]map[string]bool{},
+		reported:   map[types.NamespacedName]map[string]string{},
 		remembered: map[types.NamespacedName][]foreignField{},
 		scopes:     map[types.NamespacedName]foreignFieldScope{},
 	})
@@ -909,9 +951,23 @@ func (r *PlatformAgentReconciler) reportForeignTemplateFieldsInScope(ctx context
 	defer mem.mu.Unlock()
 	reported := mem.reported[depKey]
 	if reported == nil {
-		reported = map[string]bool{}
+		reported = map[string]string{}
 	}
-	present := map[string]bool{}
+	// A field found before stays found while it is still on the object and
+	// the operator's apply doesn't own it, even when no entry names it any
+	// more: a writer can delete its own managedFields entry and leave the
+	// field.
+	seen := map[string]bool{}
+	for _, f := range found {
+		seen[strings.Join(f.path, "\x00")] = true
+	}
+	ours := operatorOwnedTree(dep.ManagedFields)
+	for _, f := range mem.remembered[depKey] {
+		if !seen[strings.Join(f.path, "\x00")] && ours.at(f.path...) == nil {
+			found = append(found, f)
+		}
+	}
+	present := map[string]string{}
 	var fresh, kept []foreignField
 	for _, f := range found {
 		value, ok := liveForeignValue(live, f.path)
@@ -919,8 +975,11 @@ func (r *PlatformAgentReconciler) reportForeignTemplateFieldsInScope(ctx context
 			continue
 		}
 		key := strings.Join(f.path, "\x00")
-		present[key] = true
-		if !reported[key] {
+		// A struct or list named whole (a lifecycle, a probe, affinity) is
+		// keyed with its value too, so a change inside it is a new finding.
+		digest := foreignValueDigest(value)
+		present[key] = digest
+		if old, ok := reported[key]; !ok || old != digest {
 			fresh = append(fresh, f)
 		}
 		kept = append(kept, f)
@@ -946,6 +1005,17 @@ func (r *PlatformAgentReconciler) reportForeignTemplateFieldsInScope(ctx context
 	mem.scopes[depKey] = scope
 }
 
+// foreignValueDigest is a whole-struct or list finding's value as JSON, or ""
+// for a scalar, whose change is the server's or the operator's business.
+func foreignValueDigest(v any) string {
+	switch v.(type) {
+	case map[string]any, []any:
+		j, _ := json.Marshal(v)
+		return string(j)
+	}
+	return ""
+}
+
 // foreignFieldAdvice is what an Event tells its reader: on the gateway, the
 // spec field that adds env, volumes and sidecars; elsewhere, where the spec
 // adds none, the docs section on removing the field.
@@ -962,7 +1032,7 @@ func quoteManagers(managers []string) string {
 	if len(managers) == 0 {
 		return ""
 	}
-	out := strconv.Quote(managers[0])
+	out := strconv.Quote(truncateOnRune(managers[0], foreignManagerNameMax))
 	if len(managers) > 1 {
 		out += fmt.Sprintf(" +%d", len(managers)-1)
 	}
@@ -1116,6 +1186,7 @@ func (c *foreignTemplateFields) message() string {
 		}
 		return recs[i].field.display() < recs[j].field.display()
 	})
+	firstOfEachRank(recs, func(i int) int { return foreignFieldRank(recs[i].field.path) })
 	entries := make([]string, 0, len(recs))
 	for _, r := range recs {
 		entries = append(entries, fmt.Sprintf("Deployment %s %s (field manager %s)", r.deployment, r.field.boundedDisplay(), quoteManagers(r.field.managers)))

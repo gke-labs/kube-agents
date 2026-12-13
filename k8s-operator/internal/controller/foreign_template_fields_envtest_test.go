@@ -25,6 +25,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -693,8 +694,11 @@ func TestARecheckedPoolKeepsItsScopeWhenItsLabelIsStrippedEnvtest(t *testing.T) 
 	if err := e.r.applyManaged(ctx, e.agent, pool.DeepCopy()); err != nil {
 		t.Fatalf("applying the pool: %v", err)
 	}
-	applyAs(t, e.cl, foreignEnvtestManager, ns, pool.Name, map[string]any{
-		"containers": []any{map[string]any{"name": "worker", "env": []any{map[string]any{"name": foreignEnvtestEnv, "value": "x"}}}},
+	applyDeploymentAs(t, e.cl, foreignEnvtestManager, ns, pool.Name, map[string]any{
+		"template": map[string]any{
+			"metadata": map[string]any{"annotations": map[string]any{"sidecar.istio.io/inject": "true"}},
+			"spec":     map[string]any{"containers": []any{map[string]any{"name": "worker", "env": []any{map[string]any{"name": foreignEnvtestEnv, "value": "x"}}}}},
+		},
 	})
 	if err := e.r.applyManaged(ctx, e.agent, pool.DeepCopy()); err != nil {
 		t.Fatalf("re-applying the pool: %v", err)
@@ -703,12 +707,22 @@ func TestARecheckedPoolKeepsItsScopeWhenItsLabelIsStrippedEnvtest(t *testing.T) 
 	if err := e.cl.Patch(ctx, &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: pool.Name, Namespace: ns}}, client.RawPatch(types.MergePatchType, strip), client.FieldOwner("label-stripper")); err != nil {
 		t.Fatalf("stripping the label: %v", err)
 	}
+	// A second annotation after the strip is new to the recheck, so only the
+	// remembered scope (template metadata on a pool) can find it.
+	applyDeploymentAs(t, e.cl, "late-annotator", ns, pool.Name, map[string]any{
+		"template": map[string]any{"metadata": map[string]any{"annotations": map[string]any{"vault.hashicorp.com/agent-inject": "true"}}},
+	})
 	drainEvents(e.rec)
 
 	rctx := withForeignTemplateFields(context.Background())
 	e.r.recheckUnappliedForeignTemplateFields(rctx, e.agent)
-	if msg := foreignTemplateFieldsFrom(rctx).message(); !strings.Contains(msg, foreignEnvtestEnv) {
+	msg := foreignTemplateFieldsFrom(rctx).message()
+	if !strings.Contains(msg, foreignEnvtestEnv) {
 		t.Errorf("the recheck dropped the pool's findings once its label was stripped: %q", msg)
+	}
+	// Template metadata is in scope on a pool only; the recheck must keep it.
+	if !strings.Contains(msg, "spec.template.metadata.annotations.vault.hashicorp.com/agent-inject") {
+		t.Errorf("the recheck lost the pool's template-metadata scope: %q", msg)
 	}
 }
 
@@ -783,4 +797,260 @@ func TestEnvAddedByAnUpdateIsReportedPerEntryEnvtest(t *testing.T) {
 	if len(events) != 1 || !strings.Contains(events[0], path("SECOND_FOREIGN")) || strings.Contains(events[0], path("FIRST_FOREIGN")) {
 		t.Errorf("want one new Event naming only %s, got %q", path("SECOND_FOREIGN"), events)
 	}
+}
+
+// managedFieldsWithout rewrites dep's managedFields by edit, through an
+// Update: what a writer with update rights on the Deployment can do to its
+// own entry.
+func rewriteManagedFields(t *testing.T, cl client.Client, namespace, name string, edit func([]metav1.ManagedFieldsEntry) []metav1.ManagedFieldsEntry) {
+	t.Helper()
+	dep := &appsv1.Deployment{}
+	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: namespace, Name: name}, dep); err != nil {
+		t.Fatal(err)
+	}
+	dep.ManagedFields = edit(dep.ManagedFields)
+	if err := cl.Update(context.Background(), dep, client.FieldOwner(foreignEnvtestManager)); err != nil {
+		t.Fatalf("rewriting managedFields: %v", err)
+	}
+}
+
+// intrudeSidecarAndHostPID adds a sidecar and hostPID as foreignEnvtestManager.
+func intrudeSidecarAndHostPID(t *testing.T, e *foreignEnvtest, name string) {
+	t.Helper()
+	applyAs(t, e.cl, foreignEnvtestManager, e.agent.Namespace, name, map[string]any{
+		"hostPID":    true,
+		"containers": []any{map[string]any{"name": foreignEnvtestSidecar, "image": "busybox"}},
+	})
+}
+
+func conditionNames(t *testing.T, e *foreignEnvtest, paths ...string) {
+	t.Helper()
+	cond := e.condition(t)
+	if cond == nil {
+		t.Fatalf("no %s condition", foreignTemplateFieldsConditionType)
+	}
+	for _, p := range paths {
+		if !strings.Contains(cond.Message, p) {
+			t.Errorf("the condition does not name %s: %q", p, cond.Message)
+		}
+	}
+}
+
+var (
+	sidecarPath = "spec.template.spec.containers[name=\"" + foreignEnvtestSidecar + "\"]"
+	hostPIDPath = "spec.template.spec.hostPID"
+)
+
+// TestAWriterThatDeletesItsOwnEntryIsStillReportedEnvtest: the writer of a
+// sidecar and hostPID removes its own managedFields entry after the first
+// report. The fields are still there and not the operator's, so the next
+// pass still reports them and the condition stays.
+func TestAWriterThatDeletesItsOwnEntryIsStillReportedEnvtest(t *testing.T) {
+	e := newForeignEnvtest(t, "foreign-entry-deleted")
+	name := credentialProxyName(e.agent)
+	intrudeSidecarAndHostPID(t, e, name)
+	e.reconcile(t, "found")
+	conditionNames(t, e, sidecarPath, hostPIDPath)
+	rewriteManagedFields(t, e.cl, e.agent.Namespace, name, func(m []metav1.ManagedFieldsEntry) []metav1.ManagedFieldsEntry {
+		var out []metav1.ManagedFieldsEntry
+		for _, entry := range m {
+			if entry.Manager != foreignEnvtestManager {
+				out = append(out, entry)
+			}
+		}
+		return out
+	})
+	for _, entry := range e.deployment(t, name).ManagedFields {
+		if entry.Manager == foreignEnvtestManager && entry.FieldsV1 != nil && strings.Contains(string(entry.FieldsV1.Raw), foreignEnvtestSidecar) {
+			t.Fatalf("the intruder's entry still names the sidecar: %s", entry.FieldsV1.Raw)
+		}
+	}
+	e.reconcile(t, "entry deleted")
+	conditionNames(t, e, sidecarPath, hostPIDPath)
+}
+
+// TestAWriterThatMarksItsEntryAsStatusIsStillReportedEnvtest: an entry
+// another writer marks as the status subresource is still read.
+func TestAWriterThatMarksItsEntryAsStatusIsStillReportedEnvtest(t *testing.T) {
+	e := newForeignEnvtest(t, "foreign-entry-status")
+	name := credentialProxyName(e.agent)
+	intrudeSidecarAndHostPID(t, e, name)
+	rewriteManagedFields(t, e.cl, e.agent.Namespace, name, func(m []metav1.ManagedFieldsEntry) []metav1.ManagedFieldsEntry {
+		for i := range m {
+			if m[i].Manager == foreignEnvtestManager {
+				m[i].Subresource = "status"
+			}
+		}
+		return m
+	})
+	e.reconcile(t, "status entry")
+	conditionNames(t, e, sidecarPath, hostPIDPath)
+}
+
+// TestPortPaddingDoesNotHideTheOtherClassesEnvtest: fourteen ports on the
+// operator's container beside an initContainer, a hostPath volume, hostPID
+// and hostNetwork: each class is named in the Event and the condition.
+func TestPortPaddingDoesNotHideTheOtherClassesEnvtest(t *testing.T) {
+	e := newForeignEnvtest(t, "foreign-ports")
+	name := credentialProxyName(e.agent)
+	container := e.deployment(t, name).Spec.Template.Spec.Containers[0].Name
+	var ports []any
+	for i := range 14 {
+		ports = append(ports, map[string]any{"containerPort": int64(20000 + i), "protocol": "TCP"})
+	}
+	applyAs(t, e.cl, foreignEnvtestManager, e.agent.Namespace, name, map[string]any{
+		"hostPID":        true,
+		"hostNetwork":    true,
+		"initContainers": []any{map[string]any{"name": "priv-init", "image": "busybox", "securityContext": map[string]any{"privileged": true}}},
+		"volumes":        []any{map[string]any{"name": "root", "hostPath": map[string]any{"path": "/"}}},
+		"containers":     []any{map[string]any{"name": container, "ports": ports}},
+	})
+	e.reconcile(t, "ports")
+	events := eventsNaming(drainEvents(e.rec), reasonForeignFieldFound, name)
+	if len(events) != 1 {
+		t.Fatalf("want one Event, got %q", events)
+	}
+	cond := e.condition(t)
+	if cond == nil {
+		t.Fatal("no condition")
+	}
+	for what, m := range map[string]string{"the Event": events[0], "the condition": cond.Message} {
+		for _, p := range []string{`spec.template.spec.initContainers[name="priv-init"]`, `spec.template.spec.volumes[name="root"]`, "ports[containerPort="} {
+			if !strings.Contains(m, p) {
+				t.Errorf("%s does not name %s: %q", what, p, m)
+			}
+		}
+		if !strings.Contains(m, "spec.template.spec.hostPID") && !strings.Contains(m, "spec.template.spec.hostNetwork") {
+			t.Errorf("%s names no host setting: %q", what, m)
+		}
+	}
+}
+
+// TestALongQuotedManagerNameCannotFillTheMessagesEnvtest: a 128-character
+// manager name of quote marks beside two ports and a sidecar; the sidecar is
+// still named.
+func TestALongQuotedManagerNameCannotFillTheMessagesEnvtest(t *testing.T) {
+	e := newForeignEnvtest(t, "foreign-long-manager")
+	name := credentialProxyName(e.agent)
+	container := e.deployment(t, name).Spec.Template.Spec.Containers[0].Name
+	manager := strings.Repeat(`"`, 128)
+	applyAs(t, e.cl, manager, e.agent.Namespace, name, map[string]any{
+		"containers": []any{
+			map[string]any{"name": container, "ports": []any{
+				map[string]any{"containerPort": int64(20001), "protocol": "TCP"},
+				map[string]any{"containerPort": int64(20002), "protocol": "TCP"},
+			}},
+			map[string]any{"name": "zz-sidecar", "image": "busybox"},
+		},
+	})
+	e.reconcile(t, "long manager")
+	sidecar := `spec.template.spec.containers[name="zz-sidecar"]`
+	events := eventsNaming(drainEvents(e.rec), reasonForeignFieldFound, name)
+	if len(events) != 1 || !strings.Contains(events[0], sidecar) {
+		t.Fatalf("want one Event naming the sidecar, got %q", events)
+	}
+	// With the name capped, all three entries fit; uncapped, the doubled
+	// quotes push the ports out.
+	for _, port := range []string{"containerPort=20001", "containerPort=20002"} {
+		if !strings.Contains(events[0], port) {
+			t.Errorf("the Event leaves out %s: %q", port, events[0])
+		}
+	}
+	conditionNames(t, e, sidecar, "containerPort=20001", "containerPort=20002")
+}
+
+// TestAChangeInsideAReportedStructIsReportedAgainEnvtest: a preStop hook is
+// reported as the container's lifecycle; adding a postStart hook inside the
+// same struct writes a second Event naming it again.
+func TestAChangeInsideAReportedStructIsReportedAgainEnvtest(t *testing.T) {
+	e := newForeignEnvtest(t, "foreign-lifecycle")
+	name := credentialProxyName(e.agent)
+	container := e.deployment(t, name).Spec.Template.Spec.Containers[0].Name
+	lifecycle := func(hooks map[string]any) {
+		applyAs(t, e.cl, foreignEnvtestManager, e.agent.Namespace, name, map[string]any{
+			"containers": []any{map[string]any{"name": container, "lifecycle": hooks}},
+		})
+	}
+	path := "spec.template.spec.containers[name=\"" + container + "\"].lifecycle"
+	lifecycle(map[string]any{"preStop": map[string]any{"sleep": map[string]any{"seconds": int64(1)}}})
+	e.reconcile(t, "preStop")
+	if events := eventsNaming(drainEvents(e.rec), reasonForeignFieldFound, path); len(events) != 1 {
+		t.Fatalf("want one Event naming %s, got %q", path, events)
+	}
+	lifecycle(map[string]any{
+		"preStop":   map[string]any{"sleep": map[string]any{"seconds": int64(1)}},
+		"postStart": map[string]any{"exec": map[string]any{"command": []any{"sh", "-c", "true"}}},
+	})
+	e.reconcile(t, "postStart")
+	if events := eventsNaming(drainEvents(e.rec), reasonForeignFieldFound, path); len(events) != 1 {
+		t.Errorf("a postStart hook added inside the reported lifecycle wrote no Event: %q", events)
+	}
+}
+
+// TestAFullReconcileRechecksADeploymentItDidNotApplyEnvtest: a checked
+// Deployment the render doesn't apply in this install carries a sidecar the
+// operator found earlier; a real full Reconcile keeps it in the condition
+// through the recheck in the ready writer.
+func TestAFullReconcileRechecksADeploymentItDidNotApplyEnvtest(t *testing.T) {
+	e := newForeignEnvtest(t, "foreign-unapplied-reconcile")
+	var name string
+	for _, candidate := range []string{a2aCuratorName(e.agent), a2aMCPName(e.agent), teamsInboundName(e.agent), credentialProxyExecTierName(e.agent)} {
+		if err := e.cl.Get(context.Background(), types.NamespacedName{Namespace: e.agent.Namespace, Name: candidate}, &appsv1.Deployment{}); apierrors.IsNotFound(err) {
+			name = candidate
+			break
+		}
+	}
+	if name == "" {
+		t.Fatal("every candidate Deployment is rendered in this install")
+	}
+	labels := map[string]string{"app": name}
+	dep := &appsv1.Deployment{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"},
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: e.agent.Namespace, Labels: labels},
+		Spec: appsv1.DeploymentSpec{
+			Selector: &metav1.LabelSelector{MatchLabels: labels},
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: labels},
+				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "example.com/x:v1"}}},
+			},
+		},
+	}
+	ctx := withForeignTemplateFields(context.Background())
+	if err := e.r.applyManaged(ctx, e.agent, dep.DeepCopy()); err != nil {
+		t.Fatal(err)
+	}
+	applyAs(t, e.cl, foreignEnvtestManager, e.agent.Namespace, name, map[string]any{
+		"containers": []any{map[string]any{"name": foreignEnvtestSidecar, "image": "busybox"}},
+	})
+	if err := e.r.applyManaged(ctx, e.agent, dep.DeepCopy()); err != nil {
+		t.Fatal(err)
+	}
+	e.reconcile(t, "full pass without that Deployment")
+	if err := e.cl.Get(context.Background(), types.NamespacedName{Namespace: e.agent.Namespace, Name: name}, &appsv1.Deployment{}); err != nil {
+		t.Fatalf("the reconcile removed %s, so this test no longer reaches the recheck: %v", name, err)
+	}
+	conditionNames(t, e, "Deployment "+e.agent.Namespace+"/"+name+" "+sidecarPath)
+}
+
+// TestAParkedPassWritesWhatItFoundEnvtest: a pass that parks early
+// (ShellSandboxKeysMissing) with a finding writes the condition.
+func TestAParkedPassWritesWhatItFoundEnvtest(t *testing.T) {
+	e := newForeignEnvtest(t, "foreign-parked")
+	name := credentialProxyName(e.agent)
+	intrudeSidecarAndHostPID(t, e, name)
+	if err := e.cl.Delete(context.Background(), shellSandboxKeysSecret(e.agent)); err != nil {
+		t.Fatal(err)
+	}
+	e.reconcile(t, "parked")
+	if ready := e.ready(t); ready == nil || ready.Reason == "Reconciled" {
+		t.Logf("Ready = %+v", ready)
+	}
+	got := &agentv1alpha1.PlatformAgent{}
+	if err := e.cl.Get(context.Background(), e.req.NamespacedName, got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Phase != degradedPhase {
+		t.Fatalf("the pass did not park: phase %s", got.Status.Phase)
+	}
+	conditionNames(t, e, sidecarPath)
 }

@@ -17,6 +17,12 @@ limitations under the License.
 package controller
 
 import (
+	"context"
+	"errors"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"slices"
 	"strings"
 	"testing"
@@ -496,21 +502,23 @@ func TestForeignFieldRankPutsHostileFieldsFirst(t *testing.T) {
 		got = append(got, f.display())
 	}
 	want := []string{
-		"spec.template.spec.containers[name=\"broker\"].lifecycle",
-		"spec.template.spec.containers[name=\"broker\"].livenessProbe.exec",
+		// The first of each rank, in rank order...
 		"spec.template.spec.containers[name=\"zzz\"]",
+		"spec.template.spec.containers[name=\"broker\"].lifecycle",
 		"spec.template.metadata.annotations.inject",
 		"spec.template.spec.volumes[name=\"v\"]",
 		"spec.template.spec.hostAliases",
-		"spec.template.spec.hostPID",
 		"spec.template.spec.securityContext",
 		"spec.template.spec.containers[name=\"broker\"].env[name=\"A\"]",
 		"spec.template.spec.containers[name=\"broker\"].volumeMounts[mountPath=\"/x\"]",
 		"spec.template.spec.nodeSelector",
 		"spec.paused",
 		"spec.template.spec.containers[name=\"broker\"].livenessProbe.periodSeconds",
-		"spec.template.spec.priorityClassName",
 		"spec.template.metadata.labels.aaa",
+		// ...then the rest in rank order.
+		"spec.template.spec.containers[name=\"broker\"].livenessProbe.exec",
+		"spec.template.spec.hostPID",
+		"spec.template.spec.priorityClassName",
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("order:\n got %q\nwant %q", got, want)
@@ -578,5 +586,79 @@ func TestJoinBoundedNeverPassesTheBound(t *testing.T) {
 		if len(entries) > 1 && !strings.Contains(got, "more)") && len(got) > foreignFieldMessageMax/2 {
 			t.Errorf("a cut list does not say how many were left out: %q", got[len(got)-40:])
 		}
+	}
+}
+
+// TestForeignFieldRankRows pins the rank of each field the table names.
+func TestForeignFieldRankRows(t *testing.T) {
+	broker := `k:{"name":"broker"}`
+	for _, tc := range []struct {
+		f    foreignField
+		want int
+	}{
+		{foreignPath(`f:containers`, broker, `f:image`), foreignRankContainerField},
+		{foreignPath(`f:containers`, broker, `f:command`), foreignRankContainerField},
+		{foreignPath(`f:containers`, broker, `f:args`), foreignRankContainerField},
+		{foreignPath(`f:initContainers`, `k:{"name":"i"}`), foreignRankContainer},
+		{foreignPath(`f:shareProcessNamespace`), foreignRankHost},
+		{foreignPath(`f:hostUsers`), foreignRankHost},
+		{foreignPath(`f:hostNetwork`), foreignRankHost},
+		{foreignPath(`f:hostIPC`), foreignRankHost},
+		{foreignPath(`f:dnsConfig`), foreignRankHost},
+		{foreignPath(`f:runtimeClassName`), foreignRankScheduling},
+		{foreignPath(`f:automountServiceAccountToken`), foreignRankPrivilege},
+	} {
+		if got := foreignFieldRank(tc.f.path); got != tc.want {
+			t.Errorf("rank(%s) = %d, want %d", tc.f.display(), got, tc.want)
+		}
+	}
+}
+
+// TestTruncateOnRuneCutsOnABoundary: a cut that lands inside a multibyte
+// rune moves back to its start, so the result stays valid UTF-8.
+func TestTruncateOnRuneCutsOnABoundary(t *testing.T) {
+	s := strings.Repeat("a", 6) + "ééé"
+	got := truncateOnRune(s, 10) // byte 7 is inside the first é
+	if !utf8.ValidString(got) || len(got) > 10 {
+		t.Errorf("truncateOnRune = %q (%d bytes)", got, len(got))
+	}
+}
+
+// TestReportKeepsRememberedFindingsOnAParseFailure: managedFields that can't
+// be parsed leave the last findings in the condition.
+func TestReportKeepsRememberedFindingsOnAParseFailure(t *testing.T) {
+	agent := &agentv1alpha1.PlatformAgent{ObjectMeta: metav1.ObjectMeta{Name: "pa", Namespace: "ns"}}
+	dep := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: credentialProxyName(agent), Namespace: "ns",
+		ManagedFields: []metav1.ManagedFieldsEntry{managedEntry("x", metav1.ManagedFieldsOperationApply, `{not json`)}}}
+	r := &PlatformAgentReconciler{}
+	mem := r.foreignFieldMemoryFor(agent)
+	sidecar := foreignPath(`f:containers`, `k:{"name":"sidecar"}`)
+	mem.remembered[client.ObjectKeyFromObject(dep)] = []foreignField{sidecar}
+	ctx := withForeignTemplateFields(context.Background())
+	r.reportForeignTemplateFields(ctx, agent, dep)
+	if msg := foreignTemplateFieldsFrom(ctx).message(); !strings.Contains(msg, sidecar.display()) {
+		t.Errorf("a parse failure dropped the remembered finding: %q", msg)
+	}
+}
+
+// TestRecheckKeepsRememberedFindingsOnAFailedRead: a recheck that cannot read
+// the Deployment keeps its last findings.
+func TestRecheckKeepsRememberedFindingsOnAFailedRead(t *testing.T) {
+	agent := &agentv1alpha1.PlatformAgent{ObjectMeta: metav1.ObjectMeta{Name: "pa", Namespace: "ns"}}
+	failing := interceptor.NewClient(fake.NewClientBuilder().WithScheme(setupScheme()).Build(), interceptor.Funcs{
+		Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+			return errors.New("injected read failure")
+		},
+	})
+	r := &PlatformAgentReconciler{Client: failing, APIReader: failing}
+	mem := r.foreignFieldMemoryFor(agent)
+	key := types.NamespacedName{Namespace: "ns", Name: credentialProxyName(agent)}
+	sidecar := foreignPath(`f:containers`, `k:{"name":"sidecar"}`)
+	mem.reported[key] = map[string]string{"x": ""}
+	mem.remembered[key] = []foreignField{sidecar}
+	ctx := withForeignTemplateFields(context.Background())
+	r.recheckUnappliedForeignTemplateFields(ctx, agent)
+	if msg := foreignTemplateFieldsFrom(ctx).message(); !strings.Contains(msg, sidecar.display()) {
+		t.Errorf("a failed read dropped the remembered finding: %q", msg)
 	}
 }
