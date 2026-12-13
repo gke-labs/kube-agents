@@ -5217,7 +5217,7 @@ func consoleDoorViolations(ids []a2aIdentity) []string {
 	}{
 		{"publish", consoleInbound, []string{"console", a2aConsoleMCPUser, a2aWebConsoleBusUser}, func(id a2aIdentity) []string { return id.publish }},
 		// The console read route (#9208): only the web console asks; the
-		// gateway answers on the asker's inbox (served from step 2).
+		// gateway answers in a2a.console.reply.> (the rules below).
 		{"publish", a2aConsoleReadSubjects, []string{a2aWebConsoleBusUser}, func(id a2aIdentity) []string { return id.publish }},
 		{"subscribe", a2aConsoleReadSubjects, []string{"gateway"}, func(id a2aIdentity) []string { return id.subscribe }},
 		// Its answers: only the gateway writes them, only the web console

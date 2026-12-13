@@ -35,7 +35,7 @@ const (
 var errConsoleReadRefused = errors.New("the server refused the console read subscription (permissions violation)")
 
 // startConsoleReads subscribes to the web console's read asks and answers
-// each on the asker's inbox alone.
+// each on the reply subject it names, which must be in a2a.console.reply.>.
 func (g *Gateway) startConsoleReads(ctx context.Context) {
 	var inFlight atomic.Int32
 	denied := make(chan struct{}, 1)
@@ -117,7 +117,9 @@ func isConsoleReadRefusal(err error) bool {
 type consoleReader interface {
 	Sessions(ctx context.Context) ([]*SessionRecord, error)
 	Get(ctx context.Context, key string) (*SessionRecord, error)
-	TasksGet(ctx context.Context, addressee, taskID string) (*lib.Task, error)
+	// Probe is the gateway's status read of one turn (probeConversation),
+	// settled the way every reader of a turn settles it.
+	Probe(ctx context.Context, key, taskID string) (ConversationState, error)
 }
 
 type gatewayConsoleReader struct{ g *Gateway }
@@ -128,8 +130,8 @@ func (r gatewayConsoleReader) Sessions(ctx context.Context) ([]*SessionRecord, e
 func (r gatewayConsoleReader) Get(ctx context.Context, key string) (*SessionRecord, error) {
 	return r.g.reg.Get(ctx, key)
 }
-func (r gatewayConsoleReader) TasksGet(ctx context.Context, addressee, taskID string) (*lib.Task, error) {
-	return r.g.client.TasksGet(ctx, addressee, taskID)
+func (r gatewayConsoleReader) Probe(ctx context.Context, key, taskID string) (ConversationState, error) {
+	return r.g.probeConversation(ctx, key, taskID)
 }
 
 func (g *Gateway) handleConsoleRead(ctx context.Context, op string, data []byte) lib.ConsoleReadAnswer {
@@ -202,34 +204,18 @@ func consoleRead(ctx context.Context, identity *identitytoken.Verifier, ps *Pseu
 		entries := make([]lib.ConsoleTranscriptEntry, 0, len(rec.Tasks))
 		for _, ref := range rec.Tasks {
 			// One entry per turn a person sent: a chain's root. Its children
-			// and the wakes that answer them are the gateway's own; the
-			// turn's answer is the chain's last task's, as the status read
-			// takes it (probeConversation).
+			// and the wakes that answer them are the gateway's own.
 			if !consoleTurnRoot(ref) {
 				continue
 			}
-			read := ref
-			if last, ok := rec.chainLast(ref); ok {
-				read = last
-			}
-			entry := lib.ConsoleTranscriptEntry{TaskID: ref.ID, Asked: ref.StartedAt, Ask: ref.Request}
-			task, err := r.TasksGet(ctx, read.Addressee, read.ID)
-			var a2aErr *lib.A2AError
-			switch {
-			case errors.As(err, &a2aErr) && a2aErr.Code == lib.CodeTaskNotFound:
-				entry.Expired = true
-			case err != nil:
+			// The turn as the gateway's status read settles it: a chain
+			// reads as its running task or its announced end, a refused
+			// hand-off as failed, no events as not started.
+			st, err := r.Probe(ctx, rec.Key, ref.ID)
+			if err != nil {
 				return unavailable
-			default:
-				// The answer is the result artifact, as streamed; the
-				// terminal status message is the executor's reason, which
-				// is the gateway's to render and never the answer.
-				entry.State = string(task.State)
-				if res := task.Artifact(lib.ArtifactResult); res != nil {
-					entry.Answer = joinTextParts(res.Parts)
-				}
 			}
-			entries = append(entries, entry)
+			entries = append(entries, consoleTranscriptEntry(ref, st, time.Now()))
 		}
 		return lib.ConsoleReadAnswer{Transcript: entries}
 	}
@@ -244,6 +230,27 @@ func consoleConversationOf(rec *SessionRecord) lib.ConsoleConversation {
 		}
 	}
 	return lib.ConsoleConversation{Key: rec.Key, LastActivity: rec.LastActivity, Turns: turns}
+}
+
+// consoleTranscriptRetention is how long TASKS keeps a task's events, the
+// stream's age limit (72 h, the operator's a2aTasksMaxAge default): a turn
+// with no events older than this has aged out; a younger one hasn't started.
+const consoleTranscriptRetention = 72 * time.Hour
+
+// consoleTranscriptEntry is one turn's entry from its settled state. The
+// answer is the settled result, only once the turn is final; the reason is
+// never the answer.
+func consoleTranscriptEntry(ref TaskRef, st ConversationState, now time.Time) lib.ConsoleTranscriptEntry {
+	entry := lib.ConsoleTranscriptEntry{TaskID: ref.ID, Asked: ref.StartedAt, Ask: ref.Request, State: string(st.ExecutorState)}
+	switch {
+	case st.ExecutorState == "" && !ref.StartedAt.IsZero() && now.Sub(ref.StartedAt) > consoleTranscriptRetention:
+		entry.Expired = true
+	case st.ExecutorState == "":
+		entry.State = string(lib.StateSubmitted)
+	case st.Final:
+		entry.Answer = st.Result
+	}
+	return entry
 }
 
 // consoleTurnRoot reports whether ref is a turn a person sent, not a child

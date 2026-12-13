@@ -2,7 +2,6 @@ package controller
 
 import (
 	"encoding/json"
-	"net"
 	"net/url"
 	"strconv"
 	"strings"
@@ -86,7 +85,7 @@ func a2aConsoleIdentityEnv(agent *agentv1alpha1.PlatformAgent) ([]corev1.EnvVar,
 		}
 		doc.JWKS = json.RawMessage(spec.JWKS)
 	}
-	if reason := consoleJWKSUnreachable(agent, spec.JWKSURI); reason != "" {
+	if reason := consoleJWKSUnreachable(spec.JWKSURI); reason != "" {
 		return nil, reason
 	}
 	if len(spec.RequiredClaims) > 0 {
@@ -109,13 +108,13 @@ func a2aConsoleIdentityEnv(agent *agentv1alpha1.PlatformAgent) ([]corev1.EnvVar,
 }
 
 // consoleJWKSUnreachable names why the gateway's egress policy
-// (buildA2AGatewayEgressPolicy) would refuse the jwksUri, as far as the
-// address alone says: a cluster-local name, or a private, link-local or
-// shared address outside the custom egress CIDRs. A public name is assumed
-// public, which is what publicHTTPSEgressRule admits on 443; a name that
-// resolves privately fails the fetch, and the gateway refuses tokens as
-// unchecked rather than accepting them.
-func consoleJWKSUnreachable(agent *agentv1alpha1.PlatformAgent, jwksURI string) string {
+// (buildA2AGatewayEgressPolicy) can't reach the jwksUri, for the two cases the
+// address alone settles: a port other than 443, which the policy never
+// admits, and a cluster-local host, which no public-address rule reaches.
+// Anything else (a private address, a host that resolves privately, a proxy)
+// is the gateway's to find out: a key set it can't fetch refuses every token
+// as unchecked, and it logs why.
+func consoleJWKSUnreachable(jwksURI string) string {
 	if jwksURI == "" {
 		return ""
 	}
@@ -123,49 +122,12 @@ func consoleJWKSUnreachable(agent *agentv1alpha1.PlatformAgent, jwksURI string) 
 	if err != nil || u.Hostname() == "" {
 		return "spec.integration.console.identityToken.jwksUri has no host"
 	}
-	host := strings.ToLower(u.Hostname())
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
 	if port := u.Port(); port != "" && port != "443" {
 		return "spec.integration.console.identityToken.jwksUri names port " + port + ", and the gateway's egress policy admits 443 alone; write the keys in with jwks"
 	}
 	if strings.HasSuffix(host, ".svc") || strings.Contains(host, ".svc.") || strings.HasSuffix(host, ".cluster.local") || strings.HasSuffix(host, ".internal") || !strings.Contains(host, ".") {
 		return "spec.integration.console.identityToken.jwksUri names a cluster-local host, which the gateway's egress policy does not reach; write the keys in with jwks"
 	}
-	ip := net.ParseIP(host)
-	if ip == nil || !consolePrivateAddress(ip) {
-		return ""
-	}
-	// The same entries, read the same way, as the egress policy admits
-	// them (apiServerEgressTargets): the custom egress CIDRs and the API
-	// server's, bare addresses as /32 or /128, and a range wider than the
-	// floor dropped.
-	for _, cidr := range egressTargetEntries(agent) {
-		if n, ok := normalizeCIDRTarget(cidr, true); ok && n.Contains(ip) {
-			return ""
-		}
-	}
-	return "spec.integration.console.identityToken.jwksUri is a private address outside the custom egress CIDRs, which the gateway's egress policy does not reach; list it there or write the keys in with jwks"
-}
-
-// egressTargetEntries is the custom egress CIDRs and the API server CIDRs
-// annotations, split: the entries the gateway's egress policy admits on 443
-// besides public addresses.
-func egressTargetEntries(agent *agentv1alpha1.PlatformAgent) []string {
-	var out []string
-	for _, ann := range []string{AnnotationCustomEgressCIDRs, AnnotationAPIServerCIDR} {
-		for _, c := range strings.Split(agent.Annotations[ann], ",") {
-			if c = strings.TrimSpace(c); c != "" {
-				out = append(out, c)
-			}
-		}
-	}
-	return out
-}
-
-func consolePrivateAddress(ip net.IP) bool {
-	for _, cidr := range []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16", "fc00::/7", "fe80::/10"} {
-		if _, n, _ := net.ParseCIDR(cidr); n.Contains(ip) {
-			return true
-		}
-	}
-	return ip.IsLoopback()
+	return ""
 }

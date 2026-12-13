@@ -8426,7 +8426,8 @@ class A3TheWebConsoleBusIdentityIsPublishOnly(unittest.TestCase):
 
     A console read request carries the asking person's login token, and the
     gateway answers it bounded by that person's tier. So the console server's
-    principal holds exactly a console turn, a read request and its own inbox:
+    principal publishes exactly a console turn, a read request and its own
+    inbox, and reads only the gateway's answers and its inbox:
     no `a2a.>` read, no JetStream or KV verb, no confirm. And every principal
     that does read `a2a.>` (the browser credentials and the model-driven MCP
     server) is denied the read route, so no token reaches them.

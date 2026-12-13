@@ -77,8 +77,8 @@ func crPerson(sub string) *TaskRequester {
 }
 
 type fakeConsoleReader struct {
-	recs  map[string]*SessionRecord
-	tasks map[string]*lib.Task
+	recs   map[string]*SessionRecord
+	states map[string]ConversationState
 }
 
 func (f fakeConsoleReader) Sessions(context.Context) ([]*SessionRecord, error) {
@@ -91,11 +91,8 @@ func (f fakeConsoleReader) Sessions(context.Context) ([]*SessionRecord, error) {
 func (f fakeConsoleReader) Get(_ context.Context, key string) (*SessionRecord, error) {
 	return f.recs[key], nil
 }
-func (f fakeConsoleReader) TasksGet(_ context.Context, _ string, id string) (*lib.Task, error) {
-	if t, ok := f.tasks[id]; ok {
-		return t, nil
-	}
-	return nil, &lib.A2AError{Code: lib.CodeTaskNotFound, Message: "gone"}
+func (f fakeConsoleReader) Probe(_ context.Context, _ string, id string) (ConversationState, error) {
+	return f.states[id], nil
 }
 
 func crAsk(t *testing.T, ask lib.ConsoleReadAsk) []byte {
@@ -112,7 +109,7 @@ func TestTheConsoleReadsOnlyTheAskersOwnConversations(t *testing.T) {
 			"console:" + crTokenA: {Key: "console:" + crTokenA, Owner: crPerson("alice"), LastActivity: now,
 				Tasks: []TaskRef{
 					{ID: "t1", Addressee: "platform", Request: "how many pods?"},
-					{ID: "t-old", Addressee: "platform", Request: "old"},
+					{ID: "t-old", Addressee: "platform", Request: "old", StartedAt: now.Add(-100 * time.Hour)},
 					// A delegating turn: root, its child, the wake that answers.
 					{ID: "t2", Addressee: "platform", Request: "check the cluster", Children: []string{"c2"}},
 					{ID: "c2", Addressee: "cluster", Role: taskRoleChild, ParentTaskID: "t2"},
@@ -122,13 +119,9 @@ func TestTheConsoleReadsOnlyTheAskersOwnConversations(t *testing.T) {
 			"console:" + "aaaa" + crTokenA[4:]: {Key: "console:aaaa" + crTokenA[4:], LastActivity: now}, // unowned
 			"slack:C1/1":                       {Key: "slack:C1/1", Owner: crPerson("alice")},           // not a console key
 		},
-		tasks: map[string]*lib.Task{
-			// As executors finish: the answer in the result artifact, the
-			// terminal message the executor's reason.
-			"t1": {ID: "t1", State: lib.TaskState("completed"), FinalMessage: &lib.Message{Parts: []lib.Part{{Kind: "text", Text: "reason: done"}}},
-				Artifacts: []lib.Artifact{{Name: lib.ArtifactResult, Parts: []lib.Part{{Kind: "text", Text: "4"}, {Kind: "text", Text: "2"}}}}},
-			"t2": {ID: "t2", State: lib.TaskState("completed"), Artifacts: []lib.Artifact{{Name: lib.ArtifactResult, Parts: []lib.Part{{Kind: "text", Text: "delegated to cluster"}}}}},
-			"w2": {ID: "w2", State: lib.TaskState("completed"), Artifacts: []lib.Artifact{{Name: lib.ArtifactResult, Parts: []lib.Part{{Kind: "text", Text: "all 3 nodes Ready"}}}}},
+		states: map[string]ConversationState{
+			"t1": {ExecutorState: lib.StateCompleted, Final: true, Result: "42", Reason: "reason: done"},
+			"t2": {ExecutorState: lib.StateCompleted, Final: true, Result: "all 3 nodes Ready"},
 		},
 	}
 	alice := keys.token(t, "alice", nil)
@@ -351,5 +344,72 @@ func TestAConsoleOwnerSurvivesANewConversationOnEitherRoute(t *testing.T) {
 		if route == RouteSession && !rec.SessionRouted {
 			t.Errorf("route %s: the kept record isn't on the session route, which the next mint would give it", route)
 		}
+	}
+}
+
+// The transcript entry is the turn as the status read settles it, so the
+// three cases that read differs from a raw fold on come out the same:
+// a chain still running, a refused hand-off, and a turn with no events yet.
+func TestATranscriptEntryIsTheSettledTurn(t *testing.T) {
+	now := time.Now()
+	ref := TaskRef{ID: "t1", Request: "do a thing", StartedAt: now.Add(-time.Minute)}
+	for name, tc := range map[string]struct {
+		st            ConversationState
+		ref           TaskRef
+		state, answer string
+		expired       bool
+	}{
+		"a chain still running (a child's result is not the answer)": {ConversationState{ExecutorState: lib.StateWorking, Result: "child's internal result"}, ref, "working", "", false},
+		"a refused hand-off":               {ConversationState{ExecutorState: lib.StateFailed, Final: true, Reason: "reason: delegation-refused - no"}, ref, "failed", "", false},
+		"no events yet":                    {ConversationState{}, ref, "submitted", "", false},
+		"no events, past TASKS' retention": {ConversationState{}, TaskRef{ID: "t0", StartedAt: now.Add(-100 * time.Hour)}, "", "", true},
+		"completed":                        {ConversationState{ExecutorState: lib.StateCompleted, Final: true, Result: "42", Reason: "reason: done"}, ref, "completed", "42", false},
+	} {
+		e := consoleTranscriptEntry(tc.ref, tc.st, now)
+		if e.State != tc.state || e.Answer != tc.answer || e.Expired != tc.expired {
+			t.Errorf("%s: entry %+v, want state %q answer %q expired %v", name, e, tc.state, tc.answer, tc.expired)
+		}
+	}
+}
+
+// Through the real status read: a turn whose delegation is refused reads, on
+// the transcript's own path (its reader's Probe and the entry built from it),
+// as failed with no answer, not as the hand-off line its own task completed
+// with.
+func TestTheTranscriptReadsARefusedHandOffAsTheStatusReadDoes(t *testing.T) {
+	t.Parallel()
+	r, spawn, obs := startObservedRig(t, func(c *Config) { armInjectMap(t, c) })
+	conv := injectKeyPrefix + "case-transcript-refused"
+	exec, origin, _ := sessionTurnVia(t, r, spawn, conv, injectBackend, "do a thing")
+	putRecord(t, r, conv, func(rec *SessionRecord) {
+		for i := range rec.Tasks {
+			if rec.Tasks[i].ID == origin.TaskID {
+				rec.Tasks[i].Depth = r.g.cfg.DelegationDepthMax
+			}
+		}
+	})
+	if err := exec.PublishArtifact(context.Background(), delegateArtifact(t, "platform", "x")); err != nil {
+		t.Fatal(err)
+	}
+	completeTask(t, exec, "delegated to platform")
+	waitFor(t, "the turn's terminal", func() bool { _, ok := obs.terminalFor(origin.TaskID); return ok })
+	waitFor(t, "the turn released", func() bool {
+		rec, _ := r.g.reg.Get(context.Background(), conv)
+		return rec.ActiveTask == nil
+	})
+	rec, err := r.g.reg.Get(context.Background(), conv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref, ok := rec.TaskRefFor(origin.TaskID)
+	if !ok {
+		t.Fatal("the record lost the turn")
+	}
+	st, err := gatewayConsoleReader{r.g}.Probe(context.Background(), conv, origin.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e := consoleTranscriptEntry(ref, st, time.Now()); e.State != string(lib.StateFailed) || e.Answer != "" {
+		t.Fatalf("the refused hand-off reads %+v, want failed with no answer", e)
 	}
 }

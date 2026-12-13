@@ -242,7 +242,7 @@ func (g *Gateway) keepOptIn(ctx context.Context, old *SessionRecord) {
 		}
 	case g.spawner != nil && rec.Addressee == RouteSession:
 		// What mintSession would give the next message.
-		rec.SessionRouted, rec.Profile = true, "chat"
+		rec.SessionRouted, rec.Profile = true, sessionProfile
 	}
 	if err := g.reg.Create(ctx, rec); err != nil {
 		g.log.Warn("fresh conversation: session route opt-in or owner not kept", "conversation", old.Key, "err", err)
@@ -2862,6 +2862,20 @@ func turnAnswers(task *lib.Task) []string {
 // read against the configured default addressee, which may be the
 // RouteSession sentinel -- a route, never a subject.
 func (g *Gateway) probeConversation(ctx context.Context, key, taskID string) (ConversationState, error) {
+	state := g.baseConversationState()
+	rec, err := g.reg.Get(ctx, key)
+	if err != nil {
+		return state, fmt.Errorf("session lookup: %w", err)
+	}
+	if rec == nil {
+		return state, nil
+	}
+	return g.probeRecord(ctx, rec, taskID, state)
+}
+
+// baseConversationState is what every read of a conversation carries before
+// the record is read.
+func (g *Gateway) baseConversationState() ConversationState {
 	state := ConversationState{
 		Backend:    g.backend,
 		InjectOnly: g.backend == injectBackend,
@@ -2871,13 +2885,15 @@ func (g *Gateway) probeConversation(ctx context.Context, key, taskID string) (Co
 	if g.cfg.DefaultAddressee == RouteSession {
 		state.Route = RouteSession
 	}
-	rec, err := g.reg.Get(ctx, key)
-	if err != nil {
-		return state, fmt.Errorf("session lookup: %w", err)
-	}
-	if rec == nil {
-		return state, nil
-	}
+	return state
+}
+
+// probeRecord is probeConversation on a record already read: the one place a
+// turn's state is settled (a chain's running task, the end announced for a
+// child no wake followed, the hand-off rule, no events read as not started).
+// The read route and the console transcript both answer through it (#9208),
+// so neither can drift from the other.
+func (g *Gateway) probeRecord(ctx context.Context, rec *SessionRecord, taskID string, state ConversationState) (ConversationState, error) {
 	state.ContextID = rec.ContextID
 	active := rec.ActiveTask
 	if taskID == "" {

@@ -75,10 +75,8 @@ func TestAConsoleIdentityTheGatewayCannotUseRendersNothing(t *testing.T) {
 		"jwks with no key":   {base("", `{"keys":[]}`), nil, "no RSA or P-256 signing key"},
 		"an encryption key":  {base("", `{"keys":[{"kty":"RSA","kid":"k","use":"enc"}]}`), nil, "no RSA or P-256 signing key"},
 		"a P-384 key":        {base("", `{"keys":[{"kty":"EC","kid":"k","crv":"P-384"}]}`), nil, "no RSA or P-256 signing key"},
-		"a range too wide":   {base("https://10.1.2.3/keys", ""), map[string]string{AnnotationCustomEgressCIDRs: "10.0.0.0/8"}, "private address"},
 		"cluster-local host": {base("https://dex.auth.svc.cluster.local/keys", ""), nil, "cluster-local"},
 		"bare host":          {base("https://dex/keys", ""), nil, "cluster-local"},
-		"private address":    {base("https://10.1.2.3/keys", ""), nil, "private address"},
 		"another port":       {base("https://login.example.com:8443/keys", ""), nil, "port 8443"},
 	} {
 		env, why := a2aConsoleIdentityEnv(consoleIdentityAgent(tc.spec, tc.annotations))
@@ -89,20 +87,13 @@ func TestAConsoleIdentityTheGatewayCannotUseRendersNothing(t *testing.T) {
 			t.Errorf("%s: the gateway still got the read route", name)
 		}
 	}
-	// A private address the custom egress CIDRs list is reachable.
-	env, why := a2aConsoleIdentityEnv(consoleIdentityAgent(base("https://10.1.2.3/keys", ""), map[string]string{AnnotationCustomEgressCIDRs: "10.1.0.0/16"}))
-	if env == nil || why != "" {
-		t.Errorf("a private address inside the custom egress CIDRs: env %v, reason %q", env, why)
+	// A private address, or a trailing-dot cluster name, is not predicted:
+	// the egress policy is the gateway's, and a fetch it blocks fails closed.
+	if env, why := a2aConsoleIdentityEnv(consoleIdentityAgent(base("https://10.1.2.3/keys", ""), nil)); env == nil || why != "" {
+		t.Errorf("a private address: env %v, reason %q; want it rendered and left to the gateway", env, why)
 	}
-	// A bare address in the custom CIDRs, and one in the API server CIDRs,
-	// are what the egress policy admits too.
-	for name, ann := range map[string]map[string]string{
-		"bare custom address": {AnnotationCustomEgressCIDRs: "10.1.2.3"},
-		"API server CIDR":     {AnnotationAPIServerCIDR: "10.1.2.0/24"},
-	} {
-		if env, why := a2aConsoleIdentityEnv(consoleIdentityAgent(base("https://10.1.2.3/keys", ""), ann)); env == nil || why != "" {
-			t.Errorf("%s: env %v, reason %q", name, env, why)
-		}
+	if _, why := a2aConsoleIdentityEnv(consoleIdentityAgent(base("https://dex.auth.svc.cluster.local./keys", ""), nil)); !strings.Contains(why, "cluster-local") {
+		t.Errorf("a trailing-dot cluster name: reason %q, want cluster-local", why)
 	}
 	// Inline keys need no egress at all.
 	if env, why := a2aConsoleIdentityEnv(consoleIdentityAgent(base("", `{"keys":[{"kty":"RSA","kid":"k1","n":"x","e":"AQAB"}]}`), nil)); env == nil || why != "" {
