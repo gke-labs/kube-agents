@@ -267,47 +267,88 @@ func (g *GCPHandler) buildClusterObj(cfg FleetConfig, project, location string, 
 	return base
 }
 
-// applyFieldProjection performs lightweight top-level Google API ?fields=
-// filtering for cluster objects, handling direct cluster masks
-// ("endpoint,masterAuth/clusterCaCertificate"), parenthesised list masks
-// ("clusters(name,location),missingZones"), and slash-separated list masks
-// ("clusters/name,clusters/endpoint").
-func applyFieldProjection(obj map[string]any, fields string) map[string]any {
-	mask := strings.TrimSpace(fields)
-	if start := strings.Index(mask, "clusters("); start >= 0 {
-		rest := mask[start+len("clusters("):]
-		depth := 1
-		end := -1
-		for i := 0; i < len(rest); i++ {
-			switch rest[i] {
-			case '(':
-				depth++
-			case ')':
+// splitTopLevelCommas splits s on commas that occur at parenthesis depth 0.
+func splitTopLevelCommas(s string) []string {
+	var parts []string
+	depth := 0
+	start := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '(':
+			depth++
+		case ')':
+			if depth > 0 {
 				depth--
-				if depth == 0 {
-					end = i
-				}
 			}
-			if end >= 0 {
-				break
+		case ',':
+			if depth == 0 {
+				parts = append(parts, s[start:i])
+				start = i + 1
 			}
-		}
-		if end >= 0 {
-			mask = rest[:end]
 		}
 	}
+	parts = append(parts, s[start:])
+	return parts
+}
+
+func topFieldName(tok string) string {
+	tok = strings.TrimSpace(tok)
+	if cut := strings.IndexAny(tok, "/("); cut >= 0 {
+		tok = tok[:cut]
+	}
+	return strings.TrimSpace(tok)
+}
+
+// applyFieldProjection performs depth-aware top-level Google API ?fields=
+// filtering for cluster objects, handling direct cluster masks
+// ("endpoint,masterAuth/clusterCaCertificate"), nested sub-selections
+// ("clusters(name,nodePools(name,location,status))"), combined selectors
+// ("clusters/name,clusters(location)"), and list masks
+// ("clusters(name,location),missingZones").
+func applyFieldProjection(obj map[string]any, fields string) map[string]any {
+	mask := strings.TrimSpace(fields)
+	if mask == "" {
+		return obj
+	}
+	topTokens := splitTopLevelCommas(mask)
+	clustersPrefix := containerPathClusters + "/"
+	clustersGroupPrefix := containerPathClusters + "("
+
+	hasClustersSelector := false
+	for _, raw := range topTokens {
+		tok := strings.TrimSpace(raw)
+		if strings.HasPrefix(tok, clustersGroupPrefix) || strings.HasPrefix(tok, clustersPrefix) {
+			hasClustersSelector = true
+			break
+		}
+	}
+
 	allowed := map[string]bool{}
-	for _, tok := range strings.Split(mask, ",") {
-		tok = strings.TrimSpace(tok)
+	for _, raw := range topTokens {
+		tok := strings.TrimSpace(raw)
 		if tok == "" {
 			continue
 		}
-		tok = strings.TrimPrefix(tok, "clusters/")
-		if slash := strings.IndexAny(tok, "/("); slash >= 0 {
-			tok = tok[:slash]
+		if strings.HasPrefix(tok, clustersGroupPrefix) && strings.HasSuffix(tok, ")") {
+			inner := tok[len(clustersGroupPrefix) : len(tok)-1]
+			for _, sub := range splitTopLevelCommas(inner) {
+				if name := topFieldName(sub); name != "" {
+					allowed[name] = true
+				}
+			}
+			continue
 		}
-		if tok != "" {
-			allowed[tok] = true
+		if rest, ok := strings.CutPrefix(tok, clustersPrefix); ok {
+			if name := topFieldName(rest); name != "" {
+				allowed[name] = true
+			}
+			continue
+		}
+		if hasClustersSelector {
+			continue
+		}
+		if name := topFieldName(tok); name != "" {
+			allowed[name] = true
 		}
 	}
 	if len(allowed) == 0 {

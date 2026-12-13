@@ -175,17 +175,27 @@ func (f *ClusterFarm) InjectEvents(perCluster int) int {
 	firstSeen := metav1.NewTime(now.Add(-injectedEventSpan))
 	total := 0
 	for cIdx, h := range list {
+		gen := h.Generator()
+		podCount := gen.Sizes().Pods
 		for j := 0; j < perCluster; j++ {
+			podName := fmt.Sprintf(injectedPodNameFormat, j)
+			podNS := injectedEventNS
+			podUID := types.UID(fmt.Sprintf(injectedPodUIDFormat, cIdx, j))
+			if podCount > 0 {
+				podIdx := j % podCount
+				podName, podNS = gen.PodName(podIdx)
+				podUID = gen.Pod(podIdx).UID
+			}
 			h.AddEvent(corev1.Event{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      fmt.Sprintf(injectedEventFormat, cIdx, j, now.UnixNano()),
-					Namespace: injectedEventNS,
+					Namespace: podNS,
 				},
 				InvolvedObject: corev1.ObjectReference{
 					Kind:       injectedPodKind,
-					Namespace:  injectedEventNS,
-					Name:       fmt.Sprintf(injectedPodNameFormat, j),
-					UID:        types.UID(fmt.Sprintf(injectedPodUIDFormat, cIdx, j)),
+					Namespace:  podNS,
+					Name:       podName,
+					UID:        podUID,
 					APIVersion: injectedAPIVersion,
 				},
 				Reason:         injectedEventReason,

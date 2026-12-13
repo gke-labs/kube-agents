@@ -36,7 +36,9 @@ const (
 	githubComplianceLabel    = "audit:compliance-audit"
 	githubRemediationLabel   = "audit:remediation"
 	githubBotAuthor          = "kube-agents-bot"
+	githubBotEmail           = "kube-agents-bot@users.noreply.github.com"
 	githubHumanAuthor        = "platform-maintainer"
+	githubHumanAuthorID      = 2
 	githubTokenTTL           = time.Hour
 	githubBaseEpochStr       = "2026-01-01T00:00:00Z"
 	githubItemStep           = 10 * time.Minute
@@ -51,7 +53,11 @@ const (
 	githubDiffChanges        = 4
 	githubDefaultRepo        = "repo-0001"
 	githubDiffMediaType      = "application/vnd.github.v3.diff"
-	githubSyntheticDiffPatch = "@@ -10,3 +10,5 @@\n resources:\n+  limits:\n+    memory: 512Mi\n"
+	githubSyntheticDiffPath  = "clusters/c-0001/deployment-0000.yaml"
+	githubSyntheticDiffHunk  = "@@ -10,3 +10,5 @@\n resources:\n+  limits:\n+    memory: 512Mi\n"
+	githubSyntheticDiffPatch = "diff --git a/" + githubSyntheticDiffPath + " b/" + githubSyntheticDiffPath + "\n--- a/" + githubSyntheticDiffPath + "\n+++ b/" + githubSyntheticDiffPath + "\n" + githubSyntheticDiffHunk
+	githubEventClosed        = "closed"
+	githubValidationFailed   = "Validation Failed"
 	// #nosec G101 -- synthetic mock value, never a real credential
 	githubSyntheticInstallValue = "mock-fleet-installation-value-0000000000"
 )
@@ -270,14 +276,37 @@ func hasAllLabels(itemLabels []map[string]any, required []string) bool {
 	return true
 }
 
+func hasAnyLabel(itemLabels []map[string]any, excluded []string) bool {
+	if len(excluded) == 0 {
+		return false
+	}
+	present := make(map[string]bool, len(itemLabels))
+	for _, l := range itemLabels {
+		if name, ok := l["name"].(string); ok {
+			present[name] = true
+		}
+	}
+	for _, ex := range excluded {
+		if present[ex] {
+			return true
+		}
+	}
+	return false
+}
+
 func (gh *GitHubHandler) buildIssueJSON(owner, repo string, rl repoLayout, num int) map[string]any {
 	ts := itemTimestamp(num)
 	state := rl.stateOf(num)
+	var closedAt any
+	if state == "closed" {
+		closedAt = ts
+	}
 	obj := map[string]any{
 		"id":         githubIssueIDBase + num,
 		"number":     num,
 		"title":      fmt.Sprintf("Mock item #%d in %s/%s", num, owner, repo),
 		"state":      state,
+		"closed_at":  closedAt,
 		"body":       fmt.Sprintf("Synthetic historical item #%d for scale testing.", num),
 		"html_url":   fmt.Sprintf("https://github.com/%s/%s/issues/%d", owner, repo, num),
 		"created_at": ts,
@@ -380,9 +409,15 @@ func (gh *GitHubHandler) serveRepo(w http.ResponseWriter, r *http.Request, owner
 			gh.writeJSON(w, http.StatusOK, gh.buildIssueJSON(owner, repo, rl, num))
 			return
 		}
-		if len(rest) == githubRepoMinParts && rest[2] == "comments" {
-			gh.serveComments(w, r, owner, repo, rl, num, false)
-			return
+		if len(rest) == githubRepoMinParts {
+			switch rest[2] {
+			case "comments":
+				gh.serveComments(w, r, owner, repo, rl, num, false)
+				return
+			case "events":
+				gh.serveIssueEvents(w, r, rl, num)
+				return
+			}
 		}
 	case "pulls":
 		if len(rest) == 1 {
@@ -415,6 +450,9 @@ func (gh *GitHubHandler) serveRepo(w http.ResponseWriter, r *http.Request, owner
 				return
 			case "files":
 				gh.servePullFiles(w, r)
+				return
+			case "commits":
+				gh.servePullCommits(w, r, owner, repo, num)
 				return
 			}
 		}
@@ -574,11 +612,90 @@ func (gh *GitHubHandler) servePullFiles(w http.ResponseWriter, r *http.Request) 
 			"additions": githubDiffAdditions,
 			"deletions": 1,
 			"changes":   githubDiffChanges,
-			"patch":     githubSyntheticDiffPatch,
+			"patch":     githubSyntheticDiffHunk,
 		})
 	}
 	setLinkHeader(w, r, page, perPage, total)
 	gh.writeJSON(w, http.StatusOK, out)
+}
+
+func (gh *GitHubHandler) servePullCommits(w http.ResponseWriter, r *http.Request, owner, repo string, num int) {
+	page, _ := parsePageParams(r)
+	if page > 1 {
+		gh.writeJSON(w, http.StatusOK, []any{})
+		return
+	}
+	ts := itemTimestamp(num)
+	sha := fmt.Sprintf("%040x", num)
+	gitActor := map[string]any{
+		"name":  githubBotAuthor,
+		"email": githubBotEmail,
+		"date":  ts,
+	}
+	gh.writeJSON(w, http.StatusOK, []map[string]any{
+		{
+			"sha":      sha,
+			"html_url": fmt.Sprintf("https://github.com/%s/%s/commit/%s", owner, repo, sha),
+			"author":   map[string]any{"login": githubBotAuthor, "id": 1},
+			"commit": map[string]any{
+				"author":    gitActor,
+				"committer": gitActor,
+				"message":   fmt.Sprintf("fix(compliance): mock remediation PR #%d", num),
+			},
+		},
+	})
+}
+
+func (gh *GitHubHandler) serveIssueEvents(w http.ResponseWriter, r *http.Request, rl repoLayout, num int) {
+	page, _ := parsePageParams(r)
+	if page > 1 || rl.stateOf(num) != "closed" {
+		gh.writeJSON(w, http.StatusOK, []any{})
+		return
+	}
+	ts := itemTimestamp(num)
+	gh.writeJSON(w, http.StatusOK, []map[string]any{
+		{
+			"id":         num*githubCommentIDStride + 1,
+			"event":      githubEventClosed,
+			"created_at": ts,
+			"actor":      map[string]any{"login": githubHumanAuthor, "id": githubHumanAuthorID},
+		},
+	})
+}
+
+// tokenizeSearchQuery splits a GitHub search query string on ASCII whitespace
+// while keeping quoted segments (e.g. label:"status:claimed") inside one token.
+func tokenizeSearchQuery(q string) []string {
+	var tokens []string
+	var cur strings.Builder
+	inQuote := false
+	for i := 0; i < len(q); i++ {
+		ch := q[i]
+		if ch == '"' {
+			inQuote = !inQuote
+			cur.WriteByte(ch)
+			continue
+		}
+		if !inQuote && (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r') {
+			if cur.Len() > 0 {
+				tokens = append(tokens, cur.String())
+				cur.Reset()
+			}
+			continue
+		}
+		cur.WriteByte(ch)
+	}
+	if cur.Len() > 0 {
+		tokens = append(tokens, cur.String())
+	}
+	return tokens
+}
+
+func unquoteSearchValue(v string) string {
+	if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
+		return v[1 : len(v)-1]
+	}
+	return v
 }
 
 func (gh *GitHubHandler) serveSearchIssues(w http.ResponseWriter, r *http.Request) {
@@ -588,47 +705,193 @@ func (gh *GitHubHandler) serveSearchIssues(w http.ResponseWriter, r *http.Reques
 	q := r.URL.Query().Get("q")
 	page, perPage := parsePageParams(r)
 
-	wantPR := strings.Contains(q, "is:pr")
-	wantIssue := strings.Contains(q, "is:issue")
-	wantOpen := strings.Contains(q, "is:open")
-	wantClosed := strings.Contains(q, "is:closed")
-	wantMerged := strings.Contains(q, "is:merged")
-	wantUnmerged := strings.Contains(q, "is:unmerged")
+	var (
+		wantPR         bool
+		wantIssue      bool
+		wantOpen       bool
+		wantClosed     bool
+		wantMerged     bool
+		wantUnmerged   bool
+		wantArchived   bool
+		includeLabels  []string
+		excludeLabels  []string
+		wantAuthor     string
+		excludeAuthors []string
+		textTerms      []string
+	)
 
 	owner := cfg.GitHubOrg
 	repo := githubDefaultRepo
-	for _, tok := range strings.Fields(q) {
-		if slug, ok := strings.CutPrefix(tok, "repo:"); ok {
-			if o, rName, ok := strings.Cut(slug, "/"); ok {
+	for _, tok := range tokenizeSearchQuery(q) {
+		negated := false
+		raw := tok
+		if strings.HasPrefix(raw, "-") && strings.Contains(raw[1:], ":") {
+			negated = true
+			raw = raw[1:]
+		}
+		key, val, hasColon := strings.Cut(raw, ":")
+		if !hasColon || key == "" {
+			textTerms = append(textTerms, strings.ToLower(unquoteSearchValue(tok)))
+			continue
+		}
+		val = unquoteSearchValue(val)
+		switch strings.ToLower(key) {
+		case "is":
+			switch strings.ToLower(val) {
+			case "pr":
+				if negated {
+					wantIssue = true
+				} else {
+					wantPR = true
+				}
+			case "issue":
+				if negated {
+					wantPR = true
+				} else {
+					wantIssue = true
+				}
+			case "open":
+				if negated {
+					wantClosed = true
+				} else {
+					wantOpen = true
+				}
+			case "closed":
+				if negated {
+					wantOpen = true
+				} else {
+					wantClosed = true
+				}
+			case "merged":
+				if negated {
+					wantUnmerged = true
+				} else {
+					wantMerged = true
+				}
+			case "unmerged":
+				if negated {
+					wantMerged = true
+				} else {
+					wantUnmerged = true
+				}
+			default:
+				gh.writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
+					"message": githubValidationFailed,
+					"errors":  []map[string]any{{"message": fmt.Sprintf("unsupported search qualifier %q", tok)}},
+				})
+				return
+			}
+		case "type":
+			switch strings.ToLower(val) {
+			case "pr":
+				wantPR = true
+			case "issue":
+				wantIssue = true
+			default:
+				gh.writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
+					"message": githubValidationFailed,
+					"errors":  []map[string]any{{"message": fmt.Sprintf("unsupported search qualifier %q", tok)}},
+				})
+				return
+			}
+		case "state":
+			switch strings.ToLower(val) {
+			case "open":
+				wantOpen = true
+			case "closed":
+				wantClosed = true
+			default:
+				gh.writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
+					"message": githubValidationFailed,
+					"errors":  []map[string]any{{"message": fmt.Sprintf("unsupported search qualifier %q", tok)}},
+				})
+				return
+			}
+		case "repo":
+			if o, rName, ok := strings.Cut(val, "/"); ok {
 				owner, repo = o, rName
 			}
+		case "label":
+			if negated {
+				excludeLabels = append(excludeLabels, val)
+			} else {
+				includeLabels = append(includeLabels, val)
+			}
+		case "author":
+			if negated {
+				excludeAuthors = append(excludeAuthors, val)
+			} else {
+				wantAuthor = val
+			}
+		case "archived":
+			if strings.EqualFold(val, "true") != negated {
+				wantArchived = true
+			}
+		default:
+			gh.writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
+				"message": githubValidationFailed,
+				"errors":  []map[string]any{{"message": fmt.Sprintf("unsupported search qualifier %q", tok)}},
+			})
+			return
 		}
 	}
 
+	authorMatches := func() bool {
+		if wantAuthor != "" && wantAuthor != githubBotAuthor && wantAuthor != "app/"+githubBotAuthor {
+			return false
+		}
+		for _, ex := range excludeAuthors {
+			if ex == githubBotAuthor || ex == "app/"+githubBotAuthor {
+				return false
+			}
+		}
+		return true
+	}()
+
 	matching := make([]int, 0)
-	for num := rl.total(); num >= 1; num-- {
-		isPR := rl.isPR(num)
-		if wantPR && !isPR {
-			continue
+	if !wantArchived && authorMatches {
+		for num := rl.total(); num >= 1; num-- {
+			isPR := rl.isPR(num)
+			if wantPR && !isPR {
+				continue
+			}
+			if wantIssue && isPR {
+				continue
+			}
+			st := rl.stateOf(num)
+			if wantOpen && st != "open" {
+				continue
+			}
+			if wantClosed && st != "closed" {
+				continue
+			}
+			merged := rl.mergedOf(num)
+			if wantMerged && !merged {
+				continue
+			}
+			if wantUnmerged && merged {
+				continue
+			}
+			labels := gh.labelsFor(rl, num)
+			if !hasAllLabels(labels, includeLabels) || hasAnyLabel(labels, excludeLabels) {
+				continue
+			}
+			if len(textTerms) > 0 {
+				issueObj := gh.buildIssueJSON(owner, repo, rl, num)
+				haystack := strings.ToLower(fmt.Sprintf("%v %v", issueObj["title"], issueObj["body"]))
+				matchedAll := true
+				for _, term := range textTerms {
+					if !strings.Contains(haystack, term) {
+						matchedAll = false
+						break
+					}
+				}
+				if !matchedAll {
+					continue
+				}
+			}
+			matching = append(matching, num)
 		}
-		if wantIssue && isPR {
-			continue
-		}
-		st := rl.stateOf(num)
-		if wantOpen && st != "open" {
-			continue
-		}
-		if wantClosed && st != "closed" {
-			continue
-		}
-		merged := rl.mergedOf(num)
-		if wantMerged && !merged {
-			continue
-		}
-		if wantUnmerged && merged {
-			continue
-		}
-		matching = append(matching, num)
 	}
 	totalCount := len(matching)
 	// Real GitHub Search API caps returned results at 1,000.

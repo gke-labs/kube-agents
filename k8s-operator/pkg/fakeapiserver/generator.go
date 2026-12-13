@@ -147,6 +147,9 @@ const (
 	// uses for generated name suffixes; decimalBase renders one as a number.
 	hashBase          = 36
 	decimalBase       = 10
+	nodeHexBase       = 16
+	nodeSuffixBits    = 16
+	podSuffixBits     = 64
 	imageDigestPrefix = "@sha256:"
 	containerIDPrefix = "containerd://"
 	// digestFormat renders four hashes as a 64-hex-digit SHA-256 digest.
@@ -349,6 +352,23 @@ func (g *Generator) NodeName(i int) string {
 	return fmt.Sprintf(nodeNameFormat, g.nodePool(i), low32(g.hash(hashKindNode, i%pools, hashFieldName)), low16(index(i))^low16(g.salt(hashKindNode)))
 }
 
+// NodeIndex decodes a generated Node name back to its index.
+func (g *Generator) NodeIndex(name string) (int, bool) {
+	dash := strings.LastIndex(name, "-")
+	if dash < 0 || dash == len(name)-1 {
+		return 0, false
+	}
+	v, err := strconv.ParseUint(name[dash+1:], nodeHexBase, nodeSuffixBits)
+	if err != nil {
+		return 0, false
+	}
+	idx := int(uint16(v) ^ low16(g.salt(hashKindNode)))
+	if idx < 0 || idx >= g.sizes.Nodes || g.NodeName(idx) != name {
+		return 0, false
+	}
+	return idx, true
+}
+
 func (g *Generator) namespace(i int) string {
 	return fmt.Sprintf(namespaceFormat, i%g.effectiveNamespaceCount())
 }
@@ -376,6 +396,27 @@ func (g *Generator) PodName(i int) (name, namespace string) {
 	suffix := strconv.FormatUint((index(i)^g.salt(hashKindPod))&podSuffixMask, hashBase)
 	suffix = strings.Repeat(podSuffixPad, podSuffixLength-len(suffix)) + suffix
 	return fmt.Sprintf(podNameFormat, rs, suffix), g.namespace(i)
+}
+
+// PodIndex decodes a generated Pod name back to its index.
+func (g *Generator) PodIndex(name string) (int, bool) {
+	dash := strings.LastIndex(name, "-")
+	if dash < 0 || dash == len(name)-1 {
+		return 0, false
+	}
+	v, err := strconv.ParseUint(name[dash+1:], hashBase, podSuffixBits)
+	if err != nil || v > podSuffixMask {
+		return 0, false
+	}
+	idx := int((v ^ g.salt(hashKindPod)) & podSuffixMask)
+	if idx < 0 || idx >= g.sizes.Pods {
+		return 0, false
+	}
+	podName, _ := g.PodName(idx)
+	if podName != name {
+		return 0, false
+	}
+	return idx, true
 }
 
 func (g *Generator) podIP(i int) string {

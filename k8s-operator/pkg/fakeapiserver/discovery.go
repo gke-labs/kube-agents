@@ -17,6 +17,7 @@ package fakeapiserver
 import (
 	"encoding/json"
 	"net/http"
+	"strconv"
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -52,16 +53,52 @@ const (
 	hpasPath           = "/apis/autoscaling/v2/horizontalpodautoscalers"
 	pdbsPath           = "/apis/policy/v1/poddisruptionbudgets"
 
-	partialMetadataMarker      = "as=PartialObjectMetadataList"
-	partialMetadataContentType = "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1"
-	serverMajorVersion         = "1"
-	serverMinorVersion         = "34"
-	serverGitVersion           = "v1.34.1-gke.1000000"
-	serverPlatform             = "linux/amd64"
+	partialMetadataMarker         = "as=PartialObjectMetadataList"
+	partialMetadataContentType    = "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1"
+	partialMetadataObjMarker      = "as=PartialObjectMetadata"
+	partialMetadataObjContentType = "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1"
+	serverMajorVersion            = "1"
+	serverMinorVersion            = "34"
+	serverGitVersion              = "v1.34.1-gke.1000000"
+	serverPlatform                = "linux/amd64"
 )
 
 func wantsPartialMetadataList(accept string) bool {
 	return strings.Contains(accept, partialMetadataMarker)
+}
+
+func wantsPartialMetadata(accept string) bool {
+	return strings.Contains(accept, partialMetadataObjMarker)
+}
+
+func partialMetaFrom(acc metav1.Object) metav1.PartialObjectMetadata {
+	return metav1.PartialObjectMetadata{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: metav1.SchemeGroupVersion.String(),
+			Kind:       "PartialObjectMetadata",
+		},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              acc.GetName(),
+			Namespace:         acc.GetNamespace(),
+			UID:               acc.GetUID(),
+			ResourceVersion:   acc.GetResourceVersion(),
+			CreationTimestamp: acc.GetCreationTimestamp(),
+			Labels:            acc.GetLabels(),
+			Annotations:       acc.GetAnnotations(),
+			OwnerReferences:   acc.GetOwnerReferences(),
+		},
+	}
+}
+
+func writePartialMetadata(w http.ResponseWriter, obj runtime.Object) error {
+	acc, err := meta.Accessor(obj)
+	if err != nil {
+		return err
+	}
+	out := partialMetaFrom(acc)
+	w.Header().Set(contentTypeHeader, partialMetadataObjContentType)
+	w.WriteHeader(http.StatusOK)
+	return json.NewEncoder(w).Encode(&out)
 }
 
 func writePartialMetadataList(w http.ResponseWriter, items []runtime.Object, lm metav1.ListMeta) error {
@@ -78,25 +115,23 @@ func writePartialMetadataList(w http.ResponseWriter, items []runtime.Object, lm 
 		if err != nil {
 			continue
 		}
-		out.Items = append(out.Items, metav1.PartialObjectMetadata{
-			TypeMeta: metav1.TypeMeta{
-				APIVersion: metav1.SchemeGroupVersion.String(),
-				Kind:       "PartialObjectMetadata",
-			},
-			ObjectMeta: metav1.ObjectMeta{
-				Name:              acc.GetName(),
-				Namespace:         acc.GetNamespace(),
-				UID:               acc.GetUID(),
-				ResourceVersion:   acc.GetResourceVersion(),
-				CreationTimestamp: acc.GetCreationTimestamp(),
-				Labels:            acc.GetLabels(),
-				Annotations:       acc.GetAnnotations(),
-			},
-		})
+		out.Items = append(out.Items, partialMetaFrom(acc))
 	}
 	w.Header().Set(contentTypeHeader, partialMetadataContentType)
 	w.WriteHeader(http.StatusOK)
 	return json.NewEncoder(w).Encode(&out)
+}
+
+func decimalSuffixIndex(name string) (int, bool) {
+	dash := strings.LastIndex(name, "-")
+	if dash < 0 || dash == len(name)-1 {
+		return 0, false
+	}
+	idx, err := strconv.Atoi(name[dash+1:])
+	if err != nil || idx < 0 {
+		return 0, false
+	}
+	return idx, true
 }
 
 func (h *Handler) serveDiscovery(w http.ResponseWriter, r *http.Request) bool {
@@ -206,6 +241,7 @@ func extendedKinds(gen *Generator, sizes Sizes) []*kind {
 	return []*kind{
 		{
 			path: namespacesPath, gv: corev1.SchemeGroupVersion, count: nsCount,
+			namespaced: false, indexOf: decimalSuffixIndex,
 			generate: func(i int) runtime.Object { return gen.Namespace(i) },
 			newList: func(items []runtime.Object, lm metav1.ListMeta) runtime.Object {
 				list := &corev1.NamespaceList{ListMeta: lm, Items: make([]corev1.Namespace, len(items))}
@@ -218,6 +254,7 @@ func extendedKinds(gen *Generator, sizes Sizes) []*kind {
 		},
 		{
 			path: servicesPath, gv: corev1.SchemeGroupVersion, count: sizes.Services,
+			namespaced: true, indexOf: decimalSuffixIndex,
 			generate: func(i int) runtime.Object { return gen.Service(i) },
 			newList: func(items []runtime.Object, lm metav1.ListMeta) runtime.Object {
 				list := &corev1.ServiceList{ListMeta: lm, Items: make([]corev1.Service, len(items))}
@@ -230,6 +267,7 @@ func extendedKinds(gen *Generator, sizes Sizes) []*kind {
 		},
 		{
 			path: resourceQuotasPath, gv: corev1.SchemeGroupVersion, count: sizes.ResourceQuotas,
+			namespaced: true, indexOf: decimalSuffixIndex,
 			generate: func(i int) runtime.Object { return gen.ResourceQuota(i) },
 			newList: func(items []runtime.Object, lm metav1.ListMeta) runtime.Object {
 				list := &corev1.ResourceQuotaList{ListMeta: lm, Items: make([]corev1.ResourceQuota, len(items))}
@@ -242,6 +280,7 @@ func extendedKinds(gen *Generator, sizes Sizes) []*kind {
 		},
 		{
 			path: deploymentsPath, gv: appsv1.SchemeGroupVersion, count: sizes.Deployments,
+			namespaced: true, indexOf: decimalSuffixIndex,
 			generate: func(i int) runtime.Object { return gen.Deployment(i) },
 			newList: func(items []runtime.Object, lm metav1.ListMeta) runtime.Object {
 				list := &appsv1.DeploymentList{ListMeta: lm, Items: make([]appsv1.Deployment, len(items))}
@@ -254,6 +293,7 @@ func extendedKinds(gen *Generator, sizes Sizes) []*kind {
 		},
 		{
 			path: replicaSetsPath, gv: appsv1.SchemeGroupVersion, count: sizes.ReplicaSets,
+			namespaced: true, indexOf: decimalSuffixIndex,
 			generate: func(i int) runtime.Object { return gen.ReplicaSet(i) },
 			newList: func(items []runtime.Object, lm metav1.ListMeta) runtime.Object {
 				list := &appsv1.ReplicaSetList{ListMeta: lm, Items: make([]appsv1.ReplicaSet, len(items))}
@@ -266,6 +306,7 @@ func extendedKinds(gen *Generator, sizes Sizes) []*kind {
 		},
 		{
 			path: statefulSetsPath, gv: appsv1.SchemeGroupVersion, count: sizes.StatefulSets,
+			namespaced: true, indexOf: decimalSuffixIndex,
 			generate: func(i int) runtime.Object { return gen.StatefulSet(i) },
 			newList: func(items []runtime.Object, lm metav1.ListMeta) runtime.Object {
 				list := &appsv1.StatefulSetList{ListMeta: lm, Items: make([]appsv1.StatefulSet, len(items))}
@@ -278,6 +319,7 @@ func extendedKinds(gen *Generator, sizes Sizes) []*kind {
 		},
 		{
 			path: daemonSetsPath, gv: appsv1.SchemeGroupVersion, count: sizes.DaemonSets,
+			namespaced: true, indexOf: decimalSuffixIndex,
 			generate: func(i int) runtime.Object { return gen.DaemonSet(i) },
 			newList: func(items []runtime.Object, lm metav1.ListMeta) runtime.Object {
 				list := &appsv1.DaemonSetList{ListMeta: lm, Items: make([]appsv1.DaemonSet, len(items))}
@@ -290,6 +332,7 @@ func extendedKinds(gen *Generator, sizes Sizes) []*kind {
 		},
 		{
 			path: jobsPath, gv: batchv1.SchemeGroupVersion, count: sizes.Jobs,
+			namespaced: true, indexOf: decimalSuffixIndex,
 			generate: func(i int) runtime.Object { return gen.Job(i) },
 			newList: func(items []runtime.Object, lm metav1.ListMeta) runtime.Object {
 				list := &batchv1.JobList{ListMeta: lm, Items: make([]batchv1.Job, len(items))}
@@ -302,6 +345,7 @@ func extendedKinds(gen *Generator, sizes Sizes) []*kind {
 		},
 		{
 			path: cronJobsPath, gv: batchv1.SchemeGroupVersion, count: sizes.CronJobs,
+			namespaced: true, indexOf: decimalSuffixIndex,
 			generate: func(i int) runtime.Object { return gen.CronJob(i) },
 			newList: func(items []runtime.Object, lm metav1.ListMeta) runtime.Object {
 				list := &batchv1.CronJobList{ListMeta: lm, Items: make([]batchv1.CronJob, len(items))}
@@ -314,6 +358,7 @@ func extendedKinds(gen *Generator, sizes Sizes) []*kind {
 		},
 		{
 			path: hpasPath, gv: autoscalingv2.SchemeGroupVersion, count: sizes.HPAs,
+			namespaced: true, indexOf: decimalSuffixIndex,
 			generate: func(i int) runtime.Object { return gen.HPA(i) },
 			newList: func(items []runtime.Object, lm metav1.ListMeta) runtime.Object {
 				list := &autoscalingv2.HorizontalPodAutoscalerList{ListMeta: lm, Items: make([]autoscalingv2.HorizontalPodAutoscaler, len(items))}
@@ -326,6 +371,7 @@ func extendedKinds(gen *Generator, sizes Sizes) []*kind {
 		},
 		{
 			path: pdbsPath, gv: policyv1.SchemeGroupVersion, count: sizes.PDBs,
+			namespaced: true, indexOf: decimalSuffixIndex,
 			generate: func(i int) runtime.Object { return gen.PDB(i) },
 			newList: func(items []runtime.Object, lm metav1.ListMeta) runtime.Object {
 				list := &policyv1.PodDisruptionBudgetList{ListMeta: lm, Items: make([]policyv1.PodDisruptionBudget, len(items))}

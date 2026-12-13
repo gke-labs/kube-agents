@@ -21,6 +21,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -390,5 +391,121 @@ func TestGitHubHandler_MixedIssuesPRsAndPagination(t *testing.T) {
 	_ = respSearch.Body.Close()
 	if searchBody["incomplete_results"] != false {
 		t.Fatalf("incomplete_results=%v, want false", searchBody["incomplete_results"])
+	}
+	searchItems, _ := searchBody["items"].([]any)
+	if len(searchItems) == 0 {
+		t.Fatalf("expected merged PR search results")
+	}
+	firstItem, _ := searchItems[0].(map[string]any)
+	if closedAt, _ := firstItem["closed_at"].(string); closedAt == "" {
+		t.Fatalf("expected non-empty closed_at on merged PR search hit, got %v", firstItem["closed_at"])
+	}
+
+	// /pulls/{num}/commits returns commits for ReadingsSweep.
+	closedPRNum := cfg.GitHubOpenIssuesPerRepo + cfg.GitHubClosedIssuesPerRepo + 1
+	respCommits, err := client.Get(fmt.Sprintf("https://api.github.com/repos/mock-org/repo-0001/pulls/%d/commits", closedPRNum))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var commits []map[string]any
+	_ = json.NewDecoder(respCommits.Body).Decode(&commits)
+	_ = respCommits.Body.Close()
+	if respCommits.StatusCode != http.StatusOK || len(commits) != 1 || commits[0]["sha"] == "" {
+		t.Fatalf("pulls/%d/commits status=%d body=%v", closedPRNum, respCommits.StatusCode, commits)
+	}
+
+	// /issues/{num}/events returns a closed event with actor for closed PRs.
+	respEvents, err := client.Get(fmt.Sprintf("https://api.github.com/repos/mock-org/repo-0001/issues/%d/events", closedPRNum))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var issueEvents []map[string]any
+	_ = json.NewDecoder(respEvents.Body).Decode(&issueEvents)
+	_ = respEvents.Body.Close()
+	if respEvents.StatusCode != http.StatusOK || len(issueEvents) != 1 || issueEvents[0]["event"] != githubEventClosed {
+		t.Fatalf("issues/%d/events status=%d body=%v", closedPRNum, respEvents.StatusCode, issueEvents)
+	}
+
+	// Accept: application/vnd.github.v3.diff includes +++ b/<path> header for decision_memory.py.
+	diffReq, err := http.NewRequest(http.MethodGet, fmt.Sprintf("https://api.github.com/repos/mock-org/repo-0001/pulls/%d", closedPRNum), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	diffReq.Header.Set("Accept", githubDiffMediaType)
+	respDiff, err := client.Do(diffReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	diffBytes, _ := io.ReadAll(respDiff.Body)
+	_ = respDiff.Body.Close()
+	if respDiff.StatusCode != http.StatusOK || !strings.Contains(string(diffBytes), "+++ b/") {
+		t.Fatalf("diff status=%d missing +++ b/ header: %s", respDiff.StatusCode, string(diffBytes))
+	}
+
+	// /search/issues honours label:, -label:, author:, and rejects unsupported qualifiers with 422.
+	respLabel, err := client.Get(`https://api.github.com/search/issues?q=repo:mock-org/repo-0001+is:open+label:%22agent:audit%22+-label:%22audit:remediation%22`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var labelBody map[string]any
+	_ = json.NewDecoder(respLabel.Body).Decode(&labelBody)
+	_ = respLabel.Body.Close()
+	if total, _ := labelBody["total_count"].(float64); total != 1 {
+		t.Fatalf("label/-label search total_count=%v, want 1", labelBody["total_count"])
+	}
+
+	respForeign, err := client.Get("https://api.github.com/search/issues?q=repo:mock-org/repo-0001+is:pr+author:other-user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var foreignBody map[string]any
+	_ = json.NewDecoder(respForeign.Body).Decode(&foreignBody)
+	_ = respForeign.Body.Close()
+	if total, _ := foreignBody["total_count"].(float64); total != 0 {
+		t.Fatalf("foreign author search total_count=%v, want 0", foreignBody["total_count"])
+	}
+
+	respBadQual, err := client.Get("https://api.github.com/search/issues?q=repo:mock-org/repo-0001+milestone:v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respBadQual.Body.Close()
+	if respBadQual.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("unsupported qualifier status=%d, want 422", respBadQual.StatusCode)
+	}
+}
+
+func TestApplyFieldProjectionNestedAndMultipleSelectors(t *testing.T) {
+	cluster := map[string]any{
+		"name":      "c-0001",
+		"location":  "us-central1",
+		"status":    "RUNNING",
+		"nodePools": []any{},
+		"endpoint":  "10.0.0.1",
+	}
+
+	nested := applyFieldProjection(cluster, "clusters(name,nodePools(name,location,status))")
+	if _, ok := nested["name"]; !ok {
+		t.Fatalf("nested projection missing name: %v", nested)
+	}
+	if _, ok := nested["nodePools"]; !ok {
+		t.Fatalf("nested projection missing nodePools: %v", nested)
+	}
+	if _, leaked := nested["location"]; leaked {
+		t.Fatalf("nested projection leaked top-level location: %v", nested)
+	}
+	if _, leaked := nested["status"]; leaked {
+		t.Fatalf("nested projection leaked top-level status: %v", nested)
+	}
+
+	combined := applyFieldProjection(cluster, "clusters/name,clusters(location)")
+	if _, ok := combined["name"]; !ok {
+		t.Fatalf("combined projection dropped clusters/name: %v", combined)
+	}
+	if _, ok := combined["location"]; !ok {
+		t.Fatalf("combined projection dropped clusters(location): %v", combined)
+	}
+	if len(combined) != 2 {
+		t.Fatalf("combined projection unexpected keys: %v", combined)
 	}
 }

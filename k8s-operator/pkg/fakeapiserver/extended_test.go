@@ -96,4 +96,48 @@ func TestExtendedResources_WorkloadsDiscoveryAndPartialMetadata(t *testing.T) {
 	if len(pml.Items) != 1 || pml.RemainingItemCount == nil || *pml.RemainingItemCount != int64(sizes.Deployments-1) {
 		t.Fatalf("unexpected PartialObjectMetadataList: items=%d remaining=%v", len(pml.Items), pml.RemainingItemCount)
 	}
+
+	// Single-object GET on Pod (base-36 suffix) returns the Pod with OwnerReferences,
+	// both as full Pod and as PartialObjectMetadata.
+	podName, podNS := s.Generator().PodName(3)
+	gotPod, err := client.CoreV1().Pods(podNS).Get(ctx, podName, metav1.GetOptions{})
+	if err != nil || gotPod.Name != podName || len(gotPod.OwnerReferences) == 0 {
+		t.Fatalf("pod get (%s/%s): pod=%v err=%v", podNS, podName, gotPod, err)
+	}
+	reqMeta := httptest.NewRequest(http.MethodGet, "/api/v1/namespaces/"+podNS+"/pods/"+podName, nil)
+	reqMeta.Header.Set("Accept", partialMetadataObjContentType)
+	recMeta := httptest.NewRecorder()
+	s.Handler.ServeHTTP(recMeta, reqMeta)
+	if recMeta.Code != http.StatusOK {
+		t.Fatalf("pod partial metadata status=%d body=%s", recMeta.Code, recMeta.Body.String())
+	}
+	var pm metav1.PartialObjectMetadata
+	if err := json.Unmarshal(recMeta.Body.Bytes(), &pm); err != nil {
+		t.Fatal(err)
+	}
+	if pm.Kind != "PartialObjectMetadata" || pm.Name != podName || len(pm.OwnerReferences) == 0 {
+		t.Fatalf("unexpected PartialObjectMetadata: %+v", pm)
+	}
+
+	// Cluster-scoped single-object GETs on Node and Namespace.
+	nodeName := s.Generator().NodeName(2)
+	gotNode, err := client.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+	if err != nil || gotNode.Name != nodeName {
+		t.Fatalf("node get (%s): node=%v err=%v", nodeName, gotNode, err)
+	}
+	gotNS, err := client.CoreV1().Namespaces().Get(ctx, "team-1", metav1.GetOptions{})
+	if err != nil || gotNS.Name != "team-1" {
+		t.Fatalf("namespace get: ns=%v err=%v", gotNS, err)
+	}
+
+	// Namespaced list returns only objects in the requested namespace.
+	nsDeploys, err := client.AppsV1().Deployments("team-1").List(ctx, metav1.ListOptions{})
+	if err != nil || len(nsDeploys.Items) == 0 {
+		t.Fatalf("namespaced deployments list: len=%d err=%v", len(nsDeploys.Items), err)
+	}
+	for _, d := range nsDeploys.Items {
+		if d.Namespace != "team-1" {
+			t.Fatalf("namespaced list returned wrong namespace %q", d.Namespace)
+		}
+	}
 }
