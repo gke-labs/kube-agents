@@ -243,10 +243,19 @@ const consoleTranscriptRetention = 72 * time.Hour
 func consoleTranscriptEntry(ref TaskRef, st ConversationState, now time.Time) lib.ConsoleTranscriptEntry {
 	entry := lib.ConsoleTranscriptEntry{TaskID: ref.ID, Asked: ref.StartedAt, Ask: ref.Request, State: string(st.ExecutorState)}
 	switch {
+	case st.Canceled || st.Detached:
+		// A turn the gateway stopped reads canceled whatever its executor
+		// said after, and its answer stays muted, as the relay ends it
+		// (relayTerminal) and the door's recovery reports it.
+		entry.State = string(lib.StateCanceled)
 	case st.ExecutorState == "" && !ref.StartedAt.IsZero() && now.Sub(ref.StartedAt) > consoleTranscriptRetention:
 		entry.Expired = true
-	case st.ExecutorState == "":
+	case st.ExecutorState == "" && st.Active:
 		entry.State = string(lib.StateSubmitted)
+	case st.ExecutorState == "":
+		// No events and no longer the active turn: released as never
+		// started (the never-started heal), which the room was told.
+		entry.State = string(lib.StateFailed)
 	case st.Final:
 		entry.Answer = st.Result
 	}

@@ -2,6 +2,7 @@ package controller
 
 import (
 	"encoding/json"
+	"net"
 	"net/url"
 	"strconv"
 	"strings"
@@ -125,6 +126,11 @@ func consoleJWKSUnreachable(jwksURI string) string {
 	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
 	if port := u.Port(); port != "" && port != "443" {
 		return "spec.integration.console.identityToken.jwksUri names port " + port + ", and the gateway's egress policy admits 443 alone; write the keys in with jwks"
+	}
+	// An address literal isn't a host name: whether the policy reaches it is
+	// the gateway's to find out, as for any private address.
+	if net.ParseIP(host) != nil {
+		return ""
 	}
 	if strings.HasSuffix(host, ".svc") || strings.Contains(host, ".svc.") || strings.HasSuffix(host, ".cluster.local") || strings.HasSuffix(host, ".internal") || !strings.Contains(host, ".") {
 		return "spec.integration.console.identityToken.jwksUri names a cluster-local host, which the gateway's egress policy does not reach; write the keys in with jwks"

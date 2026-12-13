@@ -360,10 +360,13 @@ func TestATranscriptEntryIsTheSettledTurn(t *testing.T) {
 		expired       bool
 	}{
 		"a chain still running (a child's result is not the answer)": {ConversationState{ExecutorState: lib.StateWorking, Result: "child's internal result"}, ref, "working", "", false},
-		"a refused hand-off":               {ConversationState{ExecutorState: lib.StateFailed, Final: true, Reason: "reason: delegation-refused - no"}, ref, "failed", "", false},
-		"no events yet":                    {ConversationState{}, ref, "submitted", "", false},
-		"no events, past TASKS' retention": {ConversationState{}, TaskRef{ID: "t0", StartedAt: now.Add(-100 * time.Hour)}, "", "", true},
-		"completed":                        {ConversationState{ExecutorState: lib.StateCompleted, Final: true, Result: "42", Reason: "reason: done"}, ref, "completed", "42", false},
+		"a refused hand-off":                                {ConversationState{ExecutorState: lib.StateFailed, Final: true, Reason: "reason: delegation-refused - no"}, ref, "failed", "", false},
+		"no events yet, the active turn":                    {ConversationState{Active: true}, ref, "submitted", "", false},
+		"no events, released as never started":              {ConversationState{}, ref, "failed", "", false},
+		"stopped by the gateway, executor completed anyway": {ConversationState{ExecutorState: lib.StateCompleted, Final: true, Result: "muted answer", Canceled: true}, ref, "canceled", "", false},
+		"stopped by the gateway, executor never ended":      {ConversationState{ExecutorState: lib.StateWorking, Detached: true}, ref, "canceled", "", false},
+		"no events, past TASKS' retention":                  {ConversationState{}, TaskRef{ID: "t0", StartedAt: now.Add(-100 * time.Hour)}, "", "", true},
+		"completed":                                         {ConversationState{ExecutorState: lib.StateCompleted, Final: true, Result: "42", Reason: "reason: done"}, ref, "completed", "42", false},
 	} {
 		e := consoleTranscriptEntry(tc.ref, tc.st, now)
 		if e.State != tc.state || e.Answer != tc.answer || e.Expired != tc.expired {
@@ -411,5 +414,23 @@ func TestTheTranscriptReadsARefusedHandOffAsTheStatusReadDoes(t *testing.T) {
 	}
 	if e := consoleTranscriptEntry(ref, st, time.Now()); e.State != string(lib.StateFailed) || e.Answer != "" {
 		t.Fatalf("the refused hand-off reads %+v, want failed with no answer", e)
+	}
+}
+
+// While a console conversation's opening turn waits at the session cap, a
+// later message doesn't claim it: only the waiting turn's own retry does.
+func TestALaterMessageDoesNotClaimAConversationWhoseOpeningTurnWaitsAtTheCap(t *testing.T) {
+	key := "console:" + crTokenA
+	g := &Gateway{ps: crPS, log: slog.Default()}
+	g.capQueue = []*capWaiter{{key: key}}
+	verified := func(sub string, retry uint64) InboundMessage {
+		return InboundMessage{Backend: consoleBackend, ConsolePerson: sub, AuthorID: consolePersonPrefix + sub, capRetry: retry}
+	}
+	rec := &SessionRecord{Key: key}
+	if _, ok := g.consoleOwnerCheck(rec, verified("bob", 0)); !ok || rec.Owner != nil {
+		t.Fatalf("bob's message while alice's turn waits: ok=%v owner=%v, want taken and no owner", ok, rec.Owner)
+	}
+	if _, ok := g.consoleOwnerCheck(rec, verified("alice", 1)); !ok || rec.Owner == nil || *rec.Owner != *crPerson("alice") {
+		t.Fatalf("alice's waiting turn's retry: ok=%v owner=%v, want alice", ok, rec.Owner)
 	}
 }

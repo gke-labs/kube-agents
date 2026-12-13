@@ -92,6 +92,9 @@ func TestAConsoleIdentityTheGatewayCannotUseRendersNothing(t *testing.T) {
 	if env, why := a2aConsoleIdentityEnv(consoleIdentityAgent(base("https://10.1.2.3/keys", ""), nil)); env == nil || why != "" {
 		t.Errorf("a private address: env %v, reason %q; want it rendered and left to the gateway", env, why)
 	}
+	if env, why := a2aConsoleIdentityEnv(consoleIdentityAgent(base("https://[2001:db8::1]/keys", ""), nil)); env == nil || why != "" {
+		t.Errorf("an IPv6 literal: env %v, reason %q; want it rendered, not called cluster-local", env, why)
+	}
 	if _, why := a2aConsoleIdentityEnv(consoleIdentityAgent(base("https://dex.auth.svc.cluster.local./keys", ""), nil)); !strings.Contains(why, "cluster-local") {
 		t.Errorf("a trailing-dot cluster name: reason %q, want cluster-local", why)
 	}

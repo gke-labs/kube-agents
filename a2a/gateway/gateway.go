@@ -5308,7 +5308,12 @@ func (g *Gateway) consoleOwnerCheck(rec *SessionRecord, msg InboundMessage) (str
 		}
 		return "", true
 	}
-	if person != nil && len(rec.Tasks) == 0 && rec.ActiveTask == nil {
+	// While the conversation's opening turn waits in the session cap's
+	// line, its record isn't written, so a later message (a follow-up, a
+	// stop, a status ask, anyone's) must not claim it: that message's write
+	// would make its sender the owner and refuse the opener's turn when it
+	// runs. The waiting turn's own retry (capRetry) claims it.
+	if person != nil && len(rec.Tasks) == 0 && rec.ActiveTask == nil && (msg.capRetry != 0 || !g.parkedAtCap(rec.Key)) {
 		owner := *person
 		rec.Owner = &owner
 	}
