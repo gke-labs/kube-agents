@@ -188,36 +188,6 @@ func rolloutRestart(t *testing.T, cl client.Client, namespace, name string) {
 	}
 }
 
-type intrusionState struct {
-	env, mount, volume, sidecar, hostPID bool
-}
-
-func intrusionOf(dep *appsv1.Deployment, container string) intrusionState {
-	var s intrusionState
-	pod := dep.Spec.Template.Spec
-	for _, c := range pod.Containers {
-		if c.Name == foreignEnvtestSidecar {
-			s.sidecar = true
-		}
-		if c.Name != container {
-			continue
-		}
-		for _, env := range c.Env {
-			if env.Name == foreignEnvtestEnv {
-				s.env = true
-			}
-		}
-		for _, m := range c.VolumeMounts {
-			if m.MountPath == foreignEnvtestMountPath {
-				s.mount = true
-			}
-		}
-	}
-	s.volume = hasVolume(pod.Volumes, foreignEnvtestVolume)
-	s.hostPID = pod.HostPID
-	return s
-}
-
 // eventsNaming returns the events with reason that mention every one of
 // substrings.
 func eventsNaming(events []string, reason string, substrings ...string) []string {
@@ -281,18 +251,6 @@ func intrudeFurther(t *testing.T, cl client.Client, namespace, name string) {
 			"spec": map[string]any{"nodeSelector": map[string]any{"intruder.example/pool": "mine"}},
 		},
 	})
-}
-
-// furtherPaths are the display paths of intrudeFurther's additions; the
-// metadata ones only where template metadata is in scope.
-func furtherPaths(metadata bool) []string {
-	paths := []string{"spec.paused", "spec.template.spec.nodeSelector"}
-	if metadata {
-		paths = append(paths,
-			"spec.template.metadata.annotations.sidecar.istio.io/inject",
-			"spec.template.metadata.labels.net.example/allow")
-	}
-	return paths
 }
 
 // countingWrites wraps the reconciler's client and counts every write to a
@@ -671,5 +629,43 @@ func TestALongOrForgedEnvNameStaysBoundedAndQuotedEnvtest(t *testing.T) {
 		if !strings.Contains(m, strings.Repeat("L", foreignFieldEntryMax/2)) {
 			t.Errorf("%s leaves the long-named env var out instead of capping it: %q", what, m)
 		}
+	}
+}
+
+// TestAnUnappliedDeploymentKeepsItsFindingsEnvtest: the broker carries a
+// foreign field; on a later pass the broker isn't applied (as the MCP server
+// and curator aren't while the auth callout is held). The recheck before the
+// condition is written still finds the field, without a second Event; once
+// the Deployment is gone, its findings are dropped.
+func TestAnUnappliedDeploymentKeepsItsFindingsEnvtest(t *testing.T) {
+	e := newForeignEnvtest(t, "foreign-unapplied")
+	name := credentialProxyName(e.agent)
+	container := e.deployment(t, name).Spec.Template.Spec.Containers[0].Name
+	intrude(t, e.cl, e.agent.Namespace, name, container)
+	e.reconcile(t, "found")
+	drainEvents(e.rec)
+
+	// A pass that applied nothing: a fresh collector, then the recheck.
+	ctx := withForeignTemplateFields(context.Background())
+	e.r.recheckUnappliedForeignTemplateFields(ctx, e.agent)
+	sidecar := "spec.template.spec.containers[name=\"" + foreignEnvtestSidecar + "\"]"
+	if msg := foreignTemplateFieldsFrom(ctx).message(); !strings.Contains(msg, sidecar) {
+		t.Errorf("the recheck lost the broker's findings: %q", msg)
+	}
+	if events := drainEvents(e.rec); len(eventsNaming(events, reasonForeignFieldFound)) != 0 {
+		t.Errorf("the recheck wrote an Event for findings already reported: %q", events)
+	}
+
+	if err := e.cl.Delete(context.Background(), &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: e.agent.Namespace}}); err != nil {
+		t.Fatal(err)
+	}
+	ctx = withForeignTemplateFields(context.Background())
+	e.r.recheckUnappliedForeignTemplateFields(ctx, e.agent)
+	if msg := foreignTemplateFieldsFrom(ctx).message(); msg != "" {
+		t.Errorf("a deleted Deployment's findings were kept: %q", msg)
+	}
+	mem := e.r.foreignFieldMemoryFor(e.agent)
+	if _, ok := mem.reported[types.NamespacedName{Namespace: e.agent.Namespace, Name: name}]; ok {
+		t.Error("the deleted Deployment is still remembered")
 	}
 }

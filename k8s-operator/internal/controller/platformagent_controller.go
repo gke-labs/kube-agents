@@ -6006,7 +6006,9 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	profileNamespaceMsg := profileNamespaceFailuresFrom(ctx).message()
 	profileNamespaceUnchanged := profileNamespaceConditionCurrent(agent, profileNamespaceMsg, true)
 	// Foreign pod-template fields, on the same terms: what this pass found,
-	// cleared by a full pass that found none.
+	// cleared by a full pass that found none. A Deployment the pass didn't
+	// apply is looked at again first, so its fields aren't cleared unseen.
+	r.recheckUnappliedForeignTemplateFields(ctx, agent)
 	foreignFieldsMsg := foreignTemplateFieldsFrom(ctx).message()
 	foreignFieldsUnchanged := foreignTemplateFieldsConditionCurrent(agent, foreignFieldsMsg, true)
 

@@ -30,6 +30,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -789,11 +790,15 @@ func foreignFieldScopeFor(agent *agentv1alpha1.PlatformAgent, dep *appsv1.Deploy
 type foreignFieldMemory struct {
 	mu       sync.Mutex
 	reported map[types.NamespacedName]map[string]bool
+	// remembered are the findings themselves, for a recheck that cannot read
+	// the Deployment.
+	remembered map[types.NamespacedName][]foreignField
 }
 
 func (r *PlatformAgentReconciler) foreignFieldMemoryFor(agent *agentv1alpha1.PlatformAgent) *foreignFieldMemory {
 	v, _ := r.foreignFieldMemory.LoadOrStore(client.ObjectKeyFromObject(agent), &foreignFieldMemory{
-		reported: map[types.NamespacedName]map[string]bool{},
+		reported:   map[types.NamespacedName]map[string]bool{},
+		remembered: map[types.NamespacedName][]foreignField{},
 	})
 	return v.(*foreignFieldMemory)
 }
@@ -812,6 +817,7 @@ func (r *PlatformAgentReconciler) reportForeignTemplateFields(ctx context.Contex
 	if !checked {
 		return
 	}
+	foreignTemplateFieldsFrom(ctx).markChecked(client.ObjectKeyFromObject(dep))
 	log := logf.FromContext(ctx)
 	found, err := findForeignTemplateFields(dep.ManagedFields, scope)
 	if err != nil {
@@ -837,7 +843,7 @@ func (r *PlatformAgentReconciler) reportForeignTemplateFields(ctx context.Contex
 	}
 	collector := foreignTemplateFieldsFrom(ctx)
 	present := map[string]bool{}
-	var fresh []foreignField
+	var fresh, kept []foreignField
 	for _, f := range found {
 		value, ok := liveForeignValue(live, f.path)
 		if !ok || isServerDefault(live, f.path, value) {
@@ -848,6 +854,7 @@ func (r *PlatformAgentReconciler) reportForeignTemplateFields(ctx context.Contex
 		if !reported[key] {
 			fresh = append(fresh, f)
 		}
+		kept = append(kept, f)
 		collector.add(dep, f)
 	}
 	// One Event per Deployment when its set of findings gains a field, not
@@ -863,9 +870,11 @@ func (r *PlatformAgentReconciler) reportForeignTemplateFields(ctx context.Contex
 	}
 	if len(present) == 0 {
 		delete(mem.reported, depKey)
+		delete(mem.remembered, depKey)
 		return
 	}
 	mem.reported[depKey] = present
+	mem.remembered[depKey] = kept
 }
 
 // foreignFieldAdvice is what an Event tells its reader: on the gateway, the
@@ -892,6 +901,72 @@ func quoteManagers(managers []string) string {
 type foreignTemplateFields struct {
 	mu      sync.Mutex
 	records map[string]foreignFieldRecord
+	// checked are the Deployments this pass looked at.
+	checked map[types.NamespacedName]bool
+}
+
+func (c *foreignTemplateFields) markChecked(key types.NamespacedName) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.checked == nil {
+		c.checked = map[types.NamespacedName]bool{}
+	}
+	c.checked[key] = true
+}
+
+func (c *foreignTemplateFields) wasChecked(key types.NamespacedName) bool {
+	if c == nil {
+		return true
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.checked[key]
+}
+
+// recheckUnappliedForeignTemplateFields looks again, before a full pass
+// writes the condition, at every Deployment this process last found foreign
+// fields on that the pass did not apply: the MCP server and curator while the
+// auth callout is held, a profile pool while the profile namespace isn't
+// ready. Without it the full pass would clear the condition with the fields
+// still there. Each is read (uncached, as the profile namespace's
+// Deployments are) and checked as after an apply, with nothing written; one
+// that is gone is forgotten. An Event is written only if its findings grew.
+func (r *PlatformAgentReconciler) recheckUnappliedForeignTemplateFields(ctx context.Context, agent *agentv1alpha1.PlatformAgent) {
+	collector := foreignTemplateFieldsFrom(ctx)
+	if collector == nil {
+		return
+	}
+	mem := r.foreignFieldMemoryFor(agent)
+	mem.mu.Lock()
+	var keys []types.NamespacedName
+	for key := range mem.reported {
+		if !collector.wasChecked(key) {
+			keys = append(keys, key)
+		}
+	}
+	mem.mu.Unlock()
+	for _, key := range keys {
+		live := &appsv1.Deployment{}
+		if err := r.a2aReader().Get(ctx, key, live); err != nil {
+			if apierrors.IsNotFound(err) {
+				mem.mu.Lock()
+				delete(mem.reported, key)
+				mem.mu.Unlock()
+				continue
+			}
+			// Unreadable: keep what was found, so the condition doesn't clear
+			// on a guess.
+			logf.FromContext(ctx).Error(err, "could not read a Deployment to recheck its foreign pod-template fields", "namespace", key.Namespace, "name", key.Name)
+			mem.mu.Lock()
+			collector.addRemembered(key, mem.remembered[key])
+			mem.mu.Unlock()
+			continue
+		}
+		r.reportForeignTemplateFields(ctx, agent, live)
+	}
 }
 
 type foreignFieldRecord struct {
@@ -909,6 +984,14 @@ func withForeignTemplateFields(ctx context.Context) context.Context {
 func foreignTemplateFieldsFrom(ctx context.Context) *foreignTemplateFields {
 	f, _ := ctx.Value(foreignTemplateFieldsKey{}).(*foreignTemplateFields)
 	return f
+}
+
+// addRemembered adds a Deployment's last findings by key.
+func (c *foreignTemplateFields) addRemembered(key types.NamespacedName, fields []foreignField) {
+	dep := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name}}
+	for _, f := range fields {
+		c.add(dep, f)
+	}
 }
 
 func (c *foreignTemplateFields) add(dep *appsv1.Deployment, f foreignField) {
