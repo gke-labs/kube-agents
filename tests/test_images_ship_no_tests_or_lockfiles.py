@@ -170,10 +170,12 @@ _GUARDS = {
                 "'test_*.py'",
                 "'*_test.py'",
                 "conftest.py",
+                "'requirements*.txt'",
             ),
             f"{_GSUTIL} \\( -type d \\( -name tests -o -name test -o -name testdata"
             " -o -name tests_async -o -name system_tests \\)"
-            " -o -type f \\( -name 'test_*.py' -o -name '*_test.py' -o -name conftest.py \\) \\)"
+            " -o -type f \\( -name 'test_*.py' -o -name '*_test.py' -o -name conftest.py"
+            " -o -name 'requirements*.txt' \\) \\)"
             " -print | head -n 5",
         ),
     ),
@@ -837,8 +839,8 @@ class DockerfileTest(unittest.TestCase):
             (
                 "credential-proxy",
                 _GSUTIL,
-                'a test of gsutil is in the image: ${leftover}" >&2; exit 1; }; } && \\\n',
-                'a test of gsutil is in the image: ${leftover}" >&2; exit 1; }; } || true && \\\n',
+                'a test or requirements file of gsutil is in the image: ${leftover}" >&2; exit 1; }; } && \\\n',
+                'a test or requirements file of gsutil is in the image: ${leftover}" >&2; exit 1; }; } || true && \\\n',
             ),
             # hermes-pruned and mcp-remote-builder: the test of the output replaced.
             (

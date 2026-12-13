@@ -178,7 +178,7 @@ It holds the Python packages the runtime imports, pinned by hash in `deploy/dock
 
 The build upgrades the Debian packages of the Python base to the newest versions the Debian archive has when that step runs. They are not held to the `DEBIAN_SNAPSHOT` day. A build that reuses cached layers runs that step again when `DEBIAN_SNAPSHOT` moves.
 
-`gsutil` comes without its test directories and test modules, and without its `test` command, which runs them. Three libraries that `gsutil` vendors keep a single module named `test.py`. `gsutil version -l` therefore reports a checksum that differs from the release's.
+`gsutil` comes without its test directories, test modules, vendored `requirements*.txt` manifests, and `test` command, which runs the tests. Three libraries that `gsutil` vendors keep a single module named `test.py`. `gsutil version -l` therefore reports a checksum that differs from the release's.
 
 The image shares no base layer with `platform-agent`. Its last stage copies `agents/*/scripts/` itself, so an edit there rebuilds that one copy and nothing before it.
 
