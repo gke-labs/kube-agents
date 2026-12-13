@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -43,6 +44,13 @@ func (f *profileNamespaceFlipReader) Get(ctx context.Context, key client.ObjectK
 // place.
 func profileNamespaceSnapshotFixture(t *testing.T) (context.Context, *PlatformAgentReconciler, client.Client, *agentv1alpha1.PlatformAgent) {
 	t.Helper()
+	return profileNamespaceSnapshotFixtureOf(t, "auditor")
+}
+
+// profileNamespaceSnapshotFixtureOf is profileNamespaceSnapshotFixture with
+// a profile of each name bound, all live.
+func profileNamespaceSnapshotFixtureOf(t *testing.T, names ...string) (context.Context, *PlatformAgentReconciler, client.Client, *agentv1alpha1.PlatformAgent) {
+	t.Helper()
 	withDispatcher(t)
 	c, scheme := startEnvtest(t)
 	ctx := context.Background()
@@ -59,12 +67,14 @@ func profileNamespaceSnapshotFixture(t *testing.T) (context.Context, *PlatformAg
 	if err := c.Create(ctx, chartProfileNamespace(agent)); err != nil {
 		t.Fatal(err)
 	}
-	p := testAgentProfile(agent.Namespace, "auditor", func(p *agentv1alpha1.AgentProfile) {
-		p.Spec.AllowedTiers = []string{agentv1alpha1.AgentProfileTierRead}
-	})
-	p.ResourceVersion, p.Generation, p.UID = "", 0, ""
-	if err := c.Create(ctx, &p); err != nil {
-		t.Fatal(err)
+	for _, name := range names {
+		p := testAgentProfile(agent.Namespace, name, func(p *agentv1alpha1.AgentProfile) {
+			p.Spec.AllowedTiers = []string{agentv1alpha1.AgentProfileTierRead}
+		})
+		p.ResourceVersion, p.Generation, p.UID = "", 0, ""
+		if err := c.Create(ctx, &p); err != nil {
+			t.Fatal(err)
+		}
 	}
 	r := &PlatformAgentReconciler{Client: c, APIReader: c, Scheme: scheme}
 	// The first pass renders the stack (the CA bundle among it); the bus
@@ -73,7 +83,7 @@ func profileNamespaceSnapshotFixture(t *testing.T) (context.Context, *PlatformAg
 	// pass keeps it.
 	_, _ = r.reconcileA2A(ctx, agent, homeChannelRecord{})
 	profiles, err := boundAgentProfiles(ctx, c, agent, false)
-	if err != nil || len(profiles) != 1 {
+	if err != nil || len(profiles) != len(names) {
 		t.Fatalf("bound profiles %d, %v", len(profiles), err)
 	}
 	if profileErr, err := r.reconcileA2ADispatcher(ctx, agent, profiles, true); err != nil || profileErr != nil {
@@ -274,4 +284,105 @@ func TestABadHoldWindowStartIsTakenAsNow(t *testing.T) {
 	r.profileHoldNow = func() time.Time { return t0.Add(a2aDrainingWindow) }
 	_, _ = r.reconcileA2A(ctx, agent, homeChannelRecord{})
 	assertAuditorDraining(t, ctx, c, agent, "at the end of the window started now")
+}
+
+// dispatchConfigEntry is the dispatch config's entry for a profile, if any.
+func dispatchConfigEntry(t *testing.T, ctx context.Context, c client.Client, agent *agentv1alpha1.PlatformAgent, name string) (a2aDispatchProfile, bool) {
+	t.Helper()
+	var cm corev1.ConfigMap
+	if err := c.Get(ctx, types.NamespacedName{Namespace: agent.Namespace, Name: a2aDispatchConfigName(agent)}, &cm); err != nil {
+		t.Fatal(err)
+	}
+	var cfg a2aDispatchConfig
+	if err := json.Unmarshal([]byte(cm.Data[a2aDispatchConfigKey]), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range cfg.Profiles {
+		if p.Name == name {
+			return p, true
+		}
+	}
+	return a2aDispatchProfile{}, false
+}
+
+// A hold keeps only what the absence takes. A profile removed while the
+// namespace reads absent drains as on any pass, and the one still bound stays
+// live: the hold renders the config from the bound profiles, not the applied
+// copy.
+func TestAProfileRemovedDuringAHoldDrains(t *testing.T) {
+	ctx, r, c, agent := profileNamespaceSnapshotFixtureOf(t, "auditor", "keeper")
+	if _, ok := dispatchConfigEntry(t, ctx, c, agent, "keeper"); !ok {
+		t.Fatal("the fixture's config doesn't list the keeper")
+	}
+	r.APIReader = absentReader(c, agent)
+	if err := c.Delete(ctx, &agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Namespace: agent.Namespace, Name: "auditor"}}); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		_, _ = r.reconcileA2A(ctx, agent, homeChannelRecord{})
+	}
+	assertAuditorDraining(t, ctx, c, agent, "the removed profile during a hold")
+	if keeper, ok := dispatchConfigEntry(t, ctx, c, agent, "keeper"); !ok || !keeper.DrainingUntil.IsZero() {
+		t.Errorf("the profile still bound left the held config or drains: %+v (listed %v)", keeper, ok)
+	}
+}
+
+// A profile narrowed while the namespace reads absent reaches the held
+// config with its current settings.
+func TestAProfileNarrowedDuringAHoldReachesTheConfig(t *testing.T) {
+	ctx, r, c, agent := profileNamespaceSnapshotFixture(t)
+	if before, _ := dispatchConfigEntry(t, ctx, c, agent, "auditor"); before.Concurrency != 2 {
+		t.Fatalf("the fixture's auditor runs %d at once, want 2", before.Concurrency)
+	}
+	r.APIReader = absentReader(c, agent)
+	var p agentv1alpha1.AgentProfile
+	if err := c.Get(ctx, types.NamespacedName{Namespace: agent.Namespace, Name: "auditor"}, &p); err != nil {
+		t.Fatal(err)
+	}
+	p.Spec.Concurrency = 1
+	if err := c.Update(ctx, &p); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = r.reconcileA2A(ctx, agent, homeChannelRecord{})
+	assertProfileWorkHeld(t, ctx, c, agent, "a narrowed profile's held pass")
+	if after, _ := dispatchConfigEntry(t, ctx, c, agent, "auditor"); after.Concurrency != 1 {
+		t.Errorf("the held config runs the auditor %d at once, want the narrowed 1", after.Concurrency)
+	}
+}
+
+// failingCredsReader fails the read of the bus credentials Secret, the first
+// fallible step of a pass after the profile namespace read.
+type failingCredsReader struct {
+	client.Reader
+	name string
+}
+
+func (f *failingCredsReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*corev1.Secret); ok && key.Name == f.name {
+		return fmt.Errorf("the API server timed out")
+	}
+	return f.Reader.Get(ctx, key, obj, opts...)
+}
+
+// A pass that reads the namespace present ends any recorded window even when
+// it stops before the dispatcher step, so a stale start can't cut a later
+// absence's window short.
+func TestAPresentPassThatStopsEarlyStillEndsTheHoldWindow(t *testing.T) {
+	ctx, r, c, agent := profileNamespaceSnapshotFixture(t)
+	t0 := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	r.profileHoldNow = func() time.Time { return t0 }
+	setDispatchConfigAbsentSince(t, ctx, c, agent, t0.Add(-10*time.Hour).Format(time.RFC3339))
+	r.APIReader = &failingCredsReader{Reader: c, name: a2aCredsSecretName(agent)}
+	if _, err := r.reconcileA2A(ctx, agent, homeChannelRecord{}); err == nil {
+		t.Fatal("the pass didn't stop at the credentials read")
+	}
+	if v, ok := dispatchConfigAbsentSince(t, ctx, c, agent); ok {
+		t.Errorf("a present pass that stopped early left the window's start %q", v)
+	}
+	r.APIReader = absentReader(c, agent)
+	_, _ = r.reconcileA2A(ctx, agent, homeChannelRecord{})
+	if v, _ := dispatchConfigAbsentSince(t, ctx, c, agent); v != t0.Format(time.RFC3339) {
+		t.Errorf("the next absence's window starts %q, want now (%s)", v, t0.Format(time.RFC3339))
+	}
+	assertProfileWorkHeld(t, ctx, c, agent, "the absence after the stale start was cleared")
 }
