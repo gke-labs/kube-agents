@@ -377,10 +377,11 @@ func (g *Gateway) registerScheduleProposals(ctx context.Context) {
 
 // scheduleConfirmAllowedOn is whether a schedule's create or update may be
 // put to the person to confirm in conversation, and if not, the one line the
-// tool answers instead. It is the one place that choice lives: whether a
-// conversation on the A2A door (MCP send_message), where the card goes out
-// as text and the confirm is typed, may confirm a schedule is the
-// maintainers' to decide, and today every conversation may.
+// tool answers instead. It is the one place that choice lives. Every
+// conversation may, the A2A door (MCP send_message) included, where the card
+// goes out as text and the confirm is typed: the maintainers decided MCP is
+// not a lesser access path than chat, and a chat reader can be an agent too.
+// The confirm binds the presser to the verified requester on every path.
 func scheduleConfirmAllowedOn(conversation string) (bool, string) {
 	_ = conversation
 	return true, ""
