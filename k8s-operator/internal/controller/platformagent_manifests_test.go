@@ -2960,6 +2960,39 @@ func TestFluentBitKeepsItsCursorsOnTheMetadataClaim(t *testing.T) {
 	}
 }
 
+// The logs input tails every *.log under logs/ except the gateway's shutdown
+// diagnostic file, which keeps process listings for the volume and is not a log
+// (gke-labs/kube-agents#9235). The name is the one the entrypoint's cleanup and
+// the Hermes patch use, so a rename on either side fails here.
+func TestFluentBitLogsInputLeavesOutTheShutdownDiagnosticLog(t *testing.T) {
+	fbConf := buildFluentBitConfigMap(&agentv1alpha1.PlatformAgent{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-agent", Namespace: "test-ns"},
+	}).Data["fluent-bit.conf"]
+	var logs string
+	for _, section := range fluentBitSections(fbConf, "[INPUT]") {
+		if fluentBitField(section, "Tag") == "agent.logs" {
+			logs = section
+		}
+	}
+	if logs == "" {
+		t.Fatalf("fluent-bit.conf has no agent.logs input:\n%s", fbConf)
+	}
+	if got, want := fluentBitValues(logs, "Exclude_Path"), []string{"/opt/data/logs/gateway-shutdown-diag.log"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("the logs input's Exclude_Path is %v, want %v:\n%s", got, want, logs)
+	}
+	if path := fluentBitField(logs, "Path"); path != "/opt/data/logs/*.log" {
+		t.Errorf("the logs input's Path is %q, want /opt/data/logs/*.log:\n%s", path, logs)
+	}
+
+	entrypoint, err := os.ReadFile(filepath.Join("..", "..", "..", "deploy", "shared", "docker-entrypoint.sh"))
+	if err != nil {
+		t.Fatalf("read the entrypoint: %v", err)
+	}
+	if want := "readonly SHUTDOWN_DIAG_LOG=" + shutdownDiagLogName + "\n"; !strings.Contains(string(entrypoint), want) {
+		t.Errorf("deploy/shared/docker-entrypoint.sh does not carry %q", strings.TrimSpace(want))
+	}
+}
+
 // The audit trail: the sidecar tails the file the two emitters write, as JSON,
 // with no regex over Hermes' log line anywhere in the configuration. The input
 // has to name every profile's file, so that turning an emitter on for a profile

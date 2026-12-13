@@ -2212,6 +2212,21 @@ class ProfileVcsRouteTest(unittest.TestCase):
         status, body = self.post_with("proposal-update", number=9)
         self.assertEqual(200, status, body)
 
+    def test_a_proposal_the_forge_opened_ready_in_draft_mode_is_still_the_tasks_and_is_logged(self):
+        # Draft mode's 409 for a create that landed on the forge: the answer is
+        # the refusal, and the proposal is recorded and logged as the write it was.
+        refusal = vcs_broker.ProposalOpenedNotDraft("opened ready", status=409, code=vcs_broker.DRAFT_NOT_MADE_CODE, number=9)
+        refusal.created = {"proposal": {"number": 9, "url": "https://github.com/acme/infra/pull/9"}}
+        self.routes["proposal-create"].side_effect = refusal
+        with self.assertLogs(credential_proxy.LOGGER, "INFO") as logged:
+            status, body = self.post_with("proposal-create", source="platform-agent/new-change")
+        self.assertEqual(409, status, body)
+        self.assertEqual(vcs_broker.DRAFT_NOT_MADE_CODE, body.get("code"), body)
+        self.assertNotIn(credential_proxy.CLAIM_TOKEN_FIELD, body)
+        self.assertTrue(self.record.owns_proposal(TASK_ID, self.key, 9))
+        self.assertTrue(self.record.owns_branch(TASK_ID, self.key, "platform-agent/new-change"))
+        self.assertTrue(any(credential_proxy.PROFILE_VCS_WRITE_MESSAGE in line for line in logged.output), logged.output)
+
     def test_another_tasks_proposal_is_refused(self):
         # The install's own (it passes the ownership bar), but another task opened it.
         self.forge.proposals[8] = _proposal(8, "platform-agent/incident")
@@ -3989,6 +4004,24 @@ class ClaimsOnlyCredentialTest(unittest.TestCase):
                                      (status, body.get("rule"), body.get("code")))
                     self.assertNotEqual(credential_proxy.RULE_REPORT_CREDENTIAL_ROUTE, body.get("rule"), body)
         self.assertEqual([], self.executor.calls)
+
+    def test_a_store_write_with_no_task_reads_no_install_state(self):
+        # Refused for having no task before any key is looked at, so the
+        # install's repository list -- a read that can fall back to kubectl
+        # with a 30s timeout -- is never started for it (#9218).
+        writes = [("PUT", path) for _, path in REPORT_ROUTES] + [("DELETE", path) for _, path in REPORT_ROUTES]
+        with mock.patch.object(credential_proxy, "report_install_store_keys",
+                               side_effect=AssertionError("read the install's state")) as read:
+            for method, path in writes:
+                for token in (CLAIMS_ONLY["token"], None):
+                    with self.subTest(method=method, path=path, token=token is not None):
+                        status, body = self.request(method, path, token=token)
+                        if credential_proxy.report_credential_permits(method, path):
+                            self.assertEqual((403, credential_proxy.RULE_REPORT_NO_TASK),
+                                             (status, body.get("rule")), body)
+                        else:
+                            self.assertEqual(404, status, body)
+        read.assert_not_called()
 
     def test_refused_routes_with_split_header_and_body_writes_do_not_reset(self):
         # http.client sends headers and body in two writes; when the handler

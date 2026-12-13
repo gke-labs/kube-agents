@@ -1967,17 +1967,25 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
                          json.loads(body))
         for secret in (b"REDACTED-TEST-VALUE", b"masterAuth"):
             self.assertNotIn(secret, body)
+        self.assertEqual(
+            [f"/v1/projects/kagents-dev/locations/us-central1-a/clusters/seeded-a?fields={api_policy.GKE_CLUSTER_GET_UPSTREAM_FIELDS}"],
+            [req[0] for req in self.upstream_requests],
+        )
 
     def test_a_cluster_list_comes_back_projected_per_item_and_keeps_missing_zones(self):
         self.reply.update(body=json.dumps({"clusters": [self._cluster("a"), self._cluster("b")],
                                            "missingZones": ["us-east1-b"]}).encode())
-        status, _, body = self._request(self.CLUSTER_LIST)
+        status, _, body = self._request(self.CLUSTER_LIST + "?$fields=*&fields=clusters(nodePools)")
         self.assertEqual(200, status)
         got = json.loads(body)
         self.assertEqual(["a", "b"], [c["name"] for c in got["clusters"]])
         self.assertEqual(["us-east1-b"], got["missingZones"])
         for secret in (b"REDACTED-TEST-VALUE", b"masterAuth", b"34.1.2.3"):
             self.assertNotIn(secret, body)
+        self.assertEqual(
+            [f"/v1/projects/kagents-dev/locations/-/clusters?fields={api_policy.GKE_CLUSTER_LIST_UPSTREAM_FIELDS}"],
+            [req[0] for req in self.upstream_requests],
+        )
 
     def test_a_cluster_answer_the_projection_cannot_read_is_502_not_relayed(self):
         self.reply.update(body=b"[" + json.dumps(self.CREDENTIAL_MASTER_AUTH).encode() + b"]")
@@ -3296,6 +3304,26 @@ class ApiRelayQueryStrippingTest(unittest.TestCase):
         ):
             with self.subTest(query=query):
                 self.assertEqual(query, credential_proxy.strip_credential_query_keys(query))
+
+    def test_enforced_fields_replaces_caller_fields_across_separators(self):
+        enforce = credential_proxy.with_enforced_fields_query
+        mask = "clusters(name,location,status,id),missingZones"
+        self.assertEqual(f"fields={mask}", enforce("", mask))
+        self.assertEqual(f"alt=json&fields={mask}", enforce("alt=json", mask))
+        self.assertEqual(f"alt=json&fields={mask}", enforce("fields=clusters(nodePools)&alt=json", mask))
+        self.assertEqual(f"alt=json&fields={mask}", enforce("FIELDS=masterAuth;alt=json", mask))
+        self.assertEqual(f"alt=json&fields={mask}", enforce("alt=json;f%69elds=nodePools", mask))
+        for smuggled in (
+            "$fields=*",
+            "%24fields=clusters(nodePools)",
+            "$FIELDS=*",
+            "%EF%BB%BFfields=*",
+            "%EF%BB%BF$fields=*",
+            "fields",
+            "fields=a&fields=b",
+        ):
+            with self.subTest(smuggled=smuggled):
+                self.assertEqual(f"alt=json&fields={mask}", enforce(f"{smuggled}&alt=json", mask))
 
 
 if __name__ == "__main__":
