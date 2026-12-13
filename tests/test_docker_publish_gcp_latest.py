@@ -1,6 +1,7 @@
 """Tests for how docker-publish-gcp.yml moves the `:latest` tags (#8791).
 
-The builds run side by side. The `latest` job runs after them, one at a time,
+Main's publish runs go one at a time, the newest waiting run winning, and no
+running one is cancelled. The `latest` job runs after the builds, one at a time,
 in a concurrency group with `queue: max`, and points `:latest` of the three
 images that the builds push by commit SHA alone at the head of `main`. These
 tests hold that shape, keep those `:latest` moves out of the build job, check
@@ -73,11 +74,27 @@ def _sha_only_images():
 
 
 class WorkflowShapeTest(unittest.TestCase):
-    def test_the_builds_are_not_queued(self):
-        # A run takes about as long as the time between merges: queued builds would fall hours behind.
+    def test_main_publishes_run_one_at_a_time_and_the_newest_waiting_run_wins(self):
+        # Side-by-side runs died together on flightcontrol timeouts. A run takes about as long as
+        # the time between merges, so every waiting run kept (`queue: max`) would fall hours behind:
+        # the group keeps one waiting run, and a newer one replaces it.
         workflow = yaml.safe_load(_WORKFLOW.read_text(encoding="utf-8"))
-        self.assertNotIn("concurrency", workflow)
+        group = workflow["concurrency"]
+        self.assertEqual(
+            group["group"],
+            "${{ github.ref == 'refs/heads/main' && format('{0}-main', github.workflow) || github.run_id }}",
+        )
+        # A running publish is never cut off mid-push or mid-signature.
+        self.assertIs(group["cancel-in-progress"], False)
+        self.assertNotIn("queue", group)
         self.assertNotIn("concurrency", workflow["jobs"]["publish-gcp"])
+
+    def test_only_a_push_to_main_starts_it(self):
+        # The group queues main alone; a run from anything else gets its own group. Today nothing
+        # else starts it: a new trigger should be read against the group above.
+        workflow = yaml.safe_load(_WORKFLOW.read_text(encoding="utf-8"))
+        triggers = workflow.get("on", workflow.get(True))
+        self.assertEqual(triggers, {"push": {"branches": ["main"]}})
 
     def test_the_latest_job_runs_after_the_builds_one_at_a_time_and_none_is_cancelled(self):
         job = _jobs()["latest"]
