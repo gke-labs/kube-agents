@@ -1013,5 +1013,108 @@ class WatcherAudienceTest(unittest.TestCase):
         self.assertEqual(authenticator.audience_roles["aud-chat"], credential_proxy.CALLER_ROLE_CHAT)
 
 
+class HttpsProxyTunnelTest(unittest.TestCase):
+    """Cloud API and watcher K8s relays honor HTTPS_PROXY / NO_PROXY via CONNECT tunnel."""
+
+    def test_google_api_relay_tunnels_when_https_proxy_is_set(self):
+        relay = credential_proxy.GoogleApiRelay()
+        with mock.patch.dict(os.environ, {"HTTPS_PROXY": "http://proxy.corp.example:3128"}, clear=True):
+            conn = relay.connection("container.googleapis.com")
+        self.assertEqual(conn.host, "proxy.corp.example")
+        self.assertEqual(conn.port, 3128)
+        self.assertEqual(conn._tunnel_host, "container.googleapis.com")
+        self.assertEqual(conn._tunnel_port, 443)
+
+    def test_watcher_k8s_connection_tunnels_when_https_proxy_is_set(self):
+        with mock.patch.dict(os.environ, {"HTTPS_PROXY": "http://proxy.corp.example:3128"}, clear=True):
+            conn = REAL_K8S_CONNECTION(None, "fleet-a.example.internal", "")
+        self.assertEqual(conn.host, "proxy.corp.example")
+        self.assertEqual(conn.port, 3128)
+        self.assertEqual(conn._tunnel_host, "fleet-a.example.internal")
+        self.assertEqual(conn._tunnel_port, 443)
+
+    def test_lowercase_https_proxy_and_bare_host_port_work(self):
+        relay = credential_proxy.GoogleApiRelay()
+        with mock.patch.dict(
+            os.environ,
+            {"HTTPS_PROXY": "http://upper.example:3128", "https_proxy": "lower.example:8080"},
+            clear=True,
+        ):
+            conn = relay.connection("pubsub.googleapis.com")
+        self.assertEqual(conn.host, "lower.example")
+        self.assertEqual(conn.port, 8080)
+        self.assertEqual(conn._tunnel_host, "pubsub.googleapis.com")
+        self.assertEqual(conn._tunnel_port, 443)
+
+    def test_default_proxy_ports_and_empty_lowercase_override(self):
+        relay = credential_proxy.GoogleApiRelay()
+        for proxy_url, expected_port in (
+            ("http://proxy.corp.example", 80),
+            ("https://proxy.corp.example", 443),
+        ):
+            with self.subTest(proxy_url=proxy_url):
+                with mock.patch.dict(os.environ, {"HTTPS_PROXY": proxy_url}, clear=True):
+                    conn = relay.connection("container.googleapis.com")
+                self.assertEqual(conn.host, "proxy.corp.example")
+                self.assertEqual(conn.port, expected_port)
+                self.assertEqual(conn._tunnel_host, "container.googleapis.com")
+                self.assertEqual(conn._tunnel_port, 443)
+        with mock.patch.dict(
+            os.environ,
+            {"HTTPS_PROXY": "http://proxy.corp.example:3128", "https_proxy": ""},
+            clear=True,
+        ):
+            conn = relay.connection("container.googleapis.com")
+        self.assertEqual(conn.host, "container.googleapis.com")
+        self.assertEqual(conn.port, 443)
+        self.assertIsNone(conn._tunnel_host)
+
+    def test_direct_connection_when_https_proxy_is_unset(self):
+        relay = credential_proxy.GoogleApiRelay()
+        with mock.patch.dict(os.environ, {}, clear=True):
+            api_conn = relay.connection("container.googleapis.com")
+            k8s_conn = REAL_K8S_CONNECTION(None, "fleet-a.example.internal", "")
+        self.assertEqual(api_conn.host, "container.googleapis.com")
+        self.assertEqual(api_conn.port, 443)
+        self.assertIsNone(api_conn._tunnel_host)
+        self.assertEqual(k8s_conn.host, "fleet-a.example.internal")
+        self.assertEqual(k8s_conn.port, 443)
+        self.assertIsNone(k8s_conn._tunnel_host)
+
+    def test_direct_connection_when_host_matches_no_proxy(self):
+        relay = credential_proxy.GoogleApiRelay()
+        for var_name in ("NO_PROXY", "no_proxy"):
+            env = {
+                "HTTPS_PROXY": "http://proxy.corp.example:3128",
+                var_name: ".googleapis.com,10.0.0.0/8,fleet-a.example.internal",
+            }
+            with mock.patch.dict(os.environ, env, clear=True):
+                api_conn = relay.connection("container.googleapis.com")
+                k8s_dns_conn = REAL_K8S_CONNECTION(None, "fleet-a.example.internal", "")
+                k8s_cidr_conn = REAL_K8S_CONNECTION(None, "10.1.2.3", "")
+            for conn, expected_host in (
+                (api_conn, "container.googleapis.com"),
+                (k8s_dns_conn, "fleet-a.example.internal"),
+                (k8s_cidr_conn, "10.1.2.3"),
+            ):
+                with self.subTest(var_name=var_name, host=expected_host):
+                    self.assertEqual(conn.host, expected_host)
+                    self.assertEqual(conn.port, 443)
+                    self.assertIsNone(conn._tunnel_host)
+
+    def test_malformed_https_proxy_raises_non_invalid_url_http_exception(self):
+        relay = credential_proxy.GoogleApiRelay()
+        for bad_proxy in (
+            "http://",
+            "http://proxy.corp.example:notaport",
+            "socks5://proxy.corp.example:1080",
+        ):
+            with self.subTest(proxy=bad_proxy):
+                with mock.patch.dict(os.environ, {"HTTPS_PROXY": bad_proxy}, clear=True):
+                    with self.assertRaises(http.client.HTTPException) as ctx:
+                        relay.connection("container.googleapis.com")
+                    self.assertNotIsInstance(ctx.exception, http.client.InvalidURL)
+
+
 if __name__ == "__main__":
     unittest.main()

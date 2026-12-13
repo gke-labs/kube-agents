@@ -1019,6 +1019,22 @@ API_RELAY_FIELDS_QUERY_SAFE_CHARS = ",/()"
 # two. Every header the caller sent is dropped.
 API_RELAY_ACCEPT = "application/json"
 API_RELAY_UPSTREAM_PORT = 443
+# Outbound HTTPS relay connections (Cloud API and watcher K8s) honor the
+# standard HTTPS_PROXY / https_proxy and NO_PROXY / no_proxy variables that
+# spec.proxy sets on the broker container.
+HTTPS_PROXY_ENV = "HTTPS_PROXY"
+HTTPS_PROXY_ENV_LOWER = "https_proxy"
+NO_PROXY_ENV = "NO_PROXY"
+NO_PROXY_ENV_LOWER = "no_proxy"
+NO_PROXY_SEPARATOR = ","
+NO_PROXY_CIDR_SEPARATOR = "/"
+IPV6_HOST_BRACKETS = "[]"
+HTTPS_PROXY_SCHEME_SEPARATOR = "://"
+HTTPS_PROXY_DEFAULT_SCHEME = "http"
+HTTPS_PROXY_DEFAULT_PORT_BY_SCHEME: dict[str, int] = {
+    "http": 80,
+    "https": 443,
+}
 # The method the MCP relay forwards with, and the Cloud API relay for a route
 # with a body check (api_policy.API_BODY_METHOD).
 API_RELAY_POST = "POST"
@@ -11312,6 +11328,77 @@ class ApiRelayConnectTimeout(OSError):
     """
 
 
+def _https_proxy_url() -> str:
+    """Return the configured HTTPS proxy URL, or '' when none is set."""
+    if HTTPS_PROXY_ENV_LOWER in os.environ:
+        return os.environ[HTTPS_PROXY_ENV_LOWER].strip()
+    return os.environ.get(HTTPS_PROXY_ENV, "").strip()
+
+
+def _proxy_bypass(host: str) -> bool:
+    """Return True when `host` matches NO_PROXY / no_proxy (including CIDR entries)."""
+    if urllib.request.proxy_bypass(host):
+        return True
+    raw = os.environ.get(NO_PROXY_ENV_LOWER)
+    if raw is None:
+        raw = os.environ.get(NO_PROXY_ENV, "")
+    if not raw:
+        return False
+    try:
+        address = ipaddress.ip_address(host.strip(IPV6_HOST_BRACKETS))
+    except ValueError:
+        return False
+    for entry in raw.split(NO_PROXY_SEPARATOR):
+        candidate = entry.strip()
+        if NO_PROXY_CIDR_SEPARATOR not in candidate:
+            continue
+        try:
+            if address in ipaddress.ip_network(candidate, strict=False):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def _https_connection_via_proxy(
+    host: str,
+    port: int,
+    *,
+    timeout: float,
+    context: ssl.SSLContext,
+) -> http.client.HTTPSConnection:
+    """Open an HTTPSConnection to `host:port`, tunneling via HTTPS_PROXY when configured."""
+    proxy_url = _https_proxy_url()
+    if proxy_url and not _proxy_bypass(host):
+        candidate = (
+            proxy_url
+            if HTTPS_PROXY_SCHEME_SEPARATOR in proxy_url
+            else f"{HTTPS_PROXY_DEFAULT_SCHEME}{HTTPS_PROXY_SCHEME_SEPARATOR}{proxy_url}"
+        )
+        parsed = urllib.parse.urlsplit(candidate)
+        scheme = parsed.scheme.lower()
+        if scheme not in HTTPS_PROXY_DEFAULT_PORT_BY_SCHEME:
+            raise http.client.HTTPException("HTTPS_PROXY has an unsupported scheme")
+        proxy_host = parsed.hostname
+        if not proxy_host:
+            raise http.client.HTTPException("HTTPS_PROXY has no host")
+        try:
+            proxy_port = parsed.port
+        except ValueError as exc:
+            raise http.client.HTTPException("HTTPS_PROXY has an invalid port") from exc
+        if proxy_port is None:
+            proxy_port = HTTPS_PROXY_DEFAULT_PORT_BY_SCHEME[scheme]
+        conn = http.client.HTTPSConnection(
+            proxy_host,
+            proxy_port,
+            timeout=timeout,
+            context=context,
+        )
+        conn.set_tunnel(host, port)
+        return conn
+    return http.client.HTTPSConnection(host, port, timeout=timeout, context=context)
+
+
 class GoogleApiRelay:
     """The broker's own credential and transport for the read-only Cloud API relay.
 
@@ -11369,7 +11456,7 @@ class GoogleApiRelay:
 
     def connection(self, host: str) -> http.client.HTTPConnection:
         """A fresh TLS connection to `host`, with the connect bounded."""
-        return http.client.HTTPSConnection(
+        return _https_connection_via_proxy(
             host,
             API_RELAY_UPSTREAM_PORT,
             timeout=API_RELAY_CONNECT_TIMEOUT_S,
@@ -25253,8 +25340,11 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         API relay's.
         """
         context = ssl.create_default_context(cadata=ca_pem) if ca_pem else ssl.create_default_context()
-        return http.client.HTTPSConnection(
-            host, WATCHER_K8S_PORT, timeout=API_RELAY_CONNECT_TIMEOUT_S, context=context
+        return _https_connection_via_proxy(
+            host,
+            WATCHER_K8S_PORT,
+            timeout=API_RELAY_CONNECT_TIMEOUT_S,
+            context=context,
         )
 
     def _handle_watcher_k8s(self) -> None:
