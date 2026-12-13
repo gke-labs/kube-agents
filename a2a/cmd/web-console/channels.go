@@ -23,6 +23,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"time"
 )
 
 const (
@@ -31,12 +32,149 @@ const (
 	channelListLimit = 200
 	// channelPostsLimit is how many posts a channel returns.
 	channelPostsLimit = 50
+	// channelSnapshotCacheTTL coalesces concurrent channel reads so multiple
+	// open browser tabs share a single Hermes list call.
+	channelSnapshotCacheTTL = 5 * time.Second
+	// recentSessionsCacheTTL coalesces concurrent /api/sessions/recent reads.
+	recentSessionsCacheTTL = 5 * time.Second
+	// channelSnapshotStaleMaxAge allows serving a recent cached snapshot
+	// immediately while refreshing in the background so clicks never stall.
+	channelSnapshotStaleMaxAge = 30 * time.Second
+	// channelErrorFallbackMaxAge caps how old a cached snapshot may be when
+	// served as a fallback during brief gateway rolling restarts.
+	channelErrorFallbackMaxAge = 2 * time.Minute
+	// channelWarmInterval keeps alerts and scheduled channel caches warm
+	// proactively so cold page loads return in milliseconds instead of seconds.
+	channelWarmInterval = 15 * time.Second
+	// channelWarmTimeout bounds background cache warming so cold 50-post
+	// summary batches finish cleanly instead of caching partial summaries.
+	channelWarmTimeout = 20 * time.Second
+	// channelPartialCacheBackdate keeps a partial-summary snapshot fresh only
+	// briefly so the next poll completes missing summaries promptly.
+	channelPartialCacheBackdate = channelSnapshotStaleMaxAge - 3*time.Second
+	// channelFreshQueryParam bypasses the warm snapshot cache when set to "1".
+	channelFreshQueryParam = "fresh"
+	channelFreshQueryValue = "1"
 )
+
+type channelSnapshotEntry struct {
+	at    time.Time
+	resp  map[string]any
+	posts []recentSession
+}
 
 // channelKinds maps a channel name to the session kind it lists.
 var channelKinds = map[string]string{
 	"alerts":    kindEventTriage,
 	"scheduled": kindScheduled,
+}
+
+func (s *server) buildChannelPostsResponse(ctx context.Context, name, kind string, allowCache bool) (map[string]any, []recentSession, *upstreamFailure) {
+	if allowCache {
+		s.channelCacheMu.Lock()
+		if s.channelCache != nil {
+			if cached, ok := s.channelCache[name]; ok {
+				age := time.Since(cached.at)
+				if age < channelSnapshotCacheTTL {
+					s.channelCacheMu.Unlock()
+					return cached.resp, cached.posts, nil
+				}
+				if age < channelSnapshotStaleMaxAge {
+					if s.channelCacheRefreshing == nil {
+						s.channelCacheRefreshing = map[string]bool{}
+					}
+					if !s.channelCacheRefreshing[name] {
+						s.channelCacheRefreshing[name] = true
+						go func(chName, chKind string) {
+							bgCtx, cancel := context.WithTimeout(context.Background(), channelWarmTimeout)
+							defer cancel()
+							_, _, _ = s.buildChannelPostsResponse(bgCtx, chName, chKind, false)
+							s.channelCacheMu.Lock()
+							delete(s.channelCacheRefreshing, chName)
+							s.channelCacheMu.Unlock()
+						}(name, kind)
+					}
+					s.channelCacheMu.Unlock()
+					return cached.resp, cached.posts, nil
+				}
+			}
+		}
+		s.channelCacheMu.Unlock()
+	}
+
+	listCtx, cancel := context.WithTimeout(ctx, sessionListTimeout)
+	defer cancel()
+	listed, failure := s.listSessions(listCtx, fmt.Sprintf("/api/sessions?source=%s&limit=%d", sourceAPIServer, channelListLimit))
+	if failure != nil {
+		// During brief gateway rolling restarts, keep serving the last good
+		// cached snapshot within channelErrorFallbackMaxAge rather than
+		// blanking the operator dashboard.
+		if allowCache {
+			s.channelCacheMu.Lock()
+			if cached, ok := s.channelCache[name]; ok && time.Since(cached.at) < channelErrorFallbackMaxAge {
+				s.channelCacheMu.Unlock()
+				return cached.resp, cached.posts, nil
+			}
+			s.channelCacheMu.Unlock()
+		}
+		return nil, nil, failure
+	}
+	posts := make([]recentSession, 0, channelPostsLimit)
+	for _, sess := range listed {
+		if sess.Kind == kind && len(posts) < channelPostsLimit {
+			posts = append(posts, sess)
+		}
+	}
+	s.attachSummaries(ctx, posts)
+	partial := false
+	for i := range posts {
+		if summaryKinds[posts[i].Kind] && posts[i].MessageCount != nil && posts[i].Summary == nil {
+			partial = true
+			break
+		}
+	}
+	cachedAt := time.Now()
+	if partial {
+		cachedAt = cachedAt.Add(-channelPartialCacheBackdate)
+	}
+	resp := map[string]any{"channel": name, "posts": posts}
+	s.channelCacheMu.Lock()
+	if s.channelCache == nil {
+		s.channelCache = map[string]channelSnapshotEntry{}
+	}
+	s.channelCache[name] = channelSnapshotEntry{at: cachedAt, resp: resp, posts: posts}
+	s.channelCacheMu.Unlock()
+	return resp, posts, nil
+}
+
+// warmChannelCaches primes alerts, scheduled, model, and usage caches at
+// startup and keeps them warm periodically so user hits return immediately.
+func (s *server) warmChannelCaches(ctx context.Context) {
+	s.channelCacheMu.Lock()
+	s.channelCacheEnabled = true
+	s.channelCacheMu.Unlock()
+	warmOnce := func() {
+		for chName, chKind := range channelKinds {
+			wctx, cancel := context.WithTimeout(ctx, channelWarmTimeout)
+			_, _, _ = s.buildChannelPostsResponse(wctx, chName, chKind, false)
+			cancel()
+		}
+		ictx, icancel := context.WithTimeout(ctx, sessionListTimeout)
+		_ = s.currentModel(ictx)
+		_ = s.currentUsage(ictx)
+		icancel()
+	}
+	warmOnce()
+	ticker := time.NewTicker(channelWarmInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			warmOnce()
+		}
+	}
 }
 
 // handleChannelPosts lists a channel's newest posts, newest activity first.
@@ -49,19 +187,14 @@ func (s *server) handleChannelPosts(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "unknown_channel", "The console has two channels: alerts and scheduled.")
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), sessionListTimeout)
-	defer cancel()
-	listed, failure := s.listSessions(ctx, fmt.Sprintf("/api/sessions?source=%s&limit=%d", sourceAPIServer, channelListLimit))
+	s.channelCacheMu.Lock()
+	cacheEnabled := s.channelCacheEnabled
+	s.channelCacheMu.Unlock()
+	allowCache := cacheEnabled && r.URL.Query().Get(channelFreshQueryParam) != channelFreshQueryValue
+	resp, _, failure := s.buildChannelPostsResponse(r.Context(), name, kind, allowCache)
 	if failure != nil {
 		writeError(w, failure.status, failure.code, failure.message)
 		return
 	}
-	posts := make([]recentSession, 0, channelPostsLimit)
-	for _, sess := range listed {
-		if sess.Kind == kind && len(posts) < channelPostsLimit {
-			posts = append(posts, sess)
-		}
-	}
-	s.attachSummaries(r.Context(), posts)
-	writeJSON(w, http.StatusOK, map[string]any{"channel": name, "posts": posts})
+	writeJSON(w, http.StatusOK, resp)
 }

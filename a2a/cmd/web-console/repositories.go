@@ -27,6 +27,7 @@ var (
 const (
 	repoTopologyAnnotation = "kubeagents.x-k8s.io/repository-topology"
 	repoMetadataAnnotation = "kubeagents.x-k8s.io/repository-metadata"
+	reposCacheTTL          = 10 * time.Second
 
 	categoryMonorepo  = "monorepo"
 	categoryInfra     = "infra"
@@ -247,6 +248,12 @@ func (s *server) refreshRepositoriesFromCluster(ctx context.Context) {
 	if s.kube == nil && s.cachedRepos != nil {
 		return
 	}
+	s.channelCacheMu.Lock()
+	cacheOn := s.channelCacheEnabled
+	s.channelCacheMu.Unlock()
+	if cacheOn && s.cachedRepos != nil && !s.reposCachedAt.IsZero() && time.Since(s.reposCachedAt) < reposCacheTTL {
+		return
+	}
 
 	repos := s.cfg.Repositories
 	if repos == nil {
@@ -354,6 +361,7 @@ func (s *server) refreshRepositoriesFromCluster(ctx context.Context) {
 	s.cachedRepos = repos
 	s.cachedTopology = topology
 	s.cachedForges = forges
+	s.reposCachedAt = time.Now()
 }
 
 func (s *server) handleRepositoriesGet(w http.ResponseWriter, r *http.Request) {
@@ -709,6 +717,7 @@ func (s *server) saveRepositoriesToCluster(ctx context.Context, topology string,
 	s.cachedRepos = validatedRepos
 	s.cachedTopology = topology
 	s.cachedForges = forgesList
+	s.reposCachedAt = time.Now()
 	s.reposMu.Unlock()
 	return forgesList, nil
 }

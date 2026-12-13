@@ -523,6 +523,21 @@ type server struct {
 
 	summaries summaryCache
 
+	channelCacheMu         sync.Mutex
+	channelCacheEnabled    bool
+	channelCache           map[string]channelSnapshotEntry
+	channelCacheRefreshing map[string]bool
+
+	recentCacheMu  sync.Mutex
+	recentCacheGen uint64
+	recentCacheAt  time.Time
+	recentCache    []recentSession
+
+	modelsRespMu  sync.Mutex
+	modelsRespGen uint64
+	modelsRespAt  time.Time
+	modelsResp    *ModelsResponse
+
 	// kube reads the Kubernetes API for /api/environment and the
 	// PlatformAgent's usage totals for /api/insights; nil when the pod has no
 	// service account token. environment caches the last read.
@@ -550,6 +565,7 @@ type server struct {
 
 	// reposMu guards the dynamically loaded / updated GitOps & IAM repositories.
 	reposMu        sync.RWMutex
+	reposCachedAt  time.Time
 	cachedRepos    []repositoryInfo
 	cachedTopology string
 	cachedForges   []forgeInfo
@@ -592,6 +608,9 @@ func (s *server) routes() http.Handler {
 	// binary from before that setting answers it 403 (the probe's Host is the
 	// pod IP), so an older image behind the setting never becomes ready.
 	mux.HandleFunc("GET /healthz/gateway", s.handleHealthz)
+	mux.Handle("GET /favicon.ico", s.requireLocalHost(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})))
 	mux.Handle("GET /", s.requireLocalHost(http.FileServer(http.FS(static))))
 	mux.Handle("GET /api/status", s.requireLocalHost(http.HandlerFunc(s.handleStatus)))
 	mux.Handle("GET /api/sessions/recent", s.requireLocalHost(http.HandlerFunc(s.handleRecentSessions)))
@@ -724,8 +743,9 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 
 // recentSession is the subset of a Hermes session row the page shows.
 // Hermes' message preview is left out on purpose. Kind is added here. Summary
-// is set only on channel posts (channels.go), for the kinds summaryKinds
-// lists, so a Slack or Google Chat session shows its title and nothing else.
+// is set on channel posts (channels.go) and on kindConsole sessions in
+// /api/sessions/recent, so a Slack or Google Chat session shows its title and
+// nothing else.
 type recentSession struct {
 	ID           string          `json:"id"`
 	Title        string          `json:"title"`
@@ -738,7 +758,25 @@ type recentSession struct {
 	Summary      *sessionSummary `json:"summary,omitempty"`
 }
 
+func (s *server) invalidateRecentCache() {
+	s.recentCacheMu.Lock()
+	s.recentCacheGen++
+	s.recentCache = nil
+	s.recentCacheAt = time.Time{}
+	s.recentCacheMu.Unlock()
+}
+
 func (s *server) handleRecentSessions(w http.ResponseWriter, r *http.Request) {
+	s.recentCacheMu.Lock()
+	gen := s.recentCacheGen
+	if !s.recentCacheAt.IsZero() && time.Since(s.recentCacheAt) < recentSessionsCacheTTL && s.recentCache != nil {
+		cached := s.recentCache
+		s.recentCacheMu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{"sessions": cached})
+		return
+	}
+	s.recentCacheMu.Unlock()
+
 	ctx, cancel := context.WithTimeout(r.Context(), sessionListTimeout)
 	defer cancel()
 	sessions, failure := s.listSessions(ctx, fmt.Sprintf("/api/sessions?limit=%d", recentSessionsLimit))
@@ -746,6 +784,28 @@ func (s *server) handleRecentSessions(w http.ResponseWriter, r *http.Request) {
 		writeError(w, failure.status, failure.code, failure.message)
 		return
 	}
+	// Summarize console sessions (cached by message count) so the Threads
+	// sidebar shows each thread's opening prompt rather than a raw session ID.
+	var consoleIdx []int
+	var consoleOnly []recentSession
+	for i := range sessions {
+		if sessions[i].Kind == kindConsole {
+			consoleIdx = append(consoleIdx, i)
+			consoleOnly = append(consoleOnly, sessions[i])
+		}
+	}
+	if len(consoleOnly) > 0 {
+		s.attachSummaries(ctx, consoleOnly)
+		for j, idx := range consoleIdx {
+			sessions[idx].Summary = consoleOnly[j].Summary
+		}
+	}
+	s.recentCacheMu.Lock()
+	if s.recentCacheGen == gen {
+		s.recentCacheAt = time.Now()
+		s.recentCache = sessions
+	}
+	s.recentCacheMu.Unlock()
 	writeJSON(w, http.StatusOK, map[string]any{"sessions": sessions})
 }
 
@@ -980,6 +1040,7 @@ type chatResponse struct {
 }
 
 func (s *server) handleChat(w http.ResponseWriter, r *http.Request) {
+	defer s.invalidateRecentCache()
 	sid, msg, agentSession, ok := s.beginTurn(w, r)
 	if !ok {
 		return
@@ -1611,6 +1672,10 @@ func main() {
 		IdleTimeout:       serverIdleTimeout,
 	}
 
+	warmCtx, warmCancel := context.WithCancel(context.Background())
+	defer warmCancel()
+	go s.warmChannelCaches(warmCtx)
+
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	go func() {
@@ -1620,6 +1685,7 @@ func main() {
 		}
 	}()
 	<-stop
+	warmCancel()
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 	_ = srv.Shutdown(ctx)

@@ -25,6 +25,7 @@ const (
 	activeTargetAnnotation   = "kubeagents.x-k8s.io/active-model-target"
 	reasoningLevelAnnotation = "kubeagents.x-k8s.io/reasoning-level"
 	modelsTimeout            = 15 * time.Second
+	modelsListCacheTTL       = 10 * time.Second
 
 	// liteLLMModelInfoPath lists the models the inference gateway names.
 	liteLLMModelInfoPath = "/model/info"
@@ -782,12 +783,40 @@ func (s *server) getModelsResponse(ctx context.Context, probeAll ...bool) Models
 	}
 }
 
+func (s *server) invalidateModelsCache() {
+	s.modelsRespMu.Lock()
+	s.modelsRespGen++
+	s.modelsResp = nil
+	s.modelsRespAt = time.Time{}
+	s.modelsRespMu.Unlock()
+}
+
 func (s *server) handleModelsGet(w http.ResponseWriter, r *http.Request) {
+	probeAll := r.URL.Query().Get("probe") == "1" || strings.EqualFold(r.URL.Query().Get("probe"), "true")
+	s.channelCacheMu.Lock()
+	cacheOn := s.channelCacheEnabled
+	s.channelCacheMu.Unlock()
+	s.modelsRespMu.Lock()
+	gen := s.modelsRespGen
+	if cacheOn && !probeAll && s.modelsResp != nil && !s.modelsRespAt.IsZero() && time.Since(s.modelsRespAt) < modelsListCacheTTL {
+		cached := *s.modelsResp
+		s.modelsRespMu.Unlock()
+		writeJSON(w, http.StatusOK, cached)
+		return
+	}
+	s.modelsRespMu.Unlock()
+
 	ctx, cancel := context.WithTimeout(r.Context(), modelsTimeout)
 	defer cancel()
 
-	probeAll := r.URL.Query().Get("probe") == "1" || strings.EqualFold(r.URL.Query().Get("probe"), "true")
 	resp := s.getModelsResponse(ctx, probeAll)
+	s.modelsRespMu.Lock()
+	if s.modelsRespGen == gen {
+		cp := resp
+		s.modelsResp = &cp
+		s.modelsRespAt = time.Now()
+	}
+	s.modelsRespMu.Unlock()
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -827,6 +856,7 @@ func (s *server) handleModelsTest(w http.ResponseWriter, r *http.Request) {
 		probeCache.mu.Lock()
 		probeCache.tested[target] = true
 		probeCache.mu.Unlock()
+		s.invalidateModelsCache()
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"model":    modelID,
@@ -904,6 +934,7 @@ func (s *server) handleModelsPost(w http.ResponseWriter, r *http.Request) {
 		s.model.value.ReasoningLevel = reqReasoning
 		s.model.readAt = time.Now()
 		s.model.mu.Unlock()
+		s.invalidateModelsCache()
 
 		resp := s.getModelsResponse(ctx)
 		resp.ReasoningLevel = reqReasoning
@@ -1018,6 +1049,7 @@ func (s *server) handleModelsPost(w http.ResponseWriter, r *http.Request) {
 	}
 	s.model.readAt = time.Now()
 	s.model.mu.Unlock()
+	s.invalidateModelsCache()
 
 	current := s.getModelsResponse(ctx)
 	writeJSON(w, http.StatusOK, ModelsResponse{
