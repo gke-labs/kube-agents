@@ -86,6 +86,37 @@ class ShortenedPhraseMisses(unittest.TestCase):
         for bad in ({"fixtures": True}, {"fixtures": {"a": 1}}, {"fixtures": ["readiness-drain-blocked"], "verification_spec": "x"}, "not a mapping"):
             self.assertEqual(validator.shortened_phrase_misses(bad), [])
 
+    def test_a_cluster_scoped_object_has_no_namespace_segment(self):
+        """A GatewayClass's id has `_` where a namespaced object's has its namespace."""
+        compliance = {"type": "audit_report_stored", "audit": "compliance-audit"}
+        unaccepted = ("unaccepted-gateway-class",)
+        # The object's whole name: kept, since the id is short with `_` (it would be cut with the role's namespace).
+        kept = _case({**compliance, "required_finding_phrases": ["gatewayclass-seeded-unaccepted-gw"]}, unaccepted)
+        self.assertEqual(validator.shortened_phrase_misses(kept), [])
+        # The role's namespace beside it matches no id the audit derives, so it isn't this rule's.
+        nowhere = _case({**compliance, "required_finding_phrases": ["seeded-shapes.gatewayclass-seeded-unaccepted-gw"]}, unaccepted)
+        self.assertEqual(validator.shortened_phrase_misses(nowhere), [])
+        ids = [d for _, d, _ in validator._fixture_finding_ids("compliance-audit", list(unaccepted)) if "gatewayclass-" in d]
+        self.assertTrue(ids and all("._.gatewayclass-" in d for d in ids))
+
+    def test_a_phrase_is_judged_by_the_check_its_entry_names(self):
+        """Kept under default-sa-automount but cut under a longer slug: with that slug named, it's reported."""
+        compliance = {"type": "audit_report_stored", "audit": "compliance-audit"}
+        token = ("declared-token-workload",)
+        unnamed = _case({**compliance, "required_finding_phrases": ["seeded-token.deployment-token-sidecar"]}, token)
+        self.assertEqual(validator.shortened_phrase_misses(unnamed), [])
+        right = _case({**compliance, "required_finding_phrases": ["default-sa-automount.", "seeded-token.deployment-token-sidecar"]}, token)
+        self.assertEqual(validator.shortened_phrase_misses(right), [])
+        wrong = _case(
+            {**compliance, "required_finding_phrases": ["wi-gsa-iam-binding-unverifiable.", "seeded-token.deployment-token-sidecar"]}, token
+        )
+        self.assertEqual([m[2] for m in validator.shortened_phrase_misses(wrong)], ["seeded-token.deployment-token-sidecar"])
+
+    def test_a_phrase_field_of_the_wrong_shape_is_left_to_the_field_check(self):
+        for bad in (5, True, "blocking-pdb.", {"a": 1}):
+            spec = _case(_shadow(required_finding_phrases=bad, forbidden_finding_phrases=bad, finding={"id_contains": bad}))
+            self.assertEqual(validator.shortened_phrase_misses(spec), [])
+
     def test_a_check_nested_under_a_compound_is_read(self):
         nested = {"type": "all", "checks": [_shadow(required_finding_phrases=["poddisruptionbudget-pinned-batch-runner"])]}
         self.assertEqual(len(validator.shortened_phrase_misses(_case(nested))), 1)
@@ -138,6 +169,13 @@ class TheCaseFileIsRejected(unittest.TestCase):
 
 
 class FleetConstants(unittest.TestCase):
+    def test_every_cluster_scoped_kind_the_risk_classifier_knows_is_held(self):
+        sys.path.insert(0, str(validator.REPO_ROOT / "agents" / "platform" / "scripts"))
+        from risk_classifier import k8s_rules
+
+        kinds = {kind.lower() for _, kind in k8s_rules.CLUSTER_SCOPED_KINDS}
+        self.assertEqual(kinds - validator.CLUSTER_SCOPED_PROBE_KINDS, set())
+
     def test_the_zone_and_cluster_prefix_are_the_fleets_defaults(self):
         text = FLEET_VARIABLES.read_text(encoding="utf-8")
 

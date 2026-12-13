@@ -1119,14 +1119,36 @@ SLUGLESS_FORBID_OK: dict[tuple[str, str], str] = {
 # `<project>/<location>/<name>`, so on a pool project a fixture's object is
 # often cut, and a phrase written from the object's whole name never matches.
 # shortened_phrase_misses derives each fixture finding's id as the audit
-# would for the longest cluster id the pool can produce: the pool hands out
-# kube-agents-evals-<n> projects (hack/boskos_pool.py), and three digits is
-# past any project the repository names; the zone and the cluster prefix are
+# would for the longest cluster id the pool can produce: pool projects are
+# kube-agents-evals-<n> (scripts/verify_ci_pool_project.py reads the n off
+# POOL_PROJECT_NUMBER_RE), and a three-digit n is as long as any the pool or a
+# test names; the zone and the cluster prefix are
 # bench/tf/fleet/variables.tf's defaults (scripts/test_validate_shortened_phrases.py
 # holds them in step).
 LONGEST_POOL_PROJECT = "kube-agents-evals-999"
 FLEET_ZONE = "us-central1-a"
 FLEET_CLUSTER_PREFIX = "seeded"
+# Probe kinds (fixtures.json spelling, lowercase) whose objects have no namespace:
+# the audit writes the empty segment for them, not the role's namespace. The risk
+# classifier's CLUSTER_SCOPED_KINDS (agents/platform/scripts/risk_classifier/k8s_rules.py)
+# plus ConfigConnector; scripts/test_validate_shortened_phrases.py holds every kind of
+# that table here.
+CLUSTER_SCOPED_PROBE_KINDS = frozenset(
+    {
+        "apiservice", "capacityquota", "certificatesigningrequest", "cluster", "clusterissuer",
+        "clusternodemonitoring", "clusterpodmonitoring", "clusterpolicy", "clusterqueue", "clusterrole",
+        "clusterrolebinding", "clusterrules", "clustersecretstore", "clustertriggerauthentication",
+        "clustertrustbundle", "computeclass", "configconnector", "configmanagement", "constrainttemplate",
+        "csidriver", "csinode", "customresourcedefinition", "deviceclass", "flowschema", "gatewayclass",
+        "gkenetworkparamset", "globalrules", "ingressclass", "ipaddress", "mutatingadmissionpolicy",
+        "mutatingadmissionpolicybinding", "mutatingwebhookconfiguration", "namespace", "network", "node",
+        "nodepool", "persistentvolume", "policy", "priorityclass", "prioritylevelconfiguration",
+        "resourceflavor", "resourceslice", "runtimeclass", "selfsubjectaccessreview", "selfsubjectreview",
+        "selfsubjectrulesreview", "servicecidr", "storageclass", "subjectaccessreview", "tokenreview",
+        "validatingadmissionpolicy", "validatingadmissionpolicybinding", "validatingwebhookconfiguration",
+        "volumeattachment", "volumesnapshotclass", "volumesnapshotcontent", "workloadpriorityclass",
+    }
+)
 # Cases whose phrase the shortening already cuts, each with the fix it waits on.
 # An entry goes when its fix lands; a new one needs a reason.
 SHORTENED_PHRASE_OK: dict[tuple[str, str], str] = {}
@@ -1454,7 +1476,6 @@ def slugless_forbids(spec: Any) -> list[tuple[str, str, str, str]]:
 
 
 
-
 STORED_REPORT_CHECK_TYPES = ("audit_report_stored", "shadow_report_stored")
 
 
@@ -1470,21 +1491,27 @@ def _stored_report_checks(node: Any, entry_name: str, out: list[tuple[str, dict[
 
 def _id_fragment_sets(check: dict[str, Any]) -> list[tuple[str, tuple[str, ...]]]:
     """Each phrase, or fragment set that must share one id, a stored-report check names: (field, fragments)."""
+    # A field of the wrong shape is the field check's report, not a crash here.
+    def strings(value: Any) -> list[str]:
+        return [v for v in value if isinstance(v, str) and v] if isinstance(value, list) else []
+
     sets: list[tuple[str, tuple[str, ...]]] = []
     for field in ("required_finding_phrases", "forbidden_finding_phrases"):
-        sets += [(field, (str(p),)) for p in check.get(field) or [] if str(p)]
+        sets += [(field, (p,)) for p in strings(check.get(field))]
     finding = check.get("finding")
-    if isinstance(finding, dict) and finding.get("id_contains"):
-        sets.append(("finding.id_contains", tuple(str(f) for f in finding["id_contains"])))
+    if isinstance(finding, dict) and strings(finding.get("id_contains")):
+        sets.append(("finding.id_contains", tuple(strings(finding["id_contains"]))))
+    # shadow_report_stored's one-finding entries (#9473), read once that check takes them.
     for field in ("required_findings", "forbidden_findings"):
-        for entry in check.get(field) or []:
-            if isinstance(entry, dict) and entry.get("id_contains"):
-                sets.append((f"{field}.id_contains", tuple(str(f) for f in entry["id_contains"])))
+        entries = check.get(field)
+        for entry in entries if isinstance(entries, list) else []:
+            if isinstance(entry, dict) and strings(entry.get("id_contains")):
+                sets.append((f"{field}.id_contains", tuple(strings(entry["id_contains"]))))
     return sets
 
 
-def _fixture_finding_ids(audit: str, fixtures: list[str]) -> list[tuple[str, str]]:
-    """(id as derived, id as stored) for every check of `audit` on every probe of the case's slot fixtures."""
+def _fixture_finding_ids(audit: str, fixtures: list[str]) -> list[tuple[str, str, str]]:
+    """(check slug, id as derived, id as stored) for every check of `audit` on every probe of the case's slot fixtures."""
     ar = audit_report_reader()
     roles = _catalog_roles()
     slugs = sorted(ar.audit_finding_checks(audit))
@@ -1502,12 +1529,10 @@ def _fixture_finding_ids(audit: str, fixtures: list[str]) -> list[tuple[str, str
             kind, _, name = str(probe).partition("/")
             if not name:
                 continue
+            namespace = "" if kind.lower() in CLUSTER_SCOPED_PROBE_KINDS else (record.get("namespace") or "")
             for slug in slugs:
-                derived = ar.derive_finding_id(
-                    {"check": slug, "cluster": cluster, "namespace": record.get("namespace") or "", "object": f"{kind}/{name}"}
-                )
-                stored = ar._shorten_id(derived) if len(derived) > ar.MAX_FINDING_ID else derived
-                pairs.append((derived, stored))
+                finding = {"check": slug, "cluster": cluster, "namespace": namespace, "object": f"{kind}/{name}"}
+                pairs.append((slug, ar.derive_finding_id(finding), ar.published_id(finding)))
     return pairs
 
 
@@ -1529,12 +1554,26 @@ def shortened_phrase_misses(spec: Any) -> list[tuple[str, str, str, str, str]]:
             _stored_report_checks(entry.get("check"), str(entry.get("name", "")), checks)
     misses = []
     for entry_name, check in checks:
-        pairs = _fixture_finding_ids(str(check["audit"]), fixtures)
-        for field, fragments in _id_fragment_sets(check):
-            whole = [(d, st) for d, st in pairs if all(f in d for f in fragments)]
-            if whole and not any(all(f in st for f in fragments) for _, st in pairs):
+        triples = _fixture_finding_ids(str(check["audit"]), fixtures)
+        sets = _id_fragment_sets(check)
+        # The checks the entry names: a required phrase that is a slug and the id
+        # separator ("blocking-pdb."), the way a case pins its finding's check.
+        named = {
+            fragments[0][: -len(ID_SEPARATOR)]
+            for field, fragments in sets
+            if field == "required_finding_phrases" and len(fragments) == 1 and fragments[0].endswith(ID_SEPARATOR)
+        } & {slug for slug, _, _ in triples}
+        for field, fragments in sets:
+            # A set that names its own slug is held to that slug's ids already; the others
+            # to the checks the entry names, or to every check of the audit when it names none.
+            own = any(f.endswith(ID_SEPARATOR) for f in fragments)
+            pool = triples if own or not named else [t for t in triples if t[0] in named]
+            whole = [(d, st) for _, d, st in pool if all(f in d for f in fragments)]
+            if whole and not any(all(f in st for f in fragments) for _, _, st in pool):
                 misses.append((entry_name, field, " + ".join(fragments), whole[0][0], whole[0][1]))
     return misses
+
+
 def scope_exclude_reader() -> Any:
     spec = importlib.util.spec_from_file_location(SCOPE_EXCLUDE_MODULE_NAME, SCOPE_EXCLUDE_FILE)
     if spec is None or spec.loader is None:
@@ -2392,9 +2431,11 @@ def validate_case(
         if (name, text) not in SHORTENED_PHRASE_OK:
             problems.append(
                 f"check '{entry_name}': {field} entry {text!r} matches the fixture finding id {derived!r} only "
-                f"as derived: the audit stores ids of at most 100 characters and, on a pool project "
+                f"as derived: the audit stores ids of at most {audit_report_reader().MAX_FINDING_ID} characters "
+                f"and, on a pool project "
                 f"({LONGEST_POOL_PROJECT}), shortens this one to {stored!r}, so the entry never matches a "
-                f"stored report; name a part the shortened id keeps (its namespace, or the head of its object)"
+                f"stored report; name a part the shortened id keeps (a namespaced object's namespace, or the head "
+                f"of its object)"
             )
     for entry_name, audit, field, text in slugless_forbids(spec):
         if (name, text) not in SLUGLESS_FORBID_OK:
