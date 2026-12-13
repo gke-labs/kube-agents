@@ -4165,6 +4165,24 @@ class ProfileTierPermissionsRouteTest(ProfileRouteHarness):
         status, body = self.post({"argv": ["kubectl", "get", "pods"]})
         self.assertEqual(200, status, body)
 
+    def test_a_narrowed_tiers_kubectl_is_refused_while_the_worker_is_unrouted(self):
+        # When the profile namespace comes back after a blip, the operator's first pass can
+        # render the worker pool without KUBE_PROXY_URL for a few minutes, until kube-proxy
+        # confirms the route again. In that window the worker's kubectl comes here. The
+        # refusal reads only the task's tier and the file, never a route setting, so it holds
+        # with or without any kube-proxy variable in either environment.
+        self.write('{"tiers":[{"name":"read","hash":"sha256:11","kubernetes":{"rules":[]}}]}')
+        for env in (
+            {},
+            {"KUBE_PROXY_URL": "https://platformagent-kube-proxy.kubeagents-system.svc.cluster.local:8443"},
+        ):
+            with self.subTest(env=env), mock.patch.dict(os.environ, env):
+                if not env:
+                    os.environ.pop("KUBE_PROXY_URL", None)
+                self.executor.calls.clear()
+                status, body = self.post({"argv": ["kubectl", "get", "pods"]})
+                self.assert_refused(status, body, credential_proxy.RULE_TIER_PERMISSIONS)
+
     def test_an_unreadable_file_refuses_every_profile_kubectl(self):
         self.write("{not json")
         status, body = self.post({"argv": ["kubectl", "get", "pods"]})
