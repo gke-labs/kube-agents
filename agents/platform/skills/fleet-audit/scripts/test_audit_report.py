@@ -18156,6 +18156,71 @@ class TestRemediationPrPaging(HarnessTestCase):
         plan = audit_report.promotion_candidates([finding], pr_by_finding)
         self.assertEqual(plan.promote, [])
 
+    def test_generated_pdb_human_closed_pr_outside_newest_window_blocks_repromotion(self):
+        # A declared `no-pdb` finding starts `manual` before `write_generated_fixes`
+        # turns it into `manifest`. Running the per-branch fallback after generated
+        # fixes are written ensures an older human-closed PR for that PDB outside
+        # the newest MAX_PR_PAGE window is still found and blocks re-promotion.
+        stream = DECLARING_AUDIT
+        declaration = "clusters/prod-us-east/payments/checkout-gateway.yaml"
+        generated_path = "clusters/prod-us-east/payments/checkout-gateway-pdb.yaml"
+        finding = make_finding(
+            fid="checkout-gateway",
+            check="no-pdb",
+            severity="major",
+            obj="Deployment/checkout-gateway",
+            remediation={"kind": "manual", "note": "Let finish write the budget."},
+        )
+        fid = derived_id(check="no-pdb", obj="Deployment/checkout-gateway")
+        pdb_branch = audit_report.group_branch_for(
+            stream, [{"id": fid, "remediation": {"kind": "manifest", "path": generated_path}}]
+        )
+        old_human_closed = pr(5, pdb_branch, state="CLOSED")
+        newer_closed_prs = [
+            pr(i + 100, f"platform-agent/fix-{stream}-other-{i}", state="CLOSED")
+            for i in range(audit_report.MAX_PR_PAGE)
+        ]
+        candidate = {
+            "check": "no-pdb",
+            "cluster": "prod-us-east",
+            "namespace": "payments",
+            "object": "Deployment/checkout-gateway",
+            "severity": "major",
+            "excerpt": "replicas=2, no PodDisruptionBudget",
+            "impact": "x",
+            "needs_triage": None,
+            "declaration": {"path": declaration, "directory": "clusters/prod-us-east/payments"},
+            "pod_selector": {"matchLabels": {"app": "checkout-gateway"}},
+        }
+        manifest_path = self.tmp_path / "manifest.json"
+        manifest_path.write_text(
+            json.dumps(_full_manifest(candidates=[candidate], audit=stream)),
+            encoding="utf-8",
+        )
+        self.harness.replies = {
+            "issue-list": self.issue_list(),
+            f"proposal-list source={pdb_branch}": proposals_view([old_human_closed]),
+            "proposal-list state=all": proposals_view(newer_closed_prs, truncated=True),
+            "proposal-list state=open": proposals_view([]),
+            "proposal-create": created("proposal", "https://github.com/acme/fleet/pull/9999"),
+        }
+        self.record_run(audit=stream, context=["acme/fleet"])
+        doc = searched_doc(findings=[finding])
+        with patch.dict(os.environ, {"KUBEAGENTS_AUDIT_AUTO_PROMOTE": "true"}):
+            rc = self.run_finish(doc, ("--manifest-file", str(manifest_path)), audit=stream)
+        self.assertEqual(rc, 0, self.err)
+        stream_tree = self.workspace.parent.parent / stream / self.workspace.name
+        self.assertTrue((stream_tree / generated_path).is_file())
+        branch_calls = [
+            p
+            for call, p in zip(self.harness.calls, self.harness.payloads)
+            if call == ["forge", "proposal-list"]
+            and p.get("source") == pdb_branch
+            and p.get("state") == "all"
+        ]
+        self.assertEqual(len(branch_calls), 1)
+        self.assertEqual(self.harness.forge_calls("proposal-create"), [])
+
 
 # --------------------------------------------------------------------------- #
 # Acknowledging a /remediate that worked

@@ -17638,6 +17638,14 @@ def _list_labelled_remediation_prs_by_state(
     return prs
 
 
+class _RemediationPRList(list):
+    """`list[dict]` carrying whether the labelled `state="all"` scan hit `MAX_PR_PAGE`."""
+
+    def __init__(self, items: Iterable[dict] = (), *, truncated: bool = False) -> None:
+        super().__init__(items)
+        self.truncated = truncated
+
+
 def _missing_remediation_branches(
     audit_id: str, findings: list[dict], loaded_prs: list[dict]
 ) -> set[str]:
@@ -17652,6 +17660,34 @@ def _missing_remediation_branches(
             if alternate:
                 missing.add(alternate)
     return missing
+
+
+def _fill_missing_remediation_prs(
+    repo: str,
+    audit_id: str,
+    findings: list[dict],
+    remediation_prs: list[dict],
+) -> list[dict]:
+    """Fetch per-branch historical pull requests for live finding groups absent from a truncated listing."""
+    if not getattr(remediation_prs, "truncated", False) or not findings:
+        return remediation_prs
+    missing_branches = _missing_remediation_branches(audit_id, findings, remediation_prs)
+    if not missing_branches:
+        return remediation_prs
+    merged_by_num: dict[int, dict] = {
+        p["number"]: p for p in remediation_prs if p.get("number") is not None
+    }
+    scope = ledger_scope()
+    for branch in sorted(missing_branches):
+        for branch_pr in _list_labelled_remediation_prs_by_state(
+            repo, audit_id, PR_LIST_STATE_ALL, source=branch
+        ):
+            if not belongs_to_scope(branch_pr.get("labels"), scope):
+                continue
+            num = branch_pr.get("number")
+            if num is not None:
+                merged_by_num[num] = branch_pr
+    return _RemediationPRList(merged_by_num.values(), truncated=True)
 
 
 def list_remediation_prs(
@@ -17688,7 +17724,8 @@ def list_remediation_prs(
     if not forge_has_labels(repo):
         return _list_unlabelled_remediation_prs(repo, audit_id)
     prs = _list_labelled_remediation_prs_by_state(repo, audit_id, PR_LIST_STATE_ALL)
-    if len(prs) >= MAX_PR_PAGE:
+    truncated = len(prs) >= MAX_PR_PAGE
+    if truncated:
         # Check whether the open backlog itself reached the ceiling. Closing or
         # merging pull requests never reduces a `state="all"` listing, so only
         # an open backlog at MAX_PR_PAGE should abort the run.
@@ -17705,17 +17742,6 @@ def list_remediation_prs(
             num = open_pr.get("number")
             if num is not None:
                 merged_by_num[num] = open_pr
-        if findings:
-            missing_branches = _missing_remediation_branches(
-                audit_id, findings, list(merged_by_num.values())
-            )
-            for branch in sorted(missing_branches):
-                for branch_pr in _list_labelled_remediation_prs_by_state(
-                    repo, audit_id, PR_LIST_STATE_ALL, source=branch
-                ):
-                    num = branch_pr.get("number")
-                    if num is not None:
-                        merged_by_num[num] = branch_pr
         log(
             f"WARNING: audit:{audit_id} in {repo} reached {MAX_PR_PAGE} total historical "
             f"remediation pull requests ({len(open_prs)} open); carrying all open pull "
@@ -17726,7 +17752,11 @@ def list_remediation_prs(
     # clean run here would otherwise close them as stale over a fleet it never
     # read. One with no scope label is from before scopes, and stays.
     scope = ledger_scope()
-    return [pr for pr in prs if belongs_to_scope(pr.get("labels"), scope)]
+    scoped = _RemediationPRList(
+        (pr for pr in prs if belongs_to_scope(pr.get("labels"), scope)),
+        truncated=truncated,
+    )
+    return _fill_missing_remediation_prs(repo, audit_id, findings or [], scoped)
 
 
 def _list_unlabelled_remediation_prs(repo: str, audit_id: str) -> list[dict]:
@@ -24520,7 +24550,9 @@ def handle_remediate(args: argparse.Namespace) -> None:
     ensure_labels(repo, audit_id, noun=noun)
     # Read here only when a budget is to be planned, which needs it; otherwise
     # after the refusals, as before, so a refused request makes no listing.
-    remediation_prs = list_remediation_prs(repo, audit_id, findings=findings) if generated else None
+    # Per-branch fallback runs below after `write_generated_fixes` turns
+    # planned budgets into `manifest` findings.
+    remediation_prs = list_remediation_prs(repo, audit_id) if generated else None
 
     # A declared budget the worker left `manual`: written by the planner
     # `finish` uses, under the same rules, so it becomes this finding's
@@ -24639,7 +24671,7 @@ def handle_remediate(args: argparse.Namespace) -> None:
         issue_number, _, _, _ = find_existing_issue(repo, audit_id)
 
     listed = (
-        remediation_prs
+        _fill_missing_remediation_prs(repo, audit_id, findings, remediation_prs)
         if remediation_prs is not None
         else list_remediation_prs(repo, audit_id, findings=findings)
     )
@@ -25566,7 +25598,7 @@ def _plan_remediation_files(
     """
     listing_refusal = None
     try:
-        remediation_prs = list_remediation_prs(repo, audit_id, findings=findings)
+        remediation_prs = list_remediation_prs(repo, audit_id)
     except GitHubLookupError as exc:
         if not listing_may_refuse:
             raise
@@ -25643,6 +25675,20 @@ def _plan_remediation_files(
         )
     finally:
         probe.close()
+    # Run the per-branch historical fallback after `write_generated_fixes` so
+    # generated PodDisruptionBudget findings (which start `manual` and turn
+    # `manifest` above) have their branches checked against older human-closed
+    # and merged pull requests too.
+    if listing_refusal is None:
+        try:
+            remediation_prs = _fill_missing_remediation_prs(repo, audit_id, findings, remediation_prs)
+        except GitHubLookupError as exc:
+            if not listing_may_refuse:
+                raise
+            listing_refusal = str(exc)
+            log(f"WARNING: {listing_refusal}; this run opens, syncs and closes no proposal.")
+            remediation_prs = []
+            sweep_on = False
     # After every pass that changes a remediation, so the notes describe the
     # remediation that is published, on both ledgers. A fix that `finish`
     # wrote, that the worker declined, or that an open pull request carries
