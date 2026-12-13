@@ -366,6 +366,11 @@ func TestServerDefaultsAreNotReported(t *testing.T) {
 	c.LivenessProbe = &corev1.Probe{TimeoutSeconds: 1, PeriodSeconds: 7}
 	// Image "k" has no tag, so its default is Always.
 	dep.Spec.Template.Spec.Containers[1].ImagePullPolicy = corev1.PullIfNotPresent
+	c.Ports = []corev1.ContainerPort{{ContainerPort: 80, Protocol: corev1.ProtocolTCP}}
+	c.ReadinessProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Scheme: corev1.URISchemeHTTP}}}
+	mode := corev1.ConfigMapVolumeSourceDefaultMode
+	dep.Spec.Template.Spec.Volumes = []corev1.Volume{{Name: "ours", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{DefaultMode: &mode}}}}
+	dep.Spec.Template.Spec.DeprecatedServiceAccount = "sa"
 	live := toLive(t, dep)
 	broker := `k:{"name":"broker"}`
 	for _, tc := range []struct {
@@ -380,6 +385,10 @@ func TestServerDefaultsAreNotReported(t *testing.T) {
 		{foreignPath(`f:containers`, broker, `f:livenessProbe`, `f:timeoutSeconds`), true},
 		{foreignPath(`f:containers`, broker, `f:livenessProbe`, `f:periodSeconds`), false},
 		{foreignPath(`f:containers`, broker, `f:env`, `k:{"name":"A"}`), false},
+		{foreignPath(`f:containers`, broker, `f:ports`, `k:{"containerPort":80,"protocol":"TCP"}`, `f:protocol`), true},
+		{foreignPath(`f:containers`, broker, `f:readinessProbe`, `f:httpGet`, `f:scheme`), true},
+		{foreignPath(`f:volumes`, `k:{"name":"ours"}`, `f:configMap`, `f:defaultMode`), true},
+		{foreignPath(`f:serviceAccount`), true},
 	} {
 		v, ok := liveForeignValue(live, tc.f.path)
 		if !ok {
@@ -456,5 +465,43 @@ func TestForeignTemplateFieldsMessageIsStableAndBounded(t *testing.T) {
 	}
 	if (*foreignTemplateFields)(nil).message() != "" {
 		t.Error("a nil collector reported a message")
+	}
+}
+
+// TestForeignFieldRankPutsHostileFieldsFirst: a sidecar, a volume and
+// hostPID rank ahead of env, scheduling, paused, other fields and labels.
+func TestForeignFieldRankPutsHostileFieldsFirst(t *testing.T) {
+	broker := `k:{"name":"broker"}`
+	fields := []foreignField{
+		{path: append(slices.Clone(fieldsV1TemplateMetadataPath), "f:labels", "f:aaa")},
+		{path: fieldsV1PausedPath},
+		foreignPath(`f:priorityClassName`),
+		foreignPath(`f:nodeSelector`),
+		foreignPath(`f:containers`, broker, `f:volumeMounts`, `k:{"mountPath":"/x"}`),
+		foreignPath(`f:containers`, broker, `f:env`, `k:{"name":"A"}`),
+		foreignPath(`f:securityContext`),
+		foreignPath(`f:hostPID`),
+		foreignPath(`f:volumes`, `k:{"name":"v"}`),
+		foreignPath(`f:containers`, `k:{"name":"zzz"}`),
+	}
+	sortForeignFields(fields)
+	var got []string
+	for _, f := range fields {
+		got = append(got, f.display())
+	}
+	want := []string{
+		"spec.template.spec.containers[name=zzz]",
+		"spec.template.spec.volumes[name=v]",
+		"spec.template.spec.hostPID",
+		"spec.template.spec.securityContext",
+		"spec.template.spec.containers[name=broker].env[name=A]",
+		"spec.template.spec.containers[name=broker].volumeMounts[mountPath=/x]",
+		"spec.template.spec.nodeSelector",
+		"spec.paused",
+		"spec.template.spec.priorityClassName",
+		"spec.template.metadata.labels.aaa",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("order:\n got %q\nwant %q", got, want)
 	}
 }

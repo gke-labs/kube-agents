@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -27,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -342,9 +344,15 @@ func reportedAndKept(t *testing.T, e *foreignEnvtest, name string, paths []strin
 		t.Errorf("the Deployment's spec changed under a report-only check")
 	}
 	events := drainEvents(e.rec)
-	for _, path := range paths {
-		if n := len(eventsNaming(events, reasonForeignFieldFound, " "+path+",", name, `"`+foreignEnvtestManager)); n != 1 {
-			t.Errorf("want one %s Event naming %s on %s by %s, got %d; events: %q", reasonForeignFieldFound, path, name, foreignEnvtestManager, n, events)
+	onDep := eventsNaming(events, reasonForeignFieldFound, "Deployment "+e.agent.Namespace+"/"+name+" ")
+	if len(onDep) != 1 {
+		t.Fatalf("want one %s Event for %s, got %d: %q", reasonForeignFieldFound, name, len(onDep), events)
+	}
+	if !strings.Contains(onDep[0], "more)") {
+		for _, path := range paths {
+			if !strings.Contains(onDep[0], path+" (field manager \""+foreignEnvtestManager) {
+				t.Errorf("the Event does not name %s with its manager: %q", path, onDep[0])
+			}
 		}
 	}
 	if len(eventsNaming(events, reasonForeignFieldFound, "restartedAt")) != 0 {
@@ -423,7 +431,7 @@ func TestForeignFieldsOnTheGatewayAreReportedAndKeptEnvtest(t *testing.T) {
 	if n := len(eventsNaming(events, reasonForeignFieldFound, "spec.template.metadata")); n != 0 {
 		t.Errorf("template metadata reported on the gateway: %q", events)
 	}
-	if n := len(eventsNaming(events, reasonForeignFieldFound, "To keep it on the gateway")); n == 0 {
+	if n := len(eventsNaming(events, reasonForeignFieldFound, "To keep a field on the gateway")); n == 0 {
 		t.Errorf("the gateway's Events don't point to spec.deployment: %q", events)
 	}
 }
@@ -460,5 +468,74 @@ func TestCoOwnedAndDefaultValuedFieldsAreNotReportedEnvtest(t *testing.T) {
 	}
 	if cond := e.condition(t); cond != nil {
 		t.Errorf("condition set for a co-owned or default-valued field: %+v", cond)
+	}
+}
+
+// TestASidecarBehindManyLabelsIsStillNamedEnvtest: thirty template labels
+// sort ahead of a sidecar by name; ranked hostile-first, the sidecar is named
+// in the one Event and in the bounded condition all the same.
+func TestASidecarBehindManyLabelsIsStillNamedEnvtest(t *testing.T) {
+	e := newForeignEnvtest(t, "foreign-padded")
+	name := credentialProxyName(e.agent)
+	labels := map[string]any{}
+	for i := range 30 {
+		labels[fmt.Sprintf("aaaa.example/padding-label-%02d", i)] = "x"
+	}
+	applyDeploymentAs(t, e.cl, foreignEnvtestManager, e.agent.Namespace, name, map[string]any{
+		"template": map[string]any{
+			"metadata": map[string]any{"labels": labels},
+			"spec": map[string]any{"containers": []any{
+				map[string]any{"name": "zzzz-sidecar", "image": "busybox"},
+			}},
+		},
+	})
+	e.reconcile(t, "padded")
+	sidecar := "spec.template.spec.containers[name=zzzz-sidecar]"
+	events := eventsNaming(drainEvents(e.rec), reasonForeignFieldFound, name)
+	if len(events) != 1 || !strings.Contains(events[0], sidecar) {
+		t.Errorf("want one Event naming %s, got %q", sidecar, events)
+	}
+	if cond := e.condition(t); cond == nil || !strings.Contains(cond.Message, sidecar) {
+		t.Errorf("the condition does not name %s: %+v", sidecar, cond)
+	}
+}
+
+// TestAnExportedBrokerAppliedByAnotherManagerReportsOnlyWhatItAddsEnvtest:
+// another manager server-side applies the whole live broker, as exported,
+// with a sidecar added. It then owns every server default too; only the
+// sidecar is reported.
+func TestAnExportedBrokerAppliedByAnotherManagerReportsOnlyWhatItAddsEnvtest(t *testing.T) {
+	e := newForeignEnvtest(t, "foreign-exported")
+	name := credentialProxyName(e.agent)
+	live := e.deployment(t, name)
+	obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(live)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := &unstructured.Unstructured{Object: obj}
+	u.SetAPIVersion("apps/v1")
+	u.SetKind("Deployment")
+	u.SetManagedFields(nil)
+	u.SetResourceVersion("")
+	u.SetUID("")
+	u.SetCreationTimestamp(metav1.Time{})
+	u.SetGeneration(0)
+	delete(u.Object, "status")
+	containers, _, _ := unstructured.NestedSlice(u.Object, "spec", "template", "spec", "containers")
+	containers = append(containers, map[string]any{"name": "exported-sidecar", "image": "busybox"})
+	if err := unstructured.SetNestedSlice(u.Object, containers, "spec", "template", "spec", "containers"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.cl.Patch(context.Background(), u, client.Apply, client.FieldOwner("exporter"), client.ForceOwnership); err != nil {
+		t.Fatalf("applying the exported broker: %v", err)
+	}
+	e.reconcile(t, "exported")
+	events := eventsNaming(drainEvents(e.rec), reasonForeignFieldFound, name)
+	sidecar := "spec.template.spec.containers[name=exported-sidecar]"
+	if len(events) != 1 || !strings.Contains(events[0], sidecar) || !strings.Contains(events[0], "has 1 new field(s)") {
+		t.Errorf("want one Event naming only %s, got %q", sidecar, events)
+	}
+	if cond := e.condition(t); cond == nil || !strings.Contains(cond.Message, sidecar) || strings.Count(cond.Message, "Deployment ") != 1 {
+		t.Errorf("the condition should name the sidecar alone: %+v", cond)
 	}
 }

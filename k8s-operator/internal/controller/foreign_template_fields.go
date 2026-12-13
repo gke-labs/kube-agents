@@ -492,9 +492,10 @@ func isEmptyJSONValue(v any) bool {
 // table is spelled out here). Another manager can own one of these at its
 // default value, on an object an Update created or after setting it back by
 // hand; reporting that would ask a person to remove a value the server would
-// only put back. The table is deliberately small: a default it misses costs
-// one extra report, never a change to the workload, since nothing here
-// removes anything.
+// only put back, and a manager that applies an exported copy of the
+// Deployment owns all of them. The table covers the common ones: a default it
+// misses costs one extra report, never a change to the workload, since
+// nothing here removes anything.
 var (
 	podSpecServerDefaults = map[string]any{
 		"f:dnsPolicy":                     string(corev1.DNSClusterFirst),
@@ -523,7 +524,23 @@ const (
 	// (imagePullPolicyDefault), not from the table.
 	containerImagePullPolicyField = "f:imagePullPolicy"
 	imageLatestTag                = "latest"
+
+	// A port entry's protocol (TCP), a probe's httpGet scheme (HTTP), a
+	// projected-kind volume's defaultMode (0644) and the deprecated
+	// serviceAccount, which the server mirrors from serviceAccountName.
+	containerPortsField        = "f:ports"
+	containerPortProtocolField = "f:protocol"
+	probeHTTPGetField          = "f:httpGet"
+	httpGetSchemeField         = "f:scheme"
+	podVolumesField            = "f:volumes"
+	volumeDefaultModeField     = "f:defaultMode"
+	podServiceAccountField     = "f:serviceAccount"
+	podServiceAccountNameField = "f:serviceAccountName"
 )
+
+// volumeSourcesWithDefaultMode are the volume sources the server gives a
+// defaultMode of 0644.
+var volumeSourcesWithDefaultMode = []string{"f:configMap", "f:secret", "f:projected", "f:downwardAPI"}
 
 // isServerDefault reports whether the finding at path is a scalar leaf the
 // API server defaults and value is that default. Only a leaf reached by
@@ -539,20 +556,34 @@ func isServerDefault(live map[string]any, path []string, value any) bool {
 }
 
 func serverDefaultFor(live map[string]any, rel []string) (any, bool) {
+	if len(rel) == 1 && rel[0] == podServiceAccountField {
+		// The deprecated serviceAccount mirrors serviceAccountName.
+		name, ok := liveForeignValue(live, append(slices.Clone(fieldsV1PodSpecPath), podServiceAccountNameField))
+		return name, ok
+	}
 	if len(rel) == 1 {
 		v, ok := podSpecServerDefaults[rel[0]]
 		return v, ok
+	}
+	if len(rel) == 4 && rel[0] == podVolumesField && strings.HasPrefix(rel[1], fieldsV1KeyPrefix) &&
+		slices.Contains(volumeSourcesWithDefaultMode, rel[2]) && rel[3] == volumeDefaultModeField {
+		return int64(corev1.ConfigMapVolumeSourceDefaultMode), true
 	}
 	if len(rel) < 3 || !slices.Contains(fieldsV1ContainerListNames, rel[0]) || !strings.HasPrefix(rel[1], fieldsV1KeyPrefix) {
 		return nil, false
 	}
 	rest := rel[2:]
+	if len(rest) == 3 && rest[0] == containerPortsField && strings.HasPrefix(rest[1], fieldsV1KeyPrefix) && rest[2] == containerPortProtocolField {
+		return string(corev1.ProtocolTCP), true
+	}
 	for _, p := range rest {
 		if !strings.HasPrefix(p, fieldsV1FieldPrefix) {
 			return nil, false
 		}
 	}
 	switch {
+	case len(rest) == 3 && slices.Contains(containerProbeFields, rest[0]) && rest[1] == probeHTTPGetField && rest[2] == httpGetSchemeField:
+		return string(corev1.URISchemeHTTP), true
 	case len(rest) == 1 && rest[0] == containerImagePullPolicyField:
 		container, ok := liveForeignValue(live, append(slices.Clone(fieldsV1PodSpecPath), rel[:2]...))
 		if !ok {
@@ -586,6 +617,101 @@ func imagePullPolicyDefault(image string) corev1.PullPolicy {
 		return corev1.PullAlways
 	}
 	return corev1.PullIfNotPresent
+}
+
+// foreignFieldRank orders findings hostile-first, so a reader, and the
+// bounded Event and condition messages, see a sidecar or a hostPath before a
+// pile of labels: containers (and what runs in them), volumes, host
+// namespaces, security context and service account, env, mounts, scheduling,
+// spec.paused, everything else, then template metadata.
+func foreignFieldRank(path []string) int {
+	if slices.Equal(path, fieldsV1PausedPath) {
+		return foreignRankPaused
+	}
+	n := len(fieldsV1PodSpecPath)
+	if len(path) <= n || !slices.Equal(path[:n], fieldsV1PodSpecPath) {
+		if len(path) > len(fieldsV1TemplateMetadataPath) && slices.Equal(path[:len(fieldsV1TemplateMetadataPath)], fieldsV1TemplateMetadataPath) {
+			return foreignRankMetadata
+		}
+		return foreignRankOther
+	}
+	rel := path[n:]
+	if slices.Contains(foreignContainerListFields, rel[0]) {
+		if len(rel) <= 2 {
+			return foreignRankContainer
+		}
+		if rank, ok := foreignContainerFieldRanks[rel[2]]; ok {
+			return rank
+		}
+		return foreignRankOther
+	}
+	if rank, ok := foreignPodFieldRanks[rel[0]]; ok {
+		return rank
+	}
+	return foreignRankOther
+}
+
+const (
+	foreignRankContainer = iota
+	foreignRankVolume
+	foreignRankHost
+	foreignRankPrivilege
+	foreignRankEnv
+	foreignRankMount
+	foreignRankScheduling
+	foreignRankPaused
+	foreignRankOther
+	foreignRankMetadata
+)
+
+var (
+	foreignContainerListFields = []string{"f:containers", "f:initContainers", "f:ephemeralContainers"}
+	foreignContainerFieldRanks = map[string]int{
+		"f:image": foreignRankContainer, "f:command": foreignRankContainer, "f:args": foreignRankContainer,
+		"f:securityContext": foreignRankPrivilege,
+		"f:env":             foreignRankEnv, "f:envFrom": foreignRankEnv,
+		"f:volumeMounts": foreignRankMount, "f:volumeDevices": foreignRankMount,
+	}
+	foreignPodFieldRanks = map[string]int{
+		"f:volumes":     foreignRankVolume,
+		"f:hostNetwork": foreignRankHost, "f:hostPID": foreignRankHost, "f:hostIPC": foreignRankHost,
+		"f:shareProcessNamespace": foreignRankHost, "f:hostUsers": foreignRankHost,
+		"f:securityContext": foreignRankPrivilege, "f:serviceAccountName": foreignRankPrivilege,
+		"f:serviceAccount": foreignRankPrivilege, "f:automountServiceAccountToken": foreignRankPrivilege,
+		"f:nodeName": foreignRankScheduling, "f:nodeSelector": foreignRankScheduling, "f:affinity": foreignRankScheduling,
+		"f:tolerations": foreignRankScheduling, "f:runtimeClassName": foreignRankScheduling,
+	}
+)
+
+// sortForeignFields orders findings by rank, then path.
+func sortForeignFields(fields []foreignField) {
+	sort.SliceStable(fields, func(i, j int) bool {
+		ri, rj := foreignFieldRank(fields[i].path), foreignFieldRank(fields[j].path)
+		if ri != rj {
+			return ri < rj
+		}
+		return fields[i].display() < fields[j].display()
+	})
+}
+
+// describeForeignFields is "path (field manager "m"); ..." for fields in
+// rank order, cut under foreignFieldMessageMax (less room) with a count of
+// what was left out.
+func describeForeignFields(prefix string, fields []foreignField, room int) string {
+	var b strings.Builder
+	b.WriteString(prefix)
+	for i, f := range fields {
+		entry := fmt.Sprintf("%s (field manager %s)", f.display(), quoteManagers(f.managers))
+		if i > 0 {
+			entry = "; " + entry
+		}
+		if b.Len()+len(entry) > foreignFieldMessageMax-room && i > 0 {
+			fmt.Fprintf(&b, " (and %d more)", len(fields)-i)
+			break
+		}
+		b.WriteString(entry)
+	}
+	return b.String()
 }
 
 // foreignFieldScopeFor says whether a Deployment this controller renders is
@@ -669,6 +795,7 @@ func (r *PlatformAgentReconciler) reportForeignTemplateFields(ctx context.Contex
 	}
 	collector := foreignTemplateFieldsFrom(ctx)
 	present := map[string]bool{}
+	var fresh []foreignField
 	for _, f := range found {
 		value, ok := liveForeignValue(live, f.path)
 		if !ok || isServerDefault(live, f.path, value) {
@@ -677,11 +804,20 @@ func (r *PlatformAgentReconciler) reportForeignTemplateFields(ctx context.Contex
 		key := strings.Join(f.path, "\x00")
 		present[key] = true
 		if !reported[key] {
-			r.recordEvent(agent, corev1.EventTypeWarning, reasonForeignFieldFound,
-				fmt.Sprintf("Deployment %s/%s carries %s, set by field manager %s and not by this operator; reported and kept.%s",
-					dep.Namespace, dep.Name, f.display(), quoteManagers(f.managers), foreignFieldAdvice(agent, dep)))
+			fresh = append(fresh, f)
 		}
 		collector.add(dep, f)
+	}
+	// One Event per Deployment when its set of findings gains a field, not
+	// one per field: client-go's recorder merges and rate-limits same-reason
+	// Events per object, so a burst of per-field Events (thirty labels ahead
+	// of a sidecar) would drop the ones that matter and crowd out the
+	// PlatformAgent's other warnings. The new fields are listed hostile-first.
+	if len(fresh) > 0 {
+		sortForeignFields(fresh)
+		advice := foreignFieldAdvice(agent, dep)
+		r.recordEvent(agent, corev1.EventTypeWarning, reasonForeignFieldFound,
+			describeForeignFields(fmt.Sprintf("Deployment %s/%s has %d new field(s) another manager added, reported and kept: ", dep.Namespace, dep.Name, len(fresh)), fresh, len(advice)+1)+"."+advice)
 	}
 	if len(present) == 0 {
 		delete(mem.reported, depKey)
@@ -695,9 +831,9 @@ func (r *PlatformAgentReconciler) reportForeignTemplateFields(ctx context.Contex
 // adds none, the docs section on removing the field.
 func foreignFieldAdvice(agent *agentv1alpha1.PlatformAgent, dep *appsv1.Deployment) string {
 	if dep.Namespace == agent.Namespace && dep.Name == agent.Name+"-gateway" {
-		return " To keep it on the gateway, add it through the PlatformAgent's spec.deployment; otherwise remove it from the Deployment."
+		return " To keep a field on the gateway, add it through the PlatformAgent's spec.deployment (on a chart install, the chart value platformAgent.deployment.env for env); otherwise remove it from the Deployment."
 	}
-	return " Remove it from the Deployment if it isn't meant to be there (" + foreignFieldsDocsSection + ")."
+	return " Remove a field from the Deployment if it isn't meant to be there (" + foreignFieldsDocsSection + ")."
 }
 
 func quoteManagers(managers []string) string {
@@ -713,7 +849,12 @@ func quoteManagers(managers []string) string {
 // the pass's context and the status writers read it.
 type foreignTemplateFields struct {
 	mu      sync.Mutex
-	records map[string]string
+	records map[string]foreignFieldRecord
+}
+
+type foreignFieldRecord struct {
+	deployment string
+	field      foreignField
 }
 
 type foreignTemplateFieldsKey struct{}
@@ -735,52 +876,63 @@ func (c *foreignTemplateFields) add(dep *appsv1.Deployment, f foreignField) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.records == nil {
-		c.records = map[string]string{}
+		c.records = map[string]foreignFieldRecord{}
 	}
-	entry := fmt.Sprintf("Deployment %s/%s %s (field manager %s)", dep.Namespace, dep.Name, f.display(), strings.Join(f.managers, ", "))
-	c.records[entry] = entry
+	name := dep.Namespace + "/" + dep.Name
+	c.records[name+"\x00"+strings.Join(f.path, "\x00")] = foreignFieldRecord{deployment: name, field: f}
 }
 
 // message is the condition's message for the pass, or "" when it found
-// nothing. Sorted, so a pass that finds the same fields writes the same text
-// and the status is not rewritten on every pass; bounded, with a count of
-// what was left out.
+// nothing: hostile-first (foreignFieldRank), then by Deployment and path, so
+// a pass that finds the same fields writes the same text and the status is
+// not rewritten on every pass; bounded, with a count of what was left out, so
+// labels never push a sidecar past the bound.
 func (c *foreignTemplateFields) message() string {
 	if c == nil {
 		return ""
 	}
 	c.mu.Lock()
-	entries := make([]string, 0, len(c.records))
-	for _, e := range c.records {
-		entries = append(entries, e)
+	recs := make([]foreignFieldRecord, 0, len(c.records))
+	for _, r := range c.records {
+		recs = append(recs, r)
 	}
 	c.mu.Unlock()
-	if len(entries) == 0 {
+	if len(recs) == 0 {
 		return ""
 	}
-	sort.Strings(entries)
+	sort.Slice(recs, func(i, j int) bool {
+		ri, rj := foreignFieldRank(recs[i].field.path), foreignFieldRank(recs[j].field.path)
+		if ri != rj {
+			return ri < rj
+		}
+		if recs[i].deployment != recs[j].deployment {
+			return recs[i].deployment < recs[j].deployment
+		}
+		return recs[i].field.display() < recs[j].field.display()
+	})
 	var b strings.Builder
 	b.WriteString("Fields another manager added, reported and kept: ")
-	for i, e := range entries {
+	for i, r := range recs {
+		entry := fmt.Sprintf("Deployment %s %s (field manager %s)", r.deployment, r.field.display(), quoteManagers(r.field.managers))
 		if i > 0 {
-			e = "; " + e
+			entry = "; " + entry
 		}
-		if b.Len()+len(e) > foreignFieldMessageMax {
+		if b.Len()+len(entry) > foreignFieldMessageMax {
 			if i == 0 {
 				cut := foreignFieldMessageMax - b.Len()
-				for cut > 0 && !utf8.RuneStart(e[cut]) {
+				for cut > 0 && !utf8.RuneStart(entry[cut]) {
 					cut--
 				}
-				b.WriteString(e[:cut] + "...")
-				if len(entries) > 1 {
-					fmt.Fprintf(&b, " (and %d more)", len(entries)-1)
+				b.WriteString(entry[:cut] + "...")
+				if len(recs) > 1 {
+					fmt.Fprintf(&b, " (and %d more)", len(recs)-1)
 				}
 				break
 			}
-			fmt.Fprintf(&b, " (and %d more)", len(entries)-i)
+			fmt.Fprintf(&b, " (and %d more)", len(recs)-i)
 			break
 		}
-		b.WriteString(e)
+		b.WriteString(entry)
 	}
 	return b.String()
 }
