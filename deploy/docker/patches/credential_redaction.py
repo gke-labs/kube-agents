@@ -507,6 +507,9 @@ PEM_MAX_LINES = 200
 #: 4096) that opens inside a stray block is dropped whole; after this many,
 #: further BEGINs don't extend it, so output that keeps printing BEGIN can't
 #: silence a log for more than (PEM_MAX_RESTARTS + 1) * PEM_MAX_LINES lines.
+#: The known limit: with more than PEM_MAX_RESTARTS stray BEGINs before a key
+#: in one block, that key may not be fully masked, since the block's count can
+#: end before the key's END.
 PEM_MAX_RESTARTS = 4
 
 #: How far back from the cap a piece's end may move so that it doesn't cut a
