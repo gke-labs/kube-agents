@@ -140,7 +140,7 @@ func (r *PlatformAgentReconciler) parkIfNotActive(ctx context.Context, agent *ag
 // a terminating active agent's finalizers: until they clear, this one stays
 // parked and the namespace's profiles and schedules stall with the active one.
 func parkedMessage(agent, active *agentv1alpha1.PlatformAgent) string {
-	msg := fmt.Sprintf("PlatformAgent %s is the active agent in namespace %s, created before this one; the operator runs one PlatformAgent per namespace, so this one renders nothing and scales what it already runs to zero. It becomes the active agent when %s is deleted, or delete this one.",
+	msg := fmt.Sprintf("PlatformAgent %s is the active agent in namespace %s, created before this one; the operator runs one PlatformAgent per namespace, so this one renders nothing and scales what it already runs to zero. It becomes the active agent when %s is deleted. Deleting this one is also safe unless the two agents' namespace-and-name strings share their first 63 characters (#9512).",
 		active.Name, agent.Namespace, active.Name)
 	if !active.DeletionTimestamp.IsZero() {
 		msg += fmt.Sprintf(" %s is being deleted and is waiting on finalizers %s.", active.Name, strings.Join(active.Finalizers, ", "))
