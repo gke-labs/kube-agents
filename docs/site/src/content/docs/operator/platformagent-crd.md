@@ -2286,7 +2286,7 @@ With the A2A gateway's election on, `Ready` follows the elected leader. That is 
 `AnotherPlatformAgentInNamespace` means the namespace holds an older PlatformAgent, and the operator runs one PlatformAgent per namespace. The oldest one (the earliest `metadata.creationTimestamp`, then the lowest name) is the active agent. Every newer one is parked:
 
 - It renders nothing new, and the rest of the operator doesn't see it. AgentProfiles, schedules, inference gateway keys and the schedule runners list all follow the active agent.
-- About a minute after it is first parked, it scales the Deployments and StatefulSets it controls to zero, deletes its Jobs, and removes its profile namespace quota. Its PersistentVolumeClaims and Secrets stay.
+- About a minute after it is first parked, it scales the Deployments and StatefulSets it controls to zero, deletes the Jobs in its own namespace, and removes its profile namespace quota. Its PersistentVolumeClaims and Secrets stay, and so do its dispatcher's Jobs, budgets and templates in the profile namespace, which go when it is deleted. They take no new work while it is parked.
 - Once its pods are gone, including its gateway's session pods, it removes its own RBAC (in its namespace and the profile namespace) and its session and profile fences. It keeps each fence until the active agent's matching fence is in place.
 - It leaves alone any object it doesn't control, and any whose name another agent in the namespace also renders.
 - It never writes to the active agent or its objects.
