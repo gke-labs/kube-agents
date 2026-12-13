@@ -9143,7 +9143,10 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	}
 	state.profileSupervisorFormLatch = profileSupervisorForm != ""
 	state.profileSupervisorFormHeldBy = profileSupervisorHeldBy
-	jobMode, dispatcherProfileErr, err := r.reconcileA2ADispatcherHolding(ctx, agent, dispatchable, profileFenced, holdDispatchConfig, draining, profileSupervisorForm)
+	jobMode, dispatcherProfileErr, err := r.reconcileA2ADispatcherHolding(ctx, agent, dispatchable, profileFenced, dispatchConfigHold{
+		absent:  holdDispatchConfig,
+		present: profileNS.err == nil && profileNS.ready,
+	}, draining, profileSupervisorForm)
 	state.dispatcherJobMode = jobMode
 	if err != nil {
 		return state, err

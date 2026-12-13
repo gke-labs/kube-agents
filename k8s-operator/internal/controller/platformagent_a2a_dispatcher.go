@@ -1049,6 +1049,76 @@ func (r *PlatformAgentReconciler) dispatchDraining(ctx context.Context, agent *a
 	return drainingDispatchProfiles(&applied, live, time.Now(), a2aDrainingNameExclusions(agent)...), nil
 }
 
+// holdDispatchConfigWhileAbsent reports whether a pass that found the profile
+// namespace absent leaves the applied dispatch config as it is. Only a config
+// that lists live profiles has any to drop; an absent one, or one listing
+// only draining profiles, is written as rendered. The hold lasts
+// a2aDrainingWindow from the time profileNamespaceAbsentSinceAnnotation
+// records, the existing bound on how long a profile that has left the
+// install keeps its grant: a namespace gone that long is gone, and its
+// profiles then drain for the same window again, as a removal's do. A
+// missing, malformed or future time starts the window now, so no value on
+// the object holds the config forever. Read uncached, so a pass right after
+// the write doesn't miss it and restart the window.
+func (r *PlatformAgentReconciler) holdDispatchConfigWhileAbsent(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (bool, error) {
+	live, err := r.dispatchConfigLiveProfiles(ctx, agent)
+	if err != nil || len(live) == 0 {
+		return false, err
+	}
+	cm := &corev1.ConfigMap{}
+	if err := r.a2aReader().Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: a2aDispatchConfigName(agent)}, cm); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("reading the applied dispatch config to hold it: %w", err)
+	}
+	now := time.Now()
+	if r.profileHoldNow != nil {
+		now = r.profileHoldNow()
+	}
+	since, err := time.Parse(time.RFC3339, cm.Annotations[profileNamespaceAbsentSinceAnnotation])
+	if err != nil || since.After(now) {
+		since = now
+		base := cm.DeepCopy()
+		if cm.Annotations == nil {
+			cm.Annotations = map[string]string{}
+		}
+		cm.Annotations[profileNamespaceAbsentSinceAnnotation] = now.UTC().Format(time.RFC3339)
+		if err := r.Patch(ctx, cm, client.MergeFrom(base)); err != nil {
+			return false, fmt.Errorf("recording when the profile namespace went absent on the dispatch config: %w", err)
+		}
+	}
+	if now.Sub(since) >= a2aDrainingWindow {
+		logf.FromContext(ctx).Info("profile namespace absent past the hold window; the dispatch config's profiles drain",
+			"configmap", cm.Name, "absentSince", since.UTC().Format(time.RFC3339), "window", a2aDrainingWindow)
+		return false, nil
+	}
+	return true, nil
+}
+
+// clearProfileNamespaceAbsentSince ends a hold's window once the profile
+// namespace reads present, so a later absence starts a fresh one. From the
+// cache, as this runs every such pass: a stale copy without the annotation
+// only puts the clear off to the next pass.
+func (r *PlatformAgentReconciler) clearProfileNamespaceAbsentSince(ctx context.Context, agent *agentv1alpha1.PlatformAgent) error {
+	cm := &corev1.ConfigMap{}
+	if err := r.Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: a2aDispatchConfigName(agent)}, cm); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("reading the dispatch config to end its hold: %w", err)
+	}
+	if _, ok := cm.Annotations[profileNamespaceAbsentSinceAnnotation]; !ok {
+		return nil
+	}
+	base := cm.DeepCopy()
+	delete(cm.Annotations, profileNamespaceAbsentSinceAnnotation)
+	if err := r.Patch(ctx, cm, client.MergeFrom(base)); err != nil {
+		return fmt.Errorf("ending the dispatch config's hold: %w", err)
+	}
+	return nil
+}
+
 // reasonDispatchConfigUnreadable is the Warning when the applied dispatch
 // config doesn't decode, so no draining profile can be carried forward.
 const reasonDispatchConfigUnreadable = "DispatchConfigUnreadable"
@@ -1124,18 +1194,40 @@ func (r *PlatformAgentReconciler) reconcileA2ADispatcherDraining(ctx context.Con
 // since a step after the Jobs Role failing doesn't undo what the pass did to
 // it.
 func (r *PlatformAgentReconciler) reconcileA2ADispatcherWithJobMode(ctx context.Context, agent *agentv1alpha1.PlatformAgent, profiles []agentv1alpha1.AgentProfile, profileNamespaceReady bool, draining []a2aDispatchProfile, supervisorForm string) (jobModeVerdict *metav1.Condition, profileErr error, err error) {
-	return r.reconcileA2ADispatcherHolding(ctx, agent, profiles, profileNamespaceReady, false, draining, supervisorForm)
+	return r.reconcileA2ADispatcherHolding(ctx, agent, profiles, profileNamespaceReady, dispatchConfigHold{}, draining, supervisorForm)
 }
+
+// dispatchConfigHold is what reconcileA2AStack's one reading of the profile
+// namespace says about the dispatch config: absent when the pass dropped
+// bound profiles only because the namespace read absent, present when the
+// namespace read present (whatever its fence did), which ends a hold.
+type dispatchConfigHold struct {
+	absent, present bool
+}
+
+// profileNamespaceAbsentSinceAnnotation is on the dispatch ConfigMap while a
+// hold runs: when a pass first found the profile namespace absent with the
+// config listing live profiles (RFC 3339). On the object, not in memory, so
+// an operator restarted mid-window continues the same window.
+const profileNamespaceAbsentSinceAnnotation = "kubeagents.x-k8s.io/profile-namespace-absent-since"
 
 // reconcileA2ADispatcherHolding is reconcileA2ADispatcherWithJobMode for a
 // pass that may have dropped bound profiles only because the profile
-// namespace read absent (holdConfig, reconcileA2AStack's). Such a pass holds
+// namespace read absent (hold.absent, reconcileA2AStack's). Such a pass holds
 // what is there: the not-ready gate below already keeps the pools, their CA
 // bundle and the profile namespace's Roles, and an applied dispatch config
 // that lists live profiles is left as it is rather than rewritten without
-// them (gke-labs/kube-agents#9533). The pass after the namespace is back
-// renders it from the profiles again.
-func (r *PlatformAgentReconciler) reconcileA2ADispatcherHolding(ctx context.Context, agent *agentv1alpha1.PlatformAgent, profiles []agentv1alpha1.AgentProfile, profileNamespaceReady, holdConfig bool, draining []a2aDispatchProfile, supervisorForm string) (jobModeVerdict *metav1.Condition, profileErr error, err error) {
+// them (gke-labs/kube-agents#9533), for a2aDrainingWindow from the first such
+// pass (holdDispatchConfigWhileAbsent). Past that the namespace is taken as
+// gone: the config is rewritten and its profiles drain as for a removal. The
+// pass after the namespace is back renders it from the profiles again and
+// ends the window, so a later blip gets a fresh one.
+func (r *PlatformAgentReconciler) reconcileA2ADispatcherHolding(ctx context.Context, agent *agentv1alpha1.PlatformAgent, profiles []agentv1alpha1.AgentProfile, profileNamespaceReady bool, hold dispatchConfigHold, draining []a2aDispatchProfile, supervisorForm string) (jobModeVerdict *metav1.Condition, profileErr error, err error) {
+	if hold.present {
+		if err := r.clearProfileNamespaceAbsentSince(ctx, agent); err != nil {
+			return nil, nil, err
+		}
+	}
 	// Past the size one identity-map shard can carry, the map leaves the
 	// dispatcher's entry out, so it is torn down as though switched off; the
 	// DispatcherCeiling condition says why (gke-labs/kube-agents#5381). The
@@ -1339,14 +1431,12 @@ func (r *PlatformAgentReconciler) reconcileA2ADispatcherHolding(ctx context.Cont
 		buildA2ADispatcherNetworkPolicy(agent),
 		dispatcher,
 	}
-	if holdConfig && !profileNamespaceReady {
-		// Only a config that lists live profiles has any to drop; an absent
-		// one, or one listing only draining profiles, is written as rendered.
-		live, err := r.dispatchConfigLiveProfiles(ctx, agent)
+	if hold.absent && !profileNamespaceReady {
+		held, err := r.holdDispatchConfigWhileAbsent(ctx, agent)
 		if err != nil {
 			return jobModeVerdict, nil, err
 		}
-		if len(live) > 0 {
+		if held {
 			owned = slices.DeleteFunc(owned, func(obj client.Object) bool { return obj == cm })
 			logf.FromContext(ctx).Info("profile namespace not ready; holding the applied dispatch config and its profiles rather than rewriting it without them",
 				"configmap", cm.Name, "namespace", profileNamespaceName(agent))

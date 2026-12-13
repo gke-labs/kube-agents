@@ -816,6 +816,10 @@ type PlatformAgentReconciler struct {
 	gatewayLeaseGoneAt sync.Map
 	// gatewayLeaseHold overrides a2aGatewayLeaseRecreateHold; tests only.
 	gatewayLeaseHold time.Duration
+	// profileHoldNow is the clock the dispatch config's absent-namespace
+	// hold reads (profileNamespaceAbsentSinceAnnotation); nil is time.Now.
+	// Tests only.
+	profileHoldNow func() time.Time
 
 	// APIReader reads straight from the API server, bypassing the manager's cache.
 	// Collector discovery looks at Services in namespaces this operator otherwise never
