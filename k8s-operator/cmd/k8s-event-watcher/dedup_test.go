@@ -15,6 +15,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -320,5 +321,206 @@ func TestMessageAwareReasonMatching(t *testing.T) {
 	}
 	if res4.SessionID != "session-shared" {
 		t.Errorf("4th event got session %q; want 'session-shared'", res4.SessionID)
+	}
+}
+
+func assertDedupLRUInvariants(t *testing.T, c *dedupCache) {
+	t.Helper()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if got, want := c.lru.Len(), len(c.entries); got != want {
+		t.Fatalf("lru.Len() = %d, len(entries) = %d (must match)", got, want)
+	}
+	seen := make(map[EventKey]struct{}, len(c.entries))
+	for elem := c.lru.Front(); elem != nil; elem = elem.Next() {
+		k, ok := elem.Value.(EventKey)
+		if !ok {
+			t.Fatalf("lru element holds %T; want EventKey", elem.Value)
+		}
+		if _, dup := seen[k]; dup {
+			t.Fatalf("duplicate key %+v in lru list", k)
+		}
+		seen[k] = struct{}{}
+		entry, ok := c.entries[k]
+		if !ok {
+			t.Fatalf("lru key %+v missing from entries map", k)
+		}
+		if entry.lruElem != elem {
+			t.Fatalf("entry[%+v].lruElem mismatch", k)
+		}
+	}
+}
+
+func TestDedupLRUEvictionOrder(t *testing.T) {
+	c, err := newDedupCache(10*time.Minute, "")
+	if err != nil {
+		t.Fatalf("newDedupCache: %v", err)
+	}
+	c.max = 3
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	c.now = func() time.Time { return now }
+
+	k1 := EventKey{UID: "pod-1", Reason: "OOMKilled"}
+	k2 := EventKey{UID: "pod-2", Reason: "OOMKilled"}
+	k3 := EventKey{UID: "pod-3", Reason: "OOMKilled"}
+	k4 := EventKey{UID: "pod-4", Reason: "OOMKilled"}
+
+	// Insert k1, k2, k3 in order.
+	c.Observe(k1, "", now)
+	now = now.Add(time.Minute)
+	c.Observe(k2, "", now)
+	t2 := now
+	now = now.Add(time.Minute)
+	c.Observe(k3, "", now)
+	assertDedupLRUInvariants(t, c)
+
+	// Refresh k1 with a newer EventLastTS inside the window -> moves k1 to MRU tail.
+	now = now.Add(time.Minute)
+	if res := c.Observe(k1, "", now); res.Kind != dedupDuplicate {
+		t.Fatalf("refresh k1 got %v; want dedupDuplicate", res.Kind)
+	}
+
+	// Replay k2 with unchanged EventLastTS -> must NOT promote k2 in LRU.
+	now = now.Add(time.Minute)
+	if res := c.Observe(k2, "", t2); !res.Replay {
+		t.Fatalf("replay k2 got Replay=false; want true")
+	}
+	assertDedupLRUInvariants(t, c)
+
+	// Inserting k4 at capacity must evict k2 (least recently seen), keeping k1 and k3.
+	now = now.Add(time.Minute)
+	c.Observe(k4, "", now)
+	assertDedupLRUInvariants(t, c)
+
+	if _, ok := c.entries[k2]; ok {
+		t.Fatalf("expected least-recently-seen key %+v to be evicted", k2)
+	}
+	if _, ok := c.entries[k1]; !ok {
+		t.Fatalf("expected refreshed key %+v to survive eviction", k1)
+	}
+	if _, ok := c.entries[k3]; !ok {
+		t.Fatalf("expected active key %+v to survive eviction", k3)
+	}
+
+	// Forget, ReopenIfPolicyFiltered, and MarkPolicyFiltered on a reopened entry
+	// must keep the LRU list in sync with entries without leaking elements.
+	c.MarkPolicyFiltered(k3, "")
+	now = now.Add(time.Minute)
+	if !c.ReopenIfPolicyFiltered(k3, "", now) {
+		t.Fatalf("expected ReopenIfPolicyFiltered(k3) to return true")
+	}
+	assertDedupLRUInvariants(t, c)
+
+	c.MarkPolicyFiltered(k3, "") // reopened entry is deleted
+	if _, ok := c.entries[k3]; ok {
+		t.Fatalf("expected reopened entry %+v to be deleted on MarkPolicyFiltered", k3)
+	}
+	assertDedupLRUInvariants(t, c)
+
+	c.Forget(k4, "")
+	assertDedupLRUInvariants(t, c)
+
+	// Refill to capacity, expire k1's window, and observe k1 again: replacing an
+	// expired key in place must not evict an innocent active key.
+	c.Observe(k3, "", now)
+	now = now.Add(time.Minute)
+	c.Observe(k4, "", now)
+	assertDedupLRUInvariants(t, c)
+
+	// Advance past window for k1 (last seen at t+3m, now t+15m -> 12m > 10m)
+	// while k4 (last seen at t+7m -> 8m <= 10m) stays inside the window.
+	now = now.Add(8 * time.Minute)
+	if res := c.Observe(k1, "", now); res.Kind != dedupNewIncident {
+		t.Fatalf("expired k1 got %v; want dedupNewIncident", res.Kind)
+	}
+	assertDedupLRUInvariants(t, c)
+	if got := c.Len(); got != 3 {
+		t.Fatalf("Len() after in-place expired replacement = %d; want 3", got)
+	}
+}
+
+func TestDedupRestorePreservesLRUOrder(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "dedup.json")
+	c1, err := newDedupCache(30*time.Minute, path)
+	if err != nil {
+		t.Fatalf("newDedupCache: %v", err)
+	}
+	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	now := base
+	c1.now = func() time.Time { return now }
+
+	k1 := EventKey{UID: "pod-1", Reason: "CrashLoopBackOff"}
+	k2 := EventKey{UID: "pod-2", Reason: "CrashLoopBackOff"}
+	k3 := EventKey{UID: "pod-3", Reason: "CrashLoopBackOff"}
+	k4 := EventKey{UID: "pod-4", Reason: "CrashLoopBackOff"}
+
+	c1.Observe(k1, "", now)
+	now = now.Add(time.Minute)
+	c1.Observe(k2, "", now)
+	now = now.Add(time.Minute)
+	c1.Observe(k3, "", now)
+	// Refresh k1 so k2 is the oldest LastSeen.
+	now = now.Add(time.Minute)
+	c1.Observe(k1, "", now)
+	if err := c1.Snapshot(); err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+
+	c2, err := newDedupCache(30*time.Minute, path)
+	if err != nil {
+		t.Fatalf("restore newDedupCache: %v", err)
+	}
+	c2.max = 3
+	now = now.Add(time.Minute)
+	c2.now = func() time.Time { return now }
+	assertDedupLRUInvariants(t, c2)
+
+	c2.Observe(k4, "", now)
+	assertDedupLRUInvariants(t, c2)
+	if _, ok := c2.entries[k2]; ok {
+		t.Fatalf("expected oldest restored key %+v to be evicted first", k2)
+	}
+	if _, ok := c2.entries[k1]; !ok {
+		t.Fatalf("expected newest restored key %+v to survive", k1)
+	}
+}
+
+func TestDedupCapAndO1Scaling(t *testing.T) {
+	c, err := newDedupCache(5*time.Minute, "")
+	if err != nil {
+		t.Fatalf("newDedupCache: %v", err)
+	}
+	if c.max != 100_000 {
+		t.Fatalf("default maxDedupEntries = %d; want 100000", c.max)
+	}
+
+	totalEvents := 150_000
+	if testing.Short() {
+		c.max = 5_000
+		totalEvents = 10_000
+	}
+
+	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	now := base
+	c.now = func() time.Time { return now }
+
+	for i := 0; i < totalEvents; i++ {
+		now = base.Add(time.Duration(i) * time.Millisecond)
+		key := EventKey{UID: fmt.Sprintf("pod-%d", i), Reason: "FailedScheduling"}
+		c.Observe(key, "", now)
+	}
+
+	if got := c.Len(); got != c.max {
+		t.Fatalf("Len() = %d; want %d", got, c.max)
+	}
+	assertDedupLRUInvariants(t, c)
+
+	// The earliest key must have been evicted; the newest must be retained.
+	if _, ok := c.entries[EventKey{UID: "pod-0", Reason: "FailedScheduling"}]; ok {
+		t.Fatalf("expected pod-0 to be evicted")
+	}
+	lastKey := EventKey{UID: fmt.Sprintf("pod-%d", totalEvents-1), Reason: "FailedScheduling"}
+	if _, ok := c.entries[lastKey]; !ok {
+		t.Fatalf("expected %+v to remain in cache", lastKey)
 	}
 }
