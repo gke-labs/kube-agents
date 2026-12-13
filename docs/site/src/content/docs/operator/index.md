@@ -50,6 +50,26 @@ The controller reconciles a `PlatformAgent` into:
 - Optional integrations wired through the CR `spec.integration` block: Google Chat (Pub/Sub topic/subscription), Slack (bot/app token secret refs), and version control (`forges` and the `repositories` on them — GitOps, managed and read-only context — with `github` as a deprecated alias).
 - The A2A stack (NATS, bus provisioning, the auth callout, the capability verifier and the A2A gateway, on the console door alone until a chat backend is configured), and a `hermes-bridge` container in the agent pod, the bus's task executor, from the first render unless the CR declares its own — see the [PlatformAgent CRD page](/kube-agents/operator/platformagent-crd/) for what it renders.
 
+## Fields another writer adds to a Deployment
+
+The operator applies each Deployment it renders with server-side apply, which takes back every field the render sets but leaves fields that another field manager added. On the Deployments below it then reads the Deployment's `managedFields` and reports, without changing anything, each field that another field manager owns and its own apply does not.
+
+It checks the credential broker `<name>-credential-proxy`, its exec tier, `<name>-kube-proxy`, the Teams inbound relay `<name>-teams-inbound` and the profile worker pools in `<namespace>-profiles`; and the gateway Deployment `<name>-gateway` and the A2A gateway, auth callout, dispatcher, capability verifier, MCP server and curator. A gateway run as a StatefulSet, and every other workload, isn't checked.
+
+What counts:
+
+- Anything under the pod template's spec, whatever the field: a container, an env var, a volume, a port, a `nodeSelector`, or a field inside an entry the operator renders, such as an env entry's `valueFrom`.
+- `spec.paused`: a paused Deployment keeps its old pods.
+- On the credential-holding Deployments (all but the gateway and the A2A components), the pod template's labels and annotations, key by key. A label can match a permissive NetworkPolicy, and an annotation can make a webhook inject a container. A label the Deployment's selector uses isn't reported.
+
+A field the operator's own apply also owns is the operator's. A few values the API server sets by default, such as `dnsPolicy: ClusterFirst`, aren't reported when another manager owns them. The annotation `kubectl rollout restart` writes isn't reported, and `replicas` and status are out of scope.
+
+Each field writes one `ForeignFieldFound` Warning event on the PlatformAgent while it stays, naming the Deployment, the field and the manager, and the `ForeignPodTemplateFields` condition lists the fields the pass found. A full pass that finds none removes the condition; a pass that parks early never clears it and writes what it found. Nothing is removed, and `Ready` and the phase are unaffected.
+
+To keep an env var, a volume or a sidecar on the gateway, add it through the PlatformAgent spec (`spec.deployment.env`, `extraVolumes`, `extraVolumeMounts`, `sidecars` and the rest of [`spec.deployment`](/kube-agents/operator/platformagent-crd/#specdeployment)). The A2A components and the credential-holding Deployments take no env, volumes or sidecars from the spec, so a field reported there is one to remove.
+
+To remove a field, change the tool that added it (the manager the event names), or the field returns. A field added by hand can be removed with `kubectl edit deployment <name>` or a JSON patch, such as `kubectl patch deployment <name> --type=json -p '[{"op":"remove","path":"/spec/template/spec/containers/0/env/3"}]'` with the index the field has in `kubectl get deployment <name> -o yaml`. Removing a pod-template field rolls the workload. The condition clears on the next full pass.
+
 ## Custom resource shape
 
 ```yaml
