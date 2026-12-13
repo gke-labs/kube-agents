@@ -14565,7 +14565,10 @@ def _wait_for_watch_read(
         return WATCHER_WAIT_PEER_CLOSED
     poller = select.poll()
     poller.register(upstream_fd, select.POLLIN | select.POLLHUP | select.POLLERR)
-    poller.register(client_fd, select.POLLIN | select.POLLHUP | select.POLLERR)
+    # Watch only hang-up / error on the downstream socket, never EOF (POLLIN):
+    # a peer that shut only its writing half (SHUT_WR) after sending GET is
+    # still reading the watch stream (see CALLER_GONE_EVENTS / _caller_has_gone).
+    poller.register(client_fd, select.POLLHUP | select.POLLERR)
     poll_timeout_ms = max(1, int(WATCHER_WATCH_POLL_INTERVAL_S * MILLISECONDS_PER_SECOND))
     while True:
         now = time.monotonic()
@@ -14581,21 +14584,8 @@ def _wait_for_watch_read(
         wait_ms = max(1, min(poll_timeout_ms, int(remaining_s * MILLISECONDS_PER_SECOND)))
         ready = dict(poller.poll(wait_ms))
         client_events = ready.get(client_fd, 0)
-        if client_events:
-            if client_events & CALLER_GONE_EVENTS:
-                return WATCHER_WAIT_PEER_CLOSED
-            if client_events & select.POLLIN:
-                try:
-                    if not client_sock.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT):
-                        return WATCHER_WAIT_PEER_CLOSED
-                except BlockingIOError:
-                    pass
-                except OSError:
-                    return WATCHER_WAIT_PEER_CLOSED
-                else:
-                    # Unexpected unread bytes from the peer (not EOF): stop polling
-                    # POLLIN on the client socket so we do not spin.
-                    poller.modify(client_fd, select.POLLHUP | select.POLLERR)
+        if client_events & CALLER_GONE_EVENTS:
+            return WATCHER_WAIT_PEER_CLOSED
         if ready.get(upstream_fd, 0):
             return WATCHER_WAIT_READY
 
