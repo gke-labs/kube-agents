@@ -5,9 +5,10 @@ output "service_account_email" {
 
 output "broker_service_account_unique_id" {
   description = <<-EOT
-    Numeric unique ID of the created IAM service account, the identity the
-    credential broker reaches clusters as, for a binding that names the
-    account by its ID rather than its email.
+    Numeric unique ID of the created IAM service account, for a binding that
+    names the account by its ID rather than its email. In the Platform Agent's
+    instance of this module, this is the account the credential broker reaches
+    clusters as by default, when no scoped service account pool is armed.
   EOT
   value       = google_service_account.agent.unique_id
 }

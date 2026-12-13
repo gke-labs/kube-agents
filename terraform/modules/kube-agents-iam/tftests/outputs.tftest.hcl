@@ -1,8 +1,10 @@
-# The module's identity outputs. broker_service_account_unique_id is the
-# agent service account's numeric unique ID, and names the same account as
-# service_account_email. The provider is mocked and the
-# account's computed unique_id overridden during plan, so a plan here creates
-# nothing.
+# The module's identity outputs. broker_service_account_unique_id carries the
+# created service account's numeric unique_id. The provider is mocked and the
+# account's computed attributes are overridden during plan, so a plan here
+# creates nothing. Any other computed attribute would get a random mock value,
+# so the first assert fails if the output reads the wrong one. name is
+# overridden because the Workload Identity binding validates it as a service
+# account resource name, and the mock's random string fails that check.
 
 mock_provider "google" {}
 
@@ -29,6 +31,6 @@ run "the_broker_unique_id_is_the_agent_accounts" {
   }
   assert {
     condition     = output.service_account_email == "kubeagents-platform-gsa@mgmt-project-1.iam.gserviceaccount.com"
-    error_message = "the unique ID and the email name different accounts"
+    error_message = "service_account_email is ${output.service_account_email}, not the overridden account's email"
   }
 }
