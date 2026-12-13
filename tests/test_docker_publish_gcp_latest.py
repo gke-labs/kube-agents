@@ -82,7 +82,8 @@ class WorkflowShapeTest(unittest.TestCase):
         group = workflow["concurrency"]
         self.assertEqual(
             group["group"],
-            "${{ github.ref == 'refs/heads/main' && format('{0}-main', github.workflow) || github.run_id }}",
+            "${{ github.event_name == 'push' && github.ref == 'refs/heads/main'"
+            " && format('{0}-main', github.workflow) || github.run_id }}",
         )
         # A running publish is never cut off mid-push or mid-signature.
         self.assertIs(group["cancel-in-progress"], False)

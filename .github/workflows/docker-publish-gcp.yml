@@ -7,18 +7,19 @@ on:
 permissions:
   contents: read
 
-# Main's publish runs go one at a time, and the newest waiting run wins. When
-# several ran at once, their Cloud Builds died together on BuildKit's
-# "flightcontrol: exceeded retry timeout" even after the resubmit (#3911): 4
-# runs on 2026-12-11. GitHub keeps one run waiting in the group and cancels
-# the waiting one when a newer one arrives, so a merge burst publishes its
-# first and last commits and skips the ones between: their images get no
-# commit-SHA tag here, and nothing pulls them by SHA. A running publish is
-# never cancelled (`cancel-in-progress: false`), so no push or signature is cut
-# off. Only a push to main is queued: any other run gets a group of its own,
-# so a trigger added later never waits behind main.
+# Main's publish runs go one at a time, and the newest waiting run wins
+# (#9513). When several ran at once, their Cloud Builds died together on
+# BuildKit's "flightcontrol: exceeded retry timeout" even after the resubmit
+# (#3911). GitHub keeps one run waiting in the group and cancels the waiting
+# one when a newer one arrives, so a merge burst publishes its first and last
+# commits and skips the ones between: their images get no commit-SHA tag here,
+# and nothing pulls them by SHA. A running publish is never cancelled
+# (`cancel-in-progress: false`), so no push or signature is cut off. Only a
+# push to main is queued: any other run, a schedule or a manual dispatch from
+# main included, gets a group of its own, so a trigger added later never waits
+# behind main.
 concurrency:
-  group: ${{ github.ref == 'refs/heads/main' && format('{0}-main', github.workflow) || github.run_id }}
+  group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && format('{0}-main', github.workflow) || github.run_id }}
   cancel-in-progress: false
 
 jobs:
@@ -166,17 +167,16 @@ jobs:
   # workflow's concurrency group above); this job keeps its own group so it
   # stays one at a time whatever the runs do: `queue: max` keeps every waiting
   # job, where a group without it keeps one and cancels it when the next
-  # arrives. GitHub
-  # does not promise the order of the queue, so the job points `:latest` at
-  # the head of `main`, not at its run's commit, and a job that ends out of
-  # order cannot move it back. It also runs after a failed build, so the
-  # images that did publish still get there. An image the head does not have
-  # yet is left to the head's own run; if that run fails before the image,
-  # `:latest` stays until the next merge. The commit-SHA tags are the contract
-  # for the commits that publish (a run skipped in a burst publishes none);
-  # `:latest` is a convenience. The four images whose Cloud Build config pushes
-  # `:latest` are not moved here: a move from this job could race with a
-  # build of the same image in another run.
+  # arrives. GitHub does not promise the order of the queue, so the job points
+  # `:latest` at the head of `main`, not at its run's commit, and a job that
+  # ends out of order cannot move it back. It also runs after a failed build,
+  # so the images that did publish still get there. An image the head does not
+  # have yet is left to the head's own run; if that run fails before the
+  # image, `:latest` stays until the next merge. The commit-SHA tags are the
+  # contract for the commits that publish (a run skipped in a burst publishes
+  # none); `:latest` is a convenience. The four images whose Cloud Build
+  # config pushes `:latest` are not moved here: that config already moves it,
+  # as a build cache.
   latest:
     needs: publish-gcp
     if: ${{ !cancelled() && github.repository == 'gke-labs/kube-agents' }}
