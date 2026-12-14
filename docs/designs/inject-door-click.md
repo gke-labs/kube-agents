@@ -88,7 +88,7 @@ A click through the door gets nothing that a typed turn through the door cannot 
 | While a task runs: the refusal, and no turn              | Less than a typed turn, which steers the running task                                           |
 | The click mark on the turn                               | It gives no right: the door draws no mark                                                       |
 
-The token, the principal map, the limits on each field and the dedupe on `messageId` stay as they are. The field needs no switch of its own: it is part of the door, which only an eval install arms.
+The token, the principal map, the limits on each field and the dedupe on `messageId` stay as they are. The field needs no switch of its own: it is part of the door, which the operator renders only when it runs with its eval flag ([`spec-chatops-gateway.md`](spec-chatops-gateway.md), "The inject backend").
 
 ## 4. What the door refuses
 
@@ -154,7 +154,7 @@ The harness change that reads the new directive is on `main` before the two case
 |                       | `hack/eval/nightly-cases.txt`, and a writers file if the three parts need a balance                                  | The registration                                                                                                                        |
 |                       | `bench/tasks/remediation-triage-option-reply-opens-that-option/task.yaml`                                            | Its comment that the door sends typed text only                                                                                         |
 
-The field gives no agent a new behaviour: only an eval install arms the door, and the field is an input form for the harness. The first part has the unit tests of the door and a live check of the field on an install. The two cases grade behaviour that is on `main`, so neither is the red run of a fix. The second part needs three green runs of each case on an install that has the door.
+The field gives no agent a new behaviour: the operator renders the door only when it runs with its eval flag, and the field is an input form for the harness. The first part has the unit tests of the door and a live check of the field on an install. The two cases grade behaviour that is on `main`, so neither is the red run of a fix. The second part needs three green runs of each case on an install that has the door.
 
 ## 7. Open questions
 
