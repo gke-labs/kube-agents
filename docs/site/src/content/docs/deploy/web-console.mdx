@@ -165,6 +165,10 @@ Beside the model selector, the banner shows token and cost totals since install,
 
 That status reading needs the console's `PlatformAgent` read, which `webConsole.environment.enabled` (the default) grants. Without it, or while the status carries no totals yet, the banner shows the counters summed across reachable LiteLLM replicas since each last restarted, and the note says that instead. Treat the cost figure as LiteLLM's price-table estimate rather than your cloud bill.
 
+**About this agent** splits that spend by caller class under **Model spend by caller class**: one row for each class that made a call, as [caller authentication](/kube-agents/concepts/inference-gateway/#caller-authentication) defines them. When there are more classes than the pane lists, the smallest are summed in an **Other classes** row. The `keyless` row holds calls that sent no key or a placeholder: callers that are given no key, and keyed callers until the gateway serves their key ([which key each caller sends](/kube-agents/concepts/inference-gateway/#which-key-each-caller-sends)). Calls LiteLLM recorded with no class, such as those made with the master key, are in a **No caller class** row.
+
+The rows always come from the LiteLLM counters since each replica last restarted, so they add up to the live LiteLLM figure and not to a banner total that counts since install.
+
 ## Connect repositories and open pull requests
 
 Open **Repositories** in the header to view or update the `gitops`, `managed`, and `context` repositories under `spec.integration` on the `PlatformAgent` resource.
