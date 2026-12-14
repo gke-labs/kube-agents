@@ -11,6 +11,9 @@ require (
 	github.com/google/uuid v1.6.0
 	github.com/gorilla/websocket v1.5.4-0.20250319132907-e064f32e3674
 	github.com/modelcontextprotocol/go-sdk v1.9.1
+	// Held below v2.9: with v2.9.1, TestARealV1CredentialIsRefused (taskcred) fails at its
+	// precondition, because the library refuses the hand-made v1 token. The hold ends when that
+	// test has a v1 token that v2.9 accepts as v1. k8s-operator and kube-proxy stay in step.
 	github.com/nats-io/jwt/v2 v2.8.3
 	github.com/nats-io/nats-server/v2 v2.15.3
 	github.com/nats-io/nats.go v1.56.0
@@ -23,6 +26,9 @@ require (
 	golang.org/x/sync v0.25.0
 	golang.org/x/sys v0.51.0
 	golang.org/x/text v0.45.0
+	// Held below v2.9: v2.9.0 adds the method Capabilities to model.LLM, and
+	// go-steer/core-models/adkv2 v0.16.1 does not have it, so the build fails. The hold ends
+	// with the move to core-models v0.17.1, which requires adk v2.9.0.
 	google.golang.org/adk/v2 v2.8.0
 	google.golang.org/genai v1.82.0
 	k8s.io/api v0.37.4
@@ -88,6 +94,9 @@ require (
 	github.com/pmezard/go-difflib v1.0.1-0.20181226105442-5d4384ee4fb2 // indirect
 	github.com/prometheus/common v0.74.0 // indirect
 	github.com/prometheus/procfs v0.23.0 // indirect
+	// Held at v1.2.0: v1.2.1 has the license MIT-0, and the pinned go-licenses (v2.0.1) does
+	// not identify that text, so the license check fails with or without MIT-0 on the allowed
+	// list. The hold ends when a go-licenses release identifies MIT-0 and the list has it.
 	github.com/segmentio/asm v1.2.0 // indirect
 	github.com/segmentio/encoding v0.5.4 // indirect
 	github.com/spf13/pflag v1.1.0 // indirect
