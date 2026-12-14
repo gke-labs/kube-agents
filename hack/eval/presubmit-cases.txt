@@ -339,5 +339,5 @@
 #   obtainability-direct-query,
 #   superseded here by reliability-pdb-probe; and on 2026-09-15 the nine
 #   cases this file's predecessor held commented out.
-# DO NOT MERGE: twin-only, the obtainability canary case alone.
-./tasks/obtainability-canary-shadow-run-stores-only/task.yaml
+# DO NOT MERGE: twin-only, the upgrade retrospective canary case alone, on #9572's script PR (#9574).
+./tasks/upgrade-retrospective-canary-merges-child-reviews/task.yaml
