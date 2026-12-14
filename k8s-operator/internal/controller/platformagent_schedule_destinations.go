@@ -17,6 +17,10 @@ limitations under the License.
 package controller
 
 import (
+	"encoding/json"
+	"fmt"
+	"strings"
+
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
@@ -37,8 +41,9 @@ import (
 // reads it (a2a/hermes-bridge/report_incident_destinations.go), and so does
 // the gateway's delivery of a scheduled report
 // (a2a/gateway/schedule_destinations.go); a test of each holds its path to
-// the directory and key below. No API field fills it yet, so the table is
-// always the empty document.
+// the directory and key below. spec.schedules.destinations fills it: the
+// operator writes the entries it honours (scheduleDestinations) and reports
+// the rest on the BuiltinSchedules condition.
 const (
 	// scheduleDestinationsSuffix names the ConfigMap after the agent.
 	scheduleDestinationsSuffix = "-schedule-destinations"
@@ -65,14 +70,157 @@ func scheduleDestinationsName(agent *agentv1alpha1.PlatformAgent) string {
 	return agent.Name + scheduleDestinationsSuffix
 }
 
-// buildScheduleDestinations is the table for this pass. The operator owns the
-// data, so a hand edit of the document is rewritten on the next pass.
-func buildScheduleDestinations(agent *agentv1alpha1.PlatformAgent) *corev1.ConfigMap {
+// buildScheduleDestinations is the table for this pass, holding the entries
+// of spec.schedules.destinations the operator honours for the built-in table
+// shipped (scheduleDestinations). The operator owns the data, so a hand edit
+// of the document is rewritten on the next pass.
+func buildScheduleDestinations(agent *agentv1alpha1.PlatformAgent, shipped []builtinSchedule) *corev1.ConfigMap {
+	document := scheduleDestinationsEmptyDocument
+	if table, _ := scheduleDestinations(agent, shipped); len(table) > 0 {
+		// A map of maps of strings always marshals, with its keys sorted, so
+		// the document is the same on every pass.
+		if raw, err := json.Marshal(table); err == nil {
+			document = string(raw)
+		}
+	}
 	return &corev1.ConfigMap{
 		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
 		ObjectMeta: metav1.ObjectMeta{Name: scheduleDestinationsName(agent), Namespace: agent.Namespace, Labels: a2aLabels(agent, scheduleDestinationsComponent)},
-		Data:       map[string]string{scheduleDestinationsKey: scheduleDestinationsEmptyDocument},
+		Data:       map[string]string{scheduleDestinationsKey: document},
 	}
+}
+
+// The platform keys of a table entry, the field names of a
+// spec.schedules.destinations entry (the readers' lib.ScheduleDestinationKey*).
+const (
+	scheduleDestinationKeySlack = "slack"
+	scheduleDestinationKeyGchat = "googleChat"
+	scheduleDestinationKeyTeams = "teams"
+)
+
+// scheduleDestinationPlatform is one chat platform of a destination entry:
+// its table key, the entry's value for it, the shape a value must have (the
+// home channel's, checked again here because a CRD older than the field's
+// rules admits anything), and whether the gateway has a chat.notify route for
+// the platform on this install.
+type scheduleDestinationPlatform struct {
+	key    string
+	value  string
+	shaped func(string) string
+	routed func(*agentv1alpha1.PlatformAgent) bool
+}
+
+// scheduleDestinationPlatforms is d's platforms, in the table's key order.
+func scheduleDestinationPlatforms(d agentv1alpha1.AgentScheduleDestination) []scheduleDestinationPlatform {
+	return []scheduleDestinationPlatform{
+		{scheduleDestinationKeyGchat, d.GoogleChat, gchatSpaceName, a2aGchatNotifyArmed},
+		{scheduleDestinationKeySlack, d.Slack, slackChannelID, a2aSlackNotifyArmed},
+		{scheduleDestinationKeyTeams, d.Teams, teamsConversationID, a2aTeamsNotifyArmed},
+	}
+}
+
+// scheduleDestinationProblems is what the BuiltinSchedules condition reports
+// about spec.schedules.destinations: the entries, or the platform keys of
+// one, the operator leaves out of the table. A schedule so reported keeps
+// posting to the home channel.
+type scheduleDestinationProblems struct {
+	// unknown names no built-in AgentSchedule and no roster job.
+	unknown []string
+	// roster names a job id in the Platform Agent's cron roster, whose
+	// reports take no destination.
+	roster []string
+	// local names a canary, or another built-in that delivers locally and so
+	// posts nothing.
+	local []string
+	// unrouted is "<name> (<key>)" for a platform the gateway has no route
+	// for on this install: not enabled, or Teams on Hermes.
+	unrouted []string
+	// malformed is "<name> (<key>)" for a value that is not a channel of its
+	// platform.
+	malformed []string
+}
+
+// any reports whether there is anything to say.
+func (p scheduleDestinationProblems) any() bool {
+	return len(p.unknown)+len(p.roster)+len(p.local)+len(p.unrouted)+len(p.malformed) > 0
+}
+
+// message is the condition's text for the problems.
+func (p scheduleDestinationProblems) message() string {
+	var parts []string
+	say := func(names []string, what string) {
+		if len(names) > 0 {
+			parts = append(parts, what+": "+strings.Join(names, ", "))
+		}
+	}
+	say(p.unknown, "destination(s) naming no built-in schedule")
+	say(p.roster, "destination(s) naming a job in the Platform Agent's cron roster, which takes none")
+	say(p.local, "destination(s) naming a schedule that delivers locally and posts nothing")
+	say(p.unrouted, "destination(s) for a chat platform the A2A gateway does not serve here")
+	say(p.malformed, "destination(s) that are not a channel of their platform")
+	if len(parts) == 0 {
+		return ""
+	}
+	return strings.Join(parts, "; ") + ". Reports of a schedule named here that posts to chat go to the home channel"
+}
+
+// scheduleDestinations is the table the operator writes for
+// spec.schedules.destinations, schedule name to platform key to channel, and
+// what it leaves out. shipped is the built-in table as it renders with
+// schedules on: an entry is honoured for a row that table holds whether or
+// not the row is rendered now (schedules off, or its profile not installed),
+// since only a run of that built-in is ever looked up by its name. An entry
+// is written with the platform keys the gateway has a route for; one left
+// with none is not written.
+func scheduleDestinations(agent *agentv1alpha1.PlatformAgent, shipped []builtinSchedule) (map[string]map[string]string, scheduleDestinationProblems) {
+	var problems scheduleDestinationProblems
+	if agent.Spec.Schedules == nil || len(agent.Spec.Schedules.Destinations) == 0 {
+		return nil, problems
+	}
+	rows := map[string]builtinSchedule{}
+	for _, row := range shipped {
+		rows[row.Name] = row
+	}
+	table := map[string]map[string]string{}
+	for _, d := range agent.Spec.Schedules.Destinations {
+		row, ok := rows[d.Name]
+		switch {
+		case !ok && imageCronJob(d.Name):
+			problems.roster = append(problems.roster, d.Name)
+			continue
+		case !ok:
+			problems.unknown = append(problems.unknown, d.Name)
+			continue
+		case builtinDeliversLocally(row):
+			problems.local = append(problems.local, d.Name)
+			continue
+		}
+		entry := map[string]string{}
+		for _, platform := range scheduleDestinationPlatforms(d) {
+			switch {
+			case platform.value == "":
+			case platform.shaped(platform.value) != platform.value:
+				problems.malformed = append(problems.malformed, fmt.Sprintf("%s (%s)", d.Name, platform.key))
+			case !platform.routed(agent):
+				problems.unrouted = append(problems.unrouted, fmt.Sprintf("%s (%s)", d.Name, platform.key))
+			default:
+				entry[platform.key] = platform.value
+			}
+		}
+		if len(entry) > 0 {
+			table[d.Name] = entry
+		}
+	}
+	return table, problems
+}
+
+// builtinDeliversLocally reports a row whose runs post nothing to chat: a
+// canary, which the renderer forces to local delivery, or a row whose spec
+// says local.
+func builtinDeliversLocally(row builtinSchedule) bool {
+	spec := *row.Spec.DeepCopy()
+	defaultBuiltinSpec(&spec)
+	return row.Canary || spec.Delivery.Mode == agentv1alpha1.AgentScheduleDeliveryLocal
 }
 
 // scheduleDestinationsMounted reports whether the pods mount the table: the

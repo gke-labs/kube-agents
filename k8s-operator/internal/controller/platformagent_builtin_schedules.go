@@ -222,10 +222,15 @@ const (
 	// as an operator image ahead of its RBAC (the namespaced Role holds the writes) would see. The
 	// rest of the reconcile goes on.
 	builtinSchedulesReasonForbidden = "WritesForbidden"
+	// builtinSchedulesReasonDestinationNotHonoured: an entry of spec.schedules.destinations, or
+	// one of its platforms, is left out of the destinations table
+	// (platformagent_schedule_destinations.go).
+	builtinSchedulesReasonDestinationNotHonoured = "DestinationNotHonoured"
 )
 
 // builtinSchedulesConditionReasons are the condition's reasons, for its docs row.
 var builtinSchedulesConditionReasons = []string{
+	builtinSchedulesReasonDestinationNotHonoured,
 	builtinSchedulesReasonOverrideUnknown,
 	builtinSchedulesReasonOverrideRefused,
 	builtinSchedulesReasonReplaced,
@@ -245,14 +250,14 @@ func (r *PlatformAgentReconciler) builtinScheduleRows(agent *agentv1alpha1.Platf
 	return builtinSchedules(agent)
 }
 
-// shippedBuiltinNames is every name the table holds, whether or not the schedule reconciler is
-// on: BuiltinSchedules' when a test sets it, the shipped table's otherwise. An override naming
-// one names something, even while nothing renders it.
-func (r *PlatformAgentReconciler) shippedBuiltinNames(agent *agentv1alpha1.PlatformAgent) []string {
+// shippedBuiltinRows is every row the table holds, whether or not the schedule reconciler is
+// on: BuiltinSchedules' when a test sets it, the shipped table's otherwise. An override or a
+// destination naming one names something, even while nothing renders it.
+func (r *PlatformAgentReconciler) shippedBuiltinRows(agent *agentv1alpha1.PlatformAgent) []builtinSchedule {
 	if r.BuiltinSchedules != nil {
-		return builtinScheduleNames(r.BuiltinSchedules(agent))
+		return r.BuiltinSchedules(agent)
 	}
-	return builtinScheduleNames(builtinSchedules(agent))
+	return builtinSchedules(agent)
 }
 
 // builtinScheduleNames is the table's names.
@@ -447,9 +452,13 @@ const builtinSchedulesTerminatingRequeue = time.Minute
 // spec shows, an override naming nothing. It returns the BuiltinSchedules condition to write (nil: none), and how
 // soon to look again (zero: no need).
 func (r *PlatformAgentReconciler) reconcileBuiltinSchedules(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (condition *metav1.Condition, requeue time.Duration, err error) {
-	shipped := r.shippedBuiltinNames(agent)
+	shippedRows := r.shippedBuiltinRows(agent)
+	shipped := builtinScheduleNames(shippedRows)
+	// What the destinations table leaves out, by the PlatformAgent's own spec: reported in
+	// every state, as an override naming nothing is.
+	_, destinations := scheduleDestinations(agent, shippedRows)
 	if r.schedulesUnreadable {
-		return builtinSchedulesCondition(agent, nil, nil, nil, shipped), 0, nil
+		return builtinSchedulesCondition(agent, nil, nil, nil, shipped, destinations), 0, nil
 	}
 	log := logf.FromContext(ctx)
 	rows, err := r.installedProfileRows(ctx, agent, r.builtinScheduleRows(agent))
@@ -545,7 +554,7 @@ func (r *PlatformAgentReconciler) reconcileBuiltinSchedules(ctx context.Context,
 			}
 		}
 	}
-	return builtinSchedulesCondition(agent, rows, replaced, forbidden, shipped), requeue, nil
+	return builtinSchedulesCondition(agent, rows, replaced, forbidden, shipped, destinations), requeue, nil
 }
 
 func (r *PlatformAgentReconciler) createBuiltinSchedule(ctx context.Context, agent *agentv1alpha1.PlatformAgent, row builtinSchedule) error {
@@ -583,9 +592,10 @@ func (r *PlatformAgentReconciler) updateBuiltinSchedule(ctx context.Context, age
 
 // builtinSchedulesCondition is the BuiltinSchedules condition while something needs saying, and
 // nil otherwise. The reason is the most serious that holds: a refused write, a squatter
-// replaced, an override refused, an override naming nothing. The message lists all of them.
-// shipped is builtinOverrideProblems's.
-func builtinSchedulesCondition(agent *agentv1alpha1.PlatformAgent, rows []builtinSchedule, replaced, forbidden, shipped []string) *metav1.Condition {
+// replaced, an override refused, an override naming nothing, a destination not honoured. The
+// message lists all of them. shipped is builtinOverrideProblems's, and destinations is
+// scheduleDestinations'.
+func builtinSchedulesCondition(agent *agentv1alpha1.PlatformAgent, rows []builtinSchedule, replaced, forbidden, shipped []string, destinations scheduleDestinationProblems) *metav1.Condition {
 	unknown, refused := builtinOverrideProblems(agent, rows, shipped)
 	var reason string
 	var parts []string
@@ -606,6 +616,9 @@ func builtinSchedulesCondition(agent *agentv1alpha1.PlatformAgent, rows []builti
 	}
 	if len(unknown) > 0 {
 		note(builtinSchedulesReasonOverrideUnknown, "override(s) naming no built-in schedule and no job in the Platform Agent's cron roster: "+strings.Join(unknown, ", "))
+	}
+	if destinations.any() {
+		note(builtinSchedulesReasonDestinationNotHonoured, destinations.message())
 	}
 	if reason == "" {
 		return nil
