@@ -295,6 +295,21 @@ class ChooseTest(unittest.TestCase):
         chosen = pin.choose(WITHDRAWN_REGULAR_DEFAULT, WITHDRAWN_REGULAR_VALID, WITHDRAWN_RUNNING, WITHDRAWN_REGULAR_VALID)
         self.assertEqual(chosen["pin"], WITHDRAWN_RUNNING)
 
+    def test_a_candidate_must_be_in_valid_master_versions(self):
+        # Another channel lists a lag-minor patch validMasterVersions does not:
+        # GKE may refuse it for a master, so no path picks it.
+        master_valid = [version for version in WITHDRAWN_MASTER_VALID if version != OFFERED_ONLY_ELSEWHERE]
+        chosen = pin.choose(WITHDRAWN_REGULAR_DEFAULT, WITHDRAWN_REGULAR_VALID, None, WITHDRAWN_OFFERED_ELSEWHERE, master_valid)
+        self.assertEqual(chosen["pin"], "1.35.8-gke.1796003", "the create takes the next candidate validMasterVersions lists")
+        chosen = pin.choose(WITHDRAWN_REGULAR_DEFAULT, WITHDRAWN_REGULAR_VALID, WITHDRAWN_RUNNING, WITHDRAWN_OFFERED_ELSEWHERE, master_valid)
+        self.assertEqual(chosen["pin"], WITHDRAWN_RUNNING, "the step has no candidate above the running patch")
+        default = "1.37.3-gke.1094000"
+        valid = [default, "1.36.6-gke.1146000", "1.35.10-gke.1204000"]
+        chosen = pin.choose(default, valid, "1.35.10-gke.1204000", ["1.36.5-gke.1500000"], ["1.36.6-gke.1146000"])
+        self.assertEqual(chosen["pin"], "1.36.6-gke.1146000", "the bump takes REGULAR's newest")
+        chosen = pin.choose(WITHDRAWN_REGULAR_DEFAULT, WITHDRAWN_REGULAR_VALID, None, WITHDRAWN_OFFERED_ELSEWHERE, WITHDRAWN_MASTER_VALID)
+        self.assertEqual(chosen["pin"], OFFERED_ONLY_ELSEWHERE)
+
     def test_a_lag_minor_patch_another_route_still_offers_stays_put(self):
         chosen = pin.choose(WITHDRAWN_REGULAR_DEFAULT, WITHDRAWN_REGULAR_VALID, "1.35.8-gke.1796003", WITHDRAWN_OFFERED_ELSEWHERE)
         self.assertEqual(chosen["pin"], "1.35.8-gke.1796003")
@@ -346,10 +361,11 @@ class MainTest(unittest.TestCase):
         result = json.loads(out)
         self.assertEqual(result["running_master_version"], "")
         self.assertEqual(result["held"], "false")
-        # STABLE's 1.35.6 is the newest 1.35 another route offers that REGULAR
-        # does not list and that is not newer than REGULAR's 1.35.8-gke.1626001;
-        # RAPID's 1.35.8 patches are newer than it.
-        self.assertEqual(result["pin"], "1.35.6-gke.1250001")
+        # STABLE's 1.35.6 is off REGULAR and below REGULAR's 1.35.8-gke.1626001,
+        # but validMasterVersions does not list it, so GKE may refuse it for a
+        # master; RAPID's 1.35.8 patches are newer than REGULAR's. No candidate:
+        # the create takes the lag target.
+        self.assertEqual(result["pin"], "1.35.8-gke.1626001")
         self.assertEqual(result["lag_target"], "1.35.8-gke.1626001")
 
     def test_a_describe_failure_that_is_not_not_found_fails_the_read(self):
@@ -409,7 +425,8 @@ class OfferedRoutesAgreeTest(unittest.TestCase):
         scanner = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(scanner)
         for doc in (_server_config(), _withdrawn_server_config()):
-            _, _, pin_offered = _read_offered(doc)
+            _, _, pin_offered, pin_master = _read_offered(doc)
+            self.assertEqual(pin_master, list(doc["validMasterVersions"]))
             self.assertEqual(sorted(pin_offered), sorted(scanner.offered_by_other_routes(doc, pin.CHANNEL)))
 
 

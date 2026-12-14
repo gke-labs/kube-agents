@@ -256,7 +256,7 @@ resource "google_project_iam_member" "pool_state_readers" {
 # list every morning, and the upgrades cases that read seeded-b for a patch
 # REGULAR has moved past never saw one. A running patch no route offers any
 # more steps to the newest patch of its minor that REGULAR does not list and
-# another route does, not newer than REGULAR's newest patch of that minor
+# validMasterVersions does, not newer than REGULAR's newest patch of that minor
 # (seeded_b_pin.py says why). A provider upgrade is a
 # manual upgrade in GKE's sense, which the exclusion does not gate; the
 # channel rule above does. So when a cluster below the lag minor runs a
@@ -752,8 +752,8 @@ resource "google_container_cluster" "seeded_b" {
   resource_labels          = local.held_cluster_labels
   deletion_protection      = false
 
-  # On a create the newest previous-minor patch another route offers and
-  # REGULAR does not list, within REGULAR's newest of that minor, else
+  # On a create the newest previous-minor patch validMasterVersions lists and
+  # REGULAR does not, within REGULAR's newest of that minor, else
   # REGULAR's own newest previous-minor patch; the running
   # version once the cluster is in that minor, listed by REGULAR or not;
   # the comment above the data source has the rest.

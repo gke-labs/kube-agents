@@ -805,8 +805,9 @@ ADVICE_FIXTURE_CAPACITY_MIXED = (
 # another route offers a newer patch of the same minor within REGULAR's newest
 # of it, and nothing does until the provider ships one.
 ADVICE_FIXTURE_NO_ROUTE_APPENDED = (
-    " For {roles}, which reads seeded-b's master offered by no route, the re-apply clears it only when another route offers a newer patch"
-    " of the same minor that is not newer than REGULAR's newest patch of it; until the provider ships one, nothing clears it (bench/tf/fleet/README.md)."
+    " For {roles}, which reads seeded-b's master offered by no route, the re-apply clears it only when validMasterVersions lists a newer"
+    " patch of the same minor that REGULAR does not and that is not newer than REGULAR's newest patch of it (no upper limit when REGULAR"
+    " lists no patch of that minor); until the provider ships one, nothing clears it (bench/tf/fleet/README.md)."
 )
 # Drift no re-apply clears (fixture_state.no_reapply_op, #4005): when it is
 # every drift line on the incident, the advice names the real remedy per kind

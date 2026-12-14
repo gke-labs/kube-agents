@@ -101,12 +101,15 @@ ROLE_NOT_CHECKED = "not_checked"
 # finishes, told apart from a read that failed, which says nothing about the
 # fixture.
 ROLE_ABSENT = "absent"
-# The fixture is planted and in shape, and its audit's age gate has not
-# passed (the orphaned-snapshot roles, which the GCE compute audit ignores
-# for 91 days, and the finished-Job family, which the waste audit ignores
-# for 7): the state script's `not_ready` verdict, whose detail line
-# names the time the clock passes. Read, not drifted, and no re-apply moves
-# it, so neither the drift condition nor the reconcile's --drifted reads it.
+# The fixture is planted and in shape, and either its audit's age gate has
+# not passed (the orphaned-snapshot roles, which the GCE compute audit
+# ignores for 91 days, and the finished-Job family, which the waste audit
+# ignores for 7), whose detail line names the time the clock passes, or
+# seeded-b's master is on its channel's roster (version-offered-off-channel),
+# whose line names no time: the provider dropping the patch clears it. The
+# state script's `not_ready` verdict. Read, not drifted, and no re-apply
+# moves it, so neither the drift condition nor the reconcile's --drifted
+# reads it.
 ROLE_NOT_READY = "not_ready"
 ROLE_STATES = (ROLE_HEALTHY, ROLE_DRIFTED, ROLE_ABSENT, ROLE_NOT_READY, ROLE_NOT_CHECKED)
 REPORT_VERDICT_TO_STATE = {

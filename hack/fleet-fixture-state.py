@@ -1390,7 +1390,8 @@ class Reader:
         self.project = project
         self.context = context
         # A failed read is kept too, so the pass pays one get-server-config
-        # per location and channel whichever way it went.
+        # per location whichever way it went; every channel check at that
+        # location reads the one document.
         self._server_configs: dict[str, dict | Unreadable] = {}
         self._pods: dict[Path, dict[str, list]] = {}
         self._serial: dict[tuple[str, str], str | Unreadable] = {}
@@ -1739,7 +1740,7 @@ def run(directory: Path, catalog: Path, project_override: str | None, wait: floa
                 pass
             _note(
                 f"fixture role '{role}' is planted in {project} but not yet ready; the cases "
-                f"that depend on it wait for its clock: " + "; ".join(not_ready)
+                f"that depend on it wait for its clock or roster: " + "; ".join(not_ready)
             )
     left_out = [
         {"subject": subject, "roles": sorted(role_set), "reason": reason}

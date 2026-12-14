@@ -1673,7 +1673,9 @@ slot), a rollout the next reconcile finishes; for one not ready (the orphaned-sn
 roles, which the GCE compute audit ignores for 91 days, and the finished-Job family, which the
 waste audit ignores for 7), the `ready_after_hours` line
 with the time the clock passes (`… 240.0 hours old; ready at 2027-02-15T…`), read and
-in shape, which no re-apply moves and the drift condition never counts; for one not checked, why (the reader
+in shape, or, for `version-offered-off-channel` on a `seeded-b` master REGULAR still lists, the
+`offered_off_channel` line with no time (`… on REGULAR's roster, so the route check is not
+exercised; ready once REGULAR drops it from its roster`), which only the provider's roster moves, which no re-apply moves and the drift condition never counts; for one not checked, why (the reader
 could not be impersonated, the runner could not list or reach the cluster, its
 read failed). One assertion this job never makes: the `declared-*` roles
 assert the pool repository's declared-intent note, and the job holds no
@@ -1793,16 +1795,17 @@ that is already there and never resets this one — and the remedy is a one-off 
 and whose flood pass restores the designed state within about five minutes; a
 `version-offered-off-channel` line reading `offered_off_channel` with "offered by no route" keeps
 the re-apply advice, and the health box (not the Chat message) adds a note that the re-apply
-clears it only when another route offers a newer patch of the same minor that is not newer than
-REGULAR's newest patch of it, and that nothing clears it until the provider ships one (a master on
+clears it only when `validMasterVersions` lists a newer patch of the same minor that REGULAR does
+not and that is not newer than REGULAR's newest patch of it (no upper limit when REGULAR lists no
+patch of that minor), and that nothing clears it until the provider ships one (a master on
 REGULAR's roster is never a drift line: the scan reads that role not ready); and when every drift line on the incident is one no re-apply clears,
 keyed on its assertion rather than its role, the Chat message and the health box's advice say
 so and name the remedy instead: an `age_hours_ge` line, seeded-c's `createTime` under the
 24-hour age gate, clears itself at `createTime` plus 24 hours and the advice gives that time
-to retest after, and a `version-laggard` line reading `not_ahead_of_channel` with "newer than
-every", a master ahead of its channel, clears when REGULAR ships a newer patch of the minor `seeded_b_pin.py` holds, or sooner when seeded-b is
-re-created under a lease (a re-created seeded-b lands on a lag-minor patch another route offers
-and REGULAR does not list when there is one, and otherwise reads
+to retest after, and a `version-laggard` or `version-offered-off-channel` line reading
+`not_ahead_of_channel` with "newer than every", a master ahead of its channel, clears when REGULAR ships a newer patch of the minor `seeded_b_pin.py` holds, or sooner when seeded-b is
+re-created under a lease (a re-created seeded-b lands on a lag-minor patch `validMasterVersions`
+lists and REGULAR does not when there is one, and otherwise reads
 `version-offered-off-channel` not ready until REGULAR drops its patch), and a `declared-*` line reading `as_seeded`, the pool repository's
 declared-intent note not the one provisioning seeds (reachable from a hand-published document
 only, since this job reads no repository), clears when the pool owner runs the command the drift

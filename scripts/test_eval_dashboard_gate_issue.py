@@ -117,10 +117,6 @@ class BotFiledTest(unittest.TestCase):
         self.assertFalse(t.bot_filed({"number": 9999, "url": "https://github.com/gke-labs/kube-agents/issues/9999"}), "unreadable: not claimed as the bot's")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class FixtureDriftReconcileTest(unittest.TestCase):
     """The issue names every drift shape no re-apply clears, the set
     fixture_state.no_reapply_op returns and `fleet_reconcile.py --drifted`
@@ -132,3 +128,7 @@ class FixtureDriftReconcileTest(unittest.TestCase):
         for op in (fixture_state.OP_AGE_GATE, fixture_state.OP_AHEAD_OF_CHANNEL, fixture_state.OP_AS_SEEDED):
             with self.subTest(op=op):
                 self.assertIn(f"reading `{op}`", gate_issue.FIXTURE_DRIFT_BODY)
+
+
+if __name__ == "__main__":
+    unittest.main()

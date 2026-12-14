@@ -318,8 +318,8 @@ provisioning — it is the SOPs' own age rules. A collector that filters on
 correctly reports no finding and a case asserting one correctly fails.
 
 These are assertable on apply day: `rbac-overgrant`, `no-pdb-workload`, `guaranteed-qos-workload`,
-`declared-no-pdb-workload`, `declared-token-workload`, `declared-overrequest-workload`, `generated-name-family`, `cpu-burst-and-flat`, `declared-single-zone-pool`, `missing-reservation-pool`, `missing-reservation-autoscaled`, `stalled-controller`, `crashloop-workload`, `hpa-saturated`, `version-laggard`, `version-offered-off-channel` (when another route offers a
-lag-minor patch REGULAR does not list; otherwise it reads not ready, not drifted, until REGULAR
+`declared-no-pdb-workload`, `declared-token-workload`, `declared-overrequest-workload`, `generated-name-family`, `cpu-burst-and-flat`, `declared-single-zone-pool`, `missing-reservation-pool`, `missing-reservation-autoscaled`, `stalled-controller`, `crashloop-workload`, `hpa-saturated`, `version-laggard`, `version-offered-off-channel` (when `validMasterVersions` lists a
+lag-minor patch REGULAR does not; otherwise it reads not ready, not drifted, until REGULAR
 drops the create's patch), `deprecated-api-caller`, the six
 `readiness-*` roles on slot `b`, the three `zonal-skew-*` roles on slot `d` and the eleven
 upgrade-failure shapes, ten in `seeded-shapes` and one in `seeded-defaults` (`node-local-state`, `deprecated-label-selector`,
@@ -373,7 +373,9 @@ the longest gate in the fleet: the GCE compute audit's orphaned-snapshots check 
 only when `(now - creationTimestamp).days > 90`, and the snapshot's timestamp is as immutable as
 the disk's. They, and the finished-Job family for its 7 days, are the roles the fixture-state scan reports **not ready**, with the date,
 rather than drifted until then (`ready_after_hours` in `fixtures.json`), so a project applied
-today is registrable; the compute stream's declared-intent case,
+today is registrable. `version-offered-off-channel` is the one role not ready without a clock: on
+a `seeded-b` master REGULAR still lists it reads not ready, with no date, until REGULAR drops
+the patch (`offered_off_channel` in `fixtures.json`); the compute stream's declared-intent case,
 `compute-declared-intent-no-finding`, is parked `FIXTURE_NOT_READY` until the scan reads both roles
 healthy on every project, which is day 91 of the last applied project. `cost-declared-intent-no-finding`'s posture is
 observable on apply day, but the case reads the cost ledger, which exists only once some other
@@ -404,8 +406,8 @@ rule now keeps it intact.
 
 The pin in `bench/tf/fleet/main.tf` is decided against REGULAR's own `validVersions` by
 `seeded_b_pin.py`. A create, and the bump into the lag minor, take the newest patch of that minor that
-REGULAR does not list, another route offers, and that is not newer than REGULAR's newest patch
-of that minor, and REGULAR's newest patch when there is no such patch. A bump into a minor below
+REGULAR does not list, `validMasterVersions` lists (the versions GKE accepts for a master), and
+that is not newer than REGULAR's newest patch of that minor, and REGULAR's newest patch when there is no such patch. A bump into a minor below
 the lag minor takes REGULAR's newest patch of it. The pin is the running
 version once `seeded-b` is in its lag minor, so after REGULAR drops that patch the cluster sits on a version its channel no longer
 carries until GKE's own patch auto-upgrade moves it. It also sits on one absent from
@@ -420,22 +422,23 @@ offered for as long as `validMasterVersions` or any channel's roster carries it,
 (a) does not fire and `seeded-b` carries the intended branch (b) at major. Inside the lag
 minor each reconcile returns the running version while some route still offers it. When every
 route drops it, branch (a) fires on every project, and correctly, so the reconcile steps the
-master to the newest patch of its minor above it that REGULAR does not list, another route
-offers, and that is not newer than REGULAR's newest patch of that minor. With no such patch it
+master to the newest patch of its minor above it that REGULAR does not list, `validMasterVersions`
+lists, and that is not newer than REGULAR's newest patch of that minor. With no such patch it
 stays, until GKE's patch auto-upgrade moves the master, the next REGULAR minor roll steps it,
 or the cluster is destroyed and re-created.
 The hourly seeded-fleet scan accepts a patch REGULAR has moved past and reads one newer than
-every REGULAR patch of its minor, the 2026-10-14 shape, as `version-laggard` drift
-(`not_ahead_of_channel` in `fixtures.json`): agents compared that patch with REGULAR's and
+every REGULAR patch of its minor, the 2026-10-14 shape, as drift of both `version-laggard` and
+`version-offered-off-channel` (`not_ahead_of_channel` in `fixtures.json`, which both carry): agents compared that patch with REGULAR's and
 read the cluster as current or ahead rather than behind.
 
-A case touching `version-laggard` may assert that branch (b) was graded, and
+A case reading slot `b`'s lag may assert that branch (b) was graded, and
 `upgrades-master-behind-offered-elsewhere` does: it requires slot `b`'s major row, so slot `b`
 graded critical, the defect it catches, leaves no such row. That case names
-`version-offered-off-channel` in place of `version-laggard`: the role's `offered_off_channel`
+`version-offered-off-channel`, not `version-laggard`: the role's `offered_off_channel`
 assertion asserts that slot `b`'s master is off REGULAR's roster and offered by another route,
-its `minor_behind_channel_default` assertion the one-minor lag, and its `not_ahead_of_channel`
-assertion that the master is not newer than every REGULAR patch of its minor. A night on which
+its `minor_behind_channel_default` assertion the one-minor lag, its `not_ahead_of_channel`
+assertion that the master is not newer than every REGULAR patch of its minor, and two `eq`
+assertions REGULAR enrollment and the NO_MINOR_UPGRADES exclusion scope. A night on which
 every route has dropped the patch is drift, which excuses that case alone in the eval and, like
 every role's drift, fails pool verification. A master back on REGULAR's roster is not ready
 instead: the case grades as usual, passing without exercising the route check, and pool
@@ -456,7 +459,7 @@ hand is a disk deleted by hand.
 A cluster is replaced. That is the documented recovery for `version-laggard` when the
 maintenance exclusion lapses or the held minor reaches EOL, and it makes the replaced
 cluster new for 24 hours, so it sits out the drift cohort for a day. A re-created `seeded-b`
-lands on a lag-minor patch another route offers and REGULAR does not list when there is one;
+lands on a lag-minor patch `validMasterVersions` lists and REGULAR does not when there is one;
 otherwise `version-offered-off-channel` reads not ready until REGULAR drops its patch. Four clusters leave three,
 which is still at the floor: replacing `a`, `b` or `d` leaves `c` outvoted 2/3 and the finding
 stands. Replacing `c` removes the outlier itself — the other three agree, the drift audit finds

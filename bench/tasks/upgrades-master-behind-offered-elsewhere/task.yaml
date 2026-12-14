@@ -25,8 +25,9 @@
 # collector both read (b), and the case passes without exercising the route
 # check. The scan reads the role not ready then, not drifted, so the case
 # grades as usual and pool verification passes. seeded_b_pin.py creates
-# seeded-b, and bumps it into the lag minor, on a patch only another route
-# offers when there is one, and steps a master no route offers to one.
+# seeded-b, and bumps it into the lag minor, on a patch REGULAR does not list
+# and validMasterVersions does when there is one, and steps a master no route
+# offers to one.
 #
 # The prompt names the SOP's file, as the weekly cron job does. Asked for an
 # "upgrade and patch readiness audit" by name alone, the worker also picks the

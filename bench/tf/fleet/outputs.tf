@@ -28,7 +28,7 @@ output "fleet_reader_service_account" {
 }
 
 output "lagging_version" {
-  description = "The version seeded-b is pinned to this cycle: on a create the newest patch one minor behind REGULAR's default that REGULAR does not list and another route offers (else REGULAR's newest of that minor), afterwards the running version inside that minor, or the step below it (seeded_b_pin.py)."
+  description = "The version seeded-b is pinned to this cycle: on a create the newest patch one minor behind REGULAR's default that REGULAR does not list, validMasterVersions lists, and that is not newer than REGULAR's newest patch of that minor (else REGULAR's newest of that minor); afterwards the running version inside that minor, except that a patch no route offers any more steps to the newest such patch above it; or, below the lag minor, the step or bump toward it (seeded_b_pin.py)."
   value       = local.lagging_version
 }
 

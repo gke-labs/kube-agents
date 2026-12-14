@@ -3270,6 +3270,8 @@ class FixtureDrift(unittest.TestCase):
                 no_route = self.judge(with_lines([[line]]))["advice"]
                 self.assertIn("re-applied", no_route)
                 self.assertIn(health.ADVICE_FIXTURE_NO_ROUTE_APPENDED.format(roles=DRIFT_ROLE), no_route, "the re-apply clears it only when a patch to step to exists")
+                self.assertIn("validMasterVersions lists a newer patch", no_route, "the pin draws its step from the list GKE accepts for a master")
+                self.assertIn("no upper limit when REGULAR lists no patch of that minor", no_route)
         self.assertNotIn("offered by no route", self.judge(with_lines([[DRIFT_DETAIL]]))["advice"])
 
     def test_the_same_role_on_the_same_project_two_scans_running_degrades(self):
