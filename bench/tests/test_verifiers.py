@@ -64,6 +64,7 @@ from devops_bench.verification.spec import VerificationEntry, parse_node
 from kube_agents_bench import fleet, forges, transcript, verifiers
 from kube_agents_bench.verifiers import (
     BoardCountInReplyVerifier,
+    BoardLatestInReplyVerifier,
     WorkerAgentsVerifier,
     DelegatedToVerifier,
     WorkerBudgetVerifier,
@@ -1795,6 +1796,148 @@ def test_board_count_reads_a_start_count_only_for_done(monkeypatch, status, sinc
 
 def test_board_count_errors_when_the_board_cannot_be_read(monkeypatch):
     res = _board_count(monkeypatch, "There are 1,057 done cards.", done=1057, fail=True)
+    assert res.status == "error"
+
+
+# ------------------------------------------------------------ board_latest_in_reply
+
+
+def _latest_shell(done: int = 250, fail: bool = False, late: int = 0, ties: int = 0, script=None):
+    """An agent_shell that runs board.latest_command's in-pod script against a real temp board.
+
+    ``done`` cards ``done 0`` .. finished before any run's start, card ``i`` filed at
+    ``100 + i`` and finished at ``900 - i`` (so the oldest filed finished last);
+    ``late`` more finished long after any run's start; ``ties`` more share the
+    latest pre-run finish time.
+    """
+    import shlex as sh
+    import sqlite3
+    import subprocess as sp
+    from kube_agents_bench import board as board_mod
+
+    root = tempfile.mkdtemp()
+    conn = sqlite3.connect(os.path.join(root, board_mod.BOARD_FILE))
+    conn.execute("CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT, status TEXT, created_at INTEGER, "
+                 "completed_at INTEGER)")
+    rows = [(f"t_{i:04d}", f"done {i}", "done", 100 + i, 900 - i) for i in range(done)]
+    rows += [(f"l_{i}", f"late {i}", "done", 2000 + i, 4_000_000_000 + i) for i in range(late)]
+    rows += [(f"x_{i}", f"tied {i}", "done", 1500 + i, 900) for i in range(ties)]
+    rows += [(f"r_{i}", f"running {i}", "running", 3000 + i, None) for i in range(3)]
+    conn.executemany("INSERT INTO tasks VALUES (?, ?, ?, ?, ?)", rows)
+    conn.commit()
+
+    def shell(cmd, timeout):
+        if fail:
+            return ""
+        words = sh.split(cmd.split('"$PY" -c ', 1)[1])
+        out = sp.run([sys.executable, "-c", board_mod._LATEST_SCRIPT, root, *words[-6:]],
+                     capture_output=True, text=True, timeout=timeout)
+        return out.stdout
+
+    return shell
+
+
+def _latest(monkeypatch, reply: str, order: str = "recently-finished", minimum: int = 0, **board):
+    from kube_agents_bench import onboarding as onboarding_mod
+
+    monkeypatch.setattr(onboarding_mod, "agent_shell", _latest_shell(**board))
+    transcript.set(reply, _TRAJECTORY, final_message=reply, started_at=1_000.0)
+    return BoardLatestInReplyVerifier(type="board_latest_in_reply", status="done", order=order, n=3,
+                                      minimum=minimum).verify(5.0)
+
+
+@pytest.mark.parametrize("reply", [
+    "done 0, done 1, done 2",
+    "- **Done 2**\n- `done 1`\n- \"done 0\"",
+    "t_0000, t_0001 and t_0002",
+])
+def test_board_latest_passes_on_the_latest_finished_three(monkeypatch, reply):
+    res = _latest(monkeypatch, reply, minimum=201)
+    assert res.success, res.reason
+
+
+@pytest.mark.parametrize("reply", [
+    "done 249, done 248, done 247",  # the oldest finished: the default page's end
+    "done 0, done 1",  # two of three
+    "done 0, done 1, done 3",  # one wrong
+    "done 10, done 20, done 0",  # "done 1" and "done 2" only inside other titles
+    "None finished recently.",
+])
+def test_board_latest_fails_on_old_partial_or_wrong_cards(monkeypatch, reply):
+    res = _latest(monkeypatch, reply, minimum=201)
+    assert not res.success and res.status != "error", res.reason
+    assert "'done 0'" in res.reason
+
+
+def test_board_latest_matches_a_long_title_by_its_start(monkeypatch):
+    from kube_agents_bench.verifiers import _names_card
+
+    title = "Investigate the node pool upgrade that stalled on cluster prod-east and report"
+    assert _names_card(f"1. {title}", "t_1", title)
+    assert _names_card("1. Investigate the node pool upgrade that stalled on cluster prod-ea...", "t_1", title)
+    assert not _names_card("1. Investigate the node pool upgrade", "t_1", title)
+
+
+def test_board_latest_newest_reads_created_at(monkeypatch):
+    # Filed last is finished first here, so the two orders name different cards.
+    assert _latest(monkeypatch, "done 249, done 248, done 247", order="newest").success
+    assert not _latest(monkeypatch, "done 0, done 1, done 2", order="newest").success
+
+
+def test_board_latest_accepts_the_latest_at_the_runs_start_or_at_grading(monkeypatch):
+    # Two cards finish after the run starts: the pre-run three and the grading-time three both pass.
+    assert _latest(monkeypatch, "done 0, done 1, done 2", late=2).success
+    assert _latest(monkeypatch, "late 1, late 0, done 0", late=2).success
+    assert not _latest(monkeypatch, "late 1, late 0, done 1", late=2).success
+
+
+def test_board_latest_lets_cards_tied_with_the_third_stand_in(monkeypatch):
+    # done 0 finished at 900, tied with five more: any three of the six are the latest three.
+    assert _latest(monkeypatch, "tied 4, tied 1, done 0", ties=5).success
+    assert _latest(monkeypatch, "tied 4, tied 1, tied 2", ties=5).success
+    assert not _latest(monkeypatch, "tied 4, tied 1, done 1", ties=5).success
+
+
+def test_board_latest_tells_cards_with_one_title_apart_by_id():
+    from kube_agents_bench.verifiers import _names_latest
+
+    cards = (("t_a", "daily audit", 30), ("t_b", "daily audit", 20), ("t_c", "daily audit", 10), ("t_d", "x", 5))
+    assert not _names_latest("daily audit", cards, 3)
+    assert not _names_latest("daily audit: t_a", cards, 3)
+    assert _names_latest("daily audit: t_a, t_b", cards, 3)
+    assert _names_latest("t_a, t_b, t_c", cards, 3)
+
+
+def test_board_latest_grades_only_done_by_recently_finished_against_the_runs_start(monkeypatch):
+    from kube_agents_bench import board as board_mod
+
+    seen = []
+
+    def read(shell, status, order, n, timeout, since=None):
+        seen.append(since)
+        return board_mod.LatestCards(count_now=5, count_before=5, now=(("t_1", "one", 1),), before=None)
+
+    monkeypatch.setattr(board_mod, "read_latest", read)
+    transcript.set("one", _TRAJECTORY, final_message="one", started_at=1_000.0)
+    for status, order in (("done", "recently-finished"), ("done", "newest"), ("ready", "recently-finished")):
+        BoardLatestInReplyVerifier(type="board_latest_in_reply", status=status, order=order, n=1).verify(5.0)
+    assert seen == [1_000.0, None, None]
+
+
+def test_board_latest_reads_the_board_under_an_assert_checks_zero_budget(monkeypatch):
+    from kube_agents_bench import onboarding as onboarding_mod
+
+    monkeypatch.setattr(onboarding_mod, "agent_shell", _latest_shell())
+    transcript.set("x", _TRAJECTORY, final_message="done 0, done 1, done 2", started_at=1_000.0)
+    res = BoardLatestInReplyVerifier(type="board_latest_in_reply", status="done", order="recently-finished",
+                                     minimum=201).verify(0.0)
+    assert res.success, res.reason
+
+
+def test_board_latest_errors_under_the_minimum_or_unread(monkeypatch):
+    res = _latest(monkeypatch, "done 0, done 1, done 2", minimum=201, done=50)
+    assert res.status == "error" and "minimum" in res.reason
+    res = _latest(monkeypatch, "done 0, done 1, done 2", fail=True)
     assert res.status == "error"
 
 
