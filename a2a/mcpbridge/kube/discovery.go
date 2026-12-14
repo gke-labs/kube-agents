@@ -32,6 +32,9 @@ const (
 	maxDiscoveryWorkers      = 8
 	crdAbsPathPlatformAgents = "/apis/kubeagents.x-k8s.io/v1alpha1/platformagents"
 	crdAbsPathAgentProfiles  = "/apis/kubeagents.x-k8s.io/v1alpha1/agentprofiles"
+	// mcpServerDefaultRelease is the release where the operator began rendering the MCP server by default.
+	mcpServerDefaultRelease  = "0.37.0"
+	mcpServerMissingGuideURL = "https://gke-labs.github.io/kube-agents/install/mcp/#connected-to-the-install-but-the-server-is-missing"
 )
 
 var errEmptyMCPToken = errors.New("empty token in Secret")
@@ -196,6 +199,9 @@ func DiscoverDeployments(ctx context.Context, kubeContextFilter string) ([]mcpbr
 		if all[i].Ready != all[j].Ready {
 			return all[i].Ready
 		}
+		if all[i].IsMCPServerMissing() != all[j].IsMCPServerMissing() {
+			return !all[i].IsMCPServerMissing()
+		}
 		if all[i].Name != all[j].Name {
 			return all[i].Name < all[j].Name
 		}
@@ -303,6 +309,9 @@ func probeKubeContext(ctx context.Context, kubeCtx string) ([]mcpbridge.Deployme
 			helmChart = strings.TrimSpace(item.Metadata.Labels["helm.sh/chart"])
 		}
 
+		mcpService := paName + mcpbridge.MCPServiceSuffix
+		mcpServerMissing, mcpServerUnknown := probeMCPServerPresence(ctx, clientset, ns, mcpService)
+
 		prof := mcpbridge.DeploymentProfile{
 			Name:                 alias,
 			KubeContext:          kubeCtx,
@@ -316,13 +325,15 @@ func probeKubeContext(ctx context.Context, kubeCtx string) ([]mcpbridge.Deployme
 			Location:             item.Spec.Harness.Location,
 			GitHubRepo:           item.Spec.Integration.GitHub.GitRepo,
 			ChatPlatform:         chatPlat,
-			MCPService:           paName + mcpbridge.MCPServiceSuffix,
+			MCPService:           mcpService,
 			MCPPort:              mcpbridge.DefaultMCPPort,
 			TokenSecretName:      paName + mcpbridge.MCPTokenSecretSuffix,
 			Ready:                ready,
 			StatusMessage:        statusMsg,
 			AgentProfiles:        profilesByNS[ns],
 			AgentProfilesUnknown: profilesUnknown,
+			MCPServerMissing:     mcpServerMissing,
+			MCPServerUnknown:     mcpServerUnknown,
 			ClustersMonitored:    item.Status.Usage.ClustersMonitored,
 			ToolExecutionsTotal:  item.Status.Usage.ToolExecutionsTotal,
 			RemediationsProposed: item.Status.Usage.RemediationsProposedTotal,
@@ -332,6 +343,25 @@ func probeKubeContext(ctx context.Context, kubeCtx string) ([]mcpbridge.Deployme
 		discovered = append(discovered, prof)
 	}
 	return discovered, nil
+}
+
+// probeMCPServerPresence checks whether the install's <agent>-a2a-mcp Service exists.
+// Only NotFound marks the server as missing; forbidden, timeout, or any other error
+// leaves it unknown so RBAC without Service get never falsely flags an install.
+func probeMCPServerPresence(ctx context.Context, clientset kubernetes.Interface, namespace, service string) (missing, unknown bool) {
+	if namespace == "" || service == "" {
+		return false, true
+	}
+	svcCtx, cancel := context.WithTimeout(ctx, contextProbeTimeout)
+	defer cancel()
+	_, err := clientset.CoreV1().Services(namespace).Get(svcCtx, service, metav1.GetOptions{})
+	if err == nil {
+		return false, false
+	}
+	if apierrors.IsNotFound(err) {
+		return true, false
+	}
+	return false, true
 }
 
 func describeAPIError(err error, body []byte) string {
@@ -374,6 +404,10 @@ func PopulateDeploymentCredentials(ctx context.Context, prof *mcpbridge.Deployme
 	}
 	secret, err := clientset.CoreV1().Secrets(prof.Namespace).Get(fetchCtx, secretName, metav1.GetOptions{})
 	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return fmt.Errorf("install does not run the MCP server (Secret %s/%s: %w): upgrade to %s or later with operator.mcpServer.enabled not set to false; see %s",
+				prof.Namespace, secretName, err, mcpServerDefaultRelease, mcpServerMissingGuideURL)
+		}
 		return fmt.Errorf("fetching MCP token Secret %s/%s: %w", prof.Namespace, secretName, err)
 	}
 	raw, ok := secret.Data[mcpbridge.MCPTokenSecretKey]

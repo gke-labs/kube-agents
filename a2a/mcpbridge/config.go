@@ -93,7 +93,13 @@ type DeploymentProfile struct {
 	AgentProfiles   []string `json:"agentProfiles,omitempty"`
 	// AgentProfilesUnknown marks a discovered profile whose AgentProfile list could not be
 	// read (RBAC, timeout), so an empty AgentProfiles is not "none" and the saved list stays.
-	AgentProfilesUnknown bool             `json:"-"`
+	AgentProfilesUnknown bool `json:"-"`
+	// MCPServerMissing records that discovery got NotFound for the install's <agent>-a2a-mcp
+	// Service, meaning the install does not run the in-cluster MCP server.
+	MCPServerMissing bool `json:"mcpServerMissing,omitempty"`
+	// MCPServerUnknown marks a discovered profile whose <agent>-a2a-mcp Service check failed
+	// with a non-NotFound error (RBAC forbidden, timeout), so an earlier MCPServerMissing stays.
+	MCPServerUnknown     bool             `json:"-"`
 	ActiveSessionPods    []SessionPodInfo `json:"activeSessionPods,omitempty"`
 	SessionPodsProbedAt  time.Time        `json:"sessionPodsProbedAt,omitempty"`
 	ClustersMonitored    int              `json:"clustersMonitored,omitempty"`
@@ -535,6 +541,9 @@ func (s *ConfigStore) upsertDeploymentsLocked(profiles []DeploymentProfile) {
 			if len(p.AgentProfiles) == 0 && len(existing.AgentProfiles) > 0 && (!freshDiscovery || p.AgentProfilesUnknown) {
 				p.AgentProfiles = append([]string(nil), existing.AgentProfiles...)
 			}
+			if !p.MCPServerMissing && existing.MCPServerMissing && (!freshDiscovery || p.MCPServerUnknown) {
+				p.MCPServerMissing = true
+			}
 			if p.SessionPodsProbedAt.IsZero() && !existing.SessionPodsProbedAt.IsZero() {
 				p.ActiveSessionPods = append([]SessionPodInfo(nil), existing.ActiveSessionPods...)
 				p.SessionPodsProbedAt = existing.SessionPodsProbedAt
@@ -564,6 +573,7 @@ func (s *ConfigStore) upsertDeploymentsLocked(profiles []DeploymentProfile) {
 		// Never persist in-memory tokens on the stored profile copy.
 		p.MCPToken = ""
 		p.AgentProfilesUnknown = false
+		p.MCPServerUnknown = false
 		s.cfg.Deployments[key] = p
 	}
 	if s.cfg.ActiveDeployment != "" {
@@ -711,6 +721,7 @@ func (s *ConfigStore) sortedDeploymentKeysLocked(match func(string, DeploymentPr
 func (s *ConfigStore) markDeploymentConnectedLocked(name string, p DeploymentProfile) DeploymentProfile {
 	token := p.MCPToken
 	p.LastConnectedAt = time.Now().UTC()
+	p.MCPServerMissing = false
 	p.MCPToken = ""
 	s.cfg.Deployments[name] = p
 	s.cfg.ActiveDeployment = name

@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/gke-labs/kube-agents/a2a/mcpbridge"
@@ -77,6 +78,15 @@ func TestDiscoverDeploymentsAndCredentials(t *testing.T) {
 							"clusterRef": map[string]any{"cluster": testClusterName},
 						},
 					},
+				},
+			})
+		case fmt.Sprintf("/api/v1/namespaces/%s/services/%s%s", testNamespace, testPAName, mcpbridge.MCPServiceSuffix):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"apiVersion": "v1",
+				"kind":       "Service",
+				"metadata": map[string]any{
+					"name":      testPAName + mcpbridge.MCPServiceSuffix,
+					"namespace": testNamespace,
 				},
 			})
 		case fmt.Sprintf("/api/v1/namespaces/%s/secrets/%s%s", testNamespace, testPAName, mcpbridge.MCPTokenSecretSuffix):
@@ -175,6 +185,9 @@ current-context: %s
 	}
 	if p.MCPService != testPAName+mcpbridge.MCPServiceSuffix || p.MCPPort != mcpbridge.DefaultMCPPort || p.TokenSecretName != testPAName+mcpbridge.MCPTokenSecretSuffix {
 		t.Errorf("unexpected MCP target metadata: service=%q port=%d secret=%q", p.MCPService, p.MCPPort, p.TokenSecretName)
+	}
+	if p.MCPServerMissing || p.MCPServerUnknown {
+		t.Errorf("expected MCP server present when Service exists, got missing=%v unknown=%v", p.MCPServerMissing, p.MCPServerUnknown)
 	}
 	if len(p.AgentProfiles) != 1 || p.AgentProfiles[0] != "default" {
 		t.Errorf("expected only interactive AgentProfile 'default', got %v", p.AgentProfiles)
@@ -362,5 +375,213 @@ func TestProbeSkipsTheAgentProfileListWhenNoPlatformAgentExists(t *testing.T) {
 	}
 	if n := profileLists.Load(); n != 0 {
 		t.Fatalf("the probe listed AgentProfiles %d time(s) in a context with no PlatformAgent", n)
+	}
+}
+
+func TestPopulateDeploymentCredentialsMissingSecretExplainsHowToEnableMCPServer(t *testing.T) {
+	secretName := testPAName + mcpbridge.MCPTokenSecretSuffix
+	secretPath := fmt.Sprintf("/api/v1/namespaces/%s/secrets/%s", testNamespace, secretName)
+
+	notFoundSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != secretPath {
+			t.Errorf("unexpected request path %q, want %q", r.URL.Path, secretPath)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = fmt.Fprintf(w, `{"kind":"Status","apiVersion":"v1","status":"Failure","message":"secrets %q not found","reason":"NotFound","code":404}`, secretName)
+	}))
+	defer notFoundSrv.Close()
+
+	forbiddenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != secretPath {
+			t.Errorf("unexpected request path %q, want %q", r.URL.Path, secretPath)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = fmt.Fprintf(w, `{"kind":"Status","apiVersion":"v1","status":"Failure","message":"secrets %q is forbidden","reason":"Forbidden","code":403}`, secretName)
+	}))
+	defer forbiddenSrv.Close()
+
+	kc := fmt.Sprintf(`apiVersion: v1
+kind: Config
+clusters:
+- name: missing
+  cluster:
+    server: %s
+- name: forbidden
+  cluster:
+    server: %s
+contexts:
+- name: ctx-missing
+  context:
+    cluster: missing
+- name: ctx-forbidden
+  context:
+    cluster: forbidden
+current-context: ctx-missing
+`, notFoundSrv.URL, forbiddenSrv.URL)
+	kcPath := filepath.Join(t.TempDir(), "kubeconfig")
+	if err := os.WriteFile(kcPath, []byte(kc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KUBECONFIG", kcPath)
+
+	missingProf := mcpbridge.DeploymentProfile{
+		Name:              testClusterName,
+		KubeContext:       "ctx-missing",
+		Namespace:         testNamespace,
+		PlatformAgentName: testPAName,
+		TokenSecretName:   secretName,
+	}
+	err := PopulateDeploymentCredentials(context.Background(), &missingProf)
+	if err == nil {
+		t.Fatal("PopulateDeploymentCredentials(NotFound) = nil; want error")
+	}
+	if !apierrors.IsNotFound(err) {
+		t.Errorf("PopulateDeploymentCredentials(NotFound) err = %v; want wrapped NotFound", err)
+	}
+	for _, want := range []string{
+		"install does not run the MCP server",
+		testNamespace + "/" + secretName,
+		"0.37.0",
+		"operator.mcpServer.enabled",
+		"https://gke-labs.github.io/kube-agents/install/mcp/#connected-to-the-install-but-the-server-is-missing",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("PopulateDeploymentCredentials(NotFound) err = %q; want substring %q", err.Error(), want)
+		}
+	}
+
+	forbiddenProf := missingProf
+	forbiddenProf.KubeContext = "ctx-forbidden"
+	err = PopulateDeploymentCredentials(context.Background(), &forbiddenProf)
+	if err == nil {
+		t.Fatal("PopulateDeploymentCredentials(Forbidden) = nil; want error")
+	}
+	if !apierrors.IsForbidden(err) {
+		t.Errorf("PopulateDeploymentCredentials(Forbidden) err = %v; want wrapped Forbidden", err)
+	}
+	if !strings.Contains(err.Error(), "fetching MCP token Secret "+testNamespace+"/"+secretName) {
+		t.Errorf("PopulateDeploymentCredentials(Forbidden) err = %q; want raw secret fetch error", err.Error())
+	}
+	if strings.Contains(err.Error(), "install does not run the MCP server") {
+		t.Errorf("PopulateDeploymentCredentials(Forbidden) err = %q; must not claim MCP server is missing", err.Error())
+	}
+}
+
+func TestDiscoverDeploymentsFlagsMissingMCPServerAndLeavesForbiddenUnknown(t *testing.T) {
+	newClusterServer := func(clusterName string, svcStatus int, secretHits *atomic.Int32) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case crdAbsPathPlatformAgents:
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"apiVersion": "kubeagents.x-k8s.io/v1alpha1",
+					"kind":       "PlatformAgentList",
+					"items": []map[string]any{
+						{
+							"metadata": map[string]any{"name": testPAName, "namespace": testNamespace},
+							"spec": map[string]any{
+								"mode":    "next",
+								"harness": map[string]any{"clusterName": clusterName},
+							},
+							"status": map[string]any{
+								"conditions": []map[string]any{
+									{"type": "Ready", "status": "True", "message": "Reconciled"},
+								},
+							},
+						},
+					},
+				})
+			case crdAbsPathAgentProfiles:
+				_, _ = w.Write([]byte(`{"items":[]}`))
+			case fmt.Sprintf("/api/v1/namespaces/%s/services/%s%s", testNamespace, testPAName, mcpbridge.MCPServiceSuffix):
+				switch svcStatus {
+				case http.StatusOK:
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"apiVersion": "v1",
+						"kind":       "Service",
+						"metadata":   map[string]any{"name": testPAName + mcpbridge.MCPServiceSuffix, "namespace": testNamespace},
+					})
+				case http.StatusNotFound:
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","message":"services not found","reason":"NotFound","code":404}`))
+				case http.StatusForbidden:
+					w.WriteHeader(http.StatusForbidden)
+					_, _ = w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","message":"services is forbidden","reason":"Forbidden","code":403}`))
+				}
+			default:
+				if strings.Contains(r.URL.Path, "/secrets/") {
+					secretHits.Add(1)
+				}
+				http.NotFound(w, r)
+			}
+		}))
+	}
+
+	var secretHits atomic.Int32
+	presentSrv := newClusterServer("z-present", http.StatusOK, &secretHits)
+	defer presentSrv.Close()
+	missingSrv := newClusterServer("a-missing", http.StatusNotFound, &secretHits)
+	defer missingSrv.Close()
+	forbiddenSrv := newClusterServer("m-forbidden", http.StatusForbidden, &secretHits)
+	defer forbiddenSrv.Close()
+
+	kc := fmt.Sprintf(`apiVersion: v1
+kind: Config
+clusters:
+- name: present
+  cluster:
+    server: %s
+- name: missing
+  cluster:
+    server: %s
+- name: forbidden
+  cluster:
+    server: %s
+contexts:
+- name: ctx-present
+  context:
+    cluster: present
+- name: ctx-missing
+  context:
+    cluster: missing
+- name: ctx-forbidden
+  context:
+    cluster: forbidden
+current-context: ctx-present
+`, presentSrv.URL, missingSrv.URL, forbiddenSrv.URL)
+	kcPath := filepath.Join(t.TempDir(), "kubeconfig")
+	if err := os.WriteFile(kcPath, []byte(kc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KUBECONFIG", kcPath)
+
+	entries, err := DiscoverDeployments(context.Background(), "")
+	if err != nil {
+		t.Fatalf("DiscoverDeployments: %v", err)
+	}
+	if got := secretHits.Load(); got != 0 {
+		t.Fatalf("DiscoverDeployments read %d Secrets, want 0", got)
+	}
+	if len(entries) != 3 {
+		t.Fatalf("got %d entries, want 3: %+v", len(entries), entries)
+	}
+	// Ready installs with a present/unknown MCP server sort ahead of a missing MCP server.
+	if entries[0].Name != "m-forbidden" || entries[1].Name != "z-present" || entries[2].Name != "a-missing" {
+		t.Errorf("unexpected order: %q, %q, %q", entries[0].Name, entries[1].Name, entries[2].Name)
+	}
+	byName := make(map[string]mcpbridge.DeploymentProfile, len(entries))
+	for _, e := range entries {
+		byName[e.Name] = e
+	}
+	if p := byName["z-present"]; p.MCPServerMissing || p.MCPServerUnknown {
+		t.Errorf("z-present: got missing=%v unknown=%v, want false, false", p.MCPServerMissing, p.MCPServerUnknown)
+	}
+	if p := byName["a-missing"]; !p.MCPServerMissing || p.MCPServerUnknown {
+		t.Errorf("a-missing: got missing=%v unknown=%v, want true, false", p.MCPServerMissing, p.MCPServerUnknown)
+	}
+	if p := byName["m-forbidden"]; p.MCPServerMissing || !p.MCPServerUnknown {
+		t.Errorf("m-forbidden: got missing=%v unknown=%v, want false, true", p.MCPServerMissing, p.MCPServerUnknown)
 	}
 }

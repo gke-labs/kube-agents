@@ -1336,6 +1336,9 @@ func (s *Server) handleDiscoverDeployments(ctx context.Context, rawArgs json.Raw
 			if all[i].Ready != all[j].Ready {
 				return all[i].Ready
 			}
+			if all[i].IsMCPServerMissing() != all[j].IsMCPServerMissing() {
+				return !all[i].IsMCPServerMissing()
+			}
 			return all[i].Name < all[j].Name
 		})
 		all = append(all, ProbeFailures(discovered)...)

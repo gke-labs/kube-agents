@@ -33,12 +33,12 @@ If they do not appear, read the `A2AMCPServer` condition on the `PlatformAgent` 
 
 The bridge acts with your kubeconfig credentials. Each person who connects needs these permissions on the install's cluster:
 
-| Permission                                                                                                | Where                  | Why                                                        |
-| --------------------------------------------------------------------------------------------------------- | ---------------------- | ---------------------------------------------------------- |
-| `list` on `platformagents.kubeagents.x-k8s.io`                                                            | Cluster-wide           | Finding the install; the bridge lists across namespaces.   |
-| `list` on `agentprofiles.kubeagents.x-k8s.io`                                                             | Cluster-wide, optional | Showing the install's profiles; without it they are blank. |
-| `get` on the Secret `<name>-a2a-mcp-token`                                                                | The install namespace  | Reading the bearer token.                                  |
-| `list` on `pods`, `create` on `pods/portforward`, and (recommended) `get` on the Service `<name>-a2a-mcp` | The install namespace  | Opening the port-forward to the server's pod.              |
+| Permission                                                                                                | Where                  | Why                                                                                                   |
+| --------------------------------------------------------------------------------------------------------- | ---------------------- | ----------------------------------------------------------------------------------------------------- |
+| `list` on `platformagents.kubeagents.x-k8s.io`                                                            | Cluster-wide           | Finding the install; the bridge lists across namespaces.                                              |
+| `list` on `agentprofiles.kubeagents.x-k8s.io`                                                             | Cluster-wide, optional | Showing the install's profiles; without it they are blank.                                            |
+| `get` on the Secret `<name>-a2a-mcp-token`                                                                | The install namespace  | Reading the bearer token.                                                                             |
+| `list` on `pods`, `create` on `pods/portforward`, and (recommended) `get` on the Service `<name>-a2a-mcp` | The install namespace  | Port-forwarding to the server pod and flagging installs without the server in `discover_deployments`. |
 
 Reading the token Secret and opening the port-forward are the access gate to the server: anyone with both can send the install messages as a console user. A Role and ClusterRole for a default install look like this; bind them to your users or group:
 
@@ -309,7 +309,7 @@ Without the `sleep`, a call against a real cluster fails with `context canceled`
 
 ### Connected to the install, but the server is missing
 
-`fetching MCP token Secret <namespace>/<name>-a2a-mcp-token: ... not found` means the MCP server is turned off on that install (`operator.mcpServer.enabled: false`, an install on a release before [the default changed](/kube-agents/install/upgrade/), or a hand-run `helm upgrade --reuse-values` from one), or the operator has not rendered it yet. `... forbidden` means your account lacks `get` on the Secret. The bridge connects to any install it finds, including ones without the server, so with several installs make sure the one it picked runs the server.
+`install does not run the MCP server (Secret <namespace>/<name>-a2a-mcp-token: ... not found)` means the MCP server is turned off on that install (`operator.mcpServer.enabled: false`, an install on a release before [the default changed](/kube-agents/install/upgrade/), or a hand-run `helm upgrade --reuse-values` from one), or the operator has not rendered it yet. `discover_deployments` also marks those installs `(no MCP server)` when your account can `get` the `<name>-a2a-mcp` Service. `fetching MCP token Secret <namespace>/<name>-a2a-mcp-token: ... forbidden` means your account lacks `get` on the Secret. The bridge connects to any install it finds, including ones without the server, so with several installs make sure the active one runs the server.
 
 ### Port-forward errors
 
