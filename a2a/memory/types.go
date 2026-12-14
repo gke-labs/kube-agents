@@ -526,6 +526,10 @@ type RecordMeta struct {
 	// takes typed ones alone (SourcesRefusal); on a shared record they're never
 	// refused, and only passing typed entries are tagged.
 	Sources RecordSources `json:"sources,omitempty" yaml:"sources,omitempty"`
+	// Intent and Phases are a plan's (plan.go). Both are decoded as written
+	// and checked by validatePlan, and are empty on every other record.
+	Intent any `json:"intent,omitempty" yaml:"intent,omitempty"`
+	Phases any `json:"phases,omitempty" yaml:"phases,omitempty"`
 }
 
 // Record is a parsed OKF decision or lesson file.
@@ -942,7 +946,13 @@ func NormalizeRepoRecords(repoID, role string, recs []Record) []Record {
 		} else {
 			cp.Meta.ID = rawID
 		}
-		cp.Meta.Status = clampRecordStatus(cp.Meta.Status, StatusProposed)
+		// A project plan keeps its status as written: indexProjectRepo
+		// validates it after this, and a clamp would turn a status a plan
+		// doesn't take into one it does. Anything else is clamped, a plan
+		// read from any other repository included.
+		if cp.Meta.Type != RecordTypePlan || normRole != RoleProject {
+			cp.Meta.Status = clampRecordStatus(cp.Meta.Status, StatusProposed)
+		}
 		seenIDs[cp.Meta.ID] = true
 		if normRole == RoleContext {
 			for i := range cp.Meta.Declares {
@@ -1150,6 +1160,9 @@ func (r Record) RenderForPR() string {
 
 // ValidateRecord checks structural validity of an OKF record.
 func ValidateRecord(r Record) []string {
+	if r.Meta.Type == RecordTypePlan {
+		return validatePlan(r)
+	}
 	var errs []string
 	if r.Meta.Type != RecordTypeDecision && r.Meta.Type != RecordTypeLesson {
 		errs = append(errs, fmt.Sprintf("type must be decision or lesson, got %q", r.Meta.Type))

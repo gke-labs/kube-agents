@@ -1107,6 +1107,52 @@ MUTATIONS: list[Mutation] = [
         "its schedule never publishes to",
     ),
     Mutation(
+        "A3-plan-valid-outside-a-project",
+        "a2a/memory/plan.go",
+        ("\tif !r.IsProject() {\n\t\terrs = append(errs, \"a plan belongs in a project repository\")", "\tif false {\n\t\terrs = append(errs, \"a plan belongs in a project repository\")"),
+        "test_A3_a_plan_is_a_project_record_alone",
+        "accept a plan from any repository -- a managed or context repository's "
+        "plan then validates, though a plan is project memory alone",
+    ),
+    Mutation(
+        "A3-plan-valid-outside-a-project-script",
+        "agents/platform/skills/decision-memory/scripts/decision_memory.py",
+        ("    if not project:\n        errs.append(\"a plan belongs in a project repository\")", "    if False:\n        errs.append(\"a plan belongs in a project repository\")"),
+        "test_A3_a_plan_is_a_project_record_alone",
+        "let decision_memory.py validate pass a plan outside a project "
+        "repository, so a person is told a plan the curator refuses is fine",
+    ),
+    Mutation(
+        "A3-plan-read-by-the-shared-loader",
+        "a2a/memory/types.go",
+        ('for _, leaf := range []string{"decision", "lesson", "decisions", "lessons"} {\n\t\t\taddSub(', 'for _, leaf := range []string{"decision", "lesson", "decisions", "lessons", "plan"} {\n\t\t\taddSub('),
+        "test_A3_a_plan_is_a_project_record_alone",
+        "read knowledge/plan in the shared loader -- every shared path then "
+        "loads plans, the managed repository's included",
+    ),
+    Mutation(
+        "A3-plan-indexed-unvalidated",
+        "a2a/memory/curator.go",
+        ("\t\tif r.Meta.Type != RecordTypePlan || len(ValidateRecord(r)) != 0 {", "\t\tif r.Meta.Type != RecordTypePlan {"),
+        "test_A3_a_plan_is_a_project_record_alone",
+        "index every plan the project repository holds, valid or not",
+    ),
+    Mutation(
+        "A3-plan-gate-kind-open",
+        "a2a/memory/plan.go",
+        ("\tdefault:\n\t\terrs = append(errs, fmt.Sprintf(\"%s.kind must be one of", "\tdefault:\n\t\t_ = append(errs, fmt.Sprintf(\"%s.kind must be one of"),
+        "test_A3_a_plan_is_a_project_record_alone",
+        "accept any gate kind -- a gate can then wait on evidence the weekly "
+        "review can't read",
+    ),
+    Mutation(
+        "A3-plan-gate-kind-open-script",
+        "agents/platform/skills/decision-memory/scripts/decision_memory.py",
+        ("    if reads is None:\n        errs.append(", "    if reads is None:\n        (errs + []).append("),
+        "test_A3_a_plan_is_a_project_record_alone",
+        "let decision_memory.py validate pass a gate kind outside the closed set",
+    ),
+    Mutation(
         "A3-project-any-profile",
         "agents/platform/scripts/credential_proxy.py",
         ("    if not isinstance(profile, str) or profile.strip() != want:\n        return RULE_PROJECT_NOT_PLANNER\n",
@@ -1271,7 +1317,7 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-project-refusal-logs-free-text-id",
         "a2a/memory/curator.go",
-        ("\tif reRecordID.MatchString(r.Meta.ID) {\n\t\treturn r.Meta.ID\n\t}\n\treturn \"\"\n",
+        ("\tif isRecordOrPlanID(r.Meta.ID) {\n\t\treturn r.Meta.ID\n\t}\n\treturn \"\"\n",
          "\treturn r.Meta.ID\n"),
         "test_A3_project_memory_lives_in_its_own_bank",
         "log the refused file's id as written, since it is only an id -- a "

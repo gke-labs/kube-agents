@@ -2372,3 +2372,49 @@ class CuratorOffRecallTests(unittest.TestCase):
 if __name__ == "__main__":
     unittest.main()
 
+
+
+class TestPlanRecordsMatchTheSharedRows(unittest.TestCase):
+    """tests/data/plan_records.json, which the curator runs too
+    (a2a/memory/plan_test.go): validate passes a file in a plan directory
+    exactly when the curator would index it."""
+
+    @staticmethod
+    def _rows():
+        path = Path(__file__).resolve().parents[5] / "tests" / "data" / "plan_records.json"
+        return json.loads(path.read_text(encoding="utf-8"))["cases"]
+
+    def _validate(self, text, project):
+        with tempfile.TemporaryDirectory() as tmp:
+            plan_dir = Path(tmp) / "knowledge" / "plan"
+            plan_dir.mkdir(parents=True)
+            (plan_dir / "PLN-2026-014.md").write_text(text, encoding="utf-8")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = dm.main(["--repo", tmp, "validate", *(["--project"] if project else [])])
+            return rc, json.loads(buf.getvalue())
+
+    def test_every_row(self):
+        rows = self._rows()
+        self.assertGreater(len(rows), 40)
+        for row in rows:
+            with self.subTest(row=row["name"]):
+                rc, out = self._validate(row["text"], row["project"])
+                self.assertEqual(out["records"], 1, out)
+                self.assertEqual(rc == 0, row["valid"], out)
+
+    def test_a_plan_outside_a_plan_directory_is_not_read_as_one(self):
+        # The shared loaders skip a plan, as the curator's do; only the plan
+        # directories are read for one.
+        with tempfile.TemporaryDirectory() as tmp:
+            decision_dir = Path(tmp) / "knowledge" / "decision"
+            decision_dir.mkdir(parents=True)
+            (decision_dir / "PLN-2026-014.md").write_text(self._rows()[0]["text"], encoding="utf-8")
+            self.assertEqual(dm.load_records(Path(tmp)), [])
+            self.assertEqual(dm.load_plan_records(Path(tmp)), [])
+
+    def test_an_intent_yaml_root_moves_the_plan_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / ".kube-agents").mkdir()
+            (Path(tmp) / ".kube-agents" / "intent.yaml").write_text("paths: [docs/memory/decisions]\n", encoding="utf-8")
+            self.assertEqual(dm._plan_record_dirs(Path(tmp)), ["docs/memory/plan", "docs/memory/plans"])
