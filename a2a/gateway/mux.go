@@ -423,6 +423,28 @@ func (m *MultiAdapter) TaskStarted(conversation, taskID string) {
 	}
 }
 
+// ObservesHandOffs and TaskHandedOff go to the backend that owns the
+// conversation's prefix, when it is a HandOffObserver; one that isn't
+// takes no mark, as it would alone.
+func (m *MultiAdapter) ObservesHandOffs(conversation string) bool {
+	a, err := m.pick(conversation)
+	if err != nil {
+		return false
+	}
+	observer, ok := a.(HandOffObserver)
+	return ok && observer.ObservesHandOffs(conversation)
+}
+
+func (m *MultiAdapter) TaskHandedOff(conversation, taskID string) {
+	a, err := m.pick(conversation)
+	if err != nil {
+		return
+	}
+	if observer, ok := a.(HandOffObserver); ok {
+		observer.TaskHandedOff(conversation, taskID)
+	}
+}
+
 func (m *MultiAdapter) TaskTerminal(conversation, taskID string, state lib.TaskState, source TerminalSource, reason string) {
 	if observer, ok := m.observerFor(conversation); ok {
 		observer.TaskTerminal(conversation, taskID, state, source, reason)

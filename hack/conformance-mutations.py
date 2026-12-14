@@ -559,6 +559,41 @@ MUTATIONS: list[Mutation] = [
         "caller with no task, so a stale credential degrades instead of failing",
     ),
     Mutation(
+        "A3-unattended-permit-on-a-label-text-forge",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if forge.text_sets_labels is not False:\n", "    if False:\n"),
+        "test_A3_the_forge_rule_refuses_the_unattended_write_permit_where_text_can_set_a_label",
+        "drop the label question from the forge rule of the unattended permit, "
+        "as a rule would that takes each adapter of the image for the same kind "
+        "of forge",
+    ),
+    Mutation(
+        "A3-unattended-permit-with-a-label-answer-that-is-no-plain-no",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if forge.text_sets_labels is not False:\n", "    if forge.text_sets_labels:\n"),
+        "test_A3_the_forge_rule_refuses_the_unattended_write_permit_where_text_can_set_a_label",
+        "read the label answer of a forge for its truth, the usual form of such "
+        "a test. An adapter whose answer is absent or empty then passes as one "
+        "that says no",
+    ),
+    Mutation(
+        "A3-unattended-permit-for-an-unknown-forge-kind",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if type(forge) not in providers.AVAILABLE:\n", "    if False:\n"),
+        "test_A3_the_forge_rule_refuses_the_unattended_write_permit_for_a_forge_kind_it_does_not_know",
+        "leave the kind of the forge to the label question alone. A stub for a "
+        "host with no credential has the base class's answer to it, and passes",
+    ),
+    Mutation(
+        "A3-unattended-permit-for-a-subclass-of-a-known-forge",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if type(forge) not in providers.AVAILABLE:\n", "    if not isinstance(forge, providers.AVAILABLE):\n"),
+        "test_A3_the_forge_rule_refuses_the_unattended_write_permit_for_a_forge_kind_it_does_not_know",
+        "test the forge with isinstance, the usual form of a class test. A "
+        "subclass of an adapter then counts as the adapter, with its own answer "
+        "to the label question",
+    ),
+    Mutation(
         "A3-task-credential-key-untrusted",
         "agents/platform/scripts/task_credential.py",
         ("    public = keys.get(issuer)\n",
@@ -1447,7 +1482,7 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-browser-reads-the-project-query",
         "k8s-operator/internal/controller/platformagent_a2a_identities.go",
-        ("\t\tdeny = append(deny, a2aMemorySubjects)\n", "\t\tdeny = deny[:len(deny):len(deny)]\n"),
+        ("\t\tdeny = append(deny, a2aMemorySubjects, a2aCuratorOutcomesSubject)\n", "\t\tdeny = deny[:len(deny):len(deny)]\n"),
         "test_A3_no_browser_reads_the_project_query",
         "drop the project query from the browsers' deny list -- web's static "
         "password then reads every planner query that crosses into APP",
@@ -1455,7 +1490,7 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-browser-memory-deny-narrowed",
         "k8s-operator/internal/controller/platformagent_a2a_identities.go",
-        ("\t\tdeny = append(deny, a2aMemorySubjects)\n", "\t\tdeny = append(deny, a2aMemoryProjectSubject)\n"),
+        ("\t\tdeny = append(deny, a2aMemorySubjects, a2aCuratorOutcomesSubject)\n", "\t\tdeny = append(deny, a2aMemoryProjectSubject, a2aCuratorOutcomesSubject)\n"),
         "test_A3_no_browser_reads_a_memory_subject",
         "deny the project query alone, since it is the one that crosses into "
         "APP -- so the browsers' a2a.> still reaches the shared query and its replies",
@@ -1463,8 +1498,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-browser-memory-deny-unswitched",
         "k8s-operator/internal/controller/platformagent_a2a_identities.go",
-        ("\tif a2aCuratorEnabled() {\n\t\tdeny = append(deny, a2aMemorySubjects)\n\t}\n",
-         "\tdeny = append(deny, a2aMemorySubjects)\n"),
+        ("\tif a2aCuratorEnabled() {\n\t\tdeny = append(deny, a2aMemorySubjects, a2aCuratorOutcomesSubject)\n\t}\n",
+         "\tdeny = append(deny, a2aMemorySubjects, a2aCuratorOutcomesSubject)\n"),
         "test_A3_no_browser_reads_a_memory_subject",
         "deny the memory subjects on every install, since nothing publishes there "
         "without the curator -- so every curator-off install's bus rolls for nothing",
@@ -1476,6 +1511,14 @@ MUTATIONS: list[Mutation] = [
         "test_A3_no_browser_reads_a_memory_subject",
         "match one token under a2a.memory, which looks the same -- so the "
         "replies under a2a.memory.reply.> stay readable",
+    ),
+    Mutation(
+        "A3-browser-reads-the-curator-outcomes",
+        "k8s-operator/internal/controller/platformagent_a2a_identities.go",
+        ("\t\tdeny = append(deny, a2aMemorySubjects, a2aCuratorOutcomesSubject)\n", "\t\tdeny = append(deny, a2aMemorySubjects)\n"),
+        "test_A3_no_browser_reads_the_curator_outcomes",
+        "leave the outcome topic to the browsers, since it is an agent topic "
+        "like the others -- so web's a2a.> reads every curator outcome",
     ),
     Mutation(
         "A3-project-switch-spelled-apart",
@@ -2042,8 +2085,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-relay-strip-reads-one-letter-case",
         "agents/platform/scripts/credential_proxy.py",
-        ('    return api_relay_query_key(pair).lower() in API_RELAY_STRIPPED_QUERY_KEYS\n',
-         '    return api_relay_query_key(pair) in API_RELAY_STRIPPED_QUERY_KEYS\n'),
+        ('            if decoded_key.lower() not in keys:\n',
+         '            if decoded_key not in keys:\n'),
         "test_A3_the_relay_strip_reads_a_credential_key_in_each_form_the_profile_check_reads",
         "compare a query key in the letter case of the caller, so `KEY=` "
         "reaches the upstream beside the broker's credential",
@@ -2051,8 +2094,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-relay-strip-splits-at-the-ampersand-only",
         "agents/platform/scripts/credential_proxy.py",
-        ('        staying = [piece for piece in pair.split(API_RELAY_QUERY_PIECE_SEPARATOR) if not _is_stripped_query_key(piece)]\n',
-         '        staying = [] if _is_stripped_query_key(pair) else [pair]\n'),
+        ('        for piece in pair.split(API_RELAY_QUERY_PIECE_SEPARATOR):\n',
+         '        for piece in [pair]:\n'),
         "test_A3_the_relay_strip_reads_a_credential_key_in_each_form_the_profile_check_reads",
         "read one key in each `&` pair, so a credential key behind a `;` "
         "stays in the query that the relay forwards",
@@ -5616,6 +5659,142 @@ Mutation(
         "save an end the scrub changed, under a Saved verbatim line that is no longer true",
     ),
     Mutation(
+        'A4-text-file-any-directory',
+        'a2a/worker-adapter/delegatetaskfile.go',
+        ('filepath.Dir(path) != dir ||',
+         'false ||'),
+        'test_A4_a_delegate_calls_text_file_reads_only_the_task_directory',
+        'read a text_file from any directory, so a call can name a mounted credential',
+    ),
+    Mutation(
+        'A4-text-file-unclean-path',
+        'a2a/worker-adapter/delegatetaskfile.go',
+        ('filepath.Clean(path) != path ||',
+         'false ||'),
+        'test_A4_a_delegate_calls_text_file_reads_only_the_task_directory',
+        'accept a text_file path with .. in it',
+    ),
+    Mutation(
+        'A4-text-file-any-name',
+        'a2a/worker-adapter/delegatetaskfile.go',
+        ('|| !delegateTaskFileName.MatchString(name) {',
+         '{'),
+        'test_A4_a_delegate_calls_text_file_reads_only_the_task_directory',
+        'read a text_file of any name in the directory',
+    ),
+    Mutation(
+        'A4-text-file-reader-creates-dir',
+        'a2a/worker-adapter/delegatetaskfile.go',
+        ('openPrivateDir(dir, false)',
+         'openPrivateDir(dir, true)'),
+        'test_A4_a_delegate_calls_text_file_reads_only_the_task_directory',
+        'let the reader create the task directory it reads from',
+    ),
+    Mutation(
+        'A4-text-file-follows-symlink',
+        'a2a/worker-adapter/delegatetaskfile.go',
+        ('unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK',
+         'unix.O_RDONLY|unix.O_NONBLOCK'),
+        'test_A4_a_delegate_calls_text_file_reads_only_the_task_directory',
+        'open a text_file through a symlink planted in the directory',
+    ),
+    Mutation(
+        'A4-text-file-any-kind',
+        'a2a/worker-adapter/delegatetaskfile.go',
+        ('st.Mode&unix.S_IFMT != unix.S_IFREG || ',
+         ''),
+        'test_A4_a_delegate_calls_text_file_reads_only_the_task_directory',
+        'read a text_file that is a device or a fifo',
+    ),
+    Mutation(
+        'A4-text-file-any-owner',
+        'a2a/worker-adapter/delegatetaskfile.go',
+        (' || int(st.Uid) != os.Geteuid()',
+         ''),
+        'test_A4_a_delegate_calls_text_file_reads_only_the_task_directory',
+        'read a text_file another user put in the directory',
+    ),
+    Mutation(
+        'A4-text-file-hard-link',
+        'a2a/worker-adapter/delegatetaskfile.go',
+        (' || st.Nlink != 1',
+         ''),
+        'test_A4_a_delegate_calls_text_file_reads_only_the_task_directory',
+        'read a text_file hard-linked to another of the worker\'s files',
+    ),
+    Mutation(
+        'A4-task-dir-shared-across-turns',
+        'a2a/worker-adapter/adapter.go',
+        ('turnDelegateTaskDir(cfg.SessionReuse)',
+         'turnDelegateTaskDir(false)'),
+        'test_A4_a_delegate_calls_text_file_reads_only_the_task_directory',
+        'give every turn of a reused pod the same task directory, so a turn can send an earlier requester\'s task file',
+    ),
+    Mutation(
+        'A4-text-file-unbounded-read',
+        'a2a/worker-adapter/delegatetaskfile.go',
+        ('io.ReadAll(io.LimitReader(r, lib.DelegateTextCap+1))',
+         'io.ReadAll(r)'),
+        'test_A4_a_delegate_calls_text_file_reads_only_the_task_directory',
+        'read a text_file whole, whatever its size',
+    ),
+    Mutation(
+        'A4-text-file-cut-not-refused',
+        'a2a/worker-adapter/delegatetaskfile.go',
+        ('return data, len(data) > lib.DelegateTextCap, nil',
+         'return data, false, nil'),
+        'test_A4_a_delegate_calls_text_file_reads_only_the_task_directory',
+        'send a file past the delegation cap cut short instead of refusing it',
+    ),
+    Mutation(
+        'A4-text-file-both-accepted',
+        'a2a/worker-adapter/delegatetaskfile.go',
+        ('if inline != "" {\n\t\t\treturn "", errors.New(refuseTextAndFile)',
+         'if false {\n\t\t\treturn "", errors.New(refuseTextAndFile)'),
+        'test_A4_a_delegate_calls_text_file_reads_only_the_task_directory',
+        'accept text and text_file together, the file silently winning',
+    ),
+    Mutation(
+        'A4-task-dir-follows-symlink',
+        'a2a/worker-adapter/delegationfiles.go',
+        ('unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC',
+         'unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC'),
+        'test_A4_a_delegate_calls_text_file_reads_only_the_task_directory',
+        'reach the task directory through a symlinked component',
+    ),
+    Mutation(
+        'A4-task-dir-created-by-reader',
+        'a2a/worker-adapter/delegationfiles.go',
+        ('if create && errors.Is(err, unix.ENOENT)',
+         'if errors.Is(err, unix.ENOENT)'),
+        'test_A4_a_delegate_calls_text_file_reads_only_the_task_directory',
+        "create the directory whenever it is missing, the reader's call included",
+    ),
+    Mutation(
+        'A4-task-dir-shared',
+        'a2a/worker-adapter/delegationfiles.go',
+        ('st.Mode&0o077 != 0',
+         'false'),
+        'test_A4_a_delegate_calls_text_file_reads_only_the_task_directory',
+        'use a task directory another user can write to',
+    ),
+    Mutation(
+        'A4-delegate-forwards-before-expanding',
+        'a2a/worker-adapter/mcp.go',
+        ('reply, err := forwardDelegate(socketPath, req)',
+         'reply, err := forwardDelegate(socketPath, lib.DelegateRequest{Addressee: p.Arguments.Addressee, Text: p.Arguments.Text, Parameters: p.Arguments.Parameters})'),
+        'test_A4_a_delegate_calls_text_file_reads_only_the_task_directory',
+        'forward the call as the model sent it, ignoring the expansion',
+    ),
+    Mutation(
+        'A4-delegate-forwards-a-refused-call',
+        'a2a/worker-adapter/mcp.go',
+        ('return toolText(err.Error(), true)',
+         '_ = toolText(err.Error(), true)'),
+        'test_A4_a_delegate_calls_text_file_reads_only_the_task_directory',
+        'log a text_file refusal and forward the call anyway',
+    ),
+    Mutation(
         "A3-run-claims-reassigned-before-mint",
         "a2a/gateway/gateway.go",
         ("\tclaims := g.runClaimsFor(ts)\n",
@@ -6410,7 +6589,7 @@ Mutation(
     Mutation(
         "A3-web-console-bus-reads-the-bus",
         "a2a/authcallout/testdata/rendered-identity-map.json",
-        ('        "subscribe": [\n          "_INBOX.web-console.>"\n', '        "subscribe": [\n          "a2a.>",\n          "_INBOX.web-console.>"\n'),
+        ('        "subscribe": [\n          "a2a.console.reply.>",\n', '        "subscribe": [\n          "a2a.>",\n          "a2a.console.reply.>",\n'),
         "test_A3_the_web_console_principal_holds_a_turn_a_read_request_and_its_inbox_alone",
         "let the web console server subscribe a2a.>, since the retired console "
         "read the bus directly -- it then reads every task off the bus instead "
@@ -6427,11 +6606,65 @@ Mutation(
     Mutation(
         "A3-console-read-route-visible-to-a2a-readers",
         "k8s-operator/internal/controller/platformagent_a2a_identities.go",
-        ('a2aDispatchStopPrefix + ">", a2aConsoleReadSubjects}', 'a2aDispatchStopPrefix + ">"}'),
+        ('a2aDispatchStopPrefix + ">", a2aConsoleSubjects}', 'a2aDispatchStopPrefix + ">"}'),
         "test_A3_no_a2a_reader_sees_a_console_read_request",
         "drop the read route from the browsers' deny list, since they never "
         "publish there -- every a2a.> reader, console-mcp included, then "
         "receives each person's login token",
+    ),
+    Mutation(
+        "A3-console-read-any-owner",
+        "a2a/gateway/console_read.go",
+        ("rec != nil && rec.Owner != nil && *rec.Owner == person && strings.HasPrefix(rec.Key, consoleKeyPrefix)",
+         "rec != nil && rec.Owner != nil && strings.HasPrefix(rec.Key, consoleKeyPrefix)"),
+        "test_A3_a_read_answers_only_from_conversations_the_tokens_person_owns",
+        "read any owned console conversation, since the ask carried a verified "
+        "token -- every signed-in person then lists and reads everyone's",
+    ),
+    Mutation(
+        "A3-console-read-without-a-token-setting",
+        "a2a/gateway/console_read.go",
+        ("\tif identity == nil {\n\t\treturn lib.ConsoleReadAnswer{Code: lib.ConsoleReadRefused",
+         "\tif false {\n\t\treturn lib.ConsoleReadAnswer{Code: lib.ConsoleReadRefused"),
+        "test_A3_a_read_answers_only_from_conversations_the_tokens_person_owns",
+        "skip the refusal when no token setting exists, since the verifier "
+        "errors anyway -- until a nil verifier is read as one that passes",
+    ),
+    Mutation(
+        "A3-console-owner-takes-an-unverified-turn",
+        "a2a/gateway/gateway.go",
+        ("if person == nil || *person != *rec.Owner {", "if person != nil && *person != *rec.Owner {"),
+        "test_A3_only_a_verified_first_turn_owns_a_console_conversation",
+        "let an unverified frame through on an owned conversation, since it is "
+        "the shared principal -- anyone holding the token then appends to the "
+        "owner's transcript",
+    ),
+    Mutation(
+        "A3-console-owner-refusal-carries-on",
+        "a2a/gateway/gateway.go",
+        ("\t\t\tg.post(rec.Key, notice)\n\t\t\treturn\n", "\t\t\tg.post(rec.Key, notice)\n"),
+        "test_A3_only_a_verified_first_turn_owns_a_console_conversation",
+        "post the refusal and let the turn carry on, since the person was told "
+        "-- the non-owner's text then reaches the agent and the owner's "
+        "transcript",
+    ),
+    Mutation(
+        "A3-console-owner-claimed-behind-a-parked-turn",
+        "a2a/gateway/gateway.go",
+        (" && (msg.capRetry != 0 || !g.parkedAtCap(rec.Key)) {", " {"),
+        "test_A3_only_a_verified_first_turn_owns_a_console_conversation",
+        "let any first-looking message claim the owner, since the record has "
+        "no tasks yet -- a message behind an opening turn waiting at the cap "
+        "then takes the conversation from the person who opened it",
+    ),
+    Mutation(
+        "A3-console-owner-claimed-late",
+        "a2a/gateway/gateway.go",
+        ("if person != nil && len(rec.Tasks) == 0 && rec.ActiveTask == nil && (msg.capRetry != 0 || !g.parkedAtCap(rec.Key)) {", "if person != nil {"),
+        "test_A3_only_a_verified_first_turn_owns_a_console_conversation",
+        "set the owner on any verified turn of an unowned conversation -- the "
+        "first person to sign in on an old shared conversation takes its "
+        "history",
     ),
     Mutation(
         "C1-agent-api-door-admits-every-pod",
@@ -8001,6 +8234,46 @@ Mutation(
         "test_A3_kube_proxy_redacts_node_metadata_in_config_connector_reads",
         "render kube-proxy with redaction off, which turns off the node "
         "metadata redaction with the Secret one",
+    ),
+    Mutation(
+        "A3-gitlab-text-posted-as-written",
+        "agents/platform/scripts/providers/gitlab/forge.py",
+        ('    return QUICK_ACTION_LINE.sub(lambda m: m.group(1) + QUICK_ACTION_GUARD + "/", text)\n',
+         "    return text\n"),
+        "test_A3_no_text_posted_to_gitlab_starts_a_line_with_a_slash",
+        "post a caller's text exactly as written, which is what every other "
+        "text field does",
+    ),
+    Mutation(
+        "A3-gitlab-text-guard-not-at-start",
+        "agents/platform/scripts/providers/gitlab/forge.py",
+        ('QUICK_ACTION_LINE = re.compile(r"(\\A|[\\r\\n])/")\n',
+         'QUICK_ACTION_LINE = re.compile(r"([\\r\\n])/")\n'),
+        "test_A3_no_text_posted_to_gitlab_starts_a_line_with_a_slash",
+        "guard only lines after a line break, missing the text's first line",
+    ),
+    Mutation(
+        "A3-gitlab-note-unguarded",
+        "agents/platform/scripts/providers/gitlab/forge.py",
+        ('            f"{self._project(repo)}/merge_requests/{number}/notes",\n'
+         '            body={"body": plain_text(validate_text(payload.get("body"), "body"))},\n',
+         '            f"{self._project(repo)}/merge_requests/{number}/notes",\n'
+         '            body={"body": validate_text(payload.get("body"), "body")},\n'),
+        "test_A3_no_text_posted_to_gitlab_starts_a_line_with_a_slash",
+        "leave a merge request note as written, since a note isn't a "
+        "description",
+    ),
+    Mutation(
+        "A3-gitlab-new-text-write-unlisted",
+        "agents/platform/scripts/providers/gitlab/forge.py",
+        ("    def proposal_close(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:\n",
+         "    def proposal_comment_edit(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:\n"
+         "        path = f\"{self._project(repo)}/merge_requests/{payload.get('number')}/notes/{payload.get('id')}\"\n"
+         "        return api(\"PUT\", path, body={\"body\": payload.get(\"body\")})\n"
+         "\n"
+         "    def proposal_close(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:\n"),
+        "test_A3_every_gitlab_text_write_is_covered",
+        "add a verb that edits a note, posting the caller's text as written",
     ),
 ]
 

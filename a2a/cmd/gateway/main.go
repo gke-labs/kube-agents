@@ -322,6 +322,9 @@ func realMain(ctx context.Context, log *slog.Logger) error {
 		log.Error("gateway", "err", err)
 		return err
 	}
+	// The console adapter checks a frame's login token with the gateway's
+	// own verifier (#9208): one key cache, one start-up log line.
+	console.SetIdentityVerifier(gw.ConsoleIdentity())
 	armResolvedScope(cfg, gw, log)
 	armScheduleCheck(ctx, cfg, gw, log)
 	// lead is all of the gateway's work: the chat.notify routes and Run.

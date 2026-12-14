@@ -22,23 +22,26 @@ import (
 
 func TestProjectRecallRefusal(t *testing.T) {
 	cases := []struct {
-		name, planner, profile string
-		credential             bool
-		want                   string
+		name, planner, profile     string
+		credential, scheduledChild bool
+		want                       string
 	}{
-		{"the planner, with its grant", "project-planner", "project-planner", true, ""},
-		{"the planner, stripped", "  project-planner\n", "project-planner", true, ""},
-		{"no planner named", "", "project-planner", true, projectRecallNoPlanner},
-		{"a blank planner", " \t", "project-planner", true, projectRecallNoPlanner},
-		{"no profile", "project-planner", "", true, projectRecallNoProfile},
-		{"another profile", "project-planner", "cluster", true, projectRecallNotPlanner},
-		{"no case folding", "project-planner", "Project-Planner", true, projectRecallNotPlanner},
-		{"a prefix is not a match", "project-planner", "project-planner-2", true, projectRecallNotPlanner},
-		{"no grant", "project-planner", "project-planner", false, projectRecallNoCredential},
+		{"the planner, with its grant", "project-planner", "project-planner", true, false, ""},
+		{"the planner, stripped", "  project-planner\n", "project-planner", true, false, ""},
+		{"no planner named", "", "project-planner", true, false, projectRecallNoPlanner},
+		{"a blank planner", " \t", "project-planner", true, false, projectRecallNoPlanner},
+		{"no profile", "project-planner", "", true, false, projectRecallNoProfile},
+		{"another profile", "project-planner", "cluster", true, false, projectRecallNotPlanner},
+		{"no case folding", "project-planner", "Project-Planner", true, false, projectRecallNotPlanner},
+		{"a prefix is not a match", "project-planner", "project-planner-2", true, false, projectRecallNotPlanner},
+		{"no grant", "project-planner", "project-planner", false, false, projectRecallNoCredential},
+		{"a child below a schedule", "project-planner", "project-planner", true, true, projectRecallBelowSchedule},
+		{"a child below a schedule, no grant", "project-planner", "project-planner", false, true, projectRecallNoCredential},
+		{"another profile's child below a schedule", "project-planner", "cluster", true, true, projectRecallNotPlanner},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if got := projectRecallRefusal(c.planner, c.profile, c.credential); got != c.want {
+			if got := projectRecallRefusal(c.planner, c.profile, c.credential, c.scheduledChild); got != c.want {
 				t.Fatalf("refusal = %q, want %q", got, c.want)
 			}
 		})
@@ -421,7 +424,7 @@ func testProjectRecallMissPausesTheRecall(t *testing.T, miss error) {
 	fake := &fakeProjectQuery{err: miss}
 	r := startPlannerRig(t, fake)
 	ask := func() {
-		r.g.projectRecallParts(context.Background(), "task-1", "planner", "", capability.TierRead, "q", true)
+		r.g.projectRecallParts(context.Background(), "task-1", "planner", "", capability.TierRead, "q", true, false)
 	}
 	ask()
 	ask()
@@ -485,7 +488,7 @@ func TestAPlannerQuestionOfMarkupIsAskedFitted(t *testing.T) {
 	fake := &fakeProjectQuery{resp: plannerReply()}
 	r := startPlannerRig(t, fake)
 	question := strings.Repeat("<a&b>", 1000)
-	r.g.projectRecallParts(context.Background(), "task-1", "planner", "", capability.TierRead, question, true)
+	r.g.projectRecallParts(context.Background(), "task-1", "planner", "", capability.TierRead, question, true, false)
 	calls := fake.calls()
 	if len(calls) != 1 || calls[0].Query != fitProjectQuery(question) || len(calls[0].Query) >= projectQueryTextCap {
 		t.Fatalf("requests = %d, query length %d; want one, fitted below %d bytes", len(calls), len(calls[0].Query), projectQueryTextCap)
@@ -525,5 +528,96 @@ func TestAnUnreadableRepositoryListRefusesTheRecordsItWouldPass(t *testing.T) {
 				t.Fatalf("refusal = %q, want %q", got, projectSourceRepoListUnreadable)
 			}
 		})
+	}
+}
+
+// A planner child of a scheduled run gets no project records: a scheduled
+// parent can't pull them through the planner. The planner's own scheduled
+// run still carries them (TestAPlannerScheduledRunCarriesTheVisibleProjectRecords).
+func TestAScheduledRunsPlannerChildCarriesNoProjectRecords(t *testing.T) {
+	fake := &fakeProjectQuery{resp: plannerReply()}
+	tr := startTriggerRig(t, func(c *Config) { c.ProjectPlannerProfile = "planner" })
+	tr.g.profiles.put("planner", &lib.AgentCard{Name: "planner", Tiers: []string{"read", "unattended"}})
+	tr.g.projectQueryFn = fake.query
+	tr.g.managedReposFn = func() ([]string, error) { return []string{"acme/app"}, nil }
+	tr.g.projectReposFn = func() ([]string, error) { return []string{"acme/plans"}, nil }
+	ctx := context.Background()
+
+	reply := tr.submit(t, "schedule", goodScheduleSubmit())
+	if reply.Refused != nil {
+		t.Fatalf("refused: %+v", reply.Refused)
+	}
+	waitFor(t, "the run's submission", func() bool { return len(tr.submissions()) == 1 })
+	var origin lib.Envelope
+	if err := json.Unmarshal(tr.submissions()[0].Data, &origin); err != nil {
+		t.Fatal(err)
+	}
+	parent := tr.execFor(t, &origin, "fleet-audit")
+	if err := parent.PublishStatus(ctx, lib.StateWorking, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := parent.PublishArtifact(ctx, delegateArtifact(t, "planner", "Review the open work.")); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the planner child's submission", func() bool { return len(tr.submissions()) == 2 })
+	if data := string(tr.submissions()[1].Data); strings.Contains(data, "KEPT-RECORD-TEXT") || strings.Contains(data, "untrusted_memory_data") {
+		t.Fatalf("the scheduled run's planner child carries project records:\n%s", data)
+	}
+	if calls := fake.calls(); len(calls) != 0 {
+		t.Fatalf("requests = %+v, want none for a child below a schedule", calls)
+	}
+}
+
+// A planner child of a person's turn still carries the visible records: the
+// refusal is for a chain below a schedule, not for every child.
+func TestAnInteractivePlannerChildCarriesTheVisibleProjectRecords(t *testing.T) {
+	t.Parallel()
+	fake := &fakeProjectQuery{resp: plannerReply()}
+	r := startPlannerRig(t, fake)
+	r.g.profiles.put("lead", &lib.AgentCard{Name: "lead", Delegates: true})
+	r.adapter.inbox <- profileTurn("discord:1/1", "lead", nil)
+
+	var got []subjectEnvelope
+	waitFor(t, "the lead turn's submission", func() bool {
+		got = streamEnvelopes(t, r.url, lib.SubmitSubjectPrefix+"lead.>")
+		return len(got) == 1
+	})
+	parent := r.execFor(t, got[0].env, "lead")
+	ctx := context.Background()
+	if err := parent.PublishStatus(ctx, lib.StateWorking, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := parent.PublishArtifact(ctx, delegateArtifact(t, "planner", "Review the open work.")); err != nil {
+		t.Fatal(err)
+	}
+	text := submittedText(t, r, lib.SubmitSubjectPrefix+"planner.>")
+	if !strings.Contains(text, "KEPT-RECORD-TEXT") {
+		t.Fatalf("the interactive planner child carries no project records:\n%s", text)
+	}
+	if calls := fake.calls(); len(calls) != 1 || calls[0].Query != "Review the open work." {
+		t.Fatalf("requests = %+v, want one for the child's text", calls)
+	}
+}
+
+// A child is a task with a parent; it is below a schedule when its chain
+// runs below a built-in schedule's or an event's run (Scheduled) or a user
+// schedule's (ScheduledRun). A root is never one, whatever it carries.
+func TestAScheduledChildHasAParentBelowASchedule(t *testing.T) {
+	cases := []struct {
+		name string
+		ts   taskStart
+		want bool
+	}{
+		{"a person's turn", taskStart{}, false},
+		{"a person's turn's child", taskStart{ParentTaskID: "p"}, false},
+		{"a built-in schedule's child", taskStart{ParentTaskID: "p", Scheduled: true}, true},
+		{"a user schedule's child", taskStart{ParentTaskID: "p", ScheduledRun: "kubeagents-system/nightly"}, true},
+		{"a root marked scheduled", taskStart{Scheduled: true}, false},
+		{"a root on a user schedule", taskStart{ScheduledRun: "kubeagents-system/nightly"}, false},
+	}
+	for _, c := range cases {
+		if got := c.ts.scheduledChild(); got != c.want {
+			t.Errorf("%s: scheduledChild = %v, want %v", c.name, got, c.want)
+		}
 	}
 }

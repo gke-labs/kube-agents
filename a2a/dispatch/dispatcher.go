@@ -1067,6 +1067,10 @@ func (d *Dispatcher) endUnstarted(ctx context.Context, log *slog.Logger, del lib
 	if !d.entomb(ctx, log, key, lib.LeaseRecord{TaskID: hk.taskID, Pod: lib.ProfileLeaseRefusedPod, Kind: hk.kind}) {
 		return
 	}
+	// The tombstone decides the end, as settle's does: counted here, before
+	// the terminal's retries, which a stop can cut short. No worker held it,
+	// so it has no duration.
+	d.metrics.taskEnded(hk.profile, hk.tier, hk.kind, endOf(state, ref.reason), 0, false)
 	pctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancel()
 	// A stop leaves the terminal reportAfterStop more to land.
@@ -1086,8 +1090,6 @@ func (d *Dispatcher) endUnstarted(ctx context.Context, log *slog.Logger, del lib
 			return
 		}
 	}
-	// No worker held it, so it has no duration.
-	d.metrics.taskEnded(hk.profile, hk.tier, hk.kind, endOf(state, ref.reason), 0, false)
 	for del.Term() != nil {
 		if !sleepCtx(ctx, settleRetry) {
 			return
@@ -1560,12 +1562,21 @@ func (d *Dispatcher) taskCredentials(log *slog.Logger, h *holding, pod, uid stri
 // spec.repositoryReads, and the task runs at the built-in read tier
 // (capability.TierRead, never in unattended mode), naming no cluster and no
 // trigger. A child qualifies as a top-level task does: the profile's opt-in
-// is what grants it, and the credential is the task's own. It is checked
-// before claimsOnlyTurn, which an opted-in profile's interactive turn would
-// otherwise take.
+// is what grants it, and the credential is the task's own. A child below any
+// trigger's run (unattendedChain: a built-in schedule's, an event's, or a
+// user schedule's, whose authority names the trigger as requester too)
+// doesn't: it runs at read, but for a run with nobody watching, and a
+// built-in schedule reaches the repository reads only through the broker's
+// schedule table (REPORT_VCS_READ_SCHEDULES), on the report credential of the
+// run it lists. Otherwise any scheduled run could reach them by delegating
+// to a profile that lists unattended. A user schedule's own run carries no
+// trigger and runs at its creator's tier, so at read it qualifies as its
+// creator's own turn would. It is
+// checked before claimsOnlyTurn, which an opted-in profile's interactive turn
+// would otherwise take.
 func repoReadTask(h *holding) bool {
 	return h.repositoryReads && h.tier == string(capability.TierRead) && !h.unattended &&
-		h.cluster == nil && h.trigger == nil
+		!h.unattendedChain && h.cluster == nil && h.trigger == nil
 }
 
 // claimsOnlyTurn reports whether h gets a claims-only credential-proxy
