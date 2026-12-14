@@ -47,43 +47,115 @@ func TestAYAMLSecretAfterALongLogIsRead(t *testing.T) {
 	}
 }
 
-// The YAML reader's list-item reads stay within yamlItemWork times a
-// document's lines: a run of items each indented past the last would make
-// every item take every line after it, which grows with the square of the
-// lines, so the bound must hold it (#8924). The document's own scope and a
-// List's Secrets in kubectl's shape are still read.
-func TestYAMLListItemReadsAreBounded(t *testing.T) {
+// nestedItems is a run of n list items, each indented past the last, none a
+// Secret: the shape that made every item read every line below it.
+func nestedItems(n int, below string) string {
 	var b strings.Builder
-	b.WriteString("kind: Secret\ndata:\n  password: " + b64(synthEveryA) + "\n")
-	const items = 2000
-	for k := 1; k <= items; k++ {
+	for k := 1; k <= n; k++ {
 		b.WriteString(strings.Repeat(" ", 2*k) + "- x\n")
+	}
+	b.WriteString(below)
+	return b.String()
+}
+
+// A Secret item after a long run of nested items that aren't Secrets is still
+// read, and reading it costs its own bytes alone: only an item whose own kind
+// is Secret is read, so the run ahead of it uses up nothing (#8924).
+func TestASecretItemAfterARunOfNestedItemsIsRead(t *testing.T) {
+	secretItem := "- apiVersion: v1\n  kind: Secret\n  data:\n    password: " + b64(synthEveryA) + "\n"
+	doc := "apiVersion: v1\nkind: List\nitems:\n" + nestedItems(2000, "") + secretItem
+	if len(doc) >= toolResultParseCap {
+		t.Fatalf("the document (%d bytes) must fit the parse cap (%d)", len(doc), toolResultParseCap)
+	}
+	c := toolResultCollector{set: &Seen{}}
+	got := c.yamlSecrets(doc)
+	if !c.set.Has(synthEveryA) {
+		t.Errorf("the Secret item after the run is not tracked")
+	}
+	if got > len(secretItem) {
+		t.Errorf("the item reads took %d bytes, past the Secret item's own %d: the run's items were read", got, len(secretItem))
+	}
+}
+
+// One very long line under many nested items costs no more than the pass over
+// it: the items aren't Secrets, so none of them reads it (#8924).
+func TestALongLineUnderNestedItemsIsNotReadOncePerItem(t *testing.T) {
+	long := strings.Repeat(" ", 2*600+2) + strings.Repeat("y", 4<<20) + "\n"
+	doc := "kind: Secret\ndata:\n  password: " + b64(synthEveryB) + "\nitems:\n" + nestedItems(600, long)
+	if len(doc) >= toolResultParseCap {
+		t.Fatalf("the document (%d bytes) must fit the parse cap (%d)", len(doc), toolResultParseCap)
+	}
+	c := toolResultCollector{set: &Seen{}}
+	if got := c.yamlSecrets(doc); got != 0 {
+		t.Errorf("the item reads took %d bytes: items that aren't Secrets were read", got)
+	}
+	if !c.set.Has(synthEveryB) {
+		t.Errorf("the document's own Secret is not tracked")
+	}
+}
+
+// Secret items nested in one another each read every line below them, so
+// their reads are bounded at yamlItemWork times the document's size (#8924).
+// kubectl's List of Secrets reads each of its bytes once, well inside it, and
+// is read whole.
+func TestYAMLSecretItemReadsAreBounded(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("kind: List\nitems:\n")
+	const items = 1500
+	for k := 0; k < items; k++ {
+		indent := strings.Repeat(" ", 2*k)
+		b.WriteString(indent + "- kind: Secret\n" + indent + "  data:\n" + indent + "    k: " + b64("v") + "\n")
 	}
 	doc := b.String()
 	if len(doc) >= toolResultParseCap {
 		t.Fatalf("the document (%d bytes) must fit the parse cap (%d)", len(doc), toolResultParseCap)
 	}
 	c := toolResultCollector{set: &Seen{}}
-	lines := strings.Count(doc, "\n") + 1
-	if got := c.yamlSecrets(doc); got > yamlItemWork*lines {
-		t.Errorf("the item reads took %d lines of a %d-line document, past %d times its lines", got, lines, yamlItemWork)
-	}
-	if !c.set.Has(synthEveryA) {
-		t.Errorf("the document's own Secret is not tracked")
+	if got := c.yamlSecrets(doc); got > yamlItemWork*len(doc) {
+		t.Errorf("the item reads took %d bytes of a %d-byte document, past %d times its size", got, len(doc), yamlItemWork)
 	}
 
-	// kubectl's List of Secrets is read whole, well inside the bound. Thirty
-	// of them, so their values fit one result's allowance in the set.
+	// Thirty Secrets, so their values fit one result's allowance in the set.
 	var list strings.Builder
 	list.WriteString("apiVersion: v1\nkind: List\nitems:\n")
 	for i := 0; i < 30; i++ {
 		list.WriteString("- apiVersion: v1\n  kind: Secret\n  metadata:\n    name: s" + fmt.Sprint(i) + "\n  type: Opaque\n  data:\n    password: " + b64(fmt.Sprintf("synthetic-list-%04d", i)) + "\n")
 	}
 	lc := toolResultCollector{set: &Seen{}}
-	lc.yamlSecrets(list.String())
+	if got := lc.yamlSecrets(list.String()); got >= len(list.String()) {
+		t.Errorf("a List of Secrets took %d bytes of item reads for %d bytes: more than once over", got, len(list.String()))
+	}
 	for _, i := range []int{0, 29} {
 		if v := fmt.Sprintf("synthetic-list-%04d", i); !lc.set.Has(v) {
 			t.Errorf("item %d of a List of Secrets is not tracked", i)
 		}
+	}
+}
+
+// A value read out of a value already being read draws from the embedded
+// budget too, not from what is left of the result's own: a nested read that
+// swapped the budgets back would let a large inner value starve the result's
+// later string (#8924).
+func TestANestedEmbeddedValueDrawsOnTheEmbeddedBudget(t *testing.T) {
+	inner, err := json.Marshal(map[string]any{"kind": "ConfigMap", "data": map[string]string{"blob": strings.Repeat("x ", 3*toolResultScanCap/10)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	outer, err := json.Marshal(map[string]any{"kind": "ConfigMap", "data": map[string]string{"log": "Secret note:\n" + string(inner)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := "Secret check:\n" + string(outer) + "\n"
+	if len(first) >= toolResultScanCap || len(first)+len(inner) <= toolResultScanCap {
+		t.Fatalf("the first string (%d bytes) and its inner value (%d) must together pass the scan cap (%d), the string alone not", len(first), len(inner), toolResultScanCap)
+	}
+	raw, err := json.Marshal([]string{first, "password: " + synthEveryB})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var s Seen
+	s.CollectToolResult(raw)
+	if !s.Has(synthEveryB) {
+		t.Errorf("the credential line in the later string is not tracked: the nested value drew on the result's own budget")
 	}
 }

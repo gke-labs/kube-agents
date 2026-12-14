@@ -52,7 +52,7 @@ func TestASecretAfterABrokenFirstLineIsReadAsAValueOfItsOwn(t *testing.T) {
 // toolResultEmbeddedStarts, before it scans the rest in one piece. After a
 // few lines that decode, the same broken line and Secret are read only by
 // trying the line the Secret opens on (#8924). Three decoded lines as well as
-// one, so a cap of up to four fails too.
+// one, so a cap of two or three fails too.
 func TestASecretAfterAFewDecodedLinesAndABrokenOneIsTriedOnItsOwn(t *testing.T) {
 	for _, decoded := range []int{1, 3} {
 		t.Run(fmt.Sprintf("after %d decoded lines", decoded), func(t *testing.T) {

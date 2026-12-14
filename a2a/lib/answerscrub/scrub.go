@@ -1263,22 +1263,28 @@ func (c *toolResultCollector) jsonSecretScan(t string) {
 	}
 }
 
-// yamlItemWork bounds the lines yamlSecrets' list-item reads of one
-// document take, as a multiple of the document's lines. Each item takes the
-// lines below it that are indented deeper, so a line is read once for each
-// item above it: a few times in kubectl's output (a List's items, each a
-// Secret with its blocks), but once per line above it in a run of items each
-// indented past the last, whose reads would grow with the square of its
-// lines. Past the bound the document's remaining items are not read.
+// yamlItemWork bounds the bytes yamlSecrets' list-item reads of one
+// document take, as a multiple of the document's size. Only an item whose own
+// kind is Secret is read, so the bound is reached only by Secret items nested
+// in one another, each read for every line below it; kubectl's output reads
+// each byte of a List of Secrets once. Past the bound the document's later
+// Secret items are not read.
 const yamlItemWork = 16
 
 // yamlSecrets reads the data and stringData blocks of each YAML scope in t
 // whose own kind is Secret: a document, and each list item at any depth
 // (kubectl's -o yaml of several Secrets is a List whose items are
-// indented), each item read only for its own lines, within yamlItemWork.
-// It returns how many lines the item reads took in all (a test holds them
-// to the bound).
-func (c *toolResultCollector) yamlSecrets(t string) (itemLines int) {
+// indented), each item read only for its own lines.
+//
+// One pass over a document's lines keeps the list items still open, each at
+// the column its keys start, and marks the innermost one whose own kind line
+// is Secret: a line cut to that item's column that reads kind: Secret, as
+// yamlScope tests it. An outer item can't own a line indented past an inner
+// one. Only marked items are then read, so a run of items that aren't Secrets
+// costs the pass alone, however they nest or however long their lines are.
+// It returns the bytes the item reads took in all (a test holds them to the
+// bound).
+func (c *toolResultCollector) yamlSecrets(t string) (itemBytes int) {
 	for _, doc := range yamlDocSeparatorPattern.Split(t, -1) {
 		if !yamlAnySecretKindPattern.MatchString(doc) {
 			continue
@@ -1288,34 +1294,58 @@ func (c *toolResultCollector) yamlSecrets(t string) (itemLines int) {
 			lines[i] = strings.TrimRight(lines[i], "\r")
 		}
 		c.yamlScope(lines)
-		work := yamlItemWork * len(lines)
-	items:
-		for i, line := range lines {
-			m := yamlListItemPattern.FindStringSubmatchIndex(line)
-			if m == nil {
+		type openItem struct{ col, start int }
+		var open []openItem
+		var secretItems []openItem
+		marked := -1 // the start of the item last marked, so an item is marked once
+		for k, line := range lines {
+			if t := strings.TrimSpace(line); t == "" || strings.HasPrefix(t, "#") {
+				continue // a blank or comment line, at any column, ends no item
+			}
+			indent := yamlIndent(line)
+			for len(open) > 0 && indent < open[len(open)-1].col {
+				open = open[:len(open)-1]
+			}
+			if m := yamlListItemPattern.FindStringSubmatchIndex(line); m != nil {
+				open = append(open, openItem{col: m[1] - 1, start: k})
+			}
+			if len(open) == 0 {
 				continue
 			}
-			col := m[1] - 1 // the item's own keys start here
-			item := []string{line[col:]}
-			for _, next := range lines[i+1:] {
-				if work--; work < 0 {
-					break items
-				}
-				itemLines++
+			top := open[len(open)-1]
+			if top.start != marked && indent <= top.col && yamlSecretKindPattern.MatchString(line[top.col:]) {
+				secretItems = append(secretItems, top)
+				marked = top.start
+			}
+		}
+		work := yamlItemWork * len(doc)
+	items:
+		for _, it := range secretItems {
+			line := lines[it.start]
+			if work -= len(line); work < 0 {
+				break
+			}
+			itemBytes += len(line)
+			item := []string{line[it.col:]}
+			for _, next := range lines[it.start+1:] {
 				// A blank or comment line, at any column, does not end it.
 				if t := strings.TrimSpace(next); t == "" || strings.HasPrefix(t, "#") {
 					item = append(item, "")
 					continue
 				}
-				if yamlIndent(next) < col {
+				if yamlIndent(next) < it.col {
 					break
 				}
-				item = append(item, next[col:])
+				if work -= len(next); work < 0 {
+					break items
+				}
+				itemBytes += len(next)
+				item = append(item, next[it.col:])
 			}
 			c.yamlScope(item)
 		}
 	}
-	return itemLines
+	return itemBytes
 }
 
 // yamlScope reads one scope's top-level data and stringData blocks when

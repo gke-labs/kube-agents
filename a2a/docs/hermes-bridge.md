@@ -920,9 +920,9 @@ a status message is the bridge's own text. There are two passes:
      connection settings `username`, `user`, `host`, `port` and `database` are skipped, and so
      is a service account token Secret's `namespace`, or the `namespace` of any Secret cut before
      its `type` was read. JSON and YAML Secrets alike are read from the first 8 MiB of each of a
-     result's strings (`ToolResultParseCap`). A YAML document's list items are read up to a fixed
-     multiple of its lines, so a run of items each indented past the last can't make the read grow
-     with the square of its size.
+     result's strings (`ToolResultParseCap`). Only a YAML list item whose own kind is Secret is
+     read for its lines, so items that aren't Secrets cost one pass over the document however they
+     nest; Secret items nested in one another are read up to a fixed multiple of its size.
    - **Shape-caught values.** A value a shape rule catches in a result's text, but only where the
      key, flag or prose noun in front of it names a credential outright (password, passwd,
      passphrase, token, api key, secret as a key's last component, with a digit or a value
