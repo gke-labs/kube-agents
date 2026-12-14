@@ -139,8 +139,6 @@ func accountPub(t *testing.T) string {
 	return pub
 }
 
-// A credential signed by an account key, whose public half is then trusted,
-// is still refused: the issuer must be a task-signing key, not merely listed.
 // The Go check of a trusted key is wider than the Python verifier and than what
 // signs: nkeys v0.5 makes an ML-DSA cluster key a valid cluster public key. This
 // test holds the difference in view. test_task_credential.py holds the other
@@ -175,6 +173,8 @@ func TestAnMLDSAClusterKeyIsATrustedKeyAndNoSigningKey(t *testing.T) {
 	}
 }
 
+// A credential signed by an account key, whose public half is then trusted,
+// is still refused: the issuer must be a task-signing key, not merely listed.
 func TestOnlyATaskSigningKeyCanIssue(t *testing.T) {
 	acct, err := nkeys.CreateAccount()
 	if err != nil {
