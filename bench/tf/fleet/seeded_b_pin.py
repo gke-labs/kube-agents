@@ -14,14 +14,20 @@ data source takes:
                           not carry
   pin                     what min_master_version is set to this cycle
 
-The pin is lag_target on a create. A cluster already in the lag minor (or
+On a create the pin is the newest lag-minor patch that REGULAR does not
+list, another route offers (validMasterVersions or another channel), and that
+is not newer than lag_target, so seeded-b starts off REGULAR's roster and
+still offered, which the version-offered-off-channel role asserts; with no
+such patch, or none read, it is lag_target. A cluster already in the lag minor (or
 above it) keeps its running version, whether REGULAR still lists that patch or
 not: the upgrades cases read seeded-b for a patch the channel has moved past,
 and a pin at REGULAR's newest patch would relist it on every apply. Two GKE
 rules shape the rest. A control plane moves one minor per upgrade, so a
 cluster further behind (a hold that outlived a REGULAR roll) is pinned to the
-newest REGULAR patch of the next minor up and reaches the lag minor over the
-applies that follow. And GKE refuses a minor upgrade from a patch the enrolled
+next minor up and reaches the lag minor over the applies that follow; that
+bump prefers the same kind of off-REGULAR patch of the next minor as a create
+does, within REGULAR's newest patch of it, and takes REGULAR's newest
+otherwise, or stays put when REGULAR lists none of that minor. And GKE refuses a minor upgrade from a patch the enrolled
 channel does not carry ("control plane patch version and the desired control
 plane patch version have matching minor versions",
 release-channels#newer-patch-versions) and allows a same-minor one, so a
@@ -43,8 +49,10 @@ of that minor there is no upper limit. A REGULAR cluster accepts such a
 patch: measured on 2026-12-14 at us-central1-a, GKE created a REGULAR cluster
 on 1.35.9-gke.1673001, which STABLE and validMasterVersions listed and REGULAR
 did not, and upgraded the master of an existing REGULAR cluster from
-1.35.8-gke.1796003 to it, the clusters.update this pin asks for. With no such
-patch the running version stays.
+1.35.8-gke.1796003 to it, the clusters.update this pin asks for, and the
+minor upgrade of another REGULAR cluster from 1.34.13-gke.1125000, a REGULAR
+patch, to it, the bump this pin asks for. With no such patch the running
+version stays.
 
 The provider only ever raises a master, so no choice asks for a downgrade. A read that fails exits non-zero with the reason: it is the
 data source failing, never a create.
@@ -117,13 +125,14 @@ def _newest_of_minor(versions, minor):
     return _newest([version for version in versions if parse_version(version)[MINOR_INDEX] == minor])
 
 
-def _offered_step(valid, offered_elsewhere, running):
-    """The newest patch of the running minor above `running` that REGULAR does
-    not list, another route offers, and that is not newer than REGULAR's newest
-    patch of that minor; "" when there is none. An entry of another route that
-    does not parse is no candidate: only REGULAR's list has to order whole."""
-    running_key = parse_version(running)
-    minor = running_key[MINOR_INDEX]
+def _offered_off_regular(valid, offered_elsewhere, minor, above=None):
+    """The newest patch of `minor` that REGULAR does not list, another route
+    offers, that is newer than `above` when given, and that is not newer than
+    REGULAR's newest patch of that minor; "" when there is none. With no
+    REGULAR patch of the minor there is no upper limit. An entry of another
+    route that does not parse is no candidate: only REGULAR's list has to
+    order whole."""
+    above_key = parse_version(above) if above else None
     regular_of_minor = [parse_version(version) for version in valid if parse_version(version)[MINOR_INDEX] == minor]
     ceiling = max(regular_of_minor) if regular_of_minor else None
     candidates = []
@@ -131,9 +140,30 @@ def _offered_step(valid, offered_elsewhere, running):
         if not VERSION_RE.match(version) or version in valid:
             continue
         key = parse_version(version)
-        if key[MINOR_INDEX] == minor and key > running_key and (ceiling is None or key <= ceiling):
+        if key[MINOR_INDEX] != minor or (above_key is not None and key <= above_key):
+            continue
+        if ceiling is None or key <= ceiling:
             candidates.append(version)
     return _newest(candidates)
+
+
+def _offered_step(valid, offered_elsewhere, running):
+    """The newest patch of the running minor above `running` that REGULAR does
+    not list and another route offers, within REGULAR's newest patch of that
+    minor; "" when there is none."""
+    return _offered_off_regular(valid, offered_elsewhere, parse_version(running)[MINOR_INDEX], above=running)
+
+
+def _prefer_off_regular(valid, offered_elsewhere, minor, regular_choice):
+    """A create or a minor bump lands on `regular_choice`, REGULAR's newest
+    patch of `minor`, unless another route offers an older patch of that minor
+    REGULAR does not list: that one is preferred, so seeded-b starts off
+    REGULAR's roster and still offered (the version-offered-off-channel role).
+    Only when REGULAR lists the minor: its newest patch is the ceiling, and
+    with none the REGULAR choice ("" or the running version) stands."""
+    if not regular_choice or offered_elsewhere is None:
+        return regular_choice
+    return _offered_off_regular(valid, [str(version) for version in offered_elsewhere], minor) or regular_choice
 
 
 def choose(regular_default, regular_valid, running, offered_elsewhere=None):
@@ -148,7 +178,7 @@ def choose(regular_default, regular_valid, running, offered_elsewhere=None):
     lag_target = _newest_of_minor(valid, lag_minor)
     held = running is not None and running not in valid
     if running is None:
-        chosen = lag_target
+        chosen = _prefer_off_regular(valid, offered_elsewhere, lag_minor, lag_target)
     elif parse_version(running)[MINOR_INDEX] >= lag_minor:
         # In the lag minor the running patch stays, listed or not: a pin at
         # REGULAR's newest patch would move the master onto the channel's
@@ -166,7 +196,7 @@ def choose(regular_default, regular_valid, running, offered_elsewhere=None):
         # One minor per apply: a cluster further behind the target takes the
         # next minor REGULAR offers; nothing legal to ask for keeps it put.
         target_minor = parse_version(running)[MINOR_INDEX] + 1
-        chosen = _newest_of_minor(valid, target_minor) or running
+        chosen = _prefer_off_regular(valid, offered_elsewhere, target_minor, _newest_of_minor(valid, target_minor)) or running
     return {OUT_REGULAR_DEFAULT: regular_default, OUT_LAG_TARGET: lag_target, OUT_RUNNING: running or "", OUT_HELD: held, OUT_PIN: chosen}
 
 

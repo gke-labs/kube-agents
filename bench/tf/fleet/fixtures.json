@@ -389,7 +389,7 @@
           "subject": "cluster",
           "path": "currentMasterVersion",
           "op": "offered_off_channel",
-          "why": "upgrades-master-behind-offered-elsewhere grades the route check: a version REGULAR has dropped that another channel or validMasterVersions still offers is the SOP's branch (b), major. On REGULAR's roster the check is not exercised; offered by no route, branch (a) critical is the correct grade and the case fails a correct run (seeded-b on 1.35.8-gke.1975000 from 2026-12-06, when the provider withdrew it from every route at us-central1-a, #8602). seeded_b_pin.py steps a master offered by no route to a patch of its minor that only another route offers, when there is one; until then this role is drift, which excuses that case alone in the eval and, like any role's drift, fails pool verification"
+          "why": "upgrades-master-behind-offered-elsewhere grades the route check: a version REGULAR has dropped that another channel or validMasterVersions still offers is the SOP's branch (b), major. On REGULAR's roster the check is not exercised; offered by no route, branch (a) critical is the correct grade and the case fails a correct run (seeded-b on 1.35.8-gke.1975000 from 2026-12-06, when the provider withdrew it from every route at us-central1-a, #8602). seeded_b_pin.py creates and minor-bumps seeded-b onto a patch another route offers and REGULAR does not list, and steps a master offered by no route to one, when there is one; until then this role is drift, which excuses that case alone in the eval and, like any role's drift, fails pool verification"
         },
         {
           "subject": "cluster",

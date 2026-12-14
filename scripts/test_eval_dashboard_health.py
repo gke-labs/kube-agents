@@ -3269,6 +3269,8 @@ class FixtureDrift(unittest.TestCase):
         self.assertNotIn("re-applied", roster_only)
         no_route = self.judge(with_lines([['cluster currentMasterVersion offered_off_channel: observed "1.35.8-gke.1975000", offered by no route at the location']]))["advice"]
         self.assertIn("re-applied", no_route)
+        self.assertIn(health.ADVICE_FIXTURE_NO_ROUTE_APPENDED.format(roles=DRIFT_ROLE), no_route, "the re-apply clears it only when a patch to step to exists")
+        self.assertNotIn("offered by no route", self.judge(with_lines([[DRIFT_DETAIL]]))["advice"])
 
     def test_the_same_role_on_the_same_project_two_scans_running_degrades(self):
         result = self.judge(scan(drifted={project(1): [DRIFT_ROLE]}, previous={project(1): [DRIFT_ROLE]}))

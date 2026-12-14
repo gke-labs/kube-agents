@@ -850,6 +850,9 @@ class NoReapplyDrift(unittest.TestCase):
         line = runner.evaluate(entry, [dict(master, currentMasterVersion="1.35.8-gke.1975000")],
                                channel_valid=lambda name: regular, offered_elsewhere=lambda name: [])
         self.assertIsNone(fixture_state.no_reapply_op(line))
+        self.assertTrue(fixture_state.offered_by_no_route(line), "the runner's own no-route line is read, so the advice names its condition")
+        self.assertFalse(fixture_state.offered_by_no_route(
+            runner.evaluate(entry, [master], channel_valid=lambda name: regular, offered_elsewhere=lambda name: [])))
 
 
 class ProjectList(unittest.TestCase):

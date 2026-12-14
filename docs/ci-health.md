@@ -1790,15 +1790,21 @@ reconcile resets the VM after each project; a `rotated-console-vm` line reading
 `serial_contains` drift a re-apply does not clear — the reconcile plans nothing for a VM
 that is already there and never resets this one — and the remedy is a one-off hand reset
 (`gcloud compute instances reset serial-flood-<prefix>`), which re-runs the startup script
-and whose flood pass restores the designed state within about five minutes; and when every drift line on the incident is one no re-apply clears,
+and whose flood pass restores the designed state within about five minutes; a
+`version-offered-off-channel` line reading `offered_off_channel` with "offered by no route" keeps
+the re-apply advice with a note that the re-apply clears it only when another route offers a newer
+patch of the same minor that is not newer than REGULAR's newest patch of it, and that nothing
+clears it until the provider ships one; and when every drift line on the incident is one no re-apply clears,
 keyed on its assertion rather than its role, the Chat message and the health box's advice say
 so and name the remedy instead: an `age_hours_ge` line, seeded-c's `createTime` under the
 24-hour age gate, clears itself at `createTime` plus 24 hours and the advice gives that time
 to retest after, and a `version-laggard` line reading `not_ahead_of_channel` with "newer than
 every", a master ahead of its channel, clears when REGULAR ships a newer patch of the minor `seeded_b_pin.py` holds, or sooner when seeded-b is
-re-created under a lease, a `version-offered-off-channel` line reading `offered_off_channel` with
-"on REGULAR's roster", which `seeded_b_pin.py` keeps until the provider drops that patch from the
-roster, and a `declared-*` line reading `as_seeded`, the pool repository's
+re-created under a lease (a re-created seeded-b lands on a lag-minor patch another route offers
+and REGULAR does not list when there is one, and otherwise reads
+`version-offered-off-channel` drifted until REGULAR drops its patch), a
+`version-offered-off-channel` line reading `offered_off_channel` with "on REGULAR's roster", which
+`seeded_b_pin.py` keeps until the provider drops that patch from the roster, and a `declared-*` line reading `as_seeded`, the pool repository's
 declared-intent note not the one provisioning seeds (reachable from a hand-published document
 only, since this job reads no repository), clears when the pool owner runs the command the drift
 line names, which prints the replace command; one ordinary drift line beside them keeps the re-apply advice, the

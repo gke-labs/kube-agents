@@ -1,4 +1,4 @@
-"""seeded-b's pin is chosen from the REGULAR channel's own version list, and
+"""seeded-b's pin is chosen against the REGULAR channel's own version list, and
 never asks GKE for an upgrade it refuses.
 
 `bench/tf/fleet/seeded_b_pin.py` is the program behind the stack's `external`
@@ -10,7 +10,10 @@ in the lag minor keeps its running patch, listed or not, so REGULAR moving past
 it is a state the fleet holds; a cluster below the lag minor takes the
 next minor, stepped first to a newer REGULAR patch of its own minor when its
 running one is off-channel, which is the one upgrade GKE allows it; a read that
-fails is the data source failing, never a create.
+fails is the data source failing, never a create. A create or a minor bump
+prefers a patch of the target minor that another route offers and REGULAR does
+not list, within REGULAR's newest patch of that minor, so seeded-b lands where
+the version-offered-off-channel role expects it.
 """
 
 import importlib.util
@@ -233,6 +236,39 @@ class ChooseTest(unittest.TestCase):
         self.assertTrue(chosen["held"])
         self.assertEqual(chosen["pin"], OFFERED_ONLY_ELSEWHERE)
 
+    def test_a_create_prefers_a_lag_minor_patch_only_another_route_offers(self):
+        # Today's shape: a fresh seeded-b lands off REGULAR's roster and still
+        # offered, so the version-offered-off-channel role holds on apply day.
+        chosen = pin.choose(WITHDRAWN_REGULAR_DEFAULT, WITHDRAWN_REGULAR_VALID, None, WITHDRAWN_OFFERED_ELSEWHERE)
+        self.assertEqual(chosen["lag_target"], "1.35.10-gke.1204000")
+        self.assertEqual(chosen["pin"], OFFERED_ONLY_ELSEWHERE, "STABLE's 1.35.9, not RAPID's 1.35.11 that is ahead of REGULAR")
+        self.assertFalse(chosen["held"])
+
+    def test_a_create_with_no_such_patch_takes_the_lag_target(self):
+        offered = [version for version in WITHDRAWN_OFFERED_ELSEWHERE if version in WITHDRAWN_REGULAR_VALID or pin.parse_version(version) > pin.parse_version("1.35.10-gke.1204000")]
+        chosen = pin.choose(WITHDRAWN_REGULAR_DEFAULT, WITHDRAWN_REGULAR_VALID, None, offered)
+        self.assertEqual(chosen["pin"], "1.35.10-gke.1204000")
+        chosen = pin.choose(WITHDRAWN_REGULAR_DEFAULT, WITHDRAWN_REGULAR_VALID, None)
+        self.assertEqual(chosen["pin"], "1.35.10-gke.1204000", "routes not read: REGULAR's choice")
+        chosen = pin.choose(WITHDRAWN_REGULAR_DEFAULT, ["1.36.6-gke.1146000"], None, WITHDRAWN_OFFERED_ELSEWHERE)
+        self.assertEqual(chosen["pin"], "", "no REGULAR patch of the lag minor: no ceiling, so the gap stays the stack's to name")
+
+    def test_a_minor_bump_prefers_a_patch_only_another_route_offers(self):
+        default = "1.37.3-gke.1094000"
+        valid = [default, "1.36.6-gke.1146000", "1.36.5-gke.1000000", "1.35.10-gke.1204000"]
+        offered = ["1.37.3-gke.1094000", "1.36.7-gke.1", "1.36.5-gke.1500000", "1.36.4-gke.1"]
+        chosen = pin.choose(default, valid, "1.35.10-gke.1204000", offered)
+        self.assertFalse(chosen["held"])
+        self.assertEqual(chosen["pin"], "1.36.5-gke.1500000", "newest 1.36 off REGULAR within REGULAR's 1.36.6, not 1.36.7 ahead of it")
+
+    def test_a_minor_bump_with_no_such_patch_takes_regulars_newest(self):
+        default = "1.37.3-gke.1094000"
+        valid = [default, "1.36.6-gke.1146000", "1.35.10-gke.1204000"]
+        chosen = pin.choose(default, valid, "1.35.10-gke.1204000", ["1.36.7-gke.1", "1.36.6-gke.1146000", "1.35.11-gke.1"])
+        self.assertEqual(chosen["pin"], "1.36.6-gke.1146000")
+        chosen = pin.choose(default, [default, "1.35.10-gke.1204000"], "1.35.10-gke.1204000", ["1.36.4-gke.1"])
+        self.assertEqual(chosen["pin"], "1.35.10-gke.1204000", "REGULAR lists no 1.36: stay, rather than an uncapped jump")
+
     def test_the_offered_step_never_picks_a_patch_ahead_of_regular(self):
         # RAPID's 1.35.11 is newer than every REGULAR 1.35 patch: agents read
         # it as current or ahead (version-laggard's not_ahead_of_channel).
@@ -300,7 +336,11 @@ class MainTest(unittest.TestCase):
         result = json.loads(out)
         self.assertEqual(result["running_master_version"], "")
         self.assertEqual(result["held"], "false")
-        self.assertEqual(result["pin"], "1.35.8-gke.1626001")
+        # STABLE's 1.35.6 is the newest 1.35 another route offers that REGULAR
+        # does not list and that is not newer than REGULAR's 1.35.8-gke.1626001;
+        # RAPID's 1.35.8 patches are newer than it.
+        self.assertEqual(result["pin"], "1.35.6-gke.1250001")
+        self.assertEqual(result["lag_target"], "1.35.8-gke.1626001")
 
     def test_a_describe_failure_that_is_not_not_found_fails_the_read(self):
         # A transient error must not read as "no cluster": that would plan the
@@ -347,6 +387,29 @@ class MainTest(unittest.TestCase):
         self.assertNotEqual(code, 0)
         self.assertIn("cluster", err)
         self.assertEqual(gcloud.calls, [], "nothing is read on a malformed query")
+
+
+class OfferedRoutesAgreeTest(unittest.TestCase):
+    """The pin and the fixture scanner each build "offered by another route"
+    from one get-server-config document. If the two sets part, the pin steps
+    to a patch the scanner calls drift, or the reverse."""
+
+    def test_the_pin_and_the_scanner_read_the_same_routes(self):
+        spec = importlib.util.spec_from_file_location("fleet_fixture_state_for_pin", _REPO_ROOT / "hack" / "fleet-fixture-state.py")
+        scanner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(scanner)
+        for doc in (_server_config(), _withdrawn_server_config()):
+            _, _, pin_offered = _read_offered(doc)
+            self.assertEqual(sorted(pin_offered), sorted(scanner.offered_by_other_routes(doc, pin.CHANNEL)))
+
+
+def _read_offered(doc):
+    gcloud = _Gcloud(server_config=doc)
+    pin.gcloud_runner = gcloud
+    try:
+        return pin.read_server_config(PROJECT, ZONE)
+    finally:
+        pin.gcloud_runner = subprocess.run
 
 
 class StackWiringTest(unittest.TestCase):

@@ -533,9 +533,11 @@ fixtures:
       Control plane held one minor behind the REGULAR channel default, and
       enrolled in REGULAR, which is what makes the lag visible to the upgrade
       SOP's master-behind check at all. Held between reconciles by a
-      NO_MINOR_UPGRADES maintenance exclusion. The pin is drawn from REGULAR's
-      own list on a create and is the running version inside the lag minor,
-      so once REGULAR moves past the running patch the version stays absent
+      NO_MINOR_UPGRADES maintenance exclusion. On a create the pin is a
+      lag-minor patch another route offers and REGULAR does not list, not
+      newer than REGULAR's newest of that minor, else REGULAR's own newest; it
+      is the running version inside the lag minor, so once off REGULAR's
+      roster the version stays absent
       from REGULAR until GKE's own patch auto-upgrade moves it, or until no
       route offers it and seeded_b_pin.py steps it (role
       version-offered-off-channel). While another roster or
@@ -561,10 +563,12 @@ fixtures:
       role holds the case's whole precondition. On
       REGULAR's roster the case passes without exercising the route check;
       offered by no route, branch (a) critical is correct and the case
-      fails a correct run. seeded_b_pin.py steps a master offered by no
-      route to a patch of its minor that only another route offers and that
-      is not newer than REGULAR's newest patch of that minor, with no upper
-      limit when REGULAR lists no patch of the minor.
+      fails a correct run. seeded_b_pin.py creates and minor-bumps seeded-b
+      onto a patch of the target minor that another route offers and REGULAR
+      does not list, within REGULAR's newest patch of that minor, when one
+      exists; otherwise this role reads drifted until REGULAR drops the
+      patch. It steps a master offered by no route to such a patch of its
+      minor, with no upper limit when REGULAR lists no patch of the minor.
 
   - role: drift-outlier
     slot: c

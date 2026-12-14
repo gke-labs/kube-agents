@@ -181,6 +181,10 @@ AHEAD_OF_CHANNEL_LINE_RE = re.compile(rf'^\S+ \S+ {OP_AHEAD_OF_CHANNEL}: observe
 # blob <sha>; <repair>` or `...: observed nothing; <repair>`.
 AS_SEEDED_LINE_RE = re.compile(rf"^\S+ {OP_AS_SEEDED}: observed ")
 ON_ROSTER_LINE_RE = re.compile(rf'^\S+ \S+ {OP_OFFERED_OFF_CHANNEL}: observed "[^"]+", on \S+ roster, ')
+# The offered-off-channel role's other shape: a master no route offers. The
+# reconcile's pin step clears it only when another route offers a newer patch
+# of the same minor that is not newer than the channel's newest of it.
+NO_ROUTE_LINE_RE = re.compile(rf'^\S+ \S+ {OP_OFFERED_OFF_CHANNEL}: observed "[^"]+", offered by no route at the location$')
 
 # Reasons written when a whole project could not be checked.
 REASON_NO_BINARY = "{binary} is not on PATH, so nothing was checked"
@@ -507,6 +511,11 @@ def age_gate_clears_at(line: str) -> datetime | None:
         return when + timedelta(hours=float(match["hours"]))
     except OverflowError:
         return None
+
+
+def offered_by_no_route(line: str) -> bool:
+    """True for an offered-off-channel line reading a master no route offers."""
+    return bool(NO_ROUTE_LINE_RE.match(line))
 
 
 def reapply_clears_nothing(lines) -> bool:

@@ -230,11 +230,13 @@ resource "google_project_iam_member" "pool_state_readers" {
 # on the seeded_b resource below, re-stamped each apply and capped by the API
 # at the held minor's end of life.
 #
-# The pin comes from REGULAR's OWN valid list (`gcloud container
-# get-server-config`, channels[REGULAR].validVersions), not from the
-# provider's all-channel valid_master_versions (one exception, the
-# withdrawn-patch step below, stays in the same minor and is never newer
-# than REGULAR's newest patch of it, so no minor roll is refused): that list leads with RAPID's
+# The pin is decided against REGULAR's OWN valid list (`gcloud container
+# get-server-config`, channels[REGULAR].validVersions), never the newest of
+# the provider's all-channel valid_master_versions. A create, a minor bump
+# and the withdrawn-patch step below prefer a patch another route offers and
+# REGULAR does not list, but never one newer than REGULAR's newest patch of
+# that minor when REGULAR lists it, so no minor roll is refused; with no such
+# patch they take REGULAR's own. The all-channel list leads with RAPID's
 # patches, and GKE lets a cluster running a patch its channel does not carry
 # upgrade only within that minor until the channel catches up
 # (release-channels#newer-patch-versions). Pinning RAPID's 1.34.12 and then
@@ -719,10 +721,11 @@ resource "google_container_node_pool" "dev_reserved_pool" {
 # entry, so (b)/(c) cannot evaluate; the earlier UNSPECIFIED design hid the
 # defect from the audit it was planted for. Branch (a) -- version offered by
 # no channel and absent from validMasterVersions -- stays false while the
-# pin is offered somewhere at the location. A pin drawn from REGULAR's list
-# is; a held pin is the running version, which REGULAR's list does not
-# carry, so for it that is another roster or validMasterVersions: true on
-# 2026-10-14, kept by nothing in the stack.
+# pin is offered somewhere at the location. A pin from REGULAR's list or
+# from another route's is offered by construction; a held pin is the running
+# version, offered while another roster or validMasterVersions lists it, and
+# the withdrawn-patch step in seeded_b_pin.py moves it when none does and a
+# patch to step to exists.
 #
 # What holds the lag under a channel: the maintenance exclusion below, at
 # scope NO_MINOR_UPGRADES. Each re-apply stamps a fresh window from now
@@ -749,7 +752,9 @@ resource "google_container_cluster" "seeded_b" {
   resource_labels          = local.held_cluster_labels
   deletion_protection      = false
 
-  # REGULAR's own newest previous-minor patch on a create; the running
+  # On a create the newest previous-minor patch another route offers and
+  # REGULAR does not list, within REGULAR's newest of that minor, else
+  # REGULAR's own newest previous-minor patch; the running
   # version once the cluster is in that minor, listed by REGULAR or not;
   # the comment above the data source has the rest.
   min_master_version = local.lagging_version
