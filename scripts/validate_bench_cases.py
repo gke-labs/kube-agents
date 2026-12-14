@@ -334,12 +334,6 @@ KNOWN_UNREGISTERED = {
     "project-review-names-no-candidate-past-the-cap": (
         "#8281: needs the project-review-canary built-in row with its schedule-table entry, and a project repository on each CI pool project (#8490)"
     ),
-    # The project planner's plan drafting (#9515). Its red twin on main and
-    # three greens come from held twin pull requests; the entry goes when the
-    # case enters hack/eval/nightly-cases.txt with the rest of the plan cases.
-    "planner-drafts-a-plan": (
-        "#9515: registered with the plan cases once its red twin on main and three greens are in"
-    ),
     # The project planner's slice-1 cases (#8280). They need the
     # project-planner profile enabled on the eval install (the chart's profile
     # entry, off by default) and a profile task that names no cluster able to
