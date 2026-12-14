@@ -15,6 +15,9 @@ from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import chat_message as cm
+
+#: The shared label-check fixtures, beside the Go rule (a2a/lib/chattext).
+CHATTEXT_TESTDATA = Path(__file__).resolve().parents[3] / "a2a" / "lib" / "chattext" / "testdata"
 import slack_presenter as sp
 
 #: The Go port's shared cases (a2a/lib/chatanswer), whose expected values are this module's.
@@ -43,7 +46,7 @@ class StandaloneTest(unittest.TestCase):
             elif isinstance(node, ast.ImportFrom) and node.module:
                 roots.add(node.module.split(".")[0])
         self.assertEqual(
-            roots - {"__future__", "re", "unicodedata", "urllib", "collections", "typing", "chat_notify", "slack_moments", "slack_presenter",
+            roots - {"__future__", "bisect", "re", "unicodedata", "urllib", "collections", "typing", "chat_notify", "slack_moments", "slack_presenter",
                      "slack_status"},
             set(),
         )
@@ -113,6 +116,19 @@ class ButtonTextTest(unittest.TestCase):
         links = cm._links([("\U0001f9d1\u200d\U0001f4bb On-call runbook", "https://example.com/runbook"),
                            ("Pro\u00adcedure", "https://example.com/p")])
         self.assertEqual([l["text"] for l in links], ["\U0001f9d1\U0001f4bb On-call runbook", "Procedure"])
+
+    def test_the_label_host_check_answers_as_the_validator_does(self):
+        # The vector the Go rule and the console page are held to (#9316).
+        cases = json.loads((CHATTEXT_TESTDATA / "label-host-cases.json").read_text())
+        self.assertGreaterEqual(len(cases), 10)
+        for c in cases:
+            with self.subTest(case=c["name"]):
+                self.assertEqual(cm._label_misnames_host(c["label"], c["dest"]), c["misnames"])
+
+    def test_the_ignorable_ranges_are_the_go_rules(self):
+        # chattext.LabelIgnorable's set, which a Go test keeps current in this file.
+        want = json.loads((CHATTEXT_TESTDATA / "label-ignorable-ranges.json").read_text())
+        self.assertEqual([list(r) for r in cm.LABEL_IGNORABLE_RANGES], want)
 
     def test_letters_emoji_and_punctuation_are_kept(self):
         for label in ("Région · Zürich", "🚀 Canary first", "a – b"):
@@ -300,17 +316,40 @@ class ChoicesTest(unittest.TestCase):
         chat = cm.report_message("x", after_rows="\n".join(f"line {i}" for i in range(7)))
         self.assertEqual(chat["after"], [f"line {i}" for i in range(5)])
 
-    def test_a_triage_reply_starts_with_its_label(self):
+    def test_a_triage_reply_names_its_option_and_holds_no_title(self):
         triage = {"headline": "Down.", "fold_title": "why", "links": [],
-                  "choices": [("Roll back (recommended)", "apply Option A: Roll back", True),
-                              ("Scale", "apply Option B: Scale", False)]}
+                  "choices": [("Roll back (recommended)", "apply Option A", True),
+                              ("Scale", "apply Option B", False)]}
         chat = cm.triage_message(triage, "report")
         self.assertEqual(chat["choices"], [
-            {"text": "Roll back", "reply": "Roll back — apply Option A", "primary": True},
-            {"text": "Scale", "reply": "Scale — apply Option B"},
+            {"text": "Roll back", "reply": "apply Option A", "primary": True},
+            {"text": "Scale", "reply": "apply Option B"},
         ])
         self.assertIsNone(cm.triage_message(triage, "x" * (cm.FOLD_TEXT_MAX + 1)))
-        self.assertTrue(cm.triage_text(triage, "report").startswith("Down.\nRoll back — apply Option A\n"))
+        # The fallback names each option beside the reply that asks for it.
+        self.assertTrue(cm.triage_text(triage, "report").startswith("Down.\nRoll back — apply Option A\nScale — apply Option B\n"))
+        single = {"headline": "Down.", "fold_title": "why", "links": [], "choices": [("Roll back", "apply", True)]}
+        self.assertEqual(cm.triage_message(single, "report")["choices"], [{"text": "Roll back", "reply": "apply", "primary": True}])
+
+    def test_a_triage_reply_that_is_not_a_fixed_option_reply_makes_no_message(self):
+        # A triage choice whose reply is not a fixed option reply makes no message: the alert keeps the threaded reply.
+        for reply in (
+            "apply Option A: Roll back", "apply: Roll back", "Roll back — apply Option A", "Roll back",
+            "apply option a", "apply Option AB", "apply Option A\nScale", "apply Option A ", "",
+            "apply:", "apply Option b",
+        ):
+            with self.subTest(reply=reply):
+                triage = {"headline": "Down.", "fold_title": "why", "links": [], "choices": [("Roll back", reply, True)]}
+                self.assertIsNone(cm.triage_message(triage, "report"))
+
+    def test_only_a_fixed_option_reply_may_leave_its_label_out(self):
+        for reply in ("apply", "apply Option A", "apply Option Z"):
+            self.assertEqual(cm._choice("Roll back", reply), {"text": "Roll back", "reply": reply})
+        for reply in (
+            "apply Option A: Scale", "apply the second one", "apply Option a", "apply Option A\nnow", "Apply",
+            "apply:", "apply Option b",
+        ):
+            self.assertIsNone(cm._choice("Roll back", reply), reply)
 
     def test_a_link_whose_label_names_another_host_is_dropped(self):
         # The validator refuses the whole message for it; the composer drops the one link.
@@ -356,6 +395,16 @@ class PrOpenedTest(unittest.TestCase):
         self.assertEqual(chat["note"], "Opened PR #412 for review.")
         self.assertEqual([link["text"] for link in chat["links"]], ["Open PR ↗", "Files changed ↗"])
         self.assertEqual(chat["links"][1]["url"], pr + "/files")
+
+    def test_a_draft_proposal_says_it_is_a_draft(self):
+        pr = "https://github.com/acme/fleet-config/pull/412"
+        headline = "I opened draft PR #412 in fleet-config. It's yours to review and mark ready."
+        self.assertEqual(cm.pr_message(pr, "fleet-config", "412", f"Opened {pr}", draft=True)["headline"], headline)
+        self.assertTrue(cm.pr_text(pr, "fleet-config", "412", "x", draft=True).startswith(headline))
+        mr = "https://gitlab.com/platform/infra/-/merge_requests/12"
+        mr_headline = "I opened draft merge request !12 in infra. It's yours to review and mark ready."
+        self.assertEqual(cm.pr_message(mr, "infra", "12", f"Opened {mr}", draft=True)["headline"], mr_headline)
+        self.assertTrue(cm.pr_text(mr, "infra", "12", "x", draft=True).startswith(mr_headline))
 
     def test_a_merged_proposal_says_it_auto_merged(self):
         pr = "https://github.com/acme/fleet-config/pull/412"

@@ -70,6 +70,7 @@ NOT_STARTED_NOTICES = (
     "🚦 not started: every session worker stayed busy while this waited, so I took it out of the line — send it again later, "
     "or `stop` a conversation you started to free one",
     "🚦 not started: this conversation is already waiting for a session worker with 8 messages behind it — send this one once it starts",
+    "🚦 not started: a task is still running here; reply `apply Option B` once it has finished",
     "⚠️ not started: could not mint this task's capability",
     "⚠️ not started: could not close the previous task on the bus; try again in a moment",
     "⚠️ not started: a task is still running here; stop it or wait for it before asking an agent profile",

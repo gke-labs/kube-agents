@@ -65,6 +65,12 @@ after the `synchronize` run for the new one; in a group keyed on the number alon
 displaces that run, and the new head carries no check run under the workflow's name until the
 next push or edit. Keyed by head, a run can only supersede runs for its own head.
 
+One workflow drops the middle of a burst of `main` runs on purpose: `docker-publish-gcp.yml`
+queues `main` pushes in one group with `cancel-in-progress: false`, so its publishes run one at a
+time and the newest waiting run wins. Its runs died together on Cloud Build timeouts when they
+overlapped, and nothing pulls the skipped commits' images by SHA. A workflow whose skipped runs
+matter keeps the run-id fallback.
+
 ## Detect changed files with git, not the API
 
 A `dorny/paths-filter` step on a workflow that starts on `pull_request` sets `token: ""`. With a
@@ -113,9 +119,11 @@ images and `docker://` actions of every workflow against this rule, and that the
 the mirror.
 
 A floating tag resolves to the manifest the mirror last refreshed, which can trail Docker Hub by
-days; pin a digest where that matters. The kind node image the installer matrix starts is the one
+days; pin a digest where that matters. The kind node image the installer matrix starts is an
 exception: kind pairs that image with its own release, so naming one on the mirror would also pin
-the Kubernetes version the matrix tests, and that is a separate decision. Cloud Build has no
+the Kubernetes version the matrix tests, and that is a separate decision. `scripts/mirror_images.sh`
+in `mirror-third-party-images.yml` is the other: it reads each Docker Hub image from the mirror by
+digest, and from Docker Hub when the mirror does not serve that digest. Cloud Build has no
 buildkitd mirror config: the smoke's `deploy/docker/cloudbuild-ci.yaml` passes each Dockerfile's
 Docker Hub base-image ARGs as `$_DOCKER_HUB_MIRROR/...` (#7033), checked by
 `tests/test_cloudbuild_ci_docker_hub_mirror.py`. The publish-side Cloud Build files and literal

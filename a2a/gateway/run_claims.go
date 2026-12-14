@@ -93,8 +93,9 @@ func authorityRunClaims(c capability.RunClaims) *AuthorityRunClaims {
 // a2a-entra) are left out: the Google and Entra classes verify a person, but
 // the person reaches the door through a program, and a door caller is held to
 // a rule of its own (doorUnlisted, delegation.go), so they mint nothing until
-// a decision admits them. The console is left out because every console user
-// is one author (consoleAuthor), so its requester names no one. An allow
+// a decision admits them. The console is left out: its shared author
+// (consoleAuthor) names no one, and a person the console verified a login for
+// (#9208) gets a requester of their own but no tier of their own yet. An allow
 // list, so a backend added later mints nothing until it is listed here.
 func mintsRunClaims(backend string) bool {
 	switch backend {

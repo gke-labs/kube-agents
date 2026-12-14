@@ -15,10 +15,13 @@ a dict is what gets URL-encoded; `f"...?state={state}"` does not. `raw` names a
 media type rather than smuggling one through as a header, so a transport with
 no notion of headers can still honour it. `with_headers` asks for the answer's
 headers as well, `(payload, headers)` with lower-case names, for a forge that
-counts a listing in a header; only the HTTP transport has them. The HTTP
-transport also keeps the request quota the latest answer reported, read by the
-forge's own `quota_from_headers`, and answers it from `quota()`; the CLI
-transport sees no headers and answers None, unknown.
+counts a listing in a header; only the HTTP transport has them. Each
+transport keeps the request quota the latest answer reported, read by the
+forge's own `quota_from_headers`, and answers it from `quota()`, and which of
+the forge's quotas that answer described from `resource_quota()`. The CLI
+transport has the headers only when the forge names the argument that makes
+its CLI print them (`Forge.cli_headers_args`); without it, it answers None,
+unknown.
 
 What a transport owns, and no forge may:
 
@@ -63,6 +66,18 @@ LOGGER = logging.getLogger(__name__)
 
 # What a CLI prints when the call reached the forge and the forge said no.
 _HTTP_STATUS_RE = re.compile(r"\(HTTP (\d{3})\)")
+# What a CLI told to print the answer's head puts before the body: the status
+# line, one `Name: value` line per header, and an empty line. The status line
+# ends in a bare newline and the headers in CRLF on `gh` 2.106; both endings
+# are read on every line.
+_CLI_STATUS_LINE_RE = re.compile(r"HTTP/\d(?:\.\d)? \d{3}\b[^\r\n]*\r?\n")
+_CLI_HEADER_LINE_RE = re.compile(r"([!#$%&'*+.^_`|~0-9A-Za-z-]+):[ \t]*(.*)")
+# The header a refusal names its wait in, in whole seconds (lower-cased, as
+# headers are compared here). The date form is not read: no forge this broker
+# serves sends it on a rate-limit refusal.
+_RETRY_AFTER_HEADER = "retry-after"
+_LINE_END = "\n"
+_CARRIAGE_RETURN = "\r"
 # The `<cli> auth status` convention: a line `Logged in to <host> account <login>`,
 # which some CLI versions print on stdout and others on stderr; both are read.
 _CLI_LOGIN_RE = re.compile(r"Logged in to \S+ account (\S+)")
@@ -122,6 +137,67 @@ def _with_query(path: str, params: Mapping[str, Any] | None) -> str:
     return f"{path}{joiner}{urlencode(pairs, doseq=True)}"
 
 
+def split_cli_head(stdout: str) -> tuple[dict[str, str] | None, str]:
+    """`(headers, body)` of what a CLI printed when told to include the answer's head.
+
+    The headers have lower-case names. Anything that is not exactly a status
+    line, header lines and an empty line is no head: the answer is
+    `(None, stdout)`, the output as it came, so a CLI that printed the body
+    alone is read as it always was.
+    """
+    status = _CLI_STATUS_LINE_RE.match(stdout)
+    if status is None:
+        return None, stdout
+    headers: dict[str, str] = {}
+    at = status.end()
+    while True:
+        end = stdout.find(_LINE_END, at)
+        if end < 0:
+            return None, stdout
+        line = stdout[at:end].rstrip(_CARRIAGE_RETURN)
+        at = end + 1
+        if not line:
+            return headers, stdout[at:]
+        found = _CLI_HEADER_LINE_RE.fullmatch(line)
+        if found is None:
+            return None, stdout
+        headers[found.group(1).lower()] = found.group(2).strip()
+
+
+def read_quota(reader: Callable[[Mapping[str, Any]], Any] | None, received: Any) -> Any:
+    """What `reader` makes of one answer's headers, or None when it cannot be read.
+
+    `received` is the headers as the answer carried them; the reader gets
+    lower-case names. A quota reading never fails the call it rode on.
+    """
+    if reader is None:
+        return None
+    try:
+        return reader({str(name).lower(): value for name, value in received.items()})
+    except Exception:  # noqa: BLE001 -- a quota reading never fails the call it rode on
+        return None
+
+
+def read_retry_after(received: Any) -> float | None:
+    """The whole seconds an answer's `Retry-After` named, or None."""
+    try:
+        headers = {str(name).lower(): value for name, value in received.items()}
+        value = str(headers.get(_RETRY_AFTER_HEADER) or "").strip()
+    except Exception:  # noqa: BLE001 -- a wait that cannot be read is an unknown one
+        return None
+    return float(value) if value.isascii() and value.isdigit() else None
+
+
+def resource_reading(found: Any) -> tuple[str, QuotaReading] | None:
+    """`found` when it is a `(resource, reading)` that says how much remains, else None."""
+    if not isinstance(found, tuple) or len(found) != 2:
+        return None
+    resource, reading = found
+    if not isinstance(resource, str) or not isinstance(reading, QuotaReading) or reading.remaining is None:
+        return None
+    return resource, reading
+
+
 class CliTransport:
     """A forge CLI that follows the `<cli> api` convention.
 
@@ -145,11 +221,25 @@ class CliTransport:
         executable: str,
         overrides: Mapping[int, Override] | None = None,
         raw_read_args: tuple[str, ...] = (),
+        headers_args: tuple[str, ...] = (),
+        quota_from_headers: Callable[[Mapping[str, Any]], QuotaReading | None] | None = None,
+        resource_quota_from_headers: Callable[[Mapping[str, Any]], Any] | None = None,
+        whoami_route: str = "",
     ) -> None:
         self._runner = runner
+        # The API route the CLI's identity lookup asks on (`Forge.cli_whoami_route`).
+        self._whoami_route = whoami_route or ""
         self._executable = executable
         self._overrides = overrides or {}
         self._raw_read_args = tuple(raw_read_args)
+        # What makes this CLI print the answer's status line and headers before
+        # the body. Empty, the CLI prints the body alone and no quota is read.
+        self._headers_args = tuple(headers_args)
+        self._quota_from_headers = quota_from_headers
+        self._resource_quota_from_headers = resource_quota_from_headers
+        self._quota: QuotaReading | None = None
+        self._resource_quota: tuple[str, QuotaReading] | None = None
+        self._retry_after: float | None = None
 
     def api(
         self,
@@ -162,8 +252,8 @@ class CliTransport:
         with_headers: bool = False,
     ) -> Any:
         if with_headers:
-            # `<cli> api` prints the body alone, so the headers a count is read
-            # from never reach this side. Refused before anything runs.
+            # The head a CLI prints, where it prints one, is read for the quota
+            # alone and is not handed to a caller. Refused before anything runs.
             raise ForgeUnsupported(
                 f"the `{self._executable}` CLI transport cannot answer `with-headers`; "
                 "a call that reads response headers needs the HTTP transport"
@@ -175,13 +265,16 @@ class CliTransport:
         if body is not None:
             argv += ["--input", "-"]
             stdin = json.dumps(body)
+        # Last, so every argument before it sits where it always has.
+        argv += self._headers_args
         done = self._runner(argv, stdin=stdin)
+        answered = self._body(done.stdout or "", refused=done.returncode != 0)
         if done.returncode != 0:
-            raise self._failure(done.stderr or "", done.stdout or "")
+            raise self._failure(done.stderr or "", answered)
         if raw:
-            return done.stdout or ""
+            return answered
         try:
-            return json.loads(done.stdout or "null")
+            return json.loads(answered or "null")
         except json.JSONDecodeError as exc:
             raise WorkspaceError(
                 "the forge returned something that is not JSON",
@@ -225,8 +318,44 @@ class CliTransport:
         return found.group(1).strip() if found else ""
 
     def quota(self) -> QuotaReading | None:
-        """Always unknown: `<cli> api` prints the body alone, never the headers."""
-        return None
+        """The request quota the latest answer that reported one reported, or
+        None: none has, or this CLI is not told to print the answer's headers."""
+        return self._quota
+
+    def resource_quota(self) -> tuple[str, QuotaReading] | None:
+        """The latest reading with the forge's name for the quota it described."""
+        return self._resource_quota
+
+    def retry_after(self) -> float | None:
+        """The seconds the latest refusal asked the caller to wait, or None."""
+        return self._retry_after
+
+    def whoami_path(self) -> str:
+        """Where `whoami` asks, when that is a route with a quota of its own, else ""."""
+        return self._whoami_route
+
+    def _body(self, stdout: str, refused: bool) -> str:
+        """The answer's body, with what its head said of the quota kept.
+
+        Without the argument that prints the head, or where the output does
+        not open with one, the output is the body, as it was before.
+        """
+        self._retry_after = None
+        if not self._headers_args:
+            return stdout
+        headers, body = split_cli_head(stdout)
+        if headers is None:
+            return stdout
+        reading = read_quota(self._quota_from_headers, headers)
+        # A reading that says nothing of what remains would only erase a good one.
+        if isinstance(reading, QuotaReading) and reading.remaining is not None:
+            self._quota = reading
+        named = resource_reading(read_quota(self._resource_quota_from_headers, headers))
+        if named is not None:
+            self._resource_quota = named
+        if refused:
+            self._retry_after = read_retry_after(headers)
+        return body
 
     def _failure(self, stderr: str, stdout: str = "", default: int = 0) -> WorkspaceError:
         """The forge's refusal, with the reason it actually gave as the detail.
@@ -527,6 +656,7 @@ class HttpTransport:
         whoami_graphql: str = "",
         allow_http: bool = False,
         quota_from_headers: Callable[[Mapping[str, Any]], QuotaReading | None] | None = None,
+        resource_quota_from_headers: Callable[[Mapping[str, Any]], Any] | None = None,
     ) -> None:
         allowed_schemes = ("https://", "http://") if allow_http else ("https://",)
         if not base_url.startswith(allowed_schemes):
@@ -554,7 +684,10 @@ class HttpTransport:
         self._outer_deadline = outer_deadline
         self._opener = opener
         self._quota_from_headers = quota_from_headers
+        self._resource_quota_from_headers = resource_quota_from_headers
         self._quota: QuotaReading | None = None
+        self._resource_quota: tuple[str, QuotaReading] | None = None
+        self._retry_after: float | None = None
         # Built once for the transport's life when no CA file is named, as
         # before CA files existed; only a forge that names one builds per
         # call, so a remounted file is the next call's trust.
@@ -671,6 +804,7 @@ class HttpTransport:
             # A refusal carries the quota too, and a throttled one is the
             # answer that says when the quota comes back.
             self._note_quota(getattr(exc, "headers", None) or {})
+            self._note_retry_after(getattr(exc, "headers", None) or {})
             return self._refused(exc.code, self._error_text(exc, deadline))
         except WorkspaceError:
             raise
@@ -701,6 +835,7 @@ class HttpTransport:
             # forge that could not be reached.
             raise forge_error(0, _broken_answer(exc)) from exc
         self._note_quota(headers)
+        self._retry_after = None
         text = payload.decode("utf-8", "replace")
         if raw:
             parsed: Any = text
@@ -720,18 +855,33 @@ class HttpTransport:
         None when none has (or the forge reads no quota headers)."""
         return self._quota
 
+    def resource_quota(self) -> tuple[str, QuotaReading] | None:
+        """The latest reading with the forge's name for the quota it described
+        (`Forge.resource_quota_from_headers`), or None when none has been read."""
+        return self._resource_quota
+
+    def whoami_path(self) -> str:
+        """Where `whoami` asks, when that is a route of its own with a quota of
+        its own (the GraphQL endpoint), else ""."""
+        return self._whoami_graphql or ""
+
+    def retry_after(self) -> float | None:
+        """The seconds the latest refusal asked the caller to wait, or None
+        when it named none (or the latest call was not refused)."""
+        return self._retry_after
+
+    def _note_retry_after(self, received: Any) -> None:
+        self._retry_after = read_retry_after(received)
+
     def _note_quota(self, received: Any) -> None:
-        if self._quota_from_headers is None:
-            return
-        try:
-            headers = {str(name).lower(): value for name, value in received.items()}
-            reading = self._quota_from_headers(headers)
-        except Exception:  # noqa: BLE001 -- a quota reading never fails the call it rode on
-            return
+        reading = read_quota(self._quota_from_headers, received)
         # A reading that says nothing of what remains would only erase a
         # good one; the previous reading stands.
         if isinstance(reading, QuotaReading) and reading.remaining is not None:
             self._quota = reading
+        named = resource_reading(read_quota(self._resource_quota_from_headers, received))
+        if named is not None:
+            self._resource_quota = named
 
     def _error_text(self, exc: urllib.error.HTTPError, deadline: float) -> str:
         """What a refusal said, read under the same deadline as an answer.

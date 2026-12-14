@@ -16,9 +16,10 @@ import (
 //
 // A model response arrives as streamed partial events, then once more
 // whole: text is emitted from the partials, and from a whole event only
-// when no partial carried it. A tool call is emitted the first time its id
-// is seen. Every tool call gets exactly one tool result: its function
-// response, or, when the turn ends without one, a failed result.
+// when no partial carried it, one Whole line per run of its text parts.
+// A tool call is emitted the first time its id is seen. Every tool call
+// gets exactly one tool result: its function response, or, when the turn
+// ends without one, a failed result.
 type mapper struct {
 	emit     func(coreagentwire.Event)
 	streamed bool // a partial text delta since the last whole event
@@ -27,6 +28,9 @@ type mapper struct {
 	answered map[string]bool
 	usage    coreagentwire.Usage
 	final    string
+	// reads is the class of each failed read_file call, which the
+	// read-failure plugin records before the call's result reaches here.
+	reads *readFailures
 }
 
 func newMapper(emit func(coreagentwire.Event)) *mapper {
@@ -47,7 +51,22 @@ func (m *mapper) observe(ev *session.Event) {
 		return
 	}
 	var whole []string
+	// A whole event's run of text parts, or of thinking parts, is one block
+	// (m.final joins them the same way), so it goes out as one line: a step
+	// line split across two parts arrives whole, as streamed pieces arrive
+	// in a delta the adapter rejoins.
+	var block strings.Builder
+	blockKind := ""
+	flush := func() {
+		if block.Len() > 0 {
+			m.emit(coreagentwire.Event{Type: blockKind, Text: block.String(), Whole: true})
+			block.Reset()
+		}
+	}
 	for _, p := range ev.Content.Parts {
+		if p.Text == "" || p.FunctionCall != nil || p.FunctionResponse != nil {
+			flush()
+		}
 		switch {
 		case p.FunctionCall != nil:
 			id := p.FunctionCall.ID
@@ -66,7 +85,13 @@ func (m *mapper) observe(ev *session.Event) {
 			m.answered[id] = true
 			out, _ := json.Marshal(p.FunctionResponse.Response)
 			_, failed := p.FunctionResponse.Response["error"]
-			m.emit(coreagentwire.Event{Type: coreagentwire.TypeToolResult, ID: id, Tool: p.FunctionResponse.Name, Text: string(out), Failed: failed})
+			// Taken whatever the result, so a class never outlives its call.
+			class := m.reads.take(id)
+			ev := coreagentwire.Event{Type: coreagentwire.TypeToolResult, ID: id, Tool: p.FunctionResponse.Name, Text: string(out), Failed: failed}
+			if failed && p.FunctionResponse.Name == readFileTool {
+				ev.ErrorClass = class
+			}
+			m.emit(ev)
 		case p.Text != "":
 			kind := coreagentwire.TypeText
 			if p.Thought {
@@ -76,13 +101,18 @@ func (m *mapper) observe(ev *session.Event) {
 				m.streamed = true
 				m.emit(coreagentwire.Event{Type: kind, Text: p.Text})
 			} else if !m.streamed {
-				m.emit(coreagentwire.Event{Type: kind, Text: p.Text})
+				if kind != blockKind {
+					flush()
+					blockKind = kind
+				}
+				block.WriteString(p.Text)
 			}
 			if kind == coreagentwire.TypeText && !ev.Partial {
 				whole = append(whole, p.Text)
 			}
 		}
 	}
+	flush()
 	// The result is the model's last whole response: one with no text (a
 	// tool call alone, or an empty stop) clears an earlier preamble rather
 	// than leave it standing as the answer.

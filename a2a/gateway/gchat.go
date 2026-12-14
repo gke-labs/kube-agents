@@ -1787,7 +1787,11 @@ func (g *Gateway) resolvePrincipal(backend, authorID string) string {
 	case a2aEntraBackend:
 		return g.resolveA2AEntraPrincipal(authorID)
 	case consoleBackend:
-		if authorID == consoleAuthor {
+		// The shared console author, or a person the console adapter
+		// verified a login token for (consolePersonPrefix, set only after
+		// the check, #9208): both are frames from the console door, which
+		// only the console principals can publish to.
+		if authorID == consoleAuthor || (strings.HasPrefix(authorID, consolePersonPrefix) && len(authorID) > len(consolePersonPrefix)) {
 			return consolePrincipal
 		}
 		return ""
@@ -2016,7 +2020,7 @@ func gchatThreadName(s string) (space, thread string, ok bool) {
 	return space, s, true
 }
 
-// gchatIsSpaceName is lib.GchatIsSpaceName, the shape the Hermes bridge
-// holds a schedule destination to as well: a bare space resource name
+// gchatIsSpaceName is lib.GchatIsSpaceName, the shape a schedule destination
+// is held to as well, by this gateway and by the Hermes bridge: a bare space resource name
 // ("spaces/AAA", nothing nested under it).
 func gchatIsSpaceName(s string) bool { return lib.GchatIsSpaceName(s) }

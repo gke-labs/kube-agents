@@ -32,8 +32,9 @@ import (
 // equal names are refused as DuplicatePluginName. No operator volume starts
 // with "plugin-" (TestNoOperatorVolumeIsNamedLikeAPluginVolume). A storage can
 // collide: one named "plugin" renders "plugin-vol", which is plugin "vol"'s
-// volume too. That case is not handled here; it follows the storage drop of
-// #9045 (#9034).
+// volume too. The plugin keeps the name there as well: the storage renders no
+// volume and no mount (podStorages), its claim is still created, and
+// VolumesDropped names it under the same reason.
 
 const pluginVolumeNamePrefix = "plugin-"
 
@@ -88,24 +89,49 @@ func attachedPluginVolumesFrom(ctx context.Context) pluginVolumes {
 	return attachedPluginVolumes(plugins)
 }
 
-// pluginVolumeCollisions is the set of names on the CR's two volume lists
-// that an attached plugin's volume also carries.
+// pluginVolumeCollisions is the set of names on the CR's two volume lists,
+// and of the volumes of the storages the render keeps, that an attached
+// plugin's volume also carries. A storage <s> renders the volume <s>-vol and a
+// plugin <p> the volume plugin-<p>; plugin names carry no '-', so the one pair
+// that meets is a storage named "plugin" and a plugin named "vol".
 func pluginVolumeCollisions(agent *agentv1alpha1.PlatformAgent, pv pluginVolumes) map[string]bool {
 	if agent.Spec.Deployment == nil || len(pv.byVolume) == 0 {
 		return nil
 	}
 	var names map[string]bool
-	for _, list := range [][]corev1.Volume{agent.Spec.Deployment.ExtraVolumes, agent.Spec.Deployment.SidecarVolumes} {
-		for _, v := range list {
-			if _, ok := pv.byVolume[v.Name]; ok {
-				if names == nil {
-					names = map[string]bool{}
-				}
-				names[v.Name] = true
+	add := func(name string) {
+		if _, ok := pv.byVolume[name]; ok {
+			if names == nil {
+				names = map[string]bool{}
 			}
+			names[name] = true
 		}
 	}
+	for _, list := range [][]corev1.Volume{agent.Spec.Deployment.ExtraVolumes, agent.Spec.Deployment.SidecarVolumes} {
+		for _, v := range list {
+			add(v.Name)
+		}
+	}
+	for _, st := range renderedStorages(agent) {
+		add(StorageVolumeName(st.Name))
+	}
 	return names
+}
+
+// podStorages is renderedStorages without the storages whose volume an
+// attached plugin's volume carries. The plugin keeps the name: the storage
+// renders no volume and no mount. Its claim is still created, by
+// buildCustomPVCs from renderedStorages, so the data on it stays and comes
+// back when the plugin is detached or the storage renamed.
+func podStorages(agent *agentv1alpha1.PlatformAgent, pv pluginVolumes) []agentv1alpha1.StorageSpec {
+	kept := renderedStorages(agent)
+	if len(pv.byVolume) == 0 {
+		return kept
+	}
+	return stripMatching(kept, func(st agentv1alpha1.StorageSpec) bool {
+		_, ok := pv.byVolume[StorageVolumeName(st.Name)]
+		return ok
+	})
 }
 
 // pluginVolumeStatusUnknown reports whether VolumesDropped cannot be decided
@@ -120,11 +146,20 @@ func pluginVolumeStatusUnknown(agent *agentv1alpha1.PlatformAgent, pv pluginVolu
 	if pv.known || agent.Spec.Deployment == nil {
 		return false
 	}
+	pluginShaped := func(name string) bool {
+		stem, ok := strings.CutPrefix(name, pluginVolumeNamePrefix)
+		return ok && isValidPluginName(stem)
+	}
 	for _, list := range [][]corev1.Volume{agent.Spec.Deployment.ExtraVolumes, agent.Spec.Deployment.SidecarVolumes} {
 		for _, v := range list {
-			if stem, ok := strings.CutPrefix(v.Name, pluginVolumeNamePrefix); ok && isValidPluginName(stem) {
+			if pluginShaped(v.Name) {
 				return true
 			}
+		}
+	}
+	for _, st := range renderedStorages(agent) {
+		if pluginShaped(StorageVolumeName(st.Name)) {
+			return true
 		}
 	}
 	return false
@@ -151,6 +186,11 @@ func pluginVolumeDroppedEntries(agent *agentv1alpha1.PlatformAgent, pv pluginVol
 			if collide[v.Name] {
 				entries = append(entries, fmt.Sprintf(pluginVolumeDroppedEntryFormat, list.field, i, v.Name, pv.byVolume[v.Name]))
 			}
+		}
+	}
+	for i, st := range agent.Spec.Deployment.Storages {
+		if vol := StorageVolumeName(st.Name); collide[vol] && !StorageDropped(agent, st.Name) && !managedClaimStorage(agent, st) {
+			entries = append(entries, fmt.Sprintf(pluginStorageDroppedEntryFormat, storagesField, i, st.Name, vol, pv.byVolume[vol]))
 		}
 	}
 	for i, m := range agent.Spec.Deployment.ExtraVolumeMounts {

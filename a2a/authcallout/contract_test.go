@@ -84,7 +84,10 @@ func TestTheOperatorsRenderedMapParses(t *testing.T) {
 	// credential.schedule.ask.* and reads credential.schedule.reply.>
 	// (TestOnlyTheGatewayReachesTheSessionRevocationsPrincipal,
 	// TestTheBrokerAsksTheGatewayOnTheScheduleSubjectAlone).
-	want := map[string]bool{"provision": true, "kv-compact": true, "session": true, "agent": true, "verifier": true, "dispatcher": true, "gateway": true, "session-revocations": true}
+	// `web-console` is the web console server's (#9208), keyed on the console
+	// pod's ServiceAccount, in CONSOLE: a console turn, a read request to the
+	// gateway and its own inbox, and no read of the bus.
+	want := map[string]bool{"provision": true, "kv-compact": true, "session": true, "agent": true, "verifier": true, "dispatcher": true, "gateway": true, "session-revocations": true, "web-console": true}
 	for _, id := range m.Identities {
 		if !want[id.User] {
 			t.Errorf("the operator renders a principal this package did not expect: %q", id.User)

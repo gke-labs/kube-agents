@@ -404,7 +404,7 @@
     },
     {
       "id": "read-list",
-      "rule": "Reads are the read-verb list's, and a raw read pages only the listed collections; the API server's own endpoints (/metrics) are refused.",
+      "rule": "Reads are the read-verb list's, and a raw read pages only the listed collections or a collection in a *.cnrm.cloud.google.com group; the API server's own endpoints (/metrics) are refused.",
       "broker": {
         "file": "agents/platform/scripts/command_policy.py",
         "symbol": "KUBECTL_RAW_COLLECTIONS: frozenset[str] = frozenset(",
