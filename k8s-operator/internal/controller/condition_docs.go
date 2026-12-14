@@ -96,7 +96,7 @@ var platformAgentConditionDocs = []conditionDoc{
 	{
 		Type:    tierPermissionsRenderedCondition,
 		Written: "While any Tier sets spec.permissions",
-		Meaning: "Whether every tier that sets permissions was rendered into `<agent>-a2a-tier-permissions` and its ClusterRole into `<agent>-tier-rbac`. `True`, `AllRendered`. `False`, `OverBudget`: tiers are taken in name order until the space for them (about 700 KiB of each ConfigMap) is spent, and the message names each tier past it. Those tiers render with no rules and an error, so the broker refuses their tasks every read, and they get no ClusterRole. Removed when no tier sets permissions.",
+		Meaning: "Whether every tier that sets permissions was rendered into `<agent>-a2a-tier-permissions` and its ClusterRole into `<agent>-tier-rbac`. `True`, `AllRendered`. `False`, `OverBudget`: tiers are taken in name order until the space for them (about 700 KiB of each ConfigMap) is spent, and the message names each tier past it. Those tiers render with no rules and an error, which kube-proxy and the broker refuse every request once they read the file, and they get no ClusterRole. Removed when no tier sets permissions. Left as it is while the operator can't read Tiers.",
 	},
 	{
 		Type:    a2aIdentityMapAppliedConditionType,

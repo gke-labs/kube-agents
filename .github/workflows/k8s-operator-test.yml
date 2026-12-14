@@ -66,8 +66,8 @@ on:
       # The dispatch fixture tests read these rendered fixtures the same way.
       - "a2a/lib/testdata/**"
       - "a2a/dispatch/testdata/**"
-      # The tier tests hold the operator's tiers.json and tier-permissions.json to these fixtures,
-      # which a2a/capability, kube-proxy and the broker read.
+      # The tier tests hold the operator's tiers.json and tier-permissions.json to these fixtures:
+      # a2a/capability reads the first, and kube-proxy and the broker will read the second.
       - "a2a/capability/testdata/**"
       - "agents/platform/scripts/testdata/operator-tier-permissions.json"
       # kube_proxy_profiles_test.go holds the operator's render of kube-proxy's

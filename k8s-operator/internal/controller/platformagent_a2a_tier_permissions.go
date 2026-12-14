@@ -25,8 +25,8 @@ import (
 // spec.permissions into two ConfigMaps of their own:
 //
 //   - <agent>-a2a-tier-permissions, key tier-permissions.json: each tier that
-//     sets permissions, with its rules in a fixed order and their hash. The
-//     broker reads it (#9367). It's never part of tiers.json:
+//     sets permissions, with its rules in a fixed order and their hash.
+//     kube-proxy and the broker will read it (#9440). It's never part of tiers.json:
 //     capability.ParseTierFile reads that with unknown fields refused, so a
 //     verifier, gateway or callout that hasn't rolled yet would drop the whole
 //     file. It isn't in tiers.json's ConfigMap either, so a large set can't
@@ -44,12 +44,12 @@ import (
 // Size: a ConfigMap holds 1 MiB, and one Tier at the CRD's limits renders to
 // more than that. Tiers are taken in name order until tierPermissionsBudget
 // is spent; each one after that renders deny-all (no rules, and an error),
-// so the broker refuses it everything, and is left out of the ClusterRole
-// bundle. The TierPermissionsRendered condition names them.
+// which the readers will refuse every request (#9440), and is left out of
+// the ClusterRole bundle. The TierPermissionsRendered condition names them.
 const (
 	a2aTierPermissionsKey = "tier-permissions.json"
 	// tierPermissionsHashAnnotation is on each rendered ClusterRole: the
-	// hash of the rules it was rendered from. The broker compares it as an
+	// hash of the rules it was rendered from. A reader compares it as an
 	// opaque string with the hash in tier-permissions.json.
 	tierPermissionsHashAnnotation = "kubeagents.x-k8s.io/tier-permissions-hash"
 	tierPermissionsTierLabel      = "kubeagents.x-k8s.io/tier"
@@ -74,7 +74,7 @@ const (
 	tierPermissionsAllRendered       = "AllRendered"
 	tierPermissionsOverBudget        = "OverBudget"
 	tierPermissionsAllRenderedFormat = "%d tier(s) with permissions rendered"
-	tierPermissionsOverBudgetFormat  = "tier(s) %s render deny-all: their rules don't fit the space left for tier permissions (about %d KiB), so their tasks are refused every read; shorten those tiers' rules"
+	tierPermissionsOverBudgetFormat  = "tier(s) %s render deny-all: their rules don't fit the space left for tier permissions (about %d KiB), so they render with no rules; shorten those tiers' rules"
 )
 
 func a2aTierPermissionsName(agent *agentv1alpha1.PlatformAgent) string {
@@ -177,7 +177,7 @@ func tierClusterRole(namespace string, e a2aTierPermissionsEntry) *rbacv1.Cluste
 // the names of the tiers rendered deny-all.
 //
 // A tier deleted while a profile drains it has no entry: its narrowing ends
-// with it, and the broker applies the default policy to the tasks still
+// with it, and the readers (#9440) will apply the default policy to the tasks still
 // draining at it. Deleting a tier that has permissions takes the same
 // escalate check as removing them (the kube-agents-tier-permissions policy).
 func tierPermissionsEntries(namespace string, tiers []agentv1alpha1.Tier) ([]a2aTierPermissionsEntry, []string) {

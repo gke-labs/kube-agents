@@ -70,7 +70,7 @@ type TierSpec struct {
 	// Permissions is what the tier's tasks may do on a cluster, as rules the
 	// operator renders into a ClusterRole bundle and into a tier table (#9329).
 	// Absent, the tier keeps the install's default read policy. Phase one holds
-	// read rules only, and they can only narrow that policy.
+	// read rules only, which only ever narrow that policy once enforced.
 	// +optional
 	Permissions *TierPermissions `json:"permissions,omitempty"`
 }
