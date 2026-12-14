@@ -132,7 +132,7 @@ jobs:
         env:
           CONTROLLER_DIGEST: ${{ steps.build-controller.outputs.digest }}
         run: |
-          cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/k8s-operator@$CONTROLLER_DIGEST"
+          .github/scripts/cosign_retry.sh cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/k8s-operator@$CONTROLLER_DIGEST"
 
   publish-agents:
     name: Publish Agent Images
@@ -506,26 +506,26 @@ jobs:
           HERMES_BRIDGE_DIGEST: ${{ steps.build-hermes-bridge.outputs.digest }}
           WEB_CONSOLE_DIGEST: ${{ steps.build-web-console.outputs.digest }}
         run: |
-          cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/platform-agent@$PLATFORM_DIGEST"
-          cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/replay-proxy@$REPLAY_PROXY_DIGEST"
-          cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/credential-proxy@$CREDENTIAL_PROXY_DIGEST"
-          cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/kube-proxy@$KUBE_PROXY_DIGEST"
-          cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/k8s-api-proxy@$K8S_API_PROXY_DIGEST"
-          cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/agent-sandbox@$AGENT_SANDBOX_DIGEST"
-          cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/pubsub-platform@$PUBSUB_PLATFORM_DIGEST"
-          cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/gke-stockout-investigator@$STOCKOUT_INVESTIGATOR_DIGEST"
-          cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/a2a-gateway@$A2A_GATEWAY_DIGEST"
-          cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/a2a-worker@$A2A_WORKER_DIGEST"
-          cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/persona-cluster@$PERSONA_CLUSTER_DIGEST"
-          cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/persona-tse@$PERSONA_TSE_DIGEST"
-          cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/persona-fleet-audit@$PERSONA_FLEET_AUDIT_DIGEST"
-          cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/persona-helpers@$PERSONA_HELPERS_DIGEST"
-          cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/persona-helpers-cluster@$PERSONA_HELPERS_CLUSTER_DIGEST"
-          cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/persona-project-planner@$PERSONA_PROJECT_PLANNER_DIGEST"
-          cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/a2a-authcallout@$A2A_AUTHCALLOUT_DIGEST"
-          cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/a2a-tools@$A2A_TOOLS_DIGEST"
-          cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/a2a-teams-inbound@$A2A_TEAMS_INBOUND_DIGEST"
-          cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/a2a-verifier@$A2A_VERIFIER_DIGEST"
-          cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/a2a-dispatcher@$A2A_DISPATCHER_DIGEST"
-          cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/hermes-bridge@$HERMES_BRIDGE_DIGEST"
-          cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/web-console@$WEB_CONSOLE_DIGEST"
+          .github/scripts/cosign_retry.sh cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/platform-agent@$PLATFORM_DIGEST"
+          .github/scripts/cosign_retry.sh cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/replay-proxy@$REPLAY_PROXY_DIGEST"
+          .github/scripts/cosign_retry.sh cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/credential-proxy@$CREDENTIAL_PROXY_DIGEST"
+          .github/scripts/cosign_retry.sh cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/kube-proxy@$KUBE_PROXY_DIGEST"
+          .github/scripts/cosign_retry.sh cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/k8s-api-proxy@$K8S_API_PROXY_DIGEST"
+          .github/scripts/cosign_retry.sh cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/agent-sandbox@$AGENT_SANDBOX_DIGEST"
+          .github/scripts/cosign_retry.sh cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/pubsub-platform@$PUBSUB_PLATFORM_DIGEST"
+          .github/scripts/cosign_retry.sh cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/gke-stockout-investigator@$STOCKOUT_INVESTIGATOR_DIGEST"
+          .github/scripts/cosign_retry.sh cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/a2a-gateway@$A2A_GATEWAY_DIGEST"
+          .github/scripts/cosign_retry.sh cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/a2a-worker@$A2A_WORKER_DIGEST"
+          .github/scripts/cosign_retry.sh cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/persona-cluster@$PERSONA_CLUSTER_DIGEST"
+          .github/scripts/cosign_retry.sh cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/persona-tse@$PERSONA_TSE_DIGEST"
+          .github/scripts/cosign_retry.sh cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/persona-fleet-audit@$PERSONA_FLEET_AUDIT_DIGEST"
+          .github/scripts/cosign_retry.sh cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/persona-helpers@$PERSONA_HELPERS_DIGEST"
+          .github/scripts/cosign_retry.sh cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/persona-helpers-cluster@$PERSONA_HELPERS_CLUSTER_DIGEST"
+          .github/scripts/cosign_retry.sh cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/persona-project-planner@$PERSONA_PROJECT_PLANNER_DIGEST"
+          .github/scripts/cosign_retry.sh cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/a2a-authcallout@$A2A_AUTHCALLOUT_DIGEST"
+          .github/scripts/cosign_retry.sh cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/a2a-tools@$A2A_TOOLS_DIGEST"
+          .github/scripts/cosign_retry.sh cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/a2a-teams-inbound@$A2A_TEAMS_INBOUND_DIGEST"
+          .github/scripts/cosign_retry.sh cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/a2a-verifier@$A2A_VERIFIER_DIGEST"
+          .github/scripts/cosign_retry.sh cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/a2a-dispatcher@$A2A_DISPATCHER_DIGEST"
+          .github/scripts/cosign_retry.sh cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/hermes-bridge@$HERMES_BRIDGE_DIGEST"
+          .github/scripts/cosign_retry.sh cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/web-console@$WEB_CONSOLE_DIGEST"

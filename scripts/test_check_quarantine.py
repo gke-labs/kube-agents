@@ -1,5 +1,6 @@
 """Tests for scripts/check_quarantine.py, plus the offline check over the whole tree."""
 
+import http.client
 import sys
 import unittest
 import urllib.error
@@ -237,18 +238,25 @@ class GitHubTest(unittest.TestCase):
                 self.assertEqual([], self.run_check(FakeAPI({4357: issue(4357, body=body)})).failures)
 
     def test_one_unreadable_issue_is_reported_and_the_rest_still_checked(self):
-        class Refusing(FakeAPI):
-            def get(self, path, tolerate=()):
-                if path.endswith("/1"):
-                    raise urllib.error.HTTPError(path, 403, "Forbidden", {}, None)
-                return super().get(path, tolerate)
+        for failure in (
+            urllib.error.HTTPError("/1", 403, "Forbidden", {}, None),
+            http.client.RemoteDisconnected("Remote end closed connection without response"),
+            http.client.IncompleteRead(b"partial"),
+        ):
+            with self.subTest(failure=type(failure).__name__):
 
-        go = 'if os.Getenv("KA_RUN_QUARANTINED") == "" {\n\tt.Skip("quarantined: gke-labs/kube-agents#1")\n}\n'
-        api = Refusing({4357: issue(4357, state="closed")})
-        report = self.run_check(api, files=(("a_test.go", go), ("test_b.py", PY_GATED)))
-        self.assertEqual(2, len(report.failures), report.failures)
-        self.assertIn("could not be read", report.failures[0])
-        self.assertIn("closed", report.failures[1])
+                class Refusing(FakeAPI):
+                    def get(self, path, tolerate=()):
+                        if path.endswith("/1"):
+                            raise failure
+                        return super().get(path, tolerate)
+
+                go = 'if os.Getenv("KA_RUN_QUARANTINED") == "" {\n\tt.Skip("quarantined: gke-labs/kube-agents#1")\n}\n'
+                api = Refusing({4357: issue(4357, state="closed")})
+                report = self.run_check(api, files=(("a_test.go", go), ("test_b.py", PY_GATED)))
+                self.assertEqual(2, len(report.failures), report.failures)
+                self.assertIn("could not be read", report.failures[0])
+                self.assertIn("closed", report.failures[1])
 
     def test_cause_and_race_may_arrive_in_a_comment(self):
         api = FakeAPI({4357: issue(4357, body="bot-filed table")}, comments={4357: [{"body": GOOD_BODY}]})

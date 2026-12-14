@@ -103,6 +103,21 @@ EMAIL_MARKER = "[REDACTED_EMAIL]"
 # holds one is left alone rather than masked again, which is what used to turn
 # a blanked `password: [REDACTED_SECRET]` line into `[REDACTED_SECRET]]`.
 REDACTED_MARKER_PREFIX = "[REDACTED_"
+
+
+class _TokenSpan:
+    """Where a token's mask starts and ends, read as a match's `start()` and `end()`."""
+
+    __slots__ = ("_start", "_end")
+
+    def __init__(self, start: int, end: int) -> None:
+        self._start, self._end = start, end
+
+    def start(self) -> int:
+        return self._start
+
+    def end(self) -> int:
+        return self._end
 # A value that is nothing but redaction markers is already masked. One that
 # starts with a marker and holds more is not: an earlier pass masked a token
 # at its start (a glued-key head, #9136) and the rest may be a secret.
@@ -1136,6 +1151,28 @@ class AuditRedactor:
         return "".join(pieces)
 
     @classmethod
+    def _jwt_end_through_overlap(cls, text: str, match: "re.Match[str]") -> int:
+        """Where a JWT match's mask ends: past any JWT that starts inside its last part and runs on past it.
+
+        The last part's alphabet takes in an `eyJ` and what follows it up to
+        the next `.`, so a JWT that starts there would otherwise end at the
+        match and keep its later parts. Every `eyJ` from the last part's start
+        up to the end so far is tried, the end moving out as each one reaches
+        past it, so a JWT that starts in a joined one's middle part goes too.
+        A start that doesn't reach past the end skips the rest of its first
+        segment, as `_search_jwt` does: every `eyJ` in that segment reaches the
+        same `.` with a shorter first part. Linear in what it reads.
+        """
+        end = match.end()
+        at = text.find("eyJ", match.start() + match.group(0).rfind(".") + 1, end)
+        while at != -1:
+            joined = cls.JWT_PATTERN.match(text, at)
+            if joined is not None and joined.end() > end:
+                end = joined.end()
+            at = text.find("eyJ", cls.JWT_FIRST_SEGMENT_PATTERN.match(text, at).end(), end)
+        return end
+
+    @classmethod
     def _mask_jwts(cls, text: str) -> str:
         """`text` with each JWT_PATTERN match masked, as `JWT_PATTERN.sub` masks it, in time linear in the text (#8322).
 
@@ -1156,7 +1193,7 @@ class AuditRedactor:
                 continue
             pieces.append(text[kept_from : match.start()])
             pieces.append(REDACTED_SECRET_MARKER)
-            kept_from = match.end()
+            kept_from = cls._jwt_end_through_overlap(text, match)
             at = text.find("eyJ", kept_from)
         if not pieces:
             return text
@@ -1204,7 +1241,7 @@ class AuditRedactor:
         )
 
     @classmethod
-    def _glued_token_matches(cls, text: str) -> Iterator["re.Match[str]"]:
+    def _glued_token_matches(cls, text: str) -> Iterator[Any]:
         """Each match of a token a glued key may end: every pattern of
         ``GLUED_TOKEN_PATTERNS``, then each JWT (#9136).
 
@@ -1221,8 +1258,12 @@ class AuditRedactor:
             found = cls._search_jwt(text, position)
             if found is None:
                 return
-            yield found
-            position = found.end()
+            # A JWT that starts in this one's last part and runs on past it is
+            # masked with it (`_jwt_end_through_overlap`), so a key glued to
+            # the end of that run is the one this pass must find.
+            end = cls._jwt_end_through_overlap(text, found)
+            yield _TokenSpan(found.start(), end)
+            position = end
 
     @classmethod
     def _mask_glued_token_heads(cls, line: str) -> str:
