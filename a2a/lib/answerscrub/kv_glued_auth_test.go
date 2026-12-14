@@ -72,3 +72,69 @@ func TestGluedAuthorizationIdempotent(t *testing.T) {
 		}
 	}
 }
+
+// On the joined-JWT shapes #9411 redacts, the last step with credentials and
+// their wider pieces leaves nothing visible that the last step as it was
+// (joined parts, JWT part pieces alone) redacts.
+func TestGluedAuthorizationOnlyAddsToJoinedJWTs(t *testing.T) {
+	r := rand.New(rand.NewSource(9411))
+	al := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
+	body := func(n int) string {
+		b := make([]byte, n)
+		for i := range b {
+			b[i] = al[r.Intn(len(al))]
+		}
+		return string(b)
+	}
+	jwt := func() string {
+		return "eyJ" + body(10+r.Intn(20)) + "." + body(10+r.Intn(30)) + "." + body(5+r.Intn(30))
+	}
+	glue := []string{"", "-", "_", "Q", "ghp_" + body(14), "AKIA" + strings.ToUpper(body(16)) + "zz", "ya29." + body(20)}
+	tails := []string{"", " end", "password=hunter2SYNTH", "Password : hunter2SYNTH", "-password is hunter2SYNTH", "s3://AKID:hunter2SYNTH@b/x", "authorization: Bearer " + body(30), "\n"}
+	asBefore := func(s string) string {
+		saved := lastStepPieceRuns
+		lastStepPieceRuns = []pieceRun{{jwtPartByte, 0}}
+		defer func() { lastStepPieceRuns = saved }()
+		return scrubJoinedJWTsLast(scrubInlineTo(s, nil), lastStepTexts{parts: jwtJoinedParts(s)})
+	}
+	for i := 0; i < 5000; i++ {
+		var sb strings.Builder
+		sb.WriteString("x ")
+		for j := 0; j < 1+r.Intn(4); j++ {
+			if j > 0 {
+				sb.WriteString(glue[r.Intn(len(glue))])
+			}
+			sb.WriteString(jwt())
+		}
+		sb.WriteString(tails[r.Intn(len(tails))])
+		in := sb.String()
+		before, now := asBefore(in), ScrubInline(in)
+		for k := 0; k+6 <= len(in); k++ {
+			if w := in[k : k+6]; strings.Contains(now, w) && !strings.Contains(before, w) {
+				t.Fatalf("%q shows %q, which the last step as it was redacts:\n before %q\n    now %q", in, w, before, now)
+			}
+		}
+	}
+}
+
+// A short credential is redacted wherever it stands, and a credential's
+// piece by a marker is taken in from where the credential starts, after its
+// key's separator.
+func TestGluedAuthorizationShortCredentialAndPieces(t *testing.T) {
+	in := "x password=hunter2SYNTHvalueAuthorization: Basic Zq7SyX end"
+	if out := ScrubInline(in); strings.Contains(out, "Zq7SyX") {
+		t.Errorf("ScrubInline(%q) = %q, keeps the short credential", in, out)
+	}
+	for _, tc := range []struct {
+		in    string
+		creds []string
+		want  string
+	}{
+		{"k=abcauthorization=https://u:" + Redacted + "\" end", []string{"https://u:pw@h/x"}, "k=abcauthorization=" + Redacted + "\" end"},
+		{"x " + Redacted + "@h/x end", []string{"https://u:pw@h/x"}, "x " + Redacted + " end"},
+	} {
+		if got := redactLastStep(tc.in, lastStepTexts{creds: tc.creds}); got != tc.want {
+			t.Errorf("redactLastStep(%q, %q) = %q, want %q", tc.in, tc.creds, got, tc.want)
+		}
+	}
+}
