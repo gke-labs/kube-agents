@@ -2413,6 +2413,25 @@ class TestPlanRecordsMatchTheSharedRows(unittest.TestCase):
             self.assertEqual(dm.load_records(Path(tmp)), [])
             self.assertEqual(dm.load_plan_records(Path(tmp)), [])
 
+    def test_one_root_spelled_two_ways_reads_each_plan_once(self):
+        # ./knowledge, knowledge and knowledge// are one directory to the
+        # curator (filepath.Join cleans them), so validate reads each plan
+        # once and reports no duplicate id.
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / ".kube-agents").mkdir()
+            (Path(tmp) / ".kube-agents" / "intent.yaml").write_text(
+                "paths: [./knowledge, knowledge, knowledge//]\n", encoding="utf-8")
+            plan_dir = Path(tmp) / "knowledge" / "plan"
+            plan_dir.mkdir(parents=True)
+            (plan_dir / "PLN-2026-014.md").write_text(self._rows()[0]["text"], encoding="utf-8")
+            self.assertEqual(dm._plan_record_dirs(Path(tmp)), ["knowledge/plan", "knowledge/plans"])
+            self.assertEqual([r.path for r in dm.load_plan_records(Path(tmp))], ["knowledge/plan/PLN-2026-014.md"])
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = dm.main(["--repo", tmp, "validate", "--project"])
+            out = json.loads(buf.getvalue())
+            self.assertEqual((rc, out["records"]), (0, 1), out)
+
     def test_an_intent_yaml_root_moves_the_plan_directory(self):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / ".kube-agents").mkdir()

@@ -32,6 +32,7 @@ import fnmatch
 import hashlib
 import json
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -1052,7 +1053,9 @@ def _plan_record_dirs(repo: Path) -> List[str]:
             loaded = None
         if isinstance(loaded, dict) and isinstance(loaded.get("paths"), list):
             for raw_p in loaded["paths"]:
-                clean = str(raw_p or "").strip().strip("/")
+                # Cleaned as filepath.Join cleans the curator's roots, so one
+                # root spelled two ways (./knowledge, knowledge) is read once.
+                clean = posixpath.normpath(str(raw_p or "").strip()).strip("/") if str(raw_p or "").strip() else ""
                 if clean and clean != "." and ".." not in clean and clean not in roots:
                     roots.append(clean)
     dirs: List[str] = []
@@ -1074,6 +1077,7 @@ def load_plan_records(repo: Path) -> List[Record]:
     parse is kept with its parse error, and one whose type isn't plan is kept
     as it is; cmd_validate refuses both."""
     out = []
+    seen = set()
     for d in _plan_record_dirs(repo):
         base = repo / d
         if not base.is_dir():
@@ -1082,10 +1086,16 @@ def load_plan_records(repo: Path) -> List[Record]:
             if p.name.lower() in SKIP_FILENAMES:
                 continue
             rel = str(p.relative_to(repo))
+            if rel in seen:
+                continue
+            seen.add(rel)
             try:
                 out.append(parse_record(p.read_text(encoding="utf-8", errors="replace"), rel))
             except (ValueError, yaml.YAMLError) as exc:
                 out.append(Record(path=rel, meta={"_parse_error": str(exc)}, body=""))
+    # By path, as the curator sorts them, so the first of two files with one
+    # id is the same file in both.
+    out.sort(key=lambda r: r.path)
     return out
 
 

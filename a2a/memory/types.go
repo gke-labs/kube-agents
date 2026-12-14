@@ -933,24 +933,29 @@ func NormalizeRepoRecords(repoID, role string, recs []Record) []Record {
 			cp.Meta.Untrusted = true
 		}
 		rawID := strings.TrimSpace(cp.Meta.ID)
-		if normRole == RoleContext || cp.IsUntrusted() || !isValidDocRecordID(rawID) {
-			cp.Meta.ID = sanitizeUntrustedRecordID(cp)
-			if seenIDs[cp.Meta.ID] && !isValidDocRecordID(rawID) {
-				sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%d", cp.Path, rawID, len(out))))
-				base := cp.Meta.ID
-				if len(base) > 75 {
-					base = strings.TrimRight(base[:75], "._-")
+		// A project plan keeps its id as written, untrimmed, so validatePlan
+		// refuses what decision_memory.py validate does.
+		projectPlan := cp.Meta.Type == RecordTypePlan && normRole == RoleProject
+		if !projectPlan {
+			if normRole == RoleContext || cp.IsUntrusted() || !isValidDocRecordID(rawID) {
+				cp.Meta.ID = sanitizeUntrustedRecordID(cp)
+				if seenIDs[cp.Meta.ID] && !isValidDocRecordID(rawID) {
+					sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%d", cp.Path, rawID, len(out))))
+					base := cp.Meta.ID
+					if len(base) > 75 {
+						base = strings.TrimRight(base[:75], "._-")
+					}
+					cp.Meta.ID = fmt.Sprintf("%s-%s", base, strings.ToUpper(hex.EncodeToString(sum[:])[:4]))
 				}
-				cp.Meta.ID = fmt.Sprintf("%s-%s", base, strings.ToUpper(hex.EncodeToString(sum[:])[:4]))
+			} else {
+				cp.Meta.ID = rawID
 			}
-		} else {
-			cp.Meta.ID = rawID
 		}
 		// A project plan keeps its status as written: indexProjectRepo
 		// validates it after this, and a clamp would turn a status a plan
 		// doesn't take into one it does. Anything else is clamped, a plan
 		// read from any other repository included.
-		if cp.Meta.Type != RecordTypePlan || normRole != RoleProject {
+		if !projectPlan {
 			cp.Meta.Status = clampRecordStatus(cp.Meta.Status, StatusProposed)
 		}
 		seenIDs[cp.Meta.ID] = true
