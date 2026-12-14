@@ -1,0 +1,2 @@
+change: "session pods and `AgentProfile` workers run on Ubuntu 26.04 LTS"
+meets: "Every install with the A2A stack. The `a2a-worker` image moves from Debian 13 (`trixie-slim`) to Ubuntu 26.04 LTS (`resolute`), carrying Python 3.14 (was 3.13), `jq` 1.8 (was 1.7) and `git` 2.53 (was 2.47). The UID/GID 1000 `node` user, `/home/node`, `kubectl`, and all shipped scripts stay at the same paths, and no Node runtime is installed. A custom persona script that depends on Debian-only package names or Python 3.13 behavior fails until updated."

@@ -278,7 +278,7 @@ steps:
         build_and_push() { # <Dockerfile suffix> <image URI> <build context> [extra docker build args...]
           docker build --platform linux/amd64 -t "$$2" -f "a2a/Dockerfile.$$1" \
             --build-arg GOLANG_IMAGE="$_DOCKER_HUB_MIRROR/library/golang" \
-            --build-arg DEBIAN_IMAGE="$_DOCKER_HUB_MIRROR/library/debian" \
+            --build-arg UBUNTU_IMAGE="$_DOCKER_HUB_MIRROR/library/ubuntu" \
             "$${@:4}" \
             "$$3"
           docker push "$$2"

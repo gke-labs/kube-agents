@@ -1,24 +1,26 @@
-"""The worker image is Debian with the worker's user, and carries no Node.
+"""The worker image is Ubuntu with the worker's user, and carries no Node.
 
-a2a/Dockerfile.worker used to build its final stage on the node image. Nothing
-in the worker runs Node: the worker adapter and the core-agent harness are Go
-binaries, and each MCP server the harness starts is the worker adapter itself.
-The node image was there for its `node` user (UID and GID 1000, home
-/home/node), which the session spawner and the operator's profile worker pods
-rely on, and it brought npm, whose bundled modules were every Node package
-finding in a scan of the image. The final stage is now the Debian base
-images.json pins, and it creates that user itself.
+a2a/Dockerfile.worker used to build its final stage on the node image and later
+on Debian 13. Nothing in the worker runs Node: the worker adapter and the
+core-agent harness are Go binaries, and each MCP server the harness starts is
+the worker adapter itself. The node image was there for its `node` user (UID
+and GID 1000, home /home/node), which the session spawner and the operator's
+profile worker pods rely on, and it brought npm, whose bundled modules were
+every Node package finding in a scan of the image. The final stage is now the
+Ubuntu 26.04 LTS base images.json pins, removes Ubuntu's stock UID/GID 1000
+`ubuntu` user, and creates the `node` user itself.
 
 These tests hold four things about the final stage, read as instructions and
 shell commands, so a comment or a quoted string can neither fail nor satisfy
 them:
 
-- its base is images.json's `debian` entry, not a node image;
+- its base is images.json's `ubuntu` entry, not a node image;
 - no command it runs is Node or a JavaScript package manager, no package it
   installs is one, and nothing it copies in is one. A sentence that mentions
   npm in a file the stage writes (a license notice, say) is not a command;
-- it creates group and user `node` with id 1000 and home /home/node, runs as
-  that user, and sets HOME to that directory;
+- it removes Ubuntu's stock `ubuntu` user, creates group and user `node` with
+  id 1000 and home /home/node, runs as that user, and sets HOME to that
+  directory;
 - its apt layer runs `apt-get upgrade` between the update and the install.
 
 Each check also runs against changed copies of the Dockerfile that break it, so
@@ -36,7 +38,9 @@ from pathlib import Path
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _WORKER_DOCKERFILE = _REPO_ROOT / "a2a" / "Dockerfile.worker"
 _INVENTORY = _REPO_ROOT / "images.json"
-_BASE_ENTRY = "debian"
+_BASE_ENTRY = "ubuntu"
+_STOCK_USER = "ubuntu"
+_USERDEL_STOCK = ["userdel", "-r", _STOCK_USER]
 _DOCKER_HUB_PREFIXES = ("docker.io/library/", "docker.io/", "library/")
 # The Node runtime and the JavaScript package managers, as a command or as the
 # last component of a path.
@@ -255,7 +259,7 @@ def _names_node_program(path: str) -> bool:
 
 
 def _base_problems(dockerfile_text: str, inventory: dict) -> list[str]:
-    """What is wrong with the final stage's base; empty when it is the inventory's Debian pin."""
+    """What is wrong with the final stage's base; empty when it is the inventory's Ubuntu pin."""
     entry = next(image for image in inventory["images"] if image["name"] == _BASE_ENTRY)
     want = f"{_repository(entry['repository'])}:{entry['tag']}"
     stages = _stages(_instructions(dockerfile_text))
@@ -320,6 +324,14 @@ def _user_problems(dockerfile_text: str) -> list[str]:
     stage = _stages(_instructions(dockerfile_text))[-1][2]
     commands = [command for run in _stage_commands(stage) for command in run]
     problems = []
+    if _USERDEL_STOCK not in commands:
+        problems.append(f"no `{' '.join(_USERDEL_STOCK)}`")
+    elif _GROUPADD in commands and commands.index(_USERDEL_STOCK) > commands.index(
+        _GROUPADD
+    ):
+        problems.append(
+            f"`{' '.join(_USERDEL_STOCK)}` runs after `{' '.join(_GROUPADD)}`"
+        )
     if _GROUPADD not in commands:
         problems.append(f"no `{' '.join(_GROUPADD)}`")
     if _USERADD not in commands:
@@ -416,7 +428,7 @@ class WorkerImageBaseTest(unittest.TestCase):
         self.text = _WORKER_DOCKERFILE.read_text(encoding="utf-8")
         self.inventory = json.loads(_INVENTORY.read_text(encoding="utf-8"))
 
-    def test_the_final_stage_is_the_inventorys_debian_pin(self) -> None:
+    def test_the_final_stage_is_the_inventorys_ubuntu_pin(self) -> None:
         self.assertEqual(_base_problems(self.text, self.inventory), [])
 
     def test_the_final_stage_runs_installs_and_copies_no_node(self) -> None:
@@ -435,22 +447,23 @@ class WorkerImageBaseTest(unittest.TestCase):
 class ChangedCopiesTest(unittest.TestCase):
     """Each check, against copies of the Dockerfile changed to break it."""
 
-    _FROM = "FROM ${DEBIAN_IMAGE}:${DEBIAN_VERSION}\n"
-    _IMAGE_ARG = "ARG DEBIAN_IMAGE=debian\n"
-    _VERSION_ARG = "ARG DEBIAN_VERSION=trixie-slim@"
-    _GROUPADD_LINE = "RUN groupadd --gid 1000 node \\\n"
+    _FROM = "FROM ${UBUNTU_IMAGE}:${UBUNTU_VERSION}\n"
+    _IMAGE_ARG = "ARG UBUNTU_IMAGE=ubuntu\n"
+    _VERSION_ARG = "ARG UBUNTU_VERSION=resolute@"
+    _USERDEL_LINE = "RUN userdel -r ubuntu \\\n"
+    _GROUPADD_LINE = "    && groupadd --gid 1000 node \\\n"
     _USERADD_LINE = (
         "    && useradd --uid 1000 --gid node --shell /bin/bash --create-home node \\\n"
     )
-    _UPGRADE_LINE = "    && apt-get upgrade -y --no-install-recommends \\\n"
-    _INSTALL_LINE = "    && apt-get install -y --no-install-recommends ca-certificates curl python3 python3-yaml jq git \\\n"
+    _UPGRADE_LINE = "    && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \\\n"
+    _INSTALL_LINE = "    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl python3 python3-yaml jq git \\\n"
     _USER_LINE = "USER node\n"
     _HOME_LINE = "ENV HOME=/home/node \\\n"
     _ENTRYPOINT = 'ENTRYPOINT ["/usr/local/bin/worker-adapter"]\n'
     # The line an open change adds to the final stage: prose about npm, in a file.
     _LICENSE_NOTICE = (
         "RUN printf '%s\\n' \\\n"
-        '      "Debian packages: /usr/share/doc/<package>/copyright." \\\n'
+        '      "Ubuntu packages: /usr/share/doc/<package>/copyright." \\\n'
         '      "npm packages: the license files in each package under /usr/local/lib/node_modules." \\\n'
         "      >> /usr/share/licenses/kube-agents/README\n"
     )
@@ -462,6 +475,7 @@ class ChangedCopiesTest(unittest.TestCase):
         for line in (
             self._FROM,
             self._IMAGE_ARG,
+            self._USERDEL_LINE,
             self._GROUPADD_LINE,
             self._USERADD_LINE,
             self._UPGRADE_LINE,
@@ -486,7 +500,7 @@ class ChangedCopiesTest(unittest.TestCase):
             (
                 "the node image by ARG default",
                 self.text.replace(
-                    self._IMAGE_ARG, "ARG DEBIAN_IMAGE=docker.io/library/node\n"
+                    self._IMAGE_ARG, "ARG UBUNTU_IMAGE=docker.io/library/node\n"
                 ),
                 "built on a node image",
             ),
@@ -501,21 +515,19 @@ class ChangedCopiesTest(unittest.TestCase):
                 "built on a node image",
             ),
             (
-                "another Debian pin",
-                self.text.replace(
-                    self._VERSION_ARG, "ARG DEBIAN_VERSION=bookworm-slim@"
-                ),
-                "not images.json's debian entry",
+                "another Ubuntu pin",
+                self.text.replace(self._VERSION_ARG, "ARG UBUNTU_VERSION=noble@"),
+                "not images.json's ubuntu entry",
             ),
             (
-                "an unpinned Debian",
-                self.text.replace(self._FROM, "FROM debian:trixie-slim\n"),
-                "not images.json's debian entry",
+                "an unpinned Ubuntu",
+                self.text.replace(self._FROM, "FROM ubuntu:resolute\n"),
+                "not images.json's ubuntu entry",
             ),
             (
                 "another image",
                 self.text.replace(self._FROM, "FROM python:3.14-slim\n"),
-                "not images.json's debian entry",
+                "not images.json's ubuntu entry",
             ),
         ):
             with self.subTest(case=case):
@@ -595,8 +607,21 @@ class ChangedCopiesTest(unittest.TestCase):
     def test_a_missing_or_different_user_is_a_problem(self) -> None:
         for case, text, expected in (
             (
+                "no stock user removal",
+                self.text.replace(self._USERDEL_LINE, "RUN true \\\n"),
+                "no `userdel -r ubuntu`",
+            ),
+            (
+                "stock user removed after groupadd",
+                self.text.replace(
+                    self._USERDEL_LINE + self._GROUPADD_LINE,
+                    "RUN groupadd --gid 1000 node \\\n    && userdel -r ubuntu \\\n",
+                ),
+                "runs after `groupadd",
+            ),
+            (
                 "no group",
-                self.text.replace(self._GROUPADD_LINE, "RUN true \\\n"),
+                self.text.replace(self._GROUPADD_LINE, ""),
                 "no `groupadd",
             ),
             ("no user", self.text.replace(self._USERADD_LINE, ""), "no `useradd"),
@@ -692,7 +717,7 @@ class ChangedCopiesTest(unittest.TestCase):
                 "no -y",
                 self.text.replace(
                     self._UPGRADE_LINE,
-                    "    && apt-get upgrade --no-install-recommends \\\n",
+                    "    && DEBIAN_FRONTEND=noninteractive apt-get upgrade --no-install-recommends \\\n",
                 ),
                 "has no -y",
             ),

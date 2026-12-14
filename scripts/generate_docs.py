@@ -811,7 +811,7 @@ ORIGIN_SECTIONS: list[tuple[str, str, str]] = [
         "build-time",
         "Base images",
         "Needed only to rebuild the images above from source, not to run an install. "
-        "Each is a build arg on its Dockerfile, so a mirrored rebuild passes the copy's reference.",
+        "Each entry with an Override is a build arg on its Dockerfile, so a mirrored rebuild passes the copy's reference.",
     ),
 ]
 

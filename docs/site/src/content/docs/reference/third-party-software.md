@@ -5,17 +5,18 @@ sidebar:
   order: 13
 ---
 
-The kube-agents container images are built on third-party base images: Debian and distroless. Those base images contain operating system packages, some of them under licenses such as the GNU GPL and LGPL. This page lists, for each image, where its packages, their licenses and their source code are. It covers the packages the images' package managers installed (dpkg); runtimes and tools copied in as files, such as Node.js, Python and Envoy, are not in those package lists. [Software from outside the package manager](#software-from-outside-the-package-manager) lists where their license files are.
+The kube-agents container images are built on third-party base images: Debian, Ubuntu and distroless. Those base images contain operating system packages, some of them under licenses such as the GNU GPL and LGPL. This page lists, for each image, where its packages, their licenses and their source code are. It covers the packages the images' package managers installed (dpkg); runtimes and tools copied in as files, such as Node.js, Python and Envoy, are not in those package lists. [Software from outside the package manager](#software-from-outside-the-package-manager) lists where their license files are.
 
 ## Where each image lists its packages
 
-| Images                                                                                                                                                                                                                                              | Base                                                                      | Package list in the image | License of each package              |
-| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- | ------------------------- | ------------------------------------ |
-| `a2a-worker`, `agent-sandbox`, `replay-proxy`, `persona-cluster`, `persona-tse`, `persona-fleet-audit`, `persona-helpers`, `persona-helpers-cluster`, `persona-project-planner`, `pubsub-platform`, `gke-stockout-investigator`, `credential-proxy` | Debian (directly, or through `node` or `python` slim images)              | `/var/lib/dpkg/status`    | `/usr/share/doc/<package>/copyright` |
-| `platform-agent`                                                                                                                                                                                                                                    | Debian, through the Hermes agent base image (`nousresearch/hermes-agent`) | `/var/lib/dpkg/status`    | `/usr/share/doc/<package>/copyright` |
-| `a2a-gateway`, `a2a-dispatcher`, `a2a-tools`, `a2a-verifier`, `a2a-authcallout`, `a2a-teams-inbound`, `web-console`, `hermes-bridge`, `k8s-operator`, `kube-proxy`, `k8s-api-proxy`                                                                 | distroless static (`gcr.io/distroless/static`)                            | `/var/lib/dpkg/status.d/` | `/usr/share/doc/<package>/copyright` |
+| Images                                                                                                                                                                                                                                | Base                                                                      | Package list in the image | License of each package              |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- | ------------------------- | ------------------------------------ |
+| `agent-sandbox`, `replay-proxy`, `persona-cluster`, `persona-tse`, `persona-fleet-audit`, `persona-helpers`, `persona-helpers-cluster`, `persona-project-planner`, `pubsub-platform`, `gke-stockout-investigator`, `credential-proxy` | Debian (directly, or through the `python` slim image)                     | `/var/lib/dpkg/status`    | `/usr/share/doc/<package>/copyright` |
+| `a2a-worker`                                                                                                                                                                                                                          | Ubuntu (`docker.io/library/ubuntu`)                                       | `/var/lib/dpkg/status`    | `/usr/share/doc/<package>/copyright` |
+| `platform-agent`                                                                                                                                                                                                                      | Debian, through the Hermes agent base image (`nousresearch/hermes-agent`) | `/var/lib/dpkg/status`    | `/usr/share/doc/<package>/copyright` |
+| `a2a-gateway`, `a2a-dispatcher`, `a2a-tools`, `a2a-verifier`, `a2a-authcallout`, `a2a-teams-inbound`, `web-console`, `hermes-bridge`, `k8s-operator`, `kube-proxy`, `k8s-api-proxy`                                                   | distroless static (`gcr.io/distroless/static`)                            | `/var/lib/dpkg/status.d/` | `/usr/share/doc/<package>/copyright` |
 
-Each image names its Debian release in `/usr/lib/os-release`.
+Each image names its Debian or Ubuntu release in `/usr/lib/os-release`.
 
 The row for `platform-agent` describes an image built on the Hermes agent base image.
 
@@ -29,7 +30,7 @@ In `platform-agent`, Node.js is not from Debian and not from the Hermes image. I
 
 ## Software from outside the package manager
 
-Some images install software that is not a Debian package. The image build puts the license and notice files of that software into the image. The table gives the path for each. Root owns each file under `/usr/share/licenses`, and any user can read it.
+Some images install software that is not a Debian or Ubuntu package. The image build puts the license and notice files of that software into the image. The table gives the path for each. Root owns each file under `/usr/share/licenses`, and any user can read it.
 
 | Software                                             | Images                                                                | License and notice files in the image                                                         |
 | ---------------------------------------------------- | --------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
@@ -64,6 +65,7 @@ The Google Cloud CLI packages in `credential-proxy` are Debian packages from Goo
 ## Where the source code is
 
 - **Debian packages:** the current version of each package's source is at <https://sources.debian.org>. Versions it no longer carries, as an older image may contain, are in the snapshot archive at <https://snapshot.debian.org>. Use the package names and versions from the image's package list above.
+- **Ubuntu packages:** package records and source links are at <https://packages.ubuntu.com>, and source packages are published on Launchpad (<https://launchpad.net/ubuntu>). Use the package names and versions from `/var/lib/dpkg/status`.
 - **Packages from outside Debian** (in `credential-proxy`): the Google Cloud CLI packages are published by Google (<https://cloud.google.com/sdk>), `kubectl`'s source is at <https://github.com/kubernetes/kubernetes>, `gh`'s at <https://github.com/cli/cli>, and Envoy's at <https://github.com/envoyproxy/envoy>.
 - **Tools in `agent-sandbox`:** `kubectl`'s source is at <https://github.com/kubernetes/kubernetes>, `helm`'s at <https://github.com/helm/helm>, `yq`'s at <https://github.com/mikefarah/yq>, `leeway`'s at <https://github.com/go-steer/leeway>, and OpenTofu's at <https://github.com/opentofu/opentofu>. Each is at the tag of the version that the tool prints. `a2a-worker` has the same `kubectl`.
 - **Python and npm packages:** the source of each Python package is on PyPI (<https://pypi.org>), or in the repository that its PyPI page names. The source of each npm package is in the npm registry (<https://www.npmjs.com>). Use the name and the version of the package's directory under `/usr/share/licenses/python-packages/` or `/usr/share/licenses/npm-packages/`.
@@ -74,7 +76,7 @@ The Google Cloud CLI packages in `credential-proxy` are Debian packages from Goo
 
 ## Reading an image's package list
 
-To see the packages in an image without running it, export its filesystem and read the list. For example, for a Debian-based image:
+To see the packages in an image without running it, export its filesystem and read the list. For example, for a Debian- or Ubuntu-based image:
 
 ```bash
 crane export ghcr.io/gke-labs/kube-agents/a2a-worker:<tag> - | tar -xO var/lib/dpkg/status | grep -E '^(Package|Version|Source):'
