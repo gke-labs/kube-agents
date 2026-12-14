@@ -164,11 +164,10 @@ OP_AHEAD_OF_CHANNEL = "not_ahead_of_channel"
 # never writes that repository. The hourly scan holds no credential to read
 # it, so such a line reaches a published document only from a hand run.
 OP_AS_SEEDED = "as_seeded"
-# A master on its channel's roster, read by the offered-off-channel role: the
-# pin keeps the running patch, so only the provider dropping it from the
-# roster clears it. Its other shape, a master no route offers, is one the next
-# reconcile's pin step clears when a patch to step to exists, so it keeps the
-# re-apply advice.
+# The offered-off-channel role's one drift shape is a master no route offers,
+# which the next reconcile's pin step clears when a patch to step to exists,
+# so it keeps the re-apply advice. A master on its channel's roster is the
+# state script's `not_ready`, never a drift line.
 OP_OFFERED_OFF_CHANNEL = "offered_off_channel"
 # An age-gate line that read one timestamp; the age is negative when the
 # scanning host's clock lags the cluster's createTime. An unparseable one ends
@@ -180,11 +179,11 @@ AHEAD_OF_CHANNEL_LINE_RE = re.compile(rf'^\S+ \S+ {OP_AHEAD_OF_CHANNEL}: observe
 # A seeded-file line: `repository/<path> as_seeded: observed blob <sha>, seeded
 # blob <sha>; <repair>` or `...: observed nothing; <repair>`.
 AS_SEEDED_LINE_RE = re.compile(rf"^\S+ {OP_AS_SEEDED}: observed ")
-ON_ROSTER_LINE_RE = re.compile(rf'^\S+ \S+ {OP_OFFERED_OFF_CHANNEL}: observed "[^"]+", on \S+ roster, ')
-# The offered-off-channel role's other shape: a master no route offers. The
-# reconcile's pin step clears it only when another route offers a newer patch
-# of the same minor that is not newer than the channel's newest of it.
-NO_ROUTE_LINE_RE = re.compile(rf'^\S+ \S+ {OP_OFFERED_OFF_CHANNEL}: observed "[^"]+", offered by no route at the location$')
+# A master no route offers. The reconcile's pin step clears it only when
+# another route offers a newer patch of the same minor that is not newer than
+# the channel's newest of it. The state script appends ` (why: ...)` to every
+# drift line whose assertion carries a reason, so the line may go on.
+NO_ROUTE_LINE_RE = re.compile(rf'^\S+ \S+ {OP_OFFERED_OFF_CHANNEL}: observed "[^"]+", offered by no route at the location(?: \(why: |$)')
 
 # Reasons written when a whole project could not be checked.
 REASON_NO_BINARY = "{binary} is not on PATH, so nothing was checked"
@@ -485,16 +484,14 @@ def drift_map(document: dict | None) -> dict[str, list[str]]:
 
 
 def no_reapply_op(line: str) -> str | None:
-    """OP_AGE_GATE, OP_AHEAD_OF_CHANNEL, OP_AS_SEEDED or OP_OFFERED_OFF_CHANNEL
-    for a drift line no re-apply clears; None for every other line."""
+    """OP_AGE_GATE, OP_AHEAD_OF_CHANNEL or OP_AS_SEEDED for a drift line no
+    re-apply clears; None for every other line."""
     if AGE_GATE_LINE_RE.match(line):
         return OP_AGE_GATE
     if AHEAD_OF_CHANNEL_LINE_RE.match(line):
         return OP_AHEAD_OF_CHANNEL
     if AS_SEEDED_LINE_RE.match(line):
         return OP_AS_SEEDED
-    if ON_ROSTER_LINE_RE.match(line):
-        return OP_OFFERED_OFF_CHANNEL
     return None
 
 

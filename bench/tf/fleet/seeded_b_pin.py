@@ -24,10 +24,12 @@ not: the upgrades cases read seeded-b for a patch the channel has moved past,
 and a pin at REGULAR's newest patch would relist it on every apply. Two GKE
 rules shape the rest. A control plane moves one minor per upgrade, so a
 cluster further behind (a hold that outlived a REGULAR roll) is pinned to the
-next minor up and reaches the lag minor over the applies that follow; that
-bump prefers the same kind of off-REGULAR patch of the next minor as a create
-does, within REGULAR's newest patch of it, and takes REGULAR's newest
-otherwise, or stays put when REGULAR lists none of that minor. And GKE refuses a minor upgrade from a patch the enrolled
+next minor up and reaches the lag minor over the applies that follow. The
+bump into the lag minor prefers the same kind of off-REGULAR patch as a
+create does, within REGULAR's newest patch of it; a bump into a minor below
+it takes REGULAR's newest, since an off-REGULAR patch there would count as
+held and cost an extra apply. Either takes REGULAR's newest otherwise, or
+stays put when REGULAR lists none of that minor. And GKE refuses a minor upgrade from a patch the enrolled
 channel does not carry ("control plane patch version and the desired control
 plane patch version have matching minor versions",
 release-channels#newer-patch-versions) and allows a same-minor one, so a
@@ -155,7 +157,7 @@ def _offered_step(valid, offered_elsewhere, running):
 
 
 def _prefer_off_regular(valid, offered_elsewhere, minor, regular_choice):
-    """A create or a minor bump lands on `regular_choice`, REGULAR's newest
+    """A create or the bump into the lag minor lands on `regular_choice`, REGULAR's newest
     patch of `minor`, unless another route offers an older patch of that minor
     REGULAR does not list: that one is preferred, so seeded-b starts off
     REGULAR's roster and still offered (the version-offered-off-channel role).
@@ -195,8 +197,14 @@ def choose(regular_default, regular_valid, running, offered_elsewhere=None):
     else:
         # One minor per apply: a cluster further behind the target takes the
         # next minor REGULAR offers; nothing legal to ask for keeps it put.
+        # Only the bump into the lag minor prefers an off-REGULAR patch: one
+        # below it would count as held there and cost an extra apply back
+        # onto REGULAR's list before the next bump.
         target_minor = parse_version(running)[MINOR_INDEX] + 1
-        chosen = _prefer_off_regular(valid, offered_elsewhere, target_minor, _newest_of_minor(valid, target_minor)) or running
+        regular_choice = _newest_of_minor(valid, target_minor)
+        if target_minor == lag_minor:
+            regular_choice = _prefer_off_regular(valid, offered_elsewhere, target_minor, regular_choice)
+        chosen = regular_choice or running
     return {OUT_REGULAR_DEFAULT: regular_default, OUT_LAG_TARGET: lag_target, OUT_RUNNING: running or "", OUT_HELD: held, OUT_PIN: chosen}
 
 

@@ -835,24 +835,27 @@ class NoReapplyDrift(unittest.TestCase):
         line = runner.evaluate(entry, [{"currentMasterVersion": "1.34.12-gke.1011000"}], channel_valid=lambda name: offered)
         self.assertIsNone(fixture_state.no_reapply_op(line))
 
-    def test_the_runners_own_on_roster_line_is_read(self):
-        # On the roster only the provider clears it; offered by no route, the
-        # next reconcile's pin step can, so that line keeps the re-apply advice.
+    def test_the_runners_own_offered_off_channel_lines_are_read(self):
+        # Offered by no route, the next reconcile's pin step can clear it, so
+        # that line keeps the re-apply advice and names its condition. On the
+        # roster is not drift at all: the runner raises NotReady.
         spec = importlib.util.spec_from_file_location("fleet_fixture_state", REPO / "hack" / "fleet-fixture-state.py")
         runner = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(runner)
         entry = {"subject": "cluster", "path": "currentMasterVersion", "op": runner.OP_OFFERED_OFF_CHANNEL, "value": None,
-                 "steps": runner.parse_path("currentMasterVersion")}
+                 "steps": runner.parse_path("currentMasterVersion"), "why": "the case reads a master its channel dropped"}
         regular = ["1.35.10-gke.1204000"]
         master = {"currentMasterVersion": "1.35.10-gke.1204000", "releaseChannel": {"channel": "REGULAR"}}
-        line = runner.evaluate(entry, [master], channel_valid=lambda name: regular, offered_elsewhere=lambda name: [])
-        self.assertEqual(fixture_state.no_reapply_op(line), fixture_state.OP_OFFERED_OFF_CHANNEL)
-        line = runner.evaluate(entry, [dict(master, currentMasterVersion="1.35.8-gke.1975000")],
-                               channel_valid=lambda name: regular, offered_elsewhere=lambda name: [])
+        with self.assertRaises(runner.NotReady):
+            runner.evaluate(entry, [master], channel_valid=lambda name: regular, offered_elsewhere=lambda name: [])
+        problem = runner.evaluate(entry, [dict(master, currentMasterVersion="1.35.8-gke.1975000")],
+                                  channel_valid=lambda name: regular, offered_elsewhere=lambda name: [])
+        line = runner.with_why(problem, entry)
+        self.assertIn(" (why: ", line, "the report's line carries the reason, as a real scan writes it")
         self.assertIsNone(fixture_state.no_reapply_op(line))
         self.assertTrue(fixture_state.offered_by_no_route(line), "the runner's own no-route line is read, so the advice names its condition")
-        self.assertFalse(fixture_state.offered_by_no_route(
-            runner.evaluate(entry, [master], channel_valid=lambda name: regular, offered_elsewhere=lambda name: [])))
+        self.assertTrue(fixture_state.offered_by_no_route(problem), "and without a reason too")
+        self.assertFalse(fixture_state.offered_by_no_route(problem + " and more"))
 
 
 class ProjectList(unittest.TestCase):

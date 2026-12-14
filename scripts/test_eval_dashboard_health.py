@@ -3262,14 +3262,14 @@ class FixtureDrift(unittest.TestCase):
         # An unset channel on the same op is the stack's to restore: the re-apply advice.
         unset = self.judge(with_lines([['cluster currentMasterVersion not_ahead_of_channel: observed "1.34.12-gke.1011000"; release channel unset']]))["advice"]
         self.assertIn("re-applied", unset)
-        # On the roster only the provider clears it; offered by no route, the pin step can: the re-apply advice.
-        on_roster = 'cluster currentMasterVersion offered_off_channel: observed "1.35.10-gke.1204000", on REGULAR\'s roster, so the route check is not exercised'
-        roster_only = self.judge(with_lines([[on_roster]]))["advice"]
-        self.assertIn("until the provider drops it from that roster", roster_only)
-        self.assertNotIn("re-applied", roster_only)
-        no_route = self.judge(with_lines([['cluster currentMasterVersion offered_off_channel: observed "1.35.8-gke.1975000", offered by no route at the location']]))["advice"]
-        self.assertIn("re-applied", no_route)
-        self.assertIn(health.ADVICE_FIXTURE_NO_ROUTE_APPENDED.format(roles=DRIFT_ROLE), no_route, "the re-apply clears it only when a patch to step to exists")
+        # Offered by no route, the pin step can clear it: the re-apply advice, with
+        # its condition. The line carries the reason a real scan appends.
+        no_route_line = 'cluster currentMasterVersion offered_off_channel: observed "1.35.8-gke.1975000", offered by no route at the location'
+        for line in (no_route_line, no_route_line + " (why: the case reads a master its channel dropped)"):
+            with self.subTest(line=line):
+                no_route = self.judge(with_lines([[line]]))["advice"]
+                self.assertIn("re-applied", no_route)
+                self.assertIn(health.ADVICE_FIXTURE_NO_ROUTE_APPENDED.format(roles=DRIFT_ROLE), no_route, "the re-apply clears it only when a patch to step to exists")
         self.assertNotIn("offered by no route", self.judge(with_lines([[DRIFT_DETAIL]]))["advice"])
 
     def test_the_same_role_on_the_same_project_two_scans_running_degrades(self):

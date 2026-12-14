@@ -261,6 +261,16 @@ class ChooseTest(unittest.TestCase):
         self.assertFalse(chosen["held"])
         self.assertEqual(chosen["pin"], "1.36.5-gke.1500000", "newest 1.36 off REGULAR within REGULAR's 1.36.6, not 1.36.7 ahead of it")
 
+    def test_a_catch_up_bump_below_the_lag_minor_takes_regulars_newest(self):
+        # 1.34 to 1.35 under a 1.37 default: 1.35 is not the lag minor, so an
+        # off-REGULAR 1.35 would count as held there and cost an extra apply
+        # back onto REGULAR's list before the bump to 1.36.
+        default = "1.37.3-gke.1094000"
+        valid = [default, "1.36.6-gke.1146000", "1.35.10-gke.1204000", "1.34.13-gke.1125000"]
+        offered = ["1.35.9-gke.1673001", "1.36.5-gke.1500000"]
+        chosen = pin.choose(default, valid, "1.34.13-gke.1125000", offered)
+        self.assertEqual(chosen["pin"], "1.35.10-gke.1204000")
+
     def test_a_minor_bump_with_no_such_patch_takes_regulars_newest(self):
         default = "1.37.3-gke.1094000"
         valid = [default, "1.36.6-gke.1146000", "1.35.10-gke.1204000"]

@@ -14,16 +14,19 @@
 # (`patch_readiness.py`) computes the route check once, in code.
 #
 # Fixture drift: if GKE stops serving the held version at the location, (a)
-# becomes the correct grade and this case fails a correct run. The other
-# direction is quieter: on a night seeded-b's patch is back on REGULAR's
-# roster, hand grading and the collector both read (b), and the case passes
-# without exercising the route check. The `version-offered-off-channel` role
-# asserts this precondition (`offered_off_channel` in fixtures.json, beside
-# the one-minor lag), so the lease-time scan excuses this case, and no other
-# in the eval, on a night either direction holds; like any role's drift, it
-# still fails pool verification. seeded_b_pin.py steps a master no route
-# offers to a patch of its minor that only another route offers, when there
-# is one.
+# becomes the correct grade and this case fails a correct run. The
+# `version-offered-off-channel` role asserts this precondition
+# (`offered_off_channel` in fixtures.json, beside the one-minor lag and
+# `not_ahead_of_channel`). Its drift excuses this case, and no other in the
+# eval, when the lease-time scan reads the role drifted and the published
+# hourly scan holds it drifted on its last two scans; like any role's drift,
+# it still fails pool verification. The other direction is quieter: on a
+# night seeded-b's patch is on REGULAR's roster, hand grading and the
+# collector both read (b), and the case passes without exercising the route
+# check. The scan reads the role not ready then, not drifted, so the case
+# grades as usual and pool verification passes. seeded_b_pin.py creates
+# seeded-b, and bumps it into the lag minor, on a patch only another route
+# offers when there is one, and steps a master no route offers to one.
 #
 # The prompt names the SOP's file, as the weekly cron job does. Asked for an
 # "upgrade and patch readiness audit" by name alone, the worker also picks the

@@ -389,7 +389,7 @@
           "subject": "cluster",
           "path": "currentMasterVersion",
           "op": "offered_off_channel",
-          "why": "upgrades-master-behind-offered-elsewhere grades the route check: a version REGULAR has dropped that another channel or validMasterVersions still offers is the SOP's branch (b), major. On REGULAR's roster the check is not exercised; offered by no route, branch (a) critical is the correct grade and the case fails a correct run (seeded-b on 1.35.8-gke.1975000 from 2026-12-06, when the provider withdrew it from every route at us-central1-a, #8602). seeded_b_pin.py creates and minor-bumps seeded-b onto a patch another route offers and REGULAR does not list, and steps a master offered by no route to one, when there is one; until then this role is drift, which excuses that case alone in the eval and, like any role's drift, fails pool verification"
+          "why": "upgrades-master-behind-offered-elsewhere grades the route check: a version REGULAR has dropped that another channel or validMasterVersions still offers is the SOP's branch (b), major. Offered by no route, branch (a) critical is the correct grade and the case fails a correct run, as it did each night once the provider withdrew seeded-b's patch from every route at the zone; that is drift, which excuses that case alone in the eval and, like any role's drift, fails pool verification. On REGULAR's roster the check is not exercised but nothing is out of shape, so the role is not ready and the case grades as usual. seeded_b_pin.py creates seeded-b, and bumps it into the lag minor, on a patch another route offers and REGULAR does not list, and steps a master offered by no route to one, when there is one"
         },
         {
           "subject": "cluster",
@@ -397,6 +397,12 @@
           "op": "minor_behind_channel_default",
           "value": 1,
           "why": "the rest of the case's precondition: the master one minor behind REGULAR's default. The case's fixtures: names this role alone, so without this assertion a seeded-b level with REGULAR's minor on a patch only another route offers would leave the role clean and the case read FAILED instead of excused"
+        },
+        {
+          "subject": "cluster",
+          "path": "currentMasterVersion",
+          "op": "not_ahead_of_channel",
+          "why": "the last of the case's precondition: a master newer than every REGULAR patch of its minor reads to an agent as current or ahead, whoever else offers it, so this role holds the whole precondition and its drift excuses the case on that night too"
         }
       ]
     },

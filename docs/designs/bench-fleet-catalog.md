@@ -319,8 +319,8 @@ correctly reports no finding and a case asserting one correctly fails.
 
 These are assertable on apply day: `rbac-overgrant`, `no-pdb-workload`, `guaranteed-qos-workload`,
 `declared-no-pdb-workload`, `declared-token-workload`, `declared-overrequest-workload`, `generated-name-family`, `cpu-burst-and-flat`, `declared-single-zone-pool`, `missing-reservation-pool`, `missing-reservation-autoscaled`, `stalled-controller`, `crashloop-workload`, `hpa-saturated`, `version-laggard`, `version-offered-off-channel` (when another route offers a
-lag-minor patch REGULAR does not list; otherwise it reads drifted until REGULAR drops the
-create's patch), `deprecated-api-caller`, the six
+lag-minor patch REGULAR does not list; otherwise it reads not ready, not drifted, until REGULAR
+drops the create's patch), `deprecated-api-caller`, the six
 `readiness-*` roles on slot `b`, the three `zonal-skew-*` roles on slot `d` and the eleven
 upgrade-failure shapes, ten in `seeded-shapes` and one in `seeded-defaults` (`node-local-state`, `deprecated-label-selector`,
 `containerd-socket-agent`, `intree-pd-volume`, `retired-registry-image`, `moving-admission-default`,
@@ -403,9 +403,10 @@ finding set rather than a substring. One fixture used to break it, and the upgra
 rule now keeps it intact.
 
 The pin in `bench/tf/fleet/main.tf` is decided against REGULAR's own `validVersions` by
-`seeded_b_pin.py`. A create, and a minor bump, take the newest patch of the target minor that
+`seeded_b_pin.py`. A create, and the bump into the lag minor, take the newest patch of that minor that
 REGULAR does not list, another route offers, and that is not newer than REGULAR's newest patch
-of that minor, and REGULAR's newest patch when there is no such patch. The pin is the running
+of that minor, and REGULAR's newest patch when there is no such patch. A bump into a minor below
+the lag minor takes REGULAR's newest patch of it. The pin is the running
 version once `seeded-b` is in its lag minor, so after REGULAR drops that patch the cluster sits on a version its channel no longer
 carries until GKE's own patch auto-upgrade moves it. It also sits on one absent from
 REGULAR's roster under the hold the pin keeps below the lag minor while the running patch is
@@ -433,9 +434,12 @@ A case touching `version-laggard` may assert that branch (b) was graded, and
 graded critical, the defect it catches, leaves no such row. That case names
 `version-offered-off-channel` in place of `version-laggard`: the role's `offered_off_channel`
 assertion asserts that slot `b`'s master is off REGULAR's roster and offered by another route,
-and its `minor_behind_channel_default` assertion the one-minor lag, so a night on which every
-route has dropped the patch, or REGULAR lists it again, excuses that case alone in the eval. Like
-every role's drift, it still fails pool verification.
+its `minor_behind_channel_default` assertion the one-minor lag, and its `not_ahead_of_channel`
+assertion that the master is not newer than every REGULAR patch of its minor. A night on which
+every route has dropped the patch is drift, which excuses that case alone in the eval and, like
+every role's drift, fails pool verification. A master back on REGULAR's roster is not ready
+instead: the case grades as usual, passing without exercising the route check, and pool
+verification passes, because the pin never downgrades and nothing is out of shape.
 
 ## When a fixture goes away
 
@@ -453,7 +457,7 @@ A cluster is replaced. That is the documented recovery for `version-laggard` whe
 maintenance exclusion lapses or the held minor reaches EOL, and it makes the replaced
 cluster new for 24 hours, so it sits out the drift cohort for a day. A re-created `seeded-b`
 lands on a lag-minor patch another route offers and REGULAR does not list when there is one;
-otherwise `version-offered-off-channel` reads drifted until REGULAR drops its patch. Four clusters leave three,
+otherwise `version-offered-off-channel` reads not ready until REGULAR drops its patch. Four clusters leave three,
 which is still at the floor: replacing `a`, `b` or `d` leaves `c` outvoted 2/3 and the finding
 stands. Replacing `c` removes the outlier itself — the other three agree, the drift audit finds
 nothing, and `consistency-drift-outlier` goes red on every open pull request for a day. On a

@@ -1465,10 +1465,13 @@ class EvaluateTest(unittest.TestCase):
         assert ffs.evaluate(entry, [dict(regular, currentMasterVersion="1.35.8-gke.1975000")], **kwargs) == (
             'cluster currentMasterVersion offered_off_channel: observed "1.35.8-gke.1975000", offered by no route at the location'
         )
-        # On its own channel's roster the case does not exercise the route check.
-        assert ffs.evaluate(entry, [dict(regular, currentMasterVersion="1.35.10-gke.1204000")], **kwargs) == (
+        # On its own channel's roster the route check is not exercised, and
+        # nothing is out of shape: not ready, not drift.
+        with self.assertRaises(ffs.NotReady) as roster:
+            ffs.evaluate(entry, [dict(regular, currentMasterVersion="1.35.10-gke.1204000")], **kwargs)
+        assert str(roster.exception) == (
             'cluster currentMasterVersion offered_off_channel: observed "1.35.10-gke.1204000", '
-            "on REGULAR's roster, so the route check is not exercised"
+            "on REGULAR's roster, so the route check is not exercised; ready once REGULAR drops it from its roster"
         )
         assert "release channel unset" in ffs.evaluate(entry, [{"currentMasterVersion": "1.35.9-gke.1673001"}], **kwargs)
         unlisted = {"releaseChannel": {"channel": "EXTENDED"}, "currentMasterVersion": "1.35.9-gke.1673001"}
@@ -1477,7 +1480,7 @@ class EvaluateTest(unittest.TestCase):
 
     def test_offered_off_channel_drift_does_not_hold_a_wait(self):
         # Only the provider's version lists or the next reconcile's pin step
-        # move a master on or off its roster, never a five-minute wait.
+        # clear a master no route offers, never a five-minute wait.
         assert ffs.OP_OFFERED_OFF_CHANNEL in ffs.OPS_A_WAIT_CANNOT_CLEAR
 
     def test_offered_off_channel_is_cluster_only_and_takes_no_value(self):
@@ -2133,7 +2136,10 @@ class PassTest(_Harness):
         world = _healthy_world()
         world["describe"]["seeded-b"] = _cluster_b(master="1.33.5-gke.9")
         done = self.run_script(world)
-        assert "1 drifted" in done.stderr, done.stderr
+        # version-offered-off-channel carries the same assertion, so the
+        # case on it is excused too.
+        assert "2 drifted" in done.stderr, done.stderr
+        assert set(self.drift_files()) == {"version-laggard", "version-offered-off-channel"}, done.stderr
         body = self.drift_files()["version-laggard"]
         assert (
             'cluster currentMasterVersion not_ahead_of_channel: observed "1.33.5-gke.9", '
@@ -2150,12 +2156,17 @@ class PassTest(_Harness):
         assert "0 drifted" in done.stderr, done.stderr
         assert self.drift_files() == {}
 
-    def test_a_laggard_back_on_its_channels_roster_drifts_the_offered_role_alone(self):
+    def test_a_laggard_on_its_channels_roster_leaves_the_offered_role_not_ready(self):
+        # Every project created before the pin preferred an off-roster patch
+        # sits here, and the pin never downgrades: no drift file, nothing for
+        # the pool verifier or the drift condition, the case grades as usual.
         world = _healthy_world()
         world["describe"]["seeded-b"] = _cluster_b(master="1.33.4-gke.1134000")
         done = self.run_script(world)
-        assert set(self.drift_files()) == {"version-offered-off-channel"}, done.stderr
-        assert "on REGULAR's roster, so the route check is not exercised" in self.drift_files()["version-offered-off-channel"]
+        assert self.drift_files() == {}, done.stderr
+        assert "0 drifted, 0 not checked, 1 not yet ready" in done.stderr, done.stderr
+        assert "fixture role 'version-offered-off-channel' is planted" in done.stderr, done.stderr
+        assert "ready once REGULAR drops it from its roster" in done.stderr, done.stderr
 
     def test_a_laggard_no_route_offers_drifts_the_offered_role_alone(self):
         world = _healthy_world()

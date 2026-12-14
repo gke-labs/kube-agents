@@ -125,12 +125,15 @@ provider answers a raised value with an operator-initiated `clusters.update` car
 down). That is what keeps the pin from rotting: the day the REGULAR default rolls a
 minor, the derived pin recomputes and the next apply walks the master to the new
 default-minus-one, so the lag stays one minor without anyone touching the file, a hold
-excepted. A create and a minor bump prefer, within the target minor, the newest patch that
+excepted. A create and the bump into the lag minor prefer, within that minor, the newest patch that
 REGULAR does not list, another route offers (`validMasterVersions` or another channel), and that
 is not newer than REGULAR's newest patch of that minor, so `seeded-b` starts off REGULAR's roster
-and still offered, which is what `version-offered-off-channel` asserts. With no such patch, or
-when REGULAR lists none of the target minor, they take REGULAR's newest patch of it as before,
-and that role reads drifted until REGULAR drops the patch. Inside the lag minor the pin is the running version, listed by REGULAR or
+and still offered, which is what `version-offered-off-channel` asserts. With no such patch they
+take REGULAR's newest patch of the minor as before, and that role reads not ready, not drifted,
+until REGULAR drops the patch: the pin never downgrades, and nothing is out of shape. When REGULAR
+lists none of the minor, a create gets an empty pin and a bump keeps the running version. A bump
+into a minor below the lag minor takes REGULAR's newest patch of it, so the catch-up costs no
+extra apply. Inside the lag minor the pin is the running version, listed by REGULAR or
 not: a pin at REGULAR's newest patch of the minor moved the master onto the channel's
 list on every apply, and the upgrades cases that read `seeded-b` for a patch REGULAR
 has moved past (`upgrades-readiness-target-patch-valid`,
@@ -144,7 +147,8 @@ that master upgrade: in a dev project on 2026-12-14 one moved from `1.35.8-gke.1
 `1.35.9-gke.1673001`, off REGULAR and offered by STABLE and `validMasterVersions`, and another
 took the minor upgrade to it from REGULAR's `1.34.13-gke.1125000`. GKE's own patch auto-upgrade, which the
 exclusion lets through, can still move the master within the minor in a maintenance
-window once the channel's upgrade target passes it. The pin is decided against
+window once the channel's upgrade target passes it; a move onto a REGULAR patch leaves
+`version-offered-off-channel` not ready until REGULAR drops that patch. The pin is decided against
 REGULAR's own version list by `seeded_b_pin.py` (one of the stack's two `external` data sources),
 never the newest of the provider's all-channel list: GKE lets a cluster running a patch its
 channel does not carry upgrade only within that minor, so a pin from a newer channel turns the
@@ -161,8 +165,8 @@ and then the bump, and `minor_behind_channel_default` reads `version-laggard` an
 `version-offered-off-channel` as drifted for the day between them.
 While a hold lasts the master may run a patch newer than any REGULAR patch of its minor,
 and after a minor roll the lag is two minors, not one: `hack/fleet-fixture-state.py` reads
-`version-laggard` as drifted on either (`not_ahead_of_channel`,
-`minor_behind_channel_default`), and `version-offered-off-channel` on the second, until
+`version-laggard` and `version-offered-off-channel` as drifted on either
+(`not_ahead_of_channel`, `minor_behind_channel_default`), until
 REGULAR ships a patch above the running one, and if
 REGULAR drops the minor first no pin can recover, so the cluster is upgraded by hand off
 the channel or destroyed and re-created (the recovery below). `seeded-b`'s node pool is

@@ -315,9 +315,11 @@ OP_NOT_AHEAD = "not_ahead_of_channel"
 # longer lists that some other route at the location still offers: another
 # channel's `validVersions` or `validMasterVersions`, the routes
 # patch_readiness.py's `_still_offered` reads. That is the precondition of
-# upgrades-master-behind-offered-elsewhere: on its own channel's roster the
-# route check is not exercised, and offered by no route the SOP's critical
-# branch is the correct grade, so the case fails a correct run.
+# upgrades-master-behind-offered-elsewhere. Offered by no route, the SOP's
+# critical branch is the correct grade and the case fails a correct run, so
+# that is drift. On its own channel's roster the route check is not exercised
+# but nothing is out of shape: the role is NOT READY, the case grades as usual,
+# and no re-apply is asked for, since the pin never downgrades a master.
 OP_OFFERED_OFF_CHANNEL = "offered_off_channel"
 # `age_hours_ge` wants an RFC 3339 timestamp at least `value` hours in the
 # past. The drift SOP leaves a cluster whose `createTime` is under 24 hours old
@@ -370,6 +372,9 @@ OP_SOURCE_DISK_GONE = "source_disk_gone"
 # The words a not-ready line carries before the time its gate passes, which
 # the hourly scan's document shows as the role's detail.
 READY_AT = "ready at"
+# What clears an offered_off_channel master that sits on its channel's
+# roster: no clock, the provider dropping the patch from that roster.
+READY_WHEN_OFF_ROSTER = "ready once {channel} drops it from its roster"
 # Ops a `--wait` cannot see converge, so their drift does not hold the pass:
 # the clock clears an age, in hours (and the one drift `ready_after_hours`
 # writes, a timestamp that is not one, is a second snapshot under the prefix
@@ -381,7 +386,7 @@ READY_AT = "ready at"
 # only the next reconcile's re-run of the planter deletes a re-created source
 # disk, and only an operator's replace puts the seeded file back; and only
 # the provider's version lists, or the next reconcile's pin step, move a
-# master on or off its channel's roster (`offered_off_channel`).
+# master no route offers (`offered_off_channel`).
 OPS_A_WAIT_CANNOT_CLEAR = frozenset({OP_AGE_HOURS_GE, OP_READY_AFTER_HOURS, OP_SERIAL_CONTAINS, OP_SOURCE_DISK_GONE, OP_AS_SEEDED, OP_OFFERED_OFF_CHANNEL})
 OPS_WITH_VALUE = frozenset({OP_EQ, OP_GE, OP_ANY_EQ, OP_ANY_GE, OP_NONE_EQ, OP_MINOR_BEHIND, OP_NODE_CPU_SPARE, OP_AGE_HOURS_GE, OP_SERIAL_CONTAINS, OP_READY_AFTER_HOURS})
 # Ops whose `value` must be a number; anything else is a catalog bug.
@@ -516,7 +521,8 @@ class Unasserted(Exception):
 
 class NotReady(Exception):
     """A `ready_after_hours` assertion that fails only because the fixture's
-    clock has not run: the line says when it passes. check_role files it apart
+    clock has not run, or an `offered_off_channel` master still on its
+    channel's roster: the line says when it passes. check_role files it apart
     from drift, and a role failing nothing else is NOT READY."""
 
 
@@ -1163,8 +1169,9 @@ def _describe(values: list) -> str:
 
 def evaluate(entry: dict, objects: list, *, channel_default=None, channel_valid=None, offered_elsewhere=None, pods_by_node=None, serial_for=None, seeded_for=None, disks_named=None) -> str | None:
     """None when the assertion holds; otherwise one line saying what was seen.
-    A `ready_after_hours` assertion that fails on its clock alone raises
-    NotReady with that line instead.
+    A `ready_after_hours` assertion that fails on its clock alone, and an
+    `offered_off_channel` master on its channel's roster, raise NotReady with
+    that line instead.
 
     `channel_default` is a callable returning the channel default version for
     the cluster document, used by the minor-behind operator only, and
@@ -1307,7 +1314,11 @@ def evaluate(entry: dict, objects: list, *, channel_default=None, channel_valid=
         if len(values) != 1:
             return f"{label}: {_describe(values)}"
         if str(values[0]) in valid:
-            return f"{label}: {_describe(values)}, on {name}'s roster, so the route check is not exercised"
+            # Not drift: the master is in shape for every other role, the
+            # case on this one grades as usual, and no re-apply moves it. The
+            # pin never downgrades, so a master created on a roster patch
+            # stays there until the provider drops it from that roster.
+            raise NotReady(f"{label}: {_describe(values)}, on {name}'s roster, so the route check is not exercised; {READY_WHEN_OFF_ROSTER.format(channel=name)}")
         if str(values[0]) not in (offered_elsewhere(name) if offered_elsewhere else []):
             return f"{label}: {_describe(values)}, offered by no route at the location"
         return None
@@ -1543,6 +1554,13 @@ class Reader:
         return lookup
 
 
+def with_why(line: str, entry: dict) -> str:
+    """The line as the report carries it: with ` (why: <reason>)` appended
+    when the assertion states one. Every drift and not-ready line goes
+    through here, and the dashboard's line patterns read it this way."""
+    return line + (f" (why: {entry['why']})" if entry.get("why") else "")
+
+
 def check_role(reader: Reader, role: str, spec: dict) -> tuple[list[str], list[str], list[tuple[str, str]], bool, list[str]]:
     """(drift lines, unreadable lines, unasserted (subject, reason) pairs,
     worth waiting for, not-ready lines) for one role in one pass.
@@ -1554,9 +1572,10 @@ def check_role(reader: Reader, role: str, spec: dict) -> tuple[list[str], list[s
     the pass had nothing to read with (Unasserted) lands in the third, and
     says nothing about the role's verdict. The flag is true when some failed
     assertion could converge within a wait, which an age gate, a rotated
-    serial console and a seeded file cannot (`OPS_A_WAIT_CANNOT_CLEAR`). A
-    `ready_after_hours` assertion that failed on its clock lands in the last
-    list, apart from drift.
+    serial console, a seeded file and a master no route offers cannot
+    (`OPS_A_WAIT_CANNOT_CLEAR`). A `ready_after_hours` assertion that failed
+    on its clock, and an `offered_off_channel` master on its channel's roster,
+    land in the last list, apart from drift.
     """
     drift: list[str] = []
     unreadable: list[str] = []
@@ -1594,10 +1613,10 @@ def check_role(reader: Reader, role: str, spec: dict) -> tuple[list[str], list[s
             unreadable.append(f"{subject}: {exc}")
             continue
         except NotReady as exc:
-            not_ready.append(str(exc) + (f" (why: {entry['why']})" if entry["why"] else ""))
+            not_ready.append(with_why(str(exc), entry))
             continue
         if problem:
-            drift.append(problem + (f" (why: {entry['why']})" if entry["why"] else ""))
+            drift.append(with_why(problem, entry))
             settling = settling or entry["op"] not in OPS_A_WAIT_CANNOT_CLEAR
     return drift, unreadable, unasserted, settling, not_ready
 

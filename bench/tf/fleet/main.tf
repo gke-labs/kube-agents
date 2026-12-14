@@ -232,11 +232,11 @@ resource "google_project_iam_member" "pool_state_readers" {
 #
 # The pin is decided against REGULAR's OWN valid list (`gcloud container
 # get-server-config`, channels[REGULAR].validVersions), never the newest of
-# the provider's all-channel valid_master_versions. A create, a minor bump
-# and the withdrawn-patch step below prefer a patch another route offers and
-# REGULAR does not list, but never one newer than REGULAR's newest patch of
-# that minor when REGULAR lists it, so no minor roll is refused; with no such
-# patch they take REGULAR's own. The all-channel list leads with RAPID's
+# the provider's all-channel valid_master_versions. A create, the bump into
+# the lag minor and the withdrawn-patch step below prefer a patch another
+# route offers and REGULAR does not list, but never one newer than REGULAR's
+# newest patch of that minor when REGULAR lists it, so no minor roll is
+# refused; with no such patch they take REGULAR's own. The all-channel list leads with RAPID's
 # patches, and GKE lets a cluster running a patch its channel does not carry
 # upgrade only within that minor until the channel catches up
 # (release-channels#newer-patch-versions). Pinning RAPID's 1.34.12 and then

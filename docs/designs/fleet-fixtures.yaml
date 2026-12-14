@@ -559,16 +559,20 @@ fixtures:
       precondition of upgrades-master-behind-offered-elsewhere, held as its
       own role so that drift here excuses that case and no other in the
       eval; like every role, drift here still fails pool verification. It
-      also asserts the one-minor lag behind REGULAR's default, so that the
-      role holds the case's whole precondition. On
-      REGULAR's roster the case passes without exercising the route check;
-      offered by no route, branch (a) critical is correct and the case
-      fails a correct run. seeded_b_pin.py creates and minor-bumps seeded-b
-      onto a patch of the target minor that another route offers and REGULAR
-      does not list, within REGULAR's newest patch of that minor, when one
-      exists; otherwise this role reads drifted until REGULAR drops the
-      patch. It steps a master offered by no route to such a patch of its
-      minor, with no upper limit when REGULAR lists no patch of the minor.
+      also asserts the one-minor lag behind REGULAR's default and that the
+      master is not newer than every REGULAR patch of its minor, so that the
+      role holds the case's whole precondition. Offered by no route, branch
+      (a) critical is correct and the case fails a correct run: that is
+      drift. On REGULAR's roster the case passes without exercising the
+      route check and nothing is out of shape: the role is not ready, the
+      case grades as usual, and pool verification passes. seeded_b_pin.py
+      creates seeded-b, and bumps it into the lag minor, on a patch of that
+      minor that another route offers and REGULAR does not list, within
+      REGULAR's newest patch of that minor, when one exists; otherwise the
+      role stays not ready until REGULAR drops the patch, since the pin never
+      downgrades. It steps a master offered by no route to such a patch of
+      its minor, with no upper limit when REGULAR lists no patch of the
+      minor.
 
   - role: drift-outlier
     slot: c
