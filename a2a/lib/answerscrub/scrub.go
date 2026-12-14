@@ -590,7 +590,7 @@ func (r *runEnd) end(text string, at int) int {
 func Scrub(text string, seen *Seen) string {
 	// The joined JWT parts are read from the text as given: the seen pass
 	// can take a JWT match's start before the inline rules see it.
-	return scrubJoinedJWTsLast(ScrubInline(seen.Redact(text)), jwtJoinedParts(text))
+	return scrubJoinedJWTsLast(ScrubInline(seen.Redact(text)), lastStepParts(text))
 }
 
 var (

@@ -1428,7 +1428,7 @@ func ScrubInline(s string) string {
 	if s == "" || s == Redacted {
 		return s
 	}
-	return scrubJoinedJWTsLast(scrubInlineTo(s, nil), jwtJoinedParts(s))
+	return scrubJoinedJWTsLast(scrubInlineTo(s, nil), lastStepParts(s))
 }
 
 // scrubJoinedJWTsLast redacts the joined JWT parts left in out, a scrub's
@@ -3624,9 +3624,10 @@ func redactJWTJoinedParts(s string, parts []string) string {
 	return redactPartPiecesAtMarkers(sb.String(), parts)
 }
 
-// redactPartPiecesAtMarkers takes into each marker in s the run of JWT
-// bytes (jwtPartByte) before it when the run starts one of parts, and the
-// run after it when the run ends one.
+// redactPartPiecesAtMarkers takes into each marker in s the run before it
+// when the run starts one of parts, and the run after it when the run ends
+// one: a run of a credential's bytes (lastStepPieceByte), or else of a JWT
+// part's (jwtPartByte).
 func redactPartPiecesAtMarkers(s string, parts []string) string {
 	if !strings.Contains(s, Redacted) {
 		return s
@@ -3645,24 +3646,39 @@ func redactPartPiecesAtMarkers(s string, parts []string) string {
 			break
 		}
 		at := i + j
+		// The run before the marker that starts a part: read over the bytes
+		// a credential holds, else over a JWT part's alone.
 		from := at
-		for from > last && jwtPartByte(s[from-1]) {
-			from--
+	runs:
+		for _, in := range []func(byte) bool{lastStepPieceByte, jwtPartByte} {
+			f := at
+			for f > last && in(s[f-1]) {
+				f--
+			}
+			// A credential starts after its key's separator, which the run
+			// of its bytes takes in: try the run's start and each place after
+			// a = or : in it, the longest first.
+			for p := f; p < at; p++ {
+				if (p == f || s[p-1] == '=' || s[p-1] == ':') && heads.hasPrefix(s[p:at]) {
+					from = p
+					break runs
+				}
+			}
 		}
-		if from < at && heads.hasPrefix(s[from:at]) {
-			sb.WriteString(s[last:from])
-		} else {
-			sb.WriteString(s[last:at])
-		}
+		sb.WriteString(s[last:from])
 		after := at + len(Redacted)
 		sb.WriteString(Redacted)
-		to := after
-		for to < len(s) && jwtPartByte(s[to]) {
-			to++
-		}
+		// And the run after it that ends a part, likewise.
 		last = after
-		if to > after && tails.hasPrefix(reverseString(s[after:to])) {
-			last = to
+		for _, in := range []func(byte) bool{lastStepPieceByte, jwtPartByte} {
+			to := after
+			for to < len(s) && in(s[to]) {
+				to++
+			}
+			if to > after && tails.hasPrefix(reverseString(s[after:to])) {
+				last = to
+				break
+			}
 		}
 		i = last
 	}
@@ -3671,6 +3687,13 @@ func redactPartPiecesAtMarkers(s string, parts []string) string {
 	}
 	sb.WriteString(s[last:])
 	return sb.String()
+}
+
+// lastStepPieceByte says whether c can stand in a credential the last step
+// redacts (gluedAuthorizationPattern's credential): not a blank, a quote, a
+// marker's bracket or punctuation that ends a value.
+func lastStepPieceByte(c byte) bool {
+	return c > ' ' && c != '"' && c != '\'' && c != '`' && c != ',' && c != ';' && c != ')' && c != ']' && c != '}' && c != '>' && c != '|' && c != '[' && c != '\\'
 }
 
 // jwtPartByte says whether c can stand in a JWT part.
@@ -3683,4 +3706,33 @@ func reverseString(s string) string {
 	b := []byte(s)
 	slices.Reverse(b)
 	return string(b)
+}
+
+// gluedAuthorizationPattern is an Authorization key glued straight onto the
+// value before it (a value byte, not a blank or a quote, in front of the
+// key), its separator, an auth scheme word if any, and the credential. The
+// key-value rule reads the key as part of that value, and the auth-scheme
+// rule leaves a credential after an Authorization key to it, so neither
+// redacts the credential (#9536).
+var gluedAuthorizationPattern = regexp.MustCompile(`(?i)[A-Za-z0-9_.\-/+=@~%]authorization\\?["']?[ \t]*[:=][ \t]*\\?["']?[ \t]*(?:(?:bearer|basic|token|apikey|api-key|digest|negotiate|ntlm|oauth|hawk|aws4-hmac-sha256|mutual)[ \t]+)?([^\s"'\x60,;)\]}>|\[\\]+)`)
+
+// gluedAuthorizationCredentials returns the credential after each
+// Authorization key glued onto a value in s (gluedAuthorizationPattern).
+func gluedAuthorizationCredentials(s string) []string {
+	if !strings.Contains(strings.ToLower(s), "authorization") {
+		return nil
+	}
+	var creds []string
+	for _, m := range gluedAuthorizationPattern.FindAllStringSubmatchIndex(s, -1) {
+		creds = append(creds, s[m[2]:m[3]])
+	}
+	return creds
+}
+
+// lastStepParts are the texts a scrub's last step redacts where its rules
+// leave them (scrubJoinedJWTsLast): the parts of JWTs joined onto a token
+// (jwtJoinedParts) and the credentials after Authorization keys glued onto
+// a value (gluedAuthorizationCredentials).
+func lastStepParts(s string) []string {
+	return append(jwtJoinedParts(s), gluedAuthorizationCredentials(s)...)
 }
