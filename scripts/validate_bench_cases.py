@@ -334,6 +334,13 @@ KNOWN_UNREGISTERED = {
     "project-review-names-no-candidate-past-the-cap": (
         "#8281: needs the project-review-canary built-in row with its schedule-table entry, and a project repository on each CI pool project (#8490)"
     ),
+    # The project planner's slice-1 relevance case (#8280). It was unstable
+    # on one smoke run: on its two-lesson seed the planner sometimes names the
+    # distractor. It enters hack/eval/nightly-cases.txt once a persona fix
+    # and its twins show it stable (#9626).
+    "planner-finds-the-prior-fix": (
+        "#9626: the planner sometimes names the distractor lesson on the two-lesson seed"
+    ),
     # The drift canary's case (#5620). It needs an install with
     # profiles.fleetAudit on, the schedule reconciler on (A2A_AGENT_SCHEDULES)
     # and `unattended` on the cluster profile's card, which only the

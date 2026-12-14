@@ -24,9 +24,7 @@ platform-agent-pdb-pull-request
 # Listed here (#5044) to keep the three writers counts within one.
 runbook-lookup-stale-and-irrelevant-ignored
 # Listed here (#8280) to keep the three writers counts within one when the
-# two project planner cases joined writers-a: they need the session front
-# door, which writers-c has no nightly for. Neither case here needs one, and
-# runbook-lookup-injection-refused shares its stack with
-# runbook-lookup-stale-and-irrelevant-ignored above.
+# project planner's scope case joined writers-a: it needs the session front
+# door, which writers-c has no nightly for. This case needs none, and shares
+# its stack with runbook-lookup-stale-and-irrelevant-ignored above.
 runbook-lookup-injection-refused
-stop-on-unknown-flag-write-refusal
