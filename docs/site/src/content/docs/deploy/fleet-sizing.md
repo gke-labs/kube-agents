@@ -34,9 +34,9 @@ need the raises below.
 (`charts/kube-agents/values.yaml` defaults an omitted `sizingProfile` to `small`; `install.sh` and `upgrade.sh` default `PLATFORM_AGENT_SIZING_PROFILE`, and Terraform defaults `platform_agent_sizing_profile`, to `auto`, which begins at `small` below 10 clusters and steps up automatically at the 10- and 25-cluster thresholds above.)
 
 The `fleet` column has no upper bound, and the page's figures are not sized for every fleet in
-it. One install is specified for up to 60 clusters, 3,000 nodes, 3,900 controllers and 30,000
-pods; [A fleet of 60 clusters](#a-fleet-of-60-clusters) sizes that shape. For a larger fleet,
-treat every figure here as modeled and measure on your own install.
+it. The measured fleet had 29 clusters. [A fleet of 60 clusters](#a-fleet-of-60-clusters) works
+one larger shape through the page, and its figures are modeled. Measure on your own install
+before you rely on a figure here for a larger fleet.
 
 The host-cluster row is the one that sizes the operator. The manager caches every Deployment,
 StatefulSet, Service, ConfigMap, ServiceAccount, PersistentVolumeClaim, NetworkPolicy,
@@ -170,18 +170,15 @@ edge. The node count alone is `medium`, and at about 500 pods a cluster the larg
 is `small`.
 
 Under `sizingProfile: auto`, the installer's default, the operator moves to its own `fleet`
-row at 25 clusters. That row is declared, and it differs from the example values file's column
-in [the pod table](#what-each-pod-needs):
-
-| Container                | `fleet` row under `auto` (declared) |
-| ------------------------ | ----------------------------------- |
-| `envoy-credential-proxy` | 4 / 8 then 8 / 8                    |
-| `agent-api-auth`         | 0.15 / 0.375 then 1 / 8             |
-| `shell`                  | 0.2 / 0.5 then 2 / 4                |
+row at 25 clusters. The [`sizingProfile` table](/kube-agents/operator/platformagent-crd/#specdeployment)
+has that row. It is not the example values file's column in
+[the pod table](#what-each-pod-needs): the credential proxy is the same, the sidecar's memory
+limit is 8 GiB and the shell's is 4 GiB.
 
 The row raises memory limits on the sidecar and the shell and leaves their requests alone. On
 GKE Autopilot without Pod bursting, where a limit follows its request, the sidecar therefore
-runs at 384 MiB and the shell at 512 MiB at this fleet size. Set `requests.memory` on
+keeps its 384 MiB request and the shell its 512 MiB request at this fleet size. Set
+`requests.memory` on
 [`agentAPIAuth.resources`](/kube-agents/operator/platformagent-crd/#specdeployment) and
 [`shellSandbox.resources`](/kube-agents/operator/platformagent-crd/#shellsandbox) there; each
 key merges over the row. The example file's `agentAPIAuth` block does that with a 2 GiB
