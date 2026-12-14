@@ -34,6 +34,7 @@ type scopeDoc struct {
 	memberCluster []string // a cluster the member's listing holds
 	memberMissing bool     // the member's listing is absent
 	noMap         bool     // the `clusters` map was left out
+	emptyMap      bool     // the `clusters` map is there but empty, as when it went over the document's budget
 	listingAgo    time.Duration
 	carried       []string // IDs in the publisher's `carried` key
 	carriedBad    bool     // `carried` isn't a list of rows
@@ -79,6 +80,9 @@ func (o scopeDoc) render(t *testing.T, decl *scopeDeclaration, now time.Time) st
 			clusters[member] = map[string]any{"at": listed, "clusters": memberClusters}
 		}
 		doc["clusters"] = clusters
+		if o.emptyMap {
+			doc["clusters"] = map[string]any{}
+		}
 	}
 	if o.carried != nil {
 		carried := []any{}
@@ -142,11 +146,11 @@ func TestARunWithNoClusterInScopeIsFailedForThat(t *testing.T) {
 		tweak func(*SessionRecord)
 		want  string
 	}{
-		"no cluster in scope":                 {want: scheduledCauseNoClusterInScope},
-		"no cluster in scope, a narrower run": {tweak: narrowRunScope, want: scheduledCauseNoClusterInScope},
-		"a member holds a cluster":            {doc: scopeDoc{memberCluster: []string{"us-east1", "prod"}}, want: scheduledCauseNoStoredReport},
-		"the scope edited since the listing":  {doc: scopeDoc{staleHash: true}, want: scheduledCauseNoStoredReport},
-		"the listing two days old":            {doc: scopeDoc{resolvedAgo: 48 * time.Hour}, want: scheduledCauseNoStoredReport},
+		"no cluster in scope":                  {want: scheduledCauseNoClusterInScope},
+		"no cluster in scope, a narrower run":  {tweak: narrowRunScope, want: scheduledCauseNoClusterInScope},
+		"a member holds a cluster":             {doc: scopeDoc{memberCluster: []string{"us-east1", "prod"}}, want: scheduledCauseNoStoredReport},
+		"the scope edited since the listing":   {doc: scopeDoc{staleHash: true}, want: scheduledCauseNoStoredReport},
+		"the listing two days old":             {doc: scopeDoc{resolvedAgo: 48 * time.Hour}, want: scheduledCauseNoStoredReport},
 		"a folder's member that can't be read": {scope: folderScopeTest, doc: scopeDoc{memberOutcome: "denied"}, want: scheduledCauseNoStoredReport},
 		// Every project listed and empty, but a selector's members may be
 		// missing without a trace: a folder left out whole for the cap, or a
@@ -157,10 +161,14 @@ func TestARunWithNoClusterInScopeIsFailedForThat(t *testing.T) {
 		"a Metrics Scope":                     {scope: `{"present":true,"projects":["explicit-a","explicit-b"],"metricsScopes":["scoping-p"]}`, want: scheduledCauseNoStoredReport},
 		"a member no probe has listed":        {doc: scopeDoc{memberMissing: true}, want: scheduledCauseNoStoredReport},
 		"no cluster listing":                  {doc: scopeDoc{noMap: true}, want: scheduledCauseNoStoredReport},
-		"a member's listing two days old":     {doc: scopeDoc{listingAgo: 48 * time.Hour}, want: scheduledCauseNoStoredReport},
-		"an unnamed member carried":           {doc: scopeDoc{carried: []string{"123456789"}}, want: scheduledCauseNoStoredReport},
-		"a carried key that doesn't read":     {doc: scopeDoc{carriedBad: true}, want: scheduledCauseNoStoredReport},
-		"an explicit project carried":         {doc: scopeDoc{carried: []string{"explicit-a"}}, want: scheduledCauseNoClusterInScope},
+		// The publisher, over its document budget, drops the listing and still
+		// writes ok (#9649); whether the map goes or is left empty, no project
+		// in scope is listed.
+		"an empty cluster listing":        {doc: scopeDoc{emptyMap: true}, want: scheduledCauseNoStoredReport},
+		"a member's listing two days old": {doc: scopeDoc{listingAgo: 48 * time.Hour}, want: scheduledCauseNoStoredReport},
+		"an unnamed member carried":       {doc: scopeDoc{carried: []string{"123456789"}}, want: scheduledCauseNoStoredReport},
+		"a carried key that doesn't read": {doc: scopeDoc{carriedBad: true}, want: scheduledCauseNoStoredReport},
+		"an explicit project carried":     {doc: scopeDoc{carried: []string{"explicit-a"}}, want: scheduledCauseNoClusterInScope},
 		"the management project, excluded, holds a cluster": {
 			scope: mgmtExcluded, doc: scopeDoc{mgmtCluster: []string{"us-east1", "ops"}}, want: scheduledCauseNoStoredReport,
 		},
