@@ -1,4 +1,4 @@
-"""Wire agent/credential_redaction.py into the five upstream sites it needs.
+"""Wire agent/credential_redaction.py into the six upstream sites it needs.
 
 One edit per file, none of them touched by another applier, so this runs at any
 point after ``credential_redaction.py`` is installed at
@@ -29,10 +29,16 @@ point after ``credential_redaction.py`` is installed at
    ``edit_completed_task_result`` each get a prologue that passes their text
    parameters (title and body; result and summary) through
    ``redact_store_text``, located and checked the same way before any insert.
+6. ``tools/mcp_tool_config.py`` -- ``_get_mcp_stderr_log`` opens the shared
+   ``mcp-stderr.log`` handle every stdio MCP server's stderr is wired to.
+   The one ``open`` line becomes ``open_masked_log``, inside upstream's own
+   ``try``, so a failure lands in upstream's fallback (``/dev/null``), never
+   on the raw file. A literal anchor on that line, located inside the
+   function first.
 
 The trailer in 1 also rebinds ``redact_sensitive_text`` to the operator-rules
 composition, outside the registration's ``try``, so an unreadable rule file
-stops the import. None of the five consumes its anchor, so the count check cannot tell a fresh
+stops the import. None of the first five consumes its anchor, so the count check cannot tell a fresh
 file from a patched one; each edit names a marker only the insert contains
 and refuses to run twice.
 
@@ -53,6 +59,7 @@ DISPLAY_RELATIVE = "agent/display.py"
 MAIN_RELATIVE = "hermes_cli/main.py"
 STATE_RELATIVE = "hermes_state_messages.py"
 KANBAN_RELATIVE = "hermes_cli/kanban_db.py"
+MCP_CONFIG_RELATIVE = "tools/mcp_tool_config.py"
 
 #: The upstream function the trailer calls; located, not anchored, so a moved
 #: or reformatted definition still passes and a removed one still fails.
@@ -228,6 +235,20 @@ KANBAN_PROLOGUE_HEAD = (
     ")",
 )
 
+MCP_STDERR_FUNCTION = "_get_mcp_stderr_log"
+MCP_STDERR_MARKER = "_kube_agents_open_masked_log"
+MCP_STDERR_ANCHOR = (
+    '                fh = open(log_dir / "mcp-stderr.log", "a", encoding="utf-8", errors="replace", buffering=1)\n'
+)
+MCP_STDERR_PATCHED = (
+    "                # kube-agents patch: an MCP server's stderr reaches the log masked,\n"
+    "                # through a pipe a thread drains. Inside upstream's try: a failure\n"
+    "                # falls back to /dev/null, never to the raw file.\n"
+    "                # See agent/credential_redaction.py.\n"
+    f"                from agent.credential_redaction import open_masked_log as {MCP_STDERR_MARKER}\n"
+    f'                fh = {MCP_STDERR_MARKER}(log_dir / "mcp-stderr.log")\n'
+)
+
 
 def _prologue(site, lines) -> str:
     return "".join((site.body_indent + line if line else "") + "\n" for line in lines)
@@ -287,12 +308,27 @@ def _apply_kanban(root: Path) -> None:
     patch.commit("kanban board redaction prologues")
 
 
+def _apply_mcp_stderr(root: Path) -> None:
+    patch = patchlib.Patch(root, MCP_CONFIG_RELATIVE, prefix=PREFIX)
+    patch.refuse_if_patched(MCP_STDERR_MARKER)
+    site = patch.find_def(MCP_STDERR_FUNCTION, label="MCP stderr log handle")
+    body = patch.source[site.start : site.end]
+    if MCP_STDERR_ANCHOR not in body:
+        raise SystemExit(
+            f"{PREFIX} patch: {MCP_CONFIG_RELATIVE}: the mcp-stderr.log open is not "
+            f"inside {MCP_STDERR_FUNCTION}. {patchlib.DRIFT_NOTE}"
+        )
+    patch.substitute(MCP_STDERR_ANCHOR, MCP_STDERR_PATCHED, label="mcp-stderr.log open")
+    patch.commit("masked MCP server stderr log")
+
+
 def apply(root: Path) -> None:
     _apply_redact(root)
     _apply_display(root)
     _apply_main(root)
     _apply_state(root)
     _apply_kanban(root)
+    _apply_mcp_stderr(root)
 
 
 if __name__ == "__main__":

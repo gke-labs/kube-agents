@@ -110,6 +110,12 @@ type InboundMessage struct {
 	// False for a typed message, and for every backend but Slack, Google
 	// Chat and Teams.
 	Click bool
+	// GatewayPress marks a Click on a choice the gateway owns
+	// (chatmsg.Choice.Gateway, #8959): the gateway, not the adapter, settles
+	// the message it was pressed on, and a press it finds no open prompt
+	// for is dropped rather than read as a turn, since nobody typed it.
+	// Set by the three adapters that draw such choices; never authority.
+	GatewayPress bool
 	// Clicked, beside Click, is the id of the message the clicked button is
 	// on, as the adapter's post of that message returned it. A click that
 	// opens a turn in a chat thread is under the report the notify route
@@ -427,15 +433,17 @@ type OutMessage struct {
 	// this message, naming that task, and an edit without Stop takes it
 	// off, which is the terminal edit; every other backend ignores it.
 	Stop string
-	// Profile, on a top-level profile task's status line (Stop set), is the
-	// AgentProfile the task was published to. A console client cannot see
-	// a profile's submission (a2a.submit is not on its account), so the
-	// console door names the task and its profile on the frame for it to
-	// follow; every other backend ignores it.
+	// Profile, on a profile task's status line (Stop set), top-level or a
+	// delegated child, is the AgentProfile the task was published to. A
+	// console client cannot see a profile's submission (a2a.submit is not on
+	// its account), so the console door names the task and its profile on
+	// the frame for it to follow (#9238); every other backend ignores it.
 	Profile string
-	// InReplyTo, on that same line, is the backend message id of the turn
-	// that started the task, so a console client takes the task its own turn
-	// started and not another turn's on the same conversation.
+	// InReplyTo, on a top-level profile task's line only, is the backend
+	// message id of the turn that started the task, so a console client takes
+	// the task its own turn started and not another turn's on the same
+	// conversation. A child's line has none, which is how a client tells it
+	// from the turn's own.
 	InReplyTo string
 	// Continues says the text continues the message posted just before it:
 	// a chunk after the first of one long message (chatChunks). Only a

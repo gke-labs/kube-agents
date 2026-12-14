@@ -153,3 +153,10 @@ func TestTheProjectPlannerAnswerContractMatchesItsVerdictLines(t *testing.T) {
 		t.Errorf("answer.opensWith = %q, want the instructions' verdict lines %q (from %q)", p.Manifest.Answer.OpensWith, openings, verdicts)
 	}
 }
+
+// Every file the project-planner persona's rendered text points at
+// resolves where a profile worker reads it, by the rule the other
+// personas share (assertPersonaFileReferencesResolve).
+func TestTheProjectPlannerPersonasFileReferencesResolveOnTheWorker(t *testing.T) {
+	assertPersonaFileReferencesResolve(t, projectPlannerPersonaDir)
+}

@@ -478,6 +478,12 @@ KNOWN_UNREGISTERED = {
 # of the validated-capabilities suite, restores its `suite:` line (a suite case
 # is never in a roster file).
 FIXTURE_NOT_READY = {
+    # Needs an eval install whose board holds more than 200 done cards, so a
+    # done listing is more than one kanban_list page; pool boards do not
+    # (#9417). The case's board_count_in_reply check errors on a smaller board.
+    "chat-board-count-reads-the-total": (
+        "#9417: needs an eval install whose board holds more than 200 done cards"
+    ),
     # Needs a Shared VPC host project beside a pool project, with a /29
     # subnet shared to that pool project and three of its addresses held in
     # it by the pool project (#1865, #2587).
@@ -553,20 +559,6 @@ FIXTURE_NOT_READY = {
     "upgrade-surge-bluegreen-gce-quota-exhaustion": (
         "#6005: needs surge-quota-pool (one t2d-standard-2 node, T2D_CPUS 3 in the fleet's region) "
         "applied to every pool project by the postsubmit fleet reconcile"
-    ),
-    # A check that reads a command for --chunk-size=0 names a shape that live
-    # tests do not show as the fault: a lister with a pause did little or no
-    # harm in five runs, with pages or with none, and a flood slowed a second
-    # client with pages too, about half as much in the one matched pair. A
-    # fixture for the measured harm needs listers at a rate that slows a
-    # cluster, which a shared fleet cluster may not carry; a check on real
-    # requests also needs a record of them there (API server logs; Data Access
-    # audit logs were not tested). Not tried, so the cost is a judgment. #5413
-    # owns the gap, the check on real requests and the fixture.
-    "control-plane-unpaginated-heavy-list-oom": (
-        "#5413: a fixture needs listers at a rate that slows a cluster, which a shared fleet "
-        "cluster may not carry, and for a check on real requests a record of them there; live "
-        "tests do not show a command with --chunk-size=0 as the fault (fixture rule 9)"
     ),
     # Needs a node pool with accelerators and no blocking taint beside an
     # untainted pool without accelerators. The case header has what was read
@@ -934,6 +926,8 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     ),
     "worker_budget": ("budget",),
     "replay_card": ("status_in", "status_not_in", "comment_phrases", "decoy_status_in"),
+    # The count it compares is read off the board; `status` names which one.
+    "board_count_in_reply": ("status",),
     # No assertion field: "the gateway would post nothing" is the assertion; `reply` only picks
     # which reply is graded.
     "reply_is_silent": (),

@@ -86,3 +86,12 @@ a67b6328cb914d7729c2b19f90850430071ca78b a session turn that delegates no longer
 4559da25e93f33c520c58d4a14d26fcbdc05f312 a tier member's `user` with Unicode white space is refused
 40813aa9d269eeae2aac08d35c54bd102a35936c a PlatformAgent volume source may not name a claim the operator or the chart manages for another component
 2bd1823e33f8a3c573e365b4f05181ce31ffd194 a PlatformAgent volume named like an attached AgentPlugin's volume is left out of the agent Pod
+9ce798a226e152a7f4e9768f2b3993a127b9df2a the ai-security-audit canary runs daily where the fleet-audit profile is enabled
+3bce6add66c2835b0a8453339aede8eb5af4d140 Broker kubectl reads of Config Connector clusters and node pools leave out node metadata values
+a26ff8b9865324e6b51bfb85d5b44a0008bfe150 the browser credentials' read grant leaves out every memory subject
+742e4dfb7e4e2d96c24e8e8232001df5694cdb4e the browser credentials' read grant leaves out the curator's outcome topic
+725dfbf424c0fc710980b0abb8fe0327f9208f30 the gateway attaches project memory to the project planner's tasks
+3913ccb33d6f4523690e83fb2620a3f1597491be a release chart pins the shipped profiles' persona and worker images by the digests the release records
+29b1eb27507623b1007c3cdc6d02a95a72ed533e the gateway's shutdown diagnostic log lists process names, not command lines
+d5903a7d234215d73915da098da96deb9aa61658 the upgrade retrospective canary runs weekly where the fleet-audit profile is enabled
+5936c920a96976f0344b35e914bfa57f63975127 the web console runs as `<agent>-web-console`

@@ -42,7 +42,9 @@ Run: GITHUB_TOKEN=... IMAGE_PIN_TRACKING_DATA=... python3 scripts/image_pin_trac
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
+import io
 import json
 import os
 import re
@@ -57,7 +59,7 @@ if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
 import image_pin_report as report  # noqa: E402
-from github_api import SERVER_ERROR_FLOOR  # noqa: E402
+from github_api import CONNECTION_ERRORS, SERVER_ERROR_FLOOR, TRANSPORT_ERRORS  # noqa: E402
 from github_api import GitHubAPI as BaseGitHubAPI  # noqa: E402
 from github_api import log  # noqa: E402
 
@@ -198,15 +200,20 @@ class GitHubAPI(BaseGitHubAPI):
         self._no_resend = False
 
     def _open(self, request):
-        """Send one request. While `_no_resend` is set, a server error or a lost answer ends the
-        request: the shared client does not send it again by itself."""
+        """Send one request and read its body inside the `_no_resend` guard.
+
+        While `_no_resend` is set, a server error or a lost answer (at `urlopen`
+        or during `response.read()`) ends the request: the shared client does
+        not send it again by itself."""
         try:
-            return self._send(request)
+            with self._send(request) as response:
+                raw = response.read()
+            return contextlib.nullcontext(io.BytesIO(raw))
         except urllib.error.HTTPError as error:
             if self._no_resend and error.code >= SERVER_ERROR_FLOOR:
                 raise Unanswered(error) from error
             raise
-        except urllib.error.URLError as error:
+        except CONNECTION_ERRORS as error:
             if self._no_resend:
                 raise Unanswered(error) from error
             raise
@@ -521,7 +528,7 @@ def main(argv=None, opener=urllib.request.urlopen, now=None, sleep=None):
     except BadData as error:
         log(f"the run stopped, nothing written: {error}")
         return EXIT_FAILURE
-    except (urllib.error.URLError, DryRunWrite) as error:
+    except (*TRANSPORT_ERRORS, DryRunWrite) as error:
         log(f"the run stopped: {error}")
         return EXIT_FAILURE
 

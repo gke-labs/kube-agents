@@ -545,7 +545,11 @@ even seen the request. `A2A_DELEGATE_TOOL=off` is the tool's own switch, read wh
 is advertised or served, and it governs the tool even over an explicit `A2A_ALLOWED_TOOLS`
 override, so an operator overriding the harness's tool list does not have to re-name it to keep
 it off; `A2A_DELEGATE_SOCKET` names the unix socket the tool and the adapter agree on (a path in
-the pod's scratch volume by default). A call reaching the adapter after the turn has already
+the pod's scratch volume by default). The tool also takes `text_file` in place of `text`: a `.task`
+file directly in `A2A_DELEGATE_TASK_DIR` (default `/scratch/delegate-tasks`, a fresh sibling of it
+per turn on a reused pod), which the adapter names only on a turn that can delegate. The tool
+server reads the file into `text` before anything is forwarded and refuses the call if the file
+fails its checks, so the artifact on the wire is unchanged. A call reaching the adapter after the turn has already
 ended - the deadline hit, the adapter received a `stop`'s cancel, or an earlier call this turn
 already delegated - is refused there, inside the same turn, and never reaches the gateway. The
 adapter knows of a `stop` only once its cancel arrives, so a call that raced the cancel, or an
@@ -608,8 +612,8 @@ all. A child that can't be submitted partway through withdraws the batch: the ch
 submitted are canceled and dropped from the record, except one whose cancel couldn't be published, which stays on it, marked canceled with its cancel unsent, so it still counts as live and the next turn's heal sends its cancel again. A batch of one is a
 single child, which takes the active task as before. Width bounds what one conversation asks for,
 not what runs at once: children queue at the dispatcher, held to each profile's concurrency. At the
-`cluster` profile's default concurrency of 2, ten children run two at a time, about five rounds
-of one cluster task. A stop during a fan-out cancels the delegating turn and every child still
+`cluster` profile's default concurrency of 4, ten children run at most four at a time, fewer
+when the profile's warm pool has fewer pods. A stop during a fan-out cancels the delegating turn and every child still
 running or queued (Stop, above). The batch ends, and the conversation's next delegation can
 mint, once every child has ended: each stopped child's terminal counts it ended, stopped, and
 posts nothing (a child with no line of its own posts its one "🛑 canceled", as above), and when the last has ended no wake runs and the chain ends once, canceled. A
@@ -827,7 +831,7 @@ turn; `/session off` releases the incarnation (refused while a session task runs
 first) and re-homes to the default addressee. The conversation's `contextId` is unchanged by
 either. On the session route, a bare `/new` (alias `/reset`, or `/hermes new`) ends the
 conversation's session instead (#8880). It asks first, as the platform front door does: a
-prompt (`SessionRecord.FreshPrompt`) only its asker can answer, lapsing after five minutes, and set aside by a message that starts a task. It is plain text with no buttons, answered by a typed yes or no: a chat adapter settles a message with buttons as its own question on any press (#8959). A yes
+prompt (`SessionRecord.FreshPrompt`) only its asker can answer, lapsing after five minutes, and set aside by a message that starts a task. Its two answers are buttons the gateway owns (`chatmsg.Choice.Gateway`, #8959, #9106) as well as a typed yes or no, so a press reaches the gateway as the presser's answer and no adapter settles the prompt; a backend that draws no buttons gets its text. A non-asker's answer is refused and leaves the prompt open and unedited; a Google Chat press tells the presser alone (`PrivatePoster`, the click's `Viewer`), as a refused Stop press does. A press on a gateway prompt (`InboundMessage.GatewayPress`) with no prompt open, after it is answered, lapsed or set aside, is dropped rather than read as a turn, since nobody typed it. `/session off` sets an open prompt aside, its buttons taken off, and a press the prompt can't take while a task runs is dropped too; one behind a turn parked at the session cap takes the line as a typed answer does. A yes
 retires the incarnation and the record, so the next message mints a fresh record with a new
 `contextId` and no history; a conversation opted in by `/session` where the default is not the session route gets that fresh record at once, still marked, so the opt-in survives. It is refused while a session task runs. Off the session route the text reaches the platform front door as typed, whose own
 command it is. Without a spawner the on-forms answer with a note and change nothing, and the way back
@@ -3750,8 +3754,14 @@ task runs is not steered into it: the console's human and its MCP server publish
 author, so the gateway refuses every steer into a change-requested task and tells the tab to stop
 it and confirm again. The adapter posts the gateway's
 own notices back as `{"messageId","text","edit"}` on
-`chat.console.<token>.out`. Outside `a2a.>` on purpose: this is chat transport, not bus
-protocol, and the payload spec's agreement rules do not apply to it. Each task's end goes out
+`chat.console.<token>.out`. A profile task's status line also names its task and profile
+(`taskId`, `addressee`), since a console client can't see the profile's submission on
+`a2a.submit`. A top-level profile task's line also names the inbound frame whose turn started it
+(`inReplyTo`), and a client takes only the line that answers its own frame as its turn's task. A
+delegated child's line has `taskId` and `addressee` but no `inReplyTo` (#9238), so a client can tie
+the child's line and its edits to the child and never takes it for the turn's own task. (The
+browser page that read `.out` was removed in #8861; the MCP server is the console client today.)
+Outside `a2a.>` on purpose: this is chat transport, not bus protocol, and the payload spec's agreement rules do not apply to it. Each task's end goes out
 on `.out` too (added 10/22), as every observer is told it (`observeTaskTerminal`): once per
 delegation chain, under the task the turn started, with the hand-off rule applied. It is one
 frame with `"kind": "result"`, the A2A `state`, the task the turn started as `taskId` and the
