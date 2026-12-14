@@ -27,8 +27,11 @@ SECRET = "MARKERSECRET" + "q7" * 12
 STUB_REDACT = textwrap.dedent(
     """
     import re
+    import time
 
     def redact_sensitive_text(text, *, force=False, **_kwargs):
+        if "SLOWMARKER" in text:  # a slow redaction, for the drain test
+            time.sleep(0.5)
         return re.sub(r"MARKERSECRET\\w+", "MARK...ED", text)
     """
 )
@@ -123,6 +126,18 @@ class MaskedLogTest(unittest.TestCase):
         body = self.log.read_text()
         self.assertNotIn(SECRET, body)
         self.assertTrue(body.startswith("kube-agents: output masking unavailable"), body)
+
+    def test_the_last_lines_before_the_command_exits_reach_the_log(self):
+        # The command's last lines are still being masked when it exits: the
+        # wrapper waits for its pump to finish before it exits itself.
+        wrapper = self.start(
+            """
+            print("SLOWMARKER")
+            print("last line before exit")
+            """
+        )
+        self.assertEqual(wrapper.wait(10), 0)
+        self.assertTrue(self.log.read_text().endswith("last line before exit\n"), self.log.read_text())
 
     def test_usage(self):
         result = subprocess.run(

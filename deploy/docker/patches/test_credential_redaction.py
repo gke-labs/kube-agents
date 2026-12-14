@@ -1580,6 +1580,20 @@ class MaskingLineWriterTest(unittest.TestCase):
         self.assertNotIn("MIIB", out)
         self.assertTrue(out.endswith("after\n"), out[-200:])
 
+    def test_long_key_type_markers_open_a_block(self):
+        # The marker pattern's key-type bound has to admit the long types.
+        for key_type in ("OPENSSH", "ENCRYPTED", "DSA", "RSA"):
+            with self.subTest(key_type=key_type):
+                sink = io.StringIO()
+                writer = cr.MaskingLineWriter(sink, stub_redact)
+                writer.feed(f"-----BEGIN {key_type} PRIVATE KEY-----\n")
+                writer.feed("".join("MIIB" + "Q" * 60 + "\n" for _ in range(3)))
+                writer.feed(f"-----END {key_type} PRIVATE KEY-----\nafter\n")
+                out = sink.getvalue()
+                self.assertNotIn("MIIB", out)
+                self.assertIn(cr.PEM_REDACTED, out)
+                self.assertTrue(out.endswith("after\n"), out)
+
     def test_a_whole_block_in_one_line_is_replaced(self):
         self.writer.feed("a -----BEGIN EC PRIVATE KEY-----abc-----END EC PRIVATE KEY----- b\n")
         self.assertEqual(self.sink.getvalue(), "a [REDACTED PRIVATE KEY] b\n")
@@ -1665,6 +1679,18 @@ class OpenMaskedLogTest(unittest.TestCase):
             with self.assertRaises(OSError):
                 cr.open_masked_log(log, stub_redact)
         self.assertIn(cr.PUMP_SETUP_FAILURE_PREFIX, logs.output[0])
+
+    def test_a_pipe_or_thread_failure_raises_and_never_hands_back_the_log(self):
+        from unittest import mock
+
+        for target in ("os.pipe", "threading.Thread.start"):
+            with self.subTest(failing=target):
+                log = Path(tempfile.mkdtemp()) / "mcp-stderr.log"
+                with mock.patch(target, side_effect=OSError("no")):
+                    with self.assertLogs(cr.__name__, "WARNING") as logs:
+                        with self.assertRaises(OSError):
+                            cr.open_masked_log(log, stub_redact)
+                self.assertIn(cr.PUMP_SETUP_FAILURE_PREFIX, logs.output[0])
 
 
 if __name__ == "__main__":
