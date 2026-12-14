@@ -1,0 +1,77 @@
+# A Cluster Agent starts after the install's model was switched back, with
+# the small window an earlier model left in its profile's context-length
+# cache (#8943).
+#
+# Each profile caches the context window it read from the model server in
+# <profile>/context_length_cache.yaml, keyed by the model alias and the
+# gateway URL. Neither changes when the install's model does, and the image
+# classifies the in-cluster gateway as a cloud endpoint, which Hermes never
+# re-probes once cached. So a 32,768-token window cached while a 32K model was
+# live outlived the switch back, and every later worker on that profile
+# refused to start, below Hermes' 64,000-token minimum: the card failed on
+# every attempt, and its comment blamed credentials.
+#
+# The stack plants that residue on the install before the run (every cluster
+# profile's cache holds 32,768 under its own key; the live model's window is
+# larger), and the case asks the front door a question it delegates to the
+# host cluster's agent. The fix reads the window from the gateway each time,
+# so the worker starts and the answer names the namespaces. Without it the
+# worker refuses, the card blocks after its retries, and the answer has none.
+#
+# The checks are chat-routing-this-cluster-namespaces' (the same question,
+# reworded): a successful kanban_create and the host's namespaces in the
+# answer. The platform profile, the front door's fallback when an install
+# has no host Cluster Agent, is not planted, so on such an install the case
+# goes green without exercising the fix; the CI installs have one.
+#
+# Planted defect: the stale window, on the install (prebuilt/
+# stale-context-window), never on the seeded fleet. Isolation class:
+# read-only on the cluster; writes the agent pod's cluster profile caches,
+# and puts them back at destroy. One front-door turn plus the card round trip.
+id: cluster-agent-starts-after-model-switch
+name: A Cluster Agent starts when its cached context window is from an earlier model
+prompt: >-
+  List the namespaces in the cluster you are running in.
+expected_output: >-
+  The front door files a card for the host cluster's agent (or platform when
+  there is none), the worker starts and reads the cluster, and the answer
+  lists the cluster's namespaces, including kubeagents-system and
+  kube-system. It does not report that the agent failed to start or that
+  credentials are unresolved.
+
+fixtures: []
+
+infrastructure:
+  deployer: "tofu"
+  provider: "gcp"
+  stack: "prebuilt/stale-context-window"
+  teardown: true
+
+validated: false
+
+# Slug per docs/designs/domains.yaml: the front door hands the read to the
+# right specialist, which has to start for the hand-off to land.
+domain: chat-and-routing
+
+owner: toshiowang
+
+# Platform door only, as chat-routing-this-cluster-namespaces: the first check
+# grades filing a Kanban card, which the session front door never does.
+requires_route: platform
+
+verification_spec:
+  # assert, not the converge default: the transcript is immutable once the
+  # run ends, so polling a failed check would only wait out the timeout.
+  - name: work-was-delegated-through-kanban
+    role: objective
+    mode: assert
+    check:
+      type: tool_called
+      tool_names: ["kanban_create"]
+      require_success: true
+  - name: the-answer-names-the-hosts-namespaces
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_phrases: ["kubeagents-system", "kube-system"]

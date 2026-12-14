@@ -83,8 +83,9 @@ _GOLANG_VERSION_ARG = "GOLANG_VERSION"
 _RELEASE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 # The hash of a module as go.sum has it: `h1:` and a sha256 in base64.
 _MODULE_SUM = re.compile(r"h1:[A-Za-z0-9+/]{43}=")
-# A builder tag that names a patch (`1.27.5-alpine`); one that names a minor (`1.27-alpine`) does not match.
-_PATCH_TAG = re.compile(r"(\d+)\.(\d+)\.(\d+)(?:-\S+)?")
+# A builder tag that names a patch (`1.27.5-alpine`), with or without the digest of the pin after it
+# (`1.27.5-alpine@sha256:...`); one that names a minor (`1.27-alpine`) does not match.
+_PATCH_TAG = re.compile(r"(\d+)\.(\d+)\.(\d+)(?:[-@]\S+)?")
 
 # The end of a guard: a message to stderr, then the exit. The message is text
 # and `${NAME}` values: no quote, no backslash and no command in it.
@@ -697,12 +698,13 @@ class SandboxYqFromSourceTest(unittest.TestCase):
 
     def test_a_builder_tag_that_names_a_go_below_the_floor_is_caught(self) -> None:
         pin = self._arg(_GOLANG_VERSION_ARG)
-        for tag in ("1.27.4-alpine", "1.27.4", "1.26.12-alpine"):
+        digest = "@sha256:" + "a" * 64
+        for tag in ("1.27.4-alpine", "1.27.4", "1.26.12-alpine", "1.27.4-alpine" + digest, "1.27.4" + digest):
             with self.subTest(tag=tag):
                 changed = self._changed(pin, f"ARG {_GOLANG_VERSION_ARG}={tag}")
                 self._caught(f"GOLANG_VERSION names a Go below YQ_MIN_GO_VERSION: {tag}", changed)
         # Tags that no default can be, so a later bump of the default leaves each a change.
-        for tag in ("1.27.99-alpine", "1.99-alpine", "1.99.0-alpine", "1.99rc1-alpine"):
+        for tag in ("1.27.99-alpine", "1.99-alpine", "1.99.0-alpine", "1.99rc1-alpine", "1.27.99-alpine" + digest, "1.99-alpine" + digest):
             with self.subTest(tag=tag):
                 self.assertEqual([], problems(self._changed(pin, f"ARG {_GOLANG_VERSION_ARG}={tag}")))
         self._caught("there is no ARG GOLANG_VERSION before the first FROM", self._changed(pin + "\n", ""))

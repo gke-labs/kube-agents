@@ -530,6 +530,29 @@ func (t *valueTrie) longestAt(text string, p int) int {
 	}
 }
 
+// hasPrefix says whether some value starts with q.
+func (t *valueTrie) hasPrefix(q string) bool {
+	if len(t.nodes) == 0 {
+		return false
+	}
+	n := &t.nodes[0]
+	for {
+		if len(q) <= len(n.prefix) {
+			return strings.HasPrefix(n.prefix, q)
+		}
+		if !strings.HasPrefix(q, n.prefix) {
+			return false
+		}
+		q = q[len(n.prefix):]
+		k, ok := slices.BinarySearch(n.edges, q[0])
+		if !ok {
+			return false
+		}
+		n = &t.nodes[n.kids[k]]
+		q = q[1:]
+	}
+}
+
 // eachMatch calls fn with the start and end of each match in text, left to
 // right: at each position the longest value there, the read resuming after
 // it; no two matches overlap.
@@ -565,7 +588,9 @@ func (r *runEnd) end(text string, at int) int {
 // values exact-matched out, then the shape rules. seen may be nil (no
 // tool results read, or nothing seen).
 func Scrub(text string, seen *Seen) string {
-	return ScrubInline(seen.Redact(text))
+	// The joined JWT parts are read from the text as given: the seen pass
+	// can take a JWT match's start before the inline rules see it.
+	return scrubJoinedJWTsLast(ScrubInline(seen.Redact(text)), jwtJoinedParts(text))
 }
 
 var (
