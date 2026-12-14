@@ -138,7 +138,7 @@ Needed only to rebuild the images above from source, not to run an install. Each
 | ----- | ------------------ | --- | -------- | --------- |
 | `hermes-agent` | `docker.io/nousresearch/hermes-agent` | `HERMES_AGENT_TAG` in [`tags.env`](https://github.com/gke-labs/kube-agents/blob/main/tags.env) | `HERMES_AGENT_IMAGE` | deploy/docker/Dockerfile (hermes-upstream stage). |
 | `envoy` | `docker.io/envoyproxy/envoy` | `v1.39.6` | `ENVOY_IMAGE` | deploy/docker/Dockerfile (envoy-bin stage). |
-| `golang` | `docker.io/library/golang` | `1.27-alpine` | `GOLANG_IMAGE` | deploy/docker/Dockerfile, deploy/kube-proxy/Dockerfile, deploy/k8s-api-proxy/Dockerfile, k8s-operator/Dockerfile, a2a/Dockerfile.authcallout, a2a/Dockerfile.dispatcher, a2a/Dockerfile.gateway, a2a/Dockerfile.hermes-bridge, a2a/Dockerfile.verifier, a2a/Dockerfile.web-console, a2a/Dockerfile.worker, a2a/Dockerfile.teams-inbound and a2a/Dockerfile.tools builder stages, and deploy/sandbox/Dockerfile (yq-builder stage). |
+| `golang` | `docker.io/library/golang` | `1.27.5-alpine` | `GOLANG_IMAGE` | deploy/docker/Dockerfile, deploy/kube-proxy/Dockerfile, deploy/k8s-api-proxy/Dockerfile, k8s-operator/Dockerfile, a2a/Dockerfile.authcallout, a2a/Dockerfile.dispatcher, a2a/Dockerfile.gateway, a2a/Dockerfile.hermes-bridge, a2a/Dockerfile.verifier, a2a/Dockerfile.web-console, a2a/Dockerfile.worker, a2a/Dockerfile.teams-inbound, a2a/Dockerfile.tools and hack/ghes-proxy/Dockerfile builder stages, and deploy/sandbox/Dockerfile (yq-builder stage). |
 | `python` | `docker.io/library/python` | `3.14-slim` | `PYTHON_IMAGE` | examples/inference-replay/replay-proxy/Dockerfile, hack/replay-proxy/Dockerfile, deploy/sandbox/Dockerfile and deploy/docker/Dockerfile (proxy-tools stage). |
 | `distroless-static` | `gcr.io/distroless/static` | `nonroot` | `DISTROLESS_IMAGE` | deploy/kube-proxy/Dockerfile, deploy/k8s-api-proxy/Dockerfile, k8s-operator/Dockerfile, a2a/Dockerfile.authcallout, a2a/Dockerfile.dispatcher, a2a/Dockerfile.gateway, a2a/Dockerfile.hermes-bridge, a2a/Dockerfile.verifier, a2a/Dockerfile.web-console, a2a/Dockerfile.teams-inbound and a2a/Dockerfile.tools runtime stages. |
 | `debian` | `docker.io/library/debian` | `trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0` | `DEBIAN_IMAGE` | agentplugins/*/Dockerfile and a2a/Dockerfile.persona-* base images, and the a2a/Dockerfile.worker runtime stage. |
@@ -336,6 +336,13 @@ most:
   install pulls; add `build-time` only if you also rebuild from source.
 - `--dry-run` — print the copy plan and copy nothing.
 
+A release chart asks for its shipped profiles' persona and worker images by digest, so the mirror
+must hold byte-for-byte copies of them. `crane` and `skopeo` keep the digest; the `docker`
+fallback does not. For a mirror filled by `docker`, set `global.imageRegistryKeepsDigest: false`
+in the chart's values (through `extra_helm_values` with Terraform) and those images pull by tag.
+The [chart README](https://github.com/gke-labs/kube-agents/blob/main/charts/kube-agents/README.md#shipped-profile-images-by-digest)
+has the conditions.
+
 Destinations are flat, named after the inventory entry's `name`, so
 `quay.io/jetstack/cert-manager-webhook:v1.21.3@sha256:<digest>` lands as
 `<prefix>/cert-manager-webhook:v1.21.3`. The `name`, not the repository's trailing segment —
@@ -441,11 +448,15 @@ make docker-build-agents \
 
 Unset args keep their upstream defaults, so an ordinary build is unchanged. Mirror the base
 images first with `INCLUDE=build-time`, and use `crane` or `skopeo` rather than `docker` — the
-Hermes pin is by digest, and a `docker pull`/`push` round trip changes it. A mirrored `golang` copy
-is frozen at whichever patch it was copied at, and the builder stages run with `GOTOOLCHAIN=local`.
-A later bump of the `go` directive in `k8s-operator/go.mod` past that patch therefore fails the
-rebuild instead of downloading a toolchain: re-mirror, or pass a patch-pinned `GOLANG_VERSION` on
-the same `make` command, for a tag that the mirror holds.
+Hermes pin is by digest, and a `docker pull`/`push` round trip changes it.
+
+A mirrored `golang` copy is frozen at whichever patch it was copied at, and the builder stages run
+with `GOTOOLCHAIN=local`. A later bump of the `go` directive in `k8s-operator/go.mod` past that
+patch therefore fails the rebuild instead of downloading a toolchain: re-mirror, or pass a
+patch-pinned `GOLANG_VERSION` on the same `make` command, for a tag that the mirror holds. The
+builder tag names a Go patch, so run `make mirror-images INCLUDE=build-time` again after a Go bump:
+the mirror does not hold the new tag until then. A build with an older `GOLANG_VERSION` does not
+have the fixes of that patch.
 
 `make docker-build-sandbox` takes `PYTHON_IMAGE`, `GOLANG_IMAGE` and `GOLANG_VERSION` the same way.
 The sandbox build compiles `yq` from source in a builder stage, so that the binary has the Go of

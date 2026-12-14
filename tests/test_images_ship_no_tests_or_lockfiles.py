@@ -55,6 +55,7 @@ _DOCKERIGNORE = _REPO / ".dockerignore"
 _EXCLUDES = (
     "--exclude=./opt/hermes/pyproject.toml",
     "--exclude=./opt/hermes/uv.lock",
+    "--exclude=./opt/hermes/web/package.json",
     "--exclude=package-lock.json",
     "--exclude=pnpm-lock.yaml",
     "--exclude=yarn.lock",
@@ -343,9 +344,15 @@ def dockerfile_problems(text: str) -> list[str]:
     for exclude in _EXCLUDES:
         if f" {exclude} " not in pruned:
             found.append(f"hermes-pruned's copy has no {exclude}")
-    for path in ("/out/opt/hermes/pyproject.toml", "/out/opt/hermes/uv.lock"):
+    for path in (
+        "/out/opt/hermes/pyproject.toml",
+        "/out/opt/hermes/uv.lock",
+        "/out/opt/hermes/web/package.json",
+    ):
         if f"test ! -e {path} " not in pruned:
             found.append(f"hermes-pruned does not check that {path} is absent")
+    if '"dependencies" not in d and "devDependencies" not in d' not in pruned:
+        found.append("hermes-pruned does not strip dependencies from /out/opt/hermes/ui-tui/package.json")
 
     for stage, guards in _GUARDS.items():
         runs = _runs(stages.get(stage, []))
@@ -894,6 +901,18 @@ class DockerfileTest(unittest.TestCase):
         self.assertIn(
             "hermes-pruned does not check that /out/opt/hermes/pyproject.toml is absent",
             dockerfile_problems(changed),
+        )
+
+    def test_web_or_ui_tui_package_json_check_dropped_is_caught(self) -> None:
+        changed_web = self._changed("test ! -e /out/opt/hermes/web/package.json && \\\n    ", "")
+        self.assertIn(
+            "hermes-pruned does not check that /out/opt/hermes/web/package.json is absent",
+            dockerfile_problems(changed_web),
+        )
+        changed_tui = self._changed('and "dependencies" not in d and "devDependencies" not in d', "")
+        self.assertIn(
+            "hermes-pruned does not strip dependencies from /out/opt/hermes/ui-tui/package.json",
+            dockerfile_problems(changed_tui),
         )
 
     def test_mcp_remote_keeping_a_lockfile_or_its_tests_is_caught(self) -> None:

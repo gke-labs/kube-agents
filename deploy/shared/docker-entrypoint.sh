@@ -32,6 +32,11 @@ readonly STALE_SCANNER_DATA_PARENTS=".local/share .local/state"
 # The first four bytes of an ELF executable, in hex: step 4.4's check that a file
 # of that name is a binary before it removes it.
 readonly ELF_MAGIC_HEX=7f454c46
+# The gateway's shutdown diagnostic log, and the section header images before
+# deploy/docker/patches/apply_shutdown_diag_names.py wrote into it above a
+# listing of full command lines. Step 4.4c removes a log that carries it.
+readonly SHUTDOWN_DIAG_LOG=gateway-shutdown-diag.log
+readonly SHUTDOWN_DIAG_ARGV_HEADER="--- ps auxf (top 60 by cpu) ---"
 # The model-call stale bound (providers.custom.stale_timeout_seconds) every profile
 # shipped with before the kanban workers got a shorter one. The cluster loop moves a
 # Cluster Agent profile that still holds it to its template's value
@@ -2268,6 +2273,23 @@ if [ "$IS_BOOTSTRAP_PRIMARY" = "1" ]; then
         done
     done
 fi
+
+# 4.4c Remove a shutdown diagnostic log an earlier image wrote command lines
+# into. The gateway appends to $SHUTDOWN_DIAG_LOG under logs/ on every shutdown
+# signal and never trims it, so the listings earlier images wrote stay on the
+# volume after the image stops writing them (gke-labs/kube-agents#9235). Removed:
+# a regular file of that name in $TARGET_DIR/logs or a profile's logs/ that holds
+# the old listing's header. A log this image wrote has no such header and stays,
+# and the check runs on every start, so a log written again during a rollback
+# goes on the next start of this image. The file is only read, never run.
+for shutdown_diag in "$TARGET_DIR/logs/$SHUTDOWN_DIAG_LOG" "$TARGET_DIR"/profiles/*/logs/"$SHUTDOWN_DIAG_LOG"; do
+    [ "$IS_BOOTSTRAP_PRIMARY" = "1" ] || break
+    [ -f "$shutdown_diag" ] && [ ! -L "$shutdown_diag" ] || continue
+    grep -qF -e "$SHUTDOWN_DIAG_ARGV_HEADER" "$shutdown_diag" 2>/dev/null || continue
+    if rm -f "$shutdown_diag"; then
+        echo "Removed a shutdown diagnostic log that lists process command lines: $shutdown_diag"
+    fi
+done
 
 # 4.4b Point npm in every home on the volume at one cache, <agentHome>/.cache/npm,
 # through a ~/.npm symlink in each home. Each profile's processes run with HOME at

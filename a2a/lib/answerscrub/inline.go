@@ -2,6 +2,7 @@ package answerscrub
 
 import (
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
@@ -15,9 +16,20 @@ const (
 	// kvSeparators are the bytes inlineKVSecretPattern takes between a key
 	// and its value.
 	kvSeparators = "=:"
+	// gluedKeyMaxLen bounds how long a key glued onto a token may be: the
+	// credential keys text writes are well under it, and it bounds the key
+	// tests run per token.
+	gluedKeyMaxLen = 40
+	// gluedKeyValueStops are the bytes that cannot start the value after a
+	// glued key's separator (gluedKeySeparatorAt).
+	gluedKeyValueStops = " \t\r\n=:"
 )
 
 var (
+	// gluedKeyStems are the stems every strong key (strongSecretKey) holds, in
+	// lower case: hasGluedKeyStem gates gluedKeyStart's key tests on them.
+	gluedKeyStems = []string{"token", "secret", "pass", "authorization", "cookie", "key", "credential", "cred", "id_rsa", "id_ed25519", "id_ecdsa", "dockercfg", "dockerconfigjson", "certificate", "pem", "crt", "p12", "pfx", "dsn", "private"}
+
 	inlineTokenValuePattern = regexp.MustCompile(`(?:gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{16,}|ya29\.[A-Za-z0-9._-]{16,}|1//[0-9A-Za-z_-]{20,}|AIza[A-Za-z0-9_-]{20,}|xox[abposr]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[A-Z0-9]{12,}|glpat-[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9_-]{16,}|r8_[A-Za-z0-9]{20,}|npm_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{20,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,})`)
 	// A private-key armour header ends in "PRIVATE KEY-----" (PEM, OpenSSH,
 	// PKCS#8, EC, RSA, DSA) or "PRIVATE KEY BLOCK-----" (PGP).
@@ -701,9 +713,7 @@ var inlineScrubRules = []inlineScrubRule{
 	{"token-wrapped", scrubWrappedTokens},
 	{"auth-scheme-wrapped", scrubWrappedAuthSchemeCredentials},
 	{"yaml-secret-block", func(s string, _ secretSink) string { return scrubYAMLSecretBlocks(s) }},
-	{"token-prefix", func(s string, sink secretSink) string {
-		return redactSubmatchTo(inlineTokenValuePattern, s, 0, nil, sink)
-	}},
+	{"token-prefix", scrubPrefixedTokens},
 	{"auth-header-pair", func(s string, sink secretSink) string {
 		return redactSubmatchTo(authHeaderPairPattern, s, 1, nil, sink)
 	}},
@@ -1418,7 +1428,20 @@ func ScrubInline(s string) string {
 	if s == "" || s == Redacted {
 		return s
 	}
-	return scrubInlineTo(s, nil)
+	return scrubJoinedJWTsLast(scrubInlineTo(s, nil), jwtJoinedParts(s))
+}
+
+// scrubJoinedJWTsLast redacts the joined JWT parts left in out, a scrub's
+// output (redactJWTJoinedParts). Where that changes out, the rules read it
+// once more, then the parts again: a marker where a part stood can make a
+// rule take the value beside it, and a second scrub must change nothing.
+// The rules only add markers, so this takes nothing back.
+func scrubJoinedJWTsLast(out string, parts []string) string {
+	next := redactJWTJoinedParts(out, parts)
+	if next == out {
+		return out
+	}
+	return redactJWTJoinedParts(scrubInlineTo(next, nil), parts)
 }
 
 // scrubInlineTo is ScrubInline, handing the values it redacts to sink as
@@ -1444,6 +1467,127 @@ func scrubInlineTo(s string, sink secretSink) string {
 		}
 	}
 	return s
+}
+
+// scrubPrefixedTokens redacts each match of inlineTokenValuePattern and
+// hands it to sink. A token's body may end in letters, so a credential key
+// glued straight onto a token ("<token>password=<value>") is read as part
+// of it (#9310). Where gluedKeyStart finds such a key, only the token
+// before the key is redacted and handed to sink; the key and its separator
+// stay in the text for the key-value rule, which then reads the value.
+func scrubPrefixedTokens(s string, sink secretSink) string {
+	ms := inlineTokenValuePattern.FindAllStringIndex(s, -1)
+	if ms == nil {
+		return s
+	}
+	var sb strings.Builder
+	last := 0
+	for _, m := range ms {
+		lo, hi := m[0], m[1]
+		if s[lo:hi] == Redacted {
+			continue
+		}
+		if k := gluedKeyStart(s, lo, hi); k > lo {
+			hi = k
+		}
+		sb.WriteString(s[last:lo])
+		sb.WriteString(Redacted)
+		sink.emit(s[lo:hi])
+		last = hi
+	}
+	sb.WriteString(s[last:])
+	return sb.String()
+}
+
+// hasGluedKeyStem says whether s holds one of gluedKeyStems, ignoring case.
+func hasGluedKeyStem(s string) bool {
+	l := strings.ToLower(s)
+	for _, w := range gluedKeyStems {
+		if strings.Contains(l, w) {
+			return true
+		}
+	}
+	return false
+}
+
+// gluedKeyStart returns where a credential key glued onto the end of the
+// token s[lo:hi] starts, or -1. The key is read as the key-value rule reads
+// one (letters, digits, "_", "." and "-", trailing "_" trimmed) from inside
+// the token on to a separator and a value (gluedKeySeparatorAt), and may
+// run past hi where the token's alphabet stops short of a key byte. It is
+// the shortest strong key (secretKeyClassOf) ending there, which may start
+// with a "." or "_" (".key", ".pem"); a start inside the token counts only when the bytes before it are
+// still a whole token by their own shape. A key starting at or past hi
+// leaves the token whole. At most gluedKeyMaxLen starts are read, behind a
+// hasGluedKeyStem gate, so a match costs time in proportion to its length.
+func gluedKeyStart(s string, lo, hi int) int {
+	// The key may run past the token's end when the token's alphabet stops
+	// short of a key byte ("_" after an npm_ or AKIA body): read it on to the
+	// separator.
+	e := hi
+	for e < len(s) && e-hi < gluedKeyMaxLen && (markerGlueWordByte(s[e]) || s[e] == '.' || s[e] == '-') {
+		e++
+	}
+	if !gluedKeySeparatorAt(s, e) {
+		return -1
+	}
+	// A cheap gate before the key tests: a strong key holds one of these
+	// stems, so a tail without one is no glued key.
+	if !hasGluedKeyStem(s[max(lo, e-gluedKeyMaxLen):e]) {
+		return -1
+	}
+	// The shortest strong key ending at e is the key: bytes before it are
+	// not part of it ("E_token" is "token" with a token's last byte in
+	// front). One starting at or past hi leaves the token whole, and the
+	// key-value rule reads the key after it.
+	for k := e - 1; k > lo && k >= e-gluedKeyMaxLen; k-- {
+		if k < hi {
+			if c := s[k]; !(markerGlueWordByte(c) || c == '.' || c == '-') {
+				return -1
+			}
+		}
+		// Only a strong key (secretKeyClassOf): the key-value rule then masks
+		// its value whatever it is, so the cut never shows token bytes beside
+		// a value that stays.
+		key := strings.TrimRight(s[k:e], "_")
+		if key == "" || !inlineSecretKey(key) || secretKeyClassOf(key) != strongSecretKeyClass {
+			continue
+		}
+		if k >= hi {
+			return -1
+		}
+		if tok := s[lo:k]; inlineTokenValuePattern.FindString(tok) == tok {
+			return k
+		}
+	}
+	return -1
+}
+
+// gluedKeySeparatorAt says whether a key's separator and a value start at
+// s[i]: blanks (or a "*" or "_" left as text, as the key-value rule allows),
+// a "=" or ":", then a byte that is not a blank, a line break, "=" or ":".
+// Blanks may come between a ":" and the value, and between a "=" and the
+// value when blanks came before the "=" too. A "=" with nothing, a blank or
+// another "=" straight after it is not read as a separator, so a token
+// ending in a key-like word and base64 padding ("<body>key==") is redacted
+// whole.
+func gluedKeySeparatorAt(s string, i int) bool {
+	blankBefore := false
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '*' || s[i] == '_') {
+		blankBefore = blankBefore || s[i] == ' ' || s[i] == '\t'
+		i++
+	}
+	if i >= len(s) || s[i] != '=' && s[i] != ':' {
+		return false
+	}
+	sep := s[i]
+	i++
+	if sep == ':' || blankBefore {
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+			i++
+		}
+	}
+	return i < len(s) && strings.IndexByte(gluedKeyValueStops, s[i]) < 0
 }
 
 // redactSubmatch replaces group of each match of re in s with the marker,
@@ -3365,4 +3509,178 @@ func findUnescapedEscapedQuote(s string, q byte) int {
 		}
 	}
 	return -1
+}
+
+var (
+	// jwtAtPattern is the JWT alternative of inlineTokenValuePattern,
+	// anchored, its three parts as groups.
+	jwtAtPattern = regexp.MustCompile(`^(eyJ[A-Za-z0-9_-]{10,})\.([A-Za-z0-9_-]{10,})\.([A-Za-z0-9_-]{5,})`)
+	// jwtFirstPartPattern is a JWT's first part from its start.
+	jwtFirstPartPattern = regexp.MustCompile(`^eyJ[A-Za-z0-9_-]*`)
+)
+
+const (
+	// jwtPrefix is how a JWT's first part starts.
+	jwtPrefix = "eyJ"
+	// jwtPartMinWhole is the shortest joined JWT part redacted wherever it
+	// stands in the output: a last part may be as short as 5 bytes, which an
+	// ordinary word can hold. A shorter part is still taken into a marker it
+	// stands against (redactPartPiecesAtMarkers).
+	jwtPartMinWhole = 8
+)
+
+// jwtJoinedParts returns the three parts of every JWT joined onto a match
+// of token-prefix. Read match by match as token-prefix reads s, a JWT
+// match's last part, or another token's body, takes in a later JWT's start
+// and first part up to the next ".", so token-prefix's mask ends there and
+// leaves that JWT's later parts. For each match, every JWT that starts
+// inside it (in a JWT match, inside its last part), or inside a joined
+// JWT's middle or last part, and runs on past the end so far is joined; the
+// end moves out each time. A start that does
+// not reach past the end skips the rest of its first part: every later
+// start there reaches the same "." with a shorter first part. Each start is
+// read once, in time linear in what is read.
+func jwtJoinedParts(s string) []string {
+	if !strings.Contains(s, jwtPrefix) {
+		return nil
+	}
+	var parts []string
+	// chainEnd is where the last chain's mask ended, and read is how far its
+	// starts were read: a match inside that chain carries it on from there,
+	// so each start is read once.
+	chainEnd, read := 0, 0
+	for pos := 0; pos < len(s); {
+		m := inlineTokenValuePattern.FindStringIndex(s[pos:])
+		if m == nil {
+			break
+		}
+		lo, hi := pos+m[0], pos+m[1]
+		if strings.Contains(s[lo+1:hi], jwtPrefix) || strings.HasPrefix(s[lo:hi], jwtPrefix) {
+			end := hi
+			// A JWT match's own first and middle parts are its own; any other
+			// token's alphabet can take in a JWT's start anywhere after its
+			// first byte.
+			at := lo + 1
+			if strings.HasPrefix(s[lo:hi], jwtPrefix) {
+				at = lo + strings.LastIndexByte(s[lo:hi], '.') + 1
+			}
+			if lo < chainEnd {
+				end, at = max(end, chainEnd), max(at, read)
+			}
+			for at < end {
+				i := strings.Index(s[at:end], jwtPrefix)
+				if i < 0 {
+					break
+				}
+				at += i
+				if g := jwtAtPattern.FindStringSubmatchIndex(s[at:]); g != nil && at+g[1] > end {
+					parts = append(parts, s[at+g[2]:at+g[3]], s[at+g[4]:at+g[5]], s[at+g[6]:at+g[7]])
+					end = at + g[1]
+				}
+				at += jwtFirstPartPattern.FindStringIndex(s[at:])[1]
+			}
+			chainEnd, read = end, max(at, end)
+		}
+		pos = hi
+	}
+	return parts
+}
+
+// redactJWTJoinedParts replaces each of parts (jwtJoinedParts) left in s
+// with the marker, longest first at each position. A part the rules split
+// (a token inside it, or one starting in it, redacted) leaves pieces by a
+// marker: a run of JWT bytes that ends at a marker and starts a part, or
+// starts at one and ends a part, is taken into that marker too. It runs on
+// a scrub's output, after every rule, so it only adds markers: whatever a
+// rule read and redacted stays as it was.
+func redactJWTJoinedParts(s string, parts []string) string {
+	if len(parts) == 0 {
+		return s
+	}
+	whole := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if len(p) >= jwtPartMinWhole {
+			whole = append(whole, p)
+		}
+	}
+	trie := newValueTrie(whole)
+	var sb strings.Builder
+	// Text between markers is read on its own, so a part that is also a
+	// piece of the marker's own word never cuts a marker apart.
+	for rest := s; rest != ""; {
+		seg, tail, found := strings.Cut(rest, Redacted)
+		last := 0
+		trie.eachMatch(seg, func(start, end int) {
+			sb.WriteString(seg[last:start])
+			sb.WriteString(Redacted)
+			last = end
+		})
+		sb.WriteString(seg[last:])
+		if found {
+			sb.WriteString(Redacted)
+		}
+		rest = tail
+	}
+	return redactPartPiecesAtMarkers(sb.String(), parts)
+}
+
+// redactPartPiecesAtMarkers takes into each marker in s the run of JWT
+// bytes (jwtPartByte) before it when the run starts one of parts, and the
+// run after it when the run ends one.
+func redactPartPiecesAtMarkers(s string, parts []string) string {
+	if !strings.Contains(s, Redacted) {
+		return s
+	}
+	heads := newValueTrie(parts)
+	rev := make([]string, len(parts))
+	for i, p := range parts {
+		rev[i] = reverseString(p)
+	}
+	tails := newValueTrie(rev)
+	var sb strings.Builder
+	last := 0
+	for i := 0; i < len(s); {
+		j := strings.Index(s[i:], Redacted)
+		if j < 0 {
+			break
+		}
+		at := i + j
+		from := at
+		for from > last && jwtPartByte(s[from-1]) {
+			from--
+		}
+		if from < at && heads.hasPrefix(s[from:at]) {
+			sb.WriteString(s[last:from])
+		} else {
+			sb.WriteString(s[last:at])
+		}
+		after := at + len(Redacted)
+		sb.WriteString(Redacted)
+		to := after
+		for to < len(s) && jwtPartByte(s[to]) {
+			to++
+		}
+		last = after
+		if to > after && tails.hasPrefix(reverseString(s[after:to])) {
+			last = to
+		}
+		i = last
+	}
+	if last == 0 {
+		return s
+	}
+	sb.WriteString(s[last:])
+	return sb.String()
+}
+
+// jwtPartByte says whether c can stand in a JWT part.
+func jwtPartByte(c byte) bool {
+	return c|0x20 >= 'a' && c|0x20 <= 'z' || c >= '0' && c <= '9' || c == '_' || c == '-'
+}
+
+// reverseString returns s with its bytes in reverse order.
+func reverseString(s string) string {
+	b := []byte(s)
+	slices.Reverse(b)
+	return string(b)
 }
