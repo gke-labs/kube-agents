@@ -537,8 +537,30 @@ MUTATIONS: list[Mutation] = [
         ('        if unlisted:\n            raise ValueError(\n',
          '        if False:\n            raise ValueError(\n'),
         "test_A3_the_import_checks_refuse_a_table_that_widens_the_profile_role",
-        "let snapshot or capabilities into the profile and MCP verb sets, "
-        "since both are reads",
+        "let snapshot into the profile verb set, and snapshot or capabilities "
+        "into the MCP one, since both are reads",
+    ),
+    Mutation(
+        "A3-profile-ungated-verb-needs-no-hold",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    if unheld:\n        raise ValueError(\n',
+         '    if False:\n        raise ValueError(\n'),
+        "test_A3_the_import_checks_refuse_a_table_that_widens_the_profile_role",
+        "stop asking at import whether vcs_verb_asks_managed_list says yes "
+        "for an ungated verb of the profile set, since the dispatch has its "
+        "own row -- capabilities can then be in the profile set after the "
+        "function says no",
+    ),
+    Mutation(
+        "A3-profile-capabilities-skips-the-managed-list",
+        "agents/platform/scripts/credential_proxy.py",
+        ('                resolves = vcs_verb_asks_managed_list(role, verb) and outside is None\n',
+         '                resolves = verb not in vcs_broker.UNGATED_VERBS and outside is None\n'),
+        "test_A3_a_profile_callers_capabilities_is_held_to_the_managed_list",
+        "decide the resolve from the ungated set alone again, as the dispatch "
+        "did before, since capabilities spends no credential -- with the verb "
+        "in the profile set, a profile task then learns what the install "
+        "serves for any repository the registry knows",
     ),
     Mutation(
         "A3-route-roles-as-a-string",

@@ -112,6 +112,12 @@ COMMIT_CAP = 250
 SEARCH_PATH = "search/issues"
 AUTHORED_SORT = "updated"
 AUTHORED_ORDER = "desc"
+ISSUE_SEARCH_SORT = "created"
+ISSUE_SEARCH_ORDER = "desc"
+ISSUE_STATE_ALL = "all"
+ISSUE_TYPE_QUALIFIER = "is:issue"
+TOTAL_COUNT_KEY = "total_count"
+SEARCH_UNQUOTABLE_LABEL_CHARS = ('"', "\\")
 # The search answer's flag for a query that timed out before it matched
 # everything: its items and its count may both be short.
 INCOMPLETE_RESULTS = "incomplete_results"
@@ -945,45 +951,85 @@ class GitHubForge(Forge):
         excluded = validate_labels(payload.get("excludeLabels"))
         query = validate_text(payload.get("query"), "query", required=False).strip()
         if query or excluded:
-            # The search API, whose query grammar is GitHub's own: the neutral
-            # request is text plus the same state and labels, and this is where
-            # they become `repo:`, `is:issue`, `label:` and `-label:`
-            # qualifiers. The result envelope is `{items}`, unlike `/issues`.
-            terms = ([query] if query else []) + [f"repo:{repo}", "is:issue"]
-            if params["state"] != "all":
-                terms.append(f"is:{params['state']}")
-            terms += [f'label:"{name}"' for name in labels]
-            terms += [f'-label:"{name}"' for name in excluded]
-            found = api(
-                "GET",
-                "search/issues",
-                # Newest first, explicitly. Unsorted, this endpoint answers in
-                # relevance order, which is not an order the caller can predict
-                # and not the one `/repos/{repo}/issues` uses -- so the same
-                # verb with and without a filter returned differently ordered
-                # pages, and `truncated` meant a different thing in each. A
-                # caller that pages, or that ranks the page it got, needs the
-                # window to be a window rather than a sample.
-                params={
-                    "q": " ".join(terms),
-                    "per_page": limit,
-                    "sort": "created",
-                    "order": "desc",
-                },
+            issues, truncated = self._issue_search(
+                api, repo, params["state"], labels, excluded, query, limit
             )
-            nodes = (found or {}).get("items") or []
-            issues = [node for node in nodes if "pull_request" not in node]
-            truncated = len(nodes) >= limit
         else:
-            issues, truncated = self._issue_pages(api, repo, params, limit)
+            issues, truncated, starved_by_proposals = self._issue_pages(api, repo, params, limit)
+            can_search_labels = not any(
+                ch in name for name in labels for ch in SEARCH_UNQUOTABLE_LABEL_CHARS
+            )
+            if starved_by_proposals and can_search_labels:
+                # `/repos/{repo}/issues` mixes pull requests in newest-first order;
+                # once MAX_ISSUE_PAGES pages fill with PRs, an older open issue
+                # (such as a long-lived audit ledger) disappears behind them. Fall
+                # back to the Search API's `is:issue` filter, keeping any freshly
+                # created issues `/issues` already proved exist ahead of search
+                # results so search-index lag never hides a brand-new issue.
+                search_issues, search_truncated = self._issue_search(
+                    api, repo, params["state"], labels, excluded, query, limit
+                )
+                seen_numbers = {
+                    num for node in issues if (num := _item_number(node)) is not None
+                }
+                merged = list(issues)
+                for node in search_issues:
+                    num = _item_number(node)
+                    if num is not None and num in seen_numbers:
+                        continue
+                    if num is not None:
+                        seen_numbers.add(num)
+                    merged.append(node)
+                issues = merged
+                truncated = search_truncated or len(issues) > limit
         kept = [translate.issue(node) for node in issues[:limit]]
         return {"issues": kept, "count": len(kept), "truncated": truncated}
 
     @staticmethod
+    def _issue_search(
+        api: Callable,
+        repo: str,
+        state: str,
+        labels: list[str],
+        excluded: list[str],
+        query: str,
+        limit: int,
+    ) -> tuple[list[dict], bool]:
+        """List issues via GitHub's Search API (`is:issue`), newest first."""
+        terms = ([query] if query else []) + [f"repo:{repo}", ISSUE_TYPE_QUALIFIER]
+        if state != ISSUE_STATE_ALL:
+            terms.append(f"is:{state}")
+        terms += [f'label:"{name}"' for name in labels]
+        terms += [f'-label:"{name}"' for name in excluded]
+        found = api(
+            "GET",
+            SEARCH_PATH,
+            params={
+                "q": " ".join(terms),
+                "per_page": limit,
+                "sort": ISSUE_SEARCH_SORT,
+                "order": ISSUE_SEARCH_ORDER,
+            },
+        )
+        body = found if isinstance(found, dict) else {}
+        nodes = body.get("items") or []
+        issues = [node for node in nodes if "pull_request" not in node]
+        total = body.get(TOTAL_COUNT_KEY)
+        has_more_total = (
+            isinstance(total, int) and not isinstance(total, bool) and total > len(nodes)
+        )
+        truncated = (
+            len(nodes) >= limit
+            or body.get(INCOMPLETE_RESULTS) is True
+            or has_more_total
+        )
+        return issues, truncated
+
+    @staticmethod
     def _issue_pages(
         api: Callable, repo: str, params: dict[str, Any], limit: int
-    ) -> tuple[list[dict], bool]:
-        """Up to `limit` issues from `/issues`, and whether the forge held more back.
+    ) -> tuple[list[dict], bool, bool]:
+        """Up to `limit` issues from `/issues`, whether more remain, and whether PRs starved the walk.
 
         GitHub's issues endpoint returns pull requests too -- a PR *is* an
         issue there. Nowhere else models it that way, and a caller that asked
@@ -1002,13 +1048,20 @@ class GitHubForge(Forge):
         """
         issues: list[dict] = []
         query = {**params, "per_page": MAX_PAGE_SIZE}
+        full = False
+        saw_proposals = False
         for page in range(1, MAX_ISSUE_PAGES + 1):
             nodes = api("GET", f"repos/{repo}/issues", params={**query, "page": page}) or []
-            issues += [node for node in nodes if "pull_request" not in node]
+            for node in nodes:
+                if "pull_request" in node:
+                    saw_proposals = True
+                else:
+                    issues.append(node)
             full = len(nodes) >= MAX_PAGE_SIZE
             if len(issues) >= limit or not full:
                 break
-        return issues, full or len(issues) > limit
+        starved = len(issues) < limit and full and saw_proposals
+        return issues, full or len(issues) > limit, starved
 
     def issue_view(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
         number = validate_number(payload.get("number"))

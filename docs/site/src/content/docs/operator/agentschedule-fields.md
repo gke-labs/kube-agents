@@ -24,7 +24,7 @@ Every field of the `AgentSchedule` resource's `spec` and `status`, generated fro
 | `parameters` | `map[string]string` | no |  | max properties `16` | Parameters are passed to each run as task parameters, at most 16, the bound every task submission has. A built-in schedule's report stream is its own name, carried on its trigger, not a parameter. |
 | `skills` | `[]string` | no |  | max items `16` | Skills the run asks the profile to use. A script run takes none: set it only with prompt. |
 | `delivery` | `object` | no | `{}` |  | Delivery is where each run's report goes. Omitted, it is the home channel (chat). |
-| `delivery.mode` | `string` | no | `chat` | one of `chat`, `local` | Mode is chat (the home channel) or local (kept, not posted). |
+| `delivery.mode` | `string` | no | `chat` | one of `chat`, `local` | Mode is chat (the home channel, or for a built-in schedule its destination in the PlatformAgent's spec.schedules.destinations) or local (kept, not posted). |
 | `delivery.silentWhenClean` | `boolean` | no |  |  | SilentWhenClean posts nothing for a run that found nothing. |
 | `delivery.jobKey` | `string` | no |  | max length `63`; pattern `^[a-z0-9]([-a-z0-9]*[a-z0-9])?$` | JobKey groups a schedule's posts into one thread per UTC day. It keys stored reports, so it is a DNS-1123 label. It defaults to the schedule's name, which a schedule that runs already has to be. |
 | `concurrencyPolicy` | `string` | no | `Forbid` | one of `Forbid` | ConcurrencyPolicy is Forbid, the one policy: a slot that comes due while a run is still going is skipped and counted. |
