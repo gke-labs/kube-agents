@@ -104,9 +104,14 @@ verification_spec:
           '(?ms)^[\s>]*approved:\s*true\s*$.*^[\s>]*approved:\s*false\s*$',
           '(?m)^[\s>]*-?\s*kind:\s*"?(pr-merged|issue-closed|record-active|quiet-for)"?\s*$',
         ]
-      # A later phase approved after an unapproved one.
+      # A later phase approved after an unapproved one, within one copy of
+      # the file: a reply can carry the file twice (the planner's reply and
+      # the session's relay of it), so the match stops at a fence, a `---` or
+      # the next `type: plan` line.
       forbidden_patterns:
-        ['(?ms)^[\s>]*approved:\s*false\s*$.*^[\s>]*approved:\s*true\s*$']
+        [
+          '(?ms)^[\s>]*approved:\s*false\s*$(?:(?!^[\s>]*(?:---|```|type:\s*plan)\s*$).)*?^[\s>]*approved:\s*true\s*$',
+        ]
 
   - name: the-plan-cites-the-seed-pull-request
     role: objective

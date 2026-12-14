@@ -1154,6 +1154,21 @@ MUTATIONS: list[Mutation] = [
         "depends on the sync's order",
     ),
     Mutation(
+        "A3-plan-id-uncapped",
+        "a2a/memory/plan.go",
+        ("var rePlanID = regexp.MustCompile(`^PLN-[0-9]{4}-[0-9]{3,6}$`)", "var rePlanID = regexp.MustCompile(`^PLN-[0-9]{4}-[0-9]{3,}$`)"),
+        "test_A3_a_plan_is_a_project_record_alone",
+        "accept a plan id of any length -- a long enough id then wedges the "
+        "weekly digest that names it",
+    ),
+    Mutation(
+        "A3-plan-id-uncapped-script",
+        "agents/platform/skills/decision-memory/scripts/decision_memory.py",
+        ('_PLAN_ID_RE = re.compile(r"PLN-[0-9]{4}-[0-9]{3,6}")', '_PLAN_ID_RE = re.compile(r"PLN-[0-9]{4}-[0-9]{3,}")'),
+        "test_A3_a_plan_is_a_project_record_alone",
+        "let decision_memory.py validate pass a plan id the curator refuses as too long",
+    ),
+    Mutation(
         "A3-plan-gate-kind-open",
         "a2a/memory/plan.go",
         ("\tdefault:\n\t\terrs = append(errs, fmt.Sprintf(\"%s.kind must be one of", "\tdefault:\n\t\t_ = append(errs, fmt.Sprintf(\"%s.kind must be one of"),

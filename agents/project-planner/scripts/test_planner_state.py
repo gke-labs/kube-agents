@@ -611,6 +611,12 @@ class ThePlanProposal(unittest.TestCase):
                 with self.subTest(char=repr(char), over=list(over)), self.assertRaisesRegex(ps.Refused, "don't read alike"):
                     self.make(**over)
 
+    def test_a_plan_ids_sequence_is_three_to_six_digits(self):
+        self.assertEqual(self.make(plan_id="PLN-2026-999999")["path"], "knowledge/plan/PLN-2026-999999.md")
+        for plan_id in ("PLN-2026-1000000", "PLN-2026-01"):
+            with self.subTest(plan_id=plan_id), self.assertRaisesRegex(ps.Refused, "PLN-YYYY-NNN"):
+                self.make(plan_id=plan_id)
+
     def test_ids_and_record_refs_take_ascii_digits_alone(self):
         with self.assertRaisesRegex(ps.Refused, "PLN-YYYY-NNN"):
             self.make(plan_id="PLN-2026-\u0660\u0661\u0662")
