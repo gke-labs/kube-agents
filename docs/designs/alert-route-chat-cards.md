@@ -118,7 +118,7 @@ A route needs no new key for the card. An alert route is a route that names a se
 
 ### What a click starts
 
-A click on a button of such a card continues in the thread of the card. It follows the rule for a click that exists ([`spec-chatops-gateway.md`](spec-chatops-gateway.md), "Proactive posts"; [`spec-a2a-payloads.md`](spec-a2a-payloads.md), "Chat messages"). That rule says who can click, in which thread and on which route the turn runs, and what the gateway does with a click while a task runs. This design adds no rule for a click, and a click needs no new mechanism in the gateway. This is the proposal for question 1 of [§7](#7-open-questions), which is open.
+A click on a button of such a card continues in the thread of the card. It follows the rule for a click that exists ([`spec-chatops-gateway.md`](spec-chatops-gateway.md), "Proactive posts"; [`spec-a2a-payloads.md`](spec-a2a-payloads.md), "Chat messages"). That rule says who can click, in which thread and on which route the turn runs, and what the gateway does with a click while a task runs. This design adds no rule for a click, and a click needs no new mechanism in the gateway. This is the proposal for question 1 of [§7](#7-open-questions), which is open. For a second click, two facts hold today. The gateway refuses a click on an option while a task runs in the thread. On Slack and on Google Chat, the adapter takes the choice buttons off the clicked message after a verified click ([`spec-chatops-gateway.md`](spec-chatops-gateway.md), the adapter of each platform).
 
 Two limits of today decide where the card has buttons and what the turn of a click can do. This design names them and does not remove them.
 
@@ -141,7 +141,7 @@ The message is the same on each platform, and the gateway has a renderer and a c
 
 - Alert text is untrusted, and it can reach an option of the card: the title of a button, and the option that the button stands for. The triage run writes each option after it reads that text, and a quote of alert text can hold a line of the option form.
 - Two bounds limit which lines of a report become a button ([What becomes a button](#what-becomes-a-button)), and the task text asks for each quote of alert text inside a fenced block. They do not limit what the triage writes as an option of its own.
-- The reply of a click names only the option ([`spec-a2a-payloads.md`](spec-a2a-payloads.md), "Chat messages").
+- The reply of a click names only the option ([`spec-a2a-payloads.md`](spec-a2a-payloads.md), "Chat messages"). The button carries it as plain text, not as a signed token, and the gateway ties it to the report through the id of the clicked message. A forged value of a button is no escalation: a click is a message from the person who clicks with that value as its text, and that person can type the same text in the thread.
 - The report in front of a turn in the thread, of a click or of a typed reply, is marked as untrusted data.
 - A review of the pull request is a rule of the repository. This design does not enforce it.
 - The run chooses no place. The channel and the thread come from the gateway's record of the run, never from the result, the prompt or the alert.
@@ -177,6 +177,14 @@ A route of this kind gets the card only as an alert route.
 ## 7. Open questions
 
 1. What does a click start? Open: for the security approver, whose decision on four proposals of the alert design is in [a comment on a pull request of that design](https://github.com/gke-labs/kube-agents/pull/7896#issuecomment-7359063960). Proposed: a click continues in the thread by the rule for a click that exists. On the `platform` route it can end in a pull request. The design adds no turn form of its own. The same question holds the two bounds on what becomes a button ([§3](#what-becomes-a-button)) and the number of the cap.
+
+   The question also holds these four points for the approver. This design decides none of them:
+
+   - **The folded report.** The card shows the headline and the title of each option, and the report is under a fold. The alert design has one safeguard for an interactive turn: the person who answers reads the report first ([`inbound-alert-webhook.md`](inbound-alert-webhook.md) §9). A button that shows only a title weakens that safeguard, and the title can differ from the body of the option that the turn of the click then acts on. That turn runs on the `platform` route with the authority of the person who clicks. It can end in a pull request, and [§4](#4-security) says that this design does not enforce the review of that pull request.
+   - **Who can click.** A click is a message from the person who clicks, and the allowed-users list and the principal map judge it as they judge a typed message ([`spec-chatops-gateway.md`](spec-chatops-gateway.md), the Slack adapter). Slack has no membership for a thread, and the post of an unattended run has no requester. So each allowed member of the home channel can start that turn.
+   - **A choice that the gateway owns.** A choice can carry the `gateway` mark ([`spec-a2a-payloads.md`](spec-a2a-payloads.md), "Chat messages"): the gateway then decides who can answer it. The delivery would set the mark, because the validator refuses it on a message that a run carries. It is a way to limit who can click with a mechanism that exists, so the proposal above is not the only option.
+   - **A stale click.** A card has no end date, and the thread key of question 3 has no date. A click days later, or after a restart of the gateway, can find no report that the gateway holds for the clicked message. The turn then gets the newest report that is stored for the thread. Question 5 covers only a part of this: a later post in the thread. No rule says what a click does after the incident is resolved.
+
 2. Is there a post before the triage ends? A built-in alert posts at once and the triage edits the post. Proposed: no first post for an alert route. The sender's own channel already shows the alert, and a first post needs a second post path in the delivery.
 3. The delivery of an alert run with `delivery.mode: chat`, and its thread key with no date. Both are proposals to the owner of the delivery design ([§3](#the-thread-of-an-incident)).
 4. Which channel. Proposed: the place of each other unattended result. A channel for alerts apart from reports is the subject of #6472.
