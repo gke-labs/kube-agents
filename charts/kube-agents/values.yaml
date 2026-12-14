@@ -2138,11 +2138,12 @@ platformAgent:
     # and Config Sync resources; a cluster's other CustomResourceDefinitions
     # only once added below. With it Enabled, whatever applies the chart
     # (helm, Config Sync, Argo CD) needs escalate on clusterroles, on every
-    # install, upgrade, rollback and uninstall that changes the rules.
+    # install, rollback and uninstall, and every upgrade that changes the rules.
     tierIdentity: Disabled
     # Read rules added to both built-in Tiers when tierIdentity is Enabled, in
     # the Tier's own shape: a list of {apiGroups, resources, verbs}, verbs from
-    # get, list and watch. The Tier CRD refuses * and Secrets. Name a
+    # get, list and watch. The Tier CRD refuses *, core Secrets, and a proxy,
+    # exec, attach, portforward or node subresource. Name a
     # cluster's own CustomResourceDefinition groups here, e.g.
     #   - apiGroups: [cert-manager.io]
     #     resources: [certificates, issuers]
