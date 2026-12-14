@@ -300,3 +300,12 @@ func TestGluedAuthorizationReviewSpellings(t *testing.T) {
 		t.Errorf("ScrubInline(%q) = %q, cuts ordinary words apart", in, out)
 	}
 }
+
+// A credential shorter than credentialMinWhole is redacted where it stands
+// as a whole run.
+func TestGluedAuthorizationVeryShortCredential(t *testing.T) {
+	got := redactLastStep("x ab1 and xab1y end", lastStepTexts{creds: []string{"ab1"}})
+	if want := "x " + Redacted + " and xab1y end"; got != want {
+		t.Errorf("redactLastStep = %q, want %q", got, want)
+	}
+}
