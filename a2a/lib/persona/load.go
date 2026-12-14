@@ -428,7 +428,9 @@ func (l *loader) optional(raw map[string]json.RawMessage) (Optional, []string) {
 	top := manifestKeys()
 	for _, key := range sortedKeys(raw) {
 		field := "optional." + key
-		if top[key] || key == "tier" {
+		// The decoder matches a field's name in any case (Tools is tools),
+		// so the check does too.
+		if lower := strings.ToLower(key); top[lower] || lower == "tier" {
 			l.add(ManifestFile, field, "is not an optional field: a persona field that grants or limits authority, and every field a worker checks at the top level, is set at the top level, never under optional")
 			continue
 		}
@@ -457,16 +459,16 @@ func (l *loader) optional(raw map[string]json.RawMessage) (Optional, []string) {
 	return o, ignored
 }
 
-// manifestKeys are the top-level keys of persona.yaml, from Manifest's JSON
-// names, so a field added there is refused under optional with no list to
-// keep in step.
+// manifestKeys are the top-level keys of persona.yaml, lowercased, from
+// Manifest's JSON names, so a field added there is refused under optional
+// with no list to keep in step.
 func manifestKeys() map[string]bool {
 	keys := map[string]bool{}
 	t := reflect.TypeOf(Manifest{})
 	for i := range t.NumField() {
 		name, _, _ := strings.Cut(t.Field(i).Tag.Get("json"), ",")
 		if name != "" && name != "-" {
-			keys[name] = true
+			keys[strings.ToLower(name)] = true
 		}
 	}
 	return keys

@@ -1,10 +1,12 @@
 package main
 
 import (
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -54,7 +56,8 @@ func TestShippedPersonasDoNotUseTheOptionalBlockYet(t *testing.T) {
 		if err := yaml.Unmarshal(data, &top); err != nil {
 			t.Fatalf("%s: %v", dir, err)
 		}
-		if _, ok := top["optional"]; ok {
+		// The decoder reads a key in any case, so Optional is the block too.
+		if slices.ContainsFunc(slices.Collect(maps.Keys(top)), func(k string) bool { return strings.EqualFold(k, "optional") }) {
 			t.Errorf("%s: %s has an optional block, which a worker from before #9071 refuses; it may ship once shippedPersonasMayUseOptional is flipped, a release after the loader that reads it", dir, persona.ManifestFile)
 		}
 	}
