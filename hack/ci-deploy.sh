@@ -1799,6 +1799,44 @@ elif ! grep -Eq '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$' <<<"${GITOPS_REPO}"; then
   exit 1
 fi
 
+# The project repository (docs/ci-pool-projects.md 5.14): the planner-only
+# repository of project records beside the GitOps one, declared on the install
+# with role project so the planner and the curator read it. Only for a pool
+# project listed in EVAL_PROJECT_REPOS_FILE, which a project joins once its
+# repository exists and its App installations hold it: this script holds no
+# GitHub credential to look for the repository, and declaring one that is not
+# there would leave the planner's clones failing. An unlisted project, a
+# repository named by EVAL_GITOPS_REPO, and the GitLab forge install as before,
+# with no project repository.
+EVAL_PROJECT_REPOS_FILE="eval/project-repos.txt"
+
+# Prints <GitOps owner>/<project id>-project when <project id> is listed in
+# EVAL_PROJECT_REPOS_FILE; returns 1 otherwise. Comments and blank lines are
+# skipped. hack/ci-eval-pr.sh lifts this function to name the same repository.
+project_repo_for_project() { # <project id> <GitOps owner/name>
+  local line list="${SCRIPT_DIR}/${EVAL_PROJECT_REPOS_FILE}"
+  [ -n "$1" ] && [ -n "$2" ] && [ -f "${list}" ] || return 1
+  while IFS= read -r line || [ -n "${line}" ]; do
+    line="${line%%#*}"
+    line="${line//[[:space:]]/}"
+    if [ -n "${line}" ] && [ "${line}" = "$1" ]; then
+      echo "${2%%/*}/$1-project"
+      return 0
+    fi
+  done < "${list}"
+  return 1
+}
+
+PROJECT_REPO=""
+if [ "${EVAL_FORGE_KIND}" = "github" ] && [ -z "${EVAL_GITOPS_REPO:-}" ] && [ -n "${GITOPS_REPO}" ]; then
+  if PROJECT_REPO="$(project_repo_for_project "${PROJECT_ID}" "${GITOPS_REPO}")"; then
+    echo "Project repo: ${PROJECT_REPO} (${PROJECT_ID} is listed in hack/${EVAL_PROJECT_REPOS_FILE}), declared with role project"
+  else
+    PROJECT_REPO=""
+    echo "Project repo: none declared (${PROJECT_ID} is not listed in hack/${EVAL_PROJECT_REPOS_FILE}: its project repository is not onboarded)"
+  fi
+fi
+
 # The in-cluster half of the token path. gitRepo alone only tells the agent
 # where to clone; github-token-minter is what turns the platform GSA's OIDC
 # identity into a repo-scoped GitHub App token (agents/platform/scripts/
@@ -1939,10 +1977,36 @@ case "${EVAL_FORGE_KIND}:${EVAL_FORGE_SELF_MANAGED}" in
       --set-string "platformAgent.integration.repositories[0].repository=https://${EVAL_FORGE_HOST}/${GITOPS_REPO}"
       --set-string "platformAgent.integration.repositories[0].role=gitops"
     )
+    if [ -n "${PROJECT_REPO}" ]; then
+      FORGE_ARGS+=(
+        --set-string "platformAgent.integration.repositories[1].forge=github"
+        --set-string "platformAgent.integration.repositories[1].repository=https://${EVAL_FORGE_HOST}/${PROJECT_REPO}"
+        --set-string "platformAgent.integration.repositories[1].role=project"
+      )
+    fi
     echo "Forge: ${EVAL_FORGE} — the GitHub forge at ${EVAL_FORGE_HOST}, repository ${GITOPS_REPO} (the pool's github.com repository behind that host); the minter follows the forge's host and CA"
     ;;
   *)
-    FORGE_ARGS=(--set-string "platformAgent.integration.github.gitRepo=${GITOPS_REPO}")
+    if [ -n "${PROJECT_REPO}" ]; then
+      # A second repository needs the lists: the operator and the chart refuse
+      # the integration.github alias beside them. The GitOps entry is the
+      # alias's own (forge "github", the repository as owner/name, no host or
+      # namespace), so it seeds what the alias seeds
+      # (TestTheGitHubAliasAndItsListSpellingSeedTheSameGitopsState).
+      FORGE_ARGS=(
+        --set-string "platformAgent.integration.github.gitRepo="
+        --set-string "platformAgent.integration.forges[0].name=github"
+        --set-string "platformAgent.integration.forges[0].provider=github"
+        --set-string "platformAgent.integration.repositories[0].forge=github"
+        --set-string "platformAgent.integration.repositories[0].repository=${GITOPS_REPO}"
+        --set-string "platformAgent.integration.repositories[0].role=gitops"
+        --set-string "platformAgent.integration.repositories[1].forge=github"
+        --set-string "platformAgent.integration.repositories[1].repository=${PROJECT_REPO}"
+        --set-string "platformAgent.integration.repositories[1].role=project"
+      )
+    else
+      FORGE_ARGS=(--set-string "platformAgent.integration.github.gitRepo=${GITOPS_REPO}")
+    fi
     ;;
 esac
 

@@ -1,0 +1,9 @@
+# Pool projects whose project repository is onboarded: gke-agentic/<project>-project
+# exists and both the minter App's installation and the project's ledger-reader
+# App's installation hold it (docs/ci-pool-projects.md 5.14). One PROJECT_ID per
+# line. hack/ci-deploy.sh declares a listed project's repository on the eval
+# install with role project, and hack/ci-eval-pr.sh mints its fixture token and
+# resets it; an unlisted project installs as before, with no project repository.
+# Add one project first and watch a full nightly on it before adding the rest:
+# listing a project moves its install from the integration.github alias to the
+# forges and repositories lists.
