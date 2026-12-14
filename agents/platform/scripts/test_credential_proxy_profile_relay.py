@@ -983,7 +983,6 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
         parameter = "a-parameter-of-the-stand-in-upstream"
         content_type = f"application/json; charset=UTF-8; note={parameter}"
         page = json.dumps({"timeSeries": []}).encode()
-        self.widen()
         self.answer(page, content_type=content_type)
         status, headers, raw = self.raw_get()
         self.assertEqual((200, page, "application/json"), (status, raw, headers["Content-Type"]))
