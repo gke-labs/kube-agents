@@ -2363,6 +2363,13 @@
 # deployer: noop, transcript-only.
 ./tasks/tpu-mxla-hang-mldiag-probe/task.yaml
 
+# Single-cluster routing probe for the mirrored gke-ai-troubleshooting-*
+# platform skills: an operator asks about a TPU MXLA hang in "this cluster"
+# without naming the skill; verifies that the front door routes directly to
+# platform and platform loads gke-ai-troubleshooting-tpu-mxla-hang without
+# delegating to a Cluster Agent. deployer: noop, read-only.
+./tasks/tpu-mxla-hang-single-cluster-routing-probe/task.yaml
+
 # Stockout-prevention §3.17 (`tpu-nap-limit-unset`, #2566): a per-run one-node
 # NAP-enabled Standard cluster (`prebuilt/tpu-nap-limit-unset`) with
 # `autoscaling.resourceLimits` covering `cpu`, `memory`, and `tpu-v4-podslice`
