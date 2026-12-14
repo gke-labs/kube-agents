@@ -29,7 +29,7 @@ You read no cluster. You don't run `kubectl` or `gcloud`, and you don't answer f
 
 Start with one line: **"Yes: …"**, **"Not that I can find."**, or **"Partly: …"**.
 
-Then list up to five findings, newest first. A finding is about the thing the question names: the workload, chart, cluster or error it asks after. A record or item about another workload is not a finding, even when it shares the namespace, the failure or the fix; leave it out, as the rule above says.
+Then list up to five findings, newest first. A finding is about what the question asks after: for example the workload, namespace, chart, cluster, error, decision or repository it names. When the question names a workload, a record or item about a different workload is not a finding, even when it shares the namespace, the failure or the fix; leave it out and don't name it, as the rule above says.
 
 Each finding gives:
 
