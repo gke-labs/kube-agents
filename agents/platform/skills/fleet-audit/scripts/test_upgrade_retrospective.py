@@ -8115,6 +8115,42 @@ class ClusterReviewMergeTest(unittest.TestCase):
         body = ur.cluster_review(SEEDED, ur.seal_slice(widened), run=FakeFleet(), now=NOW)
         self.assertIn("another cluster", body["error"])
 
+    def test_a_wrongly_typed_slice_is_refused_not_raised(self):
+        # #9330: valid JSON with the slice's keys but the wrong types is a
+        # refused slice (a ValueError the child records), never a traceback.
+        flags = ur.run_flags(args())
+
+        def sealed(**over):
+            state = ur.state_slice(SEEDED, ur.empty_ledger(), ur.empty_guards(), flags)
+            state.update(over)
+            return ur.seal_slice(state)
+
+        shapes = {
+            "a truthy non-dict ledger": sealed(ledger=["x"]),
+            "a truthy non-dict guards": sealed(guards="x"),
+            "a non-list guards.guards": sealed(guards={"guards": 5}),
+            "a non-dict guard entry": sealed(guards={"guards": ["x"]}),
+            "a null ledger": sealed(ledger=None),
+            "a null guards": sealed(guards=None),
+            "an empty-list guards": sealed(guards=[]),
+            "guards without its list": sealed(guards={}),
+            "a slice nested past the parser's depth": ur.STATE_SLICE_PREFIX + "[" * 100000 + "]" * 100000,
+        }
+        for name, text in shapes.items():
+            with self.subTest(name):
+                with self.assertRaises(ValueError):
+                    ur.parse_slice(text, SEEDED)
+                body = ur.cluster_review(SEEDED, text, run=FakeFleet(), now=NOW)
+                self.assertTrue(body["error"].startswith("the slice was refused: "), body["error"])
+        # A slice json.loads reads but json.dumps can't re-encode (a depth
+        # window on Python 3.11) is refused too, since the child digests it.
+        text = sealed()
+        with mock.patch.object(ur, "_canonical", side_effect=RecursionError):
+            with self.assertRaises(ValueError):
+                ur.parse_slice(text, SEEDED)
+            body = ur.cluster_review(SEEDED, text, run=FakeFleet(), now=NOW)
+        self.assertTrue(body["error"].startswith("the slice was refused: "), body["error"])
+
     def test_the_parent_runs_no_command(self):
         results = self.results(FakeFleet, NOW)
 
