@@ -1386,6 +1386,32 @@ class TestTheRulesReject(unittest.TestCase):
         self._only("no closing", prompt="[bench:profile name=cluster what is failing")
         self._only("must open the prompt", prompt="what is failing [bench:profile name=cluster] here")
 
+    def test_seeded_done_cards_are_declared_asked_for_and_run_alone(self):
+        # #9417: the harness seeds the board only for the prompt's first line,
+        # the key is what the tooling reads, and the cards sit on the shared
+        # board until after the grading, so the case runs alone.
+        seed = "[bench:seed-done-cards count=241]\nHow many cards are done?"
+        ok = {"prompt": seed, "seed_done_cards": 241, "writes_alone": True}
+        self.assertEqual(self._validate(**ok), [])
+        self._only("without 'seed_done_cards: <n>'", **{**ok, "seed_done_cards": DELETE})
+        self._only("needs the prompt to open with [bench:seed-done-cards", **{**ok, "prompt": "How many?"})
+        self._only("disagree", **{**ok, "seed_done_cards": 240})
+        self._only("not a bare integer", **{**ok, "seed_done_cards": "241"})
+        self._only("not a bare integer", **{**ok, "seed_done_cards": True})
+        self._only("from 1 to 2000", **{**ok, "seed_done_cards": 2001, "prompt": "[bench:seed-done-cards count=2000]\nask"})
+        self._only("does not declare 'writes_alone: true'", **{**ok, "writes_alone": DELETE})
+        self._only("must open the prompt", **{**ok, "prompt": "How many?\n[bench:seed-done-cards count=241]",
+                                              "seed_done_cards": DELETE})
+        self._only("expected_output: carries [bench:seed-done-cards", **{**ok, "expected_output": "[bench:seed-done-cards count=1]"})
+        bad = self._validate(**{**ok, "prompt": "[bench:seed-done-cards count=0]\nask"})
+        self.assertTrue(any("from 1 to 2000" in p for p in bad), bad)
+
+    def test_the_prompt_after_a_seed_line_is_held_to_the_other_directives_rules(self):
+        ok = {"seed_done_cards": 3, "writes_alone": True}
+        good = "[bench:seed-done-cards count=3]\n[bench:profile name=cluster project=p1 location=us-east1 cluster=prod] ask"
+        self.assertEqual(self._validate(prompt=good, **ok), [])
+        self._only("name= is required", prompt="[bench:seed-done-cards count=3]\n[bench:profile project=p1] ask", **ok)
+
     def test_a_profile_directives_intent_is_confirm_or_absent(self):
         # The door takes intent "confirm" alone and answers 400 to anything
         # else, after the lease; the lint refuses it before.
