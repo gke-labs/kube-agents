@@ -232,6 +232,9 @@
         "imageRegistry": {
           "type": "string"
         },
+        "imageRegistryKeepsDigest": {
+          "type": "boolean"
+        },
         "thirdPartyImageRegistry": {
           "type": "string"
         },

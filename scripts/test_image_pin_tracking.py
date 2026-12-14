@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime
+import http.client
 import io
 import json
 import os
@@ -66,10 +67,13 @@ def http_error(code):
 
 
 class Answer:
-    def __init__(self, value):
+    def __init__(self, value, read_error=None):
         self.raw = json.dumps(value).encode()
+        self.read_error = read_error
 
     def read(self):
+        if self.read_error is not None:
+            raise self.read_error
         return self.raw
 
     def __enter__(self):
@@ -81,10 +85,11 @@ class Answer:
 
 class FakeGitHub:
     """The issues of one repository in memory. `calls` holds each request; `fail` holds the
-    errors that a request gets before it is done, by (method, path)."""
+    errors that a request gets before it is done, by (method, path); `fail_read` holds the
+    errors that `response.read()` raises after the request is done."""
 
     def __init__(self):
-        self.issues, self.calls, self.fail = [], [], {}
+        self.issues, self.calls, self.fail, self.fail_read = [], [], {}, {}
         self.comments, self.labels = {}, []
 
     def add(self, number, state="open", body="<!-- image-pin-tracking due=a -->\n", labels=(tracking.LABEL,), pull=False):
@@ -114,7 +119,8 @@ class FakeGitHub:
         if method == "POST" and url.path == f"{prefix}/issues":
             issue = self.add(len(self.issues) + 100, body=payload["body"], labels=payload["labels"])
             issue.update(title=payload["title"], assignees=payload.get("assignees", []))
-            return Answer(issue)
+            read_errors = self.fail_read.get((method, url.path))
+            return Answer(issue, read_error=read_errors.pop(0) if read_errors else None)
         number = int(url.path.removeprefix(f"{prefix}/issues/").split("/")[0])
         issue = next(i for i in self.issues if i["number"] == number)
         if method == "POST" and url.path.endswith("/comments"):
@@ -451,7 +457,12 @@ class GuardTest(TrackingCase):
     def test_the_request_that_opens_the_issue_is_sent_one_time_only(self):
         # After a server error or a lost answer GitHub possibly made the issue: no second request.
         path = f"/repos/{REPO}/issues"
-        for error in (http_error(502), urllib.error.URLError("the answer is lost")):
+        for error in (
+            http_error(502),
+            urllib.error.URLError("the answer is lost"),
+            http.client.RemoteDisconnected("Remote end closed connection without response"),
+            http.client.IncompleteRead(b"partial"),
+        ):
             self.github.calls.clear()
             self.github.fail[("POST", path)] = [error]
             code, _, err = self.run_tracking(self.data(self.alpha))
@@ -460,6 +471,20 @@ class GuardTest(TrackingCase):
             self.assertEqual([call[:2] for call in self.github.calls if call[0] == "POST"],
                              [("POST", f"/repos/{REPO}/labels"), ("POST", path)])
         self.assertEqual(self.github.issues, [])
+
+        for read_error in (
+            http.client.IncompleteRead(b"partial"),
+            http.client.RemoteDisconnected("Remote end closed connection without response"),
+            ConnectionResetError("Connection reset by peer"),
+        ):
+            self.github = FakeGitHub()
+            self.github.fail_read[("POST", path)] = [read_error]
+            code, _, err = self.run_tracking(self.data(self.alpha))
+            self.assertEqual(code, 1)
+            self.assertIn("the run stopped", err)
+            self.assertEqual(len(self.github.issues), 1)
+            self.assertEqual([call[:2] for call in self.github.calls if call[0] == "POST"],
+                             [("POST", f"/repos/{REPO}/labels"), ("POST", path)])
 
     def test_an_assignee_that_github_refuses_gives_an_issue_with_no_assignee(self):
         self.github.fail[("POST", f"/repos/{REPO}/issues")] = [http_error(422)]

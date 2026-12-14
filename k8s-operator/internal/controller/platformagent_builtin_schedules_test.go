@@ -824,6 +824,7 @@ func TestTheShippedTableIsTheFleetAuditCanaries(t *testing.T) {
 	want := map[string]string{
 		"compliance-audit-canary":        "20 6 * * *",
 		"fleet-consistency-drift-canary": "20 8 * * 1",
+		"ai-security-audit-canary":       "50 8 * * *",
 		"upgrade-retrospective-canary":   "0 18 * * 0",
 	}
 	rows := builtinSchedules(builtinTestAgent())
@@ -839,6 +840,13 @@ func TestTheShippedTableIsTheFleetAuditCanaries(t *testing.T) {
 		if row.Spec.ProfileRef.Name != "fleet-audit" || row.Spec.Schedule != schedule {
 			t.Errorf("%s runs %q at %q, want fleet-audit at the Hermes job's %s", row.Name, row.Spec.ProfileRef.Name, row.Spec.Schedule, schedule)
 		}
+		audit := strings.TrimSuffix(row.Name, "-canary")
+		if !strings.Contains(row.Spec.Prompt, "(audit id "+audit+")") {
+			t.Errorf("%s prompt %q doesn't name audit id %s", row.Name, row.Spec.Prompt, audit)
+		}
+		if row.Spec.ActiveDeadlineSeconds == nil || *row.Spec.ActiveDeadlineSeconds != 3600 {
+			t.Errorf("%s deadline %v, want 3600", row.Name, row.Spec.ActiveDeadlineSeconds)
+		}
 		spec, _ := desiredBuiltinSpec(builtinTestAgent(), row, nil)
 		if spec.Delivery.Mode != agentv1alpha1.AgentScheduleDeliveryLocal || spec.Parameters["dry_run"] != "true" {
 			t.Errorf("%s rendered delivery %q and dry_run %q, want local and true", row.Name, spec.Delivery.Mode, spec.Parameters["dry_run"])
@@ -847,7 +855,10 @@ func TestTheShippedTableIsTheFleetAuditCanaries(t *testing.T) {
 }
 
 // The retrospective canary's prompt names the three collector modes the split runs on, the
-// slice's and the record's prefixes, and a collector path the worker image carries.
+// slice's and the record's prefixes, and a collector path the worker image carries. It takes
+// both forms of the slices output: a task file per cluster, on a worker whose delegate tool
+// takes text_file (the collector decides, from A2A_DELEGATE_TASK_DIR, #9058), and the slice
+// line inline otherwise, so the prompt works with either worker image.
 func TestTheRetrospectiveCanaryRunsSlicesReviewsAndTheMerge(t *testing.T) {
 	for _, part := range []string{"--slices", "--cluster-review", "--slice-file -", "--merge-reviews", "=<that child's saved path>", "UPGRADE_RETROSPECTIVE_SLICE", "UPGRADE_RETROSPECTIVE_REVIEW", "--manifest-file", "/opt/kube-agents/scripts/fleet-audit/upgrade_retrospective.py",
 		// Forward-compatible with a worker whose collector writes each task to a file for the
@@ -857,6 +868,9 @@ func TestTheRetrospectiveCanaryRunsSlicesReviewsAndTheMerge(t *testing.T) {
 		if !strings.Contains(upgradeRetroCanaryPrompt, part) {
 			t.Errorf("the retrospective canary's prompt doesn't name %q", part)
 		}
+	}
+	if strings.Contains(upgradeRetroCanaryPrompt, "--task-files") {
+		t.Errorf("the prompt passes a flag an older collector refuses; the collector chooses the form")
 	}
 	if len(upgradeRetroCanaryPrompt) > 16384 {
 		t.Errorf("the prompt is %d characters, over the AgentSchedule cap", len(upgradeRetroCanaryPrompt))
@@ -886,6 +900,14 @@ func TestTheRetrospectiveCanaryRunsItsFirstCommandBeforeAnyRead(t *testing.T) {
 	first := "First run `python3 " + upgradeRetroCollector + " --full"
 	if !strings.Contains(upgradeRetroCanaryPrompt, "\n\n"+line+" "+first) {
 		t.Errorf("the retrospective canary's prompt doesn't open its steps with %q right before its first command", line)
+	}
+}
+
+// The slices command ends its output with the parent's next step (SLICES_NEXT_STEP_PREFIX in
+// upgrade_retrospective.py, #8843), and the prompt tells the parent that line is its next step.
+func TestTheRetrospectiveCanaryPromptNamesTheSlicesNextStepLine(t *testing.T) {
+	if !strings.Contains(upgradeRetroCanaryPrompt, "a last line starting NEXT STEP:, which is your next step:") {
+		t.Errorf("the retrospective canary's prompt doesn't name the slices command's NEXT STEP: line")
 	}
 }
 
@@ -1067,5 +1089,36 @@ func TestAStoredReportRowIsNotRewrittenOncePut(t *testing.T) {
 	}
 	if updates != 0 {
 		t.Fatalf("a schedule matching its row was rewritten %d times", updates)
+	}
+}
+
+// With the shipped table and no fleet-audit profile (it's off by default), no built-in renders.
+func TestNoShippedBuiltinRendersWithoutTheFleetAuditProfile(t *testing.T) {
+	agent := builtinTestAgent()
+	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent).Build()
+	r := &PlatformAgentReconciler{Client: c, Scheme: c.Scheme(), BuiltinSchedules: builtinSchedules}
+	if _, _, err := r.reconcileBuiltinSchedules(context.Background(), agent); err != nil {
+		t.Fatal(err)
+	}
+	var list agentv1alpha1.AgentScheduleList
+	if err := c.List(context.Background(), &list, client.InNamespace(agent.Namespace)); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Items) != 0 {
+		t.Fatalf("with no fleet-audit profile, schedules %v were rendered", list.Items)
+	}
+	// The control: with the profile installed, every shipped row renders.
+	profile := &agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Name: "fleet-audit", Namespace: agent.Namespace}}
+	if err := c.Create(context.Background(), profile); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := r.reconcileBuiltinSchedules(context.Background(), agent); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range builtinScheduleNames(builtinSchedules(agent)) {
+		var sched agentv1alpha1.AgentSchedule
+		if err := c.Get(context.Background(), client.ObjectKey{Namespace: agent.Namespace, Name: name}, &sched); err != nil {
+			t.Errorf("with the fleet-audit profile installed, %s wasn't rendered: %v", name, err)
+		}
 	}
 }

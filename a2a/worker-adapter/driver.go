@@ -83,9 +83,9 @@ const (
 	// EventProgress is a piece of the model's own prose (Event.Text).
 	EventProgress
 	// EventActivity is a tool invocation (Event.Tool, Event.Input), with the
-	// harness's id for the call when the driver reads one (Event.CallID)
-	// and, for the harness's skill tool, the skill it asks for
-	// (Event.SkillCall, Event.Skill).
+	// harness's id for the call when the driver reads one (Event.CallID),
+	// for the harness's skill tool, the skill it asks for (Event.SkillCall,
+	// Event.Skill), and for read_file, the path it asks for (Event.ReadPath).
 	EventActivity
 	// EventToolResult marks that one tool step's result is in, so the call
 	// that ran it has exited. A driver emits exactly one per tool step.
@@ -140,6 +140,14 @@ type Event struct {
 	// only when the task's persona has a skill of that name.
 	SkillCall bool
 	Skill     string
+	// ReadPath is the path a read_file call asks for (EventActivity), as
+	// the model wrote it: the per-tool log line writes it, cleaned and cut,
+	// only when the call fails (#9028). The core-agent driver reads it.
+	ReadPath string
+	// ErrorClass is why a failed read_file call failed (EventToolResult), as
+	// the harness classed it (coreagentwire.ErrorClass*), or "" from a
+	// harness that classes none.
+	ErrorClass string
 
 	// ToolResult is a tool result's content as answerscrub.Seen's
 	// CollectToolResult reads it: a JSON string, or a JSON list of strings

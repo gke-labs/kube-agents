@@ -1,5 +1,5 @@
 {
-  "version": "c1fdf5887a812ba5",
+  "version": "6d3c06f8517d350e",
   "shard": 0,
   "shards": 1,
   "identities": [
@@ -147,6 +147,21 @@
         "subscribe": [
           "credential.session.turnend",
           "credential.schedule.reply.>"
+        ]
+      }
+    },
+    {
+      "serviceAccount": "system:serviceaccount:kubeagents-system:agent-web-console",
+      "user": "web-console",
+      "account": "CONSOLE",
+      "grants": {
+        "publish": [
+          "chat.console.*.in",
+          "a2a.console.read.>",
+          "_INBOX.web-console.>"
+        ],
+        "subscribe": [
+          "_INBOX.web-console.>"
         ]
       }
     },

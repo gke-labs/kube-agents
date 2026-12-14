@@ -1021,5 +1021,46 @@ class ReadWantedTest(unittest.TestCase):
         self.note(text="{not json")
         self.assertTrue(kcc_health.read_wanted(False, self.STREAM))
 
+
+class BrokerAdmitsTheReadTest(unittest.TestCase):
+    """Every collector kubectl call goes through the credential broker's
+    command policy. A list it refuses makes the read `kcc_unread`, and the
+    compliance audit's `kcc-object-wedged` check undetermined on every cluster
+    with Config Connector."""
+
+    # Kinds the seeded fleet's Config Connector serves, across groups and
+    # alpha and beta versions.
+    KINDS = (
+        ("ContainerNodePool", "container.cnrm.cloud.google.com", "v1beta1"),
+        ("PubSubTopic", "pubsub.cnrm.cloud.google.com", "v1beta1"),
+        ("IAMPolicyMember", "iam.cnrm.cloud.google.com", "v1beta1"),
+        ("BigQueryDataTransferConfig", "bigquerydatatransfer.cnrm.cloud.google.com", "v1alpha1"),
+    )
+
+    def test_a_read_behind_the_broker_lists_every_page_of_every_kind(self):
+        import command_policy  # noqa: PLC0415 -- agents/platform/scripts, which `collect` puts on the path
+
+        discovery = "\n".join(crd_line(kind, group=group).replace("/v1beta1", f"/{version}") for kind, group, version in self.KINDS)
+        token = "eyJ2IjoibWV0YS5rOHMuaW8vdjEiLCJydiI6MTIzNDUsInN0YXJ0IjoiaW5mcmEvZmxlZXQtZXZlbnRzXHUwMDAwIn0="
+        refused = []
+
+        def run(argv, *, env=None, timeout=None):
+            decision = command_policy.evaluate(list(argv))
+            if not decision.allowed:
+                refused.append(argv[-1])
+                return kcc_health.Result(1, "", f"denied by {decision.rule_id}\n")
+            if is_discovery(argv):
+                return kcc_health.Result(0, discovery + "\n", "")
+            path, _, query = argv[3].partition("?")
+            kind = next(k for k, _, _ in self.KINDS if path.endswith(f"/{k.lower()}s"))
+            second = "continue" in urllib.parse.parse_qs(query)
+            page = {"items": [{"kind": kind, "metadata": {"name": f"{kind}-{int(second)}"}}], "metadata": {"continue": "" if second else token}}
+            return kcc_health.Result(0, json.dumps(page), "")
+
+        read = kcc_health.read_objects(Path("k"), run=run, deadline=time.monotonic() + 60, workers=1)
+        self.assertEqual(refused, [])
+        self.assertEqual(read.status, kcc_health.READ_LISTED, read.detail)
+        self.assertEqual(len(read.items), 2 * len(self.KINDS))
+
 if __name__ == "__main__":
     unittest.main()
