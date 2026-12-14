@@ -13,7 +13,7 @@
 // limitations under the License.
 
 // Package fakeapiserver is a Kubernetes API server for tests at fleet scale:
-// either a standalone httptest.Server (New) or a socketless http.Handler
+// either a standalone httptest.Server (Start) or a socketless http.Handler
 // (NewHandler) per fake cluster, serving core Nodes, Pods, Events, Namespaces,
 // Services, and workload/autoscaling/policy resources (Deployments,
 // ReplicaSets, StatefulSets, DaemonSets, Jobs, CronJobs, HPAs, PDBs,

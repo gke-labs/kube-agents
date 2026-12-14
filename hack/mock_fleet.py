@@ -288,15 +288,18 @@ def apply_profile_to_admin(
     chaos: bool = False,
     timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
 ) -> dict[str, Any]:
-    """Push a profile configuration to a running mock-fleet admin listener."""
-    current = _admin_request(admin_url, ADMIN_CONFIG_PATH, timeout=timeout)
+    """Push a profile configuration to a running mock-fleet admin listener.
+
+    Posts the resolved profile config directly (rather than merging onto the
+    server's mutated state) so ``POST /admin/config`` resets omitted chaos and
+    fault fields to defaults.
+    """
     desired = build_runtime_config(profile, chaos=chaos)
-    merged = {**current, **desired}
     applied = _admin_request(
         admin_url,
         ADMIN_CONFIG_PATH,
         method="POST",
-        payload=merged,
+        payload=desired,
         timeout=timeout,
     )
     stats = _admin_request(admin_url, ADMIN_STATS_PATH, timeout=timeout)
@@ -387,16 +390,14 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_VERDICT_PASS
 
     started = time.monotonic()
-    applied = apply_profile_to_admin(args.admin_url, profile, chaos=args.chaos)
+    apply_profile_to_admin(args.admin_url, profile, chaos=args.chaos)
     elapsed = round(time.monotonic() - started, 3)
-    stats = applied["stats"]
     measurements: dict[str, Any] = {}
     if args.measurements:
         loaded = json.loads(Path(args.measurements).read_text(encoding="utf-8"))
         if not isinstance(loaded, dict):
             raise ValueError(f"measurements file {args.measurements} must decode to a JSON object")
         measurements.update(loaded)
-    measurements.setdefault("unmocked_egress", int(stats.get("unmocked_refusals", 0)))
     measurements["apply_seconds"] = elapsed
 
     verdict = evaluate_verdict(profile, measurements)

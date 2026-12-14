@@ -1,7 +1,7 @@
 """gosec scans every Go module in the check that tests it, and runs nowhere else.
 
 The Go modules in this tree are k8s-operator/, k8s-api-proxy/, kube-proxy/, a2a/,
-hack/ghes-proxy/ and hack/chart-release-size/. The scan runs as a step of each module's own test workflow,
+mocks/fleet/, hack/ghes-proxy/ and hack/chart-release-size/. The scan runs as a step of each module's own test workflow,
 under the gate its test step runs under (three filter in a step, ghes-proxy-test.yml,
 kube-proxy-test.yml and chart-release-size-test.yml at the trigger), built from k8s-operator/go.mod's pin, the one gosec this
 repository declares, so that go.mod and go.sum are inputs of every scan: a pin

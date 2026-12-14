@@ -338,7 +338,7 @@ func (p *EgressProxy) dispatchHost(host string, w http.ResponseWriter, r *http.R
 	case isGitHubHost(host, cfg.ClusterDomain):
 		if cfg.GitHubUpstreamPassThrough != "" {
 			target, err := url.Parse(cfg.GitHubUpstreamPassThrough)
-			if err != nil || (target.Scheme != "http" && target.Scheme != "https") || target.Host == "" {
+			if err != nil || (target.Scheme != "http" && target.Scheme != "https") || target.Hostname() == "" {
 				http.Error(w, invalidUpstreamRelayMsg, http.StatusBadGateway)
 				return
 			}
@@ -384,7 +384,7 @@ func (p *EgressProxy) AdminHandler() http.Handler {
 			w.Header().Set("Content-Type", contentTypeJSON)
 			_ = json.NewEncoder(w).Encode(p.store.Get())
 		case http.MethodPost, http.MethodPut:
-			next := p.store.Get()
+			next := defaultFleetConfig()
 			dec := json.NewDecoder(r.Body)
 			dec.DisallowUnknownFields()
 			if err := dec.Decode(&next); err != nil {
@@ -397,6 +397,7 @@ func (p *EgressProxy) AdminHandler() http.Handler {
 			}
 			p.store.Set(next)
 			p.farm.Reset()
+			p.unmockedRefusals.Store(0)
 			w.Header().Set("Content-Type", contentTypeJSON)
 			_ = json.NewEncoder(w).Encode(next)
 		default:

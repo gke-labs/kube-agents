@@ -65,7 +65,7 @@ python3 hack/mock_fleet.py --profile medium-250 --admin-url=http://127.0.0.1:809
 python3 hack/mock_fleet.py --admin-url=http://127.0.0.1:8090 --trigger-chaos
 ```
 
-The Kustomize manifests under `deploy/mock-fleet/` target locally built images (`mock-fleet:local` and `mock-llm:local` with `imagePullPolicy: IfNotPresent`); build and load those two images into your test cluster before applying `kubectl apply -k deploy/mock-fleet/`.
+The Kustomize manifests under `deploy/mock-fleet/` target locally built images (`mock-fleet:local` from `mocks/fleet/Dockerfile` and `mock-llm:local` from `mocks/llm/Dockerfile`, with `imagePullPolicy: IfNotPresent`); build and load those two images into your test cluster before applying `kubectl apply -k deploy/mock-fleet/`.
 
 ## Limitations
 

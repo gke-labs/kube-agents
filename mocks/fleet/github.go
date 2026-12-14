@@ -35,6 +35,8 @@ const (
 	githubAuditLabel         = "agent:audit"
 	githubComplianceLabel    = "audit:compliance-audit"
 	githubRemediationLabel   = "audit:remediation"
+	githubPriorityLabel      = "priority:p2"
+	githubDefaultLabelColor  = "ededed"
 	githubBotAuthor          = "kube-agents-bot"
 	githubBotEmail           = "kube-agents-bot@users.noreply.github.com"
 	githubHumanAuthor        = "platform-maintainer"
@@ -254,7 +256,7 @@ func (gh *GitHubHandler) labelsFor(rl repoLayout, num int) []map[string]any {
 		}
 	}
 	return []map[string]any{
-		{"name": "priority:p2"},
+		{"name": githubPriorityLabel},
 	}
 }
 
@@ -265,11 +267,11 @@ func hasAllLabels(itemLabels []map[string]any, required []string) bool {
 	present := make(map[string]bool, len(itemLabels))
 	for _, l := range itemLabels {
 		if name, ok := l["name"].(string); ok {
-			present[name] = true
+			present[strings.ToLower(name)] = true
 		}
 	}
 	for _, req := range required {
-		if !present[req] {
+		if !present[strings.ToLower(req)] {
 			return false
 		}
 	}
@@ -283,11 +285,11 @@ func hasAnyLabel(itemLabels []map[string]any, excluded []string) bool {
 	present := make(map[string]bool, len(itemLabels))
 	for _, l := range itemLabels {
 		if name, ok := l["name"].(string); ok {
-			present[name] = true
+			present[strings.ToLower(name)] = true
 		}
 	}
 	for _, ex := range excluded {
-		if present[ex] {
+		if present[strings.ToLower(ex)] {
 			return true
 		}
 	}
@@ -375,7 +377,7 @@ func (gh *GitHubHandler) buildPullJSON(owner, repo string, rl repoLayout, num in
 
 func (gh *GitHubHandler) commentCount(rl repoLayout, num int) int {
 	cfg := gh.store.Get()
-	if num == 1 && !rl.isPR(num) {
+	if num == 1 && rl.openIssues > 0 {
 		return cfg.GitHubCommentsPerLedger
 	}
 	if rl.isPR(num) {
@@ -467,11 +469,90 @@ func (gh *GitHubHandler) serveRepo(w http.ResponseWriter, r *http.Request, owner
 			return
 		}
 	case "labels":
-		gh.writeJSON(w, http.StatusOK, []map[string]any{
-			{"name": githubAuditLabel},
-			{"name": githubComplianceLabel},
-			{"name": githubRemediationLabel},
-		})
+		gh.serveLabels(w, r, rest)
+		return
+	}
+	http.NotFound(w, r)
+}
+
+func seededLabelNames() []string {
+	return []string{
+		githubAuditLabel,
+		githubComplianceLabel,
+		githubRemediationLabel,
+		githubPriorityLabel,
+	}
+}
+
+func buildLabelJSON(name, color, description string) map[string]any {
+	if color == "" {
+		color = githubDefaultLabelColor
+	}
+	return map[string]any{
+		"name":        name,
+		"color":       color,
+		"description": description,
+	}
+}
+
+func (gh *GitHubHandler) serveLabels(w http.ResponseWriter, r *http.Request, rest []string) {
+	if len(rest) == 1 {
+		switch r.Method {
+		case http.MethodGet:
+			names := seededLabelNames()
+			out := make([]map[string]any, 0, len(names))
+			for _, name := range names {
+				out = append(out, buildLabelJSON(name, githubDefaultLabelColor, ""))
+			}
+			gh.writeJSON(w, http.StatusOK, out)
+		case http.MethodPost:
+			var req struct {
+				Name        string `json:"name"`
+				Color       string `json:"color"`
+				Description string `json:"description"`
+			}
+			if r.Body != nil {
+				_ = json.NewDecoder(r.Body).Decode(&req)
+			}
+			gh.writeJSON(w, http.StatusCreated, buildLabelJSON(req.Name, req.Color, req.Description))
+		default:
+			http.Error(w, methodNotAllowedMessage, http.StatusMethodNotAllowed)
+		}
+		return
+	}
+	if len(rest) == 2 {
+		targetName := rest[1]
+		switch r.Method {
+		case http.MethodGet:
+			for _, seeded := range seededLabelNames() {
+				if strings.EqualFold(seeded, targetName) {
+					gh.writeJSON(w, http.StatusOK, buildLabelJSON(seeded, githubDefaultLabelColor, ""))
+					return
+				}
+			}
+			http.NotFound(w, r)
+		case http.MethodPatch:
+			var req struct {
+				NewName     string `json:"new_name"`
+				Name        string `json:"name"`
+				Color       string `json:"color"`
+				Description string `json:"description"`
+			}
+			if r.Body != nil {
+				_ = json.NewDecoder(r.Body).Decode(&req)
+			}
+			outName := targetName
+			if req.NewName != "" {
+				outName = req.NewName
+			} else if req.Name != "" {
+				outName = req.Name
+			}
+			gh.writeJSON(w, http.StatusOK, buildLabelJSON(outName, req.Color, req.Description))
+		case http.MethodDelete:
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.Error(w, methodNotAllowedMessage, http.StatusMethodNotAllowed)
+		}
 		return
 	}
 	http.NotFound(w, r)
@@ -698,6 +779,29 @@ func unquoteSearchValue(v string) string {
 	return v
 }
 
+// splitSearchQualifier parses a token into (negated, key, value, true) only
+// when a colon appears outside double quotes and is preceded by a non-empty
+// qualifier key. Quoted free-text phrases containing colons (e.g.
+// `"audit:compliance-audit"`) return isQualifier=false.
+func splitSearchQualifier(tok string) (negated bool, key string, val string, isQualifier bool) {
+	raw := tok
+	if strings.HasPrefix(raw, "-") {
+		negated = true
+		raw = raw[1:]
+	}
+	colonIdx := strings.IndexByte(raw, ':')
+	quoteIdx := strings.IndexByte(raw, '"')
+	if colonIdx <= 0 || (quoteIdx >= 0 && quoteIdx < colonIdx) {
+		return false, "", "", false
+	}
+	return negated, raw[:colonIdx], unquoteSearchValue(raw[colonIdx+1:]), true
+}
+
+func matchesMockBotAuthor(candidate string) bool {
+	return strings.EqualFold(candidate, githubBotAuthor) ||
+		strings.EqualFold(candidate, "app/"+githubBotAuthor)
+}
+
 func (gh *GitHubHandler) serveSearchIssues(w http.ResponseWriter, r *http.Request) {
 	gh.searchReq.Add(1)
 	cfg := gh.store.Get()
@@ -715,53 +819,67 @@ func (gh *GitHubHandler) serveSearchIssues(w http.ResponseWriter, r *http.Reques
 		wantArchived   bool
 		includeLabels  []string
 		excludeLabels  []string
-		wantAuthor     string
+		wantAuthors    []string
 		excludeAuthors []string
 		textTerms      []string
 	)
 
+	applyTypeQualifier := func(val string, negated bool) bool {
+		switch strings.ToLower(val) {
+		case "pr":
+			if negated {
+				wantIssue = true
+			} else {
+				wantPR = true
+			}
+			return true
+		case "issue":
+			if negated {
+				wantPR = true
+			} else {
+				wantIssue = true
+			}
+			return true
+		default:
+			return false
+		}
+	}
+
+	applyStateQualifier := func(val string, negated bool) bool {
+		switch strings.ToLower(val) {
+		case "open":
+			if negated {
+				wantClosed = true
+			} else {
+				wantOpen = true
+			}
+			return true
+		case "closed":
+			if negated {
+				wantOpen = true
+			} else {
+				wantClosed = true
+			}
+			return true
+		default:
+			return false
+		}
+	}
+
 	owner := cfg.GitHubOrg
 	repo := githubDefaultRepo
 	for _, tok := range tokenizeSearchQuery(q) {
-		negated := false
-		raw := tok
-		if strings.HasPrefix(raw, "-") && strings.Contains(raw[1:], ":") {
-			negated = true
-			raw = raw[1:]
-		}
-		key, val, hasColon := strings.Cut(raw, ":")
-		if !hasColon || key == "" {
+		negated, key, val, isQualifier := splitSearchQualifier(tok)
+		if !isQualifier {
 			textTerms = append(textTerms, strings.ToLower(unquoteSearchValue(tok)))
 			continue
 		}
-		val = unquoteSearchValue(val)
 		switch strings.ToLower(key) {
 		case "is":
+			if applyTypeQualifier(val, negated) || applyStateQualifier(val, negated) {
+				continue
+			}
 			switch strings.ToLower(val) {
-			case "pr":
-				if negated {
-					wantIssue = true
-				} else {
-					wantPR = true
-				}
-			case "issue":
-				if negated {
-					wantPR = true
-				} else {
-					wantIssue = true
-				}
-			case "open":
-				if negated {
-					wantClosed = true
-				} else {
-					wantOpen = true
-				}
-			case "closed":
-				if negated {
-					wantOpen = true
-				} else {
-					wantClosed = true
-				}
 			case "merged":
 				if negated {
 					wantUnmerged = true
@@ -782,12 +900,7 @@ func (gh *GitHubHandler) serveSearchIssues(w http.ResponseWriter, r *http.Reques
 				return
 			}
 		case "type":
-			switch strings.ToLower(val) {
-			case "pr":
-				wantPR = true
-			case "issue":
-				wantIssue = true
-			default:
+			if !applyTypeQualifier(val, negated) {
 				gh.writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
 					"message": githubValidationFailed,
 					"errors":  []map[string]any{{"message": fmt.Sprintf("unsupported search qualifier %q", tok)}},
@@ -795,12 +908,7 @@ func (gh *GitHubHandler) serveSearchIssues(w http.ResponseWriter, r *http.Reques
 				return
 			}
 		case "state":
-			switch strings.ToLower(val) {
-			case "open":
-				wantOpen = true
-			case "closed":
-				wantClosed = true
-			default:
+			if !applyStateQualifier(val, negated) {
 				gh.writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
 					"message": githubValidationFailed,
 					"errors":  []map[string]any{{"message": fmt.Sprintf("unsupported search qualifier %q", tok)}},
@@ -821,7 +929,7 @@ func (gh *GitHubHandler) serveSearchIssues(w http.ResponseWriter, r *http.Reques
 			if negated {
 				excludeAuthors = append(excludeAuthors, val)
 			} else {
-				wantAuthor = val
+				wantAuthors = append(wantAuthors, val)
 			}
 		case "archived":
 			if strings.EqualFold(val, "true") != negated {
@@ -837,11 +945,20 @@ func (gh *GitHubHandler) serveSearchIssues(w http.ResponseWriter, r *http.Reques
 	}
 
 	authorMatches := func() bool {
-		if wantAuthor != "" && wantAuthor != githubBotAuthor && wantAuthor != "app/"+githubBotAuthor {
-			return false
+		if len(wantAuthors) > 0 {
+			matched := false
+			for _, a := range wantAuthors {
+				if matchesMockBotAuthor(a) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return false
+			}
 		}
 		for _, ex := range excludeAuthors {
-			if ex == githubBotAuthor || ex == "app/"+githubBotAuthor {
+			if matchesMockBotAuthor(ex) {
 				return false
 			}
 		}

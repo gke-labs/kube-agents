@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -138,9 +139,53 @@ func defaultFleetConfig() FleetConfig {
 }
 
 func validateFleetConfig(cfg FleetConfig) error {
+	nonNegative := []struct {
+		name string
+		val  int
+	}{
+		{"clusters", cfg.Clusters},
+		{"nodes_per_cluster", cfg.NodesPerCluster},
+		{"node_pools_per_cluster", cfg.NodePoolsPerCluster},
+		{"namespaces_per_cluster", cfg.NamespacesPerCluster},
+		{"pods_per_cluster", cfg.PodsPerCluster},
+		{"services_per_cluster", cfg.ServicesPerCluster},
+		{"deployments_per_cluster", cfg.DeploymentsPerCluster},
+		{"replica_sets_per_cluster", cfg.ReplicaSetsPerCluster},
+		{"stateful_sets_per_cluster", cfg.StatefulSetsPerCluster},
+		{"daemon_sets_per_cluster", cfg.DaemonSetsPerCluster},
+		{"jobs_per_cluster", cfg.JobsPerCluster},
+		{"cron_jobs_per_cluster", cfg.CronJobsPerCluster},
+		{"hpas_per_cluster", cfg.HPAsPerCluster},
+		{"pdbs_per_cluster", cfg.PDBsPerCluster},
+		{"resource_quotas_per_cluster", cfg.ResourceQuotasPerCluster},
+		{"events_per_cluster", cfg.EventsPerCluster},
+		{"github_repos", cfg.GitHubRepos},
+		{"github_open_issues_per_repo", cfg.GitHubOpenIssuesPerRepo},
+		{"github_closed_issues_per_repo", cfg.GitHubClosedIssuesPerRepo},
+		{"github_open_prs_per_repo", cfg.GitHubOpenPRsPerRepo},
+		{"github_closed_prs_per_repo", cfg.GitHubClosedPRsPerRepo},
+		{"github_comments_per_pr", cfg.GitHubCommentsPerPR},
+		{"github_comments_per_ledger_issue", cfg.GitHubCommentsPerLedger},
+		{"github_files_per_pr", cfg.GitHubFilesPerPR},
+		{"retry_after_seconds", cfg.RetryAfterSeconds},
+		{"pubsub_batch_bytes", cfg.PubSubBatchBytes},
+		{"describe_delay_ms", cfg.DescribeDelayMS},
+		{"node_pool_extra_annotations", cfg.NodePoolExtraAnnotations},
+	}
+	for _, field := range nonNegative {
+		if field.val < 0 {
+			return fmt.Errorf("invalid %s=%d: must be >= 0", field.name, field.val)
+		}
+	}
+	if cfg.ThrottleEveryN < 0 {
+		return fmt.Errorf("invalid throttle_every_n=%d: must be >= 0", cfg.ThrottleEveryN)
+	}
+	if math.IsNaN(cfg.PubSubNoiseRatio) || cfg.PubSubNoiseRatio < 0 || cfg.PubSubNoiseRatio > 1 {
+		return fmt.Errorf("invalid pubsub_node_lease_ratio=%v: must be in [0, 1]", cfg.PubSubNoiseRatio)
+	}
 	if cfg.GitHubUpstreamPassThrough != "" {
 		u, err := url.Parse(cfg.GitHubUpstreamPassThrough)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
 			return fmt.Errorf("invalid github_upstream_passthrough URL %q: must use http or https with a non-empty host", cfg.GitHubUpstreamPassThrough)
 		}
 	}

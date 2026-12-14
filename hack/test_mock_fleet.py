@@ -171,6 +171,35 @@ class MockFleetRunnerTest(unittest.TestCase):
             self.assertTrue(_FakeAdminHandler.state.get("expired"))
             self.assertEqual(_FakeAdminHandler.state["injected"]["per_cluster"], 5)
             self.assertEqual(chaos_res["injected"]["events_injected"], 5)
+
+            # Switching back to a non-chaos profile must not carry over retry_after_seconds or custom faults.
+            _FakeAdminHandler.state["config"]["describe_delay_ms"] = 250
+            clean_res = mock_fleet.apply_profile_to_admin(url, prof, chaos=False)
+            self.assertEqual(clean_res["applied_config"]["throttle_every_n"], 0)
+            self.assertNotIn("retry_after_seconds", clean_res["applied_config"])
+            self.assertNotIn("describe_delay_ms", clean_res["applied_config"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_main_does_not_seed_unmocked_egress_from_pre_run_stats(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+
+        _FakeAdminHandler.state = {"config": {"clusters": 1}, "unmocked_refusals": 7}
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FakeAdminHandler)
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{srv.server_address[1]}"
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = mock_fleet.main(["--profile", "small", "--admin-url", url])
+            verdict = json.loads(buf.getvalue())
+            self.assertEqual(rc, mock_fleet.EXIT_VERDICT_PASS)
+            self.assertEqual(verdict["overall"], mock_fleet.VERDICT_UNMEASURED)
+            self.assertIn("unmocked_egress", verdict["tier1_stability"]["unmeasured"])
+            self.assertEqual(verdict["tier1_stability"]["failures"], [])
         finally:
             srv.shutdown()
             srv.server_close()

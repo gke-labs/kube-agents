@@ -509,3 +509,279 @@ func TestApplyFieldProjectionNestedAndMultipleSelectors(t *testing.T) {
 		t.Fatalf("combined projection unexpected keys: %v", combined)
 	}
 }
+
+func TestValidateFleetConfigBoundsAndAdminReset(t *testing.T) {
+	cfg := defaultFleetConfig()
+	cfg.Clusters = 2
+	proxy, client, adminSrv := startTestProxy(t, cfg)
+
+	// Invalid configs (negative counts, out-of-range noise ratio, hostless port URL) are rejected with 400.
+	badPayloads := []string{
+		`{"clusters": -1}`,
+		`{"pods_per_cluster": -5}`,
+		`{"throttle_every_n": -1}`,
+		`{"pubsub_node_lease_ratio": -0.1}`,
+		`{"pubsub_node_lease_ratio": 1.5}`,
+		`{"github_upstream_passthrough": "http://:8080"}`,
+	}
+	for _, payload := range badPayloads {
+		resp, err := http.Post(adminSrv.URL+"/admin/config", "application/json", strings.NewReader(payload))
+		if err != nil {
+			t.Fatalf("POST /admin/config %s error: %v", payload, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("POST /admin/config %s status=%d, want 400", payload, resp.StatusCode)
+		}
+	}
+
+	// Trigger an unmocked egress refusal, then apply chaos, then switch back to a clean profile.
+	_, _ = client.Get("https://example.com/probe")
+	if proxy.unmockedRefusals.Load() < 1 {
+		t.Fatalf("expected unmockedRefusals >= 1 after probe")
+	}
+
+	respChaos, err := http.Post(adminSrv.URL+"/admin/config", "application/json", strings.NewReader(`{"clusters": 3, "throttle_every_n": 15, "retry_after_seconds": 1, "describe_delay_ms": 10}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respChaos.Body.Close()
+	if respChaos.StatusCode != http.StatusOK {
+		t.Fatalf("chaos POST /admin/config status=%d, want 200", respChaos.StatusCode)
+	}
+
+	respClean, err := http.Post(adminSrv.URL+"/admin/config", "application/json", strings.NewReader(`{"clusters": 4}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var applied FleetConfig
+	if err := json.NewDecoder(respClean.Body).Decode(&applied); err != nil {
+		t.Fatal(err)
+	}
+	_ = respClean.Body.Close()
+	if respClean.StatusCode != http.StatusOK {
+		t.Fatalf("clean POST /admin/config status=%d, want 200", respClean.StatusCode)
+	}
+	if applied.Clusters != 4 || applied.ThrottleEveryN != 0 || applied.RetryAfterSeconds != defaultRetryAfterSeconds || applied.DescribeDelayMS != 0 {
+		t.Fatalf("clean profile did not reset chaos/fault flags: %+v", applied)
+	}
+	if proxy.unmockedRefusals.Load() != 0 {
+		t.Fatalf("POST /admin/config did not reset unmockedRefusals: got %d", proxy.unmockedRefusals.Load())
+	}
+}
+
+func TestServeContainerPathAndCanonicalNameValidation(t *testing.T) {
+	cfg := defaultFleetConfig()
+	cfg.Clusters = 3
+	_, client, _ := startTestProxy(t, cfg)
+
+	badURLs := []string{
+		"https://container.googleapis.com/v1/projects/mock-fleet-project/anything/us-central1/clusters",
+		"https://container.googleapis.com/v1/projects/mock-fleet-project/locations/us-central1/clusters/c-1",
+		"https://container.googleapis.com/v1/projects/mock-fleet-project/locations/us-central1/clusters/c-+1",
+		"https://container.googleapis.com/v1/projects/mock-fleet-project/locations/us-central1/clusters/c-0001.mock-fleet.internal",
+		"https://container.googleapis.com/v1/projects/mock-fleet-project/locations/us-central1/clusters/c-1/nodePools",
+	}
+	for _, u := range badURLs {
+		resp, err := client.Get(u)
+		if err != nil {
+			t.Fatalf("GET %s error: %v", u, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("GET %s status=%d, want 404", u, resp.StatusCode)
+		}
+	}
+
+	respZone, err := client.Get("https://container.googleapis.com/v1/projects/mock-fleet-project/zones/us-central1/clusters/c-0001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respZone.Body.Close()
+	if respZone.StatusCode != http.StatusOK {
+		t.Fatalf("GET zones/.../c-0001 status=%d, want 200", respZone.StatusCode)
+	}
+}
+
+func TestPubSubDriftSpreadsAcrossClustersAndExistsOnAPIServer(t *testing.T) {
+	cfg := defaultFleetConfig()
+	cfg.Clusters = 10
+	cfg.NamespacesPerCluster = 4
+	cfg.DeploymentsPerCluster = 12
+	cfg.PubSubNoiseRatio = 0.99
+	cfg.PubSubBatchBytes = 512 * 1024
+	_, client, _ := startTestProxy(t, cfg)
+
+	clustersSeen := map[string]bool{}
+	resourcesSeen := map[string]bool{}
+	for batch := 0; batch < 3; batch++ {
+		resp, err := client.Post(
+			"https://pubsub.googleapis.com/v1/projects/mock-fleet-project/subscriptions/audit-sub:pull",
+			"application/json",
+			strings.NewReader(`{"maxMessages": 100}`),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var pullResp struct {
+			ReceivedMessages []struct {
+				Message struct {
+					Data string `json:"data"`
+				} `json:"message"`
+			} `json:"receivedMessages"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&pullResp); err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		for _, m := range pullResp.ReceivedMessages {
+			raw, err := base64.StdEncoding.DecodeString(m.Message.Data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var entry map[string]any
+			if err := json.Unmarshal(raw, &entry); err != nil {
+				t.Fatal(err)
+			}
+			pp, _ := entry["protoPayload"].(map[string]any)
+			if pp["methodName"] != "io.k8s.apps.v1.deployments.patch" {
+				continue
+			}
+			resObj, _ := entry["resource"].(map[string]any)
+			labels, _ := resObj["labels"].(map[string]any)
+			cluster, _ := labels["cluster_name"].(string)
+			resName, _ := pp["resourceName"].(string)
+			clustersSeen[cluster] = true
+			resourcesSeen[resName] = true
+
+			// Verify the referenced Deployment exists in its exact namespace on the virtual cluster.
+			k8sURL := fmt.Sprintf("https://%s.mock-fleet.internal/apis/%s", cluster, resName)
+			k8sResp, err := client.Get(k8sURL)
+			if err != nil {
+				t.Fatalf("GET %s error: %v", k8sURL, err)
+			}
+			_ = k8sResp.Body.Close()
+			if k8sResp.StatusCode != http.StatusOK {
+				t.Fatalf("GET %s status=%d, want 200", k8sURL, k8sResp.StatusCode)
+			}
+		}
+	}
+	if len(clustersSeen) < 3 {
+		t.Fatalf("expected drift records to spread across >=3 clusters, got %v", clustersSeen)
+	}
+	if len(resourcesSeen) < 3 {
+		t.Fatalf("expected drift records to spread across >=3 deployments, got %v", resourcesSeen)
+	}
+}
+
+func TestGitHubSearchParserLabelsAndZeroOpenIssues(t *testing.T) {
+	cfg := defaultFleetConfig()
+	cfg.GitHubOpenIssuesPerRepo = 3
+	cfg.GitHubClosedIssuesPerRepo = 2
+	cfg.GitHubClosedPRsPerRepo = 4
+	cfg.GitHubOpenPRsPerRepo = 2
+	_, client, _ := startTestProxy(t, cfg)
+
+	// 1. Quoted free-text phrase containing ':' must not return 422.
+	respQuoted, err := client.Get("https://api.github.com/search/issues?q=" + url.QueryEscape(`repo:mock-org/repo-0001 "audit-findings-all:[]"`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var quotedBody map[string]any
+	_ = json.NewDecoder(respQuoted.Body).Decode(&quotedBody)
+	_ = respQuoted.Body.Close()
+	if respQuoted.StatusCode != http.StatusOK || quotedBody["total_count"] != float64(1) {
+		t.Fatalf("quoted colon phrase status=%d body=%v, want 200 total_count=1", respQuoted.StatusCode, quotedBody)
+	}
+
+	// 2. Negated -type:pr and -state:open filter properly.
+	respNeg, err := client.Get("https://api.github.com/search/issues?q=" + url.QueryEscape("repo:mock-org/repo-0001 -type:pr -state:open"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var negBody map[string]any
+	_ = json.NewDecoder(respNeg.Body).Decode(&negBody)
+	_ = respNeg.Body.Close()
+	if respNeg.StatusCode != http.StatusOK || negBody["total_count"] != float64(2) {
+		t.Fatalf("-type:pr -state:open status=%d total_count=%v, want 2 closed issues", respNeg.StatusCode, negBody["total_count"])
+	}
+
+	// 3. Repeated positive author: (OR) and case-insensitive label/author matching.
+	respCase, err := client.Get("https://api.github.com/search/issues?q=" + url.QueryEscape(`repo:mock-org/repo-0001 author:other-user author:KUBE-AGENTS-BOT label:"AGENT:AUDIT" -label:"AUDIT:REMEDIATION"`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var caseBody map[string]any
+	_ = json.NewDecoder(respCase.Body).Decode(&caseBody)
+	_ = respCase.Body.Close()
+	if respCase.StatusCode != http.StatusOK || caseBody["total_count"] != float64(1) {
+		t.Fatalf("repeated author + case-insensitive label status=%d total_count=%v, want 1", respCase.StatusCode, caseBody["total_count"])
+	}
+
+	// 4. Label endpoints: GET list, GET single, 404 missing, PATCH single, POST single.
+	respLabelGet, err := client.Get("https://api.github.com/repos/mock-org/repo-0001/labels/agent:audit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var singleLabel map[string]any
+	if err := json.NewDecoder(respLabelGet.Body).Decode(&singleLabel); err != nil {
+		t.Fatalf("GET /labels/agent:audit did not decode as JSON object: %v", err)
+	}
+	_ = respLabelGet.Body.Close()
+	if respLabelGet.StatusCode != http.StatusOK || singleLabel["name"] != githubAuditLabel {
+		t.Fatalf("GET /labels/agent:audit status=%d body=%v", respLabelGet.StatusCode, singleLabel)
+	}
+
+	respLabelMissing, err := client.Get("https://api.github.com/repos/mock-org/repo-0001/labels/does-not-exist")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respLabelMissing.Body.Close()
+	if respLabelMissing.StatusCode != http.StatusNotFound {
+		t.Fatalf("GET missing label status=%d, want 404", respLabelMissing.StatusCode)
+	}
+
+	patchReq, _ := http.NewRequest(http.MethodPatch, "https://api.github.com/repos/mock-org/repo-0001/labels/agent:audit", strings.NewReader(`{"color":"00ff00","description":"updated"}`))
+	respPatch, err := client.Do(patchReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var patchedLabel map[string]any
+	if err := json.NewDecoder(respPatch.Body).Decode(&patchedLabel); err != nil {
+		t.Fatalf("PATCH /labels/agent:audit did not decode as JSON object: %v", err)
+	}
+	_ = respPatch.Body.Close()
+	if respPatch.StatusCode != http.StatusOK || patchedLabel["color"] != "00ff00" {
+		t.Fatalf("PATCH label status=%d body=%v", respPatch.StatusCode, patchedLabel)
+	}
+
+	respPost, err := client.Post("https://api.github.com/repos/mock-org/repo-0001/labels", "application/json", strings.NewReader(`{"name":"custom:label","color":"123456"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var createdLabel map[string]any
+	if err := json.NewDecoder(respPost.Body).Decode(&createdLabel); err != nil {
+		t.Fatalf("POST /labels did not decode as JSON object: %v", err)
+	}
+	_ = respPost.Body.Close()
+	if respPost.StatusCode != http.StatusCreated || createdLabel["name"] != "custom:label" {
+		t.Fatalf("POST /labels status=%d body=%v", respPost.StatusCode, createdLabel)
+	}
+
+	// 5. With GitHubOpenIssuesPerRepo == 0, item #1 is a closed issue (not the ledger) and gets 1 comment.
+	cfgZero := defaultFleetConfig()
+	cfgZero.GitHubOpenIssuesPerRepo = 0
+	cfgZero.GitHubClosedIssuesPerRepo = 2
+	cfgZero.GitHubCommentsPerLedger = 50
+	_, clientZero, _ := startTestProxy(t, cfgZero)
+	respItem1, err := clientZero.Get("https://api.github.com/repos/mock-org/repo-0001/issues/1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var item1 map[string]any
+	_ = json.NewDecoder(respItem1.Body).Decode(&item1)
+	_ = respItem1.Body.Close()
+	if item1["comments"] != float64(1) {
+		t.Fatalf("item #1 with openIssues=0 got comments=%v, want 1", item1["comments"])
+	}
+}

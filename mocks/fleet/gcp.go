@@ -39,6 +39,8 @@ const (
 	containerPathPoolsParts  = 8
 	containerPathVersion     = "v1"
 	containerPathProjects    = "projects"
+	containerPathLocations   = "locations"
+	containerPathZones       = "zones"
 	containerPathClusters    = "clusters"
 	containerPathNodePools   = "nodePools"
 	containerAllLocations    = "-"
@@ -77,7 +79,6 @@ const (
 	pubsubMaxPullMsgs        = 100
 	pubsubBaseOverheadBytes  = 64
 	pubsubPctBase            = 100
-	pubsubDeployModulo       = 100
 	pubsubLeaseModulo        = 1000
 	pubsubDefaultPadBytes    = 256
 	pubsubLargeBatchCutoff   = 1 << 20
@@ -117,6 +118,7 @@ type GCPHandler struct {
 	pubsubAckCalls     atomic.Int64
 	maxResponseBytes   atomic.Int64
 	pubsubSeq          atomic.Int64
+	pubsubDriftSeq     atomic.Int64
 }
 
 func newGCPHandler(store *ConfigStore, ca *EphemeralCA, farm *ClusterFarm) *GCPHandler {
@@ -156,7 +158,11 @@ func (g *GCPHandler) ServeContainer(w http.ResponseWriter, r *http.Request) {
 	//   /v1/projects/{project}/locations/{location}/clusters/{cluster}/nodePools
 	//   /v1/projects/{project}/zones/{zone}/clusters[/{cluster}]
 	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
-	if len(parts) < containerPathMinParts || parts[0] != containerPathVersion || parts[1] != containerPathProjects || parts[5] != containerPathClusters {
+	if len(parts) < containerPathMinParts ||
+		parts[0] != containerPathVersion ||
+		parts[1] != containerPathProjects ||
+		(parts[3] != containerPathLocations && parts[3] != containerPathZones) ||
+		parts[5] != containerPathClusters {
 		http.NotFound(w, r)
 		return
 	}
@@ -183,7 +189,7 @@ func (g *GCPHandler) ServeContainer(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		idx, ok := parseClusterIndex(parts[6], cfg.ClusterDomain)
-		if !ok || idx > cfg.Clusters {
+		if !ok || idx > cfg.Clusters || parts[6] != clusterName(idx) {
 			http.NotFound(w, r)
 			return
 		}
@@ -194,7 +200,7 @@ func (g *GCPHandler) ServeContainer(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		idx, ok := parseClusterIndex(parts[6], cfg.ClusterDomain)
-		if !ok || idx > cfg.Clusters {
+		if !ok || idx > cfg.Clusters || parts[6] != clusterName(idx) {
 			http.NotFound(w, r)
 			return
 		}
@@ -506,15 +512,31 @@ func (g *GCPHandler) ServePubSub(w http.ResponseWriter, r *http.Request) {
 	for i := 0; i < maxMsgs && approxBytes < targetBytes; i++ {
 		seq := g.pubsubSeq.Add(1)
 		isNoise := cfg.PubSubNoiseRatio > 0 && float64((seq-1)%pubsubPctBase)/float64(pubsubPctBase) < cfg.PubSubNoiseRatio
-		principal := pubsubUserPrincipal
-		method := "io.k8s.apps.v1.deployments.patch"
-		resource := fmt.Sprintf("apps/v1/namespaces/team-0/deployments/deploy-%05d", seq%pubsubDeployModulo)
+		var (
+			principal  string
+			method     string
+			resource   string
+			clusterIdx int
+		)
 		if isNoise {
 			principal = pubsubLeasePrincipal
 			method = "io.k8s.coordination.v1.leases.update"
 			resource = fmt.Sprintf("coordination.k8s.io/v1/namespaces/kube-node-lease/leases/gke-node-%04d", seq%pubsubLeaseModulo)
+			clusterIdx = 1 + int(seq-1)%max(cfg.Clusters, 1)
+		} else {
+			driftSeq := g.pubsubDriftSeq.Add(1) - 1
+			deployCount := max(cfg.DeploymentsPerCluster, 1)
+			nsCount := cfg.NamespacesPerCluster
+			if nsCount <= 0 {
+				nsCount = defaultNamespaces
+			}
+			deployIdx := int(driftSeq) % deployCount
+			nsIdx := deployIdx % nsCount
+			principal = pubsubUserPrincipal
+			method = "io.k8s.apps.v1.deployments.patch"
+			resource = fmt.Sprintf("apps/v1/namespaces/team-%d/deployments/deploy-%05d", nsIdx, deployIdx)
+			clusterIdx = 1 + int(driftSeq)%max(cfg.Clusters, 1)
 		}
-		clusterIdx := 1 + int(seq)%max(cfg.Clusters, 1)
 		padSize := pubsubDefaultPadBytes
 		if targetBytes > pubsubLargeBatchCutoff {
 			padSize = targetBytes / pubsubLargePadDivisor
