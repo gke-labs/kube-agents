@@ -65,19 +65,12 @@ func authorizationKeyTails() []string {
 // What it adds is a parenthetical or an arrow (what normalizeMarkdown reads
 // through and round 2 did not), listed so a new addition is a decision.
 //
-// The whole corpus runs in a plain build. Under -race, which CI's a2a job
-// uses and which slows the regexps by an order of magnitude, every 7th line
-// runs instead: 7 shares no factor with the corpus's dimensions, so the
-// sample still cycles through every spelling, mark, separator and gap.
+// The whole corpus runs, in the pass without -race.
 func TestTheAuthorizationKeyCheckAcceptsEveryRound2Form(t *testing.T) {
 	largeInput(t)
 	tails := authorizationKeyTails()
-	stride := 1
-	if raceEnabled {
-		stride = 7
-	}
 	lost, added, ran := 0, 0, 0
-	for i := 0; i < len(tails); i += stride {
+	for i := 0; i < len(tails); i++ {
 		tail := tails[i]
 		ran++
 		s := tail + "Bearer synthetic-wrap-"

@@ -710,7 +710,7 @@ func TestSeenSecrets_JSONPairingKeepsKeyOrderAndScalesLinearly(t *testing.T) {
 	start := time.Now()
 	var big Seen
 	big.CollectToolResult(terminalResult(t, string(b)+"\nnote: done"))
-	// Linear is a second or two even under -race; the quadratic scan this
+	// Linear is a second or two; the quadratic scan this
 	// guards against took 7s on a quarter of this input without -race.
 	if d := time.Since(start); d > 30*time.Second {
 		t.Errorf("a %d-byte one-line result took %v", len(b), d)

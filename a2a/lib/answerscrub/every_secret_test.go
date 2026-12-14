@@ -257,8 +257,8 @@ func TestEmbeddedObjectsAreReadInLinearTime(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			// The whole path runs too; a quadratic read fails the package's
-			// timeout. No wall-clock bound here: under -race on a loaded CI
-			// runner these take longer than any bound that would catch a
+			// timeout. No wall-clock bound here: on a loaded CI runner
+			// these can take longer than any bound that would catch a
 			// regression, and the byte count below is the deterministic check.
 			var s Seen
 			s.CollectToolResult(stdoutResult(t, text))

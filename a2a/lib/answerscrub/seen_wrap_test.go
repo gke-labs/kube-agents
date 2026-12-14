@@ -214,20 +214,15 @@ var seenWrapRunPattern = regexp.MustCompile(`[A-Za-z0-9][A-Za-z0-9_.-]*`)
 // it keeps no run of it that the answer loses when nothing is tracked. The
 // tracked path may redact more, never less.
 //
-// The whole corpus runs in a plain build; under -race every 7th case does,
-// as the package's other corpus tests do.
+// The whole corpus runs, in the pass without -race.
 func TestSeenRedactNeverKeepsMoreThanTheUntrackedPath(t *testing.T) {
 	largeInput(t)
 	corpus := seenWrapInnerCorpus()
 	for _, text := range seenWrapCorpus() {
 		corpus = append(corpus, seenWrapCase{text: text})
 	}
-	stride := 1
-	if raceEnabled {
-		stride = 7
-	}
 	ran, failed := 0, 0
-	for i := 0; i < len(corpus); i += stride {
+	for i := 0; i < len(corpus); i++ {
 		text := corpus[i].text
 		ran++
 		// A case naming a tracked value tracks it alone: collecting its

@@ -123,12 +123,8 @@ func TestScrubReadsLongTextAfterAMarkerInLinearTime(t *testing.T) {
 		maxRounds   = 3
 		minReading  = 100 * time.Millisecond
 		ceilingSize = 40 * 1024
-		raceFactor  = 20
 	)
 	ceiling := 2 * time.Second
-	if raceEnabled {
-		ceiling *= raceFactor
-	}
 	repeat := func(lead, unit string) func(int) string {
 		return func(size int) string {
 			var b strings.Builder
