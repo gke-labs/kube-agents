@@ -14,8 +14,10 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/answerscrub"
 	"github.com/gke-labs/kube-agents/a2a/lib/coreagentwire"
 	"github.com/gke-labs/kube-agents/a2a/lib/persona"
 	"github.com/gke-labs/kube-agents/a2a/lib/persona/toolgrant"
@@ -32,12 +34,15 @@ type toolLogHarness struct {
 	decoder Decoder
 }
 
+// testPathRoots are the harness's workspace and persona directories.
+var testPathRoots = []string{"/w", "/opt/data/persona"}
+
 // newToolLogHarness is the harness over the core-agent decoder, after the
 // init line that opens a turn: the decoder ignores a line before it.
 func newToolLogHarness(t *testing.T, skills ...string) *toolLogHarness {
 	t.Helper()
 	h := &toolLogHarness{t: t, buf: &bytes.Buffer{}, now: time.Unix(1_700_000_000, 0), decoder: coreAgentDriver{}.NewDecoder()}
-	h.log = newToolLog(slog.New(slog.NewJSONHandler(h.buf, nil)), "task-1", &ToolLines{Skills: skills})
+	h.log = newToolLog(slog.New(slog.NewJSONHandler(h.buf, nil)), "task-1", &ToolLines{Skills: skills, PathRoots: testPathRoots})
 	h.feed(`{"type":"init","session":"s1","model":"m"}`)
 	return h
 }
@@ -166,7 +171,9 @@ func TestTwoParallelToolCallsEachEndWithTheirOwnIDAndDuration(t *testing.T) {
 		map[string]any{"msg": "tool call started", "task": "task-1", "call": "toolu_a", "tool": "read_file", "status": "started"},
 		map[string]any{"msg": "tool call started", "task": "task-1", "call": "toolu_b", "tool": "grep", "status": "started"},
 		map[string]any{"msg": "tool call ended", "task": "task-1", "call": "toolu_b", "tool": "grep", "status": "ok", "durationMs": float64(300)},
-		map[string]any{"msg": "tool call ended", "task": "task-1", "call": "toolu_a", "tool": "read_file", "status": "error", "durationMs": float64(1200)},
+		// A failed read_file names its path (#9028); this harness line
+		// classes nothing, so there is no class key.
+		map[string]any{"msg": "tool call ended", "task": "task-1", "call": "toolu_a", "tool": "read_file", "status": "error", "durationMs": float64(1200), "path": "/w/a"},
 	)
 }
 
@@ -521,5 +528,258 @@ func TestAProfileTaskLeavesItsToolLinesOnTheWorkersLog(t *testing.T) {
 		string(entry["tool"]) != `"load_skill"` || strings.Contains(string(activity.Parts[0].Data), "INPUT-MARKER") ||
 		string(entry["callId"]) != `"call_e2e"` {
 		t.Errorf("the activity entry is %s, want the tool, its title and the call's id, and none of its input", activity.Parts[0].Data)
+	}
+}
+
+func coreAgentReadAnswer(id, text, class string) string {
+	return fmt.Sprintf(`{"type":"tool_result","id":%q,"tool":"read_file","text":%q,"failed":true,"errorClass":%q}`, id, text, class)
+}
+
+// A failed core-agent read_file call's end line names the path it asked for
+// and the harness's class for the failure; its start line names neither.
+// A read that works, and a failed call of another tool whose input names a
+// path, name none.
+func TestAFailedReadFileNamesItsPathAndNothingElse(t *testing.T) {
+	h := newToolLogHarness(t)
+	h.feed(coreAgentCall("r-miss", "read_file", `{"path":"/opt/data/persona/missing.md","limit":20}`))
+	h.feed(coreAgentCall("r-ok", "read_file", `{"path":"/opt/data/persona/AGENTS.md"}`))
+	h.feed(coreAgentCall("w-fail", "write_file", `{"path":"/etc/secret","content":"token-abc"}`))
+	h.feed(coreAgentCall("b-fail", "bash", `{"command":"cat /etc/secret","path":"/etc/secret"}`))
+	h.advance(10 * time.Millisecond)
+	h.feed(coreAgentReadAnswer("r-miss", `{"error":"read_file: open /opt/data/persona/missing.md: no such file or directory"}`, "missing"))
+	h.feed(coreAgentAnswer("r-ok", "read_file", `{"content":"hello"}`, false))
+	h.feed(coreAgentAnswer("w-fail", "write_file", `{"error":"write_file denied"}`, true))
+	h.feed(coreAgentAnswer("b-fail", "bash", `{"error":"bash denied"}`, true))
+
+	wantLines(t, h.lines(),
+		map[string]any{"msg": "tool call started", "task": "task-1", "call": "r-miss", "tool": "read_file", "status": "started"},
+		map[string]any{"msg": "tool call started", "task": "task-1", "call": "r-ok", "tool": "read_file", "status": "started"},
+		map[string]any{"msg": "tool call started", "task": "task-1", "call": "w-fail", "tool": "write_file", "status": "started"},
+		map[string]any{"msg": "tool call started", "task": "task-1", "call": "b-fail", "tool": "bash", "status": "started"},
+		map[string]any{"msg": "tool call ended", "task": "task-1", "call": "r-miss", "tool": "read_file", "status": "error", "durationMs": float64(10),
+			"path": "/opt/data/persona/missing.md", "errorClass": "missing"},
+		map[string]any{"msg": "tool call ended", "task": "task-1", "call": "r-ok", "tool": "read_file", "status": "ok", "durationMs": float64(10)},
+		map[string]any{"msg": "tool call ended", "task": "task-1", "call": "w-fail", "tool": "write_file", "status": "error", "durationMs": float64(10)},
+		map[string]any{"msg": "tool call ended", "task": "task-1", "call": "b-fail", "tool": "bash", "status": "error", "durationMs": float64(10)},
+	)
+}
+
+// A failed read's path is written only under the workspace or the persona,
+// as the skill key holds only the persona's skill names: anywhere else, or
+// escaping a root with "..", or a root that isn't absolute or is "/", it is
+// "other". A relative path is read against the workspace, as the harness
+// reads it.
+func TestAFailedReadFilesPathIsBoundedToTheRoots(t *testing.T) {
+	cases := []struct{ path, want string }{
+		{"/opt/data/persona/missing.md", "/opt/data/persona/missing.md"},
+		{"/w/notes/../a.txt", "/w/a.txt"},
+		{"notes/a.txt", "/w/notes/a.txt"},
+		{"/w", "/w"},
+		{"/etc/secret", "other"},
+		{"/w/../etc/secret", "other"},
+		{"../etc/secret", "other"},
+		{"/wx/a", "other"},
+		{"/opt/data/personal/a", "other"},
+		// The harness reads "~" as its home, which is under no root.
+		{"~/.config/gcloud/credentials.db", "other"},
+		{"~", "other"},
+	}
+	h := newToolLogHarness(t)
+	for i, c := range cases {
+		input, err := json.Marshal(map[string]string{"path": c.path})
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := fmt.Sprintf("r-%d", i)
+		h.feed(coreAgentCall(id, "read_file", string(input)))
+		h.feed(coreAgentReadAnswer(id, `{"error":"x"}`, "missing"))
+	}
+	lines := h.lines()
+	for i, c := range cases {
+		if got := lines[2*i+1]["path"]; got != c.want {
+			t.Errorf("path %q is written as %v, want %q", c.path, got, c.want)
+		}
+	}
+	for _, roots := range [][]string{nil, {"/"}, {"w", ""}} {
+		var buf bytes.Buffer
+		l := newToolLog(slog.New(slog.NewJSONHandler(&buf, nil)), "task-1", &ToolLines{PathRoots: roots})
+		for _, p := range []string{"/etc/secret", "etc/secret", "/"} {
+			if got := l.boundedPath(p); got != toolLineOtherPath {
+				t.Errorf("roots %q: path %q is %q, want other", roots, p, got)
+			}
+		}
+	}
+}
+
+// A path the model wrote to forge or disguise a log line is "other": a rune
+// logSafe would drop puts it outside the bound whatever root it names. A
+// long path under a root is cut to the field budget, on a rune boundary.
+func TestAFailedReadFilesPathCannotForgeALogLine(t *testing.T) {
+	forged := "/w/a\n{\"msg\":\"tool call ended\",\"status\":\"ok\"}\r\x1b[2K  \u202ex\u2028\u0000\t"
+	long := "/w/" + strings.Repeat("é", 300)
+	h := newToolLogHarness(t)
+	for i, p := range []string{forged, long} {
+		input, err := json.Marshal(map[string]string{"path": p})
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := fmt.Sprintf("r-%d", i)
+		h.feed(coreAgentCall(id, "read_file", string(input)))
+		h.feed(coreAgentReadAnswer(id, `{"error":"x"}`, "other"))
+	}
+	lines := h.lines()
+	if len(lines) != 4 {
+		t.Fatalf("lines %v, want four", lines)
+	}
+	if got := lines[1]["path"]; got != toolLineOtherPath {
+		t.Fatalf("forged path written as %v, want other", got)
+	}
+	path, _ := lines[3]["path"].(string)
+	if !strings.HasPrefix(path, "/w/é") || len(path) > toolLineFieldMax+len("…") || !strings.HasSuffix(path, "…") {
+		t.Fatalf("path is %d bytes (%q), want it cut to %d and marked", len(path), path, toolLineFieldMax)
+	}
+	if !utf8.ValidString(path) {
+		t.Fatalf("path %q is cut inside a rune", path)
+	}
+}
+
+// A harness that classes no failure (one from before the class) still gets
+// the path on the line, with no class key. A class value the adapter doesn't
+// know is written as other, so the key holds no free text. A failed result
+// for a call the log never kept gets the class but no path.
+func TestAFailedReadFilesClassIsOneOfTheKnownValues(t *testing.T) {
+	h := newToolLogHarness(t)
+	h.feed(coreAgentCall("old", "read_file", `{"path":"/w/a"}`))
+	h.feed(coreAgentAnswer("old", "read_file", `{"error":"x"}`, true))
+	h.feed(coreAgentCall("odd", "read_file", `{"path":"/w/b"}`))
+	h.feed(coreAgentReadAnswer("odd", `{"error":"x"}`, "free text from a harness"))
+	h.feed(coreAgentReadAnswer("never-started", `{"error":"x"}`, "refused"))
+
+	lines := h.lines()
+	if len(lines) != 5 {
+		t.Fatalf("lines %v, want five", lines)
+	}
+	if l := lines[1]; l["path"] != "/w/a" || l["errorClass"] != nil {
+		t.Errorf("an unclassed failure's line %v, want the path and no class", l)
+	}
+	if l := lines[3]; l["path"] != "/w/b" || l["errorClass"] != "other" {
+		t.Errorf("an unknown class's line %v, want the path and class other", l)
+	}
+	if l := lines[4]; l["path"] != nil || l["errorClass"] != "refused" {
+		t.Errorf("a never-started call's line %v, want the class and no path", l)
+	}
+}
+
+// A profile task's tool lines carry the workspace as the first root (what a
+// relative path is read against), then the rendered persona the harness
+// reads, whose paths the persona's text gives the model, and the persona
+// mount: a failed read of a persona file the model was told about names it.
+func TestAProfileTasksToolLinesBoundPathsToTheWorkspaceAndPersona(t *testing.T) {
+	w := &profileWorker{pw: ProfileWorkerConfig{Workdir: "/scratch", PersonaDir: "/persona", HarnessPersonaDir: "/var/lib/agent-persona"}, skills: []string{"fleet-audit"}}
+	lines := w.toolLines()
+	if len(lines.Skills) != 1 || lines.Skills[0] != "fleet-audit" {
+		t.Errorf("skills %v, want the worker's", lines.Skills)
+	}
+	l := newToolLog(slog.New(slog.NewJSONHandler(&bytes.Buffer{}, nil)), "task-1", lines)
+	for path, want := range map[string]string{
+		"/var/lib/agent-persona/skills/fleet-audit/references/findings-document.md": "/var/lib/agent-persona/skills/fleet-audit/references/findings-document.md",
+		"/persona/AGENTS.md":     "/persona/AGENTS.md",
+		"references/findings.md": "/scratch/references/findings.md",
+		"/home/node/.config/x":   toolLineOtherPath,
+	} {
+		if got := l.boundedPath(path); got != want {
+			t.Errorf("path %q is %q, want %q", path, got, want)
+		}
+	}
+}
+
+// The roots bound where a path points, not what its text says: a relative
+// path is joined to the workspace whatever it holds. So the path runs
+// through the task's scrub first, on its raw text, and one the scrub changes
+// is "other": a credential handed to read_file never reaches the line. A
+// plain relative path still passes.
+func TestAFailedReadFilesPathThatTheScrubChangesIsOther(t *testing.T) {
+	const v = "Zq8vR3mT1pXw7LkN2bYd" // a synthetic secret the task has seen
+	var seen answerscrub.Seen
+	seen.Add(v)
+	defer seen.Clear()
+	h := newToolLogHarness(t)
+	h.log.scrub = func(text string) string { return answerscrub.Scrub(text, &seen) }
+	cases := []struct{ path, want string }{
+		{"https://alice:" + v + "@example.test/repo.git", "other"},
+		{"password=" + v, "other"},
+		{"Authorization: Bearer " + v, "other"},
+		{"tmp/" + v, "other"},
+		{v, "other"},
+		{"/w/" + v + ".txt", "other"},
+		{"notes/a.txt", "/w/notes/a.txt"},
+		{"/opt/data/persona/missing.md", "/opt/data/persona/missing.md"},
+	}
+	for i, c := range cases {
+		input, err := json.Marshal(map[string]string{"path": c.path})
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := fmt.Sprintf("r-%d", i)
+		h.feed(coreAgentCall(id, "read_file", string(input)))
+		h.feed(coreAgentReadAnswer(id, `{"error":"x"}`, "missing"))
+	}
+	lines := h.lines()
+	for i, c := range cases {
+		if got := lines[2*i+1]["path"]; got != c.want {
+			t.Errorf("path case %d is written as %v, want %q", i, got, c.want)
+		}
+	}
+	if strings.Contains(h.buf.String(), v) {
+		t.Fatal("the seen value reached the log")
+	}
+}
+
+// The task adapter hands its own scrub, seen values included, to the tool
+// log, so the bound above runs in a real task and not only in a test.
+func TestATaskAdaptersToolLogScrubsWithTheTasksSeenValues(t *testing.T) {
+	const v = "Zq8vR3mT1pXw7LkN2bYd"
+	a := newTaskAdapter(Config{Logger: slog.New(slog.NewJSONHandler(&bytes.Buffer{}, nil)), TaskID: "task-1",
+		ToolLines: &ToolLines{PathRoots: testPathRoots}}, &busConns{})
+	if a.tools == nil || a.tools.scrub == nil {
+		t.Fatal("the task's tool log has no scrub")
+	}
+	defer a.clearSeen()
+	if got := a.tools.boundedPath("notes/" + v); got != "/w/notes/"+v {
+		t.Fatalf("before the value is seen: %q", got)
+	}
+	a.seen.Add(v)
+	if got := a.tools.boundedPath("notes/" + v); got != toolLineOtherPath {
+		t.Fatalf("a path holding a seen value is %q, want other", got)
+	}
+}
+
+// Format characters and line or paragraph separators make a path "other",
+// as control characters do: each can hide or split what a reader sees.
+func TestAFailedReadFilesPathWithAFormatOrSeparatorRuneIsOther(t *testing.T) {
+	h := newToolLogHarness(t)
+	for _, p := range []string{"/w/a\u200bb", "/w/a\u202eb", "/w/a\ufeffb", "/w/a\u2028b", "/w/a\u2029b"} {
+		if got := h.log.boundedPath(p); got != toolLineOtherPath {
+			t.Errorf("path %q is %q, want other", p, got)
+		}
+	}
+}
+
+// Only a read_file call gets the path and class keys. Another tool's event
+// carrying a path or a class (a harness, or a process in the worker, can
+// say anything) gets neither.
+func TestOnlyAReadFileCallGetsThePathAndClassKeys(t *testing.T) {
+	h := newToolLogHarness(t)
+	at := h.now
+	h.log.started(Event{Kind: EventActivity, CallID: "b-1", Tool: "bash", ReadPath: "/w/a", At: at})
+	if kept := h.log.open["b-1"]; kept.path != "" {
+		t.Errorf("a bash call kept path %q", kept.path)
+	}
+	h.log.ended(Event{Kind: EventToolResult, CallID: "b-1", Tool: "bash", Failed: true, ErrorClass: "missing", At: at})
+	h.log.ended(Event{Kind: EventToolResult, CallID: "b-2", Tool: "bash", Failed: true, ErrorClass: "refused", At: at})
+	for _, l := range h.lines() {
+		if l["path"] != nil || l["errorClass"] != nil {
+			t.Errorf("a bash line carries a read key: %v", l)
+		}
 	}
 }

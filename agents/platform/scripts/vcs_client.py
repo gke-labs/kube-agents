@@ -315,14 +315,18 @@ def _on_the_wire(repository: object) -> object:
     return _registered_urls().get(repository.lower(), repository)
 
 
-def call(verb: str, payload: dict, target: dict | None = None) -> dict:
+def call(verb: str, payload: dict, target: dict | None = None, job: str = "") -> dict:
     """`POST /v1/vcs/<verb>`, and the stderr record of a proposal it opened (`PROPOSAL_OPENED_KEY`).
 
     `target` goes on that record only (`TARGET_FIELD`), never to the broker.
+    `job` names the caller's job to the broker's forge-call budget
+    (`credential_proxy_client.FORGE_JOB_HEADER`): a job that walks the
+    repository list passes its name, and everything else passes none.
     An answer that the broker client refuses as nested too deep raises before
     the record: the proposal can be open with no record line.
     """
-    answer = _call(verb, payload)
+    # Positional and unchanged when no job is named, as every caller's was.
+    answer = _call(verb, payload, job) if job else _call(verb, payload)
     if verb.replace("_", "-") == PROPOSAL_CREATE_VERB:
         claim = None
         if isinstance(answer, dict) and CLAIM_TOKEN_FIELD in answer:
@@ -373,7 +377,7 @@ def _say_opened(answer: object, claim: object = None, target: dict | None = None
         pass
 
 
-def _call(verb: str, payload: dict) -> dict:
+def _call(verb: str, payload: dict, job: str = "") -> dict:
     if "repository" in payload:
         payload = {**payload, "repository": _on_the_wire(payload["repository"])}
     endpoint = os.environ.get(BROKER_ENDPOINT_VAR, "").strip()
@@ -383,6 +387,8 @@ def _call(verb: str, payload: dict) -> dict:
             "This skill runs in the shell sandbox."
         )
     try:
+        if job:
+            return credential_proxy_client.vcs_call(endpoint, verb, payload, job=job)
         return credential_proxy_client.vcs_call(endpoint, verb, payload)
     except credential_proxy_client.WorkspaceUnavailable as exc:
         # The broker served `/v1/vcs/` and answered that version control is not

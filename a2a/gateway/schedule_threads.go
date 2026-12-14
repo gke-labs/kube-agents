@@ -14,9 +14,11 @@ import (
 
 // One thread per schedule per UTC day of the run's finish (docs/designs/scheduling-on-profiles.md
 // section 4, item 3): the first report of a job key on a UTC day opens a new
-// home-channel message, and the day's later reports reply under it. Which
-// thread is the day's lives in SCHEDULE_THREADS, keyed <jobKey>.<YYYY-MM-DD>,
-// so it survives a gateway failover. The first post of a day claims the key
+// message in the run's channel (the home channel, or its schedule's
+// destination), and the day's later reports reply under it. Which thread is
+// the day's lives in SCHEDULE_THREADS, keyed <jobKey>.<YYYY-MM-DD>, with a
+// digest of the platform and channel after it for a destination
+// (reportRoute.threadKey), so it survives a gateway failover. The first post of a day claims the key
 // with a create before it posts, so two replicas overlapping on the same
 // first post don't open two threads: the one whose create loses waits for
 // the winner's thread and replies under it.
@@ -51,7 +53,8 @@ type ScheduleThread struct {
 // a2a/hermes-bridge/incident.go as <untrusted_report>). Called on every
 // post with the stored, truncated report.
 type reportIncidentWriter interface {
-	keepReportIncident(ctx context.Context, platform, chatID, threadID, report string) error
+	// source names the writer on the row; "" is a scheduled report's.
+	keepReportIncident(ctx context.Context, platform, chatID, threadID, report, source string) error
 }
 
 // scheduleThreadKey is jobKey's thread key for the UTC day of at.
@@ -69,8 +72,8 @@ func (g *Gateway) threadStore(ctx context.Context) scheduledStore {
 // thread, rather than open a second one.
 var errThreadClaimBusy = errors.New("the day's first post is still opening its thread")
 
-// postScheduledReport posts report through reporter into the day's thread of
-// its job key, opening the thread when the day has none, then keeps the
+// postScheduledReport posts report through route, to its channel, into the
+// day's thread of its job key there, opening the thread when the day has none, then keeps the
 // report against the thread it landed in. The day is the run's finish time
 // in UTC, so a retry after midnight stays in its own day. A thread that
 // can't be read or kept costs the thread, never the report: it posts as a
@@ -80,8 +83,9 @@ var errThreadClaimBusy = errors.New("the day's first post is still opening its t
 // canWait says whether the run's terminal can come back for another try. A
 // run that finds another's live claim on the day waits for it only then;
 // one that can't come back posts as a new message past the claim.
-func (g *Gateway) postScheduledReport(ctx context.Context, reporter homeReporter, home string, report ScheduledReport, canWait bool) (homePost, error) {
-	key := scheduleThreadKey(report.JobKey, report.FinishedAt)
+func (g *Gateway) postScheduledReport(ctx context.Context, route reportRoute, report ScheduledReport, canWait bool) (homePost, error) {
+	home := route.channel
+	key := route.threadKey(report.JobKey, report.FinishedAt)
 	logArgs := []any{"jobKey", report.JobKey, "taskId", report.TaskID, "threadKey", key}
 
 	lookupCtx, cancel := context.WithTimeout(ctx, threadLookupBudget(ctx))
@@ -92,7 +96,7 @@ func (g *Gateway) postScheduledReport(ctx context.Context, reporter homeReporter
 			return homePost{}, fmt.Errorf("%s: %w", key, err)
 		}
 		g.log.Warn("schedule thread still opening and this try can't come back; posting as a new message", logArgs...)
-		post, err := reporter.postHomeReport(ctx, home, "", report.Text, report.Chat)
+		post, err := route.post(ctx, "", report.Text, report.Chat)
 		if err != nil {
 			return post, err
 		}
@@ -117,22 +121,25 @@ func (g *Gateway) postScheduledReport(ctx context.Context, reporter homeReporter
 	switch {
 	case err != nil:
 		g.log.Warn("schedule thread unavailable; posting as a new message", append(logArgs, "err", err)...)
-		post, err = reporter.postHomeReport(ctx, home, "", report.Text, report.Chat)
+		post, err = route.post(ctx, "", report.Text, report.Chat)
 	case thread != nil && thread.ThreadID != "" && thread.ChatID == home:
-		post, err = reporter.postHomeReport(ctx, home, thread.ThreadID, report.Text, report.Chat)
-		if err != nil && !errors.Is(err, errPostOutcomeUnknown) && ctx.Err() == nil {
+		post, err = route.post(ctx, thread.ThreadID, report.Text, report.Chat)
+		if err != nil && !errors.Is(err, errPostOutcomeUnknown) && ctx.Err() == nil && !(route.destination != nil && destinationCheckFailed(err)) {
+			// A destination its check stopped is not tried again here: a new
+			// message would meet the same check, and one that passed on the
+			// second ask would take the day's thread from the first.
 			// The thread refused (no longer a thread of the channel, or
 			// the platform turned the reply down): once as a new message,
 			// which becomes the day's thread.
 			g.log.Warn("schedule thread refused the reply; opening a new one", append(logArgs, "thread", thread.ThreadID, "err", err)...)
-			if post, err = reporter.postHomeReport(ctx, home, "", report.Text, report.Chat); err == nil {
+			if post, err = route.post(ctx, "", report.Text, report.Chat); err == nil {
 				threads, done := afterPost()
 				g.keepDayThread(threads, key, post, rev, logArgs)
 				done()
 			}
 		}
 	case owned:
-		post, err = reporter.postHomeReport(ctx, home, "", report.Text, report.Chat)
+		post, err = route.post(ctx, "", report.Text, report.Chat)
 		switch {
 		case errors.Is(err, errPostOutcomeUnknown):
 			// It may yet land: the claim stays, and goes stale.
@@ -154,7 +161,7 @@ func (g *Gateway) postScheduledReport(ctx context.Context, reporter homeReporter
 		// A thread in another channel: the home channel changed today. A
 		// new message, kept nowhere, so the day's thread stays as it was.
 		g.log.Info("schedule thread is in another channel; posting as a new message", append(logArgs, "threadChat", thread.ChatID)...)
-		post, err = reporter.postHomeReport(ctx, home, "", report.Text, report.Chat)
+		post, err = route.post(ctx, "", report.Text, report.Chat)
 	}
 	if err != nil {
 		return post, err
@@ -241,6 +248,12 @@ func (g *Gateway) dayThread(ctx context.Context, threads scheduledStore, key, ta
 // post is written: the bridge keeps no Teams incident, so a Teams reply has
 // the gateway's in-memory copy alone (keepHomeReport), which a restart loses.
 func (g *Gateway) keepIncident(ctx context.Context, post homePost, report ScheduledReport, logArgs []any) {
+	g.keepIncidentAs(ctx, post, report, "", logArgs)
+}
+
+// keepIncidentAs is keepIncident with the row's source named; "" is a
+// scheduled report's.
+func (g *Gateway) keepIncidentAs(ctx context.Context, post homePost, report ScheduledReport, source string, logArgs []any) {
 	if g.reportIncidents == nil {
 		g.log.Debug("no incident writer; the posted report is not kept for replies", logArgs...)
 		return
@@ -253,7 +266,7 @@ func (g *Gateway) keepIncident(ctx context.Context, post homePost, report Schedu
 	if thread == "" {
 		thread = post.MessageID
 	}
-	if err := g.reportIncidents.keepReportIncident(context.WithoutCancel(ctx), post.Platform, post.ChatID, thread, report.Text); err != nil {
+	if err := g.reportIncidents.keepReportIncident(context.WithoutCancel(ctx), post.Platform, post.ChatID, thread, report.Text, source); err != nil {
 		g.log.Warn("posted report not kept for replies in its thread", append(logArgs, "err", err)...)
 	}
 }

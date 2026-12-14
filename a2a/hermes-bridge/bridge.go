@@ -212,6 +212,12 @@ type Config struct {
 	// session-kv store, before a route, origin or pushed-report request
 	// fails (storeDo); zero is DefaultAPIConnectRetry.
 	APIConnectRetry time.Duration
+	// APIRunCapRetry is how long a turn the API server refused before the
+	// turn started, at its concurrent-run cap or while its gateway drains, is
+	// retried (sendTurn). The retry ends sooner at half the time the task's
+	// deadline (or a card synthesis turn's own timeout) leaves, and on a
+	// cancel or a shutdown. Zero is DefaultAPIRunCapRetry.
+	APIRunCapRetry time.Duration
 	// ActivitySecret signs the API executor's hook deliveries: the pod's
 	// managed config carries one hooks.outbound entry for the whole
 	// gateway with secret_env A2A_ACTIVITY_SECRET, and the door attributes
@@ -321,6 +327,9 @@ func (c *Config) defaults() {
 	}
 	if c.APIConnectRetry <= 0 {
 		c.APIConnectRetry = DefaultAPIConnectRetry
+	}
+	if c.APIRunCapRetry <= 0 {
+		c.APIRunCapRetry = DefaultAPIRunCapRetry
 	}
 	if c.CardWaitStoreRestart <= 0 {
 		c.CardWaitStoreRestart = DefaultCardWaitStoreRestart
@@ -557,6 +566,9 @@ type Bridge struct {
 	// routeHook, when a test sets it, is called at each stage of the door's
 	// routing ("in-flight", "session"), so a test can panic there.
 	routeHook func(stage string)
+	// onRunCapWait, when a test sets it, is called right before sendTurn
+	// enters its retry wait after reading a refusal.
+	onRunCapWait func()
 	// usagePart builds a turn's usage part, lib.UsagePart when nil; a field
 	// so a test can make a usage publish panic with run.mu held (panic.go).
 	usagePart func(u lib.Usage) (lib.Part, error)
@@ -2270,7 +2282,19 @@ func cardsMark(run *taskRun, state lib.TaskState) (lib.Part, bool) {
 // publish budget here.
 func (b *Bridge) publishHandoff(ctx context.Context, run *taskRun, state lib.TaskState) {
 	a := run.act.Load()
-	if state != lib.StateCompleted || a == nil || !(a.cardsFiled.Load() || run.cardsCarried.Load()) || !run.routeRecorded.Load() {
+	if state != lib.StateCompleted {
+		return
+	}
+	filed := a != nil && a.cardsFiled.Load()
+	carried, routed := run.cardsCarried.Load(), run.routeRecorded.Load()
+	publish := a != nil && (filed || carried) && routed
+	// Once per completed task, booleans and ids only: which condition kept a
+	// turn that filed a card from saying so, when the gateway reads it as an
+	// answer (#8908).
+	b.cfg.Logger.Info("completed task's hand-off decision", "task", run.origin.TaskID,
+		"conversation", routeConversationOf(run.origin), "cardsFiled", filed, "cardsCarried", carried,
+		"routeRecorded", routed, "published", publish)
+	if !publish {
 		return
 	}
 	b.publishArtifactPartsCtx(ctx, run, lib.ArtifactHandoff, lib.Part{Kind: "text", Text: lib.HandoffCards})

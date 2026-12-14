@@ -57,6 +57,7 @@ if str(_SCRIPTS_DIR) not in sys.path:
 # above has already run, and import order inside a module is exactly the kind of
 # invisible precondition that turns into a skipped test later.
 import cluster_metadata_scope  # noqa: E402
+import config_connector_metadata  # noqa: E402
 import instance_metadata  # noqa: E402
 import command_policy  # noqa: E402
 import credential_proxy  # noqa: E402
@@ -238,6 +239,22 @@ SOURCES: dict[str, Source] = {
     "task_confinement": Source(
         "agents/platform/scripts/task_confinement.py",
         ("RULE_TASK_TARGET", "RULE_PROFILE_LOG_READ", "def confine(", "class ConfinementRefusal("),
+    ),
+    # A3 reads kube-proxy's Config Connector node metadata redaction for its
+    # wiring; the suite runs no Go, so the redaction's behaviour is in
+    # k8s-api-proxy/pkg/k8sapiproxy/nodemetadata_test.go.
+    "k8s_api_proxy_nodemetadata_go": Source(
+        "k8s-api-proxy/pkg/k8sapiproxy/nodemetadata.go",
+        ("func isKCCNodeMetadataResource(", "func redactKCCObject(", "func redactAnnotations(",
+         "func redactNodeMetadataObject("),
+    ),
+    "k8s_api_proxy_handler_go": Source(
+        "k8s-api-proxy/pkg/k8sapiproxy/handler.go",
+        ("baseRoundTrip := func(", "return cache.roundTrip(req, baseRoundTrip)"),
+    ),
+    "k8s_api_proxy_policy_go": Source(
+        "k8s-api-proxy/pkg/k8sapiproxy/policy.go",
+        ("func (p Policy) Evaluate(",),
     ),
     "k8s_api_proxy_server_go": Source(
         "k8s-api-proxy/pkg/proxyserver/server.go",
@@ -952,7 +969,7 @@ SOURCES: dict[str, Source] = {
     # ask becomes the reserved artifact on the bus.
     "a2a_worker_adapter": Source(
         "a2a/worker-adapter/adapter.go",
-        ("func (a *adapter) publishDelegate(", "func (a *adapter) publishArtifactPart(", "func (a *adapter) resultParts("),
+        ("func (a *adapter) publishDelegate(", "func (a *adapter) publishArtifactPart(", "func (a *adapter) resultParts(", "env = withDelegateTaskDirEnv(env, taskDir)"),
     ),
     # A delegated child's verbatim collector record (#5620) and the parent's
     # saved copy of a child's end (#8359): C1's "a child's verbatim record
@@ -988,7 +1005,15 @@ SOURCES: dict[str, Source] = {
     # test can hold them equal.
     "a2a_worker_adapter_mcp": Source(
         "a2a/worker-adapter/mcp.go",
-        ("func delegateToolSchema(", 'required := []string{"addressee", "text"}'),
+        ("func delegateToolSchema(", 'required := []string{"addressee"}', "req, read, err := expandDelegateCall(p.Arguments, delegateTaskDir())"),
+    ),
+    # A delegate call's text_file (#9058): the one file the delegate tool
+    # reads, so a call can name a collector's task file and not some other
+    # file the pod can read. A4: it adds nothing the model could not have
+    # put in the call itself.
+    "a2a_worker_adapter_delegatetaskfile": Source(
+        "a2a/worker-adapter/delegatetaskfile.go",
+        ("func readDelegateTaskFile(", "func expandDelegateCall(", "var delegateTaskFileName = regexp.MustCompile(", "func turnDelegateTaskDir("),
     ),
     # The gateway's side of the delegate artifact: the switch that routes it
     # off the ordinary chat-rendering path, and the gateway's own copy of the
@@ -1021,7 +1046,8 @@ SOURCES: dict[str, Source] = {
         "a2a/gateway/report_store.go",
         (
             "func (g *Gateway) storedReportFor(",
-            "func (g *Gateway) envelopeMismatch(",
+            "func (g *Gateway) envelopeNotTheRuns(",
+            "func envelopeReportUnusable(",
             "func (g *Gateway) shadowCanaryMismatch(",
             "reportStoreCanarySuffix = ",
             "reportStoreDryRunParameter = ",

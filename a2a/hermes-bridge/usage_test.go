@@ -131,20 +131,31 @@ func TestAPI_UsageOnAFailedTurn(t *testing.T) {
 
 // A turn the server answered with a 5xx ran and failed with no answer: its
 // usage is the wall time alone, ahead of the failed terminal. A 4xx ran
-// nothing and publishes none.
+// nothing and publishes none, nor does the drain's 503, a refusal before any
+// turn started, once the retry stops.
 func TestAPI_UsageOnA5xxTurnIsDurationAlone(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		status int
-		parts  int
-	}{{"5xx", http.StatusBadGateway, 1}, {"4xx", http.StatusForbidden, 0}} {
+		name    string
+		respond func(w http.ResponseWriter)
+		parts   int
+	}{
+		{"5xx", func(w http.ResponseWriter) {
+			http.Error(w, `{"error":{"message":"upstream failed"}}`, http.StatusBadGateway)
+		}, 1},
+		{"4xx", func(w http.ResponseWriter) {
+			http.Error(w, `{"error":{"message":"upstream failed"}}`, http.StatusForbidden)
+		}, 0},
+		{"drain", refuseWhileDraining, 0},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, url := startServer(t)
 			stub := newAPIStub(t, func(w http.ResponseWriter, _ *http.Request, _ apiCall) {
 				time.Sleep(stubTurnTime)
-				http.Error(w, `{"error":{"message":"upstream failed"}}`, tc.status)
+				tc.respond(w)
 			})
-			startAPIBridge(t, url, stub, nil)
+			// A window shorter than the drain's Retry-After: the retry stops
+			// at the first refusal.
+			startAPIBridge(t, url, stub, func(cfg *Config) { cfg.APIRunCapRetry = 500 * time.Millisecond })
 			c := gatewayClient(t, url)
 			origin := submitIn(t, c, "task-usage-"+tc.name, "ctx-usage-"+tc.name, "do the thing")
 			task := waitTerminal(t, c, origin.TaskID)
