@@ -208,7 +208,8 @@ const consoleIdentityTimeout = 15 * time.Second
 // the profile's submission. A top-level task's line also names the inbound
 // frame whose turn started it (InReplyTo); a delegated child's line doesn't,
 // so a line with TaskID and no InReplyTo is a child's (#9238), and is never
-// the turn's own task. Every other field is absent on a notice.
+// the turn's own task. A child's line names the task that delegated it
+// instead (ParentTaskID, #9395). Every other field is absent on a notice.
 type ConsoleOutFrame struct {
 	MessageID string        `json:"messageId"`
 	Text      string        `json:"text"`

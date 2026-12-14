@@ -764,3 +764,57 @@ func TestATurnsOwnLineIsNeverAChild(t *testing.T) {
 		t.Fatalf("a turn's own line was walked as a child: %q", childIDs(got))
 	}
 }
+
+// A profile child delegated by a task the turn follows (a session's wake, a
+// platform child), not by the root itself, shows on the step too: the walk
+// starts from every task the turn holds.
+func TestAFollowedTasksChildShowsOnAStep(t *testing.T) {
+	e := statusEvents(t, "tok")
+	b := &NATSBus{events: e}
+	root := TaskRef{Addressee: "session", TaskID: "task-root"}
+	put(e, "tok", parentLineFrame("line-c", "task-c", "prod-west", "task-wake"))
+	put(e, "tok", ConsoleOutFrame{MessageID: "line-c", Text: "⏳ queued c", Edit: true})
+	st := &taskStepState{token: "tok", followedRefs: []TaskRef{{Addressee: "session", TaskID: "task-wake"}}}
+	if got := b.statusNoticesLocked(st, root); !slices.Equal(got, []string{"prod-west: ⏳ queued c"}) {
+		t.Fatalf("step notices = %q, want the followed task's child", got)
+	}
+}
+
+// A step state made for a task by id alone (a streamed get with no turn
+// behind it) knows no conversation: the walk reads the root's own, found by
+// the root's line.
+func TestAStepStateWithNoConversationWalksTheRootsOwn(t *testing.T) {
+	e := statusEvents(t, "tok")
+	b := &NATSBus{events: e}
+	root := TaskRef{Addressee: "cluster", TaskID: "task-root"}
+	put(e, "tok", lineFrame("line-root", "task-root", "⏳ submitted…"))
+	put(e, "tok", parentLineFrame("line-c", "task-c", "prod-east", "task-root"))
+	put(e, "tok", ConsoleOutFrame{MessageID: "line-c", Text: "⏳ queued c", Edit: true})
+	if got := b.statusNoticesLocked(&taskStepState{}, root); !slices.Equal(got, []string{"prod-east: ⏳ queued c"}) {
+		t.Fatalf("step notices = %q, want the root's child from the root's conversation", got)
+	}
+}
+
+// A full log keeps a settled line that another kept line names as its
+// parent: a working child that delegated stays, so its waiting grandchild is
+// still reached from the turn's root (#9395). A finished line that is no one's
+// parent goes instead.
+func TestAFullLogKeepsAParentLineSoItsChildStaysReachable(t *testing.T) {
+	e := statusEvents(t, "tok")
+	put(e, "tok", parentLineFrame("line-c1", "task-c1", "prod-east", "task-root"))
+	put(e, "tok", ConsoleOutFrame{MessageID: "line-c1", Text: "🔄 working c1", Edit: true})
+	put(e, "tok", parentLineFrame("line-g1", "task-g1", "prod-west", "task-c1"))
+	put(e, "tok", ConsoleOutFrame{MessageID: "line-g1", Text: "⏳ queued g1", Edit: true})
+	for i := range maxStatusLines - 2 {
+		id := fmt.Sprintf("task-r%02d", i)
+		put(e, "tok", lineFrame("line-"+id, id, "⏳ submitted…"))
+		put(e, "tok", ConsoleOutFrame{MessageID: "line-" + id, Text: "✅ done", Edit: true})
+	}
+	put(e, "tok", lineFrame("line-new", "task-new", "⏳ submitted…"))
+	if got := childIDs(e.descendants("tok", "task-root")); !slices.Equal(got, []string{"task-c1@1", "task-g1@2"}) {
+		t.Fatalf("descendants after the cap = %q, want the working parent and its grandchild", got)
+	}
+	if line, _, _ := e.taskStatus("tok", "task-r00"); line != "" {
+		t.Fatalf("the oldest finished line, no one's parent, stayed: %q", line)
+	}
+}

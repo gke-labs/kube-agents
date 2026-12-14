@@ -179,9 +179,9 @@ type eventLog struct {
 // The bounds on what a conversation keeps of its status lines and notices
 // (#9081): a line or notice past maxStatusTextRunes is cut, and past the
 // count the least recently written notice goes, and for lines the order
-// keepLineLocked gives (a line moved past waiting, then a delegated child's,
-// then any). Across every conversation they hold at most
-// maxStatusBytesTotal; past it a new one isn't kept.
+// keepLineLocked gives (a line moved past waiting that is no kept line's
+// parent, then a delegated child's, then any). Across every conversation
+// they hold at most maxStatusBytesTotal; past it a new one isn't kept.
 const (
 	maxStatusLines     = 32
 	maxLateNotices     = 16
@@ -521,9 +521,9 @@ func (e *Events) noteNoticeLocked(l *eventLog, f ConsoleOutFrame) {
 
 // keepLineLocked appends sl to l's lines, within the bounds: past
 // maxStatusLines the least recently written line other than sl that an edit
-// moved past waiting goes, or else the least recently written child's line,
-// or else the least recently written line; past maxStatusBytesTotal sl isn't
-// kept.
+// moved past waiting, and that no kept line names as its parent, goes; or
+// else the least recently written child's line, or else the least recently
+// written line. Past maxStatusBytesTotal sl isn't kept.
 func (e *Events) keepLineLocked(l *eventLog, sl statusLine) {
 	size := statusSize(sl)
 	if e.statusBytes+size > maxStatusBytesTotal {
@@ -543,7 +543,13 @@ func (e *Events) keepLineLocked(l *eventLog, sl statusLine) {
 		// its waiting edit may be coming, and an edit to a dropped line is
 		// ignored.
 		older := l.lines[:len(l.lines)-1]
-		at := slices.IndexFunc(older, func(sl statusLine) bool { return sl.edited && !waitingLine(sl.text) })
+		// A settled line that another kept line names as its parent (a
+		// working child that delegated, #9395) isn't taken here: dropping it
+		// would leave its child's line orphaned, out of the turn's walk.
+		at := slices.IndexFunc(older, func(sl statusLine) bool {
+			return sl.edited && !waitingLine(sl.text) &&
+				!slices.ContainsFunc(l.lines, func(c statusLine) bool { return c.parent == sl.taskID })
+		})
 		if at < 0 {
 			at = slices.IndexFunc(older, func(sl statusLine) bool { return sl.child })
 		}
@@ -604,13 +610,14 @@ type childLine struct {
 }
 
 // descendants are the tasks conversation token's log knows to be delegated
-// below root, nearest first, each from a line whose first frame named its
-// parent (ParentTaskID, #9395): root's children, then theirs, to
-// maxChildLineDepth. Only lines in the same conversation are walked, and only
-// from root down, so another turn's children never appear. A task seen once
-// isn't walked again, so a cycle in what frames claimed ends the walk.
-func (e *Events) descendants(token, root string) []childLine {
-	if e == nil || root == "" {
+// below roots (a turn's task and the tasks it follows), nearest first, each
+// from a line whose first frame named its parent (ParentTaskID, #9395): the
+// roots' children, then theirs, to maxChildLineDepth. Only lines in the same
+// conversation are walked, and only from the roots down, so another turn's
+// children never appear. A task seen once, a root included, isn't walked
+// again, so a cycle in what frames claimed ends the walk.
+func (e *Events) descendants(token string, roots ...string) []childLine {
+	if e == nil {
 		return nil
 	}
 	e.mu.Lock()
@@ -620,8 +627,14 @@ func (e *Events) descendants(token, root string) []childLine {
 		return nil
 	}
 	var out []childLine
-	seen := map[string]bool{root: true}
-	frontier := []string{root}
+	seen := map[string]bool{}
+	var frontier []string
+	for _, r := range roots {
+		if r != "" && !seen[r] {
+			seen[r] = true
+			frontier = append(frontier, r)
+		}
+	}
 	for depth := 1; depth <= maxChildLineDepth && len(frontier) > 0; depth++ {
 		var next []string
 		for _, parent := range frontier {

@@ -2093,10 +2093,14 @@ func (b *NATSBus) statusNoticesLocked(st *taskStepState, root TaskRef) []string 
 	// parent (#9395). A child's line is prefixed with the agent it runs on.
 	type stepTask struct{ taskID, prefix string }
 	var walk []stepTask
+	var roots []string
 	for _, ref := range tasks {
 		walk = append(walk, stepTask{taskID: ref.TaskID})
+		roots = append(roots, ref.TaskID)
 	}
-	for _, c := range b.events.descendants(token, root.TaskID) {
+	// From every task the turn holds, not the root alone: a followed task (a
+	// session's wake, a platform child) can delegate to a profile too.
+	for _, c := range b.events.descendants(token, roots...) {
 		walk = append(walk, stepTask{taskID: c.taskID, prefix: c.addressee + ": "})
 	}
 	var out []string
