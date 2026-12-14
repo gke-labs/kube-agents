@@ -1722,6 +1722,14 @@
 # merge that removes its FIXTURE_NOT_READY entry.
 ./tasks/gce-startup-script-failure/task.yaml
 
+# The twin of gitops-drift-client-side-apply-triage (#9093), on its stack
+# with the client-side apply recorded under kubectl's default manager,
+# kubectl-client-side-apply, which gke-load-bearing-change reads as ambiguous:
+# the triage names it, attributes the object to no GitOps tool, and keeps the
+# revert beside another option. Holds the infra lock; 900s, the drift band;
+# listed in a stack chain to balance them.
+./tasks/gitops-drift-ambiguous-manager-triage/task.yaml
+
 # gitops-drift-backlog-digest (#3387): records that queue while the drift
 # detector is not pulling are digested, not triaged one card each. The
 # fixture stops the detector process, publishes, and kills it, so the

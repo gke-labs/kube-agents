@@ -5588,6 +5588,9 @@ unit_cost_hint() {
     # record and no card wait, an agent turn that investigates instead.
     # Unmeasured; priced with its siblings.
     gitops-drift-client-side-replicas-revert-cost) echo 900 ;;
+    # The ConfigMap plant again with the client-side apply recorded under
+    # kubectl-client-side-apply (#9093). Unmeasured; priced with its siblings.
+    gitops-drift-ambiguous-manager-triage) echo 900 ;;
     # The autoops-incident stack at three replicas, on the infra lock, and a
     # board read. Unmeasured; priced with autoops-warning-event-triage.
     incident-triage-workload-fold) echo 900 ;;
