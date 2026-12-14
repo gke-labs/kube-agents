@@ -133,9 +133,11 @@ def spillover_dir() -> str:
 
 
 def _clean(path: str) -> str:
+    # Markup first, so a `file:` URI inside bold or braces still loses its scheme.
+    path = path.lstrip(PATH_LEAD).rstrip(PATH_TRAIL)
     if path.startswith("file:"):
         path = path[len("file:"):]
-    return path.lstrip(PATH_LEAD).rstrip(PATH_TRAIL)
+    return path.lstrip(PATH_LEAD)
 
 
 def _read_ids(path: str) -> set:

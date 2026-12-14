@@ -152,7 +152,8 @@ class TestWhatArmsNothing(SpilloverHome):
 
     def test_a_path_followed_by_punctuation_still_arms(self):
         path = self.saved()
-        for written in (f"{path}.", f"{path},", f"**{path}**", f"file:{path}", f"({path})"):
+        for written in (f"{path}.", f"{path},", f"**{path}**", f"file:{path}", f"({path})",
+                        f"**file:{path}**", f"{{file:{path}}}", f"*file:{path}*."):
             with self.subTest(written=written):
 
                 def turn():
