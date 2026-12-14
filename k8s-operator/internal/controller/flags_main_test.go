@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -31,5 +32,15 @@ func TestMain(m *testing.M) {
 	// an hour away) never undercuts the steady requeue the tests assert;
 	// a test about the compact's own clock sets it.
 	a2aKVCompactClock = func() time.Time { return time.Date(2026, 12, 1, 14, 0, 30, 0, time.UTC) }
-	os.Exit(m.Run())
+	code := m.Run()
+	// The envtest pool's servers outlive the tests that used them; wait for
+	// them here, and let one that failed to stop fail the run as it did when
+	// each test stopped its own.
+	if err := envtestPool.shutdown(); err != nil {
+		fmt.Fprintf(os.Stderr, "envtest stop: %v\n", err)
+		if code == 0 {
+			code = 1
+		}
+	}
+	os.Exit(code)
 }

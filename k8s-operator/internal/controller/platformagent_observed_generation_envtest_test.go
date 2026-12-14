@@ -72,6 +72,11 @@ func startEnvtestConfigWithCRDs(t *testing.T, crdDirs ...string) (*rest.Config, 
 	if os.Getenv(envtestAssetsEnvVar) == "" {
 		t.Skipf("%s is unset: run through `make -C k8s-operator test`, or export it from `bin/setup-envtest use -p path`", envtestAssetsEnvVar)
 	}
+	// The operator's own CRDs are what the pool serves; any other schema gets
+	// a server started here, for this test alone.
+	if len(crdDirs) == 1 && crdDirs[0] == envtestCRDDir {
+		return envtestPool.acquire(t), setupScheme()
+	}
 	env := &envtest.Environment{
 		CRDDirectoryPaths:     crdDirs,
 		ErrorIfCRDPathMissing: true,
