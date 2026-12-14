@@ -377,3 +377,32 @@ func TestAWorkersStateTextIsBoundedToItsLabel(t *testing.T) {
 		t.Errorf("released state %.20q (%d bytes), want other", got, len(got))
 	}
 }
+
+// A refusal is counted once its tombstone is written, before the terminal's
+// retries: a dispatcher stopped while it still retries a refused terminal
+// has counted the end, as settle counts a held task's.
+func TestAnUnstartedEndIsCountedBeforeTheTerminalLands(t *testing.T) {
+	b := newBusWith(t, noSixTokenUser(), "tse-0")
+	b.ensure("tse", 2, 0, "read")
+	var g grantSwitch
+	g.set("disp-nosix")
+	ti := oneProfile("tse", 2, "tse-0")
+	ti.update(func(c *lib.DispatchConfig) { c.ProfileSupervisorForm = lib.ProfileSupervisorFormProfile })
+	cfg := testConfig()
+	cfg.DroppedTerminalGiveUp = time.Hour // never gives up inside the test
+	d, stop := b.runPrepared(b.connectAs(&g), cfg, ti, &fakeVerifier{}, nil)
+	// No capability key: refused at admission, its six-token terminal refused.
+	b.submitWith("tse", "read", lib.SubmitKindTop, "task-refused", "", map[string]string{})
+	key := lib.ProfileLeaseKey("tse", "read", lib.ProfileLeaseRefusedPod, "task-refused")
+	waitFor(t, 30*time.Second, "the refusal tombstoned", func() bool {
+		_, ok := b.tombstones()[key]
+		return ok
+	})
+	stop()
+	if n := endsOf(t, d.Metrics(), "tse", "read", lib.SubmitKindTop, EndRejected); n != 1 {
+		t.Errorf("rejected ends = %v after a stop mid-retry, want 1", n)
+	}
+	if n := len(b.terminalsOf("task-refused")); n != 0 {
+		t.Errorf("%d terminals, want none: the refused publish never landed, so the count came first", n)
+	}
+}

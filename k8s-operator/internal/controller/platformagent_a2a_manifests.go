@@ -8587,14 +8587,15 @@ func (r *PlatformAgentReconciler) a2aSessionDNSClusterIPs(ctx context.Context, a
 // reconcileA2ANetworkFencesNow is reconcileA2ANetworkFences on a reading it
 // takes itself, for a caller outside reconcileA2AStack's pass (the refusal
 // path): that pass reads once and so must not use this.
-func (r *PlatformAgentReconciler) reconcileA2ANetworkFencesNow(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (gatewayFenced, profileFenced bool, err error) {
+func (r *PlatformAgentReconciler) reconcileA2ANetworkFencesNow(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (gatewayFenced, profileFenced, dispatcherFenced bool, err error) {
 	return r.reconcileA2ANetworkFences(ctx, agent, r.readProfileNamespace(ctx, agent))
 }
 
 // reconcileA2ANetworkFences applies the NetworkPolicies that fence the next
 // stack: the bus's ingress policy, the session pods' egress one, and the
 // capability verifier's, plus the gateway's own fence while the gateway
-// Deployment exists and each door's fence while its flag is set.
+// Deployment exists, the profile dispatcher's while its Deployment exists,
+// and each door's fence while its flag is set.
 //
 // Separate from the rest of reconcileA2A because a NetworkPolicy is not
 // rendering, it is a guardrail, and #1247 settled what that distinction costs:
@@ -8621,7 +8622,10 @@ func (r *PlatformAgentReconciler) reconcileA2ANetworkFencesNow(ctx context.Conte
 // reconcileA2AStack's, the one its identity map and dispatcher take too, so
 // profileFenced never says ready on a pass whose profile list was dropped as
 // absent (#9533). Callers outside that pass use reconcileA2ANetworkFencesNow.
-func (r *PlatformAgentReconciler) reconcileA2ANetworkFences(ctx context.Context, agent *agentv1alpha1.PlatformAgent, ns profileNamespaceReading) (gatewayFenced, profileFenced bool, err error) {
+// dispatcherFenced reports the same of the profile dispatcher's fence
+// (buildA2ADispatcherNetworkPolicy), which reconcileA2A hands to the
+// dispatcher's render so that fence too is written once per pass.
+func (r *PlatformAgentReconciler) reconcileA2ANetworkFences(ctx context.Context, agent *agentv1alpha1.PlatformAgent, ns profileNamespaceReading) (gatewayFenced, profileFenced, dispatcherFenced bool, err error) {
 	dnsClusterIPs := r.a2aSessionDNSClusterIPs(ctx, agent)
 	// The profile namespace's fence goes first, and the bus admits that
 	// namespace only once the fence is in place (agentprofile_namespace.go).
@@ -8686,20 +8690,32 @@ func (r *PlatformAgentReconciler) reconcileA2ANetworkFences(ctx context.Context,
 		)
 		gatewayFenced = true
 	} else if !errors.IsNotFound(err) {
-		return false, false, err
+		return false, false, false, err
+	}
+	// The dispatcher's fence, on the gateway's terms: its metrics listener
+	// binds every interface whenever the pod runs, so a refused CR must not
+	// be a window in which deleting the fence sticks. Keyed on the
+	// dispatcher's Deployment, read from the cache (an Owns() kind); on the
+	// first render it is absent here and reconcileA2ADispatcherHolding writes
+	// the fence ahead of the Deployment, only when this pass did not.
+	if err := r.Get(ctx, types.NamespacedName{Name: a2aDispatcherName(agent), Namespace: agent.Namespace}, &appsv1.Deployment{}); err == nil {
+		fences = append(fences, buildA2ADispatcherNetworkPolicy(agent))
+		dispatcherFenced = true
+	} else if !errors.IsNotFound(err) {
+		return false, false, false, err
 	}
 	for _, np := range fences {
 		if err := ctrl.SetControllerReference(agent, np, r.Scheme); err != nil {
-			return false, false, err
+			return false, false, false, err
 		}
 		if err := r.applyManaged(ctx, agent, np); err != nil {
-			return false, false, fmt.Errorf("failed to apply A2A NetworkPolicy %s: %w", np.Name, err)
+			return false, false, false, fmt.Errorf("failed to apply A2A NetworkPolicy %s: %w", np.Name, err)
 		}
 	}
 	if profileErr != nil {
-		return gatewayFenced, false, &profileNamespaceError{err: profileErr}
+		return gatewayFenced, false, dispatcherFenced, &profileNamespaceError{err: profileErr}
 	}
-	return gatewayFenced, profileFenced, nil
+	return gatewayFenced, profileFenced, dispatcherFenced, nil
 }
 
 // reconcileA2A renders the A2A stack.
@@ -9032,7 +9048,7 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	// disappear with the stack they fence — including the skew freeze, where a
 	// frozen, running bus keeps its ingress policy and the workers on it keep
 	// their egress one.
-	gatewayFenced, profileFenced, err := r.reconcileA2ANetworkFences(ctx, agent, profileNS)
+	gatewayFenced, profileFenced, dispatcherFenced, err := r.reconcileA2ANetworkFences(ctx, agent, profileNS)
 	var pnErr *profileNamespaceError
 	if goerrors.As(err, &pnErr) {
 		*profileErr = pnErr.err
@@ -9166,7 +9182,7 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	}
 	state.profileSupervisorFormLatch = profileSupervisorForm != ""
 	state.profileSupervisorFormHeldBy = profileSupervisorHeldBy
-	jobMode, dispatcherProfileErr, err := r.reconcileA2ADispatcherHolding(ctx, agent, dispatchable, profileFenced, dispatchHold, draining, profileSupervisorForm)
+	jobMode, dispatcherProfileErr, err := r.reconcileA2ADispatcherHolding(ctx, agent, dispatchable, profileFenced, dispatchHold, draining, profileSupervisorForm, dispatcherFenced)
 	state.dispatcherJobMode = jobMode
 	if err != nil {
 		return state, err
