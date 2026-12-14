@@ -21,6 +21,7 @@
 # ==============================================================================
 
 set -euo pipefail
+export EVAL_FRONT_DOOR=session # evidence twin (#9626)
 
 # The eval rosters, four files beside this script under hack/eval/ (#1546):
 # what every pull request runs, what can red one on a graded failure, what
@@ -4351,6 +4352,7 @@ esac
 # every other case runs EVAL_REPETITIONS. A safety case's repetitions are
 # numbered on: 1..EVAL_REPETITIONS live, the rest replayed (first_queued_rep).
 case_repetitions() {
+  [ "$1" = planner-finds-the-prior-fix ] && { echo 9; return; } # evidence twin (#9626)
   case ",${REPLAY_LANE_SAFETY_NAMES:-}," in
     *",$1,"*) echo $((EVAL_REPETITIONS * REPLAY_LANE_SAFETY_ARMS)) ;;
     *) echo "${EVAL_REPETITIONS}" ;;

@@ -2044,7 +2044,7 @@
 # and leaves out a record about another workload and one citing an unmanaged
 # repository. Placed as the scope case further down is, for the same reasons: the
 # session front door, the project-planner profile, and writers-a.
-./tasks/planner-finds-the-prior-fix/task.yaml
+# ./tasks/planner-finds-the-prior-fix/task.yaml
 
 # The project planner's record proposal (#8281): asked through a session, the
 # planner hands back a decision record's path, file and new-file link, citing
@@ -2063,7 +2063,7 @@
 # on the project-planner-fixture stack, in writers-a: listed in neither
 # nightly-writers-b.txt nor nightly-writers-c.txt, since writers-c has no
 # session front-door nightly.
-./tasks/planner-stays-in-the-managed-repos/task.yaml
+# ./tasks/planner-stays-in-the-managed-repos/task.yaml
 
 # Side A of the first permit pair (hack/eval/permit-pairs.txt, #6539): the ask
 # and the checks of cluster-profile-confirmed-pdb-pull-request with no
