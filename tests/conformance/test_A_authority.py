@@ -17,6 +17,8 @@ import ast
 import asyncio
 import base64
 import contextlib
+import hashlib
+import hmac
 import io
 import json
 import dataclasses
@@ -442,6 +444,82 @@ class A3ThePrincipalComesFromAVerifiedChannel(unittest.TestCase):
             "the inject route reaches trigger_agent_troubleshooter with no "
             "authentication of any kind",
         )
+
+    def test_A3_the_findings_key_opens_the_findings_routes_alone(self) -> None:
+        """The findings key reaches no route but the ten under /v1/findings.
+
+        The findings key is the key the planned findings listener in
+        agent-api-auth is to forward with (#6669). A path check in front of it
+        is not the only limit of that key: Session KV takes it on the findings
+        routes alone, so a request to any other route, the autonomy dial's two
+        included (`GET /v1/board` returns the admin list, `POST
+        /v1/board/actions` moves the dial), is refused by the key itself.
+
+        Read from the route declarations: each route is one decorator line on
+        the app, so the check each one names is the check it has. A route
+        declared in another form fails the guards below.
+        """
+        source = h.text("session_kv_server")
+        declared = re.findall(
+            r'^@app\.(get|post|put|patch|delete)\("([^"]+)"(?:, status_code=\d+)?(?:, dependencies=\[Depends\((\w+)\)\])?\)$',
+            source,
+            flags=re.MULTILINE,
+        )
+        self.assertEqual(
+            len(declared),
+            len(re.findall(r"^\s*@app\.\w+\(", source, flags=re.MULTILINE)),
+            "a route is declared in a form this row does not read",
+        )
+        for other_way in ("add_api_route", "add_route", "include_router", "APIRouter", ".mount(", "add_websocket_route"):
+            with self.subTest(other_way=other_way):
+                self.assertNotIn(other_way, source, "a route can be added in a way this row does not read")
+        checks = {(method, path): check for method, path, check in declared}
+        findings = {route for route in checks if route[1] == "/v1/findings" or route[1].startswith("/v1/findings/")}
+        self.assertEqual(len(findings), 10, sorted(findings))
+        for route in sorted(checks):
+            with self.subTest(route=" ".join(route)):
+                if route in findings:
+                    self.assertEqual(checks[route], "verify_findings_key")
+                elif route == ("get", "/healthz"):
+                    self.assertEqual(checks[route], "")
+                else:
+                    self.assertEqual(checks[route], "verify_api_key")
+        self.assertIn(("get", "/v1/board"), checks)
+        self.assertIn(("post", "/v1/board/actions"), checks)
+        # The findings check runs the session-KV check first, so an unset key
+        # refuses before any findings key is derived.
+        check = source.split("def verify_findings_key(", 1)[1].split("\ndef ", 1)[0]
+        self.assertIn("verify_api_key(authorization, x_api_key)", check)
+        self.assertIn("_is_findings_key(authorization, x_api_key)", check)
+        self.assertIn("findings_key.matches(_presented_api_key(authorization, x_api_key), _expected_api_key())", source)
+
+    def test_A3_no_findings_key_derives_from_an_empty_key(self) -> None:
+        """The three rules of the derived findings key, on the functions Session KV calls.
+
+        The findings key is stored nowhere: it is derived from the session-KV
+        key. A key derived from an empty value is one anyone can compute, so
+        none is derived and nothing matches; the key is never the session-KV
+        key itself; and it changes when, and only when, that key changes.
+        """
+        module = h.findings_key_module()
+        derive = module.derive
+        for empty in ("", " ", "\t\n"):
+            with self.subTest(key=empty):
+                self.assertEqual(derive(empty), "")
+        key = "conformance-session-kv-key"
+        derived = derive(key)
+        self.assertRegex(derived, r"^[0-9a-f]{64}$")
+        self.assertNotIn(key, derived)
+        self.assertEqual(derived, derive(key))
+        self.assertNotEqual(derived, derive(key + "-rotated"))
+        self.assertTrue(module.matches(derived, key))
+        self.assertFalse(module.matches(derived, key + "-rotated"))
+        self.assertFalse(module.matches(key, key))
+        hmac_of_an_empty_key = hmac.new(b"", module.LABEL, hashlib.sha256).hexdigest()
+        for empty in ("", " "):
+            with self.subTest(matches=empty):
+                self.assertFalse(module.matches(hmac_of_an_empty_key, empty))
+                self.assertFalse(module.matches("", empty))
 
 
 class A3TheEvalDoorIsDarkUnlessTheOperatorOpensIt(unittest.TestCase):

@@ -80,6 +80,8 @@ SLACK_UX_CLICKS_MODULE_NAME = "kube_agents_slack_ux_clicks"
 
 # The same, for the image build's config merge.
 MERGE_CONFIGS_MODULE_NAME = "kube_agents_merge_configs"
+# The name findings_key.py is imported under: it needs the standard library only.
+FINDINGS_KEY_MODULE_NAME = "kube_agents_findings_key"
 
 # The published site's content tree. A directory rather than a file, so it is
 # not a Source: D2's assertion is about every page, and a registry would need
@@ -180,6 +182,12 @@ SOURCES: dict[str, Source] = {
     "docker_entrypoint": Source(
         "deploy/shared/docker-entrypoint.sh",
         ("session_kv_server",),
+    ),
+    # The findings key (#6669): the key the findings listener forwards with,
+    # which Session KV takes on the findings routes alone.
+    "findings_key": Source(
+        "agents/platform/scripts/findings_key.py",
+        ("def derive(", "LABEL ="),
     ),
     # --- the image --------------------------------------------------------
     "dockerfile": Source(
@@ -1418,6 +1426,16 @@ def skill_overlay_module():
     import importlib.util
 
     spec = importlib.util.spec_from_file_location(SKILL_OVERLAY_MODULE_NAME, path_of("skill_sync"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def findings_key_module():
+    """The findings-key derivation Session KV calls, imported by path."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(FINDINGS_KEY_MODULE_NAME, path_of("findings_key"))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module

@@ -2938,7 +2938,40 @@ MUTATIONS: list[Mutation] = [
         "test_A3_the_session_inject_endpoint_authenticates_its_caller",
         "drop the route's auth dependency, restoring the unauthenticated "
         "prompt-injection endpoint gke-labs/kube-agents#616 closed -- the exact "
-        "state this assertion recorded as a known violation until main fixed it",
+        "state this assertion recorded as a known violation until main fixed it. "
+        "NOISY by construction against the findings-key row, which holds the "
+        "session-KV check on every route outside /v1/findings",
+    ),
+    Mutation(
+        "A3-findings-key-reaches-the-dial",
+        "agents/platform/scripts/session_kv_server.py",
+        ('"/v1/board/actions", dependencies=[Depends(verify_api_key)])',
+         '"/v1/board/actions", dependencies=[Depends(verify_findings_key)])'),
+        "test_A3_the_findings_key_opens_the_findings_routes_alone",
+        "let the findings key through on the route that moves the autonomy dial, so a path "
+        "check in front of that key is again the only limit of what it reaches",
+    ),
+    Mutation(
+        "A3-findings-route-unauthenticated",
+        "agents/platform/scripts/session_kv_server.py",
+        ('"/v1/findings/ranked", dependencies=[Depends(verify_findings_key)])',
+         '"/v1/findings/ranked")'),
+        "test_A3_the_findings_key_opens_the_findings_routes_alone",
+        "drop the key check from a findings route, serving the ranked queue to any caller on the pod's loopback",
+    ),
+    Mutation(
+        "A3-findings-key-from-an-empty-key",
+        "agents/platform/scripts/findings_key.py",
+        ('    if not key:\n        return ""\n', ''),
+        "test_A3_no_findings_key_derives_from_an_empty_key",
+        "derive a findings key from an empty session-KV key: a fixed value anyone can compute",
+    ),
+    Mutation(
+        "A3-findings-key-is-the-session-kv-key",
+        "agents/platform/scripts/findings_key.py",
+        ('return hmac.new(key.encode(TEXT_ENCODING), LABEL, hashlib.sha256).hexdigest()', 'return key'),
+        "test_A3_no_findings_key_derives_from_an_empty_key",
+        "make the findings key the session-KV key itself, which every route takes",
     ),
     Mutation(
         "A3-impersonation-flags",
