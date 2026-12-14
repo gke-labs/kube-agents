@@ -334,6 +334,8 @@ the issue.
 
 **Tool pins.** A job of the same weekly workflow reports the pins of these tools in the image
 Dockerfiles: helm, yq and tofu in `deploy/sandbox/Dockerfile`, and gh in `deploy/docker/Dockerfile`.
+The report also has a row for Node and a row for kubectl, which stay a bump by hand; the next
+paragraph has their rules, and the rest of this one is about the four tools above.
 Each pin is a version and the sha256 of the download for amd64 and for arm64. gh also pins the
 sha256 of the license text that the image ships (`GH_LICENSE_SHA256`). The build reads that text
 from the source repository at the tag of the version. yq is different: the image build compiles it
@@ -358,9 +360,19 @@ get the sum by hand, run `go mod download -json github.com/mikefarah/yq/v4@v<ver
 root, and open a pull request with the change. A Critical or High security fix does not wait for
 the weekly run or for the cooldown: bump the pin by hand at once. A run by hand with `skip_cooldown`
 on, and `dry_run` left on, gives the patch for a release that is younger than 7 days. That patch
-holds each tool with a newer patch release; remove the part of a tool that must wait. kubectl,
-leeway and gcloud stay a bump by hand. kubectl has a copy in each Dockerfile that installs it, and a
-version change measures its cost table again. The Go that compiles yq is not a tool pin: it is the
+holds each of those four tools with a newer patch release; remove the part of a tool that must wait.
+
+Node, kubectl, leeway and gcloud stay a bump by hand. The report has a row for Node (`NODE_VERSION`
+in `deploy/docker/Dockerfile`) and a row for kubectl (`KUBECTL_VERSION` in
+`deploy/sandbox/Dockerfile`), and the patch never holds them. A newer release on the line of such a
+pin shows with the words `by hand`, and the cooldown applies to it. The line of Node is its major
+(`26`); the line of kubectl is its minor (`1.36`), and a newer minor shows as a newer line. kubectl
+has a copy in each Dockerfile that installs it, and a version change measures its cost table again.
+The report reads the copy in `deploy/sandbox/Dockerfile` only. A Node bump moves `NODE_VERSION` and
+the two `NODE_SHA256_*` lines below it, with the digests from the `SHASUMS256.txt` of the release. leeway and gcloud are not in the
+report.
+
+The Go that compiles yq is not a tool pin: it is the
 Go builder image (`GOLANG_VERSION`), and `YQ_MIN_GO_VERSION` in the Dockerfile is the lowest Go the
 build accepts. The builder tag names a Go patch, so the images do not take a new Go patch by
 themselves. On each Go patch release, move the `toolchain` line of every `go.mod`, the `golang` tag
