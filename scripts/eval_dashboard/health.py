@@ -802,7 +802,7 @@ ADVICE_FIXTURE_CAPACITY_MIXED = (
 )
 # Appended to the re-apply advice when an offered-off-channel role reads a
 # master no route offers: the reconcile's pin step clears that only when
-# another route offers a newer patch of the same minor within REGULAR's newest
+# validMasterVersions lists a newer patch of the same minor within REGULAR's newest
 # of it, and nothing does until the provider ships one.
 ADVICE_FIXTURE_NO_ROUTE_APPENDED = (
     " For {roles}, which reads seeded-b's master offered by no route, the re-apply clears it only when validMasterVersions lists a newer"

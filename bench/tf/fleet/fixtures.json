@@ -383,7 +383,7 @@
       "cluster_slot": "b",
       "namespace": null,
       "probes": [],
-      "fixture": "the version-laggard cluster's control plane on a patch its REGULAR channel no longer lists that another route at the location still offers",
+      "fixture": "the version-laggard cluster's control plane on a patch its REGULAR channel does not list that another route at the location still offers",
       "state": [
         {
           "subject": "cluster",

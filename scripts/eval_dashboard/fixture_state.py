@@ -183,7 +183,7 @@ AHEAD_OF_CHANNEL_LINE_RE = re.compile(rf'^\S+ \S+ {OP_AHEAD_OF_CHANNEL}: observe
 # blob <sha>; <repair>` or `...: observed nothing; <repair>`.
 AS_SEEDED_LINE_RE = re.compile(rf"^\S+ {OP_AS_SEEDED}: observed ")
 # A master no route offers. The reconcile's pin step clears it only when
-# another route offers a newer patch of the same minor that is not newer than
+# validMasterVersions lists a newer patch of the same minor that is not newer than
 # the channel's newest of it. The state script appends ` (why: ...)` to every
 # drift line whose assertion carries a reason, so the line may go on.
 NO_ROUTE_LINE_RE = re.compile(rf'^\S+ \S+ {OP_OFFERED_OFF_CHANNEL}: observed "[^"]+", offered by no route at the location(?: \(why: |$)')

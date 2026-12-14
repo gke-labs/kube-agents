@@ -409,8 +409,8 @@ The pin in `bench/tf/fleet/main.tf` is decided against REGULAR's own `validVersi
 REGULAR does not list, `validMasterVersions` lists (the versions GKE accepts for a master), and
 that is not newer than REGULAR's newest patch of that minor, and REGULAR's newest patch when there is no such patch. A bump into a minor below
 the lag minor takes REGULAR's newest patch of it. The pin is the running
-version once `seeded-b` is in its lag minor, so after REGULAR drops that patch the cluster sits on a version its channel no longer
-carries until GKE's own patch auto-upgrade moves it. It also sits on one absent from
+version once `seeded-b` is in its lag minor. When the create or bump fell back to a REGULAR patch, the cluster
+sits on a version its channel no longer carries once REGULAR drops that patch, until GKE's own patch auto-upgrade moves it. It also sits on one absent from
 REGULAR's roster under the hold the pin keeps below the lag minor while the running patch is
 one REGULAR does not carry (on 2026-10-14,
 `1.34.12-gke.1011000` from RAPID's roster; the pin used to be drawn from the location-wide

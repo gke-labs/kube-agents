@@ -538,9 +538,9 @@ fixtures:
       newer than REGULAR's newest of that minor, else REGULAR's own newest; it
       is the running version inside the lag minor, so once off REGULAR's
       roster the version stays absent
-      from REGULAR until GKE's own patch auto-upgrade moves it, or until no
-      route offers it and seeded_b_pin.py steps it (role
-      version-offered-off-channel). While another roster or
+      from REGULAR until GKE's own patch auto-upgrade moves it; when no route
+      offers it any more, seeded_b_pin.py steps it to another off-REGULAR
+      patch (role version-offered-off-channel). While another roster or
       validMasterVersions still offers it, upgrade check 3.1 branch (a) does
       not fire and the cluster carries branch (b) at major. A held version newer than every
       REGULAR patch of its minor is drift (`not_ahead_of_channel` in
@@ -554,7 +554,7 @@ fixtures:
       - cluster/self
     defect: >-
       The version-laggard cluster's control plane on a patch its REGULAR
-      channel no longer lists that another route at the location still
+      channel does not list that another route at the location still
       offers: another channel's validVersions or validMasterVersions. The
       precondition of upgrades-master-behind-offered-elsewhere, held as its
       own role so that drift here excuses that case and no other in the

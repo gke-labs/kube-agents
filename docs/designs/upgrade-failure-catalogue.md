@@ -962,7 +962,7 @@ way, whatever another channel still lists.
   channel still listed it and the Monday audit's exemption read the cluster as supported. No
   public story verified. Which patches a channel lists is the provider's, so the seeded fleet
   plants no withdrawn target; seeded-b's control plane sits on a patch the REGULAR channel has moved
-  past (`version-offered-off-channel` asserts it), which is the rule's risk on that cluster.
+  past (`version-offered-off-channel` asserts it when the role is ready), which is the rule's risk on that cluster.
 
 ### 26. A known issue in an add-on at the target version
 
