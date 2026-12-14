@@ -366,3 +366,52 @@ func TestCredentialProxyHandoffWaitsForTheNewestPodToWarm(t *testing.T) {
 		t.Fatalf("new pod state = %q, want active once warm", got)
 	}
 }
+
+// The hold survives the active pod restarting in place as a standby: with
+// both pods standby the newest-first tie-break would pick the held one. The
+// old ReplicaSet's pod is activated again instead, and the pass still says
+// the rollout is held.
+func TestCredentialProxyHandoffHoldSurvivesTheActivePodRestarting(t *testing.T) {
+	t.Parallel()
+	h := newHandoffRollout(t, handoffRolloutOpts{
+		oldRevision: 1, newRevision: 2,
+		oldState: credentialProxyStateStandby, newState: credentialProxyStateStandby, newWarm: true,
+		newOwned: true,
+	})
+	defer h.cleanup()
+	h.plantForeignEnv()
+
+	if held := h.pass(t); !strings.Contains(held, "MARKER") {
+		t.Fatalf("held = %q, want the planted field named", held)
+	}
+	if got := h.newSrv.currentState(); got != credentialProxyStateStandby {
+		t.Fatalf("held pod state = %q, want standby", got)
+	}
+	if got := h.oldSrv.currentState(); got != credentialProxyStateActive {
+		t.Fatalf("old pod state = %q, want active again", got)
+	}
+}
+
+// A held pod is not activated even when it is the only pod running, while
+// the old ReplicaSet's replacement is still starting.
+func TestCredentialProxyHandoffWaitsForTheOldReplicaSetsReplacement(t *testing.T) {
+	t.Parallel()
+	h := newHandoffRollout(t, handoffRolloutOpts{
+		oldRevision: 1, newRevision: 2,
+		oldState: credentialProxyStateStandby, newState: credentialProxyStateStandby, newWarm: true,
+		newOwned: true,
+	})
+	defer h.cleanup()
+	h.plantForeignEnv()
+	h.oldPod.Status = corev1.PodStatus{Phase: corev1.PodPending}
+	if err := h.cl.Status().Update(context.Background(), h.oldPod); err != nil {
+		t.Fatal(err)
+	}
+
+	if held := h.pass(t); held == "" {
+		t.Fatal("held = \"\", want the rollout held")
+	}
+	if got := h.newSrv.currentState(); got != credentialProxyStateStandby {
+		t.Fatalf("held pod state = %q, want standby", got)
+	}
+}
