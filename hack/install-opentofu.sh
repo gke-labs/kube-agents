@@ -18,7 +18,7 @@
 # OPENTOFU_INSTALL_DIR (default /usr/local/bin, which is on PATH in the Prow image).
 # Nothing else is fetched and no installer script runs.
 #
-# The version and checksums equal deploy/sandbox/Dockerfile's OPENTOFU_* ARGs;
+# OPENTOFU_VERSION equals deploy/sandbox/Dockerfile's OPENTOFU_VERSION ARG;
 # tests/test_install_opentofu.py holds them in step, so a bump changes both.
 #
 #   hack/install-opentofu.sh
