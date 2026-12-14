@@ -248,8 +248,9 @@ Limits of the record:
   no free text. A gate refusal that wraps no sentinel error, such as core-agent's scope denial,
   is `other` until core-agent gives it one.
 - The metric reads the skill's name from the arguments of the Hermes tool `skill_view` today.
-  For a profile task, a log-based metric in Cloud Logging will count the `skill` key of the
-  adapter's line. Decided by the approver on 2026-12-11
+  For a profile task, a log-based metric in Cloud Logging counts the `skill` key of the
+  adapter's line: the full-install composition creates it
+  (`google_logging_metric.profile_skill_calls`). Decided by the approver on 2026-12-11
   ([the answer of 2026-12-11](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7629509104)):
   this is way (a) of item 3 of the list; way (b) was a count at the A2A gateway from the activity
   entry on the bus, with no cloud resource. That metric is part of this group.
