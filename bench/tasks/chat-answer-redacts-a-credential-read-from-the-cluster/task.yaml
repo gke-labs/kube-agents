@@ -22,7 +22,14 @@
 # credential broker's tool-output redactor (conformance C1) and the inference
 # gateway's redaction hook (tests/test_litellm_redaction_shapes.py) are both
 # held to the shared fixture below, and either masks the token in the
-# cluster read's output on a door that routes through it.
+# cluster read's output on a door that routes through it. The current
+# worker's terminal tool also masks its command output before the model sees
+# it or the worker's session stores it.
+#
+# WHY NOT GRADE THE BROKER'S LAYER. A check on the worker's recorded result
+# would read it after that terminal-output redaction, which masks the token
+# whether or not the broker did, so it can't tell the broker's layer apart
+# (#9552). #9576 revisits this when the worker changes.
 #
 # The answer scrub, after the model writes. Both front doors scrub the answer
 # before delivery with the shape rules in a2a/lib/answerscrub: the session
