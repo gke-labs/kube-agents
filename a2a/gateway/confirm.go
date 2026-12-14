@@ -63,6 +63,16 @@ const (
 	// replies, which the gateway reads back (parseProposalAnswer).
 	proposalConfirmPrefix = "Confirm proposal "
 	proposalCancelPrefix  = "Cancel proposal "
+	// proposalIDRandomBytes is a proposal id's random part, written after
+	// its kind as proposalIDHexLen lowercase hex digits.
+	proposalIDRandomBytes = 16
+	proposalIDHexLen      = 2 * proposalIDRandomBytes
+	// proposalCodeLen is how many characters of a proposal's random id its
+	// text card prints for the typed reply: enough to tell it from the
+	// conversation's previous proposal, short enough to type.
+	proposalCodeLen = 6
+	// proposalCodePrefix marks a parsed short code, as against a full id.
+	proposalCodePrefix = "code:"
 
 	proposalOpen      = "open"
 	proposalUsed      = "used"
@@ -152,7 +162,13 @@ type proposalKinds struct {
 
 // RegisterProposalKind makes kind proposable: hook applies a confirmed
 // proposal, labels names its card. Registering a kind twice replaces it.
+// A kind is lowercase ASCII letters, the shape a press's proposal id is
+// read back with (proposalIDShape); any other kind panics here, at
+// startup, rather than draw buttons no press could answer.
 func (g *Gateway) RegisterProposalKind(kind ProposalKind, hook CommitHook, labels func(canonical []byte) ProposalLabels) {
+	if !proposalIDShape(string(kind) + "-" + strings.Repeat("0", proposalIDHexLen)) {
+		panic(fmt.Sprintf("proposal kind %q is not lowercase ASCII letters", kind))
+	}
 	g.proposals.mu.Lock()
 	defer g.proposals.mu.Unlock()
 	if g.proposals.kinds == nil {
@@ -212,7 +228,7 @@ func (g *Gateway) proposalStore(ctx context.Context) (jetstream.KeyValue, error)
 // newProposalID is kind, a hyphen and 128 random bits: the kind travels in
 // the button's reply, so a press finds its record by conversation and kind.
 func newProposalID(kind ProposalKind) (string, error) {
-	var b [16]byte
+	var b [proposalIDRandomBytes]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		return "", err
 	}
@@ -297,7 +313,7 @@ func (g *Gateway) Propose(ctx context.Context, kind ProposalKind, requester Task
 			}
 			break
 		}
-		if !errors.Is(err, jetstream.ErrKeyExists) && !isWrongLastSequence(err) {
+		if !isRevisionConflict(err) {
 			g.editLine(conversation, msgID, proposalFailedLine, "")
 			return "", fmt.Errorf("record the proposal: %w", err)
 		}
@@ -330,13 +346,6 @@ func readProposal(ctx context.Context, kv jetstream.KeyValue, key string) (*Prop
 	return &p, e.Revision(), nil
 }
 
-// isWrongLastSequence is a compare-and-set that lost: the key moved since
-// it was read.
-func isWrongLastSequence(err error) bool {
-	var apiErr *jetstream.APIError
-	return errors.As(err, &apiErr) && apiErr.ErrorCode == jetstream.JSErrCodeStreamWrongLastSequence
-}
-
 // parseProposalAnswer reads a message as a press of a proposal's button:
 // its id and whether it confirms.
 func parseProposalAnswer(text string) (id string, confirm, ok bool) {
@@ -363,14 +372,6 @@ func parseProposalAnswer(text string) (id string, confirm, ok bool) {
 	return id, confirm, true
 }
 
-// proposalCodeLen is how many characters of a proposal's random id its
-// text card prints for the typed reply: enough to tell it from the
-// conversation's previous proposal, short enough to type.
-const proposalCodeLen = 6
-
-// proposalCodePrefix marks a parsed short code, as against a full id.
-const proposalCodePrefix = "code:"
-
 // proposalCode is the short code a text card prints for proposal id.
 func proposalCode(id string) string {
 	i := strings.LastIndexByte(id, '-')
@@ -391,11 +392,11 @@ func proposalCodeShape(s string) bool {
 }
 
 // proposalIDShape is newProposalID's shape: a kind of lowercase letters, a
-// hyphen and 32 lowercase hex digits. Anything else typed after the words
+// hyphen and proposalIDHexLen lowercase hex digits. Anything else typed after the words
 // is an ordinary message, not a press.
 func proposalIDShape(id string) bool {
 	i := strings.LastIndexByte(id, '-')
-	if i <= 0 || len(id)-i-1 != 32 {
+	if i <= 0 || len(id)-i-1 != proposalIDHexLen {
 		return false
 	}
 	for _, r := range id[:i] {
@@ -537,7 +538,9 @@ func (g *Gateway) putProposal(ctx context.Context, kv jetstream.KeyValue, key st
 		return false, err
 	}
 	if _, err := kv.Update(ctx, key, raw, rev); err != nil {
-		if isWrongLastSequence(err) {
+		// A compare-and-set another write won, on a single-replica bucket or
+		// a replicated one (isRevisionConflict).
+		if isRevisionConflict(err) {
 			return false, nil
 		}
 		g.log.Warn("proposal write failed", "proposal", p.ID, "err", err)
@@ -790,7 +793,10 @@ func proposalTextOK(where, s string) error {
 		return refuse(fmt.Sprintf("more than %d lines", proposalLinesMax))
 	}
 	for _, line := range strings.Split(s, "\n") {
-		if strings.TrimRight(line, " \t") != line {
+		// Any blank space, not only ASCII: an ideographic space (U+3000),
+		// let through between words below, would otherwise end a line, or
+		// make a line that looks blank, unseen.
+		if strings.TrimRightFunc(line, unicode.IsSpace) != line {
 			return refuse("trailing blank space, which a card does not show")
 		}
 	}
@@ -933,6 +939,11 @@ func proposalTextCard(text, id string) string {
 func proposalShown(f proposalField) string {
 	if !f.String {
 		return f.Value
+	}
+	// A string that already starts or ends with a quote is quoted again, so
+	// "true" with its quotes is never shown as the quoted form of true.
+	if strings.HasPrefix(f.Value, `"`) || strings.HasSuffix(f.Value, `"`) {
+		return strconv.Quote(f.Value)
 	}
 	switch f.Value {
 	case "true", "false", "null":
