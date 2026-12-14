@@ -8612,6 +8612,28 @@ class TaskFilesTest(unittest.TestCase):
         self.assertEqual([Path(line.split(" ", 1)[1]).parent for line in lines[:-1]], [self.task_dir] * 2)
         self.assertNotIn("text_file", ur.SLICES_NEXT_STEP_FORMAT)
 
+    def test_a_run_over_one_calls_width_splits_its_delegate_calls(self):
+        # lapis2002 on #9068: 17 clusters were told to call once with 17
+        # tasks, which every install refuses. Over the gateway's built
+        # maximum width the step asks for consecutive calls of at most that
+        # many; at or under it the single call stands unchanged.
+        gateway = (Path(__file__).resolve().parents[5] / "a2a/gateway/config.go").read_text()
+        self.assertIn(f"const delegationWidthBuiltMax = {ur.DELEGATE_WIDTH_BUILT_MAX}\n", gateway)
+        self.saved_runs(1)
+        targets = [f"{PROJECT}/{LOCATION}/c{i:02d}" for i in range(17)]
+        for task_files, fmt in ((True, ur.TASK_FILES_NEXT_STEP_FORMAT), (False, ur.SLICES_NEXT_STEP_FORMAT)):
+            with self.subTest(task_files=task_files):
+                code, lines = self.run_slices(*targets, task_files=task_files)
+                self.assertEqual(code, 0)
+                self.assertEqual(len(lines), 18)
+                step = lines[-1]
+                self.assertTrue(step.startswith(ur.SLICES_NEXT_STEP_PREFIX))
+                self.assertNotIn("once", step)
+                for part in ("2 times", "one call after another", "at most 10 of the 17 cluster tasks", "in the order of the lines above", "Read nothing and run nothing else until every result is in"):
+                    self.assertIn(part, step)
+                self.assertEqual(ur.next_step_text(fmt, 10), fmt.format(count=10))
+                self.assertIn("3 times", ur.next_step_text(fmt, 21))
+
     def test_an_empty_task_directory_name_is_the_inline_form(self):
         self.saved_runs(1)
         out = io.StringIO()

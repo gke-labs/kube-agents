@@ -227,8 +227,13 @@ func readDelegateTaskFile(dir, path string) (string, error) {
 		return "", fmt.Errorf(refuseTaskFileOpen, name, err)
 	}
 	// One link: a hard link the turn made to some other file of the
-	// worker's, a child's result or a credential on the same mount, is
-	// refused rather than forwarded as a task.
+	// worker's on this mount, such as a child's result, is refused rather
+	// than forwarded as a task. A file the turn moved in with rename keeps
+	// its one link and is read: it is still the worker's own regular file on
+	// this mount, read up to lib.DelegateTextCap of UTF-8, which is text the
+	// turn could have put in the call itself. A credential mounted from a
+	// Secret is on a mount of its own, which neither a link nor a rename
+	// crosses.
 	if st.Mode&unix.S_IFMT != unix.S_IFREG || int(st.Uid) != os.Geteuid() || st.Nlink != 1 {
 		return "", fmt.Errorf(refuseTaskFileKind, name)
 	}

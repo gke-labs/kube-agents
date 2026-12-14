@@ -7801,6 +7801,33 @@ TASK_FILES_NEXT_STEP_FORMAT = (
     "with no text, and its project, location and cluster parameters that line's cluster's. "
     "Read nothing and run nothing else until every result is in; the findings-document reference is for after the merge."
 )
+# The most tasks one delegate call can carry on any install: the gateway's
+# A2A_DELEGATION_WIDTH_MAX accepts at most 10 (a2a/gateway/config.go,
+# delegationWidthBuiltMax), and a batch over the conversation's width is
+# refused whole. A run over it can't delegate in one call, so its next step
+# splits the tasks into calls of at most this many, one after another; at or
+# under it the step stays the single call.
+DELEGATE_WIDTH_BUILT_MAX = 10
+NEXT_STEP_ONE_CALL = "Call the delegate tool once, with {count} cluster task(s), "
+NEXT_STEP_SPLIT_CALLS = (
+    "Call the delegate tool {calls} times, one call after another, each waiting for its results before the next, "
+    "with at most {width} of the {count} cluster tasks in each (one call refuses more; if the tool's description "
+    "names a lower limit, use that and make more calls), in the order of the lines above, "
+)
+
+
+def next_step_text(fmt: str, count: int) -> str:
+    """The NEXT STEP line for count tasks: fmt as it is when one call can
+    carry them all, and with its single call replaced by consecutive calls
+    of at most DELEGATE_WIDTH_BUILT_MAX when it can't."""
+    text = fmt.format(count=count)
+    if count <= DELEGATE_WIDTH_BUILT_MAX:
+        return text
+    calls = -(-count // DELEGATE_WIDTH_BUILT_MAX)
+    return text.replace(NEXT_STEP_ONE_CALL.format(count=count),
+                        NEXT_STEP_SPLIT_CALLS.format(calls=calls, width=DELEGATE_WIDTH_BUILT_MAX, count=count), 1)
+
+
 TASK_TEXT_OVER_CAP_TEXT = "{target}: its task text is {size} bytes, over the delegation cap of {cap}; no task file was written for any cluster"
 TASK_DIR_UNUSABLE_TEXT = "the delegate task directory {dir} can't be used: {error}"
 REVIEW_TARGET = re.compile(r"\A[a-z][a-z0-9-]*/[a-z0-9-]+/[a-z][a-z0-9-]*\Z")
@@ -8452,7 +8479,7 @@ def _main_slices(args: argparse.Namespace) -> int:
     # The parent's next step, last in its context (#8843): a parent that
     # read the prompt's order turns ago still opened a skill reference here
     # instead of delegating.
-    print(SLICES_NEXT_STEP_FORMAT.format(count=len(args.slices)))
+    print(next_step_text(SLICES_NEXT_STEP_FORMAT, len(args.slices)))
     return 0
 
 
@@ -8469,7 +8496,7 @@ def _print_task_files(args: argparse.Namespace, ledger: dict, guards: dict, task
         return EXIT_USAGE
     for (target, _), path in zip(texts, paths):
         print(f"{target} {path}")
-    print(TASK_FILES_NEXT_STEP_FORMAT.format(count=len(paths)))
+    print(next_step_text(TASK_FILES_NEXT_STEP_FORMAT, len(paths)))
     return 0
 
 
