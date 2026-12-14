@@ -405,6 +405,8 @@ func TestScrubStillReadsAfterAMarkerOutsideATable(t *testing.T) {
 		"  NAME    TOKEN        POD\n    app-a   [REDACTED]   " + pod:                                                                                        "  NAME    TOKEN        POD\n    app-a   [REDACTED]   " + r,
 		"1.      TOKEN        POD\napp-a   [REDACTED]   " + pod:                                                                                              "1.      TOKEN        POD\napp-a   [REDACTED]   " + r,
 		"[REDACTED]   TOKEN        POD\napp-a        [REDACTED]   " + pod:                                                                                    "[REDACTED]   TOKEN        POD\napp-a        [REDACTED]   " + r,
+		"app-a   x-1          " + pod + "\nUSER    PASSWORD     POD\nadmin   [REDACTED]   " + pod:                                                            "app-a   x-1          " + pod + "\nUSER    PASSWORD     POD\nadmin   [REDACTED]   " + r,
+		"NAME    DATA         POD\napp-a   x-1          " + pod + "\nUSER    PASSWORD     POD\nadmin   [REDACTED]   " + pod:                                  "NAME    DATA         POD\napp-a   x-1          " + pod + "\nUSER    PASSWORD     POD\nadmin   [REDACTED]   " + r,
 		"The password is [REDACTED] " + pod + " restarted.":                                                                                                  "The password is [REDACTED] " + r + " restarted.",
 	}
 	checkMarkerRows(t, rows)
