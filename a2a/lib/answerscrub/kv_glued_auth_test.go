@@ -160,3 +160,23 @@ func TestGluedAuthorizationLongCredentialAndWideByte(t *testing.T) {
 		t.Errorf("redactLastStep left a piece of a long credential: %q", got[:80])
 	}
 }
+
+// With a short credential in the text, a JWT part's piece longer than it is
+// still taken in whole: the credential run's bound cuts it short, so that
+// run is not its piece.
+func TestGluedAuthorizationShortCredentialLeavesJWTPiecesWhole(t *testing.T) {
+	j1 := "eyJ" + strings.Repeat("A", 12) + "." + strings.Repeat("B", 12) + ".Q"
+	j2h := "eyJ" + strings.Repeat("C", 12) + "."
+	in := "x password=hunter2SYNTHvalueAuthorization: Basic Zq7SyX y " + j1 + j2h + "DDDDDDDDDDAKIAQQQQQQQQQQQQQQzz.SIGNATUREsynth9 end"
+	out := ScrubInline(in)
+	for _, kept := range []string{"Zq7SyX", "DDDD", "SIGNATURE"} {
+		if strings.Contains(out, kept) {
+			t.Errorf("ScrubInline(%q) = %q, keeps %q", in, out, kept)
+		}
+	}
+	// One pass of the step, no second read to catch what it leaves.
+	got := redactLastStep("x ."+strings.Repeat("D", 10)+Redacted+" end", lastStepTexts{parts: []string{strings.Repeat("D", 10) + "AKIAzz"}, creds: []string{"Zq7SyX"}})
+	if want := "x ." + Redacted + " end"; got != want {
+		t.Errorf("redactLastStep = %q, want %q", got, want)
+	}
+}
