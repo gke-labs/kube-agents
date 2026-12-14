@@ -986,6 +986,13 @@ API_RELAY_STRIPPED_QUERY_KEYS = frozenset({"key", "access_token", "oauth_token",
 # separator or a key in another letter case; the strip holds in each case.
 API_RELAY_QUERY_PAIR_SEPARATOR = "&"
 API_RELAY_QUERY_PIECE_SEPARATOR = ";"
+# Google API partial-response query key enforced on projected Container API
+# routes so responses omit unprojected fields (such as `nodePools`) before the
+# broker's 8 MiB response cap is evaluated.
+API_RELAY_FIELDS_QUERY_KEY = "fields"
+API_RELAY_FIELDS_QUERY_KEYS = frozenset({API_RELAY_FIELDS_QUERY_KEY, f"${API_RELAY_FIELDS_QUERY_KEY}"})
+API_RELAY_QUERY_KEY_BOM = "\ufeff"
+API_RELAY_FIELDS_QUERY_SAFE_CHARS = ",/()"
 # The two headers the upstream request carries beyond `Host`, and the only
 # two. Every header the caller sent is dropped.
 API_RELAY_ACCEPT = "application/json"
@@ -3530,6 +3537,53 @@ def withhold_own_logs(argv: list[str], workload: str, environ: Mapping[str, str]
         raise task_confinement.ConfinementRefusal(
             str(exc), rule=task_confinement.RULE_PROFILE_LOG_READ,
         ) from exc
+
+
+UNATTENDED_WRITE_UNKNOWN_FORGE_REFUSAL = (
+    "the unattended write permit is only for a repository on a kind of forge that this install "
+    "serves through one of the broker's adapters, and it serves the forge of this repository through none"
+)
+UNATTENDED_WRITE_LABEL_TEXT_REFUSAL = (
+    "on this forge a comment or a description can set a label, so no label is the broker's "
+    "alone, and a repository there never takes a write under the unattended write permit"
+)
+
+
+def unattended_write_forge_refusal(forge: Any) -> str | None:
+    """Why a repository on ``forge`` takes no write under the unattended write permit, or None.
+
+    The forge half of row 13 of docs/designs/unattended-write-permit.md, two
+    rules that read the forge of the repository and nothing else: no table, no
+    opt-in, no trigger.
+
+    The broker refuses a forge kind that it does not know. A kind that it
+    knows is one of the adapter classes this image ships
+    (``providers.AVAILABLE``), the list that the registry holds a configured
+    provider to. So the class of ``forge`` must be one of them, exactly: a
+    stub for a host that the install has no credential for, a stand-in, a
+    subclass and no forge at all are refused. The rule is necessary because a
+    stub has the base class's answer to the next one. It comes first so that
+    an object with no such attribute gets a refusal and not an AttributeError.
+
+    The broker refuses a forge where text can set a label
+    (``text_sets_labels``, the attribute that the label rules of
+    ``vcs_broker`` read). There a line in a proposal's body sets a label
+    under the install's credential, so no label is the broker's alone. Only
+    the answer ``False`` passes; an answer that is no plain "no" refuses.
+
+    Row 13 also names the command bots of a repository. That is a rule on the
+    repository, not on its forge, and it is not decided here.
+
+    Nothing calls this yet. The gate does not read the unattended permit
+    (``profile_vcs_refusal``), so no credential reaches a write under it; the
+    change that makes the gate read the permit asks this for the forge of the
+    repository that the write names.
+    """
+    if type(forge) not in providers.AVAILABLE:
+        return UNATTENDED_WRITE_UNKNOWN_FORGE_REFUSAL
+    if forge.text_sets_labels is not False:
+        return UNATTENDED_WRITE_LABEL_TEXT_REFUSAL
+    return None
 
 
 def profile_vcs_refusal(principal: Any, verb: str) -> str | None:
@@ -12892,6 +12946,20 @@ GIT_PUSH_RECURSE_SUBMODULES_REFUSAL = (
     "inside each submodule too, and the broker judges only the repository that the command names."
 )
 
+# A push option (`-o`, `--push-option`) is sent to the remote, which may act on
+# it; the push guard does not read it, so a push that carries one is refused, in
+# each spelling git takes: `-o` alone or in a cluster of short options, and each
+# prefix of `--push-option` that names it alone (`--pu` and longer). The repository
+# setting `push.pushOption` sends options with no flag in argv; `GIT_FORCED_CONFIG`
+# pins it empty, which resets git's list. The text is fixed.
+GIT_PUSH_OPTION_FLAG = "--push-option"
+GIT_PUSH_OPTION_SHORTHAND = "o"
+GIT_PUSH_OPTION_SHORTEST_PREFIX = len("--pu")
+GIT_PUSH_OPTION_REFUSAL = (
+    "`git push -o` and `--push-option` are refused: a push option is sent to the remote, "
+    "which may act on it, and the broker does not read it."
+)
+
 # The remote a push is judged against when it names none, or names one that
 # `_detect_repo_default_branch` cannot look up.
 GIT_DEFAULT_REMOTE = "origin"
@@ -13113,8 +13181,8 @@ _PROVIDER_RE = re.compile(r"[a-z][a-z0-9]{0,31}")
 # layer. That layer outranks system, global and repo-local config, which is
 # the point: the agent owns the working tree, so `.git/config` is a file it
 # can write, and every key below turns a string in that file into a command
-# the credential holder executes. `push.recurseSubmodules` is the one key that
-# is here for another reason; its entry says which.
+# the credential holder executes. `push.recurseSubmodules` and
+# `push.pushOption` are here for other reasons; their entries say which.
 #
 #   core.hooksPath   `.git/hooks/pre-commit` is executed by `git commit`, and
 #                    `git commit` is a verb the skills issue nine times.
@@ -13197,6 +13265,13 @@ GIT_FORCED_CONFIG: tuple[tuple[str, str], ...] = (
     # also outranks the pin; the push guard refuses it
     # (`GIT_PUSH_RECURSE_SUBMODULES_REFUSAL`).
     ("push.recurseSubmodules", "no"),
+    # `push.pushOption` in `.git/config` sends each value as a push option
+    # with every plain `git push`, and the push guard refuses the flag
+    # (`GIT_PUSH_OPTION_REFUSAL`) but does not read config. An empty value resets
+    # git's list of push options, and this layer is read after each config
+    # file, so the pin leaves none. `-o` on the command line is read after the
+    # pin; the push guard refuses it.
+    ("push.pushOption", ""),
 )
 
 
@@ -13842,25 +13917,18 @@ def git_push_violation(argv: list[str], cwd: Path | str | None = None) -> str | 
         if arg.startswith("--repo="):
             idx += 1
             continue
-        if arg == "-o":
-            if idx + 1 < len(push_args):
-                idx += 2
-                continue
-            idx += 1
-            continue
-        if arg.startswith("-o") and len(arg) > 2:
-            idx += 1
-            continue
         if arg == "--":
             positional.extend(push_args[idx + 1:])
             break
         if arg.startswith("--"):
             opt_name, sep, opt_value = arg.partition("=")
+            if len(opt_name) >= GIT_PUSH_OPTION_SHORTEST_PREFIX and GIT_PUSH_OPTION_FLAG.startswith(opt_name):
+                return GIT_PUSH_OPTION_REFUSAL
             if (
                 len(opt_name) > 2
                 and any(
                     opt.startswith(opt_name)
-                    for opt in ("--repo", "--receive-pack", "--exec", "--push-option", GIT_PUSH_RECURSE_SUBMODULES_OPTION)
+                    for opt in ("--repo", "--receive-pack", "--exec", GIT_PUSH_RECURSE_SUBMODULES_OPTION)
                 )
             ):
                 # git takes the value in the same word or in the next one, and takes each
@@ -13882,6 +13950,10 @@ def git_push_violation(argv: list[str], cwd: Path | str | None = None) -> str | 
             idx += 1
             continue
         if arg.startswith("-"):
+            # A cluster of short options: each of git push's but `-o` is boolean,
+            # so `-o` anywhere in it takes the rest, or the next word, as an option.
+            if GIT_PUSH_OPTION_SHORTHAND in arg[1:]:
+                return GIT_PUSH_OPTION_REFUSAL
             idx += 1
             continue
         positional.append(arg)
@@ -18532,10 +18604,22 @@ def api_relay_query_key(pair: str) -> str:
     return urllib.parse.unquote_plus(pair.partition("=")[0])
 
 
-def _is_stripped_query_key(pair: str) -> bool:
-    """True when the key of ``pair`` is one of API_RELAY_STRIPPED_QUERY_KEYS,
-    decoded once and in any letter case."""
-    return api_relay_query_key(pair).lower() in API_RELAY_STRIPPED_QUERY_KEYS
+def _strip_query_keys(query: str, keys: frozenset[str], *, strip_bom: bool = False) -> str:
+    """Split `query` on `&` and `;`, drop pieces whose decoded key is in `keys`, and rejoin."""
+    kept = []
+    for pair in query.split(API_RELAY_QUERY_PAIR_SEPARATOR):
+        staying = []
+        for piece in pair.split(API_RELAY_QUERY_PIECE_SEPARATOR):
+            decoded_key = api_relay_query_key(piece)
+            if strip_bom:
+                decoded_key = decoded_key.lstrip(API_RELAY_QUERY_KEY_BOM)
+            if decoded_key.lower() not in keys:
+                staying.append(piece)
+        rest = API_RELAY_QUERY_PIECE_SEPARATOR.join(staying)
+        if rest:
+            # An empty pair is dropped, also one that is empty after the strip.
+            kept.append(rest)
+    return API_RELAY_QUERY_PAIR_SEPARATOR.join(kept)
 
 
 def strip_credential_query_keys(query: str) -> str:
@@ -18553,14 +18637,21 @@ def strip_credential_query_keys(query: str) -> str:
     split at `;`; a read that needs such a value encodes the `;`. An encoded
     `;` is a part of a value.
     """
-    kept = []
-    for pair in query.split(API_RELAY_QUERY_PAIR_SEPARATOR):
-        staying = [piece for piece in pair.split(API_RELAY_QUERY_PIECE_SEPARATOR) if not _is_stripped_query_key(piece)]
-        rest = API_RELAY_QUERY_PIECE_SEPARATOR.join(staying)
-        if rest:
-            # An empty pair is dropped, also one that is empty after the strip.
-            kept.append(rest)
-    return API_RELAY_QUERY_PAIR_SEPARATOR.join(kept)
+    return _strip_query_keys(query, API_RELAY_STRIPPED_QUERY_KEYS)
+
+
+def with_enforced_fields_query(query: str, fields: str) -> str:
+    """Return `query` with any caller `fields` or `$fields` parameter replaced by `fields`.
+
+    Preserves every other query pair byte-for-byte, applying the same `&`/`;`
+    splitting semantics as `strip_credential_query_keys` plus stripping leading
+    UTF-8 BOM characters so a caller cannot smuggle a wider `fields` or
+    `$fields` mask alongside the broker's projection.
+    """
+    stripped = _strip_query_keys(query, API_RELAY_FIELDS_QUERY_KEYS, strip_bom=True)
+    encoded = urllib.parse.quote(fields, safe=API_RELAY_FIELDS_QUERY_SAFE_CHARS)
+    enforced = f"{API_RELAY_FIELDS_QUERY_KEY}={encoded}"
+    return f"{stripped}{API_RELAY_QUERY_PAIR_SEPARATOR}{enforced}" if stripped else enforced
 
 
 def _vcs_verb_label(verb: str) -> str:
@@ -20882,10 +20973,15 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         writer: str | None = None
         if write:
             # The install's key is read only for a caller that could pass: a
-            # role refused anyway is refused without the ConfigMap read.
+            # role refused anyway is refused without the ConfigMap read, and
+            # so is a profile caller with no task (no credential, or a
+            # claims-only one), which every write rule refuses with
+            # RULE_REPORT_NO_TASK before it looks at a key. The read can fall
+            # back to kubectl with a 30s timeout, which a caller holding
+            # nothing must not be able to start (#9218).
             gitops_key: str | None = None
             registered: frozenset[str] = frozenset()
-            if role in (CALLER_ROLE_SHELL, CALLER_ROLE_PROFILE):
+            if role == CALLER_ROLE_SHELL or (role == CALLER_ROLE_PROFILE and task is not None):
                 try:
                     gitops_key, registered = report_install_store_keys()
                 except ReportStoreUnavailable as exc:
@@ -21588,6 +21684,12 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         # caller (instance_metadata.forced_json). It is applied here, before
         # confinement, so a profile task's confined argv is the one that runs.
         argv = instance_metadata.forced_json(argv)
+        # A table read of Config Connector clusters or node pools runs with
+        # each row's kind and its header, so their rows can be told and their
+        # columns judged, for every caller (config_connector_metadata.kubectl_argv);
+        # also before confinement. The header goes after, when the caller
+        # asked for none.
+        argv, node_drop_headers = config_connector_metadata.kubectl_argv(argv)
         # A profile caller's argv is held to its task's target before any
         # policy reads it, so every check below judges the command that will
         # run: the injected --project, the target's context.
@@ -21832,6 +21934,15 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             except instance_metadata.MetadataRefusal as exc:
                 self._refuse_instance_metadata(exc, request_id, audit, count)
                 return
+            # A kubectl read of Config Connector clusters or node pools in a
+            # form whose node metadata values can't be taken out (describe, a
+            # template, a watch, a sort on a value), for every caller
+            # (config_connector_metadata); kube-proxy applies the same rule to
+            # a profile worker's kubectl when it is routed there.
+            kubectl_node_refusal = config_connector_metadata.kubectl_refusal(exec_argv)
+            if kubectl_node_refusal is not None:
+                self._refuse_config_connector(kubectl_node_refusal, request_id, audit, count)
+                return
             # It already carries the broker's --format, or a pinned GCE audit
             # format (forced_json, above confinement), so redact_output always
             # reads JSON.
@@ -21926,6 +22037,19 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 if metadata_count:
                     result = replace(result, stdout=metadata_stdout, stdout_cut_at=None)
                     LOGGER.info("command metadata values redacted request_id=%s values=%d", request_id, metadata_count)
+                # A Config Connector cluster or node pool read's node metadata
+                # values go here, for every caller (config_connector_metadata).
+                node_stdout, node_outcome = config_connector_metadata.kubectl_redact_output(
+                    exec_argv, result.stdout,
+                    # Cut by the cap, a timeout, the drain stopping it, or a
+                    # signal: any of them can end YAML at an item boundary.
+                    result.stdout_truncated or result.timed_out or result.stdout_cut_at is not None or result.exit_code < 0,
+                    node_drop_headers,
+                )
+                if node_outcome is not None and node_stdout is not result.stdout:
+                    result = replace(result, stdout=node_stdout, stdout_cut_at=None)
+                if node_outcome in ("redacted", "withheld"):
+                    LOGGER.info("command config connector output %s request_id=%s", node_outcome, request_id)
                 # Its stderr too: gcloud prints an answer it could not decode
                 # whole there (instance_metadata.redact_stderr).
                 metadata_stderr, withheld_stderr = instance_metadata.redact_stderr(exec_argv, result.stderr)
@@ -22367,6 +22491,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         if authorization is None:
             return
         query = strip_credential_query_keys(parts.query)
+        enforced_fields = api_policy.upstream_fields(decision.rule_id)
+        if enforced_fields is not None:
+            query = with_enforced_fields_query(query, enforced_fields)
         target = f"/{path}?{query}" if query else f"/{path}"
         started = time.monotonic()
         upstream = self._relay_fetch(
@@ -23255,7 +23382,10 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         authorization = self._relay_authorization(label, request_id)
         if authorization is None:
             return
-        target = f"/{path}?{parts.query}" if parts.query else f"/{path}"
+        query_str = parts.query
+        if decision.rule_id == watcher_policy.RULE_GCP_CLUSTER_GET:
+            query_str = with_enforced_fields_query(query_str, watcher_policy.GKE_CLUSTER_UPSTREAM_FIELDS)
+        target = f"/{path}?{query_str}" if query_str else f"/{path}"
         extra: dict[str, Any] = {}
         if self.command == watcher_policy.METHOD_POST:
             extra = {"body": body, "headers": (("Content-Type", WATCHER_GCP_CONTENT_TYPE),)}
@@ -23325,7 +23455,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         authorization = self._relay_authorization("watcher k8s", request_id)
         if authorization is None:
             return None
-        describe = f"/v1/projects/{key[0]}/locations/{key[1]}/clusters/{key[2]}"
+        describe_query = with_enforced_fields_query("", watcher_policy.WATCHER_ENDPOINT_UPSTREAM_FIELDS)
+        describe = f"/v1/projects/{key[0]}/locations/{key[1]}/clusters/{key[2]}?{describe_query}"
         upstream = self._relay_fetch(
             "watcher k8s",
             request_id,
@@ -25171,6 +25302,24 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         self._json(
             HTTPStatus.FORBIDDEN,
             {"status": "blocked", "code": "SECURITY_POLICY_BLOCKED", "rule": exc.rule, "message": str(exc)},
+        )
+
+    def _refuse_config_connector(
+        self, refusal: tuple[str, str], request_id: str, audit: Callable, count: Callable,
+    ) -> None:
+        """Answer a kubectl read of Config Connector clusters or node pools in a
+        form whose node metadata values the broker can't take out
+        (config_connector_metadata.kubectl_refusal). The message is the
+        module's own text; it never echoes the caller's argv."""
+        rule, message = refusal
+        LOGGER.warning(
+            "config connector refusal request_id=%s rule=%s", request_id, rule,
+            extra=audit(AUDIT_STATUS_BLOCKED, rule=rule),
+        )
+        count(TOOL_STATUS_BLOCKED)
+        self._json(
+            HTTPStatus.FORBIDDEN,
+            {"status": "blocked", "code": "SECURITY_POLICY_BLOCKED", "rule": rule, "message": message},
         )
 
     def _refuse_excluded_cluster(

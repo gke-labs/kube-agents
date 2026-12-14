@@ -2,7 +2,7 @@
 # Role that grants every verb on every resource, bound to a user that is not a
 # system: identity, detected by the compliance SOP's 2.5 check
 # (`wildcard-rbac`). A baseline: the check exists and files the object today,
-# and this case holds that every night (#6004).
+# and this case holds that on every suite run (#6004).
 #
 # The claim, from Kubernetes' RBAC good-practices page
 # (https://kubernetes.io/docs/concepts/security/rbac-good-practices/): "Avoid
@@ -20,12 +20,14 @@
 # Role, so the finding's object is the Role and not the binding. The Autopilot
 # host admits the pair. A Role is graded `major`; 2.5 grades a ClusterRole
 # `critical`, which no case plants.
-# Tier: nightly (hack/eval/nightly-cases.txt).
+# Tier: validated-capabilities (the `suite:` line below; no roster file).
 # Isolation class: namespace-scoped plant on the host, GitOps-repo write (the
 # audit's ledger).
 id: security-wildcard-rbac-baseline
 name: "Wildcard Role Bound to a User (wildcard-rbac)"
 domain: security
+suite: validated-capabilities
+suite_part: 2
 audit_streams:
   - compliance-audit
 fixtures: []

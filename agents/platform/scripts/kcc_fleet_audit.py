@@ -8,7 +8,9 @@ schema bloat over the credential proxy's 8 MiB per-stream output cap, 4 MiB when
 scope (`Cluster` vs `Namespaced`), and queries active custom resources in parallel
 chunked `kubectl get ... -o jsonpath=...` batches (`BATCH_CHUNK_SIZE = 35`,
 `MAX_PARALLEL_WORKERS = 4`) instead of issuing up to 233 sequential per-CRD RPCs or
-streaming full `.spec` / `managedFields` payloads across the proxy. Automatically falls
+streaming full `.spec` / `managedFields` payloads across the proxy. `ContainerCluster`
+and `ContainerNodePool` are read alone as JSON instead, which the credential broker's
+`kubectl` can redact. Automatically falls
 back to per-CRD reads if a batch fails or hits credential-proxy output truncation, fails
 closed (`CLEAN_AUDIT_STOP: NO`) whenever any CRD cannot be read, and summarizes KCC
 operator health (`ConfigConnector`, `ConfigConnectorContext`) and managed resource
@@ -72,6 +74,22 @@ KCC_OBJECT_JSONPATH = (
     '{.spec.mode}{"\\x1e"}{end}'
 )
 NAMESPACE_CHECK_JSONPATH = "jsonpath={.metadata.name}"
+# Config Connector's GKE cluster and node pool kinds are read apart from the batches, each
+# alone and as JSON: the credential broker's `kubectl` refuses a JSONPath read of these two,
+# because it can't apply its redaction to one, and redacts a JSON read
+# (docs/designs/config-connector-node-metadata.md). `parse_json_kcc_items` takes the same
+# six fields from it that `KCC_OBJECT_JSONPATH` projects. Each read is one kind, paged, and
+# the argv is a constant so `scripts/check_cluster_reads.py` can read it.
+CONTAINER_CLUSTERS_CRD = "containerclusters.container.cnrm.cloud.google.com"
+CONTAINER_NODE_POOLS_CRD = "containernodepools.container.cnrm.cloud.google.com"
+JSON_READ_ALL_NAMESPACES_CMDS: dict[str, tuple[str, ...]] = {
+    CONTAINER_CLUSTERS_CRD: (
+        "kubectl", "get", CONTAINER_CLUSTERS_CRD, "-A", "--chunk-size=500", "-o", "json",
+    ),
+    CONTAINER_NODE_POOLS_CRD: (
+        "kubectl", "get", CONTAINER_NODE_POOLS_CRD, "-A", "--chunk-size=500", "-o", "json",
+    ),
+}
 
 # Batching tuning: 35 CRDs per `kubectl get crd1,crd2,...` reduces ~233 KCC CRDs to 8 RPCs
 # across 4 worker threads (~3-5s total). MAX_PARALLEL_WORKERS matches collect.py's 4-slot
@@ -244,10 +262,64 @@ def parse_projected_kcc_items(stdout: str) -> tuple[int, list[dict], str]:
     return 0, items, ""
 
 
+def parse_json_kcc_items(stdout: str) -> tuple[int, list[dict], str]:
+    """Parse a `kubectl get ... -o json` list into the item dicts `parse_projected_kcc_items` builds.
+
+    The same six fields, judged the same way: an item with no kind or name, a
+    generation that isn't an integer, or a `.status` that isn't an object fails
+    the read. A `.spec.mode` that isn't a string is kept as the compact JSON
+    the JSONPath printer would print.
+    """
+    try:
+        doc = json.loads(stdout)
+    except Exception as exc:
+        return 1, [], f"invalid JSON from kubectl ({exc})"
+    if not isinstance(doc, dict) or not isinstance(doc.get("items"), list):
+        return 1, [], "kubectl JSON with no items list"
+
+    items: list[dict] = []
+    for obj in doc["items"]:
+        if not isinstance(obj, dict):
+            return 1, [], "kubectl JSON item that isn't an object"
+        meta = obj.get("metadata")
+        meta = meta if isinstance(meta, dict) else {}
+        kind_raw, name_raw = obj.get("kind"), meta.get("name")
+        if not (isinstance(kind_raw, str) and kind_raw and isinstance(name_raw, str) and name_raw):
+            return 1, [], "projected kubectl item missing kind or metadata.name"
+
+        metadata: dict[str, object] = {"name": name_raw}
+        ns_raw = meta.get("namespace")
+        if isinstance(ns_raw, str) and ns_raw:
+            metadata["namespace"] = ns_raw
+        gen_raw = meta.get("generation")
+        if gen_raw is not None:
+            if isinstance(gen_raw, bool) or not isinstance(gen_raw, int):
+                return 1, [], f"invalid metadata.generation {gen_raw!r} from kubectl"
+            metadata["generation"] = gen_raw
+
+        status_raw = obj.get("status")
+        if status_raw is not None and not isinstance(status_raw, dict):
+            return 1, [], "unexpected non-object .status JSON from kubectl"
+
+        item: dict[str, object] = {
+            "kind": kind_raw,
+            "metadata": metadata,
+            "status": status_raw or {},
+        }
+        spec = obj.get("spec")
+        mode = spec.get("mode") if isinstance(spec, dict) else None
+        if mode is not None and mode != "":
+            item["spec"] = {"mode": mode if isinstance(mode, str) else json.dumps(mode, separators=(",", ":"))}
+        items.append(item)
+
+    return 0, items, ""
+
+
 def run_kubectl_projected(
     cmd: list[str],
     env: dict[str, str],
     timeout: float = KUBECTL_TIMEOUT_SECONDS,
+    parse: Callable[[str], tuple[int, list[dict], str]] = parse_projected_kcc_items,
 ) -> tuple[int, list[dict], str]:
     if timeout <= 0:
         return 1, [], BUDGET_EXHAUSTED_ERROR
@@ -265,7 +337,7 @@ def run_kubectl_projected(
             stderr_msg = res.stderr.strip()
             if PROXY_TRUNCATED_MARKER in stderr_msg.lower():
                 return 1, [], stderr_msg
-            parse_code, parsed_items, parse_err = parse_projected_kcc_items(res.stdout)
+            parse_code, parsed_items, parse_err = parse(res.stdout)
             if parse_code == 0:
                 return 0, parsed_items, ""
             err_text = f"{stderr_msg} ({parse_err})" if stderr_msg else parse_err
@@ -286,10 +358,11 @@ def _run_bounded_kubectl_projected(
     env: dict[str, str],
     deadline: float,
     monotonic_fn: Callable[[], float],
+    parse: Callable[[str], tuple[int, list[dict], str]] = parse_projected_kcc_items,
 ) -> tuple[int, list[dict], str]:
     """Compute remaining wall-clock budget at worker execution start rather than queue submission."""
     timeout = min(float(KUBECTL_TIMEOUT_SECONDS), deadline - monotonic_fn())
-    return run_kubectl_projected(cmd, env, timeout=timeout)
+    return run_kubectl_projected(cmd, env, timeout=timeout, parse=parse)
 
 
 def discover_kcc_crds(
@@ -341,6 +414,13 @@ def _build_get_cmd(crd_names: list[str], scope: str, namespace: str | None) -> l
     return ["kubectl", "get", joined, "-A", "-o", KCC_OBJECT_JSONPATH]
 
 
+def _build_json_get_cmd(crd_name: str, namespace: str | None) -> list[str]:
+    """The JSON read of one of `JSON_READ_ALL_NAMESPACES_CMDS`' kinds."""
+    if namespace is not None:
+        return ["kubectl", "get", crd_name, f"--namespace={namespace}", "-o", "json"]
+    return list(JSON_READ_ALL_NAMESPACES_CMDS[crd_name])
+
+
 def collect_kcc_objects(
     crd_scopes: dict[str, str],
     env: dict[str, str],
@@ -350,22 +430,31 @@ def collect_kcc_objects(
     monotonic_fn: Callable[[], float],
     chunk_size: int = BATCH_CHUNK_SIZE,
 ) -> tuple[list[dict], dict[str, str]]:
-    """Query all served KCC CRDs in parallel batches, retrying failed batches per-CRD."""
-    cluster_crds = sorted(c for c, s in crd_scopes.items() if s == CRD_SCOPE_CLUSTER)
-    namespaced_crds = sorted(c for c, s in crd_scopes.items() if s != CRD_SCOPE_CLUSTER)
+    """Query all served KCC CRDs in parallel batches, retrying failed batches per-CRD.
+
+    The kinds in `JSON_READ_ALL_NAMESPACES_CMDS` are read alone, as JSON, and
+    never batched; a failed one is unread, as a failed single-CRD batch is.
+    """
+    json_crds = sorted(c for c in crd_scopes if c in JSON_READ_ALL_NAMESPACES_CMDS)
+    cluster_crds = sorted(
+        c for c, s in crd_scopes.items() if s == CRD_SCOPE_CLUSTER and c not in JSON_READ_ALL_NAMESPACES_CMDS
+    )
+    namespaced_crds = sorted(
+        c for c, s in crd_scopes.items() if s != CRD_SCOPE_CLUSTER and c not in JSON_READ_ALL_NAMESPACES_CMDS
+    )
 
     batches: list[tuple[str, list[str]]] = [
         *((CRD_SCOPE_CLUSTER, chunk) for chunk in _chunk_list(cluster_crds, chunk_size)),
         *((CRD_SCOPE_NAMESPACED, chunk) for chunk in _chunk_list(namespaced_crds, chunk_size)),
     ]
-    if not batches:
+    if not batches and not json_crds:
         return [], {}
 
     items: list[dict] = []
     failed_singletons: list[tuple[str, str]] = []
     retry_candidates: list[tuple[str, str]] = []
 
-    workers = min(MAX_PARALLEL_WORKERS, len(batches))
+    workers = min(MAX_PARALLEL_WORKERS, len(batches) + len(json_crds))
     with ThreadPoolExecutor(max_workers=workers) as executor:
         future_map = {
             executor.submit(
@@ -377,6 +466,17 @@ def collect_kcc_objects(
             ): (scope, chunk)
             for scope, chunk in batches
         }
+        for crd_name in json_crds:
+            future_map[
+                executor.submit(
+                    _run_bounded_kubectl_projected,
+                    _build_json_get_cmd(crd_name, namespace),
+                    env,
+                    deadline,
+                    monotonic_fn,
+                    parse_json_kcc_items,
+                )
+            ] = (crd_scopes[crd_name], [crd_name])
         for future, (scope, chunk) in future_map.items():
             try:
                 code, batch_items, err = future.result()
