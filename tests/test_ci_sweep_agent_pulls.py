@@ -52,6 +52,8 @@ import urllib.error
 import urllib.parse
 from unittest import mock
 
+from tests.testing import termination_handlers
+
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 _MODULE_PATH = _REPO_ROOT / "hack" / "ci_sweep_agent_pulls.py"
 _AUDIT_REPORT = _REPO_ROOT / "agents" / "platform" / "skills" / "fleet-audit" / "scripts" / "audit_report.py"
@@ -111,7 +113,8 @@ _PAUSES = []
 def setUpModule():
     # The one-second hold and the pacing are real time in production and a
     # recorder here; the tests that assert on them read _PAUSES.
-    global _real_pause, _real_pool_pause
+    global _real_pause, _real_pool_pause, _TERMINATION_HANDLERS
+    _TERMINATION_HANDLERS = termination_handlers.install()
     _real_pause, _real_pool_pause = sweeper.pause, sweeper.boskos_pool.pause
     sweeper.pause = _PAUSES.append
     sweeper.boskos_pool.pause = _PAUSES.append
@@ -119,6 +122,7 @@ def setUpModule():
 
 def tearDownModule():
     sweeper.pause, sweeper.boskos_pool.pause = _real_pause, _real_pool_pause
+    _TERMINATION_HANDLERS.uninstall()
 
 
 class _GitHub:

@@ -57,6 +57,11 @@ import ci_reset_agent_pulls as pulls  # noqa: E402
 import ci_reset_audit_ledgers as ledgers  # noqa: E402
 import ci_sweep_agent_pulls as sweeper  # noqa: E402
 
+# The repository root, for `tests.testing`: a direct run has only this directory on the path.
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+from tests.testing import termination_handlers  # noqa: E402
+
 PATH = "gke-agentic/kube-agents-evals-2-infra"
 PROJECT = "kube-agents-evals-2"
 BOT = "kube-agents-eval-bot"
@@ -67,11 +72,14 @@ _NO_PACING = mock.patch.object(gitlab, "pacer", gitlab.Pacer(0))
 
 
 def setUpModule():
+    global _TERMINATION_HANDLERS
+    _TERMINATION_HANDLERS = termination_handlers.install()
     _NO_PACING.start()
 
 
 def tearDownModule():
     _NO_PACING.stop()
+    _TERMINATION_HANDLERS.uninstall()
 PROJECT_ID = 144080700
 ENC = "gke-agentic%2Fkube-agents-evals-2-infra"
 
@@ -1186,7 +1194,9 @@ class SweepGitLabPassTest(unittest.TestCase):
         report = pathlib.Path(tempfile.mkdtemp()) / "pull-sweep-gitlab.json"
         with mock.patch.object(sweeper, "gitlab_token_expiry", lambda runner, entries=None: ("glpat-pool", entries)), mock.patch.object(sweeper.boskos_pool, "walk", fake_walk), mock.patch.object(
             sweeper.boskos_pool, "reset_stranded", lambda *a: None
-        ), mock.patch.object(sweeper, "sweep_gitlab_project", fake_sweep), mock.patch.object(sweeper, "sweep_repo", mock.Mock(side_effect=AssertionError("GitHub sweep was called"))), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+        ), mock.patch.object(sweeper, "sweep_gitlab_project", fake_sweep), mock.patch.object(sweeper, "sweep_repo", mock.Mock(side_effect=AssertionError("GitHub sweep was called"))), mock.patch.object(
+            sweeper.signal, "signal"
+        ), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             rc = sweeper.main(["--forge", "gitlab", "--pool", "--boskos-server", "http://boskos", "--boskos-owner", "owner", "--report", str(report)])
         self.assertEqual(rc, 0)
         self.assertEqual(seen, [(PROJECT, PATH, "glpat-pool")])

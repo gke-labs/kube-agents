@@ -35,6 +35,8 @@ import unittest
 import urllib.error
 from unittest import mock
 
+from tests.testing import termination_handlers
+
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 _MODULE_PATH = _REPO_ROOT / "hack" / "fleet_reconcile.py"
 
@@ -151,7 +153,8 @@ def setUpModule():
     # boskos_pool holds every lease a second before releasing it (its cache
     # lag); the reconcile's holds last minutes, so nothing here depends on it.
     # The applied.json marker goes through gcloud, which the suite never runs.
-    global _real_pool_pause, _real_gcloud
+    global _real_pool_pause, _real_gcloud, _TERMINATION_HANDLERS
+    _TERMINATION_HANDLERS = termination_handlers.install()
     _real_pool_pause = boskos_pool.pause
     boskos_pool.pause = lambda seconds: None
     _real_gcloud = reconcile.gcloud_runner
@@ -161,6 +164,7 @@ def setUpModule():
 def tearDownModule():
     boskos_pool.pause = _real_pool_pause
     reconcile.gcloud_runner = _real_gcloud
+    _TERMINATION_HANDLERS.uninstall()
 
 
 class _Boskos:
