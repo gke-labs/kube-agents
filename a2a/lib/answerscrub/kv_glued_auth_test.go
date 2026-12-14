@@ -197,6 +197,8 @@ func TestGluedAuthorizationPieceFinder(t *testing.T) {
 		{"abdzz", 0, 3},
 		{"cabdzz", 0, 4},
 		{"zzz", 0, 0},
+		// A mismatch after a partial match falls back, not to zero.
+		{"abcabcab", 5, 0},
 	} {
 		if got := f.headEndingAt(tc.text, 0, len(tc.text)); got != tc.head {
 			t.Errorf("headEndingAt(%q) = %d, want %d", tc.text, got, tc.head)
@@ -204,5 +206,9 @@ func TestGluedAuthorizationPieceFinder(t *testing.T) {
 		if got := f.tailStartingAt(tc.text, 0, len(tc.text)); got != tc.tail {
 			t.Errorf("tailStartingAt(%q) = %d, want %d", tc.text, got, tc.tail)
 		}
+	}
+	// After a whole match the read goes on from the match's own border.
+	if got := newCredentialPieceFinder("abab").headEndingAt("ababa", 0, 5); got != 3 {
+		t.Errorf("headEndingAt(ababa) for abab = %d, want 3", got)
 	}
 }
