@@ -1431,12 +1431,29 @@ func ScrubInline(s string) string {
 	return scrubJoinedJWTsLast(scrubInlineTo(s, nil), lastStepParts(s))
 }
 
-// scrubJoinedJWTsLast redacts the joined JWT parts left in out, a scrub's
-// output (redactJWTJoinedParts). Where that changes out, the rules read it
-// once more, then the parts again: a marker where a part stood can make a
-// rule take the value beside it, and a second scrub must change nothing.
-// The rules only add markers, so this takes nothing back.
+// scrubJoinedJWTsLast is a scrub's last step on out, its output: the joined
+// JWT parts left there (scrubLastStepOf), then the credentials after
+// Authorization keys glued onto a value.
 func scrubJoinedJWTsLast(out string, t lastStepTexts) string {
+	// The joined JWT parts' step first, as it stands on its own; the glued
+	// Authorization credentials' after it, so what it redacts, the rules'
+	// re-read included, stays redacted.
+	out = scrubLastStepOf(out, lastStepTexts{parts: t.parts})
+	if !t.gluedAuth {
+		return out
+	}
+	// With the glued key inside a marker, the auth-scheme rule no longer
+	// leaves the credential to the key-value rule, so the rules read the
+	// text once more whatever the step changed: the auth-scheme rule then
+	// takes the credential with its own grammar (#9536).
+	return redactLastStep(scrubInlineTo(redactLastStep(out, t), nil), t)
+}
+
+// scrubLastStepOf redacts the texts of t left in out (redactLastStep).
+// Where that changes out, the rules read it once more, then the texts
+// again: a marker where a text stood can make a rule take the value beside
+// it, and a second scrub must change nothing.
+func scrubLastStepOf(out string, t lastStepTexts) string {
 	next := redactLastStep(out, t)
 	if next == out {
 		return out
@@ -3527,6 +3544,10 @@ const (
 	// ordinary word can hold. A shorter part is still taken into a marker it
 	// stands against (redactPartPiecesAtMarkers).
 	jwtPartMinWhole = 8
+	// credentialMinWhole is the shortest glued Authorization credential
+	// redacted wherever it stands; a shorter one only where it is a whole
+	// run of credential bytes (redactShortCredentials).
+	credentialMinWhole = 4
 	// lastStepPieceCreds and lastStepPieceWindow bound the credentials, and
 	// the bytes from a marker, that redactPartPiecesAtMarkers reads for a
 	// credential's piece.
@@ -3606,11 +3627,16 @@ func redactJWTJoinedParts(s string, parts []string) string {
 // them (scrubJoinedJWTsLast): the parts of JWTs joined onto a token
 // (jwtJoinedParts) and the credentials after Authorization keys glued onto a
 // value (gluedAuthorizationCredentials).
-type lastStepTexts struct{ parts, creds []string }
+type lastStepTexts struct {
+	parts, creds []string
+	// gluedAuth says an Authorization key glued onto a value was found,
+	// with a credential taken or not.
+	gluedAuth bool
+}
 
 // redactLastStep is redactJWTJoinedParts for parts and credentials both. A
-// credential is redacted wherever it stands whatever its length; a part only
-// from jwtPartMinWhole bytes.
+// credential is redacted wherever it stands from credentialMinWhole bytes,
+// and as a whole run below that; a part only from jwtPartMinWhole bytes.
 func redactLastStep(s string, t lastStepTexts) string {
 	if len(t.parts) == 0 && len(t.creds) == 0 {
 		return s
@@ -3621,7 +3647,14 @@ func redactLastStep(s string, t lastStepTexts) string {
 			whole = append(whole, p)
 		}
 	}
-	whole = append(whole, t.creds...)
+	var short []string
+	for _, c := range t.creds {
+		if len(c) >= credentialMinWhole {
+			whole = append(whole, c)
+		} else {
+			short = append(short, c)
+		}
+	}
 	trie := newValueTrie(whole)
 	var sb strings.Builder
 	// Text between markers is read on its own, so a part that is also a
@@ -3640,7 +3673,7 @@ func redactLastStep(s string, t lastStepTexts) string {
 		}
 		rest = tail
 	}
-	return redactPartPiecesAtMarkers(sb.String(), t.parts, t.creds)
+	return redactPartPiecesAtMarkers(redactShortCredentials(sb.String(), short), t.parts, t.creds)
 }
 
 // redactPartPiecesAtMarkers takes into each marker in s the text before it
@@ -3745,6 +3778,43 @@ func redactPartPiecesAtMarkers(s string, parts, creds []string) string {
 	return sb.String()
 }
 
+// redactShortCredentials replaces each of creds, all shorter than
+// credentialMinWhole, where it stands as a whole run of credential bytes
+// (credentialByte) in s: matched anywhere, a byte or two would cut ordinary
+// words apart.
+func redactShortCredentials(s string, creds []string) string {
+	if len(creds) == 0 {
+		return s
+	}
+	set := make(map[string]bool, len(creds))
+	for _, c := range creds {
+		set[c] = true
+	}
+	var sb strings.Builder
+	last := 0
+	for i := 0; i < len(s); {
+		if !credentialByte(s[i]) {
+			i++
+			continue
+		}
+		j := i
+		for j < len(s) && credentialByte(s[j]) {
+			j++
+		}
+		if set[s[i:j]] {
+			sb.WriteString(s[last:i])
+			sb.WriteString(Redacted)
+			last = j
+		}
+		i = j
+	}
+	if last == 0 {
+		return s
+	}
+	sb.WriteString(s[last:])
+	return sb.String()
+}
+
 // credentialPieceFinder finds the pieces of one credential by a marker: the
 // longest prefix of it that a text ends with, and the longest suffix of it
 // that a text starts with, each in one pass over the text (Knuth-Morris-
@@ -3831,11 +3901,12 @@ func reverseString(s string) string {
 }
 
 // gluedAuthorizationPattern is an Authorization key glued straight onto the
-// text before it (any byte but a blank or a quote in front of the key), its separator, an auth scheme word if any, and the credential. The
+// text before it (any byte but a blank or a quote in front of the key, a
+// backtick included), its separator, a quote if any, its separator, an auth scheme word if any, and the credential. The
 // key-value rule reads the key as part of that value, and the auth-scheme
 // rule leaves a credential after an Authorization key to it, so neither
 // redacts the credential (#9536).
-var gluedAuthorizationPattern = regexp.MustCompile(`(?i)[^\s"'\x60](authorization)\\?["']?[ \t]*[:=][ \t]*\\?["']?[ \t]*(?:(?:bearer|basic|token|apikey|api-key|digest|negotiate|ntlm|oauth|hawk|aws4-hmac-sha256|mutual)[ \t]+)?([^\s"'\x60,;)\]}>|\[\\]+)`)
+var gluedAuthorizationPattern = regexp.MustCompile(`(?i)[^\s"'](authorization)\\?["']?[ \t]*[:=][ \t]*\\?["'\x60]?[ \t]*(?:(?:bearer|basic|token|apikey|api-key|digest|negotiate|ntlm|oauth|hawk|aws4-hmac-sha256|mutual)[ \t]+\\?["'\x60]?)?([^\s"'\x60,;)\]}>|\[\\]+)`)
 
 // inlineAuthSchemeWordPattern is an HTTP auth scheme word standing alone.
 var inlineAuthSchemeWordPattern = regexp.MustCompile(`(?i)^(?:bearer|basic|token|apikey|api-key|digest|negotiate|ntlm|oauth|hawk|aws4-hmac-sha256|mutual)$`)
@@ -3843,38 +3914,51 @@ var inlineAuthSchemeWordPattern = regexp.MustCompile(`(?i)^(?:bearer|basic|token
 // gluedAuthorizationCredentials returns the credential after each
 // Authorization key glued onto a value in s (gluedAuthorizationPattern)
 // whose key the key-value rule reads as part of that value.
-func gluedAuthorizationCredentials(s string) []string {
+func gluedAuthorizationCredentials(s string) ([]string, bool) {
 	ms := gluedAuthorizationPattern.FindAllStringSubmatchIndex(s, -1)
 	if ms == nil {
-		return nil
+		return nil, false
 	}
 	// Only where the key-value rule takes the key into a value it redacts:
 	// elsewhere the key stands as one (a camel-case name, a header's) and the
 	// rules read its pair.
 	covered := kvValueCoverage(s)
 	var creds []string
+	glued := false
 	for _, m := range ms {
+		if !covered[m[2]] {
+			continue
+		}
+		glued = true
 		// A scheme word alone is no credential: redacting it everywhere
 		// would blank every header that names the scheme.
-		if key := m[2]; covered[key] && !inlineAuthSchemeWordPattern.MatchString(s[m[4]:m[5]]) {
-			creds = append(creds, s[m[4]:m[5]])
+		if c := s[m[4]:m[5]]; !inlineAuthSchemeWordPattern.MatchString(c) {
+			creds = append(creds, c)
 		}
 	}
-	return creds
+	return creds, glued
 }
 
-// kvValueCoverage is which bytes of s the key-value rule's values cover, in
-// both its reads (scrubInlineKVSecrets).
+// kvValueCoverage is which bytes of s the key-value rule's values cover, as
+// scrubInlineKVSecrets reads them: on the markdown-normalised text, in both
+// its reads.
 func kvValueCoverage(s string) []bool {
 	out := make([]bool, len(s))
+	n, idx, code := normalizeMarkdownSpans(s)
 	mark := func(lo, hi int, _ bool) {
+		if hi <= lo {
+			return
+		}
+		if idx != nil {
+			lo, hi = idx[lo], idx[hi-1]+1
+		}
 		for i := lo; i < hi; i++ {
 			out[i] = true
 		}
 	}
-	kvSecretSpans(s, nil, nil, mark)
-	if written, ok := escapesWrittenOut(s); ok {
-		kvSecretSpans(written, nil, func(at int) bool { return at > 0 && written[at-1] != s[at-1] }, mark)
+	kvSecretSpans(n, code, nil, mark)
+	if written, ok := escapesWrittenOut(n); ok {
+		kvSecretSpans(written, code, func(at int) bool { return at > 0 && written[at-1] != n[at-1] }, mark)
 	}
 	return out
 }
@@ -3882,5 +3966,6 @@ func kvValueCoverage(s string) []bool {
 // lastStepParts reads s for the texts a scrub's last step redacts
 // (lastStepTexts).
 func lastStepParts(s string) lastStepTexts {
-	return lastStepTexts{parts: jwtJoinedParts(s), creds: gluedAuthorizationCredentials(s)}
+	creds, glued := gluedAuthorizationCredentials(s)
+	return lastStepTexts{parts: jwtJoinedParts(s), creds: creds, gluedAuth: glued}
 }

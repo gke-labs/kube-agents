@@ -45,10 +45,10 @@ func TestGluedAuthorizationLeavesTheRest(t *testing.T) {
 			t.Errorf("ScrubInline(%q)\n got %q\nwant %q", tc.in, got, tc.want)
 		}
 	}
-	if creds := gluedAuthorizationCredentials("x password=abcAuthorization: Bearer Bearer"); creds != nil {
+	if creds, _ := gluedAuthorizationCredentials("x password=abcAuthorization: Bearer Bearer"); creds != nil {
 		t.Errorf("gluedAuthorizationCredentials took the scheme word %q as a credential", creds)
 	}
-	if creds := gluedAuthorizationCredentials("curl -H 'Authorization: Bearer abcdefghijkl'"); creds != nil {
+	if creds, glued := gluedAuthorizationCredentials("curl -H 'Authorization: Bearer abcdefghijkl'"); creds != nil || glued {
 		t.Errorf("gluedAuthorizationCredentials found %q for a key that stands on its own", creds)
 	}
 }
@@ -269,5 +269,34 @@ func TestGluedAuthorizationLongerThanTheReadAndByteClass(t *testing.T) {
 		if got, want := credentialByte(byte(c)), re.MatchString(string([]byte{byte(c)})); got != want && c < 0x80 {
 			t.Errorf("credentialByte(%#x) = %v, the pattern's class says %v", c, got, want)
 		}
+	}
+}
+
+// The adversarial pass's spellings: a credential's tail past an escape, a
+// quoted credential after the scheme word, a backtick before the key, a
+// markdown key, and a joined JWT in the same text, untracked and tracked;
+// and a one-byte credential that leaves ordinary words whole. (Where the
+// auth-scheme rule itself ends a credential, at a ; or a |, or takes a
+// repeated scheme word for it, it does so for a key on its own too.)
+func TestGluedAuthorizationReviewSpellings(t *testing.T) {
+	jwt := "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJTWU5USCJ9.SYNTHsig0aaaaQeyJxtqkCl2pGhO.kiNVbC9M95P7IrDZcD.OoqnhcHpgGPHoMl"
+	for _, in := range []string{
+		`x password=hunter2SYNTHvalueAuthorization: Bearer sK7qP2mX9v\R4tL8wN3zB6yH1cF5dG0jA end; jwt ` + jwt,
+		`x password=hunter2SYNTHvalueAuthorization: Bearer sK7qP2mX9v\nR4tL8wN3zB6yH1cF5dG0jA end; jwt ` + jwt,
+		`x password=hunter2SYNTHvalueAuthorization: Bearer "sK7qP2mX9vR4tL8wN3zB6yH1cF5dG0jA" end`,
+		"x password=hunter2SYNTHvalue`Authorization: Bearer sK7qP2mX9vR4tL8wN3zB6yH1cF5dG0jA end",
+		"x `password`: hunter2SYNTHvalueAuthorization: Bearer sK7qP2mX9vR4tL8wN3zB6yH1cF5dG0jA end",
+	} {
+		var s Seen
+		s.CollectToolResult(stdoutResult(t, in))
+		for _, out := range []string{ScrubInline(in), Scrub(in, nil), Scrub("said "+in, &s)} {
+			if strings.Contains(out, "R4tL8") || strings.Contains(out, "sK7q") || strings.Contains(out, "SYNTHvalue") {
+				t.Errorf("scrub(%q) = %q, keeps the credential", in, out)
+			}
+		}
+	}
+	in := "x password=hunter2SYNTHvalueAuthorization: Basic a and a banana at a cafe"
+	if out := ScrubInline(in); !strings.Contains(out, "banana") || !strings.Contains(out, "cafe") {
+		t.Errorf("ScrubInline(%q) = %q, cuts ordinary words apart", in, out)
 	}
 }
