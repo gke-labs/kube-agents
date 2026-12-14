@@ -86,7 +86,7 @@ func TestTheProjectPlannerPersonaKeepsItsRules(t *testing.T) {
 		"what you didn't check",
 		"**Your reply is the answer and nothing else.** Work silently",
 		"Never name a record or item you left out",
-		"A record or item about another workload is not a finding",
+		"When the question names a workload, a record or item about a different workload is not a finding",
 	} {
 		if !strings.Contains(p.Instructions, rule) {
 			t.Errorf("instructions no longer say %q", rule)
