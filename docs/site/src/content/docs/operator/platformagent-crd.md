@@ -1371,7 +1371,7 @@ spec:
 
   A GCP metadata read that names an excluded cluster is refused too, as `scope.excluded-cluster`:
   `gcloud container clusters describe`, `gcloud container node-pools list` and `describe`, and the
-  `gke` MCP server's `get_cluster`, `get_node_pool` and `list_node_pools`.
+  `gke` MCP server's `get_cluster`, `get_node_pool`, `list_node_pools` and `run_preflight_check`.
 
   A logging read, through
   `gcloud logging read` or the broker's Logging relay, leaves out the cluster's entries. The broker
