@@ -2,14 +2,20 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
@@ -77,14 +83,9 @@ func TestSizingAutoMultiAxisProactiveFloor(t *testing.T) {
 			wantTier: sizingProfileFleet,
 		},
 		{
-			name:     "1 cluster with 100 authored PRs promotes to medium",
-			usage:    agentv1alpha1.AgentUsageStatus{ClustersRegistered: ptr.To[int64](1), ProposalsAuthored: ptr.To[int64](100)},
-			wantTier: sizingProfileMedium,
-		},
-		{
-			name:     "1 cluster with 500 authored PRs promotes to fleet",
+			name:     "high lifetime proposalsAuthored does not raise floor above small",
 			usage:    agentv1alpha1.AgentUsageStatus{ClustersRegistered: ptr.To[int64](1), ProposalsAuthored: ptr.To[int64](500)},
-			wantTier: sizingProfileFleet,
+			wantTier: sizingProfileSmall,
 		},
 		{
 			name:     "1 cluster with 25 open remediations promotes to medium",
@@ -457,5 +458,251 @@ func TestUsageFleetShapeClearsAfterAllProbesFailStreak(t *testing.T) {
 	poller.forgetDepartedNewerFieldRecords(map[string]bool{})
 	if len(poller.fleetShapeMisses) != 0 {
 		t.Fatalf("fleetShapeMisses after prune = %v, want empty", poller.fleetShapeMisses)
+	}
+}
+
+func TestFoldUsageBodyRejectsOverflowingFleetShapeGauge(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "overflowing fleet nodes",
+			body: "k8s_event_watcher_fleet_shape_clusters{outcome=\"counted\"} 2\nk8s_event_watcher_fleet_nodes 1e19\n",
+		},
+		{
+			name: "overflowing fleet node pools",
+			body: "k8s_event_watcher_fleet_shape_clusters{outcome=\"counted\"} 2\nk8s_event_watcher_fleet_node_pools 1e19\n",
+		},
+		{
+			name: "overflowing fleet controllers",
+			body: "k8s_event_watcher_fleet_shape_clusters{outcome=\"counted\"} 2\nk8s_event_watcher_fleet_controllers 1e19\n",
+		},
+		{
+			name: "overflowing fleet pods",
+			body: "k8s_event_watcher_fleet_shape_clusters{outcome=\"counted\"} 2\nk8s_event_watcher_fleet_pods 1e19\n",
+		},
+		{
+			name: "overflowing fleet max cluster pods",
+			body: "k8s_event_watcher_fleet_shape_clusters{outcome=\"counted\"} 2\nk8s_event_watcher_fleet_max_cluster_pods 1e19\n",
+		},
+		{
+			name: "overflowing counted clusters",
+			body: "k8s_event_watcher_fleet_shape_clusters{outcome=\"counted\"} 1e19\nk8s_event_watcher_fleet_nodes 50\n",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := foldUsageBody(strings.NewReader(tc.body), []string{usageCounterEventsIngested}, nil)
+			var scrapeErr *usageScrapeError
+			if !errors.As(err, &scrapeErr) || scrapeErr.Kind != usageScrapeKindSample {
+				t.Fatalf("foldUsageBody err = %v, want *usageScrapeError{Kind: %q}", err, usageScrapeKindSample)
+			}
+		})
+	}
+}
+
+func TestClusterTypeReadErrorDoesNotRenderStandardGatewayOrShell(t *testing.T) {
+	t.Parallel()
+	agent := sizingAgent(sizingProfileMedium, sizingProfileMedium, nil, nil)
+	agent.Namespace = "default"
+	agent.Name = "ap-agent"
+	agent.UID = "uid-ap-agent"
+	agent.Spec.Harness = &agentv1alpha1.HarnessSpec{
+		Experimental: &agentv1alpha1.ExperimentalSpec{
+			ShellSandbox: &agentv1alpha1.ShellSandboxSpec{Enabled: ptr.To(true)},
+		},
+	}
+
+	// Pre-existing Autopilot medium gateway and shell workloads.
+	gw := buildDeployment(agent, "cfg", "fb", "set", "pol", nil, renderOptions{autopilot: true})
+	sh := buildShellSandboxStatefulSetFor(agent, shellSandboxAuthorizedKeysSecretName(agent), credentialProxySandboxURL(agent), "set", true)
+
+	proxyKey := client.ObjectKey{Namespace: agent.Namespace, Name: credentialProxyName(agent)}
+	readErr := errors.New("apiserver cache unavailable")
+
+	scheme := setupScheme()
+	cl := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(agent, gw, sh).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if key == proxyKey {
+					if _, isDep := obj.(*appsv1.Deployment); isDep {
+						return readErr
+					}
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		}).
+		Build()
+
+	r := &PlatformAgentReconciler{
+		Client:            cl,
+		APIReader:         cl,
+		Scheme:            scheme,
+		autopilotResolved: false,
+	}
+
+	if err := r.reconcileWorkload(context.Background(), agent, "cfg", "fb", "set", "pol", nil, "", true); !errors.Is(err, readErr) {
+		t.Fatalf("reconcileWorkload err = %v, want %v", err, readErr)
+	}
+	if err := r.reconcileShellSandbox(context.Background(), agent, "set"); !errors.Is(err, readErr) {
+		t.Fatalf("reconcileShellSandbox err = %v, want %v", err, readErr)
+	}
+
+	// Stored gateway and shell must retain their Autopilot medium requests (500m / 2Gi).
+	gotGW := &appsv1.Deployment{}
+	if err := cl.Get(context.Background(), client.ObjectKeyFromObject(gw), gotGW); err != nil {
+		t.Fatalf("get gateway: %v", err)
+	}
+	aa := sizedContainer(gotGW.Spec.Template, agentAPIAuthContainerName)
+	if aa == nil {
+		t.Fatalf("agent-api-auth container missing")
+	}
+	assertQuantity(t, aa.Resources.Requests, corev1.ResourceCPU, agentAPIAuthMediumAutopilotCPURequest)
+	assertQuantity(t, aa.Resources.Requests, corev1.ResourceMemory, agentAPIAuthMediumAutopilotMemoryRequest)
+
+	gotSH := &appsv1.StatefulSet{}
+	if err := cl.Get(context.Background(), client.ObjectKeyFromObject(sh), gotSH); err != nil {
+		t.Fatalf("get shell: %v", err)
+	}
+	sc := sizedContainer(gotSH.Spec.Template, shellSandboxContainerName)
+	if sc == nil {
+		t.Fatalf("shell container missing")
+	}
+	assertQuantity(t, sc.Resources.Requests, corev1.ResourceCPU, shellSandboxMediumAutopilotCPURequest)
+	assertQuantity(t, sc.Resources.Requests, corev1.ResourceMemory, shellSandboxMediumAutopilotMemoryRequest)
+}
+
+func TestSizingSameTierAutopilotUpgradeQuotaPreflight(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		tier           string
+		clusters       int64
+		wantSidecarMem string
+		wantShellMem   string
+	}{
+		{
+			tier:           sizingProfileMedium,
+			clusters:       12,
+			wantSidecarMem: agentAPIAuthMediumAutopilotMemoryRequest,
+			wantShellMem:   shellSandboxMediumAutopilotMemoryRequest,
+		},
+		{
+			tier:           sizingProfileFleet,
+			clusters:       30,
+			wantSidecarMem: agentAPIAuthFleetAutopilotMemoryRequest,
+			wantShellMem:   shellSandboxFleetAutopilotMemoryRequest,
+		},
+	}
+	for _, tc := range cases {
+		t.Run("tier="+tc.tier, func(t *testing.T) {
+			t.Parallel()
+			agent := sizingAgent(sizingProfileAuto, tc.tier, nil, nil)
+			agent.Namespace = "default"
+			agent.Name = "upgrade-agent"
+			agent.UID = "uid-upgrade"
+			agent.Spec.Harness = &agentv1alpha1.HarnessSpec{
+				Experimental: &agentv1alpha1.ExperimentalSpec{
+					ShellSandbox: &agentv1alpha1.ShellSandboxSpec{Enabled: ptr.To(true)},
+				},
+			}
+			agent.Status.Usage.ClustersRegistered = ptr.To(tc.clusters)
+
+			// Existing gateway and shell running pre-upgrade requests (150m/384Mi, 200m/512Mi).
+			gw := buildDeployment(agent, "cfg", "fb", "set", "pol", nil, renderOptions{autopilot: false})
+			sh := buildShellSandboxStatefulSetFor(agent, shellSandboxAuthorizedKeysSecretName(agent), credentialProxySandboxURL(agent), "set", false)
+
+			// Tight quota: only 1Gi free memory, whereas medium needs +3200Mi and fleet needs +7296Mi.
+			quota := &corev1.ResourceQuota{
+				ObjectMeta: metav1.ObjectMeta{Name: "ns-quota", Namespace: agent.Namespace},
+				Spec: corev1.ResourceQuotaSpec{
+					Hard: corev1.ResourceList{
+						corev1.ResourceRequestsMemory: resource.MustParse("5Gi"),
+					},
+				},
+				Status: corev1.ResourceQuotaStatus{
+					Used: corev1.ResourceList{
+						corev1.ResourceRequestsMemory: resource.MustParse("4Gi"),
+					},
+				},
+			}
+
+			scheme := setupScheme()
+			cl := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithObjects(agent, gw, sh, quota).
+				WithStatusSubresource(agent).
+				WithInterceptorFuncs(fakeServerSideApplyInterceptors()).
+				Build()
+			r := &PlatformAgentReconciler{
+				Client:            cl,
+				APIReader:         cl,
+				Scheme:            scheme,
+				autopilot:         true,
+				autopilotResolved: true,
+			}
+
+			if err := r.resolveSizingTier(context.Background(), agent); err != nil {
+				t.Fatalf("resolveSizingTier (tight quota): %v", err)
+			}
+			cond := meta.FindStatusCondition(agent.Status.Conditions, sizingCappedByQuotaConditionType)
+			if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != sizingCappedByQuotaReason {
+				t.Fatalf("SizingCappedByQuota = %+v, want True (%s)", cond, sizingCappedByQuotaReason)
+			}
+			if !r.isSizingUpgradeHeld(agent) {
+				t.Fatalf("isSizingUpgradeHeld = false, want true while quota is short")
+			}
+
+			// Reconciling gateway and shell while held must keep pre-upgrade requests (150m/384Mi, 200m/512Mi).
+			if err := r.reconcileWorkload(context.Background(), agent, "cfg", "fb", "set", "pol", nil, "", true); err != nil {
+				t.Fatalf("reconcileWorkload (held): %v", err)
+			}
+			if err := r.reconcileShellSandbox(context.Background(), agent, "set"); err != nil {
+				t.Fatalf("reconcileShellSandbox (held): %v", err)
+			}
+			gotGW := &appsv1.Deployment{}
+			if err := cl.Get(context.Background(), client.ObjectKeyFromObject(gw), gotGW); err != nil {
+				t.Fatalf("get gateway: %v", err)
+			}
+			assertQuantity(t, sizedContainer(gotGW.Spec.Template, agentAPIAuthContainerName).Resources.Requests, corev1.ResourceMemory, agentAPIAuthMemoryRequest)
+			gotSH := &appsv1.StatefulSet{}
+			if err := cl.Get(context.Background(), client.ObjectKeyFromObject(sh), gotSH); err != nil {
+				t.Fatalf("get shell: %v", err)
+			}
+			assertQuantity(t, sizedContainer(gotSH.Spec.Template, shellSandboxContainerName).Resources.Requests, corev1.ResourceMemory, shellSandboxMemoryRequest)
+
+			// Raise quota to 16Gi (12Gi free) -> preflight passes, hold clears, and gateway/shell upgrade.
+			quota.Spec.Hard[corev1.ResourceRequestsMemory] = resource.MustParse("16Gi")
+			if err := cl.Update(context.Background(), quota); err != nil {
+				t.Fatalf("update quota: %v", err)
+			}
+			if err := r.resolveSizingTier(context.Background(), agent); err != nil {
+				t.Fatalf("resolveSizingTier (raised quota): %v", err)
+			}
+			if cond := meta.FindStatusCondition(agent.Status.Conditions, sizingCappedByQuotaConditionType); cond != nil {
+				t.Fatalf("SizingCappedByQuota after raising quota = %+v, want nil", cond)
+			}
+			if r.isSizingUpgradeHeld(agent) {
+				t.Fatalf("isSizingUpgradeHeld = true after raising quota, want false")
+			}
+			if err := r.reconcileWorkload(context.Background(), agent, "cfg", "fb", "set", "pol", nil, "", true); err != nil {
+				t.Fatalf("reconcileWorkload (released): %v", err)
+			}
+			if err := r.reconcileShellSandbox(context.Background(), agent, "set"); err != nil {
+				t.Fatalf("reconcileShellSandbox (released): %v", err)
+			}
+			if err := cl.Get(context.Background(), client.ObjectKeyFromObject(gw), gotGW); err != nil {
+				t.Fatalf("get gateway after release: %v", err)
+			}
+			assertQuantity(t, sizedContainer(gotGW.Spec.Template, agentAPIAuthContainerName).Resources.Requests, corev1.ResourceMemory, tc.wantSidecarMem)
+			if err := cl.Get(context.Background(), client.ObjectKeyFromObject(sh), gotSH); err != nil {
+				t.Fatalf("get shell after release: %v", err)
+			}
+			assertQuantity(t, sizedContainer(gotSH.Spec.Template, shellSandboxContainerName).Resources.Requests, corev1.ResourceMemory, tc.wantShellMem)
+		})
 	}
 }

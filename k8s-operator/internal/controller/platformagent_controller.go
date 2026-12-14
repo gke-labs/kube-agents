@@ -759,6 +759,12 @@ type PlatformAgentReconciler struct {
 	// pass.
 	steppedBackAt sync.Map
 
+	// sizingUpgradeHeld records, per CR, that a same-tier Autopilot upgrade's
+	// gateway/shell request increase was refused by ResourceQuota or LimitRange
+	// preflight, so reconcileWorkload and reconcileShellSandbox keep the
+	// pre-upgrade requests until quota headroom exists. Keyed by ObjectKey.
+	sizingUpgradeHeld sync.Map
+
 	// credentialProxyWarningsLogged records, per CR, the spec generation whose
 	// credential-proxy resources warnings reconcileCredentialProxy last logged,
 	// so each generation logs them once. Keyed by ObjectKey, value int64;
@@ -3834,8 +3840,12 @@ func (r *PlatformAgentReconciler) reconcileWorkload(ctx context.Context, agent *
 	}
 	r.updatePluginStatuses(ctx, agent, agentPlugins, imageVolumeSupported)
 
+	autopilot, _, err := r.credentialProxyAutopilot(ctx, agent)
+	if err != nil {
+		return err
+	}
 	opts := renderOptions{imageVolumeSupported: imageVolumeSupported, stagerImage: stagerImageRef(), otlpEndpoint: otlpEndpoint, otlpDisabled: otlpDisabled,
-		inferenceKeys: inferenceKeyCallersFrom(ctx), autopilot: r.sizingAutopilot(ctx, agent)}
+		inferenceKeys: inferenceKeyCallersFrom(ctx), autopilot: autopilot && !r.isSizingUpgradeHeld(agent)}
 	held, err := r.heldGitHubOrg(ctx, agent)
 	if err != nil {
 		return err
@@ -4144,7 +4154,11 @@ func (r *PlatformAgentReconciler) reconcileShellSandbox(ctx context.Context, age
 		rendered = agent.DeepCopy()
 		rendered.Spec.Harness.Experimental.ShellSandbox.Resources = nil
 	}
-	sts := buildShellSandboxStatefulSetFor(rendered, shellSandboxAuthorizedKeysSecretName(agent), credentialProxySandboxURL(agent), settingsHash, r.sizingAutopilot(ctx, agent))
+	autopilot, _, err := r.credentialProxyAutopilot(ctx, agent)
+	if err != nil {
+		return err
+	}
+	sts := buildShellSandboxStatefulSetFor(rendered, shellSandboxAuthorizedKeysSecretName(agent), credentialProxySandboxURL(agent), settingsHash, autopilot && !r.isSizingUpgradeHeld(agent))
 	objs := []client.Object{
 		buildShellSandboxServiceAccount(agent),
 		buildShellSandboxService(agent),
@@ -6806,6 +6820,7 @@ func (r *PlatformAgentReconciler) forgetUsageStatus(agent *agentv1alpha1.Platfor
 	r.sizingUtilState.Delete(client.ObjectKeyFromObject(agent))
 	r.sizingNextRequeue.Delete(client.ObjectKeyFromObject(agent))
 	r.steppedBackAt.Delete(client.ObjectKeyFromObject(agent))
+	r.sizingUpgradeHeld.Delete(client.ObjectKeyFromObject(agent))
 	r.heldBusMigrationWarned.Delete(client.ObjectKeyFromObject(agent))
 	r.busReshapeRefused.Delete(client.ObjectKeyFromObject(agent))
 	r.gatewayScaleHeld.Delete(client.ObjectKeyFromObject(agent))

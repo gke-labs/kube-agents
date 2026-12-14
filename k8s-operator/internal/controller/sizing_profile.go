@@ -69,20 +69,18 @@ const (
 	// Multi-axis proactive floor thresholds (docs/site/src/content/docs/deploy/fleet-sizing.md
 	// plus measured node-pool and PR-volume ceilings). Under sizingProfile=auto the
 	// proactive floor is the highest tier earned by any observed dimension.
-	sizingMediumFleetNodesThreshold        int64 = 1000
-	sizingFleetFleetNodesThreshold         int64 = 15000
-	sizingMediumFleetNodePoolsThreshold    int64 = 100
-	sizingFleetFleetNodePoolsThreshold     int64 = 500
-	sizingMediumFleetControllersThreshold  int64 = 500
-	sizingFleetFleetControllersThreshold   int64 = 3000
-	sizingMediumFleetPodsThreshold         int64 = 5000
-	sizingFleetFleetPodsThreshold          int64 = 30000
-	sizingMediumMaxClusterPodsThreshold    int64 = 2500
-	sizingFleetMaxClusterPodsThreshold     int64 = 7500
-	sizingMediumProposalsAuthoredThreshold int64 = 100
-	sizingFleetProposalsAuthoredThreshold  int64 = 500
-	sizingMediumRemediationsOpenThreshold  int64 = 25
-	sizingFleetRemediationsOpenThreshold   int64 = 100
+	sizingMediumFleetNodesThreshold       int64 = 1000
+	sizingFleetFleetNodesThreshold        int64 = 15000
+	sizingMediumFleetNodePoolsThreshold   int64 = 100
+	sizingFleetFleetNodePoolsThreshold    int64 = 500
+	sizingMediumFleetControllersThreshold int64 = 500
+	sizingFleetFleetControllersThreshold  int64 = 3000
+	sizingMediumFleetPodsThreshold        int64 = 5000
+	sizingFleetFleetPodsThreshold         int64 = 30000
+	sizingMediumMaxClusterPodsThreshold   int64 = 2500
+	sizingFleetMaxClusterPodsThreshold    int64 = 7500
+	sizingMediumRemediationsOpenThreshold int64 = 25
+	sizingFleetRemediationsOpenThreshold  int64 = 100
 
 	// Autopilot request rows for agent-api-auth and shell-sandbox on medium and
 	// fleet tiers (4 GiB/vCPU, inside Autopilot's 1..6.5 GiB/vCPU band and
@@ -179,6 +177,10 @@ const (
 		"which the operator applies without this check"
 	sizingSurgeStalledMessageFormat = "spec.deployment.sizingProfile is auto and surge pod %s for %s while transitioning to the %s tier stayed Pending (%s); " +
 		"the active %s tier stays until cluster capacity accommodates the surge or sizingProfile names the tier"
+	sizingUpgradeCappedByQuotaMessageFormat = "Autopilot %s tier raises agent-api-auth and shell-sandbox requests on upgrade, " +
+		"but ResourceQuota %s has no room on %s; previous requests stay until the quota is raised"
+	sizingUpgradeCappedByLimitRangeMessageFormat = "Autopilot %s tier raises agent-api-auth and shell-sandbox requests on upgrade, " +
+		"but LimitRange %s sets a per-%s %s on %s that the %s crosses; previous requests stay until the LimitRange admits the row"
 	// The two item scopes the step-up check reads, as the LimitRange spec's
 	// type field names them in lower case, and what each is read against:
 	// a Container item against the sized container, a Pod item against the
@@ -511,9 +513,11 @@ func sizingTierForMetric(value, mediumThreshold, fleetThreshold int64) sizingTie
 }
 
 // observedSizingFloor returns the highest proactive tier earned across all
-// observed fleet dimensions in status.usage (clusters, nodes, node pools,
-// controllers, pods, largest single-cluster pods, and authored/open PRs), and
-// whether at least one dimension has a reading.
+// live fleet dimensions in status.usage (clusters, nodes, node pools,
+// controllers, pods, largest single-cluster pods, and currently open
+// remediation PRs), and whether at least one dimension has a reading.
+// Lifetime cumulative counters (such as proposalsAuthored) are intentionally
+// excluded so quiet installs can step back down.
 func observedSizingFloor(agent *agentv1alpha1.PlatformAgent) (sizingTier, bool) {
 	floor := sizingTierSmall
 	known := false
@@ -534,7 +538,6 @@ func observedSizingFloor(agent *agentv1alpha1.PlatformAgent) (sizingTier, bool) 
 	check(usage.FleetControllers, sizingMediumFleetControllersThreshold, sizingFleetFleetControllersThreshold)
 	check(usage.FleetPods, sizingMediumFleetPodsThreshold, sizingFleetFleetPodsThreshold)
 	check(usage.FleetMaxClusterPods, sizingMediumMaxClusterPodsThreshold, sizingFleetMaxClusterPodsThreshold)
-	check(usage.ProposalsAuthored, sizingMediumProposalsAuthoredThreshold, sizingFleetProposalsAuthoredThreshold)
 	check(usage.RemediationsOpen, sizingMediumRemediationsOpenThreshold, sizingFleetRemediationsOpenThreshold)
 	return floor, known
 }
@@ -1450,7 +1453,13 @@ func sizingQuotaShortfall(agent *agentv1alpha1.PlatformAgent, autopilot bool, cl
 	if len(quotas) == 0 {
 		return nil
 	}
-	step := sizingStepBetweenForRollout(agent, autopilot, clamped, canSurge, from, to)
+	return sizingQuotaShortfallForStep(quotas, classes, sizingStepBetweenForRollout(agent, autopilot, clamped, canSurge, from, to))
+}
+
+func sizingQuotaShortfallForStep(quotas []corev1.ResourceQuota, classes []string, step sizingStep) *sizingShortfall {
+	if len(quotas) == 0 {
+		return nil
+	}
 	for i := range quotas {
 		quota := &quotas[i]
 		if !sizingQuotaBindsThePods(quota, classes) {
@@ -2241,10 +2250,12 @@ func (r *PlatformAgentReconciler) resolveSizingTier(ctx context.Context, agent *
 			nextSizing.LastTransitionTime = &t
 		}
 		r.sizingNextRequeue.Delete(client.ObjectKeyFromObject(agent))
+		r.sizingUpgradeHeld.Delete(client.ObjectKeyFromObject(agent))
 	} else {
 		tier = latched
 		running := tier
 		if refused = r.sizingRefusedStep(ctx, agent, tier); refused != nil {
+			r.sizingUpgradeHeld.Delete(client.ObjectKeyFromObject(agent))
 			from := tier
 			tier = refused.rollbackTier
 			desired = from
@@ -2268,6 +2279,7 @@ func (r *PlatformAgentReconciler) resolveSizingTier(ctx context.Context, agent *
 			var surgeWait time.Duration
 			stalled, surgeWait = r.sizingSurgeStalled(ctx, agent, tier, now)
 			if stalled != nil {
+				r.sizingUpgradeHeld.Delete(client.ObjectKeyFromObject(agent))
 				from := tier
 				tier = stalled.rollbackTier
 				desired = from
@@ -2350,6 +2362,7 @@ func (r *PlatformAgentReconciler) resolveSizingTier(ctx context.Context, agent *
 				}
 
 				if desired != running {
+					r.sizingUpgradeHeld.Delete(client.ObjectKeyFromObject(agent))
 					quotas, err := r.sizingQuotas(ctx, agent)
 					if err != nil {
 						return err
@@ -2451,6 +2464,26 @@ func (r *PlatformAgentReconciler) resolveSizingTier(ctx context.Context, agent *
 					if _, heldBack := r.sizingStepBackHeld(agent); heldBack {
 						capped = sizingCappedCondition(agent)
 					}
+					if autopilot && running > sizingTierSmall {
+						upShort, upBound, answered, err := r.sizingSameTierAutopilotUpgradePreflight(ctx, agent, clamped, running)
+						if err != nil {
+							return err
+						}
+						switch {
+						case !answered:
+							capped = sizingCappedCondition(agent)
+						case upBound != nil:
+							bound = upBound
+							capped = sizingCap{reason: sizingCappedByLimitRangeReason, message: fmt.Sprintf(sizingUpgradeCappedByLimitRangeMessageFormat,
+								running, bound.limitRange, bound.scope, bound.bound, bound.key, bound.subject())}
+						case upShort != nil:
+							short = upShort
+							capped = sizingCap{reason: sizingCappedByQuotaReason, message: fmt.Sprintf(sizingUpgradeCappedByQuotaMessageFormat,
+								running, short.quota, short.key)}
+						}
+					} else {
+						r.sizingUpgradeHeld.Delete(client.ObjectKeyFromObject(agent))
+					}
 					if (floorKnown || sample.HasAnyData()) && agent.Status.Sizing == nil && prevStatus == nil && !sample.HasAnyData() && sizingCappedConditionCurrent(agent, capped) && agent.Status.EffectiveSizingTier == tier.String() {
 						// Settled legacy/seeded CR with no utilization data yet: do not force a spurious Status write.
 						nextSizing = nil
@@ -2516,6 +2549,92 @@ func (r *PlatformAgentReconciler) resolveSizingTier(ctx context.Context, agent *
 	r.noteSizingTierEcho(ctx, agent)
 	r.noteSizingStatusEcho(ctx, agent, nextSizing)
 	return nil
+}
+
+func (r *PlatformAgentReconciler) isSizingUpgradeHeld(agent *agentv1alpha1.PlatformAgent) bool {
+	if agent == nil {
+		return false
+	}
+	_, held := r.sizingUpgradeHeld.Load(client.ObjectKeyFromObject(agent))
+	return held
+}
+
+// sizingSameTierAutopilotUpgradeStep computes the net resource increase when
+// live gateway (agent-api-auth) or shell (shell-sandbox) templates on an
+// Autopilot medium/fleet install still carry pre-upgrade lower requests than
+// the current tier's Autopilot rows. Returns hasIncrease=false when neither
+// workload exists yet or both already carry at least the Autopilot row.
+func sizingSameTierAutopilotUpgradeStep(agent *agentv1alpha1.PlatformAgent, clamped bool, templates map[string]corev1.PodTemplateSpec, tier sizingTier) (sizingStep, bool) {
+	step := sizingStep{requests: corev1.ResourceList{}, limits: corev1.ResourceList{}}
+	targets := []sizedRender{
+		{agentAPIAuthContainerName, renderedAgentAPIAuthResourcesAt(agent.Spec.Deployment, true, tier)},
+		{shellSandboxContainerName, renderedShellSandboxResourcesAt(agent, true, tier)},
+	}
+	for _, target := range targets {
+		tmpl, ok := templates[target.container]
+		if !ok {
+			continue
+		}
+		live := sizedContainer(tmpl, target.container)
+		if live == nil {
+			continue
+		}
+		addRenderStep(&step, live.Resources, target.resources, clamped)
+	}
+	for _, q := range step.requests {
+		if q.Sign() > 0 {
+			return step, true
+		}
+	}
+	for _, q := range step.limits {
+		if q.Sign() > 0 {
+			return step, true
+		}
+	}
+	return step, false
+}
+
+// sizingSameTierAutopilotUpgradePreflight checks ResourceQuota and LimitRange
+// headroom before an Autopilot medium or fleet install rolls existing gateway
+// or shell workloads from pre-upgrade lower requests to the new Autopilot rows.
+// When refused (or while PriorityClass admission cannot answer), it marks
+// sizingUpgradeHeld so reconcileWorkload and reconcileShellSandbox keep the
+// pre-upgrade requests without deleting or disrupting running pods.
+func (r *PlatformAgentReconciler) sizingSameTierAutopilotUpgradePreflight(ctx context.Context, agent *agentv1alpha1.PlatformAgent, clamped bool, tier sizingTier) (*sizingShortfall, *sizingBound, bool, error) {
+	key := client.ObjectKeyFromObject(agent)
+	templates := r.sizedPodTemplates(ctx, agent)
+	step, hasIncrease := sizingSameTierAutopilotUpgradeStep(agent, clamped, templates, tier)
+	if !hasIncrease {
+		r.sizingUpgradeHeld.Delete(key)
+		return nil, nil, true, nil
+	}
+	quotas, err := r.sizingQuotas(ctx, agent)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	ranges, err := r.sizingLimitRanges(ctx, agent)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	if len(quotas) == 0 && len(ranges) == 0 {
+		r.sizingUpgradeHeld.Delete(key)
+		return nil, nil, true, nil
+	}
+	if crossed := sizingLimitRangeBound(agent, true, clamped, ranges, templates, tier); crossed != nil {
+		r.sizingUpgradeHeld.Store(key, struct{}{})
+		return nil, crossed, true, nil
+	}
+	classes, answered := r.sizingQuotaPriorityClasses(ctx, agent, quotas)
+	if !answered {
+		r.sizingUpgradeHeld.Store(key, struct{}{})
+		return nil, nil, false, nil
+	}
+	if shortfall := sizingQuotaShortfallForStep(quotas, classes, step); shortfall != nil {
+		r.sizingUpgradeHeld.Store(key, struct{}{})
+		return shortfall, nil, true, nil
+	}
+	r.sizingUpgradeHeld.Delete(key)
+	return nil, nil, true, nil
 }
 
 // sizingStepBackHeld reports whether this CR's latch was stepped back
