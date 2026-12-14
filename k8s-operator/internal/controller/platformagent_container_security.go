@@ -12,8 +12,9 @@ import (
 // User container securityContext and inference key volume sources.
 //
 // The webhook refuses a CR init container or sidecar whose securityContext
-// asks for privilege, and a CR volume whose source is one of the Secrets the
-// operator writes the inference gateway's caller keys into. The render applies
+// asks for privilege, and a CR volume whose source has the name of a Secret
+// that the operator writes the inference gateway's caller keys into
+// (agentv1alpha1.IsInferenceKeySecretName). The render applies
 // the same rules: it leaves such a container, or such a volume and every mount
 // naming it, out of the Pod template, and ContainersDropped or VolumesDropped
 // names the entry, as for a hostPath volume. One rule each, read by both.
@@ -126,7 +127,7 @@ const (
 	// inferenceKeySourceDroppedEntryFormat names one volume: field, index,
 	// name, and the Secrets it named.
 	inferenceKeySourceDroppedEntryFormat   = "%s[%d] %q (Secret %s)"
-	inferenceKeySourceDroppedMessageFormat = "Volumes whose source is a Secret the operator writes inference gateway caller keys into " +
+	inferenceKeySourceDroppedMessageFormat = "Volumes whose source is a Secret with the name of one that the operator writes inference gateway caller keys into " +
 		"are left out of the Pod template it renders, along with every volumeMount naming them: %s. " +
 		"The operator gives each caller its own class's key. Remove the entries to clear this condition."
 

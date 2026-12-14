@@ -384,6 +384,8 @@ func a2aStripCABundleMountPath(mounts []corev1.VolumeMount) []corev1.VolumeMount
 //
 // Silent, like a2aStripBusTokenVolume: the webhook's field.Forbidden is what
 // tells the author why, and this is what holds when admission did not run.
+// A volume with the name of an inference key Secret is also named by the
+// VolumesDropped condition (InferenceKeySources).
 func a2aHasBusCredentialRoute(v corev1.Volume) bool {
 	for _, route := range agentv1alpha1.BusCredentialRoutes(v) {
 		if route.Kind == agentv1alpha1.BusCredentialRouteAudience || route.Kind == agentv1alpha1.BusCredentialRouteSecret {
