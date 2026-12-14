@@ -455,7 +455,7 @@ def proposal(kind: str, record_id: str, title: str, sources: list[dict], managed
 # validate_plan for the frontmatter this script writes;
 # tests/data/plan_records.json holds the three to the same rows.
 
-PLAN_ID_RE = re.compile(r"\APLN-(?P<year>[0-9]{4})-[0-9]{3,}\Z")
+PLAN_ID_RE = re.compile(r"\APLN-(?P<year>[0-9]{4})-[0-9]{3,6}\Z")
 PLAN_STATUSES = ("proposed", "active", "done", "abandoned")
 PLAN_GATE_KINDS = ("pr-merged", "issue-closed", "record-active", "quiet-for")
 PLAN_GATE_READS = {"pr-merged": ("ref",), "issue-closed": ("ref",), "record-active": ("ref",), "quiet-for": ("days", "cites")}
@@ -531,7 +531,7 @@ def plan_refusals(meta: dict, managed: frozenset[str] | None = None) -> list[str
     With `managed`, each source must also be on a repository this install can see, as a record
     proposal's must; without it, sources are checked for shape alone, as the validators do."""
     errs: list[str] = []
-    if not re.fullmatch(r"PLN-[0-9]{4}-[0-9]{3,}", str(meta.get("id") or "")):
+    if not re.fullmatch(r"PLN-[0-9]{4}-[0-9]{3,6}", str(meta.get("id") or "")):
         errs.append("id must look like PLN-2026-001")
     # As the curator reads it: absent, null or empty is active, and a value
     # that isn't text is no status a plan takes.
