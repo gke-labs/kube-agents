@@ -1,6 +1,8 @@
 """Unit tests for .github/scripts/cosign_retry.sh.
 
-docker-publish-ghcr.yml and docker-publish-gcp.yml sign every image through it.
+docker-publish-ghcr.yml and docker-publish-gcp.yml sign every image through it,
+and the release scripts in scripts/release/ through cosign_with_retry in
+scripts/release/common.sh.
 It runs the cosign command again only when cosign's error line shows a transient
 Sigstore failure (a 5xx, a reset connection, a timeout, an HTML or other
 non-JSON body), at most 3 attempts in all, and never on an authentication,
@@ -9,6 +11,8 @@ outcome from a plan file, one line per call.
 """
 
 import os
+import re
+import shlex
 import pathlib
 import subprocess
 import tempfile
@@ -22,6 +26,15 @@ _SCRIPT = _REPO_ROOT / ".github" / "scripts" / "cosign_retry.sh"
 _WORKFLOWS = _REPO_ROOT / ".github" / "workflows"
 _SIGNING_WORKFLOWS = ("docker-publish-ghcr.yml", "docker-publish-gcp.yml")
 _WRAPPED_SIGN = ".github/scripts/cosign_retry.sh cosign sign "
+_RELEASE_SCRIPTS = _REPO_ROOT / "scripts" / "release"
+_RELEASE_COMMON = _RELEASE_SCRIPTS / "common.sh"
+# The cosign verbs that write a signature.
+_SIGNING_VERBS = frozenset({"sign", "sign-blob", "attest", "attest-blob"})
+# Tokens that end one simple command and start the next.
+_COMMAND_SEPARATORS = frozenset({";", "&&", "||", "|", "&", ";;"})
+# cosign named as a command: bare, quoted, by path, or through a COSIGN-style
+# variable ($COSIGN, ${COSIGN_BIN}).
+_COSIGN_COMMAND = re.compile(r"^(?:.*/)?cosign$|^\$\{?COSIGN\w*\}?$")
 
 _REF = "us-docker.pkg.dev/kube-agents-prow/kube-agents-candidates/credential-proxy@sha256:8037f76f"
 _PREFIX = f"signing [{_REF}]: signing digest: signing bundle: error signing bundle: "
@@ -75,8 +88,8 @@ _FAKE_COSIGN = textwrap.dedent(
 )
 
 
-class CosignRetryTest(unittest.TestCase):
-    def run_script(self, plan_lines, args=("cosign", "sign", "--yes", _REF)):
+class FakeCosignMixin:
+    def run_script(self, plan_lines, args=("cosign", "sign", "--yes", _REF), command=None):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = pathlib.Path(tmp)
             bin_dir = tmp_path / "bin"
@@ -94,7 +107,7 @@ class CosignRetryTest(unittest.TestCase):
             env["FAKE_CALLS"] = str(calls)
             env["COSIGN_RETRY_BASE_DELAY_SECONDS"] = "0"
             result = subprocess.run(
-                ["bash", str(_SCRIPT), *args],
+                command or ["bash", str(_SCRIPT), *args],
                 capture_output=True,
                 text=True,
                 env=env,
@@ -102,6 +115,8 @@ class CosignRetryTest(unittest.TestCase):
             )
             return result, calls.read_text().splitlines()
 
+
+class CosignRetryTest(FakeCosignMixin, unittest.TestCase):
     def test_a_signature_that_succeeds_runs_once(self):
         result, calls = self.run_script(["0 ok"])
         self.assertEqual(result.returncode, 0, result.stdout)
@@ -221,6 +236,135 @@ class SigningWorkflowsUseTheRetryTest(unittest.TestCase):
 
     def test_the_script_is_executable(self):
         self.assertTrue(os.access(_SCRIPT, os.X_OK))
+
+
+class ReleaseScriptsUseTheRetryTest(FakeCosignMixin, unittest.TestCase):
+    """The release-time signatures go through the same retry as main's publish."""
+
+    def test_every_cosign_signature_in_the_release_scripts_goes_through_the_retry(self):
+        wrapped = 0
+        for path in sorted(_RELEASE_SCRIPTS.rglob("*.sh")):
+            for number, line in _logical_lines(path.read_text()):
+                calls = _signing_calls(line)
+                wrapped += calls.count("cosign_with_retry")
+                with self.subTest(script=path.name, line=number):
+                    self.assertNotIn("cosign", calls, f"cosign called directly: {line.strip()}")
+        self.assertGreaterEqual(wrapped, 4, "fewer wrapped signatures than the release scripts write; one moved")
+
+    def test_the_direct_call_check_sees_every_shape(self):
+        for code in (
+            'if ! cosign sign --yes "${ref}"; then',
+            '"cosign" sign --yes x',
+            '"${COSIGN}" sign-blob --bundle b f',
+            "$COSIGN attest x",
+            "/usr/local/bin/cosign sign x",
+            "$(command -v cosign) sign x",
+            "cosign --verbose sign x",
+            "cosign --timeout 3m sign --yes x",
+            "cosign --output-file out sign-blob f",
+            "echo x; cosign sign y",
+            'digest="$(cosign sign --yes x)"',
+        ):
+            with self.subTest(code=code):
+                self.assertIn("cosign", _signing_calls(code))
+        for code in (
+            'cosign_with_retry sign --yes "${ref}"',
+            "cosign version",
+            "cosign verify x",
+            "command -v cosign >/dev/null 2>&1",
+            "echo \"❌ ERROR: Failed to sign '${f}' with cosign sign-blob!\" >&2",
+            "cosign verify x; echo sign",
+            "# cosign sign x",
+        ):
+            with self.subTest(code=code):
+                self.assertNotIn("cosign", _signing_calls(code))
+
+    def test_a_wrapped_call_split_over_lines_is_counted(self):
+        text = 'a\nif ! cosign_with_retry \\\n    sign --yes "${ref}"; then\nb\ncosign \\\n  sign-blob f\n'
+        lines = list(_logical_lines(text))
+        self.assertEqual([number for number, _ in lines], [1, 2, 4, 5])
+        self.assertEqual(_signing_calls(lines[1][1]), ["cosign_with_retry"])
+        self.assertEqual(_signing_calls(lines[3][1]), ["cosign"])
+
+    def test_cosign_with_retry_retries_a_transient_error(self):
+        result, calls = self.run_script(
+            [f"1 {_REKOR_HTML_502}", "0 ok"], command=self.release_command("sign-blob", "--yes", "f")
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls, ["sign-blob --yes f", "sign-blob --yes f"])
+        self.assertIn(_WARNING, result.stdout)
+
+    def test_cosign_with_retry_returns_a_permanent_failure_at_once(self):
+        result, calls = self.run_script(
+            [f"1 {_UNAUTHORIZED}"], command=self.release_command("sign", "--yes", _REF)
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(calls, [f"sign --yes {_REF}"])
+        self.assertNotIn(_WARNING, result.stdout)
+
+    def test_cosign_with_retry_does_not_follow_a_moved_repo_root(self):
+        # A script that reassigns REPO_ROOT after sourcing common.sh
+        # (build_release_binaries.sh does) still signs through the script.
+        result, calls = self.run_script(
+            [f"1 {_TIMEOUT}", "0 ok"], command=self.release_command("sign", "--yes", _REF, repo_root="/nonexistent")
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(calls), 2)
+
+    @staticmethod
+    def release_command(*args, repo_root=None):
+        moved = f'REPO_ROOT="{repo_root}"; ' if repo_root else ""
+        script = f'source "{_RELEASE_COMMON}"; {moved}cosign_with_retry "$@"'
+        return ["bash", "-c", script, "cosign_with_retry", *args]
+
+
+def _logical_lines(text):
+    """Yields (first line number, line) with backslash-continued lines joined."""
+    pending, start = "", None
+    for number, line in enumerate(text.splitlines(), 1):
+        if start is None:
+            start = number
+        if line.rstrip().endswith("\\"):
+            pending += line.rstrip()[:-1] + " "
+            continue
+        yield start, pending + line
+        pending, start = "", None
+    if start is not None:
+        yield start, pending
+
+
+def _shell_tokens(code):
+    lexer = shlex.shlex(code, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = "#"
+    try:
+        return list(lexer)
+    except ValueError:
+        # A quote that closes on a later line: read the words as they are.
+        return code.split("#", 1)[0].split()
+
+
+def _signing_calls(code):
+    """The command, cosign or cosign_with_retry, of each signing call on a line.
+
+    A line is split into shell words, so a quoted message that names
+    `cosign sign` is one word and not a call, and a flag's value is a word
+    between cosign and its verb. A command substitution is read as a line of
+    its own, also inside double quotes.
+    """
+    found = []
+    command = None
+    for token in _shell_tokens(code):
+        if "$(" in token and token != "$(":
+            found += _signing_calls(token.split("$(", 1)[1].rsplit(")", 1)[0])
+        if token in _COMMAND_SEPARATORS:
+            command = None
+        elif token == "cosign_with_retry" or _COSIGN_COMMAND.match(token):
+            command = "cosign_with_retry" if token == "cosign_with_retry" else "cosign"
+        elif command and token in _SIGNING_VERBS:
+            found.append(command)
+            command = None
+    return found
 
 
 if __name__ == "__main__":

@@ -456,6 +456,14 @@ class ReportTest(GitRepoCase):
             held = {p["name"]: p["line_held"] for p in report.load_pins(root)}
         self.assertEqual(held, {"nats": False, "nats-hop-2-12-15": True})
 
+    def test_each_pin_holds_the_origin_of_its_entry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            entries = [entry("proxy", "1.0.0"), entry("base", "2.0.0", origin="build-time")]
+            (root / "images.json").write_text(inventory(*entries), encoding="utf-8")
+            origins = {p["name"]: p["origin"] for p in report.load_pins(root)}
+        self.assertEqual(origins, {"proxy": "third-party", "base": "build-time"})
+
     def test_a_pin_at_the_cadence_is_not_old_and_one_day_more_is(self):
         pin = {"name": "p", "repository": "reg.example/p", "tag": "stable", "digest": ""}
         cadence = report.MAX_AGE_DAYS
@@ -474,6 +482,85 @@ class ReportTest(GitRepoCase):
         _, text = self.run_report("--max-age-days", "365")
         self.assertIn("0 older than 365 days", text)
         self.assertIn("upstream): none.", text)
+
+    def digest_row(self, origin, age, served, pinned=DIGEST_A):
+        """The row of a pin by digest of `origin`, whose tag serves `served` (an exception: the read fails)."""
+        pin = {"name": "p", "origin": origin, "repository": "reg.example/p", "tag": "stable", "digest": pinned}
+        registry = FakeRegistry(digests={("reg.example/p", "stable"): served})
+        return report.assess(pin, age, registry, report.MAX_AGE_DAYS)
+
+    def test_a_new_digest_makes_a_build_time_pin_due_at_any_age_and_a_third_party_pin_only_past_the_cadence(self):
+        inside, past = report.MAX_AGE_DAYS, report.MAX_AGE_DAYS + 1
+        self.assertEqual(report.DUE_AT_ONCE_ORIGINS, ("build-time",))
+        for origin, age, due in (
+            ("build-time", 0, True),
+            ("build-time", inside, True),
+            ("build-time", past, True),
+            # git gave no age: the new digest alone is enough.
+            ("build-time", None, True),
+            ("third-party", 0, False),
+            ("third-party", inside, False),
+            ("third-party", past, True),
+        ):
+            row = self.digest_row(origin, age, DIGEST_B)
+            self.assertTrue(row["digest_moved"], (origin, age))
+            self.assertEqual(report.is_due(row), due, (origin, age))
+            # A third-party pin with no age and a new digest is still one that the report cannot say.
+            self.assertEqual(report.cannot_say(row), origin == "third-party" and age is None, (origin, age))
+
+    def test_a_digest_that_did_not_change_makes_no_pin_due(self):
+        for origin in report.REPORTED_ORIGINS:
+            for age in (0, report.MAX_AGE_DAYS, report.MAX_AGE_DAYS + 1, None):
+                row = self.digest_row(origin, age, DIGEST_A)
+                self.assertIs(row["digest_moved"], False, (origin, age))
+                self.assertFalse(report.is_due(row), (origin, age))
+                self.assertFalse(report.cannot_say(row), (origin, age))
+
+    def test_a_newer_version_alone_makes_a_build_time_pin_due_only_past_the_cadence(self):
+        pin = {"name": "p", "origin": "build-time", "repository": "reg.example/p", "tag": "1.0.0", "digest": DIGEST_A}
+        registry = FakeRegistry(tags={"reg.example/p": ["1.0.0", "1.0.1"]}, digests={("reg.example/p", "1.0.0"): DIGEST_A})
+        self.assertFalse(report.is_due(report.assess(pin, report.MAX_AGE_DAYS, registry, report.MAX_AGE_DAYS)))
+        self.assertTrue(report.is_due(report.assess(pin, report.MAX_AGE_DAYS + 1, registry, report.MAX_AGE_DAYS)))
+
+    def test_a_failed_digest_read_inside_the_cadence_is_cannot_say_for_a_build_time_pin_only(self):
+        fault = RuntimeError("busy")
+        for origin, cannot_say in (("build-time", True), ("third-party", False)):
+            row = self.digest_row(origin, 0, fault)
+            self.assertIsNone(row["digest_moved"], origin)
+            self.assertFalse(report.is_due(row), origin)
+            self.assertEqual(report.cannot_say(row), cannot_say, origin)
+        # A build-time pin by tag alone has no digest to read.
+        row = self.digest_row("build-time", 0, fault, pinned="")
+        self.assertFalse(report.cannot_say(row))
+
+    def test_the_whole_run_names_a_young_build_time_pin_with_a_new_digest_and_no_young_third_party_one(self):
+        text = (self.repo.root / "images.json").read_text(encoding="utf-8")
+        young = [
+            entry("young-base-moved", f"6.0.0@{DIGEST_A}", origin="build-time"),
+            entry("young-base-same", f"7.0.0@{DIGEST_A}", origin="build-time"),
+            entry("young-moved", f"8.0.0@{DIGEST_A}"),
+        ]
+        entries = json.loads(text)["images"] + young
+        self.repo.commit({"images.json": inventory(*entries)}, at=T0 + 95 * DAY)
+        for name, served in (("young-base-moved", DIGEST_B), ("young-base-same", DIGEST_A), ("young-moved", DIGEST_B)):
+            tag = next(e["tag"] for e in young if e["name"] == name).partition("@")[0]
+            self.registry._tags[f"reg.example/{name}"] = [tag]
+            self.registry._digests[(f"reg.example/{name}", tag)] = served
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "output.txt"
+            _, text = self.run_report("--tracking-output", str(output))
+            data = json.loads(output.read_text(encoding="utf-8").partition("=")[2])
+        rows = self.rows(text)
+        self.assertEqual(rows["`young-base-moved`"], ["`6.0.0`", "5", "—", "—", "**new digest**", "—"])
+        self.assertEqual(rows["`young-moved`"], ["`8.0.0`", "5", "—", "—", "**new digest**", "—"])
+        self.assertIn(
+            "Due for a refresh (a `build-time` pin whose tag has a new digest, at any age; a pin older than "
+            "30 days, with a newer version or digest upstream): `old-behind`, `old-moved`, `young-base-moved`.",
+            text,
+        )
+        listed = {pin["name"]: (pin["age_days"], pin["digest_moved"], pin["not_checked"]) for pin in data["pins"]}
+        self.assertEqual(listed["young-base-moved"], (5, True, False))
+        self.assertEqual(sorted(listed), ["old-behind", "old-moved", "unreachable", "young-base-moved"])
 
     def test_the_report_goes_to_the_job_summary_and_changes_no_file_of_the_repository(self):
         before = (self.repo.root / "images.json").read_bytes()
