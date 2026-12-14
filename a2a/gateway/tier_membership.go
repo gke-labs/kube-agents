@@ -163,18 +163,6 @@ func (g *Gateway) tierFor(authors []TaskRequester, unknown bool) (capability.Tie
 	return tier, nil
 }
 
-// sessionTierRefusal is the notice that refuses a person's own turn on a
-// session pod whose thread's authors (delegateAuthors) are at different
-// tiers, or "" to let it run. Only with the tier-identity switch on
-// (Config.TierIdentity): each tier then has its own ServiceAccount, and a
-// session pod keeps its working state (files, a kubeconfig, a clone) from
-// one turn to the next, so a thread that mixed tiers would let a lower
-// tier's turn read what a higher tier's turn left. The rule is a profile
-// task's (tierFor), with its notice, which names the way out (a new thread;
-// /new also starts the authors over). Off, each turn carries its own
-// author's tier, as before. Only a turn that carries a session turn
-// credential is held to it (mintsSessionTurnCredential): a turn without
-// one is handed no tier-scoped access.
 // sessionTierRefusalAhead is sessionTierRefusal for a person's own turn,
 // asked before the route moves, for the pod the turn will run on: the live
 // pod's own authors when it is reused, and, for a fresh pod, every author
@@ -189,6 +177,18 @@ func (g *Gateway) sessionTierRefusalAhead(rec *SessionRecord, requester TaskRequ
 	return g.sessionTierRefusal(rec, taskStart{Requester: requester}, true)
 }
 
+// sessionTierRefusal is the notice that refuses a person's own turn on a
+// session pod whose thread's authors (delegateAuthors) are at different
+// tiers, or "" to let it run. Only with the tier-identity switch on
+// (Config.TierIdentity): each tier then has its own ServiceAccount, and a
+// session pod keeps its working state (files, a kubeconfig, a clone) from
+// one turn to the next, so a thread that mixed tiers would let a lower
+// tier's turn read what a higher tier's turn left. The rule is a profile
+// task's (tierFor), with its notice, which names the way out (a new thread;
+// /new also starts the authors over). Off, each turn carries its own
+// author's tier, as before. Only a turn that carries a session turn
+// credential is held to it (mintsSessionTurnCredential): a turn without
+// one is handed no tier-scoped access.
 func (g *Gateway) sessionTierRefusal(rec *SessionRecord, ts taskStart, ownSession bool) string {
 	if !g.cfg.TierIdentity || !g.mintsSessionTurnCredential(ts, ownSession) {
 		return ""

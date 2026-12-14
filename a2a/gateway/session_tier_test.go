@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -219,4 +220,39 @@ func TestASessionCommandTurnAtADifferentTierIsRefusedBeforeTheRouteMoves(t *test
 		r.SessionRouted, r.Addressee = false, "platform"
 	})
 	c.sendAndWantRefused(t, rec, "/session what is running in prod")
+}
+
+// The switch is on only for exactly "true", as the gateway's other A2A_*
+// switches are and as the operator renders it (#9489): anything else, unset
+// included, is off, so a misspelling fails off, never on.
+func TestFromEnvTierIdentityIsOnOnlyForTrue(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		set   bool
+		want  bool
+	}{
+		{value: "true", set: true, want: true},
+		{value: "1", set: true, want: false},
+		{value: "TRUE", set: true, want: false},
+		{value: "Enabled", set: true, want: false},
+		{value: "", set: true, want: false},
+		{set: false, want: false},
+	} {
+		setBaseEnv(t)
+		if tc.set {
+			t.Setenv("A2A_TIER_IDENTITY", tc.value)
+		} else {
+			t.Setenv("A2A_TIER_IDENTITY", "")
+			if err := os.Unsetenv("A2A_TIER_IDENTITY"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cfg, err := FromEnv()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.TierIdentity != tc.want {
+			t.Errorf("A2A_TIER_IDENTITY=%q (set %v): TierIdentity = %v, want %v", tc.value, tc.set, cfg.TierIdentity, tc.want)
+		}
+	}
 }
