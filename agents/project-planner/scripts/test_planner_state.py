@@ -559,7 +559,7 @@ class ThePlanProposal(unittest.TestCase):
         out = self.make()
         self.assertEqual(out["path"], "knowledge/plan/PLN-2026-014.md")
         self.assertTrue(out["file"].startswith("---\ntype: plan\nid: PLN-2026-014\n"))
-        self.assertIn("status: proposed\n", out["file"])
+        self.assertIn("status: active\n", out["file"])
         self.assertTrue(out["link"].startswith("https://github.com/acme/records/new/main?filename=knowledge/plan/PLN-2026-014.md&value="))
         from urllib.parse import parse_qs, urlsplit
         self.assertEqual(parse_qs(urlsplit(out["link"]).query)["value"], [out["file"]])
@@ -569,6 +569,18 @@ class ThePlanProposal(unittest.TestCase):
         meta = yaml.safe_load(self.make()["file"].split("---\n")[1])
         self.assertEqual([p["approved"] for p in meta["phases"]], [True, False])
         self.assertEqual(meta["phases"][0]["gate"][1], {"kind": "quiet-for", "days": 7, "cites": "acme/gitops#297"})
+
+    def test_the_merged_plan_is_recallable(self):
+        # The default branch is the approved state: once merged, the file is an
+        # active plan the project query recalls (status active) and the
+        # validator passes, with no curator rule to promote it.
+        import yaml
+        out = self.make()
+        meta = yaml.safe_load(out["file"].split("---\n")[1])
+        self.assertEqual(meta["status"], "active")
+        self.assertEqual(ps.plan_refusals(meta), [])
+        report = _validate_project_repo({out["path"]: out["file"]})
+        self.assertTrue(report["ok"], report["problems"])
 
     def test_the_plan_passes_the_records_own_validator(self):
         out = self.make()

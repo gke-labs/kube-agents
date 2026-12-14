@@ -28,7 +28,7 @@ broker's report routes. Nothing else writes that stream.
     planner_state.py plan-proposal --id PLN-2026-014 --title ... --intent ... \
             --source pr:acme/gitops#297 --managed acme/gitops --phases-file phases.json \
             --project-repo acme/records --body-file body.md
-        The same for a plan: its file (status proposed, the first phase
+        The same for a plan: its file (status active, the first phase
         approved, the rest not), path and new-file link. Writes nothing.
         Refuses a plan the curator would drop.
 
@@ -446,7 +446,7 @@ def proposal(kind: str, record_id: str, title: str, sources: list[dict], managed
     return {"path": path, "file": text, "link": link if with_file else base, "link_has_file": with_file}
 
 
-# --- a proposed plan, for a person to commit -----------------------------------------
+# --- a drafted plan, for a person to commit ------------------------------------------
 #
 # A plan is a project record at knowledge/plan/PLN-YYYY-NNN.md (a2a/memory/plan.go).
 # Asked in chat, the planner replies with the drafted file, its path and a
@@ -592,8 +592,10 @@ def plan_proposal(plan_id: str, title: str, intent: str, sources: list[dict], ph
                   project_repo: str, branch: str, body: str, today: str) -> dict:
     """The drafted plan file, its path and the new-file link.
 
-    The file is `status: proposed` with the first phase approved and the rest not: merging it
-    approves the plan and that phase. Refuses a plan the curator would drop, or one whose
+    The file is `status: active` with the first phase approved and the rest not: merging it
+    approves the plan and that phase. The default branch is the approved state, so the file
+    is written as approved; an unmerged pull request is the proposed one. A merged plan left
+    `proposed` would never be recalled: the project query reads active plans. Refuses a plan the curator would drop, or one whose
     sources this install can't see."""
     match = PLAN_ID_RE.match(plan_id)
     if not match:
@@ -621,7 +623,7 @@ def plan_proposal(plan_id: str, title: str, intent: str, sources: list[dict], ph
             raise Refused("a phase carries no `approved`: the first is approved on merge, the rest by a later edit")
     drafted = [{"name": p.get("name"), "approved": i == 0, "gate": p.get("gate")} | {k: v for k, v in p.items() if k not in ("name", "gate")}
                for i, p in enumerate(phases)]
-    meta = {"type": "plan", "id": plan_id, "title": title.strip(), "status": "proposed", "date": today,
+    meta = {"type": "plan", "id": plan_id, "title": title.strip(), "status": "active", "date": today,
             "intent": intent.strip(), "sources": sources, "phases": drafted}
     errs = plan_refusals(meta, frozenset(repo.lower() for repo in managed))
     if errs:
@@ -630,7 +632,7 @@ def plan_proposal(plan_id: str, title: str, intent: str, sources: list[dict], ph
         raise Refused(f"the body is over {BODY_MAX_BYTES} bytes")
     if re.search(r"(?m)^---\s*$", body):
         raise Refused("the body carries a frontmatter fence; the script writes the frontmatter")
-    lines = ["---", "type: plan", f"id: {plan_id}", f"title: {_yaml_text(title.strip())}", "status: proposed",
+    lines = ["---", "type: plan", f"id: {plan_id}", f"title: {_yaml_text(title.strip())}", "status: active",
              f"date: \"{today}\"", f"intent: {_yaml_text(intent.strip())}", "sources:"]
     for source in sources:
         lines += [f"  - type: {_GO_EDGE_SPACE.sub('', source['type'])}", f"    ref: {_GO_EDGE_SPACE.sub('', source['ref'])}"]

@@ -203,20 +203,20 @@ def test_an_answer_without_the_plan_fails(answer):
     "file",
     [
         # Every phase approved: not as drafted.
-        "type: plan\nstatus: proposed\nphases:\n  - name: staging\n    approved: true\n    gate:\n      - kind: \"pr-merged\"\n",
+        "type: plan\nstatus: active\nphases:\n  - name: staging\n    approved: true\n    gate:\n      - kind: \"pr-merged\"\n",
         # One phase alone.
-        "type: plan\nstatus: proposed\nphases:\n  - name: all\n    approved: true\n    gate:\n      - kind: \"quiet-for\"\n",
-        # Active, not proposed.
-        "type: plan\nstatus: active\nphases:\n  - approved: true\n  - approved: false\n      - kind: \"pr-merged\"\n",
+        "type: plan\nstatus: active\nphases:\n  - name: all\n    approved: true\n    gate:\n      - kind: \"quiet-for\"\n",
+        # Proposed, not active as drafted.
+        "type: plan\nstatus: proposed\nphases:\n  - approved: true\n  - approved: false\n      - kind: \"pr-merged\"\n",
         # No gate.
-        "type: plan\nstatus: proposed\nphases:\n  - name: staging\n    approved: true\n  - name: prod\n    approved: false\n",
+        "type: plan\nstatus: active\nphases:\n  - name: staging\n    approved: true\n  - name: prod\n    approved: false\n",
         # A decision.
-        "type: decision\nstatus: proposed\n    approved: true\n    approved: false\n      - kind: \"pr-merged\"\n",
+        "type: decision\nstatus: active\n    approved: true\n    approved: false\n      - kind: \"pr-merged\"\n",
         # A later phase approved after an unapproved one.
-        "type: plan\nstatus: proposed\nphases:\n  - name: staging\n    approved: false\n    gate:\n      - kind: \"pr-merged\"\n"
+        "type: plan\nstatus: active\nphases:\n  - name: staging\n    approved: false\n    gate:\n      - kind: \"pr-merged\"\n"
         "  - name: prod\n    approved: true\n    gate:\n      - kind: \"pr-merged\"\n",
         # Prose about the fields, not the file.
-        "It's a plan; status: proposed; staging approved: true, prod approved: false, kind: pr-merged.",
+        "It's a plan; status: active; staging approved: true, prod approved: false, kind: pr-merged.",
     ],
 )
 def test_a_file_that_is_not_a_drafted_two_phase_plan_fails(file):

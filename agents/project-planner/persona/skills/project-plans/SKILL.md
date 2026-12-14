@@ -20,9 +20,9 @@ Use the phases the person names, in their order: "staging then prod" is two. Whe
 - `{"kind": "pr-merged", "ref": "owner/repo#N"}`: a pull request is merged.
 - `{"kind": "issue-closed", "ref": "owner/repo#N"}`: an issue is closed.
 - `{"kind": "record-active", "ref": "DEC-YYYY-NNN"}`: a decision or lesson is in force.
-- `{"kind": "quiet-for", "days": N, "cites": "owner/repo#N"}`: N days (1 to 365) pass with nothing new on the cited issue or pull request.
+- `{"kind": "quiet-for", "days": N, "cites": "owner/repo#N"}`: N days (1 to 365) pass, counted from when the phase was approved, with no new active lesson merged in that time whose `sources` cite exactly that issue or pull request. It's a quiet spell for the problem the cited item is about: the problem coming back would be recorded as a lesson citing it. Comments or activity on the item itself don't count.
 
-A gate states what must be true before the phase counts as done, so the next one can start. Pick items a person could check: the pull request that ships the phase, or a quiet spell on the issue the fix answers. Cite only pull requests and issues you opened in step 1, or ones the person named, and only decision or lesson records you read in the project repository. Never invent a number. When a phase has no pull request yet, gate it on a quiet spell that cites the source instead, and say so in the body.
+A gate states what must be true before the phase counts as done, so the next one can start. Pick items a person could check: the pull request that ships the phase, or a quiet spell on the issue the fix answers. Cite only pull requests and issues you opened in step 1, or ones the person named, and only decision or lesson records you read in the project repository. Never invent a number. When a phase has no pull request yet, gate it on a quiet spell that cites the source the problem is recorded against, and say so in the body.
 
 Write the phases to a JSON file as a list of `{"name", "gate"}` objects. Leave out `approved`: the script sets it.
 
@@ -51,7 +51,7 @@ python3 "$S" plan-proposal --id PLN-2026-014 \
 - `--managed` repeats once for each repository `identity` lists.
 - `--intent` is the plan's goal in one sentence.
 
-The script writes nothing. It prints `path`, `file`, `link` and `link_has_file`. The file has `status: proposed`, the first phase approved and the rest not. Exit 2 means the plan would not be accepted; `error` says which field. Fix it, or answer with one line that starts `No record to offer:` and says why.
+The script writes nothing. It prints `path`, `file`, `link` and `link_has_file`. The file has `status: active`, the first phase approved and the rest not: it is written as it will read once merged, and until a person merges it, it's only a proposal. Exit 2 means the plan would not be accepted; `error` says which field. Fix it, or answer with one line that starts `No record to offer:` and says why.
 
 ## 5. Reply
 
