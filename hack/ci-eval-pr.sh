@@ -21,6 +21,8 @@
 # ==============================================================================
 
 set -euo pipefail
+# Evidence twin (#9515): planner-drafts-a-plan requires the session front door.
+export EVAL_FRONT_DOOR=session
 
 # The eval rosters, four files beside this script under hack/eval/ (#1546):
 # what every pull request runs, what can red one on a graded failure, what
