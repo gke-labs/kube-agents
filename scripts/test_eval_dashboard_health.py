@@ -30,6 +30,7 @@ import pathlib
 import re
 import tempfile
 import unittest
+from unittest import mock
 from datetime import datetime, timedelta, timezone
 
 import pool_pressure  # the holder map's keys, pinned against health's
@@ -3508,6 +3509,20 @@ class PoolDrift(unittest.TestCase):
         self.assertNotIn("not your change", result["advice"])
         # The repair still travels with the incident: the pool is drifted.
         self.assertEqual(result["incident"]["repairs"][project(1)], {SILENT_FINDING: FINDING_REPAIR.format(project=project(1))})
+
+    def test_a_drift_ingress_finding_that_reds_the_nightly_says_so(self):
+        """A missing drift topic passes a lease but reds a nightly drift case
+        (lapis2002's review of #8859); a missing sink reds neither."""
+        topic, sink = "drift-ingress/topic/missing", "drift-ingress/sink/missing"
+        with mock.patch.dict(FINDING_CHECK, {topic: "drift_audit_ingress", sink: "drift_audit_ingress"}):
+            result = self.judge(pool_scan(drifted={project(i): [topic] for i in (1, 2, 3)}))
+            self.assertTrue(result["advice"].startswith(f"No run reds from {topic}"), result["advice"])
+            self.assertTrue(
+                result["advice"].endswith(f" A nightly drift case on a project with {topic} does red: it publishes to the drift topic and reads its subscription itself."),
+                result["advice"],
+            )
+            result = self.judge(pool_scan(drifted={project(i): [sink] for i in (1, 2, 3)}))
+            self.assertNotIn("nightly drift case", result["advice"])
 
     def test_a_finding_that_reds_runs_beside_one_that_does_not_keeps_the_403_advice_on_its_own_projects(self):
         drifted = {project(1): [FINDING, SILENT_FINDING], project(2): [FINDING], project(3): [FINDING]}

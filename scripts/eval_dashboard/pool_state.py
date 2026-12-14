@@ -435,6 +435,12 @@ def passes_leases(finding_id: str) -> bool:
     return finding_id in verifier.LEASE_SILENT_FINDINGS
 
 
+def reds_nightly_drift_case(finding_id: str) -> bool:
+    """Whether a lease-silent finding still reds a nightly drift case on the
+    project (verifier.DRIFT_INGRESS_NIGHTLY_RED_FINDINGS)."""
+    return finding_id in verifier.DRIFT_INGRESS_NIGHTLY_RED_FINDINGS
+
+
 def checked_projects(document: dict | None) -> int:
     """Projects where at least one GCP check read anything; a partial read
     is not a blind scan, and the GitHub read alone is not a read of the

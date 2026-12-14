@@ -7702,6 +7702,31 @@ class DriftAuditIngressTest(unittest.TestCase):
         self.assertTrue(any("Log Router sinks" in w for w in result.warnings))
         self.assertIn("the sink", result.message.split("verified;")[1])
 
+    def test_a_list_call_failing_in_an_unknown_way_is_unverified_not_missing(self):
+        """A list call reports an empty project as `[]`, so an unknown failure,
+        an empty reply or a reply that is not a list says nothing about absence
+        (lapis2002's review of #8859): no finding, the piece unverified."""
+        unknown = "ERROR: (gcloud.pubsub.topics.list) INVALID_ARGUMENT: bad request"
+        replies = {
+            "unknown failure": (1, "", unknown),
+            "exit 127": (127, "", "gcloud: not found"),
+            "empty stderr": (1, "", ""),
+            "empty reply": (0, "", ""),
+            "null": (0, "null", ""),
+            "an object": (0, "{}", ""),
+        }
+        for label, reply in replies.items():
+            with self.subTest(label):
+                base = self.answers()
+                def run(cmd, *args, **kwargs):
+                    return reply if " ".join(cmd[1:4]).endswith(" list") else base(cmd, *args, **kwargs)
+                with mock.patch.object(checker, "run_cmd", side_effect=run):
+                    result = checker.check_drift_audit_ingress(self.PROJECT)
+                self.assertEqual(result.findings, [])
+                self.assertTrue(result.passed, result.details)
+                self.assertFalse(result.read)
+                self.assertEqual(result.message, "Not checked")
+
     def test_an_unread_list_does_not_claim_the_writer_grant_verified(self):
         for refused in ("pubsub topics list", "logging sinks list"):
             with self.subTest(refused=refused):

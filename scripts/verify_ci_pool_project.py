@@ -1056,6 +1056,13 @@ DRIFT_INGRESS_FINDINGS = frozenset(
     | {FINDING_DRIFT_INGRESS_DETECTOR_PREFIX + role for role in DRIFT_INGRESS_DETECTOR_ROLES}
 )
 LEASE_SILENT_FINDINGS = LEASE_SILENT_FINDINGS | DRIFT_INGRESS_FINDINGS
+# The drift-ingress findings that red a nightly drift case on the project (the
+# comment above): the pool-drift advice says so instead of "no run reds".
+DRIFT_INGRESS_NIGHTLY_RED_FINDINGS = frozenset(
+    {FINDING_DRIFT_INGRESS_TOPIC_MISSING, FINDING_DRIFT_INGRESS_SUBSCRIPTION_MISSING, FINDING_DRIFT_INGRESS_SUBSCRIPTION_TOPIC}
+    | {FINDING_DRIFT_INGRESS_PUBLISHER_PREFIX + member for member in DRIFT_INGRESS_TOPIC_PUBLISHERS}
+    | {FINDING_DRIFT_INGRESS_DETECTOR_PREFIX + role for role in DRIFT_INGRESS_DETECTOR_ROLES}
+)
 # How much of a refusal's text a detail line carries.
 DRIFT_INGRESS_ERR_EXCERPT = 200
 
@@ -5086,9 +5093,11 @@ def check_drift_audit_ingress(project_id: str) -> CheckResult:
         return bool(number) and number in named
 
     def read(cmd: List[str], what: str, pubsub: bool = False) -> Tuple[Optional[object], bool]:
-        """(parsed JSON, read): None with read True when the resource is absent
-        (Pub/Sub disabled in this project included); read False when the
-        command could not tell."""
+        """(listed items, read): None with read True when the resources are
+        absent because Pub/Sub is disabled in this project; read False when the
+        command could not tell. A list call reports an empty project as an
+        empty JSON list, so any other failure, or a reply that is not a list,
+        leaves its pieces unverified rather than missing."""
         nonlocal read_any
         rc, out, err = run_cmd(cmd)
         if rc != 0:
@@ -5096,14 +5105,16 @@ def check_drift_audit_ingress(project_id: str) -> CheckResult:
                 read_any = True
                 details.append(f"{what} absent: the Pub/Sub API is disabled in {project_id}")
                 return None, True
-            if _record_unreadable(err, f"{what}: {(err or '').strip()[:DRIFT_INGRESS_ERR_EXCERPT]}", f"Could not read {what} in {project_id}", details, warnings):
-                return None, False
-            read_any = True
-            return None, True
+            reason = _unread_reason(err) or (err or "").strip()[:DRIFT_INGRESS_ERR_EXCERPT] or NO_OUTPUT_REASON
+            warnings.append(Unread(f"Could not read {what} in {project_id}: {reason}"))
+            return None, False
         try:
             parsed = json.loads(out or "null")
         except ValueError as exc:
             warnings.append(Unread(f"Could not read {what} in {project_id}: gcloud printed no JSON ({exc})"))
+            return None, False
+        if not isinstance(parsed, list):
+            warnings.append(Unread(f"Could not read {what} in {project_id}: gcloud printed no list"))
             return None, False
         read_any = True
         return parsed, True
