@@ -29,11 +29,12 @@ limitations under the License.
 // Which fields hold another package's type is the field model
 // scripts/gen_crd_docs.go prints (its rows' "external" flag), read on stdin:
 //
-//	go run ../scripts/gen_crd_docs.go -dir api/v1alpha1 | go run ./cmd/crd-trim -dir config/crd/bases
+//	(cd .. && GOTOOLCHAIN=local go run scripts/gen_crd_docs.go -dir k8s-operator/api/v1alpha1 -kinds $(CRD_TRIM_KINDS)) \
+//	  | go run ./cmd/crd-trim -dir config/crd/bases
 //
-// `make manifests` runs it between controller-gen and prettier. A row whose
-// path the CRD does not have fails the run, so the model and the CRD cannot
-// drift apart without the step saying so.
+// `make manifests` runs it so, between controller-gen and prettier, over the
+// kinds in the Makefile's CRD_TRIM_KINDS; kinds_test.go holds that list to the
+// docs site's. A model row whose path the CRD does not have fails the run.
 package main
 
 import (

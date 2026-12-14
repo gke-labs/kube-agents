@@ -57,6 +57,29 @@ spec:
               name:
                 description: Name is ours.
                 type: string
+              owner:
+                description: Owner is ours.
+                properties:
+                  team:
+                    description: Team is ours too.
+                    type: string
+                type: object
+              shelves:
+                additionalProperties:
+                  description: Shelf is ours.
+                  properties:
+                    volume:
+                      description: Volume on a shelf is ours.
+                      properties:
+                        name:
+                          allOf:
+                          - description: upstream text in allOf
+                          description: upstream text
+                          type: string
+                      type: object
+                  type: object
+                description: Shelves is ours.
+                type: object
               volume:
                 description: Volume is ours; its fields are upstream's.
                 properties:
@@ -97,6 +120,17 @@ spec:
             type: object
           status:
             description: Status is the widget's status.
+            properties:
+              conditions:
+                description: Conditions is ours.
+                items:
+                  description: upstream condition text
+                  properties:
+                    reason:
+                      description: upstream text
+                      type: string
+                  type: object
+                type: array
             type: object
         type: object
     served: true
@@ -108,8 +142,14 @@ const widgetModel = `{"kinds":[{"kind":"Widget","spec":[
   {"path":"name","external":false},
   {"path":"volume","external":true},
   {"path":"volumes","external":true},
-  {"path":"volumesByName","external":true}
-],"status":[]}]}`
+  {"path":"volumesByName","external":true},
+  {"path":"owner","external":false},
+  {"path":"owner.team","external":false},
+  {"path":"shelves","external":false},
+  {"path":"shelves{}.volume","external":true}
+],"status":[
+  {"path":"conditions","external":true}
+]}]}`
 
 func writeWidget(t *testing.T, crd string) (dir, path string) {
 	t.Helper()
@@ -122,6 +162,11 @@ func writeWidget(t *testing.T, crd string) (dir, path string) {
 }
 
 func trimmedSpec(t *testing.T, model string) map[string]any {
+	t.Helper()
+	return trimmedTree(t, model, "spec")
+}
+
+func trimmedTree(t *testing.T, model, tree string) map[string]any {
 	t.Helper()
 	dir, path := writeWidget(t, widgetCRD)
 	if err := run(strings.NewReader(model), dir); err != nil {
@@ -142,11 +187,11 @@ func trimmedSpec(t *testing.T, model string) map[string]any {
 	if err != nil {
 		t.Fatal(err)
 	}
-	spec, err := lookup(root, "spec")
+	node, err := lookup(root, tree)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return spec
+	return node
 }
 
 func descriptionAt(t *testing.T, spec map[string]any, path string) (string, bool) {
@@ -200,8 +245,44 @@ func TestLocalFieldsAndTheSchemaRootKeepTheirDescriptions(t *testing.T) {
 	if got, _ := spec["description"].(string); got != "Spec is the widget's spec." {
 		t.Errorf("spec description %q", got)
 	}
-	if got, _ := descriptionAt(t, spec, "properties/name"); got != "Name is ours." {
-		t.Errorf("name description %q", got)
+	for path, want := range map[string]string{
+		"properties/name":                                           "Name is ours.",
+		"properties/owner":                                          "Owner is ours.",
+		"properties/owner/properties/team":                          "Team is ours too.",
+		"properties/shelves":                                        "Shelves is ours.",
+		"properties/shelves/additionalProperties":                   "Shelf is ours.",
+		"properties/shelves/additionalProperties/properties/volume": "Volume on a shelf is ours.",
+	} {
+		if got, _ := descriptionAt(t, spec, path); got != want {
+			t.Errorf("%s: description %q, want %q", path, got, want)
+		}
+	}
+}
+
+func TestAMapValuesExternalFieldIsTrimmedBelowIt(t *testing.T) {
+	spec := trimmedSpec(t, widgetModel)
+	for _, path := range []string{
+		"properties/shelves/additionalProperties/properties/volume/properties/name",
+		"properties/shelves/additionalProperties/properties/volume/properties/name/allOf",
+	} {
+		if got, ok := descriptionAt(t, spec, path); ok {
+			t.Errorf("%s: kept upstream description %q", path, got)
+		}
+	}
+}
+
+func TestTheStatusTreeIsTrimmedToo(t *testing.T) {
+	status := trimmedTree(t, widgetModel, "status")
+	if got, _ := descriptionAt(t, status, "properties/conditions"); got != "Conditions is ours." {
+		t.Errorf("conditions description %q", got)
+	}
+	for _, path := range []string{
+		"properties/conditions/items",
+		"properties/conditions/items/properties/reason",
+	} {
+		if got, ok := descriptionAt(t, status, path); ok {
+			t.Errorf("%s: kept upstream description %q", path, got)
+		}
 	}
 }
 

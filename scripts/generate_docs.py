@@ -193,7 +193,7 @@ FOOTPRINT_PAGE = REPO / "docs/site/src/content/docs/install/prerequisites.md"
 FOOTPRINT_PROFILES_JSON = REPO / "tests/data/footprint_profiles.json"
 HELM_BINARY = install_footprint.HELM_BINARY
 # The paragraph above the tables, rendered once here rather than kept by hand
-# on each page, so the three pages cannot drift apart. It states what the
+# on each page, so the field pages cannot drift apart. It states what the
 # tables leave out: standard metadata, the inside of upstream Kubernetes
 # types (which the CRD itself leaves undescribed: k8s-operator/cmd/crd-trim),
 # every paragraph of a field's documentation after the first other than its

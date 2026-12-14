@@ -25,16 +25,19 @@ import (
 )
 
 // storedCRDBudget is the most a committed CRD may weigh as compact JSON, the
-// form the API server stores it in. A CRD is one etcd object, and etcd
-// refuses a write over its request limit, 1.5 MiB by default; the API
-// server adds metadata and managedFields, though those stay small for a CRD
-// because spec.versions is an atomic list (one managedFields entry, not the
-// schema's tree). A quarter of a MiB under 1 MiB leaves room for both, and
-// fails here months before an install would.
+// form the API server stores it in. A CRD is one etcd object. etcd's default
+// request limit is 1.5 MiB, but a provider may set its own, and 1 MiB is the
+// size Kubernetes holds a Secret or ConfigMap to, so 1 MiB is the line kept
+// clear here. The API server adds metadata and managedFields, which stay
+// small for a CRD: spec.versions is an atomic list, so managedFields record it
+// as one field, not the schema's tree (about 2 KB on a live install). A
+// quarter of a MiB under 1 MiB leaves room for both, and fails here long
+// before an install would.
 //
-// The same CRD files are most of the Helm release record, which has its own
-// tighter check (scripts/chart_release_size.py); this one keeps a CRD's
-// growth visible on its own.
+// This guards a CRD's growth, not the trim: `make manifests` and CI's
+// "Verify generated manifests are up to date" step keep the committed CRDs
+// trimmed. The same files are most of the Helm release record, which has its
+// own, tighter check (scripts/chart_release_size.py).
 const storedCRDBudget = 768 * 1024
 
 const crdBasesDir = "../../config/crd/bases"
