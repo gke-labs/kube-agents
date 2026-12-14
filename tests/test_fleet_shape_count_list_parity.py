@@ -20,6 +20,7 @@ import unittest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 FLEETSHAPE_GO = REPO_ROOT / "k8s-operator/cmd/k8s-event-watcher/fleetshape.go"
+ENDPOINT_GO = REPO_ROOT / "k8s-operator/internal/clusterprofiles/endpoint.go"
 POLICY_DIR = REPO_ROOT / "agents/platform/scripts"
 # The table's opening and closing lines. The block between them is read as a
 # whole, not line by line: every struct literal in it, however many share a
@@ -29,6 +30,8 @@ POLICY_DIR = REPO_ROOT / "agents/platform/scripts"
 # the comparison.
 GO_LIST_PATHS_OPEN = "var fleetShapeListPaths = []fleetShapeListPath{"
 GO_LIST_PATHS_CLOSE = "}"
+GO_DESCRIBE_FIELDS_OPEN = "var describeClusterFields = []googleapi.Field{"
+GO_MASTER_AUTH_FIELD_PREFIX = "masterAuth/"
 GO_COMMENT = re.compile(r"//.*$", re.MULTILINE)
 # One struct literal and its trailing comma; the fields inside are split on
 # commas, which no field value here carries.
@@ -183,6 +186,42 @@ class FleetShapeCountListParity(unittest.TestCase):
                 "through the broker that cluster would read 0 nodes and still count",
             )
         self.assertIn("CurrentNodeCount", fields)
+
+    def test_direct_describe_cluster_fields_match_broker_projection(self) -> None:
+        """Direct Workload Identity describes send describeClusterFields as a
+        Google API partial-response mask; hold it equal to the broker's cluster
+        projection so direct and brokered installs read the exact same fields."""
+        source = ENDPOINT_GO.read_text(encoding="utf-8")
+        lines = source.splitlines()
+        start = next((i for i, line in enumerate(lines) if line.strip() == GO_DESCRIBE_FIELDS_OPEN), None)
+        self.assertIsNotNone(start, f"{ENDPOINT_GO.relative_to(REPO_ROOT)} declares no describeClusterFields")
+        assert start is not None
+        body_lines: list[str] = []
+        closed = False
+        for line in lines[start + 1 :]:
+            if line.strip() == GO_LIST_PATHS_CLOSE:
+                closed = True
+                break
+            body_lines.append(line)
+        self.assertTrue(closed, "describeClusterFields never closes")
+        body = GO_COMMENT.sub("", "\n".join(body_lines))
+        go_fields: set[str] = set()
+        for raw in body.split(","):
+            token = raw.strip()
+            if not token:
+                continue
+            match = GO_STRING.match(token)
+            self.assertIsNotNone(match, f"describeClusterFields entry is not a quoted literal: {token!r}")
+            assert match is not None
+            go_fields.add(match.group(1))
+        broker_fields = set(watcher_policy.CLUSTER_FIELDS) | {
+            f"{GO_MASTER_AUTH_FIELD_PREFIX}{name}" for name in watcher_policy.CLUSTER_MASTER_AUTH_FIELDS
+        }
+        self.assertEqual(
+            go_fields,
+            broker_fields,
+            "endpoint.go describeClusterFields drifted from watcher_policy CLUSTER_FIELDS + CLUSTER_MASTER_AUTH_FIELDS",
+        )
 
 
 if __name__ == "__main__":
