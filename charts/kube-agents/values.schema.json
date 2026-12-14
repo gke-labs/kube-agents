@@ -2265,10 +2265,10 @@
                 "additionalProperties": false,
                 "required": ["apiGroups", "resources", "verbs"],
                 "properties": {
-                  "apiGroups": { "type": "array", "items": { "type": "string" } },
-                  "resources": { "type": "array", "items": { "type": "string" } },
-                  "resourceNames": { "type": "array", "items": { "type": "string" } },
-                  "verbs": { "type": "array", "items": { "type": "string", "enum": ["get", "list", "watch"] } }
+                  "apiGroups": { "type": "array", "minItems": 1, "maxItems": 16, "items": { "type": "string", "maxLength": 253 } },
+                  "resources": { "type": "array", "minItems": 1, "maxItems": 32, "items": { "type": "string", "maxLength": 253, "not": { "pattern": "^secrets(/|$)" } } },
+                  "resourceNames": { "type": "array", "maxItems": 32, "items": { "type": "string", "maxLength": 253 } },
+                  "verbs": { "type": "array", "minItems": 1, "maxItems": 3, "items": { "type": "string", "enum": ["get", "list", "watch"] } }
                 }
               }
             }

@@ -75,8 +75,25 @@ class BuiltinTierPermissions(unittest.TestCase):
             {"builtinTierExtraReadRules": [{**_EXTRA, "verbs": ["create"]}]},
             {"builtinTierExtraReadRules": [{"apiGroups": ["x"], "verbs": ["get"]}]},
             {"builtinTierExtraReadRules": [{**_EXTRA, "nonResourceURLs": ["/healthz"]}]},
+            {"builtinTierExtraReadRules": [{**_EXTRA, "resources": []}]},
+            {"builtinTierExtraReadRules": [{**_EXTRA, "apiGroups": []}]},
+            {"builtinTierExtraReadRules": [{**_EXTRA, "verbs": []}]},
+            {"builtinTierExtraReadRules": [{**_EXTRA, "apiGroups": [""], "resources": ["secrets"]}]},
+            {"builtinTierExtraReadRules": [{**_EXTRA, "resources": [f"r{i}" for i in range(33)]}]},
         ):
             self.assertNotEqual(_render(security).returncode, 0, security)
+
+    def test_a_non_string_switch_renders_as_off_without_the_schema(self):
+        # With schema validation skipped, a bool or number neither fails the
+        # template nor turns the rules on.
+        for value in ("true", "1"):
+            out = subprocess.run(
+                [_HELM, "template", "t", str(_CHART), *_REQUIRED, "--skip-schema-validation",
+                 "--set", f"platformAgent.security.tierIdentity={value}", "--show-only", "templates/tiers.yaml"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertNotIn("permissions", out.stdout)
 
     def test_more_rules_than_the_crd_holds_fail_the_render(self):
         room = 64 - len(self.rules)

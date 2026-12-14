@@ -1,6 +1,7 @@
 # The built-in Tiers' read rules with platformAgent.security.tierIdentity
 # Enabled (#9517): every built-in read but what a Tier may not name, plus
-# metrics.k8s.io. Held to the API server's discovery and to the broker's reads
+# metrics.k8s.io and the GitOps resources kube-agents reads (Argo CD, Flux,
+# Config Sync). Held to the API server's discovery and to the broker's reads
 # by TestTheBuiltinTierReadRulesMatchDiscovery and test_builtin_tier_read_rules.py.
 rules:
   - apiGroups: [""]
@@ -41,6 +42,9 @@ rules:
   - apiGroups: [apiregistration.k8s.io]
     resources: [apiservices, apiservices/status]
     verbs: [get, list, watch]
+  - apiGroups: [argoproj.io]
+    resources: [applications]
+    verbs: [get, list, watch]
   - apiGroups: [apps]
     resources: [controllerrevisions, daemonsets, daemonsets/status, deployments, deployments/scale, deployments/status, replicasets, replicasets/scale, replicasets/status, statefulsets, statefulsets/scale, statefulsets/status]
     verbs: [get, list, watch]
@@ -52,6 +56,9 @@ rules:
     verbs: [get, list, watch]
   - apiGroups: [certificates.k8s.io]
     resources: [certificatesigningrequests, certificatesigningrequests/approval, certificatesigningrequests/status]
+    verbs: [get, list, watch]
+  - apiGroups: [configsync.gke.io]
+    resources: [reposyncs, rootsyncs]
     verbs: [get, list, watch]
   - apiGroups: [coordination.k8s.io]
     resources: [leases]
@@ -67,6 +74,9 @@ rules:
     verbs: [get, list, watch]
   - apiGroups: [kubeagents.x-k8s.io]
     resources: [agentplugins, agentplugins/status, agentprofiles, agentprofiles/status, agentschedules, agentschedules/status, dispatchjobtemplates, platformagents, platformagents/status, schedulerunners, teambindings, tiers, tiers/status]
+    verbs: [get, list, watch]
+  - apiGroups: [kustomize.toolkit.fluxcd.io]
+    resources: [kustomizations]
     verbs: [get, list, watch]
   - apiGroups: [metrics.k8s.io]
     resources: [nodes, pods]
@@ -88,6 +98,9 @@ rules:
     verbs: [get, list, watch]
   - apiGroups: [scheduling.k8s.io]
     resources: [priorityclasses]
+    verbs: [get, list, watch]
+  - apiGroups: [source.toolkit.fluxcd.io]
+    resources: [gitrepositories, ocirepositories]
     verbs: [get, list, watch]
   - apiGroups: [storage.k8s.io]
     resources: [csidrivers, csinodes, csistoragecapacities, storageclasses, volumeattachments, volumeattachments/status, volumeattributesclasses]

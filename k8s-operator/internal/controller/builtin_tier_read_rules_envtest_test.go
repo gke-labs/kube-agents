@@ -22,10 +22,20 @@ import (
 // (#9517).
 var builtinTierReadRulesFile = filepath.Join("..", "..", "..", "charts", "kube-agents", "files", "builtin-tier-read-rules.yaml")
 
-// builtinTierAggregatedReads are the resources the rules name that the
-// envtest API server doesn't serve, being an aggregated API: metrics.k8s.io,
-// which `kubectl top` reads and the broker allows.
-var builtinTierAggregatedReads = map[string]bool{"metrics.k8s.io/nodes": true, "metrics.k8s.io/pods": true}
+// builtinTierReadsBeyondDiscovery are the resources the rules name that the
+// envtest API server doesn't serve: metrics.k8s.io, an aggregated API that
+// `kubectl top` reads, and the GitOps resources the operator's minimal reader
+// ClusterRole grants (buildMinimalPlatformRole) for the GitOps skills.
+var builtinTierReadsBeyondDiscovery = map[string]bool{
+	"metrics.k8s.io/nodes":                       true,
+	"metrics.k8s.io/pods":                        true,
+	"argoproj.io/applications":                   true,
+	"kustomize.toolkit.fluxcd.io/kustomizations": true,
+	"source.toolkit.fluxcd.io/gitrepositories":   true,
+	"source.toolkit.fluxcd.io/ocirepositories":   true,
+	"configsync.gke.io/rootsyncs":                true,
+	"configsync.gke.io/reposyncs":                true,
+}
 
 func loadBuiltinTierReadRules(t *testing.T) []agentv1alpha1.TierRule {
 	t.Helper()
@@ -59,7 +69,7 @@ func tierRuleRefuses(group, resource string) bool {
 
 // The built-in tiers' read rules are every resource the API server serves a
 // read verb on, less what a Tier may not name, and nothing it doesn't serve
-// but metrics.k8s.io. A Kubernetes bump that adds a resource fails here until
+// but builtinTierReadsBeyondDiscovery. A Kubernetes bump that adds a resource fails here until
 // the file names it, so with tier identity on the built-in tiers read what the
 // broker reads today, CustomResourceDefinitions aside (#9517).
 func TestTheBuiltinTierReadRulesMatchDiscovery(t *testing.T) {
@@ -114,7 +124,7 @@ func TestTheBuiltinTierReadRulesMatchDiscovery(t *testing.T) {
 		switch {
 		case tierRuleRefuses(g, res):
 			refused = append(refused, k)
-		case !served[k] && !builtinTierAggregatedReads[k]:
+		case !served[k] && !builtinTierReadsBeyondDiscovery[k]:
 			unknown = append(unknown, k)
 		}
 	}

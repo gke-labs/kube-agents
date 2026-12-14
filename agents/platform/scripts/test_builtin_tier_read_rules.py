@@ -3,10 +3,12 @@
 With platformAgent.security.tierIdentity Enabled, the chart's read and
 unattended Tiers carry charts/kube-agents/files/builtin-tier-read-rules.yaml.
 Each resource there must be one the credential broker's command policy already
-lets a task read, so turning tier identity on narrows the built-in tiers (to the
-listed resources) and never widens them. The other direction, that the list
-names every built-in resource, is TestTheBuiltinTierReadRulesMatchDiscovery in
-the operator's envtests.
+lets a task read. The broker reads any resource but Secrets, so in practice this
+pins that the list holds no Secret read the broker refuses; what a Tier may not
+name at all (a proxy, exec, attach or portforward subresource, a node
+subresource) is the Tier CRD's to refuse, and that the list names exactly the
+served resources is TestTheBuiltinTierReadRulesMatchDiscovery, both in the
+operator's envtests.
 """
 
 import unittest
