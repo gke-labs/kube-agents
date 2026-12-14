@@ -110,6 +110,12 @@ _SMALL_MODULE_OUTPUTS = {
     "gvisor_disk_size_gb": "100",
     "gvisor_disk_type": '"pd-balanced"',
 }
+# Lines the stub's `state show` prints after the resource text, for the test
+# of a reader that stops at its first match. At about 40 bytes a line this is
+# more than 2 MiB: more than a pipe holds (64 KiB by default on Linux, 1 MiB at
+# most for an unprivileged process), so the stub cannot finish its write
+# before the reader has taken the value.
+_LONG_STATE_SHOW_LINES = 65536
 
 
 class LifecycleScriptGuardTest(unittest.TestCase):
@@ -1281,6 +1287,46 @@ resource "google_service_account" "agent" {
         )
         self.assertEqual(proc.returncode, 1)
         self.assertIn("standard_disk_size_gb resolved to '100'", proc.stderr)
+
+    def test_guard_node_pool_shape_reads_a_state_show_that_writes_past_the_value(self):
+        """node_config_attr's filter stops at its first match. A `state show` piped
+        straight into it still has output to write, meets a closed pipe and dies of
+        SIGPIPE, and pipefail ends the apply with 141 and no message. The stub's output
+        is longer than a pipe holds, so no timing decides the result: the first run
+        catches the 141 on a shape that matches, the second that the value read from
+        the long output is the recorded one."""
+        padding = "\n".join(
+            f"# line {number:05d} after the resource text" for number in range(_LONG_STATE_SHOW_LINES))
+        proc = self._run_guard(
+            "guard_node_pool_shape",
+            state_list=self._STANDARD_ADDRESS,
+            state_show=self._standard_cluster_state("e2-standard-4", 100, "pd-balanced") + "\n" + padding,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+
+        lost_line = self._run_guard(
+            "guard_node_pool_shape",
+            state_list=self._STANDARD_ADDRESS,
+            state_show=self._standard_cluster_state("n2-standard-8", 200, "pd-balanced") + "\n" + padding,
+        )
+        self.assertEqual(lost_line.returncode, 1)
+        self.assertIn(
+            "standard_machine_type resolved to 'e2-standard-4', but this state's cluster runs the default pool on 'n2-standard-8'",
+            lost_line.stderr)
+
+    def test_guard_node_pool_shape_ends_on_a_state_show_that_fails(self):
+        """The guard skips an attribute that state does not have, so a state show that
+        fails must not read as one: the run ends with terraform's status, as it did
+        when the filter was on the pipe."""
+        proc = self._run_guard(
+            'terraform() { [[ "${1:-} ${2:-}" == "state show" ]] && return 7; command terraform "$@"; }; '
+            'guard_node_pool_shape; echo "the guard returned"',
+            state_list=self._STANDARD_ADDRESS,
+            state_show=self._standard_cluster_state("n2-standard-8", 200, "pd-balanced"),
+        )
+        self.assertEqual(proc.returncode, 7, proc.stderr)
+        self.assertNotIn("the guard returned", proc.stdout)
 
     def test_guard_pubsub_subscription_no_op_when_chat_disabled(self):
         """A subscription in state whose feature is switched off is a teardown, not a rename."""
