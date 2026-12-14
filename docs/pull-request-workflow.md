@@ -1010,7 +1010,10 @@ Before enabling on-demand mode, verify two runtime assumptions against the live 
 `GITHUB_TOKEN` sees `OWNER`/`MEMBER` in GraphQL `authorAssociation` for private org members (see
 [`pr-comment-conversation.md`](designs/pr-comment-conversation.md) — installation tokens without org
 `members: read` can return `CONTRIBUTOR`), and (b) that one real comment post succeeds under the
-`permission-pull-requests: write`-only App token. To switch the blocking job to on-demand: (1) list
+`permission-pull-requests: write`-only App token. For (b), run `auto-enqueue.yml` by hand with
+`smoke_trigger_test_pr` set to your own open pull request and `dry_run` off: the run mints that
+token, posts one test comment that is not a command, and skips the sweep.
+To switch the blocking job to on-demand: (1) list
 the posting App under `trusted_apps` in `GoogleCloudPlatform/oss-test-infra`'s
 `prow/oss/plugins.yaml`, (2) set `SMOKE_TRIGGER_MODE=approval` (and
 `SMOKE_TRIGGER_ALLOW_EXTERNAL=true` only after `trusted_apps` is live, otherwise approved external
