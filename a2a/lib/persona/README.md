@@ -79,9 +79,10 @@ A field under `optional` can be set in the release that adds it.
 
 The allowed keys are:
 
-- `maxOutputTokens`: a positive whole number as YAML reads it (so `1e3`,
-  `0x10` and `017` are numbers too), the most output tokens one model
-  response may produce. No worker honours it yet.
+- `maxOutputTokens`: a positive whole number as YAML reads it, the most
+  output tokens one model response may produce. `1e3` is 1000 and `0x10`
+  is 16, and a leading zero reads as octal, so `017` is 15. No worker
+  honours it yet.
 
 Workers from before the block refuse `optional` itself, as an unknown
 top-level key. So no shipped persona uses it until a release that reads it
