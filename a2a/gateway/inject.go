@@ -340,6 +340,13 @@ type InjectEntry struct {
 	// reply: a reader (the eval harness) sets these entries apart by it.
 	ReplyTo string `json:"replyTo,omitempty"`
 	Report  bool   `json:"report,omitempty"`
+	// Cards is set on a terminal entry only, when the chain's turn handed
+	// the ask to kanban cards (HandOffObserver): the turn's own posts are
+	// the hand-off acknowledgement, and a card's report, relayed later as a
+	// Report entry, is the answer. The conversation reads as it always did;
+	// a reader grading the answer (the eval harness) reads the mark. A
+	// gateway older than the field sets none.
+	Cards bool `json:"cards,omitempty"`
 	// Kept is set on the one relayed post the gateway keeps under its root
 	// for the next human turn (the card's settled report, the request's
 	// `report`), never on a progress line: a reader waiting for that report
@@ -708,6 +715,10 @@ type injectConversation struct {
 	// this conversation, so a reader that arrives after the event still
 	// learns the answer rather than waiting for one that has been and gone.
 	terminals map[string]string
+	// handedOff holds the tasks the gateway said handed the ask to cards
+	// (TaskHandedOff) whose terminal entry has not been written yet; that
+	// entry takes the mark (InjectEntry.Cards) and the id.
+	handedOff map[string]bool
 	// started records the tasks handleInbound minted on this conversation,
 	// and accepted the ones whose submission then reached the bus, which is
 	// what POST /inject waits for. Two logs rather than one: a task is
@@ -1134,6 +1145,22 @@ func (a *InjectAdapter) TaskStarted(conversation, taskID string) {
 	a.appendLocked(conv, InjectEntry{Kind: InjectEntryTask, TaskID: taskID})
 }
 
+// ObservesHandOffs is the HandOffObserver answer: the door's caller grades
+// the answer, so every conversation it holds takes the mark.
+func (a *InjectAdapter) ObservesHandOffs(string) bool { return true }
+
+// TaskHandedOff keeps the mark for the task's terminal entry, which
+// TaskTerminal writes next.
+func (a *InjectAdapter) TaskHandedOff(conversation, taskID string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	conv := a.conversationLocked(conversation)
+	if conv.handedOff == nil || len(conv.handedOff) >= injectMaxEntries {
+		conv.handedOff = map[string]bool{}
+	}
+	conv.handedOff[taskID] = true
+}
+
 // TaskTerminal records a task's terminal state, which is what a reader
 // awaits. It lands AFTER the relay has posted the deliverable (relayTerminal
 // posts, then edits the rolling line, then announces), so a caller that sees
@@ -1157,9 +1184,11 @@ func (a *InjectAdapter) TaskTerminal(conversation, taskID string, state lib.Task
 		// answered with the publish-failed refusal.
 		conv.publishFailed.add(taskID)
 	}
+	cards := conv.handedOff[taskID] && state == lib.StateCompleted
+	delete(conv.handedOff, taskID)
 	a.appendLocked(conv, InjectEntry{
 		Kind: InjectEntryTerminal, TaskID: taskID, State: string(state), Source: string(source),
-		Reason: truncateRunes(reason, injectMaxEntryBytes),
+		Reason: truncateRunes(reason, injectMaxEntryBytes), Cards: cards,
 	})
 }
 
