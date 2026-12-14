@@ -477,7 +477,10 @@ class ShadowReportStoredVerifier(_StoredReportVerifier):
         ids = [str(fid) for fid in envelope.get("finding_ids") or []]
         missing = [m.id_contains for m in self.required_findings if not any(m.matches(fid) for fid in ids)]
         if missing:
-            return "; ".join(f"no finding in its document has an id containing every one of {m}" for m in missing)
+            # The stored ids follow, near misses first (verifiers.stored_ids_note), as on a phrase miss.
+            return "; ".join(
+                f"no finding in its document has an id containing every one of {m}" for m in missing
+            ) + verifiers.stored_ids_note(ids, [fragment for m in missing for fragment in m])
         present = [
             f"{fid} (every one of {m.id_contains})" for m in self.forbidden_findings for fid in ids if m.matches(fid)
         ]

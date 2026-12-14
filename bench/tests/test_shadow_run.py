@@ -327,6 +327,16 @@ def test_a_required_finding_passes_when_one_id_holds_every_fragment(root):
     assert result.status == "pass", result.reason
 
 
+def test_a_required_finding_miss_lists_the_stored_ids(root):
+    """As a phrase miss does (verifiers.stored_ids_note): the ids the document held, near misses first."""
+    _store(root, CANARY, _split_envelope())
+    result = _shadow(required_findings=[{"id_contains": ["no-pdb.", "deployment-notification-relay"]}])
+    assert result.status == "fail"
+    assert "(its finding ids: " in result.reason
+    note = result.reason[result.reason.index("(its finding ids: ") :]
+    assert note.index("deployment-notification-relay") < note.index(BINDING_ID)
+
+
 def test_a_required_finding_fails_when_its_fragments_are_only_in_different_ids(root):
     """Each fragment is in some id, but no one id holds both: phrases would pass this, the entry doesn't."""
     _store(root, CANARY, _split_envelope())
