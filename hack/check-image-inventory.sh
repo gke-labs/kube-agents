@@ -264,9 +264,10 @@ check_base_image golang k8s-operator/Dockerfile GOLANG_IMAGE GOLANG_VERSION
 check_base_image distroless-static k8s-operator/Dockerfile DISTROLESS_IMAGE DISTROLESS_VERSION
 check_base_image python examples/inference-replay/replay-proxy/Dockerfile PYTHON_IMAGE PYTHON_VERSION
 check_base_image python deploy/sandbox/Dockerfile PYTHON_IMAGE PYTHON_VERSION
-# The sandbox's yq-builder stage compiles yq from its upstream Go module with the
-# same builder. No check_go_directive call follows for it: the module is not of
-# this repository, and tests/test_sandbox_yq_from_source.py holds the stage's
+# The sandbox's yq-builder, helm-builder, leeway-builder, and tofu-builder stages
+# compile those CLIs from their upstream Go modules with the same builder. No
+# check_go_directive call follows for them: the modules are not of this
+# repository, and tests/test_sandbox_yq_from_source.py holds yq-builder's
 # GOTOOLCHAIN line and its Go floor.
 check_base_image golang deploy/sandbox/Dockerfile GOLANG_IMAGE GOLANG_VERSION
 check_base_image python deploy/docker/Dockerfile PYTHON_IMAGE PYTHON_VERSION

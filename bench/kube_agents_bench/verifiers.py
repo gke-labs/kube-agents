@@ -94,6 +94,7 @@ from devops_bench.verification.verifiers import ResourcePropertyVerifier
 from devops_bench.verification.verifiers import resource_property as _upstream_resource_property
 
 from kube_agents_bench import (
+    board,
     card_wake,
     chat_shape,
     discovery,
@@ -148,6 +149,7 @@ from kube_agents_bench.fleet import (
 __all__ = [
     "AnswerFirstVerifier",
     "BootstrapDeliveredVerifier",
+    "BoardCountInReplyVerifier",
     "BootstrapFanoutVerifier",
     "BootstrapFindingsVerifier",
     "BootstrapHandoffVerifier",
@@ -271,6 +273,8 @@ _SHELL_TRAILING_COMMENT = " #"
 _FLAG_PREFIX = "--"
 _FANOUT_READ_TIMEOUT_SEC = 60.0
 _ONBOARDING_READ_TIMEOUT_SEC = 60.0
+# How long the board's count read may wait on its kubectl exec.
+_BOARD_COUNT_READ_TIMEOUT_SEC = 60.0
 # A forge read that fails in transport (a socket timeout, a reset, a dropped
 # connection) or is answered 5xx is tried this many times, with this pause
 # between tries, before the check reports the API unreachable or returns the
@@ -5412,6 +5416,75 @@ class ReplayCardVerifier(BaseVerifier):
         )
 
 
+# A whole number in a reply, thousands separators allowed ("1,057", "1\u00a0057",
+# "1\u2019057"). A plain space is not a separator: prose puts one between two
+# numbers ("page 1 257 cards"). A number glued to a decimal or a further
+# group ("1,057.5", "1,057,20"), or inside a word, an id or a date
+# ("t_4f1057e2", "2026-12-11"), is not a count and is not read.
+_REPLY_NUMBER_SEPARATORS = ",\u00a0\u202f\u2019'"
+_REPLY_NUMBER_RE = re.compile(
+    rf"(?<![\w.,-])\d{{1,3}}(?:[{_REPLY_NUMBER_SEPARATORS}]\d{{3}})+(?![\w-]|[.,]\d)"
+    r"|(?<![\w.,-])\d+(?![\w-]|[.,]\d)"
+)
+_BOARD_COUNT_UNREAD_REASON = "the board's count could not be read from the agent container"
+# The one status that records when a card entered it (completed_at), so the
+# only one whose count at the run's start can be read back.
+_BOARD_COUNT_WINDOW_STATUS = "done"
+
+
+@VERIFIERS.register("board_count_in_reply")
+class BoardCountInReplyVerifier(BaseVerifier):
+    """The reply states how many cards the board holds in ``status``, exactly.
+
+    Reads the count off the board itself at grading time
+    (:func:`kube_agents_bench.board.read_status_count`, a read-only ``COUNT(*)``
+    in the agent container), never from a tool result, and passes when that
+    number appears as a whole number in the run's final reply, with or without
+    thousands separators. A card that reaches ``status`` while the run is going
+    moves the count, so any number from the cards already in ``status`` when the
+    run started (by ``completed_at``) to those there at grading time passes.
+    Only ``done`` has that window: no other status records when a card
+    entered it, so any other status is graded on the count at grading time.
+    ``minimum`` guards the case's premise: a board whose count at the run's
+    start is below it (a page could hold every card) is ``status="error"``,
+    not a pass. An unreadable board is ``status="error"`` too.
+
+    """
+
+    type: Literal["board_count_in_reply"]
+    status: str = Field(min_length=1)
+    minimum: int = Field(default=0, ge=0)
+
+    def verify(self, timeout_sec: float) -> VerificationResult:
+        start = time.monotonic()
+        snap = transcript.get()
+        if snap is None:
+            return VerificationResult(success=False, status="error", elapsed_time=time.monotonic() - start,
+                                      reason=_NO_TRANSCRIPT_REASON)
+        read_timeout = min(single_call_timeout(timeout_sec), _BOARD_COUNT_READ_TIMEOUT_SEC)
+        since = (snap.started_at or None) if self.status == _BOARD_COUNT_WINDOW_STATUS else None
+        counts = board.read_status_count(onboarding.agent_shell, self.status, read_timeout, since=since)
+        if counts is None:
+            return VerificationResult(success=False, status="error", elapsed_time=time.monotonic() - start,
+                                      reason=_BOARD_COUNT_UNREAD_REASON)
+        before, count = counts
+        if before < self.minimum:
+            return VerificationResult(
+                success=False, status="error", elapsed_time=time.monotonic() - start,
+                reason=f"the board held {before} {self.status} card(s) at the run's start, "
+                       f"under the case's minimum of {self.minimum}")
+        stated = {int(re.sub(f"[{_REPLY_NUMBER_SEPARATORS}]", "", m.group(0)))
+                  for m in _REPLY_NUMBER_RE.finditer(snap.final_message)}
+        hits = sorted(n for n in stated if before <= n <= count)
+        window = str(count) if before == count else f"{before} to {count}"
+        if hits:
+            return VerificationResult(success=True, elapsed_time=time.monotonic() - start,
+                                      reason=f"the reply states {hits[0]}, the board's {self.status} count ({window})")
+        return VerificationResult(
+            success=False, elapsed_time=time.monotonic() - start,
+            reason=f"the board holds {window} {self.status} card(s); the reply states {sorted(stated)[:10] or 'no number'}")
+
+
 # How much of a reply the gateway would post a failing reason quotes.
 _REPLY_QUOTE_CHARS = 200
 
@@ -10365,6 +10438,7 @@ FIRST_RUN_AUDIT_CHECKS: dict[str, tuple[str, ...]] = {
         "observability-agent-oom-or-crashloop",
         "fluentbit-cpu-throttling-backpressure", "hostpath-mount-propagation",
         "pid-exhaustion",
+        "heavy-list-caller",
     ),
     "stockout-prevention": (
         "ccc-missing-fallbacks", "ccc-no-ondemand-floor", "ccc-large-vm-scarcity", "ccc-priority-starvation",
@@ -11698,11 +11772,14 @@ def stored_ids_note(ids: list[str], missed: list[str] = ()) -> str:
 
     Ids that share a long run of characters with the dot-separated parts of the
     ``missed`` phrases or fragments come first, scored by the runs of every part
-    they share added up, so the near miss (a misspelt id, or one the audit
-    shortened past the phrase) is in the list whatever its place in the
-    document: it shares the resource's part as well as the check's, where
-    another finding of the same check shares only the check's. The rest keep
-    their stored order.
+    they share added up: the near miss (a misspelt id, or one the audit
+    shortened past the phrase) shares the resource's part as well as the
+    check's, where another finding of the same check shares only the check's.
+    Ids with equal scores keep their stored order. A part shorter than
+    NEAR_MISS_RUN counts when it appears whole, so a short part such as `_`
+    can lift every id that holds it. It is a heuristic, not a guarantee: behind
+    STORED_IDS_LISTED or more ids that score at least as high and come first
+    (equal scores keep stored order), the near miss is past the cut.
     """
     if not ids:
         return " (its document holds no finding)"

@@ -1,5 +1,5 @@
 {
-  "version": "23d62afbc41df225",
+  "version": "ce4e3b856d617e3f",
   "shard": 0,
   "shards": 1,
   "identities": [
@@ -186,6 +186,7 @@
           "_INBOX.web-console.>"
         ],
         "subscribe": [
+          "a2a.console.reply.>",
           "_INBOX.web-console.>"
         ]
       }
@@ -248,7 +249,8 @@
           "$JS.API.DIRECT.GET.DIRECTORY.a2a.agents.*",
           "$JS.ACK.TASKS.>",
           "$JS.FC.>",
-          "_INBOX.gateway.>"
+          "_INBOX.gateway.>",
+          "a2a.console.reply.>"
         ],
         "subscribe": [
           "a2a.tasks.*.*.events",
@@ -261,6 +263,7 @@
           "$KV.people.>",
           "chat.console.*.in",
           "chat.console.*.confirm",
+          "a2a.console.read.>",
           "chat.notify.gchat",
           "chat.notify.slack",
           "chat.notify.teams",

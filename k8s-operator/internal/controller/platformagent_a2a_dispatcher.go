@@ -551,7 +551,7 @@ func buildA2ADispatcherPodsRoleBinding(agent *agentv1alpha1.PlatformAgent) *rbac
 // enforces. They are disjoint shares of the ceiling, and together leave at
 // least one slot reserved for neither, so top-level unattended work can always
 // run. The child reserve comes first, because without it waiting parents can
-// deadlock the ceiling; the interactive reserve, max(1, ceil(ceiling/3)), gets
+// deadlock the ceiling; the interactive reserve (wantInteractiveReserve) gets
 // what is left. A ceiling of 1 reserves nothing: every task runs alone, and a
 // parent there can never start a child.
 func dispatchReserves(agent *agentv1alpha1.PlatformAgent, ceiling int) (child, interactive int) {
@@ -560,13 +560,28 @@ func dispatchReserves(agent *agentv1alpha1.PlatformAgent, ceiling int) (child, i
 	}
 	// From the ceiling given, not the agent's: the shortfall advice asks
 	// what other ceilings would do.
-	wantChild := max(1, (ceiling+2)/3)
-	if t := profileTuning(agent); t != nil && t.ChildReserve != nil {
-		wantChild = *t.ChildReserve
-	}
-	child = min(wantChild, ceiling-1)
-	interactive = min(max(1, (ceiling+2)/3), ceiling-1-child)
+	child = min(wantChildReserve(agent, ceiling), ceiling-1)
+	interactive = min(wantInteractiveReserve(ceiling), ceiling-1-child)
 	return child, interactive
+}
+
+// wantChildReserve is the child reserve a ceiling asks for before trimming:
+// the CR's childReserve, else max(1, ceil(ceiling/3)).
+func wantChildReserve(agent *agentv1alpha1.PlatformAgent, ceiling int) int {
+	if t := profileTuning(agent); t != nil && t.ChildReserve != nil {
+		return *t.ChildReserve
+	}
+	return max(1, (ceiling+2)/3)
+}
+
+// wantInteractiveReserve is the interactive reserve a ceiling asks for before
+// trimming: max(1, ceiling/3 rounded to the nearest). Rounded rather than up,
+// as the child reserve is, so the two reserves together never grow faster
+// than the ceiling: raising the ceiling never lowers the shared slots left
+// for top-level unattended work (#9356). Rounded up, both took a slot at
+// 7, 10, 13 and so on, and a ceiling of 7 left fewer shared slots than 6.
+func wantInteractiveReserve(ceiling int) int {
+	return max(1, (ceiling+1)/3)
 }
 
 // reasonProfileDeadlineCapped is the Warning Event on the PlatformAgent when a
@@ -590,15 +605,12 @@ func cappedTaskDeadline(agent *agentv1alpha1.PlatformAgent, p *agentv1alpha1.Age
 const reasonProfileReservesShort = "ProfileReservesShort"
 
 // dispatchReservesShortfall says which reserve the ceiling can't honour in
-// full, or "". Each reserve's promise is max(1, ceil(ceiling/3)) unless the
-// CR sets childReserve; dispatchReserves trims them to leave a slot for
-// top-level unattended work, child first.
+// full, or "". The promises are wantChildReserve and wantInteractiveReserve;
+// dispatchReserves trims them to leave a slot for top-level unattended work,
+// child first.
 func dispatchReservesShortfall(agent *agentv1alpha1.PlatformAgent, ceiling, child, interactive int) string {
-	promised := max(1, (ceiling+2)/3)
-	wantChild := promised
-	if t := profileTuning(agent); t != nil && t.ChildReserve != nil {
-		wantChild = *t.ChildReserve
-	}
+	promised := wantInteractiveReserve(ceiling)
+	wantChild := wantChildReserve(agent, ceiling)
 	var short []string
 	if child < wantChild {
 		short = append(short, fmt.Sprintf("the child reserve is %d of %d", child, wantChild))
@@ -619,8 +631,8 @@ func dispatchReservesShortfall(agent *agentv1alpha1.PlatformAgent, ceiling, chil
 
 // smallestHonouringCeiling is the smallest ceiling above this one at which
 // dispatchReserves honours both reserves in full, or 0 if none up to the
-// CRD's maximum does. Not monotonic in general (the default reserves are
-// honoured at 3 but not at 4), so it searches.
+// CRD's maximum does. It searches rather than solving, so it stays right if
+// either promise changes shape.
 func smallestHonouringCeiling(agent *agentv1alpha1.PlatformAgent, ceiling int) int {
 	for c := ceiling + 1; c <= 1000; c++ {
 		child, interactive := dispatchReserves(agent, c)
@@ -634,12 +646,7 @@ func smallestHonouringCeiling(agent *agentv1alpha1.PlatformAgent, ceiling int) i
 // dispatchReservesShortfall0 reports whether both reserves are honoured in
 // full at ceiling, without building the message.
 func dispatchReservesShortfall0(agent *agentv1alpha1.PlatformAgent, ceiling, child, interactive int) bool {
-	promised := max(1, (ceiling+2)/3)
-	wantChild := promised
-	if t := profileTuning(agent); t != nil && t.ChildReserve != nil {
-		wantChild = *t.ChildReserve
-	}
-	return child >= wantChild && interactive >= promised
+	return child >= wantChildReserve(agent, ceiling) && interactive >= wantInteractiveReserve(ceiling)
 }
 
 // dispatcherGrantNames are the profiles the dispatch config lists and every
@@ -1199,7 +1206,11 @@ func (r *PlatformAgentReconciler) reconcileA2ADispatcherDraining(ctx context.Con
 
 // reconcileA2ADispatcherWithJobMode is reconcileA2ADispatcherDraining, also
 // returning what this pass made of Job mode, for the DispatcherJobMode
-// condition Reconcile writes on its way out (syncDispatcherJobMode).
+// condition Reconcile writes on its way out (syncDispatcherJobMode). It
+// renders the dispatcher's fence itself (fenced false); reconcileA2AStack
+// calls reconcileA2ADispatcherHolding instead, with what this pass's fences
+// applied, so this chain (reconcileA2ADispatcher, ...Draining, ...WithJobMode)
+// is the tests' way in, for a pass with no fences pass ahead of it.
 // jobModeTornDown when the pass tore Job mode down: the dispatcher disabled
 // and removed, or the signal off and the gate-off sweep done. nil when the
 // pass made nothing of it: a read that answered neither way and changed
@@ -1207,7 +1218,7 @@ func (r *PlatformAgentReconciler) reconcileA2ADispatcherDraining(ctx context.Con
 // since a step after the Jobs Role failing doesn't undo what the pass did to
 // it.
 func (r *PlatformAgentReconciler) reconcileA2ADispatcherWithJobMode(ctx context.Context, agent *agentv1alpha1.PlatformAgent, profiles []agentv1alpha1.AgentProfile, profileNamespaceReady bool, draining []a2aDispatchProfile, supervisorForm string) (jobModeVerdict *metav1.Condition, profileErr error, err error) {
-	return r.reconcileA2ADispatcherHolding(ctx, agent, profiles, profileNamespaceReady, dispatchConfigHold{}, draining, supervisorForm)
+	return r.reconcileA2ADispatcherHolding(ctx, agent, profiles, profileNamespaceReady, dispatchConfigHold{}, draining, supervisorForm, false)
 }
 
 // dispatchConfigHold is what reconcileA2AStack's one reading of the profile
@@ -1237,7 +1248,11 @@ const profileNamespaceAbsentSinceAnnotation = "kubeagents.x-k8s.io/profile-names
 // first such pass. Past that the namespace is taken as gone: the profiles
 // drain as for a removal. The pass after the namespace is back renders the
 // config from the profiles again.
-func (r *PlatformAgentReconciler) reconcileA2ADispatcherHolding(ctx context.Context, agent *agentv1alpha1.PlatformAgent, profiles []agentv1alpha1.AgentProfile, profileNamespaceReady bool, hold dispatchConfigHold, draining []a2aDispatchProfile, supervisorForm string) (jobModeVerdict *metav1.Condition, profileErr error, err error) {
+//
+// fenced says the pass's fences (reconcileA2ANetworkFences) already wrote the
+// dispatcher's fence, so it is left out of this render and a running install
+// applies it once per pass.
+func (r *PlatformAgentReconciler) reconcileA2ADispatcherHolding(ctx context.Context, agent *agentv1alpha1.PlatformAgent, profiles []agentv1alpha1.AgentProfile, profileNamespaceReady bool, hold dispatchConfigHold, draining []a2aDispatchProfile, supervisorForm string, fenced bool) (jobModeVerdict *metav1.Condition, profileErr error, err error) {
 	// Past the size one identity-map shard can carry, the map leaves the
 	// dispatcher's entry out, so it is torn down as though switched off; the
 	// DispatcherCeiling condition says why (gke-labs/kube-agents#5381). The
@@ -1456,10 +1471,13 @@ func (r *PlatformAgentReconciler) reconcileA2ADispatcherHolding(ctx context.Cont
 		cm,
 		buildA2ADispatcherConfigRole(agent),
 		buildA2ADispatcherConfigRoleBinding(agent),
-		// The fence before the pod whose listener it guards.
-		buildA2ADispatcherNetworkPolicy(agent),
-		dispatcher,
 	}
+	// The fence before the pod whose listener it guards, unless this pass's
+	// fences already applied it (reconcileA2ANetworkFences).
+	if !fenced {
+		owned = append(owned, buildA2ADispatcherNetworkPolicy(agent))
+	}
+	owned = append(owned, dispatcher)
 	for _, obj := range owned {
 		if err := ctrl.SetControllerReference(agent, obj, r.Scheme); err != nil {
 			return jobModeVerdict, nil, err
