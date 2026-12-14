@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests for github_api.py — shared GitHub API client for repository scripts."""
 
+import http.client
 import json
 import sys
 import unittest
@@ -187,6 +188,24 @@ class GitHubAPITest(unittest.TestCase):
         res = api.get("/test")
         self.assertEqual(res, {"status": "ok"})
         self.assertEqual(len(calls), 2)
+
+    def test_dropped_connection_is_retried_and_raises_after_attempts(self):
+        """A connection dropped before the status line (`RemoteDisconnected`) or
+        mid-body (`IncompleteRead`) escapes `urllib.request` without a
+        `URLError` wrapper and without a `.reason` attribute."""
+        for dropped in (
+            http.client.RemoteDisconnected("Remote end closed connection without response"),
+            http.client.IncompleteRead(b"partial"),
+        ):
+            with self.subTest(error=type(dropped).__name__):
+                api, calls = self._api([dropped, {"status": "ok"}])
+                self.assertEqual(api.get("/test"), {"status": "ok"})
+                self.assertEqual(len(calls), 2)
+
+                api, calls = self._api([dropped] * github_api.REQUEST_ATTEMPTS)
+                with self.assertRaises(type(dropped)):
+                    api.get("/test")
+                self.assertEqual(len(calls), github_api.REQUEST_ATTEMPTS)
 
 
 class HasMarkerCommentTest(unittest.TestCase):
