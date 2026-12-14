@@ -1200,5 +1200,34 @@ class ReplayMarkerTest(unittest.TestCase):
             self.assertEqual(marked, plain)
 
 
+# A stored-report miss's reason ends with the finding ids its document held
+# (bench/kube_agents_bench/verifiers.py stored_ids_note). An id can hold
+# `rate-limit`, which STORM_REASON_RE reads as a rate-limited run.
+STORED_IDS_MISS = (
+    "VerificationCorrectness=0.0 (floor 1.0) -- the-report: no_forge/local: no finding in its document has an "
+    "id containing ['blocking-pdb.'] (its finding ids: no-pdb.seeded-a.shop.deployment-rate-limiter, "
+    "probes-liveness.seeded-a.shop.deployment-rate-limiter)"
+)
+
+
+class StoredIdsNoteTest(unittest.TestCase):
+    def test_an_id_in_the_note_is_not_read_as_the_harness_wording(self):
+        for reason in (STORED_IDS_MISS, STORED_IDS_MISS[: STORED_IDS_MISS.index("rate-limiter") + len("rate-limiter")], STORED_IDS_MISS.replace("(its finding ids: no-pdb", "(its finding ids: rate-limit-pool")):
+            self.assertEqual(classify.rep_kind({"result": "fail", "reason": reason}), "fail", reason)
+
+    def test_an_empty_document_note_is_taken_out_too(self):
+        reason = "VerificationCorrectness=0.0 (floor 1.0) -- x: no finding in its document has an id containing ['a'] (its document holds no finding)"
+        self.assertEqual(classify.STORED_IDS_NOTE_RE.sub("", reason), reason[: reason.index(" (its document")])
+
+    def test_the_harness_wording_outside_the_note_still_reads_as_a_storm(self):
+        storm = "the agent's model call hit a rate limit (HTTP 429) before it answered" + STORED_IDS_MISS[STORED_IDS_MISS.index(" (its finding ids"):]
+        self.assertEqual(classify.rep_kind({"result": "fail", "reason": storm}), "storm")
+
+    def test_the_note_is_the_one_the_bench_writes(self):
+        source = (pathlib.Path(__file__).resolve().parents[1] / "bench" / "kube_agents_bench" / "verifiers.py").read_text(encoding="utf-8")
+        self.assertIn('" (its finding ids: ', source)
+        self.assertIn('" (its document holds no finding)"', source)
+
+
 if __name__ == "__main__":
     unittest.main()

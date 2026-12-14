@@ -1213,6 +1213,9 @@ kubectl apply -f config/admission/a2a-dispatcher-job-policy.yaml
 kubectl apply -f config/admission/agentschedule-builtin-policy.yaml
 kubectl apply -f config/admission/agentschedule-creator-policy.yaml
 kubectl apply -f config/admission/operator-rbac-policy.yaml
+# Setting, changing or removing a Tier's spec.permissions, or deleting a Tier that has them,
+# needs escalate on clusterroles.
+kubectl apply -f config/admission/tier-permissions-policy.yaml
 # Names no principal as shipped, so it refuses each create and each change of a TeamBinding.
 # First put the user names that may write one into the `principals` variable, as a CEL list in
 # the quoted YAML value: expression: "['ana@example.com']". A later apply of the unchanged file

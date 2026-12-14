@@ -448,6 +448,7 @@ jobs:
             --nightly-writers-b-prefix "$NIGHTLY_WRITERS_B_PREFIX" \
             --nightly-writers-c-prefix "$NIGHTLY_WRITERS_C_PREFIX" \
             --slack-lane-prefix \
+            --validated-capabilities \
             --lane-nightly-prefix "gitlab=$GITLAB_NIGHTLY_NEXT_PREFIX" \
             --lane-pr-glob "ghes=$GHES_PR_GLOB" \
             --lane-nightly-prefix "ghes=$GHES_WEEKLY_PREFIX" \

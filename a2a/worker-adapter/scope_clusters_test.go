@@ -164,7 +164,7 @@ func turnEnvOf(t *testing.T, parts ...lib.Part) map[string]string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return turnDelegateServer(delegateTemplate("/run/pod.sock"), true, "/run/turn.sock", &lib.Envelope{Payload: payload}).Env
+	return turnDelegateServer(delegateTemplate("/run/pod.sock"), true, "/run/turn.sock", DefaultDelegateTaskDir, &lib.Envelope{Payload: payload}).Env
 }
 
 // A turn's scopeClusters part reaches the delegate server beside its

@@ -47,9 +47,10 @@ RELEASE = re.compile(r"^(\d+)\.(\d+)(?:\.(\d+))?")
 IMAGE_INVENTORY = "images.json"
 # The inventory entry of the Go builder image that every Go builder stage starts from.
 GO_BUILDER_IMAGE = "golang"
-# The Go of a builder tag that names a patch (`1.27.5-alpine`, `1.27.5`); a tag
+# The Go of a builder tag that names a patch (`1.27.5-alpine`, `1.27.5`), with
+# or without the digest of the pin after it (`1.27.5-alpine@sha256:...`); a tag
 # that names a minor (`1.27-alpine`) does not match.
-BUILDER_PATCH_TAG = re.compile(r"^(\d+\.\d+\.\d+)(?:-\S+)?$")
+BUILDER_PATCH_TAG = re.compile(r"^(\d+\.\d+\.\d+)(?:[-@]\S+)?$")
 
 
 def _go_mods() -> list[str]:
@@ -159,6 +160,10 @@ class GoToolchainFloorTest(unittest.TestCase):
     def test_a_builder_tag_is_read_as_a_patch_or_not_at_all(self):
         self.assertEqual(_builder_patch("1.27.5-alpine"), "1.27.5")
         self.assertEqual(_builder_patch("1.27.10"), "1.27.10")
+        digest = "@sha256:" + "a" * 64
+        self.assertEqual(_builder_patch("1.27.5-alpine" + digest), "1.27.5")
+        self.assertEqual(_builder_patch("1.27.5" + digest), "1.27.5")
+        self.assertEqual(_builder_patch("1.27-alpine" + digest), "")
         self.assertEqual(_builder_patch("1.27-alpine"), "")
         self.assertEqual(_builder_patch("1.28rc1-alpine"), "")
         self.assertEqual(_builder_patch("alpine"), "")
