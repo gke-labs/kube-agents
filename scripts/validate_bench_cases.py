@@ -685,6 +685,13 @@ FIXTURE_NOT_READY = {
         "it from managed_repos and every other fleet-audit case on main would then "
         "refuse; run it by hand against such an install"
     ),
+    "upgrade-retrospective-ledger-goes-to-the-gitops-repository": (
+        "#7834: needs an install whose managed_repos list holds the gitops repository "
+        "behind another repository, which comes only when role gitops moves to a "
+        "repository that is in the list already; no CI eval install declares a "
+        "second managed repository, and the operator never removes one from "
+        "managed_repos; run it by hand against such an install"
+    ),
     "gitops-drift-no-repository-triage": (
         "#3313: needs an install with no usable GitOps repository (a PlatformAgent "
         "whose spec.integration.repositories is empty); every CI eval install "
