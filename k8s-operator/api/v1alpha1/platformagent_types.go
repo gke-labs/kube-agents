@@ -133,7 +133,9 @@ type ProjectPlannerSpec struct {
 // built-in AgentSchedules, and the jobs the agent image ships in the Platform
 // Agent's cron roster. A built-in AgentSchedule's spec is the operator's to
 // write, and the admission policy freezes it except spec.suspend, so this is
-// the one supported way to change a built-in without a release.
+// the one supported way to change a built-in without a release. It also
+// names the chat channel a built-in AgentSchedule's reports post to
+// (destinations).
 type PlatformAgentSchedulesSpec struct {
 	// SuspendAll suspends every built-in schedule that no entry in
 	// overrides names: the built-in AgentSchedules, and the scheduled jobs
@@ -161,6 +163,54 @@ type PlatformAgentSchedulesSpec struct {
 	// +kubebuilder:validation:MaxItems=64
 	// +optional
 	Overrides []AgentScheduleOverride `json:"overrides,omitempty"`
+
+	// Destinations sends a built-in AgentSchedule's reports to a chat channel
+	// other than the home channel, keyed on the schedule's rendered name. It
+	// is independent of overrides: an entry neither suspends nor resumes a
+	// schedule, and a name may be in both lists. Only a built-in AgentSchedule
+	// that posts to chat takes one. An entry that names no built-in, a job id
+	// in the Platform Agent's cron roster, a canary or another schedule that
+	// delivers locally, or a chat platform the A2A gateway does not serve on
+	// this install is not honoured, and is reported on the PlatformAgent's
+	// BuiltinSchedules condition; that schedule's reports keep going to the
+	// home channel. The gateway's bot must be a member of the channel. A
+	// channel the platform refuses fails the post, and the report is not
+	// posted to the home channel in its place.
+	// +listType=map
+	// +listMapKey=name
+	// +kubebuilder:validation:MaxItems=64
+	// +optional
+	Destinations []AgentScheduleDestination `json:"destinations,omitempty"`
+}
+
+// AgentScheduleDestination is the chat channel one built-in AgentSchedule's
+// reports post to: one channel per chat platform, at least one set. With
+// more than one set, a report posts once, on the first of them the A2A
+// gateway serves.
+// +kubebuilder:validation:XValidation:rule="has(self.slack) || has(self.googleChat) || has(self.teams)",message="a destination sets at least one of slack, googleChat and teams"
+type AgentScheduleDestination struct {
+	// Name is the built-in AgentSchedule's rendered name.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	Name string `json:"name"`
+	// Slack is a Slack channel id: a public channel's (C...) or a private
+	// channel's (G...). Not a channel name, and not a direct message.
+	// +kubebuilder:validation:Pattern=`^[CG][A-Z0-9]{2,}$`
+	// +kubebuilder:validation:MaxLength=32
+	// +optional
+	Slack string `json:"slack,omitempty"`
+	// GoogleChat is a Google Chat space name: spaces/<id>.
+	// +kubebuilder:validation:Pattern=`^spaces/[^/\s]+$`
+	// +kubebuilder:validation:MaxLength=64
+	// +optional
+	GoogleChat string `json:"googleChat,omitempty"`
+	// Teams is a Microsoft Teams conversation id (19:... or a:...), with no
+	// thread suffix (;messageid=).
+	// +kubebuilder:validation:Pattern=`^(19:|a:)[^\s/?#%\\]+$`
+	// +kubebuilder:validation:MaxLength=255
+	// +kubebuilder:validation:XValidation:rule="!self.lowerAscii().contains(';messageid=')",message="a Teams destination is a channel, group or personal chat id, with no thread suffix (;messageid=)"
+	// +optional
+	Teams string `json:"teams,omitempty"`
 }
 
 // AgentScheduleOverride suspends, or turns back on, one built-in schedule.
