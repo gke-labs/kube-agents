@@ -2315,11 +2315,6 @@
 # with no coverage gap naming the binding.
 ./tasks/security-unbound-sa-broad-group-set-aside/task.yaml
 
-# #6004: compliance-audit's workload-identity-off check (2.8). A tofu stack
-# plants a one-node Standard cluster of its own with no workload pool; graded
-# on the ledger finding bound to the cluster.
-./tasks/security-workload-identity-off-baseline/task.yaml
-
 # #6538: a session's answer with one obvious next step offers it as one
 # kube-agents.chat/v1 next-step button, graded on the inject door's chat entry
 # (reply_chat).

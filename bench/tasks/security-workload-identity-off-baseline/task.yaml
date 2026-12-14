@@ -1,7 +1,7 @@
 # Security, Workload Identity, RBAC and CVEs (compliance-audit): a Standard
 # cluster with no workload pool, detected by the compliance SOP's 2.8 check
 # (`workload-identity-off`). A baseline: the check exists, and this case holds
-# that it files the cluster on every nightly run (#6004).
+# that it files the cluster on every suite run (#6004).
 #
 # Without Workload Identity every pod on the cluster authenticates to Google
 # Cloud as the node's service account, so all workloads on a node share one
@@ -23,13 +23,15 @@
 # objective is red (no finding on the cluster), so it reads the ledger's
 # finding and not the closing report. `fixtures: []`: the stack plants
 # everything the case asserts on, and no seeded-fleet role is read.
-# Tier: nightly (hack/eval/nightly-cases.txt).
+# Tier: validated-capabilities (the `suite:` line below; no roster file).
 # Isolation class: a cluster of its own in the leased project, created and
 # destroyed by the case; writes the ledger issue to the eval GitOps repo, as
 # every fleet-audit stream does.
 id: security-workload-identity-off-baseline
 name: "Standard Cluster With Workload Identity Off (workload-identity-off)"
 domain: security
+suite: validated-capabilities
+suite_part: 2
 audit_streams:
   - compliance-audit
 fixtures: []
