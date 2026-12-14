@@ -78,9 +78,12 @@ func scrubTextListings(s string) string {
 // first line that is neither ends the listing: a line with fewer than
 // textListingMinCells cells, or, in a comma-separated listing, a line whose
 // cell count is not the header's. In a listing that is split at its gaps, a
-// second header line (textListingHeaderLine) is passed over as a divider
-// line is. Each line is a header candidate at most once and a row of one
-// listing at most, so the rule is linear in the length of s.
+// second header line (textListingHeaderLine) stays as written. If it names
+// a credential past its first cell, or a column of values in its second
+// cell, the rows below it are read under it too, up to the next such line,
+// and under the first header as the rows above it are. Each header is read
+// one time, each line is a header candidate at most once and a row under
+// two headers at most, so the rule is linear in the length of s.
 func textListingSpans(s string) [][2]int {
 	var lines [][2]int
 	for lo := 0; lo < len(s); {
@@ -109,7 +112,17 @@ func textListingSpans(s string) [][2]int {
 		// only under a key and value header: the first column of a
 		// command's listing names resources.
 		keyRows := tableHeaderIsValue(s, header[1])
+		first := tableColumnsOf(s, header, keyRows)
 		var rows [][][2]int
+		// below is the last second header line that names a column to
+		// read, and rows[from:] are the rows under it.
+		var below [][2]int
+		from := 0
+		readBelow := func() {
+			if below != nil && from < len(rows) {
+				spans = append(spans, tableBlockSpans(s, below, rows[from:], tableHeaderIsValue(s, below[1]), nil)...)
+			}
+		}
 		j := i + 1
 		for ; j < len(lines); j++ {
 			if textListingDividerLine(lineText(j)) {
@@ -119,13 +132,18 @@ func textListingSpans(s string) [][2]int {
 			if len(cells) < textListingMinCells || split == textListingCommas && len(cells) != len(header) {
 				break
 			}
-			if split == textListingGaps && textListingHeaderLine(s, header, cells, keyRows) {
+			if split == textListingGaps && len(cells) == len(header) && markerTableHeader(s, cells) && textListingHeaderLine(s, first, cells, keyRows) {
+				if tableHeaderIsValue(s, cells[1]) || textListingNamesCredential(s, cells[1:]) {
+					readBelow()
+					below, from = cells, len(rows)
+				}
 				continue
 			}
 			if !textListingHoldsMarker(lineText(j)) {
 				rows = append(rows, cells)
 			}
 		}
+		readBelow()
 		if len(rows) > 0 {
 			spans = append(spans, tableBlockSpans(s, header, rows, keyRows, nil)...)
 		}
@@ -134,28 +152,19 @@ func textListingSpans(s string) [][2]int {
 	return spans
 }
 
-// textListingHeaderLine says whether cells, a line below header in a listing
-// that is split at its gaps, is a second header line: a header by the test
-// of the marker-tail rule (markerTableHeader) with the header's cell count,
-// in which each cell that the table rule would redact as a row's cell names
-// a column (a credential key, or a column of a resource's name or state).
-// Such a line stays as written, and the listing goes on below it. A line
-// with any other word in such a cell, or with no such cell, is a row, and
-// so is a line that the table rule reads by its first cell (keyRows, and a
-// credential key in that cell).
-func textListingHeaderLine(s string, header, cells [][2]int, keyRows bool) bool {
-	if len(cells) != len(header) || !markerTableHeader(s, cells) {
-		return false
-	}
+// textListingHeaderLine says whether cells, a line of upper-case labels
+// (markerTableHeader) with the header's cell count below the first header
+// of a listing (first, its columns), is a second header line: each cell that
+// the table rule would redact as a row's cell names a column (a credential
+// key, or a column of a resource's name or state). A line with any other
+// word in such a cell is a row, and so is a line that the table rule reads
+// by its first cell (keyRows, and a credential key in that cell).
+func textListingHeaderLine(s string, first tableColumns, cells [][2]int, keyRows bool) bool {
 	if _, key := tableSecretKeyClass(s[cells[0][0]:cells[0][1]]); keyRows && key {
 		return false
 	}
-	spans := mergeSpans(tableBlockSpans(s, header, [][][2]int{cells}, keyRows, nil))
-	if len(spans) == 0 {
-		return false
-	}
 	c := 0
-	for _, sp := range spans {
+	for _, sp := range mergeSpans(first.rowSpans(s, cells, nil)) {
 		for c < len(cells) && cells[c][1] < sp[1] {
 			c++
 		}
@@ -167,6 +176,17 @@ func textListingHeaderLine(s string, header, cells [][2]int, keyRows bool) bool 
 		}
 	}
 	return true
+}
+
+// textListingNamesCredential says whether one of cells, cells of a header
+// line, names a credential key (tableSecretKeyClass).
+func textListingNamesCredential(s string, cells [][2]int) bool {
+	for _, c := range cells {
+		if _, key := tableSecretKeyClass(s[c[0]:c[1]]); key {
+			return true
+		}
+	}
+	return false
 }
 
 // textListingRuled says whether the line below line i marks it as a header

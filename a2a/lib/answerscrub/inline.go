@@ -3068,76 +3068,101 @@ func markdownTableSpans(s string, sink secretSink, codeAware bool) [][2]int {
 // first cell is a credential key is read by that cell; sink gets each
 // tracked value. The markdown-table rule and the listing rule
 // (scrubTextListings) call it. Each header cell is read a fixed number of
-// times for the table, not for each row, and each row cell a bounded number
-// of times, so the cost is linear in the cells.
+// times for the table (tableColumnsOf), not for each row, and each row cell
+// a bounded number of times, so the cost is linear in the cells.
 func tableBlockSpans(s string, header [][2]int, rows [][][2]int, keyRows bool, sink secretSink) [][2]int {
+	if header != nil && kubectlSecretListingHeader(s, header) && kubectlSecretListingRows(s, rows) {
+		// `kubectl get secrets` as a table lists Secrets, never their
+		// values: its DATA is a key count. Only when every row reads
+		// as kubectl's own, so the header alone can't carry a value
+		// past the scrub.
+		return nil
+	}
+	t := tableColumnsOf(s, header, keyRows)
 	var spans [][2]int
-	type credentialColumn struct {
-		class secretKeyClass
-		named bool
-	}
-	cols := map[int]credentialColumn{}
-	firstCellKeys := keyRows
-	var valueCols []int // nil: every cell after the first
-	if header != nil {
-		for c, cell := range header {
-			if class, ok := tableSecretKeyClass(s[cell[0]:cell[1]]); ok {
-				cols[c] = credentialColumn{class, tableKeyNamed(s, cell)}
-			}
-		}
-		if kubectlSecretListingHeader(s, header) && kubectlSecretListingRows(s, rows) {
-			// `kubectl get secrets` as a table lists Secrets, never their
-			// values: its DATA is a key count. Only when every row reads
-			// as kubectl's own, so the header alone can't carry a value
-			// past the scrub.
-			return nil
-		}
-		if h := header; len(h) >= 2 {
-			hasValue := false
-			for c := 1; c < len(h); c++ {
-				switch {
-				case tableHeaderIsValue(s, h[c]):
-					hasValue = true
-					valueCols = append(valueCols, c)
-				case !tableHeaderIsListing(s, h[c]):
-					valueCols = append(valueCols, c)
-				}
-			}
-			if !hasValue {
-				firstCellKeys = keyRows && !tableHeaderIsListing(s, h[1])
-			}
-		}
-	}
 	for _, r := range rows {
-		if markdownDelimiterRow(s, r) {
-			continue
+		spans = append(spans, t.rowSpans(s, r, sink)...)
+	}
+	return spans
+}
+
+// tableColumns is what the header of a table says of its columns: the
+// columns under a credential header (credential, with the value policy of
+// the key and whether the key names a secret), whether a row whose first
+// cell is a credential key is read by that cell (firstCellKeys), and the
+// columns the values of such a row stand in (valueCols; nil: every cell
+// after the first).
+type tableColumns struct {
+	credential    map[int]tableCredentialColumn
+	firstCellKeys bool
+	valueCols     []int
+}
+
+type tableCredentialColumn struct {
+	class secretKeyClass
+	named bool
+}
+
+// tableColumnsOf reads header, the cells of a table's header row or nil
+// for a table with none, as tableBlockSpans says. It reads each header cell
+// a fixed number of times.
+func tableColumnsOf(s string, header [][2]int, keyRows bool) tableColumns {
+	t := tableColumns{credential: map[int]tableCredentialColumn{}, firstCellKeys: keyRows}
+	for c, cell := range header {
+		if class, ok := tableSecretKeyClass(s[cell[0]:cell[1]]); ok {
+			t.credential[c] = tableCredentialColumn{class, tableKeyNamed(s, cell)}
 		}
-		if len(r) >= 2 && firstCellKeys {
-			if class, ok := tableSecretKeyClass(s[r[0][0]:r[0][1]]); ok {
-				named := tableKeyNamed(s, r[0])
-				cols := valueCols
-				if cols == nil {
-					for c := 1; c < len(r); c++ {
-						cols = append(cols, c)
-					}
-				}
-				short := true
-				for _, c := range cols {
-					if c >= len(r) { // cols is in rising order
-						break
-					}
-					short = false
-					spans = append(spans, tableCellSpans(s, r[c], class, named, sink)...)
-				}
-				if short { // a row shorter than its header: its last cell
-					spans = append(spans, tableCellSpans(s, r[len(r)-1], class, named, sink)...)
-				}
+	}
+	if h := header; len(h) >= 2 {
+		hasValue := false
+		for c := 1; c < len(h); c++ {
+			switch {
+			case tableHeaderIsValue(s, h[c]):
+				hasValue = true
+				t.valueCols = append(t.valueCols, c)
+			case !tableHeaderIsListing(s, h[c]):
+				t.valueCols = append(t.valueCols, c)
 			}
 		}
-		for c := range r {
-			if col, ok := cols[c]; ok {
-				spans = append(spans, tableCellSpans(s, r[c], col.class, col.named, sink)...)
+		if !hasValue {
+			t.firstCellKeys = keyRows && !tableHeaderIsListing(s, h[1])
+		}
+	}
+	return t
+}
+
+// rowSpans is the value-cell spans of r, the cells of one row of the
+// table, by the rule of tableBlockSpans. A row of delimiter cells has none.
+func (t tableColumns) rowSpans(s string, r [][2]int, sink secretSink) [][2]int {
+	if markdownDelimiterRow(s, r) {
+		return nil
+	}
+	var spans [][2]int
+	if len(r) >= 2 && t.firstCellKeys {
+		if class, ok := tableSecretKeyClass(s[r[0][0]:r[0][1]]); ok {
+			named := tableKeyNamed(s, r[0])
+			cols := t.valueCols
+			if cols == nil {
+				for c := 1; c < len(r); c++ {
+					cols = append(cols, c)
+				}
 			}
+			short := true
+			for _, c := range cols {
+				if c >= len(r) { // cols is in rising order
+					break
+				}
+				short = false
+				spans = append(spans, tableCellSpans(s, r[c], class, named, sink)...)
+			}
+			if short { // a row shorter than its header: its last cell
+				spans = append(spans, tableCellSpans(s, r[len(r)-1], class, named, sink)...)
+			}
+		}
+	}
+	for c := range r {
+		if col, ok := t.credential[c]; ok {
+			spans = append(spans, tableCellSpans(s, r[c], col.class, col.named, sink)...)
 		}
 	}
 	return spans

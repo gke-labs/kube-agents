@@ -314,11 +314,12 @@ func TestTextListingDoesNotRunWithASink(t *testing.T) {
 	}
 }
 
-// A second header line in a listing stays as written, and the rows below
-// it are read as the rows above it are: a line of upper-case labels with
-// the header's cell count whose cells under a credential header name a
-// column. A line with another word in such a cell, or with another cell
-// count, is a row.
+// A second header line in a listing stays as written: a line of upper-case
+// labels with the header's cell count whose cells under a credential header
+// name a column. If it names a credential past its first cell, or a column
+// of values in its second cell, the rows below it are read under it, and
+// under the first header as the rows above it are. A line with another word
+// under a credential header, or with another cell count, is a row.
 func TestScrubInlineTextListingKeepsASecondHeaderLine(t *testing.T) {
 	for _, tc := range []struct{ name, text, want string }{
 		{
@@ -330,6 +331,41 @@ func TestScrubInlineTextListingKeepsASecondHeaderLine(t *testing.T) {
 			"a second header line with a credential column",
 			"USER   PASSWORD   STATE\nNAME   PASSWORD   AGE\nweb    " + listingToken + "   5d",
 			"USER   PASSWORD   STATE\nNAME   PASSWORD   AGE\nweb    [redacted]   5d",
+		},
+		{
+			"a second header line that names the only credential column",
+			"NAME    STATUS\nUSER    PASSWORD\ncarol   " + listingPassword,
+			"NAME    STATUS\nUSER    PASSWORD\ncarol   [redacted]",
+		},
+		{
+			"a second header line that names one more credential column",
+			"USER   PASSWORD   NOTE\nNAME   STATUS     TOKEN\nweb    " + listingPassword + "   " + listingToken,
+			"USER   PASSWORD   NOTE\nNAME   STATUS     TOKEN\nweb    [redacted]   [redacted]",
+		},
+		{
+			"a second header line that names no column to read is passed over",
+			"NAME    STATUS\nUSER    PASSWORD\nROLE    STATE\ncarol   " + listingPassword,
+			"NAME    STATUS\nUSER    PASSWORD\nROLE    STATE\ncarol   [redacted]",
+		},
+		{
+			"a key and value header below another header",
+			"NAME       STATUS\nKEY        VALUE\npassword   " + listingPassword,
+			"NAME       STATUS\nKEY        VALUE\npassword   [redacted]",
+		},
+		{
+			"a row below an upper-case line that names a credential past its first cell is read under it",
+			"FIELD      KIND\nUSERNAME   TEXT\nLOGIN      PASSWORD\nEMAIL      TEXT\nphone      text",
+			"FIELD      KIND\nUSERNAME   TEXT\nLOGIN      PASSWORD\nEMAIL      TEXT\nphone      [redacted]",
+		},
+		{
+			"a row of upper-case words is a row, and the rows below it stay under the header above",
+			"USER    PASSWORD   STATE\nADMIN   HUNTER     TOKEN\nweb     " + listingPassword + "   " + listingToken,
+			"USER    PASSWORD   STATE\nADMIN   [redacted]     TOKEN\nweb     [redacted]   " + listingToken,
+		},
+		{
+			"a key row is a row, also where its value names a credential",
+			"KEY      VALUE\nTOKEN    PASSWORD\nregion   " + listingPassword,
+			"KEY      VALUE\nTOKEN    PASSWORD\nregion   " + listingPassword,
 		},
 		{
 			"a row of upper-case words is a row",
@@ -383,6 +419,12 @@ func TestScrubInlineTextListingWithNoValueStaysAsWritten(t *testing.T) {
 		"NAME   TOKEN   AGE\nweb    yes     5d",
 		"NAME    PASSWORD SET   LAST LOGIN\ncarol   true           2026-12-01",
 		"KEY        VALUE\nreplicas   3\nimage      nginx:1.27",
+		// A table of upper-case rows, one with the name of a credential.
+		"KEY         VALUE\nAPI_TOKEN   UNSET\nLOG_LEVEL   INFO\nregion      us-east1",
+		"VARIABLE      SOURCE\nLOG_LEVEL     CONFIGMAP\nDB_PASSWORD   SECRET\nDB_HOST       CONFIGMAP",
+		"CHECK      RESULT\nDNS        OK\nPASSWORD   SET\nMFA        ENABLED",
+		"CHECK      RESULT\nPASSWORD   SET\ndns        ok",
+		"COLUMN     TYPE\nEMAIL      VARCHAR\nPASSWORD   VARCHAR\nCREATED    DATETIME",
 		"USER    PASSWORD\ncarol   [redacted]",
 		"USER    PASSWORD\nNAME    PASSWORD",
 		"NAME   READY   STATUS    RESTARTS   AGE\nweb    1/1     Running   0          5d",
@@ -455,6 +497,13 @@ func TestScrubReadsALongTextListingInLinearTime(t *testing.T) {
 		{"divider lines", rows("USER  PASSWORD\n", "----  --------\n")},
 		{"rows with a marker", rows("USER  PASSWORD\n", "carol  [REDACTED]\n")},
 		{"second header lines", rows("USER  PASSWORD\n", "NAME  PASSWORD\n")},
+		{"second header lines with a row", rows("NAME  STATUS\n", "USER  PASSWORD\ncarol  a1b2c3d4e5f6\n")},
+		{"upper-case rows under one long header", func(size int) string {
+			return rows(strings.Repeat("NAME ", size/20)+" "+strings.Repeat("STATUS ", size/28)+"\n", "A  B\n")(size)
+		}},
+		{"upper-case rows under one long second header line", func(size int) string {
+			return rows("NAME  STATUS\n"+strings.Repeat("USER ", size/20)+" "+strings.Repeat("PASSWORD ", size/36)+"\n", "A  N/A\n")(size)
+		}},
 	}
 	for _, sh := range shapes {
 		short, long := sh.text(shortSize), sh.text(shortSize*sizeRatio)
