@@ -127,8 +127,8 @@ const (
 //
 // The max_age comes from the bus's stream report (/jsz), not from the bound.
 // The two differ for a while and can stay apart: a bucket created before the
-// bound existed has none until the raise Job sets it, a raise that failed
-// leaves it under the bound until a later run, and a bound that falls leaves
+// bound existed has none until the raise Job sets it, a bound that rises or a
+// raise that failed leaves it under the bound until a later run, and a bound that falls leaves
 // the bucket at the longer age, since nothing lowers it.
 func (p *BusStreamPoller) pollCapBucketFill(ctx context.Context, agent *agentv1alpha1.PlatformAgent, readings []busServerReading) error {
 	held, limit, ok := capBucketFill(readings)

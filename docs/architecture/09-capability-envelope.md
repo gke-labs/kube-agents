@@ -360,7 +360,11 @@ authenticates and evaluated by the server on every operation**. So, writing a bu
   returns that stream's config unchanged, or fails outright if the config differs. Every subject
   that does return a capability stays refused for both as for everyone else, which is what makes
   it a carve-out and not a hole, and it is asserted as an allow in the conformance suite so that
-  taking the grant away fails there instead of in an install.
+  taking the grant away fails there instead of in an install. **Amended 12/14 (#8958):** a
+  third principal holds a grant on this path: the operator's one-shot age raise, `cap-raise-<run>`,
+  on its own per-run ServiceAccount, holds `$JS.API.STREAM.INFO.KV_cap` and
+  `$JS.API.STREAM.UPDATE.KV_cap` only inside its run's 15-minute window, and its identity expires
+  at the window's end (§8).
 
 > **The third bullet was false when it was first implemented, and it is worth knowing how** (9/9).
 > The verifier's own grants were correct. The hole was on the other side: the gateway, the worker
@@ -752,7 +756,7 @@ stays live for the rest of the conversation, up to `A2A_SESSION_MAX_LIFETIME`. *
 create, and the operator gives an existing one the same age with a one-shot Job (#8958), whose
 per-run principal holds the bucket's stream update only inside its run's 15-minute window; the bus
 migration's step principal holds the same update in its Pinning, Unpinning, Restoring and
-RollbackRestoring phases, and the verifier holds read only. The age is the
+RollbackRestoring phases of a shrink or grow, and the verifier holds read only. The age is the
 longest an entry can still be used, at least 7 days. It bounds the bucket's size, not a
 capability's life: a root stays a valid parent for that whole window. Do not read it as expiry
 either.

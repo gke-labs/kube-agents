@@ -594,7 +594,7 @@ Nine KV buckets ride the same JetStream deployment:
   reads it back; a config change that lands between its read and its update is overwritten. The
   operator removes its ServiceAccount, Job and identity when the run ends. Outside a run, the
   bucket's stream update is held by the bus migration's step principal in its Pinning,
-  Unpinning, Restoring and RollbackRestoring phases. The provision Job also checks the bucket's fixed
+  Unpinning, Restoring and RollbackRestoring phases of a shrink or grow. The provision Job also checks the bucket's fixed
   limits on every run (the deny on deletes, discard=new, its subject, one value per key, a
   byte limit not below the render's) and fails if one is gone. The `A2ACapBucketHealthy`
   condition turns False at 80% full; at 100% new mints are refused. That asymmetry is
@@ -1041,7 +1041,9 @@ Layout:
   which need not be the agent's; **amended 10/22 (#3655):** and every pod in the
   AgentProfile namespace `<agent-ns>-profiles`, matched by its name and the chart's
   `app.kubernetes.io/component: profiles` label, admitted only once that namespace's own
-  fence (DNS, the bus and LiteLLM out, nothing in) is in place), and ~~**no pod-network peer for 8222 or 9222**~~ **no
+  fence (DNS, the bus and LiteLLM out, nothing in) is in place; **amended 12/14 (#8958):**
+  and the pods of the bus migration's Jobs and of the cap bucket's age-raise Job, by their
+  `kubeagents.x-k8s.io/a2a-component` labels), and ~~**no pod-network peer for 8222 or 9222**~~ **no
   pod-network peer for 8222, and one for 9222: the console server (amended 9/24,
   below)**; **amended 11/09:** 8222 admits the operator's pod, the same peer as 4222, which
   reads `config_load_time` there to confirm a config reload (below). The demo's
