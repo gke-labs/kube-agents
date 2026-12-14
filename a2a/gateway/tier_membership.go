@@ -168,6 +168,37 @@ func (g *Gateway) tierFor(authors []TaskRequester, unknown bool) (capability.Tie
 // pod's own authors when it is reused, and, for a fresh pod, every author
 // still on the record, as delegateAuthors reads them once a new incarnation
 // has replaced the current one. It changes nothing.
+// sessionPodTierFits reports whether a person's own turn by requester may
+// reuse the conversation's live pod, as far as tiers go: with the
+// tier-identity switch on, only when the incarnation is stamped with
+// exactly the tier the turn would run at (SessionRecord.SessionTier). A pod
+// keeps its working state from one turn to the next, so after a demotion
+// it holds a higher tier's state, and after a promotion a lower tier's
+// leftovers would run under the higher one; an unstamped incarnation's
+// tier isn't known. Either way the turn starts a fresh pod. A turn that
+// carries no session turn credential is handed no tier-scoped access, so
+// it isn't held to the stamp, as sessionTierRefusal doesn't hold it.
+func (g *Gateway) sessionPodTierFits(rec *SessionRecord, requester TaskRequester) bool {
+	if !g.cfg.TierIdentity || !g.credentialsSessionTurn(taskStart{Requester: requester}, true) {
+		return true
+	}
+	return rec.BusSession != "" && rec.SessionTierFor == rec.BusSession && rec.SessionTier == string(g.tierOf(requester))
+}
+
+// stampSessionTier records, for a person's own turn starting on the
+// conversation's own session pod, the tier the pod now holds state from:
+// with the switch on, a credentialed turn stamps its tier; with it off,
+// every turn clears the stamp, since turns then share one identity
+// whatever their tier and the pod's state is no longer one tier's.
+func (g *Gateway) stampSessionTier(rec *SessionRecord, requester TaskRequester, credentialed bool) {
+	switch {
+	case !g.cfg.TierIdentity:
+		rec.SessionTier, rec.SessionTierFor = "", ""
+	case credentialed:
+		rec.SessionTier, rec.SessionTierFor = string(g.tierOf(requester)), rec.BusSession
+	}
+}
+
 func (g *Gateway) sessionTierRefusalAhead(rec *SessionRecord, requester TaskRequester, fresh bool) string {
 	if fresh {
 		next := *rec

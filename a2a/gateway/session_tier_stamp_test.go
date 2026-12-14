@@ -1,0 +1,129 @@
+package gateway
+
+import (
+	"context"
+	"testing"
+
+	"github.com/gke-labs/kube-agents/a2a/capability"
+)
+
+// reusablePodThread is a live session on a pod the spawner vouches for, so
+// the next turn reuses it unless something else says not to, stamped with
+// stamp (empty: a record from a gateway before #9693, with no stamp).
+func (c *credRig) reusablePodThread(t *testing.T, key, pod, stamp string) *SessionRecord {
+	t.Helper()
+	rec := c.liveSessionRecord(t, key, pod)
+	if stamp != "" {
+		rec.SessionTier, rec.SessionTierFor = stamp, pod
+	}
+	if err := c.g.reg.Put(context.Background(), rec); err != nil {
+		t.Fatal(err)
+	}
+	c.spawn.mu.Lock()
+	c.spawn.reusable = map[string]bool{pod: true}
+	c.spawn.mu.Unlock()
+	return rec
+}
+
+// turnFromTheRig routes a plain turn from the rig's requester (AuthorID 1001)
+// and returns the stored record and the pods deleted.
+func (c *credRig) turnFromTheRig(t *testing.T, rec *SessionRecord) (*SessionRecord, []string) {
+	t.Helper()
+	c.g.handleInbound(InboundMessage{Conversation: rec.Key, Kind: "group", AuthorID: "1001", MessageID: "m-" + rec.PodName, Text: "what is running in prod"})
+	got, _ := c.g.reg.Get(context.Background(), rec.Key)
+	if got == nil || got.ActiveTask == nil {
+		t.Fatalf("the turn didn't start: %+v", got)
+	}
+	c.spawn.mu.Lock()
+	defer c.spawn.mu.Unlock()
+	return got, append([]string(nil), c.spawn.deletes...)
+}
+
+func wantFreshPod(t *testing.T, before, got *SessionRecord, deletes []string) {
+	t.Helper()
+	if got.BusSession == before.BusSession || len(deletes) != 1 || deletes[0] != before.PodName {
+		t.Fatalf("want a fresh pod with %s retired; bus %s -> %s, deletes %v", before.PodName, before.BusSession, got.BusSession, deletes)
+	}
+}
+
+func wantReusedPod(t *testing.T, before, got *SessionRecord, deletes []string) {
+	t.Helper()
+	if got.BusSession != before.BusSession || len(deletes) != 0 {
+		t.Fatalf("want %s reused; bus %s -> %s, deletes %v", before.PodName, before.BusSession, got.BusSession, deletes)
+	}
+}
+
+func tierSwitchOnWithReuse(cfg *Config) { cfg.TierIdentity, cfg.SessionReuse = true, true }
+
+// A pod stamped with the tier the next turn runs at is reused, as before.
+func TestASessionPodIsReusedAtTheTierItWasStampedWith(t *testing.T) {
+	t.Parallel()
+	c := startCredRig(t, tierSwitchOnWithReuse)
+	rec := c.reusablePodThread(t, "discord:g1/t-stamp-same", "chat-otter-0201", string(capability.TierRead))
+	got, deletes := c.turnFromTheRig(t, rec)
+	wantReusedPod(t, rec, got, deletes)
+}
+
+// An author demoted since the pod's turns ran: the pod holds a higher tier's
+// working state, so the turn starts a fresh pod.
+func TestADemotionBetweenTurnsStartsAFreshPod(t *testing.T) {
+	t.Parallel()
+	c := startCredRig(t, tierSwitchOnWithReuse)
+	rec := c.reusablePodThread(t, "discord:g1/t-stamp-demoted", "chat-otter-0202", string(capability.TierDeveloperTeam))
+	got, deletes := c.turnFromTheRig(t, rec)
+	wantFreshPod(t, rec, got, deletes)
+}
+
+// An author promoted since: a lower tier's leftovers never run under the
+// higher tier either. Not parallel: it loads an interactive tier besides
+// read into the process-wide table, as tierGateway does.
+func TestAPromotionBetweenTurnsStartsAFreshPod(t *testing.T) {
+	t.Cleanup(func() { capability.LoadTiers(nil) })
+	capability.LoadTiers([]capability.TierDefinition{{Name: "oncall", Mode: capability.TierModeInteractive}})
+	c := startCredRig(t, tierSwitchOnWithReuse)
+	c.g.tierMembers = map[TaskRequester]capability.Tier{{Backend: rigRequester.Backend, Subject: rigRequester.Subject}: "oncall"}
+	rec := c.reusablePodThread(t, "discord:g1/t-stamp-promoted", "chat-otter-0203", string(capability.TierRead))
+	got, deletes := c.turnFromTheRig(t, rec)
+	wantFreshPod(t, rec, got, deletes)
+}
+
+// Upgrade: a record from a gateway before the stamp has none, so the first
+// turn with the switch on starts a fresh pod, and stamps it.
+func TestAnUnstampedPodStartsFreshOnTheFirstSwitchOnTurn(t *testing.T) {
+	t.Parallel()
+	c := startCredRig(t, tierSwitchOnWithReuse)
+	rec := c.reusablePodThread(t, "discord:g1/t-stamp-upgrade", "chat-otter-0204", "")
+	got, deletes := c.turnFromTheRig(t, rec)
+	wantFreshPod(t, rec, got, deletes)
+	if got.SessionTier != string(capability.TierRead) || got.SessionTierFor != got.BusSession {
+		t.Fatalf("the fresh pod's stamp is %q for %q, want %q for %q", got.SessionTier, got.SessionTierFor, capability.TierRead, got.BusSession)
+	}
+}
+
+// With the switch off, nothing changes: an unstamped pod is reused, and the
+// turn writes no stamp.
+func TestWithTheSwitchOffAnUnstampedPodIsReused(t *testing.T) {
+	t.Parallel()
+	c := startCredRig(t, func(cfg *Config) { cfg.SessionReuse = true })
+	rec := c.reusablePodThread(t, "discord:g1/t-stamp-off", "chat-otter-0205", "")
+	got, deletes := c.turnFromTheRig(t, rec)
+	wantReusedPod(t, rec, got, deletes)
+	if got.SessionTier != "" || got.SessionTierFor != "" {
+		t.Fatalf("a switch-off turn stamped the pod: %q for %q", got.SessionTier, got.SessionTierFor)
+	}
+}
+
+// A turn with the switch off clears a stamp an earlier switch-on turn left:
+// turns while off run on one shared identity whatever their tier, so the
+// pod's state is no longer one tier's, and the next switch-on turn starts
+// fresh.
+func TestASwitchOffTurnClearsTheStamp(t *testing.T) {
+	t.Parallel()
+	c := startCredRig(t, func(cfg *Config) { cfg.SessionReuse = true })
+	rec := c.reusablePodThread(t, "discord:g1/t-stamp-cleared", "chat-otter-0206", string(capability.TierRead))
+	got, deletes := c.turnFromTheRig(t, rec)
+	wantReusedPod(t, rec, got, deletes)
+	if got.SessionTier != "" || got.SessionTierFor != "" {
+		t.Fatalf("the switch-off turn left the stamp: %q for %q", got.SessionTier, got.SessionTierFor)
+	}
+}

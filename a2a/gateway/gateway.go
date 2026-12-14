@@ -2288,7 +2288,7 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 		// anything about the route moves, as a profile task's tier is
 		// checked above: a refused turn leaves an open "/new" prompt, a
 		// clicked option and the pod as they were.
-		tierRefused := g.sessionTierRefuser(rec, msg, backend)
+		gate := g.sessionTurnGateFor(rec, msg, backend)
 		if route != nil {
 			// Steers and a stop reach the task on its own .in, under the
 			// profile it resolved to; the next plain ask re-homes as after a
@@ -2309,7 +2309,7 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 			// default route, no task): the early return skips the Put below,
 			// so nothing the refused turn did persists. The tier check
 			// comes first: a delegate always gets a fresh pod.
-			if tierRefused(true) || g.refuseAtSessionCap(ctx, rec, rec.PodName != "") {
+			if gate.refused(true) || g.refuseAtSessionCap(ctx, rec, rec.PodName != "") {
 				return
 			}
 			// A lingering previous incarnation is not this task's executor,
@@ -2339,7 +2339,7 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 			// live pod when it can take it, and to a fresh incarnation
 			// otherwise; nextIncarnation says when, and the fresh path
 			// holds the cap.
-			if !g.nextIncarnation(ctx, rec, tierRefused) {
+			if !g.nextIncarnation(ctx, rec, gate) {
 				return
 			}
 		} else {
@@ -2355,7 +2355,7 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 				// config guard describes). The upgrade spawns, so it pays
 				// the same cap toll as first contact, after the tier check
 				// a fresh pod's turn meets.
-				if tierRefused(true) || g.refuseAtSessionCap(ctx, rec, rec.PodName != "") {
+				if gate.refused(true) || g.refuseAtSessionCap(ctx, rec, rec.PodName != "") {
 					return
 				}
 				// A lingering pre-flip incarnation gets the Delegate
@@ -3483,7 +3483,7 @@ func (g *Gateway) sessionCommand(ctx context.Context, rec *SessionRecord, msg In
 		return true
 	}
 	msg = wordsAfter(msg, rest)
-	if !g.nextIncarnation(ctx, rec, g.sessionTierRefuser(rec, msg, backend)) {
+	if !g.nextIncarnation(ctx, rec, g.sessionTurnGateFor(rec, msg, backend)) {
 		return false
 	}
 	g.setAsideFresh(rec)
@@ -3491,24 +3491,39 @@ func (g *Gateway) sessionCommand(ctx context.Context, rec *SessionRecord, msg In
 	return true
 }
 
-// sessionTierRefuser is the tier check a person's own session turn from msg
-// meets before the route moves (sessionTierRefusalAhead), as a function of
-// whether the turn is bound for a fresh pod: true, with the refusal posted
-// and logged, refuses the turn.
-func (g *Gateway) sessionTierRefuser(rec *SessionRecord, msg InboundMessage, backend string) func(fresh bool) bool {
-	return func(fresh bool) bool {
-		if g.spawner == nil {
-			return false
-		}
-		requester := TaskRequester{Backend: backend, Subject: requesterSubject(g.ps, backend, msg.AuthorID)}
-		notice := g.sessionTierRefusalAhead(rec, requester, fresh)
-		if notice == "" {
-			return false
-		}
-		g.log.Info("session turn refused: the thread's authors are at different tiers", "conversation", rec.Key, "freshPod", fresh)
-		g.post(rec.Key, noticeTurnNotStarted+notice)
-		return true
+// sessionTurnGate is what a person's own session turn from one message is
+// checked against, by tier, before the route moves: whether it may reuse
+// the live pod (podFits) and whether it is refused (refused).
+type sessionTurnGate struct {
+	g         *Gateway
+	rec       *SessionRecord
+	requester TaskRequester
+}
+
+func (g *Gateway) sessionTurnGateFor(rec *SessionRecord, msg InboundMessage, backend string) *sessionTurnGate {
+	return &sessionTurnGate{g: g, rec: rec, requester: TaskRequester{Backend: backend, Subject: requesterSubject(g.ps, backend, msg.AuthorID)}}
+}
+
+// podFits is whether the turn may reuse the live pod at its tier
+// (sessionPodTierFits).
+func (s *sessionTurnGate) podFits() bool {
+	return s.g.sessionPodTierFits(s.rec, s.requester)
+}
+
+// refused is the tier check the turn meets before the route moves
+// (sessionTierRefusalAhead), given whether it is bound for a fresh pod:
+// true, with the refusal posted and logged, refuses the turn.
+func (s *sessionTurnGate) refused(fresh bool) bool {
+	if s.g.spawner == nil {
+		return false
 	}
+	notice := s.g.sessionTierRefusalAhead(s.rec, s.requester, fresh)
+	if notice == "" {
+		return false
+	}
+	s.g.log.Info("session turn refused: the thread's authors are at different tiers", "conversation", s.rec.Key, "freshPod", fresh)
+	s.g.post(s.rec.Key, noticeTurnNotStarted+notice)
+	return true
 }
 
 // topLevelSessionOffNotice answers a /session off typed at the top of a
@@ -4566,12 +4581,18 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// unreadable seed).
 	credentialed := false
 	var sessionCredential *SessionCredentialRef
-	if g.mintsSessionTurnCredential(ts, ownSession) && capability.IsInteractiveProfileTier(g.tierOf(ts.Requester)) {
+	if g.credentialsSessionTurn(ts, ownSession) {
 		credentialed = true
 		if part, cred, ok := g.sessionTurnCredential(ctx, rec, ts, taskID, addressee, time.Now()); ok {
 			extra = append(extra, part)
 			sessionCredential = &cred
 		}
+	}
+	// The pod now holds this turn's state: stamp the tier it ran at, or,
+	// with the switch off, clear the stamp (stampSessionTier), so the next
+	// person's turn reuses the pod only at the same tier (sessionPodTierFits).
+	if ownSession {
+		g.stampSessionTier(rec, ts.Requester, credentialed)
 	}
 	// A qualifying turn whose pod is started after its submission had no pod
 	// UID to bind (#7878). It carries the due marker instead, and its worker
