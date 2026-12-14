@@ -27,6 +27,9 @@ _REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 _WORKFLOWS = _REPO_ROOT / ".github" / "workflows"
 
 _MERGE_GROUP = "merge_group"
+#: The self-hosted runner pool's label. The queue waits for every required
+#: check, so a required check on a pool that is down holds every merge.
+_POOL_LABEL = "kube-agents-ubuntu-latest"
 _REQUIRED_CHECK_WORKFLOWS = (
     "a2a-test.yml",
     "actionlint.yml",
@@ -122,6 +125,14 @@ class MergeGroupTriggerTest(unittest.TestCase):
             for job_id, job in jobs.items():
                 with self.subTest(workflow=name, job=job_id):
                     self.assertIsNone(_timeout_problem(job.get("timeout-minutes")), f"{name} job {job_id}")
+
+    def test_no_job_in_the_queue_runs_on_the_self_hosted_pool(self) -> None:
+        """`.agents/rules/github_actions.md`, "What may run on the self-hosted runner pool"."""
+        for name in (*_REQUIRED_CHECK_WORKFLOWS, _GATE_WORKFLOW):
+            jobs = yaml.safe_load((_WORKFLOWS / name).read_text())["jobs"]
+            for job_id, job in jobs.items():
+                with self.subTest(workflow=name, job=job_id):
+                    self.assertNotIn(_POOL_LABEL, str(job.get("runs-on")), f"{name} job {job_id}")
 
     def test_a_timeout_that_bounds_nothing_is_refused(self) -> None:
         """A boolean (`true`, `yes`, `on`), zero or a negative number is not a bound."""
