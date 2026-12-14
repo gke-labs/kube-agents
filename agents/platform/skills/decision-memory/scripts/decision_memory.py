@@ -819,7 +819,8 @@ def _plan_whole_number_in(value: Any, lo: int, hi: int) -> bool:
     as the curator's JSON decode never reads one as one."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return False
-    return float(value).is_integer() and lo <= value <= hi
+    # The range first: float() of an int past about 1.8e308 raises.
+    return lo <= value <= hi and float(value).is_integer()
 
 
 def _plan_gate_refusals(at: str, item: Any) -> List[str]:
@@ -1053,9 +1054,10 @@ def _plan_record_dirs(repo: Path) -> List[str]:
             loaded = None
         if isinstance(loaded, dict) and isinstance(loaded.get("paths"), list):
             for raw_p in loaded["paths"]:
-                # Cleaned as filepath.Join cleans the curator's roots, so one
-                # root spelled two ways (./knowledge, knowledge) is read once.
-                clean = posixpath.normpath(str(raw_p or "").strip()).strip("/") if str(raw_p or "").strip() else ""
+                # In intentRoots' order: trim, then the ".." guard and the
+                # leaf strip on that raw string; only the joined directory
+                # is cleaned below, as filepath.Join cleans it.
+                clean = str(raw_p or "").strip().strip("/")
                 if clean and clean != "." and ".." not in clean and clean not in roots:
                     roots.append(clean)
     dirs: List[str] = []
@@ -1066,7 +1068,8 @@ def _plan_record_dirs(repo: Path) -> List[str]:
                 base = base[: -len(leaf)]
                 break
         for leaf in ("plan", "plans"):
-            cand = f"{base}/{leaf}" if base else leaf
+            # One root spelled two ways (./knowledge, knowledge) is read once.
+            cand = posixpath.normpath(f"{base}/{leaf}")
             if cand not in dirs:
                 dirs.append(cand)
     return dirs

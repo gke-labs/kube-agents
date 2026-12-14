@@ -1228,6 +1228,11 @@ func intentRoots(repoDir string) []string {
 	if err != nil {
 		return []string{"knowledge"}
 	}
+	return intentRootsFromYAML(raw)
+}
+
+// intentRootsFromYAML is intentRoots for the bytes of an intent.yaml.
+func intentRootsFromYAML(raw []byte) []string {
 	var parsed struct {
 		Paths []string `yaml:"paths"`
 	}

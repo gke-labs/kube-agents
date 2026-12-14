@@ -203,6 +203,24 @@ func planKeyNoun(allowed map[string]bool) string {
 	return "gate item"
 }
 
+// planRecordDirs gives <root>/plan and <root>/plans for each knowledge
+// root, with a trailing decision or lesson leaf dropped, cleaned and each
+// once. tests/data/plan_record_dirs.json pins it for validate too.
+func planRecordDirs(roots []string) []string {
+	var subDirs []string
+	seenSub := map[string]bool{}
+	for _, root := range roots {
+		base := stripKnowledgeLeaf(root)
+		for _, leaf := range []string{"plan", "plans"} {
+			if sub := filepath.ToSlash(filepath.Join(base, leaf)); !seenSub[sub] {
+				seenSub[sub] = true
+				subDirs = append(subDirs, sub)
+			}
+		}
+	}
+	return subDirs
+}
+
 // LoadPlanRecords reads the plan files of a repository: every *.md under
 // <root>/plan and <root>/plans for each knowledge root intent.yaml names
 // (knowledge by default). It returns the files that parse as records, and
@@ -217,17 +235,7 @@ func LoadPlanRecords(repoDir string) ([]Record, int, error) {
 		return nil, 0, err
 	}
 	defer repoRoot.Close()
-	var subDirs []string
-	seenSub := map[string]bool{}
-	for _, root := range intentRoots(repoDir) {
-		base := stripKnowledgeLeaf(root)
-		for _, leaf := range []string{"plan", "plans"} {
-			if sub := filepath.ToSlash(filepath.Join(base, leaf)); !seenSub[sub] {
-				seenSub[sub] = true
-				subDirs = append(subDirs, sub)
-			}
-		}
-	}
+	subDirs := planRecordDirs(intentRoots(repoDir))
 	var out []Record
 	unparsed := 0
 	for _, sub := range subDirs {

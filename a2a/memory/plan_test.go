@@ -247,3 +247,88 @@ func TestPlanDirectoriesFollowTheIntentRoots(t *testing.T) {
 		t.Errorf("LoadPlanRecords = %+v, %v", recs, err)
 	}
 }
+
+// TestPlanRecordDirsMatchTheSharedRows runs tests/data/plan_record_dirs.json,
+// which test_decision_memory.py runs against validate's _plan_record_dirs, so
+// both read plans from the same directories for every intent.yaml spelling.
+func TestPlanRecordDirsMatchTheSharedRows(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "tests", "data", "plan_record_dirs.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Cases []struct {
+			Name   string   `json:"name"`
+			Intent *string  `json:"intent"`
+			Dirs   []string `json:"dirs"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Cases) < 10 {
+		t.Fatalf("%d rows, want the whole table", len(doc.Cases))
+	}
+	for _, c := range doc.Cases {
+		dir := t.TempDir()
+		if c.Intent != nil {
+			if err := os.MkdirAll(filepath.Join(dir, ".kube-agents"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, ".kube-agents", "intent.yaml"), []byte(*c.Intent), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := planRecordDirs(intentRoots(dir)); !slices.Equal(got, c.Dirs) {
+			t.Errorf("%s: %v, want %v", c.Name, got, c.Dirs)
+		}
+	}
+}
+
+// A plan beside an intent root outside knowledge/ reaches the index: the
+// snapshot unpack keeps the plan directories its own intent.yaml names, and
+// no other file there.
+func TestASnapshotKeepsThePlansOfItsIntentRoots(t *testing.T) {
+	const repo = "acme/plans"
+	listProject(t, repo)
+	rows := loadPlanRows(t)
+	files := map[string]string{
+		".kube-agents/intent.yaml":         "paths: [docs/decisions]\n",
+		"docs/plan/PLN-2026-014.md":        rows[0].Text,
+		"docs/plan/deeper/PLN-2026-015.md": strings.Replace(rows[0].Text, "PLN-2026-014", "PLN-2026-015", 1),
+		"knowledge/plan/PLN-2026-016.md":   strings.Replace(rows[0].Text, "PLN-2026-014", "PLN-2026-016", 1),
+	}
+	broker := projectBroker(t, makeSnapshotTarBase64(t, files), "project")
+	hs := &projectHindsight{}
+	hsSrv := httptest.NewServer(http.HandlerFunc(hs.serve))
+	defer hsSrv.Close()
+	cur, err := NewCurator(CuratorConfig{
+		RepoDir: t.TempDir(), VerifiedRepoDir: t.TempDir(), BrokerURL: broker.URL, RepoID: "acme/gitops",
+		Hindsight: NewHindsightClient(hsSrv.URL, DefaultBankID),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp := cur.IndexRepo(context.Background(), MemoryQueryRequest{Action: "index", Repo: repo})
+	if !resp.OK {
+		t.Fatalf("IndexRepo: %+v", resp)
+	}
+	if !slices.Equal(resp.Upserted, []string{"PLN-2026-014"}) {
+		t.Errorf("upserted %v, want only the plan in docs/plan", resp.Upserted)
+	}
+	dirs := map[string]bool{"docs/plan": true, "docs/plans": true}
+	for name, want := range map[string]bool{
+		"docs/plan/PLN-2026-014.md":        true,
+		"/docs/plans/x.md":                 true,
+		"docs/plan/deeper/PLN-2026-015.md": false,
+		"docs/plan/notes.txt":              false,
+		"docs/other/PLN-2026-014.md":       false,
+		"docs/plan/../secret/x.md":         false,
+		".git/docs/plan/x.md":              false,
+		"docs/plan":                        false,
+	} {
+		if _, ok := isAllowedVerifiedPlanPath(name, dirs); ok != want {
+			t.Errorf("%s: admitted %v, want %v", name, ok, want)
+		}
+	}
+}
