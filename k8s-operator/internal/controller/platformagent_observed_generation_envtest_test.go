@@ -55,8 +55,9 @@ const (
 	envtestHarnessCluster  = "envtest-cluster"
 )
 
-// startEnvtestConfig boots an API server carrying the operator's CRDs and hands
-// back its connection config. Skips — loudly, naming the variable — when the
+// startEnvtestConfig hands back the connection config of an API server
+// carrying the operator's CRDs, one the envtest pool started for this test
+// alone (envtest_pool_test.go). Skips — loudly, naming the variable — when the
 // binaries are not configured, because envtest cannot start without them and a
 // silent skip here would leave this file looking like coverage it is not.
 func startEnvtestConfig(t *testing.T) (*rest.Config, *runtime.Scheme) {

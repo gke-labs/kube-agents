@@ -18,6 +18,7 @@ package controller
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"sync"
 	"testing"
@@ -35,6 +36,11 @@ import (
 // It only serves the operator's own CRD directory (envtestCRDDir), which is
 // what all but a handful of the envtest tests ask for. A test that serves
 // another schema starts its own server, as before.
+//
+// The servers are reaped by TestMain, after the last test. A run that never
+// gets there (a -timeout panic, a test panic, an interrupt) leaves the warm
+// ones running as well as the one a test held, where each test stopping its
+// own left that one alone.
 const (
 	// envtestPoolStarters is how many servers are being started at once. A
 	// start is about one core for about five seconds, and the test using the
@@ -51,7 +57,9 @@ const (
 	envtestPoolOffEnvVar = "ENVTEST_POOL_OFF"
 )
 
-// warmEnvtest is one started server, or the error starting it gave.
+// warmEnvtest is one started server, or the error starting it gave. env is set
+// either way: a start can fail after the control plane is up (the CRD
+// install, say), and that server has to be stopped too.
 type warmEnvtest struct {
 	env *envtest.Environment
 	cfg *rest.Config
@@ -59,7 +67,11 @@ type warmEnvtest struct {
 }
 
 type envtestPoolState struct {
-	once sync.Once
+	// first starts one starter, for the first test to ask; rest starts the
+	// others, for the second. A run of one envtest test (`-run`) then starts
+	// two servers and not the whole pool's worth.
+	first sync.Once
+	rest  sync.Once
 	// ready carries started servers to the tests; quit ends the starters.
 	ready chan warmEnvtest
 	quit  chan struct{}
@@ -80,16 +92,25 @@ func newDefaultEnvtest() *envtest.Environment {
 	}
 }
 
-// start launches the starters on the first call. Lazily, so a run that selects
-// no envtest test (`-run`, `-list`) starts no server at all.
+// start launches one starter on the first call and the others on the second.
+// Lazily, so a run that selects no envtest test (`-run`, `-list`) starts no
+// server at all, and a run that selects one does not fill the pool for it.
 func (p *envtestPoolState) start() {
-	p.once.Do(func() {
-		p.ready = make(chan warmEnvtest, envtestPoolReady)
-		for range envtestPoolStarters {
+	launch := func(n int) {
+		for range n {
 			p.starters.Add(1)
 			go p.fill()
 		}
+	}
+	first := false
+	p.first.Do(func() {
+		first = true
+		p.ready = make(chan warmEnvtest, envtestPoolReady)
+		launch(1)
 	})
+	if !first {
+		p.rest.Do(func() { launch(envtestPoolStarters - 1) })
+	}
 }
 
 // fill starts one server after another and queues each for a test, until
@@ -109,23 +130,23 @@ func (p *envtestPoolState) fill() {
 		select {
 		case p.ready <- warmEnvtest{env: env, cfg: cfg, err: err}:
 		case <-p.quit:
-			if err == nil {
-				p.stopLater(env)
-			}
+			p.stopLater(env, "a server no test drew")
 			return
 		}
 	}
 }
 
 // stopLater stops env off the calling test's clock. The error, if any, fails
-// the run from TestMain, since the test it belonged to has finished by then.
-func (p *envtestPoolState) stopLater(env *envtest.Environment) {
+// the run from TestMain, since the test it belonged to has finished by then;
+// owner names that test in it. Stopping a server whose start failed before
+// its control plane came up is a no-op.
+func (p *envtestPoolState) stopLater(env *envtest.Environment, owner string) {
 	p.stops.Add(1)
 	go func() {
 		defer p.stops.Done()
 		if err := env.Stop(); err != nil {
 			p.mu.Lock()
-			p.stopErrs = append(p.stopErrs, err)
+			p.stopErrs = append(p.stopErrs, fmt.Errorf("%s: %w", owner, err))
 			p.mu.Unlock()
 		}
 	}()
@@ -150,10 +171,11 @@ func (p *envtestPoolState) acquire(t *testing.T) *rest.Config {
 	}
 	p.start()
 	warm := <-p.ready
+	name := t.Name()
+	t.Cleanup(func() { p.stopLater(warm.env, name) })
 	if warm.err != nil {
 		t.Fatalf("envtest start: %v", warm.err)
 	}
-	t.Cleanup(func() { p.stopLater(warm.env) })
 	return warm.cfg
 }
 
@@ -166,9 +188,7 @@ func (p *envtestPoolState) shutdown() error {
 	if p.ready != nil {
 		close(p.ready)
 		for warm := range p.ready {
-			if warm.err == nil {
-				p.stopLater(warm.env)
-			}
+			p.stopLater(warm.env, "a server no test drew")
 		}
 	}
 	p.stops.Wait()

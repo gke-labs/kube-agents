@@ -34,8 +34,8 @@ func TestMain(m *testing.M) {
 	a2aKVCompactClock = func() time.Time { return time.Date(2026, 12, 1, 14, 0, 30, 0, time.UTC) }
 	code := m.Run()
 	// The envtest pool's servers outlive the tests that used them; wait for
-	// them here, and let one that failed to stop fail the run as it did when
-	// each test stopped its own.
+	// them here. One that failed to stop fails the run, as it did when each
+	// test stopped its own; the error names the test, which has passed by now.
 	if err := envtestPool.shutdown(); err != nil {
 		fmt.Fprintf(os.Stderr, "envtest stop: %v\n", err)
 		if code == 0 {
