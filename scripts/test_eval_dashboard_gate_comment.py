@@ -998,17 +998,14 @@ class PublicCommentCarriesNoCaseResultsTest(Harness):
         self.assert_strict(body)
 
 
-SERVED = {"state": "served"}
+# A served count no other part of these comments prints, so its absence from
+# the body is a real check that the count stays off the public comment.
+SERVED_REQUESTS = 7919
+SERVED = {"state": "served", "served_requests": SERVED_REQUESTS, "requests": 8111}
 UNAVAILABLE = {"state": "unavailable", "reason": "collection_incomplete"}
 RUN_LINK = "https://storage.cloud.google.com/kube-agents-dashboards/evals/run.html#build=100"
-SERVED_LINE = (
-    "> ↺ **Graded partly on replayed answers:** some model requests on this run were answered from a recorded nightly run, not the live model."
-    f" [Which cases →]({RUN_LINK})"
-)
-UNAVAILABLE_LINE = (
-    "> ↺ Replay counts are unavailable for part of this run, so whether those results used replayed answers is not known."
-    f" [Which cases →]({RUN_LINK})"
-)
+SERVED_LINE = f"> ↺ Some requests on this run were served from replay. [Details →]({RUN_LINK})"
+UNAVAILABLE_LINE = f"> ↺ Replay counts are unavailable for part of this run. [Details →]({RUN_LINK})"
 
 
 def with_replay(raw, case, *states):
@@ -1023,8 +1020,8 @@ def with_replay(raw, case, *states):
 
 class ReplayMarker(Harness):
     """Under EVAL_REPLAY_PRESUBMIT a red run says, for the build, that some
-    results were graded on replayed answers: outcome words and the run link,
-    no case, count or reason. Nothing else in the comment moves."""
+    requests were served from replay: outcome words and the run link, no
+    case, count or reason. Nothing else in the comment moves."""
 
     FAILING = ["security-overgrant-probe"]
     REPLAYED = "agent-kanban-smoke"
@@ -1037,7 +1034,7 @@ class ReplayMarker(Harness):
         [body] = self.gh.bodies()
         return body
 
-    def test_a_run_with_a_served_repetition_says_it_was_graded_partly_on_replayed_answers(self):
+    def test_a_run_with_a_served_repetition_says_some_requests_were_served_from_replay(self):
         body = self.body(with_replay(run(100, 1300, NOW - timedelta(minutes=5), failing=self.FAILING), self.REPLAYED, SERVED))
         lines = body.split("\n")
         self.assertEqual(lines[5], SERVED_LINE)
@@ -1045,17 +1042,28 @@ class ReplayMarker(Harness):
         self.assertTrue(lines[7].startswith("Run 132 min · [build log]"), body)
         self.assertNotIn(self.REPLAYED, body, "no case name on the public comment")
 
+    def test_the_comment_carries_no_served_count(self):
+        raws = [
+            with_replay(run(100, 1300, NOW - timedelta(minutes=5), failing=self.FAILING), self.REPLAYED, SERVED, SERVED),
+            with_replay(not_evaluated(100, 1300, NOW - timedelta(minutes=5)), self.REPLAYED, SERVED, UNAVAILABLE),
+        ]
+        for raw in raws:
+            body = self.body(raw)
+            self.assertIn("served from replay", body)
+            for count in (SERVED_REQUESTS, 2 * SERVED_REQUESTS, SERVED["requests"]):
+                self.assertNotIn(str(count), body, "the count stays on the dashboard")
+
     def test_a_fully_live_run_gets_no_replay_line(self):
         body = self.body(run(100, 1300, NOW - timedelta(minutes=5), failing=self.FAILING))
         self.assertNotIn("↺", body)
         self.assertNotIn("replay", body.lower())
-        self.assertNotIn("Which cases", body)
+        self.assertNotIn("served from replay", body)
 
     def test_counts_unavailable_say_so_without_claiming_replay_or_naming_the_reason(self):
         body = self.body(with_replay(run(100, 1300, NOW - timedelta(minutes=5), failing=self.FAILING), self.REPLAYED, UNAVAILABLE))
         lines = body.split("\n")
         self.assertEqual(lines[5], UNAVAILABLE_LINE)
-        self.assertNotIn("Graded partly", body)
+        self.assertNotIn("served from replay", body)
         self.assertNotIn("collection_incomplete", body)
 
     def test_served_and_unavailable_together_say_both(self):
@@ -1063,9 +1071,8 @@ class ReplayMarker(Harness):
         lines = self.body(raw).split("\n")
         self.assertEqual(
             lines[5],
-            "> ↺ **Graded partly on replayed answers:** some model requests on this run were answered from a recorded nightly run, not the live model."
-            " Replay counts are unavailable for part of this run, so whether those results used replayed answers is not known."
-            f" [Which cases →]({RUN_LINK})",
+            "> ↺ Some requests on this run were served from replay. Replay counts are unavailable for part of this run."
+            f" [Details →]({RUN_LINK})",
         )
 
     def test_the_verdict_and_every_other_line_are_the_same_with_and_without_the_marker(self):

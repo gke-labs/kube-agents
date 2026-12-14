@@ -28,7 +28,7 @@ import unittest
 from unittest import mock
 from datetime import datetime, timedelta, timezone
 
-from eval_dashboard import collect, nightly, tiers
+from eval_dashboard import classify, collect, nightly, tiers
 
 TESTDATA = pathlib.Path(__file__).resolve().parent / "eval_dashboard" / "testdata"
 # A synthetic checkout: the task file, roster files and domain list the collector reads for a case's domain and activity, so no real case name is in the fixtures.
@@ -3411,13 +3411,18 @@ class ReplayMarker(unittest.TestCase):
     def test_served_live_and_unavailable_repetitions(self):
         tasks, _ = self.collect(REPLAY_LINE)
         r = tasks["case-r"]["reps"]
-        self.assertEqual(r[0]["replay"], {"state": "served"}, "a request served: marker")
+        self.assertEqual(r[0]["replay"], {"state": "served", "served_requests": 3, "requests": 4}, "a request served: marker with the record's counts")
         self.assertNotIn("replay", r[1], "every request live: no marker")
         self.assertEqual(r[2]["replay"], {"state": "unavailable", "reason": "collection_incomplete"}, "counts absent: unavailable, never served")
         s = tasks["case-s"]["reps"]
         self.assertEqual(s[0]["replay"], {"state": "unavailable", "reason": "not_recorded"}, "a graded rep with no copy is unknown, not live")
         self.assertNotIn("replay", s[1], "a lost rep with no copy ran nothing to replay")
         self.assertNotIn("replay", tasks["case-live"]["reps"][0], "a case the line does not name went live")
+
+    def test_the_served_count_flows_from_the_results_copy_to_the_case(self):
+        tasks, _ = self.collect(REPLAY_LINE)
+        self.assertEqual(classify.replay_of(tasks["case-r"]), {"served": True, "served_requests": 3, "unavailable": ["collection_incomplete"]})
+        self.assertEqual(classify.replay_of(tasks["case-s"]), {"served": False, "served_requests": 0, "unavailable": ["not_recorded"]})
 
     def test_a_missed_read_of_a_copy_is_retried(self):
         _, reads = self.collect(REPLAY_LINE)
@@ -3455,8 +3460,11 @@ class ReplayMarker(unittest.TestCase):
         self.assertFalse([name for name in reads if name.startswith("artifacts/results_")])
         self.assertNotIn("replay", tasks["case-r"]["reps"][0])
 
-    def test_replay_state_reads_the_record_and_keeps_no_count(self):
-        self.assertEqual(collect.replay_state(json.dumps({"replay_served_requests": 1})), {"state": "served"})
+    def test_replay_state_reads_the_record_and_its_counts(self):
+        self.assertEqual(collect.replay_state(json.dumps({"replay_served_requests": 1})), {"state": "served", "served_requests": 1})
+        self.assertEqual(collect.replay_state(json.dumps({"replay_served_requests": 2, "replay_requests": 9})), {"state": "served", "served_requests": 2, "requests": 9})
+        for requests in (None, "9", True, -1):
+            self.assertEqual(collect.replay_state(json.dumps({"replay_served_requests": 2, "replay_requests": requests})), {"state": "served", "served_requests": 2}, requests)
         self.assertIsNone(collect.replay_state(json.dumps({"replay_served_requests": 0, "replay_requests": 7})))
         for reason in ("no_proxy_lines", "no_line_matched_this_run", "collection_incomplete"):
             self.assertEqual(collect.replay_state(replay_record(replay_counts_absent=reason)), {"state": "unavailable", "reason": reason})
@@ -3470,6 +3478,7 @@ class ReplayMarker(unittest.TestCase):
         tree = ast.parse((REPO_ROOT / "hack" / "replay-proxy" / "replay_records.py").read_text())
         consts = {t.id: n.value.value for n in tree.body if isinstance(n, ast.Assign) and isinstance(n.value, ast.Constant) for t in n.targets if isinstance(t, ast.Name)}
         self.assertEqual(collect.RECORD_SERVED_REQUESTS, consts["FIELD_SERVED_REQUESTS"])
+        self.assertEqual(collect.RECORD_REQUESTS, consts["FIELD_REQUESTS"])
         self.assertEqual(collect.RECORD_COUNTS_ABSENT, consts["FIELD_ABSENT"])
         self.assertEqual(set(collect.RECORD_ABSENT_REASONS), {v for k, v in consts.items() if k.startswith("ABSENT_")})
         env = (REPO_ROOT / "hack" / "ci-env.sh").read_text()

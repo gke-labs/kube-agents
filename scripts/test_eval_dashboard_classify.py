@@ -1166,7 +1166,13 @@ class ReplayMarkerTest(unittest.TestCase):
         return t
 
     def test_a_served_repetition_marks_the_case(self):
-        self.assertEqual(classify.replay_of(self.marked({"state": "served"}, None, None)), {"served": True, "unavailable": []})
+        self.assertEqual(classify.replay_of(self.marked({"state": "served", "served_requests": 3}, None, None)), {"served": True, "served_requests": 3, "unavailable": []})
+
+    def test_the_served_requests_are_summed_over_the_repetitions(self):
+        got = classify.replay_of(self.marked({"state": "served", "served_requests": 3, "requests": 4}, {"state": "served", "served_requests": 5}, {"state": "unavailable", "reason": "not_recorded"}))
+        self.assertEqual(got, {"served": True, "served_requests": 8, "unavailable": ["not_recorded"]})
+        for count in (None, "3", True, -2):
+            self.assertEqual(classify.replay_of(self.marked({"state": "served", "served_requests": count}))["served_requests"], 0, count)
 
     def test_a_fully_live_case_has_no_marker(self):
         self.assertIsNone(classify.replay_of(self.marked(None, None, None)))
@@ -1174,7 +1180,7 @@ class ReplayMarkerTest(unittest.TestCase):
 
     def test_unavailable_counts_give_their_reasons_and_never_claim_replay(self):
         got = classify.replay_of(self.marked({"state": "unavailable", "reason": "not_recorded"}, {"state": "unavailable", "reason": "collection_incomplete"}, {"state": "unavailable", "reason": "not_recorded"}))
-        self.assertEqual(got, {"served": False, "unavailable": ["collection_incomplete", "not_recorded"]})
+        self.assertEqual(got, {"served": False, "served_requests": 0, "unavailable": ["collection_incomplete", "not_recorded"]})
         self.assertEqual(classify.replay_of(self.marked({"state": "unavailable"}))["unavailable"], ["unrecognised"])
         self.assertIsNone(classify.replay_of(self.marked({"state": "other"}, "served")), "an unknown shape is no marker")
 
@@ -1184,10 +1190,10 @@ class ReplayMarkerTest(unittest.TestCase):
             live = run(1, 913, finished, tasks=gate_tasks(failing))
             replayed = run(1, 913, finished, tasks=gate_tasks(failing))
             for t in replayed["tasks"]:
-                t["reps"][0]["replay"] = {"state": "served"}
+                t["reps"][0]["replay"] = {"state": "served", "served_requests": 4, "requests": 6}
                 t["reps"][1]["replay"] = {"state": "unavailable", "reason": "collection_incomplete"}
             plain, marked = classify_run(live, [live]), classify_run(replayed, [replayed])
-            self.assertTrue(all(c["replay"] == {"served": True, "unavailable": ["collection_incomplete"]} for c in marked["cases"]))
+            self.assertTrue(all(c["replay"] == {"served": True, "served_requests": 4, "unavailable": ["collection_incomplete"]} for c in marked["cases"]))
             self.assertTrue(all(c["replay"] is None for c in plain["cases"]))
             for c in marked["cases"] + plain["cases"]:
                 c.pop("replay")

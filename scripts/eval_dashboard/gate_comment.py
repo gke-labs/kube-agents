@@ -68,8 +68,8 @@ aside) or unexplained; this module only phrases it.
 
 A red or not-evaluated run that replayed recorded answers for some cases
 (EVAL_REPLAY_PRESUBMIT; classify.py's per-case `replay`) gets one more
-paragraph saying so, in outcome words with the run link: no case, count or
-reason. It changes nothing else the comment says.
+neutral line saying so, with the run link: no case, count or reason (the
+run page carries the counts). It changes nothing else the comment says.
 
 One comment per pull request, found by a hidden marker and edited in place
 on later runs; a build already commented on is never commented on twice.
@@ -267,14 +267,13 @@ FOOTER_NOT_EVALUATED = "Ran {minutes} min · [build log]({url})"
 CONDITION_STORM = health.STORM
 FOOTER = "Run {minutes} min · [build log]({url})"
 # Replay in presubmits (EVAL_REPLAY_PRESUBMIT, hack/replay-proxy/README.md):
-# one paragraph for the build when a case's repetitions carry classify.py's
+# one line for the build when a case's repetitions carry classify.py's
 # `replay` marker. Outcome words and the run link only: no case, count or
 # reason, as for the rest of this public comment (.agents/rules/
-# public_surfaces.md); the run page names the cases.
-REPLAY_SERVED = "↺ **Graded partly on replayed answers:** some model requests on this run were answered from a recorded nightly run, not the live model."
-REPLAY_UNAVAILABLE = "Replay counts are unavailable for part of this run, so whether those results used replayed answers is not known."
-REPLAY_UNAVAILABLE_ONLY = "↺ " + REPLAY_UNAVAILABLE
-LINK_REPLAY = "[Which cases →]({url})"
+# public_surfaces.md); the run page names the cases and their counts.
+REPLAY_MARK = "↺"
+REPLAY_SERVED = "Some requests on this run were served from replay."
+REPLAY_UNAVAILABLE = "Replay counts are unavailable for part of this run."
 
 UTC = timezone.utc
 
@@ -456,18 +455,21 @@ def health_box(red: Red, health_doc: dict) -> str:
 
 
 def replay_lines(cases: list[dict], build_id: str) -> list[str]:
-    """The replay paragraph and its blank line, or nothing when no case
-    carries a replay marker (replay off, or every request live). Display
-    only: nothing the heading or the box says depends on it."""
+    """The replay line and its blank line, or nothing when no case carries
+    a replay marker (replay off, or every request live). Display only:
+    nothing the heading or the box says depends on it."""
     markers = [c.get("replay") for c in cases if isinstance(c.get("replay"), dict)]
     served = any(m.get("served") for m in markers)
     unavailable = any(m.get("unavailable") for m in markers)
     if not served and not unavailable:
         return []
-    sentences = [REPLAY_SERVED] if served else []
+    sentences = [REPLAY_MARK]
+    if served:
+        sentences.append(REPLAY_SERVED)
     if unavailable:
-        sentences.append(REPLAY_UNAVAILABLE if served else REPLAY_UNAVAILABLE_ONLY)
-    return [f"> {' '.join(sentences)} {LINK_REPLAY.format(url=post_health.run_link(build_id))}", ""]
+        sentences.append(REPLAY_UNAVAILABLE)
+    sentences.append(LINK_DETAILS.format(url=post_health.run_link(build_id)))
+    return [f"> {' '.join(sentences)}", ""]
 
 
 def render_comment(red: Red, health_doc: dict) -> str:

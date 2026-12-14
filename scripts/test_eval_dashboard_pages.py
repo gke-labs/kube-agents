@@ -1067,27 +1067,32 @@ class BrowserTest(unittest.TestCase):
 
     def test_a_replayed_case_is_marked_on_the_run_page_and_a_live_one_is_not(self):
         """`reps[].replay` (SCHEMA.md, EVAL_REPLAY_PRESUBMIT): a case with a
-        served repetition carries the marker, on its card and on its chip; a
-        case whose counts are unavailable says so with the reason and is not
+        served repetition carries the marker with its served requests summed
+        over the repetitions, on its card and in its chip's title; a case
+        whose counts are unavailable says so with the reason and is not
         called replayed; a case whose requests all went live carries
         nothing."""
         data = copy.deepcopy(self.data)
         run = next(r for r in data["runs"] if r["build_id"] == "2091000000000000563")
         failing = next(t for t in run["tasks"] if t["name"] == CRASHLOOP_TRIO[0])
-        failing["reps"][0]["replay"] = {"state": "served"}
+        failing["reps"][0]["replay"] = {"state": "served", "served_requests": 3, "requests": 4}
+        failing["reps"][1]["replay"] = {"state": "served", "served_requests": 2, "requests": 5}
         passed = next(t for t in run["tasks"] if t["name"] == CRASHLOOP_TRIO[1])
         passed["result"] = "pass"
         passed["reps"] = [{"n": n, "result": "pass", "reason": None} for n in (1, 2, 3)]
-        passed["reps"][0]["replay"] = {"state": "served"}
+        passed["reps"][0]["replay"] = {"state": "served", "served_requests": 1, "requests": 6}
         unknown = next(t for t in run["tasks"] if t["name"] == CRASHLOOP_TRIO[2])
         unknown["reps"][0]["replay"] = {"state": "unavailable", "reason": "collection_incomplete"}
         out = render_to(pathlib.Path(self.tmp.name) / "replay", data, health=health_doc())
+        brief_run = next(r for r in json.loads((out / "brief.json").read_text())["runs"] if r["build"] == "2091000000000000563")
+        cases = {c["case"]: c["replay"] for c in brief_run["cases"]}
+        self.assertEqual(cases[CRASHLOOP_TRIO[0]], {"served": True, "served_requests": 5, "unavailable": []}, "brief.json sums the reps' served requests")
+        self.assertEqual(cases[CRASHLOOP_TRIO[1]], {"served": True, "served_requests": 1, "unavailable": []})
         page = dom_text(out / "run.html", query="build=2091000000000000563")
-        served = "Graded partly on replayed answers: some of this case's model requests were answered from a recorded nightly run, not the live model."
-        self.assertIn(f'<div class="sub replay">↺ {served}</div>', page, "on the failing case's card")
-        self.assertIn(f'<span title="{served}">{CRASHLOOP_TRIO[1]} · ↺ replayed</span>', page, "on the passed case's chip")
+        self.assertIn('<div class="sub replay">↺ 5 requests served from replay</div>', page, "on the failing case's card, summed over its reps")
+        self.assertIn(f'<span title="1 request served from replay">{CRASHLOOP_TRIO[1]} · ↺ replayed</span>', page, "on the passed case's chip")
         self.assertIn('<div class="sub replay">↺ replay counts unavailable (collection_incomplete)</div>', page)
-        self.assertEqual(page.count(served), 2, "the third case is not called replayed")
+        self.assertEqual(page.count("served from replay"), 2, "the third case is not called replayed")
         plain = dom_text(render_to(pathlib.Path(self.tmp.name) / "live", self.data, health=health_doc()) / "run.html", query="build=2091000000000000563")
         self.assertNotIn("↺", plain, "a fully live run carries no marker")
         self.assertNotIn("replay", plain.lower())

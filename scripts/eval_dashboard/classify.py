@@ -277,6 +277,7 @@ REP_REPLAY_KEY = "replay"
 REPLAY_STATE_KEY = "state"
 REPLAY_REASON_KEY = "reason"
 REPLAY_STATE_SERVED = "served"
+REPLAY_SERVED_REQUESTS_KEY = "served_requests"
 REPLAY_STATE_UNAVAILABLE = "unavailable"
 REPLAY_REASON_UNRECOGNISED = "unrecognised"
 # Memo bounds for the per-run derivations and the 30-day pass rates.
@@ -950,11 +951,14 @@ def _health_fields(health_at: dict | None) -> tuple[str | None, str | None, set]
 
 def replay_of(task: dict) -> dict | None:
     """The case's replay marker from its repetitions' `replay` keys:
-    ``{"served": bool, "unavailable": [reason, ...]}``, ``served`` true when
-    any repetition was served from replay and ``unavailable`` the distinct
-    reasons of those whose counts could not be read, sorted. None when no
-    repetition carries the key: every request went live, or replay was off."""
+    ``{"served": bool, "served_requests": int, "unavailable": [reason, ...]}``,
+    ``served`` true when any repetition was served from replay,
+    ``served_requests`` the requests served from replay summed over those
+    repetitions, and ``unavailable`` the distinct reasons of those whose
+    counts could not be read, sorted. None when no repetition carries the
+    key: every request went live, or replay was off."""
     served = False
+    served_requests = 0
     reasons = set()
     for rep in task_reps(task):
         replay = rep.get(REP_REPLAY_KEY)
@@ -962,12 +966,15 @@ def replay_of(task: dict) -> dict | None:
             continue
         if replay.get(REPLAY_STATE_KEY) == REPLAY_STATE_SERVED:
             served = True
+            count = replay.get(REPLAY_SERVED_REQUESTS_KEY)
+            if isinstance(count, int) and not isinstance(count, bool) and count > 0:
+                served_requests += count
         elif replay.get(REPLAY_STATE_KEY) == REPLAY_STATE_UNAVAILABLE:
             reason = replay.get(REPLAY_REASON_KEY)
             reasons.add(reason if isinstance(reason, str) and reason else REPLAY_REASON_UNRECOGNISED)
     if not served and not reasons:
         return None
-    return {"served": served, "unavailable": sorted(reasons)}
+    return {"served": served, "served_requests": served_requests, "unavailable": sorted(reasons)}
 
 
 def classify_case(task: dict, run: dict, others: list[dict], admitted: frozenset | None, health_at: dict | None, rates: dict, run_storm: bool, nightly: list[dict] = ()) -> dict:

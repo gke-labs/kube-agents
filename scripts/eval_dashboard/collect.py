@@ -676,10 +676,11 @@ RESULTS_COPY_FILE = "artifacts/results_{case}_rep{rep}.json"
 # that record (FIELD_SERVED_REQUESTS, FIELD_ABSENT and the ABSENT_* reasons
 # there; scripts/test_eval_dashboard_collect.py pins them to that file).
 RECORD_SERVED_REQUESTS = "replay_served_requests"
+RECORD_REQUESTS = "replay_requests"
 RECORD_COUNTS_ABSENT = "replay_counts_absent"
 RECORD_ABSENT_REASONS = ("no_proxy_lines", "no_line_matched_this_run", "collection_incomplete")
-# `reps[].replay` (SCHEMA.md): served, or unavailable with a reason: one of
-# RECORD_ABSENT_REASONS, `not_recorded` when the copy is missing, unreadable
+# `reps[].replay` (SCHEMA.md): served, with the record's request counts, or
+# unavailable with a reason: one of RECORD_ABSENT_REASONS, `not_recorded` when the copy is missing, unreadable
 # or carries neither field (the collector was stopped before it wrote them),
 # or `unrecognised` for a reason outside that vocabulary. A labelling field:
 # nothing grades on it.
@@ -687,6 +688,8 @@ REPLAY_KEY = "replay"
 REPLAY_STATE_KEY = "state"
 REPLAY_REASON_KEY = "reason"
 REPLAY_STATE_SERVED = "served"
+REPLAY_SERVED_REQUESTS_KEY = "served_requests"
+REPLAY_REQUESTS_KEY = "requests"
 REPLAY_STATE_UNAVAILABLE = "unavailable"
 REPLAY_REASON_NOT_RECORDED = "not_recorded"
 REPLAY_REASON_UNRECOGNISED = "unrecognised"
@@ -943,14 +946,18 @@ def parse_build_log(text: str) -> dict:
     }
 
 
+def _is_count(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
 def replay_state(text: str | None) -> dict | None:
     """One repetition's `reps[].replay` from its results copy (module
-    constants): served when `replay_served_requests` is a count above zero,
-    None when it is zero (every request went live), unavailable with the
-    record's own reason when it carries `replay_counts_absent`, and
+    constants): served, with `served_requests` and, when the record has it,
+    `requests`, when `replay_served_requests` is a count above zero; None
+    when it is zero (every request went live); unavailable with the
+    record's own reason when it carries `replay_counts_absent`; and
     unavailable `not_recorded` when the copy is missing, unreadable or
-    carries neither. No count is kept: the marker says whether, not how
-    many."""
+    carries neither."""
     unrecorded = {REPLAY_STATE_KEY: REPLAY_STATE_UNAVAILABLE, REPLAY_REASON_KEY: REPLAY_REASON_NOT_RECORDED}
     if text is None:
         return unrecorded
@@ -963,8 +970,13 @@ def replay_state(text: str | None) -> dict | None:
     if not isinstance(data, dict):
         return unrecorded
     served = data.get(RECORD_SERVED_REQUESTS)
-    if isinstance(served, int) and not isinstance(served, bool) and served >= 0:
-        return {REPLAY_STATE_KEY: REPLAY_STATE_SERVED} if served > 0 else None
+    if _is_count(served):
+        if not served:
+            return None
+        state = {REPLAY_STATE_KEY: REPLAY_STATE_SERVED, REPLAY_SERVED_REQUESTS_KEY: served}
+        if _is_count(data.get(RECORD_REQUESTS)):
+            state[REPLAY_REQUESTS_KEY] = data[RECORD_REQUESTS]
+        return state
     if RECORD_COUNTS_ABSENT in data:
         reason = data[RECORD_COUNTS_ABSENT]
         return {REPLAY_STATE_KEY: REPLAY_STATE_UNAVAILABLE, REPLAY_REASON_KEY: reason if reason in RECORD_ABSENT_REASONS else REPLAY_REASON_UNRECOGNISED}
@@ -976,7 +988,7 @@ def attach_replay(tasks: list[dict], replay_cases: list[str], read) -> None:
 
     Only the cases the replay line named, and only repetitions the grading
     log recorded; a lost (`infra`) repetition with no copy ran nothing to
-    replay and gets no key. Display only: no result, reason or count moves.
+    replay and gets no key. Display only: no result or reason moves.
     """
     for task in tasks:
         if task["name"] not in replay_cases:

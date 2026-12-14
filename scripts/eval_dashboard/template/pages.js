@@ -1300,25 +1300,35 @@ function ungradedText(reps) {
 
 // A case's replay marker (classify.py's `replay`, SCHEMA.md `reps[].replay`):
 // under EVAL_REPLAY_PRESUBMIT some of its repetitions' model requests were
-// answered from a recorded nightly, or whether any were could not be read.
-// No marker on a case whose requests all went live. Display only.
-const REPLAY_SERVED_TEXT = "Graded partly on replayed answers: some of this case's model requests were answered from a recorded nightly run, not the live model.";
+// served from a recorded nightly (how many, summed over the repetitions), or
+// whether any were could not be read. No marker on a case whose requests all
+// went live. Display only.
+const REPLAY_SERVED_SUFFIX = "served from replay";
+const REPLAY_SERVED_UNCOUNTED = "some requests";
 const REPLAY_UNAVAILABLE_TEXT = "replay counts unavailable";
 const REPLAY_CHIP_SERVED = "replayed";
 const REPLAY_CHIP_UNAVAILABLE = "replay unknown";
+function replayServed(c) {
+  if (!c.replay || !c.replay.served) return "";
+  const n = Number(c.replay.served_requests);
+  return `${Number.isInteger(n) && n > 0 ? plural(n, "request") : REPLAY_SERVED_UNCOUNTED} ${REPLAY_SERVED_SUFFIX}`;
+}
 function replayUnavailable(c) {
   const reasons = c.replay && Array.isArray(c.replay.unavailable) ? c.replay.unavailable.map(String) : [];
   return reasons.length ? `${REPLAY_UNAVAILABLE_TEXT} (${reasons.join(", ")})` : "";
 }
-function replayNote(c) {
-  if (!c.replay) return "";
-  const parts = [c.replay.served ? REPLAY_SERVED_TEXT : "", replayUnavailable(c)].filter(Boolean);
-  return parts.length ? `<div class="sub replay">↺ ${esc(parts.join(" · "))}</div>` : "";
+function replayText(c) {
+  return [replayServed(c), replayUnavailable(c)].filter(Boolean).join(" · ");
 }
-// A passed or held-out case's chip: its name, and the marker as one word.
+function replayNote(c) {
+  const text = replayText(c);
+  return text ? `<div class="sub replay">↺ ${esc(text)}</div>` : "";
+}
+// A passed or held-out case's chip: its name, and the marker as one word,
+// with the card's note as its title.
 function caseChip(c, cls) {
   const mark = !c.replay ? "" : c.replay.served ? REPLAY_CHIP_SERVED : (c.replay.unavailable || []).length ? REPLAY_CHIP_UNAVAILABLE : "";
-  const title = mark ? ` title="${esc([c.replay.served ? REPLAY_SERVED_TEXT : "", replayUnavailable(c)].filter(Boolean).join(" · "))}"` : "";
+  const title = mark ? ` title="${esc(replayText(c))}"` : "";
   return `<span${cls ? ` class="${cls}"` : ""}${title}>${esc(c.case)}${mark ? ` · ↺ ${esc(mark)}` : ""}</span>`;
 }
 
