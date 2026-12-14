@@ -80,8 +80,29 @@ class BuiltinTierPermissions(unittest.TestCase):
             {"builtinTierExtraReadRules": [{**_EXTRA, "verbs": []}]},
             {"builtinTierExtraReadRules": [{**_EXTRA, "apiGroups": [""], "resources": ["secrets"]}]},
             {"builtinTierExtraReadRules": [{**_EXTRA, "resources": [f"r{i}" for i in range(33)]}]},
+            # What the Tier CRD refuses, refused at render too.
+            {"builtinTierExtraReadRules": [{**_EXTRA, "apiGroups": ["*"]}]},
+            {"builtinTierExtraReadRules": [{**_EXTRA, "resources": ["*"]}]},
+            {"builtinTierExtraReadRules": [{**_EXTRA, "resources": ["*/log"]}]},
+            {"builtinTierExtraReadRules": [{**_EXTRA, "apiGroups": [""], "resources": ["pods/exec"]}]},
+            {"builtinTierExtraReadRules": [{**_EXTRA, "apiGroups": [""], "resources": ["pods/attach"]}]},
+            {"builtinTierExtraReadRules": [{**_EXTRA, "apiGroups": [""], "resources": ["pods/portforward"]}]},
+            {"builtinTierExtraReadRules": [{**_EXTRA, "apiGroups": [""], "resources": ["services/proxy"]}]},
+            {"builtinTierExtraReadRules": [{**_EXTRA, "apiGroups": [""], "resources": ["nodes/stats"]}]},
+            {"builtinTierExtraReadRules": [{**_EXTRA, "apiGroups": ["", "apps"], "resources": ["secrets/status"]}]},
+            {"builtinTierExtraReadRules": [{**_EXTRA, "verbs": ["get", "get"]}]},
         ):
             self.assertNotEqual(_render(security).returncode, 0, security)
+
+    def test_the_schema_takes_what_the_crd_takes(self):
+        # A Secret plural in a group other than the core one is the cluster's
+        # own resource, which the Tier CRD allows; so does a plain subresource.
+        for rule in (
+            {"apiGroups": ["doppler.com"], "resources": ["secrets"], "verbs": ["get", "list", "watch"]},
+            {"apiGroups": ["example.com"], "resources": ["widgets", "widgets/status"], "verbs": ["get"]},
+        ):
+            out = _render({"tierIdentity": "Enabled", "builtinTierExtraReadRules": [rule]})
+            self.assertEqual(out.returncode, 0, out.stderr)
 
     def test_a_non_string_switch_renders_as_off_without_the_schema(self):
         # With schema validation skipped, a bool or number neither fails the
