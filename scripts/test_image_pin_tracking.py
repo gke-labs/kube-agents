@@ -323,6 +323,8 @@ class ActionTest(TrackingCase):
             "a third-party pin with a new digest": {"name": "beta", "pin": "2.0.0"},
             "a build-time pin with a newer version only": {"digest_moved": False, "newer_patch": "3.0.1"},
             "a build-time pin with the same digest": {"digest_moved": False},
+            "a not-checked build-time pin with the same digest": {"digest_moved": False, "not_checked": True},
+            "a not-checked build-time pin with a new digest": {"not_checked": True},
         }
         for name, fields in cases.items():
             code, _, err = self.run_tracking(json.dumps({**good, "pins": [{**pin, **fields}]}))

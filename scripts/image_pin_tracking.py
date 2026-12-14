@@ -351,7 +351,10 @@ def read_data(text, pins, now):
         # The origin is the one of this checkout, not a value of the data. A pin of such an origin
         # is in the data at any age: due for a new digest, or not checked for a failed digest read.
         at_once = report.due_at_once(origin_of[name])
-        min_age_days = 0 if at_once and (moved is True or row["not_checked"]) else max_age_days + 1
+        # Inside the cadence the report writes two forms only: due (a new digest, checked) and not
+        # checked (the digest read failed).
+        young_form = (moved is True and not row["not_checked"]) or (moved is None and row["not_checked"])
+        min_age_days = 0 if at_once and young_form else max_age_days + 1
         if not (age_days is None or (_is_int(age_days) and min_age_days <= age_days <= AGE_MAX_DAYS)):
             raise BadData(f"{name}: the age is not more than the cadence of {max_age_days} days")
         # Due: an age above the cadence and something newer upstream, or a new digest on a pin
