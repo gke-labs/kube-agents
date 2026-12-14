@@ -34,7 +34,16 @@ rules:
       - services/status
     verbs: [get, list, watch]
   - apiGroups: [admissionregistration.k8s.io]
-    resources: [mutatingadmissionpolicies, mutatingadmissionpolicybindings, mutatingwebhookconfigurations, validatingadmissionpolicies, validatingadmissionpolicies/status, validatingadmissionpolicybindings, validatingwebhookconfigurations]
+    resources:
+      [
+        mutatingadmissionpolicies,
+        mutatingadmissionpolicybindings,
+        mutatingwebhookconfigurations,
+        validatingadmissionpolicies,
+        validatingadmissionpolicies/status,
+        validatingadmissionpolicybindings,
+        validatingwebhookconfigurations,
+      ]
     verbs: [get, list, watch]
   - apiGroups: [apiextensions.k8s.io]
     resources: [customresourcedefinitions, customresourcedefinitions/status]
@@ -46,7 +55,21 @@ rules:
     resources: [applications]
     verbs: [get, list, watch]
   - apiGroups: [apps]
-    resources: [controllerrevisions, daemonsets, daemonsets/status, deployments, deployments/scale, deployments/status, replicasets, replicasets/scale, replicasets/status, statefulsets, statefulsets/scale, statefulsets/status]
+    resources:
+      [
+        controllerrevisions,
+        daemonsets,
+        daemonsets/status,
+        deployments,
+        deployments/scale,
+        deployments/status,
+        replicasets,
+        replicasets/scale,
+        replicasets/status,
+        statefulsets,
+        statefulsets/scale,
+        statefulsets/status,
+      ]
     verbs: [get, list, watch]
   - apiGroups: [autoscaling]
     resources: [horizontalpodautoscalers, horizontalpodautoscalers/status]
@@ -55,7 +78,12 @@ rules:
     resources: [cronjobs, cronjobs/status, jobs, jobs/status]
     verbs: [get, list, watch]
   - apiGroups: [certificates.k8s.io]
-    resources: [certificatesigningrequests, certificatesigningrequests/approval, certificatesigningrequests/status]
+    resources:
+      [
+        certificatesigningrequests,
+        certificatesigningrequests/approval,
+        certificatesigningrequests/status,
+      ]
     verbs: [get, list, watch]
   - apiGroups: [configsync.gke.io]
     resources: [reposyncs, rootsyncs]
@@ -70,10 +98,31 @@ rules:
     resources: [events]
     verbs: [get, list, watch]
   - apiGroups: [flowcontrol.apiserver.k8s.io]
-    resources: [flowschemas, flowschemas/status, prioritylevelconfigurations, prioritylevelconfigurations/status]
+    resources:
+      [
+        flowschemas,
+        flowschemas/status,
+        prioritylevelconfigurations,
+        prioritylevelconfigurations/status,
+      ]
     verbs: [get, list, watch]
   - apiGroups: [kubeagents.x-k8s.io]
-    resources: [agentplugins, agentplugins/status, agentprofiles, agentprofiles/status, agentschedules, agentschedules/status, dispatchjobtemplates, platformagents, platformagents/status, schedulerunners, teambindings, tiers, tiers/status]
+    resources:
+      [
+        agentplugins,
+        agentplugins/status,
+        agentprofiles,
+        agentprofiles/status,
+        agentschedules,
+        agentschedules/status,
+        dispatchjobtemplates,
+        platformagents,
+        platformagents/status,
+        schedulerunners,
+        teambindings,
+        tiers,
+        tiers/status,
+      ]
     verbs: [get, list, watch]
   - apiGroups: [kustomize.toolkit.fluxcd.io]
     resources: [kustomizations]
@@ -82,7 +131,16 @@ rules:
     resources: [nodes, pods]
     verbs: [get, list, watch]
   - apiGroups: [networking.k8s.io]
-    resources: [ingressclasses, ingresses, ingresses/status, ipaddresses, networkpolicies, servicecidrs, servicecidrs/status]
+    resources:
+      [
+        ingressclasses,
+        ingresses,
+        ingresses/status,
+        ipaddresses,
+        networkpolicies,
+        servicecidrs,
+        servicecidrs/status,
+      ]
     verbs: [get, list, watch]
   - apiGroups: [node.k8s.io]
     resources: [runtimeclasses]
@@ -94,7 +152,14 @@ rules:
     resources: [clusterrolebindings, clusterroles, rolebindings, roles]
     verbs: [get, list, watch]
   - apiGroups: [resource.k8s.io]
-    resources: [deviceclasses, resourceclaims, resourceclaims/status, resourceclaimtemplates, resourceslices]
+    resources:
+      [
+        deviceclasses,
+        resourceclaims,
+        resourceclaims/status,
+        resourceclaimtemplates,
+        resourceslices,
+      ]
     verbs: [get, list, watch]
   - apiGroups: [scheduling.k8s.io]
     resources: [priorityclasses]
@@ -103,5 +168,14 @@ rules:
     resources: [gitrepositories, ocirepositories]
     verbs: [get, list, watch]
   - apiGroups: [storage.k8s.io]
-    resources: [csidrivers, csinodes, csistoragecapacities, storageclasses, volumeattachments, volumeattachments/status, volumeattributesclasses]
+    resources:
+      [
+        csidrivers,
+        csinodes,
+        csistoragecapacities,
+        storageclasses,
+        volumeattachments,
+        volumeattachments/status,
+        volumeattributesclasses,
+      ]
     verbs: [get, list, watch]
