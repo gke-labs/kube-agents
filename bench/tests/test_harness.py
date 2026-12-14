@@ -27,7 +27,7 @@ from typing import Any
 import pytest
 
 from devops_bench.agents import AGENTS, AgentResult
-from kube_agents_bench import board, card_wake, harness, model_time, transcript, worker_trajectory
+from kube_agents_bench import board, broker_vcs_request, card_wake, harness, model_time, transcript, worker_trajectory
 from kube_agents_bench import inject_transport as inject
 from kube_agents_bench.verifiers import ReplayCardVerifier
 from kube_agents_bench.cases import CaseSpec
@@ -5831,6 +5831,33 @@ def test_run_stamps_the_wall_clock_start_on_the_stash(
     snap = transcript.get()
     assert snap is not None
     assert before <= snap.started_at <= after
+
+
+def test_run_takes_the_brokers_first_reading_for_a_profile_ask_alone(
+    monkeypatch: pytest.MonkeyPatch, stub_agent: _StubAgentServer
+) -> None:
+    """``broker_vcs_request`` compares its own reading with the one the harness
+    took before the prompt went out. Only a profile ask pays for that read; a
+    reading that failed is stashed as it came and fails nothing here."""
+    asked: list[str] = []
+    reading = {"counts": {}, "pods": {}, "ended": [], "gaps": ["could not list the broker pods: no cluster"]}
+
+    def first_reading(prompt: str) -> dict:
+        asked.append(prompt)
+        return reading
+
+    monkeypatch.setattr(broker_vcs_request, "first_reading", first_reading)
+
+    KubeAgentsHarness().run("Provision operator agent in cluster mercury-09.")
+    assert asked == []
+    assert transcript.get().broker_vcs_first is None
+
+    ask = "[bench:profile name=cluster project=p location=l cluster=c] Which write mode has this install?"
+    result = KubeAgentsHarness().run(ask)
+    assert asked == [ask]
+    assert transcript.get().broker_vcs_first == reading
+    # The api transport refuses a profile ask; the reading's gap is not that error.
+    assert "no cluster" not in " ".join(str(error) for error in result.errors)
 
 
 def test_an_errored_run_still_stamps_a_start(

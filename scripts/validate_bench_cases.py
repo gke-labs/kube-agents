@@ -1025,6 +1025,10 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     # install: `expect` says whether a matching record must be there or must
     # not. The verifier's model requires it, and a field of the record beside it.
     "kube_proxy_audit": ("expect",),
+    # This repository, reading the broker's version-control request counter on
+    # the agent's own install: the verb whose admitted requests must rise. The
+    # verifier's model requires it, with the outcome and the caller.
+    "broker_vcs_request": ("verb",),
 }
 
 # Check types that read live cluster state. A case using one is asserting on

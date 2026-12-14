@@ -431,7 +431,7 @@ What the operator renders per profile, as built (amended 10/6):
   - Version control (#3993). `/v1/vcs/` admits the profile role, and every verb there needs a
     valid task credential: one with no credential is refused before the body is read, not
     run local-only. The reads (`clone`, `proposal-view`, `proposal-list`, `proposal-commits`,
-    `branch-view`, `identity`, `issue-list`, `issue-view`) need nothing more, except that an
+    `branch-view`, `identity`, `issue-list`, `issue-view`, `capabilities`) need nothing more, except that an
     `issue-list` whose `query` is not plain words (a `:`, quote, backslash or parenthesis,
     or `OR`, `AND` or `NOT` as a word), or whose label names hold a quote or a backslash, is
     refused (`PROFILE_QUERY_QUALIFIER`, rule `caller.vcs-query`): GitHub composes those
@@ -440,7 +440,9 @@ What the operator renders per profile, as built (amended 10/6):
     repository. An `identity` with no `repository` answers the install's managed
     repositories instead (`{managedRepositories: [host/path, …]}`), the names every verb is
     held to, with no repository resolved and no forge called, so a task that names none can
-    find the one it may use. `publish`,
+    find the one it may use. `capabilities` skips the managed list for every other caller;
+    for this role the dispatch resolves the repository and asks the list before the verb runs,
+    and refuses a project repository. `publish`,
     `proposal-create` and `proposal-update` also need the credential's `permits` claim to hold
     `vcs:proposal-create`, which the dispatcher mints only when the submission's
     `changeRequested` is true, and only the gateway sets that, for a structured confirm. The
@@ -476,8 +478,7 @@ What the operator renders per profile, as built (amended 10/6):
     given. A credential that cannot name its login is refused where a login is compared: on
     `proposal-update`, and on a `publish` onto a branch that carries open proposals.
     The shell keeps its own, weaker `advance` bar. Every other verb is refused: `snapshot`,
-    which reads repositories that the install does not manage, `capabilities`, which is not in
-    the profile's set, and every other write, `branch-delete`
+    which reads repositories that the install does not manage, and every other write, `branch-delete`
     among them. The shim sends the credential on these calls as it does on an exec. Known
     limits: a task that names no cluster gets no targeted `proxyToken` (at most a report
     credential, which the broker refuses here unless its table lists the run's schedule on its

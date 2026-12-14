@@ -241,7 +241,7 @@ the contract for why.
 
 A case whose spec reads live cluster state must declare it. A check that reads the
 agent's own install rather than the seeded fleet (the `bootstrap_*` checks,
-`sandbox_tree_matches_image`, `gateway_plugins_as_shipped`, `findings_item_state`, `oobe_audits_started`, `oobe_audits_ended`, `relay_posted_as_written`, `audit_chat_report_posted`, `audit_report_stored`, `shadow_report_stored`, `shadow_report_leaks_none`, `findings_queue_untouched`, `schedule_report_not_posted`, `report_store_reply`, `workload_incident_folded`, `kube_proxy_audit`) is not a fixture read, and a case carrying only those needs
+`sandbox_tree_matches_image`, `gateway_plugins_as_shipped`, `findings_item_state`, `oobe_audits_started`, `oobe_audits_ended`, `relay_posted_as_written`, `audit_chat_report_posted`, `audit_report_stored`, `shadow_report_stored`, `shadow_report_leaks_none`, `findings_queue_untouched`, `schedule_report_not_posted`, `report_store_reply`, `workload_incident_folded`, `kube_proxy_audit`, `broker_vcs_request`) is not a fixture read, and a case carrying only those needs
 no `fixtures:`. The one exception is a `kube_proxy_audit` check that names its cluster by `fixture_role:`: the role goes under
 `fixtures:` like any other. `fixtures: []` is the declaration for a case that plants its own state — `gpu-stress-test-diagnosis` brings up
 its own Terraform stack and depends on no fixture — and an absent key on such a case is a
@@ -270,7 +270,8 @@ safeguard's window exclusive, so any write in the window is charged to it
 the GitOps repository uses it too, so that no other unit sees the file and the repository reset
 runs before each of its units. A case that rolls a shared component of the eval install, such as
 the gateway (`restart: gateway` on the planted-report directive), uses it too, so that no other unit
-runs while it does. A bare YAML boolean, `false` by default; devops-bench ignores
+runs while it does. A case with a `broker_vcs_request` check uses it too: the broker's counter names
+no task, so no other unit may run between the check's two readings. A bare YAML boolean, `false` by default; devops-bench ignores
 the key.
 
 `requested_pull_requests` is for a case that opens more pull requests by design than its checks
@@ -900,6 +901,75 @@ and `bench/tests/test_kube_proxy_audit.py` reads it. That the server's own logge
 each record as one JSON object is `TestProductionLoggerWritesEachAuditRecordAsOneJSONObject`
 in `k8s-api-proxy/pkg/proxyserver`, and the same Python test builds the start-up line from
 `server.go`'s two formats.
+
+### A request the broker admitted: `broker_vcs_request`
+
+A profile worker's activity entry holds no argument and no result of a call. So a transcript
+cannot show that the credential broker admitted a version-control verb. The broker counts each
+request of that route in `kubeagents_vcs_requests_total`, by verb, outcome and provider.
+`broker_vcs_request`, in its own module (`bench/kube_agents_bench/broker_vcs_request.py`), reads
+that counter before the turn and after it.
+
+```yaml
+- name: the-broker-admitted-the-profiles-capabilities-request
+  role: objective
+  mode: assert
+  check:
+    type: broker_vcs_request
+    verb: capabilities
+    outcome: admitted
+    caller: profile
+```
+
+The case states the intent, and the module holds how it is read. `verb`, `outcome` and `caller`
+are required; `min_count` defaults to 1. The counter has no label for the caller, so a verb has a
+reading only when its other labels set the caller apart. One verb has such a reading:
+`capabilities`. The broker resolves that verb's repository for a profile caller alone. So the
+provider label names a forge for a profile caller and is `none` for each other caller. The check
+sums the series with `status="success"` and a provider that is not `none`. A case that names
+another verb, another outcome or another caller fails at load.
+
+The harness takes the first reading before the prompt goes out, and keeps it in the transcript
+snapshot. It takes one only for a prompt that addresses a profile (`[bench:profile ...]`). A
+first reading that fails is kept as a reading with no count. It fails no other check and no
+other case. The check takes the second reading when it runs. The harness waits for the end of
+the profile's task before the checks run. So a request that the task made has its count by then.
+
+Each reading lists the pods labelled `kubeagents.x-k8s.io/component=credential-proxy` in
+`AGENT_NAMESPACE` on `AGENT_CLUSTER_CONTEXT` and reads the metrics listener in each one's
+`envoy-credential-proxy` container with `kubectl exec`. The command in the pod is one fixed
+argv of the module, with no shell: the image's `python3` with one program, which reads
+`127.0.0.1:8766/metrics` and prints the counter's lines alone. No field of a case, no prompt and
+no environment variable changes it. Those are the pods of the stateful broker. A pod of the exec tier has
+another component label and answers 404 on the version-control route, so it is not read. A count
+is keyed by the pod's UID and the start of its container, because a counter starts at zero with
+its process.
+
+The verdict:
+
+- The rise is the sum over the pods that are in both readings with the same UID and the same
+  container start. A series that is absent counts as zero.
+- A rise of `min_count` or more is a pass, also when another pod started again.
+- A smaller rise is a fail when each pod is in both readings.
+- A smaller rise is `status: "error"` when the reading is not whole. The causes: no first
+  reading; a pod list or a scrape that failed; a pod in one reading only; a container that
+  started again or is not running; a count that got smaller.
+
+The counter has no label for the task. A rise shows that the broker admitted the verb for a
+profile caller between the two readings. It does not show that the caller was the task of the
+case. So a case with this check sets `writes_alone: true`: the lane then runs each of its units
+in the second phase, one at a time. Two kinds of work can still run between the readings: a unit
+that the lane defers beside both phases, and work of the install that is no unit of the lane,
+such as a schedule. A profile caller of that work that calls the verb for a managed repository
+raises the count too.
+
+Set `mode: assert` on the entry. A task that still runs when the harness stops its wait can make
+its request after the second reading; that repetition fails, and no later reading is taken.
+
+The names that the module reads are held to their sources by
+`bench/tests/test_broker_vcs_request.py`: the counter and its labels to the broker, and the pod
+label, the container and the port to the operator. The same file holds the exact argv of the
+command in the pod.
 
 ## What actually reds a build
 

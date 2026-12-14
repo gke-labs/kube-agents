@@ -2863,7 +2863,7 @@ their token is minted for `kubeagents-credential-proxy-profile`, `/v1/exec` admi
 `ROLE_EXECUTABLES` holds it to `kubectl` and `gcloud` with the session's `kubectl` flag
 allowlist. `/v1/vcs/` admits it too, and every verb there needs a valid task credential:
 `ROLE_VCS_VERBS` gives it the reads (`clone`, `proposal-view`, `proposal-list`,
-`proposal-commits`, `branch-view`, `identity`, `issue-list`, `issue-view`) and three writes,
+`proposal-commits`, `branch-view`, `identity`, `issue-list`, `issue-view`, `capabilities`) and three writes,
 `publish`, `proposal-create` and `proposal-update`. Those three also need the
 `vcs:proposal-create` permit in the credential, which the dispatcher mints only for a
 submission that asked for a change. Both checks run before the body is read, and the managed

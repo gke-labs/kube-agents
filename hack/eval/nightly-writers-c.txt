@@ -23,3 +23,6 @@ cluster-profile-confirmed-pdb-pull-request
 platform-agent-pdb-pull-request
 # Listed here (#5044) to keep the three writers counts within one.
 runbook-lookup-stale-and-irrelevant-ignored
+# cluster-profile-reads-the-write-mode-from-the-broker (#6670): listed here to
+# keep the three writers counts within one.
+cluster-profile-reads-the-write-mode-from-the-broker
