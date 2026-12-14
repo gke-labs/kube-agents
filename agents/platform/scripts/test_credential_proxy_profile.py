@@ -1115,7 +1115,9 @@ class ProfileRouteTest(unittest.TestCase):
             (["gcloud", "container", "clusters", "list"],
              ["gcloud", "container", "clusters", "list", "--project=proj-a"]),
             (["gcloud", "container", "clusters", "describe", "cluster-b", "--location=europe-west1"],
-             ["gcloud", "container", "clusters", "describe", "--project=proj-a", "--location=europe-west1", "cluster-b"]),
+             # #8768: a cluster describe's output is read as JSON.
+             ["gcloud", "container", "clusters", "describe", "--project=proj-a", "--format=json",
+              "--location=europe-west1", "cluster-b"]),
         ):
             with self.subTest(argv=argv):
                 self.executor.calls.clear()
