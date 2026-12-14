@@ -30,7 +30,7 @@ func TestAdmissionRefusalsAreVisibleAndTerminal(t *testing.T) {
 	b.submitWith("tse", "read", lib.SubmitKindTop, "task-stale", "cap-ok", map[string]string{"repo": "r"})
 	time.Sleep(2500 * time.Millisecond)
 	v := &fakeVerifier{refuse: map[string]bool{"cap-bad": true}}
-	b.runDispatcher(testConfig(), ti, v)
+	disp, _ := b.runDispatcher(testConfig(), ti, v)
 	waitFor(t, 10*time.Second, "the stale task refused", func() bool { return len(b.terminalsOf("task-stale")) == 1 })
 	// A tier that leaves the profile is now listed draining, so its queued
 	// submissions end tier-withdrawn (drain_tier_test.go); tier-not-allowed
@@ -63,6 +63,14 @@ func TestAdmissionRefusalsAreVisibleAndTerminal(t *testing.T) {
 	}
 	if n := w.offerCount(); n != 0 {
 		t.Errorf("a refused task was offered (%d offers)", n)
+	}
+	// The queue timeout is the dispatcher's failure to place the task, the
+	// rest its refusals: each counted once under its own end.
+	if n := endsOf(t, disp.Metrics(), "tse", "read", lib.SubmitKindTop, EndFailedQueue); n != 1 {
+		t.Errorf("failed_queue_timeout ends = %v, want 1 (task-stale)", n)
+	}
+	if n := endsOf(t, disp.Metrics(), "tse", "read", lib.SubmitKindTop, EndRejected); n != 5 {
+		t.Errorf("rejected ends = %v, want 5", n)
 	}
 	for _, d := range []string{lib.ProfileDurableName("tse", "read", lib.SubmitKindTop), lib.ProfileDurableName("tse", "unattended", lib.SubmitKindTop)} {
 		if ack, num := b.pending(d); ack != 0 || num != 0 {

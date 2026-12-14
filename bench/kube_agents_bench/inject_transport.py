@@ -68,6 +68,7 @@ __all__ = [
     "ENTRY_POST",
     "ENTRY_TASK",
     "ENTRY_TERMINAL",
+    "ENTRY_CARDS_FIELD",
     "EVENT_ENTRY_ACTIVITY",
     "EVENT_ENTRY_EDIT",
     "EVENT_ENTRY_POST",
@@ -211,6 +212,10 @@ ENTRY_ANSWER_TO_FIELD = "answerTo"
 # landing between one task's marker and the next is not graded as the answer.
 ENTRY_REPORT_FIELD = "report"
 ENTRY_REPLY_TO_FIELD = "replyTo"
+# On a terminal entry: the chain's turn handed the ask to kanban cards
+# (InjectEntry.Cards), so its own posts are the hand-off acknowledgement and a
+# card's report is the answer. A door older than the field sets none.
+ENTRY_CARDS_FIELD = "cards"
 #: A post entry's mark that it continues the message posted just before it:
 #: a chunk after the first of one long message (gateway InjectEntry.Continues,
 #: #9076).
@@ -1050,6 +1055,11 @@ class Fold:
     terminal: str = ""
     terminal_source: str = ""
     terminal_reason: str = ""
+    # Whether this task's terminal entry carried the door's hand-off mark
+    # (:data:`ENTRY_CARDS_FIELD`): the turn's own posts are its acknowledgement
+    # of work handed to cards, not its answer. False on a door older than the
+    # mark, which grades as before.
+    handed_to_cards: bool = False
     # The result artifact's text as the read route's fold reported it, when
     # the terminal was adopted from the stream rather than posted by the
     # relay (:data:`OUTCOME_STREAM_TERMINAL`). The deliverable falls back to
@@ -1496,6 +1506,8 @@ class Fold:
                     str(entry.get("source") or ""),
                     str(entry.get("reason") or ""),
                 )
+                if entry.get(ENTRY_CARDS_FIELD) is True:
+                    self.handed_to_cards = True
         else:
             self.malformed += 1
 
