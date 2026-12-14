@@ -533,7 +533,10 @@ def plan_refusals(meta: dict, managed: frozenset[str] | None = None) -> list[str
     errs: list[str] = []
     if not re.fullmatch(r"PLN-[0-9]{4}-[0-9]{3,}", str(meta.get("id") or "")):
         errs.append("id must look like PLN-2026-001")
-    status = str(meta.get("status") or "active")
+    # As the curator reads it: absent, null or empty is active, and a value
+    # that isn't text is no status a plan takes.
+    raw_status = meta.get("status")
+    status = "active" if raw_status in (None, "") else (raw_status if isinstance(raw_status, str) else "")
     if status not in PLAN_STATUSES:
         errs.append(f"a plan's status must be one of {PLAN_STATUSES}")
     title = meta.get("title")
