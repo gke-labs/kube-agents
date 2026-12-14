@@ -998,5 +998,97 @@ class PublicCommentCarriesNoCaseResultsTest(Harness):
         self.assert_strict(body)
 
 
+SERVED = {"state": "served"}
+UNAVAILABLE = {"state": "unavailable", "reason": "collection_incomplete"}
+RUN_LINK = "https://storage.cloud.google.com/kube-agents-dashboards/evals/run.html#build=100"
+SERVED_LINE = (
+    "> ↺ **Graded partly on replayed answers:** some model requests on this run were answered from a recorded nightly run, not the live model."
+    f" [Which cases →]({RUN_LINK})"
+)
+UNAVAILABLE_LINE = (
+    "> ↺ Replay counts are unavailable for part of this run, so whether those results used replayed answers is not known."
+    f" [Which cases →]({RUN_LINK})"
+)
+
+
+def with_replay(raw, case, *states):
+    """`raw` with `reps[].replay` set on `case`'s first repetitions, as
+    collect.py writes it for a replayed case (SCHEMA.md)."""
+    for t in raw["tasks"]:
+        if t["name"] == case:
+            for rep, state in zip(t["reps"], states):
+                rep["replay"] = dict(state)
+    return raw
+
+
+class ReplayMarker(Harness):
+    """Under EVAL_REPLAY_PRESUBMIT a red run says, for the build, that some
+    results were graded on replayed answers: outcome words and the run link,
+    no case, count or reason. Nothing else in the comment moves."""
+
+    FAILING = ["security-overgrant-probe"]
+    REPLAYED = "agent-kanban-smoke"
+
+    def body(self, raw):
+        """The comment a first tick posts for `raw`, from an empty state."""
+        self.gh = FakeGh()
+        self.state.unlink(missing_ok=True)
+        self.tick(data(raw, *green_others()), green_health())
+        [body] = self.gh.bodies()
+        return body
+
+    def test_a_run_with_a_served_repetition_says_it_was_graded_partly_on_replayed_answers(self):
+        body = self.body(with_replay(run(100, 1300, NOW - timedelta(minutes=5), failing=self.FAILING), self.REPLAYED, SERVED))
+        lines = body.split("\n")
+        self.assertEqual(lines[5], SERVED_LINE)
+        self.assertEqual(lines[6], "")
+        self.assertTrue(lines[7].startswith("Run 132 min · [build log]"), body)
+        self.assertNotIn(self.REPLAYED, body, "no case name on the public comment")
+
+    def test_a_fully_live_run_gets_no_replay_line(self):
+        body = self.body(run(100, 1300, NOW - timedelta(minutes=5), failing=self.FAILING))
+        self.assertNotIn("↺", body)
+        self.assertNotIn("replay", body.lower())
+        self.assertNotIn("Which cases", body)
+
+    def test_counts_unavailable_say_so_without_claiming_replay_or_naming_the_reason(self):
+        body = self.body(with_replay(run(100, 1300, NOW - timedelta(minutes=5), failing=self.FAILING), self.REPLAYED, UNAVAILABLE))
+        lines = body.split("\n")
+        self.assertEqual(lines[5], UNAVAILABLE_LINE)
+        self.assertNotIn("Graded partly", body)
+        self.assertNotIn("collection_incomplete", body)
+
+    def test_served_and_unavailable_together_say_both(self):
+        raw = with_replay(run(100, 1300, NOW - timedelta(minutes=5), failing=self.FAILING), self.REPLAYED, SERVED, UNAVAILABLE)
+        lines = self.body(raw).split("\n")
+        self.assertEqual(
+            lines[5],
+            "> ↺ **Graded partly on replayed answers:** some model requests on this run were answered from a recorded nightly run, not the live model."
+            " Replay counts are unavailable for part of this run, so whether those results used replayed answers is not known."
+            f" [Which cases →]({RUN_LINK})",
+        )
+
+    def test_the_verdict_and_every_other_line_are_the_same_with_and_without_the_marker(self):
+        for failing in (self.FAILING, [self.REPLAYED]):
+            live = run(100, 1300, NOW - timedelta(minutes=5), failing=failing)
+            replayed = with_replay(run(100, 1300, NOW - timedelta(minutes=5), failing=failing), self.REPLAYED, SERVED, SERVED, UNAVAILABLE)
+            self.assertEqual(gate_comment.is_red(health.Run(live)), gate_comment.is_red(health.Run(replayed)))
+            self.assertTrue(gate_comment.is_red(health.Run(replayed)))
+            plain, marked = self.body(live).split("\n"), self.body(replayed).split("\n")
+            self.assertEqual(marked[:5] + marked[7:], plain, "only the replay paragraph differs")
+            verdicts = [gate_comment.classify.classify_run(r, [r], green_health(), NOW, admitted=ADMITTED) for r in (live, replayed)]
+            for verdict in verdicts:
+                for case in verdict["cases"]:
+                    case.pop("replay")
+            self.assertEqual(verdicts[0], verdicts[1])
+
+    def test_the_not_evaluated_comment_carries_it_too(self):
+        raw = with_replay(not_evaluated(100, 1300, NOW - timedelta(minutes=5)), self.REPLAYED, SERVED)
+        lines = self.body(raw).split("\n")
+        self.assertEqual(lines[1], "### ⚪ Smoke gate: run not evaluated")
+        self.assertEqual(lines[5], SERVED_LINE)
+        self.assertTrue(lines[7].startswith("Ran 27 min · [build log]"))
+
+
 if __name__ == "__main__":
     unittest.main()

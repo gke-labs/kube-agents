@@ -1154,5 +1154,45 @@ class FixtureDriftTest(unittest.TestCase):
         self.assertEqual(verdict["verdict"], "infra")
 
 
+class ReplayMarkerTest(unittest.TestCase):
+    """Each case's `replay` folds its repetitions' `reps[].replay`
+    (SCHEMA.md); it is a label, so the verdict is the same without it."""
+
+    def marked(self, *states):
+        t = task("case-r", "p" * len(states))
+        for r, state in zip(t["reps"], states):
+            if state is not None:
+                r["replay"] = state
+        return t
+
+    def test_a_served_repetition_marks_the_case(self):
+        self.assertEqual(classify.replay_of(self.marked({"state": "served"}, None, None)), {"served": True, "unavailable": []})
+
+    def test_a_fully_live_case_has_no_marker(self):
+        self.assertIsNone(classify.replay_of(self.marked(None, None, None)))
+        self.assertIsNone(classify.replay_of({"name": "case-r", "result": "pass"}), "a single-rep-era task")
+
+    def test_unavailable_counts_give_their_reasons_and_never_claim_replay(self):
+        got = classify.replay_of(self.marked({"state": "unavailable", "reason": "not_recorded"}, {"state": "unavailable", "reason": "collection_incomplete"}, {"state": "unavailable", "reason": "not_recorded"}))
+        self.assertEqual(got, {"served": False, "unavailable": ["collection_incomplete", "not_recorded"]})
+        self.assertEqual(classify.replay_of(self.marked({"state": "unavailable"}))["unavailable"], ["unrecognised"])
+        self.assertIsNone(classify.replay_of(self.marked({"state": "other"}, "served")), "an unknown shape is no marker")
+
+    def test_the_verdict_is_the_same_with_and_without_the_marker(self):
+        finished = datetime(2026, 9, 8, 15, 0, tzinfo=timezone.utc)
+        for failing in ((), (sorted(ADMITTED)[0],)):
+            live = run(1, 913, finished, tasks=gate_tasks(failing))
+            replayed = run(1, 913, finished, tasks=gate_tasks(failing))
+            for t in replayed["tasks"]:
+                t["reps"][0]["replay"] = {"state": "served"}
+                t["reps"][1]["replay"] = {"state": "unavailable", "reason": "collection_incomplete"}
+            plain, marked = classify_run(live, [live]), classify_run(replayed, [replayed])
+            self.assertTrue(all(c["replay"] == {"served": True, "unavailable": ["collection_incomplete"]} for c in marked["cases"]))
+            self.assertTrue(all(c["replay"] is None for c in plain["cases"]))
+            for c in marked["cases"] + plain["cases"]:
+                c.pop("replay")
+            self.assertEqual(marked, plain)
+
+
 if __name__ == "__main__":
     unittest.main()

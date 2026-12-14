@@ -3359,5 +3359,116 @@ class TestGitLabLane(_MergeBase):
         self.assertEqual(json.loads(out.read_text())["runs"][0]["tier"], "gitlab")
 
 
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
+REPLAY_SHA = "147b063e2c0f60738adb93da1ae93a2569e5ce43"
+REPLAY_LINE = (
+    "Replay in presubmits: the proxy replays the nightly's answers for 2 case(s) hack/eval/replay-presubmit-cases.txt"
+    f" lists at PULL_BASE_SHA={REPLAY_SHA}: case-r,case-s; every other request goes live.\n"
+)
+REPLAY_GRADING = (
+    "Task case-r Result: [UNSTABLE] passed 2 of 3 repetitions\n"
+    "  rep 1: pass -- VerificationCorrectness=1.0 [OutcomeScore=1.0]\n"
+    "  rep 2: pass -- VerificationCorrectness=1.0 [OutcomeScore=1.0]\n"
+    "  rep 3: fail -- VerificationCorrectness=0.0 (floor 1.0) [OutcomeScore=0.0]\n"
+    "Task case-s Result: [PASSED] passed all graded repetitions\n"
+    "  rep 1: pass -- VerificationCorrectness=1.0 [OutcomeScore=1.0]\n"
+    "  rep 2: infra -- KUBE_AGENTS_INFRA_FAILURE: the agent never ran\n"
+    "Task case-live Result: [PASSED] passed all 1 repetitions\n"
+    "  rep 1: pass -- VerificationCorrectness=1.0 [OutcomeScore=1.0]\n"
+)
+
+
+def replay_record(**fields):
+    """A results copy in devops-bench's shape (a list, the record first)
+    with replay_records.py's fields at the record's top level."""
+    return json.dumps([{"output": "the agent's report", "tokens": {"total": 10}, **fields}])
+
+
+class ReplayMarker(unittest.TestCase):
+    """`reps[].replay` (SCHEMA.md): read from each replayed case's results
+    copies on a build whose log carries ci-env.sh's replay line; a label,
+    never a grade."""
+
+    def files(self, log):
+        return {
+            "finished.json": json.dumps({"timestamp": 2, "result": "SUCCESS"}),
+            "started.json": json.dumps({"timestamp": 1, "pull": "1300"}),
+            "build-log.txt": log + "=== [t] PR Smoke Test Evaluation Succeeded (Total Duration: 383s) ===\n",
+            "artifacts/eval-grading.log": REPLAY_GRADING,
+            "artifacts/results_case-r_rep1.json": replay_record(replay_served_prompt_tokens=900, replay_live_prompt_tokens=100, replay_served_requests=3, replay_requests=4),
+            "artifacts/results_case-r_rep2.json": replay_record(replay_served_prompt_tokens=0, replay_live_prompt_tokens=1000, replay_served_requests=0, replay_requests=4),
+            "artifacts/results_case-r_rep3.json": replay_record(replay_counts_absent="collection_incomplete"),
+            # case-s rep 1 has no copy: the collector never wrote one.
+            "artifacts/results_case-live_rep1.json": replay_record(replay_served_requests=5, replay_requests=5),
+        }
+
+    def collect(self, log):
+        files = self.files(log)
+        read = mock.Mock(side_effect=files.get)
+        run = collect.build_run("1", read)
+        return {t["name"]: t for t in run["tasks"]}, [c.args[0] for c in read.call_args_list]
+
+    def test_served_live_and_unavailable_repetitions(self):
+        tasks, _ = self.collect(REPLAY_LINE)
+        r = tasks["case-r"]["reps"]
+        self.assertEqual(r[0]["replay"], {"state": "served"}, "a request served: marker")
+        self.assertNotIn("replay", r[1], "every request live: no marker")
+        self.assertEqual(r[2]["replay"], {"state": "unavailable", "reason": "collection_incomplete"}, "counts absent: unavailable, never served")
+        s = tasks["case-s"]["reps"]
+        self.assertEqual(s[0]["replay"], {"state": "unavailable", "reason": "not_recorded"}, "a graded rep with no copy is unknown, not live")
+        self.assertNotIn("replay", s[1], "a lost rep with no copy ran nothing to replay")
+        self.assertNotIn("replay", tasks["case-live"]["reps"][0], "a case the line does not name went live")
+
+    def test_only_the_named_cases_copies_are_read(self):
+        _, reads = self.collect(REPLAY_LINE)
+        copies = sorted(name for name in reads if name.startswith("artifacts/results_"))
+        self.assertEqual(copies, [f"artifacts/results_case-r_rep{n}.json" for n in (1, 2, 3)] + [f"artifacts/results_case-s_rep{n}.json" for n in (1, 2)])
+
+    def test_a_build_without_the_line_reads_no_copy_and_marks_nothing(self):
+        tasks, reads = self.collect("")
+        self.assertFalse([name for name in reads if name.startswith("artifacts/results_")])
+        for task in tasks.values():
+            for rep in task["reps"]:
+                self.assertNotIn("replay", rep)
+
+    def test_the_grading_is_the_same_with_and_without_the_marker(self):
+        marked, _ = self.collect(REPLAY_LINE)
+        plain, _ = self.collect("")
+        for task in marked.values():
+            for rep in task["reps"]:
+                rep.pop("replay", None)
+        self.assertEqual(marked, plain)
+
+    def test_a_line_with_a_malformed_case_id_is_ignored(self):
+        tasks, reads = self.collect(REPLAY_LINE.replace("case-r,case-s", "case-r,../x"))
+        self.assertFalse([name for name in reads if name.startswith("artifacts/results_")])
+        self.assertNotIn("replay", tasks["case-r"]["reps"][0])
+
+    def test_replay_state_reads_the_record_and_keeps_no_count(self):
+        self.assertEqual(collect.replay_state(json.dumps({"replay_served_requests": 1})), {"state": "served"})
+        self.assertIsNone(collect.replay_state(json.dumps({"replay_served_requests": 0, "replay_requests": 7})))
+        for reason in ("no_proxy_lines", "no_line_matched_this_run", "collection_incomplete"):
+            self.assertEqual(collect.replay_state(replay_record(replay_counts_absent=reason)), {"state": "unavailable", "reason": reason})
+        self.assertEqual(collect.replay_state(replay_record(replay_counts_absent="<b>x</b>")), {"state": "unavailable", "reason": "unrecognised"})
+        for unread in (None, "{not json", "[]", "5", replay_record(), json.dumps({"replay_served_requests": True})):
+            self.assertEqual(collect.replay_state(unread), {"state": "unavailable", "reason": "not_recorded"}, unread)
+
+    def test_the_names_are_replay_records_and_the_line_is_ci_envs(self):
+        import ast
+
+        tree = ast.parse((REPO_ROOT / "hack" / "replay-proxy" / "replay_records.py").read_text())
+        consts = {t.id: n.value.value for n in tree.body if isinstance(n, ast.Assign) and isinstance(n.value, ast.Constant) for t in n.targets if isinstance(t, ast.Name)}
+        self.assertEqual(collect.RECORD_SERVED_REQUESTS, consts["FIELD_SERVED_REQUESTS"])
+        self.assertEqual(collect.RECORD_COUNTS_ABSENT, consts["FIELD_ABSENT"])
+        self.assertEqual(set(collect.RECORD_ABSENT_REASONS), {v for k, v in consts.items() if k.startswith("ABSENT_")})
+        env = (REPO_ROOT / "hack" / "ci-env.sh").read_text()
+        [template] = re.findall(r'echo "(Replay in presubmits: the proxy replays [^"]*)"', env)
+        line = (template.replace("${#cases[@]}", "2").replace("${REPLAY_PRESUBMIT_CASES_FILE}", "hack/eval/replay-presubmit-cases.txt")
+                .replace("${sha}", REPLAY_SHA).replace("${REPLAY_PRESUBMIT_CASES}", "case-r,case-s"))
+        self.assertEqual(line + "\n", REPLAY_LINE)
+        self.assertEqual(collect.parse_build_log(line)["replay_cases"], ["case-r", "case-s"])
+        self.assertIn(collect._REPLAY_CASE_ID.pattern, env, "the case-id shape is the script's REPLAY_PRESUBMIT_CASE_RE")
+
+
 if __name__ == "__main__":
     unittest.main()

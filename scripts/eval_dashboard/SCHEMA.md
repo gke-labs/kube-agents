@@ -167,8 +167,8 @@ layout and are collected from the moment they start running.
     `{"n": <1-based int>, "result": "pass"|"fail"|"infra", "reason": <string|null>}`,
     plus `"excerpt": <string>` when the log carried one, `"agent_s"` /
     `"turn1_s"` when the log carried them, `"tokens"` when the log
-    carried a count, and `"shape"` when the log carried the reply's shape
-    (below).
+    carried a count, `"shape"` when the log carried the reply's shape, and
+    `"replay"` when the run replayed recorded answers for the case (below).
     - `result` maps the grading verdict token: `pass` → `pass`; `infra` →
       `infra`, as is any **non-pass** rep whose line carries the literal
       `KUBE_AGENTS_INFRA_FAILURE` marker; anything else (`fail`, `blocked`,
@@ -326,6 +326,28 @@ layout and are collected from the moment they start running.
       line (a run that delivered no reply, and every build graded before
       it existed), or when the line follows no grading line of that
       repetition: absence means unknown.
+    - `replay` — **optional, additive**: whether recorded answers stood in
+      for the model on this repetition, under `EVAL_REPLAY_PRESUBMIT`
+      ([Replay in presubmits](../../hack/replay-proxy/README.md#replay-in-presubmits)):
+      `{"state": "served"}` or `{"state": "unavailable", "reason": <string>}`.
+      The collector reads it only for a build whose log carries
+      `hack/ci-env.sh`'s `Replay in presubmits: the proxy replays …` line,
+      and only for the cases that line lists, from each graded
+      repetition's `artifacts/results_<case>_rep<N>.json`, the record
+      `hack/replay-proxy/replay_records.py` writes its counts into. `served`
+      when its `replay_served_requests` is above zero. `unavailable` when it
+      carries `replay_counts_absent` instead, with that reason
+      (`no_proxy_lines`, `no_line_matched_this_run`,
+      `collection_incomplete`; `unrecognised` for any other value), or with
+      `not_recorded` when the copy is missing, unreadable or carries
+      neither field (the collector was stopped before writing them). No
+      count is kept. The key is **absent** when `replay_served_requests` is
+      zero (every request went live), for a case the line does not name
+      (its requests all go live), for a lost (`infra`) repetition with no
+      copy, and on every build without the line. Labelling only: nothing
+      grades, classifies or counts on it. `classify.py` folds it into the
+      per-case `replay` of `brief.json`, which the run page and the gate
+      comment show.
     - **Omission semantics:** the key is absent — never `[]` — when the log
       has no `rep N:` grading lines for the task: single-repetition-era
       builds (branches predating the multi-repetition eval of 2026-08-28;
@@ -999,8 +1021,10 @@ so the Brief's recovery count out of a deadline-kill outage can tell a
 recorded `null` from a pre-field record), `not_evaluated[]` (the case ids
 the suite could not evaluate; empty on every other verdict), `cases[]`
 (`{case, outcome, cls, also_failing_prs, pass_rate_30d, reason, excerpt, rep_n,
-do, admitted, reps, nightly_failed_recent}`, `reps` being `{pass, fail, infra,
-ceiling, fixture, forge, dependent, safeguard}`) and `health_at` (the verdict in force when it finished, from
+do, admitted, reps, nightly_failed_recent, replay}`, `reps` being `{pass, fail, infra,
+ceiling, fixture, forge, dependent, safeguard}`, `replay` being `null` or
+`{served: bool, unavailable: [reason]}` from the repetitions'
+`reps[].replay`) and `health_at` (the verdict in force when it finished, from
 history; `null` without history). `rep_n` is the 1-based
 repetition the row is about — the one whose `reason` is shown, else the
 one whose `excerpt` is (`null` when there is neither); the pages link that
