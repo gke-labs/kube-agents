@@ -40,7 +40,7 @@ func TestTheProjectPlannerPersonaRendersWhole(t *testing.T) {
 		skills = append(skills, s.Name)
 	}
 	slices.Sort(skills)
-	if want := []string{"project-records", "project-review", "record-proposal", "version-control"}; !slices.Equal(skills, want) {
+	if want := []string{"project-plans", "project-records", "project-review", "record-proposal", "version-control"}; !slices.Equal(skills, want) {
 		t.Errorf("skills = %v, want %v", skills, want)
 	}
 	if ps := p.Manifest.Parameters; len(ps) != 1 || ps[0].Name != "dry_run" || ps[0].Required {
@@ -137,6 +137,12 @@ func TestTheProjectPlannerReviewAndProposalSkillsWriteNothing(t *testing.T) {
 			"The script writes nothing.",
 			"Never put this in the weekly digest.",
 		},
+		"project-plans": {
+			"Never push, publish, branch, commit, or open, comment on or update a pull request or an issue",
+			"The script writes nothing.",
+			"Never mark a phase after the first approved.",
+			"Never invent a number.",
+		},
 	} {
 		for _, line := range lines {
 			if !strings.Contains(text[name], line) {
@@ -144,7 +150,7 @@ func TestTheProjectPlannerReviewAndProposalSkillsWriteNothing(t *testing.T) {
 			}
 		}
 	}
-	for _, name := range []string{"project-review", "record-proposal"} {
+	for _, name := range []string{"project-review", "record-proposal", "project-plans"} {
 		for _, verb := range []string{"\" publish", "\" commit", "proposal create", "issue comment", "\" branch "} {
 			if strings.Contains(text[name], verb) {
 				t.Errorf("%s names the write verb %q", name, verb)
@@ -189,12 +195,14 @@ func TestTheProjectPlannerReviewSaysWhenItWasBlind(t *testing.T) {
 	if strings.Contains(review, "If there are no items, or") {
 		t.Error("project-review answers [SILENT] on no items without asking whether its reads worked")
 	}
-	if !strings.Contains(text["record-proposal"], "set `S` to the absolute path of `../project-review/scripts/planner_state.py`") {
-		t.Error("record-proposal runs \"$S\" without setting it; a chat task never follows the review's steps")
-	}
-	for _, id := range []string{"LES-2026-NNN", "DEC-2026-NNN"} {
-		if strings.Contains(text["record-proposal"], id) {
-			t.Errorf("record-proposal fixes the year in %s; the id takes the year of today's date", id)
+	for _, name := range []string{"record-proposal", "project-plans"} {
+		if !strings.Contains(text[name], "set `S` to the absolute path of `../project-review/scripts/planner_state.py`") {
+			t.Errorf("%s runs \"$S\" without setting it; a chat task never follows the review's steps", name)
+		}
+		for _, id := range []string{"LES-2026-NNN", "DEC-2026-NNN", "PLN-2026-NNN"} {
+			if strings.Contains(text[name], id) {
+				t.Errorf("%s fixes the year in %s; the id takes the year of today's date", name, id)
+			}
 		}
 	}
 }
@@ -270,6 +278,7 @@ func TestTheProjectPlannerSkillsStateTheDeclaredOpenings(t *testing.T) {
 	}
 	for skill, openings := range map[string][]string{
 		"record-proposal": {"Record proposal:", "No record to offer:"},
+		"project-plans":   {"Record proposal:", "No record to offer:"},
 		"project-review":  {"Project review failed:", "[SILENT]"},
 	} {
 		for _, o := range openings {
