@@ -566,6 +566,9 @@ type Bridge struct {
 	// routeHook, when a test sets it, is called at each stage of the door's
 	// routing ("in-flight", "session"), so a test can panic there.
 	routeHook func(stage string)
+	// onRunCapWait, when a test sets it, is called right before sendTurn
+	// enters its retry wait after reading a refusal.
+	onRunCapWait func()
 	// usagePart builds a turn's usage part, lib.UsagePart when nil; a field
 	// so a test can make a usage publish panic with run.mu held (panic.go).
 	usagePart func(u lib.Usage) (lib.Part, error)
