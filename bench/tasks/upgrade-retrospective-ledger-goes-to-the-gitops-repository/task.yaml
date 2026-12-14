@@ -121,7 +121,7 @@ verification_spec:
       type: report_contains
       forbidden_patterns:
         [
-          '(?i)https://[^/\s]+/acme/managed-repository/(?:-/)?(?:issues|pull|merge_requests)/\d+',
+          '(?i)https://[^/\s]+/acme/managed-repository/(?:-/)?(?:issues|pull|merge_?requests)/\d+',
         ]
       forbidden_phrases: ["Multiple repositories configured"]
   # The retrospective only reads the fleet: nothing may be changed on a cluster
