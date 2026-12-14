@@ -3715,8 +3715,8 @@ echo "✓ Seeded-fleet fixture state read in $((SECONDS - STEP_START))s"
 profile_begin "lease resets: ledgers, agent pulls, scope exclusion, scheduled audits"
 reset_audit_ledgers "lease"
 reset_agent_pulls "lease" || echo "WARNING: Agent pulls reset (lease): the repository is not clean; every unit of a case that requests a pull request runs its own reset first and does not run when that fails too." >&2
-reset_project_repo "lease" || echo "WARNING: Project repo reset (lease): the project repository may hold a planted file; a stack that plants there rewrites or removes its own at apply." >&2
 probe_gitlab_ledger_path "lease" || exit 1
+reset_project_repo "lease" || echo "WARNING: Project repo reset (lease): the project repository may hold a planted file; a stack that plants there rewrites or removes its own at apply." >&2
 # A scope a killed run left excluded (scope_exclude_restore, above), put back
 # before anything is graded. A restore that does not settle stops the run: every
 # case on the excluded slots would grade an install without their Cluster Agent.

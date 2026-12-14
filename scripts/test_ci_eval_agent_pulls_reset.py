@@ -1292,4 +1292,5 @@ class ProjectRepoResetStepTest(unittest.TestCase):
 
     def test_the_lease_time_call_follows_the_pulls_reset_and_never_stops_the_run(self):
         src = SCRIPT.read_text(encoding="utf-8")
-        self.assertRegex(src, r'(?m)^reset_agent_pulls "lease" \|\| echo "WARNING[^\n]*\nreset_project_repo "lease" \|\| echo "WARNING')
+        # After the GitLab probe, which pins its own place right after the pulls reset.
+        self.assertRegex(src, r'(?m)^reset_agent_pulls "lease" \|\| echo "WARNING[^\n]*\nprobe_gitlab_ledger_path "lease" \|\| exit 1\nreset_project_repo "lease" \|\| echo "WARNING')
