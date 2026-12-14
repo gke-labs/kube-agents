@@ -951,6 +951,9 @@ func TestProvisionReportsATasksStreamOlderThanItsRender(t *testing.T) {
 			wantStderr: []string{
 				"max_consumers=64", "needs 332",
 				"stream configuration update can not change MaxConsumers",
+				"before 2.12",
+				"On nats-server 2.12 or later the limit can be raised in place instead:",
+				"nats stream edit TASKS --max-consumers=332",
 				"lower spec.harness.tuning.maxSessions to at most 10",
 				"delete the TASKS stream",
 				"recreates TASKS at 332",
@@ -971,20 +974,17 @@ func TestProvisionReportsATasksStreamOlderThanItsRender(t *testing.T) {
 				// events, over a CR reading Ready.
 				"kubectl rollout restart deployment/test-agent-a2a-gateway -n test-ns",
 			},
-			// What this refusal must never go back to naming. It
-			// used to prescribe `nats stream edit TASKS
-			// --max-consumers=N`, and nats-server refuses that:
-			// server/stream.go answers any update that moves
+			// The edit `nats stream edit TASKS --max-consumers=N`
+			// is named only beside the version it works on: before
+			// 2.12 nats-server answers any update that moves
 			// MaxConsumers with "stream configuration update can
-			// not change MaxConsumers", in 2.10 and 2.11 alike,
-			// and the operator pins the bus to nats:2.11.17-alpine (by digest).
-			// An operator who followed it got an error and a
-			// stream no wider than before.
+			// not change MaxConsumers", and from 2.12 it takes it
+			// (bustest pins both, #9237). The refusal used to
+			// prescribe the edit unqualified, when the bus was
+			// pinned to 2.11, and an operator who followed it got
+			// an error and a stream no wider than before; the
+			// wantStderr lines above hold the qualifier to it.
 			//
-			// The flag and not the command, deliberately: the
-			// sibling max_msgs_per_subject report names a `nats
-			// stream edit` that IS legal, so barring the command
-			// here would bar a remedy that works.
 			// And what the closing paragraph must never go
 			// back to claiming. "Neither way out clears this
 			// on its own" was true of the recreate and false
@@ -994,7 +994,7 @@ func TestProvisionReportsATasksStreamOlderThanItsRender(t *testing.T) {
 			// running by itself, with nothing to delete. An
 			// operator told otherwise deletes a Job that was
 			// about to be superseded anyway.
-			notStderr: []string{"--max-consumers=", "Neither way out clears this on its own"},
+			notStderr: []string{"pinned to nats:2.11", "Neither way out clears this on its own"},
 		},
 		{
 			// Below the reserved block, where the first way out
@@ -1021,7 +1021,7 @@ func TestProvisionReportsATasksStreamOlderThanItsRender(t *testing.T) {
 			// is gated on the same `fits` test that picked this
 			// branch, and offering it here would point at a
 			// value the API server refuses (Minimum=1).
-			notStderr: []string{"So either lower", "to at most", "--max-consumers=", "finishes on its own"},
+			notStderr: []string{"So either lower", "to at most", "finishes on its own"},
 		},
 		{
 			// The boundary between the two branches above, and the
@@ -1046,7 +1046,7 @@ func TestProvisionReportsATasksStreamOlderThanItsRender(t *testing.T) {
 			// the split have to be: the recreate's restart above,
 			// and no claim that the lowering half needs a Job
 			// deleted to take effect.
-			notStderr: []string{"one session still needs 35", "--max-consumers=", "Neither way out clears this on its own"},
+			notStderr: []string{"one session still needs 35", "Neither way out clears this on its own"},
 		},
 		{
 			name:     "one consumer short of that, and lowering stops being a way out",
@@ -1057,7 +1057,7 @@ func TestProvisionReportsATasksStreamOlderThanItsRender(t *testing.T) {
 				"minimum is 1, and one session still needs 35",
 				"kubectl rollout restart deployment/test-agent-a2a-gateway -n test-ns",
 			},
-			notStderr: []string{"So either lower", "to at most", "--max-consumers=", "finishes on its own"},
+			notStderr: []string{"So either lower", "to at most", "finishes on its own"},
 		},
 		{
 			name:      "a stream sized for it passes",

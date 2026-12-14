@@ -4847,10 +4847,11 @@ fi
   echo "TASKS holds max_consumers=${live_consumers} but this PlatformAgent needs ${required_consumers}:" >&2
   echo "  ` + sessionsIs + `, each session ` + perSessionWhat + `," >&2
 ` + warmNote + `  echo "  plus ` + reserve + ` reserved for the standing durables, the web rail and tasks/get replays." >&2
-` + bridgeNote + `  echo "Provisioning does not change this limit on an existing stream, and it could not be" >&2
-  echo "edited anyway: nats-server refuses a max_consumers change on a stream that exists," >&2
+` + bridgeNote + `  echo "Provisioning does not change this limit on an existing stream. A nats-server before 2.12" >&2
+  echo "  refuses any max_consumers change on a stream that exists:" >&2
   echo "  \"stream configuration update can not change MaxConsumers\"" >&2
-  echo "and the bus this operator renders is pinned to nats:2.11, where that refusal holds." >&2
+  echo "On nats-server 2.12 or later the limit can be raised in place instead:" >&2
+  echo "  nats stream edit TASKS --max-consumers=${required_consumers}" >&2
 ` + fitsInRefusal + workersFit + `  if [ "${fits}" -ge 1 ]; then
     echo "So either lower spec.harness.tuning.maxSessions to at most ${fits} - the most a" >&2
     echo "  stream holding ${live_consumers} consumers has room for, with ` + reserve + ` of them reserved and" >&2
@@ -9336,13 +9337,16 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 				// so it goes out only on the refusal it fixes; the pod
 				// log still says what happened either way.
 				//
-				// No way out it names is a stream edit, because
-				// max_consumers is the one limit nats-server will not
-				// change on a stream that exists — an update carrying
-				// a different MaxConsumers comes back "stream
-				// configuration update can not change MaxConsumers",
-				// and the bus this operator renders is pinned to
-				// nats:2.11, where that holds. What is left is
+				// A stream edit is named only for servers 2.12 and
+				// later: before 2.12, max_consumers is the one limit
+				// nats-server will not change on a stream that exists
+				// (an update carrying a different MaxConsumers comes
+				// back "stream configuration update can not change
+				// MaxConsumers"), and from 2.12 it takes the change in
+				// place (bustest's
+				// TestAMaxConsumersChangeOnAnExistingStreamFollowsTheServerVersion
+				// pins both, single-server and R3). The script doesn't
+				// read the server's version, so it says both. What is left is
 				// lowering maxSessions until the budget fits the
 				// stream — or, where the CR declares a bridge sidecar
 				// with more workers than the bridge's default, its
