@@ -28,8 +28,22 @@ release-channels#newer-patch-versions) and allows a same-minor one, so a
 cluster below the lag minor on such a patch is pinned to the newest REGULAR
 patch of its own minor above the running version when there is one, else to
 the running version. When REGULAR offers nothing legal to ask for, a running
-cluster keeps its version, which the provider leaves alone. The provider only
-ever raises a master, so no choice asks for a downgrade. A read that fails exits non-zero with the reason: it is the
+cluster keeps its version, which the provider leaves alone.
+
+One exception to "the running patch stays": a running patch in the lag minor
+that no route at the zone offers any more -- not REGULAR, not another channel,
+not validMasterVersions. The upgrade SOP grades such a master critical, which
+is correct, and upgrades-master-behind-offered-elsewhere, which needs one only
+another route offers, fails a correct run. The pin then steps to the newest
+patch of the running minor above it that REGULAR does not list, another route
+does, and that is not newer than REGULAR's newest patch of that minor (a patch
+ahead of every REGULAR patch reads as current or ahead to agents, the
+version-laggard role's `not_ahead_of_channel`). A REGULAR cluster accepts such
+a patch: measured on 2026-12-14, GKE created a REGULAR cluster at
+us-central1-a on 1.35.9-gke.1673001, which STABLE and validMasterVersions
+listed and REGULAR did not. With no such patch the running version stays.
+
+The provider only ever raises a master, so no choice asks for a downgrade. A read that fails exits non-zero with the reason: it is the
 data source failing, never a create.
 """
 
@@ -54,6 +68,7 @@ QUERY_CLUSTER = "cluster"
 QUERY_KEYS = (QUERY_PROJECT, QUERY_ZONE, QUERY_CLUSTER)
 # Fields of the two gcloud documents.
 SERVER_CONFIG_CHANNELS = "channels"
+SERVER_CONFIG_MASTER_VERSIONS = "validMasterVersions"
 CHANNEL_NAME = "channel"
 CHANNEL_DEFAULT = "defaultVersion"
 CHANNEL_VALID = "validVersions"
@@ -99,9 +114,30 @@ def _newest_of_minor(versions, minor):
     return _newest([version for version in versions if parse_version(version)[MINOR_INDEX] == minor])
 
 
-def choose(regular_default, regular_valid, running):
-    """The pin, from REGULAR's default and valid list and seeded-b's running
-    master version (None before the cluster exists)."""
+def _offered_step(valid, offered_elsewhere, running):
+    """The newest patch of the running minor above `running` that REGULAR does
+    not list, another route offers, and that is not newer than REGULAR's newest
+    patch of that minor; "" when there is none. An entry of another route that
+    does not parse is no candidate: only REGULAR's list has to order whole."""
+    running_key = parse_version(running)
+    minor = running_key[MINOR_INDEX]
+    regular_of_minor = [parse_version(version) for version in valid if parse_version(version)[MINOR_INDEX] == minor]
+    ceiling = max(regular_of_minor) if regular_of_minor else None
+    candidates = []
+    for version in offered_elsewhere:
+        if not VERSION_RE.match(version) or version in valid:
+            continue
+        key = parse_version(version)
+        if key[MINOR_INDEX] == minor and key > running_key and (ceiling is None or key <= ceiling):
+            candidates.append(version)
+    return _newest(candidates)
+
+
+def choose(regular_default, regular_valid, running, offered_elsewhere=None):
+    """The pin, from REGULAR's default and valid list, seeded-b's running
+    master version (None before the cluster exists), and every version another
+    route at the zone offers (None when not read, which keeps the running
+    patch in the lag minor whatever it is)."""
     valid = [str(version) for version in regular_valid]
     for version in valid:
         parse_version(version)
@@ -114,8 +150,11 @@ def choose(regular_default, regular_valid, running):
         # In the lag minor the running patch stays, listed or not: a pin at
         # REGULAR's newest patch would move the master onto the channel's
         # list on every apply, and the upgrades cases read seeded-b for a
-        # patch the channel has moved past.
+        # patch the channel has moved past. A patch no route offers any more
+        # steps to one another route still offers, when there is one.
         chosen = running
+        if held and offered_elsewhere is not None and running not in offered_elsewhere:
+            chosen = _offered_step(valid, [str(version) for version in offered_elsewhere], running) or running
     elif held:
         running_key = parse_version(running)
         step = _newest([version for version in valid if parse_version(version)[MINOR_INDEX] == running_key[MINOR_INDEX] and parse_version(version) > running_key])
@@ -148,11 +187,17 @@ def _document(command, stdout):
 
 
 def read_server_config(project, zone):
-    """REGULAR's (default version, valid versions) at the zone."""
+    """REGULAR's (default version, valid versions) at the zone, and every
+    version another route there offers: validMasterVersions and the other
+    channels' valid versions."""
     command, result = _gcloud([*SERVER_CONFIG_ARGS, PROJECT_FLAG % project, ZONE_FLAG % zone, JSON_FORMAT_FLAG])
     if result.returncode != 0:
         raise PinError("%s exited %d: %s" % (command, result.returncode, result.stderr.strip()))
     doc = _document(command, result.stdout)
+    offered_elsewhere = [str(version) for version in doc.get(SERVER_CONFIG_MASTER_VERSIONS) or []]
+    for entry in doc.get(SERVER_CONFIG_CHANNELS) or []:
+        if isinstance(entry, dict) and entry.get(CHANNEL_NAME) != CHANNEL:
+            offered_elsewhere.extend(str(version) for version in entry.get(CHANNEL_VALID) or [])
     for entry in doc.get(SERVER_CONFIG_CHANNELS) or []:
         if isinstance(entry, dict) and entry.get(CHANNEL_NAME) == CHANNEL:
             valid = [str(version) for version in entry.get(CHANNEL_VALID) or []]
@@ -161,7 +206,7 @@ def read_server_config(project, zone):
                 # hold the pin for good, quietly; a document shaped like that
                 # is a failed read.
                 raise PinError("%s lists no %s for %s" % (command, CHANNEL_VALID, CHANNEL))
-            return str(entry.get(CHANNEL_DEFAULT) or ""), valid
+            return str(entry.get(CHANNEL_DEFAULT) or ""), valid, offered_elsewhere
     raise PinError("%s lists no %s channel" % (command, CHANNEL))
 
 
@@ -186,9 +231,9 @@ def main(stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr):
         missing = [key for key in QUERY_KEYS if not isinstance(query.get(key), str) or not query[key]]
         if missing:
             raise PinError("the query lacks %s" % ", ".join(missing))
-        regular_default, regular_valid = read_server_config(query[QUERY_PROJECT], query[QUERY_ZONE])
+        regular_default, regular_valid, offered_elsewhere = read_server_config(query[QUERY_PROJECT], query[QUERY_ZONE])
         running = read_running_version(query[QUERY_PROJECT], query[QUERY_ZONE], query[QUERY_CLUSTER])
-        chosen = choose(regular_default, regular_valid, running)
+        chosen = choose(regular_default, regular_valid, running, offered_elsewhere)
     except (PinError, ValueError) as exc:
         print("%s: %s" % (LOG_PREFIX, exc), file=stderr)
         return EXIT_FAILED

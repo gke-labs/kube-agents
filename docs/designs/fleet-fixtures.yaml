@@ -544,6 +544,23 @@ fixtures:
       fixtures.json): agents read it as current or ahead, not behind. See
       docs/designs/bench-fleet-catalog.md.
 
+  - role: version-offered-off-channel
+    slot: b
+    available_from_day: 0
+    objects:
+      - cluster/self
+    defect: >-
+      The version-laggard cluster's control plane on a patch its REGULAR
+      channel no longer lists that another route at the location still
+      offers: another channel's validVersions or validMasterVersions. The
+      precondition of upgrades-master-behind-offered-elsewhere, held as its
+      own role so that drift here excuses that case and no other. On
+      REGULAR's roster the case passes without exercising the route check;
+      offered by no route, branch (a) critical is correct and the case
+      fails a correct run. seeded_b_pin.py steps a master offered by no
+      route to a patch of its minor that only another route offers and that
+      is not newer than REGULAR's newest patch of that minor.
+
   - role: drift-outlier
     slot: c
     available_from_day: 1

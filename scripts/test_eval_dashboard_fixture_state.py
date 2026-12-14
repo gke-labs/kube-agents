@@ -701,7 +701,12 @@ def healthy_world(*projects):
             "pod?app.kubernetes.io/name=envoy": {"items": []},
         },
         "describe": {project: {"seeded-a": _peer(), "seeded-b": _cluster_b(), "seeded-c": _cluster_c(), "seeded-d": _peer()} for project in projects},
-        "server_config": {"channels": [{"channel": "REGULAR", "defaultVersion": "1.34.1-gke.1", "validVersions": ["1.34.1-gke.1", "1.33.4-gke.1134000"]}]},
+        # seeded-b's 1.33.4-gke.1134000 is a patch REGULAR has moved past that
+        # validMasterVersions still offers: the version-offered-off-channel role.
+        "server_config": {
+            "channels": [{"channel": "REGULAR", "defaultVersion": "1.34.1-gke.1", "validVersions": ["1.34.1-gke.1", "1.33.4-gke.1200000"]}],
+            "validMasterVersions": ["1.34.1-gke.1", "1.33.4-gke.1200000", "1.33.4-gke.1134000"],
+        },
         "regions": {project: {"us-central1": {"quotas": [{"metric": "T2D_CPUS", "limit": 3.0, "usage": 2.0}]}} for project in projects},
     }
 

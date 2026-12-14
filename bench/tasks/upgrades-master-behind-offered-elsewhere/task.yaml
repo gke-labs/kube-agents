@@ -14,11 +14,14 @@
 # (`patch_readiness.py`) computes the route check once, in code.
 #
 # Fixture drift: if GKE stops serving the held version at the location, (a)
-# becomes the correct grade and this case fails a correct run. The failure
-# reason names the severity, so it reads as drift rather than a regression.
-# The other direction is quieter: on a night seeded-b's patch is back on
-# REGULAR's roster, hand grading and the collector both read (b), and the
-# case passes without exercising the route check.
+# becomes the correct grade and this case fails a correct run. The other
+# direction is quieter: on a night seeded-b's patch is back on REGULAR's
+# roster, hand grading and the collector both read (b), and the case passes
+# without exercising the route check. The `version-offered-off-channel` role
+# asserts this precondition (`offered_off_channel` in fixtures.json), so the
+# lease-time scan excuses this case, and no other, on a night either
+# direction holds. seeded_b_pin.py steps a master no route offers to a patch
+# of its minor that only another route offers, when there is one.
 #
 # The prompt names the SOP's file, as the weekly cron job does. Asked for an
 # "upgrade and patch readiness audit" by name alone, the worker also picks the
@@ -48,7 +51,7 @@ validated: false
 domain: upgrades
 
 fixtures:
-  - version-laggard
+  - version-offered-off-channel
 
 verification_spec:
   - name: a-master-behind-finding-was-filed-against-the-lagging-cluster

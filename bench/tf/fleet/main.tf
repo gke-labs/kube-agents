@@ -250,7 +250,10 @@ resource "google_project_iam_member" "pool_state_readers" {
 # Inside the lag minor the pin is the running version, so the patch does not
 # move: a pin at REGULAR's newest patch put seeded-b back on the channel's
 # list every morning, and the upgrades cases that read seeded-b for a patch
-# REGULAR has moved past never saw one. A provider upgrade is a
+# REGULAR has moved past never saw one. A running patch no route offers any
+# more steps to the newest patch of its minor that REGULAR does not list and
+# another route does, not newer than REGULAR's newest patch of that minor
+# (seeded_b_pin.py says why). A provider upgrade is a
 # manual upgrade in GKE's sense, which the exclusion does not gate; the
 # channel rule above does. So when a cluster below the lag minor runs a
 # patch REGULAR does not carry, the script steps it first instead of asking

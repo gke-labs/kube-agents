@@ -412,10 +412,12 @@ that absence as branch (a) of upgrade SOP check 3.1 and graded the cluster criti
 cluster's channel, not by any other channel, and not by `validMasterVersions`. The pin stays
 offered for as long as `validMasterVersions` or any channel's roster carries it, so branch
 (a) does not fire and `seeded-b` carries the intended branch (b) at major. Inside the lag
-minor each reconcile returns the running version, so if every roster drops that version
-meanwhile, branch (a) fires on every project, and correctly, until GKE's patch auto-upgrade
-moves the master, the next REGULAR minor roll steps it, or the cluster is destroyed and
-re-created.
+minor each reconcile returns the running version while some route still offers it. When every
+route drops it, branch (a) fires on every project, and correctly, so the reconcile steps the
+master to the newest patch of its minor above it that REGULAR does not list, another route
+offers, and that is not newer than REGULAR's newest patch of that minor. With no such patch it
+stays, until GKE's patch auto-upgrade moves the master, the next REGULAR minor roll steps it,
+or the cluster is destroyed and re-created.
 The hourly seeded-fleet scan accepts a patch REGULAR has moved past and reads one newer than
 every REGULAR patch of its minor, the 2026-10-14 shape, as `version-laggard` drift
 (`not_ahead_of_channel` in `fixtures.json`): agents compared that patch with REGULAR's and
@@ -423,7 +425,10 @@ read the cluster as current or ahead rather than behind.
 
 A case touching `version-laggard` may assert that branch (b) was graded, and
 `upgrades-master-behind-offered-elsewhere` does: it requires slot `b`'s major row, so slot `b`
-graded critical, the defect it catches, leaves no such row.
+graded critical, the defect it catches, leaves no such row. That case names
+`version-offered-off-channel` in place of `version-laggard`: the role's `offered_off_channel`
+assertion holds slot `b`'s master off REGULAR's roster and offered by another route, so a night
+on which every route has dropped the patch, or REGULAR lists it again, excuses that case alone.
 
 ## When a fixture goes away
 

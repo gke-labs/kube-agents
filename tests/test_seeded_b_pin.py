@@ -48,6 +48,37 @@ REGULAR_VALID = [
 RAPID_VALID = ["1.37.1-gke.1552000", "1.36.4-gke.2046002", "1.35.8-gke.1919000", "1.35.8-gke.1796000", "1.34.12-gke.1153000", "1.34.12-gke.1011000"]
 ALL_CHANNEL_VALID = sorted(set(REGULAR_VALID) | set(RAPID_VALID), reverse=True)
 RUNNING_RAPID = "1.34.12-gke.1011000"
+
+# Trimmed from `gcloud container get-server-config --zone us-central1-a` on
+# 2026-12-14: seeded-b's 1.35.8-gke.1975000 had left every route there, STABLE
+# and validMasterVersions still offered 1.35.9-gke.1673001, which REGULAR did
+# not, and RAPID's 1.35 patches were newer than every REGULAR 1.35 patch.
+WITHDRAWN_RUNNING = "1.35.8-gke.1975000"
+WITHDRAWN_REGULAR_DEFAULT = "1.36.6-gke.1146000"
+WITHDRAWN_REGULAR_VALID = ["1.36.6-gke.1146000", "1.35.10-gke.1204000", "1.35.10-gke.1122000"]
+WITHDRAWN_RAPID_VALID = ["1.37.3-gke.1094000", "1.35.11-gke.1143000", "1.35.11-gke.1059000"]
+WITHDRAWN_STABLE_VALID = ["1.35.9-gke.1673001"]
+WITHDRAWN_MASTER_VALID = [
+    "1.35.11-gke.1143000",
+    "1.35.11-gke.1059000",
+    "1.35.10-gke.1204000",
+    "1.35.10-gke.1122000",
+    "1.35.9-gke.1673001",
+    "1.35.8-gke.1796003",
+]
+WITHDRAWN_OFFERED_ELSEWHERE = WITHDRAWN_MASTER_VALID + WITHDRAWN_RAPID_VALID + WITHDRAWN_STABLE_VALID
+OFFERED_ONLY_ELSEWHERE = "1.35.9-gke.1673001"
+
+
+def _withdrawn_server_config():
+    return {
+        "channels": [
+            {"channel": "RAPID", "defaultVersion": "1.37.3-gke.1094000", "validVersions": WITHDRAWN_RAPID_VALID},
+            {"channel": "REGULAR", "defaultVersion": WITHDRAWN_REGULAR_DEFAULT, "validVersions": WITHDRAWN_REGULAR_VALID},
+            {"channel": "STABLE", "defaultVersion": "1.35.9-gke.1673001", "validVersions": WITHDRAWN_STABLE_VALID},
+        ],
+        "validMasterVersions": WITHDRAWN_MASTER_VALID,
+    }
 RUNNING_REGULAR = "1.34.11-gke.1209000"
 
 
@@ -193,6 +224,39 @@ class ChooseTest(unittest.TestCase):
         chosen = pin.choose(default, valid, "1.35.8-gke.1439001")
         self.assertEqual(chosen["pin"], "1.36.4-gke.1495002", "one minor behind the target is the ordinary bump")
 
+    def test_a_lag_minor_patch_no_route_offers_steps_to_one_another_route_offers(self):
+        # The 2026-12-06 shape: no route offers the running patch, so the
+        # audit grades it critical, correctly, and the offered-elsewhere case
+        # fails a correct run. STABLE's 1.35.9 is the patch to move to: off
+        # REGULAR, offered, above the running patch, and below REGULAR's 1.35.10.
+        chosen = pin.choose(WITHDRAWN_REGULAR_DEFAULT, WITHDRAWN_REGULAR_VALID, WITHDRAWN_RUNNING, WITHDRAWN_OFFERED_ELSEWHERE)
+        self.assertTrue(chosen["held"])
+        self.assertEqual(chosen["pin"], OFFERED_ONLY_ELSEWHERE)
+
+    def test_the_offered_step_never_picks_a_patch_ahead_of_regular(self):
+        # RAPID's 1.35.11 is newer than every REGULAR 1.35 patch: agents read
+        # it as current or ahead (version-laggard's not_ahead_of_channel).
+        rapid_only = WITHDRAWN_RAPID_VALID
+        chosen = pin.choose(WITHDRAWN_REGULAR_DEFAULT, WITHDRAWN_REGULAR_VALID, WITHDRAWN_RUNNING, rapid_only)
+        self.assertEqual(chosen["pin"], WITHDRAWN_RUNNING)
+
+    def test_the_offered_step_never_asks_for_a_downgrade(self):
+        chosen = pin.choose(WITHDRAWN_REGULAR_DEFAULT, WITHDRAWN_REGULAR_VALID, WITHDRAWN_RUNNING, ["1.35.8-gke.1796003"])
+        self.assertEqual(chosen["pin"], WITHDRAWN_RUNNING)
+
+    def test_the_offered_step_never_picks_a_regular_patch(self):
+        # A REGULAR patch would put seeded-b back on its channel's roster.
+        chosen = pin.choose(WITHDRAWN_REGULAR_DEFAULT, WITHDRAWN_REGULAR_VALID, WITHDRAWN_RUNNING, WITHDRAWN_REGULAR_VALID)
+        self.assertEqual(chosen["pin"], WITHDRAWN_RUNNING)
+
+    def test_a_lag_minor_patch_another_route_still_offers_stays_put(self):
+        chosen = pin.choose(WITHDRAWN_REGULAR_DEFAULT, WITHDRAWN_REGULAR_VALID, "1.35.8-gke.1796003", WITHDRAWN_OFFERED_ELSEWHERE)
+        self.assertEqual(chosen["pin"], "1.35.8-gke.1796003")
+
+    def test_an_entry_of_another_route_that_does_not_parse_is_no_candidate(self):
+        chosen = pin.choose(WITHDRAWN_REGULAR_DEFAULT, WITHDRAWN_REGULAR_VALID, WITHDRAWN_RUNNING, ["1.35.9", "latest", OFFERED_ONLY_ELSEWHERE])
+        self.assertEqual(chosen["pin"], OFFERED_ONLY_ELSEWHERE)
+
     def test_a_version_that_does_not_parse_fails_rather_than_misorders(self):
         with self.assertRaises(pin.PinError):
             pin.choose(REGULAR_DEFAULT, REGULAR_VALID + ["1.34.11"], None)
@@ -219,6 +283,15 @@ class MainTest(unittest.TestCase):
         self.assertEqual(result["lag_target"], "1.35.8-gke.1626001")
         for key, value in result.items():
             self.assertIsInstance(value, str, "the external data source takes strings only: %s" % key)
+
+    def test_a_withdrawn_running_patch_is_pinned_to_one_another_route_offers(self):
+        gcloud = _Gcloud(server_config=_withdrawn_server_config(), describe={"currentMasterVersion": WITHDRAWN_RUNNING})
+        code, out, err = _run(gcloud)
+        self.assertEqual(code, 0, err)
+        result = json.loads(out)
+        self.assertEqual(result["pin"], OFFERED_ONLY_ELSEWHERE)
+        self.assertEqual(result["held"], "true")
+        self.assertEqual(result["lag_target"], "1.35.10-gke.1204000")
 
     def test_a_cluster_that_does_not_exist_is_a_create(self):
         gcloud = _Gcloud(describe_error=NOT_FOUND)
