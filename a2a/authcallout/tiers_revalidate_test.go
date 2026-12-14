@@ -16,6 +16,7 @@ import (
 // reaches the callout through an informer in milliseconds, the tiers file
 // through the kubelet's mount up to a minute later (#3659).
 func TestAMapThatArrivesBeforeItsTierIsTakenWhenTheTierLoads(t *testing.T) {
+	t.Parallel()
 	t.Cleanup(func() { capability.LoadTiers(nil) })
 	capability.LoadTiers(nil)
 	store, err := NewShardedStore(slog.New(slog.NewTextHandler(io.Discard, nil)), 1)
@@ -49,6 +50,7 @@ func TestAMapThatArrivesBeforeItsTierIsTakenWhenTheTierLoads(t *testing.T) {
 // A Revalidate racing an update never puts the older document back: the last
 // document delivered is the one serving once both are done.
 func TestRevalidateNeverRestoresAnOlderDocument(t *testing.T) {
+	t.Parallel()
 	store, err := NewShardedStore(slog.New(slog.NewTextHandler(io.Discard, nil)), 1)
 	if err != nil {
 		t.Fatal(err)
