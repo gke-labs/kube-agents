@@ -1138,6 +1138,22 @@ MUTATIONS: list[Mutation] = [
         "index every plan the project repository holds, valid or not",
     ),
     Mutation(
+        "A3-plan-indexed-from-a-decision-directory",
+        "a2a/memory/curator.go",
+        ("\t\t\tif r.Meta.Type == RecordTypePlan || len(ValidateRecord(r)) != 0 {", "\t\t\tif len(ValidateRecord(r)) != 0 {"),
+        "test_A3_a_plan_is_a_project_record_alone",
+        "index a valid project plan found in a decision or lesson directory, "
+        "which decision_memory.py validate never reads as a plan",
+    ),
+    Mutation(
+        "A3-plan-repeated-id-indexed",
+        "a2a/memory/curator.go",
+        ("\t\tif planIDs[r.Meta.ID] {\n\t\t\tc.log.Info(", "\t\tif false {\n\t\t\tc.log.Info("),
+        "test_A3_a_plan_is_a_project_record_alone",
+        "index two files with one plan id, so which one the bank keeps "
+        "depends on the sync's order",
+    ),
+    Mutation(
         "A3-plan-gate-kind-open",
         "a2a/memory/plan.go",
         ("\tdefault:\n\t\terrs = append(errs, fmt.Sprintf(\"%s.kind must be one of", "\tdefault:\n\t\t_ = append(errs, fmt.Sprintf(\"%s.kind must be one of"),
@@ -1298,7 +1314,7 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-project-index-skips-validation",
         "a2a/memory/curator.go",
-        ("\t\t\tif len(ValidateRecord(r)) != 0 {\n\t\t\t\tc.log.Info(\"curator: project record not indexed\"",
+        ("\t\t\tif r.Meta.Type == RecordTypePlan || len(ValidateRecord(r)) != 0 {\n\t\t\t\tc.log.Info(\"curator: project record not indexed\"",
          "\t\t\tif false {\n\t\t\t\tc.log.Info(\"curator: project record not indexed\""),
         "test_A3_project_memory_lives_in_its_own_bank",
         "trust the snapshot's records as the shared loader does -- an invalid "

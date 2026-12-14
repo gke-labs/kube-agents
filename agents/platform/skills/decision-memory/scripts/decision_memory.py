@@ -807,8 +807,8 @@ PLAN_GATE_KINDS = (PLAN_GATE_PR_MERGED, PLAN_GATE_ISSUE_CLOSED, PLAN_GATE_RECORD
 PLAN_MAX_PHASES = 6
 PLAN_MAX_GATE_ITEMS = 8
 PLAN_MAX_QUIET_DAYS = 365
-_PLAN_ID_RE = re.compile(r"PLN-\d{4}-\d{3,}")
-_RECORD_ID_RE = re.compile(r"(DEC|LES)-\d{4}-\d{3,}")
+_PLAN_ID_RE = re.compile(r"PLN-[0-9]{4}-[0-9]{3,}")
+_RECORD_ID_RE = re.compile(r"(DEC|LES)-[0-9]{4}-[0-9]{3,}")
 _PLAN_PHASE_KEYS = frozenset({"name", "approved", "gate"})
 _PLAN_GATE_KEYS = frozenset({"kind", "ref", "days", "cites"})
 
