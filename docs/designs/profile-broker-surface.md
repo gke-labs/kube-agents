@@ -8,7 +8,7 @@ alone on `/v1/gcp/`.
 ## Summary
 
 A profile worker reaches the credential broker under one role, `profile`. That role reaches four
-routes, 11 of the 27 version-control verbs and two MCP tools. The platform agent's shell role, and
+routes, 11 of the 31 version-control verbs and two MCP tools. The platform agent's shell role, and
 for the MCP relay its chat role, reach more, and the platform's work uses the difference:
 [the platform-as-profile inventory](platform-as-profile-inventory.md), blocker 7.
 
@@ -21,8 +21,8 @@ The recommendation in short:
 - Grant one verb or one route in each pull request, each with a conformance row and its mutation.
 - Hold each grant with a fact of the task credential: the target, the permit, the trigger, or the
   profile's name.
-- Give a verb to each profile only when the model's work in a profile calls it. Four reads that
-  no model tool calls get no grant here: three that only scripts call, and `proposal-claim`, which
+- Give a verb to each profile only when the model's work in a profile calls it. Five reads that
+  no model tool calls get no grant here: four that only scripts call, and `proposal-claim`, which
   a plugin calls.
 - Writes wait for the unattended write permit.
 - Four other designs own parts of this work. Three are written: the unattended write permit
@@ -94,12 +94,13 @@ work has a reason to pass. D where the work does not need the model. Not B.
 
 ## Version-Control Verbs
 
-Sixteen verbs are outside the profile set. "Work" names the main platform code that calls the verb
-today. `vcs.py`, the model's version-control tool, offers 10 of the 16 (`capabilities`, the four
+Twenty verbs are outside the profile set. "Work" names the main platform code that calls the verb
+today. `vcs.py`, the model's version-control tool, offers 10 of the 20 (`capabilities`, the four
 issue writes, `label-ensure`, `proposal-comment`, `proposal-close`, `proposal-acknowledge`,
-`branch-delete`), and a copy of it ships in the `cluster` persona. The other six (`snapshot`,
+`branch-delete`), and a copy of it ships in the `cluster` persona. The other ten (`snapshot`,
 `proposal-reviews`, `proposal-closer`, `revision-contains`, `proposal-claim`,
-`proposal-practice-label`) are library verbs that only scripts call.
+`proposal-practice-label`, `branch-protection`, `proposal-classify-risk`, `proposal-risk-label`,
+`batch-list`) are library verbs that only scripts call.
 
 ### Reads
 
@@ -108,6 +109,7 @@ issue writes, `label-ensure`, `proposal-comment`, `proposal-close`, `proposal-ac
 | `proposal-reviews`  | The post-merge check reads change requests                                                                                                        | None         | No grant in this document. The caller is a script with no model, and `vcs.py` has no command for the verb. Option D: the work stays with the script run. The state homes design (`platform-as-profile-state-homes.md`) decides who runs the post-merge work, and this document adds the verb row when that decision is made                                                                         | None                                                                                                                                                                                |
 | `revision-contains` | The post-merge check asks if a revision contains a commit                                                                                         | None         | Same                                                                                                                                                                                                                                                                                                                                                                                                | None                                                                                                                                                                                |
 | `proposal-closer`   | The decision-memory sweep reads who closed a proposal                                                                                             | None         | No grant in this document, for the same reason. Decide with the move of the watcher script                                                                                                                                                                                                                                                                                                          | None                                                                                                                                                                                |
+| `batch-list`        | Nothing yet. The timer jobs of the repository scale design will list several managed repositories in one request with it                          | None         | No grant in this document. It is served to the shell role alone, and it has no caller yet. Decide with the first job that calls it                                                                                                                                                                                                                                                                  | None                                                                                                                                                                                |
 | `capabilities`      | `submit-suggestion` reads the install's write mode before a publish; the audit ledger, the chat-delivery watch and the issue resolver call it too | Each profile | Grant only with a new hold: for the profile role the broker's dispatch (`_dispatch_vcs_post`) resolves the repository and asks the managed list, as for each other verb. Decided: yes, with the condition of question 1                                                                                                                                                                             | The import check, as the condition of question 1 says; the row that holds the exact verb set; a new row: a profile's `capabilities` for a repository that is not managed is refused |
 | `snapshot`          | `inspect-repository`, the audit collectors and the API deprecation scan read one revision as a tar                                                | Each profile | Grant for a managed repository only, the rule that the `curator` role has today. That serves the collectors' reads of the GitOps repository. It does not serve the audit's declared-intent search, which reads each context repository through `inspect_repository.py clone`, and it does not serve the `inspect-repository` skill. Decided: yes, with the condition of question 2. Open question 3 | The import check, as the condition of question 2 says; the row that holds the exact verb set; a new row (the `curator` rule has a unit test only)                                   |
 | `proposal-claim`    | The `pr_opened` plugin claims a proposal with the token of its `proposal-create` answer                                                           | None         | No grant in this document. A profile's `proposal-create` answer carries no token: by row 7 of the hooks design (#7253) the broker itself logs each write of a profile task that succeeds                                                                                                                                                                                                            | None                                                                                                                                                                                |
