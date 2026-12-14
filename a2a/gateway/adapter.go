@@ -110,6 +110,12 @@ type InboundMessage struct {
 	// False for a typed message, and for every backend but Slack, Google
 	// Chat and Teams.
 	Click bool
+	// GatewayPress marks a Click on a choice the gateway owns
+	// (chatmsg.Choice.Gateway, #8959): the gateway, not the adapter, settles
+	// the message it was pressed on, and a press it finds no open prompt
+	// for is dropped rather than read as a turn, since nobody typed it.
+	// Set by the three adapters that draw such choices; never authority.
+	GatewayPress bool
 	// Clicked, beside Click, is the id of the message the clicked button is
 	// on, as the adapter's post of that message returned it. A click that
 	// opens a turn in a chat thread is under the report the notify route
@@ -368,6 +374,21 @@ type LineAnswerer interface {
 // notification where a post does; a backend takes that trade knowingly.
 type WholeLineAnswerer interface {
 	AnswersWholeOnLine(conversation string) bool
+}
+
+// HandOffObserver is the optional extension an Adapter implements when its
+// caller is a program that grades a turn's answer: the inject door. It is told,
+// just ahead of the chain's terminal (TaskObserver.TaskTerminal), that the
+// chain's turn handed the ask to cards, so the turn's own result is the
+// hand-off acknowledgement and a card's report is the answer. Every chat
+// backend shows the acknowledgement as it always has and implements none.
+// Asked per conversation, so a wrapper (the mux, the side door) forwards it
+// to the backend that owns the conversation, and to nothing else.
+type HandOffObserver interface {
+	// ObservesHandOffs is whether conversation's backend takes the mark,
+	// so the relay keeps it on the chain's root only where it is read.
+	ObservesHandOffs(conversation string) bool
+	TaskHandedOff(conversation, taskID string)
 }
 
 // PieceSizer names the most bytes one post or edit to conversation carries

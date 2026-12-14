@@ -682,7 +682,7 @@ func TestTeamsGatewayOwnedPressPassesThroughUnclaimed(t *testing.T) {
 		return msg
 	}
 	bystander := press("f:40", "00000000-0000-0000-0000-00000000b0b0", "Start fresh", 0)
-	if bystander.AuthorID != "00000000-0000-0000-0000-00000000b0b0" || bystander.Text != "Start fresh" || !bystander.Click ||
+	if bystander.AuthorID != "00000000-0000-0000-0000-00000000b0b0" || bystander.Text != "Start fresh" || !bystander.Click || !bystander.GatewayPress ||
 		bystander.Conversation != "teams:"+testTeamsChannel {
 		t.Errorf("bystander's press: %+v", bystander)
 	}

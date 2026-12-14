@@ -46,6 +46,7 @@ from credential_proxy import (
 from credential_proxy_test_support import (
     _BODY_LARGER_THAN_SOCKET_BUFFERS,
     _CLOSE_WAIT_SECONDS,
+    _DRIP_INTERVAL_SECONDS,
     _DRIPPED_HEAD_BYTES,
     _RESET_SETTLE_SECONDS,
     _SHORT_IDLE_SECONDS,
@@ -204,26 +205,45 @@ class AgentAPIProxyTest(unittest.TestCase):
             threading.Thread(target=door.serve_forever, daemon=True).start()
             self.addCleanup(door.server_close)
             self.addCleanup(door.shutdown)
-            dripping = socket.create_connection(("127.0.0.1", door.server_port), timeout=_CLOSE_WAIT_SECONDS)
+            # The close is waited for, not timed: the bound only has to tell the
+            # window from its absence. With no whole-head window the per-read
+            # timeout never trips on a byte every _DRIP_INTERVAL_SECONDS, and
+            # the connection is held until the drip ends, so half the drip's
+            # length is a bound a loaded runner can't reach by stalling and a
+            # missing window can't meet (#9467).
+            head = b"GET /" + b"a" * _DRIPPED_HEAD_BYTES
+            close_bound = len(head) * _DRIP_INTERVAL_SECONDS / 2
+            self.assertGreater(close_bound, 5 * _DOOR_IDLE_SECONDS, "the drip must far outlast the window")
+            dripping = socket.create_connection(("127.0.0.1", door.server_port), timeout=close_bound)
             self.addCleanup(dripping.close)
             stop = threading.Event()
             self.addCleanup(stop.set)
-            _drip(dripping, b"GET /" + b"a" * _DRIPPED_HEAD_BYTES, stop)
-            time.sleep(_RESET_SETTLE_SECONDS)
-            # Inside the window the one slot is held: the next connection is refused.
-            with socket.create_connection(("127.0.0.1", door.server_port), timeout=_CLOSE_WAIT_SECONDS) as refused:
-                response = http.client.HTTPResponse(refused)
-                response.begin()
-                self.assertEqual(503, response.status)
-            # At the window the dripping connection is closed, still dripping
-            # (EOF, or a reset for the bytes the close left unread), and the
-            # slot is back.
-            started = time.monotonic()
-            try:
-                self.assertEqual(b"", dripping.recv(1), "the dripping connection was not closed")
-            except ConnectionResetError:
-                pass
-            self.assertLess(time.monotonic() - started, _CLOSE_WAIT_SECONDS)
+            with self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
+                _drip(dripping, head, stop)
+                time.sleep(_RESET_SETTLE_SECONDS)
+                # Inside the window the one slot is held: the next connection is refused.
+                with socket.create_connection(("127.0.0.1", door.server_port), timeout=_CLOSE_WAIT_SECONDS) as refused:
+                    response = http.client.HTTPResponse(refused)
+                    response.begin()
+                    self.assertEqual(503, response.status)
+                # At the window the dripping connection is closed, still dripping
+                # (EOF, or a reset for the bytes the close left unread), and the
+                # slot is back.
+                started = time.monotonic()
+                try:
+                    self.assertEqual(b"", dripping.recv(1), "the dripping connection was not closed")
+                except ConnectionResetError:
+                    pass
+                except TimeoutError:
+                    self.fail(f"the dripping connection was still open after {close_bound}s: no window ended it")
+                self.assertLess(time.monotonic() - started, close_bound)
+            # The server says why it closed: the request stalled part-way, with
+            # only some of the head read, so the window cut it, not the drip's end.
+            stalled = [re.search(r"received_bytes=(\d+)", line) for line in logs.output
+                       if "request stalled before its response" in line]
+            self.assertEqual(1, len(stalled), logs.output)
+            self.assertIsNotNone(stalled[0], logs.output)
+            self.assertTrue(0 < int(stalled[0].group(1)) < len(head), logs.output)
             time.sleep(_RESET_SETTLE_SECONDS)
             connection = http.client.HTTPConnection("127.0.0.1", door.server_port, timeout=_CLOSE_WAIT_SECONDS)
             self.addCleanup(connection.close)

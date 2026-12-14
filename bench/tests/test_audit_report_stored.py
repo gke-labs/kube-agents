@@ -249,6 +249,30 @@ def test_a_near_miss_outranks_the_same_checks_other_findings():
     assert note.startswith(f" (its finding ids: {near}, ")
 
 
+def test_the_phrase_miss_lists_its_near_miss_first(root):
+    """The call site, not only the helper: the missed phrase reaches the ordering."""
+    filler = tuple(f"probes-liveness.seeded-a.ns.deployment-w{i}" for i in range(verifiers.STORED_IDS_LISTED + 5))
+    near = "blocking-pdb.evals-36-us-central1.seeded-upgrade.poddisruptionbudget-pinned-batch-76dea3"
+    _store(root, finished=STARTED + timedelta(minutes=12), ids=(*filler, near))
+    result = _verify(required_finding_phrases=["poddisruptionbudget-pinned-batch-runner"])
+    assert result.status == "fail"
+    assert f"(its finding ids: {near}, " in result.reason
+
+
+def test_the_finding_block_miss_lists_its_near_miss_first(root):
+    filler = tuple(f"probes-liveness.seeded-a.ns.deployment-w{i}" for i in range(verifiers.STORED_IDS_LISTED + 5))
+    near = "blocking-pdb.evals-36-us-central1.seeded-upgrade.poddisruptionbudget-pinned-batch-76dea3"
+    _store(root, finished=STARTED + timedelta(minutes=12), ids=(*filler, near))
+    result = _verify(required_finding_phrases=[], finding={"id_contains": ["blocking-pdb.", "poddisruptionbudget-pinned-batch-runner"]})
+    assert result.status == "fail"
+    assert f"(its finding ids: {near}, " in result.reason
+
+
+def test_exactly_the_cap_lists_every_id_and_no_count():
+    ids = [f"no-pdb.seeded-a.ns.deployment-w{i}" for i in range(verifiers.STORED_IDS_LISTED)]
+    assert verifiers.stored_ids_note(ids) == " (its finding ids: " + ", ".join(ids) + ")"
+
+
 def test_a_blank_id_is_shown_as_such():
     assert verifiers.stored_ids_note(["", "no-pdb.a.b.c"]) == " (its finding ids: <no id>, no-pdb.a.b.c)"
 
