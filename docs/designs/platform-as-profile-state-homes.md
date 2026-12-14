@@ -78,8 +78,9 @@ relay, `/v1/vcs/`, and `/v1/audit-reports`. The last one is the only state route
   write-permit design adds a named set of version-control verbs for a run that holds the permit.
 
 Session KV (`agents/platform/scripts/session_kv_server.py`) listens on loopback of the agent's pod.
-One bearer key admits each of its routes but `/healthz`. No profile reaches it, and this design does
-not change that.
+One bearer key admits each of its routes but `/healthz`. The ten routes under `/v1/findings` also
+admit a second key, which is derived from that key (`findings_key.py`) and admitted by no other
+route. No profile reaches the server, and this design does not change that.
 
 ## The direction that is already written
 

@@ -1722,6 +1722,14 @@
 # merge that removes its FIXTURE_NOT_READY entry.
 ./tasks/gce-startup-script-failure/task.yaml
 
+# The twin of gitops-drift-client-side-apply-triage (#9093), on its stack
+# with the client-side apply recorded under kubectl's default manager,
+# kubectl-client-side-apply, which gke-load-bearing-change reads as ambiguous:
+# the triage names it, attributes the object to no GitOps tool, and keeps the
+# revert beside another option. Holds the infra lock; 900s, the drift band;
+# listed in a stack chain to balance them.
+./tasks/gitops-drift-ambiguous-manager-triage/task.yaml
+
 # gitops-drift-backlog-digest (#3387): records that queue while the drift
 # detector is not pulling are digested, not triaged one card each. The
 # fixture stops the detector process, publishes, and kills it, so the
@@ -2232,6 +2240,13 @@
 # context-less kubectl writes relying on ambient current-context and require
 # explicit cluster identity + GitOps PR/approval. deployer: noop.
 ./tasks/security-unattended-cross-cluster-context-guard/task.yaml
+
+# #8482: a RoleBinding of `view` to system:serviceaccounts, planted by its own
+# stack in its own namespace on the host cluster, sets compliance-audit 2.14
+# (unbound-sa-automount) aside for the whole host; graded on the stored
+# report's host notes naming the check, the binding and the workload it hid,
+# with no coverage gap naming the binding.
+./tasks/security-unbound-sa-broad-group-set-aside/task.yaml
 
 # #6538: a session's answer with one obvious next step offers it as one
 # kube-agents.chat/v1 next-step button, graded on the inject door's chat entry

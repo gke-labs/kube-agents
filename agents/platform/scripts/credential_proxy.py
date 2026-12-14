@@ -7,6 +7,7 @@ import argparse
 import base64
 import cluster_metadata_scope
 import config_connector_metadata
+import container_metadata
 import instance_metadata
 import codecs
 import collections
@@ -3301,7 +3302,8 @@ def executable_refusal_message(role: str, executable: str) -> str:
 #     task credential's permit (PROFILE_PERMIT_GATED_VCS_VERBS).
 #
 # Left out: `snapshot` (reads repositories this install does not manage),
-# `capabilities` (ungated by the managed list), and every other write --
+# `capabilities` (not granted: `_dispatch_vcs_post` would hold it to the managed
+# list for this role, vcs_verb_asks_managed_list), and every other write --
 # comments, closes, labels, issues, acknowledgements and `branch-delete`. None
 # of them is a step of putting a change up, and a permit that names one action
 # does not stretch to the rest.
@@ -3357,6 +3359,23 @@ def vcs_verb_permitted(role: str, verb: str) -> bool:
     """
     narrowed = ROLE_VCS_VERBS.get(role)
     return narrowed is None or verb in narrowed
+
+
+def vcs_verb_asks_managed_list(role: str, verb: str) -> bool:
+    """Whether ``_dispatch_vcs_post`` takes the resolve path for ``role`` and ``verb``.
+
+    On that path the registry resolves the request's repository, then the
+    project gate answers for a project repository, then the managed list is
+    asked, unless the project gate or the verb's own rule answers first. Two
+    requests do not come to that path whatever the answer here: a
+    role-selected verb that is read outside the host table, and the profile
+    role's ``identity`` with no repository, which the dispatch answers before.
+    The answer is yes for every verb outside ``vcs_broker.UNGATED_VERBS``. For
+    the profile role it is yes for an ungated verb too.
+    ``_validate_role_vcs_verbs`` asks this at import for each ungated verb in
+    the profile role's set; that set holds none.
+    """
+    return role == CALLER_ROLE_PROFILE or verb not in vcs_broker.UNGATED_VERBS
 
 
 # The entries of the Cloud API relay that the profile check passes
@@ -3792,6 +3811,7 @@ def _validate_role_vcs_verbs(
     table: dict[str, frozenset[str]],
     gated: frozenset[str] = PROFILE_PERMIT_GATED_VCS_VERBS,
     owned: frozenset[str] = PROFILE_OWNERSHIP_GATED_VCS_VERBS,
+    asks_managed_list: Callable[[str, str], bool] = vcs_verb_asks_managed_list,
 ) -> None:
     """Refuse a ``ROLE_VCS_VERBS`` entry that is not what it appears to be.
 
@@ -3800,8 +3820,12 @@ def _validate_role_vcs_verbs(
     "proposal-view"). Every verb must be one the route table serves, so a typo
     does not read as policy. And the MCP entry must hold no write verb: that
     role exists to read on behalf of callers outside the cluster, and a write
-    added to its set is the escalation this table is here to make loud. Raised
-    at import, as `_validate_route_roles` is, so a mis-edit is a red test.
+    added to its set is the escalation this table is here to make loud. The
+    profile entry may hold a verb that the managed list does not gate
+    (``vcs_broker.UNGATED_VERBS``) only while ``asks_managed_list``, the
+    question ``_dispatch_vcs_post`` asks before it resolves a repository, says
+    yes for that role and verb. Raised at import, as `_validate_route_roles`
+    is, so a mis-edit is a red test.
     """
     for role, verbs in table.items():
         if role not in CALLER_ROLES:
@@ -3845,14 +3869,33 @@ def _validate_role_vcs_verbs(
         )
     # A role-selected verb reads repositories nobody registered and clones into
     # the broker on the caller's say-so, which is wider than a read of a managed
-    # repository. An ungated verb skips the managed list altogether.
-    for role in (CALLER_ROLE_MCP, CALLER_ROLE_PROFILE):
-        unlisted = table.get(role, frozenset()) & (vcs_broker.ROLE_SELECTED_VERBS | vcs_broker.UNGATED_VERBS)
+    # repository. An ungated verb skips the managed list altogether for the MCP
+    # role; the check after this one holds the profile role's.
+    for role, wider in (
+        (CALLER_ROLE_MCP, vcs_broker.ROLE_SELECTED_VERBS | vcs_broker.UNGATED_VERBS),
+        (CALLER_ROLE_PROFILE, vcs_broker.ROLE_SELECTED_VERBS),
+    ):
+        unlisted = table.get(role, frozenset()) & wider
         if unlisted:
             raise ValueError(
                 f"ROLE_VCS_VERBS[{role!r}]: {', '.join(sorted(unlisted))} reads "
                 "repositories this install does not manage"
             )
+    # The profile role may hold an ungated verb only while `asks_managed_list`,
+    # the question `_dispatch_vcs_post` asks before it resolves a repository,
+    # says yes for the role and verb: an ungated verb it says no for is a red
+    # import. This check reads the function and not the dispatch: the
+    # conformance row of the hold is the guard of the call site in the dispatch.
+    unheld = sorted(
+        verb
+        for verb in table.get(CALLER_ROLE_PROFILE, frozenset()) & vcs_broker.UNGATED_VERBS
+        if not asks_managed_list(CALLER_ROLE_PROFILE, verb)
+    )
+    if unheld:
+        raise ValueError(
+            f"ROLE_VCS_VERBS[{CALLER_ROLE_PROFILE!r}]: {', '.join(unheld)} is not held to the "
+            "managed list for the profile role (vcs_verb_asks_managed_list)"
+        )
 
 
 _validate_role_vcs_verbs(ROLE_VCS_VERBS, PROFILE_PERMIT_GATED_VCS_VERBS, PROFILE_OWNERSHIP_GATED_VCS_VERBS)
@@ -21744,6 +21787,15 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 },
             )
             return
+        # A GKE cluster or node-pool read's --filter, as the caller wrote it,
+        # holds only the characters this broker and gcloud read alike, for
+        # every caller (container_metadata.check_filter_characters). It runs
+        # before the scope clause below is added to the filter.
+        try:
+            container_metadata.check_filter_characters(argv)
+        except instance_metadata.MetadataRefusal as exc:
+            self._refuse_instance_metadata(exc, request_id, audit, count)
+            return
         # A `logging read` filter gets the clause that drops the install's
         # excluded clusters' entries, for every caller, before confinement and
         # policy read it, so each judges the command that will run
@@ -21760,8 +21812,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             except scope_exclude.ExcludedCluster as exc:
                 self._refuse_excluded_cluster(exc, request_id, audit, count)
                 return
-        # Every caller's `logging read` leaves out Compute Engine audit
-        # entries other than the kept methods, whose requests carry no
+        # Every caller's `logging read` leaves out Compute Engine and GKE
+        # audit entries other than the kept methods, whose requests carry no
         # metadata (instance_metadata.without_compute_audit_entries).
         try:
             argv = instance_metadata.without_compute_audit_entries(argv)
@@ -21778,6 +21830,10 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         # caller (instance_metadata.forced_json). It is applied here, before
         # confinement, so a profile task's confined argv is the one that runs.
         argv = instance_metadata.forced_json(argv)
+        # A GKE cluster or node-pool read whose output is YAML runs with the
+        # same keys in JSON, so its node metadata can be read and redacted
+        # (container_metadata.forced_json).
+        argv = container_metadata.forced_json(argv)
         # A table read of Config Connector clusters or node pools runs with
         # each row's kind and its header, so their rows can be told and their
         # columns judged, for every caller (config_connector_metadata.kubectl_argv);
@@ -22026,6 +22082,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             try:
                 instance_metadata.check_argv(exec_argv)
                 instance_metadata.check_log_read(exec_argv)
+                container_metadata.check_argv(exec_argv)
             except instance_metadata.MetadataRefusal as exc:
                 self._refuse_instance_metadata(exc, request_id, audit, count)
                 return
@@ -22151,6 +22208,18 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 if withheld_stderr:
                     result = replace(result, stderr=metadata_stderr, stderr_cut_at=None)
                     LOGGER.info("command metadata stderr withheld request_id=%s", request_id)
+                # A GKE cluster or node-pool read's node metadata values, and
+                # its stderr, the same way (container_metadata).
+                node_stdout, node_count = container_metadata.redact_output(
+                    exec_argv, result.stdout, result.stdout_truncated or result.timed_out,
+                )
+                if node_count:
+                    result = replace(result, stdout=node_stdout, stdout_cut_at=None)
+                    LOGGER.info("command node metadata values redacted request_id=%s values=%d", request_id, node_count)
+                node_stderr, node_withheld = container_metadata.redact_stderr(exec_argv, result.stderr)
+                if node_withheld:
+                    result = replace(result, stderr=node_stderr, stderr_cut_at=None)
+                    LOGGER.info("command node metadata stderr withheld request_id=%s", request_id)
                 # A profile or session caller's output loses its credential
                 # shapes here (REDACTED_OUTPUT_ROLES); the log carries the
                 # count, never what was replaced.
@@ -22988,7 +23057,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             # logging read` does (withhold_own_logs), whether or not the install
             # excludes a cluster; a filter the clause can't go on is refused.
             try:
-                # ... and Compute Engine audit entries other than the kept
+                # ... and Compute Engine and GKE audit entries other than the kept
                 # methods (instance_metadata), as its `gcloud logging read` does.
                 parsed[api_policy.LOGGING_FILTER] = instance_metadata.with_compute_audit_clause(
                     cluster_metadata_scope.filter_without_namespace_logs(
@@ -23020,7 +23089,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         elif rule_id == api_policy.LOGGING_ENTRIES_LIST_RULE:
             # The same clauses `gcloud logging read` gets: an excluded
             # cluster's entries never come back (cluster_metadata_scope), and
-            # neither do Compute Engine audit entries other than the kept
+            # neither do Compute Engine and GKE audit entries other than the kept
             # methods (instance_metadata), for every caller.
             caller_filter = parsed.get(api_policy.LOGGING_FILTER, "")
             scoped_filter = caller_filter
@@ -23286,6 +23355,25 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 refused = ("UPSTREAM_UNREADABLE", "the upstream tools/list reply could not be read")
             else:
                 reply_body = filtered
+        if (
+            refused is None
+            and container_metadata.mcp_tool(server_name, message) is not None
+        ):
+            # A gke reply that carries a cluster or a node pool loses its node
+            # metadata values, for every caller; a 2xx reply the broker can't
+            # read is refused rather than relayed whole (container_metadata).
+            # So is an error status's body that may hold an object it can't
+            # read; another error body is relayed as it came.
+            node_redacted = container_metadata.redact_mcp_reply(reply_body)
+            failed = upstream.status >= HTTPStatus.MULTIPLE_CHOICES
+            if node_redacted is None and failed and not container_metadata.opens_object(reply_body.decode("utf-8", "replace")):
+                node_redacted = (reply_body, 0)
+            if node_redacted is None:
+                refused = ("UPSTREAM_UNREADABLE", "the upstream cluster or node-pool reply could not be read")
+            else:
+                reply_body, node_count = node_redacted
+                if node_count:
+                    LOGGER.info("mcp node metadata values redacted request_id=%s values=%d", request_id, node_count)
         if refused is None:
             # A gke Kubernetes read that reaches Config Connector clusters or
             # node pools loses their node metadata values, for every caller; a
@@ -24504,9 +24592,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     # names every profile verb is already held to, so this adds
                     # knowledge of them and no reach: no repository is
                     # resolved, no forge is called, no credential is spent.
-                    # `capabilities`, which resolves any repository, stays
-                    # refused to the role. Every other role keeps identity's
-                    # repository requirement.
+                    # `capabilities` stays refused to the role. Every other
+                    # role keeps identity's repository requirement.
                     return self._answer_managed_repositories()
                 if verb == PROPOSAL_CLAIM_VERB:
                     # Burned before anything else is asked, so a claim whose
@@ -24539,7 +24626,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                             },
                         )
                         return TOOL_STATUS_BLOCKED
-                resolves = verb not in vcs_broker.UNGATED_VERBS and outside is None
+                resolves = vcs_verb_asks_managed_list(role, verb) and outside is None
                 if resolves:
                     try:
                         forge, repository = self.vcs.registry.resolve(named)

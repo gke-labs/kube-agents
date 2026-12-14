@@ -100,7 +100,7 @@ they are the last lines of the report — and do not report the objects it
 names as clean. On `NO_FORGE` and `STORE_LEDGER` there is no `report_notes`: the report is
 `summary` verbatim, and `summary` already carries the notes. The one exception is a scheduled run with `silent_ok: true`: it
 answers `[SILENT]` and does not report the notes in chat, and they stay in the stored report. On
-any other scheduled run the chat relay posts the report `finish` leaves, which lists the notes too. A previous finding on such an object did not go away in this run's
+any other scheduled run the chat relay posts the report `finish` leaves, which lists the notes too. A previous finding on an object the collector lists under `noted_objects` did not go away in this run's
 sight: report it again from the previous finding, because `finish` refuses a `resolved_because`
 entry for it. A `finish` that follows an earlier `finish` of the same
 repository in the run also carries `refinish: true`; when that earlier `finish` wrote the report

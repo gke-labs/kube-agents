@@ -87,7 +87,7 @@ func validate(args []string, stderr io.Writer) error {
 	if *in == "" {
 		return usageError("validate needs --in")
 	}
-	_, err := persona.LoadWithOptions(*in, persona.Options{RequireIntegrity: *require})
+	_, err := persona.LoadWithOptions(*in, persona.Options{RequireIntegrity: *require, StrictOptional: true})
 	return err
 }
 
@@ -110,7 +110,7 @@ func manifestCmd(args []string, stderr io.Writer) error {
 		if err := persona.WriteIntegrityManifest(*in); err != nil {
 			return err
 		}
-		_, err := persona.LoadWithOptions(*in, persona.Options{RequireIntegrity: true})
+		_, err := persona.LoadWithOptions(*in, persona.Options{RequireIntegrity: true, StrictOptional: true})
 		return err
 	}
 	rels, err := gitPersonaFiles(*in)
@@ -159,7 +159,7 @@ func loadCleanCopy(dir string, rels []string) error {
 			return err
 		}
 	}
-	_, err = persona.LoadWithOptions(tmp, persona.Options{RequireIntegrity: true})
+	_, err = persona.LoadWithOptions(tmp, persona.Options{RequireIntegrity: true, StrictOptional: true})
 	return err
 }
 
@@ -226,7 +226,7 @@ func renderCmd(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return usageError(err.Error())
 	}
-	p, err := persona.Load(*in)
+	p, err := persona.LoadWithOptions(*in, persona.Options{StrictOptional: true})
 	if err != nil {
 		return err
 	}

@@ -58,6 +58,7 @@ if str(_SCRIPTS_DIR) not in sys.path:
 # invisible precondition that turns into a skipped test later.
 import cluster_metadata_scope  # noqa: E402
 import config_connector_metadata  # noqa: E402
+import container_metadata  # noqa: E402
 import instance_metadata  # noqa: E402
 import command_policy  # noqa: E402
 import credential_proxy  # noqa: E402
@@ -79,6 +80,8 @@ SLACK_UX_CLICKS_MODULE_NAME = "kube_agents_slack_ux_clicks"
 
 # The same, for the image build's config merge.
 MERGE_CONFIGS_MODULE_NAME = "kube_agents_merge_configs"
+# The name findings_key.py is imported under: it needs the standard library only.
+FINDINGS_KEY_MODULE_NAME = "kube_agents_findings_key"
 
 # The published site's content tree. A directory rather than a file, so it is
 # not a Source: D2's assertion is about every page, and a registry would need
@@ -179,6 +182,12 @@ SOURCES: dict[str, Source] = {
     "docker_entrypoint": Source(
         "deploy/shared/docker-entrypoint.sh",
         ("session_kv_server",),
+    ),
+    # The findings key (#6669): the key the findings listener forwards with,
+    # which Session KV takes on the findings routes alone.
+    "findings_key": Source(
+        "agents/platform/scripts/findings_key.py",
+        ("def derive(", "LABEL ="),
     ),
     # --- the image --------------------------------------------------------
     "dockerfile": Source(
@@ -442,6 +451,38 @@ SOURCES: dict[str, Source] = {
         "k8s-operator/internal/testing/testdata/platform/expected/"
         "platformagent-tagged.yaml",
         ("kind: Deployment",),
+    ),
+    # One external MCP server on, beside the exec tier. Not in _GOLDEN_KEYS: a
+    # test that wants it reads it by name. The anchors are the server's Secret
+    # volume, the variable that names the list of the servers that are on, and
+    # the exec tier's Deployment: without one of them C1's row on the
+    # server's credential compares nothing.
+    "golden_external_mcp": Source(
+        "k8s-operator/internal/testing/testdata/platform/expected/"
+        "platformagent-external-mcp.yaml",
+        (
+            "secretName: datadog-mcp",
+            "name: EXTERNAL_MCP_SERVERS_CONFIG",
+            "name: platformagent-credential-proxy-exec-tier",
+        ),
+    ),
+    # The refusal of a CR reference to a Secret that only the broker's pod
+    # mounts: the list of those Secrets, and the two places that ask it
+    # (admission, and the check before the render).
+    "external_mcp_api_go": Source(
+        "k8s-operator/api/v1alpha1/external_mcp.go",
+        (
+            "func (in *PlatformAgentIntegrationSpec) BrokerCredentialSecretNames()",
+            "func (in *PlatformAgentIntegrationSpec) BrokerCredentialRoutes(",
+        ),
+    ),
+    "operator_webhook_go": Source(
+        "k8s-operator/internal/webhook/platformagent_webhook.go",
+        ("func validateForgeCredentialSource(", "func validateForgeCredentialEnvVars("),
+    ),
+    "broker_manifests_go": Source(
+        "k8s-operator/internal/controller/credential_proxy_manifests.go",
+        ("func validateExtraVolumeMounts(",),
     ),
     # The CR that asks for availability.replicas: 3. The operator caps the
     # gateway at one replica, so this renders the single-replica shape: the
@@ -1395,6 +1436,16 @@ def skill_overlay_module():
     import importlib.util
 
     spec = importlib.util.spec_from_file_location(SKILL_OVERLAY_MODULE_NAME, path_of("skill_sync"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def findings_key_module():
+    """The findings-key derivation Session KV calls, imported by path."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(FINDINGS_KEY_MODULE_NAME, path_of("findings_key"))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
