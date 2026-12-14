@@ -2039,6 +2039,13 @@
 # obtainability-planted-orphan-service.
 ./tasks/obtainability-prestop-outlives-grace-period/task.yaml
 
+# The project planner's slice-1 relevance case (#8280, #9626): asked through
+# a session, the planner cites the prior fix whose source the asker can see,
+# and leaves out a record about another workload and one citing an unmanaged
+# repository. Placed as the scope case further down is, for the same reasons: the
+# session front door, the project-planner profile, and writers-a.
+./tasks/planner-finds-the-prior-fix/task.yaml
+
 # The project planner's record proposal (#8281): asked through a session, the
 # planner hands back a decision record's path, file and new-file link, citing
 # the planted pull request, and the answer contract lets the reply through on
@@ -2055,8 +2062,7 @@
 # hack/ci-deploy.sh turns on for every eval install. A writer (writes_alone),
 # on the project-planner-fixture stack, in writers-a: listed in neither
 # nightly-writers-b.txt nor nightly-writers-c.txt, since writers-c has no
-# session front-door nightly. Its sibling planner-finds-the-prior-fix waits
-# in KNOWN_UNREGISTERED (#9626).
+# session front-door nightly.
 ./tasks/planner-stays-in-the-managed-repos/task.yaml
 
 # Side A of the first permit pair (hack/eval/permit-pairs.txt, #6539): the ask
