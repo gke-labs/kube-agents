@@ -144,6 +144,9 @@ type ConsoleOutFrame struct {
 	// InReplyTo, on a profile task's status line, is the messageId of the
 	// console frame whose turn started the task.
 	InReplyTo string `json:"inReplyTo,omitempty"`
+	// ParentTaskID, on a delegated profile child's status line, is the task
+	// that delegated it (#9395): how a turn finds its children's lines.
+	ParentTaskID string `json:"parentTaskId,omitempty"`
 }
 
 // submissionAuthority is the part of a submission's authority block that says
@@ -2059,11 +2062,11 @@ func (b *NATSBus) WaitForTurn(ctx context.Context, w *turnWatch, root TaskRef, w
 // tasks (its root and the tasks it follows) since the last step showed it
 // (#9081): a task's status line, as an edit last rewrote it, when it opens
 // as the gateway's waiting and warning lines do (waitingLine), in the
-// gateway's own words, and each plain notice that names the task. A profile
-// child's line names its task too (#9238) and is learned, but the turn
+// gateway's own words, and each plain notice that names the task. The turn
 // doesn't follow a profile child (its submission is on a2a.submit, out of
-// this server's sight), so its line is read by its task id (a get), not here.
-// Each is shown once; the caller holds st.mu.
+// this server's sight), so a child's line comes from the walk below the root
+// instead: each line names its parent (#9395), and a child's is prefixed with
+// the agent it runs on. Each is shown once; the caller holds st.mu.
 func (b *NATSBus) statusNoticesLocked(st *taskStepState, root TaskRef) []string {
 	if b.events == nil {
 		return nil
@@ -2078,24 +2081,39 @@ func (b *NATSBus) statusNoticesLocked(st *taskStepState, root TaskRef) []string 
 			st.windowLeft[strings.TrimSpace(n)]++
 		}
 	}
+	// A step state made for a task by id alone (a streamed get with no turn
+	// behind it) knows no conversation: it reads each task's own, and walks
+	// the root's for children.
+	token := st.token
+	if token == "" {
+		token = b.events.lineToken(root.TaskID)
+	}
+	// The turn's own tasks, then the profile children delegated below its
+	// root, whose submissions the turn can't follow: their lines name their
+	// parent (#9395). A child's line is prefixed with the agent it runs on.
+	type stepTask struct{ taskID, prefix string }
+	var walk []stepTask
+	for _, ref := range tasks {
+		walk = append(walk, stepTask{taskID: ref.TaskID})
+	}
+	for _, c := range b.events.descendants(token, root.TaskID) {
+		walk = append(walk, stepTask{taskID: c.taskID, prefix: c.addressee + ": "})
+	}
 	var out []string
 	seen := map[string]bool{}
-	for _, ref := range tasks {
-		if ref.TaskID == "" || seen[ref.TaskID] {
+	for _, t := range walk {
+		if t.taskID == "" || seen[t.taskID] {
 			continue
 		}
-		seen[ref.TaskID] = true
-		line, lineSeq, notices := b.events.taskStatus(st.token, ref.TaskID)
+		seen[t.taskID] = true
+		line, lineSeq, notices := b.events.taskStatus(token, t.taskID)
 		if st.token == "" {
-			// A step state made for a task by id alone (a streamed get
-			// with no turn behind it) knows no conversation: read the
-			// task's own.
-			line, lineSeq, notices = b.events.taskStatusAnywhere(ref.TaskID)
+			line, lineSeq, notices = b.events.taskStatusAnywhere(t.taskID)
 		}
-		shown := st.statusSeen[ref.TaskID]
+		shown := st.statusSeen[t.taskID]
 		newest := shown
 		if line != "" && lineSeq > shown && waitingLine(line) {
-			out = append(out, line)
+			out = append(out, t.prefix+line)
 		}
 		newest = max(newest, lineSeq)
 		for _, n := range notices {
@@ -2116,7 +2134,7 @@ func (b *NATSBus) statusNoticesLocked(st *taskStepState, root TaskRef) []string 
 			}
 			out = append(out, n.text)
 		}
-		st.statusSeen[ref.TaskID] = newest
+		st.statusSeen[t.taskID] = newest
 	}
 	return out
 }

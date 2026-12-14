@@ -3,6 +3,7 @@ package mcp
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -663,4 +664,103 @@ func TestANotStartedTasksGetSaysSo(t *testing.T) {
 		t.Fatalf("answer %q doesn't open as a not-started task in the running-task shape", got)
 	}
 	mustNotContain(t, got, "**queued**", "read it again")
+}
+
+// parentLineFrame is a delegated child's first frame from a gateway that
+// names its parent (#9395).
+func parentLineFrame(msgID, taskID, addressee, parent string) ConsoleOutFrame {
+	return ConsoleOutFrame{MessageID: msgID, Text: "⏳ submitted…", TaskID: taskID, Addressee: addressee, ParentTaskID: parent}
+}
+
+func childIDs(cs []childLine) []string {
+	var ids []string
+	for _, c := range cs {
+		ids = append(ids, fmt.Sprintf("%s@%d", c.taskID, c.depth))
+	}
+	return ids
+}
+
+// A turn's descendants are found from its root down through the lines that
+// name a parent: a child and a grandchild, nearest first. Another turn's
+// child, a line that names no parent (an older gateway's), and a turn's own
+// line are never among them (#9395).
+func TestATurnsDescendantsAreWalkedFromItsRoot(t *testing.T) {
+	e := statusEvents(t, "tok")
+	put(e, "tok", lineFrame("line-root", "task-root", "⏳ submitted…"))
+	put(e, "tok", parentLineFrame("line-c1", "task-c1", "prod-east", "task-root"))
+	put(e, "tok", parentLineFrame("line-g1", "task-g1", "prod-west", "task-c1"))
+	put(e, "tok", lineFrame("line-other", "task-other", "⏳ submitted…"))
+	put(e, "tok", parentLineFrame("line-oc", "task-oc", "prod-east", "task-other"))
+	put(e, "tok", childLineFrame("line-old", "task-old", "⏳ submitted…"))
+	got := childIDs(e.descendants("tok", "task-root"))
+	if want := []string{"task-c1@1", "task-g1@2"}; !slices.Equal(got, want) {
+		t.Fatalf("descendants = %q, want %q", got, want)
+	}
+	if got := childIDs(e.descendants("other-tok", "task-root")); len(got) != 0 {
+		t.Fatalf("another conversation's walk found %q", got)
+	}
+}
+
+// The walk stops at maxChildLineDepth, and a cycle in what frames claim ends
+// it rather than looping.
+func TestTheDescendantWalkIsBounded(t *testing.T) {
+	e := statusEvents(t, "tok")
+	parent := "task-root"
+	for i := 1; i <= maxChildLineDepth+2; i++ {
+		id := fmt.Sprintf("task-d%02d", i)
+		put(e, "tok", parentLineFrame("line-"+id, id, "prod-east", parent))
+		parent = id
+	}
+	got := e.descendants("tok", "task-root")
+	if len(got) != maxChildLineDepth || got[len(got)-1].depth != maxChildLineDepth {
+		t.Fatalf("walk found %d tasks to depth %d, want %d", len(got), got[len(got)-1].depth, maxChildLineDepth)
+	}
+	c := statusEvents(t, "cyc")
+	put(c, "cyc", parentLineFrame("line-a", "task-a", "prod-east", "task-b"))
+	put(c, "cyc", parentLineFrame("line-b", "task-b", "prod-east", "task-a"))
+	if got := childIDs(c.descendants("cyc", "task-a")); !slices.Equal(got, []string{"task-b@1"}) {
+		t.Fatalf("a cycle walked to %q, want task-b once", got)
+	}
+}
+
+// A step shows a waiting descendant's line once, prefixed with the agent it
+// runs on, a grandchild's too; a working line isn't shown, and a line from an
+// older gateway, which names no parent, shows on no step (#9395).
+func TestAStepShowsAWaitingDescendantsLineWithItsAgent(t *testing.T) {
+	e := statusEvents(t, "tok")
+	b := &NATSBus{events: e}
+	root := TaskRef{Addressee: "cluster", TaskID: "task-root"}
+	put(e, "tok", lineFrame("line-root", "task-root", "⏳ submitted…"))
+	put(e, "tok", parentLineFrame("line-c1", "task-c1", "prod-east", "task-root"))
+	put(e, "tok", ConsoleOutFrame{MessageID: "line-c1", Text: "⏳ queued c1", Edit: true})
+	put(e, "tok", parentLineFrame("line-g1", "task-g1", "prod-west", "task-c1"))
+	put(e, "tok", ConsoleOutFrame{MessageID: "line-g1", Text: "⚠️ didn't start g1", Edit: true})
+	put(e, "tok", parentLineFrame("line-c2", "task-c2", "prod-north", "task-root"))
+	put(e, "tok", ConsoleOutFrame{MessageID: "line-c2", Text: "🔄 working c2", Edit: true})
+	put(e, "tok", childLineFrame("line-old", "task-old", "⏳ submitted…"))
+	put(e, "tok", ConsoleOutFrame{MessageID: "line-old", Text: "⏳ queued old", Edit: true})
+	st := &taskStepState{token: "tok"}
+	got := b.statusNoticesLocked(st, root)
+	if want := []string{"prod-east: ⏳ queued c1", "prod-west: ⚠️ didn't start g1"}; !slices.Equal(got, want) {
+		t.Fatalf("step notices = %q, want %q", got, want)
+	}
+	if again := b.statusNoticesLocked(st, root); len(again) != 0 {
+		t.Fatalf("a second step repeated %q", again)
+	}
+	put(e, "tok", ConsoleOutFrame{MessageID: "line-c1", Text: "⏳ still queued c1", Edit: true})
+	if got := b.statusNoticesLocked(st, root); !slices.Equal(got, []string{"prod-east: ⏳ still queued c1"}) {
+		t.Fatalf("after an edit, step notices = %q, want the edit once", got)
+	}
+}
+
+// A line whose first frame names a turn (InReplyTo) is that turn's own,
+// whatever parent it also claims: it is never taken for a child.
+func TestATurnsOwnLineIsNeverAChild(t *testing.T) {
+	e := statusEvents(t, "tok")
+	f := lineFrame("line-x", "task-x", "⏳ submitted…")
+	f.ParentTaskID = "task-root"
+	put(e, "tok", f)
+	if got := e.descendants("tok", "task-root"); len(got) != 0 {
+		t.Fatalf("a turn's own line was walked as a child: %q", childIDs(got))
+	}
 }

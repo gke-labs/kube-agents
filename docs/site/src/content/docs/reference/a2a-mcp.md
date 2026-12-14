@@ -49,7 +49,7 @@ A step's gateway notices also carry what the gateway has since written about the
 
 A plain `get` of such a task that is still waiting adds its line, quoted, on every call. A plain `get` of a task with nothing on its stream yet answers in plain text with the line quoted. Its header says **queued** for a ⏳ line and **not started** for a ⚠️ one. A streamed `get` of a task whose turn was sent streamed answers with a step, which carries the line once per edit. A streamed `get` of any other task with nothing on its stream answers as a plain `get` does. A working or done line repeats the steps and isn't shown.
 
-A delegated profile task's line is kept too, and a `get` of that task shows it the same way; the turn's steps don't, since the turn doesn't follow a profile child.
+A delegated profile task's line is kept too, and a `get` of that task shows it the same way. A turn's steps also show a waiting child's or grandchild's line once per edit, prefixed with the profile it runs on. The line names the task that delegated it, which is how the turn finds it.
 
 A streamed `get` can re-read a finished turn that delegated, outside the stream that sent it. With no live watch of its chain, it settles at once. It returns the root's own answer and a note that the delegated tasks were not followed.
 

@@ -208,7 +208,11 @@ type statusLine struct {
 	// delegated child's (#9238). A full log drops a child's line before a
 	// turn's own, once the log holds no line an edit moved past waiting.
 	child bool
-	seq   uint64
+	// parent is the task a child's first frame names as the one that
+	// delegated it (ParentTaskID, #9395), "" when it names none: a turn's
+	// own line, or a line from a gateway that predates the field.
+	parent string
+	seq    uint64
 }
 
 // lateNotice is one plain notice heard on the conversation, with its seq.
@@ -487,8 +491,12 @@ func (e *Events) noteNoticeLocked(l *eventLog, f ConsoleOutFrame) {
 	case f.Edit, at >= 0:
 	case lib.ValidSubjectToken(f.TaskID) && lib.ValidSubjectToken(f.Addressee):
 		e.statusSeq++
+		parent := ""
+		if f.InReplyTo == "" && lib.ValidSubjectToken(f.ParentTaskID) {
+			parent = f.ParentTaskID
+		}
 		e.keepLineLocked(l, statusLine{messageID: f.MessageID, taskID: f.TaskID, addressee: f.Addressee, text: text,
-			child: f.InReplyTo == "", seq: e.statusSeq})
+			child: f.InReplyTo == "", parent: parent, seq: e.statusSeq})
 	case !strings.Contains(text, taskIDPrefix):
 		// A notice that names no task can't be read by task id
 		// (taskStatus), so it isn't kept: a turn's "⏳ submitted…" and the
@@ -564,19 +572,7 @@ func statusSize(sl statusLine) int {
 // by id may not know its conversation. Only a log with a line for the task
 // answers, so another conversation's notices never come with it.
 func (e *Events) taskStatusAnywhere(taskID string) (line string, lineSeq uint64, notices []lateNotice) {
-	if e == nil || taskID == "" {
-		return "", 0, nil
-	}
-	e.mu.Lock()
-	var token string
-	for t, l := range e.logs {
-		for _, sl := range l.lines {
-			if sl.taskID == taskID {
-				token = t
-			}
-		}
-	}
-	e.mu.Unlock()
+	token := e.lineToken(taskID)
 	if token == "" {
 		return "", 0, nil
 	}
@@ -592,6 +588,73 @@ func (e *Events) StatusCursor() uint64 {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.statusSeq
+}
+
+// maxChildLineDepth bounds how far below a turn's task descendants walks: a
+// child is depth 1, its child depth 2. The gateway's own delegation depth
+// defaults to 3; this leaves room for an install that raises it, and the
+// conversation's line cap bounds the walk besides.
+const maxChildLineDepth = 8
+
+// childLine is one delegated task found below a turn's task: its id, the
+// profile it runs on, and how far below the root it is.
+type childLine struct {
+	taskID, addressee string
+	depth             int
+}
+
+// descendants are the tasks conversation token's log knows to be delegated
+// below root, nearest first, each from a line whose first frame named its
+// parent (ParentTaskID, #9395): root's children, then theirs, to
+// maxChildLineDepth. Only lines in the same conversation are walked, and only
+// from root down, so another turn's children never appear. A task seen once
+// isn't walked again, so a cycle in what frames claimed ends the walk.
+func (e *Events) descendants(token, root string) []childLine {
+	if e == nil || root == "" {
+		return nil
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	l := e.logs[token]
+	if l == nil {
+		return nil
+	}
+	var out []childLine
+	seen := map[string]bool{root: true}
+	frontier := []string{root}
+	for depth := 1; depth <= maxChildLineDepth && len(frontier) > 0; depth++ {
+		var next []string
+		for _, parent := range frontier {
+			for _, sl := range l.lines {
+				if sl.parent != parent || seen[sl.taskID] {
+					continue
+				}
+				seen[sl.taskID] = true
+				out = append(out, childLine{taskID: sl.taskID, addressee: sl.addressee, depth: depth})
+				next = append(next, sl.taskID)
+			}
+		}
+		frontier = next
+	}
+	return out
+}
+
+// lineToken is the conversation whose log holds taskID's status line, or ""
+// when no log does.
+func (e *Events) lineToken(taskID string) string {
+	if e == nil || taskID == "" {
+		return ""
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for t, l := range e.logs {
+		for _, sl := range l.lines {
+			if sl.taskID == taskID {
+				return t
+			}
+		}
+	}
+	return ""
 }
 
 // taskStatus is what conversation token's log holds for taskID: its status
