@@ -95,9 +95,6 @@ func TestGluedAuthorizationOnlyAddsToJoinedJWTs(t *testing.T) {
 	glue := []string{"", "-", "_", "Q", "ghp_" + body(14), "AKIA" + strings.ToUpper(body(16)) + "zz", "ya29." + body(20)}
 	tails := []string{"", " end", "password=hunter2SYNTH", "Password : hunter2SYNTH", "-password is hunter2SYNTH", "s3://AKID:hunter2SYNTH@b/x", "authorization: Bearer " + body(30), "\n"}
 	asBefore := func(s string) string {
-		saved := lastStepPieceRuns
-		lastStepPieceRuns = []pieceRun{{jwtPartByte, false}}
-		defer func() { lastStepPieceRuns = saved }()
 		return scrubJoinedJWTsLast(scrubInlineTo(s, nil), lastStepTexts{parts: jwtJoinedParts(s)})
 	}
 	for i := 0; i < 5000; i++ {
@@ -178,5 +175,34 @@ func TestGluedAuthorizationShortCredentialLeavesJWTPiecesWhole(t *testing.T) {
 	got := redactLastStep("x ."+strings.Repeat("D", 10)+Redacted+" end", lastStepTexts{parts: []string{strings.Repeat("D", 10) + "AKIAzz"}, creds: []string{"Zq7SyX"}})
 	if want := "x ." + Redacted + " end"; got != want {
 		t.Errorf("redactLastStep = %q, want %q", got, want)
+	}
+}
+
+// A credential's piece is found however many separators stand before it,
+// and the piece finder returns the longest prefix a text ends with and the
+// longest suffix a text starts with.
+func TestGluedAuthorizationPieceFinder(t *testing.T) {
+	cred := "a=b:c=d:e=f:g=h:i=j:k=l:Zq7SynthTail"
+	in := "x=" + cred[:30] + Redacted + " end"
+	if got, want := redactLastStep(in, lastStepTexts{creds: []string{cred}}), "x="+Redacted+" end"; got != want {
+		t.Errorf("redactLastStep(%q) = %q, want %q", in, got, want)
+	}
+	f := newCredentialPieceFinder("abcabd")
+	for _, tc := range []struct {
+		text       string
+		head, tail int
+	}{
+		{"xxabcab", 5, 0},
+		{"abcabd", 6, 6},
+		{"abdzz", 0, 3},
+		{"cabdzz", 0, 4},
+		{"zzz", 0, 0},
+	} {
+		if got := f.headEndingAt(tc.text, 0, len(tc.text)); got != tc.head {
+			t.Errorf("headEndingAt(%q) = %d, want %d", tc.text, got, tc.head)
+		}
+		if got := f.tailStartingAt(tc.text, 0, len(tc.text)); got != tc.tail {
+			t.Errorf("tailStartingAt(%q) = %d, want %d", tc.text, got, tc.tail)
+		}
 	}
 }

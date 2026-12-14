@@ -3527,10 +3527,6 @@ const (
 	// ordinary word can hold. A shorter part is still taken into a marker it
 	// stands against (redactPartPiecesAtMarkers).
 	jwtPartMinWhole = 8
-	// lastStepPieceStarts bounds how many starts redactPartPiecesAtMarkers
-	// tries in a credential's run by a marker: its start and the places
-	// after a separator.
-	lastStepPieceStarts = 8
 )
 
 // jwtJoinedParts returns the three parts of every JWT joined onto a match
@@ -3621,7 +3617,6 @@ func redactLastStep(s string, t lastStepTexts) string {
 		}
 	}
 	whole = append(whole, t.creds...)
-	parts := append(append([]string(nil), t.parts...), t.creds...)
 	trie := newValueTrie(whole)
 	var sb strings.Builder
 	// Text between markers is read on its own, so a part that is also a
@@ -3640,18 +3635,17 @@ func redactLastStep(s string, t lastStepTexts) string {
 		}
 		rest = tail
 	}
-	longest := 0
-	for _, c := range t.creds {
-		longest = max(longest, len(c))
-	}
-	return redactPartPiecesAtMarkers(sb.String(), parts, longest)
+	return redactPartPiecesAtMarkers(sb.String(), t.parts, t.creds)
 }
 
-// redactPartPiecesAtMarkers takes into each marker in s the run before it
-// when the run starts one of parts, and the run after it when the run ends
-// one: a run of a credential's bytes (lastStepPieceByte), or else of a JWT
-// part's (jwtPartByte).
-func redactPartPiecesAtMarkers(s string, parts []string, credMax int) string {
+// redactPartPiecesAtMarkers takes into each marker in s the text before it
+// that starts one of parts or creds, and the text after it that ends one,
+// the longest of each. A part's piece is a run of JWT part bytes
+// (jwtPartByte) that starts a part before the marker, or ends one after it.
+// A credential's piece is the longest prefix of a credential that ends at
+// the marker, and the longest suffix of one that starts after it, read over
+// the credential's own length (credentialPieceFinder).
+func redactPartPiecesAtMarkers(s string, parts, creds []string) string {
 	if !strings.Contains(s, Redacted) {
 		return s
 	}
@@ -3661,6 +3655,10 @@ func redactPartPiecesAtMarkers(s string, parts []string, credMax int) string {
 		rev[i] = reverseString(p)
 	}
 	tails := newValueTrie(rev)
+	finders := make([]credentialPieceFinder, len(creds))
+	for i, c := range creds {
+		finders[i] = newCredentialPieceFinder(c)
+	}
 	var sb strings.Builder
 	last := 0
 	for i := 0; i < len(s); {
@@ -3669,57 +3667,33 @@ func redactPartPiecesAtMarkers(s string, parts []string, credMax int) string {
 			break
 		}
 		at := i + j
-		// The run before the marker that starts a part: read over the bytes
-		// a credential holds, else over a JWT part's alone.
 		from := at
-	runs:
-		for _, run := range lastStepPieceRuns {
-			if run.credMax && credMax == 0 {
-				continue
-			}
-			bound := run.bound(credMax)
-			f := at
-			for f > last && (bound == 0 || f > at-bound) && run.in(s[f-1]) {
-				f--
-			}
-			// A run the bound cut short has no start of its own there.
-			cutShort := f > last && run.in(s[f-1])
-			// A credential starts after its key's separator, which the run
-			// of its bytes takes in: try the run's start and the places after
-			// a = or : in it, the longest first, at most lastStepPieceStarts
-			// of them.
-			tries := 0
-			for p := f; p < at && tries < lastStepPieceStarts; p++ {
-				if (p == f && !cutShort) || (p > f && (s[p-1] == '=' || s[p-1] == ':')) {
-					tries++
-					if heads.hasPrefix(s[p:at]) {
-						from = p
-						break runs
-					}
-				}
+		f := at
+		for f > last && jwtPartByte(s[f-1]) {
+			f--
+		}
+		if f < at && heads.hasPrefix(s[f:at]) {
+			from = f
+		}
+		for _, cf := range finders {
+			if k := cf.headEndingAt(s, max(last, at-len(cf.cred)), at); k > 0 {
+				from = min(from, at-k)
 			}
 		}
 		sb.WriteString(s[last:from])
 		after := at + len(Redacted)
 		sb.WriteString(Redacted)
-		// And the run after it that ends a part, likewise.
 		last = after
-		for _, run := range lastStepPieceRuns {
-			if run.credMax && credMax == 0 {
-				continue
-			}
-			bound := run.bound(credMax)
-			to := after
-			for to < len(s) && (bound == 0 || to < after+bound) && run.in(s[to]) {
-				to++
-			}
-			// A run the bound cut short has no end of its own there.
-			if to < len(s) && run.in(s[to]) {
-				continue
-			}
-			if to > after && tails.hasPrefix(reverseString(s[after:to])) {
-				last = to
-				break
+		to := after
+		for to < len(s) && jwtPartByte(s[to]) {
+			to++
+		}
+		if to > after && tails.hasPrefix(reverseString(s[after:to])) {
+			last = to
+		}
+		for _, cf := range finders {
+			if k := cf.tailStartingAt(s, after, min(len(s), after+len(cf.cred))); k > 0 {
+				last = max(last, after+k)
 			}
 		}
 		i = last
@@ -3731,34 +3705,66 @@ func redactPartPiecesAtMarkers(s string, parts []string, credMax int) string {
 	return sb.String()
 }
 
-// lastStepPieceRuns are the runs redactPartPiecesAtMarkers reads for a
-// piece, in order: a credential's bytes (read no further than the longest
-// credential), then a JWT part's. The tests read the JWT part's alone, as
-// before #9536, to check this only adds.
-var lastStepPieceRuns = []pieceRun{{lastStepPieceByte, true}, {jwtPartByte, false}}
-
-// pieceRun is a run redactPartPiecesAtMarkers reads: the bytes it takes, and
-// whether it reads no further than the longest credential, which no piece of
-// one is longer than.
-type pieceRun struct {
-	in      func(byte) bool
-	credMax bool
+// credentialPieceFinder finds the pieces of one credential by a marker: the
+// longest prefix of it that a text ends with, and the longest suffix of it
+// that a text starts with, each in one pass over the text (Knuth-Morris-
+// Pratt, over the credential and over it reversed).
+type credentialPieceFinder struct {
+	cred, rev         string
+	credFail, revFail []int
 }
 
-// bound is how far the run reads from a marker, 0 for no bound: a
-// credential run reads as far as the longest credential.
-func (r pieceRun) bound(credMax int) int {
-	if !r.credMax {
-		return 0
+func newCredentialPieceFinder(c string) credentialPieceFinder {
+	r := reverseString(c)
+	return credentialPieceFinder{cred: c, rev: r, credFail: kmpFailure(c), revFail: kmpFailure(r)}
+}
+
+// headEndingAt is the length of the longest prefix of the credential that
+// s[lo:hi] ends with.
+func (f credentialPieceFinder) headEndingAt(s string, lo, hi int) int {
+	q := 0
+	for i := lo; i < hi; i++ {
+		q = kmpStep(f.cred, f.credFail, q, s[i])
 	}
-	return credMax
+	return q
 }
 
-// lastStepPieceByte says whether c can stand in a credential the last step
-// redacts (gluedAuthorizationPattern's credential): not a blank, a quote, a
-// marker's bracket or punctuation that ends a value.
-func lastStepPieceByte(c byte) bool {
-	return c > ' ' && c != '"' && c != '\'' && c != '`' && c != ',' && c != ';' && c != ')' && c != ']' && c != '}' && c != '>' && c != '|' && c != '[' && c != '\\'
+// tailStartingAt is the length of the longest suffix of the credential that
+// s[lo:hi] starts with: read backwards from hi, the longest prefix of the
+// reversed credential the reversed text ends with.
+func (f credentialPieceFinder) tailStartingAt(s string, lo, hi int) int {
+	q := 0
+	for i := hi - 1; i >= lo; i-- {
+		q = kmpStep(f.rev, f.revFail, q, s[i])
+	}
+	return q
+}
+
+// kmpFailure is p's Knuth-Morris-Pratt failure function: for each prefix,
+// the length of its longest proper prefix that is also its suffix.
+func kmpFailure(p string) []int {
+	fail := make([]int, len(p))
+	for i, k := 1, 0; i < len(p); i++ {
+		for k > 0 && p[i] != p[k] {
+			k = fail[k-1]
+		}
+		if p[i] == p[k] {
+			k++
+		}
+		fail[i] = k
+	}
+	return fail
+}
+
+// kmpStep moves the matched prefix length q of p over the next byte c.
+func kmpStep(p string, fail []int, q int, c byte) int {
+	for q > 0 && (q == len(p) || p[q] != c) {
+		q = fail[q-1]
+	}
+	if q < len(p) && p[q] == c {
+		q++
+	}
+	return q
 }
 
 // jwtPartByte says whether c can stand in a JWT part.
