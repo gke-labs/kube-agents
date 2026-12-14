@@ -2,8 +2,9 @@ name: Image Pin Report
 
 # Each week, list each third-party and build-time pin of images.json with its
 # age, a newer tag upstream and a tag that has a new digest, and name the pins
-# that are due for a refresh. `scripts/image_pin_report.py` holds the rules;
-# the report is the job summary.
+# that are due for a refresh: older than the cadence with something newer
+# upstream, or a build-time pin whose tag has a new digest, at any age.
+# `scripts/image_pin_report.py` holds the rules; the report is the job summary.
 #
 # The report is not a gate. It changes no pin and opens no pull request. An
 # old pin does not make it red, and a registry read that fails shows as "not

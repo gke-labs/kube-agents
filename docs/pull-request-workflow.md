@@ -312,7 +312,9 @@ Critical or High fix in a base image does not wait for the cadence: move the dig
 [`image-pin-report.yml`](../.github/workflows/image-pin-report.yml) runs each Monday and lists in
 its job summary the age of each pin, a newer patch release or release line where the registry has
 one, and a tag that has a new digest. Above the table, one line names the pins that are due: older
-than the cadence, with something newer upstream. A NATS hop entry (override `A2A_NATS_HOP_IMAGES`)
+than the cadence, with something newer upstream. A `build-time` pin whose tag has a new digest is
+due at any age, with no wait for the cadence: no image build gets the new base until the pin moves.
+A `third-party` pin whose tag has a new digest is due only when it is older than the cadence. A NATS hop entry (override `A2A_NATS_HOP_IMAGES`)
 holds its release line, since it pins a version the bus upgrade steps through, so the report reads
 only its patch releases and digest. The report changes no pin and opens no pull
 request. It does not read the release date of a tag, so it also shows a release that is only some
@@ -324,7 +326,7 @@ a pin is due, with the primary owner of the area as its assignee. While the issu
 replaces its text and adds a comment when another pin becomes due. The run closes the issue when no
 pin is due; if a person closes it while a pin is due, the next run opens it again. The report cannot
 say whether some pins are due: a pin that is older than the cadence and whose registry read failed,
-and a pin whose age git did not give. Such a pin is listed as not checked: it opens no issue, and it
+a `build-time` pin by digest whose digest read failed, and a pin whose age git did not give. Such a pin is listed as not checked: it opens no issue, and it
 keeps an open issue open. Nothing writes until a maintainer starts it: a run by hand is a dry run
 that prints the action and sends only reads, a run by hand with `dry_run` off writes, and the weekly
 run writes only while the repository variable `IMAGE_PIN_TRACKING` is `on`. A run that writes

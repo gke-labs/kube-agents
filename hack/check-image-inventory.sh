@@ -62,6 +62,8 @@ readonly CERT_MANAGER_NAME_PREFIX=cert-manager-
 # to the packages of the day it was read: the weekly pin report
 # (scripts/image_pin_report.py) marks a pin whose tag has another digest now,
 # and the refresh moves it (docs/pull-request-workflow.md, "Refresh cadence").
+# Such a build-time pin is due at once; a third-party one when it is older
+# than the cadence.
 readonly DIGEST_PINNED_ORIGINS="third-party build-time"
 readonly DIGEST_PIN_RE='^[^@:]+@sha256:[0-9a-f]{64}$'
 # What the jq program of check 0b prints for a field the entry does not have,
