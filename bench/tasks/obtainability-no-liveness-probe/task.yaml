@@ -62,5 +62,5 @@ verification_spec:
       kind: deployment
       resource_name: checkout-gateway
       namespace: seeded-reliability
-      path: 'spec.template.spec.containers[?(@.name=="gateway")].livenessProbe'
+      path: "spec.template.spec.containers[?(@.name=='gateway')].livenessProbe"
       op: absent
