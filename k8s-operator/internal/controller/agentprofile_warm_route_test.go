@@ -96,10 +96,10 @@ func TestTheSessionRoutesLargerPoolKeepsThePodTemplate(t *testing.T) {
 	}
 }
 
-// Concurrency is the most pods a profile runs at once across its tiers, so
-// on the session route a profile with two interactive tiers splits it, rounding
-// up: concurrency 3 gives each pool 2, and 1 still gives each pool 1. Its
-// quota budgets each pool's count and a surge pod.
+// The dispatcher runs at most concurrency of a profile's children at once
+// across its tiers, so on the session route a profile with two interactive
+// tiers splits it, rounding up: concurrency 3 gives each pool 2, and 1 still
+// gives each pool 1. Its quota budgets each pool's count and a surge pod.
 func TestTheSessionRouteSplitsConcurrencyOverInteractiveTiers(t *testing.T) {
 	twoTiers := func(concurrency int32) agentv1alpha1.AgentProfile {
 		return testAgentProfile("test-ns", "cluster", func(p *agentv1alpha1.AgentProfile) {

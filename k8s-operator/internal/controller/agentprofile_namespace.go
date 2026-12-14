@@ -171,11 +171,12 @@ func resolveProfileAcceptTimeoutSeconds(agent *agentv1alpha1.PlatformAgent) int 
 // its concurrency (gke-labs/kube-agents#7014): every session pod hands its
 // reads to a profile as children, which run only on those pools, so a pool of
 // one serialises them all while the dispatcher would run concurrency of them.
-// Concurrency is the most pods the profile runs at once across its tiers, so
-// it is split over the interactive tiers, rounding up, at least one each. It
-// is held to the ceiling, which caps the tasks a pool could serve, and to
-// warmReplicas' own maximum. The bound is per profile: idle pools of several
-// profiles may together exceed the ceiling, each sized for its own burst. Any
+// The dispatcher runs at most concurrency of the profile's children at once
+// across its tiers (its top-level tasks share the same pods), so it is split
+// over the interactive tiers, rounding up, at least one each. It is held to
+// the ceiling, which caps the tasks a pool could serve, and to warmReplicas'
+// own maximum. The bound is per profile: idle pools of several profiles may
+// together exceed the ceiling, each sized for its own burst. Any
 // other route keeps DefaultProfileWarmReplicas, so it renders as before.
 func resolveProfileWarmReplicas(agent *agentv1alpha1.PlatformAgent, profile *agentv1alpha1.AgentProfile) int {
 	if t := profileTuning(agent); t != nil && t.WarmReplicas != nil {
