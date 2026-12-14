@@ -537,8 +537,30 @@ MUTATIONS: list[Mutation] = [
         ('        if unlisted:\n            raise ValueError(\n',
          '        if False:\n            raise ValueError(\n'),
         "test_A3_the_import_checks_refuse_a_table_that_widens_the_profile_role",
-        "let snapshot or capabilities into the profile and MCP verb sets, "
-        "since both are reads",
+        "let snapshot into the profile verb set, and snapshot or capabilities "
+        "into the MCP one, since both are reads",
+    ),
+    Mutation(
+        "A3-profile-ungated-verb-needs-no-hold",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    if unheld:\n        raise ValueError(\n',
+         '    if False:\n        raise ValueError(\n'),
+        "test_A3_the_import_checks_refuse_a_table_that_widens_the_profile_role",
+        "stop asking at import whether vcs_verb_asks_managed_list says yes "
+        "for an ungated verb of the profile set, since the dispatch has its "
+        "own row -- capabilities can then be in the profile set after the "
+        "function says no",
+    ),
+    Mutation(
+        "A3-profile-capabilities-skips-the-managed-list",
+        "agents/platform/scripts/credential_proxy.py",
+        ('                resolves = vcs_verb_asks_managed_list(role, verb) and outside is None\n',
+         '                resolves = verb not in vcs_broker.UNGATED_VERBS and outside is None\n'),
+        "test_A3_a_profile_callers_capabilities_is_held_to_the_managed_list",
+        "decide the resolve from the ungated set alone again, as the dispatch "
+        "did before, since capabilities spends no credential -- with the verb "
+        "in the profile set, a profile task then learns what the install "
+        "serves for any repository the registry knows",
     ),
     Mutation(
         "A3-route-roles-as-a-string",
@@ -557,6 +579,41 @@ MUTATIONS: list[Mutation] = [
         "test_A3_the_handler_asks_the_role_table_and_the_task_gate_for_a_profile_caller",
         "answer a refused task credential and carry on with the request as a "
         "caller with no task, so a stale credential degrades instead of failing",
+    ),
+    Mutation(
+        "A3-unattended-permit-on-a-label-text-forge",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if forge.text_sets_labels is not False:\n", "    if False:\n"),
+        "test_A3_the_forge_rule_refuses_the_unattended_write_permit_where_text_can_set_a_label",
+        "drop the label question from the forge rule of the unattended permit, "
+        "as a rule would that takes each adapter of the image for the same kind "
+        "of forge",
+    ),
+    Mutation(
+        "A3-unattended-permit-with-a-label-answer-that-is-no-plain-no",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if forge.text_sets_labels is not False:\n", "    if forge.text_sets_labels:\n"),
+        "test_A3_the_forge_rule_refuses_the_unattended_write_permit_where_text_can_set_a_label",
+        "read the label answer of a forge for its truth, the usual form of such "
+        "a test. An adapter whose answer is absent or empty then passes as one "
+        "that says no",
+    ),
+    Mutation(
+        "A3-unattended-permit-for-an-unknown-forge-kind",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if type(forge) not in providers.AVAILABLE:\n", "    if False:\n"),
+        "test_A3_the_forge_rule_refuses_the_unattended_write_permit_for_a_forge_kind_it_does_not_know",
+        "leave the kind of the forge to the label question alone. A stub for a "
+        "host with no credential has the base class's answer to it, and passes",
+    ),
+    Mutation(
+        "A3-unattended-permit-for-a-subclass-of-a-known-forge",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if type(forge) not in providers.AVAILABLE:\n", "    if not isinstance(forge, providers.AVAILABLE):\n"),
+        "test_A3_the_forge_rule_refuses_the_unattended_write_permit_for_a_forge_kind_it_does_not_know",
+        "test the forge with isinstance, the usual form of a class test. A "
+        "subclass of an adapter then counts as the adapter, with its own answer "
+        "to the label question",
     ),
     Mutation(
         "A3-task-credential-key-untrusted",
@@ -2182,11 +2239,48 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-serial-port-read-of-an-excluded-node",
         "agents/platform/scripts/cluster_metadata_scope.py",
-        ("        if re.match(pattern, name):\n",
-         "        if False:\n"),
+        ("    if re.match(pattern, name):\n",
+         "    if False:\n"),
         "test_A3_a_serial_port_read_of_an_excluded_clusters_node_is_refused",
         "let the serial port read through, so the agent reads an excluded "
-        "cluster's node console directly instead of through Logging",
+        "cluster's node console directly instead of through Logging. NOISY by "
+        "construction: the node describes share the check",
+    ),
+    Mutation(
+        "A3-node-describe-of-an-excluded-node",
+        "agents/platform/scripts/cluster_metadata_scope.py",
+        ("    for describe in NODE_DESCRIBES:\n",
+         "    for describe in ():\n"),
+        "test_A3_a_describe_of_an_excluded_clusters_node_disk_or_group_is_refused",
+        "let a describe of an excluded cluster's node, boot disk or instance "
+        "group through",
+    ),
+    Mutation(
+        "A3-serial-port-read-by-id-passes",
+        "agents/platform/scripts/cluster_metadata_scope.py",
+        ("            ids_pass=False,\n",
+         "            ids_pass=True,\n"),
+        "test_A3_a_serial_port_read_of_an_excluded_clusters_node_is_refused",
+        "let a serial port read by numeric id through, as a describe by id is, "
+        "though the port's text is the node's own log",
+    ),
+    Mutation(
+        "A3-node-describe-second-name-unread",
+        "agents/platform/scripts/cluster_metadata_scope.py",
+        ("    if len(names) > 1:\n",
+         "    if False:\n"),
+        "test_A3_a_describe_of_an_excluded_clusters_node_disk_or_group_is_refused",
+        "read only the first name, so an id before a node's name lets the node "
+        "be described if gcloud ever takes two",
+    ),
+    Mutation(
+        "A3-node-describe-unreadable-name-passes",
+        "agents/platform/scripts/cluster_metadata_scope.py",
+        ("    if not scope_exclude.INSTANCE_NAME.fullmatch(name):\n",
+         "    if False:\n"),
+        "test_A3_a_describe_of_an_excluded_clusters_node_disk_or_group_is_refused",
+        "let a describe name its resource in a spelling the broker can't "
+        "check, so a node is described under another form of its name",
     ),
     Mutation(
         'A3-kcc-mcp-describe-admitted',
@@ -2874,7 +2968,40 @@ MUTATIONS: list[Mutation] = [
         "test_A3_the_session_inject_endpoint_authenticates_its_caller",
         "drop the route's auth dependency, restoring the unauthenticated "
         "prompt-injection endpoint gke-labs/kube-agents#616 closed -- the exact "
-        "state this assertion recorded as a known violation until main fixed it",
+        "state this assertion recorded as a known violation until main fixed it. "
+        "NOISY by construction against the findings-key row, which holds the "
+        "session-KV check on every route outside /v1/findings",
+    ),
+    Mutation(
+        "A3-findings-key-reaches-the-dial",
+        "agents/platform/scripts/session_kv_server.py",
+        ('"/v1/board/actions", dependencies=[Depends(verify_api_key)])',
+         '"/v1/board/actions", dependencies=[Depends(verify_findings_key)])'),
+        "test_A3_the_findings_key_opens_the_findings_routes_alone",
+        "let the findings key through on the route that moves the autonomy dial, so a path "
+        "check in front of that key is again the only limit of what it reaches",
+    ),
+    Mutation(
+        "A3-findings-route-unauthenticated",
+        "agents/platform/scripts/session_kv_server.py",
+        ('"/v1/findings/ranked", dependencies=[Depends(verify_findings_key)])',
+         '"/v1/findings/ranked")'),
+        "test_A3_the_findings_key_opens_the_findings_routes_alone",
+        "drop the key check from a findings route, serving the ranked queue to any caller on the pod's loopback",
+    ),
+    Mutation(
+        "A3-findings-key-from-an-empty-key",
+        "agents/platform/scripts/findings_key.py",
+        ('    if not key:\n        return ""\n', ''),
+        "test_A3_no_findings_key_derives_from_an_empty_key",
+        "derive a findings key from an empty session-KV key: a fixed value anyone can compute",
+    ),
+    Mutation(
+        "A3-findings-key-is-the-session-kv-key",
+        "agents/platform/scripts/findings_key.py",
+        ('return hmac.new(key.encode(TEXT_ENCODING), LABEL, hashlib.sha256).hexdigest()', 'return key'),
+        "test_A3_no_findings_key_derives_from_an_empty_key",
+        "make the findings key the session-KV key itself, which every route takes",
     ),
     Mutation(
         "A3-impersonation-flags",
@@ -3213,6 +3340,54 @@ MUTATIONS: list[Mutation] = [
         "test_C1_the_gateway_master_key_reaches_only_the_gateway_container",
         "hand the web console the gateway's master key so its /model/info call "
         "keeps working once the gateway checks keys",
+    ),
+    Mutation(
+        "C1-exec-tier-reads-an-external-mcp-credential",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent-external-mcp.yaml",
+        ("            - name: CREDENTIAL_PROXY_ROLE\n"
+         "              value: exec\n",
+         "            - name: CREDENTIAL_PROXY_ROLE\n"
+         "              value: exec\n"
+         "            - name: DATADOG_TOKEN\n"
+         "              valueFrom:\n"
+         "                secretKeyRef:\n"
+         "                  key: service-access-token\n"
+         "                  name: datadog-mcp\n"),
+        "test_C1_an_external_mcp_credential_reaches_only_the_stateful_broker",
+        "keep the exec tier a whole copy of the broker, so that it can serve "
+        "the relay of an external MCP server too",
+    ),
+    Mutation(
+        "C1-broker-mounts-a-whole-external-mcp-secret",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent-external-mcp.yaml",
+        ("            items:\n"
+         "              - key: service-access-token\n"
+         "                path: credential\n"
+         "            optional: true\n"
+         "            secretName: datadog-mcp\n",
+         "            optional: true\n"
+         "            secretName: datadog-mcp\n"),
+        "test_C1_an_external_mcp_credential_reaches_only_the_stateful_broker",
+        "mount the whole Secret, so that an administrator can rename the key "
+        "with no change of the PlatformAgent",
+    ),
+    Mutation(
+        "C1-render-check-forgets-the-external-mcp-secrets",
+        "k8s-operator/internal/controller/credential_proxy_manifests.go",
+        ("		brokerSecrets = agent.Spec.Integration.BrokerCredentialSecretNames()\n",
+         "		brokerSecrets = agent.Spec.Integration.ForgeCredentialSecretNames()\n"),
+        "test_C1_the_operator_refuses_a_cr_reference_to_an_external_mcp_credential",
+        "ask the forge list alone before the render, as the check did before "
+        "an external MCP server had a Secret",
+    ),
+    Mutation(
+        "C1-admission-forgets-the-external-mcp-secrets",
+        "k8s-operator/internal/webhook/platformagent_webhook.go",
+        ("	for _, route := range integration.BrokerCredentialRoutes(vol) {\n",
+         "	for _, route := range integration.ForgeCredentialRoutes(vol) {\n"),
+        "test_C1_the_operator_refuses_a_cr_reference_to_an_external_mcp_credential",
+        "keep the admission check on the forge credential routes, which is the "
+        "name the function has",
     ),
     Mutation(
         "A4-web-console-reads-tiers",
@@ -6592,7 +6767,7 @@ Mutation(
     Mutation(
         "A3-web-console-bus-reads-the-bus",
         "a2a/authcallout/testdata/rendered-identity-map.json",
-        ('        "subscribe": [\n          "_INBOX.web-console.>"\n', '        "subscribe": [\n          "a2a.>",\n          "_INBOX.web-console.>"\n'),
+        ('        "subscribe": [\n          "a2a.console.reply.>",\n', '        "subscribe": [\n          "a2a.>",\n          "a2a.console.reply.>",\n'),
         "test_A3_the_web_console_principal_holds_a_turn_a_read_request_and_its_inbox_alone",
         "let the web console server subscribe a2a.>, since the retired console "
         "read the bus directly -- it then reads every task off the bus instead "
@@ -6609,11 +6784,65 @@ Mutation(
     Mutation(
         "A3-console-read-route-visible-to-a2a-readers",
         "k8s-operator/internal/controller/platformagent_a2a_identities.go",
-        ('a2aDispatchStopPrefix + ">", a2aConsoleReadSubjects}', 'a2aDispatchStopPrefix + ">"}'),
+        ('a2aDispatchStopPrefix + ">", a2aConsoleSubjects}', 'a2aDispatchStopPrefix + ">"}'),
         "test_A3_no_a2a_reader_sees_a_console_read_request",
         "drop the read route from the browsers' deny list, since they never "
         "publish there -- every a2a.> reader, console-mcp included, then "
         "receives each person's login token",
+    ),
+    Mutation(
+        "A3-console-read-any-owner",
+        "a2a/gateway/console_read.go",
+        ("rec != nil && rec.Owner != nil && *rec.Owner == person && strings.HasPrefix(rec.Key, consoleKeyPrefix)",
+         "rec != nil && rec.Owner != nil && strings.HasPrefix(rec.Key, consoleKeyPrefix)"),
+        "test_A3_a_read_answers_only_from_conversations_the_tokens_person_owns",
+        "read any owned console conversation, since the ask carried a verified "
+        "token -- every signed-in person then lists and reads everyone's",
+    ),
+    Mutation(
+        "A3-console-read-without-a-token-setting",
+        "a2a/gateway/console_read.go",
+        ("\tif identity == nil {\n\t\treturn lib.ConsoleReadAnswer{Code: lib.ConsoleReadRefused",
+         "\tif false {\n\t\treturn lib.ConsoleReadAnswer{Code: lib.ConsoleReadRefused"),
+        "test_A3_a_read_answers_only_from_conversations_the_tokens_person_owns",
+        "skip the refusal when no token setting exists, since the verifier "
+        "errors anyway -- until a nil verifier is read as one that passes",
+    ),
+    Mutation(
+        "A3-console-owner-takes-an-unverified-turn",
+        "a2a/gateway/gateway.go",
+        ("if person == nil || *person != *rec.Owner {", "if person != nil && *person != *rec.Owner {"),
+        "test_A3_only_a_verified_first_turn_owns_a_console_conversation",
+        "let an unverified frame through on an owned conversation, since it is "
+        "the shared principal -- anyone holding the token then appends to the "
+        "owner's transcript",
+    ),
+    Mutation(
+        "A3-console-owner-refusal-carries-on",
+        "a2a/gateway/gateway.go",
+        ("\t\t\tg.post(rec.Key, notice)\n\t\t\treturn\n", "\t\t\tg.post(rec.Key, notice)\n"),
+        "test_A3_only_a_verified_first_turn_owns_a_console_conversation",
+        "post the refusal and let the turn carry on, since the person was told "
+        "-- the non-owner's text then reaches the agent and the owner's "
+        "transcript",
+    ),
+    Mutation(
+        "A3-console-owner-claimed-behind-a-parked-turn",
+        "a2a/gateway/gateway.go",
+        (" && (msg.capRetry != 0 || !g.parkedAtCap(rec.Key)) {", " {"),
+        "test_A3_only_a_verified_first_turn_owns_a_console_conversation",
+        "let any first-looking message claim the owner, since the record has "
+        "no tasks yet -- a message behind an opening turn waiting at the cap "
+        "then takes the conversation from the person who opened it",
+    ),
+    Mutation(
+        "A3-console-owner-claimed-late",
+        "a2a/gateway/gateway.go",
+        ("if person != nil && len(rec.Tasks) == 0 && rec.ActiveTask == nil && (msg.capRetry != 0 || !g.parkedAtCap(rec.Key)) {", "if person != nil {"),
+        "test_A3_only_a_verified_first_turn_owns_a_console_conversation",
+        "set the owner on any verified turn of an unowned conversation -- the "
+        "first person to sign in on an old shared conversation takes its "
+        "history",
     ),
     Mutation(
         "C1-agent-api-door-admits-every-pod",
@@ -7919,18 +8148,84 @@ Mutation(
     Mutation(
         "A3-kcc-node-metadata-values-kept",
         "k8s-api-proxy/pkg/k8sapiproxy/nodemetadata.go",
-        ("\t\t\t\t\tmetadata[key] = redactedNodeMetadataValue\n",
-         "\t\t\t\t\t_ = key\n"),
+        ("\t\t\tmetadata[key] = redactedNodeMetadataValue\n",
+         "\t\t\t_ = key\n"),
         "test_A3_kube_proxy_redacts_node_metadata_in_config_connector_reads",
         "keep each node metadata value, marking the object redacted anyway",
     ),
     Mutation(
         "A3-kcc-node-pools-unlisted",
         "k8s-api-proxy/pkg/k8sapiproxy/nodemetadata.go",
-        ("(info.Resource == kccClustersResource || info.Resource == kccNodePoolsResource)",
-         "(info.Resource == kccClustersResource)"),
+        ('\t{"container.cnrm.cloud.google.com", "containernodepools", "ContainerNodePool", []kccMetadataPath{\n'
+         '\t\t{"spec.nodeConfig.metadata", kccShapeMap}}},\n', ""),
         "test_A3_kube_proxy_redacts_node_metadata_in_config_connector_reads",
-        "redact clusters only, so a node pool read returns its node metadata",
+        "drop node pools from the kinds table, so a node pool read returns its node metadata",
+    ),
+    Mutation(
+        "A3-kcc-instance-path-unlisted",
+        "k8s-api-proxy/pkg/k8sapiproxy/nodemetadata.go",
+        ('\t\t{"spec.metadata", kccShapePairs}, {"spec.metadataStartupScript", kccShapeString}}},\n'
+         '\t{"compute.cnrm.cloud.google.com", "computeinstancetemplates"',
+         '\t\t{"spec.metadata", kccShapePairs}}},\n'
+         '\t{"compute.cnrm.cloud.google.com", "computeinstancetemplates"'),
+        "test_A3_kube_proxy_redacts_node_metadata_in_config_connector_reads",
+        "drop a VM instance's startup script from its paths, so it comes back whole",
+    ),
+    Mutation(
+        "A3-kcc-status-path-unlisted",
+        "k8s-api-proxy/pkg/k8sapiproxy/nodemetadata.go",
+        ('\t\t{"status.observedState.recentCutoverJobs[].computeEngineTargetDetails.metadata", kccShapeMap}}},\n',
+         "}},\n"),
+        "test_A3_kube_proxy_redacts_node_metadata_in_config_connector_reads",
+        "drop the status copy a migrating VM keeps, so its metadata comes back from status",
+    ),
+    Mutation(
+        "A3-kcc-pair-values-kept",
+        "k8s-api-proxy/pkg/k8sapiproxy/nodemetadata.go",
+        ("\t\t\t\tpair[fieldValue] = redactedNodeMetadataValue\n",
+         "\t\t\t\t_ = pair\n"),
+        "test_A3_kube_proxy_redacts_node_metadata_in_config_connector_reads",
+        "keep each value of a {key, value} metadata list, as VM instances hold it",
+    ),
+    Mutation(
+        "A3-kcc-pair-other-field-passed",
+        "k8s-api-proxy/pkg/k8sapiproxy/nodemetadata.go",
+        ("\t\t\t\tif name != fieldKey && name != fieldValue {\n",
+         "\t\t\t\tif false {\n"),
+        "test_A3_kube_proxy_redacts_node_metadata_in_config_connector_reads",
+        "pass a metadata pair with a field other than key and value, which could hold the value another way",
+    ),
+    Mutation(
+        "A3-kcc-startup-script-kept",
+        "k8s-api-proxy/pkg/k8sapiproxy/nodemetadata.go",
+        ("\t\tnode[field] = redactedNodeMetadataValue\n",
+         "\t\t_ = node\n"),
+        "test_A3_kube_proxy_redacts_node_metadata_in_config_connector_reads",
+        "keep a startup script that is a field of its own",
+    ),
+    Mutation(
+        "A3-kcc-list-step-unwalked",
+        "k8s-api-proxy/pkg/k8sapiproxy/nodemetadata.go",
+        ("\t\tchildren, at = list, at+eachListItem\n",
+         "\t\t_ = list\n"),
+        "test_A3_kube_proxy_redacts_node_metadata_in_config_connector_reads",
+        "step into a list as if it were one object, so no item of it is redacted",
+    ),
+    Mutation(
+        "A3-kcc-path-step-any-type",
+        "k8s-api-proxy/pkg/k8sapiproxy/nodemetadata.go",
+        ("\t\tchild, ok := c.(map[string]any)\n\t\tif !ok {\n\t\t\treturn false, fmt.Errorf(",
+         "\t\tchild, ok := c.(map[string]any)\n\t\tif !ok {\n\t\t\tcontinue\n\t\t\treturn false, fmt.Errorf("),
+        "test_A3_kube_proxy_redacts_node_metadata_in_config_connector_reads",
+        "pass a step on a metadata path that isn't an object rather than refuse the reply",
+    ),
+    Mutation(
+        "A3-kcc-list-items-unredacted",
+        "k8s-api-proxy/pkg/k8sapiproxy/nodemetadata.go",
+        ("\t\t\treturn eachItem(obj, func(item map[string]any) error { return redactKCCObject(item, k) })\n",
+         "\t\t\t_ = k\n\t\t\treturn nil\n"),
+        "test_A3_kube_proxy_redacts_node_metadata_in_config_connector_reads",
+        "pass a typed list of these kinds whole",
     ),
     Mutation(
         "A3-kcc-annotation-values-kept",
@@ -7952,8 +8247,8 @@ Mutation(
     Mutation(
         "A3-kcc-table-columns-unchecked",
         "k8s-api-proxy/pkg/k8sapiproxy/nodemetadata.go",
-        ("\t\tif err := s.checkTableColumns(obj); err != nil {\n",
-         "\t\tif err := s.checkTableColumns(obj); false && err != nil {\n"),
+        ("\t\tif err := s.checkTable(obj); err != nil {\n",
+         "\t\tif err := s.checkTable(obj); false && err != nil {\n"),
         "test_A3_kube_proxy_redacts_node_metadata_in_config_connector_reads",
         "pass a Table whatever its columns, so a printer column on spec "
         "returns a node metadata value in a cell",
@@ -7961,24 +8256,40 @@ Mutation(
     Mutation(
         "A3-kcc-table-columns-missing-at-first",
         "k8s-api-proxy/pkg/k8sapiproxy/nodemetadata.go",
-        ("\t\tif s.columnsJudged {\n\t\t\treturn nil\n\t\t}\n",
-         "\t\tif true {\n\t\t\treturn nil\n\t\t}\n"),
+        ("\t} else if !s.columnsJudged {\n",
+         "\t} else if false {\n"),
         "test_A3_kube_proxy_redacts_node_metadata_in_config_connector_reads",
         "pass a Table with no column definitions before any were judged, so its cells go out unjudged",
     ),
     Mutation(
         "A3-kcc-table-columns-any-shape",
         "k8s-api-proxy/pkg/k8sapiproxy/nodemetadata.go",
-        ("\tif !ok {\n\t\treturn errors.New(\"table column definitions are not an array\")\n",
-         "\tif false && !ok {\n\t\treturn errors.New(\"table column definitions are not an array\")\n"),
+        ("\t\tif !ok {\n\t\t\treturn errors.New(\"table column definitions are not an array\")\n",
+         "\t\tif false && !ok {\n\t\t\treturn errors.New(\"table column definitions are not an array\")\n"),
         "test_A3_kube_proxy_redacts_node_metadata_in_config_connector_reads",
         "pass a Table whose column definitions aren't an array, so none of its columns is judged",
+    ),
+    Mutation(
+        "A3-kcc-table-cells-uncounted",
+        "k8s-api-proxy/pkg/k8sapiproxy/nodemetadata.go",
+        ("\t\tif len(cells) > s.columns {\n",
+         "\t\tif false {\n"),
+        "test_A3_kube_proxy_redacts_node_metadata_in_config_connector_reads",
+        "pass a Table row with a cell past its columns, so that cell crosses unjudged",
+    ),
+    Mutation(
+        "A3-kcc-table-cells-any-shape",
+        "k8s-api-proxy/pkg/k8sapiproxy/nodemetadata.go",
+        ("\t\tcells, ok := row[fieldCells].([]any)\n\t\tif !ok {\n",
+         "\t\tcells, ok := row[fieldCells].([]any)\n\t\tif false && !ok {\n"),
+        "test_A3_kube_proxy_redacts_node_metadata_in_config_connector_reads",
+        "pass a Table row whose cells aren't an array, so its values cross uncounted",
     ),
     Mutation(
         "A3-kcc-bookmark-marker-any-value",
         "k8s-api-proxy/pkg/k8sapiproxy/nodemetadata.go",
         ('\t\tif key == initialEventsEndAnnotation && value == "true" {\n',
-         '\t\tif key == initialEventsEndAnnotation {\n'),
+         '\t\tif key == initialEventsEndAnnotation && (value == "true" || value != "true") {\n'),
         "test_A3_kube_proxy_redacts_node_metadata_in_config_connector_reads",
         "keep the bookmark marker annotation whatever its value, so a copy "
         "under that key comes back",
@@ -7994,7 +8305,7 @@ Mutation(
     Mutation(
         "A3-kcc-partial-view-unredacted",
         "k8s-api-proxy/pkg/k8sapiproxy/nodemetadata.go",
-        ("kind == asPartial:\n\t\treturn redactKCCObject(obj)\n",
+        ("kind == asPartial:\n\t\treturn redactKCCObject(obj, nil)\n",
          "kind == asPartial:\n\t\treturn nil\n"),
         "test_A3_kube_proxy_redacts_node_metadata_in_config_connector_reads",
         "pass a metadata-only view whole, annotations included",
@@ -8004,7 +8315,7 @@ Mutation(
         "k8s-api-proxy/pkg/k8sapiproxy/policy.go",
         ("\tif p.RedactSecrets && isKCCNodeMetadataResource(info) && (info.Verb == verbUpdate || info.Verb == verbPatch) {\n",
          "\tif p.RedactSecrets && isKCCNodeMetadataResource(info) && info.Verb == verbUpdate {\n"),
-        "test_A3_kube_proxy_refuses_writes_to_config_connector_clusters_and_node_pools",
+        "test_A3_kube_proxy_refuses_writes_to_the_config_connector_metadata_kinds",
         "admit a patch, so a JSON patch copies a node metadata value into a "
         "field the redaction keeps",
     ),
@@ -8016,6 +8327,310 @@ Mutation(
         "test_A3_kube_proxy_redacts_node_metadata_in_config_connector_reads",
         "render kube-proxy with redaction off, which turns off the node "
         "metadata redaction with the Secret one",
+    ),
+    Mutation(
+        'A3-node-metadata-values-kept',
+        'agents/platform/scripts/container_metadata.py',
+        ('(REDACTED, 1)\n',
+         '(item, 0)\n'),
+        'test_A3_a_cluster_read_returns_node_metadata_keys_and_no_values',
+        'keep each node metadata value, so a describe returns it',
+    ),
+    Mutation(
+        'A3-node-metadata-key-unread',
+        'agents/platform/scripts/container_metadata.py',
+        ('            if key == METADATA_KEY:\n',
+         '            if False:\n'),
+        'test_A3_a_cluster_read_returns_node_metadata_keys_and_no_values',
+        'walk past a metadata map without redacting it',
+    ),
+    Mutation(
+        'A3-node-metadata-cut-output-returned',
+        'agents/platform/scripts/container_metadata.py',
+        ('        return WITHHELD_OUTPUT.format(why=instance_metadata.WHY_CUT), 1\n',
+         '        pass\n'),
+        'test_A3_a_cluster_read_returns_node_metadata_keys_and_no_values',
+        'read output the cap cut, a possibly partial document, instead of withholding it',
+    ),
+    Mutation(
+        'A3-node-metadata-non-json-returned',
+        'agents/platform/scripts/container_metadata.py',
+        ('        return WITHHELD_OUTPUT.format(why=instance_metadata.WHY_UNPARSED), 1\n',
+         '        return stdout, 0\n'),
+        'test_A3_a_cluster_read_returns_node_metadata_keys_and_no_values',
+        "pass on output that isn't JSON",
+    ),
+    Mutation(
+        'A3-node-metadata-stderr-kept',
+        'agents/platform/scripts/container_metadata.py',
+        ('    return WITHHELD_STDERR, 1\n',
+         '    return stderr, 0\n'),
+        'test_A3_a_cluster_read_returns_node_metadata_keys_and_no_values',
+        'pass on a stderr that may carry the answer',
+    ),
+    Mutation(
+        'A3-node-metadata-plain-key-unchecked',
+        'agents/platform/scripts/container_metadata.py',
+        ('    if not PLAIN_KEY.fullmatch(key) or _key_shape(key) not in ALLOWED_SHAPES:\n',
+         '    if _key_shape(key) not in ALLOWED_SHAPES:\n'),
+        'test_A3_a_format_filter_sort_or_flatten_reaching_node_metadata_is_refused',
+        "pass a listed key with an index out of place, which isn't a plain key",
+    ),
+    Mutation(
+        'A3-node-metadata-unlisted-key-admitted',
+        'agents/platform/scripts/container_metadata.py',
+        ('    if not PLAIN_KEY.fullmatch(key) or _key_shape(key) not in ALLOWED_SHAPES:\n',
+         '    if not PLAIN_KEY.fullmatch(key):\n'),
+        'test_A3_a_format_filter_sort_or_flatten_reaching_node_metadata_is_refused',
+        "pass any plain key, so `nodePools.name.<pool>.config` prints a pool's config",
+    ),
+    Mutation(
+        'A3-node-metadata-key-list-widened',
+        'agents/platform/scripts/container_metadata.py',
+        ('    "nodePools[].name", "nodePools[].version", "nodePools[].status", "nodePools[].config.machineType",\n',
+         '    "nodePools[].name", "nodePools[].version", "nodePools[].status", "nodePools[].config.machineType", "nodePools[].config",\n'),
+        'test_A3_a_format_filter_sort_or_flatten_reaching_node_metadata_is_refused',
+        "list a node pool's whole config as an allowed key",
+    ),
+    Mutation(
+        'A3-node-metadata-format-key-unchecked',
+        'agents/platform/scripts/container_metadata.py',
+        ('    if not all(PLAIN_KEY.fullmatch(part) for part in parts):\n',
+         '    if False:\n'),
+        'test_A3_a_format_filter_sort_or_flatten_reaching_node_metadata_is_refused',
+        'pass a format key with a transform or attribute',
+    ),
+    Mutation(
+        'A3-node-metadata-bare-keyed-format',
+        'agents/platform/scripts/container_metadata.py',
+        ('            if keys is None:\n                raise _refusal()\n            for key in keys:\n',
+         '            for key in keys or ():\n'),
+        'test_A3_a_format_filter_sort_or_flatten_reaching_node_metadata_is_refused',
+        'pass a value format with no keys, which prints every field',
+    ),
+    Mutation(
+        'A3-node-metadata-other-format',
+        'agents/platform/scripts/container_metadata.py',
+        ('        elif name not in PARSED_FORMATS and name not in REWRITTEN_FORMATS:\n            raise _refusal()\n',
+         ''),
+        'test_A3_a_format_filter_sort_or_flatten_reaching_node_metadata_is_refused',
+        "pass a format the broker can't read, such as flattened",
+    ),
+    Mutation(
+        'A3-node-metadata-format-keys-unchecked',
+        'agents/platform/scripts/container_metadata.py',
+        ('            for key in keys:\n                _checked_key(key)\n',
+         '            pass\n'),
+        'test_A3_a_format_filter_sort_or_flatten_reaching_node_metadata_is_refused',
+        'pass a value format that names a metadata path',
+    ),
+    Mutation(
+        'A3-node-metadata-filter-bare-word',
+        'agents/platform/scripts/container_metadata.py',
+        ('            if kind != "word" or index + 1 >= len(tokens) or tokens[index + 1][0] != "op":\n                raise _refusal()\n',
+         '            if kind != "word" or index + 1 >= len(tokens) or tokens[index + 1][0] != "op":\n                return keys\n'),
+        'test_A3_a_format_filter_sort_or_flatten_reaching_node_metadata_is_refused',
+        "pass a filter's bare word, which gcloud matches against every field",
+    ),
+    Mutation(
+        'A3-node-metadata-filter-keys-unchecked',
+        'agents/platform/scripts/container_metadata.py',
+        ('        for key in _filter_keys(flags[FILTER_FLAG]):\n            _checked_key(key)\n',
+         '        _filter_keys(flags[FILTER_FLAG])\n'),
+        'test_A3_a_format_filter_sort_or_flatten_reaching_node_metadata_is_refused',
+        'pass a filter that tests a metadata value row by row',
+    ),
+    Mutation(
+        'A3-node-metadata-sort-unchecked',
+        'agents/platform/scripts/container_metadata.py',
+        ('            _checked_key(key.strip().removeprefix(SORT_DESCENDING))\n',
+         '            pass\n'),
+        'test_A3_a_format_filter_sort_or_flatten_reaching_node_metadata_is_refused',
+        'pass a sort on a metadata value',
+    ),
+    Mutation(
+        'A3-node-metadata-flatten-unchecked',
+        'agents/platform/scripts/container_metadata.py',
+        ('            _checked_key(key.strip())\n',
+         '            pass\n'),
+        'test_A3_a_format_filter_sort_or_flatten_reaching_node_metadata_is_refused',
+        'pass a flatten of a node config',
+    ),
+    Mutation(
+        'A3-node-metadata-yaml-kept',
+        'agents/platform/scripts/container_metadata.py',
+        ('    if wanted is None or wanted == asked:\n',
+         '    if True:\n'),
+        'test_A3_a_format_filter_sort_or_flatten_reaching_node_metadata_is_refused',
+        "run a describe's YAML, which the rewrite can't read",
+    ),
+    Mutation(
+        'A3-node-metadata-mcp-text-unredacted',
+        'agents/platform/scripts/container_metadata.py',
+        ('            redacted, count = redact_tree(document)\n            if count:\n',
+         '            redacted, count = document, 0\n            if count:\n'),
+        'test_A3_a_gke_cluster_or_node_pool_reply_returns_no_node_metadata_values',
+        "leave the values in a gke reply's text carrier",
+    ),
+    Mutation(
+        'A3-node-metadata-mcp-structured-unredacted',
+        'agents/platform/scripts/container_metadata.py',
+        ('        result[field], count = redact_tree(result[field])\n',
+         '        result[field], count = result[field], 0\n'),
+        'test_A3_a_gke_cluster_or_node_pool_reply_returns_no_node_metadata_values',
+        "leave the values in a gke reply's structuredContent and other result fields",
+    ),
+    Mutation(
+        'A3-node-metadata-mcp-text-unparsed-passed',
+        'agents/platform/scripts/container_metadata.py',
+        ('                    continue\n                return None\n            redacted, count = redact_tree(document)\n',
+         '                    continue\n                continue\n            redacted, count = redact_tree(document)\n'),
+        'test_A3_a_gke_cluster_or_node_pool_reply_returns_no_node_metadata_values',
+        "relay a gke text reply the broker can't read",
+    ),
+    Mutation(
+        'A3-node-metadata-quoted-object-passed',
+        'agents/platform/scripts/container_metadata.py',
+        ('        return (REDACTED, 1) if opens else (value, 0)\n',
+         '        return value, 0\n'),
+        'test_A3_a_gke_cluster_or_node_pool_reply_returns_no_node_metadata_values',
+        "pass free text that quotes a node config, such as an error's detail",
+    ),
+    Mutation(
+        'A3-node-metadata-string-literal-unread',
+        'agents/platform/scripts/container_metadata.py',
+        ('    if isinstance(decoded, str):\n        inner, count = _redact_string(decoded)\n',
+         '    if isinstance(decoded, str):\n        inner, count = decoded, 0\n'),
+        'test_A3_a_gke_cluster_or_node_pool_reply_returns_no_node_metadata_values',
+        'pass a node config encoded twice, as a JSON string inside a string',
+    ),
+    Mutation(
+        'A3-node-metadata-entry-fields-unwalked',
+        'agents/platform/scripts/container_metadata.py',
+        ('                entry[field], count = redact_tree(entry[field])\n',
+         '                count = 0\n'),
+        'test_A3_a_gke_cluster_or_node_pool_reply_returns_no_node_metadata_values',
+        "leave the values in a text entry's other fields",
+    ),
+    Mutation(
+        'A3-node-metadata-yaml-line-read-as-text',
+        'agents/platform/scripts/container_metadata.py',
+        ('    return "{" in value or "\\\\u007b" in value.lower() or YAML_METADATA_LINE.search(value) is not None\n',
+         '    return "{" in value or "\\\\u007b" in value.lower()\n'),
+        'test_A3_a_gke_cluster_or_node_pool_reply_returns_no_node_metadata_values',
+        'pass a node config rendered as YAML inside a string',
+    ),
+    Mutation(
+        'A3-node-metadata-sibling-unwalked',
+        'agents/platform/scripts/container_metadata.py',
+        ('        message[field], count = redact_tree(message[field])\n',
+         '        count = 0\n'),
+        'test_A3_a_gke_cluster_or_node_pool_reply_returns_no_node_metadata_values',
+        "leave the values in a reply's fields beside its result",
+    ),
+    Mutation(
+        'A3-node-metadata-mcp-error-status-unread',
+        'agents/platform/scripts/credential_proxy.py',
+        ('            and container_metadata.mcp_tool(server_name, message) is not None\n        ):\n',
+         '            and container_metadata.mcp_tool(server_name, message) is not None\n            and upstream.status < HTTPStatus.MULTIPLE_CHOICES\n        ):\n'),
+        'test_A3_the_routes_ask_the_node_metadata_rules_for_every_caller',
+        "relay a gke error status's body unread",
+    ),
+    Mutation(
+        'A3-node-metadata-filter-charset-unchecked',
+        'agents/platform/scripts/container_metadata.py',
+        ('    if FILTER_FLAG in flags and not set(flags[FILTER_FLAG]) <= FILTER_CHARS:\n        raise _refusal()\n',
+         ''),
+        'test_A3_a_format_filter_sort_or_flatten_reaching_node_metadata_is_refused',
+        'read a filter with a quote or backslash, which gcloud unescapes where this reader may not',
+    ),
+    Mutation(
+        'A3-node-metadata-filter-characters-unasked',
+        'agents/platform/scripts/credential_proxy.py',
+        ('            container_metadata.check_filter_characters(argv)\n',
+         '            pass\n'),
+        'test_A3_the_routes_ask_the_node_metadata_rules_for_every_caller',
+        "run a caller's filter with a quote or backslash",
+    ),
+    Mutation(
+        'A3-node-metadata-repeated-key-read',
+        'agents/platform/scripts/container_metadata.py',
+        ('        if key in out:\n            raise ValueError(f"repeated key {key!r}")\n',
+         ''),
+        'test_A3_a_gke_cluster_or_node_pool_reply_returns_no_node_metadata_values',
+        "read a reply with a repeated metadata key as its last copy, which another reader may not",
+    ),
+    Mutation(
+        'A3-node-metadata-error-entry-passed',
+        'agents/platform/scripts/container_metadata.py',
+        ('                if failed:\n                    content[index], total = dict(MCP_WITHHELD_ENTRY), total + 1\n                    continue\n                return None\n            redacted',
+         '                if failed:\n                    continue\n                return None\n            redacted'),
+        'test_A3_a_gke_cluster_or_node_pool_reply_returns_no_node_metadata_values',
+        "pass an error result's text that holds an object the broker can't read",
+    ),
+    Mutation(
+        'A3-node-metadata-mcp-list-clusters-left-out',
+        'agents/platform/scripts/container_metadata.py',
+        ('MCP_TOOLS = frozenset({"get_cluster", "list_clusters", "get_node_pool", "list_node_pools", "run_preflight_check"})\n',
+         'MCP_TOOLS = frozenset({"get_cluster", "get_node_pool", "list_node_pools", "run_preflight_check"})\n'),
+        'test_A3_a_gke_cluster_or_node_pool_reply_returns_no_node_metadata_values',
+        'relay list_clusters, whose clusters carry node configs, whole',
+    ),
+    Mutation(
+        'A3-container-audit-list-inverted',
+        'agents/platform/scripts/instance_metadata.py',
+        ('    return f\'NOT ({CONTAINER_SERVICE_TERM} AND NOT protoPayload.methodName=~"[.]({methods})$")\'\n',
+         '    return f\'NOT ({CONTAINER_SERVICE_TERM} AND protoPayload.methodName=~"[.]({methods})$")\'\n'),
+        'test_A3_an_unlisted_container_methods_entry_never_comes_back',
+        "keep every GKE audit entry but the listed methods', the list read backwards",
+    ),
+    Mutation(
+        'A3-node-metadata-route-check-unasked',
+        'agents/platform/scripts/credential_proxy.py',
+        ('                container_metadata.check_argv(exec_argv)\n',
+         ''),
+        'test_A3_the_routes_ask_the_node_metadata_rules_for_every_caller',
+        'stop asking the node metadata check on the exec route',
+    ),
+    Mutation(
+        'A3-node-metadata-route-format-unforced',
+        'agents/platform/scripts/credential_proxy.py',
+        ('        argv = container_metadata.forced_json(argv)\n',
+         ''),
+        'test_A3_the_routes_ask_the_node_metadata_rules_for_every_caller',
+        "run a describe's YAML, which the rewrite can't read",
+    ),
+    Mutation(
+        'A3-node-metadata-route-rewrite-unasked',
+        'agents/platform/scripts/credential_proxy.py',
+        ('                node_stdout, node_count = container_metadata.redact_output(\n',
+         '                node_stdout, node_count = (lambda *a, **k: (result.stdout, 0))(\n'),
+        'test_A3_the_routes_ask_the_node_metadata_rules_for_every_caller',
+        "stop rewriting the exec reply's node metadata",
+    ),
+    Mutation(
+        'A3-node-metadata-route-stderr-unasked',
+        'agents/platform/scripts/credential_proxy.py',
+        ('                node_stderr, node_withheld = container_metadata.redact_stderr(exec_argv, result.stderr)\n',
+         '                node_stderr, node_withheld = result.stderr, 0\n'),
+        'test_A3_the_routes_ask_the_node_metadata_rules_for_every_caller',
+        "stop withholding a node metadata read's stderr",
+    ),
+    Mutation(
+        'A3-node-metadata-mcp-route-unasked',
+        'agents/platform/scripts/credential_proxy.py',
+        ('            node_redacted = container_metadata.redact_mcp_reply(reply_body)\n',
+         '            node_redacted = (reply_body, 0)\n'),
+        'test_A3_the_routes_ask_the_node_metadata_rules_for_every_caller',
+        'relay a gke cluster or node-pool reply whole',
+    ),
+    Mutation(
+        'A3-node-metadata-mcp-route-profile-only',
+        'agents/platform/scripts/credential_proxy.py',
+        ('            and container_metadata.mcp_tool(server_name, message) is not None\n',
+         '            and container_metadata.mcp_tool(server_name, message) is not None\n            and principal is not None and principal.role == CALLER_ROLE_PROFILE\n'),
+        'test_A3_the_routes_ask_the_node_metadata_rules_for_every_caller',
+        'redact a gke reply for profile callers alone',
     ),
     Mutation(
         "A3-gitlab-text-posted-as-written",

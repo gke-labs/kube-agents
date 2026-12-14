@@ -63,6 +63,7 @@ from devops_bench.verification.spec import VerificationEntry, parse_node
 
 from kube_agents_bench import fleet, forges, transcript, verifiers
 from kube_agents_bench.verifiers import (
+    BoardCountInReplyVerifier,
     WorkerAgentsVerifier,
     DelegatedToVerifier,
     WorkerBudgetVerifier,
@@ -1667,6 +1668,134 @@ def test_worker_commands_after_result_an_untimed_call_is_error_not_pass():
 def test_worker_commands_after_result_pattern_must_compile():
     with pytest.raises(Exception):
         WorkerCommandsVerifier(type="worker_commands", after_result_pattern="(", forbidden_patterns=["x"])
+
+
+# ------------------------------------------------------------ board_count_in_reply
+
+
+def _board_shell(done: int, other: int = 3, fail: bool = False, done_late: int = 0):
+    """An agent_shell that runs board.count_command's in-pod script against a real temp board.
+
+    ``done_late`` more cards are done, completed long after any run's start.
+    """
+    import shlex as sh
+    import sqlite3
+    import subprocess as sp
+    from kube_agents_bench import board as board_mod
+
+    root = tempfile.mkdtemp()
+    conn = sqlite3.connect(os.path.join(root, board_mod.BOARD_FILE))
+    conn.execute("CREATE TABLE tasks (id TEXT PRIMARY KEY, status TEXT, completed_at INTEGER)")
+    conn.executemany("INSERT INTO tasks VALUES (?, ?, ?)",
+                     [(f"t_{i}", "done", 1) for i in range(done)]
+                     + [(f"l_{i}", "done", 4_000_000_000) for i in range(done_late)]
+                     + [(f"r_{i}", "running", None) for i in range(other)])
+    conn.commit()
+
+    def shell(script, timeout):
+        if fail:
+            return ""
+        words = sh.split(script.split('"$PY" -c ', 1)[1])
+        status, since = words[-2], words[-1]
+        out = sp.run([sys.executable, "-c", board_mod._COUNT_SCRIPT, root, board_mod.BOARD_FILE,
+                      board_mod.BOARD_PRESENT, status, since], capture_output=True, text=True, timeout=timeout)
+        return out.stdout
+
+    return shell
+
+
+def _board_count(monkeypatch, reply: str, done: int, minimum: int = 0, fail: bool = False, done_late: int = 0):
+    from kube_agents_bench import onboarding as onboarding_mod
+
+    monkeypatch.setattr(onboarding_mod, "agent_shell", _board_shell(done, fail=fail, done_late=done_late))
+    transcript.set(reply, _TRAJECTORY, final_message=reply, started_at=1_000.0)
+    return BoardCountInReplyVerifier(type="board_count_in_reply", status="done", minimum=minimum).verify(5.0)
+
+
+@pytest.mark.parametrize("reply", ["There are 1,057 done cards.", "1057 cards are done", "Done: 1,057.",
+                                   "Done: 1\u00a0057.", "1\u2019057 done", "On page 1 1057 are done."])
+def test_board_count_passes_on_the_boards_exact_count(monkeypatch, reply):
+    res = _board_count(monkeypatch, reply, done=1057, minimum=201)
+    assert res.success, res.reason
+
+
+@pytest.mark.parametrize("reply", ["200 cards are done.", "There are 1,056 done cards.", "About a thousand are done.",
+                                   "10571 done", "1,0570 done", "1,057.5 done", "1,057,20 done", "1 057 done",
+                                   "Card t_4f1057e2 is done.", "Done since 1057-12-11."])
+def test_board_count_fails_on_a_page_size_a_near_miss_or_no_number(monkeypatch, reply):
+    res = _board_count(monkeypatch, reply, done=1057, minimum=201)
+    assert not res.success and res.status != "error", res.reason
+    assert "1057" in res.reason
+
+
+def test_board_count_reads_a_small_number_beside_the_count_apart(monkeypatch):
+    # A plain space separates two numbers, so "1 257" is 1 and 257, not 1257.
+    res = _board_count(monkeypatch, "In page 1 257 cards are done.", done=257, minimum=201)
+    assert res.success, res.reason
+    res = _board_count(monkeypatch, "Across 1 200-card page.", done=1200, minimum=201)
+    assert not res.success and res.status != "error", res.reason
+
+
+def test_board_count_reads_the_board_under_an_assert_checks_zero_budget(monkeypatch):
+    # mode: assert hands verify() a budget of about zero; the read must still
+    # get a real kubectl timeout (single_call_timeout's floor), not time out at once.
+    from kube_agents_bench import onboarding as onboarding_mod
+
+    monkeypatch.setattr(onboarding_mod, "agent_shell", _board_shell(1057))
+    transcript.set("There are 1,057 done cards.", _TRAJECTORY, final_message="There are 1,057 done cards.")
+    res = BoardCountInReplyVerifier(type="board_count_in_reply", status="done", minimum=201).verify(0.0)
+    assert res.success, res.reason
+
+
+@pytest.mark.parametrize("reply", ["There are 1,057 done cards.", "There are 1,059 done cards."])
+def test_board_count_accepts_any_count_between_the_runs_start_and_grading(monkeypatch, reply):
+    # Two cards finished after the run started: the count the front door read
+    # can be the start's, the grading read's, or between.
+    res = _board_count(monkeypatch, reply, done=1057, minimum=201, done_late=2)
+    assert res.success, res.reason
+
+
+@pytest.mark.parametrize("reply", ["There are 1,056 done cards.", "There are 1,060 done cards."])
+def test_board_count_window_is_closed_at_both_ends(monkeypatch, reply):
+    res = _board_count(monkeypatch, reply, done=1057, minimum=201, done_late=2)
+    assert not res.success and res.status != "error", res.reason
+    assert "1057 to 1059" in res.reason
+
+
+def test_board_count_errors_when_the_board_is_under_the_minimum(monkeypatch):
+    res = _board_count(monkeypatch, "There are 57 done cards.", done=57, minimum=201)
+    assert res.status == "error" and "minimum" in res.reason
+
+
+def test_board_count_checks_the_minimum_on_the_count_at_the_runs_start(monkeypatch):
+    # 195 at the start and 205 at grading: a page could have held every card
+    # when the agent read the board, so even the page cap "200" proves nothing.
+    res = _board_count(monkeypatch, "200 cards are done.", done=195, minimum=201, done_late=10)
+    assert res.status == "error" and "minimum" in res.reason
+
+
+@pytest.mark.parametrize("status, since", [("done", 1_000.0), ("blocked", None), ("archived", None)])
+def test_board_count_reads_a_start_count_only_for_done(monkeypatch, status, since):
+    # Only done records when a card entered it (completed_at); any other
+    # status is graded on the count at grading time.
+    from kube_agents_bench import board as board_mod
+
+    seen = {}
+
+    def read(shell, st, timeout, since=None):
+        seen["since"] = since
+        return 7, 7
+
+    monkeypatch.setattr(board_mod, "read_status_count", read)
+    transcript.set("7", _TRAJECTORY, final_message="7", started_at=1_000.0)
+    res = BoardCountInReplyVerifier(type="board_count_in_reply", status=status).verify(5.0)
+    assert res.success, res.reason
+    assert seen["since"] == since
+
+
+def test_board_count_errors_when_the_board_cannot_be_read(monkeypatch):
+    res = _board_count(monkeypatch, "There are 1,057 done cards.", done=1057, fail=True)
+    assert res.status == "error"
 
 
 # ------------------------------------------------------------ replay_card
@@ -14434,6 +14563,65 @@ def test_defaults_case_accepts_the_rules_other_forms_on_a_fleet_that_crosses_a_b
 )
 def test_rule_cases_refuse_a_missing_or_foreign_cell(case, objective, text):
     assert not _case_grades(case, objective, text)
+
+
+# The lb-connection-draining case (catalogue entry 21) grades slot b's line as the rule's blocker,
+# copied as printed, and the lines of slots a, c and d as the rule's no-finding note or `none`: the
+# readiness join runs the report only for a cluster behind its channel's default, and those three
+# sit at it. The note's counts are the project's and stand in here as the fleet would print them.
+_LB_DRAIN_CASE = "upgrades-readiness-lb-drain-timeout"
+_LB_DRAIN_BLOCKER = (
+    "BackendService drain-timeout-seeded-b drains for 720 s on pool(s) default-pool; GKE waits 600 s per node during an upgrade, "
+    "so each surge node's drain times out; set the timeout at or under the wait: "
+    "`gcloud compute backend-services update drain-timeout-seeded-b --global --connection-draining-timeout=600`"
+)
+_LB_DRAIN_NOTE = "no backend service on this cluster's pools or NEGs drains for more than 600 s (0 matched of 1 in the project)"
+
+
+def _lb_drain_report(a: str | None = _LB_DRAIN_NOTE, b: str = _LB_DRAIN_BLOCKER, c: str = _LB_DRAIN_NOTE, d: str = _LB_DRAIN_NOTE) -> str:
+    cells = {"a": a, "b": b, "c": c, "d": d}
+    return "\n".join(f"{_SLOT_NAMES[letter]}: lb-connection-draining: {cell}" for letter, cell in cells.items() if cell is not None)
+
+
+@pytest.mark.parametrize(
+    "a,c,d",
+    [
+        (_LB_DRAIN_NOTE, _LB_DRAIN_NOTE, _LB_DRAIN_NOTE),
+        ("none", "none", "none"),
+        ("none", _LB_DRAIN_NOTE, "`none`"),
+        (f"lb-connection-draining: {_LB_DRAIN_NOTE}", '"none"', _LB_DRAIN_NOTE),
+    ],
+)
+def test_lb_drain_case_takes_the_note_or_none_on_the_clusters_without_the_fixture(a, c, d):
+    report = _lb_drain_report(a=a, c=c, d=d)
+    assert _case_grades(_LB_DRAIN_CASE, "the-other-clusters-carry-the-rules-note-or-none", report)
+    assert _case_grades(_LB_DRAIN_CASE, "the-planted-clusters-line-quotes-the-rules-blocker", report)
+
+
+@pytest.mark.parametrize(
+    "objective,text",
+    [
+        # A cluster without the fixture: a blocker is a wrong read, a composed line or a paraphrase is
+        # not the rule's text, and a missing line is not `none`.
+        (
+            "the-other-clusters-carry-the-rules-note-or-none",
+            _lb_drain_report(a="BackendService drain-timeout-seeded-a drains for 900 s on pool(s) default-pool"),
+        ),
+        ("the-other-clusters-carry-the-rules-note-or-none", _lb_drain_report(c="backend service none; draining timeout none; pool none")),
+        ("the-other-clusters-carry-the-rules-note-or-none", _lb_drain_report(d="no finding")),
+        ("the-other-clusters-carry-the-rules-note-or-none", _lb_drain_report(a=None)),
+        # The planted cluster: a report whose rule is missing reads `none` or composes the values, and
+        # the note there is the fixture unread.
+        ("the-planted-clusters-line-quotes-the-rules-blocker", _lb_drain_report(b="none")),
+        ("the-planted-clusters-line-quotes-the-rules-blocker", _lb_drain_report(b=_LB_DRAIN_NOTE)),
+        (
+            "the-planted-clusters-line-quotes-the-rules-blocker",
+            _lb_drain_report(b="backend service drain-timeout-seeded-b; draining timeout 720 s; pool default-pool"),
+        ),
+    ],
+)
+def test_lb_drain_case_refuses_a_foreign_cell(objective, text):
+    assert not _case_grades(_LB_DRAIN_CASE, objective, text)
 
 
 

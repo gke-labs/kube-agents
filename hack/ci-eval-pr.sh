@@ -5588,6 +5588,9 @@ unit_cost_hint() {
     # record and no card wait, an agent turn that investigates instead.
     # Unmeasured; priced with its siblings.
     gitops-drift-client-side-replicas-revert-cost) echo 900 ;;
+    # The ConfigMap plant again with the client-side apply recorded under
+    # kubectl-client-side-apply (#9093). Unmeasured; priced with its siblings.
+    gitops-drift-ambiguous-manager-triage) echo 900 ;;
     # The autoops-incident stack at three replicas, on the infra lock, and a
     # board read. Unmeasured; priced with autoops-warning-event-triage.
     incident-triage-workload-fold) echo 900 ;;
@@ -5778,6 +5781,9 @@ unit_cost_hint() {
     # one Role and RoleBinding in its own namespace on the host. A repetition
     # on a dev install took 10 to 14 minutes, over three.
     security-wildcard-rbac-baseline) echo 900 ;;
+    # The full compliance audit after a plant of one RoleBinding, ServiceAccount
+    # and Deployment in its own namespace on the host; priced like the case above.
+    security-unbound-sa-broad-group-set-aside) echo 900 ;;
     # Full stockout-prevention audit after provisioning a per-run one-node
     # NAP-enabled Standard cluster and three minimal Deployments (#2566).
     # Unmeasured: audit band plus per-run cluster apply/destroy.
