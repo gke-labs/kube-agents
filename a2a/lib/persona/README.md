@@ -72,11 +72,16 @@ A field under `optional` can be set in the release that adds it.
   worker refuses the persona instead of ignoring the field.
 - Only a field whose absence costs reliability or quality belongs under
   `optional`, never one whose absence weakens safety.
+- The block tolerates keys a worker doesn't know, not values it rejects.
+  A worker refuses a persona whose known optional key holds a value it
+  doesn't accept, so a later release can't widen a key's values without
+  the two-release path.
 
 The allowed keys are:
 
-- `maxOutputTokens`: a positive whole number, the most output tokens one
-  model response may produce. No worker honours it yet.
+- `maxOutputTokens`: a positive whole number as YAML reads it (so `1e3`,
+  `0x10` and `017` are numbers too), the most output tokens one model
+  response may produce. No worker honours it yet.
 
 Workers from before the block refuse `optional` itself, as an unknown
 top-level key. So no shipped persona uses it until a release that reads it
