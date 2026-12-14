@@ -116,7 +116,11 @@ const a2aIdentityMapSchemaAnnotation = "a2a.kubeagents.x-k8s.io/identity-map-sch
 //	9 -> adds held (the profiles the profile hold keeps out of the
 //	     dispatcher, which a bucket's grants skip; #5935); a callout from
 //	     before it refuses an entry that carries it
-const a2aIdentityMapSchema = "9"
+//	10 -> the account value "CONSOLE" on an unnarrowed entry (the web
+//	     console server's principal, #9208): no new key, but a callout from
+//	     before it refuses the whole map, so the callout must roll with it
+//	     even where its image reference doesn't change
+const a2aIdentityMapSchema = "10"
 
 const (
 	// Release surface, resolved by a2aReleaseImage like the gateway and the

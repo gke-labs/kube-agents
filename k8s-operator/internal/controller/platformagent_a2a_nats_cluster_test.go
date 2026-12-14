@@ -39,6 +39,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
+	"github.com/gke-labs/kube-agents/k8s-operator/internal/busmigrate"
 	"github.com/gke-labs/kube-agents/k8s-operator/internal/bustest"
 )
 
@@ -1975,6 +1976,10 @@ func TestAStreamOverItsCapRefusesAGrowBeforeTheFreeze(t *testing.T) {
 		{"TASKS keeps a message past its max age", true, 3, with("TASKS", a2aBusStream{Bytes: 1, Msgs: 1, FirstTime: now.Add(-tasks.maxAge - time.Hour)}), nil, false, "older than its"},
 		{"the sizes can't be read", true, 3, nil, errors.NewServiceUnavailable("no monitor"), false, "could not be read"},
 		{"a report listing none of the streams", true, 3, map[string]a2aBusStream{}, nil, false, "lists none"},
+		// The server trims a little after max_age, so a stream it keeps at its
+		// age is a moment past it; the check allows the restore's slack.
+		{"TASKS a second past its max age, inside the slack", true, 3, with("TASKS", a2aBusStream{Bytes: 1, Msgs: 1, FirstTime: now.Add(-tasks.maxAge - time.Second)}), nil, true, ""},
+		{"TASKS past its max age by more than the slack", true, 3, with("TASKS", a2aBusStream{Bytes: 1, Msgs: 1, FirstTime: now.Add(-tasks.maxAge - busmigrate.MaxAgeSlack - time.Minute)}), nil, false, "by more than 10s"},
 		{"TASKS at its cap, inside its age", true, 3, with("TASKS", a2aBusStream{Bytes: tasks.maxBytes, Msgs: 1, FirstTime: now.Add(-time.Hour)}), nil, true, ""},
 		{"a stream the policies don't name", true, 3, with("SOMETHING_ELSE", a2aBusStream{Bytes: 1 << 40}), nil, true, ""},
 		{"a shrink isn't checked", false, 1, with("TASKS", a2aBusStream{Bytes: tasks.maxBytes + 1}), nil, true, ""},

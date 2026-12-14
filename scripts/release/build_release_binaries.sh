@@ -2,9 +2,10 @@
 # Builds the standalone binaries a GA release attaches, from the release
 # commit, one archive per binary and platform: <name>_<X.Y.Z>_<os>_<arch>.tar.gz
 # (.zip on Windows) holding a top-level <name>_<X.Y.Z>_<os>_<arch>/ directory
-# with the binary, LICENSE, a README.md and licenses/: the license and NOTICE
-# of each Go module compiled into the binary for that platform, Go's own and
-# LICENSE again, as hack/licenses/notices.sh writes them for the images.
+# with the binary, LICENSE, a README.md and licenses/: the license of each Go
+# module compiled into the binary for that platform, with the other license
+# and notice files beside it, Go's own and LICENSE again, as
+# hack/licenses/notices.sh writes them for the images.
 # package_release_bundle.sh runs it into its staging directory, so
 # checksums.txt (and its signature) and the GitHub Release cover the archives
 # like every other asset.
@@ -230,7 +231,7 @@ build_binary_archives() {
     if ! GOOS="${goos}" GOARCH="${goarch}" GOFLAGS="${BINARY_GOFLAGS}" GOTOOLCHAIN="${BINARY_GOTOOLCHAIN}" \
       NOTICES_FOR="${NOTICES_FOR_ARCHIVE}" LICENSE_FILE="${source_dir}/${REPO_LICENSE_FILE}" \
       "${NOTICES_SCRIPT}" save "${source_dir}/${module_dir}" "${stage}/${NOTICES_DIR_NAME}" "${main_package}"; then
-      echo "❌ ERROR: collecting the license notices failed for ${name} on ${goos}/${goarch}: a dependency's license is not on ${LICENSE_TOOL_DIR}/allowed-licenses.txt, or the error above stopped go-licenses." >&2
+      echo "❌ ERROR: collecting the license notices failed for ${name} on ${goos}/${goarch}: a dependency's license is not on ${LICENSE_TOOL_DIR}/allowed-licenses.txt, or the error above stopped the collection." >&2
       return 1
     fi
     failed_step="${goos}/${goarch}"

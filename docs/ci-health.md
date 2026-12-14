@@ -86,7 +86,7 @@ pool-project drift owes its owner (`gate_issue.py`), files a bug for a case
 the nightly fails on every run three nights in a row, and an infra bug when
 the nightly or a case is kept from running, dry run until armed
 ([Nightly bugs](#nightly-bugs)), keeps an issue open for the owner of each
-domain with no blocking presubmit seat ([Coverage gaps](#coverage-gaps)), renders the weekly health email beside
+domain with no blocking presubmit seat ([Coverage gaps](#coverage-gaps)), reads the validated-capabilities lane for the Validated page ([The Validated page](#the-validated-page)), renders the weekly health email beside
 `data.json` ([The weekly health email](#the-weekly-health-email)), renders the weekly presubmit full-run report
 beside `data.json` ([The weekly presubmit full-run report](#the-weekly-presubmit-full-run-report)), once a week
 cross-checks the Slack lane's overhead against `autopush` and `staging`
@@ -1422,6 +1422,38 @@ gaps, and the view then says the scorecard was not computed. It adds no digest
 line: the coverage-gap line already covers an uncovered domain. Locally,
 `python3 scripts/eval_dashboard/understudies.py --data data.json [--store store.json] --out scorecard.json`
 (`--no-github` skips the issue read).
+
+## The Validated page
+
+The dashboard's Validated page (`validated.html`) shows the newest GA release
+the validated-capabilities lane has graded, not the newest release tag:
+releases ship daily and the lane runs weekly, so the newest tag usually has no
+build yet. The collect reads it with `--validated-capabilities`
+(`scripts/eval_dashboard/validated_capabilities.py`) into data.json's
+`validated_capabilities` ([SCHEMA.md](../scripts/eval_dashboard/SCHEMA.md)),
+and the render and publish ship it with the other pages. The release and its
+commit come from the highest GA release that each lane job's newest
+`release-under-test.json` names, and its builds
+are copied with `validated_capabilities_list`'s fetch, bounded below by the
+commit's time in the checkout. Per suite case, the page shows whether it is
+validated, whether it is a declared gap, and its scored runs, passes, fails,
+safety violations, partial passes and unscored runs on the release, and it
+states the bar from `validated_capabilities_list`'s constants. That bar is the list module's interim one; the rating rule in
+[`validated-capabilities.md`](designs/validated-capabilities.md) is for the
+customer page that design describes, which this page is not. The counts stay
+in the private dashboard bucket; nothing public carries them, and the record
+holds no model, latency, token or cost field.
+
+A full lane read copies every build of the release, so a tick lists each lane
+job's newest build and reads the lane in full only when one changed, the bar
+did, or the last listing failed. When the two lane jobs last graded different releases, the page names
+the job whose cases on the newest release are missing. The fetch refuses a release whose builds have
+not all run to their end (`validated_capabilities_list` reads a cut or running
+build as one that may hide a safety violation). A refused or failed read keeps
+the last good release on the page with the error above it, and is retried an
+hour later or when a lane job's newest build changes, so while a lane build
+of the newest release runs, or after one is cut, the page shows the release
+read before it.
 
 ## The weekly health email
 

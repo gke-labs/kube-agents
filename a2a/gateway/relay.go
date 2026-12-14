@@ -1429,8 +1429,23 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 	// A task that handed the ask to cards, a delegated child's included,
 	// leaves the answer to a card's report for the whole chain.
 	toCards := cardsPending(s.Status.State, terminal) || handedOff(s.Status.State, rs.handoff)
+	if s.Status.State == lib.StateCompleted {
+		// Which sign of cards, if any, a completed turn carried: the
+		// executor's hand-off artifact, a terminal mark that leaves them
+		// running, both or neither. A turn that filed a card but reads as
+		// neither is answered as if it had answered itself (#8908).
+		g.log.Info("completed turn's hand-off read", "taskId", taskID, "conversation", rec.Key,
+			"handoffArtifact", rs.handoff, "cardsMark", cardsPending(s.Status.State, terminal), "toCards", toCards)
+	}
 	if toCards {
 		rec.markCardsAnswer(taskID)
+		// A HandOffObserver (the inject door) is told at the chain's end
+		// (observeTaskTerminal) for either sign of cards; a console chain
+		// is marked below, for the hand-off artifact alone, as before.
+		if !isConsoleConversation(rec.Key) && g.observesHandOffs(rec.Key) {
+			root, _ := rec.observedAs(taskID)
+			rec.markCardsPending(root)
+		}
 	}
 
 	// doneLine is the task's live message on a backend that answers on the
@@ -1495,6 +1510,14 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 		} else if !isConsoleConversation(rec.Key) {
 			if ref.TerminalObserved && result == completedNonTextResult {
 				// The heal already posted the status card; skip completedNonTextResult.
+			} else if rec.handOffOnly(taskID, result) {
+				// A turn that minted a child ended on its hand-off line
+				// ("delegated to platform"). The child's status line already
+				// says where the ask went, and the answer follows from the
+				// child or the wake; posted, the line led the room's reply
+				// ahead of an answer whose opening the person had fixed
+				// (#8908).
+				g.log.Info("hand-off line not posted: the turn delegated", "taskId", taskID)
 			} else if doneLine != "" && (toCards || (rs.turnsStarted == 0 && rs.steersSent == 0 && g.answersWholeOnLine(rec.Key, answer))) && result != completedNonTextResult {
 				// The task's live message becomes the acknowledgement, or
 				// the whole answer where the backend takes one that fits

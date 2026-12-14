@@ -151,8 +151,20 @@ type notifyFeedbackTarget interface {
 // conversation (Gateway.reports): under the root of the task it reported
 // on for a console post, under the key alone (root "") for a post into a
 // chat thread, so a reply under it can carry the report to the executor.
+// message is the id of the post the report landed as, which a click on one
+// of that post's buttons names.
 type notifyReportKeeper interface {
-	KeepReport(conversation, root, text string)
+	KeepReport(conversation, root, message, text string)
+}
+
+// notifyMemoryReportKeeper is the optional extension a notifyReportKeeper
+// implements when keeping a report has a durable bucket write that can run
+// after the notify reply is sent: KeepReportMemory records the report in
+// memory at once and returns the bucket write to run after job.answer along
+// with a rollback closure that undoes the memory write if emitting the post
+// fails.
+type notifyMemoryReportKeeper interface {
+	KeepReportMemory(conversation, root, message, text string) (store, rollback func())
 }
 
 // notifyPostFeedback is the optional extension NotifyConversations
@@ -232,7 +244,13 @@ type Notifier struct {
 	// word, so a home shared or archived after it was learned receives no
 	// post; a check that cannot be made posts as before.
 	homeVerify func(ctx context.Context, home string) (refused string, err error)
-	poster     notifyPoster
+	// destinationVerify, when set, checks a schedule's destination before
+	// each post to it (schedule_destinations.go, checkDestination), and
+	// destinationUnchecked marks a backend with no such check (Teams). A
+	// route with neither posts to no destination.
+	destinationVerify    func(ctx context.Context, channel string) (refused string, err error)
+	destinationUnchecked bool
+	poster               notifyPoster
 	// backend names the route's backend on the posts it keeps
 	// (notify_refused.go): lib's NotifyPlatform name.
 	backend string
@@ -349,7 +367,7 @@ func NewTeamsNotifier(poster notifyPoster, home string, log *slog.Logger) (*Noti
 		log = slog.Default()
 	}
 	n := &Notifier{subject: lib.NotifySubjectTeams, home: home, poster: poster, log: log,
-		convPrefix: teamsKeyPrefix, backend: lib.NotifyPlatformTeams}
+		convPrefix: teamsKeyPrefix, backend: lib.NotifyPlatformTeams, destinationUnchecked: true}
 	n.threadOK = teamsThreadInHome
 	return n, nil
 }
@@ -504,6 +522,15 @@ type notifyJob struct {
 	// postConsole resolved it for the frame; "" when it named none. reply
 	// keeps the post under it.
 	rootTask string
+	// destination marks a scheduled report's post to its schedule's
+	// destination (postDestinationReport): home is then that channel, which
+	// passes checkDestination and not the home channel's check.
+	destination bool
+	// reportKept says the job's report was already kept in memory before
+	// postConsole emitted the notify frame; storeReport, when non-nil, is
+	// the durable bucket write to run after job.answer.
+	reportKept  bool
+	storeReport func()
 	// failed, when set, is handed the error behind a refusal just before the
 	// job is answered, so a requester in this process (postHomeReport) can
 	// read the error's type; the answer itself carries only its text.
@@ -517,6 +544,19 @@ func (j notifyJob) fail(err error) {
 	}
 }
 
+// keepReport records a report in memory at once and returns the durable
+// bucket write to run after job.answer (nil when there is none).
+func (n *Notifier) keepReport(conversation, root, message, text string) func() {
+	if keeper, ok := n.conv.(notifyMemoryReportKeeper); ok {
+		store, _ := keeper.KeepReportMemory(conversation, root, message, text)
+		return store
+	}
+	if keeper, ok := n.conv.(notifyReportKeeper); ok {
+		keeper.KeepReport(conversation, root, message, text)
+	}
+	return nil
+}
+
 // reply answers the job. When the answer says nothing was posted and the
 // requester has already stopped waiting, nobody hears it and the requester
 // has recorded the text as possibly posted ("outcome unknown"), so the loss
@@ -527,7 +567,6 @@ func (n *Notifier) reply(job notifyJob, r lib.NotifyReply) {
 			"reason", r.Error, "thread", job.req.Thread, "conversation", job.req.Conversation,
 			"text", firstLine(job.req.Text, notifyLostLineMax))
 	}
-	job.answer(r)
 	// A report that landed is kept for the reply under it: a post the
 	// kanban notifier marked as a card's report (report, set on the settled
 	// card's report post alone). Into a console conversation it is kept
@@ -536,10 +575,19 @@ func (n *Notifier) reply(job notifyJob, r lib.NotifyReply) {
 	// reply_to alone cannot tell them apart); into a chat thread
 	// (lib.ThreadKeyedConversation), under the key alone, for the next
 	// human turn there to take once, since a thread reply names no task.
+	// It is kept with the id of the post it landed as, for a click on one
+	// of that post's buttons, which is under that report alone.
+	// Kept in memory before answering so a caller acting as soon as the
+	// reply arrives finds the report already recorded, while the durable
+	// bucket write runs after job.answer so the requester never waits on KV.
 	if r.Error == "" && r.MessageID != "" && job.req.Report && (job.rootTask != "" || lib.ThreadKeyedConversation(job.req.Conversation)) {
-		if keeper, ok := n.conv.(notifyReportKeeper); ok {
-			keeper.KeepReport(job.req.Conversation, job.rootTask, job.req.Text)
+		if !job.reportKept {
+			job.storeReport = n.keepReport(job.req.Conversation, job.rootTask, r.MessageID, job.req.Text)
 		}
+	}
+	job.answer(r)
+	if r.Error == "" && job.storeReport != nil {
+		job.storeReport()
 	}
 	// After the answer, so the requester does not wait on the session lock,
 	// and only for a post that landed, so the ask's reaction comes off when
@@ -891,7 +939,10 @@ func (n *Notifier) post(job notifyJob) {
 			return
 		}
 	}
-	if job.req.Conversation == "" && n.home == "" && job.home != "" && n.homeVerify != nil {
+	if job.destination && !n.checkDestination(job) {
+		return
+	}
+	if !job.destination && job.req.Conversation == "" && n.home == "" && job.home != "" && n.homeVerify != nil {
 		// One check per job, on the worker, for a home the file named: the
 		// CR's value is the install's word and is not checked.
 		ctx, cancel := context.WithTimeout(context.Background(), notifyHomeCheckTimeout)
@@ -958,7 +1009,7 @@ func (n *Notifier) post(job notifyJob) {
 		}
 		if err != nil {
 			hint := ""
-			if job.req.Conversation == "" {
+			if job.req.Conversation == "" && !job.destination {
 				hint = n.homePostHint(err)
 			}
 			n.log.Error("notify post failed", "home", job.home, "thread", thread, "chunk", i+1, "err", err, "hint", hint)
@@ -1017,8 +1068,22 @@ func (n *Notifier) postConsole(job notifyJob) {
 		cancel()
 	}
 	job.rootTask = replyTo
+	var rollbackReport func()
+	if job.req.Report && job.rootTask != "" {
+		// Kept in memory before the frame goes out, as handlePlantReport
+		// does, so a reader woken by the frame finds the report at once;
+		// the durable bucket write runs in reply after job.answer, and a
+		// failed frame rolls the memory entry back.
+		if keeper, ok := n.conv.(notifyMemoryReportKeeper); ok {
+			job.storeReport, rollbackReport = keeper.KeepReportMemory(conversation, job.rootTask, messageID, job.req.Text)
+			job.reportKept = true
+		}
+	}
 	message, err := n.frames.PostNotifyFrame(conversation, messageID, job.req.Text, replyTo, job.req.Report, edit)
 	if err != nil {
+		if rollbackReport != nil {
+			rollbackReport()
+		}
 		n.log.Error("notify post failed", "conversation", conversation, "update", key, "err", err)
 		n.reply(job, lib.NotifyReply{Error: "post failed: " + err.Error()})
 		return
@@ -1717,17 +1782,25 @@ func (c gatewayConversations) ReplyToRoot(ctx context.Context, conversation, tas
 	return root
 }
 
-// KeepReport keeps a report the route posted into a conversation, under
-// the root of the task it reported on, or under the conversation alone
-// when root is "" (notifyReportKeeper).
-func (c gatewayConversations) KeepReport(conversation, root, text string) {
-	c.g.reports.put(conversation, root, text)
+// KeepReport keeps a report the route posted into a conversation as
+// message, under the root of the task it reported on, or under the
+// conversation alone when root is "" (notifyReportKeeper).
+func (c gatewayConversations) KeepReport(conversation, root, message, text string) {
+	c.g.reports.put(conversation, root, message, text)
+}
+
+// KeepReportMemory records a report in memory at once and returns the
+// durable bucket write to run after job.answer along with a rollback
+// closure if emitting the post fails (notifyMemoryReportKeeper).
+func (c gatewayConversations) KeepReportMemory(conversation, root, message, text string) (func(), func()) {
+	return c.g.reports.keepMemory(conversation, root, message, text)
 }
 
 // KeepPlantedReport keeps a report the inject door's plant route planted,
 // under the root it minted, in the plant route's own cache (ReportKeeper).
 func (c gatewayConversations) KeepPlantedReport(conversation, root, text string) {
-	c.g.planted.put(conversation, root, text)
+	// A planted report is no chat post: no message id, so no click names it.
+	c.g.planted.put(conversation, root, "", text)
 }
 
 func (c gatewayConversations) Post(conversation, text string) (string, error) {

@@ -276,6 +276,13 @@ type LeaseRenewal struct {
 	// still gets a lease-expired terminal, which the fold drops as a write
 	// after the final event.)
 	Final bool `json:"final,omitempty"`
+	// State is the terminal state the worker says it published, on its
+	// final renewal only: the worker's own word, which the dispatcher counts
+	// under a label that says so and nothing else reads (no alert, no gate,
+	// no breaker: docs/designs/profile-pod-telemetry.md, the row "Metrics").
+	// Optional in both directions: a worker that predates it sends none, and
+	// a dispatcher that predates it ignores it, so it is never validated.
+	State TaskState `json:"state,omitempty"`
 }
 
 // Validate reports whether r names a task.

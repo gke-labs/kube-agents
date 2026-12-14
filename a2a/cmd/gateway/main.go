@@ -322,14 +322,18 @@ func realMain(ctx context.Context, log *slog.Logger) error {
 		log.Error("gateway", "err", err)
 		return err
 	}
+	// The console adapter checks a frame's login token with the gateway's
+	// own verifier (#9208): one key cache, one start-up log line.
+	console.SetIdentityVerifier(gw.ConsoleIdentity())
 	armResolvedScope(cfg, gw, log)
 	armScheduleCheck(ctx, cfg, gw, log)
 	// lead is all of the gateway's work: the chat.notify routes and Run.
 	// Under the election it runs only while this replica holds the lease.
 	lead := func(ctx context.Context, opts gateway.RunOptions) error {
 		notifiers := chatNotifiers(cfg, backendAdapters, gw.Conversations, log)
-		// A schedule trigger's report posts to the home channel through the
-		// same routes (gateway/scheduled_reports.go).
+		// A schedule trigger's report posts to the home channel, or to its
+		// schedule's destination, through the same routes
+		// (gateway/scheduled_reports.go).
 		gw.SetHomeReporters(notifiers...)
 		for _, notifier := range notifiers {
 			// Home posts refused for want of a home channel are kept in the
@@ -503,7 +507,7 @@ func injectNotifier(door *gateway.InjectAdapter, conversations func(gateway.Adap
 // no live turn: proactive posts to the home channel, and a kanban card's
 // report back into the conversation it came from, checked against the
 // gateway's session records (conversations is gw.Conversations). With no home
-// channel it serves conversation requests only. A malformed home channel
+// channel it serves conversation requests, and a schedule's destination, only. A malformed home channel
 // leaves the route unarmed rather than the gateway down: chat ingress matters
 // more than these posts.
 func chatNotifier(cfg *gateway.Config, backend gateway.Adapter, conversations func(gateway.Adapter) gateway.NotifyConversations,
@@ -522,6 +526,9 @@ func chatNotifier(cfg *gateway.Config, backend gateway.Adapter, conversations fu
 			return nil
 		}
 		n.SetConversations(conversations(slack))
+		// A built-in schedule's destination passes Slack's check before each
+		// post to it (gateway/schedule_destinations.go).
+		n.SetDestinationVerifier(slack.CheckDestination)
 		return n
 	}
 	if teams, ok := backend.(*gateway.TeamsAdapter); ok {
@@ -553,6 +560,7 @@ func chatNotifier(cfg *gateway.Config, backend gateway.Adapter, conversations fu
 		return nil
 	}
 	n.SetConversations(conversations(gchat))
+	n.SetDestinationVerifier(gchat.CheckDestination)
 	return n
 }
 

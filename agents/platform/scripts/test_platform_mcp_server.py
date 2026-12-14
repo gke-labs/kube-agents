@@ -2378,5 +2378,34 @@ class FleetScopeToolTest(unittest.TestCase):
         self.assertFalse(self._call(None)["declared"])
 
 
+class SessionKvServerLaunchTest(unittest.TestCase):
+    """The session store's server is started under masked_log.py, never with
+    its output on a raw log file."""
+
+    def _launch(self):
+        sock = MagicMock()
+        sock.__enter__.return_value = sock
+        sock.connect_ex.return_value = 111  # nothing listening on the port
+        with patch.object(platform_mcp_server.socket, "socket", return_value=sock), \
+                patch.object(platform_mcp_server.subprocess, "Popen") as popen:
+            platform_mcp_server.start_session_kv_server()
+        self.assertEqual(popen.call_count, 1)
+        return popen.call_args
+
+    def test_the_server_runs_under_the_masking_wrapper(self):
+        args, kwargs = self._launch()
+        argv = args[0]
+        self.assertEqual(argv[1:5], [platform_mcp_server.MASKED_LOG_WRAPPER, "--append",
+                                     "/opt/data/logs/session_kv_server.log", "--"])
+        self.assertEqual(platform_mcp_server.MASKED_LOG_WRAPPER, "/opt/defaults/scripts/masked_log.py")
+        self.assertIn("session_kv_server:app", argv[argv.index("--"):])
+
+    def test_no_raw_log_file_is_handed_to_the_process(self):
+        _args, kwargs = self._launch()
+        self.assertIs(kwargs["stdout"], subprocess.DEVNULL)
+        self.assertIs(kwargs["stdin"], subprocess.DEVNULL)
+        self.assertNotIn("stderr", kwargs)  # the wrapper's own errors go to our stderr
+
+
 if __name__ == '__main__':
     unittest.main()

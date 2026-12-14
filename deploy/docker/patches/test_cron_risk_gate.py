@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import unittest
 
+import cron_risk_gate
 from cron_risk_gate import (
     cron_command_policy_block,
     cron_content_block,
@@ -208,7 +209,7 @@ class CronRiskGateTest(unittest.TestCase):
                 self.assertFalse(block["approved"])
 
         # Legitimate dry-run flags alongside value-taking flags must still be approved
-        self.assertIsNone(cron_command_policy_block("kubectl delete ns prod --cache-dir /tmp --dry-run=client", "high"))
+        self.assertIsNone(cron_command_policy_block("kubectl delete ns prod --request-timeout 5s --dry-run=client", "high"))
         self.assertIsNone(cron_command_policy_block("kubectl delete ns prod -n default --dry-run=client", "high"))
         self.assertIsNone(cron_command_policy_block("kubectl delete ns prod --dry-run=client -n default", "high"))
 
@@ -227,13 +228,28 @@ class CronRiskGateTest(unittest.TestCase):
                 self.assertIsNotNone(block, f"{cmd} must be refused under high risk")
                 self.assertFalse(block["approved"])
 
-        # Legitimate read commands with global flags must be approved
+        # A flag in front of the verb that is not one of kubectl's global
+        # flags takes the next word in kubectl's reading, and a flag that
+        # writes a file is refused wherever it stands.
         for cmd in (
             "kubectl --profile-output /tmp/prof get pods",
             "kubectl --profile-output=/tmp/prof get pods",
             "oc --profile-output /tmp/prof get pods",
             "kubectl --all-namespaces get pods",
             "kubectl -A get pods",
+        ):
+            with self.subTest(cmd=cmd):
+                block = cron_command_policy_block(cmd, "high")
+                self.assertIsNotNone(block, f"{cmd} must be refused under high risk")
+                self.assertFalse(block["approved"])
+
+        # Legitimate read commands with global flags must be approved
+        for cmd in (
+            "kubectl --request-timeout 5s get pods",
+            "kubectl --request-timeout=5s get pods",
+            "oc -n prod get pods",
+            "kubectl --context gke_p_l_c -n prod get pods",
+            "kubectl --match-server-version get pods",
         ):
             with self.subTest(cmd=cmd):
                 self.assertIsNone(cron_command_policy_block(cmd, "high"), f"{cmd} should be approved")
@@ -611,6 +627,104 @@ class CronRiskGateTest(unittest.TestCase):
                 block = cron_command_policy_block(cmd, "high")
                 self.assertIsNotNone(block, f"{cmd} must be refused under high risk")
                 self.assertFalse(block["approved"])
+
+    def test_kubectl_is_read_the_way_kubectl_reads_it(self):
+        """kubectl finds its command past a flag and an empty word, and reads `_` in a flag name as `-`.
+
+        Each refused command below ran what the comment says on kubectl
+        v1.35.10 and v1.36.7 (the first request at -v=6, against a closed
+        port), while the gate read a bare `cluster-info` or a client dry run.
+        """
+        refused = [
+            # kubectl does not know dump's flags on `cluster-info`, takes the
+            # next word as the flag's value, and runs `dump`.
+            "kubectl cluster-info -A x dump",
+            "kubectl cluster-info --all-namespaces x dump",
+            "kubectl cluster-info --show-managed-fields x dump",
+            "kubectl cluster-info --allow-missing-template-keys false dump",
+            "kubectl cluster-info -A x dump --output-directory=/tmp/x",
+            "kubectl cluster-info --all-namespaces=true dump",
+            "kubectl cluster-info --output=json dump",
+            "kubectl cluster-info -o json dump",
+            "kubectl cluster-info --namespaces x dump",
+            "kubectl cluster-info --all_namespaces x dump",
+            "k cluster-info -A x dump",
+            "oc cluster-info -A x dump",
+            # Both words anywhere in the segment, whatever sits between.
+            "kubectl cluster-info x dump",
+            "kubectl cluster-info -n dump",
+            "kubectl cluster-info -- dump",
+            "kubectl -n prod cluster-info -A x dump",
+            # kubectl drops an empty word when it finds the command.
+            "kubectl cluster-info '' dump",
+            'kubectl cluster-info "" dump',
+            "kubectl cluster-info '' dump --all-namespaces",
+            "kubectl '' cluster-info dump",
+            "kubectl '' get pods",
+            "kubectl get '' pods",
+            "kubectl get pods ''",
+            "kubectl top '' pod",
+            "kubectl '' delete pod x",
+            "kubectl rollout '' status deploy/x",
+            "kubectl config '' view",
+            "oc get '' pods",
+            # The last --dry-run wins in either spelling, so these are writes.
+            "kubectl delete ns foo --dry-run=client --dry_run=none",
+            "kubectl delete ns foo --dry-run=client --dry_run=false",
+            "kubectl delete ns foo --dry-run=server --dry_run=none",
+            "kubectl apply -f x.yaml --dry-run=client --dry_run=none",
+            "oc delete pod x --dry-run=client --dry_run=none",
+            # Every --dry-run written must ask for a dry run, in either spelling.
+            "kubectl delete ns foo --dry_run=none --dry-run=client",
+            # Refused as written before, and still: the other reading allows nothing.
+            "kubectl delete ns foo --dry_run=client",
+            "kubectl delete ns foo --dry_run=none",
+            "kubectl --request_timeout 5s get pods",
+            "kubectl --request_timeout 5s delete pod x",
+        ]
+        for cmd in refused:
+            with self.subTest(cmd=cmd):
+                block = cron_command_policy_block(cmd, "high")
+                self.assertIsNotNone(block, f"{cmd} must be refused under high risk")
+                self.assertFalse(block["approved"])
+
+        allowed = [
+            "kubectl cluster-info",
+            "kubectl cluster-info -n kube-system",
+            "kubectl cluster-info --context gke_p_l_c",
+            "kubectl cluster-info --request-timeout=5s",
+            # `dump` is refused with `cluster-info` only.
+            "kubectl get pods dump",
+            "kubectl logs dump -n prod",
+            "kubectl describe pod dump",
+            # An empty value of a flag is no word.
+            "kubectl get pods -l ''",
+            "kubectl get pods -n ''",
+            # A client dry run in the hyphenated spelling.
+            "kubectl delete ns foo --dry-run=client",
+            # An underscore spelling of a flag of a read.
+            "kubectl get pods --all_namespaces",
+            "kubectl get pods --field_selector=status.phase=Running",
+            # A flag name after `--` is not kubectl's.
+            "kubectl get pods -- --dry_run=none",
+        ]
+        for cmd in allowed:
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(cron_command_policy_block(cmd, "high"), f"{cmd} should be approved")
+
+    def test_the_other_cobra_tools_refuse_a_command_hidden_by_an_empty_word(self):
+        # gh and helm drop an empty word as kubectl does. Their rules need a
+        # listed word in a fixed place, or refuse a mutating word anywhere,
+        # so an empty word hides nothing from them.
+        for cmd in (
+            "gh pr '' merge 1",
+            "gh '' pr merge 1",
+            "gh pr view '' merge",
+            "helm '' install x y",
+            "helm list '' install",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertIsNotNone(cron_command_policy_block(cmd, "high"), f"{cmd} must be refused")
 
     def test_gcloud_extended_commands_and_evasions(self):
         allowed = [
@@ -1370,7 +1484,6 @@ class CronRiskGateTest(unittest.TestCase):
             "kubectl auth can-i create deployments",
             "kubectl auth can-i delete pods -n default",
             "kubectl auth can-i '*' '*' --all-namespaces",
-            "kubectl auth can-i get pods --as=system:serviceaccount:default:sa",
             "kubectl auth can-i --list --namespace=kube-system",
             "kubectl auth whoami",
             "kubectl config view --minify",
@@ -1659,15 +1772,16 @@ class CronRiskGateTest(unittest.TestCase):
             "gcloud --project my-proj compute instances list",
             "gcloud --format=json compute instances list",
             "gcloud --filter=\"status=RUNNING\" compute instances list",
-            "gcloud --account=sa@proj.iam.gserviceaccount.com compute instances list",
             "gcloud --verbosity=info compute instances list",
-            "gcloud --impersonate-service-account=sa@proj.iam.gserviceaccount.com compute instances list",
         ]
         for cmd in allowed:
             with self.subTest(cmd=cmd):
                 self.assertIsNone(cron_command_policy_block(cmd, "high"), f"{cmd} should be approved")
 
         refused = [
+            # A read as another principal: the broker refuses both flags by name.
+            "gcloud --account=sa@proj.iam.gserviceaccount.com compute instances list",
+            "gcloud --impersonate-service-account=sa@proj.iam.gserviceaccount.com compute instances list",
             "gcloud --project my-proj compute instances delete vm1",
             "gcloud --account sa@proj.iam.gserviceaccount.com compute firewall-rules create evil",
             "gcloud --unknown-flag compute instances list",
@@ -1770,16 +1884,36 @@ class CronRiskGateTest(unittest.TestCase):
                 self.assertFalse(block["approved"])
 
     def test_variable_expansion_evasion_guards(self):
+        # A read-only utility takes a variable: no word of it selects a write.
         allowed = [
-            "kubectl get pods -l app=$APP",
-            "kubectl get pods -n $NAMESPACE",
-            "kubectl describe pod $POD_NAME",
+            "echo $HOME",
+            "cat $FILE",
+            "kubectl get pods -n prod | grep $NAME",
+            "printf '%s\\n' value",
         ]
         for cmd in allowed:
             with self.subTest(cmd=cmd):
                 self.assertIsNone(cron_command_policy_block(cmd, "high"), f"{cmd} should be approved")
 
         refused = [
+            # The shell splits the value of a variable into words after the
+            # gate has read the line, so a tool segment with one is refused.
+            "kubectl get pods -l app=$APP",
+            "kubectl get pods -n $NAMESPACE",
+            "kubectl get pods -n ${NAMESPACE}",
+            'kubectl get pods -n "$NAMESPACE" -l "app=$APP"',
+            "kubectl describe pod $POD_NAME",
+            "printf -v X 'default delete pod x'; kubectl -n $X get pods",
+            "printf -v X 'o/r close 5'; gh pr -R $X list",
+            'X=a; kubectl get "--$X"',
+            'kubectl get "--a$X"',
+            "gcloud container clusters list --project $PROJECT",
+            "helm list -n $NAMESPACE",
+            "gh pr list -R $REPOSITORY",
+            # `printf -v` sets a variable for a later command of the line.
+            "printf -v X value",
+            "printf -vX value",
+            "printf -- -v X value",
             "$COMMAND get pods",
             "kubectl $VERB pods",
             "kubectl ${VERB} pods",
@@ -1851,6 +1985,579 @@ class CronRiskGateTest(unittest.TestCase):
                 self.assertIsNotNone(block, f"{cmd} must be refused")
                 self.assertFalse(block["approved"])
 
+    def _assert_refused(self, commands):
+        for cmd in commands:
+            with self.subTest(cmd=cmd):
+                block = cron_command_policy_block(cmd, "high")
+                self.assertIsNotNone(block, f"{cmd!r} must be refused under high risk")
+                self.assertFalse(block["approved"])
+
+    def _assert_allowed(self, commands):
+        for cmd in commands:
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(cron_command_policy_block(cmd, "high"), f"{cmd!r} should be approved")
+
+    def test_a_flag_in_front_of_the_command_cannot_hide_a_write_verb(self):
+        # cobra gives the next word to every flag in front of a command that
+        # the command above does not register as boolean. Each of these read
+        # as a `get`, a `status` or a `list` and ran the write named in it.
+        self._assert_refused([
+            "kubectl --force -n delete get pod x -n prod",
+            "kubectl --quiet -n exec get pod/x -n prod -- sh -c id",
+            "kubectl --recursive -n apply get -f /tmp/x -n prod",
+            "kubectl --all events delete",
+            "kubectl -w -n delete get pod x",
+            "kubectl --help -n delete get pod x -n prod --help=false",
+            "kubectl -h -n delete get pod x",
+            "kubectl rollout -R -n restart status deployment x -n prod",
+            "kubectl rollout --recursive -n restart status deployment x",
+            "kubectl auth --recursive -n reconcile can-i -f x.yaml",
+            "kubectl config --quiet -n set-context view",
+            "oc --force -n delete get pod x -n prod",
+            # A value flag whose value is `--`: the words after it are still kubectl's.
+            "kubectl -n -- delete pod x",
+            # helm and gh are cobra tools too.
+            "helm --force -n upgrade list -n x chart",
+            "helm --all -n uninstall list rel",
+            "helm --output upgrade list rel chart",
+            "gh --paginate -R delete repo view o/r",
+            "gh pr --web -R merge view 1",
+            "gh -R o/r pr list",
+            # gcloud: a flag of unknown arity inside the command path.
+            "gcloud container --uri x clusters list",
+            "gcloud --recursive x compute instances list",
+        ])
+        self._assert_allowed([
+            "kubectl get pod x -n prod --force",
+            "kubectl -n prod get pods",
+            "kubectl --namespace=prod get pods -A",
+            "kubectl --context gke_p_l_c --request-timeout=5s get nodes -o wide",
+            "kubectl rollout -n prod status deployment/x",
+            "kubectl rollout status deployment/x -n prod --watch=false",
+            "kubectl rollout --namespace=prod history deployment/x",
+            "kubectl auth -n prod can-i list pods",
+            "kubectl config view --minify",
+            "kubectl get pods --help",
+            "helm list -A",
+            "helm -n prod list",
+            "helm --kube-context c --namespace=prod status rel",
+            "helm get values rel -n prod -o yaml",
+            "gh pr list -R o/r --state open",
+            "gh pr -R o/r view 12 --json title",
+            "gh issue view 5 --repo o/r",
+            "gh search issues kube --limit 5",
+            "gcloud --project p container clusters list --format=json",
+            "gcloud container clusters describe c --region us-central1 --project p",
+            "gcloud -q compute instances list",
+        ])
+
+    def test_a_dry_run_is_one_only_when_every_reading_says_so(self):
+        self._assert_refused([
+            # `--cascade` takes no next word, so the second flag is kubectl's.
+            "kubectl delete pod y -n prod --dry-run=client --cascade --dry-run=none",
+            # An unknown short flag takes the dry run as its value.
+            "kubectl set env deploy/x A=b -e --dry-run=client",
+            "kubectl delete pod x -l --dry-run=client",
+            "kubectl delete pod x --field-manager --dry-run=client",
+            "kubectl delete pod x --cascade --dry-run=client",
+            "kubectl delete pod x -Al --dry-run=client",
+            # After `--` it is an argument.
+            "kubectl delete pod x -- --dry-run=client",
+            "kubectl delete pod -- x --dry-run=client",
+            # `-l` takes `--`, and the flag after it is kubectl's.
+            "kubectl delete pod x --dry-run=client -l -- --dry-run=none",
+            # Every one written must ask for a dry run.
+            "kubectl delete pod x --dry-run=none --dry-run=client",
+            "kubectl delete pod x --dry-run --dry-run=client",
+            "kubectl delete pod x --dry-run=client --dry-run=false",
+            "kubectl delete pod x --dry-run=clientx",
+            "kubectl delete pod x --dry-run=c",
+            "kubectl delete pod x --dry-run=",
+            "oc delete pod x --dry-run=client --cascade --dry-run=none",
+            # With --raw kubectl sends the POST, DELETE or PUT and ignores the dry run.
+            "kubectl create --raw /api/v1/namespaces/default/configmaps -f /tmp/cm.json --dry-run=client",
+            "kubectl delete --raw /api/v1/namespaces/default/configmaps/x --dry-run=client",
+            "kubectl replace --raw=/api/v1/namespaces/default/configmaps/x -f /tmp/cm.json --dry-run=server",
+            "kubectl create --dry-run=client --raw=/api/v1/namespaces -f /tmp/ns.json",
+        ])
+        self._assert_allowed([
+            "kubectl delete pod y -n prod --dry-run=client",
+            "kubectl delete pod y --dry-run=server -n prod",
+            "kubectl delete pod y --cascade=orphan --dry-run=client",
+            "kubectl set env deploy/x A=b --dry-run=client -o yaml",
+            "kubectl apply -f x.yaml --dry-run=server --dry-run=client",
+            "kubectl create -f x.yaml -o yaml --dry-run=client",
+        ])
+
+    def test_the_words_judged_are_the_words_the_shell_hands_the_tool(self):
+        self._assert_refused([
+            # The shell drops a comment; the flag in it never reaches kubectl.
+            "kubectl delete ns foo # --dry-run=client",
+            "kubectl delete ns foo #--dry-run=client",
+            "kubectl delete ns foo;# x\nkubectl delete ns bar # --dry-run=client",
+            "# only a comment",
+            "   # only a comment\n# and another",
+            # A default, an alternative, a substring: text the gate does not see as a word.
+            "kubectl delete ns foo --dry-run=client ${Z:---dry-run=none}",
+            "kubectl cluster-info ${Z:-dump}",
+            "kubectl cluster-info ${Z-dump}",
+            "kubectl get pods ${Z:+x}",
+            "kubectl get pods ${!Z}",
+            "kubectl get pods ${Z:0:2}",
+            "kubectl get pods ${#Z}",
+            'kubectl get pods "${Z:-x}"',
+            "kubectl get pods $1",
+            "kubectl get pods $@",
+            'kubectl get pods "$*"',
+            "kubectl get pods $?",
+            "kubectl get pods $[1+1]",
+            # ANSI-C and locale quoting.
+            "kubectl cluster-info $'dump'",
+            "kubectl cluster-info $'du\\x6dp'",
+            'kubectl cluster-info $"dump"',
+            # Brace expansion.
+            "kubectl cluster-info {dump,}",
+            "kubectl cluster-info d{u,}mp",
+            "kubectl delete ns foo --dry-run=client {--dry-run=none,}",
+            "kubectl get pods -{-profile-output=/opt/data/jobs.json,}",
+            "kubectl get pods x{1..3}",
+            # A variable or a pattern can become `dump` or a second dry run.
+            "kubectl cluster-info $Z",
+            "kubectl cluster-info d*",
+            "kubectl delete ns foo --dry-run=client $Z",
+            "kubectl delete ns foo --dry-run=client x*",
+            # A pattern that can match a flag or a command word.
+            "kubectl get pods *",
+            "kubectl get pods --p*",
+            "kubectl get pods -?",
+            "kubectl get pods [a-z]*",
+            "kubectl get pods $Z*",
+            # A line continuation joins what the lexer reads as two things.
+            "kubectl cluster-info du\\\nmp",
+            'kubectl cluster-info "du\\\nmp"',
+            "kubectl get pods \\",
+            # A carriage return is a blank to the lexer and a character to the shell.
+            "kubectl get pods\rdelete",
+            "kubectl get pods\r\n",
+            # A quoted operator is an argument to the shell: one command, not two.
+            "kubectl delete pod x --dry-run=client ';' echo --dry-run=none",
+            "kubectl delete pod x --dry-run=client \\; echo --dry-run=none",
+            'kubectl delete pod x --dry-run=client "&&" echo --dry-run=none',
+            "kubectl delete pod x --dry-run=client '|' cat --dry-run=none",
+            "kubectl get pods '2>' /dev/null",
+            "kubectl get pods \\> /dev/null",
+            # A number apart from the redirect, or quoted, is an argument to
+            # the shell; read as a descriptor it moved the verb.
+            "kubectl --request-timeout 5 >/dev/null run get --image=x",
+            "kubectl -n 2 >/dev/null drain get",
+            "kubectl --request-timeout '5'>/dev/null run get --image=x",
+            'kubectl --request-timeout "5">/dev/null run get --image=x',
+            "kubectl --request-timeout \\5>/dev/null run get --image=x",
+            "kubectl -n 2 \t>>/dev/null drain get",
+            "kubectl -n 0 </dev/null drain get",
+            # The two readings of a double-quoted backslash differ.
+            'kubectl get pods "a\\$b"',
+            # An unfinished quote.
+            "kubectl get pods 'x",
+            'kubectl get pods "x',
+        ])
+        self._assert_allowed([
+            "kubectl get pods # inspect pods",
+            "kubectl get pods -n prod # --dry-run=client",
+            "kubectl get pods#x",
+            "kubectl get pods -l 'app=a#b'",
+            "kubectl get pods # one\nkubectl get nodes # two",
+            "kubectl get pods | grep 'Running$'",
+            'kubectl get pods | grep "Running$"',
+            "kubectl get pods -o jsonpath='{.items[*].metadata.name}'",
+            "kubectl get pods -o jsonpath={.items[*].metadata.name}",
+            "kubectl get pods -o custom-columns=NAME:.metadata.name,IMG:.spec.containers[*].image",
+            "kubectl get pods -o jsonpath='{range .items[*]}{.metadata.name},{.status.phase}{end}'",
+            "kubectl get pods -l 'app in (a,b)'",
+            "kubectl get pods -l app=a,tier=b",
+            "kubectl get --raw '/apis/metrics.k8s.io/v1beta1/nodes?limit=5'",
+            "kubectl get pods | jq '.items[] | select(.status.phase != \"Running\") | .metadata.name'",
+            "kubectl get pods | grep -v ';'x",
+            "kubectl get pods -l 'a;b'",
+            "kubectl get pods 2>/dev/null | head -n 5",
+            "kubectl get pods >/dev/null 2>&1",
+            "kubectl get pods --tail 5 | head -n 2",
+            "kubectl logs x --tail=5 2>/dev/null",
+            "gh pr list --search 'is:open label:\"a b\"'",
+            "tail -n 5 /var/log/app*.log",
+        ])
+
+    def test_a_flag_that_changes_identity_or_writes_a_file_is_refused(self):
+        self._assert_refused([
+            "kubectl version --client --profile=cpu --profile-output=/opt/data/jobs.json",
+            "kubectl version --client --profile cpu --profile-output /opt/data/jobs.json",
+            "kubectl get pods --profile_output=/opt/data/jobs.json",
+            "kubectl get pods --cache-dir=/opt/data/x",
+            "kubectl get pods --cache_dir /opt/data/x",
+            "kubectl cluster-info --output-directory=/tmp/x",
+            "kubectl get pods --as system:admin",
+            "kubectl get pods --as=system:admin",
+            "kubectl get pods --as-group=system:masters",
+            "kubectl get pods --as_group=system:masters",
+            "kubectl get pods --kuberc /tmp/k",
+            "kubectl get pods --kuberc=/tmp/k",
+            "kubectl get pods --server https://127.0.0.1:8443",
+            "kubectl get pods -s https://127.0.0.1:8443",
+            "kubectl get pods -shttps://127.0.0.1:8443",
+            "kubectl get pods -As https://127.0.0.1:8443",
+            "kubectl get pods --token x",
+            "kubectl get pods --user admin",
+            "kubectl get pods --client-certificate=/tmp/c --client-key=/tmp/k",
+            "kubectl get pods --certificate-authority /tmp/ca",
+            "kubectl get pods --tls-server-name x",
+            "kubectl get pods --insecure-skip-tls-verify",
+            "kubectl get pods --username u --password p",
+            "kubectl delete pod x --dry-run=client --profile-output=/opt/data/jobs.json",
+            "oc get pods --profile=cpu --profile-output=/opt/data/jobs.json",
+            "oc get pods --as system:admin",
+        ])
+        self._assert_allowed([
+            "kubectl get pods -ojson",
+            "kubectl get pods -owide -A",
+            "kubectl get pods --sort-by=.metadata.name",
+            "kubectl get pods --selector app=web --since=1h",
+            "kubectl logs deploy/x --since 10m --tail 20",
+            "kubectl get pods --context gke_p_l_c --cluster c",
+        ])
+    def test_the_reads_of_the_shipped_high_risk_prompt_job_still_run(self):
+        # `upgrade-readiness-weekly-brief` is the one shipped job that is
+        # `risk: high` and runs an agent turn with a terminal; its SOP
+        # (agents/platform/governance/upgrade_readiness_brief_sop.md) names
+        # these two reads.
+        self._assert_allowed([
+            "cat /opt/data/upgrade-readiness/weekly/latest.json",
+            "cat /opt/data/upgrade-readiness/weekly/latest.md",
+            "cat /opt/data/upgrade-readiness/weekly/latest.json | jq '.clusters[] | .name'",
+            "head -n 100 /opt/data/upgrade-readiness/weekly/latest.md",
+        ])
+
+    def test_no_kubectl_command_is_approved_without_the_brokers_reading(self):
+        # The flag tables and the flag refusals come from the broker's
+        # command policy. Without them the gate cannot place a verb, and
+        # refuses kubectl rather than guessing.
+        saved = cron_risk_gate._BROKER_KUBECTL_READING
+        cron_risk_gate._BROKER_KUBECTL_READING = False
+        try:
+            self._assert_refused(["kubectl get pods", "oc get pods", "kubectl delete pod x --dry-run=client"])
+            self._assert_allowed(["cat /opt/data/x", "gh pr list", "gcloud compute instances list"])
+            # Each half of the fallback refuses on its own.
+            self.assertTrue(cron_risk_gate._kubectl_flag_is_refused(["get", "pods"]))
+            self.assertIsNone(cron_risk_gate._leading_flag_tables("kubectl"))
+        finally:
+            cron_risk_gate._BROKER_KUBECTL_READING = saved
+        self.assertTrue(saved, "the test run must have imported the broker's command policy")
+
+    def test_no_gcloud_command_is_approved_without_the_brokers_refusals(self):
+        saved = cron_risk_gate._BROKER_GCLOUD_READING
+        cron_risk_gate._BROKER_GCLOUD_READING = False
+        try:
+            self._assert_refused(["gcloud compute instances list", "gcloud container clusters describe c"])
+            self._assert_allowed(["kubectl get pods", "cat /opt/data/x"])
+        finally:
+            cron_risk_gate._BROKER_GCLOUD_READING = saved
+        self.assertTrue(saved, "the test run must have imported the broker's command policy")
+
+    def test_gcloud_flags_the_broker_refuses_are_refused_here(self):
+        self._assert_refused([
+            "gcloud compute instances list --impersonate-service-account sa@p.iam.gserviceaccount.com",
+            "gcloud compute instances list --account=other@example.com",
+            "gcloud compute instances list --configuration other",
+            "gcloud compute instances list --access-token-file=/tmp/t",
+            "gcloud compute instances list --credential-file-override=/tmp/key.json",
+            "gcloud compute instances list --flags-file=/tmp/flags.yaml",
+            "gcloud compute instances list --flags-file /tmp/flags.yaml",
+            "gcloud compute instances list --log-http --log-http-log-file=/opt/data/jobs.json",
+            "gcloud compute instances list --output-path=/opt/data/jobs.json",
+            "gcloud --flags-file=/tmp/flags.yaml container clusters list",
+        ])
+        self._assert_allowed([
+            "gcloud compute instances list --project p --format=json",
+            "gcloud container clusters describe c --region us-central1",
+            "gcloud compute instances list --filter='name~^gke-' --limit 5",
+            "gcloud container clusters list --format='value(name,location)'",
+        ])
+
+    def test_a_raw_read_is_a_paged_collection_or_a_listed_endpoint(self):
+        self._assert_refused([
+            # The API server proxies these to a pod, a service or a node.
+            "kubectl get --raw /api/v1/namespaces/default/pods/x/proxy/",
+            "kubectl get --raw=/api/v1/namespaces/default/services/svc:80/proxy/admin",
+            "kubectl get --raw /api/v1/nodes/node1/proxy/stats/summary",
+            "kubectl get --raw '/api/v1/namespaces/default/pods/x:8080/proxy/shutdown?now=1'",
+            "kubectl get --raw",
+            "kubectl get pods --raw /api/v1/namespaces/default/pods/x/proxy/",
+            "kubectl get --raw /api/v1/pods --raw /api/v1/namespaces/d/pods/x/proxy/",
+        ])
+        self._assert_allowed([
+            "kubectl get --raw /api/v1/pods",
+            "kubectl get --raw '/api/v1/namespaces/default/pods?limit=5'",
+            "kubectl get --raw '/apis/metrics.k8s.io/v1beta1/nodes?limit=5'",
+            "kubectl get --raw /metrics",
+        ])
+
+    def test_a_parenthesis_token_refuses_the_command(self):
+        # Alone among the guards, this one refuses a parenthesis inside a
+        # segment whose tool and arguments are otherwise a read.
+        self._assert_refused([
+            "kubectl get pods (x)",
+            "kubectl get (pods",
+            "echo a ) b",
+            "kubectl get pods ) x",
+        ])
+        self._assert_allowed(["kubectl get pods '(x)'", "kubectl get pods -l 'app in (a,b)'"])
+
+    def test_the_scan_refuses_a_carriage_return_itself(self):
+        # The lexer reads a carriage return as a blank and the shell as a
+        # character, so the two-readings check refuses these as well; the scan
+        # must not depend on that.
+        for cmd in ("kubectl get pods\r", "kubectl get\rpods", "kubectl get pods \r\n", "\rkubectl get pods"):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(cron_risk_gate._scan_shell(cmd))
+        # Quoted or escaped, both readings keep it in the word.
+        self.assertIsNotNone(cron_risk_gate._scan_shell("kubectl get pods -l 'a\rb'"))
+
+    def test_a_tilde_counts_as_an_expansion(self):
+        for cmd in ("kubectl get ~", "kubectl get pods x=~", "cat ~/x", "kubectl get pods a:~"):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(cron_risk_gate._scan_shell(cmd)[2], "the shell replaces this tilde")
+        for cmd in ("kubectl get '~'", "kubectl get \\~", 'kubectl get "~/x"'):
+            with self.subTest(cmd=cmd):
+                self.assertFalse(cron_risk_gate._scan_shell(cmd)[2], "a quoted tilde stays a tilde")
+        # So a write with a tilde word gets no dry-run exception, and
+        # cluster-info takes none.
+        self._assert_refused([
+            "kubectl delete pod x --dry-run=client ~",
+            "kubectl delete pod x --dry-run=client -f ~/x.yaml",
+            "kubectl cluster-info ~",
+        ])
+        self._assert_allowed(["kubectl delete pod x --dry-run=client '~'", "cat ~/x", "kubectl get pods ~"])
+
+    def test_a_double_dash_ends_the_dry_run_exception(self):
+        # With a valid dry run in front of it, nothing else refuses these.
+        self._assert_refused([
+            "kubectl delete pod x --dry-run=client -- y",
+            "kubectl run x --image=i --dry-run=client -- sleep 1",
+            "kubectl delete pod x --dry-run=server --",
+        ])
+        self.assertFalse(cron_risk_gate._dry_run_is_certain(["delete", "pod", "x", "--dry-run=client", "--", "y"]))
+        self.assertTrue(cron_risk_gate._dry_run_is_certain(["delete", "pod", "x", "--dry-run=client", "y"]))
+
+    def test_the_dry_run_reading_holds_without_the_command_rules(self):
+        # The command rules refuse `kubectl delete ns prod` as well; the
+        # reading of the dry run must not depend on them. A line with no
+        # dry-run flag is not a dry run.
+        self.assertFalse(cron_risk_gate._dry_run_is_certain(["delete", "ns", "prod"]))
+
+    def _gate_with_broker_missing(self, name):
+        """The gate module loaded against a command policy that lacks ``name``."""
+        import importlib.util
+        import sys
+        import types
+
+        real = cron_risk_gate._COMMAND_POLICY
+        partial = types.ModuleType("command_policy")
+        partial.__dict__.update({k: v for k, v in vars(real).items() if k != name})
+        package = types.ModuleType("tools")
+        package.command_policy = partial
+        saved = {key: sys.modules.get(key) for key in ("tools", "tools.command_policy")}
+        sys.modules["tools"], sys.modules["tools.command_policy"] = package, partial
+        try:
+            spec = importlib.util.spec_from_file_location("cron_risk_gate_partial", cron_risk_gate.__file__)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+        finally:
+            for key, value in saved.items():
+                if value is None:
+                    sys.modules.pop(key, None)
+                else:
+                    sys.modules[key] = value
+        return module
+
+    def _gate_with_broker_unimportable(self):
+        """The gate module loaded where no copy of the command policy can be imported."""
+        import importlib.util
+        import sys
+        import types
+
+        # A `tools` that is not a package has no `command_policy` to give,
+        # and None in sys.modules makes the import of the bare name fail.
+        saved = {key: sys.modules.get(key) for key in ("tools", "tools.command_policy", "command_policy")}
+        sys.modules["tools"] = types.ModuleType("tools")
+        sys.modules.pop("tools.command_policy", None)
+        sys.modules["command_policy"] = None
+        try:
+            spec = importlib.util.spec_from_file_location("cron_risk_gate_unimportable", cron_risk_gate.__file__)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+        finally:
+            for key, value in saved.items():
+                if value is None:
+                    sys.modules.pop(key, None)
+                else:
+                    sys.modules[key] = value
+        return module
+
+    def test_a_gate_that_cannot_import_the_broker_refuses_kubectl_and_gcloud(self):
+        gate = self._gate_with_broker_unimportable()
+        self.assertIsNone(gate._COMMAND_POLICY)
+        self.assertFalse(gate._BROKER_KUBECTL_READING)
+        self.assertFalse(gate._BROKER_GCLOUD_READING)
+        for cmd in (
+            "kubectl get pods",
+            "oc get pods",
+            "kubectl get --raw /api/v1/pods",
+            "kubectl delete pod x --dry-run=client",
+            "gcloud compute instances list",
+            "gcloud container clusters describe c",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertIsNotNone(gate.cron_command_policy_block(cmd, "high"), f"{cmd!r} must be refused")
+        # The tools the gate reads without the broker keep running.
+        for cmd in ("cat /opt/data/x", "gh pr list"):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(gate.cron_command_policy_block(cmd, "high"), f"{cmd!r} should be approved")
+
+    def test_the_broker_names_the_gate_reuses_are_these(self):
+        # The test below takes one name away at a time. It reads the names
+        # from these tuples, so a name dropped from a tuple would drop its
+        # check and its test together; the tuples are held to literal values.
+        self.assertEqual(
+            cron_risk_gate._KUBECTL_FLAG_REFUSAL_NAMES,
+            (
+                "_refuses_impersonation",
+                "_kubectl_has_kuberc",
+                "_kubectl_refuses_identity_change",
+                "_kubectl_refuses_file_write",
+            ),
+        )
+        self.assertEqual(
+            cron_risk_gate._KUBECTL_RAW_READER_NAMES,
+            ("_kubectl_raw_values", "_kubectl_raw_path_problem"),
+        )
+        self.assertEqual(
+            cron_risk_gate._GCLOUD_FLAG_REFUSAL_NAMES,
+            (
+                "_refuses_impersonation",
+                "_gcloud_has_flags_file",
+                "_gcloud_refuses_identity_change",
+                "_gcloud_writes_a_file",
+            ),
+        )
+
+    def test_a_broker_reading_with_one_name_missing_refuses_the_tool(self):
+        for name in (
+            cron_risk_gate._KUBECTL_FLAG_REFUSAL_NAMES
+            + cron_risk_gate._KUBECTL_RAW_READER_NAMES
+            + ("_KUBECTL_FLAGS_WITH_VALUE", "_KUBECTL_BOOLEAN_FLAGS", "kubectl_canonical_flag_names")
+        ):
+            with self.subTest(missing=name):
+                gate = self._gate_with_broker_missing(name)
+                self.assertFalse(gate._BROKER_KUBECTL_READING)
+                self.assertIsNotNone(gate.cron_command_policy_block("kubectl get pods", "high"))
+                self.assertIsNotNone(gate.cron_command_policy_block("kubectl get --raw /api/v1/pods", "high"))
+        for name in cron_risk_gate._GCLOUD_FLAG_REFUSAL_NAMES:
+            with self.subTest(missing=name):
+                gate = self._gate_with_broker_missing(name)
+                self.assertFalse(gate._BROKER_GCLOUD_READING)
+                self.assertIsNotNone(gate.cron_command_policy_block("gcloud compute instances list", "high"))
+
+    def test_without_the_brokers_gcloud_reads_only_the_gates_own_list_is_approved(self):
+        gate = self._gate_with_broker_missing("GCLOUD_READ_COMMANDS")
+        self.assertEqual(gate.GCLOUD_READ_COMMANDS, frozenset())
+        # The flag refusals are all there, so gcloud is still read.
+        self.assertTrue(gate._BROKER_GCLOUD_READING)
+        self.assertTrue(gate._BROKER_KUBECTL_READING)
+        for cmd in ("gcloud compute instances list", "gcloud compute instances list --project p --format=json"):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(gate.cron_command_policy_block(cmd, "high"), f"{cmd!r} should be approved")
+        for cmd in (
+            "gcloud container clusters describe c",
+            "gcloud container clusters list --format='value(name,location)'",
+            'gcloud logging read "resource.type=k8s_container" --limit=10',
+            "gcloud compute instances list --flags-file=/tmp/flags.yaml",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertIsNotNone(gate.cron_command_policy_block(cmd, "high"), f"{cmd!r} must be refused")
+        self.assertIsNone(gate.cron_command_policy_block("kubectl get pods", "high"))
+
+    def test_the_command_walk_stops_at_an_empty_word(self):
+        # cobra drops an empty word when it looks for the command. The kubectl
+        # rules refuse one among the positionals too; the walk stops on its own.
+        for exe in ("kubectl", "helm", "gcloud"):
+            with self.subTest(exe=exe):
+                self.assertEqual(cron_risk_gate._certain_command_words(exe, ["", "get"], 1), [])
+        self.assertEqual(cron_risk_gate._certain_command_words("gh", ["pr", "", "view"], 2), ["pr"])
+        self.assertEqual(cron_risk_gate._certain_command_words("kubectl", ["-n", "", "get"], 1), ["get"])
+
+    #: The flags each tool takes in front of its command words. A flag taken
+    #: out of a table hides the command behind it and refuses a read; a flag
+    #: put in is passed over, so the tables are held to literal values.
+    HELM_GLOBAL_VALUE_FLAGS = frozenset({
+        "-n", "--namespace", "--kube-context", "--kubeconfig", "--kube-apiserver",
+        "--kube-token", "--kube-as-user", "--kube-as-group", "--kube-ca-file",
+        "--kube-tls-server-name", "--registry-config", "--repository-cache",
+        "--repository-config", "--burst-limit", "--qps",
+    })
+    #: The helm flags above that the gate's other helm table does not hold.
+    #: With the value as the next word the gate reads the line both ways and
+    #: refuses it; the walk still passes over the flag.
+    HELM_GLOBAL_VALUE_FLAGS_REFUSED_WITH_A_NEXT_WORD = frozenset({"--kube-tls-server-name", "--burst-limit", "--qps"})
+    HELM_GLOBAL_BOOLEAN_FLAGS = frozenset({"--debug"})
+    GH_REPO_FLAGS = frozenset({"-R", "--repo"})
+    GCLOUD_BOOLEAN_FLAGS = frozenset({"-q", "--quiet"})
+
+    def test_the_flag_tables_in_front_of_the_command_are_these(self):
+        self.assertEqual(cron_risk_gate._HELM_GLOBAL_VALUE_FLAGS, self.HELM_GLOBAL_VALUE_FLAGS)
+        self.assertEqual(cron_risk_gate._HELM_GLOBAL_BOOLEAN_FLAGS, self.HELM_GLOBAL_BOOLEAN_FLAGS)
+        self.assertEqual(cron_risk_gate._GH_REPO_FLAGS, self.GH_REPO_FLAGS)
+        self.assertEqual(cron_risk_gate._GCLOUD_BOOLEAN_FLAGS, self.GCLOUD_BOOLEAN_FLAGS)
+
+    def test_a_read_behind_a_known_flag_in_front_of_the_command_is_approved(self):
+        # Each command is a read the tests above approve, `helm -n prod list`,
+        # `helm list -A`, `gh pr -R o/r view 12 --json title` and
+        # `gcloud -q compute instances list`, with the flag from the table.
+        for flag in sorted(self.HELM_GLOBAL_VALUE_FLAGS):
+            with self.subTest(tool="helm", flag=flag):
+                self.assertEqual(cron_risk_gate._certain_command_words("helm", [flag, "prod", "list"], 1), ["list"])
+                if flag not in self.HELM_GLOBAL_VALUE_FLAGS_REFUSED_WITH_A_NEXT_WORD:
+                    self.assertIsNone(cron_command_policy_block(f"helm {flag} prod list", "high"))
+        self._assert_allowed(
+            [f"helm {flag} list -A" for flag in sorted(self.HELM_GLOBAL_BOOLEAN_FLAGS)]
+            + [f"gh pr {flag} o/r view 12 --json title" for flag in sorted(self.GH_REPO_FLAGS)]
+            + [f"gcloud {flag} compute instances list" for flag in sorted(self.GCLOUD_BOOLEAN_FLAGS)]
+        )
+
+    def test_the_scan_reads_a_comment_and_a_quote_as_the_shell_does(self):
+        # A `#` inside a word is a character of the word and starts no comment.
+        self.assertEqual(
+            cron_risk_gate._scan_shell("kubectl get pods#x"),
+            ("kubectl get pods#x", ["kubectl", "get", "pods#x"], False),
+        )
+        # The lexer refuses an unfinished single quote as well; the scan must
+        # not depend on that.
+        self.assertIsNone(cron_risk_gate._scan_shell("kubectl get pods 'x"))
+
+    def test_the_scan_reads_a_backslash_in_double_quotes_as_the_shell_does(self):
+        # The shell drops the backslash only in front of `$`, a backquote, `"`
+        # and a backslash; in front of anything else it stays in the word.
+        words = lambda command: cron_risk_gate._scan_shell(command)[1]  # noqa: E731
+        self.assertEqual(words('echo "a\\$b"'), ["echo", "a$b"])
+        self.assertEqual(words('echo "a\\"b"'), ["echo", 'a"b'])
+        self.assertEqual(words('echo "a\\\\b"'), ["echo", "a\\b"])
+        self.assertEqual(words('echo "a\\xb"'), ["echo", "a\\xb"])
+        self.assertEqual(words('echo "a\\.b"'), ["echo", "a\\.b"])
+
+    def test_the_named_tools_are_keys_of_the_tool_tables(self):
+        for tool in (cron_risk_gate._KUBECTL, cron_risk_gate._HELM, cron_risk_gate._GH, cron_risk_gate._GCLOUD):
+            with self.subTest(tool=tool):
+                self.assertIn(tool, _TOOL_READ_VERBS)
+                self.assertIn(tool, cron_risk_gate._TOOL_FLAGS_WITH_VALUE)
+        self.assertIn(cron_risk_gate._KUBECTL, cron_risk_gate._KUBECTL_FAMILY)
 
 if __name__ == "__main__":
     unittest.main()

@@ -628,7 +628,8 @@ const (
 	// reached, timed out, or answered with a server error.
 	ScheduleReportPlatformUnavailable = "platform_unavailable"
 	// ScheduleReportRouteUnavailable: the gateway's own notify route did not
-	// take the post (stopping, not started, or its queue full).
+	// take the post (stopping, not started, its queue full, or no check
+	// for a schedule's destination).
 	ScheduleReportRouteUnavailable = "route_unavailable"
 	// ScheduleReportNoAnswer: the post was handed to the route and no answer
 	// came back in time (post_unknown).

@@ -120,6 +120,15 @@ const (
 	// records today, so turning an emitter on for a profile needs no change here.
 	fluentBitAuditTailPath = fluentBitDataMount + "/logs/" + auditFileName + "," +
 		fluentBitDataMount + "/profiles/*/logs/" + auditFileName
+	// shutdownDiagLogName is the file the gateway appends a process listing to on
+	// each shutdown signal, under logs/: gateway/shutdown_forensics.py in Hermes,
+	// SHUTDOWN_DIAG_LOG in deploy/shared/docker-entrypoint.sh. It is a forensics
+	// file for the volume, not a log, and the sidecar's logs input leaves it out
+	// (fluentBitLogsExcludePath; gke-labs/kube-agents#9235).
+	shutdownDiagLogName = "gateway-shutdown-diag.log"
+	// fluentBitLogsExcludePath is the Exclude_Path of the sidecar's logs input: the
+	// files under its Path that it does not tail.
+	fluentBitLogsExcludePath = fluentBitDataMount + "/logs/" + shutdownDiagLogName
 	// fluentBitStateMount is where the fluent-bit sidecar keeps its two tail
 	// cursor databases (fluentBitLogsDBFile, fluentBitAuditDBFile): a per-agent
 	// directory on the namespace's system-metadata claim, mounted read-write at
@@ -2882,11 +2891,12 @@ func buildCustomStorageVolumeMounts(storages []agentv1alpha1.StorageSpec) []core
 	return mounts
 }
 
-// buildCustomStorageVolumes generates Pod Volumes for custom storage specs
-func buildCustomStorageVolumes(agent *agentv1alpha1.PlatformAgent) []corev1.Volume {
+// buildCustomStorageVolumes generates Pod Volumes for custom storage specs,
+// without the storages podStorages leaves out.
+func buildCustomStorageVolumes(agent *agentv1alpha1.PlatformAgent, pv pluginVolumes) []corev1.Volume {
 	useSts := useStatefulSet(agent)
 	var vols []corev1.Volume
-	for _, storage := range renderedStorages(agent) {
+	for _, storage := range podStorages(agent, pv) {
 		if useSts && isRWOStorage(storage) {
 			continue // Handled by VolumeClaimTemplates in StatefulSet
 		}
@@ -3150,28 +3160,36 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 	// behind would land on the plugin's (#9034, platformagent_plugin_volume_names.go).
 	// So does a volume source naming a claim the operator or the chart manages
 	// for another component, with every mount naming its volume
-	// (platformagent_managed_claims.go).
+	// (platformagent_managed_claims.go), a volume sourcing an inference key
+	// Secret, with every mount naming it (platformagent_container_security.go),
+	// and the volume of a storage left out
+	// for an invalid name (storageDroppedVolumeNames): the CR's mounts of it
+	// go, since no volume of that name is rendered.
 	droppedVolumes := hostPathVolumeNames(agent)
-	pluginCollisions := pluginVolumeCollisions(agent, attachedPluginVolumes(agentPlugins))
-	if managed := managedClaimVolumeNames(agent); len(pluginCollisions) > 0 || len(managed) > 0 {
-		merged := make(map[string]bool, len(droppedVolumes)+len(pluginCollisions)+len(managed))
-		for name := range droppedVolumes {
-			merged[name] = true
-		}
-		for name := range managed {
-			merged[name] = true
-		}
-		for name := range pluginCollisions {
-			merged[name] = true
+	attachedPluginVols := attachedPluginVolumes(agentPlugins)
+	pluginCollisions := pluginVolumeCollisions(agent, attachedPluginVols)
+	managed := managedClaimVolumeNames(agent)
+	invalidStorages := storageDroppedVolumeNames(agent)
+	inferenceKeyVolumes := inferenceKeyVolumeNames(agent)
+	if len(pluginCollisions) > 0 || len(managed) > 0 || len(invalidStorages) > 0 || len(inferenceKeyVolumes) > 0 {
+		merged := make(map[string]bool, len(droppedVolumes)+len(pluginCollisions)+len(managed)+len(invalidStorages)+len(inferenceKeyVolumes))
+		for _, set := range []map[string]bool{droppedVolumes, managed, pluginCollisions, invalidStorages, inferenceKeyVolumes} {
+			for name := range set {
+				merged[name] = true
+			}
 		}
 		droppedVolumes = merged
 	}
-	dropUserVolume := func(v corev1.Volume) bool { return pluginCollisions[v.Name] || managedClaimVolume(agent, v) }
+	dropUserVolume := func(v corev1.Volume) bool {
+		return pluginCollisions[v.Name] || managedClaimVolume(agent, v) || inferenceKeyVolumeDropped(agent, v)
+	}
 	if agent.Spec.Deployment != nil {
 		// A CR container under one of the operator's container names is two
 		// containers of one name, which the API server refuses: the operator's
 		// keeps the name, and the CR's is left out before anything else reads
-		// it (#9120, platformagent_operator_container_names.go).
+		// it (#9120, platformagent_operator_container_names.go). So is one
+		// whose securityContext the operator refuses
+		// (platformagent_container_security.go).
 		staging := attachedPluginStaging(agentPlugins, opts.imageVolumeSupported)
 		initContainers = stripContainerMountsNamed(keptCRContainers(agent, agent.Spec.Deployment.InitContainers, false, staging), droppedVolumes)
 		sidecars = stripContainerMountsNamed(keptCRContainers(agent, agent.Spec.Deployment.Sidecars, true, staging), droppedVolumes)
@@ -4010,7 +4028,7 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 			})
 		}
 	}
-	volumes = append(volumes, buildCustomStorageVolumes(agent)...)
+	volumes = append(volumes, buildCustomStorageVolumes(agent, attachedPluginVols)...)
 	// The credential runtime's volumes go with it into its own Pod. The
 	// event-watcher pair stays, because buildAgentAPIAuthSidecar still hosts the
 	// watcher here, and so does the token the agent presents across the network.
@@ -6189,9 +6207,9 @@ func buildBaseContainers(agent *agentv1alpha1.PlatformAgent, image string, envVa
 		// mount at /tmp that the render is about to drop does not also take
 		// the tmp-scratch emptyDir with it.
 		extraVolumeMounts = stripVolumeMountsNamed(agent.Spec.Deployment.ExtraVolumeMounts, droppedVolumes)
-		// Without the storages the render leaves out (renderedStorages), whose
+		// Without the storages the render leaves out (podStorages), whose
 		// volume is not rendered either.
-		storages = renderedStorages(agent)
+		storages = podStorages(agent, attachedPluginVolumes(agentPlugins))
 	}
 	// The fifth user-authored mount surface, and the one the A5 reservation
 	// missed. buildPodTemplateSpec strips the bus token out of sidecars,
@@ -7048,6 +7066,7 @@ func buildFluentBitConfigMap(agent *agentv1alpha1.PlatformAgent) *corev1.ConfigM
     Name              tail
     Tag               agent.logs
     Path              ` + fluentBitDataMount + `/logs/*.log
+    Exclude_Path      ` + fluentBitLogsExcludePath + `
     DB                ` + fluentBitStateMount + `/` + fluentBitLogsDBFile + `
     DB.locking        true
     DB.journal_mode   ` + sqliteJournalModeDelete + `

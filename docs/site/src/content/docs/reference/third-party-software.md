@@ -23,7 +23,7 @@ In `platform-agent`, Node.js is not from Debian and not from the Hermes image. I
 
 `credential-proxy` also has software from outside Debian. `google-cloud-cli` and `google-cloud-cli-gke-gcloud-auth-plugin` come from the Google Cloud package repository (packages.cloud.google.com), and `gh` comes from its project's releases as a package; these three appear in its package list with their own maintainers. The `gh` package has no `copyright` file: the license of `gh` is at `/usr/share/licenses/gh/LICENSE`. `kubectl` is the release binary from dl.k8s.io at `/usr/local/bin/kubectl` and is not in the package list. Its Python packages are in `/usr/local/lib/python3.<minor>/site-packages`, where `<minor>` is the minor version of the Python in the image. Envoy is a file copied from the `envoyproxy/envoy` image to `/usr/local/bin/envoy`.
 
-`agent-sandbox` also has tools from outside Debian. `kubectl`, `helm`, `leeway` and `tofu` are release binaries of their projects. The image build compiles `yq` from the source of its release. They are not in the package list.
+`agent-sandbox` also has tools from outside Debian. `kubectl` is the release binary from dl.k8s.io. The image build compiles `yq`, `helm`, `leeway` and `tofu` from the source of their releases. They are not in the package list.
 
 `a2a-worker` also has `kubectl`: the release binary from dl.k8s.io at `/usr/local/libexec/kubectl`. It is not in the package list.
 
@@ -57,7 +57,7 @@ The Hermes agent files in `platform-agent` include JavaScript that the Hermes bu
 
 The three license files under `/opt` are where their projects put them. The user `hermes` owns the license of the `hermes-otel` plugin, and root owns the other two.
 
-The `kube-agents` directory holds a `README`, the license of kube-agents in `LICENSE`, and `third_party/`. `third_party/` has the license of each Go module in the binaries, and the license of Go itself. `platform-agent` and `credential-proxy` have binaries from two Go modules of this repository. They have one such set for each module: `/usr/share/licenses/kube-agents/k8s-operator/` and `/usr/share/licenses/kube-agents/a2a/`.
+The `kube-agents` directory holds a `README`, the license of kube-agents in `LICENSE`, and `third_party/`. `third_party/` has the license of each Go module in the binaries, and the license of Go itself. In `platform-agent`, `credential-proxy`, `a2a-worker`, `kube-proxy` and `k8s-api-proxy`, it also has the other license and notice files that are beside the license in the module, such as `NOTICE`, `PATENTS`, `AUTHORS` or a second license file. In the other images, a module has its license and its `NOTICE` file, and no other such file. `platform-agent` and `credential-proxy` have binaries from two Go modules of this repository. They have one such set for each module: `/usr/share/licenses/kube-agents/k8s-operator/` and `/usr/share/licenses/kube-agents/a2a/`.
 
 The Google Cloud CLI packages in `credential-proxy` are Debian packages from Google. Each has a `copyright` file like the other packages in the package list.
 
