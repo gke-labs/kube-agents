@@ -172,6 +172,10 @@ func (r *Resolver) fetch(ctx context.Context, ref Ref) (Entry, error) {
 	switch {
 	case errors.Is(err, ErrNotFound):
 		return Entry{}, refuse("no entry at the pinned revision")
+	case errors.Is(err, ErrNotMinted):
+		return Entry{}, refuse("the entry at the pinned revision was not written by a minter")
+	case errors.Is(err, ErrBucketDrifted):
+		return Entry{}, refuse("the capability bucket's config is not the provisioned one")
 	case err != nil:
 		return Entry{}, fmt.Errorf("capability store: %w", err)
 	}
