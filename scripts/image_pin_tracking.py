@@ -57,7 +57,7 @@ if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
 import image_pin_report as report  # noqa: E402
-from github_api import SERVER_ERROR_FLOOR  # noqa: E402
+from github_api import CONNECTION_ERRORS, SERVER_ERROR_FLOOR, TRANSPORT_ERRORS  # noqa: E402
 from github_api import GitHubAPI as BaseGitHubAPI  # noqa: E402
 from github_api import log  # noqa: E402
 
@@ -206,7 +206,7 @@ class GitHubAPI(BaseGitHubAPI):
             if self._no_resend and error.code >= SERVER_ERROR_FLOOR:
                 raise Unanswered(error) from error
             raise
-        except urllib.error.URLError as error:
+        except CONNECTION_ERRORS as error:
             if self._no_resend:
                 raise Unanswered(error) from error
             raise
@@ -521,7 +521,7 @@ def main(argv=None, opener=urllib.request.urlopen, now=None, sleep=None):
     except BadData as error:
         log(f"the run stopped, nothing written: {error}")
         return EXIT_FAILURE
-    except (urllib.error.URLError, DryRunWrite) as error:
+    except (*TRANSPORT_ERRORS, DryRunWrite) as error:
         log(f"the run stopped: {error}")
         return EXIT_FAILURE
 

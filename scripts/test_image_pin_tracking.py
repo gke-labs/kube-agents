@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime
+import http.client
 import io
 import json
 import os
@@ -451,7 +452,12 @@ class GuardTest(TrackingCase):
     def test_the_request_that_opens_the_issue_is_sent_one_time_only(self):
         # After a server error or a lost answer GitHub possibly made the issue: no second request.
         path = f"/repos/{REPO}/issues"
-        for error in (http_error(502), urllib.error.URLError("the answer is lost")):
+        for error in (
+            http_error(502),
+            urllib.error.URLError("the answer is lost"),
+            http.client.RemoteDisconnected("Remote end closed connection without response"),
+            http.client.IncompleteRead(b"partial"),
+        ):
             self.github.calls.clear()
             self.github.fail[("POST", path)] = [error]
             code, _, err = self.run_tracking(self.data(self.alpha))

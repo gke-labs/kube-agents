@@ -11,6 +11,7 @@ as YAML, because a wrong trigger, gate or permission shows only on a runner.
 
 import contextlib
 import datetime
+import http.client
 import io
 import json
 import re
@@ -605,6 +606,8 @@ class CreateTest(ReconcileCase):
         return (
             urllib.error.HTTPError("https://api.github.com/x", 502, "bad gateway", {}, None),
             urllib.error.URLError("timed out"),
+            http.client.RemoteDisconnected("Remote end closed connection without response"),
+            http.client.IncompleteRead(b"partial"),
         )
 
     def test_a_lost_answer_does_not_open_a_second_issue(self):
@@ -752,13 +755,16 @@ class MainTest(ReconcileCase):
     def test_a_refusal_of_github_is_a_failure_with_a_message(self):
         self.patch("gke-a", "0001-x.patch", "upstream carries the fix")
 
-        def refuse(request):
-            raise urllib.error.HTTPError(request.full_url, 403, "refused", {}, None)
-
-        self.github.opener = refuse
-        code, _ = self.run_main(["--repo", REPO, "--dry-run"], {"GITHUB_TOKEN": "t"})
-        self.assertEqual(code, 1)
-        self.assertIn("the run stopped", self.err)
+        for error in (
+            urllib.error.HTTPError("https://api.github.com/x", 403, "refused", {}, None),
+            http.client.RemoteDisconnected("Remote end closed connection without response"),
+        ):
+            with self.subTest(error=type(error).__name__):
+                self.github.opener = lambda request, err=error: (_ for _ in ()).throw(err)
+                with mock.patch("time.sleep"):
+                    code, _ = self.run_main(["--repo", REPO, "--dry-run"], {"GITHUB_TOKEN": "t"})
+                self.assertEqual(code, 1)
+                self.assertIn("the run stopped", self.err)
 
 
 class RealTreeTest(unittest.TestCase):

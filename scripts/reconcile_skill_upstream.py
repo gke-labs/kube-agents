@@ -44,7 +44,7 @@ if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
 import skill_overlay as overlay  # noqa: E402
-from github_api import SERVER_ERROR_FLOOR  # noqa: E402
+from github_api import CONNECTION_ERRORS, SERVER_ERROR_FLOOR, TRANSPORT_ERRORS  # noqa: E402
 from github_api import GitHubAPI as BaseGitHubAPI  # noqa: E402
 from github_api import is_refusal, log  # noqa: E402
 
@@ -212,7 +212,7 @@ class GitHubAPI(BaseGitHubAPI):
             if self._no_resend and error.code >= SERVER_ERROR_FLOOR:
                 raise Unanswered(error) from error
             raise
-        except urllib.error.URLError as error:
+        except CONNECTION_ERRORS as error:
             if self._no_resend:
                 raise Unanswered(error) from error
             raise
@@ -570,7 +570,7 @@ def main(argv=None, opener=urllib.request.urlopen, now=None):
     now = now or datetime.datetime.now(datetime.timezone.utc)
     try:
         return reconcile(api, args.repo, now, args.dry_run)
-    except (urllib.error.URLError, DryRunWrite) as error:
+    except (*TRANSPORT_ERRORS, DryRunWrite) as error:
         log(f"the run stopped: {error}")
         return EXIT_FAILURE
 
