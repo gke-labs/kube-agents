@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nats-io/nats.go"
 )
 
 // statusEvents is an Events with the named conversations tokens watched.
@@ -318,5 +320,109 @@ func TestStatusEdgeCases(t *testing.T) {
 	got := b.statusNoticesLocked(&taskStepState{}, TaskRef{Addressee: "cluster", TaskID: "task-a"})
 	if len(got) != 1 || got[0] != "⏳ r" {
 		t.Fatalf("a step state with no conversation showed %q, want the task's own line", got)
+	}
+}
+
+// childLineFrame is the gateway's first frame of a delegated child's status
+// line (#9238): its task and profile, and no inReplyTo, since only a
+// top-level task's line names the turn that started it.
+func childLineFrame(msgID, taskID, text string) ConsoleOutFrame {
+	return ConsoleOutFrame{MessageID: msgID, Text: text, TaskID: taskID, Addressee: "cluster"}
+}
+
+// A delegated child's line, in the shape the gateway sends it (#9238), is
+// learned under the child and readable by its task id, though no turn
+// follows the child.
+func TestADelegatedChildsLineIsLearnedAndReadableByID(t *testing.T) {
+	e := statusEvents(t, "tok")
+	put(e, "tok", childLineFrame("line-c", "task-child", "⏳ submitted…"))
+	put(e, "tok", ConsoleOutFrame{MessageID: "line-c", Text: "⏳ **waiting** — the cluster agent hasn't started on this yet", Edit: true})
+	if line, _, _ := e.taskStatusAnywhere("task-child"); line != "⏳ **waiting** — the cluster agent hasn't started on this yet" {
+		t.Fatalf("the child's line read by id = %q", line)
+	}
+}
+
+// A full log drops a delegated child's line before a turn's own, however
+// recently the turn's was written.
+func TestAChildsLineIsDroppedBeforeATurnsOwn(t *testing.T) {
+	e := statusEvents(t, "tok")
+	put(e, "tok", lineFrame("line-root", "task-root", "⏳ submitted…"))
+	put(e, "tok", ConsoleOutFrame{MessageID: "line-root", Text: "⏳ queued root", Edit: true})
+	for i := range maxStatusLines {
+		id := fmt.Sprintf("task-c%02d", i)
+		put(e, "tok", childLineFrame("line-"+id, id, "⏳ submitted…"))
+	}
+	if line, _, _ := e.taskStatus("tok", "task-root"); line != "⏳ queued root" {
+		t.Fatalf("children's lines pushed out the turn's own: %q", line)
+	}
+	e.mu.Lock()
+	n := len(e.logs["tok"].lines)
+	e.mu.Unlock()
+	if n != maxStatusLines {
+		t.Fatalf("kept %d lines, want %d", n, maxStatusLines)
+	}
+}
+
+// A child's line that arrives in a log full of turns' lines is kept, and
+// its edit lands: the least recently written turn line goes instead.
+func TestANewChildsLineIsKeptInALogFullOfTurns(t *testing.T) {
+	e := statusEvents(t, "tok")
+	for i := range maxStatusLines {
+		id := fmt.Sprintf("task-r%02d", i)
+		put(e, "tok", lineFrame("line-"+id, id, "⏳ submitted…"))
+	}
+	put(e, "tok", childLineFrame("line-child", "task-child", "⏳ submitted…"))
+	put(e, "tok", ConsoleOutFrame{MessageID: "line-child", Text: "⏳ waiting child", Edit: true})
+	if line, _, _ := e.taskStatusAnywhere("task-child"); line != "⏳ waiting child" {
+		t.Fatalf("a new child's line in a full log = %q, want its edit", line)
+	}
+	if line, _, _ := e.taskStatus("tok", "task-r00"); line != "" {
+		t.Fatalf("the oldest turn line stayed: %q", line)
+	}
+}
+
+// A child's line never sets the turn's task: noticedTask takes only a line
+// that names the turn's own frame (#9238).
+func TestAChildsLineNeverSetsTheTurnsTask(t *testing.T) {
+	w := &turnWatch{addressed: true, messageID: "mcp-turn", known: map[string]bool{}}
+	child := &nats.Msg{Data: mustJSON(t, childLineFrame("line-c", "task-child", "⏳ submitted…"))}
+	if ref, ok := w.noticedTask(child); ok {
+		t.Fatalf("a child's line was taken for the turn's task: %+v", ref)
+	}
+	own := &nats.Msg{Data: mustJSON(t, lineFrame("line-r", "task-root", "⏳ submitted…"))}
+	if ref, ok := w.noticedTask(own); !ok || ref.TaskID != "task-root" {
+		t.Fatalf("the turn's own line wasn't taken: %+v %v", ref, ok)
+	}
+}
+
+// A plain task_control get of a delegated child that has nothing on its
+// stream answers with the child's waiting line, learned from the line in the
+// shape the gateway sends it (#9238).
+func TestAPlainGetOfAWaitingChildShowsItsLine(t *testing.T) {
+	waiting := "⏳ **waiting** — the cluster agent hasn't started on this yet"
+	s, js, _, _ := turnServer(t, gatewayScenario{profileHeld: true})
+	res := callTool(t, s, ToolSendMessage, map[string]any{"text": "check the cluster", "addressee": "cluster", "wait_seconds": 2})
+	if res.IsError {
+		t.Fatalf("send = %+v", res)
+	}
+	m := regexp.MustCompile("token `(mcp[0-9a-f]+)`").FindStringSubmatch(res.Content[0].Text)
+	if m == nil {
+		t.Fatalf("no token in %q", res.Content[0].Text)
+	}
+	subj := fmt.Sprintf(consoleOutSubject, m[1])
+	nc := js.Conn()
+	_ = nc.Publish(subj, mustJSON(t, childLineFrame("line-child", "task-child1", "⏳ submitted…")))
+	_ = nc.Publish(subj, mustJSON(t, ConsoleOutFrame{MessageID: "line-child", Text: waiting, Edit: true}))
+	_ = nc.Flush()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		r := callTool(t, s, ToolTaskControl, map[string]any{"action": "get", "task": "cluster/task-child1"})
+		if !r.IsError && strings.Contains(r.Content[0].Text, waiting) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("a plain get of the child never showed its line; last = %+v", r)
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
 }
