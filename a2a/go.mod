@@ -96,7 +96,8 @@ require (
 	github.com/prometheus/procfs v0.23.0 // indirect
 	// Held at v1.2.0: v1.2.1 has the license MIT-0, and the pinned go-licenses (v2.0.1) does
 	// not identify that text, so the license check fails with or without MIT-0 on the allowed
-	// list. The hold ends when a go-licenses release identifies MIT-0 and the list has it.
+	// list. go-licenses has no release after v2.0.1 and its classifier repository is archived,
+	// so the hold ends when the license check has a different way to identify MIT-0.
 	github.com/segmentio/asm v1.2.0 // indirect
 	github.com/segmentio/encoding v0.5.4 // indirect
 	github.com/spf13/pflag v1.1.0 // indirect
