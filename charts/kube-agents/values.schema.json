@@ -2740,6 +2740,33 @@
                 }
               }
             },
+            "a2aDoor": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "delegateAllowedUsers": {
+                  "type": "array",
+                  "maxItems": 200,
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["backend", "user"],
+                    "properties": {
+                      "backend": {
+                        "type": "string",
+                        "enum": ["a2a", "a2a-google", "a2a-entra"]
+                      },
+                      "user": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 256,
+                        "pattern": "^[^,\\s]+$"
+                      }
+                    }
+                  }
+                }
+              }
+            },
             "billingExport": {
               "type": "object",
               "additionalProperties": false,

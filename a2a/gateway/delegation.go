@@ -669,11 +669,11 @@ func (g *Gateway) delegateEntryCheck(rec *SessionRecord, parent TaskRef, profile
 	if route != nil {
 		target = route.Profile
 	}
-	// The A2A door's callers delegate only under a list of their own,
-	// which nothing renders yet (gke-labs#2478): an absent list there is
+	// The A2A door's callers delegate only under a list of their own
+	// (doorRefusal, gke-labs#2478), to any target: an absent list there is
 	// nobody, where on a chat backend it is everyone the ingress admits.
-	if g.doorUnlisted(target, parent.Requester.Backend) {
-		return nil, refuseEntry(ruleDelegationDoorUnlisted, fmt.Sprintf(noticeDelegationNotAllowed, target))
+	if rule := g.doorRefusal(parent.Requester.Backend, parent.Requester.Subject, ruleDelegationAllowedUsers); rule != "" {
+		return nil, refuseEntry(rule, fmt.Sprintf(noticeDelegationNotAllowed, target))
 	}
 	if !g.targetAllows(target, parent.Requester.Backend, parent.Requester.Subject) {
 		return nil, refuseEntry(ruleDelegationAllowedUsers, fmt.Sprintf(noticeDelegationNotAllowed, target))
@@ -1041,36 +1041,12 @@ func (g *Gateway) sessionTurn(ref TaskRef) bool {
 		ref.Addressee != g.cfg.DefaultAddressee
 }
 
-// doorUnlisted reports a delegation to target checked against someone who
-// came in through the A2A door when no list for that backend exists. The
-// door is the exception to targetAllows's absent-list rule: a chat backend's
-// ingress allowlist is a list of people an operator chose, while the door's
-// principal map admits programs, so the door delegates only under a list of
-// its own (spec-chatops-gateway.md, "Sessions by default"; the CR field that
-// would render one is gke-labs#2478).
-//
-// The inject door (backend "inject") is deliberately not included, and is
-// not an oversight to fix: it exists only where an operator arms it on a dev
-// or eval install, its principal map already names who may use it, and the
-// live runs and evals exercise delegation through it. Its absent list stays
-// everyone its map admits, as a chat backend's does.
-//
-// The door's Google sign-in class (a2aGoogleBackend, a2adoor_google.go) is
-// held to the same rule: its callers are verified people, but they reach the
-// door through a program, and bnaylor decided (2026-10-07) that a door
-// caller delegates only under a list of its own, whichever class verified
-// them. The Entra class (a2aEntraBackend, a2adoor_entra.go) is the same
-// case.
-func (g *Gateway) doorUnlisted(target, backend string) bool {
-	return (backend == a2aBackend || backend == a2aGoogleBackend || backend == a2aEntraBackend) && g.targetAllowed[target][backend] == nil
-}
-
 // authorRefusal is the rule a steer author or incarnation-set member refuses
 // a delegation to target under, or "" when they pass: the door's rule first,
 // then the target's list under the caller's own rule.
 func (g *Gateway) authorRefusal(target string, a TaskRequester, rule string) string {
-	if g.doorUnlisted(target, a.Backend) {
-		return ruleDelegationDoorUnlisted
+	if r := g.doorRefusal(a.Backend, a.Subject, rule); r != "" {
+		return r
 	}
 	if !g.targetAllows(target, a.Backend, a.Subject) {
 		return rule

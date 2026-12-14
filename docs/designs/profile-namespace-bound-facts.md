@@ -279,10 +279,11 @@ checked in the code and what was not. Nothing here is a proposal.
   tier's name on that list has 10 characters at most and no hyphen. A thread whose authors are
   at two tiers gets a refusal.
 - No profile has a list of people. The gateway has such a list for one target, the platform
-  agent, and uses it for a session's delegation.
+  agent, and uses it for a session's delegation. The A2A door's classes each have a list of their
+  own that covers every target.
 - A chat backend cannot address a profile; no chat form names one. The A2A console's frame, the
   MCP server and the inject door can. The A2A door sets no profile, and a delegation from the door
-  is refused, because no list is rendered for it.
+  is refused unless the caller is on its class's list, `spec.integration.a2aDoor.delegateAllowedUsers`.
 - In chat a person reaches a profile through a session and its delegate tool. The session
   offers each profile whose card lists the authors' tier, and the model in the session chooses
   the task's parameters.

@@ -15,8 +15,85 @@ const (
 	EnvTargetAllowedUsersTeams = "A2A_TARGET_ALLOWED_USERS_TEAMS"
 )
 
+// The A2A door's delegation lists, one per door class (gke-labs#2478): who,
+// among the callers a class admits, may have their session delegate at all,
+// to the platform agent or to any AgentProfile. Unlike the lists above they
+// are the door's, not a target's, because the door is held to a rule of its
+// own (doorRefusal): no list for a class is nobody, where no list for a chat
+// backend is everyone its ingress admits. Entries are in each class's own
+// vocabulary: the eval class's caller name (its principal-map key without
+// the a2a: prefix), a Google-verified email, an Entra object id.
+const (
+	EnvTargetAllowedUsersA2A       = "A2A_TARGET_ALLOWED_USERS_A2A"
+	EnvTargetAllowedUsersA2AGoogle = "A2A_TARGET_ALLOWED_USERS_A2A_GOOGLE"
+	EnvTargetAllowedUsersA2AEntra  = "A2A_TARGET_ALLOWED_USERS_A2A_ENTRA"
+)
+
 // targetPlatform is the only target with a rendered list today.
 const targetPlatform = "platform"
+
+// doorDelegators is Config.DoorDelegateAllowedUsers compiled for lookup:
+// door backend -> set of requester subjects (listedSubject of each entry).
+// A backend with no entry has no list, which for the door is nobody.
+type doorDelegators map[string]map[string]bool
+
+// isA2ADoorBackend reports the backends of the A2A door's three identity
+// classes: the eval class (bearer token and principal map), the Google
+// sign-in class and the Entra sign-in class.
+func isA2ADoorBackend(backend string) bool {
+	return backend == a2aBackend || backend == a2aGoogleBackend || backend == a2aEntraBackend
+}
+
+func buildDoorDelegators(cfg *Config, ps *Pseudonymizer) doorDelegators {
+	out := doorDelegators{}
+	for backend, ids := range cfg.DoorDelegateAllowedUsers {
+		set := map[string]bool{}
+		for _, id := range ids {
+			if subject := listedSubject(ps, backend, id); subject != "" {
+				set[subject] = true
+			}
+		}
+		// An empty set is kept: a list that is present but blank admits
+		// nobody, as a target list's does.
+		out[backend] = set
+	}
+	return out
+}
+
+// doorRefusal is the rule a delegation is refused under when the person
+// checked (by backend and requesterSubject) came in through the A2A door,
+// or "" when they pass the door's rule. It applies to every target, the
+// platform agent and every AgentProfile alike: no list for the person's
+// class refuses under ruleDelegationDoorUnlisted, and a list that does not
+// name them refuses under rule, the caller's own rule for whoever is checked
+// (the requester, a steer author, an incarnation-set member). A backend that
+// is not the door's always passes here.
+//
+// No list is nobody because a chat backend's ingress allowlist is a list of
+// people an operator chose, while the door admits programs, so the door
+// delegates only under a list of its own (spec-chatops-gateway.md, "Sessions
+// by default"). bnaylor decided that on 2026-10-06, and on 2026-10-07 that
+// the Google and Entra sign-in classes are held to the same rule: their
+// callers are verified people, but they reach the door through a program.
+//
+// The inject door (backend "inject") is deliberately not included, and is
+// not an oversight to fix: it exists only where an operator arms it on a dev
+// or eval install, its principal map already names who may use it, and the
+// live runs and evals exercise delegation through it. Its absent list stays
+// everyone its map admits, as a chat backend's does.
+func (g *Gateway) doorRefusal(backend, subject, rule string) string {
+	if !isA2ADoorBackend(backend) {
+		return ""
+	}
+	set := g.doorDelegators[backend]
+	if set == nil {
+		return ruleDelegationDoorUnlisted
+	}
+	if subject == "" || !set[subject] {
+		return rule
+	}
+	return ""
+}
 
 // targetAllowed is Config.TargetAllowedUsers compiled for lookup: target ->
 // backend -> set of requester subjects (requesterSubject of each entry), so
@@ -68,8 +145,9 @@ func buildTargetAllowed(cfg *Config, ps *Pseudonymizer) targetAllowed {
 // target. No list for the (target, backend) pair means the ingress allowlist
 // is the only gate, which is today's bound, so the answer is true. Under a
 // list, a blank subject is never a member, and an empty list has none. The
-// A2A door's backend is the one exception to the absent-list rule, and the
-// delegation checks it before asking here (doorUnlisted).
+// A2A door's backends are the one exception to the absent-list rule, and the
+// delegation checks them against the door's own lists before asking here
+// (doorRefusal).
 func (g *Gateway) targetAllows(target, backend, subject string) bool {
 	set := g.targetAllowed[target][backend]
 	if set == nil {
