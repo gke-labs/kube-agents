@@ -82,8 +82,8 @@ rules"): the share of a profile's task ends in a day that the dispatcher
 failed (a lost worker, a passed deadline, no worker for a Job, a queue
 timeout), out of every
 end. Only the dispatcher's own failed_ ends count: finished is the worker's
-final renewal, which says nothing of the outcome, and a cancel or a refusal is
-not a failure. Its two thresholds postdate the schema's required list, so a
+final renewal, whose stated outcome the dispatcher does not check, and a cancel
+or a refusal is not a failure. Its two thresholds postdate the schema's required list, so a
 --reuse-values upgrade from a release without them takes these defaults;
 hasKey keeps an explicit 0 rather than replacing it.
 */}}

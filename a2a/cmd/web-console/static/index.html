@@ -4787,14 +4787,32 @@
         return `$${v.toFixed(2)}`;
       }
 
+      // LABEL_IGNORABLE is what the label check drops before reading a label
+      // for a URL: emphasis and code marks, and chattext.LabelIgnorable's set
+      // (the format characters and the other Default_Ignorable_Code_Points, less
+      // the Hangul fillers) written out as ranges from
+      // a2a/lib/chattext/testdata/label-ignorable-ranges.json, not as Unicode
+      // properties, so it doesn't depend on the reader's browser's Unicode
+      // tables and parses in every browser (#9316). A test pins it to the Go set
+      // over every code point.
+      const LABEL_IGNORABLE = /[*_`\u{AD}\u{34F}\u{600}-\u{605}\u{61C}\u{6DD}\u{70F}\u{890}-\u{891}\u{8E2}\u{17B4}-\u{17B5}\u{180B}-\u{180F}\u{200B}-\u{200F}\u{202A}-\u{202E}\u{2060}-\u{206F}\u{FE00}-\u{FE0F}\u{FEFF}\u{FFF0}-\u{FFFB}\u{110BD}\u{110CD}\u{13430}-\u{1343F}\u{1BCA0}-\u{1BCA3}\u{1D173}-\u{1D17A}\u{E0000}-\u{E0FFF}]/gu;
+
       // linkLabelMisnamesHost: whether a link's label (escaped text) names an
       // http(s) URL whose host isn't the target's (escaped href), the check the
       // chat renderers make (a2a/lib/chattext, LinkLabelMisnamesHost) so a
-      // label can't show one host and open another. Emphasis marks and format
-      // characters are dropped first; an unreadable target counts as a
-      // mismatch when the label names any URL.
+      // label can't show one host and open another. LABEL_IGNORABLE comes out
+      // first; both readers are held to
+      // a2a/lib/chattext/testdata/label-host-cases.json. An unreadable target
+      // counts as a mismatch when the label names any URL.
       function linkLabelMisnamesHost(label, href) {
-        const claims = label.replace(/[*_`\p{Cf}]/gu, "").match(/https?:\/\/[^\s/?#&<>|'")]*/gi);
+        const shown = label.replace(LABEL_IGNORABLE, "");
+        // A direction override, embedding or isolate anywhere, or a Hangul filler
+        // or a bidi mark beside a URL's marks ("http", its reversal "ptth", or
+        // "//"): text the check can't read safely either way
+        // (chattext.unsafeClaim).
+        if (/[\u202A-\u202E\u2066-\u2069]/u.test(label)) return true;
+        if (/[\u115F\u1160\u3164\uFFA0\u061C\u200E\u200F]/u.test(label) && /http|ptth|\/\//i.test(shown)) return true;
+        const claims = shown.match(/https?:\/\/[^\s/?#&<>|'")]*/gi);
         if (!claims) return false;
         let dest;
         try {

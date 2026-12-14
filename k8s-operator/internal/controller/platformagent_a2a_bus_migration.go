@@ -1975,7 +1975,8 @@ type a2aBusStream struct {
 // busMigrationStreamsOverCap says why a one to three migration can't start,
 // or "": each provisioned stream that holds more bytes than the max_bytes
 // a2aStreamPolicies renders for it, or whose oldest message is already older
-// than the rendered max_age (a stream an earlier install kept longer). The
+// than the rendered max_age by more than busmigrate.MaxAgeSlack (a stream an
+// earlier install kept longer). The
 // restore refuses either with the bus already frozen (busmigrate's
 // fitsRenderedLimits, which measures age at the snapshot), and the staging
 // volume is sized from the same caps. A report the operator can't read, or
@@ -2022,8 +2023,10 @@ func busMigrationStreamsOverCapFrom(agent *agentv1alpha1.PlatformAgent, live map
 				maxAge = max(maxAge, st.MaxAge)
 			}
 		}
-		if maxAge > 0 && st.Msgs > 0 && !st.FirstTime.IsZero() && now.Sub(st.FirstTime) > maxAge {
-			over = append(over, fmt.Sprintf("%s keeps a message from %s, older than its %s max age", p.Name, st.FirstTime.UTC().Format(time.RFC3339), maxAge))
+		// The restore's own allowance for the server's lateness in trimming
+		// (busmigrate.MaxAgeSlack), so the two checks agree.
+		if st.Msgs > 0 && busmigrate.OlderThanMaxAge(st.FirstTime, now, maxAge) {
+			over = append(over, fmt.Sprintf("%s keeps a message from %s, older than its %s max age by more than %s", p.Name, st.FirstTime.UTC().Format(time.RFC3339), maxAge, busmigrate.MaxAgeSlack))
 		}
 	}
 	if listed == 0 {

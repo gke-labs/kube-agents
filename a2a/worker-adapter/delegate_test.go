@@ -539,3 +539,16 @@ sleep 60
 		t.Fatalf("result = %q", r)
 	}
 }
+
+// TestTheHandOffLineNamesTheTrimmedAddressee: the hand-off text names each
+// addressee as the gateway dispatches it, trimmed, so the gateway's exact
+// match that holds the bare line back (#8908) holds for a padded one too.
+func TestTheHandOffLineNamesTheTrimmedAddressee(t *testing.T) {
+	if got := delegatedTo(lib.DelegateRequest{Addressee: " platform ", Text: "x"}); got != "delegated to platform" {
+		t.Errorf("single: %q", got)
+	}
+	batch := lib.DelegateRequest{Tasks: []lib.DelegateTask{{Addressee: " cluster ", Text: "a"}, {Addressee: "cluster", Text: "b"}, {Addressee: "tse ", Text: "c"}}}
+	if got := delegatedTo(batch); got != "delegated 3 tasks to cluster, tse" {
+		t.Errorf("batch: %q", got)
+	}
+}

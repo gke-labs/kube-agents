@@ -143,6 +143,9 @@ SHORT_P_FLAG_WORD_LEN = 2
 # whitespace, a quote, one of `,{}]`, or a backslash escape. A value that
 # took a flag word runs on through `=` and `user:` up to the first of these,
 # and its marker stands in front of what follows (`at_fold_flag_secrets`).
+# The redactor's key/value rule also ends an unquoted value at a credential
+# key glued onto it when that key's own value is unquoted (#9277), and then
+# masks that value itself.
 REDACTOR_BARE_VALUE_END_RE = re.compile(r"[\s\"',{}\]]|\\[nrt\"/]")
 # The longest text one end of that rule spans, a backslash escape.
 REDACTOR_BARE_VALUE_END_MAX_LEN = 2
@@ -1477,7 +1480,9 @@ def at_fold_flag_secrets(redactor: Any, folded: str) -> list[tuple[tuple[str, in
     bare value up to whitespace, which the mark is not: in
     `DB_PASSWORD=x\\ --password S` it masks `x\\<mark>--password` and leaves
     `S`; in `--password="S"` and `--user=admin:"S"` it runs on to the quote
-    (`REDACTOR_BARE_VALUE_END_RE`) and leaves `"S"`. Read before the
+    (`REDACTOR_BARE_VALUE_END_RE`) and leaves `"S"` (a glued credential flag
+    with an unquoted value, `--password=S`, it ends at and masks itself,
+    #9277). Read before the
     redactor, these values are masked after the whole pipeline where they
     still follow one of their leads, in each command argument they were read
     from (`mask_served_values`). Nothing here changes the text the redactor

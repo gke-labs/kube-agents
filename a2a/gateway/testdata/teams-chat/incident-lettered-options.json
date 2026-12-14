@@ -9,7 +9,7 @@
           "choice": 0,
           "kageAction": "choice",
           "label": "Roll back to 14:02",
-          "reply": "Roll back to 14:02 — apply Option A"
+          "reply": "apply Option A"
         },
         "title": "Roll back to 14:02",
         "type": "Action.Submit"
@@ -19,7 +19,7 @@
           "choice": 1,
           "kageAction": "choice",
           "label": "Restore the secret",
-          "reply": "Restore the secret — apply Option B"
+          "reply": "apply Option B"
         },
         "style": "positive",
         "title": "Restore the secret",
