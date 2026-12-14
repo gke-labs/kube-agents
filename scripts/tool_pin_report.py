@@ -14,12 +14,12 @@ and never in the patch: a person bumps them. The script reads their version
 line only. For each tool, the report shows:
 
 - the pin;
-- the newest patch release on the line of the pin that can move now (`3.22.1`
+- the newest release on the line of the pin that can move now (`3.22.1`
   -> `3.22.2`); the line of a pin is each number but the last. The line of
   node is its first number, so a release on its line can also have a newer
   second number (`26.15.0` -> `26.16.0`). For node and kubectl that release
   shows with the words "by hand";
-- a newer patch release that is still in the cooldown (COOLDOWN_DAYS from its
+- a newer release on that line that is still in the cooldown (COOLDOWN_DAYS from its
   publish time), with the day on which it leaves the cooldown; with
   `--skip-cooldown` such a release moves, and its row keeps that mark;
 - the newest release on a newer line (`4.3.3`). That is for a person: the
@@ -310,7 +310,7 @@ def load_releases(path):
 
 
 def choose(pin, releases, now, skip_cooldown, line_numbers=None):
-    """(the version that the pin can move to now, the newer patch release in the cooldown as
+    """(the version that the pin can move to now, the newer release on its line in the cooldown as
     (version, the time at which it leaves), the newest version on a newer line); None where
     there is none. With `skip_cooldown`, a release in the cooldown moves and keeps its mark:
     it is both the first and the second value. `line_numbers` is the count of numbers that
