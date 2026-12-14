@@ -386,27 +386,22 @@ func startBatchProfileRig(t *testing.T, width int, tweak func(*Config)) (*rig, *
 // list) passes all of them, and the second (triage) fails one: the batch is
 // refused under that rule, naming triage, with nothing minted. The steer
 // over-cap refusal isn't here: it doesn't depend on the target, so the first
-// entry meets it the same way.
+// entry meets it the same way. Nor is the A2A door's rule (doorRefusal), for
+// the same reason: its list is the door's, not a target's.
 func TestOnlyTheSecondEntryFailingRefusesTheBatch(t *testing.T) {
 	off := func(r *rig) TaskRequester {
 		return TaskRequester{Backend: "discord", Subject: requesterSubject(r.g.ps, "discord", "1002")}
 	}
 	for _, tc := range []struct {
-		name    string
-		backend string
-		tweak   func(c *Config)
-		edit    func(r *rig, rec *SessionRecord, parent string)
-		rule    string
-		field   string
+		name  string
+		tweak func(c *Config)
+		edit  func(r *rig, rec *SessionRecord, parent string)
+		rule  string
+		field string
 	}{
 		{name: "the target's list", rule: ruleDelegationAllowedUsers,
 			tweak: func(c *Config) {
 				c.TargetAllowedUsers = map[string]map[string][]string{"triage": {"discord": {"1002"}}}
-			}},
-		{name: "the door's own list", backend: a2aBackend, rule: ruleDelegationDoorUnlisted,
-			tweak: func(c *Config) {
-				armDoorMap(t, c)
-				c.TargetAllowedUsers = map[string]map[string][]string{targetPlatform: {a2aBackend: {"1001"}}}
 			}},
 		{name: "a steer author", rule: ruleDelegationSteerAuthor, field: "steerBackend=discord",
 			tweak: func(c *Config) {
@@ -429,10 +424,7 @@ func TestOnlyTheSecondEntryFailingRefusesTheBatch(t *testing.T) {
 			r, spawn := startBatchProfileRig(t, 2, tc.tweak)
 			ctx := context.Background()
 			conv := "discord:g1/t-batch-second"
-			if tc.backend == a2aBackend {
-				conv = "a2a:agent-1001/ctx-batch-second"
-			}
-			exec, origin, _ := sessionTurnVia(t, r, spawn, conv, tc.backend, "x")
+			exec, origin, _ := sessionTurnVia(t, r, spawn, conv, "", "x")
 			if tc.edit != nil {
 				putRecord(t, r, conv, func(rec *SessionRecord) { tc.edit(r, rec, origin.TaskID) })
 			}
@@ -529,5 +521,51 @@ func TestABatchChildsFinishedLineKeepsItsNote(t *testing.T) {
 			}
 		}
 		return false
+	})
+}
+
+// TestAListedDoorCallerDelegatesToAProfileAndPlatform: the door's list covers
+// every target (gke-labs#2478). A door caller on it delegates to an agent
+// profile, the target the per-target rule used to refuse it, and a batch
+// to platform and a profile mints both.
+func TestAListedDoorCallerDelegatesToAProfileAndPlatform(t *testing.T) {
+	t.Parallel()
+	listed := func(c *Config) {
+		armDoorMap(t, c)
+		c.DoorDelegateAllowedUsers = map[string][]string{a2aBackend: {"1001"}}
+	}
+	t.Run("a single profile", func(t *testing.T) {
+		r, spawn := startBatchProfileRig(t, 2, listed)
+		exec, _, _ := sessionTurnVia(t, r, spawn, "a2a:agent-1001/ctx-door-profile", a2aBackend, "x")
+		if err := exec.PublishArtifact(context.Background(), delegateArtifact(t, "triage", "look")); err != nil {
+			t.Fatal(err)
+		}
+		submissionOn(t, r, "triage")
+	})
+	t.Run("a batch to platform and a profile", func(t *testing.T) {
+		r, spawn := startBatchProfileRig(t, 2, listed)
+		exec, _, _ := sessionTurnVia(t, r, spawn, "a2a:agent-1001/ctx-door-batch", a2aBackend, "x")
+		art := delegateBatchArtifact(t, platformTask("first"), lib.DelegateTask{Addressee: "triage", Text: "second"})
+		if err := exec.PublishArtifact(context.Background(), art); err != nil {
+			t.Fatal(err)
+		}
+		r.awaitTask(t, targetPlatform)
+		submissionOn(t, r, "triage")
+	})
+	t.Run("off the list, the profile is refused", func(t *testing.T) {
+		r, spawn := startBatchProfileRig(t, 2, func(c *Config) {
+			armDoorMap(t, c)
+			c.DoorDelegateAllowedUsers = map[string][]string{a2aBackend: {"1002"}}
+		})
+		exec, origin, _ := sessionTurnVia(t, r, spawn, "a2a:agent-1001/ctx-door-off", a2aBackend, "x")
+		if err := exec.PublishArtifact(context.Background(), delegateArtifact(t, "triage", "look")); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, "refusal line", loggedContaining(r, "delegation refused", "rule="+ruleDelegationAllowedUsers, origin.TaskID))
+		completeTask(t, exec, "delegated to triage")
+		waitFor(t, "the target-only notice", postedContaining(r, fmt.Sprintf(noticeDelegationNotAllowed, "triage")))
+		if envs := streamEnvelopes(t, r.url, lib.SubmitSubjectPrefix+"triage.>"); len(envs) != 0 {
+			t.Fatalf("an off-list door caller submitted %d triage children", len(envs))
+		}
 	})
 }

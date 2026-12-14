@@ -575,8 +575,19 @@ admits nobody, the rule #2207 already holds for the Chat ingress list. The A2A d
 its principal map admits programs, and its sign-in classes' lists are the door's own, not people
 the target listed, so a delegation checked against anyone who came in through it - requester,
 steer author or incarnation-set member - needs a list for that backend, and no list is nobody
-(`delegation.door-unlisted`). Nothing renders one yet (#2478 is the CR field), so a door turn
-cannot delegate today. The inject door is deliberately not held to that rule: it exists only where
+(`delegation.door-unlisted`). Those lists are the door's own, one per class
+(`A2A_TARGET_ALLOWED_USERS_A2A`, `_A2A_GOOGLE`, `_A2A_ENTRA`), and each covers every target:
+a caller one names may have their session delegate to `platform` or to any AgentProfile their
+tier admits, as a chat requester may, and a wake only to an AgentProfile; a caller it doesn't
+name is refused as an off-list chat author is (`delegation.allowed-users`, or the steer or
+incarnation rule). Entries are in each class's vocabulary: the eval class's caller name (its
+principal-map key without `a2a:`), a Google-verified email, an Entra object id, each keyed the
+way tier membership keys that class, and compared exactly: an entry matches only the spelling the
+caller's token carries, where the door's sign-in allowlists admit any case. A target's own
+`AllowedUsers` never admits a door caller. The operator renders the lists from the PlatformAgent's
+`spec.integration.a2aDoor.delegateAllowedUsers`, one `{backend, user}` entry per caller, and only
+on an install whose door it renders; a class with no entry there renders no variable, which is
+nobody. The inject door is deliberately not held to that rule: it exists only where
 an operator arms it on a dev or eval install, its principal map already names who may use it, and
 live runs and evals delegate through it. The target's `AllowedUsers`
 is checked three times before a mint: against the turn's own
@@ -626,7 +637,7 @@ already submitted. A batch runs whole or not at all. Every refusal names the tar
 so the room reads "delegated to platform" first and the refusal after it; the audit line carries
 the rule, the backend, and the hashed subject that failed it. A steer into the running child is
 checked the same way before it is recorded or published (`delegation.child-steer`, or
-`delegation.door-unlisted` for a door the target does not list): the child runs on `platform`'s
+`delegation.door-unlisted` when the author's door class has no list): the child runs on `platform`'s
 executor, which acts on a steer as a further turn (on its `api` executor), so an author the target's list refuses is
 refused here, with the same target-only notice and an audit line, and nothing reaches the child.
 
@@ -4073,7 +4084,7 @@ the address the card was fetched from (the request's host, or the forwarded host
 behind a proxy), since behind a port-forward or an ingress the listen address is reachable by
 nobody. The operator renders the door the way
 it renders the inject door, under its own operator-level flag (`A2A_AGENT_DOOR=true`, never a
-CRD field): a loopback bind on its own port, its own one-entry map admitting one caller, a
+CRD field): a loopback bind on its own port, its own map admitting two eval callers (so an eval can list one for delegation and leave the other off), a
 token Secret minted once, a ClusterIP Service for the port-forward, and the gateway fence
 under the door's own name, so each door comes and goes with its own flag. The render counts
 the door as a backend the way it counts the inject door (`a2aGatewayBackend`): a `mode: next`
@@ -4085,6 +4096,30 @@ until the door has ingress a customer reaches, it is a dev and eval door like th
 _Update 2026-10-22: superseded, every `mode: next` install runs a console-only gateway, so the door
 no longer decides whether the gateway renders; `a2aGatewayBackend` and the `NoChatBackend` path are
 gone (see the update note under "What it also settles")._
+
+**Eval memory callers (#8076).** Only on an eval install, the operator also renders
+`A2A_EVAL_MEMORY_CALLERS=true` on the gateway. An eval install here means the door is armed
+(`A2A_AGENT_DOOR=true` on the controller) and the eval-install marker is set (`A2A_INJECT_BACKEND=true`,
+which nothing sets by default and `hack/ci-deploy.sh` does). The door's own flag alone is not enough,
+since the door may be armed on a real install for real callers. Two things follow from the switch.
+
+- **Callers count as people:** the door's named eval callers (the static-token class, each mapped to
+  its own `eval:` principal) count as distinct people for per-user memory, so the memory evals can
+  drive two people.
+  - The classifier honours the switch (`Turn.EvalCaller`), and the gateway's per-user recall (#8071)
+    is what passes it. Until that lands nothing consults the classifier, and the Hermes bridge's own
+    memory path still treats these callers as shared.
+  - The callers are self-asserted: any holder of the door's shared token can name either one. Under
+    the switch they are distinct people for the evals' purposes, never an identity guarantee.
+  - It applies to memory only. Tiers, delegation and the shared-credential rules everywhere else
+    treat them as before.
+  - It applies only to a turn with backend `a2a`, verifier `a2a-bearer` and an `a2a:` conversation
+    (`a2a/usermemory`, `Turn.EvalCaller`). It never lifts a console or inject turn.
+  - Without the switch, which is every install that isn't an eval install, including a real install
+    with the door armed, those callers stay unattributable, and a test pins that.
+- **Caller echo:** the door puts each static-token task's caller on the Task's metadata as
+  `evalCaller`, on the send's answer and on `tasks/get`, so an eval harness can check that each turn
+  ran as the caller it asked for. A Google or Entra caller's id is never echoed.
 
 ## Metrics (added 10/6)
 

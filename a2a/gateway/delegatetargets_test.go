@@ -69,7 +69,8 @@ func TestDelegateTargetsLeaveOutWhatTheDelegationWouldRefuse(t *testing.T) {
 	if want := []string{"platform", "listed", "open"}; !reflect.DeepEqual(targetNames(got), want) {
 		t.Fatalf("u2's targets = %v, want %v", targetNames(got), want)
 	}
-	// The A2A door delegates only under a list of its own.
+	// The A2A door delegates only under a list of its own: a target's list
+	// naming the caller's subject doesn't count.
 	got = g.delegateTargets(TaskRequester{Backend: a2aBackend, Subject: "u2"}, nil, false, d)
 	if len(got.Targets) != 0 {
 		t.Fatalf("door caller's targets = %v, want none", targetNames(got))
@@ -543,5 +544,33 @@ func TestAWakeWithNoListIsToldThereIsNoOne(t *testing.T) {
 	}
 	if got := appendWakeNoTargets(nil, ""); len(got) != 0 {
 		t.Errorf("a human turn got %d parts, want none (it keeps the fallback)", len(got))
+	}
+}
+
+// TestADoorCallersTargetsFollowTheDoorsList: a door caller on the door's own
+// list is offered what a chat requester would be, platform and every
+// profile its tier admits, and a wake the profiles alone (#7601); off the
+// list, or with no list, nothing.
+func TestADoorCallersTargetsFollowTheDoorsList(t *testing.T) {
+	d := newProfileDirectory()
+	d.put("cluster", &lib.AgentCard{Name: "cluster"})
+	d.put("writers", &lib.AgentCard{Name: "writers", Tiers: []string{"write"}})
+	g := targetsGateway()
+	g.doorDelegators = doorDelegators{a2aBackend: {"listed": true}}
+	listed := TaskRequester{Backend: a2aBackend, Subject: "listed"}
+	if got := targetNames(g.delegateTargetsFor("", listed, nil, false, d)); !slices.Equal(got, []string{targetPlatform, "cluster"}) {
+		t.Errorf("a listed door caller's first turn: %v, want platform and cluster (writers is write-tier)", got)
+	}
+	if got := targetNames(g.delegateTargetsFor(taskRoleWake, listed, nil, false, d)); !slices.Equal(got, []string{"cluster"}) {
+		t.Errorf("a listed door caller's wake: %v, want cluster alone", got)
+	}
+	if got := g.delegateTargetsFor("", TaskRequester{Backend: a2aBackend, Subject: "other"}, nil, false, d); len(got.Targets) != 0 {
+		t.Errorf("an off-list door caller: %v, want none", targetNames(got))
+	}
+	// Everyone in the session is held to it: an off-list door author in a
+	// listed caller's session takes every target away.
+	off := []TaskRequester{{Backend: a2aBackend, Subject: "other"}}
+	if got := g.delegateTargetsFor("", listed, off, false, d); len(got.Targets) != 0 {
+		t.Errorf("with an off-list door author in the session: %v, want none", targetNames(got))
 	}
 }

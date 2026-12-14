@@ -2535,6 +2535,13 @@ platformAgent:
     #   maxBytesBilledPerQuery: 10Gi        # the most one query may be billed for
     #   maxBytesBilledPerDay: 200Gi         # the most the broker's queries may be billed for in a UTC day
     #   acknowledgeWholeAccount: false      # true is required when a table has no viewSources
+    a2aDoor:
+      # A2A door callers whose sessions may delegate, as {backend, user}
+      # entries: backend a2a (the eval class's caller name), a2a-google (an
+      # email) or a2a-entra (an object id), spelled as the caller's token
+      # carries it. A door class with no entry here may not delegate at all.
+      # Read only where the operator runs the A2A door (A2A_AGENT_DOOR=true).
+      delegateAllowedUsers: []
 
 # AgentPlugins deployed into the cluster.
 plugins:

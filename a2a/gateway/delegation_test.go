@@ -2273,27 +2273,33 @@ func armDoorMap(t *testing.T, c *Config) {
 
 // TestTheDoorWithNoListMayNotDelegate: unlike the chat backends, where an
 // absent list leaves the ingress allowlist as the only gate, a turn whose
-// requester came in through the A2A door may delegate only under a list for
-// that backend (gke-labs#2478 is the CR field that would render one). A
-// blank door list is still the ordinary nobody.
+// requester came in through the A2A door may delegate only under the door's
+// own list for that backend (doorRefusal, gke-labs#2478). A platform list
+// naming the caller doesn't count, and a blank door list is still the
+// ordinary nobody.
 func TestTheDoorWithNoListMayNotDelegate(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name  string
-		lists map[string][]string
-		rule  string // "" mints
+		name     string
+		platform map[string][]string // the platform target's lists, by backend
+		door     map[string][]string // the door's own lists, by door backend
+		rule     string              // "" mints
 	}{
-		{"no list at all refuses", nil, ruleDelegationDoorUnlisted},
-		{"chat lists alone refuse", map[string][]string{"discord": {"1001"}, gchatBackend: {"alice@example.com"}}, ruleDelegationDoorUnlisted},
-		{"a door list naming the caller mints", map[string][]string{a2aBackend: {"1001"}}, ""},
-		{"a blank door list is nobody", map[string][]string{a2aBackend: {}}, ruleDelegationAllowedUsers},
+		{"no list at all refuses", nil, nil, ruleDelegationDoorUnlisted},
+		{"chat lists alone refuse", map[string][]string{"discord": {"1001"}, gchatBackend: {"alice@example.com"}}, nil, ruleDelegationDoorUnlisted},
+		{"a platform target list naming the caller refuses", map[string][]string{a2aBackend: {"1001"}}, nil, ruleDelegationDoorUnlisted},
+		{"another door class's list refuses", nil, map[string][]string{a2aGoogleBackend: {"1001"}}, ruleDelegationDoorUnlisted},
+		{"a door list naming the caller mints", nil, map[string][]string{a2aBackend: {"1001"}}, ""},
+		{"a door list naming someone else is nobody", nil, map[string][]string{a2aBackend: {"1002"}}, ruleDelegationAllowedUsers},
+		{"a blank door list is nobody", nil, map[string][]string{a2aBackend: {}}, ruleDelegationAllowedUsers},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r, spawn := startRigWithSpawnerCap(t, "platform", 0, func(c *Config) {
 				armDoorMap(t, c)
-				if tc.lists != nil {
-					c.TargetAllowedUsers = map[string]map[string][]string{targetPlatform: tc.lists}
+				if tc.platform != nil {
+					c.TargetAllowedUsers = map[string]map[string][]string{targetPlatform: tc.platform}
 				}
+				c.DoorDelegateAllowedUsers = tc.door
 			})
 			conv := "a2a:agent-1001/ctx-door"
 			exec, _, _ := sessionTurnVia(t, r, spawn, conv, a2aBackend, "do a thing")
@@ -2355,8 +2361,37 @@ func TestADoorAuthorWithNoListRefusesAChatTurnsDelegation(t *testing.T) {
 	}
 }
 
+// TestAnOffListDoorAuthorRefusesUnderTheCallersRule: once the door has a
+// list, a door author it doesn't name refuses a chat turn's delegation under
+// the rule for who they are (a steer author here), not the door's no-list
+// rule, the way an off-list chat author does under a target's list.
+func TestAnOffListDoorAuthorRefusesUnderTheCallersRule(t *testing.T) {
+	t.Parallel()
+	r, spawn := startRigWithSpawnerCap(t, "platform", 0, func(c *Config) {
+		c.DoorDelegateAllowedUsers = map[string][]string{a2aBackend: {"agent-1"}}
+	})
+	conv := "discord:g1/t-door-off-list"
+	exec, origin, _ := sessionTurn(t, r, spawn, conv, "do a thing")
+	door := TaskRequester{Backend: a2aBackend, Subject: requesterSubject(r.g.ps, a2aBackend, "agent-9")}
+	putRecord(t, r, conv, func(rec *SessionRecord) {
+		for i := range rec.Tasks {
+			if rec.Tasks[i].ID == origin.TaskID {
+				rec.Tasks[i].SteerAuthors = append(rec.Tasks[i].SteerAuthors, door)
+			}
+		}
+	})
+	if err := exec.PublishArtifact(context.Background(), delegateArtifact(t, "platform", "x")); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "refusal line", loggedContaining(r, "delegation refused", "rule="+ruleDelegationSteerAuthor, "steerBackend="+a2aBackend))
+	completeTask(t, exec, "delegated to platform")
+	if n := platformSubmissions(t, r); n != 0 {
+		t.Fatalf("minted past an off-list door author: %d", n)
+	}
+}
+
 // TestTheInjectDoorWithNoListMayDelegate: the inject door is deliberately not
-// held to the A2A door's rule (doorUnlisted says why): with no list for it,
+// held to the A2A door's rule (doorRefusal says why): with no list for it,
 // its turns delegate as a chat backend's do.
 func TestTheInjectDoorWithNoListMayDelegate(t *testing.T) {
 	t.Parallel()
