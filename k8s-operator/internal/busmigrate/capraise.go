@@ -191,11 +191,13 @@ func CapRaiseMain(ctx context.Context, args []string, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "--max-age-seconds=%q is not a whole number of seconds\n", *maxAge)
 		return 2
 	}
-	target := time.Duration(n) * time.Second
-	if target < CapRaiseMinAge || target > CapRaiseMaxAge {
+	// Bounded in seconds before it becomes a Duration, whose nanoseconds a
+	// large n would overflow.
+	if n < int64(CapRaiseMinAge/time.Second) || n > int64(CapRaiseMaxAge/time.Second) {
 		fmt.Fprintf(stderr, "--max-age-seconds=%d is outside %d..%d\n", n, int64(CapRaiseMinAge/time.Second), int64(CapRaiseMaxAge/time.Second))
 		return 2
 	}
+	target := time.Duration(n) * time.Second
 	deadline := time.Now().Add(capRaiseConnectWindow)
 	for {
 		var res CapRaiseReport

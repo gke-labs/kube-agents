@@ -666,8 +666,9 @@ func (p *BusStreamPoller) pollAgent(ctx context.Context, agent *agentv1alpha1.Pl
 	}
 	// The cap bucket's age raise, on a settled, provisioned bus no migration
 	// holds, with or without the exporter (pollCapBucketAge).
+	capBucket := &capBucketView{}
 	if !migrating {
-		p.pollCapBucketAge(ctx, agent)
+		p.pollCapBucketAge(ctx, agent, capBucket)
 	}
 	if exporterOmitted {
 		return nil
@@ -688,7 +689,7 @@ func (p *BusStreamPoller) pollAgent(ctx context.Context, agent *agentv1alpha1.Pl
 	streak.unknown = 0
 	// The cap bucket's fill rides on the same reading. Its own failure (a
 	// status write that lost its retries) waits for the next poll.
-	if err := p.pollCapBucketFill(ctx, agent, readings); err != nil {
+	if err := p.pollCapBucketFill(ctx, agent, readings, capBucket); err != nil {
 		logf.FromContext(ctx).Error(err, "the A2A cap bucket check failed; trying again next poll", "agent", agent.Name)
 	}
 

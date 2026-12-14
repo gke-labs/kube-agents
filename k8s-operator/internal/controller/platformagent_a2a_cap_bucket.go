@@ -130,12 +130,12 @@ const (
 // bound existed has none until the raise Job sets it, a bound that rises or a
 // raise that failed leaves it under the bound until a later run, and a bound that falls leaves
 // the bucket at the longer age, since nothing lowers it.
-func (p *BusStreamPoller) pollCapBucketFill(ctx context.Context, agent *agentv1alpha1.PlatformAgent, readings []busServerReading) error {
+func (p *BusStreamPoller) pollCapBucketFill(ctx context.Context, agent *agentv1alpha1.PlatformAgent, readings []busServerReading, view *capBucketView) error {
 	held, limit, ok := capBucketFill(readings)
 	if !ok {
 		return nil
 	}
-	streams, err := p.r.a2aBusStreamState(ctx, agent)
+	streams, err := view.streamState(ctx, p.r, agent)
 	if err != nil {
 		logf.FromContext(ctx).V(1).Info("could not read the cap bucket's max_age from the bus's stream report; A2ACapBucketHealthy stands until a later poll", "agent", agent.Name, "error", err.Error())
 		return nil
@@ -144,7 +144,7 @@ func (p *BusStreamPoller) pollCapBucketFill(ctx context.Context, agent *agentv1a
 	if !listed {
 		return nil
 	}
-	bound, driver, err := p.r.a2aCapBucketAgeFor(ctx, agent)
+	bound, driver, err := view.ageBound(ctx, p.r, agent)
 	if err != nil {
 		return err
 	}
@@ -159,9 +159,9 @@ func (p *BusStreamPoller) pollCapBucketFill(ctx context.Context, agent *agentv1a
 // the bound. It reads the monitor port, not the metrics exporter, so an
 // install without the exporter gets the raise too. Best effort: a read or
 // write that fails waits for the next poll.
-func (p *BusStreamPoller) pollCapBucketAge(ctx context.Context, agent *agentv1alpha1.PlatformAgent) {
+func (p *BusStreamPoller) pollCapBucketAge(ctx context.Context, agent *agentv1alpha1.PlatformAgent, view *capBucketView) {
 	log := logf.FromContext(ctx)
-	streams, err := p.r.a2aBusStreamState(ctx, agent)
+	streams, err := view.streamState(ctx, p.r, agent)
 	if err != nil {
 		log.V(1).Info("could not read the cap bucket's max_age from the bus's stream report; no raise this poll", "agent", agent.Name, "error", err.Error())
 		return
@@ -170,13 +170,41 @@ func (p *BusStreamPoller) pollCapBucketAge(ctx context.Context, agent *agentv1al
 	if !listed {
 		return
 	}
-	bound, _, err := p.r.a2aCapBucketAgeFor(ctx, agent)
+	bound, _, err := view.ageBound(ctx, p.r, agent)
 	if err != nil || bucket.MaxAge >= bound {
 		return
 	}
 	if err := p.r.openCapRaise(ctx, agent, bound, p.now()); err != nil {
 		log.Error(err, "could not open the cap bucket's age raise; the next poll tries again", "agent", agent.Name)
 	}
+}
+
+// capBucketView is one poll's reading of the bus's stream report and of the
+// bucket's age bound, read on first use and shared by the age raise and the
+// fill check, so a poll makes one /jsz request and one AgentProfile list.
+type capBucketView struct {
+	streamsRead, boundRead bool
+	streams                map[string]a2aBusStream
+	streamsErr             error
+	bound                  time.Duration
+	driver                 string
+	boundErr               error
+}
+
+func (v *capBucketView) streamState(ctx context.Context, r *PlatformAgentReconciler, agent *agentv1alpha1.PlatformAgent) (map[string]a2aBusStream, error) {
+	if !v.streamsRead {
+		v.streams, v.streamsErr = r.a2aBusStreamState(ctx, agent)
+		v.streamsRead = true
+	}
+	return v.streams, v.streamsErr
+}
+
+func (v *capBucketView) ageBound(ctx context.Context, r *PlatformAgentReconciler, agent *agentv1alpha1.PlatformAgent) (time.Duration, string, error) {
+	if !v.boundRead {
+		v.bound, v.driver, v.boundErr = r.a2aCapBucketAgeFor(ctx, agent)
+		v.boundRead = true
+	}
+	return v.bound, v.driver, v.boundErr
 }
 
 // capBucketRoutes describes each route into or out of the cap bucket the

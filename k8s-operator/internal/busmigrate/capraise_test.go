@@ -11,7 +11,7 @@ import (
 
 // The raise refuses an age the operator never renders before it connects.
 func TestCapRaiseRefusesAnAgeOutsideTheOperatorsBounds(t *testing.T) {
-	for _, v := range []string{"", "x", "1.5", "+604800", "604799", "31561201"} {
+	for _, v := range []string{"", "x", "1.5", "+604800", "604799", "31561201", "9223372037", "18447348874"} {
 		var errOut bytes.Buffer
 		if code := CapRaiseMain(context.Background(), []string{"--server", "nats://127.0.0.1:1", "--max-age-seconds", v}, &errOut); code != 2 {
 			t.Errorf("--max-age-seconds=%q: exit %d, want 2 (%s)", v, code, errOut.String())
