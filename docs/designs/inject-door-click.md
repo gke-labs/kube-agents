@@ -65,6 +65,8 @@ A choice with a fixed option reply has one builder today: the triage of an alert
 
 From there the gateway treats the turn as it treats a click of a chat adapter. The gateway code that routes a turn does not change.
 
+A plant can be clicked more than one time, each click with its own `messageId`: the door keeps no claim on a planted report, as a typed `replyTo` can name one report more than one time.
+
 ### The report of the clicked message
 
 A conversation of the door names a report by its root, not by a thread. So the door translates the clicked message to its root, and the rule for `replyTo` that exists attaches the report. A planted root holds one report, and only the plant route writes it. So the report under the root is the report of the clicked message, and the letter of the reply is read against it.
@@ -94,7 +96,7 @@ The token, the principal map, the limits on each field and the dedupe on `messag
 
 Each refusal is a 400 with its reason, before the turn reaches the gateway.
 
-- A `clicked` that names no report that the plant route planted on this conversation. That is: an id that the door does not hold, a message of another conversation, a post of a turn, and a post of the notify route, kept or not. The door knows a plant from its own record, not from the form of a root. It does not rebuild that record after a restart of the gateway, so a click on a plant of before is refused too.
+- A `clicked` that names no report that the plant route planted on this conversation. That is: an id that the door does not hold, a message of another conversation, a post of a turn, and a post of the notify route, kept or not. The door knows a plant from its own record, not from the form of a root. It does not rebuild that record after a restart of the gateway, so a click on a plant of before is refused too. The plant route keeps a bounded number of reports for a conversation, the oldest forgotten first. A click on a plant that it no longer keeps is not refused by this rule, and the turn then carries no report.
 - A `clicked` that is not well formed: the bounds of `messageId` apply.
 - `clicked` with `replyTo`. The message names the report, and a second name could differ.
 - `clicked` with `intent`. A click on an option requests no change, and the door's `confirm` is a control of its own.
@@ -158,7 +160,9 @@ The field gives no agent a new behaviour: the operator renders the door only whe
 
 ## 7. Open questions
 
-1. **A click with another reply.** A question with choices sends the text of the choice, and such a click is a steer or a new turn as typed text is. The wake replay of the harness sends that click as text to the agent API today. The field can take such a click when a case needs it and the door has the choices of a message to check the text against.
-2. **The session route.** The first case runs on the `platform` route. On the session route the turn carries the same report, and what the session does with an option is not graded by a case today.
-3. **The name of the field.** `clicked` is the name that the inbound message of the gateway has for the same id.
-4. **A click on a post that the plant route did not make.** Two forms are not in this design. A report that the notify route kept: its root can hold more than one report, and a report can arrive between the door's check and the gateway's read, so the root does not name the clicked message there. That form needs the gateway to read the report by the message, the first way of [§3](#the-report-of-the-clicked-message). A post with no kept report: that is the form of an option click in the thread of an alert, and the door has no post that stands for the triage of an alert today.
+1. **A click with another reply.** Open: does the field also take a click whose reply is not a fixed option reply? A question with choices sends the text of the choice, and such a click is a steer or a new turn as typed text is. The wake replay of the harness sends that click as text to the agent API today. Proposed: not in the first version. The field can take such a click when a case needs it and the door has the choices of a message to check the text against.
+2. **The session route.** Open: does a case grade a click on the session route? The first case runs on the `platform` route. On the session route the turn carries the same report, and what the session does with an option is not graded by a case today. Proposed: no case for the session route in this step.
+3. **The name of the field.** Open: `clicked`, or another name? Proposed: `clicked`, the name that the inbound message of the gateway has for the same id.
+4. **A click on a post that the plant route did not make.** Two forms are not in this design. A report that the notify route kept: its root can hold more than one report, and a report can arrive between the door's check and the gateway's read, so the root does not name the clicked message there. That form needs the gateway to read the report by the message, the first way of [§3](#the-report-of-the-clicked-message). A post with no kept report: that is the form of an option click in the thread of an alert, and the door has no post that stands for the triage of an alert today. The card of an alert route is such a post. The design for those cards (#7755) has a step with an eval case in which a click on the card gives a pull request, and that step waits for a click through the door. This design does not give that click: the step needs this form first.
+5. **A case that writes alone.** Open: does the second case declare that it writes alone ([§5](#a-click-while-a-task-runs-starts-nothing))? Proposed: yes, so that a pull request of a turn that the click opened meets the repository reset of the lane.
+6. **The green runs of the second part.** Open: how many green runs of each case does the second part need ([§6](#6-what-the-code-step-changes))? Proposed: three, on an install that has the door.
