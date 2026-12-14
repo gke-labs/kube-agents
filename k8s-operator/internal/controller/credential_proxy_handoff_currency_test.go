@@ -52,6 +52,9 @@ type handoffRolloutOpts struct {
 	newRestartedAt string
 	// unobserved: the Deployment controller hasn't observed the spec yet.
 	unobserved bool
+	// lookalikeRevision, when set, adds a ReplicaSet with the broker's
+	// labels at that revision that the Deployment doesn't control.
+	lookalikeRevision int64
 }
 
 func newHandoffRollout(t *testing.T, o handoffRolloutOpts) *handoffRollout {
@@ -122,6 +125,13 @@ func newHandoffRollout(t *testing.T, o handoffRolloutOpts) *handoffRollout {
 	}
 	oldRS := rs(credentialProxyName(agent)+"-old", o.oldRevision)
 	newRS := rs(credentialProxyName(agent)+"-new", o.newRevision)
+	if o.lookalikeRevision > 0 {
+		lookalike := rs(credentialProxyName(agent)+"-lookalike", o.lookalikeRevision)
+		lookalike.OwnerReferences = nil
+		if err := cl.Update(ctx, lookalike); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	pod := func(name, ip string, set *appsv1.ReplicaSet, owned bool, created time.Time, ready bool, restartedAt string) *corev1.Pod {
 		p := &corev1.Pod{
@@ -195,13 +205,14 @@ func (h *handoffRollout) pass(t *testing.T) string {
 // removed again and the Deployment controller reused the original
 // ReplicaSet at a new revision while the stray ReplicaSet's pod holds the
 // active role. Both pods carry the same stamped hash, so only the
-// ReplicaSet tells them apart.
+// ReplicaSet tells them apart. A ReplicaSet with the broker's labels and a
+// higher revision that the Deployment doesn't control is not its newest.
 func TestCredentialProxyHandoffFollowsTheNewestReplicaSet(t *testing.T) {
 	t.Parallel()
 	h := newHandoffRollout(t, handoffRolloutOpts{
 		oldRevision: 2, newRevision: 3,
 		oldState: credentialProxyStateActive, newState: credentialProxyStateStandby, newWarm: true,
-		newOwned: true,
+		newOwned: true, lookalikeRevision: 9,
 	})
 	defer h.cleanup()
 
