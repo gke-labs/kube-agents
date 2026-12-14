@@ -266,11 +266,12 @@ RUN HELM_MODULE=helm.sh/helm/v3 && \
     mkdir -p /tmp/helm-build /out && \
     (cd /tmp/helm-build && \
         go mod init build && \
+        awk '/^replace \(/,/^\)/ { print; next } /^replace / { print }' "${MODULE_CACHE}/${HELM_MODULE}@v${HELM_VERSION}/go.mod" >> go.mod && \
         go get "${HELM_MODULE}/cmd/helm@v${HELM_VERSION}" && \
         for req in golang.org/x/net@v0.65.0 oras.land/oras-go/v2@v2.6.4; do \
             pkg="${req%@*}"; floor="${req#*@}"; \
             cur="$(go list -m -f '{{.Version}}' "${pkg}" 2>/dev/null || true)"; \
-            if [ -z "${cur}" ] || [ "$(printf '%s\n%s\n' "${floor#v}" "${cur#v}" | sort -V | head -n1)" != "${floor#v}" ]; then \
+            if [ -z "${cur}" ] || [ "${cur#${floor}-}" != "${cur}" ] || [ "$(printf '%s\n%s\n' "${floor#v}" "${cur#v}" | sort -V | head -n1)" != "${floor#v}" ]; then \
                 go get "${req}"; \
             fi; \
         done && \
@@ -278,7 +279,7 @@ RUN HELM_MODULE=helm.sh/helm/v3 && \
     cp "${MODULE_CACHE}/${HELM_MODULE}@v${HELM_VERSION}/LICENSE" /out/LICENSE && \
     rm -rf /tmp/helm-build && \
     go version -m /out/helm && \
-    BUILT_MODULE="$(go version -m /out/helm | awk -v m="${HELM_MODULE}" '$1 == "dep" && $2 == m { print $2 "@" $3 " " $4 }')" && \
+    BUILT_MODULE="$(go version -m /out/helm | awk '$1 == "mod" { print $2 "@" $3 " " $4 }')" && \
     if [ "${BUILT_MODULE}" != "${HELM_MODULE}@v${HELM_VERSION} ${HELM_MODULE_SUM}" ]; then \
         echo "the Go build information of helm names its module '${BUILT_MODULE}', not ${HELM_MODULE}@v${HELM_VERSION} ${HELM_MODULE_SUM}" >&2; \
         exit 1; \
@@ -311,11 +312,12 @@ RUN LEEWAY_MODULE=github.com/go-steer/leeway && \
     mkdir -p /tmp/leeway-build /out && \
     (cd /tmp/leeway-build && \
         go mod init build && \
+        awk '/^replace \(/,/^\)/ { print; next } /^replace / { print }' "${MODULE_CACHE}/${LEEWAY_MODULE}@v${LEEWAY_VERSION}/go.mod" >> go.mod && \
         go get "${LEEWAY_MODULE}/cmd/leeway@v${LEEWAY_VERSION}" && \
         for req in golang.org/x/net@v0.65.0; do \
             pkg="${req%@*}"; floor="${req#*@}"; \
             cur="$(go list -m -f '{{.Version}}' "${pkg}" 2>/dev/null || true)"; \
-            if [ -z "${cur}" ] || [ "$(printf '%s\n%s\n' "${floor#v}" "${cur#v}" | sort -V | head -n1)" != "${floor#v}" ]; then \
+            if [ -z "${cur}" ] || [ "${cur#${floor}-}" != "${cur}" ] || [ "$(printf '%s\n%s\n' "${floor#v}" "${cur#v}" | sort -V | head -n1)" != "${floor#v}" ]; then \
                 go get "${req}"; \
             fi; \
         done && \
@@ -323,7 +325,7 @@ RUN LEEWAY_MODULE=github.com/go-steer/leeway && \
     cp "${MODULE_CACHE}/${LEEWAY_MODULE}@v${LEEWAY_VERSION}/LICENSE" /out/LICENSE && \
     rm -rf /tmp/leeway-build && \
     go version -m /out/leeway && \
-    BUILT_MODULE="$(go version -m /out/leeway | awk -v m="${LEEWAY_MODULE}" '$1 == "dep" && $2 == m { print $2 "@" $3 " " $4 }')" && \
+    BUILT_MODULE="$(go version -m /out/leeway | awk '$1 == "mod" { print $2 "@" $3 " " $4 }')" && \
     if [ "${BUILT_MODULE}" != "${LEEWAY_MODULE}@v${LEEWAY_VERSION} ${LEEWAY_MODULE_SUM}" ]; then \
         echo "the Go build information of leeway names its module '${BUILT_MODULE}', not ${LEEWAY_MODULE}@v${LEEWAY_VERSION} ${LEEWAY_MODULE_SUM}" >&2; \
         exit 1; \
@@ -356,12 +358,12 @@ RUN OPENTOFU_MODULE=github.com/opentofu/opentofu && \
     mkdir -p /tmp/tofu-build /out && \
     (cd /tmp/tofu-build && \
         go mod init build && \
-        grep '^replace ' "${MODULE_CACHE}/${OPENTOFU_MODULE}@v${OPENTOFU_VERSION}/go.mod" >> go.mod || true && \
+        awk '/^replace \(/,/^\)/ { print; next } /^replace / { print }' "${MODULE_CACHE}/${OPENTOFU_MODULE}@v${OPENTOFU_VERSION}/go.mod" >> go.mod && \
         go get "${OPENTOFU_MODULE}/cmd/tofu@v${OPENTOFU_VERSION}" && \
-        for req in golang.org/x/net@v0.65.0 golang.org/x/mod@v0.43.0 github.com/go-jose/go-jose/v4@v4.1.9 github.com/klauspost/compress@v1.20.4 google.golang.org/grpc@v1.85.0 oras.land/oras-go/v2@v2.6.4; do \
+        for req in golang.org/x/net@v0.65.0 golang.org/x/mod@v0.43.0 github.com/go-jose/go-jose/v4@v4.1.9 github.com/klauspost/compress@v1.20.5 google.golang.org/grpc@v1.85.0 oras.land/oras-go/v2@v2.6.4; do \
             pkg="${req%@*}"; floor="${req#*@}"; \
             cur="$(go list -m -f '{{.Version}}' "${pkg}" 2>/dev/null || true)"; \
-            if [ -z "${cur}" ] || [ "$(printf '%s\n%s\n' "${floor#v}" "${cur#v}" | sort -V | head -n1)" != "${floor#v}" ]; then \
+            if [ -z "${cur}" ] || [ "${cur#${floor}-}" != "${cur}" ] || [ "$(printf '%s\n%s\n' "${floor#v}" "${cur#v}" | sort -V | head -n1)" != "${floor#v}" ]; then \
                 go get "${req}"; \
             fi; \
         done && \
@@ -369,7 +371,7 @@ RUN OPENTOFU_MODULE=github.com/opentofu/opentofu && \
     cp "${MODULE_CACHE}/${OPENTOFU_MODULE}@v${OPENTOFU_VERSION}/LICENSE" /out/LICENSE && \
     rm -rf /tmp/tofu-build && \
     go version -m /out/tofu && \
-    BUILT_MODULE="$(go version -m /out/tofu | awk -v m="${OPENTOFU_MODULE}" '$1 == "dep" && $2 == m { print $2 "@" $3 " " $4 }')" && \
+    BUILT_MODULE="$(go version -m /out/tofu | awk '$1 == "mod" { print $2 "@" $3 " " $4 }')" && \
     if [ "${BUILT_MODULE}" != "${OPENTOFU_MODULE}@v${OPENTOFU_VERSION} ${OPENTOFU_MODULE_SUM}" ]; then \
         echo "the Go build information of tofu names its module '${BUILT_MODULE}', not ${OPENTOFU_MODULE}@v${OPENTOFU_VERSION} ${OPENTOFU_MODULE_SUM}" >&2; \
         exit 1; \
