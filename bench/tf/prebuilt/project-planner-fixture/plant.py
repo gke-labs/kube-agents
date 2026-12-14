@@ -261,7 +261,7 @@ def github_http(
                 if left <= 0:
                     raise RuntimeError(
                         f"GitHub's rate limit on {method} {path} (HTTP {status}) outlasted "
-                        f"{RATE_LIMIT_BUDGET_S}s of waiting; the pool's repositories share one App installation's budget"
+                        f"{RATE_LIMIT_BUDGET_S}s of waiting; the repositories of a shard share one App installation's budget"
                     )
                 delay = min(rate_limit_wait(headers, clock()), left)
                 waited[0] += delay

@@ -364,6 +364,16 @@ def test_a_429_waits_what_retry_after_asks():
     assert slept == [7]
 
 
+def test_retry_after_wins_over_a_spent_hourly_limits_reset():
+    # The one answer where the order matters: GitHub sends Retry-After with a
+    # spent hourly limit and its reset. rate_limit_wait reads Retry-After first,
+    # as hack/ci_reset_agent_pulls.py's limit_wait does; the reset would be 31.
+    headers = {"Retry-After": "7", "X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1030"}
+    call, slept, _ = http_with([(429, headers, ""), (200, {}, "{}")])
+    assert call("GET", "/repos/o/r", None)[0] == 200
+    assert slept == [7]
+
+
 def test_a_403_marked_only_in_its_message_waits_the_default():
     body = '{"message": "You have exceeded a secondary rate limit."}'
     call, slept, _ = http_with([(403, {}, body), (200, {}, "{}")])
