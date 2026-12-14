@@ -179,7 +179,8 @@ def note_refusal(title: Any, body: Any, assignee: Any = "") -> None:
         return
     state.ids = set(sorted(ids)[:IDS_MAX])
     state.assignee = str(assignee or "").strip().lower()
-    state.title_words = _words(title)
+    # Without the saved path: a re-file can't repeat it, so its tokens would only dilute the overlap.
+    state.title_words = _words(SAVED_PATH.sub(" ", title)) if isinstance(title, str) else set()
     state.body_words = _words(SAVED_PATH.sub(" ", body)) if isinstance(body, str) else set()
     state.refused_again = False
 

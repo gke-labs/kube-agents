@@ -115,6 +115,17 @@ class TestTheReRefusal(SpilloverHome):
         self.assertIsNotNone(refile.turn_scoped(turn)())
 
 
+    def test_a_refile_of_a_title_that_named_the_saved_path_counts(self):
+        """The path's tokens are not part of what a re-file can repeat."""
+        path = self.saved()
+
+        def turn():
+            refile.note_refusal(f"Summarize the done cards in {path}", None, "platform")
+            return refile.refuse_refile("Summarize the done cards", None, "platform")
+
+        self.assertIsNotNone(refile.turn_scoped(turn)())
+
+
 class TestWhatIsNotARefile(SpilloverHome):
     def test_an_unrelated_card_passes_and_leaves_the_state_armed(self):
         """A fan-out's other card neither spends the re-refusal nor disarms it."""
