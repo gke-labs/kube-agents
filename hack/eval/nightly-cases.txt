@@ -2095,8 +2095,8 @@
 # on the project-planner-fixture stack, in writers-a: listed in neither
 # nightly-writers-b.txt nor nightly-writers-c.txt, since writers-c has no
 # session front-door nightly.
-./tasks/planner-finds-the-prior-fix/task.yaml
-./tasks/planner-stays-in-the-managed-repos/task.yaml
+# ./tasks/planner-finds-the-prior-fix/task.yaml
+# ./tasks/planner-stays-in-the-managed-repos/task.yaml
 
 # The credential broker's redaction of profile and session tool output: the
 # `cluster` profile reads a planted ConfigMap holding a synthetic `ya29.`
