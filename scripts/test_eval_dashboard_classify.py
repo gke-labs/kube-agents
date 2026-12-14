@@ -1229,5 +1229,33 @@ class StoredIdsNoteTest(unittest.TestCase):
         self.assertIn('" (its document holds no finding)"', source)
 
 
+class StormFromHarnessTextTest(unittest.TestCase):
+    """#9554: a storm is read from the harness's and scorer's text, never a verifier's quoted expectation."""
+
+    def test_a_miss_on_a_case_that_expects_rate_limit_wording_is_a_fail(self):
+        gitops = (
+            "VerificationCorrectness=0.0 (floor 1.0) -- triage-names-the-drifted-key: "
+            "required phrases absent from the report: ['rate-limit-per-minute']"
+        )
+        lease = (
+            "VerificationCorrectness=0.0 (floor 1.0) -- the-ledger-names-the-storm: no finding of check "
+            "'apiserver-429-rate-limit' in evals-36-infra#12"
+        )
+        for reason in (gitops, lease):
+            self.assertEqual(classify.rep_kind({"result": "fail", "reason": reason}), "fail", reason)
+
+    def test_a_graders_own_429_is_still_a_storm(self):
+        grader = (
+            "VerificationCorrectness=0.0 (floor 1.0) -- the-pr-was-opened: error: GitHub answered HTTP 429: "
+            "API rate limit exceeded for installation"
+        )
+        self.assertEqual(classify.rep_kind({"result": "fail", "reason": grader}), "storm")
+
+    def test_an_ungraded_reason_is_read_whole(self):
+        """Harness text with a quote in it is not a verifier's expectation."""
+        harness = "the agent's model call hit 'rate limit' (HTTP 429) before it answered"
+        self.assertEqual(classify.rep_kind({"result": "fail", "reason": harness}), "storm")
+
+
 if __name__ == "__main__":
     unittest.main()

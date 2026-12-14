@@ -425,6 +425,21 @@ def task_reps(task: dict) -> list[dict]:
 STORED_IDS_NOTE_RE = re.compile(r" \((?:its finding ids: [^)]*|its document holds no finding)(?:\)|$)")
 
 
+# What the storm wording is read in: the reason without a stored-report miss's id
+# note, and, for a graded reason (one that opens with the score), without the
+# verifier's quoted literals. A verifier quotes what the case expected ('…' and
+# ['…', …]), and a case can expect a phrase that holds storm wording
+# (`rate-limit-per-minute`, a check named `apiserver-429-rate-limit`), which is
+# not a storm. A grader's own HTTP 429 is reported unquoted, so it still reads as one.
+GRADED_REASON_RE = re.compile(r"^VerificationCorrectness=\S+ \(floor [^)]*\) -- ")
+VERIFIER_QUOTED_RE = re.compile(r"'[^'\n]*'")
+
+
+def storm_text(reason: str) -> str:
+    text = STORED_IDS_NOTE_RE.sub("", reason)
+    return VERIFIER_QUOTED_RE.sub("''", text) if GRADED_REASON_RE.match(text) else text
+
+
 def rep_kind(rep: dict) -> str:
     """'pass' | 'fail' | 'storm' | 'ceiling' | 'fixture' | 'forge' | 'dependent' -- the adjudicator's
     kinds. A storm rep is one the harness could not grade: an infra verdict,
@@ -461,7 +476,7 @@ def rep_kind(rep: dict) -> str:
         return REP_STORM
     if RUNG_2_ERRORED_PHRASE in reason:
         return REP_FAIL
-    if STORM_REASON_RE.search(STORED_IDS_NOTE_RE.sub("", reason)):
+    if STORM_REASON_RE.search(storm_text(reason)):
         return REP_STORM
     return REP_FAIL
 
