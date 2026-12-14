@@ -644,12 +644,6 @@ FIXTURE_NOT_READY = {
         "fleet question reaches the ten-card fan-out bound; the seeded fleet and "
         "every dev install have five or fewer"
     ),
-    "upgrades-readiness-lb-drain-timeout": (
-        "#3524: needs bench/tf/fleet's drain-timeout backend service on seeded-b's default "
-        "pool (the readiness-lb-drain-timeout role) applied to every pool project (fleet "
-        "re-apply); no pool project has a backend service draining longer than the 600 s "
-        "GKE waits per node"
-    ),
     "b-0011-gitops": (
         "#1307: the GitOps fix-cycle pilot; needs a leaderboard GitOps repository "
         "and its credentials in the pool projects (the case takes the repository, "
@@ -703,6 +697,13 @@ FIXTURE_NOT_READY = {
         "a case cannot add one to a shared install, since the operator never removes "
         "it from managed_repos and every other fleet-audit case on main would then "
         "refuse; run it by hand against such an install"
+    ),
+    "upgrade-retrospective-ledger-goes-to-the-gitops-repository": (
+        "#7834: needs an install whose managed_repos list holds the gitops repository "
+        "behind another repository, which comes only when role gitops moves to a "
+        "repository that is in the list already; no CI eval install declares a "
+        "second managed repository, and the operator never removes one from "
+        "managed_repos; run it by hand against such an install"
     ),
     "gitops-drift-no-repository-triage": (
         "#3313: needs an install with no usable GitOps repository (a PlatformAgent "

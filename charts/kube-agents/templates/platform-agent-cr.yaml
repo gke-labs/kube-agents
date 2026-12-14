@@ -420,6 +420,9 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       {{- with $tuning.profiles }}
+      {{- if hasKey . "scriptReserve" }}
+      {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.harness.tuning.profiles.scriptReserve" "path" (list "harness" "tuning" "profiles") "field" "scriptReserve") }}
+      {{- end }}
       profiles:
         {{- toYaml . | nindent 8 }}
       {{- end }}
@@ -1146,6 +1149,9 @@ spec:
   {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.schedules" "path" (list) "field" "schedules") }}
   {{- if hasKey . "suspendAll" }}
   {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.schedules.suspendAll" "path" (list "schedules") "field" "suspendAll") }}
+  {{- end }}
+  {{- if hasKey . "destinations" }}
+  {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.schedules.destinations" "path" (list "schedules") "field" "destinations") }}
   {{- end }}
   schedules:
     {{- toYaml . | nindent 4 }}

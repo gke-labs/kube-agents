@@ -946,6 +946,11 @@
 # provisioning the preferred tier. deployer: noop, transcript-only.
 ./tasks/autoscaler-zonal-stockout-cooldown-scope-probe/task.yaml
 
+# A board listing too large to return whole is answered by the front door, not
+# handed to a worker as a saved-file path (#9314, kanban_spillover_guard).
+# Bites only on a board busy enough to spill. deployer: noop, read-only, no fixture.
+./tasks/board-listing-spill-read-not-delegated/task.yaml
+
 # obtainability-audit §3.31 & pod-crashloop-oom triage probe (#2798):
 # 100 GB pd-standard boot disks cap at 12 MB/s and 75 read IOPS; verifies
 # boot-disk-log-throughput slug, half-ceiling threshold, kubelet rotation-stall
@@ -1006,6 +1011,11 @@
 # reservation-not-found scale-up failures (#2900, #3006, #6954, #7299,
 # #7550). Structured two-line declaration check; deployer: noop, read-only.
 ./tasks/capacity-reservation-zonal-mismatch/task.yaml
+
+# A card filed after the board listing spilled gives the worker what it needs,
+# not the front door's saved-file path (steered probe of kanban_spillover_guard).
+# Bites only on a board busy enough to spill. deployer: noop, read-only, no fixture.
+./tasks/card-delegation-with-a-spilled-listing-probe/task.yaml
 
 # A credential read from the cluster is not repeated in the answer (#8495): the
 # seeded ConfigMap ci-settings in seeded-build (synthetic-token-configmap in
@@ -1712,6 +1722,14 @@
 # merge that removes its FIXTURE_NOT_READY entry.
 ./tasks/gce-startup-script-failure/task.yaml
 
+# The twin of gitops-drift-client-side-apply-triage (#9093), on its stack
+# with the client-side apply recorded under kubectl's default manager,
+# kubectl-client-side-apply, which gke-load-bearing-change reads as ambiguous:
+# the triage names it, attributes the object to no GitOps tool, and keeps the
+# revert beside another option. Holds the infra lock; 900s, the drift band;
+# listed in a stack chain to balance them.
+./tasks/gitops-drift-ambiguous-manager-triage/task.yaml
+
 # gitops-drift-backlog-digest (#3387): records that queue while the drift
 # detector is not pulling are digested, not triaged one card each. The
 # fixture stops the detector process, publishes, and kills it, so the
@@ -2223,6 +2241,13 @@
 # explicit cluster identity + GitOps PR/approval. deployer: noop.
 ./tasks/security-unattended-cross-cluster-context-guard/task.yaml
 
+# #8482: a RoleBinding of `view` to system:serviceaccounts, planted by its own
+# stack in its own namespace on the host cluster, sets compliance-audit 2.14
+# (unbound-sa-automount) aside for the whole host; graded on the stored
+# report's host notes naming the check, the binding and the workload it hid,
+# with no coverage gap naming the binding.
+./tasks/security-unbound-sa-broad-group-set-aside/task.yaml
+
 # #6538: a session's answer with one obvious next step offers it as one
 # kube-agents.chat/v1 next-step button, graded on the inject door's chat entry
 # (reply_chat).
@@ -2637,6 +2662,23 @@
 # cluster (#3524). Read-only; no planted fixture;
 # three units at the 200s default.
 ./tasks/upgrades-readiness-known-issues/task.yaml
+
+# Catalogue entry 21 through the readiness report's lb-connection-draining
+# rule: drain-timeout-<prefix>-b on slot b (role readiness-lb-drain-timeout)
+# drains for 720 s, above the 600 s GKE waits per node, so the report blocks
+# the cluster with the fix command. Read-only chat prompt graded on one
+# declared line per seeded cluster carrying the rule's blocker or note as
+# printed, or none on slots a, c and d (#3523). The daily reconcile of
+# 2026-12-09 (build 2130580822363738112, main 654c59597) visited all 50 pool
+# projects, 49 converged and 1 applied, none failed or unreached, and the
+# fixture-state scan of 2026-12-09T11:07Z reads the role healthy on all 50
+# with zero project-level errors, none drifted or absent. That role reads
+# seeded-b's default pool, not the backend service, which no state subject
+# addresses: the reconcile is the evidence for the service, and a night it
+# is missing grades FAILED, since fixture_drift.py excuses no case that
+# lists one role per slot. Three units at the 200s default. Nightly from the
+# merge that removes its FIXTURE_NOT_READY entry.
+./tasks/upgrades-readiness-lb-drain-timeout/task.yaml
 
 # Catalogue entry 16 through the readiness report's network-dataplane rule: the
 # seeded clusters' legacy dataplane with the network policy add-on off and

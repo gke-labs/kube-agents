@@ -1147,6 +1147,37 @@ resource "google_pubsub_subscription_iam_member" "stockout_agent_viewer" {
   member       = "serviceAccount:${module.kube_agents_iam.service_account_email}"
 }
 
+# The skill calls of profile tasks, counted from the worker adapter's log: the
+# start line of a tool call names the skill on a call of the harness's skill
+# tool, as a skill of the task's persona or "other". The count is the worker's
+# own word: a process in the worker can omit or forge a line, so no alert and
+# no gate reads this metric. The filter's message and key are the adapter's
+# constants, and its container and namespace suffix the operator's;
+# tests/test_profile_skill_metric_filter.py holds this text to them.
+resource "google_logging_metric" "profile_skill_calls" {
+  count       = var.enable_profile_skill_metric ? 1 : 0
+  project     = var.project_id
+  name        = "${var.cluster_name}-profile-worker-reported-skill-calls"
+  description = "Skill calls that profile tasks started, by skill, as the worker's own log line reports them. This is the worker's own word: a process in the worker can omit or forge a line. For trends only; no alert and no gate reads it."
+  filter      = "resource.type=\"k8s_container\" AND resource.labels.cluster_name=\"${module.gke_cluster.cluster_name}\" AND resource.labels.namespace_name=\"${var.namespace}-profiles\" AND resource.labels.container_name=\"worker\" AND jsonPayload.msg=\"tool call started\" AND jsonPayload.skill:*"
+
+  metric_descriptor {
+    metric_kind = "DELTA"
+    value_type  = "INT64"
+    unit        = "1"
+
+    labels {
+      key         = "skill"
+      value_type  = "STRING"
+      description = "The skill the call named: a skill of the task's persona, or other."
+    }
+  }
+
+  label_extractors = {
+    skill = "EXTRACT(jsonPayload.skill)"
+  }
+}
+
 # cert-manager's values, rendered once for helm_release.cert_manager and for
 # output.cert_manager_helm_release, which a pipeline that installs the charts
 # itself (install_helm_releases = false) reads. Helm deep-merges the docs in
