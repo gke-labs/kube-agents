@@ -99,13 +99,13 @@ func buildA2ATiersConfigMap(agent *agentv1alpha1.PlatformAgent, tiers []agentv1a
 // the ones a deleted Tier keeps in the file. Passed in rather than listed
 // again, so the map and the file read one drain decision, and so a role that
 // can't list AgentProfiles is never made to (#1009's case).
-func (r *PlatformAgentReconciler) applyA2ATiers(ctx context.Context, agent *agentv1alpha1.PlatformAgent, profiles []agentv1alpha1.AgentProfile) error {
+func (r *PlatformAgentReconciler) applyA2ATiers(ctx context.Context, agent *agentv1alpha1.PlatformAgent, profiles []agentv1alpha1.AgentProfile) (tierPermissionsOutcome, error) {
 	var list agentv1alpha1.TierList
 	// A role that can't read Tiers lists nothing: a cached List would start
 	// an informer that never syncs and hold the reconcile (#1009's case).
 	if !r.tiersUnreadable {
 		if err := r.List(ctx, &list, client.InNamespace(agent.Namespace)); err != nil && !isCRDNotInstalledError(err) {
-			return fmt.Errorf("failed to list Tiers: %w", err)
+			return tierPermissionsOutcome{}, fmt.Errorf("failed to list Tiers: %w", err)
 		}
 	}
 	var kept []a2aTierEntry
@@ -114,21 +114,25 @@ func (r *PlatformAgentReconciler) applyA2ATiers(ctx context.Context, agent *agen
 	}
 	cm, err := buildA2ATiersConfigMap(agent, list.Items, kept...)
 	if err != nil {
-		return err
+		return tierPermissionsOutcome{}, err
 	}
 	if err := ctrl.SetControllerReference(agent, cm, r.Scheme); err != nil {
-		return err
+		return tierPermissionsOutcome{}, err
 	}
 	if err := r.applyManaged(ctx, agent, cm); err != nil {
-		return fmt.Errorf("failed to apply the tiers ConfigMap: %w", err)
+		return tierPermissionsOutcome{}, fmt.Errorf("failed to apply the tiers ConfigMap: %w", err)
 	}
 	// With Tiers unreadable the list is empty, which would read as "no tier
 	// sets permissions" and remove every tier's narrowing: leave what was
-	// rendered last in place instead.
+	// rendered last in place instead, and its condition with them.
 	if r.tiersUnreadable {
-		return nil
+		return tierPermissionsOutcome{}, nil
 	}
-	return r.applyTierPermissions(ctx, agent, list.Items)
+	cond, err := r.applyTierPermissions(ctx, agent, list.Items)
+	if err != nil {
+		return tierPermissionsOutcome{}, err
+	}
+	return tierPermissionsOutcome{condition: cond, decided: true}, nil
 }
 
 // a2aTiersVolumeAndMount is the tiers file's volume and mount. The volume is
