@@ -104,9 +104,16 @@ class Repo:
 class FakeForge:
     """Pull request and issue states by (kind, repo, number); a missing one can't be read."""
 
-    def __init__(self, states=None):
+    def __init__(self, states=None, managed=("acme/gitops",)):
         self.states = states or {}
         self.calls = []
+        self.managed_list = managed
+
+    def managed(self):
+        self.calls.append(("identity",))
+        if self.managed_list is None:
+            raise ps.ManagedUnreadable("vcs.py identity exited 1")
+        return list(self.managed_list)
 
     def state(self, kind, repo, number, timeout=120):
         assert 0 < timeout <= 120
@@ -139,7 +146,7 @@ class NoProjectRepository(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(ps.plan_results(Path(tmp) / "not-cloned", MANAGED, forge), {})
         self.assertEqual(forge.calls, [])
-        code, out = ps.run(["plans", "--managed", "acme/gitops"], store_factory=lambda: self.fail("plans opens no store"),
+        code, out = ps.run(["plans"], store_factory=lambda: self.fail("plans opens no store"),
                            now=lambda: NOW, forge_factory=lambda: forge)
         self.assertEqual((code, out), (0, {"plans": {}, "changed": [], "lines": []}))
         # A silent save holding that, after a review that held a plan, is taken: a plan that drops out isn't news.
@@ -695,6 +702,71 @@ class TheSaveRules(unittest.TestCase):
         ps.check_state(given())
 
 
+class TheManagedList(PlanCase):
+    """plans and save take the managed repositories from vcs.py identity, never from the model."""
+
+    def run_cmd(self, *argv, forge):
+        return ps.run(list(argv), store_factory=lambda: self.fail("plans opens no store"),
+                      now=lambda: NOW, forge_factory=lambda: forge)
+
+    def test_the_command_line_takes_no_managed_list(self):
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            ps.run(["plans", "--repo", str(self.repo.root), "--managed", "acme/gitops"], forge_factory=lambda: FakeForge())
+
+    def test_a_repository_identity_doesnt_list_is_not_read(self):
+        self.repo.commit({PLAN_PATH: plan_text(PR_ONLY)}, NOW - timedelta(days=8))
+        forge = FakeForge(BOTH_DONE, managed=("acme/other",))
+        code, out = self.run_cmd("plans", "--repo", str(self.repo.root), forge=forge)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["plans"]["PLN-2026-014"]["gate"], "unknown")
+        self.assertEqual(forge.calls, [("identity",)])
+
+    def test_an_unreadable_managed_list_fails_the_review(self):
+        self.repo.commit({PLAN_PATH: plan_text(PR_ONLY)}, NOW - timedelta(days=8))
+        forge = FakeForge(BOTH_DONE, managed=None)
+        code, out = self.run_cmd("plans", "--repo", str(self.repo.root), forge=forge)
+        self.assertEqual(code, 1)
+        self.assertIn("identity", out["error"])
+        store = FakeStore()
+        tmp = Path(self._tmp.name)
+        (tmp / "state.json").write_text(json.dumps(given()))
+        code, _ = ps.run(["save", "--file", str(tmp / "state.json"), "--repo", str(self.repo.root)],
+                         store_factory=lambda: store, now=lambda: NOW, forge_factory=lambda: forge)
+        self.assertEqual(code, 1)
+        self.assertIsNone(store.saved)
+
+    def test_no_project_repository_asks_nothing(self):
+        forge = FakeForge(managed=None)
+        self.assertEqual(self.run_cmd("plans", forge=forge), (0, {"plans": {}, "changed": [], "lines": []}))
+        self.assertEqual(forge.calls, [])
+
+
+class TheIdentityRead(unittest.TestCase):
+    """Forge.managed against a stand-in vcs.py: the host dropped, anything unreadable refused."""
+
+    def managed(self, script):
+        with tempfile.TemporaryDirectory() as tmp:
+            vcs = Path(tmp) / "vcs.py"
+            vcs.write_text(script, encoding="utf-8")
+            return ps.Forge(str(vcs)).managed()
+
+    def test_the_host_is_dropped_and_other_shapes_are_left_out(self):
+        script = ("import json, sys\nassert sys.argv[1:] == ['identity'], sys.argv\n"
+                  "print(json.dumps({'managedRepositories': ['github.com/acme/gitops', 'gitlab.example.com/g/sub/p', 'github.com/acme/other']}))\n")
+        self.assertEqual(self.managed(script), ["acme/gitops", "acme/other"])
+
+    def test_anything_unreadable_is_refused_not_empty(self):
+        for script in ("import sys\nsys.exit(3)\n", "print('not json')\n",
+                       "import json, sys\nprint(json.dumps({'managedRepositories': ['github.com/acme/gitops']}))\nsys.exit(1)\n", "print('{}')\n",
+                       "import json\nprint(json.dumps({'managedRepositories': 'acme/gitops'}))\n",
+                       "import json\nprint(json.dumps({'managedRepositories': [1]}))\n"):
+            with self.subTest(script=script), self.assertRaises(ps.ManagedUnreadable):
+                self.managed(script)
+
+    def test_an_empty_list_is_an_answer(self):
+        self.assertEqual(self.managed("import json\nprint(json.dumps({'managedRepositories': []}))\n"), [])
+
+
 class FakeStore:
     def __init__(self, current=None):
         self.state, self.saved = current or {}, None
@@ -715,7 +787,7 @@ class TheCommandLine(PlanCase):
     def test_plans_prints_the_state_the_changes_and_their_lines(self):
         self.repo.commit({PLAN_PATH: plan_text(PR_ONLY)}, NOW - timedelta(days=8))
         last = Path(self._tmp.name) / "last.json"
-        repo = ["--repo", str(self.repo.root), "--managed", "acme/gitops"]
+        repo = ["--repo", str(self.repo.root)]
         code, out = self.run_cmd("plans", *repo)
         self.assertEqual(code, 0, out)
         self.assertEqual(out, {"plans": MET, "changed": ["PLN-2026-014"], "lines": [MET_LINE]})
@@ -731,7 +803,7 @@ class TheCommandLine(PlanCase):
         tmp = Path(self._tmp.name)
         (tmp / "state.json").write_text(json.dumps(given()))
         (tmp / "digest.md").write_text(digest(MET_LINE))
-        repo = ["--repo", str(self.repo.root), "--managed", "acme/gitops"]
+        repo = ["--repo", str(self.repo.root)]
         store = FakeStore()
         code, out = self.run_cmd("save", "--file", str(tmp / "state.json"), "--digest", str(tmp / "digest.md"), *repo, store=store)
         self.assertEqual(code, 0, out)

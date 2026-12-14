@@ -15,14 +15,16 @@ broker's report routes. Nothing else writes that stream.
     planner_state.py fingerprint --items items.json
         Prints the digest's fingerprint: a hash of its items' refs and
         standings, never its text.
-    planner_state.py save --file state.json [--digest digest.md] [--repo ... --managed ...]
+    planner_state.py save --file state.json [--digest digest.md] [--repo <project repo clone> --rev HEAD]
         Checks the state and the digest against the rules below, prunes
         `named`, reads the plans again as `plans` does, and writes `state-<task>`, the ring entry and `latest`. With
         --digest it writes `report-<task>` too. A silent run passes no --digest.
-    planner_state.py plans [--repo <project repo clone>] [--rev HEAD] [--managed owner/name ...] [--last last.json]
+    planner_state.py plans [--repo <project repo clone>] [--rev HEAD] [--last last.json]
         Prints each active plan's open phase and gate result (the state's
         `plans`), the plans whose result changed since the last review, and
         each changed plan's digest line, read from the clone's revision.
+        The managed repositories come from vcs.py identity, never an argument;
+        unreadable, it exits 1.
         No project repository: no plans.
     planner_state.py proposal --type lesson --id LES-2026-014 --title ... \
             --source pr:acme/infra#12 --managed acme/infra --project-repo acme/records \
@@ -846,11 +848,41 @@ def plan_files(git: Git) -> tuple[list[str], int]:
     return found, left_out
 
 
+class ManagedUnreadable(Exception):
+    """The install's managed repositories couldn't be read, so no gate ref can be judged managed."""
+
+
 class Forge:
-    """Pull request and issue states, read through the version-control skill's vcs.py."""
+    """Pull request and issue states, and the managed repositories, read through the version-control skill's vcs.py."""
 
     def __init__(self, vcs: str):
         self.vcs = vcs
+
+    def managed(self, timeout: float = 60) -> list[str]:
+        """The managed repositories as `owner/name`, from `vcs.py identity`'s `managedRepositories`.
+
+        The broker answers each as `host/owner/name`; gate refs name `owner/name`, so the host is
+        dropped, and a name of any other shape can't be a gate ref's repository. The model never
+        passes this list: it is the scope check for which refs are read. Anything unreadable raises
+        ManagedUnreadable, never an empty list, so the review fails closed rather than reading
+        every gate as unknown.
+        """
+        import subprocess  # noqa: PLC0415 -- only the plan reads call the forge
+
+        try:
+            done = subprocess.run([sys.executable, self.vcs, "identity"], capture_output=True,
+                                  stdin=subprocess.DEVNULL, text=True, check=False, timeout=timeout)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise ManagedUnreadable(f"vcs.py identity didn't run: {type(exc).__name__}") from None
+        if done.returncode != 0:
+            raise ManagedUnreadable(f"vcs.py identity exited {done.returncode}")
+        try:
+            names = json.loads(done.stdout).get(MANAGED_KEY)
+        except (ValueError, AttributeError):
+            raise ManagedUnreadable("vcs.py identity didn't answer a JSON object") from None
+        if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+            raise ManagedUnreadable(f"vcs.py identity's answer has no {MANAGED_KEY} list")
+        return [path for path in (name.partition("/")[2] for name in names) if MANAGED_NAME_RE.fullmatch(path)]
 
     def state(self, kind: str, repo: str, number: int, timeout: float = 120) -> str | None:
         import subprocess  # noqa: PLC0415 -- only the plan reads call the forge
@@ -871,6 +903,11 @@ class Forge:
         return state.lower() if isinstance(state, str) else None
 
 
+# The key the broker's `identity` answers the install's managed repositories under
+# (credential_proxy.PROFILE_IDENTITY_MANAGED_KEY), and the `owner/name` left once
+# each `host/owner/name` drops its host.
+MANAGED_KEY = "managedRepositories"
+MANAGED_NAME_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 # The version-control skill beside this one, whose vcs.py reads the forge through the broker.
 VCS_SCRIPT = str(Path(__file__).resolve().parents[2] / "version-control" / "scripts" / "vcs.py")
 
@@ -1137,7 +1174,6 @@ def run(argv: list[str] | None = None, store_factory=open_store, now=utc_now,
     for sub in (plans, save):
         sub.add_argument("--repo")
         sub.add_argument("--rev", default="HEAD")
-        sub.add_argument("--managed", action="append", default=[])
     prop = commands.add_parser("proposal")
     prop.add_argument("--type", required=True, dest="kind")
     prop.add_argument("--id", required=True, dest="record_id")
@@ -1166,8 +1202,7 @@ def run(argv: list[str] | None = None, store_factory=open_store, now=utc_now,
                 except ValueError:
                     raise Refused(f"{args.last} is not JSON") from None
             previous = last.get("plans") if isinstance(last, dict) and isinstance(last.get("plans"), dict) else {}
-            repo = Path(args.repo) if args.repo else None
-            return 0, plans_report(plan_results(repo, args.managed, forge_factory(), args.rev), previous)
+            return 0, plans_report(read_plans(args, forge_factory), previous)
         if args.command == "window":
             text = _read(args.config) if args.config and os.path.exists(args.config) else None
             days, note = stall_days(text)
@@ -1190,13 +1225,24 @@ def run(argv: list[str] | None = None, store_factory=open_store, now=utc_now,
         digest = _read(args.digest) if args.digest else None
         when = now()
         previous = store.current()
-        found = plan_results(Path(args.repo) if args.repo else None, args.managed, forge_factory(), args.rev)
+        found = read_plans(args, forge_factory)
         state = next_state(previous, given, digest, when, found)
         return 0, {"saved": store.save(state, digest, when), "named": len(state["named"])}
     except Refused as exc:
         return 2, {"error": str(exc)}
-    except StoreError as exc:
+    except (StoreError, ManagedUnreadable) as exc:
         return 1, {"error": str(exc)}
+
+
+def read_plans(args: argparse.Namespace, forge_factory) -> dict:
+    """plan_results for --repo at --rev, with the managed repositories the broker answers.
+
+    No --repo: no plans, and no forge call at all.
+    """
+    if not args.repo:
+        return {}
+    forge = forge_factory()
+    return plan_results(Path(args.repo), forge.managed(), forge, args.rev)
 
 
 def main() -> int:
