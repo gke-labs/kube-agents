@@ -38,8 +38,8 @@ func assertNoNodeMetadata(t *testing.T, body []byte) {
 
 func nodeMetadataOf(t *testing.T, obj map[string]any) map[string]any {
 	t.Helper()
-	spec, _ := obj[fieldSpec].(map[string]any)
-	nodeConfig, _ := spec[fieldNodeConfig].(map[string]any)
+	spec, _ := obj["spec"].(map[string]any)
+	nodeConfig, _ := spec["nodeConfig"].(map[string]any)
 	metadata, ok := nodeConfig[fieldMetadata].(map[string]any)
 	if !ok {
 		t.Fatalf("no spec.nodeConfig.metadata in %v", obj)
@@ -82,8 +82,8 @@ func TestRedactNodeMetadataObject(t *testing.T) {
 			t.Errorf("annotations = %v", annotations)
 		}
 		// Everything else is as it came.
-		spec := obj[fieldSpec].(map[string]any)
-		if spec["location"] != "us-central1" || spec[fieldNodeConfig].(map[string]any)["machineType"] != "e2-medium" {
+		spec := obj["spec"].(map[string]any)
+		if spec["location"] != "us-central1" || spec["nodeConfig"].(map[string]any)["machineType"] != "e2-medium" {
 			t.Errorf("spec = %v", spec)
 		}
 	})
@@ -126,7 +126,7 @@ func TestRedactNodeMetadataObject(t *testing.T) {
 	})
 
 	t.Run("a table row's embedded object", func(t *testing.T) {
-		table := `{"apiVersion":"meta.k8s.io/v1","kind":"Table","columnDefinitions":[],"rows":[
+		table := `{"apiVersion":"meta.k8s.io/v1","kind":"Table","columnDefinitions":[{"name":"Name"}],"rows":[
 			{"cells":["c"],"object":` + containerClusterJSON + `},{"cells":["d"]}]}`
 		if _, err := redactedNodeMetadataJSON(t, table); err != nil {
 			t.Fatal(err)
@@ -169,6 +169,14 @@ func TestRedactNodeMetadataObject(t *testing.T) {
 	t.Run("partial metadata loses its annotation values", func(t *testing.T) {
 		partial := `{"apiVersion":"meta.k8s.io/v1","kind":"PartialObjectMetadataList","items":[{"apiVersion":"meta.k8s.io/v1","kind":"PartialObjectMetadata",
 			"metadata":{"name":"c","annotations":{"kubectl.kubernetes.io/last-applied-configuration":"{\"spec\":{\"nodeConfig\":{\"metadata\":{\"k\":\"planted-node-metadata-value\"}}}}"}}}]}`
+		if _, err := redactedNodeMetadataJSON(t, partial); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("a single partial metadata object loses its annotation values", func(t *testing.T) {
+		partial := `{"apiVersion":"meta.k8s.io/v1","kind":"PartialObjectMetadata",
+			"metadata":{"name":"c","annotations":{"kubectl.kubernetes.io/last-applied-configuration":"{\"spec\":{\"metadataStartupScript\":\"planted-node-metadata-value\"}}"}}}`
 		if _, err := redactedNodeMetadataJSON(t, partial); err != nil {
 			t.Fatal(err)
 		}

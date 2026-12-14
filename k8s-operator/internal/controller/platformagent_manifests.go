@@ -3160,7 +3160,9 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 	// behind would land on the plugin's (#9034, platformagent_plugin_volume_names.go).
 	// So does a volume source naming a claim the operator or the chart manages
 	// for another component, with every mount naming its volume
-	// (platformagent_managed_claims.go), and the volume of a storage left out
+	// (platformagent_managed_claims.go), a volume sourcing an inference key
+	// Secret, with every mount naming it (platformagent_container_security.go),
+	// and the volume of a storage left out
 	// for an invalid name (storageDroppedVolumeNames): the CR's mounts of it
 	// go, since no volume of that name is rendered.
 	droppedVolumes := hostPathVolumeNames(agent)
@@ -3168,21 +3170,26 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 	pluginCollisions := pluginVolumeCollisions(agent, attachedPluginVols)
 	managed := managedClaimVolumeNames(agent)
 	invalidStorages := storageDroppedVolumeNames(agent)
-	if len(pluginCollisions) > 0 || len(managed) > 0 || len(invalidStorages) > 0 {
-		merged := make(map[string]bool, len(droppedVolumes)+len(pluginCollisions)+len(managed)+len(invalidStorages))
-		for _, set := range []map[string]bool{droppedVolumes, managed, pluginCollisions, invalidStorages} {
+	inferenceKeyVolumes := inferenceKeyVolumeNames(agent)
+	if len(pluginCollisions) > 0 || len(managed) > 0 || len(invalidStorages) > 0 || len(inferenceKeyVolumes) > 0 {
+		merged := make(map[string]bool, len(droppedVolumes)+len(pluginCollisions)+len(managed)+len(invalidStorages)+len(inferenceKeyVolumes))
+		for _, set := range []map[string]bool{droppedVolumes, managed, pluginCollisions, invalidStorages, inferenceKeyVolumes} {
 			for name := range set {
 				merged[name] = true
 			}
 		}
 		droppedVolumes = merged
 	}
-	dropUserVolume := func(v corev1.Volume) bool { return pluginCollisions[v.Name] || managedClaimVolume(agent, v) }
+	dropUserVolume := func(v corev1.Volume) bool {
+		return pluginCollisions[v.Name] || managedClaimVolume(agent, v) || inferenceKeyVolumeDropped(agent, v)
+	}
 	if agent.Spec.Deployment != nil {
 		// A CR container under one of the operator's container names is two
 		// containers of one name, which the API server refuses: the operator's
 		// keeps the name, and the CR's is left out before anything else reads
-		// it (#9120, platformagent_operator_container_names.go).
+		// it (#9120, platformagent_operator_container_names.go). So is one
+		// whose securityContext the operator refuses
+		// (platformagent_container_security.go).
 		staging := attachedPluginStaging(agentPlugins, opts.imageVolumeSupported)
 		initContainers = stripContainerMountsNamed(keptCRContainers(agent, agent.Spec.Deployment.InitContainers, false, staging), droppedVolumes)
 		sidecars = stripContainerMountsNamed(keptCRContainers(agent, agent.Spec.Deployment.Sidecars, true, staging), droppedVolumes)
