@@ -205,7 +205,7 @@ type statusLine struct {
 	edited                             bool
 	// child is a line whose first frame named no turn (no InReplyTo): a
 	// delegated child's (#9238). A full log drops a child's line before a
-	// turn's own.
+	// turn's own, once the log holds no line an edit moved past waiting.
 	child bool
 	seq   uint64
 }
@@ -511,9 +511,10 @@ func (e *Events) noteNoticeLocked(l *eventLog, f ConsoleOutFrame) {
 }
 
 // keepLineLocked appends sl to l's lines, within the bounds: past
-// maxStatusLines the least recently written child's line other than sl goes,
-// or the least recently written line when there is none, and past
-// maxStatusBytesTotal sl isn't kept.
+// maxStatusLines the least recently written line other than sl that an edit
+// moved past waiting goes, or else the least recently written child's line,
+// or else the least recently written line; past maxStatusBytesTotal sl isn't
+// kept.
 func (e *Events) keepLineLocked(l *eventLog, sl statusLine) {
 	size := statusSize(sl)
 	if e.statusBytes+size > maxStatusBytesTotal {
@@ -523,13 +524,20 @@ func (e *Events) keepLineLocked(l *eventLog, sl statusLine) {
 	l.statusBytes += size
 	e.statusBytes += size
 	for len(l.lines) > maxStatusLines {
-		// The least recently written child's line goes first, so delegated
-		// children's lines never push out a turn's own; with none, the least
-		// recently written line. sl itself, the last, is never the one: a
-		// new child's line in a log full of turns' lines would otherwise go
-		// as it arrives.
+		// What a step or a get shows of a line is its waiting text, so the
+		// least recently written line an edit has moved past waiting
+		// (working or done) goes first. Then the least recently written
+		// child's line, so delegated children's lines never push out a
+		// turn's own; then the least recently written line. sl itself, the
+		// last, is never the one: a new line in a full log would otherwise
+		// go as it arrives. A line no edit has rewritten yet isn't settled:
+		// its waiting edit may be coming, and an edit to a dropped line is
+		// ignored.
 		older := l.lines[:len(l.lines)-1]
-		at := slices.IndexFunc(older, func(sl statusLine) bool { return sl.child })
+		at := slices.IndexFunc(older, func(sl statusLine) bool { return sl.edited && !waitingLine(sl.text) })
+		if at < 0 {
+			at = slices.IndexFunc(older, func(sl statusLine) bool { return sl.child })
+		}
 		if at < 0 {
 			at = 0
 		}
@@ -572,6 +580,17 @@ func (e *Events) taskStatusAnywhere(taskID string) (line string, lineSeq uint64,
 		return "", 0, nil
 	}
 	return e.taskStatus(token, taskID)
+}
+
+// StatusCursor is the newest status-line or notice write's seq
+// (statusSeq): a write after it has a higher seq.
+func (e *Events) StatusCursor() uint64 {
+	if e == nil {
+		return 0
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.statusSeq
 }
 
 // taskStatus is what conversation token's log holds for taskID: its status
