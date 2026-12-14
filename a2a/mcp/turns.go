@@ -2086,7 +2086,7 @@ func (b *NATSBus) statusNoticesLocked(st *taskStepState, root TaskRef) []string 
 	// the root's for children.
 	token := st.token
 	if token == "" {
-		token = b.events.lineToken(root.TaskID)
+		token = b.events.treeToken(root.TaskID)
 	}
 	// The turn's own tasks, then the profile children delegated below its
 	// root, whose submissions the turn can't follow: their lines name their

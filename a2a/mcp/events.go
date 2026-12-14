@@ -176,6 +176,12 @@ type eventLog struct {
 	statusBytes int
 }
 
+// maxChildLineDepth bounds how far below a turn's task descendants walks: a
+// child is depth 1, its child depth 2. The gateway's own delegation depth
+// defaults to 3; this leaves room for an install that raises it, and the
+// conversation's line cap bounds the walk besides.
+const maxChildLineDepth = 8
+
 // The bounds on what a conversation keeps of its status lines and notices
 // (#9081): a line or notice past maxStatusTextRunes is cut, and past the
 // count the least recently written notice goes, and for lines the order
@@ -543,13 +549,17 @@ func (e *Events) keepLineLocked(l *eventLog, sl statusLine) {
 		// its waiting edit may be coming, and an edit to a dropped line is
 		// ignored.
 		older := l.lines[:len(l.lines)-1]
-		// A settled line that another kept line names as its parent (a
-		// working child that delegated, #9395) isn't taken here: dropping it
-		// would leave its child's line orphaned, out of the turn's walk.
-		at := slices.IndexFunc(older, func(sl statusLine) bool {
-			return sl.edited && !waitingLine(sl.text) &&
-				!slices.ContainsFunc(l.lines, func(c statusLine) bool { return c.parent == sl.taskID })
-		})
+		// A line that another kept line names as its parent (a working
+		// child that delegated, #9395) is passed over while another candidate
+		// of the same kind remains: dropping it would leave its child's line
+		// orphaned, out of the turn's walk.
+		isParent := func(sl statusLine) bool {
+			return slices.ContainsFunc(l.lines, func(c statusLine) bool { return c.parent == sl.taskID })
+		}
+		at := slices.IndexFunc(older, func(sl statusLine) bool { return sl.edited && !waitingLine(sl.text) && !isParent(sl) })
+		if at < 0 {
+			at = slices.IndexFunc(older, func(sl statusLine) bool { return sl.child && !isParent(sl) })
+		}
 		if at < 0 {
 			at = slices.IndexFunc(older, func(sl statusLine) bool { return sl.child })
 		}
@@ -570,7 +580,7 @@ func (e *Events) dropLineLocked(l *eventLog, i int) {
 
 // statusSize is what a status line holds.
 func statusSize(sl statusLine) int {
-	return len(sl.messageID) + len(sl.taskID) + len(sl.addressee) + len(sl.text)
+	return len(sl.messageID) + len(sl.taskID) + len(sl.addressee) + len(sl.text) + len(sl.parent)
 }
 
 // taskStatusAnywhere is taskStatus from whichever log holds taskID's status
@@ -595,12 +605,6 @@ func (e *Events) StatusCursor() uint64 {
 	defer e.mu.Unlock()
 	return e.statusSeq
 }
-
-// maxChildLineDepth bounds how far below a turn's task descendants walks: a
-// child is depth 1, its child depth 2. The gateway's own delegation depth
-// defaults to 3; this leaves room for an install that raises it, and the
-// conversation's line cap bounds the walk besides.
-const maxChildLineDepth = 8
 
 // childLine is one delegated task found below a turn's task: its id, the
 // profile it runs on, and how far below the root it is.
@@ -655,16 +659,37 @@ func (e *Events) descendants(token string, roots ...string) []childLine {
 // lineToken is the conversation whose log holds taskID's status line, or ""
 // when no log does.
 func (e *Events) lineToken(taskID string) string {
-	if e == nil || taskID == "" {
+	if taskID == "" {
+		return ""
+	}
+	return e.findToken(func(sl statusLine) bool { return sl.taskID == taskID })
+}
+
+// treeToken is the conversation a walk below taskID reads: the one holding
+// taskID's own line, or, for a task with none (a turn to the session or
+// platform agent posts no line that names its task), the one holding a line
+// that names taskID as its parent.
+func (e *Events) treeToken(taskID string) string {
+	if taskID == "" {
+		return ""
+	}
+	if t := e.lineToken(taskID); t != "" {
+		return t
+	}
+	return e.findToken(func(sl statusLine) bool { return sl.parent == taskID })
+}
+
+// findToken is the conversation whose log holds a line match accepts, or ""
+// when none does.
+func (e *Events) findToken(match func(statusLine) bool) string {
+	if e == nil {
 		return ""
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	for t, l := range e.logs {
-		for _, sl := range l.lines {
-			if sl.taskID == taskID {
-				return t
-			}
+		if slices.ContainsFunc(l.lines, match) {
+			return t
 		}
 	}
 	return ""

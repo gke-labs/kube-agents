@@ -818,3 +818,55 @@ func TestAFullLogKeepsAParentLineSoItsChildStaysReachable(t *testing.T) {
 		t.Fatalf("the oldest finished line, no one's parent, stayed: %q", line)
 	}
 }
+
+// A streamed get with no turn behind it walks a root that has no line of its
+// own (a turn to the session or platform agent posts none naming its task):
+// the conversation is the one whose lines name the root as a parent.
+func TestAStepStateWithNoConversationWalksARootWithoutALine(t *testing.T) {
+	e := statusEvents(t, "tok")
+	b := &NATSBus{events: e}
+	root := TaskRef{Addressee: "session", TaskID: "task-root"}
+	put(e, "tok", parentLineFrame("line-c", "task-c", "prod-east", "task-root"))
+	put(e, "tok", ConsoleOutFrame{MessageID: "line-c", Text: "⏳ queued c", Edit: true})
+	if got := b.statusNoticesLocked(&taskStepState{}, root); !slices.Equal(got, []string{"prod-east: ⏳ queued c"}) {
+		t.Fatalf("step notices = %q, want the child of a root with no line", got)
+	}
+}
+
+// When no settled line can go, a full log drops a child line that is no one's
+// parent before a working child that delegated, so the grandchild stays
+// reachable.
+func TestAFullLogOfWaitingChildrenKeepsTheParentLine(t *testing.T) {
+	e := statusEvents(t, "tok")
+	// The working child's edit moves it last; another turn's batch of
+	// children follows, none of them edited yet, and only then does the
+	// child delegate: the working parent sits ahead of every other child.
+	put(e, "tok", parentLineFrame("line-c1", "task-c1", "prod-east", "task-root"))
+	put(e, "tok", ConsoleOutFrame{MessageID: "line-c1", Text: "🔄 working c1", Edit: true})
+	for i := range maxStatusLines - 2 {
+		id := fmt.Sprintf("task-b%02d", i)
+		put(e, "tok", parentLineFrame("line-"+id, id, "prod-north", "task-other"))
+	}
+	put(e, "tok", parentLineFrame("line-g1", "task-g1", "prod-west", "task-c1"))
+	put(e, "tok", ConsoleOutFrame{MessageID: "line-g1", Text: "⏳ queued g1", Edit: true})
+	put(e, "tok", parentLineFrame("line-new", "task-new", "prod-north", "task-other"))
+	if got := childIDs(e.descendants("tok", "task-root")); !slices.Equal(got, []string{"task-c1@1", "task-g1@2"}) {
+		t.Fatalf("descendants after the cap = %q, want the working parent and its grandchild", got)
+	}
+	if got := childIDs(e.descendants("tok", "task-other")); slices.Contains(got, "task-b00@1") {
+		t.Fatalf("the oldest child that is no one's parent stayed: %q", got)
+	}
+}
+
+// A child line's parent counts toward the bytes the lines hold, so the
+// add and the drop stay in balance.
+func TestAChildLinesParentCountsTowardTheBytes(t *testing.T) {
+	e := statusEvents(t, "tok")
+	put(e, "tok", parentLineFrame("line-c", "task-c", "prod-east", "task-root"))
+	e.mu.Lock()
+	got, want := e.statusBytes, len("line-c")+len("task-c")+len("prod-east")+len("⏳ submitted…")+len("task-root")
+	e.mu.Unlock()
+	if got != want {
+		t.Fatalf("statusBytes = %d, want %d with the parent counted", got, want)
+	}
+}
