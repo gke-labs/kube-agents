@@ -50,7 +50,7 @@ The same part of the gateway spec says which report a turn carries. The gateway 
 
 ### Why a route of the Pub/Sub platform plugin draws none
 
-The result of a route reaches chat in one of these ways (`agentplugins/pubsub-platform/files/platforms/pubsub/adapter.py`). None of them gives the gateway a structured message or a thread.
+The result of a route reaches chat in one of these ways (`agentplugins/pubsub-platform/files/platforms/pubsub/adapter.py`). None of them gives the gateway a structured message. One form passes a thread id: the `deliver_extra` of a route can name one, and the adapter fills its values from the payload of the alert. That is the path of the third row, which fails on Slack and Google Chat.
 
 | The route sets                               | How its result reaches chat                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | -------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -88,7 +88,7 @@ The caps of the alert path bound the count of cards: the cap of the sender's kin
 
 ### The structured result of the triage
 
-The triage task text is a fixed text of the door. It asks for the report in the form that the built-in alerts use and that `parse_triage` reads: a "What's wrong" part; a "What to do" part with one bullet for each option and its title, or one "Proposed fix" bullet; and one line that names the recommended option. The task text is wording that the model reads, so the step that writes it has its eval case in the same pull request.
+The triage task text is a fixed text of the door. It asks for the report in the form that the built-in alerts use and that `parse_triage` reads: a "What's wrong" part; a "What to do" part with one bullet for each option and its title, or one "Proposed fix" bullet; and one line that names the recommended option. It asks for each quote of alert text inside a fenced block. The task text is wording that the model reads, so the step that writes it has its eval case in the same pull request.
 
 A fixed parser in the worker adapter, not the model, builds the card. When a run with an `alert-webhook/` trigger ends, the adapter parses the report and puts a `kube-agents.chat/v1` message on the result of the run, on the carrier that an answer uses ([`spec-a2a-payloads.md`](spec-a2a-payloads.md), "Chat messages"). For such a run, this message takes the place of the layout of a free answer. The card has the form of the card of a built-in alert ([§2](#which-paths-draw-buttons), `triage_message`):
 
@@ -99,9 +99,18 @@ A fixed parser in the worker adapter, not the model, builds the card. When a run
 
 The text fallback of the message has the form of `triage_text`: the headline, each option with the reply that asks for it, then the report.
 
-The parser follows `parse_triage` in each case. A report with no option, with two "What to do" parts, or with an option that it cannot read gives no card, and the report posts as text. One case of `parse_triage` is for the built-in path: a report that says that a pull request is opened automatically loses its recommended choice. An alert run opens no pull request, and the task text of the door does not ask for that sentence. The parser keeps the case all the same, so that the two parsers give the same card for the same report. The gateway validates the card as each other message ([`spec-a2a-payloads.md`](spec-a2a-payloads.md), the rules of `choices`), and a card that fails is dropped in favour of the text.
+The parser follows `parse_triage`, with two bounds of its own ([below](#what-becomes-a-button)). A report with no option, with two "What to do" parts, or with an option that it cannot read gives no card, and the report posts as text. One case of `parse_triage` is for the built-in path: a report that says that a pull request is opened automatically loses its recommended choice. An alert run opens no pull request, and the task text of the door does not ask for that sentence. The parser keeps the case all the same, so that the two parsers give the same card for a report that both give a card. The gateway validates the card as each other message ([`spec-a2a-payloads.md`](spec-a2a-payloads.md), the rules of `choices`), and a card that fails is dropped in favour of the text.
 
-`parse_triage` and `triage_message` are Python, and the worker adapter is Go. The Go library that exists, `a2a/lib/chatanswer`, reads the options of a free answer, which is another form. The code step adds a Go parser and a Go builder for the triage form beside it. The shared chat cases of the tree (`tests/conformance/chat/`) already hold triage reports of the Python parser's tests, each with the card that it gives. The code step runs the Go side on those cases and adds a case where a form has none. Then the two alert cards do not drift.
+#### What becomes a button
+
+The report of an alert run can hold alert text, and a line of that text can have the form of an option bullet. `parse_triage` reads the option bullets from the "What to do" heading to the end of the report. It makes no button from a line of a fenced block, and a report that names an option that is no button, in a fenced block too, gives no card. The parser of this design keeps both rules for a fenced block and adds two bounds:
+
+- The options of the card are the option bullets of the "What to do" part, up to the next heading. A line of the option form after that heading, outside a fenced block, gives no card.
+- A report with more options than a cap gives no card. The number of the cap is a part of question 1 of [§7](#7-open-questions).
+
+In each of these cases the report posts as text, with no button. The bounds do not decide what the triage itself writes as an option after it reads the alert ([§4](#4-security)).
+
+`parse_triage` and `triage_message` are Python, and the worker adapter is Go. The Go library that exists, `a2a/lib/chatanswer`, reads the options of a free answer, which is another form. The code step adds a Go parser and a Go builder for the triage form beside it. The shared chat cases of the tree (`tests/conformance/chat/`) already hold triage reports of the Python parser's tests, each with the card that it gives. The code step runs the Go side on those cases and adds a case where a form has none. Then the two alert cards do not drift where both parsers give a card. The two bounds of the Go parser have cases of their own.
 
 The delivery keeps the posted report for its thread, as it does for each report that it posts, so that a turn in the thread can carry it.
 
@@ -109,7 +118,7 @@ A route needs no new key for the card. An alert route is a route that names a se
 
 ### What a click starts
 
-A click on a button of such a card continues in the thread of the card. It follows the rule for a click that exists ([`spec-chatops-gateway.md`](spec-chatops-gateway.md), "Proactive posts"; [`spec-a2a-payloads.md`](spec-a2a-payloads.md), "Chat messages"). That rule says who can click, in which thread and on which route the turn runs, and what the gateway does with a click while a task runs. This design adds no rule for a click, and a click needs no new mechanism in the gateway. This is the answer to question 1 of [§7](#7-open-questions).
+A click on a button of such a card continues in the thread of the card. It follows the rule for a click that exists ([`spec-chatops-gateway.md`](spec-chatops-gateway.md), "Proactive posts"; [`spec-a2a-payloads.md`](spec-a2a-payloads.md), "Chat messages"). That rule says who can click, in which thread and on which route the turn runs, and what the gateway does with a click while a task runs. This design adds no rule for a click, and a click needs no new mechanism in the gateway. This is the proposal for question 1 of [§7](#7-open-questions), which is open.
 
 Two limits of today decide where the card has buttons and what the turn of a click can do. This design names them and does not remove them.
 
@@ -130,7 +139,8 @@ The message is the same on each platform, and the gateway has a renderer and a c
 
 ## 4. Security
 
-- Alert text is untrusted, and it can reach the title of a button, because the triage run writes the titles after it reads that text.
+- Alert text is untrusted, and it can reach an option of the card: the title of a button, and the option that the button stands for. The triage run writes each option after it reads that text, and a quote of alert text can hold a line of the option form.
+- Two bounds limit which lines of a report become a button ([What becomes a button](#what-becomes-a-button)), and the task text asks for each quote of alert text inside a fenced block. They do not limit what the triage writes as an option of its own.
 - The reply of a click names only the option ([`spec-a2a-payloads.md`](spec-a2a-payloads.md), "Chat messages").
 - The report in front of a turn in the thread, of a click or of a typed reply, is marked as untrusted data.
 - A review of the pull request is a rule of the repository. This design does not enforce it.
@@ -145,12 +155,12 @@ Each step has its tests beside its module, in the same pull request.
 | Step | What                                                                                                                                                                                                                                                                                                                                             | Depends on                                                                                                              |
 | ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------- |
 | A    | In the delivery of an unattended result: the result of an alert run with `delivery.mode: chat` posts, and its thread is recorded under the job key with no date; the delivery posts the card that the result carries where the turn of a click gets the report, and the text elsewhere; it keeps the report of the post. With its gateway tests. | The owner of the delivery design accepts point 1 of [§1](#1-purpose-and-scope)                                          |
-| B    | The Go parser and the Go builder of the triage form, tested on the shared chat cases; the worker adapter puts the card on the result of a run with an `alert-webhook/` trigger. The step is a fixed rule with no model call, which the eval rule exempts as a deterministic guard.                                                               | Nothing                                                                                                                 |
+| B    | The Go parser and the Go builder of the triage form, tested on the shared chat cases; the worker adapter puts the card on the result of a run with an `alert-webhook/` trigger. The step is a fixed rule with no model call, which the eval rule exempts as a deterministic guard.                                                               | The answer to question 1 of §7, for its two bounds and the cap                                                          |
 | C    | The fixed task text of the door asks for the triage form, with its eval case in the same pull request                                                                                                                                                                                                                                            | Step 1 of the alert path, which adds the door's task text, and a way for the eval lane to read the report of such a run |
 | D    | The user page: an example alert route, what its card shows, and on which route and platform it has buttons                                                                                                                                                                                                                                       | Steps A to C, and step 1 of the alert path                                                                              |
 | E    | An eval case on the `platform` route: an alert on a route gives one card with a button, and a click gives a pull request                                                                                                                                                                                                                         | Steps A to C, step 1 of the alert path, and a way for the eval lane to send a click through the door (#8756)            |
 
-Step B depends on no other step. The card reaches a user when step 1 of the alert path and steps A to C are on `main`.
+Step B depends on no other step. Its two bounds and the cap, and the click of step E, wait for the answer to question 1 of [§7](#7-open-questions). The card reaches a user when step 1 of the alert path and steps A to C are on `main`.
 
 ## 6. What this design does not cover
 
@@ -166,7 +176,7 @@ A route of this kind gets the card only as an alert route.
 
 ## 7. Open questions
 
-1. What does a click start? Decided by the author of this design on 2026-12-02: a click continues in the thread by the rule for a click that exists. On the `platform` route it can end in a pull request. The design adds no turn form of its own.
+1. What does a click start? Open: for the security approver, whose decision on four proposals of the alert design is in [a comment on a pull request of that design](https://github.com/gke-labs/kube-agents/pull/7896#issuecomment-7359063960). Proposed: a click continues in the thread by the rule for a click that exists. On the `platform` route it can end in a pull request. The design adds no turn form of its own. The same question holds the two bounds on what becomes a button ([§3](#what-becomes-a-button)) and the number of the cap.
 2. Is there a post before the triage ends? A built-in alert posts at once and the triage edits the post. Proposed: no first post for an alert route. The sender's own channel already shows the alert, and a first post needs a second post path in the delivery.
 3. The delivery of an alert run with `delivery.mode: chat`, and its thread key with no date. Both are proposals to the owner of the delivery design ([§3](#the-thread-of-an-incident)).
 4. Which channel. Proposed: the place of each other unattended result. A channel for alerts apart from reports is the subject of #6472.
