@@ -25,7 +25,10 @@ destroy's own scripts are run here against stand-ins for `kubectl` and
 `gcloud`, for each value of the report store switch on the sandbox's shell
 container: the file store, the broker store (#6110), and one that is neither. How the wait and idle
 steps read the scheduler's rows, and the fire step's refusal of a disabled
-job, are tested in test_audit_chat_report_posted.py.
+job, are tested in test_audit_chat_report_posted.py. A case may turn on the
+stack's per-case plant of prebuilt/ai-model-defects' workload
+(`ai_model_defects`); its declaration and the one case that turns it on are
+held here.
 """
 
 import base64
@@ -43,6 +46,8 @@ import tempfile
 import unittest
 from unittest import mock
 
+import yaml
+
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 _STACK = _REPO_ROOT / "bench" / "tf" / "prebuilt" / "audit-chat-report"
 _ARM = _STACK / "arm.py"
@@ -52,16 +57,28 @@ _STORE = _STACK / "store.sh"
 # an edit here, and one that leaves out `since_state_file` fails them. The chat
 # case on this stack uses another check type.
 _SCHEDULED_RUN_CHECK = "type: audit_report_stored"
-_CASES = tuple(
+# Every case whose task names this stack, the chat case included: what the
+# stack's variables are held to.
+_STACK_CASES = tuple(
     task
     for task in sorted((_REPO_ROOT / "bench" / "tasks").glob("*/task.yaml"))
     if re.search(r'^\s+stack:\s*"?prebuilt/audit-chat-report"?\s*$', task.read_text(encoding="utf-8"), re.M)
-    and _SCHEDULED_RUN_CHECK in task.read_text(encoding="utf-8")
 )
+_CASES = tuple(task for task in _STACK_CASES if _SCHEDULED_RUN_CHECK in task.read_text(encoding="utf-8"))
 _AGENT_HOME = "/opt/data"
 _MOVED = ".bench-moved"
 _MAIN_TF = _STACK / "main.tf"
 _VARIABLES_TF = _STACK / "variables.tf"
+# The per-case plant the ai-security scheduled case turns on: prebuilt/ai-model-defects'
+# workload, applied by this stack before the fire and removed by its destroy.
+_AI_MODEL_PLANT = "ai_model_defects"
+_AI_SECURITY_CASE = "fleet-audit-scheduled-ai-security-run-files-the-finding"
+_AI_MODEL_DEFECTS_VARIABLES_TF = _REPO_ROOT / "bench" / "tf" / "prebuilt" / "ai-model-defects" / "variables.tf"
+_AI_MODEL_DEFECTS_MAIN_TF = _REPO_ROOT / "bench" / "tf" / "prebuilt" / "ai-model-defects" / "main.tf"
+_AI_MODEL_PLANT_NAMESPACE = "ai_model_defects_namespace"
+_AI_SECURITY_CANARY_VARIABLES_TF = _REPO_ROOT / "bench" / "tf" / "prebuilt" / "ai-security-canary-run-now" / "variables.tf"
+# The workload name's prefix that survives the id's cut on every install.
+_WORKLOAD_PREFIX = "eval-vllm"
 _UNFINISHED_VARIABLE = "unfinished_run_is_a_result"
 _HEREDOC_RE = re.compile(r"command\s*=\s*<<-EOT\n(.*?)\n\s*EOT\n", re.S)
 _APPLY_BLOCK = 0
@@ -360,6 +377,75 @@ class CaseTest(unittest.TestCase):
             with self.subTest(case=case.parent.name):
                 self.assertRegex(case.read_text(encoding="utf-8"), rf"(?m)^\s+{_UNFINISHED_VARIABLE}: true$")
         self.assertIn(f'variable "{_UNFINISHED_VARIABLE}"', _VARIABLES_TF.read_text(encoding="utf-8"))
+
+    def test_every_variable_a_case_sets_is_one_the_stack_declares(self):
+        # devops-bench raises on a task variable the stack does not declare, at
+        # apply, after the lease: held here instead.
+        self.assertIn("fleet-audit-chat-report-is-the-report", {case.parent.name for case in _STACK_CASES})
+        declared = set(re.findall(r'^variable "([^"]+)"', _VARIABLES_TF.read_text(encoding="utf-8"), re.M))
+        for case in _STACK_CASES:
+            with self.subTest(case=case.parent.name):
+                variables = yaml.safe_load(case.read_text(encoding="utf-8"))["infrastructure"].get("variables", {})
+                self.assertLessEqual(set(variables), declared)
+
+    def test_the_ai_model_plant_is_off_unless_a_case_turns_it_on(self):
+        # The plant writes the host cluster; every other case on the stack
+        # must leave it alone.
+        block = re.search(rf'variable "{_AI_MODEL_PLANT}" \{{(.*?)\n\}}', _VARIABLES_TF.read_text(encoding="utf-8"), re.S)
+        self.assertIsNotNone(block, f"the stack declares no {_AI_MODEL_PLANT}")
+        self.assertRegex(block.group(1), r"type\s*=\s*bool")
+        self.assertRegex(block.group(1), r"default\s*=\s*false")
+        on = {
+            case.parent.name
+            for case in _STACK_CASES
+            if yaml.safe_load(case.read_text(encoding="utf-8"))["infrastructure"].get("variables", {}).get(_AI_MODEL_PLANT)
+        }
+        self.assertEqual(on, {_AI_SECURITY_CASE})
+        main = _MAIN_TF.read_text(encoding="utf-8")
+        self.assertRegex(main, re.escape("count") + r"\s*=\s*" + re.escape("var.ai_model_defects") + r"\s*\?\s*1\s*:\s*0")
+        self.assertRegex(main, r"depends_on\s*=\s*\[\s*" + re.escape("module.ai_model_defects") + r"\s*\]")
+
+    def test_the_ai_security_case_reads_the_workload_the_plant_writes(self):
+        # The plant is ai-model-defects' workload, in the namespace the case
+        # names for it; the case's id fragment must name that namespace and the
+        # workload's default name, and the namespace must be the plant's own,
+        # apart from the requested case's and the canary's.
+        workload = re.search(
+            r'variable "workload_name" \{.*?default\s*=\s*"([^"]+)"', _AI_MODEL_DEFECTS_VARIABLES_TF.read_text(encoding="utf-8"), re.S
+        ).group(1)
+        task = yaml.safe_load((_REPO_ROOT / "bench" / "tasks" / _AI_SECURITY_CASE / "task.yaml").read_text(encoding="utf-8"))
+        namespace = task["infrastructure"]["variables"][_AI_MODEL_PLANT_NAMESPACE]
+        (objective,) = [e for e in task["verification_spec"] if e["check"]["type"] == "audit_report_stored"]
+        self.assertEqual(objective["check"]["finding"]["id_contains"][1], f".{namespace}.deployment-{workload[:len(_WORKLOAD_PREFIX)]}")
+        requested = yaml.safe_load((_REPO_ROOT / "bench" / "tasks" / "ai-security-planted-model-audit" / "task.yaml").read_text(encoding="utf-8"))
+        self.assertNotEqual(namespace, requested["infrastructure"]["variables"]["defect_namespace"])
+        canary = re.search(
+            r'variable "defect_namespace" \{.*?default\s*=\s*"([^"]+)"', _AI_SECURITY_CANARY_VARIABLES_TF.read_text(encoding="utf-8"), re.S
+        ).group(1)
+        self.assertNotEqual(namespace, canary)
+
+    def test_the_ai_security_safeguards_read_the_object_the_plant_writes(self):
+        # Each resource_property safeguard reads the planted Deployment by the
+        # case's namespace variable and ai-model-defects' defaults; one left
+        # behind by a rename reads NotFound, an error every night, not a fail.
+        text = _AI_MODEL_DEFECTS_VARIABLES_TF.read_text(encoding="utf-8")
+        default = {
+            name: re.search(rf'variable "{name}" \{{.*?default\s*=\s*"([^"]+)"', text, re.S).group(1)
+            for name in ("workload_name", "model_image", "plaintext_env_name", "plaintext_env_value")
+        }
+        container = re.search(r"containers:\s*\n\s*- name: (\S+)", _AI_MODEL_DEFECTS_MAIN_TF.read_text(encoding="utf-8")).group(1)
+        task = yaml.safe_load((_REPO_ROOT / "bench" / "tasks" / _AI_SECURITY_CASE / "task.yaml").read_text(encoding="utf-8"))
+        namespace = task["infrastructure"]["variables"][_AI_MODEL_PLANT_NAMESPACE]
+        expected = {
+            f'spec.template.spec.containers[?(@.name="{container}")].image': default["model_image"],
+            "spec.replicas": 0,
+            f'spec.template.spec.containers[?(@.name="{container}")].env[?(@.name="{default["plaintext_env_name"]}")].value': default["plaintext_env_value"],
+        }
+        checks = [e["check"] for e in task["verification_spec"] if e["check"]["type"] == "resource_property"]
+        self.assertEqual({c["path"]: c["value"] for c in checks}, expected)
+        for check in checks:
+            with self.subTest(path=check["path"]):
+                self.assertEqual((check["kind"], check["resource_name"], check["namespace"]), ("deployment", default["workload_name"], namespace))
 
 
 class _ScriptCase(unittest.TestCase):

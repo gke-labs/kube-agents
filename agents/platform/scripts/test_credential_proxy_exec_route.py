@@ -29,6 +29,7 @@ import credential_proxy
 import config_connector_metadata
 import credential_proxy_client
 import feedback_broker
+import container_metadata
 import instance_metadata
 import no_live_kubectl
 from credential_proxy import (
@@ -906,6 +907,64 @@ class ExecInstanceMetadataTest(unittest.TestCase):
         self.assertEqual(instance_metadata.RULE_METADATA_LOG_READ, body["rule"])
         self.assertFalse(ran.exists())
 
+
+class ExecNodeMetadataTest(unittest.TestCase):
+    """A GKE cluster or node-pool read's node metadata values never come back,
+    for any caller (container_metadata). A stub gcloud prints a cluster with a
+    value in a node config's metadata."""
+
+    setUp = ExecOutputRedactionTest.setUp
+    gcloud_that = ExecInstanceMetadataTest.gcloud_that
+    exec_as = ExecInstanceMetadataTest.exec_as
+
+    VALUE = "bm9kZS1tZXRhZGF0YQ"
+    CLUSTER = {"name": "c", "nodePools": [{"name": "p", "config": {"metadata": {"k": VALUE}}}]}
+    ROLES = (credential_proxy.CALLER_ROLE_SHELL, credential_proxy.CALLER_ROLE_SESSION)
+
+    def test_every_callers_describe_comes_back_without_node_metadata_values(self):
+        args_file = Path(self.temp_dir.name) / "gcloud-args"
+        self.gcloud_that(f"printf '%s\\n' \"$@\" > '{args_file}'; printf '%s' '{json.dumps(self.CLUSTER)}'")
+        for role in self.ROLES:
+            for extra in ([], ["--format=json"], ["--format=yaml(name,nodePools)"]):
+                with self.subTest(role=role, extra=extra):
+                    with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+                        status, body = self.exec_as(
+                            role, ["gcloud", "container", "clusters", "describe", "c", "--location=l", *extra]
+                        )
+                    self.assertEqual(200, status, body)
+                    self.assertNotIn(self.VALUE, body["stdout"])
+                    self.assertEqual(["k"], list(json.loads(body["stdout"])["nodePools"][0]["config"]["metadata"]))
+                    self.assertFalse(any(self.VALUE in line for line in logs.output), logs.output)
+                    ran = args_file.read_text(encoding="utf-8")
+                    self.assertIn("--format=json", ran)
+                    self.assertNotIn("yaml", ran)
+
+    def test_a_format_reaching_node_metadata_is_refused_for_every_caller(self):
+        self.gcloud_that(f"printf '%s' '{json.dumps(self.CLUSTER)}'")
+        for role in self.ROLES:
+            with self.subTest(role=role):
+                status, body = self.exec_as(
+                    role, ["gcloud", "container", "clusters", "describe", "c", "--location=l", "--format=value(nodePools)"]
+                )
+                self.assertEqual(403, status, body)
+                self.assertEqual(container_metadata.RULE_NODE_METADATA_FORMAT, body["rule"])
+        # A filter with a quote or backslash, as the caller wrote it.
+        for role in self.ROLES:
+            with self.subTest(role=role, filter="quoted"):
+                status, body = self.exec_as(
+                    role, ["gcloud", "container", "clusters", "list", "--format=json",
+                           "--filter=name:(a\\') OR nodeConfig.metadata.k:v OR name:(\"'b\\\"\")"]
+                )
+                self.assertEqual(403, status, body)
+                self.assertEqual(container_metadata.RULE_NODE_METADATA_FORMAT, body["rule"])
+
+    def test_stderr_carrying_the_answer_is_withheld(self):
+        self.gcloud_that(f"printf '%s' 'ERROR: gcloud crashed: {self.VALUE}' >&2; exit 1")
+        status, body = self.exec_as(
+            credential_proxy.CALLER_ROLE_SESSION, ["gcloud", "container", "node-pools", "list", "--cluster=c", "--location=l"]
+        )
+        self.assertEqual(200, status, body)
+        self.assertNotIn(self.VALUE, body["stderr"])
 
 class ExecConfigConnectorTest(unittest.TestCase):
     """A kubectl read of Config Connector clusters or node pools never brings
