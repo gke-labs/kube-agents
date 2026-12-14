@@ -1199,7 +1199,11 @@ func (r *PlatformAgentReconciler) reconcileA2ADispatcherDraining(ctx context.Con
 
 // reconcileA2ADispatcherWithJobMode is reconcileA2ADispatcherDraining, also
 // returning what this pass made of Job mode, for the DispatcherJobMode
-// condition Reconcile writes on its way out (syncDispatcherJobMode).
+// condition Reconcile writes on its way out (syncDispatcherJobMode). It
+// renders the dispatcher's fence itself (fenced false); reconcileA2AStack
+// calls reconcileA2ADispatcherHolding instead, with what this pass's fences
+// applied, so this chain (reconcileA2ADispatcher, ...Draining, ...WithJobMode)
+// is the tests' way in, for a pass with no fences pass ahead of it.
 // jobModeTornDown when the pass tore Job mode down: the dispatcher disabled
 // and removed, or the signal off and the gate-off sweep done. nil when the
 // pass made nothing of it: a read that answered neither way and changed
@@ -1207,7 +1211,7 @@ func (r *PlatformAgentReconciler) reconcileA2ADispatcherDraining(ctx context.Con
 // since a step after the Jobs Role failing doesn't undo what the pass did to
 // it.
 func (r *PlatformAgentReconciler) reconcileA2ADispatcherWithJobMode(ctx context.Context, agent *agentv1alpha1.PlatformAgent, profiles []agentv1alpha1.AgentProfile, profileNamespaceReady bool, draining []a2aDispatchProfile, supervisorForm string) (jobModeVerdict *metav1.Condition, profileErr error, err error) {
-	return r.reconcileA2ADispatcherHolding(ctx, agent, profiles, profileNamespaceReady, dispatchConfigHold{}, draining, supervisorForm)
+	return r.reconcileA2ADispatcherHolding(ctx, agent, profiles, profileNamespaceReady, dispatchConfigHold{}, draining, supervisorForm, false)
 }
 
 // dispatchConfigHold is what reconcileA2AStack's one reading of the profile
@@ -1237,7 +1241,11 @@ const profileNamespaceAbsentSinceAnnotation = "kubeagents.x-k8s.io/profile-names
 // first such pass. Past that the namespace is taken as gone: the profiles
 // drain as for a removal. The pass after the namespace is back renders the
 // config from the profiles again.
-func (r *PlatformAgentReconciler) reconcileA2ADispatcherHolding(ctx context.Context, agent *agentv1alpha1.PlatformAgent, profiles []agentv1alpha1.AgentProfile, profileNamespaceReady bool, hold dispatchConfigHold, draining []a2aDispatchProfile, supervisorForm string) (jobModeVerdict *metav1.Condition, profileErr error, err error) {
+//
+// fenced says the pass's fences (reconcileA2ANetworkFences) already wrote the
+// dispatcher's fence, so it is left out of this render and a running install
+// applies it once per pass.
+func (r *PlatformAgentReconciler) reconcileA2ADispatcherHolding(ctx context.Context, agent *agentv1alpha1.PlatformAgent, profiles []agentv1alpha1.AgentProfile, profileNamespaceReady bool, hold dispatchConfigHold, draining []a2aDispatchProfile, supervisorForm string, fenced bool) (jobModeVerdict *metav1.Condition, profileErr error, err error) {
 	// Past the size one identity-map shard can carry, the map leaves the
 	// dispatcher's entry out, so it is torn down as though switched off; the
 	// DispatcherCeiling condition says why (gke-labs/kube-agents#5381). The
@@ -1456,10 +1464,13 @@ func (r *PlatformAgentReconciler) reconcileA2ADispatcherHolding(ctx context.Cont
 		cm,
 		buildA2ADispatcherConfigRole(agent),
 		buildA2ADispatcherConfigRoleBinding(agent),
-		// The fence before the pod whose listener it guards.
-		buildA2ADispatcherNetworkPolicy(agent),
-		dispatcher,
 	}
+	// The fence before the pod whose listener it guards, unless this pass's
+	// fences already applied it (reconcileA2ANetworkFences).
+	if !fenced {
+		owned = append(owned, buildA2ADispatcherNetworkPolicy(agent))
+	}
+	owned = append(owned, dispatcher)
 	for _, obj := range owned {
 		if err := ctrl.SetControllerReference(agent, obj, r.Scheme); err != nil {
 			return jobModeVerdict, nil, err
