@@ -3527,6 +3527,11 @@ const (
 	// ordinary word can hold. A shorter part is still taken into a marker it
 	// stands against (redactPartPiecesAtMarkers).
 	jwtPartMinWhole = 8
+	// lastStepPieceCreds and lastStepPieceWindow bound the credentials, and
+	// the bytes from a marker, that redactPartPiecesAtMarkers reads for a
+	// credential's piece.
+	lastStepPieceCreds  = 64
+	lastStepPieceWindow = 4096
 )
 
 // jwtJoinedParts returns the three parts of every JWT joined onto a match
@@ -3655,9 +3660,17 @@ func redactPartPiecesAtMarkers(s string, parts, creds []string) string {
 		rev[i] = reverseString(p)
 	}
 	tails := newValueTrie(rev)
-	finders := make([]credentialPieceFinder, len(creds))
-	for i, c := range creds {
-		finders[i] = newCredentialPieceFinder(c)
+	// Each distinct credential, at most lastStepPieceCreds of them, is read
+	// over its own length up to lastStepPieceWindow bytes from a marker, so a
+	// marker costs a bounded read; every credential is still redacted whole
+	// wherever it stands (redactLastStep).
+	var finders []credentialPieceFinder
+	seen := make(map[string]bool, len(creds))
+	for _, c := range creds {
+		if !seen[c] && len(finders) < lastStepPieceCreds {
+			seen[c] = true
+			finders = append(finders, newCredentialPieceFinder(c))
+		}
 	}
 	var sb strings.Builder
 	last := 0
@@ -3675,9 +3688,11 @@ func redactPartPiecesAtMarkers(s string, parts, creds []string) string {
 		if f < at && heads.hasPrefix(s[f:at]) {
 			from = f
 		}
-		for _, cf := range finders {
-			if k := cf.headEndingAt(s, max(last, at-len(cf.cred)), at); k > 0 {
-				from = min(from, at-k)
+		if at > last && credentialByte(s[at-1]) {
+			for _, cf := range finders {
+				if k := cf.headEndingAt(s, max(last, at-min(len(cf.cred), lastStepPieceWindow)), at); k > 0 {
+					from = min(from, at-k)
+				}
 			}
 		}
 		sb.WriteString(s[last:from])
@@ -3691,9 +3706,11 @@ func redactPartPiecesAtMarkers(s string, parts, creds []string) string {
 		if to > after && tails.hasPrefix(reverseString(s[after:to])) {
 			last = to
 		}
-		for _, cf := range finders {
-			if k := cf.tailStartingAt(s, after, min(len(s), after+len(cf.cred))); k > 0 {
-				last = max(last, after+k)
+		if after < len(s) && credentialByte(s[after]) {
+			for _, cf := range finders {
+				if k := cf.tailStartingAt(s, after, min(len(s), after+min(len(cf.cred), lastStepPieceWindow))); k > 0 {
+					last = max(last, after+k)
+				}
 			}
 		}
 		i = last
@@ -3765,6 +3782,13 @@ func kmpStep(p string, fail []int, q int, c byte) int {
 		q++
 	}
 	return q
+}
+
+// credentialByte says whether c can stand in a credential the last step
+// redacts (gluedAuthorizationPattern's credential): a marker's own brackets,
+// blanks, quotes and the punctuation that ends a value cannot.
+func credentialByte(c byte) bool {
+	return c > ' ' && strings.IndexByte("\"'`,;)]}>|[\\", c) < 0
 }
 
 // jwtPartByte says whether c can stand in a JWT part.

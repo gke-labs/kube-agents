@@ -3,6 +3,7 @@ package answerscrub
 import (
 	"math/rand"
 	"strings"
+	"time"
 	"testing"
 )
 
@@ -210,5 +211,33 @@ func TestGluedAuthorizationPieceFinder(t *testing.T) {
 	// After a whole match the read goes on from the match's own border.
 	if got := newCredentialPieceFinder("abab").headEndingAt("ababa", 0, 5); got != 3 {
 		t.Errorf("headEndingAt(ababa) for abab = %d, want 3", got)
+	}
+}
+
+// Many glued credentials and many markers cost time in proportion to the
+// text: four times the input takes well under sixteen times as long.
+func TestGluedAuthorizationLinear(t *testing.T) {
+	unit := func(i int) string {
+		return "x password=abcAuthorization: Bearer Zq7Synth" + strings.Repeat("k", i%50) + " " + Redacted + "Zq7 "
+	}
+	shape := func(n int) string {
+		var sb strings.Builder
+		for i := 0; i < n; i++ {
+			sb.WriteString(unit(i))
+		}
+		return sb.String()
+	}
+	best := func(in string) time.Duration {
+		d := time.Duration(1 << 62)
+		for range 3 {
+			start := time.Now()
+			redactLastStep(in, lastStepParts(in))
+			d = min(d, time.Since(start))
+		}
+		return d
+	}
+	const n = 400
+	if small, large := best(shape(n)), best(shape(4*n)); large > 10*small+20*time.Millisecond {
+		t.Errorf("%v at %d, %v at 4x: not linear", small, n, large)
 	}
 }
