@@ -237,8 +237,12 @@ func newProposalID(kind ProposalKind) (string, error) {
 
 // Propose records canonical, the exact change of kind that requester asked
 // for in conversation (from task taskID), and posts its card there. It
-// returns the proposal's id. A proposal already open for kind in the
-// conversation is superseded, and its card says so.
+// returns a handle for the caller's result: the sha256 of canonical, which
+// names the change and carries nothing a press could use. The proposal's
+// id, whose random part the buttons' replies and a text card's code are
+// drawn from, never leaves the gateway, so a tool result cannot hand the
+// model the code. A proposal already open for kind in the conversation is
+// superseded, and its card says so.
 func (g *Gateway) Propose(ctx context.Context, kind ProposalKind, requester TaskRequester, taskID, conversation string, canonical []byte) (string, error) {
 	entry, ok := g.proposalKind(kind)
 	if !ok {
@@ -326,7 +330,7 @@ func (g *Gateway) Propose(ctx context.Context, kind ProposalKind, requester Task
 		g.editLine(conversation, replaced.MessageID, proposalReplacedLine, "")
 	}
 	g.log.Info("proposal recorded", "kind", kind, "proposal", id, "conversation", conversation, "task", taskID, "hash", p.Hash)
-	return id, nil
+	return p.Hash, nil
 }
 
 // readProposal reads key, nil with revision 0 when it holds nothing.

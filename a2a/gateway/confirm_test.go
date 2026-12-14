@@ -77,11 +77,25 @@ func (c *confirmRig) asker() TaskRequester {
 
 func (c *confirmRig) propose(t *testing.T, canonical string) string {
 	t.Helper()
-	id, err := c.g.Propose(context.Background(), ProposalSchedule, c.asker(), "task-1", confirmConv, []byte(canonical))
+	ctx := context.Background()
+	handle, err := c.g.Propose(ctx, ProposalSchedule, c.asker(), "task-1", confirmConv, []byte(canonical))
 	if err != nil {
 		t.Fatalf("Propose: %v", err)
 	}
-	return id
+	// The caller gets the change's hash, never the id a press names, and
+	// no part of the code a text card prints.
+	kv, err := c.g.proposalStore(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, _, err := readProposal(ctx, kv, proposalKey(ProposalSchedule, confirmConv))
+	if err != nil || p == nil {
+		t.Fatalf("the proposal record: %+v, %v", p, err)
+	}
+	if handle != p.Hash || strings.Contains(handle, p.ID) || strings.Contains(strings.ToUpper(handle), proposalCode(p.ID)) {
+		t.Fatalf("Propose returned %q for proposal %s (hash %s); want the hash, carrying neither the id nor its code", handle, p.ID, p.Hash)
+	}
+	return p.ID
 }
 
 func (c *confirmRig) press(author, messageID, text string) {
