@@ -63,6 +63,7 @@ import argparse
 import hashlib
 import json
 import os
+import posixpath
 import re
 import sys
 import time
@@ -813,11 +814,20 @@ def strip_knowledge_leaf(root: str) -> str:
 
 
 def plan_folders(roots: list[str]) -> list[str]:
-    """Where the curator reads plans (plan.go LoadPlanRecords): each root's base, plan and plans."""
+    """Where the curator reads plans (plan.go LoadPlanRecords): each root's base, plan and plans.
+
+    Each directory is cleaned as filepath.Join cleans it, so one root spelled two ways is read
+    once, and one with a dot-led segment (.kube-agents, or the snapshot's own .repos and
+    .staging) is left out, as the curator leaves it out. tests/data/plan_record_dirs.json holds
+    this to the curator's planRecordDirs and decision_memory.py's _plan_record_dirs.
+    """
     folders = []
     for root in roots:
         base = strip_knowledge_leaf(root)
-        folders += [f.strip("/") for f in (f"{base}/{leaf}" for leaf in PLAN_LEAVES) if f.strip("/") and f.strip("/") not in folders]
+        for leaf in PLAN_LEAVES:
+            folder = posixpath.normpath(f"{base}/{leaf}")
+            if folder not in folders and not any(part.startswith(".") for part in folder.split("/")):
+                folders.append(folder)
     return folders
 
 

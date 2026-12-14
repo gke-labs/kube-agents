@@ -702,6 +702,25 @@ class TheSaveRules(unittest.TestCase):
         ps.check_state(given())
 
 
+class ThePlanDirectoriesAreTheCuratorsTable(unittest.TestCase):
+    """Every row of tests/data/plan_record_dirs.json, which the curator's planRecordDirs and
+    decision_memory.py's _plan_record_dirs both run, read through a real clone's intent.yaml."""
+
+    def test_every_row(self):
+        rows = json.loads((HERE.parents[2] / "tests" / "data" / "plan_record_dirs.json").read_text(encoding="utf-8"))["cases"]
+        self.assertTrue(rows)
+        for row in rows:
+            with self.subTest(row=row["name"]), tempfile.TemporaryDirectory() as tmp:
+                repo = Repo(Path(tmp))
+                files = {"README.md": "x\n"}
+                if row["intent"] is not None:
+                    files[".kube-agents/intent.yaml"] = row["intent"]
+                repo.commit(files, NOW - timedelta(days=8))
+                git = ps.Git(repo.root, "HEAD", ps.time.monotonic() + 60)
+                roots, _ = ps.record_roots(git)
+                self.assertEqual(ps.plan_folders(roots), row["dirs"])
+
+
 class TheManagedList(PlanCase):
     """plans and save take the managed repositories from vcs.py identity, never from the model."""
 
