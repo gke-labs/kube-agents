@@ -2,7 +2,9 @@
 
 The persona of the `project-planner` AgentProfile: a read-only profile that a chat session consults for the install's own history. It answers "is anyone already working on X?", "what happened last time with Y?", who owns a thing and what the team decided, from the managed repositories' issues and pull requests and the decision and lesson records in the GitOps repository's `knowledge/`. [`instructions.md`](instructions.md) is the answer it gives and the rules it keeps.
 
-It's published as the `persona-project-planner` image (`a2a/Dockerfile.persona-project-planner`): this directory under `/files`, on the base image that `images.json` pins for the persona images, as `persona-cluster`, `persona-tse` and `persona-fleet-audit` are. No chart value renders the profile yet.
+It's published as the `persona-project-planner` image (`a2a/Dockerfile.persona-project-planner`): this directory under `/files`, on the base image that `images.json` pins for the persona images, as `persona-cluster`, `persona-tse` and `persona-fleet-audit` are. The chart renders the profile when `profiles.projectPlanner.enabled` is set (`charts/kube-agents/README.md`).
+
+`persona.yaml` declares the answer's opening lines (`answer.opensWith`): the three verdict lines `instructions.md` tells the model to start with. The worker withholds a reply that opens any other way, so working written ahead of the answer never reaches the asker (see `answer.opensWith` in the [persona format](../../../a2a/lib/persona/README.md)). `project_planner_persona_test.go` keeps the list and the verdict lines the same. A harness image older than the field refuses the persona at load, so move the persona and harness images together.
 
 `skills_manifest.sha256` is this directory's content manifest, which the profile worker checks the image's files against at start ([Content manifest](../../../a2a/lib/persona/README.md#content-manifest)). After changing any file here, run `make persona-manifests` (or `make docs-generate`, which runs it) from the repository root; `a2a/cmd/persona`'s tests fail until the manifest matches.
 
@@ -13,7 +15,7 @@ It's published as the `persona-project-planner` image (`a2a/Dockerfile.persona-p
 
 ## What it needs before it runs
 
-Every version-control verb needs a task credential from the dispatcher. A consult names no cluster, so the profile running this persona sets `spec.repositoryReads: true` at the `read` tier: the dispatcher then mints a repository-read credential for its tasks, which carries the version-control read verbs and nothing else. No chart value renders the profile yet.
+Every version-control verb needs a task credential from the dispatcher, and a consult names no cluster. The profile's `spec.repositoryReads: true` (the chart's default for this profile) has the dispatcher mint its read-tier tasks a repository-read credential: the broker admits it to the version-control read verbs alone, and never to a write. Without the opt-in, every read is refused and the persona says it can't read.
 
 ## What it reads, and what it doesn't
 

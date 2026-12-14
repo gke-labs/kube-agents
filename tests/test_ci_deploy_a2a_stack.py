@@ -425,6 +425,8 @@ class A2AStackTest(unittest.TestCase):
             ("profiles.helpers.harness", "a2a-worker"),
             ("profiles.helpersCluster.persona", "persona-helpers-cluster"),
             ("profiles.helpersCluster.harness", "a2a-worker"),
+            ("profiles.projectPlanner.persona", "persona-project-planner"),
+            ("profiles.projectPlanner.harness", "a2a-worker"),
         ):
             expected += [
                 "--set-string",

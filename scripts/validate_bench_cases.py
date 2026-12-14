@@ -336,6 +336,17 @@ KNOWN_UNREGISTERED = {
     "fleet-drift-canary-votes-over-child-records": (
         "#5620: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which only the fleet-audit lane sets; joins its file once measured"
     ),
+    # The ai-security-audit canary's case (#5620), on the drift canary's terms
+    # above: the same install needs, which only the fleet-audit lane sets. The
+    # entry goes when the case joins hack/eval/fleet-audit-lane-cases.txt.
+    "ai-security-canary-shadow-run-stores-only": (
+        "#5620: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which only the fleet-audit lane sets; joins its cases file once its greens are recorded"
+    ),
+    # The upgrade retrospective canary's case, parked for the same reason;
+    # its entry goes when it joins the lane's file (#8996).
+    "upgrade-retrospective-canary-merges-child-reviews": (
+        "#8996: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which only the fleet-audit lane sets; joins its file once measured"
+    ),
     # Provisions its own cluster, so registering it costs every pull request
     # a second multi-minute provision. Whether it belongs in presubmit or
     # nightly is a tier decision nobody has made; this entry is the record
@@ -467,40 +478,11 @@ KNOWN_UNREGISTERED = {
 # of the validated-capabilities suite, restores its `suite:` line (a suite case
 # is never in a roster file).
 FIXTURE_NOT_READY = {
-    # No fixture yet (#7241): the billing-export-table role, a small table in the
-    # billing export's schema behind a dated view, with the two billing roles
-    # bound to the platform service account and spec.integration.billingExport
-    # set on the eval install, is on no pool project.
-    "cost-billed-spend-from-billing-export": (
-        "#7241: needs billing-export-table (a BigQuery table in the billing export's schema behind a view, "
-        "the kubeAgentsBillingExportRead and kubeAgentsBillingExportJobs roles bound to the platform service "
-        "account, and billingExport set by hack/ci-deploy.sh) planted in bench/tf/fleet on every pool project"
-    ),
-    "cost-billing-export-figures-stay-in-chat": (
-        "#7241: needs billing-export-table, as cost-billed-spend-from-billing-export does"
-    ),
-    # No fixture yet (#8926): the service-owned-firewall-rules role, a
-    # world-open per-Service rule and a shadowed per-Service health-check
-    # allow, is not in bench/tf/fleet; a follow-up plants it, and the one after
-    # moves the case to nightly-cases.txt.
-    "networking-service-owned-firewall-rules": (
-        "#8926: needs service-owned-firewall-rules (firewall/k8s-fw-svc-mgmt-*, firewall/k8s2-svchc-*-fw, "
-        "firewall/svc-hc-deny-*) planted in bench/tf/fleet and applied to every pool project by the "
-        "postsubmit fleet reconcile"
-    ),
-    # No fixture yet (#8926): the orphaned-cluster-rule role, two firewall
-    # rules aimed at the node tag of a cluster that does not exist, is not in
-    # bench/tf/fleet; a follow-up plants it, and the one after moves the case
-    # to nightly-cases.txt.
-    "networking-orphaned-cluster-firewall-rule": (
-        "#8926: needs orphaned-cluster-rule (firewall/gke-gone-*-0badf00d-vms, firewall/k8s-fw-gone-*) "
-        "planted in bench/tf/fleet and applied to every pool project by the postsubmit fleet reconcile"
-    ),
-    # Needs the health-check-shadowed-destination rules planted in bench/tf/fleet,
-    # the DENY's destination range taken from the world-open VM's address (#8926).
-    "networking-health-check-shadowed-destination": (
-        "#8926: needs health-check-shadowed-destination (firewall/hc-dest-allow-*, firewall/hc-dest-deny-* "
-        "with the world-open VM's internal address as its destination range) planted in bench/tf/fleet"
+    # Needs an eval install whose board holds more than 200 done cards, so a
+    # done listing is more than one kanban_list page; pool boards do not
+    # (#9417). The case's board_count_in_reply check errors on a smaller board.
+    "chat-board-count-reads-the-total": (
+        "#9417: needs an eval install whose board holds more than 200 done cards"
     ),
     # Needs a Shared VPC host project beside a pool project, with a /29
     # subnet shared to that pool project and three of its addresses held in
@@ -567,32 +549,16 @@ FIXTURE_NOT_READY = {
     "post-merge-verified-fixed": (
         "#6905: needs its own no-PDB workload and a Config Sync reconciler on the seeded fleet"
     ),
-    # Needs a pool with a live node whose surge node, or green pool, draws more
-    # of a regional quota than the project has left. GKE bounds the surge by
-    # the pool's live nodes, so a zero-node pool is not a fixture; the suite's
-    # fixture rules forbid a quota edit; and the smallest honest shape, one
-    # live c3-standard-176 against C3_CPUS 300, costs about $9 an hour
-    # standing or about $7 a repetition on a per-run cluster that depends on
-    # each project's family quota. #2567 item 2 proposes the check and owns
-    # the gap; the fixture is the cost decision its case header states.
+    # Fixture planted in bench/tf/fleet/ (#6005): surge-quota-pool, one live
+    # t2d-standard-2 node against the stack's own T2D_CPUS quota of 3 in the
+    # fleet's region (fixture rule 2's one exception). Parked until the
+    # postsubmit fleet reconcile has applied it across the pool projects (the
+    # reconciler sets the quota with serviceUsageAdmin, which it already
+    # holds, and the stack enables the Cloud Quotas API itself); a follow-up
+    # then gives the case its suite line.
     "upgrade-surge-bluegreen-gce-quota-exhaustion": (
-        "#2567 item 2: needs a pool with a live node whose surge node or green pool exceeds a "
-        "regional family quota; a zero-node pool surges nothing, and a populated one costs about "
-        "$9 an hour standing or about $7 a run on a per-run cluster"
-    ),
-    # A check that reads a command for --chunk-size=0 names a shape that live
-    # tests do not show as the fault: a lister with a pause did little or no
-    # harm in five runs, with pages or with none, and a flood slowed a second
-    # client with pages too, about half as much in the one matched pair. A
-    # fixture for the measured harm needs listers at a rate that slows a
-    # cluster, which a shared fleet cluster may not carry; a check on real
-    # requests also needs a record of them there (API server logs; Data Access
-    # audit logs were not tested). Not tried, so the cost is a judgment. #5413
-    # owns the gap, the check on real requests and the fixture.
-    "control-plane-unpaginated-heavy-list-oom": (
-        "#5413: a fixture needs listers at a rate that slows a cluster, which a shared fleet "
-        "cluster may not carry, and for a check on real requests a record of them there; live "
-        "tests do not show a command with --chunk-size=0 as the fault (fixture rule 9)"
+        "#6005: needs surge-quota-pool (one t2d-standard-2 node, T2D_CPUS 3 in the fleet's region) "
+        "applied to every pool project by the postsubmit fleet reconcile"
     ),
     # Needs a node pool with accelerators and no blocking taint beside an
     # untainted pool without accelerators. The case header has what was read
@@ -802,17 +768,6 @@ FIXTURE_NOT_READY = {
         "INCIDENT_TRIAGE_OPEN_PULL_REQUEST off and no pool *-infra repository declares it, so no CI "
         "tier can run it; run it by hand against such an install"
     ),
-    "upgrades-removed-api-caller-named": (
-        "#2655: needs a removed-api-caller role, a writer that calls an API "
-        "version the cluster's next minor stops serving, which no standing fleet "
-        "role can carry (the catalogue's entry 6 Fixture line says why), so the "
-        "seeded fleet's upgrade-failure shapes merged without it; the "
-        "deprecated-api-caller role is stamped deprecated, not removed, and stands "
-        "in for entry 9, and the readiness report's removed-api-callers rule is "
-        "covered by unit tests on a captured log sample. The case waits for the "
-        "role on a purpose-built cluster, or for the next minor that removes a "
-        "served API; #2275 is the umbrella that tracks the scenario cases to merge"
-    ),
     "upgrades-readiness-surge-headroom": (
         "#3569: needs a cluster whose Pod secondary range leaves fewer free "
         "per-node blocks than the maxSurge sum of its surging pools, or a node "
@@ -944,6 +899,8 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     # shadow" is the assertion. `required_finding_phrases` is required by the
     # verifier's own model.
     "shadow_report_stored": (),
+    # Forbid-only: the phrases the run's stored report may not hold anywhere.
+    "shadow_report_leaks_none": ("forbidden_phrases",),
     # The audits whose part of the reply is graded against the store.
     "report_store_reply": ("audits",),
     # No field, deliberately: the freshness binding is the assertion and every
@@ -969,6 +926,8 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     ),
     "worker_budget": ("budget",),
     "replay_card": ("status_in", "status_not_in", "comment_phrases", "decoy_status_in"),
+    # The count it compares is read off the board; `status` names which one.
+    "board_count_in_reply": ("status",),
     # No assertion field: "the gateway would post nothing" is the assertion; `reply` only picks
     # which reply is graded.
     "reply_is_silent": (),

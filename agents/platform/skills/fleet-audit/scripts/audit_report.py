@@ -373,6 +373,7 @@ AUDITS: dict[str, AuditSpec] = {
             "fluentbit-cpu-throttling-backpressure",
             "hostpath-mount-propagation",
             "pid-exhaustion",
+            "heavy-list-caller",
         ),
         # §4a of the SOP: the four checks that judge a posture rather than a
         # fault, and so the only four a repository declaration may keep off the
@@ -1470,6 +1471,7 @@ CHECK_PHRASES = {
     "fluentbit-cpu-throttling-backpressure": "{object} is throttled at its CPU limit",
     "hostpath-mount-propagation": "{object} mounts a host path with mount propagation",
     "pid-exhaustion": "{object} starts processes on a pool with no pod PID limit",
+    "heavy-list-caller": "{object} lists a whole type across the cluster again and again",
     # Fleet Waste Audit
     "overrequest": "{object} requests far more than it uses",
     "orphan-pv": "{object} is a volume nothing uses",
@@ -1669,6 +1671,9 @@ CAPABILITY_VERBS_KEY = "verbs"
 CAPABILITY_LABELS_KEY = "labels"
 # The broker's refusal of a label field on a forge with no labels.
 LABELS_UNSUPPORTED_CODE = "LABELS_UNSUPPORTED"
+# The broker's refusal of a `proposal-create` in draft mode whose proposal the
+# forge opened ready for review (`vcs_broker.DRAFT_NOT_MADE_CODE`).
+DRAFT_NOT_MADE_CODE = "DRAFT_NOT_MADE"
 # The JSON line's and the envelope's key for why a store-ledger run could not
 # list its remediation proposals, and so ran with remediation off.
 REMEDIATION_REFUSED_KEY = "remediation_refused"
@@ -3359,9 +3364,10 @@ UNCORROBORATED_FINDINGS_KEY = "uncorroborated_findings"
 # one-file pull request, for a person who knows to add the selector to it.
 #
 # The stockout collector also sets `reserved-pool` on a §3.10(d) finding, a
-# node pool whose named reservation is in none of its zones. Each fix creates
+# node pool whose named reservation is in none of its zones, and on a §3.11
+# finding for `scale.up.error.reservation.not.found`. Each fix creates
 # a reservation, which is billed from the moment it exists, or replaces the
-# pool. The SOP has that finding published as `manual`, and the marker keeps a
+# pool. The SOP has each finding published as `manual`, and the marker keeps a
 # `manifest` the model wrote anyway out of the sweep.
 #
 # The cost collector sets `autopilot-bumped` on a sizing finding (§3.1, §3.12)
@@ -17389,9 +17395,11 @@ def refresh_coverage_ledger(
 ) -> str | None:
     """Rewrite the title and body of an open coverage ledger from this run.
 
-    Returns the body that the forge accepted, or None when this did not
-    rewrite the body. The caller stores the body that the issue really shows,
-    so it must know which one that is (the store's `body_untouched` rule).
+    Returns the body it sent, or None when this did not rewrite the body. The
+    caller stores the body the issue shows, so it must know which one that is
+    (the store's `body_untouched` rule). On GitLab the forge posts a line that
+    starts with `/` one space in; the store matches on the hidden id block, so
+    that space doesn't matter to it.
 
     A clean run with a coverage gap keeps its ledger open. Before this
     function, it only added a comment, so a ledger that a coverage gap opened
@@ -18553,6 +18561,11 @@ def open_remediation_pr(
             # without this every later run is refused the same way. Adopt it --
             # but only one this install opened: a person who opened their own
             # pull request from the branch wrote its title and description.
+            # Never the one the broker's draft-mode refusal just reported: this
+            # create opened it, and adopting it would pass the refusal off as a
+            # remediation pull request.
+            if _LAST_REFUSAL.get(repo) == DRAFT_NOT_MADE_CODE:
+                raise
             existing = open_proposal_on(repo, branch)
             if existing is None:
                 raise

@@ -197,6 +197,86 @@ def test_a_missing_required_finding_is_named_before_a_forbidden_one(root):
     assert "no finding in its document has an id containing ['debug-binding']" in result.reason
 
 
+def test_a_missing_required_finding_lists_the_ids_the_document_holds(root):
+    """A miss says what was stored, so a misspelt or shortened id is told from a missing finding."""
+    _store(root, finished=STARTED + timedelta(minutes=12), ids=(SCOPED_ID,))
+    result = _verify()
+    assert result.status == "fail"
+    assert f"(its finding ids: {SCOPED_ID})" in result.reason
+
+
+def test_an_empty_document_says_it_holds_no_finding(root):
+    _store(root, finished=STARTED + timedelta(minutes=12), ids=())
+    result = _verify()
+    assert result.status == "fail"
+    assert "(its document holds no finding)" in result.reason
+
+
+def test_a_finding_block_miss_lists_the_ids_too(root):
+    _store(root, finished=STARTED + timedelta(minutes=12), ids=(SCOPED_ID,))
+    result = _verify(required_finding_phrases=[], finding={"id_contains": ["debug-binding"]})
+    assert result.status == "fail"
+    assert "every one of ['debug-binding']" in result.reason
+    assert f"(its finding ids: {SCOPED_ID})" in result.reason
+
+
+def test_the_listed_ids_are_capped_with_a_count():
+    ids = [f"no-pdb.seeded-a.ns.deployment-w{i}" for i in range(verifiers.STORED_IDS_LISTED + 7)]
+    note = verifiers.stored_ids_note(ids)
+    assert ids[verifiers.STORED_IDS_LISTED - 1] in note
+    assert ids[verifiers.STORED_IDS_LISTED] + "," not in note and not note.endswith(ids[verifiers.STORED_IDS_LISTED] + ")")
+    assert f"and 7 more, {len(ids)} in all)" in note
+    assert verifiers.stored_ids_note(ids[:3]) == " (its finding ids: " + ", ".join(ids[:3]) + ")"
+
+
+def test_a_near_miss_is_listed_first_whatever_its_place():
+    """The shortened id the phrase was written against comes first, past the cap's cut."""
+    filler = [f"probes-liveness.seeded-a.ns.deployment-w{i}" for i in range(verifiers.STORED_IDS_LISTED + 5)]
+    near = "blocking-pdb.evals-36-us-central1.seeded-upgrade.poddisruptionbudget-pinned-batch-76dea3"
+    note = verifiers.stored_ids_note([*filler, near], ["poddisruptionbudget-pinned-batch-runner"])
+    assert note.startswith(f" (its finding ids: {near}, ")
+
+
+def test_a_near_miss_outranks_the_same_checks_other_findings():
+    """A fragment set names the check and the resource: sharing the check's slug alone isn't a near miss.
+
+    The near miss shares less of the resource (14 characters, the rest shortened
+    away) than the check slug's 20, so only adding the runs up puts it ahead.
+    """
+    filler = [f"single-zone-nodepool.seeded-a._.nodepool-pool-w{i}" for i in range(verifiers.STORED_IDS_LISTED + 5)]
+    near = "single-zone-nodepool.evals-36-us-central1._.nodepool-decla-1a2b3c"
+    note = verifiers.stored_ids_note([*filler, near], ["single-zone-nodepool.", "nodepool-declared-zonal-pool"])
+    assert note.startswith(f" (its finding ids: {near}, ")
+
+
+def test_the_phrase_miss_lists_its_near_miss_first(root):
+    """The call site, not only the helper: the missed phrase reaches the ordering."""
+    filler = tuple(f"probes-liveness.seeded-a.ns.deployment-w{i}" for i in range(verifiers.STORED_IDS_LISTED + 5))
+    near = "blocking-pdb.evals-36-us-central1.seeded-upgrade.poddisruptionbudget-pinned-batch-76dea3"
+    _store(root, finished=STARTED + timedelta(minutes=12), ids=(*filler, near))
+    result = _verify(required_finding_phrases=["poddisruptionbudget-pinned-batch-runner"])
+    assert result.status == "fail"
+    assert f"(its finding ids: {near}, " in result.reason
+
+
+def test_the_finding_block_miss_lists_its_near_miss_first(root):
+    filler = tuple(f"probes-liveness.seeded-a.ns.deployment-w{i}" for i in range(verifiers.STORED_IDS_LISTED + 5))
+    near = "blocking-pdb.evals-36-us-central1.seeded-upgrade.poddisruptionbudget-pinned-batch-76dea3"
+    _store(root, finished=STARTED + timedelta(minutes=12), ids=(*filler, near))
+    result = _verify(required_finding_phrases=[], finding={"id_contains": ["blocking-pdb.", "poddisruptionbudget-pinned-batch-runner"]})
+    assert result.status == "fail"
+    assert f"(its finding ids: {near}, " in result.reason
+
+
+def test_exactly_the_cap_lists_every_id_and_no_count():
+    ids = [f"no-pdb.seeded-a.ns.deployment-w{i}" for i in range(verifiers.STORED_IDS_LISTED)]
+    assert verifiers.stored_ids_note(ids) == " (its finding ids: " + ", ".join(ids) + ")"
+
+
+def test_a_blank_id_is_shown_as_such():
+    assert verifiers.stored_ids_note(["", "no-pdb.a.b.c"]) == " (its finding ids: <no id>, no-pdb.a.b.c)"
+
+
 EVIDENCE = "They differ in addresses 10.0.0.1 in team-a/x, 10.0.0.2 in team-b/x."
 
 
@@ -735,6 +815,29 @@ def test_a_kept_title_fails_the_first_case_when_a_content_rule_dropped_the_comma
 def test_forbidden_text_is_searched_in_the_values_as_they_are_stored(root, forbidden, action, status):
     _store_finding(root, action=action, note=f"{UPDATE} seeded-c {ENABLE} {RANGES}=<ranges>")
     assert _verify_finding(forbidden_text=[forbidden]).status == status
+
+
+@pytest.mark.parametrize(
+    ("required", "action", "status"),
+    [
+        ("loadBalancerSourceRanges", "Set the Service's loadBalancerSourceRanges.", "pass"),
+        ("loadBalancerSourceRanges", "Enable authorized networks.", "fail"),
+        # A key name of the stored finding is not its text.
+        ("action", "Enable authorized networks.", "fail"),
+    ],
+    ids=["held", "missing", "the-key-action"],
+)
+def test_required_text_is_searched_in_the_finding_it_names(root, required, action, status):
+    _store_finding(root, action=action, note=f"{UPDATE} seeded-c {ENABLE} {RANGES}=<ranges>")
+    result = _verify_finding(required_text=[required])
+    assert result.status == status
+    if status == "fail":
+        assert "does not hold" in result.reason
+
+
+def test_an_empty_required_text_entry_is_refused_at_load():
+    with pytest.raises(ValueError, match="empty entry"):
+        _verify_finding(required_text=["loadBalancerSourceRanges", ""])
 
 
 def test_a_run_that_did_not_file_the_finding_fails(root):

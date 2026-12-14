@@ -18,6 +18,7 @@ package webhook
 
 import (
 	"context"
+	goerrors "errors"
 	"fmt"
 	"path"
 	"regexp"
@@ -25,6 +26,7 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -194,7 +196,51 @@ func (v *PlatformAgentCustomValidator) ValidateCreate(ctx context.Context, platf
 func (v *PlatformAgentCustomValidator) ValidateUpdate(ctx context.Context, oldObj, platformAgent *agentv1alpha1.PlatformAgent) (admission.Warnings, error) {
 	platformagentlog.Info("validating PlatformAgent update", "name", platformAgent.Name)
 
-	return v.validatePlatformAgent(ctx, oldObj, platformAgent)
+	warnings, err := v.validatePlatformAgent(ctx, oldObj, platformAgent)
+	if err == nil || !specUnchanged(ctx, oldObj, platformAgent) {
+		return warnings, err
+	}
+	// An update that leaves the spec as it is stored, such as the operator's
+	// own finalizer add or an annotation, is admitted when every refusal is on
+	// an entry the render leaves out of the Pod anyway
+	// (controller.RenderLeavesOut). Refusing it would only keep the finalizer
+	// off, and the reconcile stopped before the render wrote the condition
+	// that names the entry (gke-labs/kube-agents#9279). Any other refusal
+	// still refuses: its entry, or the cluster state it reads, is held at
+	// admission alone. A change to the spec is checked in full.
+	var invalid *apierrors.StatusError
+	if !goerrors.As(err, &invalid) || !apierrors.IsInvalid(err) || invalid.ErrStatus.Details == nil {
+		return warnings, err
+	}
+	kept := make([]string, 0, len(invalid.ErrStatus.Details.Causes))
+	for _, cause := range invalid.ErrStatus.Details.Causes {
+		if !controller.RenderLeavesOut(platformAgent, cause.Field) {
+			return warnings, err
+		}
+		kept = append(kept, fmt.Sprintf(unchangedSpecKeptFmt, cause.Field, cause.Message))
+	}
+	return append(warnings, kept...), nil
+}
+
+// unchangedSpecKeptFmt is the warning for each refusal an update with an
+// unchanged spec is admitted with: the field, then the refusal's message.
+const unchangedSpecKeptFmt = "%s: %s. The stored spec already has this entry, and the operator leaves it out of the Pod; " +
+	"this update leaves the spec as it is, so it is admitted, and a change to the spec is refused until it is fixed"
+
+// specUnchanged says whether platformAgent's spec is the stored one's, as the
+// defaulter leaves each. The defaulter runs on every update before this
+// webhook, so the incoming spec carries its defaults even when the stored
+// one, written while the webhook was off or before a default existed, does
+// not; comparing the raw stored spec would call such an update a change.
+func specUnchanged(ctx context.Context, oldObj, platformAgent *agentv1alpha1.PlatformAgent) bool {
+	if oldObj == nil {
+		return false
+	}
+	stored := oldObj.DeepCopy()
+	if err := (&PlatformAgentCustomDefaulter{}).Default(ctx, stored); err != nil {
+		return false
+	}
+	return equality.Semantic.DeepEqual(stored.Spec, platformAgent.Spec)
 }
 
 // validatePlatformAgent checks platformAgent. oldObj is the stored object on an
@@ -259,6 +305,9 @@ func (v *PlatformAgentCustomValidator) validatePlatformAgent(ctx context.Context
 			allErrs = append(allErrs, initMountErrs...)
 			warnings = append(warnings, initMountWarnings...)
 			allErrs = append(allErrs, validateForgeCredentialContainerEnv(platformAgent.Spec.Deployment.InitContainers[i], platformAgent.Spec.Integration, initPath)...)
+			nameErrs, nameWarnings := validateOperatorContainerName(oldObj, initContainersOf, platformAgent.Spec.Deployment.InitContainers[i].Name, initPath.Child("name"))
+			allErrs = append(allErrs, nameErrs...)
+			warnings = append(warnings, nameWarnings...)
 		}
 
 		// 2c. Validate Sidecars security context
@@ -271,6 +320,9 @@ func (v *PlatformAgentCustomValidator) validatePlatformAgent(ctx context.Context
 			allErrs = append(allErrs, sidecarMountErrs...)
 			warnings = append(warnings, sidecarMountWarnings...)
 			allErrs = append(allErrs, validateForgeCredentialContainerEnv(platformAgent.Spec.Deployment.Sidecars[i], platformAgent.Spec.Integration, sidecarPath)...)
+			nameErrs, nameWarnings := validateOperatorContainerName(oldObj, sidecarsOf, sidecar.Name, sidecarPath.Child("name"))
+			allErrs = append(allErrs, nameErrs...)
+			warnings = append(warnings, nameWarnings...)
 		}
 
 		// 2d. Validate ExtraVolumes & SidecarVolumes (hostPath forbidden)
@@ -297,6 +349,55 @@ func (v *PlatformAgentCustomValidator) validatePlatformAgent(ctx context.Context
 			allErrs = append(allErrs, validateBusCredentialSource(vol, platformAgent.Name, depPath.Child("sidecarVolumes").Index(i))...)
 			allErrs = append(allErrs, validateInferenceKeySource(vol, platformAgent.Name, depPath.Child("sidecarVolumes").Index(i))...)
 			allErrs = append(allErrs, validateForgeCredentialSource(vol, platformAgent.Spec.Integration, depPath.Child("sidecarVolumes").Index(i))...)
+		}
+
+		// 2db. Storages: each renders a volume named <name>-vol into the agent
+		// Pod, which can land on an operator volume's name or not be a valid
+		// volume name at all; either is a Deployment the API server refuses
+		// (#9045). Its claim takes the bare name, which a trailing '-' makes a
+		// claim the API server refuses (#9034). The render leaves such a
+		// storage out as well. No ratchet: a stored one never applied, except
+		// one named after an operator volume that a release up to 0.29.0 did
+		// not render yet (see controller.StorageDropped); after a one-step
+		// upgrade from there, an update that changes the spec is refused
+		// until it is renamed (an unchanged spec is admitted with a warning).
+		for i, st := range platformAgent.Spec.Deployment.Storages {
+			allErrs = append(allErrs, validateStorageVolumeName(platformAgent, st.Name, depPath.Child("storages").Index(i).Child("name"))...)
+		}
+
+		// 2dc. A volume source may not name a claim the operator or the chart
+		// manages for another component: a persistentVolumeClaim volume on
+		// either list, or a storage, whose claim is its name. One the stored
+		// object already had is admitted with a warning, since it may have
+		// mounted before; the render leaves it out either way.
+		var storedExtraClaims, storedSidecarClaims, storedStorages map[string]bool
+		if oldObj != nil && oldObj.Spec.Deployment != nil {
+			storedExtraClaims = volumeClaimNames(oldObj.Spec.Deployment.ExtraVolumes)
+			storedSidecarClaims = volumeClaimNames(oldObj.Spec.Deployment.SidecarVolumes)
+			storedStorages = storageNames(oldObj.Spec.Deployment.Storages)
+		}
+		for _, list := range []struct {
+			field   string
+			volumes []corev1.Volume
+			stored  map[string]bool
+		}{
+			{"extraVolumes", platformAgent.Spec.Deployment.ExtraVolumes, storedExtraClaims},
+			{"sidecarVolumes", platformAgent.Spec.Deployment.SidecarVolumes, storedSidecarClaims},
+		} {
+			for i, vol := range list.volumes {
+				if vol.PersistentVolumeClaim == nil {
+					continue
+				}
+				errs, warns := validateManagedClaim(platformAgent.Name, vol.PersistentVolumeClaim.ClaimName, list.stored,
+					depPath.Child(list.field).Index(i).Child("persistentVolumeClaim", "claimName"))
+				allErrs = append(allErrs, errs...)
+				warnings = append(warnings, warns...)
+			}
+		}
+		for i, st := range platformAgent.Spec.Deployment.Storages {
+			errs, warns := validateManagedClaim(platformAgent.Name, st.Name, storedStorages, depPath.Child("storages").Index(i).Child("name"))
+			allErrs = append(allErrs, errs...)
+			warnings = append(warnings, warns...)
 		}
 
 		// 2da. The fifth user-authored mount surface. Unlike the four above it
@@ -654,6 +755,58 @@ func storedContainerMountNames(oldObj *agentv1alpha1.PlatformAgent, list int, na
 	return nil
 }
 
+// operatorContainerNameMsg is the refusal for a CR container under one of the
+// operator's container names in the agent Pod.
+const operatorContainerNameMsg = "the operator renders a container of this name into the agent Pod, and a Pod " +
+	"may not have two containers of one name; rename it"
+
+// operatorContainerNameKeptFmt is the warning an update gets for such a
+// container the stored object already had.
+const operatorContainerNameKeptFmt = "%s: the operator renders a container named %q into the agent Pod; the stored " +
+	"object already has this entry, so this update is admitted, but the operator leaves the entry out of the Pod " +
+	"(ContainersDropped names it). Rename it to clear this warning"
+
+// validateOperatorContainerName refuses an initContainers or sidecars entry
+// under one of the operator's fixed container names in the agent Pod
+// (controller.OperatorContainerNameReserved, #9120): two containers of one
+// name is a Deployment the API server refuses. A sidecar named hermes-bridge
+// is a declared bridge and is not refused.
+//
+// Ratcheted: an entry under that name the stored object already has on the
+// same list is admitted with a warning, and the render leaves it out. The
+// ratchet is the same for every name, whether or not an older release
+// rendered that container, so this check never blocks an update to a
+// PlatformAgent that already carries the entry. A staging container name, stage-<plugin>, is not refused here: it
+// depends on which plugins attach and on the cluster, which the webhook does
+// not see, so only the render drops it.
+func validateOperatorContainerName(oldObj *agentv1alpha1.PlatformAgent, list int, name string, fldPath *field.Path) (field.ErrorList, admission.Warnings) {
+	if !controller.OperatorContainerNameReserved(name, list == sidecarsOf) {
+		return nil, nil
+	}
+	if storedContainerNamed(oldObj, list, name) {
+		return nil, admission.Warnings{fmt.Sprintf(operatorContainerNameKeptFmt, fldPath.String(), name)}
+	}
+	return field.ErrorList{field.Invalid(fldPath, name, operatorContainerNameMsg)}, nil
+}
+
+// storedContainerNamed reports whether the stored object has a container of
+// this name on that list: false on a create.
+func storedContainerNamed(oldObj *agentv1alpha1.PlatformAgent, list int, name string) bool {
+	if oldObj == nil || oldObj.Spec.Deployment == nil {
+		return false
+	}
+	containers := oldObj.Spec.Deployment.InitContainers
+	if list == sidecarsOf {
+		containers = oldObj.Spec.Deployment.Sidecars
+	}
+	for _, c := range containers {
+		if c.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
 // volumeMountNames is the set of volume names a mount list names.
 func volumeMountNames(mounts []corev1.VolumeMount) map[string]bool {
 	names := make(map[string]bool, len(mounts))
@@ -685,6 +838,31 @@ func validateReservedVolumeName(agent *agentv1alpha1.PlatformAgent, name string,
 		path, fmt.Sprintf("volume name %q is reserved by the operator", name),
 	)}
 }
+
+// validateStorageVolumeName refuses a storage whose volume,
+// controller.StorageVolumeName, is an operator volume of the agent Pod or not
+// a valid volume name. See controller.StorageDropped.
+func validateStorageVolumeName(agent *agentv1alpha1.PlatformAgent, name string, path *field.Path) field.ErrorList {
+	volume := controller.StorageVolumeName(name)
+	switch {
+	case controller.StorageVolumeNameInvalid(name):
+		return field.ErrorList{field.Invalid(path, name, fmt.Sprintf(storageVolumeNameInvalidFmt, volume))}
+	case controller.StorageClaimNameInvalid(name):
+		return field.ErrorList{field.Invalid(path, name, storageClaimNameInvalidMsg)}
+	case controller.StorageVolumeNameCollides(agent, name):
+		return field.ErrorList{field.Forbidden(path, fmt.Sprintf(storageVolumeNameReservedFmt, volume))}
+	}
+	return nil
+}
+
+// The refusals validateStorageVolumeName gives.
+const (
+	storageVolumeNameReservedFmt = "this storage renders the volume %q, a name the operator renders into the agent Pod; " +
+		"two volumes of one name are refused, so rename the storage"
+	storageVolumeNameInvalidFmt = "this storage renders the volume %q, which is not a valid volume name: lowercase " +
+		"letters, digits and '-', starting with a letter or digit, at most 63 characters, so a storage name of at most 59"
+	storageClaimNameInvalidMsg = "this storage's claim is named after it, and a claim name must end with a letter or digit"
+)
 
 // reservedCAMountPathFmt is the refusal for a user mount at the bus CA
 // bundle's path, on extraVolumeMounts or storages.
@@ -849,6 +1027,52 @@ func validateBusCredentialSource(vol corev1.Volume, agentName string, path *fiel
 		}
 	}
 	return errs
+}
+
+// managedClaimForbiddenFmt and managedClaimStoredWarningFmt are the
+// refusal of a new volume source naming a claim the operator or the chart
+// manages for another component, and the warning for one the stored object
+// already had.
+const (
+	managedClaimForbiddenFmt = "claim %q is managed by the operator or the chart for another component; a PlatformAgent " +
+		"volume source may not name it (the agent's own claims, %s and %s, are allowed)"
+	managedClaimStoredWarningFmt = "%s: claim %q is managed by the operator or the chart for another component; the " +
+		"operator no longer mounts it into the agent Pod. Remove the entry"
+)
+
+// validateManagedClaim refuses claim at path when it is a managed claim
+// (agentv1alpha1.ManagedClaimName) that stored does not hold, and warns when
+// it does.
+func validateManagedClaim(agentName, claim string, stored map[string]bool, path *field.Path) (field.ErrorList, admission.Warnings) {
+	if !agentv1alpha1.ManagedClaimName(agentName, claim) {
+		return nil, nil
+	}
+	if stored[claim] {
+		return nil, admission.Warnings{fmt.Sprintf(managedClaimStoredWarningFmt, path.String(), claim)}
+	}
+	return field.ErrorList{field.Forbidden(path, fmt.Sprintf(managedClaimForbiddenFmt, claim,
+		agentName+agentv1alpha1.AgentDataClaimSuffix, agentv1alpha1.SystemMetadataClaimName))}, nil
+}
+
+// volumeClaimNames is the set of claims the persistentVolumeClaim volumes in
+// vols name.
+func volumeClaimNames(vols []corev1.Volume) map[string]bool {
+	names := map[string]bool{}
+	for _, v := range vols {
+		if v.PersistentVolumeClaim != nil {
+			names[v.PersistentVolumeClaim.ClaimName] = true
+		}
+	}
+	return names
+}
+
+// storageNames is the set of the storages' names, which are their claims'.
+func storageNames(storages []agentv1alpha1.StorageSpec) map[string]bool {
+	names := map[string]bool{}
+	for _, st := range storages {
+		names[st.Name] = true
+	}
+	return names
 }
 
 // validateInferenceKeySource refuses a user-supplied volume that mounts one

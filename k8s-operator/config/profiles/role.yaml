@@ -69,6 +69,7 @@ rules:
     resources:
       - agentschedules
       - dispatchjobtemplates
+      - schedulerunners
     verbs:
       - create
       - delete

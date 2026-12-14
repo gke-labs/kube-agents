@@ -32,6 +32,7 @@ Custom resources in the `kubeagents.x-k8s.io/v1alpha1` API group:
 - **`Tier`** — names what a task may do at a tier. The operator renders every `Tier` into the tiers file the capability verifier, the gateway and the auth callout load, and an `AgentProfile` lists the tiers it runs at in `allowedTiers`; the PlatformAgent's `spec.tiers.membership` maps people to them. See [Tier CRD](/kube-agents/operator/tier-crd/).
 - **`AgentSchedule`** — runs a prompt, or a built-in schedule's helper script, on an `AgentProfile` on a cron schedule, each run an `Unattended` task. On by default (`operator.agentSchedules.enabled`); the one built-in schedule, the compliance-audit canary, renders only where the fleet-audit profile is enabled, and a user schedule doesn't fire yet. See [AgentSchedule CRD](/kube-agents/operator/agentschedule-crd/).
 - **`TeamBinding`** — lists the people of a team, and the team's namespaces on its clusters. Nothing reads it yet. See [TeamBinding CRD](/kube-agents/operator/teambinding-crd/).
+- **`ScheduleRunners`** — the operator's list, in each namespace with a PlatformAgent, of the gateways that may run a person's schedule now. The operator writes it; nothing else may. See [ScheduleRunners CRD](/kube-agents/operator/schedulerunners-crd/).
 
 The controller reconciles a `PlatformAgent` into:
 
@@ -104,6 +105,10 @@ configurations ahead of the cert-manager `Certificate` and the CR in the same re
 why the default is `Ignore` at all. Setting it to `Fail` is supported and documented (see the
 [chart README](https://github.com/gke-labs/kube-agents/blob/main/charts/kube-agents/README.md)).
 Controls that must hold regardless are enforced in the render as well as at admission.
+
+**An update that leaves the spec as it is stored can be admitted over an entry the operator leaves out.** The operator leaves some entries out of the agent Pod whatever admission did. They are a `hostPath` volume, a storage whose volume or claim name the API server would refuse, and an environment variable under a sensitive name. So is a volume under one of the gateway Pod's own volume names, except `a2a-bus-token`, `a2a-nats-ca` and `watcher-credential-proxy-token`, which still refuse. The volumes and storages are named in the `VolumesDropped` condition. Such an entry can be stored when the webhook was off or unreachable, or before a release refused it.
+
+An update that leaves the spec unchanged is then admitted with a warning naming each such entry, so labels, annotations, finalizers and the operator's own writes still go through, and `VolumesDropped` still reaches status. Any other refusal still refuses the update, including a second refusal on the same entry, and any change to the spec is checked in full. The spec is compared as the defaulting webhook leaves it, so a stored object that lacks a default still counts as unchanged.
 
 **The webhook server listens on port `10250`, not Kubebuilder's usual `9443`.** GKE creates one
 firewall rule from the control plane to the nodes, and it permits only `tcp:443` and `tcp:10250`. The

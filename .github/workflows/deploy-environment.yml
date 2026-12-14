@@ -422,6 +422,7 @@ jobs:
           # Unset takes install.sh's default, which is on. Here so that a rebuilt
           # environment can decline it, matching what the reconcile path reads.
           ENABLE_DRIFT_DETECTOR: ${{ vars.ENABLE_DRIFT_DETECTOR }}
+          LITELLM_REDACTION_ENABLED: ${{ vars.LITELLM_REDACTION_ENABLED }}
           # Likewise on: a vertex_ai install manages the serving project unless
           # this says false.
           VERTEX_MANAGE_SERVING_PROJECT: ${{ vars.VERTEX_MANAGE_SERVING_PROJECT }}

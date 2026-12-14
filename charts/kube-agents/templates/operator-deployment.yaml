@@ -32,6 +32,9 @@ spec:
       {{- with (include "kube-agents.topologySpreadConstraints" (dict "enabled" (.Values.operator.topologySpread | default dict).enabled "replicas" .Values.operator.replicaCount "selectorLabels" (include "kube-agents.operatorSelectorLabels" .))) }}
       {{- . | nindent 6 }}
       {{- end }}
+      {{- with (include "kube-agents.podScheduling" .Values.operator) }}
+      {{- . | nindent 6 }}
+      {{- end }}
       serviceAccountName: {{ .Release.Name }}-operator-sa
       {{- with (include "kube-agents.imagePullSecrets" .) }}
       {{- . | nindent 6 }}
@@ -182,12 +185,12 @@ spec:
               value: "{{ include "kube-agents.imageRepository" (dict "repository" ($bridgeImage.repository | default "ghcr.io/gke-labs/kube-agents/hermes-bridge") "registry" (include "kube-agents.imageRegistry" .)) }}:{{ $bridgeImage.tag | default .Chart.AppVersion }}"
             {{- end }}
             - name: FLUENT_BIT_IMAGE
-              value: "{{ include "kube-agents.imageRepository" (dict "repository" .Values.fluentBit.image.repository "registry" (include "kube-agents.thirdPartyImageRegistry" .)) }}:{{ .Values.fluentBit.image.tag }}"
+              value: "{{ include "kube-agents.thirdPartyImage" (dict "repository" .Values.fluentBit.image.repository "tag" .Values.fluentBit.image.tag "root" .) }}"
             {{- /* The A2A NATS bus's four third-party images, which the
                    operator renders for every install and which, like
                    FLUENT_BIT_IMAGE, follow global.thirdPartyImageRegistry.
-                   Rendered through kube-agents.thirdPartyImage rather than
-                   imageRepository because all four are pinned by digest
+                   Rendered through kube-agents.thirdPartyImage, as
+                   FLUENT_BIT_IMAGE is, because each is pinned by digest
                    as well as tag: unmirrored, the operator pulls the full pin;
                    mirrored, it pulls <prefix>/<name>:<tag>, the copy `make
                    mirror-images` writes. Always set, so the operator never falls

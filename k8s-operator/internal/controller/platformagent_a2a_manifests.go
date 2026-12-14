@@ -131,7 +131,14 @@ const (
 	// a2aScheduleThreadsBucket is lib.ScheduleThreadsBucket: each
 	// schedule's home-channel thread for a UTC day, the gateway's alone.
 	a2aScheduleThreadsBucket = "SCHEDULE_THREADS"
-	a2aKVStreamPrefix        = "KV_"
+	// a2aNotifyThreadsBucket is lib.NotifyThreadsBucket: the home-channel
+	// threads the gateway opened with a keyed notify post, its alone.
+	a2aNotifyThreadsBucket = "NOTIFY_THREADS"
+	// a2aScheduleProposalsBucket is lib.ScheduleProposalsBucket: a schedule
+	// change awaiting the confirm of the person who asked, the gateway's
+	// alone.
+	a2aScheduleProposalsBucket = "SCHEDULE_PROPOSALS"
+	a2aKVStreamPrefix          = "KV_"
 
 	// a2aProfileSubmitStream holds the profiles' submissions, every subject
 	// under a2aProfileSubmitPrefix (lib.ProfileSubmitStream and
@@ -1784,6 +1791,29 @@ func a2aInjectNotifyImportLines() string {
 	return b.String()
 }
 
+// a2aMemoryProjectExportLines is APP's export of the project memory query to
+// TRUSTED as a service, and a2aMemoryProjectImportLines is TRUSTED's import
+// of it, both under A2A_CURATOR alone (no curator, nobody answers), ""
+// otherwise. A service, not a stream: the requester's reply subject is
+// minted per request by the server in APP (a2aServiceReplySubjects), so
+// nothing in APP holds a grant on a TRUSTED subject. It is APP's only service
+// export, which is what keeps every _R_ reply in APP the project query's.
+// Inert until a TRUSTED user may publish the subject: the gateway's grant
+// renders only when a planner is named too (gatewayAsksProjectMemory).
+func a2aMemoryProjectExportLines() string {
+	if !a2aCuratorEnabled() {
+		return ""
+	}
+	return fmt.Sprintf("      { service: %q, accounts: [ TRUSTED ] }\n", a2aMemoryProjectSubject)
+}
+
+func a2aMemoryProjectImportLines() string {
+	if !a2aCuratorEnabled() {
+		return ""
+	}
+	return fmt.Sprintf("      { service: { account: APP, subject: %q } }\n", a2aMemoryProjectSubject)
+}
+
 // a2aTargetAllowlistEnv renders the CR's Chat, Slack and, where the gateway
 // serves Teams, Teams allowlists for the gateway. An absent list, or
 // the allow-all spelling allowAllUsers accepts (for Teams, the CRD's explicit
@@ -2372,7 +2402,7 @@ var a2aProvisionedStreams = []string{
 	"TASKS", "DIRECTORY", "TOPICS-STATE", "TOPICS-JOURNAL",
 	"KV_runtime-state", "KV_session-state", "KV_cap", "KV_feedback", "KV_people",
 	"KV_PROFILE_LEASES", "PROFILE_SUBMITS", "DISPATCH_STOPS", "KV_SCHEDULED_REPORTS",
-	"KV_SCHEDULE_THREADS",
+	"KV_SCHEDULE_THREADS", "KV_NOTIFY_THREADS", "KV_SCHEDULE_PROPOSALS",
 }
 
 // a2aSeedJetStreamGrants is seed's publish allow-list for the JetStream API,
@@ -2656,6 +2686,17 @@ func a2aAgentJetStreamGrants() []string {
 //     the thread's update and a failed claim's delete are publishes on
 //     $KV.SCHEDULE_THREADS.>.
 //
+//   - KV_NOTIFY_THREADS, the home-channel threads the gateway opened with a
+//     keyed notify post (a2a/gateway/notify_threads.go): the same two verbs,
+//     STREAM.INFO to bind it and DIRECT.GET for a thread's entry. The
+//     record's put is a publish on $KV.NOTIFY_THREADS.>.
+//
+//   - KV_SCHEDULE_PROPOSALS, a schedule change awaiting the confirm of the
+//     person who asked: the same two verbs, STREAM.INFO to bind it and
+//     DIRECT.GET for one entry. Its writes are publishes on
+//     $KV.SCHEDULE_PROPOSALS.>. No consumer verb: an entry is read by its
+//     key, and the bucket's max age clears old ones.
+//
 // Reads go through DIRECT.GET and not STREAM.MSG.GET because every stream the
 // provision script creates has allow_direct set: the script says
 // --allow-direct on each `stream add`, and a KV bucket always has it. nats.go
@@ -2740,6 +2781,8 @@ func a2aGatewayJetStreamGrants() []string {
 	kvPeople := a2aKVStreamPrefix + a2aPeopleBucket
 	kvScheduledReports := a2aKVStreamPrefix + a2aScheduledReportsBucket
 	kvScheduleThreads := a2aKVStreamPrefix + a2aScheduleThreadsBucket
+	kvNotifyThreads := a2aKVStreamPrefix + a2aNotifyThreadsBucket
+	kvScheduleProposals := a2aKVStreamPrefix + a2aScheduleProposalsBucket
 	return []string{
 		"$JS.API.STREAM.INFO." + a2aTasksStream,
 		"$JS.API.CONSUMER.CREATE." + a2aTasksStream + ".>",
@@ -2764,6 +2807,10 @@ func a2aGatewayJetStreamGrants() []string {
 		"$JS.API.DIRECT.GET." + kvScheduledReports + ".>",
 		"$JS.API.STREAM.INFO." + kvScheduleThreads,
 		"$JS.API.DIRECT.GET." + kvScheduleThreads + ".>",
+		"$JS.API.STREAM.INFO." + kvNotifyThreads,
+		"$JS.API.DIRECT.GET." + kvNotifyThreads + ".>",
+		"$JS.API.STREAM.INFO." + kvScheduleProposals,
+		"$JS.API.DIRECT.GET." + kvScheduleProposals + ".>",
 	}
 }
 
@@ -3080,7 +3127,7 @@ accounts {
       { stream: { account: APP, subject: "chat.notify.slack" } }
       { stream: { account: APP, subject: "chat.notify.teams" } }
       { stream: { account: APP, subject: "chat.notify.console" } }
-` + a2aInjectNotifyImportLines() + `      { stream: { account: APP, subject: "chat.board.reply.gateway.>" } }
+` + a2aInjectNotifyImportLines() + a2aMemoryProjectImportLines() + `      { stream: { account: APP, subject: "chat.board.reply.gateway.>" } }
       { stream: { account: APP, subject: "chat.incident.reply.gateway.>" } }
     ]
     users [
@@ -3120,7 +3167,7 @@ accounts {
       { stream: "chat.notify.slack", accounts: [ TRUSTED ] }
       { stream: "chat.notify.teams", accounts: [ TRUSTED ] }
       { stream: "chat.notify.console", accounts: [ TRUSTED ] }
-` + a2aInjectNotifyExportLines() + `      { stream: "chat.board.reply.gateway.>", accounts: [ TRUSTED ] }
+` + a2aInjectNotifyExportLines() + a2aMemoryProjectExportLines() + `      { stream: "chat.board.reply.gateway.>", accounts: [ TRUSTED ] }
       { stream: "chat.incident.reply.gateway.>", accounts: [ TRUSTED ] }
     ]
     imports [
@@ -4594,6 +4641,20 @@ $NATS kv info SCHEDULED_REPORTS >/dev/null 2>&1 || $NATS kv add SCHEDULED_REPORT
 # it. An entry is a few hundred bytes: 8MiB holds tens of thousands, and a
 # value is capped at 4KiB.
 $NATS kv info SCHEDULE_THREADS >/dev/null 2>&1 || $NATS kv add SCHEDULE_THREADS --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=8388608 --max-value-size=4096 --ttl=48h
+
+# NOTIFY_THREADS: the home-channel threads the gateway opened with a keyed
+# chat.notify post (an alert's), keyed <platform>.<hash of chat and thread>
+# (a2a/gateway/notify_threads.go). Written and read only by the gateway: a
+# thread delivery must name a thread on it. History 1; a 7-day max age
+# outlives an alert's triage and its replies. An entry is a few hundred
+# bytes: 8MiB holds tens of thousands, and a value is capped at 1KiB.
+$NATS kv info NOTIFY_THREADS >/dev/null 2>&1 || $NATS kv add NOTIFY_THREADS --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=8388608 --max-value-size=1024 --ttl=168h
+# SCHEDULE_PROPOSALS: a schedule change awaiting the confirm of the person
+# who asked for it, written and read only by the gateway, so a failover keeps
+# a pending confirm. History 1; the 1h max age clears an entry after that. An
+# entry holds the whole proposed schedule: a value is capped at 64KiB, and
+# 8MiB holds over a hundred at that cap.
+$NATS kv info SCHEDULE_PROPOSALS >/dev/null 2>&1 || $NATS kv add SCHEDULE_PROPOSALS --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=8388608 --max-value-size=65536 --ttl=1h
 
 # PROFILE_SUBMITS: new tasks for AgentProfiles, one subject per task
 # (a2a.submit.<profile>.<tier>.<kind>.<task>), published by the gateway and
@@ -6775,7 +6836,7 @@ func a2aBridgeEnvFromUnread(agent *agentv1alpha1.PlatformAgent) bool {
 	if agent == nil || agent.Spec.Deployment == nil {
 		return false
 	}
-	for _, c := range agent.Spec.Deployment.Sidecars {
+	for _, c := range keptCRSidecars(agent) {
 		if len(c.EnvFrom) == 0 {
 			continue
 		}
@@ -8328,6 +8389,8 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 	}
 	withA2ATiersFile(agent, &dep.Spec.Template.Spec, a2aGatewayContainerName)
 	withA2AProfileNamesFile(agent, &dep.Spec.Template.Spec, a2aGatewayContainerName)
+	// The project memory recall's inputs (project_planner.go), only while it runs.
+	withGatewayProjectRecall(agent, &dep.Spec.Template.Spec, a2aGatewayContainerName)
 	// The session-signing seed (platformagent_a2a_sessionsigningkey.go),
 	// mounted for the gateway alone, which signs session turn credentials
 	// with it behind A2A_MINT_RUN_CLAIMS (a2a/gateway/session_credential.go).
@@ -8521,6 +8584,13 @@ func (r *PlatformAgentReconciler) a2aSessionDNSClusterIPs(ctx context.Context, a
 	return r.ungatedDNSClusterIPs(ctx, agent)
 }
 
+// reconcileA2ANetworkFencesNow is reconcileA2ANetworkFences on a reading it
+// takes itself, for a caller outside reconcileA2AStack's pass (the refusal
+// path): that pass reads once and so must not use this.
+func (r *PlatformAgentReconciler) reconcileA2ANetworkFencesNow(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (gatewayFenced, profileFenced bool, err error) {
+	return r.reconcileA2ANetworkFences(ctx, agent, r.readProfileNamespace(ctx, agent))
+}
+
 // reconcileA2ANetworkFences applies the NetworkPolicies that fence the next
 // stack: the bus's ingress policy, the session pods' egress one, and the
 // capability verifier's, plus the gateway's own fence while the gateway
@@ -8546,7 +8616,12 @@ func (r *PlatformAgentReconciler) a2aSessionDNSClusterIPs(ctx context.Context, a
 // gatewayFenced reports whether this pass applied the gateway's own fence.
 // reconcileA2A reads it so that fence is written once per pass (see the
 // gateway section there); the refusal path has no use for it.
-func (r *PlatformAgentReconciler) reconcileA2ANetworkFences(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (gatewayFenced, profileFenced bool, err error) {
+//
+// It works on a reading of the profile namespace the caller took:
+// reconcileA2AStack's, the one its identity map and dispatcher take too, so
+// profileFenced never says ready on a pass whose profile list was dropped as
+// absent (#9533). Callers outside that pass use reconcileA2ANetworkFencesNow.
+func (r *PlatformAgentReconciler) reconcileA2ANetworkFences(ctx context.Context, agent *agentv1alpha1.PlatformAgent, ns profileNamespaceReading) (gatewayFenced, profileFenced bool, err error) {
 	dnsClusterIPs := r.a2aSessionDNSClusterIPs(ctx, agent)
 	// The profile namespace's fence goes first, and the bus admits that
 	// namespace only once the fence is in place (agentprofile_namespace.go).
@@ -8554,7 +8629,7 @@ func (r *PlatformAgentReconciler) reconcileA2ANetworkFences(ctx context.Context,
 	// a policy there refusing the write) must not cost the agent namespace
 	// its fences: the peer is withheld and the rest are applied before the
 	// error is returned.
-	profileFenced, profileErr := r.reconcileProfileFence(ctx, agent, dnsClusterIPs)
+	profileFenced, profileErr := r.reconcileProfileFenceRead(ctx, agent, dnsClusterIPs, ns)
 	if profileErr != nil {
 		profileFenced = false
 	}
@@ -8647,6 +8722,21 @@ func (r *PlatformAgentReconciler) reconcileA2A(ctx context.Context, agent *agent
 
 func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *agentv1alpha1.PlatformAgent, profileErr *error, homeRec homeChannelRecord) (a2aProvisionState, error) {
 	state := a2aProvisionState{homeRecord: homeRec}
+	// The profile namespace, read once for the whole pass: the identity map,
+	// the fences and the dispatcher all take this answer. Read again later,
+	// a namespace turning ready mid-pass would open the pool gate on a pass
+	// that had already dropped its profiles, and the pool step would delete
+	// every warm pool (gke-labs/kube-agents#9533).
+	profileNS := r.readProfileNamespace(ctx, agent)
+	// Present, any hold window recorded on the dispatch config is over, here
+	// rather than at the dispatcher step so a pass that stops before it still
+	// ends it: a stale start would make a later absence's window short or
+	// nothing. A failed clear is retried by the next present pass.
+	if profileNS.err == nil && profileNS.ready {
+		if err := r.clearProfileNamespaceAbsentSince(ctx, agent); err != nil {
+			logf.FromContext(ctx).Error(err, "ending the dispatch config's absent-namespace hold window")
+		}
+	}
 
 	// First: everything below renders from the server count, and a count
 	// read before this would be last pass's, or the default.
@@ -8719,12 +8809,26 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	// profile's identity on an API-server blip, and the map lives in the
 	// agent's namespace, so the profile-namespace rule (skip and carry on)
 	// doesn't apply to it.
+	// A pass that drops bound profiles this way keeps the dispatch config
+	// listing the admitted ones it listed live (dispatchHold): their absence
+	// is the namespace's, not theirs. The identity map, the bus config and
+	// the dispatcher's grant still drop them; the grant keeps their
+	// supervisor subjects through draining, read against the empty list
+	// below, which names every profile the applied config lists, so it
+	// covers what the held config lists.
+	var dispatchHold dispatchConfigHold
 	if len(profiles) > 0 {
-		ready, err := r.profileNamespaceExists(ctx, agent)
-		if err != nil {
-			return state, fmt.Errorf("failed to read the profile namespace for the identity map: %w", err)
+		if profileNS.err != nil {
+			return state, fmt.Errorf("failed to read the profile namespace for the identity map: %w", profileNS.err)
 		}
-		if !ready {
+		if !profileNS.ready {
+			dispatchHold.absent = true
+			resolved := resolveAgentProfileIdentities(agent, profiles)
+			for _, p := range profiles {
+				if resolved[p.Name].refused == nil {
+					dispatchHold.bound = append(dispatchHold.bound, p)
+				}
+			}
 			profiles = nil
 		}
 	}
@@ -8928,7 +9032,7 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	// disappear with the stack they fence — including the skew freeze, where a
 	// frozen, running bus keeps its ingress policy and the workers on it keep
 	// their egress one.
-	gatewayFenced, profileFenced, err := r.reconcileA2ANetworkFences(ctx, agent)
+	gatewayFenced, profileFenced, err := r.reconcileA2ANetworkFences(ctx, agent, profileNS)
 	var pnErr *profileNamespaceError
 	if goerrors.As(err, &pnErr) {
 		*profileErr = pnErr.err
@@ -9062,7 +9166,7 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	}
 	state.profileSupervisorFormLatch = profileSupervisorForm != ""
 	state.profileSupervisorFormHeldBy = profileSupervisorHeldBy
-	jobMode, dispatcherProfileErr, err := r.reconcileA2ADispatcherWithJobMode(ctx, agent, dispatchable, profileFenced, draining, profileSupervisorForm)
+	jobMode, dispatcherProfileErr, err := r.reconcileA2ADispatcherHolding(ctx, agent, dispatchable, profileFenced, dispatchHold, draining, profileSupervisorForm)
 	state.dispatcherJobMode = jobMode
 	if err != nil {
 		return state, err

@@ -56,11 +56,20 @@ type turnStopResponse struct {
 	Ended       bool `json:"ended"`
 }
 
+// turnNeverStarted reports whether err ended a turn's request before a turn
+// started in Hermes: no attempt reached the server (errNeverConnected), or
+// the server refused each one before the turn started and a cancel or a
+// shutdown ended the wait (errRefusedBeforeTurn). Nothing runs to stop.
+func turnNeverStarted(err error) bool {
+	return errors.Is(err, errNeverConnected) || errors.Is(err, errRefusedBeforeTurn)
+}
+
 // stopCanceledTurn stops the session's running turn in Hermes when a cancel
-// ended this task's request for it. A request that never reached the server
-// started nothing, and a shutdown takes the whole pod's turns with it.
+// ended this task's request for it. A request that started no turn
+// (turnNeverStarted) leaves nothing to stop, and a shutdown takes the whole
+// pod's turns with it.
 func (b *Bridge) stopCanceledTurn(run *taskRun, sessionID string, err error) {
-	if !run.canceled.Load() || b.closing.Load() || errors.Is(err, errNeverConnected) {
+	if !run.canceled.Load() || b.closing.Load() || turnNeverStarted(err) {
 		return
 	}
 	taskID := run.origin.TaskID

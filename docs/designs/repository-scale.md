@@ -1,7 +1,7 @@
 # Repositories at Scale: a Higher Limit and One Forge-Call Budget
 
-**Status:** proposed 2026-12-09. Issue: gke-labs/kube-agents#6363. Nothing in this document is
-built. It extends section 6 of [`version-control-support.md`](version-control-support.md), which
+**Status:** proposed 2026-12-09. Issue: gke-labs/kube-agents#6363. Section 5's budget is built,
+less the parts section 15 lists; nothing else in this document is. It extends section 6 of [`version-control-support.md`](version-control-support.md), which
 owns the `forges` and `repositories` lists, and it changes five statements of
 [`proposal-outcome-readings.md`](proposal-outcome-readings.md), listed in section 6.4.
 
@@ -250,18 +250,20 @@ depends on the credential each is given, which is an open item (section 15).
 
 The quota the forge reports, per quota scope and per resource. The scope is per owner on GitHub and
 per host elsewhere, as `quota_scope` already defines. The resource matters on GitHub, which keeps
-separate quotas for REST, search and GraphQL calls; today only the REST reading is parsed. A forge
+separate quotas for REST, search and GraphQL calls; before the budget, only the REST reading was parsed. A forge
 can also have two limits on the same calls, as gitlab.com has one for the hour and one for the
 minute; the budget keeps a count for each, and a call must fit both. Providers already parse the
 forge's rate-limit headers (`quota_reading`). What changes:
 
 - the reading is kept per quota scope and resource in one place in the broker, updated from every
   answer, instead of per transport;
-- the request path on GitHub starts reporting its reading. Today the CLI transport reports none
-  (`vcs_readings.py`, `_known_quota`), because `gh api` returns the body without the headers, so the
-  broker does not see what the agent's own calls leave. This is a change to that transport;
+- the request path on GitHub starts reporting its reading. Before the budget the CLI transport
+  reported none, because `gh api` printed the body without the headers, so the broker did not see
+  what the agent's own calls left. This is a change to that transport;
 - where a forge reports no quota at all, the broker counts against a configured calls-per-hour
-  figure with a conservative default, as the readings sweep's hourly cap is today.
+  figure with a conservative default, as the readings sweep's hourly cap is today:
+  `KUBEAGENTS_FORGE_CALLS_PER_HOUR` in `spec.deployment.env`, read when the broker starts, 1,000
+  when unset.
 
 ### Which job is asking
 
@@ -706,8 +708,8 @@ Metrics, on the broker's existing endpoint, with closed label sets:
 
 - forge calls by job priority and provider, so the spend of each priority is a rate an operator can
   chart;
-- the quota last reported per provider, limit and remaining: where a provider has several quota
-  scopes, the one with the least remaining;
+- each quota last reported, limit and remaining, by provider and by which of its quotas
+  (`resource`): where a quota has several scopes, the one with the least remaining;
 - calls held for budget, by job priority;
 - for each job that walks the list, its lag;
 - the age of the oldest entry in the shared listing;
@@ -917,14 +919,41 @@ and the build pull request that depends on one settles it and reports the result
 
 ### Code and choices not yet settled
 
-- The change to the CLI transport that lets the GitHub request path report its quota reading, and
-  the parsing of GitHub's search and GraphQL readings.
 - Where the kept folder lives so that no agent tool can write it, or the move of the kept copies
   into the broker.
 - How large the kept folder gets at 800 repositories, in particular for repositories with no
   intent file, whose whole tree the search reads today.
-- The exact metric names and label sets, in the style of the existing `kubeagents_vcs_*` series.
+- The exact metric names and label sets of the lag, listing-age and incident-count series
+  (section 9), in the style of the existing `kubeagents_vcs_*` series.
 - `post_merge_check.py` and `chat_delivery_watch.py` were not traced for per-repository loops.
+
+### What the budget does not do until a job is moved onto it
+
+The budget of section 5 is built first and on its own (`agents/platform/scripts/forge_budget.py`):
+it counts every call, keeps the forge's reading per quota scope and resource, and holds a named
+job. The request path on GitHub reports its reading: `gh api --include` prints the answer's headers
+before the body, and the CLI transport reads the quota from them and hands on the body alone. These
+parts of section 5 come with the work that moves a job onto it:
+
+- No caller names its job, the broker's readings sweep included. Every call is priority 1, so
+  nothing is held and the held series stays at 0. Each job names itself in the change that moves it.
+- The budget keeps one count and one window for each quota. A second limit on the same calls, as
+  gitlab.com's minute beside its hour, is not kept. Every window is an hour except GitHub's search
+  quota, which is a minute. GitLab's window is set before the first job is named there.
+- A call is placed on a quota by its route before it is sent: search and GraphQL on GitHub, the
+  main quota everywhere else. A route GitHub counts in a quota of its own that the provider does not
+  name (code search, for one) is admitted against the main quota; its answer is not kept, because
+  a reading is kept only under a quota name the provider declares.
+- `KUBEAGENTS_FORGE_CALLS_PER_HOUR` is read once, when the broker starts, and is one figure for
+  every forge that reports no quota. A value that is not a whole number from 1 to 1,000,000 is
+  logged once and the default of 1,000 is used.
+- A refusal by the forge holds until the reset only when the forge reported nothing left. With
+  calls left, which is how GitHub's secondary limits refuse, it holds for the growing wait.
+- Nothing reads the marker of a broker hold. The scan gate and the readings sweep would treat a
+  hold as the forge's refusal, with the chat notice and the rate-limited connection state section 5
+  rules out, so each learns the marker in the change that names its job.
+- A hold says when one call is earned. A request that makes several forge calls can be held again
+  part of the way through, with its earlier calls sent.
 
 ## 16. Relation to the project set
 

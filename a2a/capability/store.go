@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -108,7 +109,15 @@ func checkMinted(m *jetstream.RawStreamMsg, key string, revision uint64) error {
 // not through jetstream.KeyValue, because a KV entry exposes no headers and
 // checkMinted needs them. The grants are the same: STREAM.INFO to bind, and
 // DIRECT.GET or STREAM.MSG.GET to read by sequence.
-type streamStore struct{ stream jetstream.Stream }
+type streamStore struct {
+	stream jetstream.Stream
+	nc     *nats.Conn
+}
+
+// errStoreConnDropped marks a GetRevision attempt aborted because the
+// underlying NATS connection dropped or reconnected while the request was in
+// flight.
+var errStoreConnDropped = errors.New("capability store connection dropped mid-request")
 
 // NewStore binds the bucket for reading. Only the verification service calls
 // this; a broker that did would be refused by the server at the first get.
@@ -117,7 +126,7 @@ func NewStore(ctx context.Context, js jetstream.JetStream) (Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("bind %s bucket: %w", Bucket, err)
 	}
-	return streamStore{stream: st}, nil
+	return streamStore{stream: st, nc: js.Conn()}, nil
 }
 
 func (s streamStore) GetRevision(ctx context.Context, key string, revision uint64) ([]byte, error) {
@@ -125,9 +134,7 @@ func (s streamStore) GetRevision(ctx context.Context, key string, revision uint6
 	defer cancel()
 	backoff := reachBackoffInitial
 	for {
-		attemptCtx, cancelAttempt := context.WithTimeout(ctx, storeGetAttemptTimeout)
-		m, err := s.stream.GetMsg(attemptCtx, revision)
-		cancelAttempt()
+		m, err := s.getRevisionAttempt(ctx, revision)
 		switch {
 		case err == nil:
 			// The sequence is the revision; the subject must be the key's,
@@ -142,7 +149,7 @@ func (s streamStore) GetRevision(ctx context.Context, key string, revision uint6
 			return m.Data, nil
 		case errors.Is(err, jetstream.ErrMsgNotFound):
 			return nil, ErrNotFound
-		case !isTransientStoreErr(err) || ctx.Err() != nil:
+		case !isTransientStoreErr(err) || (s.nc != nil && s.nc.IsClosed()) || ctx.Err() != nil:
 			return nil, err
 		}
 		select {
@@ -154,11 +161,76 @@ func (s streamStore) GetRevision(ctx context.Context, key string, revision uint6
 	}
 }
 
+func (s streamStore) getRevisionAttempt(ctx context.Context, revision uint64) (*jetstream.RawStreamMsg, error) {
+	if s.nc != nil && s.nc.IsClosed() {
+		return nil, nats.ErrConnectionClosed
+	}
+	if s.nc != nil && !s.nc.IsConnected() {
+		tick := time.NewTicker(askConnPoll)
+		defer tick.Stop()
+		for !s.nc.IsConnected() {
+			if s.nc.IsClosed() {
+				return nil, nats.ErrConnectionClosed
+			}
+			select {
+			case <-ctx.Done():
+				return nil, errStoreConnDropped
+			case <-tick.C:
+			}
+		}
+	}
+	attemptCtx, cancelAttempt := context.WithTimeout(ctx, storeGetAttemptTimeout)
+	defer cancelAttempt()
+	stopWatch, dropped := watchConnDrop(attemptCtx, s.nc, cancelAttempt)
+	defer stopWatch()
+	m, err := s.stream.GetMsg(attemptCtx, revision)
+	if err != nil && dropped.Load() {
+		if s.nc != nil && s.nc.IsClosed() {
+			return nil, nats.ErrConnectionClosed
+		}
+		return nil, errStoreConnDropped
+	}
+	return m, err
+}
+
+// watchConnDrop polls nc at askConnPoll while ctx is live and calls cancel as
+// soon as nc disconnects or its reconnect counter advances.
+func watchConnDrop(ctx context.Context, nc *nats.Conn, cancel context.CancelFunc) (func(), *atomic.Bool) {
+	var dropped atomic.Bool
+	if nc == nil {
+		return cancel, &dropped
+	}
+	reconnects := nc.Stats().Reconnects
+	watched := make(chan struct{})
+	go func() {
+		defer close(watched)
+		tick := time.NewTicker(askConnPoll)
+		defer tick.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+				if !nc.IsConnected() || nc.Stats().Reconnects != reconnects {
+					dropped.Store(true)
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-watched
+	}, &dropped
+}
+
 func isTransientStoreErr(err error) bool {
 	if errors.Is(err, nats.ErrConnectionClosed) {
 		return false
 	}
-	return errors.Is(err, nats.ErrDisconnected) ||
+	return errors.Is(err, errStoreConnDropped) ||
+		errors.Is(err, nats.ErrDisconnected) ||
 		errors.Is(err, nats.ErrConnectionReconnecting) ||
 		errors.Is(err, nats.ErrTimeout) ||
 		errors.Is(err, nats.ErrNoResponders) ||

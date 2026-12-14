@@ -64,6 +64,7 @@ import analyze_replay
 import collect_shadow as CS
 import fetch_cache as FC
 import publish_cache as P
+import replay_records
 import run_attribution as RA
 
 REPLAY_REPORT = "replay.json"
@@ -148,7 +149,7 @@ def add_arms(cases: Dict[str, Any], per_run: Dict[str, Dict[str, Any]], arms: Di
 
 
 def lane_segments(keep_dir: str) -> List[str]:
-    return [path for _, pod_dir in P.pod_dirs(keep_dir) for path in P.segment_paths(pod_dir)]
+    return replay_records.segments(keep_dir)
 
 
 def case_of(run_key: str) -> str:
@@ -189,37 +190,11 @@ def verdicts(keep_dir: str, verdicts_dir: str, nightly_runs: Dict[str, List[Dict
              newest_builds: Optional[List[str]] = None) -> Dict[str, Any]:
     runs = RA.load_runs(verdicts_dir)
     by_key = {run.key: run for run in runs}
-    segments = lane_segments(keep_dir)
-    logs = RA.load_logs(segments)
-    attribution = RA.Attribution(logs, RA.Store(keep_dir), runs, final=True)
-    # A line's run: the one its own cards name, or else the one its conversation's
-    # lines name (a front door's opening names no card; its continuation does).
-    # These are counts for the report, never a decision to publish anything.
-    own = {line.request_id: attribution.run_of(line) for line in logs.lines}
-    lines = analyze_replay.load(segments)
-    convs = analyze_replay.conversations([l for l in lines if not l.lost])
-    run_of: Dict[str, Optional[str]] = dict(own)
-    for conv in convs:
-        keys = {own.get(l.request_id) for l in conv.lines} - {None}
-        if len(keys) == 1:
-            for l in conv.lines:
-                run_of[l.request_id] = run_of.get(l.request_id) or next(iter(keys))
-    per_run: Dict[str, Dict[str, Any]] = {}
-    unattributed_tokens = 0
-    for line in logs.lines:
-        key = run_of.get(line.request_id)
-        if key is None:
-            unattributed_tokens += line.prompt_tokens
-            continue
-        row = per_run.setdefault(key, {"requests": 0, "served_requests": 0, "prompt_tokens": 0,
-                                       "served_tokens": 0, "served_from": set()})
-        row["requests"] += 1
-        row["prompt_tokens"] += line.prompt_tokens
-        if line.served:
-            row["served_requests"] += 1
-            row["served_tokens"] += line.prompt_tokens
-            if line.served_from_build:
-                row["served_from"].add(line.served_from_build)
+    # Each line's run and each run's counts (replay_records.join, without the
+    # tag): counts for the report, never a decision to publish anything.
+    joined = replay_records.join(keep_dir, runs)
+    convs, run_of, per_run, logs = joined.conversations, joined.run_of, joined.per_run, joined.logs
+    unattributed_tokens = joined.unattributed_tokens
     cases: Dict[str, Dict[str, Any]] = {}
     for run in sorted(runs, key=lambda r: (r.case, r.rep)):
         case = cases.setdefault(run.case, {"lane": {"passes": 0, "scored": 0, "runs": []}, "nightly": {},

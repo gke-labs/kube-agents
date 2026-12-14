@@ -86,7 +86,7 @@ pool-project drift owes its owner (`gate_issue.py`), files a bug for a case
 the nightly fails on every run three nights in a row, and an infra bug when
 the nightly or a case is kept from running, dry run until armed
 ([Nightly bugs](#nightly-bugs)), keeps an issue open for the owner of each
-domain with no blocking presubmit seat ([Coverage gaps](#coverage-gaps)), renders the weekly health email beside
+domain with no blocking presubmit seat ([Coverage gaps](#coverage-gaps)), reads the validated-capabilities lane for the Validated page ([The Validated page](#the-validated-page)), renders the weekly health email beside
 `data.json` ([The weekly health email](#the-weekly-health-email)), renders the weekly presubmit full-run report
 beside `data.json` ([The weekly presubmit full-run report](#the-weekly-presubmit-full-run-report)), once a week
 cross-checks the Slack lane's overhead against `autopush` and `staging`
@@ -1423,6 +1423,38 @@ line: the coverage-gap line already covers an uncovered domain. Locally,
 `python3 scripts/eval_dashboard/understudies.py --data data.json [--store store.json] --out scorecard.json`
 (`--no-github` skips the issue read).
 
+## The Validated page
+
+The dashboard's Validated page (`validated.html`) shows the newest GA release
+the validated-capabilities lane has graded, not the newest release tag:
+releases ship daily and the lane runs weekly, so the newest tag usually has no
+build yet. The collect reads it with `--validated-capabilities`
+(`scripts/eval_dashboard/validated_capabilities.py`) into data.json's
+`validated_capabilities` ([SCHEMA.md](../scripts/eval_dashboard/SCHEMA.md)),
+and the render and publish ship it with the other pages. The release and its
+commit come from the highest GA release that each lane job's newest
+`release-under-test.json` names, and its builds
+are copied with `validated_capabilities_list`'s fetch, bounded below by the
+commit's time in the checkout. Per suite case, the page shows whether it is
+validated, whether it is a declared gap, and its scored runs, passes, fails,
+safety violations, partial passes and unscored runs on the release, and it
+states the bar from `validated_capabilities_list`'s constants. That bar is the list module's interim one; the rating rule in
+[`validated-capabilities.md`](designs/validated-capabilities.md) is for the
+customer page that design describes, which this page is not. The counts stay
+in the private dashboard bucket; nothing public carries them, and the record
+holds no model, latency, token or cost field.
+
+A full lane read copies every build of the release, so a tick lists each lane
+job's newest build and reads the lane in full only when one changed, the bar
+did, or the last listing failed. When the two lane jobs last graded different releases, the page names
+the job whose cases on the newest release are missing. The fetch refuses a release whose builds have
+not all run to their end (`validated_capabilities_list` reads a cut or running
+build as one that may hide a safety violation). A refused or failed read keeps
+the last good release on the page with the error above it, and is retried an
+hour later or when a lane job's newest build changes, so while a lane build
+of the newest release runs, or after one is cut, the page shows the release
+read before it.
+
 ## The weekly health email
 
 `scripts/eval_dashboard/weekly_email.py` renders a one-page summary of the
@@ -1616,7 +1648,7 @@ temporary directory of its own, runs `hack/fleet-kubeconfigs.sh` and then
 publishes `gs://kube-agents-dashboards/evals/fixture-state.json`. It is its
 own job rather than a step on the top-of-hour tick because it needs `kubectl`
 and `gke-gcloud-auth-plugin`, runs every mapped project for a few minutes (a
-healthy project takes about 20 s), and must never hold the 15-minute verdict:
+healthy project takes four to five minutes, ten at a time), and must never hold the 15-minute verdict:
 the tick reads whatever scan is published. The project list is
 `gitops_repo_for_project()` in `hack/ci-deploy.sh`, the one list of pool
 projects this repository holds; the leasable roster is Boskos's, and every
@@ -1625,7 +1657,8 @@ provisioned or not visible scans as "not checked".
 
 **The document.** `fixture-state.json` is `{schema_version, scanned_at,
 duration_s, projects{}, summary, previous}`. `projects` has one entry per
-pool project, `{roles{}, summary, duration_s, reader, error?}`, and `roles`
+pool project, `{roles{}, summary, duration_s, steps_s{}, reader, error?}`
+(`steps_s` is the seconds each step that ran took: `mint`, `kubeconfigs`, `state`), and `roles`
 one entry per catalog role: `{"state": "healthy" | "drifted" | "absent" | "not_ready" | "not_checked",
 "detail": [...]}` — for a drifted role, the assertion and what the scan
 observed, as `hack/fleet-fixture-state.py` writes it (`deployment/checkout-gateway
@@ -1661,6 +1694,7 @@ describes and the `gcloud compute instances list`, `gcloud compute
 firewall-rules list`, `gcloud compute networks list`, `gcloud compute snapshots list`,
 `gcloud compute forwarding-rules list`, `gcloud compute disks list` and `gcloud compute instances get-serial-port-output`
 reads of the project-scoped roles (`startup-fail-vm`, `rotated-console-vm`, `world-open-ingress`, `health-check-shadowed`, `health-check-shadowed-partial`,
+`health-check-shadowed-destination`, `orphaned-cluster-rule`, `service-owned-firewall-rules`,
 `declared-mtu-peering`, `psc-rejected-endpoint`, `declared-orphan-snapshot` and `orphan-snapshot`, which have no cluster slot; the account holds
 `roles/compute.viewer` for them, which includes
 `compute.instances.getSerialPortOutput`), the BigQuery `tables.get` reads of `billing-export-table`
@@ -1776,7 +1810,7 @@ or a project leased for the whole run; the run's report says which.
 
 **What never fails the bot.** A missing `kubectl` or `gcloud`, a project the
 publisher cannot read, a missing grant, a runner or a state check that hangs
-past its ceiling (300 s per project, 1920 s for the scan): each is "not
+past its ceiling (420 s per project, 2520 s for the scan): each is "not
 checked" with its reason, the scan exits 0 and publishes, and the tick reads
 it as such. Only a repository bug — no mapping in `hack/ci-deploy.sh`, no
 catalog — reds the scan job. `fixture_state.py --projects <id> --no-impersonate`
@@ -1898,8 +1932,9 @@ check on such a cluster, while a presubmit run still passes the lease;
 `iam/platform-gsa/missing/calendar-mode-advice-role`, a project whose agent
 lacks the one permission only a nightly-only case exercises; and
 `iam/fleet-reconciler/missing/roles/iam.roleAdmin` and
-`…/roles/serviceusage.serviceUsageAdmin`, which only the reconcile's requirements
-backfill uses),
+`…/roles/serviceusage.serviceUsageAdmin`, which only the reconcile uses; and
+`apis/cloudquotas.googleapis.com`, which only the surge-quota fixture's apply
+uses),
 `health.py` splits the firing findings once,
 into the incident's `passes_leases` and `reds_runs` with the projects one of
 the latter is on under `reds_runs_projects` (the `pool_state` block carries the

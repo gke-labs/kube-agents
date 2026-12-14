@@ -1146,10 +1146,117 @@ func TestADelegateRequestFromThePreviousReleaseParses(t *testing.T) {
 		`{"addressee":"platform","text":"look"}`,
 		`{"addressee":"auditor","text":"look","parameters":{"cluster":"c1","location":"us-east1","project":"p1"}}`,
 		`{"tasks":[{"addressee":"auditor","text":"a","parameters":{"cluster":"c1"}},{"addressee":"platform","text":"b"}]}`,
+		// 0.56.0's script entries (#9052), single and in a batch.
+		`{"addressee":"helpers","script":"stall-scan","parameters":{"cluster":"c1","location":"us-east1","project":"p1"}}`,
+		`{"tasks":[{"addressee":"helpers","script":"stall-scan","parameters":{"cluster":"c1"}},{"addressee":"auditor","text":"x"}]}`,
 	} {
 		if _, err := ParseDelegateRequest([]byte(raw)); err != nil {
 			t.Errorf("%s doesn't parse: %v", raw, err)
 		}
+	}
+}
+
+// ParseDelegateRequest refuses anything after the object, a stray } or ]
+// too, and a key given twice in one object at any depth. The same key in
+// two sibling objects (each batch entry's addressee) is no repeat, and white
+// space after the object is no trailing data.
+func TestADelegateRequestRefusesTrailingDataAndRepeatedKeys(t *testing.T) {
+	for name, raw := range map[string]string{
+		"a trailing }":                    `{"addressee":"platform","text":"look"}}`,
+		"a trailing ]":                    `{"addressee":"platform","text":"look"}]`,
+		"a second object":                 `{"addressee":"platform","text":"look"}{"addressee":"auditor","text":"x"}`,
+		"a repeated top-level key":        `{"addressee":"platform","addressee":"auditor","text":"look"}`,
+		"a repeated key in a batch entry": `{"tasks":[{"addressee":"auditor","text":"a","text":"b"}]}`,
+		"a repeated parameter":            `{"addressee":"auditor","text":"look","parameters":{"cluster":"c1","cluster":"c2"}}`,
+		"a repeated tasks key":            `{"tasks":[{"addressee":"auditor","text":"a"}],"tasks":[{"addressee":"platform","text":"b"}]}`,
+		// encoding/json matches a struct's keys case folded: these name
+		// one field twice.
+		"a top-level key in another case":  `{"addressee":"platform","Addressee":"auditor","text":"look"}`,
+		"an entry's key in another case":   `{"tasks":[{"addressee":"auditor","text":"a","TEXT":"b"}]}`,
+		"a key with the long s":            `{"addressee":"auditor","script":"tidy","\u017fcript":"wipe"}`,
+		"a key with the Kelvin sign":       `{"tasks":[{"addressee":"auditor","text":"a"}],"tas\u212as":[{"addressee":"platform","text":"b"}]}`,
+		"parameters named in another case": `{"addressee":"auditor","text":"look","parameters":{"cluster":"c1"},"Parameters":{"cluster":"c2"}}`,
+	} {
+		if got, err := ParseDelegateRequest([]byte(raw)); err == nil {
+			t.Errorf("%s: %s decoded %+v; want it refused", name, raw, got)
+		}
+	}
+	for name, raw := range map[string]string{
+		"white space after":            "{\"addressee\":\"platform\",\"text\":\"look\"}\n\t ",
+		"one key in sibling entries":   `{"tasks":[{"addressee":"auditor","text":"a","parameters":{"cluster":"c1"}},{"addressee":"platform","text":"b"}]}`,
+		"a value that reads like keys": `{"addressee":"platform","text":"{\"text\":1,\"text\":2}"}`,
+	} {
+		if _, err := ParseDelegateRequest([]byte(raw)); err != nil {
+			t.Errorf("%s: %s doesn't parse: %v", name, raw, err)
+		}
+	}
+	// A parameters map decodes its keys exactly, so keys that differ in case
+	// are two keys there, under either spelling of "parameters".
+	for _, raw := range []string{
+		`{"addressee":"auditor","text":"look","parameters":{"cluster":"c1","Cluster":"c2"}}`,
+		`{"tasks":[{"addressee":"auditor","text":"a","PARAMETERS":{"cluster":"c1","Cluster":"c2"}}]}`,
+	} {
+		if err := noRepeatedKeys([]byte(raw)); err != nil {
+			t.Errorf("%s: %v; a parameters map's keys are compared exactly", raw, err)
+		}
+	}
+}
+
+// foldKey makes two keys one exactly when encoding/json decodes them to one
+// field, for the runes whose case folding differs between Unicode's simple
+// folding and a plain upper or lower case: the long s, the Kelvin and
+// Angstrom signs, the dotted and dotless i, the final sigma and the Greek
+// theta symbol. A Go release that changed the decoder's fold would let a key
+// the decoder takes as a repeat past the repeated-key check, or refuse one it
+// doesn't; this fails first.
+func TestTheRepeatedKeyFoldMatchesTheDecoders(t *testing.T) {
+	type fields struct {
+		Script string `json:"script"`
+		Tasks  []any  `json:"tasks"`
+		Text   string `json:"text"`
+	}
+	odd := []rune{'\u017f', '\u212a', '\u212b', '\u0130', '\u0131', '\u03c2', '\u03d1', '\u00c5', '\u00e5', '\u03c3', '\u03b8'}
+	for _, field := range []string{"script", "tasks", "text"} {
+		for i := range field {
+			for _, r := range odd {
+				key := field[:i] + string(r) + field[i+1:]
+				raw, err := json.Marshal(map[string]string{key: "v"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				dec := json.NewDecoder(strings.NewReader(string(raw)))
+				dec.DisallowUnknownFields()
+				var f fields
+				err = dec.Decode(&f)
+				decoded := err == nil || !strings.Contains(err.Error(), "unknown field")
+				if folded := foldKey(key) == foldKey(field); folded != decoded {
+					t.Errorf("%q against %q: the decoder takes it as the field: %v; foldKey: %v", key, field, decoded, folded)
+				}
+			}
+		}
+	}
+}
+
+// A batch as large as a valid one gets, every entry's text at the cap and
+// its parameters set, parses: the repeated-key walk reads a real payload
+// whole.
+func TestTheLargestValidDelegateBatchParses(t *testing.T) {
+	want := DelegateRequest{}
+	for i := range DelegateBatchMax {
+		want.Tasks = append(want.Tasks, DelegateTask{Addressee: fmt.Sprintf("auditor-%d", i),
+			Text:       strings.Repeat("x", DelegateTextCap),
+			Parameters: map[string]string{"project": "p1", "location": "us-east1", "cluster": fmt.Sprintf("c%d", i)}})
+	}
+	data, err := json.Marshal(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := ParseDelegateRequest(data)
+	if err != nil {
+		t.Fatalf("a %d-byte batch of %d entries doesn't parse: %v", len(data), DelegateBatchMax, err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("the largest batch decoded to another value")
 	}
 }
 
@@ -1206,7 +1313,8 @@ func TestDelegateEntriesCarryTheScript(t *testing.T) {
 }
 
 // A script child's request, single or batch, decodes strictly into the same
-// value: the script is a key the reader knows.
+// value: the script is a key the reader knows. A key no shape names, at the
+// top or in a batch entry, is refused, not dropped.
 func TestAScriptChildRequestDecodesStrictly(t *testing.T) {
 	for _, r := range []DelegateRequest{
 		{Addressee: "helpers", Script: "stall-scan", Parameters: map[string]string{"cluster": "c1"}},
@@ -1219,6 +1327,14 @@ func TestAScriptChildRequestDecodesStrictly(t *testing.T) {
 		got, err := ParseDelegateRequest(data)
 		if err != nil || !reflect.DeepEqual(got, r) {
 			t.Errorf("%s decoded %+v, %v; want %+v", data, got, err, r)
+		}
+	}
+	for _, data := range []string{
+		`{"addressee":"helpers","script":"stall-scan","priority":"high"}`,
+		`{"tasks":[{"addressee":"helpers","script":"stall-scan","priority":"high"}]}`,
+	} {
+		if got, err := ParseDelegateRequest([]byte(data)); err == nil {
+			t.Errorf("%s decoded %+v; want it refused for its unknown key", data, got)
 		}
 	}
 }
@@ -1252,6 +1368,15 @@ func TestDelegateTargetsCarryTheScriptChildren(t *testing.T) {
 	many := make([]string, DelegateTargetScriptsMax+1)
 	for i := range many {
 		many[i] = fmt.Sprintf("s%d", i)
+	}
+	// At the cap exactly, the scripts ride and read back.
+	full := DelegateTargets{ScriptChildren: true, Targets: []DelegateTarget{{Name: "helpers", Scripts: many[:DelegateTargetScriptsMax]}}}
+	fullPart, err := DelegateTargetsPart(full)
+	if err != nil {
+		t.Fatalf("%d scripts, the cap: %v", DelegateTargetScriptsMax, err)
+	}
+	if got, ok, err := DelegateTargetsOf([]Part{fullPart}); err != nil || !ok || !reflect.DeepEqual(got, full) {
+		t.Fatalf("%d scripts, the cap, read back %+v ok=%v err=%v", DelegateTargetScriptsMax, got, ok, err)
 	}
 	for name, bad := range map[string]DelegateTargets{
 		"scripts without the advertisement":      {Targets: []DelegateTarget{{Name: "helpers", Scripts: []string{"stall-scan"}}}},

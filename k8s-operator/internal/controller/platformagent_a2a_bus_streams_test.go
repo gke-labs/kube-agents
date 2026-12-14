@@ -521,6 +521,35 @@ func TestAMissingBucketIsConfirmedOnThreePollsThenTheJobRunsAgain(t *testing.T) 
 	}
 }
 
+// An upgrade onto the release that adds SCHEDULE_PROPOSALS: the bus
+// the older provision Job made has every stream but the new bucket, so the
+// walk's gate (BusStreamsPresent) reads it missing, the Job runs again and
+// creates it, and the condition goes True counting it.
+func TestTheScheduleProposalsBucketIsCountedAndProvisionedOnUpgrade(t *testing.T) {
+	if !slices.Contains(a2aProvisionedStreams, a2aKVStreamPrefix+a2aScheduleProposalsBucket) {
+		t.Fatalf("a2aProvisionedStreams has no %s%s", a2aKVStreamPrefix, a2aScheduleProposalsBucket)
+	}
+	agent := busStreamsAgent(1)
+	rig := newBusStreamsRig(t, 1, busStreamsJob(agent, busStreamsTestNow.Add(-time.Hour), batchv1.JobComplete))
+	rig.serve(1, allStreamsBut(a2aKVStreamPrefix+a2aScheduleProposalsBucket)...)
+	for range 3 {
+		rig.poll()
+	}
+	if c := rig.condition(); c == nil || c.Status != metav1.ConditionFalse || !strings.Contains(c.Message, "KV_SCHEDULE_PROPOSALS") {
+		t.Fatalf("condition = %+v, want False naming KV_SCHEDULE_PROPOSALS", c)
+	}
+	if rig.jobExists() {
+		t.Fatalf("the completed provision Job is still there; the new bucket would never be made")
+	}
+	rig.recreateJob(batchv1.JobComplete)
+	rig.serve(1, a2aProvisionedStreams...)
+	rig.poll()
+	c := rig.condition()
+	if c == nil || c.Status != metav1.ConditionTrue || !strings.Contains(c.Message, fmt.Sprintf("All %d streams", len(a2aProvisionedStreams))) {
+		t.Fatalf("condition after the re-run = %+v, want True counting all %d", c, len(a2aProvisionedStreams))
+	}
+}
+
 // TASKS has the two fixed durables, and their readers don't recreate them on
 // their own: once TASKS is back, both clients running since before the loss
 // are restarted, once.

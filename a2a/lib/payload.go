@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"regexp"
 	"strings"
@@ -240,22 +241,119 @@ const DelegateTextCap = 16 * 1024
 const DelegateBatchMax = 16
 
 // ParseDelegateRequest decodes an ArtifactDelegate data part strictly: a key
-// DelegateRequest or DelegateTask doesn't name, or anything after the object,
-// is an error. A field a newer sender adds is then refused by this reader
-// rather than dropped, so it can't be silently stripped from what the sender
-// asked for. The adapter marshals lib.DelegateRequest itself, so everything it
-// sends is a field here.
+// DelegateRequest or DelegateTask doesn't name, a key given twice in one
+// object, or anything after the object, is an error. A field a newer sender
+// adds is then refused by this reader rather than dropped, so it can't be
+// silently stripped from what the sender asked for, and a repeated key can't
+// say one thing to a reader that keeps the first and another to one that
+// keeps the last. The adapter marshals lib.DelegateRequest itself, so
+// everything it sends is a field here, each once.
 func ParseDelegateRequest(data []byte) (DelegateRequest, error) {
+	if err := noRepeatedKeys(data); err != nil {
+		return DelegateRequest{}, fmt.Errorf("delegate: %w", err)
+	}
 	var r DelegateRequest
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&r); err != nil {
 		return DelegateRequest{}, fmt.Errorf("delegate: %w", err)
 	}
-	if dec.More() {
+	// More reports false before a stray } or ], so the end is asked for
+	// outright: only white space may follow the object.
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return DelegateRequest{}, errors.New("delegate: trailing data after the request")
 	}
 	return r, nil
+}
+
+// noRepeatedKeys reports a key that appears twice in one JSON object of
+// data, at any depth. A struct's keys (the request's and each task entry's)
+// are compared as encoding/json matches them to fields, case folded, so
+// "text" and "Text" are one key; a parameters map's are compared exactly,
+// as it decodes them. It walks the tokens only; anything that isn't JSON is
+// left for the decoder to refuse.
+func noRepeatedKeys(data []byte) error {
+	type frame struct {
+		keys    map[string]bool // nil for an array
+		fold    bool            // keys name struct fields
+		wantKey bool
+		lastKey string
+	}
+	var stack []*frame
+	// value marks a value read in the innermost object, whose next string
+	// is a key again.
+	value := func() {
+		if n := len(stack); n > 0 && stack[n-1].keys != nil {
+			stack[n-1].wantKey = true
+		}
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return nil
+		}
+		switch t := tok.(type) {
+		case json.Delim:
+			switch t {
+			case '{':
+				// Only the parameters map decodes to a map; every other
+				// object the request may hold decodes to a struct.
+				fold := true
+				if n := len(stack); n > 0 && stack[n-1].keys != nil && stack[n-1].lastKey == foldKey("parameters") {
+					fold = false
+				}
+				value()
+				stack = append(stack, &frame{keys: map[string]bool{}, fold: fold, wantKey: true})
+			case '[':
+				value()
+				stack = append(stack, &frame{})
+			default:
+				if len(stack) > 0 {
+					stack = stack[:len(stack)-1]
+				}
+				if len(stack) == 0 {
+					return nil
+				}
+			}
+		case string:
+			if n := len(stack); n > 0 && stack[n-1].keys != nil && stack[n-1].wantKey {
+				f := stack[n-1]
+				key := t
+				if f.fold {
+					key = foldKey(t)
+				}
+				if f.keys[key] {
+					return fmt.Errorf("key %q appears twice in one object", t)
+				}
+				f.keys[key] = true
+				f.lastKey = foldKey(t)
+				f.wantKey = false
+				continue
+			}
+			value()
+		default:
+			value()
+		}
+	}
+}
+
+// foldKey maps each rune of key to the least rune of its simple case
+// folding orbit, as encoding/json's own fold of a field name does, so two
+// keys it matches to one field (the long s and the Kelvin sign included)
+// map to one string. TestTheRepeatedKeyFoldMatchesTheDecoders holds the two
+// together.
+func foldKey(key string) string {
+	return strings.Map(func(r rune) rune {
+		least := r
+		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+			if f < least {
+				least = f
+			}
+		}
+		return least
+	}, key)
 }
 
 // IsBatch reports a request that carries a tasks list (possibly empty, which
@@ -1573,11 +1671,12 @@ type AgentCard struct {
 	// profile's own list. A card from an operator that predates the field
 	// names none, so such a check refuses every script.
 	Scripts []string `json:"scripts,omitempty"`
-	// Concurrency is the most of the profile's tasks that run at once
-	// (AgentProfile spec.concurrency, #8830). The gateway reads it to tell a
-	// requester, at submit, that the profile is already running that many
-	// and the new task waits for one to finish. A card from an operator that
-	// predates the field has none (0), and no such notice is shown.
+	// Concurrency is the most of the profile's tasks of one kind, top-level
+	// or delegated, that run at once (AgentProfile spec.concurrency, #8830).
+	// The gateway reads it to tell a requester, at submit, that the profile
+	// already has that many of the new task's kind, so the task is queued. A
+	// card from an operator that predates the field has none (0), and no such
+	// notice is shown.
 	Concurrency int `json:"concurrency,omitempty"`
 }
 
