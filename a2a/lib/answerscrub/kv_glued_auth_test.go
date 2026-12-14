@@ -378,3 +378,15 @@ func TestGluedAuthorizationFourthReviewSpellings(t *testing.T) {
 		}
 	}
 }
+
+// A credential taken through an escaped closing quote, or with JSON's
+// escaped slashes, is redacted in its other forms too.
+func TestGluedAuthorizationCredentialForms(t *testing.T) {
+	if got := credentialForms(`sK7qP2mX9v\/R4tL\`); len(got) != 4 || got[1] != `sK7qP2mX9v\/R4tL` || got[2] != `sK7qP2mX9v/R4tL\` || got[3] != `sK7qP2mX9v/R4tL` {
+		t.Errorf("credentialForms = %q", got)
+	}
+	in := `{"cmd": "password=abcAuthorization: Bearer sK7qP2mX9v\/R4tL8wN3zB\" and later sK7qP2mX9v/R4tL8wN3zB"}`
+	if out := ScrubInline(in); strings.Contains(out, "R4tL8") {
+		t.Errorf("ScrubInline(%q) = %q, keeps the credential's other form", in, out)
+	}
+}

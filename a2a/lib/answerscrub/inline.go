@@ -3934,6 +3934,20 @@ var gluedAuthorizationPattern = regexp.MustCompile(`(?i)[^\s"'](authorization)(?
 // inlineAuthSchemeWordPattern is an HTTP auth scheme word standing alone.
 var inlineAuthSchemeWordPattern = regexp.MustCompile(`(?i)^(?:bearer|basic|token|apikey|api-key|digest|negotiate|ntlm|oauth|hawk|aws4-hmac-sha256|mutual)$`)
 
+// credentialForms are the forms a credential taken from the text may stand
+// in elsewhere: as taken, without the backslashes of an escaped closing
+// quote, with JSON's escaped slashes written out, and both.
+func credentialForms(c string) []string {
+	forms := []string{c}
+	trimmed := strings.TrimRight(c, "\\")
+	for _, f := range []string{trimmed, strings.ReplaceAll(c, `\/`, "/"), strings.ReplaceAll(trimmed, `\/`, "/")} {
+		if f != c && credentialLike(f) && !slices.Contains(forms, f) {
+			forms = append(forms, f)
+		}
+	}
+	return forms
+}
+
 // credentialLike says whether c, the text after a glued Authorization key,
 // can be a credential: it holds a letter or a digit, is no scheme word
 // alone, and, under credentialMinWhole bytes, is not a lower-case word
@@ -3975,7 +3989,7 @@ func gluedAuthorizationCredentials(s string) ([]string, bool) {
 		// A scheme word alone is no credential: redacting it everywhere
 		// would blank every header that names the scheme.
 		if c := s[m[4]:m[5]]; credentialLike(c) {
-			creds = append(creds, c)
+			creds = append(creds, credentialForms(c)...)
 		}
 	}
 	return creds, glued
