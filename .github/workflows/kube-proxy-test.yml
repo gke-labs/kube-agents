@@ -58,7 +58,10 @@ env:
 jobs:
   test:
     name: Run kube-proxy Tests
-    runs-on: ubuntu-latest
+    # The self-hosted runner pool (.github/actionlint.yaml names the label).
+    # This check is not a required one, so a pool that is down holds up no
+    # merge; set this back to ubuntu-latest to leave the pool.
+    runs-on: kube-agents-ubuntu-latest
     timeout-minutes: 15
     defaults:
       run:
