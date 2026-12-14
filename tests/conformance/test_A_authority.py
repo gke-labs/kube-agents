@@ -4307,6 +4307,22 @@ class A3ConfigConnectorMcpReadsReturnNoNodeMetadataValues(unittest.TestCase):
         assert out is not None
         self.assertNotIn(self.PLANTED.encode(), out[0])
 
+    def test_A3_only_an_error_about_a_reviewed_other_kind_passes(self) -> None:
+        # An error answering a call that names only reviewed other kinds of the
+        # groups is the API server's not found or forbidden message: it passes.
+        # Any other error in a reply that names a group stays withheld.
+        ccm = h.config_connector_metadata
+        text = 'computenetworks.compute.cnrm.cloud.google.com "' + self.PLANTED + '" not found'
+        for word, passes in (("computenetworks", True), ("gcpcomputenetwork/x", True),
+                             ("computenetworkz", False), ("computenetworks,unknown-alias", False),
+                             ("computenetwork.v1beta1.compute.cnrm.cloud.google.com", False)):
+            with self.subTest(word=word):
+                out = ccm.redact_reply("gke", self._call(resourceType=word, outputFormat="json"),
+                                       self._reply({"output": "", "errors": [{"code": 5, "message": text}]}))
+                self.assertIsNotNone(out)
+                assert out is not None
+                self.assertEqual(passes, self.PLANTED.encode() in out[0])
+
     def test_A3_a_reply_the_rule_cant_vouch_for_is_refused(self) -> None:
         ccm = h.config_connector_metadata
         for message, response in (

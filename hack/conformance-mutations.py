@@ -2364,10 +2364,26 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         'A3-kcc-mcp-json-rpc-error-relayed',
         'agents/platform/scripts/config_connector_metadata.py',
-        ('            reply["error"] = {"code": error.get("code") if isinstance(error, dict) else None, "message": WITHHELD_ERROR}\n',
-         '            pass\n'),
+        ('            if not other_kinds:\n                error = reply["error"]\n',
+         '            if False:\n                error = reply["error"]\n'),
         'test_A3_each_reply_shape_comes_back_with_no_node_metadata_value',
         "relay the server's JSON-RPC error as it came, message and data included",
+    ),
+    Mutation(
+        'A3-kcc-mcp-error-passed-for-any-other-word',
+        'agents/platform/scripts/config_connector_metadata.py',
+        ('    other_kinds = not by_arguments and names_only_other_kinds(arguments)\n',
+         '    other_kinds = not by_arguments\n'),
+        'test_A3_only_an_error_about_a_reviewed_other_kind_passes',
+        "pass the error of any call that doesn't reach the kinds, a near-miss word included",
+    ),
+    Mutation(
+        'A3-kcc-mcp-error-withheld-for-other-kinds',
+        'agents/platform/scripts/config_connector_metadata.py',
+        ('    other_kinds = not by_arguments and names_only_other_kinds(arguments)\n',
+         '    other_kinds = False\n'),
+        'test_A3_only_an_error_about_a_reviewed_other_kind_passes',
+        "withhold the not found message of a read of another kind of the groups",
     ),
     Mutation(
         'A3-kcc-mcp-batch-reply-passed',
