@@ -4276,7 +4276,9 @@ func (c *Curator) indexProjectRepo(ctx context.Context, repoID, listEntry string
 			loaded = append(loaded, ext...)
 		}
 		for _, r := range loaded {
-			if len(ValidateRecord(r)) != 0 {
+			// A plan is read from a plan directory alone (below), so one
+			// found anywhere else is refused, role: project or not.
+			if r.Meta.Type == RecordTypePlan || len(ValidateRecord(r)) != 0 {
 				c.log.Info("curator: project record not indexed", "repo", cleanRepo, "id", loggableRecordID(r), "refusal", "the record is not valid")
 				continue
 			}
@@ -4309,11 +4311,19 @@ func (c *Curator) indexProjectRepo(ctx context.Context, repoID, listEntry string
 			c.log.Info("curator: project record not indexed", "repo", cleanRepo, "id", "", "refusal", "the record is not valid")
 		}
 	}
+	planIDs := map[string]bool{}
 	for _, r := range NormalizeRepoRecords(cleanRepo, RoleProject, plans) {
 		if r.Meta.Type != RecordTypePlan || len(ValidateRecord(r)) != 0 {
 			c.log.Info("curator: project record not indexed", "repo", cleanRepo, "id", loggableRecordID(r), "refusal", "the record is not valid")
 			continue
 		}
+		// Two files with one plan id: the first by path is kept, as
+		// decision_memory.py validate refuses the second.
+		if planIDs[r.Meta.ID] {
+			c.log.Info("curator: project record not indexed", "repo", cleanRepo, "id", r.Meta.ID, "refusal", "the plan id repeats an earlier file")
+			continue
+		}
+		planIDs[r.Meta.ID] = true
 		kept = append(kept, r)
 	}
 	read := len(loaded) + len(plans) + unparsed
