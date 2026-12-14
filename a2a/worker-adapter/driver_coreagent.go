@@ -19,6 +19,10 @@ const (
 	// coreAgentSkillInputKey the key of its input that names the skill.
 	coreAgentSkillTool     = "load_skill"
 	coreAgentSkillInputKey = "name"
+	// coreAgentReadTool is core-agent's file-read built-in, and
+	// coreAgentReadInputKey the key of its input that names the path.
+	coreAgentReadTool     = "read_file"
+	coreAgentReadInputKey = "path"
 )
 
 // coreAgentDriver drives core-agent-harness (a2a/cmd/core-agent-harness),
@@ -79,12 +83,18 @@ const coreAgentMaxTurnsToken = "error_max_turns" // #nosec G101 -- a failure rea
 // coreAgentSkillName is the skill a load_skill call's input names, or ""
 // when the input names none as a string.
 func coreAgentSkillName(input json.RawMessage) string {
+	return coreAgentInputString(input, coreAgentSkillInputKey)
+}
+
+// coreAgentInputString is the string value of key in a tool call's input,
+// or "" when the input has no string there.
+func coreAgentInputString(input json.RawMessage, key string) string {
 	var fields map[string]json.RawMessage
-	var name string
-	if len(input) == 0 || json.Unmarshal(input, &fields) != nil || json.Unmarshal(fields[coreAgentSkillInputKey], &name) != nil {
+	var value string
+	if len(input) == 0 || json.Unmarshal(input, &fields) != nil || json.Unmarshal(fields[key], &value) != nil {
 		return ""
 	}
-	return name
+	return value
 }
 
 func (coreAgentDriver) Harness() persona.Harness { return persona.CoreAgent }
@@ -303,12 +313,15 @@ func (d *coreAgentDecoder) Decode(line []byte) ([]Event, error) {
 		return []Event{{Kind: EventProgress, Text: ln.Text, Delta: true}}, nil
 	case coreagentwire.TypeToolCall:
 		ev := Event{Kind: EventActivity, Tool: ln.Tool, Input: ln.Input, CallID: ln.ID}
-		if ln.Tool == coreAgentSkillTool {
+		switch ln.Tool {
+		case coreAgentSkillTool:
 			ev.SkillCall, ev.Skill = true, coreAgentSkillName(ln.Input)
+		case coreAgentReadTool:
+			ev.ReadPath = coreAgentInputString(ln.Input, coreAgentReadInputKey)
 		}
 		return []Event{ev}, nil
 	case coreagentwire.TypeToolResult:
-		ev := Event{Kind: EventToolResult, Tool: ln.Tool, CallID: ln.ID, Text: ln.Text, Failed: ln.Failed}
+		ev := Event{Kind: EventToolResult, Tool: ln.Tool, CallID: ln.ID, Text: ln.Text, Failed: ln.Failed, ErrorClass: ln.ErrorClass}
 		if ln.Text != "" {
 			// The tool's function response for the answer's scrub, never
 			// published. As core-agent returns it, a JSON object, it goes in

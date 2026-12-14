@@ -33,8 +33,10 @@ const PeopleBucket = "people"
 // is the only writer.
 const ScheduledReportsBucket = "SCHEDULED_REPORTS"
 
-// ScheduleThreadsBucket is the KV bucket holding the home-channel thread each
-// schedule posts into for one UTC day, keyed <jobKey>.<YYYY-MM-DD>
+// ScheduleThreadsBucket is the KV bucket holding the thread each schedule
+// posts into for one UTC day, keyed <jobKey>.<YYYY-MM-DD> in the home channel
+// and, in a schedule's destination, the same with a digest of the platform
+// and channel after it
 // (docs/designs/scheduling-on-profiles.md section 4, item 3). Provisioned by
 // the deployment with a 48-hour max age, so a day's entry outlives its day
 // and then goes; kept in the bucket rather than in memory so a gateway

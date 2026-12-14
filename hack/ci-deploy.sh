@@ -1066,18 +1066,25 @@ A2A_OPERATOR_ENV_ARGS=()
 # refuses it on the release-candidate path, which builds nothing. Its mode is
 # record on a trusted nightly and replay on the replay lane (EVAL_REPLAY_LANE),
 # both of which build from main's checkout: the lane refuses any pull-request
-# ref, and a presubmit stays in shadow mode.
+# ref. A presubmit stays in shadow mode unless EVAL_REPLAY_PRESUBMIT replays
+# the cases its base lists, with the proxy built from that base.
 REPLAY_SHADOW_PROXY_URI=""
 REPLAY_SHADOW_HELM_ARGS=()
 if [ "${REPLAY_SHADOW_ACTIVE:-false}" = "true" ]; then
   REPLAY_SHADOW_PROXY_URI="${AR_REPO}/${REPLAY_SHADOW_IMAGE_NAME}:${TAG}"
-  replay_shadow_helm_args "${AR_REPO}/${REPLAY_SHADOW_IMAGE_NAME}" "${TAG}"
-  echo "Shadow replay proxy: goes in front of LiteLLM (${REPLAY_SHADOW_KIND}, ${REPLAY_SHADOW_MODE} mode, build ${REPLAY_SHADOW_BUILD}); EVAL_REPLAY_SHADOW=false turns it off"
 fi
 # EVAL_REPLAY_PROXY_FROM_BASE=true builds that image from PULL_BASE_SHA's
 # files, extracted under the directory step 4 uploads (the build's `.`);
 # stage_replay_proxy_base in ci-env.sh. Off, it sets nothing.
 stage_replay_proxy_base . || exit 1
+# EVAL_REPLAY_PRESUBMIT=true: the cases PULL_BASE_SHA lists decide replay or
+# shadow (resolve_replay_presubmit_cases in ci-env.sh), after the stage above
+# has the base in the checkout. Off, it sets nothing.
+resolve_replay_presubmit_cases . || exit 1
+if [ "${REPLAY_SHADOW_ACTIVE:-false}" = "true" ]; then
+  replay_shadow_helm_args "${AR_REPO}/${REPLAY_SHADOW_IMAGE_NAME}" "${TAG}" || exit 1
+  echo "Shadow replay proxy: goes in front of LiteLLM (${REPLAY_SHADOW_KIND}, ${REPLAY_SHADOW_MODE} mode, build ${REPLAY_SHADOW_BUILD}); EVAL_REPLAY_SHADOW=false turns it off"
+fi
 # Per-request eval run tags ride the proxy: on with it, off without it
 # (eval_run_tags_helm_args), and EVAL_RUN_TAGS=false turns them off alone.
 eval_run_tags_helm_args
@@ -2348,8 +2355,9 @@ A2A_OPERATOR_ENV_ARGS=(
 # (A2A_AGENT_SCHEDULES; the chart turns it on, and this sets it outright) and
 # `unattended` on the cluster profile's card, since a scheduled run's
 # children are offered only profiles that list it and run at read. The
-# canaries' built-in schedules (compliance-audit-canary daily, and
-# fleet-consistency-drift-canary weekly, both rendered with the fleet-audit
+# canaries' built-in schedules (compliance-audit-canary and
+# ai-security-audit-canary daily, and fleet-consistency-drift-canary and
+# upgrade-retrospective-canary weekly, all rendered with the fleet-audit
 # profile) are suspended: their crons would otherwise fire real runs in the
 # middle of the shard, and a case fires one by run-now, which runs a
 # suspended schedule. This is a CI opt-in for this install, not a
@@ -2378,8 +2386,12 @@ case "${EVAL_FLEET_AUDIT_LANE}" in
       --set "platformAgent.schedules.overrides[0].suspend=true"
       --set-string "platformAgent.schedules.overrides[1].name=fleet-consistency-drift-canary"
       --set "platformAgent.schedules.overrides[1].suspend=true"
+      --set-string "platformAgent.schedules.overrides[2].name=ai-security-audit-canary"
+      --set "platformAgent.schedules.overrides[2].suspend=true"
+      --set-string "platformAgent.schedules.overrides[3].name=upgrade-retrospective-canary"
+      --set "platformAgent.schedules.overrides[3].suspend=true"
     )
-    echo "EVAL_FLEET_AUDIT_LANE=true: the install turns on the fleet-audit profile, A2A_AGENT_SCHEDULES (operator env ${fleet_audit_env_index}) and the cluster profile's unattended tier, and suspends the compliance-audit and drift canaries' crons (a case fires one by run-now)"
+    echo "EVAL_FLEET_AUDIT_LANE=true: the install turns on the fleet-audit profile, A2A_AGENT_SCHEDULES (operator env ${fleet_audit_env_index}) and the cluster profile's unattended tier, and suspends the compliance-audit, drift, ai-security-audit and upgrade-retrospective canaries' crons (a case fires one by run-now)"
     ;;
   *)
     echo "ERROR: EVAL_FLEET_AUDIT_LANE must be 'true' or 'false', got '${EVAL_FLEET_AUDIT_LANE}'." >&2

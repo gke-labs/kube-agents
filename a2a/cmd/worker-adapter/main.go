@@ -286,6 +286,10 @@ func run() int {
 			OneShot:    oneShot == "1" || oneShot == "true",
 			ReadyAddr:  fmt.Sprintf(":%d", lib.ProfileWorkerStatusPort),
 			PersonaDir: lib.ProfilePersonaDir,
+			// The rendered persona the harness reads, which the persona's
+			// text names to the model: a failed read's path is logged
+			// under it (toollog.go).
+			HarnessPersonaDir: harnessPersonaDir(harness),
 			// Whether the persona must carry a build-time content manifest.
 			RequirePersonaIntegrity: requireIntegrity,
 			Harness:                 harness,

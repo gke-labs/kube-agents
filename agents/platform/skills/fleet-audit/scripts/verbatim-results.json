@@ -4,6 +4,11 @@
       "script": "/opt/kube-agents/scripts/fleet-audit/fleet_drift.py",
       "flag": "--cluster-record",
       "prefix": "FLEET_DRIFT_RECORD "
+    },
+    {
+      "script": "/opt/kube-agents/scripts/fleet-audit/upgrade_retrospective.py",
+      "flag": "--cluster-review",
+      "prefix": "UPGRADE_RETROSPECTIVE_REVIEW "
     }
   ]
 }

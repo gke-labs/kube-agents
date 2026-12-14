@@ -2016,7 +2016,7 @@ func gchatThreadName(s string) (space, thread string, ok bool) {
 	return space, s, true
 }
 
-// gchatIsSpaceName is lib.GchatIsSpaceName, the shape the Hermes bridge
-// holds a schedule destination to as well: a bare space resource name
+// gchatIsSpaceName is lib.GchatIsSpaceName, the shape a schedule destination
+// is held to as well, by this gateway and by the Hermes bridge: a bare space resource name
 // ("spaces/AAA", nothing nested under it).
 func gchatIsSpaceName(s string) bool { return lib.GchatIsSpaceName(s) }
