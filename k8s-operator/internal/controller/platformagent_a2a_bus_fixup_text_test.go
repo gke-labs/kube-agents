@@ -7,15 +7,18 @@ import (
 
 // The bus hold's fix-up for a pin whose image never pulled: partition first,
 // a check that the stuck pod never started, then the image set back and the
-// pod deleted, and the partition reset at the end.
+// pod deleted only once a recreated pod comes back on that image, and the
+// partition reset at the end unless the operator's freeze owns it.
 func checkBusFixUpOrder(t *testing.T, msg string) {
 	t.Helper()
 	steps := []string{
-		"spec.updateStrategy.rollingUpdate.partition",
+		"note the bus StatefulSet's spec.updateStrategy.rollingUpdate.partition",
 		"never started",
 		"roll forward",
-		"delete the stuck pod",
-		"set the partition back to 0, or to what it was",
+		"status.currentRevision equals its status.updateRevision",
+		"delete each stuck pod",
+		"set the partition back to the value you noted",
+		a2aBusRollFrozenAnnotation,
 	}
 	last := -1
 	for _, s := range steps {

@@ -873,22 +873,27 @@ func a2aBusImageHeldMessage(want string, d a2aBusImageDecision, rec *a2aBusVersi
 	msg := fmt.Sprintf("%s: %s. Upgrade the operator, or %s. Removing the %s annotation clears this guard; do that only for a bus whose data you can lose.",
 		kept, why, fix, a2aBusVersionAnnotation)
 	if d.Refused == a2aBusImageOlder {
-		// The record can hold a version only because a pinned image was
-		// recorded before any server ran it, and then never pulled.
+		// A record above every server can be one that really ran (an
+		// operator rollback) or a pinned image recorded before any server
+		// ran it that then never pulled; the fix-up is for the second.
 		msg += " If the record holds that version only because a pinned image never pulled and a pod is stuck on it, " + a2aBusFixUpOrder
 	}
 	return msg
 }
 
-// a2aBusFixUpOrder is the hand fix-up for a bus pod stuck on an image that
-// never pulled, in the order that keeps a server from being rolled onto
-// another image: the partition first, so a pod that starts late isn't rolled
-// down; a check that the stuck pod never started, since one that did ran its
-// version; and only then the image set back and the pod deleted.
-const a2aBusFixUpOrder = "first set spec.updateStrategy.rollingUpdate.partition on the bus StatefulSet to its replica count, so the StatefulSet controller rolls no pod onto another image. " +
-	"Check that the stuck pod's server container never started (restart count 0, no running or terminated state); if it started, that version ran: don't set the image back, roll forward instead. " +
-	"Otherwise set the StatefulSet's server image back to one the bus ran, check the pod again, and delete the stuck pod: it comes back on the current revision. " +
-	"Once every server answers, the operator lowers the record; then set the partition back to 0, or to what it was."
+// a2aBusFixUpOrder is the hand fix-up for bus pods stuck on an image that
+// never pulled, in the order that keeps a server from being moved onto an
+// image it can't run: the partition first, so a pod that starts late isn't
+// rolled down; a check that each stuck pod never started, since one that did
+// ran its version; and a pod deleted only once the StatefulSet's current
+// revision is the image set back, since a pod below the partition comes back
+// on the current revision, which after an unfinished roll is an older one.
+// The operator's freeze releases a partition it set itself.
+const a2aBusFixUpOrder = "note the bus StatefulSet's spec.updateStrategy.rollingUpdate.partition, then set it to the replica count, so the StatefulSet controller rolls no pod onto another image. " +
+	"Check that each stuck pod's server container never started (restart count 0, no running or terminated state); if one started, that version ran: don't set the image back, roll forward instead. " +
+	"Otherwise set the StatefulSet's server image back to one the bus ran, and check the pods again. " +
+	"Then check that the StatefulSet's status.currentRevision equals its status.updateRevision; a deleted pod comes back on the current revision, so if they differ, delete nothing, since a pod could come back on an older server. " +
+	"If they match, delete each stuck pod. Once every server answers, the operator lowers the record; then set the partition back to the value you noted, unless the StatefulSet carries the " + a2aBusRollFrozenAnnotation + " annotation, which the operator releases itself."
 
 func a2aBusImageHeldConditionCurrent(agent *agentv1alpha1.PlatformAgent, msg string) bool {
 	existing := meta.FindStatusCondition(agent.Status.Conditions, a2aBusImageHeldConditionType)

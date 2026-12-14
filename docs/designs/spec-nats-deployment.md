@@ -173,14 +173,18 @@ after a rollback, rolls every server to the version already recorded and a perso
 StatefulSet back to an older image by hand, the record is lowered after the roll forward, and the
 hold that would report that downgrade doesn't appear. A pinned image that won't pull leaves its
 pod's server unread, so the record isn't lowered and the bus stays held, as before. The fix-up by
-hand goes partition first: set the bus StatefulSet's `spec.updateStrategy.rollingUpdate.partition`
-to its replica count, so no pod is rolled onto another image. Then check that the stuck pod's
-server container never started (restart count 0, no running or terminated state); if it started,
-that version ran, so roll forward instead. Otherwise set the StatefulSet's server image back to
-one the bus ran, check again, and delete the stuck pod (an OrderedReady StatefulSet doesn't
-replace it on its own). Once that server answers, the record lowers itself; then set the
-partition back to 0, or to what it was. The operator's roll freeze doesn't take over a partition
-set by hand, so setting it back is the person's step.
+hand goes partition first: note the bus StatefulSet's `spec.updateStrategy.rollingUpdate.partition`,
+then set it to the replica count, so no pod is rolled onto another image. Then check that each
+stuck pod's server container never started (restart count 0, no running or terminated state); if
+one started, that version ran, so roll forward instead. Otherwise set the StatefulSet's server
+image back to one the bus ran and check again. Delete each stuck pod (an OrderedReady StatefulSet
+doesn't replace it on its own) only once the StatefulSet's `status.currentRevision` equals its
+`status.updateRevision`: a deleted pod comes back on the current revision, which after an
+unfinished roll can be older than the image set back. Once every server answers, the record lowers
+itself; then set the partition back to the value noted. The operator's roll freeze doesn't take
+over the partition here, since the image set back is safe for every server that answers; if the
+StatefulSet already carries `kubeagents.x-k8s.io/a2a-bus-roll-frozen`, the operator releases the
+partition itself.
 
 **Amended 11/13 (#5708):** with `A2A_NATS_DEBUG=true` in the operator's own environment, the
 bus config carries `debug: true`. CI sets it through `operator.extraEnv`, so a failing run's
