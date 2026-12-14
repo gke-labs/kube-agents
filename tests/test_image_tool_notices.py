@@ -41,7 +41,8 @@ KUBERNETES_TAR_FILE = "/tmp/kubernetes.tar.gz"
 KUBERNETES_TAR_UNPACK = f"tar -xzf {KUBERNETES_TAR_FILE} --no-same-owner --strip-components=2 -C /usr/share/licenses/kubectl kubernetes/LICENSES"
 KUBERNETES_TAR_REMOVAL = re.compile(rf"\brm(?: [^\s&|;]+)* {re.escape(KUBERNETES_TAR_FILE)}(?= |$)")
 SHA256_HEX = re.compile(r"[0-9a-f]{64}")
-VERSION_IN_URL = re.compile(r"v?\$\{\w+_VERSION\}")
+#: The version ARG in a download's URL, whole or cut at its digest (`${ENVOY_VERSION%%@*}`: that pin is tag@sha256:<digest>).
+VERSION_IN_URL = re.compile(r"v?\$\{\w+_VERSION(?:%%@\*)?\}")
 SANDBOX = "deploy/sandbox/Dockerfile"
 AGENT = "deploy/docker/Dockerfile"
 WORKER = "a2a/Dockerfile.worker"
@@ -82,9 +83,21 @@ SANDBOX_TOOLS = (
         copy="COPY --from=yq-builder --chmod=0644 /out/LICENSE /usr/share/licenses/yq/LICENSE",
     ),
     Tool("kubectl", "-o /usr/local/libexec/kubectl ", (KUBERNETES_TAR,)),
-    Tool("helm", "/usr/local/bin/helm "),
-    Tool("leeway", "-C /usr/local/bin leeway "),
-    Tool("tofu", "-C /usr/local/bin tofu "),
+    Tool(
+        "helm",
+        "helm version --short",
+        copy="COPY --from=helm-builder --chmod=0644 /out/LICENSE /usr/share/licenses/helm/LICENSE",
+    ),
+    Tool(
+        "leeway",
+        "leeway version",
+        copy="COPY --from=leeway-builder --chmod=0644 /out/LICENSE /usr/share/licenses/leeway/LICENSE",
+    ),
+    Tool(
+        "tofu",
+        "tofu version",
+        copy="COPY --from=tofu-builder --chmod=0644 /out/LICENSE /usr/share/licenses/tofu/LICENSE",
+    ),
 )
 WORKER_TOOLS = (Tool("kubectl", "-o /usr/local/libexec/kubectl ", (KUBERNETES_TAR,)),)
 CREDENTIAL_PROXY_TOOLS = (
@@ -98,8 +111,8 @@ CREDENTIAL_PROXY_TOOLS = (
         "envoy",
         "-o /usr/share/licenses/envoy/LICENSE ",
         (
-            Download("https://raw.githubusercontent.com/envoyproxy/envoy/${ENVOY_VERSION}/LICENSE", "/usr/share/licenses/envoy/LICENSE", "ENVOY_LICENSE_SHA256"),
-            Download("https://raw.githubusercontent.com/envoyproxy/envoy/${ENVOY_VERSION}/NOTICE", "/usr/share/licenses/envoy/NOTICE", "ENVOY_NOTICE_SHA256"),
+            Download("https://raw.githubusercontent.com/envoyproxy/envoy/${ENVOY_VERSION%%@*}/LICENSE", "/usr/share/licenses/envoy/LICENSE", "ENVOY_LICENSE_SHA256"),
+            Download("https://raw.githubusercontent.com/envoyproxy/envoy/${ENVOY_VERSION%%@*}/NOTICE", "/usr/share/licenses/envoy/NOTICE", "ENVOY_NOTICE_SHA256"),
         ),
         license_files=("LICENSE", "NOTICE"),
     ),
@@ -206,7 +219,7 @@ class ImageToolNoticesTest(unittest.TestCase):
                     self.assertNotEqual(faults(text.replace(f"test -s {LICENSES_ROOT}/{tool.name}/{license_file}", "true"), tool), [])
                 if tool.copy is not None:
                     self.assertNotEqual(faults(text.replace(tool.copy, "RUN true"), tool), [])
-                    self.assertNotEqual(faults(text.replace(tool.copy, tool.copy.replace("--from=yq-builder ", "--from=base ")), tool), [])
+                    self.assertNotEqual(faults(text.replace(tool.copy, tool.copy.replace(f"--from={tool.name}-builder ", "--from=base ")), tool), [])
                 for download in tool.downloads:
                     self.assertRegex(download.url, VERSION_IN_URL)
                     check = f'echo "${{{download.digest_arg}}}  {download.file}" | sha256sum -c -'

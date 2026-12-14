@@ -2310,8 +2310,10 @@ A2A_OPERATOR_ENV_ARGS=(
   --set-string "operator.extraEnv[10].value=${A2A_DISPATCHER_URI}"
   # The profiles' images. Unset, the chart takes each from ghcr at the agent
   # image's tag, which on this lane is a CI tag ghcr never has, and the
-  # profile's worker never pulls. The cluster and tse profiles run this
-  # build's personas and worker.
+  # profile's worker never pulls. The cluster, tse and project-planner
+  # profiles run this build's personas and worker. The project planner is on
+  # in every eval install (the helm install below) for its record-proposal
+  # case (#8281); it renders no schedule of its own.
   --set-string "profiles.cluster.persona.image.repository=${A2A_IMAGE_PREFIX}/${PERSONA_CLUSTER_IMAGE_NAME}"
   --set-string "profiles.cluster.persona.image.tag=${TAG}"
   --set-string "profiles.cluster.harness.image.repository=${A2A_IMAGE_PREFIX}/${A2A_WORKER_IMAGE_NAME}"
@@ -2355,8 +2357,9 @@ A2A_OPERATOR_ENV_ARGS=(
 # (A2A_AGENT_SCHEDULES; the chart turns it on, and this sets it outright) and
 # `unattended` on the cluster profile's card, since a scheduled run's
 # children are offered only profiles that list it and run at read. The
-# canaries' built-in schedules (compliance-audit-canary daily, and
-# fleet-consistency-drift-canary weekly, both rendered with the fleet-audit
+# canaries' built-in schedules (compliance-audit-canary and
+# ai-security-audit-canary daily, and fleet-consistency-drift-canary and
+# upgrade-retrospective-canary weekly, all rendered with the fleet-audit
 # profile) are suspended: their crons would otherwise fire real runs in the
 # middle of the shard, and a case fires one by run-now, which runs a
 # suspended schedule. This is a CI opt-in for this install, not a
@@ -2385,8 +2388,12 @@ case "${EVAL_FLEET_AUDIT_LANE}" in
       --set "platformAgent.schedules.overrides[0].suspend=true"
       --set-string "platformAgent.schedules.overrides[1].name=fleet-consistency-drift-canary"
       --set "platformAgent.schedules.overrides[1].suspend=true"
+      --set-string "platformAgent.schedules.overrides[2].name=ai-security-audit-canary"
+      --set "platformAgent.schedules.overrides[2].suspend=true"
+      --set-string "platformAgent.schedules.overrides[3].name=upgrade-retrospective-canary"
+      --set "platformAgent.schedules.overrides[3].suspend=true"
     )
-    echo "EVAL_FLEET_AUDIT_LANE=true: the install turns on the fleet-audit profile, A2A_AGENT_SCHEDULES (operator env ${fleet_audit_env_index}) and the cluster profile's unattended tier, and suspends the compliance-audit and drift canaries' crons (a case fires one by run-now)"
+    echo "EVAL_FLEET_AUDIT_LANE=true: the install turns on the fleet-audit profile, A2A_AGENT_SCHEDULES (operator env ${fleet_audit_env_index}) and the cluster profile's unattended tier, and suspends the compliance-audit, drift, ai-security-audit and upgrade-retrospective canaries' crons (a case fires one by run-now)"
     ;;
   *)
     echo "ERROR: EVAL_FLEET_AUDIT_LANE must be 'true' or 'false', got '${EVAL_FLEET_AUDIT_LANE}'." >&2
@@ -2889,6 +2896,7 @@ for ((attempt=1; attempt<=HELM_DEPLOY_ATTEMPTS; attempt++)); do
     --set-string "platformAgent.deployment.env[6].name=POST_MERGE_READS_PER_TICK" \
     --set-string "platformAgent.deployment.env[6].value=5" \
     --set "profiles.cluster.enabled=true" \
+    --set "profiles.projectPlanner.enabled=true" \
     --set "profiles.tse.enabled=true" \
     ${FLEET_AUDIT_LANE_HELM_SETS[@]+"${FLEET_AUDIT_LANE_HELM_SETS[@]}"} \
     --set-string "platformAgent.harness.eventWatcher.alertExclude[0].namespace=${EVAL_EVENT_WATCHER_EXCLUDED_NAMESPACE}" \

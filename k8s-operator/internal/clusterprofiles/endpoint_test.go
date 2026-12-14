@@ -15,13 +15,17 @@
 package clusterprofiles
 
 import (
+	"context"
 	"encoding/base64"
+	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"golang.org/x/oauth2"
 	container "google.golang.org/api/container/v1"
+	"google.golang.org/api/option"
 	"k8s.io/client-go/rest"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 )
@@ -194,5 +198,69 @@ func TestUseGoogleTokenSource(t *testing.T) {
 	}
 	if want := "Bearer test-token"; got != want {
 		t.Errorf("Authorization = %q; want %q", got, want)
+	}
+}
+
+func TestDescribeClusterViaAPISendsFieldsProjection(t *testing.T) {
+	ca := base64.StdEncoding.EncodeToString([]byte("ca-bytes"))
+	var gotPath, gotFields string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotFields = r.URL.Query().Get("fields")
+		if gotFields == "" {
+			http.Error(w, "unprojected response too large", http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(&container.Cluster{
+			Name:             "prod-a",
+			Location:         "us-central1",
+			Status:           "RUNNING",
+			CurrentNodeCount: 42,
+			Endpoint:         "10.0.0.2",
+			Autopilot:        &container.Autopilot{Enabled: true},
+			MasterAuth:       &container.MasterAuth{ClusterCaCertificate: ca},
+			ControlPlaneEndpointsConfig: &container.ControlPlaneEndpointsConfig{
+				DnsEndpointConfig: &container.DNSEndpointConfig{
+					Endpoint:             "gke-abc.us-central1.gke.goog",
+					AllowExternalTraffic: true,
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	cluster, err := describeClusterViaAPIWithOptions(
+		context.Background(),
+		Identity{Project: "demo-proj", Location: "us-central1", Cluster: "prod-a"},
+		option.WithEndpoint(srv.URL),
+		option.WithHTTPClient(srv.Client()),
+		option.WithoutAuthentication(),
+	)
+	if err != nil {
+		t.Fatalf("describeClusterViaAPIWithOptions: %v", err)
+	}
+	if want := "/v1/projects/demo-proj/locations/us-central1/clusters/prod-a"; gotPath != want {
+		t.Errorf("path = %q, want %q", gotPath, want)
+	}
+	wantFields := "autopilot,controlPlaneEndpointsConfig,currentNodeCount,endpoint,location,name,status,masterAuth/clusterCaCertificate"
+	if gotFields != wantFields {
+		t.Errorf("fields = %q, want %q", gotFields, wantFields)
+	}
+	if strings.Contains(gotFields, "nodePools") {
+		t.Errorf("fields %q must omit nodePools", gotFields)
+	}
+	if cluster.CurrentNodeCount != 42 {
+		t.Errorf("CurrentNodeCount = %d, want 42", cluster.CurrentNodeCount)
+	}
+	if cluster.Autopilot == nil || !cluster.Autopilot.Enabled {
+		t.Errorf("Autopilot = %+v, want Enabled=true", cluster.Autopilot)
+	}
+	cfg, err := ClientConfigForIdentity(cluster)
+	if err != nil {
+		t.Fatalf("ClientConfigForIdentity: %v", err)
+	}
+	if want := "https://gke-abc.us-central1.gke.goog"; cfg.Host != want {
+		t.Errorf("Host = %q, want %q", cfg.Host, want)
 	}
 }

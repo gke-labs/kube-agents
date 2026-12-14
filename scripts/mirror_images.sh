@@ -176,11 +176,11 @@ if [ "$COPY_TOOL" = "docker" ] && [ "$DRY_RUN" -ne 1 ]; then
 fi
 
 # Drop the tag from a reference that carries both a tag and a digest, leaving
-# "repo@sha256:...". Every third-party entry of the inventory pins that way
-# (hack/check-image-inventory.sh holds them to it), and so do debian and the
-# Hermes base (through tags.env) among the build-time ones, and skopeo's
-# docker:// transport refuses the combined form outright ("Docker
-# references with both a tag and digest are currently not supported"), so a
+# "repo@sha256:...". Every third-party and build-time entry of the inventory
+# pins that way (hack/check-image-inventory.sh holds them to it; the Hermes
+# base through tags.env), and skopeo's docker:// transport refuses the
+# combined form outright ("Docker references with both a tag and digest are
+# currently not supported"), so a
 # skopeo host would fail exactly those copies and mirror everything else. The
 # digest half is the one to keep: it names the same manifest the tag resolved
 # to, whereas dropping the digest would copy whatever the tag points at today

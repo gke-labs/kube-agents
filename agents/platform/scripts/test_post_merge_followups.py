@@ -205,6 +205,23 @@ class FollowupsTest(unittest.TestCase):
         self.follow(script)
         self.assertEqual((script.calls, self.row()["followup_state"]), ([], None))
 
+    def test_the_next_attempt_is_told_which_drafts_the_forge_did_not_make(self):
+        self.assertEqual(pmf.DRAFT_REFUSED_NAMES, post_merge_stepdown.DRAFT_REFUSED_NAMES)
+        add_record(self.conn, 1)
+        # Long enough that the detail is cut to its kept fields, as a real refusal's text makes it.
+        first = {"action": "retry", "draftRefused": ["revert", "other"], "errors": ["comment: 502"],
+                 "refused": {"revert": "the forge opened the proposal ready for review " + "z" * 600}}
+        script = Script(**{pmf.STEPDOWN_SCRIPT: first})
+        self.follow(script)
+        self.assertEqual(json.loads(self.row()["followup_detail"])["draftRefused"], ["revert"])
+        # An attempt that does not answer neither forgets it nor stops the one after being told.
+        with self.assertLogs("post_merge_check", level="WARNING"):
+            self.follow(Script(**{pmf.STEPDOWN_SCRIPT: TimeoutError("sandbox timed out")}), minutes=1)
+        self.assertEqual(json.loads(self.row()["followup_detail"])["draftRefused"], ["revert"])
+        script = Script(**{pmf.STEPDOWN_SCRIPT: {"action": "stepped-down", "draftRefused": ["revert"]}})
+        self.follow(script, minutes=2)
+        self.assertEqual(script.calls[0][1][-2:], ["--draft-refused", "revert"])
+
     def test_a_revert_an_earlier_attempt_opened_is_named_in_the_give_up(self):
         add_record(self.conn, 1, followup_state="retry", followup_attempts=pmf.FOLLOWUP_ATTEMPTS - 1,
                    followup_detail=json.dumps({"action": "retry", "revert": "https://x/pull/9"}))

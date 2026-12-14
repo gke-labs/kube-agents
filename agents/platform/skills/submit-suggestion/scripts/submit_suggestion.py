@@ -384,6 +384,10 @@ RETRY_THE_DELETE = frozenset(
 # The forge throttled or failed one of the delete's own reads. Transient, so
 # not a verdict on the name either, but retrying at once meets the same limit.
 WAIT_THEN_RETRY_THE_DELETE = frozenset({"FORGE_RATE_LIMITED", "FORGE_UNAVAILABLE"})
+# The broker's refusal of a `proposal-create` in draft mode whose proposal the
+# forge opened ready for review (`vcs_broker.DRAFT_NOT_MADE_CODE`). That
+# proposal is open, so a lookup by branch finds it; it is not a racing run's.
+DRAFT_NOT_MADE_CODE = "DRAFT_NOT_MADE"
 # The `branch-view` read that comes before the delete failed the same way.
 READ_FAILED = frozenset({"FORGE_CALL_FAILED", "GIT_FAILED"})
 # The delete's verdicts on the name itself, the only refusals a different name
@@ -940,7 +944,11 @@ def _land_proposal(
             {"title": title, "body": body, "source": branch, "target": base},
             repository=repo,
         )
-    except vcs_client.VcsError:
+    except vcs_client.VcsError as refused:
+        # The broker's draft-mode refusal names the proposal this very create
+        # opened; adopting it would report the refusal as a success.
+        if refused.code == DRAFT_NOT_MADE_CODE:
+            raise
         # The race the pre-publish lookup leaves: a retried card, or a sibling
         # run, opened the proposal between that read and this write. Asking
         # again is the difference between reporting a submission that landed as

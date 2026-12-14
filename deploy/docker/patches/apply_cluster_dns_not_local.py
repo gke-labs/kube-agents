@@ -28,6 +28,27 @@ The edit puts an early ``return False`` for Kubernetes service DNS ahead of the
 ``.local`` rule, so a real mDNS host (``nas.local``), loopback, an unqualified
 name and a private address stay local. The suffixes are matched on the parsed
 hostname, which ``urllib`` lowercases.
+
+A second edit, in ``get_cached_context_length``, stops anything reading the
+gateway's context window from ``<profile>/context_length_cache.yaml``. The window
+belongs to the model behind the gateway, but the cache keys it by the alias
+and the URL (``model-default@http://inference-gateway...``), and neither
+changes when the install's model does. Upstream re-probes a cached window only
+for a local endpoint (``_reconcile_local_cached_context_length``), and the
+first edit takes the gateway off that path, so a cloud-classified gateway's
+entry was trusted for good. After a model whose server reports 32,768 tokens
+was swapped for a 1M one, every worker on a profile that had cached the small
+window refused to start, below Hermes' 64,000-token minimum, until someone
+deleted the file (gke-labs/kube-agents#8943). Returning no cached window for
+service DNS makes each process read the window from the gateway's ``/models``,
+which LiteLLM answers from the live model's ``model_info``; upstream's own
+five-minute ``/models`` memo still spares repeated calls. The edit sits in the
+lookup rather than in ``_skip_persistent_context_cache`` because some readers
+call the lookup directly (``model_tools``' tool-search budget), and upstream
+still writes the file from a provider error or a usage probe; an entry written
+there is never read back for the gateway. Service DNS stays
+cloud for timeouts and local-server probes, which is what the first edit was
+added for.
 """
 
 from __future__ import annotations
@@ -62,6 +83,21 @@ INSERTED_LINES = (
 )
 
 
+# The def whose body gains the cache skip: the one lookup every reader of the
+# persistent cache goes through. Located by AST.
+CACHE_SKIP_DEF = "get_cached_context_length"
+
+# The upstream helper the skip calls, imported by model_metadata from utils.
+CACHE_SKIP_HOSTNAME = "base_url_hostname"
+
+CACHE_MARKER = "kube-agents patch: cluster-dns-no-context-cache"
+
+CACHE_SKIP_LINES = (
+    f"if {CACHE_SKIP_HOSTNAME}(base_url or \"\").endswith({CLUSTER_DNS_SUFFIXES!r}):  # {CACHE_MARKER}",
+    "    return None",
+)
+
+
 def inserted(indent: str) -> str:
     """The inserted guard at the def's body indentation."""
     return "".join(indent + line + "\n" for line in INSERTED_LINES)
@@ -69,7 +105,7 @@ def inserted(indent: str) -> str:
 
 def apply(root: Path) -> None:
     patch = patchlib.Patch(root, METADATA_RELATIVE, prefix="cluster-dns-not-local")
-    patch.refuse_if_patched(MARKER)
+    patch.refuse_if_patched(MARKER, CACHE_MARKER)
     definition = patch.find_def(LOCAL_DEF, label="local endpoint classification")
     indent = definition.body_indent
     # Bounded by line breaks, so the guard is matched whole and only at the
@@ -86,7 +122,20 @@ def apply(root: Path) -> None:
     # Just past the guard's own line break, where the next line begins.
     offset = definition.start + matches[0].end()
     patch.splice(offset, offset, inserted(indent))
-    patch.commit("kubernetes service DNS classified as a cloud endpoint")
+    skip = patch.find_def(CACHE_SKIP_DEF, label="persistent context cache lookup")
+    if not re.search(r"^from utils import .*\b" + CACHE_SKIP_HOSTNAME + r"\b", patch.source, re.M):
+        raise SystemExit(
+            f"cluster-dns-not-local patch: {METADATA_RELATIVE}: {CACHE_SKIP_HOSTNAME} "
+            f"is no longer imported from utils, so {CACHE_SKIP_DEF}() cannot call it. {patch.note}"
+        )
+    patch.insert(
+        skip.body_start,
+        "".join(skip.body_indent + line + "\n" for line in CACHE_SKIP_LINES),
+    )
+    patch.commit(
+        "kubernetes service DNS classified as a cloud endpoint, its context "
+        "window not read from the persistent cache"
+    )
 
 
 if __name__ == "__main__":

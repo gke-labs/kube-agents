@@ -204,6 +204,10 @@ type gatewayScenario struct {
 	// gateway publishes on can produce. A delay inside noticeSettle is the
 	// notice the window exists to catch; past it, the notice is dropped.
 	lateNotice time.Duration
+	// ack, when set, is the acknowledgement notice posted for every turn in
+	// place of "Working on it…": with root giving turns one task, the same
+	// words each time, as a steer's acknowledgement is.
+	ack string
 	// refuseProfiles maps an addressee to the reason the gateway refuses a
 	// turn naming it (an unknown profile, a tier it doesn't run at, a
 	// target out of scope): a notice and no task, as the console door's
@@ -332,8 +336,12 @@ func runFakeGateway(t *testing.T, url string, js jetstream.JetStream, sc gateway
 		// console relay does (kind "result"), is not a notice about this
 		// turn and must not be taken for one.
 		_ = nc.Publish(fmt.Sprintf(consoleOutSubject, token), mustJSON(t, ConsoleOutFrame{MessageID: "r-task-earlier", Text: "an earlier answer", Kind: "result"}))
+		ack := "Working on it…"
+		if sc.ack != "" {
+			ack = sc.ack
+		}
 		if sc.lateNotice == 0 {
-			notice("Working on it…")
+			notice(ack)
 		}
 		root, finish := fmt.Sprintf("task-root%d", i), sc.finish
 		if sc.root != nil {
@@ -353,7 +361,7 @@ func runFakeGateway(t *testing.T, url string, js jetstream.JetStream, sc gateway
 		publishSubmission(t, js, fakeAddressee, root, conv, text, "")
 		if sc.lateNotice > 0 {
 			time.Sleep(sc.lateNotice)
-			notice("Working on it…")
+			notice(ack)
 		}
 		switch {
 		case sc.delegate:
