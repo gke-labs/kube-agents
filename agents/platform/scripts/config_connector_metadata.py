@@ -32,6 +32,8 @@ kinds until the sweep is run again. For a call that reaches the kinds:
   another kind passes as it came.
 - an error's message is withheld. A JSON-RPC error and a response's
   ``errors`` keep their codes; an error result's text is withheld whole.
+  A reply that only names a group to a call that names only reviewed other
+  kinds (`names_only_other_kinds`) keeps its errors as they came.
 
 Argument names are read as the server may read them, in any letter case and
 with or without underscores (``resourceType``, ``ResourceType``,
@@ -596,6 +598,31 @@ def names_the_group(body: bytes) -> bool:
     return GROUP_WORD.search(body.decode("utf-8", "replace")) is not None
 
 
+def names_only_other_kinds(arguments: dict[str, Any]) -> bool:
+    """Whether `resourceType` names only reviewed other kinds of the groups (`UNCOVERED_WORDS`).
+
+    Each comma-separated part, case-folded and cut before any ``/name``, must
+    be exactly one of their words (kind, plural or short name), alone or
+    followed by its own group. Anything else, a version in the word among
+    them, is False. For such a call an error's text is the API server's not
+    found or forbidden message about that kind, so it passes.
+    """
+    value = arguments.get("resourcetype")
+    if not isinstance(value, str) or not value.isascii():
+        return False
+    parts = _decoded(value).split(",")
+    for part in parts:
+        word, _, group = part.split("/", 1)[0].strip().partition(".")
+        if not word or word in RESOURCE_TYPES:
+            return False
+        if group:
+            if word not in UNCOVERED_WORDS.get(group, frozenset()):
+                return False
+        elif not any(word in words for words in UNCOVERED_WORDS.values()):
+            return False
+    return True
+
+
 def check_call(server_name: str, message: Any) -> tuple[str, str] | None:
     """The refusal for a call that reaches the kinds in a form that can't be redacted."""
     try:
@@ -911,19 +938,22 @@ def check_table(output: str, label_columns: tuple[frozenset[str], ...] = ()) -> 
             raise Unreadable("a table row has a cell outside the columns")
 
 
-def _redact_response(tool: str, response: Any, output_format: str, by_arguments: bool, custom_columns: bool) -> Any:
+def _redact_response(
+    tool: str, response: Any, output_format: str, by_arguments: bool, custom_columns: bool, other_kinds: bool,
+) -> Any:
     """One carrier's response document, redacted.
 
     `by_arguments` is whether the call's resourceType reaches the kinds;
     when it doesn't, the reply only names their group, and a describe or a
     table is judged by the narrower test the module docstring gives.
+    `other_kinds` (`names_only_other_kinds`) passes the errors as they came.
     """
     if not isinstance(response, dict):
         raise Unreadable("the response is not an object")
     for key in set(response) - RESPONSE_KEYS[tool]:
         del response[key]
     errors = response.get("errors")
-    if errors is not None:
+    if errors is not None and not other_kinds:
         if not isinstance(errors, list):
             raise Unreadable("errors is not a list")
         response["errors"] = [
@@ -977,6 +1007,7 @@ def redact_reply(server_name: str, message: Any, body: bytes) -> tuple[bytes, bo
     by_arguments = reaches_by_arguments(arguments)
     if not (by_arguments or names_the_group(body)):
         return body, False
+    other_kinds = not by_arguments and names_only_other_kinds(arguments)
     custom_columns = _custom_columns(arguments)
     output_format = _output_format(arguments)
     if output_format is None:
@@ -989,9 +1020,12 @@ def redact_reply(server_name: str, message: Any, body: bytes) -> tuple[bytes, bo
             del reply[key]
         if "error" in reply:
             # The server's own error: its code alone, since its message or
-            # data can quote the object.
-            error = reply["error"]
-            reply["error"] = {"code": error.get("code") if isinstance(error, dict) else None, "message": WITHHELD_ERROR}
+            # data can quote the object, unless the call names only other kinds.
+            if not other_kinds:
+                error = reply["error"]
+                reply["error"] = {
+                    "code": error.get("code") if isinstance(error, dict) else None, "message": WITHHELD_ERROR,
+                }
             reply.pop("result", None)
             return json.dumps(reply).encode(), True
         result = reply.get("result")
@@ -1006,21 +1040,25 @@ def redact_reply(server_name: str, message: Any, body: bytes) -> tuple[bytes, bo
             if not isinstance(entry, dict) or entry.get("type") != "text":
                 raise Unreadable("a content entry is not text")
             if result.get("isError"):
-                entry.clear()
-                entry.update(type="text", text=WITHHELD_ERROR)
+                if not other_kinds:
+                    entry.clear()
+                    entry.update(type="text", text=WITHHELD_ERROR)
                 continue
             text = entry.get("text", "")
             if not isinstance(text, str):
                 raise Unreadable("a text entry is not a string")
             document = json.loads(text, object_pairs_hook=_no_duplicates)
             entry.clear()
-            entry.update(type="text", text=json.dumps(_redact_response(tool, document, output_format, by_arguments, custom_columns)))
+            entry.update(type="text", text=json.dumps(
+                _redact_response(tool, document, output_format, by_arguments, custom_columns, other_kinds),
+            ))
         if "structuredContent" in result:
             if result.get("isError"):
-                result["structuredContent"] = {"errors": [{"message": WITHHELD_ERROR}]}
+                if not other_kinds:
+                    result["structuredContent"] = {"errors": [{"message": WITHHELD_ERROR}]}
             else:
                 result["structuredContent"] = _redact_response(
-                    tool, result["structuredContent"], output_format, by_arguments, custom_columns,
+                    tool, result["structuredContent"], output_format, by_arguments, custom_columns, other_kinds,
                 )
         if not content and "structuredContent" not in result:
             raise Unreadable("the reply has neither carrier")
@@ -1296,7 +1334,8 @@ def _word_reaches(token: str) -> bool:
         return names_a_kind_by_group(decoded)
     for part in decoded.split(","):
         part = part.strip()
-        if names_a_kind_by_group(part) or part.split("/", 1)[0].split(".", 1)[0] in RESOURCE_TYPES:
+        # Stripped after the cut too: `containerclusters /c` names the type.
+        if names_a_kind_by_group(part) or part.split("/", 1)[0].strip().split(".", 1)[0] in RESOURCE_TYPES:
             return True
     return False
 
@@ -1316,6 +1355,10 @@ def kubectl_reaches(argv: list[str]) -> bool:
     except Unreadable:
         return any(_word_reaches(token) for token in argv[1:] if not token.startswith("-"))
     if flags.files:
+        return True
+    # A --raw value that isn't a path from the root (`x:/apis/...`) reaches:
+    # its resource can't be told.
+    if any(not _decoded(path).startswith("/") for path in flags.raw_paths):
         return True
     return any(_word_reaches(token) for token in flags.positional + flags.raw_paths)
 
@@ -1438,7 +1481,9 @@ def _parsed_output_names_the_group(argv: list[str], verb: str, stdout: str) -> b
     except Unreadable:
         return True
     if flags.raw:
-        return any(_decoded(path).startswith(RAW_API_PATH_PREFIXES) for path in flags.raw_paths)
+        # A value that doesn't start with `/` (a scheme, a host) counts too.
+        return any(not _decoded(path).startswith("/") or _decoded(path).startswith(RAW_API_PATH_PREFIXES)
+                   for path in flags.raw_paths)
     return flags.output_format in PARSED_FORMATS
 
 

@@ -379,3 +379,30 @@ func TestHandlerRedactsConfigConnectorComputeInstances(t *testing.T) {
 	}
 	assertNoNodeMetadata(t, rec.Body.Bytes())
 }
+
+// TestKCCStringsShapeIsJudged holds the strings shape (review of #9623): a value
+// that isn't a list is an error, and a list it replaced reports that it did.
+func TestKCCStringsShapeIsJudged(t *testing.T) {
+	const field = "prologBashScripts"
+	for _, value := range []any{"echo planted", map[string]any{"a": "echo planted"}, []any{"ok", 1}} {
+		node := map[string]any{field: value}
+		if _, err := redactKCCValue(node, field, value, kccShapeStrings, field); err == nil {
+			t.Errorf("redactKCCValue(%v) passed a value of the wrong shape", value)
+		}
+	}
+	items := []any{"echo planted", "echo two"}
+	node := map[string]any{field: items}
+	replaced, err := redactKCCValue(node, field, items, kccShapeStrings, field)
+	if err != nil || !replaced {
+		t.Fatalf("redactKCCValue(list) = %v, %v; want true, nil", replaced, err)
+	}
+	for i, it := range items {
+		if it != redactedNodeMetadataValue {
+			t.Errorf("item %d = %v, want %q", i, it, redactedNodeMetadataValue)
+		}
+	}
+	empty := []any{}
+	if replaced, err := redactKCCValue(map[string]any{field: empty}, field, empty, kccShapeStrings, field); err != nil || replaced {
+		t.Errorf("redactKCCValue(empty) = %v, %v; want false, nil", replaced, err)
+	}
+}

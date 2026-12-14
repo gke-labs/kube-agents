@@ -68,6 +68,7 @@ class ReachTest(unittest.TestCase):
             "containercluster.container.cnrm.cloud.google.com",
             "containercluster.v1beta1.container.cnrm.cloud.google.com",
             "gcp", "all", "pod,containernodepool", " containercluster ", "containercluster/c",
+            "containerclusters /c", "computeinstance /i",
         ):
             with self.subTest(value=value):
                 self.assertTrue(ccm.reaches_by_arguments(ccm._arguments({"resourceType": value})))
@@ -238,6 +239,41 @@ class RedactReplyTest(unittest.TestCase):
         for response in carried(body):
             self.assertEqual(response["errors"], [{"code": 5, "message": ccm.WITHHELD_ERROR}])
         self.redacted(call(resourceType="containercluster"), {"output": PLANTED}, is_error=True)
+
+    def test_an_error_of_a_read_of_another_kind_of_the_groups_passes(self):
+        # Review of #9623: an error about a reviewed other kind is the API
+        # server's not found or forbidden message, and passes as it came.
+        text = 'computenetworks.compute.cnrm.cloud.google.com "missing" not found'
+        for resource_type in ("computenetworks", "ComputeNetwork", "gcpcomputenetwork", "computenetworks/missing",
+                              "computenetworks /missing", "computenetwork.compute.cnrm.cloud.google.com",
+                              "computenetworks,computedisks"):
+            with self.subTest(resource_type=resource_type):
+                message = call(resourceType=resource_type, name="missing", outputFormat="json")
+                errors = {"output": "", "errors": [{"code": 5, "message": text}]}
+                self.assertEqual(json.loads(ccm.redact_reply("gke", message, reply(errors))[0])["result"]["structuredContent"],
+                                 errors)
+                result = reply({"output": text}, is_error=True)
+                self.assertEqual(json.loads(ccm.redact_reply("gke", message, result)[0]), json.loads(result))
+                rpc = json.dumps({"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": text}}).encode()
+                self.assertEqual(json.loads(ccm.redact_reply("gke", message, rpc)[0]), json.loads(rpc))
+
+    def test_an_error_of_a_near_miss_word_stays_withheld(self):
+        # Only an exact word of a reviewed other kind passes the error: a
+        # misspelling, a version in the word, another group, a mixed list.
+        text = 'computenetworkz.compute.cnrm.cloud.google.com "missing" not found'
+        for resource_type in ("computenetworkz", "computenetwork.v1beta1.compute.cnrm.cloud.google.com",
+                              "computenetwork.container.cnrm.cloud.google.com", "computenetworks,cc-unknown-alias",
+                              "computenetworks,pods", "computenetworks,"):
+            with self.subTest(resource_type=resource_type):
+                message = call(resourceType=resource_type, name="missing", outputFormat="json")
+                body = ccm.redact_reply("gke", message, reply({"output": "", "errors": [{"code": 5, "message": text}]}))[0]
+                for response in carried(body):
+                    self.assertEqual(response["errors"], [{"code": 5, "message": ccm.WITHHELD_ERROR}])
+                body = ccm.redact_reply("gke", message, reply({"output": text}, is_error=True))[0]
+                self.assertNotIn(b"missing", body)
+                rpc = json.dumps({"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": text}}).encode()
+                self.assertEqual(json.loads(ccm.redact_reply("gke", message, rpc)[0])["error"]["message"],
+                                 ccm.WITHHELD_ERROR)
 
     def test_a_reply_that_names_the_group_is_redacted_whatever_the_spelling(self):
         body = self.redacted(call(resourceType="cc-unknown-alias", outputFormat="yaml"), {"output": yaml.safe_dump(POOL)})
@@ -979,6 +1015,50 @@ class SecondReviewFixesTest(unittest.TestCase):
         other = kubectl("get", "computenetworks,computeinstances", "--show-kind")
         net = "NAME                                             AGE\ncomputenetwork.compute.cnrm.cloud.google.com/n   5d\n"
         self.assertEqual(ccm.kubectl_redact_output(other, net, False), (net, "kept"))
+
+
+class ThirdReviewFixesTest(unittest.TestCase):
+    """Review of #9623 (Fuxiao-Gao): each part a test now holds."""
+
+    INSTANCE = {"apiVersion": "compute.cnrm.cloud.google.com/v1beta1", "kind": "ComputeInstance",
+                "metadata": {"name": "vm"}}
+
+    def test_a_shape_of_the_wrong_type_is_unreadable(self):
+        tpu = {"apiVersion": "tpu.cnrm.cloud.google.com/v1alpha1", "kind": "TPUQueuedResource",
+               "metadata": {"name": "q"}, "spec": {"tpu": {"nodeSpec": {"node": {"metadata": {"k": PLANTED}}}}}}
+        for doc in (
+            dict(self.INSTANCE, spec={"metadata": {"k": PLANTED}}),
+            dict(self.INSTANCE, spec={"metadata": [{"key": "k", "value": PLANTED, "note": PLANTED}]}),
+            tpu,
+        ):
+            with self.subTest(doc=doc):
+                with self.assertRaises(ccm.Unreadable):
+                    ccm.redact_document(json.loads(json.dumps(doc)))
+
+    def test_the_short_names_of_the_other_kinds_dont_reach(self):
+        for word in ("gcpcomputenetwork", "gcpcomputedisks"):
+            with self.subTest(word=word):
+                self.assertFalse(ccm.reaches_by_arguments(ccm._arguments({"resourceType": word})))
+                self.assertFalse(ccm.kubectl_reaches(kubectl("get", word)))
+
+    def test_a_raw_value_that_isnt_a_path_from_the_root_reaches_and_is_read(self):
+        page = json.dumps({"apiVersion": "compute.cnrm.cloud.google.com/v1beta1", "kind": "ComputeInstanceList",
+                           "items": [dict(self.INSTANCE, spec={"metadataStartupScript": PLANTED})]})
+        argv = kubectl("get", "--raw", "computenetworks.x:/apis/compute.cnrm.cloud.google.com/v1beta1/computeinstances")
+        self.assertTrue(ccm.kubectl_reaches(argv))
+        out, outcome = ccm.kubectl_redact_output(argv, page, False)
+        self.assertIn(outcome, ("redacted", "withheld"))
+        self.assertNotIn(PLANTED, out)
+
+    def test_output_of_an_argv_whose_flags_cant_be_read_is_read(self):
+        page = json.dumps({"apiVersion": "compute.cnrm.cloud.google.com/v1beta1", "kind": "ComputeInstanceList",
+                           "items": [dict(self.INSTANCE, spec={"metadataStartupScript": PLANTED})]})
+        argv = kubectl("get", "-A=false", "--raw=/apis/compute.cnrm.cloud.google.com/v1beta1/computeinstances?limit=500")
+        with self.assertRaises(ccm.Unreadable):
+            ccm.KubectlFlags(argv)
+        out, outcome = ccm.kubectl_redact_output(argv, page, False)
+        self.assertIsNotNone(outcome)
+        self.assertNotIn(PLANTED, out)
 
 if __name__ == "__main__":
     unittest.main()

@@ -85,7 +85,7 @@ NAMESPACE_CHECK_OUTPUT = "name"
 # docs/designs/config-connector-node-metadata.md; a test holds the two equal). The
 # broker refuses a JSONPath read of these, because it can't redact one, and redacts a
 # JSON read. So each is read apart from the batches, alone, as JSON, and
-# `parse_json_kcc_items` takes from it the same six fields `KCC_OBJECT_JSONPATH`
+# `parse_json_kcc_page` takes from it the same six fields `KCC_OBJECT_JSONPATH`
 # projects.
 JSON_READ_CRDS: frozenset[str] = frozenset({
     "aiplatformnotebookruntimetemplates.aiplatform.cnrm.cloud.google.com",
@@ -290,20 +290,15 @@ def parse_projected_kcc_items(stdout: str) -> tuple[int, list[dict], str]:
     return 0, items, ""
 
 
-def parse_json_kcc_items(stdout: str) -> tuple[int, list[dict], str]:
-    """Parse a `kubectl get ... -o json` list into the item dicts `parse_projected_kcc_items` builds.
+def parse_json_kcc_page(stdout: str) -> tuple[int, list[dict], str, str | None]:
+    """Parse one page of a `kubectl get ... -o json` list into the item dicts
+    `parse_projected_kcc_items` builds, with the list's continue token (or None).
 
     The same six fields, judged the same way: an item with no kind or name, a
     generation that isn't an integer, or a `.status` that isn't an object fails
     the read. A `.spec.mode` that isn't a string is kept as the compact JSON
     the JSONPath printer would print.
     """
-    code, items, err, _token = parse_json_kcc_page(stdout)
-    return code, items, err
-
-
-def parse_json_kcc_page(stdout: str) -> tuple[int, list[dict], str, str | None]:
-    """`parse_json_kcc_items` for one page of a list, with the list's continue token (or None)."""
     try:
         doc = json.loads(stdout)
     except Exception as exc:

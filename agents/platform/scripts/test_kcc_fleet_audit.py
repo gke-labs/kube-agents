@@ -941,6 +941,23 @@ class KccFleetAuditTest(unittest.TestCase):
         self.assertEqual((code, items, err), (1, [], kcc.REPEATED_CONTINUE_ERROR))
         self.assertEqual(run.call_count, 2)
 
+    def test_json_read_pages_fail_whole_when_a_later_page_fails(self) -> None:
+        # Review of #9623: the pages read before a failed one aren't a complete read.
+        first = json.dumps({
+            "apiVersion": "compute.cnrm.cloud.google.com/v1beta1", "kind": "ComputeInstanceList",
+            "metadata": {"continue": "next"}, "items": [{"kind": "ComputeInstance", "metadata": {"name": "a"}}],
+        })
+        pages = [_completed(0, stdout=first), _completed(1, stderr="Error from server (InternalError): boom")]
+        with mock.patch("subprocess.run", side_effect=pages) as run:
+            code, items, err = kcc.read_json_kind_paged(
+                "computeinstances.compute.cnrm.cloud.google.com", kcc.CRD_SCOPE_NAMESPACED, "v1beta1", {},
+                time.monotonic() + 60, time.monotonic, None,
+            )
+        self.assertNotEqual(code, 0)
+        self.assertEqual(items, [])
+        self.assertTrue(err)
+        self.assertEqual(run.call_count, 2)
+
     def test_json_read_pages_halves_a_cut_page_and_fails_closed(self) -> None:
         crd = "computeinstances.compute.cnrm.cloud.google.com"
         token = "eyJ2IjoibWV0YS5rOHMuaW8vdjEiLCJzdGFydCI6ImEifQ=="
@@ -1146,19 +1163,19 @@ class KccFleetAuditTest(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertIn(planted, res.stdout)
-            self.assertEqual(kcc.parse_json_kcc_items(res.stdout), (0, projected, ""))
+            self.assertEqual(kcc.parse_json_kcc_page(res.stdout)[:3], (0, projected, ""))
 
             redacted, outcome = ccm.kubectl_redact_output(json_cmd, res.stdout, False)
             self.assertEqual(outcome, "redacted")
             self.assertNotIn(planted, redacted)
-            self.assertEqual(kcc.parse_json_kcc_items(redacted), (0, projected, ""))
+            self.assertEqual(kcc.parse_json_kcc_page(redacted)[:3], (0, projected, ""))
             by_name = {row["name"]: row for row in (kcc.evaluate_kcc_item(item) for item in projected)}
             self.assertEqual(by_name["prod"]["reason"], "UpdateFailed")
         finally:
             server.shutdown()
             server.server_close()
 
-    def test_parse_json_kcc_items_fails_closed_on_what_it_cannot_read(self) -> None:
+    def test_parse_json_kcc_page_fails_closed_on_what_it_cannot_read(self) -> None:
         for stdout in (
             "",
             "not json",
@@ -1170,7 +1187,7 @@ class KccFleetAuditTest(unittest.TestCase):
             '{"items": [{"kind": "ContainerCluster", "metadata": {"name": "a"}, "status": []}]}',
         ):
             with self.subTest(stdout=stdout):
-                code, items, err = kcc.parse_json_kcc_items(stdout)
+                code, items, err = kcc.parse_json_kcc_page(stdout)[:3]
                 self.assertEqual((code, items), (1, []))
                 self.assertTrue(err)
 

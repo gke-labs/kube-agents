@@ -163,6 +163,27 @@ class SweepTest(unittest.TestCase):
                 out.stdout.splitlines(),
             )
 
+    def test_check_reports_a_record_kind_that_no_crd_defines(self) -> None:
+        # Review of #9623: a kind of the record with no CRD file is a line, not silence.
+        group = "compute.cnrm.cloud.google.com"
+        files = {"a.yaml": crd("ComputeProjectMetadata", group, {"metadata": STRING_MAP})}
+        with TemporaryDirectory() as tmp:
+            record = Path(tmp) / "record.json"
+            record.write_text(json.dumps({
+                "kcc_commit": "0" * 40,
+                "kinds": [
+                    {"group": group, "kind": "ComputeProjectMetadata", "resource": "computeprojectmetadatas",
+                     "paths": [{"path": "spec.metadata", "shape": "map"}]},
+                    {"group": group, "kind": "ComputeGone", "resource": "computegones",
+                     "paths": [{"path": "spec.metadata", "shape": "map"}]},
+                ],
+                "reviewed_not_instance_metadata": [], "uncovered_kinds": [],
+            }), encoding="utf-8")
+            out = self.run_sweep(files, "--check", str(record))
+        self.assertEqual(1, out.returncode, out.stdout)
+        self.assertIn("shape: ComputeGone\tcompute.cnrm.cloud.google.com\t-\t-\trecord has the kind, no CRD defines it",
+                      out.stdout.splitlines())
+
     def test_a_directory_with_no_crds_is_an_error(self) -> None:
         self.assertEqual(2, self.run_sweep({"x.yaml": "kind: ConfigMap\n"}).returncode)
 

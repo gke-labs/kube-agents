@@ -100,6 +100,8 @@ the verbosity flags `-v` and `--vmodule` (a verbose log prints each response who
 it can't read. It reads the arguments as kubectl's flag parser does, so the token after a flag that
 takes a value is that flag's value, not a resource word. A read counts as one of the kinds when a
 resource word in it names one of them, `gcp` or `all`, or when it reads from a file (`-f`, `-k`).
+Every word left after the flags is read as a resource word, an object's name too, so a read of
+another resource whose name is one of the kinds' words counts as well.
 A help request passes, since kubectl then reads nothing. A raw read of their collections, which the
 broker's raw path rule admits for Config Connector groups, is parsed as JSON and redacted, and must
 name its kind. The JSON or YAML output of any other `get` or `wait` that names one of the kinds' API
@@ -109,7 +111,9 @@ command's output is replaced by a note.
 Both broker paths also decide by the kinds' API groups. A word that carries one of those groups,
 or a raw path in one, counts as one of the kinds unless it names another kind of that group in the
 same review (the record below lists them, with their short names), so the other kinds read as
-before. **A kind that a newer Config Connector adds to one of these groups is refused, in the forms
+before. On the MCP relay, an error answering a call that names only those other kinds (the API
+server's not found or forbidden message) passes too; other errors in a reply that names a group
+are withheld. **A kind that a newer Config Connector adds to one of these groups is refused, in the forms
 above, when a read names it with its group, until the review is run again and the record lists
 it.** An object of an unknown kind in one of the groups is withheld (refused, on the MCP relay) for
 the same reason. A bare word is matched against the word list only, so a short name a newer release

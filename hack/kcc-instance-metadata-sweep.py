@@ -200,6 +200,7 @@ def covered_shape_drift(crd_dir: Path, record: dict[str, Any]) -> list[str]:
     """A line for each path of the record's kinds whose schema, in a served version of its CRD,
     isn't the shape the record gives it, or isn't there."""
     covered = {(kind["group"], kind["kind"]): kind["paths"] for kind in record["kinds"]}
+    seen = set()
     lines = []
     for crd_file in sorted(crd_dir.glob("*.yaml")):
         for doc in yaml.safe_load_all(crd_file.read_text(encoding="utf-8")):
@@ -209,6 +210,7 @@ def covered_shape_drift(crd_dir: Path, record: dict[str, Any]) -> list[str]:
             paths = covered.get((spec["group"], spec["names"]["kind"]))
             if paths is None:
                 continue
+            seen.add((spec["group"], spec["names"]["kind"]))
             for version in spec.get("versions") or []:
                 if not version.get("served"):
                     continue
@@ -221,6 +223,8 @@ def covered_shape_drift(crd_dir: Path, record: dict[str, Any]) -> list[str]:
                             f"shape: {spec['names']['kind']}\t{spec['group']}\t{version['name']}\t"
                             f"{entry['path']}\trecord {entry['shape']}, CRD {have}"
                         )
+    for group, kind in sorted(set(covered) - seen):
+        lines.append(f"shape: {kind}\t{group}\t-\t-\trecord has the kind, no CRD defines it")
     return lines
 
 

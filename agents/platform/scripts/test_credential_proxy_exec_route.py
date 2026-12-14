@@ -1110,7 +1110,7 @@ class ExecConfigConnectorTest(unittest.TestCase):
         status, body = self.as_profile(raw)
         self.assertEqual(200, status, body)
         self.assertNotIn(self.VALUE, body["stdout"])
-        code, items, _err = kcc_fleet_audit.parse_json_kcc_items(body["stdout"])
+        code, items, _err = kcc_fleet_audit.parse_json_kcc_page(body["stdout"])[:3]
         self.assertEqual((0, ["vm"]), (code, [item["metadata"]["name"] for item in items]))
         args = self.recorded("")
         batch = kcc_fleet_audit._build_get_cmd(
