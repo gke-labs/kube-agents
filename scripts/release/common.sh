@@ -5,6 +5,17 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 export REPO_ROOT
 
+# Every cosign signature a release writes goes through the retry script the
+# publish workflows sign with (.github/scripts/cosign_retry.sh): a transient
+# Sigstore error (a Rekor 5xx, an HTML error page, a reset connection or a
+# timeout) is tried again, at most 3 attempts in all; any other failure, and
+# the third, returns cosign's own status. Its path is taken from this file's
+# own location, so a caller that points REPO_ROOT elsewhere still finds it.
+COSIGN_RETRY_SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/.github/scripts/cosign_retry.sh"
+cosign_with_retry() {
+  "${COSIGN_RETRY_SCRIPT}" cosign "$@"
+}
+
 # gke_dns_endpoint_flag, so release automation reaches a cluster over the same
 # endpoint the installer would.
 # shellcheck source=scripts/installer/gke_dns_endpoint.sh
