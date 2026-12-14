@@ -28,7 +28,7 @@ Write the phases to a JSON file as a list of `{"name", "gate"}` objects. Leave o
 
 ## 3. Pick the id
 
-Clone the project repository. Take the next free id for this year (`PLN-YYYY-NNN`), where `YYYY` is the year of today's date, free across every plan in the repository: `knowledge/plan/` and `knowledge/plans/`, and the `plan/` and `plans/` directories beside any record directory `.kube-agents/intent.yaml` names. Ids are three digits or more. The script refuses an id whose year isn't the date's.
+Clone the project repository. Take the next free id for this year (`PLN-YYYY-NNN`), where `YYYY` is the year of today's date, free across every plan in the repository: `knowledge/plan/` and `knowledge/plans/`, and the `plan/` and `plans/` directories beside any record directory `.kube-agents/intent.yaml` names. The number after the year is three to six digits. The script refuses an id whose year isn't the date's.
 
 ## 4. Build it
 
