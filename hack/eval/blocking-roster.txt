@@ -46,5 +46,5 @@
 # cite what the record says about it. A held-out seat has no name here: it
 # is withdrawn by moving its line from presubmit-cases.txt back to
 # nightly-cases.txt, no roster edit.
-# DO NOT MERGE: twin-only, the drift canary case alone.
-fleet-drift-canary-votes-over-child-records
+# DO NOT MERGE: twin-only, the upgrade retrospective canary case alone.
+upgrade-retrospective-canary-merges-child-reviews

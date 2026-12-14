@@ -328,10 +328,13 @@ KNOWN_UNREGISTERED = {
     "planner-stays-in-the-managed-repos": (
         "#8280: needs the project-planner profile on the eval install and #8290's repository read for a targetless profile task"
     ),
-    # The upgrade retrospective canary's case, parked for the same reason;
-    # its entry goes when it joins the lane's file (#8996).
-    "upgrade-retrospective-canary-merges-child-reviews": (
-        "#8996: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which only the fleet-audit lane sets; joins its file once measured"
+    # The drift canary's case (#5620). It needs an install with
+    # profiles.fleetAudit on, the schedule reconciler on (A2A_AGENT_SCHEDULES)
+    # and `unattended` on the cluster profile's card, which only the
+    # fleet-audit lane sets (hack/eval/fleet-audit-lane-cases.txt, #7832). The
+    # entry goes when the case joins that file.
+    "fleet-drift-canary-votes-over-child-records": (
+        "#5620: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which only the fleet-audit lane sets; joins its file once measured"
     ),
     # The ai-security-audit canary's case (#5620), on the drift canary's terms
     # above: the same install needs, which only the fleet-audit lane sets. The
