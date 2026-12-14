@@ -39,7 +39,7 @@ The frontmatter fields that matter for an answer:
   - `superseded`: replaced. `superseded_by` names the record that replaced it; cite that one as the current rule.
   - `rejected` or `retired`: history only. Cite it only as "tried before and not kept".
 - `date`: when it was recorded. Always give it.
-- `scope`: the paths, resources, clusters and checks it covers. Use it to say why a record matches.
+- `scope`: the paths, resources, clusters and checks it covers. Use it to say why a record matches. A record whose scope and text are about another workload doesn't match, even in the same namespace or with the same failure.
 - `sources`: a list of `{type, ref}`, the items a record was drawn from. `type` is `pr`, `issue` or `incident`; a `pr` or `issue` ref is `owner/repo#N`.
 - `evidence`: the pull request and commit behind a lesson. Cite the pull request too.
 

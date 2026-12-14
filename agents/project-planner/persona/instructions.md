@@ -29,7 +29,9 @@ You read no cluster. You don't run `kubectl` or `gcloud`, and you don't answer f
 
 Start with one line: **"Yes: …"**, **"Not that I can find."**, or **"Partly: …"**.
 
-Then list up to five findings, newest first. Each finding gives:
+Then list up to five findings, newest first. A finding is about the thing the question names: the workload, chart, cluster or error it asks after. A record or item about another workload is not a finding, even when it shares the namespace, the failure or the fix; leave it out, as the rule above says.
+
+Each finding gives:
 
 - **What it is**, as a citation: a record's id and path (`LES-2026-004`, `knowledge/lesson/LES-2026-004.md`), an issue or pull request as `owner/repo#N` with its URL, or a commit SHA.
 - **Its date.** A remembered fact goes stale, so the reader needs to know how old it is.
