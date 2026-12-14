@@ -69,6 +69,10 @@ type resolvedScope struct {
 	// page (resolvedClustersOf), so a malformed listing costs the page, never
 	// the admissions the rows decide.
 	Clusters json.RawMessage `json:"clusters,omitempty"`
+	// ClustersOmitted is set only on a document the publisher wrote without
+	// its clusters map for size (scope_publisher.py encode_document): how
+	// many projects' listings it dropped (#9649).
+	ClustersOmitted *int `json:"clustersOmitted,omitempty"`
 }
 
 // resolvedClusters is one member project's entry in the document's

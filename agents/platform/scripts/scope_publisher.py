@@ -100,6 +100,10 @@ DOC_CARRIED = "carried"
 # keeps the previous entry, `at` included, so a reader can tell its age; it never writes an
 # empty list for a project it could not read, and a project with no entry is unread.
 DOC_CLUSTERS = "clusters"
+# Set only on a document published without its clusters map for size (encode_document): how
+# many projects' listings were dropped. The operator's ScopeClustersListed condition reads it
+# (#9649); an ok document without the map and without this key simply has no listing.
+DOC_CLUSTERS_OMITTED = "clustersOmitted"
 CLUSTERS_AT = "at"
 CLUSTERS_LIST = "clusters"
 ROW_NUMBER = rec.NUMBER_KEY
@@ -481,6 +485,7 @@ def encode_document(document: dict) -> str:
         return text
     if DOC_CLUSTERS in document:
         rows_only = {key: value for key, value in document.items() if key != DOC_CLUSTERS}
+        rows_only[DOC_CLUSTERS_OMITTED] = len(document[DOC_CLUSTERS])
         text = json.dumps(rows_only, separators=(",", ":"), ensure_ascii=False)
         if len(text.encode("utf-8")) <= MAX_DOCUMENT_BYTES:
             log(f"the resolved scope with the clusters map is over the {MAX_DOCUMENT_BYTES}-byte budget; "

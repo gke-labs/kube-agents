@@ -1234,3 +1234,76 @@ func TestClearResolvedScopeRemovesOnlyThePublishersKey(t *testing.T) {
 		t.Errorf("no ConfigMap: %v", err)
 	}
 }
+
+// TestTheScopeClustersListedCondition (#9649): True when an ok document
+// carries its clusters map, False/TooLarge when the publisher marked the map
+// as dropped for size, and absent otherwise: no document, one this operator
+// can't read, a state other than ok, or an ok document with no listing at all
+// (the publisher leaves the key out when the map is empty, so that is not a
+// drop).
+func TestTheScopeClustersListedCondition(t *testing.T) {
+	agent := scopePublisherAgent()
+	agent.Generation = 4
+	doc := func(extra string) map[string]string {
+		return map[string]string{scopeResolvedDataKey: `{"v":1,"resolvedAt":"2026-12-14T10:00:00Z","memberHash":"sha256:x","state":"ok","excludedProjects":[],"projects":[{"id":"p1","via":["folders/1"],"outcome":"ok"}]` + extra + `}`}
+	}
+	cases := map[string]struct {
+		data       map[string]string
+		wantStatus metav1.ConditionStatus // "" for no condition
+		wantReason string
+		wantInMsg  string
+	}{
+		"no document":       {data: nil},
+		"not JSON":          {data: map[string]string{scopeResolvedDataKey: "{"}},
+		"another version":   {data: map[string]string{scopeResolvedDataKey: `{"v":2,"state":"ok"}`}},
+		"too large":         {data: map[string]string{scopeResolvedDataKey: `{"v":1,"resolvedAt":"2026-12-14T10:00:00Z","memberHash":"sha256:x","state":"too-large","excludedProjects":[],"projects":[]}`}},
+		"ok, no listing":    {data: doc("")},
+		"ok, with its map":  {data: doc(`,"clusters":{"p1":{"at":"2026-12-14T10:00:00Z","clusters":[["us-east1","a"]]}}`), wantStatus: metav1.ConditionTrue, wantReason: scopeClustersListedReasonListed},
+		"ok, an empty map":  {data: doc(`,"clusters":{}`), wantStatus: metav1.ConditionTrue, wantReason: scopeClustersListedReasonListed},
+		"ok, map dropped":   {data: doc(`,"clustersOmitted":3630`), wantStatus: metav1.ConditionFalse, wantReason: scopeClustersListedReasonTooLarge, wantInMsg: "3630 projects' cluster listings were dropped"},
+		"a negative count":  {data: doc(`,"clustersOmitted":-1`)},
+		"a malformed count": {data: doc(`,"clustersOmitted":"many"`)},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			got := scopeClustersListedCondition(agent, tc.data)
+			if tc.wantStatus == "" {
+				if got != nil {
+					t.Fatalf("condition = %+v, want none", got)
+				}
+				return
+			}
+			if got == nil {
+				t.Fatalf("no condition, want %s/%s", tc.wantStatus, tc.wantReason)
+			}
+			if got.Type != scopeClustersListedConditionType || got.Status != tc.wantStatus || got.Reason != tc.wantReason || got.ObservedGeneration != 4 {
+				t.Fatalf("condition = %+v, want %s %s/%s at generation 4", got, scopeClustersListedConditionType, tc.wantStatus, tc.wantReason)
+			}
+			if !strings.Contains(got.Message, tc.wantInMsg) {
+				t.Fatalf("message %q lacks %q", got.Message, tc.wantInMsg)
+			}
+		})
+	}
+}
+
+// TestTheScopeClustersListedConditionIsCarriedAndRemoved: the status writers'
+// helpers set, compare and remove it as they do ScopeResolved.
+func TestTheScopeClustersListedConditionIsCarriedAndRemoved(t *testing.T) {
+	agent := scopePublisherAgent()
+	now := metav1.Now()
+	want := scopeClustersListedCondition(agent, map[string]string{scopeResolvedDataKey: `{"v":1,"resolvedAt":"t","memberHash":"h","state":"ok","excludedProjects":[],"projects":[],"clustersOmitted":2}`})
+	if want == nil {
+		t.Fatal("no condition for a dropped map")
+	}
+	if scopeClustersListedConditionCurrent(agent, want) {
+		t.Error("an absent condition reads as current")
+	}
+	setScopeClustersListedCondition(agent, want, now)
+	if !scopeClustersListedConditionCurrent(agent, want) {
+		t.Error("the condition just set does not read as current")
+	}
+	setScopeClustersListedCondition(agent, nil, now)
+	if !scopeClustersListedConditionCurrent(agent, nil) {
+		t.Error("the condition was not removed")
+	}
+}

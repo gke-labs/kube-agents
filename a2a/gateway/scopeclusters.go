@@ -55,7 +55,29 @@ func (g *Gateway) profileScopeClusters(parent TaskRef) lib.ScopeClusters {
 	if lerr != nil {
 		g.log.Warn("resolved scope unreadable; the scope clusters page lists none", "err", lerr)
 	}
+	g.warnClustersOmitted(doc)
 	return g.buildScopeClustersFor(decl, doc, capability.Scope(parent.Scope), time.Now())
+}
+
+// warnClustersOmitted logs, once per published document (its resolvedAt),
+// that the document came without its clusters map for size, so every
+// scopeClusters page lists no cluster until a run fits (#9649). The
+// operator's ScopeClustersListed condition says the same on the
+// PlatformAgent; this puts it in the gateway's log beside the canary runs
+// it explains.
+func (g *Gateway) warnClustersOmitted(doc *resolvedScope) {
+	if doc == nil || doc.ClustersOmitted == nil || doc.State != resolvedScopeStateOK {
+		return
+	}
+	g.clustersOmittedMu.Lock()
+	seen := g.clustersOmittedWarned == doc.ResolvedAt
+	g.clustersOmittedWarned = doc.ResolvedAt
+	g.clustersOmittedMu.Unlock()
+	if seen {
+		return
+	}
+	g.log.Warn("resolved scope has no clusters map (omitted for size); scope clusters pages list none",
+		"resolvedAt", doc.ResolvedAt, "projectsOmitted", *doc.ClustersOmitted)
 }
 
 // buildScopeClustersFor is the page for decl and doc under a parent at

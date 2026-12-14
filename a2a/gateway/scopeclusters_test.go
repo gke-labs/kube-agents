@@ -545,3 +545,40 @@ func TestScopeClustersAtScale(t *testing.T) {
 		t.Logf("with the map %v: %d rows, %d-byte document, one resolved index per build", withClusters, rows, len(raw))
 	}
 }
+
+// TestAResolvedScopeWithoutItsMapForSizeIsWarnedOncePerDocument (#9649): a
+// document the publisher marked as published without its clusters map
+// (clustersOmitted) is logged once per resolvedAt, with the count; a document
+// with its map, or with no mark, logs nothing.
+func TestAResolvedScopeWithoutItsMapForSizeIsWarnedOncePerDocument(t *testing.T) {
+	t.Parallel()
+	logs := &lockedBuffer{}
+	g := &Gateway{log: slog.New(slog.NewTextHandler(logs, nil))}
+	omitted := func(at string, n int) *resolvedScope {
+		return &resolvedScope{V: resolvedScopeVersion, State: resolvedScopeStateOK, ResolvedAt: at, ClustersOmitted: &n}
+	}
+	const line = "resolved scope has no clusters map (omitted for size)"
+	g.warnClustersOmitted(omitted("2026-12-14T10:00:00Z", 3630))
+	g.warnClustersOmitted(omitted("2026-12-14T10:00:00Z", 3630))
+	if n := strings.Count(logs.String(), line); n != 1 {
+		t.Fatalf("warned %d times for one document, want once: %s", n, logs.String())
+	}
+	if !strings.Contains(logs.String(), "projectsOmitted=3630") {
+		t.Fatalf("warning lacks the count: %s", logs.String())
+	}
+	g.warnClustersOmitted(omitted("2026-12-14T10:15:00Z", 3631))
+	if n := strings.Count(logs.String(), line); n != 2 {
+		t.Fatalf("a new document warned %d times in all, want 2", n)
+	}
+	before := logs.String()
+	for _, doc := range []*resolvedScope{
+		nil,
+		{V: resolvedScopeVersion, State: resolvedScopeStateOK, ResolvedAt: "2026-12-14T10:30:00Z", Clusters: json.RawMessage(`{}`)},
+		{V: resolvedScopeVersion, State: resolvedScopeStateOK, ResolvedAt: "2026-12-14T10:45:00Z"},
+	} {
+		g.warnClustersOmitted(doc)
+	}
+	if logs.String() != before {
+		t.Fatalf("a document without the mark warned: %s", strings.TrimPrefix(logs.String(), before))
+	}
+}
