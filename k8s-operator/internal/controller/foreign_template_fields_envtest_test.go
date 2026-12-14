@@ -1054,3 +1054,43 @@ func TestAParkedPassWritesWhatItFoundEnvtest(t *testing.T) {
 	}
 	conditionNames(t, e, sidecarPath)
 }
+
+// TestAParkedPassKeepsWhatItDidNotReachEnvtest: a Deployment with a finding
+// that a parked pass never reaches keeps that finding in the condition. The
+// park writes what it found and rechecks the rest; it doesn't replace the
+// condition with only the early Deployments' findings.
+func TestAParkedPassKeepsWhatItDidNotReachEnvtest(t *testing.T) {
+	e := newForeignEnvtest(t, "foreign-parked-partial")
+	late := e.agent.Name + "-gateway"
+	intrudeSidecarAndHostPID(t, e, late)
+	e.reconcile(t, "full")
+	conditionNames(t, e, late)
+	// The broker gets a finding too, then the pass parks partway: an egress
+	// allowlist the operator refuses parks after the broker and kube-proxy
+	// are applied and before the gateway is.
+	intrudeSidecarAndHostPID(t, e, credentialProxyName(e.agent))
+	cur := &agentv1alpha1.PlatformAgent{}
+	if err := e.cl.Get(context.Background(), e.req.NamespacedName, cur); err != nil {
+		t.Fatal(err)
+	}
+	if cur.Spec.Security == nil {
+		cur.Spec.Security = &agentv1alpha1.SecuritySpec{}
+	}
+	cur.Spec.Security.EgressPolicy = egressPolicyAllowlist
+	cur.Spec.Security.EgressAllowlist = &agentv1alpha1.EgressAllowlistSpec{ControlPlaneCIDRs: []string{"0.0.0.0/0"}}
+	if err := e.cl.Update(context.Background(), cur); err != nil {
+		t.Fatal(err)
+	}
+	e.reconcile(t, "parked")
+	got := &agentv1alpha1.PlatformAgent{}
+	if err := e.cl.Get(context.Background(), e.req.NamespacedName, got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Phase != degradedPhase {
+		t.Fatalf("the pass did not park: phase %s", got.Status.Phase)
+	}
+	if ready := meta.FindStatusCondition(got.Status.Conditions, readyConditionType); ready == nil || ready.Reason != reasonEgressAllowlistRefused {
+		t.Fatalf("the pass did not park at the egress allowlist (Ready %+v), so this proves nothing", ready)
+	}
+	conditionNames(t, e, late, credentialProxyName(e.agent))
+}

@@ -7656,7 +7656,11 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	// failure it hit and never clears one.
 	profileNamespaceMsg := profileNamespaceFailuresFrom(ctx).message()
 	// Foreign pod-template fields, on the same terms: a park writes what it
-	// found and never clears.
+	// found and never clears. A park stops partway, so every Deployment the
+	// pass didn't reach is looked at again first (from the API server, with
+	// its remembered scope): without that, a message holding only the early
+	// Deployments' findings would replace the condition and drop the rest.
+	r.recheckUnappliedForeignTemplateFields(ctx, agent)
 	foreignFieldsMsg := foreignTemplateFieldsFrom(ctx).message()
 	if degradedStatusCurrent(agent, reason, message, rendered, hostPathDroppedMsg, attachedPluginVols, containersDroppedMsg, attachedStaging, replicasLimitedMsg, dataVolumeMsg, dataVolumeKnown, execReady) &&
 		profileNamespaceConditionCurrent(agent, profileNamespaceMsg, false) &&
