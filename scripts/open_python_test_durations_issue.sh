@@ -194,7 +194,7 @@ grep_status=0
 bad_line="$(LC_ALL=C grep -Eavn "${DURATIONS_LINE_RE}" <"${candidate_entries}")" || grep_status=$?
 if [ "${grep_status}" -ne "${GREP_NO_LINE_SELECTED}" ]; then
   echo "❌ ERROR: the re-recorded durations file holds a line the recorder does not write:" >&2
-  printf '%s\n' "${bad_line}" | head -n 1 >&2
+  printf '%s\n' "${bad_line%%$'\n'*}" >&2
   exit 1
 fi
 # Fail closed in the same way: grep reads every line, and only "no line selected" passes.
@@ -202,7 +202,7 @@ outside_status=0
 outside_line="$(LC_ALL=C grep -Ean "${PATH_OUTSIDE_REPOSITORY_RE}" <"${candidate_entries}")" || outside_status=$?
 if [ "${outside_status}" -ne "${GREP_NO_LINE_SELECTED}" ]; then
   echo "❌ ERROR: the re-recorded durations file names a path outside the repository:" >&2
-  printf '%s\n' "${outside_line}" | head -n 1 >&2
+  printf '%s\n' "${outside_line%%$'\n'*}" >&2
   exit 1
 fi
 # The lines have the recorder's form; now the file is one the recorder writes. The recorder of this
@@ -316,7 +316,7 @@ fi
 open_issues="$(gh api --method GET --paginate "repos/${REPOSITORY}/issues" \
   -f "state=open" -f "creator=${ISSUE_CREATOR}" -f "per_page=${ISSUES_PER_PAGE}" \
   --jq "${ISSUE_LIST_JQ}")"
-existing="$(printf '%s\n' "${open_issues}" | head -n 1)"
+existing="${open_issues%%$'\n'*}"
 if [ -n "${existing}" ]; then
   if [[ ! "${existing}" =~ ${ISSUE_NUMBER_RE} ]]; then
     echo "❌ ERROR: the listing of open issues gave a line that is not an issue number." >&2

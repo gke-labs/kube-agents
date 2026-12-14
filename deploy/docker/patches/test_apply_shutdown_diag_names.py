@@ -12,6 +12,7 @@ import importlib.util
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -62,6 +63,7 @@ def diagnostic_script(signal_name: str) -> str:
 '''
 
 ARGUMENT = "kube-agents-test-argument"
+EXEC_WAIT_SECONDS = 5
 
 
 def _write(root: Path, source: str) -> Path:
@@ -90,6 +92,13 @@ class ApplyTest(unittest.TestCase):
         child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", ARGUMENT])
         self.addCleanup(child.wait)
         self.addCleanup(child.kill)
+        # Popen can return before the child's exec, while its command line is
+        # still empty or the parent's, so wait until it carries the argument.
+        deadline = time.monotonic() + EXEC_WAIT_SECONDS
+        while ARGUMENT not in Path(f"/proc/{child.pid}/cmdline").read_bytes().decode(errors="replace"):
+            if time.monotonic() > deadline:
+                self.fail("the child's command line never showed its argument")
+            time.sleep(0.01)
         self.assertIn(ARGUMENT, _load(path)._proc_summary(child.pid)["cmdline"])
         apply(self.root)
         summary = _load(path)._proc_summary(child.pid)

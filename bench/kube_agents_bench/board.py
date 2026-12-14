@@ -472,6 +472,69 @@ def read_statuses(
     return state[0] if state is not None else None
 
 
+# The count of one status's cards, for a check that grades a count the agent
+# reported against the board at grading time, and how many of them were there
+# already at an instant (a card counts from its completed_at, or always when it
+# has none). Same read-only open as the card read; positional arguments carry
+# the data root, the board file, the sentinel, the status and the instant in
+# epoch seconds ("" for none).
+_COUNT_SCRIPT = r"""
+import json, sqlite3, sys
+
+ROOT, BOARD, SENTINEL, STATUS, SINCE = (sys.argv[1:6] + [""])[:5]
+SQLITE_BUSY_TIMEOUT = 10
+out = {"count": None, "before": None, "error": None}
+try:
+    conn = sqlite3.connect("file:%s/%s?mode=ro" % (ROOT, BOARD), uri=True, timeout=SQLITE_BUSY_TIMEOUT)
+    out["count"] = conn.execute("SELECT COUNT(*) FROM tasks WHERE status = ?", (STATUS,)).fetchone()[0]
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(tasks)")}
+    if SINCE and "completed_at" in cols:
+        out["before"] = conn.execute(
+            "SELECT COUNT(*) FROM tasks WHERE status = ? AND (completed_at IS NULL OR completed_at <= ?)",
+            (STATUS, int(float(SINCE)))).fetchone()[0]
+except Exception as exc:
+    out["error"] = "%s: %s" % (type(exc).__name__, exc)
+print(SENTINEL)
+print(json.dumps(out))
+"""
+
+
+def count_command(status: str, since: float | None = None) -> str:
+    """The ``sh -c`` line that counts the board's ``status`` cards in the pod (and those there by ``since``)."""
+    args = " ".join(shlex.quote(a) for a in [DATA_ROOT, BOARD_FILE, BOARD_PRESENT, status,
+                                             "" if since is None else str(since)])
+    return (
+        f'PY={shlex.quote(HERMES_PYTHON)}; [ -x "$PY" ] || PY={shlex.quote(FALLBACK_PYTHON)}; '
+        f'"$PY" -c {shlex.quote(_COUNT_SCRIPT)} {args}'
+    )
+
+
+def _int(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def read_status_count(shell: Callable[[str, float], str], status: str, timeout: float,
+                      since: float | None = None) -> tuple[int, int] | None:
+    """``(before, now)``: the board's ``status`` cards already there at ``since`` (by
+    ``completed_at``) and those there now; ``before`` is ``now`` without ``since`` or the
+    column. ``None`` when the board could not be read."""
+    reply = shell(count_command(status, since), timeout)
+    marker = reply.find(BOARD_PRESENT)
+    if marker < 0:
+        return None
+    try:
+        payload = json.loads(reply[marker + len(BOARD_PRESENT) :].strip())
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(payload, dict) or payload.get("error"):
+        return None
+    now = _int(payload.get("count"))
+    if now is None:
+        return None
+    before = _int(payload.get("before"))
+    return (min(before, now) if before is not None else now), now
+
+
 def api_session_id(context_id: str) -> str:
     """The Hermes session the bridge's api executor runs ``context_id``'s turns in.
 

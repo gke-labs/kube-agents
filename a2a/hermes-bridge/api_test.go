@@ -705,15 +705,18 @@ func TestAPI_CancelDuringARunCapWaitEndsIt(t *testing.T) {
 		// A wait inside the window and the deadline, and longer than the
 		// terminal wait below, so only the cancel can end it in time.
 		refuseAtRunCap(w, "30")
-		select {
-		case refused <- struct{}{}:
-		default:
-		}
 	})
-	startAPIBridge(t, url, stub, func(cfg *Config) {
+	startAPIBridgeHooked(t, url, stub, func(cfg *Config) {
 		cfg.APIRunCapRetry = time.Minute
 		cfg.TaskDeadline = 2 * time.Minute
-	})
+	}, func(b *Bridge) {
+		b.onRunCapWait = func() {
+			select {
+			case refused <- struct{}{}:
+			default:
+			}
+		}
+	}, func(net.Addr) bool { return true })
 	c := gatewayClient(t, url)
 	origin := submitIn(t, c, taskID, contextID, "wait for a slot")
 	select {
@@ -775,15 +778,18 @@ func TestAPI_ShutdownDuringARunCapWaitEndsIt(t *testing.T) {
 					return
 				}
 				tc.refuse(w)
-				select {
-				case refused <- struct{}{}:
-				default:
-				}
 			})
 			_, stop := startAPIBridgeHooked(t, url, stub, func(cfg *Config) {
 				cfg.APIRunCapRetry = time.Minute
 				cfg.TaskDeadline = 2 * time.Minute
-			}, nil, func(net.Addr) bool { return true })
+			}, func(b *Bridge) {
+				b.onRunCapWait = func() {
+					select {
+					case refused <- struct{}{}:
+					default:
+					}
+				}
+			}, func(net.Addr) bool { return true })
 			c := gatewayClient(t, url)
 			submitIn(t, c, taskID, contextID, "how is the cluster doing")
 			select {

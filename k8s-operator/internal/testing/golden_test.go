@@ -152,6 +152,19 @@ func TestAgentsGolden(t *testing.T) {
 			},
 		},
 		{
+			// One external MCP server on, beside platformagent-exec-1.yaml's
+			// exec tier: the server's list, variable and Secret are on the
+			// stateful broker and on no other object. The conformance suite
+			// reads this render.
+			name:         "PlatformAgentExternalMCPServer",
+			inputPath:    filepath.Join("testdata", "platform", "platformagent-external-mcp.yaml"),
+			expectedPath: filepath.Join("testdata", "platform", "expected", "platformagent-external-mcp.yaml"),
+			newAgent:     func() client.Object { return &agentv1alpha1.PlatformAgent{} },
+			newReconciler: func(c client.Client, s *runtime.Scheme) reconcile.Reconciler {
+				return &controller.PlatformAgentReconciler{Client: c, Scheme: s, OperatorNamespace: goldenOperatorNamespace}
+			},
+		},
+		{
 			// The credential broker's exec tier at 2 replicas: the tier's
 			// objects beside platformagent-tagged.yaml's, and nothing else.
 			name:         "PlatformAgentExecTierTwoReplicas",

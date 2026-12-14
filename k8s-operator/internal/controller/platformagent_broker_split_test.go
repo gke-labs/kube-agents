@@ -702,6 +702,13 @@ func TestARefusalStillReconcilesTheAgentsNetworkPolicies(t *testing.T) {
 			},
 			reason: reasonReservedServiceAccount,
 		},
+		{
+			name: "an override naming a restricted ServiceAccount",
+			mutate: func(agent *agentv1alpha1.PlatformAgent) {
+				agent.Spec.Security = &agentv1alpha1.SecuritySpec{ServiceAccountName: "cluster-admin"}
+			},
+			reason: reasonRestrictedServiceAccount,
+		},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			agent := brokerPodAgent()
