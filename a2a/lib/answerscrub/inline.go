@@ -2,6 +2,7 @@ package answerscrub
 
 import (
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
@@ -1427,7 +1428,52 @@ func ScrubInline(s string) string {
 	if s == "" || s == Redacted {
 		return s
 	}
-	return scrubInlineTo(s, nil)
+	return scrubGluedAuthorizationLast(scrubInlineJoinedJWTs(s), lastStepParts(s))
+}
+
+// scrubInlineJoinedJWTs is ScrubInline as it stands without the glued
+// Authorization step: the rules, then the joined JWT parts' last step.
+func scrubInlineJoinedJWTs(s string) string {
+	return scrubLastStepOf(scrubInlineTo(s, nil), lastStepTexts{parts: jwtJoinedParts(s)})
+}
+
+// scrubGluedAuthorizationLast is the glued Authorization step on out, a
+// scrub's whole output: it only adds markers to it. Where an Authorization
+// key glued onto a value was found (t.gluedAuth), the key already stands
+// inside the key-value rule's marker in out, so the auth-scheme rule no
+// longer leaves the credential to that rule: the rules read out once more
+// and take the credential with their own grammar. Then the credentials t
+// holds are redacted where they are left (redactLastStep), the two read
+// again until they change nothing, at most glueAuthorizationRounds times, so
+// a second scrub changes nothing (#9536).
+func scrubGluedAuthorizationLast(out string, t lastStepTexts) string {
+	if !t.gluedAuth {
+		return out
+	}
+	creds := lastStepTexts{creds: t.creds}
+	// The rules and the credentials, read until they change nothing: the
+	// markers this step adds stand where the rules' own read put none, and
+	// a second scrub must change nothing. The rules only add markers.
+	for range glueAuthorizationRounds {
+		next := redactLastStep(scrubInlineTo(out, nil), creds)
+		if next == out {
+			break
+		}
+		out = next
+	}
+	return out
+}
+
+// scrubLastStepOf redacts the texts of t left in out (redactLastStep).
+// Where that changes out, the rules read it once more, then the texts
+// again: a marker where a text stood can make a rule take the value beside
+// it, and a second scrub must change nothing.
+func scrubLastStepOf(out string, t lastStepTexts) string {
+	next := redactLastStep(out, t)
+	if next == out {
+		return out
+	}
+	return redactLastStep(scrubInlineTo(next, nil), t)
 }
 
 // scrubInlineTo is ScrubInline, handing the values it redacts to sink as
@@ -3495,4 +3541,487 @@ func findUnescapedEscapedQuote(s string, q byte) int {
 		}
 	}
 	return -1
+}
+
+var (
+	// jwtAtPattern is the JWT alternative of inlineTokenValuePattern,
+	// anchored, its three parts as groups.
+	jwtAtPattern = regexp.MustCompile(`^(eyJ[A-Za-z0-9_-]{10,})\.([A-Za-z0-9_-]{10,})\.([A-Za-z0-9_-]{5,})`)
+	// jwtFirstPartPattern is a JWT's first part from its start.
+	jwtFirstPartPattern = regexp.MustCompile(`^eyJ[A-Za-z0-9_-]*`)
+)
+
+const (
+	// jwtPrefix is how a JWT's first part starts.
+	jwtPrefix = "eyJ"
+	// jwtPartMinWhole is the shortest joined JWT part redacted wherever it
+	// stands in the output: a last part may be as short as 5 bytes, which an
+	// ordinary word can hold. A shorter part is still taken into a marker it
+	// stands against (redactPartPiecesAtMarkers).
+	jwtPartMinWhole = 8
+	// credentialMinWhole is the shortest glued Authorization credential
+	// redacted wherever it stands; a shorter one only where it is a whole
+	// run of credential bytes (redactShortCredentials).
+	credentialMinWhole = 4
+	// glueAuthorizationRounds bounds how many times the glued Authorization
+	// step reads the rules and the credentials again.
+	glueAuthorizationRounds = 3
+	// lastStepPieceCreds and lastStepPieceWindow bound the credentials, and
+	// the bytes from a marker, that redactPartPiecesAtMarkers reads for a
+	// credential's piece.
+	lastStepPieceCreds  = 64
+	lastStepPieceWindow = 4096
+)
+
+// jwtJoinedParts returns the three parts of every JWT joined onto a match
+// of token-prefix. Read match by match as token-prefix reads s, a JWT
+// match's last part, or another token's body, takes in a later JWT's start
+// and first part up to the next ".", so token-prefix's mask ends there and
+// leaves that JWT's later parts. For each match, every JWT that starts
+// inside it (in a JWT match, inside its last part), or inside a joined
+// JWT's middle or last part, and runs on past the end so far is joined; the
+// end moves out each time. A start that does
+// not reach past the end skips the rest of its first part: every later
+// start there reaches the same "." with a shorter first part. Each start is
+// read once, in time linear in what is read.
+func jwtJoinedParts(s string) []string {
+	if !strings.Contains(s, jwtPrefix) {
+		return nil
+	}
+	var parts []string
+	// chainEnd is where the last chain's mask ended, and read is how far its
+	// starts were read: a match inside that chain carries it on from there,
+	// so each start is read once.
+	chainEnd, read := 0, 0
+	for pos := 0; pos < len(s); {
+		m := inlineTokenValuePattern.FindStringIndex(s[pos:])
+		if m == nil {
+			break
+		}
+		lo, hi := pos+m[0], pos+m[1]
+		if strings.Contains(s[lo+1:hi], jwtPrefix) || strings.HasPrefix(s[lo:hi], jwtPrefix) {
+			end := hi
+			// A JWT match's own first and middle parts are its own; any other
+			// token's alphabet can take in a JWT's start anywhere after its
+			// first byte.
+			at := lo + 1
+			if strings.HasPrefix(s[lo:hi], jwtPrefix) {
+				at = lo + strings.LastIndexByte(s[lo:hi], '.') + 1
+			}
+			if lo < chainEnd {
+				end, at = max(end, chainEnd), max(at, read)
+			}
+			for at < end {
+				i := strings.Index(s[at:end], jwtPrefix)
+				if i < 0 {
+					break
+				}
+				at += i
+				if g := jwtAtPattern.FindStringSubmatchIndex(s[at:]); g != nil && at+g[1] > end {
+					parts = append(parts, s[at+g[2]:at+g[3]], s[at+g[4]:at+g[5]], s[at+g[6]:at+g[7]])
+					end = at + g[1]
+				}
+				at += jwtFirstPartPattern.FindStringIndex(s[at:])[1]
+			}
+			chainEnd, read = end, max(at, end)
+		}
+		pos = hi
+	}
+	return parts
+}
+
+// redactJWTJoinedParts replaces each of parts (jwtJoinedParts) left in s
+// with the marker, longest first at each position. A part the rules split
+// (a token inside it, or one starting in it, redacted) leaves pieces by a
+// marker: a run of JWT bytes that ends at a marker and starts a part, or
+// starts at one and ends a part, is taken into that marker too. It runs on
+// a scrub's output, after every rule, so it only adds markers: whatever a
+// rule read and redacted stays as it was.
+func redactJWTJoinedParts(s string, parts []string) string {
+	return redactLastStep(s, lastStepTexts{parts: parts})
+}
+
+// lastStepTexts are what a scrub's last step redacts where its rules leave
+// them (scrubLastStepOf, scrubGluedAuthorizationLast): the parts of JWTs joined onto a token
+// (jwtJoinedParts) and the credentials after Authorization keys glued onto a
+// value (gluedAuthorizationCredentials).
+type lastStepTexts struct {
+	parts, creds []string
+	// gluedAuth says an Authorization key glued onto a value was found,
+	// with a credential taken or not.
+	gluedAuth bool
+}
+
+// redactLastStep is redactJWTJoinedParts for parts and credentials both. A
+// credential is redacted wherever it stands from credentialMinWhole bytes,
+// and as a whole run below that; a part only from jwtPartMinWhole bytes.
+func redactLastStep(s string, t lastStepTexts) string {
+	if len(t.parts) == 0 && len(t.creds) == 0 {
+		return s
+	}
+	var whole []string
+	for _, p := range t.parts {
+		if len(p) >= jwtPartMinWhole {
+			whole = append(whole, p)
+		}
+	}
+	var short []string
+	for _, c := range t.creds {
+		if len(c) >= credentialMinWhole {
+			whole = append(whole, c)
+		} else {
+			short = append(short, c)
+		}
+	}
+	trie := newValueTrie(whole)
+	var sb strings.Builder
+	// Text between markers is read on its own, so a part that is also a
+	// piece of the marker's own word never cuts a marker apart.
+	for rest := s; rest != ""; {
+		seg, tail, found := strings.Cut(rest, Redacted)
+		last := 0
+		trie.eachMatch(seg, func(start, end int) {
+			sb.WriteString(seg[last:start])
+			sb.WriteString(Redacted)
+			last = end
+		})
+		sb.WriteString(seg[last:])
+		if found {
+			sb.WriteString(Redacted)
+		}
+		rest = tail
+	}
+	return redactPartPiecesAtMarkers(redactShortCredentials(sb.String(), short), t.parts, t.creds)
+}
+
+// redactPartPiecesAtMarkers takes into each marker in s the text before it
+// that starts one of parts or creds, and the text after it that ends one,
+// the longest of each. A part's piece is a run of JWT part bytes
+// (jwtPartByte) that starts a part before the marker, or ends one after it.
+// A credential's piece is the longest prefix of a credential that ends at
+// the marker, and the longest suffix of one that starts after it, read over
+// the credential's own length (credentialPieceFinder).
+func redactPartPiecesAtMarkers(s string, parts, creds []string) string {
+	if !strings.Contains(s, Redacted) {
+		return s
+	}
+	heads := newValueTrie(parts)
+	rev := make([]string, len(parts))
+	for i, p := range parts {
+		rev[i] = reverseString(p)
+	}
+	tails := newValueTrie(rev)
+	// Each distinct credential, up to lastStepPieceCreds of them, is read
+	// over its own length up to lastStepPieceWindow bytes from a marker, so a
+	// marker costs a bounded read; every credential is still redacted whole
+	// wherever it stands (redactLastStep). With more, the read fails closed.
+	var finders []credentialPieceFinder
+	seen := make(map[string]bool, len(creds))
+	overflow := false
+	for _, c := range creds {
+		// A short credential is redacted as a whole run only
+		// (redactShortCredentials): its one-byte pieces would take a
+		// separator beside any marker.
+		if seen[c] || len(c) < credentialMinWhole {
+			continue
+		}
+		seen[c] = true
+		if len(finders) == lastStepPieceCreds || len(c) > lastStepPieceWindow {
+			// More credentials than are read one by one, or one longer than
+			// the read: each marker takes in the whole run of credential
+			// bytes by it instead, failing closed.
+			overflow, finders = true, nil
+			break
+		}
+		finders = append(finders, newCredentialPieceFinder(c))
+	}
+	var sb strings.Builder
+	last := 0
+	for i := 0; i < len(s); {
+		j := strings.Index(s[i:], Redacted)
+		if j < 0 {
+			break
+		}
+		at := i + j
+		from := at
+		f := at
+		for f > last && jwtPartByte(s[f-1]) {
+			f--
+		}
+		if f < at && heads.hasPrefix(s[f:at]) {
+			from = f
+		}
+		if at > last && credentialByte(s[at-1]) {
+			// A credential holds no stop byte, so its piece lies within the
+			// run of credential bytes by the marker.
+			g := at
+			for g > last && g > at-lastStepPieceWindow && credentialByte(s[g-1]) {
+				g--
+			}
+			if overflow {
+				from = min(from, g)
+			}
+			for _, cf := range finders {
+				if k := cf.headEndingAt(s, max(g, at-len(cf.cred)), at); k > 0 {
+					from = min(from, at-k)
+				}
+			}
+		}
+		sb.WriteString(s[last:from])
+		after := at + len(Redacted)
+		sb.WriteString(Redacted)
+		last = after
+		to := after
+		for to < len(s) && jwtPartByte(s[to]) {
+			to++
+		}
+		if to > after && tails.hasPrefix(reverseString(s[after:to])) {
+			last = to
+		}
+		if after < len(s) && credentialByte(s[after]) {
+			g := after
+			for g < len(s) && g < after+lastStepPieceWindow && credentialByte(s[g]) {
+				g++
+			}
+			if overflow {
+				last = max(last, g)
+			}
+			for _, cf := range finders {
+				if k := cf.tailStartingAt(s, after, min(g, after+len(cf.cred))); k > 0 {
+					last = max(last, after+k)
+				}
+			}
+		}
+		i = last
+	}
+	if last == 0 {
+		return s
+	}
+	sb.WriteString(s[last:])
+	return sb.String()
+}
+
+// redactShortCredentials replaces each of creds, all shorter than
+// credentialMinWhole, where it stands as a whole run of credential bytes
+// (credentialByte) in s: matched anywhere, a byte or two would cut ordinary
+// words apart.
+func redactShortCredentials(s string, creds []string) string {
+	if len(creds) == 0 {
+		return s
+	}
+	set := make(map[string]bool, len(creds))
+	for _, c := range creds {
+		set[c] = true
+	}
+	var sb strings.Builder
+	last := 0
+	for i := 0; i < len(s); {
+		if !credentialByte(s[i]) {
+			i++
+			continue
+		}
+		j := i
+		for j < len(s) && credentialByte(s[j]) {
+			j++
+		}
+		if set[s[i:j]] {
+			sb.WriteString(s[last:i])
+			sb.WriteString(Redacted)
+			last = j
+		}
+		i = j
+	}
+	if last == 0 {
+		return s
+	}
+	sb.WriteString(s[last:])
+	return sb.String()
+}
+
+// credentialPieceFinder finds the pieces of one credential by a marker: the
+// longest prefix of it that a text ends with, and the longest suffix of it
+// that a text starts with, each in one pass over the text (Knuth-Morris-
+// Pratt, over the credential and over it reversed).
+type credentialPieceFinder struct {
+	cred, rev         string
+	credFail, revFail []int
+}
+
+func newCredentialPieceFinder(c string) credentialPieceFinder {
+	r := reverseString(c)
+	return credentialPieceFinder{cred: c, rev: r, credFail: kmpFailure(c), revFail: kmpFailure(r)}
+}
+
+// headEndingAt is the length of the longest prefix of the credential that
+// s[lo:hi] ends with.
+func (f credentialPieceFinder) headEndingAt(s string, lo, hi int) int {
+	q := 0
+	for i := lo; i < hi; i++ {
+		q = kmpStep(f.cred, f.credFail, q, s[i])
+	}
+	return q
+}
+
+// tailStartingAt is the length of the longest suffix of the credential that
+// s[lo:hi] starts with: read backwards from hi, the longest prefix of the
+// reversed credential the reversed text ends with.
+func (f credentialPieceFinder) tailStartingAt(s string, lo, hi int) int {
+	q := 0
+	for i := hi - 1; i >= lo; i-- {
+		q = kmpStep(f.rev, f.revFail, q, s[i])
+	}
+	return q
+}
+
+// kmpFailure is p's Knuth-Morris-Pratt failure function: for each prefix,
+// the length of its longest proper prefix that is also its suffix.
+func kmpFailure(p string) []int {
+	fail := make([]int, len(p))
+	for i, k := 1, 0; i < len(p); i++ {
+		for k > 0 && p[i] != p[k] {
+			k = fail[k-1]
+		}
+		if p[i] == p[k] {
+			k++
+		}
+		fail[i] = k
+	}
+	return fail
+}
+
+// kmpStep moves the matched prefix length q of p over the next byte c.
+func kmpStep(p string, fail []int, q int, c byte) int {
+	for q > 0 && (q == len(p) || p[q] != c) {
+		q = fail[q-1]
+	}
+	if q < len(p) && p[q] == c {
+		q++
+	}
+	return q
+}
+
+// credentialByte says whether c can stand in a credential the last step
+// redacts (gluedAuthorizationPattern's credential): any byte but those it
+// stops at (pieceStopBytes).
+func credentialByte(c byte) bool {
+	return strings.IndexByte(pieceStopBytes, c) < 0
+}
+
+// pieceStopBytes are the bytes gluedAuthorizationPattern's credential
+// stops at: RE2's \s and the punctuation in its class.
+const pieceStopBytes = "\t\n\f\r \"'`,;)]}>|["
+
+// jwtPartByte says whether c can stand in a JWT part.
+func jwtPartByte(c byte) bool {
+	return c|0x20 >= 'a' && c|0x20 <= 'z' || c >= '0' && c <= '9' || c == '_' || c == '-'
+}
+
+// reverseString returns s with its bytes in reverse order.
+func reverseString(s string) string {
+	b := []byte(s)
+	slices.Reverse(b)
+	return string(b)
+}
+
+// gluedAuthorizationPattern is an Authorization key glued straight onto the
+// text before it (any byte but a blank or a quote in front of the key, a
+// backtick included), its separator, a quote if any, its separator, an auth scheme word if any, and the credential. The
+// key-value rule reads the key as part of that value, and the auth-scheme
+// rule leaves a credential after an Authorization key to it, so neither
+// redacts the credential (#9536).
+var gluedAuthorizationPattern = regexp.MustCompile(`(?i)[^\s"'](authorization)(?:\*\*|__|[*_\x60])?\\?["']?[ \t]*[:=][ \t]*\\?["'\x60]?[ \t]*(?:(?:bearer|basic|token|apikey|api-key|digest|negotiate|ntlm|oauth|hawk|aws4-hmac-sha256|mutual)[ \t]+\\?["'\x60]?)?([^\s"'\x60,;)\]}>|\[]+)`)
+
+// inlineAuthSchemeWordPattern is an HTTP auth scheme word standing alone.
+var inlineAuthSchemeWordPattern = regexp.MustCompile(`(?i)^(?:bearer|basic|token|apikey|api-key|digest|negotiate|ntlm|oauth|hawk|aws4-hmac-sha256|mutual)$`)
+
+// credentialForms are the forms a credential taken from the text may stand
+// in elsewhere: as taken, without the backslashes of an escaped closing
+// quote, with JSON's escaped slashes written out, and both.
+func credentialForms(c string) []string {
+	forms := []string{c}
+	trimmed := strings.TrimRight(c, "\\")
+	for _, f := range []string{trimmed, strings.ReplaceAll(c, `\/`, "/"), strings.ReplaceAll(trimmed, `\/`, "/")} {
+		if f != c && credentialLike(f) && !slices.Contains(forms, f) {
+			forms = append(forms, f)
+		}
+	}
+	return forms
+}
+
+// credentialLike says whether c, the text after a glued Authorization key,
+// can be a credential: it holds a letter or a digit, is no scheme word
+// alone, and, under credentialMinWhole bytes, is not a lower-case word
+// (a list bullet, "the"), which redacting as a whole run would blank across
+// the answer.
+func credentialLike(c string) bool {
+	alnum, lower := false, true
+	for i := 0; i < len(c); i++ {
+		b := c[i]
+		if b|0x20 >= 'a' && b|0x20 <= 'z' || b >= '0' && b <= '9' {
+			alnum = true
+		}
+		if !(b >= 'a' && b <= 'z') {
+			lower = false
+		}
+	}
+	return alnum && !inlineAuthSchemeWordPattern.MatchString(c) && !(len(c) < credentialMinWhole && lower)
+}
+
+// gluedAuthorizationCredentials returns the credential after each
+// Authorization key glued onto a value in s (gluedAuthorizationPattern)
+// whose key the key-value rule reads as part of that value.
+func gluedAuthorizationCredentials(s string) ([]string, bool) {
+	ms := gluedAuthorizationPattern.FindAllStringSubmatchIndex(s, -1)
+	if ms == nil {
+		return nil, false
+	}
+	// Only where the key-value rule takes the key into a value it redacts:
+	// elsewhere the key stands as one (a camel-case name, a header's) and the
+	// rules read its pair.
+	covered := kvValueCoverage(s)
+	var creds []string
+	glued := false
+	for _, m := range ms {
+		if !covered[m[2]] {
+			continue
+		}
+		glued = true
+		// A scheme word alone is no credential: redacting it everywhere
+		// would blank every header that names the scheme.
+		if c := s[m[4]:m[5]]; credentialLike(c) {
+			creds = append(creds, credentialForms(c)...)
+		}
+	}
+	return creds, glued
+}
+
+// kvValueCoverage is which bytes of s the key-value rule's values cover, as
+// scrubInlineKVSecrets reads them: on the markdown-normalised text, in both
+// its reads.
+func kvValueCoverage(s string) []bool {
+	out := make([]bool, len(s))
+	n, idx, code := normalizeMarkdownSpans(s)
+	mark := func(lo, hi int, _ bool) {
+		if hi <= lo {
+			return
+		}
+		if idx != nil {
+			lo, hi = idx[lo], idx[hi-1]+1
+		}
+		for i := lo; i < hi; i++ {
+			out[i] = true
+		}
+	}
+	kvSecretSpans(n, code, nil, mark)
+	if written, ok := escapesWrittenOut(n); ok {
+		kvSecretSpans(written, code, func(at int) bool { return at > 0 && written[at-1] != n[at-1] }, mark)
+	}
+	return out
+}
+
+// lastStepParts reads s for the texts a scrub's last step redacts
+// (lastStepTexts).
+func lastStepParts(s string) lastStepTexts {
+	creds, glued := gluedAuthorizationCredentials(s)
+	return lastStepTexts{parts: jwtJoinedParts(s), creds: creds, gluedAuth: glued}
 }

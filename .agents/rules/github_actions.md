@@ -65,6 +65,12 @@ after the `synchronize` run for the new one; in a group keyed on the number alon
 displaces that run, and the new head carries no check run under the workflow's name until the
 next push or edit. Keyed by head, a run can only supersede runs for its own head.
 
+One workflow drops the middle of a burst of `main` runs on purpose: `docker-publish-gcp.yml`
+queues `main` pushes in one group with `cancel-in-progress: false`, so its publishes run one at a
+time and the newest waiting run wins. Its runs died together on Cloud Build timeouts when they
+overlapped, and nothing pulls the skipped commits' images by SHA. A workflow whose skipped runs
+matter keeps the run-id fallback.
+
 ## Detect changed files with git, not the API
 
 A `dorny/paths-filter` step on a workflow that starts on `pull_request` sets `token: ""`. With a

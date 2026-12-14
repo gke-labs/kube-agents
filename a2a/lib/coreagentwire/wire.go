@@ -130,9 +130,14 @@ type Event struct {
 	// Session and Model are set on init.
 	Session string `json:"session,omitempty"`
 	Model   string `json:"model,omitempty"`
-	// Text is a thinking or text delta, a tool result's output, or the
-	// result's final text.
+	// Text is a thinking or text delta (or a whole block, marked Whole), a
+	// tool result's output, or the result's final text.
 	Text string `json:"text,omitempty"`
+	// Whole marks a text or thinking line that carries a whole block, sent
+	// when no streamed piece carried it, rather than a piece of one. A
+	// harness that predates it never sets it, and every text line then
+	// reads as a piece.
+	Whole bool `json:"whole,omitempty"`
 	// ID, Tool and Input identify a tool call; a tool result carries the
 	// call's ID and Tool. Every tool call gets exactly one tool result, an
 	// erroring step included.
@@ -180,6 +185,16 @@ const RefusalLogPrefix = "tool refused: "
 // answer text. The worker forwards such lines to its own log, so a run's log
 // counts the retries as well as the cuts.
 const ModelCutRetryLogPrefix = "model stream cut before any content after "
+
+// ModelStreamErrorLogPrefix starts the one line the harness writes to its
+// stderr when an attempt at a streamed model call ends in an error (#9504):
+// the prefix, the milliseconds the attempt ran, then "; text <n> B, thought
+// <n> B, function call <true|false>, silent <n> ms". The counts are bytes of
+// visible text and of thought the attempt yielded before the error, whether
+// a function-call part had begun, and how long it had been since the last
+// piece arrived. It carries no request or answer text. The worker forwards
+// such lines to its own log, so a failed stream says what it had emitted.
+const ModelStreamErrorLogPrefix = "model stream ended in an error after "
 
 // IsHistoryBoundary reports whether a conversation event is a compaction
 // summary or a checkpoint. core-agent marks one in its custom metadata and
