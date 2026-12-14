@@ -566,7 +566,7 @@ func TestLibTLSOptionsVerifiesTheBus(t *testing.T) {
 	h := startHarness(t, twoIdentityMap, defaultTokens())
 	rightCA := os.Getenv(lib.EnvNATSCAFile)
 	if rightCA == "" {
-		t.Fatal("the harness set no CA file; every case below would be inert")
+		t.Fatal("TestMain set no CA file; every case below would be inert")
 	}
 	otherCA := anotherTestCA(t)
 

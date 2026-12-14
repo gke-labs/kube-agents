@@ -103,7 +103,7 @@ func TestARawRedialWithNoFailureIsTodaysDelay(t *testing.T) {
 // server it reconnects to, reports each refusal to RawRedial and asks it
 // for each delay, and a reconnect ends the run.
 func TestARawConnectionFeedsItsRefusalsToTheRedial(t *testing.T) {
-	t.Parallel()
+	// Serial: it frees a port and binds it again, and a parallel test could take the port between.
 	const good = "the-token-the-pod-holds"
 	port := freePort(t)
 	start := func(token string) *natsserver.Server {
@@ -199,7 +199,7 @@ func TestAHeldRawRedialKeepsTodaysDelay(t *testing.T) {
 // The connection waits the delay RawRedial gives: with a one-second delay,
 // a server back at once is reconnected to no sooner than that.
 func TestARawConnectionWaitsTheDelayTheRedialGives(t *testing.T) {
-	t.Parallel()
+	// Serial: it frees a port and binds it again, and a parallel test could take the port between.
 	port := freePort(t)
 	start := func() *natsserver.Server {
 		s, err := natsserver.NewServer(&natsserver.Options{Host: "127.0.0.1", Port: port, NoLog: true, NoSigs: true})

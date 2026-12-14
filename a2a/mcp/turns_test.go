@@ -1468,7 +1468,7 @@ func TestAnUnreadRootIsUnfinished(t *testing.T) {
 // immediately with ErrTaskNotFound rather than spinning for 6s and returning
 // STREAMING_STEP_CONTINUE, and leaves no taskStepState in convs.steps.
 func TestWaitingOnAnUnknownTaskWithStreamStepsEndsAtOnce(t *testing.T) {
-	t.Parallel()
+	// Serial: it bounds a real bus call by wall clock, which parallel load can stretch.
 	url, _ := testBus(t)
 	b := dial(t, url)
 	convs := NewConversations()

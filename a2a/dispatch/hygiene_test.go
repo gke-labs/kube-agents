@@ -114,7 +114,7 @@ func (s *stubDelivery) AckSync(context.Context) error {
 // The tombstone is what answers it, so the slot is free once it is written,
 // while the ack is still retried.
 func TestASettleWaitsForTheConfirmedAck(t *testing.T) {
-	t.Parallel()
+	// Serial: the fixed wait below must outlast a bus write, which parallel load can stretch.
 	b := newBus(t)
 	d, err := New(testConfig(), b.connect("dispatcher"), oneProfile("tse", 2).src, NewStaticPool(), &fakeVerifier{}, quietLog())
 	if err != nil {

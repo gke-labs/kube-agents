@@ -52,8 +52,15 @@ const (
 	stoppedAtOnceLine = "the gateway's result for task `task-root1` said no cards were left pending, so gathering stopped at once"
 )
 
+// swapsPackageStateEnv marks a test that swaps a package-level variable. The
+// helpers that do the swap set it with t.Setenv, which panics in a parallel
+// test, so t.Parallel() on a test that calls one fails at once and not as a
+// rare race.
+const swapsPackageStateEnv = "A2A_TEST_SWAPS_PACKAGE_STATE"
+
 func setReportQuiet(t *testing.T, d time.Duration) {
 	t.Helper()
+	t.Setenv(swapsPackageStateEnv, "1")
 	old := reportQuiet
 	reportQuiet = d
 	t.Cleanup(func() { reportQuiet = old })
@@ -668,6 +675,7 @@ func put(e *Events, token string, f ConsoleOutFrame) {
 
 func setTotalBudget(t *testing.T, n int) {
 	t.Helper()
+	t.Setenv(swapsPackageStateEnv, "1")
 	old := maxEventBytesTotal
 	maxEventBytesTotal = n
 	t.Cleanup(func() { maxEventBytesTotal = old })

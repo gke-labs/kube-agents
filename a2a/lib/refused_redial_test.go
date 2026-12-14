@@ -151,6 +151,7 @@ type redial struct {
 // records each call, for the test that runs.
 func recordRedials(t *testing.T) (snapshot func() []redial, reset func()) {
 	t.Helper()
+	t.Setenv(swapsPackageStateEnv, "1")
 	var mu sync.Mutex
 	var got []redial
 	was := rebuildRedialDelay

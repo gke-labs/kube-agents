@@ -16,8 +16,15 @@ import (
 // shortenStreamWait shrinks the bind window and the wait's log and warning
 // intervals for one test, so a wait past the window takes a second, not a
 // minute.
+// swapsPackageStateEnv marks a test that swaps a package-level variable. The
+// helpers that do the swap set it with t.Setenv, which panics in a parallel
+// test, so t.Parallel() on a test that calls one fails at once and not as a
+// rare race.
+const swapsPackageStateEnv = "A2A_TEST_SWAPS_PACKAGE_STATE"
+
 func shortenStreamWait(t *testing.T, window, logEvery, warnEvery time.Duration) {
 	t.Helper()
+	t.Setenv(swapsPackageStateEnv, "1")
 	oldWindow, oldLog, oldWarn, oldBackoff := subscribeBindWindow, streamWaitLogInterval, streamWaitWarnEvery, bindBackoff
 	subscribeBindWindow, streamWaitLogInterval, streamWaitWarnEvery = window, logEvery, warnEvery
 	t.Cleanup(func() {
