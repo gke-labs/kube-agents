@@ -35,8 +35,8 @@ need the raises below.
 
 The `fleet` column has no upper bound, and the page's figures are not sized for every fleet in
 it. The measured fleet had 29 clusters. [A fleet of 60 clusters](#a-fleet-of-60-clusters) works
-one larger shape through the page, and its figures are modeled. Measure on your own install
-before you rely on a figure here for a larger fleet.
+a shape with more clusters through the page; that the shape fits is modeled, not measured. Past
+the measured fleet on any row, measure on your own install before you rely on a figure here.
 
 The host-cluster row is the one that sizes the operator. The manager caches every Deployment,
 StatefulSet, Service, ConfigMap, ServiceAccount, PersistentVolumeClaim, NetworkPolicy,
