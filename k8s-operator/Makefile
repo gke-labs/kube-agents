@@ -69,12 +69,13 @@ fmt: ## Run go fmt against code.
 vet: ## Run go vet against code.
 	go vet ./...
 
-# GO_TEST_TIMEOUT is go test's per-package -timeout. internal/controller
-# alone runs about 575s under CI, against go test's 600s default, so the
-# default fails the run at random as tests are added. 20m keeps the package
-# clear of it and the whole job inside k8s-operator-test.yml's 25-minute
-# timeout-minutes (the Run Tests step takes ~10-12 minutes today).
-GO_TEST_TIMEOUT ?= 20m
+# GO_TEST_TIMEOUT is go test's per-package -timeout. internal/controller is
+# the long one: about 575s under CI when this was set to 20m, about 1030s on
+# main by 12-14, so 20m failed runs with no test failing as envtests were
+# added. 30m keeps the package clear of it and the whole job inside
+# k8s-operator-test.yml's 35-minute timeout-minutes (build and setup take a
+# few minutes before the tests).
+GO_TEST_TIMEOUT ?= 30m
 
 .PHONY: test
 test: manifests generate fmt vet test-python ## Run tests.
