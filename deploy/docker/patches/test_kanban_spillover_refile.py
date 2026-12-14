@@ -146,6 +146,16 @@ class TestWhatIsNotARefile(SpilloverHome):
         self.assertIsNone(unrelated)
         self.assertIsNotNone(refiled)
 
+    def test_one_shared_word_is_not_a_refile(self):
+        """A refused title left with one word once the path is out ("Read <path>") doesn't match every card using it."""
+        path = self.saved()
+
+        def turn():
+            refile.note_refusal(f"Read {path}", None, "platform")
+            return refile.refuse_refile("Read the gateway logs for errors", "Check pod logs in kubeagents-system", "platform")
+
+        self.assertIsNone(refile.turn_scoped(turn)())
+
     def test_a_card_for_another_assignee_is_not_a_refile(self):
         [r] = self.refused_then(self.saved(), (TITLE, RESTATED, "cluster-prod-eu"))
         self.assertIsNone(r)

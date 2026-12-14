@@ -86,6 +86,9 @@ PATH_LEAD = "*([{<"
 #: share of the refused card's words (three letters or more) it repeats, in its
 #: title or in its body.
 SIMILAR_MIN = 0.5
+#: And at least this many of those words: a title left with one word once the
+#: saved path is out ("Read <path>") would otherwise match any card using it.
+SHARED_MIN = 2
 WORD = re.compile(r"[a-z0-9_]{3,}")
 
 
@@ -190,7 +193,7 @@ def _is_refile(state: TurnState, title: Any, body: Any, assignee: Any) -> bool:
     if str(assignee or "").strip().lower() != state.assignee:
         return False
     for before, now in ((state.title_words, _words(title)), (state.body_words, _words(body))):
-        if before and len(before & now) / len(before) >= SIMILAR_MIN:
+        if len(before & now) >= SHARED_MIN and len(before & now) / len(before) >= SIMILAR_MIN:
             return True
     return False
 
