@@ -11704,8 +11704,8 @@ def stored_ids_note(ids: list[str], missed: list[str] = ()) -> str:
     Ids with equal scores keep their stored order. A part shorter than
     NEAR_MISS_RUN counts when it appears whole, so a short part such as `_`
     can lift every id that holds it. It is a heuristic, not a guarantee: behind
-    more than STORED_IDS_LISTED ids that each share more of the part than the
-    near miss does, the near miss is past the cut.
+    STORED_IDS_LISTED or more ids that score at least as high and come first
+    (equal scores keep stored order), the near miss is past the cut.
     """
     if not ids:
         return " (its document holds no finding)"

@@ -1166,7 +1166,7 @@ STORED_IDS_MISS = (
 
 class StoredIdsNoteTest(unittest.TestCase):
     def test_an_id_in_the_note_is_not_read_as_the_harness_wording(self):
-        for reason in (STORED_IDS_MISS, STORED_IDS_MISS[:150], STORED_IDS_MISS.replace("(its finding ids: no-pdb", "(its finding ids: rate-limit-pool")):
+        for reason in (STORED_IDS_MISS, STORED_IDS_MISS[: STORED_IDS_MISS.index("rate-limiter") + len("rate-limiter")], STORED_IDS_MISS.replace("(its finding ids: no-pdb", "(its finding ids: rate-limit-pool")):
             self.assertEqual(classify.rep_kind({"result": "fail", "reason": reason}), "fail", reason)
 
     def test_an_empty_document_note_is_taken_out_too(self):
