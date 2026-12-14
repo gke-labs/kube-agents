@@ -420,6 +420,9 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       {{- with $tuning.profiles }}
+      {{- if hasKey . "scriptReserve" }}
+      {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.harness.tuning.profiles.scriptReserve" "path" (list "harness" "tuning" "profiles") "field" "scriptReserve") }}
+      {{- end }}
       profiles:
         {{- toYaml . | nindent 8 }}
       {{- end }}
