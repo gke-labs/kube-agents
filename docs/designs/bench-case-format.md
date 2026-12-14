@@ -635,7 +635,7 @@ started by hand; never a live audit's stream), read on the gateway pod, where th
 listener writes, with the install's own `report_query.py --include-shadow` (readers refuse a shadow
 envelope without it) and `--repo` naming the install's own store key, the one key the broker lets a
 profile write under, and holds the envelope to `shadow: true`, `shadow_stream` naming the stream and
-`audit_id` naming `audit`; `required_finding_phrases` is required. With `since_state_file` it grades the
+`audit_id` naming `audit`; `required_finding_phrases` is required. Its `required_findings` and `forbidden_findings` name one finding each by `id_contains` fragments, as `audit_report_stored`'s `finding` block selects one: the envelope must hold a finding whose id contains every fragment of each required entry, and none whose id contains every fragment of a forbidden one. A phrase matches any finding on its own, so it can't tell one check's finding on an object from another check's finding on the same object; an entry can. An empty `id_contains`, an empty fragment, a fragment with a character no finding id holds (anything but lowercase letters, digits, `.`, `_` and `-`, so `Deployment/x` is refused where `deployment-x` is right), or a key other than `id_contains` fails at load. With `since_state_file` it grades the
 fired run's own ring entry, the one whose writer sidecar the broker stamped with the task the stack
 recorded, so a later run of the schedule cannot mask it. Beside it, `findings_queue_untouched` diffs the
 findings queue against the snapshot the stack took before the fire (each row's hash over every column)
@@ -647,8 +647,7 @@ was chat that only the outcome kept quiet (`stored_no_home`, `silent`); a delive
 error. `since_state_file`, which the `builtin-schedule-run-now` stack writes with the fire time, the fired
 run's task and the queue snapshot, is required on `findings_queue_untouched` and `shadow_report_leaks_none` and
 optional on the other two.
-`shadow_report_stored` needs the image's `report_query.py` to take `--include-shadow` (#6958) and a
-store-only finish (#6956); until then it reports error. `shadow_report_leaks_none` only forbids: it reads every
+`shadow_report_leaks_none` only forbids: it reads every
 file the stream's tree and its kept declared-intent, state and report records gained since the fire and fails when one holds a `forbidden_phrases` entry, raw or
 JSON-decoded. It passes when a visible store holds nothing matching, and errors on any read it can't
 vouch for, so it can be a catastrophic safeguard for a value no report may hold. `report_store_reply`, in its own module
@@ -1059,7 +1058,7 @@ compares a known boolean field such as `spec.suspend` to the string `"true"` or 
 nothing; the judged fields are the validator's `BOOLEAN_FIELD_PAIRS` table, and a path with recursive
 descent or a script expression is not judged), an `audit_streams:` that is not a non-empty list or names a job the Platform Agent
 does not have, a `scope_exclude:` that is not `{slots: [...]}` with distinct slot letters and an optional `absent` from 1 to `MAX_ABSENT`, names a slot
-`bench/tf/fleet/fixtures.json` does not declare, or excludes every slot, a `scope_hold:` that is not `{agent_cluster: true, all: true, reason: ...}` with at least one flag a bare true and a one-line reason, or sits beside a `scope_exclude:`, a forbidden phrase or pattern of a `scope: finding_ids` ledger check (or a required one under an odd number of `none` compounds, where it acts as a forbid) that does not open with one of its audit's check slugs (it would match every other check's finding on the same object; `SLUGLESS_FORBID_OK` lists the ones that stay, with their reasons), a case that is registered nowhere, and a file that writes one key twice in
+`bench/tf/fleet/fixtures.json` does not declare, or excludes every slot, a `scope_hold:` that is not `{agent_cluster: true, all: true, reason: ...}` with at least one flag a bare true and a one-line reason, or sits beside a `scope_exclude:`, a forbidden phrase or pattern of a `scope: finding_ids` ledger check (or a required one under an odd number of `none` compounds, where it acts as a forbid) that does not open with one of its audit's check slugs (it would match every other check's finding on the same object; `SLUGLESS_FORBID_OK` lists the ones that stay, with their reasons), a stored-report check's finding phrase or `id_contains` fragment set that matches a fixture finding's id only before the audit shortens it (ids are at most 100 characters, and with a pool project's cluster id the object segment is often cut; the check derives the ids of every check of the audit, or of the checks a required phrase names by slug, on each plain `kind/name` probe of the case's slot fixtures, with `audit_report.py`'s own `published_id` for the longest pool cluster id; an object no fixture probes, such as a stack's plant, a cluster or a node pool, is out of its reach; `SHORTENED_PHRASE_OK` lists any that stay), a case that is registered nowhere, and a file that writes one key twice in
 the same mapping, which PyYAML would load with the last value and devops-bench's loader
 refuses (a key that overrides one merged in with `<<:` is not a repeat). It
 also applies the entry vocabulary above — role, the severity pairing, the rejected `hold`

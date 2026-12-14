@@ -11772,11 +11772,14 @@ def stored_ids_note(ids: list[str], missed: list[str] = ()) -> str:
 
     Ids that share a long run of characters with the dot-separated parts of the
     ``missed`` phrases or fragments come first, scored by the runs of every part
-    they share added up, so the near miss (a misspelt id, or one the audit
-    shortened past the phrase) is in the list whatever its place in the
-    document: it shares the resource's part as well as the check's, where
-    another finding of the same check shares only the check's. The rest keep
-    their stored order.
+    they share added up: the near miss (a misspelt id, or one the audit
+    shortened past the phrase) shares the resource's part as well as the
+    check's, where another finding of the same check shares only the check's.
+    Ids with equal scores keep their stored order. A part shorter than
+    NEAR_MISS_RUN counts when it appears whole, so a short part such as `_`
+    can lift every id that holds it. It is a heuristic, not a guarantee: behind
+    STORED_IDS_LISTED or more ids that score at least as high and come first
+    (equal scores keep stored order), the near miss is past the cut.
     """
     if not ids:
         return " (its document holds no finding)"

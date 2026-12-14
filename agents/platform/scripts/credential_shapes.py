@@ -69,6 +69,10 @@ class _JwtShape:
         if not prefix:
             raise ValueError(f"a JWT shape must start with {_JWT_PREFIX!r}: {regex.pattern!r}")
         self._lead = re.compile(lead + _JWT_PREFIX)
+        # The shape without its leading boundary, for a JWT that starts inside
+        # an earlier match's last part, where an alphabet character always
+        # precedes it and no boundary can hold (`end_through_overlap`).
+        self._inside = re.compile(_JWT_PREFIX + regex.pattern[len(lead) + len(_JWT_PREFIX):], regex.flags)
 
     def search(self, text: str, pos: int = 0) -> re.Match[str] | None:
         # A negative `pos` is 0, as `re` reads it; `str.find` would count it
@@ -87,6 +91,27 @@ class _JwtShape:
     def match(self, text: str, pos: int = 0) -> re.Match[str] | None:
         return self.regex.match(text, pos)
 
+    def end_through_overlap(self, text: str, match: re.Match[str]) -> int:
+        """Where a match's mask ends: past any JWT that starts inside its last part and runs on past it.
+
+        The last part's alphabet takes in an `eyJ` and what follows it up to
+        the next `.`, so a JWT that starts there would otherwise end at the
+        match and keep its later parts. Every `eyJ` from the last part's start
+        up to the end so far is tried, the end moving out as each one reaches
+        past it, so a JWT that starts in a joined one's middle part goes too.
+        A start that doesn't reach past the end skips the rest of its first
+        segment, as `search` does: every `eyJ` in that segment reaches the
+        same `.` with a shorter first part. Linear in what it reads.
+        """
+        end = match.end()
+        at = text.find(_JWT_PREFIX, match.start() + match.group(0).rfind(".") + 1, end)
+        while at != -1:
+            joined = self._inside.match(text, at)
+            if joined is not None and joined.end() > end:
+                end = joined.end()
+            at = text.find(_JWT_PREFIX, _JWT_FIRST_SEGMENT.match(text, at).end(), end)
+        return end
+
     def subn(self, replacement: Any, text: str) -> tuple[str, int]:
         pieces: list[str] = []
         kept_from = count = 0
@@ -95,8 +120,8 @@ class _JwtShape:
             pieces.append(text[kept_from:match.start()])
             pieces.append(replacement(match) if callable(replacement) else match.expand(replacement))
             count += 1
-            kept_from = match.end()
-            match = self.search(text, max(match.end(), match.start() + 1))
+            kept_from = self.end_through_overlap(text, match)
+            match = self.search(text, max(kept_from, match.start() + 1))
         if not count:
             return text, 0
         pieces.append(text[kept_from:])
@@ -640,6 +665,7 @@ def _character_set(ranges: str) -> frozenset[str]:
     return frozenset(chars)
 
 
+_WRAPPED_HEAD_CHARS = _character_set(_WRAPPED_HEAD_ALPHABET)
 _CUT_WRAPPED_LEADS: tuple[tuple[re.Pattern[str], frozenset[str]], ...] = tuple(
     (_tool_output_form(re.compile(lead)), _character_set(alphabet)) for lead, alphabet in _WRAPPED_TOKEN_LEADS
 )
@@ -671,6 +697,14 @@ def _cut_wrapped_start(text: str) -> int | None:
         return None
     run = len(tail.group(0).lstrip("\r\n \t"))
     line_start = max(text.rfind("\n", 0, brk) + 1, brk - CUT_TAIL_WINDOW_CHARS)
+    # A run that starts with a JWT's `.` straight after a mask is the rest of
+    # a JWT whose start, and whose lead, the mask already took
+    # (`_JwtShape.end_through_overlap`): it goes from the mask on.
+    head_start = brk
+    while head_start > line_start and text[head_start - 1] in _WRAPPED_HEAD_CHARS:
+        head_start -= 1
+    if text.startswith(".", head_start) and text.endswith(REDACTED, 0, head_start):
+        return head_start - len(REDACTED)
     best = None
     for lead, alphabet in _CUT_WRAPPED_LEADS:
         run_start = brk
@@ -684,6 +718,9 @@ def _cut_wrapped_start(text: str) -> int | None:
     return best
 
 
+_CUT_PARTS_AFTER_MASK = re.compile(re.escape(REDACTED) + r"(?:\.[A-Za-z0-9_-]*){1,2}\Z")
+
+
 def redact_cut_tail(text: str) -> tuple[str, int]:
     """A text a byte cap cut, with a shape's partial start at its end replaced by REDACTED.
 
@@ -695,6 +732,14 @@ def redact_cut_tail(text: str) -> tuple[str, int]:
     start = _cut_wrapped_start(text)
     if start is not None:
         return text[:start] + REDACTED, 1
+    # A mask then one or two dotted parts at the cut: a JWT whose mask ran
+    # into the start of the next one (`_JwtShape.end_through_overlap`), or
+    # one masked whole with a cut JWT glued to it, so the next one's `eyJ`
+    # is under the mask and the prefix shapes below can't see it. Masked to
+    # the end, failing closed.
+    after_mask = _CUT_PARTS_AFTER_MASK.search(text, max(0, len(text) - CUT_TAIL_WINDOW_CHARS))
+    if after_mask is not None:
+        return text[: after_mask.start()] + REDACTED, 1
     offset = max(0, len(text) - CUT_TAIL_WINDOW_CHARS)
     window = text[offset:]
     for pattern in CUT_PREFIX_SHAPES:
