@@ -5528,7 +5528,10 @@ def _names_latest(reply: str, cards: tuple[tuple[str, str, Any], ...], n: int) -
     cutoff = cards[n - 1][2]
     groups: dict[str, list[tuple[str, str, Any]]] = {}
     for card in cards:
-        groups.setdefault(_reply_name_text(card[1]) or card[0], []).append(card)
+        # Keyed as _names_card matches a title: cut to the same prefix, so two
+        # long titles that only differ past it are one shared title too.
+        key = _reply_name_text(card[1])[:_BOARD_LATEST_TITLE_PREFIX].strip()
+        groups.setdefault(key or card[0], []).append(card)
     total = 0
     for group in groups.values():
         by_id = sum(_names_card(reply, c[0], "") for c in group)

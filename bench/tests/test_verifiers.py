@@ -1802,7 +1802,7 @@ def test_board_count_errors_when_the_board_cannot_be_read(monkeypatch):
 # ------------------------------------------------------------ board_latest_in_reply
 
 
-def _latest_shell(done: int = 250, fail: bool = False, late: int = 0, ties: int = 0, script=None):
+def _latest_shell(done: int = 250, fail: bool = False, late: int = 0, ties: int = 0):
     """An agent_shell that runs board.latest_command's in-pod script against a real temp board.
 
     ``done`` cards ``done 0`` .. finished before any run's start, card ``i`` filed at
@@ -1906,6 +1906,18 @@ def test_board_latest_tells_cards_with_one_title_apart_by_id():
     assert not _names_latest("daily audit: t_a", cards, 3)
     assert _names_latest("daily audit: t_a, t_b", cards, 3)
     assert _names_latest("t_a, t_b, t_c", cards, 3)
+
+
+def test_board_latest_treats_long_titles_alike_in_their_first_60_characters_as_shared():
+    from kube_agents_bench.verifiers import _names_latest
+
+    stem = "Triage stalled controllers in kubeagents-system on demo/platform-agent-host"
+    cards = ((f"t_a", f"{stem} (us-east4): Deployment/gateway", 30),
+             (f"t_b", f"{stem} (us-east4): Deployment/operator", 20),
+             ("t_c", "rotate the node pool", 10), ("t_d", "x", 5))
+    # One mention of the shared 60-character stem names one of the two, not both.
+    assert not _names_latest(f"{cards[0][1]}; rotate the node pool", cards, 3)
+    assert _names_latest(f"{cards[0][1]} (t_a), t_b, rotate the node pool", cards, 3)
 
 
 def test_board_latest_grades_only_done_by_recently_finished_against_the_runs_start(monkeypatch):
