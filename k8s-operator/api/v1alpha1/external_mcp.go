@@ -134,6 +134,16 @@ func ExternalMCPServerSites(name string) []string {
 	return slices.Clone(externalMCPServerSites[name])
 }
 
+// ExternalMCPServerNames returns the names of the code entries, sorted.
+func ExternalMCPServerNames() []string {
+	names := make([]string, 0, len(externalMCPServerSites))
+	for name := range externalMCPServerSites {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	return names
+}
+
 // IsOperatorCredentialSecretName reports whether name has one of these name
 // forms, for a PlatformAgent of any name: a name and one of the endings of
 // A2ACredentialSecretNames, <name>-inference-key-<class>, or

@@ -225,3 +225,10 @@ const (
 // the next on a warm pod. The operator renders it from the pod's writable
 // mounts; the worker empties only what it names.
 const EnvProfileResetPaths = "A2A_PROFILE_RESET_PATHS"
+
+// EnvProfileMCPServersOff lists, comma-separated, the broker MCP servers
+// that are off for this profile. The operator renders it; the profile worker
+// takes the tools entries of a persona server with such a broker out of the
+// persona before it renders it, so the turn's envelope has no entry for the
+// server and no bridge starts for it.
+const EnvProfileMCPServersOff = "A2A_PROFILE_MCP_SERVERS_OFF"
