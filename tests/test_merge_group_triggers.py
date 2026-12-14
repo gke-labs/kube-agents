@@ -30,6 +30,9 @@ _MERGE_GROUP = "merge_group"
 #: The self-hosted runner pool's label. The queue waits for every required
 #: check, so a required check on a pool that is down holds every merge.
 _POOL_LABEL = "kube-agents-ubuntu-latest"
+#: How a workflow expression starts. A `runs-on` that is one takes its label
+#: from somewhere this test does not read, a matrix for example.
+_EXPRESSION_OPEN = "${{"
 _REQUIRED_CHECK_WORKFLOWS = (
     "a2a-test.yml",
     "actionlint.yml",
@@ -88,6 +91,23 @@ def _timeout_problem(minutes) -> str | None:
     return None
 
 
+def _pool_problem(job: dict) -> str | None:
+    """Why `job` may run on the self-hosted pool, or None when it cannot.
+
+    A `runs-on` that is an expression is refused whatever it resolves to: the
+    label then comes from a matrix or an input, and the next edit to that can
+    put the job on the pool with `runs-on` unchanged.
+    """
+    runs_on = str(job.get("runs-on"))
+    if _POOL_LABEL in runs_on:
+        return f"runs on {_POOL_LABEL}"
+    if _EXPRESSION_OPEN in runs_on:
+        return f"takes runs-on from the expression {runs_on}"
+    if _POOL_LABEL in str(job.get("strategy")):
+        return f"names {_POOL_LABEL} in its strategy"
+    return None
+
+
 class MergeGroupTriggerTest(unittest.TestCase):
     def test_required_check_workflows_run_on_merge_group(self) -> None:
         for name in _REQUIRED_CHECK_WORKFLOWS:
@@ -132,7 +152,17 @@ class MergeGroupTriggerTest(unittest.TestCase):
             jobs = yaml.safe_load((_WORKFLOWS / name).read_text())["jobs"]
             for job_id, job in jobs.items():
                 with self.subTest(workflow=name, job=job_id):
-                    self.assertNotIn(_POOL_LABEL, str(job.get("runs-on")), f"{name} job {job_id}")
+                    self.assertIsNone(_pool_problem(job), f"{name} job {job_id}")
+
+    def test_a_pool_label_is_found_however_the_job_names_it(self) -> None:
+        for runs_on in (_POOL_LABEL, [_POOL_LABEL], ["self-hosted", _POOL_LABEL], "${{ matrix.runner }}"):
+            with self.subTest(runs_on=runs_on):
+                self.assertIsNotNone(_pool_problem({"runs-on": runs_on}))
+        with_matrix = {"runs-on": "ubuntu-latest", "strategy": {"matrix": {"runner": [_POOL_LABEL]}}}
+        self.assertIsNotNone(_pool_problem(with_matrix))
+        for runs_on in ("ubuntu-latest", "ubuntu-24.04", ["ubuntu-latest"]):
+            with self.subTest(runs_on=runs_on):
+                self.assertIsNone(_pool_problem({"runs-on": runs_on}))
 
     def test_a_timeout_that_bounds_nothing_is_refused(self) -> None:
         """A boolean (`true`, `yes`, `on`), zero or a negative number is not a bound."""

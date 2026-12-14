@@ -163,6 +163,11 @@ pool. Each job gets a new sandboxed pod. The pod runs as a user that is not root
 It has no Docker daemon, so `container:`, `services:`, `docker` and buildx do not work there. It
 reaches DNS and public TCP port 443 and nothing else.
 
+A pull request from a fork runs its jobs on the pool like any other, once a maintainer approves
+the run, which the repository requires for every outside contributor. The pod is built for code
+that is not trusted: each job gets a sandbox of its own, and the pod is gone when the job ends.
+Do not add a step to a pool job that needs a credential stored on the runner.
+
 A workflow behind a required check stays on a GitHub-hosted runner: the merge queue waits for
 every required check, so a pool that is down would hold every merge.
 `tests/test_merge_group_triggers.py` holds that for the workflows on its roster. A check that
