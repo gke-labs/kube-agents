@@ -190,6 +190,21 @@
       "url": "https://github.com/acme/plans#readme",
       "broker": "acme/plans",
       "gateway": null
+    },
+    {
+      "url": "https://gİthub.com/acme/plans",
+      "broker": null,
+      "gateway": null
+    },
+    {
+      "url": "gİthub.com/acme/plans",
+      "broker": null,
+      "gateway": null
+    },
+    {
+      "url": "https://github.com/acme/pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp",
+      "broker": null,
+      "gateway": null
     }
   ]
 }

@@ -211,9 +211,11 @@ func TestConfiguredProjectRepos(t *testing.T) {
 	}
 }
 
-// TestConfiguredProjectReposCountsWhatTheBrokerKeysForGitHub pins the entries
-// the broker leaves out of the planner's github.com reads: they are in the
-// broker's shape, so the list reads, but none of them counts.
+// TestConfiguredProjectReposCountsWhatTheBrokerKeysForGitHub pins entries in
+// the broker's shape that don't count, so the list reads but none of them is
+// returned: those the broker leaves out of the planner's github.com reads, and
+// a type padded with spaces, which the broker strips and keys but the gateway
+// leaves out (it fails closed).
 func TestConfiguredProjectReposCountsWhatTheBrokerKeysForGitHub(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv(gitopsStateEnv, dir)
@@ -249,8 +251,12 @@ func TestConfiguredProjectReposCountsWhatTheBrokerKeysForGitHub(t *testing.T) {
 	}
 	// On a GitHub Enterprise install the broker skips every github.com slug,
 	// so nothing on the list counts.
-	write(githubHostStateKey, "ghe.example.com\n")
-	if got, err := ConfiguredProjectRepos(); err != nil || len(got) != 0 {
-		t.Errorf("an enterprise install: read as %v %v, want nothing", got, err)
+	// Trimmed as Python's str.strip() trims, separators U+001C-U+001F
+	// included, so the broker's enterprise host is the gateway's too.
+	for _, host := range []string{"ghe.example.com\n", "ghe.example.com\x1c", "\x1fghe.example.com"} {
+		write(githubHostStateKey, host)
+		if got, err := ConfiguredProjectRepos(); err != nil || len(got) != 0 {
+			t.Errorf("an enterprise install (%q): read as %v %v, want nothing", host, got, err)
+		}
 	}
 }

@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // The credential broker keys a registered GitHub repository by the slug
@@ -43,8 +45,11 @@ var (
 // It takes https:// and http:// urls on github.com, github.com/owner/name, and
 // a bare owner/name, each with an optional trailing .git or slash.
 func brokerGitHubSlug(raw string) string {
-	text := strings.TrimSpace(raw)
-	if text == "" || len(text) > brokerMaxRepoLength {
+	text := pythonStrip(raw)
+	// Non-ASCII anywhere is left out: Go's lower-casing folds some letters to
+	// ASCII ones (U+0130 to i) that Python's doesn't, which would turn a host
+	// the broker refuses into github.com.
+	if text == "" || len(text) > brokerMaxRepoLength || !isASCII(text) {
 		return ""
 	}
 	var host, path string
@@ -108,9 +113,25 @@ func configuredGitHubHost() string {
 	if err != nil {
 		return githubCanonicalHost
 	}
-	host := strings.ToLower(strings.TrimSpace(string(raw)))
+	host := strings.ToLower(pythonStrip(string(raw)))
 	if !brokerHostnameRE.MatchString(host) || githubHostSpellings[host] {
 		return githubCanonicalHost
 	}
 	return host
+}
+
+// pythonStrip is Python's str.strip(): it trims what unicode.IsSpace does and
+// the four separators U+001C to U+001F, which Python counts as whitespace
+// and Go doesn't.
+func pythonStrip(s string) string {
+	return strings.TrimFunc(s, func(r rune) bool { return unicode.IsSpace(r) || (r >= 0x1c && r <= 0x1f) })
+}
+
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
 }
