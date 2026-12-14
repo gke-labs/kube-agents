@@ -17,7 +17,7 @@ import (
 // controller's message.
 func TestTheWebhookRefusesTheRestrictedServiceAccountNamesTheControllerParksOn(t *testing.T) {
 	val := &PlatformAgentCustomValidator{}
-	for _, name := range []string{"cluster-admin", "system:admin", "cluster-admins", "my-broker"} {
+	for _, name := range []string{"cluster-admin", "system:admin", "cluster-admins", "Cluster-Admin", "admin", "system:serviceaccount", "default", "my-broker"} {
 		agent := &agentv1alpha1.PlatformAgent{
 			ObjectMeta: metav1.ObjectMeta{Name: "test-agent", Namespace: "default"},
 			Spec: agentv1alpha1.PlatformAgentSpec{
