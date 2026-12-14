@@ -639,6 +639,18 @@ class PlatformPubsubTest(unittest.TestCase):
         self.assertEqual(decision.message, "The watcher relay reaches only the drift detector's configured subscription.")
         self.assertEqual(w.evaluate_gcp("GET", PUBSUB, "v1/" + SUB, b"", SUB).rule_id, "gcp.watcher.subscription-get")
 
+    def test_upstream_field_masks_match_cluster_projection_and_omit_client_key(self):
+        self.assertEqual(
+            w.GKE_CLUSTER_UPSTREAM_FIELDS,
+            "autopilot,controlPlaneEndpointsConfig,currentNodeCount,endpoint,location,name,status,masterAuth/clusterCaCertificate",
+        )
+        self.assertEqual(
+            w.WATCHER_ENDPOINT_UPSTREAM_FIELDS,
+            "endpoint,controlPlaneEndpointsConfig,masterAuth/clusterCaCertificate",
+        )
+        self.assertNotIn("nodePools", w.GKE_CLUSTER_UPSTREAM_FIELDS)
+        self.assertNotIn("clientKey", w.GKE_CLUSTER_UPSTREAM_FIELDS)
+
 
 if __name__ == "__main__":
     unittest.main()
