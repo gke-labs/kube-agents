@@ -3527,11 +3527,10 @@ const (
 	// ordinary word can hold. A shorter part is still taken into a marker it
 	// stands against (redactPartPiecesAtMarkers).
 	jwtPartMinWhole = 8
-	// lastStepPieceMax bounds how far from a marker redactPartPiecesAtMarkers
-	// reads for a credential's piece, which it tries at more than one start,
-	// so each marker costs a bounded read. A JWT part's piece, tried at its
-	// run's start alone, is read whole.
-	lastStepPieceMax = 512
+	// lastStepPieceStarts bounds how many starts redactPartPiecesAtMarkers
+	// tries in a credential's run by a marker: its start and the places
+	// after a separator.
+	lastStepPieceStarts = 8
 )
 
 // jwtJoinedParts returns the three parts of every JWT joined onto a match
@@ -3641,14 +3640,18 @@ func redactLastStep(s string, t lastStepTexts) string {
 		}
 		rest = tail
 	}
-	return redactPartPiecesAtMarkers(sb.String(), parts)
+	longest := 0
+	for _, c := range t.creds {
+		longest = max(longest, len(c))
+	}
+	return redactPartPiecesAtMarkers(sb.String(), parts, longest)
 }
 
 // redactPartPiecesAtMarkers takes into each marker in s the run before it
 // when the run starts one of parts, and the run after it when the run ends
 // one: a run of a credential's bytes (lastStepPieceByte), or else of a JWT
 // part's (jwtPartByte).
-func redactPartPiecesAtMarkers(s string, parts []string) string {
+func redactPartPiecesAtMarkers(s string, parts []string, credMax int) string {
 	if !strings.Contains(s, Redacted) {
 		return s
 	}
@@ -3671,17 +3674,28 @@ func redactPartPiecesAtMarkers(s string, parts []string) string {
 		from := at
 	runs:
 		for _, run := range lastStepPieceRuns {
+			if run.credMax && credMax == 0 {
+				continue
+			}
+			bound := run.bound(credMax)
 			f := at
-			for f > last && (run.max == 0 || f > at-run.max) && run.in(s[f-1]) {
+			for f > last && (bound == 0 || f > at-bound) && run.in(s[f-1]) {
 				f--
 			}
+			// A run the bound cut short has no start of its own there.
+			cutShort := f > last && run.in(s[f-1])
 			// A credential starts after its key's separator, which the run
-			// of its bytes takes in: try the run's start and each place after
-			// a = or : in it, the longest first.
-			for p := f; p < at; p++ {
-				if (p == f || s[p-1] == '=' || s[p-1] == ':') && heads.hasPrefix(s[p:at]) {
-					from = p
-					break runs
+			// of its bytes takes in: try the run's start and the places after
+			// a = or : in it, the longest first, at most lastStepPieceStarts
+			// of them.
+			tries := 0
+			for p := f; p < at && tries < lastStepPieceStarts; p++ {
+				if (p == f && !cutShort) || (p > f && (s[p-1] == '=' || s[p-1] == ':')) {
+					tries++
+					if heads.hasPrefix(s[p:at]) {
+						from = p
+						break runs
+					}
 				}
 			}
 		}
@@ -3691,9 +3705,17 @@ func redactPartPiecesAtMarkers(s string, parts []string) string {
 		// And the run after it that ends a part, likewise.
 		last = after
 		for _, run := range lastStepPieceRuns {
+			if run.credMax && credMax == 0 {
+				continue
+			}
+			bound := run.bound(credMax)
 			to := after
-			for to < len(s) && (run.max == 0 || to < after+run.max) && run.in(s[to]) {
+			for to < len(s) && (bound == 0 || to < after+bound) && run.in(s[to]) {
 				to++
+			}
+			// A run the bound cut short has no end of its own there.
+			if to < len(s) && run.in(s[to]) {
+				continue
 			}
 			if to > after && tails.hasPrefix(reverseString(s[after:to])) {
 				last = to
@@ -3710,16 +3732,26 @@ func redactPartPiecesAtMarkers(s string, parts []string) string {
 }
 
 // lastStepPieceRuns are the runs redactPartPiecesAtMarkers reads for a
-// piece, in order: a credential's bytes (read at most lastStepPieceMax
-// bytes), then a JWT part's. The tests read the JWT part's alone, as before
-// #9536, to check this only adds.
-var lastStepPieceRuns = []pieceRun{{lastStepPieceByte, lastStepPieceMax}, {jwtPartByte, 0}}
+// piece, in order: a credential's bytes (read no further than the longest
+// credential), then a JWT part's. The tests read the JWT part's alone, as
+// before #9536, to check this only adds.
+var lastStepPieceRuns = []pieceRun{{lastStepPieceByte, true}, {jwtPartByte, false}}
 
 // pieceRun is a run redactPartPiecesAtMarkers reads: the bytes it takes, and
-// how far it reads (0 for no bound).
+// whether it reads no further than the longest credential, which no piece of
+// one is longer than.
 type pieceRun struct {
-	in  func(byte) bool
-	max int
+	in      func(byte) bool
+	credMax bool
+}
+
+// bound is how far the run reads from a marker, 0 for no bound: a
+// credential run reads as far as the longest credential.
+func (r pieceRun) bound(credMax int) int {
+	if !r.credMax {
+		return 0
+	}
+	return credMax
 }
 
 // lastStepPieceByte says whether c can stand in a credential the last step
@@ -3746,7 +3778,10 @@ func reverseString(s string) string {
 // key-value rule reads the key as part of that value, and the auth-scheme
 // rule leaves a credential after an Authorization key to it, so neither
 // redacts the credential (#9536).
-var gluedAuthorizationPattern = regexp.MustCompile(`(?i)[^\s"'\x60]authorization\\?["']?[ \t]*[:=][ \t]*\\?["']?[ \t]*(?:(?:bearer|basic|token|apikey|api-key|digest|negotiate|ntlm|oauth|hawk|aws4-hmac-sha256|mutual)[ \t]+)?([^\s"'\x60,;)\]}>|\[\\]+)`)
+var gluedAuthorizationPattern = regexp.MustCompile(`(?i)[^\s"'\x60](authorization)\\?["']?[ \t]*[:=][ \t]*\\?["']?[ \t]*(?:(?:bearer|basic|token|apikey|api-key|digest|negotiate|ntlm|oauth|hawk|aws4-hmac-sha256|mutual)[ \t]+)?([^\s"'\x60,;)\]}>|\[\\]+)`)
+
+// inlineAuthSchemeWordPattern is an HTTP auth scheme word standing alone.
+var inlineAuthSchemeWordPattern = regexp.MustCompile(`(?i)^(?:bearer|basic|token|apikey|api-key|digest|negotiate|ntlm|oauth|hawk|aws4-hmac-sha256|mutual)$`)
 
 // gluedAuthorizationCredentials returns the credential after each
 // Authorization key glued onto a value in s (gluedAuthorizationPattern)
@@ -3762,8 +3797,10 @@ func gluedAuthorizationCredentials(s string) []string {
 	covered := kvValueCoverage(s)
 	var creds []string
 	for _, m := range ms {
-		if key := m[0] + 1; covered[key] {
-			creds = append(creds, s[m[2]:m[3]])
+		// A scheme word alone is no credential: redacting it everywhere
+		// would blank every header that names the scheme.
+		if key := m[2]; covered[key] && !inlineAuthSchemeWordPattern.MatchString(s[m[4]:m[5]]) {
+			creds = append(creds, s[m[4]:m[5]])
 		}
 	}
 	return creds

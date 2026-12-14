@@ -43,6 +43,9 @@ func TestGluedAuthorizationLeavesTheRest(t *testing.T) {
 			t.Errorf("ScrubInline(%q)\n got %q\nwant %q", tc.in, got, tc.want)
 		}
 	}
+	if creds := gluedAuthorizationCredentials("x password=abcAuthorization: Bearer Bearer"); creds != nil {
+		t.Errorf("gluedAuthorizationCredentials took the scheme word %q as a credential", creds)
+	}
 	if creds := gluedAuthorizationCredentials("curl -H 'Authorization: Bearer abcdefghijkl'"); creds != nil {
 		t.Errorf("gluedAuthorizationCredentials found %q for a key that stands on its own", creds)
 	}
@@ -93,7 +96,7 @@ func TestGluedAuthorizationOnlyAddsToJoinedJWTs(t *testing.T) {
 	tails := []string{"", " end", "password=hunter2SYNTH", "Password : hunter2SYNTH", "-password is hunter2SYNTH", "s3://AKID:hunter2SYNTH@b/x", "authorization: Bearer " + body(30), "\n"}
 	asBefore := func(s string) string {
 		saved := lastStepPieceRuns
-		lastStepPieceRuns = []pieceRun{{jwtPartByte, 0}}
+		lastStepPieceRuns = []pieceRun{{jwtPartByte, false}}
 		defer func() { lastStepPieceRuns = saved }()
 		return scrubJoinedJWTsLast(scrubInlineTo(s, nil), lastStepTexts{parts: jwtJoinedParts(s)})
 	}
@@ -136,5 +139,24 @@ func TestGluedAuthorizationShortCredentialAndPieces(t *testing.T) {
 		if got := redactLastStep(tc.in, lastStepTexts{creds: tc.creds}); got != tc.want {
 			t.Errorf("redactLastStep(%q, %q) = %q, want %q", tc.in, tc.creds, got, tc.want)
 		}
+	}
+}
+
+// A credential longer than any fixed window, and a byte of more than one
+// byte's width before the glued key, are read as well.
+func TestGluedAuthorizationLongCredentialAndWideByte(t *testing.T) {
+	long := "Zq7" + strings.Repeat("SyntheticLongCredential", 40)
+	for _, in := range []string{
+		"x password=hunter2SYNTHvalueAuthorization: Bearer " + long + " end",
+		"x password=hunter2SYNTHvalueéAuthorization: Bearer sK7qP2mX9vR4tL8wN3zB6yH1cF5dG0jA end",
+	} {
+		if out := ScrubInline(in); strings.Contains(out, "Zq7Synth") || strings.Contains(out, "sK7q") {
+			t.Errorf("ScrubInline(%q) = %q, keeps the credential", in[:60], out)
+		}
+	}
+	creds := []string{"https://u:pw@h/" + long}
+	in := "k=abcauthorization=https://u:" + Redacted + "@h/" + long + " end"
+	if got := redactLastStep(in, lastStepTexts{creds: creds}); strings.Contains(got, long[:20]) {
+		t.Errorf("redactLastStep left a piece of a long credential: %q", got[:80])
 	}
 }
