@@ -1242,6 +1242,9 @@ class Fetcher:
             # so a build that grades nothing here (the Slack nightly) takes no
             # room. Any record, not the newest: a pass that couldn't read its
             # verdicts lists none, and the build's objects still came from runs.
+            # Limit: only in-window records count, so a build whose graded records
+            # have all aged out of the window, and whose later passes all failed to
+            # read verdicts, is treated as ungraded too (counted in ungraded_build).
             graded_builds = {RECORD_KEY_RE.match(key).group(1)  # type: ignore[union-attr]
                              for key, record in recent.items()
                              if isinstance(record, dict) and self._same_job(record) and graded(record)}
