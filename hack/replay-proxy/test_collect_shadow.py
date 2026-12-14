@@ -1117,6 +1117,18 @@ class ReplayModeTest(CollectorTestCase):
         C.run_loop(self.collector, 0, 10, 0, stop=lambda: True, sleep=lambda s: None)
         self.assertEqual([complete for complete, _, _ in calls], [False])
 
+    def test_the_counts_are_still_written_when_the_last_pass_crashes_at_its_start(self):
+        calls = []
+        self.collector.lane_report = lambda out_dir: ""
+        self.collector.record_counts = self.record_counts(calls)
+        def crash(final=False):
+            raise RuntimeError("last pass")
+
+        self.collector.collect_pass = crash
+        C.run_loop(self.collector, 0, 10, 0, stop=lambda: True, sleep=lambda s: None)
+        self.assertEqual(len(calls), 1, "run_loop writes the counts after a last pass that crashed")
+        self.assertEqual(calls[0][0], False, "a last pass that crashed before keeping anything is not complete")
+
     def test_a_crash_in_the_counts_step_is_logged_and_never_fails_the_collector(self):
         class Unexpected(Exception):
             pass

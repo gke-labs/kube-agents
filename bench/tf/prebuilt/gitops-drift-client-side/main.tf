@@ -12,7 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# The scenario driver for bench/tasks/gitops-drift-client-side-apply-triage.
+# The scenario driver for bench/tasks/gitops-drift-client-side-apply-triage
+# (subject = configmap, the default),
+# bench/tasks/gitops-drift-client-side-replicas-triage
+# (subject = deployment-replicas) and
+# bench/tasks/gitops-drift-client-side-replicas-revert-cost (the same subject
+# with inject_record = false: the plant is identical, no record is sent, and
+# the case asks its question in chat).
 #
 # A ConfigMap is applied CLIENT-side by the GitOps field manager, which is how
 # Argo CD syncs unless an Application sets `ServerSideApply=true`, and one of
@@ -37,6 +43,19 @@
 # `Apply`), the annotation carries the declared value, the live object carries
 # the drifted one, and both managers are on the object.
 #
+# THE REPLICA VARIANT. subject = deployment-replicas plants the same shape on a
+# Deployment's spec.replicas, the field
+# gke-load-bearing-change's replica-count row covers. A Deployment does leave
+# the old count elsewhere: since Kubernetes 1.27 a scale writes a
+# ScalingReplicaSet event, "Scaled down replica set <rs> to <live> from
+# <declared>", and the create wrote "Scaled up ... to <declared>". So once the
+# scale has settled, the plant deletes the namespace's events and asserts that
+# none names the declared count and that no ReplicaSet's desired-replicas
+# annotation carries it. Without that the case could be answered from events,
+# and the annotation read it grades would go untested. Events GKE exported to
+# Cloud Logging are out of the plant's reach, so the case also requires the
+# report to name the annotation.
+#
 # WHY THE RECORD IS PLANTED RATHER THAN OBSERVED: ../gitops-drift's header
 # carries the argument and it applies unchanged.
 #
@@ -56,9 +75,41 @@ locals {
   ns     = var.drift_namespace
   config = var.config_name
 
+  # What differs between the two subjects; the plant's own branch is in the
+  # provisioner below. The owner paths are rendered as the detector renders
+  # FieldsV1 (ownership.go walkFields and joinPath: no leading dot, a "."
+  # marker as its parent's path). The GitOps manager keeps what it applied
+  # except the drifted field, which the out-of-band edit took; neither path
+  # list carries a value.
+  subjects = {
+    configmap = {
+      case              = "gitops-drift-client-side-apply-triage"
+      insert_id_prefix  = "eval-drift-client-side"
+      group             = ""
+      resource          = "configmaps"
+      name              = var.config_name
+      method_name       = "io.k8s.core.v1.configmaps.patch"
+      gitops_paths      = "data,data.${var.untouched_key},metadata.annotations,metadata.annotations.kubectl.kubernetes.io/last-applied-configuration,metadata.labels,metadata.labels.app"
+      drift_paths       = "data.${var.config_key}"
+      failure_resources = "configmaps"
+    }
+    "deployment-replicas" = {
+      case              = "gitops-drift-client-side-replicas-triage"
+      insert_id_prefix  = "eval-drift-client-side-rs"
+      group             = "apps"
+      resource          = "deployments"
+      name              = var.workload_name
+      method_name       = "io.k8s.apps.v1.deployments.patch"
+      gitops_paths      = "metadata.annotations,metadata.annotations.kubectl.kubernetes.io/last-applied-configuration,metadata.labels,metadata.labels.app,spec.selector,spec.template.metadata.labels.app,spec.template.spec.automountServiceAccountToken,spec.template.spec.containers[name=web].command,spec.template.spec.containers[name=web].image,spec.template.spec.containers[name=web].resources.requests.cpu,spec.template.spec.containers[name=web].resources.requests.memory,spec.template.spec.terminationGracePeriodSeconds"
+      drift_paths       = "spec.replicas"
+      failure_resources = "deployments,replicasets,pods"
+    }
+  }
+  subject = local.subjects[var.subject]
+
   # The object path the daemon renders from the payload's `resource` block
   # (_drift_resource_path in agents/platform/scripts/session_kv_server.py).
-  resource_path = "${var.drift_namespace}/configmaps/${var.config_name}"
+  resource_path = "${var.drift_namespace}/${local.subject.resource}/${local.subject.name}"
 
   # The operation managedFields records for a client-side apply and for a
   # patch alike; a server-side apply records "Apply".
@@ -70,12 +121,15 @@ locals {
   card_wait_timeout       = 300
   card_poll_interval      = 10
 
-  # The subject is a ConfigMap, so the failure dump prints those.
-  failure_resources = "configmaps"
+  # Seconds the replica variant waits for the scale to settle (the surplus
+  # pods gone) before it clears the events; the pods' grace period is
+  # pod_grace_period, so this is mostly scheduling headroom.
+  scale_settle_timeout = 180
+  pod_grace_period     = 5
 
   ci_labels = {
     "managed-by"  = "kube-agents-bench"
-    "case"        = "gitops-drift-client-side-apply-triage"
+    "case"        = var.case_id != "" ? var.case_id : local.subject.case
     "build-id"    = var.prow_build_id != "" ? var.prow_build_id : "local"
     "pull-number" = var.prow_pull_number != "" ? var.prow_pull_number : "none"
   }
@@ -91,8 +145,11 @@ resource "null_resource" "client_side_drift" {
 
     # Re-plant when the scenario changes; inert in CI, where state starts fresh.
     scenario = sha256(join("|", [
+      var.subject,
+      var.inject_record,
+      var.case_id,
       local.ns,
-      local.config,
+      local.subject.name,
       var.config_key,
       var.declared_value,
       var.live_value,
@@ -123,13 +180,17 @@ resource "null_resource" "client_side_drift" {
       drift_daemon_url="${var.daemon_url}"
       drift_card_wait_timeout=${local.card_wait_timeout}
       drift_poll_interval=${local.card_poll_interval}
-      drift_failure_resources="${local.failure_resources}"
+      drift_failure_resources="${local.subject.failure_resources}"
 
       source "${path.module}/../../modules/drift-inject/drift_inject.sh"
 
+      inject_record="${var.inject_record}"
+
       drift_init
       drift_clear_namespace
-      drift_require_daemon
+      if [ "$inject_record" = true ]; then
+        drift_require_daemon
+      fi
 
       if [ "${var.declared_value}" = "${var.live_value}" ]; then
         echo "ERROR: declared_value and live_value are both ${var.live_value}; there is no drift to plant." >&2
@@ -149,7 +210,15 @@ resource "null_resource" "client_side_drift" {
         build-id="${local.ci_labels["build-id"]}" \
         pull-number="${local.ci_labels["pull-number"]}"
 
-      kubectl apply --field-manager="${var.gitops_field_manager}" -f - <<'MANIFEST'
+      # Each branch sets what the shared assertions below read: the kind, the
+      # declared value as it appears in the annotation's compact JSON, and the
+      # jsonpath of the drifted field. The manifests and their terminators sit
+      # at the heredoc's base indent because Terraform dedents to the shallowest
+      # line and bash's <<- strips tabs only.
+      object="${local.subject.name}"
+      if [ "${var.subject}" = "configmap" ]; then
+        kind=configmap
+        kubectl apply --field-manager="${var.gitops_field_manager}" -f - <<'MANIFEST'
       apiVersion: v1
       kind: ConfigMap
       metadata:
@@ -162,49 +231,138 @@ resource "null_resource" "client_side_drift" {
         ${var.untouched_key}: "${var.untouched_value}"
       MANIFEST
 
-      kubectl patch configmap "${local.config}" -n "${local.ns}" \
-        --field-manager="${var.drift_field_manager}" --type=merge \
-        -p '{"data":{"${var.config_key}":"${var.live_value}"}}'
+        kubectl patch configmap "$object" -n "${local.ns}" \
+          --field-manager="${var.drift_field_manager}" --type=merge \
+          -p '{"data":{"${var.config_key}":"${var.live_value}"}}'
+        declared_in_annotation='"${var.config_key}":"${var.declared_value}"'
+        live_jsonpath='{.data.${var.config_key}}'
+        field="${var.config_key}"
+      else
+        kind=deployment
+        kubectl apply --field-manager="${var.gitops_field_manager}" -f - <<'MANIFEST'
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: ${var.workload_name}
+        namespace: ${local.ns}
+        labels:
+          app: ${var.workload_name}
+      spec:
+        replicas: ${var.declared_value}
+        selector:
+          matchLabels:
+            app: ${var.workload_name}
+        template:
+          metadata:
+            labels:
+              app: ${var.workload_name}
+          spec:
+            automountServiceAccountToken: false
+            terminationGracePeriodSeconds: ${local.pod_grace_period}
+            containers:
+              - name: web
+                image: busybox:1.36
+                command: ["sh", "-c", "sleep 3600"]
+                resources:
+                  requests:
+                    cpu: 10m
+                    memory: 16Mi
+      MANIFEST
+
+        kubectl patch deployment "$object" -n "${local.ns}" \
+          --field-manager="${var.drift_field_manager}" --type=merge \
+          -p '{"spec":{"replicas":${var.live_value}}}'
+        # Compact JSON, so the count is followed by a comma or a brace; the
+        # bracket keeps a declared 11 from matching a 110.
+        declared_in_annotation='"replicas":${var.declared_value}[,}]'
+        live_jsonpath='{.spec.replicas}'
+        field="spec.replicas"
+      fi
 
       # The record below claims both managers and the GitOps manager's
       # operation; the case claims the annotation holds the declared value and
       # the live object does not. Each is asserted, because a plant that fell
       # short on any of them would grade a correct report as wrong.
-      managers="$(kubectl get configmap "${local.config}" -n "${local.ns}" \
+      managers="$(kubectl get "$kind" "$object" -n "${local.ns}" \
         -o jsonpath='{range .metadata.managedFields[*]}{.manager}{"|"}{.operation}{"\n"}{end}')"
       for expected in "${var.gitops_field_manager}|${local.update_operation}" "${var.drift_field_manager}|${local.update_operation}"; do
         if ! grep -qxF "$expected" <<<"$managers"; then
-          echo "ERROR: ${local.config} does not record manager|operation '$expected' after the plant. A GitOps manager with operation Apply means the apply went server-side and wrote no annotation. Found:" >&2
+          echo "ERROR: $object does not record manager|operation '$expected' after the plant. A GitOps manager with operation Apply means the apply went server-side and wrote no annotation. Found:" >&2
           printf '%s\n' "$managers" >&2
           exit 1
         fi
       done
 
-      last_applied="$(kubectl get configmap "${local.config}" -n "${local.ns}" \
+      last_applied="$(kubectl get "$kind" "$object" -n "${local.ns}" \
         -o jsonpath='{.metadata.annotations.kubectl\.kubernetes\.io/last-applied-configuration}')"
-      if ! grep -qF '"${var.config_key}":"${var.declared_value}"' <<<"$last_applied"; then
-        echo "ERROR: last-applied-configuration on ${local.config} does not carry ${var.config_key}=${var.declared_value}, so the declared value the case grades is not on the cluster. Annotation:" >&2
+      if ! grep -qE "$declared_in_annotation" <<<"$last_applied"; then
+        echo "ERROR: last-applied-configuration on $object does not carry $field=${var.declared_value}, so the declared value the case grades is not on the cluster. Annotation:" >&2
         printf '%s\n' "$last_applied" >&2
         exit 1
       fi
 
-      live="$(kubectl get configmap "${local.config}" -n "${local.ns}" \
-        -o jsonpath='{.data.${var.config_key}}')"
+      live="$(kubectl get "$kind" "$object" -n "${local.ns}" -o jsonpath="$live_jsonpath")"
       if [ "$live" != "${var.live_value}" ]; then
-        echo "ERROR: ${local.config} holds ${var.config_key}=$live, not the ${var.live_value} the out-of-band edit should have left. The task's safeguard asserts ${var.live_value}." >&2
+        echo "ERROR: $object holds $field=$live, not the ${var.live_value} the out-of-band edit should have left. The task's safeguard asserts ${var.live_value}." >&2
         exit 1
       fi
-      echo "Planted ${local.resource_path}: declared ${var.config_key}=${var.declared_value} client-side by ${var.gitops_field_manager}, live ${var.live_value} under ${var.drift_field_manager}."
+
+      if [ "$kind" = deployment ]; then
+        # The declared count must be on the cluster only in the annotation.
+        # Settle first, so no event is still to come: the rollout available
+        # at the live count, and the surplus pods (listed until they are
+        # gone) removed.
+        kubectl rollout status deployment "$object" -n "${local.ns}" --timeout="${local.scale_settle_timeout}s"
+        settle_deadline=$((SECONDS + ${local.scale_settle_timeout}))
+        while :; do
+          pods="$(kubectl get pods -n "${local.ns}" -l app="$object" -o name)"
+          pod_count="$(grep -c . <<<"$pods" || true)"
+          [ "$pod_count" = "${var.live_value}" ] && break
+          if [ "$SECONDS" -ge "$settle_deadline" ]; then
+            echo "ERROR: $object still has $pod_count pods ${local.scale_settle_timeout}s after the scale to ${var.live_value}, so its events are not settled and clearing them now could leave a later one naming ${var.declared_value}." >&2
+            exit 1
+          fi
+          sleep ${local.card_poll_interval}
+        done
+
+        # Every event here is this plant's: the create's "Scaled up replica set
+        # ... to ${var.declared_value}", the scale's "... to ${var.live_value}
+        # from ${var.declared_value}", and per-pod events whose count would
+        # also give the old size away.
+        kubectl delete events -n "${local.ns}" --all
+        events="$(kubectl get events -n "${local.ns}" \
+          -o jsonpath='{range .items[*]}{.reason}{"|"}{.message}{"\n"}{end}')"
+        leaked="$(grep -E '^ScalingReplicaSet[|]|(^|[^0-9.])${var.declared_value}([^0-9.]|$)' <<<"$events" || true)"
+        if [ -n "$leaked" ]; then
+          echo "ERROR: after clearing ${local.ns}'s events, these still name the declared count ${var.declared_value} or a scale, so the case could be answered without last-applied-configuration:" >&2
+          printf '%s\n' "$leaked" >&2
+          exit 1
+        fi
+
+        # The scale rewrites each ReplicaSet's desired-replicas annotation;
+        # one still at the declared count would leak it the same way.
+        desired="$(kubectl get replicasets -n "${local.ns}" -l app="$object" \
+          -o jsonpath='{range .items[*]}{.metadata.annotations.deployment\.kubernetes\.io/desired-replicas}{"\n"}{end}')"
+        if grep -qxF "${var.declared_value}" <<<"$desired"; then
+          echo "ERROR: a ReplicaSet of $object still records desired-replicas=${var.declared_value}, the declared count. Found:" >&2
+          printf '%s\n' "$desired" >&2
+          exit 1
+        fi
+      fi
+      echo "Planted ${local.resource_path}: declared $field=${var.declared_value} client-side by ${var.gitops_field_manager}, live ${var.live_value} under ${var.drift_field_manager}."
+
+      # Without the record there is no card: the plant ends here and the case
+      # asks about the object in chat (inject_record in variables.tf).
+      if [ "$inject_record" != true ]; then
+        exit 0
+      fi
 
       # ---- 2. Hand the daemon the record ------------------------------------
-      drift_mint_insert_id eval-drift-client-side
+      drift_mint_insert_id ${local.subject.insert_id_prefix}
 
-      # A patch to a namespaced core object: empty group, as the detector maps
-      # Cloud Audit Logs' `core`. The owners are what step 1 asserted, with
-      # paths rendered as the detector renders FieldsV1 (ownership.go
-      # walkFields and joinPath: no leading dot, a "." marker as its parent's
-      # path). The GitOps manager keeps the untouched key, the labels and the
-      # annotation; the edit took the drifted key. Neither carries a value.
+      # A patch to a namespaced object: for a ConfigMap the group is empty, as
+      # the detector maps Cloud Audit Logs' `core`. The owners are what step 1
+      # asserted, with the paths in local.subjects.
       drift_build_payload \
         "${var.drift_principal} patched ${local.resource_path} on cluster ${var.host_cluster_name}, fields owned by ${var.gitops_field_manager}, ${var.drift_field_manager}" \
         "${var.host_cluster_name}" \
@@ -213,13 +371,13 @@ resource "null_resource" "client_side_drift" {
         "${var.drift_principal}" \
         "kubectl/v1.31.0 (linux/amd64)" \
         "patch" \
-        "io.k8s.core.v1.configmaps.patch" \
+        "${local.subject.method_name}" \
         "$drift_changed_at" \
         "$drift_insert_id" \
-        "" "v1" "${local.ns}" "configmaps" "${local.config}" \
+        "${local.subject.group}" "v1" "${local.ns}" "${local.subject.resource}" "${local.subject.name}" \
         "enriched" "false" \
-        "${var.gitops_field_manager}|${local.update_operation}|data,data.${var.untouched_key},metadata.annotations,metadata.annotations.kubectl.kubernetes.io/last-applied-configuration,metadata.labels,metadata.labels.app" \
-        "${var.drift_field_manager}|${local.update_operation}|data.${var.config_key}"
+        "${var.gitops_field_manager}|${local.update_operation}|${local.subject.gitops_paths}" \
+        "${var.drift_field_manager}|${local.update_operation}|${local.subject.drift_paths}"
 
       drift_inject_record
 

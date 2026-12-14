@@ -13,6 +13,7 @@ the scheduled sweeps share for "ours to fix" against "wait for the next one".
 
 from __future__ import annotations
 
+import http.client
 import json
 import sys
 import time
@@ -32,6 +33,11 @@ PER_PAGE = 100
 # The status that separates GitHub refusing a request from GitHub failing.
 SERVER_ERROR_FLOOR = 500
 TOO_MANY_REQUESTS = 429
+# What `urllib.request` can raise once `HTTPError` is handled: `URLError` plus
+# dropped connections (`RemoteDisconnected`, `IncompleteRead`, `BadStatusLine`)
+# and socket errors (`ConnectionError`, `TimeoutError`) that escape unwrapped.
+CONNECTION_ERRORS = (urllib.error.URLError, http.client.HTTPException, OSError)
+TRANSPORT_ERRORS = (urllib.error.HTTPError, *CONNECTION_ERRORS)
 
 
 def log(message: str) -> None:
@@ -128,10 +134,11 @@ class GitHubAPI:
                     raise
                 log(f"{method} {path} returned {error.code}; retrying ({attempt}/{REQUEST_ATTEMPTS})")
                 delay = _retry_delay(error)
-            except urllib.error.URLError as error:
+            except CONNECTION_ERRORS as error:
                 if attempt == REQUEST_ATTEMPTS:
                     raise
-                log(f"{method} {path} unreachable ({error.reason}); retrying ({attempt}/{REQUEST_ATTEMPTS})")
+                reason = getattr(error, "reason", None) or error
+                log(f"{method} {path} unreachable ({reason}); retrying ({attempt}/{REQUEST_ATTEMPTS})")
                 delay = REQUEST_RETRY_SECONDS
             self.sleep(delay)
 

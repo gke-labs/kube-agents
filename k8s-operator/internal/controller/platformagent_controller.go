@@ -817,6 +817,10 @@ type PlatformAgentReconciler struct {
 	gatewayLeaseGoneAt sync.Map
 	// gatewayLeaseHold overrides a2aGatewayLeaseRecreateHold; tests only.
 	gatewayLeaseHold time.Duration
+	// profileHoldNow is the clock the dispatch config's absent-namespace
+	// hold reads (profileNamespaceAbsentSinceAnnotation); nil is time.Now.
+	// Tests only.
+	profileHoldNow func() time.Time
 
 	// APIReader reads straight from the API server, bypassing the manager's cache.
 	// Collector discovery looks at Services in namespaces this operator otherwise never
@@ -4528,7 +4532,7 @@ func (r *PlatformAgentReconciler) reconcileAgentNetworkGuardrails(ctx context.Co
 	// No server count is resolved here: this path does not reconcile the
 	// bus, so it must not write status.busReplicas or announce a
 	// conversion, and the bus fence does not depend on the count.
-	if _, _, err := r.reconcileA2ANetworkFences(ctx, guardrailAgent); err != nil {
+	if _, _, err := r.reconcileA2ANetworkFencesNow(ctx, guardrailAgent); err != nil {
 		var pnErr *profileNamespaceError
 		if goerrors.As(err, &pnErr) {
 			r.profileNamespaceFailure(ctx, guardrailAgent, "fence", pnErr.err)

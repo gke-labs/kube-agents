@@ -171,11 +171,12 @@ func resolveProfileAcceptTimeoutSeconds(agent *agentv1alpha1.PlatformAgent) int 
 // its concurrency (gke-labs/kube-agents#7014): every session pod hands its
 // reads to a profile as children, which run only on those pools, so a pool of
 // one serialises them all while the dispatcher would run concurrency of them.
-// Concurrency is the most pods the profile runs at once across its tiers, so
-// it is split over the interactive tiers, rounding up, at least one each. It
-// is held to the ceiling, which caps the tasks a pool could serve, and to
-// warmReplicas' own maximum. The bound is per profile: idle pools of several
-// profiles may together exceed the ceiling, each sized for its own burst. Any
+// The dispatcher runs at most concurrency of the profile's children at once
+// across its tiers (its top-level tasks share the same pods), so it is split
+// over the interactive tiers, rounding up, at least one each. It is held to
+// the ceiling, which caps the tasks a pool could serve, and to warmReplicas'
+// own maximum. The bound is per profile: idle pools of several profiles may
+// together exceed the ceiling, each sized for its own burst. Any
 // other route keeps DefaultProfileWarmReplicas, so it renders as before.
 func resolveProfileWarmReplicas(agent *agentv1alpha1.PlatformAgent, profile *agentv1alpha1.AgentProfile) int {
 	if t := profileTuning(agent); t != nil && t.WarmReplicas != nil {
@@ -385,6 +386,22 @@ func (r *PlatformAgentReconciler) profileNamespaceExists(ctx context.Context, ag
 	return profileNamespaceReady(ctx, r.a2aReader(), agent)
 }
 
+// profileNamespaceReading is one answer from profileNamespaceExists, taken
+// once and handed to every step of a pass that needs it. Two reads in one
+// pass can disagree when the namespace turns ready between them, and a pass
+// that dropped the profiles on the first answer and opened the pool gate on
+// the second deleted every warm pool (gke-labs/kube-agents#9533).
+type profileNamespaceReading struct {
+	ready bool
+	err   error
+}
+
+// readProfileNamespace takes the pass's profileNamespaceReading.
+func (r *PlatformAgentReconciler) readProfileNamespace(ctx context.Context, agent *agentv1alpha1.PlatformAgent) profileNamespaceReading {
+	ready, err := r.profileNamespaceExists(ctx, agent)
+	return profileNamespaceReading{ready: ready, err: err}
+}
+
 // reconcileProfileFence applies the profile namespace's fence, and reports
 // whether one is in place. reconcileA2ANetworkFences calls it ahead of the
 // fences that admit the profile namespace, on the refusal path as well as
@@ -392,7 +409,14 @@ func (r *PlatformAgentReconciler) profileNamespaceExists(ctx context.Context, ag
 // policy that lets profile pods reach the bus is never applied over pods
 // their own fence doesn't yet confine.
 func (r *PlatformAgentReconciler) reconcileProfileFence(ctx context.Context, agent *agentv1alpha1.PlatformAgent, dnsClusterIPs []string) (bool, error) {
-	exists, err := r.profileNamespaceExists(ctx, agent)
+	return r.reconcileProfileFenceRead(ctx, agent, dnsClusterIPs, r.readProfileNamespace(ctx, agent))
+}
+
+// reconcileProfileFenceRead is reconcileProfileFence on the pass's reading
+// of the namespace, so the fence and the steps after it agree on whether
+// the namespace is there. Absent or unread, no fence is applied.
+func (r *PlatformAgentReconciler) reconcileProfileFenceRead(ctx context.Context, agent *agentv1alpha1.PlatformAgent, dnsClusterIPs []string, ns profileNamespaceReading) (bool, error) {
+	exists, err := ns.ready, ns.err
 	if err != nil || !exists {
 		if err == nil {
 			logf.FromContext(ctx).V(1).Info("profile namespace absent; the chart creates it, and profile work renders nothing until it exists",

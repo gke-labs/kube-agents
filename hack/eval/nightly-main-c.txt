@@ -27,3 +27,7 @@ nap-multifamily-node-affinity
 # Added 2026-12-04 when the case joined the nightly (#6004), priced at the
 # audit band (900s): main-c, one of the two shortest chains after main-d.
 security-podsecurity-gaps-baseline
+# Added with the case (#8776), priced at the 900s drift band: main-c and main-e
+# tied for the shortest chain, and main-c keeps it off the install that runs
+# its sibling gitops-drift-client-side-replicas-triage (main-d).
+gitops-drift-client-side-replicas-revert-cost

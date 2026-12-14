@@ -48,9 +48,10 @@ on:
       # equal to the operator's, read from this file across the module line, so
       # an operator-only edit of a default has to run it.
       - "k8s-operator/api/v1alpha1/session_resources.go"
-      # hermes-bridge/report_incident_destinations_test.go holds the bridge's
-      # schedule destinations path equal to the operator's mount, read from
-      # this file across the module line, so an operator-only edit of the
+      # hermes-bridge/report_incident_destinations_test.go and
+      # gateway/schedule_destinations_test.go hold the bridge's and the
+      # gateway's schedule destinations path equal to the operator's mount, read
+      # from this file across the module line, so an operator-only edit of the
       # directory or the key has to run it.
       - "k8s-operator/internal/controller/platformagent_schedule_destinations.go"
       # cmd/session-persona's tests read these from outside the module: the

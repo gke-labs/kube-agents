@@ -14,7 +14,7 @@
                   "parameters": [
                     {
                       "key": "reply",
-                      "value": "Roll back to 14:02 — apply Option A"
+                      "value": "apply Option A"
                     },
                     {
                       "key": "choice",
@@ -32,7 +32,7 @@
                   "parameters": [
                     {
                       "key": "reply",
-                      "value": "Restore the secret — apply Option B"
+                      "value": "apply Option B"
                     },
                     {
                       "key": "choice",
