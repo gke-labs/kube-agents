@@ -1264,6 +1264,10 @@ func TestTheScopeClustersListedCondition(t *testing.T) {
 		"a negative count":  {data: doc(`,"clustersOmitted":-1`)},
 		"a malformed count": {data: doc(`,"clustersOmitted":"many"`)},
 		"a null map":        {data: doc(`,"clusters":null`)},
+		// Anything but a JSON object is no map, as the gateway reads it.
+		"a list for a map":   {data: doc(`,"clusters":[]`)},
+		"a null mark":        {data: doc(`,"clustersOmitted":null`)},
+		"a string for a map": {data: doc(`,"clusters":"none"`)},
 		// The mark wins over a map beside it: the publisher writes one or the
 		// other, and a drop is the one worth saying.
 		"a mark and a map": {data: doc(`,"clusters":{},"clustersOmitted":2`), wantStatus: metav1.ConditionFalse, wantReason: scopeClustersListedReasonTooLarge, wantInMsg: "2 projects'"},

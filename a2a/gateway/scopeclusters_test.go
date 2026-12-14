@@ -555,7 +555,7 @@ func TestAResolvedScopeWithoutItsMapForSizeIsWarnedOncePerDocument(t *testing.T)
 	logs := &lockedBuffer{}
 	g := &Gateway{log: slog.New(slog.NewTextHandler(logs, nil))}
 	omitted := func(at string, n int) *resolvedScope {
-		return &resolvedScope{V: resolvedScopeVersion, State: resolvedScopeStateOK, ResolvedAt: at, ClustersOmitted: &n}
+		return &resolvedScope{V: resolvedScopeVersion, State: resolvedScopeStateOK, ResolvedAt: at, ClustersOmitted: json.RawMessage(fmt.Sprint(n))}
 	}
 	const line = "resolved scope has no clusters map (omitted for size)"
 	g.warnClustersOmitted(omitted("2026-12-14T10:00:00Z", 3630))
@@ -571,11 +571,12 @@ func TestAResolvedScopeWithoutItsMapForSizeIsWarnedOncePerDocument(t *testing.T)
 		t.Fatalf("a new document warned %d times in all, want 2", n)
 	}
 	before := logs.String()
-	n := 7
+	seven := json.RawMessage("7")
 	for _, doc := range []*resolvedScope{
 		nil,
-		{V: resolvedScopeVersion, State: "too-large", ResolvedAt: "2026-12-14T11:00:00Z", ClustersOmitted: &n},
-		{V: resolvedScopeVersion + 1, State: resolvedScopeStateOK, ResolvedAt: "2026-12-14T11:15:00Z", ClustersOmitted: &n},
+		{V: resolvedScopeVersion, State: "too-large", ResolvedAt: "2026-12-14T11:00:00Z", ClustersOmitted: seven},
+		{V: resolvedScopeVersion + 1, State: resolvedScopeStateOK, ResolvedAt: "2026-12-14T11:15:00Z", ClustersOmitted: seven},
+		{V: resolvedScopeVersion, State: resolvedScopeStateOK, ResolvedAt: "2026-12-14T11:30:00Z", ClustersOmitted: json.RawMessage(`"many"`)},
 		{V: resolvedScopeVersion, State: resolvedScopeStateOK, ResolvedAt: "2026-12-14T10:30:00Z", Clusters: json.RawMessage(`{}`)},
 		{V: resolvedScopeVersion, State: resolvedScopeStateOK, ResolvedAt: "2026-12-14T10:45:00Z"},
 	} {
@@ -583,5 +584,25 @@ func TestAResolvedScopeWithoutItsMapForSizeIsWarnedOncePerDocument(t *testing.T)
 	}
 	if logs.String() != before {
 		t.Fatalf("a document without the mark warned: %s", strings.TrimPrefix(logs.String(), before))
+	}
+}
+
+// TestAMalformedClustersOmittedMarkLeavesTheRowsReadable: the mark is kept
+// raw, so a value that isn't a whole number costs only the warning; the
+// document still decodes and its rows still decide admissions.
+func TestAMalformedClustersOmittedMarkLeavesTheRowsReadable(t *testing.T) {
+	t.Parallel()
+	for _, mark := range []string{`"many"`, `3630.5`, `-1`, `null`} {
+		raw := `{"v":1,"resolvedAt":"2026-12-14T10:00:00Z","memberHash":"sha256:x","state":"ok","excludedProjects":[],"projects":[{"id":"p1","via":["folders/1"],"outcome":"ok"}],"clustersOmitted":` + mark + `}`
+		var doc resolvedScope
+		if err := json.Unmarshal([]byte(raw), &doc); err != nil {
+			t.Fatalf("mark %s: the document no longer decodes: %v", mark, err)
+		}
+		if len(doc.Projects) != 1 || doc.Projects[0].ID != "p1" {
+			t.Fatalf("mark %s: rows = %+v, want p1", mark, doc.Projects)
+		}
+		if _, ok := clustersOmittedCount(&doc); ok {
+			t.Fatalf("mark %s read as a count", mark)
+		}
 	}
 }

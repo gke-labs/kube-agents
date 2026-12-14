@@ -67,7 +67,8 @@ func (g *Gateway) profileScopeClusters(parent TaskRef) lib.ScopeClusters {
 // PlatformAgent; this puts it in the gateway's log beside the canary runs
 // it explains.
 func (g *Gateway) warnClustersOmitted(doc *resolvedScope) {
-	if doc == nil || doc.ClustersOmitted == nil || doc.V != resolvedScopeVersion || doc.State != resolvedScopeStateOK {
+	n, ok := clustersOmittedCount(doc)
+	if !ok || doc.V != resolvedScopeVersion || doc.State != resolvedScopeStateOK {
 		return
 	}
 	g.clustersOmittedMu.Lock()
@@ -78,7 +79,7 @@ func (g *Gateway) warnClustersOmitted(doc *resolvedScope) {
 		return
 	}
 	g.log.Warn("resolved scope has no clusters map (omitted for size); scope clusters pages list none",
-		"resolvedAt", doc.ResolvedAt, "projectsOmitted", *doc.ClustersOmitted)
+		"resolvedAt", doc.ResolvedAt, "projectsOmitted", n)
 }
 
 // buildScopeClustersFor is the page for decl and doc under a parent at

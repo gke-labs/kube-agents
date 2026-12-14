@@ -71,8 +71,10 @@ type resolvedScope struct {
 	Clusters json.RawMessage `json:"clusters,omitempty"`
 	// ClustersOmitted is set only on a document the publisher wrote without
 	// its clusters map for size (scope_publisher.py encode_document): how
-	// many projects' listings it dropped (#9649).
-	ClustersOmitted *int `json:"clustersOmitted,omitempty"`
+	// many projects' listings it dropped (#9649). Kept raw, as Clusters is,
+	// so a malformed mark costs only the warning (clustersOmittedCount),
+	// never the read of the rows the admissions decide.
+	ClustersOmitted json.RawMessage `json:"clustersOmitted,omitempty"`
 }
 
 // resolvedClusters is one member project's entry in the document's
@@ -456,4 +458,17 @@ func (g *Gateway) resolvedClusters(doc *resolvedScope) (map[string]resolvedClust
 		return c.clustersOf(doc)
 	}
 	return resolvedClustersOf(doc)
+}
+
+// clustersOmittedCount is doc's clustersOmitted mark as a count, and false
+// when there is none or it isn't a non-negative whole number.
+func clustersOmittedCount(doc *resolvedScope) (int, bool) {
+	if doc == nil || len(doc.ClustersOmitted) == 0 || string(doc.ClustersOmitted) == "null" {
+		return 0, false
+	}
+	var n int
+	if json.Unmarshal(doc.ClustersOmitted, &n) != nil || n < 0 {
+		return 0, false
+	}
+	return n, true
 }
