@@ -1675,7 +1675,7 @@ waste audit ignores for 7), the `ready_after_hours` line
 with the time the clock passes (`… 240.0 hours old; ready at 2027-02-15T…`), read and
 in shape, or, for `version-offered-off-channel` on a `seeded-b` master REGULAR still lists, the
 `offered_off_channel` line with no time (`… on REGULAR's roster, so the route check is not
-exercised; ready once REGULAR drops it from its roster`), which only the provider's roster moves, which no re-apply moves and the drift condition never counts; for one not checked, why (the reader
+exercised; ready once REGULAR drops it from its roster`), a state only the provider's roster changes, which no re-apply clears and the drift condition never counts; for one not checked, why (the reader
 could not be impersonated, the runner could not list or reach the cluster, its
 read failed). One assertion this job never makes: the `declared-*` roles
 assert the pool repository's declared-intent note, and the job holds no

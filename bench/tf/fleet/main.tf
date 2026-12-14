@@ -272,7 +272,9 @@ resource "google_project_iam_member" "pool_state_readers" {
 # downgraded, so the pin is one-way: if the master ever gets AHEAD of it --
 # reconciles lapse past the exclusion window, or the minor reaches EOL and
 # GKE auto-upgrades -- the lag is gone for good and the fix is destroying
-# the cluster and letting the next apply re-create it at the lag target:
+# the cluster and letting the next apply re-create it (on an off-REGULAR
+# patch validMasterVersions lists, at or below the lag target, when one
+# exists, otherwise at the lag target):
 # `tofu destroy -target=google_container_cluster.seeded_b` under a lease,
 # then the daily or a `tofu apply`. Not `-replace` in one apply: the pin
 # script reads the running cluster at plan time, so a replace would plan
@@ -741,7 +743,8 @@ resource "google_container_node_pool" "dev_reserved_pool" {
 #    dies for good, and the same self-heal follows.
 # A control plane cannot be downgraded, so recovery either way is
 # destroying the cluster under a lease and letting the next apply re-create
-# it at the lag target (the block above the data source says why not
+# it, off REGULAR at or below the lag target when validMasterVersions lists
+# such a patch, otherwise at it (the block above the data source says why not
 # `-replace`): `tofu destroy -target=google_container_cluster.seeded_b`.
 resource "google_container_cluster" "seeded_b" {
   name     = "${var.cluster_prefix}-b"

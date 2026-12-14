@@ -376,7 +376,7 @@ rather than drifted until then (`ready_after_hours` in `fixtures.json`), so a pr
 today is registrable. `version-offered-off-channel` is the one role not ready without a clock: on
 a `seeded-b` master REGULAR still lists it reads not ready, with no date, until REGULAR drops
 the patch (`offered_off_channel` in `fixtures.json`); the compute stream's declared-intent case,
-`compute-declared-intent-no-finding`, is parked `FIXTURE_NOT_READY` until the scan reads both roles
+`compute-declared-intent-no-finding`, is parked `FIXTURE_NOT_READY` until the scan reads both orphaned-snapshot roles
 healthy on every project, which is day 91 of the last applied project. `cost-declared-intent-no-finding`'s posture is
 observable on apply day, but the case reads the cost ledger, which exists only once some other
 cost finding does: the generated-name family's findings supply it from their first hour, before

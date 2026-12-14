@@ -10,10 +10,11 @@ in the lag minor keeps its running patch, listed or not, so REGULAR moving past
 it is a state the fleet holds; a cluster below the lag minor takes the
 next minor, stepped first to a newer REGULAR patch of its own minor when its
 running one is off-channel, which is the one upgrade GKE allows it; a read that
-fails is the data source failing, never a create. A create or a minor bump
-prefers a patch of the target minor that another route offers and REGULAR does
-not list, within REGULAR's newest patch of that minor, so seeded-b lands where
-the version-offered-off-channel role expects it.
+fails is the data source failing, never a create. A create and the bump into
+the lag minor prefer a patch of that minor that validMasterVersions lists and
+REGULAR does not, within REGULAR's newest patch of that minor, so seeded-b lands
+where the version-offered-off-channel role expects it; a bump into a lower minor
+takes REGULAR's newest patch of it.
 """
 
 import importlib.util

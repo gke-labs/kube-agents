@@ -35,7 +35,7 @@ project applied today fails the check until tomorrow, the drift SOP's age gate b
 `seeded-b` master on a patch REGULAR still lists is not drift: `version-offered-off-channel`
 reports **not ready**, with no date, until REGULAR drops the patch, so the project stays
 registrable. The two orphaned-snapshot roles carry the fleet's longest gate, 91 days,
-and are the exception to "fails": their `ready_after_hours` assertion reports the role
+and are the other exception to "fails": their `ready_after_hours` assertion reports the role
 **not ready**, with the date it passes, never drifted, so a project applied today is still
 registrable and the hourly scan shows the clock rather than a fixture out of shape. The finished-Job family (`generated-name-job-family`) reports not ready the same way for its first 7 days. Presence alone passed on 2026-09-07 while every slot-a fixture sat
 Pending (#1278); the state pass is what would have failed that project. A role on a cluster
@@ -132,7 +132,7 @@ excepted. A create and the bump into the lag minor prefer, within that minor, th
 REGULAR does not list, `validMasterVersions` lists (the versions GKE accepts for a master; a patch
 only another channel lists may not be one), and that is not newer than REGULAR's newest patch of
 that minor, so `seeded-b` starts off REGULAR's roster and still offered, which is what `version-offered-off-channel` asserts. With no such patch they
-take REGULAR's newest patch of the minor as before, and that role reads not ready, not drifted,
+take REGULAR's newest patch of the minor, and that role reads not ready, not drifted,
 until REGULAR drops the patch: the pin never downgrades, and nothing is out of shape. When REGULAR
 lists none of the minor, a create gets an empty pin and a bump keeps the running version. A bump
 into a minor below the lag minor takes REGULAR's newest patch of it, so the catch-up costs no
@@ -211,7 +211,9 @@ going red is the detection. The pin cannot pull it back — the provider upgrade
 when the recorded master is below the configured value, and a control plane cannot be
 downgraded — so the recovery is the same in both cases: destroy the cluster under a lease
 (`tofu destroy -target=google_container_cluster.seeded_b`) and let the next apply, the
-daily's or your own, re-create it at the lag target. Not a `-replace` in one apply:
+daily's or your own, re-create it: on a patch of the lag minor that REGULAR does not list and
+`validMasterVersions` lists, at or below the lag target, when one exists, otherwise at the lag
+target. Not a `-replace` in one apply:
 `seeded_b_pin.py` reads the running cluster at plan time, so a replace plans the new
 cluster at the version the old one is on and re-lags nothing. That re-creation costs the
 drift scenario a day — see the cluster-replacement note under Activation timeline below.
@@ -415,9 +417,8 @@ so the regular family's rollout never waits on the lag. The key is on every clus
 this stack because the drift audit's label-keys facet compares label keys across the
 cohort: a key on three clusters and not the fourth would be a drift finding.
 
-`seeded-b`'s lag is derived at apply time (on a create, the newest patch REGULAR itself
-offers one minor behind its default, read by `seeded_b_pin.py`; afterwards the running
-version inside that minor), so the pin re-computes each reconcile instead of rotting. `seeded-b` is enrolled in the REGULAR channel on purpose: the upgrade
+`seeded-b`'s lag is derived at apply time by `seeded_b_pin.py` (the pin paragraphs above give
+the create, bump and step rules), so the pin re-computes each reconcile instead of rotting. `seeded-b` is enrolled in the REGULAR channel on purpose: the upgrade
 SOP's master-behind check compares a cluster's master minor against its own channel's
 default, so a channel-less cluster falls out of that comparison entirely and the lag
 would be invisible to the audit it was planted for. The maintenance exclusion above is
