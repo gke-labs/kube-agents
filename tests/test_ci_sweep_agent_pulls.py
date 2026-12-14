@@ -121,8 +121,10 @@ def setUpModule():
 
 
 def tearDownModule():
-    sweeper.pause, sweeper.boskos_pool.pause = _real_pause, _real_pool_pause
-    _TERMINATION_HANDLERS.uninstall()
+    try:
+        sweeper.pause, sweeper.boskos_pool.pause = _real_pause, _real_pool_pause
+    finally:
+        _TERMINATION_HANDLERS.uninstall()
 
 
 class _GitHub:

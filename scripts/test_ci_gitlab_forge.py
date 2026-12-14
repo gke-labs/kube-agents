@@ -78,8 +78,10 @@ def setUpModule():
 
 
 def tearDownModule():
-    _NO_PACING.stop()
-    _TERMINATION_HANDLERS.uninstall()
+    try:
+        _NO_PACING.stop()
+    finally:
+        _TERMINATION_HANDLERS.uninstall()
 PROJECT_ID = 144080700
 ENC = "gke-agentic%2Fkube-agents-evals-2-infra"
 

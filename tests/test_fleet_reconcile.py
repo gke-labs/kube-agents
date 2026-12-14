@@ -162,9 +162,11 @@ def setUpModule():
 
 
 def tearDownModule():
-    boskos_pool.pause = _real_pool_pause
-    reconcile.gcloud_runner = _real_gcloud
-    _TERMINATION_HANDLERS.uninstall()
+    try:
+        boskos_pool.pause = _real_pool_pause
+        reconcile.gcloud_runner = _real_gcloud
+    finally:
+        _TERMINATION_HANDLERS.uninstall()
 
 
 class _Boskos:

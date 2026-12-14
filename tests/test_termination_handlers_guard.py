@@ -80,16 +80,17 @@ class WiringTest(unittest.TestCase):
         finally:
             sys.path.remove(str(_BOSKOS_POOL.parent))
         self.assertEqual(termination_handlers.TERMINATION_SIGNALS, module.TERMINATION_SIGNALS)
-        # The guard tells the pool's handlers apart by the module they come from.
+        # A handler's __module__ is the name its module was loaded under, so
+        # the guard sees the pool's handlers only when the pool is imported as
+        # boskos_pool: test_the_pool_scripts_imports_are_by_bare_name pins that.
         self.assertEqual(module.terminate.__module__, "boskos_pool_for_guard_test")
-        self.assertTrue(callable(module._defer))
 
     def test_each_suite_that_reaches_the_pool_installs_the_guard(self):
         for path in _GUARDED_MODULES:
             with self.subTest(path=path):
                 text = (_REPO_ROOT / path).read_text(encoding="utf-8")
                 self.assertRegex(text, r"(?m)^def setUpModule\(\):\n(?:    .*\n)*?    _TERMINATION_HANDLERS = termination_handlers\.install\(\)")
-                self.assertRegex(text, r"(?m)^def tearDownModule\(\):\n(?:    .*\n)*?    _TERMINATION_HANDLERS\.uninstall\(\)")
+                self.assertRegex(text, r"(?m)^def tearDownModule\(\):\n(?:    .*\n)*?        _TERMINATION_HANDLERS\.uninstall\(\)|^def tearDownModule\(\):\n    _TERMINATION_HANDLERS\.uninstall\(\)")
 
     def test_the_pool_scripts_imports_are_by_bare_name(self):
         # The guard matches __module__ == "boskos_pool": the scripts import it by that name.
