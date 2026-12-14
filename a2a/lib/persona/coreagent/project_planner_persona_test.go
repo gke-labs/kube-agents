@@ -282,3 +282,10 @@ func TestTheProjectPlannerSkillsStateTheDeclaredOpenings(t *testing.T) {
 		}
 	}
 }
+
+// Every file the project-planner persona's rendered text points at
+// resolves where a profile worker reads it, by the rule the other
+// personas share (assertPersonaFileReferencesResolve).
+func TestTheProjectPlannerPersonasFileReferencesResolveOnTheWorker(t *testing.T) {
+	assertPersonaFileReferencesResolve(t, projectPlannerPersonaDir)
+}

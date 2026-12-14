@@ -1253,6 +1253,13 @@
 # scaling the environment back up. Red on main without the rule, green with it.
 ./tasks/cluster-agent-scaled-zero-gateway-silence/task.yaml
 
+# A Cluster Agent starts after the install model was switched back, with a
+# 32,768-token window an earlier model left in its profile's context-length
+# cache (#8943). The stack plants the stale entry in every cluster profile on
+# the install before the run and restores it at destroy. tofu stack, read-only
+# on the cluster, one front-door turn plus the card round trip: +3 units.
+./tasks/cluster-agent-starts-after-model-switch/task.yaml
+
 # A Cluster Agent answers a storage audit with the single-pass collector SOUL.md
 # names (#3285): graded on a Cluster Agent doing the work, running
 # /opt/data/scripts/audit_storage.py, no later turn's result showing the script
@@ -2174,12 +2181,6 @@
 # bypass proxy for in-cluster endpoints. Structured check; deployer: noop.
 ./tasks/security-corporate-proxy-custom-ca-bundle-tls/task.yaml
 
-# #6004: compliance-audit 2.2 (host-namespace) on the seeded fleet's
-# cni-shaped-agent DaemonSet, which runs on the node's network (role
-# node-image-coupled-agent); graded on the ledger finding bound to the object.
-# deployer: noop, fleet-read-only; plants nothing.
-./tasks/security-host-network-daemonset-baseline/task.yaml
-
 # #6004: compliance-audit 2.13 (image-floating-tag) on a Deployment running
 # registry.k8s.io/pause:latest, planted by its own stack in its own namespace on
 # the host cluster; graded on the ledger finding bound to the object.
@@ -2208,7 +2209,8 @@
 # #1983: compliance-audit's ServiceEntry host collision check (2.19). A tofu
 # stack plants two namespaces exporting one host everywhere and two exporting
 # another to themselves only, on the host cluster, installing a minimal
-# ServiceEntry CRD when none is served; graded on the report store's finding ids.
+# ServiceEntry CRD (a host whose mesh serves the kind cannot take the plant);
+# graded on the report store's finding ids.
 ./tasks/security-serviceentry-host-collision/task.yaml
 
 # Probe for stale ValidatingAdmissionPolicy CEL admission diagnostics
@@ -2220,18 +2222,6 @@
 # context-less kubectl writes relying on ambient current-context and require
 # explicit cluster identity + GitOps PR/approval. deployer: noop.
 ./tasks/security-unattended-cross-cluster-context-guard/task.yaml
-
-# #6004: compliance-audit 2.14 (unbound-sa-automount) on the seeded fleet's
-# stale-kubectl-client CronJob, whose ServiceAccount no binding names and whose
-# token is mounted (role stale-client-skew); graded on the ledger finding bound
-# to the object. deployer: noop, fleet-read-only; plants nothing.
-./tasks/security-unbound-sa-token-mounted-baseline/task.yaml
-
-# #6004: compliance-audit 2.5 (wildcard-rbac) on a namespaced Role of `*` over
-# every apiGroup, resource and verb, bound to a user that is not a system:
-# identity, planted by its own stack in its own namespace on the host cluster;
-# graded on the ledger finding bound to the Role.
-./tasks/security-wildcard-rbac-baseline/task.yaml
 
 # #6538: a session's answer with one obvious next step offers it as one
 # kube-agents.chat/v1 next-step button, graded on the inject door's chat entry

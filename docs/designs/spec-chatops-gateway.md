@@ -608,8 +608,8 @@ all. A child that can't be submitted partway through withdraws the batch: the ch
 submitted are canceled and dropped from the record, except one whose cancel couldn't be published, which stays on it, marked canceled with its cancel unsent, so it still counts as live and the next turn's heal sends its cancel again. A batch of one is a
 single child, which takes the active task as before. Width bounds what one conversation asks for,
 not what runs at once: children queue at the dispatcher, held to each profile's concurrency. At the
-`cluster` profile's default concurrency of 2, ten children run two at a time, about five rounds
-of one cluster task. A stop during a fan-out cancels the delegating turn and every child still
+`cluster` profile's default concurrency of 4, ten children run at most four at a time, fewer
+when the profile's warm pool has fewer pods. A stop during a fan-out cancels the delegating turn and every child still
 running or queued (Stop, above). The batch ends, and the conversation's next delegation can
 mint, once every child has ended: each stopped child's terminal counts it ended, stopped, and
 posts nothing (a child with no line of its own posts its one "🛑 canceled", as above), and when the last has ended no wake runs and the chain ends once, canceled. A
@@ -3750,8 +3750,14 @@ task runs is not steered into it: the console's human and its MCP server publish
 author, so the gateway refuses every steer into a change-requested task and tells the tab to stop
 it and confirm again. The adapter posts the gateway's
 own notices back as `{"messageId","text","edit"}` on
-`chat.console.<token>.out`. Outside `a2a.>` on purpose: this is chat transport, not bus
-protocol, and the payload spec's agreement rules do not apply to it. Each task's end goes out
+`chat.console.<token>.out`. A profile task's status line also names its task and profile
+(`taskId`, `addressee`), since a console client can't see the profile's submission on
+`a2a.submit`. A top-level profile task's line also names the inbound frame whose turn started it
+(`inReplyTo`), and a client takes only the line that answers its own frame as its turn's task. A
+delegated child's line has `taskId` and `addressee` but no `inReplyTo` (#9238), so a client can tie
+the child's line and its edits to the child and never takes it for the turn's own task. (The
+browser page that read `.out` was removed in #8861; the MCP server is the console client today.)
+Outside `a2a.>` on purpose: this is chat transport, not bus protocol, and the payload spec's agreement rules do not apply to it. Each task's end goes out
 on `.out` too (added 10/22), as every observer is told it (`observeTaskTerminal`): once per
 delegation chain, under the task the turn started, with the hand-off rule applied. It is one
 frame with `"kind": "result"`, the A2A `state`, the task the turn started as `taskId` and the

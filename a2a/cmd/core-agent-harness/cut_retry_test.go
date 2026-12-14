@@ -103,6 +103,16 @@ func streamTurnVia(t *testing.T, base, idleMs string) (string, error, string) {
 
 var cutRetryStderrLine = regexp.MustCompile(`^` + regexp.QuoteMeta(coreagentwire.ModelCutRetryLogPrefix) + `[0-9]+ ms; retrying once\n$`)
 
+// streamErrorStderrLine is one failed-attempt line (#9504), with its counts.
+var streamErrorStderrLine = regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(coreagentwire.ModelStreamErrorLogPrefix) +
+	`[0-9]+ ms; text ([0-9]+) B, thought ([0-9]+) B, function call (true|false), silent [0-9]+ ms\n`)
+
+// withoutStreamErrors is stderr less its failed-attempt lines, which every
+// attempt that ends in an error writes, so a test can read the retry lines.
+func withoutStreamErrors(stderr string) string {
+	return streamErrorStderrLine.ReplaceAllString(stderr, "")
+}
+
 // A streamed call cut before it sent anything, no sooner than the idle
 // bound, is sent once more, and the turn goes on with the second answer
 // (#9058). The bound here is 10 ms and the cut comes after 20, so it counts.
@@ -118,8 +128,11 @@ func TestACallCutBeforeAnyContentIsSentAgain(t *testing.T) {
 	if text != "answered" {
 		t.Errorf("the turn read %q, want the retry's answer", text)
 	}
-	if !cutRetryStderrLine.MatchString(stderr) {
+	if !cutRetryStderrLine.MatchString(withoutStreamErrors(stderr)) {
 		t.Errorf("stderr %q, want the one retry line", stderr)
+	}
+	if m := streamErrorStderrLine.FindStringSubmatch(stderr); m == nil || m[1] != "0" || m[2] != "0" || m[3] != "false" {
+		t.Errorf("stderr %q, want a failed-attempt line with nothing yielded", stderr)
 	}
 }
 
@@ -137,8 +150,16 @@ func TestACallCutAfterItsFirstChunkIsNotSentAgain(t *testing.T) {
 	if n := calls.Load(); n != 1 {
 		t.Errorf("the endpoint saw %d calls, want 1", n)
 	}
-	if stderr != "" {
-		t.Errorf("stderr %q, want nothing", stderr)
+	// One line says what the failed attempt had yielded: the four bytes of
+	// visible text, no thought, no function call (#9504). No retry line.
+	if withoutStreamErrors(stderr) != "" {
+		t.Errorf("stderr %q, want no retry line", stderr)
+	}
+	if m := streamErrorStderrLine.FindStringSubmatch(stderr); m == nil || m[1] != "4" || m[2] != "0" || m[3] != "false" {
+		t.Errorf("stderr %q, want the failed-attempt line with text 4 B", stderr)
+	}
+	if strings.Contains(stderr, "part") {
+		t.Errorf("stderr %q carries the answer's text", stderr)
 	}
 }
 
@@ -160,8 +181,8 @@ func TestACallThatFailsOtherwiseIsNotSentAgain(t *testing.T) {
 	if n := calls.Load(); n != 1 {
 		t.Errorf("the endpoint saw %d calls, want 1", n)
 	}
-	if stderr != "" {
-		t.Errorf("stderr %q, want nothing", stderr)
+	if withoutStreamErrors(stderr) != "" {
+		t.Errorf("stderr %q, want no retry line", stderr)
 	}
 }
 
@@ -201,7 +222,7 @@ func TestAnAnswerTheProxyCutsForSilenceIsSentAgain(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the call failed: %v", err)
 	}
-	if n := calls.Load(); n != 2 || text != "answered" || !cutRetryStderrLine.MatchString(stderr) {
+	if n := calls.Load(); n != 2 || text != "answered" || !cutRetryStderrLine.MatchString(withoutStreamErrors(stderr)) {
 		t.Errorf("calls %d, text %q, stderr %q; want 2 calls, the retry's answer and the retry line", n, text, stderr)
 	}
 }
@@ -225,7 +246,7 @@ func TestAnAnswerTheProxyBreaksForAnErrorIsNotSentAgain(t *testing.T) {
 			if err == nil {
 				t.Fatal("the call completed; want its error")
 			}
-			if n := calls.Load(); n != 1 || stderr != "" {
+			if n := calls.Load(); n != 1 || withoutStreamErrors(stderr) != "" {
 				t.Errorf("calls %d, stderr %q; want 1 call and no retry line", n, stderr)
 			}
 		})
@@ -309,5 +330,72 @@ func TestACutAfterTheTurnWasCanceledIsNotRetried(t *testing.T) {
 	time.AfterFunc(10*time.Millisecond, cancel)
 	if err := drain(ctx, cutRetry{LLM: f}); !errors.Is(err, io.ErrUnexpectedEOF) || f.calls.Load() != 1 || stderr.Len() != 0 {
 		t.Errorf("err %v after %d calls, stderr %q; want the cut after 1 call and no retry line", err, f.calls.Load(), stderr.String())
+	}
+}
+
+// A failed attempt's line counts thought apart from visible text, and says
+// when a function-call part had begun (#9504): the counts only.
+func TestAFailedAttemptsLineCountsThoughtTextAndFunctionCalls(t *testing.T) {
+	for name, tc := range map[string]struct {
+		body                 string
+		text, thought, fcall string
+	}{
+		"thought then cut": {
+			body: "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"thinking-words\",\"thought\":true}]}}]}\n\n",
+			text: "0", thought: "14", fcall: "false",
+		},
+		"function call then cut": {
+			body: "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"name\":\"bash\",\"args\":{\"cmd\":\"arg-text\"}}}]}}]}\n\n",
+			text: "0", thought: "0", fcall: "true",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			up, _ := cutRetryUpstream(t, tc.body)
+			_, err, stderr := streamTurn(t, up)
+			if err == nil {
+				t.Fatal("the call completed; want the cut's error")
+			}
+			m := streamErrorStderrLine.FindStringSubmatch(stderr)
+			if m == nil || m[1] != tc.text || m[2] != tc.thought || m[3] != tc.fcall {
+				t.Errorf("stderr %q, want text %s B, thought %s B, function call %s", stderr, tc.text, tc.thought, tc.fcall)
+			}
+			for _, leak := range []string{"thinking-words", "arg-text", "bash"} {
+				if strings.Contains(stderr, leak) {
+					t.Errorf("stderr %q carries %q", stderr, leak)
+				}
+			}
+		})
+	}
+}
+
+// A retried call whose retry fails too writes a line for each attempt, and
+// the retry's line counts only what the retry yielded.
+func TestARetryThatFailsTooWritesItsOwnLine(t *testing.T) {
+	var calls atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		n := calls.Add(1)
+		time.Sleep(20 * time.Millisecond)
+		conn, buf, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		_, _ = buf.WriteString("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
+		if n == 2 {
+			body := "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"abc\"}]}}]}\n\n"
+			_, _ = buf.WriteString(strconv.FormatInt(int64(len(body)), 16) + "\r\n" + body + "\r\n")
+		}
+		_ = buf.Flush()
+		_ = conn.Close()
+	}))
+	t.Cleanup(up.Close)
+	_, err, stderr := streamTurn(t, up)
+	if err == nil {
+		t.Fatal("the call completed; want the retry's error")
+	}
+	lines := streamErrorStderrLine.FindAllStringSubmatch(stderr, -1)
+	if calls.Load() != 2 || len(lines) != 2 || lines[0][1] != "0" || lines[1][1] != "3" {
+		t.Errorf("calls %d, stderr %q; want 2 calls and a line per attempt, the second with text 3 B", calls.Load(), stderr)
 	}
 }
