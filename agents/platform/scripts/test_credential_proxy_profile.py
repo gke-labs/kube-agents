@@ -767,6 +767,36 @@ class ProfileRouteTest(ProfileRouteHarness):
                 status, body = self.post({"argv": argv})
                 self.assert_refused(status, body, scope_exclude.RULE_EXCLUDED_CLUSTER)
 
+    def test_a_describe_of_another_excluded_clusters_node_is_refused_and_by_id_runs(self):
+        import scope_exclude
+        import tempfile
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        scope_file = Path(directory.name) / "scope.json"
+        scope_file.write_text(json.dumps({"exclude": {"projects": [], "clusters": [
+            {"projectId": TARGET.project, "location": TARGET.location, "clusterName": "scratch"}]}}),
+            encoding="utf-8")
+        self.addCleanup(self._restore, "exclusions", "exclusions" in CredentialProxyHandler.__dict__,
+                        CredentialProxyHandler.__dict__.get("exclusions"))
+        CredentialProxyHandler.exclusions = scope_exclude.Exclusions(path=lambda: str(scope_file))
+        for argv in (
+            ["gcloud", "compute", "instances", "describe", "gke-scratch-default-pool-87211b12-yw3r"],
+            ["gcloud", "compute", "disks", "describe", "gke-scratch-default-pool-87211b12-yw3r"],
+            ["gcloud", "compute", "instance-groups", "managed", "describe", "gke-scratch-default-pool-87211b12-grp"],
+        ):
+            with self.subTest(argv=argv):
+                self.executor.calls.clear()
+                status, body = self.post({"argv": argv})
+                self.assert_refused(status, body, scope_exclude.RULE_EXCLUDED_CLUSTER)
+        for argv in (
+            ["gcloud", "compute", "instances", "describe", "4518279911203456789"],
+            ["gcloud", "compute", "instances", "describe", "gke-other-default-pool-87211b12-yw3r"],
+        ):
+            with self.subTest(runs=argv):
+                status, body = self.post({"argv": argv})
+                self.assertEqual(200, status, body)
+
     def test_a_kubeconfig_context_outside_the_target_is_refused(self):
         status, body = self.post({"argv": ["kubectl", "get", "pods"], "kubeconfigContext": OTHER_CONTEXT})
         self.assert_refused(status, body, task_confinement.RULE_TASK_TARGET)
@@ -1744,11 +1774,17 @@ class ProfileRouteTableTest(unittest.TestCase):
                 credential_proxy._validate_role_vcs_verbs(
                     {credential_proxy.CALLER_ROLE_PROFILE: frozenset({"proposal-view", verb})}
                 )
-        for verb in ("snapshot", "capabilities"):
-            with self.subTest(verb=verb), self.assertRaisesRegex(ValueError, "does not manage"):
-                credential_proxy._validate_role_vcs_verbs(
-                    {credential_proxy.CALLER_ROLE_PROFILE: frozenset({"proposal-view", verb})}
-                )
+        with self.assertRaisesRegex(ValueError, "does not manage"):
+            credential_proxy._validate_role_vcs_verbs(
+                {credential_proxy.CALLER_ROLE_PROFILE: frozenset({"proposal-view", "snapshot"})}
+            )
+        # `capabilities` passes only while vcs_verb_asks_managed_list, the
+        # question that the dispatch asks, says yes for the profile role and the
+        # verb: with an answer of no, it is refused.
+        ungated = {credential_proxy.CALLER_ROLE_PROFILE: frozenset({"proposal-view", "capabilities"})}
+        credential_proxy._validate_role_vcs_verbs(ungated)
+        with self.assertRaisesRegex(ValueError, "not held to the managed list"):
+            credential_proxy._validate_role_vcs_verbs(ungated, asks_managed_list=lambda role, verb: False)
         credential_proxy._validate_role_vcs_verbs(credential_proxy.ROLE_VCS_VERBS)
 
     def test_a_profile_write_outside_the_ownership_check_is_refused_at_import(self):

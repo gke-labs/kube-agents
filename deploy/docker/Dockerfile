@@ -2442,6 +2442,13 @@ RUN /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_state_db_sync
 # kanban_scheduling repair never releases such a follow-up early.
 # See the module docstring in deploy/docker/patches/kanban_self_copy.py.
 #
+# kanban_spillover_guard: kanban_create refuses a card whose title or body
+# names a saved tool result (`cache/spillover/` or a `<persisted-output>`
+# block). The file exists only where the creator's tool ran, so the worker
+# can't read it: a front door handed a worker its own saved board listing,
+# and the card blocked asking the person for a task ID (#9314).
+# See the module docstring in deploy/docker/patches/kanban_spillover_guard.py.
+#
 # kanban_unknown_assignee: kanban_create refuses a card whose assignee is not
 # a profile the dispatcher can run. No worker claims a card for a name that is
 # no profile, so it waits in `ready` and the card that created it waits for
@@ -2533,6 +2540,9 @@ COPY deploy/docker/patches/kanban_wake_nudge.py \
      deploy/docker/patches/kanban_self_copy.py \
      deploy/docker/patches/apply_kanban_self_copy.py \
      deploy/docker/patches/verify_kanban_self_copy.py \
+     deploy/docker/patches/kanban_spillover_guard.py \
+     deploy/docker/patches/apply_kanban_spillover_guard.py \
+     deploy/docker/patches/verify_kanban_spillover_guard.py \
      deploy/docker/patches/kanban_unknown_assignee.py \
      deploy/docker/patches/apply_kanban_unknown_assignee.py \
      deploy/docker/patches/verify_kanban_unknown_assignee.py \
@@ -2653,6 +2663,9 @@ RUN install -m 0644 /tmp/latency-patches/kanban_wake_nudge.py /opt/hermes/hermes
     cp /tmp/latency-patches/kanban_self_copy.py /opt/hermes/tools/kanban_self_copy.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/apply_kanban_self_copy.py /opt/hermes && \
     test "$(grep -c '_kanban_refuse_self_copy(self_task, assignee, parents)' /opt/hermes/tools/kanban_tools.py)" = "1" && \
+    cp /tmp/latency-patches/kanban_spillover_guard.py /opt/hermes/tools/kanban_spillover_guard.py && \
+    /opt/hermes/.venv/bin/python3 /tmp/latency-patches/apply_kanban_spillover_guard.py /opt/hermes && \
+    test "$(grep -c '_kanban_refuse_spillover_reference(title, args.get("body"))' /opt/hermes/tools/kanban_tools.py)" = "1" && \
     cp /tmp/latency-patches/kanban_unknown_assignee.py /opt/hermes/tools/kanban_unknown_assignee.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/apply_kanban_unknown_assignee.py /opt/hermes && \
     test "$(grep -c '_kanban_refuse_unknown_assignee(assignee)' /opt/hermes/tools/kanban_tools.py)" = "1" && \
@@ -2690,6 +2703,7 @@ RUN install -m 0644 /tmp/latency-patches/kanban_wake_nudge.py /opt/hermes/hermes
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_eval_run_tag.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_ended_run.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_self_copy.py && \
+    /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_spillover_guard.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_unknown_assignee.py && \
     KUBE_AGENTS_REDACTOR_MODULE=/tmp/latency-patches/redactor.py \
       /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_credential_redaction.py && \
@@ -3651,8 +3665,10 @@ ENV PYTHONUNBUFFERED=1 \
 # prove, the second for `gcloud storage`. Only gsutil's tree is touched:
 # elsewhere in the SDK a directory named `test` is a command group
 # (`gcloud firebase test`). What goes is each directory and file that carries
-# a test name. A vendored library's single module named `test.py` (chardet,
-# crcmod, fasteners) stays, because no name here is `test.py`.
+# a test name, plus vendored `requirements*.txt` manifests that scanners report
+# against unused legacy pins (`boto` `requests`/`rsa`, `pyasn1-modules`). A
+# vendored library's single module named `test.py` (chardet, crcmod, fasteners)
+# stays, because no name here is `test.py`.
 ARG GCLOUD_VERSION=595.0.0
 ARG KUBECTL_VERSION=1.36.8
 ARG KUBECTL_SHA256_AMD64=ce77dd448bc306a1dee7b5913fa805b2dd1d6039340b8032b17be1b1c0c79f4d
@@ -3717,7 +3733,7 @@ RUN : "Debian packages as the archive has them, layer rebuilt when DEBIAN_SNAPSH
     GSUTIL=/usr/lib/google-cloud-sdk/platform/gsutil && \
     test -f "${GSUTIL}/gslib/commands/test.py" && test -d "${GSUTIL}/gslib/tests" && \
     find "${GSUTIL}" -type d \( -name tests -o -name test -o -name tests_async -o -name system_tests -o -name testdata \) -prune -exec rm -rf {} + && \
-    find "${GSUTIL}" -type f \( -name 'test_*.py' -o -name '*_test.py' -o -name conftest.py -o -name 'test_*.pyc' -o -name '*_test.*.pyc' \) -delete && \
+    find "${GSUTIL}" -type f \( -name 'test_*.py' -o -name '*_test.py' -o -name conftest.py -o -name 'test_*.pyc' -o -name '*_test.*.pyc' -o -name 'requirements*.txt' \) -delete && \
     rm -f "${GSUTIL}/gslib/commands/test.py" "${GSUTIL}"/gslib/commands/__pycache__/test.*.pyc && \
     scratch="$(mktemp -d)" && \
     HOME="${scratch}" CLOUDSDK_CONFIG="${scratch}/gcloud" gsutil version -l >/dev/null && \
@@ -3918,11 +3934,11 @@ COPY --chown=root:root --chmod=0755 \
      deploy/shared/terminal_env_pin.py \
      /opt/defaults/scripts/
 
-# No lockfile ships, and no test of this repository or of gsutil, as in the
-# agent image (the comment above hermes-cleaned says why). .dockerignore keeps
-# this repository's tests out of the COPY above, and proxy-tools removes
-# gsutil's; this fails the build if either is back. It writes nothing, so the
-# layer is empty. The lockfile search is the whole filesystem. The test
+# No lockfile ships, and no test of this repository or test/`requirements*.txt`
+# of gsutil, as in the agent image (the comment above hermes-cleaned says why).
+# .dockerignore keeps this repository's tests out of the COPY above, and
+# proxy-tools removes gsutil's tests and vendored `requirements*.txt`; this
+# fails the build if any are back. It writes nothing, so the layer is empty. The lockfile search is the whole filesystem. The test
 # searches are the two trees, each with its own names, because a `test`
 # directory elsewhere in the SDK or in the interpreter is not a test, and a
 # `testdata` directory under /opt/defaults holds this repository's fixtures,
@@ -3931,8 +3947,8 @@ RUN leftover="$(find / -xdev \( -name uv.lock -o -name package-lock.json -o -nam
     { test -z "${leftover}" || { echo "a lockfile is in the image: ${leftover}" >&2; exit 1; }; } && \
     leftover="$(find /opt/defaults \( -type d \( -name tests -o -name __tests__ \) -o -type f \( -name 'test_*.py' -o -name conftest.py \) \) -print | head -n 5)" && \
     { test -z "${leftover}" || { echo "a test of this repository is in the image: ${leftover}" >&2; exit 1; }; } && \
-    leftover="$(find /usr/lib/google-cloud-sdk/platform/gsutil \( -type d \( -name tests -o -name test -o -name testdata -o -name tests_async -o -name system_tests \) -o -type f \( -name 'test_*.py' -o -name '*_test.py' -o -name conftest.py \) \) -print | head -n 5)" && \
-    { test -z "${leftover}" || { echo "a test of gsutil is in the image: ${leftover}" >&2; exit 1; }; } && \
+    leftover="$(find /usr/lib/google-cloud-sdk/platform/gsutil \( -type d \( -name tests -o -name test -o -name testdata -o -name tests_async -o -name system_tests \) -o -type f \( -name 'test_*.py' -o -name '*_test.py' -o -name conftest.py -o -name 'requirements*.txt' \) \) -print | head -n 5)" && \
+    { test -z "${leftover}" || { echo "a test or requirements file of gsutil is in the image: ${leftover}" >&2; exit 1; }; } && \
     test ! -e /usr/lib/google-cloud-sdk/platform/gsutil/gslib/commands/test.py
 
 USER 10000:10000

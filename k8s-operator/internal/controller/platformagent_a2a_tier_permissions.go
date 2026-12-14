@@ -12,12 +12,11 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
@@ -27,8 +26,8 @@ import (
 // spec.permissions into two ConfigMaps of their own:
 //
 //   - <agent>-a2a-tier-permissions, key tier-permissions.json: each tier that
-//     sets permissions, with its rules in a fixed order and their hash. The
-//     broker reads it (#9367). It's never part of tiers.json:
+//     sets permissions, with its rules in a fixed order and their hash.
+//     kube-proxy and the broker read it (#9367). It's never part of tiers.json:
 //     capability.ParseTierFile reads that with unknown fields refused, so a
 //     verifier, gateway or callout that hasn't rolled yet would drop the whole
 //     file. It isn't in tiers.json's ConfigMap either, so a large set can't
@@ -46,28 +45,37 @@ import (
 // Size: a ConfigMap holds 1 MiB, and one Tier at the CRD's limits renders to
 // more than that. Tiers are taken in name order until tierPermissionsBudget
 // is spent; each one after that renders deny-all (no rules, and an error),
-// so the broker refuses it everything, and is left out of the ClusterRole
-// bundle. The TierPermissionsRendered condition names them.
+// which kube-proxy refuses every request, and is left out of
+// the ClusterRole bundle. The TierPermissionsRendered condition names them.
 const (
 	a2aTierPermissionsKey = "tier-permissions.json"
 	// tierPermissionsHashAnnotation is on each rendered ClusterRole: the
-	// hash of the rules it was rendered from. The broker compares it as an
+	// hash of the rules it was rendered from. A reader compares it as an
 	// opaque string with the hash in tier-permissions.json.
 	tierPermissionsHashAnnotation = "kubeagents.x-k8s.io/tier-permissions-hash"
 	tierPermissionsTierLabel      = "kubeagents.x-k8s.io/tier"
 	// tierRBACClusterRolePrefix starts each ClusterRole's name, which is
 	// kubeagents-tier.<agent namespace>.<tier>: ClusterRoles are cluster-
 	// scoped and tiers are per install, and neither name can hold a dot.
-	tierRBACClusterRolePrefix = "kubeagents-tier."
+	tierRBACClusterRolePrefix    = "kubeagents-tier."
+	tierRBACClusterRoleSeparator = "."
+	tierClusterRoleKind          = "ClusterRole"
 	// tierPermissionsBudget is what the rendered tiers may take of each
 	// ConfigMap: each tier costs the larger of its JSON entry and its
 	// ClusterRole YAML. Well under 1 MiB, leaving room for the keys and the
 	// deny-all entries past it.
 	tierPermissionsBudget = 700 * 1024
+	// tierPermissionsFileCap is the most tier-permissions.json may take with
+	// the deny-all entries past the budget, which the budget doesn't count.
+	// Past it the pass fails with an error naming the count, rather than at
+	// the ConfigMap's own 1 MiB limit with an opaque apply error.
+	tierPermissionsFileCap = 960 * 1024
 
 	tierPermissionsRenderedCondition = "TierPermissionsRendered"
 	tierPermissionsAllRendered       = "AllRendered"
 	tierPermissionsOverBudget        = "OverBudget"
+	tierPermissionsAllRenderedFormat = "%d tier(s) with permissions rendered"
+	tierPermissionsOverBudgetFormat  = "tier(s) %s render deny-all: their rules don't fit the space left for tier permissions (about %d KiB), so they render with no rules; shorten those tiers' rules"
 )
 
 func a2aTierPermissionsName(agent *agentv1alpha1.PlatformAgent) string {
@@ -190,10 +198,10 @@ func tierClusterRole(namespace string, e a2aTierPermissionsEntry) *rbacv1.Cluste
 		})
 	}
 	return &rbacv1.ClusterRole{
-		TypeMeta: metav1.TypeMeta{APIVersion: rbacv1.SchemeGroupVersion.String(), Kind: "ClusterRole"},
+		TypeMeta: metav1.TypeMeta{APIVersion: rbacv1.SchemeGroupVersion.String(), Kind: tierClusterRoleKind},
 		ObjectMeta: metav1.ObjectMeta{
-			Name:        tierRBACClusterRolePrefix + namespace + "." + e.Name,
-			Labels:      map[string]string{"app.kubernetes.io/part-of": "kube-agents", tierPermissionsTierLabel: e.Name},
+			Name:        tierRBACClusterRolePrefix + namespace + tierRBACClusterRoleSeparator + e.Name,
+			Labels:      map[string]string{labelPartOf: partOfKubeAgents, tierPermissionsTierLabel: e.Name},
 			Annotations: map[string]string{tierPermissionsHashAnnotation: e.Hash},
 		},
 		Rules: rules,
@@ -206,13 +214,20 @@ func tierClusterRole(namespace string, e a2aTierPermissionsEntry) *rbacv1.Cluste
 // the names of the tiers rendered deny-all.
 //
 // A tier deleted while a profile drains it has no entry: its narrowing ends
-// with it, and the broker applies the default policy to the tasks still
+// with it, and kube-proxy applies the default policy to the tasks still
 // draining at it. Deleting a tier that has permissions takes the same
 // escalate check as removing them (the kube-agents-tier-permissions policy).
 func tierPermissionsEntries(namespace string, tiers []agentv1alpha1.Tier) ([]a2aTierPermissionsEntry, []string) {
 	var out []a2aTierPermissionsEntry
 	for _, t := range tiers {
 		if t.DeletionTimestamp != nil || t.Spec.Permissions == nil || t.Spec.Permissions.Kubernetes == nil {
+			continue
+		}
+		// A Tier every other reader skips (a legacy name, a built-in name at
+		// the wrong mode: tierSkipReason) is skipped here too: it would
+		// narrow a built-in tier from a resource reported as skipped, and
+		// take budget from the tiers that count.
+		if tierSkipReason(t.Name, string(t.Spec.Mode)) != "" {
 			continue
 		}
 		rules := canonicalTierRules(t.Spec.Permissions.Kubernetes.Rules)
@@ -255,6 +270,9 @@ func buildA2ATierPermissionsConfigMap(agent *agentv1alpha1.PlatformAgent, entrie
 	raw, err := json.MarshalIndent(a2aTierPermissionsFile{Tiers: entries}, "", "  ")
 	if err != nil {
 		return nil, err
+	}
+	if len(raw) > tierPermissionsFileCap {
+		return nil, fmt.Errorf("%d tiers set permissions, and %s would take %d bytes, over the %d the operator allows: reduce the number of tiers that set permissions", len(entries), a2aTierPermissionsKey, len(raw), tierPermissionsFileCap)
 	}
 	return &corev1.ConfigMap{
 		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
@@ -299,24 +317,27 @@ func buildTierRBACConfigMap(agent *agentv1alpha1.PlatformAgent, entries []a2aTie
 // applyTierPermissions applies both ConfigMaps from tiers, or deletes each
 // once it has nothing to hold, and sets TierPermissionsRendered. Called only
 // when the Tiers were read.
-func (r *PlatformAgentReconciler) applyTierPermissions(ctx context.Context, agent *agentv1alpha1.PlatformAgent, tiers []agentv1alpha1.Tier) error {
+// It returns the TierPermissionsRendered condition the status writers carry
+// (nil to remove it). It doesn't set the condition itself: the status
+// writers decide whether a pass writes status at all, so a condition set
+// here alone would never be written on a pass nothing else dirtied.
+func (r *PlatformAgentReconciler) applyTierPermissions(ctx context.Context, agent *agentv1alpha1.PlatformAgent, tiers []agentv1alpha1.Tier) (*metav1.Condition, error) {
 	entries, denied := tierPermissionsEntries(agent.Namespace, tiers)
 	perms, err := buildA2ATierPermissionsConfigMap(agent, entries)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := r.applyOrDeleteOwnedConfigMap(ctx, agent, a2aTierPermissionsName(agent), perms); err != nil {
-		return fmt.Errorf("tier permissions: %w", err)
+		return nil, fmt.Errorf("tier permissions: %w", err)
 	}
 	bundle, err := buildTierRBACConfigMap(agent, entries)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := r.applyOrDeleteOwnedConfigMap(ctx, agent, tierRBACName(agent), bundle); err != nil {
-		return fmt.Errorf("tier RBAC: %w", err)
+		return nil, fmt.Errorf("tier RBAC: %w", err)
 	}
-	setTierPermissionsCondition(agent, len(entries), denied, metav1.Now())
-	return nil
+	return wantTierPermissionsCondition(agent, len(entries), denied), nil
 }
 
 // applyOrDeleteOwnedConfigMap applies cm, or with cm nil deletes the
@@ -330,43 +351,63 @@ func (r *PlatformAgentReconciler) applyOrDeleteOwnedConfigMap(ctx context.Contex
 		}
 		return r.applyManaged(ctx, agent, cm)
 	}
-	stale := &corev1.ConfigMap{}
-	err := r.Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: name}, stale)
-	if apierrors.IsNotFound(err) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if !metav1.IsControlledBy(stale, agent) {
-		return nil
-	}
-	if err := r.Delete(ctx, stale); err != nil && !apierrors.IsNotFound(err) {
-		return err
-	}
-	return nil
+	return r.deleteIfControlled(ctx, agent, &corev1.ConfigMap{}, types.NamespacedName{Namespace: agent.Namespace, Name: name})
 }
 
-// setTierPermissionsCondition records whether every tier that sets
-// permissions was rendered, naming the ones rendered deny-all, and removes
-// the condition when no tier sets any.
-func setTierPermissionsCondition(agent *agentv1alpha1.PlatformAgent, rendered int, denied []string, now metav1.Time) {
+// wantTierPermissionsCondition is the TierPermissionsRendered condition for
+// a render: whether every tier that sets permissions was rendered, naming
+// the ones rendered deny-all, or nil (removed) when no tier sets any.
+func wantTierPermissionsCondition(agent *agentv1alpha1.PlatformAgent, rendered int, denied []string) *metav1.Condition {
 	if rendered == 0 {
-		meta.RemoveStatusCondition(&agent.Status.Conditions, tierPermissionsRenderedCondition)
-		return
+		return nil
 	}
-	c := metav1.Condition{
+	c := &metav1.Condition{
 		Type:               tierPermissionsRenderedCondition,
 		Status:             metav1.ConditionTrue,
 		Reason:             tierPermissionsAllRendered,
-		Message:            fmt.Sprintf("%d tier(s) with permissions rendered", rendered),
+		Message:            fmt.Sprintf(tierPermissionsAllRenderedFormat, rendered),
 		ObservedGeneration: agent.Generation,
-		LastTransitionTime: now,
 	}
 	if len(denied) > 0 {
 		c.Status = metav1.ConditionFalse
 		c.Reason = tierPermissionsOverBudget
-		c.Message = fmt.Sprintf("tier(s) %s render deny-all: their rules don't fit the space left for tier permissions (about %d KiB), so their tasks are refused every read; shorten those tiers' rules", strings.Join(denied, ", "), tierPermissionsBudget/1024)
+		c.Message = fmt.Sprintf(tierPermissionsOverBudgetFormat, strings.Join(denied, ", "), tierPermissionsBudget/1024)
 	}
+	return c
+}
+
+// tierPermissionsOutcome is what a pass decided about TierPermissionsRendered.
+// decided is false when the pass couldn't read Tiers: the condition then
+// stays as it is, as the two ConfigMaps do.
+type tierPermissionsOutcome struct {
+	condition *metav1.Condition
+	decided   bool
+}
+
+// tierPermissionsConditionCurrent reports whether status already holds what
+// the pass decided, for the status writers' early return.
+func tierPermissionsConditionCurrent(agent *agentv1alpha1.PlatformAgent, want tierPermissionsOutcome) bool {
+	if !want.decided {
+		return true
+	}
+	existing := meta.FindStatusCondition(agent.Status.Conditions, tierPermissionsRenderedCondition)
+	if want.condition == nil {
+		return existing == nil
+	}
+	return existing != nil && existing.Status == want.condition.Status && existing.Reason == want.condition.Reason &&
+		existing.Message == want.condition.Message && existing.ObservedGeneration == want.condition.ObservedGeneration
+}
+
+// setTierPermissionsCondition writes what the pass decided into status.
+func setTierPermissionsCondition(agent *agentv1alpha1.PlatformAgent, want tierPermissionsOutcome, now metav1.Time) {
+	if !want.decided {
+		return
+	}
+	if want.condition == nil {
+		meta.RemoveStatusCondition(&agent.Status.Conditions, tierPermissionsRenderedCondition)
+		return
+	}
+	c := *want.condition
+	c.LastTransitionTime = now
 	meta.SetStatusCondition(&agent.Status.Conditions, c)
 }

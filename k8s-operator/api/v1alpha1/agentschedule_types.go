@@ -76,7 +76,9 @@ const (
 	// never starts while the last one is still going.
 	AgentScheduleConcurrencyForbid = "Forbid"
 
-	// AgentScheduleDeliveryChat posts a run's report to the home channel.
+	// AgentScheduleDeliveryChat posts a run's report to the home channel, or
+	// for a built-in schedule to its destination in the PlatformAgent's
+	// spec.schedules.destinations.
 	AgentScheduleDeliveryChat = "chat"
 	// AgentScheduleDeliveryLocal keeps a run's report and posts nothing.
 	AgentScheduleDeliveryLocal = "local"
@@ -155,7 +157,9 @@ type AgentScheduleProfileRef struct {
 
 // AgentScheduleDelivery is where a run's report goes.
 type AgentScheduleDelivery struct {
-	// Mode is chat (the home channel) or local (kept, not posted).
+	// Mode is chat (the home channel, or for a built-in schedule its
+	// destination in the PlatformAgent's spec.schedules.destinations) or local
+	// (kept, not posted).
 	// +kubebuilder:validation:Enum=chat;local
 	// +kubebuilder:default=chat
 	// +optional

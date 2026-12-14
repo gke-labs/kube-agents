@@ -15,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/yaml"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
@@ -249,17 +250,13 @@ func TestTiersPastTheBudgetRenderDenyAll(t *testing.T) {
 			t.Errorf("%s is %d bytes, over a ConfigMap's 1 MiB", cm.Name, size)
 		}
 	}
-	setTierPermissionsCondition(agent, len(entries), denied, metav1.Now())
-	c := meta.FindStatusCondition(agent.Status.Conditions, tierPermissionsRenderedCondition)
-	if c == nil || c.Status != metav1.ConditionFalse || c.Reason != tierPermissionsOverBudget || !strings.Contains(c.Message, "tier(s) e render deny-all") {
+	if c := wantTierPermissionsCondition(agent, len(entries), denied); c == nil || c.Status != metav1.ConditionFalse || c.Reason != tierPermissionsOverBudget || !strings.Contains(c.Message, "tier(s) e render deny-all") {
 		t.Errorf("condition = %+v, want False OverBudget naming e", c)
 	}
-	setTierPermissionsCondition(agent, 2, nil, metav1.Now())
-	if c := meta.FindStatusCondition(agent.Status.Conditions, tierPermissionsRenderedCondition); c == nil || c.Status != metav1.ConditionTrue {
+	if c := wantTierPermissionsCondition(agent, 2, nil); c == nil || c.Status != metav1.ConditionTrue {
 		t.Errorf("condition with every tier rendered = %+v, want True", c)
 	}
-	setTierPermissionsCondition(agent, 0, nil, metav1.Now())
-	if c := meta.FindStatusCondition(agent.Status.Conditions, tierPermissionsRenderedCondition); c != nil {
+	if c := wantTierPermissionsCondition(agent, 0, nil); c != nil {
 		t.Errorf("condition with no tier setting permissions = %+v, want removed", c)
 	}
 }
@@ -288,13 +285,13 @@ func TestTheTierPermissionConfigMapsFollowTheTiers(t *testing.T) {
 		}
 		return out
 	}
-	if err := r.applyTierPermissions(ctx, agent, []agentv1alpha1.Tier{testTier("oncall", agentv1alpha1.TierModeInteractive)}); err != nil {
+	if _, err := r.applyTierPermissions(ctx, agent, []agentv1alpha1.Tier{testTier("oncall", agentv1alpha1.TierModeInteractive)}); err != nil {
 		t.Fatal(err)
 	}
 	if got := present(); got[0] || got[1] {
 		t.Fatalf("with no tier setting permissions, present = %v, want neither", got)
 	}
-	if err := r.applyTierPermissions(ctx, agent, fixtureTiers()); err != nil {
+	if _, err := r.applyTierPermissions(ctx, agent, fixtureTiers()); err != nil {
 		t.Fatal(err)
 	}
 	if got := present(); !got[0] || !got[1] {
@@ -303,14 +300,18 @@ func TestTheTierPermissionConfigMapsFollowTheTiers(t *testing.T) {
 	// Tiers unreadable: applyA2ATiers lists nothing and must leave both.
 	r.Client = &listFailsOnTiers{Client: c}
 	r.tiersUnreadable = true
-	if err := r.applyA2ATiers(ctx, agent, nil); err != nil {
+	outcome, err := r.applyA2ATiers(ctx, agent, nil)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if got := present(); !got[0] || !got[1] {
 		t.Fatalf("with Tiers unreadable, present = %v, want both kept", got)
 	}
+	if outcome.decided {
+		t.Error("with Tiers unreadable, the pass decided the condition; it must leave it as it is")
+	}
 	r.Client, r.tiersUnreadable = c, false
-	if err := r.applyTierPermissions(ctx, agent, nil); err != nil {
+	if _, err := r.applyTierPermissions(ctx, agent, nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := present(); got[0] || got[1] {
@@ -318,10 +319,122 @@ func TestTheTierPermissionConfigMapsFollowTheTiers(t *testing.T) {
 	}
 	// A ConfigMap of that name the agent doesn't own is left alone.
 	mustCreate(ctx, t, c, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: tierRBACName(agent), Namespace: agent.Namespace}})
-	if err := r.applyTierPermissions(ctx, agent, nil); err != nil {
+	if _, err := r.applyTierPermissions(ctx, agent, nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := present(); !got[1] {
 		t.Fatal("deleted a ConfigMap the agent doesn't own")
+	}
+}
+
+// TestTheTierPermissionsConditionMovesOnASettledCR: a Tier edit changes no
+// other status field, so updateStatusReady's early return has to count the
+// condition, or a settled install never writes it. Settles first, then moves
+// only the tier outcome, and reads the persisted CR, as
+// TestTheVerifierConditionMovesOnASettledCR does.
+func TestTheTierPermissionsConditionMovesOnASettledCR(t *testing.T) {
+	t.Setenv(a2aInjectBackendEnvVar, "")
+	agent := splitReadinessNextAgent()
+	scheme := setupScheme()
+	cl := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(agent, discordBotSecret(agent), readyGateway(agent), shellSandbox(agent, 1),
+			credentialBroker(agent, 1), a2aGatewayWorkload(agent, 1), a2aNATS(agent, 1),
+			a2aCallout(agent, 1), a2aProvisionJob(agent, true), a2aVerifierWorkload(agent, 1)).
+		WithStatusSubresource(agent).
+		WithInterceptorFuncs(fakeServerSideApplyInterceptors()).
+		Build()
+	r := &PlatformAgentReconciler{Client: cl, APIReader: cl, Scheme: scheme}
+	ctx := context.Background()
+	state := a2aStateFrom(t, ctx, r, agent)
+
+	settle := func(outcome tierPermissionsOutcome) {
+		t.Helper()
+		state.tierPermissions = outcome
+		if _, _, err := r.updateStatusReady(ctx, agent, "", otlpSourceNone, r.resolveNetpolProfile(ctx, agent), state); err != nil {
+			t.Fatal(err)
+		}
+	}
+	persisted := func() *metav1.Condition {
+		t.Helper()
+		live := &agentv1alpha1.PlatformAgent{}
+		if err := cl.Get(ctx, client.ObjectKeyFromObject(agent), live); err != nil {
+			t.Fatal(err)
+		}
+		return meta.FindStatusCondition(live.Status.Conditions, tierPermissionsRenderedCondition)
+	}
+
+	none := tierPermissionsOutcome{decided: true}
+	settle(none)
+	settle(none)
+	if meta.FindStatusCondition(agent.Status.Conditions, "Ready") == nil {
+		t.Fatal("precondition: the CR did not settle with a Ready condition, so the early return is not reachable")
+	}
+	if persisted() != nil {
+		t.Fatal("precondition: no tier sets permissions, so no condition")
+	}
+
+	overBudget := tierPermissionsOutcome{condition: wantTierPermissionsCondition(agent, 5, []string{"e"}), decided: true}
+	settle(overBudget)
+	if c := persisted(); c == nil || c.Reason != tierPermissionsOverBudget {
+		t.Fatalf("a tier went over the budget on a settled CR and the persisted condition is %+v, want OverBudget: the early return skipped the write", c)
+	}
+	allRendered := tierPermissionsOutcome{condition: wantTierPermissionsCondition(agent, 5, nil), decided: true}
+	settle(allRendered)
+	if c := persisted(); c == nil || c.Reason != tierPermissionsAllRendered {
+		t.Fatalf("the persisted condition is %+v after every tier fit again, want AllRendered", c)
+	}
+	// Tiers unreadable: the pass decides nothing and the condition stays.
+	settle(tierPermissionsOutcome{})
+	if c := persisted(); c == nil || c.Reason != tierPermissionsAllRendered {
+		t.Fatalf("with Tiers unreadable the persisted condition is %+v, want it kept", c)
+	}
+	settle(none)
+	if c := persisted(); c != nil {
+		t.Fatalf("the last tier dropped its permissions and the persisted condition is %+v, want removed", c)
+	}
+}
+
+// A Tier every other reader skips (tierSkipReason) renders nothing: not a
+// legacy name, and not a built-in name at the wrong mode. The built-in read
+// tier at its own mode renders as any other.
+func TestATierOtherReadersSkipRendersNoPermissions(t *testing.T) {
+	agent := a2aTestAgent()
+	unattendedRead := tierWithPermissions("read", sreRules()...)
+	unattendedRead.Spec.Mode = agentv1alpha1.TierModeUnattended
+	tiers := []agentv1alpha1.Tier{
+		tierWithPermissions("cluster-admin", sreRules()...),
+		tierWithPermissions("developer-team", sreRules()...),
+		unattendedRead,
+		tierWithPermissions("sre", sreRules()...),
+	}
+	entries, denied := tierPermissionsEntries(agent.Namespace, tiers)
+	if len(entries) != 1 || entries[0].Name != "sre" || len(denied) != 0 {
+		t.Errorf("entries = %+v, denied = %v, want sre alone", entries, denied)
+	}
+	entries, _ = tierPermissionsEntries(agent.Namespace, []agentv1alpha1.Tier{tierWithPermissions("read", sreRules()...)})
+	if len(entries) != 1 || entries[0].Name != "read" {
+		t.Errorf("the built-in read tier at its own mode: entries = %+v, want it rendered", entries)
+	}
+}
+
+// Deny-all entries past the budget aren't charged against it, so the file has
+// a cap of its own: past it the render fails with an error naming the count,
+// not at the ConfigMap's 1 MiB with an opaque apply error.
+func TestTheTierPermissionsFileHasACap(t *testing.T) {
+	agent := a2aTestAgent()
+	var entries []a2aTierPermissionsEntry
+	for i := range 5000 {
+		entries = append(entries, a2aTierPermissionsEntry{
+			Name: fmt.Sprintf("tier-%04d", i), Hash: tierRulesHash([]a2aTierRule{}),
+			Error:      "its rules don't fit the space left for tier permissions, so it renders with none",
+			Kubernetes: a2aTierKubernetesRules{Rules: []a2aTierRule{}},
+		})
+	}
+	if _, err := buildA2ATierPermissionsConfigMap(agent, entries); err == nil || !strings.Contains(err.Error(), "5000 tiers") {
+		t.Errorf("a file over the cap: err = %v, want one naming the 5000 tiers", err)
+	}
+	if _, err := buildA2ATierPermissionsConfigMap(agent, entries[:100]); err != nil {
+		t.Errorf("a file under the cap: %v", err)
 	}
 }

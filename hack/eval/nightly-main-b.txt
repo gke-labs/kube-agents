@@ -52,3 +52,6 @@ profile-configmap-read-keeps-no-credential
 # tpu-nap-limit-unset (#2566): per-run NAP Standard cluster plus full stockout
 # audit, 1200s, into the shortest chain at the time.
 tpu-nap-limit-unset
+# Added with the case (#9093), priced at the 900s drift band: the shortest
+# chain then (main-b 9500s against main-d 10600s, main-c and main-e 11100s).
+gitops-drift-ambiguous-manager-triage

@@ -50,7 +50,7 @@ spec:
 
 The operator renders each tier that sets `permissions` into two ConfigMaps, from the same rules:
 
-- **`<agent>-a2a-tier-permissions`**, key `tier-permissions.json`. It lists each such tier with its rules in a fixed order and a `sha256:` hash of them. It's separate from `<agent>-a2a-tiers`, whose `tiers.json` doesn't change. kube-proxy and the credential broker read it (see below).
+- **`<agent>-a2a-tier-permissions`**, key `tier-permissions.json`. It lists each such tier with its rules in a fixed order and a `sha256:` hash of them. A tier being deleted, or one reported `Accepted=False`, isn't listed: its narrowing ends with it, even while a profile still drains it. It's separate from `<agent>-a2a-tiers`, whose `tiers.json` doesn't change. kube-proxy and the credential broker read it (see below).
 - **`<agent>-tier-rbac`**, with one key per tier (`<tier>.yaml`). Each holds a ClusterRole named `kubeagents-tier.<namespace>.<tier>` with those rules and the hash in the `kubeagents.x-k8s.io/tier-permissions-hash` annotation. It's there for your own per-cluster provisioning (Config Sync, Terraform, GitOps) to apply to the clusters agents work on. The operator doesn't apply it anywhere, and it renders no binding yet: the ServiceAccount a tier runs as on each cluster comes with a later change.
 
 Both are removed once no tier sets permissions. A tier without `permissions` keeps the install's default read policy.
@@ -67,7 +67,7 @@ A tier's rules don't cover Cloud Logging. A task can still read container logs t
 
 If `<agent>-a2a-tier-permissions` is deleted, every tier goes back to the default read policy until the operator renders it again. That's never wider than what tasks could already read, and kube-proxy and the broker each log it once. While the file is there but can't be read, both refuse every profile task's Kubernetes reads. A file read earlier stays in effect instead, if there is one.
 
-**Large permission sets.** A ConfigMap holds 1 MiB. Tiers are taken in name order until about 700 KiB of each ConfigMap is used. Any tier past that renders with no rules and an error, so kube-proxy refuses its tasks every request, and it gets no ClusterRole. The PlatformAgent's `TierPermissionsRendered` condition is `False` with reason `OverBudget` and names those tiers.
+**Large permission sets.** A ConfigMap holds 1 MiB. Tiers are taken in name order until about 700 KiB of each ConfigMap is used. Any tier past that renders with no rules and an error, so kube-proxy refuses its tasks every request, and it gets no ClusterRole. The PlatformAgent's `TierPermissionsRendered` condition is `False` with reason `OverBudget` and names those tiers. If `tier-permissions.json` would still pass 960 KiB, the reconcile fails with an error naming the number of tiers: reduce how many set permissions.
 
 The rules are written out in the tier. There's no way to point at an existing ClusterRole by name, since an edit to that role would change the tier without anyone touching it. The API server refuses a rule that:
 
@@ -86,6 +86,8 @@ A delete in a namespace that is being deleted isn't checked either, so the names
 With `platformAgent.enabled`, the chart creates `read` (`interactive`) and `unattended`, and owns them: an edit to either is reverted on the next upgrade. It creates them only when the API server serves the `Tier` kind, so apply `charts/kube-agents/crds/` before a hand `helm upgrade`, as `upgrade.sh` does.
 
 **Who may write tiers.** A tier is authority, so only cluster administrators should write one. No agent ServiceAccount gets a verb on `tiers`. The operator reads them and writes their status, and nothing in the install aggregates `tiers` into the `admin` or `edit` roles, so a namespace admin doesn't get them by default. The operator reports each tier it has read with an `Accepted` condition. It looks for the `Tier` kind once, at startup: if the CRD isn't installed or its role can't read tiers, it skips the Tier controller and the Tier watch, and keeps running everything else until it restarts. Its tiers file is then an empty list, so the built-in tiers serve.
+
+While the operator can't read tiers, the two tier-permission ConfigMaps and the `TierPermissionsRendered` condition stay as last rendered.
 
 ## Mapping people to a tier
 

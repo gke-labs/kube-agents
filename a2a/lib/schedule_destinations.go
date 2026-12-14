@@ -27,8 +27,9 @@ const (
 	ScheduleDestinationsFileName = "destinations.json"
 	// ScheduleDestinationKeySlack, ScheduleDestinationKeyGchat and
 	// ScheduleDestinationKeyTeams are an entry's platform keys, spelled as
-	// the design spells the fields of a spec.schedules.destinations entry,
-	// a list the PlatformAgent does not have yet.
+	// the fields of an entry of the PlatformAgent's
+	// spec.schedules.destinations are (the operator's
+	// scheduleDestinationKey*).
 	ScheduleDestinationKeySlack = "slack"
 	ScheduleDestinationKeyGchat = "googleChat"
 	ScheduleDestinationKeyTeams = "teams"
