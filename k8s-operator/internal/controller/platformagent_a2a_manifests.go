@@ -9453,10 +9453,8 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	// The cap bucket's age raise (platformagent_a2a_cap_raise.go): drives a
 	// run the bus poll opened, and removes what a closed one left. Gated as
 	// the compact is. Best effort: it returns no error.
-	if a2aKVCompactWanted(agent, state.done) {
-		if d := r.reconcileA2ACapRaise(ctx, agent, a2aKVCompactClock()); d > 0 && (state.kvCompactRequeue <= 0 || d < state.kvCompactRequeue) {
-			state.kvCompactRequeue = d
-		}
+	if d := r.reconcileA2ACapRaise(ctx, agent, a2aKVCompactClock(), a2aKVCompactWanted(agent, state.done)); d > 0 && (state.kvCompactRequeue <= 0 || d < state.kvCompactRequeue) {
+		state.kvCompactRequeue = d
 	}
 
 	// Identity before workload: the gateway pod must not start before the

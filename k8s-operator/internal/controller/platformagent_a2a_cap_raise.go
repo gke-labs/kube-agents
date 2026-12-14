@@ -96,6 +96,9 @@ const (
 	capRaiseOutcomeFailed   = "failed"
 	capRaiseOutcomeExpired  = "expired"
 	capRaiseOutcomeForeign  = "foreign"
+	// capRaiseOutcomeHeld closes a run whose Job wasn't created before the
+	// provision Job stopped being complete or a bus migration began.
+	capRaiseOutcomeHeld = "held"
 )
 
 // capRaiseRunIDPattern is a run ID the operator writes.
@@ -257,6 +260,11 @@ func (r *PlatformAgentReconciler) writeCapRaiseRecord(ctx context.Context, agent
 // live; none on any doubt. Only the run record, read from the API server,
 // opens one: nothing on the PlatformAgent does.
 func (r *PlatformAgentReconciler) capRaiseIdentities(ctx context.Context, agent *agentv1alpha1.PlatformAgent, now time.Time) []a2aIdentity {
+	// A bus migration that holds the provision Job holds the raise too: its
+	// run is closed (reconcileA2ACapRaise), and serves no principal meanwhile.
+	if busMigrationHoldsProvision(agent) {
+		return nil
+	}
 	rec, _, ok, err := r.readCapRaiseRecord(ctx, agent)
 	if err != nil {
 		logf.FromContext(ctx).Error(err, "could not read the cap bucket's raise record; the identity map carries no raise principal this pass")
@@ -369,10 +377,16 @@ func buildCapRaiseJob(agent *agentv1alpha1.PlatformAgent, a capRaiseAttempt) *ba
 // reconcile has to come back (0 when no run is open). Best effort: an error
 // is logged and the next pass tries again.
 //
+// It runs on every pass, so a run is always closed and its workloads
+// removed. mayStart is whether this pass may create the run's Job: the
+// provision Job is complete and no bus migration holds it. A run whose Job
+// doesn't exist yet when mayStart is false closes as held; one whose Job
+// exists is driven to its end.
+//
 // Every cap-raise ServiceAccount and Job this agent controls that is not the
 // open run's is deleted, so one left by a run an older operator didn't close
 // goes on the next pass.
-func (r *PlatformAgentReconciler) reconcileA2ACapRaise(ctx context.Context, agent *agentv1alpha1.PlatformAgent, now time.Time) time.Duration {
+func (r *PlatformAgentReconciler) reconcileA2ACapRaise(ctx context.Context, agent *agentv1alpha1.PlatformAgent, now time.Time, mayStart bool) time.Duration {
 	log := logf.FromContext(ctx)
 	rec, cm, ok, err := r.readCapRaiseRecord(ctx, agent)
 	if err != nil {
@@ -410,6 +424,15 @@ func (r *PlatformAgentReconciler) reconcileA2ACapRaise(ctx context.Context, agen
 		return closeRun(capRaiseOutcomeExpired)
 	}
 	name := keep
+	if !mayStart {
+		switch err := r.a2aReader().Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: name}, &batchv1.Job{}); {
+		case apierrors.IsNotFound(err):
+			return closeRun(capRaiseOutcomeHeld)
+		case err != nil:
+			log.Error(err, "could not read the cap bucket raise's Job; trying again next pass")
+			return capRaiseRecheck
+		}
+	}
 	sa := &corev1.ServiceAccount{}
 	switch err := r.a2aReader().Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: name}, sa); {
 	case err == nil && !metav1.IsControlledBy(sa, agent):

@@ -137,7 +137,7 @@ func TestACapRaiseRunOpensRunsAndCleansUp(t *testing.T) {
 			if len(ids) != 1 || ids[0].user != "cap-raise-20261210-120000" {
 				t.Fatalf("principals for an open run: %+v", ids)
 			}
-			if d := r.reconcileA2ACapRaise(ctx, agent, now); d != capRaiseRecheck {
+			if d := r.reconcileA2ACapRaise(ctx, agent, now, true); d != capRaiseRecheck {
 				t.Errorf("requeue %v while the run is open, want %v", d, capRaiseRecheck)
 			}
 			jobs, sas := capRaiseJobs(t, cl), capRaiseSAs(t, cl)
@@ -160,7 +160,7 @@ func TestACapRaiseRunOpensRunsAndCleansUp(t *testing.T) {
 			}
 
 			setCapRaiseJobStatus(t, cl, outcome)
-			if d := r.reconcileA2ACapRaise(ctx, agent, now.Add(time.Minute)); d != 0 {
+			if d := r.reconcileA2ACapRaise(ctx, agent, now.Add(time.Minute), true); d != 0 {
 				t.Errorf("requeue %v after the Job finished, want 0", d)
 			}
 			if jobs, sas := capRaiseJobs(t, cl), capRaiseSAs(t, cl); len(jobs) != 0 || len(sas) != 0 {
@@ -186,12 +186,12 @@ func TestACapRaiseRunPastItsWindowCloses(t *testing.T) {
 	if err := r.openCapRaise(ctx, agent, capRaiseTestTarget, capRaiseTestNow); err != nil {
 		t.Fatal(err)
 	}
-	r.reconcileA2ACapRaise(ctx, agent, capRaiseTestNow.Add(time.Second))
+	r.reconcileA2ACapRaise(ctx, agent, capRaiseTestNow.Add(time.Second), true)
 	end := capRaiseTestNow.Add(capRaiseWindow)
 	if ids := r.capRaiseIdentities(ctx, agent, end); ids != nil {
 		t.Errorf("a principal at the window's end: %+v", ids)
 	}
-	if d := r.reconcileA2ACapRaise(ctx, agent, end); d != 0 {
+	if d := r.reconcileA2ACapRaise(ctx, agent, end, true); d != 0 {
 		t.Errorf("requeue %v, want 0", d)
 	}
 	if jobs, sas := capRaiseJobs(t, cl), capRaiseSAs(t, cl); len(jobs) != 0 || len(sas) != 0 {
@@ -216,7 +216,7 @@ func TestCapRaiseRunsAreRateLimited(t *testing.T) {
 	}
 	closeOpen := func(at time.Time) {
 		t.Helper()
-		r.reconcileA2ACapRaise(ctx, agent, at.Add(capRaiseWindow))
+		r.reconcileA2ACapRaise(ctx, agent, at.Add(capRaiseWindow), true)
 	}
 	if n := open(capRaiseTestNow); n != 1 {
 		t.Fatalf("%d runs, want 1", n)
@@ -336,7 +336,7 @@ func TestALeftoverCapRaiseWorkloadIsRemoved(t *testing.T) {
 	}
 	foreign := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "someone-elses", Namespace: agent.Namespace, Labels: a2aLabels(agent, capRaiseComponent)}}
 	r, cl, live := capRaiseRig(t, job, sa, foreign)
-	if d := r.reconcileA2ACapRaise(context.Background(), live, capRaiseTestNow); d != 0 {
+	if d := r.reconcileA2ACapRaise(context.Background(), live, capRaiseTestNow, true); d != 0 {
 		t.Errorf("requeue %v with no run open, want 0", d)
 	}
 	if jobs := capRaiseJobs(t, cl); len(jobs) != 0 {
@@ -357,7 +357,7 @@ func TestAForeignServiceAccountClosesTheCapRaiseRun(t *testing.T) {
 	if err := r.openCapRaise(ctx, live, capRaiseTestTarget, capRaiseTestNow); err != nil {
 		t.Fatal(err)
 	}
-	r.reconcileA2ACapRaise(ctx, live, capRaiseTestNow.Add(time.Second))
+	r.reconcileA2ACapRaise(ctx, live, capRaiseTestNow.Add(time.Second), true)
 	if jobs := capRaiseJobs(t, cl); len(jobs) != 0 {
 		t.Errorf("%d Jobs on a foreign ServiceAccount, want none", len(jobs))
 	}
@@ -449,7 +449,7 @@ func TestALateCapRaiseRunCreatesNoJob(t *testing.T) {
 		t.Fatal(err)
 	}
 	late := capRaiseTestNow.Add(capRaiseWindow - capRaiseJobDeadline + time.Second)
-	r.reconcileA2ACapRaise(ctx, agent, late)
+	r.reconcileA2ACapRaise(ctx, agent, late, true)
 	if jobs := capRaiseJobs(t, cl); len(jobs) != 0 {
 		t.Errorf("%d Jobs created %s before the window's end, want none", len(jobs), capRaiseJobDeadline-time.Second)
 	}
@@ -469,5 +469,100 @@ func TestTheCapRaiseImageOverride(t *testing.T) {
 	job := buildCapRaiseJob(a2aTestAgent(), capRaiseAttempt{RunID: "20261210-120000", TargetSeconds: 604800})
 	if got := job.Spec.Template.Spec.Containers[0].Image; got != "registry.example/k8s-operator:dev" {
 		t.Errorf("set: the Job runs %q", got)
+	}
+}
+
+// A pass that may not start the run's Job (the provision Job isn't complete,
+// or a bus migration holds it) still drives the run: one with no Job yet
+// closes as held, and one whose Job exists is closed when it finishes and its
+// workloads removed.
+func TestACapRaiseRunIsDrivenWhileItsJobMayNotStart(t *testing.T) {
+	t.Run("no Job yet", func(t *testing.T) {
+		r, cl, agent := capRaiseRig(t)
+		ctx := context.Background()
+		if err := r.openCapRaise(ctx, agent, capRaiseTestTarget, capRaiseTestNow); err != nil {
+			t.Fatal(err)
+		}
+		now := capRaiseTestNow.Add(time.Second)
+		if d := r.reconcileA2ACapRaise(ctx, agent, now, false); d != 0 {
+			t.Errorf("requeue %v, want 0", d)
+		}
+		if jobs, sas := capRaiseJobs(t, cl), capRaiseSAs(t, cl); len(jobs) != 0 || len(sas) != 0 {
+			t.Errorf("%d Jobs, %d ServiceAccounts, want none", len(jobs), len(sas))
+		}
+		if rec := capRaiseRecordOf(t, r, agent); rec.open() != nil || rec.Attempts[0].Outcome != capRaiseOutcomeHeld {
+			t.Errorf("record %+v, want the run closed held", rec)
+		}
+		if ids := r.capRaiseIdentities(ctx, agent, now); ids != nil {
+			t.Errorf("a principal after the run closed held: %+v", ids)
+		}
+	})
+	t.Run("Job running", func(t *testing.T) {
+		r, cl, agent := capRaiseRig(t)
+		ctx := context.Background()
+		if err := r.openCapRaise(ctx, agent, capRaiseTestTarget, capRaiseTestNow); err != nil {
+			t.Fatal(err)
+		}
+		now := capRaiseTestNow.Add(time.Second)
+		r.reconcileA2ACapRaise(ctx, agent, now, true)
+		if d := r.reconcileA2ACapRaise(ctx, agent, now.Add(time.Second), false); d != capRaiseRecheck {
+			t.Errorf("requeue %v while its Job runs, want %v", d, capRaiseRecheck)
+		}
+		if jobs := capRaiseJobs(t, cl); len(jobs) != 1 {
+			t.Fatalf("%d Jobs while it runs, want 1", len(jobs))
+		}
+		setCapRaiseJobStatus(t, cl, batchv1.JobComplete)
+		if d := r.reconcileA2ACapRaise(ctx, agent, now.Add(time.Minute), false); d != 0 {
+			t.Errorf("requeue %v after its Job finished, want 0", d)
+		}
+		if jobs, sas := capRaiseJobs(t, cl), capRaiseSAs(t, cl); len(jobs) != 0 || len(sas) != 0 {
+			t.Errorf("after the run: %d Jobs, %d ServiceAccounts, want none", len(jobs), len(sas))
+		}
+		if rec := capRaiseRecordOf(t, r, agent); rec.open() != nil || rec.Attempts[0].Outcome != capRaiseOutcomeComplete {
+			t.Errorf("record %+v, want the run closed complete", rec)
+		}
+	})
+}
+
+// A bus migration that holds the provision Job serves no raise principal,
+// even for an open, live run.
+func TestABusMigrationServesNoCapRaisePrincipal(t *testing.T) {
+	r, _, agent := capRaiseRig(t)
+	ctx := context.Background()
+	if err := r.openCapRaise(ctx, agent, capRaiseTestTarget, capRaiseTestNow); err != nil {
+		t.Fatal(err)
+	}
+	now := capRaiseTestNow.Add(time.Second)
+	if ids := r.capRaiseIdentities(ctx, agent, now); len(ids) != 1 {
+		t.Fatalf("precondition: %d principals for an open run, want 1", len(ids))
+	}
+	agent.Status.BusMigration = &agentv1alpha1.BusMigrationStatus{
+		Leg: string(busMigrationShrink), RunID: "1-1", Phase: string(busMigrationPinning),
+		Deadline: metav1.NewTime(now.Add(time.Hour)),
+	}
+	if !busMigrationHoldsProvision(agent) {
+		t.Fatal("precondition: the migration does not hold provisioning")
+	}
+	if ids := r.capRaiseIdentities(ctx, agent, now); ids != nil {
+		t.Errorf("a raise principal during a bus migration: %+v", ids)
+	}
+}
+
+// The bus poll opens no run while the provision Job has failed: the
+// reconcile wouldn't create its Job.
+func TestTheBusPollOpensNoCapRaiseOnAFailedProvisionJob(t *testing.T) {
+	agent := busStreamsAgent(1)
+	rig := newBusStreamsRig(t, 1, busStreamsJob(agent, busStreamsTestNow.Add(-time.Hour), batchv1.JobFailed))
+	rig.poller.r.busStreamState = func(context.Context, *agentv1alpha1.PlatformAgent) (map[string]a2aBusStream, error) {
+		return map[string]a2aBusStream{a2aTasksStream: {}, "KV_" + a2aCapBucket: {}}, nil
+	}
+	rig.serve(1, a2aProvisionedStreams...)
+	rig.poll()
+	rec, _, ok, err := rig.poller.r.readCapRaiseRecord(context.Background(), rig.agent())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok && rec.open() != nil {
+		t.Errorf("a run opened on a failed provision Job: %+v", rec)
 	}
 }

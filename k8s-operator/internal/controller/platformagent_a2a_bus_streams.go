@@ -664,10 +664,11 @@ func (p *BusStreamPoller) pollAgent(ctx context.Context, agent *agentv1alpha1.Pl
 		streak.missing, streak.misses, streak.unknown, streak.tasksMisses = nil, 0, 0, 0
 		return nil
 	}
-	// The cap bucket's age raise, on a settled, provisioned bus no migration
-	// holds, with or without the exporter (pollCapBucketAge).
+	// The cap bucket's age raise, on a settled bus whose provision Job is
+	// complete and that no migration holds, with or without the exporter
+	// (pollCapBucketAge): the reconcile creates the run's Job only then.
 	capBucket := &capBucketView{}
-	if !migrating {
+	if !migrating && jobState == busJobComplete {
 		p.pollCapBucketAge(ctx, agent, capBucket)
 	}
 	if exporterOmitted {
