@@ -935,7 +935,7 @@ leaves the record as it was:
    the dispatcher as its delegate, because the dispatcher is the one verifier caller for a
    profile task. The tier is the authors' (the requester, the thread's writers and the task's
    steer authors), each mapped by the PlatformAgent's `spec.tiers.membership` or else `read`;
-   authors at different tiers are refused, and so is a tier that isn't loaded and interactive,
+   authors at different tiers are refused (with `A2A_TIER_IDENTITY=true`, a session turn too, #9519), and so is a tier that isn't loaded and interactive,
    or one wider than the gateway's own authority tier besides `profile.run` (#3659). The
    console is `read`, and a requester with no identity is refused. The one path that mints
    `unattended` is the trigger ingress (`trigger_ingress.go`, scheduling-on-profiles.md §3), which

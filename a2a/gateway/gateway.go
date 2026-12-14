@@ -4407,6 +4407,13 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		addressee = ts.Addressee
 	}
 	ownSession := rec.BusSession != "" && addressee == rec.BusSession
+	// A session thread runs at one tier once tiers have their own identities
+	// (sessionTierRefusal): refused before anything is minted or published.
+	if notice := g.sessionTierRefusal(rec, ts, ownSession); notice != "" {
+		g.log.Info("session turn refused: the thread's authors are at different tiers", "conversation", rec.Key)
+		g.post(rec.Key, notice)
+		return "", false
+	}
 	// correlationId is minted here and nowhere else — the originating user
 	// interaction (payload spec field rule). A turn opened on another
 	// turn's behalf carries that turn's instead.
