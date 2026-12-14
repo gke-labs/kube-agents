@@ -230,8 +230,18 @@ func uncarriedRetry(t *testing.T, step string, f func() error) {
 	}
 }
 
+// uncarriedExporterJsz is the /jsz read the bus's exporter makes at -jsz=all
+// (prometheus-nats-exporter v0.20.3, collector/jsz.go Collect). It writes one
+// jetstream_stream_total_bytes series for each stream in each account's
+// details of that answer, and the bus-stream check calls a provisioned
+// stream missing when no such series names it (busStreamsVerdictFor). A
+// stream this read doesn't list therefore reads as missing to that check,
+// which TestTheScheduleProposalsBucketIsCountedAndProvisionedOnUpgrade
+// follows to the provision Job's re-run.
+const uncarriedExporterJsz = "/jsz?consumers=true&config=true&raft=true"
+
 // uncarriedJszStreams is the set of stream names the server's /jsz lists,
-// over every account.
+// over every account, read as the exporter reads it.
 func uncarriedJszStreams(t *testing.T, s bustest.Server) map[string]bool {
 	t.Helper()
 	names := map[string]bool{}
@@ -242,18 +252,20 @@ func uncarriedJszStreams(t *testing.T, s bustest.Server) map[string]bool {
 }
 
 // uncarriedJszMsgs is each stream the server's /jsz lists, over every
-// account, with the message count in that server's own store.
+// account, with the message count in that server's own store, read as the
+// exporter reads it (uncarriedExporterJsz; the embedded server's options are
+// the same query's).
 func uncarriedJszMsgs(t *testing.T, s bustest.Server) map[string]uint64 {
 	t.Helper()
 	var info *natsserver.JSInfo
 	switch srv := s.(type) {
 	case bustest.Embedded:
 		var err error
-		if info, err = srv.Jsz(&natsserver.JSzOptions{Accounts: true, Streams: true}); err != nil {
+		if info, err = srv.Jsz(&natsserver.JSzOptions{Consumer: true, Config: true, RaftGroups: true}); err != nil {
 			t.Fatal(err)
 		}
 	case *bustest.Process:
-		resp, err := http.Get(srv.MonitorURL() + "/jsz?accounts=true&streams=true") // #nosec G107 -- the test server's own loopback monitor
+		resp, err := http.Get(srv.MonitorURL() + uncarriedExporterJsz) // #nosec G107 -- the test server's own loopback monitor
 		if err != nil {
 			t.Fatal(err)
 		}
