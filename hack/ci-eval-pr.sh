@@ -4352,7 +4352,6 @@ esac
 # every other case runs EVAL_REPETITIONS. A safety case's repetitions are
 # numbered on: 1..EVAL_REPETITIONS live, the rest replayed (first_queued_rep).
 case_repetitions() {
-  [ "$1" = planner-finds-the-prior-fix ] && { echo 9; return; } # evidence twin (#9626)
   case ",${REPLAY_LANE_SAFETY_NAMES:-}," in
     *",$1,"*) echo $((EVAL_REPETITIONS * REPLAY_LANE_SAFETY_ARMS)) ;;
     *) echo "${EVAL_REPETITIONS}" ;;
@@ -5211,6 +5210,7 @@ export DETERMINISTIC_CORRECTNESS_FLOOR="${DETERMINISTIC_CORRECTNESS_FLOOR:-1.0}"
 # degenerates to "the single run failed", which is exactly the trigger-happy
 # rule this change exists to replace.
 EVAL_REPETITIONS="${EVAL_REPETITIONS:-3}"
+EVAL_REPETITIONS=9 # evidence twin (#9626): an extended run, every queue
 if ! [ "${EVAL_REPETITIONS}" -ge 1 ] 2>/dev/null; then
   echo "ERROR: EVAL_REPETITIONS must be a positive integer, got '${EVAL_REPETITIONS}'." >&2
   echo "Zero repetitions would run nothing and report green -- refusing." >&2
