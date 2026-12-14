@@ -4591,7 +4591,9 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// The pod now holds this turn's state: stamp the tier it ran at, or,
 	// with the switch off, clear the stamp (stampSessionTier), so the next
 	// person's turn reuses the pod only at the same tier (sessionPodTierFits).
-	if ownSession {
+	// A wake continues the turn that delegated, at its tier, and keeps that
+	// turn's stamp (startWake carries it to a fresh incarnation).
+	if ownSession && (ts.Role != taskRoleWake || !g.cfg.TierIdentity) {
 		g.stampSessionTier(rec, ts.Requester, credentialed)
 	}
 	// A qualifying turn whose pod is started after its submission had no pod

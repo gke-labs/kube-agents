@@ -127,3 +127,54 @@ func TestASwitchOffTurnClearsTheStamp(t *testing.T) {
 		t.Fatalf("the switch-off turn left the stamp: %q for %q", got.SessionTier, got.SessionTierFor)
 	}
 }
+
+// A turn that carries no session turn credential (here an unattended
+// member's, a tier no person's turn runs at) has no tier to match: it
+// doesn't run on a pod a credentialed tier's turns stamped, and the fresh
+// pod it starts is stamped as uncredentialed, so a credentialed turn won't
+// reuse it either.
+func TestAnUncredentialedTurnDoesntReuseATierStampedPod(t *testing.T) {
+	t.Parallel()
+	c := startCredRig(t, tierSwitchOnWithReuse)
+	c.g.tierMembers = map[TaskRequester]capability.Tier{{Backend: rigRequester.Backend, Subject: rigRequester.Subject}: capability.TierUnattended}
+	rec := c.reusablePodThread(t, "discord:g1/t-stamp-uncred", "chat-otter-0207", string(capability.TierRead))
+	got, deletes := c.turnFromTheRig(t, rec)
+	wantFreshPod(t, rec, got, deletes)
+	if got.SessionTier != sessionTierUncredentialed || got.SessionTierFor != got.BusSession {
+		t.Fatalf("the fresh pod's stamp is %q for %q, want %q for %q", got.SessionTier, got.SessionTierFor, sessionTierUncredentialed, got.BusSession)
+	}
+}
+
+// The reverse: a credentialed turn doesn't reuse a pod an uncredentialed
+// turn's state is on.
+func TestACredentialedTurnDoesntReuseAnUncredentialedPod(t *testing.T) {
+	t.Parallel()
+	c := startCredRig(t, tierSwitchOnWithReuse)
+	rec := c.reusablePodThread(t, "discord:g1/t-stamp-uncred-rev", "chat-otter-0208", sessionTierUncredentialed)
+	got, deletes := c.turnFromTheRig(t, rec)
+	wantFreshPod(t, rec, got, deletes)
+}
+
+// A wake continues the turn that delegated, at that turn's tier, and
+// carries no person of its own: on a fresh incarnation it carries the
+// parent incarnation's stamp over, as it does the author set, so the next
+// person's turn at that tier reuses the wake's pod.
+func TestAWakeOnAFreshPodCarriesTheStampOver(t *testing.T) {
+	t.Parallel()
+	c := startCredRig(t, func(cfg *Config) { cfg.TierIdentity = true })
+	rec := c.liveSessionRecord(t, "discord:g1/t-stamp-wake", "chat-otter-0209")
+	rec.SessionTier, rec.SessionTierFor = string(capability.TierRead), rec.BusSession
+	requester := TaskRequester{Backend: rigRequester.Backend, Subject: rigRequester.Subject}
+	parent := TaskRef{ID: "task-parent", Requester: &requester, Addressee: rec.BusSession}
+	child := TaskRef{ID: "task-child", Requester: &requester}
+	authority := Authority{Via: &AuthorityVia{TaskID: child.ID, Session: parent.Addressee}}
+	if ok, why := c.g.startWake(context.Background(), rec, child, parent, authority, TaskRef{}, "the child's result", false, c.g.log); !ok {
+		t.Fatalf("the wake didn't start: %s", why)
+	}
+	if rec.BusSession == "chat-otter-0209" {
+		t.Fatal("the wake reused the pod; this test needs a fresh incarnation")
+	}
+	if rec.SessionTier != string(capability.TierRead) || rec.SessionTierFor != rec.BusSession {
+		t.Fatalf("the wake's pod is stamped %q for %q, want %q for %q", rec.SessionTier, rec.SessionTierFor, capability.TierRead, rec.BusSession)
+	}
+}
