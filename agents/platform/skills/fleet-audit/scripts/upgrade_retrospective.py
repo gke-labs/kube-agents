@@ -7804,18 +7804,36 @@ def parse_slice(text: str, target: str) -> dict:
     lines = [line.strip()[len(STATE_SLICE_PREFIX):] for line in text.splitlines() if line.strip().startswith(STATE_SLICE_PREFIX)]
     if len(lines) != 1:
         raise ValueError(f"the slice text holds {len(lines)} slices, not one")
-    state = json.loads(lines[0])
+    try:
+        state = json.loads(lines[0])
+    except RecursionError:
+        raise ValueError("the slice is nested too deeply to read") from None
     if not isinstance(state, dict) or set(state) != {"kind", "target", "ledger", "guards", "flags"} or state["kind"] != STATE_SLICE_KIND:
         raise ValueError("the slice is not a state slice")
     if state["target"] != target:
         raise ValueError(f"the slice is for {state['target']}, not {target}")
-    clusters = (state["ledger"] or {}).get("clusters")
+    # The collector writes both as objects (state_slice); the child's run
+    # reads them as such, so anything else is refused here, not there.
+    ledger = state["ledger"]
+    if not isinstance(ledger, dict):
+        raise ValueError("the slice's ledger is not a ledger")
+    clusters = ledger.get("clusters")
     if not isinstance(clusters, dict) or set(clusters) - {target}:
         raise ValueError("the slice's ledger names another cluster")
-    if any(g.get("cluster") != target for g in (state["guards"] or {}).get("guards") or []):
+    guards = state["guards"]
+    if not isinstance(guards, dict):
+        raise ValueError("the slice's guards are not a guard file")
+    entries = guards.get("guards")
+    if not isinstance(entries, list) or not all(isinstance(g, dict) for g in entries):
+        raise ValueError("the slice's guards are not a list of guards")
+    if any(g.get("cluster") != target for g in entries):
         raise ValueError("the slice's guards name another cluster")
     if not isinstance(state["flags"], dict) or set(state["flags"]) != {"full", "since"}:
         raise ValueError("the slice's flags are not a run's")
+    try:
+        _canonical(state)  # the child digests what it accepts
+    except RecursionError:
+        raise ValueError("the slice is nested too deeply to read") from None
     return state
 
 

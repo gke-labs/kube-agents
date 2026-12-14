@@ -2,6 +2,7 @@ package answerscrub
 
 import (
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
@@ -1427,7 +1428,20 @@ func ScrubInline(s string) string {
 	if s == "" || s == Redacted {
 		return s
 	}
-	return scrubInlineTo(s, nil)
+	return scrubJoinedJWTsLast(scrubInlineTo(s, nil), jwtJoinedParts(s))
+}
+
+// scrubJoinedJWTsLast redacts the joined JWT parts left in out, a scrub's
+// output (redactJWTJoinedParts). Where that changes out, the rules read it
+// once more, then the parts again: a marker where a part stood can make a
+// rule take the value beside it, and a second scrub must change nothing.
+// The rules only add markers, so this takes nothing back.
+func scrubJoinedJWTsLast(out string, parts []string) string {
+	next := redactJWTJoinedParts(out, parts)
+	if next == out {
+		return out
+	}
+	return redactJWTJoinedParts(scrubInlineTo(next, nil), parts)
 }
 
 // scrubInlineTo is ScrubInline, handing the values it redacts to sink as
@@ -3495,4 +3509,178 @@ func findUnescapedEscapedQuote(s string, q byte) int {
 		}
 	}
 	return -1
+}
+
+var (
+	// jwtAtPattern is the JWT alternative of inlineTokenValuePattern,
+	// anchored, its three parts as groups.
+	jwtAtPattern = regexp.MustCompile(`^(eyJ[A-Za-z0-9_-]{10,})\.([A-Za-z0-9_-]{10,})\.([A-Za-z0-9_-]{5,})`)
+	// jwtFirstPartPattern is a JWT's first part from its start.
+	jwtFirstPartPattern = regexp.MustCompile(`^eyJ[A-Za-z0-9_-]*`)
+)
+
+const (
+	// jwtPrefix is how a JWT's first part starts.
+	jwtPrefix = "eyJ"
+	// jwtPartMinWhole is the shortest joined JWT part redacted wherever it
+	// stands in the output: a last part may be as short as 5 bytes, which an
+	// ordinary word can hold. A shorter part is still taken into a marker it
+	// stands against (redactPartPiecesAtMarkers).
+	jwtPartMinWhole = 8
+)
+
+// jwtJoinedParts returns the three parts of every JWT joined onto a match
+// of token-prefix. Read match by match as token-prefix reads s, a JWT
+// match's last part, or another token's body, takes in a later JWT's start
+// and first part up to the next ".", so token-prefix's mask ends there and
+// leaves that JWT's later parts. For each match, every JWT that starts
+// inside it (in a JWT match, inside its last part), or inside a joined
+// JWT's middle or last part, and runs on past the end so far is joined; the
+// end moves out each time. A start that does
+// not reach past the end skips the rest of its first part: every later
+// start there reaches the same "." with a shorter first part. Each start is
+// read once, in time linear in what is read.
+func jwtJoinedParts(s string) []string {
+	if !strings.Contains(s, jwtPrefix) {
+		return nil
+	}
+	var parts []string
+	// chainEnd is where the last chain's mask ended, and read is how far its
+	// starts were read: a match inside that chain carries it on from there,
+	// so each start is read once.
+	chainEnd, read := 0, 0
+	for pos := 0; pos < len(s); {
+		m := inlineTokenValuePattern.FindStringIndex(s[pos:])
+		if m == nil {
+			break
+		}
+		lo, hi := pos+m[0], pos+m[1]
+		if strings.Contains(s[lo+1:hi], jwtPrefix) || strings.HasPrefix(s[lo:hi], jwtPrefix) {
+			end := hi
+			// A JWT match's own first and middle parts are its own; any other
+			// token's alphabet can take in a JWT's start anywhere after its
+			// first byte.
+			at := lo + 1
+			if strings.HasPrefix(s[lo:hi], jwtPrefix) {
+				at = lo + strings.LastIndexByte(s[lo:hi], '.') + 1
+			}
+			if lo < chainEnd {
+				end, at = max(end, chainEnd), max(at, read)
+			}
+			for at < end {
+				i := strings.Index(s[at:end], jwtPrefix)
+				if i < 0 {
+					break
+				}
+				at += i
+				if g := jwtAtPattern.FindStringSubmatchIndex(s[at:]); g != nil && at+g[1] > end {
+					parts = append(parts, s[at+g[2]:at+g[3]], s[at+g[4]:at+g[5]], s[at+g[6]:at+g[7]])
+					end = at + g[1]
+				}
+				at += jwtFirstPartPattern.FindStringIndex(s[at:])[1]
+			}
+			chainEnd, read = end, max(at, end)
+		}
+		pos = hi
+	}
+	return parts
+}
+
+// redactJWTJoinedParts replaces each of parts (jwtJoinedParts) left in s
+// with the marker, longest first at each position. A part the rules split
+// (a token inside it, or one starting in it, redacted) leaves pieces by a
+// marker: a run of JWT bytes that ends at a marker and starts a part, or
+// starts at one and ends a part, is taken into that marker too. It runs on
+// a scrub's output, after every rule, so it only adds markers: whatever a
+// rule read and redacted stays as it was.
+func redactJWTJoinedParts(s string, parts []string) string {
+	if len(parts) == 0 {
+		return s
+	}
+	whole := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if len(p) >= jwtPartMinWhole {
+			whole = append(whole, p)
+		}
+	}
+	trie := newValueTrie(whole)
+	var sb strings.Builder
+	// Text between markers is read on its own, so a part that is also a
+	// piece of the marker's own word never cuts a marker apart.
+	for rest := s; rest != ""; {
+		seg, tail, found := strings.Cut(rest, Redacted)
+		last := 0
+		trie.eachMatch(seg, func(start, end int) {
+			sb.WriteString(seg[last:start])
+			sb.WriteString(Redacted)
+			last = end
+		})
+		sb.WriteString(seg[last:])
+		if found {
+			sb.WriteString(Redacted)
+		}
+		rest = tail
+	}
+	return redactPartPiecesAtMarkers(sb.String(), parts)
+}
+
+// redactPartPiecesAtMarkers takes into each marker in s the run of JWT
+// bytes (jwtPartByte) before it when the run starts one of parts, and the
+// run after it when the run ends one.
+func redactPartPiecesAtMarkers(s string, parts []string) string {
+	if !strings.Contains(s, Redacted) {
+		return s
+	}
+	heads := newValueTrie(parts)
+	rev := make([]string, len(parts))
+	for i, p := range parts {
+		rev[i] = reverseString(p)
+	}
+	tails := newValueTrie(rev)
+	var sb strings.Builder
+	last := 0
+	for i := 0; i < len(s); {
+		j := strings.Index(s[i:], Redacted)
+		if j < 0 {
+			break
+		}
+		at := i + j
+		from := at
+		for from > last && jwtPartByte(s[from-1]) {
+			from--
+		}
+		if from < at && heads.hasPrefix(s[from:at]) {
+			sb.WriteString(s[last:from])
+		} else {
+			sb.WriteString(s[last:at])
+		}
+		after := at + len(Redacted)
+		sb.WriteString(Redacted)
+		to := after
+		for to < len(s) && jwtPartByte(s[to]) {
+			to++
+		}
+		last = after
+		if to > after && tails.hasPrefix(reverseString(s[after:to])) {
+			last = to
+		}
+		i = last
+	}
+	if last == 0 {
+		return s
+	}
+	sb.WriteString(s[last:])
+	return sb.String()
+}
+
+// jwtPartByte says whether c can stand in a JWT part.
+func jwtPartByte(c byte) bool {
+	return c|0x20 >= 'a' && c|0x20 <= 'z' || c >= '0' && c <= '9' || c == '_' || c == '-'
+}
+
+// reverseString returns s with its bytes in reverse order.
+func reverseString(s string) string {
+	b := []byte(s)
+	slices.Reverse(b)
+	return string(b)
 }
