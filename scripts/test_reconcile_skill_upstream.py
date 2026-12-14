@@ -82,6 +82,8 @@ class FakeGitHub:
         self.refuse = {}
         # [(method, path, error)]: GitHub does the request one time, and the client gets the error.
         self.lose_answer = []
+        # [(method, path, error)]: GitHub does the request one time, and response.read() raises the error.
+        self.fail_read = []
         # [(method, path, error)]: the client gets the error one time, and GitHub does nothing.
         self.fail_first = []
         self.calls = []
@@ -124,6 +126,13 @@ class FakeGitHub:
                 del self.fail_first[index]
                 raise error
         answer = self._do(request, method, url, query, payload)
+        for index, (read_method, read_path, error) in enumerate(self.fail_read):
+            if (read_method, read_path) == (method, url.path):
+                del self.fail_read[index]
+                return mock.MagicMock(
+                    __enter__=mock.Mock(return_value=mock.Mock(read=mock.Mock(side_effect=error))),
+                    __exit__=mock.Mock(return_value=False),
+                )
         for index, (lost_method, lost_path, error) in enumerate(self.lose_answer):
             if (lost_method, lost_path) == (method, url.path):
                 del self.lose_answer[index]
@@ -620,6 +629,26 @@ class CreateTest(ReconcileCase):
                 with self.assertRaises(type(error)):
                     self.run_script()
                 # GitHub made the issue. The script sent the request one time and stopped the run.
+                self.assertEqual(len(self.github.issues), 1)
+                self.assertEqual(self.github.calls.count(self.ISSUES), 1)
+                code, out = self.run_script()
+                self.assertEqual(code, 0)
+                self.assertIn(f"tracked  {path} (#1 is open)", out)
+                self.assertEqual(len(self.github.issues), 2)
+
+    def test_a_dropped_read_during_create_issue_does_not_open_a_second_issue(self):
+        for error in (
+            http.client.IncompleteRead(b"partial"),
+            http.client.RemoteDisconnected("Remote end closed connection without response"),
+            ConnectionResetError("Connection reset by peer"),
+        ):
+            with self.subTest(error=error):
+                self.github = FakeGitHub()
+                path = self.patch("gke-a", "0001-x.patch", "upstream carries the fix")
+                self.patch("gke-b", "0001-y.patch", "upstream carries the fix")
+                self.github.fail_read.append((*self.ISSUES, error))
+                with self.assertRaises(type(error)):
+                    self.run_script()
                 self.assertEqual(len(self.github.issues), 1)
                 self.assertEqual(self.github.calls.count(self.ISSUES), 1)
                 code, out = self.run_script()

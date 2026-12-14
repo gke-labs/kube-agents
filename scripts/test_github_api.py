@@ -19,8 +19,9 @@ import github_api
 
 def _response(raw):
     """What `urlopen` returns: a context manager yielding something with `read`."""
+    read = mock.Mock(side_effect=raw) if isinstance(raw, Exception) else (lambda: raw)
     return mock.MagicMock(
-        __enter__=mock.Mock(return_value=mock.Mock(read=lambda: raw)),
+        __enter__=mock.Mock(return_value=mock.Mock(read=read)),
         __exit__=mock.Mock(return_value=False),
     )
 
@@ -40,6 +41,8 @@ class GitHubAPITest(unittest.TestCase):
                 outcome = responses[-1]
             if isinstance(outcome, Exception):
                 raise outcome
+            if hasattr(outcome, "__enter__"):
+                return outcome
             if isinstance(outcome, bytes):
                 return _response(outcome)
             return _response(json.dumps(outcome).encode())
@@ -203,6 +206,15 @@ class GitHubAPITest(unittest.TestCase):
                 self.assertEqual(len(calls), 2)
 
                 api, calls = self._api([dropped] * github_api.REQUEST_ATTEMPTS)
+                with self.assertRaises(type(dropped)):
+                    api.get("/test")
+                self.assertEqual(len(calls), github_api.REQUEST_ATTEMPTS)
+
+                api, calls = self._api([_response(dropped), {"status": "ok"}])
+                self.assertEqual(api.get("/test"), {"status": "ok"})
+                self.assertEqual(len(calls), 2)
+
+                api, calls = self._api([_response(dropped)] * github_api.REQUEST_ATTEMPTS)
                 with self.assertRaises(type(dropped)):
                     api.get("/test")
                 self.assertEqual(len(calls), github_api.REQUEST_ATTEMPTS)
