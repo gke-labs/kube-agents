@@ -160,5 +160,17 @@
     "label": "\u200f//good.example/x",
     "dest": "https://evil.example/y",
     "misnames": true
+  },
+  {
+    "name": "Arabic letter mark beside a reversed URL",
+    "label": "\u061cmoc.elgoog//:sptth",
+    "dest": "https://evil.example/y",
+    "misnames": true
+  },
+  {
+    "name": "Arabic letter mark in prose",
+    "label": "\u061c\u062a\u0642\u0631\u064a\u0631 for good.example",
+    "dest": "https://evil.example/y",
+    "misnames": false
   }
 ]

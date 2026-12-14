@@ -32,6 +32,9 @@
 # are held to the names and labels it renders, bindings to its own roles.
 # And templates/teambinding-admission-policy.yaml: only a principal that
 # teamBindingPrincipals names may create or change a TeamBinding.
+# And templates/tier-permissions-admission-policy.yaml: setting, changing or removing a
+# Tier's spec.permissions, or deleting a Tier that has them, needs the escalate verb on
+# clusterroles.
 #
 # What the policies do and do not enforce is in the header of
 # templates/agent-rbac-admission-policy.yaml. Read it before relying on them:
@@ -1665,8 +1668,8 @@ platformAgent:
       # profiles sizes AgentProfile work: ceiling is the most
       # profile tasks running at once across every profile (default: maxInProgress,
       # 6 unless set), childReserve the share of it kept for child tasks (default
-      # max(1, ceil(ceiling/3)); with the interactive reserve, trimmed to leave a
-      # free slot, so ceilings 1, 2 and 4 warn), and warmReplicas the warm workers kept per
+      # max(1, ceil(ceiling/3)); with the interactive reserve, max(1, ceiling/3
+      # rounded), trimmed to leave a free slot, so ceilings 1 and 2 warn), and warmReplicas the warm workers kept per
       # interactive (profile, tier) (default 1, or on defaultRoute: session the
       # profile's concurrency split over its interactive tiers). The <release namespace>-profiles
       # namespace's pod quota is the warm workers, a surge pod per warm pool, and
@@ -2651,6 +2654,15 @@ webConsole:
   #     requiredClaims:
   #       hd:
   #         - example.com
+  #     # The A2A gateway checks the same token when the console forwards it
+  #     # (#9208); the chart gives it this setting as the PlatformAgent's
+  #     # spec.integration.console.identityToken. Two keys are the gateway's
+  #     # alone: gatewayAudiences, an audience minted for the gateway where the
+  #     # issuer can mint one (default: audiences), and maxLifetimeSeconds, the
+  #     # longest life the gateway accepts on a token (default: an hour).
+  #     gatewayAudiences:
+  #       - kube-agents-gateway
+  #     maxLifetimeSeconds: 600
   image:
     repository: ghcr.io/gke-labs/kube-agents/web-console
     tag: "" # defaults to platformAgent.deployment.image.tag, then Chart.appVersion
@@ -2795,8 +2807,9 @@ profiles:
   # (`agents/fleet-audit/persona`). It reads no cluster itself: each cluster's
   # checks run as a delegated `cluster` task, so the cluster profile must list
   # `unattended` for a scheduled run's children. Off by default; while on, the
-  # operator runs the compliance-audit-canary, fleet-consistency-drift-canary
-  # and upgrade-retrospective-canary built-ins (shadow runs) on it.
+  # operator runs the compliance-audit-canary, ai-security-audit-canary,
+  # fleet-consistency-drift-canary and upgrade-retrospective-canary built-ins
+  # (shadow runs) on it.
   fleetAudit:
     enabled: false
     description: >-

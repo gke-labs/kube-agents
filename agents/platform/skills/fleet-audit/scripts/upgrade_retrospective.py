@@ -7754,6 +7754,82 @@ MERGE_FAILED_TEXT = "the merge could not use the children's reviews ({error}); n
 # A slice travels in a delegate task's text, which lib.DelegateTextCap holds
 # to 16 KiB with the instructions around it.
 STATE_SLICE_MAX_BYTES = 12 * 1024
+# Printed after the slice lines: the step the parent takes next, so it is the
+# last thing in the parent's context when it chooses its next tool call.
+SLICES_NEXT_STEP_PREFIX = "NEXT STEP:"
+SLICES_NEXT_STEP_FORMAT = (
+    SLICES_NEXT_STEP_PREFIX + " delegate now, before you open any skill reference or read any file. "
+    "Call the delegate tool once, with {count} cluster task(s), one for each slice line above, "
+    "each task's text the cluster-review command your instructions give with that cluster's slice line exactly as printed. "
+    "Read nothing and run nothing else until every result is in; the findings-document reference is for after the merge."
+)
+# Task files: on a worker whose delegate tool takes text_file, each child's
+# whole task text goes to a file in the worker's delegate task directory, and
+# the parent's delegate call names the file instead of carrying the slice
+# (#8843, #9058). The worker adapter names the directory in
+# DELEGATE_TASK_DIR_ENV on a delegating turn, and that is the sign: the
+# adapter and this collector ship in one image, so with it set the tool
+# reads text_file, and without it (an older adapter, or no delegate tool)
+# --slices prints slice lines as before. The prompt names both forms and
+# passes no flag, so any operator works with either image. The worker's
+# delegate tool reads the file and sends its text as the task's, so the child
+# gets the same task; the parent's call shrinks from kilobytes per cluster,
+# which it would otherwise copy token by token, to a path. The directory and
+# its rules are the worker adapter's (a2a/worker-adapter/delegatetaskfile.go):
+# only a file directly inside the directory DELEGATE_TASK_DIR_ENV names
+# (DELEGATE_TASK_DIR_DEFAULT, the adapter's default, on a pod that runs one
+# task; a sibling of it per turn on a reused pod), named by
+# DELEGATE_TASK_FILE_NAME, owned by the worker and at most DELEGATE_TEXT_CAP
+# bytes, is read.
+DELEGATE_TASK_DIR_ENV = "A2A_DELEGATE_TASK_DIR"
+DELEGATE_TASK_DIR_DEFAULT = "/scratch/delegate-tasks"
+DELEGATE_TASK_FILE_NAME = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.task\Z")
+DELEGATE_TEXT_CAP = 16 * 1024  # lib.DelegateTextCap
+# The collector's path on the worker image, as the child runs it: the canary
+# prompt's upgradeRetroCollector.
+INSTALLED_COLLECTOR = "/opt/kube-agents/scripts/fleet-audit/upgrade_retrospective.py"
+CHILD_TASK_FORMAT = (
+    "Run this command, exactly as written, with the slice line below it and the closing SLICE line:\n\n"
+    "python3 {collector} --scope-projects {project} --cluster-review {target} --slice-file - <<'SLICE'\n"
+    "{line}\n"
+    "SLICE\n\n"
+    "Return the line it prints, starting UPGRADE_RETROSPECTIVE_REVIEW, exactly as printed: unchanged, whole, on one line."
+)
+TASK_FILES_NEXT_STEP_FORMAT = (
+    SLICES_NEXT_STEP_PREFIX + " delegate now, before you open any skill reference or read any file. "
+    "Call the delegate tool once, with {count} cluster task(s), one for each line above: each task's text_file the path on that line, exactly as printed, "
+    "with no text, and its project, location and cluster parameters that line's cluster's. "
+    "Read nothing and run nothing else until every result is in; the findings-document reference is for after the merge."
+)
+# The most tasks one delegate call can carry on any install: the gateway's
+# A2A_DELEGATION_WIDTH_MAX accepts at most 10 (a2a/gateway/config.go,
+# delegationWidthBuiltMax), and a batch over the conversation's width is
+# refused whole. A run over it can't delegate in one call, so its next step
+# splits the tasks into calls of at most this many, one after another; at or
+# under it the step stays the single call.
+DELEGATE_WIDTH_BUILT_MAX = 10
+NEXT_STEP_ONE_CALL = "Call the delegate tool once, with {count} cluster task(s), "
+NEXT_STEP_SPLIT_CALLS = (
+    "Call the delegate tool {calls} times, one call after another, each waiting for its results before the next, "
+    "with at most {width} of the {count} cluster tasks in each (one call refuses more; if the tool's description "
+    "names a lower limit, use that and make more calls), in the order of the lines above, "
+)
+
+
+def next_step_text(fmt: str, count: int) -> str:
+    """The NEXT STEP line for count tasks: fmt as it is when one call can
+    carry them all, and with its single call replaced by consecutive calls
+    of at most DELEGATE_WIDTH_BUILT_MAX when it can't."""
+    text = fmt.format(count=count)
+    if count <= DELEGATE_WIDTH_BUILT_MAX:
+        return text
+    calls = -(-count // DELEGATE_WIDTH_BUILT_MAX)
+    return text.replace(NEXT_STEP_ONE_CALL.format(count=count),
+                        NEXT_STEP_SPLIT_CALLS.format(calls=calls, width=DELEGATE_WIDTH_BUILT_MAX, count=count), 1)
+
+
+TASK_TEXT_OVER_CAP_TEXT = "{target}: its task text is {size} bytes, over the delegation cap of {cap}; no task file was written for any cluster"
+TASK_DIR_UNUSABLE_TEXT = "the delegate task directory {dir} can't be used: {error}"
 REVIEW_TARGET = re.compile(r"\A[a-z][a-z0-9-]*/[a-z0-9-]+/[a-z][a-z0-9-]*\Z")
 REVIEW_CALLS = ("enumerate", "operations", "server_config", "review", "recheck", "reread_gate")
 REVIEW_KEYS = frozenset({"kind", "version", "checks_revision", "target", "slice_digest", "calls", "error"})
@@ -7804,18 +7880,36 @@ def parse_slice(text: str, target: str) -> dict:
     lines = [line.strip()[len(STATE_SLICE_PREFIX):] for line in text.splitlines() if line.strip().startswith(STATE_SLICE_PREFIX)]
     if len(lines) != 1:
         raise ValueError(f"the slice text holds {len(lines)} slices, not one")
-    state = json.loads(lines[0])
+    try:
+        state = json.loads(lines[0])
+    except RecursionError:
+        raise ValueError("the slice is nested too deeply to read") from None
     if not isinstance(state, dict) or set(state) != {"kind", "target", "ledger", "guards", "flags"} or state["kind"] != STATE_SLICE_KIND:
         raise ValueError("the slice is not a state slice")
     if state["target"] != target:
         raise ValueError(f"the slice is for {state['target']}, not {target}")
-    clusters = (state["ledger"] or {}).get("clusters")
+    # The collector writes both as objects (state_slice); the child's run
+    # reads them as such, so anything else is refused here, not there.
+    ledger = state["ledger"]
+    if not isinstance(ledger, dict):
+        raise ValueError("the slice's ledger is not a ledger")
+    clusters = ledger.get("clusters")
     if not isinstance(clusters, dict) or set(clusters) - {target}:
         raise ValueError("the slice's ledger names another cluster")
-    if any(g.get("cluster") != target for g in (state["guards"] or {}).get("guards") or []):
+    guards = state["guards"]
+    if not isinstance(guards, dict):
+        raise ValueError("the slice's guards are not a guard file")
+    entries = guards.get("guards")
+    if not isinstance(entries, list) or not all(isinstance(g, dict) for g in entries):
+        raise ValueError("the slice's guards are not a list of guards")
+    if any(g.get("cluster") != target for g in entries):
         raise ValueError("the slice's guards name another cluster")
     if not isinstance(state["flags"], dict) or set(state["flags"]) != {"full", "since"}:
         raise ValueError("the slice's flags are not a run's")
+    try:
+        _canonical(state)  # the child digests what it accepts
+    except RecursionError:
+        raise ValueError("the slice is nested too deeply to read") from None
     return state
 
 
@@ -8306,6 +8400,82 @@ def _load_state(args: argparse.Namespace) -> tuple[dict, dict]:
             load_json(guards_path, empty_guards(), version=GUARDS_VERSION, move_aside=False))
 
 
+def child_task_text(target: str, line: str) -> str:
+    """The whole text of target's child task, carrying its slice line: what a
+    task file holds, and what the canary prompt has the parent compose from a
+    slice line otherwise."""
+    return CHILD_TASK_FORMAT.format(collector=INSTALLED_COLLECTOR, project=target.split("/", 1)[0], target=target, line=line)
+
+
+def open_private_dir(path: str, create: bool) -> int:
+    """A descriptor on path, a clean absolute directory, reached without
+    following a symlink at any component; the last is made 0700 when absent
+    and create is set. It must be this user's and grant nothing to group or
+    others. The worker adapter's openPrivateDir, in Python, refusing what its
+    filepath.Clean and unicode.IsControl checks refuse: POSIX normpath keeps a
+    leading "//", which Clean doesn't, and a control character is refused."""
+    if (not os.path.isabs(path) or os.path.normpath(path) != path or path == "/"
+            or path.startswith("//") or any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F for c in path)):
+        raise OSError(errno.EINVAL, f"{path!r} is not a clean absolute path")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open("/", flags)
+    parts = path.strip("/").split("/")
+    try:
+        for i, name in enumerate(parts):
+            try:
+                nxt = os.open(name, flags, dir_fd=fd)
+            except FileNotFoundError:
+                if not (create and i == len(parts) - 1):
+                    raise
+                with contextlib.suppress(FileExistsError):  # another run made it first: checked below
+                    os.mkdir(name, 0o700, dir_fd=fd)
+                nxt = os.open(name, flags, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+        st = os.fstat(fd)
+        if st.st_uid != os.geteuid() or st.st_mode & 0o077:
+            raise OSError(errno.EPERM, f"{path} is not this user's own private directory")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def write_task_files(texts: list[tuple[str, str]], task_dir: str) -> list[str]:
+    """Write each (target, task text) to a fresh private file in task_dir and
+    return the paths, in order. Every text is checked against the cap before
+    any file is written; a file is created O_EXCL and O_NOFOLLOW, under a name
+    no earlier batch used, so nothing already there is followed or replaced."""
+    for target, text in texts:
+        size = len(text.encode())
+        if size > DELEGATE_TEXT_CAP:
+            raise ValueError(TASK_TEXT_OVER_CAP_TEXT.format(target=target, size=size, cap=DELEGATE_TEXT_CAP))
+    try:
+        dirfd = open_private_dir(task_dir, create=True)
+    except OSError as exc:
+        raise ValueError(TASK_DIR_UNUSABLE_TEXT.format(dir=task_dir, error=exc.strerror or exc)) from exc
+    names: list[str] = []
+    try:
+        for target, text in texts:
+            name = f"{target.replace('/', '_')}-{os.urandom(4).hex()}.task"
+            if not DELEGATE_TASK_FILE_NAME.match(name):
+                raise ValueError(f"{target}: no task file name fits it")
+            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o400, dir_fd=dirfd)
+            names.append(name)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(text)
+    except BaseException:
+        # A batch is whole or not written: no file is left for a line that
+        # was never printed.
+        for name in names:
+            with contextlib.suppress(OSError):
+                os.unlink(name, dir_fd=dirfd)
+        raise
+    finally:
+        os.close(dirfd)
+    return [os.path.join(task_dir, name) for name in names]
+
+
 def _main_slices(args: argparse.Namespace) -> int:
     for target in args.slices:
         if not REVIEW_TARGET.match(target):
@@ -8316,11 +8486,35 @@ def _main_slices(args: argparse.Namespace) -> int:
     except (StateUnreadable, PermissionError, OSError, ValueError) as exc:
         print(str(exc), file=sys.stderr)
         return EXIT_USAGE
+    task_dir = os.environ.get(DELEGATE_TASK_DIR_ENV)
+    if task_dir:
+        return _print_task_files(args, ledger, guards, task_dir)
     for target in args.slices:
         line = seal_slice(state_slice(target, ledger, guards, run_flags(args)))
         if len(line.encode()) > STATE_SLICE_MAX_BYTES:
             log(f"WARNING: {target}: the slice is {len(line.encode())} bytes, over {STATE_SLICE_MAX_BYTES}; its child can't be handed it")
         print(f"{target} {line}")
+    # The parent's next step, last in its context (#8843): a parent that
+    # read the prompt's order turns ago still opened a skill reference here
+    # instead of delegating.
+    print(next_step_text(SLICES_NEXT_STEP_FORMAT, len(args.slices)))
+    return 0
+
+
+def _print_task_files(args: argparse.Namespace, ledger: dict, guards: dict, task_dir: str) -> int:
+    """--slices on a worker whose delegate tool takes text_file: write each
+    cluster's task text to its file in task_dir and print the cluster and the
+    path, then the next step. On any refusal it prints nothing on stdout, so
+    the parent has no line to delegate from."""
+    texts = [(target, child_task_text(target, seal_slice(state_slice(target, ledger, guards, run_flags(args))))) for target in args.slices]
+    try:
+        paths = write_task_files(texts, task_dir)
+    except (ValueError, OSError) as exc:
+        print(str(exc), file=sys.stderr)
+        return EXIT_USAGE
+    for (target, _), path in zip(texts, paths):
+        print(f"{target} {path}")
+    print(next_step_text(TASK_FILES_NEXT_STEP_FORMAT, len(paths)))
     return 0
 
 

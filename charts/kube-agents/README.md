@@ -1680,6 +1680,14 @@ same entry. A `helm upgrade` applies no CRDs: on an install from before the
 kind, apply `crds/` first, or an upgrade with an entry fails on the unknown
 kind.
 
+Another, `kube-agents-tier-permissions`, is generated from
+`k8s-operator/config/admission/tier-permissions-policy.yaml`. It refuses a
+create or update that sets, changes or removes a `Tier`'s `spec.permissions`,
+or a delete of a tier that has them, unless the requester may `escalate`
+clusterroles. A delete in a namespace that is being deleted isn't checked, so
+the namespace controller can empty it. The limits on the rules themselves are in
+the `Tier` CRD and hold without it.
+
 Another, `kube-agents-web-console-cr`, is generated from
 `k8s-operator/config/admission/web-console-cr-policy.yaml` and renders where the
 web console and its environment page are on. It holds the console's
@@ -1975,7 +1983,7 @@ control its spec. Its one tier is `unattended`, the tier a scheduled audit runs
 at. It has no `read` tier until its persona can do an on-demand run, since a
 `read` tier would make it a delegate target of every chat session. With it
 enabled and the operator's schedules on, the operator runs the
-`compliance-audit-canary` built-in on it daily and the
+`compliance-audit-canary` and `ai-security-audit-canary` built-ins on it daily and the
 `fleet-consistency-drift-canary` and `upgrade-retrospective-canary` built-ins
 weekly, shadow runs that keep their reports in the report store (and the
 retrospective its ledger and guards) and post nothing. Its children go to the `cluster` profile,

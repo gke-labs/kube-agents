@@ -909,7 +909,7 @@ func (d *Dispatcher) handle(ctx context.Context, del lib.Delivery) {
 	// as a probe: it is never stamped as one, so its end can't close the
 	// breaker while the probe runs.
 	family := d.probesChild(prof.Name, tier, kind, del.Envelope().CorrelationID)
-	h, why := d.reserve(snap, prof, tier, kind, taskID, d.ownJobOffPool(prof, tier, adm.changeRequested, adm.cluster, adm.childScript), unattendedChainChild(kind, del.Envelope()))
+	h, why := d.reserve(snap, prof, tier, kind, taskID, d.ownJobOffPool(prof, tier, adm.changeRequested, adm.cluster, adm.childScript), unattendedChainChild(kind, del.Envelope()), chainDepth(del.Envelope()))
 	if h != nil {
 		// A stop heard since admission read the stream (onStop marks only
 		// the holdings it finds, and this one is new): mark it, so the
@@ -1067,6 +1067,10 @@ func (d *Dispatcher) endUnstarted(ctx context.Context, log *slog.Logger, del lib
 	if !d.entomb(ctx, log, key, lib.LeaseRecord{TaskID: hk.taskID, Pod: lib.ProfileLeaseRefusedPod, Kind: hk.kind}) {
 		return
 	}
+	// The tombstone decides the end, as settle's does: counted here, before
+	// the terminal's retries, which a stop can cut short. No worker held it,
+	// so it has no duration.
+	d.metrics.taskEnded(hk.profile, hk.tier, hk.kind, endOf(state, ref.reason), 0, false)
 	pctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancel()
 	// A stop leaves the terminal reportAfterStop more to land.
@@ -1086,8 +1090,6 @@ func (d *Dispatcher) endUnstarted(ctx context.Context, log *slog.Logger, del lib
 			return
 		}
 	}
-	// No worker held it, so it has no duration.
-	d.metrics.taskEnded(hk.profile, hk.tier, hk.kind, endOf(state, ref.reason), 0, false)
 	for del.Term() != nil {
 		if !sleepCtx(ctx, settleRetry) {
 			return
@@ -1109,6 +1111,17 @@ func unattendedChainChild(kind string, env *lib.Envelope) bool {
 	return err == nil && backend == capability.TriggerRequesterBackend
 }
 
+// chainDepth is a child submission's delegation depth (#9355), as the
+// gateway stamped it from its own record of the chain: 1 for a top-level
+// task's child, 2 for a grandchild. A submission without one (an older
+// gateway's) reads as 1.
+func chainDepth(env *lib.Envelope) int {
+	if env == nil {
+		return 1
+	}
+	return capability.DepthFromAuthority(env.Authority)
+}
+
 // capHeld is reserve's answer for a submission this process already holds.
 const capHeld = "already held here"
 
@@ -1126,19 +1139,21 @@ const capHeld = "already held here"
 //     past it, a child of an interactive chain (a person's turn, at any
 //     depth) takes the interactive reserve and then the shared slots, and a
 //     child of an unattended trigger's run (unattendedChain) only the shared
-//     slots (#8864). An interactive top-level task takes the interactive
-//     reserve first, then the shared slots; unattended top-level work only
-//     the shared slots. So parents never hold the slots their children
-//     need, and a trigger's run, its children included, never holds the
-//     slots people need. Counting the reserves, an unattended chain's
-//     children are placed in the child reserve first, since they have no
-//     other reserve to fall back on.
+//     slots (#8864). Of those, a depth-1 child never takes the last free
+//     one, which stays for a top-level run; a grandchild or deeper (depth,
+//     as the gateway stamped it) may (#9355). An interactive top-level task
+//     takes the interactive reserve first, then the shared slots;
+//     unattended top-level work only the shared slots. So parents never
+//     hold the slots their children need, and a trigger's run, its children
+//     included, never holds the slots people need. Counting the reserves,
+//     an unattended chain's children are placed in the child reserve
+//     first, since they have no other reserve to fall back on.
 //
 // The reserves come resolved in the config. A task over a cap is never
 // failed for it: it stays queued. A submission already held here (a second
 // delivery that raced the first past handle's check) is refused as capHeld,
 // never given a second holding.
-func (d *Dispatcher) reserve(snap lib.DispatchConfig, prof lib.DispatchProfile, tier, kind, taskID string, permitJob, unattendedChain bool) (*holding, string) {
+func (d *Dispatcher) reserve(snap lib.DispatchConfig, prof lib.DispatchProfile, tier, kind, taskID string, permitJob, unattendedChain bool, depth int) (*holding, string) {
 	unattended := d.cfg.unattendedFor(prof, tier)
 	shared := snap.Ceiling - snap.ChildReserve - snap.InteractiveReserve
 
@@ -1177,7 +1192,15 @@ func (d *Dispatcher) reserve(snap lib.DispatchConfig, prof lib.DispatchProfile, 
 	var fits bool
 	switch {
 	case kind == lib.SubmitKindChild && unattendedChain:
-		fits = childReserveFree || sharedUsed < shared
+		// Past the child reserve, a depth-1 child never takes the last
+		// free shared slot: that one stays for a top-level run, so no
+		// scheduled fan-out, nor several together, can hold every shared
+		// slot (#9355). A grandchild may: its parent, a depth-1 child, is
+		// waiting on it, and holding it back could wedge the chain. That
+		// helps only while the last slot is free: a second top-level run
+		// can take it first, and two fanned-out chains can then wait on
+		// each other until the queue timeout, as before #9355.
+		fits = childReserveFree || sharedUsed < shared-1 || (depth >= 2 && sharedUsed < shared)
 	case kind == lib.SubmitKindChild:
 		fits = childReserveFree || interactiveReserveFree || sharedUsed < shared
 	case unattended:
@@ -1560,12 +1583,21 @@ func (d *Dispatcher) taskCredentials(log *slog.Logger, h *holding, pod, uid stri
 // spec.repositoryReads, and the task runs at the built-in read tier
 // (capability.TierRead, never in unattended mode), naming no cluster and no
 // trigger. A child qualifies as a top-level task does: the profile's opt-in
-// is what grants it, and the credential is the task's own. It is checked
-// before claimsOnlyTurn, which an opted-in profile's interactive turn would
-// otherwise take.
+// is what grants it, and the credential is the task's own. A child below any
+// trigger's run (unattendedChain: a built-in schedule's, an event's, or a
+// user schedule's, whose authority names the trigger as requester too)
+// doesn't: it runs at read, but for a run with nobody watching, and a
+// built-in schedule reaches the repository reads only through the broker's
+// schedule table (REPORT_VCS_READ_SCHEDULES), on the report credential of the
+// run it lists. Otherwise any scheduled run could reach them by delegating
+// to a profile that lists unattended. A user schedule's own run carries no
+// trigger and runs at its creator's tier, so at read it qualifies as its
+// creator's own turn would. It is
+// checked before claimsOnlyTurn, which an opted-in profile's interactive turn
+// would otherwise take.
 func repoReadTask(h *holding) bool {
 	return h.repositoryReads && h.tier == string(capability.TierRead) && !h.unattended &&
-		h.cluster == nil && h.trigger == nil
+		!h.unattendedChain && h.cluster == nil && h.trigger == nil
 }
 
 // claimsOnlyTurn reports whether h gets a claims-only credential-proxy

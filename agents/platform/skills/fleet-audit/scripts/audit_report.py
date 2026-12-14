@@ -373,6 +373,7 @@ AUDITS: dict[str, AuditSpec] = {
             "fluentbit-cpu-throttling-backpressure",
             "hostpath-mount-propagation",
             "pid-exhaustion",
+            "heavy-list-caller",
         ),
         # §4a of the SOP: the four checks that judge a posture rather than a
         # fault, and so the only four a repository declaration may keep off the
@@ -1470,6 +1471,7 @@ CHECK_PHRASES = {
     "fluentbit-cpu-throttling-backpressure": "{object} is throttled at its CPU limit",
     "hostpath-mount-propagation": "{object} mounts a host path with mount propagation",
     "pid-exhaustion": "{object} starts processes on a pool with no pod PID limit",
+    "heavy-list-caller": "{object} lists a whole type across the cluster again and again",
     # Fleet Waste Audit
     "overrequest": "{object} requests far more than it uses",
     "orphan-pv": "{object} is a volume nothing uses",
@@ -17393,9 +17395,11 @@ def refresh_coverage_ledger(
 ) -> str | None:
     """Rewrite the title and body of an open coverage ledger from this run.
 
-    Returns the body that the forge accepted, or None when this did not
-    rewrite the body. The caller stores the body that the issue really shows,
-    so it must know which one that is (the store's `body_untouched` rule).
+    Returns the body it sent, or None when this did not rewrite the body. The
+    caller stores the body the issue shows, so it must know which one that is
+    (the store's `body_untouched` rule). On GitLab the forge posts a line that
+    starts with `/` one space in; the store matches on the hidden id block, so
+    that space doesn't matter to it.
 
     A clean run with a coverage gap keeps its ledger open. Before this
     function, it only added a comment, so a ledger that a coverage gap opened

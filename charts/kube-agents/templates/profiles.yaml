@@ -114,8 +114,8 @@ report scripts are in the worker image (/opt/kube-agents/scripts/fleet-audit). I
 target: it runs fleet-wide, and each cluster's checks run as a delegated
 cluster task, which its delegates opt-in (spec.delegates, #6789) allows. Its
 one parameter, dry_run, marks a shadow run. Off by default. While it is off,
-the operator renders no built-in schedule on it: the compliance-audit canary
-(#5620) renders only where this profile exists.
+the operator renders no built-in schedule on it: the fleet-audit canaries
+(#5620) render only where this profile exists.
 */}}
 {{- define "kube-agents.fleetAuditProfileDefaults" -}}
 description: >-
