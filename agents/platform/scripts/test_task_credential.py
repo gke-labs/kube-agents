@@ -723,6 +723,19 @@ class KeyDecodingTest(unittest.TestCase):
                 with self.assertRaises(TaskCredentialError):
                     task_credential.parse_trusted_keys(bad)
 
+    def test_a_trusted_key_is_an_ed25519_cluster_key_only(self):
+        # Go (nkeys v0.5) also takes an ML-DSA cluster key: `CPQ2`, `CPQ3` or `CPQ5`, then
+        # 2108, 3132 or 4156 characters in all. This verifier refuses the key and a list with it.
+        one = load_fixtures()["trusted"][0]
+        for prefix, length in (("CPQ2", 2108), ("CPQ3", 3132), ("CPQ5", 4156)):
+            long_key = prefix + "A" * (length - len(prefix))
+            with self.subTest(prefix=prefix):
+                with self.assertRaisesRegex(TaskCredentialError, "wrong length"):
+                    task_credential.decode_cluster_public_key(long_key)
+                for keys in (long_key, f"{one},{long_key}"):
+                    with self.assertRaises(TaskCredentialError):
+                        task_credential.parse_trusted_keys(keys)
+
 
 class LifetimeTest(unittest.TestCase):
     def test_go_durations(self):

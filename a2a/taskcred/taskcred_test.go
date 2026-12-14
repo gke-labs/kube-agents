@@ -141,6 +141,40 @@ func accountPub(t *testing.T) string {
 
 // A credential signed by an account key, whose public half is then trusted,
 // is still refused: the issuer must be a task-signing key, not merely listed.
+// The Go check of a trusted key is wider than the Python verifier and than what
+// signs: nkeys v0.5 makes an ML-DSA cluster key a valid cluster public key. This
+// test holds the difference in view. test_task_credential.py holds the other
+// side: the Python verifier refuses such a key.
+func TestAnMLDSAClusterKeyIsATrustedKeyAndNoSigningKey(t *testing.T) {
+	const ed25519PublicKeyChars = 56
+	for _, alg := range []nkeys.Alg{nkeys.AlgMLDSA44, nkeys.AlgMLDSA65, nkeys.AlgMLDSA87} {
+		pair, err := nkeys.CreatePairWithAlg(nkeys.PrefixByteCluster, alg)
+		if err != nil {
+			t.Fatalf("%v: CreatePairWithAlg: %v", alg, err)
+		}
+		pub, err := pair.PublicKey()
+		if err != nil {
+			t.Fatalf("%v: PublicKey: %v", alg, err)
+		}
+		if len(pub) <= ed25519PublicKeyChars {
+			t.Fatalf("%v: public key of %d characters, want more than %d", alg, len(pub), ed25519PublicKeyChars)
+		}
+		if !ValidPublicKey(pub) {
+			t.Errorf("%v: ValidPublicKey refused an ML-DSA cluster key; the comment on it and task_credential.py say that it accepts one", alg)
+		}
+		if keys, err := ParseTrustedKeys(pub); err != nil || len(keys) != 1 {
+			t.Errorf("%v: ParseTrustedKeys = %d keys, %v; want the one key", alg, len(keys), err)
+		}
+		seed, err := pair.Seed()
+		if err != nil {
+			t.Fatalf("%v: Seed: %v", alg, err)
+		}
+		if _, err := ParseSigningKey(seed); err == nil {
+			t.Errorf("%v: ParseSigningKey loaded an ML-DSA seed; only an Ed25519 seed signs", alg)
+		}
+	}
+}
+
 func TestOnlyATaskSigningKeyCanIssue(t *testing.T) {
 	acct, err := nkeys.CreateAccount()
 	if err != nil {
