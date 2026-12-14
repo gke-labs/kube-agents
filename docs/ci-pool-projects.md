@@ -610,7 +610,9 @@ cluster, not from their public job config: `kube-agents-eval-model` in namespace
 `test-pods` on the GKE cluster `kube-agents-prow` (zone `us-west1-b`, project
 `kube-agents-prow`; the prowjob `cluster:` alias for it is `build-kube-agents`, which
 `get-credentials` does not know, as 5.4 says), mounted at `/etc/eval-model`. It holds
-one pair of keys per kind of lane, and each job in the table below reads one:
+one pair of keys per kind of lane, and each job in the table below reads one (the
+model rotation's jobs read their setup from `kube-agents-eval-rotation` instead:
+[the model rotation](eval-gate-roster.md#the-model-rotation)):
 
 | Pair                          | Jobs                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
