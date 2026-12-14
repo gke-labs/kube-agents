@@ -58,7 +58,7 @@ ARG HERMES_AGENT_IMAGE=nousresearch/hermes-agent
 ARG ENVOY_VERSION=v1.39.6
 ARG ENVOY_IMAGE=envoyproxy/envoy
 ARG GOLANG_IMAGE=golang
-ARG GOLANG_VERSION=1.27-alpine
+ARG GOLANG_VERSION=1.27.5-alpine
 # The credential-proxy image's base: the Python the inventory already pins for
 # the shell sandbox, not the Hermes image. See the proxy-tools stage.
 ARG PYTHON_IMAGE=python
@@ -584,7 +584,10 @@ RUN --mount=type=bind,from=hermes-cleaned,source=/,target=/mnt \
     snapshot_time="$(echo "${DEBIAN_SNAPSHOT}" | sed -E 's/^([0-9]{4})([0-9]{2})([0-9]{2})T([0-9]{2})([0-9]{2})([0-9]{2})Z$/\1-\2-\3 \4:\5:\6 UTC/')" && \
     date -u -d "${snapshot_time}" >/dev/null && \
     mkdir /out && \
-    bash -o pipefail -c "tar -C /mnt --numeric-owner --xattrs --xattrs-include=security.capability --exclude=./opt/hermes/.playwright --exclude=./root/.npm --exclude=./root/.cache --exclude=./usr/local/lib/node_modules/npm --exclude=./usr/local/lib/node_modules/corepack --exclude=./usr/local/bin/npm --exclude=./usr/local/bin/npx --exclude=./usr/local/bin/corepack --exclude=./opt/hermes/node_modules --exclude=./opt/hermes/ui-tui/node_modules --exclude=./opt/hermes/web/node_modules --exclude=./opt/hermes/plugins/platforms/photon/sidecar/node_modules --exclude=node_modules/gsap --no-wildcards-match-slash --exclude='python_telegram_bot-*.dist-info' --exclude=site-packages/telegram --exclude='archive-v0/*/telegram' --exclude=wheels-v6/pypi/python-telegram-bot --exclude='pillow_heif-*.dist-info' --exclude=site-packages/pillow_heif --exclude=site-packages/pillow_heif.libs --exclude='site-packages/_pillow_heif.*' --exclude=./opt/hermes/pyproject.toml --exclude=./opt/hermes/uv.lock --exclude=package-lock.json --exclude=pnpm-lock.yaml --exclude=yarn.lock --exclude=__tests__ --exclude='*.test.ts' --exclude='*.test.tsx' --exclude='*.test.mjs' --exclude=./opt/hermes/tests-js --exclude=./opt/hermes/scripts/tests --exclude='./opt/hermes/optional-skills/*/*/tests' --exclude='./opt/hermes/plugins/*/tests' --exclude='./opt/hermes/evals/*/tests' --exclude='./opt/hermes/evals/*/test_*.py' -cf - . | tar -C /out --numeric-owner --xattrs --xattrs-include=security.capability -xpf -" && \
+    bash -o pipefail -c "tar -C /mnt --numeric-owner --xattrs --xattrs-include=security.capability --exclude=./opt/hermes/.playwright --exclude=./root/.npm --exclude=./root/.cache --exclude=./usr/local/lib/node_modules/npm --exclude=./usr/local/lib/node_modules/corepack --exclude=./usr/local/bin/npm --exclude=./usr/local/bin/npx --exclude=./usr/local/bin/corepack --exclude=./opt/hermes/node_modules --exclude=./opt/hermes/ui-tui/node_modules --exclude=./opt/hermes/web/node_modules --exclude=./opt/hermes/web/package.json --exclude=./opt/hermes/plugins/platforms/photon/sidecar/node_modules --exclude=node_modules/gsap --no-wildcards-match-slash --exclude='python_telegram_bot-*.dist-info' --exclude=site-packages/telegram --exclude='archive-v0/*/telegram' --exclude=wheels-v6/pypi/python-telegram-bot --exclude='pillow_heif-*.dist-info' --exclude=site-packages/pillow_heif --exclude=site-packages/pillow_heif.libs --exclude='site-packages/_pillow_heif.*' --exclude=./opt/hermes/pyproject.toml --exclude=./opt/hermes/uv.lock --exclude=package-lock.json --exclude=pnpm-lock.yaml --exclude=yarn.lock --exclude=__tests__ --exclude='*.test.ts' --exclude='*.test.tsx' --exclude='*.test.mjs' --exclude=./opt/hermes/tests-js --exclude=./opt/hermes/scripts/tests --exclude='./opt/hermes/optional-skills/*/*/tests' --exclude='./opt/hermes/plugins/*/tests' --exclude='./opt/hermes/evals/*/tests' --exclude='./opt/hermes/evals/*/test_*.py' -cf - . | tar -C /out --numeric-owner --xattrs --xattrs-include=security.capability -xpf -" && \
+    python3 -c 'import json, pathlib; p = pathlib.Path("/out/opt/hermes/ui-tui/package.json"); d = json.loads(p.read_text()); p.write_text(json.dumps({k: d[k] for k in ("name", "version", "private", "type") if k in d}, indent=2) + "\n")' && \
+    test ! -e /out/opt/hermes/web/package.json && \
+    python3 -c 'import json, pathlib; d = json.loads(pathlib.Path("/out/opt/hermes/ui-tui/package.json").read_text()); assert d.get("type") == "module" and "dependencies" not in d and "devDependencies" not in d' && \
     test -z "$(find /out \( -path '*/node_modules/gsap*' -o -path '*/node_modules/@gsap' \) -print -quit)" && \
     { grep -rqE 'gsapVersions|GreenSock' /out/opt/hermes/hermes_cli/web_dist /out/opt/hermes/ui-tui/dist /out/opt/hermes/plugins; test $? -eq 1; } && \
     test -z "$(find /out \( -iname 'python_telegram_bot*' -o -iname 'python-telegram-bot*' -o -path '*/telegram/ext/_application.py' \) -print -quit)" && \
@@ -2040,8 +2043,19 @@ RUN install -m 0644 /tmp/kanban-scheduling/kanban_priority.py /opt/hermes/hermes
 # 1800s read timeout and no non-stream stale detector, and always local-server
 # probes the gateway 404s and an uncached /models fetch. Kubernetes service DNS
 # (.svc, .cluster.local) now classifies as a cloud endpoint; a real .local host
-# stays local. The configs' providers.custom block sets the timeouts. See the module docstring in
+# stays local. The configs' providers.custom block sets the timeouts. The
+# patch's second edit stops the persistent context-length cache returning a
+# window for service DNS: Hermes re-probes a cached window only for a local
+# endpoint, so a window cached under the gateway alias outlived a switch of the
+# install's model and kept workers from starting. See the module docstring in
 # deploy/docker/patches/apply_cluster_dns_not_local.py.
+#
+# shutdown_diag_names rides it too: on a shutdown signal the gateway writes a
+# process listing (ps auxf) to gateway-shutdown-diag.log and the parent's
+# command line to its log files, all under $HERMES_HOME/logs on the data
+# volume, so command lines persist on the data volume. The listing now prints
+# process names, and the parent's summary carries its process name. See
+# the module docstring in deploy/docker/patches/apply_shutdown_diag_names.py.
 #
 # cgroup_memory_sample rides it too: sample_memory() read the node's
 # /proc/meminfo, so the kanban dispatcher's memory guard limited fan-out to one
@@ -2101,6 +2115,8 @@ COPY deploy/docker/patches/apply_kanban_guardrail_exit.py \
      deploy/docker/patches/verify_ssh_shared_master.py \
      deploy/docker/patches/apply_cluster_dns_not_local.py \
      deploy/docker/patches/verify_cluster_dns_not_local.py \
+     deploy/docker/patches/apply_shutdown_diag_names.py \
+     deploy/docker/patches/verify_shutdown_diag_names.py \
      deploy/docker/patches/apply_cgroup_memory_sample.py \
      deploy/docker/patches/verify_cgroup_memory_sample.py \
      deploy/docker/patches/verify_policy_refusal_hint.py \
@@ -2121,6 +2137,7 @@ RUN /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_state_db_sync
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_api_failure_reason_header.py /opt/hermes && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_ssh_shared_master.py /opt/hermes && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_cluster_dns_not_local.py /opt/hermes && \
+    /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_shutdown_diag_names.py /opt/hermes && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_cgroup_memory_sample.py /opt/hermes && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_permission_refusal_stop.py /opt/hermes && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_reasoning_not_reply.py /opt/hermes && \
@@ -2156,6 +2173,7 @@ RUN /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_state_db_sync
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/verify_api_failure_reason_header.py && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/verify_ssh_shared_master.py && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/verify_cluster_dns_not_local.py && \
+    /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/verify_shutdown_diag_names.py && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/verify_cgroup_memory_sample.py && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/verify_policy_refusal_hint.py && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/verify_permission_refusal_stop.py && \
@@ -3438,9 +3456,8 @@ RUN set -eu; \
 # /opt outside the venv, mcp-remote's packages and the document skills' suites,
 # which stay. The comment above hermes-cleaned says why neither ships and where
 # each is left out; this is the check that sees this repository's own trees,
-# where a pattern dropped from .dockerignore would show. A `testdata` directory
-# is not a test here: this repository's fixtures ship, because an eval case has
-# the agent read one from the image.
+# where a pattern dropped from .dockerignore would show. A `testdata` or
+# `fixtures` directory is not a test here: their files ship.
 #
 # The same --build-check also reads the terminal tool's default call timeout out
 # of this Hermes (TERMINAL_TIMEOUT in tools/terminal_tool.py) and fails the build

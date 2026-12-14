@@ -108,12 +108,12 @@ Tagged with the release version; `:latest` is the newest release.
 
 ### Pulled by an install, built elsewhere
 
-Pinned here so `make mirror-images` and the install ask for the same version.
+Pinned here so `make mirror-images` and the install ask for the same version. Each pin is a tag and a digest together (`<tag>@sha256:<digest>`), so an install that pulls from the upstream registries gets the image the pin names even if the tag later moves. If a digest no longer resolves upstream, set that image's `image.tag` chart value to the tag alone. The Terraform composition gives the cert-manager chart its five pins only when the install is not mirrored and `cert_manager_version` is the version they name. In any other case the chart pulls its own tags, so the ways out for cert-manager are a mirror (`third_party_image_registry`) or another `cert_manager_version`.
 
 | Image | Upstream reference | Pin | Override | Pulled by |
 | ----- | ------------------ | --- | -------- | --------- |
-| `litellm` | `ghcr.io/berriai/litellm` | `v1.108.18` | `LITELLM_IMAGE` | The LiteLLM gateway, from either the chart or the kustomize integration. |
-| `fluent-bit` | `docker.io/fluent/fluent-bit` | `5.2.1` | `FLUENT_BIT_IMAGE` | The logging sidecar the operator injects into every agent pod. |
+| `litellm` | `ghcr.io/berriai/litellm` | `v1.108.18@sha256:1b20db644161125f239a8ed50b8c5f7a337ffdea730260099861190cc6bb8080` | `LITELLM_IMAGE` | The LiteLLM gateway, from either the chart or the kustomize integration. |
+| `fluent-bit` | `docker.io/fluent/fluent-bit` | `5.2.1@sha256:8db4e4fc1009fd6dabac7e6a3366ad006ca0c3a140ea938db79044d52964943d` | `FLUENT_BIT_IMAGE` | The logging sidecar the operator injects into every agent pod. |
 | `nats` | `docker.io/library/nats` | `2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e` | `A2A_NATS_IMAGE` | The NATS StatefulSet the operator renders. A one-server bus also runs its `stale-cluster-meta` init step on this image, which needs a shell with `du` and `cut`: mirror an `-alpine` tag, not the scratch-based `nats` tags. Keep the version at the start of the tag, with the digest after it (`&lt;repository&gt;:&lt;version&gt;-alpine@sha256:...`): once the bus has run a versioned image, the operator refuses one it can't read a version from (`A2ABusImageHeld`). A digest alone is read only when it is this table's pin. |
 | `nats-hop-2-11-17` | `docker.io/library/nats` | `2.11.17-alpine@sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00` | `A2A_NATS_HOP_IMAGES` | The NATS StatefulSet the operator renders, during a bus upgrade that steps through this version. A one-server bus also runs its `stale-cluster-meta` init step on this image, which needs a shell with `du` and `cut`: mirror an `-alpine` tag, not the scratch-based `nats` tags. Keep the version at the start of the tag, as for nats: the operator reads a running hop's version from it. |
 | `nats-hop-2-12-15` | `docker.io/library/nats` | `2.12.15-alpine@sha256:b270f5e2428354c0335612694d7dd2fb588148e567a5757fdff325ef9c9332e6` | `A2A_NATS_HOP_IMAGES` | The NATS StatefulSet the operator renders, during a bus upgrade that steps through this version. A one-server bus also runs its `stale-cluster-meta` init step on this image, which needs a shell with `du` and `cut`: mirror an `-alpine` tag, not the scratch-based `nats` tags. Keep the version at the start of the tag, as for nats: the operator reads a running hop's version from it. |
@@ -121,14 +121,14 @@ Pinned here so `make mirror-images` and the install ask for the same version.
 | `nats-box` | `docker.io/natsio/nats-box` | `0.20.2@sha256:5162fca0f56ebe6f78e612e1ded143ce978e088393476033020e6251358dba6f` | `A2A_PROVISION_IMAGE` | The provision Job the operator runs against that NATS. |
 | `nats-server-config-reloader` | `docker.io/natsio/nats-server-config-reloader` | `0.25.0@sha256:24bacde6b844f8875f93424ed153d33b3d9e9367fcccc14b683eb71fab3a4d8c` | `A2A_NATS_RELOADER_IMAGE` | A sidecar in the NATS pod the operator renders. |
 | `prometheus-nats-exporter` | `docker.io/natsio/prometheus-nats-exporter` | `0.20.3@sha256:4b8ddc1c86fec360b5cd3d5e1fbc6fb52bdafd5805bba3901cc52926538af255` | `A2A_NATS_EXPORTER_IMAGE` | The metrics sidecar in each pod of that NATS StatefulSet. |
-| `github-token-minter-server` | `us-docker.pkg.dev/abcxyz-artifacts/docker-images/github-token-minter-server` | `v2.7.1-amd64` | `GITHUB_MINTER_IMAGE` | The optional GitHub integration. |
+| `github-token-minter-server` | `us-docker.pkg.dev/abcxyz-artifacts/docker-images/github-token-minter-server` | `v2.7.1-amd64@sha256:bd15ac2cb770d7e4fa62e2de3e4a9a3188a1cb2581faa093e2e5453c66b63e3e` | `GITHUB_MINTER_IMAGE` | The optional GitHub integration. |
 | `hindsight-api` | `ghcr.io/vectorize-io/hindsight-api` | `0.10.3@sha256:f80f304db313cbc8775acd601fda7d094f5854ebf9bc252d8134eb9276d56b40` | `HINDSIGHT_API_IMAGE` | The chart, when the memory provider uses Hindsight (make deploy-hindsight for the kustomize dev path). |
 | `hindsight-postgresql` | `docker.io/pgvector/pgvector` | `0.8.7-pg15@sha256:e0b617fffc06dd37323ee99873c7a8683f19f1dce34633670262b0113ce32638` | `HINDSIGHT_POSTGRES_IMAGE` | The chart, alongside the Hindsight API. |
-| `cert-manager-controller` | `quay.io/jetstack/cert-manager-controller` | `v1.21.3` | — | cert-manager, installed by the full-install composition unless enable_cert_manager is false. |
-| `cert-manager-cainjector` | `quay.io/jetstack/cert-manager-cainjector` | `v1.21.3` | — | cert-manager, installed by the full-install composition unless enable_cert_manager is false. |
-| `cert-manager-webhook` | `quay.io/jetstack/cert-manager-webhook` | `v1.21.3` | — | cert-manager, installed by the full-install composition unless enable_cert_manager is false. |
-| `cert-manager-acmesolver` | `quay.io/jetstack/cert-manager-acmesolver` | `v1.21.3` | — | cert-manager's controller, via its --acme-http01-solver-image flag. Never pulled by kube-agents itself; the copy exists so a mirrored cert-manager install can point the flag at it. |
-| `cert-manager-startupapicheck` | `quay.io/jetstack/cert-manager-startupapicheck` | `v1.21.3` | — | cert-manager, installed by the full-install composition unless enable_cert_manager is false. Runs once per install as a post-install hook Job. |
+| `cert-manager-controller` | `quay.io/jetstack/cert-manager-controller` | `v1.21.3@sha256:9f4f96a33c7774cef24466fcd85031997531a03a8d117f151126baa8d1290dcc` | — | cert-manager, installed by the full-install composition unless enable_cert_manager is false. |
+| `cert-manager-cainjector` | `quay.io/jetstack/cert-manager-cainjector` | `v1.21.3@sha256:083d0e906f8eb44e255fe4ff817ae54e49f9ed82e22f1011bb4e9e4f4b8a641f` | — | cert-manager, installed by the full-install composition unless enable_cert_manager is false. |
+| `cert-manager-webhook` | `quay.io/jetstack/cert-manager-webhook` | `v1.21.3@sha256:055ac8e9de6a0ba6763794838fe38944acc650f68ebe1b01dd8be079e580f458` | — | cert-manager, installed by the full-install composition unless enable_cert_manager is false. |
+| `cert-manager-acmesolver` | `quay.io/jetstack/cert-manager-acmesolver` | `v1.21.3@sha256:c8c1225bb2fe8ab37a330b77f0d8c2ee6a41210fcb54fc07ca606ab9a022b8b7` | — | cert-manager's controller, via its --acme-http01-solver-image flag. Never pulled by kube-agents itself; the copy exists so a mirrored cert-manager install can point the flag at it. |
+| `cert-manager-startupapicheck` | `quay.io/jetstack/cert-manager-startupapicheck` | `v1.21.3@sha256:1c519d4afca1413d1e4ccd78bdc756184418ab55a34569a3b3de39d32f9974e1` | — | cert-manager, installed by the full-install composition unless enable_cert_manager is false. Runs once per install as a post-install hook Job. |
 
 ### Base images
 
@@ -138,7 +138,7 @@ Needed only to rebuild the images above from source, not to run an install. Each
 | ----- | ------------------ | --- | -------- | --------- |
 | `hermes-agent` | `docker.io/nousresearch/hermes-agent` | `HERMES_AGENT_TAG` in [`tags.env`](https://github.com/gke-labs/kube-agents/blob/main/tags.env) | `HERMES_AGENT_IMAGE` | deploy/docker/Dockerfile (hermes-upstream stage). |
 | `envoy` | `docker.io/envoyproxy/envoy` | `v1.39.6` | `ENVOY_IMAGE` | deploy/docker/Dockerfile (envoy-bin stage). |
-| `golang` | `docker.io/library/golang` | `1.27-alpine` | `GOLANG_IMAGE` | deploy/docker/Dockerfile, deploy/kube-proxy/Dockerfile, deploy/k8s-api-proxy/Dockerfile, k8s-operator/Dockerfile, a2a/Dockerfile.authcallout, a2a/Dockerfile.dispatcher, a2a/Dockerfile.gateway, a2a/Dockerfile.hermes-bridge, a2a/Dockerfile.verifier, a2a/Dockerfile.web-console, a2a/Dockerfile.worker, a2a/Dockerfile.teams-inbound and a2a/Dockerfile.tools builder stages, and deploy/sandbox/Dockerfile (yq-builder stage). |
+| `golang` | `docker.io/library/golang` | `1.27.5-alpine` | `GOLANG_IMAGE` | deploy/docker/Dockerfile, deploy/kube-proxy/Dockerfile, deploy/k8s-api-proxy/Dockerfile, k8s-operator/Dockerfile, a2a/Dockerfile.authcallout, a2a/Dockerfile.dispatcher, a2a/Dockerfile.gateway, a2a/Dockerfile.hermes-bridge, a2a/Dockerfile.verifier, a2a/Dockerfile.web-console, a2a/Dockerfile.worker, a2a/Dockerfile.teams-inbound, a2a/Dockerfile.tools and hack/ghes-proxy/Dockerfile builder stages, and deploy/sandbox/Dockerfile (yq-builder stage). |
 | `python` | `docker.io/library/python` | `3.14-slim` | `PYTHON_IMAGE` | examples/inference-replay/replay-proxy/Dockerfile, hack/replay-proxy/Dockerfile, deploy/sandbox/Dockerfile and deploy/docker/Dockerfile (proxy-tools stage). |
 | `distroless-static` | `gcr.io/distroless/static` | `nonroot` | `DISTROLESS_IMAGE` | deploy/kube-proxy/Dockerfile, deploy/k8s-api-proxy/Dockerfile, k8s-operator/Dockerfile, a2a/Dockerfile.authcallout, a2a/Dockerfile.dispatcher, a2a/Dockerfile.gateway, a2a/Dockerfile.hermes-bridge, a2a/Dockerfile.verifier, a2a/Dockerfile.web-console, a2a/Dockerfile.teams-inbound and a2a/Dockerfile.tools runtime stages. |
 | `debian` | `docker.io/library/debian` | `trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0` | `DEBIAN_IMAGE` | agentplugins/*/Dockerfile and a2a/Dockerfile.persona-* base images, and the a2a/Dockerfile.worker runtime stage. |
@@ -288,7 +288,7 @@ The image holds no lockfile, and it leaves out three sets of tests: Hermes' own,
 
 An image scanner reads a lockfile as a list of installed packages, at versions older than the ones the image holds, and reports the sample credentials in tests as secrets. The build fails if a lockfile, or a test from one of those three sets, is in the finished image.
 
-Other tests stay. A Python package in the venv and a package under `mcp-remote`'s `node_modules` keep the tests they ship. Hermes' document skills keep their suites, because the PowerPoint skill names its suite as a step. This repository's `testdata` fixtures stay, because an evaluation case has the agent read one from the image.
+Other tests stay. A Python package in the venv and a package under `mcp-remote`'s `node_modules` keep the tests they ship. Hermes' document skills keep their suites, because the PowerPoint skill names its suite as a step. This repository's script fixtures stay, and an evaluation case has the agent run a script on one of them.
 
 One value changes in a running agent: Hermes takes `code_version` in `gateway_state.json` from `pyproject.toml`, so it is `null`. `hermes --version` still prints the version.
 
@@ -336,12 +336,21 @@ most:
   install pulls; add `build-time` only if you also rebuild from source.
 - `--dry-run` — print the copy plan and copy nothing.
 
+A release chart asks for its shipped profiles' persona and worker images by digest, so the mirror
+must hold byte-for-byte copies of them. `crane` and `skopeo` keep the digest; the `docker`
+fallback does not. For a mirror filled by `docker`, set `global.imageRegistryKeepsDigest: false`
+in the chart's values (through `extra_helm_values` with Terraform) and those images pull by tag.
+The [chart README](https://github.com/gke-labs/kube-agents/blob/main/charts/kube-agents/README.md#shipped-profile-images-by-digest)
+has the conditions.
+
 Destinations are flat, named after the inventory entry's `name`, so
-`quay.io/jetstack/cert-manager-webhook:v1.21.3` lands as
+`quay.io/jetstack/cert-manager-webhook:v1.21.3@sha256:<digest>` lands as
 `<prefix>/cert-manager-webhook:v1.21.3`. The `name`, not the repository's trailing segment —
 they are the same word for almost every entry, but where they differ the name wins, and
 `docker.io/pgvector/pgvector` lands as `<prefix>/hindsight-postgresql`. Every consumer below
 assumes that flat layout.
+
+A copy in the mirror keeps the tag, and a mirrored install pulls it by tag alone.
 
 ### 2. Point the install at it
 
@@ -439,19 +448,27 @@ make docker-build-agents \
 
 Unset args keep their upstream defaults, so an ordinary build is unchanged. Mirror the base
 images first with `INCLUDE=build-time`, and use `crane` or `skopeo` rather than `docker` — the
-Hermes pin is by digest, and a `docker pull`/`push` round trip changes it. A mirrored `golang` copy
-is frozen at whichever patch it was copied at, and the builder stages run with `GOTOOLCHAIN=local`.
-A later bump of the `go` directive in `k8s-operator/go.mod` past that patch therefore fails the
-rebuild instead of downloading a toolchain: re-mirror, or pass a patch-pinned `GOLANG_VERSION` on
-the same `make` command, for a tag that the mirror holds.
+Hermes pin is by digest, and a `docker pull`/`push` round trip changes it.
+
+A mirrored `golang` copy is frozen at whichever patch it was copied at, and the builder stages run
+with `GOTOOLCHAIN=local`. A later bump of the `go` directive in `k8s-operator/go.mod` past that
+patch therefore fails the rebuild instead of downloading a toolchain: re-mirror, or pass a
+patch-pinned `GOLANG_VERSION` on the same `make` command, for a tag that the mirror holds. The
+builder tag names a Go patch, so run `make mirror-images INCLUDE=build-time` again after a Go bump:
+the mirror does not hold the new tag until then. A build with an older `GOLANG_VERSION` does not
+have the fixes of that patch.
 
 `make docker-build-sandbox` takes `PYTHON_IMAGE`, `GOLANG_IMAGE` and `GOLANG_VERSION` the same way.
 The sandbox build compiles `yq` from source in a builder stage, so that the binary has the Go of
-the builder image and not the Go of an upstream release. That stage downloads the source archive
-of the pinned `yq` tag from `github.com`, which redirects to `codeload.github.com`, and checks it
-against a SHA-256 digest in the Dockerfile. It downloads the Go modules of `yq` from
-`proxy.golang.org` and checks each against the `go.sum` file of that source. It does not read the
-Go checksum database.
+the builder image and not the Go of an upstream release. The binary records the `yq` module and
+its version in its Go build information, so a scanner can compare an advisory for `yq` with that
+version.
+
+That stage downloads the Go module of the pinned `yq` version from `proxy.golang.org`, and checks
+its zip file against a module sum in the Dockerfile. It compares the `go.mod` file that the host
+gives beside the zip file with the `go.mod` file of that module. It downloads the Go modules that
+`yq` links from the same host and checks each against the `go.sum` file of that module. It does
+not read the Go checksum database.
 
 The sandbox build fails when the builder image has a Go older than `YQ_MIN_GO_VERSION` in the
 Dockerfile. A mirrored `golang` copy from before that patch is such an image: re-mirror, or pass a

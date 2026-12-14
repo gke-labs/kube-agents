@@ -140,7 +140,7 @@ func TestTeamsChoicePressIsATurnOnce(t *testing.T) {
 		t.Fatalf("a choice press was not a turn: %s", reason)
 	}
 	if msg.Text != "yes, restart it" || !msg.Click || msg.Intent != "" || msg.AuthorID != testTeamsUser ||
-		msg.Conversation != "teams:"+testTeamsChannel || gchatClickMessage(msg.MessageID) != testTeamsPosted {
+		msg.Conversation != "teams:"+testTeamsChannel || gchatClickMessage(msg.MessageID) != testTeamsPosted || msg.Clicked != testTeamsPosted {
 		t.Fatalf("press: %+v", msg)
 	}
 	if _, reason := press("f:31"); !strings.Contains(reason, "already waiting") {
