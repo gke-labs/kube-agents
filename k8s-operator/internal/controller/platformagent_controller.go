@@ -586,6 +586,9 @@ const (
 	// ServiceAccount the operator creates for another workload. See
 	// ReservedServiceAccountOverride.
 	reasonReservedServiceAccount = "ReservedServiceAccountName"
+	// reasonRestrictedServiceAccount: spec.security.serviceAccountName is a
+	// name the broker may not run as. See RestrictedServiceAccountOverride.
+	reasonRestrictedServiceAccount = "RestrictedServiceAccountName"
 )
 
 var (
@@ -1432,11 +1435,16 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// Identity annotation. The webhook refuses it at admission, but the chart
 	// ships the webhook off and it fails open, so this is the check that holds.
 	// The same rescue as the volume refusal below: keep the guardrails, render
-	// no workload.
-	if msg := ReservedServiceAccountOverride(instance); msg != "" {
+	// no workload. A restricted name (RestrictedServiceAccountName) is refused
+	// the same way, under its own reason.
+	saReason, msg := reasonReservedServiceAccount, ReservedServiceAccountOverride(instance)
+	if msg == "" {
+		saReason, msg = reasonRestrictedServiceAccount, RestrictedServiceAccountOverride(instance)
+	}
+	if msg != "" {
 		log.Info(msg)
 		guardrailErr := r.reconcileAgentNetworkGuardrails(ctx, instance)
-		if statusErr := r.updateStatusDegraded(ctx, instance, reasonReservedServiceAccount, msg, brokerNotReconciled); statusErr != nil {
+		if statusErr := r.updateStatusDegraded(ctx, instance, saReason, msg, brokerNotReconciled); statusErr != nil {
 			return ctrl.Result{}, statusErr
 		}
 		if guardrailErr != nil {
@@ -7497,9 +7505,9 @@ func requestedRuntimeClasses(agent *agentv1alpha1.PlatformAgent) []string {
 type workloadRenderState int
 
 const (
-	// brokerNotReconciled is the four refusals above reconcileCredentialProxy,
+	// brokerNotReconciled is the five refusals above reconcileCredentialProxy,
 	// which return with the broker and its exec tier untouched:
-	// ReservedServiceAccountName, ForbiddenVolumeMount,
+	// ReservedServiceAccountName, RestrictedServiceAccountName, ForbiddenVolumeMount,
 	// ShellSandboxCannotBeDisabled, RuntimeClassNotFound.
 	brokerNotReconciled workloadRenderState = iota
 	// workloadNotRendered is the refusals between the broker's reconcile and
