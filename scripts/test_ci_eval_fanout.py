@@ -940,10 +940,18 @@ class StateLockTest(unittest.TestCase):
     def test_every_case_on_the_builtin_schedule_run_now_stack_holds_its_lock(self):
         # The same against the canary stack: each apply removes its one state
         # file first and the grade reads the fire time in it, and the
-        # fleet-audit lane runs all of the stack's cases on one install.
-        cases = [t.parent.name for t in sorted(TASKS_DIR.glob("*/task.yaml")) if task_stack(t.parent.name) == BUILTIN_SCHEDULE_RUN_NOW_STACK]
+        # fleet-audit lane runs all of the stack's cases on one install. A
+        # stack that calls it as a module writes the same file.
+        def on_stack(case: str) -> bool:
+            stack = task_stack(case)
+            if not stack:
+                return False
+            return stack == BUILTIN_SCHEDULE_RUN_NOW_STACK or re.search(r'^\s*source\s*=\s*"\.\./builtin-schedule-run-now"', stack_text(stack), re.M) is not None
+
+        cases = [t.parent.name for t in sorted(TASKS_DIR.glob("*/task.yaml")) if on_stack(t.parent.name)]
         self.assertIn("fleet-audit-canary-shadow-run-stores-only", cases)
         self.assertIn("upgrade-retrospective-canary-merges-child-reviews", cases)
+        self.assertIn("ai-security-canary-shadow-run-stores-only", cases)
         for case in cases:
             with self.subTest(case=case):
                 self.assertEqual(self.state_lock(case), BUILTIN_SCHEDULE_RUN_NOW_LOCK)
