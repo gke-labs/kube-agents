@@ -2282,6 +2282,18 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 				return
 			}
 		}
+		// A session thread runs at one tier once tiers have their own
+		// identities (sessionTierRefusal), refused here, before anything
+		// about the route moves, as a profile task's tier is above: an open
+		// "/new" prompt, a clicked option and the pod are left as they were.
+		if route == nil && rec.SessionRouted && g.spawner != nil {
+			requester := TaskRequester{Backend: backend, Subject: requesterSubject(g.ps, backend, msg.AuthorID)}
+			if notice := g.sessionTierRefusal(rec, taskStart{Requester: requester}, true); notice != "" {
+				g.log.Info("session turn refused: the thread's authors are at different tiers", "conversation", rec.Key)
+				g.post(rec.Key, noticeTurnNotStarted+notice)
+				return
+			}
+		}
 		if route != nil {
 			// Steers and a stop reach the task on its own .in, under the
 			// profile it resolved to; the next plain ask re-homes as after a
@@ -4408,10 +4420,12 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	}
 	ownSession := rec.BusSession != "" && addressee == rec.BusSession
 	// A session thread runs at one tier once tiers have their own identities
-	// (sessionTierRefusal): refused before anything is minted or published.
+	// (sessionTierRefusal). routeTurn refuses a plain turn before the route
+	// moves; this holds every other way into a credentialed session turn to
+	// the same rule, before anything is minted or published.
 	if notice := g.sessionTierRefusal(rec, ts, ownSession); notice != "" {
 		g.log.Info("session turn refused: the thread's authors are at different tiers", "conversation", rec.Key)
-		g.post(rec.Key, notice)
+		g.post(rec.Key, noticeTurnNotStarted+notice)
 		return "", false
 	}
 	// correlationId is minted here and nowhere else — the originating user

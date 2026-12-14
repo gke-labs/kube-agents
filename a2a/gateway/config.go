@@ -803,8 +803,9 @@ type Config struct {
 	// on, each tier gets its own ServiceAccount, selected from the tier a
 	// credential carries, and a session thread runs at one tier, as a
 	// profile task's does (sessionTierRefusal). "true" is on; anything else,
-	// unset included, is off, the same parsing the broker and kube-proxy use.
-	// The operator renders it from spec.security.tierIdentity.
+	// unset included, is off: the parsing the broker and kube-proxy will use
+	// for the same name, which the operator will render from the
+	// PlatformAgent's tier-identity setting. No operator renders it yet.
 	TierIdentity bool
 
 	// SessionClusterView gives spawned session pods the temporary read-only

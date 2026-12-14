@@ -170,8 +170,9 @@ func (g *Gateway) tierFor(authors []TaskRequester, unknown bool) (capability.Tie
 // session pod keeps its working state (files, a kubeconfig, a clone) from
 // one turn to the next, so a thread that mixed tiers would let a lower
 // tier's turn read what a higher tier's turn left. The rule is a profile
-// task's (tierFor), with its notice, which names the way out: a new thread,
-// or /new. Off, each turn carries its own author's tier, as before. Only a
+// task's (tierFor), with its notice, which names the way out (a new thread;
+// /new also starts the authors over). Off, each turn carries its own
+// author's tier, as before. Only a
 // turn that carries a session turn credential is held to it
 // (mintsSessionTurnCredential): a turn without one is handed no
 // tier-scoped access.
