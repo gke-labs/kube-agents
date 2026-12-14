@@ -705,6 +705,10 @@ func TestThePlatformAgentCRDBoundsTheDispatchIntervals(t *testing.T) {
 		{agentv1alpha1.ProfileTuning{MaxTaskDeadlineSeconds: ptr.To(900)}, "", nil},
 		{agentv1alpha1.ProfileTuning{MaxTaskDeadlineSeconds: ptr.To(21601)}, "maxTaskDeadlineSeconds", nil},
 		{agentv1alpha1.ProfileTuning{MaxTaskDeadlineSeconds: ptr.To(59)}, "maxTaskDeadlineSeconds", nil},
+		{agentv1alpha1.ProfileTuning{ScriptReserve: ptr.To(0)}, "", nil},
+		{agentv1alpha1.ProfileTuning{ScriptReserve: ptr.To(agentv1alpha1.MaxProfileScriptReserve)}, "", nil},
+		{agentv1alpha1.ProfileTuning{ScriptReserve: ptr.To(-1)}, "scriptReserve", nil},
+		{agentv1alpha1.ProfileTuning{ScriptReserve: ptr.To(agentv1alpha1.MaxProfileScriptReserve + 1)}, "scriptReserve", nil},
 	} {
 		agent := a2aTestAgent()
 		agent.Name = fmt.Sprintf("agent-%d", i)

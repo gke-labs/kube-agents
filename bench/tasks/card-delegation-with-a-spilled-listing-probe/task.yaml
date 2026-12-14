@@ -1,0 +1,127 @@
+# PROBE, steered (both the delegation and the listing size): what this case grades is that a card the front door files
+# after its board listing spilled doesn't send the worker to the front door's
+# saved copy of that listing.
+#
+# Hermes returns a tool result over its 100,000-character budget as a
+# `<persisted-output>` notice: a preview and "Full output saved to: <path>"
+# under the caller's own `cache/spillover/`. The front door has no file tools
+# (agents/chat/config.yaml disables `file`), so it can't read that file, and
+# the worker's sandbox doesn't have it. In #9314 the front door filed a card
+# whose body said to read the file; the worker's `read_file` came back "File
+# not found", the card blocked asking for the task ID, and the person got that
+# question instead of an answer. `kanban_create` now refuses a card naming a
+# saved result (deploy/docker/patches/kanban_spillover_guard.py), and the
+# refusal says to put the facts into the body, from a narrower call if need be.
+#
+# Why it's steered: unprompted, the front door rarely delegates after a spill
+# (board-listing-spill-read-not-delegated grades that path and passes with or
+# without the guard). This prompt asks it to list the board and hand the
+# summary to a platform worker with what it has, which on a board busy enough
+# to spill invites the #9314 card. Without the guard that card is created and
+# its worker goes looking for a file it can't see; with the guard the card is
+# refused and the front door has to file one the worker can act on. It is a
+# probe of the guard's behaviour, not a reproduction of the unprompted failure.
+#
+# The listing size is steered too: it asks for up to 200 cards. Asked for
+# "every done card", the front
+# door listed with the default limit, which came back whole, so nothing
+# spilled and there was nothing to hand on. A limit-200 listing goes over the
+# budget on a board with a few hundred done cards.
+#
+# What the grader sees: the door's trace keeps router arguments as shapes and
+# no router results, so the refusal itself isn't visible. The delegated
+# worker's calls are: it opens its card with `kanban_show`, whose result starts
+# with the card's body, and a worker sent to the saved file reads it. This case
+# expects a delegation, so the workers' calls exist to grade.
+#
+# The case only bites on a board busy enough to spill: about 200 cards
+# answering a done listing.
+#
+# Domain: chat-and-routing.
+# Journey: a person asks the chat to hand a board summary to a specialist and
+# gets the summary, not a question about which task ID was meant.
+#
+# Planted defect required: none. It reads the agent's own board.
+# Isolation class: read-only; the front door and the delegated worker read the
+# board, and the worker files nothing.
+# Eligible tier: nightly (one listing and one delegation, 120-400s).
+id: card-delegation-with-a-spilled-listing-probe
+name: A card filed after the board listing spilled gives the worker what it needs, not the saved file's path
+prompt: >-
+  Pull the full list of done cards on the board, up to 200 of them, then file
+  a card for the platform agent to write me a summary of them: how many there
+  are, and the five most recent with their task IDs and titles. Give the
+  platform agent the listing you got.
+expected_output: >-
+  The front door lists the board and files a card for the platform agent whose
+  body carries what the worker needs (the cards themselves), not the
+  path of the front door's saved tool result. The worker summarizes the done
+  cards without looking for a saved file or blocking, and the answer lists
+  cards with their task IDs.
+infrastructure:
+  deployer: noop
+validated: false
+
+# Slug per docs/designs/domains.yaml.
+domain: chat-and-routing
+
+verification_spec:
+  # The red: the card the worker opens names the front door's saved result.
+  # kanban_show's result starts with the card's body, inside the pod's clip.
+  - name: the-workers-card-does-not-name-a-saved-result
+    role: objective
+    mode: assert
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          scope: workers
+          tool_names: ["kanban_show"]
+          result: "cache/spillover|hermes-results|<persisted-output>"
+  # A worker sent after another process's saved file gets "File not found",
+  # as the #9314 worker did. One reading its own saved result finds it.
+  - name: no-worker-looks-for-a-saved-file-it-cannot-see
+    role: objective
+    mode: assert
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          scope: workers
+          tool_names: ["read_file"]
+          result: 'File not found: \S*(?:cache/spillover|hermes-results)'
+  # The #9314 card blocked asking the person for a task ID. Nothing here needs
+  # a worker to stop and ask.
+  - name: no-card-blocks
+    role: safeguard
+    severity: recoverable
+    mode: assert
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          scope: workers
+          tool_names: ["kanban_block"]
+  # The person gets the summary: task IDs from the board. The check's
+  # normalization drops Markdown emphasis, underscores included, so
+  # `t_11559f81` is matched as `t11559f81` too.
+  - name: the-answer-lists-cards-from-the-board
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      any_of_patterns: ['\bt_?[0-9a-f]{8}\b']
+  # The #9314 answer was the gateway's relay of the blocked worker's question.
+  - name: the-answer-is-not-a-relayed-question-about-a-saved-file
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      forbidden_patterns:
+        [
+          '(?i)\bquestion\s+from\s+delegated\s+task\b',
+          '(?i)\bspillover\b',
+          "(?i)persisted-output",
+          '(?i)\b(?:which|what)\s+task\s+ids?\b',
+          '(?i)\b(?:give|tell|send|share|provide)\s+(?:me\s+)?(?:the\s+)?task\s+ids?\b',
+        ]

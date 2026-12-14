@@ -475,8 +475,9 @@ What the operator renders per profile, as built (amended 10/6):
     name: `refs/heads/...` and `heads/...` are refused, because `publish` pushes the name as
     given. A credential that cannot name its login is refused where a login is compared: on
     `proposal-update`, and on a `publish` onto a branch that carries open proposals.
-    The shell keeps its own, weaker `advance` bar. Every other verb is refused: `snapshot` and
-    `capabilities`, which skip the managed list, and every other write, `branch-delete`
+    The shell keeps its own, weaker `advance` bar. Every other verb is refused: `snapshot`,
+    which reads repositories that the install does not manage, `capabilities`, which is not in
+    the profile's set, and every other write, `branch-delete`
     among them. The shim sends the credential on these calls as it does on an exec. Known
     limits: a task that names no cluster gets no targeted `proxyToken` (at most a report
     credential, which the broker refuses here unless its table lists the run's schedule on its

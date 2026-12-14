@@ -36,7 +36,7 @@ func fillDepth(t *testing.T, d *Dispatcher, snap lib.DispatchConfig, profile, ti
 	t.Helper()
 	p, _ := profileOf(snap, profile)
 	for i := 0; i < n; i++ {
-		if h, why := d.reserve(snap, p, tier, kind, fmt.Sprintf("%s-%s-%s-%d-%d", profile, tier, kind, i, len(d.active)), false, unattendedChain, depth); h == nil {
+		if h, why := d.reserve(snap, p, tier, kind, fmt.Sprintf("%s-%s-%s-%d-%d", profile, tier, kind, i, len(d.active)), false, unattendedChain, false, depth); h == nil {
 			t.Fatalf("reserve %s/%s/%s #%d refused: %s", profile, tier, kind, i, why)
 		}
 	}
@@ -53,7 +53,7 @@ func refusedChain(d *Dispatcher, snap lib.DispatchConfig, profile, tier, kind st
 // refusedDepth is refusedChain at a given delegation depth (#9355).
 func refusedDepth(d *Dispatcher, snap lib.DispatchConfig, profile, tier, kind string, unattendedChain bool, depth int) string {
 	p, _ := profileOf(snap, profile)
-	h, why := d.reserve(snap, p, tier, kind, "probe", false, unattendedChain, depth)
+	h, why := d.reserve(snap, p, tier, kind, "probe", false, unattendedChain, false, depth)
 	if h != nil {
 		d.release(h, false)
 		return ""
@@ -155,7 +155,7 @@ func TestADepthTwoScheduledChainAtCeilingSixDoesNotWedge(t *testing.T) {
 	}
 	p, _ := profileOf(snap, "chat")
 	for i := range 2 {
-		g, why := d.reserve(snap, p, "read", lib.SubmitKindChild, fmt.Sprintf("grandchild-%d", i), false, true, 2)
+		g, why := d.reserve(snap, p, "read", lib.SubmitKindChild, fmt.Sprintf("grandchild-%d", i), false, true, false, 2)
 		if g == nil {
 			t.Fatalf("grandchild %d waits behind its own parent: %s", i, why)
 		}
