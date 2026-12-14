@@ -375,8 +375,8 @@ class FindingIdMatch(BaseModel):
     @field_validator("id_contains")
     @classmethod
     def _fragments_say_something(cls, value: list[str]) -> list[str]:
-        if any(not fragment for fragment in value):
-            raise ValueError("an empty id_contains fragment matches every finding")
+        # The character set needs one character or more, so an empty fragment (which would
+        # match every finding) is refused here too.
         odd = [fragment for fragment in value if not _FINDING_ID_FRAGMENT_RE.fullmatch(fragment)]
         if odd:
             raise ValueError(

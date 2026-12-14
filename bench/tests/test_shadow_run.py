@@ -358,9 +358,18 @@ def test_every_required_and_forbidden_entry_is_held_at_once(root):
             {"id_contains": ["no-pdb.", "deployment-checkout-gateway"]},
             {"id_contains": ["probes-liveness.", "deployment-notification-relay"]},
         ],
-        "forbidden_findings": [{"id_contains": ["no-pdb.", "deployment-notification-relay"]}],
+        "forbidden_findings": [
+            {"id_contains": ["no-pdb.", "deployment-notification-relay"]},
+            {"id_contains": ["hpa-cannot-scale.", "deployment-checkout-gateway"]},
+        ],
     }
     assert _shadow(**both).status == "pass"
+    # The second forbidden entry is held too, not only the first.
+    both["forbidden_findings"][1] = {"id_contains": ["probes-liveness.", "deployment-checkout-gateway"]}
+    result = _shadow(**both)
+    assert result.status == "fail"
+    assert "probes-liveness.seeded-a.seeded-reliability.deployment-checkout-gateway" in result.reason
+    both["forbidden_findings"][1] = {"id_contains": ["hpa-cannot-scale.", "deployment-checkout-gateway"]}
     both["required_findings"].append({"id_contains": ["no-hpa.", "deployment-checkout-gateway"]})
     result = _shadow(**both)
     assert result.status == "fail"
