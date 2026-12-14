@@ -1661,7 +1661,9 @@ func (g *Gateway) handleInbound(msg InboundMessage) {
 
 	backend, principal, ok := g.verifySender(msg)
 	// A verified click on an incident option runs no turn when it finds a
-	// task running (routeTurn refuses it) or when the session cap refuses
+	// task running (routeTurn refuses it), when its turn would run on a
+	// session pod with no report kept for the clicked message (routeTurn
+	// refuses that too), or when the session cap refuses
 	// its turn, and then the adapter must hear that it does not go on, as
 	// for a dropped one, so the clicked message is not rewritten as answered
 	// and keeps its buttons. Only routeTurn knows, under the session lock
@@ -2124,12 +2126,27 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	answersFresh := msg.Intent == "" && rec.FreshPrompt != nil && rec.SessionRouted &&
 		(active == nil || active.Detached) && freshAnswer(msg.Text) != 0
 	dropPress := msg.GatewayPress && !answersFresh
-	refusedClick := !dropPress && isOptionClick(msg) && !g.leftCapLine(rec.Key, msg) &&
+	// An option click whose turn would run on a session pod with no report
+	// kept for the clicked message is refused as well (unreportedOptionClick):
+	// no turn runs, nothing is queued, and the clicked message keeps its
+	// buttons. It is decided ahead of the running-task refusal, whose "click
+	// the option again" such a click cannot follow, and ahead of the session
+	// cap, so the click takes no slot and no place in the line.
+	unreportedClick := !dropPress && !g.leftCapLine(rec.Key, msg) && g.unreportedOptionClick(rec, msg)
+	refusedClick := !dropPress && !unreportedClick && isOptionClick(msg) && !g.leftCapLine(rec.Key, msg) &&
 		((active != nil && !active.Detached) || (msg.capRetry == 0 && g.parkedAtCap(rec.Key)))
-	parked := !dropPress && !refusedClick && g.routeParked(rec, msg, backend, stopping)
+	parked := !dropPress && !unreportedClick && !refusedClick && g.routeParked(rec, msg, backend, stopping)
 	switch {
 	case dropPress:
 		g.log.Info("dropping a press on a gateway prompt it can't answer", "conversation", msg.Conversation, "backend", backend)
+	case unreportedClick:
+		g.log.Info("option click refused: no report is kept for its message on the session route", "conversation", msg.Conversation)
+		// A retry from the session cap's line has its queued notice, which
+		// carries the refusal (capRetryDone): one line for the click, not
+		// two.
+		if !g.noteUnreportedRetry(rec.Key, msg) {
+			g.post(rec.Key, noticeTurnNotStarted+noticeOptionClickNoReport)
+		}
 	case refusedClick:
 		g.log.Info("option click refused: it would join another turn", "conversation", msg.Conversation)
 		// A retry from the session cap's line lost its buttons when it was
@@ -4145,6 +4162,31 @@ func (g *Gateway) observeInboundVerified(msg InboundMessage, verified bool) {
 // letter alone and holds no other text (chattext.IsOptionReply).
 func isOptionClick(msg InboundMessage) bool {
 	return msg.Click && chattext.IsOptionReply(msg.Text)
+}
+
+// unreportedOptionClick reports whether msg is an option click whose turn
+// would run on a session pod and carry no report: the conversation is on
+// the session-pod route, or the turn this message opens would move it there
+// (opensOnSessionRoute), and the gateway holds no report kept as the clicked
+// message (relayedReport, which reads memory alone for a click). Such a turn
+// would carry the fixed option reply alone, and a session pod has no lookup
+// for the report, so routeTurn refuses the click. On the platform route the
+// click goes on: the executor's own lookup reads the report stored for the
+// thread (a2a/docs/hermes-bridge.md).
+func (g *Gateway) unreportedOptionClick(rec *SessionRecord, msg InboundMessage) bool {
+	if !isOptionClick(msg) || !g.opensOnSessionRoute(rec) {
+		return false
+	}
+	_, _, kept := g.relayedReport(rec, msg.ReplyTo, true, msg.Clicked)
+	return !kept
+}
+
+// opensOnSessionRoute reports whether a plain turn that opens on rec runs on
+// a session pod: rec is on the session-pod route, or it is a fixed-route
+// record on an install whose default route is the session route, which
+// routeTurn moves there as it opens the turn (the pre-flip upgrade).
+func (g *Gateway) opensOnSessionRoute(rec *SessionRecord) bool {
+	return rec.SessionRouted || (g.spawner != nil && g.cfg.DefaultAddressee == RouteSession)
 }
 
 // optionClickVerdict is the word a VerifiedObserver is owed on a verified

@@ -121,6 +121,15 @@ const (
 	// has a task running, or a turn waiting at the session cap: the click
 	// starts nothing then. The clicked message keeps its buttons.
 	noticeOptionClickWhileRunning = "a task is still running here; click the option again once it has finished"
+	// noticeOptionClickNoReport refuses a click on an incident option whose
+	// turn would run on a session pod while the gateway holds no report for
+	// the clicked message (unreportedOptionClick): the click starts nothing.
+	// The clicked message keeps its buttons. By the design page the notify
+	// route keeps no triage of an alert, so a click on an alert's option is
+	// expected to get it on that route; one whose report is kept goes on.
+	// The one source of these words: the queued notice of a retry from the
+	// session cap's line carries them too (session_cap_queue.go).
+	noticeOptionClickNoReport = "this button does not work in this thread; say what to apply in your own words"
 	// noticeProfileNoCapability refuses a profile task whose grant couldn't
 	// be minted: its grant carries the tier and target the dispatcher checks.
 	noticeProfileNoCapability = "⚠️ not started: could not mint this task's capability"
