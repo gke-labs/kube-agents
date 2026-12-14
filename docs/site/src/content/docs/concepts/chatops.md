@@ -328,6 +328,8 @@ A typed reply in the alert's thread needs one only where the Slack adapter is se
 
 A later click runs nothing if someone the agent answers has already replied in the thread since the options appeared with `apply`, `apply B` or `apply Option B`. The letter is one the alert offers, when its options are lettered, and a please or thanks after the command does not change that. The same holds for a reply of `apply Option B: ` and that option's title, whole or clipped as the button shows it. The option buttons are then replaced with a line saying the alert was answered in the thread; link buttons stay.
 
+Through the A2A gateway on Slack and Microsoft Teams, each reply you type in the alert's thread, `apply Option B` included, replaces the option buttons with a line such as `✓ <your name>: <the first words of your reply>`. A command the gateway reads itself, such as `stop`, does not, and on Microsoft Teams the reply must mention the agent. Link buttons stay.
+
 The report arrives as a threaded reply as before when:
 
 - it does not parse into options;
@@ -448,7 +450,7 @@ A link button opens its link. A choice button is your reply: clicking it sends t
 
 A reply you type in the conversation answers the question the same way, with your reply's first words, unless it is a command the gateway reads itself: `stop`, a status question, `/session`, `/feedback` or a `delegate …` request. A next step an answer offers takes no typed reply, and a question posted to the home channel answers only by its buttons. A question is answered once, by the first click or reply, until the agent asks again on the same message. A button on a message posted before a gateway restart answers the same way.
 
-On Microsoft Teams, where the gateway serves it, the same messages arrive as one card: the bold first sentence, the detail, a plan's steps or a report's rows, the "why" section drawn open, and the buttons under it. A choice button and a typed reply answer as on Google Chat, and the card then shows `✓ <your name>: <the button, or your reply's first words>` by your Teams display name. When the card cannot be edited, as for one posted before a gateway restart, that line is posted as a new message.
+On Microsoft Teams, where the gateway serves it, the same messages arrive as one card: the bold first sentence, the detail, a plan's steps or a report's rows, the "why" section drawn open, and the buttons under it. A choice button and a typed reply answer as on Google Chat, and a typed reply in the thread of a home-channel post answers its question too. The card then shows `✓ <your name>: <the button, or your reply's first words>` by your Teams display name. When the card cannot be edited, as for one posted before a gateway restart, that line is posted as a new message.
 
 An install with `adaptiveCards: false` gets the text with no buttons; type the answer there.
 
