@@ -591,3 +591,31 @@ func TestAnOnDeleteBusTheGuardDoesntHoldIsntReportedPaused(t *testing.T) {
 		t.Fatalf("A2ABusServerVersion %+v; want no RollPaused: nothing is frozen or held", g.version)
 	}
 }
+
+// Review M (#9300): after the image is set back while frozen, a moved pod
+// that is gone keeps the partition (as before this change), and is recreated
+// on the StatefulSet's image, not the one it ran. The hold doesn't promise a
+// recreated pod its own revision once the image has changed again.
+func TestAHoldDoesntPromiseARecreatedPodItsRevisionAfterTheImageChanged(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.12.15", "nats:2.15.0-alpine", recJSON("2.12.15"))
+	rig.version["test-agent-a2a-nats-2"] = "2.15.0"
+	setBusRollState(t, rig, "test-agent-a2a-nats-2")
+	rig.reconcile()
+	rig.setLiveImage("nats:2.16.0-alpine")
+	sts := rig.sts()
+	sts.Status.UpdateRevision, sts.Status.UpdatedReplicas = "rev-third", 0
+	if err := rig.cl.Status().Update(context.Background(), sts); err != nil {
+		t.Fatal(err)
+	}
+	pod := &corev1.Pod{}
+	if err := rig.cl.Get(context.Background(), types.NamespacedName{Namespace: "test-ns", Name: "test-agent-a2a-nats-2"}, pod); err != nil {
+		t.Fatal(err)
+	}
+	if err := rig.cl.Delete(context.Background(), pod); err != nil {
+		t.Fatal(err)
+	}
+	g := rig.reconcile()
+	if !strings.Contains(g.message, "as long as the StatefulSet's image isn't changed again") {
+		t.Fatalf("hold %q; want the recreate promise qualified once the image has changed", g.message)
+	}
+}

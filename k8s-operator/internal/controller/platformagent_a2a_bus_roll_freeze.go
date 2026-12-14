@@ -80,9 +80,9 @@ const a2aBusRollPriorPartitionAnnotation = "kubeagents.x-k8s.io/a2a-bus-roll-pri
 // The notes the hold carries about the freeze: the StatefulSet's name, then
 // the partition.
 const (
-	a2aBusRollFreezeNote      = "Meanwhile the operator has paused the roll of StatefulSet %s at partition %d (annotated " + a2aBusRollFrozenAnnotation + "): no further server moves onto that image, and a recreated pod comes back on the revision it ran. It releases the partition once every server answers and the StatefulSet's image is safe for each; until then it reads the pods again on every reconcile."
+	a2aBusRollFreezeNote      = "Meanwhile the operator has paused the roll of StatefulSet %s at partition %d (annotated " + a2aBusRollFrozenAnnotation + "): no further server moves onto that image, and a recreated pod comes back on the revision it ran, as long as the StatefulSet's image isn't changed again. It releases the partition once every server answers and the StatefulSet's image is safe for each; until then it reads the pods again on every reconcile."
 	a2aBusRollFreezeWholeNote = " The pods on the new revision aren't the top ordinals, so no partition keeps every pod where it is: it holds them all, and a pod on the new revision below it that is recreated comes back on the older one."
-	a2aBusRollStrandedNote    = " %s, a revision the StatefulSet no longer names, so no partition keeps it there: one at its ordinal would roll it onto the StatefulSet's image now. A pod among them that is recreated comes back on %s, an older server over stores the newer one wrote."
+	a2aBusRollStrandedNote    = " %s, from a revision the StatefulSet no longer names, so no partition keeps it there: one at its ordinal would roll it onto the StatefulSet's image now. A pod among them that is recreated comes back on %s, an older server over stores the newer one wrote."
 	a2aBusRollOnDeleteNote    = "The operator can't pause the roll of StatefulSet %s: its update strategy is OnDelete, so any pod deleted comes back on the StatefulSet's image."
 )
 
@@ -108,23 +108,6 @@ func a2aBusRollPending(sts *appsv1.StatefulSet) bool {
 	return st.UpdateRevision != "" && st.UpdateRevision != st.CurrentRevision
 }
 
-// a2aBusFreezePartition is the partition that stops the bus roll where it
-// stands, read from the live pods and the StatefulSet's update revision on
-// every call: the lowest ordinal on the update revision, so every pod keeps
-// the revision it ran when recreated (a RollingUpdate moves the top ordinals
-// first). With none on it, the replicas. When the pods on it aren't the top
-// ordinals (deleted by hand, or an earlier partition), no partition keeps
-// them all, and it is the replicas with whole set.
-//
-// On a freeze that already stands (frozenAt >= 0, the partition it set), a
-// pod at or above frozenAt that is missing or terminating counts as moved:
-// it was on the new revision when frozen, and raising the partition over it
-// would bring it back on the older one.
-//
-// pending reports a roll the StatefulSet controller would carry on: an
-// update revision other than the current one, or a pod (not terminating) on
-// a revision other than the update revision, as after an image set back by
-// hand while frozen, which makes the update revision the current one again.
 // a2aBusStrandedPod is a live bus pod on neither the StatefulSet's current
 // nor its update revision, and the server image it runs.
 type a2aBusStrandedPod struct {
@@ -145,8 +128,23 @@ type a2aBusFreezeRead struct {
 	currentImage string
 }
 
-// a2aBusFreezePartition reads the partition the freeze holds, from the live
-// pods and status.updateRevision.
+// a2aBusFreezePartition is the partition that stops the bus roll where it
+// stands, read from the live pods and the StatefulSet's update revision on
+// every call: the lowest ordinal on the update revision, so every pod keeps
+// the revision it ran when recreated (a RollingUpdate moves the top ordinals
+// first). With none on it, the replicas. When the pods on it aren't the top
+// ordinals (deleted by hand, or an earlier partition), no partition keeps
+// them all, and it is the replicas with whole set.
+//
+// On a freeze that already stands (frozenAt >= 0, the partition it set), a
+// pod at or above frozenAt that is missing or terminating counts as moved:
+// it was on the new revision when frozen, and raising the partition over it
+// would bring it back on the older one.
+//
+// pending reports a roll the StatefulSet controller would carry on: an
+// update revision other than the current one, or a pod (not terminating) on
+// a revision other than the update revision, as after an image set back by
+// hand while frozen, which makes the update revision the current one again.
 //
 // A pod can be stranded on neither revision: one that moved to an earlier
 // update revision before the StatefulSet's image changed again (a third
@@ -155,8 +153,13 @@ type a2aBusFreezeRead struct {
 // partition onto the update revision, so a partition at its ordinal would
 // roll it onto the newest image now. Below the partition, a pod is left as
 // it runs until it is recreated, and then comes back on the current
-// revision. So the replicas are the only safe partition: the stranded pod
-// keeps running what it ran, and the hold names it and what a recreate does.
+// revision. So the partition stays above every stranded pod (the replicas
+// when no pod is on the update revision): the stranded pod keeps running
+// what it ran, and the hold names it and what a recreate does. A moved pod
+// that is missing or terminating after the image changed again still counts
+// as moved under a standing freeze, as above, and is recreated on the update
+// revision: no partition brings back a revision the StatefulSet no longer
+// names, so the hold no longer promises one once the image has changed.
 func (r *PlatformAgentReconciler) a2aBusFreezePartition(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet, frozenAt int32) (a2aBusFreezeRead, error) {
 	replicas := int32(1)
 	if sts.Spec.Replicas != nil {
