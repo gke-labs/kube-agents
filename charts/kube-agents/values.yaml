@@ -2305,8 +2305,22 @@ platformAgent:
   #       - name: compliance-audit
   #         suspend: false
   #
+  # destinations sends a built-in AgentSchedule's reports to a channel other
+  # than the home channel, one channel per chat platform. It takes a built-in
+  # AgentSchedule that posts to chat, and no roster job id and no canary; an
+  # entry the operator does not honour is reported on the PlatformAgent's
+  # BuiltinSchedules condition, and that schedule keeps the home channel.
+  #
+  #   schedules:
+  #     destinations:
+  #       - name: <built-in AgentSchedule>
+  #         slack: C0123ABCD
+  #         googleChat: spaces/AAAAexample
+  #
   # Reference: docs/site/src/content/docs/concepts/autonomous-watchdogs.md,
-  # "Disabling a watchdog"
+  # "Disabling a watchdog", and
+  # docs/site/src/content/docs/operator/platformagent-crd.md, "A schedule's
+  # reports in another channel"
   schedules: {}
   integration:
     # The forges the agent talks to, and the repositories on them. Set these

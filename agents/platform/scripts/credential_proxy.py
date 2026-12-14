@@ -1077,6 +1077,16 @@ WATCHER_K8S_PORT = 443
 # cut at the cap, which client-go answers by re-watching.
 WATCHER_WATCH_READ_TIMEOUT_S = 1100
 WATCHER_WATCH_MAX_S = 3600
+# How often an idle watch stream wakes from select.poll() to check watch
+# deadlines; downstream disconnects wake select.poll() immediately.
+WATCHER_WATCH_POLL_INTERVAL_S = 2.0
+# Trailing bytes http.client.HTTPResponse._read1_chunked leaves in its
+# BufferedReader between chunks; seeing only these means the next chunk has
+# not arrived yet.
+WATCHER_CHUNK_IDLE_TAIL = frozenset({b"", b"\r", b"\r\n"})
+WATCHER_WAIT_READY = "ready"
+WATCHER_WAIT_PEER_CLOSED = "peer_closed"
+WATCHER_WAIT_MAX_ELAPSED = "max_elapsed"
 # Forwarded from the caller when it has this shape: client-go negotiates JSON or
 # protobuf with it.
 WATCHER_K8S_ACCEPT_SHAPE = re.compile(r"^[\x20-\x7e]{1,256}\Z")
@@ -3291,7 +3301,8 @@ def executable_refusal_message(role: str, executable: str) -> str:
 #     task credential's permit (PROFILE_PERMIT_GATED_VCS_VERBS).
 #
 # Left out: `snapshot` (reads repositories this install does not manage),
-# `capabilities` (ungated by the managed list), and every other write --
+# `capabilities` (not granted: `_dispatch_vcs_post` would hold it to the managed
+# list for this role, vcs_verb_asks_managed_list), and every other write --
 # comments, closes, labels, issues, acknowledgements and `branch-delete`. None
 # of them is a step of putting a change up, and a permit that names one action
 # does not stretch to the rest.
@@ -3347,6 +3358,23 @@ def vcs_verb_permitted(role: str, verb: str) -> bool:
     """
     narrowed = ROLE_VCS_VERBS.get(role)
     return narrowed is None or verb in narrowed
+
+
+def vcs_verb_asks_managed_list(role: str, verb: str) -> bool:
+    """Whether ``_dispatch_vcs_post`` takes the resolve path for ``role`` and ``verb``.
+
+    On that path the registry resolves the request's repository, then the
+    project gate answers for a project repository, then the managed list is
+    asked, unless the project gate or the verb's own rule answers first. Two
+    requests do not come to that path whatever the answer here: a
+    role-selected verb that is read outside the host table, and the profile
+    role's ``identity`` with no repository, which the dispatch answers before.
+    The answer is yes for every verb outside ``vcs_broker.UNGATED_VERBS``. For
+    the profile role it is yes for an ungated verb too.
+    ``_validate_role_vcs_verbs`` asks this at import for each ungated verb in
+    the profile role's set; that set holds none.
+    """
+    return role == CALLER_ROLE_PROFILE or verb not in vcs_broker.UNGATED_VERBS
 
 
 # The entries of the Cloud API relay that the profile check passes
@@ -3782,6 +3810,7 @@ def _validate_role_vcs_verbs(
     table: dict[str, frozenset[str]],
     gated: frozenset[str] = PROFILE_PERMIT_GATED_VCS_VERBS,
     owned: frozenset[str] = PROFILE_OWNERSHIP_GATED_VCS_VERBS,
+    asks_managed_list: Callable[[str, str], bool] = vcs_verb_asks_managed_list,
 ) -> None:
     """Refuse a ``ROLE_VCS_VERBS`` entry that is not what it appears to be.
 
@@ -3790,8 +3819,12 @@ def _validate_role_vcs_verbs(
     "proposal-view"). Every verb must be one the route table serves, so a typo
     does not read as policy. And the MCP entry must hold no write verb: that
     role exists to read on behalf of callers outside the cluster, and a write
-    added to its set is the escalation this table is here to make loud. Raised
-    at import, as `_validate_route_roles` is, so a mis-edit is a red test.
+    added to its set is the escalation this table is here to make loud. The
+    profile entry may hold a verb that the managed list does not gate
+    (``vcs_broker.UNGATED_VERBS``) only while ``asks_managed_list``, the
+    question ``_dispatch_vcs_post`` asks before it resolves a repository, says
+    yes for that role and verb. Raised at import, as `_validate_route_roles`
+    is, so a mis-edit is a red test.
     """
     for role, verbs in table.items():
         if role not in CALLER_ROLES:
@@ -3835,14 +3868,33 @@ def _validate_role_vcs_verbs(
         )
     # A role-selected verb reads repositories nobody registered and clones into
     # the broker on the caller's say-so, which is wider than a read of a managed
-    # repository. An ungated verb skips the managed list altogether.
-    for role in (CALLER_ROLE_MCP, CALLER_ROLE_PROFILE):
-        unlisted = table.get(role, frozenset()) & (vcs_broker.ROLE_SELECTED_VERBS | vcs_broker.UNGATED_VERBS)
+    # repository. An ungated verb skips the managed list altogether for the MCP
+    # role; the check after this one holds the profile role's.
+    for role, wider in (
+        (CALLER_ROLE_MCP, vcs_broker.ROLE_SELECTED_VERBS | vcs_broker.UNGATED_VERBS),
+        (CALLER_ROLE_PROFILE, vcs_broker.ROLE_SELECTED_VERBS),
+    ):
+        unlisted = table.get(role, frozenset()) & wider
         if unlisted:
             raise ValueError(
                 f"ROLE_VCS_VERBS[{role!r}]: {', '.join(sorted(unlisted))} reads "
                 "repositories this install does not manage"
             )
+    # The profile role may hold an ungated verb only while `asks_managed_list`,
+    # the question `_dispatch_vcs_post` asks before it resolves a repository,
+    # says yes for the role and verb: an ungated verb it says no for is a red
+    # import. This check reads the function and not the dispatch: the
+    # conformance row of the hold is the guard of the call site in the dispatch.
+    unheld = sorted(
+        verb
+        for verb in table.get(CALLER_ROLE_PROFILE, frozenset()) & vcs_broker.UNGATED_VERBS
+        if not asks_managed_list(CALLER_ROLE_PROFILE, verb)
+    )
+    if unheld:
+        raise ValueError(
+            f"ROLE_VCS_VERBS[{CALLER_ROLE_PROFILE!r}]: {', '.join(unheld)} is not held to the "
+            "managed list for the profile role (vcs_verb_asks_managed_list)"
+        )
 
 
 _validate_role_vcs_verbs(ROLE_VCS_VERBS, PROFILE_PERMIT_GATED_VCS_VERBS, PROFILE_OWNERSHIP_GATED_VCS_VERBS)
@@ -14568,6 +14620,90 @@ def _caller_has_gone(caller: Any) -> bool:
     return bool(flags & CALLER_GONE_EVENTS)
 
 
+def _upstream_watch_has_buffered_data(
+    response: http.client.HTTPResponse,
+    upstream_sock: socket.socket,
+    restore_timeout: float,
+) -> bool:
+    """Return True if the upstream HTTPResponse already has unread body bytes
+    buffered in OpenSSL or BufferedReader without blocking on the socket."""
+    if response.isclosed() or response.fp is None:
+        return True
+    pending = getattr(upstream_sock, "pending", None)
+    if callable(pending) and pending() > 0:
+        return True
+    buffered = b""
+    try:
+        upstream_sock.setblocking(False)
+        try:
+            buffered = response.fp.peek(1)
+        except (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError):
+            buffered = b""
+        except OSError:
+            return True
+    finally:
+        with contextlib.suppress(OSError):
+            upstream_sock.settimeout(restore_timeout)
+    if response.chunked and response.chunk_left == 0:
+        return buffered not in WATCHER_CHUNK_IDLE_TAIL
+    return bool(buffered)
+
+
+def _wait_for_watch_read(
+    response: http.client.HTTPResponse,
+    upstream_sock: socket.socket | None,
+    client_sock: socket.socket | None,
+    started: float,
+    last_upstream_read: float,
+) -> str:
+    """Wait until upstream has watch data, the downstream peer disconnects,
+    or a watch deadline expires.
+
+    Uses ``select.poll`` (not ``select.select``) so file descriptors above
+    ``FD_SETSIZE`` (1024) work when hundreds of cluster watches are open at
+    once, and never triggers a socket timeout inside ``SocketIO`` (which
+    permanently poisons subsequent reads on the ``HTTPResponse``).
+    """
+    if upstream_sock is None or client_sock is None:
+        return WATCHER_WAIT_READY
+    if _upstream_watch_has_buffered_data(response, upstream_sock, WATCHER_WATCH_READ_TIMEOUT_S):
+        return WATCHER_WAIT_READY
+    try:
+        upstream_fd = upstream_sock.fileno()
+        client_fd = client_sock.fileno()
+    except (OSError, ValueError):
+        return WATCHER_WAIT_READY
+    if upstream_fd < 0:
+        return WATCHER_WAIT_READY
+    if client_fd < 0:
+        return WATCHER_WAIT_PEER_CLOSED
+    poller = select.poll()
+    poller.register(upstream_fd, select.POLLIN | select.POLLHUP | select.POLLERR)
+    # Watch only hang-up / error on the downstream socket, never EOF (POLLIN):
+    # a peer that shut only its writing half (SHUT_WR) after sending GET is
+    # still reading the watch stream (see CALLER_GONE_EVENTS / _caller_has_gone).
+    poller.register(client_fd, select.POLLHUP | select.POLLERR)
+    poll_timeout_ms = max(1, int(WATCHER_WATCH_POLL_INTERVAL_S * MILLISECONDS_PER_SECOND))
+    while True:
+        now = time.monotonic()
+        if now - started > WATCHER_WATCH_MAX_S:
+            return WATCHER_WAIT_MAX_ELAPSED
+        if now - last_upstream_read >= WATCHER_WATCH_READ_TIMEOUT_S:
+            raise TimeoutError("watch upstream read timed out")
+        remaining_s = min(
+            WATCHER_WATCH_POLL_INTERVAL_S,
+            WATCHER_WATCH_MAX_S - (now - started),
+            WATCHER_WATCH_READ_TIMEOUT_S - (now - last_upstream_read),
+        )
+        wait_ms = max(1, min(poll_timeout_ms, int(remaining_s * MILLISECONDS_PER_SECOND)))
+        ready = dict(poller.poll(wait_ms))
+        client_events = ready.get(client_fd, 0)
+        if client_events & CALLER_GONE_EVENTS:
+            return WATCHER_WAIT_PEER_CLOSED
+        if ready.get(upstream_fd, 0):
+            return WATCHER_WAIT_READY
+
+
 def _lower_priority(pid: int) -> None:
     """Run a background request's child at BACKGROUND_NICE (§4.2, §12), so an
     interactive command's child wins the CPU under contention. Set on the
@@ -21911,7 +22047,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 return
 
             # A describe or node-pool read naming an excluded cluster, or a serial
-            # port read naming one's node, for every
+            # port read or a compute instance, disk or instance-group describe
+            # naming one's node, for every
             # caller: after confinement, so a profile caller's argv carries its
             # target's project, location and cluster, and after the gates, so a
             # command they refuse has had its own rule (cluster_metadata_scope).
@@ -23744,13 +23881,30 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             self.end_headers()
             sent = 0
             cut_by_limit = False
+            client_sock = getattr(self, "connection", None)
+            last_upstream_read = time.monotonic()
             while True:
                 if watching and time.monotonic() - started > WATCHER_WATCH_MAX_S:
                     cut_by_limit = True
                     break
+                if watching:
+                    wait_state = _wait_for_watch_read(response, sock, client_sock, started, last_upstream_read)
+                    if wait_state == WATCHER_WAIT_MAX_ELAPSED:
+                        cut_by_limit = True
+                        break
+                    if wait_state == WATCHER_WAIT_PEER_CLOSED:
+                        LOGGER.info(
+                            "watcher k8s peer disconnected while idle; closing stream request_id=%s bytes=%d",
+                            request_id,
+                            sent,
+                        )
+                        self.close_connection = True
+                        cut_by_limit = True
+                        break
                 chunk = response.read1(API_RELAY_READ_CHUNK_BYTES)
                 if not chunk:
                     break
+                last_upstream_read = time.monotonic()
                 try:
                     self.wfile.write(chunk)
                     self.wfile.flush()
@@ -24392,9 +24546,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     # names every profile verb is already held to, so this adds
                     # knowledge of them and no reach: no repository is
                     # resolved, no forge is called, no credential is spent.
-                    # `capabilities`, which resolves any repository, stays
-                    # refused to the role. Every other role keeps identity's
-                    # repository requirement.
+                    # `capabilities` stays refused to the role. Every other
+                    # role keeps identity's repository requirement.
                     return self._answer_managed_repositories()
                 if verb == PROPOSAL_CLAIM_VERB:
                     # Burned before anything else is asked, so a claim whose
@@ -24427,7 +24580,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                             },
                         )
                         return TOOL_STATUS_BLOCKED
-                resolves = verb not in vcs_broker.UNGATED_VERBS and outside is None
+                resolves = vcs_verb_asks_managed_list(role, verb) and outside is None
                 if resolves:
                     try:
                         forge, repository = self.vcs.registry.resolve(named)
