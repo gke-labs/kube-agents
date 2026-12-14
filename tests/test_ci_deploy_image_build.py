@@ -293,7 +293,7 @@ class CiDeployImageBuildTest(unittest.TestCase):
         self.assertIn(_THIRD_BUILD_ID, self._calls("builds describe")[-1])
 
     def test_an_ok_line_naming_429_does_not_make_a_failure_a_rate_limit(self):
-        # #9211: the verify step's ok line is in every build's log; a compile
+        # #9211: the verify step's ok line is in the log whenever it runs; a compile
         # error after it is not resubmitted, and not blamed on the registry.
         result = self._run("FAILURE", log_line=f"{_SCHEDULER_OK_LINE}\\n{_LOG_LINE}")
         self.assertNotEqual(result.returncode, 0, result.stdout)
