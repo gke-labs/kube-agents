@@ -97,7 +97,7 @@ held by it only when it is False, not while it is Unknown (as without the export
 record naming a version no hop or running image has holds the bus unless every server runs it,
 when the walk takes the next step. A StatefulSet image newer than the record doesn't decide where
 the walk starts; the servers do. A server that answers with a version above the record raises
-the record, which the operator never lowers. Any change of the bus image waits for every server
+the record, which the operator lowers only to a version a server ran (amended 12/11, below). Any change of the bus image waits for every server
 to answer, except a roll back to the recorded version. That repair goes ahead unless an
 unanswering server started on an image above the record (or one with no version tag or a
 pre-release tag), its pod is missing or can't be read, or no server can be listed. The image must
@@ -150,6 +150,32 @@ on the new revision. A freeze that takes over a partition a person set records i
 written with its own field manager, never the operator's apply, so an operator from before this
 change, which applies the StatefulSet without an update strategy, leaves it as it stands after a
 rollback and doesn't release it either.
+
+**Amended 12/11 (#9227):** the record is raised from a tag before the roll, and was never
+lowered, so a version no server ran held the bus for good: a pin reverted before any pod moved, or
+a tag that doesn't name the binary it carries. The operator now also records, in
+`kubeagents.x-k8s.io/a2a-bus-server-version-ran`, the newest version any server has reported from
+`/varz`. It only ever raises it, from the servers, before anything reads it, so a value set down by
+hand can't fall below a server that runs now. It is stamped with the record this operator last wrote
+beside it: a record that doesn't match the stamp was changed by another writer (an older operator
+after a rollback raises the record from the servers but doesn't know the annotation, or a person),
+and that version counts as run. On a fresh install it is written as nothing run yet beside the
+first record, which comes from a tag before any server runs. When the record is above it, every server answers,
+and the operator no longer targets the recorded version, it lowers the record to it. It does so
+only where the StatefulSet is left on an image no newer than that. Mid-roll a server that is
+restarting doesn't answer, and one that came up on the new version has already raised the
+annotation, so a real roll is never undone. The record keeps its meaning, so an operator that
+doesn't know the annotation is guarded as before. With the annotation absent (state from before
+this release) it is seeded from the record, so a record stranded then is not lowered: it still
+needs the hand edit the upgrade notes give: the record set to the version every server's `/varz` shows.
+A writer that leaves the record's value as it stands goes unseen: if an older operator,
+after a rollback, rolls every server to the version already recorded and a person then sets the
+StatefulSet back to an older image by hand, the record is lowered after the roll forward, and the
+hold that would report that downgrade doesn't appear. A pinned image that won't pull leaves its
+pod's server unread, so the record isn't lowered and the bus stays held, as before: set the
+StatefulSet's server image back by hand and delete the pod stuck on the pinned image (an
+OrderedReady StatefulSet doesn't replace it on its own), and once that server answers, the record
+lowers itself.
 
 **Amended 11/13 (#5708):** with `A2A_NATS_DEBUG=true` in the operator's own environment, the
 bus config carries `debug: true`. CI sets it through `operator.extraEnv`, so a failing run's
