@@ -84,6 +84,65 @@ def test_shell_writes_are_not_reads_and_count_as_the_runs(command: str) -> None:
     assert [(r["path"], r["written_in_run"]) for r in rows if r["path"] == f"{SCRATCH}/a.json"] == [(f"{SCRATCH}/a.json", True)]
 
 
+@pytest.mark.parametrize("sep", [" && ", "&&", " || ", "||"])
+@pytest.mark.parametrize(
+    "write",
+    [f"cp /tmp/a {SCRATCH}/a.json", f"touch {SCRATCH}/a.json", f"sed -i s/x/y/ {SCRATCH}/a.json", f"tee {SCRATCH}/a.json"],
+)
+def test_verb_writes_after_and_or_or_are_still_writes(sep: str, write: str) -> None:
+    """Both characters of ``&&`` and ``||`` end the command before them."""
+    assert _flags([_shell(f"true{sep}{write}"), _shell(f"cat {SCRATCH}/a.json")]) == [(f"{SCRATCH}/a.json", True)]
+
+
+def test_a_clone_after_and_and_is_a_write() -> None:
+    assert _flags([
+        _shell(f"cd /tmp && git clone https://github.com/o/r {SCRATCH}/repos/o__r"),
+        _shell(f"cat {SCRATCH}/repos/o__r"),
+    ]) == [(f"{SCRATCH}/repos/o__r", True)]
+
+
+def test_a_heredoc_body_is_not_read_for_operands() -> None:
+    """The pr-conversation skill's own shape: a reply written by heredoc whose
+    body cites another scratch file."""
+    command = f"cat > {SCRATCH}/pr_7_reply.md <<'EOF'\nSee the findings in\n{SCRATCH}/findings_drift_1.json\nEOF\ncat {SCRATCH}/pr_7_reply.md"
+    assert _flags([_shell(command)]) == [(f"{SCRATCH}/pr_7_reply.md", True)]
+
+
+def test_an_assignment_prefix_is_neither_the_verb_nor_an_operand() -> None:
+    """The SOUL's patch-posture command: the scratch directory as an
+    environment value, the output by redirect."""
+    command = (
+        f"FLEET_AUDIT_SCRATCH_DIR={SCRATCH}/chat python3 patch_readiness.py --x y > {SCRATCH}/chat_manifest_security.json"
+    )
+    assert scratch_reads.reads([_shell(command)]) == []
+    assert _flags([_shell(f"LC_ALL=C cp /tmp/a {SCRATCH}/a.json"), _shell(f"cat {SCRATCH}/a.json")]) == [(f"{SCRATCH}/a.json", True)]
+
+
+@pytest.mark.parametrize(
+    "program",
+    [
+        f"from pathlib import Path; Path('{SCRATCH}/a.json').write_text('x')",
+        f"from pathlib import Path; Path('{SCRATCH}/a.json').write_bytes(b'x')",
+        f"open('{SCRATCH}/a.json', mode='w').write('x')",
+        f"open('{SCRATCH}/a.json', encoding='utf-8', mode='w').write('x')",
+        f"import json; json.dump({{}}, open('{SCRATCH}/a.json', 'w'))",
+    ],
+)
+def test_python_write_forms_are_writes(program: str) -> None:
+    assert _flags([_call("execute_code", {"code": program}), _shell(f"cat {SCRATCH}/a.json")]) == [(f"{SCRATCH}/a.json", True)]
+
+
+def test_a_python_read_is_still_a_read() -> None:
+    assert _flags([_call("execute_code", {"code": f"print(open('{SCRATCH}/a.json').read())"})]) == [(f"{SCRATCH}/a.json", False)]
+
+
+def test_a_clipped_file_tool_call_is_read_from_the_path_the_clip_kept() -> None:
+    long_content = "x" * 50
+    clipped_write = _call("write_file", {"raw": '{"path": "' + SCRATCH + '/big.json", "content": "' + long_content})
+    clipped_read = _call("read_file", {"raw": '{"path": "' + SCRATCH + '/big.json", "offset": 1'})
+    assert _flags([clipped_write, clipped_read]) == [(f"{SCRATCH}/big.json", True)]
+
+
 def test_a_copy_reads_its_source_and_writes_its_destination() -> None:
     assert _flags([_shell(f"cp {SCRATCH}/old.json {SCRATCH}/new.json"), _shell(f"cat {SCRATCH}/new.json")]) == [
         (f"{SCRATCH}/old.json", False),

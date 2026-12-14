@@ -41,13 +41,19 @@ How a call is read:
   ``--output-document``, ``--out``) of any command, of ``curl -o`` (combined
   short flags included) and of ``wget -O`` are written; ``rm``, ``rmdir`` and
   ``unlink`` neither read nor write; anything else is read. A path in a
-  Python ``open(path, "w")`` (or ``"a"``, ``"x"``) is written. A path that is
+  Python ``open(path, "w")`` (positional or ``mode=``, ``"a"`` and ``"x"``
+  too) or ``Path(path).write_text`` (and ``write_bytes``, ``touch``,
+  ``mkdir``, ``open`` for writing) is written. A path that is
   the directory itself, or ends with ``/``, is a listing;
 - ``$FLEET_AUDIT_SCRATCH_DIR`` (the fleet-audit chat sweep's directory) is
   read as ``/opt/data/scratch/chat``; any other variable is left as written.
 
-Not seen: a path reached through ``cd`` and a relative name, or a quoted path
-with a space in it.
+A heredoc's body is not read for operands, a leading ``NAME=value`` word is not
+an operand, and a clipped file-tool call is read from the path arguments the
+clip kept.
+
+Not seen: a path reached through ``cd`` and a relative name, a quoted path with
+a space in it, or a Python write that names its path through a variable.
 
 Calls are taken in time order (their ``at``) when every call that names a
 scratch path carries one, and in capture order otherwise; ``ordered_by`` says
@@ -112,8 +118,20 @@ LONG_OUTPUT_FLAGS = ("--output", "--output-file", "--output-document", "--out")
 SHORT_OUTPUT_FLAGS = {"curl": ("-o",), "wget": ("-O",)}
 #: A curl short-flag cluster ending in ``o`` (``-sSo``): the next word is written.
 _CURL_CLUSTER_RE = re.compile(r"-[A-Za-z]*o\Z")
-#: A Python open for writing, around the path: ``open('<path>', 'w')``.
-_PY_WRITE_OPEN_RE = re.compile(r"open\(\s*['\"](?P<path>[^'\"]+)['\"]\s*,\s*['\"][wax]")
+#: Python writes of a path: ``open('<path>', 'w')`` with the mode positional or
+#: as ``mode=``, and ``Path('<path>')`` followed by ``.write_text``,
+#: ``.write_bytes``, ``.touch``, ``.mkdir`` or an ``.open`` for writing.
+_PY_WRITE_RES = (
+    re.compile(r"open\(\s*['\"](?P<path>[^'\"]+)['\"](?:\s*,\s*['\"][wax]|[^)]*\bmode\s*=\s*['\"][wax])"),
+    re.compile(
+        r"Path\(\s*['\"](?P<path>[^'\"]+)['\"]\s*\)\s*\.\s*"
+        r"(?:write_text|write_bytes|touch|mkdir|open\(\s*(?:mode\s*=\s*)?['\"][wax])"
+    ),
+)
+#: A heredoc's opener (``<<EOF``, ``<<-'EOF'``, ``<< "END"``) and its word.
+_HEREDOC_RE = re.compile(r"<<-?\s*(['\"]?)(?P<word>\w+)\1")
+#: A leading ``NAME=value`` word of a command: an assignment, not an operand.
+_ASSIGNMENT_RE = re.compile(r"[A-Za-z_]\w*=\S*")
 #: The ops a read is.
 OP_LIST = "list"
 OP_READ = "read"
@@ -165,44 +183,81 @@ def _strings(value: Any) -> list[str]:
 
 def _arg_paths(entry: dict[str, Any]) -> list[str]:
     """The scratch paths in a file tool's path arguments, never its content."""
+    from kube_agents_bench.verifiers import _CLIPPED_ARGS_KEY, _read_clipped_args  # lazy: verifiers is heavy
+
     args = entry.get("args")
     if not isinstance(args, dict):
         return []
+    if set(args) == {_CLIPPED_ARGS_KEY} and isinstance(args[_CLIPPED_ARGS_KEY], str):
+        # Clipped in the pod: the path keys the clip kept, which it keeps first.
+        args = _read_clipped_args(args[_CLIPPED_ARGS_KEY])
     texts = [s for key, value in args.items() if key in PATH_KEYS for s in _strings(value)]
     return [_normal(m.group(0)) for text in texts for m in SCRATCH_PATH_RE.finditer(_expand(text))]
 
 
+def _blank_heredocs(text: str) -> str:
+    """The text with each heredoc's body blanked to spaces (lines kept), so a
+    path the body cites is not read as a command's operand. The opener's own
+    line, with its redirect, stays."""
+    out = list(text)
+    pos = 0
+    while (m := _HEREDOC_RE.search(text, pos)) is not None:
+        body_start = text.find("\n", m.end())
+        if body_start == -1:
+            break
+        body_start += 1
+        end = re.compile(r"^[ \t]*" + re.escape(m.group("word")) + r"[ \t]*$", re.M).search(text, body_start)
+        body_end = end.start() if end else len(text)
+        for k in range(body_start, body_end):
+            if out[k] != "\n":
+                out[k] = " "
+        pos = end.end() if end else len(text)
+    return "".join(out)
+
+
 def _shell_events(command: str) -> list[tuple[str, str]]:
     """The command's scratch paths in order, each ``("read", path)`` or ``("write", path)``."""
-    text = _expand(command)
-    py_writes = {m.start("path") for m in _PY_WRITE_OPEN_RE.finditer(text)}
+    text = _blank_heredocs(_expand(command))
+    py_writes = {m.start("path") for regex in _PY_WRITE_RES for m in regex.finditer(text)}
     events: list[tuple[str, str]] = []
+    spans: list[tuple[int, int]] = []
     start = 0
-    bounds = [m.start() for m in _COMMAND_SEPARATOR_RE.finditer(text)] + [len(text)]
-    for end in bounds:
+    for sep in _COMMAND_SEPARATOR_RE.finditer(text):
+        spans.append((start, sep.start()))
+        start = sep.end()
+    spans.append((start, len(text)))
+    for start, end in spans:
         segment = text[start:end]
         seg_paths = list(SCRATCH_PATH_RE.finditer(segment))
-        if seg_paths:
-            words = segment.split()
-            verb = words[0].rsplit("/", 1)[-1] if words else ""
-            subverb = words[1] if len(words) > 1 else ""
-            last = seg_paths[-1]
-            for m in seg_paths:
-                path = _normal(m.group(0))
-                before = segment[: m.start()]
-                if _REDIRECT_RE.search(before) or (start + m.start()) in py_writes:
-                    events.append(("write", path))
-                elif verb in REMOVE_VERBS:
-                    continue
-                elif verb in WRITE_VERBS or (verb == "sed" and any(w.startswith("-i") for w in words[1:])):
-                    events.append(("write", path))
-                elif (verb in COPY_VERBS or (verb == "git" and subverb == "clone")) and m is last:
-                    events.append(("write", path))
-                elif _after_output_flag(before, verb):
-                    events.append(("write", path))
-                else:
-                    events.append(("read", path))
-        start = end + 1
+        if not seg_paths:
+            continue
+        # Leading NAME=value words set the command's environment: neither the
+        # verb nor an operand.
+        assigned_until = 0
+        for word in re.finditer(r"\S+", segment):
+            if not _ASSIGNMENT_RE.fullmatch(word.group(0)):
+                break
+            assigned_until = word.end()
+        words = segment[assigned_until:].split()
+        verb = words[0].rsplit("/", 1)[-1] if words else ""
+        subverb = words[1] if len(words) > 1 else ""
+        operands = [m for m in seg_paths if m.start() >= assigned_until]
+        last = operands[-1] if operands else None
+        for m in seg_paths:
+            path = _normal(m.group(0))
+            before = segment[: m.start()]
+            if _REDIRECT_RE.search(before) or (start + m.start()) in py_writes:
+                events.append(("write", path))
+            elif m.start() < assigned_until or verb in REMOVE_VERBS:
+                continue
+            elif verb in WRITE_VERBS or (verb == "sed" and any(w.startswith("-i") for w in words[1:])):
+                events.append(("write", path))
+            elif (verb in COPY_VERBS or (verb == "git" and subverb == "clone")) and m is last:
+                events.append(("write", path))
+            elif _after_output_flag(before, verb):
+                events.append(("write", path))
+            else:
+                events.append(("read", path))
     return events
 
 
