@@ -42,7 +42,9 @@ const (
 	planMaxQuietDays = 365
 )
 
-var rePlanID = regexp.MustCompile(`^PLN-\d{4}-\d{3,}$`)
+// The sequence takes three to six digits, so an id stays short enough for
+// every digest line that names it.
+var rePlanID = regexp.MustCompile(`^PLN-[0-9]{4}-[0-9]{3,6}$`)
 
 // planPhaseKeys and planGateKeys are the only keys a phase and a gate item may
 // carry, so a misspelt key is refused rather than read as absent.
@@ -61,7 +63,7 @@ func isRecordOrPlanID(id string) bool {
 func validatePlan(r Record) []string {
 	var errs []string
 	if !rePlanID.MatchString(r.Meta.ID) {
-		errs = append(errs, fmt.Sprintf("id %q must match PLN-YYYY-NNN", r.Meta.ID))
+		errs = append(errs, fmt.Sprintf("id %q must match PLN-YYYY-NNN, with 3 to 6 digits after the year", r.Meta.ID))
 	}
 	switch r.Meta.Status {
 	case StatusProposed, StatusActive, StatusDone, StatusAbandoned:
