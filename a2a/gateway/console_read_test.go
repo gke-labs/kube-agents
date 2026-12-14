@@ -434,3 +434,39 @@ func TestALaterMessageDoesNotClaimAConversationWhoseOpeningTurnWaitsAtTheCap(t *
 		t.Fatalf("alice's waiting turn's retry: ok=%v owner=%v, want alice", ok, rec.Owner)
 	}
 }
+
+// startConsoleReads answers only an ask whose reply subject is in
+// a2a.console.reply.>: one naming another subject the gateway publishes to
+// gets nothing, while a good one is answered (here refused, with no token
+// setting).
+func TestTheConsoleReadRouteAnswersOnlyTheReplyNamespace(t *testing.T) {
+	t.Parallel()
+	r := startRigWith(t, func(c *Config) { c.ConsoleRead = true })
+	nc, err := connectTest(r.url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	bad, err := nc.SubscribeSync("chat.console." + crTokenA + ".out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	good, err := nc.SubscribeSync("a2a.console.reply.r1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ask := []byte(`{"token":"x"}`)
+	waitFor(t, "the route answers a good ask", func() bool {
+		if err := nc.PublishRequest("a2a.console.read.conversations", "a2a.console.reply.r1", ask); err != nil {
+			t.Fatal(err)
+		}
+		m, err := good.NextMsg(500 * time.Millisecond)
+		return err == nil && bytes.Contains(m.Data, []byte(`"code":"refused"`))
+	})
+	if err := nc.PublishRequest("a2a.console.read.conversations", "chat.console."+crTokenA+".out", ask); err != nil {
+		t.Fatal(err)
+	}
+	if m, err := bad.NextMsg(time.Second); err == nil {
+		t.Fatalf("an ask naming chat.console.*.out was answered there: %s", m.Data)
+	}
+}
