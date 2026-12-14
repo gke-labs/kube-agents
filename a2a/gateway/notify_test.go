@@ -571,14 +571,16 @@ type fakeConversations struct {
 	// posts made by then.
 	marks       []string
 	postsAtMark []int
-	// kept records KeepReport calls as "conversation root text".
-	kept []string
+	// kept records KeepReport calls as "conversation root text", and
+	// keptMessages the message each was kept with.
+	kept, keptMessages []string
 }
 
-func (f *fakeConversations) KeepReport(conversation, root, text string) {
+func (f *fakeConversations) KeepReport(conversation, root, message, text string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.kept = append(f.kept, conversation+" "+root+" "+text)
+	f.keptMessages = append(f.keptMessages, message)
 }
 
 func (f *fakeConversations) MarkConversation(conversation, update string, mark MarkState) {
@@ -1034,22 +1036,53 @@ func TestARequestWhileStoppingIsARetry(t *testing.T) {
 // A card's report posted into a chat thread is kept under the thread's key
 // with no task named, for the reply under it; a note without the report
 // mark is not kept, and a post into a key every top-level message shares
-// (a thread-less DM) is not a thread, so it is not kept either.
+// (a thread-less DM) is not a thread, so it is not kept either. The report
+// is kept with the id of the post it landed as, which a click on that post
+// names.
 func TestAChatThreadReportIsKeptUnderItsKeyAlone(t *testing.T) {
 	conv := &fakeConversations{contexts: map[string]string{"slack:C1/1699.1": "ctx-1", "slack:dm/D1": "ctx-2"}}
 	n := newTestSlackNotifier(t, &fakeNotifyPoster{})
 	n.SetConversations(conv)
+	var posted []string
 	for _, req := range []lib.NotifyRequest{
 		{Text: "np-quartz-7 is at 92%", Conversation: "slack:C1/1699.1", ContextID: "ctx-1", Report: true},
 		{Text: "⏳ reading pod state", Conversation: "slack:C1/1699.1", ContextID: "ctx-1"},
 		{Text: "a report in a DM", Conversation: "slack:dm/D1", ContextID: "ctx-2", Report: true},
 	} {
-		if got := serveJSON(t, n, req); got.Error != "" || got.MessageID == "" {
+		got := serveJSON(t, n, req)
+		if got.Error != "" || got.MessageID == "" {
 			t.Fatalf("reply = %+v, want a post for %q", got, req.Text)
 		}
+		posted = append(posted, got.MessageID)
 	}
 	want := []string{"slack:C1/1699.1  np-quartz-7 is at 92%"}
 	if !reflect.DeepEqual(conv.kept, want) {
 		t.Fatalf("kept = %q, want %q", conv.kept, want)
+	}
+	if !reflect.DeepEqual(conv.keptMessages, posted[:1]) {
+		t.Fatalf("kept with the messages %q, want the report's post %q", conv.keptMessages, posted[:1])
+	}
+}
+
+// A report sent with an update key that already has a message in the thread
+// edits that message, and is kept with the id of the edited message: the
+// one a click on its buttons names.
+func TestAKeyedReportEditIsKeptWithTheEditedMessage(t *testing.T) {
+	conv := &fakeConversations{contexts: map[string]string{"slack:C1/1699.1": "ctx-1"}}
+	n := newTestSlackNotifier(t, &fakeNotifyPoster{})
+	n.SetConversations(conv)
+	var posted []string
+	for _, text := range []string{"the report", "the report, edited"} {
+		got := serveJSON(t, n, lib.NotifyRequest{Text: text, Conversation: "slack:C1/1699.1", ContextID: "ctx-1", Report: true, Update: "card-1"})
+		if got.Error != "" || got.MessageID == "" {
+			t.Fatalf("reply = %+v, want a post for %q", got, text)
+		}
+		posted = append(posted, got.MessageID)
+	}
+	if posted[0] != posted[1] {
+		t.Fatalf("the keyed report landed as %q, want one message edited in place", posted)
+	}
+	if !reflect.DeepEqual(conv.keptMessages, posted) {
+		t.Fatalf("kept with the messages %q, want the edited message both times %q", conv.keptMessages, posted)
 	}
 }

@@ -108,7 +108,7 @@ func TestPlantedReportsAreKeptApartFromRelayedOnes(t *testing.T) {
 	r := startInjectRig(t)
 	armPlant(t, r)
 	const thread = "slack:C0123/1700000000.000100"
-	r.g.reports.put(thread, "", "a real thread's report")
+	r.g.reports.put(thread, "", "", "a real thread's report")
 	for i := range pushedReportsConversationsMax + 1 {
 		if status, _ := plant(t, r, fmt.Sprintf("eval-flood-%d", i), plantBody(t, "r"), injectTestToken); status != http.StatusOK {
 			t.Fatalf("plant %d: status %d", i, status)
@@ -121,7 +121,7 @@ func TestPlantedReportsAreKeptApartFromRelayedOnes(t *testing.T) {
 		t.Fatal("a plant was kept with the notify route's reports")
 	}
 
-	r.g.reports.put(injectKeyPrefix+"eval-plant-5", plantRootPrefix+"0123abcd", "kept by the notify route")
+	r.g.reports.put(injectKeyPrefix+"eval-plant-5", plantRootPrefix+"0123abcd", "", "kept by the notify route")
 	parts := injectTurnParts(t, r, injectRequest{Conversation: "eval-plant-5", Author: injectTestAuthor,
 		Text: "and?", ReplyTo: plantRootPrefix + "0123abcd"})
 	if got, found, _ := lib.PushedReportOf(parts); found {

@@ -162,7 +162,7 @@ func TestTurnDelegateServerCarriesTheTurnsSocketAndTargets(t *testing.T) {
 		return &lib.Envelope{Payload: raw}
 	}
 
-	s := turnDelegateServer(tmpl, true, "/run/turn-1.sock", msg(part))
+	s := turnDelegateServer(tmpl, true, "/run/turn-1.sock", DefaultDelegateTaskDir, msg(part))
 	if s.Env[EnvDelegateSocket] != "/run/turn-1.sock" {
 		t.Errorf("socket %q, want the turn's", s.Env[EnvDelegateSocket])
 	}
@@ -170,10 +170,10 @@ func TestTurnDelegateServerCarriesTheTurnsSocketAndTargets(t *testing.T) {
 	if err := json.Unmarshal([]byte(s.Env[EnvDelegateTargets]), &gotTargets); err != nil || len(gotTargets.Targets) != 2 || gotTargets.Targets[1].Name != "e2e5" {
 		t.Errorf("targets %q (%v), want the turn's two", s.Env[EnvDelegateTargets], err)
 	}
-	if s := turnDelegateServer(tmpl, true, "/run/turn-2.sock", msg()); s.Env[EnvDelegateTargets] != "" {
+	if s := turnDelegateServer(tmpl, true, "/run/turn-2.sock", DefaultDelegateTaskDir, msg()); s.Env[EnvDelegateTargets] != "" {
 		t.Errorf("a turn with no part kept a list: %q", s.Env[EnvDelegateTargets])
 	}
-	if turnDelegateServer(tmpl, false, "/run/turn-3.sock", msg(part)) != nil || turnDelegateServer(nil, true, "/run/t.sock", msg()) != nil || turnDelegateServer(tmpl, true, "", msg()) != nil {
+	if turnDelegateServer(tmpl, false, "/run/turn-3.sock", DefaultDelegateTaskDir, msg(part)) != nil || turnDelegateServer(nil, true, "/run/t.sock", DefaultDelegateTaskDir, msg()) != nil || turnDelegateServer(tmpl, true, "", DefaultDelegateTaskDir, msg()) != nil {
 		t.Error("a turn that may not delegate got a server")
 	}
 	if tmpl.Env[EnvDelegateSocket] != "/run/base.sock" || tmpl.Env[EnvDelegateTargets] == "" {
@@ -225,12 +225,12 @@ func TestTurnDelegateServerCarriesTheScopeClustersBesideTheTargets(t *testing.T)
 		}
 		return &lib.Envelope{Payload: raw}
 	}
-	s := turnDelegateServer(tmpl, true, "/run/t.sock", msg(targets, scope))
+	s := turnDelegateServer(tmpl, true, "/run/t.sock", DefaultDelegateTaskDir, msg(targets, scope))
 	var got lib.ScopeClusters
 	if err := json.Unmarshal([]byte(s.Env[EnvScopeClusters]), &got); err != nil || got.Count != 1 || len(got.Clusters) != 1 {
 		t.Errorf("scope %q (%v), want the turn's page", s.Env[EnvScopeClusters], err)
 	}
-	if s := turnDelegateServer(tmpl, true, "/run/t.sock", msg(targets)); s.Env[EnvScopeClusters] != "" {
+	if s := turnDelegateServer(tmpl, true, "/run/t.sock", DefaultDelegateTaskDir, msg(targets)); s.Env[EnvScopeClusters] != "" {
 		t.Errorf("a turn with no page kept the template's: %q", s.Env[EnvScopeClusters])
 	}
 }

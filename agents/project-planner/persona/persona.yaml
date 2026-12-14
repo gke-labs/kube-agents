@@ -10,12 +10,31 @@ model: model-default
 tools:
   - read_file
   - shell
+parameters:
+  - name: dry_run
+    description: >-
+      "true" for the weekly review's shadow run (its built-in canary): the
+      review keeps its state and digest in its own report-store stream, marked
+      as a shadow stream, and posts nothing.
+    required: false
 requires:
   commands: [python3, git]
 answer:
-  # The verdict lines "## The answer" in instructions.md tells the model to
-  # open with. The worker withholds a reply that opens any other way, so a
-  # reply carrying the model's working ahead of its answer never reaches the
-  # asker (#8767). TestTheProjectPlannerAnswerContractMatchesItsVerdictLines
-  # keeps this list and those lines the same.
-  opensWith: ["Yes:", "Not that I can find", "Partly:"]
+  # The opening lines instructions.md tells the model to start with: the
+  # three verdict lines of "## The answer", the weekly review's digest header
+  # and its [SILENT], its failure line, and a record proposal's two openings. The worker withholds a reply that opens any
+  # other way, so a reply carrying the model's working ahead of its answer
+  # never reaches the asker (#8767).
+  # TestTheProjectPlannerAnswerContractMatchesItsVerdictLines keeps this list
+  # and those lines the same.
+  opensWith:
+    [
+      "Yes:",
+      "Not that I can find",
+      "Partly:",
+      "Project review,",
+      "[SILENT]",
+      "Project review failed:",
+      "Record proposal:",
+      "No record to offer:",
+    ]

@@ -77,6 +77,12 @@ WHOAMI = "plugins/servlet/applinks/whoami"
 #: A cheap authenticated read, asked for its `X-AUSERNAME` header only.
 WHO_ANSWERS = f"{REST}/application-properties"
 
+#: The first release whose pull requests can be drafts, as (major, minor),
+#: and the field of the application properties that carries the release.
+DRAFTS_SINCE = (8, 18)
+VERSION_FIELD = "version"
+_VERSION_RE = re.compile(r"(\d+)\.(\d+)")
+
 #: The response header that names the authenticated caller, lower-cased as
 #: the transport hands headers over.
 USERNAME_HEADER = "x-ausername"
@@ -432,6 +438,26 @@ class BitbucketDataCenterForge(Forge):
 
     # -- proposals ----------------------------------------------------------
 
+    # `makes_drafts` reads the instance's release.
+    reads_draft_support = True
+
+    def makes_drafts(self, api: Callable, repo: str) -> bool | None:
+        """Whether this instance is new enough for draft pull requests.
+
+        An older instance ignores the `draft` field and opens the pull request
+        ready for review, so the release is read before a draft is asked for.
+        `None` when the release cannot be read.
+        """
+        try:
+            properties = api("GET", WHO_ANSWERS)
+        except WorkspaceError:
+            return None
+        release = properties.get(VERSION_FIELD) if isinstance(properties, dict) else None
+        found = _VERSION_RE.match(str(release or ""))
+        if not found:
+            return None
+        return (int(found.group(1)), int(found.group(2))) >= DRAFTS_SINCE
+
     def proposal_create(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
         self.refuse_labels("proposal-create", payload)
         body: dict[str, Any] = {
@@ -568,6 +594,10 @@ class BitbucketDataCenterForge(Forge):
                 for reviewer in current.get("reviewers") or []
                 if translate.actor(reviewer)
             ]
+            if current.get("draft"):
+                # Sent back as it was read, so an update of the text cannot
+                # mark a draft ready.
+                body["draft"] = True
             return api("PUT", path, body=body)
 
         node = self._versioned(api, path, write)

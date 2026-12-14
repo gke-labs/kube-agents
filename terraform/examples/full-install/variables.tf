@@ -1075,7 +1075,7 @@ variable "enable_cert_manager" {
 }
 
 variable "cert_manager_version" {
-  description = "cert-manager chart version. Values below 1.15.x need the crds.enabled key in main.tf renamed back to installCRDs."
+  description = "cert-manager chart version. At the default, an install that is not mirrored pulls each cert-manager image by the tag and digest images.json pins; at another version it pulls the tags of that chart version, with no digest. Values below 1.15.x need the crds.enabled key in main.tf renamed back to installCRDs."
   type        = string
   default     = "v1.21.3"
 }
@@ -1147,6 +1147,12 @@ variable "stockout_pubsub_logging_identity_propagation_duration" {
     condition     = can(regex("^[0-9]+(\\.[0-9]+)?(ms|s|m|h)$", var.stockout_pubsub_logging_identity_propagation_duration))
     error_message = "stockout_pubsub_logging_identity_propagation_duration must be a number followed by one of ms, s, m or h, e.g. 60s or 2m. time_sleep does not accept the multi-unit form (1m30s). An empty value is not the default: remove a blank TF_VAR_ line rather than exporting \"\"."
   }
+}
+
+variable "enable_profile_skill_metric" {
+  description = "Create the log-based metric <cluster>-profile-worker-reported-skill-calls, which counts the skill calls of profile tasks from the worker's own log line. The applying identity needs the logging.logMetrics permissions (create, get, update and delete), which roles/editor holds. Set false for an identity without them, or for a project that already holds a metric of that name which this install did not create. Set false on an install that created the metric, the next apply deletes it."
+  type        = bool
+  default     = true
 }
 
 variable "enable_drift_pubsub" {

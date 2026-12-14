@@ -31,6 +31,7 @@ from unittest import mock
 import yaml
 
 import credential_proxy
+import forge_budget
 import credential_proxy_client
 
 
@@ -701,6 +702,8 @@ class GitHardeningTest(unittest.TestCase):
             "help.autocorrect": "0",
             # A push stays in the repository that the command names.
             "push.recurseSubmodules": "no",
+            # A plain push sends no push option a repository's config names.
+            "push.pushOption": "",
         }
         for key, value in expected.items():
             result = executor.execute(
@@ -1128,6 +1131,81 @@ class GitHardeningTest(unittest.TestCase):
                     self.assertEqual(0, pushed.returncode, pushed.stderr)
                     self.assertEqual(not pinned, module_remote_got_the_commit(), pushed.stderr)
 
+    # -- a push that carries push options ---------------------------------------
+
+    PUSH_OPTION_REFUSAL = (
+        "`git push -o` and `--push-option` are refused: a push option is sent to the remote, "
+        "which may act on it, and the broker does not read it."
+    )
+
+    def test_a_push_with_a_push_option_is_refused(self):
+        from credential_proxy import GIT_PUSH_OPTION_REFUSAL, git_push_violation
+
+        self.assertEqual(self.PUSH_OPTION_REFUSAL, GIT_PUSH_OPTION_REFUSAL)
+        for flags in (
+            ["-o", "x"], ["-ox"], ["-o=x"], ["-uo", "x"], ["-fuox"], ["-o"],
+            ["--push-option=x"], ["--push-option", "x"], ["--push-o=x"], ["--pu", "x"], ["--push-option"],
+        ):
+            for argv in (
+                ["git", "push", *flags, "origin", "HEAD:feature"],
+                ["git", "push", "origin", "HEAD:feature", *flags],
+                ["git", "-C", "clone", "push", *flags, "origin", "HEAD:feature"],
+                ["git", "push", "--tags", *flags, "origin"],
+            ):
+                with self.subTest(argv=argv[1:]):
+                    self.assertEqual(self.PUSH_OPTION_REFUSAL, git_push_violation(argv))
+                    self.assertEqual(self.PUSH_OPTION_REFUSAL, git_argument_violation(argv))
+        # Pass-through: other options, the negated flag, a prefix that names other
+        # options too (an error in git), a command that is not a push, and an `-o`
+        # of another subcommand.
+        for argv in (
+            ["git", "push", "-u", "origin", "HEAD:feature"],
+            ["git", "push", "--porcelain", "origin", "HEAD:feature"],
+            ["git", "push", "--no-push-option", "origin", "HEAD:feature"],
+            ["git", "push", "--p", "origin", "HEAD:feature"],
+            ["git", "fetch", "-o", "x", "origin"],
+            ["git", "log", "-o", "x"],
+        ):
+            with self.subTest(argv=argv[1:]):
+                self.assertNotEqual(self.PUSH_OPTION_REFUSAL, git_push_violation(argv))
+        # After `--` the word is a refspec, and another rule judges it.
+        self.assertNotEqual(
+            self.PUSH_OPTION_REFUSAL, git_push_violation(["git", "push", "origin", "--", "-ox"])
+        )
+
+    def test_a_push_sends_no_push_option_whatever_the_repository_config_says(self):
+        # `push.pushOption` in `.git/config` sends its values with a plain `git push`,
+        # and the argv has no flag for the push guard to see. The remote here
+        # advertises push options and records how many it got; the control shows
+        # that the setting reaches it without the pin.
+        executor = self.executor()
+        for pinned in (False, True):
+            with self.subTest(pinned=pinned):
+                base = Path(self.temp_dir.name) / f"push-option-{'pinned' if pinned else 'control'}"
+                base.mkdir()
+                environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+                environment.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_DEFAULT_REF_FORMAT="files")
+                git = lambda *words, cwd=base: subprocess.run(  # noqa: E731 - one call shape, used below
+                    ["git", *words], cwd=cwd, env=environment, capture_output=True, text=True, check=True,
+                )
+                remote, clone, seen = base / "remote.git", base / "clone", base / "seen"
+                git("init", "-q", "--bare", "-b", "release-trunk", str(remote))
+                git("config", "receive.advertisePushOptions", "true", cwd=remote)
+                hook = remote / "hooks" / "pre-receive"
+                hook.write_text(f'#!/bin/sh\necho "${{GIT_PUSH_OPTION_COUNT:-0}}" > "{seen}"\n', encoding="utf-8")
+                hook.chmod(0o755)
+                git("init", "-q", "-b", "release-trunk", str(clone))
+                git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "c", cwd=clone)
+                git("remote", "add", "origin", str(remote), cwd=clone)
+                self.append_repository_config(clone, "\n[push]\n\tpushOption = from-the-repository\n")
+                layer = self.forced_config_layer(executor, without=None if pinned else "push.pushOption")
+                pushed = subprocess.run(
+                    ["git", "push", "origin", "HEAD:release-trunk"],
+                    cwd=clone, env={**environment, **layer}, capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(0, pushed.returncode, pushed.stderr)
+                self.assertEqual("0" if pinned else "1", seen.read_text(encoding="utf-8").strip(), pushed.stderr)
+
     def test_a_push_that_asks_git_to_push_the_submodules_is_refused(self):
         # The flag outranks the forced config, so the pin above does not hold it: the control
         # is the refusal. The test below runs the spellings that push into a submodule with git.
@@ -1170,7 +1248,6 @@ class GitHardeningTest(unittest.TestCase):
         # options (an error in git).
         for argv in (
             ["git", "push", "--tags", "--recurse-submodules=on-demand", "origin"],
-            ["git", "push", "-o", "x", "--recurse-submodules=on-demand", "origin", "HEAD:feature"],
             ["git", "push", "--repo", "origin", "--recurse-submodules=on-demand", "origin", "HEAD:feature"],
             ["git", "push", "--rec=on-demand", "origin", "HEAD:feature"],
             ["git", "push", "--re=on-demand", "origin", "HEAD:feature"],
@@ -4887,7 +4964,12 @@ class ServeArmsTheReadOnlyGateTest(unittest.TestCase):
                     self.assertEqual(frozenset({"github.com/acme/infra"}), sweep._managed())
                 with mock.patch.object(credential_proxy, "sweep_transport_for", return_value="transport") as built:
                     self.assertEqual("transport", sweep._transport_for("forge", "acme/infra"))
-                built.assert_called_once_with(CredentialProxyHandler.executor, "forge", "acme/infra")
+                # Counted by the broker's one forge-call budget, the request path's too.
+                self.assertIsInstance(CredentialProxyHandler.vcs.forge_budget, forge_budget.ForgeBudget)
+                self.assertIs(CredentialProxyHandler.metrics.forge_budget, CredentialProxyHandler.vcs.forge_budget)
+                built.assert_called_once_with(
+                    CredentialProxyHandler.executor, "forge", "acme/infra", budget=CredentialProxyHandler.vcs.forge_budget
+                )
 
         proxy = mock.MagicMock()
         with mock.patch.object(credential_proxy, "resolve_role", return_value="api-proxy"), \
@@ -5757,6 +5839,19 @@ class ForgeCliPathTest(unittest.TestCase):
         self.assertEqual(str(self.executor.vcs_root), seen["cwd"])
         self.assertEqual(self.executor.vcs_root, seen["containment_root"])
         self.assertFalse(Path(seen["cwd"], ".git").exists())
+
+    def test_a_body_at_the_output_cap_still_fits_behind_a_printed_head(self):
+        # `gh api --include` prints a status line and headers before the body.
+        cap = self.executor.max_output_bytes
+        allowance = credential_proxy.FORGE_CLI_HEAD_ALLOWANCE_BYTES
+        script = Path(self.temp_dir.name) / "fake-forge-cli"
+        script.write_text('#!/bin/sh\nhead -c "$1" /dev/zero | tr "\\0" a\n', encoding="utf-8")
+        script.chmod(0o755)
+        self.executor.executables["fake-forge-cli"] = str(script)
+        whole = self.executor.execute_forge_cli(["fake-forge-cli", str(cap + allowance)])
+        self.assertEqual(cap + allowance, len(whole.stdout))
+        cut = self.executor.execute_forge_cli(["fake-forge-cli", str(cap + allowance + 1000)])
+        self.assertEqual(cap + allowance, len(cut.stdout))
 
     def test_the_request_body_travels_on_stdin_and_not_in_argv(self):
         # What a caller wrote must not be visible in `ps`, nor reappear in a
@@ -9837,17 +9932,20 @@ class _CredentialedUnixServer(unittest.TestCase):
         return None
 
     def _join_handlers(self):
-        """Wait for the server's handler threads; fail naming any still running.
+        """Wait for the server's handler and refusal threads; fail naming any still running.
 
         server_close does not join daemon handlers, and one stalled past the
         test would write its "thread cap released" line during a later test,
-        under the interval that test patched and into its capture. Runs after
-        the connections are closed and the accept loop has stopped. A running
-        handler's Thread still holds its target; Thread.run drops it on return.
+        under the interval that test patched and into its capture; a parked
+        refusal drain left running competes with the next test's threads. Runs
+        after the connections are closed and the accept loop has stopped. A
+        running thread's Thread still holds its target; Thread.run drops it on
+        return.
         """
+        targets = (self.server.process_request_thread, self.server._deliver_refusal)
         handlers = [
             thread for thread in threading.enumerate()
-            if getattr(thread, "_target", None) == self.server.process_request_thread
+            if getattr(thread, "_target", None) in targets
         ]
         deadline = time.monotonic() + _CLOSE_WAIT_SECONDS
         for thread in handlers:
@@ -10302,7 +10400,15 @@ class KeepAliveTest(_CredentialedUnixServer):
         with mock.patch.object(credential_proxy, "KEEPALIVE_IDLE_SECONDS", _SHORT_IDLE_SECONDS):
             for shape, sent_whole, dripped, named in shapes:
                 with self.subTest(shape=shape):
+                    # Waited for, not timed: with no whole-request window the
+                    # per-read timeout never trips on the drip, and the
+                    # connection is held until the drip ends, so half the
+                    # drip's length tells the window from its absence, and a
+                    # loaded runner can't reach it by stalling (#9467).
+                    close_bound = len(dripped) * _DRIP_INTERVAL_SECONDS / 2
+                    self.assertGreater(close_bound, 5 * _SHORT_IDLE_SECONDS, "the drip must far outlast the window")
                     sock = self.connect()
+                    sock.settimeout(close_bound)
                     stop = threading.Event()
                     self.addCleanup(stop.set)
                     with self.assertLogs(credential_proxy.LOGGER, level="DEBUG") as logs:
@@ -10310,8 +10416,11 @@ class KeepAliveTest(_CredentialedUnixServer):
                             sock.sendall(sent_whole)
                         _drip(sock, dripped, stop)
                         started = time.monotonic()
-                        self.assertTrue(self.closed_by_server(sock), "the dripping connection was not closed")
-                        self.assertLess(time.monotonic() - started, _CLOSE_WAIT_SECONDS)
+                        try:
+                            self.assertTrue(self.closed_by_server(sock), "the dripping connection was not closed")
+                        except TimeoutError:
+                            self.fail(f"the dripping connection was still open after {close_bound}s: no window ended it")
+                        self.assertLess(time.monotonic() - started, close_bound)
                         stop.set()
                         time.sleep(_RESET_SETTLE_SECONDS)  # the handler thread logs after the close
                     stalled = [line for line in logs.output if "request stalled" in line]
@@ -10440,6 +10549,17 @@ class ThreadCapTest(_CredentialedUnixServer):
         self.assertTrue(slots.acquire(timeout=_CLOSE_WAIT_SECONDS), f"no slot was given back within {_CLOSE_WAIT_SECONDS}s")
         slots.release()
 
+    def _wait_for_cap_held(self):
+        """Wait until _SMALL_THREAD_CAP handler threads are running; fail at _CLOSE_WAIT_SECONDS."""
+        _wait_until(
+            self,
+            lambda: sum(
+                1 for thread in threading.enumerate()
+                if getattr(thread, "_target", None) == self.server.process_request_thread
+            ) == _SMALL_THREAD_CAP,
+            lambda: f"{_SMALL_THREAD_CAP} handler threads were not running within {_CLOSE_WAIT_SECONDS}s",
+        )
+
     def test_the_connection_past_the_cap_reads_503_and_eof_while_health_answers(self):
         self._burst_is_one_line_and_a_quiet_interval_ends_the_episode()
 
@@ -10475,7 +10595,7 @@ class ThreadCapTest(_CredentialedUnixServer):
         # Four handlers blocked: each holds its thread waiting for a request
         # line that never comes.
         holders = [self.connect() for _ in range(_SMALL_THREAD_CAP)]
-        time.sleep(_RESET_SETTLE_SECONDS)
+        self._wait_for_cap_held()
         # A burst inside one interval is one line; then, with the interval
         # shortened, a holder closing after a quiet interval ends the episode.
         with mock.patch.object(credential_proxy, "THREAD_CAP_LOG_INTERVAL_SECONDS", _CLOSE_WAIT_SECONDS):
@@ -10520,7 +10640,7 @@ class ThreadCapTest(_CredentialedUnixServer):
 
     def test_a_refused_peer_that_holds_its_connection_does_not_hold_the_accept_loop(self):
         holders = [self.connect() for _ in range(_SMALL_THREAD_CAP)]
-        time.sleep(_RESET_SETTLE_SECONDS)
+        self._wait_for_cap_held()
         with mock.patch.object(credential_proxy, "THREAD_CAP_REFUSAL_SECONDS", _LONG_REFUSAL_DRAIN_SECONDS):
             # Refused peers that read their answer and neither close nor send:
             # each drain is parked for longer than any read below may wait.
@@ -10540,7 +10660,7 @@ class ThreadCapTest(_CredentialedUnixServer):
             served.close()
             self._wait_for_a_free_slot(self.server._cap_slots)
             holders[0] = self.connect()  # the slot is held again
-            time.sleep(_RESET_SETTLE_SECONDS)
+            self._wait_for_cap_held()
             # Past THREAD_CAP_REFUSAL_THREADS parked drains, a refused
             # connection is closed at once and unanswered rather than queued
             # behind a peer that will not close; reading it is EOF or a reset.
@@ -10660,7 +10780,7 @@ class ThreadCapTest(_CredentialedUnixServer):
         # Every slot is still there: a full cap of holders is admitted, and
         # the last of them is served rather than refused.
         holders = [self.connect() for _ in range(_SMALL_THREAD_CAP)]
-        time.sleep(_RESET_SETTLE_SECONDS)
+        self._wait_for_cap_held()
         self.send(holders[-1], "GET", "/healthz")
         self.assertEqual(200, self.response(holders[-1])[0])
         self.assertEqual(503, self._refused()[0])
@@ -12849,6 +12969,26 @@ class SweepTransportTest(unittest.TestCase):
         self.assertEqual("Bearer ghs_sweep_2", search.get_header("Authorization"))
         self.assertEqual(credential_proxy.GITHUB_COM_API_URL, "https://api.github.com")
         self.assertEqual(credential_proxy.GITHUB_COM_GRAPHQL_URL, "https://api.github.com/graphql")
+
+    def test_a_search_answer_of_the_sweep_is_kept_under_search_not_under_core(self):
+        """The sweep's transport hands the budget each answer's own quota, as the request path's does."""
+        from test_providers_http_transport import _Response
+
+        forge = _forge_class("github")(refresh=mock.Mock(side_effect=AssertionError("no refresh")))
+        reset = 1767225600
+        search = {
+            "X-RateLimit-Limit": "30",
+            "X-RateLimit-Remaining": "28",
+            "X-RateLimit-Reset": str(reset),
+            "X-RateLimit-Resource": "search",
+        }
+        budget = forge_budget.ForgeBudget(clock=lambda: reset - 30.0)
+        opener = self._opener(_Response(b'{"items": []}', headers=search))
+
+        transport = credential_proxy.sweep_transport_for(_SweepExecutor(), forge, "acme/gitops", opener=opener, budget=budget)
+        transport.api("GET", "search/issues")
+
+        self.assertEqual({("github", "search"): (30, 28)}, budget.quotas())
 
     def test_github_enterprise_server_gets_its_own_api_and_graphql(self):
         forge = _forge_class("github")(host="ghe.example.test", mint_write=mock.Mock(side_effect=AssertionError))

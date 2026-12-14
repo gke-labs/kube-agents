@@ -1,7 +1,7 @@
 ARG GOLANG_IMAGE=golang
-ARG GOLANG_VERSION=1.27-alpine
+ARG GOLANG_VERSION=1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1
 ARG DISTROLESS_IMAGE=gcr.io/distroless/static
-ARG DISTROLESS_VERSION=nonroot
+ARG DISTROLESS_VERSION=nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 
 FROM --platform=$BUILDPLATFORM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS builder
 
@@ -37,8 +37,9 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} \
     go build -a -ldflags="-s -w -X main.version=${KUBE_AGENTS_VERSION:-dev}" -o /out/k8s-api-proxy ./cmd/k8s-api-proxy/ \
     && test -f /out/k8s-api-proxy
 
-# The license and NOTICE of each Go module in the binary, Go's own, and this
-# repository's LICENSE, for the image to ship (hack/licenses/notices.sh). The
+# The license of each Go module in the binary, with the other license and
+# notice files beside it, Go's own, and this repository's LICENSE, for the
+# image to ship (hack/licenses/notices.sh). The
 # build fails if a dependency's license is not on hack/licenses/allowed-licenses.txt.
 COPY hack/licenses/notices.sh hack/licenses/allowed-licenses.txt /licenses/
 COPY LICENSE /licenses/LICENSE

@@ -1,5 +1,5 @@
 {
-  "version": "c1fdf5887a812ba5",
+  "version": "0d07f508747369be",
   "shard": 0,
   "shards": 1,
   "identities": [
@@ -151,6 +151,22 @@
       }
     },
     {
+      "serviceAccount": "system:serviceaccount:kubeagents-system:agent-web-console",
+      "user": "web-console",
+      "account": "CONSOLE",
+      "grants": {
+        "publish": [
+          "chat.console.*.in",
+          "a2a.console.read.>",
+          "_INBOX.web-console.>"
+        ],
+        "subscribe": [
+          "a2a.console.reply.>",
+          "_INBOX.web-console.>"
+        ]
+      }
+    },
+    {
       "serviceAccount": "system:serviceaccount:kubeagents-system:agent-a2a-gateway",
       "user": "gateway",
       "account": "TRUSTED",
@@ -205,7 +221,8 @@
           "$JS.API.DIRECT.GET.DIRECTORY.a2a.agents.*",
           "$JS.ACK.TASKS.>",
           "$JS.FC.>",
-          "_INBOX.gateway.>"
+          "_INBOX.gateway.>",
+          "a2a.console.reply.>"
         ],
         "subscribe": [
           "a2a.tasks.*.*.events",
@@ -218,6 +235,7 @@
           "$KV.people.>",
           "chat.console.*.in",
           "chat.console.*.confirm",
+          "a2a.console.read.>",
           "chat.notify.gchat",
           "chat.notify.slack",
           "chat.notify.teams",

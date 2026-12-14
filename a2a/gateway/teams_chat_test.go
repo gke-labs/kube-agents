@@ -140,7 +140,7 @@ func TestTeamsChoicePressIsATurnOnce(t *testing.T) {
 		t.Fatalf("a choice press was not a turn: %s", reason)
 	}
 	if msg.Text != "yes, restart it" || !msg.Click || msg.Intent != "" || msg.AuthorID != testTeamsUser ||
-		msg.Conversation != "teams:"+testTeamsChannel || gchatClickMessage(msg.MessageID) != testTeamsPosted {
+		msg.Conversation != "teams:"+testTeamsChannel || gchatClickMessage(msg.MessageID) != testTeamsPosted || msg.Clicked != testTeamsPosted {
 		t.Fatalf("press: %+v", msg)
 	}
 	if _, reason := press("f:31"); !strings.Contains(reason, "already waiting") {
@@ -682,7 +682,7 @@ func TestTeamsGatewayOwnedPressPassesThroughUnclaimed(t *testing.T) {
 		return msg
 	}
 	bystander := press("f:40", "00000000-0000-0000-0000-00000000b0b0", "Start fresh", 0)
-	if bystander.AuthorID != "00000000-0000-0000-0000-00000000b0b0" || bystander.Text != "Start fresh" || !bystander.Click ||
+	if bystander.AuthorID != "00000000-0000-0000-0000-00000000b0b0" || bystander.Text != "Start fresh" || !bystander.Click || !bystander.GatewayPress ||
 		bystander.Conversation != "teams:"+testTeamsChannel {
 		t.Errorf("bystander's press: %+v", bystander)
 	}

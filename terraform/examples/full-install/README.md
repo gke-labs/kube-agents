@@ -133,6 +133,10 @@ install without the interview.
   backend and `AgentPlugin/gkestockoutinvestigator`: Pub/Sub topic (`stockout_pubsub_topic`),
   subscription (`stockout_pubsub_subscription`), Cloud Logging project sink
   (`stockout_pubsub_sink`), and publisher IAM binding.
+- Unless `enable_profile_skill_metric = false`, one log-based metric,
+  `<cluster>-profile-worker-reported-skill-calls`, which
+  [counts the skill calls of profile tasks](../../../docs/site/src/content/docs/concepts/observability.md#skill-calls-of-profile-tasks)
+  from the worker's log.
 - Optionally (`enable_drift_pubsub = true`) the drift detector's audit-log
   ingress ([`drift-pubsub`](../../modules/drift-pubsub) module): a Log Router
   sink exporting GKE audit logs (`drift_pubsub_sink`), one more in each project
@@ -731,7 +735,9 @@ never sees the `helm_release.kube_agents` values, but the composition passes
 (`cert-manager-controller`, `-cainjector`, `-webhook`, `-acmesolver`,
 `-startupapicheck`) are pulled as `<prefix>/<name>:<tag>` — the layout
 `make mirror-images` writes from `images.json`, which carries all five
-entries. Empty leaves them on `quay.io`. `image_pull_secrets` does **not** reach it, so a mirror that needs
+entries. Empty leaves them on `quay.io`, each pulled by the tag and digest `images.json` pins
+(`local.cert_manager_pin_values`) while `cert_manager_version` is the version those pins name;
+at another version, the chart pulls its own tags. `image_pull_secrets` does **not** reach it, so a mirror that needs
 credentials means installing cert-manager yourself (below). Also not covered
 is the chart itself: it is fetched over the network from
 `https://charts.jetstack.io`, which an air-gapped runner cannot

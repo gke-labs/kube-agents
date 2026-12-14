@@ -32,8 +32,9 @@ import (
 // text in one case matches a report in the other here and not in the hook
 // (records an apply the hook would not).
 //
-// One form is this gateway's own: an option button's reply,
-// "<label> — apply Option B" (chat_message.TRIAGE_REPLY), counts when its
+// One form is this gateway's own: an option led by its label,
+// "<label> — apply Option B" (chat_message.TRIAGE_OFFER, and the reply of an
+// option button drawn before its reply named the option alone), counts when its
 // label is the title of the option it names in report, and "<label> — apply"
 // when its label is the report's single proposed fix, both read from report
 // as slack_ux_incident.parse_triage reads the bullets the buttons are made
@@ -80,8 +81,8 @@ const (
 	incidentApplyTextEnd           = ".! "
 	incidentApplyRecommendedSuffix = " (recommended)"
 	incidentApplyQuestionEnd       = "?"
-	// triageButtonSep and the two actions are chat_message.TRIAGE_REPLY,
-	// TRIAGE_OPTION_ACTION and TRIAGE_SINGLE_ACTION.
+	// triageButtonSep and the two actions are chat_message.TRIAGE_OFFER
+	// and FIXED_OPTION_REPLY.
 	triageButtonSep = " — "
 	// buttonClipMark is what the presenter's _clip ends a shortened label with.
 	buttonClipMark = "…"

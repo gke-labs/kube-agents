@@ -463,25 +463,32 @@ const (
 	// storageDroppedMessageFormat is the same condition's report of the
 	// storages StorageDropped leaves out (#9045), each with why. The webhook
 	// refuses them, so a CR reaches this only when admission did not run.
-	storageDroppedMessageFormat = "Storages whose volume the API server would refuse are left out of the Pod template " +
-		"the operator renders, with their mount: %s. No claim is created for them; one an earlier operator created stays " +
-		"until the PlatformAgent is deleted. Each storage renders a volume named after it with \"" + storageVolumeNameSuffix +
-		"\" appended. That name must not be one the operator renders into the agent Pod, and must be a valid volume name: " +
-		"lowercase letters, digits and '-', starting with a letter or digit, at most 63 characters, so a storage name of " +
-		"at most 59. Rename or remove the storage to clear this condition."
-	// storageDroppedEntryFormat names one dropped storage, its volume name and why.
-	storageDroppedEntryFormat = "%s[%d] %q (volume %q %s)"
-	storageCollidesWhy        = "is an operator volume"
-	storageInvalidWhy         = "is not a valid volume name"
+	storageDroppedMessageFormat = "Storages whose volume or claim the API server would refuse are left out of the Pod " +
+		"template the operator renders, with their mount, and the mounts of an invalid name's volume on the spec's " +
+		"containers: %s. No claim is created for them; one an earlier operator created stays until the PlatformAgent is " +
+		"deleted. Each storage renders a volume named after it with \"" + storageVolumeNameSuffix + "\" appended, and a " +
+		"claim named after it. The volume name must not be one the operator renders into the agent Pod, and must be a " +
+		"valid volume name: lowercase letters, digits and '-', starting with a letter or digit, at most 63 characters, so " +
+		"a storage name of at most 59. The claim name must also end with a letter or digit. Rename or remove the storage " +
+		"to clear this condition."
+	// storageDroppedEntryFormat names one dropped storage, its volume name and
+	// why; storageClaimDroppedEntryFormat one dropped for its claim name.
+	storageDroppedEntryFormat      = "%s[%d] %q (volume %q %s)"
+	storageClaimDroppedEntryFormat = "%s[%d] %q (claim %q is not a valid claim name)"
+	storageCollidesWhy             = "is an operator volume"
+	storageInvalidWhy              = "is not a valid volume name"
 	// pluginVolumeDroppedMessageFormat is the same condition's report of the
 	// entries the render drops for an attached plugin's volume name (#9034).
 	// The webhook cannot refuse them: plugins attach through their own
 	// spec.agentRef, so the collision exists only once one is attached.
+	// A storage is named with the volume it renders, since that is the name
+	// that collides; its claim is still created.
 	pluginVolumeDroppedEntryFormat   = "%s[%d] %q (volume of AgentPlugin %q)"
+	pluginStorageDroppedEntryFormat  = "%s[%d] %q (volume %q of AgentPlugin %q)"
 	pluginVolumeDroppedMessageFormat = "Entries under the volume name of an attached AgentPlugin are left out of the " +
 		"Pod template the operator renders, along with every volumeMount naming them: %s. The plugin's volume " +
-		"keeps the name, and a second volume under it is refused by the API server. Rename the volumes, and the " +
-		"mounts naming them, to clear this condition."
+		"keeps the name, and a second volume under it is refused by the API server. A storage keeps its claim. " +
+		"Rename the volumes or storages, and the mounts naming them, to clear this condition."
 	hostPathDroppedEntrySeparator = ", "
 	// hostPathDroppedEntryBudget bounds the joined entries, and
 	// hostPathDroppedOverflowFormat counts whatever did not fit. Volume names
@@ -656,6 +663,13 @@ type PlatformAgentReconciler struct {
 	// goes once per request and kind of reason, not once per pass. Keyed by
 	// ObjectKey, value "<nonce>/<kind>".
 	busReshapeRefused sync.Map
+	// gatewayScaleHeld records, per CR, the gateway Deployment generation a
+	// switch to Recreate is waiting on and when the wait began
+	// (a2aGatewayScaleHold), so a kube-controller-manager that never
+	// observes the scale is logged once past a2aGatewayScaleSettleWarnAfter
+	// rather than looking like an operator hang. Keyed by ObjectKey. A
+	// restart starts the clock again.
+	gatewayScaleHeld sync.Map
 	// prunedBusMigrationStatus records, per CR, that a status write carrying
 	// status.busMigration came back without it: the served CRD predates the
 	// field. A run the API server drops is gone by the next pass, which would
@@ -809,6 +823,10 @@ type PlatformAgentReconciler struct {
 	gatewayLeaseGoneAt sync.Map
 	// gatewayLeaseHold overrides a2aGatewayLeaseRecreateHold; tests only.
 	gatewayLeaseHold time.Duration
+	// profileHoldNow is the clock the dispatch config's absent-namespace
+	// hold reads (profileNamespaceAbsentSinceAnnotation); nil is time.Now.
+	// Tests only.
+	profileHoldNow func() time.Time
 
 	// APIReader reads straight from the API server, bypassing the manager's cache.
 	// Collector discovery looks at Services in namespaces this operator otherwise never
@@ -4495,7 +4513,7 @@ func (r *PlatformAgentReconciler) reconcileAgentNetworkGuardrails(ctx context.Co
 	// No server count is resolved here: this path does not reconcile the
 	// bus, so it must not write status.busReplicas or announce a
 	// conversion, and the bus fence does not depend on the count.
-	if _, _, err := r.reconcileA2ANetworkFences(ctx, guardrailAgent); err != nil {
+	if _, _, _, err := r.reconcileA2ANetworkFencesNow(ctx, guardrailAgent); err != nil {
 		var pnErr *profileNamespaceError
 		if goerrors.As(err, &pnErr) {
 			r.profileNamespaceFailure(ctx, guardrailAgent, "fence", pnErr.err)
@@ -6384,6 +6402,7 @@ func (r *PlatformAgentReconciler) forgetUsageStatus(agent *agentv1alpha1.Platfor
 	r.steppedBackAt.Delete(client.ObjectKeyFromObject(agent))
 	r.heldBusMigrationWarned.Delete(client.ObjectKeyFromObject(agent))
 	r.busReshapeRefused.Delete(client.ObjectKeyFromObject(agent))
+	r.gatewayScaleHeld.Delete(client.ObjectKeyFromObject(agent))
 	r.a2aKVCompactForeignLogged.Delete(client.ObjectKeyFromObject(agent))
 	r.a2aKVCompactFailureLogged.Range(func(uid, owner any) bool {
 		if owner == client.ObjectKeyFromObject(agent) {
@@ -6622,7 +6641,9 @@ func setHomeChannelUnsetCondition(agent *agentv1alpha1.PlatformAgent, msg string
 // entries the render strips: HostPathVolumeDropped whenever a hostPath volume
 // is among them, WatcherTokenVolumeDropped when a watcher-token volume or
 // mount is and no hostPath is, A2ACABundleEntryDropped when entries
-// shadowing the bus CA bundle are among them, ManagedClaimEntryDropped
+// shadowing the bus CA bundle are among them, InferenceKeySourceDropped
+// when volumes sourcing an inference key Secret are and none of those is,
+// ManagedClaimEntryDropped
 // when entries naming a managed claim are and none of those is,
 // OperatorVolumeEntryDropped when the entries gatewayVolumeDroppedEntries
 // names are, StorageEntryDropped when storages are and none of those is,
@@ -6636,6 +6657,9 @@ func volumesDroppedReason(agent *agentv1alpha1.PlatformAgent, pv pluginVolumes) 
 	}
 	if len(caBundleDroppedEntries(agent)) > 0 {
 		return caBundleDroppedReason
+	}
+	if len(inferenceKeySourceDroppedEntries(agent)) > 0 {
+		return inferenceKeySourceDroppedReason
 	}
 	if len(managedClaimDroppedEntries(agent)) > 0 {
 		return managedClaimDroppedReason
@@ -6820,6 +6844,9 @@ func hostPathDroppedMessage(agent *agentv1alpha1.PlatformAgent, oldPods oldPodsP
 	if entries := caBundleDroppedEntries(agent); len(entries) > 0 {
 		parts = append(parts, fmt.Sprintf(caBundleDroppedMessageFormat, hostPathDroppedEntryList(entries)))
 	}
+	if entries := inferenceKeySourceDroppedEntries(agent); len(entries) > 0 {
+		parts = append(parts, fmt.Sprintf(inferenceKeySourceDroppedMessageFormat, hostPathDroppedEntryList(entries)))
+	}
 	if entries := gatewayVolumeDroppedEntries(agent); len(entries) > 0 {
 		parts = append(parts, fmt.Sprintf(gatewayVolumeDroppedMessageFormat, hostPathDroppedEntryList(entries)))
 	}
@@ -6836,26 +6863,30 @@ func hostPathDroppedMessage(agent *agentv1alpha1.PlatformAgent, oldPods oldPodsP
 }
 
 // storageDroppedEntries names, field and index, each storage StorageDropped
-// leaves out, with its volume name and why. The same predicate as
-// renderedStorages, read back against the spec.
+// leaves out, with its volume or claim name and why, then each mount of an
+// invalid name's volume on the spec's containers. The same predicates as
+// renderedStorages and the render's mount strip, read back against the spec.
 func storageDroppedEntries(agent *agentv1alpha1.PlatformAgent) []string {
 	if agent.Spec.Deployment == nil {
 		return nil
 	}
 	var entries []string
 	for i, st := range agent.Spec.Deployment.Storages {
-		why := ""
 		switch {
 		case StorageVolumeNameInvalid(st.Name):
-			why = storageInvalidWhy
+			entries = append(entries, fmt.Sprintf(storageDroppedEntryFormat, storagesField, i, st.Name, StorageVolumeName(st.Name), storageInvalidWhy))
+		case StorageClaimNameInvalid(st.Name):
+			entries = append(entries, fmt.Sprintf(storageClaimDroppedEntryFormat, storagesField, i, st.Name, st.Name))
 		case StorageVolumeNameCollides(agent, st.Name):
-			why = storageCollidesWhy
-		default:
-			continue
+			entries = append(entries, fmt.Sprintf(storageDroppedEntryFormat, storagesField, i, st.Name, StorageVolumeName(st.Name), storageCollidesWhy))
 		}
-		entries = append(entries, fmt.Sprintf(storageDroppedEntryFormat, storagesField, i, st.Name, StorageVolumeName(st.Name), why))
 	}
-	return entries
+	// A mount the managed-claim part already names is not named again.
+	mounts := storageDroppedVolumeNames(agent)
+	for name := range managedClaimVolumeNames(agent) {
+		delete(mounts, name)
+	}
+	return append(entries, volumeMountDroppedEntries(agent, mounts)...)
 }
 
 // caBundleDroppedEntries names, field and index, each user entry the render
