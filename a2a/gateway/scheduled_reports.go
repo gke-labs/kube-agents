@@ -133,7 +133,8 @@ const (
 	scheduledSourceStore = "store"
 	// scheduledCauseNoStoredReport is a record's Cause, and its run's status
 	// reason, when the run's schedule stores its report (expectsStoredReport),
-	// the run completed, and the report store holds no report of that run's.
+	// the run completed, and the report store holds no envelope that run
+	// wrote (storedReportFor's miss).
 	// It fits the AgentSchedule's run reason pattern.
 	scheduledCauseNoStoredReport = "no-stored-report"
 	// scheduledOutcomeLostNote is the LastError of a record left saying a
@@ -726,9 +727,10 @@ func (g *Gateway) scheduledReportStatus(ctx context.Context, jobKey, taskID stri
 // Cause.
 type scheduledRunView struct {
 	Status, Reason, Cause string
-	// Undecided is a record a try wrote before it read the store: posting,
-	// no attempt made and no post started, as a try that went back for
-	// want of time leaves it. Its Cause is not yet the run's.
+	// Undecided is a record a try that went back for want of time left:
+	// posting, no attempt made and no post started. That try read the
+	// store, and its Cause may already be set, but the next try reads the
+	// store again and may change it, so the Cause is not yet the run's.
 	Undecided bool
 }
 

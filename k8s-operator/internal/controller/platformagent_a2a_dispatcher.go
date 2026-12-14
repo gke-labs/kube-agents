@@ -42,6 +42,7 @@ import (
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
@@ -550,7 +551,7 @@ func buildA2ADispatcherPodsRoleBinding(agent *agentv1alpha1.PlatformAgent) *rbac
 // enforces. They are disjoint shares of the ceiling, and together leave at
 // least one slot reserved for neither, so top-level unattended work can always
 // run. The child reserve comes first, because without it waiting parents can
-// deadlock the ceiling; the interactive reserve, max(1, ceil(ceiling/3)), gets
+// deadlock the ceiling; the interactive reserve (wantInteractiveReserve) gets
 // what is left. A ceiling of 1 reserves nothing: every task runs alone, and a
 // parent there can never start a child.
 func dispatchReserves(agent *agentv1alpha1.PlatformAgent, ceiling int) (child, interactive int) {
@@ -559,13 +560,28 @@ func dispatchReserves(agent *agentv1alpha1.PlatformAgent, ceiling int) (child, i
 	}
 	// From the ceiling given, not the agent's: the shortfall advice asks
 	// what other ceilings would do.
-	wantChild := max(1, (ceiling+2)/3)
-	if t := profileTuning(agent); t != nil && t.ChildReserve != nil {
-		wantChild = *t.ChildReserve
-	}
-	child = min(wantChild, ceiling-1)
-	interactive = min(max(1, (ceiling+2)/3), ceiling-1-child)
+	child = min(wantChildReserve(agent, ceiling), ceiling-1)
+	interactive = min(wantInteractiveReserve(ceiling), ceiling-1-child)
 	return child, interactive
+}
+
+// wantChildReserve is the child reserve a ceiling asks for before trimming:
+// the CR's childReserve, else max(1, ceil(ceiling/3)).
+func wantChildReserve(agent *agentv1alpha1.PlatformAgent, ceiling int) int {
+	if t := profileTuning(agent); t != nil && t.ChildReserve != nil {
+		return *t.ChildReserve
+	}
+	return max(1, (ceiling+2)/3)
+}
+
+// wantInteractiveReserve is the interactive reserve a ceiling asks for before
+// trimming: max(1, ceiling/3 rounded to the nearest). Rounded rather than up,
+// as the child reserve is, so the two reserves together never grow faster
+// than the ceiling: raising the ceiling never lowers the shared slots left
+// for top-level unattended work (#9356). Rounded up, both took a slot at
+// 7, 10, 13 and so on, and a ceiling of 7 left fewer shared slots than 6.
+func wantInteractiveReserve(ceiling int) int {
+	return max(1, (ceiling+1)/3)
 }
 
 // reasonProfileDeadlineCapped is the Warning Event on the PlatformAgent when a
@@ -589,15 +605,12 @@ func cappedTaskDeadline(agent *agentv1alpha1.PlatformAgent, p *agentv1alpha1.Age
 const reasonProfileReservesShort = "ProfileReservesShort"
 
 // dispatchReservesShortfall says which reserve the ceiling can't honour in
-// full, or "". Each reserve's promise is max(1, ceil(ceiling/3)) unless the
-// CR sets childReserve; dispatchReserves trims them to leave a slot for
-// top-level unattended work, child first.
+// full, or "". The promises are wantChildReserve and wantInteractiveReserve;
+// dispatchReserves trims them to leave a slot for top-level unattended work,
+// child first.
 func dispatchReservesShortfall(agent *agentv1alpha1.PlatformAgent, ceiling, child, interactive int) string {
-	promised := max(1, (ceiling+2)/3)
-	wantChild := promised
-	if t := profileTuning(agent); t != nil && t.ChildReserve != nil {
-		wantChild = *t.ChildReserve
-	}
+	promised := wantInteractiveReserve(ceiling)
+	wantChild := wantChildReserve(agent, ceiling)
 	var short []string
 	if child < wantChild {
 		short = append(short, fmt.Sprintf("the child reserve is %d of %d", child, wantChild))
@@ -618,8 +631,8 @@ func dispatchReservesShortfall(agent *agentv1alpha1.PlatformAgent, ceiling, chil
 
 // smallestHonouringCeiling is the smallest ceiling above this one at which
 // dispatchReserves honours both reserves in full, or 0 if none up to the
-// CRD's maximum does. Not monotonic in general (the default reserves are
-// honoured at 3 but not at 4), so it searches.
+// CRD's maximum does. It searches rather than solving, so it stays right if
+// either promise changes shape.
 func smallestHonouringCeiling(agent *agentv1alpha1.PlatformAgent, ceiling int) int {
 	for c := ceiling + 1; c <= 1000; c++ {
 		child, interactive := dispatchReserves(agent, c)
@@ -633,12 +646,7 @@ func smallestHonouringCeiling(agent *agentv1alpha1.PlatformAgent, ceiling int) i
 // dispatchReservesShortfall0 reports whether both reserves are honoured in
 // full at ceiling, without building the message.
 func dispatchReservesShortfall0(agent *agentv1alpha1.PlatformAgent, ceiling, child, interactive int) bool {
-	promised := max(1, (ceiling+2)/3)
-	wantChild := promised
-	if t := profileTuning(agent); t != nil && t.ChildReserve != nil {
-		wantChild = *t.ChildReserve
-	}
-	return child >= wantChild && interactive >= promised
+	return child >= wantChildReserve(agent, ceiling) && interactive >= wantInteractiveReserve(ceiling)
 }
 
 // dispatcherGrantNames are the profiles the dispatch config lists and every
@@ -1048,6 +1056,89 @@ func (r *PlatformAgentReconciler) dispatchDraining(ctx context.Context, agent *a
 	return drainingDispatchProfiles(&applied, live, time.Now(), a2aDrainingNameExclusions(agent)...), nil
 }
 
+// dispatchConfigHeldProfiles is what a pass that found the profile namespace
+// absent renders the dispatch config's live profiles from, and whether it
+// holds at all. It holds only the absence's own effect, dropping every
+// profile: the profiles kept live are the ones the applied config lists live
+// that are still bound and admitted (bound, reconcileA2AStack's), rendered
+// from their current specs, so a profile removed, refused or narrowed
+// meanwhile reaches the config as on any pass, and one newly bound waits for
+// the namespace as it would have. Only a config that lists live profiles has
+// any to hold; an absent one, or one listing only draining profiles, is
+// written as rendered.
+//
+// The hold lasts a2aDrainingWindow from the time
+// profileNamespaceAbsentSinceAnnotation records, the existing bound on how
+// long a profile that has left the install keeps its grant: a namespace gone
+// that long is gone, and its profiles then drain for the same window again,
+// as a removal's do. A missing, malformed or future time starts the window
+// now, so no value on the object holds the config forever. Read uncached, so
+// a pass right after the write doesn't miss it and restart the window.
+func (r *PlatformAgentReconciler) dispatchConfigHeldProfiles(ctx context.Context, agent *agentv1alpha1.PlatformAgent, bound []agentv1alpha1.AgentProfile) ([]agentv1alpha1.AgentProfile, bool, error) {
+	live, err := r.dispatchConfigLiveProfiles(ctx, agent)
+	if err != nil || len(live) == 0 {
+		return nil, false, err
+	}
+	cm := &corev1.ConfigMap{}
+	if err := r.a2aReader().Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: a2aDispatchConfigName(agent)}, cm); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("reading the applied dispatch config to hold it: %w", err)
+	}
+	now := time.Now()
+	if r.profileHoldNow != nil {
+		now = r.profileHoldNow()
+	}
+	since, err := time.Parse(time.RFC3339, cm.Annotations[profileNamespaceAbsentSinceAnnotation])
+	if err != nil || since.After(now) {
+		since = now
+		base := cm.DeepCopy()
+		if cm.Annotations == nil {
+			cm.Annotations = map[string]string{}
+		}
+		cm.Annotations[profileNamespaceAbsentSinceAnnotation] = now.UTC().Format(time.RFC3339)
+		if err := r.Patch(ctx, cm, client.MergeFrom(base)); err != nil {
+			return nil, false, fmt.Errorf("recording when the profile namespace went absent on the dispatch config: %w", err)
+		}
+	}
+	if now.Sub(since) >= a2aDrainingWindow {
+		logf.FromContext(ctx).Info("profile namespace absent past the hold window; the dispatch config's profiles drain",
+			"configmap", cm.Name, "absentSince", since.UTC().Format(time.RFC3339), "window", a2aDrainingWindow)
+		return nil, false, nil
+	}
+	var held []agentv1alpha1.AgentProfile
+	for _, p := range bound {
+		if live[p.Name] {
+			held = append(held, p)
+		}
+	}
+	return held, true, nil
+}
+
+// clearProfileNamespaceAbsentSince ends a hold's window once the profile
+// namespace reads present, so a later absence starts a fresh one. From the
+// cache, as this runs every such pass: a stale copy without the annotation
+// only puts the clear off to the next pass.
+func (r *PlatformAgentReconciler) clearProfileNamespaceAbsentSince(ctx context.Context, agent *agentv1alpha1.PlatformAgent) error {
+	cm := &corev1.ConfigMap{}
+	if err := r.Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: a2aDispatchConfigName(agent)}, cm); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("reading the dispatch config to end its hold: %w", err)
+	}
+	if _, ok := cm.Annotations[profileNamespaceAbsentSinceAnnotation]; !ok {
+		return nil
+	}
+	base := cm.DeepCopy()
+	delete(cm.Annotations, profileNamespaceAbsentSinceAnnotation)
+	if err := r.Patch(ctx, cm, client.MergeFrom(base)); err != nil {
+		return fmt.Errorf("ending the dispatch config's hold: %w", err)
+	}
+	return nil
+}
+
 // reasonDispatchConfigUnreadable is the Warning when the applied dispatch
 // config doesn't decode, so no draining profile can be carried forward.
 const reasonDispatchConfigUnreadable = "DispatchConfigUnreadable"
@@ -1115,7 +1206,11 @@ func (r *PlatformAgentReconciler) reconcileA2ADispatcherDraining(ctx context.Con
 
 // reconcileA2ADispatcherWithJobMode is reconcileA2ADispatcherDraining, also
 // returning what this pass made of Job mode, for the DispatcherJobMode
-// condition Reconcile writes on its way out (syncDispatcherJobMode).
+// condition Reconcile writes on its way out (syncDispatcherJobMode). It
+// renders the dispatcher's fence itself (fenced false); reconcileA2AStack
+// calls reconcileA2ADispatcherHolding instead, with what this pass's fences
+// applied, so this chain (reconcileA2ADispatcher, ...Draining, ...WithJobMode)
+// is the tests' way in, for a pass with no fences pass ahead of it.
 // jobModeTornDown when the pass tore Job mode down: the dispatcher disabled
 // and removed, or the signal off and the gate-off sweep done. nil when the
 // pass made nothing of it: a read that answered neither way and changed
@@ -1123,6 +1218,41 @@ func (r *PlatformAgentReconciler) reconcileA2ADispatcherDraining(ctx context.Con
 // since a step after the Jobs Role failing doesn't undo what the pass did to
 // it.
 func (r *PlatformAgentReconciler) reconcileA2ADispatcherWithJobMode(ctx context.Context, agent *agentv1alpha1.PlatformAgent, profiles []agentv1alpha1.AgentProfile, profileNamespaceReady bool, draining []a2aDispatchProfile, supervisorForm string) (jobModeVerdict *metav1.Condition, profileErr error, err error) {
+	return r.reconcileA2ADispatcherHolding(ctx, agent, profiles, profileNamespaceReady, dispatchConfigHold{}, draining, supervisorForm, false)
+}
+
+// dispatchConfigHold is what reconcileA2AStack's one reading of the profile
+// namespace says about the dispatch config: absent when the pass dropped its
+// bound profiles only because the namespace read absent, with bound the
+// profiles it dropped that the identity map admits.
+type dispatchConfigHold struct {
+	absent bool
+	bound  []agentv1alpha1.AgentProfile
+}
+
+// profileNamespaceAbsentSinceAnnotation is on the dispatch ConfigMap while a
+// hold runs: when a pass first found the profile namespace absent with the
+// config listing live profiles (RFC 3339). On the object, not in memory, so
+// an operator restarted mid-window continues the same window.
+// reconcileA2AStack clears it on any pass that reads the namespace present.
+const profileNamespaceAbsentSinceAnnotation = "kubeagents.x-k8s.io/profile-namespace-absent-since"
+
+// reconcileA2ADispatcherHolding is reconcileA2ADispatcherWithJobMode for a
+// pass that may have dropped bound profiles only because the profile
+// namespace read absent (hold, reconcileA2AStack's). Such a pass holds what
+// the absence alone would take: the not-ready gate below already keeps the
+// pools, their CA bundle and the dispatcher's pod-read Role, and the dispatch
+// config keeps listing the profiles it listed live, rendered from their
+// current specs (dispatchConfigHeldProfiles), rather than being rewritten
+// without them (gke-labs/kube-agents#9533), for a2aDrainingWindow from the
+// first such pass. Past that the namespace is taken as gone: the profiles
+// drain as for a removal. The pass after the namespace is back renders the
+// config from the profiles again.
+//
+// fenced says the pass's fences (reconcileA2ANetworkFences) already wrote the
+// dispatcher's fence, so it is left out of this render and a running install
+// applies it once per pass.
+func (r *PlatformAgentReconciler) reconcileA2ADispatcherHolding(ctx context.Context, agent *agentv1alpha1.PlatformAgent, profiles []agentv1alpha1.AgentProfile, profileNamespaceReady bool, hold dispatchConfigHold, draining []a2aDispatchProfile, supervisorForm string, fenced bool) (jobModeVerdict *metav1.Condition, profileErr error, err error) {
 	// Past the size one identity-map shard can carry, the map leaves the
 	// dispatcher's entry out, so it is torn down as though switched off; the
 	// DispatcherCeiling condition says why (gke-labs/kube-agents#5381). The
@@ -1286,7 +1416,26 @@ func (r *PlatformAgentReconciler) reconcileA2ADispatcherWithJobMode(ctx context.
 			r.recordEvent(agent, corev1.EventTypeWarning, reasonProfileJobResources, "AgentProfile "+profiles[i].Name+": "+problem)
 		}
 	}
-	cm, err := buildA2ADispatchConfigMapForm(agent, profiles, jobTemplates, draining, supervisorForm)
+	// Held, the config's live profiles are the held ones, with no Job
+	// template (Job mode is off while the namespace is not ready), and its
+	// draining ones are read against them, so a profile that left meanwhile
+	// drains as it would have.
+	cmProfiles, cmDraining := profiles, draining
+	if hold.absent {
+		held, holding, err := r.dispatchConfigHeldProfiles(ctx, agent, hold.bound)
+		if err != nil {
+			return jobModeVerdict, nil, err
+		}
+		if holding {
+			if cmDraining, err = r.dispatchDraining(ctx, agent, held); err != nil {
+				return jobModeVerdict, nil, err
+			}
+			cmProfiles = held
+			logf.FromContext(ctx).Info("profile namespace not ready; the dispatch config keeps the profiles it lists live rather than dropping them",
+				"namespace", profileNamespaceName(agent), "profiles", len(held))
+		}
+	}
+	cm, err := buildA2ADispatchConfigMapForm(agent, cmProfiles, jobTemplates, cmDraining, supervisorForm)
 	if err != nil {
 		return jobModeVerdict, nil, fmt.Errorf("failed to render the dispatch config: %w", err)
 	}
@@ -1322,10 +1471,13 @@ func (r *PlatformAgentReconciler) reconcileA2ADispatcherWithJobMode(ctx context.
 		cm,
 		buildA2ADispatcherConfigRole(agent),
 		buildA2ADispatcherConfigRoleBinding(agent),
-		// The fence before the pod whose listener it guards.
-		buildA2ADispatcherNetworkPolicy(agent),
-		dispatcher,
 	}
+	// The fence before the pod whose listener it guards, unless this pass's
+	// fences already applied it (reconcileA2ANetworkFences).
+	if !fenced {
+		owned = append(owned, buildA2ADispatcherNetworkPolicy(agent))
+	}
+	owned = append(owned, dispatcher)
 	for _, obj := range owned {
 		if err := ctrl.SetControllerReference(agent, obj, r.Scheme); err != nil {
 			return jobModeVerdict, nil, err
