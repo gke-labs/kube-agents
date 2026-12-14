@@ -172,10 +172,15 @@ A writer that leaves the record's value as it stands goes unseen: if an older op
 after a rollback, rolls every server to the version already recorded and a person then sets the
 StatefulSet back to an older image by hand, the record is lowered after the roll forward, and the
 hold that would report that downgrade doesn't appear. A pinned image that won't pull leaves its
-pod's server unread, so the record isn't lowered and the bus stays held, as before: set the
-StatefulSet's server image back by hand and delete the pod stuck on the pinned image (an
-OrderedReady StatefulSet doesn't replace it on its own), and once that server answers, the record
-lowers itself.
+pod's server unread, so the record isn't lowered and the bus stays held, as before. The fix-up by
+hand goes partition first: set the bus StatefulSet's `spec.updateStrategy.rollingUpdate.partition`
+to its replica count, so no pod is rolled onto another image. Then check that the stuck pod's
+server container never started (restart count 0, no running or terminated state); if it started,
+that version ran, so roll forward instead. Otherwise set the StatefulSet's server image back to
+one the bus ran, check again, and delete the stuck pod (an OrderedReady StatefulSet doesn't
+replace it on its own). Once that server answers, the record lowers itself; then set the
+partition back to 0, or to what it was. The operator's roll freeze doesn't take over a partition
+set by hand, so setting it back is the person's step.
 
 **Amended 11/13 (#5708):** with `A2A_NATS_DEBUG=true` in the operator's own environment, the
 bus config carries `debug: true`. CI sets it through `operator.extraEnv`, so a failing run's
