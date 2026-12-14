@@ -46,7 +46,8 @@ jobs:
       # leg it is compared with.
       fail-fast: false
       matrix:
-        runner: [ubuntu-latest, selfhosted-ubuntu-latest, kube-agents-ubuntu-latest]
+        runner:
+          [ubuntu-latest, selfhosted-ubuntu-latest, kube-agents-ubuntu-latest]
     defaults:
       run:
         working-directory: kube-proxy
