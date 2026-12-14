@@ -173,6 +173,7 @@ func cutoffReader(t *testing.T, url string, cutoff time.Time, names *ProfileName
 // carries a forged Nats-Time-Stamp an hour before it, and is refused on
 // every path.
 func TestAFiveTokenWriteIsNotAProfileTasksTerminalOnALatchedInstall(t *testing.T) {
+	t.Parallel()
 	type read struct {
 		profile  bool
 		latched  bool
@@ -309,6 +310,7 @@ func cutoffAddressee(profile bool) string {
 // The read takes the server's time from a consumer instead, which is after
 // the cutoff.
 func TestAForgedStoredTimeDoesNotPassTheCutoff(t *testing.T) {
+	t.Parallel()
 	for _, direct := range []bool{true, false} {
 		t.Run(map[bool]string{true: "allow_direct", false: "no allow_direct"}[direct], func(t *testing.T) {
 			s := startServer(t)
@@ -362,6 +364,7 @@ func isTaskNotFoundErr(err error) bool {
 // five-token message after the cutoff is refused under any name: the gate
 // fails closed.
 func TestWithNoProfileNamesEveryAddresseeIsAProfile(t *testing.T) {
+	t.Parallel()
 	s := startServer(t)
 	url := clientURL(s)
 	provisionCutoffTasksStream(t, url, true)
@@ -386,6 +389,7 @@ func TestWithNoProfileNamesEveryAddresseeIsAProfile(t *testing.T) {
 // cutoff, for every shape of write. This is the no-regression guarantee that
 // makes the change inert until the operator renders the cutoff.
 func TestAnUnlatchedReaderReadsBothFormsAsBefore(t *testing.T) {
+	t.Parallel()
 	s := startServer(t)
 	url := clientURL(s)
 	provisionCutoffTasksStream(t, url, true)
@@ -451,6 +455,7 @@ func TestAnUnlatchedReaderReadsBothFormsAsBefore(t *testing.T) {
 // The predicate refuses one case only: a profile's addressee, the five-token
 // form, at or after the cutoff, or at a time the server didn't give.
 func TestAcceptsSupervisorEvent(t *testing.T) {
+	t.Parallel()
 	cutoff := time.Date(2026, 11, 23, 12, 0, 0, 0, time.UTC)
 	before, after := cutoff.Add(-time.Second), cutoff.Add(time.Second)
 	five, six := TaskSupervisorSubject("fleet-audit", "t1"), ProfileSupervisorSubject("fleet-audit", "t1")
@@ -483,6 +488,7 @@ func TestAcceptsSupervisorEvent(t *testing.T) {
 // The client's gate reads the addressee off the subject and asks the
 // operator's names alone.
 func TestAcceptSupervisorEventAsksTheProfileNames(t *testing.T) {
+	t.Parallel()
 	cutoff := time.Now().Add(-time.Minute)
 	after := cutoff.Add(30 * time.Second)
 	c := &Client{opts: clientOptions{profileSupervisorCutoff: cutoff, profileNames: NewProfileNames(cutoffProfileName)}}
@@ -505,6 +511,7 @@ func TestAcceptSupervisorEventAsksTheProfileNames(t *testing.T) {
 // the variable and the source saying so: a value that's there at all is the
 // operator saying the install latched.
 func TestProfileSupervisorCutoffFromEnv(t *testing.T) {
+	t.Parallel()
 	want := time.Date(2026, 11, 23, 12, 10, 0, 0, time.UTC)
 	start := MalformedCutoff
 	for _, c := range []struct {
@@ -540,6 +547,7 @@ func TestProfileSupervisorCutoffFromEnv(t *testing.T) {
 // The profile names file: the operator's JSON list of DNS-1123 labels,
 // refused whole when it is anything else.
 func TestParseProfileNames(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		raw  string
 		want []string
@@ -566,6 +574,7 @@ func TestParseProfileNames(t *testing.T) {
 // last read; and a cutoff with an unreadable file, or none named, reads every
 // addressee as a profile, logged at Error.
 func TestProfileSupervisorGateFromEnv(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "profiles.json")
 	env := map[string]string{}
@@ -700,6 +709,7 @@ func blankLineBlock(subject string, seq uint64, at time.Time) string {
 // server's. The replay refuses it too, and the task with nothing else reads
 // as no task on every path.
 func TestABlankLineInTheHeaderBlockDoesNotPassTheCutoff(t *testing.T) {
+	t.Parallel()
 	s := startServer(t)
 	url := clientURL(s)
 	provisionCutoffTasksStream(t, url, true)
@@ -812,6 +822,7 @@ func TestAForgedSequenceDoesNotMoveTheReplayHorizon(t *testing.T) {
 // time from its metadata is before the cutoff. Only that subject opens a
 // consumer: a session's five-token subject and the events subject don't.
 func TestAPreCutoffFiveTokenTerminalIsReadThroughTheConsumer(t *testing.T) {
+	t.Parallel()
 	s := startServer(t)
 	url := clientURL(s)
 	provisionCutoffTasksStream(t, url, true)
@@ -868,6 +879,7 @@ func TestAPreCutoffFiveTokenTerminalIsReadThroughTheConsumer(t *testing.T) {
 // terminal stored before the reader started is refused as one stored after.
 // A session's is still taken.
 func TestAMalformedCutoffRefusesEveryFiveTokenTerminalOnAProfile(t *testing.T) {
+	t.Parallel()
 	s := startServer(t)
 	url := clientURL(s)
 	provisionCutoffTasksStream(t, url, true)
@@ -896,6 +908,7 @@ func TestAMalformedCutoffRefusesEveryFiveTokenTerminalOnAProfile(t *testing.T) {
 // LoadedAt moves on every read of the names file, changed or not, and stands
 // still while reads fail: a reader's health shows names gone stale.
 func TestProfileNamesLoadedAtStopsWhenReadsFail(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "profiles.json")
 	p := &ProfileNames{}
 	if !p.LoadedAt().IsZero() {
@@ -935,6 +948,7 @@ func TestProfileNamesLoadedAtStopsWhenReadsFail(t *testing.T) {
 // fail, so the read errors rather than answering: every caller takes a
 // failed read as the task still running, the safe side.
 func TestAnUnparseableHeaderBlockFailsTheRead(t *testing.T) {
+	t.Parallel()
 	s := startServer(t)
 	url := clientURL(s)
 	provisionCutoffTasksStream(t, url, true)

@@ -68,6 +68,7 @@ var (
 const renderedConf = "../authcallout/testdata/rendered-nats.conf"
 
 func TestTheGrantsAreTheRenderedOnes(t *testing.T) {
+	t.Parallel()
 	raw, err := os.ReadFile(renderedConf)
 	if err != nil {
 		t.Fatal(err)
@@ -233,6 +234,7 @@ func dial(t *testing.T, url string) *NATSBus {
 
 // The status reads everything it shows through the console grants alone.
 func TestStatusReadsTheBusAsTheConsole(t *testing.T) {
+	t.Parallel()
 	url, js := testBus(t)
 	publishCard(t, js, "platform", map[string]any{"name": "Platform agent", "description": "does | things\nwell"})
 	publishCard(t, js, "cluster-a", map[string]any{"name": "Cluster A"})
@@ -275,6 +277,7 @@ func TestStatusReadsTheBusAsTheConsole(t *testing.T) {
 }
 
 func TestStatusWithNoAgentsSaysSo(t *testing.T) {
+	t.Parallel()
 	url, _ := testBus(t)
 	st := dial(t, url).Status(context.Background())
 	if len(st.AgentCards) != 0 {
@@ -286,6 +289,7 @@ func TestStatusWithNoAgentsSaysSo(t *testing.T) {
 }
 
 func TestDialBusRefusesAMissingCredentialOrABus(t *testing.T) {
+	t.Parallel()
 	url, _ := testBus(t)
 	for name, cfg := range map[string]BusConfig{
 		"no URL":           {User: testUser, Password: testPass},
@@ -302,6 +306,7 @@ func TestDialBusRefusesAMissingCredentialOrABus(t *testing.T) {
 }
 
 func TestTheStatusToolRendersTheBus(t *testing.T) {
+	t.Parallel()
 	url, _ := testBus(t)
 	s := mustServer(t, ConnectionStatusTool(dial(t, url)))
 	res := s.CallTool(context.Background(), ToolConnectionStatus, nil)
@@ -311,6 +316,7 @@ func TestTheStatusToolRendersTheBus(t *testing.T) {
 }
 
 func TestACardUnderAnInvalidProfileIsDropped(t *testing.T) {
+	t.Parallel()
 	cards := map[string]AgentCard{}
 	payload, _ := json.Marshal(map[string]any{"name": "x"})
 	env, err := lib.NewAgentCardEnvelope(lib.Party{Session: "p", Profile: "p"}, "corr-p", payload)
@@ -345,6 +351,7 @@ func directoryConsumers(t *testing.T, js jetstream.JetStream) int {
 // original it cannot delete under the console grant), which filled
 // DIRECTORY's cap after 32 calls.
 func TestStatusReadsDoNotExhaustTheDirectoryCap(t *testing.T) {
+	t.Parallel()
 	url, js := testBus(t)
 	publishCard(t, js, "platform", map[string]any{"name": "Platform agent"})
 	b := dial(t, url)
@@ -378,6 +385,7 @@ func TestStatusReadsDoNotExhaustTheDirectoryCap(t *testing.T) {
 // A status read is bounded by its own timeout and the caller's, whatever the
 // bus does: here the caller's context is already done.
 func TestStatusHonoursTheCallersDeadline(t *testing.T) {
+	t.Parallel()
 	url, js := testBus(t)
 	publishCard(t, js, "platform", map[string]any{"name": "Platform agent"})
 	b := dial(t, url)
@@ -402,6 +410,7 @@ func TestStatusHonoursTheCallersDeadline(t *testing.T) {
 // A read whose caller gave up still completes and is cached: the next
 // caller inside the cache's lifetime opens no DIRECTORY consumer of its own.
 func TestAReadACallerGaveUpOnIsStillCached(t *testing.T) {
+	t.Parallel()
 	url, js := testBus(t)
 	publishCard(t, js, "platform", map[string]any{"name": "Platform agent"})
 	b := dial(t, url)
@@ -430,6 +439,7 @@ func TestAReadACallerGaveUpOnIsStillCached(t *testing.T) {
 // gives up during a stalled read returns at once, the read runs on, and its
 // answer is every later caller's, from one read.
 func TestACallerDoesNotWaitOutAStalledRead(t *testing.T) {
+	t.Parallel()
 	release := make(chan struct{})
 	var mu sync.Mutex
 	reads := 0
@@ -472,6 +482,7 @@ func TestACallerDoesNotWaitOutAStalledRead(t *testing.T) {
 
 // A card read that fails is not an empty directory.
 func TestAFailedCardReadIsNotNoCards(t *testing.T) {
+	t.Parallel()
 	md := FormatBusStatusMarkdown(BusStatus{Connected: true, Problems: []string{"agent cards: context canceled"}})
 	if strings.Contains(md, "No agent cards on DIRECTORY") || !strings.Contains(md, "could not be read") {
 		t.Errorf("a failed card read renders as:\n%s", md)
@@ -482,6 +493,7 @@ func TestAFailedCardReadIsNotNoCards(t *testing.T) {
 // switches the console user to the new password and drops the old session,
 // and the client's reconnect presents what the file now holds.
 func TestARotatedPasswordReachesTheConnection(t *testing.T) {
+	t.Parallel()
 	user := func(pw string) []*natsserver.User { return []*natsserver.User{{Username: testUser, Password: pw}} }
 	opts := &natsserver.Options{Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true, Users: user("pw-one")}
 	srv, err := natsserver.NewServer(opts)
@@ -528,6 +540,7 @@ func TestARotatedPasswordReachesTheConnection(t *testing.T) {
 // The callback reads the file each time, and keeps the last good value over a
 // file that is briefly empty or missing.
 func TestPasswordFromFileRereadsAndKeepsTheLastGood(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "pw")
 	cb := passwordFromFile("u", path, "initial")
 	if _, pw := cb(); pw != "initial" {
@@ -547,6 +560,7 @@ func TestPasswordFromFileRereadsAndKeepsTheLastGood(t *testing.T) {
 // rendered console grants: its inbox prefix is the console's, so JetStream
 // replies reach it and a status read succeeds.
 func TestThePasswordFilePathHoldsTheConsoleGrants(t *testing.T) {
+	t.Parallel()
 	url, js := testBus(t)
 	publishCard(t, js, "platform", map[string]any{"name": "Platform agent"})
 	pwFile := filepath.Join(t.TempDir(), "console-password")
@@ -568,6 +582,7 @@ func TestThePasswordFilePathHoldsTheConsoleGrants(t *testing.T) {
 // or the caller's deadline) is an error, never a status reading as a
 // disconnected bus.
 func TestAStatusCallThatEndsEarlyIsAnErrorNotDisconnected(t *testing.T) {
+	t.Parallel()
 	release := make(chan struct{})
 	t.Cleanup(func() { close(release) })
 	b := &NATSBus{now: time.Now, readBus: func(context.Context) BusStatus {
@@ -585,6 +600,7 @@ func TestAStatusCallThatEndsEarlyIsAnErrorNotDisconnected(t *testing.T) {
 // A read that panics is turned into a problem, stored, and its waiters are
 // released: a later call gets an answer instead of waiting forever.
 func TestAPanickingStatusReadIsReportedAndReleased(t *testing.T) {
+	t.Parallel()
 	b := &NATSBus{now: time.Now, readBus: func(context.Context) BusStatus { panic("boom") }}
 	done := make(chan BusStatus, 1)
 	go func() { done <- b.Status(context.Background()) }()

@@ -73,6 +73,7 @@ func tableRow(t *testing.T, list, alias string) string {
 
 // A send on a name counts as its use: list puts it first.
 func TestManageSessionListsMostRecentlyUsedFirst(t *testing.T) {
+	t.Parallel()
 	s, convs, _ := sessionServer(t)
 	for _, a := range []string{"alpha", "bravo", "charlie"} {
 		mustSucceed(t, callTool(t, s, ToolManageSession, map[string]any{"action": actionNew, "conversation": a, "description": a + " work"}))
@@ -91,6 +92,7 @@ func TestManageSessionListsMostRecentlyUsedFirst(t *testing.T) {
 }
 
 func TestManageSessionListIsCapped(t *testing.T) {
+	t.Parallel()
 	s, convs := busless(t)
 	extra := 5
 	for i := 0; i < maxConversationsShown+extra; i++ {
@@ -113,6 +115,7 @@ func TestManageSessionListIsCapped(t *testing.T) {
 // whatever they hold, in list and in new's answer. (A name is held to what
 // list can show back as typed, below, so its hostile text is markdown only.)
 func TestManageSessionRendersCallerTextInert(t *testing.T) {
+	t.Parallel()
 	s, _ := busless(t)
 	alias := "x **bold** [link](https://evil.example) <b>hi</b>"
 	desc := "see [this](https://evil.example) `code` | pipe\r\nnext line\u200b\u2066"
@@ -143,6 +146,7 @@ func TestManageSessionRendersCallerTextInert(t *testing.T) {
 // A name holds only what list can show back as typed, so one copied from list
 // is the same name; and a token is never taken as a new name spelled like one.
 func TestManageSessionRefusesNamesListCannotShowBack(t *testing.T) {
+	t.Parallel()
 	s, _ := busless(t)
 	for _, bad := range []string{"a`b", "a|b", "a\nb", "a\tb", "rtl\u202eexe", "zero\u200bwidth", "two  spaces", "console:mcpabc",
 		"ops\u00a0prod", "a \u00a0 b", "ideo\u3000space", "line\u2028sep", "mcp0123456789abcdef01234567"} {
@@ -161,6 +165,7 @@ func TestManageSessionRefusesNamesListCannotShowBack(t *testing.T) {
 // wherever a name goes: in conversation or alias, for a control action and
 // for delete.
 func TestATokenGivenAsANameIsThatConversation(t *testing.T) {
+	t.Parallel()
 	s, convs, frames := sessionServer(t)
 	token, _ := convs.Resolve("ops", "")
 	for _, args := range []map[string]any{
@@ -187,6 +192,7 @@ func TestATokenGivenAsANameIsThatConversation(t *testing.T) {
 // The original client's alias wins over conversation, and a call naming a
 // token is labelled by the token, not by a name that came with it.
 func TestAliasWinsAndATokenLabelsTheAnswer(t *testing.T) {
+	t.Parallel()
 	s, convs, frames := sessionServer(t)
 	opsToken, _ := convs.Resolve("ops", "")
 	n := len(frames.all())
@@ -202,6 +208,7 @@ func TestAliasWinsAndATokenLabelsTheAnswer(t *testing.T) {
 // send_message's conversation line shows the caller's name as one inert code
 // span.
 func TestTheConversationLineIsInert(t *testing.T) {
+	t.Parallel()
 	s, _, _ := sessionServer(t)
 	out := mustSucceed(t, callTool(t, s, ToolSendMessage, map[string]any{"text": statusText, "conversation": "x **bold** [l](https://evil.example)"}))
 	if !strings.Contains(out, "Conversation `x **bold** [l](https://evil.example)` (token `") {
@@ -210,6 +217,7 @@ func TestTheConversationLineIsInert(t *testing.T) {
 }
 
 func TestManageSessionNewRefusesADuplicateName(t *testing.T) {
+	t.Parallel()
 	s, convs := busless(t)
 	mustSucceed(t, callTool(t, s, ToolManageSession, map[string]any{"action": actionNew, "conversation": "ops"}))
 	first, _ := convs.Resolve("ops", "")
@@ -227,6 +235,7 @@ func TestManageSessionNewRefusesADuplicateName(t *testing.T) {
 // The cap counts characters, not bytes, and a longer description is refused
 // whole, creating nothing.
 func TestManageSessionNewCapsTheDescription(t *testing.T) {
+	t.Parallel()
 	s, convs := busless(t)
 	mustFail(t, callTool(t, s, ToolManageSession, map[string]any{"action": actionNew, "conversation": "long",
 		"description": strings.Repeat("é", maxDescriptionRunes+1)}), "description is")
@@ -238,6 +247,7 @@ func TestManageSessionNewCapsTheDescription(t *testing.T) {
 }
 
 func TestManageSessionNewMintsADefaultName(t *testing.T) {
+	t.Parallel()
 	s, convs := busless(t)
 	convs.now = func() time.Time { return time.Unix(fakeEpoch, 0) }
 	first := mustSucceed(t, callTool(t, s, ToolManageSession, map[string]any{"action": actionNew}))
@@ -252,6 +262,7 @@ func TestManageSessionNewMintsADefaultName(t *testing.T) {
 
 // delete forgets the name only: the next send under it is a new conversation.
 func TestManageSessionDeleteForgetsTheName(t *testing.T) {
+	t.Parallel()
 	s, convs, _ := sessionServer(t)
 	mustSucceed(t, callTool(t, s, ToolSendMessage, map[string]any{"text": "hi", "conversation": "ops", "wait_seconds": 10}))
 	before, _ := convs.Resolve("ops", "")
@@ -268,6 +279,7 @@ func TestManageSessionDeleteForgetsTheName(t *testing.T) {
 // Each control action sends exactly its console text on the named
 // conversation, and answers with what the gateway said.
 func TestManageSessionControlActionsSendTheirText(t *testing.T) {
+	t.Parallel()
 	s, convs, frames := sessionServer(t)
 	token, _ := convs.Resolve("ops", "")
 	for action, want := range map[string]struct {
@@ -301,6 +313,7 @@ func TestManageSessionControlActionsSendTheirText(t *testing.T) {
 // are session_on and session_off, remove is delete, prune is answered as the
 // dropped clear_killed, and alias names the conversation.
 func TestManageSessionTakesTheOriginalSpellings(t *testing.T) {
+	t.Parallel()
 	s, convs, frames := sessionServer(t)
 	token, _ := convs.Resolve("ops", "")
 	mustContain(t, mustSucceed(t, callTool(t, s, ToolManageSession, map[string]any{})), "`ops`")
@@ -320,6 +333,7 @@ func TestManageSessionTakesTheOriginalSpellings(t *testing.T) {
 
 // The original client's dropped actions are answered by name, not as unknown.
 func TestManageSessionAnswersDroppedActions(t *testing.T) {
+	t.Parallel()
 	s, _ := busless(t)
 	for action, want := range map[string]string{
 		"switch":       "not available in the in-cluster server: there is no active conversation; name it with `conversation` on each call",
@@ -349,6 +363,7 @@ func TestManageSessionAnswersDroppedActions(t *testing.T) {
 
 // Bad input is refused before anything reaches the bus.
 func TestManageSessionRefusesBadInput(t *testing.T) {
+	t.Parallel()
 	s, _, frames := sessionServer(t)
 	for name, args := range map[string]map[string]any{
 		"a name past the cap":     {"action": actionNew, "conversation": strings.Repeat("n", maxAliasRunes+1)},
@@ -377,6 +392,7 @@ func TestManageSessionRefusesBadInput(t *testing.T) {
 // A token the table no longer holds a name for, given bare where a name
 // goes, still names that conversation: it is never minted as a new name.
 func TestAnUnknownBareTokenIsThatConversation(t *testing.T) {
+	t.Parallel()
 	s, convs, frames := sessionServer(t)
 	token, _ := convs.Resolve("ops", "")
 	mustSucceed(t, callTool(t, s, ToolManageSession, map[string]any{"action": actionDelete, "conversation": "ops"}))
@@ -399,6 +415,7 @@ func TestAnUnknownBareTokenIsThatConversation(t *testing.T) {
 // A call naming a conversation by its token, in either form, counts as a
 // use of the name holding it.
 func TestACallByTokenIsAUse(t *testing.T) {
+	t.Parallel()
 	s, convs, _ := sessionServer(t)
 	opsToken, _ := convs.Resolve("ops", "")
 	_, _ = convs.Resolve("dev", "")
@@ -417,6 +434,7 @@ func TestACallByTokenIsAUse(t *testing.T) {
 
 // delete takes the name new made from a padded one, padded as it was sent.
 func TestDeleteTrimsAsNewDoes(t *testing.T) {
+	t.Parallel()
 	s, convs := busless(t)
 	mustSucceed(t, callTool(t, s, ToolManageSession, map[string]any{"action": actionNew, "conversation": "  padded  "}))
 	mustSucceed(t, callTool(t, s, ToolManageSession, map[string]any{"action": actionDelete, "conversation": "  padded  "}))
@@ -428,6 +446,7 @@ func TestDeleteTrimsAsNewDoes(t *testing.T) {
 // Every way a call names its conversation by token labels the answer by the
 // token: send_message with a known bare token, and stop with console:<token>.
 func TestEveryCallByTokenIsLabelledByIt(t *testing.T) {
+	t.Parallel()
 	url, js := testBus(t)
 	runFakeGateway(t, url, js, gatewayScenario{finish: true})
 	b := dial(t, url)
@@ -444,6 +463,7 @@ func TestEveryCallByTokenIsLabelledByIt(t *testing.T) {
 // replaying its progress: help waits for it like any message, and status is
 // not offered.
 func TestTheSchemaDoesNotPromiseASteer(t *testing.T) {
+	t.Parallel()
 	d := ManageSessionTool(nil, NewConversations()).Definition.Description
 	mustNotContain(t, d, "steers", "replays its progress", "status")
 	mustContain(t, d, "waits for the conversation's running turn")
@@ -452,6 +472,7 @@ func TestTheSchemaDoesNotPromiseASteer(t *testing.T) {
 // Only a token's own spelling is a token: upper-case hex is a name, since
 // this server mints lower-case tokens.
 func TestOnlyAMintedSpellingIsAToken(t *testing.T) {
+	t.Parallel()
 	convs := NewConversations()
 	upper := "mcp0123456789ABCDEF01234567"
 	tok, byToken, err := convs.ResolveCall(upper, "")
@@ -463,6 +484,7 @@ func TestOnlyAMintedSpellingIsAToken(t *testing.T) {
 // console:<x> in a name's place is a token only when x is one: console:<name>
 // is refused, not sent to a conversation nobody minted.
 func TestConsolePrefixOnANameIsRefused(t *testing.T) {
+	t.Parallel()
 	s, convs, frames := sessionServer(t)
 	_, _ = convs.Resolve("ops", "")
 	n := len(frames.all())
@@ -475,6 +497,7 @@ func TestConsolePrefixOnANameIsRefused(t *testing.T) {
 // delete takes a token in either place, a token winning over a name as in
 // every other action, and names what it forgot.
 func TestDeleteTakesATokenAsEveryActionDoes(t *testing.T) {
+	t.Parallel()
 	s, convs := busless(t)
 	opsToken, _ := convs.Resolve("ops", "")
 	_, _ = convs.Resolve("dev", "")
@@ -490,6 +513,7 @@ func TestDeleteTakesATokenAsEveryActionDoes(t *testing.T) {
 
 // A name of spaces alone is no name: delete says it needs one.
 func TestDeleteOfSpacesAloneNeedsAName(t *testing.T) {
+	t.Parallel()
 	s, _ := busless(t)
 	res := callTool(t, s, ToolManageSession, map[string]any{"action": actionDelete, "conversation": "   "})
 	if !res.IsError || !strings.Contains(res.Content[0].Text, "needs the conversation's name") {

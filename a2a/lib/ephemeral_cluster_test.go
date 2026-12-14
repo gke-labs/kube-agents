@@ -61,6 +61,7 @@ const (
 )
 
 func TestAnEphemeralCreateWithAPeerDownReturnsWithinItsWait(t *testing.T) {
+	t.Parallel()
 	servers := startBusCluster(t)
 	nc, err := nats.Connect(servers[0].ClientURL())
 	if err != nil {

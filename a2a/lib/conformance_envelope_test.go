@@ -59,6 +59,7 @@ func validEnvelopeJSON(mutate func(map[string]any)) []byte {
 // Assertion 1: an envelope with an unknown protocol major is rejected. Same-major
 // envelopes with unknown fields are accepted and the unknown fields ignored.
 func TestAssertion01_ProtocolMajor(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name    string
 		raw     []byte
@@ -108,6 +109,7 @@ func TestAssertion01_ProtocolMajor(t *testing.T) {
 // correlationId, ts, from, or kind, nor one missing taskId/contextId for the kinds
 // that require them.
 func TestAssertion02_RequiredFields(t *testing.T) {
+	t.Parallel()
 	from := Party{Session: "test-session", AgentType: "test"}
 
 	t.Run("builder_fills_required_fields", func(t *testing.T) {
@@ -184,6 +186,7 @@ func TestAssertion02_RequiredFields(t *testing.T) {
 // authority only on the gateway's ingress path. The passthrough half runs on the bus
 // in conformance_bus_test.go.
 func TestAssertion03_IdentityAuthorityEmit(t *testing.T) {
+	t.Parallel()
 	from := Party{Session: "test-session"}
 
 	t.Run("identity_never_populated", func(t *testing.T) {
@@ -238,6 +241,7 @@ func TestAssertion03_IdentityAuthorityEmit(t *testing.T) {
 // Assertion 6: every payload survives a parse and re-serialize with semantics
 // preserved, including unknown A2A object fields.
 func TestAssertion06_PayloadRoundTrip(t *testing.T) {
+	t.Parallel()
 	payload := json.RawMessage(`{
 		"role": "agent",
 		"parts": [{"kind": "text", "text": "hi", "futurePartField": {"deep": [1, 2, 3]}}],
@@ -288,6 +292,7 @@ func jsonEqual(a, b any) bool {
 // Assertion 7: a kind/payload type mismatch is surfaced as a protocol error, never
 // passed through.
 func TestAssertion07_KindPayloadMismatch(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name    string
 		kind    string
@@ -335,6 +340,7 @@ func TestAssertion07_KindPayloadMismatch(t *testing.T) {
 // refused with an A2A error. The max-message-size half needs a server and lives in
 // conformance_bus_test.go.
 func TestAssertion08_InlineFilePartThreshold(t *testing.T) {
+	t.Parallel()
 	big := strings.Repeat("A", (InlineFileThreshold/3+1)*4) // base64 of > threshold bytes
 	payload := `{
 		"role": "user",
@@ -374,6 +380,7 @@ func TestAssertion08_InlineFilePartThreshold(t *testing.T) {
 // Assertion 7, continued: an A2A Message riding inside a status-update (the
 // input-required prompt) is validated like any other Message.
 func TestAssertion07_StatusUpdateMessageParts(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name    string
 		status  string
@@ -413,6 +420,7 @@ func TestAssertion07_StatusUpdateMessageParts(t *testing.T) {
 // status-update's message, and the boundary is exact - 128KiB inline is legal,
 // one byte more is not.
 func TestAssertion08_ThresholdEdges(t *testing.T) {
+	t.Parallel()
 	from := Party{Session: "test-session"}
 
 	t.Run("status_update_message_over_threshold", func(t *testing.T) {
@@ -448,6 +456,7 @@ func TestAssertion08_ThresholdEdges(t *testing.T) {
 // envelope claiming a different minor within the major is refused at emit
 // (inbound tolerance for same-major minors is assertion 1's job).
 func TestValidateEmit_PinnedProtocol(t *testing.T) {
+	t.Parallel()
 	env, err := NewMessageEnvelope(Party{Session: "s"}, "task-1", "ctx-1", "corr-1", validMessagePayload())
 	if err != nil {
 		t.Fatal(err)
@@ -463,6 +472,7 @@ func TestValidateEmit_PinnedProtocol(t *testing.T) {
 // ends - the constructor/emit path refuses to build it, and ParseEnvelope
 // refuses it inbound, which is what lets the replay screen skip it.
 func TestAssertion07_PayloadTaskIDAgreement(t *testing.T) {
+	t.Parallel()
 	_, err := NewStatusUpdateEnvelope(Party{Session: "worker-a"}, "task-a", "ctx-1", "corr-1",
 		json.RawMessage(`{"taskId":"task-b","contextId":"ctx-1","status":{"state":"working"}}`))
 	var perr *ProtocolError

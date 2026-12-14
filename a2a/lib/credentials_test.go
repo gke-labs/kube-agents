@@ -31,6 +31,7 @@ func writeToken(t *testing.T, path, token string) {
 }
 
 func TestWithKSATokenPresentsTheFileAndPinsTheInbox(t *testing.T) {
+	t.Parallel()
 	s := tokenServer(t, -1, "tok-a")
 	t.Cleanup(s.Shutdown)
 	path := filepath.Join(t.TempDir(), "token")
@@ -57,6 +58,7 @@ func TestWithKSATokenPresentsTheFileAndPinsTheInbox(t *testing.T) {
 // token rotates and a bus restart is a routine operation. A client that
 // cached "tok-a" can never rejoin a server that now wants "tok-b".
 func TestWithKSATokenRereadsTheFileOnReconnect(t *testing.T) {
+	t.Parallel()
 	s1 := tokenServer(t, -1, "tok-a")
 	port := serverPort(s1)
 	path := filepath.Join(t.TempDir(), "token")
@@ -92,6 +94,7 @@ func TestWithKSATokenRereadsTheFileOnReconnect(t *testing.T) {
 // first connect, not as an Authorization Violation that reads like the bus
 // refusing a legitimate identity.
 func TestWithKSATokenNamesAMissingFileAtConnect(t *testing.T) {
+	t.Parallel()
 	s := tokenServer(t, -1, "tok-a")
 	t.Cleanup(s.Shutdown)
 
@@ -110,6 +113,7 @@ func TestWithKSATokenNamesAMissingFileAtConnect(t *testing.T) {
 // per-principal grant covers — the hang the option exists to prevent. Refuse
 // it where it can be named.
 func TestWithKSATokenRefusesAnEmptyInboxOwner(t *testing.T) {
+	t.Parallel()
 	s := tokenServer(t, -1, "tok-a")
 	t.Cleanup(s.Shutdown)
 	path := filepath.Join(t.TempDir(), "token")

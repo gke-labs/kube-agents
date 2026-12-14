@@ -190,6 +190,7 @@ func replayReader(t *testing.T, url, name string, log *slog.Logger) *Client {
 // (#1739). The threshold is read back off the consumer as the server holds
 // it, not off the config struct TasksGet passed in.
 func TestTasksGet_ReplayConsumerCarriesTheInactiveThreshold(t *testing.T) {
+	t.Parallel()
 	s := startPermissionedServer(t)
 	url := clientURL(s)
 	admin := adminJetStream(t, url)
@@ -257,6 +258,7 @@ func TestTasksGet_ReplayConsumerCarriesTheInactiveThreshold(t *testing.T) {
 // that, and costs nothing over checking one subject, because the control
 // refusal already tells us exactly how many there should be.
 func TestTasksGet_EmitsNothingTheBridgeGrantRefuses(t *testing.T) {
+	t.Parallel()
 	s := startPermissionedServer(t)
 	url := clientURL(s)
 	admin := adminJetStream(t, url)
@@ -308,6 +310,7 @@ func TestTasksGet_EmitsNothingTheBridgeGrantRefuses(t *testing.T) {
 // Here every one of them carries the five-second threshold and the stream is
 // clear within it.
 func TestTasksGet_BurstBoundsReplayConsumersByTheThreshold(t *testing.T) {
+	t.Parallel()
 	s := startPermissionedServer(t)
 	url := clientURL(s)
 	admin := adminJetStream(t, url)

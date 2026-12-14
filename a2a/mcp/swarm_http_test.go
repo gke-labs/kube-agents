@@ -137,6 +137,7 @@ func hasNote(resp swarmResponse, sub string) bool {
 // The swarm route is behind exactly the /mcp checks: each of the /mcp cases
 // gets the same answer on both routes.
 func TestTheSwarmRouteRefusesWhatMCPRefuses(t *testing.T) {
+	t.Parallel()
 	url, _ := testBus(t)
 	bus := dial(t, url)
 	for _, tc := range authCases() {
@@ -184,6 +185,7 @@ func TestTheSwarmRouteBoundsItsBody(t *testing.T) {
 
 // Without WithSwarm there is no swarm route.
 func TestTheSwarmRouteIsOptIn(t *testing.T) {
+	t.Parallel()
 	h := Handler(mustServer(t), writeToken(t, testToken), quietLog())
 	if rec := postSwarm(h, swarmAuth, `{}`); rec.Code != http.StatusNotFound {
 		t.Errorf("status = %d, want 404", rec.Code)
@@ -474,6 +476,7 @@ func TestTheSwarmRouteTakesClientInputAsUntrusted(t *testing.T) {
 }
 
 func TestSwarmConversationParents(t *testing.T) {
+	t.Parallel()
 	entries := []swarmConversationEntry{
 		{Alias: "root", Token: "r", HostConversationID: "agy-root"},
 		{Alias: "by-parent-id", Token: "a", HostConversationID: "agy-a", ParentHostConversationID: "agy-root"},
@@ -494,6 +497,7 @@ func TestSwarmConversationParents(t *testing.T) {
 }
 
 func TestMergeSwarmConversations(t *testing.T) {
+	t.Parallel()
 	t0 := time.Date(2026, 10, 22, 12, 0, 0, 0, time.UTC)
 	server := []ConversationInfo{
 		{Alias: "srv", Token: "tok-srv", Description: "server's", LastUsed: t0},
@@ -918,6 +922,7 @@ func TestTheSwarmRouteGivesSessionMembersTheirConversationID(t *testing.T) {
 // A task's record is bounded too: a prompt is capped at maxSwarmPromptRunes,
 // and an over-long conversation reference is not kept.
 func TestTheSwarmReadBoundsWhatATaskKeeps(t *testing.T) {
+	t.Parallel()
 	url, js := testBus(t)
 	publishSubmission(t, js, "s-triage", "t-long", consoleConversationPrefix+convTriage, strings.Repeat("p", maxSwarmPromptRunes+1000), "")
 	publishSubmission(t, js, "s-triage", "t-longref", consoleConversationPrefix+strings.Repeat("c", maxSwarmRefBytes), "q", "")
@@ -939,6 +944,7 @@ func TestTheSwarmReadBoundsWhatATaskKeeps(t *testing.T) {
 // sequence into the projection: the latest input-required message, text
 // only and capped.
 func TestTheSwarmReadCarriesATasksQuestion(t *testing.T) {
+	t.Parallel()
 	url, js := testBus(t)
 	publishSubmission(t, js, "s-triage", "t-ask", consoleConversationPrefix+convTriage, "turn", "")
 	ask := func(text string) {

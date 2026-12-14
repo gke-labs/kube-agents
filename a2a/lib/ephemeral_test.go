@@ -78,6 +78,7 @@ func fastOpts(s *slots) EphemeralCreateOptions {
 }
 
 func TestACreatePlacedOnADownServerIsRetriedWithinTheWait(t *testing.T) {
+	t.Parallel()
 	p := &placedCreator{plan: []string{"hang", "ok"}}
 	s := &slots{}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -105,6 +106,7 @@ func TestACreatePlacedOnADownServerIsRetriedWithinTheWait(t *testing.T) {
 }
 
 func TestACreateThatAlwaysHangsFailsLoudlyAfterItsAttempts(t *testing.T) {
+	t.Parallel()
 	p := &placedCreator{plan: []string{"hang"}}
 	s := &slots{}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -133,6 +135,7 @@ func TestACreateThatAlwaysHangsFailsLoudlyAfterItsAttempts(t *testing.T) {
 // server's 10s reads, its 8s status read) still gets a retry: each attempt
 // takes a share of what is left.
 func TestAShortDeadlineStillGetsItsRetry(t *testing.T) {
+	t.Parallel()
 	p := &placedCreator{plan: []string{"hang", "ok"}}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
@@ -146,6 +149,7 @@ func TestAShortDeadlineStillGetsItsRetry(t *testing.T) {
 }
 
 func TestAnAttemptsShareIsBoundedBothWays(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 9*time.Second)
 	defer cancel()
 	if got := attemptTimeout(ctx, 10*time.Second, 3); got > 3*time.Second || got < 2*time.Second {
@@ -165,6 +169,7 @@ func TestAnAttemptsShareIsBoundedBothWays(t *testing.T) {
 }
 
 func TestAClosedConnectionIsNotRetried(t *testing.T) {
+	t.Parallel()
 	p := &placedCreator{plan: []string{"closed", "ok"}}
 	s := &slots{}
 	_, _, err := CreateEphemeralConsumer(context.Background(), p, jetstream.ConsumerConfig{}, fastOpts(s))
@@ -178,6 +183,7 @@ func TestAClosedConnectionIsNotRetried(t *testing.T) {
 }
 
 func TestNoSlotForTheRetrySaysATimeoutCameFirst(t *testing.T) {
+	t.Parallel()
 	p := &placedCreator{plan: []string{"hang", "ok"}}
 	busy := errors.New("every reader slot is busy")
 	n := 0
@@ -195,6 +201,7 @@ func TestNoSlotForTheRetrySaysATimeoutCameFirst(t *testing.T) {
 }
 
 func TestACreateHangingPastTheCallersDeadlineEndsAtTheDeadline(t *testing.T) {
+	t.Parallel()
 	p := &placedCreator{plan: []string{"hang"}}
 	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
 	defer cancel()
@@ -214,6 +221,7 @@ func TestACreateHangingPastTheCallersDeadlineEndsAtTheDeadline(t *testing.T) {
 // so it doesn't depend on the server. It doesn't keep a create off an offline peer before nats-server
 // 2.14.8 (#7104); the bounded retries above are what protect it.
 func TestEveryAttemptAsksForOneReplicaUnlessTheCallerSetACount(t *testing.T) {
+	t.Parallel()
 	p := &placedCreator{plan: []string{"hang", "hang", "ok"}}
 	if _, _, err := CreateEphemeralConsumer(context.Background(), p, jetstream.ConsumerConfig{}, fastOpts(&slots{})); err != nil {
 		t.Fatalf("create: %v", err)
@@ -233,6 +241,7 @@ func TestEveryAttemptAsksForOneReplicaUnlessTheCallerSetACount(t *testing.T) {
 }
 
 func TestARefusedCreateIsNotRetried(t *testing.T) {
+	t.Parallel()
 	p := &placedCreator{plan: []string{"refuse", "ok"}}
 	s := &slots{}
 	_, _, err := CreateEphemeralConsumer(context.Background(), p, jetstream.ConsumerConfig{}, fastOpts(s))
@@ -246,6 +255,7 @@ func TestARefusedCreateIsNotRetried(t *testing.T) {
 }
 
 func TestASlotErrorEndsTheCreate(t *testing.T) {
+	t.Parallel()
 	p := &placedCreator{plan: []string{"ok"}}
 	busy := errors.New("every reader slot is busy")
 	o := EphemeralCreateOptions{Slot: func() (func(bool), error) { return nil, busy }}
@@ -263,6 +273,7 @@ func TestASlotErrorEndsTheCreate(t *testing.T) {
 // on the older server an install runs, a create can still land on the
 // offline peer, and the helper's bounded retries are what recover it.)
 func TestEphemeralCreatesAnswerWithAServerDown(t *testing.T) {
+	t.Parallel()
 	servers := startCluster(t)
 	ctx := testCtx(t)
 	nc, err := nats.Connect(clientURL(servers[0]), nats.MaxReconnects(-1))

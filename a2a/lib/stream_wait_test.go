@@ -456,6 +456,7 @@ func TestSubscribeDurable_WaitForStreamOutlastsAnOutageWhileReconnecting(t *test
 // uses) plus one API timeout. A shorter window would end a first bind at the
 // end of an outage.
 func TestTheBindWindowOutlastsABackoffAndAnAPITimeout(t *testing.T) {
+	t.Parallel()
 	s := runJetStreamServer(t, -1, t.TempDir(), nil)
 	c, err := Connect(testCtx(t), clientURL(s), WithName("window"))
 	if err != nil {

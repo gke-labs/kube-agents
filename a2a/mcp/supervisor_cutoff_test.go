@@ -71,6 +71,7 @@ func publishGatewayTerminal(t *testing.T, js jetstream.JetStream, addressee, tas
 // is named like a session and has no card; the other name is profile-shaped
 // and has one; so neither the name's shape nor the directory decides.
 func TestAFiveTokenTerminalAfterTheCutoffDoesNotEndAProfileTask(t *testing.T) {
+	t.Parallel()
 	url, js := testBus(t)
 	publishCard(t, js, cutoffProfileShaped, map[string]any{"name": cutoffProfileShaped})
 	b := dialCutoff(t, url, time.Now().Add(-time.Minute))
@@ -135,6 +136,7 @@ func steerOrSubmission(t *testing.T, addressee, taskID, conversation, text, viaT
 // cutoff unread on it, and none of them makes a task under another name read
 // as a profile's.
 func TestNothingTheGatewayWritesMovesATaskAcrossTheGate(t *testing.T) {
+	t.Parallel()
 	url, js := testBus(t)
 	b := dialCutoff(t, url, time.Now().Add(-time.Minute))
 	ctx := context.Background()
@@ -189,6 +191,7 @@ func mustJSONEnv(t *testing.T, m *nats.Msg) *lib.Envelope {
 // Before the names, the directory decided, and with it unreadable a held
 // message waited for it.
 func TestAnUnreadableDirectoryDecidesNothing(t *testing.T) {
+	t.Parallel()
 	url, js := testBus(t)
 	ctx, stop := context.WithTimeout(context.Background(), 20*time.Second)
 	defer stop()
@@ -233,6 +236,7 @@ func TestAnUnreadableDirectoryDecidesNothing(t *testing.T) {
 // for it rather than answering not found, and the refused-only answer is
 // given only when the stream has nothing else.
 func TestAWaitOnASubmittedTaskStillWaitsForItsFirstEvent(t *testing.T) {
+	t.Parallel()
 	url, js := testBus(t)
 	b := dialCutoff(t, url, time.Now().Add(-time.Minute))
 	ref := TaskRef{Addressee: cutoffSessionShaped, TaskID: "task-late"}
@@ -255,6 +259,7 @@ func TestAWaitOnASubmittedTaskStillWaitsForItsFirstEvent(t *testing.T) {
 // and the permission agree. Under a name the names don't hold it reads as
 // ended, card or not.
 func TestASessionTaskUnderAProfilesNameReadsAsUnfinishedInGet(t *testing.T) {
+	t.Parallel()
 	url, js := testBus(t)
 	b := dialCutoff(t, url, time.Now().Add(-time.Minute))
 	convs := NewConversations()
@@ -281,6 +286,7 @@ func TestASessionTaskUnderAProfilesNameReadsAsUnfinishedInGet(t *testing.T) {
 // is a profile's when its addressee is in the operator's names, and its
 // five-token terminal after the cutoff is not folded.
 func TestTheSwarmReadDropsAFiveTokenTerminalAfterTheCutoffForAProfile(t *testing.T) {
+	t.Parallel()
 	url, js := testBus(t)
 	publishCard(t, js, cutoffProfileShaped, map[string]any{"name": cutoffProfileShaped})
 	b := dialCutoff(t, url, time.Now().Add(-time.Minute))
@@ -314,6 +320,7 @@ func TestTheSwarmReadDropsAFiveTokenTerminalAfterTheCutoffForAProfile(t *testing
 // fold whatever the profile names hold, with no directory read and nothing
 // counted.
 func TestAnUnlatchedServerReadsBothFormsAsBefore(t *testing.T) {
+	t.Parallel()
 	url, js := testBus(t)
 	publishCard(t, js, cutoffProfileShaped, map[string]any{"name": cutoffProfileShaped})
 	plain := dial(t, url)
@@ -356,6 +363,7 @@ func TestAnUnlatchedServerReadsBothFormsAsBefore(t *testing.T) {
 // found at once, as ReadTask does, rather than holding a reader for the whole
 // wait to say the same.
 func TestAWaitOnATaskWithOnlyARefusedTerminalIsNotFoundAtOnce(t *testing.T) {
+	t.Parallel()
 	url, js := testBus(t)
 	b := dialCutoff(t, url, time.Now().Add(-time.Minute))
 	ref := TaskRef{Addressee: cutoffSessionShaped, TaskID: "task-only-refused"}
@@ -378,6 +386,7 @@ func TestAWaitOnATaskWithOnlyARefusedTerminalIsNotFoundAtOnce(t *testing.T) {
 // cutoff or names that never loaded show outside the log: the cutoff, its
 // source, whether the names are loaded, and the drops.
 func TestTheHealthProbeShowsTheProfileSupervisorGate(t *testing.T) {
+	t.Parallel()
 	url, _ := testBus(t)
 	dir := t.TempDir()
 	tokenFile := filepath.Join(dir, "token")

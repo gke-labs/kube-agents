@@ -77,6 +77,7 @@ func TestAdmissionForwardsTheRunClaimsToTheVerifier(t *testing.T) {
 // is admitted, and nothing of the claims is handed on. A missing or
 // unchecked claim never turns into interactive or a requester.
 func TestUncheckedRunClaimsAreNeverHandedOn(t *testing.T) {
+	t.Parallel()
 	for name, claims := range map[string]string{
 		"interactive human":  interactiveClaims,
 		"requester alone":    `"requester":` + requesterJSON,
@@ -111,6 +112,7 @@ func TestUncheckedRunClaimsAreNeverHandedOn(t *testing.T) {
 // Malformed run claims are refused at admission, never read as none, and
 // the verifier is never asked.
 func TestMalformedRunClaimsAreRefusedAtAdmission(t *testing.T) {
+	t.Parallel()
 	for name, claims := range map[string]string{
 		"a bad requester":        `"requester":{"backend":"slack","subject":"alice"}`,
 		"interactive a string":   `"interactive":"true"`,
@@ -136,6 +138,7 @@ func TestMalformedRunClaimsAreRefusedAtAdmission(t *testing.T) {
 // again: a permit for one set of claims is never stretched over another.
 // A reused permit hands on the claims only if the verifier checked them.
 func TestARetryClaimingOtherRunClaimsIsCheckedAgain(t *testing.T) {
+	t.Parallel()
 	d, v, snap, prof, hk := triggerAdmission(t)
 	now := time.Now()
 	admit := func(claims string) admitted {
@@ -207,6 +210,7 @@ func claimsRun(t *testing.T, v Verifier, tier, kind, claims string, params map[s
 // Checked claims go on the credential-proxy token, and only there: the bus
 // credential carries none.
 func TestTheProxyTokenCarriesCheckedRunClaims(t *testing.T) {
+	t.Parallel()
 	w, pub, _, b := claimsRun(t, &fakeVerifier{}, "read", lib.SubmitKindTop, interactiveClaims, clusterParams)
 	if ts := b.waitTerminal("task-1", 10*time.Second); ts.state != lib.StateCompleted {
 		t.Fatalf("terminal %+v", ts)
@@ -229,6 +233,7 @@ func TestTheProxyTokenCarriesCheckedRunClaims(t *testing.T) {
 // claims: its proxy token carries none, and nothing reads it as interactive
 // or as a known requester.
 func TestAnOlderVerifiersPermitRunsWithoutTheClaims(t *testing.T) {
+	t.Parallel()
 	w, pub, _, b := claimsRun(t, &fakeVerifier{uncheckedClaims: true}, "read", lib.SubmitKindTop, interactiveClaims, clusterParams)
 	if ts := b.waitTerminal("task-1", 10*time.Second); ts.state != lib.StateCompleted {
 		t.Fatalf("terminal %+v; want the task run without the claims", ts)
@@ -247,6 +252,7 @@ func TestAnOlderVerifiersPermitRunsWithoutTheClaims(t *testing.T) {
 // credential, not interactive so not a claims-only one) drops its checked
 // claims, and says so by field name alone, never the requester's subject.
 func TestDroppedRunClaimsAreLoggedByName(t *testing.T) {
+	t.Parallel()
 	w, _, logs, b := claimsRun(t, &fakeVerifier{}, "read", lib.SubmitKindTop, `"requester":`+requesterJSON+`,"scheduledRun":`+scheduledRunJSON, nil)
 	if ts := b.waitTerminal("task-1", 10*time.Second); ts.state != lib.StateCompleted {
 		t.Fatalf("terminal %+v", ts)

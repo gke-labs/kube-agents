@@ -15,6 +15,7 @@ import (
 // carrying its reason code, and terminates the submission: it is never
 // offered and never redelivered.
 func TestAdmissionRefusalsAreVisibleAndTerminal(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 4, 0, "read", "unattended")
 	w := b.worker("tse", "read", "tse-0", answerAccept, 200*time.Millisecond)
@@ -121,6 +122,7 @@ func (v *unreachableVerifier) callCount() int {
 // and is asked about again, and runs once the verifier answers. It is never
 // rejected for the outage.
 func TestAnUnreachableVerifierHoldsTheSubmission(t *testing.T) {
+	t.Parallel()
 	b := newBus(t, "tse-0")
 	b.ensure("tse", 2, 0, "read")
 	w := b.worker("tse", "read", "tse-0", answerAccept, 200*time.Millisecond)
@@ -147,6 +149,7 @@ func TestAnUnreachableVerifierHoldsTheSubmission(t *testing.T) {
 // tier (as before #5479; the dispatcher now derives that set), so on the bus this is only the moment between a
 // config change and the unbind; admit is where the check lives.
 func TestAdmissionRefusesATierTheProfileDoesNotAllow(t *testing.T) {
+	t.Parallel()
 	v := &fakeVerifier{}
 	d := &Dispatcher{verifier: v, verified: map[holdKey]permit{}}
 	prof := testProfile("tse", 1, "read")

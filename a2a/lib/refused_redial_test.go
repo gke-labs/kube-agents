@@ -40,6 +40,7 @@ func overShortCap(t *testing.T, n int, refusedFor, limit time.Duration) int {
 }
 
 func TestARefusalThatLastsBacksOffToTheLongerCap(t *testing.T) {
+	t.Parallel()
 	if refusedBackoffCap != 30*time.Second {
 		t.Fatalf("refusedBackoffCap = %v; #8752 and NR-6 give 30s", refusedBackoffCap)
 	}
@@ -58,6 +59,7 @@ func TestARefusalThatLastsBacksOffToTheLongerCap(t *testing.T) {
 }
 
 func TestARefusalShorterThanTheThresholdKeepsTodaysDelay(t *testing.T) {
+	t.Parallel()
 	if refusedBackoffAfter != 25*time.Second {
 		t.Fatalf("refusedBackoffAfter = %v; the boundary cases below are for 25s", refusedBackoffAfter)
 	}
@@ -67,6 +69,7 @@ func TestARefusalShorterThanTheThresholdKeepsTodaysDelay(t *testing.T) {
 }
 
 func TestAnyOtherRedialFailureKeepsTheShorterCap(t *testing.T) {
+	t.Parallel()
 	for _, err := range []error{
 		asDialed(nats.ErrNoServers),
 		asDialed(&net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}),
@@ -84,6 +87,7 @@ func TestAnyOtherRedialFailureKeepsTheShorterCap(t *testing.T) {
 }
 
 func TestTheLongerCapLeavesTheEarlyRedialCurveAsItWas(t *testing.T) {
+	t.Parallel()
 	refused := asDialed(nats.ErrAuthorization)
 	for attempt := 1; backoffBase<<(attempt-1) < backoffCap; attempt++ {
 		ceil := backoffBase << (attempt - 1)
@@ -96,6 +100,7 @@ func TestTheLongerCapLeavesTheEarlyRedialCurveAsItWas(t *testing.T) {
 }
 
 func TestARefusalIsTimedOnlyWhileItLastsUnbroken(t *testing.T) {
+	t.Parallel()
 	refused := asDialed(nats.ErrAuthorization)
 	t0 := time.Now()
 	var r refusalTimer

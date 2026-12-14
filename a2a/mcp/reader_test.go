@@ -22,6 +22,7 @@ import (
 // fetch) reports the read as stalled, not the stream as holding only what it
 // read.
 func TestAStalledDrainIsAnError(t *testing.T) {
+	t.Parallel()
 	url, js := testBus(t)
 	ctx := context.Background()
 	const n = drainFetchBatch + 44
@@ -134,6 +135,7 @@ func publishN(t *testing.T, js jetstream.JetStream, subject string, payload []by
 // A drain of large messages stops at its byte budget, with the messages that
 // fit it read, rather than reading all of them into the pod.
 func TestADrainStopsAtItsByteBudget(t *testing.T) {
+	t.Parallel()
 	url, js := bigBus(t)
 	const subject = "a2a.tasks.platform.task-big.in"
 	payload := make([]byte, 700<<10)
@@ -151,6 +153,7 @@ func TestADrainStopsAtItsByteBudget(t *testing.T) {
 // A task read stops at the byte budget rather than folding every event into
 // the pod; its event count bound alone would let 4096 large events through.
 func TestATaskReadStopsAtItsByteBudget(t *testing.T) {
+	t.Parallel()
 	url, js := bigBus(t)
 	ref := TaskRef{Addressee: fakeAddressee, TaskID: "task-big"}
 	publishN(t, js, lib.TaskEventsSubject(ref.Addressee, ref.TaskID), make([]byte, 700<<10), 8)
@@ -163,6 +166,7 @@ func TestATaskReadStopsAtItsByteBudget(t *testing.T) {
 // A DIRECTORY read stops at the byte budget, keeping the cards read before
 // it and saying it stopped, rather than reading the whole stream.
 func TestADirectoryReadStopsAtItsByteBudget(t *testing.T) {
+	t.Parallel()
 	url, js := bigBus(t)
 	desc := strings.Repeat("x", 700<<10)
 	const n = 8
@@ -182,6 +186,7 @@ func TestADirectoryReadStopsAtItsByteBudget(t *testing.T) {
 // applies it: it ends a pull at the cap with a 409 that nothing but a pull's
 // max_bytes produces, though the pull asked for more messages than it got.
 func TestTheServerCapsEveryPull(t *testing.T) {
+	t.Parallel()
 	url, js := bigBus(t)
 	nc := js.Conn()
 	var mu sync.Mutex
@@ -242,6 +247,7 @@ func TestTheServerCapsEveryPull(t *testing.T) {
 // refusal with a clear error, not hung on, not pulled for again and again,
 // and not reported as done.
 func TestADrainStopsAtAMessageOverThePullCap(t *testing.T) {
+	t.Parallel()
 	url, js := readerTestBus(t, 8<<20)
 	ctx := context.Background()
 	const subject = "a2a.tasks.platform.task-huge.in"
@@ -286,6 +292,7 @@ func TestADrainStopsAtAMessageOverThePullCap(t *testing.T) {
 // count lagged the stored events, and the watch sent up to 15 pulls. The test
 // waits for the consumer to count all n before it reads.
 func TestATaskWatchSizesEachPullFromWhatIsPending(t *testing.T) {
+	t.Parallel()
 	url, js := bigBus(t)
 	var pulls atomic.Int64
 	sub, err := js.Conn().Subscribe("$JS.API.CONSUMER.MSG.NEXT."+lib.TasksStream+".>", func(*nats.Msg) { pulls.Add(1) })
@@ -371,6 +378,7 @@ func consumerPending(ctx context.Context, js jetstream.JetStream, n uint64) erro
 // A consumer reaped before it counts names the reap, not a count that never
 // came.
 func TestConsumerPendingNamesAReapedConsumer(t *testing.T) {
+	t.Parallel()
 	_, js := testBus(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -401,6 +409,7 @@ func (*batchCompletedOnce) Unsubscribe() error { return nil }
 // of a pull, not a failed read: the reader asks again within its wait rather
 // than failing the read (#4097).
 func TestABatchCompletedPullIsNotAFailedRead(t *testing.T) {
+	t.Parallel()
 	src := &batchCompletedOnce{}
 	r := &budgetReader{sub: src, batch: 4, budget: readMaxBytes, pending: 4}
 	msg, err := r.next(time.Second)
@@ -417,6 +426,7 @@ func TestABatchCompletedPullIsNotAFailedRead(t *testing.T) {
 // Batch Completed" trailer, and now and then the next pull reads it first.
 // On main this failed most runs under -race; every read must succeed (#4097).
 func TestManyOneMessagePullsNeverFailOnALateTrailer(t *testing.T) {
+	t.Parallel()
 	url, js := bigBus(t)
 	b := dial(t, url)
 	ctx := context.Background()
@@ -454,6 +464,7 @@ func (staleNoMessages) Unsubscribe() error { return nil }
 
 // A stale "no messages" is an empty pull, as a timeout is, not a failed read.
 func TestAStaleNoMessagesIsAnEmptyPull(t *testing.T) {
+	t.Parallel()
 	r := &budgetReader{sub: staleNoMessages{}, batch: 1, budget: readMaxBytes}
 	if _, err := r.next(time.Second); !errors.Is(err, nats.ErrTimeout) {
 		t.Fatalf("got %v; want nats.ErrTimeout", err)

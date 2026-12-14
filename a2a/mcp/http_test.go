@@ -72,6 +72,7 @@ func authCases() []authCase {
 }
 
 func TestTheEndpointAuthenticatesEveryRequest(t *testing.T) {
+	t.Parallel()
 	for _, tc := range authCases() {
 		t.Run(tc.name, func(t *testing.T) {
 			h := Handler(mustServer(t), tc.tokenFile(t), quietLog())
@@ -85,6 +86,7 @@ func TestTheEndpointAuthenticatesEveryRequest(t *testing.T) {
 // The token is read per request, so rotating the Secret changes who gets in
 // without a restart.
 func TestARotatedTokenTakesEffectWithoutARestart(t *testing.T) {
+	t.Parallel()
 	path := writeToken(t, "old-token")
 	h := Handler(mustServer(t), path, quietLog())
 	if rec := post(h, http.Header{headerAuthorization: {"Bearer old-token"}}, pingFrame); rec.Code != http.StatusOK {
@@ -102,6 +104,7 @@ func TestARotatedTokenTakesEffectWithoutARestart(t *testing.T) {
 }
 
 func TestTheHealthProbeNeedsNoToken(t *testing.T) {
+	t.Parallel()
 	h := Handler(mustServer(t), filepath.Join(t.TempDir(), "absent"), quietLog())
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, HealthPath, nil))
@@ -111,6 +114,7 @@ func TestTheHealthProbeNeedsNoToken(t *testing.T) {
 }
 
 func TestTheEndpointAnswersAndBounds(t *testing.T) {
+	t.Parallel()
 	h := Handler(mustServer(t), writeToken(t, testToken), quietLog())
 	auth := http.Header{headerAuthorization: {"Bearer " + testToken}}
 
@@ -145,6 +149,7 @@ func TestTheEndpointAnswersAndBounds(t *testing.T) {
 }
 
 func TestReadTokenRefusesNothing(t *testing.T) {
+	t.Parallel()
 	if _, err := ReadToken(writeToken(t, " \n")); err == nil {
 		t.Error("a whitespace-only token file was accepted")
 	}
