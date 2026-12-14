@@ -9,6 +9,8 @@ the repository's chart is main's: no digest file and a placeholder appVersion.
 
 from __future__ import annotations
 
+import hashlib
+import os
 import pathlib
 import re
 import shutil
@@ -34,6 +36,19 @@ _PERSONA_DIGEST = "sha256:" + "a" * 64
 _WORKER_DIGEST = "sha256:" + "b" * 64
 _DEFAULT_PREFIX = "ghcr.io/gke-labs/kube-agents/"
 _PIN_ANNOTATION = "kubeagents.x-k8s.io/image-pin"
+
+
+_SHIPPED_PROFILE_KEYS = ("tse", "cluster", "fleetAudit", "helpers", "helpersCluster", "projectPlanner")
+
+
+def _stamped_images():
+    """The images the release stamp records digests for (common.sh)."""
+    listed = re.search(r"RELEASE_PROFILE_DIGEST_IMAGES=\(\n(.*?)\n\)", _COMMON_SH.read_text(), re.S).group(1)
+    return re.findall(r'"([a-z0-9-]+)"', listed)
+
+
+def _digest_of(name):
+    return "sha256:" + hashlib.sha256(name.encode()).hexdigest()
 
 
 def _digests(app_version=_VERSION, images=None):
@@ -202,16 +217,41 @@ class ProfileImageDigestTest(unittest.TestCase):
         self.assertIn("the recorded digests are for another chart version", " ".join(stale.stdout.split()))
 
 
+    def test_every_shipped_profile_pins_each_image_by_its_own_digest(self):
+        names = _stamped_images()
+        self._stamp(digests=_digests(images={n: _digest_of(n) for n in names}))
+        enable = [a for k in _SHIPPED_PROFILE_KEYS for a in ("--set", f"profiles.{k}.enabled=true")]
+        docs = [d for d in yaml.safe_load_all(self._render(*enable).stdout) if d]
+        profiles = [d for d in docs if d.get("kind") == "AgentProfile"]
+        self.assertEqual(len(_SHIPPED_PROFILE_KEYS), len(profiles), [p["metadata"]["name"] for p in profiles])
+        for profile in profiles:
+            for role in ("persona", "harness"):
+                ref = profile["spec"][role]["image"]
+                with self.subTest(profile=profile["metadata"]["name"], role=role):
+                    repo, _, digest = ref.partition("@")
+                    name = repo.rsplit("/", 1)[1].split(":")[0]
+                    self.assertTrue(repo.startswith(_DEFAULT_PREFIX), ref)
+                    self.assertEqual(_digest_of(name), digest, ref)
+
+    def test_the_opt_out_without_a_mirror_still_pins(self):
+        self._stamp(digests=_digests())
+        persona, worker, pin = self._images("--set", "global.imageRegistryKeepsDigest=false")
+        self.assertTrue(persona.endswith("@" + _PERSONA_DIGEST), persona)
+        self.assertTrue(worker.endswith("@" + _WORKER_DIGEST), worker)
+        self.assertEqual("persona: pinned by digest; worker: pinned by digest", pin)
+
+
 class ProfileDigestImageListTest(unittest.TestCase):
     """The release stamps a digest for exactly the images the shipped profiles
     run: the persona of each and the worker; tools images are not pinned."""
 
     def test_the_stamp_list_is_the_shipped_profiles_images(self):
-        listed = re.search(r"RELEASE_PROFILE_DIGEST_IMAGES=\(\n(.*?)\n\)", _COMMON_SH.read_text(), re.S).group(1)
-        stamped = set(re.findall(r'"([a-z0-9-]+)"', listed))
+        stamped = set(_stamped_images())
         values = yaml.safe_load(_VALUES.read_text())["profiles"]
         shipped = {"a2a-worker"}
-        for key in ("tse", "cluster", "fleetAudit", "helpers", "helpersCluster"):
+        for key in _SHIPPED_PROFILE_KEYS:
+            if key == "projectPlanner":
+                continue  # its persona default lives in its template defaults, below
             repo = values[key]["persona"]["image"]["repository"]
             self.assertTrue(repo.startswith(_DEFAULT_PREFIX), repo)
             shipped.add(repo[len(_DEFAULT_PREFIX):])

@@ -68,6 +68,7 @@ __all__ = [
     "ENTRY_POST",
     "ENTRY_TASK",
     "ENTRY_TERMINAL",
+    "ENTRY_CARDS_FIELD",
     "EVENT_ENTRY_ACTIVITY",
     "EVENT_ENTRY_EDIT",
     "EVENT_ENTRY_POST",
@@ -211,6 +212,10 @@ ENTRY_ANSWER_TO_FIELD = "answerTo"
 # landing between one task's marker and the next is not graded as the answer.
 ENTRY_REPORT_FIELD = "report"
 ENTRY_REPLY_TO_FIELD = "replyTo"
+# On a terminal entry: the chain's turn handed the ask to kanban cards
+# (InjectEntry.Cards), so its own posts are the hand-off acknowledgement and a
+# card's report is the answer. A door older than the field sets none.
+ENTRY_CARDS_FIELD = "cards"
 #: A post entry's mark that it continues the message posted just before it:
 #: a chunk after the first of one long message (gateway InjectEntry.Continues,
 #: #9076).
@@ -1050,6 +1055,11 @@ class Fold:
     terminal: str = ""
     terminal_source: str = ""
     terminal_reason: str = ""
+    # Whether this task's terminal entry carried the door's hand-off mark
+    # (:data:`ENTRY_CARDS_FIELD`): the turn's own posts are its acknowledgement
+    # of work handed to cards, not its answer. False on a door older than the
+    # mark, which grades as before.
+    handed_to_cards: bool = False
     # The result artifact's text as the read route's fold reported it, when
     # the terminal was adopted from the stream rather than posted by the
     # relay (:data:`OUTCOME_STREAM_TERMINAL`). The deliverable falls back to
@@ -1496,6 +1506,8 @@ class Fold:
                     str(entry.get("source") or ""),
                     str(entry.get("reason") or ""),
                 )
+                if entry.get(ENTRY_CARDS_FIELD) is True:
+                    self.handed_to_cards = True
         else:
             self.malformed += 1
 
@@ -1748,10 +1760,34 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+# Called with the port of every request that names one, before it is sent;
+# returns why it must not go, or None. The harness sets it so that a tunnel
+# port another process has taken over gets no request carrying the door's
+# bearer token.
+PORT_GUARD: Callable[[int], str | None] | None = None
+
+
+class _PortGuard(urllib.request.BaseHandler):
+    """Refuses a request ``PORT_GUARD`` names before anything is sent.
+
+    The refusal is a ``URLError``, so callers classify it as they do a
+    connection that never opened.
+    """
+
+    def http_request(self, request: urllib.request.Request) -> urllib.request.Request:
+        guard = PORT_GUARD
+        port = urllib.parse.urlsplit(request.full_url).port
+        if guard is not None and port:
+            reason = guard(port)
+            if reason:
+                raise urllib.error.URLError(reason)
+        return request
+
+
 # ProxyHandler({}): the destination is always a loopback port-forward, and
 # urllib would otherwise honour http_proxy with no bypass for it. Same
 # reasoning as the harness's own opener.
-_OPENER = urllib.request.build_opener(_NoRedirect, urllib.request.ProxyHandler({}))
+_OPENER = urllib.request.build_opener(_NoRedirect, urllib.request.ProxyHandler({}), _PortGuard)
 
 
 def _retry_after(exc: urllib.error.HTTPError) -> float | None:

@@ -306,6 +306,12 @@ class WatcherRelayOverTheSocketTest(unittest.TestCase):
         self.assertEqual(cluster["masterAuth"], {"clusterCaCertificate": "Q0EtUEVN"})
         self.assertEqual(set(cluster), {"name", "endpoint", "controlPlaneEndpointsConfig", "masterAuth"})
         self.assertNotIn(b"S0VZ", body)
+        [(_, upstream_path, _, _)] = self.google_requests
+        self.assertEqual(
+            upstream_path,
+            "/v1/projects/kagents-dev/locations/us-east4/clusters/fleet-a"
+            f"?alt=json&prettyPrint=false&fields={watcher_policy.GKE_CLUSTER_UPSTREAM_FIELDS}",
+        )
 
     def test_a_query_key_beyond_alt_and_prettyprint_is_refused(self):
         path = "/v1/watcher/gcp/container.googleapis.com/v1/projects/kagents-dev/locations/us-east4/clusters/fleet-a?key=x"
@@ -325,7 +331,11 @@ class WatcherRelayOverTheSocketTest(unittest.TestCase):
         status, body = self._request("GET", f"{path}?alt=json%3Bx=y")
         self.assertEqual(status, 200, body)
         [(_, upstream_path, _, _)] = self.google_requests
-        self.assertEqual(upstream_path, "/v1/projects/kagents-dev/locations/us-east4/clusters/fleet-a?alt=json%3Bx=y")
+        self.assertEqual(
+            upstream_path,
+            "/v1/projects/kagents-dev/locations/us-east4/clusters/fleet-a"
+            f"?alt=json%3Bx=y&fields={watcher_policy.GKE_CLUSTER_UPSTREAM_FIELDS}",
+        )
 
     def test_a_query_with_a_broken_percent_escape_is_refused(self):
         path = "/v1/watcher/gcp/container.googleapis.com/v1/projects/kagents-dev/locations/us-east4/clusters/fleet-a"
@@ -349,7 +359,14 @@ class WatcherRelayOverTheSocketTest(unittest.TestCase):
         # The describe is remembered: a second read costs no GKE call.
         self._request("GET", "/v1/k8s/kagents-dev/us-east4/fleet-a/api/v1/namespaces/default/configmaps/app")
         self.assertEqual(len(self.k8s_requests), 2)
-        self.assertEqual(sum("/clusters/" in p for _, p, _, _ in self.google_requests), 1)
+        describe_paths = [p for _, p, _, _ in self.google_requests if "/clusters/" in p]
+        self.assertEqual(
+            describe_paths,
+            [
+                "/v1/projects/kagents-dev/locations/us-east4/clusters/fleet-a"
+                f"?fields={watcher_policy.WATCHER_ENDPOINT_UPSTREAM_FIELDS}"
+            ],
+        )
 
     def test_an_excluded_cluster_is_refused_before_its_endpoint_or_api_is_reached(self):
         import os
@@ -456,7 +473,14 @@ class WatcherRelayOverTheSocketTest(unittest.TestCase):
             self.assertEqual("close", (response.getheader("Connection") or "").lower(), response.getheaders())
             self.assertEqual(b"", sock.recv(1), "the connection stayed open")
         [(method, upstream_path, _, _)] = self.google_requests
-        self.assertEqual((method, upstream_path), ("GET", "/v1/projects/kagents-dev/locations/us-east4/clusters/fleet-a?alt=json&prettyPrint=false"))
+        self.assertEqual(
+            (method, upstream_path),
+            (
+                "GET",
+                "/v1/projects/kagents-dev/locations/us-east4/clusters/fleet-a"
+                f"?alt=json&prettyPrint=false&fields={watcher_policy.GKE_CLUSTER_UPSTREAM_FIELDS}",
+            ),
+        )
 
     def test_secrets_writes_and_other_lists_never_reach_the_api_server(self):
         for method, path in (

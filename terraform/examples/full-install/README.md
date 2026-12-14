@@ -133,6 +133,10 @@ install without the interview.
   backend and `AgentPlugin/gkestockoutinvestigator`: Pub/Sub topic (`stockout_pubsub_topic`),
   subscription (`stockout_pubsub_subscription`), Cloud Logging project sink
   (`stockout_pubsub_sink`), and publisher IAM binding.
+- Unless `enable_profile_skill_metric = false`, one log-based metric,
+  `<cluster>-profile-worker-reported-skill-calls`, which
+  [counts the skill calls of profile tasks](../../../docs/site/src/content/docs/concepts/observability.md#skill-calls-of-profile-tasks)
+  from the worker's log.
 - Optionally (`enable_drift_pubsub = true`) the drift detector's audit-log
   ingress ([`drift-pubsub`](../../modules/drift-pubsub) module): a Log Router
   sink exporting GKE audit logs (`drift_pubsub_sink`), one more in each project

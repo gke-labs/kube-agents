@@ -1161,6 +1161,13 @@ spec:
     profile: project-planner
   {{- end }}
   {{- $integ := .Values.platformAgent.integration }}
+  {{- /* The web console's login token setting, given to the gateway as
+         spec.integration.console.identityToken (#9208), on the same terms
+         the console renders it: the console on, behind listed hosts. */}}
+  {{- $consoleToken := dict }}
+  {{- if and .Values.webConsole.enabled (dig "gateway" "hosts" list .Values.webConsole) }}
+  {{- $consoleToken = dig "gateway" "identityToken" dict .Values.webConsole }}
+  {{- end }}
   {{- /* Runs the forge checks, and fails, before anything is written. */}}
   {{- $providers := include "kube-agents.forgeProviders" . }}
   {{- $forges := $integ.forges | default list }}
@@ -1304,7 +1311,7 @@ spec:
   {{- end }}
   {{- end }}
   {{- end }}
-  {{- if or (and $asAlias (or $aliasOrg $aliasRepo)) $listed $githubSet $integ.googleChat.enabled $integ.slack.enabled $integ.teams.enabled $integ.billingExport }}
+  {{- if or (and $asAlias (or $aliasOrg $aliasRepo)) $listed $githubSet $integ.googleChat.enabled $integ.slack.enabled $integ.teams.enabled $integ.billingExport $consoleToken }}
   integration:
     {{- if and $asAlias (or $aliasOrg $aliasRepo) }}
     github:
@@ -1502,6 +1509,29 @@ spec:
     {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.integration.billingExport" "path" (list "integration") "field" "billingExport") }}
     billingExport:
       {{- toYaml . | nindent 6 }}
+    {{- end }}
+    {{- with $consoleToken }}
+    {{- include "kube-agents.crdFieldGuard" (dict "value" "webConsole.gateway.identityToken" "path" (list "integration") "field" "console") }}
+    console:
+      identityToken:
+        issuer: {{ .issuer | quote }}
+        audiences: {{ toJson (.gatewayAudiences | default .audiences) }}
+        {{- with .jwksUri }}
+        jwksUri: {{ . | quote }}
+        {{- end }}
+        {{- with .jwks }}
+        jwks: {{ . | quote }}
+        {{- end }}
+        {{- with .requiredClaims }}
+        requiredClaims:
+          {{- range $claim := keys . | sortAlpha }}
+          - name: {{ $claim | quote }}
+            values: {{ toJson (get $.Values.webConsole.gateway.identityToken.requiredClaims $claim) }}
+          {{- end }}
+        {{- end }}
+        {{- with .maxLifetimeSeconds }}
+        maxLifetimeSeconds: {{ . | int }}
+        {{- end }}
     {{- end }}
   {{- end }}
 {{- end }}
