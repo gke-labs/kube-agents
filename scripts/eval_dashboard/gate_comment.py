@@ -198,6 +198,9 @@ BOX_LOST = (
 BOX_LOST_EVENT = " — part of a build-cluster event: {runs} runs on {prs} PRs"
 BOX_LOST_SOME = " — one of {runs} runs on {prs} PRs that lost their build node"
 LINK_DETAILS = "[Details →]({url})"
+# The replay line's own link text: on a not-evaluated run the box above
+# already ends with LINK_DETAILS to the same page.
+LINK_REPLAY = "[Replay counts →]({url})"
 FOOTER_LOST = "Ran {minutes} min before the node went away · [build log]({url})"
 # The deadline-kill comment (#1894): Prow ended the run at the job timeout with
 # no verdict. While health.json's condition is deadline_kill, the gate is down
@@ -468,7 +471,7 @@ def replay_lines(cases: list[dict], build_id: str) -> list[str]:
         sentences.append(REPLAY_SERVED)
     if unavailable:
         sentences.append(REPLAY_UNAVAILABLE)
-    sentences.append(LINK_DETAILS.format(url=post_health.run_link(build_id)))
+    sentences.append(LINK_REPLAY.format(url=post_health.run_link(build_id)))
     return [f"> {' '.join(sentences)}", ""]
 
 

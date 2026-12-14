@@ -683,7 +683,7 @@ a not-evaluated run, a lost pod and a deadline kill.
 - when the run replayed recorded answers for some cases, one line saying some
   requests were served from replay (or that replay counts are unavailable for
   part of the run), with no count and a link to the run page, which has the
-  counts
+  counts or the reason they are unavailable
   ([Replay in presubmits](../hack/replay-proxy/README.md#replay-in-presubmits)).
 
 The pull request is public, so the comment names no case and prints no case

@@ -1004,8 +1004,8 @@ SERVED_REQUESTS = 7919
 SERVED = {"state": "served", "served_requests": SERVED_REQUESTS, "requests": 8111}
 UNAVAILABLE = {"state": "unavailable", "reason": "collection_incomplete"}
 RUN_LINK = "https://storage.cloud.google.com/kube-agents-dashboards/evals/run.html#build=100"
-SERVED_LINE = f"> ↺ Some requests on this run were served from replay. [Details →]({RUN_LINK})"
-UNAVAILABLE_LINE = f"> ↺ Replay counts are unavailable for part of this run. [Details →]({RUN_LINK})"
+SERVED_LINE = f"> ↺ Some requests on this run were served from replay. [Replay counts →]({RUN_LINK})"
+UNAVAILABLE_LINE = f"> ↺ Replay counts are unavailable for part of this run. [Replay counts →]({RUN_LINK})"
 
 
 def with_replay(raw, case, *states):
@@ -1072,7 +1072,7 @@ class ReplayMarker(Harness):
         self.assertEqual(
             lines[5],
             "> ↺ Some requests on this run were served from replay. Replay counts are unavailable for part of this run."
-            f" [Details →]({RUN_LINK})",
+            f" [Replay counts →]({RUN_LINK})",
         )
 
     def test_the_verdict_and_every_other_line_are_the_same_with_and_without_the_marker(self):
