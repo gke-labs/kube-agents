@@ -179,7 +179,7 @@ func TestConfiguredProjectRepos(t *testing.T) {
 	}
 	write(`[{"type":"github","url":"https://github.com/acme/plans"},{"type":"github","url":" https://github.com/Acme/Roadmap ","ref":"main"}]`)
 	got, err := ConfiguredProjectRepos()
-	if err != nil || !slices.Equal(got, []string{"https://github.com/acme/plans", "https://github.com/Acme/Roadmap"}) {
+	if err != nil || !slices.Equal(got, []string{"acme/plans", "acme/roadmap"}) {
 		t.Fatalf("list: %v %v", got, err)
 	}
 	for name, v := range map[string]string{
@@ -208,5 +208,49 @@ func TestConfiguredProjectRepos(t *testing.T) {
 	}
 	if got, err := ConfiguredProjectRepos(); err == nil {
 		t.Fatalf("an unreadable list read as %v, want an error", got)
+	}
+}
+
+// TestConfiguredProjectReposCountsWhatTheBrokerKeysForGitHub pins the entries
+// the broker leaves out of the planner's github.com reads: they are in the
+// broker's shape, so the list reads, but none of them counts.
+func TestConfiguredProjectReposCountsWhatTheBrokerKeysForGitHub(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv(gitopsStateEnv, dir)
+	write := func(name, v string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(v), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rendered := `{"type":"github","url":"https://github.com/acme/plans"}`
+	for name, entry := range map[string]string{
+		"another forge's type on a github.com url": `{"type":"gitlab","url":"https://github.com/acme/other"}`,
+		"github typed in another case":             `{"type":"GitHub","url":"https://github.com/acme/other"}`,
+		"github typed with a space":                `{"type":" github","url":"https://github.com/acme/other"}`,
+		"a github.com spelling the broker refuses": `{"type":"github","url":"https://www.github.com/acme/other"}`,
+		"an enterprise url typed github":           `{"type":"github","url":"https://ghe.example.com/acme/other"}`,
+		"a group, not a repository":                `{"type":"github","url":"https://github.com/acme"}`,
+		"three segments":                           `{"type":"github","url":"https://github.com/acme/other/tree"}`,
+		"a gitlab project":                         `{"type":"gitlab","url":"https://gitlab.com/acme/other"}`,
+	} {
+		write(defaultProjectReposFile, "["+rendered+","+entry+"]")
+		if got, err := ConfiguredProjectRepos(); err != nil || !slices.Equal(got, []string{"acme/plans"}) {
+			t.Errorf("%s: read as %v %v, want only acme/plans", name, got, err)
+		}
+	}
+
+	write(defaultProjectReposFile, "["+rendered+"]")
+	for _, host := range []string{"", "github.com", "GitHub.com\n", "www.github.com", "not a host", "localhost"} {
+		write(githubHostStateKey, host)
+		if got, err := ConfiguredProjectRepos(); err != nil || !slices.Equal(got, []string{"acme/plans"}) {
+			t.Errorf("github_host %q: read as %v %v, want acme/plans", host, got, err)
+		}
+	}
+	// On a GitHub Enterprise install the broker skips every github.com slug,
+	// so nothing on the list counts.
+	write(githubHostStateKey, "ghe.example.com\n")
+	if got, err := ConfiguredProjectRepos(); err != nil || len(got) != 0 {
+		t.Errorf("an enterprise install: read as %v %v, want nothing", got, err)
 	}
 }

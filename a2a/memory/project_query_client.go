@@ -65,8 +65,12 @@ func RequestProjectQuery(ctx context.Context, nc *nats.Conn, req ProjectQueryReq
 // _parse_repos_json): a JSON array of {"type", "url"} objects. A missing or
 // empty list is empty. One that exists but can't be read, or holds anything
 // else (bare strings, an entry with no type or url, one repository per line,
-// JSON that isn't an array), is an error, so the gateway never counts a
-// repository visible that the broker would not let the planner read.
+// JSON that isn't an array), is an error. Of a list in that shape, it returns
+// the owner/name of each entry the broker keys for the planner's github.com
+// reads: typed exactly github, a url brokerGitHubSlug reads, on an install
+// whose GitHub host is github.com. Any other entry is left out, as the broker
+// leaves it out, so the gateway never counts a repository visible that the
+// broker would not let the planner read.
 func ConfiguredProjectRepos() ([]string, error) {
 	_, _, projectPath := gitopsStateFilePaths()
 	raw, err := readFileViaRoot(projectPath)
@@ -76,16 +80,18 @@ func ConfiguredProjectRepos() ([]string, error) {
 		}
 		return nil, err
 	}
-	return parseProjectReposStrict(raw)
+	return parseProjectReposStrict(raw, configuredGitHubHost())
 }
 
 // errProjectReposShape is a project_repos value that isn't a JSON array of
 // {"type", "url"} objects. It names no part of the value.
 var errProjectReposShape = errors.New("project_repos is not a JSON array of {type, url} objects")
 
-// parseProjectReposStrict is each entry's url, or errProjectReposShape when
-// any entry, or the value as a whole, is outside the broker's shape.
-func parseProjectReposStrict(raw []byte) ([]string, error) {
+// parseProjectReposStrict is the owner/name of each entry the broker keys for
+// github.com reads on an install whose GitHub host is installHost, or
+// errProjectReposShape when any entry, or the value as a whole, is outside the
+// broker's shape.
+func parseProjectReposStrict(raw []byte, installHost string) ([]string, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
 		return nil, nil
@@ -105,7 +111,16 @@ func parseProjectReposStrict(raw []byte) ([]string, error) {
 		if strings.TrimSpace(repoType) == "" || strings.TrimSpace(url) == "" {
 			return nil, errProjectReposShape
 		}
-		urls = append(urls, strings.TrimSpace(url))
+		// The broker keys every other type under that type, and the GitHub
+		// forge never asks for it; it skips a github.com slug on an install
+		// with another GitHub host, and a github entry whose url isn't a
+		// github.com owner/name.
+		if repoType != githubRepoType || installHost != githubCanonicalHost {
+			continue
+		}
+		if slug := brokerGitHubSlug(url); slug != "" {
+			urls = append(urls, slug)
+		}
 	}
 	return urls, nil
 }

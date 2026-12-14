@@ -6940,15 +6940,23 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         # is an error, so the gateway never counts visible a repository the
         # broker would not let the planner read.
         client = (h.REPO_ROOT / "a2a/memory/project_query_client.go").read_text()
-        self.assertTrue(self._go_body(client, "func ConfiguredProjectRepos(").endswith("\treturn parseProjectReposStrict(raw)"))
+        self.assertTrue(self._go_body(client, "func ConfiguredProjectRepos(").endswith("\treturn parseProjectReposStrict(raw, configuredGitHubHost())"))
         strict = self._go_body(client, "func parseProjectReposStrict(")
+        # In that shape, only what the broker keys for the planner's github.com
+        # reads counts: typed exactly github, a github.com owner/name, on an
+        # install whose GitHub host is github.com (the operator mounts
+        # github_host beside the lists).
+        self.assertIn("if repoType != githubRepoType || installHost != githubCanonicalHost {\n\t\t\tcontinue", strict)
+        self.assertIn('if slug := brokerGitHubSlug(url); slug != "" {\n\t\t\turls = append(urls, slug)', strict)
+        self.assertIn("func TestBrokerGitHubSlugMatchesTheSharedRows(", (h.REPO_ROOT / "a2a/memory/broker_github_slug_test.go").read_text())
         self.assertIn("if trimmed[0] != '[' || json.Unmarshal(trimmed, &items) != nil {\n\t\treturn nil, errProjectReposShape", strict)
         self.assertIn('if strings.TrimSpace(repoType) == "" || strings.TrimSpace(url) == "" {\n\t\t\treturn nil, errProjectReposShape', strict)
         tests = (h.REPO_ROOT / "a2a/memory/project_query_client_test.go").read_text()
         self.assertIn("func TestConfiguredProjectRepos(", tests)
         planner = (h.REPO_ROOT / "k8s-operator/internal/controller/project_planner.go").read_text()
         self.assertIn("\t\t\t\t{Key: gitopsStateManagedReposKey, Path: gitopsStateManagedReposKey},\n"
-                      "\t\t\t\t{Key: gitopsStateProjectReposKey, Path: gitopsStateProjectReposKey},\n",
+                      "\t\t\t\t{Key: gitopsStateProjectReposKey, Path: gitopsStateProjectReposKey},\n"
+                      "\t\t\t\t{Key: gitopsStateGitHubHostKey, Path: gitopsStateGitHubHostKey},\n",
                       self._go_body(planner, "func withGatewayProjectRecall("))
         self.assertIn("return verdict(t) == nil && g.parentScopeHolds(taskScope, t.scope()) && g.checkPinnedTiers(profile, &t, tier) == nil", asker)
         self.assertNotIn("Results", asker)

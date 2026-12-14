@@ -542,6 +542,10 @@ func TestAProjectListOutsideTheBrokersShapeIsUnreadable(t *testing.T) {
 		"the broker's shape": {`[{"type":"github","url":"https://github.com/acme/plans"}]`, ""},
 		"bare names":         {`["acme/plans"]`, projectSourceRepoListUnreadable},
 		"one a line":         {"acme/plans\n", projectSourceRepoListUnreadable},
+		// In the broker's shape, but keyed where the planner's github.com read
+		// never asks.
+		"typed gitlab":         {`[{"type":"gitlab","url":"https://github.com/acme/plans"}]`, projectSourceRepoNotListed},
+		"a www.github.com url": {`[{"type":"github","url":"https://www.github.com/acme/plans"}]`, projectSourceRepoNotListed},
 	} {
 		if err := os.WriteFile(filepath.Join(dir, "project_repos"), []byte(c.list), 0o600); err != nil {
 			t.Fatal(err)
@@ -549,5 +553,16 @@ func TestAProjectListOutsideTheBrokersShapeIsUnreadable(t *testing.T) {
 		if got := projectRecordRefusal(own, r.g.projectRecallAsker("planner", "", capability.TierRead)); got != c.want {
 			t.Errorf("%s: refusal = %q, want %q", name, got, c.want)
 		}
+	}
+	// A GitHub Enterprise install: the broker keys no github.com repository,
+	// so the operator-rendered entry no longer counts.
+	if err := os.WriteFile(filepath.Join(dir, "project_repos"), []byte(`[{"type":"github","url":"https://github.com/acme/plans"}]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "github_host"), []byte("ghe.example.com\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := projectRecordRefusal(own, r.g.projectRecallAsker("planner", "", capability.TierRead)); got != projectSourceRepoNotListed {
+		t.Errorf("on an enterprise install: refusal = %q, want %q", got, projectSourceRepoNotListed)
 	}
 }

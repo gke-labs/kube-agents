@@ -1407,11 +1407,37 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-project-list-read-leniently",
         "a2a/memory/project_query_client.go",
-        ("\treturn parseProjectReposStrict(raw)\n}", "\tentries, _ := parseRepoStateEntries(raw)\n\treturn entries, nil\n}"),
+        ("\treturn parseProjectReposStrict(raw, configuredGitHubHost())\n}", "\tentries, _ := parseRepoStateEntries(raw)\n\treturn entries, nil\n}"),
         "test_A3_project_records_need_a_source_the_asker_can_see",
         "read project_repos with the curator's parser, as the managed list is "
         "read -- bare names and untyped entries then count as visible, though "
         "the broker lets the planner read none of them",
+    ),
+    Mutation(
+        "A3-project-list-ignores-type",
+        "a2a/memory/project_query_client.go",
+        ("if repoType != githubRepoType || installHost != githubCanonicalHost {", "if installHost != githubCanonicalHost {"),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "count a project_repos entry whatever its type -- a github.com url "
+        "typed gitlab then counts, though the broker keys it where the "
+        "planner's GitHub read never asks",
+    ),
+    Mutation(
+        "A3-project-list-ignores-install-host",
+        "a2a/memory/project_query_client.go",
+        ("if repoType != githubRepoType || installHost != githubCanonicalHost {", "if repoType != githubRepoType {"),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "count github.com entries on a GitHub Enterprise install, where the "
+        "broker skips every one",
+    ),
+    Mutation(
+        "A3-project-list-github-host-not-mounted",
+        "k8s-operator/internal/controller/project_planner.go",
+        ("\t\t\t\t{Key: gitopsStateGitHubHostKey, Path: gitopsStateGitHubHostKey},\n", ""),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "leave github_host out of the gateway's mount -- the gateway then "
+        "reads every install as github.com and counts github.com entries an "
+        "enterprise install's broker skips",
     ),
     Mutation(
         "A3-project-source-project-list-not-mounted",
