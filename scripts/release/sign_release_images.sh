@@ -58,7 +58,7 @@ for release_registry in "${release_registries[@]}"; do
   for img in "${release_images[@]}"; do
     local_target="${release_registry}/${img}:${RELEASE_VERSION}"
     echo "  • Signing ${local_target}..."
-    if ! cosign sign --yes "${local_target}"; then
+    if ! cosign_with_retry sign --yes "${local_target}"; then
       echo "❌ ERROR: Failed to sign ${local_target} with cosign!" >&2
       exit 1
     fi

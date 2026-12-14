@@ -1,0 +1,2 @@
+change: "hindsight-api bumps from 0.10.3 to 1.3.2"
+meets: "Installs with Hindsight enabled. On startup, the API runs forward Alembic migrations on PostgreSQL 15; rolling back to 0.10.3 is not supported without restoring a pre-upgrade database backup. Steady-state memory rises from about 725 MiB to about 1.2 GiB (peaking near 1.67 GiB), which still fits the default 2 GiB request and Autopilot clamp."
