@@ -663,6 +663,15 @@ class KubectlReviewFixesTest(unittest.TestCase):
         self.assertEqual(ccm.kubectl_argv(kubectl("get", "--", "containerclusters"))[0],
                          kubectl("get", "--show-kind", "--", "containerclusters"))
 
+    def test_show_kind_skips_a_flag_value_spelled_as_end_of_flags(self):
+        # `-L --` takes `--` as the label column; the flags end at the next `--`, or at the end.
+        self.assertEqual(ccm.kubectl_argv(kubectl("get", "containerclusters", "-L", "--"))[0],
+                         kubectl("get", "containerclusters", "-L", "--", "--show-kind"))
+        self.assertEqual(ccm.kubectl_argv(kubectl("get", "-L", "--", "--", "containerclusters"))[0],
+                         kubectl("get", "-L", "--", "--show-kind", "--", "containerclusters"))
+        self.assertEqual(ccm.kubectl_argv(kubectl("get", "--no-headers", "-L", "--", "--", "containerclusters")),
+                         (kubectl("get", "-L", "--", "--show-kind", "--", "containerclusters"), True))
+
     def test_a_bare_equals_value_is_read_as_a_string(self):
         obj = json.loads(json.dumps(CLUSTER))
         obj["metadata"]["annotations"]["note"] = "="

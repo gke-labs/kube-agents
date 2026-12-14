@@ -1069,6 +1069,9 @@ class KubectlFlags:
         self.files = False
         # Indexes in the argv of the --no-headers flags (not of a value spelled so).
         self.no_headers_at: list[int] = []
+        # Index in the argv of the `--` that ends the flags, not of a flag's
+        # value spelled so; None when nothing ends them.
+        self.end_of_flags_at: int | None = None
         self._outputs = 0
         tokens = command_policy.kubectl_canonical_flag_names(argv)
         index = 1
@@ -1076,6 +1079,7 @@ class KubectlFlags:
             token = tokens[index]
             following = tokens[index + 1] if index + 1 < len(tokens) else None
             if token == KUBECTL_END_OF_FLAGS:
+                self.end_of_flags_at = index
                 self.positional.extend(tokens[index + 1:])
                 break
             took = False
@@ -1371,7 +1375,10 @@ def kubectl_argv(argv: list[str]) -> tuple[list[str], bool]:
         return argv, False
     dropped = set(flags.no_headers_at)
     kept = [token for index, token in enumerate(argv) if index not in dropped]
-    end = kept.index("--") if "--" in kept else len(kept)
+    # Before the `--` that ends the flags, not one that is a flag's value
+    # (`-L --`), which would make `--show-kind` that flag's value.
+    end_at = flags.end_of_flags_at
+    end = len(kept) if end_at is None else end_at - sum(index < end_at for index in dropped)
     return kept[:end] + [KUBECTL_SHOW_KIND_FLAG] + kept[end:], flags.no_headers
 
 
