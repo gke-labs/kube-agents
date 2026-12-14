@@ -3659,7 +3659,7 @@ func redactLastStep(s string, t lastStepTexts) string {
 	if len(t.parts) == 0 && len(t.creds) == 0 {
 		return s
 	}
-	whole := make([]string, 0, len(t.parts)+len(t.creds))
+	var whole []string
 	for _, p := range t.parts {
 		if len(p) >= jwtPartMinWhole {
 			whole = append(whole, p)
