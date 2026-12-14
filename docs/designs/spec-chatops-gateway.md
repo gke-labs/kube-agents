@@ -575,8 +575,18 @@ admits nobody, the rule #2207 already holds for the Chat ingress list. The A2A d
 its principal map admits programs, and its sign-in classes' lists are the door's own, not people
 the target listed, so a delegation checked against anyone who came in through it - requester,
 steer author or incarnation-set member - needs a list for that backend, and no list is nobody
-(`delegation.door-unlisted`). Nothing renders one yet (#2478 is the CR field), so a door turn
-cannot delegate today. The inject door is deliberately not held to that rule: it exists only where
+(`delegation.door-unlisted`). Those lists are the door's own, one per class
+(`A2A_TARGET_ALLOWED_USERS_A2A`, `_A2A_GOOGLE`, `_A2A_ENTRA`), and each covers every target:
+a caller one names may have their session delegate to `platform` or to any AgentProfile their
+tier admits, as a chat requester may, and a wake only to an AgentProfile; a caller it doesn't
+name is refused as an off-list chat author is (`delegation.allowed-users`, or the steer or
+incarnation rule). Entries are in each class's vocabulary: the eval class's caller name (its
+principal-map key without `a2a:`), a Google-verified email, an Entra object id, each keyed the
+way tier membership keys that class, and compared exactly: an entry matches only the spelling the
+caller's token carries, where the door's sign-in allowlists admit any case. A target's own
+`AllowedUsers` never admits a door caller. Nothing renders the door's lists yet, and the operator
+re-asserts the gateway Deployment it owns, so outside a hand-run gateway a door turn cannot
+delegate yet. The inject door is deliberately not held to that rule: it exists only where
 an operator arms it on a dev or eval install, its principal map already names who may use it, and
 live runs and evals delegate through it. The target's `AllowedUsers`
 is checked three times before a mint: against the turn's own
@@ -626,7 +636,7 @@ already submitted. A batch runs whole or not at all. Every refusal names the tar
 so the room reads "delegated to platform" first and the refusal after it; the audit line carries
 the rule, the backend, and the hashed subject that failed it. A steer into the running child is
 checked the same way before it is recorded or published (`delegation.child-steer`, or
-`delegation.door-unlisted` for a door the target does not list): the child runs on `platform`'s
+`delegation.door-unlisted` when the author's door class has no list): the child runs on `platform`'s
 executor, which acts on a steer as a further turn (on its `api` executor), so an author the target's list refuses is
 refused here, with the same target-only notice and an audit line, and nothing reaches the child.
 

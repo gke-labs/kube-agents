@@ -262,8 +262,9 @@ the list's entries pseudonymized the same way, at the mint of that child task (`
 the delegation primitive, built) — along with every steered author of the turn and every author the
 conversation's current incarnation has seen, same comparison, each capped and refused past its cap;
 an absent list, or one that renders as `[""]`, is all authenticated users, and a list that is blank
-after trimming admits nobody; the A2A door's backend is the exception, where no list is nobody,
-#2478).
+after trimming admits nobody; the A2A door's three identity classes are the exception: each is
+held to a list of its own, `A2A_TARGET_ALLOWED_USERS_A2A` / `_A2A_GOOGLE` / `_A2A_ENTRA`, that
+covers every target, and no list is nobody).
 Detail: [spec-chatops-gateway.md](../designs/spec-chatops-gateway.md), "Sessions by default".
 
 ## 3. GitOps repository layout & propose/apply contract
