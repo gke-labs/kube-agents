@@ -3419,9 +3419,20 @@ class ReplayMarker(unittest.TestCase):
         self.assertNotIn("replay", s[1], "a lost rep with no copy ran nothing to replay")
         self.assertNotIn("replay", tasks["case-live"]["reps"][0], "a case the line does not name went live")
 
+    def test_a_missed_read_of_a_copy_is_retried(self):
+        _, reads = self.collect(REPLAY_LINE)
+        missing = [name for name in reads if name == "artifacts/results_case-s_rep1.json"]
+        self.assertEqual(len(missing), collect.LOG_READ_ATTEMPTS, "a copy that does not arrive is asked for again before it is recorded unknown")
+
+    def test_a_replay_sentence_inside_another_line_is_not_taken_for_the_ci_line(self):
+        tasks, reads = self.collect("  rep 1: fail -- echoed " + REPLAY_LINE)
+        self.assertFalse([name for name in reads if name.startswith("artifacts/results_")], "only ci-env.sh's own line, at the start of a line, turns replay on")
+        self.assertNotIn("replay", tasks["case-r"]["reps"][0])
+
     def test_only_the_named_cases_copies_are_read(self):
         _, reads = self.collect(REPLAY_LINE)
-        copies = sorted(name for name in reads if name.startswith("artifacts/results_"))
+        # A missing copy is read again (read_retrying), so compare the set of files read.
+        copies = sorted({name for name in reads if name.startswith("artifacts/results_")})
         self.assertEqual(copies, [f"artifacts/results_case-r_rep{n}.json" for n in (1, 2, 3)] + [f"artifacts/results_case-s_rep{n}.json" for n in (1, 2)])
 
     def test_a_build_without_the_line_reads_no_copy_and_marks_nothing(self):

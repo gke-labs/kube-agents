@@ -663,7 +663,7 @@ _EVAL_VERDICT_BY_WORD = {"Succeeded": "GREEN", "Failed": "RED"}
 # repetition, none for a build without the line). Each case id must have the
 # script's REPLAY_PRESUBMIT_CASE_RE shape, or the whole line is ignored.
 _REPLAY_PRESUBMIT_LINE = re.compile(
-    r"Replay in presubmits: the proxy replays the nightly's answers for \d+ case\(s\) \S+"
+    r"^Replay in presubmits: the proxy replays the nightly's answers for \d+ case\(s\) \S+"
     r" lists at PULL_BASE_SHA=\S+: (?P<cases>\S+); every other request goes live\."
 )
 _REPLAY_CASE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
@@ -893,7 +893,7 @@ def parse_build_log(text: str) -> dict:
             if m.group("name") not in lane_excluded:
                 lane_excluded.append(m.group("name"))
             continue
-        m = _REPLAY_PRESUBMIT_LINE.search(line)
+        m = _REPLAY_PRESUBMIT_LINE.match(line)
         if m:
             names = m.group("cases").split(REPLAY_CASES_SEPARATOR)
             if all(_REPLAY_CASE_ID.match(name) for name in names):
@@ -982,7 +982,7 @@ def attach_replay(tasks: list[dict], replay_cases: list[str], read) -> None:
         if task["name"] not in replay_cases:
             continue
         for rep in task.get("reps") or []:
-            text = read(RESULTS_COPY_FILE.format(case=task["name"], rep=rep["n"]))
+            text = read_retrying(read, RESULTS_COPY_FILE.format(case=task["name"], rep=rep["n"]))
             if text is None and rep["result"] == REP_RESULT_INFRA:
                 continue
             state = replay_state(text)
