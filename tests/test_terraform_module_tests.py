@@ -151,13 +151,39 @@ if [ "$1" = init ] || [ "$1" = test ]; then
     *) echo "fake terraform: $1 without -test-directory=$TERRAFORM_FAKE_TEST_DIR: $*" >&2; exit 1 ;;
   esac
 fi
+if [ "$1" = init ] && [ -n "${TERRAFORM_FAKE_INIT_FAILURES:-}" ] && { [ -z "${TERRAFORM_FAKE_INIT_FAIL_IN:-}" ] || [ "$(pwd -P)" = "$TERRAFORM_FAKE_INIT_FAIL_IN" ]; }; then
+  if [ "$(grep -cxF "$(pwd -P) init" "$TERRAFORM_FAKE_LOG")" -le "$TERRAFORM_FAKE_INIT_FAILURES" ]; then
+    echo "Error while installing hashicorp/google-beta: read: connection reset by peer" >&2
+    exit 1
+  fi
+fi
 if [ "$1" = test ] && [ "$(pwd -P)" = "${TERRAFORM_FAKE_FAIL_IN:-}" ]; then
   echo "Failure! 1 failed."; exit 1
 fi
 exit 0
 """
+_FAKE_SLEEP = """#!/bin/sh
+printf '%s\\n' "$1" >> "$TERRAFORM_FAKE_SLEEP_LOG"
+"""
 _FAKE_LOG_VARIABLE, _FAKE_FAIL_VARIABLE, _FAKE_VERSION_VARIABLE = "TERRAFORM_FAKE_LOG", "TERRAFORM_FAKE_FAIL_IN", "TERRAFORM_FAKE_VERSION"
+_FAKE_INIT_FAILURES_VARIABLE, _FAKE_INIT_FAIL_IN_VARIABLE = "TERRAFORM_FAKE_INIT_FAILURES", "TERRAFORM_FAKE_INIT_FAIL_IN"
+_FAKE_SLEEP_LOG_VARIABLE = "TERRAFORM_FAKE_SLEEP_LOG"
 _FAKE_TEST_DIR_VARIABLE = "TERRAFORM_FAKE_TEST_DIR"
+_INIT_ATTEMPTS_VARIABLE = "TERRAFORM_TEST_INIT_ATTEMPTS"
+_RETRY_DELAY_VARIABLE = "TERRAFORM_TEST_RETRY_DELAY_SECONDS"
+_RETRY_TUNABLES = (_INIT_ATTEMPTS_VARIABLE, _RETRY_DELAY_VARIABLE)
+_DEFAULT_INIT_ATTEMPTS = 4
+_DEFAULT_RETRY_DELAY_SECONDS = 5
+_NEVER_SUCCEEDS_FAILURES = "1000"
+_TRANSIENT_INIT_FAILURES = "2"
+_LEADING_ZERO_ATTEMPTS_OVERRIDE = "03"
+_LEADING_ZERO_DELAY_OVERRIDE = "08"
+_LEADING_ZERO_SLEEP_SCHEDULE = ["8", "16"]
+_BAD_ATTEMPTS_OVERRIDES = ("", "0", "00", "-1", "4 ", "+4", "4s")
+_BAD_DELAY_OVERRIDES = ("", "-0", "-1", "5 ", "+5", "5s")
+_INVALID_TUNABLE_MESSAGE = "TERRAFORM_TEST_INIT_ATTEMPTS must be a whole number"
+_INIT_RETRY_NOTICE = "attempt %d of %d failed; retrying in %ds"
+_INIT_EXHAUSTED_MESSAGE = "failed after %d attempts."
 #: The floor the target names, the Makefile's own constant.
 _MIN_VERSION_VARIABLE = "TERRAFORM_TEST_MIN_VERSION"
 _TOO_OLD_MESSAGE = "is too old"
@@ -289,8 +315,8 @@ def _unreached_test_files(repo_root: pathlib.Path, parents) -> list:
     return sorted(everywhere - reached)
 
 
-def _make(*args, extra_env=None):
-    return run_make(list(args), timeout=_MAKE_TIMEOUT_SECONDS, extra_env=extra_env)
+def _make(*args, extra_env=None, drop_env=_RETRY_TUNABLES):
+    return run_make(list(args), timeout=_MAKE_TIMEOUT_SECONDS, extra_env=extra_env, drop_env=drop_env)
 
 
 def _database() -> str:
@@ -331,19 +357,32 @@ def _ignored_recipe_lines(logical_lines: list) -> list:
     ]
 
 
-def _run_target_against_fake_terraform(fail_in: str = "", version: str = "", version_line: str = "") -> tuple:
-    """`make terraform-test` with a fake `terraform` first on PATH that
-    records each call's directory and subcommand, failing `test` in
-    `fail_in`; returns (exit code, stdout, recorded calls)."""
+def _run_target_against_fake_terraform(
+    fail_in: str = "",
+    version: str = "",
+    version_line: str = "",
+    init_failures: str = "",
+    init_fail_in: str = "",
+    make_vars: dict = None,
+    sleeps: list = None,
+) -> tuple:
+    """`make terraform-test` with a fake `terraform` and recording `sleep`
+    first on PATH; returns (exit code, combined output, recorded calls)."""
     with tempfile.TemporaryDirectory() as scratch:
         scratch = pathlib.Path(scratch)
         fake = scratch / "terraform"
         fake.write_text(_FAKE_TERRAFORM)
         fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
+        fake_sleep = scratch / "sleep"
+        fake_sleep.write_text(_FAKE_SLEEP)
+        fake_sleep.chmod(fake_sleep.stat().st_mode | stat.S_IXUSR)
         log = scratch / "calls.log"
         log.touch()
+        sleep_log = scratch / "sleeps.log"
+        sleep_log.touch()
+        make_args = [_TARGET, *(f"{k}={v}" for k, v in (make_vars or {}).items())]
         result = _make(
-            _TARGET,
+            *make_args,
             extra_env={
                 "PATH": f"{scratch}{os.pathsep}{os.environ.get('PATH', '')}",
                 _FAKE_LOG_VARIABLE: str(log),
@@ -351,11 +390,16 @@ def _run_target_against_fake_terraform(fail_in: str = "", version: str = "", ver
                 _FAKE_VERSION_VARIABLE: version,
                 _FAKE_VERSION_LINE_VARIABLE: version_line,
                 _FAKE_TEST_DIR_VARIABLE: _TESTS_DIR,
+                _FAKE_INIT_FAILURES_VARIABLE: init_failures,
+                _FAKE_INIT_FAIL_IN_VARIABLE: init_fail_in,
+                _FAKE_SLEEP_LOG_VARIABLE: str(sleep_log),
             },
         )
         # The subcommand never holds a space; the directory may, so split
         # from the right.
         calls = [tuple(line.rsplit(" ", 1)) for line in log.read_text().splitlines()]
+        if sleeps is not None:
+            sleeps.extend(sleep_log.read_text().splitlines())
     return result.returncode, result.stdout + result.stderr, calls
 
 
@@ -855,11 +899,108 @@ class TerraformModuleTestsWiringTest(unittest.TestCase):
         tested = {pathlib.Path(d).resolve() for d, sub in calls if sub == "test"}
         self.assertEqual(tested, entered, f"`{_TEST_COMMAND}` did not run in exactly the directories the loop enters: {calls}")
         failing = sorted(entered)[0]
-        code, out, calls = _run_target_against_fake_terraform(fail_in=str(failing))
+        sleeps = []
+        code, out, calls = _run_target_against_fake_terraform(fail_in=str(failing), sleeps=sleeps)
         self.assertNotEqual(code, 0, f"`make {_TARGET}` exited 0 with the {failing.name} suite failing:\n{out}")
         self.assertEqual({pathlib.Path(d).resolve() for d, sub in calls if sub == "test"}, entered, f"a failing suite stopped the others from running: {calls}")
+        self.assertEqual([sub for d, sub in calls if pathlib.Path(d).resolve() == failing], ["init", "test"], "a failing `terraform test` is a verdict and must not be retried")
+        self.assertEqual(sleeps, [], "a failing `terraform test` must not trigger the init retry backoff")
         self.assertIn(_FAILING_DIRECTORIES_LINE, out, f"the failing directory is not named at the end:\n{out}")
         self.assertIn(failing.name, out.split(_FAILING_DIRECTORIES_LINE, 1)[1])
+
+    def test_transient_init_failures_retry_on_the_doubling_schedule_and_recover(self):
+        entered = sorted(root.resolve() for root in _loop_directories())
+        sleeps = []
+        code, out, calls = _run_target_against_fake_terraform(
+            init_failures=_TRANSIENT_INIT_FAILURES,
+            sleeps=sleeps,
+        )
+        self.assertEqual(code, 0, f"`make {_TARGET}` failed when init recovered on attempt 3:\n{out}")
+        for directory in entered:
+            self.assertEqual(
+                [sub for d, sub in calls if pathlib.Path(d).resolve() == directory],
+                ["init", "init", "init", "test"],
+                f"{directory.name} should retry init twice then run test once: {calls}",
+            )
+        self.assertEqual(
+            sleeps,
+            [str(_DEFAULT_RETRY_DELAY_SECONDS), str(_DEFAULT_RETRY_DELAY_SECONDS * 2)] * len(entered),
+            "each directory must reset the doubling backoff schedule",
+        )
+        self.assertIn(_INIT_RETRY_NOTICE % (1, _DEFAULT_INIT_ATTEMPTS, _DEFAULT_RETRY_DELAY_SECONDS), out)
+        self.assertIn(_INIT_RETRY_NOTICE % (2, _DEFAULT_INIT_ATTEMPTS, _DEFAULT_RETRY_DELAY_SECONDS * 2), out)
+        self.assertNotIn(_FAILING_DIRECTORIES_LINE, out)
+
+    def test_exhausted_init_attempts_fail_the_directory_and_continue_the_sweep(self):
+        entered = sorted(root.resolve() for root in _loop_directories())
+        failing = entered[0]
+        sleeps = []
+        code, out, calls = _run_target_against_fake_terraform(
+            init_failures=_NEVER_SUCCEEDS_FAILURES,
+            init_fail_in=str(failing),
+            sleeps=sleeps,
+        )
+        self.assertNotEqual(code, 0, f"`make {_TARGET}` exited 0 when init exhausted its retries in {failing.name}:\n{out}")
+        self.assertEqual(
+            [sub for d, sub in calls if pathlib.Path(d).resolve() == failing],
+            ["init"] * _DEFAULT_INIT_ATTEMPTS,
+            f"an exhausted init in {failing.name} must stop at {_DEFAULT_INIT_ATTEMPTS} attempts without running `terraform test`",
+        )
+        for directory in entered[1:]:
+            self.assertEqual(
+                [sub for d, sub in calls if pathlib.Path(d).resolve() == directory],
+                ["init", "test"],
+                f"an exhausted init in {failing.name} stopped {directory.name} from running",
+            )
+        self.assertEqual(
+            sleeps,
+            [str(_DEFAULT_RETRY_DELAY_SECONDS * 2**i) for i in range(_DEFAULT_INIT_ATTEMPTS - 1)],
+        )
+        self.assertIn(_INIT_EXHAUSTED_MESSAGE % _DEFAULT_INIT_ATTEMPTS, out)
+        self.assertIn(_FAILING_DIRECTORIES_LINE, out)
+        self.assertIn(failing.name, out.split(_FAILING_DIRECTORIES_LINE, 1)[1])
+
+    def test_retry_tunables_normalize_leading_zeroes_and_refuse_invalid_overrides(self):
+        entered = sorted(root.resolve() for root in _loop_directories())
+        target_dir = entered[0]
+        sleeps = []
+        code, out, calls = _run_target_against_fake_terraform(
+            init_failures=_TRANSIENT_INIT_FAILURES,
+            init_fail_in=str(target_dir),
+            make_vars={
+                _INIT_ATTEMPTS_VARIABLE: _LEADING_ZERO_ATTEMPTS_OVERRIDE,
+                _RETRY_DELAY_VARIABLE: _LEADING_ZERO_DELAY_OVERRIDE,
+            },
+            sleeps=sleeps,
+        )
+        self.assertEqual(code, 0, f"leading-zero tunables must be normalized as decimal, not fail octal arithmetic:\n{out}")
+        self.assertEqual(
+            [sub for d, sub in calls if pathlib.Path(d).resolve() == target_dir],
+            ["init", "init", "init", "test"],
+        )
+        self.assertEqual(sleeps, _LEADING_ZERO_SLEEP_SCHEDULE)
+        for bad_attempts in _BAD_ATTEMPTS_OVERRIDES:
+            with self.subTest(attempts=bad_attempts):
+                bad_sleeps = []
+                code, out, calls = _run_target_against_fake_terraform(
+                    make_vars={_INIT_ATTEMPTS_VARIABLE: bad_attempts},
+                    sleeps=bad_sleeps,
+                )
+                self.assertNotEqual(code, 0)
+                self.assertIn(_INVALID_TUNABLE_MESSAGE, out)
+                self.assertEqual(calls, [], "an invalid attempt count must fail before invoking terraform")
+                self.assertEqual(bad_sleeps, [])
+        for bad_delay in _BAD_DELAY_OVERRIDES:
+            with self.subTest(delay=bad_delay):
+                bad_sleeps = []
+                code, out, calls = _run_target_against_fake_terraform(
+                    make_vars={_RETRY_DELAY_VARIABLE: bad_delay},
+                    sleeps=bad_sleeps,
+                )
+                self.assertNotEqual(code, 0)
+                self.assertIn(_INVALID_TUNABLE_MESSAGE, out)
+                self.assertEqual(calls, [], "an invalid retry delay must fail before invoking terraform")
+                self.assertEqual(bad_sleeps, [])
 
     def test_a_terraform_below_the_floor_is_named_not_reported_as_failing_suites(self):
         floor = _make("-s", f"--eval=print-floor: ;@echo $({_MIN_VERSION_VARIABLE})", "print-floor").stdout.strip()

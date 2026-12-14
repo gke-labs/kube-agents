@@ -845,7 +845,7 @@ class B2AssentIsHumanOrPolicy(unittest.TestCase):
         nothing else. `release-publish.yml`'s `relabel-upgrade-table` job also
         mints Pull requests write, with Contents write and without Workflows:
         after a release it pushes a docs-only branch and opens the pull request
-        that relabels the upgrade table's `pending` rows (#5673). It cannot land
+        that moves the upgrade fragments a release shipped into the table (#5673, #8356). It cannot land
         that change itself: main takes a pull request only through review and
         the merge queue, and `lgtm` comes only from the OWNERS file's people,
         which lists no machine account. A new grant is a red test and

@@ -1259,6 +1259,8 @@ func a2aStreamPolicies(agent *agentv1alpha1.PlatformAgent, replicas int) []busmi
 		stream(a2aDispatchStopStream, []string{"a2a.stop.>"}, day, 67108864, 1, 1),
 		kv(a2aScheduledReportsBucket, 268435456, 90*day),
 		kv(a2aScheduleThreadsBucket, 8388608, 2*day),
+		kv(a2aNotifyThreadsBucket, 8388608, 7*day),
+		kv(a2aScheduleProposalsBucket, 8388608, time.Hour),
 	}
 }
 
@@ -1968,12 +1970,24 @@ type a2aBusStream struct {
 	// MaxAge is the stream's configured max_age, read the same way; zero
 	// is no age, or no config reported.
 	MaxAge time.Duration
+	// RePublishDest is the destination of the stream's republish, "" for
+	// none; Sources counts the streams it sources from, and Mirror is true
+	// when it mirrors one. Read the same way, for A2ACapBucketHealthy.
+	RePublishDest string
+	Sources       int
+	Mirror        bool
+	// SubjectTransform is true when the stream rewrites the subjects of the
+	// messages it stores.
+	SubjectTransform bool
+	// Origins names the streams it mirrors or sources from.
+	Origins []string
 }
 
 // busMigrationStreamsOverCap says why a one to three migration can't start,
 // or "": each provisioned stream that holds more bytes than the max_bytes
 // a2aStreamPolicies renders for it, or whose oldest message is already older
-// than the rendered max_age (a stream an earlier install kept longer). The
+// than the rendered max_age by more than busmigrate.MaxAgeSlack (a stream an
+// earlier install kept longer). The
 // restore refuses either with the bus already frozen (busmigrate's
 // fitsRenderedLimits, which measures age at the snapshot), and the staging
 // volume is sized from the same caps. A report the operator can't read, or
@@ -2020,8 +2034,10 @@ func busMigrationStreamsOverCapFrom(agent *agentv1alpha1.PlatformAgent, live map
 				maxAge = max(maxAge, st.MaxAge)
 			}
 		}
-		if maxAge > 0 && st.Msgs > 0 && !st.FirstTime.IsZero() && now.Sub(st.FirstTime) > maxAge {
-			over = append(over, fmt.Sprintf("%s keeps a message from %s, older than its %s max age", p.Name, st.FirstTime.UTC().Format(time.RFC3339), maxAge))
+		// The restore's own allowance for the server's lateness in trimming
+		// (busmigrate.MaxAgeSlack), so the two checks agree.
+		if st.Msgs > 0 && busmigrate.OlderThanMaxAge(st.FirstTime, now, maxAge) {
+			over = append(over, fmt.Sprintf("%s keeps a message from %s, older than its %s max age by more than %s", p.Name, st.FirstTime.UTC().Format(time.RFC3339), maxAge, busmigrate.MaxAgeSlack))
 		}
 	}
 	if listed == 0 {
@@ -2070,6 +2086,12 @@ func decodeA2AJsz(url string, body io.Reader) (map[string]a2aBusStream, error) {
 				Config struct {
 					MaxConsumers int           `json:"max_consumers"`
 					MaxAge       time.Duration `json:"max_age"`
+					RePublish    *struct {
+						Dest string `json:"dest"`
+					} `json:"republish"`
+					Sources          []json.RawMessage `json:"sources"`
+					Mirror           json.RawMessage   `json:"mirror"`
+					SubjectTransform json.RawMessage   `json:"subject_transform"`
 				} `json:"config"`
 				State struct {
 					Bytes     int64     `json:"bytes"`
@@ -2085,10 +2107,35 @@ func decodeA2AJsz(url string, body io.Reader) (map[string]a2aBusStream, error) {
 	streams := map[string]a2aBusStream{}
 	for _, account := range jsz.AccountDetails {
 		for _, stream := range account.Streams {
-			streams[stream.Name] = a2aBusStream{Bytes: stream.State.Bytes, Msgs: stream.State.Msgs, FirstTime: stream.State.FirstTime, MaxConsumers: stream.Config.MaxConsumers, MaxAge: stream.Config.MaxAge}
+			st := a2aBusStream{Bytes: stream.State.Bytes, Msgs: stream.State.Msgs, FirstTime: stream.State.FirstTime, MaxConsumers: stream.Config.MaxConsumers, MaxAge: stream.Config.MaxAge,
+				Sources: len(stream.Config.Sources), Mirror: jszObjectSet(stream.Config.Mirror), SubjectTransform: jszObjectSet(stream.Config.SubjectTransform)}
+			if stream.Config.RePublish != nil {
+				st.RePublishDest = stream.Config.RePublish.Dest
+			}
+			st.Origins = jszOriginNames(stream.Config.Mirror, stream.Config.Sources)
+			streams[stream.Name] = st
 		}
 	}
 	return streams, nil
+}
+
+// jszObjectSet is true when a /jsz config field holds an object rather than
+// being absent or null.
+func jszObjectSet(raw json.RawMessage) bool { return len(raw) != 0 && string(raw) != "null" }
+
+// jszOriginNames is the names of the streams a /jsz stream config's mirror and
+// sources name, mirror first; one it can't decode is left out.
+func jszOriginNames(mirror json.RawMessage, sources []json.RawMessage) []string {
+	var names []string
+	for _, raw := range append([]json.RawMessage{mirror}, sources...) {
+		var origin struct {
+			Name string `json:"name"`
+		}
+		if jszObjectSet(raw) && json.Unmarshal(raw, &origin) == nil && origin.Name != "" {
+			names = append(names, origin.Name)
+		}
+	}
+	return names
 }
 
 // reasonA2ABusMigrationLegUnknown is the Warning for a run whose leg this

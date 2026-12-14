@@ -70,6 +70,12 @@ type AuthorityAudience struct {
 type AuthorityVia struct {
 	TaskID  string `json:"taskId"`
 	Session string `json:"session"`
+	// WaitCards is set on a session's single child on platform (#8909): the
+	// executor holds its turn while the kanban cards it files run and ends it
+	// with their answer, as it does a console turn, so the session's wake
+	// carries the cards' answer. Additive: an executor that does not read it
+	// ends the child at its acknowledgement, as before.
+	WaitCards bool `json:"waitCards,omitempty"`
 	// ProfileChain and Scope are set on a child whose parent is an
 	// AgentProfile task (#5686): the parent's carried chain (the waiting
 	// profile tasks above the parent, nearest last) and the parent's own
@@ -125,8 +131,19 @@ type Authority struct {
 	// value mintTaskCapability mints into the grant; it overwrites whatever
 	// the block it was handed carried, and Attribution leaves it out, so no
 	// later task, a script child's own child among them, inherits it.
-	ChildScript string          `json:"childScript,omitempty"`
-	Grants      json.RawMessage `json:"grants"`
+	ChildScript string `json:"childScript,omitempty"`
+	// Depth is a child submission's delegation depth (#9355): 1 for a
+	// top-level task's child, 2 for its grandchild. The dispatcher reads it
+	// back (capability.DepthFromAuthority) to let a scheduled chain's
+	// grandchildren take the last shared slot its children may not. Only
+	// startTaskWith sets it, from the gateway's own record of the parent
+	// (taskStart.Depth, the parent's recorded depth plus one), never from
+	// anything the submitting task sends; it overwrites whatever the block
+	// it was handed carried, and Attribution leaves it out, so no later
+	// task inherits it. Zero, rendered as no key, is anything but a profile
+	// child's.
+	Depth  int             `json:"depth,omitempty"`
+	Grants json.RawMessage `json:"grants"`
 }
 
 // AuthorityRunClaims is the authority block's runClaims object: the claims

@@ -600,6 +600,10 @@ takes (or clears when absent) from the fresh manifest on a close. An
 says which arm fired (§3.2), and on `single-zone-nodepool`, `public-control-plane`,
 `upgrade-blocked` and `upgrade-system-crd-webhook-block` nothing else in the candidate does, so an object that moved arm would otherwise
 be closed with the previous arm's title and remediation under this arm's sentence.
+A candidate's own `command` stays, since on `spot-scarcity-risk` and `single-zone-nodepool` it
+records reads nothing else in the candidate does, but each `KUBECONFIG=` value in it is replaced
+with a stand-in first: that path follows the run's Hermes home, so the same fleet read under a
+profile's home and under the image's would otherwise digest differently.
 Everything else is in it — every cluster's `outcome`, candidates by identity, severity and their
 route and triage fields,
 `checks_not_applicable`, `checks_unevaluated`, `limitations`, `notes`, `noted_objects`, `clusters_listed`, the Config

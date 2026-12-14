@@ -110,6 +110,23 @@ type PlatformAgentSpec struct {
 	// Platform Agent's cron roster.
 	// +optional
 	Schedules *PlatformAgentSchedulesSpec `json:"schedules,omitempty"`
+
+	// ProjectPlanner names the AgentProfile that reads the install's project
+	// repositories (role project).
+	// +optional
+	ProjectPlanner *ProjectPlannerSpec `json:"projectPlanner,omitempty"`
+}
+
+// ProjectPlannerSpec names the install's project planner profile. The operator
+// renders the name into the credential broker. Only a
+// profile task whose verified credential names this profile, compared exactly,
+// reads a project repository; with no name, nobody does, the curator included.
+type ProjectPlannerSpec struct {
+	// Profile is the AgentProfile's name. Empty means no planner.
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	// +optional
+	Profile string `json:"profile,omitempty"`
 }
 
 // PlatformAgentSchedulesSpec suspends built-in schedules: the operator's
@@ -194,7 +211,7 @@ type TierMember struct {
 	// carries it), their user id on Slack or Discord.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=128
-	// +kubebuilder:validation:Pattern=`^[^,=\s]+$`
+	// +kubebuilder:validation:Pattern=`^[^,=\s\v\x85\p{Z}]+$`
 	// +required
 	User string `json:"user"`
 
@@ -399,7 +416,11 @@ type ScopeExcludeSpec struct {
 	// nodes of a cluster whose name starts with the excluded name and a hyphen,
 	// or with those 16 characters, are left out too. An entry that names a node
 	// by instance id alone stays in. A read of its node's serial port is
-	// refused. A session's
+	// refused, and so is a describe of its node, the node's boot disk or its
+	// node pool's instance group, all matched by that name; a describe by
+	// numeric id runs, and one whose name the broker can't read, or naming
+	// more than one resource, is refused.
+	// A session's
 	// or profile task's gcloud container clusters list and operations list
 	// leave it out as well (by name, so a same-named cluster elsewhere too).
 	// Every other caller's project-wide reads stay allowed (the project's
@@ -465,6 +486,86 @@ type PlatformAgentIntegrationSpec struct {
 	// cost queries against the install's Cloud Billing export.
 	// +optional
 	BillingExport *BillingExportSpec `json:"billingExport,omitempty"`
+
+	// Console configures the gateway's side of the web console (#9208).
+	// +optional
+	Console *ConsoleIntegrationSpec `json:"console,omitempty"`
+}
+
+// ConsoleIntegrationSpec is the gateway's side of the web console.
+type ConsoleIntegrationSpec struct {
+	// IdentityToken is how the A2A gateway checks the ingress gateway's
+	// signed login token, which the web console forwards with a console turn
+	// and a read of a person's conversations: the web console's own setting
+	// (webConsole.gateway.identityToken) less its header. Set, the gateway
+	// serves the console read route and attributes a verified console turn
+	// to its person; unset, it does neither and the console reads no
+	// conversations.
+	// +optional
+	IdentityToken *ConsoleIdentityTokenSpec `json:"identityToken,omitempty"`
+}
+
+// ConsoleIdentityTokenSpec is the login token check the gateway applies.
+// +kubebuilder:validation:XValidation:rule="has(self.jwksUri) != has(self.jwks)",message="set exactly one of jwksUri and jwks"
+type ConsoleIdentityTokenSpec struct {
+	// Issuer is the token's iss, an https address.
+	// +kubebuilder:validation:Pattern=`^https://[^\s/@]+(/\S*)?$`
+	// +kubebuilder:validation:MaxLength=512
+	Issuer string `json:"issuer"`
+
+	// Audiences are the aud values the gateway accepts. Prefer an audience
+	// minted for the gateway alone, where the issuer can mint one, so a
+	// token the console reads can't be replayed to the gateway.
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=16
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=512
+	Audiences []string `json:"audiences"`
+
+	// JWKSURI is where the issuer publishes its keys. It must be reachable
+	// from the gateway's egress policy: a public https address, or one in
+	// the custom egress CIDRs. Otherwise write the keys in with jwks.
+	// +kubebuilder:validation:Pattern=`^https://[^\s/@]+(/\S*)?$`
+	// +kubebuilder:validation:MaxLength=512
+	// +optional
+	JWKSURI string `json:"jwksUri,omitempty"`
+
+	// JWKS is the issuer's key set document, as JSON text.
+	// +kubebuilder:validation:MaxLength=65536
+	// +optional
+	JWKS string `json:"jwks,omitempty"`
+
+	// RequiredClaims names claims the token must carry, each equal to one
+	// of the listed values: what marks the install's own people where the
+	// issuer is a general login system.
+	// +kubebuilder:validation:MaxItems=16
+	// +listType=map
+	// +listMapKey=name
+	// +optional
+	RequiredClaims []ConsoleRequiredClaim `json:"requiredClaims,omitempty"`
+
+	// MaxLifetimeSeconds refuses a token its issuer gave a longer life,
+	// since the console can replay a person's token to the gateway until it
+	// expires. Unset is an hour.
+	// +kubebuilder:validation:Minimum=60
+	// +kubebuilder:validation:Maximum=86400
+	// +optional
+	MaxLifetimeSeconds *int32 `json:"maxLifetimeSeconds,omitempty"`
+}
+
+// ConsoleRequiredClaim is one claim a login token must carry, and the values
+// it may hold.
+type ConsoleRequiredClaim struct {
+	// Name is the claim, e.g. hd.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=128
+	Name string `json:"name"`
+	// Values are the accepted values, compared as exact text.
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=512
+	Values []string `json:"values"`
 }
 
 // GoogleChatSpec contains the configuration for the Google Chat integration,

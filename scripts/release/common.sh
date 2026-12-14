@@ -5,6 +5,18 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 export REPO_ROOT
 
+# Every cosign signature a release writes goes through the retry script the
+# publish workflows sign with (.github/scripts/cosign_retry.sh): a transient
+# Sigstore error (a Rekor 5xx, an HTML error page, a reset connection or a
+# timeout) is tried again, at most 3 attempts in all; any other failure, and
+# the third, returns cosign's own status. Its path is fixed here, from this
+# file's own location, so a script that reassigns REPO_ROOT after sourcing this
+# file (build_release_binaries.sh does) still finds it.
+readonly COSIGN_RETRY_SCRIPT="${REPO_ROOT}/.github/scripts/cosign_retry.sh"
+cosign_with_retry() {
+  "${COSIGN_RETRY_SCRIPT}" cosign "$@"
+}
+
 # gke_dns_endpoint_flag, so release automation reaches a cluster over the same
 # endpoint the installer would.
 # shellcheck source=scripts/installer/gke_dns_endpoint.sh
@@ -90,6 +102,7 @@ export REQUIRED_RELEASE_IMAGES=(
   "persona-tse"
   "persona-fleet-audit"
   "persona-helpers"
+  "persona-helpers-cluster"
   "persona-project-planner"
   "a2a-authcallout"
   "a2a-verifier"
@@ -119,6 +132,29 @@ export RELEASE_INSTALLER_SCRIPTS=(
 export RELEASE_HELM_CHARTS=(
   "charts/kube-agents"
 )
+
+# The images of the chart's shipped profiles (charts/kube-agents/templates/
+# profiles.yaml) whose digests the stamped release commit records, so the
+# chart renders them as repository:tag@sha256:<digest> (kube-agents.profileImage).
+# Persona and worker images only: tools images are not pinned yet. The stamp and
+# the verify step take only the names the candidate's own list carries
+# (release_profile_digest_images_at), so a patch on a line cut before an image
+# existed records the images that line ships.
+export RELEASE_PROFILE_DIGEST_IMAGES=(
+  "persona-tse"
+  "persona-cluster"
+  "persona-fleet-audit"
+  "persona-helpers"
+  "persona-helpers-cluster"
+  "persona-project-planner"
+  "a2a-worker"
+)
+# The chart file the stamp writes and the chart reads (.Files.Get). It is
+# absent on main, so an install of a main commit renders by tag. It is a file,
+# not values, so a --set cannot hand the chart a digest.
+readonly RELEASE_DIGESTS_CHART="charts/kube-agents"
+readonly RELEASE_DIGESTS_FILE="${RELEASE_DIGESTS_CHART}/release-digests.yaml"
+readonly RELEASE_DIGEST_PATTERN='^sha256:[a-f0-9]{64}$'
 
 export RELEASE_TERRAFORM_EXAMPLE_VARS="terraform/examples/full-install/variables.tf"
 export RELEASE_TERRAFORM_EXAMPLE_TFVARS="terraform/examples/full-install/terraform.tfvars.example"
@@ -2215,6 +2251,158 @@ stamp_release_versions() {
   stamp_terraform_release_versions "${version}" "${repo_dir}" || return 1
 }
 
+# The RELEASE_PROFILE_DIGEST_IMAGES the candidate commit publishes
+# (required_release_images_at), one per line, in this checkout's order.
+# Arguments: $1 = candidate commit-ish
+release_profile_digest_images_at() {
+  local sha="${1:-}" listed img
+  listed="$(required_release_images_at "${sha}")"
+  for img in "${RELEASE_PROFILE_DIGEST_IMAGES[@]}"; do
+    if grep -Fxq "${img}" <<<"${listed}"; then
+      echo "${img}"
+    fi
+  done
+}
+
+# The digest the registry names for an image reference: .Manifest.Digest only,
+# for the stamp and its verify step. Unlike get_image_manifest_digest it never
+# hashes a re-serialised manifest, which can name a digest nothing pulls.
+get_image_primary_digest() {
+  local img="${1:-}" digest
+  if [ -z "${img}" ] || ! command -v docker >/dev/null 2>&1; then
+    return 1
+  fi
+  if digest="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${img}" 2>/dev/null)" && [ -n "${digest}" ] && [ "${digest}" != "<no value>" ]; then
+    echo "${digest}"
+    return 0
+  fi
+  return 1
+}
+
+# Writes RELEASE_DIGESTS_FILE: the chart appVersion and, for each image in
+# RELEASE_PROFILE_DIGEST_IMAGES that the candidate publishes, the digest of the candidate's image
+# (<candidate prefix>/<image>:<candidate commit>, the source the promotion
+# copies). Runs only when RELEASE_STAMP_IMAGE_DIGESTS is "true", as the release
+# workflow's tag step sets it; elsewhere (tests, local dry runs) it writes
+# nothing. A lookup that fails, or a digest of another shape, fails the stamp:
+# a release with some images pinned and some silently not is worse than none.
+stamp_release_image_digests() {
+  local version="${1:-}"
+  local target_sha="${2:-}"
+  local repo_dir="${3:-${REPO_ROOT}}"
+
+  if [ "${RELEASE_STAMP_IMAGE_DIGESTS:-}" != "true" ]; then
+    return 0
+  fi
+  if [ -z "${version}" ] || [ -z "${target_sha}" ]; then
+    echo "❌ ERROR: version and target_sha are required for stamp_release_image_digests." >&2
+    return 1
+  fi
+
+  local candidate_prefix img digest images=()
+  candidate_prefix="$(get_candidate_registry_prefix)"
+  while IFS= read -r img; do
+    [ -n "${img}" ] && images+=("${img}")
+  done < <(release_profile_digest_images_at "${target_sha}")
+  if [ "${#images[@]}" -eq 0 ]; then
+    echo "❌ ERROR: ${target_sha:0:7} publishes none of the shipped profile images; nothing to record." >&2
+    return 1
+  fi
+  local body
+  body="# Written by the release stamp (scripts/release/common.sh, stamp_release_image_digests).
+# The digests of this release's shipped profile images, which the chart renders
+# as repository:tag@sha256:<digest> (kube-agents.profileImage). Not on main.
+appVersion: \"${version}\"
+images:"
+  for img in "${images[@]}"; do
+    if ! digest="$(get_image_primary_digest "${candidate_prefix}/${img}:${target_sha}")"; then
+      echo "❌ ERROR: Failed to read the digest of ${candidate_prefix}/${img}:${target_sha} for the release stamp." >&2
+      return 1
+    fi
+    if ! [[ "${digest}" =~ ${RELEASE_DIGEST_PATTERN} ]]; then
+      echo "❌ ERROR: ${candidate_prefix}/${img}:${target_sha} has digest '${digest}', which is not sha256:<64 hex>." >&2
+      return 1
+    fi
+    body="${body}
+  ${img}: ${digest}"
+  done
+  printf '%s\n' "${body}" > "${repo_dir}/${RELEASE_DIGESTS_FILE}"
+  echo "📌 Recorded ${#images[@]} profile image digests in ${RELEASE_DIGESTS_FILE}." >&2
+}
+
+# Prints RELEASE_DIGESTS_FILE as a commit records it, when that file is the
+# given version's (its `appVersion: "<version>"` line). Otherwise prints a
+# reason on stderr and fails. A commit on a release line carries the previous
+# release's file, so a file that is merely present is not proof.
+# Arguments: $1 = commit-ish, $2 = version, $3 = repository directory (optional)
+release_digests_at() {
+  local commit="${1:-}" version="${2:-}" repo_dir="${3:-.}" recorded
+  if ! recorded="$(git -C "${repo_dir}" show "${commit}:${RELEASE_DIGESTS_FILE}" 2>/dev/null)"; then
+    echo "${commit:0:7} carries no ${RELEASE_DIGESTS_FILE}" >&2
+    return 1
+  fi
+  if ! grep -qxF "appVersion: \"${version}\"" <<<"${recorded}"; then
+    echo "${RELEASE_DIGESTS_FILE} at ${commit:0:7} is not for ${version}" >&2
+    return 1
+  fi
+  printf '%s\n' "${recorded}"
+}
+
+# Checks, after promotion, that each digest the release commit records is what
+# the promoted <prefix>/<image>:<version> names in every registry the release
+# is published to (release_registry_prefixes): the same manifest, or an index
+# that lists it. Fails when the release commit carries no digest file,
+# so a stamp that did not run is caught here rather than shipping by tag.
+verify_release_image_digests() {
+  local version="${1:-}"
+  local release_commit="${2:-}"
+
+  if [ -z "${version}" ] || [ -z "${release_commit}" ]; then
+    echo "❌ ERROR: version and release_commit are required for verify_release_image_digests." >&2
+    return 1
+  fi
+
+  local recorded
+  if ! recorded="$(release_digests_at "${release_commit}" "${version}")"; then
+    echo "❌ ERROR: Release commit ${release_commit:0:7} does not record ${version}'s profile image digests (above), so its profile images would not render by them." >&2
+    return 1
+  fi
+
+  local registry_prefix img digest promoted raw failed=0 images=() prefixes=()
+  while IFS= read -r registry_prefix; do
+    [ -n "${registry_prefix}" ] && prefixes+=("${registry_prefix}")
+  done < <(release_registry_prefixes)
+  while IFS= read -r img; do
+    [ -n "${img}" ] && images+=("${img}")
+  done < <(release_profile_digest_images_at "${release_commit}")
+  if [ "${#images[@]}" -eq 0 ]; then
+    echo "❌ ERROR: ${release_commit:0:7} publishes none of the shipped profile images; nothing to verify." >&2
+    return 1
+  fi
+  for img in "${images[@]}"; do
+    digest="$(sed -n -E "s/^  ${img}: (sha256:[a-f0-9]{64})$/\1/p" <<<"${recorded}")"
+    if [ -z "${digest}" ]; then
+      echo "❌ ERROR: ${RELEASE_DIGESTS_FILE} records no digest for ${img}." >&2
+      failed=1
+      continue
+    fi
+    for registry_prefix in "${prefixes[@]}"; do
+      promoted="$(get_image_primary_digest "${registry_prefix}/${img}:${version}" || true)"
+      if [ "${promoted}" = "${digest}" ]; then
+        echo "    ✅ ${registry_prefix}/${img}:${version} is ${digest}"
+        continue
+      fi
+      if raw="$(docker buildx imagetools inspect --raw "${registry_prefix}/${img}:${version}" 2>/dev/null)" && grep -qF "\"${digest}\"" <<<"${raw}"; then
+        echo "    ✅ ${registry_prefix}/${img}:${version} lists ${digest}"
+        continue
+      fi
+      echo "❌ ERROR: ${registry_prefix}/${img}:${version} is '${promoted:-unreadable}', not the recorded ${digest}." >&2
+      failed=1
+    done
+  done
+  return "${failed}"
+}
+
 # Validates if a release tag commit is either directly the candidate commit
 # or a single-parent stamped child commit derived from the candidate.
 is_valid_stamped_or_direct_release_commit() {
@@ -2276,6 +2464,14 @@ create_stamped_release_commit() {
   local existing_tag_sha
   if existing_tag_sha="$(git -C "${repo_dir}" rev-parse --verify "refs/tags/${version}^{commit}" 2>/dev/null)"; then
     if is_valid_stamped_or_direct_release_commit "${target_sha}" "${existing_tag_sha}" "${version}"; then
+      # A tag cut without the digest file (before the stamp recorded them, or
+      # placed on the candidate directly) would be promoted and then fail the
+      # verify step on every re-run. Stop here, before anything is pushed.
+      local digests_reason
+      if [ "${RELEASE_STAMP_IMAGE_DIGESTS:-}" = "true" ] && ! digests_reason="$(release_digests_at "${existing_tag_sha}" "${version}" "${repo_dir}" 2>&1 >/dev/null)"; then
+        echo "❌ ERROR: Release tag '${version}' is a stale tag: ${digests_reason}. Its profile images would ship unpinned and fail the digest verify step on every re-run. Release the next version instead: deleting the tag does not move the release line it was pushed with, and any Go module tag pushed for it is permanent." >&2
+        return 1
+      fi
       echo "ℹ️ Release tag '${version}' already exists on valid release commit ${existing_tag_sha:0:7}. Reusing existing release commit." >&2
       echo "${existing_tag_sha}"
       return 0
@@ -2291,6 +2487,7 @@ create_stamped_release_commit() {
   candidate_files+=(
     "${RELEASE_TERRAFORM_EXAMPLE_VARS}"
     "${RELEASE_TERRAFORM_EXAMPLE_TFVARS}"
+    "${RELEASE_DIGESTS_FILE}"
   )
 
   # Refuse to proceed if any release candidate files have uncommitted changes
@@ -2320,6 +2517,11 @@ create_stamped_release_commit() {
   # 2. Stamp release versions across installer scripts, Helm Chart.yaml, and Terraform defaults
   if ! stamp_release_versions "${version}" "${repo_dir}"; then
     echo "❌ ERROR: Failed to stamp release versions." >&2
+    return 1
+  fi
+  # 2b. Record the shipped profile images' digests (RELEASE_STAMP_IMAGE_DIGESTS).
+  if ! stamp_release_image_digests "${version}" "${target_sha}" "${repo_dir}"; then
+    echo "❌ ERROR: Failed to stamp release image digests." >&2
     return 1
   fi
 

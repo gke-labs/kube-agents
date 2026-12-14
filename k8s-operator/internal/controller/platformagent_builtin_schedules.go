@@ -66,6 +66,11 @@ type builtinSchedule struct {
 	// (TestARunNowRunsASuspendedSchedule pins that order). An override may only suspend it
 	// further (builtinRunNowSuspended), never unsuspend it.
 	RunNowOnly bool
+	// StoredReport marks a row whose runs store their report in the report store (the
+	// fleet-audit persona's `audit_report.py finish`): the operator stamps
+	// builtinStoredReportAnnotation on it, and the gateway records a completed run that stored
+	// none as failed (#7966).
+	StoredReport bool
 	// Spec is what the schedule runs. Its Suspend is the default for a row no override names.
 	Spec agentv1alpha1.AgentScheduleSpec
 }
@@ -111,11 +116,56 @@ const (
 		"and finish with `--manifest-file` naming it."
 )
 
+// The ai-security-audit canary (#5620): the AI workload security audit in shadow on the
+// fleet-audit profile, on the compliance canary's terms above. Each child runs the stream's
+// collector (`collect.py ai-security-audit`, already in the worker image) for its one cluster.
+// It runs at the Hermes job's time (agents/platform/cron/jobs.json: ai-security-audit,
+// "50 8 * * *") so the two runs see the same fleet.
+const (
+	aiSecurityAuditCanaryName     = "ai-security-audit" + builtinCanarySuffix
+	aiSecurityAuditCanarySchedule = "50 8 * * *"
+	aiSecurityAuditCanaryPrompt   = "Run the ai-security-audit fleet audit (audit id ai-security-audit) on every cluster the delegate tool lists as in scope."
+)
+
+// The upgrade-retrospective canary (#5620): the weekly upgrade retrospective in shadow on the
+// fleet-audit profile, beside the Hermes job. The collector keeps state (a ledger and guards) in the
+// report store, which only the parent reaches, and its review reads more of a cluster than a
+// child's result may carry, so the review runs in the child over the parent's slice of the state:
+// the parent prints each cluster's slice (`--slices`), or, on a worker whose delegate tool takes
+// text_file, writes each cluster's task carrying it to a file the tool sends (#8843, #9058), and
+// the collector's NEXT STEP line names the form; each child reviews its cluster over its
+// slice and prints a sealed record (`--cluster-review`), and the parent runs again over the whole
+// state with every read answered from the records (`--merge-reviews`), reading no cluster. A
+// record that is missing, changed, misnamed or made over another slice leaves its cluster held,
+// its state kept. At the Hermes job's time (agents/platform/cron/jobs.json: upgrade-retrospective,
+// "0 18 * * 0").
+const (
+	upgradeRetroCanaryName     = "upgrade-retrospective" + builtinCanarySuffix
+	upgradeRetroCanarySchedule = "0 18 * * 0"
+	upgradeRetroCollector      = "/opt/kube-agents/scripts/fleet-audit/upgrade_retrospective.py"
+	upgradeRetroCanaryPrompt   = "Run the upgrade-retrospective fleet audit (audit id upgrade-retrospective) on every cluster the delegate tool lists as in scope.\n\n" +
+		"Run the skill's `start` and then the slices command below before you open a skill reference or read any file, since neither needs anything they hold, and delegate as soon as the slices print: the findings-document reference is for after the merge. " +
+		"First run `python3 " + upgradeRetroCollector + " --full --scope-projects <every in-scope cluster's project, comma-separated> --slices <project>/<location>/<cluster> ...`, naming every in-scope cluster. " +
+		"It prints one line per cluster: the cluster, a space, and either the path of a file holding that cluster's whole task or that cluster's slice line, starting UPGRADE_RETROSPECTIVE_SLICE; " +
+		"then a last line starting NEXT STEP:, which is your next step: it says how to send each task.\n\n" +
+		"For a file path, send that cluster's task with the delegate tool's text_file set to the path exactly as printed, and no text. " +
+		"For a slice line, the cluster task's text: run `python3 " + upgradeRetroCollector + " --scope-projects <project> --cluster-review <project>/<location>/<cluster> --slice-file - <<'SLICE'`, " +
+		"then that cluster's slice line exactly as printed, then a line `SLICE`; and return the line it prints, starting UPGRADE_RETROSPECTIVE_REVIEW, exactly as printed: unchanged, whole, on one line.\n\n" +
+		"When every result is in, each child's report has a line `Saved verbatim to <path>`, the file its result was saved to. Never copy a child's quoted text into a file yourself. " +
+		"Run `python3 " + upgradeRetroCollector + " --full --scope-projects <the same projects> --merge-reviews <project>/<location>/<cluster>=<that child's saved path> ... --manifest-file <path>`, one pair for each cluster you delegated. " +
+		"A cluster whose report has no `Saved verbatim to` line, or no report, is not reviewed: name an empty file for it. " +
+		"Run that merge once. If it refuses a review, that cluster is not reviewed: never edit a review file or run the merge again. " +
+		"Compose the findings document from that manifest, reporting each cluster it holds or names under reads that failed as a cluster not reviewed, " +
+		"and finish with `--manifest-file` naming it. " +
+		"Finish once, after the merge: run no other collector pass and no finish before it, since the run's state is saved once."
+)
+
 // builtinSchedules is the install's built-in table. Onboarding (#5623) adds its row later.
 func builtinSchedules(*agentv1alpha1.PlatformAgent) []builtinSchedule {
 	return []builtinSchedule{{
-		Name:   complianceAuditCanaryName,
-		Canary: true,
+		Name:         complianceAuditCanaryName,
+		Canary:       true,
+		StoredReport: true,
 		Spec: agentv1alpha1.AgentScheduleSpec{
 			Schedule:              complianceAuditCanarySchedule,
 			ProfileRef:            agentv1alpha1.AgentScheduleProfileRef{Name: fleetAuditProfileName},
@@ -123,12 +173,33 @@ func builtinSchedules(*agentv1alpha1.PlatformAgent) []builtinSchedule {
 			ActiveDeadlineSeconds: ptrInt64(3600),
 		},
 	}, {
-		Name:   fleetDriftCanaryName,
-		Canary: true,
+		Name:         fleetDriftCanaryName,
+		Canary:       true,
+		StoredReport: true,
 		Spec: agentv1alpha1.AgentScheduleSpec{
 			Schedule:              fleetDriftCanarySchedule,
 			ProfileRef:            agentv1alpha1.AgentScheduleProfileRef{Name: fleetAuditProfileName},
 			Prompt:                fleetDriftCanaryPrompt,
+			ActiveDeadlineSeconds: ptrInt64(3600),
+		},
+	}, {
+		Name:         aiSecurityAuditCanaryName,
+		Canary:       true,
+		StoredReport: true,
+		Spec: agentv1alpha1.AgentScheduleSpec{
+			Schedule:              aiSecurityAuditCanarySchedule,
+			ProfileRef:            agentv1alpha1.AgentScheduleProfileRef{Name: fleetAuditProfileName},
+			Prompt:                aiSecurityAuditCanaryPrompt,
+			ActiveDeadlineSeconds: ptrInt64(3600),
+		},
+	}, {
+		Name:         upgradeRetroCanaryName,
+		Canary:       true,
+		StoredReport: true,
+		Spec: agentv1alpha1.AgentScheduleSpec{
+			Schedule:              upgradeRetroCanarySchedule,
+			ProfileRef:            agentv1alpha1.AgentScheduleProfileRef{Name: fleetAuditProfileName},
+			Prompt:                upgradeRetroCanaryPrompt,
 			ActiveDeadlineSeconds: ptrInt64(3600),
 		},
 	}}
@@ -231,6 +302,49 @@ func ownedBuiltinSchedule(sched *agentv1alpha1.AgentSchedule, agent *agentv1alph
 // changing a row's default, reaches existing schedules. One that differs was set by someone
 // directly, which the admission policy allows, and stands.
 const builtinAppliedSuspendAnnotation = "kubeagents.x-k8s.io/builtin-applied-suspend"
+
+// builtinStoredReportAnnotation, at builtinStoredReportRequired, says a built-in's runs store
+// their report in the report store, so the gateway records a run that completed with none as
+// failed, reason no-stored-report (a2a/gateway/scheduled_reports.go, #7966). The operator
+// stamps it on every StoredReport row and puts it back if it is edited or removed; the gateway
+// honours it on a built-in only and ignores it on a user schedule, so it is not a knob a user
+// schedule can set.
+const (
+	builtinStoredReportAnnotation = "kubeagents.x-k8s.io/stored-report"
+	builtinStoredReportRequired   = "required"
+)
+
+// builtinAnnotationsCurrent reports whether sched carries the operator's annotations for row:
+// the applied suspend value (nil when it kept a directly set one) and the stored-report mark.
+func builtinAnnotationsCurrent(row builtinSchedule, sched *agentv1alpha1.AgentSchedule, applied *bool) bool {
+	if applied != nil && sched.Annotations[builtinAppliedSuspendAnnotation] != strconv.FormatBool(*applied) {
+		return false
+	}
+	v, ok := sched.Annotations[builtinStoredReportAnnotation]
+	if row.StoredReport {
+		return v == builtinStoredReportRequired
+	}
+	return !ok
+}
+
+// setBuiltinAnnotations writes the operator's annotations for row onto sched, leaving every
+// other annotation (run-now among them) as it is.
+func setBuiltinAnnotations(row builtinSchedule, sched *agentv1alpha1.AgentSchedule, applied *bool) {
+	if sched.Annotations == nil {
+		sched.Annotations = map[string]string{}
+	}
+	if applied != nil {
+		sched.Annotations[builtinAppliedSuspendAnnotation] = strconv.FormatBool(*applied)
+	}
+	if row.StoredReport {
+		sched.Annotations[builtinStoredReportAnnotation] = builtinStoredReportRequired
+	} else {
+		delete(sched.Annotations, builtinStoredReportAnnotation)
+	}
+	if len(sched.Annotations) == 0 {
+		sched.Annotations = nil
+	}
+}
 
 // desiredBuiltinSpec is the spec a row renders onto existing (nil on a create), and the suspend
 // value the operator applied, for builtinAppliedSuspendAnnotation, or nil when it kept a value
@@ -439,9 +553,7 @@ func (r *PlatformAgentReconciler) createBuiltinSchedule(ctx context.Context, age
 	sched.Labels = map[string]string{agentv1alpha1.AgentScheduleOriginLabel: agentv1alpha1.AgentScheduleOriginBuiltin}
 	spec, applied := desiredBuiltinSpec(agent, row, nil)
 	sched.Spec = spec
-	if applied != nil {
-		sched.Annotations = map[string]string{builtinAppliedSuspendAnnotation: strconv.FormatBool(*applied)}
-	}
+	setBuiltinAnnotations(row, sched, applied)
 	if err := controllerutil.SetControllerReference(agent, sched, r.Scheme); err != nil {
 		return fmt.Errorf("controller reference on built-in schedule %s: %w", row.Name, err)
 	}
@@ -453,21 +565,15 @@ func (r *PlatformAgentReconciler) createBuiltinSchedule(ctx context.Context, age
 }
 
 // updateBuiltinSchedule brings an owned built-in back to its row. Annotations other than
-// builtinAppliedSuspendAnnotation (run-now among them) and labels other than the origin label are
-// left as they are.
+// builtinAppliedSuspendAnnotation and builtinStoredReportAnnotation (run-now among them) and
+// labels other than the origin label are left as they are.
 func (r *PlatformAgentReconciler) updateBuiltinSchedule(ctx context.Context, agent *agentv1alpha1.PlatformAgent, row builtinSchedule, sched *agentv1alpha1.AgentSchedule) error {
 	spec, applied := desiredBuiltinSpec(agent, row, sched)
-	annotationCurrent := applied == nil || sched.Annotations[builtinAppliedSuspendAnnotation] == strconv.FormatBool(*applied)
-	if equality.Semantic.DeepEqual(sched.Spec, spec) && annotationCurrent {
+	if equality.Semantic.DeepEqual(sched.Spec, spec) && builtinAnnotationsCurrent(row, sched, applied) {
 		return nil
 	}
 	sched.Spec = spec
-	if applied != nil {
-		if sched.Annotations == nil {
-			sched.Annotations = map[string]string{}
-		}
-		sched.Annotations[builtinAppliedSuspendAnnotation] = strconv.FormatBool(*applied)
-	}
+	setBuiltinAnnotations(row, sched, applied)
 	if err := r.Update(ctx, sched); err != nil {
 		return fmt.Errorf("update built-in schedule %s: %w", row.Name, err)
 	}

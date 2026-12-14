@@ -353,3 +353,170 @@ func TestTheHoldNoticeAndTheAtLimitNoticeDontFlap(t *testing.T) {
 		})
 	}
 }
+
+// The reread under the lock: a record that moved on to another task, or a
+// line already past submitted, takes no at-limit edit.
+func TestTheAtLimitEditNeedsTheTaskStillOnItsSubmittedLine(t *testing.T) {
+	t.Parallel()
+	r := startRig(t)
+	ctx := context.Background()
+	running := seedProfileTask(t, r, "console:reread/running", "task-running", "msg-running", consoleBackend, time.Minute)
+	publishProfileStatus(t, r, running, "task-running", lib.StateWorking, false)
+
+	moved := seedProfileTask(t, r, "console:reread/moved", "task-moved", "msg-moved", consoleBackend, 0)
+	moved.ActiveTask.TaskID = "task-later"
+	if err := r.g.reg.Put(ctx, moved); err != nil {
+		t.Fatal(err)
+	}
+	r.g.noticeProfileFull("console:reread/moved", "task-moved", "cluster", false, 1)
+	if got := queuedEdits(r.adapter, "msg-moved"); len(got) != 0 {
+		t.Fatalf("a record that moved on to another task got the notice: %q", got)
+	}
+
+	seedProfileTask(t, r, "console:reread/working", "task-working", "msg-working", consoleBackend, 0)
+	r.g.mu.Lock()
+	r.g.relays["task-working"].state = lib.StateWorking
+	r.g.mu.Unlock()
+	r.g.noticeProfileFull("console:reread/working", "task-working", "cluster", false, 1)
+	if got := queuedEdits(r.adapter, "msg-working"); len(got) != 0 {
+		t.Fatalf("a line already past submitted got the notice: %q", got)
+	}
+}
+
+// The count reads the newest entries first and stops at the limit, so a
+// week of older history behind a running task never spends the read cap.
+func TestTheAtLimitCountReadsNewestFirstAndStopsAtTheLimit(t *testing.T) {
+	t.Parallel()
+	r := startRig(t)
+	ctx := context.Background()
+	for i := range profileFullReadCap + 5 {
+		// Old and never started: each costs a read, and none counts.
+		seedProfileTask(t, r, fmt.Sprintf("console:aa-old-%02d", i), fmt.Sprintf("task-old-%02d", i), "",
+			consoleBackend, defaultFirstEventGrace+time.Hour)
+	}
+	// Last in key order, newest by submission.
+	running := seedProfileTask(t, r, "console:zz-running", "task-zz-running", "", consoleBackend, time.Second)
+	publishProfileStatus(t, r, running, "task-zz-running", lib.StateWorking, false)
+	n, err := r.g.profileOutstanding(ctx, "cluster", "task-new", false, 1)
+	if err != nil || n != 1 {
+		t.Fatalf("outstanding = %d, %v; want 1 from the newest entry, read first", n, err)
+	}
+}
+
+// A line edit that fails takes the mark off again, so the waiting notice
+// isn't kept off a line that never got the at-limit notice.
+func TestAFailedAtLimitEditTakesItsMarkOff(t *testing.T) {
+	t.Parallel()
+	r := startRig(t)
+	ctx := context.Background()
+	running := seedProfileTask(t, r, "console:fail/running", "task-running", "msg-running", consoleBackend, time.Minute)
+	publishProfileStatus(t, r, running, "task-running", lib.StateWorking, false)
+	seedProfileTask(t, r, "console:fail/new", "task-new", "msg-new", consoleBackend, 0)
+	r.adapter.mu.Lock()
+	r.adapter.failEdits = 1
+	r.adapter.mu.Unlock()
+	r.g.noticeProfileFull("console:fail/new", "task-new", "cluster", false, 1)
+	rec, _ := r.g.reg.Get(ctx, "console:fail/new")
+	if !rec.ActiveTask.ProfileFullAt.IsZero() {
+		t.Fatal("the mark stayed after the edit failed, so the waiting notice would skip this line")
+	}
+}
+
+// A profile turn whose submission never reached the bus is over: its entry
+// is marked ended, so the at-limit count doesn't take it for a request
+// waiting ahead of the next one.
+func TestAProfileTurnThatNeverReachedTheBusIsNotCounted(t *testing.T) {
+	t.Parallel()
+	r := startProfileRigWithLogs(t)
+	ctx := context.Background()
+	r.g.profiles.put("chat", &lib.AgentCard{Name: "chat", Concurrency: 1})
+	closeProfileSubmissions(t, r.url)
+	conv := "console:tab-nobus"
+	turn := profileTurn(conv, "chat", nil)
+	turn.Backend, turn.AuthorID = consoleBackend, consoleAuthor
+	r.adapter.inbox <- turn
+	waitFor(t, "the publish failure", loggedContaining(r, "task publish failed"))
+	// The turn's last write carries the mark; waiting on the mark itself,
+	// not on the entry's first appearance, doesn't race that write.
+	waitForRecord(t, r, conv, "the failed turn's entry marked ended", func(rec *SessionRecord) bool {
+		return len(rec.Tasks) > 0 && rec.Tasks[len(rec.Tasks)-1].TerminalObserved
+	})
+	if n, err := r.g.profileOutstanding(ctx, "chat", "task-next", false, 1); err != nil || n != 0 {
+		t.Fatalf("outstanding = %d, %v; want 0", n, err)
+	}
+}
+
+// heldChildRecord is a single delegated child of the cutoff rig's profile,
+// on conv, its line msgID, submitted age ago, with nothing on its stream.
+func heldChildRecord(conv, taskID, msgID string, age time.Duration) *SessionRecord {
+	parent := "parent-" + taskID
+	return &SessionRecord{
+		Key: conv, ContextID: "ctx-" + taskID, Kind: "group", LastActivity: time.Now().UTC(),
+		BusSession: "chat-otter-1", Addressee: "chat-otter-1",
+		ActiveTask: &ActiveTask{TaskID: taskID, CorrelationID: "corr-" + taskID,
+			Ask: "check the cluster", SubmittedAt: time.Now().Add(-age), StatusMsgID: msgID,
+			LineNote: fmt.Sprintf(delegatedProfileLineNote, cutoffProfileAddressee)},
+		Tasks: []TaskRef{
+			{ID: parent, Addressee: "chat-otter-1", Requester: &TaskRequester{Backend: "discord", Subject: "s"}},
+			{ID: taskID, Addressee: cutoffProfileAddressee, Tier: "read", Role: taskRoleChild, ParentTaskID: parent,
+				CorrelationID: "corr-" + taskID, StartedAt: time.Now().Add(-age).UTC()},
+		},
+	}
+}
+
+// All three queue notices on one delegated child's line, in the agreed
+// order (hold, then at-limit, then waiting): the at-limit notice lands
+// first, the dispatcher's hold notice replaces it, neither the at-limit
+// check nor the waiting scan puts its own back, and at the grace the line
+// is closed in place with no separate post.
+func TestTheThreeQueueNoticesShareOneLine(t *testing.T) {
+	t.Parallel()
+	r := startCutoffRig(t, time.Now().Add(-time.Minute))
+	ctx := context.Background()
+	r.g.profiles.put(cutoffProfileAddressee, &lib.AgentCard{Name: cutoffProfileAddressee, Concurrency: 1})
+	conv, task, line := "discord:g1/three-notices", "task-three-notices", "line-three-notices"
+	r.putRecord(t, heldChildRecord(conv, task, line, waitingNoticeAfter+10*time.Second))
+	r.putRecord(t, heldChildRecord("discord:g1/three-notices-other", "task-three-other", "line-other", time.Second))
+	r.g.mu.Lock()
+	r.g.relays[task] = &relayState{}
+	r.g.mu.Unlock()
+	last := func() string {
+		edits := r.adapter.editsOf(line)
+		if len(edits) == 0 {
+			return ""
+		}
+		return edits[len(edits)-1]
+	}
+
+	r.g.noticeProfileFull(conv, task, cutoffProfileAddressee, true, 1)
+	if got := last(); got != profileFullNotice(cutoffProfileAddressee, 1) {
+		t.Fatalf("line = %q, want the at-limit notice first", got)
+	}
+	relayOne(r, conv, lib.ProfileSupervisorSubject(cutoffProfileAddressee, task), holdNotice(t, task), 951)
+	waitFor(t, "the hold notice replacing the at-limit notice", func() bool {
+		return strings.HasPrefix(last(), "⏳ "+holdNoticeText)
+	})
+	held := len(r.adapter.editsOf(line))
+
+	r.g.noticeProfileFull(conv, task, cutoffProfileAddressee, true, 1)
+	r.g.reapOnce(ctx) // the waiting pass
+	if n := len(r.adapter.editsOf(line)); n != held {
+		t.Fatalf("the at-limit check or the waiting scan edited the held line again: %q", r.adapter.editsOf(line)[held:])
+	}
+
+	rec, err := r.g.reg.Get(ctx, conv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.ActiveTask.SubmittedAt = time.Now().Add(-(r.g.cfg.FirstEventGrace + time.Minute))
+	if err := r.g.reg.Put(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	r.g.reapOnce(ctx) // the grace
+	if got := last(); strings.Contains(got, "⏳") || !strings.Contains(got, "**didn't start**") {
+		t.Fatalf("the line at the grace = %q, want it closed in place", got)
+	}
+	if posts := noticePosts(r.adapter, task); len(posts) != 0 {
+		t.Fatalf("the grace posted the never-started notice beside the closed line: %q", posts)
+	}
+}

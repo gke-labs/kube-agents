@@ -468,6 +468,11 @@ class FakeSessionKV:
         self.fail_next = None
         self.refuse_namespaces = set()
         self.file_cards = True
+        # Updates on open episodes (#8868), and the objects the server folds
+        # into an open event incident (all of a record's: answered "folded").
+        self.updates = []
+        self.update_status = stall_watch.UPDATED_STATUS
+        self.fold_objects = set()
 
     def __call__(self, path, body=None, method=""):
         self.calls.append((path, body, method))
@@ -475,7 +480,7 @@ class FakeSessionKV:
             exc, self.fail_next = self.fail_next, None
             raise exc
         if path == stall_watch.HEALTHZ_PATH:
-            kinds = ["k8s-event", "gitops-drift"] + ([stall_watch.INJECT_KIND] if self.advertise else [])
+            kinds = ["k8s-event", "gitops-drift"] + ([stall_watch.INJECT_KIND, stall_watch.UPDATE_KIND] if self.advertise else [])
             return {"status": "ok", "inject_kinds": kinds}
         if path == stall_watch.SESSIONS_PATH and method == "POST":
             self.sessions += 1
@@ -485,6 +490,11 @@ class FakeSessionKV:
             payload = json.loads(body["message"])
             if payload["namespace"] in self.refuse_namespaces:
                 raise stall_watch.urllib.error.HTTPError(path, stall_watch.HTTP_BAD_REQUEST, "Bad Request", {}, None)
+            if payload.get("kind") == stall_watch.UPDATE_KIND:
+                self.updates.append({**payload, "session": session_id})
+                return {"status": self.update_status}
+            if self.status == stall_watch.INJECTED_STATUS and {o["object"] for o in payload["objects"]} <= self.fold_objects:
+                return {"status": stall_watch.FOLDED_STATUS}
             if self.status == stall_watch.INJECTED_STATUS:
                 self.alerts.append({**payload, "session": session_id})
                 if self.file_cards:
@@ -636,7 +646,9 @@ class Alerts(Base):
         self.assertIn("Deployment/cart-api", self.board.cards[tid]["comments"][0])
         self.assertEqual(self.episode(f"{cid('c')}/checkout")["card"], tid)
 
-    def test_objects_held_for_a_card_finished_before_they_reach_it_get_a_new_alert(self):
+    def test_objects_held_for_a_card_finished_before_they_reach_it_are_a_line_in_the_alerts_thread(self):
+        # #8868: a triage card finishes in minutes; the namespace's alert still
+        # stands, so the held objects are an update in its thread, not a second alert.
         self.kv.file_cards = False
         self.run_tick({"c": {"checkout": [DEPLOYMENT_ROW]}})
         other = finding("checkout", "Deployment/cart-api", "generation-lag", "generation 2 observed 1")
@@ -644,11 +656,13 @@ class Alerts(Base):
         tid = self.board.file(self.kv.alerts[0]["session"], self.kv.alerts[0])
         self.board.cards[tid]["status"] = "done"
         self.run_tick({"c": {"checkout": [DEPLOYMENT_ROW, other]}})
-        self.assertEqual(self.board.cards[tid]["comments"], [], "a finished card is not told about objects nobody will triage")
-        self.assertEqual(len(self.last_alerts), 1)
-        self.assertEqual(sorted(o["object"] for o in self.last_alerts[0]["objects"]), ["Deployment/cart-api", "Deployment/checkout-api"])
+        self.assertEqual(len(self.kv.alerts), 1, "no second alert inside the episode")
+        self.assertEqual([[o["object"] for o in u["objects"]] for u in self.kv.updates], [["Deployment/cart-api"]])
+        self.assertEqual(self.kv.updates[0]["session"], self.kv.alerts[0]["session"], "the update goes to the alert's own session")
+        self.run_tick({"c": {"checkout": [DEPLOYMENT_ROW, other]}})
+        self.assertEqual(len(self.kv.updates), 1, "an object is said once")
 
-    def test_a_finished_card_on_an_unread_tick_waits_for_a_read_tick_to_re_alert(self):
+    def test_a_finished_card_on_an_unread_tick_waits_for_a_read_tick_to_update(self):
         self.kv.file_cards = False
         self.run_tick({"c": {"checkout": [DEPLOYMENT_ROW]}})
         other = finding("checkout", "Deployment/cart-api", "generation-lag", "generation 2 observed 1")
@@ -656,10 +670,10 @@ class Alerts(Base):
         tid = self.board.file(self.kv.alerts[0]["session"], self.kv.alerts[0])
         self.board.cards[tid]["status"] = "done"
         self.run_tick({"c": TIMEOUT})
-        self.assertEqual(len(self.kv.alerts), 1, "nothing is raised for a namespace this tick did not read")
+        self.assertEqual((len(self.kv.alerts), len(self.kv.updates)), (1, 0), "nothing is said for a namespace this tick did not read")
         self.assertIn(f"{cid('c')}/checkout", self.ledger()[stall_watch.EPISODES_KEY])
         self.run_tick({"c": {"checkout": [DEPLOYMENT_ROW, other]}})
-        self.assertEqual(len(self.kv.alerts), 2)
+        self.assertEqual((len(self.kv.alerts), len(self.kv.updates)), (1, 1))
 
     def test_an_alert_whose_card_never_came_clears_with_a_line_and_no_card(self):
         self.kv.file_cards = False
@@ -803,24 +817,125 @@ class Alerts(Base):
         self.assertIn("Deployment/cart-api", card["comments"][0])
         self.assertIn("Deployment/cart-api", self.episode(f"{cid('c')}/checkout")["objects"])
 
-    def test_a_new_object_after_the_agent_completed_the_card_raises_a_new_alert(self):
-        self.run_tick({"c": {"checkout": [DEPLOYMENT_ROW]}})
+    def test_a_new_object_after_the_agent_completed_the_card_is_an_update_inside_the_episode(self):
+        self.run_tick({"c": {"checkout": [DEPLOYMENT_ROW]}}, now="2026-10-02T12:00:00+00:00")
         self.board.cards[self.card_of("checkout")]["status"] = "done"
         other = finding("checkout", "Deployment/cart-api", "generation-lag", "generation 2 observed 1")
-        self.run_tick({"c": {"checkout": [DEPLOYMENT_ROW, other]}})
-        self.assertEqual(len(self.last_alerts), 1)
-        self.assertEqual(len(self.kv.alerts), 2)
-        self.assertEqual(sorted(o["object"] for o in self.last_alerts[0]["objects"]), ["Deployment/cart-api", "Deployment/checkout-api"], "the new alert carries every object the scope holds")
+        self.run_tick({"c": {"checkout": [DEPLOYMENT_ROW, other]}}, now="2026-10-02T12:30:00+00:00")
+        self.assertEqual(len(self.kv.alerts), 1)
+        self.assertEqual([[o["object"] for o in u["objects"]] for u in self.kv.updates], [["Deployment/cart-api"]])
 
-    def test_a_refused_alert_after_a_completed_card_is_raised_once_the_server_answers(self):
+    def test_past_a_day_a_new_object_raises_a_fresh_alert_naming_everything_still_stalled(self):
+        # The episode's cap (#8868): a stall that never clears doesn't make every
+        # later stall in its namespace a quiet line forever.
+        self.run_tick({"c": {"checkout": [DEPLOYMENT_ROW]}}, now="2026-10-02T12:00:00+00:00")
+        self.board.cards[self.card_of("checkout")]["status"] = "done"
+        other = finding("checkout", "Deployment/cart-api", "generation-lag", "generation 2 observed 1")
+        self.run_tick({"c": {"checkout": [DEPLOYMENT_ROW, other]}}, now="2026-10-03T12:00:01+00:00")
+        self.assertEqual(len(self.kv.updates), 0)
+        self.assertEqual(len(self.kv.alerts), 2)
+        self.assertEqual(sorted(o["object"] for o in self.last_alerts[0]["objects"]), ["Deployment/cart-api", "Deployment/checkout-api"], "the fresh alert carries every object the scope holds")
+
+    def test_an_update_the_server_did_not_take_is_tried_again(self):
+        self.run_tick({"c": {"checkout": [DEPLOYMENT_ROW]}}, now="2026-10-02T12:00:00+00:00")
+        self.board.cards[self.card_of("checkout")]["status"] = "done"
+        other = finding("checkout", "Deployment/cart-api", "generation-lag", "generation 2 observed 1")
+        self.kv.update_status = "unrouted"
+        self.run_tick({"c": {"checkout": [DEPLOYMENT_ROW, other]}}, now="2026-10-02T12:30:00+00:00")
+        self.kv.update_status = stall_watch.UPDATED_STATUS
+        self.run_tick({"c": {"checkout": [DEPLOYMENT_ROW, other]}}, now="2026-10-02T13:00:00+00:00")
+        self.assertEqual(len(self.kv.updates), 2)
+        self.assertEqual(len(self.kv.alerts), 1)
+
+    def test_a_record_the_server_folded_opens_an_episode_with_no_card_and_no_re_alert(self):
+        self.kv.fold_objects = {"Deployment/checkout-api"}
+        for minute in ("00", "30"):
+            self.run_tick({"c": {"checkout": [DEPLOYMENT_ROW]}}, now=f"2026-10-02T12:{minute}:00+00:00")
+        self.run_tick({"c": {"checkout": [DEPLOYMENT_ROW]}}, now="2026-10-02T14:00:00+00:00")
+        self.assertEqual(self.kv.alerts, [])
+        episode = self.ledger()[stall_watch.EPISODES_KEY][f"{cid('c')}/checkout"]
+        self.assertTrue(episode[stall_watch.FOLDED_KEY])
+        injects = [c for c in self.kv.calls if c[0].endswith(stall_watch.INJECT_SUFFIX)]
+        self.assertEqual(len(injects), 1, "a folded episode waits for no card and is not raised again")
+
+    def test_a_new_object_in_a_folded_episode_refused_once_is_tried_again(self):
+        # The object is pending, not lost, when its first attempt isn't sent.
+        self.kv.fold_objects = {"Deployment/checkout-api"}
+        self.run_tick({"c": {"checkout": [DEPLOYMENT_ROW]}}, now="2026-10-02T12:00:00+00:00")
+        other = finding("checkout", "Deployment/cart-api", "generation-lag", "generation 2 observed 1")
+        fleet = {"c": {"checkout": [DEPLOYMENT_ROW, other]}}
+        self.kv.fail_next = stall_watch.urllib.error.URLError("connection refused")
+        self.run_tick(fleet, now="2026-10-02T12:30:00+00:00")
+        self.assertEqual(self.kv.alerts, [])
+        self.run_tick(fleet, now="2026-10-02T13:00:00+00:00")
+        self.assertEqual(len(self.kv.alerts), 1)
+
+    def test_a_folded_episode_sends_only_the_objects_that_joined(self):
+        self.kv.fold_objects = {"Deployment/checkout-api"}
+        self.run_tick({"c": {"checkout": [DEPLOYMENT_ROW]}}, now="2026-10-02T12:00:00+00:00")
+        other = finding("checkout", "Deployment/cart-api", "generation-lag", "generation 2 observed 1")
+        self.run_tick({"c": {"checkout": [DEPLOYMENT_ROW, other]}}, now="2026-10-02T12:30:00+00:00")
+        self.assertEqual([o["object"] for o in self.kv.alerts[0]["objects"]], ["Deployment/cart-api"],
+                         "the folded object isn't sent again, so its incident's thread isn't told twice")
+
+    def test_a_folded_episode_past_a_day_sends_the_whole_namespace_again(self):
+        self.kv.fold_objects = {"Deployment/checkout-api"}
+        self.run_tick({"c": {"checkout": [DEPLOYMENT_ROW]}}, now="2026-10-02T12:00:00+00:00")
+        self.kv.fold_objects = set()
+        self.run_tick({"c": {"checkout": [DEPLOYMENT_ROW]}}, now="2026-10-03T12:00:01+00:00")
+        self.assertEqual(len(self.kv.alerts), 1, "past the cap the stall is alerted, its incident long closed")
+
+    def test_a_folded_episode_clears_without_a_line(self):
+        self.kv.fold_objects = {"Deployment/checkout-api"}
+        self.run_tick({"c": {"checkout": [DEADLINE_ROW]}}, now="2026-10-02T12:00:00+00:00")
+        lines, _ = self.run_tick({"c": {"checkout": []}}, now="2026-10-02T12:30:00+00:00")
+        self.assertEqual(self.cleared(lines), [], "nothing was announced, so the clear isn't news")
+        self.assertEqual(self.ledger()[stall_watch.EPISODES_KEY], {})
+
+    def test_an_update_waits_for_a_server_that_advertises_the_kind(self):
+        self.run_tick({"c": {"checkout": [DEPLOYMENT_ROW]}}, now="2026-10-02T12:00:00+00:00")
+        self.board.cards[self.card_of("checkout")]["status"] = "done"
+        other = finding("checkout", "Deployment/cart-api", "generation-lag", "generation 2 observed 1")
+        fleet = {"c": {"checkout": [DEPLOYMENT_ROW, other]}}
+        with patch.object(stall_watch, "healthz_kinds", return_value=["k8s-event", stall_watch.INJECT_KIND]):
+            self.run_tick(fleet, now="2026-10-02T12:30:00+00:00")
+        self.assertEqual(self.kv.updates, [])
+        self.run_tick(fleet, now="2026-10-02T13:00:00+00:00")
+        self.assertEqual(len(self.kv.updates), 1)
+
+    def test_a_dry_run_reports_what_a_tick_does_for_a_folded_episode(self):
+        self.kv.fold_objects = {"Deployment/checkout-api"}
+        self.run_tick({"c": {"checkout": [DEPLOYMENT_ROW]}}, now="2026-10-02T12:00:00+00:00")
+        lines, _ = self.run_tick({"c": {"checkout": [DEPLOYMENT_ROW]}}, now="2026-10-02T12:30:00+00:00", dry_run=True)
+        self.assertFalse([l for l in lines if "folded episode" in l], "inside its day with nothing new, a folded episode does nothing")
+        other = finding("checkout", "Deployment/cart-api", "generation-lag", "generation 2 observed 1")
+        lines, _ = self.run_tick({"c": {"checkout": [DEPLOYMENT_ROW, other]}}, now="2026-10-02T12:30:00+00:00", dry_run=True)
+        (joined,) = [l for l in lines if "folded episode" in l]
+        self.assertIn("Deployment/cart-api", joined)
+        self.assertNotIn("Deployment/checkout-api", joined)
+        lines, _ = self.run_tick({"c": {"checkout": [DEPLOYMENT_ROW]}}, now="2026-10-03T12:00:01+00:00", dry_run=True)
+        (whole,) = [l for l in lines if "folded episode" in l]
+        self.assertIn("past its day", whole)
+        self.assertIn("Deployment/checkout-api", whole)
+        self.assertEqual(self.kv.alerts, [], "a dry run sends nothing")
+
+    def test_a_new_object_in_a_folded_episode_goes_to_the_server_again(self):
+        self.kv.fold_objects = {"Deployment/checkout-api"}
+        self.run_tick({"c": {"checkout": [DEPLOYMENT_ROW]}}, now="2026-10-02T12:00:00+00:00")
+        other = finding("checkout", "Deployment/cart-api", "generation-lag", "generation 2 observed 1")
+        self.run_tick({"c": {"checkout": [DEPLOYMENT_ROW, other]}}, now="2026-10-02T12:30:00+00:00")
+        self.assertEqual(len(self.kv.alerts), 1, "the server alerts what no open incident covers")
+        self.assertNotIn(stall_watch.FOLDED_KEY, self.ledger()[stall_watch.EPISODES_KEY][f"{cid('c')}/checkout"])
+
+    def test_a_refused_update_after_a_completed_card_is_sent_once_the_server_answers(self):
         self.run_tick({"c": {"checkout": [DEPLOYMENT_ROW]}})
         self.board.cards[self.card_of("checkout")]["status"] = "done"
         fleet = {"c": {"checkout": [DEPLOYMENT_ROW, finding("checkout", "Deployment/cart-api", "generation-lag", "generation 2 observed 1")]}}
         self.kv.fail_next = stall_watch.urllib.error.URLError("connection refused")
         self.run_tick(fleet)
-        self.assertEqual(len(self.kv.alerts), 1)
+        self.assertEqual((len(self.kv.alerts), len(self.kv.updates)), (1, 0))
         self.run_tick(fleet)
-        self.assertEqual(len(self.kv.alerts), 2, "the kept episode's held objects make the scope a candidate again")
+        self.assertEqual((len(self.kv.alerts), len(self.kv.updates)), (1, 1), "the kept episode's held objects are said once the server answers")
 
     def test_a_refused_alert_after_a_completed_card_still_says_cleared(self):
         self.run_tick({"c": {"checkout": [DEADLINE_ROW]}})

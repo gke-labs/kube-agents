@@ -461,6 +461,41 @@ func TestFileIdentitiesFollowAVolumeSymlinkSwap(t *testing.T) {
 	}
 }
 
+// A pinned replica that starts on a file other than its pin's has no map to narrow, so it
+// refuses the file, and every worker, until the file holds the pinned map or a pod with the
+// new pin replaces it (#8512). The pin is rendered only in rollout fallback, where each map
+// change rolls the proxy, so the window is a pod of the old ReplicaSet started mid-roll.
+// Nothing is admitted that the operator's map doesn't name.
+func TestAPinnedReplicaStartedOnANarrowedFileAdmitsNoWorker(t *testing.T) {
+	pinned := entryFor(testWorker, testSecondUser)
+	path := identityFile(t, entryFor(testWorker))
+	f := NewPinnedFileIdentities(path, generationOf(pinned), time.Hour, slog.New(slog.DiscardHandler))
+	for _, user := range []string{testWorker, testSecondUser} {
+		if _, worker, _ := f.Live().lookup(user); worker {
+			t.Errorf("%s is a worker on a replica that loaded no map", user)
+		}
+		if f.Callers().Has(user) {
+			t.Errorf("%s is a caller on a replica that loaded no map", user)
+		}
+	}
+	if gens, failures := gateMetrics(t, f); !slices.Equal(gens, []string{""}) || failures != 1 {
+		t.Errorf("metrics: generations %v failures %v, want no map loaded and 1", gens, failures)
+	}
+	// The pinned map, once the file holds it, loads as at any start.
+	writeIdentityFile(t, path, pinned)
+	f.check()
+	if _, worker, _ := f.Live().lookup(testSecondUser); !worker {
+		t.Error("the pinned map, written to the file, is not loaded")
+	}
+
+	// A file that names no worker narrows any map, the empty one included, so it loads.
+	empty := identityFile(t, "{}")
+	g := NewPinnedFileIdentities(empty, generationOf(pinned), time.Hour, slog.New(slog.DiscardHandler))
+	if got := g.Live().Generation(); got != generationOf("{}") {
+		t.Errorf("generation = %q, want the empty map's: a file with no worker loads past the pin", got)
+	}
+}
+
 // With a pin, only a file with that SHA-256 loads: one edited in place of the operator's is
 // a bad file, which keeps the map the gate runs with and is counted, and the operator's own
 // map loads when it is written back.

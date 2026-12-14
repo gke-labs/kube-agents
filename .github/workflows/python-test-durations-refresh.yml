@@ -1,8 +1,8 @@
 name: Refresh Python Test Durations
 
 # Re-records scripts/python_test_durations.tsv, the file python-tests.yml splits
-# the Python test sweep into shards by, and opens an issue that holds the new
-# file when the new durations move the slowest shard past the margin. It runs each week and
+# the Python test sweep into shards by, and opens an issue that names the new
+# file's artifact when the new durations move the slowest shard past the margin. It runs each week and
 # when a person starts it. Without it a person
 # refreshes the file by hand, and nothing shows when the file is stale.
 #
@@ -20,7 +20,8 @@ name: Refresh Python Test Durations
 #               scripts/open_python_test_durations_issue.sh, which takes the one
 #               file from a directory outside the checkout, checks it line by
 #               line, asks the same question again, and opens or rewrites one
-#               issue that holds the file, assigned to the contributor robot.
+#               issue that names this run's artifact and the file's SHA-256,
+#               assigned to the contributor robot.
 #
 # The workflow pushes nothing and mints no App token. The assignee opens the
 # pull request, which goes through review and the merge queue like any other.
@@ -123,7 +124,7 @@ jobs:
           name: python-test-durations
           path: scripts/python_test_durations.tsv
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 30
 
   open-issue:
     name: Open the Durations Issue
@@ -164,6 +165,8 @@ jobs:
           # and nothing else. The script hands it to `gh` alone.
           GH_TOKEN: ${{ github.token }}
           WORKFLOW_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          # The issue names this run's artifact by the id, for the assignee to read.
+          WORKFLOW_RUN_ID: ${{ github.run_id }}
           ARTIFACT_DIR: ${{ runner.temp }}/python-test-durations
           # The workers the record job's comparison predicted for, so both
           # jobs ask about one number whatever this runner has; make reads it

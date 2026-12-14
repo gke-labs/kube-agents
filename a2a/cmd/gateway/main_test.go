@@ -957,6 +957,9 @@ func TestTheChatNotifyRouteArmsWithConversations(t *testing.T) {
 			if n != nil && !n.ServesConversations() {
 				t.Fatal("the route armed without the gateway's conversations: every card report would be refused")
 			}
+			if n != nil && !n.TakesDestinations() {
+				t.Fatal("the route armed without the platform's destination check: every report to a schedule's destination would fail")
+			}
 		})
 	}
 }

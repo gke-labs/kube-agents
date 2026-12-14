@@ -259,8 +259,9 @@ trigger. The readers accept it; resolving it against a profile allowlist, and wr
 changes. Only that tier carries one, and a hop carries it unchanged, as it does `profile`. A
 `read` profile grant may instead bind a `childScript` (#8282): the one entry of the child profile's
 `spec.scripts` a script child may run. It never sits beside a `trigger` or `interactive`, and a hop
-carries it unchanged. A delegation's child is a fresh root, so it never inherits one; nothing mints
-it yet. The
+carries it unchanged. A delegation's child is a fresh root, so it never inherits one. The gateway
+mints it only on a script child that a scheduled script run asks for, naming a script the
+child profile's card lists, and writes the same script into the child's authority block. The
 dispatcher asks the verb `profile.run` with request fields of its own: `profile`, `tier`, an
 optional `trigger` (the one the submission claims) and the run claims the submission's
 `authority.runClaims` names (`requester`, `interactive`, `scheduledRun`, #4685 Track 7; the gateway
@@ -277,7 +278,7 @@ must also be the grant's scope exactly, so that a cluster's grant gives a task n
 the grant itself does not name. The verifier also reads an
 optional `childScript` request field, which the dispatcher sends only from a child submission's
 authority block. It must equal the grant's the same way, with no downgrade, so a grant binding a
-child script is refused until something writes that block key. A permit that compared a named child script says so
+child script is refused unless the block names the same script. A permit that compared a named child script says so
 (`childScriptChecked`), and a caller puts the script on a credential only then, since a verifier
 from before the claim permits without comparing it. It answers
 yes or no, and on a
@@ -438,9 +439,10 @@ One consequence for anyone reading the store afterwards. A pin protects the _ver
 for a specific revision and gets what the referrer intended or nothing. It does not protect a reader
 who asks for a key and takes the latest value, and that is how an audit tool would naturally be
 written. At the bucket's default of one revision per key the two agree, because an overwrite
-discards what it replaced and the pin then dangles. Raise history above one and they diverge: the
-pin still resolves to the intended content while the latest value at that key is whatever was
-written last. **So audit reads follow the pins, by revision, rather than reading keys** -- which is
+discards what it replaced and the pin then dangles. Raise history above one and they would diverge
+-- the pin resolving to the intended content while the latest value at that key is whatever was
+written last -- except that the verifier refuses every capability while the bucket keeps more than
+one value per key (see "Only a minter's write is an entry" below). **So audit reads follow the pins, by revision, rather than reading keys** -- which is
 also the only reading that reconstructs the chain as it was resolved.
 
 The cost is that a broker can still break its own descendants by deleting a link it wrote. That is
@@ -454,6 +456,36 @@ the connection stays open. The property §4 needs is intact -- the refusal comes
 not from application code we have to write -- but a denial test worded as "the connect is rejected"
 fails against a correctly configured server, and the natural repair is to weaken it to "the connect
 succeeds", which asserts nothing at all.
+
+### Only a minter's write is an entry
+
+Besides a minter's write, the bucket can receive messages the server writes from stream config: a
+source copies another stream's messages in, and can rename their subjects; a republish on any stream
+in the account publishes that stream's messages again on other subjects, and the bucket stores
+whatever lands on `$KV.cap.>`. A subject transform on the bucket itself rewrites subjects as they are stored; it leaves no header, so the config check below is what sees it.
+
+So the verifier accepts only a minter's write, and reports any such route:
+
+- **Per read.** It reads an entry by revision with its headers (`capability.NewStore`), and accepts
+  only one whose headers are those `Minter.Write` stores (`capability.MintedHeaders`). The server
+  stamps a sourced message with `Nats-Stream-Source`, and a republished one with `Nats-Stream`,
+  `Nats-Subject`, `Nats-Sequence` and `Nats-Last-Sequence`, so neither passes. A refused entry is a
+  refusal, as a missing one is. A stream that mirrors the bucket answers some of its direct gets
+  under its own name in `Nats-Stream`, and each of those is refused too.
+- **Per config.** Every 5 seconds it reads the bucket's config, and while a setting the
+  provisioning Job gives it is gone (deletes denied, new entries refused when full, its one subject,
+  one value per key, the byte floor, no subject transform, source, mirror or republish, not sealed) it refuses every
+  capability and reports unready. Both clear when the setting is back. Entries written from the last
+  clean check to the one that finds the settings back stay refused, since a subject transform
+  leaves no mark on them. That record is in memory, so a verifier that restarts loses it, and it
+  belongs to one bucket: a recreated bucket starts it again, and drift found in the new bucket covers
+  it from revision 1.
+- **Reported.** `A2ACapBucketHealthy` turns `False` with `UnprovisionedRoute` when the bus's stream
+  report shows the bucket sourcing, mirroring, rewriting subjects or republishing, or another stream republishing onto
+  its subjects or mirroring or sourcing from the bucket.
+
+An entry such a route writes over a minted one at the same key (the bucket keeps one value per key)
+is refused, and so are references to the minted one: that fails closed.
 
 ### The subject prefix does not prove entitlement
 

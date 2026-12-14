@@ -310,6 +310,14 @@ LIST_KINDS: dict[str, ListKind] = {
     "pods.metrics.k8s.io": ListKind("/apis/metrics.k8s.io/v1beta1/pods", "metrics.k8s.io/v1beta1", "PodMetrics"),
     "ingresses": ListKind("/apis/networking.k8s.io/v1/ingresses", "networking.k8s.io/v1", "Ingress"),
     "networkpolicies": ListKind("/apis/networking.k8s.io/v1/networkpolicies", "networking.k8s.io/v1", "NetworkPolicy"),
+    # Istio's ServiceEntries, each version by its own name: fleet-audit §2.19
+    # reads `v1` and falls back to `v1beta1` on a cluster older than Istio 1.22.
+    "serviceentries.v1.networking.istio.io": ListKind(
+        "/apis/networking.istio.io/v1/serviceentries", "networking.istio.io/v1", "ServiceEntry"
+    ),
+    "serviceentries.v1beta1.networking.istio.io": ListKind(
+        "/apis/networking.istio.io/v1beta1/serviceentries", "networking.istio.io/v1beta1", "ServiceEntry"
+    ),
     "poddisruptionbudgets": ListKind("/apis/policy/v1/poddisruptionbudgets", "policy/v1", "PodDisruptionBudget"),
     "clusterrolebindings": ListKind(
         "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings", "rbac.authorization.k8s.io/v1", "ClusterRoleBinding"

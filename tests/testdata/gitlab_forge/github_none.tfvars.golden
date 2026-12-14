@@ -56,9 +56,13 @@ platform_agent_storage_size = "50Gi"
 # (PLATFORM_AGENT_SIZING_PROFILE in install.env, default auto).
 platform_agent_sizing_profile = "auto"
 
-# Gateway redaction (LITELLM_REDACTION_* in install.env). The composition
-# renders nothing into the chart while enabled is false.
-litellm_redaction = { enabled = false }
+# Gateway redaction (LITELLM_REDACTION_* in install.env), on by default.
+# An unset ip_action leaves IP literals alone at the gateway, unless
+# enabled is set true, which keeps pseudonymising them.
+litellm_redaction = {
+  allow_cidrs = []
+  rules       = []
+}
 
 # The scoped service account pool (SCOPED_SA_POOL_ENABLED,
 # SCOPED_SA_POOL_MAX_ACCOUNTS in install.env): one reader service account per

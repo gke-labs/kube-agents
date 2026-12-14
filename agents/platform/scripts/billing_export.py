@@ -80,6 +80,8 @@ IN_FLIGHT_LIMIT = 2
 DAILY_TOTAL_TTL_S = 30.0
 JOB_LIST_PAGE_SIZE = 1000
 JOB_LIST_MAX_PAGES = 20
+# The key of a job list answer that names the locations BigQuery skipped.
+KEY_UNREACHABLE = "unreachable"
 
 # The job id, and what marks a job as this install's broker's.
 JOB_ID_PREFIX = "ka_billing_"
@@ -148,6 +150,10 @@ RULE_NOT_CONFIGURED = "gcp.api.bigquery.billing-export-not-configured"
 # The two roles the setting's identity needs, as the refusal names them.
 ROLE_JOBS = "the job role (bigquery.jobs.create) on the job project"
 MESSAGE_NO_ANSWER = "BigQuery did not answer the broker"
+MESSAGE_JOB_LIST_INCOMPLETE = (
+    "BigQuery's list of the broker's jobs skipped a location it could not reach, so the day's total is not known; "
+    "no job was created"
+)
 MESSAGE_NO_ANSWER_CANCELLED = (
     "BigQuery did not answer the broker while the query ran; the job was asked to stop and BigQuery may still bill it"
 )
@@ -170,6 +176,10 @@ class UpstreamFailure(Exception):
         self.timed_out = timed_out
         # Set once a job exists and the broker has asked BigQuery to stop it.
         self.cancel_requested = False
+
+
+class JobListIncomplete(UpstreamFailure):
+    """BigQuery answered the job list and said it skipped a location."""
 
 
 class JobListDenied(Exception):
@@ -551,6 +561,10 @@ class DailyTotal:
                 raise JobListDenied(answer)
             if answer.status != HTTPStatus.OK or not isinstance(answer.body, Mapping):
                 raise UpstreamFailure("BigQuery did not list the identity's jobs")
+            if answer.body.get(KEY_UNREACHABLE):
+                # A location BigQuery could not reach: its jobs are missing
+                # from the list, and a missing job reads as nothing billed.
+                raise JobListIncomplete("BigQuery could not list the jobs of every location")
             for job in answer.body.get("jobs") or []:
                 statistics = job.get("statistics") if isinstance(job, Mapping) else None
                 billed = (statistics.get("query") or {}).get("totalBytesBilled") if isinstance(statistics, Mapping) else None
@@ -625,6 +639,11 @@ class Runner:
                 f"BigQuery said: {_error_message(denied.answer.body) or 'permission denied'}",
                 steps,
                 job_id=job_id,
+            )
+        except JobListIncomplete:
+            steps.append("job list skipped a location")
+            return self._refused(
+                HTTPStatus.BAD_GATEWAY, CODE_UPSTREAM, MESSAGE_JOB_LIST_INCOMPLETE, steps, job_id=job_id
             )
         except UpstreamFailure as failure:
             status = HTTPStatus.GATEWAY_TIMEOUT if failure.timed_out else HTTPStatus.BAD_GATEWAY

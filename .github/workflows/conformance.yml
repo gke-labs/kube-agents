@@ -27,15 +27,22 @@ name: Conformance
 #   * an *unexpected success* — a recorded known violation has been fixed.
 #     Delete its @known_violation decorator and its precondition test.
 
+# `merge_group` is here so the job reports on the merge queue's own commit. A
+# required check whose workflow lacks the trigger never reports there, and the
+# queue holds every group until its status-check timeout, so the trigger lands
+# before the `main-merge-queue` ruleset requires `Security invariants`.
+# `tests/test_merge_group_triggers.py` holds the trigger and the job timeout.
 on:
   pull_request:
+  merge_group:
+    branches: [main]
   push:
     branches: [main]
   workflow_dispatch:
 
 # One run per pull request, newest wins: a second push cancels the first push's
-# queued or running suite instead of queueing behind it. Push and dispatch runs
-# fall back to the run id, so none of those is ever cancelled.
+# queued or running suite instead of queueing behind it. Push, merge-queue and
+# dispatch runs fall back to the run id, so none of those is ever cancelled.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -47,6 +54,11 @@ jobs:
   conformance:
     name: Security invariants
     runs-on: ubuntu-latest
+    # The job ran for 14 to 40 seconds in 130 successful runs sampled on
+    # 2026-12-11 (execution time, not the wait for a runner). Five minutes
+    # leaves room for a slow setup or download step. A hung job at the front
+    # of the queue holds every merge.
+    timeout-minutes: 5
 
     steps:
       - name: Checkout code
@@ -57,10 +69,10 @@ jobs:
         with:
           python-version-file: ".agent-python-version"
 
-      # PyYAML; cryptography from the hashed lock
-      # tests/conformance/requirements.txt, because the harness imports the task
-      # credential verifier, which needs it, so each module of the suite needs
-      # it; and helm for the one test that renders the chart (C5's operator
+      # PyYAML and cryptography from the hashed lock
+      # tests/conformance/requirements.txt (the harness imports the task
+      # credential verifier, which needs cryptography, so each module needs
+      # it); and helm for the one test that renders the chart (C5's operator
       # grant reads `helm template`, because a text read of the template drops
       # the lines that render the Role once per namespace). The suite reads
       # rendered manifests and chart templates as object sets rather than
@@ -72,7 +84,6 @@ jobs:
           version: v4.2.3
       - name: Install dependencies
         run: |
-          python -m pip install --disable-pip-version-check pyyaml
           python -m pip install --disable-pip-version-check --require-hashes --only-binary :all: \
             -r tests/conformance/requirements.txt
 

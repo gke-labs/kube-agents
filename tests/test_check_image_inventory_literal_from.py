@@ -47,6 +47,7 @@ _CALL_SITES = (
     "check_literal_from debian a2a/Dockerfile.persona-tse . /files/",
     "check_literal_from debian a2a/Dockerfile.persona-fleet-audit . /files/",
     "check_literal_from debian a2a/Dockerfile.persona-helpers . /files/",
+    "check_literal_from debian a2a/Dockerfile.persona-helpers-cluster . /files/",
     "check_literal_from debian a2a/Dockerfile.persona-project-planner . /files/",
 )
 

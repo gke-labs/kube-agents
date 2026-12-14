@@ -165,6 +165,11 @@ const (
 	// teamsBotFrameworkDomain is the domain under which Microsoft's other
 	// Bot Framework hosts live.
 	teamsBotFrameworkDomain = ".botframework.com"
+	// teamsServiceHostIPLiteralPrefix and teamsServiceHostRefusedChars
+	// refuse an IP literal as the service host: it is not a name under
+	// teamsBotFrameworkDomain, even when its zone or its text ends with it.
+	teamsServiceHostIPLiteralPrefix = "["
+	teamsServiceHostRefusedChars    = ":%["
 )
 
 // teamsBotFrameworkHosts are the Bot Framework hosts a reply may be sent to;
@@ -456,13 +461,17 @@ func teamsConversationFromID(conversation string) string {
 }
 
 // teamsServiceURLAllowed reports an https URL on an official Bot Framework
-// host: the one place a reply, and the bot's token with it, may be sent.
+// host: the one place a reply, and the bot's token with it, may be sent. An
+// IP literal is refused.
 func teamsServiceURLAllowed(raw string) bool {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || u.Scheme != "https" || u.Host == "" || u.RawQuery != "" || u.Fragment != "" {
 		return false
 	}
 	host := strings.ToLower(u.Hostname())
+	if strings.HasPrefix(u.Host, teamsServiceHostIPLiteralPrefix) || strings.ContainsAny(host, teamsServiceHostRefusedChars) {
+		return false
+	}
 	for _, known := range teamsBotFrameworkHosts {
 		if host == known {
 			return true

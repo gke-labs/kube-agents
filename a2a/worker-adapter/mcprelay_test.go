@@ -229,6 +229,62 @@ func TestTheRelaySendsNoReportCredential(t *testing.T) {
 	}
 }
 
+// A claims-only credential names no target either. The relay sends it to the
+// schedule server alone, where the broker carries its requester and
+// interactive claims to the schedule tool, and withholds it from every other
+// server as before. A report credential still goes to none of them, the
+// schedule server included: the broker admits it on the audit-report routes
+// alone.
+func TestTheRelaySendsAClaimsOnlyCredentialToTheScheduleServerAlone(t *testing.T) {
+	requester := map[string]string{"backend": "slack", "subject": "hmac:0123456789abcdef0123456789abcdef"}
+	claimsOnly := jwtShaped(t, map[string]any{"type": "task", "tier": "read", "requester": requester, "interactive": true})
+	report := jwtShaped(t, map[string]any{"type": "task", "tier": "unattended", "trigger": map[string]string{"name": "t"}})
+	// Neither is claims-only: no interactive, or a trigger beside it.
+	noInteractive := jwtShaped(t, map[string]any{"type": "task", "tier": "read", "requester": requester})
+	triggered := jwtShaped(t, map[string]any{"type": "task", "tier": "read", "requester": requester, "interactive": true,
+		"trigger": map[string]string{"name": "t"}})
+	// A repository-read credential is not claims-only, whatever else it
+	// carries: repo_read wins, as in credential_proxy_client.
+	repoRead := jwtShaped(t, map[string]any{"type": "task", "tier": "read", "requester": requester, "interactive": true,
+		"repo_read": true})
+	targeted := jwtShaped(t, map[string]any{"type": "task", "target": map[string]string{"cluster": "c"}})
+	for _, tc := range []struct {
+		name, server, token, want string
+	}{
+		{"claims-only to schedule", "schedule", claimsOnly, claimsOnly},
+		{"claims-only to developer_knowledge", "developer_knowledge", claimsOnly, ""},
+		{"claims-only to a look-alike server", "schedules", claimsOnly, ""},
+		{"claims-only to another look-alike server", "schedule_x", claimsOnly, ""},
+		{"report to schedule", "schedule", report, ""},
+		{"report to developer_knowledge", "developer_knowledge", report, ""},
+		{"requester without interactive to schedule", "schedule", noInteractive, ""},
+		{"interactive with a trigger to schedule", "schedule", triggered, ""},
+		{"repo_read with requester and interactive to schedule", "schedule", repoRead, ""},
+		{"targeted to schedule", "schedule", targeted, targeted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newRelayBroker(t)
+			b.reply = func(w http.ResponseWriter, _ []byte) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{}}`)
+			}
+			relayEnv(t, b.URL, tc.token)
+			if _, err := runRelay(t, b.URL+"/v1/mcp/"+tc.server, `{"jsonrpc":"2.0","id":1,"method":"ping"}`+"\n"); err != nil {
+				t.Fatal(err)
+			}
+			if len(b.headers) != 1 {
+				t.Fatalf("%d requests reached the broker, want 1", len(b.headers))
+			}
+			if got := b.headers[0].Get(taskCredentialHeader); got != tc.want {
+				t.Errorf("task credential header = %q, want %q", got, tc.want)
+			}
+			if got := b.headers[0].Get("Authorization"); got != "Bearer sa-token" {
+				t.Errorf("Authorization = %q", got)
+			}
+		})
+	}
+}
+
 // A redirect from the broker is never followed, so the credentials never
 // reach the address it names; the request is answered with an error.
 func TestTheRelayFollowsNoRedirect(t *testing.T) {

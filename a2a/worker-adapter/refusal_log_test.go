@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"strings"
 	"testing"
@@ -196,5 +197,85 @@ echo '{"type":"result","text":"done"}'
 				t.Errorf("callId %s, want %q", raw, c.wantCallID)
 			}
 		})
+	}
+}
+
+// TestOnlyTheExactCutRetryLineReachesTheWorkerLog: the harness's line for a
+// model call it sends again after a cut (#9058) is logged with its
+// milliseconds as a field; a line that adds anything to it, or puts anything
+// before it, is dropped whole.
+func TestOnlyTheExactCutRetryLineReachesTheWorkerLog(t *testing.T) {
+	var out bytes.Buffer
+	r := &refusalLines{log: slog.New(slog.NewJSONHandler(&out, nil)).With("task", "t1")}
+	p := coreagentwire.ModelCutRetryLogPrefix
+	for _, w := range []string{
+		p + "120004 ms; retrying once\n",
+		p + "5 ms; retrying once and the prompt was secret\n",
+		"model text: " + p + "7 ms; retrying once\n",
+		p + "-3 ms; retrying once\n",
+		p + "1234567890 ms; retrying once\n",
+		p + "secret ms; retrying once\n",
+		p + "88",
+		" ms; retrying once\n",
+	} {
+		if _, err := r.Write([]byte(w)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var got []string
+	for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("log line %q: %v", line, err)
+		}
+		if rec["task"] != "t1" {
+			t.Errorf("record %v has no task", rec)
+		}
+		got = append(got, fmt.Sprint(rec["cutAfterMs"]))
+	}
+	if want := []string{"120004", "88"}; strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("logged cutAfterMs %q, want %q", got, want)
+	}
+	if strings.Contains(out.String(), "secret") || strings.Contains(out.String(), "model text") {
+		t.Errorf("other text reached the log: %s", out.String())
+	}
+}
+
+// TestOnlyTheExactStreamErrorLineReachesTheWorkerLog: the harness's line for
+// a streamed model call attempt that ended in an error (#9504) is logged with
+// its counts as fields; a line that adds anything, puts anything before it,
+// or bends a field is dropped whole.
+func TestOnlyTheExactStreamErrorLineReachesTheWorkerLog(t *testing.T) {
+	var out bytes.Buffer
+	r := &refusalLines{log: slog.New(slog.NewJSONHandler(&out, nil)).With("task", "t1")}
+	p := coreagentwire.ModelStreamErrorLogPrefix
+	for _, w := range []string{
+		p + "73226 ms; text 65875 B, thought 0 B, function call false, silent 12 ms\n",
+		p + "5 ms; text 1 B, thought 0 B, function call false, silent 0 ms and the prompt was secret\n",
+		"model text: " + p + "7 ms; text 1 B, thought 0 B, function call false, silent 0 ms\n",
+		p + "5 ms; text secret B, thought 0 B, function call false, silent 0 ms\n",
+		p + "5 ms; text 1 B, thought 0 B, function call maybe, silent 0 ms\n",
+		p + "128265 ms; text 0 B, thought 3695 B, function call true, silent 120004 ms\n",
+	} {
+		if _, err := r.Write([]byte(w)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var got []string
+	for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("log line %q: %v", line, err)
+		}
+		if rec["task"] != "t1" {
+			t.Errorf("record %v has no task", rec)
+		}
+		got = append(got, fmt.Sprintf("%v/%v/%v/%v/%v", rec["afterMs"], rec["textBytes"], rec["thoughtBytes"], rec["functionCall"], rec["silentMs"]))
+	}
+	if want := []string{"73226/65875/0/false/12", "128265/0/3695/true/120004"}; strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("logged %q, want %q", got, want)
+	}
+	if strings.Contains(out.String(), "secret") || strings.Contains(out.String(), "model text") || strings.Contains(out.String(), "maybe") {
+		t.Errorf("other text reached the log: %s", out.String())
 	}
 }

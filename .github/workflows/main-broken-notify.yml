@@ -39,8 +39,8 @@ name: Notify on Broken Main
 # green is a statement about the tree. It joins ahead of becoming a required
 # context, as the agent-image Python sweep below did: a broken security
 # invariant on main is a break in the tree whether or not the queue gates on it.
-# Its two `pip install` lines (PyYAML by name, cryptography from a hashed lock)
-# carry the PyPI-outage risk accepted for
+# Its `pip install` line (PyYAML and cryptography from a hashed lock)
+# carries the PyPI-outage risk accepted for
 # `Run Bench Harness Tests` below.
 #
 # `Documentation Checks` and `Python Unit Tests` joined the list after both sat

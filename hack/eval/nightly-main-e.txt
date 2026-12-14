@@ -23,3 +23,6 @@ fleet-audit-scheduled-run-report-is-read
 # open pull requests add two stack cases there; here the four chains stay
 # within one case of each other with or without them.
 obtainability-prestop-outlives-grace-period
+# Added with the case (#3476), priced at the 900s drift band: the shortest
+# chain then.
+gitops-drift-client-side-apply-triage

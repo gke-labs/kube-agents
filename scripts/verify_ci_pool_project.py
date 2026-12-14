@@ -619,13 +619,21 @@ LEASE_SILENT_FINDINGS = LEASE_SILENT_FINDINGS | {FINDING_CONFIG_MANAGEMENT_API, 
 # (hack/fleet_reconcile.py `backfill_requirements`): creating the platform
 # GSA's calendar-mode advice role and enabling a required API. Like the gkehub
 # grant, only the reconcile uses them, so a leased run passes without them.
-# The stack needs roleAdmin too, for the billing export fixture's two custom
-# roles (bench/tf/fleet/billing-export.tf); serviceUsageAdmin is the one role
-# the fleet's re-apply passes without.
+# The stack needs both too: roleAdmin for the billing export fixture's two
+# custom roles (bench/tf/fleet/billing-export.tf), and serviceUsageAdmin for
+# the surge-quota fixture's Cloud Quotas enable and T2D quota preference
+# (bench/tf/fleet/defects-b.tf). Once the preference is in state, each plan's
+# refresh reads it (cloudquotas.quotas.get), so the fleet's re-apply fails
+# without either role. The stack's billing-project calls need
+# serviceusage.services.use, which serviceUsageConsumer grants.
 FLEET_RECONCILER_BACKFILL_ROLES = frozenset({"roles/iam.roleAdmin", "roles/serviceusage.serviceUsageAdmin"})
-FLEET_RECONCILER_BACKFILL_ONLY_ROLES = frozenset({"roles/serviceusage.serviceUsageAdmin"})
 FINDING_FLEET_RECONCILER_MISSING_TEMPLATE = "iam/fleet-reconciler/missing/{role}"
 LEASE_SILENT_FINDINGS = LEASE_SILENT_FINDINGS | {FINDING_FLEET_RECONCILER_MISSING_TEMPLATE.format(role=role) for role in FLEET_RECONCILER_BACKFILL_ROLES}
+# The surge-quota fixture's quota preference (bench/tf/fleet/defects-b.tf)
+# needs the Cloud Quotas API, and only the reconcile uses it, as with Config
+# Sync above.
+FINDING_CLOUD_QUOTAS_API = "apis/cloudquotas.googleapis.com"
+LEASE_SILENT_FINDINGS = LEASE_SILENT_FINDINGS | {FINDING_CLOUD_QUOTAS_API}
 
 # ─── The eval nightlies' Gemini Developer API key ────────────────────────────
 # scripts/provision_ci_pool_gemini_key.sh mints the key and keeps its string as
@@ -706,12 +714,14 @@ GITOPS_SEED_CONTENT = "# GitOps Infrastructure Repo"
 # presence-only check green -- which is why presence alone is not the check.
 # The nightly cases that fail on a project whose note is missing or unread,
 # named in this check's messages: the declared-intent case of each declaring
-# stream, and the exposure sweep, whose report must name the note's path.
+# stream, the exposure sweep, whose report must name the note's path, and the
+# compliance-audit canary, whose broker-searched report splits the token postures.
 GITOPS_INTENT_NOTE_CASES = (
     "obtainability-declared-intent-no-finding",
     "obtainability-fleet-exposure-sweep",
     "compliance-declared-intent-no-finding",
     "compliance-declared-token-shields-siblings",
+    "fleet-audit-canary-shadow-run-stores-only",
     "patch-declared-intent-no-finding",
     "cost-declared-intent-no-finding",
     "stockout-declared-intent-no-finding",
@@ -1266,7 +1276,10 @@ FLEET_RECONCILER_ROLES = {
     # creates the platform GSA's calendar-mode advice role and enables a
     # REQUIRED_APIS entry a registered project lacks; projectIamAdmin binds,
     # and does neither. The stack creates the billing export fixture's two
-    # custom roles with roleAdmin as well.
+    # custom roles with roleAdmin as well, and serviceUsageAdmin also covers
+    # its Cloud Quotas enable and the T2D_CPUS preference for surge-quota-pool
+    # (defects-b.tf): it carries cloudquotas.quotas.get and .update, which the
+    # preference's create, patch and get need.
     "roles/iam.roleAdmin",
     "roles/iam.serviceAccountAdmin",
     "roles/iam.serviceAccountUser",
@@ -1450,9 +1463,10 @@ _DENIAL_PATTERNS = (
 # A failed command with no stderr: nothing to match, nothing that says absent.
 NO_OUTPUT_REASON = "the command failed without output (killed, or gone before it could say why)"
 
-# gh with no credential at all (exit 4) names the login command; the read
-# never left the machine, so no path it was asked for is absent.
-_GH_NO_CREDENTIAL = re.compile(r"gh auth login")
+# gh with no credential at all (exit 4) names the login command, or, inside a
+# GitHub Actions workflow, the variable to set; the read never left the
+# machine, so no path it was asked for is absent.
+_GH_NO_CREDENTIAL = re.compile(r"gh auth login|set the GH_TOKEN environment variable")
 _UNREAD_PATTERNS = (
     re.compile(r"timed out after \d+s", re.I),
     re.compile(r"invalid_grant", re.I),
@@ -2108,11 +2122,7 @@ def check_iam_and_service_accounts(project_id: str, project_number: str) -> Chec
                 details.append(
                     f"The seeded-fleet reconciler ({FLEET_RECONCILER_MEMBER.split(':', 1)[1]}) is missing "
                     f"{len(reconciler_missing)} role(s) on {project_id}: {', '.join(sorted(reconciler_missing))}. "
-                    + (
-                        "Its requirements backfill cannot enable a required API here; "
-                        if reconciler_missing <= FLEET_RECONCILER_BACKFILL_ONLY_ROLES
-                        else "Its scheduled re-apply of bench/tf/fleet fails here, so the fixtures drift unrepaired; "
-                    )
+                    + "Its scheduled re-apply of bench/tf/fleet fails here, so the fixtures drift unrepaired; "
                     + f"the grant loop is in docs/ci-pool-projects.md section 3, with {FLEET_RECONCILER_BUCKET_LIST_ROLE} "
                     f"on the state bucket and {FLEET_RECONCILER_BUCKET_ROLE} under its {FLEET_RECONCILER_STATE_PREFIX} "
                     "prefix, which this check does not read"

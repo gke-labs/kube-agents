@@ -915,8 +915,12 @@ func TestConsoleStatusLineNamesAProfileTask(t *testing.T) {
 	if _, err := r.adapter.PostMessage("console:tab-6", OutMessage{Text: "⏳ submitted…", Stop: "task-7", Profile: "cluster", InReplyTo: "mcp-0123abcd"}); err != nil {
 		t.Fatal(err)
 	}
+	// A delegated child's line (#9238): its task and profile, no turn.
+	if _, err := r.adapter.PostMessage("console:tab-6", OutMessage{Text: "⏳ submitted…", Stop: "task-8", Profile: "cluster"}); err != nil {
+		t.Fatal(err)
+	}
 	var raw []string
-	for len(raw) < 2 {
+	for len(raw) < 3 {
 		msg, err := sub.NextMsg(5 * time.Second)
 		if err != nil {
 			t.Fatalf("after %d frames: %v", len(raw), err)
@@ -930,5 +934,8 @@ func TestConsoleStatusLineNamesAProfileTask(t *testing.T) {
 	}
 	if got, want := norm(raw[1]), `{"messageId":"ID","text":"⏳ submitted…","addressee":"cluster","taskId":"task-7","inReplyTo":"mcp-0123abcd"}`; got != want {
 		t.Errorf("profile status line = %s, want %s", raw[1], want)
+	}
+	if got, want := norm(raw[2]), `{"messageId":"ID","text":"⏳ submitted…","addressee":"cluster","taskId":"task-8"}`; got != want {
+		t.Errorf("child status line = %s, want %s", raw[2], want)
 	}
 }

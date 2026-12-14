@@ -118,6 +118,8 @@ mkdir -p ~/.local/bin
 install -m 0755 "kube-agents-mcp_${VERSION}_${OS}_${ARCH}/kube-agents-mcp" ~/.local/bin/
 ```
 
+The archive's `licenses/` directory holds the licenses of the third-party Go modules compiled into the bridge. Archives from releases before the directory was added have none.
+
 `~/.local/bin` must be on your `PATH`; macOS doesn't put it there, so add it in your shell's profile, or install into another directory on your `PATH`. On Linux, `sha256sum -c -` takes the place of `shasum -a 256 -c -`.
 
 Without `gh`, download the same two files from the release's page. On macOS a browser download is quarantined, and Gatekeeper can then refuse to run the bridge. Clear the flag with `xattr -d com.apple.quarantine` on the installed binary.

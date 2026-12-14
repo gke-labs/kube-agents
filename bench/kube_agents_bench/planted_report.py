@@ -43,14 +43,16 @@ On either front door the reply is graded: the gateway attaches the kept report
 on every route, where the hermes-bridge (the platform door) or the session
 worker (#7774, the session door) frames it.
 
-The run writes two trajectory entries (``cases.HARNESS_WRITTEN_ENTRIES`` names
-both):
+The run writes up to three trajectory entries (``cases.HARNESS_WRITTEN_ENTRIES``
+names all three):
 
-- :data:`PLANTED_ENTRY`, ``completed``, once the door planted the report and
-  answered with its root.
+- :data:`PLANTED_ENTRY`, ``completed``, once the door planted the report (or,
+  with ``opening:``, kept the card's report) and answered with its root.
+- :data:`RESTARTED_ENTRY`, ``completed``, after ``restart: gateway`` (below).
 - :data:`REPLY_ENTRY`, ``completed`` when the reply's answer carries both facts
-  (matched as :func:`carries` matches one), ``error`` otherwise.
-  A reply missing a fact is graded: the path ran and the answer did not use it.
+  (matched as :func:`carries` matches one), and with ``opening:`` the attached
+  report's log line too, ``error`` otherwise. A reply missing a fact is graded:
+  the path ran and the answer did not use it.
 
 After a gateway restart (#8694)
 -------------------------------
@@ -74,15 +76,19 @@ A planted report is never stored (#6889 keeps an eval's test plant from
 outliving its run), so ``report:`` with ``restart:`` is refused: it could only
 go red.
 
-With ``opening:``, the reply is graded on the session that answers it knowing
-the facts only from the kept report. On a platform-default install the opening
-runs on the platform agent, which files the card, so no session pod exists for
-the conversation; a reply that starts ``/session`` lands on a fresh one. Before
+With ``opening:``, what decides the reply is the worker's "pushed report
+attached" log line, read from the reply's session pod after the reply: a reply
+that carries both facts without it is ``error``. The facts alone don't decide
+it. A fresh session pod is primed with the conversation's history, so it can
+read the facts from the opening's own text, or re-derive them by re-running
+checks, without the stored report; the log line says the gateway attached the
+report it stored. On a platform-default install the opening runs on the
+platform agent, which files the card, so no session pod exists for the
+conversation, and a reply that starts ``/session`` lands on a fresh one. Before
 the reply the run asserts that no session pod exists for the conversation, and
-a pod there is infrastructure, since that session may have seen the card.
-After the reply it reads the reply's session pod for the worker's "pushed
-report attached" log line: a reply that carries both facts without it is
-``error``, so an answer re-derived by re-running checks does not pass.
+a pod there is infrastructure, since that session may have seen the card's
+result. #8694's red twin, #8869 (the gateway's store removed), answered with both
+facts from the primed history and was graded red on the missing log line.
 
 Nothing here imports ``devops_bench`` at module scope.
 """

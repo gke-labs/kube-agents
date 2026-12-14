@@ -37,6 +37,12 @@ const (
 
 	// DefaultBankID is the Hindsight bank for operational knowledge records.
 	DefaultBankID = "kube-agents-decisions"
+	// ProjectBankID is the Hindsight bank project memory lives in, apart from
+	// the shared DefaultBankID: only the curator's project indexing writes it
+	// and only the project recall reads it. Hindsight has no per-caller auth,
+	// so the separation guards against mistakes; the boundary is the broker's
+	// project gate and the recall subject's grants.
+	ProjectBankID = "kube-agents-project"
 
 	// SharedTag marks organizational records in Hindsight.
 	SharedTag = "scope:shared"
@@ -67,8 +73,9 @@ const (
 	// when sending request-reply queries to the Curator (a2a.memory.reply.<caller>.>).
 	SubjectMemoryReplyPrefix = "a2a.memory.reply."
 
-	// SubjectCuratorOutcomes is the durable journal-class NATS outcome subject
-	// within the agent principal's reserved a2a.topics.agent.> namespace on TOPICS-JOURNAL.
+	// SubjectCuratorOutcomes is the NATS outcome subject, within the agent
+	// principal's reserved a2a.topics.agent.> namespace. No JetStream stream
+	// captures it; the browser credentials' subscribe deny names it.
 	SubjectCuratorOutcomes = "a2a.topics.agent.platform.curator-outcomes"
 
 	// TagTrustUntrusted marks recalled records that originate from untrusted sources.
@@ -89,6 +96,7 @@ const (
 	defaultPodStateDir      = "/etc/gitops"
 	defaultManagedReposFile = "managed_repos"
 	defaultContextReposFile = "context_repos"
+	defaultProjectReposFile = "project_repos"
 	gitSuffix               = ".git"
 	schemeDelimiter         = "://"
 	githubHost              = "github.com"

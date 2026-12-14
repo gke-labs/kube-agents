@@ -1,0 +1,105 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"strings"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/utils/ptr"
+
+	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
+)
+
+const (
+	// credentialProxyPlannerProfileEnv is the profile the credential broker
+	// serves a project repository's reads to
+	// (credential_proxy.PLANNER_PROFILE_ENV). Unset, nobody reads one, the
+	// curator included.
+	credentialProxyPlannerProfileEnv = "CREDENTIAL_PROXY_PLANNER_PROFILE" // #nosec G101 -- Env var name, not a credential
+
+	// a2aProjectPlannerProfileEnv is the profile the gateway's project memory
+	// recall serves (a2a/gateway Config.ProjectPlannerProfile).
+	a2aProjectPlannerProfileEnv = "A2A_PROJECT_PLANNER_PROFILE"
+
+	// a2aGatewayGitopsStateVolumeName mounts the managed_repos list of the
+	// agent's gitops-state ConfigMap into the gateway, at the path the memory
+	// package reads it from (memory.ConfiguredManagedRepos): the asker's half
+	// of the project records' source check.
+	a2aGatewayGitopsStateVolumeName = "gitops-state"
+	a2aGatewayGitopsStateMountPath  = "/etc/gitops"
+)
+
+// projectPlannerProfile is spec.projectPlanner.profile, trimmed, or "".
+func projectPlannerProfile(agent *agentv1alpha1.PlatformAgent) string {
+	if agent == nil || agent.Spec.ProjectPlanner == nil {
+		return ""
+	}
+	return strings.TrimSpace(agent.Spec.ProjectPlanner.Profile)
+}
+
+// projectPlannerEnv is the planner's name under envName, or nothing when no
+// planner is named: an absent variable already means nobody reads a project
+// repository, so an install that names none renders what it did before.
+func projectPlannerEnv(agent *agentv1alpha1.PlatformAgent, envName string) []corev1.EnvVar {
+	profile := projectPlannerProfile(agent)
+	if profile == "" {
+		return nil
+	}
+	return []corev1.EnvVar{{Name: envName, Value: profile}}
+}
+
+// gatewayAsksProjectMemory is true when the gateway runs the project memory
+// recall: a planner is named and the curator, which answers it, is rendered.
+func gatewayAsksProjectMemory(agent *agentv1alpha1.PlatformAgent) bool {
+	return a2aCuratorEnabled() && projectPlannerProfile(agent) != ""
+}
+
+// withGatewayProjectRecall gives the gateway container what the project
+// memory recall reads, only when it runs (gatewayAsksProjectMemory): the
+// planner's name, and the managed and project repository lists it checks a
+// record's sources against (the planner reads both). An install that names
+// no planner renders the gateway it had. Both lists are optional: a
+// ConfigMap without one is an empty list, so a pr or issue source passes
+// only on a list that names its repository.
+func withGatewayProjectRecall(agent *agentv1alpha1.PlatformAgent, spec *corev1.PodSpec, container string) {
+	if !gatewayAsksProjectMemory(agent) {
+		return
+	}
+	for i := range spec.Containers {
+		c := &spec.Containers[i]
+		if c.Name != container {
+			continue
+		}
+		c.Env = append(c.Env, projectPlannerEnv(agent, a2aProjectPlannerProfileEnv)...)
+		c.VolumeMounts = append(c.VolumeMounts, corev1.VolumeMount{
+			Name: a2aGatewayGitopsStateVolumeName, MountPath: a2aGatewayGitopsStateMountPath, ReadOnly: true,
+		})
+	}
+	spec.Volumes = append(spec.Volumes, corev1.Volume{
+		Name: a2aGatewayGitopsStateVolumeName,
+		VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
+			LocalObjectReference: corev1.LocalObjectReference{Name: agent.Name + gitopsStateConfigMapSuffix},
+			Items: []corev1.KeyToPath{
+				{Key: gitopsStateManagedReposKey, Path: gitopsStateManagedReposKey},
+				{Key: gitopsStateProjectReposKey, Path: gitopsStateProjectReposKey},
+			},
+			DefaultMode: ptr.To(int32(0444)),
+			Optional:    ptr.To(true),
+		}},
+	})
+}

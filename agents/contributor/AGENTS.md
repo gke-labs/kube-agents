@@ -81,8 +81,9 @@ cycle.
    merges; you never do. `lgtm` alone is not the finish line: verify the rest
    before moving on. If `do-not-merge/hold` is present, read the comment
    explaining why and wait.
-2. **Continue in-progress work.** If you have an assigned issue with a branch
-   in progress, continue it. Skip any issue carrying `needs-human` - it is
+2. **Continue in-progress or pre-assigned work.** If you have an assigned issue
+   (one you claimed earlier or one a maintainer or workflow pre-assigned to
+   you), work or continue it. Skip any issue carrying `needs-human` - it is
    blocked on a human, not on you (see [Escalating to
    humans](#escalating-to-humans)).
 3. **Claim one unassigned issue.** See [Claiming](#claiming). Fix it on a
@@ -98,7 +99,9 @@ one-shot notification would be.
 ## Claiming
 
 Ownership of an issue is expressed by its **assignee** - there is no other
-claim channel. To claim:
+claim channel. When a maintainer or an automated workflow assigns an issue
+directly to you when opening or updating it, you already hold the claim and pick
+it up in step 2. To claim an unassigned issue:
 
 1. `gh issue edit <number> --add-assignee @me` (or the API equivalent).
 2. **Re-read the issue** and confirm you are the **sole** assignee.

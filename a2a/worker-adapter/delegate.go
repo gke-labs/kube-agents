@@ -178,13 +178,15 @@ func validateDelegateFor(req lib.DelegateRequest, width int) string {
 // for a batch.
 func delegatedTo(req lib.DelegateRequest) string {
 	entries := req.Entries()
+	// The addressee as the gateway dispatches it, trimmed: the gateway
+	// matches this exact text to hold back the bare hand-off line (#8908).
 	if len(entries) == 1 {
-		return "delegated to " + entries[0].Addressee
+		return "delegated to " + strings.TrimSpace(entries[0].Addressee)
 	}
 	var names []string
 	for _, e := range entries {
-		if !slices.Contains(names, e.Addressee) {
-			names = append(names, e.Addressee)
+		if name := strings.TrimSpace(e.Addressee); !slices.Contains(names, name) {
+			names = append(names, name)
 		}
 	}
 	return fmt.Sprintf("delegated %d tasks to %s", len(entries), strings.Join(names, ", "))

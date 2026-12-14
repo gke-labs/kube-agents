@@ -12,7 +12,7 @@ It ships as its own image, `persona-cluster` (`a2a/Dockerfile.persona-cluster`,
 with this directory under `/files`), and the chart's `profiles.cluster.enabled`
 renders the generic `cluster` AgentProfile that runs it (#3658). A profile
 worker pod mounts the image at `/persona`. The chart README's
-[Optional AgentProfiles](../../../charts/kube-agents/README.md#optional-agentprofiles-profilestse-profilescluster-profilesfleetaudit-profileshelpers)
+[Optional AgentProfiles](../../../charts/kube-agents/README.md#optional-agentprofiles-profilestse-profilescluster-profilesfleetaudit-profileshelpers-profileshelperscluster)
 section, under `profiles.cluster`, says when a pod runs it.
 
 `skills_manifest.sha256` is this directory's content manifest, which the
@@ -33,8 +33,9 @@ The profile worker sets `PROFILE_TASK_PROJECT`, `PROFILE_TASK_LOCATION` and
 `PROFILE_TASK_CLUSTER` from the task's parameters; the instructions' first step
 reads the target from them.
 
-Each skill's `SKILL.md` (and `workload-triage-scan/references/reporting.md`) is
-its `agents/cluster/skills` source with only the edits
+Each skill's `SKILL.md` (and
+[`workload-triage-scan/references/reporting.md`](skills/workload-triage-scan/references/reporting.md))
+is its `agents/cluster/skills` source with only the edits
 `a2a/lib/persona/coreagent/cluster_persona_test.go` lists, except
 `version-control`, which has no cluster source: its `SKILL.md` is written for a
 profile, which reaches a narrower set of the broker's verbs than the platform
@@ -48,7 +49,11 @@ is a byte-identical copy: the assets of the same path under
 both. `vcs.py` imports its client from the `a2a-worker` image
 (`a2a/Dockerfile.worker`), which also carries a git that holds no credential;
 the profile namespace's NetworkPolicy bounds the worker's egress. The skills run their scripts by skill-relative paths
-(`scripts/...`), from the skill's directory.
+(`scripts/...`), from the skill's directory. A skill names its `references/`
+and `assets/` files, and another skill's, for `load_skill_resource` with the
+skill's name, since a profile worker reads a relative path against its own
+directory, not the skill's; `persona_file_refs_test.go` in
+`a2a/lib/persona/coreagent` holds that.
 
 What it holds:
 

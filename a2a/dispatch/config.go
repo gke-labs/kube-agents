@@ -94,8 +94,8 @@ const (
 	// every profile. A profile's own unattended-mode Tier comes in its
 	// DispatchProfile.UnattendedTier (#3659).
 	DefaultUnattendedTier = "unattended"
-	// selfSession and selfAgentType are the `from` of the terminals the
-	// dispatcher writes.
+	// selfSession and selfAgentType are the `from` of the terminals and the
+	// hold notice the dispatcher writes.
 	selfSession   = lib.DispatcherSession
 	selfAgentType = "a2a-dispatcher"
 )

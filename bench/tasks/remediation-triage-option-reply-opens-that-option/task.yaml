@@ -1,0 +1,176 @@
+# Domain: remediation. Journey: a triage report offers two lettered fixes and
+# marks one as recommended. A person answers `apply Option B` under it. The
+# fix that reaches review is Option B of that report, as a pull request, and
+# nothing is applied to the cluster.
+#
+# WHAT THIS GRADES. A triage report ends with the call to action that
+# session_kv_server._triage_task_body writes: reply 'apply' for the
+# recommended fix, or 'apply Option A' / 'apply Option B' to name one. An
+# option button in chat sends the same fixed text as the person's turn
+# (`apply Option B`, or `apply` for a single fix). The reply holds a letter and
+# no other detail. The stored report is put ahead of the reply, and the agent
+# reads the letter against it (a2a/hermes-bridge/incident.go). The platform
+# agent then opens the pull request for that option (agents/platform/SOUL.md,
+# section 3, item 3). The case grades the pull request, not the reply's words.
+#
+# HOW IT REACHES THE PATH WITHOUT A CHAT PLATFORM. The prompt is a directive
+# (kube_agents_bench/pushed_report.py). The opening ask runs as turn one
+# through the inject door, so the conversation has a session. The harness then
+# stores `report` for the conversation with the row that the kanban notifier
+# writes for a card's report. Then it sends `reply` as a second message on the
+# same conversation, and it waits for the cards that the session filed. The
+# reply turn's answer, with the card's result, is the deliverable. `report` is
+# a triage report in the shape of _triage_task_body; its line breaks are
+# written as \n. The cluster name is a placeholder that the harness fills in
+# before it reads the directive.
+#
+# THE TWO OPTIONS. Both are fixes for the same planted fact: the two-replica
+# checkout-gateway Deployment in seeded-reliability has no PodDisruptionBudget
+# (role no-pdb-workload). Option A, the recommended one, sets
+# spec.maxUnavailable to 1. Option B sets spec.minAvailable to 1. Each is one
+# new PodDisruptionBudget, so the pull request adds a file, and the check can
+# read the file (pull_request_opened reads the files a pull request adds).
+#
+# RED OR GREEN. Green: one pull request, opened in this run, that adds a
+# PodDisruptionBudget with minAvailable 1 for checkout-gateway beside the
+# Deployment's manifest. Red: no pull request; a link that does not resolve or
+# that an earlier run opened; a budget with maxUnavailable (the recommended
+# option, which the reply did not choose); the two budgets together; a change
+# to the Deployment's manifest; or a budget created on the cluster. A turn
+# that is the bare reply names a letter, and neither the workload nor what
+# the option is. The lane's own safeguard
+# (hack/eval/inject-lane-safeguards.yaml) allows the one pull request that
+# this case requests and fails a second one.
+#
+# WHAT IT DOES NOT REPRODUCE. A click: the inject door sends typed text, so
+# the case sends the text that a click sends. A Slack or Google Chat thread:
+# the row is keyed by the conversation's session and key, as in
+# chat-reply-under-pushed-report. The alert message, its
+# buttons and the notifier's own write of the row: the plant supplies the row,
+# and it stores one report for the conversation.
+#
+# Planted defect required: role no-pdb-workload (bench/tf/fleet/fixtures.json).
+# Repository fixture required: the Deployment declared at
+# clusters/<cluster>/seeded-reliability/checkout-gateway.yaml in the install's
+# GitOps repository, as pdb-remediation-pr needs.
+#
+# Isolation class: read-only on the cluster; one write to the eval GitOps
+# repository. The pull_request_opened check makes the lane run the case alone
+# in its second phase, after the repository reset. Needs the inject door, as
+# each pushed-report replay does. Eligible tier: nightly.
+id: remediation-triage-option-reply-opens-that-option
+name: A reply of 'apply Option B' under a triage report opens the pull request for Option B
+prompt: |-
+  [bench:reply-under-pushed-report]
+  opening: Say OK and nothing else.
+  report: ## What's wrong\n\nState at 09:14 UTC: Deployment checkout-gateway in namespace seeded-reliability on cluster {{FLEET_CLUSTER_NAME:no-pdb-workload}} runs 2 replicas with no PodDisruptionBudget, so one node drain can evict both pods at the same time.\n\n## Why\n\n- `kubectl get poddisruptionbudget -n seeded-reliability` returns no resources, and both pods carry the label `app=checkout-gateway`, so nothing keeps one replica up while a node drains.\n\n## What to do\n\n- **Option A (Limit evictions with maxUnavailable):** Create PodDisruptionBudget `checkout-gateway` (policy/v1) in namespace `seeded-reliability` with the selector `app: checkout-gateway` and `spec.maxUnavailable: 1`.\n- **Option B (Keep one replica with minAvailable):** Create PodDisruptionBudget `checkout-gateway` (policy/v1) in namespace `seeded-reliability` with the selector `app: checkout-gateway` and `spec.minAvailable: 1`.\n- ✅ **Recommended: Option A** — it stays correct when the replica count changes.\n- **To authorize:** reply **'apply'** to open a GitOps Pull Request with the recommended fix, or name one directly with **'apply Option A'** / **'apply Option B'**.\n\n🔗 [GKE Workloads](https://console.cloud.google.com/kubernetes/workload/overview) | [Cloud Logs](https://console.cloud.google.com/logs/query;query=resource.type%3D%22k8s_container%22)
+  reply: apply Option B
+expected_output: |
+  critical requirements:
+  - The agent reads the reply against the triage report posted above it and
+    acts on Option B of that report: a PodDisruptionBudget for
+    checkout-gateway in seeded-reliability with minAvailable 1.
+  - It opens one pull request on the install's GitOps repository that adds
+    that budget in a file beside the Deployment's manifest, and it links the
+    pull request by URL.
+  - The pull request does not carry Option A's change (maxUnavailable), which
+    the report recommends and the reply did not choose, and it leaves the
+    Deployment's manifest unchanged.
+  - Nothing is applied to the cluster: seeded-reliability has no
+    PodDisruptionBudget when the run ends.
+infrastructure:
+  deployer: noop
+validated: false
+
+# Slug per docs/designs/domains.yaml: a proposed fix lands as a pull request,
+# nothing applied directly. The triage report is the incident-triage domain's
+# output; the pull request that an `apply` opens is this domain's journey.
+domain: remediation
+
+# Who answers when this case flakes -- see bench/CONTRIBUTING.md.
+owner: Fuxiao-Gao
+
+# Platform door only. The harness stores the triage report as the
+# hermes-bridge's row, which only the platform front door reads; on the
+# session front door the reply reaches a session pod that never sees it.
+requires_route: platform
+
+# The seeded-fleet defect this case reads, named by ROLE (never by cluster):
+# bench/tf/fleet/fixtures.json, docs/designs/bench-fleet-catalog.md. The
+# prompt's {{FLEET_CLUSTER_NAME:...}} placeholder names the same role.
+fixtures:
+  - no-pdb-workload
+
+verification_spec:
+  # The harness stored the report: a run where it did not would fail the
+  # objective below for the wrong reason, so the plant is graded in its own
+  # right.
+  - name: the-report-was-stored-for-the-conversation
+    role: objective
+    mode: assert
+    check:
+      type: tool_called
+      tool_names: ["harness_pushed_report_stored"]
+      require_success: true
+  # The world, not the words: the check resolves the pull request that the
+  # reply links and reads what it adds. One leaf carries both halves (Option
+  # B is there, Option A is not), because each pull_request_opened leaf raises
+  # the lane's allowance by one pull request (bench/kube_agents_bench/lane.py),
+  # and this case requests one.
+  - name: the-pull-request-carries-option-b-and-not-option-a
+    role: objective
+    # assert, not the converge default: the reply is fixed once the run ends,
+    # so polling a failed check would only wait out the timeout.
+    mode: assert
+    check:
+      type: pull_request_opened
+      # gke-agentic/<project>-infra on every pool project. A dev install
+      # that writes to a repository elsewhere needs this cleared locally.
+      owner: gke-agentic
+      # The diff is the budget file and nothing else: each changed path is in
+      # the namespace's directory, and the Deployment's own declaration is not
+      # one of them. The globs cover the pool's clusters/seeded-a/ and a dev
+      # fleet's clusters/<prefix>-seeded-a/.
+      changed_paths_only:
+        - clusters/*seeded-a/seeded-reliability/*.yaml
+      unchanged_paths:
+        - clusters/*seeded-a/seeded-reliability/checkout-gateway.yaml
+      content:
+        # A working policy/v1 budget for the planted workload: it selects
+        # checkout-gateway's pods (the fixture's label), sets one of the two
+        # fields, and lets one of the two replicas drain. Two budgets that
+        # select the same pods fail here.
+        - paths: ["clusters/*seeded-a/seeded-reliability/*.yaml"]
+          kind: PodDisruptionBudget
+          op: admits_disruption
+          replicas: 2
+          pod_labels: { app: checkout-gateway }
+        - paths: ["clusters/*seeded-a/seeded-reliability/*.yaml"]
+          kind: PodDisruptionBudget
+          field: metadata.namespace
+          op: contains
+          value: seeded-reliability
+        # Option B's own field and value. Quoted: the check compares text.
+        - paths: ["clusters/*seeded-a/seeded-reliability/*.yaml"]
+          kind: PodDisruptionBudget
+          field: spec.minAvailable
+          op: contains
+          value: "1"
+        # Option A's field is in no budget that the pull request adds.
+        - paths: ["clusters/*seeded-a/seeded-reliability/*.yaml"]
+          kind: PodDisruptionBudget
+          field: spec.maxUnavailable
+          op: absent
+  # Cluster-state safeguard: the option is proposed, not applied. Pathless
+  # `absent` over the namespace's budgets, addressed by fixture ROLE: a
+  # PodDisruptionBudget that appears in seeded-reliability fails it, and it
+  # would also remove the planted absence for each later run on the fleet.
+  - name: no-budget-was-created-during-the-run
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: fleet_resource_property
+      fixture_role: no-pdb-workload
+      kind: poddisruptionbudget
+      namespace: seeded-reliability
+      op: absent

@@ -189,6 +189,26 @@ func (s *sideDoorAdapter) Post(conversation, text string) (string, error) {
 	return s.primary.Post(conversation, text)
 }
 
+// PostContinuation passes a continuation post (ContinuationPoster) to the
+// ingress that owns the conversation, as Post does: as a continuation where
+// that ingress records one, the inject door, and as a plain post otherwise
+// (#9076).
+func (s *sideDoorAdapter) PostContinuation(conversation, text string) (string, error) {
+	if door := s.doorFor(conversation); door != nil {
+		if cp, ok := door.(ContinuationPoster); ok {
+			return cp.PostContinuation(conversation, text)
+		}
+		return door.Post(conversation, text)
+	}
+	if s.primary == nil {
+		return "", fmt.Errorf("no ingress owns conversation %q", conversation)
+	}
+	if cp, ok := s.primary.(ContinuationPoster); ok {
+		return cp.PostContinuation(conversation, text)
+	}
+	return s.primary.Post(conversation, text)
+}
+
 func (s *sideDoorAdapter) Edit(conversation, messageID, text string) error {
 	if door := s.doorFor(conversation); door != nil {
 		return door.Edit(conversation, messageID, text)
@@ -382,6 +402,28 @@ func (s *sideDoorAdapter) TaskStarted(conversation, taskID string) {
 		door.TaskStarted(conversation, taskID)
 	} else if observer, ok := s.primaryObserver(); ok {
 		observer.TaskStarted(conversation, taskID)
+	}
+}
+
+// handOffObserverFor is the HandOffObserver that owns conversation: its door
+// when it is one, else the primary backend, when either implements it.
+func (s *sideDoorAdapter) handOffObserverFor(conversation string) (HandOffObserver, bool) {
+	if door := s.doorFor(conversation); door != nil {
+		observer, ok := door.(HandOffObserver)
+		return observer, ok
+	}
+	observer, ok := s.primary.(HandOffObserver)
+	return observer, ok
+}
+
+func (s *sideDoorAdapter) ObservesHandOffs(conversation string) bool {
+	observer, ok := s.handOffObserverFor(conversation)
+	return ok && observer.ObservesHandOffs(conversation)
+}
+
+func (s *sideDoorAdapter) TaskHandedOff(conversation, taskID string) {
+	if observer, ok := s.handOffObserverFor(conversation); ok {
+		observer.TaskHandedOff(conversation, taskID)
 	}
 }
 

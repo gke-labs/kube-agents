@@ -107,6 +107,11 @@ ENTRY_DIAG_SETTINGS_HASH = "diag_settings_hash"
 ENTRY_RECORDED_BY = "recorded_by"
 ENTRY_RECORDED_AT = "recorded_at"
 ENTRY_NORMALIZER_VERSION = "normalizer_version"
+# Whether every assistant message in the recorded request was silent (no
+# words, thinking or reasoning), as replay_proxy.answers_silent reads the raw
+# request: an answer slot serves the entry only then. Absent from entries
+# written before it; replay then reads the saved messages instead.
+ENTRY_EARLIER_ANSWERS_SILENT = "earlier_answers_silent"
 
 # The served response.
 SERVED_ID_PREFIX = "replay-"

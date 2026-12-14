@@ -840,6 +840,15 @@ def writing_segments(command: str) -> list[str]:
     reader does not read for an open quote (quotes that do not balance, a
     value cut short) is read as if the quote closed at the end. A part that
     it refuses for another cause stays not read."""
+    return [" ".join(argv) for argv in command_argvs(command) if _creates(argv)]
+
+
+def command_argvs(command: str) -> list[list[str]]:
+    """The argvs of a shell line as :func:`writing_segments` reads them:
+    heredoc bodies off (:func:`_without_heredoc_bodies`), then the shell
+    reader, and a part it did not read for an open quote read again as if the
+    quote closed at the end. :mod:`kube_agents_bench.prior_prs` reads its
+    lines the same way."""
     command = _without_heredoc_bodies(command)
     argvs, unread = _shell_argvs_and_unread(command)
     for part in unread:
@@ -849,7 +858,7 @@ def writing_segments(command: str) -> list[str]:
             if closed:
                 argvs = argvs + closed
                 break
-    return [" ".join(argv) for argv in argvs if _creates(argv)]
+    return argvs
 
 
 def _writes_at(argv: list[str], index: int) -> bool:
@@ -872,17 +881,25 @@ def _creates(argv: list[str]) -> bool:
     (``python3 -u``, ``uv run python3``). Any other word ends the search, so
     ``echo git push`` and ``kubectl logs $NS push-gateway`` create nothing;
     so does an interpreter's ``-c``, whose next word is code."""
-    index = _command_word_index(argv, matches=_writes_at)
+    return runs_command(argv, _writes_at)
+
+
+def runs_command(argv: list[str], matches: Callable[[list[str], int], bool]) -> bool:
+    """Whether ``argv``'s command word, found as :func:`_creates` finds it,
+    is one at which ``matches(argv, index)`` holds, directly or as an
+    interpreter's script. :mod:`kube_agents_bench.prior_prs` asks it of the
+    commands that read pull requests."""
+    index = _command_word_index(argv, matches=matches)
     if index is None:
         return False
-    if _writes_at(argv, index):
+    if matches(argv, index):
         return True
     if not _INTERPRETER_RE.match(os.path.basename(argv[index])):
         return False
     after_flag = False
     for at in range(index + 1, len(argv)):
         word = argv[at]
-        if _writes_at(argv, at):
+        if matches(argv, at):
             return True
         if word == CODE_FLAG:
             return False

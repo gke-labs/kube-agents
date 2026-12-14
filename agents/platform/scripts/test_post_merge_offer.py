@@ -94,7 +94,8 @@ class TestOffer(unittest.TestCase):
     def test_never_repeats(self):
         for state in ("open", "closed", "merged"):
             with self.subTest(state):
-                existing = {"url": "https://x/pull/3", "state": state, "body": "...\n\nOffered on https://x/pull/4"}
+                existing = {"url": "https://x/pull/3", "state": state, "draft": True,
+                            "body": "...\n\nOffered on https://x/pull/4"}
                 forge, opener = FakeForge(existing=existing), FakeOpen()
                 result = run(forge, opener)
                 self.assertEqual(result, {"action": "none", "reason": "already offered", "offer": "https://x/pull/3"})
@@ -105,7 +106,7 @@ class TestOffer(unittest.TestCase):
 
     def test_a_draft_left_without_its_comment_is_finished_on_its_own_fix_once(self):
         draft = {"url": "https://x/pull/3", "state": "open", "body": "...\n\nOffered on https://x/pull/9\n",
-                 "author": "kube-agents", "sourceRepo": "Acme/GitOps"}
+                 "author": "kube-agents", "sourceRepo": "Acme/GitOps", "draft": True}
         theirs = {"author": {"login": "someone"}, "body": pmo.MARKER}
         forge, opener = FakeForge(existing=draft, viewer="kube-agents[bot]", comments=[theirs]), FakeOpen()
         result = run(forge, opener)
@@ -132,7 +133,7 @@ class TestOffer(unittest.TestCase):
         }
         for name, (kwargs, state, fix, reason, *changed) in cases.items():
             with self.subTest(name):
-                draft = {"url": "https://x/pull/3", "state": state, "body": f"Offered on {fix}",
+                draft = {"url": "https://x/pull/3", "state": state, "body": f"Offered on {fix}", "draft": True,
                          "author": {"login": "kube-agents[bot]"}, "sourceRepo": REPO, **(changed[0] if changed else {})}
                 forge = FakeForge(existing=draft, **kwargs)
                 result = run(forge)
@@ -176,6 +177,36 @@ class TestOffer(unittest.TestCase):
         result = run(forge, FakeOpen(raises=RuntimeError("422 a pull request already exists")))
         self.assertEqual(result["reason"], "already offered")
         self.assertNotIn("proposal-comment", forge.verbs())
+
+    def test_a_draft_mode_refusal_is_a_refusal_not_a_race(self):
+        # The pull request on the branch after a DRAFT_NOT_MADE is the one that create opened.
+        class OpenedReady(FakeForge):
+            def __call__(self, verb, payload):
+                if verb == "proposal-list" and any(v == "proposal-list" for v, _ in self.calls):
+                    raise AssertionError("the branch is not read again after a draft-mode refusal")
+                return super().__call__(verb, payload)
+
+        for opened in (True, False):
+            with self.subTest(opened=opened):
+                forge = OpenedReady()
+                refusal = pmo.post_merge_stepdown.DraftRefused("the forge opened it ready for review", opened=opened)
+                result = run(forge, FakeOpen(raises=refusal))
+                self.assertEqual(result, {"action": "none", "reason": "the forge opened it ready for review"})
+                self.assertNotIn("proposal-comment", forge.verbs())
+
+    def test_a_pull_request_that_is_not_a_draft_is_not_offered_as_one(self):
+        # A later run for the same fix, after the forge opened the offer ready for review.
+        mine = {"url": "https://x/pull/3", "state": "open", "body": "...\n\nOffered on https://x/pull/9\n",
+                "author": "kube-agents", "sourceRepo": REPO}
+        for draft in (False, None):
+            with self.subTest(draft=draft):
+                forge, opener = FakeForge(existing={**mine, "draft": draft}), FakeOpen()
+                result = run(forge, opener)
+                self.assertEqual(result["action"], "none")
+                self.assertIn("is not a draft", result["reason"])
+                self.assertEqual(result["offer"], "https://x/pull/3")
+                self.assertEqual(opener.opened, [])
+                self.assertNotIn("proposal-comment", forge.verbs())
 
     def test_other_errors_propagate(self):
         with self.assertRaises(RuntimeError):

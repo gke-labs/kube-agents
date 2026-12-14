@@ -6,6 +6,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"log/slog"
 	"maps"
 	"net/http"
 	"os"
@@ -289,15 +291,28 @@ func TestAPI_ATurnThatFiledCardsPublishesTheHandoff(t *testing.T) {
 				}
 				writeCompletion(w, c.sessionID, "focusing on memory limits")
 			})
+			var logs lockedBuffer
 			b := startAPIBridge(t, url, stub, func(cfg *Config) {
 				cfg.ActivityListen = "127.0.0.1:0"
 				cfg.ActivitySecret = shared
 				cfg.RouteURL, cfg.RouteKey = store.srv.URL, "kv-key"
+				cfg.Logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelInfo}))
 			})
 			door.Store(b.ActivityURL())
 			c := gatewayClient(t, url)
 			submitFrom(t, c, "task-"+tc.name, "ctx-"+tc.name, "gchat:spaces/A/threads/B", tc.prompt)
 			task := waitTerminal(t, c, "task-"+tc.name)
+			// One decision line per completed task, booleans and ids only (#8908).
+			var decisions []string
+			for _, line := range strings.Split(logs.String(), "\n") {
+				if strings.Contains(line, "completed task's hand-off decision") && strings.Contains(line, "task=task-"+tc.name) {
+					decisions = append(decisions, line)
+				}
+			}
+			if len(decisions) != 1 || !strings.Contains(decisions[0], fmt.Sprintf("published=%v", tc.want)) ||
+				!strings.Contains(decisions[0], "conversation=gchat:spaces/A/threads/B") || strings.Contains(decisions[0], tc.prompt) {
+				t.Fatalf("hand-off decision lines = %q, want one with published=%v and no prompt text", decisions, tc.want)
+			}
 			if task.State != lib.StateCompleted {
 				t.Fatalf("state = %s, want completed", task.State)
 			}
@@ -448,12 +463,12 @@ func TestCardsSettleTheAsk(t *testing.T) {
 func ptr(s string) *string { return &s }
 
 // A turn that files a card ends at its acknowledgement unless it came from
-// the console, MCP or the A2A door: neither a chat turn whose route the store
+// the console, MCP or the A2A door, or is a delegated child (#8909): neither a chat turn whose route the store
 // refused nor a turn with no chat conversation (the eval inject lane) holds
 // its task open while the card runs. Holding them dropped the agent's own
 // report of the card's result from the answer (#5170); the A2A door holds
 // again (#5180).
-func TestAPI_OnlyAConsoleOrA2ADoorTurnHoldsItsTaskWhileItsCardRuns(t *testing.T) {
+func TestAPI_OnlyAConsoleDoorOrDelegatedTurnHoldsItsTaskWhileItsCardRuns(t *testing.T) {
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("python3 not on PATH; the kanban fixture needs it")
 	}
@@ -462,12 +477,18 @@ func TestAPI_OnlyAConsoleOrA2ADoorTurnHoldsItsTaskWhileItsCardRuns(t *testing.T)
 	for _, tc := range []struct {
 		name, conversation string
 		storeStatus        int
+		via                map[string]any
 		holds              bool
 	}{
-		{"no-conversation", "", http.StatusOK, false},
-		{"route-refused", "gchat:spaces/A/threads/B", http.StatusBadRequest, false},
-		{"console", "console:tab-1", http.StatusOK, true},
-		{"a2a-door", "a2a:caller-1:ctx-hold", http.StatusOK, true},
+		{"no-conversation", "", http.StatusOK, nil, false},
+		{"route-refused", "gchat:spaces/A/threads/B", http.StatusBadRequest, nil, false},
+		{"console", "console:tab-1", http.StatusOK, nil, true},
+		{"a2a-door", "a2a:caller-1:ctx-hold", http.StatusOK, nil, true},
+		// A session's delegated child holds on a chat route too (#8909):
+		// its answer is the session's wake.
+		{"delegated-child", "gchat:spaces/A/threads/B", http.StatusOK, map[string]any{"taskId": "task-parent", "session": "session-abc", "waitCards": true}, true},
+		{"batch-child", "gchat:spaces/A/threads/D", http.StatusOK, map[string]any{"taskId": "task-parent", "session": "session-abc"}, false},
+		{"chat-turn", "gchat:spaces/A/threads/C", http.StatusOK, nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			contextID := "ctx-hold-" + tc.name
@@ -508,7 +529,7 @@ c.commit()
 			})
 			door.Store(b.ActivityURL())
 			c := gatewayClient(t, url)
-			submitFrom(t, c, "task-"+tc.name, contextID, tc.conversation, "check prod-a")
+			submitFromVia(t, c, "task-"+tc.name, contextID, tc.conversation, "check prod-a", tc.via)
 			if tc.holds {
 				time.Sleep(3 * time.Second)
 				got, err := c.TasksGet(testCtx(t), "platform", "task-"+tc.name)

@@ -52,6 +52,12 @@ TEAMS_RELAY_REQUEST_TIMEOUT_SECONDS = 60
 # on a stalled broker would hold an executor slot the reply itself needs.
 TEAMS_TYPING_REQUEST_TIMEOUT_SECONDS = 5
 TEAMS_TRUSTED_SERVICE_HOSTS = ("smba.trafficmanager.net", "api.botframework.com")
+# An IP literal is not a name under botframework.com, even when its zone or
+# its text ends with it, so a service URL whose authority holds the bracket or
+# whose host holds one of these characters is refused. The credential broker
+# refuses the same (url_host_is_ip_literal).
+TEAMS_SERVICE_HOST_IP_LITERAL_MARK = "["
+TEAMS_SERVICE_HOST_REFUSED_CHARS = ":%["
 # Conversations whose regional serviceUrl the adapter remembers (oldest out).
 TEAMS_SERVICE_URL_CACHE_MAX = 1024
 # Activity ids remembered as handled (oldest out), the A2A gateway's bound
@@ -193,6 +199,10 @@ def is_trusted_service_url(service_url: str) -> bool:
     if parsed.scheme != "https" or parsed.username or parsed.password:
         return False
     host = (parsed.hostname or "").lower()
+    if TEAMS_SERVICE_HOST_IP_LITERAL_MARK in parsed.netloc or any(
+        char in host for char in TEAMS_SERVICE_HOST_REFUSED_CHARS
+    ):
+        return False
     return (
         host in TEAMS_TRUSTED_SERVICE_HOSTS
         or host == "botframework.com"

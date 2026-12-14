@@ -11,6 +11,8 @@ import (
 	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
+
+	"github.com/gke-labs/kube-agents/a2a/internal/bustest"
 )
 
 // The bridge waits for the bus instead of exiting (#5962). The operator now
@@ -53,9 +55,7 @@ func newAsync(ctx context.Context, cfg Config) <-chan error {
 }
 
 func TestNewWaitsForTheRuntimeStateBucket(t *testing.T) {
-	port := int(testPort.Add(1))
-	bareServer(t, port)
-	url := fmt.Sprintf("nats://127.0.0.1:%d", port)
+	url := bareServer(t, anyPort).ClientURL()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
@@ -89,7 +89,8 @@ func TestNewWaitsForTheRuntimeStateBucket(t *testing.T) {
 }
 
 func TestNewWaitsForTheBusToServe(t *testing.T) {
-	port := int(testPort.Add(1))
+	// Below the ephemeral range (bustest.FreePorts), so nothing else is handed it during the wait.
+	port := bustest.FreePorts(t, 1)[0]
 	url := fmt.Sprintf("nats://127.0.0.1:%d", port)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -125,7 +126,8 @@ func TestNewWaitsForTheBusToServe(t *testing.T) {
 }
 
 func TestNewStopsWaitingWhenItsContextEnds(t *testing.T) {
-	url := fmt.Sprintf("nats://127.0.0.1:%d", int(testPort.Add(1)))
+	// Held for the whole test: dials are refused and no other socket can take it (freeLoopbackAddr).
+	url := "nats://" + freeLoopbackAddr(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := newAsync(ctx, busWaitConfig(url))
 	time.Sleep(300 * time.Millisecond)

@@ -64,7 +64,7 @@ import repo_ref
 
 DEFAULT_AGENT_HOME = "/opt/data"
 
-# The two keys of the `<agent>-gitops-state` ConfigMap this module reads.
+# The repository-list keys of the `<agent>-gitops-state` ConfigMap this module reads.
 #
 # `managed_repos` is the list the agent may *write* to: the credential
 # broker's push gate (`credential_proxy.repository_is_managed`), `resolve_repo`

@@ -245,7 +245,7 @@ func TestProfileWorkerRepoListCutsOnlyTheUserinfo(t *testing.T) {
 		"empty list":                         {`[]`, `[]`},
 		"empty value":                        {``, ``},
 	} {
-		got, ok := profileWorkerRepoList(tc.in)
+		got, ok := profileWorkerRepoList(tc.in, nil)
 		if !ok || got != tc.want {
 			t.Errorf("%s: %s copies %q, %v; want %q", name, tc.in, got, ok, tc.want)
 		}
@@ -269,7 +269,7 @@ func TestProfileWorkerRepoListCutsOnlyTheUserinfo(t *testing.T) {
 		"@ in a schemeless path": `[{"type":"github","url":"github.com/acme/tok@infra"}]`,
 		"git login, extra @":     `[{"type":"github","url":"git@github.com:o/r@tok"}]`,
 	} {
-		if got, ok := profileWorkerRepoList(bad); ok {
+		if got, ok := profileWorkerRepoList(bad, nil); ok {
 			t.Errorf("%s: %s copies %q; want refused, so the copy holds the marker", name, bad, got)
 		}
 	}
