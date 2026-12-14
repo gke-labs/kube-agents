@@ -712,7 +712,8 @@ type inlineScrubRule struct {
 	fn   func(s string, sink secretSink) string
 }
 
-// inlineScrubRules are ScrubInline's steps, in the order they run.
+// inlineScrubRules are ScrubInline's steps, in the order they run; the
+// listing rule (scrubTextListings) runs after them, from scrubInlineTo.
 // The names are for tests and the evidence tooling, which attribute a
 // redaction to the step that made it.
 var inlineScrubRules = []inlineScrubRule{
@@ -1542,6 +1543,29 @@ func scrubInlineTo(s string, sink secretSink) string {
 	if s == "" || s == Redacted {
 		return s
 	}
+	s = scrubInlineRules(s, sink)
+	if sink != nil {
+		// A sink takes the values and its caller drops the text (the
+		// tool-result collector): the listing rule tracks no value, so it
+		// has nothing to add there.
+		return s
+	}
+	// The listing rule reads the text the rules above have finished, so
+	// each of their results stands. When it changes the text, they read it
+	// once more, and then it does: a second scrub must change nothing.
+	for round := 0; round < textListingRounds; round++ {
+		listed := scrubTextListings(s)
+		if listed == s {
+			break
+		}
+		s = scrubInlineRules(listed, nil)
+	}
+	return s
+}
+
+// scrubInlineRules runs inlineScrubRules over s, handing the values they
+// redact to sink.
+func scrubInlineRules(s string, sink secretSink) string {
 	// When the marker step changes the text, the rules read it once more: a
 	// value it cut away from a marker can leave a word that an earlier rule
 	// then takes whole ("--password abc[REDACTED]<value>"), and a second
@@ -3010,81 +3034,12 @@ func mergeSpans(spans [][2]int) [][2]int {
 // with rows split as markdownTableCells does under codeAware.
 func markdownTableSpans(s string, sink secretSink, codeAware bool) [][2]int {
 	var spans [][2]int
-	type row struct{ cells [][2]int }
-	var block []row
+	var block [][][2]int
 	flush := func() {
-		if len(block) == 0 {
-			return
-		}
-		cols := map[int]secretKeyClass{}
-		start, firstCellKeys := 0, true
-		var valueCols []int // nil: every cell after the first
-		if len(block) >= 2 && markdownDelimiterRow(s, block[1].cells) {
-			for c, cell := range block[0].cells {
-				if class, ok := tableSecretKeyClass(s[cell[0]:cell[1]]); ok {
-					cols[c] = class
-				}
-			}
-			if h := block[0].cells; kubectlSecretListingHeader(s, h) && kubectlSecretListingRows(s, func() (cells [][][2]int) {
-				for _, r := range block[2:] {
-					cells = append(cells, r.cells)
-				}
-				return cells
-			}()) {
-				// `kubectl get secrets` as a table lists Secrets, never their
-				// values: its DATA is a key count. Only when every row reads
-				// as kubectl's own, so the header alone can't carry a value
-				// past the scrub.
-				block = block[:0]
-				return
-			}
-			if h := block[0].cells; len(h) >= 2 {
-				hasValue := false
-				for c := 1; c < len(h); c++ {
-					switch {
-					case tableHeaderIsValue(s, h[c]):
-						hasValue = true
-						valueCols = append(valueCols, c)
-					case !tableHeaderIsListing(s, h[c]):
-						valueCols = append(valueCols, c)
-					}
-				}
-				if !hasValue {
-					firstCellKeys = !tableHeaderIsListing(s, h[1])
-				}
-			}
-			start = 2
-		}
-		for _, r := range block[start:] {
-			if markdownDelimiterRow(s, r.cells) {
-				continue
-			}
-			if len(r.cells) >= 2 && firstCellKeys {
-				if class, ok := tableSecretKeyClass(s[r.cells[0][0]:r.cells[0][1]]); ok {
-					named := tableKeyNamed(s, r.cells[0])
-					cols := valueCols
-					if cols == nil {
-						for c := 1; c < len(r.cells); c++ {
-							cols = append(cols, c)
-						}
-					}
-					short := true
-					for _, c := range cols {
-						if c < len(r.cells) {
-							short = false
-							spans = append(spans, tableCellSpans(s, r.cells[c], class, named, sink)...)
-						}
-					}
-					if short { // a row shorter than its header: its last cell
-						spans = append(spans, tableCellSpans(s, r.cells[len(r.cells)-1], class, named, sink)...)
-					}
-				}
-			}
-			for c, class := range cols {
-				if c < len(r.cells) {
-					spans = append(spans, tableCellSpans(s, r.cells[c], class, tableKeyNamed(s, block[0].cells[c]), sink)...)
-				}
-			}
+		if len(block) >= 2 && markdownDelimiterRow(s, block[1]) {
+			spans = append(spans, tableBlockSpans(s, block[0], block[2:], true, sink)...)
+		} else if len(block) > 0 {
+			spans = append(spans, tableBlockSpans(s, nil, block, true, sink)...)
 		}
 		block = block[:0]
 	}
@@ -3096,13 +3051,95 @@ func markdownTableSpans(s string, sink secretSink, codeAware bool) [][2]int {
 			lineEnd += lineStart
 		}
 		if cells := markdownTableCells(s, lineStart, lineEnd, codeAware); cells != nil {
-			block = append(block, row{cells})
+			block = append(block, cells)
 		} else {
 			flush()
 		}
 		lineStart = lineEnd + 1
 	}
 	flush()
+	return spans
+}
+
+// tableBlockSpans is the value-cell spans of one table, by the rule
+// scrubMarkdownTables describes: header is the cells of its header row, or
+// nil for a table with none, and rows are the cells of each row below it.
+// A row of delimiter cells is passed over. keyRows says whether a row whose
+// first cell is a credential key is read by that cell; sink gets each
+// tracked value. The markdown-table rule and the listing rule
+// (scrubTextListings) call it. Each header cell is read a fixed number of
+// times for the table, not for each row, and each row cell a bounded number
+// of times, so the cost is linear in the cells.
+func tableBlockSpans(s string, header [][2]int, rows [][][2]int, keyRows bool, sink secretSink) [][2]int {
+	var spans [][2]int
+	type credentialColumn struct {
+		class secretKeyClass
+		named bool
+	}
+	cols := map[int]credentialColumn{}
+	firstCellKeys := keyRows
+	var valueCols []int // nil: every cell after the first
+	if header != nil {
+		for c, cell := range header {
+			if class, ok := tableSecretKeyClass(s[cell[0]:cell[1]]); ok {
+				cols[c] = credentialColumn{class, tableKeyNamed(s, cell)}
+			}
+		}
+		if kubectlSecretListingHeader(s, header) && kubectlSecretListingRows(s, rows) {
+			// `kubectl get secrets` as a table lists Secrets, never their
+			// values: its DATA is a key count. Only when every row reads
+			// as kubectl's own, so the header alone can't carry a value
+			// past the scrub.
+			return nil
+		}
+		if h := header; len(h) >= 2 {
+			hasValue := false
+			for c := 1; c < len(h); c++ {
+				switch {
+				case tableHeaderIsValue(s, h[c]):
+					hasValue = true
+					valueCols = append(valueCols, c)
+				case !tableHeaderIsListing(s, h[c]):
+					valueCols = append(valueCols, c)
+				}
+			}
+			if !hasValue {
+				firstCellKeys = keyRows && !tableHeaderIsListing(s, h[1])
+			}
+		}
+	}
+	for _, r := range rows {
+		if markdownDelimiterRow(s, r) {
+			continue
+		}
+		if len(r) >= 2 && firstCellKeys {
+			if class, ok := tableSecretKeyClass(s[r[0][0]:r[0][1]]); ok {
+				named := tableKeyNamed(s, r[0])
+				cols := valueCols
+				if cols == nil {
+					for c := 1; c < len(r); c++ {
+						cols = append(cols, c)
+					}
+				}
+				short := true
+				for _, c := range cols {
+					if c >= len(r) { // cols is in rising order
+						break
+					}
+					short = false
+					spans = append(spans, tableCellSpans(s, r[c], class, named, sink)...)
+				}
+				if short { // a row shorter than its header: its last cell
+					spans = append(spans, tableCellSpans(s, r[len(r)-1], class, named, sink)...)
+				}
+			}
+		}
+		for c := range r {
+			if col, ok := cols[c]; ok {
+				spans = append(spans, tableCellSpans(s, r[c], col.class, col.named, sink)...)
+			}
+		}
+	}
 	return spans
 }
 
