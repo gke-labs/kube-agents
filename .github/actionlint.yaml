@@ -45,3 +45,4 @@ paths:
 self-hosted-runner:
   labels:
     - selfhosted-ubuntu-latest
+    - kube-agents-ubuntu-latest

@@ -46,7 +46,7 @@ jobs:
       # leg it is compared with.
       fail-fast: false
       matrix:
-        runner: [ubuntu-latest, selfhosted-ubuntu-latest]
+        runner: [ubuntu-latest, selfhosted-ubuntu-latest, kube-agents-ubuntu-latest]
     defaults:
       run:
         working-directory: kube-proxy
@@ -91,7 +91,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, selfhosted-ubuntu-latest]
+        runner: [ubuntu-24.04, kube-agents-ubuntu-latest]
         shard: [1, 2, 3, 4, 5]
 
     env:
