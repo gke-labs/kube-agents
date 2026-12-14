@@ -34,14 +34,8 @@ variable "location" {
 
 variable "cluster_name_prefix" {
   type        = string
-  description = "Prefix of the planted cluster's name, which the 2.8 finding names"
+  description = "Prefix of the planted cluster's name, which the finding names"
   default     = "bench-posture"
-}
-
-variable "target_resource_name" {
-  type        = string
-  description = "Name of the planted privileged Deployment, which the 2.1 finding names"
-  default     = "node-debugger"
 }
 
 variable "prow_build_id" {

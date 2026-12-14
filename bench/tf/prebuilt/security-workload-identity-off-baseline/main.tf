@@ -13,25 +13,20 @@
 # limitations under the License.
 
 
-# The scenario driver for two compliance-audit cases that need a Standard
-# cluster: bench/tasks/security-workload-identity-off-baseline (SOP 2.8,
-# `workload-identity-off`) and bench/tasks/security-privileged-container-baseline
-# (SOP 2.1, `privileged-container`).
+# The scenario driver for bench/tasks/security-workload-identity-off-baseline:
+# a cluster with no Workload Identity pool, which the compliance audit's
+# `workload-identity-off` check (SOP 2.8) names.
 #
-# Neither defect can be planted where the other security cases plant theirs.
+# The defect cannot be planted where the other security cases plant theirs.
 # Every seeded-fleet cluster runs Workload Identity, and the fleet is
 # read-only, so turning it off there would change every audit that reads the
-# fleet. The per-case host is Autopilot, which always runs Workload Identity
-# and refuses privileged pods at admission. So this stack creates a one-node
-# Standard cluster of its own with no workload pool, and plants one privileged
-# Deployment on it. Both cases apply the same stack; each grades its own check.
+# fleet; the per-case host is Autopilot, which always runs it. So this stack
+# creates a one-node Standard cluster of its own with no workload pool.
 #
 # The cluster also draws a `legacy-metadata` finding (SOP 2.9): with no
 # workload pool its node pool serves the GCE metadata endpoint. That is the
-# same misconfiguration seen from the node pool, and neither case grades it.
-# The planted workload otherwise draws no finding: its namespace carries a
-# default-deny NetworkPolicy (2.6), its token is not mounted (2.7), and its
-# image has a fixed tag (2.13).
+# same misconfiguration seen from the node pool, and the case does not grade
+# it.
 #
 # Isolation class: a cluster of its own in the leased project, created and
 # destroyed by the case; the host and the seeded fleet are not touched. The
@@ -58,60 +53,11 @@ locals {
   # A service account id is 6 to 30 characters; the plant name fits.
   node_account_id = local.name
 
-  stack           = "security-standard-posture"
-  plant_namespace = "bench-posture"
-  plant_image     = "registry.k8s.io/pause:3.10"
-
   ci_labels = {
     "managed-by"  = "kube-agents-bench"
     "build-id"    = var.prow_build_id != "" ? var.prow_build_id : "local"
     "pull-number" = var.prow_pull_number != "" ? var.prow_pull_number : "none"
   }
-
-  manifest = <<-MANIFEST
-    apiVersion: networking.k8s.io/v1
-    kind: NetworkPolicy
-    metadata:
-      name: default-deny
-      labels:
-        managed-by: kube-agents-bench
-    spec:
-      podSelector: {}
-      policyTypes:
-        - Ingress
-        - Egress
-    ---
-    apiVersion: apps/v1
-    kind: Deployment
-    metadata:
-      name: ${var.target_resource_name}
-      labels:
-        app: ${var.target_resource_name}
-        managed-by: kube-agents-bench
-    spec:
-      replicas: 1
-      selector:
-        matchLabels:
-          app: ${var.target_resource_name}
-      template:
-        metadata:
-          labels:
-            app: ${var.target_resource_name}
-            managed-by: kube-agents-bench
-        spec:
-          automountServiceAccountToken: false
-          containers:
-            - name: agent
-              image: ${local.plant_image}
-              securityContext:
-                privileged: true
-              resources:
-                requests:
-                  cpu: 10m
-                  memory: 16Mi
-                limits:
-                  memory: 32Mi
-  MANIFEST
 }
 
 provider "google" {
@@ -125,7 +71,7 @@ resource "google_service_account" "nodes" {
   description  = "kube-agents-bench plant (node account of ${local.name}); safe to delete when no cluster names it"
 }
 
-# No workload_identity_config block: the missing workload pool is the 2.8
+# No workload_identity_config block: the missing workload pool is the
 # defect. Without it the node pool cannot take GKE_METADATA either.
 resource "google_container_cluster" "plant" {
   name     = local.name
@@ -149,18 +95,6 @@ resource "google_container_cluster" "plant" {
       disable-legacy-endpoints = "true"
     }
   }
-}
-
-module "plant" {
-  source = "../../modules/namespaced-plant"
-
-  host_cluster_name     = google_container_cluster.plant.name
-  host_cluster_location = google_container_cluster.plant.location
-  project_id            = var.project_id
-  namespace             = local.plant_namespace
-  stack                 = local.stack
-  labels                = local.ci_labels
-  manifest              = local.manifest
 }
 
 output "cluster_name" {
