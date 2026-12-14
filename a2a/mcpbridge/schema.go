@@ -152,7 +152,7 @@ func (s *Server) toolDefinitions() []ToolDefinition {
 					},
 					"reply_to": map[string]any{
 						"type":        "string",
-						"description": "When this message answers a card's report, the task the report said it was on (`on task <id>` in its heading); the agent then reads that report before answering (on the platform route, the install's default; a conversation on its own session pod does not read it yet). Omit for a message that answers no report.",
+						"description": "When this message answers a card's report, the task the report said it was on (`on task <id>` in its heading); the agent then reads that report before answering. Omit for a message that answers no report.",
 					},
 				},
 			},
@@ -223,7 +223,7 @@ func (s *Server) toolDefinitions() []ToolDefinition {
 
 // sendMessagePollHint points send_message's caller at poll_events for the card reports that
 // arrive after the answer; it is advertised only when the bridge forwards poll_events.
-const sendMessagePollHint = "Card reports that arrive after the answer can be read with poll_events, passing the conversation_token and since cursor the answer gives."
+const sendMessagePollHint = "Card reports, and a pending turn's delegated chain result, that arrive after the answer can be read with poll_events, passing the conversation_token and since cursor the answer gives."
 
 // pollEventsDefinition is poll_events' schema in the stock bridge, which forwards the call to the
 // in-cluster server. conversation_token is the server's own name for its argument, so the hint a
@@ -232,7 +232,7 @@ const sendMessagePollHint = "Card reports that arrive after the answer can be re
 func pollEventsDefinition() ToolDefinition {
 	return ToolDefinition{
 		Name: ToolPollEvents,
-		Description: "Read the card reports posted to a kube-agents conversation after a send_message answer returned, newer than a cursor. " +
+		Description: "Read the card reports, and the delegated chain results labelled with their root task id, posted to a kube-agents conversation after a send_message answer returned, newer than a cursor. " +
 			"Pass the conversation_token and since that the send_message answer (or the previous poll_events answer) gives; the answer returns the new cursor for the next call. " +
 			"The in-cluster server keeps reports live only: reports posted before it first heard of the conversation, or before it restarted, are gone.",
 		InputSchema: map[string]any{
@@ -240,7 +240,7 @@ func pollEventsDefinition() ToolDefinition {
 			"properties": map[string]any{
 				"conversation_token": map[string]any{
 					"type":        "string",
-					"description": "The server's token for the conversation, as a send_message answer reports it (\"later reports can be read with poll_events (conversation_token ...)\"). Takes precedence over conversation. A console:conv-… token from manage_session list belongs in conversation, though the bridge maps it here too.",
+					"description": "The server's token for the conversation, as a send_message answer reports it (\"poll_events (conversation_token ...)\"). Takes precedence over conversation. A console:conv-… token from manage_session list belongs in conversation, though the bridge maps it here too.",
 				},
 				"conversation": map[string]any{
 					"type":        "string",

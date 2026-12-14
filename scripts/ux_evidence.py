@@ -32,15 +32,12 @@ CHAT_RULES = REPO_ROOT / ".agents" / "rules" / "chat_ux.md"
 
 # What a user sees outside chat. The docs site counts for its rendering, not
 # its prose: a page's words are in the diff already, while a component or a
-# stylesheet shows only on the rendered page. The two browser UIs an install
-# ships, the web console and the A2A console, count whole, bar their tests and
-# pins, because their pages and their handlers share files.
+# stylesheet shows only on the rendered page. The browser UI an install ships,
+# the web console, counts whole, bar its tests and pins, because its page and
+# its handlers share files.
 SURFACES = (
-    "a2a/web/**",
     "a2a/cmd/web-console/**",
     "charts/kube-agents/templates/web-console.yaml",
-    "a2a/console/**",
-    "a2a/cmd/console/**",
     "docs/site/astro.config.mjs",
     "docs/site/public/**",
     "docs/site/src/assets/**",
@@ -78,7 +75,6 @@ NOT_RENDERED = (
     "**/package-lock.json",
     "**/tsconfig*.json",
     "**/vite.config.*",
-    "a2a/web/dev/**",
 )
 
 # Glob syntax glob_to_regex does not translate; a pattern using it is refused

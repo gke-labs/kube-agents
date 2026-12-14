@@ -56,6 +56,9 @@ _ORACLE_CASES = (
     ["platformAgent.cleanupHook.enabled=false"],
     ["operator.enabled=false", "hindsight.enabled=true"],
     ["webConsole.enabled=true"],
+    # The console behind an ingress gateway rolls with Recreate: no surge pod.
+    ["webConsole.enabled=true", "webConsole.gateway.hosts={console.example.com}",
+     "webConsole.gateway.ingressFrom[0].namespace=ingress", "webConsole.gateway.gatewayAuthenticates=true"],
     # The replay proxy, with the values its schema requires (the probe chart drops the
     # schema, but a real render needs them), at its default replicas and at 5.
     ["litellm.replayShadow.enabled=true", "litellm.replayShadow.image.repository=r",
@@ -115,7 +118,7 @@ data:
 # Totals for a stock install, re-derived by hand from values.yaml and footprint.yaml. These
 # are the same numbers the install prerequisites table quotes, so a change that moves one
 # without updating the other fails here. The A2A stack is in them: the three NATS servers,
-# two callouts, two verifiers, the console, the MCP server, the gateway and its standby, the
+# two callouts, two verifiers, the MCP server, the gateway and its standby, the
 # profile dispatcher, the provisioning Job, the hourly session-state compact Job (50m / 128Mi
 # requested, 200m / 768Mi limits, 128Mi ephemeral), the scope publisher's Job pod (counted on
 # every scope since #7106; 50m / 192Mi requested, 500m / 512Mi limits), and the hermes-bridge
@@ -130,14 +133,14 @@ _SESSION_LIMIT_MILLIS = 2000
 _SESSION_REQUEST_MEMORY_BYTES = 320 * 1024**2
 _SESSION_LIMIT_MEMORY_BYTES = 2 * 1024**3
 _SESSION_EPHEMERAL_BYTES = 1088 * 1024**2
-_DEFAULT_PODS = 24 + _DEFAULT_MAX_SESSIONS
-_DEFAULT_REQUESTS_CPU_MILLIS = 4636 + _DEFAULT_MAX_SESSIONS * _SESSION_REQUEST_MILLIS
-_DEFAULT_LIMITS_CPU_MILLIS = 24250 + _DEFAULT_MAX_SESSIONS * _SESSION_LIMIT_MILLIS
+_DEFAULT_PODS = 23 + _DEFAULT_MAX_SESSIONS
+_DEFAULT_REQUESTS_CPU_MILLIS = 4536 + _DEFAULT_MAX_SESSIONS * _SESSION_REQUEST_MILLIS
+_DEFAULT_LIMITS_CPU_MILLIS = 23750 + _DEFAULT_MAX_SESSIONS * _SESSION_LIMIT_MILLIS
 # Memory and ephemeral storage are summed by the same helper as CPU but were asserted
 # nowhere, so a generator that stopped parsing them could be regenerated and committed
 # together with a green `--check` (both sides move at once) and nothing would catch it.
-_DEFAULT_REQUESTS_MEMORY_BYTES = 15568 * 1024**2 + _DEFAULT_MAX_SESSIONS * _SESSION_REQUEST_MEMORY_BYTES
-_DEFAULT_LIMITS_MEMORY_BYTES = 34592 * 1024**2 + _DEFAULT_MAX_SESSIONS * _SESSION_LIMIT_MEMORY_BYTES
+_DEFAULT_REQUESTS_MEMORY_BYTES = 15440 * 1024**2 + _DEFAULT_MAX_SESSIONS * _SESSION_REQUEST_MEMORY_BYTES
+_DEFAULT_LIMITS_MEMORY_BYTES = 34336 * 1024**2 + _DEFAULT_MAX_SESSIONS * _SESSION_LIMIT_MEMORY_BYTES
 # Ephemeral-storage requests: the footprint's 11Gi (the agent pod's 3Gi and the credential
 # proxy's 8Gi) plus 640Mi (128Mi on each NATS server, on the provisioning Job and on the
 # session-state compact Job), LiteLLM's
@@ -1896,8 +1899,10 @@ class PreflightDecisionTest(unittest.TestCase):
         """For a PlatformAgent outside its namespace the operator counts the chart's pods from
         the chart's Deployments and StatefulSets there (a2aChartWorkloadsCount, #5006). Over
         every shape the oracle above checks, that count, run in Go on the rendered workloads,
-        must equal the figure the chart stamps. Go is required in CI, where the Python shards
-        set it up; the Go test must report PASS, so a skip there fails this test too."""
+        must equal the figure the chart stamps. The same renders also check that every claim
+        the chart creates is one a PlatformAgent volume source may not name. Go is required in
+        CI, where the Python shards set it up; the Go tests must report PASS, so a skip there
+        fails this test too."""
         if not _GO:
             if os.environ.get("CI"):
                 self.fail("go is not on PATH in CI; this test needs it to run the operator's count")
@@ -1920,13 +1925,16 @@ class PreflightDecisionTest(unittest.TestCase):
                 (case / "expected").write_text(str(stamped))
             go = subprocess.run(
                 [_GO, "test", "./internal/controller/", "-count=1", "-v",
-                 "-run", "^TestChartWorkloadsCountMatchesTheRenderedChart$"],
+                 "-run", "^(TestChartWorkloadsCountMatchesTheRenderedChart|TestTheChartsClaimsAreManagedClaims)$"],
                 cwd=_ROOT / "k8s-operator", capture_output=True, text=True,
                 env={**os.environ, "KUBE_AGENTS_CHART_RENDERS": renders},
             )
         self.assertEqual(go.returncode, 0, f"the operator's count differs from the chart's:\n{go.stdout[-4000:]}\n{go.stderr[-2000:]}")
         self.assertIn("--- PASS: TestChartWorkloadsCountMatchesTheRenderedChart", go.stdout)
         self.assertEqual(go.stdout.count("--- PASS: TestChartWorkloadsCountMatchesTheRenderedChart/case-"), len(_ORACLE_CASES))
+        # The same renders, for the claims the chart creates: each is one a
+        # PlatformAgent volume source may not name (agentv1alpha1.ManagedClaimName).
+        self.assertIn("--- PASS: TestTheChartsClaimsAreManagedClaims", go.stdout)
 
     def test_an_operator_only_release_refuses_a_count_past_the_cap(self) -> None:
         """The ConfigMap carries the annotation's 64-pod cap check (#4883): an operator-only
@@ -2561,7 +2569,7 @@ class PreflightDecisionTest(unittest.TestCase):
         )
         self.assertNotEqual(res.returncode, 0, "a too-small limits.cpu quota must fail")
         self.assertIn("  - limits.cpu:", res.stderr)
-        self.assertIn('"limits.cpu":"44750m"', res.stderr)
+        self.assertIn('"limits.cpu":"44250m"', res.stderr)
 
     def test_limits_memory_shortfall_is_enforced(self) -> None:
         """A quota deficient in limits.memory must be refused and named in the patch."""
@@ -2570,7 +2578,7 @@ class PreflightDecisionTest(unittest.TestCase):
         )
         self.assertNotEqual(res.returncode, 0, "a too-small limits.memory quota must fail")
         self.assertIn("  - limits.memory:", res.stderr)
-        self.assertIn('"limits.memory":"58144Mi"', res.stderr)
+        self.assertIn('"limits.memory":"57888Mi"', res.stderr)
 
     def test_limits_ephemeral_storage_shortfall_is_enforced(self) -> None:
         """A quota deficient in limits.ephemeral-storage must be refused and named in the patch."""
@@ -2592,7 +2600,7 @@ class PreflightDecisionTest(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0, "a too-small cpu shorthand quota must fail")
         self.assertIn("  - cpu:", res.stderr)
         # The release's 6136m, the session pods at the cap included, plus one LiteLLM surge Pod's 100m.
-        self.assertIn('"cpu":"6236m"', res.stderr)
+        self.assertIn('"cpu":"6136m"', res.stderr)
 
     def test_shorthand_memory_spelling_is_enforced(self) -> None:
         """`memory` is the shorthand spelling for `requests.memory` and must be checked."""
@@ -2602,7 +2610,7 @@ class PreflightDecisionTest(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0, "a too-small memory shorthand quota must fail")
         self.assertIn("  - memory:", res.stderr)
         # The release's 18768Mi, the session pods at the cap included, plus one LiteLLM surge Pod's 2Gi.
-        self.assertIn('"memory":"20816Mi"', res.stderr)
+        self.assertIn('"memory":"20688Mi"', res.stderr)
 
     def test_shorthand_ephemeral_storage_spelling_is_enforced(self) -> None:
         """`ephemeral-storage` is the shorthand spelling for `requests.ephemeral-storage`."""

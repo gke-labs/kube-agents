@@ -151,8 +151,9 @@ api_server_key = "REPLACE_WITH_A_STRONG_RANDOM_KEY"
 #   warning = 15
 #   drift   = 30
 # }
-# Redaction of every request body the gateway forwards to the provider; off by
-# default. ip_action is pseudonym, mask or off. See variables.tf.
+# Redaction of every request body the gateway forwards to the provider; on by
+# default. ip_action is pseudonym, mask or off; unset leaves IP literals alone.
+# See variables.tf.
 # litellm_redaction = {
 #   enabled     = true
 #   ip_action   = "pseudonym"
@@ -292,6 +293,26 @@ api_server_key = "REPLACE_WITH_A_STRONG_RANDOM_KEY"
 # capacity-obtainability skill's future-window probe (`gcloud beta compute
 # advice calendar-mode`). No viewer role carries the permission.
 # enable_calendar_mode_advice = true
+
+# Billing export queries: let the agent's shell read your Cloud Billing export
+# in BigQuery by named query. One input sets the chart value and creates the
+# two custom roles (kubeAgentsBillingExportRead on the tables' datasets,
+# kubeAgentsBillingExportJobs on the job project). A table with no
+# view_sources is the whole billing account's export and needs
+# acknowledge_whole_account = true; to show the agent less, point the table at
+# a view and list what the view reads in view_sources.
+# billing_export = {
+#   job_project = "my-management-project"
+#   location    = "US"
+#   standard_table = {
+#     table = "my-billing-project.billing.gcp_billing_export_v1_0123AB_CDEF45_6789AB"
+#   }
+#   max_bytes_billed_per_query = "1Gi"
+#   max_bytes_billed_per_day   = "50Gi"
+#   acknowledge_whole_account  = true
+#   # Projects this apply may create roles in; leave out for all of them.
+#   # manage_iam_in_projects = ["my-management-project"]
+# }
 
 # Multi-project scope: the projects, folders, organisations, Shared VPC hosts
 # and Metrics Scopes beyond project_id whose GKE clusters get a Cluster Agent, and what to leave

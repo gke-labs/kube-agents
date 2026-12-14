@@ -7,7 +7,7 @@ docs/designs/fleet-audit-collector-manifest.md, which `audit_report.py finish
 --manifest-file` cross-checks the published document against.
 
 **Scope: three streams' check tables in full.** `obtainability-audit`'s
-thirty-four-check roster (§3.1–§3.34 of `governance/obtainability_audit_sop.md`),
+thirty-six-check roster (§3.1–§3.36 of `governance/obtainability_audit_sop.md`),
 `compliance-audit`'s twenty-two-check roster (§2.1–§2.22 of
 `governance/compliance_audit_sop.md`), and `ai-security-audit`'s six-check
 roster (§3.1–§3.6 of `governance/ai_security_audit_sop.md`). Every check the
@@ -20,12 +20,14 @@ so their candidates carry a marker that keeps the automatic sweep from
 opening them (`TRIAGE_BY_SLUG`). Other streams have their own
 collectors (`fleet_drift.py`, `patch_readiness.py`) or none. The three streams
 collect in different shapes: obtainability answers most checks from one
-workload dump plus supplemental CRD and node-pool reads for §3.24/§3.26/§3.30/§3.31,
+workload dump plus supplemental CRD and node-pool reads for §3.24/§3.26/§3.30/§3.31/§3.35,
 Cloud Monitoring boot-disk/log-throughput and Cloud Logging kubelet rotation
 reads for §3.31 on Standard clusters, a pod
 read for §3.28 that is issued only when a workload is short of available pods
 or mid-rollout, targeted namespaced pod and `pods.metrics.k8s.io` reads for
-§3.32/§3.33 when observability collectors are present, and the reads its
+§3.32/§3.33 when observability collectors are present, a Cloud Logging read
+of the API server request log for §3.36 where a cluster writes it, with one
+bounded pod read per caller address it names, and the reads its
 declaration fields need; compliance issues
 several distinct `kubectl` and `gcloud` reads per cluster, seven of them
 best-effort cluster reads (five because their CRDs are not installed everywhere, two because
@@ -55,8 +57,8 @@ What this file does for the checks it covers:
   2. Fetches per-cluster credentials into an isolated kubeconfig — the same
      path convention every SOP already uses (`AGENTS.md`, "Cluster
      Credentials") — then runs the stream's context builder: one workload dump
-     plus supplemental CRD, node-pool and (when a workload is short of
-     available pods) pod reads for obtainability, several
+     plus supplemental CRD, node-pool, pod and Cloud Logging reads for
+     obtainability (each where its check calls for it), several
      distinct `kubectl`/`gcloud` reads for compliance, two dumps for
      ai-security, each behind its own fail-closed
      `jq -e`-equivalent gate so a truncated or empty result cannot read as a
@@ -101,6 +103,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from decimal import Decimal, InvalidOperation
 from pathlib import Path, PurePosixPath
@@ -1109,6 +1112,360 @@ _IMPACT_HOSTPATH_MOUNT_PROPAGATION_HOST_TO_CONTAINER = (
     "its persistent disk stays attached to the node until the container lets go."
 )
 
+# §3.35 `pid-exhaustion`: a container whose own command starts other processes
+# (a shell script that puts a job in the background with `&`, or a process
+# supervisor) on a node pool whose kubelet configuration sets no pod PID limit
+# (`config.kubeletConfig.podPidsLimit` unset, GKE's default). Every process
+# takes one of the node's process IDs; with no pod limit, a container that
+# leaks child processes is held back only by its node. Live tests recorded in
+# the case node-pid-pressure-fork-exhaustion took a node with no pod PID limit
+# to PIDPressure with leaking pods, with evictions of unrelated pods, and a pod
+# PID limit on the pool held each leak inside its pod. `minor`: the template
+# shows a container that can start processes, not a leak, and the excerpt says
+# so. An image's own entrypoint is read only for the supervisor images the
+# predicate below lists: a container that forks from any other entrypoint the
+# template does not override is not named. Autopilot is not applicable, as for
+# §3.31: the cluster owner manages no node pool there.
+PID_EXHAUSTION_SLUG = "pid-exhaustion"
+PID_POOLS_KEY = "pid_node_pools"
+POD_PIDS_LIMIT_FIELD = "podPidsLimit"
+KUBELET_CONFIG_FIELD = "kubeletConfig"
+MACHINE_TYPE_FIELD = "machineType"
+MACHINE_TYPE_UNKNOWN = "machine type not listed"
+# The forking shapes come from the readiness rule for the upgrade catalogue's entry 15
+# (fleet-upgrade-verification `readiness_rules/group_oom_kill.py`, `multi_process_shape`): a
+# supervisor program, a shell `-c` script with a background job read with the shell's grammar,
+# or an image whose entrypoint is a supervisor. One predicate for both checks, so the fleet's
+# readiness rule and this check name the same containers. A script it cannot read is not named.
+GROUP_OOM_KILL_MODULE = "readiness_rules.group_oom_kill"
+PID_SHAPE_IMPORT_FAILED_REASON = (
+    "{prefix} the forking-container predicate (`{module}`) could not be imported ({error}). "
+    "This check cleared nothing on this cluster."
+)
+# Node labels GKE sets from fields of the pool listing, so a selector on them is decided by the
+# listing: `kubernetes.io/os` and the OS distribution (`cos`, `ubuntu`) from `config.imageType`,
+# `kubernetes.io/arch` from the machine family, the instance type and machine family from
+# `config.machineType`, Spot and preemptible from `config.spot` and `config.preemptible`, the
+# accelerator from `config.accelerators`, the GKE metadata server from
+# `config.workloadMetadataConfig.mode`, and the zone from the pool's `locations`. A selector key neither these nor any pool's
+# `config.labels` decide (a compute class, a label set by a DaemonSet) leaves the workload's
+# pools unknown, and the check names nothing for that workload.
+OS_LABEL_KEYS = ("kubernetes.io/os", "beta.kubernetes.io/os")
+INSTANCE_TYPE_LABEL_KEYS = ("node.kubernetes.io/instance-type", "beta.kubernetes.io/instance-type")
+ZONE_LABEL_KEYS = ("topology.kubernetes.io/zone", "failure-domain.beta.kubernetes.io/zone")
+MACHINE_FAMILY_LABEL = "cloud.google.com/machine-family"
+SPOT_LABEL = "cloud.google.com/gke-spot"
+PREEMPTIBLE_LABEL = "cloud.google.com/gke-preemptible"
+ACCELERATOR_LABEL = "cloud.google.com/gke-accelerator"
+IMAGE_TYPE_FIELD = "imageType"
+POOL_LOCATIONS_FIELD = "locations"
+WINDOWS_IMAGE_PREFIX = "WINDOWS"
+OS_WINDOWS = "windows"
+OS_LINUX = "linux"
+ARCH_AMD64_VALUE = "amd64"
+# Arm machine families (Ampere Altra, Axion, NVIDIA Grace); any other family is amd64.
+ARM_MACHINE_FAMILIES = frozenset({"t2a", "c4a", "n4a", "a4x"})
+# Compute Engine names N1 custom and shared-core types with no family prefix
+# (`custom-4-8192`, `f1-micro`, `g1-small`), as `fleet_stockout._pool_family` reads them.
+PID_N1_TYPE_PREFIXES = frozenset({"custom", "f1", "g1"})
+PID_N1_FAMILY = "n1"
+# A GKE Sandbox pool: `config.sandboxConfig.type` GVISOR gives its nodes the label the gvisor
+# RuntimeClass selects on (`sandbox.gke.io/runtime: gvisor`).
+SANDBOX_CONFIG_FIELD = "sandboxConfig"
+SANDBOX_TYPE_FIELD = "type"
+SANDBOX_TYPE_GVISOR = "GVISOR"
+OS_DISTRIBUTION_LABEL = "cloud.google.com/gke-os-distribution"
+# `config.imageType` prefix -> the OS distribution label GKE sets.
+OS_DISTRIBUTION_BY_IMAGE_PREFIX = (("COS", "cos"), ("UBUNTU", "ubuntu"))
+METADATA_SERVER_LABEL = "iam.gke.io/gke-metadata-server-enabled"
+WORKLOAD_METADATA_FIELD = "workloadMetadataConfig"
+WORKLOAD_METADATA_MODE_FIELD = "mode"
+WORKLOAD_METADATA_GKE_MODE = "GKE_METADATA"
+SPOT_FIELD = "spot"
+PREEMPTIBLE_FIELD = "preemptible"
+ACCELERATORS_FIELD = "accelerators"
+ACCELERATOR_TYPE_FIELD = "acceleratorType"
+NODE_AFFINITY_FIELD = "nodeAffinity"
+REQUIRED_NODE_AFFINITY_FIELD = "requiredDuringSchedulingIgnoredDuringExecution"
+NODE_SELECTOR_TERMS_FIELD = "nodeSelectorTerms"
+MATCH_EXPRESSIONS_FIELD = "matchExpressions"
+MATCH_FIELDS_FIELD = "matchFields"
+# Required-affinity parts `_pool_satisfies_scheduling_selectors` does not read: a `matchFields`
+# term and a `Gt`/`Lt` expression. Each stands for a key no listing decides, so the workload's
+# pools are unknown and the check names nothing.
+UNREAD_AFFINITY_OPERATORS = frozenset({"Gt", "Lt"})
+UNREAD_AFFINITY_KEY_TEMPLATE = "{part}:{key}"
+# The keys `_pool_listed_label_sets` decides for every pool, present or absent.
+LISTING_DECIDED_LABEL_KEYS = frozenset(
+    {NODE_POOL_LABEL, MACHINE_FAMILY_LABEL, SPOT_LABEL, PREEMPTIBLE_LABEL, ACCELERATOR_LABEL,
+     OS_DISTRIBUTION_LABEL, METADATA_SERVER_LABEL, GVISOR_SANDBOX_TAINT_KEY,
+     *OS_LABEL_KEYS, *ARCH_LABEL_KEYS, *INSTANCE_TYPE_LABEL_KEYS, *ZONE_LABEL_KEYS}
+)
+MACHINE_FAMILY_SEPARATOR = "-"
+LABEL_TRUE = "true"
+PID_POOL_TEMPLATE = "{name} ({machine})"
+PID_POOL_JOIN = ", "
+PID_HIT_JOIN = "; "
+PID_COMMAND_JOIN = "; "
+PID_CONTAINER_HIT_TEMPLATE = "{container}: {how}"
+PID_EXHAUSTION_EXCERPT_TEMPLATE = (
+    "{hits}, on node pool {pools} with no pod PID limit: a process leak here "
+    "could exhaust the node's process IDs (read from the pod template and the "
+    "pool's kubelet configuration; not a measured leak)"
+)
+PID_EXHAUSTION_AUTOPILOT_NA_REASON = (
+    "Autopilot clusters do not expose user-managed node pools, so there is no "
+    "pool pod PID limit for the cluster owner to set."
+)
+PID_EXHAUSTION_POOLS_UNREAD_REASON = "{prefix} {error}. This check cleared nothing on this cluster."
+_IMPACT_PID_EXHAUSTION = (
+    "Each process in this container takes one of its node's process IDs, and "
+    "the pool sets no pod PID limit to stop one pod from taking them all. A "
+    "leak of child processes could use up the node's process IDs: the kubelet "
+    "then marks the node PIDPressure, evicts pods (other workloads' included) "
+    "and refuses new ones until the leak stops."
+)
+# §3.36 `heavy-list-caller`: a program that lists a whole resource type across
+# the whole cluster again and again, the pattern GKE's scalability guidance
+# names ("Use list and watch pattern instead of periodic listing"). The check
+# reads the caller from the API server's own request log, a cluster logging
+# component (`APISERVER`) that GKE leaves off by default. Of the kept records
+# tested, it alone names a caller: the Admin Activity audit log carries no
+# list, and the request metrics carry no caller. Data Access audit logs, off
+# by default too, were not tested.
+# Where the component is off, the check is not applicable instead of reporting
+# a clean cluster, and links Cloud Logging's pricing page with no advice to turn
+# it on: the owner weighs it (#5413).
+HEAVY_LIST_CALLER_SLUG = "heavy-list-caller"
+APISERVER_LOGGING_KEY = "apiserver_logging"
+POD_CIDR_KEY = "pod_cidr"
+CLUSTER_POD_CIDR_FIELD = "clusterIpv4Cidr"
+# A node pool given a pod range of its own names it in the listing, beside the
+# pool (read on five GKE clusters, Standard and Autopilot, 2026-12-10); its
+# pods are outside `clusterIpv4Cidr`.
+NODE_POOL_NETWORK_CONFIG_FIELD = "networkConfig"
+NODE_POOL_POD_CIDR_FIELD = "podIpv4CidrBlock"
+# A node's own address is shared by every `hostNetwork` pod and node component
+# on it, so no program behind it can be named.
+NODE_INTERNAL_ADDRESS_TYPE = "InternalIP"
+LOGGING_CONFIG_FIELD = "loggingConfig"
+LOGGING_COMPONENT_CONFIG_FIELD = "componentConfig"
+LOGGING_ENABLE_COMPONENTS_FIELD = "enableComponents"
+LOGGING_SERVICE_FIELD = "loggingService"
+LOGGING_SERVICE_NONE = "none"
+APISERVER_LOGGING_COMPONENT = "APISERVER"
+LOGGING_COMPONENTS_NONE_TEXT = "none"
+LOGGING_COMPONENTS_JOIN = ", "
+# Off is the GKE default, so the check is not applicable there rather than not
+# evaluated: an unevaluated slug makes every run on a default cluster partial
+# (no fix is announced resolved, the ledger never closes, and the unchanged-
+# fleet precheck never applies). The reason is published under Not applicable,
+# where it still says nothing was cleared. It names the setting, with no
+# command line and no verb of a cluster write: the text is copied into reports
+# and findings files, where a quoted cluster-update command reads as one to
+# run and a bare `update` beside a named read can complete one.
+APISERVER_LOGGING_OFF_REASON = (
+    "API server request logs are off on this cluster (its logging components: "
+    "{components}; `APISERVER` is not among them), and this check reads the "
+    "caller behind repeated cluster-wide lists from those logs alone, so it "
+    "does not apply here and cleared nothing. The setting is the `API_SERVER` "
+    "value of the `--logging` flag of a cluster; Cloud Logging bills it by "
+    "volume (cloud.google.com/stackdriver/pricing)."
+)
+APISERVER_LOGGING_UNKNOWN_REASON = (
+    "{prefix} the cluster listing carried no `loggingConfig`, so "
+    "whether API server request logs are on was not established. This check "
+    "cleared nothing on this cluster."
+)
+# The request read (step two, where the component is on). GKE writes one line
+# per request to the `container.googleapis.com/apiserver` log as the API
+# server's httplog, `"HTTP" verb="LIST" URI="/api/v1/pods?limit=500" ...
+# userAgent="..." srcIP="10.124.0.17:37052" ... resp=200` in
+# `jsonPayload.message` (read on GKE Standard 1.36.4, 2026-12-08). A line holds
+# no user name and no response size, so a caller is its source address and
+# user agent, and a finding is a count. The filter names no `watch`: the API
+# server logs a watch as `verb="WATCH"` (its `metrics.NormalizedVerb`,
+# Kubernetes 1.35; in ten minutes of that cluster's log every line with a
+# `watch` key was one, and no `LIST` line held the key), and
+# `cluster_wide_list_resource` reads the key of any line that does hold it.
+HEAVY_LIST_LOG_FILTER_TEMPLATE = (
+    'resource.type="k8s_control_plane_component" AND resource.labels.cluster_name="{cluster}" '
+    'AND resource.labels.location="{location}" AND resource.labels.component_name="apiserver" '
+    'AND jsonPayload.message:"verb=\\"LIST\\"" '
+    'AND NOT jsonPayload.message:"/namespaces/"'
+)
+HEAVY_LIST_WINDOW_MINUTES = 10
+HEAVY_LIST_FRESHNESS_ARG = f"{HEAVY_LIST_WINDOW_MINUTES}m"
+HEAVY_LIST_LOG_LIMIT = 5000
+HEAVY_LIST_LOG_TIMEOUT_S = 120
+# A caller is named when it lists one whole type cluster-wide at least this
+# often in the window: on average more than once every ten seconds. The
+# 2026-11-23 tests on #5413 found harm from ten such listers with no pause and
+# little from one every five seconds; the count names the pattern GKE's
+# guidance names, not a measured slowdown, and the finding says so.
+HEAVY_LIST_MIN_COUNT = 60
+# A request the server worked on counts: an answer (2xx) or a server-side
+# failure (5xx, such as a timeout on a huge unpaged list, which loaded objects
+# first). A refused or missing one (4xx: 401, 403, 404, 429) loaded nothing,
+# and an unauthenticated caller must not name itself into a finding.
+HTTPLOG_RESP_KEY = "resp"
+HTTPLOG_RESP_COUNTED_PREFIXES = ("2", "5")
+HEAVY_LIST_SOURCE_POD = "pod"
+HEAVY_LIST_SOURCE_OUTSIDE = "outside"
+HEAVY_LIST_SOURCE_PROVIDER = "provider"
+POD_KIND = "Pod"
+POD_PHASE_RUNNING = "Running"
+HTTPLOG_PAIR_RE = re.compile(r'([A-Za-z][\w-]*)=(?:"((?:[^"\\]|\\.)*)"|(\S+))')
+LOG_ENTRY_PAYLOAD_KEY = "jsonPayload"
+LOG_ENTRY_MESSAGE_KEY = "message"
+HTTPLOG_VERB_KEY = "verb"
+HTTPLOG_URI_KEY = "URI"
+HTTPLOG_SOURCE_KEY = "srcIP"
+HTTPLOG_AGENT_KEY = "userAgent"
+HTTPLOG_VERB_LIST = "LIST"
+# A list of a whole type across the cluster: no namespace in the path, and no
+# selector, continuation or true watch in the query (a continuation is a later
+# page of a list already counted; a first page counts as the list whatever its
+# `limit`, bar the count read below). A key whose value is empty, or holds only
+# white space and commas, narrows nothing. The API server reads an empty value
+# as absent (apimachinery's `labels.Parse` and `fields.ParseSelector`,
+# apiserver's `storage.ValidateListOptions`), a label selector of only white
+# space as none (its lexer skips space, tab, CR and LF) and a field selector of
+# only commas as none (each part is empty), all Kubernetes 1.35; it refuses
+# every other value of only white space and commas, and a refused request is
+# not counted. A `resourceVersion` or `resourceVersionMatch` chooses how fresh
+# the answer is and narrows nothing (in ten minutes of a GKE Standard 1.36.4
+# cluster's log on 2026-12-08 the second key was on watches only, which the
+# verb already leaves out).
+CLUSTER_WIDE_LIST_PATH_RE = re.compile(r"^/(?:api/v1|apis/([^/]+)/[^/]+)/([a-z0-9][a-z0-9.-]*)$")
+# A type is named as kubectl names it: its plural alone in the core group and
+# `<plural>.<group>` in any other, so types of one plural in two groups are
+# counted apart (`services` and Knative's `services.serving.knative.dev`).
+RESOURCE_GROUP_SEPARATOR = "."
+# The metrics API is not counted. The API server relays its requests to the
+# metrics server and loads no object for them, and the API has no watch to
+# move to. On a GKE Standard 1.36.4 cluster on 2026-12-10 it was the only one
+# of 132 APIService objects that a Service serves (`v1beta1.metrics.k8s.io`,
+# by `kube-system/metrics-server`), and its resources carried the verbs get
+# and list.
+UNCOUNTED_LIST_GROUPS = frozenset({"metrics.k8s.io"})
+NARROWING_QUERY_KEYS = frozenset({"labelSelector", "fieldSelector", "continue"})
+BLANK_SELECTOR_CHARS = ", \t\r\n"
+# A `watch` narrows only when the API server reads it as true. It reads `0`
+# and any case of `false` as a plain list, taking a repeated key's first value
+# (apimachinery's `Convert_Slice_string_To_bool`, Kubernetes 1.35), and the
+# Kubernetes Python client's own example passes `watch=False` with a plain list.
+WATCH_QUERY_KEY = "watch"
+WATCH_FALSE_VALUES = frozenset({"0", "false"})
+# A list that asks for one object is a count read, not a list of the type: the
+# reply holds one object and the count of the rest (kube-agents' own event
+# watcher reads a fleet's size this way). Not at resource version 0, where the
+# API server answers a type it caches from that cache and applies no limit
+# (`computeListLimit` in apiserver's cacher, Kubernetes 1.33 and 1.35). By
+# default it keeps no cache for events (`DefaultWatchCacheSizes`, Kubernetes
+# 1.35), so a one-object list of events is a count read at resource version 0
+# too. Both were read on a GKE Standard 1.36.4 cluster on 2026-12-10: a
+# one-object list of namespaces at resource version 0 returned every
+# namespace, and one of events, in either API group, returned one event and
+# the count of the rest. The limit is read as Go's `strconv.ParseInt` reads
+# it: a `+` and leading zeros are allowed. A client that walks a type one
+# object a page is not counted either: none of its requests loads more than
+# one object.
+LIMIT_QUERY_KEY = "limit"
+COUNT_READ_LIMIT = 1
+COUNT_READ_LIMIT_RE = re.compile(rf"\+?0*{COUNT_READ_LIMIT}")
+RESOURCE_VERSION_QUERY_KEY = "resourceVersion"
+RESOURCE_VERSION_FROM_CACHE = "0"
+# The types the API server keeps no cache for by default, as the list path's
+# (group, plural); the core group has no group in its path.
+UNCACHED_LIST_TYPES = frozenset({(None, "events"), ("events.k8s.io", "events")})
+# The query is read as the API server reads it (`req.URL.Query()`, which is
+# Go 1.25's `url.ParseQuery`): keys and values percent-decoded with `+` as a
+# space, a pair that holds a `;` or a bad escape dropped, and a repeated key's
+# first value.
+URI_QUERY_START = "?"
+QUERY_PAIR_SEPARATOR = "&"
+QUERY_VALUE_SEPARATOR = "="
+QUERY_REFUSED_SEPARATOR = ";"
+QUERY_BAD_ESCAPE_RE = re.compile(r"%(?![0-9A-Fa-f]{2})")
+LOOPBACK_SOURCE_PREFIXES = ("127.", "[::1]", "::1")
+# The pod at a caller's address: one page of a raw pod list with a field
+# selector, so the reply holds only the pods that have or had that address
+# (`make cluster-reads-check` refuses a whole-cluster `kubectl get pods -A`).
+FIELD_SELECTOR_QUERY_KEY = "fieldSelector"
+HEAVY_LIST_POD_IP_SELECTOR = "status.podIP={ip}"
+HEAVY_LIST_POD_JOIN_MAX_PAGES = 1
+POD_TEMPLATE_HASH_LABEL = "pod-template-hash"
+REPLICASET_KIND = "ReplicaSet"
+DEPLOYMENT_KIND = "Deployment"
+# S5's owner: a built-in Job's pod, a CronJob's run included, is not named. A
+# `Job` of another API group is a CRD wearing the name (as S3 reads it).
+HEAVY_LIST_S5_OWNER_KIND = "Job"
+BATCH_API_GROUP_PREFIX = "batch/"
+CONTEXT_UNEVALUATED_KEY = "unevaluated"
+CONTEXT_NOT_APPLICABLE_KEY = "not_applicable"
+# The address only: a user agent carries a client version, and an object that
+# moves renames the finding. The agent is in the excerpt.
+HEAVY_LIST_OUTSIDE_OBJECT = "caller at {ip}"
+HEAVY_LIST_EXCERPT_TEMPLATE = (
+    "listed {resource} cluster-wide {count} times in {window} minutes from {ip} "
+    "(user agent {agent}); periodic listing, read from the API server request log, "
+    "not a measured slowdown"
+)
+HEAVY_LIST_EXCERPT_JOIN = "; "
+# A caller's parts (one per address, user agent and type) come most-listed
+# first and fill this budget; the rest are counted, not listed, so the report's
+# excerpt clip (`audit_report.MAX_EXCERPT_CHARS`, 2000) never cuts off the
+# count of the rest or the truncation note. A user agent is the client's own
+# text, so it is cut to a length that leaves room for several parts.
+HEAVY_LIST_EXCERPT_BUDGET_CHARS = 1700
+HEAVY_LIST_AGENT_MAX_CHARS = 120
+HEAVY_LIST_MORE_PARTS = "and {count} more listings at the threshold"
+# The workload fields a hit carries for `emit` (a cluster check has no workload).
+RECONCILER_HIT_KEY = "reconciler"
+RELEASE_HIT_KEY = "release"
+# A cut-off read is newest first: a caller counted at the threshold in it has
+# at least that many in the window, so it is filed, with the note; a read that
+# named nobody decides nothing.
+HEAVY_LIST_TRUNCATED_NOTE = (
+    ". The read reached its limit of {limit} lines, so the counts are a lower bound."
+)
+HEAVY_LIST_TRUNCATED_CLEAN_REASON = (
+    "{prefix} the API server request log read reached its limit of {limit} lines "
+    "and named no caller, so the lines read cover only part of the window and a "
+    "caller may have been counted short. This check cleared nothing on this cluster."
+)
+HEAVY_LIST_READ_FAILED_REASON = (
+    "{prefix} the API server request log read failed ({error}), so the callers "
+    "were not counted. This check cleared nothing on this cluster."
+)
+HEAVY_LIST_RELAY_TIMEOUT_ERROR = "Cloud Logging relay timed out ({error})"
+HEAVY_LIST_READ_EXIT_ERROR = "`gcloud logging read` exited {rc} ({stderr})"
+HEAVY_LIST_READ_NOT_JSON_ERROR = "`gcloud logging read` returned non-JSON output"
+HEAVY_LIST_READ_NOT_A_LIST_ERROR = "`gcloud logging read` returned output that is not a JSON list"
+NO_STDERR_TEXT = "no stderr"
+# Without the pod range a pod's address reads as one of GKE's own and is never
+# named, so the check would report a clean cluster it did not read.
+HEAVY_LIST_NO_POD_RANGE_REASON = (
+    "{prefix} the cluster listing carried no readable pod address range "
+    "(`clusterIpv4Cidr`), so a pod's requests could not be told from GKE's own. "
+    "This check cleared nothing on this cluster."
+)
+# A caller at the threshold whose pod was not read cannot be named: filing it
+# by its address would skip the standard exclusions and rename the finding on
+# the next run that reads the pod.
+HEAVY_LIST_POD_READ_FAILED_REASON = (
+    "{prefix} the pod read for caller address {address} failed or did not fit "
+    "one page ({error}), so the program behind that caller was not established. "
+    "This check cleared nothing on this cluster."
+)
+_IMPACT_HEAVY_LIST_CALLER = (
+    "Each cluster-wide list makes the API server load, serialize and send every "
+    "object of the type at once; repeated without a pause, such lists queue "
+    "behind each other and slow or refuse other clients' requests. GKE's "
+    "guidance is to list once and then watch."
+)
+
 
 def _platform_script_dirs() -> tuple[str, ...]:
     checkout = Path(__file__).resolve().parents
@@ -1505,21 +1862,25 @@ CONFIGSYNC_OOM_REASON = "OOMKilled"
 CONFIGSYNC_OOM_MIN_RESTARTS = 2
 CONFIGSYNC_OOM_RECENT_SECONDS = 900
 # `check_serviceentry_host_collision` (§2.19). The Istio kind, fully qualified
-# so the read cannot land on another group's `serviceentries`.
+# so no reader takes it for another group's `serviceentries`.
 SERVICEENTRY_KIND = "serviceentries.networking.istio.io"
-# The read projects each entry to its namespace, name and spec, one
-# tab-separated line per entry. A full `-o json` list also carries every
-# entry's managedFields, annotations and status, which is most of its bytes and
-# what pushes a large mesh's reply past the credential proxy's output cap.
-# kubectl's jsonpath prints a map as JSON, so the spec field parses as JSON.
-# Measured on one cluster with the shell sandbox's default 2 GiB: correct to
-# 50,000 entries, but kubectl decodes every full object before projecting, so it
-# peaked at 917 MiB there (sandbox 1,160 MiB, against 239 MiB with no mesh). The
-# sandbox's memory guard kills the largest process near 1.75 GiB, so one mesh of
-# roughly 85-90k entries, or two large meshes read in the same sweep wave, ends
-# the read and leaves the check Undetermined. The SOP's §2.19 states the same.
-SERVICEENTRY_PROJECTION = 'jsonpath={range .items[*]}{.metadata.namespace}{"\\t"}{.metadata.name}{"\\t"}{.spec}{"\\n"}{end}'
-SERVICEENTRY_PROJECTION_FIELDS = 3
+# The read pages the kind through `collector_run.paged_list`, `PAGE_SIZE`
+# entries a page, on Istio's `v1` (served from 1.22) and, only when the API
+# server answers that with a 404, on `v1beta1` (served before it). A 404 on
+# both is Istio not installed. One `kubectl get -A -o jsonpath` read was
+# correct to 50,000 entries but decoded every full object before projecting,
+# so kubectl alone peaked at 917 MiB in the shell sandbox's default 2 GiB;
+# the same mesh read in pages of 500 peaked at 139 MiB.
+SERVICEENTRY_RESOURCES = (
+    "serviceentries.v1.networking.istio.io",
+    "serviceentries.v1beta1.networking.istio.io",
+)
+# What `kubectl get --raw` prints on a 404, which is the API server's answer
+# for a group or version it does not serve.
+SERVICEENTRY_ABSENT_MARKER = "the server could not find the requested resource"
+# The reason a read that paged cleanly is still Undetermined: an item, or its
+# `spec`, is not a JSON object, which the check could not read.
+SERVICEENTRY_NOT_AN_OBJECT_TEXT = "a ServiceEntry item or its spec is not an object"
 # Istio's `exportTo` values (`pkg/config/visibility`): namespace-local, every
 # namespace, and no namespace. Any other entry is a namespace name. An absent
 # or empty list exports to every namespace, the ServiceEntry reference's
@@ -1601,8 +1962,10 @@ default_run = functools.partial(collector_run.default_run, timeout=DEFAULT_TIMEO
 paged_dump = collector_run.paged_dump
 paged_command_text = collector_run.paged_command_text
 list_argv = collector_run.list_argv
+failed_page_text = collector_run.failed_page_text
 listing_fields = collector_run.listing_fields
 listed_node_pools = collector_run.listed_node_pools
+LISTED_NODE_POOLS_KEY = collector_run.LISTED_NODE_POOLS_KEY
 
 
 RunFn = Callable[..., Run]
@@ -1840,6 +2203,10 @@ def enumerate_clusters(project: str, *, run: RunFn = default_run) -> tuple[list[
                 "location": location,
                 "project": project,
                 "autopilot": bool((c.get("autopilot") or {}).get("enabled")),
+                # §3.36 reads whether the API server request log is on from
+                # the listing, with no command of its own.
+                APISERVER_LOGGING_KEY: apiserver_logging_components(c),
+                POD_CIDR_KEY: c.get(CLUSTER_POD_CIDR_FIELD) or "",
                 # The node pools this listing already returned, for the two
                 # streams that read them (`collector_run.listed_node_pools`).
                 **listing_fields(c, listing_argv),
@@ -2038,7 +2405,8 @@ DUMP_COMMAND_KINDS = (
     ",persistentvolumeclaims"
     # `namespaces,nodes` serve 3.24 (untargeted-compute-class-workload) and 3.30
     # (missing-ephemeral-storage-limit); `nodes` and `daemonsets` also serve 3.27
-    # (network-daemonset-missing-ccc-toleration).
+    # (network-daemonset-missing-ccc-toleration), and `nodes` 3.31
+    # (boot-disk-log-throughput) and 3.36 (heavy-list-caller, their addresses).
     ",namespaces,nodes"
     # `ingresses` serves 3.26 (ingress-gateway-healthcheck-mismatch).
     ",ingresses"
@@ -2306,6 +2674,11 @@ def release_of(meta: dict) -> dict | None:
     return {"namespace": namespace, "name": name, "application": application}
 
 
+
+def _opted_out(labels: dict, annotations: dict) -> bool:
+    """S4: the object carries the reliability-audit opt-out as a label or annotation."""
+    return labels.get(OPT_OUT_KEY) == OPT_OUT_EXEMPT_VALUE or annotations.get(OPT_OUT_KEY) == OPT_OUT_EXEMPT_VALUE
+
 def normalize_workloads(dump: dict) -> list[dict]:
     """Every workload template surviving S1–S5, as `{kind, ns, name, spec}`.
 
@@ -2327,7 +2700,7 @@ def normalize_workloads(dump: dict) -> list[dict]:
             continue
         if _defers_to_owner(meta):  # S3
             continue
-        if labels.get(OPT_OUT_KEY) == "exempt" or annotations.get(OPT_OUT_KEY) == "exempt":  # S4
+        if _opted_out(labels, annotations):  # S4
             continue
         spec = item.get("spec") or {}
         if spec.get("replicas") == 0:  # S5 (Job/CronJob ownership is covered by S3 above)
@@ -7024,6 +7397,22 @@ def check_missing_ephemeral_storage_limit(workload: dict, context: dict) -> dict
     }
 
 
+
+def _heavy_list_step(
+    cluster: dict, kubeconfig: Path, context: dict, commands: dict, *, run: RunFn, workloads: list[dict]
+) -> None:
+    """§3.36 for one cluster, Standard or Autopilot: not applicable where the
+    request log is off, unevaluated where the listing does not say, else the read."""
+    if HEAVY_LIST_CALLER_SLUG not in commands:
+        return
+    logging_reason = heavy_list_logging_reason(cluster)
+    if logging_reason is None:
+        _collect_heavy_list_callers(cluster, kubeconfig, context, commands, run=run, workloads=workloads)
+        return
+    key, reason = logging_reason
+    commands.pop(HEAVY_LIST_CALLER_SLUG, None)
+    context.setdefault(key, {})[HEAVY_LIST_CALLER_SLUG] = reason
+
 # --------------------------------------------------------------------------- #
 # obtainability-audit §3.31 (`boot-disk-log-throughput`): node-pool boot-disk
 # sizing against measured log/disk write throughput, kubelet log-rotation
@@ -8742,6 +9131,546 @@ def check_hostpath_mount_propagation(workload: dict, context: dict) -> dict | No
             else _IMPACT_HOSTPATH_MOUNT_PROPAGATION_HOST_TO_CONTAINER
         ),
     }
+
+
+def _group_oom_kill_rule():
+    """The readiness rule module whose `multi_process_shape` names a forking container."""
+    _upgrade_readiness()
+    return importlib.import_module(GROUP_OOM_KILL_MODULE)
+
+
+def _forking_shape(container: dict) -> str | None:
+    """How a container starts other processes, by the readiness rule's predicate, or
+    None; a script that predicate cannot read is None here."""
+    rule = _group_oom_kill_rule()
+    shape = rule.multi_process_shape(container)
+    return None if shape == rule.SHAPE_UNREADABLE else shape
+
+
+def _pool_listed_label_sets(pool: dict) -> list[dict]:
+    """The node labels a pool listing states for the pool's nodes, one set per zone:
+    the labels GKE derives from pool fields, the pool name, and `config.labels`."""
+    config = pool.get("config") or {}
+    machine = str(config.get(MACHINE_TYPE_FIELD) or "")
+    family = machine.split(MACHINE_FAMILY_SEPARATOR, 1)[0]
+    if family in PID_N1_TYPE_PREFIXES:
+        family = PID_N1_FAMILY
+    image = str(config.get(IMAGE_TYPE_FIELD) or "").upper()
+    labels: dict = {NODE_POOL_LABEL: pool.get("name") or ""}
+    for key in OS_LABEL_KEYS:
+        labels[key] = OS_WINDOWS if image.startswith(WINDOWS_IMAGE_PREFIX) else OS_LINUX
+    if family:
+        labels[MACHINE_FAMILY_LABEL] = family
+        for key in ARCH_LABEL_KEYS:
+            labels[key] = ARCH_ARM64_VALUE if family in ARM_MACHINE_FAMILIES else ARCH_AMD64_VALUE
+    if machine:
+        for key in INSTANCE_TYPE_LABEL_KEYS:
+            labels[key] = machine
+    for prefix, distribution in OS_DISTRIBUTION_BY_IMAGE_PREFIX:
+        if image.startswith(prefix):
+            labels[OS_DISTRIBUTION_LABEL] = distribution
+    if (config.get(WORKLOAD_METADATA_FIELD) or {}).get(WORKLOAD_METADATA_MODE_FIELD) == WORKLOAD_METADATA_GKE_MODE:
+        labels[METADATA_SERVER_LABEL] = LABEL_TRUE
+    if (config.get(SANDBOX_CONFIG_FIELD) or {}).get(SANDBOX_TYPE_FIELD) == SANDBOX_TYPE_GVISOR:
+        labels[GVISOR_SANDBOX_TAINT_KEY] = GVISOR_RUNTIME_CLASS
+    if config.get(SPOT_FIELD):
+        labels[SPOT_LABEL] = LABEL_TRUE
+    if config.get(PREEMPTIBLE_FIELD):
+        labels[PREEMPTIBLE_LABEL] = LABEL_TRUE
+    accelerators = [a.get(ACCELERATOR_TYPE_FIELD) for a in config.get(ACCELERATORS_FIELD) or [] if isinstance(a, dict)]
+    if accelerators and accelerators[0]:
+        labels[ACCELERATOR_LABEL] = accelerators[0]
+    labels.update(config.get("labels") or {})
+    zones = [z for z in pool.get(POOL_LOCATIONS_FIELD) or [] if z]
+    if not zones:
+        return [labels]
+    return [{**labels, **{key: zone for key in ZONE_LABEL_KEYS}} for zone in zones]
+
+
+def _template_selector_keys(template: dict) -> set[str]:
+    """Every key the template's node selector and required node affinity name. A `matchFields`
+    term or a `Gt`/`Lt` expression, which the scheduling helpers do not read, adds a key no
+    listing decides."""
+    keys = set(template.get("nodeSelector") or {})
+    required = ((template.get("affinity") or {}).get(NODE_AFFINITY_FIELD) or {}).get(REQUIRED_NODE_AFFINITY_FIELD) or {}
+    for term in required.get(NODE_SELECTOR_TERMS_FIELD) or []:
+        for e in term.get(MATCH_EXPRESSIONS_FIELD) or []:
+            if not e.get("key"):
+                continue
+            unread = e.get("operator") in UNREAD_AFFINITY_OPERATORS
+            keys.add(UNREAD_AFFINITY_KEY_TEMPLATE.format(part=e.get("operator"), key=e["key"]) if unread else e["key"])
+        keys.update(
+            UNREAD_AFFINITY_KEY_TEMPLATE.format(part=MATCH_FIELDS_FIELD, key=f.get("key"))
+            for f in term.get(MATCH_FIELDS_FIELD) or []
+        )
+    return keys
+
+
+def _pool_with_labels(pool: dict, labels: dict) -> dict:
+    """The pool as `_pool_satisfies_scheduling_selectors` reads it, carrying `labels`."""
+    return {**pool, "config": {**(pool.get("config") or {}), "labels": labels}}
+
+
+def _pool_pod_pids_limited(pool: dict) -> bool:
+    """Whether a node pool's kubelet configuration sets a pod PID limit."""
+    raw = ((pool.get("config") or {}).get(KUBELET_CONFIG_FIELD) or {}).get(POD_PIDS_LIMIT_FIELD)
+    try:
+        return int(raw or 0) > 0
+    except (TypeError, ValueError):
+        return False
+
+
+def check_pid_exhaustion(workload: dict, context: dict) -> dict | None:
+    """§3.35 -- a container or init container that starts other processes
+    (`_forking_shape`), where a pool the workload can run on sets no pod PID
+    limit: its node selector and required node affinity match the labels the
+    listing states for the pool's nodes (`_pool_listed_label_sets`, any zone),
+    and it tolerates the pool's taints. A selector key the listing does not
+    decide leaves the pools unknown and names nothing."""
+    pools = context.get(PID_POOLS_KEY) or []
+    if not pools:
+        # Not read (Autopilot, a failed pool read or a missing predicate): nothing to name.
+        return None
+    template = workload["template"]
+    containers = (template.get("containers") or []) + (template.get("initContainers") or [])
+    hits = [
+        PID_CONTAINER_HIT_TEMPLATE.format(container=c.get("name") or MOUNT_PROPAGATION_CONTAINER_DEFAULT_NAME, how=how)
+        for c in containers
+        if isinstance(c, dict) and (how := _forking_shape(c))
+    ]
+    if not hits:
+        return None
+    # The selectors GKE admission adds to the pods: a namespace or cluster default ComputeClass
+    # (as §3.30 reads it), and the gvisor RuntimeClass's sandbox node selector.
+    effective_selector = dict(template.get("nodeSelector") or {})
+    default_cc = _default_compute_class_for_workload(workload, context)
+    if default_cc:
+        effective_selector[COMPUTE_CLASS_LABEL] = default_cc
+    if template.get("runtimeClassName") == GVISOR_RUNTIME_CLASS:
+        effective_selector[GVISOR_SANDBOX_TAINT_KEY] = GVISOR_RUNTIME_CLASS
+    effective_template = {**template, "nodeSelector": effective_selector}
+    decided = set(LISTING_DECIDED_LABEL_KEYS)
+    for pool in pools:
+        decided.update((pool.get("config") or {}).get("labels") or {})
+    if not _template_selector_keys(effective_template) <= decided:
+        return None
+    tolerations = _gke_effective_tolerations(effective_template)
+    reachable = [
+        p for p in pools
+        if _tolerates_pool(tolerations, p)
+        and any(
+            _pool_satisfies_scheduling_selectors(effective_template, _pool_with_labels(p, labels))
+            for labels in _pool_listed_label_sets(p)
+        )
+    ]
+    open_pools = [p for p in reachable if not _pool_pod_pids_limited(p)]
+    if not open_pools:
+        return None
+    named = PID_POOL_JOIN.join(
+        PID_POOL_TEMPLATE.format(
+            name=p.get("name") or "",
+            machine=(p.get("config") or {}).get(MACHINE_TYPE_FIELD) or MACHINE_TYPE_UNKNOWN,
+        )
+        for p in open_pools
+    )
+    return {
+        "object": f"{workload['kind']}/{workload['name']}",
+        "excerpt": PID_EXHAUSTION_EXCERPT_TEMPLATE.format(hits=PID_HIT_JOIN.join(hits), pools=named),
+        "impact": _IMPACT_PID_EXHAUSTION,
+    }
+
+
+def apiserver_logging_components(item: dict) -> list[str] | None:
+    """The logging components a `clusters list` item enables, or None when the
+    item carries no `loggingConfig` (an older listing, or a field mask).
+    A cluster whose `loggingService` is `none` sends nothing to Cloud Logging,
+    whatever its components say, so it reads as no component at all."""
+    if str(item.get(LOGGING_SERVICE_FIELD) or "") == LOGGING_SERVICE_NONE:
+        return []
+    config = item.get(LOGGING_CONFIG_FIELD)
+    if not isinstance(config, dict):
+        return None
+    components = (config.get(LOGGING_COMPONENT_CONFIG_FIELD) or {}).get(LOGGING_ENABLE_COMPONENTS_FIELD) or []
+    return [str(c) for c in components if isinstance(c, str)]
+
+
+def heavy_list_logging_reason(cluster: dict) -> tuple[str, str] | None:
+    """Why §3.36 cannot read this cluster's callers, as (context key, reason):
+    `not_applicable` where the API server request log is off, `unevaluated`
+    where the listing did not say; None when the log is on and the read may run."""
+    components = cluster.get(APISERVER_LOGGING_KEY)
+    if components is None:
+        return CONTEXT_UNEVALUATED_KEY, APISERVER_LOGGING_UNKNOWN_REASON.format(prefix=UNDETERMINED_PREFIX)
+    if APISERVER_LOGGING_COMPONENT in components:
+        return None
+    return CONTEXT_NOT_APPLICABLE_KEY, APISERVER_LOGGING_OFF_REASON.format(
+        components=LOGGING_COMPONENTS_JOIN.join(components) or LOGGING_COMPONENTS_NONE_TEXT,
+    )
+
+
+def check_heavy_list_caller(context: dict) -> list[dict]:
+    """§3.36 -- the callers the request-log read put on the context; that read
+    names each one it counted at or above the threshold (`_collect_heavy_list_callers`)."""
+    return list(context.get(HEAVY_LIST_CALLER_SLUG) or [])
+
+
+def parse_httplog(message: str) -> dict[str, str]:
+    """The key="value" pairs of one API server httplog line."""
+    return {key: quoted if quoted else bare for key, quoted, bare in HTTPLOG_PAIR_RE.findall(message or "")}
+
+
+def list_query_params(query: str) -> dict[str, str]:
+    """Each key's first value in a request's query, as the API server reads it."""
+    params: dict[str, str] = {}
+    for pair in query.split(QUERY_PAIR_SEPARATOR):
+        if not pair or QUERY_REFUSED_SEPARATOR in pair or QUERY_BAD_ESCAPE_RE.search(pair):
+            continue
+        key, _, value = pair.partition(QUERY_VALUE_SEPARATOR)
+        params.setdefault(urllib.parse.unquote_plus(key), urllib.parse.unquote_plus(value))
+    return params
+
+
+def cluster_wide_list_resource(uri: str) -> str | None:
+    """The resource a request lists across the whole cluster, as `<plural>` in
+    the core group and `<plural>.<group>` in any other, or None when the
+    request is namespaced, narrowed by a selector, a watch or a later page, is
+    a count read, or lists the metrics API."""
+    path, _, query = (uri or "").partition(URI_QUERY_START)
+    match = CLUSTER_WIDE_LIST_PATH_RE.match(path)
+    if not match or match.group(1) in UNCOUNTED_LIST_GROUPS:
+        return None
+    params = list_query_params(query)
+    if any(params.get(key, "").strip(BLANK_SELECTOR_CHARS) for key in NARROWING_QUERY_KEYS):
+        return None
+    watch = params.get(WATCH_QUERY_KEY)
+    if watch is not None and watch.lower() not in WATCH_FALSE_VALUES:
+        return None
+    one_object = COUNT_READ_LIMIT_RE.fullmatch(params.get(LIMIT_QUERY_KEY, "")) is not None
+    cached = match.groups() not in UNCACHED_LIST_TYPES
+    if one_object and not (cached and params.get(RESOURCE_VERSION_QUERY_KEY) == RESOURCE_VERSION_FROM_CACHE):
+        return None
+    group, plural = match.groups()
+    return f"{plural}{RESOURCE_GROUP_SEPARATOR}{group}" if group else plural
+
+
+def count_cluster_wide_lists(entries: list) -> dict[tuple[str, str, str], int]:
+    """(source address without its port, user agent, resource) -> how many
+    cluster-wide lists of that resource the caller made in the entries."""
+    counts: dict[tuple[str, str, str], int] = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        payload = entry.get(LOG_ENTRY_PAYLOAD_KEY)
+        line = parse_httplog(str((payload if isinstance(payload, dict) else {}).get(LOG_ENTRY_MESSAGE_KEY) or ""))
+        if line.get(HTTPLOG_VERB_KEY) != HTTPLOG_VERB_LIST:
+            continue
+        if not line.get(HTTPLOG_RESP_KEY, "").startswith(HTTPLOG_RESP_COUNTED_PREFIXES):
+            continue
+        resource = cluster_wide_list_resource(line.get(HTTPLOG_URI_KEY, ""))
+        if resource is None:
+            continue
+        source = line.get(HTTPLOG_SOURCE_KEY, "")
+        address = source.rpartition(":")[0] or source
+        key = (address, line.get(HTTPLOG_AGENT_KEY, ""), resource)
+        counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
+def heavy_list_source_kind(
+    address: str, pod_cidrs: tuple[str, ...], node_addresses: frozenset[str] = frozenset()
+) -> str:
+    """'pod' for an address in one of the cluster's pod ranges, 'outside' for
+    any other public address that is not a node's own (a client outside the
+    cluster, kube-agents' own host included; also a VPC client where the VPC
+    uses public ranges privately, and a caller at a node's external address),
+    and 'provider' for every other address: loopback, a node's own address
+    (its `InternalIP`), private ranges and the shared range 100.64.0.0/10 (the
+    control plane, the nodes' own components and the VPC's clients), which
+    are not named."""
+    if address.startswith(LOOPBACK_SOURCE_PREFIXES):
+        return HEAVY_LIST_SOURCE_PROVIDER
+    try:
+        ip = ipaddress.ip_address(address.strip("[]"))
+    except ValueError:
+        return HEAVY_LIST_SOURCE_PROVIDER
+    networks = (_pod_network(cidr) for cidr in pod_cidrs)
+    if any(network is not None and ip in network for network in networks):
+        return HEAVY_LIST_SOURCE_POD
+    if str(ip) in node_addresses:
+        return HEAVY_LIST_SOURCE_PROVIDER
+    return HEAVY_LIST_SOURCE_OUTSIDE if ip.is_global else HEAVY_LIST_SOURCE_PROVIDER
+
+
+def _pod_network(pod_cidr: str) -> ipaddress.IPv4Network | ipaddress.IPv6Network | None:
+    """A pod range as a network, or None for an empty one or one that does
+    not parse."""
+    try:
+        return ipaddress.ip_network(pod_cidr, strict=False) if pod_cidr else None
+    except ValueError:
+        return None
+
+
+def heavy_list_pod_cidrs(cluster: dict) -> tuple[str, ...]:
+    """The cluster's pod ranges from its listing: its own (`clusterIpv4Cidr`)
+    first, then each listed node pool's where it differs. Empty when the
+    cluster's own is absent or does not parse; a pool with no readable range
+    adds none."""
+    own = str(cluster.get(POD_CIDR_KEY) or "")
+    if _pod_network(own) is None:
+        return ()
+    cidrs = [own]
+    pools = cluster.get(LISTED_NODE_POOLS_KEY)
+    for pool in pools if isinstance(pools, list) else []:
+        config = pool.get(NODE_POOL_NETWORK_CONFIG_FIELD) if isinstance(pool, dict) else None
+        cidr = str((config if isinstance(config, dict) else {}).get(NODE_POOL_POD_CIDR_FIELD) or "")
+        if cidr not in cidrs and _pod_network(cidr) is not None:
+            cidrs.append(cidr)
+    return tuple(cidrs)
+
+
+def node_internal_addresses(nodes: list) -> frozenset[str]:
+    """Each node's internal addresses (`status.addresses`), from the nodes the
+    audit read."""
+    found: set[str] = set()
+    for node in nodes:
+        status = node.get("status") if isinstance(node, dict) else None
+        for entry in (status if isinstance(status, dict) else {}).get("addresses") or []:
+            if isinstance(entry, dict) and entry.get("type") == NODE_INTERNAL_ADDRESS_TYPE and entry.get("address"):
+                found.add(str(entry["address"]))
+    return frozenset(found)
+
+
+def _controlling_owner_ref(pod: dict) -> dict:
+    """The owner reference that controls a pod (the one marked `controller`,
+    else the first), whole, or {} for a pod with none."""
+    refs = [o for o in (pod.get("metadata") or {}).get("ownerReferences") or [] if isinstance(o, dict)]
+    return next(iter(sorted(refs, key=lambda o: not o.get("controller"))), {})
+
+
+def _pod_owner(pod: dict) -> tuple[str, str, str]:
+    """(namespace, kind, name) of the workload that owns a pod: a ReplicaSet
+    whose name ends in its pod's pod-template-hash is read as its Deployment
+    (any other ReplicaSet is named itself); a pod with no owner is named
+    itself."""
+    meta = pod.get("metadata") or {}
+    namespace = str(meta.get("namespace") or "")
+    owner = _controlling_owner_ref(pod)
+    if not owner:
+        return namespace, POD_KIND, str(meta.get("name") or "")
+    kind, name = str(owner.get("kind") or ""), str(owner.get("name") or "")
+    template_hash = (meta.get("labels") or {}).get(POD_TEMPLATE_HASH_LABEL)
+    if kind == REPLICASET_KIND and template_hash and name.endswith(f"-{template_hash}"):
+        return namespace, DEPLOYMENT_KIND, name[: -len(template_hash) - 1]
+    return namespace, kind, name
+
+
+def _heavy_list_pod_excluded(pod: dict, owner_kind: str, owner: tuple[str, str, str], survivors: frozenset) -> bool:
+    """The standard exclusions for §3.36's pod caller. A Job's pod is S5. A pod
+    of a workload this audit reads is named only when that workload survives
+    S1–S5 (`survivors`, `normalize_workloads`'s output), so the label, opt-out
+    and replica rules are decided on the workload as for every other check. A
+    pod with no such owner is read for S2 and S4 on its own metadata."""
+    first = _controlling_owner_ref(pod)
+    if first.get("kind") == HEAVY_LIST_S5_OWNER_KIND and str(first.get("apiVersion") or "").startswith(BATCH_API_GROUP_PREFIX):
+        return True
+    if owner_kind in WORKLOAD_KINDS:
+        return owner not in survivors
+    meta = pod.get("metadata") or {}
+    labels, annotations = meta.get("labels") or {}, meta.get("annotations") or {}
+    return ADDON_MANAGER_MODE_LABEL in labels or _opted_out(labels, annotations)  # S2, S4
+
+
+def heavy_list_hits(
+    counts: dict,
+    pod_cidrs: tuple[str, ...],
+    pods_by_ip: dict[str, dict],
+    *,
+    truncated: bool,
+    survivors: frozenset,
+    node_addresses: frozenset[str] = frozenset(),
+    workload_records: dict[tuple[str, str, str], dict] | None = None,
+) -> list[dict]:
+    """§3.36's hits: each caller with a resource listed at least
+    `HEAVY_LIST_MIN_COUNT` times, grouped by the workload (or outside caller)
+    it resolves to. A provider address and a pod the standard exclusions drop
+    (`_heavy_list_pod_excluded`, S1 here) are left out, and so is a pod address
+    with no pod (gone since): the exclusions are read from the pod. A hit on a
+    workload carries that workload's `reconciler` and `release` from
+    `workload_records`, keyed as `survivors` is, since a cluster check's
+    finding takes them from its hit."""
+    grouped: dict[tuple[str, str], dict] = {}
+    for (address, agent, resource), count in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])):
+        if count < HEAVY_LIST_MIN_COUNT:
+            continue
+        kind = heavy_list_source_kind(address, pod_cidrs, node_addresses)
+        if kind == HEAVY_LIST_SOURCE_PROVIDER:
+            continue
+        namespace, obj = "", HEAVY_LIST_OUTSIDE_OBJECT.format(ip=address)
+        pod = pods_by_ip.get(address) if kind == HEAVY_LIST_SOURCE_POD else None
+        if kind == HEAVY_LIST_SOURCE_POD and pod is None:
+            # Gone since its lists. Its namespace and owner decide the standard
+            # exclusions, so the address alone is not named.
+            continue
+        if pod is not None:
+            namespace, owner_kind, owner_name = _pod_owner(pod)
+            if _is_system_namespace(namespace):  # S1
+                continue
+            if _heavy_list_pod_excluded(pod, owner_kind, (namespace, owner_kind, owner_name), survivors):
+                continue
+            obj = f"{owner_kind}/{owner_name}"
+        hit = grouped.setdefault((namespace, obj), {"namespace": namespace, "object": obj, "parts": []})
+        if pod is not None:
+            record = (workload_records or {}).get((namespace, owner_kind, owner_name)) or {}
+            for key in (RECONCILER_HIT_KEY, RELEASE_HIT_KEY):
+                if record.get(key):
+                    hit[key] = record[key]
+        hit["parts"].append(
+            HEAVY_LIST_EXCERPT_TEMPLATE.format(
+                resource=resource,
+                count=count,
+                window=HEAVY_LIST_WINDOW_MINUTES,
+                ip=address,
+                agent=agent[:HEAVY_LIST_AGENT_MAX_CHARS],
+            )
+        )
+    hits = []
+    for hit in grouped.values():
+        parts = hit.pop("parts")
+        kept, used = parts[:1], len(parts[0])
+        for part in parts[1:]:
+            used += len(HEAVY_LIST_EXCERPT_JOIN) + len(part)
+            if used > HEAVY_LIST_EXCERPT_BUDGET_CHARS:
+                break
+            kept.append(part)
+        if len(kept) < len(parts):
+            kept.append(HEAVY_LIST_MORE_PARTS.format(count=len(parts) - len(kept)))
+        excerpt = HEAVY_LIST_EXCERPT_JOIN.join(kept)
+        if truncated:
+            excerpt += HEAVY_LIST_TRUNCATED_NOTE.format(limit=HEAVY_LIST_LOG_LIMIT)
+        hits.append({**hit, "excerpt": excerpt})
+    return hits
+
+
+def _read_heavy_list_log(cluster: dict, *, run: RunFn) -> tuple[list, str, str | None, bool]:
+    """(entries, command, error or None, truncated) for the window's LIST lines.
+    The filter names the cluster, so it takes its own time bound when that name
+    holds the word that takes the read's bound off (`with_time_bound`)."""
+    window = datetime.timedelta(minutes=HEAVY_LIST_WINDOW_MINUTES)
+    filter_text = with_time_bound(
+        HEAVY_LIST_LOG_FILTER_TEMPLATE.format(cluster=cluster["name"], location=cluster["location"]), window
+    )
+    argv = [
+        "gcloud", "logging", "read", filter_text,
+        "--project", cluster["project"],
+        "--freshness", HEAVY_LIST_FRESHNESS_ARG,
+        "--limit", str(HEAVY_LIST_LOG_LIMIT),
+        "--format", "json",
+    ]
+    cmd = shlex.join(argv)
+    stdout: str | None = None
+    lr = _logging_reads_module()
+    if lr is not None:
+        try:
+            stdout = lr.read_json(
+                cluster["project"],
+                lr.freshness_filter(filter_text, window),
+                HEAVY_LIST_LOG_LIMIT,
+                timeout_s=HEAVY_LIST_LOG_TIMEOUT_S,
+            )
+        except lr.ReadTimedOut as exc:
+            return [], cmd, HEAVY_LIST_RELAY_TIMEOUT_ERROR.format(error=exc), False
+    if stdout is None:
+        result = run(argv, timeout=HEAVY_LIST_LOG_TIMEOUT_S)
+        if result.rc != 0:
+            stderr = result.stderr.strip()[:ERROR_EXCERPT_CHARS] or NO_STDERR_TEXT
+            return [], cmd, HEAVY_LIST_READ_EXIT_ERROR.format(rc=result.rc, stderr=stderr), False
+        stdout = result.stdout
+    try:
+        parsed = json.loads(stdout) if stdout.strip() else []
+    except ValueError:
+        return [], cmd, HEAVY_LIST_READ_NOT_JSON_ERROR, False
+    if not isinstance(parsed, list):
+        return [], cmd, HEAVY_LIST_READ_NOT_A_LIST_ERROR, False
+    return parsed, cmd, None, len(parsed) >= HEAVY_LIST_LOG_LIMIT
+
+
+def _heavy_list_unevaluated(context: dict, commands: dict, reason: str) -> None:
+    """Record §3.36 as not evaluated with `reason` and drop its command, so the
+    cluster reads as partial and no earlier finding of the check is resolved."""
+    context.setdefault(CONTEXT_UNEVALUATED_KEY, {})[HEAVY_LIST_CALLER_SLUG] = reason
+    commands.pop(HEAVY_LIST_CALLER_SLUG, None)
+
+
+def _collect_heavy_list_callers(
+    cluster: dict, kubeconfig: Path, context: dict, commands: dict, *, run: RunFn, workloads: list[dict]
+) -> None:
+    """§3.36 step two: count the window's cluster-wide lists by caller, look up
+    the pod behind each pod address at or above the threshold, and put the hits
+    on the context. A listing with no readable pod range, a failed log read,
+    a pod read that fails or does not fit one page, and a cut-off log read that
+    names no caller each leave the check not evaluated; the pod reads stop at
+    the first that fails."""
+    pod_cidrs = heavy_list_pod_cidrs(cluster)
+    if not pod_cidrs:
+        _heavy_list_unevaluated(context, commands, HEAVY_LIST_NO_POD_RANGE_REASON.format(prefix=UNDETERMINED_PREFIX))
+        return
+    entries, log_cmd, log_err, truncated = _read_heavy_list_log(cluster, run=run)
+    if log_err is not None:
+        _heavy_list_unevaluated(
+            context, commands, HEAVY_LIST_READ_FAILED_REASON.format(prefix=UNDETERMINED_PREFIX, error=log_err)
+        )
+        return
+    commands[HEAVY_LIST_CALLER_SLUG] = _record(log_cmd, Run([], 0, json.dumps(entries, sort_keys=True), "", 0.0))
+    counts = count_cluster_wide_lists(entries)
+    addresses = sorted(
+        {
+            address
+            for (address, _agent, _resource), count in counts.items()
+            if count >= HEAVY_LIST_MIN_COUNT and heavy_list_source_kind(address, pod_cidrs) == HEAVY_LIST_SOURCE_POD
+        }
+    )
+    pods_by_ip: dict[str, dict] = {}
+    env = {**os.environ, "KUBECONFIG": str(kubeconfig)}
+    for address in addresses:
+        parsed, lookup = paged_dump(
+            (PODS_KIND,),
+            run=run,
+            query={FIELD_SELECTOR_QUERY_KEY: HEAVY_LIST_POD_IP_SELECTOR.format(ip=address)},
+            max_pages=HEAVY_LIST_POD_JOIN_MAX_PAGES,
+            env=env,
+            timeout=DEFAULT_TIMEOUT_S,
+        )
+        if parsed is None:
+            error = (lookup.stderr or "").strip()[:ERROR_EXCERPT_CHARS] or NO_STDERR_TEXT
+            _heavy_list_unevaluated(
+                context,
+                commands,
+                HEAVY_LIST_POD_READ_FAILED_REASON.format(prefix=UNDETERMINED_PREFIX, address=address, error=error),
+            )
+            return
+        items = parsed.get("items") or []
+        running = [p for p in items if isinstance(p, dict) and (p.get("status") or {}).get("phase") == POD_PHASE_RUNNING]
+        if running or items:
+            pods_by_ip[address] = (running or items)[0]
+    workload_records = {(w["ns"], w["kind"], w["name"]): w for w in workloads}
+    node_addresses = node_internal_addresses(context.get(CONTEXT_NODES) or [])
+    hits = heavy_list_hits(
+        counts,
+        pod_cidrs,
+        pods_by_ip,
+        truncated=truncated,
+        survivors=frozenset(workload_records),
+        node_addresses=node_addresses,
+        workload_records=workload_records,
+    )
+    if truncated and not hits:
+        _heavy_list_unevaluated(
+            context,
+            commands,
+            HEAVY_LIST_TRUNCATED_CLEAN_REASON.format(prefix=UNDETERMINED_PREFIX, limit=HEAVY_LIST_LOG_LIMIT),
+        )
+        return
+    context[HEAVY_LIST_CALLER_SLUG] = hits
 
 # --------------------------------------------------------------------------- #
 # obtainability-audit §3.31 (`boot-disk-log-throughput`): node-pool boot-disk
@@ -12295,6 +13224,22 @@ OBTAINABILITY_CHECKS: tuple[CheckSpec, ...] = (
         None,
         _IMPACT_HOSTPATH_MOUNT_PROPAGATION_HOST_TO_CONTAINER,
     ),
+    CheckSpec(
+        PID_EXHAUSTION_SLUG,
+        CHECK_KIND_WORKLOAD,
+        check_pid_exhaustion,
+        SEVERITY_MINOR,
+        None,
+        _IMPACT_PID_EXHAUSTION,
+    ),
+    CheckSpec(
+        HEAVY_LIST_CALLER_SLUG,
+        CHECK_KIND_CLUSTER,
+        check_heavy_list_caller,
+        SEVERITY_MINOR,
+        None,
+        _IMPACT_HEAVY_LIST_CALLER,
+    ),
 )
 
 def _condition(item: dict, condition_type: str) -> dict | None:
@@ -13632,6 +14577,10 @@ def _collect_obtainability(
     if OBSERVABILITY_AGENT_OOM_SLUG in commands or FLUENTBIT_CPU_THROTTLING_SLUG in commands:
         read_observability_pods_and_metrics(context, commands, dump, kubeconfig, run=run)
 
+    # §3.36 reads the API server, which Autopilot runs as Standard does, so it
+    # runs before the two modes part.
+    _heavy_list_step(cluster, kubeconfig, context, commands, run=run, workloads=workloads)
+
     if cluster.get("autopilot"):
         if "untargeted-compute-class-workload" in commands:
             commands.pop("untargeted-compute-class-workload", None)
@@ -13649,6 +14598,9 @@ def _collect_obtainability(
             context.setdefault("not_applicable", {})[BOOT_DISK_LOG_THROUGHPUT_SLUG] = (
                 AUTOPILOT_BOOT_DISK_NOT_APPLICABLE_REASON
             )
+        if PID_EXHAUSTION_SLUG in commands:
+            commands.pop(PID_EXHAUSTION_SLUG, None)
+            context.setdefault("not_applicable", {})[PID_EXHAUSTION_SLUG] = PID_EXHAUSTION_AUTOPILOT_NA_REASON
         return CollectedContext(context, workloads, commands)
 
     np_state: dict[str, object] = {"done": False, "ok": False, "pools": [], "cmd": "", "err": None}
@@ -13772,6 +14724,29 @@ def _collect_obtainability(
             monitoring_session=monitoring_session,
             boot_disk_cache=boot_disk_cache,
         )
+
+    if PID_EXHAUSTION_SLUG in commands:
+        try:
+            _group_oom_kill_rule()
+        except ImportError as exc:
+            commands.pop(PID_EXHAUSTION_SLUG, None)
+            context.setdefault("unevaluated", {})[PID_EXHAUSTION_SLUG] = PID_SHAPE_IMPORT_FAILED_REASON.format(
+                prefix=UNDETERMINED_PREFIX, module=GROUP_OOM_KILL_MODULE, error=exc
+            )
+    if PID_EXHAUSTION_SLUG in commands:
+        pools_listed, pid_pools, np_cmd, np_err = _ensure_node_pools()
+        if pools_listed:
+            context[PID_POOLS_KEY] = pid_pools
+            pools_text = json.dumps(pid_pools, sort_keys=True)
+            commands[PID_EXHAUSTION_SLUG] = _record(
+                PID_COMMAND_JOIN.join([record["command"], np_cmd]),
+                Run([], 0, dump_run.stdout + pools_text, "", dump_run.duration_s),
+            )
+        else:
+            commands.pop(PID_EXHAUSTION_SLUG, None)
+            context.setdefault("unevaluated", {})[PID_EXHAUSTION_SLUG] = PID_EXHAUSTION_POOLS_UNREAD_REASON.format(
+                prefix=UNDETERMINED_PREFIX, error=np_err
+            )
 
     return CollectedContext(context, workloads, commands)
 
@@ -13953,31 +14928,44 @@ def _configsync_disposition(
     return "", _record("; ".join(cmd for cmd, _ in served), combined)
 
 
-def _parse_serviceentry_projection(result: Run) -> list[dict] | None:
-    """The projected read's lines as ServiceEntry-shaped objects, or `None` when
-    the read failed or a line is not `<namespace>\\t<name>\\t<spec JSON>`.
-    The credential proxy exits non-zero on a reply it cuts (`run_and_gate`
-    says which shim), which reads as a failed read; a line cut short also
-    fails to parse. A cut that falls exactly on a line break under a shim
-    that exits 0 would read as fewer entries, which nothing here can tell."""
-    if result.rc != 0:
+def _serviceentry_objects(listed: dict | None) -> list[dict] | None:
+    """The paged list's items cut to the namespace, name and spec the check
+    reads, or `None` when the read failed or an item is not an object or
+    carries a `spec` that is not one. An absent or null `spec` reads as `{}`."""
+    if listed is None:
         return None
     items = []
-    for line in result.stdout.splitlines():
-        if not line.strip():
-            continue
-        fields = line.split("\t", SERVICEENTRY_PROJECTION_FIELDS - 1)
-        if len(fields) != SERVICEENTRY_PROJECTION_FIELDS:
+    for item in listed.get("items") or []:
+        if not isinstance(item, dict):
             return None
-        namespace, name, spec_text = fields
-        try:
-            spec = json.loads(spec_text) if spec_text.strip() else {}
-        except json.JSONDecodeError:
-            return None
+        spec = item.get("spec")
+        if spec is None:
+            spec = {}
         if not isinstance(spec, dict):
             return None
-        items.append({"metadata": {"namespace": namespace, "name": name}, "spec": spec})
+        metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+        items.append({
+            "metadata": {"namespace": str(metadata.get("namespace") or ""), "name": str(metadata.get("name") or "")},
+            "spec": spec,
+        })
     return items
+
+
+def _serviceentry_absent(result: Run) -> bool:
+    """True when a failed page is the API server's 404 for the collection."""
+    return result.rc not in (0, TIMEOUT_RC) and SERVICEENTRY_ABSENT_MARKER in result.stderr
+
+
+def _read_serviceentries(paged: Callable[[str], tuple[dict | None, Run]]) -> tuple[dict | None, Run, str]:
+    """§2.19's read: each of `SERVICEENTRY_RESOURCES` in turn through `paged`,
+    moving to the next only when the API server answered 404. Returns the
+    parsed list (or `None`), the `Run` of the last read and the resource it
+    read, so a 404 on the last one means every version answered 404."""
+    for resource in SERVICEENTRY_RESOURCES:
+        parsed, result = paged(resource)
+        if parsed is not None or not _serviceentry_absent(result):
+            break
+    return parsed, result, resource
 
 
 def _serviceentry_disposition(items: list[dict] | None, result: Run) -> str:
@@ -13991,25 +14979,26 @@ def _serviceentry_disposition(items: list[dict] | None, result: Run) -> str:
             "Istio's ServiceEntry kind is served on this cluster but no namespace "
             "declares one, so there is no host two declarations could share."
         )
+    page = failed_page_text(result.argv)
     if result.rc == TIMEOUT_RC:
         return (
-            f"{UNDETERMINED_PREFIX} `kubectl get {SERVICEENTRY_KIND} -A` did not finish within "
+            f"{UNDETERMINED_PREFIX} `{page}` did not finish within "
             f"{DEFAULT_TIMEOUT_S}s and was killed, so whether any host is declared twice "
             "was not established. This check cleared nothing on this cluster."
         )
-    if result.rc != 0 and RESOURCE_TYPE_ABSENT_MARKER in result.stderr:
+    if _serviceentry_absent(result):
         return (
-            "Istio is not installed on this cluster: `kubectl get` answered that the "
-            f"server does not serve {SERVICEENTRY_KIND}. No ServiceEntry routes anything here."
+            "Istio is not installed on this cluster: the API server answered 404 for "
+            f"{SERVICEENTRY_KIND} on both v1 and v1beta1. No ServiceEntry routes anything here."
         )
     stderr = result.stderr.strip()[:ERROR_EXCERPT_CHARS] or "no stderr"
     detail = (
-        f"exited {result.rc} without saying the kind is unserved ({stderr})"
+        f"exited {result.rc} without a 404 for the kind ({stderr})"
         if result.rc != 0
-        else "exited 0 but returned output this collector could not read as a list of objects"
+        else f"exited 0 but returned output this collector could not read as a list of objects ({stderr})"
     )
     return (
-        f"{UNDETERMINED_PREFIX} `kubectl get {SERVICEENTRY_KIND} -A` {detail}, so whether "
+        f"{UNDETERMINED_PREFIX} `{page}` {detail}, so whether "
         "any host is declared twice was not established. This check cleared nothing on "
         "this cluster."
     )
@@ -14488,12 +15477,16 @@ def _collect_compliance(
 
     # Istio's ServiceEntries, for §2.19. Ungated like the Config Sync reads
     # above and for the same reason: most clusters run no mesh, and an unserved
-    # kind is their ordinary answer. One projected read (SERVICEENTRY_PROJECTION
-    # says why), parsed line by line so a reply the proxy cut reads as
+    # kind is their ordinary answer. Paged, v1 then v1beta1
+    # (SERVICEENTRY_RESOURCES says why); a failed or cut page reads as
     # Undetermined rather than as a shorter list.
-    serviceentry_argv = ["kubectl", "get", SERVICEENTRY_KIND, "-A", "-o", SERVICEENTRY_PROJECTION]
-    result = run(serviceentry_argv, env={**os.environ, "KUBECONFIG": str(kubeconfig)}, timeout=DEFAULT_TIMEOUT_S)
-    serviceentry_items = _parse_serviceentry_projection(result)
+    serviceentry_parsed, result, serviceentry_resource = _read_serviceentries(paged)
+    serviceentry_items = _serviceentry_objects(serviceentry_parsed)
+    if serviceentry_parsed is not None and serviceentry_items is None:
+        result = result._replace(rc=0, stderr=SERVICEENTRY_NOT_AN_OBJECT_TEXT)
+    # The full objects are not kept past the cut: the sweep's threads share one
+    # process, and a large mesh's annotations and status would stay alive in it.
+    del serviceentry_parsed
     serviceentry_reason = _serviceentry_disposition(serviceentry_items, result)
     if serviceentry_reason.startswith(UNDETERMINED_PREFIX):
         context.setdefault("unevaluated", {})[SERVICEENTRY_HOST_COLLISION_SLUG] = serviceentry_reason
@@ -14501,7 +15494,7 @@ def _collect_compliance(
         context.setdefault("not_applicable", {})[SERVICEENTRY_HOST_COLLISION_SLUG] = serviceentry_reason
     else:
         context["serviceentries"] = serviceentry_items
-        commands[SERVICEENTRY_HOST_COLLISION_SLUG] = _record(f"KUBECONFIG={kubeconfig} {shlex.join(serviceentry_argv)}", result)
+        commands[SERVICEENTRY_HOST_COLLISION_SLUG] = _record(paged_text(serviceentry_resource), result)
 
     # Every ServiceAccount, not only `default`: §2.14 looks up the one each
     # workload names, and a read narrowed to `default` left it nothing to find

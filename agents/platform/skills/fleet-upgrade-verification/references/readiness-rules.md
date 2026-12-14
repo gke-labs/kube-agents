@@ -58,7 +58,9 @@ numbered rule, and is listed last here.
   `N2_CPUS`, etc.; for Spot/Preemptible pools, `PREEMPTIBLE_<FAMILY>_CPUS` when `limit > 0`, else
   `PREEMPTIBLE_CPUS` when `limit > 0`, else the base metric, never falling back to N1/E2 `CPUS`),
   GPU family quotas, boot disk quotas (`SSD_TOTAL_GB`, `DISKS_TOTAL_GB`, or Hyperdisk), and
-  `IN_USE_ADDRESSES` when nodes are not private. Any shortfall blocks; a failed `region_quotas`
+  `IN_USE_ADDRESSES` when nodes are not private. N4, C4 and the other families whose CPU limit is a
+  Service Usage per-family bucket have no `<FAMILY>_CPUS` metric there, so such a pool's CPUs are a
+  note saying they went unchecked, never a pass. Any shortfall blocks; a failed `region_quotas`
   read or unreadable nodes for a blue-green pool is `unknown`; `RECONCILING`/`PROVISIONING` pools
   and Autopilot clusters are skipped. Action: Keep `maxSurge` at least 1 and `maxUnavailable` 0
   with one node of headroom, or give the stranded pods a node they may schedule on. For a short Pod

@@ -336,9 +336,11 @@ The rules that keep this safe:
   project's repository has its own history; the fleet audit's clone directory, `declared-intent-`
   and eight random characters; a GKE operation ID (`operation-<epoch ms>-<uuid>`), whose type
   and status stay literal; and a Cloud Monitoring alert policy or condition id
-  (`alertPolicies/<id>/conditions/<id>`, or a Cloud Console link's `/monitoring/alerting/policies/<id>`, which binds to the same placeholder), which the monitoring fixture creates afresh every run. An uppercase or shorter value under either key stays literal, and so does a
-  full one when the request also holds a shorter form of it (a spent revision's 12 hex): separate
-  placeholders would lose that one abbreviates the other. A node pool's instance group and its nodes
+  (`alertPolicies/<id>/conditions/<id>`, or a Cloud Console link's `/monitoring/alerting/policies/<id>`, which binds to the same placeholder), which the monitoring fixture creates afresh every run. An uppercase or shorter value under either key stays literal. Any commit, in any of these
+  shapes, also stays literal when the request, anywhere (text the key drops and assistant words
+  included), holds a longer or shorter form of it (`repo@c4d5e6f` beside `/commit/c4d5e6f7a8b9`, a
+  spent revision's 12 hex beside the branch's 40): separate placeholders would lose that one
+  abbreviates the other. An answer that holds a commit kept literal this way, whole, shortened or lengthened, isn't saved. A node pool's instance group and its nodes
   share a hash but get separate placeholders on purpose: nothing infers a node's group or zone from
   the hash (zones come from node labels, which stay literal, and group-to-pool links from
   `instanceGroupUrls`). An answer that quotes a bound commit
@@ -459,7 +461,7 @@ Between the two trials we fixed one cause of misses. The model sometimes answers
 in two different ways that do the same thing, such as looking up its own kanban card with no
 arguments one time and with its card's id the next. The cache had saved only one of the two, so a
 replay that got the other answer missed from then on. The fix lets replay accept either answer, as
-long as a recording really gave it ("Different words for the same answer" has the rules).
+long as a recording really gave it ("The same lookup called two ways" has the rules).
 
 | Case (share reused)                          | First trial | Second trial, after that fix |
 | -------------------------------------------- | ----------- | ---------------------------- |
@@ -471,11 +473,9 @@ long as a recording really gave it ("Different words for the same answer" has th
 
 The second column is the first replay pass of the second trial. Its other two passes reused
 nothing, for the midnight reason below. Of its 63%, 10 points (26 of the fleet case's 80) were six
-requests of one conversation served through the second key described under "Different words for the
-same answer". The trial ran that key with the earlier answers' tool calls blanked whole; the key as
-it now stands, with only `kanban_show`'s arguments blanked, serves the same six requests (checked
-offline against the trial's saved requests, with each recorded answer noted and checked the way the
-proxy did before it timed that check by the whole prefix rather than its last message).
+requests of one conversation served through the second key described under "The same lookup called
+two ways". The trial ran that key with the earlier answers' tool calls blanked whole, before the
+rules it serves by today.
 
 Every run passed, recordings and replays. And every replayed conversation that was served saved
 answers got the same pass or fail as the run it reused them from: 33 of 33 conversations in the
@@ -494,8 +494,8 @@ What the trials taught us:
   every worker, so a case whose recording took the other answer never matched again. Every fork
   the second trial served through the second key was this one: the same tool, different arguments,
   no words on either side. None differed in words alone. `kanban_show` only reads, so the second key
-  ignores its arguments and still serves this fork; for any other tool, arguments count ("Different
-  words for the same answer").
+  ignores its arguments and still serves this fork; for any other tool, arguments count ("The same
+  lookup called two ways").
 - **The day changes the key.** Every system prompt says which day the conversation started. The
   second trial's last two passes ran after midnight UTC and reused nothing, because every request
   now said Thursday where the recording said Wednesday. In CI the nightly records one day and
@@ -569,7 +569,8 @@ those). It's never shared with dev installs or customer installs, because the sa
 details about our test clusters.
 
 **The proxy has to remove secrets itself.** It sees every request before anything is cleaned up.
-LiteLLM does have a redaction plugin, but it's off by default and CI doesn't turn it on. So before
+LiteLLM does have a redaction plugin, on by default since #8467, but it masks credential patterns
+and e-mail addresses only, and rewrites only the request. So before
 the proxy stores anything, it runs the same cleanup that `worker_trajectory.py` already uses (the
 install's `AuditRedactor`, then the rules in `worker_transcript.py`). That cleanup already runs on the
 full tool output in today's eval records, but only the first 2,000 characters of each result are
@@ -634,9 +635,9 @@ which need checking before we build:
 - A staging bucket where builds can add files but not overwrite them, with each build also saving a
   list of what it wrote for the copy job to check.
 
-Pull requests read the shared cache through a dedicated account that can only read that one bucket.
-Its key ends up inside the eval cluster, where a pull request's code could use it, but all it can do
-is read.
+Pull requests read the shared cache as the Prow runner, which needs a read grant on that one bucket
+and nothing more there; that grant is not made yet. A pull request's code runs as the same account, so it could read the cache
+too, but all the grant lets it do is read.
 
 ```mermaid
 flowchart LR
@@ -674,7 +675,7 @@ Shadow mode (rollout step 1) doesn't follow the first rule yet: CI builds its pr
 under test. That's acceptable while it serves nothing, since a pull request that changed the proxy
 could only change what gets logged about its own run, never a verdict. Replay can't start until the
 proxy is built from the base branch. `EVAL_REPLAY_PROXY_FROM_BASE=true` builds it that way; it is
-off by default and changes no mode. No job sets it yet, and the cache fetch and collector still run from the pull request's checkout, so both need the same pinning before replay can start.
+off by default and changes no mode by itself. Under `EVAL_REPLAY_PRESUBMIT`, which needs it, the cache fetch and the collector run from the base too (`prepare_replay_presubmit_cache` in `hack/ci-env.sh`). No job sets it yet.
 
 Like the scorer's pin, this still relies on review of changes to the deploy scripts that do the
 pinning, since those run from the pull request's code: a root approver's approval (self-approval on
@@ -703,20 +704,33 @@ The proxy only saves an answer when it came from the main setup with no fallback
 a fallback's answer as one a recording gave (see the next section). Its tests cover a reply that
 fell back and one from another setup; no live run has fallen back yet.
 
-**Different words for the same answer.** The model doesn't always word an answer the same way: one
-run says "Let me check the card" before a tool call and the next says nothing. The cache keeps one
-answer per request, so if a case's recording took the other wording, the next request (which
-includes that answer) never matches its recording, and the agents after it miss too.
+**The same lookup called two ways.** The model doesn't always call a tool the same way: a worker
+calls `kanban_show()` in one run and `kanban_show(task_id=…)` for its own card in the next. The
+cache keeps one answer per request, so if a case's recording took the other call, the next request
+(which includes that answer) never matches its recording, and the agents after it miss too.
 
-So the proxy also files each saved answer under a second key, where the words of the model's own
-earlier answers are left blank. Their tool calls stay in the key: the tool's name always, and its
-arguments too unless the tool is on a short list of tools that only read. A tool goes on that list
-only when its source shows that calling it changes nothing, with any arguments. Today the list is
-`kanban_show`, which reads a card and writes nothing. A worker that called `kanban_show()` in one
-run and `kanban_show(task_id=…)` for its own card in the next did the same thing, and the card it
-got back is in the key either way. A request
-that misses on the exact key can still be served from the second one, but only if:
+So the proxy also files each saved answer under a second key, where the model's own earlier
+answers are left blank except for their tool calls: the tool's name always, and its arguments too
+unless the tool is on a short list of tools that only read. A tool goes on that list only when its
+source shows that calling it changes nothing, with any arguments. Today the list is `kanban_show`,
+which reads a card and writes nothing, so a worker that called it either way did the same thing,
+and the card it got back is in the key either way. The second key also blanks an answer's words
+and thinking, but the proxy does not serve across those: a request that misses on the exact key can
+still be served from the second one, but only if:
 
+- no earlier answer has words or thinking, in this request or in the recorded request the saved
+  answer replied to, at the same positions: its text (a string or a list of parts) is empty or
+  whitespace, and so is any reasoning or thinking field. A thought signature is an id, not
+  thinking. Record mode reads the recorded side from the raw request and notes it in the saved
+  answer (`earlier_answers_silent`, never part of a key). An answer saved before that note is read
+  from the scrubbed messages record mode saves beside it, where an empty field the scrubber wrote
+  as `"null"`, `"[]"` or `"{}"` counts as blank; when those messages are not in the cache, the slot
+  is refused rather than assumed silent. Either refusal sends the request to the model, as a miss on
+  both keys does, and its line's `refused` guard says `answer_has_text` or
+  `recorded_history_unknown`. Record mode still files every answer under the second key. A slot
+  points at the first recording filed under it (a later one replaces it only when that answer is
+  gone), so when the first had words, the slot is refused even if a later silent recording shares
+  it;
 - every earlier answer in it is one the model really gave to that same point in a recording, and
   that the proxy itself recorded and could have stored: never one the client wrote into the history,
   and never an answer from a fallback. That point is read as of when the proxy first saw it whole
@@ -829,7 +843,9 @@ The lane loads only answers that a graded run of a night inside its 30-hour wind
 (older-layout answers aside). A night's record lists the answers its graded runs gave, so an older
 object that a later night only found already in the bucket never comes in on that night's record.
 The record also counts how many requests from graded runs got each answer, and the lane adds the
-counts of the nights in its window.
+counts of the nights in its window, except that a night that ran most of the anchor night's shards
+but lacks a conversation root the anchor night has (a prompt changed between them) gives, at a key the anchor produced, only the answers the
+anchor produced too, unless none of those arrives ([`hack/replay-proxy/README.md`](../../hack/replay-proxy/README.md#record-and-replay-the-replay-lane)).
 
 ### Prompts change often
 
@@ -839,7 +855,8 @@ request from the affected agents miss. If only the nightly saved answers, the ca
 date for most of the day. The merge copy fixes that: the pull request that changed the prompt has
 already run the affected cases on the new prompt, so its answers go into the cache the moment it
 merges, and the pull requests after it get hits. The nightly fills in cases no recent pull request
-ran.
+ran. Until the merge copy exists, the lane keeps a run on the newest night's recorded chain when two
+nights' prompts differ, rather than drawing an older night's answer that leads off it.
 
 ### How we keep testing the model's randomness
 
@@ -901,7 +918,10 @@ before stage 3 of the rollout (turning replay on):
   original run. So the eval record's token numbers, and rung 3's check that the run really called a
   model, both act as if the model was called. To show real savings per run, we match the proxy's log
   to runs the same way as above (card and task IDs) and add the replayed-token count to each run's
-  record afterwards.
+  record afterwards. Done for record and replay runs: each one's record carries its served and live
+  prompt tokens, matched by cards, then the `eval_run` tag, then the conversation, or says why it
+  has none; a shadow-mode run gets no counts
+  ([`hack/replay-proxy/README.md`](../../hack/replay-proxy/README.md#in-ci)).
 
 ## Rollout
 
@@ -1016,8 +1036,8 @@ before stage 3 of the rollout (turning replay on):
    into the same pool project as a running nightly can reach the nightly's proxy, or the LiteLLM
    behind it, with the Prow runner's `roles/container.admin`, and the nightly then publishes what
    they hold ("Who can write to the cache" names this). That doesn't matter while the lane only
-   measures. It must be closed before replay gates anything (stage 3), for example by recording
-   only on projects no presubmit can lease. The periodic's Prow job, in `oss-test-infra`, runs daily
+   measures. For presubmit replay (stage 3) it is accepted for the initial cases and tracked by
+   #9151; recording only on projects no presubmit can lease would close it. The periodic's Prow job, in `oss-test-infra`, runs daily
    ([`docs/ci-pool-projects.md`](../../docs/ci-pool-projects.md), "The replay lane"). **Not
    built:** the merge copy job and a pull request's own saved answers. The estimate the decision rests on
    combines both: what replay saves per conversation (this lane) times how often pull request
@@ -1027,6 +1047,8 @@ before stage 3 of the rollout (turning replay on):
    match the live ones, the collision report
    from shadow mode has been reviewed, the eval crew has decided the three gate questions above, and
    #1730 is fixed (or they're happy with stripping the recent-work section from the key).
+   The switch a presubmit job turns it on with, case by case, is `EVAL_REPLAY_PRESUBMIT`
+   ([Replay in presubmits](../../hack/replay-proxy/README.md#replay-in-presubmits)).
 4. **Look at polling.** If shadow mode shows most of the remaining misses come from the `sleep 60`
    polling loop, fix the polling rather than the cache.
 
@@ -1049,9 +1071,9 @@ rest live, and compare the two groups.
 Our staged plan answers the same questions without touching anyone's pull request until we know:
 shadow mode measures how often pull requests could hit, at no risk; the replay lane replays the nightly's own recordings of the same cases on the code that recorded them, which is the like-for-like comparison an A/B test
 can't give; and only then do presubmits turn on. Its weakness is that the lane isn't real pull
-request traffic, and stage 3 turns replay on for everyone at once. If we want a ramp at stage 3, we
-would turn replay on case by case rather than by coin flip: the same cases replay for every pull
-request, so the gate stays fair, and we add cases as each one's lane results hold up.
+request traffic. Stage 3 ramps case by case rather than by coin flip: `hack/eval/replay-presubmit-cases.txt`
+lists the cases that replay, the same cases replay for every pull request, so the gate stays fair,
+and cases are added as each one's lane results hold up.
 
 ## Open questions
 

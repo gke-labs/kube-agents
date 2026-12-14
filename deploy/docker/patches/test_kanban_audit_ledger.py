@@ -1001,6 +1001,55 @@ class TestRequestedAudit(unittest.TestCase):
             kal.requested_audit("", "+ Run the compliance audit per the compliance-audit SOP."), "compliance-audit"
         )
 
+    def test_audit_as_a_modifier_is_not_the_object(self):
+        for body in (
+            "Run the audit remediation from last week, following the compliance-audit SOP.",
+            "Perform an audit review of the findings per the compliance-audit SOP.",
+            "Execute the audit fix for finding 3 following the compliance-audit SOP.",
+            "Run the compliance audit follow-ups per the compliance-audit SOP.",
+        ):
+            with self.subTest(body=body):
+                self.assertIsNone(kal.requested_audit("", body))
+        # A scope or an adverb after the audit is still a run.
+        for body in (
+            "Run the compliance audit now, per the compliance-audit SOP.",
+            "Run the compliance audit again per the compliance-audit SOP.",
+            "Run the compliance audit for prod per the compliance-audit SOP.",
+            "Run the compliance audit, report the findings per the compliance-audit SOP.",
+            # The audit's own output, named as what the run should return.
+            "Run the compliance audit report per the compliance-audit SOP.",
+            "Run the compliance audit findings per the compliance-audit SOP.",
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(kal.requested_audit("", body), "compliance-audit")
+
+    def test_emphasis_around_the_stream_id_names_the_stream(self):
+        for body in (
+            f"Run the GCP networking fabric audit, following the **{NET}** SOP.",
+            f"Run the networking audit following the *{NET}* SOP.",
+            f"Run the networking audit following the __{NET}__ SOP.",
+            f"Run the networking audit following the **`{NET}`** SOP.",
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(kal.requested_audit("", body), NET)
+        # Emphasis does not make an unregistered id a stream.
+        self.assertIsNone(kal.requested_audit("", "Run the networking audit following the **not-a-stream** SOP."))
+
+    def test_an_abbreviation_does_not_end_the_sentence(self):
+        for body in (
+            "Run the compliance audit (e.g. across prod clusters) following the compliance-audit SOP.",
+            "Run the compliance audit, i.e. the RBAC one, following the compliance-audit SOP.",
+            "Run the compliance audit (E.g. prod) following the compliance-audit SOP.",
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(kal.requested_audit("", body), "compliance-audit")
+        # A full stop still ends one, after "etc." too.
+        self.assertIsNone(kal.requested_audit("", "Run the compliance audit. Follow the compliance-audit SOP."))
+        self.assertEqual(
+            kal.requested_audit("", "Check pods, nodes, etc. Run the compliance audit per the compliance-audit SOP."),
+            "compliance-audit",
+        )
+
     def test_every_one_line_run_prompt_in_the_bench_is_a_run(self):
         """The bench's one-line "Run the X audit ..., following the <id> SOP" prompts,
         read as lines of the task files (no YAML parser here)."""

@@ -1029,6 +1029,75 @@ class SurgeQuotaHelperTest(unittest.TestCase):
         self.assertEqual(spot_res["shortfalls"][0]["needed"], 52.0)
 
 
+class SurgeQuotaUnmeasuredFamilyTest(unittest.TestCase):
+    """`regions describe` lists no `N4_CPUS` or `C4_CPUS` (their limits are
+    Service Usage's `cpus_per_vm_family`): the surge evaluator cannot check
+    those pools' CPUs, `pool_surge_quota_unmeasured` names the missing
+    metric, and `surge_quota_unmeasured_note` writes one note per cluster."""
+
+    CLUSTER = {"name": "c", "location": "us-central1-a", "privateClusterConfig": {"enablePrivateNodes": True}}
+    # What `regions describe` really returns: no per-family row for n4/c4.
+    QUOTAS = [
+        {"metric": "CPUS", "limit": 24.0, "usage": 24.0},
+        {"metric": "N2_CPUS", "limit": 100.0, "usage": 0.0},
+        {"metric": "NVIDIA_L4_GPUS", "limit": 8.0, "usage": 0.0},
+        {"metric": "SSD_TOTAL_GB", "limit": 10000.0, "usage": 0.0},
+    ]
+    REASON = (
+        "`gcloud compute regions describe` lists no {metrics} metric there, and the Service Usage "
+        "read that holds those limits (`compute.googleapis.com/cpus_per_vm_family`) reports no usage"
+    )
+
+    @staticmethod
+    def _pool(machine_type, *, name=None, nodes=2, strategy="SURGE", **config):
+        settings = {"strategy": strategy} if strategy == "BLUE_GREEN" else {"strategy": "SURGE", "maxSurge": 1, "maxUnavailable": 0}
+        return {"name": name or f"pool-{machine_type}", "initialNodeCount": nodes, "config": {"machineType": machine_type, **config}, "upgradeSettings": settings}
+
+    def test_n4_c4_and_x4_pools_are_unmeasured_and_still_pass_the_shortfall_check(self):
+        for machine_type, metric, strategy in (
+            ("n4-standard-8", "N4_CPUS", "SURGE"),
+            ("c4-highcpu-4", "C4_CPUS", "BLUE_GREEN"),
+            # No vCPU count in the name (`machine_type_vcpus` is None): still named.
+            ("x4-960-16t", "X4_CPUS", "SURGE"),
+        ):
+            with self.subTest(machine_type=machine_type):
+                pool = self._pool(machine_type, strategy=strategy)
+                self.assertIsNone(cr.evaluate_pool_surge_quota(pool, self.CLUSTER, self.QUOTAS))
+                self.assertEqual(cr.pool_surge_quota_unmeasured(pool, self.CLUSTER, self.QUOTAS), metric)
+
+    def test_one_note_per_cluster_names_pools_sorted_and_the_reason_once(self):
+        pools = [self._pool("n4-standard-8", name="zeta"), self._pool("c4-highcpu-4", name="alpha"), self._pool("n4-standard-4", name="mid")]
+        note = cr.surge_quota_unmeasured_note(self.CLUSTER, pools, ["N4_CPUS", "C4_CPUS", "N4_CPUS"])
+        self.assertEqual(
+            note,
+            "upgrade surge quota did not measure the per-family CPU quota of node pool(s) alpha (c4-highcpu-4), "
+            "mid (n4-standard-4), zeta (n4-standard-8) in us-central1: " + self.REASON.format(metrics="C4_CPUS, N4_CPUS"),
+        )
+        self.assertEqual(note, cr.surge_quota_unmeasured_note(self.CLUSTER, list(reversed(pools)), ["N4_CPUS", "N4_CPUS", "C4_CPUS"]))
+        self.assertIsNone(cr.surge_quota_unmeasured_note(self.CLUSTER, [], []))
+
+    def test_pools_with_a_measured_or_no_per_family_quota_are_not_unmeasured(self):
+        cases = {
+            "n2 (metric listed)": (self._pool("n2-standard-8"), self.CLUSTER),
+            "e2 (regional CPUS)": (self._pool("e2-standard-4"), self.CLUSTER),
+            "n1 custom (regional CPUS)": (self._pool("custom-4-8192"), self.CLUSTER),
+            "g2 (GPU-bound)": (self._pool("g2-standard-8", accelerators=[{"acceleratorType": "nvidia-l4", "acceleratorCount": 1}]), self.CLUSTER),
+            "a3 (GPU-bound)": (self._pool("a3-highgpu-1g"), self.CLUSTER),
+            "Autopilot n4": (self._pool("n4-standard-8"), {**self.CLUSTER, "autopilot": {"enabled": True}}),
+            "n4 needing no surge node": (self._pool("n4-standard-8", nodes=0), self.CLUSTER),
+            "Spot n4 on a granted PREEMPTIBLE_CPUS": (self._pool("n4-standard-8", spot=True), self.CLUSTER),
+        }
+        quotas = [*self.QUOTAS, {"metric": "PREEMPTIBLE_CPUS", "limit": 64.0, "usage": 0.0}]
+        for label, (pool, cluster) in cases.items():
+            with self.subTest(label):
+                self.assertIsNone(cr.pool_surge_quota_unmeasured(pool, cluster, quotas))
+        self.assertIsNone(cr.pool_surge_quota_unmeasured(self._pool("n4-standard-8"), self.CLUSTER, []))
+
+    def test_a_listed_family_metric_is_measured(self):
+        quotas = [*self.QUOTAS, {"metric": "N4_CPUS", "limit": 64.0, "usage": 0.0}]
+        self.assertIsNone(cr.pool_surge_quota_unmeasured(self._pool("n4-standard-8"), self.CLUSTER, quotas))
+
+
 class NamespacedPagedReadTest(unittest.TestCase):
     """Namespaced raw reads (`/api/v1/namespaces/<ns>/pods`, `/apis/metrics.k8s.io/...`)
     stay inside command_policy's allowlist and reject malformed namespace names."""

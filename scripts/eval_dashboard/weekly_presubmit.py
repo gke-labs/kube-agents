@@ -27,10 +27,10 @@ BUCKET_PR_CAUSED, BUCKET_CONFIRMED_FLAKES, BUCKET_SHARED_MAIN, BUCKET_INFRA, BUC
 FALSE_RED_BUCKETS = (BUCKET_CONFIRMED_FLAKES, BUCKET_SHARED_MAIN, BUCKET_INFRA)
 
 INFRA_BUCKETS = (
-    classify.CLS_STORM, classify.CLS_FIXTURE_DRIFT, classify.CLS_FORGE, classify.CLS_CEILING,
+    classify.CLS_STORM, classify.CLS_FIXTURE_DRIFT, classify.CLS_FORGE, classify.CLS_CEILING, classify.CLS_NOT_INDEPENDENT,
     classify.CLS_SETUP, health.LOST_PODS, classify.CLS_DEADLINE, classify.VERDICT_NOT_EVALUATED,
 )
-_UNGRADED_INFRA = (classify.CLS_STORM, classify.CLS_CEILING, classify.CLS_FORGE, classify.CLS_FIXTURE_DRIFT)
+_UNGRADED_INFRA = (classify.CLS_STORM, classify.CLS_CEILING, classify.CLS_FORGE, classify.CLS_FIXTURE_DRIFT, classify.CLS_NOT_INDEPENDENT)
 _PRE_KEYS = {classify.CLS_SETUP: "setup_death", health.LOST_PODS: "lost_pod", classify.CLS_DEADLINE: "deadline_kill"}
 
 def default_week_end(runs: list[health.Run], fallback: datetime | None = None) -> date:

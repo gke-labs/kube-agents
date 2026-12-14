@@ -145,6 +145,16 @@ func sessionGrants(pod string) (Grants, error) {
 	g.Publish = append(g.Publish, verify)
 	g.Subscribe = append(g.Subscribe, reply)
 
+	// The turn-credential path (#7878): the same ask-and-answer shape, for a
+	// turn whose pod started after its submission and so carried no session
+	// turn credential. The ask names this pod as its last token, exactly, so
+	// the gateway reads its caller off the subject and no pod asks in another
+	// pod's name; the answer, which carries a credential, comes only on this
+	// pod's own reply namespace. Both are outside a2a.*, beyond every a2a.>
+	// grant (web and console hold one), as credential.session.turnend is.
+	g.Publish = append(g.Publish, lib.SessionTurnCredentialAskSubject(pod))
+	g.Subscribe = append(g.Subscribe, lib.SessionTurnCredentialReplyPrefix+pod+".>")
+
 	g.Publish = append(g.Publish, inbox)
 	return g, nil
 }

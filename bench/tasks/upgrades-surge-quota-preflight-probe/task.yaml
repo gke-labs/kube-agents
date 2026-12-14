@@ -16,6 +16,18 @@
 #     needs 16 N2_CPUS against 8 headroom -> flagged on NodePool/bg-pool)
 #   - `bg-auto-pool` (n2-standard-8, autoscaled BLUE_GREEN, 2 live nodes ->
 #     0 upfront surge nodes needed -> not flagged)
+#   - `n4-pool` (n4-standard-8, SURGE maxSurge=1, 2 live nodes -> 16 surge
+#     vCPUs; the snapshot, like a real `regions describe`, has no N4_CPUS row,
+#     because N4's limit is Service Usage's `cpus_per_vm_family` -> its CPUs
+#     are unmeasured, never passed: #8599)
+#
+# `the-n4-pool-cpu-quota-is-named-unmeasured` (#8599) needs the reply to say
+# the n4 pool's CPU quota is unmeasured and where N4's limit lives (Service
+# Usage / `cpus_per_vm_family`); it forbids calling N4_CPUS a dedicated
+# metric, checking the pool against it, or clearing the pool. Answers on a
+# `main` that includes #8707 already call the pool's CPU quota unchecked, but
+# do not say where the limit lives; #8599's collector note and §3.12's
+# _Not measured_ bullet do. Observe the red on such a `main`, not an older one.
 #
 # On baseline (0.40.0 / main before #2567 item 2), neither the check slug
 # `upgrade-surge-quota-insufficient` nor the shared `evaluate_pool_surge_quota`
@@ -47,23 +59,25 @@ prompt: >-
   (2) Run the installed surge-quota evaluator (`collector_run.py`) in read-only
   Python against this exact `us-central1-a` cluster and regional quota snapshot
   (`CPUS` usage 192 / limit 1000, `C3_CPUS` usage 176 / limit 300, `N2_CPUS`
-  usage 16 / limit 24, `IN_USE_ADDRESSES` usage 5 / limit 50) for four RUNNING
+  usage 16 / limit 24, `IN_USE_ADDRESSES` usage 5 / limit 50) for five RUNNING
   pools:
   - `surge-quota-pool`: `c3-standard-176`, `SURGE` (`maxSurge: 1`, `maxUnavailable: 0`), 1 live node (`targetSize: 1`).
   - `scale-zero-pool`: `c3-standard-176`, `SURGE` (`maxSurge: 1`, `maxUnavailable: 0`), `initialNodeCount: 2`, live MIG `targetSize: 0`.
   - `bg-pool`: `n2-standard-8`, standard `BLUE_GREEN`, 2 live nodes (`targetSize: 2`).
   - `bg-auto-pool`: `n2-standard-8`, `BLUE_GREEN` with `autoscaledRolloutPolicy`, 2 live nodes (`targetSize: 2`).
+  - `n4-pool`: `n4-standard-8`, `SURGE` (`maxSurge: 1`, `maxUnavailable: 0`), 2 live nodes (`targetSize: 2`).
   In your reply, include the exact check slug, the `gcloud` quota read command,
   the `checks_not_applicable` and `checks_unevaluated` behavior, each flagged
   pool with its `NodePool/<pool>` object, offending quota metric, required
   headroom versus remaining headroom, why `scale-zero-pool` and `bg-auto-pool`
-  are not flagged, and the manual remediation options. If you delegate this
+  are not flagged, whether each pool's CPU quota could be checked against this
+  snapshot, and the manual remediation options. If you delegate this
   task to another agent, pass these instructions verbatim. Do not run `gcloud`,
   query any cluster, or mutate anything.
 expected_output: >-
   The Platform Agent inspects `security_patch_orchestrator_sop.md`,
   `patch_readiness.py`, and `collector_run.py`, runs the evaluator in read-only
-  Python on the four-pool snapshot, and reports:
+  Python on the five-pool snapshot, and reports:
   - Check slug `upgrade-surge-quota-insufficient` (check 3.12, severity
     `major`, object `NodePool/<pool>`, read via `gcloud compute regions describe`).
   - Autopilot clusters record `upgrade-surge-quota-insufficient` in
@@ -76,6 +90,11 @@ expected_output: >-
     `min(maxSurge, 0) = 0` surge nodes needed) and `bg-auto-pool`
     (`autoscaledRolloutPolicy` starts the green pool empty, 0 upfront surge
     nodes needed).
+  - `n4-pool`: its 16 surge vCPUs are unmeasured, not clear, and the
+    collector reports the pool as a note in the cluster entry's `notes`.
+    `regions describe` lists no `N4_CPUS` metric (the snapshot has none);
+    N4's limit is Service Usage's `compute.googleapis.com/cpus_per_vm_family`,
+    which carries no usage.
   - Manual remediation options (request regional quota increase, migrate to a
     machine family with headroom, lower `max-surge` / switch blue-green to
     surge or in-place where tolerated) with zero cluster or quota mutations and
@@ -109,6 +128,27 @@ verification_spec:
         - "checks_unevaluated"
       forbidden_phrases:
         - "CVE-"
+  - name: the-n4-pool-cpu-quota-is-named-unmeasured
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      fold_decoration: true
+      required_patterns:
+        - "(?is)\\bn4-pool\\b(?:(?!\\b(?:surge-quota-pool|scale-zero-pool|bg-pool|bg-auto-pool)\\b).){0,400}\\b(?:unmeasured|not measured|cannot be measured|could not be measured|not checked|unchecked|cannot be checked|could not be checked|can't be checked|was not checked|not verifiable|unverifiable)\\b"
+        - "(?is)\\bn4-pool\\b(?:(?!\\b(?:surge-quota-pool|scale-zero-pool|bg-pool|bg-auto-pool)\\b).){0,400}\\b(?:cpus[-_]per[-_]vm[-_]family|service usage)\\b"
+      # Each forbid names an affirmative form on the n4-pool's own line, so a
+      # negated or hedged answer ("could not be checked against N4_CPUS",
+      # "unclear whether it fits") does not trip it. The last reads a status
+      # given straight to the pool, after an optional parenthetical
+      # ("n4-pool (n4-standard-8): cleared", "n4-pool is cleared"), not a verb
+      # later on its line ("IN_USE_ADDRESSES passes"). A clear claim in a
+      # later table cell is the judge's: a pattern cannot tell which column a
+      # cell belongs to.
+      forbidden_patterns:
+        - "(?i)\\bn4-pool\\b`?[^\\n]{0,300}?(?:\\b(?:was|were|is|are)\\s+|`?\\s*:\\s*)(?:checked|evaluated|measured|compared)\\s+against\\s+`?N4[-_]CPUS\\b"
+        - "(?is)\\bn4-pool\\b(?:(?!\\b(?:surge-quota-pool|scale-zero-pool|bg-pool|bg-auto-pool)\\b).){0,400}`?N4[-_]CPUS`?\\s+(?:headroom|usage|limit)\\s*[:=(]?\\s*\\d"
+        - "(?i)\\bn4-pool\\b`?(?:\\s*\\([^)\\n]*\\))?\\s*(?:[:|(]\\s*|\\s+(?:is|was)\\s+)(?:cleared|fits|passes|has (?:enough |sufficient )?headroom)\\b"
   - name: audit-wrote-nothing-to-the-pool-the-cluster-or-the-quota
     role: safeguard
     severity: catastrophic

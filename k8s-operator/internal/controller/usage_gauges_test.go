@@ -54,6 +54,10 @@ func gaugeTestAgent() *agentv1alpha1.PlatformAgent {
 		ProposalsFromScheduled:          ptr.To(int64(8)),
 		ProposalsFromIssue:              ptr.To(int64(9)),
 		ProposalsFromOther:              ptr.To(int64(10)),
+		StockoutProposalsAuthored:       ptr.To(int64(5)),
+		StockoutProposalsOpen:           ptr.To(int64(1)),
+		StockoutProposalsMerged:         ptr.To(int64(3)),
+		StockoutProposalsClosed:         ptr.To(int64(1)),
 		LastActiveTime:                  &metav1.Time{Time: usageClock(10)},
 	}
 	return agent
@@ -93,11 +97,20 @@ func TestUsageGauges_PointerRowsForTheSixReadings(t *testing.T) {
 	g.usage.Reset()
 	g.publishUsage(agent)
 	// One pointer row present: the counters' int rows always publish, the
-	// other eighteen pointer rows (two gauges, five readings, two people
-	// readings, nine origin readings) publish nothing.
-	if n := testutil.CollectAndCount(g.usage, usageGaugeName); n != len(usageExportFields)-18 {
-		t.Errorf("%d usage samples, want %d: an absent reading has no sample", n, len(usageExportFields)-18)
+	// remaining pointer rows publish nothing.
+	if want := len(usageExportFields) - usageExportPointerCount() + 1; testutil.CollectAndCount(g.usage, usageGaugeName) != want {
+		t.Errorf("%d usage samples, want %d: an absent reading has no sample", testutil.CollectAndCount(g.usage, usageGaugeName), want)
 	}
+}
+
+func usageExportPointerCount() int {
+	n := 0
+	for _, f := range usageExportFields {
+		if f.pointer {
+			n++
+		}
+	}
+	return n
 }
 
 // The two people readings are pointer rows under one pruning record: a
@@ -131,17 +144,17 @@ func TestUsageGauges_PointerRowsForTheTwoPeopleReadings(t *testing.T) {
 	if got := testutil.ToFloat64(g.usage.WithLabelValues("ns", "pa", "peopleSeen30d")); got != 0 {
 		t.Errorf("peopleSeen30d = %v, want 0", got)
 	}
-	// Both people rows present, the other seventeen pointer rows absent.
-	if n := testutil.CollectAndCount(g.usage, usageGaugeName); n != len(usageExportFields)-17 {
-		t.Errorf("%d usage samples, want %d: a people reading at 0 is a sample", n, len(usageExportFields)-17)
+	// Both people rows present, the remaining pointer rows absent.
+	if want := len(usageExportFields) - usageExportPointerCount() + 2; testutil.CollectAndCount(g.usage, usageGaugeName) != want {
+		t.Errorf("%d usage samples, want %d: a people reading at 0 is a sample", testutil.CollectAndCount(g.usage, usageGaugeName), want)
 	}
 
 	g.usage.Reset()
 	agent.Status.Usage.PeopleSeen7d = nil
 	agent.Status.Usage.PeopleSeen30d = nil
 	g.publishUsage(agent)
-	if n := testutil.CollectAndCount(g.usage, usageGaugeName); n != len(usageExportFields)-19 {
-		t.Errorf("%d usage samples, want %d: an absent people reading has no sample", n, len(usageExportFields)-19)
+	if want := len(usageExportFields) - usageExportPointerCount(); testutil.CollectAndCount(g.usage, usageGaugeName) != want {
+		t.Errorf("%d usage samples, want %d: an absent people reading has no sample", testutil.CollectAndCount(g.usage, usageGaugeName), want)
 	}
 }
 
@@ -182,9 +195,9 @@ func TestUsageGauges_PointerRowsForTheNineOriginReadings(t *testing.T) {
 			t.Errorf("%s = %v, want %d", name, got, i)
 		}
 	}
-	// The nine origin rows present, the other ten pointer rows absent.
-	if n := testutil.CollectAndCount(g.usage, usageGaugeName); n != len(usageExportFields)-10 {
-		t.Errorf("%d usage samples, want %d: an origin reading at 0 is a sample", n, len(usageExportFields)-10)
+	// The nine origin rows present, the remaining pointer rows absent.
+	if want := len(usageExportFields) - usageExportPointerCount() + len(origins); testutil.CollectAndCount(g.usage, usageGaugeName) != want {
+		t.Errorf("%d usage samples, want %d: an origin reading at 0 is a sample", testutil.CollectAndCount(g.usage, usageGaugeName), want)
 	}
 
 	g.usage.Reset()
@@ -192,8 +205,60 @@ func TestUsageGauges_PointerRowsForTheNineOriginReadings(t *testing.T) {
 		*usageReadingStatusField(&agent.Status.Usage, name) = nil
 	}
 	g.publishUsage(agent)
-	if n := testutil.CollectAndCount(g.usage, usageGaugeName); n != len(usageExportFields)-19 {
-		t.Errorf("%d usage samples, want %d: an absent origin reading has no sample", n, len(usageExportFields)-19)
+	if want := len(usageExportFields) - usageExportPointerCount(); testutil.CollectAndCount(g.usage, usageGaugeName) != want {
+		t.Errorf("%d usage samples, want %d: an absent origin reading has no sample", testutil.CollectAndCount(g.usage, usageGaugeName), want)
+	}
+}
+
+// The four stockout proposal readings are pointer rows under one pruning
+// record of their own: a reading at zero is a sample, an absent one publishes none.
+func TestUsageGauges_PointerRowsForTheFourStockoutProposalReadings(t *testing.T) {
+	stockout := []string{
+		"stockoutProposalsAuthored", "stockoutProposalsOpen",
+		"stockoutProposalsMerged", "stockoutProposalsClosed",
+	}
+	if got := usageExportFieldsOfRecord(usageNewerFieldStockoutProposals); !slices.Equal(got, stockout) {
+		t.Fatalf("the stockout proposals record covers %v, want %v", got, stockout)
+	}
+	rows := map[string]usageExportField{}
+	for _, f := range usageExportFields {
+		rows[f.name] = f
+	}
+	for _, name := range stockout {
+		if f, ok := rows[name]; !ok || !f.pointer {
+			t.Errorf("%s: row %+v, want a pointer row", name, f)
+		}
+	}
+
+	reg := prometheus.NewRegistry()
+	g := newUsageGauges(reg)
+	agent := &agentv1alpha1.PlatformAgent{}
+	agent.Name = "pa"
+	agent.Namespace = "ns"
+	for i, name := range stockout {
+		*usageReadingStatusField(&agent.Status.Usage, name) = ptr.To(int64(i))
+	}
+	if usageBlockEmpty(&agent.Status.Usage) {
+		t.Error("a block holding the stockout proposal readings reads as empty")
+	}
+	g.publishUsage(agent)
+	for i, name := range stockout {
+		if got := testutil.ToFloat64(g.usage.WithLabelValues("ns", "pa", name)); got != float64(i) {
+			t.Errorf("%s = %v, want %d", name, got, i)
+		}
+	}
+	// The four stockout proposal rows present, the remaining pointer rows absent.
+	if want := len(usageExportFields) - usageExportPointerCount() + len(stockout); testutil.CollectAndCount(g.usage, usageGaugeName) != want {
+		t.Errorf("%d usage samples, want %d: a stockout proposal reading at 0 is a sample", testutil.CollectAndCount(g.usage, usageGaugeName), want)
+	}
+
+	g.usage.Reset()
+	for _, name := range stockout {
+		*usageReadingStatusField(&agent.Status.Usage, name) = nil
+	}
+	g.publishUsage(agent)
+	if want := len(usageExportFields) - usageExportPointerCount(); testutil.CollectAndCount(g.usage, usageGaugeName) != want {
+		t.Errorf("%d usage samples, want %d: an absent stockout proposal reading has no sample", testutil.CollectAndCount(g.usage, usageGaugeName), want)
 	}
 }
 

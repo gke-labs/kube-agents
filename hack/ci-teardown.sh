@@ -19,7 +19,8 @@
 # — because a run killed mid-install leaves objects with no Helm release record
 # for `helm uninstall` to act on, and Helm then refuses to adopt them on the
 # project's next lease (#1006). Step 5 names the kinds the label cannot reach,
-# and Step 6 deletes the NATS claims among them by name.
+# Step 6 deletes the NATS claims among them by name, and Step 7 the shell
+# sandbox's.
 #
 # Step 0 asks Boskos whether the project is still this run's before any of
 # it: a run that outlived its lease finds its project free or leased to
@@ -108,6 +109,11 @@ readonly KUBECTL_REQUEST_TIMEOUT="${CI_TEARDOWN_KUBECTL_REQUEST_TIMEOUT:-30s}"
 # name ci-deploy.sh installs (PLATFORM_AGENT_CR_NAME). Matched whole with an
 # ordinal, so no other claim can match; the same name handleDeletion reaps.
 readonly NATS_CLAIM_NAME_RE='^persistentvolumeclaim/data-platform-agent-a2a-nats-[0-9]+$'
+# Step 7: the shell sandbox StatefulSet's two claims, <template>-<statefulset>-<ordinal>
+# with the templates shellSandboxDataVolume and shellSandboxSshdVolume and the
+# StatefulSet shellSandboxName (k8s-operator/internal/controller/shell_sandbox_manifests.go),
+# for the same CR name. Matched whole, so no other claim can match.
+readonly SHELL_CLAIM_NAME_RE='^persistentvolumeclaim/(data|sshd)-platform-agent-shell-[0-9]+$'
 # Step 4's second selector: the A2A stack's objects carry part-of=a2a-next
 # (a2aLabels in platformagent_a2a_manifests.go), not the part-of the first
 # sweep selects. Its namespaced objects in the agent's namespace go with the
@@ -566,6 +572,34 @@ else
   nats_claims_failed=1
 fi
 finish_step "NATS claim delete (${nats_claims_failed} failed of ${nats_claims_total} found)" "${nats_claims_failed}"
+
+STEP_START=$SECONDS
+echo "=== [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Step 7: Deleting the shell sandbox claims ==="
+# The shell sandbox's StatefulSet also keeps its claims on deletion
+# (WhenDeleted: Retain), and nothing reaps them, not even handleDeletion. The
+# data claim holds the sandbox's /opt/data (its scratch, mirrored state, and
+# what the last lease's runs wrote there), and the sshd claim holds its host
+# keys. Left, they hand the next lease's sandbox the last lease's files, so its
+# runs are not independent of an earlier lease's (#1730). Deleted by name like
+# Step 6's, for the same reasons: their templates carry no instance label, and
+# the delete does not wait on a pod that still holds them. Failures are counted
+# like the sweeps' and never fatal.
+shell_claims_failed=0
+shell_claims_total=0
+if shell_claims_out="$(kubectl get persistentvolumeclaims -n "${NAMESPACE}" -o name \
+  --request-timeout="${KUBECTL_REQUEST_TIMEOUT}" 2>&1)"; then
+  while IFS= read -r claim; do
+    shell_claims_total=$((shell_claims_total + 1))
+    if ! kubectl delete -n "${NAMESPACE}" "${claim}" --ignore-not-found --wait=false \
+      --request-timeout="${KUBECTL_REQUEST_TIMEOUT}" 2>&1; then
+      shell_claims_failed=$((shell_claims_failed + 1))
+    fi
+  done < <(grep -E "${SHELL_CLAIM_NAME_RE}" <<<"${shell_claims_out}" || true)
+else
+  echo "${shell_claims_out}"
+  shell_claims_failed=1
+fi
+finish_step "Shell sandbox claim delete (${shell_claims_failed} failed of ${shell_claims_total} found)" "${shell_claims_failed}"
 
 TOTAL_DURATION=$((SECONDS - START_TIME))
 if [ "${FAILED_STEPS}" -eq 0 ]; then

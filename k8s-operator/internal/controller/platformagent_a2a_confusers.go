@@ -281,11 +281,11 @@ func renderA2AReservedPrincipals(agent *agentv1alpha1.PlatformAgent) string {
 }
 
 // consoleLoginWithheld is whether nats.conf leaves out id's login because it
-// is the A2A console's on an install that enforces no NetworkPolicy
-// (a2aConsoleRefused): no console server runs there, so the bus accepts no
-// console login. Only the login goes: the identity stays in a2aIdentities, so
-// its name stays reserved (a2aStaticPrincipalNames) and no narrowed pod can be
-// named after it and take its inbox prefix.
+// is the retired A2A console's (#8701): no console server runs, so the bus
+// accepts no console login. Only the login goes: the identity stays in
+// a2aIdentities, so its name stays reserved (a2aStaticPrincipalNames) and no
+// narrowed pod can be named after it and take its inbox prefix, and an older
+// release's nats.conf, after a rollback, can't hand the name to anything else.
 func consoleLoginWithheld(agent *agentv1alpha1.PlatformAgent, id a2aIdentity) bool {
-	return id.user == a2aConsoleConfUser && a2aConsoleRefused(agent)
+	return id.user == a2aConsoleConfUser
 }

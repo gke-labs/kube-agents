@@ -84,7 +84,7 @@ for _ in $(seq 1 "${STUB_LINES:-3}"); do echo "$line"; done
 
 # `last_bytes` first: the byte cap every log read below is piped through
 # (hack/ci-env.sh, "Byte caps").
-FUNCTIONS = ("last_bytes", "_agent_pod_watch_loop", "start_agent_pod_watch", "_stop_agent_pod_watch", FUNCTION, "collect_a2a_component_logs", "collect_a2a_nats_monitor")
+FUNCTIONS = ("last_bytes", "_agent_pod_watch_loop", "_profile_log_follow_loop", "start_agent_pod_watch", "_stop_agent_pod_watch", FUNCTION, "collect_a2a_component_logs", "collect_a2a_profile_logs", "collect_a2a_nats_monitor")
 
 
 def lifted(restart_seconds: str | None = None, healthy_seconds: str | None = None) -> str:
@@ -96,8 +96,8 @@ def lifted(restart_seconds: str | None = None, healthy_seconds: str | None = Non
     # The A2A component logs the collector ends with; their own suite is
     # tests/test_ci_a2a_component_logs.py.
     a2a_constants = re.findall(r"^readonly A2A_DIAG_[A-Z_]+=.*$", src, re.MULTILINE)
-    if len(a2a_constants) != 16:  # pragma: no cover
-        raise AssertionError(f"expected sixteen A2A_DIAG_ constants in {ENV_SCRIPT}, found {a2a_constants}")
+    if len(a2a_constants) != 28:  # pragma: no cover
+        raise AssertionError(f"expected twenty-eight A2A_DIAG_ constants in {ENV_SCRIPT}, found {a2a_constants}")
     constants += a2a_constants
     if restart_seconds is not None:
         constants = [re.sub(r"(WATCH_RESTART_SECONDS=).*", rf"\g<1>{restart_seconds}", c) for c in constants]
@@ -307,7 +307,8 @@ class AgentPodDiagnosticsTest(unittest.TestCase):
         self.assertIn("get events -n test-ns --watch", events)
         self.assertIn(".lastTimestamp", events)
         self.assertEqual(len(run_collect.watch_pids), 2)
-        self.assertEqual(len(run_collect.loop_pids), 2)
+        # The pod and event watches, and the profile log stream's loop.
+        self.assertEqual(len(run_collect.loop_pids), 3)
         self.assertTrue(
             all_exit(run_collect.watch_pids + run_collect.loop_pids),
             "a stopped watch must leave neither its loop nor its kubectl running",
@@ -337,7 +338,7 @@ class AgentPodDiagnosticsTest(unittest.TestCase):
             time.sleep(0.05)
         self.assertTrue(loops.exists(), proc.stderr.read1().decode() if proc.poll() is not None else "")
         pids = [int(p) for p in loops.read_text(encoding="utf-8").split()]
-        self.assertEqual(len(pids), 2)
+        self.assertEqual(len(pids), 3)
         proc.kill()
         proc.communicate(timeout=EXIT_DEADLINE_SECONDS)  # EOF, or the pipe is still held
         self.assertTrue(all_exit(pids), "a loop outlived its SIGKILLed parent")

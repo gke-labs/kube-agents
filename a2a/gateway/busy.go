@@ -288,8 +288,10 @@ func (b *busyTasksStream) handle(ctx context.Context) (jetstream.Stream, error) 
 // either subject in the retention window, the question the replay answers
 // with TaskNotFound; any message the replay would fold is a message here.
 // final is a terminal status as the newest message on either: the executor
-// writes nothing after its terminal, and the supervisor subject
-// carries only terminals. An error is the read failing, not the subjects
+// writes nothing after its terminal, and the supervisor subject carries
+// only terminals and the dispatcher's hold notice, which says the task is
+// queued and so counts as nothing here, as the replay doesn't count it
+// (#4362). An error is the read failing, not the subjects
 // being empty. A five-token supervisor message the cutoff refuses on a
 // profile's addressee is not read here, as the replay does not fold it.
 func (b *busyTasksStream) readTask(ctx context.Context, addressee, taskID string) (empty, final bool, err error) {
@@ -301,10 +303,15 @@ func (b *busyTasksStream) readTask(ctx context.Context, addressee, taskID string
 	if err != nil {
 		return false, false, err
 	}
+	empty = true
 	for _, h := range heads {
+		if lib.IsDispatcherHoldNoticeOn(h.Subject, h.Data) {
+			continue
+		}
+		empty = false
 		final = final || isFinalStatus(h.Data)
 	}
-	return len(heads) == 0, final, nil
+	return empty, final, nil
 }
 
 // isFinalStatus reports whether data is a status-update envelope marked

@@ -659,9 +659,8 @@ func (s *Service) authorize(ctx context.Context, req *jwt.AuthorizationRequestCl
 				return decision{}, fmt.Errorf("%s narrows on its profile's pod, but the token attests no pod UID", att.ServiceAccount)
 			}
 			if taskToken == "" {
-				// The pod connection: hand-off, lease and topics, and,
-				// until #3889's worker PR, the profile-wide task plane
-				// (see the TODO on profileWorkerGrants).
+				// The pod connection: hand-off, lease, inbox and topics,
+				// and no task subject (profileWorkerGrants).
 				var topics TopicGrants
 				if id.Topics != nil {
 					topics = *id.Topics

@@ -1046,7 +1046,10 @@ def test_every_probe_the_catalog_declares_is_something_the_terraform_plants():
     for role, entry in _catalog()["roles"].items():
         if entry["cluster_slot"] is None:
             # A project-scoped probe, `<kind>/<name-prefix>*`: the Terraform
-            # names the object `<name-prefix>${var.cluster_prefix}`. A network
+            # names the object `<name-prefix>${var.cluster_prefix}`, with a
+            # literal suffix where the shape a check reads ends after the
+            # prefix (`gke-gone-<prefix>-0badf00d-vms`, `k8s2-svchc-<prefix>-fw`,
+            # the shapes GKE gives the rules it writes). A network
             # is the one kind named whole: bare, where a repository declaration
             # has to spell the object without knowing the prefix (the
             # declared-mtu-peering network), or as the project's own `default`,
@@ -1056,8 +1059,17 @@ def test_every_probe_the_catalog_declares_is_something_the_terraform_plants():
             for probe in entry["probes"]:
                 seen += 1
                 kind, prefix = probe.split("/", 1)
+                if kind == "bigquery-table":
+                    # Named whole, `<dataset>.<table>`: the stack declares each
+                    # half as a local's value (billing-export.tf).
+                    for part in prefix.split("."):
+                        assert re.search(rf'=\s*"{re.escape(part)}"\n', main), (
+                            f"project-scoped role {role!r} probes for {probe!r}, but no stack "
+                            f"file outside the defects files declares {part!r}"
+                        )
+                    continue
                 prefix = prefix.removesuffix("*")
-                prefixed = rf'name\s*=\s*"{re.escape(prefix)}\$\{{var\.cluster_prefix\}}"'
+                prefixed = rf'name\s*=\s*"{re.escape(prefix)}\$\{{var\.cluster_prefix\}}[a-z0-9-]*"'
                 whole = rf'name\s*=\s*"{re.escape(prefix)}"|global/networks/{re.escape(prefix)}"'
                 pattern = f"{prefixed}|{whole}" if kind == "network" else prefixed
                 assert re.search(pattern, main), (
@@ -1533,10 +1545,17 @@ users:
 YAML
     ;;
   "auth print-access-token "*)
-    # STUB_TOKEN_FAIL fails every mint; with STUB_TOKEN_FAIL_TIMES it fails
-    # only that many, counted off the calls already logged above.
+    # With no further argument this is the BigQuery probe's token, minted as
+    # whoever gcloud runs as; STUB_BIGQUERY_TOKEN_FAIL fails it.
+    if [ -z "${3:-}" ]; then
+      [ -n "${STUB_BIGQUERY_TOKEN_FAIL:-}" ] && { echo "$STUB_BIGQUERY_TOKEN_FAIL" >&2; exit 1; }
+      printf '%s\\n' "${STUB_TOKEN:-ya29.a0AfB_byTOKEN}"
+      exit 0
+    fi
+    # STUB_TOKEN_FAIL fails every mint of the reader; with STUB_TOKEN_FAIL_TIMES
+    # it fails only that many, counted off the calls already logged above.
     if [ -n "${STUB_TOKEN_FAIL:-}" ]; then
-      prior=$(( $(grep -c '^auth print-access-token' "$STUB_LOG") - 1 ))
+      prior=$(( $(grep -c '^auth print-access-token --impersonate-service-account' "$STUB_LOG") - 1 ))
       if [ -z "${STUB_TOKEN_FAIL_TIMES:-}" ] || [ "$prior" -lt "$STUB_TOKEN_FAIL_TIMES" ]; then
         echo "$STUB_TOKEN_FAIL" >&2; exit 1
       fi
@@ -1615,6 +1634,23 @@ exit 0
 """
 
 
+# The curl stub: the BigQuery tables.get the runner sends for a
+# `bigquery-table/<dataset>.<table>` probe, of which it reads the status alone.
+# Present by default. STUB_BIGQUERY_ABSENT lists `<dataset>.<table>` names the
+# API answers 404 for; STUB_BIGQUERY_FAIL is the status of every read.
+_STUB_CURL = """#!/usr/bin/env bash
+printf 'curl %s\\n' "$*" >>"$STUB_LOG"
+url=""
+for arg in "$@"; do url="$arg"; done
+name="${url#*/datasets/}"
+name="${name%%\\?*}"
+name="${name/\\/tables\\//.}"
+[ -n "${STUB_BIGQUERY_FAIL:-}" ] && { printf '%s' "$STUB_BIGQUERY_FAIL"; exit 0; }
+case " ${STUB_BIGQUERY_ABSENT:-} " in *" ${name} "*) printf '404'; exit 0 ;; esac
+printf '200'
+"""
+
+
 @pytest.fixture
 def shell(tmp_path):
     """Run a snippet of hack/fleet-kubeconfigs.sh with gcloud and kubectl stubbed.
@@ -1628,7 +1664,7 @@ def shell(tmp_path):
     """
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    for name, body in (("gcloud", _STUB_GCLOUD), ("kubectl", _STUB_KUBECTL)):
+    for name, body in (("gcloud", _STUB_GCLOUD), ("kubectl", _STUB_KUBECTL), ("curl", _STUB_CURL)):
         stub = bin_dir / name
         stub.write_text(body)
         stub.chmod(0o755)
@@ -1999,6 +2035,10 @@ def test_the_runner_publishes_a_project_role_as_its_confirmed_list_alone(shell, 
         assert not any(line.startswith(f"slot.{role}=") for line in context), role
         for probe in entry["probes"]:
             kind, prefix = probe.split("/", 1)
+            if kind == "bigquery-table":
+                dataset, table = prefix.split(".")
+                assert f"/projects/kube-agents-evals/datasets/{dataset}/tables/{table}?fields=id" in log
+                continue
             collection = {"instance": "instances", "firewall": "firewall-rules", "network": "networks", "snapshot": "snapshots", "forwarding-rule": "forwarding-rules"}[kind]
             assert f"compute {collection} list --project kube-agents-evals --filter=name ~ ^{prefix[:-1]} --format=value(name)" in log
 
@@ -2013,14 +2053,40 @@ def test_a_missing_project_object_leaves_its_role_unplanted(shell, tmp_path):
     assert ", 1 whose fixtures were not present" in done.stderr
 
 
+def test_a_missing_bigquery_table_leaves_its_role_unplanted(shell, tmp_path):
+    out = _provision(shell, tmp_path, STUB_BIGQUERY_ABSENT="billing_export_fixture_rows.rows")
+    done = _provision.last
+    assert done.returncode == 0, done.stderr
+    assert not (out / "billing-export-table.confirmed").exists()
+    assert "absent from project kube-agents-evals, so fixture role 'billing-export-table' was never planted" in done.stderr
+    assert ", 1 whose fixtures were not present" in done.stderr
+    # The token reaches curl on standard input, never on its command line.
+    assert "ya29" not in "".join(line for line in shell.log.read_text().splitlines() if line.startswith("curl "))
+
+
+def test_a_bigquery_token_that_cannot_be_minted_leaves_the_role_unchecked(shell, tmp_path):
+    out = _provision(shell, tmp_path, STUB_BIGQUERY_TOKEN_FAIL="ERROR: (gcloud.auth.print-access-token) no credential")
+    done = _provision.last
+    assert done.returncode == 0, done.stderr
+    assert not (out / "billing-export-table.confirmed").exists()
+    assert "so fixture role 'billing-export-table' could not be checked" in done.stderr
+    assert not any(line.startswith("curl ") for line in shell.log.read_text().splitlines())
+
+
 def test_a_refused_project_list_leaves_the_role_unchecked_not_unplanted(shell, tmp_path):
-    out = _provision(shell, tmp_path, STUB_COMPUTE_FAIL="ERROR: Required 'compute.instances.list' permission")
+    out = _provision(
+        shell,
+        tmp_path,
+        STUB_COMPUTE_FAIL="ERROR: Required 'compute.instances.list' permission",
+        STUB_BIGQUERY_FAIL="403",
+    )
     done = _provision.last
     assert done.returncode == 0, done.stderr
     for role in _project_roles():
         assert not (out / f"{role}.confirmed").exists()
         assert f"so fixture role '{role}' could not be checked" in done.stderr
     assert "could not be read from project kube-agents-evals (ERROR: Required 'compute.instances.list' permission)" in done.stderr
+    assert "could not be read from project kube-agents-evals (BigQuery tables.get billing_export_fixture_rows.rows answered HTTP 403)" in done.stderr
     assert f"{len(_project_roles())} on clusters that could not be resolved or reached, 0 whose fixtures were not present" in done.stderr
 
 
@@ -2089,7 +2155,11 @@ def test_a_reader_that_cannot_be_minted_stops_the_runner_before_any_file(shell, 
 
 
 def _mints(shell) -> int:
-    return sum(1 for line in shell.log.read_text().splitlines() if line.startswith("auth print-access-token"))
+    return sum(
+        1
+        for line in shell.log.read_text().splitlines()
+        if line.startswith("auth print-access-token --impersonate-service-account")
+    )
 
 
 def test_a_transient_mint_failure_is_retried_and_the_run_goes_on(shell, tmp_path):
@@ -2665,6 +2735,25 @@ def test_every_state_subject_the_catalog_declares_is_something_the_terraform_pla
                     f"defects-{entry['cluster_slot']}.tf consumes a reservation of that name"
                 )
                 continue
+            if subject.startswith("region-quota/"):
+                # A regional quota row, set by the surge-quota preference in
+                # the slot's defects file: the metric `<FAMILY>_CPUS` ties to
+                # its family, the asserted limit to its preferred value, and
+                # the pool's machine to a node that fits the limit while its
+                # surge node does not (vCPU <= limit < 2 x vCPU).
+                seen += 1
+                assert "google_cloud_quotas_quota_preference" in body, (role, subject)
+                family = subject[len("region-quota/") :].removesuffix("_CPUS")
+                assert re.search(rf'surge_quota_family\s*=\s*"{re.escape(family)}"', body), (
+                    f"role {role!r} asserts on {subject!r}, but no quota preference sets {family}-CPUS"
+                )
+                cpus = int(re.search(r"surge_quota_cpus\s*=\s*(\d+)", body).group(1))
+                assert (assertion["op"], assertion["path"], assertion["value"]) == ("eq", "limit", cpus), (role, subject, assertion)
+                machine = re.search(r'surge_quota_machine\s*=\s*"([a-z0-9]+)-[a-z]+-(\d+)"', body)
+                assert machine.group(1).upper() == family, (role, machine.group(0))
+                vcpu = int(machine.group(2))
+                assert vcpu <= cpus < 2 * vcpu, f"{machine.group(0)} against a limit of {cpus}: no surge shortfall"
+                continue
             if "?" in subject:
                 selector = subject.split("?", 1)[1]
                 if not selector:
@@ -2679,6 +2768,50 @@ def test_every_state_subject_the_catalog_declares_is_something_the_terraform_pla
             )
     assert seen, "no role asserts on a named subject; this test is vacuous"
 
+
+
+def test_the_surge_quota_pool_is_replaced_on_every_pin_move():
+    """The pool cannot take a patch upgrade (its surge is what the quota
+    refuses), so its replace trigger must hold seeded-b's whole pin: a
+    minor-only trigger leaves it patches behind the control plane, which
+    upgrade 3.2 pool-skew files."""
+    body = (_BENCH / "tf" / "fleet" / "defects-b.tf").read_text()
+    pool = body[body.index('resource "google_container_node_pool" "surge_quota_pool"') :]
+    pool = pool[: pool.index("\n}\n")]
+    trigger = re.search(r"replace_triggered_by\s*=\s*\[terraform_data\.(\w+)\]", pool)
+    assert trigger, "surge_quota_pool has no terraform_data replace trigger"
+    data = re.search(rf'resource "terraform_data" "{trigger.group(1)}" \{{\s*input\s*=\s*([^\n]+)', body)
+    assert data and data.group(1).strip() == "local.lagging_version", (trigger.group(1), data and data.group(1))
+    assert "create_before_destroy" not in pool, "a create before the destroy needs twice the quota"
+
+
+def test_the_surge_quota_preference_bills_the_fleet_project_after_enabling_its_api():
+    """Cloud Quotas refuses a call billed to a credential's default consumer
+    (a 403 SERVICE_DISABLED, seen live), and the requirements backfill that
+    enables its API runs after the apply: the preference must go through a
+    provider whose billing project is the fleet's, after the stack's own
+    enable."""
+    body = (_BENCH / "tf" / "fleet" / "defects-b.tf").read_text()
+    pref = body[body.index('resource "google_cloud_quotas_quota_preference" "surge_quota_t2d"') :]
+    pref = pref[: pref.index("\n}\n")]
+    alias = re.search(r"^\s*provider\s*=\s*google\.(\w+)\s*$", pref, re.M)
+    assert alias, "the quota preference uses the default provider"
+    block = re.search(rf'provider "google" \{{[^}}]*alias\s*=\s*"{alias.group(1)}"[^}}]*\}}', body)
+    assert block, alias.group(1)
+    for setting in (r"project\s*=\s*var\.project_id", r"billing_project\s*=\s*var\.project_id", r"user_project_override\s*=\s*true"):
+        assert re.search(rf"^\s*{setting}\s*$", block.group(0), re.M), (setting, block.group(0))
+    service = next(
+        (
+            m
+            for m in re.finditer(r'resource "google_project_service" "(\w+)" \{([^}]*)\}', body)
+            if re.search(r'^\s*service\s*=\s*"cloudquotas\.googleapis\.com"\s*$', m.group(2), re.M)
+        ),
+        None,
+    )
+    assert service, "the stack does not enable the Cloud Quotas API"
+    assert re.search(r"^\s*project\s*=\s*var\.project_id\s*$", service.group(2), re.M), service.group(2)
+    depends = re.search(r"^\s*depends_on\s*=\s*\[([^\]]*)\]", pref, re.M)
+    assert depends and f"google_project_service.{service.group(1)}" in [d.strip() for d in depends.group(1).split(",")], pref
 
 # ------------------------------------------- the planted-taint safeguards (#4037)
 #

@@ -7,6 +7,21 @@ on:
 permissions:
   contents: read
 
+# Main's publish runs go one at a time, and the newest waiting run wins
+# (#9513). When several ran at once, their Cloud Builds died together on
+# BuildKit's "flightcontrol: exceeded retry timeout" even after the resubmit
+# (#3911). GitHub keeps one run waiting in the group and cancels the waiting
+# one when a newer one arrives, so a merge burst publishes its first and last
+# commits and skips the ones between: their images get no commit-SHA tag here,
+# and nothing pulls them by SHA. A running publish is never cancelled
+# (`cancel-in-progress: false`), so no push or signature is cut off. Only a
+# push to main is queued: any other run, a schedule or a manual dispatch from
+# main included, gets a group of its own, so a trigger added later never waits
+# behind main.
+concurrency:
+  group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && format('{0}-main', github.workflow) || github.run_id }}
+  cancel-in-progress: false
+
 jobs:
   publish-gcp:
     runs-on: ubuntu-latest
@@ -55,14 +70,14 @@ jobs:
           DIGEST=$(gcloud artifacts docker images describe "$GCP_REGISTRY/platform-agent:$GITHUB_SHA" --format="value(image_summary.digest)")
           echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
 
+      # replay-proxy, pubsub-platform and gke-stockout-investigator get their
+      # `:latest` from the `latest` job below; the other four images get it
+      # from their Cloud Build config, as a build cache.
       - name: Build and Push Replay Proxy (GCP Cloud Build)
         id: gcp-replay-proxy
         run: |
           .github/scripts/cloud_build_submit.sh examples/inference-replay/replay-proxy \
             --tag="$GCP_REGISTRY/replay-proxy:$GITHUB_SHA"
-          gcloud artifacts docker tags add \
-            "$GCP_REGISTRY/replay-proxy:$GITHUB_SHA" \
-            "$GCP_REGISTRY/replay-proxy:latest"
           DIGEST=$(gcloud artifacts docker images describe "$GCP_REGISTRY/replay-proxy:$GITHUB_SHA" --format="value(image_summary.digest)")
           echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
 
@@ -101,9 +116,6 @@ jobs:
         run: |
           .github/scripts/cloud_build_submit.sh agentplugins/pubsub-platform \
             --tag="$GCP_REGISTRY/pubsub-platform:$GITHUB_SHA"
-          gcloud artifacts docker tags add \
-            "$GCP_REGISTRY/pubsub-platform:$GITHUB_SHA" \
-            "$GCP_REGISTRY/pubsub-platform:latest"
           DIGEST=$(gcloud artifacts docker images describe "$GCP_REGISTRY/pubsub-platform:$GITHUB_SHA" --format="value(image_summary.digest)")
           echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
 
@@ -112,9 +124,6 @@ jobs:
         run: |
           .github/scripts/cloud_build_submit.sh agentplugins/gke-stockout-investigator \
             --tag="$GCP_REGISTRY/gke-stockout-investigator:$GITHUB_SHA"
-          gcloud artifacts docker tags add \
-            "$GCP_REGISTRY/gke-stockout-investigator:$GITHUB_SHA" \
-            "$GCP_REGISTRY/gke-stockout-investigator:latest"
           DIGEST=$(gcloud artifacts docker images describe "$GCP_REGISTRY/gke-stockout-investigator:$GITHUB_SHA" --format="value(image_summary.digest)")
           echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
 
@@ -143,10 +152,72 @@ jobs:
           PUBSUB_PLATFORM_DIGEST: ${{ steps.gcp-pubsub-platform.outputs.digest }}
           STOCKOUT_INVESTIGATOR_DIGEST: ${{ steps.gcp-stockout-investigator.outputs.digest }}
         run: |
-          cosign sign --yes "$GCP_REGISTRY/platform-agent@$PLATFORM_DIGEST"
-          cosign sign --yes "$GCP_REGISTRY/replay-proxy@$REPLAY_PROXY_DIGEST"
-          cosign sign --yes "$GCP_REGISTRY/credential-proxy@$CREDENTIAL_PROXY_DIGEST"
-          cosign sign --yes "$GCP_REGISTRY/kube-proxy@$KUBE_PROXY_DIGEST"
-          cosign sign --yes "$GCP_REGISTRY/agent-sandbox@$AGENT_SANDBOX_DIGEST"
-          cosign sign --yes "$GCP_REGISTRY/pubsub-platform@$PUBSUB_PLATFORM_DIGEST"
-          cosign sign --yes "$GCP_REGISTRY/gke-stockout-investigator@$STOCKOUT_INVESTIGATOR_DIGEST"
+          .github/scripts/cosign_retry.sh cosign sign --yes "$GCP_REGISTRY/platform-agent@$PLATFORM_DIGEST"
+          .github/scripts/cosign_retry.sh cosign sign --yes "$GCP_REGISTRY/replay-proxy@$REPLAY_PROXY_DIGEST"
+          .github/scripts/cosign_retry.sh cosign sign --yes "$GCP_REGISTRY/credential-proxy@$CREDENTIAL_PROXY_DIGEST"
+          .github/scripts/cosign_retry.sh cosign sign --yes "$GCP_REGISTRY/kube-proxy@$KUBE_PROXY_DIGEST"
+          .github/scripts/cosign_retry.sh cosign sign --yes "$GCP_REGISTRY/agent-sandbox@$AGENT_SANDBOX_DIGEST"
+          .github/scripts/cosign_retry.sh cosign sign --yes "$GCP_REGISTRY/pubsub-platform@$PUBSUB_PLATFORM_DIGEST"
+          .github/scripts/cosign_retry.sh cosign sign --yes "$GCP_REGISTRY/gke-stockout-investigator@$STOCKOUT_INVESTIGATOR_DIGEST"
+
+  # Points `:latest` of the three images that the builds above push by commit
+  # SHA alone at the head of `main` (#8791). Two publish runs used to move
+  # those tags from their build steps at once, and one failed with
+  # ALREADY_EXISTS or NOT_FOUND. Whole runs now go one at a time too (the
+  # workflow's concurrency group above); this job keeps its own group so it
+  # stays one at a time whatever the runs do: `queue: max` keeps every waiting
+  # job, where a group without it keeps one and cancels it when the next
+  # arrives. GitHub does not promise the order of the queue, so the job points
+  # `:latest` at the head of `main`, not at its run's commit, and a job that
+  # ends out of order cannot move it back. It also runs after a failed build,
+  # so the images that did publish still get there. An image the head does not
+  # have yet is left to the head's own run; if that run fails before the
+  # image, `:latest` stays until the next merge. The commit-SHA tags are the
+  # contract for the commits that publish (a run skipped in a burst publishes
+  # none); `:latest` is a convenience. The four images whose Cloud Build
+  # config pushes `:latest` are not moved here: that config already moves it,
+  # as a build cache.
+  latest:
+    needs: publish-gcp
+    if: ${{ !cancelled() && github.repository == 'gke-labs/kube-agents' }}
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.workflow }}-latest
+      queue: max
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      GCP_REGISTRY: us-docker.pkg.dev/kube-agents-prow/kube-agents
+    steps:
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: projects/125393897113/locations/global/workloadIdentityPools/github-actions-pool/providers/github-provider
+          service_account: github-actions@kube-agents-prow.iam.gserviceaccount.com
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+
+      - name: Point the latest tags at the head of main
+        run: |
+          set -euo pipefail
+          head="$(git ls-remote "https://github.com/${GITHUB_REPOSITORY}.git" refs/heads/main | cut -f1)" || head=""
+          if [ -z "${head}" ]; then
+            echo "::warning title=latest tags::The head of main could not be read; the latest tags were not moved."
+            exit 0
+          fi
+          echo "The head of main is ${head}; this run built ${GITHUB_SHA}."
+          for image in replay-proxy pubsub-platform gke-stockout-investigator; do
+            # Only a missing image means the head has no such image yet; any other error fails the
+            # step. gcloud says "Image not found." (docker_util.py); NOT_FOUND covers the API's own word.
+            if ! error="$(gcloud artifacts docker images describe "$GCP_REGISTRY/$image:$head" --format="value(image_summary.digest)" 2>&1 > /dev/null)"; then
+              if [[ "${error}" == *"Image not found"* || "${error}" == *NOT_FOUND* ]]; then
+                echo "${image}: no image for ${head} yet, so its own run moves latest."
+                continue
+              fi
+              echo "${error}" >&2
+              exit 1
+            fi
+            gcloud artifacts docker tags add "$GCP_REGISTRY/$image:$head" "$GCP_REGISTRY/$image:latest"
+          done

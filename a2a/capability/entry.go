@@ -23,6 +23,14 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/lib"
 )
 
+const (
+	// scopeNamespaceKind is the kind of the Scope pair that names a
+	// namespace, as in `.../cluster/<c>/namespace/<n>`.
+	scopeNamespaceKind = "namespace"
+	// scopePairLen is the count of segments of one kind/name pair of a Scope.
+	scopePairLen = 2
+)
+
 // Tier is the authority tier an entry carries. platform, cluster-admin and
 // developer-team are 02-agent-personas §6.1's controller label
 // `kube-agents/tier`, and they nest, platform ⊃ cluster-admin ⊃
@@ -61,6 +69,7 @@ var profileTiers = map[Tier]bool{TierRead: true, TierUnattended: true}
 //	project/P/cluster/C
 //	project/P/cluster/C/ns/N
 //	project/P/location/L/cluster/C   (a profile task's target, #3659)
+//	project/P/location/L/cluster/C/namespace/N   (a namespace of that cluster, #3009)
 //
 // 09 §3's example narrows `scope: project-P` to `scope: cluster-C` with nothing
 // linking the two, which cannot be checked — a cluster named in isolation could
@@ -370,6 +379,21 @@ func (s Scope) validate() error {
 func (s Scope) IsProject() bool {
 	segs := strings.Split(string(s), "/")
 	return len(segs) == 2 && segs[0] == "project" && segs[1] != ""
+}
+
+// HasNamespace reports whether s names a namespace below another resource: a
+// `namespace/<n>` pair after its first pair, as in
+// `project/<p>/location/<l>/cluster/<c>/namespace/<n>` (#3009,
+// docs/designs/profile-namespace-bound.md row 2). The install's own scope,
+// `namespace/<ns>` (NamespaceScope), is one pair and is not one.
+func (s Scope) HasNamespace() bool {
+	segs := strings.Split(string(s), "/")
+	for i := scopePairLen; i+1 < len(segs); i += scopePairLen {
+		if segs[i] == scopeNamespaceKind {
+			return true
+		}
+	}
+	return false
 }
 
 // Contains reports whether s contains other: every segment of s is a prefix of

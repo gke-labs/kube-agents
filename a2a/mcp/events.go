@@ -23,10 +23,18 @@ import (
 // publishes them whether or not anyone listens, so this server listens to
 // every conversation it knows and keeps them, per conversation and bounded,
 // for send_message to gather and poll_events to read. A delegation chain's
-// terminal result (kind "result") is posted there too, and not kept: the
-// chain's tasks hold it, and send_message and task_control read it there.
-// Live only: a frame published before the server heard of the conversation,
-// or before a restart, is lost.
+// terminal result (kind "result", under the chain's root task) is posted
+// there too, and kept, within bounds of its own, for poll_events: a streamed
+// turn that settles before its delegated chain answers (a child queued at
+// the dispatcher) points its caller there for the answer. The gateway posts
+// a result at the end of every console turn, not only a delegated chain's,
+// so a result is kept only for a root whose answer this server has not
+// returned: once a turn hands its answer back (MarkAnswered), any result
+// kept for its root is removed and a later one is not kept. Results of
+// pending settles, and of non-streamed waits that ran out, stay, and
+// ordinary turns neither repeat their answers on poll_events nor push a
+// pending answer out of the cap. Live only: a frame published before the
+// server heard of the conversation, or before a restart, is lost.
 const (
 	frameKindNotify = "notify"
 	frameKindResult = "result"
@@ -39,6 +47,19 @@ const (
 	// maxEventTextRunes caps one frame's text before it is kept: the gateway
 	// caps what it sends, but the buffer does not take its word for it.
 	maxEventTextRunes = 16 * 1024
+	// maxResultsPerConversation bounds the chain results one conversation
+	// keeps; past it the oldest result goes, and is counted. Results also
+	// count toward the conversation's frame and byte bounds above.
+	maxResultsPerConversation = 8
+	// resultRetention is how long a chain result is kept after it was
+	// heard; an older one is no longer returned, and is removed uncounted.
+	resultRetention = eventRetention
+	// maxAnsweredRoots bounds the roots whose answer was returned
+	// (MarkAnswered), across every conversation; past it the oldest mark
+	// goes. answeredRetention is how long a mark is kept: as long as a
+	// result would be.
+	maxAnsweredRoots  = 4096
+	answeredRetention = resultRetention
 	// maxEventIDBytes bounds a frame's message id, and maxEventStateBytes its
 	// state; a frame whose id is past it is refused, a state past it unset.
 	maxEventIDBytes    = 256
@@ -73,6 +94,9 @@ type EventFrame struct {
 	// Edited is a frame that an edit wrote: it replaced the frame first
 	// heard, or it came for one this server never heard.
 	Edited bool
+	// heard is when a chain result was kept, which resultRetention counts
+	// from; unset on a report, which does not expire.
+	heard time.Time
 }
 
 // EventPage is a conversation's buffered frames newer than a cursor.
@@ -87,6 +111,11 @@ type EventPage struct {
 	Dropped       uint64
 	DroppedNewest uint64
 	Rejected      uint64
+	// ResultsDropped counts the conversation's chain results dropped for
+	// maxResultsPerConversation, and ResultsDroppedNewest is the newest
+	// cursor among them.
+	ResultsDropped       uint64
+	ResultsDroppedNewest uint64
 }
 
 // Events holds every known conversation's listener and buffer. Its cursor is
@@ -101,6 +130,14 @@ type Events struct {
 	bytes int
 	// now is the clock retention is measured by; tests set it.
 	now func() time.Time
+	// answered holds the roots whose answer a turn returned, by task id
+	// (task ids are unique across conversations), and when.
+	answered map[string]time.Time
+	// statusSeq orders status-line writes and plain notices across every
+	// log, apart from cursor, which counts the page's frames alone.
+	statusSeq uint64
+	// statusBytes is what every log's lines and notices hold together.
+	statusBytes int
 }
 
 // eventLog is one conversation's listener and buffer. frames is in arrival
@@ -116,21 +153,116 @@ type eventLog struct {
 	named bool
 	// pins counts the turns gathering from this log; a pinned log is never
 	// swept, unnamed away or evicted.
-	pins          int
-	frames        []EventFrame
-	bytes         int
-	dropped       uint64
-	droppedNewest uint64
-	rejected      uint64
+	pins           int
+	frames         []EventFrame
+	bytes          int
+	dropped        uint64
+	droppedNewest  uint64
+	rejected       uint64
+	resultsDropped uint64
+	// resultsDroppedNewest is the newest cursor among resultsDropped.
+	resultsDroppedNewest uint64
 	// active is the last use or the last frame, which retention counts from.
 	active time.Time
 	// changed is closed, and replaced, on every frame kept.
 	changed chan struct{}
+	// lines are the conversation's task status lines, as the gateway last
+	// wrote each (statusLine); notices are its plain notices, the latest
+	// maxLateNotices (lateNotice). Neither is a frame of the page: they are
+	// read by task (taskStatus), and go with the log.
+	lines   []statusLine
+	notices []lateNotice
+	// statusBytes is what lines and notices hold (statusSize).
+	statusBytes int
+}
+
+// The bounds on what a conversation keeps of its status lines and notices
+// (#9081): a line or notice past maxStatusTextRunes is cut, and past the
+// count the least recently written goes, a delegated child's line before a
+// turn's own. Across every conversation they
+// hold at most maxStatusBytesTotal; past it a new one isn't kept.
+const (
+	maxStatusLines     = 32
+	maxLateNotices     = 16
+	maxStatusTextRunes = 512
+)
+
+// taskIDPrefix opens every task id (lib.NewTaskID): a notice without it names
+// no task.
+const taskIDPrefix = "task-"
+
+// maxStatusBytesTotal is a var so a test can lower it.
+var maxStatusBytesTotal = 4 << 20
+
+// statusLine is one task's status line in a conversation: the gateway's
+// profile-task line, learned from its first frame (a notice naming the task
+// and its addressee, the shape only the gateway's status-line post has, as
+// noticedTask reads it) and then rewritten by each edit of that message id.
+// edited is a line an edit has rewritten since; seq orders writes across the
+// log (Events.statusSeq).
+type statusLine struct {
+	messageID, taskID, addressee, text string
+	edited                             bool
+	// child is a line whose first frame named no turn (no InReplyTo): a
+	// delegated child's (#9238). A full log drops a child's line before a
+	// turn's own, once the log holds no line an edit moved past waiting.
+	child bool
+	seq   uint64
+}
+
+// lateNotice is one plain notice heard on the conversation, with its seq.
+type lateNotice struct {
+	text string
+	seq  uint64
 }
 
 // NewEvents returns an empty set of listeners on client.
 func NewEvents(client coreSubscriber) *Events {
-	return &Events{client: client, logs: map[string]*eventLog{}, now: time.Now}
+	return &Events{client: client, logs: map[string]*eventLog{}, now: time.Now, answered: map[string]time.Time{}}
+}
+
+// MarkAnswered records that a turn returned root's answer to its client:
+// any result kept for root is removed, uncounted, and a result for it heard
+// later is not kept. The marks are bounded (maxAnsweredRoots, the oldest
+// going) and expire after answeredRetention.
+func (e *Events) MarkAnswered(root string) {
+	if e == nil || !lib.ValidSubjectToken(root) {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	now := e.now()
+	for id, at := range e.answered {
+		if now.Sub(at) > answeredRetention {
+			delete(e.answered, id)
+		}
+	}
+	if _, ok := e.answered[root]; !ok && len(e.answered) >= maxAnsweredRoots {
+		oldest := ""
+		for id, at := range e.answered {
+			if oldest == "" || at.Before(e.answered[oldest]) {
+				oldest = id
+			}
+		}
+		delete(e.answered, oldest)
+	}
+	e.answered[root] = now
+	for _, l := range e.logs {
+		for i := 0; i < len(l.frames); {
+			if b := l.frames[i]; b.Kind == frameKindResult && b.TaskID == root {
+				e.bytes -= l.remove(i)
+				continue
+			}
+			i++
+		}
+	}
+}
+
+// answeredLocked reports whether root's answer was returned within
+// answeredRetention.
+func (e *Events) answeredLocked(root string) bool {
+	at, ok := e.answered[root]
+	return ok && e.now().Sub(at) <= answeredRetention
 }
 
 // Watch listens to the conversation's frames, if it does not already, and
@@ -284,6 +416,7 @@ func (e *Events) sweepLocked() ([]lib.Subscription, error) {
 func (e *Events) removeLocked(l *eventLog) []lib.Subscription {
 	delete(e.logs, l.token)
 	e.bytes -= l.bytes
+	e.statusBytes -= l.statusBytes
 	// A poll waiting on this log wakes and reads afresh, rather than waiting
 	// out its wait on a log no longer listened to.
 	close(l.changed)
@@ -302,7 +435,7 @@ func stopAll(subs []lib.Subscription) {
 	}
 }
 
-// receive keeps one frame heard for l, if it is a report.
+// receive keeps one frame heard for l, if it is a report or a chain's result.
 func (e *Events) receive(l *eventLog, data []byte) {
 	f, keep, valid := parseEventFrame(data)
 	e.mu.Lock()
@@ -316,23 +449,209 @@ func (e *Events) receive(l *eventLog, data []byte) {
 	case keep:
 		e.addLocked(l, f)
 		l.active = e.now()
+	case f.Kind == "":
+		e.noteNoticeLocked(l, f)
 	}
 }
 
-// parseEventFrame reads a frame off .out. keep is a report, shaped to be
-// kept: text capped and valid UTF-8, ids that are not a task id's shape
-// unset. valid is false for a frame no gateway sends: not JSON, or a report
-// without a usable message id. A notice about a turn, or a chain's result,
-// is valid and not kept.
+// noteNoticeLocked keeps what a notice about a turn says for its task
+// (#9081). Every frame here came on the conversation's own .out subject,
+// which only the gateway publishes to. A status line is learned only from
+// its first frame: a notice naming a task and its addressee, as the
+// gateway's console adapter posts a profile task's line. After that, an edit
+// of that message id rewrites it. An edit of a message id no line was
+// learned from is ignored, so no other frame can write a task's line, and a
+// repeat of a line's first frame changes nothing. Any other plain notice is
+// kept as heard, for a reader that asks by task id (taskStatus).
+func (e *Events) noteNoticeLocked(l *eventLog, f ConsoleOutFrame) {
+	text := capRunes(strings.ToValidUTF8(f.Text, "\uFFFD"), maxStatusTextRunes)
+	if f.MessageID == "" || len(f.MessageID) > maxEventIDBytes || !utf8.ValidString(f.MessageID) {
+		return
+	}
+	at := slices.IndexFunc(l.lines, func(sl statusLine) bool { return sl.messageID == f.MessageID })
+	switch {
+	case f.Edit && at >= 0:
+		// Rewritten, and moved last: the least recently written line is the
+		// one a full log drops. A rewrite past the total is not kept, and the
+		// line keeps its last text, so its later edits still find it.
+		sl := l.lines[at]
+		grown := len(text) - len(sl.text)
+		if e.statusBytes+grown > maxStatusBytesTotal {
+			return
+		}
+		e.dropLineLocked(l, at)
+		e.statusSeq++
+		sl.text, sl.edited, sl.seq = text, true, e.statusSeq
+		e.keepLineLocked(l, sl)
+	case f.Edit, at >= 0:
+	case lib.ValidSubjectToken(f.TaskID) && lib.ValidSubjectToken(f.Addressee):
+		e.statusSeq++
+		e.keepLineLocked(l, statusLine{messageID: f.MessageID, taskID: f.TaskID, addressee: f.Addressee, text: text,
+			child: f.InReplyTo == "", seq: e.statusSeq})
+	case !strings.Contains(text, taskIDPrefix):
+		// A notice that names no task can't be read by task id
+		// (taskStatus), so it isn't kept: a turn's "⏳ submitted…" and the
+		// like would only push out the ones that do.
+	default:
+		n := lateNotice{text: text}
+		if e.statusBytes+len(n.text) > maxStatusBytesTotal {
+			return
+		}
+		e.statusSeq++
+		n.seq = e.statusSeq
+		l.notices = append(l.notices, n)
+		l.statusBytes += len(n.text)
+		e.statusBytes += len(n.text)
+		for len(l.notices) > maxLateNotices {
+			l.statusBytes -= len(l.notices[0].text)
+			e.statusBytes -= len(l.notices[0].text)
+			l.notices = slices.Delete(l.notices, 0, 1)
+		}
+	}
+}
+
+// keepLineLocked appends sl to l's lines, within the bounds: past
+// maxStatusLines the least recently written line other than sl that an edit
+// moved past waiting goes, or else the least recently written child's line,
+// or else the least recently written line; past maxStatusBytesTotal sl isn't
+// kept.
+func (e *Events) keepLineLocked(l *eventLog, sl statusLine) {
+	size := statusSize(sl)
+	if e.statusBytes+size > maxStatusBytesTotal {
+		return
+	}
+	l.lines = append(l.lines, sl)
+	l.statusBytes += size
+	e.statusBytes += size
+	for len(l.lines) > maxStatusLines {
+		// What a step or a get shows of a line is its waiting text, so the
+		// least recently written line an edit has moved past waiting
+		// (working or done) goes first. Then the least recently written
+		// child's line, so delegated children's lines never push out a
+		// turn's own; then the least recently written line. sl itself, the
+		// last, is never the one: a new line in a full log would otherwise
+		// go as it arrives. A line no edit has rewritten yet isn't settled:
+		// its waiting edit may be coming, and an edit to a dropped line is
+		// ignored.
+		older := l.lines[:len(l.lines)-1]
+		at := slices.IndexFunc(older, func(sl statusLine) bool { return sl.edited && !waitingLine(sl.text) })
+		if at < 0 {
+			at = slices.IndexFunc(older, func(sl statusLine) bool { return sl.child })
+		}
+		if at < 0 {
+			at = 0
+		}
+		e.dropLineLocked(l, at)
+	}
+}
+
+// dropLineLocked removes l's line at i.
+func (e *Events) dropLineLocked(l *eventLog, i int) {
+	size := statusSize(l.lines[i])
+	l.statusBytes -= size
+	e.statusBytes -= size
+	l.lines = slices.Delete(l.lines, i, i+1)
+}
+
+// statusSize is what a status line holds.
+func statusSize(sl statusLine) int {
+	return len(sl.messageID) + len(sl.taskID) + len(sl.addressee) + len(sl.text)
+}
+
+// taskStatusAnywhere is taskStatus from whichever log holds taskID's status
+// line: a task id is unique across conversations, and a caller reading a task
+// by id may not know its conversation. Only a log with a line for the task
+// answers, so another conversation's notices never come with it.
+func (e *Events) taskStatusAnywhere(taskID string) (line string, lineSeq uint64, notices []lateNotice) {
+	if e == nil || taskID == "" {
+		return "", 0, nil
+	}
+	e.mu.Lock()
+	var token string
+	for t, l := range e.logs {
+		for _, sl := range l.lines {
+			if sl.taskID == taskID {
+				token = t
+			}
+		}
+	}
+	e.mu.Unlock()
+	if token == "" {
+		return "", 0, nil
+	}
+	return e.taskStatus(token, taskID)
+}
+
+// StatusCursor is the newest status-line or notice write's seq
+// (statusSeq): a write after it has a higher seq.
+func (e *Events) StatusCursor() uint64 {
+	if e == nil {
+		return 0
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.statusSeq
+}
+
+// taskStatus is what conversation token's log holds for taskID: its status
+// line as an edit last wrote it ("" when no edit has rewritten it, or no
+// line is known), that write's seq, and the plain notices whose text names
+// the task, oldest first. A conversation with no log holds nothing.
+func (e *Events) taskStatus(token, taskID string) (line string, lineSeq uint64, notices []lateNotice) {
+	if e == nil || taskID == "" {
+		return "", 0, nil
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	l := e.logs[token]
+	if l == nil {
+		return "", 0, nil
+	}
+	for _, sl := range l.lines {
+		if sl.taskID == taskID && sl.edited {
+			line, lineSeq = sl.text, sl.seq
+		}
+	}
+	for _, n := range l.notices {
+		if strings.Contains(n.text, taskID) {
+			notices = append(notices, n)
+		}
+	}
+	return line, lineSeq, notices
+}
+
+// parseEventFrame reads a frame off .out. keep is a report or a chain's
+// result, shaped to be kept: text capped and valid UTF-8, ids that are not a
+// task id's shape unset. valid is false for a frame no gateway sends: not
+// JSON, a report without a usable message id, or a result whose task id is
+// not a task id. A notice about a turn is valid and not kept.
 func parseEventFrame(data []byte) (f ConsoleOutFrame, keep, valid bool) {
 	if json.Unmarshal(data, &f) != nil {
 		return f, false, false
 	}
-	if f.Kind != frameKindNotify {
+	switch f.Kind {
+	case frameKindNotify:
+		if f.MessageID == "" || len(f.MessageID) > maxEventIDBytes || !utf8.ValidString(f.MessageID) {
+			return f, false, false
+		}
+	case frameKindResult:
+		// The root's task id is what the result is read by: its taskId,
+		// or, from a gateway that predates that field, its r-<task> message
+		// id (resultIDTask). A result is never an edit, and its message id
+		// is only shown.
+		if !lib.ValidSubjectToken(f.TaskID) {
+			id, ok := resultIDTask(f.MessageID)
+			if !ok {
+				return f, false, false
+			}
+			f.TaskID = id
+		}
+		if len(f.MessageID) > maxEventIDBytes || !utf8.ValidString(f.MessageID) {
+			f.MessageID = ""
+		}
+		f.Edit, f.InReplyTo = false, ""
+	default:
 		return f, false, true
-	}
-	if f.MessageID == "" || len(f.MessageID) > maxEventIDBytes || !utf8.ValidString(f.MessageID) {
-		return f, false, false
 	}
 	for _, id := range []*string{&f.TaskID, &f.ReplyTo, &f.Addressee} {
 		if !lib.ValidSubjectToken(*id) {
@@ -362,8 +681,16 @@ func frameSize(f ConsoleOutFrame) int {
 // never the one just written. Pinned logs are not spared: the total bound is
 // the server's memory.
 func (e *Events) addLocked(l *eventLog, f ConsoleOutFrame) {
+	e.expireLocked(l)
 	before := l.bytes
-	if !l.add(f, e.cursor+1) {
+	var heard time.Time
+	if f.Kind == frameKindResult {
+		if e.answeredLocked(f.TaskID) {
+			return
+		}
+		heard = e.now()
+	}
+	if !l.addHeard(f, e.cursor+1, heard) {
 		return
 	}
 	e.cursor++
@@ -391,7 +718,17 @@ func (e *Events) addLocked(l *eventLog, f ConsoleOutFrame) {
 // oldest frames go until the buffer is within its bounds, never the one just
 // written. It reports whether f was kept.
 func (l *eventLog) add(f ConsoleOutFrame, cursor uint64) bool {
-	at := slices.IndexFunc(l.frames, func(b EventFrame) bool { return b.MessageID == f.MessageID })
+	return l.addHeard(f, cursor, time.Time{})
+}
+
+// addHeard is add, with heard the time a chain result was kept at. A result
+// past maxResultsPerConversation drops the oldest result, never a report.
+func (l *eventLog) addHeard(f ConsoleOutFrame, cursor uint64, heard time.Time) bool {
+	// Only a report is ever an edit, and only of a report: a result never
+	// matches, nor is matched, by message id.
+	at := slices.IndexFunc(l.frames, func(b EventFrame) bool {
+		return f.Kind == frameKindNotify && b.Kind == frameKindNotify && b.MessageID == f.MessageID
+	})
 	if !f.Edit && at >= 0 && l.frames[at].Edited {
 		return false
 	}
@@ -402,9 +739,28 @@ func (l *eventLog) add(f ConsoleOutFrame, cursor uint64) bool {
 		l.bytes += frameSize(f) - frameSize(l.frames[at].ConsoleOutFrame)
 		l.frames[at] = EventFrame{ConsoleOutFrame: f, Cursor: cursor, Edited: true}
 	} else {
-		l.frames = append(l.frames, EventFrame{ConsoleOutFrame: f, Cursor: cursor, Edited: f.Edit})
+		l.frames = append(l.frames, EventFrame{ConsoleOutFrame: f, Cursor: cursor, Edited: f.Edit, heard: heard})
 		l.bytes += frameSize(f)
 		at = len(l.frames) - 1
+	}
+	if f.Kind == frameKindResult {
+		for l.results() > maxResultsPerConversation {
+			i := -1
+			for j, b := range l.frames {
+				if j != at && b.Kind == frameKindResult && (i < 0 || b.Cursor < l.frames[i].Cursor) {
+					i = j
+				}
+			}
+			if i < 0 {
+				break
+			}
+			l.resultsDroppedNewest = max(l.resultsDroppedNewest, l.frames[i].Cursor)
+			l.remove(i)
+			l.resultsDropped++
+			if i < at {
+				at--
+			}
+		}
 	}
 	// Past a bound, the frame with the oldest cursor goes, not the first
 	// in place: an edit keeps its place but takes a new cursor. The frame
@@ -432,12 +788,42 @@ func (l *eventLog) add(f ConsoleOutFrame, cursor uint64) bool {
 // drop removes frame i for a bound, counts it, and returns its size.
 func (l *eventLog) drop(i int) int {
 	f := l.frames[i]
-	n := frameSize(f.ConsoleOutFrame)
-	l.bytes -= n
-	l.frames = slices.Delete(l.frames, i, i+1)
+	n := l.remove(i)
 	l.dropped++
 	l.droppedNewest = max(l.droppedNewest, f.Cursor)
 	return n
+}
+
+// remove removes frame i, uncounted, and returns its size.
+func (l *eventLog) remove(i int) int {
+	n := frameSize(l.frames[i].ConsoleOutFrame)
+	l.bytes -= n
+	l.frames = slices.Delete(l.frames, i, i+1)
+	return n
+}
+
+// results counts the chain results l keeps.
+func (l *eventLog) results() int {
+	n := 0
+	for _, b := range l.frames {
+		if b.Kind == frameKindResult {
+			n++
+		}
+	}
+	return n
+}
+
+// expireLocked removes l's chain results older than resultRetention,
+// uncounted: they aged out rather than being pushed out.
+func (e *Events) expireLocked(l *eventLog) {
+	now := e.now()
+	for i := 0; i < len(l.frames); {
+		if b := l.frames[i]; b.Kind == frameKindResult && now.Sub(b.heard) > resultRetention {
+			e.bytes -= l.remove(i)
+			continue
+		}
+		i++
+	}
 }
 
 // snapshot is the conversation's buffer in arrival order, the latest cursor,
@@ -453,8 +839,9 @@ func (e *Events) snapshot(token string) (EventPage, <-chan struct{}) {
 	if !ok {
 		return EventPage{Cursor: e.cursor}, nil
 	}
+	e.expireLocked(l)
 	return EventPage{Frames: slices.Clone(l.frames), Cursor: e.cursor, Dropped: l.dropped, DroppedNewest: l.droppedNewest,
-		Rejected: l.rejected}, l.changed
+		Rejected: l.rejected, ResultsDropped: l.resultsDropped, ResultsDroppedNewest: l.resultsDroppedNewest}, l.changed
 }
 
 // Cursor is the latest cursor across every conversation: 0 before the first

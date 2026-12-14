@@ -1,0 +1,85 @@
+{
+  "source": "synthetic",
+  "description": "Written by hand to exercise the replay harness. Not recorded from Microsoft's service: every frame here is this repository's reading of the design, so it proves the harness and nothing about the protocol.",
+  "replaceBeforeSeconds": 1,
+  "brokerEvents": 2,
+  "connections": [
+    {
+      "expiresIn": 1.2,
+      "negotiate": {
+        "negotiateVersion": 1,
+        "connectionId": "synthetic-negotiated-1",
+        "connectionToken": "synthetic-connection-token-1",
+        "availableTransports": [{ "transport": "WebSockets", "transferFormats": ["Text", "Binary"] }]
+      },
+      "steps": [
+        { "expect": { "protocol": "json", "version": 1 } },
+        { "send": [{}] },
+        { "send": [{ "type": 1, "target": "SocketReady", "arguments": [{ "connectionId": "synthetic-conn-1" }] }] },
+        {
+          "send": [
+            { "type": 6 },
+            {
+              "type": 1,
+              "invocationId": "1",
+              "target": "Activity",
+              "arguments": [
+                {
+                  "envelopeId": "synthetic-envelope-1",
+                  "botKey": "{{APP_ID}}",
+                  "headers": { "Content-Type": "application/json" },
+                  "payload": {
+                    "type": "message",
+                    "channelId": "msteams",
+                    "serviceUrl": "https://smba.trafficmanager.net/amer/",
+                    "text": "hello over the first socket",
+                    "from": { "id": "29:1abc" },
+                    "conversation": { "id": "a:1", "tenantId": "{{TENANT_ID}}" },
+                    "channelData": { "tenant": { "id": "{{TENANT_ID}}" } }
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        { "expect": { "type": 3, "invocationId": "1", "result": { "protocolVersion": 1, "envelopeId": "synthetic-envelope-1", "status": 200 } } },
+        { "send": [{ "type": 1, "target": "SocketClosing", "arguments": [{ "code": "Replaced" }] }] },
+        { "awaitClose": true }
+      ]
+    },
+    {
+      "expectReplaces": "synthetic-conn-1",
+      "steps": [
+        { "expect": { "protocol": "json", "version": 1 } },
+        { "send": [{}, { "type": 1, "target": "SocketReady", "arguments": [{ "connectionId": "synthetic-conn-2" }] }] },
+        {
+          "send": [
+            {
+              "type": 1,
+              "invocationId": "2",
+              "target": "Activity",
+              "arguments": [
+                {
+                  "envelopeId": "synthetic-envelope-2",
+                  "botKey": "{{APP_ID}}",
+                  "headers": {},
+                  "payload": {
+                    "type": "invoke",
+                    "name": "composeExtension/fetchTask",
+                    "channelId": "msteams",
+                    "serviceUrl": "https://smba.trafficmanager.net/amer/",
+                    "from": { "id": "29:1abc" },
+                    "conversation": { "id": "a:1", "tenantId": "{{TENANT_ID}}" },
+                    "channelData": { "tenant": { "id": "{{TENANT_ID}}" } }
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        { "expect": { "type": 3, "invocationId": "2", "result": { "protocolVersion": 1, "envelopeId": "synthetic-envelope-2", "status": 200, "body": "{{FETCH_TASK_BODY}}" } } },
+        { "close": true }
+      ]
+    }
+  ]
+}

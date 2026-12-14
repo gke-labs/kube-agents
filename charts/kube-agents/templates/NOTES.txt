@@ -3,7 +3,7 @@
 
 WARNING: global.imageRegistry is set ({{ include "kube-agents.imageRegistry" . }}),
 but global.thirdPartyImageRegistry is empty. Third-party images (LiteLLM,
-fluent-bit, the NATS bus, the GitHub token minter, Hindsight, and the cleanup hook)
+fluent-bit, the NATS bus, the GitHub token minter and Hindsight)
 will still be pulled from their upstream public registries. If this cluster
 is restricted or air-gapped, set global.thirdPartyImageRegistry (commonly the
 same prefix) to pull them from your mirror too — see the chart README.
@@ -20,6 +20,21 @@ can open a connection on 5432. If hindsight-api's own policy is the one in
 the way (a gateway its egress rules do not name), set
 hindsight.api.networkPolicy.enabled=false or name the gateway in
 hindsight.api.networkPolicy.additionalEgress, and leave this one on.
+{{- end }}
+{{- $releaseDigests := (.Files.Get "release-digests.yaml" | fromYaml) | default dict }}
+{{- if and .Values.platformAgent.enabled $releaseDigests.images }}
+{{- $defaultWorkerImage := include "kube-agents.profileImage" (dict "root" . "repository" "ghcr.io/gke-labs/kube-agents/a2a-worker" "tag" "" "name" "a2a-worker") | fromJson }}
+
+{{- if $defaultWorkerImage.pinned }}
+NOTE: the shipped profiles' persona and worker images render by the digests this
+release recorded, for each profile that keeps the chart's own repository and tag.
+{{- else }}
+NOTE: the shipped profiles' persona and worker images render by tag, not by the
+digests this release recorded: {{ $defaultWorkerImage.reason }}.
+{{- end }}
+Each AgentProfile's kubeagents.x-k8s.io/image-pin annotation says which images are
+pinned and why:
+  kubectl -n {{ .Release.Namespace }} get agentprofiles -o custom-columns='NAME:.metadata.name,PIN:.metadata.annotations.kubeagents\.x-k8s\.io/image-pin'
 {{- end }}
 {{- $profiles := .Values.profiles | default dict }}
 {{- $fleetAudit := $profiles.fleetAudit | default dict }}
@@ -113,6 +128,13 @@ away BEFORE `helm uninstall {{ .Release.Name }}`, otherwise the CR strands:
   kubectl delete platformagent {{ .Values.platformAgent.name }} -n {{ .Release.Namespace }} --wait
   helm uninstall {{ .Release.Name }} -n {{ .Release.Namespace }}
 {{- end }}
+
+{{ if and .Values.operator.enabled (not (and .Values.admissionPolicy.enabled (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version))) -}}
+WARNING: the operator RBAC admission policy (kube-agents-operator-rbac) is not
+installed: it needs admissionPolicy.enabled=true and Kubernetes 1.30 or later,
+where ValidatingAdmissionPolicy is v1. Without it, the API server's escalation
+check is all that bounds the operator's RBAC writes.
+{{ end -}}
 
 {{ if and .Values.operator.enabled .Values.operator.webhooks.enabled -}}
 Admission webhooks are ON. The API server calls {{ include "kube-agents.webhookServiceName" . }}

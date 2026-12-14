@@ -467,7 +467,9 @@ class ManagedKeysTest(unittest.TestCase):
         forge = providers.Registry({"forges": [{"provider": "github", "host": HOST}]}).forges[0]
         dotcom = providers.Registry({"forges": [{"provider": "github", "host": "github.com"}]}).forges[0]
         keys = frozenset({f"github:{HOST}/acme/infra"})
-        with mock.patch.object(credential_proxy, "managed_repositories", return_value=keys):
+        # No project repositories: repository_is_managed reads that list too.
+        with mock.patch.object(credential_proxy, "managed_repositories", return_value=keys), \
+                mock.patch.object(credential_proxy, "project_repositories", return_value=frozenset()):
             self.assertTrue(credential_proxy.repository_is_managed("acme/infra", forge))
             self.assertFalse(credential_proxy.repository_is_managed("acme/infra", dotcom))
 
@@ -489,6 +491,7 @@ class WriteMintTest(unittest.TestCase):
             mock.patch.object(credential_proxy, "_provider_forge", return_value=self.forge),
             mock.patch.object(credential_proxy, "managed_repositories",
                               return_value=frozenset({f"github:{HOST}/acme/infra", f"github:{HOST}/acme/web"})),
+            mock.patch.object(credential_proxy, "project_repositories", return_value=frozenset()),
             mock.patch.object(credential_proxy.CommandExecutor, "_forge_helper", return_value=helper),
             mock.patch.object(credential_proxy.CommandExecutor, "_run_forge_helper", side_effect=self.run_helper),
         ]

@@ -7,8 +7,7 @@
 #
 # The A2A gateway renders a pipe table on Google Chat as a monospace block
 # with its columns lined up, as Slack renders it natively
-# (docs/site/src/content/docs/concepts/chatops.md, "On Google Chat and the
-# A2A console"). The personas and the kanban report stanza still told the
+# (docs/site/src/content/docs/concepts/chatops.md, "On Google Chat"). The personas and the kanban report stanza still told the
 # worker that Google Chat drops tables, that a table is "a Slack-only
 # luxury", and that a fact a table holds "belonged in a bullet instead" --
 # so a per-node listing came back as bullets, one per node, and the user

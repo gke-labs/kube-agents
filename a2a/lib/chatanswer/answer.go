@@ -68,7 +68,8 @@ func ResultPart(answer string) (lib.Part, bool) { return resultChatPart(answer) 
 func VisibleText(answer string) string { return visibleText(answer) }
 
 // HeldStepTail splits a piece of streamed prose before a last line that
-// may still become a step line once the next piece arrives (heldStepTail).
+// may still become a step line once the next piece arrives, with any step
+// lines directly above it, up to a bounded tail (heldStepTail).
 func HeldStepTail(text string) (head, tail string) { return heldStepTail(text) }
 
 // VisibleOr is the answer as shown, or a fallback when nothing is left

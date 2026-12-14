@@ -181,7 +181,7 @@ func TestNoTurnCredentialPathLeavesTheTurnAsItWas(t *testing.T) {
 	}
 	env := []string{"A=1", EnvCredentialProxySessionToken + "=" + path}
 	a := &adapter{cfg: Config{Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), HarnessEnv: env}}
-	a.beginTurnCredential(credentialOrigin(t, turnTokenA))()
+	a.beginTurnCredential(context.Background(), credentialOrigin(t, turnTokenA))()
 	if !slices.Equal(a.cfg.HarnessEnv, env) {
 		t.Errorf("harness env = %q, want it untouched", a.cfg.HarnessEnv)
 	}
@@ -189,7 +189,7 @@ func TestNoTurnCredentialPathLeavesTheTurnAsItWas(t *testing.T) {
 		t.Errorf("the file at the path = %q %v, want it untouched", b, err)
 	}
 	b := &adapter{cfg: Config{Logger: a.cfg.Logger}}
-	b.beginTurnCredential(credentialOrigin(t, turnTokenA))()
+	b.beginTurnCredential(context.Background(), credentialOrigin(t, turnTokenA))()
 	if b.cfg.HarnessEnv != nil {
 		t.Errorf("a nil harness env became %q, want it nil", b.cfg.HarnessEnv)
 	}
@@ -211,7 +211,7 @@ func TestAnUnusableTurnCredentialRunsTheTurnWithoutOne(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := &adapter{cfg: Config{Logger: log, TurnCredentialFile: path, HarnessEnv: []string{EnvCredentialProxySessionToken + "=" + path}}}
-	end := a.beginTurnCredential(bad)
+	end := a.beginTurnCredential(context.Background(), bad)
 	if _, err := os.Lstat(path); !os.IsNotExist(err) {
 		t.Errorf("a refused part left a file at the path: %v", err)
 	}
@@ -223,7 +223,7 @@ func TestAnUnusableTurnCredentialRunsTheTurnWithoutOne(t *testing.T) {
 	// The path's directory is gone: nothing can be written.
 	missing := filepath.Join(t.TempDir(), "gone", "token")
 	w := &adapter{cfg: Config{Logger: log, TurnCredentialFile: missing}}
-	w.beginTurnCredential(credentialOrigin(t, turnTokenA))()
+	w.beginTurnCredential(context.Background(), credentialOrigin(t, turnTokenA))()
 	if slices.ContainsFunc(w.cfg.HarnessEnv, func(kv string) bool { return strings.HasPrefix(kv, EnvCredentialProxySessionToken+"=") }) {
 		t.Errorf("an unwritten credential's turn names the path: %q", w.cfg.HarnessEnv)
 	}
@@ -299,7 +299,7 @@ func TestASessionTurnNeverCarriesTheProfileTaskTokenVariable(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	path := filepath.Join(t.TempDir(), "token")
 	a := &adapter{cfg: Config{Logger: log, TurnCredentialFile: path, HarnessEnv: []string{EnvCredentialProxyTaskToken + "=/stray"}}}
-	end := a.beginTurnCredential(credentialOrigin(t, turnTokenA))
+	end := a.beginTurnCredential(context.Background(), credentialOrigin(t, turnTokenA))
 	defer end()
 	if slices.ContainsFunc(a.cfg.HarnessEnv, func(kv string) bool { return strings.HasPrefix(kv, EnvCredentialProxyTaskToken+"=") }) {
 		t.Errorf("a credentialed session turn names the profile task variable: %q", a.cfg.HarnessEnv)

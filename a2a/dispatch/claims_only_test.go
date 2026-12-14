@@ -171,10 +171,11 @@ func TestAChildNeverGetsAClaimsOnlyCredential(t *testing.T) {
 // both-ways equality and its downgrade), not a fake's copy of it.
 type permitsVerifier struct{ claims capability.RunClaims }
 
-func (v permitsVerifier) CheckProfileRun(_ context.Context, _ capability.Ref, profile string, tier capability.Tier, target capability.Scope, trigger *capability.Trigger, claims capability.RunClaims) (bool, error) {
+func (v permitsVerifier) CheckProfileRun(_ context.Context, _ capability.Ref, profile string, tier capability.Tier, target capability.Scope, trigger *capability.Trigger, childScript string, claims capability.RunClaims) (capability.Response, error) {
 	g := capability.Entry{Tier: tier, Scope: target, Profile: profile, Trigger: trigger,
 		Requester: v.claims.Requester, Interactive: v.claims.Interactive, ScheduledRun: v.claims.ScheduledRun}
-	return capability.PermitsProfile(g, profile, tier, target, trigger, claims)
+	checked, err := capability.PermitsProfileScript(g, profile, tier, target, trigger, childScript, claims)
+	return capability.Response{Allowed: err == nil, RunClaimsChecked: checked}, err
 }
 
 // The planner's three-layer test, layer 2 (layer 1 is capability's

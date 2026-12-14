@@ -116,10 +116,12 @@ from datetime import datetime, timedelta, timezone
 
 from github_api import (
     API_ROOT,
+    CONNECTION_ERRORS,
     REQUEST_ATTEMPTS,
     REQUEST_RETRY_SECONDS,
     SERVER_ERROR_FLOOR,
     TOO_MANY_REQUESTS,
+    TRANSPORT_ERRORS,
     GitHubAPI as BaseGitHubAPI,
     _rate_limited,
     _retry_delay,
@@ -339,6 +341,7 @@ WATCHED_WORKFLOWS = (
     "A2A Module Tests",
     "Actionlint",
     "Bus nats-server Version Tests",
+    "Chart Release Size Encoder Tests",
     "CodeQL",
     "Conformance",
     "Docker Build",
@@ -1141,7 +1144,7 @@ class GitHubAPI(BaseGitHubAPI):
         )
         try:
             answer = self.get(f"{CACHE_LIST_PATH.format(repo=self.repo)}?{query}")
-        except (urllib.error.HTTPError, urllib.error.URLError) as error:
+        except TRANSPORT_ERRORS as error:
             if is_refusal(error):
                 warn(
                     f"index: GitHub refused the cache list ({error}), so a failed restore cannot be told from a first run; "
@@ -1300,9 +1303,10 @@ class GitHubAPI(BaseGitHubAPI):
                     log(f"job {job_id} log: {error.code}; fingerprint falls back to job and step names")
                     return ""
                 delay = _retry_delay(error)
-            except urllib.error.URLError as error:
+            except CONNECTION_ERRORS as error:
                 if attempt == REQUEST_ATTEMPTS:
-                    log(f"job {job_id} log: {error.reason}; fingerprint falls back to job and step names")
+                    reason = getattr(error, "reason", None) or error
+                    log(f"job {job_id} log: {reason}; fingerprint falls back to job and step names")
                     return ""
                 delay = REQUEST_RETRY_SECONDS
             self.sleep(delay)
@@ -1320,9 +1324,10 @@ class GitHubAPI(BaseGitHubAPI):
                 if error.code < SERVER_ERROR_FLOOR or attempt == REQUEST_ATTEMPTS:
                     log(f"job {job_id} log redirect: {error.code}; fingerprint falls back to job and step names")
                     return ""
-            except urllib.error.URLError as error:
+            except CONNECTION_ERRORS as error:
                 if attempt == REQUEST_ATTEMPTS:
-                    log(f"job {job_id} log redirect: {error.reason}; fingerprint falls back to job and step names")
+                    reason = getattr(error, "reason", None) or error
+                    log(f"job {job_id} log redirect: {reason}; fingerprint falls back to job and step names")
                     return ""
             self.sleep(REQUEST_RETRY_SECONDS)
         return ""
@@ -1355,7 +1360,7 @@ class GitHubAPI(BaseGitHubAPI):
                 pulls = self.get(f"/repos/{self.repo}/pulls?{query}") or []
             else:
                 pulls = self.get(f"/repos/{self.repo}/commits/{sha}/pulls", tolerate=NOT_FOUND_STATUSES) or []
-        except (urllib.error.HTTPError, urllib.error.URLError) as error:
+        except TRANSPORT_ERRORS as error:
             log(f"pull request lookup for {sha[:SHORT_SHA_LENGTH]}: {error}; the row shows the branch instead")
             return []
         at_head = [pull["number"] for pull in pulls if (pull.get("head") or {}).get("sha") == sha]
@@ -1659,7 +1664,7 @@ def record(api, repo, run_id, attempt, dry_run):
             continue
         try:
             log(reconcile(api, repo, workflow_id, workflow_name, lines, records, listings))
-        except (urllib.error.HTTPError, urllib.error.URLError) as error:
+        except TRANSPORT_ERRORS as error:
             failures += 1
             log(f"key {key!r}: {error}; not recorded")
     return 1 if failures else 0
@@ -1694,7 +1699,7 @@ def sweep(api, repo, dry_run):
     # a warning four times an hour on a green job would hide it.
     try:
         workflows = api.workflows()
-    except (urllib.error.HTTPError, urllib.error.URLError) as error:
+    except TRANSPORT_ERRORS as error:
         if is_refusal(error):
             log(f"GitHub refused the workflow list ({error}); that is a fault in this repository")
             return 1
@@ -1746,7 +1751,7 @@ def sweep(api, repo, dry_run):
                         continue
                     log(f"{name}: run {run['id']} went green on attempt {run['run_attempt']}; reading it")
                     refused_writes += record(api, repo, run["id"], run["run_attempt"], dry_run)
-            except (urllib.error.HTTPError, urllib.error.URLError) as error:
+            except TRANSPORT_ERRORS as error:
                 log(f"{name}: {type(error).__name__}: {error}")
                 (broken if is_refusal(error) else failed).append(name)
 

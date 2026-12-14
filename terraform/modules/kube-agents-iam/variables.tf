@@ -91,6 +91,52 @@ variable "calendar_mode_advice_enabled" {
   default     = false
 }
 
+variable "billing_export" {
+  description = <<-EOT
+    Create and bind the two custom roles the billing export queries need
+    (spec.integration.billingExport on the PlatformAgent): on the dataset of
+    each table in `tables`, kubeAgentsBillingExportRead (read a dataset's
+    metadata, list its tables, read a table's metadata and data); on
+    `job_project`, kubeAgentsBillingExportJobs (bigquery.jobs.create alone),
+    with the BigQuery API enabled there. `tables` holds the tables the
+    setting names, as project.dataset.table: the standard table and the
+    detailed table. A view's sources are left out: the identity is bound on
+    the view's dataset alone, and BigQuery's authorised views read the
+    sources. A custom role can be granted only in the
+    project that owns it, so the read role is created in each project that
+    holds a named table. `manage_iam_in_projects` names the projects this
+    apply administers; null, the default, is all of them. For a project left
+    out nothing is created, and the billing_export_grants_to_make output
+    lists what its owner must create and bind. Null, the default, creates no
+    role and grants no BigQuery permission.
+  EOT
+  type = object({
+    job_project            = string
+    tables                 = list(string)
+    manage_iam_in_projects = optional(list(string))
+  })
+  default = null
+
+  validation {
+    condition = var.billing_export == null ? true : alltrue([
+      for table in var.billing_export.tables : can(regex("^([a-z0-9][a-z0-9.-]{0,61}[a-z0-9]:)?[a-z][a-z0-9-]{4,28}[a-z0-9]\\.[A-Za-z0-9_]{1,128}\\.[A-Za-z0-9_]{1,128}$", table))
+    ])
+    error_message = "Each billing_export.tables entry must be project.dataset.table by project ID, with no wildcard and no quoting: the form the PlatformAgent's billingExport setting accepts."
+  }
+
+  # The same pattern as the setting's jobProject: a value the chart would
+  # refuse must not bind IAM first.
+  validation {
+    condition     = var.billing_export == null ? true : can(regex("^([a-z0-9][a-z0-9.-]{0,61}[a-z0-9]:)?[a-z][a-z0-9-]{4,28}[a-z0-9]$", var.billing_export.job_project))
+    error_message = "billing_export.job_project must be a project ID, not a project number."
+  }
+
+  validation {
+    condition     = var.billing_export == null ? true : length(var.billing_export.tables) > 0
+    error_message = "billing_export.tables must name at least the standard export table."
+  }
+}
+
 variable "scoped_pool_enabled" {
   description = <<-EOT
     Arms the scoped service account pool: one reader service account per

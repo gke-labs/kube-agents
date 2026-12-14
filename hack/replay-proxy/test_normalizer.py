@@ -3,6 +3,7 @@
 import calendar
 import dataclasses
 import json
+import time
 import unittest
 from datetime import datetime, timezone
 from unittest import mock
@@ -2102,6 +2103,138 @@ class RevisionShaTest(unittest.TestCase):
                 self.assertEqual(json.loads(norm(json.dumps(doc))), doc)
                 text = "x " + json.dumps(doc)
                 self.assertEqual(norm(text), text)
+
+
+SHORT_COMMIT = "c4d5e6f"
+SAME_COMMIT = "c4d5e6f7a8b9"
+OTHER_COMMIT = "0a1b2c3d4e5f"
+SLOT_CONTEXT = normalizer.KeyContext("c", "i")
+
+
+def deploy_line(repo_commit, url_commit):
+    """A deploy log naming a commit as `owner/repo@<sha>` and in a forge URL."""
+    return f"deployed acme/app@{repo_commit} (https://github.com/acme/app/commit/{url_commit})"
+
+
+def content(body):
+    """The first message's text as the whole request normalizes it."""
+    return normalizer.normalize_request(body, NOW).messages[0]["content"]
+
+
+def slot_key(body):
+    return normalizer.answer_slots(normalizer.normalize_request(body, NOW), SLOT_CONTEXT)[0]
+
+
+def said_then_shown(said, shown):
+    """The agent's words, then a tool result: answer_slots blanks the words."""
+    call = {"id": "call_1", "type": "function", "function": {"name": "terminal", "arguments": '{"command": "git log"}'}}
+    return {"model": "m", "messages": [
+        {"role": "user", "content": "check the deploy"},
+        {"role": "assistant", "content": said, "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": "call_1", "content": shown},
+    ]}
+
+
+class CommitPrefixTest(unittest.TestCase):
+    """A commit and a shorter or longer form of it in one request key apart from two different commits."""
+
+    def assertKeysApart(self, same, other):
+        self.assertNotEqual(fp(same), fp(other))
+        self.assertNotEqual(slot_key(same), slot_key(other))
+
+    def test_a_short_and_a_full_form_of_one_commit_key_apart_from_two_commits(self):
+        self.assertKeysApart(request(deploy_line(SHORT_COMMIT, SAME_COMMIT)), request(deploy_line(SHORT_COMMIT, OTHER_COMMIT)))
+        # Decided over the whole request: both forms stay literal.
+        self.assertEqual(content(request(deploy_line(SHORT_COMMIT, SAME_COMMIT))), deploy_line(SHORT_COMMIT, SAME_COMMIT))
+
+    def test_a_log_line_and_a_json_field_of_one_commit_key_apart_from_two_commits(self):
+        doc = json.dumps({"declared_intent_searched": [f"acme/fleet@{RECORDED_SHA}"]})
+        self.assertKeysApart(request(f"audit acme/fleet@{RECORDED_SHA[:7]}\n" + doc),
+                             request(f"audit acme/fleet@{REPLAYED_SHA[:7]}\n" + doc))
+
+    def test_a_spent_revision_this_run_made_keys_apart_from_another(self):
+        made = f"[fix {RECORDED_SHA[:7]}] update values"
+        spent = "That proposal's last revision, {}, is not in 'main'."
+        self.assertKeysApart(request(made, spent.format(RECORDED_SHA[:12])), request(made, spent.format(REPLAYED_SHA[:12])))
+
+    def test_a_short_form_in_text_the_key_drops_still_counts(self):
+        card = f"card t_bbbbbbbb\n\n## Recent work by @platform\n- t_deadbeef — pushed {SHORT_COMMIT} (2026-11-02 10:00, 18m ago): done"
+        self.assertKeysApart(request(card, f"branch at acme/app@{SAME_COMMIT}"), request(card, f"branch at acme/app@{OTHER_COMMIT}"))
+
+    def test_a_short_form_in_the_agents_words_still_counts(self):
+        said = f"I pushed {SHORT_COMMIT}; checking the branch."
+        self.assertKeysApart(said_then_shown(said, f"branch at acme/app@{SAME_COMMIT}"),
+                             said_then_shown(said, f"branch at acme/app@{OTHER_COMMIT}"))
+
+    def test_an_answer_naming_a_commit_kept_literal_is_not_saved(self):
+        mapping = normalizer.normalize_request(request(deploy_line(SHORT_COMMIT, SAME_COMMIT)), NOW).mapping
+        for answer in (f"git checkout {SHORT_COMMIT}", f"git checkout {SAME_COMMIT}", f"git checkout {SAME_COMMIT}00"):
+            with self.subTest(answer=answer):
+                self.assertTrue(mapping.identifier_left_literal(mapping.apply_to_answer(answer)))
+        self.assertFalse(mapping.identifier_left_literal(mapping.apply_to_answer("the deploy matches")))
+
+    def test_a_digest_commit_kept_literal_counts_against_an_answer(self):
+        # Digits only, so the digest's run scan skips it; the related pair keeps it literal, not bound.
+        request_body = request("x\n\n## Recent work by @platform\n- t_deadbeef — pushed 1234567 to acme/app@12345678: done")
+        mapping = normalizer.normalize_request(request_body, NOW).mapping
+        self.assertTrue(mapping.has_identifier("git checkout 12345678"))
+
+    def test_a_commit_kept_literal_after_an_escape_in_tool_call_arguments_is_not_saved(self):
+        # Arguments no swap changed are saved as written, so the commit follows an escape's letter or hex.
+        kept = normalizer.normalize_request(request(deploy_line(SHORT_COMMIT, SAME_COMMIT)), NOW).mapping
+        digest = normalizer.normalize_request(request(
+            "x\n\n## Recent work by @platform\n- t_deadbeef — pushed 1234567 to acme/app@12345678: done"), NOW).mapping
+        cases = [(kept.identifier_left_literal, kept, SHORT_COMMIT), (kept.identifier_left_literal, kept, SAME_COMMIT),
+                 (digest.has_identifier, digest, "12345678")]
+        for check, mapping, commit in cases:
+            for escape in ("\n", "\t", "\r", "—", "\b", "\f", "\\n"):
+                arguments = json.dumps({"path": "pin", "content": f"rev:{escape}{commit}\n"})
+                with self.subTest(commit=commit, arguments=arguments):
+                    stored = mapping.apply_to_answer(arguments)
+                    self.assertEqual(stored, arguments)
+                    self.assertTrue(check(stored))
+        self.assertFalse(kept.identifier_left_literal(json.dumps({"content": "rev:\n0a1b2c3\n"})))
+        self.assertFalse(digest.has_identifier(json.dumps({"content": "rev:\n0a1b2c3\n"})))
+
+    def test_a_short_form_glued_to_a_json_escape_still_counts(self):
+        # Escaped, `—` is `\u2014` and its hex digits would run into the id; nested once more, the backslashes double.
+        for log in ("pushed \u2014c4d5e6f", "pushed \fc4d5e6f", "pushed \bc4d5e6f"):
+            for inner in (json.dumps({"log": log}), json.dumps(json.dumps({"log": log}))):
+                with self.subTest(inner=inner):
+                    self.assertKeysApart(request(inner, f"branch acme/app@{SAME_COMMIT}"),
+                                         request(inner, f"branch acme/app@{OTHER_COMMIT}"))
+
+    def test_a_long_run_of_hex_is_read_in_linear_time(self):
+        # Only a run of COMMIT_MAX_HEX or fewer digits can be the shorter form; longer prefixes are never sliced.
+        long_run = "a" * 300_000
+        started = time.monotonic()
+        related = normalizer.shas_with_related_hex(f"{long_run} {long_run[:12]}")
+        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertEqual(related, {long_run, long_run[:12]})
+
+    def test_a_copied_mapping_keeps_the_commits_kept_literal(self):
+        normalized = normalizer.normalize_request(request(deploy_line(SHORT_COMMIT, SAME_COMMIT)), NOW)
+        for mapping in (normalized.mapping.copy(), normalized.history_mapping):
+            with self.subTest(mapping=mapping is normalized.history_mapping):
+                self.assertTrue(mapping.identifier_left_literal(f"git checkout {SHORT_COMMIT}"))
+
+    def test_unrelated_commits_still_bind_and_restore(self):
+        recorded = request(deploy_line(SHORT_COMMIT, OTHER_COMMIT))
+        replayed = request(deploy_line("1111aaa", "2222bbbb3333"))
+        self.assertEqual(fp(recorded), fp(replayed))
+        self.assertEqual(content(recorded),
+                         "deployed acme/app@⟦COMMIT_1⟧ (https://github.com/acme/app/commit/⟦COMMIT_2⟧)")
+        stored = normalizer.normalize_request(recorded, NOW).mapping.apply_to_answer(f"git checkout {OTHER_COMMIT}")
+        self.assertEqual(normalizer.normalize_request(replayed, NOW).mapping.restore(stored), ("git checkout 2222bbbb3333", []))
+
+    def test_near_misses_do_not_keep_a_commit_literal(self):
+        # Six hex is shorter than any commit form; a run that only shares a middle is not a prefix.
+        for beside in (SAME_COMMIT[:6], SAME_COMMIT[1:8], SAME_COMMIT[:6] + "0"):
+            with self.subTest(beside=beside):
+                self.assertEqual(content(request(f"{beside} acme/app@{SAME_COMMIT}")), f"{beside} acme/app@⟦COMMIT_1⟧")
+        # The same commit at the same length shares its placeholder.
+        self.assertEqual(content(request(deploy_line(SAME_COMMIT, SAME_COMMIT))),
+                         "deployed acme/app@⟦COMMIT_1⟧ (https://github.com/acme/app/commit/⟦COMMIT_1⟧)")
 
 
 def not_found(path="/opt/data/AGENTS.md", similar=None, error=None):

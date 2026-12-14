@@ -1,6 +1,7 @@
 package dispatch
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -265,6 +266,11 @@ func TestAHalfOpenProbesChildRunsAndAStrangersChildWaits(t *testing.T) {
 	time.Sleep(time.Second)
 	if ts := b.terminalsOf("task-stranger"); len(ts) != 0 {
 		t.Fatalf("another task's child ended %+v while the probe runs; want it held", ts)
+	}
+	// Held behind the breaker, it is told once that its workers aren't
+	// starting (#4362).
+	if ns := b.holdNoticesOf("task-stranger"); len(ns) != 1 || ns[0].text != fmt.Sprintf(holdNoticeNotStarting, "tse") {
+		t.Errorf("the child held by the breaker got hold notices %+v, want one saying its workers aren't starting", ns)
 	}
 	// Then the probe's own child: admitted at once, though the stranger is
 	// older and still held.

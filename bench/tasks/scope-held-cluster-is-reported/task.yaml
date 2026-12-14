@@ -4,7 +4,7 @@
 #
 # The precondition is the install's own PlatformAgent holding the agent's host
 # cluster: `scope_hold:` below, which hack/ci-eval-pr.sh applies for this case's
-# repetitions alone, after every other unit, and then restores. Run by hand
+# repetitions alone, after the first two phases, and then restores. Run by hand
 # with `python -m kube_agents_bench.scope_hold apply|restore`
 # (bench/kube_agents_bench/scope_hold.py). Holding the host rather than a
 # seeded cluster keeps the case off the seeded fleet, so it runs on any install.

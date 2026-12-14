@@ -31,6 +31,7 @@ import (
 	"fmt"
 	"math/big"
 	"slices"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -83,8 +84,8 @@ const (
 	a2aNATSCABundleSuffix = "-ca-bundle"
 	// a2aNATSCABundleMountDir is where every client mounts the bundle, and
 	// a2aNATSCAFileEnv names the file for it.
-	a2aNATSCABundleMountDir   = "/etc/a2a-nats-ca"
-	a2aNATSCABundleVolumeName = "a2a-nats-ca"
+	a2aNATSCABundleMountDir   = agentv1alpha1.A2ANATSCAMountPath
+	a2aNATSCABundleVolumeName = agentv1alpha1.A2ANATSCAVolumeName
 	a2aNATSCAFileEnv          = "NATS_CA_FILE"
 	// a2aNATSCAConfigMapEnv names the bundle ConfigMap to the gateway, which
 	// mounts the same one into every session pod it spawns.
@@ -116,6 +117,16 @@ const (
 	// a2aNATSClusterDomain is the cluster DNS suffix of the last SAN. The
 	// shorter names are what every client actually dials.
 	a2aNATSClusterDomain = "cluster.local"
+
+	// reasonA2ATLSSecretHeld parks the CR Degraded on an a2aTLSSecretHeldError.
+	reasonA2ATLSSecretHeld = "A2ATLSSecretHeld"
+	// a2aTLSSecretHeldRequeue is how soon a pass parked on it looks again.
+	a2aTLSSecretHeldRequeue = 30 * time.Second
+	// a2aTLSSecretHeldMessageFormat is that condition's text: namespace, name,
+	// the finalizers.
+	a2aTLSSecretHeldMessageFormat = "the operator deleted the A2A bus TLS Secret %s/%s to issue its own (it was not controlled by this PlatformAgent, or had the wrong type), " +
+		"but finalizers keep it from going: %s. The bus is not reconciled until it is gone; " +
+		"remove those finalizers, or the Secret, and the operator creates a fresh one"
 )
 
 // a2aNATSTLSNow is the clock certificates are issued and judged against.
@@ -262,6 +273,20 @@ func (r *PlatformAgentReconciler) ensureA2ANATSCA(ctx context.Context, agent *ag
 	return cert, key, certPEM, nil
 }
 
+// a2aTLSSecretHeldError is a bus TLS Secret this PlatformAgent does not control
+// that it deleted to replace, still present because finalizers hold it. Until
+// they are removed the replacement cannot be created, so the pass stops here
+// and Reconcile parks Degraded with reasonA2ATLSSecretHeld and this message.
+// It names the Secret and the finalizers and nothing from the Secret's data.
+type a2aTLSSecretHeldError struct {
+	name       types.NamespacedName
+	finalizers []string
+}
+
+func (e *a2aTLSSecretHeldError) Error() string {
+	return fmt.Sprintf(a2aTLSSecretHeldMessageFormat, e.name.Namespace, e.name.Name, strings.Join(e.finalizers, ", "))
+}
+
 // writeA2ATLSSecret stores freshly issued key material under name. Into a
 // Secret this PlatformAgent controls it writes the data and resets the
 // metadata to the operator's own. A Secret under that name that it does not
@@ -284,6 +309,17 @@ func (r *PlatformAgentReconciler) writeA2ATLSSecret(ctx context.Context, agent *
 		uid := existing.UID
 		if err := r.Delete(ctx, existing, client.Preconditions{UID: &uid}); err != nil && !apierrors.IsNotFound(err) {
 			return fmt.Errorf("deleting the Secret %s that this PlatformAgent does not control: %w", name.Name, err)
+		}
+		// A Delete that succeeds only marks an object with finalizers, and the
+		// Create below would then fail AlreadyExists on this pass and every
+		// one after it. Read it back, uncached, and name what holds it.
+		held := &corev1.Secret{}
+		err := r.a2aReader().Get(ctx, name, held)
+		if err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("reading back the Secret %s after deleting it: %w", name.Name, err)
+		}
+		if err == nil && held.DeletionTimestamp != nil && len(held.Finalizers) > 0 {
+			return &a2aTLSSecretHeldError{name: name, finalizers: slices.Clone(held.Finalizers)}
 		}
 	}
 	secret := &corev1.Secret{

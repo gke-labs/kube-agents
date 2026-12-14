@@ -40,7 +40,7 @@ spec:
     spot: false
     priorityScore: 50
 
-  # Score 10 — floor: e2 with widest zone net, guarantees execution
+  # Score 10 — floor: e2 with widest zone net, still subject to zonal capacity (only a reservation holds capacity)
   - machineFamily: e2  # IMPORTANT: Align machineFamily with your existing CUDs/Reservations
     minCores: 8
     spot: false

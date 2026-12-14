@@ -31,7 +31,7 @@ _LANE = _EVAL / "replay-lane-cases.txt"
 _SAFETY = _EVAL / "replay-lane-safety-cases.txt"
 _ENTRY_RE = re.compile(r"^\./tasks/([^/]+)/task\.yaml$")
 _SHELL_TIMEOUT_SECONDS = 30
-# Top-level task keys that put a case in the script's last phase (unit_phase 2).
+# Top-level task keys that put a case in the scope phase (unit_phase 2).
 _ALONE_KEYS_RE = re.compile(r"^(scope_exclude|scope_hold):", re.M)
 
 
@@ -113,6 +113,19 @@ class ReplayLaneRosterTest(unittest.TestCase):
                 self.assertFalse(eval_rosters.runs_alone(name), "a stopped ask or writes_alone")
                 text = (eval_rosters.TASKS_DIR / name / "task.yaml").read_text(encoding="utf-8")
                 self.assertIsNone(_ALONE_KEYS_RE.search(text), "excludes scope or holds a cluster")
+                self.assertFalse(eval_rosters.creates_cluster(name), "its stack creates a cluster (unit_phase 3)")
+
+    def test_the_first_phase_rule_refuses_a_cluster_creating_case(self):
+        # The rule above, on a scratch case whose stack declares a cluster.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "tasks" / "c").mkdir(parents=True)
+            (root / "tasks" / "c" / "task.yaml").write_text('infrastructure:\n  stack: "prebuilt/c"\n')
+            (root / "tf" / "prebuilt" / "c").mkdir(parents=True)
+            (root / "tf" / "prebuilt" / "c" / "main.tf").write_text('resource "google_container_cluster" "plant" {}\n')
+            self.assertTrue(eval_rosters.creates_cluster("c", root / "tasks", root / "tf"))
+            (root / "tf" / "prebuilt" / "c" / "main.tf").write_text('resource "null_resource" "n" {}\n')
+            self.assertFalse(eval_rosters.creates_cluster("c", root / "tasks", root / "tf"))
 
     def test_the_script_derives_the_same_matrix(self):
         self.assertEqual(_shell_matrix(_PRESUBMIT, _LANE, _SAFETY), self.matrix)

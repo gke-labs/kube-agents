@@ -656,6 +656,35 @@ class SurgeQuotaCapacityRuleTest(unittest.TestCase):
         self.assertIn("N2_CPUS", bg_text)
         self.assertIn("request a regional quota increase", bg_text)
 
+    def test_n4_and_c4_pools_share_one_note_and_an_n2_pool_is_not_in_it(self):
+        # `regions describe` lists no N4_CPUS: the pool's CPUs go unchecked,
+        # which is a note, not a block or an unknown.
+        record, _ = recorded()
+        record["nodePools"] = [
+            {
+                "name": name,
+                "version": LAGGING,
+                "status": "RUNNING",
+                "initialNodeCount": 1,
+                "config": {"machineType": machine_type},
+                "upgradeSettings": {"strategy": "SURGE", "maxSurge": 1, "maxUnavailable": 0},
+            }
+            for name, machine_type in (("n4-pool", "n4-standard-8"), ("n2-pool", "n2-standard-8"), ("c4-pool", "c4-standard-4"))
+        ]
+        nodes = [
+            node_with("10.4.0.0/24", "gke-c-n4-1", "n4-pool"),
+            node_with("10.4.1.0/24", "gke-c-n2-1", "n2-pool"),
+            node_with("10.4.2.0/24", "gke-c-c4-1", "c4-pool"),
+        ]
+        quotas = [{"metric": "CPUS", "limit": 1000.0, "usage": 0.0}, {"metric": "N2_CPUS", "limit": 100.0, "usage": 0.0}]
+        out = capacity.evaluate(record, {}, read(items=nodes), TARGET, self._context(record, {"ok": True, "data": quotas, "error": None}))
+        self.assertEqual([f for f in out["blocking"] if f.get("finding") == capacity.FINDING_QUOTA], [])
+        quota_notes = [n for n in out["notes"] if isinstance(n, str) and "per-family CPU quota" in n]
+        self.assertEqual(len(quota_notes), 1, out["notes"])
+        self.assertIn("node pool(s) c4-pool (c4-standard-4), n4-pool (n4-standard-8) in", quota_notes[0])
+        self.assertIn("lists no C4_CPUS, N4_CPUS metric", quota_notes[0])
+        self.assertNotIn("n2-pool", quota_notes[0])
+
     def test_failed_region_quotas_read_reports_unknown(self):
         record, nodes = recorded()
         out = capacity.evaluate(

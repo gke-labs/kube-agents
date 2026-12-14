@@ -187,12 +187,13 @@ type ConsoleInFrame struct {
 // MessageID names a frame already shown and Text replaces it.
 //
 // A terminal frame (Kind "result") also names its task (Addressee, TaskID)
-// and the state it ended in. The page reads a completed answer off TASKS and
-// skips that frame; another console client (the MCP server) reads it here,
-// and from TASKS for a frame it missed. A top-level profile task's status
-// line names its task too (Addressee, TaskID) and the inbound frame whose
-// turn started it (InReplyTo), since a console client cannot see the
-// profile's submission. Every other field is absent on a notice.
+// and the state it ended in. The console client (the MCP server) reads it
+// here, and from TASKS for a frame it missed. A profile task's status line
+// names its task too (Addressee, TaskID), since a console client cannot see
+// the profile's submission. A top-level task's line also names the inbound
+// frame whose turn started it (InReplyTo); a delegated child's line doesn't,
+// so a line with TaskID and no InReplyTo is a child's (#9238), and is never
+// the turn's own task. Every other field is absent on a notice.
 type ConsoleOutFrame struct {
 	MessageID string        `json:"messageId"`
 	Text      string        `json:"text"`
@@ -210,15 +211,17 @@ type ConsoleOutFrame struct {
 	// notifier's mark, lib.NotifyRequest.Report): the one post under which
 	// the gateway keeps a report for a reply, so the console page offers a
 	// reply under that frame alone and never under a progress note. (The MCP
-	// server does not read it yet and labels every gathered frame a report.)
+	// server does not read it: it labels every gathered notify frame a report,
+	// and a result frame the chain's result.)
 	Report bool `json:"report,omitempty"`
 	// CardsPending, on a completed terminal frame, says the task handed
 	// work to kanban cards, whose reports follow as notify frames naming it
 	// (ReplyTo). Absent, no handoff was seen, so a client need not wait.
 	CardsPending bool `json:"cardsPending,omitempty"`
-	// InReplyTo, on a profile task's status line, is the messageId of the
-	// inbound frame whose turn started the task, so a client takes only its
-	// own turn's task. Absent on every other frame.
+	// InReplyTo, on a top-level profile task's status line, is the messageId
+	// of the inbound frame whose turn started the task, so a client takes only
+	// its own turn's task. Absent on every other frame, a delegated child's
+	// line included.
 	InReplyTo string `json:"inReplyTo,omitempty"`
 }
 

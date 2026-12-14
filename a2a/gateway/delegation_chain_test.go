@@ -170,7 +170,7 @@ func TestASessionOrWakeParentStartsTheChainAfresh(t *testing.T) {
 func TestAGenericAddressThatResolvesToAProfileOnTheChainIsACycle(t *testing.T) {
 	t.Parallel()
 	r := startProfileRig(t)
-	route, err := r.g.profileRouteFor("cluster", targetParams("p1", "us-east1", "prod"), capability.TierRead, lib.SubmitKindChild)
+	route, err := r.g.profileRouteFor("cluster", targetParams("p1", "us-east1", "prod"), capability.TierRead, lib.SubmitKindChild, routeAuthors{})
 	if err != nil {
 		t.Fatal(err)
 	}

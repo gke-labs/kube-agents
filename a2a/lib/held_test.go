@@ -730,7 +730,10 @@ func TestHeldDeliveryOutlastingAckWaitIsRedelivered(t *testing.T) {
 
 	s1.Shutdown()
 	s1.WaitForShutdown()
+	// Hold the port while the server is down, so no other server takes it (#8931).
+	release := holdPort(t, port)
 	time.Sleep(3 * time.Second) // longer than AckWait
+	release()
 	s2 := runJetStreamServer(t, port, dir, nil)
 	t.Cleanup(s2.Shutdown)
 	select {
@@ -816,7 +819,10 @@ func TestHeldDeliverySurvivesTheLibsRebuild(t *testing.T) {
 
 	s1.Shutdown()
 	s1.WaitForShutdown()
+	// Hold the port while the server is down, so no other server takes it (#8931).
+	releasePort := holdPort(t, port)
 	waitFor(t, 10e9, "the terminal close", func() bool { return capture.contains("nats connection closed") })
+	releasePort()
 	s2 := runJetStreamServer(t, port, dir, nil)
 	t.Cleanup(s2.Shutdown)
 	waitFor(t, 20e9, "the lib's rebuild", func() bool { return capture.contains("nats rebuild complete") })

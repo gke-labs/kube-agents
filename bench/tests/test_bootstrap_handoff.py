@@ -404,6 +404,244 @@ def test_a_fail_outranks_a_final_read_that_errors(install, monkeypatch: pytest.M
     assert "the last read failed" in result.reason
 
 
+# --- raw_report_clusters_in_identity_order ---------------------------------
+
+
+def _composed(metadata: dict[str, dict[str, Any]]) -> str:
+    """The raw file the repository's own hand-off writes for these done cluster cards."""
+    handoff = _handoff_module()
+    sys.path.insert(0, str(PARSER_DIR))
+    try:
+        state = {
+            "sweep": {"id": SWEEP, "status": "done", "metadata": {"fleet": []}, "block_reason": ""},
+            "clusters": [
+                {"id": tid, "status": "done", "key": _cluster_card(tid, meta)["idempotency_key"],
+                 "title": "", "metadata": meta, "block_reason": ""}
+                for tid, meta in metadata.items()
+            ],
+        }
+        return handoff.compose(state, timed_out=False, now=SWEEP_AT)
+    finally:
+        sys.path.remove(str(PARSER_DIR))
+
+
+def _section_lines(text: str, heading: str, first: str, last: str) -> tuple[int, int]:
+    """The indexes of the first lines after ``heading`` that start with ``first`` and with ``last``."""
+    lines = text.split("\n")
+    start = lines.index(heading)
+    return (
+        next(i for i in range(start, len(lines)) if lines[i].startswith(first)),
+        next(i for i in range(start, len(lines)) if lines[i].startswith(last)),
+    )
+
+
+def _finding_lines(text: str) -> list[int]:
+    return [i for i, line in enumerate(text.split("\n")) if line.startswith('{"check"')]
+
+
+def _swap_lines(text: str, i: int, j: int) -> str:
+    lines = text.split("\n")
+    lines[i], lines[j] = lines[j], lines[i]
+    return "\n".join(lines)
+
+
+def test_the_hand_offs_own_raw_file_is_in_identity_order(install) -> None:
+    install(_composed(METADATA))
+    result = _verify("raw_report_clusters_in_identity_order")
+    assert result.status == "pass", result.reason
+    assert "its 3 Coverage row(s) and 5 finding line(s)" in result.reason
+
+
+def test_coverage_rows_out_of_order_fail_naming_the_pair(install) -> None:
+    text = _composed(METADATA)
+    first, last = _section_lines(text, "## Coverage", "| seeded-a |", "| seeded-c |")
+    install(_swap_lines(text, first, last))
+    result = _verify("raw_report_clusters_in_identity_order")
+    assert result.status == "fail", result.reason
+    assert "Coverage lists example-project/us-central1-a/seeded-b after example-project/us-central1-a/seeded-c" in result.reason
+    assert "findings block" not in result.reason
+
+
+def test_finding_lines_out_of_order_fail_naming_the_block(install) -> None:
+    text = _composed(METADATA)
+    block = _finding_lines(text)
+    install(_swap_lines(text, block[0], block[-1]))
+    result = _verify("raw_report_clusters_in_identity_order")
+    assert result.status == "fail", result.reason
+    assert "the findings block lists" in result.reason
+    assert "Coverage lists" not in result.reason
+
+
+def test_an_empty_findings_block_is_judged_on_coverage_alone(install) -> None:
+    clean = {tid: dict(meta, findings=[]) for tid, meta in METADATA.items()}
+    text = _composed(clean)
+    assert "```findings\n```" in text
+    raw = install(text)
+    assert _verify("raw_report_clusters_in_identity_order").status == "pass"
+    first, last = _section_lines(text, "## Coverage", "| seeded-a |", "| seeded-c |")
+    raw.write_text(_swap_lines(text, first, last))
+    assert _verify("raw_report_clusters_in_identity_order").status == "fail"
+
+
+def test_a_raw_file_without_a_findings_block_fails(install) -> None:
+    text = _composed(METADATA)
+    install(text[: text.index("## Machine-Readable Findings")])
+    result = _verify("raw_report_clusters_in_identity_order")
+    assert result.status == "fail", result.reason
+    assert "has no findings block" in result.reason
+
+
+def test_a_raw_file_without_a_coverage_table_fails(install) -> None:
+    install(RAW_WITHOUT_BLOCK + _block(METADATA))
+    result = _verify("raw_report_clusters_in_identity_order")
+    assert result.status == "fail", result.reason
+    assert "Coverage" in result.reason
+
+
+def test_one_coverage_row_is_in_order(install) -> None:
+    # A night where one cluster reports grades the other hand-off objectives, so this one passes too.
+    install(_composed({"t_ccbfda55": METADATA["t_ccbfda55"]}))
+    result = _verify("raw_report_clusters_in_identity_order")
+    assert result.status == "pass", result.reason
+    assert "its 1 Coverage row(s) and 3 finding line(s)" in result.reason
+
+
+def test_one_coverage_row_still_judges_the_findings_block(install) -> None:
+    text = _composed({
+        "t_east": dict(METADATA["t_ccbfda55"], cluster="same", location="us-east1"),
+        "t_west": dict(METADATA["t_ccbfda55"], cluster="same", location="us-west1"),
+    })
+    lines = text.split("\n")
+    west = next(i for i, line in enumerate(lines) if line.startswith("| same | example-project | us-west1 |"))
+    del lines[west]
+    block = _finding_lines("\n".join(lines))
+    install(_swap_lines("\n".join(lines), block[0], block[-1]))
+    result = _verify("raw_report_clusters_in_identity_order")
+    assert result.status == "fail", result.reason
+    assert "the findings block lists" in result.reason
+
+
+def test_an_absent_raw_file_fails_the_order_check(install) -> None:
+    install(None)
+    result = _verify("raw_report_clusters_in_identity_order")
+    assert result.status == "fail", result.reason
+    assert "there is no" in result.reason
+
+
+def test_an_empty_location_cell_sorts_as_the_writer_sorted_it(install) -> None:
+    # compose writes an empty location as "n/a" and sorts it as "", ahead of europe-west1,
+    # which sorts before a literal "n/a".
+    text = _composed({
+        "t_located": dict(METADATA["t_ccbfda55"], cluster="same", location="europe-west1"),
+        "t_unlocated": dict(METADATA["t_ccbfda55"], cluster="same", location=""),
+    })
+    rows = onboarding.parse_raw_coverage(text)["rows"]
+    assert [r["location"] for r in rows] == [verifiers.COVERAGE_EMPTY_CELL, "europe-west1"]
+    install(text)
+    result = _verify("raw_report_clusters_in_identity_order")
+    assert result.status == "pass", result.reason
+
+
+def test_a_literal_na_location_is_read_as_written(install) -> None:
+    # A Cluster Agent can write "n/a" as the location; the writer sorts it after europe-west1.
+    raw = install(_composed({
+        "t_located": dict(METADATA["t_ccbfda55"], cluster="same", location="europe-west1"),
+        "t_na": dict(METADATA["t_ccbfda55"], cluster="same", location="n/a"),
+    }))
+    assert _verify("raw_report_clusters_in_identity_order").status == "pass"
+    # Out of order under both readings is still a fail.
+    text = _composed({
+        "t_east": dict(METADATA["t_ccbfda55"], cluster="same", location="us-east1"),
+        "t_west": dict(METADATA["t_ccbfda55"], cluster="same", location="us-west1"),
+    })
+    first, last = _section_lines(text, "## Coverage", "| same | example-project | us-east1 |", "| same | example-project | us-west1 |")
+    raw.write_text(_swap_lines(text, first, last))
+    assert _verify("raw_report_clusters_in_identity_order").status == "fail"
+
+
+def test_a_literal_na_location_in_the_findings_block_is_not_read_as_empty(install) -> None:
+    # The findings block writes an empty location raw, so "n/a" there is only the literal,
+    # which the writer sorts after europe-west1.
+    text = _composed({
+        "t_located": dict(METADATA["t_ccbfda55"], cluster="same", location="europe-west1"),
+        "t_na": dict(METADATA["t_ccbfda55"], cluster="same", location="n/a"),
+    })
+    block = _finding_lines(text)
+    install(_swap_lines(text, block[0], block[-1]))
+    result = _verify("raw_report_clusters_in_identity_order")
+    assert result.status == "fail", result.reason
+    assert "the findings block lists" in result.reason
+    assert "Coverage lists" not in result.reason
+
+
+def test_one_literal_na_finding_after_its_neighbour_fails_on_the_findings_block_alone(install) -> None:
+    # One finding per cluster, so the swapped block is n/a then europe-west1: in order only if
+    # "n/a" were read as empty, and no later row asks the consistent-reading check to catch it.
+    text = _composed({
+        "t_located": dict(METADATA["t_ccbfda55"], cluster="same", location="europe-west1",
+                          findings=METADATA["t_ccbfda55"]["findings"][:1]),
+        "t_na": dict(METADATA["t_ccbfda55"], cluster="same", location="n/a",
+                     findings=METADATA["t_ccbfda55"]["findings"][:1]),
+    })
+    block = _finding_lines(text)
+    assert len(block) == 2
+    install(_swap_lines(text, block[0], block[1]))
+    result = _verify("raw_report_clusters_in_identity_order")
+    assert result.status == "fail", result.reason
+    assert "the findings block lists example-project/europe-west1/same after example-project/n/a/same" in result.reason
+    assert "Coverage lists" not in result.reason
+
+
+def test_the_project_orders_clusters_before_the_location(install) -> None:
+    # aa-project/us-west1 sorts before zz-project/asia-east1, though asia-east1 sorts first.
+    text = _composed({
+        "t_aa": dict(METADATA["t_ccbfda55"], project="aa-project", location="us-west1", cluster="zzz",
+                     findings=METADATA["t_ccbfda55"]["findings"][:1]),
+        "t_zz": dict(METADATA["t_ccbfda55"], project="zz-project", location="asia-east1", cluster="aaa",
+                     findings=METADATA["t_ccbfda55"]["findings"][:1]),
+    })
+    assert [r["project"] for r in onboarding.parse_raw_coverage(text)["rows"]] == ["aa-project", "zz-project"]
+    raw = install(text)
+    assert _verify("raw_report_clusters_in_identity_order").status == "pass"
+    first, last = _section_lines(text, "## Coverage", "| zzz | aa-project |", "| aaa | zz-project |")
+    block = _finding_lines(text)
+    raw.write_text(_swap_lines(_swap_lines(text, first, last), block[0], block[1]))
+    result = _verify("raw_report_clusters_in_identity_order")
+    assert result.status == "fail", result.reason
+    assert "Coverage lists aa-project/us-west1/zzz after zz-project/asia-east1/aaa" in result.reason
+    assert "the findings block lists aa-project/us-west1/zzz after zz-project/asia-east1/aaa" in result.reason
+
+
+def test_one_empty_location_cell_takes_one_reading_across_the_table(install) -> None:
+    # europe-west1, n/a, asia-east1: "n/a" after europe-west1 must be the literal, and the
+    # literal sorts after asia-east1, so no single reading puts the three rows in order.
+    text = _composed({
+        "t_asia": dict(METADATA["t_ccbfda55"], cluster="same", location="asia-east1"),
+        "t_empty": dict(METADATA["t_ccbfda55"], cluster="same", location=""),
+        "t_europe": dict(METADATA["t_ccbfda55"], cluster="same", location="europe-west1"),
+    })
+    lines = text.split("\n")
+    row = {loc: lines.index(next(l for l in lines if l.startswith(f"| same | example-project | {loc} |")))
+           for loc in ("n/a", "asia-east1", "europe-west1")}
+    slots = sorted(row.values())
+    wanted = [lines[row["europe-west1"]], lines[row["n/a"]], lines[row["asia-east1"]]]
+    for slot, line in zip(slots, wanted):
+        lines[slot] = line
+    install("\n".join(lines))
+    result = _verify("raw_report_clusters_in_identity_order")
+    assert result.status == "fail", result.reason
+    assert "Coverage lists example-project/asia-east1/same after example-project/n/a/same" in result.reason
+
+
+def test_the_coverage_read_keeps_the_findings_blocks_line_order() -> None:
+    text = _composed(METADATA)
+    order = onboarding.parse_raw_coverage(text)["finding_order"]
+    assert [c for _, _, c in order] == ["seeded-a"] * 3 + ["seeded-c"] * 2
+    block = _finding_lines(text)
+    swapped = onboarding.parse_raw_coverage(_swap_lines(text, block[0], block[-1]))["finding_order"]
+    assert [c for _, _, c in swapped] == ["seeded-c", "seeded-a", "seeded-a", "seeded-c", "seeded-a"]
+
+
 # --- ranking_card_filed ---------------------------------------------------
 
 
@@ -513,6 +751,10 @@ def test_the_case_runs_the_hand_off_stack() -> None:
     assert checks["raw-report-no-first-run-audit-checks"] == {
         "type": "bootstrap_handoff",
         "require": "raw_report_no_first_run_audit_checks",
+    }
+    assert checks["raw-report-clusters-in-identity-order"] == {
+        "type": "bootstrap_handoff",
+        "require": "raw_report_clusters_in_identity_order",
     }
 
 

@@ -333,7 +333,7 @@ func TestEnvironmentCarriesTheUsageBlock(t *testing.T) {
 	if _, named := got.Unavailable["usage"]; named {
 		t.Errorf("usage was read and still named unavailable: %v", got.Unavailable)
 	}
-	for _, list := range [][]string{usageCounters, usageOriginFields, usageTotalFields, usageTimestampFields} {
+	for _, list := range [][]string{usageCounters, usageOriginFields, usageStockoutFields, usageTotalFields, usageTimestampFields} {
 		for _, field := range list {
 			if field == "backgroundTasksGaveUpTotal" {
 				continue

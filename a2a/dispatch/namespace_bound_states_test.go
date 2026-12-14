@@ -16,7 +16,7 @@ import (
 )
 
 // The dispatcher's half of the state "The gateway is below B" of
-// docs/designs/profile-namespace-bound.md: a dispatcher that does not know
+// docs/designs/profile-namespace-bound.md: a dispatcher that does not act on
 // the mark of a bound profile takes the profile's line. For a task that names
 // no cluster, it asks the verifier for the install's namespace, and it mints
 // no credential with a target. The profile's line in the fixture is as

@@ -9,9 +9,12 @@ import (
 
 // Identifier minting. taskId travels in the subject as a token, so every id
 // here is lowercase hex behind a lowercase prefix - a dot-free DNS-1123 label
-// that ValidateEmit accepts. nuid, which the envelope id uses, is base62 and
-// mints uppercase; that is fine inside a payload field and wrong in a subject
-// token, so subject-bound ids do not come from it.
+// that ValidateEmit accepts. The envelope id (newEnvelope) is minted the same
+// way: 128 bits from crypto/rand.
+//
+// idBytes is how many random bytes each of those ids carries.
+const idBytes = 16
+
 func randomHex(n int) string {
 	b := make([]byte, n)
 	if _, err := rand.Read(b); err != nil {
@@ -26,16 +29,16 @@ func randomHex(n int) string {
 // NewTaskID mints a task id. The publisher mints it - a deviation from HTTP
 // A2A, where the server does, because the subject has to exist before anyone
 // can answer on it.
-func NewTaskID() string { return "task-" + randomHex(16) }
+func NewTaskID() string { return "task-" + randomHex(idBytes) }
 
 // NewContextID mints a context id: one per backend conversation, minted at
 // first contact and persistent across pod incarnations.
-func NewContextID() string { return "ctx-" + randomHex(16) }
+func NewContextID() string { return "ctx-" + randomHex(idBytes) }
 
 // NewCorrelationID mints a correlation id. Minted once, at the user
 // interaction that starts a task or at the top of a scheduled run, and copied
 // verbatim on every hop after that.
-func NewCorrelationID() string { return "corr-" + randomHex(16) }
+func NewCorrelationID() string { return "corr-" + randomHex(idBytes) }
 
 // SessionNameWords is the session-name pool, carried over from the demo.
 // Session names get typed into chat ("what is otter doing?"), read aloud, and

@@ -17,6 +17,7 @@
 id: obtainability-pdb-overlapping-broad-budget
 name: "Deployment Two PodDisruptionBudgets Select, by Its App Label and by Its Tier Label (pdb-overlapping)"
 domain: reliability
+suite: validated-capabilities
 audit_streams:
   - obtainability-audit
 fixtures: []

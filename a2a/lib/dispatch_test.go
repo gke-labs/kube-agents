@@ -165,6 +165,38 @@ func TestAnAcceptAndARenewalAreChecked(t *testing.T) {
 	if err := (LeaseRenewal{TaskID: ""}).Validate(); err == nil {
 		t.Error("a renewal naming no task was accepted")
 	}
+	// The state is optional both ways: an old final renewal decodes with
+	// none, a renewal with none sends none, and a state this side does not
+	// know still validates, so neither end refuses the other.
+	if final.State != "" {
+		t.Errorf("an old final renewal decoded state %q", final.State)
+	}
+	if raw, _ := json.Marshal(LeaseRenewal{TaskID: "t1", Final: true}); strings.Contains(string(raw), "state") {
+		t.Errorf("a renewal with no state carries one: %s", raw)
+	}
+	var stated LeaseRenewal
+	if err := json.Unmarshal([]byte(`{"taskId":"t1","final":true,"state":"some-future-state"}`), &stated); err != nil || stated.State != "some-future-state" || stated.Validate() != nil {
+		t.Errorf("a final renewal with an unknown state = %+v, %v", stated, err)
+	}
+}
+
+// An accept says that its worker restarts its container after each task only
+// when the worker set that: the key is restartsAfterTask, the JSON of each
+// other accept does not have the key, and an accept with the key reads back
+// and passes the checks.
+func TestAnAcceptSaysThatItsWorkerRestartsAfterEachTaskOnlyWhenSet(t *testing.T) {
+	raw, err := json.Marshal(DispatchAccept{TaskID: "t1", Accepted: true})
+	if err != nil || string(raw) != `{"taskId":"t1","accepted":true}` {
+		t.Errorf("an accept of a worker that did not set it = %s (%v), want no key for it", raw, err)
+	}
+	raw, err = json.Marshal(DispatchAccept{TaskID: "t1", Accepted: true, RestartsAfterTask: true})
+	if err != nil || string(raw) != `{"taskId":"t1","accepted":true,"restartsAfterTask":true}` {
+		t.Errorf("an accept of a worker that set it = %s (%v), want the key restartsAfterTask", raw, err)
+	}
+	var back DispatchAccept
+	if err := json.Unmarshal(raw, &back); err != nil || !back.RestartsAfterTask || back.Validate() != nil {
+		t.Errorf("that accept reads back as %+v (%v, %v)", back, err, back.Validate())
+	}
 }
 
 // A lease is expired only once ExpiresAt plus the grace has passed.

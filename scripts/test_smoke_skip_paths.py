@@ -334,7 +334,6 @@ class SkipListTest(unittest.TestCase):
             "scripts/installer/gke_dns_endpoint.sh",
             "deploy/docker/patches/patchlib.py",
             "agents/platform/SOUL.md",
-            "a2a/web/package.json",
             "k8s-operator/.dockerignore",
             "k8s-api-proxy/go.mod",
             "charts/kube-agents/values.yaml",

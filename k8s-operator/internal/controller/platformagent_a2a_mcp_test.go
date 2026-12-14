@@ -92,7 +92,7 @@ func TestTheBusFenceAdmitsTheMCPServerOnlyUnderItsFlag(t *testing.T) {
 
 	t.Setenv(a2aMCPDoorEnvVar, "false")
 	off := buildA2ANATSNetworkPolicy(agent)
-	if admits(off, a2aNATSClientPort) || admits(off, a2aNATSWebSocketPort) {
+	if admits(off, a2aNATSClientPort) {
 		t.Error("the bus fence admits the MCP pod with the flag off")
 	}
 
@@ -100,9 +100,6 @@ func TestTheBusFenceAdmitsTheMCPServerOnlyUnderItsFlag(t *testing.T) {
 	on := buildA2ANATSNetworkPolicy(agent)
 	if !admits(on, a2aNATSClientPort) {
 		t.Error("the bus fence does not admit the MCP pod on 4222 with the flag on")
-	}
-	if admits(on, a2aNATSWebSocketPort) {
-		t.Error("the bus fence admits the MCP pod on 9222; the console is that listener's one peer")
 	}
 }
 
@@ -121,8 +118,8 @@ func TestBuildA2AMCPDeployment(t *testing.T) {
 		t.Fatalf("containers = %d, want 1", len(pod.Containers))
 	}
 	c := pod.Containers[0]
-	if c.Image != a2aConsoleImage() || len(c.Command) != 1 || c.Command[0] != a2aMCPCommand {
-		t.Errorf("image %q command %v, want the console image running %s", c.Image, c.Command, a2aMCPCommand)
+	if c.Image != a2aToolsImage() || len(c.Command) != 1 || c.Command[0] != a2aMCPCommand {
+		t.Errorf("image %q command %v, want the tools image running %s", c.Image, c.Command, a2aMCPCommand)
 	}
 
 	env := map[string]string{}

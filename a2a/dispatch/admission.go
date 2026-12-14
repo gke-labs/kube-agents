@@ -23,7 +23,7 @@ import (
 // answer's RunClaimsChecked: a verifier from before the claims permits
 // without comparing them, and then the task runs without them.
 type Verifier interface {
-	CheckProfileRun(ctx context.Context, ref capability.Ref, profile string, tier capability.Tier, target capability.Scope, trigger *capability.Trigger, claims capability.RunClaims) (claimsChecked bool, err error)
+	CheckProfileRun(ctx context.Context, ref capability.Ref, profile string, tier capability.Tier, target capability.Scope, trigger *capability.Trigger, childScript string, claims capability.RunClaims) (capability.Response, error)
 }
 
 // The task parameters that make a cluster target, and the target shapes the
@@ -94,14 +94,15 @@ func (d *Dispatcher) jobRunner(prof lib.DispatchProfile, tier string) bool {
 	return d.cfg.unattendedFor(prof, tier) || prof.JobTemplatesPerTier()
 }
 
-// permitJobOffPool reports whether a task of prof's at tier runs in its own
-// Job for its permit (#5646) at a tier whose runner is otherwise a warm pool.
+// ownJobOffPool reports whether a task of prof's at tier runs in its own
+// Job, for its permit (#5646) or as a script child (#8282), at a tier whose
+// runner is otherwise a warm pool.
 // Such a task stays clear of that tier's breaker: it guards the pool, which
 // the task doesn't use, so the task neither waits on it nor counts toward it.
 // At an unattended tier the Job is the tier's runner, and the breaker
 // guards it as before.
-func (d *Dispatcher) permitJobOffPool(prof lib.DispatchProfile, tier string, changeRequested bool, cluster *taskcred.Target) bool {
-	return carriesPermit(changeRequested, cluster) && !d.cfg.unattendedFor(prof, tier) && d.jobRunner(prof, tier)
+func (d *Dispatcher) ownJobOffPool(prof lib.DispatchProfile, tier string, changeRequested bool, cluster *taskcred.Target, childScript string) bool {
+	return (carriesPermit(changeRequested, cluster) || childScript != "") && !d.cfg.unattendedFor(prof, tier) && d.jobRunner(prof, tier)
 }
 
 // carriesPermit reports whether a task's credential-proxy credential would
@@ -167,12 +168,22 @@ func (d *Dispatcher) admit(ctx context.Context, del lib.Delivery, snap lib.Dispa
 	if carriesPermit(changeRequested, cluster) && !d.jobRunner(prof, tier) {
 		return admitted{}, &refusal{ReasonChangeNeedsJob, fmt.Sprintf("this change runs in its own Job, and profile %s has no Job runner at tier %s", prof.Name, tier)}, nil
 	}
+	// The child script (#8282) is a script child's one script, which the
+	// verifier permits only when it is the grant's own. It is read from the
+	// authority block and nowhere else, and reaches the credential only when
+	// the verifier says it compared it. It is read before the breaker: a
+	// script child runs on its own Job, which the breaker doesn't guard.
+	childScript, err := capability.ChildScriptFromAuthority(env.Authority)
+	if err != nil {
+		return admitted{}, &refusal{ReasonVerifierRefused, "the authority block's child script is not well-formed"}, nil
+	}
 	// A child of the current half-open probe is part of the probe's own
 	// attempt, not a fresh one: holding it would hold the probe until its
 	// deadline. Every other child waits as a top task does. A permit-carrying
-	// task that runs in its own Job at a pool's tier doesn't wait on the
-	// breaker at all: the breaker guards the pool, which it doesn't use.
-	if !d.permitJobOffPool(prof, tier, changeRequested, cluster) && !d.probesChild(prof.Name, tier, hk.kind, env.CorrelationID) {
+	// task or a script child that runs in its own Job at a pool's tier
+	// doesn't wait on the breaker at all: the breaker guards the pool, which
+	// it doesn't use.
+	if !d.ownJobOffPool(prof, tier, changeRequested, cluster, childScript) && !d.probesChild(prof.Name, tier, hk.kind, env.CorrelationID) {
 		if wait, _ := d.breakers.wait(prof.Name, tier, now, func() bool { return d.probing(prof.Name, tier) },
 			func() bool { return d.olderWaiting(hk, queued) }); wait {
 			return admitted{}, nil, errHeldBack
@@ -209,9 +220,11 @@ func (d *Dispatcher) admit(ctx context.Context, del lib.Delivery, snap lib.Dispa
 		return admitted{}, &refusal{ReasonVerifierRefused, "no verifier is configured"}, nil
 	}
 	// A scriptsOnly profile (spec.scriptsOnly, #5622) takes a script run
-	// alone. The gateway refuses any other submission from the card; this
-	// holds one an older gateway, or a card it hadn't read yet, let through.
-	if prof.ScriptsOnly && (trigger == nil || trigger.Script == "") {
+	// alone: a trigger's script, or a script child's claim (#8282), which
+	// still has to clear every child-script check below. The gateway refuses
+	// any other submission from the card; this holds one an older gateway,
+	// or a card it hadn't read yet, let through.
+	if prof.ScriptsOnly && (trigger == nil || trigger.Script == "") && childScript == "" {
 		return admitted{}, &refusal{ReasonScriptsOnly, fmt.Sprintf("profile %s accepts scripts only, and this submission names no script", prof.Name)}, nil
 	}
 	// A script-run task's script must be one the profile allowlists
@@ -230,13 +243,34 @@ func (d *Dispatcher) admit(ctx context.Context, del lib.Delivery, snap lib.Dispa
 		}
 		script = &sc
 	}
+	// A script child's script (#8282) runs at read, in Job mode only, on a
+	// cluster target, and only from the child-script claim: every other read
+	// script run keeps the refusal above, which a read tier never passes.
+	if childScript != "" {
+		sc, ok := prof.Script(childScript)
+		switch {
+		case hk.kind != lib.SubmitKindChild:
+			return admitted{}, &refusal{ReasonVerifierRefused, "a child script names a task that is not a child"}, nil
+		case trigger != nil:
+			return admitted{}, &refusal{ReasonVerifierRefused, "a submission names both a trigger and a child script"}, nil
+		case !ok:
+			return admitted{}, &refusal{ReasonScriptNotAllowed, fmt.Sprintf("profile %s allowlists no script %q", prof.Name, childScript)}, nil
+		case tier != string(capability.TierRead):
+			return admitted{}, &refusal{ReasonScriptNotAllowed, fmt.Sprintf("a child script runs only at tier read, not %s", tier)}, nil
+		case cluster == nil:
+			return admitted{}, &refusal{ReasonScriptNotAllowed, fmt.Sprintf("child script %q names no cluster for its credential", sc.Name)}, nil
+		case !d.jobRunner(prof, tier):
+			return admitted{}, &refusal{ReasonScriptNotAllowed, fmt.Sprintf("script %q runs only in Job mode, which profile %s at tier %s doesn't have here", sc.Name, prof.Name, tier)}, nil
+		}
+		script = &sc
+	}
 	// The permit is for what the verifier was asked: this ref, this target,
 	// this trigger and these run claims.
 	// The stream keeps one submission per subject and a newer one replaces
 	// it, so a retry can carry another capability or another cluster under
 	// the same key: that is a cache miss, checked afresh, never the old
 	// permit stretched over an unchecked target.
-	asked := permit{ref: ref, target: target, cluster: cluster, trigger: trigger, claims: claims}
+	asked := permit{ref: ref, target: target, cluster: cluster, trigger: trigger, childScript: childScript, claims: claims}
 	// changeRequested is read from this delivery every time, never cached
 	// with the permit: it is not the verifier's to answer, and a retry's
 	// newer submission says whether a change is asked for now.
@@ -245,10 +279,10 @@ func (d *Dispatcher) admit(ctx context.Context, del lib.Delivery, snap lib.Dispa
 	p, cached := d.verified[hk]
 	d.mu.Unlock()
 	if cached && now.Sub(p.at) <= verifiedFor && p.covers(asked) {
-		adm.claims = credentialRunClaims(claims, p.claimsChecked)
-		return adm, nil, nil
+		adm.claims = credentialRunClaims(claims, p.answer.RunClaimsChecked)
+		return d.withChildScript(adm, childScript, p.answer)
 	}
-	checked, err := d.verifier.CheckProfileRun(ctx, ref, prof.Name, capability.Tier(tier), target, trigger, claims)
+	answer, err := d.verifier.CheckProfileRun(ctx, ref, prof.Name, capability.Tier(tier), target, trigger, childScript, claims)
 	if err != nil {
 		if ctx.Err() != nil {
 			return admitted{}, nil, errStopping
@@ -258,12 +292,38 @@ func (d *Dispatcher) admit(ctx context.Context, del lib.Delivery, snap lib.Dispa
 		}
 		return admitted{}, &refusal{ReasonVerifierRefused, capability.Reason(err)}, nil
 	}
-	asked.at, asked.claimsChecked = now, checked
-	adm.claims = credentialRunClaims(claims, checked)
+	asked.at, asked.answer = now, answer
+	adm.claims = credentialRunClaims(claims, answer.RunClaimsChecked)
 	d.mu.Lock()
 	d.verified[hk] = asked
 	d.mu.Unlock()
+	return d.withChildScript(adm, childScript, answer)
+}
+
+// withChildScript finishes a permitted admission for a script child: the
+// claim goes on the credential only through credentialChildScript, and a
+// script child whose claim the verifier didn't compare runs nothing.
+func (d *Dispatcher) withChildScript(adm admitted, childScript string, answer capability.Response) (admitted, *refusal, error) {
+	if childScript == "" {
+		return adm, nil, nil
+	}
+	adm.childScript = credentialChildScript(childScript, answer)
+	if adm.childScript == "" {
+		// A verifier from before the claim permits without comparing it:
+		// the script child doesn't run rather than run unchecked.
+		return admitted{}, &refusal{ReasonVerifierRefused, "the verifier did not compare the child script with the grant's"}, nil
+	}
 	return adm, nil, nil
+}
+
+// credentialChildScript is the child script a task credential carries: the
+// submission's, and only when the verifier's answer says it compared it
+// with the grant's (#8282). The one place the claim is copied.
+func credentialChildScript(script string, answer capability.Response) string {
+	if !answer.ChildScriptChecked {
+		return ""
+	}
+	return script
 }
 
 // admitted is what an admitted submission hands on to its holding: the
@@ -278,6 +338,9 @@ type admitted struct {
 	// script is the profile's entry for the trigger's script, resolved from
 	// the snapshot admission checked: what the confirm hands the worker.
 	script *lib.DispatchScript
+	// childScript is the child script the credential-proxy token carries
+	// (#8282), "" for none: set only through credentialChildScript.
+	childScript string
 	// claims are the run claims the credential-proxy token carries: the
 	// submission's, and only when the verifier said it compared them with
 	// the grant's (RunClaimsChecked). The zero value, none, otherwise.
@@ -347,15 +410,17 @@ func credentialTrigger(t *capability.Trigger) *taskcred.Trigger {
 // ref, target, cluster, trigger and run claims it was given for, and whether
 // the verifier said it compared the claims.
 type permit struct {
-	at      time.Time
-	ref     capability.Ref
-	target  capability.Scope
-	cluster *taskcred.Target
-	trigger *capability.Trigger
-	claims  capability.RunClaims
-	// claimsChecked is the permit's RunClaimsChecked; the reuse mints the
-	// claims only when it is set, as the first admission did.
-	claimsChecked bool
+	at          time.Time
+	ref         capability.Ref
+	target      capability.Scope
+	cluster     *taskcred.Target
+	trigger     *capability.Trigger
+	childScript string
+	claims      capability.RunClaims
+	// answer is the verifier's permitting answer; the reuse mints the
+	// claims and the child script only on its flags, as the first
+	// admission did.
+	answer capability.Response
 }
 
 // covers says p was given for exactly what q asks: the same ref, the same
@@ -368,7 +433,7 @@ func (p permit) covers(q permit) bool {
 	if (p.trigger == nil) != (q.trigger == nil) || (p.trigger != nil && *p.trigger != *q.trigger) {
 		return false
 	}
-	if !sameRunClaims(p.claims, q.claims) {
+	if p.childScript != q.childScript || !sameRunClaims(p.claims, q.claims) {
 		return false
 	}
 	return p.cluster == nil || *p.cluster == *q.cluster

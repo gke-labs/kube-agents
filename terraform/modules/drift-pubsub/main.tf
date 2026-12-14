@@ -99,7 +99,12 @@ locals {
   # The sink's postcondition checks this against what Logging actually returns,
   # because a wrong guess here is the silently-inert pipeline the grant's own
   # comment describes.
-  derived_sink_writer_identity = "serviceAccount:service-${data.google_project.this.number}@gcp-sa-logging.iam.gserviceaccount.com"
+  #
+  # The number comes from the module's own read, or from the caller when
+  # read_project_numbers is off (that variable says why full-install turns it
+  # off).
+  host_project_number          = var.read_project_numbers ? one(data.google_project.this[*].number) : var.project_number
+  derived_sink_writer_identity = "serviceAccount:service-${local.host_project_number}@gcp-sa-logging.iam.gserviceaccount.com"
 
   # A project where Logging reports some other identity would fail that
   # postcondition on every plan from then on, taking the whole composition with
@@ -134,9 +139,15 @@ locals {
   # Each source project's Logging service agent, from its own number, for the
   # same reason as the host's: the grant has to precede the sink. The same
   # override exists per project, for the same dead end.
+  # The module's own read, or the caller's source_project_numbers entry when
+  # read_project_numbers is off.
+  source_project_numbers = {
+    for project in local.source_projects :
+    project => var.read_project_numbers ? data.google_project.source[project].number : lookup(var.source_project_numbers, project, "")
+  }
   source_derived_sink_writer_identity = {
-    for project, source in data.google_project.source :
-    project => "serviceAccount:service-${source.number}@gcp-sa-logging.iam.gserviceaccount.com"
+    for project in local.source_projects :
+    project => "serviceAccount:service-${local.source_project_numbers[project]}@gcp-sa-logging.iam.gserviceaccount.com"
   }
   source_expected_sink_writer_identity = {
     for project in local.source_projects :
@@ -144,7 +155,11 @@ locals {
   }
 }
 
+# Gated on read_project_numbers, never on project_number's value: a number the
+# caller reads can be unknown during `terraform import`, and a count it
+# decides fails every import (the variable says more).
 data "google_project" "this" {
+  count      = var.read_project_numbers ? 1 : 0
   project_id = var.project_id
 }
 
@@ -288,24 +303,27 @@ resource "google_pubsub_subscription" "drift_audit" {
 # as writer_identity did.
 #
 # What deriving it costs, which reading it off the sink did not: the member is
-# now a function of a data source, so a caller that defers that read defers the
-# member too. full-install calls this module with
-# depends_on = [google_project_service.required], and a module-level depends_on
-# defers every data source in the module whenever a target has a planned
-# change. Measured on a real project: with the grant already in state, adding
-# one unrelated API to that for_each set plans
+# now a function of the project number, so a caller that defers the read of it
+# defers the member too. A module-level depends_on defers every data source in
+# the module whenever a target has a planned change, and full-install calls
+# this module with depends_on = [google_project_service.required]. Measured on
+# a real project, when the number was read in here: with the grant already in
+# state, adding one unrelated API to that for_each set planned
 #
 #   data.google_project.this will be read during apply
 #   ~ member = "serviceAccount:service-<n>@gcp-sa-logging..." -> (known after
 #     apply) # forces replacement
 #
-# -- member is ForceNew, so the binding is destroyed and recreated while the
-# sink stays live, which is this file's own window reopened on another trigger.
-# Narrowing the caller's depends_on to the three APIs this module needs does
-# not help; Terraform resolves an indexed depends_on reference to the whole
-# resource, and the same plan results. The fix is a plan-time-known project
-# number passed in from the caller, which is #2487; until then setting
-# sink_writer_identity_override pins the member and sidesteps it.
+# -- member is ForceNew, so the binding was destroyed and recreated while the
+# sink stayed live, which is this file's own window reopened on another
+# trigger. Narrowing the caller's depends_on to the three APIs this module
+# needs does not help; Terraform resolves an indexed depends_on reference to
+# the whole resource, and the same plan results. So full-install reads the
+# number at its root, outside that depends_on, and passes it in as
+# project_number (source_project_numbers for the source grants below) with
+# read_project_numbers off; a caller that leaves the module's own read on
+# under a depends_on keeps the replacement. sink_writer_identity_override
+# also pins the member.
 #
 # `.id`, never `.name`. A replaced topic or subscription loses its whole IAM
 # policy in GCP, and a binding keyed on the plan-time-known `.name` is left out
@@ -321,6 +339,13 @@ resource "google_pubsub_topic_iam_member" "sink_writer" {
   # the identity resource returning is not the point at which IAM will bind
   # what it minted. The comment above that wait has the measurement.
   depends_on = [time_sleep.logging_identity]
+
+  lifecycle {
+    precondition {
+      condition     = var.read_project_numbers || var.project_number != "" || (var.sink_writer_identity_override != null && var.sink_writer_identity_override != "")
+      error_message = "read_project_numbers is false and project_number is empty, so the host's publish grant has no project number to name. Pass project_number, set sink_writer_identity_override, or leave read_project_numbers on."
+    }
+  }
 }
 
 # Deleting a sink does not stop the export at the same instant. The Log Router
@@ -423,7 +448,7 @@ resource "google_logging_project_sink" "drift_audit" {
 # include_children exports every project under the container, the excluded
 # ones included.
 data "google_project" "source" {
-  for_each = local.source_projects
+  for_each = var.read_project_numbers ? local.source_projects : toset([])
 
   project_id = each.key
 }
@@ -460,12 +485,15 @@ resource "time_sleep" "source_logging_identity" {
 # publishes across projects as that project's identity, so the grant lives
 # where the topic does and names an identity from elsewhere. `.id`, as the
 # host's grant says. Behind the wait above, as the host's grant is behind its
-# wait. The member is a function of data.google_project.source,
+# wait. The member is a function of the source project's number,
 # so the replacement the host grant's comment describes -- a caller's
 # depends_on deferring the module's data sources, member read as unknown,
-# ForceNew -- reaches these too, one per source project, with the window's
-# mail going to that project's owners; source_sink_writer_identity_overrides
-# pins a member against it as the host's override does.
+# ForceNew -- reaches these too when the module reads that number itself, one
+# per source project, with the window's mail going to that project's owners;
+# source_project_numbers, with read_project_numbers off, avoids it as
+# project_number does for the host, and
+# source_sink_writer_identity_overrides pins a member as the host's override
+# does.
 resource "google_pubsub_topic_iam_member" "source_sink_writer" {
   for_each = local.source_projects
 
@@ -475,6 +503,13 @@ resource "google_pubsub_topic_iam_member" "source_sink_writer" {
   member  = local.source_expected_sink_writer_identity[each.key]
 
   depends_on = [time_sleep.source_logging_identity]
+
+  lifecycle {
+    precondition {
+      condition     = local.source_project_numbers[each.key] != "" || lookup(var.source_sink_writer_identity_overrides, each.key, "") != ""
+      error_message = "read_project_numbers is false and source_project_numbers has no number for ${each.key}, so its publish grant has no project number to name. Add the project to source_project_numbers, give it a source_sink_writer_identity_overrides entry, or leave read_project_numbers on."
+    }
+  }
 }
 
 # One per source project, for the reason the section comment gives; the same

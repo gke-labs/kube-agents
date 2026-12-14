@@ -6,6 +6,7 @@ Run: python3 -m unittest test_credential_proxy_api -v
 """
 
 import contextlib
+import gzip
 import http.client
 import itertools
 import json
@@ -45,6 +46,7 @@ from credential_proxy import (
 from credential_proxy_test_support import (
     _BODY_LARGER_THAN_SOCKET_BUFFERS,
     _CLOSE_WAIT_SECONDS,
+    _DRIP_INTERVAL_SECONDS,
     _DRIPPED_HEAD_BYTES,
     _RESET_SETTLE_SECONDS,
     _SHORT_IDLE_SECONDS,
@@ -203,26 +205,45 @@ class AgentAPIProxyTest(unittest.TestCase):
             threading.Thread(target=door.serve_forever, daemon=True).start()
             self.addCleanup(door.server_close)
             self.addCleanup(door.shutdown)
-            dripping = socket.create_connection(("127.0.0.1", door.server_port), timeout=_CLOSE_WAIT_SECONDS)
+            # The close is waited for, not timed: the bound only has to tell the
+            # window from its absence. With no whole-head window the per-read
+            # timeout never trips on a byte every _DRIP_INTERVAL_SECONDS, and
+            # the connection is held until the drip ends, so half the drip's
+            # length is a bound a loaded runner can't reach by stalling and a
+            # missing window can't meet (#9467).
+            head = b"GET /" + b"a" * _DRIPPED_HEAD_BYTES
+            close_bound = len(head) * _DRIP_INTERVAL_SECONDS / 2
+            self.assertGreater(close_bound, 5 * _DOOR_IDLE_SECONDS, "the drip must far outlast the window")
+            dripping = socket.create_connection(("127.0.0.1", door.server_port), timeout=close_bound)
             self.addCleanup(dripping.close)
             stop = threading.Event()
             self.addCleanup(stop.set)
-            _drip(dripping, b"GET /" + b"a" * _DRIPPED_HEAD_BYTES, stop)
-            time.sleep(_RESET_SETTLE_SECONDS)
-            # Inside the window the one slot is held: the next connection is refused.
-            with socket.create_connection(("127.0.0.1", door.server_port), timeout=_CLOSE_WAIT_SECONDS) as refused:
-                response = http.client.HTTPResponse(refused)
-                response.begin()
-                self.assertEqual(503, response.status)
-            # At the window the dripping connection is closed, still dripping
-            # (EOF, or a reset for the bytes the close left unread), and the
-            # slot is back.
-            started = time.monotonic()
-            try:
-                self.assertEqual(b"", dripping.recv(1), "the dripping connection was not closed")
-            except ConnectionResetError:
-                pass
-            self.assertLess(time.monotonic() - started, _CLOSE_WAIT_SECONDS)
+            with self.assertLogs(credential_proxy.LOGGER, level="WARNING") as logs:
+                _drip(dripping, head, stop)
+                time.sleep(_RESET_SETTLE_SECONDS)
+                # Inside the window the one slot is held: the next connection is refused.
+                with socket.create_connection(("127.0.0.1", door.server_port), timeout=_CLOSE_WAIT_SECONDS) as refused:
+                    response = http.client.HTTPResponse(refused)
+                    response.begin()
+                    self.assertEqual(503, response.status)
+                # At the window the dripping connection is closed, still dripping
+                # (EOF, or a reset for the bytes the close left unread), and the
+                # slot is back.
+                started = time.monotonic()
+                try:
+                    self.assertEqual(b"", dripping.recv(1), "the dripping connection was not closed")
+                except ConnectionResetError:
+                    pass
+                except TimeoutError:
+                    self.fail(f"the dripping connection was still open after {close_bound}s: no window ended it")
+                self.assertLess(time.monotonic() - started, close_bound)
+            # The server says why it closed: the request stalled part-way, with
+            # only some of the head read, so the window cut it, not the drip's end.
+            stalled = [re.search(r"received_bytes=(\d+)", line) for line in logs.output
+                       if "request stalled before its response" in line]
+            self.assertEqual(1, len(stalled), logs.output)
+            self.assertIsNotNone(stalled[0], logs.output)
+            self.assertTrue(0 < int(stalled[0].group(1)) < len(head), logs.output)
             time.sleep(_RESET_SETTLE_SECONDS)
             connection = http.client.HTTPConnection("127.0.0.1", door.server_port, timeout=_CLOSE_WAIT_SECONDS)
             self.addCleanup(connection.close)
@@ -1891,6 +1912,29 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
         self.assertEqual(1, len(self.upstream_requests))
         self.assertEqual(f"/v3/projects/kagents-dev/timeSeries?{at_cap}", self.upstream_requests[0][0])
 
+    def test_the_answer_object_names_the_content_coding_of_the_upstream(self):
+        # `identity` and an empty header name no coding; the names are lower-cased.
+        for header, named in (
+            (None, ""), ("", ""), ("identity", ""), ("Identity", ""), ("gzip", "gzip"), ("GZIP", "gzip"),
+            ("gzip, identity", "gzip"), ("deflate, gzip", "deflate,gzip"),
+        ):
+            with self.subTest(header=header):
+                self.reply["headers"] = {} if header is None else {"Content-Encoding": header}
+                answer = self.relay.fetch(
+                    "monitoring.googleapis.com", "/v3/projects/kagents-dev/timeSeries", "Bearer broker-token"
+                )
+                self.assertEqual((named, b'{"timeSeries":[]}'), (answer.content_coding, answer.body))
+
+    def test_an_answer_in_a_content_coding_reaches_the_shell_role_as_it_came(self):
+        # The relay decodes nothing. The shell is no caller of
+        # REDACTED_OUTPUT_ROLES: its status, headers and bytes are as before.
+        coded = gzip.compress(b'{"timeSeries":[]}')
+        self.reply.update(body=coded, headers={"Content-Encoding": "gzip"})
+        status, headers, body = self._request(self.ALLOWED)
+        self.assertEqual((200, coded), (status, body))
+        self.assertEqual("application/json; charset=UTF-8", headers["Content-Type"])
+        self.assertNotIn("Content-Encoding", headers)
+
     def test_an_upstream_response_with_no_content_type_still_passes(self):
         self.reply.update(content_type="", body=b"raw")
         status, headers, body = self._request(self.ALLOWED)
@@ -1943,17 +1987,25 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
                          json.loads(body))
         for secret in (b"REDACTED-TEST-VALUE", b"masterAuth"):
             self.assertNotIn(secret, body)
+        self.assertEqual(
+            [f"/v1/projects/kagents-dev/locations/us-central1-a/clusters/seeded-a?fields={api_policy.GKE_CLUSTER_GET_UPSTREAM_FIELDS}"],
+            [req[0] for req in self.upstream_requests],
+        )
 
     def test_a_cluster_list_comes_back_projected_per_item_and_keeps_missing_zones(self):
         self.reply.update(body=json.dumps({"clusters": [self._cluster("a"), self._cluster("b")],
                                            "missingZones": ["us-east1-b"]}).encode())
-        status, _, body = self._request(self.CLUSTER_LIST)
+        status, _, body = self._request(self.CLUSTER_LIST + "?$fields=*&fields=clusters(nodePools)")
         self.assertEqual(200, status)
         got = json.loads(body)
         self.assertEqual(["a", "b"], [c["name"] for c in got["clusters"]])
         self.assertEqual(["us-east1-b"], got["missingZones"])
         for secret in (b"REDACTED-TEST-VALUE", b"masterAuth", b"34.1.2.3"):
             self.assertNotIn(secret, body)
+        self.assertEqual(
+            [f"/v1/projects/kagents-dev/locations/-/clusters?fields={api_policy.GKE_CLUSTER_LIST_UPSTREAM_FIELDS}"],
+            [req[0] for req in self.upstream_requests],
+        )
 
     def test_a_cluster_answer_the_projection_cannot_read_is_502_not_relayed(self):
         self.reply.update(body=b"[" + json.dumps(self.CREDENTIAL_MASTER_AUTH).encode() + b"]")
@@ -2508,7 +2560,7 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
         # The design doc and the site's observability page list these words: a
         # new routed host adds one, and both pages then need it.
         self.assertEqual(
-            {"monitoring", "cloudtrace", "container", "logging", "cloudbilling"},
+            {"monitoring", "cloudtrace", "container", "logging", "cloudbilling", "hypercomputecluster", "bigquery"},
             set(credential_proxy.API_RELAY_AUDIT_SUBCOMMANDS.values()),
         )
         self.assertNotIn(credential_proxy.API_RELAY_AUDIT_TOOL, CommandExecutor.ALLOWED_EXECUTABLES)
@@ -2527,6 +2579,27 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
         audits = self._audits(logs)
         self.assertEqual(["started", "completed"], [a["status"] for a in audits])
         self.assertEqual(["cloudbilling", "cloudbilling"], [a["subcommand"] for a in audits])
+
+    def test_hypercomputecluster_mldiagnostics_read_is_forwarded_with_hypercomputecluster_audit_subcommand(self):
+        self.reply.update(body=b'{"machineLearningRuns":[{"name":"projects/acme-tpu/locations/us-central1/machineLearningRuns/run-1"}]}')
+        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+            status, _, payload = self._json_request(
+                "/v1/gcp/hypercomputecluster.googleapis.com/v1alpha/projects/acme-tpu/locations/us-central1/machineLearningRuns?pageSize=20"
+            )
+        self.assertEqual(200, status)
+        self.assertEqual(
+            {"machineLearningRuns": [{"name": "projects/acme-tpu/locations/us-central1/machineLearningRuns/run-1"}]},
+            payload,
+        )
+        self.assertEqual(1, len(self.upstream_requests))
+        self.assertEqual(
+            "/v1alpha/projects/acme-tpu/locations/us-central1/machineLearningRuns?pageSize=20",
+            self.upstream_requests[0][0],
+        )
+        self.assertEqual(["hypercomputecluster.googleapis.com"], self.relay.hosts)
+        audits = self._audits(logs)
+        self.assertEqual(["started", "completed"], [a["status"] for a in audits])
+        self.assertEqual(["hypercomputecluster", "hypercomputecluster"], [a["subcommand"] for a in audits])
 
     def test_in_a_custom_universe_the_audit_subcommand_is_still_the_service_word(self):
         universe = "apis-tpczero.example"
@@ -3251,6 +3324,26 @@ class ApiRelayQueryStrippingTest(unittest.TestCase):
         ):
             with self.subTest(query=query):
                 self.assertEqual(query, credential_proxy.strip_credential_query_keys(query))
+
+    def test_enforced_fields_replaces_caller_fields_across_separators(self):
+        enforce = credential_proxy.with_enforced_fields_query
+        mask = "clusters(name,location,status,id),missingZones"
+        self.assertEqual(f"fields={mask}", enforce("", mask))
+        self.assertEqual(f"alt=json&fields={mask}", enforce("alt=json", mask))
+        self.assertEqual(f"alt=json&fields={mask}", enforce("fields=clusters(nodePools)&alt=json", mask))
+        self.assertEqual(f"alt=json&fields={mask}", enforce("FIELDS=masterAuth;alt=json", mask))
+        self.assertEqual(f"alt=json&fields={mask}", enforce("alt=json;f%69elds=nodePools", mask))
+        for smuggled in (
+            "$fields=*",
+            "%24fields=clusters(nodePools)",
+            "$FIELDS=*",
+            "%EF%BB%BFfields=*",
+            "%EF%BB%BF$fields=*",
+            "fields",
+            "fields=a&fields=b",
+        ):
+            with self.subTest(smuggled=smuggled):
+                self.assertEqual(f"alt=json&fields={mask}", enforce(f"{smuggled}&alt=json", mask))
 
 
 if __name__ == "__main__":

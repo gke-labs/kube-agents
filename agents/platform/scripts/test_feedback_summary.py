@@ -306,6 +306,59 @@ class RenderTest(unittest.TestCase):
             )
         )
 
+    def test_stockout_proposals_falls_back_to_status_usage_when_broker_is_unread(self):
+        cr = json.loads(json.dumps(CR))
+        cr["status"]["usage"].update({
+            "stockoutProposalsAuthored": 7,
+            "stockoutProposalsOpen": 2,
+            "stockoutProposalsMerged": 4,
+            "stockoutProposalsClosed": 1,
+        })
+        # Under --no-exec (broker_metrics=None), status.usage renders the line.
+        text_status = fs.render(full_snapshot(cr=cr, broker_metrics=None))
+        self.assertIn("  stockoutProposals: 7 authored (2 open, 4 merged, 1 closed) (as the forge reports)\n", text_status)
+
+        # All-zero status reading still renders explicitly.
+        cr_zero = json.loads(json.dumps(CR))
+        cr_zero["status"]["usage"].update({
+            "stockoutProposalsAuthored": 0,
+            "stockoutProposalsOpen": 0,
+            "stockoutProposalsMerged": 0,
+            "stockoutProposalsClosed": 0,
+        })
+        text_zero = fs.render(full_snapshot(cr=cr_zero, broker_metrics=None))
+        self.assertIn("  stockoutProposals: 0 authored (0 open, 0 merged, 0 closed) (as the forge reports)\n", text_zero)
+
+        # Partial status without stockoutProposalsAuthored computes authored as the sum.
+        cr_partial = json.loads(json.dumps(CR))
+        cr_partial["status"]["usage"].update({"stockoutProposalsOpen": 1, "stockoutProposalsMerged": 2})
+        text_partial = fs.render(full_snapshot(cr=cr_partial, broker_metrics=None))
+        self.assertIn("  stockoutProposals: 3 authored (1 open, 2 merged, 0 closed) (as the forge reports)\n", text_partial)
+
+        # Explicit stockoutProposalsAuthored takes precedence over open + merged + closed,
+        # including when it is the only stockout field present.
+        cr_explicit = json.loads(json.dumps(CR))
+        cr_explicit["status"]["usage"].update({
+            "stockoutProposalsAuthored": 9,
+            "stockoutProposalsOpen": 1,
+            "stockoutProposalsMerged": 2,
+            "stockoutProposalsClosed": 0,
+        })
+        text_explicit = fs.render(full_snapshot(cr=cr_explicit, broker_metrics=None))
+        self.assertIn("  stockoutProposals: 9 authored (1 open, 2 merged, 0 closed) (as the forge reports)\n", text_explicit)
+
+        cr_authored_only = json.loads(json.dumps(CR))
+        cr_authored_only["status"]["usage"].update({"stockoutProposalsAuthored": 4})
+        text_authored_only = fs.render(full_snapshot(cr=cr_authored_only, broker_metrics=None))
+        self.assertIn("  stockoutProposals: 4 authored (0 open, 0 merged, 0 closed) (as the forge reports)\n", text_authored_only)
+
+        # Live broker_metrics takes precedence over status.usage, including omitting when live broker omits the series.
+        text_live = fs.render(full_snapshot(cr=cr))
+        self.assertIn("  stockoutProposals: 5 authored (1 open, 3 merged, 1 closed) (as the forge reports)\n", text_live)
+        stale_broker = 'kubeagents_tool_invocations_total{status="success",subcommand="get",tool="kubectl"} 10\n'
+        text_stale = fs.render(full_snapshot(cr=cr, broker_metrics=stale_broker))
+        self.assertNotIn("stockoutProposals:", text_stale)
+
     def test_audit_names_a_leaked_identifier(self):
         self.assertEqual(fs.audit(f"all good on {CLUSTER}", [CLUSTER, PROJECT]), [CLUSTER])
 
@@ -836,6 +889,7 @@ class CollectTest(unittest.TestCase):
                 {"metadata": {"name": "other-agent-gateway-y"}, "status": {"phase": "Running"}},
                 {"metadata": {"name": "platform-agent-gateway-old", "deletionTimestamp": "2026-10-20T17:00:00Z"}, "status": {"phase": "Running"}},
                 {"metadata": {"name": "platform-agent-gateway-x"}, "status": {"phase": "Running"}},
+                {"metadata": {"name": "platform-agent-credential-proxy-exec-tier-a"}, "status": {"phase": "Running"}},
                 {"metadata": {"name": "platform-agent-credential-proxy-z"}, "status": {"phase": "Running"}},
             ]}),
             "http://127.0.0.1:8766/metrics": BROKER_METRICS,
@@ -1195,6 +1249,22 @@ class GatewayCopyTest(unittest.TestCase):
         self.assertEqual(list(fs.TRIGGER_ORDER), self._go_strings("usageSummaryTriggerOrder"))
         source = self.GO_FILE.read_text()
         self.assertEqual(re.search(r'^\s*usageSummaryTriggerLinePrefix\s*=\s*"([^"]*)"', source, re.M).group(1), fs.TRIGGER_LINE_PREFIX)
+
+    def test_the_gateway_prints_the_same_stockout_fields(self):
+        self.assertEqual(list(fs.USAGE_STOCKOUT_FIELDS), self._go_strings("usageSummaryStockoutFields"))
+        source = self.GO_FILE.read_text()
+        expected_constants = {
+            "usageSummaryStockoutLinePrefix": fs.STOCKOUT_PROPOSALS_LINE_PREFIX,
+            "usageSummaryStockoutFieldPrefix": fs.STOCKOUT_PROPOSALS_LINE_PREFIX.strip().rstrip(":"),
+            "usageSummaryStockoutAuthoredWord": fs.STOCKOUT_PROPOSALS_AUTHORED_KEY,
+            "usageSummaryStockoutOpenWord": fs.STOCKOUT_PROPOSALS_STATE_OPEN,
+            "usageSummaryStockoutMergedWord": fs.STOCKOUT_PROPOSALS_STATE_MERGED,
+            "usageSummaryStockoutClosedWord": fs.STOCKOUT_PROPOSALS_STATE_CLOSED,
+        }
+        for go_name, py_value in expected_constants.items():
+            match = re.search(rf'^\s*{go_name}\s*=\s*"([^"]*)"', source, re.M)
+            self.assertIsNotNone(match, go_name)
+            self.assertEqual(match.group(1), py_value, go_name)
 
     def test_the_gateway_prints_the_same_environment_lines(self):
         self.assertEqual(list(fs.ENVIRONMENT_KEYS), self._go_strings("usageSummaryEnvironmentKeys"))

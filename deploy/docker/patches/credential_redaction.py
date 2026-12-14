@@ -71,7 +71,9 @@ from __future__ import annotations
 import functools
 import importlib.util
 import json
+import logging
 import os
+import re
 import sys
 import threading
 from typing import Any, Callable, Iterable, Mapping, TextIO
@@ -84,6 +86,67 @@ from typing import Any, Callable, Iterable, Mapping, TextIO
 #: ``ya29`` in front satisfies the two-character pre-screen upstream's registry
 #: requires.
 GCP_OAUTH_TOKEN_PATTERN = r"ya29\.[0-9A-Za-z\-_.]{20,}"
+
+#: A ``ya29.`` token where upstream's prefix matcher starts one (its
+#: lookbehind, from ``_compile_prefix_matcher``). Its matches don't overlap, so
+#: scanning a text with it is linear, however long the run.
+_GCP_TOKEN_AT_START_RE = re.compile(r"(?<![A-Za-z0-9_-])" + GCP_OAUTH_TOKEN_PATTERN)
+#: The sign after the token, with the whitespace upstream's assignment
+#: patterns allow before it (``\s``, Unicode included).
+_SIGN_AFTER_RE = re.compile(r"\s*[=:]")
+#: The credential name word a glued token's match ends with: the words
+#: upstream's assignment patterns key on, plural too, as upstream takes them.
+_GLUED_KEY_NAME_RE = re.compile(
+    r"(?i)(?:(?:access|client|api|secret|auth|private)[_-]?)?(?:password|passwd|pass|pw|secret|token|key|credential|auth)s?$"
+)
+
+
+def mask_glued_line(line: str, assignments: Callable[[str], str], mask: Callable[[str], str]) -> str:
+    """``line`` with each glued ``ya29.`` token masked up to its key, and
+    upstream's assignment pass run from the key on (#8828).
+
+    Upstream's assignment pass finds a key glued to a token only when it reads
+    the whole run as a dotted config key, which it does for some token bodies
+    and not others (a long run of capitals, a body holding ``_``). Masked up to
+    the key with upstream's own mask, the token no longer hides the key: the
+    pass, run on the text from the key on, finds it whatever the token's body.
+    A glued token whose match ends in no credential name word stays inside
+    its segment, which goes through the assignment pass whole, as the line
+    did before; so does the text before the first masked token.
+    """
+    out: list[str] = []
+    key = 0
+    masked = False
+    for match in _GCP_TOKEN_AT_START_RE.finditer(line):
+        if not _SIGN_AFTER_RE.match(line, match.end()):
+            continue
+        name = _GLUED_KEY_NAME_RE.search(match.group())
+        if name is None:
+            continue
+        # The text up to this token (the line's start, or the previous key)
+        # through the assignment pass, once: it may hold a glued token whose
+        # key this loop doesn't name, which the pass alone masks.
+        out.append(assignments(line[key : match.start()]))
+        out.append(mask(match.group()[: name.start()]))
+        key = match.start() + name.start()
+        masked = True
+    if not masked:
+        return assignments(line)
+    out.append(assignments(line[key:]))
+    return "".join(out)
+
+
+def has_glued_key(text: str) -> bool:
+    """True when a ``ya29.`` token in ``text`` runs straight into ``=`` or ``:``.
+
+    Then the token's mask would take the credential key glued to its end
+    (#8561). Whitespace may come between the token and the sign, as upstream's
+    assignment patterns allow. The scan is linear: each sign match starts at a
+    token's end and reads only the whitespace after it, where a regex with the
+    sign after the token would rescan the rest of a long run from every
+    ``ya29.`` inside it.
+    """
+    return any(_SIGN_AFTER_RE.match(text, match.end()) for match in _GCP_TOKEN_AT_START_RE.finditer(text))
 
 #: Everything this deployment registers on top of upstream's list.
 KUBE_AGENTS_PATTERNS: tuple[str, ...] = (GCP_OAUTH_TOKEN_PATTERN,)
@@ -396,6 +459,268 @@ def install_or_report() -> bool:
         return False
 
 
+
+# --- Raw server output on its way to a log file ------------------------------
+#
+# Two files under ``logs/`` take a child process's output straight from its
+# file descriptor, with no logging formatter in the way: ``mcp-stderr.log``,
+# which upstream's ``tools/mcp_tool_config.py`` hands to every stdio MCP
+# server as its stderr, and ``session_kv_server.log``, which the session store
+# writes. :func:`open_masked_log` and :func:`pump_masked` put the same
+# ``force=True`` redactor between that output and the file. A child still gets
+# a real descriptor (the write end of a pipe); a thread in the reading process
+# masks what arrives, one line at a time, and appends it.
+#
+# The reader must never stop reading, because a writer whose pipe fills blocks
+# on its next write, and these writers are servers. Any failure to mask or to
+# write switches the pump to dropping: it writes one warning line, if it still
+# can, and goes on draining without writing. Nothing is ever written unmasked.
+
+#: How much the pump reads from the pipe at once.
+PUMP_READ_BYTES = 64 * 1024
+
+#: Written once to the log, in place of output, when masking or writing fails.
+PUMP_DROPPING_LINE = (
+    "kube-agents: output masking failed; dropping the rest of this output\n"
+)
+
+#: Logged when :func:`open_masked_log` cannot set up the pipe; the caller falls
+#: back to discarding the output, not to writing it raw.
+PUMP_SETUP_FAILURE_PREFIX = "kube-agents: could not start output masking for "
+
+#: The head and tail of a PEM private key. Upstream's ``_PRIVATE_KEY_RE`` masks
+#: a block only when it sees both in one text, and this pump sees one line at
+#: a time, so it drops the block's lines itself.
+#: The key type between BEGIN and PRIVATE KEY is bounded (``RSA``, ``EC``,
+#: ``ENCRYPTED``, ``OPENSSH`` are all short), so a marker always fits inside
+#: :data:`_PEM_MARKER_HOLD` and the line cap can be kept from splitting one.
+_PEM_KEY_TYPE_MAX = 40
+_PEM_BEGIN_HEAD = "-----BEGIN"
+_PEM_BEGIN_RE = re.compile(r"-----BEGIN[A-Z ]{0,%d}PRIVATE KEY-----" % _PEM_KEY_TYPE_MAX)
+_PEM_END_RE = re.compile(r"-----END[A-Z ]{0,%d}PRIVATE KEY-----" % _PEM_KEY_TYPE_MAX)
+PEM_REDACTED = "[REDACTED PRIVATE KEY]"
+#: A BEGIN line with no END within this many lines stops dropping, so a stray
+#: BEGIN cannot silence the rest of the log.
+PEM_MAX_LINES = 200
+#: How many BEGINs inside an unclosed block may restart its line count. Each
+#: of them gets a full PEM_MAX_LINES, so a real key (about 50 lines for RSA
+#: 4096) that opens inside a stray block is dropped whole; after this many,
+#: further BEGINs don't extend it, so output that keeps printing BEGIN can't
+#: silence a log for more than (PEM_MAX_RESTARTS + 1) * PEM_MAX_LINES lines.
+#: The known limit: with more than PEM_MAX_RESTARTS stray BEGINs before a key
+#: in one block, that key may not be fully masked, since the block's count can
+#: end before the key's END.
+PEM_MAX_RESTARTS = 4
+
+#: How far back from the cap a piece's end may move so that it doesn't cut a
+#: ``-----BEGIN ... PRIVATE KEY-----`` marker in two: longer than the longest
+#: marker the pattern above admits.
+_PEM_MARKER_HOLD = len("-----BEGIN") + _PEM_KEY_TYPE_MAX + len("PRIVATE KEY-----") + 8
+
+
+def _piece_end(pending: str) -> int:
+    """Where to cut a held line that passed the cap: at the cap, or earlier, at
+    the start of a ``-----BEGIN ... PRIVATE KEY-----`` marker the cap would
+    split or that may still be arriving, so the marker goes whole into the next
+    piece. A marker is shorter than :data:`_PEM_MARKER_HOLD`, so one that
+    crosses the cap starts inside the last that many characters before it."""
+    k = MAX_PENDING_CHARS - _PEM_MARKER_HOLD
+    while True:
+        k = pending.find("-", k, MAX_PENDING_CHARS)
+        if k < 0:
+            return MAX_PENDING_CHARS
+        head = pending[k : k + len(_PEM_BEGIN_HEAD)]
+        if not _PEM_BEGIN_HEAD.startswith(head):
+            k += 1
+            continue
+        match = _PEM_BEGIN_RE.match(pending, k)
+        if match is not None:
+            if match.end() > MAX_PENDING_CHARS:
+                return k
+            k = match.end()
+            continue
+        if len(pending) - k < _PEM_MARKER_HOLD:
+            return k  # a marker's start, its end not here yet
+        k += 1
+
+class MaskingLineWriter:
+    """Masks text fed in arbitrary pieces, a line at a time, onto ``sink``.
+
+    Holds a partial line until its newline, or until it passes
+    :data:`MAX_PENDING_CHARS`, as :class:`RedactingTextStream` does. Lines
+    inside a PEM private key block are dropped and the block is written as
+    :data:`PEM_REDACTED`. Not thread-safe: one pump owns one writer.
+    """
+
+    def __init__(self, sink: TextIO, redact: Redactor) -> None:
+        self._sink = sink
+        self._redact = redact
+        self._pending = ""
+        self._pem_lines = -1  # -1: outside a key block
+        self._pem_restarts = 0  # nested BEGINs that restarted the open block's count
+
+    def feed(self, text: str) -> None:
+        self._pending += text
+        head, sep, tail = self._pending.rpartition(LINE_TERMINATOR)
+        out: list[str] = []
+        if sep:
+            self._pending = tail
+            block = head + sep
+            if self._pem_lines < 0 and "PRIVATE KEY-----" not in block:
+                out.append(self._redact(block))
+            else:
+                for line in block.split(LINE_TERMINATOR)[:-1]:
+                    out.append(self._mask(line + LINE_TERMINATOR))
+        while len(self._pending) > MAX_PENDING_CHARS:
+            cut = _piece_end(self._pending)
+            piece = self._pending[:cut]
+            self._pending = self._pending[cut:]
+            out.append(self._mask(piece))
+        self._write("".join(out))
+
+    def close(self) -> None:
+        if self._pending:
+            piece, self._pending = self._pending, ""
+            self._write(self._mask(piece))
+
+    def _write(self, text: str) -> None:
+        if text:
+            self._sink.write(text)
+            self._sink.flush()
+
+    def _mask(self, line: str) -> str:
+        """``line`` masked, with every private key block in it, or begun or
+        ended by it, replaced; a line may close one block and open another."""
+        newline = LINE_TERMINATOR if line.endswith(LINE_TERMINATOR) else ""
+        out: list[str] = []
+        pos = 0
+        opened_here = False
+        while True:
+            if self._pem_lines >= 0:
+                end = _PEM_END_RE.search(line, pos)
+                if end is None:
+                    if (_PEM_BEGIN_RE.search(line, pos) is not None
+                            and self._pem_restarts < PEM_MAX_RESTARTS):
+                        # A new block opens inside one never closed (a stray
+                        # BEGIN, or an END the line cap split): count from it,
+                        # so the first one's limit can't run out mid-key.
+                        self._pem_lines = 0
+                        self._pem_restarts += 1
+                    elif not opened_here:  # the BEGIN line isn't one of the block's lines
+                        self._pem_lines += 1
+                    if self._pem_lines >= PEM_MAX_LINES:
+                        self._pem_lines = -1
+                    # The block's line is dropped; the line's own end stays
+                    # only where something before the block was written.
+                    return "".join(out) + (newline if out else "")
+                self._pem_lines = -1
+                pos = end.end()
+                continue
+            begin = _PEM_BEGIN_RE.search(line, pos)
+            if begin is None:
+                rest = line[pos:]
+                if pos and not rest.strip():
+                    return "".join(out) + newline
+                out.append(self._redact(rest))
+                return "".join(out)
+            out.append(self._redact(line[pos : begin.start()]) + PEM_REDACTED)
+            self._pem_lines = 0
+            self._pem_restarts = 0
+            opened_here = True
+            pos = begin.end()
+
+def pump_masked(fd: int, sink: TextIO, redact: Redactor | None = None) -> None:
+    """Read ``fd`` to end of file, masking each line onto ``sink``.
+
+    Returns at end of file, or when ``fd`` can no longer be read. A failure to
+    mask or write never stops the reading: the pump writes
+    :data:`PUMP_DROPPING_LINE` once and discards everything after it.
+    """
+    import codecs
+
+    decoder = codecs.getincrementaldecoder("utf-8")(BINARY_DECODE_ERRORS)
+    writer: MaskingLineWriter | None = None
+    dropping = False
+    try:
+        writer = MaskingLineWriter(sink, redact if redact is not None else _forced_redactor())
+    except Exception:  # noqa: BLE001 - the redactor would not load
+        dropping = _start_dropping(sink)
+    while True:
+        try:
+            chunk = os.read(fd, PUMP_READ_BYTES)
+        except InterruptedError:
+            continue
+        except OSError:
+            # The descriptor itself is gone (EBADF, EIO): nothing more can be
+            # read, so writers on it may block. Said, since it can't be fixed here.
+            logging.getLogger(__name__).warning(
+                "kube-agents: output masking stopped: the pipe can no longer be read", exc_info=True
+            )
+            break
+        if dropping:
+            if not chunk:
+                break
+            continue
+        try:
+            if chunk:
+                writer.feed(decoder.decode(chunk))
+            else:
+                writer.feed(decoder.decode(b"", final=True))
+                writer.close()
+                break
+        except Exception:  # noqa: BLE001 - keep draining whatever went wrong
+            dropping = _start_dropping(sink)
+            if not chunk:
+                break
+
+
+def _start_dropping(sink: TextIO) -> bool:
+    logging.getLogger(__name__).warning(PUMP_DROPPING_LINE.strip(), exc_info=True)
+    try:
+        sink.write(PUMP_DROPPING_LINE)
+        sink.flush()
+    except Exception:  # noqa: BLE001, S110 - the warning above is logged already
+        pass
+    return True
+
+
+def open_masked_log(path, redact: Redactor | None = None) -> TextIO:
+    """A line-buffered text stream with a real descriptor whose output reaches
+    ``path`` masked.
+
+    The stream is the write end of a pipe; a daemon thread runs
+    :func:`pump_masked` on the read end and appends to ``path``. Raises, after
+    logging a warning, when the pipe or the thread cannot be set up: the
+    caller then discards the output instead of writing it raw.
+    """
+    sink = None
+    read_fd = write_fd = -1
+    try:
+        redactor = redact if redact is not None else _forced_redactor()
+        sink = open(path, "a", encoding="utf-8", errors=BINARY_DECODE_ERRORS, buffering=1)
+        read_fd, write_fd = os.pipe()
+        thread = threading.Thread(
+            target=pump_masked,
+            args=(read_fd, sink, redactor),
+            name=f"kube-agents-mask:{os.path.basename(str(path))}",
+            daemon=True,
+        )
+        thread.start()
+        read_fd = -1  # the pump's now; it closes nothing, and neither may we
+        return os.fdopen(write_fd, "w", encoding="utf-8", errors=BINARY_DECODE_ERRORS, buffering=1)
+    except Exception as exc:
+        logging.getLogger(__name__).warning("%s%s: %r", PUMP_SETUP_FAILURE_PREFIX, path, exc)
+        for fd in (read_fd, write_fd):
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:  # noqa: S110 - already closed
+                    pass
+        if sink is not None:
+            sink.close()
+        raise
+
+
 # --- The operator's rules, on disk (issue #1985) -----------------------------
 #
 # ``litellm.redaction`` masks or pseudonymises IP literals and operator-named
@@ -516,6 +841,108 @@ def apply_operator_rules(text: str) -> str:
         return text
     redacted, _counts = _redactor_module().AuditRedactor.apply_rules(text, rules)
     return redacted
+
+
+#: Marks the redactor ``install_wrapped_token_pass`` composed, so a second
+#: install is a no-op.
+WRAPPED_TOKENS_INSTALLED_MARKER = "_kube_agents_wrapped_tokens_installed"
+
+
+def install_wrapped_token_pass(
+    upstream: Callable[..., str],
+    enabled: Callable[[], bool],
+    vault_scrub: Callable[[str], str],
+    split_tokens: Callable[[str, bool], str] | None = None,
+    assignments: Callable[[str], str] | None = None,
+    mask_token: Callable[[str], str] | None = None,
+) -> Callable[..., str]:
+    """Return ``upstream`` with the shared module's wrapped-token pass run first (#8484).
+
+    Upstream's redactor masks a token's head and keeps the rest of a token a
+    tool wrapped past a line break (``xoxb-S...PED-`` then the rest in the
+    clear). ``AuditRedactor._redact_wrapped_tokens`` takes such a value whole,
+    under the rule the gateway and the credential broker follow (#8296). It has
+    to run before upstream: once upstream has rewritten the head, the pass
+    can't find it. It runs exactly when upstream masks, ``force=True`` or the
+    profile's ``security.redact_secrets`` on (``enabled``, upstream's own
+    switch), so the opt-out means what it meant.
+
+    ``vault_scrub`` (upstream's ``redact_registered_vault_values``) runs before
+    the pass. Upstream scrubs a registered vault value by exact match, ahead of
+    everything else; a value the pass rewrote part of would no longer match,
+    and the rest of it would go out in the clear.
+
+    ``split_tokens`` (upstream's ``_mask_control_split_tokens``, with the mask
+    upstream would pick for the call: ``file_read`` is the second argument)
+    runs next, ahead of the pass. Upstream joins a token whose body a line
+    break splits when no line of it matches a pattern alone, and masks the
+    whole span; on a token wrapped over three lines whose first line is too
+    short to match, the pass, run first, would take the first two lines and
+    leave upstream nothing to join, so the third went out. Upstream's join
+    first leaves the pass only the wraps upstream doesn't join.
+
+    ``assignments`` (upstream's ``_redact_assignments``) runs, after the vault
+    scrub, on each line where a ``ya29.`` token runs straight into ``=`` or
+    ``:`` (``has_glued_key``), and nowhere else (#8561). The image registers
+    ``ya29.`` with upstream's prefix patterns, which run before upstream's
+    assignment pass; on such a line the token's mask takes the key's name
+    with it, and the assignment pass no longer finds the key, so the value
+    went out where upstream alone masks it. Run first on that line, the pass
+    masks the value. (Upstream skips its lowercase assignment pass for a whole
+    text holding ``://``; this runs it on the line alone, or on a key's segment
+    of it, so the value is masked even when the line or another one holds a
+    URL.) It runs on no other line, because
+    upstream's own pass would mask a masked value again (``token=SYNTHE...z123``
+    becomes ``token=***``), and it skips ``code_file`` and ``file_read``, the
+    calls upstream skips its assignment passes for. ``mask_token``
+    (upstream's ``_mask_token``) masks each glued token up to its key first
+    (``mask_glued_line``, #8828), so the pass finds the key whatever the
+    token's body. Upstream running its
+    assignment pass before the prefix patterns would make this step
+    unneeded.
+
+    Called by the trailer on ``agent/redact.py`` before ``install_operator_rules``,
+    and unconditionally: the wrapped rest of a token is redacted like its head,
+    whether or not an operator rule file is projected. When the shared module
+    can't be loaded, the warning names it and ``upstream`` comes back as it was.
+    """
+    if getattr(upstream, WRAPPED_TOKENS_INSTALLED_MARKER, False):
+        return upstream
+    try:
+        wrapped = _redactor_module().AuditRedactor._redact_wrapped_tokens
+    except Exception as error:  # noqa: BLE001 - a missing module must not stop the import
+        logging.getLogger(__name__).warning(
+            "kube-agents: wrapped-token redaction is off: cannot load the shared redactor module "
+            "(%s, or %s): %s",
+            DEFAULT_REDACTOR_MODULE,
+            REDACTOR_MODULE_ENV,
+            error,
+        )
+        return upstream
+
+    @functools.wraps(upstream)
+    def redact(text: str, *args, **kwargs) -> str:
+        if isinstance(text, str) and (kwargs.get("force") or enabled()):
+            if "\n" in text:
+                text = vault_scrub(text)
+                if split_tokens is not None:
+                    text = split_tokens(text, bool(kwargs.get("file_read")))
+                text = wrapped(text)
+            if (
+                assignments is not None
+                and not (kwargs.get("code_file") or kwargs.get("file_read"))
+                and has_glued_key(text)
+            ):
+                text = "".join(
+                    (mask_glued_line(line, assignments, mask_token) if mask_token is not None else assignments(line))
+                    if has_glued_key(line)
+                    else line
+                    for line in vault_scrub(text).splitlines(keepends=True)
+                )
+        return upstream(text, *args, **kwargs)
+
+    setattr(redact, WRAPPED_TOKENS_INSTALLED_MARKER, True)
+    return redact
 
 
 def install_operator_rules(upstream: Callable[..., str]) -> Callable[..., str]:

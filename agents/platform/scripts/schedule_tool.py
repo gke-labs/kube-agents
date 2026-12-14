@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""The `schedule` MCP tool's surface, which the credential proxy answers itself.
+
+docs/designs/scheduling-on-profiles.md §6: a brokered MCP tool named
+`schedule`, with `cronjob` kept as an alias, and the verbs list, get, history,
+create, update, pause, resume, delete and run. A worker reaches it the way it
+reaches any brokered MCP server, through the broker's relay route, here
+`POST /v1/mcp/schedule` (SCHEDULE_ROUTE); no upstream stands behind it.
+
+This release is the plumbing alone. Every verb, the reads included, fails
+closed with SCHEDULE_NOT_AVAILABLE and reads or writes nothing: no
+AgentSchedule, no Kubernetes call, no other service. Reads and writes arrive
+with the gateway as the schedule writer (decided on #4685): the broker relays
+each verb with the caller's credential to the gateway, which verifies it again
+and writes with its own ServiceAccount. The broker's ServiceAccount is shared
+with the exec tier, so it can't hold AgentSchedule RBAC itself. That change
+keeps SCHEDULE_NOT_AVAILABLE for anything it doesn't serve, and may only
+replace it, verb by verb, with an answer it serves.
+
+The broker offers the tool only while SCHEDULE_TOOL_ENV is "true" in the
+broker's own environment, read the way the gateway reads its copy
+(gateway.EnvMintRunClaims): the requester and interactive claims the writes
+will rest on exist only while the gateway mints them. The operator renders
+that variable on the gateway alone; no install renders it on the
+credential-proxy yet, so the tool is dark everywhere. The change that serves
+reads and writes renders it on the broker too. With it off, the route
+answers with the relay's refusal for a server it doesn't know.
+
+Standard library only, like `mcp_policy`, whose reply shapes this reuses.
+"""
+
+from __future__ import annotations
+
+import copy
+from typing import Any
+
+import credential_proxy_client
+import mcp_policy
+from command_policy import Decision
+
+# The relay's server name, and the one route the tool is reached on. The worker
+# clients send a claims-only credential on this route and no other besides the
+# audit-report routes (credential_proxy_client.task_credential_headers,
+# a2a/worker-adapter/mcprelay.go relayCredentials).
+SCHEDULE_SERVER = "schedule"
+SCHEDULE_ROUTE = credential_proxy_client.SCHEDULE_ROUTE
+# The broker answers this route itself, and with the tool off it answers the
+# relay's unknown-server refusal; a relayed server of the same name would make
+# both wrong, so it stops the broker at import.
+if mcp_policy.server(SCHEDULE_SERVER) is not None:
+    raise RuntimeError(f"mcp_policy.MCP_SERVERS names {SCHEDULE_SERVER!r}, the schedule tool's server")
+
+# What arms the tool: the gateway's run-claims switch, "true" and nothing else.
+SCHEDULE_TOOL_ENV = "A2A_MINT_RUN_CLAIMS"
+SCHEDULE_TOOL_ENV_ON = "true"
+
+# The tool's name and its alias (the Hermes built-in it replaces).
+TOOL_SCHEDULE = "schedule"
+TOOL_CRONJOB = "cronjob"
+TOOL_NAMES = (TOOL_SCHEDULE, TOOL_CRONJOB)
+
+# The verbs, in the design's order.
+VERBS = ("list", "get", "history", "create", "update", "pause", "resume", "delete", "run")
+
+# The MCP version `initialize` answers with: the relay bridge's own
+# (a2a/worker-adapter/mcp.go mcpProtocolVersion).
+PROTOCOL_VERSION = "2025-06-18"
+METHOD_PING = "ping"
+METHOD_INITIALIZED = "notifications/initialized"
+
+# The fail-closed answer every verb gets in this release: a tool result with
+# isError true, whose text starts with the code. The code and its meaning are
+# a contract: a later release keeps the code for anything it does not serve.
+SCHEDULE_NOT_AVAILABLE = "SCHEDULE_NOT_AVAILABLE"
+SCHEDULE_NOT_AVAILABLE_TEXT = (
+    "The schedule tool is not available yet. No action reads or changes a schedule in this "
+    "release, and nothing was changed."
+)
+# The audit rule a call is logged under.
+RULE_NOT_AVAILABLE = "schedule.not-available"
+# A tools/call naming another tool, and a method the tool doesn't answer.
+RULE_TOOL = "schedule.tool"
+RULE_METHOD = "schedule.method"
+RULE_UNREADABLE = "schedule.unreadable-request"
+
+_TOOL_DESCRIPTION = (
+    "Manage scheduled agent runs (AgentSchedule). Not available yet: every action "
+    "answers SCHEDULE_NOT_AVAILABLE."
+)
+_ALIAS_DESCRIPTION = "An alias of the schedule tool. " + _TOOL_DESCRIPTION
+
+# The argument schema, from the AgentSchedule spec (§1) and the §6 verbs:
+# `name` picks a schedule, the content fields are what create and update set.
+INPUT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "action": {"type": "string", "enum": list(VERBS), "description": "What to do."},
+        "name": {"type": "string", "description": "The schedule's name, for every action but list and create."},
+        "schedule": {"type": "string", "description": "A 5-field UTC cron expression, for create and update."},
+        "prompt": {"type": "string", "description": "What each run is asked to do, for create and update."},
+        "profileRef": {
+            "type": "object",
+            "properties": {"name": {"type": "string"}},
+            "required": ["name"],
+            "additionalProperties": False,
+            "description": "The AgentProfile each run uses, for create and update.",
+        },
+        "parameters": {
+            "type": "object",
+            "additionalProperties": {"type": "string"},
+            "description": "The run's parameters, for create and update.",
+        },
+        "skills": {"type": "array", "items": {"type": "string"}, "description": "Skills each run loads."},
+        "delivery": {
+            "type": "object",
+            "properties": {
+                "mode": {"type": "string", "enum": ["chat", "local"]},
+                "silentWhenClean": {"type": "boolean"},
+            },
+            "additionalProperties": False,
+            "description": "Where each run's result goes, for create and update.",
+        },
+    },
+    "required": ["action"],
+    "additionalProperties": False,
+}
+
+
+def enabled(environ: Any) -> bool:
+    """Whether the broker offers the tool: SCHEDULE_TOOL_ENV is exactly "true"."""
+    return environ.get(SCHEDULE_TOOL_ENV, "") == SCHEDULE_TOOL_ENV_ON
+
+
+def is_route(path: str) -> bool:
+    """Whether a raw request path is SCHEDULE_ROUTE, whole: no query, slash or segment after it."""
+    return path == SCHEDULE_ROUTE
+
+
+def tools() -> list[dict[str, Any]]:
+    """The tools `tools/list` offers: the tool and its alias, one schema."""
+    return [
+        {"name": TOOL_SCHEDULE, "description": _TOOL_DESCRIPTION, "inputSchema": copy.deepcopy(INPUT_SCHEMA)},
+        {"name": TOOL_CRONJOB, "description": _ALIAS_DESCRIPTION, "inputSchema": copy.deepcopy(INPUT_SCHEMA)},
+    ]
+
+
+def not_available(request_id: Any) -> dict[str, Any]:
+    """The fail-closed tool result for a call to `request_id`."""
+    return {
+        "jsonrpc": mcp_policy.JSONRPC_VERSION,
+        "id": request_id,
+        "result": {
+            "isError": True,
+            "content": [{"type": "text", "text": f"{SCHEDULE_NOT_AVAILABLE}: {SCHEDULE_NOT_AVAILABLE_TEXT}"}],
+        },
+    }
+
+
+def reply(message: dict[str, Any] | None) -> tuple[str, dict[str, Any] | None]:
+    """The audit rule and the JSON-RPC reply for one message; the reply is None for a notification.
+
+    Reads nothing but the message: `initialize`, `ping` and `tools/list` are
+    answered here, every `tools/call` of the tool or its alias is
+    SCHEDULE_NOT_AVAILABLE whatever its arguments, and anything else is
+    refused in mcp_policy's shapes. Never raises.
+    """
+    method = message.get("method") if isinstance(message, dict) else None
+    if not isinstance(method, str):
+        decision = Decision(
+            allowed=False,
+            rule_id=RULE_UNREADABLE,
+            message="The schedule tool reads one JSON-RPC message per request: a single object with a string method.",
+        )
+        return decision.rule_id, mcp_policy.refusal(message, decision)
+    request_id = message.get("id")
+    if method == METHOD_INITIALIZED and request_id is None:
+        return method, None
+    if request_id is not None:
+        if method == mcp_policy.METHOD_INITIALIZE:
+            return method, {
+                "jsonrpc": mcp_policy.JSONRPC_VERSION,
+                "id": request_id,
+                "result": {
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": SCHEDULE_SERVER, "version": mcp_policy.SERVED_SERVER_VERSION},
+                },
+            }
+        if method == METHOD_PING:
+            return method, {"jsonrpc": mcp_policy.JSONRPC_VERSION, "id": request_id, "result": {}}
+        if method == mcp_policy.METHOD_TOOLS_LIST:
+            return method, {"jsonrpc": mcp_policy.JSONRPC_VERSION, "id": request_id, "result": {"tools": tools()}}
+        if method == mcp_policy.METHOD_TOOLS_CALL:
+            params = message.get("params")
+            name = params.get("name") if isinstance(params, dict) else None
+            if name in TOOL_NAMES:
+                return RULE_NOT_AVAILABLE, not_available(request_id)
+            decision = Decision(
+                allowed=False,
+                rule_id=RULE_TOOL,
+                message=f"The schedule MCP server has only the tools {' and '.join(TOOL_NAMES)}.",
+            )
+            return decision.rule_id, mcp_policy.refusal(message, decision)
+    decision = Decision(
+        allowed=False,
+        rule_id=RULE_METHOD,
+        message="The schedule MCP server answers only initialize, ping, tools/list and tools/call.",
+    )
+    return decision.rule_id, mcp_policy.refusal(message, decision)

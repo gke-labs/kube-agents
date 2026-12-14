@@ -135,7 +135,7 @@ REGIONAL_ESTIMATE_SKU_PREFIX = "REF-ESTIMATE"
 PRICING_LABEL_DISCLAIMER = (
     "Public Cloud Billing Catalog list prices in USD "
     "(excludes negotiated billing-account discounts and CUDs; "
-    "BigQuery billing export required for actual discounted spend)."
+    "billed spend is in the BigQuery billing export, not in these figures)."
 )
 
 FAMILY_N1 = "n1"

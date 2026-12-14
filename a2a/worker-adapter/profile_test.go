@@ -49,6 +49,17 @@ type fakeDispatcher struct {
 	nc      *nats.Conn
 	accepts chan lib.DispatchAccept
 	leases  chan lib.LeaseRenewal
+	// finals records the state each task's final renewal named.
+	finalsMu sync.Mutex
+	finals   map[string]lib.TaskState
+}
+
+// finalState is the state task's final renewal named, and whether one came.
+func (d *fakeDispatcher) finalState(task string) (lib.TaskState, bool) {
+	d.finalsMu.Lock()
+	defer d.finalsMu.Unlock()
+	s, ok := d.finals[task]
+	return s, ok
 }
 
 func newFakeDispatcher(t *testing.T, url string) *fakeDispatcher {
@@ -58,7 +69,7 @@ func newFakeDispatcher(t *testing.T, url string) *fakeDispatcher {
 		t.Fatal(err)
 	}
 	t.Cleanup(nc.Close)
-	d := &fakeDispatcher{t: t, nc: nc, accepts: make(chan lib.DispatchAccept, 16), leases: make(chan lib.LeaseRenewal, 256)}
+	d := &fakeDispatcher{t: t, nc: nc, accepts: make(chan lib.DispatchAccept, 16), leases: make(chan lib.LeaseRenewal, 256), finals: map[string]lib.TaskState{}}
 	if _, err := nc.Subscribe(lib.DispatchAcceptSubject(pwProfile, pwTier, pwPod), func(m *nats.Msg) {
 		var a lib.DispatchAccept
 		if json.Unmarshal(m.Data, &a) == nil {
@@ -70,6 +81,13 @@ func newFakeDispatcher(t *testing.T, url string) *fakeDispatcher {
 	if _, err := nc.Subscribe(lib.DispatchLeaseSubject(pwProfile, pwTier, pwPod), func(m *nats.Msg) {
 		var r lib.LeaseRenewal
 		if json.Unmarshal(m.Data, &r) == nil {
+			if r.Final {
+				d.finalsMu.Lock()
+				d.finals[r.TaskID] = r.State
+				d.finalsMu.Unlock()
+			} else if r.State != "" {
+				d.t.Errorf("a renewal that is not final named state %q", r.State)
+			}
 			d.leases <- r
 		}
 	}); err != nil {
@@ -83,6 +101,13 @@ func newFakeDispatcher(t *testing.T, url string) *fakeDispatcher {
 
 func (d *fakeDispatcher) send(m lib.DispatchMessage) {
 	d.t.Helper()
+	// A confirm carries a task credential, as a dispatcher with a key sends
+	// it: the worker runs nothing for a confirm with none. The test bus has
+	// no auth callout, so any credential opens the task connection there. A
+	// test of a confirm with no credential publishes it raw.
+	if m.Type == lib.DispatchConfirm && m.TaskCredential == "" {
+		m.TaskCredential = "task-credential-for-tests"
+	}
 	data, err := json.Marshal(m)
 	if err != nil {
 		d.t.Fatal(err)
@@ -289,6 +314,10 @@ printf '{"type":"result","text":"cluster=%s"}\n' "$PROFILE_TASK_CLUSTER"
 	task1 := foldTask(t, testClient(t, url), pwProfile, task)
 	if task1.State != lib.StateCompleted {
 		t.Fatalf("state %q, want completed", task1.State)
+	}
+	// The final renewal names the terminal the worker published.
+	if s, ok := d.finalState(task); !ok || s != lib.StateCompleted {
+		t.Errorf("final renewal named %q (%v), want completed", s, ok)
 	}
 	if got := artifactText(task1, lib.ArtifactResult); got != "cluster=prod-east" {
 		t.Errorf("result %q, want the parameter passed through", got)
@@ -559,7 +588,7 @@ echo '{"type":"result","text":"read"}'
 }
 
 // A task connection that can't be opened fails closed: nothing runs on the
-// pod connection's wider grants, no terminal and no final renewal go out,
+// pod connection, no terminal and no final renewal go out,
 // and the dispatcher's lease expiry fails the task.
 func TestARefusedTaskConnectionRunsNothing(t *testing.T) {
 	url := startServer(t)
@@ -586,6 +615,36 @@ func TestARefusedTaskConnectionRunsNothing(t *testing.T) {
 	}
 	if evs := replayEvents(t, url, pwProfile, task); len(evs) != 0 {
 		t.Errorf("%d events for a task whose task connection was refused", len(evs))
+	}
+}
+
+// A confirm with no task credential fails closed the same way: the pod
+// connection reaches no task subject, so nothing runs, no terminal and no
+// final renewal go out, and the dispatcher's lease expiry fails the task.
+func TestAConfirmWithNoTaskCredentialRunsNothing(t *testing.T) {
+	url := startServer(t)
+	d := newFakeDispatcher(t, url)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ran := filepath.Join(t.TempDir(), "ran")
+	cfg := profileWorkerConfig(t, url, stub(t, `touch `+ran+`; read first; echo '{"type":"init","session":"s-stub","model":"m"}'; echo '{"type":"result","text":"ran"}'`))
+	startProfileWorker(t, ctx, cfg, false)
+
+	const task = "task-no-credential"
+	d.offer(task, profileSubmission(t, task, "anything", nil), 5)
+	d.nextAccept(5 * time.Second)
+	confirm, _ := json.Marshal(map[string]string{"type": lib.DispatchConfirm, "taskId": task})
+	if err := d.nc.Publish(lib.DispatchSubject(pwProfile, pwTier, pwPod), confirm); err != nil {
+		t.Fatal(err)
+	}
+	if _, final := drainLeases(d, task, 3*time.Second); final {
+		t.Error("a final renewal for a task that never ran")
+	}
+	if evs := replayEvents(t, url, pwProfile, task); len(evs) != 0 {
+		t.Errorf("%d events for a task whose confirm carried no task credential", len(evs))
+	}
+	if _, err := os.Stat(ran); !os.IsNotExist(err) {
+		t.Errorf("the harness started for a task whose confirm carried no task credential (stat: %v)", err)
 	}
 }
 
@@ -751,11 +810,9 @@ func TestPersonaRenderWarningsAreLogged(t *testing.T) {
 	}
 }
 
-// Two tasks on one warm worker share its consumer names while confirms carry
-// no task credential (the stem is the pod's), and the second task's
-// consumers start fresh: an input left on the first task after it ended
-// never reaches the second. Until per-task credentials, this is the
-// isolation between tasks on a warm pod.
+// Two tasks on one warm worker each have consumers of their own, named for
+// the task: an input left on the first task after it ended never reaches
+// the second.
 func TestTheSecondTaskOnAWarmWorkerSeesNothingOfTheFirst(t *testing.T) {
 	url := startServer(t)
 	d := newFakeDispatcher(t, url)
@@ -787,8 +844,7 @@ printf '{"type":"result","text":"saw: %s"}\n' "$saw"
 	if got := artifactText(first, lib.ArtifactResult); !strings.Contains(got, "ALPHAWORD") {
 		t.Fatalf("the first task's result %q doesn't carry its own prompt", got)
 	}
-	// An input on the first task after it ended: undelivered, and on a
-	// consumer name the second task reuses.
+	// An input on the first task after it ended: undelivered.
 	stalePayload, err := json.Marshal(lib.Message{
 		Role: "user", Parts: []lib.Part{{Kind: "text", Text: "STALEWORD"}},
 		MessageID: "msg-stale-1", TaskID: "task-first", ContextID: origins["task-first"].ContextID,
@@ -816,9 +872,11 @@ printf '{"type":"result","text":"saw: %s"}\n' "$saw"
 	}
 }
 
-// After an abandon, the next task on the pod starts whatever the abandoned
-// task left of its consumers: it gets its own input, under the same names,
-// even with a consumer of the old task still standing under one of them.
+// After an abandon, the next task on the pod starts whatever stands under its
+// consumer names: it gets its own input, even with a consumer still standing
+// under one of them. A task's consumers are named for the pod and the task
+// (lib.TaskConsumerStem). The test plants the leftover itself, under the next
+// task's name; it does not say how one comes to be.
 func TestATaskAfterAnAbandonStartsCleanly(t *testing.T) {
 	url := startServer(t)
 	d := newFakeDispatcher(t, url)
@@ -845,8 +903,8 @@ printf '{"type":"result","text":"saw: %s"}\n' "$saw"
 	d.send(lib.DispatchMessage{Type: lib.DispatchAbandon, TaskID: "task-hang", Reason: "stop - test"})
 	drainLeases(d, "task-hang", 2*time.Second)
 
-	// A consumer the abandoned task left under the pod's names, as a crash
-	// or a failed delete would, on the hung task's subject. Its start
+	// A consumer left under the next task's names, as a crash or a failed
+	// delete would, on the hung task's subject. Its start
 	// sequence matches the one the next task asks for, so JetStream would
 	// accept that task's create as an update in place: only the filter
 	// differs. The check below is what tells a fresh consumer from the
@@ -862,7 +920,7 @@ printf '{"type":"result","text":"saw: %s"}\n' "$saw"
 	}
 	jsCtx, jsCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer jsCancel()
-	inName := lib.SessionConsumerName(pwPod, lib.SessionConsumerIn)
+	inName := lib.SessionConsumerName(lib.TaskConsumerStem(pwPod, "task-next"), lib.SessionConsumerIn)
 	left, err := js.CreateOrUpdateConsumer(jsCtx, lib.TasksStream, jetstream.ConsumerConfig{
 		Name: inName, FilterSubject: lib.TaskInSubject(pwProfile, "task-hang"),
 		DeliverPolicy: jetstream.DeliverByStartSequencePolicy, OptStartSeq: 1,
@@ -1438,4 +1496,42 @@ func waitDetached(t *testing.T, mark string) {
 		}
 	}
 	t.Fatal("the harness's child never left its process group")
+}
+
+// An abandoned task's held tail stays unpublished when its stream ends: the
+// dispatcher writes its terminal, and nothing of the task goes out after the
+// abandon.
+func TestAnAbandonedTaskPublishesNoHeldTail(t *testing.T) {
+	url := startServer(t)
+	d := newFakeDispatcher(t, url)
+	harness := stub(t, `
+echo '{"type":"init","session":"pw-tail","model":"m"}'
+read first || exit 1
+echo '{"type":"text","text":"Checking the pods.\n[ne"}'
+sleep 30
+`)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	startProfileWorker(t, ctx, profileWorkerConfig(t, url, harness), false)
+
+	const task = "task-abandon-tail"
+	c := testClient(t, url)
+	d.offer(task, profileSubmission(t, task, "long job", nil), 5)
+	d.nextAccept(5 * time.Second)
+	d.send(lib.DispatchMessage{Type: lib.DispatchConfirm, TaskID: task})
+	waitState(t, c, pwProfile, task, lib.StateWorking)
+	deadline := time.Now().Add(10 * time.Second)
+	for !strings.Contains(artifactText(foldTask(t, c, pwProfile, task), lib.ArtifactProgress), "Checking the pods.") {
+		if time.Now().After(deadline) {
+			t.Fatal("the prose ahead of the held tail never reached progress")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	d.send(lib.DispatchMessage{Type: lib.DispatchAbandon, TaskID: task, Reason: "lease-expired - test"})
+	// The abandon stops the harness; the pod is free again once its stream
+	// has ended and the task is let go.
+	d.offerAccepted("task-next", profileSubmission(t, "task-next", "next", nil), 2)
+	if got := artifactText(foldTask(t, c, pwProfile, task), lib.ArtifactProgress); strings.Contains(got, "[ne") {
+		t.Errorf("progress %q carries an abandoned task's held tail", got)
+	}
 }

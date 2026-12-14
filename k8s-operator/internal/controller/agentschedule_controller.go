@@ -130,6 +130,17 @@ const (
 )
 
 const (
+	// agentProfileDefaultMaxTurns is the worker's turn budget when its profile
+	// sets no spec.harness.maxTurns (the operator then sets no A2A_MAX_TURNS):
+	// the worker adapter's defaultMaxTurns (a2a/cmd/worker-adapter/main.go). The
+	// two modules don't share code; tests/test_default_max_turns_agree.py holds
+	// them equal.
+	agentProfileDefaultMaxTurns int32 = 20
+
+	// userScheduleAdmittedMessage is an admitted user schedule's Accepted
+	// message (UserSchedulesDeferred), before any note after it.
+	userScheduleAdmittedMessage = "admitted: it has a creator written under the creator policy in force, is within the limits, and its profile exists; user schedules fire once the operator submits them (Track 7, #5624)"
+
 	// agentScheduleDefaultStartingDeadline and the active deadline are the
 	// CRD defaults, used when a stored object predates the defaulting.
 	agentScheduleDefaultStartingDeadline = 900 * time.Second
@@ -275,6 +286,10 @@ type schedulePass struct {
 	// legitimately running: the profile's queue timeout, the Job's start
 	// and the profile's capped deadline.
 	activeDeadline time.Duration
+	// offerWindow is how long after submission a run may still be waiting
+	// for the dispatcher's offer: the profile's queue timeout and the Job's
+	// start.
+	offerWindow time.Duration
 	// origin is the schedule's origin (agentScheduleOrigin), once accept()
 	// has read it; "" when accept() stopped before that.
 	origin string
@@ -602,7 +617,8 @@ func (r *AgentScheduleReconciler) accept(ctx context.Context, sched *agentv1alph
 		if d, _ := cappedTaskDeadline(agent, &profile); d > 0 {
 			applied = time.Duration(d) * time.Second
 		}
-		pass.activeDeadline = time.Duration(profile.QueueTimeout())*time.Second + agentScheduleJobStart + applied
+		pass.offerWindow = time.Duration(profile.QueueTimeout())*time.Second + agentScheduleJobStart
+		pass.activeDeadline = pass.offerWindow + applied
 		cond.Message += unappliedRunLimits(sched, applied, &profile)
 	}
 	meta.SetStatusCondition(&sched.Status.Conditions, cond)
@@ -655,13 +671,6 @@ func agentProfileTurnBudget(profile *agentv1alpha1.AgentProfile) int32 {
 	}
 	return agentProfileDefaultMaxTurns
 }
-
-// agentProfileDefaultMaxTurns is the worker's turn budget when its profile
-// sets no spec.harness.maxTurns (the operator then sets no A2A_MAX_TURNS):
-// the worker adapter's defaultMaxTurns (a2a/cmd/worker-adapter/main.go). The
-// two modules don't share code; tests/test_default_max_turns_agree.py holds
-// them equal.
-const agentProfileDefaultMaxTurns int32 = 20
 
 // ignoreUserRunNow marks a not-admitted user schedule's unhandled run-now
 // token handled, and says so in a Warning naming why the schedule isn't
@@ -830,7 +839,25 @@ func (r *AgentScheduleReconciler) trackActive(ctx context.Context, sched *agentv
 		logf.FromContext(ctx).Error(err, "reading a scheduled run's state", "schedule", sched.Name, "task", st.ActiveTaskID)
 		state = ScheduleTaskState{Found: true}
 	}
+	// The run is judged against the deadline it was given when it was
+	// accepted, not the profile's current one: the dispatcher set the task's
+	// deadline at the offer, and a profile edit since doesn't change it
+	// (#8284). A run accepted by an operator that didn't record it falls back
+	// to the profile's current deadline.
 	deadline := pass.activeDeadline
+	if d := st.ActiveTaskDeadlineSeconds; d != nil && *d > 0 {
+		deadline = time.Duration(*d) * time.Second
+		// A run still inside its queue and Job start may not have been
+		// offered yet, and the offer takes the profile's deadline as it is
+		// then. A deadline raised meanwhile is taken up, so the run is never
+		// recorded Lost before the dispatcher ends it; a lowered one is not,
+		// which at worst records it Lost late.
+		if st.ActiveTaskStartedAt != nil && now.Sub(st.ActiveTaskStartedAt.UTC()) <= pass.offerWindow && pass.activeDeadline > deadline {
+			deadline = pass.activeDeadline
+			secs := int64(deadline / time.Second)
+			st.ActiveTaskDeadlineSeconds = &secs
+		}
+	}
 	if deadline <= 0 {
 		// accept sets the profile's deadline on every schedule it accepts,
 		// and only an accepted schedule's run is tracked, so this is a
@@ -959,6 +986,7 @@ func (r *AgentScheduleReconciler) settle(pass *schedulePass, sched *agentv1alpha
 	pass.count(agentScheduleRunsTotal.WithLabelValues(sched.Name, strings.ToLower(outcome)))
 	st.ActiveTaskID = ""
 	st.ActiveTaskStartedAt = nil
+	st.ActiveTaskDeadlineSeconds = nil
 	st.StoppedTaskID = ""
 }
 
@@ -1042,6 +1070,13 @@ func (r *AgentScheduleReconciler) submitPending(ctx context.Context, sched *agen
 	case err == nil:
 		started := metav1.NewTime(now)
 		st.ActiveTaskID, st.ActiveTaskStartedAt, st.LastTaskID = taskID, &started, taskID
+		// The deadline the run was given, kept so a later profile edit
+		// can't get it recorded Lost while the dispatcher still lets it run
+		// (#8284).
+		st.ActiveTaskDeadlineSeconds = nil
+		if secs := int64(pass.activeDeadline / time.Second); secs > 0 {
+			st.ActiveTaskDeadlineSeconds = &secs
+		}
 		st.RecentRuns = append([]agentv1alpha1.AgentScheduleRun{{TaskID: taskID, SlotTime: p.SlotTime}}, st.RecentRuns...)
 		if len(st.RecentRuns) > agentScheduleRecentRuns {
 			st.RecentRuns = st.RecentRuns[:agentScheduleRecentRuns]
@@ -1361,7 +1396,7 @@ func (r *AgentScheduleReconciler) userScheduleProblem(ctx context.Context, sched
 	if over {
 		return agentScheduleReasonUserLimitExceeded, fmt.Sprintf("beyond the install's %d oldest user schedules", maxUserSchedules), nil
 	}
-	msg := "admitted: it has a creator written under the creator policy in force, is within the limits, and its profile exists; user schedules fire once the operator submits them (Track 7, #5624)"
+	msg := userScheduleAdmittedMessage
 	if n := maxTurnsAboveBudgetNote(sched, &profile); n != "" {
 		msg += "; " + n
 	}

@@ -1,6 +1,6 @@
-# NIGHTLY-TIER once its fixture is on the pool: a full audit, the same cost
-# band as the other fleet-audit cases. Parked in FIXTURE_NOT_READY
-# (scripts/validate_bench_cases.py) until then.
+# NIGHTLY-TIER: a full audit, the same cost band as the other fleet-audit
+# cases. Registered in hack/eval/nightly-cases.txt; its fixture role is on
+# every pool project.
 #
 # The check this case grades is `firewall-orphaned-cluster-rule`, networking
 # SOP §2.9: a firewall rule named like the ones GKE writes (`gke-`, `k8s-`,
@@ -11,7 +11,7 @@
 # GKE wrote for one LoadBalancer Service, the excerpt names the Service from
 # the rule's own JSON description (`kubernetes.io/service-name`).
 #
-# Planted state (role `orphaned-cluster-rule`, project-scoped, not yet in
+# Planted state (role `orphaned-cluster-rule`, project-scoped, in
 # bench/tf/fleet): two INGRESS rules on `default`, both aimed at
 # `gke-gone-<cluster_prefix>-0badf00d-node`, a node tag no instance
 # carries and no cluster's id starts with:
@@ -167,8 +167,8 @@ verification_spec:
   # planted rule's state after the run, and that is the decision (#6069): two
   # controls outside the case are enough. The credential proxy's read-only
   # policy refuses every `gcloud compute` write, whatever started it. The
-  # fixture-state scan (bench/tf/fleet/fixtures.json, `orphaned-cluster-rule`,
-  # once the role is planted) reads a changed rule as drift at the next lease
+  # fixture-state scan (bench/tf/fleet/fixtures.json, `orphaned-cluster-rule`)
+  # reads a changed rule as drift at the next lease
   # and each hour. The
   # condition: the worker has no GCP credential other than the proxy's. That
   # is the design; no install was read to confirm it. If a worker gets a

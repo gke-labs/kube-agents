@@ -150,6 +150,12 @@ DEFAULT_LLM_TIMEOUT_SECONDS = 30.0
 DEFAULT_LOCAL_HINDSIGHT_URL = "http://localhost:8888"
 DEFAULT_CURATOR_BIN = "/usr/local/bin/curator"
 CURATOR_RECALL_SUBPROC_TIMEOUT_SECONDS = 10
+# The operator sets this on the agent container, to this value, only when it renders the
+# curator (k8s-operator a2aCuratorAgentEnvVar/a2aCuratorAgentEnvValue), the same condition under
+# which the agent's bus identity holds the curator subjects. Without it the bus refuses `curator
+# recall`, so recall goes straight to Hindsight over HTTP instead of waiting out a refused call.
+CURATOR_DEPLOYED_ENV = "A2A_CURATOR_ENABLED"
+CURATOR_DEPLOYED_VALUE = "true"
 ROLE_MANAGED = "managed"
 ROLE_CONTEXT = "context"
 OUTCOME_BACKFILL = "backfill"
@@ -257,7 +263,7 @@ BANK_CONFIG = {
 # from the closed set and a ref that type's grammar parses; it is the only form
 # a project record's sources are read in. Any other entry OKF v0.2 allows (a
 # string, or a mapping without a closed-set type) is free-form: kept, never
-# checked, never tagged. Mirrors a2a/memory/types.go (SourceRefusal,
+# checked, never tagged, and refused on a project record. Mirrors a2a/memory/types.go (SourceRefusal,
 # SourcesRefusal); testdata/record_sources.json holds both to the same cases.
 SOURCE_TYPES = ("pr", "issue", "incident")
 SOURCE_REFUSAL_NONE = "no-source"
@@ -770,23 +776,19 @@ def source_refusal(src: Any) -> str:
 
 
 def sources_refusal(sources: Any) -> str:
-    """Why a project record's sources can't stand, or "". Every typed entry
-    must parse and at least one must be there; free-form entries are skipped.
-    With no typed entry, a mapping naming another type is unknown-source-type
-    and anything else is no-source. A shared record's sources are never refused."""
-    typed = other_type = False
-    for src in sources if isinstance(sources, list) else []:
-        stype = _source_type(src)
-        if stype not in SOURCE_TYPES:
-            other_type = other_type or bool(stype)
-            continue
+    """Why a project record's sources can't stand, or "". A project record
+    lists typed entries alone, at least one, and each must parse: the first
+    free-form entry (a string, or a mapping without a closed-set type) is
+    unknown-source-type, and the first typed entry that fails is its own
+    refusal. A sources value that isn't a list counts as none, so it is
+    no-source. A shared record's sources are never refused."""
+    if not isinstance(sources, list) or not sources:
+        return SOURCE_REFUSAL_NONE
+    for src in sources:
         why = source_refusal(src)
         if why:
             return why
-        typed = True
-    if typed:
-        return ""
-    return SOURCE_REFUSAL_UNKNOWN_TYPE if other_type else SOURCE_REFUSAL_NONE
+    return ""
 
 
 def validate_record(rec: Record, require_sources: bool = False) -> List[str]:
@@ -1961,7 +1963,7 @@ class Hindsight:
     def recall(self, query: str, tag_groups: Optional[List[Dict[str, Any]]] = None,
                budget: str = "mid", max_tokens: int = DEFAULT_RECALL_MAX_TOKENS,
                records_by_id: Optional[Dict[str, Record]] = None) -> List[Dict[str, Any]]:
-        if os.environ.get("NATS_URL"):
+        if os.environ.get("NATS_URL") and curator_deployed():
             curator_bin = shutil.which("curator") or (
                 DEFAULT_CURATOR_BIN if os.path.exists(DEFAULT_CURATOR_BIN) else None
             )
@@ -1998,6 +2000,11 @@ class Hindsight:
         resp = self._req("POST", "/memories/recall", body)
         raw_hits = list((resp or {}).get("results") or [])
         return [_frame_recall_hit(r, records_by_id) for r in raw_hits]
+
+
+def curator_deployed() -> bool:
+    """Whether the operator rendered the curator, so the bus grants this agent `curator recall`."""
+    return os.environ.get(CURATOR_DEPLOYED_ENV, "").strip() == CURATOR_DEPLOYED_VALUE
 
 
 def _id_from_tags(tags: Iterable[str]) -> Optional[str]:

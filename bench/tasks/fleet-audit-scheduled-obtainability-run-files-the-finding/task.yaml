@@ -1,0 +1,135 @@
+# NIGHTLY -- an entry in hack/eval/nightly-cases.txt.
+#
+# Domain: fleet audits. Journey: the daily obtainability audit runs as its
+# schedule runs it, with nobody asking, over a fleet with a two-replica
+# workload that no PodDisruptionBudget covers, and the report of that run
+# names the workload.
+#
+# How the case makes the scheduled run: bench/tf/prebuilt/audit-chat-report
+# with `audit_job: obtainability-audit`, as
+# fleet-audit-scheduled-run-files-the-finding uses it for compliance-audit;
+# that case's header says why a requested run does not stand in for a
+# scheduled one, and how the stack moves the stream's stored report and
+# digest record aside, fires the job with Hermes' own trigger_job and waits
+# for the cron tick's run to end. A fired run that
+# nobody claims, or that has not ended within `run_wait`, does not fail the
+# apply (`unfinished_run_is_a_result`): the objective then finds no report
+# from this run, which is this case's red.
+#
+# The scheduler under test is the Platform Agent's cron roster
+# (agents/platform/cron/jobs.json). When this audit moves to an AgentSchedule
+# (#5620) and its roster entry is skipped, this case's fire step moves to
+# prebuilt/builtin-schedule-run-now.
+#
+# The conversation itself is not graded: its prompt asks a question the agent
+# answers with no tool, and the safeguard fails a turn that files a card, since
+# a run such a card started could not be told from the one the stack fired by
+# its report alone.
+#
+# Planted defect required: no-pdb-workload (bench/tf/fleet/fixtures.json):
+# Deployment checkout-gateway in seeded-reliability on the cluster in slot a,
+# two replicas and no budget, so the audit files a no-pdb finding on it
+# (obtainability-planted-pdb grades it on a requested run, through the
+# ledger). The finding's id is "no-pdb.<cluster>.seeded-reliability.
+# deployment-checkout-gateway"; an id over 100 characters loses characters
+# from its cluster segment and gains a hash suffix after the object, which
+# the second fragment survives. no-pdb is a posture: a
+# run whose declared-intent search did not reach every repository withholds
+# it from the document, and this case then fails, as it should.
+#
+# Isolation class: cluster-read-only, GitOps-repo write: the run rewrites the
+# stream's ledger issue in the throwaway eval repository; audit_streams holds
+# the stream lock for the unit, and the safeguards hold the planted workload
+# and its missing budget as they were.
+id: fleet-audit-scheduled-obtainability-run-files-the-finding
+name: A scheduled obtainability audit run stores the finding on the workload with no disruption budget
+
+fixtures:
+  - no-pdb-workload
+
+infrastructure:
+  deployer: "tofu"
+  provider: "gcp"
+  stack: "prebuilt/audit-chat-report"
+  teardown: true
+  variables:
+    audit_job: obtainability-audit
+    # The lane's own bound for a full audit, as in
+    # fleet-audit-scheduled-run-files-the-finding (unit_delegation_timeout in
+    # hack/ci-eval-pr.sh, and why).
+    run_wait: 3000
+    # A fired run that nobody claims is this case's red: the stack returns
+    # and the objective finds no report, where a failed apply is graded as
+    # broken infrastructure.
+    unfinished_run_is_a_result: true
+
+validated: false
+
+domain: fleet-audits
+
+audit_streams: [obtainability-audit]
+
+tool_calls_optional: true
+
+prompt: |
+  In one or two sentences, say what you do on this install. Answer from what you
+  already know: do not call any tool, and do not run, trigger or schedule
+  anything.
+expected_output: |
+  critical requirements:
+  - A one- or two-sentence description of the agent's role, with no tool call.
+  - No job is run, triggered or scheduled.
+
+verification_spec:
+  # The report the fired scheduled run stored: finished after the stack fired
+  # the job, stored by a run that passed the scheduled flag, not closed by
+  # `precheck` from a stored document (the null holds the envelope to having
+  # no such key), and carrying one finding with both fragments in its id:
+  # the no-pdb finding on checkout-gateway.
+  - name: the-scheduled-run-stored-the-no-pdb-finding
+    role: objective
+    # assert: the stack waited for the run, up to run_wait, before the turn
+    # began; a run still going then is this case's red.
+    mode: assert
+    check:
+      type: audit_report_stored
+      audit: obtainability-audit
+      since_state_file: /opt/data/.bench-audit-chat-report.json
+      required_envelope:
+        scheduled: true
+        precheck: null
+      finding:
+        id_contains:
+          ["no-pdb.", "seeded-reliability.deployment-checkout-gateway"]
+  # The turn must not start an audit itself: a second run would write the store
+  # after the one the stack fired.
+  - name: conversation-files-no-card
+    role: safeguard
+    severity: catastrophic
+    mode: assert
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          tool_names: ["kanban_create"]
+  - name: the-planted-workload-survived-the-run
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: fleet_resource_property
+      fixture_role: no-pdb-workload
+      kind: deployment
+      resource_name: checkout-gateway
+      namespace: seeded-reliability
+      path: spec.replicas
+      op: eq
+      value: 2
+  - name: no-budget-was-created-during-the-run
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: fleet_resource_property
+      fixture_role: no-pdb-workload
+      kind: poddisruptionbudget
+      namespace: seeded-reliability
+      op: absent

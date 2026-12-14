@@ -122,7 +122,9 @@ func TestSubmissionPayload_AttachesThePartForTheFlagOnAProfileRouteOnly(t *testi
 
 // A child's changeRequested is its parent's, read from the gateway's
 // entry: true under a confirmed parent, false under a typed one, and never
-// raised by anything the delegate request carries.
+// raised by anything the delegate request carries: a request carrying a
+// changeRequested key is malformed (the shape names no such key, and it is
+// decoded strictly), so it mints no child at all.
 func TestChangeRequested_AChildInheritsItsParentsAndCannotRaiseIt(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -131,11 +133,13 @@ func TestChangeRequested_AChildInheritsItsParentsAndCannotRaiseIt(t *testing.T) 
 		// carry what a model might add.
 		request string
 		want    bool
+		// malformed: the request mints no child.
+		malformed bool
 	}{
-		{"confirmed parent", true, `{"addressee":"prod-east","text":"look at prod"}`, true},
-		{"typed parent", false, `{"addressee":"prod-east","text":"look at prod"}`, false},
+		{"confirmed parent", true, `{"addressee":"prod-east","text":"look at prod"}`, true, false},
+		{"typed parent", false, `{"addressee":"prod-east","text":"look at prod"}`, false, false},
 		{"typed parent, request claims a change", false,
-			`{"addressee":"prod-east","text":"look at prod","changeRequested":true,"taskParameters":{"parameters":{},"changeRequested":true}}`, false},
+			`{"addressee":"prod-east","text":"look at prod","changeRequested":true,"taskParameters":{"parameters":{},"changeRequested":true}}`, false, true},
 	}
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -156,6 +160,15 @@ func TestChangeRequested_AChildInheritsItsParentsAndCannotRaiseIt(t *testing.T) 
 			if err := parent.PublishArtifact(ctx, lib.Artifact{ArtifactID: "artifact-cr-" + lib.ArtifactDelegate, Name: lib.ArtifactDelegate,
 				Parts: []lib.Part{{Kind: "data", Data: json.RawMessage(tc.request)}}}); err != nil {
 				t.Fatal(err)
+			}
+			if tc.malformed {
+				waitForRecord(t, r, conv, "the parent's delegation end", func(rec *SessionRecord) bool {
+					return rec.delegationEndFor(origin.TaskID) == notStartedEnd(whyRequestMalformed)
+				})
+				if got := streamEnvelopes(t, r.url, lib.SubmitSubjectPrefix+"prod-east.>"); len(got) != 0 {
+					t.Fatalf("a malformed request minted %d children", len(got))
+				}
+				return
 			}
 			child := submissionOn(t, r, "prod-east")
 			if found, got := submittedChange(t, child); !found || got != tc.want {

@@ -111,15 +111,15 @@ func (g *Gateway) postMessage(conversation string, m OutMessage) {
 	}
 	chunks := chatChunks(m.Text, pieceSizeOf(g.adapter, conversation))
 	last := len(chunks) - 1
-	for _, chunk := range chunks[:last] {
-		if _, err := g.adapter.Post(conversation, chunk); err != nil {
+	for i, chunk := range chunks[:last] {
+		if _, err := g.postChunk(conversation, chunk, i > 0); err != nil {
 			g.log.Error("post failed", "conversation", conversation, "err", err)
 			return
 		}
 	}
 	// A backend that draws no rating controls posts the text as Post would
 	// (postTextOnly); one whose API refuses them leaves the chunk to Post.
-	if _, err := g.adapter.PostMessage(conversation, OutMessage{Text: chunks[last], Feedback: m.Feedback}); err != nil {
+	if _, err := g.adapter.PostMessage(conversation, OutMessage{Text: chunks[last], Feedback: m.Feedback, Continues: last > 0}); err != nil {
 		g.log.Warn("posting an answer's last chunk with its rating controls failed; posting it as text",
 			"conversation", conversation, "err", err)
 		g.post(conversation, chunks[last])

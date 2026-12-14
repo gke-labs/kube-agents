@@ -29,6 +29,7 @@ import (
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 	"github.com/gke-labs/kube-agents/k8s-operator/internal/memlimit"
@@ -256,7 +257,7 @@ func buildKubeProxyDeploymentWithGateEnv(agent *agentv1alpha1.PlatformAgent, otl
 		}
 	}
 	if scopedSAPoolEnabled(agent) {
-		if policyHash, err := getConfigMapHash(buildCredentialProxyPolicyConfigMap(agent)); err == nil && policyHash != "" {
+		if policyHash, err := getConfigMapHash(kubeProxyPolicyView(buildCredentialProxyPolicyConfigMap(agent))); err == nil && policyHash != "" {
 			if podAnnotations == nil {
 				podAnnotations = make(map[string]string)
 			}
@@ -574,6 +575,20 @@ func buildKubeProxyNetworkPolicy(agent *agentv1alpha1.PlatformAgent) *networking
 	return np
 }
 
+// kubeProxyNetworkPolicyWithOperatorPeer is kube-proxy's policy as
+// buildKubeProxyNetworkPolicy renders it, plus the operator-peer rule on the
+// metrics port, so the operator can read each replica's loaded profile map
+// generation (kubeagents_kube_proxy_profile_gate_info) from its pod IP, as it
+// already reads the broker's. The rule goes last: withKubeProxyProfilePeer
+// widens rule 0, the proxy port, and nothing may widen this one.
+func kubeProxyNetworkPolicyWithOperatorPeer(agent *agentv1alpha1.PlatformAgent, operatorNamespace string) *networkingv1.NetworkPolicy {
+	np := buildKubeProxyNetworkPolicy(agent)
+	if rule, ok := operatorMetricsIngressRule(operatorNamespace, kubeProxyMetricsPort); ok {
+		np.Spec.Ingress = append(np.Spec.Ingress, rule)
+	}
+	return np
+}
+
 func generateKubeProxyTLSBundle(serviceName, namespace string) (caPEM, certPEM, keyPEM []byte, err error) {
 	now := time.Now().Add(-kubeProxyTLSClockSkew)
 	notAfter := now.Add(kubeProxyTLSValidity)
@@ -811,7 +826,7 @@ func (r *PlatformAgentReconciler) reconcileKubeProxy(ctx context.Context, agent 
 		buildKubeProxyService(agent),
 		buildKubeProxyDeploymentWithGateEnv(agent, otlpEndpoint, otlpDisabled, tlsHash, gateEnv),
 		buildKubeProxyPDB(agent),
-		withKubeProxyProfilePeer(buildKubeProxyNetworkPolicy(agent), agent, admitProfiles),
+		withKubeProxyProfilePeer(kubeProxyNetworkPolicyWithOperatorPeer(agent, r.OperatorNamespace), agent, admitProfiles),
 	}
 	for _, obj := range objs {
 		if err := ctrl.SetControllerReference(agent, obj, r.Scheme); err != nil {
@@ -830,5 +845,18 @@ func (r *PlatformAgentReconciler) reconcileKubeProxy(ctx context.Context, agent 
 	// Read back only where the answer is used: with a gate, behind the
 	// fence, with the profile namespace's objects applied.
 	state.rolledOut = state.gate.enabled() && state.fenced && state.objects && r.kubeProxyGateRolledOut(ctx, agent)
+	// And every replica holds the map the pass wrote, by its own report or,
+	// where it can't report, by the rollout (kubeProxyHoldsProfileMap): a
+	// replica on an older map would refuse a newly bound profile's worker.
+	if state.rolledOut && state.read {
+		held, err := r.kubeProxyHoldsProfileMap(ctx, agent, profileRead, time.Now())
+		if err != nil {
+			logf.FromContext(ctx).Info("kube-proxy's loaded profile map could not be read; the workers' kube-proxy route is kept as it is",
+				"name", agent.Name, "namespace", agent.Namespace, "error", err.Error())
+		} else {
+			state.mapHeld = &held
+		}
+		state.rolledOut = err == nil && held.holds
+	}
 	return state, nil
 }

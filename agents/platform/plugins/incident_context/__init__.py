@@ -34,8 +34,9 @@ _LEADING_MENTION_RE = re.compile(r"^<@[UWB][A-Z0-9]+>\s*")
 # loaded by file path): struck-through text and inline markup dropped, then any
 # lead of mentions, a blockquote, emoji codes, punctuation or a yes/ok/please,
 # then `apply`, `apply Option B` or `apply B` ending the reply or ending in a
-# courtesy, or followed by `:` and the option's text as a Slack option button's
-# value is (slack_ux_incident.OPTION_REPLY / SINGLE_REPLY). Group 1 is the text
+# courtesy, or followed by `:` and the option's text, as a person may type it
+# and as the alert's text fallback offers it (slack_ux_incident.OFFER). A click
+# sends the reply alone (OPTION_REPLY / SINGLE_REPLY). Group 1 is the text
 # after a colon; it counts only as an option of this report (_is_apply), as
 # slack_ux_clicks._typed_apply counts it only as the alert's own button text.
 _APPLY_STRUCK = re.compile(r"(?<![\w~])~(?=\S)[^~\n]+?(?<=\S)~(?![\w~])")

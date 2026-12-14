@@ -170,6 +170,7 @@ HARNESS_WRITTEN_ENTRIES = frozenset(
         burst_reads.ENTRY,
         planted_report.PLANTED_ENTRY,
         planted_report.REPLY_ENTRY,
+        planted_report.RESTARTED_ENTRY,
         worker_trajectory.GAP_ENTRY,
         worker_trajectory.NO_WORKER_CALLS_ENTRY,
         inject_transport.ROUTE_ENTRY,

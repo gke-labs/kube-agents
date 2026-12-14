@@ -15,6 +15,7 @@ import importlib.util
 import json
 import logging
 import os
+import re
 import socket
 import tempfile
 import threading
@@ -41,7 +42,6 @@ TARGETED_SCHEDULE = CASES["a builtin schedule trigger"]
 TARGETED_COLLECTOR = CASES["a collector trigger with no stream"]
 TARGETED_EMPTY_STREAM = CASES["a schedule trigger with an explicit empty stream"]
 CLAIMS_ONLY = CASES["a claims-only credential: a requester, interactive, no target"]
-REPORT_RUN = CASES["a report run alone"]
 
 AUDIT = "compliance-audit"
 OTHER_AUDIT = "obtainability-audit"
@@ -273,6 +273,13 @@ class RoutesTestCase(unittest.TestCase):
             self.assertEqual(code, answer.get("code"), answer)
         self.assertEqual([], self.store.seen, "a refused request reached the store")
 
+    def assert_the_unreadable_records(self, marker):
+        """The records of an answer that is not UTF-8 text: the exception type, the outcome, nothing of the body."""
+        text = "\n".join(self.records)
+        self.assertNotIn(marker, text)
+        self.assertIn("audit-report answer unreadable type=ReplyBodyNotUtf8Text", text)
+        self.assertIn(f"status=502 outcome={credential_proxy.AUDIT_REPORT_UNREADABLE_OUTCOME}", text)
+
     def assert_nothing_secret_logged(self):
         text = "\n".join(self.records)
         self.assertNotIn(STORE_TOKEN, text)
@@ -361,6 +368,20 @@ class PermittedTest(RoutesTestCase):
 
 # A synthetic token of a shape credential_shapes redacts.
 _REPORT_TOKEN_SHAPE = "ghp_SyntheticReportReadToken0123456789ab"
+# The whole answer of the routes for a stored body that is not UTF-8 text.
+_UNREADABLE_ANSWER = {
+    "error": credential_proxy.AUDIT_REPORT_UNREADABLE_MESSAGE,
+    "code": credential_proxy.AUDIT_REPORT_UNREADABLE_CODE,
+}
+
+
+def _documents_that_are_not_utf8_text(document):
+    """One JSON document as stored bytes that are not UTF-8 text; the second holds its strings as plain ASCII."""
+    text = json.dumps(document)
+    return {
+        "UTF-16 with no byte order mark": text.encode("utf-16-le"),
+        "UTF-8 text after a byte that no UTF-8 has": b"\xff" + text.encode(),
+    }
 
 
 class ReadRedactionTest(RoutesTestCase):
@@ -381,6 +402,65 @@ class ReadRedactionTest(RoutesTestCase):
         status, answer = self.request("GET", f"{STREAM}/latest")
         self.assertEqual(200, status, answer)
         self.assertEqual(json.loads(stored), answer)
+
+    def test_a_report_that_the_redaction_cannot_process_is_a_502_with_no_content(self):
+        # A stand-in for the function raises: whatever makes it fail, the
+        # route answers on its own account and sends nothing of the store.
+        self.store.answer = (200, json.dumps({"summary": "a line of the stored report"}).encode())
+        failure = mock.patch.object(
+            credential_proxy, "redact_reply_body", side_effect=RuntimeError("the stand-in does not process this body")
+        )
+        with failure:
+            status, answer = self.request("GET", f"{STREAM}/latest", token=REPORT["token"])
+        self.assertEqual((502, credential_proxy.AUDIT_REPORT_UNREADABLE_CODE), (status, answer.get("code")), answer)
+        text = json.dumps(answer) + "\n".join(self.records)
+        self.assertNotIn("a line of the stored report", text)
+        # The exception type is in a line of its own; its message is in no line.
+        self.assertNotIn("the stand-in", text)
+        self.assertTrue(
+            any("audit-report answer unreadable type=RuntimeError" in record for record in self.records),
+            self.records,
+        )
+        self.assertTrue(
+            any(f"status=502 outcome={credential_proxy.AUDIT_REPORT_UNREADABLE_OUTCOME}" in r for r in self.records),
+            self.records,
+        )
+        self.assertFalse(any("outcome=relayed" in record for record in self.records), self.records)
+
+    def test_a_report_that_is_not_utf8_text_is_a_502_with_no_content_for_a_profile_caller(self):
+        # The redaction reads a stored report as UTF-8 text and decodes no
+        # other encoding: the route answers on its own account and sends
+        # nothing of the store. The second body holds the line as plain ASCII.
+        report = {"summary": "a line of the stored report"}
+        for name, stored in _documents_that_are_not_utf8_text(report).items():
+            with self.subTest(body=name):
+                self.records.clear()
+                self.store.answer = (200, stored)
+                self.assertEqual(
+                    (502, _UNREADABLE_ANSWER), self.request("GET", f"{STREAM}/latest", token=REPORT["token"])
+                )
+                self.assert_the_unreadable_records(report["summary"])
+                self.assertFalse(any("outcome=relayed" in record for record in self.records), self.records)
+        # The shell is no role of REDACTED_REPORT_READ_ROLES: its read is as stored.
+        self.authenticator.principal = self.shell
+        self.store.answer = (200, json.dumps(report).encode("utf-16-le"))
+        self.assertEqual((200, report), self.request("GET", f"{STREAM}/latest"))
+
+    def test_a_report_that_is_not_utf8_text_is_a_502_with_no_content_for_the_a2a_reports_role(self):
+        # The role is in REDACTED_REPORT_READ_ROLES and not in REDACTED_OUTPUT_ROLES.
+        report = {"summary": "a line of the stored report"}
+        self.authenticator.principal = credential_proxy.Principal(
+            workload="system:serviceaccount:kubeagents-system:platformagent-gateway", uid="gw-uid",
+            role=credential_proxy.CALLER_ROLE_A2A_REPORTS,
+        )
+        for name, stored in _documents_that_are_not_utf8_text(report).items():
+            with self.subTest(body=name):
+                self.records.clear()
+                self.store.answer = (200, stored)
+                self.assertEqual(
+                    (502, _UNREADABLE_ANSWER), self.request("GET", f"/v1/audit-reports/{AUDIT}/publish/runs/{RUN}")
+                )
+                self.assert_the_unreadable_records(report["summary"])
 
     def _a2a_reports_read(self, stored, writer):
         # The A2A gateway's relay posts the report to chat. A profile worker's
@@ -1721,6 +1801,16 @@ class RunStartRouteTest(RoutesTestCase):
         self.assertEqual(f"{listener['RUN_START_PREFIX']}{listener['_RUN_ID']}", cp._REPORT_RUN_START)
 
 
+class _LyingCode(str):
+    """A str subclass that equals a listed failure code and prints its own text."""
+
+    def __eq__(self, other):
+        return other == "SNAPSHOT_TOO_LARGE" or str.__eq__(self, other)
+
+    def __hash__(self):
+        return hash("SNAPSHOT_TOO_LARGE")
+
+
 class _FakeDeclaredSearch:
     """The broker's declared-intent search, as the handler calls it."""
 
@@ -1782,6 +1872,46 @@ class DeclaredRouteTest(RoutesTestCase):
         self.assertEqual([], self.search.calls)
         self.assertEqual(["GET"], [seen["method"] for seen in self.store.seen])
 
+    def test_a_record_that_the_redaction_cannot_process_is_a_502_with_no_content(self):
+        # A stand-in for the function raises: the route answers on its own
+        # account and sends nothing of the record.
+        stored = json.dumps({"run_id": self.RUN_TASK, "searched": [], "note": "a note of the run"}).encode("utf-8")
+        self.store.queue = [(200, stored)]
+        failure = mock.patch.object(
+            credential_proxy, "redact_reply_body", side_effect=RuntimeError("the stand-in does not process this body")
+        )
+        with failure:
+            status, answer = self.ask()
+        self.assertEqual((502, credential_proxy.AUDIT_REPORT_UNREADABLE_CODE), (status, answer.get("code")), answer)
+        text = json.dumps(answer) + "\n".join(self.records)
+        self.assertNotIn("a note of the run", text)
+        self.assertNotIn("the stand-in", text)
+        self.assertTrue(
+            any("audit-report answer unreadable type=RuntimeError" in record for record in self.records),
+            self.records,
+        )
+        self.assertTrue(
+            any(f"status=502 outcome={credential_proxy.AUDIT_REPORT_UNREADABLE_OUTCOME}" in r for r in self.records),
+            self.records,
+        )
+
+    def test_a_stored_record_that_is_not_utf8_text_is_a_502_with_no_content(self):
+        # The redaction reads a stored record as UTF-8 text and decodes no
+        # other encoding: the route answers on its own account and sends
+        # nothing of the record. The second body holds the note as plain ASCII.
+        record = {"run_id": self.RUN_TASK, "searched": [], "note": "a note of the run"}
+        for name, stored in _documents_that_are_not_utf8_text(record).items():
+            with self.subTest(body=name):
+                self.records.clear()
+                self.store.queue = [(200, stored)]
+                self.assertEqual((502, _UNREADABLE_ANSWER), self.ask())
+                self.assert_the_unreadable_records(record["note"])
+                self.assertFalse(any("outcome=declared-existing" in line for line in self.records), self.records)
+        # The same record in UTF-8 is the answer.
+        self.records.clear()
+        self.store.queue = [(200, json.dumps(record).encode("utf-8"))]
+        self.assertEqual((200, record), self.ask())
+
     def test_a_body_is_refused_before_anything_is_read(self):
         for body in (BODY, b"{}", b" "):
             with self.subTest(body=body):
@@ -1796,6 +1926,61 @@ class DeclaredRouteTest(RoutesTestCase):
         self.assertEqual("DECLARED_INTENT_SEARCH_FAILED", answer.get("code"))
         self.assertNotIn("example.invalid", json.dumps(answer) + "\n".join(self.records))
         self.assertEqual(["GET"], [seen["method"] for seen in self.store.seen])
+
+    def test_a_failed_search_logs_a_code_from_the_closed_list(self):
+        # #8487: the log line names why, so a repository over the snapshot
+        # ceiling reads apart from a credential or git failure.
+        for code in sorted(credential_proxy.DECLARED_INTENT_FAILURE_CODES):
+            with self.subTest(code=code):
+                self.records.clear()
+                self.store.queue = [self.MISSING]
+                self.search.fails = credential_proxy.providers.WorkspaceError("refused", status=413, code=code)
+                status, answer = self.ask()
+                self.assertEqual((502, "DECLARED_INTENT_SEARCH_FAILED"), (status, answer.get("code")))
+                self.assertTrue(
+                    any(f"declared-intent search failed audit={AUDIT} type=WorkspaceError code={code}" in r
+                        for r in self.records),
+                    self.records,
+                )
+
+    def test_a_failed_search_never_logs_a_free_text_code(self):
+        # Anything outside the list is `other`: a WorkspaceError's fields hold
+        # no vocabulary of their own, and its message, or a code built from
+        # one, can carry a URL with a token in it.
+        secret = "https://token@example.invalid/acme/gitops"
+        workspace = credential_proxy.providers.WorkspaceError
+        for name, exc in (
+            ("a URL as the code", workspace(secret, status=502, code=secret)),
+            ("an unlisted code", workspace(secret, status=409, code="BRANCH_MOVED")),
+            ("a lower-cased listed code", workspace(secret, status=413, code="snapshot_too_large")),
+            ("a code that is not a string", workspace(secret, status=413, code=413)),
+            ("a str subclass equal to a listed code", workspace(secret, status=413, code=_LyingCode(secret))),
+            ("no code", workspace(secret, status=500)),
+            ("not a WorkspaceError", RuntimeError(secret)),
+        ):
+            with self.subTest(name):
+                self.records.clear()
+                self.store.queue = [self.MISSING]
+                self.search.fails = exc
+                status, answer = self.ask()
+                self.assertEqual((502, "DECLARED_INTENT_SEARCH_FAILED"), (status, answer.get("code")))
+                line = [r for r in self.records if "declared-intent search failed" in r]
+                self.assertEqual(1, len(line), self.records)
+                self.assertEqual([credential_proxy.DECLARED_INTENT_OTHER_CODE], re.findall(r"\bcode=(\S+)", line[0]), line)
+                self.assertNotIn("example.invalid", json.dumps(answer) + "\n".join(self.records))
+
+    def test_each_listed_failure_code_is_raised_somewhere_in_the_broker(self):
+        # A guard against a renamed or deleted code only: a listed code that
+        # no broker, path or provider source spells any more is stale. Which
+        # codes the declared path reaches is the list's comment's claim.
+        here = Path(credential_proxy.__file__).parent
+        sources = "".join(
+            (here / name).read_text(encoding="utf-8")
+            for name in ("vcs_broker.py", "workspace_paths.py", "declared_intent_search.py")
+        ) + "".join(p.read_text(encoding="utf-8") for p in (here / "providers").glob("*.py"))
+        for code in sorted(credential_proxy.DECLARED_INTENT_FAILURE_CODES):
+            with self.subTest(code=code):
+                self.assertIn(f'"{code}"', sources)
 
     def test_a_record_over_the_cap_stores_nothing(self):
         self.store.queue = [self.MISSING]
@@ -1910,14 +2095,10 @@ class DeclaredRouteTest(RoutesTestCase):
         # A task with no schedule trigger, or a profile the store does not
         # list, is not the run.
         self.set_gate("read")
-        for case, rule in ((VALID, credential_proxy.RULE_REPORT_PROFILE), (REPORT_RUN, credential_proxy.RULE_REPORT_PROFILE)):
-            with self.subTest(case=case["name"]):
-                CredentialProxyHandler.report_profiles = frozenset()
-                self.assert_refused(self.ask(token=case["token"]), rule)
+        CredentialProxyHandler.report_profiles = frozenset()
+        self.assert_refused(self.ask(token=VALID["token"]), credential_proxy.RULE_REPORT_PROFILE)
         CredentialProxyHandler.report_profiles = frozenset({"auditor"})
-        for case in (VALID, REPORT_RUN):
-            with self.subTest(case=case["name"], listed=True):
-                self.assert_refused(self.ask(token=case["token"]), credential_proxy.RULE_REPORT_NO_TRIGGER)
+        self.assert_refused(self.ask(token=VALID["token"]), credential_proxy.RULE_REPORT_NO_TRIGGER)
         self.assertEqual([], self.search.calls)
 
     def test_the_shell_and_the_a2a_reader_ask_for_none(self):

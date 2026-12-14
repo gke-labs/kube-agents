@@ -142,6 +142,56 @@ func TestTheWaitingNoticeSkipsDoorsAndStartedChildren(t *testing.T) {
 	}
 }
 
+// A child whose line shows the dispatcher's hold notice keeps it: the waiting
+// notice says less (that it hasn't started, not why) and would replace it
+// (#4362).
+func TestTheWaitingNoticeLeavesAHoldNoticeInPlace(t *testing.T) {
+	t.Parallel()
+	r := startRig(t)
+	ctx := context.Background()
+	seedWaitingChild(t, r, "discord:g1/held", "task-held", "msg-held", "read", "discord", waitingNoticeAfter+10*time.Second)
+	r.g.mu.Lock()
+	r.g.relays["task-held"].holdNoticeShown = true
+	r.g.mu.Unlock()
+	r.g.reapOnce(ctx)
+	if got := waitingEdits(r.adapter, "msg-held"); len(got) != 0 {
+		t.Fatalf("the waiting notice replaced the hold notice: %q", got)
+	}
+}
+
+// A held child whose line shows the hold notice is still closed in place at
+// the grace, as a waiting line is: no ⏳ left, and no never-started notice
+// posted beside it with the task's id (#4362).
+func TestTheGraceClosesAHoldNoticeLineInPlace(t *testing.T) {
+	t.Parallel()
+	r := startRig(t)
+	ctx := context.Background()
+	seedWaitingChild(t, r, "discord:g1/held-grace", "task-held-grace", "msg-held-grace", "read", "discord", waitingNoticeAfter+10*time.Second)
+	r.g.mu.Lock()
+	r.g.relays["task-held-grace"].holdNoticeShown = true
+	r.g.mu.Unlock()
+	r.g.reapOnce(ctx) // the waiting pass: leaves the line, records it
+	if got := waitingEdits(r.adapter, "msg-held-grace"); len(got) != 0 {
+		t.Fatalf("the waiting notice replaced the hold notice: %q", got)
+	}
+	rec, _ := r.g.reg.Get(ctx, "discord:g1/held-grace")
+	if rec.ActiveTask.WaitingNoticeAt.IsZero() {
+		t.Fatal("the held line wasn't recorded, so the grace can't close it in place")
+	}
+	rec.ActiveTask.SubmittedAt = time.Now().Add(-(defaultFirstEventGrace + time.Minute))
+	if err := r.g.reg.Put(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	r.g.reapOnce(ctx) // the grace
+	edits := r.adapter.editsOf("msg-held-grace")
+	if len(edits) == 0 || !strings.Contains(edits[len(edits)-1], "**didn't start**") || strings.Contains(edits[len(edits)-1], "⏳") {
+		t.Fatalf("edits = %q, want the line closed in place", edits)
+	}
+	if got := noticePosts(r.adapter, "task-held-grace"); len(got) != 0 {
+		t.Fatalf("the grace posted its notice as well: %q", got)
+	}
+}
+
 // At the grace, a waiting child's line is closed in place (no ⏳ left, says
 // it didn't start and what the next message does) instead of the grace's
 // separate post; the grace itself is unchanged.

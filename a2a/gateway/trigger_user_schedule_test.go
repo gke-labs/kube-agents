@@ -203,7 +203,7 @@ func TestAPendingUserScheduleRunIsPublishedAgainAtItsTierWithItsClaims(t *testin
 	}
 	ctx := context.Background()
 	rec := userScheduleRecord(t, tr)
-	rec.TriggerRuns[0].Published = false
+	asStillPending(t, tr.g, &rec.TriggerRuns[0], s)
 	if err := tr.g.reg.Put(ctx, rec); err != nil {
 		t.Fatal(err)
 	}
@@ -405,7 +405,7 @@ func TestAPendingUserScheduleRunIsRefusedWhenTheTierChanged(t *testing.T) {
 	waitFor(t, "the submission", func() bool { return len(tr.submissions()) == 1 })
 	ctx := context.Background()
 	rec := userScheduleRecord(t, tr)
-	rec.TriggerRuns[0].Published = false
+	asStillPending(t, tr.g, &rec.TriggerRuns[0], s)
 	rec.TriggerRuns[0].Tier = string(capability.TierDeveloperTeam)
 	if err := tr.g.reg.Put(ctx, rec); err != nil {
 		t.Fatal(err)
@@ -451,7 +451,7 @@ func TestAPendingUserScheduleRunIsNotRepublishedAsABuiltInRun(t *testing.T) {
 	waitFor(t, "the submission", func() bool { return len(tr.submissions()) == 1 })
 	ctx := context.Background()
 	rec := userScheduleRecord(t, tr)
-	rec.TriggerRuns[0].Published = false
+	asStillPending(t, tr.g, &rec.TriggerRuns[0], s)
 	if err := tr.g.reg.Put(ctx, rec); err != nil {
 		t.Fatal(err)
 	}

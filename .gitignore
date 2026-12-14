@@ -13,6 +13,9 @@ vars.sh.tmp
 # neither `.env` nor `.env.*` matches it. Same for tags.env, which is committed.
 install.env
 **/install.env
+# upgrade.sh's record of the one-time notices it has shown, beside install.env.
+.install-notices
+**/.install-notices
 .env
 .env.*
 !.env.example
@@ -87,7 +90,6 @@ k8s-operator/cmd/k8s-event-watcher/k8s-event-watcher
 a2a/a2a
 a2a/cmd/a2a/a2a
 a2a/cmd/authcallout/authcallout
-a2a/cmd/console/console
 a2a/cmd/gateway/gateway
 a2a/cmd/hermes-bridge/hermes-bridge
 a2a/cmd/worker-adapter/worker-adapter

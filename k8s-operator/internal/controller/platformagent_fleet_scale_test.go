@@ -322,7 +322,7 @@ func TestTheMinterPolicyConfigMapAtFleetScale(t *testing.T) {
 		t.Fatalf("the sync reads %d repositories (%d unreadable) from a fixture of %d: the fixture is not the fleet the gate measures", len(parsed), len(unreadable), fleetScaleRepositories)
 	}
 
-	if err := r.syncGithubTokenMinterConfigMap(ctx, agent, managedRepos, ""); err != nil {
+	if err := r.syncGithubTokenMinterConfigMap(ctx, agent, managedRepos, "", ""); err != nil {
 		t.Fatalf("syncing %d repositories: %v", fleetScaleRepositories, err)
 	}
 	synced := &corev1.ConfigMap{}

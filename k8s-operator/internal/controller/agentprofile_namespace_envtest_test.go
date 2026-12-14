@@ -86,7 +86,7 @@ func TestTheNATSFenceAdmitsProfilePodsOnlyWhenTheyAreFenced(t *testing.T) {
 		}
 		return false
 	}
-	if _, _, err := r.reconcileA2ANetworkFences(ctx, agent); err != nil {
+	if _, _, err := r.reconcileA2ANetworkFencesNow(ctx, agent); err != nil {
 		t.Fatalf("fences with no profile namespace: %v", err)
 	}
 	if admitted() {
@@ -95,7 +95,7 @@ func TestTheNATSFenceAdmitsProfilePodsOnlyWhenTheyAreFenced(t *testing.T) {
 	if err := c.Create(ctx, chartProfileNamespace(agent)); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := r.reconcileA2ANetworkFences(ctx, agent); err != nil {
+	if _, _, err := r.reconcileA2ANetworkFencesNow(ctx, agent); err != nil {
 		t.Fatalf("fences with the profile namespace: %v", err)
 	}
 	if !admitted() {
@@ -422,7 +422,7 @@ func TestATerminatingProfileNamespaceWithholdsNoOtherFence(t *testing.T) {
 	if exists, err := r.profileNamespaceExists(ctx, agent); err != nil || exists {
 		t.Errorf("a terminating profile namespace: exists=%v err=%v, want absent", exists, err)
 	}
-	if _, fenced, err := r.reconcileA2ANetworkFences(ctx, agent); err != nil || fenced {
+	if _, fenced, err := r.reconcileA2ANetworkFencesNow(ctx, agent); err != nil || fenced {
 		t.Fatalf("fences with a terminating profile namespace: fenced=%v err=%v, want unfenced and no error", fenced, err)
 	}
 	var nats networkingv1.NetworkPolicy
@@ -473,7 +473,7 @@ func TestAProfileFenceFailureStillAppliesTheOtherFences(t *testing.T) {
 		},
 	})
 	r := &PlatformAgentReconciler{Client: failing, Scheme: scheme}
-	if _, fenced, err := r.reconcileA2ANetworkFences(ctx, agent); err == nil || fenced {
+	if _, fenced, err := r.reconcileA2ANetworkFencesNow(ctx, agent); err == nil || fenced {
 		t.Fatalf("fences with a failing profile write: fenced=%v err=%v, want unfenced and the error", fenced, err)
 	}
 	var nats networkingv1.NetworkPolicy
@@ -526,12 +526,12 @@ func TestAProfileNamespaceRefusalDoesNotStopTheRender(t *testing.T) {
 	if err := c.Get(ctx, types.NamespacedName{Namespace: agent.Namespace, Name: a2aSessionQuotaName(agent)}, &q); err != nil {
 		t.Errorf("the session quota, after the fences, was not rendered: %v", err)
 	}
-	// The console renders right after the fences, which the profile
-	// namespace's error used to stop. (The provision Job, later on, waits for
-	// a serving callout, which envtest never runs.)
-	var console appsv1.Deployment
-	if err := c.Get(ctx, types.NamespacedName{Namespace: agent.Namespace, Name: a2aConsoleName(agent)}, &console); err != nil {
-		t.Errorf("the console, after the fences, was not rendered: %v", err)
+	// The MCP server renders after the fences, which the profile namespace's
+	// error used to stop. (The provision Job, later on, waits for a serving
+	// callout, which envtest never runs.)
+	var mcp appsv1.Deployment
+	if err := c.Get(ctx, types.NamespacedName{Namespace: agent.Namespace, Name: a2aMCPName(agent)}, &mcp); err != nil {
+		t.Errorf("the MCP server, after the fences, was not rendered: %v", err)
 	}
 }
 

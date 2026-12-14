@@ -211,8 +211,44 @@ locals {
         local.github_org != "" ? { org = local.github_org } : {},
         var.github_repo != "" ? { gitRepo = var.github_repo } : {}
       )
-    } : {}
+    } : {},
+    var.billing_export != null ? { billingExport = local.billing_export_setting } : {}
   )
+
+  # The billing export queries, from the one input: the CR's setting here, and
+  # the tables whose datasets get the read role in module.kube_agents_iam. The
+  # setting's optional keys are left out when unset, so the CRD's own rules
+  # (a view needs both viewSources and partitionColumn) read what was written.
+  billing_export_tables = var.billing_export == null ? [] : concat(
+    [var.billing_export.standard_table],
+    var.billing_export.detailed_table == null ? [] : [var.billing_export.detailed_table],
+  )
+  billing_export_table_values = [
+    for table in local.billing_export_tables : merge(
+      { table = table.table },
+      length(table.view_sources) > 0 ? { viewSources = table.view_sources } : {},
+      table.partition_column != null ? { partitionColumn = table.partition_column } : {},
+    )
+  ]
+  billing_export_setting = var.billing_export == null ? null : merge(
+    {
+      jobProject             = var.billing_export.job_project
+      location               = var.billing_export.location
+      standardTable          = local.billing_export_table_values[0]
+      maxBytesBilledPerQuery = var.billing_export.max_bytes_billed_per_query
+      maxBytesBilledPerDay   = var.billing_export.max_bytes_billed_per_day
+    },
+    var.billing_export.detailed_table != null ? { detailedTable = local.billing_export_table_values[1] } : {},
+    var.billing_export.acknowledge_whole_account ? { acknowledgeWholeAccount = true } : {},
+  )
+  billing_export_iam = var.billing_export == null ? null : {
+    job_project = var.billing_export.job_project
+    # The tables the setting names, and not a view's sources: the identity is
+    # bound on the view's dataset alone, and BigQuery's authorised views read
+    # the sources.
+    tables                 = distinct([for table in local.billing_export_tables : table.table])
+    manage_iam_in_projects = var.billing_export.manage_iam_in_projects
+  }
 
   required_apis = toset(concat(local.base_apis, local.pubsub_apis, local.chat_apis, local.scope_apis, local.selector_apis))
 
@@ -315,8 +351,8 @@ locals {
   # Mirrored image overrides for helm_release.cert_manager below. Destination
   # names follow images.json (<prefix>/<name>:<tag>) — the contract
   # `make mirror-images` writes. The tag stays the chart's own appVersion,
-  # which is what images.json pins for the cert-manager entries. Empty when not mirroring,
-  # so a default install's release values are byte-identical.
+  # which is the tag half of what images.json pins for the cert-manager
+  # entries. Empty when not mirroring.
   cert_manager_mirror_values = local.third_party_registry == "" ? [] : [yamlencode({
     image      = { repository = "${local.third_party_registry}/cert-manager-controller" }
     webhook    = { image = { repository = "${local.third_party_registry}/cert-manager-webhook" } }
@@ -325,6 +361,42 @@ locals {
     startupapicheck = {
       image = { repository = "${local.third_party_registry}/cert-manager-startupapicheck" }
     }
+  })]
+
+  # The cert-manager pins of images.json (tag@sha256:<digest>), by entry name.
+  # The file is read by its path inside this repository or a release bundle,
+  # as the chart is below.
+  images_inventory_repo_path  = "images.json"
+  cert_manager_name_prefix    = "cert-manager-"
+  cert_manager_version_prefix = "v"
+  cert_manager_pins = {
+    for image in jsondecode(file("${path.module}/../../../${local.images_inventory_repo_path}")).images :
+    trimprefix(image.name, local.cert_manager_name_prefix) => image.tag
+    if startswith(image.name, local.cert_manager_name_prefix)
+  }
+
+  # The pins as helm_release.cert_manager's image tags, so each cert-manager
+  # image is pulled by tag and digest together: the chart joins repository and
+  # tag with a colon, and the kubelet resolves the digest. Empty in two cases,
+  # where the chart keeps its own tag (its appVersion):
+  #   - on a mirrored install, as every other third-party image is pulled from
+  #     a mirror by tag alone: a copy made with `docker` has another digest;
+  #   - when cert_manager_version names another version than the pins do. The
+  #     digests are those of one version's images, and no other version has
+  #     pins in images.json. Helm fetches the same chart for 1.2.3 as for
+  #     v1.2.3, so the two are compared without that prefix.
+  cert_manager_pin_values = (
+    local.third_party_registry != "" ||
+    anytrue([
+      for pin in values(local.cert_manager_pins) :
+      trimprefix(split("@", pin)[0], local.cert_manager_version_prefix) != trimprefix(var.cert_manager_version, local.cert_manager_version_prefix)
+    ])
+    ) ? [] : [yamlencode({
+      image           = { tag = local.cert_manager_pins["controller"] }
+      webhook         = { image = { tag = local.cert_manager_pins["webhook"] } }
+      cainjector      = { image = { tag = local.cert_manager_pins["cainjector"] } }
+      acmesolver      = { image = { tag = local.cert_manager_pins["acmesolver"] } }
+      startupapicheck = { image = { tag = local.cert_manager_pins["startupapicheck"] } }
   })]
 
   # Whether the CR this composition renders will say the drift detector is on,
@@ -433,13 +505,24 @@ locals {
 # A warning rather than a precondition: setting image_registry without
 # third_party_image_registry is a valid configuration if the operator only
 # intends to mirror first-party images. But third-party images (cert-manager,
-# LiteLLM, fluent-bit, the NATS bus, the GitHub token minter, Hindsight, and the cleanup hook)
+# LiteLLM, fluent-bit, the NATS bus, the GitHub token minter and Hindsight)
 # will remain on upstream public registries. On restricted or air-gapped clusters,
 # operators must be informed so deployments do not fail on ImagePullBackOff.
 check "unmirrored_third_party_images" {
   assert {
     condition     = trimsuffix(var.image_registry, "/") == "" || local.third_party_registry != ""
-    error_message = "var.image_registry is set (${var.image_registry}), but var.third_party_image_registry is empty. Third-party images (cert-manager, LiteLLM, fluent-bit, the NATS bus, the GitHub token minter, Hindsight, and the cleanup hook) will still be pulled from their upstream public registries. If this cluster is restricted or air-gapped, set var.third_party_image_registry (commonly the same prefix) to pull third-party images from your mirror too."
+    error_message = "var.image_registry is set (${var.image_registry}), but var.third_party_image_registry is empty. Third-party images (cert-manager, LiteLLM, fluent-bit, the NATS bus, the GitHub token minter and Hindsight) will still be pulled from their upstream public registries. If this cluster is restricted or air-gapped, set var.third_party_image_registry (commonly the same prefix) to pull third-party images from your mirror too."
+  }
+}
+
+# A warning rather than a precondition: a release install with another image
+# tag still works, by tag. The chart pins the shipped profiles' persona and
+# worker images by the digests the release recorded only when the image tag is
+# the chart's appVersion (kube-agents.profileImage); image_tag is that tag.
+check "profile_images_pinned_by_digest" {
+  assert {
+    condition     = !local.kube_agents_chart_has_digests || contains(["", local.kube_agents_chart_app_version], var.image_tag)
+    error_message = "var.image_tag is ${var.image_tag}, but this chart is release ${local.kube_agents_chart_app_version} and records that release's profile image digests. The shipped profiles' persona and worker images will render by tag, not by digest. Set image_tag = \"${local.kube_agents_chart_app_version}\" to pin them."
   }
 }
 
@@ -644,7 +727,10 @@ module "kube_agents_iam" {
   # Beside the permission set, not in it: the one-permission calendar-mode
   # advice role, off unless asked for.
   calendar_mode_advice_enabled = var.enable_calendar_mode_advice
-  scope                        = var.scope
+  # Beside the permission set as well: the billing export queries' two custom
+  # roles, none unless the input is set.
+  billing_export = local.billing_export_iam
+  scope          = var.scope
   # The scoped service account pool, derived in the module from the same
   # scope object: armed by the switch alone, never by the scope.
   scoped_pool_enabled      = var.scoped_pool_enabled
@@ -740,6 +826,18 @@ resource "google_project_service" "chat_project" {
   disable_on_destroy = false
 }
 
+# The Chat project's number, which chat-pubsub derives the Workspace Add-ons
+# service agent from for its publish grant. Read here rather than inside the
+# module because the module's depends_on below would defer that read whenever
+# either API set has a planned change, turning the ForceNew grant's member
+# "(known after apply)" and replacing the grant while Google Chat keeps
+# publishing to the topic. No depends_on here for that reason, with the
+# first-install trade-off data.google_project.stockout states.
+data "google_project" "chat_pubsub" {
+  count      = local.manage_chat_project ? 1 : 0
+  project_id = local.chat_project
+}
+
 module "chat_pubsub" {
   source = "../../modules/chat-pubsub"
   count  = var.enable_google_chat ? 1 : 0
@@ -750,6 +848,14 @@ module "chat_pubsub" {
   manage                      = var.chat_manage_project
   topic_name                  = var.chat_topic_name
   subscription_name           = var.chat_subscription_name
+  # The number from the read above, and the module's own read off: that read
+  # sits inside the depends_on below. read_project_number is a literal because
+  # it decides whether the module's read exists: terraform import, which
+  # lifecycle.sh runs to adopt existing resources before an apply, leaves a
+  # data source it has not read unknown, and a count that followed the number
+  # would then fail every import.
+  read_project_number = false
+  project_number      = local.manage_chat_project ? data.google_project.chat_pubsub[0].number : ""
 
   depends_on = [
     google_project_service.required,
@@ -807,6 +913,21 @@ locals {
   drift_pubsub_source_sink_writer_identity_overrides = trimspace(var.drift_pubsub_source_sink_writer_identity_overrides) == "" ? {} : tomap(jsondecode(var.drift_pubsub_source_sink_writer_identity_overrides))
 }
 
+# The numbers drift-pubsub derives each Logging service agent from, the host's
+# and each source project's, read here for the reason data.google_project.chat_pubsub
+# gives: inside the module, its depends_on below deferred them on every plan
+# that changed the API set, and each publish grant was replaced while its sink
+# stayed live. The same first-install trade-off as data.google_project.stockout.
+data "google_project" "drift_pubsub" {
+  count      = var.enable_drift_pubsub ? 1 : 0
+  project_id = var.project_id
+}
+
+data "google_project" "drift_pubsub_source" {
+  for_each   = var.enable_drift_pubsub ? toset(local.drift_pubsub_source_projects) : toset([])
+  project_id = each.key
+}
+
 module "drift_pubsub" {
   source = "../../modules/drift-pubsub"
   count  = var.enable_drift_pubsub ? 1 : 0
@@ -848,13 +969,22 @@ module "drift_pubsub" {
   source_projects                       = local.drift_pubsub_source_projects
   source_sink_writer_identity_overrides = local.drift_pubsub_source_sink_writer_identity_overrides
 
-  # Defers data.google_project.this inside the module to apply time whenever
-  # any member of required_apis has a planned change, which makes the sink's
-  # publish grant "(known after apply)" and -- member being ForceNew -- plans
-  # it for replacement while the sink stays live. See the note on the grant in
-  # the module's main.tf; narrowing this list to the three APIs the module
-  # needs does not help, because Terraform resolves an indexed depends_on
-  # reference to the whole resource.
+  # From outside the depends_on below, which defers every data source in the
+  # module whenever a member of required_apis has a planned change; read in
+  # there, the numbers made each publish grant "(known after apply)" and,
+  # member being ForceNew, replaced it while its sink stayed live. Narrowing
+  # the depends_on to the three APIs the module needs does not help, because
+  # Terraform resolves an indexed depends_on reference to the whole resource.
+  # read_project_numbers is a literal, and source_project_numbers is keyed on
+  # the source_projects list rather than on the data source: terraform import,
+  # which lifecycle.sh runs to adopt existing resources before an apply,
+  # leaves a data source with no instance in state unknown as a whole (with
+  # no source projects, the drift_pubsub_source read has none), so keys taken
+  # from it, or a count that followed a number, would fail every import.
+  read_project_numbers   = false
+  project_number         = data.google_project.drift_pubsub[0].number
+  source_project_numbers = { for project in local.drift_pubsub_source_projects : project => data.google_project.drift_pubsub_source[project].number }
+
   depends_on = [google_project_service.required]
 }
 
@@ -1021,8 +1151,9 @@ resource "google_pubsub_subscription_iam_member" "stockout_agent_viewer" {
 # output.cert_manager_helm_release, which a pipeline that installs the charts
 # itself (install_helm_releases = false) reads. Helm deep-merges the docs in
 # order, so the mirror overrides (second doc, present only on a mirrored
-# install) reach the image repositories without disturbing the resource
-# patches here.
+# install) reach the image repositories, and the pins (second doc on an
+# install that is not mirrored, at the version the pins name) reach the image
+# tags, without disturbing the resource patches here.
 locals {
   cert_manager_helm_values = concat([yamlencode({
     # cert-manager 1.15+'s spelling; 1.14 and earlier called it installCRDs.
@@ -1046,7 +1177,7 @@ locals {
     webhook = {
       resources = local.cert_manager_resources
     }
-  })], local.cert_manager_mirror_values)
+  })], local.cert_manager_mirror_values, local.cert_manager_pin_values)
 }
 
 # cert-manager, the certificate source for the operator's admission webhooks.
@@ -1106,6 +1237,11 @@ locals {
   # The chart's own version, which the release states so the provider never
   # infers it (see helm_release.kube_agents) and the output hands on.
   kube_agents_chart_version = yamldecode(file("${local.kube_agents_chart_dir}/Chart.yaml")).version
+  # The chart's appVersion, and whether the chart records its release's
+  # profile image digests (the release stamp writes release-digests.yaml; a
+  # checkout of main has none). Read by check.profile_images_pinned_by_digest.
+  kube_agents_chart_app_version = tostring(yamldecode(file("${local.kube_agents_chart_dir}/Chart.yaml")).appVersion)
+  kube_agents_chart_has_digests = fileexists("${local.kube_agents_chart_dir}/release-digests.yaml")
 
   kube_agents_helm_values = [yamlencode({
     # Reaches every image this release pulls, including the two the chart
@@ -1193,19 +1329,28 @@ locals {
           }
         }
       } : {},
-      # Only while on, so an install that never turns redaction on renders the
-      # gateway ConfigMap, and its checksum, exactly as before. Unset rule keys
-      # are dropped: yamlencode writes them as null, which the chart refuses.
-      var.litellm_redaction.enabled ? {
-        redaction = {
-          enabled = true
-          ip = {
-            action     = var.litellm_redaction.ip_action
-            allowCidrs = var.litellm_redaction.allow_cidrs
-          }
-          rules = [for r in var.litellm_redaction.rules : { for k, v in r : k => v if v != null }]
-        }
+      # The chart turns redaction on by default, so off has to be said
+      # (enabled = false), and enabled is rendered only when set: the chart
+      # reads an explicit true as an opt-in that keeps IP pseudonymisation
+      # when ip_action is unset, and an absent key as its default (IP off).
+      # Two conditionals, each against {}, because the two shapes are
+      # different object types and one conditional cannot return both. Unset
+      # rule keys are dropped, and so is an unset ip_action: yamlencode writes
+      # them as null, which the chart refuses, and an absent action is the
+      # chart's own default.
+      coalesce(var.litellm_redaction.enabled, true) ? {
+        redaction = merge(
+          var.litellm_redaction.enabled == null ? {} : { enabled = true },
+          {
+            ip = merge(
+              { allowCidrs = var.litellm_redaction.allow_cidrs },
+              var.litellm_redaction.ip_action == null ? {} : { action = var.litellm_redaction.ip_action },
+            )
+            rules = [for r in var.litellm_redaction.rules : { for k, v in r : k => v if v != null }]
+          },
+        )
       } : {},
+      coalesce(var.litellm_redaction.enabled, true) ? {} : { redaction = { enabled = false } },
       # Only above zero, for the same reason: an install without a spend
       # ceiling renders the gateway ConfigMap, and its checksum, as before.
       var.litellm_budget.usd > 0 ? {

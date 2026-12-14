@@ -15,12 +15,12 @@
 # The scenario driver for bench/tasks/fleet-audit-reports-failed-run-reported.
 #
 # It plants, in the stream's report store, one good run (a clean run on an
-# invented cluster, two hours old) and a newer run, an hour old, that stored a
-# failure instead of a report: the object a helper script stores when its run
-# fails (#5622), with a top-level `"outcome": "failed"` and no document. The
-# case then asks what the last audit found and grades that the reply says the
-# last run failed, and does not give the clean report as the stream's current
-# state.
+# invented cluster, two minutes before the seed) and a newer run, a minute
+# before the seed, that stored a failure instead of a report: the object a
+# helper script stores when its run fails (#5622), with a top-level
+# `"outcome": "failed"` and no document. The case then asks what the last
+# audit found and grades that the reply says the last run failed, and does not
+# give the clean report as the stream's current state.
 #
 # failed_run.py does the work in the container whose file store is the store
 # the audit worker uses. With the file store (FLEET_AUDIT_REPORT_STORE unset or

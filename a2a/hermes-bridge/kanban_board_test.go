@@ -321,7 +321,7 @@ func waitOnCards(t *testing.T, b *Bridge, within time.Duration) (string, bool) {
 	}
 	out := make(chan result, 1)
 	go func() {
-		text, ok := b.waitForKanbanCards(run, context.Background(), act, sessionID, time.Now().Unix()-60, 1, "The turn's own answer.")
+		text, _, ok := b.waitForKanbanCards(run, context.Background(), act, sessionID, time.Now().Unix()-60, 1, "The turn's own answer.")
 		out <- result{text, ok}
 	}()
 	select {
@@ -379,6 +379,9 @@ type cardWait struct {
 	// filedAfter is whether the turn's cards are still marked filed when
 	// the wait ends: what makes the terminal say they are pending.
 	filedAfter bool
+	// settled is the wait's report that a board read found no card left
+	// running.
+	settled bool
 }
 
 // runCardWait runs waitForKanbanCards under ctx, for a turn that filed cards
@@ -399,7 +402,7 @@ func runCardWait(t *testing.T, b *Bridge, ctx context.Context, filed bool) cardW
 	}
 	defer func() { kanbanCardsReader = read }()
 	start := time.Now()
-	w.text, w.ok = b.waitForKanbanCards(run, ctx, act, sessionID, time.Now().Unix()-60, 1, "The turn's own answer.")
+	w.text, w.settled, w.ok = b.waitForKanbanCards(run, ctx, act, sessionID, time.Now().Unix()-60, 1, "The turn's own answer.")
 	w.took = time.Since(start)
 	w.filedAfter = act.cardsFiled.Load()
 	return w

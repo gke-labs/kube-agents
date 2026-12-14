@@ -1,8 +1,12 @@
 # The Slack lane's canaries (hack/slack-lane/run.sh): three cases, one for each
 # thing only real Slack shows. Each runs once through Slack (AGENT_TRANSPORT=slack);
 # the case grades the first turn as it does on inject, where it keeps its own
-# nightly record, and the lane adds Slack's own timings. Advisory: the lane gates
-# nothing. ci-kube-agents-eval-nightly-slack runs them one at a time.
+# nightly record, and the lane adds Slack's own timings.
+# ci-kube-agents-eval-nightly-slack runs them one at a time, and
+# scripts/release/check_slack_canary_gate.py gates staging promotion on the
+# last 3 UTC nights passing every case listed here. Adding a case or a "then:"
+# reply to this file will block staging promotion until 3 new nightlies have
+# run the updated list.
 #
 # "<case id>" runs one turn. "<case id> then: <reply>" sends <reply> in the
 # thread once the first turn settles and records how that second turn went

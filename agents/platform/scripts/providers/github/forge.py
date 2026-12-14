@@ -30,6 +30,7 @@ import repo_ref
 from ..base import (
     COLLABORATION_VERBS,
     Forge,
+    QUOTA_RESOURCE_CORE,
     QuotaReading,
     WorkspaceError,
     listing,
@@ -80,13 +81,25 @@ WRITE_PERMISSIONS = frozenset({"admin", "write", "maintain"})
 
 # The headers GitHub reports the credential's request quota in, on every REST
 # answer, a refusal included (`reset` in epoch seconds), and the one that names
-# which quota they describe. Only `core` is read: search and GraphQL each spend
-# a quota of their own, and the readings sweep paces its searches separately.
+# which quota they describe. Search and GraphQL each spend a quota of their
+# own: `quota_from_headers` reads `core` alone (the readings sweep paces its
+# searches separately), `resource_quota_from_headers` reads whichever is named.
 RATE_LIMIT_HEADER = "x-ratelimit-limit"
 RATE_REMAINING_HEADER = "x-ratelimit-remaining"
 RATE_RESET_HEADER = "x-ratelimit-reset"
 RATE_RESOURCE_HEADER = "x-ratelimit-resource"
-CORE_RESOURCE = "core"
+CORE_RESOURCE = QUOTA_RESOURCE_CORE
+SEARCH_RESOURCE = "search"
+GRAPHQL_RESOURCE = "graphql"
+# The GraphQL endpoint's route under the API root, and the last segment of its
+# URL on github.com and on GHES (`/api/graphql`) alike.
+GRAPHQL_ROUTE = "graphql"
+# What a path holds when it is a whole URL and not a route under the API root.
+URL_MARK = "://"
+# The search limit is counted per minute; the others per hour.
+SEARCH_WINDOW_SECONDS = 60.0
+# What makes `gh api` print the answer's status line and headers before the body.
+CLI_HEADERS_ARGS = ("--include",)
 
 # How many of a pull request's commits GitHub serves: the endpoint stops there,
 # however long the branch. GitLab's and Gitea's commit readers stop at the same
@@ -199,6 +212,11 @@ class GitHubForge(Forge):
     # pipe. A raw read is a diff, which can hold either in a changed file. gh
     # before 2.97 refuses the flag, so it ships with the image's gh.
     cli_raw_read_args = ("--allow-escape-sequences",)
+    cli_headers_args = CLI_HEADERS_ARGS
+    # `gh auth status` asks the GraphQL endpoint who the credential is.
+    cli_whoami_route = GRAPHQL_ROUTE
+    quota_windows = {SEARCH_RESOURCE: SEARCH_WINDOW_SECONDS}
+    quota_resources = frozenset({CORE_RESOURCE, SEARCH_RESOURCE, GRAPHQL_RESOURCE})
     error_overrides = ERROR_OVERRIDES
     acknowledges = True
     labels = True
@@ -218,6 +236,27 @@ class GitHubForge(Forge):
         if resource and resource != CORE_RESOURCE:
             return None
         return quota_reading(headers, RATE_LIMIT_HEADER, RATE_REMAINING_HEADER, RATE_RESET_HEADER)
+
+    @staticmethod
+    def quota_resource(path: str) -> str:
+        """`search` for a search route, `graphql` for the GraphQL endpoint, else `core`."""
+        route = path.split("?", 1)[0].strip("/")
+        if route in GitHubForge.search_routes:
+            return SEARCH_RESOURCE
+        # The endpoint by its own name, or by its whole URL as `whoami_graphql`
+        # holds it; a repository named `graphql` is neither.
+        if route == GRAPHQL_ROUTE or (URL_MARK in route and route.rsplit("/", 1)[-1] == GRAPHQL_ROUTE):
+            return GRAPHQL_RESOURCE
+        return CORE_RESOURCE
+
+    @classmethod
+    def resource_quota_from_headers(cls, headers: Mapping[str, Any]) -> tuple[str, QuotaReading] | None:
+        """The quota an answer reports under the resource it names (`core` when it names none)."""
+        reading = quota_reading(headers, RATE_LIMIT_HEADER, RATE_REMAINING_HEADER, RATE_RESET_HEADER)
+        if reading is None:
+            return None
+        resource = str(headers.get(RATE_RESOURCE_HEADER) or "").strip().lower()
+        return resource or CORE_RESOURCE, reading
 
     @staticmethod
     def quota_scope(path: str) -> str:

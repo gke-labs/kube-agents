@@ -1,0 +1,85 @@
+# Admission control on who writes a TeamBinding: one ValidatingAdmissionPolicy and its binding.
+#
+# This file is the source of truth. charts/kube-agents/templates/teambinding-admission-policy.yaml
+# holds a generated copy (`make chart-sync`, verified by `make chart-check`), and the chart is what
+# the install engine applies. Edit it here. Like the other policies beside it, it is not in
+# config/default's kustomization, so the manual install path (INSTALL.md Method 2) applies it by
+# hand.
+#
+# WHY. A TeamBinding lists the people of a team and the team's namespaces on its clusters
+# (docs/designs/profile-namespace-bound.md, row 7). Whoever writes a binding can put a person into
+# a team, or a namespace into a team's list. RBAC lets each principal with a role for the kind
+# write one. This policy holds the write to the principals that the install names.
+#
+# WHAT IT CHECKS, for a CREATE or UPDATE of a TeamBinding, in each namespace:
+#
+#   1. The requester's user name is in the `principals` list below. The compare is on the exact
+#      text of request.userInfo.username, letter case included.
+#
+# An empty list refuses each create and each change. The policy has no exception: it refuses the
+# operator's ServiceAccount, the chart's pre-delete hook and a member of system:masters when the
+# list does not name them. The operator writes nothing to a TeamBinding, so no list needs its name.
+#
+# THE LIST. This file names no principal, so as it is here it refuses each create and each change.
+# The chart's copy takes the list from the value admissionPolicy.teamBindingPrincipals:
+# hack/sync-chart-manifests.sh writes that value's expression in place of the empty list. On the
+# manual install path, put the user names into the list before you apply the file, as a CEL list
+# of strings in the quoted YAML value: expression: "['ana@example.com']". A new apply of this file
+# as it is here puts the empty list back.
+#
+# WHAT IT DOES NOT CHECK.
+#
+#   - DELETE is not matched: the design holds a create and a change of a binding. A delete with
+#     background propagation, the default of kubectl, finishes. A delete with foreground or
+#     orphan propagation, or a delete of a binding that has a finalizer, finishes
+#     only when the finalizer is removed, and that is an UPDATE: the policy refuses it for the
+#     garbage collector as for each identity that the list does not name. The binding then stays
+#     until a named principal removes the finalizer.
+#   - Who can act as a named principal: an identity with the impersonate verb on a named user,
+#     or one that can get a token of a named ServiceAccount or run a pod as it, writes under that
+#     name.
+#   - Who writes this policy, its binding, the value, or the CRD of the kind.
+#
+# `teambindings/*` matches each subresource of the kind. The kind has none today (it has no
+# status); the rule holds a later one from its first release.
+#
+# teambinding_policy_envtest_test.go runs this file in a real API server.
+#
+# Requires Kubernetes >= 1.30, where ValidatingAdmissionPolicy reached v1.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: kube-agents-teambinding
+  labels:
+    app.kubernetes.io/name: kube-agents
+    app.kubernetes.io/part-of: kube-agents
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["kubeagents.x-k8s.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["teambindings", "teambindings/*"]
+  variables:
+    # The user names that may create or change a binding. The chart's copy has the install's list
+    # here (admissionPolicy.teamBindingPrincipals), as a JSON list of strings, which CEL reads as
+    # a list of strings.
+    - name: principals
+      expression: "[]"
+  validations:
+    - expression: "request.userInfo.username in variables.principals"
+      message: "only a principal on the install's list (the chart value admissionPolicy.teamBindingPrincipals) may create or change a TeamBinding"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: kube-agents-teambinding
+  labels:
+    app.kubernetes.io/name: kube-agents
+    app.kubernetes.io/part-of: kube-agents
+spec:
+  policyName: kube-agents-teambinding
+  validationActions: ["Deny"]
+  # No paramRef and no matchResources selector: each namespace.

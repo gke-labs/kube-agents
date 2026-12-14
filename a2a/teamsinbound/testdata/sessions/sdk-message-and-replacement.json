@@ -1,0 +1,211 @@
+{
+  "source": "microsoft-sdk",
+  "description": "Recorded 2026-12-08 from Microsoft's service with microsoft-teams-apps 2.2.1 running as the bot, region amer: 2 sockets, 1 personal-chat message. Ids, names, tokens, the message text and its times are replaced; of the service's 37 pings one is kept. The recorded tickets ran 600 s and the SDK replaced each socket 60 s early, opening the new one before closing the old; the replay shortens both times. The SDK's completion also carried botKey, recvAt and ts; the expected completion is this receiver's.",
+  "replaceBeforeSeconds": 1,
+  "brokerEvents": 1,
+  "connections": [
+    {
+      "expiresIn": 1.2,
+      "negotiate": {
+        "negotiateVersion": 1,
+        "connectionId": "recorded-conn-1",
+        "connectionToken": "recorded-connection-token-1",
+        "availableTransports": [
+          {
+            "transport": "WebSockets",
+            "transferFormats": ["Text", "Binary"]
+          },
+          {
+            "transport": "ServerSentEvents",
+            "transferFormats": ["Text"]
+          },
+          {
+            "transport": "LongPolling",
+            "transferFormats": ["Text", "Binary"]
+          }
+        ]
+      },
+      "steps": [
+        {
+          "expect": {
+            "protocol": "json",
+            "version": 1
+          }
+        },
+        {
+          "send": [{}]
+        },
+        {
+          "send": [
+            {
+              "type": 1,
+              "target": "SocketReady",
+              "arguments": [
+                {
+                  "protocolVersion": 1,
+                  "botKey": "{{APP_ID}}",
+                  "connectionId": "recorded-conn-1"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "send": [
+            {
+              "type": 6
+            }
+          ]
+        },
+        {
+          "send": [
+            {
+              "type": 1,
+              "invocationId": "recorded-invocation-1",
+              "target": "Activity",
+              "arguments": [
+                {
+                  "protocolVersion": 1,
+                  "type": "activity",
+                  "envelopeId": "recorded-envelope-1",
+                  "botKey": "{{APP_ID}}",
+                  "cv": "recorded-cv-1",
+                  "deadlineMs": 25000,
+                  "ackRequired": true,
+                  "headers": {
+                    "x-ms-conversation-id": ["a:recorded-conversation-1"],
+                    "x-ms-tenant-id": ["{{TENANT_ID}}"],
+                    "User-Agent": [
+                      "Microsoft-SkypeBotApi (Microsoft-BotFramework/3.0)"
+                    ]
+                  },
+                  "payload": {
+                    "text": "hello from a recorded session",
+                    "textFormat": "plain",
+                    "attachments": [
+                      {
+                        "contentType": "text/html",
+                        "content": "<p>hello from a recorded session</p>"
+                      }
+                    ],
+                    "type": "message",
+                    "timestamp": "2026-12-08T21:09:08.8702246Z",
+                    "localTimestamp": "2026-12-08T21:09:08.8702246Z",
+                    "id": "1700000000000",
+                    "channelId": "msteams",
+                    "serviceUrl": "https://smba.trafficmanager.net/amer/{{TENANT_ID}}/",
+                    "from": {
+                      "id": "29:recorded-user-1",
+                      "name": "Recorded User",
+                      "aadObjectId": "00000000-0000-0000-0000-000000000001"
+                    },
+                    "conversation": {
+                      "conversationType": "personal",
+                      "tenantId": "{{TENANT_ID}}",
+                      "id": "a:recorded-conversation-1"
+                    },
+                    "recipient": {
+                      "id": "28:{{APP_ID}}",
+                      "name": "Recorded Bot"
+                    },
+                    "entities": [
+                      {
+                        "locale": "en-US",
+                        "country": "US",
+                        "platform": "Web",
+                        "timezone": "UTC",
+                        "type": "clientInfo"
+                      }
+                    ],
+                    "channelData": {
+                      "tenant": {
+                        "id": "{{TENANT_ID}}"
+                      },
+                      "app": {
+                        "id": "00000000-0000-0000-0000-000000000002",
+                        "version": "1.0.0"
+                      },
+                      "replyChain": {
+                        "id": "1700000000000"
+                      },
+                      "chat": {
+                        "id": "19:recorded-conversation-2"
+                      }
+                    },
+                    "locale": "en-US",
+                    "localTimezone": "UTC"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "expect": {
+            "type": 3,
+            "invocationId": "recorded-invocation-1",
+            "result": {
+              "protocolVersion": 1,
+              "envelopeId": "recorded-envelope-1",
+              "status": 200
+            }
+          }
+        },
+        {
+          "awaitClose": true
+        }
+      ]
+    },
+    {
+      "expectReplaces": "recorded-conn-1",
+      "negotiate": {
+        "negotiateVersion": 1,
+        "connectionId": "recorded-conn-2",
+        "connectionToken": "recorded-connection-token-2",
+        "availableTransports": [
+          {
+            "transport": "WebSockets",
+            "transferFormats": ["Text", "Binary"]
+          },
+          {
+            "transport": "ServerSentEvents",
+            "transferFormats": ["Text"]
+          },
+          {
+            "transport": "LongPolling",
+            "transferFormats": ["Text", "Binary"]
+          }
+        ]
+      },
+      "steps": [
+        {
+          "expect": {
+            "protocol": "json",
+            "version": 1
+          }
+        },
+        {
+          "send": [{}]
+        },
+        {
+          "send": [
+            {
+              "type": 1,
+              "target": "SocketReady",
+              "arguments": [
+                {
+                  "protocolVersion": 1,
+                  "botKey": "{{APP_ID}}",
+                  "connectionId": "recorded-conn-2"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "close": true
+        }
+      ]
+    }
+  ]
+}

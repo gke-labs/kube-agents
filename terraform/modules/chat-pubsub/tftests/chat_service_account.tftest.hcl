@@ -98,3 +98,49 @@ run "unmanaged_mode_creates_no_resources_and_outputs_names" {
     error_message = "manage = false must still output topic_name, subscription_name, and chat_service_account_email"
   }
 }
+
+# A caller that turns the module's read off and passes project_number
+# (full-install, which reads it outside its depends_on on this module) gets the
+# grant named from it and no read of its own; project_number_reads.tftest.hcl
+# in full-install pins the reason.
+run "a_passed_project_number_names_the_grant_and_replaces_the_modules_own_read" {
+  command = plan
+
+  variables {
+    read_project_number = false
+    project_number      = "555555555555"
+  }
+
+  assert {
+    condition     = google_pubsub_topic_iam_member.gsuiteaddons_publisher[0].member == "serviceAccount:service-555555555555@gcp-sa-gsuiteaddons.iam.gserviceaccount.com" && output.gsuiteaddons_publisher_member == google_pubsub_topic_iam_member.gsuiteaddons_publisher[0].member
+    error_message = "a passed project_number must name the Workspace Add-ons grant: ${google_pubsub_topic_iam_member.gsuiteaddons_publisher[0].member}"
+  }
+
+  assert {
+    condition     = length(data.google_project.this) == 0
+    error_message = "with read_project_number off the module must not read the number itself"
+  }
+}
+
+run "by_default_the_module_reads_its_own_project_number" {
+  command = plan
+
+  variables {
+    project_number = "555555555555"
+  }
+
+  assert {
+    condition     = length(data.google_project.this) == 1 && output.gsuiteaddons_publisher_member == "serviceAccount:service-123456789012@gcp-sa-gsuiteaddons.iam.gserviceaccount.com"
+    error_message = "with read_project_number left on, the grant must come from the module's own read, whatever project_number holds"
+  }
+}
+
+run "read_off_without_a_project_number_is_refused" {
+  command = plan
+
+  variables {
+    read_project_number = false
+  }
+
+  expect_failures = [google_pubsub_topic_iam_member.gsuiteaddons_publisher[0]]
+}

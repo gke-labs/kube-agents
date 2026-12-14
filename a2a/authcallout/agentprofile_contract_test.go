@@ -65,6 +65,8 @@ func TestTheOperatorsProfilesMapParses(t *testing.T) {
 		"gateway": "",
 		// The credential broker's revocation process.
 		"session-revocations": "",
+		// The web console server (#9208), unnarrowed, in CONSOLE.
+		"web-console": "",
 	}
 	for _, id := range m.Identities {
 		narrowing, ok := want[id.User]
@@ -155,12 +157,12 @@ func TestTheRenderedOperatorReachesTheDirectoryAndNothingElse(t *testing.T) {
 		}
 	}
 
-	// And the profile pod from the same render: its own events and its own
-	// tier's dispatch replies, never the directory or another pod's or
-	// tier's dispatch subjects.
+	// And the profile pod from the same render, on its pod connection: its
+	// own tier's dispatch replies, never a task subject, the directory or
+	// another pod's or tier's dispatch subjects.
 	pod, podViolations := h.connectAs(t, renderedAuditorPod, tokenRenderedAuditor)
 	checkPublish(t, pod, podViolations, map[string]bool{
-		lib.TaskEventsSubject(cardProfile, "t"):                                                    false,
+		lib.TaskEventsSubject(cardProfile, "t"):                                                    true,
 		lib.DispatchAcceptSubject(cardProfile, "read", renderedAuditorPod):                         false,
 		lib.DispatchLeaseSubject(cardProfile, "read", renderedAuditorPod):                          false,
 		lib.DispatchLeaseSubject(cardProfile, "unattended", renderedAuditorPod):                    true,
@@ -250,5 +252,8 @@ func TestTheOperatorsCardCarriesTheRoutingFieldsLibReads(t *testing.T) {
 	}
 	if len(card.Scripts) != 1 || card.Scripts[0] != "stall-scan" {
 		t.Errorf("scripts = %v, want [stall-scan]: the operator's JSON name and lib's differ", card.Scripts)
+	}
+	if card.Concurrency != 2 {
+		t.Errorf("concurrency = %d, want 2: the operator's JSON name and lib's differ", card.Concurrency)
 	}
 }

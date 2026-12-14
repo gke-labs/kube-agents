@@ -16,7 +16,7 @@
 
 A case whose precondition is an install that leaves some seeded clusters out of
 its scope declares ``scope_exclude: {slots: [b]}``. The runner runs such a case
-alone, after every other unit: it adds each slot's cluster to the PlatformAgent's
+alone, after the first two phases: it adds each slot's cluster to the PlatformAgent's
 ``spec.scope.exclude.clusters`` for the case's repetitions, then puts the scope
 back. Slots, not cluster names, because a case runs unchanged on every pool
 project; the cluster behind a slot comes from the ``.fleet-context`` file

@@ -32,6 +32,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -41,6 +42,7 @@ import (
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
@@ -87,6 +89,16 @@ const (
 
 	a2aDispatcherContainerName = "dispatcher"
 	a2aDispatcherStatusPort    = 8080
+
+	// a2aDispatcherMetricsPort is the dispatcher's metrics-only listener
+	// (A2A_DISPATCHER_METRICS_PORT in a2a/cmd/dispatcher): its task counter
+	// and duration (a2a/dispatch/metrics.go), and nothing else. One constant
+	// renders the env var, the container port and the dispatcher's fence
+	// (buildA2ADispatcherNetworkPolicy); the chart's
+	// <agent>-a2a-dispatcher-monitoring PodMonitoring scrapes the same number.
+	a2aDispatcherMetricsPort     int32 = 9098
+	a2aDispatcherMetricsPortName       = "metrics"
+	a2aDispatcherMetricsPortEnv        = "A2A_DISPATCHER_METRICS_PORT"
 
 	// a2aDispatchConfigKey is lib.DispatchConfigKey; this module can't
 	// import lib, and the dispatch-config test decodes the rendered
@@ -198,6 +210,39 @@ func a2aDispatchConfigName(agent *agentv1alpha1.PlatformAgent) string {
 
 func a2aDispatcherPodSelector(agent *agentv1alpha1.PlatformAgent) map[string]string {
 	return map[string]string{"app": a2aDispatcherName(agent)}
+}
+
+// buildA2ADispatcherNetworkPolicy fences the dispatcher's pods: ingress from
+// the collector's namespace on the metrics port and nothing else, as the A2A
+// gateway's own fence does for its metrics listener (buildA2AGatewayFencePolicy,
+// #2473). The listener binds every interface, and its counter names every
+// profile and tier and how often each failed, so without a policy selecting
+// the pod any pod on the network could read it. Nothing else dials the
+// dispatcher: it dials the bus and the API server, and the kubelet's probes on
+// the status port are node traffic, which NetworkPolicy does not govern under
+// Dataplane V2. No operator rule: the operator reads none of these counters.
+// Egress stays open; the fence is about who reads the counter.
+func buildA2ADispatcherNetworkPolicy(agent *agentv1alpha1.PlatformAgent) *networkingv1.NetworkPolicy {
+	return &networkingv1.NetworkPolicy{
+		TypeMeta: metav1.TypeMeta{APIVersion: "networking.k8s.io/v1", Kind: "NetworkPolicy"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      a2aDispatcherName(agent),
+			Namespace: agent.Namespace,
+			Labels:    a2aLabels(agent, "dispatcher-netpol"),
+		},
+		Spec: networkingv1.NetworkPolicySpec{
+			PodSelector: metav1.LabelSelector{MatchLabels: a2aDispatcherPodSelector(agent)},
+			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress},
+			Ingress: []networkingv1.NetworkPolicyIngressRule{{
+				From: []networkingv1.NetworkPolicyPeer{{
+					NamespaceSelector: &metav1.LabelSelector{
+						MatchLabels: map[string]string{labelMetadataName: gmpNamespace},
+					},
+				}},
+				Ports: []networkingv1.NetworkPolicyPort{tcpPort(a2aDispatcherMetricsPort)},
+			}},
+		},
+	}
 }
 
 // dispatcherIdentity is the dispatcher's bus principal. Every grant, and why:
@@ -420,10 +465,12 @@ func buildA2ADispatcherDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.De
 							// exactly when the callout splits its grants.
 							{Name: a2aDispatcherBucketedGrantsEnvVar, Value: strconv.FormatBool(a2aDispatcherBucketedGrants())},
 							tiersEnv,
+							{Name: a2aDispatcherMetricsPortEnv, Value: strconv.Itoa(int(a2aDispatcherMetricsPort))},
 						},
 						VolumeMounts: []corev1.VolumeMount{a2aBusTokenVolumeMount(), a2aNATSCABundleMount(),
 							{Name: a2aTaskSigningSeedVolume, MountPath: a2aTaskSigningSeedMountPath, ReadOnly: true}, tiersMount},
-						Ports: []corev1.ContainerPort{{Name: "status", ContainerPort: a2aDispatcherStatusPort}},
+						Ports: []corev1.ContainerPort{{Name: "status", ContainerPort: a2aDispatcherStatusPort},
+							{Name: a2aDispatcherMetricsPortName, ContainerPort: a2aDispatcherMetricsPort}},
 						ReadinessProbe: &corev1.Probe{
 							ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{
 								Path: "/readyz", Port: intstr.FromInt32(a2aDispatcherStatusPort),
@@ -1002,6 +1049,89 @@ func (r *PlatformAgentReconciler) dispatchDraining(ctx context.Context, agent *a
 	return drainingDispatchProfiles(&applied, live, time.Now(), a2aDrainingNameExclusions(agent)...), nil
 }
 
+// dispatchConfigHeldProfiles is what a pass that found the profile namespace
+// absent renders the dispatch config's live profiles from, and whether it
+// holds at all. It holds only the absence's own effect, dropping every
+// profile: the profiles kept live are the ones the applied config lists live
+// that are still bound and admitted (bound, reconcileA2AStack's), rendered
+// from their current specs, so a profile removed, refused or narrowed
+// meanwhile reaches the config as on any pass, and one newly bound waits for
+// the namespace as it would have. Only a config that lists live profiles has
+// any to hold; an absent one, or one listing only draining profiles, is
+// written as rendered.
+//
+// The hold lasts a2aDrainingWindow from the time
+// profileNamespaceAbsentSinceAnnotation records, the existing bound on how
+// long a profile that has left the install keeps its grant: a namespace gone
+// that long is gone, and its profiles then drain for the same window again,
+// as a removal's do. A missing, malformed or future time starts the window
+// now, so no value on the object holds the config forever. Read uncached, so
+// a pass right after the write doesn't miss it and restart the window.
+func (r *PlatformAgentReconciler) dispatchConfigHeldProfiles(ctx context.Context, agent *agentv1alpha1.PlatformAgent, bound []agentv1alpha1.AgentProfile) ([]agentv1alpha1.AgentProfile, bool, error) {
+	live, err := r.dispatchConfigLiveProfiles(ctx, agent)
+	if err != nil || len(live) == 0 {
+		return nil, false, err
+	}
+	cm := &corev1.ConfigMap{}
+	if err := r.a2aReader().Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: a2aDispatchConfigName(agent)}, cm); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("reading the applied dispatch config to hold it: %w", err)
+	}
+	now := time.Now()
+	if r.profileHoldNow != nil {
+		now = r.profileHoldNow()
+	}
+	since, err := time.Parse(time.RFC3339, cm.Annotations[profileNamespaceAbsentSinceAnnotation])
+	if err != nil || since.After(now) {
+		since = now
+		base := cm.DeepCopy()
+		if cm.Annotations == nil {
+			cm.Annotations = map[string]string{}
+		}
+		cm.Annotations[profileNamespaceAbsentSinceAnnotation] = now.UTC().Format(time.RFC3339)
+		if err := r.Patch(ctx, cm, client.MergeFrom(base)); err != nil {
+			return nil, false, fmt.Errorf("recording when the profile namespace went absent on the dispatch config: %w", err)
+		}
+	}
+	if now.Sub(since) >= a2aDrainingWindow {
+		logf.FromContext(ctx).Info("profile namespace absent past the hold window; the dispatch config's profiles drain",
+			"configmap", cm.Name, "absentSince", since.UTC().Format(time.RFC3339), "window", a2aDrainingWindow)
+		return nil, false, nil
+	}
+	var held []agentv1alpha1.AgentProfile
+	for _, p := range bound {
+		if live[p.Name] {
+			held = append(held, p)
+		}
+	}
+	return held, true, nil
+}
+
+// clearProfileNamespaceAbsentSince ends a hold's window once the profile
+// namespace reads present, so a later absence starts a fresh one. From the
+// cache, as this runs every such pass: a stale copy without the annotation
+// only puts the clear off to the next pass.
+func (r *PlatformAgentReconciler) clearProfileNamespaceAbsentSince(ctx context.Context, agent *agentv1alpha1.PlatformAgent) error {
+	cm := &corev1.ConfigMap{}
+	if err := r.Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: a2aDispatchConfigName(agent)}, cm); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("reading the dispatch config to end its hold: %w", err)
+	}
+	if _, ok := cm.Annotations[profileNamespaceAbsentSinceAnnotation]; !ok {
+		return nil
+	}
+	base := cm.DeepCopy()
+	delete(cm.Annotations, profileNamespaceAbsentSinceAnnotation)
+	if err := r.Patch(ctx, cm, client.MergeFrom(base)); err != nil {
+		return fmt.Errorf("ending the dispatch config's hold: %w", err)
+	}
+	return nil
+}
+
 // reasonDispatchConfigUnreadable is the Warning when the applied dispatch
 // config doesn't decode, so no draining profile can be carried forward.
 const reasonDispatchConfigUnreadable = "DispatchConfigUnreadable"
@@ -1077,6 +1207,37 @@ func (r *PlatformAgentReconciler) reconcileA2ADispatcherDraining(ctx context.Con
 // since a step after the Jobs Role failing doesn't undo what the pass did to
 // it.
 func (r *PlatformAgentReconciler) reconcileA2ADispatcherWithJobMode(ctx context.Context, agent *agentv1alpha1.PlatformAgent, profiles []agentv1alpha1.AgentProfile, profileNamespaceReady bool, draining []a2aDispatchProfile, supervisorForm string) (jobModeVerdict *metav1.Condition, profileErr error, err error) {
+	return r.reconcileA2ADispatcherHolding(ctx, agent, profiles, profileNamespaceReady, dispatchConfigHold{}, draining, supervisorForm)
+}
+
+// dispatchConfigHold is what reconcileA2AStack's one reading of the profile
+// namespace says about the dispatch config: absent when the pass dropped its
+// bound profiles only because the namespace read absent, with bound the
+// profiles it dropped that the identity map admits.
+type dispatchConfigHold struct {
+	absent bool
+	bound  []agentv1alpha1.AgentProfile
+}
+
+// profileNamespaceAbsentSinceAnnotation is on the dispatch ConfigMap while a
+// hold runs: when a pass first found the profile namespace absent with the
+// config listing live profiles (RFC 3339). On the object, not in memory, so
+// an operator restarted mid-window continues the same window.
+// reconcileA2AStack clears it on any pass that reads the namespace present.
+const profileNamespaceAbsentSinceAnnotation = "kubeagents.x-k8s.io/profile-namespace-absent-since"
+
+// reconcileA2ADispatcherHolding is reconcileA2ADispatcherWithJobMode for a
+// pass that may have dropped bound profiles only because the profile
+// namespace read absent (hold, reconcileA2AStack's). Such a pass holds what
+// the absence alone would take: the not-ready gate below already keeps the
+// pools, their CA bundle and the dispatcher's pod-read Role, and the dispatch
+// config keeps listing the profiles it listed live, rendered from their
+// current specs (dispatchConfigHeldProfiles), rather than being rewritten
+// without them (gke-labs/kube-agents#9533), for a2aDrainingWindow from the
+// first such pass. Past that the namespace is taken as gone: the profiles
+// drain as for a removal. The pass after the namespace is back renders the
+// config from the profiles again.
+func (r *PlatformAgentReconciler) reconcileA2ADispatcherHolding(ctx context.Context, agent *agentv1alpha1.PlatformAgent, profiles []agentv1alpha1.AgentProfile, profileNamespaceReady bool, hold dispatchConfigHold, draining []a2aDispatchProfile, supervisorForm string) (jobModeVerdict *metav1.Condition, profileErr error, err error) {
 	// Past the size one identity-map shard can carry, the map leaves the
 	// dispatcher's entry out, so it is torn down as though switched off; the
 	// DispatcherCeiling condition says why (gke-labs/kube-agents#5381). The
@@ -1240,7 +1401,26 @@ func (r *PlatformAgentReconciler) reconcileA2ADispatcherWithJobMode(ctx context.
 			r.recordEvent(agent, corev1.EventTypeWarning, reasonProfileJobResources, "AgentProfile "+profiles[i].Name+": "+problem)
 		}
 	}
-	cm, err := buildA2ADispatchConfigMapForm(agent, profiles, jobTemplates, draining, supervisorForm)
+	// Held, the config's live profiles are the held ones, with no Job
+	// template (Job mode is off while the namespace is not ready), and its
+	// draining ones are read against them, so a profile that left meanwhile
+	// drains as it would have.
+	cmProfiles, cmDraining := profiles, draining
+	if hold.absent {
+		held, holding, err := r.dispatchConfigHeldProfiles(ctx, agent, hold.bound)
+		if err != nil {
+			return jobModeVerdict, nil, err
+		}
+		if holding {
+			if cmDraining, err = r.dispatchDraining(ctx, agent, held); err != nil {
+				return jobModeVerdict, nil, err
+			}
+			cmProfiles = held
+			logf.FromContext(ctx).Info("profile namespace not ready; the dispatch config keeps the profiles it lists live rather than dropping them",
+				"namespace", profileNamespaceName(agent), "profiles", len(held))
+		}
+	}
+	cm, err := buildA2ADispatchConfigMapForm(agent, cmProfiles, jobTemplates, cmDraining, supervisorForm)
 	if err != nil {
 		return jobModeVerdict, nil, fmt.Errorf("failed to render the dispatch config: %w", err)
 	}
@@ -1276,6 +1456,8 @@ func (r *PlatformAgentReconciler) reconcileA2ADispatcherWithJobMode(ctx context.
 		cm,
 		buildA2ADispatcherConfigRole(agent),
 		buildA2ADispatcherConfigRoleBinding(agent),
+		// The fence before the pod whose listener it guards.
+		buildA2ADispatcherNetworkPolicy(agent),
 		dispatcher,
 	}
 	for _, obj := range owned {
@@ -1332,7 +1514,7 @@ func (r *PlatformAgentReconciler) removeA2ADispatcher(ctx context.Context, agent
 	name := a2aDispatcherName(agent)
 	var errs []error
 	for _, obj := range []client.Object{
-		&appsv1.Deployment{}, &rbacv1.RoleBinding{}, &rbacv1.Role{}, &corev1.ServiceAccount{},
+		&appsv1.Deployment{}, &networkingv1.NetworkPolicy{}, &rbacv1.RoleBinding{}, &rbacv1.Role{}, &corev1.ServiceAccount{},
 	} {
 		if err := r.deleteIfControlled(ctx, agent, obj, types.NamespacedName{Namespace: agent.Namespace, Name: name}); err != nil {
 			errs = append(errs, err)

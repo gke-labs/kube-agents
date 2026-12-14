@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -146,15 +147,16 @@ func TestTheRehydrationPrimerCarriesBothSidesOfEachTurn(t *testing.T) {
 }
 
 // A long conversation outgrows primerCap. The follow-up needs the most
-// recent context most, so whole turns go from the front, the newest stay,
-// and the primer says turns were dropped.
-func TestThePrimerKeepsTheNewestTurnsWhenItMustDropSome(t *testing.T) {
+// recent context most and the opening turn says what the conversation is
+// about, so the opening turn and the newest stay, whole turns go from the
+// middle, and the primer marks where.
+func TestThePrimerKeepsTheOpeningAndNewestTurnsWhenItMustDropSome(t *testing.T) {
 	var turns []string
 	for i := 0; i < 12; i++ {
 		turns = append(turns, "\n"+primerFenced("The user said", strings.Repeat("x", 1000)+" turn-"+string(rune('a'+i))))
 	}
-	got, first := primerFromTurns(turns)
-	if first == 0 {
+	got, kept := primerFromTurns(turns)
+	if len(kept) == len(turns) {
 		t.Error("primerFromTurns says it kept every turn of a primer past the cap")
 	}
 	if len(got) > primerCap {
@@ -163,14 +165,88 @@ func TestThePrimerKeepsTheNewestTurnsWhenItMustDropSome(t *testing.T) {
 	if !strings.Contains(got, "turn-l") {
 		t.Error("the newest turn was dropped")
 	}
-	if strings.Contains(got, "turn-a") {
-		t.Error("the oldest turn was kept over newer ones")
+	if !strings.Contains(got, "turn-a") {
+		t.Error("the opening turn was dropped")
 	}
-	if !strings.Contains(got, primerOmitted) {
-		t.Error("the primer doesn't say earlier turns were omitted")
+	if strings.Contains(got, "turn-b") {
+		t.Error("a middle turn was kept over newer ones")
 	}
-	if small, _ := primerFromTurns(turns[:2]); strings.Contains(small, primerOmitted) {
+	open, gap, newest := strings.Index(got, "turn-a"), strings.Index(got, primerOmitted), strings.Index(got, "turn-l")
+	if gap < 0 {
+		t.Fatal("the primer doesn't say turns were omitted")
+	}
+	if !(open < gap && gap < newest) {
+		t.Errorf("the omitted note isn't between the opening turn and the newer ones:\n%s", got)
+	}
+	if kept[0] != 0 || kept[len(kept)-1] != len(turns)-1 {
+		t.Errorf("kept = %v, want the opening turn first and the newest last", kept)
+	}
+	for n := 1; n < len(kept); n++ {
+		if kept[n] <= kept[n-1] {
+			t.Errorf("kept = %v, not ascending", kept)
+		}
+	}
+	if small, smallKept := primerFromTurns(turns[:2]); strings.Contains(small, primerOmitted) || len(smallKept) != 2 {
 		t.Error("a primer that fits says turns were omitted")
+	}
+}
+
+// #8064: a short opening turn that states a fact, then three full-size turns
+// (the user's text at wakeAskCap, the answer at primerTaskResultCap). Keeping
+// only the newest turns that fit dropped the fact; the follow-up after a
+// reap then couldn't use it.
+func TestThePrimerKeepsAnOpeningFactPastThreeFullTurns(t *testing.T) {
+	full := func(n int) string {
+		return "\n" + primerFenced("The user said", strings.Repeat("u", wakeAskCap-2)+fmt.Sprint(n)) +
+			"\n" + primerFenced("You answered", strings.Repeat("a", primerTaskResultCap-2)+fmt.Sprint(n))
+	}
+	turns := []string{
+		"\n" + primerFenced("The user said", "my staging cluster is called heron-7") +
+			"\n" + primerFenced("You answered", "Noted."),
+		full(1), full(2), full(3),
+	}
+	got, _ := primerFromTurns(turns)
+	if !strings.Contains(got, "heron-7") {
+		t.Errorf("the opening fact is gone after three full turns:\n%.400s", got)
+	}
+	if !strings.Contains(got, strings.Repeat("a", primerTaskResultCap-2)+"3") {
+		t.Error("the newest full turn was dropped")
+	}
+	if len(got) > primerCap {
+		t.Fatalf("primer is %d bytes, over the %d cap", len(got), primerCap)
+	}
+}
+
+// The primer carries every turn while header plus turns fit primerCap,
+// with no omitted note, and drops one the byte they don't.
+func TestThePrimerFitsExactlyAtTheCap(t *testing.T) {
+	room := primerCap - len(primerHeader)
+	first := "\n" + strings.Repeat("f", room/2)
+	second := "\n" + strings.Repeat("s", room-len(first)-1)
+	got, kept := primerFromTurns([]string{first, second})
+	if len(got) != primerCap || len(kept) != 2 || strings.Contains(got, primerOmitted) {
+		t.Fatalf("turns filling the cap exactly: %d bytes, kept %v, omitted note %v", len(got), kept, strings.Contains(got, primerOmitted))
+	}
+	got, kept = primerFromTurns([]string{first, second + "!"})
+	if len(got) > primerCap || len(kept) == 2 || !strings.Contains(got, primerOmitted) {
+		t.Fatalf("one byte past the cap: %d bytes, kept %v", len(got), kept)
+	}
+}
+
+// An opening turn too large to sit beside the newest turn is dropped like
+// any other: the newest turns fill the cap, as before.
+func TestThePrimerDropsAnOpeningTurnTooLargeToKeep(t *testing.T) {
+	big := "\n" + primerFenced("The user said", strings.Repeat("o", primerCap-2000)+" opening")
+	newest := "\n" + primerFenced("The user said", strings.Repeat("n", 3000)+" newest")
+	got, kept := primerFromTurns([]string{big, newest})
+	if strings.Contains(got, " opening") {
+		t.Error("an opening turn that can't sit beside the newest was kept")
+	}
+	if !strings.Contains(got, " newest") || len(kept) != 1 || kept[0] != 1 {
+		t.Errorf("kept = %v, want the newest turn alone", kept)
+	}
+	if !strings.HasPrefix(got, primerHeader+primerOmitted) {
+		t.Error("the primer doesn't mark the dropped opening turn")
 	}
 }
 
@@ -285,8 +361,11 @@ func TestThePrimerCountsOnlyThePeopleOfTheTurnsItKeeps(t *testing.T) {
 		}
 		return false
 	}
-	if has("person-a") {
-		t.Error("the oldest turn was dropped from the primer but its person was counted")
+	if has("person-b") {
+		t.Error("a middle turn was dropped from the primer but its person was counted")
+	}
+	if !has("person-a") {
+		t.Error("the opening turn is in the primer but its person wasn't counted")
 	}
 	if !has("person-l") {
 		t.Error("the newest turn's person wasn't counted")

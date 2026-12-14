@@ -351,7 +351,7 @@ A client of our own carries one risk the unit tests cannot cover by themselves: 
 
 - The fake replays sessions recorded from Microsoft's own SDK against the real service: the negotiate answers, the handshake, `SocketReady`, activities, a replacement and a close. The recordings are captured once, with ids and tokens removed, and kept beside the tests.
 - The supervisor follows the SDK's lifecycle step for step, and its tests cover each case the SDK's own socket-mode tests cover.
-- Before the pull request opens, socket mode runs on the dev install for a day, across more than a hundred replacements, with a message sent on a schedule and the count received compared with the count sent.
+- Before the pull request merges, socket mode runs on the dev install for a day, across more than a hundred replacements, with a message sent on a schedule and the count received compared with the count sent.
 - The receiver counts replacements and reconnects, so a loss in the field shows up beside a number that explains it.
 
 The live plan covers what the spike did not, except two clients at once and load, on the dev install with the test tenant:
@@ -364,17 +364,25 @@ The live plan covers what the spike did not, except two clients at once and load
 6. Each geo blocked in turn.
 7. The switch from HTTPS and back, timed.
 
-The live test of 2026-12-06 (section 4) ran part of the plan.
+The live tests of 2026-12-06 and 2026-12-07 (section 4) ran part of the plan, and the run of 2026-12-08 to 2026-12-09 most of the rest.
 
 - Item 1: the channel mention and the personal chat passed. The group chat was not run.
-- Item 2: the message action's click ran and failed at the dialog. On the corrected build, on 2026-12-07, the dialog opened and the install answered. The card press was not run.
+- Item 2: the message action's click ran and failed at the dialog. On the corrected build, on 2026-12-07, the dialog opened and the install answered. The card press ran on 2026-12-09: a button on an earlier card was pressed and the card showed its result.
 - Item 3 passed: six messages across a replacement, all answered.
 - Item 4 ran twice. The first run had about 88 seconds without a socket, 60 of them the refusal delay after the 401 at start, and the messages sent in the gap were not delivered afterwards. On the corrected build the gap was about 6 seconds, with the broker's 401 retried after one second.
-- Item 5: the sockets stayed open through the broker's restart in both runs. In the second, no message sent across the restart failed at the relay, and the next replacement went through the new broker pod. No activity got a 502 reply frame in either run.
+- Item 5: the sockets stayed open through the broker's restart in both runs. In the second, no message sent across the restart failed at the relay, and the next replacement went through the new broker pod. No activity got a 502 reply frame in either run. On 2026-12-09 the broker pod was deleted while messages were being sent: it was away for about 16 seconds, eight activities got a 502 or 503 reply frame, and Microsoft delivered them again once the broker was back (about 41 messages sent, 49 deliveries at the receiver, 41 handled). The sockets stayed open.
 - Item 6 was not run. The install has no setting that keeps one geo from connecting, and a NetworkPolicy cannot match a host name.
 - Item 7 ran: from `delivery: socket` to three ready geos took 11 seconds, and Microsoft closed the sockets within about a minute of the switch back.
 
-The day-long run and the recordings from Microsoft's SDK have not been made. The group chat and the card press have not been run in socket mode.
+The day-long run and the recordings were made on 2026-12-08 and 2026-12-09, after the pull request opened.
+
+- Recordings: Microsoft's SDK (`microsoft-teams-apps` 2.2.1) ran as the bot against the service, alone (27 sockets over 73 minutes) and beside the receiver (6 sockets over ten minutes, one message). The SDK replaces a socket 60 seconds before its 600-second ticket expires, opens the new one and then closes the old one itself, and no `SocketClosing` was sent. One session, with a message and a replacement, is kept beside the tests with ids, names and tokens replaced, and the replay test plays it.
+- Day-long run: a sender posted one personal message every two minutes for 17 hours, 511 in all. The broker accepted 510, each once; the one other went to the SDK, connected as a second client at the time. The sockets stayed in socket mode for 24 hours, across 158 or 159 replacements in each geo. The replacements span two receiver pods, 75 per geo on the first, because the cluster replaced a node during the night; the new pod had all three geos ready about 6 seconds after it started and no message was missed.
+- Two clients at once: Microsoft accepted both and delivered each message to exactly one of them.
+- A burst: 30 personal messages in 27 seconds were each accepted once.
+- Two drops, both recovered without a lost message: a normal close by Microsoft (ready again after 1.8 seconds) and a socket that timed out (ready again after 3.6 seconds).
+
+The group chat has not been run in socket mode: the test tenant has none.
 
 ## 13. Order of the work
 

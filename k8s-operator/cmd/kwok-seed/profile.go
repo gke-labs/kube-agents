@@ -30,6 +30,14 @@ const (
 	flagNamespaces = "namespaces"
 	flagServices   = "services"
 	flagEvents     = "events"
+
+	// podPayloadKey is the one profile key that is not a count, and has no
+	// flag: bytes of padding the seeder adds to every Pod (payload.go).
+	podPayloadKey = "pod_payload_bytes"
+	// maxPodPayloadBytes keeps a padded Pod far under etcd's 1.5 MiB request
+	// limit, and the annotation half of the padding (128 KiB with its keys)
+	// under the API server's 256 KiB limit on a Pod's annotations.
+	maxPodPayloadBytes = 256 << 10
 )
 
 // countField is one of the profile's counts: its name, which serves as the
@@ -54,14 +62,17 @@ var countFields = []countField{
 }
 
 // profile is the shape of the cluster a run seeds: the object counts the
-// generator and the phases take. tests/scale/kwok/profiles/*.json carry one
-// each; the count flags override single fields.
+// generator and the phases take, and how heavy its Pods are.
+// tests/scale/kwok/profiles/*.json carry one each; the count flags override
+// single counts. PodPayloadBytes is left out of a profile whose Pods are the
+// generator's own, and of the summary such a run writes.
 type profile struct {
-	Nodes      int `json:"nodes"`
-	Pods       int `json:"pods"`
-	Namespaces int `json:"namespaces"`
-	Services   int `json:"services"`
-	Events     int `json:"events"`
+	Nodes           int `json:"nodes"`
+	Pods            int `json:"pods"`
+	Namespaces      int `json:"namespaces"`
+	Services        int `json:"services"`
+	Events          int `json:"events"`
+	PodPayloadBytes int `json:"pod_payload_bytes,omitempty"`
 }
 
 // loadProfile reads a profile file. An unknown key is an error rather than
@@ -100,8 +111,9 @@ func (p profile) counts() map[string]int {
 	return counts
 }
 
-// validate rejects a count of zero or less, and more nodes than pods: pods
-// land on node i mod nodes, so a node past the pod count would stay empty.
+// validate rejects a count of zero or less, more nodes than pods (pods land
+// on node i mod nodes, so a node past the pod count would stay empty), and a
+// Pod payload that is negative or over maxPodPayloadBytes.
 func (p profile) validate() error {
 	counts := p.counts()
 	for _, c := range countFields {
@@ -111,6 +123,9 @@ func (p profile) validate() error {
 	}
 	if p.Pods < p.Nodes {
 		return fmt.Errorf("pods (%d) must be at least nodes (%d) so every node carries a pod", p.Pods, p.Nodes)
+	}
+	if p.PodPayloadBytes < 0 || p.PodPayloadBytes > maxPodPayloadBytes {
+		return fmt.Errorf("%s must be between 0 and %d, got %d", podPayloadKey, maxPodPayloadBytes, p.PodPayloadBytes)
 	}
 	return nil
 }

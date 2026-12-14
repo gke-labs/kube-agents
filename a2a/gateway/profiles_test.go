@@ -77,7 +77,7 @@ func TestResolveProfile(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			profile, target, err := resolveProfile(d, tc.addressee, tc.params)
+			profile, target, err := resolveProfile(d, tc.addressee, tc.params, routeAuthors{})
 			if tc.wantRefusal != "" {
 				if got := refusalOf(t, err); !strings.Contains(got, tc.wantRefusal) {
 					t.Fatalf("refusal = %q, want it to contain %q", got, tc.wantRefusal)
@@ -146,7 +146,7 @@ func TestResolveProfile_TwoProfilesPinnedToOneClusterIsRefused(t *testing.T) {
 	d := testDirectory()
 	d.put("prod-east-2", &lib.AgentCard{Name: "prod-east-2", Parameters: clusterParams,
 		ClusterRef: &lib.ClusterRef{ProjectID: "p1", Location: "us-east1", Cluster: "prod"}})
-	_, _, err := resolveProfile(d, "cluster", targetParams("p1", "us-east1", "prod"))
+	_, _, err := resolveProfile(d, "cluster", targetParams("p1", "us-east1", "prod"), routeAuthors{})
 	if got := refusalOf(t, err); !strings.Contains(got, "more than one agent profile is pinned") {
 		t.Fatalf("refusal = %q", got)
 	}
@@ -160,11 +160,11 @@ func TestResolveProfile_AScriptsOnlyPinIsNotYieldedTo(t *testing.T) {
 	d := testDirectory()
 	d.put("prod-east", nil)
 	d.put("prod-helpers", &lib.AgentCard{Name: "prod-helpers", ClusterRef: &prod, ScriptsOnly: true})
-	if profile, _, err := resolveProfile(d, "cluster", targetParams("p1", "us-east1", "prod")); err != nil || profile != "cluster" {
+	if profile, _, err := resolveProfile(d, "cluster", targetParams("p1", "us-east1", "prod"), routeAuthors{}); err != nil || profile != "cluster" {
 		t.Fatalf("with only a scriptsOnly pin: profile, err = %q, %v; want cluster", profile, err)
 	}
 	d.put("prod-east", &lib.AgentCard{Name: "prod-east", Parameters: clusterParams, ClusterRef: &prod})
-	if profile, _, err := resolveProfile(d, "cluster", targetParams("p1", "us-east1", "prod")); err != nil || profile != "prod-east" {
+	if profile, _, err := resolveProfile(d, "cluster", targetParams("p1", "us-east1", "prod"), routeAuthors{}); err != nil || profile != "prod-east" {
 		t.Fatalf("beside another pin: profile, err = %q, %v; want prod-east", profile, err)
 	}
 }
@@ -175,7 +175,7 @@ func TestResolveProfile_ASpecialistIgnoresAnAmbiguousPin(t *testing.T) {
 	d := testDirectory()
 	d.put("prod-east-2", &lib.AgentCard{Name: "prod-east-2", Parameters: clusterParams,
 		ClusterRef: &lib.ClusterRef{ProjectID: "p1", Location: "us-east1", Cluster: "prod"}})
-	profile, _, err := resolveProfile(d, "tse", targetParams("p1", "us-east1", "prod"))
+	profile, _, err := resolveProfile(d, "tse", targetParams("p1", "us-east1", "prod"), routeAuthors{})
 	if err != nil || profile != "tse" {
 		t.Fatalf("profile, err = %q, %v; want tse", profile, err)
 	}
@@ -184,7 +184,7 @@ func TestResolveProfile_ASpecialistIgnoresAnAmbiguousPin(t *testing.T) {
 func TestResolveProfile_ADeletedCardIsForgotten(t *testing.T) {
 	d := testDirectory()
 	d.put("prod-east", nil)
-	profile, _, err := resolveProfile(d, "cluster", targetParams("p1", "us-east1", "prod"))
+	profile, _, err := resolveProfile(d, "cluster", targetParams("p1", "us-east1", "prod"), routeAuthors{})
 	if err != nil || profile != "cluster" {
 		t.Fatalf("profile, err = %q, %v; want the generic profile once the pinned one is gone", profile, err)
 	}
@@ -608,7 +608,7 @@ func TestProfileRoute_ASpecialistOnAPinnedReadOnlyClusterIsRefusedAboveRead(t *t
 		ClusterRef: &lib.ClusterRef{ProjectID: "p1", Location: "us-east1", Cluster: "prod"}})
 	g := &Gateway{profiles: d, log: slog.New(slog.NewTextHandler(io.Discard, nil))}
 
-	_, err := g.profileRouteFor("tse", targetParams("p1", "us-east1", "prod"), capability.TierUnattended, "top")
+	_, err := g.profileRouteFor("tse", targetParams("p1", "us-east1", "prod"), capability.TierUnattended, "top", routeAuthors{})
 	if got := refusalOf(t, err); !strings.Contains(got, "pinned to prod-east, which doesn't allow tier unattended") {
 		t.Fatalf("refusal = %q", got)
 	}

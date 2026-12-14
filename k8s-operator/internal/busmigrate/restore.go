@@ -52,6 +52,11 @@ const restoreStartTimeout = 30 * time.Second
 // restoreSettlePoll is how often WaitRestored reads the stream again.
 var restoreSettlePoll = 250 * time.Millisecond
 
+// restoreRaiseTimeout bounds, per stream, the retry loop that raises a
+// restored stream's replica count (RaiseReplicas). A var so tests can
+// shorten it.
+var restoreRaiseTimeout = time.Minute
+
 // listAssigned is AssignedDurables' read of the stream's consumer list, a
 // variable so a test can make the server's assignments lag the restore.
 var listAssigned = consumerNames
@@ -67,8 +72,12 @@ type Metadata struct {
 	State  nats.StreamState  `json:"state"`
 	// TakenAt is when the snapshot pod took the snapshot, by its clock: the
 	// moment State describes, which the restore measures the oldest
-	// message's age from. Pinned with the rest of the file by the
-	// operator's digest. Absent in a snapshot taken before the field.
+	// message's age from. It is stamped when the snapshot request returns,
+	// and the server answers that request before any data moves, so it is
+	// late by one round trip whatever the stream's size
+	// (TestASnapshotAnswersBeforeItsDataMoves). Pinned with the rest of the
+	// file by the operator's digest. Absent in a snapshot taken before the
+	// field.
 	TakenAt time.Time `json:"takenAt,omitzero"`
 }
 
@@ -150,8 +159,9 @@ var ErrOutsidePolicy = errors.New("config is outside the operator's policy")
 
 // ErrOverRenderedLimits is a snapshot that does not fit the limits the
 // operator renders for its stream: more bytes than the rendered max_bytes, or
-// an oldest message older than the rendered max_age. The restore refuses it
-// rather than let the server trim the stream to fit, and the run turns back.
+// an oldest message older than the rendered max_age by more than MaxAgeSlack.
+// The restore refuses it rather than let the server trim the stream to fit,
+// and the run turns back.
 var ErrOverRenderedLimits = errors.New("snapshot does not fit the operator's rendered limits")
 
 // withRenderedLimits is cfg with the limits the operator renders, which the
@@ -162,7 +172,7 @@ var ErrOverRenderedLimits = errors.New("snapshot does not fit the operator's ren
 // (widenedMaxConsumers).
 func withRenderedLimits(cfg nats.StreamConfig, policy StreamPolicy) nats.StreamConfig {
 	cfg.MaxBytes = policy.MaxBytes
-	cfg.MaxAge = policy.MaxAge
+	cfg.MaxAge = widenedMaxAge(cfg.MaxAge, policy.MaxAge, policy.KeepWiderMaxAge)
 	cfg.MaxConsumers = widenedMaxConsumers(cfg.MaxConsumers, policy.MaxConsumers)
 	return cfg
 }
@@ -181,18 +191,59 @@ func widenedMaxConsumers(snapshot, rendered int) int {
 	return rendered
 }
 
+// widenedMaxAge is the max_age a forward restore creates a stream with: the
+// render's, unless keepWider and the snapshot's is longer. A snapshot with no
+// age (zero) keeps none: zero is an age not yet set, and the render's is only
+// the floor, which can be shorter than the install's bound, so setting it
+// could drop entries still in use. A render of zero is no age either way.
+func widenedMaxAge(snapshot, rendered time.Duration, keepWider bool) time.Duration {
+	if !keepWider || rendered <= 0 {
+		return rendered
+	}
+	if snapshot <= 0 {
+		return 0
+	}
+	return max(snapshot, rendered)
+}
+
+// MaxAgeSlack is how far past a stream's max_age its oldest message may be
+// before a migration's fit checks call it over the age: this one, at the
+// restore, and the operator's before the write freeze. nats-server expires a
+// message after its max_age, not at it: its age timer fires no sooner than
+// 250ms apart and reads a clock that ticks every 100ms, so a stream with
+// steady writes holds an oldest message up to about 350ms past its max_age
+// (measured on the shipped server and each upgrade hop), and a fallback path
+// waits 2s. The checks also compare the server's timestamp with another
+// pod's clock. 10s is well above all of that and well below the shortest
+// max_age the operator renders (an hour), so a stream an earlier install
+// kept longer is still refused.
+const MaxAgeSlack = 10 * time.Second
+
+// OlderThanMaxAge says whether a stream whose oldest message is from first
+// is over maxAge at now, allowing MaxAgeSlack. A maxAge of zero or less is
+// no age.
+func OlderThanMaxAge(first, now time.Time, maxAge time.Duration) bool {
+	// Slack off the measured age rather than onto maxAge, and only off an age
+	// above it: now.Sub saturates at both ends, so maxAge+MaxAgeSlack would
+	// wrap near the largest age and age-MaxAgeSlack near the smallest (a
+	// first far after now).
+	age := now.Sub(first)
+	return maxAge > 0 && !first.IsZero() && age > MaxAgeSlack && age-MaxAgeSlack > maxAge
+}
+
 // fitsRenderedLimits refuses a snapshot whose state, as its pinned metadata
 // records it, does not fit the rendered limits at now: the moment the
 // snapshot was taken. Measured then, a stream the live bus already trims to
 // the rendered max_age fits, though its oldest message ages past it during
 // the freeze (the restored stream's own max_age trims that); one an earlier
-// install kept longer does not. A limit of zero or less is no limit.
+// install kept longer does not. The age allows MaxAgeSlack, the server's
+// lateness in trimming. A limit of zero or less is no limit.
 func fitsRenderedLimits(name string, state nats.StreamState, policy StreamPolicy, now time.Time) error {
 	if policy.MaxBytes > 0 && state.Bytes > uint64(policy.MaxBytes) {
 		return fmt.Errorf("stream %s: %w: the snapshot holds %d bytes, over the rendered max_bytes of %d", name, ErrOverRenderedLimits, state.Bytes, policy.MaxBytes)
 	}
-	if policy.MaxAge > 0 && state.Msgs > 0 && !state.FirstTime.IsZero() && now.Sub(state.FirstTime) > policy.MaxAge {
-		return fmt.Errorf("stream %s: %w: its oldest message, from %s, is older than the rendered max_age of %s", name, ErrOverRenderedLimits, state.FirstTime.UTC().Format(time.RFC3339), policy.MaxAge)
+	if state.Msgs > 0 && OlderThanMaxAge(state.FirstTime, now, policy.MaxAge) {
+		return fmt.Errorf("stream %s: %w: its oldest message, from %s, is older than the rendered max_age of %s by more than %s", name, ErrOverRenderedLimits, state.FirstTime.UTC().Format(time.RFC3339), policy.MaxAge, MaxAgeSlack)
 	}
 	return nil
 }
@@ -235,6 +286,9 @@ func RestoreVerifiedCounting(ctx context.Context, nc *nats.Conn, cfg nats.Stream
 	// The stream is held to the width it is sent with, on the way in and on
 	// read-back, as it is to the rendered max_bytes and max_age.
 	policy.MaxConsumers = cfg.MaxConsumers
+	// And to the age it is sent with, which a policy that keeps a wider
+	// max_age may have taken from the snapshot (widenedMaxAge).
+	policy.MaxAge = cfg.MaxAge
 	if d := policy.Check(cfg); len(d) != 0 {
 		return 0, fmt.Errorf("stream %s: %w: %s", cfg.Name, ErrOutsidePolicy, strings.Join(d, "; "))
 	}
@@ -298,8 +352,9 @@ func restoreChecked(ctx context.Context, nc *nats.Conn, cfg nats.StreamConfig, s
 	consumers, err := restore(ctx, nc, cfg, state, data, wantDigest)
 	if err != nil {
 		if errors.Is(err, ErrDigestMismatch) {
-			if derr := request(ctx, nc, fmt.Sprintf(streamDeleteSubject, cfg.Name), nil, nil); derr != nil {
-				return 0, fmt.Errorf("stream %s: %w, and freeing its name failed: %v", cfg.Name, err, derr)
+			derr := request(ctx, nc, fmt.Sprintf(streamDeleteSubject, cfg.Name), nil, nil)
+			if isStreamNotFound(derr) {
+				derr = nil
 			}
 			// The abandoned restore is still open on the server until its
 			// stall timer fires, and that cleanup removes whatever
@@ -307,6 +362,9 @@ func restoreChecked(ctx context.Context, nc *nats.Conn, cfg nats.StreamConfig, s
 			// started sooner would be deleted under its caller.
 			if werr := waitOutAbandonedRestore(ctx); werr != nil {
 				return 0, werr
+			}
+			if derr != nil {
+				return 0, fmt.Errorf("stream %s: %w, and freeing its name failed: %v", cfg.Name, err, derr)
 			}
 		}
 		return 0, fmt.Errorf("stream %s: %w", cfg.Name, err)
@@ -675,13 +733,35 @@ func allCurrent(peers []*nats.PeerInfo) bool {
 }
 
 // RaiseReplicas sets a restored stream to n replicas through an update that
-// sends its full config with only the replica count changed.
+// sends its full config with only the replica count changed, retrying across
+// transient timeouts or API errors up to restoreRaiseTimeout. If an earlier
+// timed-out update already applied on the server, reading back n replicas
+// finishes the raise without sending a second update.
 func RaiseReplicas(ctx context.Context, nc *nats.Conn, name string, n int) error {
-	info, err := streamInfo(ctx, nc, name)
-	if err != nil {
-		return err
+	rctx, cancel := context.WithTimeout(ctx, restoreRaiseTimeout)
+	defer cancel()
+	var lastErr error
+	for {
+		info, err := streamInfo(rctx, nc, name)
+		if err == nil {
+			if info.Config.Replicas == n {
+				return nil
+			}
+			cfg := info.Config
+			cfg.Replicas = n
+			if err = updateStream(rctx, nc, name, cfg); err == nil {
+				return nil
+			}
+		}
+		if rctx.Err() == nil || lastErr == nil {
+			lastErr = err
+		}
+		t := time.NewTimer(restoreSettlePoll)
+		select {
+		case <-rctx.Done():
+			t.Stop()
+			return lastErr
+		case <-t.C:
+		}
 	}
-	cfg := info.Config
-	cfg.Replicas = n
-	return updateStream(ctx, nc, name, cfg)
 }

@@ -221,8 +221,28 @@ func (g *Gateway) noticeChildWaiting(ctx context.Context, rec *SessionRecord) {
 		return
 	}
 	cur := fresh.ActiveTask
+	if !cur.ProfileFullAt.IsZero() {
+		// The at-limit notice is on the line and says more (#8830): one
+		// notice per task.
+		return
+	}
 	rs, still := g.lineStillWaiting(cur.TaskID)
 	if !still {
+		return
+	}
+	// The dispatcher's hold notice already says the child is queued and why
+	// (applyHoldNotice, #4362); the waiting notice says only that it hasn't
+	// started, so it would replace the cause with less. The line is left as
+	// it is, but recorded as a waiting line, so the grace still closes it in
+	// place (closeWaitingLine reads the record) rather than leaving its ⏳ and
+	// posting the never-started notice beside it.
+	if rs.holdNoticeShown {
+		if cur.WaitingNoticeAt.IsZero() {
+			cur.WaitingNoticeAt = time.Now().UTC()
+			if err := g.reg.Put(ctx, fresh); err != nil {
+				g.log.Error("waiting notice: record write failed", "conversation", fresh.Key, "err", err)
+			}
+		}
 		return
 	}
 	// The line names the agent, so the delegation note the relay appends
@@ -260,7 +280,8 @@ func (g *Gateway) noticeChildWaiting(ctx context.Context, rec *SessionRecord) {
 // The caller holds the session lock.
 func (g *Gateway) closeWaitingLine(rec *SessionRecord) bool {
 	active := rec.ActiveTask
-	if active == nil || active.WaitingNoticeAt.IsZero() || active.StatusMsgID == "" || active.Detached || active.LineClosed {
+	if active == nil || (active.WaitingNoticeAt.IsZero() && active.ProfileFullAt.IsZero()) ||
+		active.StatusMsgID == "" || active.Detached || active.LineClosed {
 		return false
 	}
 	ref, ok := rec.TaskRefFor(active.TaskID)

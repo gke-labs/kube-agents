@@ -63,6 +63,21 @@ def _scorer_ceiling_marker() -> str:
 
 
 SCORER_CEILING_MARKER = _scorer_ceiling_marker()
+
+
+def _scorer_not_independent_marker() -> str:
+    for line in SCORER.read_text(encoding="utf-8").splitlines():
+        if line.startswith("NOT_INDEPENDENT_MARKER = "):
+            return line.split("=", 1)[1].strip().strip('"')
+    raise AssertionError(f"NOT_INDEPENDENT_MARKER not found in {SCORER}")
+
+
+SCORER_NOT_INDEPENDENT_MARKER = _scorer_not_independent_marker()
+# The scorer's wording (scoring.classify_rep), with the harness's cause as the detail.
+NOT_INDEPENDENT = (
+    f"{SCORER_NOT_INDEPENDENT_MARKER}: the repetition was not independent of an earlier one, so it is set aside rather than graded "
+    f"(cards t_1a2b3c4d, which an earlier run's purge owed, were still on the board when this run started, so its role-history digest could show their summaries)"
+)
 FORGES = SCORER.parent / "forges.py"
 
 
@@ -94,6 +109,7 @@ def rep(letter):
         "c": {"result": "infra", "reason": CEILING},
         "g": {"result": "infra", "reason": FORGE},
         "b": {"result": "fail", "reason": FORGE_RUNG_2},
+        "d": {"result": "infra", "reason": NOT_INDEPENDENT},
     }[letter]
 
 
@@ -251,6 +267,70 @@ class RepAndOutcomeTest(unittest.TestCase):
         mixed = run(2, 1, T0, tasks=gate_tasks() + [task("x", "cci")], result="SUCCESS")
         self.assertEqual(case(classify_run(mixed, [mixed], health_at=STORM), "x")["cls"], "storm")
 
+
+    def test_the_not_independent_marker_is_the_scorers(self):
+        self.assertEqual(classify.NOT_INDEPENDENT_MARKER, SCORER_NOT_INDEPENDENT_MARKER)
+
+    def test_a_not_independent_rep_is_its_own_kind_not_a_storm(self):
+        self.assertEqual(classify.rep_kind({"result": "infra", "reason": NOT_INDEPENDENT}), classify.REP_DEPENDENT)
+        self.assertEqual(classify.REP_DEPENDENT, "dependent")
+        quoted = f"{NEVER_RAN} ({SCORER_NOT_INDEPENDENT_MARKER} quoted)"
+        self.assertEqual(classify.rep_kind({"result": "infra", "reason": quoted}), "storm", "the marker must lead")
+        # The harness's free-text cause after the marker cannot pull it into another kind.
+        cause = f"{NOT_INDEPENDENT[:-1]}; {SCORER_CEILING_MARKER} (fixture-drift:x: y))"
+        self.assertEqual(classify.rep_kind({"result": "infra", "reason": cause}), "dependent")
+        self.assertEqual(classify.rep_kind({"result": "pass", "reason": NOT_INDEPENDENT}), "pass")
+
+    def test_a_fail_then_dependent_reps_reads_as_a_collapse_whatever_the_case_line_says(self):
+        """The scorer grades a fail followed by repetitions set aside on its leftovers as not
+        evaluated, so the build log's case line reads infra. The dashboard classifies from the
+        repetitions and still flags it: one graded fail and nothing passed is a collapse, not a
+        storm and not an all-infra case."""
+        t = task("x", "fdd")
+        t["result"] = "infra"
+        self.assertEqual(classify.outcome_of(classify.rep_counts(t)), "failed")
+        target = run(1, 1, T0, tasks=[t] + gate_tasks())
+        self.assertIn("x", classify.collapsed_cases(target))
+        self.assertEqual(classify.storm_reps(target), 0)
+
+    def test_not_independent_reps_are_ungraded_and_outside_the_storm_count(self):
+        counts = classify.rep_counts(task("a", "ddd"))
+        self.assertEqual((counts["pass"], counts["fail"], counts["infra"], counts["dependent"]), (0, 0, 0, 3))
+        self.assertEqual(classify.outcome_of(counts), "infra")
+        self.assertEqual(classify.outcome_of(classify.rep_counts(task("a", "pdd"))), "passed", "a pass beside dependent reps is a clean pass")
+        self.assertEqual(classify.outcome_of(classify.rep_counts(task("a", "fdd"))), "failed", "dependent reps never soften a collapse")
+        target = run(1, 1, T0, tasks=[task("x", "ddd"), task("y", "ddi")] + gate_tasks())
+        self.assertEqual((classify.storm_reps(target), classify.dependent_reps(target)), (1, 5))
+        rates = classify.case_pass_rates([target, run(2, 2, T0, tasks=[task("x", "pdd")])], T0)
+        self.assertEqual(rates["x"], 1.0, "the denominator is graded reps only")
+        # Six dependent reps on one run are not the storm's run signature.
+        many = run(3, 3, T0, tasks=[task(n, "ddd") for n in sorted(ADMITTED)], result="FAILURE")
+        self.assertEqual(classify.storm_reps(many), 0)
+        self.assertFalse(classify_run(many, [many], health_at=STORM)["matches_incident"], "dependent reps are not the storm's signature")
+
+    def test_a_case_lost_to_an_earlier_repetition_is_classed_not_independent(self):
+        target = run(1, 1, T0, tasks=gate_tasks() + [task("x", "ddd")], result="SUCCESS")
+        verdict = classify_run(target, [target], health_at=STORM)
+        row = case(verdict, "x")
+        self.assertEqual((row["outcome"], row["cls"], row["do"]), ("infra", classify.CLS_NOT_INDEPENDENT, classify.DO_NOT_INDEPENDENT))
+        self.assertEqual(row["reps"]["dependent"], 3)
+        self.assertEqual(verdict["storm_reps"], 0)
+        # Beside another kind, that kind names the case; beside a storm rep, the storm's rules decide.
+        for letters, cls in (("ddc", classify.CLS_CEILING), ("ddg", classify.CLS_FORGE), ("ddi", "storm")):
+            mixed = run(2, 1, T0, tasks=gate_tasks() + [task("x", letters)], result="SUCCESS")
+            self.assertEqual(case(classify_run(mixed, [mixed], health_at=STORM), "x")["cls"], cls, letters)
+
+    def test_nothing_graded_because_of_earlier_repetitions_says_so(self):
+        target = run(1, 1, T0, tasks=[task(n, "ddd") for n in sorted(ADMITTED)], result="FAILURE")
+        verdict = classify_run(target, [target])
+        self.assertEqual(verdict["verdict"], "infra")
+        self.assertIn("not independent of an earlier one", verdict["headline"])
+        self.assertNotIn("quota storm's shape", verdict["lede"])
+        names = sorted(ADMITTED)
+        mix = run(2, 2, T0, tasks=[task(n, "ddd" if i % 2 else "ccc") for i, n in enumerate(names)], result="FAILURE")
+        verdict = classify_run(mix, [mix])
+        self.assertIn("earlier repetition's leftovers", verdict["headline"])
+        self.assertNotIn("quota storm's shape", verdict["lede"])
 
     def test_the_forge_marker_is_the_bench_modules(self):
         self.assertEqual(classify.FORGE_UNAVAILABLE_MARKER, FORGE_MARKER)
@@ -1072,6 +1152,35 @@ class FixtureDriftTest(unittest.TestCase):
         verdict = classify_run(target, [target])
         self.assertIn("drifted", verdict["headline"])
         self.assertEqual(verdict["verdict"], "infra")
+
+
+# A stored-report miss's reason ends with the finding ids its document held
+# (bench/kube_agents_bench/verifiers.py stored_ids_note). An id can hold
+# `rate-limit`, which STORM_REASON_RE reads as a rate-limited run.
+STORED_IDS_MISS = (
+    "VerificationCorrectness=0.0 (floor 1.0) -- the-report: no_forge/local: no finding in its document has an "
+    "id containing ['blocking-pdb.'] (its finding ids: no-pdb.seeded-a.shop.deployment-rate-limiter, "
+    "probes-liveness.seeded-a.shop.deployment-rate-limiter)"
+)
+
+
+class StoredIdsNoteTest(unittest.TestCase):
+    def test_an_id_in_the_note_is_not_read_as_the_harness_wording(self):
+        for reason in (STORED_IDS_MISS, STORED_IDS_MISS[: STORED_IDS_MISS.index("rate-limiter") + len("rate-limiter")], STORED_IDS_MISS.replace("(its finding ids: no-pdb", "(its finding ids: rate-limit-pool")):
+            self.assertEqual(classify.rep_kind({"result": "fail", "reason": reason}), "fail", reason)
+
+    def test_an_empty_document_note_is_taken_out_too(self):
+        reason = "VerificationCorrectness=0.0 (floor 1.0) -- x: no finding in its document has an id containing ['a'] (its document holds no finding)"
+        self.assertEqual(classify.STORED_IDS_NOTE_RE.sub("", reason), reason[: reason.index(" (its document")])
+
+    def test_the_harness_wording_outside_the_note_still_reads_as_a_storm(self):
+        storm = "the agent's model call hit a rate limit (HTTP 429) before it answered" + STORED_IDS_MISS[STORED_IDS_MISS.index(" (its finding ids"):]
+        self.assertEqual(classify.rep_kind({"result": "fail", "reason": storm}), "storm")
+
+    def test_the_note_is_the_one_the_bench_writes(self):
+        source = (pathlib.Path(__file__).resolve().parents[1] / "bench" / "kube_agents_bench" / "verifiers.py").read_text(encoding="utf-8")
+        self.assertIn('" (its finding ids: ', source)
+        self.assertIn('" (its document holds no finding)"', source)
 
 
 if __name__ == "__main__":

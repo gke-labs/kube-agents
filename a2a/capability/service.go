@@ -86,6 +86,10 @@ const (
 	ReplyPrefix = "a2a.cap.reply."
 	// ReplyPublish is the verifier's whole publish grant on this path.
 	ReplyPublish = ReplyPrefix + ">"
+
+	// askConnPoll paces the check for a dropped or reconnected connection
+	// while one ask waits for its reply.
+	askConnPoll = 20 * time.Millisecond
 )
 
 // ReplySubject is where one request's answer goes. The caller's own name is
@@ -693,18 +697,23 @@ func (c *Client) check(ctx context.Context, req Request) (Response, error) {
 // errUnreachable and, once the window is spent, a refusal. A reply with no id
 // is dropped the same way (acceptUnechoedReply).
 func (c *Client) ask(ctx context.Context, timeout time.Duration, reply string, sub *nats.Subscription, body []byte, id string) (Response, error) {
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	if !c.nc.IsConnected() {
+		return Response{}, errUnreachable
+	}
+	askCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	if err := c.nc.PublishRequest(c.subject, reply, body); err != nil {
 		return Response{}, errUnreachable
 	}
+	stopWatch, _ := watchConnDrop(askCtx, c.nc, cancel)
+	defer stopWatch()
 	for {
 		// No responders arrives here as nats.ErrNoResponders, within a
 		// millisecond: the server answers a request on a subject nobody is
 		// subscribed to with a 503 status. That is the shape of the gap after
 		// a bus restart, and the reason it was refused at once before the
 		// retry.
-		msg, err := sub.NextMsgWithContext(ctx)
+		msg, err := sub.NextMsgWithContext(askCtx)
 		if err != nil {
 			return Response{}, errUnreachable
 		}

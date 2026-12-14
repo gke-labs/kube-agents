@@ -197,6 +197,86 @@ def test_a_missing_required_finding_is_named_before_a_forbidden_one(root):
     assert "no finding in its document has an id containing ['debug-binding']" in result.reason
 
 
+def test_a_missing_required_finding_lists_the_ids_the_document_holds(root):
+    """A miss says what was stored, so a misspelt or shortened id is told from a missing finding."""
+    _store(root, finished=STARTED + timedelta(minutes=12), ids=(SCOPED_ID,))
+    result = _verify()
+    assert result.status == "fail"
+    assert f"(its finding ids: {SCOPED_ID})" in result.reason
+
+
+def test_an_empty_document_says_it_holds_no_finding(root):
+    _store(root, finished=STARTED + timedelta(minutes=12), ids=())
+    result = _verify()
+    assert result.status == "fail"
+    assert "(its document holds no finding)" in result.reason
+
+
+def test_a_finding_block_miss_lists_the_ids_too(root):
+    _store(root, finished=STARTED + timedelta(minutes=12), ids=(SCOPED_ID,))
+    result = _verify(required_finding_phrases=[], finding={"id_contains": ["debug-binding"]})
+    assert result.status == "fail"
+    assert "every one of ['debug-binding']" in result.reason
+    assert f"(its finding ids: {SCOPED_ID})" in result.reason
+
+
+def test_the_listed_ids_are_capped_with_a_count():
+    ids = [f"no-pdb.seeded-a.ns.deployment-w{i}" for i in range(verifiers.STORED_IDS_LISTED + 7)]
+    note = verifiers.stored_ids_note(ids)
+    assert ids[verifiers.STORED_IDS_LISTED - 1] in note
+    assert ids[verifiers.STORED_IDS_LISTED] + "," not in note and not note.endswith(ids[verifiers.STORED_IDS_LISTED] + ")")
+    assert f"and 7 more, {len(ids)} in all)" in note
+    assert verifiers.stored_ids_note(ids[:3]) == " (its finding ids: " + ", ".join(ids[:3]) + ")"
+
+
+def test_a_near_miss_is_listed_first_whatever_its_place():
+    """The shortened id the phrase was written against comes first, past the cap's cut."""
+    filler = [f"probes-liveness.seeded-a.ns.deployment-w{i}" for i in range(verifiers.STORED_IDS_LISTED + 5)]
+    near = "blocking-pdb.evals-36-us-central1.seeded-upgrade.poddisruptionbudget-pinned-batch-76dea3"
+    note = verifiers.stored_ids_note([*filler, near], ["poddisruptionbudget-pinned-batch-runner"])
+    assert note.startswith(f" (its finding ids: {near}, ")
+
+
+def test_a_near_miss_outranks_the_same_checks_other_findings():
+    """A fragment set names the check and the resource: sharing the check's slug alone isn't a near miss.
+
+    The near miss shares less of the resource (14 characters, the rest shortened
+    away) than the check slug's 20, so only adding the runs up puts it ahead.
+    """
+    filler = [f"single-zone-nodepool.seeded-a._.nodepool-pool-w{i}" for i in range(verifiers.STORED_IDS_LISTED + 5)]
+    near = "single-zone-nodepool.evals-36-us-central1._.nodepool-decla-1a2b3c"
+    note = verifiers.stored_ids_note([*filler, near], ["single-zone-nodepool.", "nodepool-declared-zonal-pool"])
+    assert note.startswith(f" (its finding ids: {near}, ")
+
+
+def test_the_phrase_miss_lists_its_near_miss_first(root):
+    """The call site, not only the helper: the missed phrase reaches the ordering."""
+    filler = tuple(f"probes-liveness.seeded-a.ns.deployment-w{i}" for i in range(verifiers.STORED_IDS_LISTED + 5))
+    near = "blocking-pdb.evals-36-us-central1.seeded-upgrade.poddisruptionbudget-pinned-batch-76dea3"
+    _store(root, finished=STARTED + timedelta(minutes=12), ids=(*filler, near))
+    result = _verify(required_finding_phrases=["poddisruptionbudget-pinned-batch-runner"])
+    assert result.status == "fail"
+    assert f"(its finding ids: {near}, " in result.reason
+
+
+def test_the_finding_block_miss_lists_its_near_miss_first(root):
+    filler = tuple(f"probes-liveness.seeded-a.ns.deployment-w{i}" for i in range(verifiers.STORED_IDS_LISTED + 5))
+    near = "blocking-pdb.evals-36-us-central1.seeded-upgrade.poddisruptionbudget-pinned-batch-76dea3"
+    _store(root, finished=STARTED + timedelta(minutes=12), ids=(*filler, near))
+    result = _verify(required_finding_phrases=[], finding={"id_contains": ["blocking-pdb.", "poddisruptionbudget-pinned-batch-runner"]})
+    assert result.status == "fail"
+    assert f"(its finding ids: {near}, " in result.reason
+
+
+def test_exactly_the_cap_lists_every_id_and_no_count():
+    ids = [f"no-pdb.seeded-a.ns.deployment-w{i}" for i in range(verifiers.STORED_IDS_LISTED)]
+    assert verifiers.stored_ids_note(ids) == " (its finding ids: " + ", ".join(ids) + ")"
+
+
+def test_a_blank_id_is_shown_as_such():
+    assert verifiers.stored_ids_note(["", "no-pdb.a.b.c"]) == " (its finding ids: <no id>, no-pdb.a.b.c)"
+
+
 EVIDENCE = "They differ in addresses 10.0.0.1 in team-a/x, 10.0.0.2 in team-b/x."
 
 
@@ -737,6 +817,29 @@ def test_forbidden_text_is_searched_in_the_values_as_they_are_stored(root, forbi
     assert _verify_finding(forbidden_text=[forbidden]).status == status
 
 
+@pytest.mark.parametrize(
+    ("required", "action", "status"),
+    [
+        ("loadBalancerSourceRanges", "Set the Service's loadBalancerSourceRanges.", "pass"),
+        ("loadBalancerSourceRanges", "Enable authorized networks.", "fail"),
+        # A key name of the stored finding is not its text.
+        ("action", "Enable authorized networks.", "fail"),
+    ],
+    ids=["held", "missing", "the-key-action"],
+)
+def test_required_text_is_searched_in_the_finding_it_names(root, required, action, status):
+    _store_finding(root, action=action, note=f"{UPDATE} seeded-c {ENABLE} {RANGES}=<ranges>")
+    result = _verify_finding(required_text=[required])
+    assert result.status == status
+    if status == "fail":
+        assert "does not hold" in result.reason
+
+
+def test_an_empty_required_text_entry_is_refused_at_load():
+    with pytest.raises(ValueError, match="empty entry"):
+        _verify_finding(required_text=["loadBalancerSourceRanges", ""])
+
+
 def test_a_run_that_did_not_file_the_finding_fails(root):
     _store_finding(root, fid="authorized-networks.acme-us-central1-a-seeded-a._.cluster-seeded-a")
     result = _verify_finding(remediation_kind="gcloud")
@@ -1061,4 +1164,103 @@ def test_a_report_not_stored_by_a_full_scheduled_run_fails(root, extra):
 def test_a_scheduled_run_without_the_outlier_finding_fails(root, fid):
     _store_scheduled_drift(root, {"scheduled": True}, fid=fid)
     result = AuditReportStoredVerifier(**_scheduled_drift_check()).verify(ONE_READ)
+    assert result.status == "fail"
+
+
+# --- the other audits' scheduled runs (fleet-audit-scheduled-*-run-files-the-finding) ---
+
+# Each case's audit, the id its planted defect files, and ids one condition
+# away from it: the same check on another object, another check on the same
+# object.
+SCHEDULED_RUN_CASES = {
+    "fleet-audit-scheduled-obtainability-run-files-the-finding": (
+        "obtainability-audit",
+        "no-pdb.acme-us-central1-a-seeded-a.seeded-reliability.deployment-checkout-gateway",
+        ["no-pdb.acme-us-central1-a-seeded-a.seeded-reliability.deployment-storefront",
+         "blocking-pdb.acme-us-central1-a-seeded-a.seeded-reliability.deployment-checkout-gateway"],
+    ),
+    "fleet-audit-scheduled-stockout-prevention-run-files-the-finding": (
+        "stockout-prevention",
+        "single-zone-nodepool.acme-us-central1-a-seeded-a._.nodepool-pinned-inference-pool",
+        ["single-zone-nodepool.acme-us-central1-a-seeded-a._.nodepool-dev-reserved-pool",
+         "spot-scarcity-risk.acme-us-central1-a-seeded-a._.nodepool-pinned-inference-pool"],
+    ),
+    "fleet-audit-scheduled-networking-run-files-the-finding": (
+        "gcp-networking-fabric-audit",
+        "firewall-world-open-ingress.project-acme._.firewallrule-world-open-2379-seeded",
+        ["firewall-world-open-ingress.project-acme._.firewallrule-k8s-fw-svc-mgmt-1",
+         "firewall-shadowed-rule.project-acme._.firewallrule-world-open-2379-seeded"],
+    ),
+    "fleet-audit-scheduled-patch-run-files-the-finding": (
+        "security-patch-orchestrator",
+        "master-behind.acme-us-central1-a-seeded-b._.cluster-seeded-b",
+        ["master-behind.acme-us-central1-a-seeded-c._.cluster-seeded-c",
+         "nodes-behind.acme-us-central1-a-seeded-b._.cluster-seeded-b"],
+    ),
+    "fleet-audit-scheduled-cost-run-files-the-finding": (
+        "fleet-wide-cost-analysis",
+        "overrequest.acme-us-central1-a-seeded-a.seeded-family.deployment-calibration",
+        ["overrequest.acme-us-central1-a-seeded-a.seeded-cpu-cycle.deployment-cpu-burst",
+         "probes-liveness.acme-us-central1-a-seeded-a.seeded-family.deployment-calibration"],
+    ),
+}
+
+
+def _scheduled_run_check(case: str) -> dict:
+    """The case's objective as its file declares it, less the stack's state file, so the run's start is the bound."""
+    spec = yaml.safe_load((REPO / "bench" / "tasks" / case / "task.yaml").read_text())["verification_spec"]
+    (objective,) = [entry for entry in spec if entry["check"]["type"] == "audit_report_stored"]
+    check = dict(objective["check"])
+    assert check.pop("since_state_file") == "/opt/data/.bench-audit-chat-report.json"
+    return check
+
+
+def _store_scheduled_run(root: Path, audit: str, fid: str, extra: dict) -> None:
+    directory = root / audit / "acme" / "infra"
+    (directory / "runs").mkdir(parents=True)
+    envelope = {"repo": "acme/infra", "status": "UPDATED", "finished_at": (STARTED + timedelta(minutes=5)).isoformat(),
+                "document": {"findings": [{"id": fid}, {"id": "no-environment-label.acme._.cluster-x"}]}, **extra}
+    (directory / "latest.json").write_text(json.dumps(envelope), encoding="utf-8")
+
+
+@pytest.mark.parametrize("case", sorted(SCHEDULED_RUN_CASES))
+def test_each_scheduled_run_case_declares_the_check(case):
+    audit = SCHEDULED_RUN_CASES[case][0]
+    node = parse_node({**_scheduled_run_check(case), "since_state_file": "/opt/data/.bench-audit-chat-report.json"})
+    assert isinstance(node, AuditReportStoredVerifier)
+    assert node.audit == audit
+    assert node.required_envelope == {"scheduled": True, "precheck": None}
+    assert node.finding is not None and len(node.finding.id_contains) == 2
+    assert node.required_finding_phrases == []
+
+
+@pytest.mark.parametrize("case", sorted(SCHEDULED_RUN_CASES))
+def test_a_scheduled_run_that_stored_the_planted_finding_passes(root, case):
+    audit, fid, _ = SCHEDULED_RUN_CASES[case]
+    _store_scheduled_run(root, audit, fid, {"scheduled": True})
+    result = AuditReportStoredVerifier(**_scheduled_run_check(case)).verify(ONE_READ)
+    assert result.status == "pass", result.reason
+
+
+@pytest.mark.parametrize("case", sorted(SCHEDULED_RUN_CASES))
+@pytest.mark.parametrize(
+    "extra",
+    [
+        pytest.param({}, id="a-requested-run"),
+        pytest.param({"scheduled": True, "precheck": "unchanged"}, id="closed-by-the-precheck"),
+    ],
+)
+def test_a_planted_finding_not_stored_by_a_full_scheduled_run_fails(root, case, extra):
+    audit, fid, _ = SCHEDULED_RUN_CASES[case]
+    _store_scheduled_run(root, audit, fid, extra)
+    result = AuditReportStoredVerifier(**_scheduled_run_check(case)).verify(ONE_READ)
+    assert result.status == "fail"
+
+
+@pytest.mark.parametrize("case", sorted(SCHEDULED_RUN_CASES))
+@pytest.mark.parametrize("miss", [0, 1], ids=["another-object", "another-check"])
+def test_a_scheduled_run_without_the_planted_finding_fails(root, case, miss):
+    audit, _, misses = SCHEDULED_RUN_CASES[case]
+    _store_scheduled_run(root, audit, misses[miss], {"scheduled": True})
+    result = AuditReportStoredVerifier(**_scheduled_run_check(case)).verify(ONE_READ)
     assert result.status == "fail"

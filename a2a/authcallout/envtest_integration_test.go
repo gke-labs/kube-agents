@@ -193,7 +193,7 @@ func startLiveHarness(t *testing.T) *liveHarness {
 	serverConnectBudget(opts)
 	// Every port the render pins moves to a free one, the monitor included;
 	// see startHarness.
-	opts.Port, opts.Websocket.Port, opts.HTTPPort = -1, -1, -1
+	opts.Port, opts.HTTPPort = -1, -1
 	// The render binds every interface; the test's serving certificate names
 	// the loopback address, so the server is bound there instead.
 	opts.Host = "127.0.0.1"

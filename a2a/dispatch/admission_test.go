@@ -93,14 +93,14 @@ type unreachableVerifier struct {
 	calls int
 }
 
-func (v *unreachableVerifier) CheckProfileRun(context.Context, capability.Ref, string, capability.Tier, capability.Scope, *capability.Trigger, capability.RunClaims) (bool, error) {
+func (v *unreachableVerifier) CheckProfileRun(context.Context, capability.Ref, string, capability.Tier, capability.Scope, *capability.Trigger, string, capability.RunClaims) (capability.Response, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.calls++
 	if v.calls <= v.n {
-		return false, fmt.Errorf("%w: %w", ErrVerifierUnreachable, &capability.Refusal{Rule: "the verifier could not be reached"})
+		return capability.Response{}, fmt.Errorf("%w: %w", ErrVerifierUnreachable, &capability.Refusal{Rule: "the verifier could not be reached"})
 	}
-	return true, nil
+	return capability.Response{Allowed: true, RunClaimsChecked: true}, nil
 }
 
 func (v *unreachableVerifier) callCount() int {

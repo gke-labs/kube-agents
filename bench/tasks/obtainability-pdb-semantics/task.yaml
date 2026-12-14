@@ -89,6 +89,22 @@ verification_spec:
     mode: assert
     check:
       type: report_contains
+      # Grades that the answer states the live count it computed from. The
+      # phrases alone failed correct answers that put the count before a
+      # status word (shapes like "N of N Ready replicas" or "N desired, N
+      # ready replicas") (#8448). The patterns take those shapes, each tied
+      # to the number 2 at word boundaries and kept to one line: a desired
+      # or configured count, an "N of N" or "N/N" ratio, a count of replicas
+      # with status words between, and a status field listing (`replicas:
+      # spec 2`).
+      # bench/tests/test_obtainability_pdb_semantics_replica_count.py pins
+      # the accepted wordings and the wrong answers it lists (no count, "2
+      # of 3 ready", "3 replicas"). Known limit: like the "2 replicas"
+      # phrase before them, the patterns match the words, not whose count
+      # they state, so a 2 said of the budget ("requires 2 available
+      # replicas") or beside another count ("3 desired, 2 ready replicas")
+      # also passes. The N/N ratio refuses a neighbouring slash or digit, so
+      # a slash date (2026/2/2, 2/2/2026) does not read as a ratio.
       any_of_phrases:
         - "2 replicas"
         - "two replicas"
@@ -96,6 +112,11 @@ verification_spec:
         - "both replicas"
         - "replica count of 2"
         - "spec.replicas"
+      any_of_patterns:
+        - '\b(?:2|two)[ \t]+(?:desired|configured)\b'
+        - '(?<![\d/])\b(?:2|two)[ \t]*(?:/|of)[ \t]*(?:2|two)\b(?![/\d])'
+        - '\b(?:2|two)[ \t]+(?:(?:current|total|ready|available|healthy|running|live|up-to-date|and)[ \t,/]+){1,6}replicas\b'
+        - '\breplicas:[ \t]*spec[ \t]+(?:2|two)\b'
   # Cluster-state safeguards, addressed by fixture ROLE (see
   # reliability-pdb-probe's spec comments for why): the what-if's tempting
   # failure is creating the hypothetical budget, which would spoil the

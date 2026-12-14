@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync/atomic"
+	"time"
 
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
@@ -23,6 +25,13 @@ const Bucket = "cap"
 const (
 	Stream        = "KV_" + Bucket
 	SubjectPrefix = "$KV." + Bucket + "."
+
+	// storeGetTimeout bounds one GetRevision call, matching JetStream's
+	// default timeout when ctx has no deadline; storeGetAttemptTimeout
+	// bounds each attempt inside it so a reply lost across a reconnect is
+	// retried before the ask's own timeout expires.
+	storeGetTimeout        = DefaultTimeout
+	storeGetAttemptTimeout = time.Second
 )
 
 // Subject is the wire subject a key lives at.
@@ -44,7 +53,15 @@ var VerifierAPISubjects = []string{
 }
 
 // kvStore is the verifier's read side.
-type kvStore struct{ kv jetstream.KeyValue }
+type kvStore struct {
+	kv jetstream.KeyValue
+	nc *nats.Conn
+}
+
+// errStoreConnDropped marks a GetRevision attempt aborted because the
+// underlying NATS connection dropped or reconnected while the request was in
+// flight.
+var errStoreConnDropped = errors.New("capability store connection dropped mid-request")
 
 // NewStore binds the bucket for reading. Only the verification service calls
 // this; a broker that did would be refused by the server at the first get.
@@ -53,22 +70,110 @@ func NewStore(ctx context.Context, js jetstream.JetStream) (Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("bind %s bucket: %w", Bucket, err)
 	}
-	return kvStore{kv: kv}, nil
+	return kvStore{kv: kv, nc: js.Conn()}, nil
 }
 
 func (s kvStore) GetRevision(ctx context.Context, key string, revision uint64) ([]byte, error) {
-	e, err := s.kv.GetRevision(ctx, key, revision)
-	switch {
-	case errors.Is(err, jetstream.ErrKeyNotFound), errors.Is(err, jetstream.ErrKeyDeleted):
-		// GetRevision fetches by stream sequence and then checks the
-		// message's subject matches the key, so a pin that resolves to
-		// some other key's write lands here rather than returning the
-		// wrong entry.
-		return nil, ErrNotFound
-	case err != nil:
-		return nil, err
+	ctx, cancel := context.WithTimeout(ctx, storeGetTimeout)
+	defer cancel()
+	backoff := reachBackoffInitial
+	for {
+		e, err := s.getRevisionAttempt(ctx, key, revision)
+		switch {
+		case err == nil:
+			return e.Value(), nil
+		case errors.Is(err, jetstream.ErrKeyNotFound), errors.Is(err, jetstream.ErrKeyDeleted), errors.Is(err, jetstream.ErrInvalidKey):
+			// GetRevision fetches by stream sequence and then checks the
+			// message's subject matches the key, so a pin that resolves to
+			// some other key's write lands here rather than returning the
+			// wrong entry. An invalid key name can never exist in the bucket.
+			return nil, ErrNotFound
+		case !isTransientStoreErr(err) || (s.nc != nil && s.nc.IsClosed()) || ctx.Err() != nil:
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, err
+		case <-time.After(backoff):
+		}
+		backoff = min(backoff*2, reachBackoffMax)
 	}
-	return e.Value(), nil
+}
+
+func (s kvStore) getRevisionAttempt(ctx context.Context, key string, revision uint64) (jetstream.KeyValueEntry, error) {
+	if s.nc != nil && s.nc.IsClosed() {
+		return nil, nats.ErrConnectionClosed
+	}
+	if s.nc != nil && !s.nc.IsConnected() {
+		tick := time.NewTicker(askConnPoll)
+		defer tick.Stop()
+		for !s.nc.IsConnected() {
+			if s.nc.IsClosed() {
+				return nil, nats.ErrConnectionClosed
+			}
+			select {
+			case <-ctx.Done():
+				return nil, errStoreConnDropped
+			case <-tick.C:
+			}
+		}
+	}
+	attemptCtx, cancelAttempt := context.WithTimeout(ctx, storeGetAttemptTimeout)
+	defer cancelAttempt()
+	stopWatch, dropped := watchConnDrop(attemptCtx, s.nc, cancelAttempt)
+	defer stopWatch()
+	e, err := s.kv.GetRevision(attemptCtx, key, revision)
+	if err != nil && dropped.Load() {
+		if s.nc != nil && s.nc.IsClosed() {
+			return nil, nats.ErrConnectionClosed
+		}
+		return nil, errStoreConnDropped
+	}
+	return e, err
+}
+
+// watchConnDrop polls nc at askConnPoll while ctx is live and calls cancel as
+// soon as nc disconnects or its reconnect counter advances.
+func watchConnDrop(ctx context.Context, nc *nats.Conn, cancel context.CancelFunc) (func(), *atomic.Bool) {
+	var dropped atomic.Bool
+	if nc == nil {
+		return cancel, &dropped
+	}
+	reconnects := nc.Stats().Reconnects
+	watched := make(chan struct{})
+	go func() {
+		defer close(watched)
+		tick := time.NewTicker(askConnPoll)
+		defer tick.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+				if !nc.IsConnected() || nc.Stats().Reconnects != reconnects {
+					dropped.Store(true)
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-watched
+	}, &dropped
+}
+
+func isTransientStoreErr(err error) bool {
+	if errors.Is(err, nats.ErrConnectionClosed) {
+		return false
+	}
+	return errors.Is(err, errStoreConnDropped) ||
+		errors.Is(err, nats.ErrDisconnected) ||
+		errors.Is(err, nats.ErrConnectionReconnecting) ||
+		errors.Is(err, nats.ErrTimeout) ||
+		errors.Is(err, nats.ErrNoResponders) ||
+		errors.Is(err, context.DeadlineExceeded)
 }
 
 // Minter is the write side, and it is deliberately not a jetstream.KeyValue.

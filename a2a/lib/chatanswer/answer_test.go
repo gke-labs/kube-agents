@@ -197,6 +197,10 @@ func TestHeldStepTail(t *testing.T) {
 		"Up.\n\n[next: a] b":               {"Up.\n\n[next: a] b", ""},
 		"Up.\n\n[next: a] [b":              {"Up.\n\n[next: a] [b", ""},
 		"Up. [next":                        {"Up. [next", ""},
+		"Up.\n[next: a]\n[":                {"Up.\n", "[next: a]\n["},
+		"Up.\n[next: a]\n\n[next: b":       {"Up.\n", "[next: a]\n\n[next: b"},
+		"Up.\n[next: a]\n[next: b]\n":      {"Up.\n", "[next: a]\n[next: b]\n"},
+		"Up.\n\n[next: a]\r\n[ne":          {"Up.\n\n", "[next: a]\r\n[ne"},
 		"Up.\n":                            {"Up.\n", ""},
 		"Up.":                              {"Up.", ""},
 		"":                                 {"", ""},
@@ -208,6 +212,98 @@ func TestHeldStepTail(t *testing.T) {
 		if head+tail != in {
 			t.Errorf("heldStepTail(%q) loses text: %q + %q", in, head, tail)
 		}
+	}
+}
+
+// A step line held above an open one stays with it: the head would drop it
+// at its end (visibleText), and the next piece can still show it isn't the
+// answer's last line. Progress joined from the two pieces keeps both lines.
+func TestHeldStepTailKeepsAStepLineAboveTheHeldLine(t *testing.T) {
+	var progress string
+	tail := ""
+	for _, piece := range []string{"Up.\n[next: a]\n[", "next: b]\nMore."} {
+		var head string
+		head, tail = heldStepTail(tail + piece)
+		progress += visibleText(head)
+	}
+	progress += visibleText(tail)
+	if want := "Up.\n[next: a]\n[next: b]\nMore."; progress != want {
+		t.Errorf("progress %q, want %q", progress, want)
+	}
+}
+
+// An open line longer than heldStepTailMax goes out as text, so a line that
+// never closes is not joined and rescanned on every delta.
+func TestHeldStepTailReleasesALongOpenLine(t *testing.T) {
+	short := "Up.\n[next: " + strings.Repeat("x", heldStepTailMax-len("[next: "))
+	if head, tail := heldStepTail(short); head != "Up.\n" || tail != short[len("Up.\n"):] {
+		t.Errorf("an open line of %d bytes: (%q, %d-byte tail), want it held", heldStepTailMax, head, len(tail))
+	}
+	long := short + "x"
+	if head, tail := heldStepTail(long); head != long || tail != "" {
+		t.Errorf("an open line of %d bytes: %d-byte tail, want none", heldStepTailMax+1, len(tail))
+	}
+}
+
+// A long run of step lines above a held line is held only up to
+// heldStepTailMax, so it isn't joined and rescanned whole on every delta.
+func TestHeldStepTailBoundsAHeldRunOfStepLines(t *testing.T) {
+	text := "Up.\n" + strings.Repeat("[next: check the pods]\n", 200) + "[ne"
+	head, tail := heldStepTail(text)
+	if head+tail != text {
+		t.Fatalf("heldStepTail loses text: %d + %d bytes of %d", len(head), len(tail), len(text))
+	}
+	if len(tail) > heldStepTailMax {
+		t.Errorf("tail of %d bytes, want at most %d", len(tail), heldStepTailMax)
+	}
+	if !strings.HasSuffix(tail, "[next: check the pods]\n[ne") {
+		t.Errorf("tail %q, want the step lines nearest the held line", tail)
+	}
+}
+
+// A whole step line holds its tail only up to heldStepTailMax too: neither
+// a step line followed by a long run of blank space nor a step line longer
+// than the cap is held and joined to every later delta.
+func TestHeldStepTailBoundsAHeldWholeStepLine(t *testing.T) {
+	for name, text := range map[string]string{
+		"blank space after it": "Up.\n[next: a]\n" + strings.Repeat("\n", heldStepTailMax),
+		"a long label":         "Up.\n[next: " + strings.Repeat("x", heldStepTailMax) + "]",
+	} {
+		head, tail := heldStepTail(text)
+		if head+tail != text {
+			t.Fatalf("%s: heldStepTail loses text", name)
+		}
+		if len(tail) > heldStepTailMax {
+			t.Errorf("%s: tail of %d bytes, want at most %d", name, len(tail), heldStepTailMax)
+		}
+	}
+}
+
+// The whole-step-line cap in heldStepTail and the cap in stepLinesAbove each
+// hold a tail of exactly heldStepTailMax bytes and refuse one byte more. The
+// open line's cap has its own rows in TestHeldStepTailReleasesALongOpenLine.
+func TestHeldStepTailHoldsExactlyTheCap(t *testing.T) {
+	// A whole step line of exactly the cap is held; one byte longer, it is
+	// released.
+	whole := "[next: " + strings.Repeat("x", heldStepTailMax-len("[next: ]")) + "]"
+	if head, tail := heldStepTail("Up.\n" + whole); head != "Up.\n" || tail != whole {
+		t.Errorf("a step line of %d bytes: (%q, %d-byte tail), want it held", len(whole), head, len(tail))
+	}
+	longer := "[next: x" + whole[len("[next: "):]
+	if head, tail := heldStepTail("Up.\n" + longer); tail != "" || head != "Up.\n"+longer {
+		t.Errorf("a step line of %d bytes: %d-byte tail, want none", len(longer), len(tail))
+	}
+
+	// A step line above a held open line joins the tail when the two make
+	// exactly the cap; one byte more, and only the open line is held.
+	open := "[ne"
+	above := "[next: " + strings.Repeat("x", heldStepTailMax-len("[next: ]\n")-len(open)) + "]"
+	if head, tail := heldStepTail("Up.\n" + above + "\n" + open); head != "Up.\n" || tail != above+"\n"+open {
+		t.Errorf("a step line above, %d bytes with the open line: (%q, %d-byte tail), want both held", len(above)+1+len(open), head, len(tail))
+	}
+	aboveLonger := "[next: x" + above[len("[next: "):]
+	if head, tail := heldStepTail("Up.\n" + aboveLonger + "\n" + open); tail != open || head != "Up.\n"+aboveLonger+"\n" {
+		t.Errorf("a step line above, %d bytes with the open line: %d-byte tail, want only the open line", len(aboveLonger)+1+len(open), len(tail))
 	}
 }
 

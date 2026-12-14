@@ -87,10 +87,20 @@ DRIFT_RETRY_MIN_SECONDS="${DRIFT_RETRY_MIN_SECONDS:-10}"
 DRIFT_RETRY_MAX_SECONDS="${DRIFT_RETRY_MAX_SECONDS:-120}"
 DRIFT_HEALTHY_RUN_SECONDS="${DRIFT_HEALTHY_RUN_SECONDS:-120}"
 
-# Consecutive short exits before the detector's failure is stated as a
+# Consecutive failed starts (short exits, or a no-pull exit of any length; see
+# DRIFT_EXIT_NO_PULL) before the detector's failure is stated as a
 # consequence rather than logged as an exit. Three, as for the watcher: one is
 # ordinary during startup, and by the third the cause is not transient.
 DRIFT_SHORT_EXIT_ALERT_COUNT="${DRIFT_SHORT_EXIT_ALERT_COUNT:-3}"
+
+# The detector's status for "no pull succeeded within --first-pull-deadline"
+# (exitNoPull in k8s-operator/cmd/drift-detector/main.go, #1936). That exit
+# comes after minutes of running, so the run-time rule above would read it as
+# healthy and the ALERT could never fire for a subscription that does not exist
+# or a missing roles/pubsub.subscriber grant. It counts as a failed start
+# however long the run was. Fixed, not read from the environment: it has to
+# match the binary.
+readonly DRIFT_EXIT_NO_PULL=69
 
 # The audit-report store listener's restart policy (start_audit_report_store),
 # retried in place like the watcher. Fixed, not read from the environment:
@@ -1260,17 +1270,18 @@ start_drift_detector() {
       # as run time. Counting it would let a long wait followed by an immediate
       # failure clear `consecutive` and suppress the ALERT.
       started=$SECONDS
-      /usr/local/bin/drift-detector "${detector_args[@]}" || true
+      status=0
+      /usr/local/bin/drift-detector "${detector_args[@]}" || status=$?
       ran=$(( SECONDS - started ))
 
-      if [[ "${ran}" -ge "${DRIFT_HEALTHY_RUN_SECONDS}" ]]; then
+      if [[ "${ran}" -ge "${DRIFT_HEALTHY_RUN_SECONDS}" && "${status}" -ne "${DRIFT_EXIT_NO_PULL}" ]]; then
         delay="${DRIFT_RETRY_MIN_SECONDS}"
         consecutive=0
       else
         consecutive=$(( consecutive + 1 ))
       fi
 
-      echo "start-services: drift-detector exited after ${ran}s (consecutive short exits: ${consecutive}); retrying in ${delay}s" >&2
+      echo "start-services: drift-detector exited with status ${status} after ${ran}s (consecutive failed starts: ${consecutive}); retrying in ${delay}s" >&2
       if [[ "${consecutive}" -ge "${DRIFT_SHORT_EXIT_ALERT_COUNT}" ]]; then
         # The same reasoning as the watcher's ALERT above: the container stays
         # Ready either way, so a detector that can never start is otherwise

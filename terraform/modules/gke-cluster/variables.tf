@@ -58,8 +58,8 @@ variable "accept_no_network_policy" {
     policies. What is lost is the confinement of
     kube-agents' own workloads, not of yours. The composition records the
     choice on the PlatformAgent as the
-    kubeagents.x-k8s.io/network-policy-enforcement annotation, and the
-    operator then runs no A2A console, which requires NetworkPolicy enforcement. No effect on a
+    kubeagents.x-k8s.io/network-policy-enforcement annotation. The operator
+    doesn't act on it. No effect on a
     cluster the module creates (Dataplane V2) or one that already enforces.
   EOT
   type        = bool

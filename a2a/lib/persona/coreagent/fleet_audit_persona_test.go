@@ -6,6 +6,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -31,7 +32,7 @@ var fleetAuditVendored = map[string]string{
 // path to its own skill, and links to references the persona doesn't carry.
 var fleetAuditReferenceEdits = map[string][]tseSkillEdit{
 	"references/findings-document.md": {
-		{"(`/opt/data/profiles/platform/skills/fleet-audit/SKILL.md`)", "(`SKILL.md`, in this skill's directory)", 1},
+		{"(`/opt/data/profiles/platform/skills/fleet-audit/SKILL.md`)", "(`/var/lib/agent-persona/skills/fleet-audit/SKILL.md`)", 1},
 		{"collector stream ([finish.md](finish.md#step-3--finish))", "collector stream (one that takes a collector manifest)", 1},
 		{"(see [The clean run](clean-run.md#the-clean-run))", "(the platform skill's clean-run reference)", 1},
 		{"see the answers list under [Remediation pull requests](remediation.md#remediation-pull-requests).", "see the platform skill's remediation reference.", 1},
@@ -133,5 +134,57 @@ func TestTheFleetAuditPersonaSkillHoldsOnlyPinnedFiles(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Every file the persona's rendered text points at resolves where a profile
+// worker reads it (#8843): a parent whose first read failed on a relative
+// link left its prompt's steps and never delegated. The rule is
+// assertPersonaFileReferencesResolve, shared with the cluster persona.
+func TestTheFleetAuditPersonasFileReferencesResolveOnTheWorker(t *testing.T) {
+	assertPersonaFileReferencesResolve(t, fleetAuditPersonaDir)
+}
+
+// The parent delegates before it reads (#8843, #7966): a parent that opened
+// the findings reference or read files first explored for minutes and never
+// delegated, with no failed read before it. So the instructions put the step
+// right before the delegate step, and the skill says its reference is for
+// after the results are in.
+func TestTheFleetAuditPersonaDelegatesBeforeItReads(t *testing.T) {
+	instructions, err := os.ReadFile(filepath.Join(fleetAuditPersonaDir, "instructions.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The numbered steps, by their opening words: the delegate-first step is
+	// the one right before the step that sends the batch.
+	var steps []string
+	for _, line := range strings.Split(string(instructions), "\n") {
+		if m := regexp.MustCompile(`^\d+\. (.*)$`).FindStringSubmatch(line); m != nil {
+			steps = append(steps, m[1])
+		}
+	}
+	at := -1
+	for i, step := range steps {
+		if strings.HasPrefix(step, "Delegate before you read.") {
+			at = i
+		}
+	}
+	if at < 0 || at+1 >= len(steps) || !strings.HasPrefix(steps[at+1], "Delegate one `cluster` task") {
+		t.Fatalf("the instructions don't put \"Delegate before you read\" as the step right before the delegate step: %q", steps)
+	}
+	step := steps[at]
+	// It keeps the skill's own body open (start's command is in SKILL.md),
+	// holds the ban until the last batch, and lets an empty scope finish.
+	for _, part := range []string{"Load the `fleet-audit` skill and run its `start`", "these instructions or your task's request", "until every batch's results are in", "With no cluster in scope there is nothing to wait for"} {
+		if !strings.Contains(step, part) {
+			t.Errorf("the delegate-first step doesn't say %q", part)
+		}
+	}
+	skill, err := os.ReadFile(filepath.Join(fleetAuditPersonaDir, "skills", "fleet-audit", "SKILL.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(skill), "once every child's result is in: delegating needs nothing in it, so don't open it before you delegate.") {
+		t.Errorf("the skill doesn't say its findings reference is for after the children's results")
 	}
 }

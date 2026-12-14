@@ -28,7 +28,7 @@ import importlib.util
 import json
 import os
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -300,3 +300,125 @@ def test_open_dir_chain_refuses_a_link_in_any_component(store, tmp_path):
     assert plant.open_dir_chain(store / "b") is None
     assert plant.open_dir_chain(tmp_path / "real") is None
     assert plant.open_dir_chain(store) is None
+
+
+class Clock:
+    """A clock that a fake sleep moves forward, so the wait costs no real time."""
+
+    def __init__(self, now):
+        self.now = now
+        self.slept = []
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.slept.append(seconds)
+        self.now += timedelta(seconds=seconds)
+
+
+def a_real_run_at(at):
+    """A real run in the stream's ring, stamped `at`, with a real `latest`."""
+    stream = stream_dir()
+    (stream / "runs").mkdir(parents=True, exist_ok=True)
+    name = plant.ring_name(audit_report, at)
+    (stream / "runs" / name).write_text('{"status": "REAL"}')
+    (stream / "latest.json").write_text('{"status": "REAL"}')
+    return name
+
+
+def ring_after_seed():
+    return sorted(p.name for p in (stream_dir() / "runs").glob("*.json"))
+
+
+def test_a_real_run_half_an_hour_back_is_older_than_the_plant(store):
+    # #8620: the plant used to be stamped one and two hours back, behind this run.
+    real = a_real_run_at(NOW - timedelta(minutes=30))
+    clock = Clock(NOW)
+    plant.seed(audit_report, AUDIT, GITOPS, NOW, clock=clock, sleep=clock.sleep)
+    assert clock.slept == []
+    ring = ring_after_seed()
+    assert ring[0] == real
+    assert ring[1:] == [
+        plant.ring_name(audit_report, NOW - plant.GOOD_GAP),
+        plant.ring_name(audit_report, NOW - plant.FAILED_GAP),
+    ]
+    assert json.loads((stream_dir() / "runs" / ring[-1]).read_text())["outcome"] == "failed"
+
+
+def test_a_real_run_seconds_back_is_waited_out_and_the_plant_is_newest(store):
+    real = a_real_run_at(NOW - timedelta(seconds=30))
+    clock = Clock(NOW)
+    plant.seed(audit_report, AUDIT, GITOPS, NOW, clock=clock, sleep=clock.sleep)
+    # Until the good run's stamp is a second past the real run: 90s and the margin.
+    assert clock.slept == [91.0]
+    ring = ring_after_seed()
+    assert ring[0] == real
+    assert ring[1:] == [
+        plant.ring_name(audit_report, clock.now - plant.GOOD_GAP),
+        plant.ring_name(audit_report, clock.now - plant.FAILED_GAP),
+    ]
+    assert json.loads((stream_dir() / "latest.json").read_text())["outcome"] == "failed"
+
+
+def test_a_real_run_stamped_after_now_fails_the_seed_and_writes_nothing(store):
+    a_real_run_at(NOW + timedelta(seconds=5))
+    before = snapshot(store)
+    clock = Clock(NOW)
+    with pytest.raises(SystemExit, match="after now"):
+        plant.seed(audit_report, AUDIT, GITOPS, NOW, clock=clock, sleep=clock.sleep)
+    assert clock.slept == []
+    assert snapshot(store) == before
+
+
+def test_a_real_run_that_lands_during_the_wait_fails_the_seed(store):
+    a_real_run_at(NOW - timedelta(seconds=30))
+    clock = Clock(NOW)
+
+    during = {}
+
+    def sleep(seconds):
+        clock.sleep(seconds)
+        a_real_run_at(clock.now - timedelta(seconds=1))
+        during["store"] = snapshot(store)
+
+    with pytest.raises(SystemExit, match="still too new"):
+        plant.seed(audit_report, AUDIT, GITOPS, NOW, clock=clock, sleep=sleep)
+    assert snapshot(store) == during["store"]
+
+
+def test_a_real_run_at_exactly_the_oldest_planted_stamp_is_waited_out(store):
+    a_real_run_at(NOW - plant.GOOD_GAP)
+    clock = Clock(NOW)
+    plant.seed(audit_report, AUDIT, GITOPS, NOW, clock=clock, sleep=clock.sleep)
+    assert clock.slept == [1.0]
+
+
+def test_a_real_run_at_exactly_now_is_waited_out_not_refused(store):
+    a_real_run_at(NOW)
+    clock = Clock(NOW)
+    plant.seed(audit_report, AUDIT, GITOPS, NOW, clock=clock, sleep=clock.sleep)
+    assert clock.slept == [plant.GOOD_GAP.total_seconds() + 1]
+
+
+def test_a_real_run_landing_at_exactly_the_new_oldest_stamp_fails_the_seed(store):
+    a_real_run_at(NOW - timedelta(seconds=30))
+    clock = Clock(NOW)
+
+    def sleep(seconds):
+        clock.sleep(seconds)
+        a_real_run_at(clock.now - plant.GOOD_GAP)
+
+    with pytest.raises(SystemExit, match="still too new"):
+        plant.seed(audit_report, AUDIT, GITOPS, NOW, clock=clock, sleep=sleep)
+
+
+@pytest.mark.parametrize("name", ["manual.json", "20261399T000000.000000Z.json"])
+def test_a_newest_ring_entry_that_is_not_a_run_stamp_fails_the_seed(store, name):
+    # The file store's reader takes the last *.json by name, stamp or not.
+    a_real_run_at(NOW - timedelta(minutes=30))
+    (stream_dir() / "runs" / name).write_text('{"status": "REAL"}')
+    before = snapshot(store)
+    with pytest.raises(SystemExit, match="not a run stamp"):
+        plant.seed(audit_report, AUDIT, GITOPS, NOW, clock=Clock(NOW), sleep=Clock(NOW).sleep)
+    assert snapshot(store) == before

@@ -768,3 +768,37 @@ func TestTheRecordsNamesAgreeWithTheBrokerClient(t *testing.T) {
 		}
 	}
 }
+
+// A stream stopped for a write refusal publishes no held tail: the turn
+// failed on the refusal, and prose it was still writing goes no further.
+func TestAStreamStoppedForARefusalPublishesNoHeldTail(t *testing.T) {
+	const task = "task-refusal-tail"
+	url := startServer(t)
+	c := testClient(t, url)
+	session := "chat-" + task
+	submit(t, c, session, task, "look at kube-dns")
+	dir := t.TempDir()
+	recordFile := filepath.Join(dir, writeRefusalFileName)
+	if err := os.WriteFile(recordFile, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	call := toolStep(t, "toolu_1", "kubectl scale deploy/kube-dns -n kube-system --replicas=3", "exit status 77", true)
+	first := []string{call[0], mustJSON(t, map[string]any{"type": "text", "text": "Scaling it.\n[ne"}), call[1]}
+	cfg := adapterConfig(url, task, session, refusalStub(t,
+		[]string{refusalRecord(t, true, "kubernetes.read-only", "scale", task)}, first, nil, 10,
+		filepath.Join(dir, "pid"), filepath.Join(dir, "reached-the-rest")))
+	cfg.StopOnWriteRefusal = true
+	cfg.WriteRefusalFile = recordFile
+	cfg.HarnessEnv = append(cfg.HarnessEnv, EnvWriteRefusalFile+"="+recordFile, EnvWriteRefusalTask+"="+task)
+	out := waitOutcome(t, runAdapter(context.Background(), cfg), 5*time.Second)
+	if out.res.State != lib.StateFailed {
+		t.Fatalf("state %q err %v, want failed on the refusal", out.res.State, out.err)
+	}
+	progress := artifactText(foldTask(t, c, session, task), lib.ArtifactProgress)
+	if !strings.Contains(progress, "Scaling it.") {
+		t.Fatalf("progress %q, want the prose ahead of the held tail", progress)
+	}
+	if strings.Contains(progress, "[ne") {
+		t.Errorf("progress %q carries the held tail of a refused stream", progress)
+	}
+}

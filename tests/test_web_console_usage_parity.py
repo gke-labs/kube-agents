@@ -29,6 +29,7 @@ CONSOLE_GO = REPO_ROOT / "a2a" / "cmd" / "web-console" / "usage.go"
 LIST_PAIRS = (
     ("usageSummaryCounters", "usageCounters"),
     ("usageSummaryOriginFields", "usageOriginFields"),
+    ("usageSummaryStockoutFields", "usageStockoutFields"),
     ("usageSummaryToolStatusOrder", "usageToolStatusOrder"),
 )
 # The render reads its three totals through these constants; the console lists its own three in
@@ -49,10 +50,10 @@ RENAMED_NUMBERS = (("usageSummaryMicrosPerUSD", "usageMicrosPerUSD"),)
 # Every function of the render's file that reads status.usage by a literal key or through a
 # constant (any `usage`-prefixed identifier, whatever its suffix), and the console's lists and
 # its decoder's constant reads, which together are its allowlist.
-GATEWAY_USAGE_READERS = ("func Render(", "func UsageLines(", "func renderTopTools(", "func usageSummaryOriginLine(")
+GATEWAY_USAGE_READERS = ("func Render(", "func UsageLines(", "func renderTopTools(", "func usageSummaryOriginLine(", "func usageSummaryStockoutLine(")
 LITERAL_READ_RE = re.compile(r'usage\["([A-Za-z0-9]+)"\]')
 CONSTANT_READ_RE = re.compile(r"usage\[(usage\w+)\]")
-CONSOLE_ALLOWLIST_VARS = ("usageCounters", "usageOriginFields", "usageTotalFields", "usageTimestampFields")
+CONSOLE_ALLOWLIST_VARS = ("usageCounters", "usageOriginFields", "usageStockoutFields", "usageTotalFields", "usageTimestampFields")
 CONSOLE_DECODER = "func decodeUsage("
 DECODER_READ_RE = re.compile(r"raw\[(usage\w+)\]")
 
@@ -156,18 +157,18 @@ class ConsoleCopyTest(unittest.TestCase):
     def _gateway_rendered_fields(self) -> set[str]:
         """Every status.usage field the gateway's render reads: by a literal key, through any
         `usage`-prefixed constant (the three totals, topTools, and whatever is added next), or
-        from its two field lists."""
+        from its field lists."""
         rendered = set()
         for signature in GATEWAY_USAGE_READERS:
             body = _func_body(self.gateway, signature)
             rendered.update(LITERAL_READ_RE.findall(body))
             rendered.update(_constant(self.gateway, name) for name in CONSTANT_READ_RE.findall(body))
-        for var in ("usageSummaryCounters", "usageSummaryOriginFields"):
+        for var in ("usageSummaryCounters", "usageSummaryOriginFields", "usageSummaryStockoutFields"):
             rendered.update(_go_strings(self.gateway, var))
         return rendered
 
     def _console_allowlist(self) -> set[str]:
-        """Every status.usage field the console's decoder copies: the four lists, and the
+        """Every status.usage field the console's decoder copies: its allowlist slices, and the
         constants the decoder reads off the raw status by name."""
         allowed = set()
         for var in CONSOLE_ALLOWLIST_VARS:

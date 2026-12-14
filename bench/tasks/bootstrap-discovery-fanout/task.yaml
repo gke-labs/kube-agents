@@ -146,3 +146,12 @@ verification_spec:
     check:
       type: bootstrap_handoff
       require: raw_report_no_first_run_audit_checks
+
+  # The hand-off lists clusters by (project, location, cluster), so one fleet
+  # gives one raw file however the board ordered its cards (#5610). Cards
+  # filed in one second used to sort by their random task id.
+  - name: raw-report-clusters-in-identity-order
+    role: objective
+    check:
+      type: bootstrap_handoff
+      require: raw_report_clusters_in_identity_order

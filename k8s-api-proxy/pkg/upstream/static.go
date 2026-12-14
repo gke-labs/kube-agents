@@ -244,7 +244,15 @@ func (t *StaticTransport) RoundTripCluster(ctx context.Context, clusterID string
 	out.Host = ""
 	out.RequestURI = ""
 
-	resp, err := t.roundTripperFor(out).RoundTrip(out)
+	// As in Transport.RoundTripCluster: an upgrade's failed dial is not reported as a
+	// connect failure.
+	rt, upgrade := t.roundTripperFor(out)
+	var resp *http.Response
+	if upgrade {
+		resp, err = rt.RoundTrip(out)
+	} else {
+		resp, err = k8sapiproxy.RoundTripUpstream(rt, out)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -255,23 +263,27 @@ func (t *StaticTransport) RoundTripCluster(ctx context.Context, clusterID string
 	return resp, nil
 }
 
-func (t *StaticTransport) roundTripperFor(req *http.Request) http.RoundTripper {
-	if t.customRT != nil {
-		return t.customRT
-	}
+// roundTripperFor returns the round tripper for req and whether req is an upgrade.
+func (t *StaticTransport) roundTripperFor(req *http.Request) (rt http.RoundTripper, upgrade bool) {
 	for k, vals := range req.Header {
 		if strings.EqualFold(k, connectionHeader) && httpguts.HeaderValuesContainsToken(vals, upgradeToken) {
-			return t.upgrade
+			upgrade = true
 		}
 		if strings.EqualFold(k, upgradeHeader) {
 			for _, v := range vals {
 				if strings.TrimSpace(v) != "" {
-					return t.upgrade
+					upgrade = true
 				}
 			}
 		}
 	}
-	return t.rt
+	switch {
+	case t.customRT != nil:
+		return t.customRT, upgrade
+	case upgrade:
+		return t.upgrade, true
+	}
+	return t.rt, false
 }
 
 func joinStaticPath(basePath, baseEscapedPath string, reqURL *url.URL) (path, rawPath string, err error) {

@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"slices"
@@ -53,6 +54,73 @@ func TestOnlyADelegatingProfilesWorkerGetsTheDelegateTool(t *testing.T) {
 					mode, profileWorkerDelegatesEnv, opt, hasOpt, profileWorkerDelegateToolEnv, off)
 			}
 		}
+	}
+}
+
+// Only the warm pool of a profile with the mark (spec.targetShape: namespace)
+// tells its worker to end after each task that reached its start: the kubelet
+// then starts the container again (restartPolicy Always). The mark adds that
+// one env entry to the pool and changes nothing else of it. The pool of a
+// profile with no mark does not have the entry. The Job template does not
+// have it, with the mark or with no mark: a Job's worker ends after its one
+// task already.
+func TestOnlyAMarkedProfilesWarmPoolRestartsItsWorkerAfterEachTask(t *testing.T) {
+	// The worker adapter's EnvProfileRestartAfterTask, by its literal name
+	// and value: the two modules share no constant, so each side's test
+	// names the literal.
+	const restartAfterTaskEnv = "A2A_PROFILE_RESTART_AFTER_TASK"
+	agent := a2aTestAgent()
+	plain := testAgentProfile(agent.Namespace, "auditor")
+	marked := testAgentProfile(agent.Namespace, "auditor", func(p *agentv1alpha1.AgentProfile) {
+		p.Spec.TargetShape = agentv1alpha1.AgentProfileTargetShapeNamespace
+	})
+	pool := func(p *agentv1alpha1.AgentProfile) *appsv1.Deployment {
+		return buildProfilePool(agent, p, "read", agentProfileServiceAccountName(p, "read"), true)
+	}
+	jobTemplate := func(p *agentv1alpha1.AgentProfile) *corev1.PodTemplateSpec {
+		return buildProfileJobTemplateAt(agent, p, "read", true, "")
+	}
+	asJSON := func(v any) string {
+		t.Helper()
+		raw, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+
+	markedPool := pool(&marked)
+	spec := &markedPool.Spec.Template.Spec
+	if got, ok := envOf(spec.Containers[0])[restartAfterTaskEnv]; !ok || got != "true" {
+		t.Errorf("the pool of a marked profile has %s=%q (set: %v), want true", restartAfterTaskEnv, got, ok)
+	}
+	if spec.RestartPolicy != corev1.RestartPolicyAlways {
+		t.Errorf("the pool of a marked profile has restartPolicy %s; the kubelet starts the container again only with Always", spec.RestartPolicy)
+	}
+	// With that entry taken out, the pool is the pool of the profile with no
+	// mark: the same entries in the same order, and the same pod.
+	all := spec.Containers[0].Env
+	spec.Containers[0].Env = slices.DeleteFunc(slices.Clone(all), func(e corev1.EnvVar) bool {
+		return e.Name == restartAfterTaskEnv
+	})
+	if got := len(all) - len(spec.Containers[0].Env); got != 1 {
+		t.Errorf("the pool of a marked profile has %d entries named %s, want 1", got, restartAfterTaskEnv)
+	}
+	plainPool := pool(&plain)
+	if _, ok := envOf(plainPool.Spec.Template.Spec.Containers[0])[restartAfterTaskEnv]; ok {
+		t.Errorf("the pool of a profile with no mark has %s", restartAfterTaskEnv)
+	}
+	if got, want := asJSON(markedPool), asJSON(plainPool); got != want {
+		t.Errorf("the mark changes more of the pool than the one env entry:\n marked, entry out: %s\n no mark:           %s", got, want)
+	}
+
+	for name, p := range map[string]*agentv1alpha1.AgentProfile{"no mark": &plain, "marked": &marked} {
+		if _, ok := envOf(jobTemplate(p).Spec.Containers[0])[restartAfterTaskEnv]; ok {
+			t.Errorf("%s: the Job template has %s; a Job's worker ends after its one task already", name, restartAfterTaskEnv)
+		}
+	}
+	if got, want := asJSON(jobTemplate(&marked)), asJSON(jobTemplate(&plain)); got != want {
+		t.Errorf("the mark changes the Job template:\n marked:  %s\n no mark: %s", got, want)
 	}
 }
 
@@ -265,6 +333,51 @@ func TestWarmPoolsFollowTheProfilesInteractiveTiers(t *testing.T) {
 	}
 	if err := c.Get(ctx, client.ObjectKeyFromObject(foreign), &appsv1.Deployment{}); err != nil {
 		t.Errorf("a foreign pool was deleted: %v", err)
+	}
+}
+
+// A scriptsOnly profile gets no warm pool at its read tier (#5622): its only
+// tasks are script runs, which run in a Job each, so a pool would sit idle.
+// The quota stops counting one, and setting the field on a live profile
+// sweeps the pool it had.
+func TestAScriptsOnlyProfileGetsNoWarmPool(t *testing.T) {
+	withDispatcher(t)
+	agent := a2aTestAgent()
+	profile := testAgentProfile(agent.Namespace, "helpers-cluster", func(p *agentv1alpha1.AgentProfile) {
+		p.Spec.AllowedTiers = []string{agentv1alpha1.AgentProfileTierRead}
+	})
+	pns := profileNamespaceName(agent)
+	r, c := poolTestReconciler(t, agent)
+	ctx := context.Background()
+	reconcile := func(profiles ...agentv1alpha1.AgentProfile) {
+		t.Helper()
+		if profileErr, err := r.reconcileA2ADispatcher(ctx, agent, profiles, true); err != nil || profileErr != nil {
+			t.Fatalf("reconcile: %v / %v", err, profileErr)
+		}
+	}
+	pool := func() error {
+		return c.Get(ctx, types.NamespacedName{Namespace: pns, Name: profilePoolName("helpers-cluster", "read")}, &appsv1.Deployment{})
+	}
+
+	// The same profile without the field has its pool, so the absence below
+	// is the field's doing.
+	reconcile(profile)
+	if err := pool(); err != nil {
+		t.Fatalf("a read-only profile that takes model turns has no warm pool: %v", err)
+	}
+	scriptsOnly := profile.DeepCopy()
+	scriptsOnly.Spec.ScriptsOnly = true
+	reconcile(*scriptsOnly)
+	if err := pool(); !apierrors.IsNotFound(err) {
+		t.Errorf("a scriptsOnly profile kept a warm pool at read: %v", err)
+	}
+	if n := profileInteractiveTiers(scriptsOnly); n != 0 {
+		t.Errorf("a scriptsOnly profile counts %d warm pools, want 0", n)
+	}
+	withPool := buildProfileQuota(agent, []agentv1alpha1.AgentProfile{profile}).Spec.Hard[corev1.ResourcePods]
+	without := buildProfileQuota(agent, []agentv1alpha1.AgentProfile{*scriptsOnly}).Spec.Hard[corev1.ResourcePods]
+	if without.Value() >= withPool.Value() {
+		t.Errorf("the quota counts a scriptsOnly profile's pool: pods %d, the same profile with a pool %d", without.Value(), withPool.Value())
 	}
 }
 

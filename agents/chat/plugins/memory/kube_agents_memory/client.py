@@ -47,6 +47,12 @@ CURATOR_BIN_ENV = "CURATOR_BIN"
 DEFAULT_CURATOR_BIN = "/usr/local/bin/curator"
 NATS_URL_ENV = "NATS_URL"
 CURATOR_RECALL_TIMEOUT_SECONDS = 4
+# The operator sets this on the agent container, to this value, only when it renders the
+# curator (k8s-operator a2aCuratorAgentEnvVar/a2aCuratorAgentEnvValue), the same condition under
+# which the agent's bus identity holds the curator subjects. Without it the bus refuses `curator
+# recall`, so the decision recall returns nothing at once instead of after a refused call.
+CURATOR_DEPLOYED_ENV = "A2A_CURATOR_ENABLED"
+CURATOR_DEPLOYED_VALUE = "true"
 DEFAULT_DECISION_RECALL_MAX_RESULTS = 4
 MAX_CURATOR_QUERY_CHARS = 500
 SINCE_HOURS_RECALL_TYPES = ("observation", "world", "experience")
@@ -642,12 +648,15 @@ def recall_decisions(
 ) -> List[str]:
     """Query structured DEC-*/LES-* records over NATS via ``curator recall``.
 
-    Returns an empty list when ``NATS_URL`` is unset or ``curator`` is not
-    installed so unit tests and environments without the NATS bus are
-    unaffected.
+    Returns an empty list when ``NATS_URL`` is unset, the curator isn't
+    deployed (``A2A_CURATOR_ENABLED``, which the bus's grant follows), or
+    ``curator`` is not installed, so unit tests and environments without the
+    NATS bus or the curator are unaffected.
     """
     q = str(query or "").strip()[:MAX_CURATOR_QUERY_CHARS]
     if not q or not os.environ.get(NATS_URL_ENV, "").strip():
+        return []
+    if os.environ.get(CURATOR_DEPLOYED_ENV, "").strip() != CURATOR_DEPLOYED_VALUE:
         return []
     curator_bin = _resolve_curator_bin()
     if not curator_bin:

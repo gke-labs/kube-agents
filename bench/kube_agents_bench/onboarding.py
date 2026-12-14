@@ -659,12 +659,13 @@ def parse_raw_coverage(text: str, truncated: bool = False) -> dict[str, Any]:
     ``None`` with ``"error"`` when the table is missing, malformed, or (for a
     ``truncated`` read) does not end inside the text. ``"sweep_audited"`` and
     ``"unreported"`` are the ``[project, location, cluster]`` triples the Gaps list names
-    as audited by the sweep itself and as never reported on.
+    as audited by the sweep itself and as never reported on. ``"finding_order"`` is the
+    triple of every findings-block line, in file order.
     """
     lines = text.splitlines()
     out: dict[str, Any] = {
         "rows": None, "sweep_audited": [], "unreported": [], "error": None,
-        "finding_counts": [], "findings_block": FINDINGS_BLOCK_ABSENT,
+        "finding_counts": [], "finding_order": [], "findings_block": FINDINGS_BLOCK_ABSENT,
     }
     coverage = _section(lines, COVERAGE_HEADING)
     if coverage is None:
@@ -711,6 +712,7 @@ def parse_raw_coverage(text: str, truncated: bool = False) -> dict[str, Any]:
             if isinstance(item, dict):
                 key = cluster_identity(item)
                 counts[key] = counts.get(key, 0) + 1
+                out["finding_order"].append(list(key))
     out["finding_counts"] = [[*key, n] for key, n in sorted(counts.items())]
     return out
 
@@ -728,7 +730,7 @@ def read_raw_coverage(shell: Callable[[str, float], str], timeout: float) -> dic
         if reply.strip() == RAW_TEXT_ABSENT:
             return {
                 "raw": "absent", "rows": None, "sweep_audited": [], "unreported": [], "error": None,
-                "finding_counts": [], "findings_block": FINDINGS_BLOCK_ABSENT,
+                "finding_counts": [], "finding_order": [], "findings_block": FINDINGS_BLOCK_ABSENT,
             }
         return None
     text = reply[marker + len(RAW_TEXT_PRESENT) :].lstrip("\n")

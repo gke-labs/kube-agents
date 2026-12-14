@@ -30,8 +30,9 @@ import (
 //
 //   - it is in Job mode (one-shot), so the pod serves this task alone;
 //   - its task credential verifies against the install's task-signing keys,
-//     names this task and this pod, and carries a trigger whose script is the
-//     confirm's (so neither the confirm nor the credential alone decides);
+//     names this task and this pod, and names the confirm's script: its
+//     trigger's, or with no trigger its child script (#8282), so neither the
+//     confirm nor the credential alone decides;
 //   - the path resolves to a regular file under the script root, owned by
 //     root and writable by no one else, neither setuid nor setgid, in
 //     directories that are the same on both the named path and the resolved
@@ -243,13 +244,20 @@ func verifyScriptCredential(token string, keys []string, now time.Time, task, po
 	if err != nil {
 		return fmt.Errorf("the task credential doesn't verify: %w", err)
 	}
+	// The credential names its script one way: a built-in schedule's run
+	// through its trigger, a script child through its child-script claim
+	// (#8282). taskcred refuses a credential carrying both.
+	named := c.ChildScript
+	if c.Trigger != nil {
+		named = c.Trigger.Script
+	}
 	switch {
 	case c.Task != task || c.Pod != pod:
 		return fmt.Errorf("the task credential is for task %s on pod %s, not %s on %s", c.Task, c.Pod, task, pod)
-	case c.Trigger == nil || c.Trigger.Script == "":
+	case named == "":
 		return errors.New("the task credential names no script")
-	case c.Trigger.Script != script:
-		return fmt.Errorf("the confirm names script %q, the task credential %q", script, c.Trigger.Script)
+	case named != script:
+		return fmt.Errorf("the confirm names script %q, the task credential %q", script, named)
 	}
 	return nil
 }
@@ -568,7 +576,7 @@ func (a *adapter) runScript(ctx context.Context, origin *lib.Envelope, originSeq
 	if a.abandoned() {
 		return done(Result{Abandoned: true}, nil)
 	}
-	if err := a.exec.PublishStatus(ctx, lib.StateWorking, false); err != nil {
+	if err := a.publishStatusAcked(ctx, lib.StateWorking); err != nil {
 		return done(Result{State: lib.StateFailed}, fmt.Errorf("publish working: %w", err))
 	}
 	start := time.Now()

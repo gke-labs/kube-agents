@@ -60,6 +60,7 @@ CONFIG = {
         "hack/eval/blocking-roster.txt": ["eval-crew"],
         "hack/eval/inject-lane-exclusions.txt": ["eval-crew"],
         "hack/eval/inject-lane-safeguards.yaml": ["eval-crew"],
+        "hack/eval/replay-presubmit-cases.txt": ["eval-crew"],
     },
     "options": {
         "ignore_draft": True,
@@ -446,6 +447,7 @@ class SelectionTest(unittest.TestCase):
             "hack/eval/blocking-roster.txt",
             "hack/eval/inject-lane-exclusions.txt",
             "hack/eval/inject-lane-safeguards.yaml",
+            "hack/eval/replay-presubmit-cases.txt",
         ):
             with self.subTest(path=path):
                 self.assertEqual(rr.reviewers_by_changed_files(CONFIG, [path], "author"), EVAL_CREW)
@@ -1079,6 +1081,7 @@ class OwnersTest(unittest.TestCase):
         root_approvers = rr.applicable_approvers(["README.md"], REPO_ROOT)
         self.assertTrue(set(OWNERS) <= root_approvers, root_approvers)
         self.assertEqual(rr.applicable_approvers(["hack/eval/presubmit-cases.txt"], REPO_ROOT), set(EVAL_CREW))
+        self.assertEqual(rr.applicable_approvers(["hack/eval/replay-presubmit-cases.txt"], REPO_ROOT), set(EVAL_CREW))
         # The script that pins a pull request's grader, and every file that
         # runs inside it: the root approvers, as for any other change.
         for path in GRADER_PIN_FILES:

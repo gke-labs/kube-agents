@@ -66,8 +66,8 @@ func (s SessionKeys) Overlaps(taskKeys []string) bool {
 // VerifySession checks a session credential and returns its claims: Verify
 // for AudienceCredentialProxy against the session-signing keys alone, and
 // then the claims-only shape (ClaimsOnly) and nothing else. A credential with
-// a target, a permit, a trigger, a scheduled run or a report run is refused, whatever key
-// signed it, and so is one that carries a target, trigger, scheduled_run or report_run
+// a target, a permit, a trigger or a scheduled run is refused, whatever key
+// signed it, and so is one that carries a target, trigger or scheduled_run
 // claim at all, null included: Verify reads a null there as absent, and the
 // Python reader (task_credential.verify_session) refuses it, so the session
 // shape is held to the stricter of the two. The expiry is held to maxLifetime
@@ -82,7 +82,7 @@ func VerifySession(token string, trusted SessionKeys, now time.Time, maxLifetime
 		return Claims{}, fmt.Errorf("session credential: %w", err)
 	}
 	if !c.ClaimsOnly() {
-		return Claims{}, fmt.Errorf("a session credential must be claims-only: a requester and interactive, with no target, permit, trigger, scheduled run or report run")
+		return Claims{}, fmt.Errorf("a session credential must be claims-only: a requester and interactive, with no target, permit, trigger or scheduled run")
 	}
 	present, err := sessionAbsentClaimsPresent(token)
 	if err != nil {
@@ -98,7 +98,7 @@ func VerifySession(token string, trusted SessionKeys, now time.Time, maxLifetime
 // in any spelling. permits, repo_read and requester need no entry: Verify
 // refuses a null permits or repo_read claim, and a null requester is not
 // claims-only.
-var sessionAbsentClaims = []string{"target", "trigger", "scheduled_run", "report_run"}
+var sessionAbsentClaims = []string{"target", "trigger", "scheduled_run"}
 
 // sessionAbsentClaimsPresent names the first of sessionAbsentClaims the
 // token's nats block carries, whatever its value, or "". The token has passed

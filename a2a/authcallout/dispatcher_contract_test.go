@@ -21,8 +21,6 @@ const (
 	dispatcherFixturePath = "testdata/rendered-identity-map-dispatcher.json"
 	renderedDispatcherSA  = "system:serviceaccount:kubeagents-system:agent-a2a-dispatcher"
 	tokenDispatcher       = "token-for-the-rendered-dispatcher-serviceaccount-padded-to-len"
-	// renderedConsolePassword is the console's in the rendered nats.conf.
-	renderedConsolePassword = "pw-console"
 )
 
 // The boundary probe is a control-plane principal that only
@@ -192,7 +190,6 @@ func TestAccountBoundaryIsolatesControlPlaneSubjects(t *testing.T) {
 	sess, sessViolations := h.connectAs(t, podA, tokenPodA)
 	bridgeConn, bridgeViolations := connectStatic(t, h, "bridge", "pw-bridge")
 	webConn, webViolations := connectStatic(t, h, "web", "pw-web")
-	console, consoleViolations := connectStatic(t, h, "console", renderedConsolePassword)
 	consoleMCP, mcpViolations := connectStatic(t, h, "console-mcp", "pw-console-mcp")
 
 	// Seed stored messages in TASKS and TOPICS-STATE so DIRECT.GET and
@@ -297,7 +294,6 @@ func TestAccountBoundaryIsolatesControlPlaneSubjects(t *testing.T) {
 		{"session", sess, sessViolations},
 		{"bridge", bridgeConn, bridgeViolations},
 		{"web", webConn, webViolations},
-		{"console", console, consoleViolations},
 		{"console-mcp", consoleMCP, mcpViolations},
 	} {
 		if !subscribeRefused(t, caller.conn, caller.violations, "a2a.cap.reply.dispatcher.>") {
@@ -452,21 +448,9 @@ func TestAccountBoundaryIsolatesControlPlaneSubjects(t *testing.T) {
 		t.Fatalf("worker accept did not cross APP -> TRUSTED: %v", err)
 	}
 
-	// 2. console (CONSOLE) can publish chat.console.c1.confirm to gateway
-	// (TRUSTED), while console-mcp (CONSOLE) is refused.
-	confirmSub, err := gw.SubscribeSync("chat.console.c1.confirm")
-	if err != nil {
-		t.Fatalf("gateway subscribe confirm: %v", err)
-	}
-	if err := gw.Flush(); err != nil {
-		t.Fatal(err)
-	}
-	if publishRefused(t, console, consoleViolations, "chat.console.c1.confirm") {
-		t.Fatal("console was refused chat.console.c1.confirm")
-	}
-	if _, err := confirmSub.NextMsg(2 * time.Second); err != nil {
-		t.Fatalf("console confirm did not cross CONSOLE -> TRUSTED: %v", err)
-	}
+	// 2. console-mcp (CONSOLE) is refused chat.console.c1.confirm, which the
+	// gateway (TRUSTED) imports. The retired A2A console's login, the one
+	// principal that could publish there, is no longer rendered.
 	if !publishRefused(t, consoleMCP, mcpViolations, "chat.console.c1.confirm") {
 		t.Fatal("console-mcp was allowed to publish chat.console.c1.confirm")
 	}
@@ -588,9 +572,9 @@ func TestTheRenderedOperatorMakesOnlySubmitDurables(t *testing.T) {
 	}
 }
 
-// The console and console-mcp principals read a profile submission by subject,
-// and can make no consumer on PROFILE_SUBMITS: they show a profile task's
-// prompt, and hold nothing that could pull a profile's queue.
+// The console-mcp principal reads a profile submission by subject, and can
+// make no consumer on PROFILE_SUBMITS: it shows a profile task's prompt, and
+// holds nothing that could pull a profile's queue.
 func TestTheRenderedConsoleReadsSubmissionsOnly(t *testing.T) {
 	h := startHarness(t, renderedDispatcherMap(t), nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -614,7 +598,6 @@ func TestTheRenderedConsoleReadsSubmissionsOnly(t *testing.T) {
 		user string
 		pass string
 	}{
-		{"console", renderedConsolePassword},
 		{"console-mcp", "pw-console-mcp"},
 	} {
 		t.Run(tc.user, func(t *testing.T) {
