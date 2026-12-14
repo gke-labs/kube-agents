@@ -27,8 +27,14 @@ _SIGNING_WORKFLOWS = ("docker-publish-ghcr.yml", "docker-publish-gcp.yml")
 _WRAPPED_SIGN = ".github/scripts/cosign_retry.sh cosign sign "
 _RELEASE_SCRIPTS = _REPO_ROOT / "scripts" / "release"
 _RELEASE_COMMON = _RELEASE_SCRIPTS / "common.sh"
-# A cosign command that writes a signature; `cosign_with_retry sign` doesn't match.
-_COSIGN_SIGNING_CALL = re.compile(r"(?<![\w-])cosign\s+(sign|sign-blob|attest|attest-blob)\b")
+# A cosign command that writes a signature, called directly: bare, quoted,
+# through a variable or `$(command -v cosign)`, with global flags before the
+# verb. `cosign_with_retry sign` doesn't match.
+_COSIGN_SIGNING_CALL = re.compile(
+    r"""(?<![\w-])["']?(?:cosign|\$\{?COSIGN\w*\}?)\)?["']?\s+(?:-\S+\s+)*(sign|sign-blob|attest|attest-blob)\b"""
+)
+# A line that only prints: an error message may name the cosign command.
+_ECHO_ONLY = re.compile(r"""^echo\s+(["'])[^"']*\1\s*(>&2)?$""")
 
 _REF = "us-docker.pkg.dev/kube-agents-prow/kube-agents-candidates/credential-proxy@sha256:8037f76f"
 _PREFIX = f"signing [{_REF}]: signing digest: signing bundle: error signing bundle: "
@@ -237,15 +243,35 @@ class ReleaseScriptsUseTheRetryTest(FakeCosignMixin, unittest.TestCase):
 
     def test_every_cosign_signature_in_the_release_scripts_goes_through_the_retry(self):
         wrapped = 0
-        for path in sorted(_RELEASE_SCRIPTS.glob("*.sh")):
-            for number, line in enumerate(path.read_text().splitlines(), 1):
+        for path in sorted(_RELEASE_SCRIPTS.rglob("*.sh")):
+            # A backslash-continued command is read as one line.
+            joined = re.sub(r"\\\n\s*", " ", path.read_text())
+            for number, line in enumerate(joined.splitlines(), 1):
                 code = line.strip()
-                if code.startswith("#") or code.startswith("echo"):
+                if code.startswith("#") or _ECHO_ONLY.match(code):
                     continue
                 wrapped += code.count("cosign_with_retry sign")
                 with self.subTest(script=path.name, line=number):
                     self.assertIsNone(_COSIGN_SIGNING_CALL.search(code), f"cosign called directly: {code}")
         self.assertGreaterEqual(wrapped, 4, "fewer wrapped signatures than the release scripts write; one moved")
+
+    def test_the_direct_call_check_sees_every_shape(self):
+        for code in (
+            'if ! cosign sign --yes "${ref}"; then',
+            '"cosign" sign --yes x',
+            '"${COSIGN}" sign-blob --bundle b f',
+            "$COSIGN attest x",
+            "$(command -v cosign) sign x",
+            "cosign --verbose sign x",
+            "echo x; cosign sign y",
+        ):
+            with self.subTest(code=code):
+                self.assertIsNotNone(_COSIGN_SIGNING_CALL.search(code))
+                self.assertIsNone(_ECHO_ONLY.match(code))
+        for code in ('cosign_with_retry sign --yes "${ref}"', "cosign version", "cosign verify x"):
+            with self.subTest(code=code):
+                self.assertIsNone(_COSIGN_SIGNING_CALL.search(code))
+        self.assertIsNotNone(_ECHO_ONLY.match('echo "❌ ERROR: Failed to sign ${f} with cosign sign-blob!" >&2'))
 
     def test_cosign_with_retry_retries_a_transient_error(self):
         result, calls = self.run_script(
@@ -264,7 +290,8 @@ class ReleaseScriptsUseTheRetryTest(FakeCosignMixin, unittest.TestCase):
         self.assertNotIn(_WARNING, result.stdout)
 
     def test_cosign_with_retry_does_not_follow_a_moved_repo_root(self):
-        # sign_release_artifacts.sh reads REPO_ROOT from its caller.
+        # A script that reassigns REPO_ROOT after sourcing common.sh
+        # (build_release_binaries.sh does) still signs through the script.
         result, calls = self.run_script(
             [f"1 {_TIMEOUT}", "0 ok"], command=self.release_command("sign", "--yes", _REF, repo_root="/nonexistent")
         )

@@ -10,7 +10,8 @@ export REPO_ROOT
 # Sigstore error (a Rekor 5xx, an HTML error page, a reset connection or a
 # timeout) is tried again, at most 3 attempts in all; any other failure, and
 # the third, returns cosign's own status. Its path is taken from this file's
-# own location, so a caller that points REPO_ROOT elsewhere still finds it.
+# own location, so a script that reassigns REPO_ROOT after sourcing this file
+# (build_release_binaries.sh does) still finds it.
 COSIGN_RETRY_SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/.github/scripts/cosign_retry.sh"
 cosign_with_retry() {
   "${COSIGN_RETRY_SCRIPT}" cosign "$@"
