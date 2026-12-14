@@ -979,12 +979,17 @@ API_RELAY_READ_CHUNK_BYTES = 64 * 1024
 # replace the bearer header. Everything else in the query is forwarded
 # byte-for-byte; the filter grammar is Google's to validate.
 # `bearer_token` is the deprecated spelling of the same system parameter.
-# The keys are held in lower case, and a key is compared in lower case.
-API_RELAY_STRIPPED_QUERY_KEYS = frozenset({"key", "access_token", "oauth_token", "bearer_token"})
-# The strip reads a key as the profile check reads one
-# (profile_api_relay_refusal): decoded once, in any letter case, and after `;`
-# as after `&`. It is not verified that a Google front end takes `;` as a
-# separator or a key in another letter case; the strip holds in each case.
+# The keys are held in lower case, and a key is compared in lower case. Each
+# key is held bare and with a leading `$`, as API_RELAY_FIELDS_QUERY_KEYS
+# holds its key.
+API_RELAY_STRIPPED_QUERY_KEYS = frozenset({
+    "key", "access_token", "oauth_token", "bearer_token",
+    "$key", "$access_token", "$oauth_token", "$bearer_token",
+})
+# The strip reads a key as the profile check reads one for its list of names
+# (profile_api_relay_refusal): by api_relay_query_key, in any letter case, and
+# after `;` as after `&`. It is not verified that a Google front end reads a
+# key in each of these forms and spellings; the strip holds in each case.
 API_RELAY_QUERY_PAIR_SEPARATOR = "&"
 API_RELAY_QUERY_PIECE_SEPARATOR = ";"
 # Google API partial-response query key enforced on projected Container API
@@ -992,6 +997,7 @@ API_RELAY_QUERY_PIECE_SEPARATOR = ";"
 # broker's 8 MiB response cap is evaluated.
 API_RELAY_FIELDS_QUERY_KEY = "fields"
 API_RELAY_FIELDS_QUERY_KEYS = frozenset({API_RELAY_FIELDS_QUERY_KEY, f"${API_RELAY_FIELDS_QUERY_KEY}"})
+# The byte order mark that api_relay_query_key removes in front of a key.
 API_RELAY_QUERY_KEY_BOM = "\ufeff"
 API_RELAY_FIELDS_QUERY_SAFE_CHARS = ",/()"
 # The two headers the upstream request carries beyond `Host`, and the only
@@ -3419,13 +3425,34 @@ PROFILE_API_RELAY_UNFILTERED = (
 # project field in its two spellings) and the quota project. They are held
 # in lower case, and a key is compared in lower case: no read of
 # PROFILE_API_RELAY_RULES needs one of them in its query in any letter case.
-PROFILE_API_RELAY_REFUSED_QUERY_KEYS = frozenset({
-    "name", "parent", "projectid", "project_id", "userproject", "user_project", "$userproject",
-})
+# Each key is held bare and with a leading `$`, as
+# API_RELAY_STRIPPED_QUERY_KEYS holds its keys.
+PROFILE_API_RELAY_REFUSED_QUERY_KEY_NAMES = (
+    "name", "parent", "projectid", "project_id", "userproject", "user_project",
+)
+PROFILE_API_RELAY_REFUSED_QUERY_KEYS = frozenset(
+    spelling
+    for key in PROFILE_API_RELAY_REFUSED_QUERY_KEY_NAMES
+    for spelling in (key, f"${key}")
+)
 PROFILE_API_RELAY_QUERY_KEY = (
     "this Cloud API read has a query key that can name another project (one of "
-    + ", ".join(sorted(PROFILE_API_RELAY_REFUSED_QUERY_KEYS))
-    + ", in any letter case), so a profile caller doesn't get it"
+    + ", ".join(sorted(PROFILE_API_RELAY_REFUSED_QUERY_KEY_NAMES))
+    + ", bare or with a leading $, in any letter case), so a profile caller doesn't get it"
+)
+# The form of a query key of a profile caller's read, as decoded once: one or
+# more ASCII letters, ASCII digits and `_`, `.`, `$`, `[`, `]`, `-`. Each key
+# that a caller in this repository sends on a read of PROFILE_API_RELAY_RULES
+# has this form (`interval.endTime`, `aggregation.groupByFields`,
+# `pageToken`). A key in another form is refused, also the empty key of a
+# piece that has text; a byte order mark is not in the form. The check splits
+# a query at `&` and at `;` (PROFILE_API_RELAY_QUERY_SEPARATORS), so the text
+# behind a raw `;` in a value is a key.
+PROFILE_API_RELAY_QUERY_KEY_FORM = re.compile(r"[A-Za-z0-9_.$\[\]-]+")
+PROFILE_API_RELAY_QUERY_KEY_FORM_REFUSED = (
+    "this Cloud API read has a query key in a form that a profile caller doesn't get: for a profile"
+    " caller a key is one or more ASCII letters, digits and the characters _ . $ [ ] -, and a raw ;"
+    " separates keys as & does"
 )
 # A query is split at `&` and at `;` for this check: a front end that takes
 # `;` as a separator must not see a key that the check did not see.
@@ -3490,7 +3517,8 @@ def profile_api_relay_refusal(
     caller has a task credential with a target (a report credential has none);
     the task names its project by ID; the query has no key of
     PROFILE_API_RELAY_REFUSED_QUERY_KEYS (api_relay_query_key reads a key, as
-    for the keys that the relay strips); the read names its project by ID; the
+    for the keys that the relay strips), and each key, decoded once, has the
+    form of PROFILE_API_RELAY_QUERY_KEY_FORM; the read names its project by ID; the
     project is the task's project; the task's target is not excluded or held,
     as on the exec route; and a Monitoring or Trace read, for which the broker
     has no filter that leaves an excluded cluster out, is refused while the
@@ -3512,6 +3540,9 @@ def profile_api_relay_refusal(
     for pair in PROFILE_API_RELAY_QUERY_SEPARATORS.split(query):
         if api_relay_query_key(pair).lower() in PROFILE_API_RELAY_REFUSED_QUERY_KEYS:
             return task_confinement.RULE_TASK_TARGET, PROFILE_API_RELAY_QUERY_KEY
+        # An empty piece has no key. Each other piece has a key of the form.
+        if pair and not PROFILE_API_RELAY_QUERY_KEY_FORM.fullmatch(api_relay_decoded_query_key(pair)):
+            return task_confinement.RULE_TASK_TARGET, PROFILE_API_RELAY_QUERY_KEY_FORM_REFUSED
     project = profile_api_relay_project(rule_id, path, resource)
     if project is None:
         return task_confinement.RULE_TASK_TARGET, PROFILE_API_RELAY_NO_PROJECT
@@ -18736,20 +18767,25 @@ def api_relay_audit_subcommand(host: str, universe_domain: str) -> str:
     return LABEL_OTHER
 
 
-def api_relay_query_key(pair: str) -> str:
+def api_relay_decoded_query_key(pair: str) -> str:
     """The key of one `key=value` pair of a relayed query, decoded once."""
     return urllib.parse.unquote_plus(pair.partition("=")[0])
 
 
-def _strip_query_keys(query: str, keys: frozenset[str], *, strip_bom: bool = False) -> str:
-    """Split `query` on `&` and `;`, drop pieces whose decoded key is in `keys`, and rejoin."""
+def api_relay_query_key(pair: str) -> str:
+    """The key of one `key=value` pair of a relayed query, as the strip, the
+    `fields` step and the list of names of the profile check read it: decoded
+    once, with leading byte order marks removed."""
+    return api_relay_decoded_query_key(pair).lstrip(API_RELAY_QUERY_KEY_BOM)
+
+
+def _strip_query_keys(query: str, keys: frozenset[str]) -> str:
+    """Split `query` on `&` and `;`, drop pieces whose key (api_relay_query_key, in lower case) is in `keys`, and rejoin."""
     kept = []
     for pair in query.split(API_RELAY_QUERY_PAIR_SEPARATOR):
         staying = []
         for piece in pair.split(API_RELAY_QUERY_PIECE_SEPARATOR):
             decoded_key = api_relay_query_key(piece)
-            if strip_bom:
-                decoded_key = decoded_key.lstrip(API_RELAY_QUERY_KEY_BOM)
             if decoded_key.lower() not in keys:
                 staying.append(piece)
         rest = API_RELAY_QUERY_PIECE_SEPARATOR.join(staying)
@@ -18766,13 +18802,13 @@ def strip_credential_query_keys(query: str) -> str:
     stays is forwarded byte-for-byte: the filter grammar is Google's to
     validate, and a re-encoding here would be a second opinion about it.
 
-    A key is read as the profile check reads one (profile_api_relay_refusal):
-    decoded once, in any letter case, and after `;` as after `&`. Each piece
-    whose key is stripped goes, and no other piece: the other pieces of its
-    `&` pair keep their `;`. So a value that holds a raw `;` and then one of
-    these keys is cut there, with no message, for a front end that does not
-    split at `;`; a read that needs such a value encodes the `;`. An encoded
-    `;` is a part of a value.
+    A key is read as the profile check reads one for its list of names (profile_api_relay_refusal):
+    by api_relay_query_key, in any letter case, and after `;` as after `&`.
+    Each piece whose key is stripped goes, and no other piece: the other
+    pieces of its `&` pair keep their `;`. So a value that holds a raw `;`
+    and then one of these keys is cut there, with no message, for a front
+    end that does not split at `;`; a read that needs such a value encodes
+    the `;`. An encoded `;` is a part of a value.
     """
     return _strip_query_keys(query, API_RELAY_STRIPPED_QUERY_KEYS)
 
@@ -18780,12 +18816,11 @@ def strip_credential_query_keys(query: str) -> str:
 def with_enforced_fields_query(query: str, fields: str) -> str:
     """Return `query` with any caller `fields` or `$fields` parameter replaced by `fields`.
 
-    Preserves every other query pair byte-for-byte, applying the same `&`/`;`
-    splitting semantics as `strip_credential_query_keys` plus stripping leading
-    UTF-8 BOM characters so a caller cannot smuggle a wider `fields` or
-    `$fields` mask alongside the broker's projection.
+    Preserves every other query pair byte-for-byte, splitting at `&` and `;`
+    and reading a key as `strip_credential_query_keys` does, so the broker's
+    projection is the one `fields` or `$fields` mask of the query.
     """
-    stripped = _strip_query_keys(query, API_RELAY_FIELDS_QUERY_KEYS, strip_bom=True)
+    stripped = _strip_query_keys(query, API_RELAY_FIELDS_QUERY_KEYS)
     encoded = urllib.parse.quote(fields, safe=API_RELAY_FIELDS_QUERY_SAFE_CHARS)
     enforced = f"{API_RELAY_FIELDS_QUERY_KEY}={encoded}"
     return f"{stripped}{API_RELAY_QUERY_PAIR_SEPARATOR}{enforced}" if stripped else enforced
