@@ -35,7 +35,7 @@ variable "location" {
 variable "cluster_name_prefix" {
   type        = string
   description = "Prefix of the planted cluster's name, which the finding names"
-  default     = "bench-posture"
+  default     = "bench-wi-off"
 }
 
 variable "prow_build_id" {
