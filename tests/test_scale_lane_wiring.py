@@ -18,7 +18,9 @@ way: the metric names, the cap flag and the cap's default, the wording of a
 Go source they were copied from; the setup it repeats from baseline.sh is
 compared with baseline.sh, so both start the proxy as the same identity; and
 the workflow must run it in a job of its own, on the smoke profile only, with
-its own artifact, and start on a change to the proxy's code.
+its own artifact, and start on a change to the proxy's code or to the load
+generator's (k8s-operator/cmd/kwok-load), which is the sweep's caller unless
+`SATURATION_CALLER` says `kubectl`.
 
 How a caller's read is classified is the one piece of the sweep's logic that
 is tested and not only wired: `classify_read` is read out of the script,
@@ -30,33 +32,55 @@ is still the only thing that executes it.
 Two more pieces are read and evaluated the same way: the loop `stop_process`
 waits in, whose longest wait is worked out for every call and held under a
 ceiling set by where the call is (in `cleanup`, the stops' waits summed
-against the exit trap's; a cell's anywhere else; a loop anywhere in
-`cleanup`, or a stop in another function it reaches, fails, since such a
-stop cannot be summed), and the jq program that reads the rows file, which is run here on a
-file with a row cut short. Everything else is a wiring pin: it holds the
-script's text and its order, says so, and does not show that a cancelled run
-behaves. For an interrupted sweep those are: the order the record is owed
-and settled in; the signal traps, and that they are the script's only traps;
-the `--max-time` on every `curl`; the `timeout`, with its length, on every
-`kubectl` in the script's code that is neither a listed mention that runs
-nothing (the table's text, a jq name, a log line, the `need` line) nor one
-of the two calls to the cluster itself (`kubectl --kubeconfig "$KC"
---context "$CTX"` in `kc_admin`, and `kubectl config current-context
---kubeconfig "$KC"`), which must name no other kubeconfig, context or
-server, keep the one assignment each variable has, and are made at the top
-level of setup, before the record is owed, apart from the one inside
-`kc_admin`; the lines that make a caller's `timeout` run to the cell's
-kill time; the job summary appended once; that both readers of the rows file
-use that jq program, and how dropped lines are counted. Besides those: the
-name of the RSS growth column; the readiness wait's loop, line by line, and
-the health probes' count, the loop's and the one after it, and their length,
-each against the README and the script's own message. Not checked: that the
-record's `rows` are the readable rows; which cell `last_finished_cell`
-names; how long the `wait` after the proxy's SIGKILL and the cgroup removal
-take; a command run through a variable or through a function that shadows
-it; a variable these pins read (`KC`, `CTX`, `kill_at`, `deadline`, `now`)
-set by anything but an assignment; how long the calls to the cluster itself
-take, which have no bound; and any interrupted run.
+against the exit trap's; a cell's anywhere else; a loop anywhere in `cleanup`,
+or a stop in another function it reaches, fails, since such a stop cannot be
+summed), and the jq program that reads the rows file, which is run here on a
+file with a row cut short. For the generator three things are evaluated: every
+flag `run_generator` passes, against the flags main.go registers; every key
+the script reads from a row's `generator.result`, against the JSON tags of the
+structs load.go and histogram.go print, column by column in the header's
+order; and the request a worker makes, worked out from the lines that build it
+as load.go joins it, against a `kubectl` caller's. Everything else is a wiring
+pin: it holds the script's text and its order, says so, and does not show that
+a cancelled run behaves. For the generator those are: the lines that build its
+command line; its run of a cell's length under a `timeout` of that plus the
+grace; every place the code holds `$GENERATOR_BIN`, each a listed mention or
+that `timeout`'s command, and every place it holds the generator's name,
+`GENERATOR_BINARY` or the literal, each a listed mention that runs nothing;
+every place the code branches on the caller, whole, and every other use of the
+setting; no token while the proxy runs the auth mode that reads none; the two
+exit codes, against main.go; the order of `generator_result`'s decisions, and
+the branch with a result, whole, which ends nothing; the row's `generator`
+object; the form of the latency cells, shown only with 2xx answers, and of the
+failures cell; that it runs in the background with its pid among the callers',
+which the cell and the exit trap stop; the caller's default, in the script and
+per event in the workflow; that the record names the caller for a generator
+sweep only; the two notes under the table's heading and what each says; and
+the cell counts of each caller's header, rule, row and skipped row. For an
+interrupted sweep those are: the order the record is owed and settled in; the
+signal traps, and that they are the script's only traps; the `--max-time` on
+every `curl`; the `timeout`, with its length, on every `kubectl` in the
+script's code that is neither a listed mention that runs nothing (the table's
+text, a jq name, a log line, the `need` line) nor one of the two calls to the
+cluster itself (`kubectl --kubeconfig "$KC" --context "$CTX"` in `kc_admin`,
+and `kubectl config current-context --kubeconfig "$KC"`), which must name no
+other kubeconfig, context or server, keep the one assignment each variable
+has, and are made at the top level of setup, before the record is owed, apart
+from the one inside `kc_admin`; the lines that make a caller's `timeout` run
+to the cell's kill time; the job summary appended once; that both readers of
+the rows file use that jq program, and how dropped lines are counted. Besides
+those: the name of the RSS growth column; the readiness wait's loop, line by
+line, and the health probes' count, the loop's and the one after it, and their
+length, each against the README and the script's own message. Not checked:
+that the record's `rows` are the readable rows; which cell
+`last_finished_cell` names; how long the `wait` after the proxy's SIGKILL and
+the cgroup removal take; a command run through a variable or through a
+function that shadows it; a variable these pins read (`KC`, `CTX`, `kill_at`,
+`deadline`, `now`) set by anything but an assignment; how long the calls to
+the cluster itself take, which have no bound; the generator run through a
+variable, other than `$GENERATOR_BIN`, that holds its name or its path; what
+kwok-load, `timeout` and the jq programs do with the lines pinned here, since
+no test runs the script, the generator or jq; and any interrupted run.
 """
 
 import json
@@ -75,7 +99,11 @@ _PROXY_DIR = _REPO_ROOT / "k8s-api-proxy" / "pkg" / "k8sapiproxy"
 _WATCHER_DIR = _REPO_ROOT / "k8s-operator" / "cmd" / "k8s-event-watcher"
 _PROXY_SERVER = _REPO_ROOT / "k8s-api-proxy" / "pkg" / "proxyserver" / "server.go"
 _SATURATION = _LANE / "saturation.sh"
-_LOAD_GENERATOR = _REPO_ROOT / "k8s-operator" / "cmd" / "kwok-load" / "load.go"
+_GENERATOR_DIR = _REPO_ROOT / "k8s-operator" / "cmd" / "kwok-load"
+_LOAD_GENERATOR = _GENERATOR_DIR / "load.go"
+_GENERATOR_MAIN = _GENERATOR_DIR / "main.go"
+#: The files that declare the structs the generator prints as JSON.
+_GENERATOR_RESULT_FILES = (_LOAD_GENERATOR, _GENERATOR_DIR / "histogram.go")
 _KUBE_PROXY_MANIFESTS = _REPO_ROOT / "k8s-operator" / "internal" / "controller" / "kube_proxy_manifests.go"
 
 #: `readonly NAME="value"` lines of the script, the only form its constants take.
@@ -92,6 +120,8 @@ _SWEEP_JOB = "saturation"
 _BASELINE_JOB = "baseline"
 _SWEEP_PROFILE = "smoke"
 _PROXY_CODE_PATHS = ("k8s-api-proxy/pkg/**", "k8s-api-proxy/cmd/**", "k8s-api-proxy/go.mod", "k8s-api-proxy/go.sum")
+#: The load generator's code: the sweep's callers by default, so a change to it starts the lane too.
+_GENERATOR_CODE_PATH = "k8s-operator/cmd/kwok-load/**"
 #: What saturation.sh repeats from baseline.sh: the proxy's identity and RBAC,
 #: its certificate, the caller's kubeconfig and the paths it probes.
 _SHARED_WITH_BASELINE = (
@@ -228,14 +258,15 @@ _DIRECT_VARIABLES = ("KC", "CTX")
 #: the jq names that carry a cell's counts, and a cell's log line. The `need`
 #: line, which names it as a tool, is left out the same way.
 _KUBECTL_NAMED = (
+    'readonly CALLER_KUBECTL="kubectl"',
     "every read is a new `kubectl` process",
     "`kubectl get -o json` commands",
     "`kubectl get --raw \\(.path)`",
     "| kubectl runs | kubectl failures |",
     "\\(.kubectl.runs) | \\(.kubectl.failures) | \\(.kubectl.throttled_after_retries) | \\(.kubectl.cut_off)",
     '--argjson kubectl "$results_json"',
-    "kubectl: ($kubectl + {other_failure_sample: $failure_sample}),",
-    'refusals, kubectl $(jq -c . <<<"$results_json")',
+    "{kubectl: ($kubectl + {other_failure_sample: $failure_sample})}",
+    'caller_summary="kubectl $(jq -c . <<<"$results_json")"',
 )
 _KUBECTL_UNREAD = (
     "a kubectl this file cannot place: add a mention that runs nothing to _KUBECTL_NAMED, add a call to the cluster"
@@ -247,10 +278,229 @@ _KUBECTL_UNREAD = (
 _TIMEOUT_USE = "timeout -"
 _TIMEOUT_CALL = re.compile(r'timeout -k "\$(?P<kill_after>[A-Z_]+)" "(?P<duration>[^"\n]+)" (?:\\\n +)?(?P<command>\S+)')
 #: The length a `timeout` has, by where it is: what is left until the cell's
-#: kill time for a caller's read, a cell's for a read made once.
+#: kill time for a caller's read, a cell's for a read made once, and a cell's
+#: plus the grace for the generator, whose own run is a cell's length.
 _CALLER_FUNCTION = "caller_loop"
 _CALLER_TIMEOUT_DURATION = "$(( kill_at - now ))"
 _CELL_TIMEOUT_DURATION = "$SATURATION_CELL_SECONDS"
+_GENERATOR_FUNCTION = "run_generator"
+_GENERATOR_TIMEOUT_DURATION = "$(( SATURATION_CELL_SECONDS + SATURATION_GRACE_SECONDS ))"
+#: The generator's binary as the script names it. Every place the code holds
+#: the variable is a listed mention that runs nothing or the command of a
+#: `timeout`.
+_GENERATOR_BIN_USE = re.compile(r"\$\{?GENERATOR_BIN\b")
+_GENERATOR_COMMAND = '"$GENERATOR_BIN"'
+_GENERATOR_BIN_NAMED = (
+    '[ -x "$GENERATOR_BIN" ] || die "SATURATION_SKIP_BUILD is set but $GENERATOR_BIN is missing"',
+    'log "reusing $GENERATOR_BIN"',
+    'go build -o "$GENERATOR_BIN" "$GENERATOR_PACKAGE"',
+)
+#: The generator's command line, as run_generator builds it: the fixed
+#: flags, one --path per read, the distinct query under the callers' switch.
+_GENERATOR_ARGUMENTS = (
+    '  local -a arguments=(--base-url "$PROXY_BASE_URL" --ca-file "$PROXY_CERT" --workers "$workers"'
+    ' --duration "${SATURATION_CELL_SECONDS}s")\n'
+    '  for read_name in $READ_NAMES; do arguments+=(--path "$(page_path "$read_name")"); done\n'
+    '  if [ "$SATURATION_DISTINCT_REQUESTS" -eq 1 ]; then arguments+=(--distinct-query "$DISTINCT_SELECTOR_PREFIX"); fi\n'
+)
+_GENERATOR_CALL = (
+    '  timeout -k "$CALLER_KILL_AFTER_SECONDS" "$(( SATURATION_CELL_SECONDS + SATURATION_GRACE_SECONDS ))" \\\n'
+    '    "$GENERATOR_BIN" "${arguments[@]}" >"$dir/$GENERATOR_RESULT_NAME" 2>"$log_file" || rc=$?\n'
+    '  echo "$rc" >"$dir/$GENERATOR_EXIT_NAME"\n'
+)
+_GENERATOR_FLAGS = ("base-url", "ca-file", "workers", "duration", "path", "distinct-query")
+#: A flag on a command line in the script, and a flag main.go registers.
+_FLAG_USE = re.compile(r"(?<![\w-])--(?P<flag>[a-z][a-z-]*)")
+_GO_FLAG = re.compile(r'^\tfs\.\w+\((?:&cfg\.\w+, )?"(?P<flag>[a-z-]+)", ', re.MULTILINE)
+_GO_FLAG_CALL = re.compile(r"^\tfs\.(?:\w+Var|Func)\(", re.MULTILINE)
+_GENERATOR_TOKEN_FLAG = "token-file"
+#: The path of one read, the same for both callers, and how each makes it its own.
+_PAGE_PATH = '\npage_path() { echo "${READ_PATHS[$1]}?limit=$PAGE_LIMIT"; }\n'
+_READ_PATH_BODY = (
+    "  local path\n"
+    '  path="$(page_path "$1")"\n'
+    '  if [ "$SATURATION_DISTINCT_REQUESTS" -eq 1 ]; then path="$path&$DISTINCT_SELECTOR_PREFIX$2"; fi\n'
+    '  echo "$path"\n'
+)
+_BASE_URL = '\nPROXY_BASE_URL="https://$LOOPBACK:$SATURATION_PROXY_PORT$PROXY_CLUSTER_ROUTE_PREFIX$PROXY_CLUSTER_ID"\n'
+_KUBECONFIG_SERVER = "\n    server: $PROXY_BASE_URL\n"
+#: What kwok-load refuses in a request, and where it puts the distinct query (targetURL in load.go).
+_FRAGMENT = "#"
+_QUERY_FIRST = "?"
+_QUERY_NEXT = "&"
+#: How the generator is started in a cell, and that its pid joins the callers'.
+_GENERATOR_START = '    run_generator "$callers" "$CELL_DIR" "$generator_log" &\n    CALLER_PIDS+=("$!")\n'
+_GENERATOR_START_CALL = "run_generator "
+_EXIT_TRAP_SIGNALS = "  signal_callers TERM\n  signal_callers KILL\n"
+#: A Go struct and a field of it with a JSON tag.
+_GO_STRUCT = r"^type {name} struct \{{\n(?P<body>.*?)^\}}\n"
+_GO_JSON_FIELD = re.compile(r'^\t\w+\s+(?P<type>\S+)\s+`json:"(?P<tag>[^",`]+)"`$', re.MULTILINE)
+_GENERATOR_RESULT_STRUCT = "result"
+#: Every place the script's code reads the row's generator object, and the one that writes it.
+_GENERATOR_ROW_READ = re.compile(r'\.generator\b(?P<path>(?:\.[a-z0-9_]+|\["[a-z0-9_]+"\])*)')
+_GENERATOR_ROW_KEY = re.compile(r'\.(?P<plain>[a-z0-9_]+)|\["(?P<quoted>[a-z0-9_]+)"\]')
+_GENERATOR_ROW_RESULT = "result"
+#: The one form in which the result may be read whole: the test that there is one.
+_GENERATOR_ROW_WHOLE = " == null"
+_GENERATOR_ROW_WRITE = "then {generator: {exit_code: $generator_exit, log: $generator_log, result: $generator}}\n"
+#: Where the script's code branches on the caller, each with what its branches do, whole: the launch
+#: and the result in run_cell, the cell's budget and the build at the top level. Every place the code
+#: holds the setting is one of these or a listed use that branches on nothing.
+_CALLER_SETTING = re.compile(r"\$\{?SATURATION_CALLER\b")
+_CALLER_IS_GENERATOR = 'if [ "$SATURATION_CALLER" = "$CALLER_GENERATOR" ]; then\n'
+_CALLER_SITE_LAUNCH = (
+    "  " + _CALLER_IS_GENERATOR
+    + '    log "cell $label: one $GENERATOR_BINARY with $callers workers for ${SATURATION_CELL_SECONDS}s (log $generator_log)"\n'
+    '    run_generator "$callers" "$CELL_DIR" "$generator_log" &\n'
+    '    CALLER_PIDS+=("$!")\n'
+    "  else\n"
+    '    log "cell $label: $callers callers for ${SATURATION_CELL_SECONDS}s, then up to ${SATURATION_GRACE_SECONDS}s'
+    ' for the reads in flight"\n'
+    '    for index in $(seq 1 "$callers"); do\n'
+    '      caller_loop "$index" "$deadline" "$kill_at" "$CELL_DIR" &\n'
+    '      CALLER_PIDS+=("$!")\n'
+    "    done\n"
+    "  fi\n"
+)
+_CALLER_SITE_RESULT = (
+    "  " + _CALLER_IS_GENERATOR
+    + '    generator_result "$label" "$CELL_DIR" "$generator_log"\n'
+    '    if [ -n "$GENERATOR_NOTE" ]; then outcome="$outcome; $GENERATOR_NOTE"; fi\n'
+    '    caller_summary="generator exit $GENERATOR_EXIT $GENERATOR_JSON"\n'
+    "  else\n"
+    "    results_json=\"$(find \"$CELL_DIR\" -name 'caller-*.results' -exec cat {} + \\\n"
+)
+_CALLER_SITE_BUDGET = (
+    "\n" + _CALLER_IS_GENERATOR
+    + "  CELL_BUDGET_SECONDS=$(( SATURATION_CELL_SECONDS + CELL_OVERHEAD_SECONDS ))\n"
+    '  CELL_BUDGET_DESCRIPTION="${SATURATION_CELL_SECONDS}s of one $GENERATOR_BINARY, a worker per caller"\n'
+    "else\n"
+    "  CELL_BUDGET_SECONDS=$(( SATURATION_CELL_SECONDS + SATURATION_GRACE_SECONDS + CELL_OVERHEAD_SECONDS ))\n"
+)
+_CALLER_SITE_BUILD = (
+    "\n" + _CALLER_IS_GENERATOR
+    + '  if [ -n "$SATURATION_SKIP_BUILD" ]; then\n'
+    '    [ -x "$GENERATOR_BIN" ] || die "SATURATION_SKIP_BUILD is set but $GENERATOR_BIN is missing"\n'
+    '    log "reusing $GENERATOR_BIN"\n'
+    "  else\n"
+    '    log "building $GENERATOR_BINARY into $SATURATION_BIN_DIR"\n'
+    '    (cd "$GENERATOR_MODULE_DIR" && CGO_ENABLED=0 go build -o "$GENERATOR_BIN" "$GENERATOR_PACKAGE")'
+    ' || die "$GENERATOR_BINARY did not build"\n'
+    "  fi\n"
+    "fi\n"
+)
+_CALLER_SITES = (_CALLER_SITE_LAUNCH, _CALLER_SITE_RESULT, _CALLER_SITE_BUDGET, _CALLER_SITE_BUILD)
+#: The setting's other uses, with how often each stands in the code: its default, its check, two messages,
+#: and the value handed to the jq that builds a row and to the one that builds the record.
+_CALLER_OTHER_USES = {
+    'readonly SATURATION_CALLER="${SATURATION_CALLER:-$CALLER_GENERATOR}"\n': 1,
+    'case "$SATURATION_CALLER" in\n  "$CALLER_KUBECTL"|"$CALLER_GENERATOR") ;;\n': 1,
+    '  *) die "SATURATION_CALLER=$SATURATION_CALLER must be $CALLER_GENERATOR or $CALLER_KUBECTL" ;;\n': 1,
+    'log "callers: $SATURATION_CALLER"\n': 1,
+    '--arg caller "$SATURATION_CALLER" --arg generator_caller "$CALLER_GENERATOR" ': 2,
+}
+#: The jq side of the same choice: what each program is handed to compare the caller with.
+_JQ_CALLER_ARGUMENT = "--arg caller "
+_JQ_GENERATOR_ARGUMENT = "--arg generator_caller "
+_JQ_GENERATOR_VALUE = '--arg generator_caller "$CALLER_GENERATOR" '
+#: The generator's name, as a variable and as a literal: every place the code holds either is listed
+#: here and runs nothing.
+_GENERATOR_NAME = re.compile(r"GENERATOR_BINARY|kwok-load")
+_GENERATOR_NAME_MENTIONS = (
+    'readonly GENERATOR_PACKAGE="./cmd/kwok-load/"\n',
+    'readonly GENERATOR_BINARY="kwok-load"\n',
+    '\nGENERATOR_BIN="$SATURATION_BIN_DIR/$GENERATOR_BINARY"\n',
+    'die "cell $label: $GENERATOR_BINARY exited $GENERATOR_EXIT (its usage code, ',
+    'die "cell $label: $GENERATOR_BINARY exited $GENERATOR_EXIT and printed no result, ',
+    '--arg generator_binary "$GENERATOR_BINARY" \'\n',
+    'log "cell $label: one $GENERATOR_BINARY with $callers workers ',
+    'CELL_BUDGET_DESCRIPTION="${SATURATION_CELL_SECONDS}s of one $GENERATOR_BINARY, a worker per caller"\n',
+    'log "building $GENERATOR_BINARY into $SATURATION_BIN_DIR"\n',
+    ' || die "$GENERATOR_BINARY did not build"\n',
+)
+#: generator_result's branch for a generator that printed a result, whole: it sets the note and ends nothing.
+_GENERATOR_HAS_RESULT = (
+    '  if [ "$GENERATOR_JSON" != null ]; then\n'
+    '    if [ "$GENERATOR_EXIT" = "$GENERATOR_FAILURE_EXIT" ]; then\n'
+    '      GENERATOR_NOTE="generator: no request was answered 2xx"\n'
+    '    elif [ "$GENERATOR_EXIT" = "$TIMEOUT_EXIT" ] || [ "$GENERATOR_EXIT" = "$TIMEOUT_KILLED_EXIT" ]; then\n'
+    '      GENERATOR_NOTE="generator: still running ${SATURATION_GRACE_SECONDS}s past the cell, ended there'
+    ' (exit $GENERATOR_EXIT); its counts are up to then"\n'
+    '    elif [ "$GENERATOR_EXIT" != 0 ]; then\n'
+    '      GENERATOR_NOTE="generator: exit $GENERATOR_EXIT"\n'
+    "    fi\n"
+    "  elif "
+)
+#: generator_result's decisions, in the order they are made.
+_GENERATOR_RESULT_FUNCTION = "generator_result"
+_GENERATOR_RESULT_ORDER = (
+    '  if [ "$GENERATOR_EXIT" = "$GENERATOR_USAGE_EXIT" ]; then\n    die ',
+    '  if [ "$GENERATOR_JSON" != null ]; then\n',
+    '    if [ "$GENERATOR_EXIT" = "$GENERATOR_FAILURE_EXIT" ]; then\n      GENERATOR_NOTE=',
+    '  elif [ -n "$CELL_STOP_REASON" ] || [ "$GENERATOR_EXIT" = null ] || [ "$GENERATOR_EXIT" = "$TIMEOUT_EXIT" ]'
+    ' || [ "$GENERATOR_EXIT" = "$TIMEOUT_KILLED_EXIT" ]; then\n    GENERATOR_NOTE=',
+    "  else\n    die ",
+)
+_GENERATOR_CAPTURE = (
+    '  GENERATOR_JSON="$(jq -c -s "$GENERATOR_RESULT_JQ" "$dir/$GENERATOR_RESULT_NAME" 2>/dev/null)" || GENERATOR_JSON=null\n'
+    '  [ -n "$GENERATOR_JSON" ] || GENERATOR_JSON=null\n'
+)
+#: The setting that picks the caller, and the workflow's value for it per event.
+_CALLER_DEFAULT = '\nreadonly SATURATION_CALLER="${SATURATION_CALLER:-$CALLER_GENERATOR}"\n'
+#: The table's two notes, one per caller, and what each must say.
+_CALLER_BINDING = "    (.sweep.caller == $generator_caller) as $generator\n    | "
+_RECORD_CALLER = "} + (if $caller == $generator_caller then {caller: $caller} else {} end) + (if $interrupted == null"
+_NOTE = re.compile(
+    r'^    \(if \$generator then\n      "(?P<generator>Read this first: .*)"\n    else\n      "(?P<kubectl>Read this first: .*)"\n    end\),$',
+    re.MULTILINE,
+)
+_KUBECTL_NOTE_SAYS = ("every read is a new `kubectl` process", "They do not locate the proxy saturation point")
+_GENERATOR_NOTE_SAYS = (
+    "closed loop",
+    "HTTP/1.1",
+    "small ones on `smoke`",
+    "one proxy process, not the two-replica Deployment",
+    "whole-host CPU",
+    "the API server behind the proxy runs on this machine too",
+    "`upstream 429` and `errors and non-2xx`",
+    "dial and TLS handshake",
+)
+#: The table's rows as write_summary prints them: a skipped cell's, a generator cell's, a CLI cell's.
+_TABLE_ROW = re.compile(r'^ +(?:then|else) "(?P<row>\| \\\(\.callers\) .*\|)"$', re.MULTILINE)
+_TABLE_RULE = re.compile(r'^ +"(?P<rule>\| ---: .*\|)",?$', re.MULTILINE)
+#: A skipped cell's extra `n/a`s, for the columns the generator's table has more.
+_SKIPPED_EXTRA = '\\(if $generator then " n/a | n/a | n/a |" else "" end)'
+_SKIPPED_EXTRA_CELL = " n/a | n/a | n/a |"
+#: A jq string interpolation, parentheses nested up to two deep inside it.
+_JQ_INTERPOLATION = re.compile(r"\\\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)")
+#: The CLI table's header, as it was before the generator had one of its own.
+_KUBECTL_HEADER = (
+    "| N | cap | peak slots in use | capacity | shared-cap refusals | throttled responses | kubectl runs | kubectl failures"
+    " | of them 429 after retries | cut off | peak RSS MiB | VmHWM MiB | \\($column) | proxy CPU, average cores used"
+    " | whole-host CPU busy % | limit mode | outcome |"
+)
+_KUBECTL_COLUMNS = ("kubectl runs", "kubectl failures", "of them 429 after retries", "cut off")
+#: The generator's columns, in the table's order, each with the keys of the generator's result its
+#: cell reads, in the cell's order; "" is the test that there is a result at all.
+_GENERATOR_COLUMN_KEYS = (
+    ("2xx requests per second", ("requests_per_second_2xx",)),
+    ("2xx p50 ms", ("by_status_class.2xx", "latency_2xx_ms.p50")),
+    ("2xx p99 ms", ("by_status_class.2xx", "latency_2xx_ms.p99")),
+    ("refusals the generator got", ("refusals",)),
+    ("upstream 429", ("upstream_429",)),
+    ("exhausted after retries", ("exhausted_after_retries",)),
+    ("errors and non-2xx", ("", "errors", "requests_completed", "by_status_class.2xx")),
+)
+_GENERATOR_COLUMNS = tuple(column for column, _ in _GENERATOR_COLUMN_KEYS)
+#: The two forms a latency cell and the failures cell take around their reads.
+_LATENCY_CELL = (
+    '\\(if .generator.result.by_status_class["2xx"] > 0 then .generator.result.latency_2xx_ms.{percentile}'
+    ' | one_decimal else "n/a" end)'
+)
+_FAILURES_CELL = (
+    '\\(if .generator.result == null then "n/a" else .generator.result.errors + .generator.result.requests_completed'
+    ' - .generator.result.by_status_class["2xx"] end)'
+)
 #: What makes that caller's length run to the cell's kill time: the clock, the
 #: kill time worked out once a cell, handed to the caller as it is, and the
 #: time read again straight before each read.
@@ -260,7 +510,7 @@ _CELL_KILL_TIME = (
     "  deadline=$(( started + SATURATION_CELL_SECONDS ))\n"
     "  kill_at=$(( deadline + SATURATION_GRACE_SECONDS ))\n"
 )
-_CALLER_START = '    caller_loop "$index" "$deadline" "$kill_at" "$CELL_DIR" &\n'
+_CALLER_START = '\n      caller_loop "$index" "$deadline" "$kill_at" "$CELL_DIR" &\n'
 _CALLER_CALL = "caller_loop "
 _CALLER_LOCALS = '  local index="$1" deadline="$2" kill_at="$3" dir="$4"\n'
 _CALLER_READ_LEAD = (
@@ -311,7 +561,7 @@ _ROWS_FILE_LINES = 4
 _ROWS_FILE_ROWS = [{"cap": 24, "callers": 16}, {"cap": 24, "callers": 64}]
 #: The table's header row in the script, and the README table that explains its columns.
 _README = _LANE / "README.md"
-_TABLE_HEADER = re.compile(r'^    "(?P<header>\| N \| .*\|)",$', re.MULTILINE)
+_TABLE_HEADER = re.compile(r'^ +"(?P<header>\| N \| .*\|)",$', re.MULTILINE)
 _COLUMN_PLACEHOLDER = "\\($column)"
 _README_COLUMNS_HEADER = "| Column "
 _README_CELL_JOIN = ", "
@@ -508,6 +758,64 @@ def _rows_parse(program: str, text: str) -> dict:
         if not program.startswith(_JQ_JOIN, at):
             raise AssertionError(f"the rows parse program's bindings are not joined by a pipe: {program[at:]}")
         at += len(_JQ_JOIN)
+
+
+def _go_flags(path: pathlib.Path) -> list:
+    """The flags a Go command registers on its flag set `fs`; fails when a registration is not read."""
+    text = path.read_text()
+    flags = [match.group("flag") for match in _GO_FLAG.finditer(text)]
+    registered = len(_GO_FLAG_CALL.findall(text))
+    if not flags or len(flags) != registered:
+        raise AssertionError(f"{path.relative_to(_REPO_ROOT)} registers {registered} flags and this file reads {len(flags)}")
+    return flags
+
+
+def _go_json_fields(name: str) -> dict:
+    """The JSON tags of a struct the generator prints, each with its Go type; fails when it is not declared."""
+    for path in _GENERATOR_RESULT_FILES:
+        match = re.search(_GO_STRUCT.format(name=re.escape(name)), path.read_text(), re.MULTILINE | re.DOTALL)
+        if match:
+            return {field.group("tag"): field.group("type") for field in _GO_JSON_FIELD.finditer(match.group("body"))}
+    raise AssertionError(f"kwok-load no longer declares the struct {name} among the ones it prints")
+
+
+def _table_cells(template: str, generator: bool) -> int:
+    """How many cells a line of the table has for one caller, its jq interpolations taken as text of one cell."""
+    template = template.replace(_SKIPPED_EXTRA, _SKIPPED_EXTRA_CELL if generator else "")
+    return _JQ_INTERPOLATION.sub("x", template).count("|") - 1
+
+
+def _row_cells(template: str) -> list:
+    """A row of the table as its cells, each with the jq interpolations it holds."""
+    held = []
+
+    def mask(found):
+        held.append(found.group(0))
+        return f"\0{len(held) - 1}\0"
+
+    masked = _JQ_INTERPOLATION.sub(mask, template)
+    return [re.sub(r"\0(\d+)\0", lambda at: held[int(at.group(1))], cell.strip()) for cell in masked.strip("|").split("|")]
+
+
+def _generator_reads(text: str) -> list:
+    """The keys of the generator's result a piece of the script reads, in order, dotted; "" for the result whole.
+
+    Fails on a read of the row's generator object that is not of its result,
+    and on the result read whole anywhere but in the test that there is one.
+    """
+    reads = []
+    for read in _GENERATOR_ROW_READ.finditer(text):
+        keys = [key.group("plain") or key.group("quoted") for key in _GENERATOR_ROW_KEY.finditer(read.group("path"))]
+        if not keys or keys[0] != _GENERATOR_ROW_RESULT:
+            raise AssertionError(f"a read of the row's generator object that is not of its result: {read.group(0)}")
+        if len(keys) == 1 and not text.startswith(_GENERATOR_ROW_WHOLE, read.end()):
+            raise AssertionError("the generator's result read whole, where this file cannot say which keys are used")
+        reads.append(".".join(keys[1:]))
+    return reads
+
+
+def _header_columns(header: str) -> list:
+    return [cell.strip() for cell in header.strip("|").split("|")]
 
 
 def _readme_column_cells() -> list:
@@ -862,15 +1170,21 @@ class SaturationWiringTest(unittest.TestCase):
         self.assertEqual(text.count("fromjson"), 1)
 
     def test_rss_growth_column_has_one_name(self):
-        """A wiring pin: the column's constant is what the table's header prints and what the README's table explains."""
+        """A wiring pin: the column's constant is what both tables' headers print and what the README's table explains.
+
+        The README explains every column of either caller's table, and no other.
+        """
         text = _SATURATION.read_text()
         summary = _function_body(text, "write_summary")
         self.assertIn('--arg column "$RSS_GROWTH_COLUMN"', summary)
-        header = _TABLE_HEADER.search(summary)
-        self.assertIsNotNone(header, "write_summary no longer prints the table's header row as one string")
-        columns = [cell.strip() for cell in header.group("header").strip("|").split("|")]
-        self.assertEqual(columns.count(_COLUMN_PLACEHOLDER), 1)
-        columns[columns.index(_COLUMN_PLACEHOLDER)] = self.script["RSS_GROWTH_COLUMN"]
+        headers = [header.group("header") for header in _TABLE_HEADER.finditer(summary)]
+        self.assertEqual(len(headers), 2, "write_summary no longer prints one header row per caller, each as one string")
+        columns = []
+        for header in headers:
+            cells = _header_columns(header)
+            self.assertEqual(cells.count(_COLUMN_PLACEHOLDER), 1)
+            cells[cells.index(_COLUMN_PLACEHOLDER)] = self.script["RSS_GROWTH_COLUMN"]
+            columns.extend(cell for cell in cells if cell not in columns)
         # The line under the table names the column the same way, and nothing spells the name out again.
         self.assertIn(f'    "`{_COLUMN_PLACEHOLDER}` is the peak RSS less ', summary)
         self.assertEqual(text.count(self.script["RSS_GROWTH_COLUMN"]), 1)
@@ -881,7 +1195,7 @@ class SaturationWiringTest(unittest.TestCase):
         self.assertEqual(sorted(explained), sorted(columns))
 
     def test_every_curl_and_every_cli_call_through_the_proxy_has_a_bound(self):
-        """A wiring pin: every `curl` has a short `--max-time`, every `kubectl` through the proxy a `timeout` of a known length.
+        """A wiring pin: every `curl` has a short `--max-time`; every `kubectl` through the proxy, and the generator, a `timeout`.
 
         A trap runs once the foreground command returns, so one that never
         does holds the record. This holds the flags and what they are set
@@ -895,16 +1209,28 @@ class SaturationWiringTest(unittest.TestCase):
         file says when it runs only outside a function. The one inside
         `kc_admin` itself is the exception. Every other one, however it
         names the proxy, must be the command of a `timeout` read here.
+        The generator is run through a variable, so the variable is what is
+        counted: every place the code holds `$GENERATOR_BIN` is a listed
+        mention, or the command of a `timeout` in `run_generator`; and every
+        place it holds the generator's name, `GENERATOR_BINARY` or the
+        literal, is a listed mention that runs nothing.
         """
         text = _code(_SATURATION.read_text())
         caller_start, caller_end = _function_spans(text)[_CALLER_FUNCTION]
+        generator_start, generator_end = _function_spans(text)[_GENERATOR_FUNCTION]
         timeouts = list(_TIMEOUT_CALL.finditer(text))
         self.assertEqual(len(timeouts), text.count(_TIMEOUT_USE), "a `timeout` this file cannot read")
         for call in timeouts:
             with self.subTest(timeout=call.group(0)):
-                # A caller's read ends by the cell's kill time; a read made once, within a cell's length.
-                in_caller = caller_start <= call.start() < caller_end
-                self.assertEqual(call.group("duration"), _CALLER_TIMEOUT_DURATION if in_caller else _CELL_TIMEOUT_DURATION)
+                # A caller's read ends by the cell's kill time; a read made once, within a cell's length;
+                # the generator, whose run is a cell's length, within that and the grace.
+                if caller_start <= call.start() < caller_end:
+                    expected = _CALLER_TIMEOUT_DURATION
+                elif generator_start <= call.start() < generator_end:
+                    expected = _GENERATOR_TIMEOUT_DURATION
+                else:
+                    expected = _CELL_TIMEOUT_DURATION
+                self.assertEqual(call.group("duration"), expected)
                 kill_after = int(self.script[call.group("kill_after")])
                 self.assertGreater(kill_after, 0)
                 self.assertLessEqual(kill_after, _KILL_AFTER_CEILING_SECONDS)
@@ -935,6 +1261,39 @@ class SaturationWiringTest(unittest.TestCase):
         self.assertEqual(len(through_proxy), len([at for at in bounded if at in through_proxy]))
         # The hot path: a caller's read is one of them.
         self.assertEqual(len([at for at in through_proxy if caller_start <= at < caller_end]), 1)
+        # The generator goes through the proxy too, by a variable: every place the code holds it is a
+        # listed mention that runs nothing, its one assignment, or the command of a `timeout` read above.
+        unnamed = text
+        for mention in _GENERATOR_BIN_NAMED:
+            with self.subTest(mention=mention):
+                self.assertEqual(text.count(mention), 1, "a mention the script no longer makes once; fix _GENERATOR_BIN_NAMED")
+            unnamed = unnamed.replace(mention, " " * len(mention))
+        generator_uses = [use.start() for use in _GENERATOR_BIN_USE.finditer(unnamed)]
+        commands = [call for call in timeouts if call.group("command") == _GENERATOR_COMMAND]
+        self.assertEqual(
+            sorted(generator_uses),
+            sorted(call.start("command") + 1 for call in commands),
+            "a use of the generator's binary that is not the command of a `timeout -k` this file can read",
+        )
+        self.assertEqual(len(re.findall(r"(?<![\w$])GENERATOR_BIN=", text)), 1)
+        # Its name, by which it could be run without the variable: every place the code holds it is listed.
+        unnamed = text
+        for mention in _GENERATOR_NAME_MENTIONS:
+            with self.subTest(mention=mention.strip()):
+                self.assertEqual(text.count(mention), 1, "a mention the script no longer makes once; fix _GENERATOR_NAME_MENTIONS")
+            unnamed = unnamed.replace(mention, " " * len(mention))
+        self.assertEqual(
+            [_command_rest(unnamed, unnamed.rindex("\n", 0, use.start()) + 1).strip() for use in _GENERATOR_NAME.finditer(unnamed)],
+            [],
+            "the generator's name where this file cannot say it runs nothing: list the mention, or run $GENERATOR_BIN under a `timeout -k`",
+        )
+        self.assertEqual(len(commands), 1)
+        self.assertTrue(generator_start <= commands[0].start() < generator_end)
+        self.assertEqual(
+            sorted(call.group("command") for call in timeouts),
+            sorted([_GENERATOR_COMMAND] + [_KUBECTL] * len(through_proxy)),
+            "a `timeout` whose command is neither the CLI nor the generator",
+        )
         # The calls left alone go where the script's one kubeconfig and context of the cluster point, in setup.
         for name in _DIRECT_VARIABLES:
             with self.subTest(assigned=name):
@@ -1055,6 +1414,258 @@ class SaturationWiringTest(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertIn(f'mv "${name}$PARTIAL_SUFFIX" "${name}"', text)
 
+    def test_generator_is_called_with_flags_it_has(self):
+        """The generator's command line, flag by flag, against the flags main.go registers.
+
+        Evaluated: every `--flag` in `run_generator` is one the generator
+        registers, read from main.go, so a renamed flag fails here and not
+        as exit code 2 in the first cell. A wiring pin for the rest: the
+        lines that build the command line, verbatim; that its run is a
+        cell's length; that it sends no token while the proxy runs the auth
+        mode that reads none; and the exit codes the script tells apart.
+        """
+        text = _code(_SATURATION.read_text())
+        body = _function_body(text, _GENERATOR_FUNCTION)
+        registered = _go_flags(_GENERATOR_MAIN)
+        used = [use.group("flag") for use in _FLAG_USE.finditer(body)]
+        for flag in used:
+            with self.subTest(flag=flag):
+                self.assertIn(flag, registered)
+        self.assertEqual(sorted(used), sorted(_GENERATOR_FLAGS))
+        self.assertIn(_GENERATOR_ARGUMENTS, body)
+        self.assertIn(_GENERATOR_CALL, body)
+        # The arguments are built once, in those lines, and handed over whole and quoted.
+        self.assertEqual(body.count("arguments"), 4)
+        # No token: the proxy is started in the mode that reads none. A proxy that authenticates needs one here.
+        self.assertNotIn(_GENERATOR_TOKEN_FLAG, used)
+        self.assertIn(_GENERATOR_TOKEN_FLAG, registered)
+        self.assertEqual(self.script["PROXY_AUTH_MODE"], _go_string_constant(_PROXY_SERVER, "authModeNone"))
+        self.assertEqual(int(self.script["GENERATOR_FAILURE_EXIT"]), _go_int_constant(_GENERATOR_MAIN, "exitFailure"))
+        self.assertEqual(int(self.script["GENERATOR_USAGE_EXIT"]), _go_int_constant(_GENERATOR_MAIN, "exitUsage"))
+        self.assertEqual(self.script["GENERATOR_BINARY"], _go_string_constant(_GENERATOR_MAIN, "programName"))
+        package = _GENERATOR_DIR.relative_to(_REPO_ROOT / "k8s-operator").as_posix()
+        self.assertEqual(self.script["GENERATOR_PACKAGE"], f"./{package}/")
+        self.assertIn('\nreadonly GENERATOR_MODULE_DIR="$REPO_ROOT/k8s-operator"\n', text)
+
+    def test_generator_reads_what_the_cli_callers_read(self):
+        """Worker i's requests are caller i's: the same base URL, the same pages in order, the same distinct query.
+
+        The lines that make a request are a wiring pin: one `page_path` for
+        both callers, `read_path` adding the selector and the caller's index,
+        the generator handed the prefix alone, and one base URL for the
+        kubeconfig's server and for `--base-url`. From those the two
+        requests are worked out here for one index, the generator's as
+        `targetURL` in load.go joins it, and compared; neither is sent.
+        """
+        text = _code(_SATURATION.read_text())
+        self.assertIn(_PAGE_PATH, text)
+        self.assertEqual(_function_body(text, "read_path"), _READ_PATH_BODY)
+        self.assertIn(_GENERATOR_ARGUMENTS, _function_body(text, _GENERATOR_FUNCTION))
+        self.assertIn(_BASE_URL, text)
+        self.assertIn(_KUBECONFIG_SERVER, text)
+        self.assertEqual(len(re.findall(r"(?<![\w$])PROXY_BASE_URL=", text)), 1)
+        self.assertEqual(
+            self.script["PROXY_CLUSTER_ROUTE_PREFIX"], f'/{_go_string_constant(_PROXY_DIR / "policy.go", "clustersSegment")}/'
+        )
+        prefix = self.script["DISTINCT_SELECTOR_PREFIX"]
+        paths = {m.group("name"): m.group("path") for m in _READ_PATH.finditer(text)}
+        index = 7
+        for name in self.script["READ_NAMES"].split():
+            with self.subTest(read=name):
+                page = f'{paths[name]}?limit={self.script["PAGE_LIMIT"]}'
+                cli = f"{page}&{prefix}{index}"
+                # load.go: `&` when the path already has a query, then the distinct query, then the index.
+                generator = page + (_QUERY_NEXT if _QUERY_FIRST in page else _QUERY_FIRST) + prefix + str(index)
+                self.assertEqual(generator, cli)
+                # What kwok-load refuses with exit code 2: a path that does not start with `/`, a fragment.
+                self.assertTrue(page.startswith("/"))
+                self.assertNotIn(_FRAGMENT, generator)
+        self.assertIn('target + separator + c.distinctQuery + strconv.Itoa(workerIndex)', _LOAD_GENERATOR.read_text())
+
+    def test_generator_is_one_of_the_callers_the_cell_and_the_exit_trap_stop(self):
+        """A wiring pin: the generator runs in the background as a caller does, and its pid joins the callers'.
+
+        So what watches, stops and reaps a cell's callers, and the exit
+        trap's two signals, reach it with no line of their own. Text and
+        order only: nothing here stops a generator.
+        """
+        text = _code(_SATURATION.read_text())
+        cell = _function_body(text, "run_cell")
+        self.assertIn(_GENERATOR_START, cell)
+        self.assertEqual(text.count(_GENERATOR_START_CALL), 1)
+        self.assertLess(cell.index(_CELL_KILL_TIME), cell.index(_GENERATOR_START))
+        self.assertIn(_EXIT_TRAP_SIGNALS, _function_body(text, _EXIT_TRAP_FUNCTION))
+        self.assertEqual(text.count("CALLER_PIDS=()"), 3)
+
+    def test_generators_exit_code_and_result_decide_the_row(self):
+        """A wiring pin, of text and order: what `generator_result` does with an exit code and a result.
+
+        A refused command line ends the sweep before anything else is
+        looked at. A result is a row whatever the exit code, so the branch
+        that has one is held whole and ends nothing: exit code 1 with a result
+        is a cell in which nothing was answered 2xx. No result is a row only for a
+        generator something ended. The capture is read by a jq program that
+        gives null for anything but one object, and a jq that fails gives
+        null too. jq never runs here.
+        """
+        body = _function_body(_code(_SATURATION.read_text()), _GENERATOR_RESULT_FUNCTION)
+        at = -1
+        for step in _GENERATOR_RESULT_ORDER:
+            with self.subTest(step=step):
+                self.assertEqual(body.count(step), 1)
+                self.assertGreater(body.index(step), at)
+                at = body.index(step)
+        self.assertEqual(body.count(_GENERATOR_HAS_RESULT), 1)
+        self.assertEqual(body.index(_GENERATOR_HAS_RESULT), body.index(_GENERATOR_RESULT_ORDER[1]))
+        self.assertEqual(
+            body.index(_GENERATOR_HAS_RESULT) + len(_GENERATOR_HAS_RESULT),
+            body.index(_GENERATOR_RESULT_ORDER[3]) + len("  elif "),
+        )
+        self.assertEqual(body.count("die "), 2)
+        self.assertIn(_GENERATOR_CAPTURE, body)
+        self.assertLess(body.index(_GENERATOR_CAPTURE), body.index(_GENERATOR_RESULT_ORDER[0]))
+        self.assertIn(
+            "\nreadonly GENERATOR_RESULT_JQ='if length == 1 and (.[0] | type) == \"object\" then .[0] else null end'\n",
+            _SATURATION.read_text(),
+        )
+
+    def test_row_carries_the_generators_result_whole_and_the_table_reads_keys_it_has(self):
+        """Every key the script reads from a row's generator object is one the generator prints.
+
+        Evaluated: each `.generator.result.<path>` in the script's code is
+        walked through the JSON tags of the structs kwok-load prints, read
+        from load.go and histogram.go, so a renamed key fails here. A wiring
+        pin: the row holds the result as jq parsed it, whole, beside the
+        exit code and the log, in place of the CLI's counts and never with
+        them; and every place the code reads the object is one of those.
+        """
+        text = _code(_SATURATION.read_text())
+        self.assertEqual(text.count(_GENERATOR_ROW_WRITE), 1)
+        self.assertIn(
+            "    } + (if $caller == $generator_caller\n      " + _GENERATOR_ROW_WRITE
+            + "      else {kubectl: ($kubectl + {other_failure_sample: $failure_sample})} end) + {\n",
+            _function_body(text, "run_cell"),
+        )
+        self.assertIn('--argjson generator "$GENERATOR_JSON"', text)
+        summary = _function_body(text, "write_summary")
+        headers = [header.group("header") for header in _TABLE_HEADER.finditer(summary)]
+        rows = [row.group("row") for row in _TABLE_ROW.finditer(summary)]
+        self.assertEqual((len(headers), len(rows)), (2, 3))
+        columns = _header_columns(headers[0])
+        cells = _row_cells(rows[1])
+        self.assertEqual(len(cells), len(columns))
+        # Header order and cell order agree: column by column, the keys its cell reads.
+        read = [(column, tuple(_generator_reads(cell))) for column, cell in zip(columns, cells)]
+        self.assertEqual([(column, keys) for column, keys in read if keys], list(_GENERATOR_COLUMN_KEYS))
+        self.assertEqual([column for column in columns if column in _GENERATOR_COLUMNS], list(_GENERATOR_COLUMNS))
+        # Every read anywhere in the code is one of those cells'.
+        self.assertEqual(sorted(_generator_reads(text)), sorted(key for _, keys in _GENERATOR_COLUMN_KEYS for key in keys))
+        for path in sorted({key for _, keys in _GENERATOR_COLUMN_KEYS for key in keys if key}):
+            with self.subTest(read=path):
+                struct = _GENERATOR_RESULT_STRUCT
+                for key in path.split("."):
+                    # Fails for a key read under a value that is not one of the structs.
+                    fields = _go_json_fields(struct)
+                    self.assertIn(key, fields)
+                    struct = fields[key]
+        # A latency is shown only for a cell with 2xx answers; the failures are the errors and every other status.
+        by_column = dict(zip(columns, cells))
+        self.assertEqual(by_column["2xx p50 ms"], _LATENCY_CELL.format(percentile="p50"))
+        self.assertEqual(by_column["2xx p99 ms"], _LATENCY_CELL.format(percentile="p99"))
+        self.assertEqual(by_column["errors and non-2xx"], _FAILURES_CELL)
+
+    def test_every_branch_on_the_caller_does_what_its_caller_needs(self):
+        """A wiring pin: each place the script branches on the caller, whole, and every other use of the setting.
+
+        The generator is launched, read, budgeted and built under the test
+        that the caller is the generator, and the CLI's loops and counts
+        stand in the other branch; the build is at the top level, before the
+        record is owed. Every place the code holds the setting is counted:
+        the four branches, or a listed use that branches on nothing. The jq
+        programs are handed the setting and the generator's value under the
+        names they compare. Text only: no branch runs here.
+        """
+        text = _code(_SATURATION.read_text())
+        for site in _CALLER_SITES:
+            with self.subTest(site=site.strip().splitlines()[1].strip()):
+                self.assertEqual(text.count(site), 1)
+        self.assertEqual(text.count(_CALLER_IS_GENERATOR), len(_CALLER_SITES))
+        for use, times in _CALLER_OTHER_USES.items():
+            with self.subTest(use=use.strip()):
+                self.assertEqual(text.count(use), times)
+        self.assertEqual(
+            len(_CALLER_SETTING.findall(text)),
+            len(_CALLER_SITES) + sum(times * len(_CALLER_SETTING.findall(use)) for use, times in _CALLER_OTHER_USES.items()),
+            "a use of the setting that is neither one of the branches read here nor a listed use",
+        )
+        cell = _function_body(text, "run_cell")
+        self.assertIn(_CALLER_SITE_LAUNCH, cell)
+        self.assertIn(_CALLER_SITE_RESULT, cell)
+        self.assertLess(text.index(_CALLER_SITE_BUILD), text.index("\nRECORD_OWED=true\n"))
+        self.assertEqual(text.count(_JQ_CALLER_ARGUMENT), 2)
+        self.assertEqual(text.count(_JQ_GENERATOR_ARGUMENT), 3)
+        self.assertEqual(text.count(_JQ_GENERATOR_VALUE), 3)
+        self.assertEqual(text.count("$caller == $generator_caller"), 2)
+        self.assertEqual(text.count("$generator_caller"), 3)
+
+    def test_table_note_and_columns_follow_the_caller(self):
+        """A wiring pin: the note under the heading and the callers' columns are chosen by the record's caller.
+
+        The record names the caller only for a generator sweep, so a CLI
+        sweep's record and table are what they were. The CLI's note still
+        says the table does not locate the saturation point; the
+        generator's says what limits its reading and does not carry that
+        sentence. Counted here, per caller: the cells of the header, of the
+        rule under it, of a measured row and of a skipped one, with jq's
+        interpolations taken as text. jq never runs here.
+        """
+        text = _code(_SATURATION.read_text())
+        summary = _function_body(text, "write_summary")
+        self.assertIn(_CALLER_BINDING, summary)
+        self.assertEqual(_function_body(text, "build_record").count(_RECORD_CALLER), 1)
+        self.assertEqual(text.count("sweep.caller"), 1)
+        note = _NOTE.search(summary)
+        self.assertIsNotNone(note, "write_summary no longer prints one note per caller, chosen by $generator")
+        self.assertEqual(summary.count("Read this first"), 2)
+        for says in _KUBECTL_NOTE_SAYS:
+            with self.subTest(kubectl_note=says):
+                self.assertIn(says, note.group("kubectl"))
+                self.assertNotIn(says, note.group("generator"))
+        for says in _GENERATOR_NOTE_SAYS:
+            with self.subTest(generator_note=says):
+                self.assertIn(says, note.group("generator"))
+        self.assertNotIn(_KUBECTL, note.group("generator"))
+        headers = [header.group("header") for header in _TABLE_HEADER.finditer(summary)]
+        rules = [rule.group("rule") for rule in _TABLE_RULE.finditer(summary)]
+        rows = [row.group("row") for row in _TABLE_ROW.finditer(summary)]
+        self.assertEqual((len(headers), len(rules), len(rows)), (2, 2, 3))
+        generator_header, kubectl_header = headers
+        skipped_row, generator_row, kubectl_row = rows
+        self.assertEqual(kubectl_header, _KUBECTL_HEADER)
+        self.assertEqual(skipped_row.count(_SKIPPED_EXTRA), 1)
+        for column in _GENERATOR_COLUMNS:
+            with self.subTest(column=column):
+                self.assertIn(column, _header_columns(generator_header))
+                self.assertNotIn(column, _header_columns(kubectl_header))
+        self.assertNotIn(_KUBECTL, generator_header + generator_row)
+        self.assertNotIn(".generator", kubectl_row)
+        # The columns both tables have are the same ones, in the same order.
+        self.assertEqual(
+            [column for column in _header_columns(generator_header) if column not in _GENERATOR_COLUMNS],
+            [column for column in _header_columns(kubectl_header) if column not in _KUBECTL_COLUMNS],
+        )
+        tables = (
+            (True, (generator_header, rules[0], generator_row, skipped_row)),
+            (False, (kubectl_header, rules[1], kubectl_row, skipped_row)),
+        )
+        for generator, lines in tables:
+            with self.subTest(generator=generator):
+                cells = [_table_cells(line, generator) for line in lines]
+                self.assertEqual(cells, [len(_header_columns(lines[0]))] * len(lines))
+        # Which table: the branches are written generator first, in the header and in the rows.
+        self.assertIn("    (if $generator then\n      \"| N | cap | ", summary)
+        self.assertIn('      elif $generator\n      then "| \\(.callers) | ', summary)
+
     def test_calibration_has_a_proxy_of_its_own(self):
         """A cell that also served the calibration reads would start from a larger idle RSS than the rest."""
         text = _SATURATION.read_text()
@@ -1090,8 +1701,11 @@ class SaturationWiringTest(unittest.TestCase):
                 self.assertEqual(jobs[_SWEEP_JOB][key], jobs[_BASELINE_JOB][key])
         self.assertNotIn("permissions", jobs[_SWEEP_JOB])
 
-    def test_sweep_and_limit_mode_follow_the_event(self):
-        """Pull requests: the small sweep, the limit demanded. Nightly and dispatch: the full one, `auto`."""
+    def test_sweep_limit_mode_and_caller_follow_the_event(self):
+        """Pull requests: the small sweep, the limit demanded. Nightly and dispatch: the full one, `auto`.
+
+        The caller is the generator on both, and the script's own default.
+        """
         sweep = _workflow()["jobs"][_SWEEP_JOB]
         resolve = next(step for step in sweep["steps"] if step.get("id") == "sweep")
         env = resolve["env"]
@@ -1099,11 +1713,23 @@ class SaturationWiringTest(unittest.TestCase):
         self.assertEqual(env["FULL_SWEEP"], self.script["SWEEP_FULL"])
         self.assertEqual(env["PULL_REQUEST_LIMIT_MODE"], self.script["MODE_CGROUP"])
         self.assertEqual(env["FULL_LIMIT_MODE"], self.script["MODE_AUTO"])
-        self.assertIn('pull_request) sweep="$PULL_REQUEST_SWEEP"; limit_mode="$PULL_REQUEST_LIMIT_MODE" ;;', resolve["run"])
-        self.assertIn('*) sweep="$FULL_SWEEP"; limit_mode="$FULL_LIMIT_MODE" ;;', resolve["run"])
+        self.assertEqual(env["PULL_REQUEST_CALLER"], self.script["CALLER_GENERATOR"])
+        self.assertEqual(env["FULL_CALLER"], self.script["CALLER_GENERATOR"])
+        self.assertIn(
+            'pull_request) sweep="$PULL_REQUEST_SWEEP"; limit_mode="$PULL_REQUEST_LIMIT_MODE"; caller="$PULL_REQUEST_CALLER" ;;',
+            resolve["run"],
+        )
+        self.assertIn('*) sweep="$FULL_SWEEP"; limit_mode="$FULL_LIMIT_MODE"; caller="$FULL_CALLER" ;;', resolve["run"])
+        self.assertIn('  echo "caller=${caller}"\n} >> "$GITHUB_OUTPUT"', resolve["run"])
         run = next(step for step in sweep["steps"] if _SATURATION.name in step.get("run", ""))
         self.assertEqual(run["env"]["SATURATION_SWEEP"], "${{ steps.sweep.outputs.sweep }}")
         self.assertEqual(run["env"]["SATURATION_MEMORY_LIMIT_MODE"], "${{ steps.sweep.outputs.limit_mode }}")
+        self.assertEqual(run["env"]["SATURATION_CALLER"], "${{ steps.sweep.outputs.caller }}")
+        text = _SATURATION.read_text()
+        self.assertIn(_CALLER_DEFAULT, text)
+        self.assertEqual(text.count("SATURATION_CALLER="), 2, "the setting is assigned somewhere but its default and a message")
+        self.assertIn('  "$CALLER_KUBECTL"|"$CALLER_GENERATOR") ;;\n', text)
+        self.assertNotEqual(self.script["CALLER_KUBECTL"], self.script["CALLER_GENERATOR"])
 
     def test_each_job_uploads_an_artifact_of_its_own(self):
         """The sweep's files are a second artifact; the baseline's is uploaded once and never overwritten."""
@@ -1128,14 +1754,15 @@ class SaturationWiringTest(unittest.TestCase):
             next(i for i, step in enumerate(steps) if _SATURATION.name in step.get("run", "")),
         )
 
-    def test_a_change_to_the_proxys_code_starts_the_lane(self):
+    def test_a_change_to_the_proxys_or_the_generators_code_starts_the_lane(self):
         workflow = _workflow()
         # PyYAML reads the bare `on:` key as the boolean True.
         triggers = workflow.get("on", workflow.get(True))
         paths = triggers["pull_request"]["paths"]
-        for path in _PROXY_CODE_PATHS + ("tests/scale/kwok/**",):
+        for path in _PROXY_CODE_PATHS + (_GENERATOR_CODE_PATH, "tests/scale/kwok/**"):
             with self.subTest(path=path):
                 self.assertIn(path, paths)
+        self.assertEqual(_GENERATOR_CODE_PATH, f"{_GENERATOR_DIR.relative_to(_REPO_ROOT).as_posix()}/**")
 
 
 if __name__ == "__main__":

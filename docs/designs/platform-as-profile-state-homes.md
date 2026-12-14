@@ -351,8 +351,7 @@ For the security approver:
    lists the schedule" for the mint of a permit (row 5 of the write-permit design). An install without the
    built-in admission policy gets no queue write. The answer on row 4 of the write-permit design
    is its option (a). That answer needs images by digest, so a queue row needs them too. A
-   release install pins its shipped profiles' persona and worker images by digest; tools images
-   and installs of a `main` commit do not. The answer does not say if the other condition of
+   release install pins its shipped profiles' persona and worker images by digest only under [the chart README's conditions](../../charts/kube-agents/README.md#shipped-profile-images-by-digest); tools images and installs of a `main` commit are never pinned. The answer does not say if the other condition of
    option (a), that the AgentProfile is as the release rendered it, holds for a queue row too.
 
    The queue holds today what no stored report holds: each person's decision, and the findings of

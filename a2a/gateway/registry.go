@@ -180,6 +180,13 @@ type SessionRecord struct {
 	// session-routed addressees rotate per incarnation. Bounded; the
 	// stream's retention is the real horizon.
 	Tasks []TaskRef `json:"tasks,omitempty"`
+	// Owner is the person a console conversation belongs to (#9208): the
+	// verified requester of its first turn, written once and never changed.
+	// Only the owner's turns are taken on it, and only the owner reads it
+	// through the console read route. Nil on every other conversation and
+	// on a console conversation opened without a verified login, which the
+	// read route lists to nobody.
+	Owner *TaskRequester `json:"owner,omitempty"`
 	// SessionAuthors is everyone whose text was published to the
 	// incarnation SessionAuthorsFor names: each turn's requester and each
 	// steer author, stored as TaskRequester (hashed, never the id),
@@ -721,13 +728,16 @@ type TaskRef struct {
 	// what bounds an older ask's hold on the Agent Session (sessionMark).
 	NotifyKeys []string  `json:"notifyKeys,omitempty"`
 	MarkedAt   time.Time `json:"markedAt,omitzero"`
-	// CardsPending, on a console chain's root entry, records that a task of
-	// the chain handed work to kanban cards (lib.ArtifactHandoff) and the
-	// chain's end has not been framed yet: the end's terminal frame tells the
-	// console client to wait for the cards' reports (consoleFrame), and
-	// takes the mark. On the record, beside CardsAnswer, so several children
-	// can set it, the chain's end takes it once, and a gateway restarted in
-	// between still frames the end with it. False otherwise.
+	// CardsPending, on the root entry of a console chain or of one whose
+	// backend takes the mark (HandOffObserver, the inject door), records
+	// that a task of the chain handed work to kanban cards
+	// (lib.ArtifactHandoff) and the chain's end has not been told yet: the
+	// console's terminal frame tells its client to wait for the cards'
+	// reports (consoleFrame), the inject door marks the terminal entry
+	// (observeTaskTerminal), and either takes the mark. On the record,
+	// beside CardsAnswer, so several children can set it, the chain's end
+	// takes it once, and a gateway restarted in between still tells the end
+	// with it. False otherwise.
 	CardsPending bool `json:"cardsPending,omitempty"`
 	// BatchSize, on a turn whose delegate request was a batch of two or
 	// more, is how many children the batch asked for. It is written in one
@@ -982,7 +992,8 @@ func (ref *TaskRef) clearBatchText() {
 	ref.BatchEnd = &end
 }
 
-// markCardsPending marks a console chain's root (CardsPending).
+// markCardsPending marks a chain's root (CardsPending): a console chain's,
+// or one whose backend takes the mark (Gateway.observesHandOffs).
 func (rec *SessionRecord) markCardsPending(rootID string) {
 	for i := range rec.Tasks {
 		if rec.Tasks[i].ID == rootID {
