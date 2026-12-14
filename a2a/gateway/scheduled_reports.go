@@ -611,6 +611,9 @@ type scheduledStore struct {
 	g      *Gateway
 	ctx    context.Context
 	bucket string
+	// once makes each operation a single try: the event records' store,
+	// whose writes nothing waits on (eventStore).
+	once bool
 }
 
 func (g *Gateway) scheduledStore(ctx context.Context) scheduledStore {
@@ -619,7 +622,11 @@ func (g *Gateway) scheduledStore(ctx context.Context) scheduledStore {
 
 func (st scheduledStore) do(f func(ctx context.Context, kv jetstream.KeyValue) error) error {
 	var err error
-	for attempt := 0; attempt < kvRetryAttempts; attempt++ {
+	attempts := kvRetryAttempts
+	if st.once {
+		attempts = 1
+	}
+	for attempt := 0; attempt < attempts; attempt++ {
 		if attempt > 0 {
 			// withRetry's linear backoff, cut short by the store's own
 			// deadline when it has one.

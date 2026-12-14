@@ -146,7 +146,7 @@ func TestARedeliveredEventTerminalKeepsTheFirstRecord(t *testing.T) {
 
 // A burst of event runs that fills EVENT_REPORTS refuses only its own later
 // records: a schedule's run still records in SCHEDULED_REPORTS and posts,
-// and the event write that failed costs the terminal at most one KV timeout
+// and the event write that failed costs the terminal at most one short try
 // and is never handed back.
 func TestABurstThatFillsTheEventBucketLeavesScheduleRecordsAlone(t *testing.T) {
 	r := startRig(t)
@@ -169,7 +169,7 @@ func TestABurstThatFillsTheEventBucketLeavesScheduleRecordsAlone(t *testing.T) {
 		s := lib.StatusUpdate{TaskID: ref.ID, Status: lib.TaskStatus{State: lib.StateCompleted}, Final: true}
 		start := time.Now()
 		r.g.recordEventReport(ctx, rec, ref, ref.ID, s, report)
-		if took := time.Since(start); took > scheduledKVTimeout+time.Second {
+		if took := time.Since(start); took > eventKVTimeout+time.Second {
 			t.Fatalf("event write %d took %v", i, took)
 		}
 		if readEventReport(t, r, "k8s-event", ref.ID) != nil {
@@ -192,11 +192,19 @@ func TestABurstThatFillsTheEventBucketLeavesScheduleRecordsAlone(t *testing.T) {
 }
 
 // With no EVENT_REPORTS bucket (an older operator's bus), an event run's
-// end still finishes: the write is logged and dropped.
+// end still finishes: the write is one short try, logged and dropped.
 func TestAnEventRunEndsWithNoEventBucket(t *testing.T) {
 	tr := startEventRig(t)
 	if err := tr.client.JetStream().DeleteKeyValue(context.Background(), lib.EventReportsBucket); err != nil {
 		t.Fatal(err)
+	}
+	rec := &SessionRecord{Key: "trigger:event-watcher/k8s-event/evt-0",
+		Delivery: &lib.ScheduleDelivery{Mode: lib.ScheduleDeliveryChat, JobKey: "k8s-event"}}
+	ref := TaskRef{ID: "task-00000000000000ee", Addressee: "cluster", TriggerOrigin: lib.TriggerOriginBuiltin}
+	start := time.Now()
+	tr.g.recordEventReport(context.Background(), rec, ref, ref.ID, lib.StatusUpdate{TaskID: ref.ID, Status: lib.TaskStatus{State: lib.StateCompleted}, Final: true}, "Done.")
+	if took := time.Since(start); took > eventKVTimeout+time.Second {
+		t.Fatalf("a write with no bucket took %v", took)
 	}
 	s := goodEventSubmit("k8s-event", "evt-1")
 	runEvent(t, tr, s, "Done.")
@@ -217,5 +225,44 @@ func TestIsEventConversation(t *testing.T) {
 		if got := isEventConversation(key); got != want {
 			t.Errorf("isEventConversation(%q) = %v, want %v", key, got, want)
 		}
+	}
+}
+
+// Only a top-level run the gateway didn't cancel, on an event trigger's
+// conversation, is kept: a canceled run's stop is its record, and a child's
+// end is part of its parent's run.
+func TestOnlyATopLevelUncanceledEventRunIsRecorded(t *testing.T) {
+	event := &SessionRecord{Key: "trigger:event-watcher/k8s-event/evt-1"}
+	schedule := &SessionRecord{Key: scheduleConversation}
+	for _, c := range []struct {
+		name  string
+		rec   *SessionRecord
+		ref   TaskRef
+		muted bool
+		want  bool
+	}{
+		{"top-level event run", event, TaskRef{ID: "t1"}, false, true},
+		{"canceled event run", event, TaskRef{ID: "t1", Canceled: true}, true, false},
+		{"event run's child", event, TaskRef{ID: "t2", Role: taskRoleChild}, false, false},
+		{"schedule run", schedule, TaskRef{ID: "t3"}, false, false},
+	} {
+		if got := recordsEventRun(c.rec, c.ref, c.muted); got != c.want {
+			t.Errorf("%s: recordsEventRun = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// An event run whose delivery is a thread, which the scheduled delivery
+// posts and records in SCHEDULED_REPORTS, is kept in EVENT_REPORTS saying
+// so, not as local.
+func TestAThreadDeliveryEventRecordPointsAtItsScheduledRecord(t *testing.T) {
+	r := startRig(t)
+	rec := &SessionRecord{Key: "trigger:event-watcher/k8s-event/evt-1",
+		Delivery: &lib.ScheduleDelivery{Mode: lib.ScheduleDeliveryThread, JobKey: "k8s-event"}}
+	ref := TaskRef{ID: "task-0123456789abcdef", Addressee: "cluster", TriggerOrigin: lib.TriggerOriginBuiltin}
+	s := lib.StatusUpdate{TaskID: ref.ID, Status: lib.TaskStatus{State: lib.StateCompleted}, Final: true}
+	r.g.recordEventReport(context.Background(), rec, ref, ref.ID, s, "Replied in the thread.")
+	if rep := readEventReport(t, r, "k8s-event", ref.ID); rep == nil || rep.Status != eventRecordedElsewhere {
+		t.Fatalf("record = %+v, want status %s", rep, eventRecordedElsewhere)
 	}
 }

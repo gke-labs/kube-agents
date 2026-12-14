@@ -631,7 +631,8 @@ Eleven KV buckets ride the same JetStream deployment:
 - `EVENT_REPORTS` - one record per finished run of an event trigger (every trigger source
   but schedule), the same record `SCHEDULED_REPORTS` holds, keyed `<jobKey>.<taskID>`. It is
   a separate bucket because both are discard=new: a burst of event runs fills this one and
-  refuses its own later records, never a schedule's. The gateway is its only reader and
+  refuses its own later records, never a schedule's; full, it keeps its oldest records until they
+  age out. The gateway is its only reader and
   writer by grant, with STREAM.INFO and DIRECT.GET on `KV_EVENT_REPORTS` and no consumer
   verb yet. A 14-day max age (`--ttl=336h`), a 256KiB value cap and a 64MiB bucket cap.
   Provision and seed hold CREATE and INFO on it for the info-then-add guard.
