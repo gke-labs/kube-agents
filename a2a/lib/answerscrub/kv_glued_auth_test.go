@@ -241,3 +241,16 @@ func TestGluedAuthorizationLinear(t *testing.T) {
 		t.Errorf("%v at %d, %v at 4x: not linear", small, n, large)
 	}
 }
+
+// With more distinct credentials than are read one by one, a marker takes
+// in the run of credential bytes by it: the read fails closed.
+func TestGluedAuthorizationManyCredentialsFailClosed(t *testing.T) {
+	var creds []string
+	for i := 0; i <= lastStepPieceCreds; i++ {
+		creds = append(creds, "Zq7Synth"+strings.Repeat("k", i))
+	}
+	in := "x Zq7Syn" + Redacted + "thPiece end"
+	if got, want := redactLastStep(in, lastStepTexts{creds: creds}), "x "+Redacted+" end"; got != want {
+		t.Errorf("redactLastStep = %q, want %q", got, want)
+	}
+}

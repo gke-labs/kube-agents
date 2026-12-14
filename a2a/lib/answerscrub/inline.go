@@ -3660,17 +3660,26 @@ func redactPartPiecesAtMarkers(s string, parts, creds []string) string {
 		rev[i] = reverseString(p)
 	}
 	tails := newValueTrie(rev)
-	// Each distinct credential, at most lastStepPieceCreds of them, is read
+	// Each distinct credential, up to lastStepPieceCreds of them, is read
 	// over its own length up to lastStepPieceWindow bytes from a marker, so a
 	// marker costs a bounded read; every credential is still redacted whole
-	// wherever it stands (redactLastStep).
+	// wherever it stands (redactLastStep). With more, the read fails closed.
 	var finders []credentialPieceFinder
 	seen := make(map[string]bool, len(creds))
+	overflow := false
 	for _, c := range creds {
-		if !seen[c] && len(finders) < lastStepPieceCreds {
-			seen[c] = true
-			finders = append(finders, newCredentialPieceFinder(c))
+		if seen[c] {
+			continue
 		}
+		seen[c] = true
+		if len(finders) == lastStepPieceCreds {
+			// More credentials than are read one by one: each marker takes
+			// in the whole run of credential bytes by it instead, failing
+			// closed.
+			overflow, finders = true, nil
+			break
+		}
+		finders = append(finders, newCredentialPieceFinder(c))
 	}
 	var sb strings.Builder
 	last := 0
@@ -3689,6 +3698,13 @@ func redactPartPiecesAtMarkers(s string, parts, creds []string) string {
 			from = f
 		}
 		if at > last && credentialByte(s[at-1]) {
+			if overflow {
+				g := at
+				for g > last && g > at-lastStepPieceWindow && credentialByte(s[g-1]) {
+					g--
+				}
+				from = min(from, g)
+			}
 			for _, cf := range finders {
 				if k := cf.headEndingAt(s, max(last, at-min(len(cf.cred), lastStepPieceWindow)), at); k > 0 {
 					from = min(from, at-k)
@@ -3707,6 +3723,13 @@ func redactPartPiecesAtMarkers(s string, parts, creds []string) string {
 			last = to
 		}
 		if after < len(s) && credentialByte(s[after]) {
+			if overflow {
+				g := after
+				for g < len(s) && g < after+lastStepPieceWindow && credentialByte(s[g]) {
+					g++
+				}
+				last = max(last, g)
+			}
 			for _, cf := range finders {
 				if k := cf.tailStartingAt(s, after, min(len(s), after+min(len(cf.cred), lastStepPieceWindow))); k > 0 {
 					last = max(last, after+k)
