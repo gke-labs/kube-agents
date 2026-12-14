@@ -49,9 +49,9 @@ import (
 const (
 	// Redacted is the marker a scrubbed value is replaced with.
 	Redacted = "[redacted]"
-	// ToolResultParseCap is the most of one tool result's text the JSON
-	// readers read: an executor's own cap on the result body it accepts,
-	// so a Secret list of any size it accepts is read whole.
+	// ToolResultParseCap is the most of one tool result's text the Secret
+	// readers (JSON and YAML) read: an executor's own cap on the result body
+	// it accepts, so a Secret list of any size it accepts is read whole.
 	ToolResultParseCap = 8 << 20
 )
 
@@ -78,11 +78,13 @@ const (
 	seenSecretResultBytes   = 256 << 10
 	seenShapeResultEntries  = 64
 	seenShapeResultBytes    = 96 << 10
-	// toolResultScanCap bounds how much of one result's text the regex
-	// readers (the shape rules, the YAML reader) scan.
+	// toolResultScanCap bounds how much of one result's text the shape
+	// rules scan, and, a second time over, how much of the values read out
+	// of its texts they scan (toolResultCollector.embeddedBudget).
 	toolResultScanCap = 1 << 20
-	// toolResultParseCap bounds the text the JSON readers (a whole parse,
-	// the scan of JSON cut short) read: ToolResultParseCap.
+	// toolResultParseCap bounds the text the Secret readers (a whole JSON
+	// parse, the scan of JSON cut short, the YAML reader) read:
+	// ToolResultParseCap.
 	toolResultParseCap = ToolResultParseCap
 	// toolResultNestDepth bounds how deep JSON text inside a result's
 	// strings is parsed (a terminal result is JSON whose output is
@@ -624,7 +626,7 @@ func (s *Seen) CollectToolResult(raw json.RawMessage) {
 	if s == nil || len(raw) == 0 {
 		return
 	}
-	c := toolResultCollector{set: s, budget: toolResultScanCap, gen: s.newGen()}
+	c := toolResultCollector{set: s, budget: toolResultScanCap, embeddedBudget: toolResultScanCap, gen: s.newGen()}
 	var v any
 	if json.Unmarshal(raw, &v) != nil {
 		c.text(string(raw), 0)
@@ -635,8 +637,13 @@ func (s *Seen) CollectToolResult(raw json.RawMessage) {
 
 type toolResultCollector struct {
 	set    *Seen
-	budget int    // bytes of text the shape rules may still read
-	gen    uint64 // this result's generation (Seen)
+	budget int // bytes of text the shape rules may still read
+	// embeddedBudget is the same for the values read out of the result's
+	// texts (embeddedJSON): a budget of its own, so a large value found in
+	// one string doesn't leave a later string without its shape scan.
+	embeddedBudget int
+	inEmbedded     bool   // reading embedded values: budget is theirs
+	gen            uint64 // this result's generation (Seen)
 }
 
 func (c *toolResultCollector) addSecret(v string)          { c.set.addPlain(v, true, c.gen) }
@@ -718,7 +725,8 @@ func (c *toolResultCollector) secretObject(m map[string]any) {
 
 // text reads one string of a result: as JSON when it is JSON text (read
 // whole, or scanned when cut short), as YAML when it holds a kind: Secret
-// line, and through the shape rules within the scan budget. JSON that
+// line (both within toolResultParseCap), and through the shape rules within
+// the scan budget. JSON that
 // parses is read as a structure, so the shape rules see each of its
 // strings unescaped, and then as text too, so the rules that need a key
 // and its value together see pairs that span fields or items (an env
@@ -753,15 +761,28 @@ func (c *toolResultCollector) text(t string, depth int) {
 		// Secret printed after a long log is still read.
 		embedded = true
 	}
-	if strings.Contains(scan, "Secret") && yamlAnySecretKindPattern.MatchString(scan) {
-		c.yamlSecrets(scan)
+	// YAML Secrets are read as far as JSON ones are, the parse cap, not
+	// only the shape scan's first part: a Secret printed after a long log is
+	// still read.
+	if strings.Contains(parse, "Secret") && yamlAnySecretKindPattern.MatchString(parse) {
+		c.yamlSecrets(parse)
 	}
 	c.shapeScan(scan)
 	// After the text's own shape scan: the values read here go through the
-	// shape rules too, and their reads must not use up the budget the text
-	// itself is scanned with.
+	// shape rules too, against a budget of their own (embeddedBudget), so they
+	// use up neither the budget the text itself is scanned with nor what is
+	// left of it for the result's later strings. A value nested inside one
+	// already being read draws from the same embedded budget.
 	if embedded {
-		c.embeddedJSON(parse, depth)
+		if c.inEmbedded {
+			c.embeddedJSON(parse, depth)
+		} else {
+			c.inEmbedded = true
+			c.budget, c.embeddedBudget = c.embeddedBudget, c.budget
+			c.embeddedJSON(parse, depth)
+			c.budget, c.embeddedBudget = c.embeddedBudget, c.budget
+			c.inEmbedded = false
+		}
 	}
 }
 
@@ -1242,11 +1263,22 @@ func (c *toolResultCollector) jsonSecretScan(t string) {
 	}
 }
 
+// yamlItemWork bounds the lines yamlSecrets' list-item reads of one
+// document take, as a multiple of the document's lines. Each item takes the
+// lines below it that are indented deeper, so a line is read once for each
+// item above it: a few times in kubectl's output (a List's items, each a
+// Secret with its blocks), but once per line above it in a run of items each
+// indented past the last, whose reads would grow with the square of its
+// lines. Past the bound the document's remaining items are not read.
+const yamlItemWork = 16
+
 // yamlSecrets reads the data and stringData blocks of each YAML scope in t
 // whose own kind is Secret: a document, and each list item at any depth
 // (kubectl's -o yaml of several Secrets is a List whose items are
-// indented), each item read only for its own lines.
-func (c *toolResultCollector) yamlSecrets(t string) {
+// indented), each item read only for its own lines, within yamlItemWork.
+// It returns how many lines the item reads took in all (a test holds them
+// to the bound).
+func (c *toolResultCollector) yamlSecrets(t string) (itemLines int) {
 	for _, doc := range yamlDocSeparatorPattern.Split(t, -1) {
 		if !yamlAnySecretKindPattern.MatchString(doc) {
 			continue
@@ -1256,6 +1288,8 @@ func (c *toolResultCollector) yamlSecrets(t string) {
 			lines[i] = strings.TrimRight(lines[i], "\r")
 		}
 		c.yamlScope(lines)
+		work := yamlItemWork * len(lines)
+	items:
 		for i, line := range lines {
 			m := yamlListItemPattern.FindStringSubmatchIndex(line)
 			if m == nil {
@@ -1264,6 +1298,10 @@ func (c *toolResultCollector) yamlSecrets(t string) {
 			col := m[1] - 1 // the item's own keys start here
 			item := []string{line[col:]}
 			for _, next := range lines[i+1:] {
+				if work--; work < 0 {
+					break items
+				}
+				itemLines++
 				// A blank or comment line, at any column, does not end it.
 				if t := strings.TrimSpace(next); t == "" || strings.HasPrefix(t, "#") {
 					item = append(item, "")
@@ -1277,6 +1315,7 @@ func (c *toolResultCollector) yamlSecrets(t string) {
 			c.yamlScope(item)
 		}
 	}
+	return itemLines
 }
 
 // yamlScope reads one scope's top-level data and stringData blocks when
