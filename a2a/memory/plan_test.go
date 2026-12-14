@@ -316,7 +316,7 @@ func TestASnapshotKeepsThePlansOfItsIntentRoots(t *testing.T) {
 	if !slices.Equal(resp.Upserted, []string{"PLN-2026-014"}) {
 		t.Errorf("upserted %v, want only the plan in docs/plan", resp.Upserted)
 	}
-	dirs := map[string]bool{"docs/plan": true, "docs/plans": true}
+	dirs := map[string]bool{"docs/plan": true, "docs/plans": true, ".repos/x/plan": true}
 	for name, want := range map[string]bool{
 		"docs/plan/PLN-2026-014.md":        true,
 		"/docs/plans/x.md":                 true,
@@ -325,6 +325,7 @@ func TestASnapshotKeepsThePlansOfItsIntentRoots(t *testing.T) {
 		"docs/other/PLN-2026-014.md":       false,
 		"docs/plan/../secret/x.md":         false,
 		".git/docs/plan/x.md":              false,
+		".repos/x/plan/x.md":               false,
 		"docs/plan":                        false,
 	} {
 		if _, ok := isAllowedVerifiedPlanPath(name, dirs); ok != want {

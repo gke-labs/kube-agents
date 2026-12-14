@@ -1070,7 +1070,9 @@ def _plan_record_dirs(repo: Path) -> List[str]:
         for leaf in ("plan", "plans"):
             # One root spelled two ways (./knowledge, knowledge) is read once.
             cand = posixpath.normpath(f"{base}/{leaf}")
-            if cand not in dirs:
+            # Left out with a dot-led segment, as the curator leaves it out
+            # (the verified snapshot keeps .repos and .staging there).
+            if cand not in dirs and not any(seg.startswith(".") for seg in cand.split("/")):
                 dirs.append(cand)
     return dirs
 

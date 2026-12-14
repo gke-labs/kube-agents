@@ -1222,10 +1222,20 @@ func isAllowedVerifiedPlanPath(rawName string, planDirs map[string]bool) (string
 		}
 	}
 	rel := filepath.ToSlash(filepath.Clean(rawSlash))
-	if strings.ToLower(filepath.Ext(rel)) != ".md" || !planDirs[filepath.ToSlash(filepath.Dir(rel))] {
+	if hasDotSegment(rel) || strings.ToLower(filepath.Ext(rel)) != ".md" || !planDirs[filepath.ToSlash(filepath.Dir(rel))] {
 		return "", false
 	}
 	return rel, true
+}
+
+// hasDotSegment reports a slash path with a segment starting with a dot.
+func hasDotSegment(p string) bool {
+	for _, seg := range strings.Split(p, "/") {
+		if strings.HasPrefix(seg, ".") {
+			return true
+		}
+	}
+	return false
 }
 
 func unpackVerifiedSnapshotArchive(stagingRoot, vDir, repoID string, tarBytes []byte, writeRepoID bool) error {

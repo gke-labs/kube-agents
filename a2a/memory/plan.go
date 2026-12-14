@@ -205,14 +205,16 @@ func planKeyNoun(allowed map[string]bool) string {
 
 // planRecordDirs gives <root>/plan and <root>/plans for each knowledge
 // root, with a trailing decision or lesson leaf dropped, cleaned and each
-// once. tests/data/plan_record_dirs.json pins it for validate too.
+// once. A directory with a segment starting with a dot is left out: the
+// verified snapshot keeps its own layout (.repos, .staging) under such
+// names. tests/data/plan_record_dirs.json pins it for validate too.
 func planRecordDirs(roots []string) []string {
 	var subDirs []string
 	seenSub := map[string]bool{}
 	for _, root := range roots {
 		base := stripKnowledgeLeaf(root)
 		for _, leaf := range []string{"plan", "plans"} {
-			if sub := filepath.ToSlash(filepath.Join(base, leaf)); !seenSub[sub] {
+			if sub := filepath.ToSlash(filepath.Join(base, leaf)); !seenSub[sub] && !hasDotSegment(sub) {
 				seenSub[sub] = true
 				subDirs = append(subDirs, sub)
 			}

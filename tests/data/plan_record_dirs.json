@@ -70,6 +70,21 @@
       "name": "yaml that doesn't parse",
       "intent": "paths: [\n",
       "dirs": ["knowledge/plan", "knowledge/plans"]
+    },
+    {
+      "name": "a root in the snapshot's own layout is left out",
+      "intent": "paths: [.repos/acme-other/knowledge, knowledge]\n",
+      "dirs": ["knowledge/plan", "knowledge/plans"]
+    },
+    {
+      "name": "a dot-led segment deeper in is left out",
+      "intent": "paths: [docs/.staging/decisions]\n",
+      "dirs": []
+    },
+    {
+      "name": "the intent directory itself is left out",
+      "intent": "paths: [.kube-agents]\n",
+      "dirs": []
     }
   ]
 }
