@@ -22,11 +22,13 @@ import (
 	"os"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -295,6 +297,40 @@ func TestPlatformAgentReconciler_Reconcile_ScheduleDestinationsTable(t *testing.
 		t.Fatalf("table after a hand edit and a pass = %v, want the empty document back", got)
 	}
 
+	// A destination on the spec reaches the table through the reconcile,
+	// for the built-in table the reconciler ships, whatever it renders now.
+	r.BuiltinSchedules = func(*agentv1alpha1.PlatformAgent) []builtinSchedule { return destinationsTestRows() }
+	stored := &agentv1alpha1.PlatformAgent{}
+	if err := cl.Get(ctx, req.NamespacedName, stored); err != nil {
+		t.Fatal(err)
+	}
+	withDestinations(stored,
+		agentv1alpha1.AgentScheduleDestination{Name: "compliance-audit", Slack: "C0AUDIT"},
+		agentv1alpha1.AgentScheduleDestination{Name: "compliance-audit-canary", Slack: "C0CANARY"})
+	if err := cl.Update(ctx, stored); err != nil {
+		t.Fatal(err)
+	}
+	reconcile()
+	if got, want := table().Data["destinations.json"], `{"compliance-audit":{"slack":"C0AUDIT"}}`; got != want {
+		t.Fatalf("table after a destination is set = %s, want %s", got, want)
+	}
+	if err := cl.Get(ctx, req.NamespacedName, stored); err != nil {
+		t.Fatal(err)
+	}
+	if cond := meta.FindStatusCondition(stored.Status.Conditions, builtinSchedulesConditionType); cond == nil ||
+		cond.Reason != builtinSchedulesReasonDestinationNotHonoured || !strings.Contains(cond.Message, "compliance-audit-canary") {
+		t.Fatalf("condition after a canary's destination is set = %+v", cond)
+	}
+	r.BuiltinSchedules = nil
+	stored.Spec.Schedules = nil
+	if err := cl.Update(ctx, stored); err != nil {
+		t.Fatal(err)
+	}
+	reconcile()
+	if got := table().Data["destinations.json"]; got != "{}" {
+		t.Fatalf("table after the list is removed = %s, want the empty document", got)
+	}
+
 	// Every binding the reconcile wrote for either pod's ServiceAccount,
 	// followed to its Role or ClusterRole.
 	bound := map[string]int{a2aGatewayName(agent): 0, gatewayServiceAccountName(agent): 0}
@@ -531,23 +567,33 @@ func TestADestinationKeepsThePlatformsTheGatewayServes(t *testing.T) {
 	}
 }
 
-// TestEveryShippedBuiltinTakesNoDestinationToday: the shipped table holds
-// canaries only, so on a stock install every entry is reported and the table
-// stays the empty document. A shipped row that posts to chat fails this test,
-// which is the cue to list it in the operator docs as taking a destination.
-func TestEveryShippedBuiltinTakesNoDestinationToday(t *testing.T) {
+// TestAShippedBuiltinTakesADestinationOnlyWhereItPostsToChat: over the
+// table the operator ships, an entry for a canary or a row that delivers
+// locally is reported and left out, and an entry for any other row is
+// written. Today every shipped row is a canary, so the table stays empty on
+// a stock install; the test holds either way.
+func TestAShippedBuiltinTakesADestinationOnlyWhereItPostsToChat(t *testing.T) {
 	agent := slackTestAgent("next", true)
+	shipped := builtinSchedules(agent)
+	if len(shipped) == 0 {
+		t.Fatal("the shipped table is empty")
+	}
 	var entries []agentv1alpha1.AgentScheduleDestination
-	for _, row := range builtinSchedules(agent) {
+	posts := map[string]bool{}
+	for _, row := range shipped {
 		entries = append(entries, agentv1alpha1.AgentScheduleDestination{Name: row.Name, Slack: "C0AUDIT"})
+		posts[row.Name] = !row.Canary && row.Spec.Delivery.Mode != agentv1alpha1.AgentScheduleDeliveryLocal
 	}
 	withDestinations(agent, entries...)
-	if raw := buildScheduleDestinations(agent, builtinSchedules(agent)).Data[scheduleDestinationsKey]; raw != scheduleDestinationsEmptyDocument {
-		t.Errorf("table = %q, want the empty document", raw)
-	}
-	_, problems := scheduleDestinations(agent, builtinSchedules(agent))
-	if len(problems.local) != len(entries) {
-		t.Errorf("problems = %+v, want every shipped row reported as delivering locally", problems)
+	doc := destinationsDocument(t, agent, shipped)
+	_, problems := scheduleDestinations(agent, shipped)
+	for name, want := range posts {
+		if _, written := doc[name]; written != want {
+			t.Errorf("%s: written to the table = %v, want %v", name, written, want)
+		}
+		if reported := slices.Contains(problems.local, name); reported == want {
+			t.Errorf("%s: reported as delivering locally = %v, want %v", name, reported, !want)
+		}
 	}
 }
 
@@ -639,11 +685,13 @@ func TestTheCRDHoldsADestinationToTheListsRules(t *testing.T) {
 // TestTheOperatorPassesEveryDestinationTheCRDAdmits: for each platform, a
 // value the CRD's pattern and length admit is one the operator's own check
 // passes, so an entry the API server took is never reported as malformed.
-// The CRD is the narrower of the two (it bounds the length, which the
-// operator's check leaves to the gateway), so the other direction is not
-// held; the values the CRD refuses are here to show the pattern refuses
-// something. The Teams thread suffix is the CRD's CEL rule, applied here as
-// the rule reads.
+// That holds for a value with no whitespace outside ASCII: the CRD's \s is
+// ASCII alone and the operator's check is Unicode's, so a value carrying,
+// say, a no-break space passes the API server and is reported, which the
+// last lines here hold. The CRD also bounds the length, which the operator's
+// check leaves to the gateway, so the other direction is not held; the
+// values the CRD refuses are here to show the pattern refuses something. The
+// Teams thread suffix is the CRD's CEL rule, applied here as the rule reads.
 func TestTheOperatorPassesEveryDestinationTheCRDAdmits(t *testing.T) {
 	_, entry := destinationsSchema(t)
 	props := entry["properties"].(map[string]any)
@@ -691,5 +739,16 @@ func TestTheOperatorPassesEveryDestinationTheCRDAdmits(t *testing.T) {
 		if admitted == 0 || admitted == len(tc.values) {
 			t.Errorf("%s: %d of %d values admitted, want some of each", tc.field, admitted, len(tc.values))
 		}
+	}
+	// The known gap, in the safe direction: left out and reported.
+	const noBreakSpace = "\u00a0"
+	agent := withDestinations(teamsBackendAgent(teamsBackendGateway),
+		agentv1alpha1.AgentScheduleDestination{Name: "compliance-audit", Teams: "19:abc" + noBreakSpace + "def"})
+	if !regexp.MustCompile(props["teams"].(map[string]any)["pattern"].(string)).MatchString(agent.Spec.Schedules.Destinations[0].Teams) {
+		t.Fatal("the CRD's Teams pattern refuses a no-break space; the gap this holds is closed, so drop these lines")
+	}
+	table, problems := scheduleDestinations(agent, destinationsTestRows())
+	if len(table) != 0 || !reflect.DeepEqual(problems.malformed, []string{"compliance-audit (teams)"}) {
+		t.Errorf("a Teams value with a no-break space: table = %v, problems = %+v, want it left out and reported", table, problems)
 	}
 }

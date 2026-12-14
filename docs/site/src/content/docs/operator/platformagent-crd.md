@@ -1784,14 +1784,15 @@ spec:
 
 `name` is the schedule's rendered name. An entry sets one channel per chat platform, and at least one: `slack` is a channel ID (`C...`, or `G...` for a private channel), `googleChat` a space name (`spaces/<id>`), and `teams` a conversation ID with no `;messageid=` suffix. These are the shapes `spec.integration.<platform>.homeChannel` takes. The list holds at most 64 entries and is separate from `overrides`: an entry neither suspends nor resumes a schedule, and a name can be in both lists.
 
-No built-in schedule that ships today posts to chat. The four that ship are canaries, which keep their reports and post nothing, so the operator honours no entry yet and reports each one. A built-in that posts to chat takes a destination from the release that ships it.
+Only a built-in that posts to chat takes a destination. A canary keeps its reports and posts nothing, so the operator reports an entry for one. The [AgentSchedule page](/kube-agents/operator/agentschedule-crd/) lists the built-ins that ship and says which are canaries.
 
 The operator leaves these entries out, and that schedule's reports keep going to the home channel:
 
 - a name that matches no built-in AgentSchedule;
 - a job ID in the Platform Agent's [cron roster](/kube-agents/reference/cron-jobs/). A roster job takes no destination, and its reports go to the home channel;
 - a canary (`<name>-canary`), or another built-in that delivers locally;
-- a key for a chat platform the A2A gateway does not serve on this install: one that is not enabled, or Microsoft Teams while `spec.integration.teams.backend` is `hermes`. The entry's other platforms still apply.
+- a key for a chat platform the A2A gateway has no route for on this install. The platform is not enabled, its `homeChannel` is set to a value that is not a channel, or it is Microsoft Teams while Hermes serves it. The entry's other platforms still apply;
+- a value that is not a channel of its platform, which only a CRD older than the operator admits.
 
 The [`BuiltinSchedules`](#status) condition reports each one with the reason `DestinationNotHonoured`.
 
@@ -1801,7 +1802,7 @@ The gateway's bot must be a member of the channel. On Slack and Google Chat the 
 
 Only the PlatformAgent sets a destination. Nothing in chat does, and a schedule a user creates posts to the home channel.
 
-Keep the gateway image at the operator's release. A gateway older than this field never reads the list and posts every report to the home channel, and an operator older than it ignores the list.
+Keep the gateway image at the operator's release. A gateway that predates schedule destinations never reads the list and posts every report to the home channel, and an operator older than this field ignores the list.
 
 ## `spec.integration`
 

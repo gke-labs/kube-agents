@@ -65,6 +65,20 @@ const (
 	scheduleDestinationsComponent = "gateway"
 )
 
+// The platform keys of a table entry, the field names of a
+// spec.schedules.destinations entry. The readers are another module, and
+// their lib.ScheduleDestinationKey* must hold the same values: a test on the
+// gateway's side holds these lines to them.
+const (
+	scheduleDestinationKeySlack = "slack"
+	scheduleDestinationKeyGchat = "googleChat"
+	scheduleDestinationKeyTeams = "teams"
+)
+
+// scheduleDestinationPlatformFormat names one platform of an entry in the
+// condition's message: the schedule, then the platform key.
+const scheduleDestinationPlatformFormat = "%s (%s)"
+
 // scheduleDestinationsName is the table ConfigMap's name.
 func scheduleDestinationsName(agent *agentv1alpha1.PlatformAgent) string {
 	return agent.Name + scheduleDestinationsSuffix
@@ -89,14 +103,6 @@ func buildScheduleDestinations(agent *agentv1alpha1.PlatformAgent, shipped []bui
 		Data:       map[string]string{scheduleDestinationsKey: document},
 	}
 }
-
-// The platform keys of a table entry, the field names of a
-// spec.schedules.destinations entry (the readers' lib.ScheduleDestinationKey*).
-const (
-	scheduleDestinationKeySlack = "slack"
-	scheduleDestinationKeyGchat = "googleChat"
-	scheduleDestinationKeyTeams = "teams"
-)
 
 // scheduleDestinationPlatform is one chat platform of a destination entry:
 // its table key, the entry's value for it, the shape a value must have (the
@@ -133,7 +139,8 @@ type scheduleDestinationProblems struct {
 	// posts nothing.
 	local []string
 	// unrouted is "<name> (<key>)" for a platform the gateway has no route
-	// for on this install: not enabled, or Teams on Hermes.
+	// for on this install: not enabled, Teams on Hermes, or a home channel
+	// that is set and malformed, which turns the platform's route off.
 	unrouted []string
 	// malformed is "<name> (<key>)" for a value that is not a channel of its
 	// platform.
@@ -200,9 +207,9 @@ func scheduleDestinations(agent *agentv1alpha1.PlatformAgent, shipped []builtinS
 			switch {
 			case platform.value == "":
 			case platform.shaped(platform.value) != platform.value:
-				problems.malformed = append(problems.malformed, fmt.Sprintf("%s (%s)", d.Name, platform.key))
+				problems.malformed = append(problems.malformed, fmt.Sprintf(scheduleDestinationPlatformFormat, d.Name, platform.key))
 			case !platform.routed(agent):
-				problems.unrouted = append(problems.unrouted, fmt.Sprintf("%s (%s)", d.Name, platform.key))
+				problems.unrouted = append(problems.unrouted, fmt.Sprintf(scheduleDestinationPlatformFormat, d.Name, platform.key))
 			default:
 				entry[platform.key] = platform.value
 			}

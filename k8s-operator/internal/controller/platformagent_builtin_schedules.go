@@ -449,7 +449,7 @@ const builtinSchedulesTerminatingRequeue = time.Minute
 // operator rendered whose row is gone (or every row, with schedules off) is deleted. Nothing
 // else is touched. It reads and writes no schedule when the CRD is missing or the role can't read
 // schedules (schedulesUnreadable): the condition then carries only what the PlatformAgent's own
-// spec shows, an override naming nothing. It returns the BuiltinSchedules condition to write (nil: none), and how
+// spec shows, an override naming nothing and a destination not honoured. It returns the BuiltinSchedules condition to write (nil: none), and how
 // soon to look again (zero: no need).
 func (r *PlatformAgentReconciler) reconcileBuiltinSchedules(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (condition *metav1.Condition, requeue time.Duration, err error) {
 	shippedRows := r.shippedBuiltinRows(agent)
