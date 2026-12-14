@@ -4014,7 +4014,8 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
     def test_A3_the_relay_strip_reads_a_credential_key_in_each_form_the_profile_check_reads(self) -> None:
         # For each role, the relay removes the query keys that can put another
         # credential in the place of the broker's. It must read a key as the
-        # profile check reads one: decoded once, in any letter case, and after
+        # profile check reads one: by api_relay_query_key (decoded once, with
+        # leading byte order marks removed), in any letter case, and after
         # `;` as after `&`. Each form below is first shown to be a form of the
         # profile check (it refuses its own key `name` in that form); then the
         # strip must remove each of its keys in that form.
@@ -4029,6 +4030,9 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             ("after a semicolon", "pageSize=5;{key}=v"),
             ("after a semicolon, upper case", "pageSize=5;{upper}=v"),
             ("after a semicolon, no value", "pageSize=5;{key}"),
+            ("behind a byte order mark", "pageSize=5&%EF%BB%BF{key}=v"),
+            ("behind two byte order marks, upper case", "pageSize=5&%EF%BB%BF%EF%BB%BF{upper}=v"),
+            ("after a semicolon, behind a byte order mark", "pageSize=5;%EF%BB%BF{key}=v"),
         )
 
         def spell(template: str, key: str) -> str:
@@ -4040,10 +4044,15 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         read = self.RELAY_READS[0]
         # The keys are held in lower case, because a key is compared in lower case.
         self.assertEqual({key.lower() for key in cp.API_RELAY_STRIPPED_QUERY_KEYS}, set(cp.API_RELAY_STRIPPED_QUERY_KEYS))
+        # Each key is held bare and with a leading `$`, and the strip removes
+        # each of the two spellings in each form.
+        bare = {"key", "access_token", "oauth_token", "bearer_token"}
+        spellings = bare | {f"${key}" for key in bare}
+        self.assertEqual(spellings, set(cp.API_RELAY_STRIPPED_QUERY_KEYS))
         for form, template in forms:
             with self.subTest(form=form, reader="the profile check"):
                 self.assertEqual(refused, self._relay_refusal(read, query=spell(template, "name")))
-            for key in sorted(cp.API_RELAY_STRIPPED_QUERY_KEYS):
+            for key in sorted(spellings):
                 with self.subTest(form=form, key=key):
                     self.assertEqual("pageSize=5", cp.strip_credential_query_keys(spell(template, key)))
         # The piece that the strip keeps behind a stripped first key is a piece that the profile check reads.

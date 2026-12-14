@@ -2101,6 +2101,24 @@ MUTATIONS: list[Mutation] = [
         "stays in the query that the relay forwards",
     ),
     Mutation(
+        "A3-relay-key-reader-keeps-leading-byte-order-marks",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    return urllib.parse.unquote_plus(pair.partition("=")[0]).lstrip(API_RELAY_QUERY_KEY_BOM)\n',
+         '    return urllib.parse.unquote_plus(pair.partition("=")[0])\n'),
+        "test_A3_the_relay_strip_reads_a_credential_key_in_each_form_the_profile_check_reads",
+        "leave leading byte order marks on a query key, so the reader gives "
+        "the key with its marks",
+    ),
+    Mutation(
+        "A3-relay-strip-holds-no-dollar-spelling",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    "$key", "$access_token", "$oauth_token", "$bearer_token",\n',
+         ''),
+        "test_A3_the_relay_strip_reads_a_credential_key_in_each_form_the_profile_check_reads",
+        "hold each stripped key bare only, so the strip reads one of the "
+        "two spellings of a key",
+    ),
+    Mutation(
         "A3-relay-handler-forwards-the-callers-query",
         "agents/platform/scripts/credential_proxy.py",
         ('        query = strip_credential_query_keys(parts.query)\n',

@@ -272,6 +272,8 @@ class ProfileApiRelayRefusalTest(unittest.TestCase):
                 for query in (
                     f"{key}=projects/{OTHER_PROJECT}", f"pageSize=5&{key}={OTHER_PROJECT}", f"{key}={OTHER_PROJECT}&view=FULL",
                     key, f"&&{key}=", f"pageSize=5;{key}={OTHER_PROJECT}", f"{key.upper()}={OTHER_PROJECT}",
+                    # Leading byte order marks are not a part of the key (api_relay_query_key).
+                    f"%EF%BB%BF{key}={OTHER_PROJECT}", f"pageSize=5;%EF%BB%BF%EF%BB%BF{key.upper()}",
                 ):
                     with self.subTest(rule=rule_id, query=query):
                         self.assertEqual(refused, self.refusal(rule_id, path, query=query))
@@ -285,6 +287,8 @@ class ProfileApiRelayRefusalTest(unittest.TestCase):
             "", "filter=metric.type%3D%22a%22&interval.endTime=2026-01-01T00%3A00%3A00Z&pageSize=5",
             # A value or a longer key that holds a refused word is not that key.
             "filter=name%3Dparent", "displayName=a&names=b&parentId=c&view=FULL", "query=up%7Bname%3D%22a%22%7D",
+            # A byte order mark in front of another key.
+            "%EF%BB%BFdisplayName=a&%EF%BB%BFnames=b",
         )
         for rule_id, (_, path) in get_paths(TARGET.project).items():
             for query in queries:
@@ -297,9 +301,16 @@ class ProfileApiRelayRefusalTest(unittest.TestCase):
 
     def test_the_check_and_the_strip_list_read_a_key_the_same_way(self):
         # A key that the strip list sees under an escape is a key for the check too.
-        for pair, key in (("k%65y=1", "key"), ("a+b=1", "a b"), ("name", "name"), ("=x", "")):
+        for pair, key in (
+            ("k%65y=1", "key"), ("a+b=1", "a b"), ("name", "name"), ("=x", ""),
+            ("%EF%BB%BFname=1", "name"), ("%EF%BB%BF%ef%bb%bfk%65y", "key"), ("%EF%BB%BF=x", ""),
+            # Only a byte order mark, only in front, and after one decode.
+            ("a%EF%BB%BFb=1", "a\ufeffb"), ("ab%EF%BB%BF", "ab\ufeff"), ("+b=1", " b"),
+            ("%E2%80%8Bb", "\u200bb"), ("%25EF%25BB%25BFb", "%EF%BB%BFb"),
+        ):
             self.assertEqual(key, credential_proxy.api_relay_query_key(pair))
         self.assertEqual("pageSize=5", credential_proxy.strip_credential_query_keys("k%65y=1&pageSize=5"))
+        self.assertEqual("pageSize=5", credential_proxy.strip_credential_query_keys("%EF%BB%BFk%65y=1&pageSize=5"))
 
     def test_another_role_keeps_each_query_key(self):
         principal = credential_proxy.Principal(

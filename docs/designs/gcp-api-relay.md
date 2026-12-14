@@ -124,15 +124,16 @@ it saw must be what is forwarded; the query check is also what keeps a byte`http
    no content coding (it has no `Accept-Encoding` header), and the relay decodes no body. Four query parameters
    are removed if present because each is a way to substitute a credential or change the
    response class: `key`, `access_token`, `oauth_token` and its deprecated spelling
-   `bearer_token`. A key is read decoded once, in any letter case, and after `;` as after `&`,
-   as `profile_api_relay_refusal` reads a key for a profile caller
+   `bearer_token`, each bare and with a leading `$`. A key is read by `api_relay_query_key`
+   (decoded once, with leading byte order marks removed), in any letter case, and after `;` as
+   after `&`, as `profile_api_relay_refusal` reads a key for a profile caller
    ([the broker surface of a profile](profile-broker-surface.md)); it is not verified that a
-   Google front end takes `;` as a separator or a key in another letter case, and the strip
-   holds in each case. Each piece whose key is one of the four goes, and no other piece. So
+   Google front end reads a key in each of these forms and spellings, and the strip
+   holds in each case. Each piece whose key is one of these goes, and no other piece. So
    a value that holds a raw `;` and then one of these keys is cut there, with no message; a
    read that needs such a value encodes the `;`. Routes declaring `upstream_fields` (the two
    projected GKE cluster routes) also replace any caller-supplied `fields` or `$fields`
-   parameter (including UTF-8 BOM-prefixed spellings) with the route's partial-response mask
+   parameter (a key is read as for the strip) with the route's partial-response mask
    (`with_enforced_fields_query`) so oversized unprojected payloads such as `nodePools` stay
    under `API_RELAY_MAX_RESPONSE_BYTES`. Everything else in the query is
    forwarded byte-for-byte (`strip_credential_query_keys` splits and rejoins rather
@@ -223,8 +224,9 @@ Named constants, declared at the top of `credential_proxy.py` per the engineerin
 | `API_RELAY_DEADLINE_S`          | `120`         | A week of per-pod series for a large cluster at the API's maximum page size is the slowest read the table admits, and such a page takes tens of seconds to assemble                                                                                                                                                 |
 | `API_RELAY_MAX_RESPONSE_BYTES`  | `8 MiB`       | A full `timeSeries` page at the API's maximum `pageSize` is under 4 MiB                                                                                                                                                                                                                                             |
 | `API_RELAY_READ_CHUNK_BYTES`    | `64 KiB`      | The body is read in chunks up to the cap, so the cap bounds memory as well as the wire                                                                                                                                                                                                                              |
-| `API_RELAY_STRIPPED_QUERY_KEYS` | see above     | Credential substitution; `bearer_token` is the deprecated spelling                                                                                                                                                                                                                                                  |
-| `API_RELAY_FIELDS_QUERY_KEY`    | `fields`      | Google API partial-response parameter enforced upstream on projected routes (`API_RELAY_FIELDS_QUERY_KEYS` also strips `$fields`, `API_RELAY_QUERY_KEY_BOM` strips leading `\ufeff`, `API_RELAY_FIELDS_QUERY_SAFE_CHARS` preserves `, / ( )`)                                                                       |
+| `API_RELAY_STRIPPED_QUERY_KEYS` | see above     | Credential substitution; `bearer_token` is the deprecated spelling; each key is held bare and with a leading `$`                                                                                                                                                                                                    |
+| `API_RELAY_FIELDS_QUERY_KEY`    | `fields`      | Google API partial-response parameter enforced upstream on projected routes (`API_RELAY_FIELDS_QUERY_KEYS` also strips `$fields`, `API_RELAY_FIELDS_QUERY_SAFE_CHARS` preserves `, / ( )`)                                                                                                                          |
+| `API_RELAY_QUERY_KEY_BOM`       | U+FEFF        | The byte order mark that `api_relay_query_key` removes in front of a key                                                                                                                                                                                                                                            |
 | `API_RELAY_ACCEPT`              | see above     | The second of the two headers                                                                                                                                                                                                                                                                                       |
 | `API_RELAY_UPSTREAM_PORT`       | `443`         | TLS only; the host segment cannot carry a port                                                                                                                                                                                                                                                                      |
 | `API_RELAY_QUERY_SHAPE`         | URL query set | What the query may contain, checked before the policy so nothing the upstream request line cannot carry reaches `http.client`: RFC 3986's query characters plus `[` and `]`, per `http.client`'s own rule rather than the RFC's gen-delims split, because `match[]=` and `[5m]` are what the Prometheus routes take |
@@ -670,8 +672,9 @@ standing in for `monitoring.googleapis.com` and the real `GoogleApiRelay.fetch` 
   `cloud-platform` scope, refresh happens only when the credentials report invalid,
   construction imports nothing, and the upstream connection is TLS on 443 with the bounded
   connect.
-- `ApiRelayQueryStrippingTest`: the four credential keys are removed wherever they sit,
-  however the key is encoded, in any letter case and after a `;`; every other piece is
+- `ApiRelayQueryStrippingTest`: the four credential keys are removed wherever they sit, bare
+  and with a leading `$`, however the key is encoded, behind leading byte order marks, in any
+  letter case and after a `;`; every other piece is
   forwarded byte-for-byte, and a key that merely contains a stripped one stays. The
   conformance row
   `test_A3_the_relay_strip_reads_a_credential_key_in_each_form_the_profile_check_reads`
