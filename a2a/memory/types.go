@@ -527,7 +527,7 @@ type RecordMeta struct {
 	// refused, and only passing typed entries are tagged.
 	Sources RecordSources `json:"sources,omitempty" yaml:"sources,omitempty"`
 	// Intent and Phases are a plan's (plan.go). Both are decoded as written
-	// and checked by validatePlan, and are empty on every other record.
+	// and checked by validatePlan. No other record type reads them.
 	Intent any `json:"intent,omitempty" yaml:"intent,omitempty"`
 	Phases any `json:"phases,omitempty" yaml:"phases,omitempty"`
 }

@@ -151,8 +151,9 @@ func TestARecordWithoutPlanFieldsRendersWithoutThem(t *testing.T) {
 
 // A project repository's plans are indexed into the project bank beside its
 // records: a valid plan is kept, and an invalid plan, a non-plan file in the
-// plan directory and one that doesn't parse are each refused by id alone and
-// counted as dropped. Nothing reaches the shared bank.
+// plan directory, one that doesn't parse, a second file with a kept plan's id
+// and a valid plan written where decisions live are each refused by id alone
+// and counted as dropped. Nothing reaches the shared bank.
 func TestAProjectRepositorysPlansAreIndexedIntoTheProjectBank(t *testing.T) {
 	const repo = "acme/plans"
 	listProject(t, repo)
@@ -177,7 +178,10 @@ func TestAProjectRepositorysPlansAreIndexedIntoTheProjectBank(t *testing.T) {
 		t.Fatal(err)
 	}
 	invalid := strings.Replace(rowText("a gate kind outside the closed set"), "PLN-2026-014", "PLN-2026-015", 1)
+	// A second valid plan with the first one's id, later by path.
+	repeat := strings.Replace(rowText("the design's example"), "title: ", "title: Again ", 1)
 	files := map[string]string{
+		"knowledge/plans/PLN-2026-014.md":    repeat,
 		lesson.Path:                          string(lessonText),
 		"knowledge/plan/PLN-2026-014.md":     rowText("the design's example"),
 		"knowledge/plan/PLN-2026-015.md":     invalid,
@@ -215,7 +219,8 @@ func TestAProjectRepositorysPlansAreIndexedIntoTheProjectBank(t *testing.T) {
 		`id=DEC-2026-014 refusal="the record is not valid"`,
 		`id=PLN-2026-018 refusal="the record is not valid"`,
 		`id="" refusal="the record is not valid"`,
-		"dropped=4",
+		`id=PLN-2026-014 refusal="the plan id repeats an earlier file"`,
+		"dropped=5",
 	} {
 		if !strings.Contains(logs.String(), want) {
 			t.Errorf("log lacks %s:\n%s", want, logs.String())

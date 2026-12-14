@@ -807,8 +807,8 @@ PLAN_GATE_KINDS = (PLAN_GATE_PR_MERGED, PLAN_GATE_ISSUE_CLOSED, PLAN_GATE_RECORD
 PLAN_MAX_PHASES = 6
 PLAN_MAX_GATE_ITEMS = 8
 PLAN_MAX_QUIET_DAYS = 365
-_PLAN_ID_RE = re.compile(r"PLN-\d{4}-\d{3,}")
-_RECORD_ID_RE = re.compile(r"(DEC|LES)-\d{4}-\d{3,}")
+_PLAN_ID_RE = re.compile(r"PLN-[0-9]{4}-[0-9]{3,}")
+_RECORD_ID_RE = re.compile(r"(DEC|LES)-[0-9]{4}-[0-9]{3,}")
 _PLAN_PHASE_KEYS = frozenset({"name", "approved", "gate"})
 _PLAN_GATE_KEYS = frozenset({"kind", "ref", "days", "cites"})
 
@@ -860,7 +860,10 @@ def validate_plan(rec: Record, project: bool) -> List[str]:
     meta = rec.meta
     if not _PLAN_ID_RE.fullmatch(rec.id):
         errs.append("id must look like PLN-2026-001")
-    status = str(meta.get("status") or STATUS_ACTIVE)
+    # As the curator reads it: absent, null or empty is active, and a value
+    # that isn't text is no status a plan takes (Go decodes false as "false").
+    raw_status = meta.get("status")
+    status = STATUS_ACTIVE if raw_status in (None, "") else (raw_status if isinstance(raw_status, str) else "")
     if status not in PLAN_STATUSES:
         errs.append(f"a plan's status must be one of {PLAN_STATUSES}")
     # The curator decodes title as text, so a number or a bool counts as one.

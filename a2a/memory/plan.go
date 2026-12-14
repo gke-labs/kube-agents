@@ -250,6 +250,7 @@ func LoadPlanRecords(repoDir string) ([]Record, int, error) {
 			out = append(out, rec)
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Meta.ID < out[j].Meta.ID })
+	// By path, so which of two files with one id comes first is fixed.
+	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
 	return out, unparsed, nil
 }
