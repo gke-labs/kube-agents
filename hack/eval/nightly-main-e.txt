@@ -26,6 +26,3 @@ obtainability-prestop-outlives-grace-period
 # Added with the case (#3476), priced at the 900s drift band: the shortest
 # chain then.
 gitops-drift-client-side-apply-triage
-# Added with the case (#9093), priced at the 900s drift band: the shortest
-# chain then (main-e 10200s against main-b and main-d 10400s, main-c 11100s).
-gitops-drift-ambiguous-manager-triage
