@@ -23692,6 +23692,9 @@ RECORD_ITEM_PARTS = {
 }
 # The scope-entry lists a second `record --scope` for the same cluster extends.
 RECORD_SCOPE_LISTS = ("checks_run", "checks_not_applicable")
+# The parts whose entries name a cluster, which validation holds to the
+# record's scope entry.
+RECORD_BOUND_PARTS = ("findings", "declared", "resolved_because")
 # Beside the assembled document: its sha256, which `fill` keeps current and
 # `finish --assembled` checks.
 ASSEMBLED_SUFFIX = ".assembled"
@@ -23918,6 +23921,10 @@ def assemble_document(
             names = _record_clusters(record)
             if len(names) != 1:
                 record, reason = None, f"the record names {len(names)} clusters, not the one its child was delegated"
+            elif not record["clusters"] and any(record[part] for part in RECORD_BOUND_PARTS):
+                # Validation binds these to the record's scope entry; a record
+                # with none could name any cluster in them.
+                record, reason = None, "the record skips its cluster but carries findings, declared or resolved entries"
             elif names[0] not in expected:
                 record, reason = None, f"the record names {names[0][:80]!r}, which was not delegated"
         if record is None:
