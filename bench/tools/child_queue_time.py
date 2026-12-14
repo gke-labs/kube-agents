@@ -72,7 +72,7 @@ MSG_CONFIRMED = "task confirmed to a worker"
 MSG_HEALTH = "dispatcher health"
 KIND_CHILD = "child"
 # The dispatcher's admission refusals (a2a/dispatch/dispatcher.go, admit).
-CAP_REASONS = ("profile concurrency", "install ceiling", "the free slots are reserved for other kinds")
+CAP_REASONS = ("profile concurrency", "the script share", "install ceiling", "the free slots are reserved for other kinds")
 # A child that waited longer than this is counted on its own.
 LONG_WAIT_SECONDS = 600.0
 # A top-level task that waited longer than this from ingress to confirm counts as delayed.

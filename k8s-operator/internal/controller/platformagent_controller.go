@@ -586,6 +586,9 @@ const (
 	// ServiceAccount the operator creates for another workload. See
 	// ReservedServiceAccountOverride.
 	reasonReservedServiceAccount = "ReservedServiceAccountName"
+	// reasonRestrictedServiceAccount: spec.security.serviceAccountName is a
+	// name the broker may not run as. See RestrictedServiceAccountOverride.
+	reasonRestrictedServiceAccount = "RestrictedServiceAccountName"
 )
 
 var (
@@ -1432,11 +1435,16 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// Identity annotation. The webhook refuses it at admission, but the chart
 	// ships the webhook off and it fails open, so this is the check that holds.
 	// The same rescue as the volume refusal below: keep the guardrails, render
-	// no workload.
-	if msg := ReservedServiceAccountOverride(instance); msg != "" {
+	// no workload. A restricted name (RestrictedServiceAccountName) is refused
+	// the same way, under its own reason.
+	saReason, msg := reasonReservedServiceAccount, ReservedServiceAccountOverride(instance)
+	if msg == "" {
+		saReason, msg = reasonRestrictedServiceAccount, RestrictedServiceAccountOverride(instance)
+	}
+	if msg != "" {
 		log.Info(msg)
 		guardrailErr := r.reconcileAgentNetworkGuardrails(ctx, instance)
-		if statusErr := r.updateStatusDegraded(ctx, instance, reasonReservedServiceAccount, msg, brokerNotReconciled); statusErr != nil {
+		if statusErr := r.updateStatusDegraded(ctx, instance, saReason, msg, brokerNotReconciled); statusErr != nil {
 			return ctrl.Result{}, statusErr
 		}
 		if guardrailErr != nil {
@@ -6641,7 +6649,9 @@ func setHomeChannelUnsetCondition(agent *agentv1alpha1.PlatformAgent, msg string
 // entries the render strips: HostPathVolumeDropped whenever a hostPath volume
 // is among them, WatcherTokenVolumeDropped when a watcher-token volume or
 // mount is and no hostPath is, A2ACABundleEntryDropped when entries
-// shadowing the bus CA bundle are among them, ManagedClaimEntryDropped
+// shadowing the bus CA bundle are among them, InferenceKeySourceDropped
+// when volumes sourcing an inference key Secret are and none of those is,
+// ManagedClaimEntryDropped
 // when entries naming a managed claim are and none of those is,
 // OperatorVolumeEntryDropped when the entries gatewayVolumeDroppedEntries
 // names are, StorageEntryDropped when storages are and none of those is,
@@ -6655,6 +6665,9 @@ func volumesDroppedReason(agent *agentv1alpha1.PlatformAgent, pv pluginVolumes) 
 	}
 	if len(caBundleDroppedEntries(agent)) > 0 {
 		return caBundleDroppedReason
+	}
+	if len(inferenceKeySourceDroppedEntries(agent)) > 0 {
+		return inferenceKeySourceDroppedReason
 	}
 	if len(managedClaimDroppedEntries(agent)) > 0 {
 		return managedClaimDroppedReason
@@ -6838,6 +6851,9 @@ func hostPathDroppedMessage(agent *agentv1alpha1.PlatformAgent, oldPods oldPodsP
 	}
 	if entries := caBundleDroppedEntries(agent); len(entries) > 0 {
 		parts = append(parts, fmt.Sprintf(caBundleDroppedMessageFormat, hostPathDroppedEntryList(entries)))
+	}
+	if entries := inferenceKeySourceDroppedEntries(agent); len(entries) > 0 {
+		parts = append(parts, fmt.Sprintf(inferenceKeySourceDroppedMessageFormat, hostPathDroppedEntryList(entries)))
 	}
 	if entries := gatewayVolumeDroppedEntries(agent); len(entries) > 0 {
 		parts = append(parts, fmt.Sprintf(gatewayVolumeDroppedMessageFormat, hostPathDroppedEntryList(entries)))
@@ -7489,10 +7505,10 @@ func requestedRuntimeClasses(agent *agentv1alpha1.PlatformAgent) []string {
 type workloadRenderState int
 
 const (
-	// brokerNotReconciled is the four refusals above reconcileCredentialProxy,
+	// brokerNotReconciled is the refusals above reconcileCredentialProxy,
 	// which return with the broker and its exec tier untouched:
-	// ReservedServiceAccountName, ForbiddenVolumeMount,
-	// ShellSandboxCannotBeDisabled, RuntimeClassNotFound.
+	// ReservedServiceAccountName, RestrictedServiceAccountName, ForbiddenVolumeMount,
+	// ShellSandboxCannotBeDisabled, RuntimeClassNotFound, UniverseDomainMismatch.
 	brokerNotReconciled workloadRenderState = iota
 	// workloadNotRendered is the refusals between the broker's reconcile and
 	// the render, which return with the workload untouched:
@@ -7622,7 +7638,7 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	}
 	// DataVolumeNotExpanded rides along on every park, rendered or not:
 	// reconcilePVC grows the agent's claim before every refusal but the
-	// reserved-ServiceAccount one, and on that one the record is the previous
+	// reserved- and restricted-ServiceAccount ones, and on those the record is the previous
 	// pass's, which still describes the claims. An unknown state (no claim
 	// read by this process yet) leaves the condition as it stands.
 	dataVolumeMsg, dataVolumeKnown := r.dataVolumeExpansionMessage(agent)
@@ -7700,6 +7716,14 @@ const conditionReasonIntegrationWarning = "IntegrationWarning"
 func (r *PlatformAgentReconciler) recordIntegrationWarnings(agent *agentv1alpha1.PlatformAgent) {
 	if agent.Spec.Integration == nil {
 		return
+	}
+	// An external MCP server item that the operator does not give to the
+	// broker: an item that the Go list does not know, or one whose
+	// credentialsRef names a Secret with a name form of the operator's
+	// credential Secrets or the Secret of a forge's credentialsRef, which only
+	// the webhook refuses at admission.
+	for _, warning := range agent.Spec.Integration.ExternalMCPServerWarnings() {
+		r.recordEvent(agent, corev1.EventTypeWarning, conditionReasonIntegrationWarning, warning)
 	}
 	resolved, err := agent.Spec.Integration.ResolveGit()
 	if err != nil {

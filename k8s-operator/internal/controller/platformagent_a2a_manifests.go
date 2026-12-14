@@ -2015,7 +2015,15 @@ func a2aTeamsHomeConversation(agent *agentv1alpha1.PlatformAgent) string {
 	if agent.Spec.Integration == nil || agent.Spec.Integration.Teams == nil {
 		return ""
 	}
-	home := strings.TrimSpace(agent.Spec.Integration.Teams.HomeChannel)
+	return teamsConversationID(agent.Spec.Integration.Teams.HomeChannel)
+}
+
+// teamsConversationID is s trimmed when it is a Teams conversation id by the
+// gateway's rule for a home channel (one token, no whitespace inside, in one
+// of the two shapes Teams issues, no thread suffix), and "" otherwise. The
+// same rule reads teams.homeChannel and a schedule's Teams destination.
+func teamsConversationID(s string) string {
+	home := strings.TrimSpace(s)
 	if home == "" || strings.ContainsAny(home, a2aTeamsHomeRefused) || strings.Contains(strings.ToLower(home), a2aTeamsHomeThreadToken) || strings.IndexFunc(home, unicode.IsSpace) >= 0 {
 		return ""
 	}
@@ -9462,7 +9470,7 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 		buildHomeChannelProjection(agent, state.homeRecord),
 		// The schedule destinations table, which no Role names
 		// (platformagent_schedule_destinations.go).
-		buildScheduleDestinations(agent),
+		buildScheduleDestinations(agent, r.shippedBuiltinRows(agent)),
 	} {
 		if err := ctrl.SetControllerReference(agent, obj, r.Scheme); err != nil {
 			return state, err
