@@ -32,6 +32,7 @@ import fnmatch
 import hashlib
 import json
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -818,7 +819,8 @@ def _plan_whole_number_in(value: Any, lo: int, hi: int) -> bool:
     as the curator's JSON decode never reads one as one."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return False
-    return float(value).is_integer() and lo <= value <= hi
+    # The range first: float() of an int past about 1.8e308 raises.
+    return lo <= value <= hi and float(value).is_integer()
 
 
 def _plan_gate_refusals(at: str, item: Any) -> List[str]:
@@ -1052,6 +1054,9 @@ def _plan_record_dirs(repo: Path) -> List[str]:
             loaded = None
         if isinstance(loaded, dict) and isinstance(loaded.get("paths"), list):
             for raw_p in loaded["paths"]:
+                # In intentRoots' order: trim, then the ".." guard and the
+                # leaf strip on that raw string; only the joined directory
+                # is cleaned below, as filepath.Join cleans it.
                 clean = str(raw_p or "").strip().strip("/")
                 if clean and clean != "." and ".." not in clean and clean not in roots:
                     roots.append(clean)
@@ -1063,8 +1068,11 @@ def _plan_record_dirs(repo: Path) -> List[str]:
                 base = base[: -len(leaf)]
                 break
         for leaf in ("plan", "plans"):
-            cand = f"{base}/{leaf}" if base else leaf
-            if cand not in dirs:
+            # One root spelled two ways (./knowledge, knowledge) is read once.
+            cand = posixpath.normpath(f"{base}/{leaf}")
+            # Left out with a dot-led segment, as the curator leaves it out
+            # (the verified snapshot keeps .repos and .staging there).
+            if cand not in dirs and not any(seg.startswith(".") for seg in cand.split("/")):
                 dirs.append(cand)
     return dirs
 
@@ -1074,6 +1082,7 @@ def load_plan_records(repo: Path) -> List[Record]:
     parse is kept with its parse error, and one whose type isn't plan is kept
     as it is; cmd_validate refuses both."""
     out = []
+    seen = set()
     for d in _plan_record_dirs(repo):
         base = repo / d
         if not base.is_dir():
@@ -1082,10 +1091,16 @@ def load_plan_records(repo: Path) -> List[Record]:
             if p.name.lower() in SKIP_FILENAMES:
                 continue
             rel = str(p.relative_to(repo))
+            if rel in seen:
+                continue
+            seen.add(rel)
             try:
                 out.append(parse_record(p.read_text(encoding="utf-8", errors="replace"), rel))
             except (ValueError, yaml.YAMLError) as exc:
                 out.append(Record(path=rel, meta={"_parse_error": str(exc)}, body=""))
+    # By path, as the curator sorts them, so the first of two files with one
+    # id is the same file in both.
+    out.sort(key=lambda r: r.path)
     return out
 
 

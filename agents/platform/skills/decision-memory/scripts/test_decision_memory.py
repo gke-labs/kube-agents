@@ -2413,6 +2413,54 @@ class TestPlanRecordsMatchTheSharedRows(unittest.TestCase):
             self.assertEqual(dm.load_records(Path(tmp)), [])
             self.assertEqual(dm.load_plan_records(Path(tmp)), [])
 
+    def test_one_root_spelled_two_ways_reads_each_plan_once(self):
+        # ./knowledge, knowledge and knowledge// are one directory to the
+        # curator (filepath.Join cleans them), so validate reads each plan
+        # once and reports no duplicate id.
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / ".kube-agents").mkdir()
+            (Path(tmp) / ".kube-agents" / "intent.yaml").write_text(
+                "paths: [./knowledge, knowledge, knowledge//]\n", encoding="utf-8")
+            plan_dir = Path(tmp) / "knowledge" / "plan"
+            plan_dir.mkdir(parents=True)
+            (plan_dir / "PLN-2026-014.md").write_text(self._rows()[0]["text"], encoding="utf-8")
+            self.assertEqual(dm._plan_record_dirs(Path(tmp)), ["knowledge/plan", "knowledge/plans"])
+            self.assertEqual([r.path for r in dm.load_plan_records(Path(tmp))], ["knowledge/plan/PLN-2026-014.md"])
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = dm.main(["--repo", tmp, "validate", "--project"])
+            out = json.loads(buf.getvalue())
+            self.assertEqual((rc, out["records"]), (0, 1), out)
+
+    def test_plan_record_dirs_match_the_shared_rows(self):
+        # tests/data/plan_record_dirs.json, which the curator's planRecordDirs
+        # runs too (plan_test.go), so validate checks the directories the
+        # curator indexes for every intent.yaml spelling.
+        table = Path(__file__).resolve().parents[5] / "tests" / "data" / "plan_record_dirs.json"
+        rows = json.loads(table.read_text(encoding="utf-8"))["cases"]
+        self.assertGreaterEqual(len(rows), 10)
+        for row in rows:
+            with self.subTest(row["name"]), tempfile.TemporaryDirectory() as tmp:
+                if row["intent"] is not None:
+                    (Path(tmp) / ".kube-agents").mkdir()
+                    (Path(tmp) / ".kube-agents" / "intent.yaml").write_text(row["intent"], encoding="utf-8")
+                self.assertEqual(dm._plan_record_dirs(Path(tmp)), row["dirs"])
+
+    def test_a_huge_quiet_for_days_is_refused_not_a_crash(self):
+        # An unquoted integer past float's range reads as a Python int;
+        # validate reports it as out of range instead of raising.
+        text = self._rows()[0]["text"].replace("days: 7", "days: " + "9" * 400, 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            plan_dir = Path(tmp) / "knowledge" / "plan"
+            plan_dir.mkdir(parents=True)
+            (plan_dir / "PLN-2026-014.md").write_text(text, encoding="utf-8")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = dm.main(["--repo", tmp, "validate", "--project"])
+            out = buf.getvalue()
+            self.assertEqual(rc, 1, out)
+            self.assertIn("whole number from 1 to 365", out)
+
     def test_an_intent_yaml_root_moves_the_plan_directory(self):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / ".kube-agents").mkdir()
