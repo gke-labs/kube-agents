@@ -26,6 +26,7 @@ button. The shared cases in ``tests/conformance/chat/`` are the contract;
 
 from __future__ import annotations
 
+import bisect
 import re
 import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
@@ -69,7 +70,48 @@ TOKEN = re.compile(r"[a-z0-9-]{1,16}")
 LABEL_URL = re.compile(r"https?://[^\t\n\f\r /?#&<>|'\")]*", re.IGNORECASE)
 LABEL_MARKS = frozenset("*_`")
 LABEL_HOST_TRAILING = ".,;!"
+#: The category a button's text and reply may not hold (``chatmsg.ButtonText``).
 FORMAT_CATEGORY = "Cf"
+#: The characters the validator drops from a label before reading it for a URL
+#: (``chattext.LabelIgnorable``): the format characters and the other
+#: Default_Ignorable_Code_Points, less the Hangul fillers, as inclusive ranges.
+#: Copied from ``a2a/lib/chattext/testdata/label-ignorable-ranges.json``, which a
+#: Go test keeps current; ``test_chat_message.py`` checks this copy against it, so
+#: the two can't drift with a Unicode upgrade (#9316). Python's own ``unicodedata``
+#: has no Default_Ignorable property and may carry another Unicode version.
+LABEL_IGNORABLE_RANGES: tuple[tuple[int, int], ...] = (
+    (0x00AD, 0x00AD),
+    (0x034F, 0x034F),
+    (0x0600, 0x0605),
+    (0x061C, 0x061C),
+    (0x06DD, 0x06DD),
+    (0x070F, 0x070F),
+    (0x0890, 0x0891),
+    (0x08E2, 0x08E2),
+    (0x17B4, 0x17B5),
+    (0x180B, 0x180F),
+    (0x200B, 0x200F),
+    (0x202A, 0x202E),
+    (0x2060, 0x206F),
+    (0xFE00, 0xFE0F),
+    (0xFEFF, 0xFEFF),
+    (0xFFF0, 0xFFFB),
+    (0x110BD, 0x110BD),
+    (0x110CD, 0x110CD),
+    (0x13430, 0x1343F),
+    (0x1BCA0, 0x1BCA3),
+    (0x1D173, 0x1D17A),
+    (0xE0000, 0xE0FFF),
+)
+LABEL_IGNORABLE_STARTS = tuple(start for start, _ in LABEL_IGNORABLE_RANGES)
+#: The Hangul fillers, which browsers draw as a blank: a label holding one
+#: beside "http" misnames its destination (``chattext.unsafeClaim``).
+HANGUL_FILLERS = frozenset("\u115f\u1160\u3164\uffa0")
+#: The bidirectional controls that reorder runs of text: a label holding one
+#: misnames its destination whatever else it holds (``chattext.unsafeClaim``).
+BIDI_REORDERS = frozenset("\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
+#: The implicit direction marks, honest in right-to-left prose: only beside a URL's marks.
+BIDI_MARKS = frozenset("\u061c\u200e\u200f")
 
 #: ``slack_presenter.arrival_reaction``'s emoji names, as ``mark.ask`` tokens.
 ASK_BY_REACTION = {
@@ -243,6 +285,12 @@ def _choice(label: str, reply: str = "", primary: bool = False, next_step: bool 
     return choice
 
 
+def _label_ignorable(c: str) -> bool:
+    """Whether the validator drops ``c`` from a label before reading it (``LABEL_IGNORABLE_RANGES``)."""
+    i = bisect.bisect_right(LABEL_IGNORABLE_STARTS, ord(c)) - 1
+    return i >= 0 and ord(c) <= LABEL_IGNORABLE_RANGES[i][1]
+
+
 def _label_misnames_host(label: str, url: str) -> bool:
     """Whether ``label`` carries a URL whose host is not ``url``'s, which the validator refuses.
 
@@ -250,7 +298,12 @@ def _label_misnames_host(label: str, url: str) -> bool:
     host or carries userinfo misnames, so a link kept here is never the one that
     drops the message.
     """
-    rendered = "".join(c for c in label if c not in LABEL_MARKS and unicodedata.category(c) != FORMAT_CATEGORY)
+    rendered = "".join(c for c in label if c not in LABEL_MARKS and not _label_ignorable(c))
+    if BIDI_REORDERS.intersection(label):
+        return True
+    lowered = rendered.lower()
+    if (HANGUL_FILLERS | BIDI_MARKS).intersection(label) and ("http" in lowered or "ptth" in lowered or "//" in lowered):
+        return True
     claims = LABEL_URL.findall(rendered)
     if not claims:
         return False
@@ -561,20 +614,20 @@ def _evidence(url: str, number: str, line: str) -> str:
     return _presenter._clip(_line(shortened), _moments.EVIDENCE_MAX)
 
 
-def pr_message(url: str, repo: str, number: str, line: str, state: str = "") -> dict:
+def pr_message(url: str, repo: str, number: str, line: str, state: str = "", draft: bool = False) -> dict:
     """:func:`slack_moments.pr_opened`'s card: the headline, the worker's line, Open PR (Open MR) primary."""
     _, _, _, open_label, files_path = _pr_layout(url)
     return message(
-        headline=_moments.pr_headline(url, repo, number, state=state),
+        headline=_moments.pr_headline(url, repo, number, state=state, draft=draft),
         note=_evidence(url, number, line),
         tone=TONE_SUCCESS,
         links=_links([(open_label, url), (_moments.FILES_CHANGED, url + files_path)], primary_first=True),
     )
 
 
-def pr_text(url: str, repo: str, number: str, line: str, state: str = "") -> str:
+def pr_text(url: str, repo: str, number: str, line: str, state: str = "", draft: bool = False) -> str:
     """The PR card's fallback: the headline, the worker's line, the url."""
-    headline = _moments.pr_headline(url, repo, number, state=state)
+    headline = _moments.pr_headline(url, repo, number, state=state, draft=draft)
     return "\n".join(part for part in (headline, line.strip(), url) if part)
 
 

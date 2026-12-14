@@ -158,6 +158,10 @@ def offer(
         )
     except NoOffer as exc:
         return {"action": "none", "reason": str(exc)}
+    except post_merge_stepdown.DraftRefused as exc:
+        # The broker's draft-mode refusal, which repeats on every run. Not the race below: a
+        # pull request on the branch now is the one this very create opened, ready for review.
+        return {"action": "none", "reason": str(exc)}
     except Exception:
         # Another run may have opened it between the check and now.
         if post_merge_stepdown._existing_proposal(forge, branch):
@@ -194,6 +198,11 @@ def _finish(forge: Forge, number: int, existing: dict, fix_url: str, name: str, 
     if not viewer:
         # Without it neither the draft's author nor the marker can be told from someone else's.
         return {"action": "retry", "reason": "the forge did not say who this install is", "offer": url}
+    if post_merge_stepdown.open_not_a_draft(existing):
+        # The offer is a draft, and its comment says so. One open and ready for review is a draft a
+        # person has since marked ready, or one the forge opened ready for review although a draft was asked for.
+        return {"action": "none", "reason": "the pull request on the offer's branch is not a draft; not offering it as one",
+                "offer": url}
     body = str(existing.get("body") or "").rstrip().splitlines()
     # The whole last line, so the offer made on .../pull/12 is not finished on .../pull/123.
     if existing.get("state") != "open" or not body or body[-1].strip() != f"{OFFERED_ON}{fix_url}":

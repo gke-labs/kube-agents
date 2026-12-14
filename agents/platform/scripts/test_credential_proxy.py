@@ -9856,17 +9856,20 @@ class _CredentialedUnixServer(unittest.TestCase):
         return None
 
     def _join_handlers(self):
-        """Wait for the server's handler threads; fail naming any still running.
+        """Wait for the server's handler and refusal threads; fail naming any still running.
 
         server_close does not join daemon handlers, and one stalled past the
         test would write its "thread cap released" line during a later test,
-        under the interval that test patched and into its capture. Runs after
-        the connections are closed and the accept loop has stopped. A running
-        handler's Thread still holds its target; Thread.run drops it on return.
+        under the interval that test patched and into its capture; a parked
+        refusal drain left running competes with the next test's threads. Runs
+        after the connections are closed and the accept loop has stopped. A
+        running thread's Thread still holds its target; Thread.run drops it on
+        return.
         """
+        targets = (self.server.process_request_thread, self.server._deliver_refusal)
         handlers = [
             thread for thread in threading.enumerate()
-            if getattr(thread, "_target", None) == self.server.process_request_thread
+            if getattr(thread, "_target", None) in targets
         ]
         deadline = time.monotonic() + _CLOSE_WAIT_SECONDS
         for thread in handlers:
@@ -10321,7 +10324,15 @@ class KeepAliveTest(_CredentialedUnixServer):
         with mock.patch.object(credential_proxy, "KEEPALIVE_IDLE_SECONDS", _SHORT_IDLE_SECONDS):
             for shape, sent_whole, dripped, named in shapes:
                 with self.subTest(shape=shape):
+                    # Waited for, not timed: with no whole-request window the
+                    # per-read timeout never trips on the drip, and the
+                    # connection is held until the drip ends, so half the
+                    # drip's length tells the window from its absence, and a
+                    # loaded runner can't reach it by stalling (#9467).
+                    close_bound = len(dripped) * _DRIP_INTERVAL_SECONDS / 2
+                    self.assertGreater(close_bound, 5 * _SHORT_IDLE_SECONDS, "the drip must far outlast the window")
                     sock = self.connect()
+                    sock.settimeout(close_bound)
                     stop = threading.Event()
                     self.addCleanup(stop.set)
                     with self.assertLogs(credential_proxy.LOGGER, level="DEBUG") as logs:
@@ -10329,8 +10340,11 @@ class KeepAliveTest(_CredentialedUnixServer):
                             sock.sendall(sent_whole)
                         _drip(sock, dripped, stop)
                         started = time.monotonic()
-                        self.assertTrue(self.closed_by_server(sock), "the dripping connection was not closed")
-                        self.assertLess(time.monotonic() - started, _CLOSE_WAIT_SECONDS)
+                        try:
+                            self.assertTrue(self.closed_by_server(sock), "the dripping connection was not closed")
+                        except TimeoutError:
+                            self.fail(f"the dripping connection was still open after {close_bound}s: no window ended it")
+                        self.assertLess(time.monotonic() - started, close_bound)
                         stop.set()
                         time.sleep(_RESET_SETTLE_SECONDS)  # the handler thread logs after the close
                     stalled = [line for line in logs.output if "request stalled" in line]
@@ -10459,6 +10473,17 @@ class ThreadCapTest(_CredentialedUnixServer):
         self.assertTrue(slots.acquire(timeout=_CLOSE_WAIT_SECONDS), f"no slot was given back within {_CLOSE_WAIT_SECONDS}s")
         slots.release()
 
+    def _wait_for_cap_held(self):
+        """Wait until _SMALL_THREAD_CAP handler threads are running; fail at _CLOSE_WAIT_SECONDS."""
+        _wait_until(
+            self,
+            lambda: sum(
+                1 for thread in threading.enumerate()
+                if getattr(thread, "_target", None) == self.server.process_request_thread
+            ) == _SMALL_THREAD_CAP,
+            lambda: f"{_SMALL_THREAD_CAP} handler threads were not running within {_CLOSE_WAIT_SECONDS}s",
+        )
+
     def test_the_connection_past_the_cap_reads_503_and_eof_while_health_answers(self):
         self._burst_is_one_line_and_a_quiet_interval_ends_the_episode()
 
@@ -10494,7 +10519,7 @@ class ThreadCapTest(_CredentialedUnixServer):
         # Four handlers blocked: each holds its thread waiting for a request
         # line that never comes.
         holders = [self.connect() for _ in range(_SMALL_THREAD_CAP)]
-        time.sleep(_RESET_SETTLE_SECONDS)
+        self._wait_for_cap_held()
         # A burst inside one interval is one line; then, with the interval
         # shortened, a holder closing after a quiet interval ends the episode.
         with mock.patch.object(credential_proxy, "THREAD_CAP_LOG_INTERVAL_SECONDS", _CLOSE_WAIT_SECONDS):
@@ -10539,7 +10564,7 @@ class ThreadCapTest(_CredentialedUnixServer):
 
     def test_a_refused_peer_that_holds_its_connection_does_not_hold_the_accept_loop(self):
         holders = [self.connect() for _ in range(_SMALL_THREAD_CAP)]
-        time.sleep(_RESET_SETTLE_SECONDS)
+        self._wait_for_cap_held()
         with mock.patch.object(credential_proxy, "THREAD_CAP_REFUSAL_SECONDS", _LONG_REFUSAL_DRAIN_SECONDS):
             # Refused peers that read their answer and neither close nor send:
             # each drain is parked for longer than any read below may wait.
@@ -10559,7 +10584,7 @@ class ThreadCapTest(_CredentialedUnixServer):
             served.close()
             self._wait_for_a_free_slot(self.server._cap_slots)
             holders[0] = self.connect()  # the slot is held again
-            time.sleep(_RESET_SETTLE_SECONDS)
+            self._wait_for_cap_held()
             # Past THREAD_CAP_REFUSAL_THREADS parked drains, a refused
             # connection is closed at once and unanswered rather than queued
             # behind a peer that will not close; reading it is EOF or a reset.
@@ -10679,7 +10704,7 @@ class ThreadCapTest(_CredentialedUnixServer):
         # Every slot is still there: a full cap of holders is admitted, and
         # the last of them is served rather than refused.
         holders = [self.connect() for _ in range(_SMALL_THREAD_CAP)]
-        time.sleep(_RESET_SETTLE_SECONDS)
+        self._wait_for_cap_held()
         self.send(holders[-1], "GET", "/healthz")
         self.assertEqual(200, self.response(holders[-1])[0])
         self.assertEqual(503, self._refused()[0])

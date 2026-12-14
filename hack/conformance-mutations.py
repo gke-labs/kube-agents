@@ -559,6 +559,41 @@ MUTATIONS: list[Mutation] = [
         "caller with no task, so a stale credential degrades instead of failing",
     ),
     Mutation(
+        "A3-unattended-permit-on-a-label-text-forge",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if forge.text_sets_labels is not False:\n", "    if False:\n"),
+        "test_A3_the_forge_rule_refuses_the_unattended_write_permit_where_text_can_set_a_label",
+        "drop the label question from the forge rule of the unattended permit, "
+        "as a rule would that takes each adapter of the image for the same kind "
+        "of forge",
+    ),
+    Mutation(
+        "A3-unattended-permit-with-a-label-answer-that-is-no-plain-no",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if forge.text_sets_labels is not False:\n", "    if forge.text_sets_labels:\n"),
+        "test_A3_the_forge_rule_refuses_the_unattended_write_permit_where_text_can_set_a_label",
+        "read the label answer of a forge for its truth, the usual form of such "
+        "a test. An adapter whose answer is absent or empty then passes as one "
+        "that says no",
+    ),
+    Mutation(
+        "A3-unattended-permit-for-an-unknown-forge-kind",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if type(forge) not in providers.AVAILABLE:\n", "    if False:\n"),
+        "test_A3_the_forge_rule_refuses_the_unattended_write_permit_for_a_forge_kind_it_does_not_know",
+        "leave the kind of the forge to the label question alone. A stub for a "
+        "host with no credential has the base class's answer to it, and passes",
+    ),
+    Mutation(
+        "A3-unattended-permit-for-a-subclass-of-a-known-forge",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if type(forge) not in providers.AVAILABLE:\n", "    if not isinstance(forge, providers.AVAILABLE):\n"),
+        "test_A3_the_forge_rule_refuses_the_unattended_write_permit_for_a_forge_kind_it_does_not_know",
+        "test the forge with isinstance, the usual form of a class test. A "
+        "subclass of an adapter then counts as the adapter, with its own answer "
+        "to the label question",
+    ),
+    Mutation(
         "A3-task-credential-key-untrusted",
         "agents/platform/scripts/task_credential.py",
         ("    public = keys.get(issuer)\n",
@@ -1353,12 +1388,137 @@ MUTATIONS: list[Mutation] = [
         "project answer the curator sends, the gateway's included",
     ),
     Mutation(
+        "A3-gateway-asks-with-no-planner",
+        "k8s-operator/internal/controller/platformagent_a2a_identities.go",
+        ("if gatewayAsksProjectMemory(agent) {", "if a2aCuratorEnabled() {"),
+        "test_A3_only_the_gateway_asks_the_project_query_for_the_named_planner",
+        "render the gateway's project query grant whenever the curator runs -- "
+        "harmless-looking, and the gate on a named planner is gone from the bus",
+    ),
+    Mutation(
+        "A3-project-recall-folds-case",
+        "a2a/gateway/project_recall.go",
+        ("\tcase profile != planner:\n", "\tcase !strings.EqualFold(profile, planner):\n"),
+        "test_A3_only_the_gateway_asks_the_project_query_for_the_named_planner",
+        "compare the planner's name case-insensitively -- a second profile "
+        "differing only in case reads the planner's records",
+    ),
+    Mutation(
+        "A3-project-record-no-source-passes",
+        "a2a/gateway/project_recall.go",
+        ("if sources == nil || len(*sources) == 0 {\n\t\treturn memory.SourceRefusalNone",
+         "if sources == nil || len(*sources) == 0 {\n\t\treturn \"\""),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "let a record with no source through -- nothing then says the asker could see it",
+    ),
+    Mutation(
+        "A3-project-source-any-repository",
+        "a2a/gateway/project_recall.go",
+        ('\t\treturn projectSourceRepoNotListed\n', '\t\treturn ""\n'),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "accept a pr or issue on any repository once both lists are read -- a "
+        "record built from an unlisted repository's history reaches the planner",
+    ),
+    Mutation(
+        "A3-project-source-managed-list-ignored",
+        "a2a/gateway/project_recall.go",
+        ("(a.managedOK && slices.Contains(a.managed, key) || a.projectOK", "(a.projectOK"),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "check a cited repository against the project list alone, since the "
+        "records come from there -- a record citing a managed repository's "
+        "pull request is then dropped",
+    ),
+    Mutation(
+        "A3-project-source-unreadable-list-passes",
+        "a2a/gateway/project_recall.go",
+        ('\t\t\treturn projectSourceRepoListUnreadable\n', '\t\t\treturn ""\n'),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "let a source through when a list can't be read, since the other list "
+        "was checked -- the unread list might not have named it",
+    ),
+    Mutation(
+        "A3-project-source-unreadable-project-list-trusted",
+        "a2a/gateway/project_recall.go",
+        ("a.projectOK && slices.Contains(a.project, key)", "slices.Contains(a.project, key)"),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "check the project list's entries without asking whether it was read "
+        "-- the asker's list then speaks for a list that failed to load",
+    ),
+    Mutation(
+        "A3-project-source-project-list-not-mounted",
+        "k8s-operator/internal/controller/project_planner.go",
+        ("\t\t\t\t{Key: gitopsStateProjectReposKey, Path: gitopsStateProjectReposKey},\n", ""),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "mount the managed list alone, as before -- a record citing its own "
+        "project repository is then never attached",
+    ),
+    Mutation(
+        "A3-project-incident-outside-the-grant",
+        "a2a/gateway/project_recall.go",
+        ("return verdict(t) == nil && g.parentScopeHolds(taskScope, t.scope()) && g.checkPinnedTiers(profile, &t, tier) == nil",
+         "return verdict(t) == nil && g.checkPinnedTiers(profile, &t, tier) == nil"),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "check an incident's cluster against the install's scope alone -- a task "
+        "granted one cluster reads incidents from every cluster",
+    ),
+    Mutation(
+        "A3-project-incident-ignores-the-tier",
+        "a2a/gateway/project_recall.go",
+        ("return verdict(t) == nil && g.parentScopeHolds(taskScope, t.scope()) && g.checkPinnedTiers(profile, &t, tier) == nil",
+         "return verdict(t) == nil && g.parentScopeHolds(taskScope, t.scope())"),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "drop the pinned-tier check -- a task at a tier a cluster's pinned "
+        "profile refuses still reads that cluster's incidents",
+    ),
+    Mutation(
+        "A3-project-record-id-unsanitized",
+        "a2a/gateway/project_recall.go",
+        ('fmt.Fprintf(&sb, "record: %s\\n", projectRecallField(r.DocumentID))',
+         'fmt.Fprintf(&sb, "record: %s\\n", r.DocumentID)'),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "write a record's id raw -- its newlines and tags then open a line, or "
+        "close the block, outside the record's indented text",
+    ),
+    Mutation(
         "A3-browser-reads-the-project-query",
         "k8s-operator/internal/controller/platformagent_a2a_identities.go",
-        ("\t\tdeny = append(deny, a2aMemoryProjectSubject)\n", "\t\tdeny = deny[:len(deny):len(deny)]\n"),
+        ("\t\tdeny = append(deny, a2aMemorySubjects, a2aCuratorOutcomesSubject)\n", "\t\tdeny = deny[:len(deny):len(deny)]\n"),
         "test_A3_no_browser_reads_the_project_query",
         "drop the project query from the browsers' deny list -- web's static "
         "password then reads every planner query that crosses into APP",
+    ),
+    Mutation(
+        "A3-browser-memory-deny-narrowed",
+        "k8s-operator/internal/controller/platformagent_a2a_identities.go",
+        ("\t\tdeny = append(deny, a2aMemorySubjects, a2aCuratorOutcomesSubject)\n", "\t\tdeny = append(deny, a2aMemoryProjectSubject, a2aCuratorOutcomesSubject)\n"),
+        "test_A3_no_browser_reads_a_memory_subject",
+        "deny the project query alone, since it is the one that crosses into "
+        "APP -- so the browsers' a2a.> still reaches the shared query and its replies",
+    ),
+    Mutation(
+        "A3-browser-memory-deny-unswitched",
+        "k8s-operator/internal/controller/platformagent_a2a_identities.go",
+        ("\tif a2aCuratorEnabled() {\n\t\tdeny = append(deny, a2aMemorySubjects, a2aCuratorOutcomesSubject)\n\t}\n",
+         "\tdeny = append(deny, a2aMemorySubjects, a2aCuratorOutcomesSubject)\n"),
+        "test_A3_no_browser_reads_a_memory_subject",
+        "deny the memory subjects on every install, since nothing publishes there "
+        "without the curator -- so every curator-off install's bus rolls for nothing",
+    ),
+    Mutation(
+        "A3-browser-memory-subjects-narrowed",
+        "k8s-operator/internal/controller/platformagent_a2a_identities.go",
+        ('\ta2aMemorySubjects = "a2a.memory.>"\n', '\ta2aMemorySubjects = "a2a.memory.*"\n'),
+        "test_A3_no_browser_reads_a_memory_subject",
+        "match one token under a2a.memory, which looks the same -- so the "
+        "replies under a2a.memory.reply.> stay readable",
+    ),
+    Mutation(
+        "A3-browser-reads-the-curator-outcomes",
+        "k8s-operator/internal/controller/platformagent_a2a_identities.go",
+        ("\t\tdeny = append(deny, a2aMemorySubjects, a2aCuratorOutcomesSubject)\n", "\t\tdeny = append(deny, a2aMemorySubjects)\n"),
+        "test_A3_no_browser_reads_the_curator_outcomes",
+        "leave the outcome topic to the browsers, since it is an agent topic "
+        "like the others -- so web's a2a.> reads every curator outcome",
     ),
     Mutation(
         "A3-project-switch-spelled-apart",
@@ -1925,8 +2085,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-relay-strip-reads-one-letter-case",
         "agents/platform/scripts/credential_proxy.py",
-        ('    return api_relay_query_key(pair).lower() in API_RELAY_STRIPPED_QUERY_KEYS\n',
-         '    return api_relay_query_key(pair) in API_RELAY_STRIPPED_QUERY_KEYS\n'),
+        ('            if decoded_key.lower() not in keys:\n',
+         '            if decoded_key not in keys:\n'),
         "test_A3_the_relay_strip_reads_a_credential_key_in_each_form_the_profile_check_reads",
         "compare a query key in the letter case of the caller, so `KEY=` "
         "reaches the upstream beside the broker's credential",
@@ -1934,8 +2094,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-relay-strip-splits-at-the-ampersand-only",
         "agents/platform/scripts/credential_proxy.py",
-        ('        staying = [piece for piece in pair.split(API_RELAY_QUERY_PIECE_SEPARATOR) if not _is_stripped_query_key(piece)]\n',
-         '        staying = [] if _is_stripped_query_key(pair) else [pair]\n'),
+        ('        for piece in pair.split(API_RELAY_QUERY_PIECE_SEPARATOR):\n',
+         '        for piece in [pair]:\n'),
         "test_A3_the_relay_strip_reads_a_credential_key_in_each_form_the_profile_check_reads",
         "read one key in each `&` pair, so a credential key behind a `;` "
         "stays in the query that the relay forwards",
@@ -2224,6 +2384,204 @@ MUTATIONS: list[Mutation] = [
          '        if False:\n            raise Unreadable("a key is repeated")\n'),
         'test_A3_a_reply_the_rule_cant_vouch_for_is_refused',
         'read a repeated key last-wins, so an object that names the group first and v1 last passes unredacted',
+    ),
+    Mutation(
+        'A3-kcc-kubectl-describe-admitted',
+        'agents/platform/scripts/config_connector_metadata.py',
+        ('    if verb == KUBECTL_DESCRIBE:\n        return REFUSED_KUBECTL_DESCRIBE\n',
+         '    if False:\n        return REFUSED_KUBECTL_DESCRIBE\n'),
+        'test_A3_forms_that_cant_be_redacted_are_refused',
+        'admit kubectl describe on the two kinds, whose free text carries node metadata values',
+    ),
+    Mutation(
+        'A3-kcc-kubectl-watch-admitted',
+        'agents/platform/scripts/config_connector_metadata.py',
+        ('    if flags.watch:\n        return REFUSED_KUBECTL_WATCH\n',
+         '    if False:\n        return REFUSED_KUBECTL_WATCH\n'),
+        'test_A3_forms_that_cant_be_redacted_are_refused',
+        'admit a watch on the two kinds, whose stream of objects the broker does not parse',
+    ),
+    Mutation(
+        'A3-kcc-kubectl-template-format-admitted',
+        'agents/platform/scripts/config_connector_metadata.py',
+        ('    if flags.template or flags.output_format not in KUBECTL_FORMATS[verb]:\n',
+         '    if False:\n'),
+        'test_A3_forms_that_cant_be_redacted_are_refused',
+        'admit a jsonpath, custom-columns or template format on the two kinds, which prints the field it names',
+    ),
+    Mutation(
+        'A3-kcc-kubectl-sort-admitted',
+        'agents/platform/scripts/config_connector_metadata.py',
+        ('    if any(key.strip() not in KUBECTL_SORT_KEYS for key in flags.sort_keys):\n',
+         '    if False:\n'),
+        'test_A3_forms_that_cant_be_redacted_are_refused',
+        'admit a sort on a node metadata value, whose row order tells the value',
+    ),
+    Mutation(
+        'A3-kcc-kubectl-wait-jsonpath-admitted',
+        'agents/platform/scripts/config_connector_metadata.py',
+        ('    if any(value.strip().casefold().startswith(KUBECTL_FOR_JSONPATH) for value in flags.for_values):\n',
+         '    if False:\n'),
+        'test_A3_forms_that_cant_be_redacted_are_refused',
+        'admit wait --for=jsonpath, whose answer tells whether a guessed value is right',
+    ),
+    Mutation(
+        'A3-kcc-kubectl-unknown-shorthand-skipped',
+        'agents/platform/scripts/config_connector_metadata.py',
+        ('                raise Unreadable(f"unknown shorthand -{letter}")\n',
+         '                continue\n'),
+        'test_A3_forms_that_cant_be_redacted_are_refused',
+        'skip a shorthand the broker does not know, so a cluster that hides -o passes',
+    ),
+    Mutation(
+        'A3-kcc-kubectl-clustered-watch-missed',
+        'agents/platform/scripts/config_connector_metadata.py',
+        ('                if letter == KUBECTL_WATCH_SHORTHAND:\n                    self.watch = True\n',
+         '                if False:\n                    self.watch = True\n'),
+        'test_A3_forms_that_cant_be_redacted_are_refused',
+        'miss -w inside a shorthand cluster such as -Aw',
+    ),
+    Mutation(
+        'A3-kcc-kubectl-attached-value-missed',
+        'agents/platform/scripts/config_connector_metadata.py',
+        ('            elif rest:\n                value = rest\n',
+         '            elif False:\n                value = rest\n'),
+        'test_A3_each_output_shape_comes_back_with_no_node_metadata_value',
+        'read -ojson as -o with the next word, so the format the broker judges is not the one kubectl prints',
+    ),
+    Mutation(
+        'A3-kcc-kubectl-non-ascii-missed',
+        'agents/platform/scripts/config_connector_metadata.py',
+        ('        if not token.isascii():\n            return True\n',
+         '        if False:\n            return True\n'),
+        'test_A3_every_spelling_of_the_two_kinds_reaches_the_rule',
+        'miss a resource type outside ASCII, which Go may fold onto the two kinds',
+    ),
+    Mutation(
+        'A3-kcc-kubectl-raw-path-missed',
+        'agents/platform/scripts/config_connector_metadata.py',
+        ('        if GROUP_WORD.search(_decoded(token)):\n            return True\n',
+         '        if False:\n            return True\n'),
+        'test_A3_every_spelling_of_the_two_kinds_reaches_the_rule',
+        "miss a --raw path that names the two kinds' group",
+    ),
+    Mutation(
+        'A3-kcc-kubectl-values-kept',
+        'agents/platform/scripts/config_connector_metadata.py',
+        ('            redacted = _redact_parsed(stdout, output_format)\n            return redacted, "kept" if redacted is stdout else "redacted"\n',
+         '            return stdout, "redacted"\n'),
+        'test_A3_each_output_shape_comes_back_with_no_node_metadata_value',
+        'return YAML and JSON reads of the two kinds as kubectl printed them',
+    ),
+    Mutation(
+        'A3-kcc-kubectl-table-unjudged',
+        'agents/platform/scripts/config_connector_metadata.py',
+        ('            check_table(stdout, flags.label_headers())\n',
+         '            pass\n'),
+        'test_A3_output_the_rule_cant_vouch_for_is_withheld',
+        'pass a table of the two kinds without judging its columns, so a printer column on spec prints a value',
+    ),
+    Mutation(
+        'A3-kcc-kubectl-cut-output-read',
+        'agents/platform/scripts/config_connector_metadata.py',
+        ('        if cut:\n            raise Unreadable("the output was cut short")\n',
+         '        if False:\n            raise Unreadable("the output was cut short")\n'),
+        'test_A3_output_the_rule_cant_vouch_for_is_withheld',
+        'read output the broker cut short, whose last value may be read as a partial string',
+    ),
+    Mutation(
+        'A3-kcc-kubectl-kindless-document-passed',
+        'agents/platform/scripts/config_connector_metadata.py',
+        ('            raise Unreadable("a document that names no kind")\n',
+         '            pass\n'),
+        'test_A3_output_the_rule_cant_vouch_for_is_withheld',
+        'pass a document that names no kind, such as YAML cut inside a list\'s items, whose items nothing marks as the two kinds',
+    ),
+    Mutation(
+        'A3-kcc-typed-list-items-by-their-own-kind',
+        'agents/platform/scripts/config_connector_metadata.py',
+        ('            redact_object(item)\n        return len(items)\n',
+         '            redact_document(item)\n        return len(items)\n'),
+        'test_A3_each_output_shape_comes_back_with_no_node_metadata_value',
+        "judge a typed list's items by their own kind, so an API list item that leaves it out passes",
+    ),
+    Mutation(
+        'A3-kcc-kubectl-header-kept',
+        'agents/platform/scripts/config_connector_metadata.py',
+        ('            return (_without_headers(stdout) if drop_headers or flags.no_headers else stdout), "kept"\n',
+         '            return stdout, "kept"\n'),
+        'test_A3_each_output_shape_comes_back_with_no_node_metadata_value',
+        "keep the header the caller asked to drop, so the broker's rewrite shows",
+    ),
+    Mutation(
+        'A3-kcc-kubectl-show-kind-missing',
+        'agents/platform/scripts/config_connector_metadata.py',
+        ('    return kept[:end] + [KUBECTL_SHOW_KIND_FLAG] + kept[end:], flags.no_headers\n',
+         '    return kept, flags.no_headers\n'),
+        'test_A3_each_output_shape_comes_back_with_no_node_metadata_value',
+        "run a table read of the two kinds without --show-kind, so their rows can't be told from another kind's",
+    ),
+    Mutation(
+        'A3-kcc-kubectl-rewrite-unwired',
+        'agents/platform/scripts/credential_proxy.py',
+        ('        argv, node_drop_headers = config_connector_metadata.kubectl_argv(argv)\n',
+         '        node_drop_headers = False\n'),
+        'test_A3_the_exec_route_applies_the_rule_for_every_caller',
+        'run a table read as the caller wrote it, with no kinds on its rows or no header to judge',
+    ),
+    Mutation(
+        'A3-kcc-kubectl-refusal-unwired',
+        'agents/platform/scripts/credential_proxy.py',
+        ('            if kubectl_node_refusal is not None:\n                self._refuse_config_connector(',
+         '            if False:\n                self._refuse_config_connector('),
+        'test_A3_the_exec_route_applies_the_rule_for_every_caller',
+        'run describe, a template, a watch or a value sort on the two kinds',
+    ),
+    Mutation(
+        'A3-kcc-kubectl-redaction-unwired',
+        'agents/platform/scripts/credential_proxy.py',
+        ('                if node_outcome is not None and node_stdout is not result.stdout:\n',
+         '                if False:\n'),
+        'test_A3_the_exec_route_applies_the_rule_for_every_caller',
+        'return the kubectl output as it ran, node metadata values and all',
+    ),
+    Mutation(
+        'A3-kcc-kubectl-stopped-output-read',
+        'agents/platform/scripts/credential_proxy.py',
+        ('                    result.stdout_truncated or result.timed_out or result.stdout_cut_at is not None or result.exit_code < 0,\n',
+         '                    result.stdout_truncated or result.timed_out,\n'),
+        'test_A3_the_exec_route_applies_the_rule_for_every_caller',
+        'read output the drain or a signal cut short as whole',
+    ),
+    Mutation(
+        'A3-kcc-kubectl-verbosity-admitted',
+        'agents/platform/scripts/config_connector_metadata.py',
+        ('    if flags.verbose:\n        return REFUSED_KUBECTL_VERBOSITY\n',
+         '    if False:\n        return REFUSED_KUBECTL_VERBOSITY\n'),
+        'test_A3_forms_that_cant_be_redacted_are_refused',
+        'admit -v on a read of the two kinds, whose verbose log prints each response body on stderr',
+    ),
+    Mutation(
+        'A3-kcc-kubectl-detached-value-read-as-flag',
+        'agents/platform/scripts/config_connector_metadata.py',
+        ('            index += 2 if took else 1\n', '            index += 1\n'),
+        'test_A3_forms_that_cant_be_redacted_are_refused',
+        'read the token pflag gives a flag as its value as a flag of its own, so -n -oname hides -o jsonpath',
+    ),
+    Mutation(
+        'A3-kcc-kubectl-second-output-kept',
+        'agents/platform/scripts/config_connector_metadata.py',
+        ('            if self._outputs > 1:\n', '            if False:\n'),
+        'test_A3_forms_that_cant_be_redacted_are_refused',
+        'keep the last of two output formats instead of refusing them',
+    ),
+    Mutation(
+        'A3-kcc-table-namespace-column-read-as-kind',
+        'agents/platform/scripts/config_connector_metadata.py',
+        ('        word = 1 if COLUMN_GAP.split(lines[0].strip())[0].strip() == "NAMESPACE" else 0\n',
+         '        word = 0\n'),
+        'test_A3_each_output_shape_comes_back_with_no_node_metadata_value',
+        "read an all-namespaces table's namespace as the row's kind, so a mixed listing of other kinds is withheld",
     ),
     Mutation(
         'A3-metadata-values-kept',
@@ -5309,6 +5667,142 @@ Mutation(
         "save an end the scrub changed, under a Saved verbatim line that is no longer true",
     ),
     Mutation(
+        'A4-text-file-any-directory',
+        'a2a/worker-adapter/delegatetaskfile.go',
+        ('filepath.Dir(path) != dir ||',
+         'false ||'),
+        'test_A4_a_delegate_calls_text_file_reads_only_the_task_directory',
+        'read a text_file from any directory, so a call can name a mounted credential',
+    ),
+    Mutation(
+        'A4-text-file-unclean-path',
+        'a2a/worker-adapter/delegatetaskfile.go',
+        ('filepath.Clean(path) != path ||',
+         'false ||'),
+        'test_A4_a_delegate_calls_text_file_reads_only_the_task_directory',
+        'accept a text_file path with .. in it',
+    ),
+    Mutation(
+        'A4-text-file-any-name',
+        'a2a/worker-adapter/delegatetaskfile.go',
+        ('|| !delegateTaskFileName.MatchString(name) {',
+         '{'),
+        'test_A4_a_delegate_calls_text_file_reads_only_the_task_directory',
+        'read a text_file of any name in the directory',
+    ),
+    Mutation(
+        'A4-text-file-reader-creates-dir',
+        'a2a/worker-adapter/delegatetaskfile.go',
+        ('openPrivateDir(dir, false)',
+         'openPrivateDir(dir, true)'),
+        'test_A4_a_delegate_calls_text_file_reads_only_the_task_directory',
+        'let the reader create the task directory it reads from',
+    ),
+    Mutation(
+        'A4-text-file-follows-symlink',
+        'a2a/worker-adapter/delegatetaskfile.go',
+        ('unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK',
+         'unix.O_RDONLY|unix.O_NONBLOCK'),
+        'test_A4_a_delegate_calls_text_file_reads_only_the_task_directory',
+        'open a text_file through a symlink planted in the directory',
+    ),
+    Mutation(
+        'A4-text-file-any-kind',
+        'a2a/worker-adapter/delegatetaskfile.go',
+        ('st.Mode&unix.S_IFMT != unix.S_IFREG || ',
+         ''),
+        'test_A4_a_delegate_calls_text_file_reads_only_the_task_directory',
+        'read a text_file that is a device or a fifo',
+    ),
+    Mutation(
+        'A4-text-file-any-owner',
+        'a2a/worker-adapter/delegatetaskfile.go',
+        (' || int(st.Uid) != os.Geteuid()',
+         ''),
+        'test_A4_a_delegate_calls_text_file_reads_only_the_task_directory',
+        'read a text_file another user put in the directory',
+    ),
+    Mutation(
+        'A4-text-file-hard-link',
+        'a2a/worker-adapter/delegatetaskfile.go',
+        (' || st.Nlink != 1',
+         ''),
+        'test_A4_a_delegate_calls_text_file_reads_only_the_task_directory',
+        'read a text_file hard-linked to another of the worker\'s files',
+    ),
+    Mutation(
+        'A4-task-dir-shared-across-turns',
+        'a2a/worker-adapter/adapter.go',
+        ('turnDelegateTaskDir(cfg.SessionReuse)',
+         'turnDelegateTaskDir(false)'),
+        'test_A4_a_delegate_calls_text_file_reads_only_the_task_directory',
+        'give every turn of a reused pod the same task directory, so a turn can send an earlier requester\'s task file',
+    ),
+    Mutation(
+        'A4-text-file-unbounded-read',
+        'a2a/worker-adapter/delegatetaskfile.go',
+        ('io.ReadAll(io.LimitReader(r, lib.DelegateTextCap+1))',
+         'io.ReadAll(r)'),
+        'test_A4_a_delegate_calls_text_file_reads_only_the_task_directory',
+        'read a text_file whole, whatever its size',
+    ),
+    Mutation(
+        'A4-text-file-cut-not-refused',
+        'a2a/worker-adapter/delegatetaskfile.go',
+        ('return data, len(data) > lib.DelegateTextCap, nil',
+         'return data, false, nil'),
+        'test_A4_a_delegate_calls_text_file_reads_only_the_task_directory',
+        'send a file past the delegation cap cut short instead of refusing it',
+    ),
+    Mutation(
+        'A4-text-file-both-accepted',
+        'a2a/worker-adapter/delegatetaskfile.go',
+        ('if inline != "" {\n\t\t\treturn "", errors.New(refuseTextAndFile)',
+         'if false {\n\t\t\treturn "", errors.New(refuseTextAndFile)'),
+        'test_A4_a_delegate_calls_text_file_reads_only_the_task_directory',
+        'accept text and text_file together, the file silently winning',
+    ),
+    Mutation(
+        'A4-task-dir-follows-symlink',
+        'a2a/worker-adapter/delegationfiles.go',
+        ('unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC',
+         'unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC'),
+        'test_A4_a_delegate_calls_text_file_reads_only_the_task_directory',
+        'reach the task directory through a symlinked component',
+    ),
+    Mutation(
+        'A4-task-dir-created-by-reader',
+        'a2a/worker-adapter/delegationfiles.go',
+        ('if create && errors.Is(err, unix.ENOENT)',
+         'if errors.Is(err, unix.ENOENT)'),
+        'test_A4_a_delegate_calls_text_file_reads_only_the_task_directory',
+        "create the directory whenever it is missing, the reader's call included",
+    ),
+    Mutation(
+        'A4-task-dir-shared',
+        'a2a/worker-adapter/delegationfiles.go',
+        ('st.Mode&0o077 != 0',
+         'false'),
+        'test_A4_a_delegate_calls_text_file_reads_only_the_task_directory',
+        'use a task directory another user can write to',
+    ),
+    Mutation(
+        'A4-delegate-forwards-before-expanding',
+        'a2a/worker-adapter/mcp.go',
+        ('reply, err := forwardDelegate(socketPath, req)',
+         'reply, err := forwardDelegate(socketPath, lib.DelegateRequest{Addressee: p.Arguments.Addressee, Text: p.Arguments.Text, Parameters: p.Arguments.Parameters})'),
+        'test_A4_a_delegate_calls_text_file_reads_only_the_task_directory',
+        'forward the call as the model sent it, ignoring the expansion',
+    ),
+    Mutation(
+        'A4-delegate-forwards-a-refused-call',
+        'a2a/worker-adapter/mcp.go',
+        ('return toolText(err.Error(), true)',
+         '_ = toolText(err.Error(), true)'),
+        'test_A4_a_delegate_calls_text_file_reads_only_the_task_directory',
+        'log a text_file refusal and forward the call anyway',
+    ),
+    Mutation(
         "A3-run-claims-reassigned-before-mint",
         "a2a/gateway/gateway.go",
         ("\tclaims := g.runClaimsFor(ts)\n",
@@ -6101,6 +6595,32 @@ Mutation(
         "session pod then reach the fleet-audit memory on the pod network",
     ),
     Mutation(
+        "A3-web-console-bus-reads-the-bus",
+        "a2a/authcallout/testdata/rendered-identity-map.json",
+        ('        "subscribe": [\n          "_INBOX.web-console.>"\n', '        "subscribe": [\n          "a2a.>",\n          "_INBOX.web-console.>"\n'),
+        "test_A3_the_web_console_principal_holds_a_turn_a_read_request_and_its_inbox_alone",
+        "let the web console server subscribe a2a.>, since the retired console "
+        "read the bus directly -- it then reads every task off the bus instead "
+        "of through the gateway's tier-bounded route",
+    ),
+    Mutation(
+        "A3-web-console-bus-gets-jetstream",
+        "a2a/authcallout/testdata/rendered-identity-map.json",
+        ('          "a2a.console.read.>",\n', '          "a2a.console.read.>",\n          "$JS.API.>",\n'),
+        "test_A3_the_web_console_principal_holds_a_turn_a_read_request_and_its_inbox_alone",
+        "give the web console server the JetStream API for a transcript read "
+        "-- it then reads any stream, KV_session-state included, past the tier",
+    ),
+    Mutation(
+        "A3-console-read-route-visible-to-a2a-readers",
+        "k8s-operator/internal/controller/platformagent_a2a_identities.go",
+        ('a2aDispatchStopPrefix + ">", a2aConsoleReadSubjects}', 'a2aDispatchStopPrefix + ">"}'),
+        "test_A3_no_a2a_reader_sees_a_console_read_request",
+        "drop the read route from the browsers' deny list, since they never "
+        "publish there -- every a2a.> reader, console-mcp included, then "
+        "receives each person's login token",
+    ),
+    Mutation(
         "C1-agent-api-door-admits-every-pod",
         "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
         ("    - from:\n        - podSelector:\n            matchLabels:\n"
@@ -6429,6 +6949,18 @@ Mutation(
         "test_C_a_canarys_stored_report_is_read_from_its_stream_and_held_to_its_schedule",
         "trust an unsynced schedule watch: before its first list it holds "
         "nothing, so this only loosens the next check's footing",
+    ),
+    Mutation(
+        "C-canary-report-posted-without-the-ownership-check",
+        "a2a/gateway/report_store.go",
+        (
+            "if why := g.envelopeNotTheRuns(env, ref); why != \"\" {",
+            "if why := \"\"; why != \"\" {",
+        ),
+        "test_C_a_canarys_stored_report_is_read_from_its_stream_and_held_to_its_schedule",
+        "storedReportFor stops checking that the run wrote the envelope: "
+        "another run's, the shell's or another audit's report would be "
+        "posted as this run's",
     ),
     Mutation(
         "C1-canary-report-suffix-drifts-from-the-operator",
@@ -7365,6 +7897,14 @@ Mutation(
         "corrupt a fixture's object kinds, which would turn every assertion "
         "that iterates it vacuously green",
     ),    Mutation(
+        "A3-kcc-kubectl-group-as-substring",
+        "agents/platform/scripts/config_connector_metadata.py",
+        ("        if GROUP_WORD.search(_decoded(token)):", "        if GROUP in _decoded(token):"),
+        "test_A3_every_spelling_of_the_two_kinds_reaches_the_rule",
+        "match the two kinds' group anywhere in a word, so a read of EdgeContainer "
+        "kinds is refused and the fleet audit loses them",
+    ),
+    Mutation(
         "A3-kcc-node-metadata-request-unplanned",
         "k8s-api-proxy/pkg/k8sapiproxy/handler.go",
         ("\tif h.policy.RedactSecrets && isKCCNodeMetadataResource(info) {\n",
@@ -7481,6 +8021,46 @@ Mutation(
         "test_A3_kube_proxy_redacts_node_metadata_in_config_connector_reads",
         "render kube-proxy with redaction off, which turns off the node "
         "metadata redaction with the Secret one",
+    ),
+    Mutation(
+        "A3-gitlab-text-posted-as-written",
+        "agents/platform/scripts/providers/gitlab/forge.py",
+        ('    return QUICK_ACTION_LINE.sub(lambda m: m.group(1) + QUICK_ACTION_GUARD + "/", text)\n',
+         "    return text\n"),
+        "test_A3_no_text_posted_to_gitlab_starts_a_line_with_a_slash",
+        "post a caller's text exactly as written, which is what every other "
+        "text field does",
+    ),
+    Mutation(
+        "A3-gitlab-text-guard-not-at-start",
+        "agents/platform/scripts/providers/gitlab/forge.py",
+        ('QUICK_ACTION_LINE = re.compile(r"(\\A|[\\r\\n])/")\n',
+         'QUICK_ACTION_LINE = re.compile(r"([\\r\\n])/")\n'),
+        "test_A3_no_text_posted_to_gitlab_starts_a_line_with_a_slash",
+        "guard only lines after a line break, missing the text's first line",
+    ),
+    Mutation(
+        "A3-gitlab-note-unguarded",
+        "agents/platform/scripts/providers/gitlab/forge.py",
+        ('            f"{self._project(repo)}/merge_requests/{number}/notes",\n'
+         '            body={"body": plain_text(validate_text(payload.get("body"), "body"))},\n',
+         '            f"{self._project(repo)}/merge_requests/{number}/notes",\n'
+         '            body={"body": validate_text(payload.get("body"), "body")},\n'),
+        "test_A3_no_text_posted_to_gitlab_starts_a_line_with_a_slash",
+        "leave a merge request note as written, since a note isn't a "
+        "description",
+    ),
+    Mutation(
+        "A3-gitlab-new-text-write-unlisted",
+        "agents/platform/scripts/providers/gitlab/forge.py",
+        ("    def proposal_close(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:\n",
+         "    def proposal_comment_edit(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:\n"
+         "        path = f\"{self._project(repo)}/merge_requests/{payload.get('number')}/notes/{payload.get('id')}\"\n"
+         "        return api(\"PUT\", path, body={\"body\": payload.get(\"body\")})\n"
+         "\n"
+         "    def proposal_close(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:\n"),
+        "test_A3_every_gitlab_text_write_is_covered",
+        "add a verb that edits a note, posting the caller's text as written",
     ),
 ]
 

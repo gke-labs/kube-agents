@@ -87,7 +87,7 @@ A one-server bus starts its server with a `stale-cluster-meta` init step. A serv
 2. **The copy.** The operator's pod snapshots every stream to a staging claim. A pod with no bus access digests the snapshots, and the operator keeps the digests.
 3. **The clear.** With the snapshot pinned, the operator's pod deletes the streams from the single server, so it joins the cluster with nothing on disk; the conversion would have dropped them anyway.
 4. **The conversion.** The bus renders three servers. On a cluster that provisions nodes on demand, such as Autopilot, that includes the nodes for servers 1 and 2. The conversion has 15 minutes of its own (`status.busMigration.phaseDeadline`) to get all three Ready, so a cluster that cannot schedule servers 1 and 2 turns the run back then, not at the run's two-hour deadline.
-5. **The restore.** The operator's restore pod restores each stream, with its consumers, and raises it to three replicas. Before it restores a stream, it checks the snapshot against the operator's digests and against the operator's policy for that stream: its subjects, limits and retention. The stream comes back with the limits the install renders now. A snapshot that does not fit them is refused, which turns the run back: more bytes than the rendered `max_bytes`, or an oldest message older than the rendered `max_age`. After, it checks the restored stream against the same policy and deletes one that fails.
+5. **The restore.** The operator's restore pod restores each stream, with its consumers, and raises it to three replicas. Before it restores a stream, it checks the snapshot against the operator's digests and against the operator's policy for that stream: its subjects, limits and retention. The stream comes back with the limits the install renders now. A snapshot that does not fit them is refused, which turns the run back: more bytes than the rendered `max_bytes`, or an oldest message older than the rendered `max_age` by more than 10 seconds. After, it checks the restored stream against the same policy and deletes one that fails.
 
    A restore attempt that fails partway is retried, after a wait of 7 seconds for the server to clean up the failed attempt, whose cleanup would otherwise remove the retried stream. Before the step ends, it checks that every restored stream is still on the bus; a stream that vanished fails the step, with the snapshot kept.
 
@@ -98,7 +98,9 @@ A one-server bus starts its server with a `stale-cluster-meta` init step. A serv
 
 The freeze lasts as long as the copy, the conversion and the restore together, which is expected to be minutes; the restore's settle wait adds up to 5 of them. The staging claim is `ReadWriteOncePod`, on the default StorageClass, sized for every stream full to its cap plus 10% (15Gi today), so the default StorageClass must support that access mode.
 
-Before a one to three run starts, the operator reads each stream's size from the bus's monitoring endpoint. If a stream holds more than the cap the restore puts on it, keeps a message older than its max age (a stream an earlier install kept longer), or the sizes can't be read, no run starts and nothing freezes. The bus keeps its one server, and an `A2ABusMigrationStreamsOverCap` Warning Event names each stream and the limit it is over. The operator checks again on later passes and starts the run once every stream is under its cap.
+Before a one to three run starts, the operator reads each stream's size from the bus's monitoring endpoint. If a stream holds more than the cap the restore puts on it, keeps a message older than its max age by more than the same 10 seconds, or the sizes can't be read, no run starts and nothing freezes. The bus keeps its one server, and an `A2ABusMigrationStreamsOverCap` Warning Event names each stream and the limit it is over. The operator checks again on later passes and starts the run once every stream is under its cap.
+
+NATS removes a message shortly after its max age, not at it, so a stream with steady writes always holds a message a moment past it. The 10 seconds allow for that, and a stream an earlier install kept longer is still over.
 
 A stream the restore put back that differs from a fresh install of it, on a field outside its policy, is listed in `status.busMigration.warnings` and reported once as a `BusMigrationDrift` Warning Event. How long the streams took to settle is in `status.busMigration.settleTime`, and in a `BusMigrationSettled` Normal Event.
 
@@ -749,7 +751,9 @@ A turn that fails outright, because the provider refused the call (an HTTP 401, 
 safety block) or the last retry ended on an error, is recorded by the worker itself. So is a worker
 whose `chat()` returns before any turn runs, such as on agent init or runtime credential failure.
 
-The error Hermes reported (or the no-turn notice) goes on the card as a comment. The run is charged
+The error Hermes reported (or the no-turn notice) goes on the card as a comment. When agent init
+failed, the no-turn notice carries the init error, redacted; it names credentials only when no error
+was raised. The run is charged
 as `crashed` and counted, and the card goes back to `ready` until it reaches its retry limit. The
 chat thread shows the generic "worker crashed" line for it, so read the card's comment for the cause.
 The charge's own error text names no provider error, so the dispatcher retries the card rather than
@@ -1756,6 +1760,8 @@ The same holds for any host a client checks against that host's own CA. `kubectl
 
 - `profile` — the AgentProfile that plans a project: the only profile the credential broker lets clone a repository in `project_repos` (the profile role has no `snapshot`) ([What the operator writes](#specintegrationrepositories)). A DNS label of up to 63 characters. The operator renders it into the broker as `CREDENTIAL_PROXY_PLANNER_PROFILE`, which `spec.deployment.env` can't set.
 
+  With the memory curator also on, the A2A gateway gets it as `A2A_PROJECT_PLANNER_PROFILE`. The gateway also gets a read-only mount of the gitops-state `managed_repos` and `project_repos` lists at `/etc/gitops` and a publish grant on the project query (`a2a.memory.project`). The gateway and the A2A bus each roll once. The gateway then attaches the project records a task's question recalls to each task it sends that profile, keeping only records that name at least one source, every one of which the asker could already see.
+
 Optional. Absent or empty, the variable is not rendered, the broker serves `project_repos` to no profile, the memory curator included, and nothing rolls.
 
 ## `spec.integration`
@@ -2591,7 +2597,7 @@ the reconcile a declaration the agent authored. Its readers are `agents/platform
 - the front door's roster (`agents/chat/scripts/agent_roster.py`), which reads the declared scope when it lists the agents;
 - the platform MCP server's `fleet_scope` tool;
 - the Platform Agent's `upgrade-readiness-watch` and `upgrade-readiness-weekly-review` jobs, which learn from it whether the install declares a scope before handing the readiness report script the resolved scope beside each project it reads;
-- the `sa-role-watch` job, which reads the IAM policy of each project in the resolved scope;
+- the `sa-role-watch` job, which reads the IAM policy of each project in the resolved scope for the install's Google service accounts;
 - the onboarding inventory scan (`agents/chat/scripts/bootstrap_scan_gate.py`), which leaves the declaration's excluded clusters out of the sweep it files.
 
 The fifth is `RECONCILE_PROJECT=`, pinned empty. The reconcile reads that variable as the management
