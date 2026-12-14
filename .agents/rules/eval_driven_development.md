@@ -45,7 +45,11 @@ refreshed to the commit under test: build the images with `deploy/docker/cloudbu
 (`gcloud builds submit` in your project, as `hack/ci-deploy.sh` does), then point the install at
 them (`make -C k8s-operator install` and `deploy IMG=...`, then the `PlatformAgent` CR's image
 and tag, as [`scripts/dev/dev_rebuild_agent.sh`](../../scripts/dev/dev_rebuild_agent.sh) does;
-INSTALL.md "Method 3" is the local-iteration path). `hack/ci-deploy.sh` itself is the presubmit's path and assumes its
+INSTALL.md "Method 3" is the local-iteration path). Pin the `agent-sandbox` image from the same
+commit too (`spec.harness.experimental.shellSandbox.image`, which the rebuild script sets): the
+agent runs skill scripts in the sandbox from that image's own copy of the skills, so without the
+pin a skill-script change can run as the installed release's code. A helm upgrade or rollback leaves the pin in place, so clear it when
+you are done (`--clear-sandbox-pin`, in the same script). `hack/ci-deploy.sh` itself is the presubmit's path and assumes its
 secrets. For cases that read the seeded fleet, whether through `fixtures:` or by naming
 `seeded-a`/`-b`/`-c` directly, the fleet must be applied to the dev project once
 ([`bench/tf/fleet/README.md`](../../bench/tf/fleet/README.md)). Every contributor, human or

@@ -1147,6 +1147,9 @@ spec:
   {{- if hasKey . "suspendAll" }}
   {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.schedules.suspendAll" "path" (list "schedules") "field" "suspendAll") }}
   {{- end }}
+  {{- if hasKey . "destinations" }}
+  {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.schedules.destinations" "path" (list "schedules") "field" "destinations") }}
+  {{- end }}
   schedules:
     {{- toYaml . | nindent 4 }}
   {{- end }}

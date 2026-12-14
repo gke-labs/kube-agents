@@ -6641,7 +6641,9 @@ func setHomeChannelUnsetCondition(agent *agentv1alpha1.PlatformAgent, msg string
 // entries the render strips: HostPathVolumeDropped whenever a hostPath volume
 // is among them, WatcherTokenVolumeDropped when a watcher-token volume or
 // mount is and no hostPath is, A2ACABundleEntryDropped when entries
-// shadowing the bus CA bundle are among them, ManagedClaimEntryDropped
+// shadowing the bus CA bundle are among them, InferenceKeySourceDropped
+// when volumes sourcing an inference key Secret are and none of those is,
+// ManagedClaimEntryDropped
 // when entries naming a managed claim are and none of those is,
 // OperatorVolumeEntryDropped when the entries gatewayVolumeDroppedEntries
 // names are, StorageEntryDropped when storages are and none of those is,
@@ -6655,6 +6657,9 @@ func volumesDroppedReason(agent *agentv1alpha1.PlatformAgent, pv pluginVolumes) 
 	}
 	if len(caBundleDroppedEntries(agent)) > 0 {
 		return caBundleDroppedReason
+	}
+	if len(inferenceKeySourceDroppedEntries(agent)) > 0 {
+		return inferenceKeySourceDroppedReason
 	}
 	if len(managedClaimDroppedEntries(agent)) > 0 {
 		return managedClaimDroppedReason
@@ -6838,6 +6843,9 @@ func hostPathDroppedMessage(agent *agentv1alpha1.PlatformAgent, oldPods oldPodsP
 	}
 	if entries := caBundleDroppedEntries(agent); len(entries) > 0 {
 		parts = append(parts, fmt.Sprintf(caBundleDroppedMessageFormat, hostPathDroppedEntryList(entries)))
+	}
+	if entries := inferenceKeySourceDroppedEntries(agent); len(entries) > 0 {
+		parts = append(parts, fmt.Sprintf(inferenceKeySourceDroppedMessageFormat, hostPathDroppedEntryList(entries)))
 	}
 	if entries := gatewayVolumeDroppedEntries(agent); len(entries) > 0 {
 		parts = append(parts, fmt.Sprintf(gatewayVolumeDroppedMessageFormat, hostPathDroppedEntryList(entries)))

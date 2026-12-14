@@ -10418,11 +10418,12 @@ spec:
                                 Ceiling is the most profile tasks running at once across every profile
                                 on the install, of every kind. The dispatcher keeps two disjoint
                                 reserves in it, ChildReserve for child tasks (so waiting parents can't
-                                hold every slot) and max(1, ceil(Ceiling/3)) for interactive tiers (so
-                                unattended work can't starve people), trimmed child first to leave at
-                                least one slot for top-level unattended work. With the default
-                                reserves, ceilings of 1, 2 and 4 can't honour both in full, and the
-                                PlatformAgent warns. The profile namespace's pod quota is derived
+                                hold every slot) and max(1, Ceiling/3 rounded to the nearest) for
+                                interactive tiers (so unattended work can't starve people), trimmed
+                                child first to leave at least one slot for top-level unattended work.
+                                With the default reserves, raising the ceiling never lowers the slots
+                                left for that work, and ceilings of 1 and 2 can't honour both reserves
+                                in full, so the PlatformAgent warns. The profile namespace's pod quota is derived
                                 from it. Absent means maxInProgress's resolved value, so an install's
                                 footprint doesn't jump while both exist (spec-profiles-dispatch.md).
                               maximum: 1000
@@ -12323,6 +12324,71 @@ spec:
                     operator renders, and the scheduled jobs the agent image ships in the
                     Platform Agent's cron roster.
                   properties:
+                    destinations:
+                      description: |-
+                        Destinations sends a built-in AgentSchedule's reports to a chat channel
+                        other than the home channel, keyed on the schedule's rendered name. It
+                        is independent of overrides: an entry neither suspends nor resumes a
+                        schedule, and a name may be in both lists. Only a built-in AgentSchedule
+                        that posts to chat takes one. An entry that names no built-in, a job id
+                        in the Platform Agent's cron roster, a canary or another schedule that
+                        delivers locally, or a chat platform the A2A gateway does not serve on
+                        this install is not honoured, and is reported on the PlatformAgent's
+                        BuiltinSchedules condition; that schedule's reports keep going to the
+                        home channel. The gateway's bot must be a member of the channel. A
+                        channel the platform refuses fails the post, and the report is not
+                        posted to the home channel in its place.
+                      items:
+                        description: |-
+                          AgentScheduleDestination is the chat channel one built-in AgentSchedule's
+                          reports post to: one channel per chat platform, at least one set. With
+                          more than one set, a report posts once, on the first of them the A2A
+                          gateway serves.
+                        properties:
+                          googleChat:
+                            description: "GoogleChat is a Google Chat space name: spaces/<id>."
+                            maxLength: 64
+                            pattern: ^spaces/[^/\s]+$
+                            type: string
+                          name:
+                            description:
+                              Name is the built-in AgentSchedule's rendered
+                              name.
+                            maxLength: 63
+                            minLength: 1
+                            type: string
+                          slack:
+                            description: |-
+                              Slack is a Slack channel id: a public channel's (C...) or a private
+                              channel's (G...). Not a channel name, and not a direct message.
+                            maxLength: 32
+                            pattern: ^[CG][A-Z0-9]{2,}$
+                            type: string
+                          teams:
+                            description: |-
+                              Teams is a Microsoft Teams conversation id (19:... or a:...), with no
+                              thread suffix (;messageid=).
+                            maxLength: 255
+                            pattern: ^(19:|a:)[^\s/?#%\\]+$
+                            type: string
+                            x-kubernetes-validations:
+                              - message:
+                                  a Teams destination is a channel, group or personal
+                                  chat id, with no thread suffix (;messageid=)
+                                rule: "!self.lowerAscii().contains(';messageid=')"
+                        required:
+                          - name
+                        type: object
+                        x-kubernetes-validations:
+                          - message:
+                              a destination sets at least one of slack, googleChat
+                              and teams
+                            rule: has(self.slack) || has(self.googleChat) || has(self.teams)
+                      maxItems: 64
+                      type: array
+                      x-kubernetes-list-map-keys:
+                        - name
+                      x-kubernetes-list-type: map
                     overrides:
                       description: |-
                         Overrides sets spec.suspend on built-in schedules, keyed on the
@@ -12411,7 +12477,11 @@ spec:
                             nodes of a cluster whose name starts with the excluded name and a hyphen,
                             or with those 16 characters, are left out too. An entry that names a node
                             by instance id alone stays in. A read of its node's serial port is
-                            refused. A session's
+                            refused, and so is a describe of its node, the node's boot disk or its
+                            node pool's instance group, all matched by that name; a describe by
+                            numeric id runs, and one whose name the broker can't read, or naming
+                            more than one resource, is refused.
+                            A session's
                             or profile task's gcloud container clusters list and operations list
                             leave it out as well (by name, so a same-named cluster elsewhere too).
                             Every other caller's project-wide reads stay allowed (the project's
