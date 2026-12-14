@@ -673,6 +673,7 @@ func TestScrubInlineSecretsKeepsACodeSpansClosingBacktick(t *testing.T) {
 //   - what 256 KiB costs: no more than the hook's timeout. A scrub that is
 //     linear and many times slower passes the first bound and fails this one.
 func TestALongLineOfSchemeWordsScrubsInLinearTime(t *testing.T) {
+	largeInput(t)
 	const (
 		// The pair the growth is read on. The longer line is sizeRatio
 		// times the shorter: linear growth is sizeRatio, quadratic is its
@@ -949,6 +950,7 @@ func TestScrubProseSecretsAMarkedNounStillNamesTheSecret(t *testing.T) {
 // mapping still ends a value at , } or ], and a quoted value is tracked as
 // written and with its escapes read.
 func TestScrubEnvNameValuePairsReadsTheValueAsYAMLDoes(t *testing.T) {
+	largeInput(t)
 	cases := []struct {
 		in, want string
 		tracked  []string

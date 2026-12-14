@@ -151,6 +151,7 @@ func TestJWTJoinedIdempotent(t *testing.T) {
 // times the input takes well under sixteen times as long. The bound is a
 // ratio, not a wall clock, so a slow or -race run does not fail it.
 func TestJWTJoinedLinear(t *testing.T) {
+	largeInput(t)
 	short := "eyJ" + strings.Repeat("A", 12) + "." + strings.Repeat("B", 12) + ".eyJ"
 	shapes := map[string]func(n int) string{
 		"repeated short": func(n int) string { return strings.Repeat(joinedShort, n) + "end" },

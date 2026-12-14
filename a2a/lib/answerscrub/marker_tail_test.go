@@ -114,6 +114,7 @@ func TestScrubReadsACredentialKeyGluedOntoAMarker(t *testing.T) {
 // scrub within a fixed ceiling. A glued-text check that read the rest of
 // the run at every joiner took 30s for one of these shapes at 40 KiB.
 func TestScrubReadsLongTextAfterAMarkerInLinearTime(t *testing.T) {
+	largeInput(t)
 	const (
 		shortSize   = 10 * 1024
 		sizeRatio   = 4

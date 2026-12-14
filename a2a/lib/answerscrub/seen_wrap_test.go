@@ -217,6 +217,7 @@ var seenWrapRunPattern = regexp.MustCompile(`[A-Za-z0-9][A-Za-z0-9_.-]*`)
 // The whole corpus runs in a plain build; under -race every 7th case does,
 // as the package's other corpus tests do.
 func TestSeenRedactNeverKeepsMoreThanTheUntrackedPath(t *testing.T) {
+	largeInput(t)
 	corpus := seenWrapInnerCorpus()
 	for _, text := range seenWrapCorpus() {
 		corpus = append(corpus, seenWrapCase{text: text})
@@ -317,6 +318,7 @@ func TestSeenRedactTakesTheRestOfAValueThatStartsInsideATakenRest(t *testing.T) 
 // time, the lowest of several readings, a growth just over the bound read
 // again.
 func TestSeenRedactReadsRestsInLinearTime(t *testing.T) {
+	largeInput(t)
 	const (
 		shortLines  = 16000
 		sizeRatio   = 4

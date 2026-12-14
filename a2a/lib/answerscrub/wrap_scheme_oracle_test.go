@@ -70,6 +70,7 @@ func authorizationKeyTails() []string {
 // runs instead: 7 shares no factor with the corpus's dimensions, so the
 // sample still cycles through every spelling, mark, separator and gap.
 func TestTheAuthorizationKeyCheckAcceptsEveryRound2Form(t *testing.T) {
+	largeInput(t)
 	tails := authorizationKeyTails()
 	stride := 1
 	if raceEnabled {
