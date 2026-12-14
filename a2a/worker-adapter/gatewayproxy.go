@@ -174,6 +174,9 @@ func StartGatewayProxyWith(gateway string, log *slog.Logger, opts GatewayProxyOp
 			// An answer cut short or carrying an error breaks the
 			// connection rather than ending it (gatewayproxy_answercheck.go).
 			checkAnswer(resp)
+			// Outermost, so it records how the body ended after every check
+			// above (gatewayproxy_idle.go, watchEnd).
+			watchEnd(resp)
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
