@@ -3,8 +3,8 @@ package answerscrub
 import (
 	"math/rand"
 	"strings"
-	"time"
 	"testing"
+	"time"
 )
 
 // A credential after an Authorization key glued onto a value is redacted,
