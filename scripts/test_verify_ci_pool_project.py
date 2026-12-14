@@ -4251,6 +4251,27 @@ class LedgerReaderSeesTheProjectRepoTest(unittest.TestCase):
         self.assertIsNone(checker.listed_project_repo("kube-agents-evals", path))
         self.assertIsNone(checker.listed_project_repo("kube-agents-evals-7", Path(path.parent) / "absent.txt"))
 
+    def test_the_parse_answers_as_ci_deploys_function_does(self):
+        deploy = (_REPO_ROOT / "hack" / "ci-deploy.sh").read_text(encoding="utf-8")
+        function = re.search(r"(?ms)^project_repo_for_project\(\) \{.*?^\}$", deploy).group(0)
+        lists = ("kube-agents-evals-7\n", "  kube-agents-evals-7 # first\n", "# kube-agents-evals-7\n",
+                 "kube-agents-evals-70\n", "kube-agents-evals-12\nkube-agents-evals-7", "\n\nkube-agents-evals\n",
+                 "kube-agents-evals-7\x0bx\n", "")
+        for text in lists:
+            path = self._listed(text)
+            (path.parent / "eval").mkdir()
+            path = path.rename(path.parent / "eval" / "project-repos.txt")
+            for project in ("kube-agents-evals-7", "kube-agents-evals", "kube-agents-evals-12", ""):
+                proc = subprocess.run(
+                    ["bash", "-c", function + '\nproject_repo_for_project "$1" gke-agentic/x-infra', "bash", project],
+                    env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "SCRIPT_DIR": str(path.parent.parent),
+                         "EVAL_PROJECT_REPOS_FILE": "eval/project-repos.txt"},
+                    capture_output=True, text=True, check=False,
+                )
+                bash = proc.stdout.strip() if proc.returncode == 0 else None
+                with self.subTest(text=text, project=project):
+                    self.assertEqual(bash, checker.listed_project_repo(project, path))
+
     def test_the_list_file_is_the_one_ci_deploy_names(self):
         deploy = (_REPO_ROOT / "hack" / "ci-deploy.sh").read_text(encoding="utf-8")
         found = re.search(r'(?m)^EVAL_PROJECT_REPOS_FILE="([^"]+)"$', deploy)
@@ -4285,8 +4306,10 @@ class LedgerReaderSeesTheProjectRepoTest(unittest.TestCase):
         self.assertNotIn("project repository", result.message)
 
     def test_a_failed_project_repo_read_is_unchecked_not_failed(self):
-        for code, headers in ((503, {}), (403, {"x-ratelimit-remaining": "0"})):
+        for code, headers in ((503, {}), (403, {"x-ratelimit-remaining": "0"}), (403, {}), (None, None)):
             def answer(code=code, headers=headers):
+                if code is None:
+                    raise urllib.error.URLError("timed out")
                 raise urllib.error.HTTPError("u", code, "err", headers, None)
 
             urlopen, _ = self._urlopen(answer)
@@ -4296,6 +4319,31 @@ class LedgerReaderSeesTheProjectRepoTest(unittest.TestCase):
                 warning = " ".join(str(w) for w in result.warnings)
                 self.assertIn("gke-agentic/kube-agents-evals-7-project", warning)
                 self.assertIn("unknown", warning)
+
+    def test_a_shard_with_no_row_reads_the_project_repo_through_the_first_app(self):
+        """ci-eval-pr.sh mints the fixture token through the first App for a
+        project past the table, so that App's installation is the one asked."""
+        readers = (checker.LedgerReader(1000, 5000, "secret-0"),)
+        minted = mock.Mock(return_value=("ghs_fake", "ok", ""))
+        urlopen, seen = self._urlopen(lambda: _Response({}))
+        path = self._listed("kube-agents-evals-25\n")
+        with mock.patch.object(checker, "LEDGER_READERS", readers), \
+             mock.patch.object(checker, "PROJECT_REPOS_FILE", path), \
+             mock.patch.object(checker, "_read_ledger_app_key", return_value=(_FAKE_PEM, "")), \
+             mock.patch.object(checker, "_mint_ledger_token", minted), \
+             mock.patch.object(checker.urllib.request, "urlopen", urlopen):
+            result = checker.check_ledger_read_credential("kube-agents-evals-25")
+        self.assertTrue(result.passed, result.details)
+        self.assertEqual(readers[0], minted.call_args.kwargs["reader"])
+        self.assertEqual("https://api.github.com/repos/gke-agentic/kube-agents-evals-25-project", seen[-1][0])
+        self.assertIn("App 1000 (reader App 1 of 1", result.message)
+
+    def test_the_404_says_to_keep_the_repository_on_the_first_app_until_the_key_is_mounted(self):
+        def not_found():
+            raise urllib.error.HTTPError("u", 404, "Not Found", {}, None)
+
+        urlopen, _ = self._urlopen(not_found)
+        self.assertIn("reader App 1's installation as well", " ".join(self._check(urlopen).details))
 
     def test_the_token_never_reaches_a_message(self):
         def not_found():

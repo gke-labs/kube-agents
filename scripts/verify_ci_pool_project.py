@@ -4687,7 +4687,11 @@ def listed_project_repo(project_id: str, path: Optional[Path] = None) -> Optiona
         text = (path or PROJECT_REPOS_FILE).read_text(encoding="utf-8")
     except FileNotFoundError:
         return None
-    for raw in text.splitlines():
+    if not project_id:
+        return None
+    # "\n" alone, as bash's `read` splits; splitlines() would also split on
+    # \v, \f and the Unicode separators.
+    for raw in text.split("\n"):
         if "".join(raw.split("#", 1)[0].split()) == project_id:
             return f"{GITOPS_REPO_ORG}/{project_id}{PROJECT_REPO_SUFFIX}"
     return None
@@ -4714,7 +4718,9 @@ def _read_project_repo(token: str, slug: str, where: str, timeout: int) -> Tuple
                 f"in hack/eval/project-repos.txt. hack/ci-eval-pr.sh mints the planner fixture's token "
                 "there through this App, so every lease of this project would stop at that mint. An "
                 "organisation owner adds the repository to the same installation as the GitOps one "
-                "(sections 5.4 and 5.14 of docs/ci-pool-projects.md), or the project comes off the list. "
+                "(and, until the Prow job mounts this App's key, to reader App 1's installation as well, "
+                "which is where the eval mints meanwhile; sections 5.4 and 5.14 of "
+                "docs/ci-pool-projects.md), or the project comes off the list. "
                 "(The same 404 covers a repository that does not exist.)"
             ), None
         if exc.code == 403 and (exc.headers or {}).get("x-ratelimit-remaining") == "0":
