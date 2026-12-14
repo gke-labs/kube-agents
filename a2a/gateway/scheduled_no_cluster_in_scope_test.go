@@ -14,19 +14,25 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/lib"
 )
 
-// emptyScopeTest is an install whose scope names one explicit project and a
-// folder, whose one member the publisher lists.
-const emptyScopeTest = `{"present":true,"projects":["explicit-a"],"folders":["123"]}`
+// emptyScopeTest is an install whose scope names two explicit projects and
+// no selector, the only shape whose listing can account for every project.
+const emptyScopeTest = `{"present":true,"projects":["explicit-a","explicit-b"]}`
 
-// scopeDoc describes a resolved document for emptyScopeTest: by default
-// current, fresh, member-b confirmed ok, and every project in scope listed
-// with no cluster. Each field spoils one part of that.
+// folderScopeTest names a folder beside an explicit project. Its one member,
+// member-b, the publisher lists, but a member it left out or failed to
+// resolve leaves no trace in the document, so it never reads as empty.
+const folderScopeTest = `{"present":true,"projects":["explicit-a"],"folders":["123"]}`
+
+// scopeDoc describes a resolved document for a scope: by default current,
+// fresh, every project in scope listed with no cluster, and under a folder
+// its member, member-b, confirmed ok. "The member" is member-b under a folder
+// and explicit-b otherwise. Each field spoils one part of that.
 type scopeDoc struct {
 	staleHash     bool // the publisher hasn't caught up with an edited scope
 	resolvedAgo   time.Duration
 	memberOutcome string   // member-b's row outcome, "ok" when empty
-	memberCluster []string // a cluster member-b's listing holds
-	memberMissing bool     // member-b's listing is absent
+	memberCluster []string // a cluster the member's listing holds
+	memberMissing bool     // the member's listing is absent
 	noMap         bool     // the `clusters` map was left out
 	listingAgo    time.Duration
 	carried       []string // IDs in the publisher's `carried` key
@@ -47,14 +53,19 @@ func (o scopeDoc) render(t *testing.T, decl *scopeDeclaration, now time.Time) st
 	if o.staleHash {
 		hash = "stale"
 	}
+	member, rows := "explicit-b", []any{}
+	if len(decl.Folders) > 0 {
+		member = "member-b"
+		rows = append(rows, map[string]any{"id": member, "via": []string{"folders/123"}, "outcome": outcome, "confirmedAt": stamp})
+	}
 	doc := map[string]any{
 		"v": 1, "resolvedAt": resolved, "memberHash": hash, "state": "ok", "excludedProjects": []string{},
-		"projects": []any{map[string]any{"id": "member-b", "via": []string{"folders/123"}, "outcome": outcome, "confirmedAt": stamp}},
+		"projects": rows,
 	}
 	if !o.noMap {
-		member := [][]string{}
+		memberClusters := [][]string{}
 		if o.memberCluster != nil {
-			member = append(member, o.memberCluster)
+			memberClusters = append(memberClusters, o.memberCluster)
 		}
 		mgmt := [][]string{}
 		if o.mgmtCluster != nil {
@@ -65,7 +76,7 @@ func (o scopeDoc) render(t *testing.T, decl *scopeDeclaration, now time.Time) st
 			scTestManagement: map[string]any{"at": stamp, "clusters": mgmt},
 		}
 		if !o.memberMissing {
-			clusters["member-b"] = map[string]any{"at": listed, "clusters": member}
+			clusters[member] = map[string]any{"at": listed, "clusters": memberClusters}
 		}
 		doc["clusters"] = clusters
 	}
@@ -115,14 +126,16 @@ func startScopedReportRig(t *testing.T, scope string, doc func(*scopeDeclaration
 // failed with the no-cluster-in-scope cause, decided from the scope. Every
 // case short of certain keeps no-stored-report: a scope with a cluster, a
 // listing that is missing, stale, not current or unreadable, a member no
-// probe listed. A run's own narrower scope plays no part.
+// probe listed, and any scope naming a folder, organization, Shared VPC host
+// or Metrics Scope, whose members the publisher may have left out or failed
+// to resolve without a trace. A run's own narrower scope plays no part.
 func TestARunWithNoClusterInScopeIsFailedForThat(t *testing.T) {
 	t.Parallel()
 	// The scope with the management project excluded, and with a cap the
 	// three projects in scope reach or stay under.
-	mgmtExcluded := `{"present":true,"projects":["explicit-a"],"folders":["123"],"exclude":{"projects":["` + scTestManagement + `"]}}`
-	atCap := `{"present":true,"projects":["explicit-a"],"folders":["123"],"maxProjects":3}`
-	underCap := `{"present":true,"projects":["explicit-a"],"folders":["123"],"maxProjects":4}`
+	mgmtExcluded := `{"present":true,"projects":["explicit-a","explicit-b"],"exclude":{"projects":["` + scTestManagement + `"]}}`
+	atCap := `{"present":true,"projects":["explicit-a","explicit-b"],"maxProjects":3}`
+	underCap := `{"present":true,"projects":["explicit-a","explicit-b"],"maxProjects":4}`
 	cases := map[string]struct {
 		scope string
 		doc   scopeDoc
@@ -134,7 +147,14 @@ func TestARunWithNoClusterInScopeIsFailedForThat(t *testing.T) {
 		"a member holds a cluster":            {doc: scopeDoc{memberCluster: []string{"us-east1", "prod"}}, want: scheduledCauseNoStoredReport},
 		"the scope edited since the listing":  {doc: scopeDoc{staleHash: true}, want: scheduledCauseNoStoredReport},
 		"the listing two days old":            {doc: scopeDoc{resolvedAgo: 48 * time.Hour}, want: scheduledCauseNoStoredReport},
-		"a member that can't be read":         {doc: scopeDoc{memberOutcome: "denied"}, want: scheduledCauseNoStoredReport},
+		"a folder's member that can't be read": {scope: folderScopeTest, doc: scopeDoc{memberOutcome: "denied"}, want: scheduledCauseNoStoredReport},
+		// Every project listed and empty, but a selector's members may be
+		// missing without a trace: a folder left out whole for the cap, or a
+		// source denied beside one that answered.
+		"a folder, every member listed empty": {scope: folderScopeTest, want: scheduledCauseNoStoredReport},
+		"an organization":                     {scope: `{"present":true,"projects":["explicit-a","explicit-b"],"organizations":["456"]}`, want: scheduledCauseNoStoredReport},
+		"a Shared VPC host":                   {scope: `{"present":true,"projects":["explicit-a","explicit-b"],"sharedVpcHosts":["host-p"]}`, want: scheduledCauseNoStoredReport},
+		"a Metrics Scope":                     {scope: `{"present":true,"projects":["explicit-a","explicit-b"],"metricsScopes":["scoping-p"]}`, want: scheduledCauseNoStoredReport},
 		"a member no probe has listed":        {doc: scopeDoc{memberMissing: true}, want: scheduledCauseNoStoredReport},
 		"no cluster listing":                  {doc: scopeDoc{noMap: true}, want: scheduledCauseNoStoredReport},
 		"a member's listing two days old":     {doc: scopeDoc{listingAgo: 48 * time.Hour}, want: scheduledCauseNoStoredReport},

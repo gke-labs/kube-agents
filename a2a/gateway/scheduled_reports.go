@@ -916,8 +916,12 @@ func (g *Gateway) expectsStoredReport(rec *SessionRecord, ref TaskRef) bool {
 }
 
 // scopeHoldsNoCluster reports whether the install's scope definitely holds
-// no cluster (#9372): every project in scope has been listed and none holds a
-// cluster. It asks what the scope holds, not what a delegation would accept
+// no cluster (#9372): the scope names projects only, every one has been
+// listed, and none holds a cluster. A scope naming a folder, organization,
+// Shared VPC host or Metrics Scope never does: the publisher can leave a
+// selector's members out (a container over the cap is skipped whole) or fail
+// to resolve one source while another answers, and its document says neither,
+// so an empty listing there isn't an empty scope. It asks what the scope holds, not what a delegation would accept
 // (profileScopeClusters' page, which leaves a refused project out unseen), so
 // the run's own scope plays no part. Anything less than certain is false and
 // keeps scheduledCauseNoStoredReport: a scope file that doesn't read or
@@ -934,6 +938,9 @@ func (g *Gateway) expectsStoredReport(rec *SessionRecord, ref TaskRef) bool {
 func (g *Gateway) scopeHoldsNoCluster() bool {
 	decl, err := loadScope(g.cfg.ScopeFile)
 	if err != nil || decl == nil || !decl.Present {
+		return false
+	}
+	if len(decl.Folders)+len(decl.Organizations)+len(decl.SharedVpcHosts)+len(decl.MetricsScopes) > 0 {
 		return false
 	}
 	doc, err := g.loadResolvedScope()
@@ -974,9 +981,8 @@ func (g *Gateway) scopeHoldsNoCluster() bool {
 			}
 		}
 	}
-	// The publisher drops over-cap members without a trace, which happens
-	// only once the counted set reaches the cap; with no management project
-	// named its slot is still reserved.
+	// Explicit projects past the cap are dropped without a trace too; with no
+	// management project named its slot is still reserved.
 	counted := len(candidates)
 	if g.cfg.ManagementProject == "" {
 		counted++
