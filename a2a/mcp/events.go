@@ -178,9 +178,10 @@ type eventLog struct {
 
 // The bounds on what a conversation keeps of its status lines and notices
 // (#9081): a line or notice past maxStatusTextRunes is cut, and past the
-// count the least recently written goes, a delegated child's line before a
-// turn's own. Across every conversation they
-// hold at most maxStatusBytesTotal; past it a new one isn't kept.
+// count the least recently written notice goes, and for lines the order
+// keepLineLocked gives (a line moved past waiting, then a delegated child's,
+// then any). Across every conversation they hold at most
+// maxStatusBytesTotal; past it a new one isn't kept.
 const (
 	maxStatusLines     = 32
 	maxLateNotices     = 16
