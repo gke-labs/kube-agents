@@ -3672,10 +3672,10 @@ func redactPartPiecesAtMarkers(s string, parts, creds []string) string {
 			continue
 		}
 		seen[c] = true
-		if len(finders) == lastStepPieceCreds {
-			// More credentials than are read one by one: each marker takes
-			// in the whole run of credential bytes by it instead, failing
-			// closed.
+		if len(finders) == lastStepPieceCreds || len(c) > lastStepPieceWindow {
+			// More credentials than are read one by one, or one longer than
+			// the read: each marker takes in the whole run of credential
+			// bytes by it instead, failing closed.
 			overflow, finders = true, nil
 			break
 		}
@@ -3808,11 +3808,15 @@ func kmpStep(p string, fail []int, q int, c byte) int {
 }
 
 // credentialByte says whether c can stand in a credential the last step
-// redacts (gluedAuthorizationPattern's credential): a marker's own brackets,
-// blanks, quotes and the punctuation that ends a value cannot.
+// redacts (gluedAuthorizationPattern's credential): any byte but those it
+// stops at (credentialStopBytes).
 func credentialByte(c byte) bool {
-	return c > ' ' && strings.IndexByte("\"'`,;)]}>|[\\", c) < 0
+	return strings.IndexByte(credentialStopBytes, c) < 0
 }
+
+// credentialStopBytes are the bytes gluedAuthorizationPattern's credential
+// stops at: RE2's \s and the punctuation in its class.
+const credentialStopBytes = "\t\n\f\r \"'`,;)]}>|[\\"
 
 // jwtPartByte says whether c can stand in a JWT part.
 func jwtPartByte(c byte) bool {

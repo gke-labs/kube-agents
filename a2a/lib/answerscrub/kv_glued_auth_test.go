@@ -2,6 +2,7 @@ package answerscrub
 
 import (
 	"math/rand"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -252,5 +253,21 @@ func TestGluedAuthorizationManyCredentialsFailClosed(t *testing.T) {
 	in := "x Zq7Syn" + Redacted + "thPiece end"
 	if got, want := redactLastStep(in, lastStepTexts{creds: creds}), "x "+Redacted+" end"; got != want {
 		t.Errorf("redactLastStep = %q, want %q", got, want)
+	}
+}
+
+// A credential longer than the read fails closed too, and the byte test
+// matches the pattern's credential class.
+func TestGluedAuthorizationLongerThanTheReadAndByteClass(t *testing.T) {
+	long := "Zq7" + strings.Repeat("x", lastStepPieceWindow+10)
+	in := "x Zq7" + strings.Repeat("x", 20) + Redacted + strings.Repeat("x", lastStepPieceWindow-20) + " end"
+	if got := redactLastStep(in, lastStepTexts{creds: []string{long}}); strings.Contains(got, "xxxx") {
+		t.Errorf("redactLastStep left a piece of a credential longer than the read: %.80q", got)
+	}
+	re := regexp.MustCompile(`^[^\s"'\x60,;)\]}>|\[\\]$`)
+	for c := 0; c < 256; c++ {
+		if got, want := credentialByte(byte(c)), re.MatchString(string([]byte{byte(c)})); got != want && c < 0x80 {
+			t.Errorf("credentialByte(%#x) = %v, the pattern's class says %v", c, got, want)
+		}
 	}
 }
