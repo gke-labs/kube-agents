@@ -2137,6 +2137,10 @@ start_project_write_token() { # <label> <file>
   PROJECT_WRITE_TOKEN_RENEWER=""
   PROJECT_WRITE_TOKEN_LAST_FAILURE=""
   PROJECT_WRITE_TOKEN_MINTED=""
+  if [ "${EVAL_FORGE_KIND:-github}" = "gitlab" ] && [ -n "${EVAL_PROJECT_REPO:-}" ]; then
+    echo "WARNING: Project repo write token (${label}): a project repository is set on a GitLab run, which declares none; the unit does not run." >&2
+    return 1
+  fi
   if [ -z "${EVAL_PROJECT_REPO:-}" ]; then
     echo "Project repo write token (${label}): PROJECT_ID=${PROJECT_ID:-unset} has no project repository on this install (hack/eval/project-repos.txt); nothing minted, and a case that plants there is refused by its stack"
     return 0
@@ -2653,8 +2657,8 @@ reset_agent_pulls() { # <label>  -> 0 when the repository is clean, non-zero whe
 # planner fixture plants there (PROJECT_PLANTED_FILES in the helper), deleted
 # when they carry the stack label and read back, with a token minted narrowed
 # to EVAL_PROJECT_REPO and PROJECT_REPO_WRITE_PERMISSIONS (contents: write)
-# alone; no pull request or branch there is read. The fixture's own apply
-# rewrites or removes the same files in each unit, so this is for a run killed
+# alone; no pull request or branch there is read. The fixture's apply is to
+# rewrite or remove the same files in each unit, so this is for a run killed
 # before its destroy. Skipped, with a line, where the install declares no
 # project repository. Like the lease-time pulls reset, a failure is a warning
 # and the run goes on. Returns 0 when the files are gone.
@@ -3711,7 +3715,7 @@ echo "✓ Seeded-fleet fixture state read in $((SECONDS - STEP_START))s"
 profile_begin "lease resets: ledgers, agent pulls, scope exclusion, scheduled audits"
 reset_audit_ledgers "lease"
 reset_agent_pulls "lease" || echo "WARNING: Agent pulls reset (lease): the repository is not clean; every unit of a case that requests a pull request runs its own reset first and does not run when that fails too." >&2
-reset_project_repo "lease" || echo "WARNING: Project repo reset (lease): the project repository may hold a planted file; the planner fixture's apply rewrites or removes its own in each unit." >&2
+reset_project_repo "lease" || echo "WARNING: Project repo reset (lease): the project repository may hold a planted file; a stack that plants there rewrites or removes its own at apply." >&2
 probe_gitlab_ledger_path "lease" || exit 1
 # A scope a killed run left excluded (scope_exclude_restore, above), put back
 # before anything is graded. A restore that does not settle stops the run: every

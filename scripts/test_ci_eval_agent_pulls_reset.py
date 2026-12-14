@@ -1122,8 +1122,9 @@ def run_project_main(github, *args, repo=PROJECT_REPO):
 
 class ProjectRepoResetTest(unittest.TestCase):
     def test_the_planted_project_files_are_pinned(self):
-        # Literal, as bench/tf/prebuilt/project-planner-fixture/plant.py's
-        # PROJECT_PATHS writes them: the plan and its two quiet-for lessons.
+        # Literal: the plan and its two quiet-for lessons, as the planner
+        # fixture's plan cases will plant them (its PROJECT_PATHS, which
+        # arrive with that change; whichever lands second compares the two).
         self.assertEqual(
             helper.PROJECT_PLANTED_FILES,
             ("knowledge/plan/PLN-2026-901.md", "knowledge/lesson/LES-2026-904.md", "knowledge/lesson/LES-2026-905.md"),

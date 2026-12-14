@@ -1813,6 +1813,9 @@ EVAL_PROJECT_REPOS_FILE="eval/project-repos.txt"
 # Prints <GitOps owner>/<project id>-project when <project id> is listed in
 # EVAL_PROJECT_REPOS_FILE; returns 1 otherwise. Comments and blank lines are
 # skipped. hack/ci-eval-pr.sh lifts this function to name the same repository.
+# The owner is the GitOps repository's, which is gke-agentic for every pool
+# project; the reset (expected_project_repo in hack/ci_reset_agent_pulls.py)
+# accepts only that owner.
 project_repo_for_project() { # <project id> <GitOps owner/name>
   local line list="${SCRIPT_DIR}/${EVAL_PROJECT_REPOS_FILE}"
   [ -n "$1" ] && [ -n "$2" ] && [ -f "${list}" ] || return 1
@@ -1835,6 +1838,8 @@ if [ "${EVAL_FORGE_KIND}" = "github" ] && [ -z "${EVAL_GITOPS_REPO:-}" ] && [ -n
     PROJECT_REPO=""
     echo "Project repo: none declared (${PROJECT_ID} is not listed in hack/${EVAL_PROJECT_REPOS_FILE}: its project repository is not onboarded)"
   fi
+else
+  echo "Project repo: none declared (only a pool project's GitHub install, with no EVAL_GITOPS_REPO, declares one)"
 fi
 
 # The in-cluster half of the token path. gitRepo alone only tells the agent

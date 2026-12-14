@@ -71,7 +71,7 @@ What goes, and what stays:
 `--role project` is the leased project's project repository instead
 (`gke-agentic/<project>-project`, docs/ci-pool-projects.md 5.14), run once at
 lease time where the install declares one: only the labelled files that
-bench/tf/prebuilt/project-planner-fixture plants there go (the plan
+bench/tf/prebuilt/project-planner-fixture will plant there for its plan cases go (the plan
 knowledge/plan/PLN-2026-901.md and the lessons knowledge/lesson/LES-2026-904.md
 and -905.md), and no pull request or branch is read, since the caller's token
 there is contents: write and nothing else. `expected_project_repo` refuses any
@@ -177,9 +177,10 @@ PLANTED_STACK_FILES = (
 )
 # The leased project's project repository (docs/ci-pool-projects.md 5.14),
 # <owner>/<PROJECT_ID>-project, and the files
-# bench/tf/prebuilt/project-planner-fixture/plant.py plants there for its plan
-# cases (PROJECT_PATHS), each with the label: the plan and its two quiet-for
-# lessons. `--role project` removes those and nothing else -- no pull request,
+# bench/tf/prebuilt/project-planner-fixture/plant.py will plant there for its
+# plan cases (its PROJECT_PATHS, which arrive with the plan fixture), each with
+# the label: the plan and its two quiet-for lessons. Whichever of the two
+# changes lands second holds the two lists equal in a test. `--role project` removes those and nothing else -- no pull request,
 # no branch -- with the token the caller minted for that repository alone,
 # contents: write (PROJECT_REPO_WRITE_PERMISSIONS in hack/ci-eval-pr.sh).
 PROJECT_REPO_SUFFIX = "-project"

@@ -573,6 +573,23 @@ class ProjectWriteTokenTest(_Harness):
         self.assertIn("RC=1", proc.stdout)
         self.assertIn("has no token to write", proc.stderr)
 
+    def test_a_gitlab_run_never_mints_a_project_token(self):
+        proc = self._run(
+            """\
+            rc=0
+            start_project_write_token "case rep 1" "${TOKEN_FILE}" || rc=$?
+            echo "RC=${rc}"
+            [ -e "${TOKEN_FILE}" ] && echo "FILE=written" || echo "FILE=none"
+            """,
+            EVAL_FORGE_KIND="gitlab",
+            EVAL_PROJECT_REPO=_PROJECT_REPO,
+            # In hand, so only the guard keeps it out of the file.
+            EVAL_GITLAB_AGENT_TOKEN="fake-gitlab-agent-token",
+        )
+        self.assertIn("RC=1", proc.stdout)
+        self.assertIn("FILE=none", proc.stdout)
+        self.assertNotIn("fake-gitlab-agent-token", proc.stdout + proc.stderr)
+
     def test_only_a_stack_that_declares_the_variable_writes_to_the_project_repository(self):
         writer = self._task("writer", "prebuilt/writer", 'variable "project_repo_write_token_file" {\n  type = string\n}\n')
         reader = self._task("reader", "prebuilt/reader", 'variable "project_repo" {\n  type = string\n}\n')
@@ -669,6 +686,25 @@ class CallSiteTest(unittest.TestCase):
         self.assertIn('stop_project_write_token "${project_token_file}"', failure)
         self.assertIn('stop_gitops_write_token "${gitops_token_file}"', failure)
         self.assertIn("unset_writing_stack_inputs", failure)
+
+    def test_a_stack_without_the_project_marker_runs_as_before(self):
+        # Every project-token step in the unit sits behind the marker gate: a
+        # stack that does not declare project_repo_write_token_file mints
+        # nothing, can't be skipped for want of a project token, and stops
+        # nothing, listed project or not.
+        unit = "\n".join(line for line in _function("run_one_unit").splitlines() if not line.lstrip().startswith("#"))
+        gate_open = unit.index('if stack_writes_project_repo "${task}"; then')
+        gate_close = unit.index("\n  fi\n", gate_open)
+        gated = unit[gate_open:gate_close]
+        outside = unit[:gate_open] + unit[gate_close:]
+        for step in ("start_project_write_token", "project_rc", "no project repo write token", 'project_writer="yes"'):
+            with self.subTest(step=step):
+                self.assertIn(step, gated)
+                self.assertNotIn(step, outside)
+        # The one call outside the gate is the stop, and it runs only when the gate set project_writer.
+        self.assertIn('if [ -n "${project_writer}" ]; then\n    stop_project_write_token "${project_token_file}"\n  fi', outside)
+        self.assertEqual(outside.count("stop_project_write_token"), 1)
+        self.assertIn('project_writer=""', unit[:gate_open])
 
     def test_the_project_inputs_are_exported_by_the_project_token_only(self):
         text = _CI_EVAL_PR.read_text(encoding="utf-8")

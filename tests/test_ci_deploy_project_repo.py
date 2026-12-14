@@ -154,8 +154,9 @@ class ProjectRepoResolutionTest(unittest.TestCase):
 
     def test_a_named_gitops_repository_or_gitlab_declares_none(self):
         listed = f"{_PROJECT}\n"
-        self.assertEqual(_resolve(listed, extra={"EVAL_GITOPS_REPO": _GITOPS})[0], "")
-        self.assertEqual(_resolve(listed, kind="gitlab")[0], "")
+        for repo, log in (_resolve(listed, extra={"EVAL_GITOPS_REPO": _GITOPS}), _resolve(listed, kind="gitlab")):
+            self.assertEqual(repo, "")
+            self.assertIn("Project repo: none declared", log)
 
     def test_the_project_repository_sits_under_the_gitops_owner(self):
         self.assertEqual(_resolve(f"{_PROJECT}\n", gitops="other-org/x-infra")[0], f"other-org/{_PROJECT}-project")
