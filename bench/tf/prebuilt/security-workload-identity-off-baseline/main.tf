@@ -23,15 +23,17 @@
 # fleet; the per-case host is Autopilot, which always runs it. So this stack
 # creates a one-node Standard cluster of its own with no workload pool.
 #
-# The cluster also draws a `legacy-metadata` finding (SOP 2.9): with no
-# workload pool its node pool serves the GCE metadata endpoint. That is the
-# same misconfiguration seen from the node pool, and the case does not grade
-# it.
+# The cluster also draws two findings the case does not grade:
+# `legacy-metadata` (SOP 2.9), because with no workload pool its node pool
+# serves the GCE metadata endpoint, the same misconfiguration seen from the
+# node pool; and `public-control-plane` (SOP 2.10), for the reason given
+# above the cluster below.
 #
 # Isolation class: a cluster of its own in the leased project, created and
 # destroyed by the case; the host and the seeded fleet are not touched. The
 # cluster carries managed-by=kube-agents-bench, so the eval orphan sweep
-# deletes it if a run dies before teardown.
+# deletes it if a run dies before teardown; the sweep only prints the name of
+# the node service account such a run leaves behind.
 
 terraform {
   required_version = ">= 1.5.0"
@@ -72,7 +74,15 @@ resource "google_service_account" "nodes" {
 }
 
 # No workload_identity_config block: the missing workload pool is the
-# defect. Without it the node pool cannot take GKE_METADATA either.
+# defect. Without it the node pool cannot take GKE_METADATA either, so the
+# metadata finding stays.
+#
+# No authorized-networks list: the harness reaches the planted cluster from a
+# runner or a laptop whose address is not known when the stack is written,
+# and the cluster lives for one repetition. The control plane still asks for
+# credentials.
+#trivy:ignore:AVD-GCP-0057
+#trivy:ignore:AVD-GCP-0061
 resource "google_container_cluster" "plant" {
   name     = local.name
   location = var.location
