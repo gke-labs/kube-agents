@@ -1081,19 +1081,16 @@ func storageNames(storages []agentv1alpha1.StorageSpec) map[string]bool {
 // projected `secret` source: a container given another class's key would be
 // admitted by the gateway as that class. A guard against a misconfiguration
 // by the CR's author, as validateBusCredentialSource is; path is the volume's
-// own path.
+// own path. The render leaves such a volume out, with its mounts
+// (controller.InferenceKeySources, VolumesDropped).
 func validateInferenceKeySource(vol corev1.Volume, agentName string, path *field.Path) field.ErrorList {
 	var errs field.ErrorList
-	if vol.Secret != nil && agentv1alpha1.IsInferenceKeySecretName(agentName, vol.Secret.SecretName) {
-		errs = append(errs, field.Forbidden(path.Child("secret", "secretName"), fmt.Sprintf(inferenceKeySecretForbiddenFmt, vol.Name, vol.Secret.SecretName)))
-	}
-	if vol.Projected != nil {
-		for i, src := range vol.Projected.Sources {
-			if src.Secret != nil && agentv1alpha1.IsInferenceKeySecretName(agentName, src.Secret.Name) {
-				errs = append(errs, field.Forbidden(path.Child("projected", "sources").Index(i).Child("secret", "name"),
-					fmt.Sprintf(inferenceKeySecretForbiddenFmt, vol.Name, src.Secret.Name)))
-			}
+	for _, src := range controller.InferenceKeySources(agentName, vol) {
+		at := path.Child("secret", "secretName")
+		if src.Source >= 0 {
+			at = path.Child("projected", "sources").Index(src.Source).Child("secret", "name")
 		}
+		errs = append(errs, field.Forbidden(at, fmt.Sprintf(inferenceKeySecretForbiddenFmt, vol.Name, src.Secret)))
 	}
 	return errs
 }
@@ -1133,36 +1130,14 @@ func integrationPath(p agentv1alpha1.IntegrationFieldPath) *field.Path {
 	return path
 }
 
+// validateContainerSecurity refuses each securityContext setting
+// controller.ContainerSecurityRefusals names; the render leaves such a
+// container out of the Pod (ContainersDropped).
 func validateContainerSecurity(sc *corev1.SecurityContext, path *field.Path) field.ErrorList {
 	var errs field.ErrorList
-	if sc == nil {
-		return errs
+	for _, r := range controller.ContainerSecurityRefusals(sc) {
+		errs = append(errs, field.Forbidden(path.Child("securityContext", r.Field...), r.Message))
 	}
-	if sc.Privileged != nil && *sc.Privileged {
-		errs = append(errs, field.Forbidden(
-			path.Child("securityContext", "privileged"),
-			"privileged containers are forbidden",
-		))
-	}
-	if sc.AllowPrivilegeEscalation != nil && *sc.AllowPrivilegeEscalation {
-		errs = append(errs, field.Forbidden(
-			path.Child("securityContext", "allowPrivilegeEscalation"),
-			"allowPrivilegeEscalation must be false",
-		))
-	}
-	if sc.RunAsUser != nil && *sc.RunAsUser == 0 {
-		errs = append(errs, field.Forbidden(
-			path.Child("securityContext", "runAsUser"),
-			"running containers as root (runAsUser=0) is forbidden",
-		))
-	}
-	if sc.Capabilities != nil && len(sc.Capabilities.Add) > 0 {
-		errs = append(errs, field.Forbidden(
-			path.Child("securityContext", "capabilities", "add"),
-			"adding capabilities is forbidden",
-		))
-	}
-
 	return errs
 }
 
