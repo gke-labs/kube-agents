@@ -12,7 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for the project review's state script (persona skills/project-review/scripts/planner_state.py).
+"""Unit tests for the project review's state script (persona skills/project-review/scripts/planner_state.py),
+its review state and its two chat commands, `proposal` and `plan-proposal`.
 
 Here rather than beside the script: the persona directory is the image's
 content, and its manifest covers every file in it.
@@ -479,6 +480,17 @@ class TheProposal(unittest.TestCase):
             with self.subTest(over=over), self.assertRaisesRegex(ps.Refused, why):
                 self.make(**over)
 
+    def test_a_record_title_outside_the_bmp_is_written_as_itself(self):
+        out = self.make(title="probe first \U0001F680")
+        self.assertIn("\U0001F680", out["file"])
+        with self.assertRaisesRegex(ps.Refused, "don't read alike"):
+            self.make(title="a\x7fb")
+        with self.assertRaisesRegex(ps.Refused, "LES-YYYY-NNN"):
+            self.make(record_id="LES-2026-\u0660\u0661\u0662")
+        with self.assertRaisesRegex(ps.Refused, "one token"):
+            self.make(scope={"resources": ["Deployment/shop/a\x7fb"]})
+        self.assertIn('- "Deployment/shop/caf\u00e9"', self.make(scope={"resources": ["Deployment/shop/caf\u00e9"]})["file"])
+
     def test_the_id_takes_the_year_of_the_date(self):
         out = self.make(record_id="LES-2027-001", today="2027-01-04")
         self.assertEqual(out["path"], "knowledge/lesson/LES-2027-001.md")
@@ -509,6 +521,164 @@ class TheProposal(unittest.TestCase):
         for case in cases:
             with self.subTest(case=case):
                 self.assertEqual(ps.source_refusal({"type": case["type"], "ref": case["ref"]}, managed), case["want"])
+
+
+PLAN_ROWS = HERE.parents[2] / "tests" / "data" / "plan_records.json"
+VALIDATOR = HERE.parents[1] / "platform" / "skills" / "decision-memory" / "scripts" / "decision_memory.py"
+
+
+def _validate_project_repo(files: dict) -> dict:
+    import subprocess
+    with tempfile.TemporaryDirectory() as tmp:
+        for rel, text in files.items():
+            path = Path(tmp) / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        done = subprocess.run([sys.executable, str(VALIDATOR), "--repo", tmp, "validate", "--project"],
+                              capture_output=True, text=True, check=False)
+        return json.loads(done.stdout)
+
+
+class ThePlanProposal(unittest.TestCase):
+    PHASES = [
+        {"name": "staging", "gate": [{"kind": "pr-merged", "ref": "acme/gitops#310"},
+                                     {"kind": "quiet-for", "days": 7, "cites": "acme/gitops#297"}]},
+        {"name": "prod", "gate": [{"kind": "pr-merged", "ref": "acme/gitops#311"}]},
+    ]
+
+    def make(self, **over):
+        args = dict(plan_id="PLN-2026-014", title="Roll the checkout-api liveness fix to prod",
+                    intent="Stop the warm-up crash loop in prod without a second outage.",
+                    sources=[{"type": "pr", "ref": "acme/gitops#297"}], phases=self.PHASES,
+                    managed=["acme/gitops"], project_repo="acme/records", branch="main",
+                    body="Staging first: a week quiet there before prod.\n", today="2026-12-14")
+        args.update(over)
+        return ps.plan_proposal(**args)
+
+    def test_the_file_path_and_link_a_person_needs(self):
+        out = self.make()
+        self.assertEqual(out["path"], "knowledge/plan/PLN-2026-014.md")
+        self.assertTrue(out["file"].startswith("---\ntype: plan\nid: PLN-2026-014\n"))
+        self.assertIn("status: active\n", out["file"])
+        self.assertTrue(out["link"].startswith("https://github.com/acme/records/new/main?filename=knowledge/plan/PLN-2026-014.md&value="))
+        from urllib.parse import parse_qs, urlsplit
+        self.assertEqual(parse_qs(urlsplit(out["link"]).query)["value"], [out["file"]])
+
+    def test_only_the_first_phase_is_approved(self):
+        import yaml
+        meta = yaml.safe_load(self.make()["file"].split("---\n")[1])
+        self.assertEqual([p["approved"] for p in meta["phases"]], [True, False])
+        self.assertEqual(meta["phases"][0]["gate"][1], {"kind": "quiet-for", "days": 7, "cites": "acme/gitops#297"})
+
+    def test_the_merged_plan_is_recallable(self):
+        # The default branch is the approved state: once merged, the file is an
+        # active plan the project query recalls (status active) and the
+        # validator passes, with no curator rule to promote it.
+        import yaml
+        out = self.make()
+        meta = yaml.safe_load(out["file"].split("---\n")[1])
+        self.assertEqual(meta["status"], "active")
+        self.assertEqual(ps.plan_refusals(meta), [])
+        report = _validate_project_repo({out["path"]: out["file"]})
+        self.assertTrue(report["ok"], report["problems"])
+
+    def test_the_plan_passes_the_records_own_validator(self):
+        out = self.make()
+        report = _validate_project_repo({out["path"]: out["file"]})
+        self.assertTrue(report["ok"], report["problems"])
+        self.assertEqual(report["records"], 1)
+
+    def test_awkward_text_still_passes_the_validator(self):
+        out = self.make(title='a "quoted": title #1', intent="colons: and # hashes\tand tabs",
+                        phases=[{"name": "yes", "gate": [{"kind": "record-active", "ref": "DEC-2026-003"}]},
+                                {"name": "- dash", "gate": [{"kind": "issue-closed", "ref": "acme/gitops#9"}]}])
+        report = _validate_project_repo({out["path"]: out["file"]})
+        self.assertTrue(report["ok"], report["problems"])
+
+    def test_text_outside_the_bmp_is_written_as_itself(self):
+        # json.dumps's surrogate-pair escape is refused by the curator's reader.
+        out = self.make(title="Roll the fix \U0001F680", intent="go \U0001F680 now",
+                        phases=[{"name": "staging \U0001F680", "gate": self.PHASES[0]["gate"]}, self.PHASES[1]])
+        self.assertNotIn("\\ud83d", out["file"])
+        self.assertIn("\U0001F680", out["file"])
+        report = _validate_project_repo({out["path"]: out["file"]})
+        self.assertTrue(report["ok"], report["problems"])
+
+    def test_characters_the_readers_take_differently_are_refused(self):
+        for char in ("\x7f", "\x85", "\x0b", "\u2028", "\ufeff", "\ud83d"):
+            for over in ({"title": f"a{char}b"}, {"intent": f"a{char}b"},
+                         {"phases": [{"name": f"a{char}", "gate": self.PHASES[0]["gate"]}]}):
+                with self.subTest(char=repr(char), over=list(over)), self.assertRaisesRegex(ps.Refused, "don't read alike"):
+                    self.make(**over)
+
+    def test_ids_and_record_refs_take_ascii_digits_alone(self):
+        with self.assertRaisesRegex(ps.Refused, "PLN-YYYY-NNN"):
+            self.make(plan_id="PLN-2026-\u0660\u0661\u0662")
+        with self.assertRaisesRegex(ps.Refused, "DEC- or LES-"):
+            self.make(phases=[{"name": "a", "gate": [{"kind": "record-active", "ref": "DEC-2026-\u0660\u0661\u0662"}]}])
+
+    def test_the_intent_limit_counts_the_trimmed_text(self):
+        out = self.make(intent=" " * 590 + "abcdefghijkl")
+        self.assertIn('intent: "abcdefghijkl"', out["file"])
+
+    def test_a_plan_the_curator_would_drop_is_not_offered(self):
+        for over, why in (
+            ({"plan_id": "DEC-2026-014"}, "PLN-YYYY-NNN"),
+            ({"plan_id": "PLN-2027-001"}, "year of its date, 2026"),
+            ({"title": "two\nlines"}, "one line"),
+            ({"intent": " "}, "intent"),
+            ({"sources": []}, "no-source"),
+            ({"sources": [{"type": "pr", "ref": "acme/other#1"}]}, "repo-not-managed"),
+            ({"phases": []}, "1 to 6 phases"),
+            ({"phases": [{"name": str(i), "gate": [{"kind": "pr-merged", "ref": "acme/gitops#1"}]} for i in range(7)]}, "1 to 6 phases"),
+            ({"phases": [{"name": "a", "gate": []}]}, "gate must be a list"),
+            ({"phases": [{"name": "a", "gate": [{"kind": "quiet-for", "days": 400, "cites": "acme/gitops#1"}]}]}, "whole number"),
+            ({"phases": [{"name": "a", "gate": [{"kind": "record-active", "ref": "PLN-2026-001"}]}]}, "DEC- or LES-"),
+            ({"phases": [{"name": "a", "gate": [{"kind": "pr-merged", "ref": "acme/gitops#1"}]}] * 2}, "repeats"),
+            ({"phases": [{"name": "a", "approved": True, "gate": [{"kind": "pr-merged", "ref": "acme/gitops#1"}]}]}, "carries no `approved`"),
+            ({"phases": {"name": "a"}}, "JSON list"),
+            ({"project_repo": "records"}, "owner/name"),
+            ({"branch": "../main"}, "branch name"),
+            ({"body": "---\ntype: plan\n---\n"}, "frontmatter fence"),
+        ):
+            with self.subTest(over=over), self.assertRaisesRegex(ps.Refused, why):
+                self.make(**over)
+
+    def test_the_command_line_writes_nothing_and_prints_the_three(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            body = Path(tmp) / "body.md"
+            body.write_text("Staging first.\n")
+            phases = Path(tmp) / "phases.json"
+            phases.write_text(json.dumps(self.PHASES))
+            before = sorted(Path(tmp).iterdir())
+            code, out = ps.run(["plan-proposal", "--id", "PLN-2026-014", "--title", "t", "--intent", "i",
+                                "--source", "pr:acme/gitops#297", "--managed", "acme/gitops",
+                                "--phases-file", str(phases), "--project-repo", "acme/records",
+                                "--body-file", str(body), "--date", "2026-12-14"],
+                               store_factory=lambda: self.fail("a plan proposal opens no store"))
+            self.assertEqual(code, 0, out)
+            self.assertEqual(set(out), {"path", "file", "link", "link_has_file"})
+            self.assertEqual(sorted(Path(tmp).iterdir()), before)
+
+    def test_the_validator_agrees_with_the_shared_plan_rows(self):
+        # tests/data/plan_records.json holds the curator and decision_memory.py
+        # to the same rows; plan_refusals answers each project row as they do.
+        import yaml
+        rows = [r for r in json.loads(PLAN_ROWS.read_text(encoding="utf-8"))["cases"] if r["project"]]
+        self.assertGreater(len(rows), 30)
+        checked = 0
+        for row in rows:
+            try:
+                meta = yaml.safe_load(row["text"].split("---\n")[1])
+            except yaml.YAMLError:
+                continue
+            if not isinstance(meta, dict) or meta.get("type") != "plan":
+                continue
+            checked += 1
+            with self.subTest(row=row["name"]):
+                meta = dict(meta, id=str(meta.get("id") or ""))
+                self.assertEqual(ps.plan_refusals(meta) == [], row["valid"], ps.plan_refusals(meta))
+        self.assertGreater(checked, 30)
 
 
 if __name__ == "__main__":
