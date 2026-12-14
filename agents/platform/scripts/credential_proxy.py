@@ -1077,6 +1077,16 @@ WATCHER_K8S_PORT = 443
 # cut at the cap, which client-go answers by re-watching.
 WATCHER_WATCH_READ_TIMEOUT_S = 1100
 WATCHER_WATCH_MAX_S = 3600
+# How often an idle watch stream wakes from select.poll() to check watch
+# deadlines; downstream disconnects wake select.poll() immediately.
+WATCHER_WATCH_POLL_INTERVAL_S = 2.0
+# Trailing bytes http.client.HTTPResponse._read1_chunked leaves in its
+# BufferedReader between chunks; seeing only these means the next chunk has
+# not arrived yet.
+WATCHER_CHUNK_IDLE_TAIL = frozenset({b"", b"\r", b"\r\n"})
+WATCHER_WAIT_READY = "ready"
+WATCHER_WAIT_PEER_CLOSED = "peer_closed"
+WATCHER_WAIT_MAX_ELAPSED = "max_elapsed"
 # Forwarded from the caller when it has this shape: client-go negotiates JSON or
 # protobuf with it.
 WATCHER_K8S_ACCEPT_SHAPE = re.compile(r"^[\x20-\x7e]{1,256}\Z")
@@ -12946,6 +12956,20 @@ GIT_PUSH_RECURSE_SUBMODULES_REFUSAL = (
     "inside each submodule too, and the broker judges only the repository that the command names."
 )
 
+# A push option (`-o`, `--push-option`) is sent to the remote, which may act on
+# it; the push guard does not read it, so a push that carries one is refused, in
+# each spelling git takes: `-o` alone or in a cluster of short options, and each
+# prefix of `--push-option` that names it alone (`--pu` and longer). The repository
+# setting `push.pushOption` sends options with no flag in argv; `GIT_FORCED_CONFIG`
+# pins it empty, which resets git's list. The text is fixed.
+GIT_PUSH_OPTION_FLAG = "--push-option"
+GIT_PUSH_OPTION_SHORTHAND = "o"
+GIT_PUSH_OPTION_SHORTEST_PREFIX = len("--pu")
+GIT_PUSH_OPTION_REFUSAL = (
+    "`git push -o` and `--push-option` are refused: a push option is sent to the remote, "
+    "which may act on it, and the broker does not read it."
+)
+
 # The remote a push is judged against when it names none, or names one that
 # `_detect_repo_default_branch` cannot look up.
 GIT_DEFAULT_REMOTE = "origin"
@@ -13167,8 +13191,8 @@ _PROVIDER_RE = re.compile(r"[a-z][a-z0-9]{0,31}")
 # layer. That layer outranks system, global and repo-local config, which is
 # the point: the agent owns the working tree, so `.git/config` is a file it
 # can write, and every key below turns a string in that file into a command
-# the credential holder executes. `push.recurseSubmodules` is the one key that
-# is here for another reason; its entry says which.
+# the credential holder executes. `push.recurseSubmodules` and
+# `push.pushOption` are here for other reasons; their entries say which.
 #
 #   core.hooksPath   `.git/hooks/pre-commit` is executed by `git commit`, and
 #                    `git commit` is a verb the skills issue nine times.
@@ -13251,6 +13275,13 @@ GIT_FORCED_CONFIG: tuple[tuple[str, str], ...] = (
     # also outranks the pin; the push guard refuses it
     # (`GIT_PUSH_RECURSE_SUBMODULES_REFUSAL`).
     ("push.recurseSubmodules", "no"),
+    # `push.pushOption` in `.git/config` sends each value as a push option
+    # with every plain `git push`, and the push guard refuses the flag
+    # (`GIT_PUSH_OPTION_REFUSAL`) but does not read config. An empty value resets
+    # git's list of push options, and this layer is read after each config
+    # file, so the pin leaves none. `-o` on the command line is read after the
+    # pin; the push guard refuses it.
+    ("push.pushOption", ""),
 )
 
 
@@ -13896,25 +13927,18 @@ def git_push_violation(argv: list[str], cwd: Path | str | None = None) -> str | 
         if arg.startswith("--repo="):
             idx += 1
             continue
-        if arg == "-o":
-            if idx + 1 < len(push_args):
-                idx += 2
-                continue
-            idx += 1
-            continue
-        if arg.startswith("-o") and len(arg) > 2:
-            idx += 1
-            continue
         if arg == "--":
             positional.extend(push_args[idx + 1:])
             break
         if arg.startswith("--"):
             opt_name, sep, opt_value = arg.partition("=")
+            if len(opt_name) >= GIT_PUSH_OPTION_SHORTEST_PREFIX and GIT_PUSH_OPTION_FLAG.startswith(opt_name):
+                return GIT_PUSH_OPTION_REFUSAL
             if (
                 len(opt_name) > 2
                 and any(
                     opt.startswith(opt_name)
-                    for opt in ("--repo", "--receive-pack", "--exec", "--push-option", GIT_PUSH_RECURSE_SUBMODULES_OPTION)
+                    for opt in ("--repo", "--receive-pack", "--exec", GIT_PUSH_RECURSE_SUBMODULES_OPTION)
                 )
             ):
                 # git takes the value in the same word or in the next one, and takes each
@@ -13936,6 +13960,10 @@ def git_push_violation(argv: list[str], cwd: Path | str | None = None) -> str | 
             idx += 1
             continue
         if arg.startswith("-"):
+            # A cluster of short options: each of git push's but `-o` is boolean,
+            # so `-o` anywhere in it takes the rest, or the next word, as an option.
+            if GIT_PUSH_OPTION_SHORTHAND in arg[1:]:
+                return GIT_PUSH_OPTION_REFUSAL
             idx += 1
             continue
         positional.append(arg)
@@ -14548,6 +14576,90 @@ def _caller_has_gone(caller: Any) -> bool:
     poller.register(descriptor, select.POLLIN)
     flags = dict(poller.poll(0)).get(descriptor, 0)
     return bool(flags & CALLER_GONE_EVENTS)
+
+
+def _upstream_watch_has_buffered_data(
+    response: http.client.HTTPResponse,
+    upstream_sock: socket.socket,
+    restore_timeout: float,
+) -> bool:
+    """Return True if the upstream HTTPResponse already has unread body bytes
+    buffered in OpenSSL or BufferedReader without blocking on the socket."""
+    if response.isclosed() or response.fp is None:
+        return True
+    pending = getattr(upstream_sock, "pending", None)
+    if callable(pending) and pending() > 0:
+        return True
+    buffered = b""
+    try:
+        upstream_sock.setblocking(False)
+        try:
+            buffered = response.fp.peek(1)
+        except (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError):
+            buffered = b""
+        except OSError:
+            return True
+    finally:
+        with contextlib.suppress(OSError):
+            upstream_sock.settimeout(restore_timeout)
+    if response.chunked and response.chunk_left == 0:
+        return buffered not in WATCHER_CHUNK_IDLE_TAIL
+    return bool(buffered)
+
+
+def _wait_for_watch_read(
+    response: http.client.HTTPResponse,
+    upstream_sock: socket.socket | None,
+    client_sock: socket.socket | None,
+    started: float,
+    last_upstream_read: float,
+) -> str:
+    """Wait until upstream has watch data, the downstream peer disconnects,
+    or a watch deadline expires.
+
+    Uses ``select.poll`` (not ``select.select``) so file descriptors above
+    ``FD_SETSIZE`` (1024) work when hundreds of cluster watches are open at
+    once, and never triggers a socket timeout inside ``SocketIO`` (which
+    permanently poisons subsequent reads on the ``HTTPResponse``).
+    """
+    if upstream_sock is None or client_sock is None:
+        return WATCHER_WAIT_READY
+    if _upstream_watch_has_buffered_data(response, upstream_sock, WATCHER_WATCH_READ_TIMEOUT_S):
+        return WATCHER_WAIT_READY
+    try:
+        upstream_fd = upstream_sock.fileno()
+        client_fd = client_sock.fileno()
+    except (OSError, ValueError):
+        return WATCHER_WAIT_READY
+    if upstream_fd < 0:
+        return WATCHER_WAIT_READY
+    if client_fd < 0:
+        return WATCHER_WAIT_PEER_CLOSED
+    poller = select.poll()
+    poller.register(upstream_fd, select.POLLIN | select.POLLHUP | select.POLLERR)
+    # Watch only hang-up / error on the downstream socket, never EOF (POLLIN):
+    # a peer that shut only its writing half (SHUT_WR) after sending GET is
+    # still reading the watch stream (see CALLER_GONE_EVENTS / _caller_has_gone).
+    poller.register(client_fd, select.POLLHUP | select.POLLERR)
+    poll_timeout_ms = max(1, int(WATCHER_WATCH_POLL_INTERVAL_S * MILLISECONDS_PER_SECOND))
+    while True:
+        now = time.monotonic()
+        if now - started > WATCHER_WATCH_MAX_S:
+            return WATCHER_WAIT_MAX_ELAPSED
+        if now - last_upstream_read >= WATCHER_WATCH_READ_TIMEOUT_S:
+            raise TimeoutError("watch upstream read timed out")
+        remaining_s = min(
+            WATCHER_WATCH_POLL_INTERVAL_S,
+            WATCHER_WATCH_MAX_S - (now - started),
+            WATCHER_WATCH_READ_TIMEOUT_S - (now - last_upstream_read),
+        )
+        wait_ms = max(1, min(poll_timeout_ms, int(remaining_s * MILLISECONDS_PER_SECOND)))
+        ready = dict(poller.poll(wait_ms))
+        client_events = ready.get(client_fd, 0)
+        if client_events & CALLER_GONE_EVENTS:
+            return WATCHER_WAIT_PEER_CLOSED
+        if ready.get(upstream_fd, 0):
+            return WATCHER_WAIT_READY
 
 
 def _lower_priority(pid: int) -> None:
@@ -21893,7 +22005,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 return
 
             # A describe or node-pool read naming an excluded cluster, or a serial
-            # port read naming one's node, for every
+            # port read or a compute instance, disk or instance-group describe
+            # naming one's node, for every
             # caller: after confinement, so a profile caller's argv carries its
             # target's project, location and cluster, and after the gates, so a
             # command they refuse has had its own rule (cluster_metadata_scope).
@@ -23726,13 +23839,30 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             self.end_headers()
             sent = 0
             cut_by_limit = False
+            client_sock = getattr(self, "connection", None)
+            last_upstream_read = time.monotonic()
             while True:
                 if watching and time.monotonic() - started > WATCHER_WATCH_MAX_S:
                     cut_by_limit = True
                     break
+                if watching:
+                    wait_state = _wait_for_watch_read(response, sock, client_sock, started, last_upstream_read)
+                    if wait_state == WATCHER_WAIT_MAX_ELAPSED:
+                        cut_by_limit = True
+                        break
+                    if wait_state == WATCHER_WAIT_PEER_CLOSED:
+                        LOGGER.info(
+                            "watcher k8s peer disconnected while idle; closing stream request_id=%s bytes=%d",
+                            request_id,
+                            sent,
+                        )
+                        self.close_connection = True
+                        cut_by_limit = True
+                        break
                 chunk = response.read1(API_RELAY_READ_CHUNK_BYTES)
                 if not chunk:
                     break
+                last_upstream_read = time.monotonic()
                 try:
                     self.wfile.write(chunk)
                     self.wfile.flush()

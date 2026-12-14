@@ -30,6 +30,11 @@ type InboundMessage struct {
 	Kind string
 	// AuthorID is the sender id in the backend's own identity vocabulary.
 	AuthorID string
+	// ConsolePerson is the subject of the ingress login token a console
+	// frame carried, as the gateway verified it (#9208); empty when the frame
+	// carried none or the gateway checks none. AuthorID is then
+	// consolePersonPrefix plus it, so the turn's requester is that person.
+	ConsolePerson string
 	// MessageID is the backend-native message id, recorded against the
 	// correlationId in the ingress log so the audit chain runs chat message ->
 	// correlationId -> every hop -> change.
@@ -374,6 +379,21 @@ type LineAnswerer interface {
 // notification where a post does; a backend takes that trade knowingly.
 type WholeLineAnswerer interface {
 	AnswersWholeOnLine(conversation string) bool
+}
+
+// HandOffObserver is the optional extension an Adapter implements when its
+// caller is a program that grades a turn's answer: the inject door. It is told,
+// just ahead of the chain's terminal (TaskObserver.TaskTerminal), that the
+// chain's turn handed the ask to cards, so the turn's own result is the
+// hand-off acknowledgement and a card's report is the answer. Every chat
+// backend shows the acknowledgement as it always has and implements none.
+// Asked per conversation, so a wrapper (the mux, the side door) forwards it
+// to the backend that owns the conversation, and to nothing else.
+type HandOffObserver interface {
+	// ObservesHandOffs is whether conversation's backend takes the mark,
+	// so the relay keeps it on the chain's root only where it is read.
+	ObservesHandOffs(conversation string) bool
+	TaskHandedOff(conversation, taskID string)
 }
 
 // PieceSizer names the most bytes one post or edit to conversation carries

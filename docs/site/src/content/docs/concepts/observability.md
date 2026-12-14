@@ -226,6 +226,19 @@ Some skill use is not counted:
 - A record that did not reach the audit file.
 - A profile that turns the `tool_call_audit` plugin off.
 
+#### Skill calls of profile tasks
+
+`kubeagents_skill_invocations_total` reads the agent's audit records. A task of an `AgentProfile` runs in a worker pod and leaves its record of a skill call on the worker's log. The install counts those lines in Cloud Logging, in the log-based metric `<cluster>-profile-worker-reported-skill-calls`. In Cloud Monitoring its type is `logging.googleapis.com/user/<cluster>-profile-worker-reported-skill-calls`, and it has one label, `skill`.
+
+- It counts the worker's `tool call started` line when the line names a skill. A call counts at its start, whether or not it ends well.
+- The worker writes a skill of the task's persona as the `skill` label, and `other` for any other name.
+- The count is the worker's own word. A process in the worker can omit or forge a line. Use the metric for trends, and put no alert and no gate on it.
+- A skill that reaches a task without a tool call is not counted. Neither is a line written before the metric existed.
+- An install with workload logs off has no such line, and the metric stays empty.
+- Cloud Logging [limits](https://cloud.google.com/logging/quotas) one metric to 30,000 active time series. Each pair of a worker pod and a skill is one series.
+
+A user-defined [log-based metric](https://cloud.google.com/logging/docs/logs-based-metrics) is chargeable. To install without it, add `TF_VAR_enable_profile_skill_metric=false` to `install.env`. On an install that already created the metric, the next full upgrade with that line deletes it. The install does not adopt a metric of that name that is already in the project. Delete that one first with `gcloud logging metrics delete <cluster>-profile-worker-reported-skill-calls --project=<PROJECT_ID>`, or set the switch to `false`.
+
 #### Cron runs
 
 `kubeagents_cron_runs_total` and `kubeagents_cron_skips_total` count the jobs on the cron rosters. Hermes keeps a ledger of every run in each profile's `cron/executions.db`. The plugin reads those ledgers at scrape time.

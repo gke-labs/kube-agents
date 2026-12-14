@@ -22,6 +22,7 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/lib/chatmsg"
 	"github.com/gke-labs/kube-agents/a2a/lib/chattext"
+	"github.com/gke-labs/kube-agents/a2a/lib/identitytoken"
 	"github.com/gke-labs/kube-agents/a2a/memory"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
@@ -255,30 +256,38 @@ func (g *Gateway) startFresh(ctx context.Context, rec *SessionRecord, promptID s
 	return true
 }
 
-// keepOptIn re-creates a "/session" opt-in that startFresh's delete took with
-// the record. Where the default route is not the session route, the opt-in
-// lives only on the record, and the next message's mint would put the
-// conversation back on the default; the fresh record carries the route and a
-// new context, and nothing else. A record a racing message minted first is
-// left as it is.
+// keepOptIn re-creates what startFresh's delete took with the record and the
+// next message's mint would not put back: a "/session" opt-in where the default
+// route is not the session route, and a console conversation's owner (#9208),
+// whatever the route. The fresh record carries those and a new context, and
+// nothing else; without an owner kept, the next verified turn on the key, by
+// anyone, would own it. A record a racing message minted first is left as it
+// is.
 func (g *Gateway) keepOptIn(ctx context.Context, old *SessionRecord) {
-	if !old.SessionRouted || (g.spawner != nil && g.cfg.DefaultAddressee == RouteSession) {
+	keepRoute := old.SessionRouted && !(g.spawner != nil && g.cfg.DefaultAddressee == RouteSession)
+	if !keepRoute && old.Owner == nil {
 		return
 	}
 	rec := &SessionRecord{
-		Key:           old.Key,
-		ContextID:     "ctx-" + randHex(contextIDHexWidth),
-		Addressee:     old.Addressee,
-		Kind:          old.Kind,
-		LastActivity:  time.Now().UTC(),
-		SessionRouted: true,
-		Profile:       old.Profile,
+		Key:          old.Key,
+		ContextID:    "ctx-" + randHex(contextIDHexWidth),
+		Addressee:    g.cfg.DefaultAddressee,
+		Kind:         old.Kind,
+		LastActivity: time.Now().UTC(),
+		Owner:        old.Owner,
 	}
-	if rec.Profile == "" {
-		rec.Profile = sessionProfile
+	switch {
+	case keepRoute:
+		rec.Addressee, rec.SessionRouted, rec.Profile = old.Addressee, true, old.Profile
+		if rec.Profile == "" {
+			rec.Profile = sessionProfile
+		}
+	case g.spawner != nil && rec.Addressee == RouteSession:
+		// What mintSession would give the next message.
+		rec.SessionRouted, rec.Profile = true, sessionProfile
 	}
 	if err := g.reg.Create(ctx, rec); err != nil {
-		g.log.Warn("fresh conversation: session route opt-in not kept", "conversation", old.Key, "err", err)
+		g.log.Warn("fresh conversation: session route opt-in or owner not kept", "conversation", old.Key, "err", err)
 	}
 }
 
@@ -559,8 +568,11 @@ type Gateway struct {
 	adapter       Adapter
 	pm            *PrincipalMap
 	ps            *Pseudonymizer
-	log           *slog.Logger
-	spawner       spawner // nil until SpawnSessions arms (W4)
+	// consoleIdentity checks the login token a console read ask carries
+	// (#9208); nil refuses every ask.
+	consoleIdentity *identitytoken.Verifier
+	log             *slog.Logger
+	spawner         spawner // nil until SpawnSessions arms (W4)
 	// usage reads what "/feedback summary" prints (feedback_summary.go);
 	// nil where the gateway has no cluster credentials, and the command then
 	// answers that the summary is unavailable.
@@ -952,6 +964,7 @@ func New(o Options) (*Gateway, error) {
 	if err != nil {
 		return nil, fmt.Errorf("people keyer: %w", err)
 	}
+	consoleIdentity := consoleIdentityOrNone(o.Config, log)
 	targetAllowed := buildTargetAllowed(o.Config, ps)
 	tierMembers := buildTierMembers(o.Config.TierMembership, ps)
 	if len(tierMembers) > 0 {
@@ -1022,6 +1035,7 @@ func New(o Options) (*Gateway, error) {
 		adapter:          o.Adapter,
 		pm:               pm,
 		ps:               ps,
+		consoleIdentity:  consoleIdentity,
 		peopleKeyer:      peopleKeys,
 		peoplePurgeRetry: peopleRetryInterval,
 		feedbackRetry:    feedbackRetryInterval,
@@ -1405,6 +1419,10 @@ func (g *Gateway) RunWith(ctx context.Context, o RunOptions) error {
 	// Session pods' asks for the credential their turn's submission could
 	// not carry (#7878), answered by the elected gateway alone.
 	g.startSessionCredentialAsks(ctx)
+	// The web console's read asks (#9208), behind A2A_CONSOLE_READ.
+	if g.cfg.ConsoleRead {
+		g.startConsoleReads(ctx)
+	}
 	go g.reapLoop(ctx)
 	if g.reports.durable != nil {
 		go g.reportPruneLoop(ctx)
@@ -1939,6 +1957,12 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 			} else {
 				g.log.Error("session mint failed", "conversation", msg.Conversation, "err", err)
 			}
+			return
+		}
+	}
+	if backend == consoleBackend {
+		if notice, ok := g.consoleOwnerCheck(rec, msg); !ok {
+			g.post(rec.Key, notice)
 			return
 		}
 	}
@@ -2613,7 +2637,20 @@ func (g *Gateway) healActiveTask(ctx context.Context, rec *SessionRecord) {
 		// A console client is told the task handed work to cards, as the
 		// relay tells it (relayTerminal): the fold read here carries the
 		// handoff too, so a heal-found end is not the one path without it.
+		// The terminal's mark, or the default, as relayTerminal draws it.
+		var terminal chatmsg.Reading
+		if task.FinalMessage != nil {
+			terminal = g.readChat(rec.Key, active.TaskID, chatmsg.Terminal, task.FinalMessage.Parts)
+		}
 		if isConsoleConversation(rec.Key) && handedOff(task.State, foldHandedOff(task)) {
+			root, _ := rec.observedAs(active.TaskID)
+			rec.markCardsPending(root)
+		}
+		// A HandOffObserver (the inject door) takes the mark for either sign
+		// of cards, the hand-off artifact or a terminal mark that leaves
+		// them running, as the relay does.
+		if !isConsoleConversation(rec.Key) && g.observesHandOffs(rec.Key) &&
+			(cardsPending(task.State, terminal) || handedOff(task.State, foldHandedOff(task))) {
 			root, _ := rec.observedAs(active.TaskID)
 			rec.markCardsPending(root)
 		}
@@ -2623,11 +2660,6 @@ func (g *Gateway) healActiveTask(ctx context.Context, rec *SessionRecord) {
 		// observeChildEnd.
 		g.observeEnded(rec, active.TaskID, task.State, source, finalMessageText(task))
 		rec.MarkTerminalObserved(active.TaskID)
-		// The terminal's mark, or the default, as relayTerminal draws it.
-		var terminal chatmsg.Reading
-		if task.FinalMessage != nil {
-			terminal = g.readChat(rec.Key, active.TaskID, chatmsg.Terminal, task.FinalMessage.Parts)
-		}
 		g.terminalMark(rec, active.TaskID, task.State, terminal)
 		healed, healedSource, healedTask, healedTerminal = true, source, task, terminal
 	case noFirstEventPastGrace(active, isTaskNotFound(err), g.cfg.FirstEventGrace, time.Now()):
@@ -2904,6 +2936,20 @@ func turnAnswers(task *lib.Task) []string {
 // read against the configured default addressee, which may be the
 // RouteSession sentinel -- a route, never a subject.
 func (g *Gateway) probeConversation(ctx context.Context, key, taskID string) (ConversationState, error) {
+	state := g.baseConversationState()
+	rec, err := g.reg.Get(ctx, key)
+	if err != nil {
+		return state, fmt.Errorf("session lookup: %w", err)
+	}
+	if rec == nil {
+		return state, nil
+	}
+	return g.probeRecord(ctx, rec, taskID, state)
+}
+
+// baseConversationState is what every read of a conversation carries before
+// the record is read.
+func (g *Gateway) baseConversationState() ConversationState {
 	state := ConversationState{
 		Backend:    g.backend,
 		InjectOnly: g.backend == injectBackend,
@@ -2913,13 +2959,15 @@ func (g *Gateway) probeConversation(ctx context.Context, key, taskID string) (Co
 	if g.cfg.DefaultAddressee == RouteSession {
 		state.Route = RouteSession
 	}
-	rec, err := g.reg.Get(ctx, key)
-	if err != nil {
-		return state, fmt.Errorf("session lookup: %w", err)
-	}
-	if rec == nil {
-		return state, nil
-	}
+	return state
+}
+
+// probeRecord is probeConversation on a record already read: the one place a
+// turn's state is settled (a chain's running task, the end announced for a
+// child no wake followed, the hand-off rule, no events read as not started).
+// The read route and the console transcript both answer through it (#9208),
+// so neither can drift from the other.
+func (g *Gateway) probeRecord(ctx context.Context, rec *SessionRecord, taskID string, state ConversationState) (ConversationState, error) {
 	state.ContextID = rec.ContextID
 	active := rec.ActiveTask
 	if taskID == "" {
@@ -3680,10 +3728,25 @@ func (g *Gateway) observeTaskTerminal(rec *SessionRecord, taskID string, state l
 	if g.spawner != nil {
 		g.kickCapQueue()
 	}
+	// A console chain's mark is the console frame's (consoleFrame takes it);
+	// any other conversation's goes to a HandOffObserver, the inject door,
+	// ahead of the terminal it rides on, and is taken here once.
+	if !isConsoleConversation(rec.Key) && g.observesHandOffs(rec.Key) && rec.takeCardsPending(taskID) {
+		if observer, ok := g.adapter.(HandOffObserver); ok {
+			observer.TaskHandedOff(rec.Key, taskID)
+		}
+	}
 	if observer, ok := g.adapter.(TaskObserver); ok {
 		observer.TaskTerminal(rec.Key, taskID, state, source, reason)
 	}
 	g.consoleFrame(rec, taskID, state, source, reason)
+}
+
+// observesHandOffs is whether conversation's backend is a HandOffObserver
+// that takes the hand-off mark.
+func (g *Gateway) observesHandOffs(conversation string) bool {
+	observer, ok := g.adapter.(HandOffObserver)
+	return ok && observer.ObservesHandOffs(conversation)
 }
 
 // consoleFrame publishes a console conversation's terminal frame for the end
@@ -4330,6 +4393,14 @@ type taskStart struct {
 	WakeDelegate bool
 }
 
+// scheduledChild reports whether the task is delegated below a schedule: it
+// has a parent task (ParentTaskID), and its chain runs below a built-in
+// schedule's run or an event's (Scheduled) or a user schedule's
+// (ScheduledRun). A schedule's own run is its chain's root and never one.
+func (ts taskStart) scheduledChild() bool {
+	return ts.ParentTaskID != "" && (ts.Scheduled || ts.ScheduledRun != "")
+}
+
 // childKeepsLine reports whether a task keeps its rolling line on a backend
 // that shows task status itself (StatusShower): a single child delegated to
 // an AgentProfile by a session turn (#6532). The backend's own status says
@@ -4421,6 +4492,10 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// into its grant and onto its submission's authority block, which the
 	// verifier holds equal both ways. Whatever block the caller handed in
 	// is overwritten, so none is ever carried from another task.
+	// A child's depth (#9355) is overwritten too, from the record's chain,
+	// which the caller read off the parent's entry: never a value the block
+	// or the submitting task brought.
+	ts.Authority.Depth = submissionDepth(ts)
 	// A script child's script (#8282) goes the same way, from the route
 	// alone: the block gets the value the grant is minted with, and a block
 	// handed in with another (a batch's shared one) is overwritten per task.
@@ -4578,9 +4653,10 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// A task to the project planner carries the project records its
 	// question recalls, kept to those whose sources its asker could already
 	// see (project_recall.go). Only a profile task the gateway holds a grant
-	// for qualifies; every miss attaches nothing.
+	// for qualifies, and no child delegated below a schedule; every miss
+	// attaches nothing.
 	if ts.Route != nil {
-		extra = append(extra, g.projectRecallParts(ctx, taskID, ts.Route.Profile, ts.Route.Scope, ts.Route.Tier, ts.Text, capRef != nil)...)
+		extra = append(extra, g.projectRecallParts(ctx, taskID, ts.Route.Profile, ts.Route.Scope, ts.Route.Tier, ts.Text, capRef != nil, ts.scheduledChild())...)
 	}
 	payload, err := submissionPayload(ts.Text, taskID, rec.ContextID, ts.Route, ts.ChangeRequested, extra...)
 	if err != nil {
@@ -5320,4 +5396,39 @@ func randHex(n int) string {
 		panic(fmt.Sprintf("crypto/rand: %v", err)) // process entropy failure; nothing sane to do
 	}
 	return hex.EncodeToString(b)
+}
+
+// consoleOwnerNotice is what a console turn on someone else's conversation is
+// told. It names no one.
+const consoleOwnerNotice = "⚠️ this conversation belongs to someone else, so this message was not sent; start a new conversation"
+
+// consoleOwnerCheck holds a console turn to its conversation's owner (#9208),
+// and writes the owner on a conversation's first turn. A conversation with an
+// owner takes turns from that verified person alone: another person, or a
+// frame with no verified login, is refused and nothing is appended, so the
+// owner's transcript never carries someone else's turns. A conversation with
+// no owner gets one only from a verified first turn; one that already has
+// turns stays unowned (listed to nobody) and takes turns as before.
+func (g *Gateway) consoleOwnerCheck(rec *SessionRecord, msg InboundMessage) (string, bool) {
+	var person *TaskRequester
+	if msg.ConsolePerson != "" {
+		person = &TaskRequester{Backend: consoleBackend, Subject: requesterSubject(g.ps, consoleBackend, msg.AuthorID)}
+	}
+	if rec.Owner != nil {
+		if person == nil || *person != *rec.Owner {
+			g.log.Warn("console turn refused: not the conversation's owner", "conversation", rec.Key, "verified", person != nil)
+			return consoleOwnerNotice, false
+		}
+		return "", true
+	}
+	// While the conversation's opening turn waits in the session cap's
+	// line, its record isn't written, so a later message (a follow-up, a
+	// stop, a status ask, anyone's) must not claim it: that message's write
+	// would make its sender the owner and refuse the opener's turn when it
+	// runs. The waiting turn's own retry (capRetry) claims it.
+	if person != nil && len(rec.Tasks) == 0 && rec.ActiveTask == nil && (msg.capRetry != 0 || !g.parkedAtCap(rec.Key)) {
+		owner := *person
+		rec.Owner = &owner
+	}
+	return "", true
 }
