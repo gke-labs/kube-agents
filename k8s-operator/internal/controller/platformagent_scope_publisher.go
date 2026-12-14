@@ -779,14 +779,22 @@ func scopeClustersListedCondition(agent *agentv1alpha1.PlatformAgent, data map[s
 	if !ok {
 		return nil
 	}
+	// The mark is decoded on its own, so a malformed count costs only the
+	// mark, never the reading of the map beside it.
 	var doc struct {
 		resolvedScopeDocument
 		Clusters        json.RawMessage `json:"clusters"`
-		ClustersOmitted *int            `json:"clustersOmitted"`
+		ClustersOmitted json.RawMessage `json:"clustersOmitted"`
 	}
 	if json.Unmarshal([]byte(raw), &doc) != nil || doc.V != scopeDocumentVersion || doc.State != scopeStateOK {
 		return nil
 	}
+	var omitted *int
+	if n := 0; len(doc.ClustersOmitted) > 0 && json.Unmarshal(doc.ClustersOmitted, &n) == nil && n >= 0 {
+		omitted = &n
+	}
+	// A null map is no map, as the gateway reads it (resolvedClustersOf).
+	hasMap := len(doc.Clusters) > 0 && string(doc.Clusters) != "null"
 	condition := &metav1.Condition{
 		Type:               scopeClustersListedConditionType,
 		Status:             metav1.ConditionTrue,
@@ -795,15 +803,15 @@ func scopeClustersListedCondition(agent *agentv1alpha1.PlatformAgent, data map[s
 		ObservedGeneration: agent.Generation,
 	}
 	switch {
-	case doc.ClustersOmitted != nil && *doc.ClustersOmitted >= 0:
-	case doc.Clusters != nil:
+	case omitted != nil:
+	case hasMap:
 		return condition
 	default:
 		return nil
 	}
 	condition.Status = metav1.ConditionFalse
 	condition.Reason = scopeClustersListedReasonTooLarge
-	dropped := fmt.Sprintf("%d projects' cluster listings were dropped", *doc.ClustersOmitted)
+	dropped := fmt.Sprintf("%d projects' cluster listings were dropped", *omitted)
 	condition.Message = "the resolved scope fit the ConfigMap only without its clusters map, so " + dropped +
 		": projects are still admitted, but a delegating profile (the fleet-audit canaries) is offered no cluster to delegate to"
 	return condition

@@ -571,8 +571,11 @@ func TestAResolvedScopeWithoutItsMapForSizeIsWarnedOncePerDocument(t *testing.T)
 		t.Fatalf("a new document warned %d times in all, want 2", n)
 	}
 	before := logs.String()
+	n := 7
 	for _, doc := range []*resolvedScope{
 		nil,
+		{V: resolvedScopeVersion, State: "too-large", ResolvedAt: "2026-12-14T11:00:00Z", ClustersOmitted: &n},
+		{V: resolvedScopeVersion + 1, State: resolvedScopeStateOK, ResolvedAt: "2026-12-14T11:15:00Z", ClustersOmitted: &n},
 		{V: resolvedScopeVersion, State: resolvedScopeStateOK, ResolvedAt: "2026-12-14T10:30:00Z", Clusters: json.RawMessage(`{}`)},
 		{V: resolvedScopeVersion, State: resolvedScopeStateOK, ResolvedAt: "2026-12-14T10:45:00Z"},
 	} {

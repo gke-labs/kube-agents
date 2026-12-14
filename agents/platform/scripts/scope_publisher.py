@@ -485,6 +485,8 @@ def encode_document(document: dict) -> str:
         return text
     if DOC_CLUSTERS in document:
         rows_only = {key: value for key, value in document.items() if key != DOC_CLUSTERS}
+        # The mark counts toward the budget too: a rows-only document within its few bytes of
+        # the budget goes `too-large`, which the operator reports as well.
         rows_only[DOC_CLUSTERS_OMITTED] = len(document[DOC_CLUSTERS])
         text = json.dumps(rows_only, separators=(",", ":"), ensure_ascii=False)
         if len(text.encode("utf-8")) <= MAX_DOCUMENT_BYTES:

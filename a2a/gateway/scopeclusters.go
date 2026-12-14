@@ -59,14 +59,15 @@ func (g *Gateway) profileScopeClusters(parent TaskRef) lib.ScopeClusters {
 	return g.buildScopeClustersFor(decl, doc, capability.Scope(parent.Scope), time.Now())
 }
 
-// warnClustersOmitted logs, once per published document (its resolvedAt),
+// warnClustersOmitted logs, once per published document (its resolvedAt) and
+// gateway replica, on the first scopeClusters page built from it,
 // that the document came without its clusters map for size, so every
 // scopeClusters page lists no cluster until a run fits (#9649). The
 // operator's ScopeClustersListed condition says the same on the
 // PlatformAgent; this puts it in the gateway's log beside the canary runs
 // it explains.
 func (g *Gateway) warnClustersOmitted(doc *resolvedScope) {
-	if doc == nil || doc.ClustersOmitted == nil || doc.State != resolvedScopeStateOK {
+	if doc == nil || doc.ClustersOmitted == nil || doc.V != resolvedScopeVersion || doc.State != resolvedScopeStateOK {
 		return
 	}
 	g.clustersOmittedMu.Lock()

@@ -1263,6 +1263,12 @@ func TestTheScopeClustersListedCondition(t *testing.T) {
 		"ok, map dropped":   {data: doc(`,"clustersOmitted":3630`), wantStatus: metav1.ConditionFalse, wantReason: scopeClustersListedReasonTooLarge, wantInMsg: "3630 projects' cluster listings were dropped"},
 		"a negative count":  {data: doc(`,"clustersOmitted":-1`)},
 		"a malformed count": {data: doc(`,"clustersOmitted":"many"`)},
+		"a null map":        {data: doc(`,"clusters":null`)},
+		// The mark wins over a map beside it: the publisher writes one or the
+		// other, and a drop is the one worth saying.
+		"a mark and a map": {data: doc(`,"clusters":{},"clustersOmitted":2`), wantStatus: metav1.ConditionFalse, wantReason: scopeClustersListedReasonTooLarge, wantInMsg: "2 projects'"},
+		// A malformed count costs only the mark, not the map beside it.
+		"a malformed count beside a map": {data: doc(`,"clusters":{},"clustersOmitted":3630.5`), wantStatus: metav1.ConditionTrue, wantReason: scopeClustersListedReasonListed},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
