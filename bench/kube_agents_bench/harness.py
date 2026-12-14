@@ -3611,7 +3611,9 @@ def expand_gitops_repo_placeholder(prompt: str) -> tuple[str, str | None]:
 # Every bench directive this harness acts on, as the first line of a prompt
 # opens with it (each module's own constant). A first line opening with
 # ``[bench:`` and none of these is a directive the harness would otherwise
-# send to the agent as text (_unknown_directive).
+# send to the agent as text (_unknown_directive). The seed directive
+# (board_seed.DIRECTIVE) is not here: run() takes that line off before any
+# reader below sees the prompt.
 _BENCH_DIRECTIVE_PREFIX = profile_hook.BENCH_DIRECTIVE
 _KNOWN_DIRECTIVES = (
     card_wake.QUESTION_DIRECTIVE,

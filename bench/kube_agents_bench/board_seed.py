@@ -135,10 +135,14 @@ TAG_PREFIX = "devops-bench-seed-done-"
 TAG_TOKEN_BYTES = 8
 TAG_PATTERN = re.compile(r"\A" + re.escape(TAG_PREFIX) + r"[0-9a-f]{%d}\Z" % (2 * TAG_TOKEN_BYTES))
 KEY_SEPARATOR = ":"
-#: What the board shows for a seeded card.
+#: What the board shows for a seeded card. Neutral on purpose: a title that
+#: named the seeded count would hand a counting case its answer on the first
+#: page (kanban_list returns titles, oldest first, and the seed is backdated),
+#: and one that called the cards fake would invite the agent to leave them out.
+#: The run's tag is in the key, not the title.
 CARD_CREATOR = "devops-bench"
-CARD_TITLE = "Bench seed {index} of {count} ({tag})"
-CARD_BODY = "Filed already done by devops-bench for one eval run, and deleted after it. Not real work."
+CARD_TITLE = "Closed item {index}"
+CARD_BODY = "Closed."
 SEEDED_STATUS = "done"
 #: Hermes' workspace kind for a card with no project and no directory: an
 #: explicit one, so a project-scoped board does not give a seeded card a worktree.
@@ -193,7 +197,7 @@ _IN_POD_SCRIPT = r"""
 import json, sqlite3, sys, time
 (SENTINEL, MODE, ROOT, BOARD, HERMES, PREFIX, TAG, SEP, COUNT, BACKDATE, BATCH, STALE, BUSY,
  CREATOR, TITLE, BODY, STATUS, WORKSPACE) = sys.argv[1:19]
-CARD_TABLES = ("task_comments", "task_events", "task_runs", "task_attachments", "kanban_notify_subs")
+CARD_TABLES = ('task_comments', 'task_events', 'task_runs', 'task_attachments', 'kanban_notify_subs')
 PATH = "%s/%s" % (ROOT, BOARD)
 NOW = int(time.time())
 STAMP = NOW - int(BACKDATE)
@@ -269,7 +273,7 @@ try:
                 with kb.write_txn(conn):
                     for i in range(start, end):
                         tid = kb.create_task(
-                            conn, title=TITLE.format(index=i + 1, count=count, tag=TAG), body=BODY,
+                            conn, title=TITLE.format(index=i + 1), body=BODY,
                             created_by=CREATOR, idempotency_key=TAG + SEP + str(i), workspace_kind=WORKSPACE)
                         conn.execute(
                             "UPDATE tasks SET status = ?, assignee = NULL, claim_lock = NULL, "
@@ -468,7 +472,9 @@ def sweep(shell: Shell, *, log: Log = print) -> int:
 # --- the fixtures this process still owes a teardown -------------------------
 
 _PENDING: dict[str, tuple[Fixture, Shell]] = {}
-_PENDING_LOCK = threading.Lock()
+# Re-entrant: the SIGTERM handler runs on the main thread, which may be inside
+# a ``with _PENDING_LOCK`` when the signal lands.
+_PENDING_LOCK = threading.RLock()
 _HOOKS_INSTALLED = False
 _PREVIOUS_SIGTERM: Any = None
 

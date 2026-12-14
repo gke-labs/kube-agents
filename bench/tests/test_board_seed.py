@@ -154,6 +154,17 @@ def test_the_restated_pod_paths_match_the_modules_that_own_them() -> None:
         worker_trajectory.HERMES_PYTHON, worker_trajectory.FALLBACK_PYTHON)
     for table in board_seed.CARD_TABLES:
         assert f'"{table}"' in harness._PURGE_ROWS_SCRIPT
+    # The in-pod copy the teardown runs is the module's tuple.
+    assert f"CARD_TABLES = {board_seed.CARD_TABLES!r}" in board_seed._IN_POD_SCRIPT
+
+
+def test_a_seeded_cards_title_and_body_give_away_neither_the_count_nor_that_it_is_seeded(pod: Pod) -> None:
+    board_seed.setup(pod.shell, board_seed.Fixture(TAG_A, 3), log=lambda _l: None)
+    rows = pod.tagged(TAG_A)
+    assert sorted(r["title"] for r in rows) == ["Closed item 1", "Closed item 2", "Closed item 3"]
+    for row in rows:
+        shown = f"{row['title']} {row['body']}".lower()
+        assert " of " not in shown and "seed" not in shown and "bench" not in shown and TAG_A not in shown
 
 
 # -- the seed ----------------------------------------------------------------------
