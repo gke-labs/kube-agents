@@ -606,9 +606,10 @@ Nine KV buckets ride the same JetStream deployment:
   every later run's record. Provision and seed hold CREATE and INFO on it for the
   info-then-add guard. The [scheduling design](scheduling-on-profiles.md) owns what a
   record holds (section 4).
-- `SCHEDULE_THREADS` - the home-channel thread each schedule posts into for one UTC day,
-  keyed `<jobKey>.<YYYY-MM-DD>`, so a gateway failover keeps posting into the day's
-  thread. The first post of a day claims the key with a create before it posts, so two
+- `SCHEDULE_THREADS` - the thread each schedule posts into for one UTC day, keyed
+  `<jobKey>.<YYYY-MM-DD>` in the home channel and, in a schedule's destination, the same
+  with a digest of the platform and channel after it, so a gateway failover keeps posting
+  into the day's thread. The first post of a day claims the key with a create before it posts, so two
   replicas overlapping on it open one thread. The gateway is its only reader and writer
   by grant, with STREAM.INFO and DIRECT.GET on `KV_SCHEDULE_THREADS` and no consumer verb.
   A 48-hour max age (`--ttl=48h`), a 4KiB value cap and an 8MiB bucket cap. Provision and
@@ -863,9 +864,9 @@ Layout:
   `web` user for the read-only web UI, one of the two bus credentials published to a
   browser by design (the other is `console`, below). Subscribe on `a2a.>` (less `a2a.cap.>`,
   so it cannot join the verifier's queue group; **amended 12/11:** with the memory curator
-  on, less `a2a.memory.project` too, since a project query crossing into APP reaches every
-  APP subscriber on that subject; `console` and `console-mcp` share the list, though CONSOLE
-  never receives the query) and its own inbox; publish only the JetStream read API - account-level `INFO`, and `STREAM.INFO`,
+  on, less `a2a.memory.>` too: the shared memory query, its replies and the project query;
+  and less the curator's outcome topic, `a2a.topics.agent.platform.curator-outcomes`;
+  `console` and `console-mcp` share the list) and its own inbox; publish only the JetStream read API - account-level `INFO`, and `STREAM.INFO`,
   `CONSUMER.CREATE`, `CONSUMER.INFO`, `CONSUMER.MSG.NEXT` **enumerated per stream** over
   the four message streams - plus its own inbox. It rides a websocket listener on 9222
   ~~rendered plain (`no_tls: true`)~~ **amended 10/21 (#3651):** on TLS (see "Transport
@@ -1100,6 +1101,13 @@ Layout:
   console's read surface and `chat.console.*.in`, without the console's confirmation subject.
   **Amended:** the MCP server now runs by default unless `A2A_MCP_DOOR` is `false` (set by
   the chart's `operator.mcpServer.enabled: false`).
+  **Amended 12/11 (#9208):** the web console server gains a callout principal of its own,
+  `web-console`, in `CONSOLE`, keyed on the console pod's ServiceAccount
+  (`<agent>-web-console`) with a projected `a2a-bus` token: no password. It publishes
+  `chat.console.*.in` and `a2a.console.read.>` (the gateway's console read route) and its own
+  inbox, and subscribes only to its inbox. The callout now mints into `CONSOLE` for
+  non-narrowed entries. Every principal that reads `a2a.>` is denied `a2a.console.read.>`,
+  because a read request carries the asking person's login token.
 
 - **The notify route.** The agent's proactive posts to the chat home channel, and a
   kanban card's report back to the gateway conversation it was filed in

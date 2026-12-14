@@ -28,7 +28,8 @@ reviewers:
       - Fuxiao-Gao
     # Mirrors the eval-crew alias in OWNERS_ALIASES: only it can /approve a
     # change to hack/eval/presubmit-cases.txt, hack/eval/blocking-roster.txt
-    # (#1546), the inject lane's exclusions and safeguards, or
+    # (#1546), the inject lane's exclusions and safeguards, the presubmit
+    # replay list hack/eval/replay-presubmit-cases.txt, or
     # hack/replay-proxy/ (hack/OWNERS), or to what the fleet reconcile's
     # requirements backfill grants the pool: scripts/pool_requirements.py
     # (scripts/OWNERS) and
@@ -60,6 +61,8 @@ files:
   "hack/eval/inject-lane-exclusions.txt":
     - eval-crew
   "hack/eval/inject-lane-safeguards.yaml":
+    - eval-crew
+  "hack/eval/replay-presubmit-cases.txt":
     - eval-crew
 
 options:

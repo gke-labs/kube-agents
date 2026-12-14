@@ -32,6 +32,9 @@ const (
 	// k8s-operator/internal/controller/agentprofile_namespace.go).
 	profilesNamespaceSuffix = "-profiles"
 
+	// namespacesResource is the core resource of a Namespace object.
+	namespacesResource = "namespaces"
+
 	// rbacGroup and admissionGroup hold the cluster-scoped objects the chart
 	// renders that the join's ServiceAccount cannot read, so their release
 	// annotations are out of reach and they are matched by name instead.
@@ -135,7 +138,8 @@ type ownRelease struct {
 // own upgrade.
 //
 // Most tests read the record alone, because the join's ServiceAccount cannot
-// read about half of what an upgrade writes (RBAC and admission policies).
+// read about half of what an upgrade writes (RBAC and admission policies), and
+// a late record skips the read.
 // Whatever no test matches keeps its card: a delete, a subresource,
 // another cluster, an object elsewhere that does not name the release. A
 // kubectl write is carded because the installer applies the chart through
@@ -159,7 +163,7 @@ func (o ownRelease) wrote(event DriftEvent) ownReleaseKind {
 	if strings.HasPrefix(record.UserAgent, kubectlUserAgentPrefix) {
 		return ownReleaseNone
 	}
-	if o.ownsNamespace(ref.Namespace) || o.namesClusterObject(ref) {
+	if o.ownsNamespace(ref.Namespace) || o.isOwnNamespace(ref) || o.namesClusterObject(ref) {
 		return ownReleaseObject
 	}
 	if event.Outcome == joinEnriched && event.HelmRelease == o.release {
@@ -206,6 +210,14 @@ func isProductCRD(ref ResourceRef) bool {
 // ownsNamespace reports whether namespace is one of the install's two.
 func (o ownRelease) ownsNamespace(namespace string) bool {
 	return namespace != "" && (namespace == o.release.Namespace || namespace == o.release.Namespace+profilesNamespaceSuffix)
+}
+
+// isOwnNamespace reports whether ref is the Namespace object of one of the
+// install's two namespaces, live or late. Matched by name: a late record skips
+// the lookup, and the release namespace, which Helm creates at install and the
+// chart does not render, carries no release annotations to read.
+func (o ownRelease) isOwnNamespace(ref ResourceRef) bool {
+	return ref.Group == "" && ref.Resource == namespacesResource && ref.Namespace == "" && o.ownsNamespace(ref.Name)
 }
 
 // namesClusterObject reports whether ref is a cluster-scoped RBAC or admission

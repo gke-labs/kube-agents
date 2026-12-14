@@ -400,3 +400,109 @@ func TestTheProjectQueryRendersWholeWithTheCurator(t *testing.T) {
 		})
 	}
 }
+
+// With the curator on, the three browser identities (web, console and
+// console-mcp) may not read any memory subject: their deny list names
+// a2aMemorySubjects, which covers the shared query, its replies and the
+// project query. With it off the list is exactly the base list, so a
+// curator-off install's rendered bus config, and so its bus, doesn't change.
+func TestNoBrowserReadsAMemorySubject(t *testing.T) {
+	base := []string{"a2a.cap.>", "a2a.dispatch.>", a2aDispatchStopPrefix + ">", a2aConsoleReadSubjects}
+	subjects := []string{
+		a2aMemoryQuerySubject,
+		"a2a.memory.reply.agent.x",
+		"a2a.memory.reply.x",
+		a2aMemoryProjectSubject,
+		"a2a.memory.anything.else",
+	}
+	browsers := func() []a2aIdentity { return []a2aIdentity{webIdentity(), consoleIdentity(), consoleMCPIdentity()} }
+	t.Run("off", func(t *testing.T) {
+		t.Setenv(a2aCuratorEnvVar, "")
+		if got := a2aBrowserSubscribeDeny(); !slices.Equal(got, base) {
+			t.Fatalf("with the curator off the browsers' deny list is %q, want %q", got, base)
+		}
+		for _, id := range browsers() {
+			if !slices.Equal(id.denySubscribe, base) {
+				t.Errorf("%s deny %q, want %q", id.user, id.denySubscribe, base)
+			}
+		}
+	})
+	t.Run("on", func(t *testing.T) {
+		t.Setenv(a2aCuratorEnvVar, "true")
+		if got, want := a2aBrowserSubscribeDeny(), append(slices.Clone(base), a2aMemorySubjects, a2aCuratorOutcomesSubject); !slices.Equal(got, want) {
+			t.Fatalf("with the curator on the browsers' deny list is %q, want %q", got, want)
+		}
+		for _, id := range browsers() {
+			// Outside a2a.memory the read is unchanged.
+			for _, subj := range []string{"a2a.tasks.x.y.in", "a2a.topics.x"} {
+				if !slices.ContainsFunc(id.subscribe, func(g string) bool { return subjectMatches(g, subj) }) ||
+					slices.ContainsFunc(id.denySubscribe, func(g string) bool { return subjectMatches(g, subj) }) {
+					t.Errorf("%s may not read %s", id.user, subj)
+				}
+			}
+			for _, subj := range subjects {
+				reads := slices.ContainsFunc(id.subscribe, func(g string) bool { return subjectMatches(g, subj) })
+				denied := slices.ContainsFunc(id.denySubscribe, func(g string) bool { return subjectMatches(g, subj) })
+				if !reads {
+					t.Fatalf("%s doesn't read %s at all; the test no longer checks the deny", id.user, subj)
+				}
+				if !denied {
+					t.Errorf("%s may read %s", id.user, subj)
+				}
+			}
+		}
+		// The web console server holds no a2a.> read and isn't on the
+		// shared deny list; it must read no memory subject either.
+		wc := webConsoleBusIdentity(a2aTestAgent(), "kubeagents-system")
+		for _, subj := range subjects {
+			if slices.ContainsFunc(wc.subscribe, func(g string) bool { return subjectMatches(g, subj) }) &&
+				!slices.ContainsFunc(wc.denySubscribe, func(g string) bool { return subjectMatches(g, subj) }) {
+				t.Errorf("%s may read %s", wc.user, subj)
+			}
+		}
+	})
+}
+
+// With the curator on, none of the three browser identities may read the
+// curator's outcome topic, while every other agent topic stays readable;
+// with it off their deny list is the base list (TestNoBrowserReadsAMemorySubject).
+// No stream the bus provisions captures the topic, by name or by wildcard:
+// the browsers hold the JetStream read verbs on the topic streams, which a
+// subscribe deny doesn't reach.
+func TestNoBrowserReadsTheCuratorOutcomes(t *testing.T) {
+	t.Setenv(a2aCuratorEnvVar, "true")
+	for _, policy := range a2aStreamPolicies(a2aTestAgent(), 1) {
+		for _, subj := range policy.Subjects {
+			if subjectMatches(subj, a2aCuratorOutcomesSubject) {
+				t.Errorf("stream %s captures %s with %q: a browser reads it through JetStream", policy.Name, a2aCuratorOutcomesSubject, subj)
+			}
+		}
+	}
+	if a2aCuratorOutcomesSubject != "a2a.topics.agent.platform.curator-outcomes" {
+		t.Fatalf("the outcome topic is %q; the curator subscribes a2a.topics.agent.platform.curator-outcomes (a2a/memory/types.go)", a2aCuratorOutcomesSubject)
+	}
+	for _, id := range []a2aIdentity{webIdentity(), consoleIdentity(), consoleMCPIdentity()} {
+		reads := func(subj string) bool {
+			return slices.ContainsFunc(id.subscribe, func(g string) bool { return subjectMatches(g, subj) }) &&
+				!slices.ContainsFunc(id.denySubscribe, func(g string) bool { return subjectMatches(g, subj) })
+		}
+		if !slices.ContainsFunc(id.subscribe, func(g string) bool { return subjectMatches(g, a2aCuratorOutcomesSubject) }) {
+			t.Fatalf("%s doesn't read %s at all; the test no longer checks the deny", id.user, a2aCuratorOutcomesSubject)
+		}
+		if reads(a2aCuratorOutcomesSubject) {
+			t.Errorf("%s may read %s", id.user, a2aCuratorOutcomesSubject)
+		}
+		for _, subj := range []string{"a2a.topics.agent.platform.upgrade-readiness", "a2a.topics.agent.platform.curator-outcomes-x", "a2a.topics.shared.annotations"} {
+			if !reads(subj) {
+				t.Errorf("%s may not read %s", id.user, subj)
+			}
+		}
+	}
+	// The web console server holds no a2a.> read and isn't on the shared
+	// deny list; it must not read the outcome topic either.
+	wc := webConsoleBusIdentity(a2aTestAgent(), "kubeagents-system")
+	if slices.ContainsFunc(wc.subscribe, func(g string) bool { return subjectMatches(g, a2aCuratorOutcomesSubject) }) &&
+		!slices.ContainsFunc(wc.denySubscribe, func(g string) bool { return subjectMatches(g, a2aCuratorOutcomesSubject) }) {
+		t.Errorf("%s may read %s", wc.user, a2aCuratorOutcomesSubject)
+	}
+}

@@ -61,8 +61,10 @@ from test_agent_image_npm_layers import _stages
 
 _DOCKERFILE = Path(__file__).resolve().parents[1] / "deploy" / "sandbox" / "Dockerfile"
 
-# The first Go 1.27 patch with the correction for CVE-2026-97040.
-_GO_FLOOR = (1, 27, 4)
+# The first Go 1.27 patch with the corrections for CVE-2026-97050 and the mime
+# and net/http findings of the same release. 1.27.4 was the floor before, for
+# CVE-2026-97040.
+_GO_FLOOR = (1, 27, 5)
 
 _BUILDER_STAGE = "yq-builder"
 _BASE_STAGE = "base"
@@ -81,8 +83,9 @@ _GOLANG_VERSION_ARG = "GOLANG_VERSION"
 _RELEASE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 # The hash of a module as go.sum has it: `h1:` and a sha256 in base64.
 _MODULE_SUM = re.compile(r"h1:[A-Za-z0-9+/]{43}=")
-# A builder tag that names a patch (`1.27.5-alpine`); one that names a minor (`1.27-alpine`) does not match.
-_PATCH_TAG = re.compile(r"(\d+)\.(\d+)\.(\d+)(?:-\S+)?")
+# A builder tag that names a patch (`1.27.5-alpine`), with or without the digest of the pin after it
+# (`1.27.5-alpine@sha256:...`); one that names a minor (`1.27-alpine`) does not match.
+_PATCH_TAG = re.compile(r"(\d+)\.(\d+)\.(\d+)(?:[-@]\S+)?")
 
 # The end of a guard: a message to stderr, then the exit. The message is text
 # and `${NAME}` values: no quote, no backslash and no command in it.
@@ -675,28 +678,33 @@ class SandboxYqFromSourceTest(unittest.TestCase):
         self._caught(_UNKNOWN_INSTRUCTION, self._changed(pin, "VOLUME /out\\n" + pin))
 
     def test_a_floor_below_the_fixed_go_is_caught(self) -> None:
-        for version in ("1.27.3", "1.26.11", "1.9.9"):
+        for version in ("1.27.4", "1.27.3", "1.26.12", "1.9.9"):
             with self.subTest(version=version):
                 changed = self._changed(self._arg(_MIN_GO_ARG), f"ARG {_MIN_GO_ARG}={version}")
                 self._caught(f"YQ_MIN_GO_VERSION is below the floor: {version}", changed)
-        for value in ("1.27", "go1.27.4", ""):
+        for value in ("1.27", "go1.27.5", ""):
             with self.subTest(value=value):
                 changed = self._changed(self._arg(_MIN_GO_ARG), f"ARG {_MIN_GO_ARG}={value}")
                 self._caught("yq-builder has no YQ_MIN_GO_VERSION that is a Go release", changed)
 
     def test_versions_are_compared_as_numbers(self) -> None:
-        for version in ("1.27.10", "1.100.0"):
+        # The builder tag names a patch, so it moves with the floor: both comparisons read numbers.
+        pin = self._arg(_GOLANG_VERSION_ARG)
+        for version in ("1.27.100", "1.100.0"):
             with self.subTest(version=version):
                 changed = self._changed(self._arg(_MIN_GO_ARG), f"ARG {_MIN_GO_ARG}={version}")
+                changed = changed.replace(pin, f"ARG {_GOLANG_VERSION_ARG}={version}-alpine", 1)
                 self.assertEqual([], problems(changed))
 
     def test_a_builder_tag_that_names_a_go_below_the_floor_is_caught(self) -> None:
         pin = self._arg(_GOLANG_VERSION_ARG)
-        for tag in ("1.27.3-alpine", "1.27.3", "1.26.11-alpine"):
+        digest = "@sha256:" + "a" * 64
+        for tag in ("1.27.4-alpine", "1.27.4", "1.26.12-alpine", "1.27.4-alpine" + digest, "1.27.4" + digest):
             with self.subTest(tag=tag):
                 changed = self._changed(pin, f"ARG {_GOLANG_VERSION_ARG}={tag}")
                 self._caught(f"GOLANG_VERSION names a Go below YQ_MIN_GO_VERSION: {tag}", changed)
-        for tag in ("1.27.4-alpine", "1.27.10-alpine", "1.28-alpine", "1.28rc1-alpine"):
+        # Tags that no default can be, so a later bump of the default leaves each a change.
+        for tag in ("1.27.99-alpine", "1.99-alpine", "1.99.0-alpine", "1.99rc1-alpine", "1.27.99-alpine" + digest, "1.99-alpine" + digest):
             with self.subTest(tag=tag):
                 self.assertEqual([], problems(self._changed(pin, f"ARG {_GOLANG_VERSION_ARG}={tag}")))
         self._caught("there is no ARG GOLANG_VERSION before the first FROM", self._changed(pin + "\n", ""))

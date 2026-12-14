@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nats-io/nats.go"
+	"golang.org/x/sync/errgroup"
 )
 
 // The project memory query (slice 2 of the project planner). The gateway asks
@@ -186,31 +187,18 @@ func (c *Curator) HandleProjectQuery(ctx context.Context, raw []byte) MemoryQuer
 		return resp
 	}
 	resp.Backend = "hindsight"
-	hs := c.cfg.Hindsight
-	for _, repo := range repos {
+	recalled, reason := recallProjectRepos(ctx, c.cfg.Hindsight, req.Query, repos)
+	if reason != "" {
+		resp.Error = "project recall failed"
+		c.log.Warn("curator: project recall failed", "task", req.Task, "reason", reason)
+		return resp
+	}
+	for i, repo := range repos {
 		if len(resp.Results) >= req.MaxRecords {
 			break
 		}
 		repoTag := ProjectTagPrefix + repo
-		hits, err := hs.RecallScoped(ctx, ProjectBankID, RecallQuery{
-			Query: req.Query, Tags: []string{repoTag, "status:" + string(StatusActive)}, TagsMatch: tagsMatchAllStrict,
-		})
-		if err != nil {
-			resp.Results = []HindsightRecallResult{}
-			resp.Error = "project recall failed"
-			c.log.Warn("curator: project recall failed", "task", req.Task, "reason", "recall")
-			return resp
-		}
-		if len(hits) == 0 {
-			continue
-		}
-		sources, err := projectDocumentSources(ctx, hs, repoTag)
-		if err != nil {
-			resp.Results = []HindsightRecallResult{}
-			resp.Error = "project recall failed"
-			c.log.Warn("curator: project recall failed", "task", req.Task, "reason", "document list")
-			return resp
-		}
+		hits, sources := recalled[i].hits, recalled[i].sources
 		prefix := DocPrefix + repo + ":"
 		for _, hit := range hits {
 			if len(resp.Results) >= req.MaxRecords {
@@ -238,6 +226,63 @@ func (c *Curator) HandleProjectQuery(ctx context.Context, raw []byte) MemoryQuer
 	}
 	c.log.Info("curator: project query answered", "task", req.Task, "repos", len(repos), "results", len(resp.Results))
 	return resp
+}
+
+// projectRecallConcurrency bounds how many project repositories one query
+// recalls at once. The gateway waits 3 s for the answer before a planner
+// task starts without it, so the repositories are asked side by side rather
+// than in turn: the answer takes about one recall and one document list, not
+// one per repository. The handler's own deadline (projectQueryTimeout) still
+// caps the whole query.
+const projectRecallConcurrency = 4
+
+// projectRepoRecall is one repository's active hits and, when it has any,
+// its documents' sources.
+type projectRepoRecall struct {
+	hits    []HindsightRecallResult
+	sources map[string][]RecordSource
+}
+
+// recallProjectRepos recalls every repository in repos from ProjectBankID,
+// projectRecallConcurrency at a time, and answers them in repos' order. The
+// first failure stops the rest and is named ("recall" or "document list");
+// nothing is answered then.
+func recallProjectRepos(ctx context.Context, hs *HindsightClient, query string, repos []string) ([]projectRepoRecall, string) {
+	out := make([]projectRepoRecall, len(repos))
+	reasons := make([]string, len(repos))
+	g, ctx := errgroup.WithContext(ctx)
+	g.SetLimit(projectRecallConcurrency)
+	for i, repo := range repos {
+		g.Go(func() error {
+			repoTag := ProjectTagPrefix + repo
+			hits, err := hs.RecallScoped(ctx, ProjectBankID, RecallQuery{
+				Query: query, Tags: []string{repoTag, "status:" + string(StatusActive)}, TagsMatch: tagsMatchAllStrict,
+			})
+			if err != nil {
+				reasons[i] = "recall"
+				return err
+			}
+			if len(hits) == 0 {
+				return nil
+			}
+			sources, err := projectDocumentSources(ctx, hs, repoTag)
+			if err != nil {
+				reasons[i] = "document list"
+				return err
+			}
+			out[i] = projectRepoRecall{hits: hits, sources: sources}
+			return nil
+		})
+	}
+	if g.Wait() != nil {
+		for _, why := range reasons {
+			if why != "" {
+				return nil, why
+			}
+		}
+		return nil, "recall"
+	}
+	return out, ""
 }
 
 // projectDocumentSources maps each project document of one repository to the

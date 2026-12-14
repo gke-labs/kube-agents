@@ -183,6 +183,7 @@ func reservedProfileServiceAccounts(agent *agentv1alpha1.PlatformAgent) map[stri
 		scopePublisherName(agent):             "the scope publisher's ServiceAccount, the broker's scope caller",
 		a2aDispatcherName(agent):              "the profile dispatcher's ServiceAccount, which carries its bus principal and Jobs RBAC",
 		teamsInboundName(agent):               "the Teams inbound receiver's ServiceAccount, the broker's teams-inbound caller",
+		webConsoleServiceAccountName(agent):   "the web console's ServiceAccount, which carries its bus principal",
 	}
 }
 

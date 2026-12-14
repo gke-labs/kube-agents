@@ -14,9 +14,9 @@ import (
 // the home channel. The operator owns it, a ConfigMap of one JSON document
 // (schedule name to platform key to channel) mounted read-only as a
 // directory in the gateway pod and in the Hermes bridge's container. A
-// reader opens the file on every use, so a change needs no restart. The
-// bridge's incident route is the one reader today; the gateway's delivery
-// path is the design's second and does not read it yet.
+// reader opens the file on every use, so a change needs no restart. It has
+// two readers: the bridge's incident route, and the gateway's delivery path
+// for a scheduled report (a2a/gateway/schedule_destinations.go).
 // This file holds what the readers share: the file's name, the platform
 // keys, the decoder, and the shapes a channel takes on Slack and Google
 // Chat, which are a home channel's.

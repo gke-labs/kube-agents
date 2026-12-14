@@ -7751,7 +7751,7 @@ class CapacityBufferCollectTest(unittest.TestCase):
 class DrRegionMachineFamilyCapacityTest(unittest.TestCase):
     """DR regional machine-family availability & quota parity pre-check (§3.7)."""
 
-    FIXTURE_PATH = Path(__file__).resolve().parent / "testdata" / "dr_region_capacity_gap.json"
+    FIXTURE_PATH = Path(__file__).resolve().parent / "fixtures" / "dr_region_capacity_gap.json"
 
     def _cluster(self, name: str, location: str, pools: list[dict], *, project: str = "acme", labels: dict | None = None, annotations: dict | None = None) -> dict:
         cluster = {"name": name, "project": project, "location": location, "nodePools": pools}

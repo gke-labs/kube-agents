@@ -247,6 +247,9 @@ jobs:
           RELEASE_VERSION: ${{ steps.calculate-version.outputs.release_version }}
           RC_CANDIDATE_COMMIT: ${{ steps.calculate-version.outputs.rc_candidate_commit }}
           GH_TOKEN: ${{ steps.release-token.outputs.token }}
+          # The stamp records the shipped profile images' digests
+          # (stamp_release_image_digests); off everywhere else.
+          RELEASE_STAMP_IMAGE_DIGESTS: "true"
         run: ./scripts/release/tag_ga_release.sh
 
       # `k8s-api-proxy/vX.Y.Z` at the GA tag's commit, so `go get` resolves the
@@ -286,6 +289,14 @@ jobs:
         env:
           RELEASE_VERSION: ${{ steps.calculate-version.outputs.release_version }}
         run: ./scripts/release/promote_release_images.sh
+
+      # Each digest the release commit records names the image just promoted
+      # under the version tag, before the chart that renders them ships.
+      - name: Verify Release Profile Image Digests
+        if: steps.verify-eligibility.outputs.skip_release != 'true'
+        env:
+          RELEASE_VERSION: ${{ steps.calculate-version.outputs.release_version }}
+        run: ./scripts/release/verify_release_image_digests.sh
 
       - name: Install Cosign
         if: steps.verify-eligibility.outputs.skip_release != 'true'
