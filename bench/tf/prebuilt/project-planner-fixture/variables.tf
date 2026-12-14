@@ -64,3 +64,33 @@ variable "state_file" {
   type        = string
   default     = ""
 }
+
+variable "gate_pull" {
+  description = "The plan cases' gate pull request on gitops_repo: empty for none, merged, or open"
+  type        = string
+  default     = ""
+}
+
+variable "plan_state" {
+  description = "Plant the plan cases' plan in project_repo: empty for none, active, or proposed; needs gate_pull"
+  type        = string
+  default     = ""
+}
+
+variable "plan_quiet_lessons" {
+  description = "The plan's quiet-for lessons in project_repo: empty for none, other (cites another pull request), or both (adds one citing the gate's ref)"
+  type        = string
+  default     = ""
+}
+
+variable "project_repo" {
+  description = "owner/name of the project repository the install declares with role project, where the plan and its lessons are planted; never gitops_repo"
+  type        = string
+  default     = ""
+}
+
+variable "project_repo_write_token_file" {
+  description = "File that holds a GitHub token with contents write access to project_repo"
+  type        = string
+  default     = ""
+}

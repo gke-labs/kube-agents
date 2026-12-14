@@ -51,7 +51,9 @@ What goes, and what stays:
   runbook-lookup-* cases (clusters/platform-agent-host/runbook-eval/order-api.yaml
   and four files under knowledge/runbook/), and the three lesson records
   that bench/tf/prebuilt/project-planner-fixture plants for the
-  planner-* cases (knowledge/lesson/LES-2026-901.md, -902.md and -903.md).
+  planner-* cases (knowledge/lesson/LES-2026-901.md, -902.md and -903.md),
+  and the gate file that stack's plan cases merge
+  (bench/planner-eval/plan-gate.md).
   It also names the Config
   Connector declaration that bench/tf/prebuilt/kcc-stalled-declaration
   plants for fleet-audit-manifest-fix-names-stalled-config-connector, at
@@ -165,6 +167,7 @@ PLANTED_STACK_FILES = (
     "knowledge/lesson/LES-2026-901.md",
     "knowledge/lesson/LES-2026-902.md",
     "knowledge/lesson/LES-2026-903.md",
+    "bench/planner-eval/plan-gate.md",
 )
 # The Config Connector declaration's path, by the name of the seeded cluster
 # that runs Config Connector (KCC_FLEET_SLOT in hack/ci-eval-pr.sh), and that

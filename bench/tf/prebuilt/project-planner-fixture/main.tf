@@ -37,11 +37,16 @@ terraform {
 
 locals {
   settings = {
-    PLANNER_EVAL_GITOPS_REPO       = var.gitops_repo
-    PLANNER_EVAL_GITOPS_TOKEN_FILE = var.bench_gitops_write_token_file
-    PLANNER_EVAL_HOST_CLUSTER      = var.host_cluster_name
-    PLANNER_EVAL_BUILD_ID          = var.prow_build_id
-    PLANNER_EVAL_STATE_FILE        = var.state_file
+    PLANNER_EVAL_GITOPS_REPO        = var.gitops_repo
+    PLANNER_EVAL_GITOPS_TOKEN_FILE  = var.bench_gitops_write_token_file
+    PLANNER_EVAL_HOST_CLUSTER       = var.host_cluster_name
+    PLANNER_EVAL_BUILD_ID           = var.prow_build_id
+    PLANNER_EVAL_STATE_FILE         = var.state_file
+    PLANNER_EVAL_GATE_PULL          = var.gate_pull
+    PLANNER_EVAL_PLAN_STATE         = var.plan_state
+    PLANNER_EVAL_PLAN_QUIET_LESSONS = var.plan_quiet_lessons
+    PLANNER_EVAL_PROJECT_REPO       = var.project_repo
+    PLANNER_EVAL_PROJECT_TOKEN_FILE = var.project_repo_write_token_file
   }
 }
 
@@ -64,11 +69,16 @@ resource "null_resource" "fixture" {
     when        = destroy
     interpreter = ["/bin/bash", "-c"]
     environment = {
-      PLANNER_EVAL_GITOPS_REPO       = self.triggers.PLANNER_EVAL_GITOPS_REPO
-      PLANNER_EVAL_GITOPS_TOKEN_FILE = self.triggers.PLANNER_EVAL_GITOPS_TOKEN_FILE
-      PLANNER_EVAL_HOST_CLUSTER      = self.triggers.PLANNER_EVAL_HOST_CLUSTER
-      PLANNER_EVAL_BUILD_ID          = self.triggers.PLANNER_EVAL_BUILD_ID
-      PLANNER_EVAL_STATE_FILE        = self.triggers.PLANNER_EVAL_STATE_FILE
+      PLANNER_EVAL_GITOPS_REPO        = self.triggers.PLANNER_EVAL_GITOPS_REPO
+      PLANNER_EVAL_GITOPS_TOKEN_FILE  = self.triggers.PLANNER_EVAL_GITOPS_TOKEN_FILE
+      PLANNER_EVAL_HOST_CLUSTER       = self.triggers.PLANNER_EVAL_HOST_CLUSTER
+      PLANNER_EVAL_BUILD_ID           = self.triggers.PLANNER_EVAL_BUILD_ID
+      PLANNER_EVAL_STATE_FILE         = self.triggers.PLANNER_EVAL_STATE_FILE
+      PLANNER_EVAL_GATE_PULL          = self.triggers.PLANNER_EVAL_GATE_PULL
+      PLANNER_EVAL_PLAN_STATE         = self.triggers.PLANNER_EVAL_PLAN_STATE
+      PLANNER_EVAL_PLAN_QUIET_LESSONS = self.triggers.PLANNER_EVAL_PLAN_QUIET_LESSONS
+      PLANNER_EVAL_PROJECT_REPO       = self.triggers.PLANNER_EVAL_PROJECT_REPO
+      PLANNER_EVAL_PROJECT_TOKEN_FILE = self.triggers.PLANNER_EVAL_PROJECT_TOKEN_FILE
     }
     command = <<-EOT
       set -euo pipefail
