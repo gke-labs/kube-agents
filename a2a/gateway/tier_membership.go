@@ -172,10 +172,23 @@ func (g *Gateway) tierFor(authors []TaskRequester, unknown bool) (capability.Tie
 // tier's turn read what a higher tier's turn left. The rule is a profile
 // task's (tierFor), with its notice, which names the way out (a new thread;
 // /new also starts the authors over). Off, each turn carries its own
-// author's tier, as before. Only a
-// turn that carries a session turn credential is held to it
-// (mintsSessionTurnCredential): a turn without one is handed no
-// tier-scoped access.
+// author's tier, as before. Only a turn that carries a session turn
+// credential is held to it (mintsSessionTurnCredential): a turn without
+// one is handed no tier-scoped access.
+// sessionTierRefusalAhead is sessionTierRefusal for a person's own turn,
+// asked before the route moves, for the pod the turn will run on: the live
+// pod's own authors when it is reused, and, for a fresh pod, every author
+// still on the record, as delegateAuthors reads them once a new incarnation
+// has replaced the current one. It changes nothing.
+func (g *Gateway) sessionTierRefusalAhead(rec *SessionRecord, requester TaskRequester, fresh bool) string {
+	if fresh {
+		next := *rec
+		next.BusSession = ""
+		rec = &next
+	}
+	return g.sessionTierRefusal(rec, taskStart{Requester: requester}, true)
+}
+
 func (g *Gateway) sessionTierRefusal(rec *SessionRecord, ts taskStart, ownSession bool) string {
 	if !g.cfg.TierIdentity || !g.mintsSessionTurnCredential(ts, ownSession) {
 		return ""

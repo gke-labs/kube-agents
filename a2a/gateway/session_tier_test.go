@@ -111,3 +111,112 @@ func TestASessionTurnWithUnknownAuthorsIsRefusedWithTheSwitchOn(t *testing.T) {
 	}
 	waitFor(t, "the unknown-authors notice", postedContaining(c.rig, noticeProfileAuthorsUnknown))
 }
+
+// tiersDifferNotice is the start of the refusal a mixed-tier turn gets.
+var tiersDifferNotice = noticeTurnNotStarted + strings.SplitN(noticeProfileTiersDiffer, " (", 2)[0]
+
+// mixedTierThread is a live session whose pod has seen only the rig's
+// requester (its author set is started), with an earlier turn by someone at
+// another tier still on the record and a /new prompt open: a fresh pod would
+// be checked for both people, the live pod for the rig's requester alone.
+func (c *credRig) mixedTierThread(t *testing.T, key, pod string, mutate func(*SessionRecord)) *SessionRecord {
+	t.Helper()
+	c.g.tierMembers = map[TaskRequester]capability.Tier{otherRequester: capability.TierUnattended}
+	rec := c.sessionWithPriorAuthor(t, key, pod, otherRequester)
+	rec.SessionAuthors = []TaskRequester{{Backend: rigRequester.Backend, Subject: rigRequester.Subject}}
+	rec.SessionAuthorsFor = pod
+	rec.FreshPrompt = &FreshPrompt{Requester: otherRequester, At: time.Now().UTC(), MessageID: "prompt-" + pod}
+	if mutate != nil {
+		mutate(rec)
+	}
+	if err := c.g.reg.Put(context.Background(), rec); err != nil {
+		t.Fatal(err)
+	}
+	return rec
+}
+
+// sendAndWantRefused routes text from the rig's requester on rec, then
+// checks the turn was refused with the tiers-differ notice and left the
+// conversation as it was: the record as stored before, no pod deleted, and
+// the open /new prompt unedited.
+func (c *credRig) sendAndWantRefused(t *testing.T, before *SessionRecord, text string) {
+	t.Helper()
+	c.g.handleInbound(InboundMessage{Conversation: before.Key, Kind: "group", AuthorID: "1001", MessageID: "m-" + before.PodName, Text: text})
+	waitFor(t, "the refusal", postedContaining(c.rig, tiersDifferNotice))
+	got, _ := c.g.reg.Get(context.Background(), before.Key)
+	if got == nil || got.ActiveTask != nil || got.FreshPrompt == nil || got.BusSession != before.BusSession ||
+		got.Addressee != before.Addressee || got.SessionRouted != before.SessionRouted || got.PodName != before.PodName {
+		t.Fatalf("the refused turn moved the conversation:\n got %+v\nwant %+v", got, before)
+	}
+	c.spawn.mu.Lock()
+	deletes := append([]string(nil), c.spawn.deletes...)
+	c.spawn.mu.Unlock()
+	if len(deletes) > 0 {
+		t.Fatalf("the refused turn deleted pods %v", deletes)
+	}
+	c.adapter.mu.Lock()
+	defer c.adapter.mu.Unlock()
+	for _, e := range c.adapter.edits {
+		if e.MessageID == before.FreshPrompt.MessageID {
+			t.Fatalf("the refused turn edited the open /new prompt: %+v", e)
+		}
+	}
+}
+
+// A turn whose live pod can't take it runs on a fresh pod, which is checked
+// for everyone still on the record: the refusal comes before the old pod is
+// retired, not after.
+func TestASessionTurnBoundForAFreshPodIsRefusedBeforeTheOldPodGoes(t *testing.T) {
+	t.Parallel()
+	c := startCredRig(t, func(cfg *Config) { cfg.TierIdentity = true })
+	rec := c.mixedTierThread(t, "discord:g1/t-tier-fresh", "chat-otter-0106", nil)
+	c.sendAndWantRefused(t, rec, "what is running in prod")
+}
+
+// The same thread whose live pod can take the turn is checked for the pod's
+// own authors, and runs: the earlier incarnation's author isn't held
+// against it.
+func TestASessionTurnOnTheLivePodIsCheckedForThePodsOwnAuthors(t *testing.T) {
+	t.Parallel()
+	c := startCredRig(t, func(cfg *Config) { cfg.TierIdentity = true; cfg.SessionReuse = true })
+	rec := c.mixedTierThread(t, "discord:g1/t-tier-live", "chat-otter-0107", nil)
+	c.spawn.mu.Lock()
+	c.spawn.reusable = map[string]bool{rec.PodName: true}
+	c.spawn.mu.Unlock()
+	c.g.handleInbound(InboundMessage{Conversation: rec.Key, Kind: "group", AuthorID: "1001", MessageID: "m-live", Text: "what is running in prod"})
+	got, _ := c.g.reg.Get(context.Background(), rec.Key)
+	if got == nil || got.ActiveTask == nil || got.BusSession != rec.BusSession {
+		t.Fatalf("the turn on the live pod didn't start there: %+v", got)
+	}
+}
+
+// A one-shot delegate always gets a fresh pod: refused before the cap, the
+// old pod and the route move.
+func TestADelegateTurnAtADifferentTierIsRefusedBeforeTheRouteMoves(t *testing.T) {
+	t.Parallel()
+	c := startCredRig(t, func(cfg *Config) { cfg.TierIdentity = true })
+	rec := c.mixedTierThread(t, "discord:g1/t-tier-delegate", "chat-otter-0108", nil)
+	c.sendAndWantRefused(t, rec, "delegate check what is running in prod")
+}
+
+// A record minted before the session route became the default is upgraded
+// onto a fresh pod: refused before the upgrade retires anything.
+func TestAPreFlipTurnAtADifferentTierIsRefusedBeforeTheUpgrade(t *testing.T) {
+	t.Parallel()
+	c := startCredRig(t, func(cfg *Config) { cfg.TierIdentity = true })
+	rec := c.mixedTierThread(t, "discord:g1/t-tier-preflip", "chat-otter-0109", func(r *SessionRecord) {
+		r.SessionRouted, r.Addressee = false, "platform"
+	})
+	c.sendAndWantRefused(t, rec, "what is running in prod")
+}
+
+// "/session <text>" on a fixed-route install starts a session turn: refused
+// before the conversation is marked session-routed.
+func TestASessionCommandTurnAtADifferentTierIsRefusedBeforeTheRouteMoves(t *testing.T) {
+	t.Parallel()
+	c := startCredRigTo(t, "platform", func(cfg *Config) { cfg.TierIdentity = true })
+	rec := c.mixedTierThread(t, "discord:g1/t-tier-command", "chat-otter-0110", func(r *SessionRecord) {
+		r.SessionRouted, r.Addressee = false, "platform"
+	})
+	c.sendAndWantRefused(t, rec, "/session what is running in prod")
+}
