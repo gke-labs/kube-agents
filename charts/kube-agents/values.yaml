@@ -949,7 +949,7 @@ hindsight:
     # tag, because that is what mirror-images pushes.
     image:
       repository: ghcr.io/vectorize-io/hindsight-api
-      tag: "0.10.3@sha256:f80f304db313cbc8775acd601fda7d094f5854ebf9bc252d8134eb9276d56b40"
+      tag: "1.3.2@sha256:d0b69080da1ac67179a7646803ffa5a35b6d88a160c4b01cb33104fe4a1de35a"
       pullPolicy: IfNotPresent
     # Rollout strategy for the hindsight-api Deployment.
     #
@@ -1668,8 +1668,8 @@ platformAgent:
       # profiles sizes AgentProfile work: ceiling is the most
       # profile tasks running at once across every profile (default: maxInProgress,
       # 6 unless set), childReserve the share of it kept for child tasks (default
-      # max(1, ceil(ceiling/3)); with the interactive reserve, trimmed to leave a
-      # free slot, so ceilings 1, 2 and 4 warn), and warmReplicas the warm workers kept per
+      # max(1, ceil(ceiling/3)); with the interactive reserve, max(1, ceiling/3
+      # rounded), trimmed to leave a free slot, so ceilings 1 and 2 warn), and warmReplicas the warm workers kept per
       # interactive (profile, tier) (default 1, or on defaultRoute: session the
       # profile's concurrency split over its interactive tiers). The <release namespace>-profiles
       # namespace's pod quota is the warm workers, a surge pod per warm pool, and
@@ -2654,6 +2654,15 @@ webConsole:
   #     requiredClaims:
   #       hd:
   #         - example.com
+  #     # The A2A gateway checks the same token when the console forwards it
+  #     # (#9208); the chart gives it this setting as the PlatformAgent's
+  #     # spec.integration.console.identityToken. Two keys are the gateway's
+  #     # alone: gatewayAudiences, an audience minted for the gateway where the
+  #     # issuer can mint one (default: audiences), and maxLifetimeSeconds, the
+  #     # longest life the gateway accepts on a token (default: an hour).
+  #     gatewayAudiences:
+  #       - kube-agents-gateway
+  #     maxLifetimeSeconds: 600
   image:
     repository: ghcr.io/gke-labs/kube-agents/web-console
     tag: "" # defaults to platformAgent.deployment.image.tag, then Chart.appVersion

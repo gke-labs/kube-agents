@@ -3115,10 +3115,12 @@ accounts {
       { stream: "chat.console.*.out", accounts: [ CONSOLE ] }
       { stream: "_INBOX.console.>", accounts: [ CONSOLE ] }
       { stream: "_INBOX.console-mcp.>", accounts: [ CONSOLE ] }
+      { stream: "a2a.console.reply.>", accounts: [ CONSOLE ] }
     ]
     imports [
       { stream: { account: CONSOLE, subject: "chat.console.*.in" } }
       { stream: { account: CONSOLE, subject: "chat.console.*.confirm" } }
+      { stream: { account: CONSOLE, subject: "a2a.console.read.>" } }
       { stream: { account: APP, subject: "a2a.dispatch.*.*.*.accept" } }
       { stream: { account: APP, subject: "a2a.dispatch.*.*.*.lease" } }
       { stream: { account: APP, subject: "a2a.cap.verify.*" } }
@@ -3139,6 +3141,7 @@ accounts {
     exports [
       { stream: "chat.console.*.in", accounts: [ TRUSTED ] }
       { stream: "chat.console.*.confirm", accounts: [ TRUSTED ] }
+      { stream: "a2a.console.read.>", accounts: [ TRUSTED ] }
     ]
     imports [
       { service: { account: TRUSTED, subject: "$JS.API.INFO" } }
@@ -3152,6 +3155,7 @@ accounts {
       { stream: { account: TRUSTED, subject: "chat.console.*.out" } }
       { stream: { account: TRUSTED, subject: "_INBOX.console.>" } }
       { stream: { account: TRUSTED, subject: "_INBOX.console-mcp.>" } }
+      { stream: { account: TRUSTED, subject: "a2a.console.reply.>" } }
     ]
     users [
 ` + renderA2AStaticUsers(agent, pw, a2aAccountConsole, profiles) + `    ]
@@ -8102,6 +8106,13 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 		env = append(env, corev1.EnvVar{Name: a2aPeopleSeenEnvVar, Value: strconv.FormatBool(false)})
 	}
 	env = append(env, a2aWarmSessionsEnv(agent)...)
+	// The console's login token check and the read route it gates (#9208).
+	// A setting that can't be rendered renders nothing, which fails closed;
+	// the reconcile says why in a Warning event
+	// (reasonConsoleIdentityNotRendered).
+	if consoleEnv, _ := a2aConsoleIdentityEnv(agent); consoleEnv != nil {
+		env = append(env, consoleEnv...)
+	}
 	// The Hindsight endpoint, only on an install whose memory provider is
 	// Hindsight-backed (memoryProviderIsHindsightBacked, the chart's own test
 	// for deploying Hindsight): the gateway recalls and retains per-user
@@ -8587,14 +8598,15 @@ func (r *PlatformAgentReconciler) a2aSessionDNSClusterIPs(ctx context.Context, a
 // reconcileA2ANetworkFencesNow is reconcileA2ANetworkFences on a reading it
 // takes itself, for a caller outside reconcileA2AStack's pass (the refusal
 // path): that pass reads once and so must not use this.
-func (r *PlatformAgentReconciler) reconcileA2ANetworkFencesNow(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (gatewayFenced, profileFenced bool, err error) {
+func (r *PlatformAgentReconciler) reconcileA2ANetworkFencesNow(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (gatewayFenced, profileFenced, dispatcherFenced bool, err error) {
 	return r.reconcileA2ANetworkFences(ctx, agent, r.readProfileNamespace(ctx, agent))
 }
 
 // reconcileA2ANetworkFences applies the NetworkPolicies that fence the next
 // stack: the bus's ingress policy, the session pods' egress one, and the
 // capability verifier's, plus the gateway's own fence while the gateway
-// Deployment exists and each door's fence while its flag is set.
+// Deployment exists, the profile dispatcher's while its Deployment exists,
+// and each door's fence while its flag is set.
 //
 // Separate from the rest of reconcileA2A because a NetworkPolicy is not
 // rendering, it is a guardrail, and #1247 settled what that distinction costs:
@@ -8621,7 +8633,10 @@ func (r *PlatformAgentReconciler) reconcileA2ANetworkFencesNow(ctx context.Conte
 // reconcileA2AStack's, the one its identity map and dispatcher take too, so
 // profileFenced never says ready on a pass whose profile list was dropped as
 // absent (#9533). Callers outside that pass use reconcileA2ANetworkFencesNow.
-func (r *PlatformAgentReconciler) reconcileA2ANetworkFences(ctx context.Context, agent *agentv1alpha1.PlatformAgent, ns profileNamespaceReading) (gatewayFenced, profileFenced bool, err error) {
+// dispatcherFenced reports the same of the profile dispatcher's fence
+// (buildA2ADispatcherNetworkPolicy), which reconcileA2A hands to the
+// dispatcher's render so that fence too is written once per pass.
+func (r *PlatformAgentReconciler) reconcileA2ANetworkFences(ctx context.Context, agent *agentv1alpha1.PlatformAgent, ns profileNamespaceReading) (gatewayFenced, profileFenced, dispatcherFenced bool, err error) {
 	dnsClusterIPs := r.a2aSessionDNSClusterIPs(ctx, agent)
 	// The profile namespace's fence goes first, and the bus admits that
 	// namespace only once the fence is in place (agentprofile_namespace.go).
@@ -8692,20 +8707,32 @@ func (r *PlatformAgentReconciler) reconcileA2ANetworkFences(ctx context.Context,
 		)
 		gatewayFenced = true
 	case err != nil && !errors.IsNotFound(err):
-		return false, false, err
+		return false, false, false, err
+	}
+	// The dispatcher's fence, on the gateway's terms: its metrics listener
+	// binds every interface whenever the pod runs, so a refused CR must not
+	// be a window in which deleting the fence sticks. Keyed on the
+	// dispatcher's Deployment, read from the cache (an Owns() kind); on the
+	// first render it is absent here and reconcileA2ADispatcherHolding writes
+	// the fence ahead of the Deployment, only when this pass did not.
+	if err := r.Get(ctx, types.NamespacedName{Name: a2aDispatcherName(agent), Namespace: agent.Namespace}, &appsv1.Deployment{}); err == nil {
+		fences = append(fences, buildA2ADispatcherNetworkPolicy(agent))
+		dispatcherFenced = true
+	} else if !errors.IsNotFound(err) {
+		return false, false, false, err
 	}
 	for _, np := range fences {
 		if err := ctrl.SetControllerReference(agent, np, r.Scheme); err != nil {
-			return false, false, err
+			return false, false, false, err
 		}
 		if err := r.applyManaged(ctx, agent, np); err != nil {
-			return false, false, fmt.Errorf("failed to apply A2A NetworkPolicy %s: %w", np.Name, err)
+			return false, false, false, fmt.Errorf("failed to apply A2A NetworkPolicy %s: %w", np.Name, err)
 		}
 	}
 	if profileErr != nil {
-		return gatewayFenced, false, &profileNamespaceError{err: profileErr}
+		return gatewayFenced, false, dispatcherFenced, &profileNamespaceError{err: profileErr}
 	}
-	return gatewayFenced, profileFenced, nil
+	return gatewayFenced, profileFenced, dispatcherFenced, nil
 }
 
 // reconcileA2A renders the A2A stack.
@@ -9038,7 +9065,7 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	// disappear with the stack they fence — including the skew freeze, where a
 	// frozen, running bus keeps its ingress policy and the workers on it keep
 	// their egress one.
-	gatewayFenced, profileFenced, err := r.reconcileA2ANetworkFences(ctx, agent, profileNS)
+	gatewayFenced, profileFenced, dispatcherFenced, err := r.reconcileA2ANetworkFences(ctx, agent, profileNS)
 	var pnErr *profileNamespaceError
 	if goerrors.As(err, &pnErr) {
 		*profileErr = pnErr.err
@@ -9172,7 +9199,7 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	}
 	state.profileSupervisorFormLatch = profileSupervisorForm != ""
 	state.profileSupervisorFormHeldBy = profileSupervisorHeldBy
-	jobMode, dispatcherProfileErr, err := r.reconcileA2ADispatcherHolding(ctx, agent, dispatchable, profileFenced, dispatchHold, draining, profileSupervisorForm)
+	jobMode, dispatcherProfileErr, err := r.reconcileA2ADispatcherHolding(ctx, agent, dispatchable, profileFenced, dispatchHold, draining, profileSupervisorForm, dispatcherFenced)
 	state.dispatcherJobMode = jobMode
 	if err != nil {
 		return state, err
@@ -9514,6 +9541,11 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	if err := ctrl.SetControllerReference(agent, dep, r.Scheme); err != nil {
 		return state, err
 	}
+	// A console login token setting the gateway can't use renders nothing
+	// (a2aConsoleIdentityEnv), which fails closed; say why on the CR.
+	if _, why := a2aConsoleIdentityEnv(agent); why != "" {
+		r.recordEvent(agent, corev1.EventTypeWarning, reasonConsoleIdentityNotRendered, why)
+	}
 	// The gateway runs on every next install. With no chat backend it
 	// starts on the console door alone (a2aConsoleDoorEnvVar), so there is
 	// no backend question to ask here and nothing to withhold.
@@ -9618,6 +9650,30 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	// held gateway pays no Secret read; once one exists this is one Get per
 	// referenced Secret per pass, the cost the other two stamped pods already
 	// carry.
+	// A switch to Recreate that also changes the replica count goes in two
+	// writes, the count first (a2aGatewayRecreateStepFor, #9399). Both
+	// steps return before the Deployment apply and everything after it; the
+	// next pass runs them.
+	switch a2aGatewayRecreateStepFor(liveGateway, gatewayExists, dep) {
+	case a2aGatewayScaleFirst:
+		replicas := ptr.Deref(dep.Spec.Replicas, 1)
+		// A merge patch of spec.replicas alone: an apply that omitted the
+		// strategy and template would drop the operator's ownership of them.
+		// The next full apply forces ownership of the count back.
+		scale := client.RawPatch(types.MergePatchType, fmt.Appendf(nil, `{"spec":{"replicas":%d}}`, replicas))
+		if err := r.Patch(ctx, liveGateway, scale, client.FieldOwner(fieldOwner)); err != nil {
+			return state, fmt.Errorf("failed to scale the A2A gateway Deployment before switching it to Recreate: %w", err)
+		}
+		logf.FromContext(ctx).Info("scaled the A2A gateway Deployment ahead of its switch to Recreate; the switch waits for the Deployment controller to observe it",
+			"deployment", dep.Name, "replicas", replicas)
+		state.leaseRequeue = minPositive(state.leaseRequeue, a2aGatewayScaleSettleRecheck)
+		return state, nil
+	case a2aGatewayWaitForScale:
+		r.noteA2AGatewayScaleHold(ctx, agent, liveGateway, time.Now())
+		state.leaseRequeue = minPositive(state.leaseRequeue, a2aGatewayScaleSettleRecheck)
+		return state, nil
+	}
+	r.gatewayScaleHeld.Delete(client.ObjectKeyFromObject(agent))
 	if err := r.stampSecretEnvHash(ctx, agent, dep, &dep.Spec.Template); err != nil {
 		return state, err
 	}

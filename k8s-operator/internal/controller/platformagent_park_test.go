@@ -483,7 +483,7 @@ func TestTheGatewayFenceSkipsADeploymentAnotherAgentControls(t *testing.T) {
 	other.Name, other.UID = "x-a2a", "uid-x-a2a"
 	foreign := ownedDeployment(other, a2aGatewayName(x), 1)
 	r, _ := newSplitReconciler(t, x, foreign)
-	gatewayFenced, _, err := r.reconcileA2ANetworkFencesNow(context.Background(), x)
+	gatewayFenced, _, _, err := r.reconcileA2ANetworkFencesNow(context.Background(), x)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -493,7 +493,7 @@ func TestTheGatewayFenceSkipsADeploymentAnotherAgentControls(t *testing.T) {
 
 	own := ownedDeployment(x, a2aGatewayName(x), 1)
 	r, _ = newSplitReconciler(t, x, own)
-	if gatewayFenced, _, err = r.reconcileA2ANetworkFencesNow(context.Background(), x); err != nil || !gatewayFenced {
+	if gatewayFenced, _, _, err = r.reconcileA2ANetworkFencesNow(context.Background(), x); err != nil || !gatewayFenced {
 		t.Errorf("its own gateway isn't fenced: %v %v", gatewayFenced, err)
 	}
 }

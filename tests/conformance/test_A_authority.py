@@ -6825,7 +6825,7 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         self.assertRegex(identities, r'(?m)^\ta2aMemorySubjects = "a2a\.memory\.>"$')
         deny = self._go_body(identities, "func a2aBrowserSubscribeDeny(")
         self.assertIn(
-            '\tdeny := []string{"a2a.cap.>", "a2a.dispatch.>", a2aDispatchStopPrefix + ">", a2aConsoleReadSubjects}\n'
+            '\tdeny := []string{"a2a.cap.>", "a2a.dispatch.>", a2aDispatchStopPrefix + ">", a2aConsoleSubjects}\n'
             "\tif a2aCuratorEnabled() {\n\t\tdeny = append(deny, a2aMemorySubjects, a2aCuratorOutcomesSubject)\n\t}\n\treturn deny",
             deny,
         )
@@ -6835,7 +6835,7 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         curator_test = (h.REPO_ROOT / "k8s-operator/internal/controller/platformagent_a2a_curator_test.go").read_text()
         grants = self._go_body(curator_test, "func TestNoBrowserReadsAMemorySubject(")
         self.assertIn("browsers := func() []a2aIdentity { return []a2aIdentity{webIdentity(), consoleIdentity(), consoleMCPIdentity()} }", grants)
-        self.assertIn('base := []string{"a2a.cap.>", "a2a.dispatch.>", a2aDispatchStopPrefix + ">", a2aConsoleReadSubjects}', grants)
+        self.assertIn('base := []string{"a2a.cap.>", "a2a.dispatch.>", a2aDispatchStopPrefix + ">", a2aConsoleSubjects}', grants)
         self.assertIn('wc := webConsoleBusIdentity(a2aTestAgent(), "kubeagents-system")', grants)
         self.assertIn('t.Errorf("%s may read %s", wc.user, subj)', grants)
         self.assertIn("!slices.Equal(got, base)", grants)
@@ -6950,14 +6950,19 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         for line in ('case planner == "":\n\t\treturn projectRecallNoPlanner',
                      'case profile == "":\n\t\treturn projectRecallNoProfile',
                      "case profile != planner:\n\t\treturn projectRecallNotPlanner",
-                     "case !credential:\n\t\treturn projectRecallNoCredential\n\t}\n\treturn \"\""):
+                     "case !credential:\n\t\treturn projectRecallNoCredential",
+                     "case scheduledChild:\n\t\treturn projectRecallBelowSchedule\n\t}\n\treturn \"\""):
             self.assertIn(line, rule)
         self.assertNotIn("EqualFold", rule)
         # The route's profile, the gateway's own, and the grant it minted.
+        # A child below a schedule asks nothing; a schedule's own run is its
+        # chain's root and asks.
         gw = (h.REPO_ROOT / "a2a/gateway/gateway.go").read_text()
-        self.assertIn("g.projectRecallParts(ctx, taskID, ts.Route.Profile, ts.Route.Scope, ts.Route.Tier, ts.Text, capRef != nil)", gw)
+        self.assertIn("g.projectRecallParts(ctx, taskID, ts.Route.Profile, ts.Route.Scope, ts.Route.Tier, ts.Text, capRef != nil, ts.scheduledChild())", gw)
+        self.assertIn('return ts.ParentTaskID != "" && (ts.Scheduled || ts.ScheduledRun != "")',
+                      self._go_body(gw, "func (ts taskStart) scheduledChild("))
         trig = (h.REPO_ROOT / "a2a/gateway/trigger_ingress.go").read_text()
-        self.assertIn("g.projectRecallParts(ctx, taskID, route.Profile, route.Scope, tier, s.Prompt, run.Capability != nil)", trig)
+        self.assertIn("g.projectRecallParts(ctx, taskID, route.Profile, route.Scope, tier, s.Prompt, run.Capability != nil, false)", trig)
         # Nothing else in the gateway asks.
         callers = [p.name for p in (h.REPO_ROOT / "a2a/gateway").glob("*.go")
                    if not p.name.endswith("_test.go") and "memory.RequestProjectQuery(" in p.read_text()]
@@ -7736,28 +7741,46 @@ class A3ComputeReadsReturnNoMetadataValues(unittest.TestCase):
 
 
 class A3ConfigConnectorReadsReturnNoNodeMetadataValues(unittest.TestCase):
-    """A3: kubectl through kube-proxy returns no node metadata value of a
-    Config Connector GKE cluster or node pool.
+    """A3: kubectl through kube-proxy returns no instance metadata value of a
+    Config Connector object that holds it: GKE clusters and node pools, and the
+    Compute, Dataproc, Notebooks, TPU, VM Migration, Cluster Director and
+    Vertex AI kinds the reviewed CRD sweep found.
 
     docs/designs/config-connector-node-metadata.md holds the rule. The
     redaction is Go and this suite runs no Go:
-    k8s-api-proxy/pkg/k8sapiproxy/nodemetadata_test.go and policy_test.go hold
-    its behaviour (each response shape, the annotations, a body it can't
-    read, and the refused writes). These rows hold the wiring: the two kinds,
-    the value and annotation steps on every view, the refusal of any other kind, the hooks
-    in the handler (before the response cache), the write refusal in the
-    policy, and the switch the operator always sets.
+    k8s-api-proxy/pkg/k8sapiproxy/nodemetadata_test.go,
+    nodemetadata_kinds_test.go and policy_test.go hold its behaviour (each
+    kind and path, each response shape, the annotations, a body it can't read,
+    and the refused writes). These rows hold the wiring: the kinds table
+    against the reviewed sweep, the value and annotation steps on every view,
+    the refusal of any other kind, the Table checks, the hooks in the handler
+    (before the response cache), the write refusal in the policy, and the
+    switch the operator always sets.
     """
+
+    SWEEP = "k8s-api-proxy/pkg/k8sapiproxy/testdata/kcc-instance-metadata.json"
 
     def test_A3_kube_proxy_redacts_node_metadata_in_config_connector_reads(self) -> None:
         source = h.text("k8s_api_proxy_nodemetadata_go")
-        self.assertIn('kccContainerGroup     = "container.cnrm.cloud.google.com"', source)
-        self.assertIn('kccClustersResource   = "containerclusters"', source)
-        self.assertIn('kccNodePoolsResource  = "containernodepools"', source)
         self.assertIn('redactedNodeMetadataValue          = "[REDACTED]"', source)
+        # The kinds table is the reviewed sweep of the Config Connector CRDs, kind for kind and
+        # path for path.
+        table = re.search(r"var kccMetadataKinds = \[\]kccMetadataKind\{\n(.*?)\n\}\n", source, re.S)
+        self.assertIsNotNone(table)
+        assert table is not None
+        rows = sorted(
+            (group, resource, kind, path, shape.lower())
+            for group, resource, kind, paths in re.findall(
+                r'\{"([^"]+)", "([^"]+)", "([^"]+)", \[\]kccMetadataPath\{(.*?)\}\},', table.group(1), re.S)
+            for path, shape in re.findall(r'\{"([^"]+)", kccShape(\w+)\}', paths)
+        )
+        sweep = json.loads((h.REPO_ROOT / self.SWEEP).read_text(encoding="utf-8"))
+        self.assertEqual(
+            sorted((k["group"], k["resource"], k["kind"], p["path"], p["shape"]) for k in sweep["kinds"] for p in k["paths"]),
+            rows,
+        )
         self.assertIn(
-            "return info.IsResourceRequest && info.APIGroup == kccContainerGroup &&\n"
-            "\t\t(info.Resource == kccClustersResource || info.Resource == kccNodePoolsResource)\n",
+            '_, ok := kccMetadataByResource[info.APIGroup+"/"+info.Resource]\n\treturn info.IsResourceRequest && ok\n',
             h.go_function_body(source, "isKCCNodeMetadataResource"),
         )
         # The annotation values a read keeps: Config Connector's settings, by exact key.
@@ -7774,42 +7797,59 @@ class A3ConfigConnectorReadsReturnNoNodeMetadataValues(unittest.TestCase):
         )
         redact = h.go_function_body(source, "redactKCCObject")
         self.assertIn("redacted := redactAnnotations(obj)\n", redact)
-        self.assertRegex(redact, r"\t+for key := range metadata \{\n\t+metadata\[key\] = redactedNodeMetadataValue\n")
+        self.assertIn("\t\tfor _, p := range k.paths {\n\t\t\treplaced, err := redactKCCPath(obj, strings.Split(p.path, \".\"), p.shape, \"\")\n"
+                      "\t\t\tif err != nil {\n\t\t\t\treturn err\n", redact)
+        # Each step on a path must be an object (a list where the path says so, every item an
+        # object or null); each shape replaces its values and keeps its keys.
+        walk = h.go_function_body(source, "redactKCCPath")
+        self.assertIn("\t\tlist, ok := value.([]any)\n\t\tif !ok {\n\t\t\treturn false, fmt.Errorf(", walk)
+        self.assertIn("\t\tchildren, at = list, at+eachListItem\n", walk)
+        self.assertIn("\t\tchild, ok := c.(map[string]any)\n\t\tif !ok {\n\t\t\treturn false, fmt.Errorf(", walk)
+        value = h.go_function_body(source, "redactKCCValue")
+        self.assertIn("\t\tfor key := range metadata {\n\t\t\tmetadata[key] = redactedNodeMetadataValue\n", value)
+        self.assertIn("\t\t\t\tif name != fieldKey && name != fieldValue {\n", value)
+        self.assertIn("\t\t\t\tpair[fieldValue] = redactedNodeMetadataValue\n", value)
+        self.assertIn("\t\tnode[field] = redactedNodeMetadataValue\n", value)
+        self.assertIn('initialEventsEndAnnotation = "k8s.io/initial-events-end"', source)
         self.assertIn(
             "\t\tif key == initialEventsEndAnnotation && value == \"true\" {\n\t\t\tcontinue\n\t\t}\n"
             "\t\tif !kccSettingAnnotations.Has(key) {\n"
             "\t\t\tannotations[key] = redactedNodeMetadataValue\n",
             h.go_function_body(source, "redactAnnotations"),
         )
-        self.assertIn('initialEventsEndAnnotation = "k8s.io/initial-events-end"', source)
-        # A Table may carry only the printer columns, none of which reads spec.
+        # A Table may carry only the printer columns, none of which reads spec, and no row more
+        # cells than there are columns.
         columns = re.search(r"var kccTableColumns = sets\.New\(([^)]*)\)\n", source)
         self.assertIsNotNone(columns)
         assert columns is not None
         self.assertEqual(sorted(re.findall(r'"([^"]+)"', columns.group(1))), ["Age", "Name", "Ready", "Status", "Status Age"])
-        self.assertIn(
-            "kind == asTable:\n\t\tif err := s.checkTableColumns(obj); err != nil {\n\t\t\treturn err\n",
-            h.go_function_body(source, "redactInStream"),
-        )
+        stream = h.go_function_body(source, "redactInStream")
+        self.assertIn("kind == asTable:\n\t\tif err := s.checkTable(obj); err != nil {\n\t\t\treturn err\n", stream)
         # Column definitions that aren't an array are refused. None at all passes only after an
         # earlier Table of the same response had its definitions judged (a watch's later
-        # events); a buffered body and a watch each get their own stream.
-        check = h.go_function_body(source, "checkTableColumns")
-        self.assertIn("\tif raw == nil {\n\t\tif s.columnsJudged {\n\t\t\treturn nil\n\t\t}\n\t\treturn errors.New(", check)
-        self.assertIn("\tcolumns, ok := raw.([]any)\n\tif !ok {\n\t\treturn errors.New(", check)
-        self.assertIn("\t\tif !kccTableColumns.Has(name) {\n\t\t\treturn fmt.Errorf(", check)
-        self.assertIn("\ts.columnsJudged = true\n\treturn nil\n", check)
+        # events), whose rows are counted against them; a buffered body and a watch each get
+        # their own stream.
+        check = h.go_function_body(source, "checkTable")
+        self.assertIn("\t\tcolumns, ok := raw.([]any)\n\t\tif !ok {\n\t\t\treturn errors.New(", check)
+        self.assertIn("\t\t\tif !kccTableColumns.Has(name) {\n\t\t\t\treturn fmt.Errorf(", check)
+        self.assertIn("\t\ts.columnsJudged, s.columns = true, len(columns)\n\t} else if !s.columnsJudged {\n\t\treturn errors.New(", check)
+        self.assertRegex(check, r"\t\tif len\(cells\) > s\.columns \{\n(\t\t\t//[^\n]*\n)*\t\t\treturn fmt\.Errorf\(")
+        # Rows and cells of another type are refused, not passed uncounted.
+        for shape in ("rows, ok := table[fieldRows].([]any)\n\tif !ok && table[fieldRows] != nil {",
+                      "row, ok := r.(map[string]any)\n\t\tif !ok {",
+                      "cells, ok := row[fieldCells].([]any)\n\t\tif !ok {"):
+            self.assertRegex(check, re.escape(shape) + r"\n\t*return errors\.New\(")
         self.assertIn("\tstream := &nodeMetadataStream{}\n", h.go_function_body(source, "redactNodeMetadataResponse"))
-        # A metadata-only view of these kinds takes the same steps.
+        # Each kind by its own entry, a typed list's items by the list's kind, a metadata-only
+        # view by its annotations, and any other kind refused.
+        self.assertIn("\tif k, ok := kccMetadataByKind[group+\"/\"+kind]; ok {\n\t\treturn redactKCCObject(obj, k)\n", stream)
+        self.assertIn("\t\t\treturn eachItem(obj, func(item map[string]any) error { return redactKCCObject(item, k) })\n", stream)
         self.assertRegex(
-            h.go_function_body(source, "redactInStream"),
-            r"kind == asPartial:\n\t\treturn redactKCCObject\(obj\)\n"
-            r"[^\n]*kind == asPartialList:\n\t\treturn eachItem\(obj, redactKCCObject\)\n",
+            stream,
+            r"kind == asPartial:\n\t\treturn redactKCCObject\(obj, nil\)\n"
+            r"[^\n]*kind == asPartialList:\n\t\treturn eachItem\(obj, func\(item map\[string\]any\) error \{ return redactKCCObject\(item, nil\) \}\)\n",
         )
-        self.assertRegex(
-            h.go_function_body(source, "redactInStream"),
-            r"\tdefault:\n\t\treturn fmt\.Errorf\(",
-        )
+        self.assertRegex(stream, r"\tdefault:\n\t\treturn fmt\.Errorf\(")
 
         handler = h.text("k8s_api_proxy_handler_go")
         self.assertRegex(
@@ -7841,7 +7881,7 @@ class A3ConfigConnectorReadsReturnNoNodeMetadataValues(unittest.TestCase):
             ]
             self.assertEqual(["true"], values, fixture)
 
-    def test_A3_kube_proxy_refuses_writes_to_config_connector_clusters_and_node_pools(self) -> None:
+    def test_A3_kube_proxy_refuses_writes_to_the_config_connector_metadata_kinds(self) -> None:
         # A write answers with the stored object, and a JSON patch can copy a
         # node metadata value into a field the redaction keeps.
         self.assertRegex(
@@ -8608,7 +8648,8 @@ class A3TheWebConsoleBusIdentityIsPublishOnly(unittest.TestCase):
 
     A console read request carries the asking person's login token, and the
     gateway answers it bounded by that person's tier. So the console server's
-    principal holds exactly a console turn, a read request and its own inbox:
+    principal publishes exactly a console turn, a read request and its own
+    inbox, and reads only the gateway's answers and its inbox:
     no `a2a.>` read, no JetStream or KV verb, no confirm. And every principal
     that does read `a2a.>` (the browser credentials and the model-driven MCP
     server) is denied the read route, so no token reaches them.
@@ -8629,7 +8670,7 @@ class A3TheWebConsoleBusIdentityIsPublishOnly(unittest.TestCase):
             entry["grants"],
             {
                 "publish": ["chat.console.*.in", "a2a.console.read.>", "_INBOX.web-console.>"],
-                "subscribe": ["_INBOX.web-console.>"],
+                "subscribe": ["a2a.console.reply.>", "_INBOX.web-console.>"],
             },
         )
 
@@ -8637,8 +8678,52 @@ class A3TheWebConsoleBusIdentityIsPublishOnly(unittest.TestCase):
         identities = (h.REPO_ROOT / self._IDENTITIES).read_text()
         part = identities[identities.index("func a2aBrowserSubscribeDeny("):]
         deny = part[: part.index("\n}\n")]
-        self.assertIn("a2aConsoleReadSubjects}", deny)
-        self.assertIn('a2aConsoleReadSubjects = "a2a.console.read.>"', identities)
+        self.assertIn("a2aConsoleSubjects}", deny)
+        self.assertIn('a2aConsoleSubjects = "a2a.console.>"', identities)
+
+
+
+class A3TheConsoleReadsOnlyItsOwnersConversations(unittest.TestCase):
+    """The console read route and the conversation owner (#9208), read as source.
+
+    The gateway answers a console read only from conversations whose Owner is
+    the person the forwarded login token names, and only console ones; any
+    other conversation is one not-found answer. A conversation's owner is
+    written only from a verified token, once: a turn from anyone else on an
+    owned conversation is refused before anything is appended, and a frame
+    without a verified login never sets an owner.
+    """
+
+    _READ = "a2a/gateway/console_read.go"
+    _GATEWAY = "a2a/gateway/gateway.go"
+
+    def test_A3_a_read_answers_only_from_conversations_the_tokens_person_owns(self) -> None:
+        src = (h.REPO_ROOT / self._READ).read_text()
+        body = h.go_function_body(src, "consoleRead")
+        # The person comes from the token the gateway verified, never the ask.
+        self.assertIn("subject, err := identity.Verify(ctx, ask.Token)", body)
+        self.assertIn("consolePersonPrefix+subject", body)
+        # Owned is the owner, exactly, on a console conversation.
+        self.assertIn("rec != nil && rec.Owner != nil && *rec.Owner == person && strings.HasPrefix(rec.Key, consoleKeyPrefix)", body)
+        self.assertIn("if !owned(rec) {\n\t\t\treturn notFound", body)
+        self.assertIn("if owned(rec) {", body)
+        # No setting refuses rather than reading as anyone.
+        self.assertIn("if identity == nil {\n\t\treturn lib.ConsoleReadAnswer{Code: lib.ConsoleReadRefused", body)
+
+    def test_A3_only_a_verified_first_turn_owns_a_console_conversation(self) -> None:
+        src = (h.REPO_ROOT / self._GATEWAY).read_text()
+        body = h.go_function_body(src, "consoleOwnerCheck")
+        self.assertIn("if person == nil || *person != *rec.Owner {", body)
+        self.assertIn("return consoleOwnerNotice, false", body)
+        # A first turn, and not a message behind an opening turn that waits at
+        # the session cap (only that turn's own retry claims it).
+        self.assertIn("if person != nil && len(rec.Tasks) == 0 && rec.ActiveTask == nil && (msg.capRetry != 0 || !g.parkedAtCap(rec.Key)) {", body)
+        self.assertIn("if msg.ConsolePerson != \"\" {", body)
+        route = h.go_function_body(src, "routeTurn")
+        # The refusal stops the turn: nothing after the notice runs.
+        self.assertIn("if notice, ok := g.consoleOwnerCheck(rec, msg); !ok {\n\t\t\tg.post(rec.Key, notice)\n\t\t\treturn\n", route)
+        check = route.index("g.consoleOwnerCheck(rec, msg)")
+        self.assertLess(check, route.index("rec.LastActivity = time.Now().UTC()"), "the owner check must run before the record is touched")
 
 
 if __name__ == "__main__":  # pragma: no cover

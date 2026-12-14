@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/utils/ptr"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
@@ -40,6 +41,19 @@ func TestEveryEntryRenderLeavesOutIsLeftOutOfThePod(t *testing.T) {
 			"spec.deployment.storages[0].name", true, podHasVolumeNamed("cache--vol")},
 		{"a sensitive env entry", &agentv1alpha1.DeploymentSpec{Env: []corev1.EnvVar{{Name: "API_SERVER_KEY", Value: marker}}},
 			"spec.deployment.env[0].name", true, podHasEnvValue(marker)},
+		{"a privileged sidecar", &agentv1alpha1.DeploymentSpec{Sidecars: []corev1.Container{{Name: "logger", Image: "example.com/" + marker,
+			SecurityContext: &corev1.SecurityContext{Privileged: ptr.To(true)}}}},
+			"spec.deployment.sidecars[0].securityContext.privileged", true, podHasImage("example.com/" + marker)},
+		{"an init container that runs as root", &agentv1alpha1.DeploymentSpec{InitContainers: []corev1.Container{{Name: "setup", Image: "example.com/" + marker,
+			SecurityContext: &corev1.SecurityContext{RunAsUser: ptr.To(int64(0))}}}},
+			"spec.deployment.initContainers[0].securityContext.runAsUser", true, podHasImage("example.com/" + marker)},
+		{"an extra volume of an inference key Secret", &agentv1alpha1.DeploymentSpec{ExtraVolumes: []corev1.Volume{{Name: "keys",
+			VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "test-agent-inference-key-curator"}}}}},
+			"spec.deployment.extraVolumes[0].secret.secretName", true, podHasSecretVolume("test-agent-inference-key-curator")},
+		{"a sidecar volume projecting the caller-key map", &agentv1alpha1.DeploymentSpec{SidecarVolumes: []corev1.Volume{{Name: "keys",
+			VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{Sources: []corev1.VolumeProjection{
+				{Secret: &corev1.SecretProjection{LocalObjectReference: corev1.LocalObjectReference{Name: agentv1alpha1.InferenceCallerKeysSecretName}}}}}}}}},
+			"spec.deployment.sidecarVolumes[0].projected.sources[0].secret.name", true, podHasSecretVolume(agentv1alpha1.InferenceCallerKeysSecretName)},
 		// Controls: the same lists with entries the render keeps.
 		{"an ordinary extra volume", &agentv1alpha1.DeploymentSpec{ExtraVolumes: []corev1.Volume{markerVolume("scratch")}},
 			"spec.deployment.extraVolumes[0].name", false, podHasConfigMapVolume(marker)},
@@ -47,6 +61,12 @@ func TestEveryEntryRenderLeavesOutIsLeftOutOfThePod(t *testing.T) {
 			"spec.deployment.storages[0].name", false, podHasVolumeNamed("cache-vol")},
 		{"an ordinary env entry", &agentv1alpha1.DeploymentSpec{Env: []corev1.EnvVar{{Name: "MY_SETTING", Value: marker}}},
 			"spec.deployment.env[0].name", false, podHasEnvValue(marker)},
+		{"a sidecar with an ordinary securityContext", &agentv1alpha1.DeploymentSpec{Sidecars: []corev1.Container{{Name: "logger", Image: "example.com/" + marker,
+			SecurityContext: &corev1.SecurityContext{Privileged: ptr.To(false)}}}},
+			"spec.deployment.sidecars[0].securityContext.privileged", false, podHasImage("example.com/" + marker)},
+		{"an extra volume of another Secret", &agentv1alpha1.DeploymentSpec{ExtraVolumes: []corev1.Volume{{Name: "keys",
+			VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "settings"}}}}},
+			"spec.deployment.extraVolumes[0].secret.secretName", false, podHasSecretVolume("settings")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			agent := brokerPodAgent()
@@ -72,9 +92,13 @@ func TestRenderLeavesOutNamesNothingElse(t *testing.T) {
 			{Name: "host", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/x"}}},
 			{Name: "a2a-bus-token", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/y"}}},
 			{Name: "tmp-scratch", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
+			{Name: "keys", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "test-agent-inference-key-agent"}}},
 		},
-		Sidecars: []corev1.Container{{Name: "logger", Image: "example.com/logger:1"}},
-		Env:      []corev1.EnvVar{{Name: "API_SERVER_KEY", Value: "x"}},
+		Sidecars: []corev1.Container{
+			{Name: "logger", Image: "example.com/logger:1"},
+			{Name: "root", Image: "example.com/root:1", SecurityContext: &corev1.SecurityContext{Privileged: ptr.To(true)}},
+		},
+		Env: []corev1.EnvVar{{Name: "API_SERVER_KEY", Value: "x"}},
 	}
 	for _, field := range []string{
 		"",
@@ -87,11 +111,21 @@ func TestRenderLeavesOutNamesNothingElse(t *testing.T) {
 		// A gateway volume name's other refusals.
 		"spec.deployment.extraVolumes[2].emptyDir",
 		"spec.deployment.extraVolumes[2].hostPath",
+		// A privileged sidecar's other refusals, and a setting it doesn't have.
+		"spec.deployment.sidecars[1].name",
+		"spec.deployment.sidecars[1].volumeMounts[0].name",
+		"spec.deployment.sidecars[1].securityContext.runAsUser",
+		"spec.deployment.sidecars[1]",
+		// An inference key volume's other refusals, and a source it doesn't
+		// carry.
+		"spec.deployment.extraVolumes[3].name",
+		"spec.deployment.extraVolumes[3].projected.sources[0].secret.name",
+		"spec.deployment.extraVolumes[3].secret",
 		// A sensitive env entry's other refusals.
 		"spec.deployment.env[0].valueFrom.secretKeyRef.name",
 		"spec.deployment.sidecars[0].securityContext.privileged",
 		"spec.security.serviceAccountName",
-		"spec.deployment.extraVolumes[3].hostPath",
+		"spec.deployment.extraVolumes[4].hostPath",
 		"spec.deployment.extraVolumesX[0].hostPath",
 		"spec.deployment.storages[0].name",
 		"metadata.name",
@@ -128,4 +162,12 @@ func podHasEnvValue(value string) func(corev1.PodSpec) bool {
 		}
 		return false
 	}
+}
+
+func podHasImage(image string) func(corev1.PodSpec) bool {
+	return func(pod corev1.PodSpec) bool { return podHasContainerImage(pod, image) }
+}
+
+func podHasSecretVolume(secret string) func(corev1.PodSpec) bool {
+	return func(pod corev1.PodSpec) bool { return podHasSecretSource(pod, secret) }
 }

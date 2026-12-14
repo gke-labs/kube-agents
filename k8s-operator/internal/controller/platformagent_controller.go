@@ -664,6 +664,13 @@ type PlatformAgentReconciler struct {
 	// goes once per request and kind of reason, not once per pass. Keyed by
 	// ObjectKey, value "<nonce>/<kind>".
 	busReshapeRefused sync.Map
+	// gatewayScaleHeld records, per CR, the gateway Deployment generation a
+	// switch to Recreate is waiting on and when the wait began
+	// (a2aGatewayScaleHold), so a kube-controller-manager that never
+	// observes the scale is logged once past a2aGatewayScaleSettleWarnAfter
+	// rather than looking like an operator hang. Keyed by ObjectKey. A
+	// restart starts the clock again.
+	gatewayScaleHeld sync.Map
 	// prunedBusMigrationStatus records, per CR, that a status write carrying
 	// status.busMigration came back without it: the served CRD predates the
 	// field. A run the API server drops is gone by the next pass, which would
@@ -4532,7 +4539,7 @@ func (r *PlatformAgentReconciler) reconcileAgentNetworkGuardrails(ctx context.Co
 	// No server count is resolved here: this path does not reconcile the
 	// bus, so it must not write status.busReplicas or announce a
 	// conversion, and the bus fence does not depend on the count.
-	if _, _, err := r.reconcileA2ANetworkFencesNow(ctx, guardrailAgent); err != nil {
+	if _, _, _, err := r.reconcileA2ANetworkFencesNow(ctx, guardrailAgent); err != nil {
 		var pnErr *profileNamespaceError
 		if goerrors.As(err, &pnErr) {
 			r.profileNamespaceFailure(ctx, guardrailAgent, "fence", pnErr.err)
@@ -6421,6 +6428,7 @@ func (r *PlatformAgentReconciler) forgetUsageStatus(agent *agentv1alpha1.Platfor
 	r.steppedBackAt.Delete(client.ObjectKeyFromObject(agent))
 	r.heldBusMigrationWarned.Delete(client.ObjectKeyFromObject(agent))
 	r.busReshapeRefused.Delete(client.ObjectKeyFromObject(agent))
+	r.gatewayScaleHeld.Delete(client.ObjectKeyFromObject(agent))
 	r.a2aKVCompactForeignLogged.Delete(client.ObjectKeyFromObject(agent))
 	r.a2aKVCompactFailureLogged.Range(func(uid, owner any) bool {
 		if owner == client.ObjectKeyFromObject(agent) {
@@ -6659,7 +6667,9 @@ func setHomeChannelUnsetCondition(agent *agentv1alpha1.PlatformAgent, msg string
 // entries the render strips: HostPathVolumeDropped whenever a hostPath volume
 // is among them, WatcherTokenVolumeDropped when a watcher-token volume or
 // mount is and no hostPath is, A2ACABundleEntryDropped when entries
-// shadowing the bus CA bundle are among them, ManagedClaimEntryDropped
+// shadowing the bus CA bundle are among them, InferenceKeySourceDropped
+// when volumes sourcing an inference key Secret are and none of those is,
+// ManagedClaimEntryDropped
 // when entries naming a managed claim are and none of those is,
 // OperatorVolumeEntryDropped when the entries gatewayVolumeDroppedEntries
 // names are, StorageEntryDropped when storages are and none of those is,
@@ -6673,6 +6683,9 @@ func volumesDroppedReason(agent *agentv1alpha1.PlatformAgent, pv pluginVolumes) 
 	}
 	if len(caBundleDroppedEntries(agent)) > 0 {
 		return caBundleDroppedReason
+	}
+	if len(inferenceKeySourceDroppedEntries(agent)) > 0 {
+		return inferenceKeySourceDroppedReason
 	}
 	if len(managedClaimDroppedEntries(agent)) > 0 {
 		return managedClaimDroppedReason
@@ -6856,6 +6869,9 @@ func hostPathDroppedMessage(agent *agentv1alpha1.PlatformAgent, oldPods oldPodsP
 	}
 	if entries := caBundleDroppedEntries(agent); len(entries) > 0 {
 		parts = append(parts, fmt.Sprintf(caBundleDroppedMessageFormat, hostPathDroppedEntryList(entries)))
+	}
+	if entries := inferenceKeySourceDroppedEntries(agent); len(entries) > 0 {
+		parts = append(parts, fmt.Sprintf(inferenceKeySourceDroppedMessageFormat, hostPathDroppedEntryList(entries)))
 	}
 	if entries := gatewayVolumeDroppedEntries(agent); len(entries) > 0 {
 		parts = append(parts, fmt.Sprintf(gatewayVolumeDroppedMessageFormat, hostPathDroppedEntryList(entries)))
