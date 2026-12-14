@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -9,6 +10,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 // restartFrozenBusPod gives a bus pod a new start time, as a restarted pod
@@ -556,6 +558,16 @@ func TestAThirdImageWhileFrozenSaysAMovedPodComesBackOnThePreRollRevision(t *tes
 	if p := busRollPartition(t, rig); p != 2 {
 		t.Fatalf("partition %d after the hold, want 2", p)
 	}
+	// pod-0, on the current revision, runs 2.12.15: what a recreate brings
+	// back.
+	pod0 := &corev1.Pod{}
+	if err := rig.cl.Get(context.Background(), types.NamespacedName{Namespace: "test-ns", Name: "test-agent-a2a-nats-0"}, pod0); err != nil {
+		t.Fatal(err)
+	}
+	pod0.Spec.Containers = []corev1.Container{{Name: a2aNATSServerContainer, Image: "nats:2.12.15-alpine"}}
+	if err := rig.cl.Update(context.Background(), pod0); err != nil {
+		t.Fatal(err)
+	}
 	// A third image: the update revision is rev-third; pod-2 is still on
 	// rev-new, pods 0 and 1 on rev-old.
 	rig.setLiveImage("nats:2.16.0-alpine")
@@ -570,6 +582,9 @@ func TestAThirdImageWhileFrozenSaysAMovedPodComesBackOnThePreRollRevision(t *tes
 	}
 	if !strings.Contains(g.message, "test-agent-a2a-nats-2 runs") || !strings.Contains(g.message, "instead of the image it ran") {
 		t.Fatalf("hold %q; want it to name pod-2 as running a revision a recreate won't bring back, and what it comes back on instead", g.message)
+	}
+	if !strings.Contains(g.message, "comes back on the StatefulSet's current revision, nats:2.12.15-alpine instead of the image it ran") {
+		t.Fatalf("hold %q; want it to name the current revision's image, what a recreate brings back", g.message)
 	}
 	if strings.Contains(g.message, "an older server over stores the newer one wrote") {
 		t.Fatalf("hold %q; the note mustn't assume which server is older: a freeze also stands over a downgrade", g.message)
@@ -647,5 +662,70 @@ func TestAStandingFreezeNamesAStrandedPodWhoseServerIsDown(t *testing.T) {
 	}
 	if !strings.Contains(msg, "test-agent-a2a-nats-2 runs") {
 		t.Fatalf("freeze report %q; want it to name the stranded pod-2", msg)
+	}
+}
+
+// frozenWithPod2Stranded freezes at pod-2, then sets the image back by hand,
+// leaving pod-2 on neither revision.
+func frozenWithPod2Stranded(t *testing.T) *walkRig {
+	t.Helper()
+	rig := newWalkRig(t, 3, "2.12.15", "nats:2.15.0-alpine", recJSON("2.12.15"))
+	rig.version["test-agent-a2a-nats-2"] = "2.15.0"
+	setBusRollState(t, rig, "test-agent-a2a-nats-2")
+	rig.reconcile()
+	rig.setLiveImage(busWalkImage21215)
+	sts := rig.sts()
+	sts.Status.UpdateRevision, sts.Status.CurrentRevision, sts.Status.UpdatedReplicas = "rev-old", "rev-old", 2
+	if err := rig.cl.Status().Update(context.Background(), sts); err != nil {
+		t.Fatal(err)
+	}
+	return rig
+}
+
+// Review (toshiowang): the no-server-answered pass names a stranded pod too.
+func TestAFreezeWithNoServerAnsweringNamesAStrandedPod(t *testing.T) {
+	rig := frozenWithPod2Stranded(t)
+	unreadBusServers(rig, "test-agent-a2a-nats-0", "test-agent-a2a-nats-1", "test-agent-a2a-nats-2")
+	restartFrozenBusPod(t, rig, "test-agent-a2a-nats-0")
+	g := rig.reconcile()
+	msg := g.message
+	if msg == "" {
+		msg = g.version.message
+	}
+	if !strings.Contains(msg, "test-agent-a2a-nats-2 runs") {
+		t.Fatalf("freeze report %q with no server answering; want it to name the stranded pod-2", msg)
+	}
+}
+
+// podGetFails is the rig's reader with every Pod Get failing, as an API
+// error does.
+type podGetFails struct{ client.Reader }
+
+func (r podGetFails) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*corev1.Pod); ok {
+		return errors.New("the API server is unavailable")
+	}
+	return r.Reader.Get(ctx, key, obj, opts...)
+}
+
+// Review (toshiowang): a standing freeze that can't read the pods still
+// reports itself, without the stranded line, rather than failing the bus
+// reconcile on a pass that before this change read no pods.
+func TestAStandingFreezeThatCantReadThePodsStillReportsItself(t *testing.T) {
+	rig := frozenWithPod2Stranded(t)
+	unreadBusServers(rig, "test-agent-a2a-nats-0", "test-agent-a2a-nats-1", "test-agent-a2a-nats-2")
+	restartFrozenBusPod(t, rig, "test-agent-a2a-nats-0")
+	r := rig.poller.r
+	r.APIReader = podGetFails{Reader: rig.cl}
+	g, err := r.guardA2ABusVersion(context.Background(), rig.agent(), rig.confHash)
+	if err != nil {
+		t.Fatalf("guard failed on a pod read error: %v; want the freeze reported without the stranded line", err)
+	}
+	msg := g.message
+	if msg == "" {
+		msg = g.version.message
+	}
+	if !strings.Contains(msg, "paused the roll") {
+		t.Fatalf("freeze report %q; want the freeze reported", msg)
 	}
 }

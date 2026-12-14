@@ -12,6 +12,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
@@ -237,13 +238,18 @@ func a2aBusPodServerImage(p *corev1.Pod) string {
 // a2aBusStandingFreezeNote is the note for a freeze that stands at its
 // partition on a pass that doesn't move it: the partition, and any pod on
 // neither revision, read from the live pods as the pass that set it does.
-func (r *PlatformAgentReconciler) a2aBusStandingFreezeNote(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet) (string, error) {
+// A pod read that fails leaves the note without the stranded line rather
+// than failing the pass: these passes read no pods before #9300, and the one
+// where no server answers is the likeliest to meet an API error.
+func (r *PlatformAgentReconciler) a2aBusStandingFreezeNote(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet) string {
 	partition := a2aBusRollPartition(sts)
+	note := fmt.Sprintf(a2aBusRollFreezeNote, sts.Name, partition)
 	read, err := r.a2aBusFreezePartition(ctx, agent, sts, partition)
 	if err != nil {
-		return "", err
+		logf.FromContext(ctx).Info("couldn't read the A2A bus pods to name any stranded on a standing roll freeze", "statefulset", sts.Name, "error", err.Error())
+		return note
 	}
-	return fmt.Sprintf(a2aBusRollFreezeNote, sts.Name, partition) + a2aBusStrandedNote(read), nil
+	return note + a2aBusStrandedNote(read)
 }
 
 // a2aBusStrandedNote names the stranded pods and what a recreate does to
