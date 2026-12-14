@@ -178,7 +178,8 @@ type eventLog struct {
 
 // The bounds on what a conversation keeps of its status lines and notices
 // (#9081): a line or notice past maxStatusTextRunes is cut, and past the
-// count the least recently written goes. Across every conversation they
+// count the least recently written goes, a delegated child's line before a
+// turn's own. Across every conversation they
 // hold at most maxStatusBytesTotal; past it a new one isn't kept.
 const (
 	maxStatusLines     = 32
@@ -202,7 +203,11 @@ var maxStatusBytesTotal = 4 << 20
 type statusLine struct {
 	messageID, taskID, addressee, text string
 	edited                             bool
-	seq                                uint64
+	// child is a line whose first frame named no turn (no InReplyTo): a
+	// delegated child's (#9238). A full log drops a child's line before a
+	// turn's own.
+	child bool
+	seq   uint64
 }
 
 // lateNotice is one plain notice heard on the conversation, with its seq.
@@ -481,7 +486,8 @@ func (e *Events) noteNoticeLocked(l *eventLog, f ConsoleOutFrame) {
 	case f.Edit, at >= 0:
 	case lib.ValidSubjectToken(f.TaskID) && lib.ValidSubjectToken(f.Addressee):
 		e.statusSeq++
-		e.keepLineLocked(l, statusLine{messageID: f.MessageID, taskID: f.TaskID, addressee: f.Addressee, text: text, seq: e.statusSeq})
+		e.keepLineLocked(l, statusLine{messageID: f.MessageID, taskID: f.TaskID, addressee: f.Addressee, text: text,
+			child: f.InReplyTo == "", seq: e.statusSeq})
 	case !strings.Contains(text, taskIDPrefix):
 		// A notice that names no task can't be read by task id
 		// (taskStatus), so it isn't kept: a turn's "⏳ submitted…" and the
@@ -505,7 +511,8 @@ func (e *Events) noteNoticeLocked(l *eventLog, f ConsoleOutFrame) {
 }
 
 // keepLineLocked appends sl to l's lines, within the bounds: past
-// maxStatusLines the least recently written goes, and past
+// maxStatusLines the least recently written child's line other than sl goes,
+// or the least recently written line when there is none, and past
 // maxStatusBytesTotal sl isn't kept.
 func (e *Events) keepLineLocked(l *eventLog, sl statusLine) {
 	size := statusSize(sl)
@@ -516,7 +523,17 @@ func (e *Events) keepLineLocked(l *eventLog, sl statusLine) {
 	l.statusBytes += size
 	e.statusBytes += size
 	for len(l.lines) > maxStatusLines {
-		e.dropLineLocked(l, 0)
+		// The least recently written child's line goes first, so delegated
+		// children's lines never push out a turn's own; with none, the least
+		// recently written line. sl itself, the last, is never the one: a
+		// new child's line in a log full of turns' lines would otherwise go
+		// as it arrives.
+		older := l.lines[:len(l.lines)-1]
+		at := slices.IndexFunc(older, func(sl statusLine) bool { return sl.child })
+		if at < 0 {
+			at = 0
+		}
+		e.dropLineLocked(l, at)
 	}
 }
 
