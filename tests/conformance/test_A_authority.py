@@ -6681,7 +6681,7 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         self.assertIn('\tif isRecordOrPlanID(r.Meta.ID) {\n\t\treturn r.Meta.ID\n\t}\n\treturn ""',
                       body(curator, "func loggableRecordID("))
         plan = (h.REPO_ROOT / "a2a/memory/plan.go").read_text()
-        self.assertIn("var rePlanID = regexp.MustCompile(`^PLN-\\d{4}-\\d{3,}$`)", plan)
+        self.assertIn("var rePlanID = regexp.MustCompile(`^PLN-[0-9]{4}-[0-9]{3,", plan)
         self.assertTrue(body(plan, "func isRecordOrPlanID(").endswith("\treturn reRecordID.MatchString(id) || rePlanID.MatchString(id)"))
         self.assertNotIn("indexedRepoRecords", project)
         self.assertNotIn("contextRepoRecords", project)
@@ -7019,6 +7019,11 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         open_kind = dm.parse_record(rows["a gate kind outside the closed set"]["text"], "knowledge/plan/PLN-2026-014.md")
         self.assertTrue(any(".kind must be one of" in e for e in dm.validate_record(open_kind, require_sources=True)))
         self.assertNotIn("knowledge/plan", dm.RECORD_DIRS)
+        # A plan id's sequence is capped at six digits in both validators, so
+        # no id is long enough to wedge a digest line.
+        self.assertIn("var rePlanID = regexp.MustCompile(`^PLN-[0-9]{4}-[0-9]{3,6}$`)", plan)
+        self.assertIsNone(dm._PLAN_ID_RE.fullmatch("PLN-2026-1234567"))
+        self.assertIsNotNone(dm._PLAN_ID_RE.fullmatch("PLN-2026-123456"))
 
     def test_A3_project_records_need_a_source_the_asker_can_see(self) -> None:
         # A recalled record reaches the planner only when every source it
