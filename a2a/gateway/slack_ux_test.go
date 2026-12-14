@@ -145,7 +145,7 @@ func TestSlackClickIsATurnFromTheClicker(t *testing.T) {
 	if !ok {
 		t.Fatal("a choice click must be a turn")
 	}
-	want := InboundMessage{Conversation: "slack:C1/40.0", Kind: "group", AuthorID: "U1", MessageID: "60.1", Text: "Option A: restart", Click: true}
+	want := InboundMessage{Conversation: "slack:C1/40.0", Kind: "group", AuthorID: "U1", MessageID: "60.1", Text: "Option A: restart", Click: true, Clicked: "50.0"}
 	if !reflect.DeepEqual(msg, want) {
 		t.Errorf("turn = %+v, want %+v", msg, want)
 	}
@@ -402,10 +402,11 @@ func TestSlackPostedQuestionIsAnsweredByATypedReplyAndKeepsItsLine(t *testing.T)
 }
 
 // An incident option's click sends its reply as the emitter wrote it (G2:
-// "<title> — apply Option B", led by the label it shows), the answered line
-// names the label, and a typed "apply Option B" answers the same question.
+// the fixed "apply Option B", with no word of the label it shows), the
+// answered line names the label, and a typed "apply Option B" answers the
+// same question.
 func TestSlackIncidentOptionReplyAndTypedApply(t *testing.T) {
-	const label, reply = "Raise the memory limit", "Raise the memory limit — apply Option B"
+	const label, reply = "Raise the memory limit", "apply Option B"
 	api := &fakeSlackAPI{users: map[string]*slack.User{"U1": {Name: "jay"}}}
 	a, _ := newUXSlackAdapter(api)
 	msg, ok := a.interactive(clickPayload(t, "U1", "T1", "C1", "40.0", "kage.choice.1", label, reply, "61.0"))

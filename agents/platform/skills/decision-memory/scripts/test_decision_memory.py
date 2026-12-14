@@ -7,6 +7,7 @@ A live run against a real Hindsight is opt-in: set DECISION_MEMORY_LIVE_URL.
 import io
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -2301,5 +2302,73 @@ class LiveHindsightTests(unittest.TestCase):
             r.close()
 
 
+
+class CuratorOffRecallTests(unittest.TestCase):
+    """#9199: recall calls the curator over the bus only when the operator rendered it.
+
+    The bus grants the agent `curator recall` only with A2A_CURATOR=true, which is when the
+    operator sets A2A_CURATOR_ENABLED=true on the agent container. Without it the call is
+    refused, logged as a violation, and waited out (CURATOR_RECALL_SUBPROC_TIMEOUT_SECONDS)
+    before the HTTP recall that answers anyway.
+    """
+
+    PAYLOAD = json.dumps({"results": [{"text": "from the curator", "document_id": "okf:DEC-2026-001", "tags": []}]})
+
+    def _recall(self, env):
+        with mock.patch.dict(os.environ, env, clear=False), \
+             mock.patch.object(dm.shutil, "which", return_value="/usr/local/bin/curator"), \
+             mock.patch.object(dm.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=self.PAYLOAD)) as run, \
+             mock.patch.object(dm.Hindsight, "_req", return_value={"results": []}) as req:
+            hits = dm.Hindsight("http://hindsight:8888").recall("quota on payments")
+        return hits, run, req
+
+    def test_with_the_curator_off_recall_goes_straight_to_http(self):
+        for env in ({"NATS_URL": "nats://bus:4222", "A2A_CURATOR_ENABLED": ""}, {"NATS_URL": "nats://bus:4222", "A2A_CURATOR_ENABLED": "false"}):
+            with self.subTest(env=env):
+                hits, run, req = self._recall(env)
+                run.assert_not_called()
+                req.assert_called_once()
+                self.assertEqual(req.call_args.args[:2], ("POST", "/memories/recall"))
+                self.assertEqual(hits, [])
+
+    def test_with_the_curator_on_recall_asks_the_curator_first(self):
+        hits, run, req = self._recall({"NATS_URL": "nats://bus:4222", "A2A_CURATOR_ENABLED": "true"})
+        self.assertEqual(run.call_args.args[0][:2], ["/usr/local/bin/curator", "recall"])
+        req.assert_not_called()
+        self.assertEqual(len(hits), 1)
+
+    def test_without_the_bus_recall_is_http_whatever_the_curator(self):
+        with mock.patch.dict(os.environ, {"A2A_CURATOR_ENABLED": "true"}, clear=False):
+            os.environ.pop("NATS_URL", None)
+            hits, run, req = self._recall({})
+        run.assert_not_called()
+        req.assert_called_once()
+
+    def test_the_signal_is_the_one_the_operator_sets(self):
+        # The operator writes the name and value (k8s-operator, a2aCuratorAgentEnv); a rename on
+        # either side would turn every curator-on install's recall to HTTP-only without a failure.
+        # This script can't import the scan gate's copy, so it pins its own.
+        go = (Path(__file__).resolve().parents[5] / "k8s-operator" / "internal" / "controller"
+              / "platformagent_a2a_curator.go").read_text(encoding="utf-8")
+        name = re.search(r'a2aCuratorAgentEnvVar\s*=\s*"([^"]+)"', go)
+        value = re.search(r'a2aCuratorAgentEnvValue\s*=\s*"([^"]+)"', go)
+        self.assertIsNotNone(name, "a2aCuratorAgentEnvVar moved or changed shape")
+        self.assertIsNotNone(value, "a2aCuratorAgentEnvValue moved or changed shape")
+        self.assertEqual((dm.CURATOR_DEPLOYED_ENV, dm.CURATOR_DEPLOYED_VALUE), (name.group(1), value.group(1)))
+
+    def test_check_semantic_makes_no_bus_call_with_the_curator_off(self):
+        """`check --semantic` reaches recall through semantic_related; with the curator off it
+        asks Hindsight over HTTP and nothing else."""
+        with mock.patch.dict(os.environ, {"NATS_URL": "nats://bus:4222", "A2A_CURATOR_ENABLED": ""}, clear=False), \
+             mock.patch.object(dm.shutil, "which", return_value="/usr/local/bin/curator"), \
+             mock.patch.object(dm.subprocess, "run") as run, \
+             mock.patch.object(dm.Hindsight, "_req", return_value={"results": []}) as req:
+            dm.semantic_related(dm.Hindsight("http://hindsight:8888"), "Changes to: clusters/a.yaml", exclude=[])
+        run.assert_not_called()
+        self.assertEqual(req.call_args.args[:2], ("POST", "/memories/recall"))
+
+
+
 if __name__ == "__main__":
     unittest.main()
+

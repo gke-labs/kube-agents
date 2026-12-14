@@ -116,7 +116,8 @@ func TestGchatClickIsATurnOnce(t *testing.T) {
 	// The click's id is the message and the event time, so two clicks on
 	// one message are two ids in the ingress log.
 	if msg.Conversation != "gchat:dm/spaces/_c2fixtureAA" || msg.Kind != "dm" || msg.AuthorID != "sender@example.com" ||
-		!strings.HasPrefix(msg.MessageID, "spaces/_c2fixtureAA/messages/BOT1.BOT1#2026-10-29T20:01:") || msg.Text != "Look at the first one: prod-eu" || !msg.Click {
+		!strings.HasPrefix(msg.MessageID, "spaces/_c2fixtureAA/messages/BOT1.BOT1#2026-10-29T20:01:") || msg.Text != "Look at the first one: prod-eu" || !msg.Click ||
+		msg.Clicked != "spaces/_c2fixtureAA/messages/BOT1.BOT1" {
 		t.Errorf("click turn = %+v", msg)
 	}
 	if _, reason := a.classify(gchatClickEvent(t)); !strings.Contains(reason, "already waiting") {

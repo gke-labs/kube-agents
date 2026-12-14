@@ -350,8 +350,9 @@ For the security approver:
    a row, with the queue columns and no write family. Such a row must not count as "the table
    lists the schedule" for the mint of a permit (row 5 of the write-permit design). An install without the
    built-in admission policy gets no queue write. The answer on row 4 of the write-permit design
-   is its option (a). That answer needs images by digest, so a queue row needs them too, and no
-   install pins an image by digest today. The answer does not say if the other condition of
+   is its option (a). That answer needs images by digest, so a queue row needs them too. A
+   release install pins its shipped profiles' persona and worker images by digest; tools images
+   and installs of a `main` commit do not. The answer does not say if the other condition of
    option (a), that the AgentProfile is as the release rendered it, holds for a queue row too.
 
    The queue holds today what no stored report holds: each person's decision, and the findings of
@@ -551,11 +552,13 @@ For #6669:
   `post_merge_records` are in #6673.
 - No existing findings data is lost: the data did not move, or a migration test shows the move.
 - The findings routes have a second listener of the same form as the listener of the report
-  store (question 2).
+  store (question 2), and the condition of that answer is met
+  ([the answer](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7560592123)):
+  "the path check can't be the whole boundary, since that listener's key reaches the install switches and the admin list. Scope the key to the findings routes, or add a method-plus-path allowlist with a conformance mutation that probes those routes."
 - A person's accept, snooze and dismiss of a finding, given in chat, reach the queue after the
   findings tools move, with a test. This holds for each answer to question 6.
 
-What these lines need from other work: the built-in table ships only the compliance-audit and fleet drift canaries (#5620), shadow rows, so the third and
+What these lines need from other work: the built-in table ships only the compliance-audit, ai-security-audit and fleet drift canaries (#5620), shadow rows, so the third and
 fourth lines need a row of our own there, agreed with the owner of that table, and the script run of
 the schedule track ([#4685](https://github.com/gke-labs/kube-agents/issues/4685)). The fourth line
 also needs the store-only finish ([#6956](https://github.com/gke-labs/kube-agents/pull/6956)). By

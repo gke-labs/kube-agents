@@ -674,7 +674,13 @@ func TestAShadowCanarysStoredReportIsItsRunsOnlyFromItsOwnCanarySchedule(t *test
 			store := &fakeReportStore{answer: func(string) (*reportEnvelope, error) { return c.env, nil }}
 			g := &Gateway{reportStore: store, schedules: c.schedules, scheduleClock: time.Now, log: slog.New(slog.NewTextHandler(io.Discard, nil))}
 			ref := TaskRef{TriggerOrigin: lib.TriggerOriginBuiltin, TriggerStream: c.stream, StartedAt: time.Now().Add(-time.Minute), ID: goodRunTask}
-			why := g.envelopeMismatch(c.env, ref)
+			// Either check's refusal is why the store read posts the result
+			// text: the run didn't write the envelope, or it carries no
+			// usable report.
+			why := g.envelopeNotTheRuns(c.env, ref)
+			if why == "" {
+				why = envelopeReportUnusable(c.env)
+			}
 			if c.why == "" && why != "" {
 				t.Fatalf("refused: %s", why)
 			}

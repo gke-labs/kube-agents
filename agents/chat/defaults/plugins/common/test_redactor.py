@@ -861,9 +861,11 @@ class TestLinearJwt(unittest.TestCase):
 
 
 class TestLinearSecretKv(unittest.TestCase):
-    """#8467: credential-named key/value pairs are masked as
-    `SECRET_KV_PATTERN.sub(_mask_kv_value)` masks them, in time near one scan
-    of the text however many word boundaries it holds."""
+    """#8467: credential-named key/value pairs are masked as `_reference`
+    masks them, in time near one scan of the text however many word
+    boundaries it holds. `_reference` is `SECRET_KV_PATTERN.sub(_mask_kv_value)`
+    written as the obvious loop, plus #9277: an unquoted value with a
+    credential key glued onto its end ends at that key."""
 
     FIXTURE = Path(__file__).resolve().parents[5] / "tests" / "conformance" / "fixtures" / "credential-shapes.json"
     ATOMS = (
@@ -879,10 +881,45 @@ class TestLinearSecretKv(unittest.TestCase):
     def _plain(text):
         return AuditRedactor.SECRET_KV_PATTERN.sub(AuditRedactor._mask_kv_value, text)
 
-    def _assert_same(self, text):
-        self.assertEqual(self._plain(text), AuditRedactor._redact_kv_pairs(text), repr(text[:120]))
+    @staticmethod
+    def _reference(text):
+        """The plain search, match after match, with the #9277 split: a bare
+        value that `_glued_next_key` splits is masked up to the glued key, and
+        the next match is the glued key's own, read without the leading
+        boundary. With no split it is exactly `_plain`."""
+        out, pos, glued = [], 0, -1
+        while True:
+            match = None
+            if glued >= 0 and AuditRedactor.SECRET_KV_SEPARATOR_PATTERN.match(text, glued):
+                match = AuditRedactor.SECRET_KV_GLUED_PATTERN.match(text, glued)
+            if match is None:
+                match = AuditRedactor.SECRET_KV_PATTERN.search(text, pos)
+            glued = -1
+            if match is None:
+                break
+            out.append(text[pos:match.start()])
+            split = AuditRedactor._glued_next_key(text, match) if match.group("bare") is not None else None
+            if split is None:
+                out.append(AuditRedactor._mask_kv_value(match))
+                pos = match.end()
+            else:
+                value = text[match.start("bare"):split]
+                out.append(text[match.start():match.start("bare")])
+                masked = AuditRedactor._is_credential_value(value) or AuditRedactor._is_credential_value(match.group("bare"))
+                out.append("[REDACTED_SECRET]" if masked else value)
+                pos = glued = split
+        out.append(text[pos:])
+        return "".join(out)
 
-    def test_masks_what_the_plain_pattern_masks(self):
+    def _assert_same(self, text):
+        self.assertEqual(self._reference(text), AuditRedactor._redact_kv_pairs(text), repr(text[:120]))
+
+    def test_the_reference_is_the_plain_pattern_where_no_value_is_split(self):
+        for text in ("token: abc", "password = hunter2 tail", 'secret: "v\\"x" y', "a.token=v b.passwd: w"):
+            with self.subTest(text=text):
+                self.assertEqual(self._plain(text), self._reference(text))
+
+    def test_masks_what_the_reference_masks(self):
         for case in json.loads(self.FIXTURE.read_text(encoding="utf-8"))["cases"]:
             with self.subTest(case=case["id"]):
                 self._assert_same(case["text"])
@@ -893,7 +930,7 @@ class TestLinearSecretKv(unittest.TestCase):
                     self._assert_same("x " + prefix + "password" + sep + "hunter2 tail")
                     self._assert_same(prefix + "token" + sep + '"v\\"x" y')
 
-    def test_a_random_corpus_masks_what_the_plain_pattern_masks(self):
+    def test_a_random_corpus_masks_what_the_reference_masks(self):
         rnd = random.Random(8467)
         for _ in range(20000):
             self._assert_same("".join(rnd.choice(self.ATOMS) for _ in range(rnd.randint(1, 30))))
@@ -926,6 +963,137 @@ class TestLinearSecretKv(unittest.TestCase):
         for unit in ("a.token=v ", "a" * 65 + "token="):
             with self.subTest(unit=unit[:12]):
                 self.assertTrue(finishes_within(8.0, AuditRedactor._redact_kv_pairs, fill(unit)), "not linear")
+
+
+class TestValueGluedToTheNextKey(unittest.TestCase):
+    """#9277: a bare value with a credential key glued onto its end, and the
+    key's separator after it, ends at that key, so both values are masked."""
+
+    V1, V2 = "hunter2SYNTHvalueOne", "AIzaSecretSYNTHvalue2x"
+
+    def test_the_glued_pattern_is_the_kv_pattern_without_its_leading_boundary(self):
+        # Pinned so the two can't drift: the glued form is SECRET_KV_PATTERN's
+        # own source with only the leading `\b` dropped.
+        plain, glued = AuditRedactor.SECRET_KV_PATTERN.pattern, AuditRedactor.SECRET_KV_GLUED_PATTERN.pattern
+        self.assertTrue(plain.startswith("(?i)\\b("), plain[:12])
+        self.assertEqual(plain.replace("(?i)\\b(", "(?i)(", 1), glued)
+        self.assertEqual(AuditRedactor.SECRET_KV_PATTERN.flags, AuditRedactor.SECRET_KV_GLUED_PATTERN.flags)
+
+    def test_both_values_are_masked(self):
+        for text, expected in (
+            (f"api_key: {self.V1}token = {self.V2}", "api_key: [REDACTED_SECRET]token = [REDACTED_SECRET]"),
+            (f"password={self.V1}token={self.V2}", "password=[REDACTED_SECRET]token=[REDACTED_SECRET]"),
+            # The split is at the credential word: a prefix before it stays in
+            # the first value's mask.
+            (f"password: {self.V1}db_password: {self.V2}", "password: [REDACTED_SECRET]password: [REDACTED_SECRET]"),
+        ):
+            with self.subTest(text=text):
+                out = AuditRedactor.redact_text(text)
+                self.assertEqual(expected, out)
+                self.assertEqual(out, AuditRedactor.redact_text(out), "a second pass changed the output")
+
+    def test_the_split_is_at_the_rightmost_glued_key(self):
+        # Rightmost: the last pair is read on its own, and what is before it
+        # stays in one mask. A split at the first key would leave a glued
+        # value that takes in the second, so it would not be made at all.
+        text = f"password={self.V1}token={self.V2}token=lastSYNTHvalue3"
+        self.assertEqual("password=[REDACTED_SECRET]token=[REDACTED_SECRET]", AuditRedactor.redact_text(text))
+
+    def test_no_split_at_the_values_first_character(self):
+        # A value that starts with a credential word has no first part to end.
+        self.assertEqual("password=[REDACTED_SECRET]", AuditRedactor.redact_text(f"password=token={self.V2}"))
+
+    def test_a_quoted_value_is_left_to_its_quote(self):
+        text = f'password: "{self.V1}token={self.V2}"'
+        self.assertEqual('password: "[REDACTED_SECRET]"', AuditRedactor.redact_text(text))
+
+    def test_a_query_string_value_is_still_masked_whole(self):
+        # A split leaves nothing of either value in the clear.
+        for text in (f"password={self.V1}&token={self.V2}", f"url_token={self.V1}&api_key={self.V2}&x=1"):
+            with self.subTest(text=text):
+                out = AuditRedactor.redact_text(text)
+                self.assertNotIn(self.V1, out)
+                self.assertNotIn(self.V2, out)
+
+    def test_a_quoted_value_after_a_glued_key_is_left_to_the_rules_after(self):
+        # No split before a quote: the first value is masked whole, as on main,
+        # and the quoted text after it is the following rules' to read.
+        self.assertEqual(
+            f"password=[REDACTED_SECRET]'{self.V2}'", AuditRedactor.redact_text(f"password={self.V1}token='{self.V2}'")
+        )
+
+    def test_a_glued_key_that_is_no_pair_of_its_own_leaves_the_value_whole(self):
+        # A glued key whose separator has nothing a value can start with is
+        # not split off: the value is masked whole, as on main.
+        for text, expected in (
+            (f"password: {self.V1}token= ", "password: [REDACTED_SECRET] "),
+            (f"password: {self.V1}SECRET=", "password: [REDACTED_SECRET]"),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(expected, AuditRedactor.redact_text(text))
+
+    def test_no_split_where_the_glued_keys_value_would_take_in_a_later_key(self):
+        # A glued key whose quoted value runs on to a later key's quote would
+        # hide that key's value: the value is masked whole instead, as on main,
+        # and the later pair keeps its own mask.
+        v3 = "laterSYNTHvalue3"
+        # The first value sits under a credential key in the first text; under
+        # `"c"` it is no credential to any rule, on main too, so only the later
+        # pair counts there.
+        for text, first_under_a_key in (
+            (f"secret-key: {self.V1}apikey='{self.V2} | x Token='{v3}' end", True),
+            (f'{{"a": "b", "c": "{self.V1}apikey=\'{self.V2}\', d access_key": {v3}"}}', False),
+        ):
+            with self.subTest(text=text[:30]):
+                out = AuditRedactor.redact_text(text)
+                self.assertNotIn(v3, out)
+                if first_under_a_key:
+                    self.assertNotIn(self.V1, out)
+
+    def test_no_split_where_the_glued_keys_unquoted_value_takes_in_a_later_key(self):
+        # A separator with a quote before it (`token"=`) starts an unquoted
+        # glued value that runs on to a later key: no split, as on main.
+        text = 'password=abctoken"=xyzsecret="foo bar" next'
+        out = AuditRedactor.redact_text(text)
+        self.assertNotIn("foo bar", out)
+        self.assertNotIn("abc", out)
+
+    def test_no_split_where_the_glued_value_is_one_the_rule_leaves(self):
+        # The glued value would stay in the clear after a split (an env
+        # reference, `true`, `none`), where the whole value was masked.
+        for text in (
+            f"password={self.V1}token=$(AbC9xYzQ7Lm2)",
+            f"DB_PASSWORD={self.V1}Token=true",
+            f"password={self.V1}secret=none",
+        ):
+            with self.subTest(text=text):
+                out = AuditRedactor.redact_text(text)
+                self.assertTrue(out.endswith("=[REDACTED_SECRET]"), out)
+                self.assertNotIn(self.V1, out)
+
+    def test_the_first_part_is_masked_whenever_the_whole_value_was(self):
+        # Alone, `none` is no credential; the whole value was one, so it stays masked.
+        text = f"password: nonetoken: {self.V2}"
+        self.assertEqual("password: [REDACTED_SECRET]token: [REDACTED_SECRET]", AuditRedactor.redact_text(text))
+
+    def test_a_value_with_no_glued_key_is_masked_as_before(self):
+        for text in (f"token: {self.V1}", f"password={self.V1}==", f"secret: {self.V1} token = other"):
+            with self.subTest(text=text):
+                self.assertNotIn(self.V1, AuditRedactor.redact_text(text))
+        self.assertEqual("secret: [REDACTED_SECRET] token = [REDACTED_SECRET]", AuditRedactor.redact_text(f"secret: {self.V1} token = other"))
+
+    def test_many_glued_keys_in_one_value_are_read_in_linear_time(self):
+        # One bare value holding a long run of glued credential words, each
+        # with a separator after it, and the same run with no separators.
+        for text in (
+            "password=" + "atoken=" * 40000 + "z",
+            "password=" + "atoken" * 40000 + " = z",
+            "password=" + "atoken" * 40000,
+        ):
+            with self.subTest(size=len(text), tail=text[-4:]):
+                start = time.perf_counter()
+                AuditRedactor.redact_text(text)
+                self.assertLess(time.perf_counter() - start, 4.0)
 
 
 class TestGluedKey(unittest.TestCase):

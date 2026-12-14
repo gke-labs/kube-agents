@@ -181,7 +181,7 @@ async def _drive(module, db_path: str, expected_fold: list[dict]) -> None:
         values = [b.get("value") for b in buttons[:2]]
         if update["ts"] != ALERT_TS or labels[:2] != [
             "Roll back to 14:02", "Restore the secret (recommended)",
-        ] or values != ["apply Option A: Roll back to 14:02", "apply Option B: Restore the secret"]:
+        ] or values != ["apply Option A", "apply Option B"]:
             raise _fail(f"the alert edit was {update!r}")
         if buttons[1].get("style") != "primary" or "style" in buttons[0]:
             raise _fail("the recommended option is not the primary button")

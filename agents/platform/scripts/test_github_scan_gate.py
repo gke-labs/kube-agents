@@ -1864,7 +1864,7 @@ class MemoryProposalsSweepTest(unittest.TestCase):
                 return _completed(pending_json)
             return _completed("{}")
 
-        with mock.patch.dict("os.environ", {"NATS_URL": "nats://localhost:4222", "DECISION_MEMORY_GITOPS_PRS": "true"}), \
+        with mock.patch.dict("os.environ", {"NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true", "DECISION_MEMORY_GITOPS_PRS": "true"}), \
              mock.patch.object(gate, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
              mock.patch("subprocess.run", side_effect=fake_run), \
              mock.patch("gitops_workspace.get_managed_repos", return_value=["acme/infra"]), \
@@ -1920,7 +1920,7 @@ class MemoryProposalsSweepTest(unittest.TestCase):
                 return _completed(pending_json)
             return _completed("{}")
 
-        with mock.patch.dict("os.environ", {"NATS_URL": "nats://localhost:4222", "DECISION_MEMORY_GITOPS_PRS": "true"}), \
+        with mock.patch.dict("os.environ", {"NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true", "DECISION_MEMORY_GITOPS_PRS": "true"}), \
              mock.patch.object(gate, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
              mock.patch("subprocess.run", side_effect=fake_run), \
              mock.patch("gitops_workspace.get_managed_repos", return_value=["acme/infra"]), \
@@ -1986,7 +1986,7 @@ class MemoryProposalsSweepTest(unittest.TestCase):
                 ],
             }
 
-        with mock.patch.dict("os.environ", {"NATS_URL": "nats://localhost:4222", "DECISION_MEMORY_GITOPS_PRS": "true"}), \
+        with mock.patch.dict("os.environ", {"NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true", "DECISION_MEMORY_GITOPS_PRS": "true"}), \
              mock.patch.object(gate, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
              mock.patch("subprocess.run", side_effect=fake_run), \
              mock.patch("gitops_workspace.get_managed_repos", return_value=["acme/infra"]), \
@@ -2027,7 +2027,7 @@ class MemoryProposalsSweepTest(unittest.TestCase):
                 return _completed(pending_json)
             return _completed("{}")
 
-        with mock.patch.dict("os.environ", {"NATS_URL": "nats://localhost:4222", "DECISION_MEMORY_GITOPS_PRS": "true"}), \
+        with mock.patch.dict("os.environ", {"NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true", "DECISION_MEMORY_GITOPS_PRS": "true"}), \
              mock.patch.object(gate, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
              mock.patch("subprocess.run", side_effect=fake_run), \
              mock.patch("gitops_workspace.get_managed_repos", return_value=["acme/infra"]), \
@@ -2117,7 +2117,7 @@ class MemoryProposalsSweepTest(unittest.TestCase):
             )
             with mock.patch.dict(
                 "os.environ",
-                {"NATS_URL": "nats://localhost:4222", "SESSION_KV_DB_PATH": str(db_path)},
+                {"NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true", "SESSION_KV_DB_PATH": str(db_path)},
             ), \
                  mock.patch.object(gate, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
                  mock.patch("subprocess.run", side_effect=fake_run), \
@@ -2184,7 +2184,7 @@ class MemoryProposalsSweepTest(unittest.TestCase):
             )
             with mock.patch.dict(
                 "os.environ",
-                {"NATS_URL": "nats://localhost:4222", "SESSION_KV_DB_PATH": str(db_path)},
+                {"NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true", "SESSION_KV_DB_PATH": str(db_path)},
             ), \
                  mock.patch.object(gate, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
                  mock.patch("subprocess.run", side_effect=fake_run), \
@@ -2230,7 +2230,7 @@ class MemoryProposalsSweepTest(unittest.TestCase):
 
         with mock.patch.dict(
             "os.environ",
-            {"NATS_URL": "nats://localhost:4222", "DECISION_MEMORY_GITOPS_PRS": "false"},
+            {"NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true", "DECISION_MEMORY_GITOPS_PRS": "false"},
         ), \
              mock.patch.object(gate, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
              mock.patch("subprocess.run", side_effect=fake_run), \
@@ -2284,7 +2284,7 @@ class MemoryProposalsSweepTest(unittest.TestCase):
                 ],
             }
 
-        with mock.patch.dict("os.environ", {"NATS_URL": "nats://localhost:4222", "DECISION_MEMORY_GITOPS_PRS": "true"}), \
+        with mock.patch.dict("os.environ", {"NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true", "DECISION_MEMORY_GITOPS_PRS": "true"}), \
              mock.patch.object(gate, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
              mock.patch("subprocess.run", side_effect=fake_run), \
              mock.patch("gitops_workspace.get_managed_repos", return_value=["acme/infra"]), \
@@ -2340,7 +2340,7 @@ class MemoryProposalsSweepTest(unittest.TestCase):
                 ],
             }
 
-        with mock.patch.dict("os.environ", {"NATS_URL": "nats://localhost:4222", "DECISION_MEMORY_GITOPS_PRS": "true"}), \
+        with mock.patch.dict("os.environ", {"NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true", "DECISION_MEMORY_GITOPS_PRS": "true"}), \
              mock.patch.object(gate, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
              mock.patch("subprocess.run", side_effect=fake_run), \
              mock.patch("gitops_workspace.get_managed_repos", return_value=["acme/infra"]), \
@@ -2383,7 +2383,7 @@ class MemoryProposalsSweepTest(unittest.TestCase):
                 return _completed(pending_json)
             return _completed("{}")
 
-        with mock.patch.dict("os.environ", {"NATS_URL": "nats://localhost:4222", "DECISION_MEMORY_GITOPS_PRS": "true"}), \
+        with mock.patch.dict("os.environ", {"NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true", "DECISION_MEMORY_GITOPS_PRS": "true"}), \
              mock.patch.object(gate, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
              mock.patch("subprocess.run", side_effect=fake_run), \
              mock.patch("gitops_workspace.get_managed_repos", return_value=["acme/infra"]), \
@@ -2449,7 +2449,7 @@ class MemoryProposalsSweepTest(unittest.TestCase):
             )
             with mock.patch.dict(
                 "os.environ",
-                {"NATS_URL": "nats://localhost:4222", "SESSION_KV_DB_PATH": str(db_path)},
+                {"NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true", "SESSION_KV_DB_PATH": str(db_path)},
             ), \
                  mock.patch.object(gate, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
                  mock.patch("subprocess.run", side_effect=fake_run), \
@@ -2536,7 +2536,7 @@ class MemoryProposalsSweepTest(unittest.TestCase):
                 return {"commits": [{"sha": "aaa", "author": "kage-bot"}, {"sha": "bbb", "author": "alice"}]}
             return {}
 
-        with mock.patch.dict("os.environ", {"NATS_URL": "nats://localhost:4222", "DECISION_MEMORY_GITOPS_PRS": "true"}), \
+        with mock.patch.dict("os.environ", {"NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true", "DECISION_MEMORY_GITOPS_PRS": "true"}), \
              mock.patch.object(gate, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
              mock.patch("subprocess.run", side_effect=fake_run), \
              mock.patch("gitops_workspace.get_managed_repos", return_value=["acme/infra"]), \
@@ -2602,7 +2602,7 @@ class MemoryProposalsSweepTest(unittest.TestCase):
                     return {"actor": "alice", "bot": False}
                 return view_payload
 
-            with mock.patch.dict("os.environ", {"NATS_URL": "nats://localhost:4222", "DECISION_MEMORY_GITOPS_PRS": "true"}), \
+            with mock.patch.dict("os.environ", {"NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true", "DECISION_MEMORY_GITOPS_PRS": "true"}), \
                  mock.patch.object(gate, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
                  mock.patch("subprocess.run", side_effect=fake_run), \
                  mock.patch("gitops_workspace.get_managed_repos", return_value=["acme/infra"]), \
@@ -2683,7 +2683,7 @@ class MemoryProposalsSweepTest(unittest.TestCase):
                 }
             }
 
-        with mock.patch.dict("os.environ", {"NATS_URL": "nats://localhost:4222", "DECISION_MEMORY_GITOPS_PRS": "true"}), \
+        with mock.patch.dict("os.environ", {"NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true", "DECISION_MEMORY_GITOPS_PRS": "true"}), \
              mock.patch.object(gate, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
              mock.patch("subprocess.run", side_effect=fake_run), \
              mock.patch("gitops_workspace.get_managed_repos", return_value=["acme/hub-gitops", "acme/app-gitops"]), \
@@ -2738,7 +2738,7 @@ class MemoryProposalsSweepTest(unittest.TestCase):
             rec = dict(pending_base)
             prop = {"number": 350, "state": "merged"}
             view_ans = {"proposal": prop, "comments": []}
-            with mock.patch.dict("os.environ", {"NATS_URL": "nats://localhost:4222", "DECISION_MEMORY_GITOPS_PRS": "true"}), \
+            with mock.patch.dict("os.environ", {"NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true", "DECISION_MEMORY_GITOPS_PRS": "true"}), \
                  mock.patch.object(gate, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
                  mock.patch("subprocess.run", side_effect=fake_run), \
                  mock.patch("gitops_workspace.get_managed_repos", return_value=["acme/infra"]), \
@@ -2817,7 +2817,7 @@ class MemoryProposalsSweepTest(unittest.TestCase):
             )
             with mock.patch.dict(
                 "os.environ",
-                {"NATS_URL": "nats://localhost:4222", "SESSION_KV_DB_PATH": str(db_path)},
+                {"NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true", "SESSION_KV_DB_PATH": str(db_path)},
             ), \
                  mock.patch.object(gate, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
                  mock.patch("subprocess.run", side_effect=fake_run), \
@@ -2882,7 +2882,7 @@ class MemoryProposalsSweepTest(unittest.TestCase):
             # (i) No post_merge_records row (non-no-pdb lesson): soaks before 24h, resolves after 24h.
             with mock.patch.dict(
                 "os.environ",
-                {"NATS_URL": "nats://localhost:4222", "SESSION_KV_DB_PATH": str(missing_db)},
+                {"NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true", "SESSION_KV_DB_PATH": str(missing_db)},
             ), \
                  mock.patch.object(gate, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
                  mock.patch("subprocess.run", side_effect=fake_run), \
@@ -2909,7 +2909,7 @@ class MemoryProposalsSweepTest(unittest.TestCase):
 
             with mock.patch.dict(
                 "os.environ",
-                {"NATS_URL": "nats://localhost:4222", "SESSION_KV_DB_PATH": str(missing_db)},
+                {"NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true", "SESSION_KV_DB_PATH": str(missing_db)},
             ), \
                  mock.patch.object(gate, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
                  mock.patch("subprocess.run", side_effect=fake_run), \
@@ -2935,7 +2935,7 @@ class MemoryProposalsSweepTest(unittest.TestCase):
             with mock.patch.dict(
                 "os.environ",
                 {
-                    "NATS_URL": "nats://localhost:4222",
+                    "NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true",
                     "SESSION_KV_DB_PATH": str(db_pending),
                     "KUBEAGENTS_POST_MERGE_CHECK": "silent",
                 },
@@ -2962,7 +2962,7 @@ class MemoryProposalsSweepTest(unittest.TestCase):
             )
             with mock.patch.dict(
                 "os.environ",
-                {"NATS_URL": "nats://localhost:4222", "SESSION_KV_DB_PATH": str(db_recheck)},
+                {"NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true", "SESSION_KV_DB_PATH": str(db_recheck)},
             ), \
                  mock.patch.object(gate, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
                  mock.patch("subprocess.run", side_effect=fake_run), \
@@ -2987,7 +2987,7 @@ class MemoryProposalsSweepTest(unittest.TestCase):
             )
             with mock.patch.dict(
                 "os.environ",
-                {"NATS_URL": "nats://localhost:4222", "SESSION_KV_DB_PATH": str(db_null_edited)},
+                {"NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true", "SESSION_KV_DB_PATH": str(db_null_edited)},
             ), \
                  mock.patch.object(gate, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
                  mock.patch("subprocess.run", side_effect=fake_run), \
@@ -3064,7 +3064,7 @@ class MemoryProposalsSweepTest(unittest.TestCase):
                  mock.patch.dict(
                      "os.environ",
                      {
-                         "NATS_URL": "nats://localhost:4222",
+                         "NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true",
                          "SESSION_KV_DB_PATH": str(db_path),
                          "KUBEAGENTS_POST_MERGE_CHECK": "on",
                      },
@@ -3144,7 +3144,7 @@ class MemoryProposalsSweepTest(unittest.TestCase):
 
                 with mock.patch.dict(
                     "os.environ",
-                    {"NATS_URL": "nats://localhost:4222", "DECISION_MEMORY_GITOPS_PRS": "false"},
+                    {"NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true", "DECISION_MEMORY_GITOPS_PRS": "false"},
                 ), \
                      mock.patch.object(gate, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
                      mock.patch("subprocess.run", side_effect=fake_run), \
@@ -3206,7 +3206,7 @@ class MemoryProposalsSweepTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(
             "os.environ",
-            {"NATS_URL": "nats://localhost:4222", "SESSION_KV_DB_PATH": str(Path(td) / "missing.db")},
+            {"NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true", "SESSION_KV_DB_PATH": str(Path(td) / "missing.db")},
         ), \
              mock.patch.object(gate, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
              mock.patch("subprocess.run", side_effect=fake_run), \
@@ -3335,7 +3335,7 @@ class MemoryProposalsSweepTest(unittest.TestCase):
                     ],
                 })
                 calls = []
-                with mock.patch.dict("os.environ", {"NATS_URL": "nats://localhost:4222", "DECISION_MEMORY_GITOPS_PRS": "true"}), \
+                with mock.patch.dict("os.environ", {"NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true", "DECISION_MEMORY_GITOPS_PRS": "true"}), \
                      mock.patch.object(gate, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
                      mock.patch("subprocess.run", side_effect=lambda cmd, **kw: (calls.append(cmd), _completed(pending_json if cmd[1] == "pending" else "{}"))[1]), \
                      mock.patch("gitops_workspace.get_managed_repos", return_value=["acme/infra"]), \
@@ -3384,7 +3384,7 @@ class MemoryProposalsSweepTest(unittest.TestCase):
                         "comments": [{"author": "alice", "body": "Do not add this policy."}],
                     }
 
-                with mock.patch.dict("os.environ", {"NATS_URL": "nats://localhost:4222", "DECISION_MEMORY_GITOPS_PRS": "true"}), \
+                with mock.patch.dict("os.environ", {"NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true", "DECISION_MEMORY_GITOPS_PRS": "true"}), \
                      mock.patch.object(gate, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
                      mock.patch("subprocess.run", side_effect=lambda cmd, **kw: (calls.append(cmd), _completed(pending_json if cmd[1] == "pending" else "{}"))[1]), \
                      mock.patch("gitops_workspace.get_managed_repos", return_value=["acme/infra"]), \
@@ -3460,6 +3460,7 @@ class MemoryProposalsSweepTest(unittest.TestCase):
             env_copy = dict(os.environ)
             env_copy.pop("DECISION_MEMORY_GITOPS_PRS", None)
             env_copy["NATS_URL"] = "nats://localhost:4222"
+            env_copy["A2A_CURATOR_ENABLED"] = "true"
             env_copy["SESSION_KV_DB_PATH"] = str(db_path)
             with mock.patch.dict("os.environ", env_copy, clear=True), \
                  mock.patch.object(gate, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
@@ -3516,7 +3517,7 @@ class MemoryProposalsSweepTest(unittest.TestCase):
                             "comments": [{"author": "alice", "body": "Rejecting junk PR."}],
                         }
 
-                    with mock.patch.dict("os.environ", {"NATS_URL": "nats://localhost:4222"}), \
+                    with mock.patch.dict("os.environ", {"NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true"}), \
                          mock.patch.object(gate, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
                          mock.patch("subprocess.run", side_effect=lambda cmd, **kw: (calls.append(cmd), _completed(pending_json if cmd[1] == "pending" else "{}"))[1]), \
                          mock.patch("gitops_workspace.get_managed_repos", return_value=["acme/infra"]), \
@@ -3557,7 +3558,7 @@ class MemoryProposalsSweepTest(unittest.TestCase):
                 "comments": [{"author": "alice", "body": "Rejecting this policy."}],
             }
 
-        with mock.patch.dict("os.environ", {"NATS_URL": "nats://localhost:4222"}), \
+        with mock.patch.dict("os.environ", {"NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true"}), \
              mock.patch.object(gate, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
              mock.patch("subprocess.run", side_effect=lambda cmd, **kw: (calls.append(cmd), _completed(pending_json if cmd[1] == "pending" else "{}"))[1]), \
              mock.patch("gitops_workspace.get_managed_repos", return_value=["acme/infra"]), \
@@ -3608,7 +3609,7 @@ class MemoryProposalsSweepTest(unittest.TestCase):
 
                 with mock.patch.dict(
                     "os.environ",
-                    {"NATS_URL": "nats://localhost:4222", "DECISION_MEMORY_GITOPS_PRS": "true"},
+                    {"NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true", "DECISION_MEMORY_GITOPS_PRS": "true"},
                 ), \
                      mock.patch.object(gate, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
                      mock.patch("subprocess.run", side_effect=lambda cmd, **kw: (calls.append(cmd), _completed(pending_json if cmd[1] == "pending" else "{}"))[1]), \
@@ -3662,7 +3663,7 @@ class MemoryProposalsSweepTest(unittest.TestCase):
         calls = []
         with mock.patch.dict(
             "os.environ",
-            {"NATS_URL": "nats://localhost:4222", "DECISION_MEMORY_GITOPS_PRS": "true"},
+            {"NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true", "DECISION_MEMORY_GITOPS_PRS": "true"},
         ), \
              mock.patch.object(gate, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
              mock.patch(
@@ -3728,7 +3729,7 @@ class RepoMemorySweepTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             base_env = {"PLATFORM_AGENT_HOME": td}
             # 1. Missing curator binary -> zero broker calls.
-            with mock.patch.dict("os.environ", {**base_env, "NATS_URL": "nats://localhost:4222"}, clear=True), \
+            with mock.patch.dict("os.environ", {**base_env, "NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true"}, clear=True), \
                  mock.patch.object(gate, "_resolve_curator_bin", return_value=""), \
                  mock.patch.object(forge, "call") as forge_call:
                 res = gate.sweep_repo_memory()
@@ -3748,7 +3749,7 @@ class RepoMemorySweepTest(unittest.TestCase):
                 "os.environ",
                 {
                     **base_env,
-                    "NATS_URL": "nats://localhost:4222",
+                    "NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true",
                     "DECISION_MEMORY_REPO_SCAN": "false",
                 },
                 clear=True,
@@ -4190,7 +4191,7 @@ class RepoMemorySweepTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td, \
              mock.patch.dict(
                  "os.environ",
-                 {"PLATFORM_AGENT_HOME": td, "NATS_URL": "nats://localhost:4222"},
+                 {"PLATFORM_AGENT_HOME": td, "NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true"},
                  clear=True,
              ), \
              mock.patch.object(gate, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
@@ -4292,7 +4293,7 @@ class RepoMemorySweepTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td, \
              mock.patch.dict(
                  "os.environ",
-                 {"PLATFORM_AGENT_HOME": td, "NATS_URL": "nats://localhost:4222"},
+                 {"PLATFORM_AGENT_HOME": td, "NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true"},
                  clear=True,
              ), \
              mock.patch.object(gate, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
@@ -4447,7 +4448,7 @@ class RepoMemorySweepTest(unittest.TestCase):
             )
             with mock.patch.dict(
                 "os.environ",
-                {"PLATFORM_AGENT_HOME": td, "NATS_URL": "nats://localhost:4222"},
+                {"PLATFORM_AGENT_HOME": td, "NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true"},
                 clear=True,
             ), \
                  mock.patch.object(gate, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
@@ -4647,7 +4648,7 @@ class RepoMemorySweepTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td, \
              mock.patch.dict(
                  "os.environ",
-                 {"PLATFORM_AGENT_HOME": td, "NATS_URL": "nats://localhost:4222"},
+                 {"PLATFORM_AGENT_HOME": td, "NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true"},
                  clear=True,
              ), \
              mock.patch.object(gate, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
@@ -4775,7 +4776,7 @@ class RepoMemorySweepTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td, \
              mock.patch.dict(
                  "os.environ",
-                 {"PLATFORM_AGENT_HOME": td, "NATS_URL": "nats://localhost:4222"},
+                 {"PLATFORM_AGENT_HOME": td, "NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true"},
                  clear=True,
              ), \
              mock.patch.object(gate, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
@@ -4907,7 +4908,7 @@ class RepoMemorySweepTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td, \
              mock.patch.dict(
                  "os.environ",
-                 {"PLATFORM_AGENT_HOME": td, "NATS_URL": "nats://localhost:4222"},
+                 {"PLATFORM_AGENT_HOME": td, "NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true"},
                  clear=True,
              ), \
              mock.patch.object(gate, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
@@ -4987,7 +4988,7 @@ class RepoMemorySweepTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td, \
              mock.patch.dict(
                  "os.environ",
-                 {"PLATFORM_AGENT_HOME": td, "NATS_URL": "nats://localhost:4222"},
+                 {"PLATFORM_AGENT_HOME": td, "NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true"},
                  clear=True,
              ), \
              mock.patch.object(gate, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
@@ -5097,7 +5098,7 @@ class RepoMemorySweepTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td, \
              mock.patch.dict(
                  "os.environ",
-                 {"PLATFORM_AGENT_HOME": td, "NATS_URL": "nats://localhost:4222"},
+                 {"PLATFORM_AGENT_HOME": td, "NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true"},
                  clear=True,
              ), \
              mock.patch.object(gate, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
@@ -5290,7 +5291,7 @@ class RepoMemorySweepTest(unittest.TestCase):
                  "os.environ",
                  {
                      "PLATFORM_AGENT_HOME": td,
-                     "NATS_URL": "nats://localhost:4222",
+                     "NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true",
                      "DECISION_MEMORY_HINDSIGHT_URL": "http://hindsight.local:8888",
                  },
                  clear=True,
@@ -5404,7 +5405,7 @@ class TestSweepMemoryDream(unittest.TestCase):
                 "os.environ",
                 {
                     "PLATFORM_AGENT_HOME": td,
-                    "NATS_URL": "nats://localhost:4222",
+                    "NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true",
                     "DECISION_MEMORY_DREAM": "false",
                 },
                 clear=True,
@@ -5418,7 +5419,7 @@ class TestSweepMemoryDream(unittest.TestCase):
             # Missing curator binary.
             with mock.patch.dict(
                 "os.environ",
-                {"PLATFORM_AGENT_HOME": td, "NATS_URL": "nats://localhost:4222"},
+                {"PLATFORM_AGENT_HOME": td, "NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true"},
                 clear=True,
             ), mock.patch.object(
                 gate, "_resolve_curator_bin", return_value=""
@@ -5453,7 +5454,7 @@ class TestSweepMemoryDream(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td, \
              mock.patch.dict(
                  "os.environ",
-                 {"PLATFORM_AGENT_HOME": td, "NATS_URL": "nats://localhost:4222"},
+                 {"PLATFORM_AGENT_HOME": td, "NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true"},
                  clear=True,
              ), \
              mock.patch.object(gate, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
@@ -5496,7 +5497,7 @@ class TestSweepMemoryDream(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td, \
              mock.patch.dict(
                  "os.environ",
-                 {"PLATFORM_AGENT_HOME": td, "NATS_URL": "nats://localhost:4222"},
+                 {"PLATFORM_AGENT_HOME": td, "NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true"},
                  clear=True,
              ), \
              mock.patch.object(gate, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
@@ -5536,7 +5537,7 @@ class TestSweepMemoryDream(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td, \
              mock.patch.dict(
                  "os.environ",
-                 {"PLATFORM_AGENT_HOME": td, "NATS_URL": "nats://localhost:4222"},
+                 {"PLATFORM_AGENT_HOME": td, "NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true"},
                  clear=True,
              ), \
              mock.patch.object(gate, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
@@ -5571,7 +5572,7 @@ class TestSweepMemoryDream(unittest.TestCase):
                 with tempfile.TemporaryDirectory() as td, \
                      mock.patch.dict(
                          "os.environ",
-                         {"PLATFORM_AGENT_HOME": td, "NATS_URL": "nats://localhost:4222"},
+                         {"PLATFORM_AGENT_HOME": td, "NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true"},
                          clear=True,
                      ), \
                      mock.patch.object(gate, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
@@ -5629,7 +5630,7 @@ class TestSweepMemoryDream(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td, \
              mock.patch.dict(
                  "os.environ",
-                 {"PLATFORM_AGENT_HOME": td, "NATS_URL": "nats://localhost:4222"},
+                 {"PLATFORM_AGENT_HOME": td, "NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true"},
                  clear=True,
              ), \
              mock.patch.object(gate, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
@@ -5650,7 +5651,7 @@ class TestSweepMemoryDream(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td, \
              mock.patch.dict(
                  "os.environ",
-                 {"PLATFORM_AGENT_HOME": td, "NATS_URL": "nats://localhost:4222"},
+                 {"PLATFORM_AGENT_HOME": td, "NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true"},
                  clear=True,
              ), \
              mock.patch.object(gate, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
@@ -5682,7 +5683,7 @@ class TestSweepMemoryDream(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td, \
              mock.patch.dict(
                  "os.environ",
-                 {"PLATFORM_AGENT_HOME": td, "NATS_URL": "nats://localhost:4222"},
+                 {"PLATFORM_AGENT_HOME": td, "NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true"},
                  clear=True,
              ), \
              mock.patch.object(gate, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
@@ -5734,7 +5735,7 @@ class TestSweepMemoryDream(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td, \
              mock.patch.dict(
                  "os.environ",
-                 {"PLATFORM_AGENT_HOME": td, "NATS_URL": "nats://localhost:4222"},
+                 {"PLATFORM_AGENT_HOME": td, "NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true"},
                  clear=True,
              ), \
              mock.patch.object(gate, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
@@ -5819,6 +5820,82 @@ class TestSweepMemoryDream(unittest.TestCase):
         long_first = long_diary.splitlines()[0]
         self.assertTrue(long_first.startswith("**") and long_first.endswith("**"))
         self.assertLessEqual(len(long_first), gate.DREAM_HEADLINE_MAX_CHARS)
+
+
+
+class CuratorDeployedGateTest(unittest.TestCase):
+    """#9190: the scan gate calls the curator over the bus only when the operator rendered it.
+
+    The bus grants the agent the curator subjects only with A2A_CURATOR=true, and the operator
+    then sets A2A_CURATOR_ENABLED=true on the agent container. Without it every bus call is
+    refused and logged, so the sweeps must not make one.
+    """
+
+    NATS = {"NATS_URL": "nats://localhost:4222"}
+    ON = {"NATS_URL": "nats://localhost:4222", "A2A_CURATOR_ENABLED": "true"}
+
+    def test_the_curator_is_on_the_bus_only_with_both(self):
+        for env, want in (({}, False), (self.NATS, False), ({"A2A_CURATOR_ENABLED": "true"}, False),
+                          ({"NATS_URL": "nats://x:4222", "A2A_CURATOR_ENABLED": "yes"}, False), (self.ON, True)):
+            with self.subTest(env=env), mock.patch.dict("os.environ", env, clear=True):
+                self.assertEqual(gate._curator_on_bus(), want)
+
+    def test_the_proposals_sweep_calls_no_curator_when_it_is_off(self):
+        with mock.patch.dict("os.environ", self.NATS, clear=True), \
+                mock.patch.object(gate, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
+                mock.patch.object(gate.subprocess, "run") as run:
+            result = gate.sweep_memory_proposals()
+        run.assert_not_called()
+        self.assertEqual(result, gate.SweepResult())
+
+    def test_the_proposals_sweep_asks_the_curator_when_it_is_on(self):
+        done = subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+        with mock.patch.dict("os.environ", self.ON, clear=True), \
+                mock.patch.object(gate, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
+                mock.patch.object(gate.subprocess, "run", return_value=done) as run:
+            gate.sweep_memory_proposals()
+        self.assertEqual(run.call_args_list[0].args[0], ["/usr/local/bin/curator", "pending"])
+
+    def test_the_dream_sweep_calls_no_curator_when_it_is_off(self):
+        with mock.patch.dict("os.environ", self.NATS, clear=True), \
+                mock.patch.object(gate, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
+                mock.patch.object(gate.subprocess, "run") as run:
+            result = gate.sweep_memory_dream()
+        run.assert_not_called()
+        self.assertEqual(result, gate.SweepResult())
+
+    def test_the_repo_memory_sweep_stops_before_any_curator_call_when_it_is_off(self):
+        # Even with Hindsight configured: on the bus, a curator that isn't deployed answers nothing.
+        for hindsight in ("", "http://hindsight:8888"):
+            with self.subTest(hindsight=hindsight), mock.patch.dict("os.environ", self.NATS, clear=True), \
+                    mock.patch.object(gate, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
+                    mock.patch.object(gate, "_resolve_hindsight_url", return_value=hindsight), \
+                    mock.patch.object(gate.gitops_workspace, "get_managed_repos") as managed, \
+                    mock.patch.object(gate.subprocess, "run") as run:
+                result = gate.sweep_repo_memory()
+            managed.assert_not_called()
+            run.assert_not_called()
+            self.assertEqual(result, gate.SweepResult())
+
+    def test_the_repo_memory_sweep_runs_when_the_curator_is_on(self):
+        with mock.patch.dict("os.environ", self.ON, clear=True), \
+                mock.patch.object(gate, "_resolve_curator_bin", return_value="/usr/local/bin/curator"), \
+                mock.patch.object(gate, "_resolve_hindsight_url", return_value=""), \
+                mock.patch.object(gate.gitops_workspace, "get_managed_repos", return_value=[]) as managed:
+            gate.sweep_repo_memory()
+        managed.assert_called()
+
+    def test_the_signal_is_the_one_the_operator_sets(self):
+        # The operator writes the name and value (k8s-operator, a2aCuratorAgentEnv); a rename on
+        # either side would silently stop every curator call on curator-on installs.
+        import re
+        go = (Path(__file__).resolve().parents[3] / "k8s-operator" / "internal" / "controller"
+              / "platformagent_a2a_curator.go").read_text(encoding="utf-8")
+        name = re.search(r'a2aCuratorAgentEnvVar\s*=\s*"([^"]+)"', go)
+        value = re.search(r'a2aCuratorAgentEnvValue\s*=\s*"([^"]+)"', go)
+        self.assertIsNotNone(name, "a2aCuratorAgentEnvVar moved or changed shape")
+        self.assertIsNotNone(value, "a2aCuratorAgentEnvValue moved or changed shape")
+        self.assertEqual((name.group(1), value.group(1)), (gate.CURATOR_DEPLOYED_ENV, gate.CURATOR_DEPLOYED_VALUE))
 
 
 if __name__ == "__main__":

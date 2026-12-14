@@ -97,6 +97,19 @@ type MCPServer struct {
 // calls and the next was refused.
 const ReasonMaxTurns = "max_turns"
 
+// The values of a failed read_file result's ErrorClass.
+const (
+	// ErrorClassMissing is a path that doesn't exist.
+	ErrorClassMissing = "missing"
+	// ErrorClassRefused is a read the file system's permissions, the tool
+	// policy or core-agent's permission gate refused, where the error says
+	// so in a form the harness can test (a sentinel, not its text).
+	ErrorClassRefused = "refused"
+	// ErrorClassOther is any other failure, a gate refusal with no
+	// sentinel included.
+	ErrorClassOther = "other"
+)
+
 // Event types, one JSON object per stdout line.
 const (
 	TypeInit       = "init"
@@ -134,6 +147,11 @@ type Event struct {
 	// reason the worker reports on its own (ReasonMaxTurns); empty for any
 	// other failure.
 	Reason string `json:"reason,omitempty"`
+	// ErrorClass is why a failed read_file result failed, as the harness
+	// read it from the tool's error (ErrorClassMissing, ErrorClassRefused,
+	// ErrorClassOther), for the worker's per-tool log line. Set on a failed
+	// read_file result alone; an older harness sets none.
+	ErrorClass string `json:"errorClass,omitempty"`
 	// Usage is set on the result: the turn's token counts.
 	Usage *Usage `json:"usage,omitempty"`
 	// Event is an event line's conversation event, opaque to the adapter.
@@ -162,6 +180,16 @@ const RefusalLogPrefix = "tool refused: "
 // answer text. The worker forwards such lines to its own log, so a run's log
 // counts the retries as well as the cuts.
 const ModelCutRetryLogPrefix = "model stream cut before any content after "
+
+// ModelStreamErrorLogPrefix starts the one line the harness writes to its
+// stderr when an attempt at a streamed model call ends in an error (#9504):
+// the prefix, the milliseconds the attempt ran, then "; text <n> B, thought
+// <n> B, function call <true|false>, silent <n> ms". The counts are bytes of
+// visible text and of thought the attempt yielded before the error, whether
+// a function-call part had begun, and how long it had been since the last
+// piece arrived. It carries no request or answer text. The worker forwards
+// such lines to its own log, so a failed stream says what it had emitted.
+const ModelStreamErrorLogPrefix = "model stream ended in an error after "
 
 // IsHistoryBoundary reports whether a conversation event is a compaction
 // summary or a checkpoint. core-agent marks one in its custom metadata and

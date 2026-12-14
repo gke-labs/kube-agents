@@ -361,8 +361,8 @@ def quota_floor(limit: int | None) -> int:
 def _known_quota(transport: Any) -> Any:
     """The transport's latest quota reading when it says how much remains, else None.
 
-    A transport with no `quota` (the CLI's answers None) and a reading with no
-    `remaining` are both unknown.
+    A transport with no `quota`, one that has read none yet, and a reading with no
+    `remaining` are all unknown.
     """
     read = getattr(transport, "quota", None)
     if not callable(read):

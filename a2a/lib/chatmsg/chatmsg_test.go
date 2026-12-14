@@ -174,10 +174,25 @@ func TestEveryRule(t *testing.T) {
 		{"choice text at cap", func(m *Message) { m.Choices[0] = Choice{Text: long(buttonTextMax)} }, ""},
 		{"choice text over cap", func(m *Message) { m.Choices[0] = Choice{Text: long(buttonTextMax + 1)} }, "choices[0].text"},
 		{"reply over cap", func(m *Message) { m.Choices[0].Reply = m.Choices[0].Text + long(replyMax) }, "choices[0].reply"},
-		{"reply without its text", func(m *Message) { m.Choices[0].Reply = "apply Option B" }, "choices[0].reply"},
-		{"reply that leads with its text (G2)", func(m *Message) {
+		{"reply without its text", func(m *Message) { m.Choices[0].Reply = "apply the second one" }, "choices[0].reply"},
+		{"reply that leads with its text", func(m *Message) {
 			m.Choices[0] = Choice{Text: "Roll back", Reply: "Roll back — apply Option B: Roll back the deploy"}
 		}, ""},
+		{"fixed option reply without its text", func(m *Message) {
+			m.Choices[0] = Choice{Text: "Roll back", Reply: "apply Option B"}
+		}, ""},
+		{"fixed single-fix reply without its text", func(m *Message) {
+			m.Choices[0] = Choice{Text: "Roll back", Reply: "apply"}
+		}, ""},
+		{"option reply with a title after it", func(m *Message) {
+			m.Choices[0] = Choice{Text: "Roll back", Reply: "apply Option B: Scale to zero"}
+		}, "choices[0].reply"},
+		{"option reply with a second line", func(m *Message) {
+			m.Choices[0] = Choice{Text: "Roll back", Reply: "apply Option B\nScale to zero"}
+		}, "choices[0].reply"},
+		{"option reply in another case", func(m *Message) {
+			m.Choices[0] = Choice{Text: "Roll back", Reply: "apply option b"}
+		}, "choices[0].reply"},
 
 		{"links over cap", func(m *Message) {
 			m.Links = make([]Link, linksMax+1)

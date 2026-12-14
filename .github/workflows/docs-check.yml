@@ -93,12 +93,13 @@ jobs:
         run: make docs-check-pr-template
 
       # Each row of the upgrade page's breaking-changes table names the release
-      # an operator first meets the change in, or says `pending` until that
-      # release ships. A label written before its release is cut can name a
-      # release that was cut from an earlier commit; once that release is
-      # tagged, the row must be in it, and a `pending` row must be relabelled.
-      # Each docs/upgrade-pending/ fragment is a `pending` row the site build adds,
-      # held to the same rule.
+      # an operator first meets the change in. A label written before its
+      # release is cut can name a release that was cut from an earlier commit;
+      # once that release is tagged, the row must be in it. A change that has
+      # not shipped is a docs/upgrade-pending/ fragment, which the site build
+      # shows as a `pending` row; it fails once a release contains it, until the
+      # release job's relabel moves it into the table. A `pending` row in the
+      # table itself fails.
       - name: Upgrade-table rows name a release that contains them
         run: make docs-check-upgrade-releases
 

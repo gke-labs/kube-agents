@@ -618,13 +618,17 @@ func (c *Conversations) runningTask(token string) (TaskRef, bool) {
 }
 
 type taskStepState struct {
-	mu                   sync.Mutex
-	active               atomic.Bool
-	ref                  TaskRef
-	token                string
-	alias                string
-	byToken              bool
-	notices              []string
+	mu      sync.Mutex
+	active  atomic.Bool
+	ref     TaskRef
+	token   string
+	alias   string
+	byToken bool
+	notices []string
+	// statusSeen is, per task, the newest status write (Events.statusSeq)
+	// already shown on a step, so a status line or late notice is shown
+	// once (statusNotices).
+	statusSeen           map[string]uint64
 	startedAt            time.Time
 	prevReportedSteps    int
 	lastReportedSteps    int
@@ -2037,6 +2041,64 @@ func (b *NATSBus) WaitForTurn(ctx context.Context, w *turnWatch, root TaskRef, w
 	return out, nil
 }
 
+// statusNoticesLocked is what the gateway has written about the turn's
+// tasks (its root and the tasks it follows) since the last step showed it
+// (#9081): a task's status line, as an edit last rewrote it, when it opens
+// as the gateway's waiting and warning lines do (waitingLine), in the
+// gateway's own words, and each plain notice that names the task. A profile
+// child's line names its task too (#9238) and is learned, but the turn
+// doesn't follow a profile child (its submission is on a2a.submit, out of
+// this server's sight), so its line is read by its task id (a get), not here.
+// Each is shown once; the caller holds st.mu.
+func (b *NATSBus) statusNoticesLocked(st *taskStepState, root TaskRef) []string {
+	if b.events == nil {
+		return nil
+	}
+	tasks := append([]TaskRef{root}, st.syncFollowedTasksLocked()...)
+	if st.statusSeen == nil {
+		st.statusSeen = map[string]uint64{}
+	}
+	var out []string
+	seen := map[string]bool{}
+	for _, ref := range tasks {
+		if ref.TaskID == "" || seen[ref.TaskID] {
+			continue
+		}
+		seen[ref.TaskID] = true
+		line, lineSeq, notices := b.events.taskStatus(st.token, ref.TaskID)
+		if st.token == "" {
+			// A step state made for a task by id alone (a streamed get
+			// with no turn behind it) knows no conversation: read the
+			// task's own.
+			line, lineSeq, notices = b.events.taskStatusAnywhere(ref.TaskID)
+		}
+		shown := st.statusSeen[ref.TaskID]
+		newest := shown
+		if line != "" && lineSeq > shown && waitingLine(line) {
+			out = append(out, line)
+		}
+		newest = max(newest, lineSeq)
+		for _, n := range notices {
+			if n.seq > shown {
+				out = append(out, n.text)
+			}
+			newest = max(newest, n.seq)
+		}
+		st.statusSeen[ref.TaskID] = newest
+	}
+	return out
+}
+
+// waitingLine reports whether a status line is one the steps don't already
+// say: the gateway's queue notices open with "⏳" (queued, the dispatcher's
+// hold, waiting) and the grace closes such a line with "⚠️", as the
+// gateway's other warnings on a line open (spec-chatops-gateway.md, the
+// at-limit notice and the grace rule). Working and done lines open with
+// other marks.
+func waitingLine(text string) bool {
+	return strings.HasPrefix(text, "⏳") || strings.HasPrefix(text, "⚠️")
+}
+
 // WaitForTurnStep advances a streaming turn by one or more live steps (or waits
 // up to a short step window for the next step or task completion) and returns a
 // TurnStepOutcome suitable for FormatTurnCustomToolEnvelope.
@@ -2210,6 +2272,9 @@ func (b *NATSBus) WaitForTurnStep(ctx context.Context, convs *Conversations, w *
 	if prevSteps == 0 && len(st.notices) > 0 {
 		notices = slices.Clone(st.notices)
 	}
+	// What the gateway wrote about the turn's tasks since: a status line
+	// that says the task is waiting, and notices that name it (#9081).
+	notices = append(notices, b.statusNoticesLocked(st, root)...)
 
 	st.prevReportedSteps = prevSteps
 	st.lastReportedSteps = nextSteps

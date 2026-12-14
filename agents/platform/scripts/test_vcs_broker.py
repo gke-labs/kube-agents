@@ -27,7 +27,9 @@ import subprocess
 import tarfile
 import tempfile
 import shutil
+import time
 import unittest
+from types import SimpleNamespace
 import urllib.parse
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -35,6 +37,7 @@ from unittest import mock
 
 import providers
 import repo_ref
+import forge_budget
 import vcs_broker
 from providers import (
     BROKER_VERBS,
@@ -2449,6 +2452,47 @@ class CollaborationTest(unittest.TestCase):
             recorder,
         )
 
+    def test_every_forge_call_is_counted_by_the_budget_and_a_held_one_is_not_sent(self):
+        budget = forge_budget.ForgeBudget()
+        recorder = Recorder([{"number": 3, "state": "open"}])
+        broker = VcsBroker(Path(self.tmp.name) / "scratch", git_runner=git_runner, cli_runner=recorder, budget=budget)
+        broker.proposal_view({"repository": "acme/infra", "number": 3})
+        self.assertEqual({(1, "github"): len(recorder.calls)}, budget.calls())
+        sent = len(recorder.calls)
+        # The owner's quota is at its reserve: a job that names itself waits, and nothing is sent.
+        budget.observe(
+            forge_budget.QuotaKey("github.com", "acme"), "github",
+            SimpleNamespace(limit=5000, remaining=500, reset_at=time.time() + 600),
+        )
+        with budget.named("readings-sweep"), self.assertRaises(vcs_broker.WorkspaceError) as caught:
+            broker.proposal_view({"repository": "acme/infra", "number": 3})
+        self.assertTrue(forge_budget.held_by_broker(caught.exception))
+        self.assertEqual(sent, len(recorder.calls))
+        # With no budget the transport is the bare one, as before.
+        bare = VcsBroker(Path(self.tmp.name) / "scratch-bare", git_runner=git_runner, cli_runner=Recorder([]))
+        self.assertNotIsInstance(bare._transport(*bare.registry.resolve("acme/infra")), forge_budget.MeteredTransport)
+
+    def test_the_github_request_path_reports_its_quota_to_the_budget(self):
+        # `gh api --include` prints the answer's head before the body; the
+        # caller gets the body, and the budget the quota the head reported.
+        reset = int(time.time()) + 600
+        head = (
+            "HTTP/2.0 200 OK\n"
+            f"X-Ratelimit-Limit: 5000\r\nX-Ratelimit-Remaining: 4321\r\nX-Ratelimit-Reset: {reset}\r\n"
+            "X-Ratelimit-Resource: core\r\n\r\n"
+        )
+        budget = forge_budget.ForgeBudget()
+        recorder = Recorder([head + json.dumps({"number": 3, "state": "open"})])
+        broker = VcsBroker(Path(self.tmp.name) / "scratch", git_runner=git_runner, cli_runner=recorder, budget=budget)
+        plain = VcsBroker(
+            Path(self.tmp.name) / "scratch-plain", git_runner=git_runner,
+            cli_runner=Recorder([{"number": 3, "state": "open"}]),
+        )
+        request = {"repository": "acme/infra", "number": 3}
+        self.assertEqual(plain.proposal_view(request), broker.proposal_view(request))
+        self.assertEqual("--include", recorder.calls[0][-1])
+        self.assertEqual({("github", "core"): (5000, 4321)}, budget.quotas())
+
     def _claim_node(self, **overrides):
         created = datetime.now(timezone.utc) - timedelta(seconds=60)
         node = {
@@ -2473,7 +2517,13 @@ class CollaborationTest(unittest.TestCase):
         broker, recorder = self.broker(self.CLAIM_STATUS, self._claim_node())
         answer = broker.proposal_claim(dict(self.CLAIM))
         self.assertEqual(
-            {"url": "https://github.com/acme/infra/pull/7", "number": 7, "title": "Bump replicas", "state": "open"},
+            {
+                "url": "https://github.com/acme/infra/pull/7",
+                "number": 7,
+                "title": "Bump replicas",
+                "state": "open",
+                "draft": False,
+            },
             answer,
         )
         self.assertEqual(recorder.calls[0][1:3], ["auth", "status"])
@@ -2489,9 +2539,19 @@ class CollaborationTest(unittest.TestCase):
         broker, _ = self.broker(self.CLAIM_STATUS, self._claim_node(state="closed", merged_at=merged))
         answer = broker.proposal_claim(dict(self.CLAIM))
         self.assertEqual(
-            {"url": "https://github.com/acme/infra/pull/7", "number": 7, "title": "Bump replicas", "state": "merged"},
+            {
+                "url": "https://github.com/acme/infra/pull/7",
+                "number": 7,
+                "title": "Bump replicas",
+                "state": "merged",
+                "draft": False,
+            },
             answer,
         )
+
+    def test_proposal_claim_says_when_the_forge_holds_the_proposal_as_a_draft(self):
+        broker, _ = self.broker(self.CLAIM_STATUS, self._claim_node(draft=True))
+        self.assertIs(broker.proposal_claim(dict(self.CLAIM))["draft"], True)
 
     def test_write_mode_reads_the_two_tier_values_and_fails_closed(self):
         env = vcs_broker.WRITE_MODE_ENV
@@ -2675,7 +2735,290 @@ class CollaborationTest(unittest.TestCase):
             for node in ast.walk(ast.parse(textwrap.dedent(inspect.getsource(m))))
             if isinstance(node, ast.Call)
         }
-        self.assertIn("dial_allows_automerge", calls)
+        # `automerge_label_hold` is the dial's question and draft mode's in one call.
+        self.assertTrue({"dial_allows_automerge", "automerge_label_hold"} & calls)
+
+    def test_the_auto_merge_label_is_held_by_draft_mode_then_by_the_dial(self):
+        draft = {vcs_broker.PROPOSAL_DRAFT_ENV: "on"}
+        self.assertIsNone(vcs_broker.automerge_label_hold({}))
+        self.assertEqual(vcs_broker.DRAFT_MODE_AUTOMERGE_REASON, vcs_broker.automerge_label_hold(draft))
+        environ = self._dial()
+        vcs_broker.set_dial_level("propose")
+        self.assertEqual(vcs_broker.DIAL_BELOW_AUTOMERGE_REASON, vcs_broker.automerge_label_hold(environ))
+        self.assertEqual(vcs_broker.DRAFT_MODE_AUTOMERGE_REASON, vcs_broker.automerge_label_hold({**environ, **draft}))
+
+    def test_draft_mode_refuses_a_write_that_adds_the_auto_merge_label(self):
+        draft = {vcs_broker.PROPOSAL_DRAFT_ENV: "on"}
+        for payload in ({"labels": ["kube-agents:auto-merge"]}, {"labelsAdd": "bug, Kube-Agents:Auto-Merge"}):
+            with self.subTest(payload=payload), self.assertRaises(vcs_broker.WorkspaceError) as caught:
+                vcs_broker.refuse_dial_gated_labels(payload, draft)
+            self.assertEqual((403, "DRAFT_MODE_AUTOMERGE_OFF"), (caught.exception.status, caught.exception.fields["code"]))
+            self.assertIn(vcs_broker.PROPOSAL_DRAFT_ENV, str(caught.exception))
+        vcs_broker.refuse_dial_gated_labels({"labelsRemove": ["kube-agents:auto-merge"], "labels": ["bug"]}, draft)
+        vcs_broker.refuse_dial_gated_labels({"labels": ["kube-agents:auto-merge"]}, {vcs_broker.PROPOSAL_DRAFT_ENV: "off"})
+
+    def test_draft_mode_is_off_only_when_unset_empty_or_off(self):
+        for value, on in ((None, False), ("", False), ("  ", False), ("off", False), (" OFF ", False),
+                          ("on", True), ("On", True), ("true", True), ("ofd", True), ("0", True), ("false", True)):
+            environ = {} if value is None else {vcs_broker.PROPOSAL_DRAFT_ENV: value}
+            with self.subTest(value=value):
+                self.assertIs(vcs_broker.proposal_draft_mode(environ), on)
+
+    DRAFT_CREATE = {"repository": "acme/infra", "source": "fix/replicas", "target": "main", "title": "Bump", "body": "why"}
+
+    def test_draft_mode_opens_every_proposal_as_a_draft_whatever_the_caller_sent(self):
+        for sent in ({}, {"draft": False}, {"draft": None}, {"draft": True}):
+            broker, recorder = self.broker({"number": 3, "state": "open", "draft": True})
+            with self.subTest(sent=sent), mock.patch.dict(os.environ, {vcs_broker.PROPOSAL_DRAFT_ENV: "on"}):
+                created = broker.proposal_create({**self.DRAFT_CREATE, **sent})
+                self.assertIs(recorder.body["draft"], True)
+                self.assertIs(created["proposal"]["draft"], True)
+                self.assertEqual(1, len(recorder.calls))
+
+    def test_with_draft_mode_off_the_caller_decides(self):
+        for value in (None, "off"):
+            environ = {} if value is None else {vcs_broker.PROPOSAL_DRAFT_ENV: value}
+            with self.subTest(value=value), mock.patch.dict(os.environ, environ):
+                if value is None:
+                    os.environ.pop(vcs_broker.PROPOSAL_DRAFT_ENV, None)
+                broker, recorder = self.broker({"number": 3, "state": "open"})
+                broker.proposal_create(dict(self.DRAFT_CREATE))
+                self.assertNotIn("draft", recorder.body)
+                broker, recorder = self.broker({"number": 3, "state": "open", "draft": True})
+                broker.proposal_create({**self.DRAFT_CREATE, "draft": True})
+                self.assertIs(recorder.body["draft"], True)
+
+    def test_draft_mode_refuses_before_opening_on_a_forge_that_cannot_make_drafts(self):
+        broker, recorder = self.broker()
+        forge_class = type(broker.registry.resolve("acme/infra")[0])
+        with mock.patch.dict(os.environ, {vcs_broker.PROPOSAL_DRAFT_ENV: "on"}), \
+                mock.patch.object(forge_class, "makes_drafts", return_value=False) as asked:
+            with self.assertLogs(vcs_broker.LOGGER, "WARNING") as logged:
+                with self.assertRaises(vcs_broker.WorkspaceError) as caught:
+                    broker.proposal_create(dict(self.DRAFT_CREATE))
+            self.assertEqual((409, "DRAFT_UNSUPPORTED"), (caught.exception.status, caught.exception.fields["code"]))
+            self.assertIn("report this once and stop", str(caught.exception))
+            self.assertEqual(1, len(logged.records))
+            # Remembered: the next refusals ask the forge nothing and log nothing.
+            with self.assertNoLogs(vcs_broker.LOGGER, "WARNING"):
+                for _ in range(3):
+                    with self.assertRaises(vcs_broker.WorkspaceError):
+                        broker.proposal_create(dict(self.DRAFT_CREATE))
+            self.assertEqual(1, asked.call_count)
+        self.assertEqual([], recorder.calls)
+
+    def test_draft_mode_asks_the_forge_again_once_the_memory_is_old(self):
+        broker, recorder = self.broker({"number": 3, "state": "open", "draft": True})
+        forge_class = type(broker.registry.resolve("acme/infra")[0])
+        with mock.patch.dict(os.environ, {vcs_broker.PROPOSAL_DRAFT_ENV: "on"}), \
+                mock.patch.object(forge_class, "makes_drafts", side_effect=[False, True]) as asked, \
+                mock.patch.object(vcs_broker.time, "monotonic", return_value=1000.0) as clock:
+            with self.assertLogs(vcs_broker.LOGGER, "WARNING"), self.assertRaises(vcs_broker.WorkspaceError):
+                broker.proposal_create(dict(self.DRAFT_CREATE))
+            clock.return_value = 1000.0 + vcs_broker.DRAFT_SUPPORT_MEMORY_SECONDS
+            with self.assertLogs(vcs_broker.LOGGER, "WARNING") as logged:
+                created = broker.proposal_create(dict(self.DRAFT_CREATE))
+            self.assertIn("can open a draft again", logged.output[0])
+            self.assertIs(created["proposal"]["draft"], True)
+            self.assertEqual(2, asked.call_count)
+
+    def test_draft_mode_opens_the_proposal_when_the_forge_cannot_tell_and_asks_each_time(self):
+        for answer in (mock.Mock(return_value=None), mock.Mock(side_effect=vcs_broker.WorkspaceError("down", status=502))):
+            broker, recorder = self.broker(
+                {"number": 3, "state": "open", "draft": True}, {"number": 4, "state": "open", "draft": True}
+            )
+            forge_class = type(broker.registry.resolve("acme/infra")[0])
+            with self.subTest(answer=answer), mock.patch.dict(os.environ, {vcs_broker.PROPOSAL_DRAFT_ENV: "on"}), \
+                    mock.patch.object(forge_class, "makes_drafts", answer):
+                broker.proposal_create(dict(self.DRAFT_CREATE))
+                broker.proposal_create(dict(self.DRAFT_CREATE))
+                self.assertEqual(2, answer.call_count)
+                self.assertEqual(2, len(recorder.calls))
+
+    def test_draft_mode_leaves_open_and_reports_a_proposal_the_forge_opened_ready(self):
+        # A forge that does not know the field answers the create without it.
+        broker, recorder = self.broker({"number": 3, "state": "open", "html_url": "https://github.com/acme/infra/pull/3"})
+        with mock.patch.dict(os.environ, {vcs_broker.PROPOSAL_DRAFT_ENV: "on"}), \
+                mock.patch.object(vcs_broker.time, "monotonic", return_value=1000.0) as clock:
+            with self.assertLogs(vcs_broker.LOGGER, "WARNING"), self.assertRaises(vcs_broker.WorkspaceError) as caught:
+                broker.proposal_create(dict(self.DRAFT_CREATE))
+            self.assertEqual((409, "DRAFT_NOT_MADE"), (caught.exception.status, caught.exception.fields["code"]))
+            self.assertIn("Proposal 3 is open and is not a draft. It is at https://github.com/acme/infra/pull/3.",
+                          str(caught.exception))
+            self.assertIn(vcs_broker.DRAFT_MODE_WAY_FORWARD, str(caught.exception))
+            self.assertEqual((3, "https://github.com/acme/infra/pull/3"),
+                             (caught.exception.fields["number"], caught.exception.fields["url"]))
+            # Nothing closed it, and the next one is refused unopened: now, and
+            # however much later, because this forge's own answer is a constant.
+            self.assertEqual(1, len(recorder.calls))
+            for later in (0, vcs_broker.DRAFT_SUPPORT_MEMORY_SECONDS, 100 * vcs_broker.DRAFT_SUPPORT_MEMORY_SECONDS):
+                clock.return_value = 1000.0 + later
+                with self.subTest(later=later), self.assertRaises(vcs_broker.WorkspaceError) as caught:
+                    broker.proposal_create(dict(self.DRAFT_CREATE))
+                self.assertEqual("DRAFT_UNSUPPORTED", caught.exception.fields["code"])
+                self.assertEqual(1, len(recorder.calls))
+
+    def test_a_proposal_the_forge_opened_ready_gets_the_steps_after_a_create_before_the_refusal(self):
+        broker, _ = self.broker({"number": 3, "state": "open", "html_url": "https://github.com/acme/infra/pull/3"})
+        broker._track_record_reader = object()
+        with mock.patch.dict(os.environ, {vcs_broker.PROPOSAL_DRAFT_ENV: "on"}), \
+                mock.patch.object(broker, "_best_effort_track_record") as track_record:
+            with self.assertLogs(vcs_broker.LOGGER, "WARNING"), \
+                    self.assertRaises(vcs_broker.ProposalOpenedNotDraft) as caught:
+                broker.proposal_create(dict(self.DRAFT_CREATE))
+        track_record.assert_called_once()
+        self.assertEqual(3, track_record.call_args.args[2]["number"])
+        # The forge's answer travels with the refusal, outside the fields the caller is sent.
+        self.assertEqual(3, caught.exception.created["proposal"]["number"])
+        self.assertNotIn("created", caught.exception.fields)
+
+    def test_draft_mode_names_a_proposal_the_forge_gave_no_number_without_one(self):
+        broker, _ = self.broker({"state": "open"})
+        with mock.patch.dict(os.environ, {vcs_broker.PROPOSAL_DRAFT_ENV: "on"}):
+            with self.assertLogs(vcs_broker.LOGGER, "WARNING"), self.assertRaises(vcs_broker.WorkspaceError) as caught:
+                broker.proposal_create(dict(self.DRAFT_CREATE))
+        self.assertEqual("DRAFT_NOT_MADE", caught.exception.fields["code"])
+        self.assertIn(vcs_broker.DRAFT_NOT_MADE_OPEN_UNNUMBERED, str(caught.exception))
+        self.assertNotIn("None", str(caught.exception))
+        self.assertNotIn("number", caught.exception.fields)
+
+    def test_only_a_release_the_forge_read_lifts_a_cannot_learned_from_an_opened_proposal(self):
+        broker, recorder = self.broker({"number": 3, "state": "open"}, {"number": 4, "state": "open", "draft": True})
+        forge_class = type(broker.registry.resolve("acme/infra")[0])
+        with mock.patch.dict(os.environ, {vcs_broker.PROPOSAL_DRAFT_ENV: "on"}), \
+                mock.patch.object(forge_class, "reads_draft_support", True), \
+                mock.patch.object(forge_class, "makes_drafts", side_effect=[None, None, False, True]) as asked, \
+                mock.patch.object(vcs_broker.time, "monotonic", return_value=1000.0) as clock:
+            # It could not tell, opened the proposal ready for review, and is remembered as unable.
+            with self.assertLogs(vcs_broker.LOGGER, "WARNING"), self.assertRaises(vcs_broker.WorkspaceError) as caught:
+                broker.proposal_create(dict(self.DRAFT_CREATE))
+            self.assertEqual("DRAFT_NOT_MADE", caught.exception.fields["code"])
+            # Asked again once the memory is old; "cannot tell" and "cannot" both keep it refused.
+            for _ in range(2):
+                clock.return_value += vcs_broker.DRAFT_SUPPORT_MEMORY_SECONDS
+                with self.assertRaises(vcs_broker.WorkspaceError) as caught:
+                    broker.proposal_create(dict(self.DRAFT_CREATE))
+                self.assertEqual("DRAFT_UNSUPPORTED", caught.exception.fields["code"])
+            self.assertEqual(1, len(recorder.calls))
+            # The forge reads its release and says it can.
+            clock.return_value += vcs_broker.DRAFT_SUPPORT_MEMORY_SECONDS
+            with self.assertLogs(vcs_broker.LOGGER, "WARNING"):
+                created = broker.proposal_create(dict(self.DRAFT_CREATE))
+            self.assertIs(created["proposal"]["draft"], True)
+            self.assertEqual(4, asked.call_count)
+
+    def test_draft_mode_asks_the_forge_nothing_for_a_create_the_request_alone_refuses(self):
+        broker, recorder = self.broker()
+        forge_class = type(broker.registry.resolve("acme/infra")[0])
+        with mock.patch.dict(os.environ, {vcs_broker.PROPOSAL_DRAFT_ENV: "on"}), \
+                mock.patch.object(forge_class, "makes_drafts", return_value=False) as asked:
+            with mock.patch.object(broker, "_pinned_base", return_value="gitops-base"):
+                with self.assertRaises(vcs_broker.WorkspaceError) as caught:
+                    broker.proposal_create(dict(self.DRAFT_CREATE))
+            self.assertEqual("TARGET_NOT_BASE", caught.exception.fields["code"])
+            with self.assertRaises(vcs_broker.WorkspaceError) as caught:
+                broker.proposal_create({**self.DRAFT_CREATE, "labels": ["kube-agents:auto-merge"]})
+            self.assertEqual("DRAFT_MODE_AUTOMERGE_OFF", caught.exception.fields["code"])
+            self.assertEqual(0, asked.call_count)
+        self.assertEqual([], recorder.calls)
+
+    def test_draft_mode_says_why_a_draft_was_asked_for_when_the_forge_rejects_the_create(self):
+        rejected = subprocess.CompletedProcess(
+            ["gh"], 1, "", "gh: Validation Failed (HTTP 422)\nDraft pull requests are not supported in this repository.\n"
+        )
+        broker, recorder = self.broker(rejected)
+        with mock.patch.dict(os.environ, {vcs_broker.PROPOSAL_DRAFT_ENV: "on"}):
+            with self.assertRaises(vcs_broker.WorkspaceError) as caught:
+                broker.proposal_create(dict(self.DRAFT_CREATE))
+        self.assertEqual(422, caught.exception.status)
+        self.assertIn(vcs_broker.DRAFT_MODE_REFUSED_NOTE, str(caught.exception))
+        self.assertIn("detail", caught.exception.fields)
+        self.assertEqual(1, len(recorder.calls))
+        # Off, the forge's refusal is as it was.
+        broker, _ = self.broker(rejected)
+        with self.assertRaises(vcs_broker.WorkspaceError) as plain:
+            broker.proposal_create({**self.DRAFT_CREATE, "draft": True})
+        self.assertNotIn(vcs_broker.PROPOSAL_DRAFT_ENV, str(plain.exception))
+
+    QUICK_ACTIONS = ("ready", "draft", "title")
+
+    def test_draft_mode_refuses_text_the_forge_would_run_as_a_ready_or_draft_command(self):
+        # On a forge that runs such a line, each route that carries text to a
+        # proposal, and nothing is sent to the forge.
+        routes = {
+            "proposal-create": lambda broker, body: broker.proposal_create({**self.DRAFT_CREATE, "body": body}),
+            "proposal-update": lambda broker, body: broker.proposal_update(
+                {"repository": "acme/infra", "number": 3, "body": body}),
+            "proposal-comment": lambda broker, body: broker.proposal_comment(
+                {"repository": "acme/infra", "number": 3, "body": body}),
+        }
+        self.assertEqual(set(routes), vcs_broker.DRAFT_TEXT_VERBS)
+        bodies = ("/ready", "/draft", "why\n/ready\nmore", "why\r\n/READY\r\n", "  /Draft  ", "\t/ready\tnow",
+                  "/re\rady", "```\n/ready\n```", "/draft because it is not done", "/title Bump replicas",
+                  "why\n/TITLE no prefix\n", "/title")
+        for route, call in routes.items():
+            for body in bodies:
+                broker, recorder = self.broker()
+                forge_class = type(broker.registry.resolve("acme/infra")[0])
+                with self.subTest(route=route, body=body), \
+                        mock.patch.dict(os.environ, {vcs_broker.PROPOSAL_DRAFT_ENV: "on"}), \
+                        mock.patch.object(forge_class, "draft_quick_actions", self.QUICK_ACTIONS), \
+                        mock.patch.object(forge_class, "makes_drafts") as asked:
+                    with self.assertRaises(vcs_broker.WorkspaceError) as caught:
+                        call(broker, body)
+                    self.assertEqual((403, "DRAFT_MODE_QUICK_ACTION"),
+                                     (caught.exception.status, caught.exception.fields["code"]))
+                    self.assertIn(vcs_broker.PROPOSAL_DRAFT_ENV, str(caught.exception))
+                    self.assertIn("without that line", str(caught.exception))
+                    self.assertEqual(0, asked.call_count)
+                    self.assertEqual([], recorder.calls)
+                    # So the forge is not remembered as one that opens proposals ready for review.
+                    self.assertEqual({}, broker._draft_support)
+
+    def test_the_refusal_names_the_command_as_it_was_written(self):
+        forge = mock.Mock(draft_quick_actions=self.QUICK_ACTIONS)
+        self.assertEqual("/ready", vcs_broker.draft_quick_action(forge, "first\n/ready\n/draft"))
+        self.assertEqual("/DRAFT", vcs_broker.draft_quick_action(forge, "  /DRAFT later"))
+        with self.assertRaises(vcs_broker.WorkspaceError) as caught:
+            vcs_broker.refuse_draft_quick_actions(forge, {"body": "x\n/Ready"})
+        self.assertIn("a line that starts with `/Ready`", str(caught.exception))
+        with self.assertRaises(vcs_broker.WorkspaceError) as caught:
+            vcs_broker.refuse_draft_quick_actions(forge, {"body": "/title New name"})
+        self.assertIn("a line that starts with `/title`", str(caught.exception))
+        self.assertIn("send the new title as the proposal's title", str(caught.exception))
+
+    def test_text_that_only_mentions_a_ready_or_draft_command_is_not_refused(self):
+        forge = mock.Mock(draft_quick_actions=self.QUICK_ACTIONS)
+        for body in ("mark it with /ready when done", "`/ready`", "/ready-check", "/readyz", "/draft/notes.md",
+                     "/drafts", "> /ready", "- /ready", "ready", "/ ready", "", None, 7, "/label ~x", "/titles",
+                     "/title-case the heading", "/title: new", "see /title in the docs"):
+            with self.subTest(body=body):
+                self.assertIsNone(vcs_broker.draft_quick_action(forge, body))
+                vcs_broker.refuse_draft_quick_actions(forge, {"body": body})
+        # The title is not text the forge runs, and no other field is read.
+        vcs_broker.refuse_draft_quick_actions(forge, {"title": "/ready", "body": "why"})
+        vcs_broker.refuse_draft_quick_actions(forge, {"title": "/title x", "body": "why"})
+
+    def test_a_ready_or_draft_line_passes_with_draft_mode_off_and_on_a_forge_that_runs_none(self):
+        node = {"number": 3, "state": "open", "draft": True}
+        comment = {"id": 1, "body": "/ready", "html_url": "https://github.com/acme/infra/pull/3#c1"}
+        for name, environ, actions in (("mode off", {vcs_broker.PROPOSAL_DRAFT_ENV: "off"}, self.QUICK_ACTIONS),
+                                       ("unset", {}, self.QUICK_ACTIONS),
+                                       ("no such command", {vcs_broker.PROPOSAL_DRAFT_ENV: "on"}, ())):
+            broker, recorder = self.broker(node, comment)
+            forge_class = type(broker.registry.resolve("acme/infra")[0])
+            with self.subTest(name), mock.patch.dict(os.environ, environ), \
+                    mock.patch.object(forge_class, "draft_quick_actions", actions):
+                if not environ:
+                    os.environ.pop(vcs_broker.PROPOSAL_DRAFT_ENV, None)
+                broker.proposal_create({**self.DRAFT_CREATE, "body": "why\n/ready", "draft": True})
+                broker.proposal_comment({"repository": "acme/infra", "number": 3, "body": "/ready"})
+                self.assertEqual(2, len(recorder.calls))
+
+    def test_a_forge_declares_no_ready_or_draft_command_unless_it_runs_one(self):
+        self.assertEqual((), providers.Forge.draft_quick_actions)
+        broker, _ = self.broker()
+        self.assertEqual((), broker.registry.resolve("acme/infra")[0].draft_quick_actions)
 
     def test_set_dial_level_refuses_anything_but_a_level(self):
         self._dial()

@@ -29,6 +29,7 @@ _ROOT = pathlib.Path(__file__).resolve().parents[1]
 _EVAL = _ROOT / "hack" / "eval"
 _CI_EVAL = _ROOT / "hack" / "ci-eval-pr.sh"
 _CI_DEPLOY = _ROOT / "hack" / "ci-deploy.sh"
+_BUILTINS = _ROOT / "k8s-operator" / "internal" / "controller" / "platformagent_builtin_schedules.go"
 _LANE = _EVAL / "fleet-audit-lane-cases.txt"
 _PRESUBMIT = _EVAL / "presubmit-cases.txt"
 _NIGHTLY = _EVAL / "nightly-cases.txt"
@@ -282,6 +283,15 @@ class FleetAuditLaneDeployTest(unittest.TestCase):
                     self.assertIn("platformAgent.schedules.overrides[0].suspend=true", helm_sets)
                     self.assertIn("platformAgent.schedules.overrides[1].name=fleet-consistency-drift-canary", helm_sets)
                     self.assertIn("platformAgent.schedules.overrides[1].suspend=true", helm_sets)
+                    # Every built-in canary the operator renders with the profile is
+                    # suspended, read from its table, so a new canary can't be missed.
+                    suspended = {
+                        m.group(2) for m in re.finditer(r"platformAgent\.schedules\.overrides\[(\d+)\]\.name=(\S+)", "\n".join(helm_sets))
+                        if f"platformAgent.schedules.overrides[{m.group(1)}].suspend=true" in helm_sets
+                    }
+                    canaries = set(re.findall(r'CanaryName\s+=\s+"([a-z-]+)"\s*\+\s*builtinCanarySuffix', _BUILTINS.read_text()))
+                    self.assertTrue(canaries)
+                    self.assertEqual({c + "-canary" for c in canaries} - suspended, set())
                 else:
                     self.assertFalse([a for a in env_args if "A2A_AGENT_SCHEDULES" in a])
                     self.assertEqual(helm_sets, [""] if helm_sets else [])

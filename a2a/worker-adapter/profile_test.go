@@ -49,6 +49,17 @@ type fakeDispatcher struct {
 	nc      *nats.Conn
 	accepts chan lib.DispatchAccept
 	leases  chan lib.LeaseRenewal
+	// finals records the state each task's final renewal named.
+	finalsMu sync.Mutex
+	finals   map[string]lib.TaskState
+}
+
+// finalState is the state task's final renewal named, and whether one came.
+func (d *fakeDispatcher) finalState(task string) (lib.TaskState, bool) {
+	d.finalsMu.Lock()
+	defer d.finalsMu.Unlock()
+	s, ok := d.finals[task]
+	return s, ok
 }
 
 func newFakeDispatcher(t *testing.T, url string) *fakeDispatcher {
@@ -58,7 +69,7 @@ func newFakeDispatcher(t *testing.T, url string) *fakeDispatcher {
 		t.Fatal(err)
 	}
 	t.Cleanup(nc.Close)
-	d := &fakeDispatcher{t: t, nc: nc, accepts: make(chan lib.DispatchAccept, 16), leases: make(chan lib.LeaseRenewal, 256)}
+	d := &fakeDispatcher{t: t, nc: nc, accepts: make(chan lib.DispatchAccept, 16), leases: make(chan lib.LeaseRenewal, 256), finals: map[string]lib.TaskState{}}
 	if _, err := nc.Subscribe(lib.DispatchAcceptSubject(pwProfile, pwTier, pwPod), func(m *nats.Msg) {
 		var a lib.DispatchAccept
 		if json.Unmarshal(m.Data, &a) == nil {
@@ -70,6 +81,13 @@ func newFakeDispatcher(t *testing.T, url string) *fakeDispatcher {
 	if _, err := nc.Subscribe(lib.DispatchLeaseSubject(pwProfile, pwTier, pwPod), func(m *nats.Msg) {
 		var r lib.LeaseRenewal
 		if json.Unmarshal(m.Data, &r) == nil {
+			if r.Final {
+				d.finalsMu.Lock()
+				d.finals[r.TaskID] = r.State
+				d.finalsMu.Unlock()
+			} else if r.State != "" {
+				d.t.Errorf("a renewal that is not final named state %q", r.State)
+			}
 			d.leases <- r
 		}
 	}); err != nil {
@@ -296,6 +314,10 @@ printf '{"type":"result","text":"cluster=%s"}\n' "$PROFILE_TASK_CLUSTER"
 	task1 := foldTask(t, testClient(t, url), pwProfile, task)
 	if task1.State != lib.StateCompleted {
 		t.Fatalf("state %q, want completed", task1.State)
+	}
+	// The final renewal names the terminal the worker published.
+	if s, ok := d.finalState(task); !ok || s != lib.StateCompleted {
+		t.Errorf("final renewal named %q (%v), want completed", s, ok)
 	}
 	if got := artifactText(task1, lib.ArtifactResult); got != "cluster=prod-east" {
 		t.Errorf("result %q, want the parameter passed through", got)
