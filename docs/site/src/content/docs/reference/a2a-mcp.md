@@ -47,7 +47,7 @@ The bridge's `KUBE_AGENTS_MCP_STREAM_STEPS` setting (or `--stream-steps`) overri
 
 A step's gateway notices also carry what the gateway has since written about the turn's tasks. When the status line of a turn addressed to a profile opens with ⏳ or ⚠️, it shows once in the gateway's own words. That covers the hold notice, the at-limit notice and the line closed at the first-event grace. A later gateway notice that names one of the turn's tasks, such as the never-started notice, shows once too.
 
-A plain `get` of such a task that is still waiting adds its line, quoted, on every call. A streamed `get` shows it on its steps, once per edit. A `get` of a task with nothing on its stream yet, streamed or not, answers in plain text with the line quoted on every call. Its header says **queued** for a ⏳ line and **not started** for a ⚠️ one. A working or done line repeats the steps and isn't shown.
+A plain `get` of such a task that is still waiting adds its line, quoted, on every call. A plain `get` of a task with nothing on its stream yet answers in plain text with the line quoted. Its header says **queued** for a ⏳ line and **not started** for a ⚠️ one. A streamed `get` of a task whose turn was sent streamed answers with a step, which carries the line once per edit. A streamed `get` of any other task with nothing on its stream answers as a plain `get` does. A working or done line repeats the steps and isn't shown.
 
 A delegated profile task's line is kept too, and a `get` of that task shows it the same way; the turn's steps don't, since the turn doesn't follow a profile child.
 

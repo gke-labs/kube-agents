@@ -2235,6 +2235,14 @@ RUN /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_state_db_sync
 # with any of them; it rides in this group only for the layer budget below.
 # See the module docstring in deploy/docker/patches/kanban_comment_status.py.
 #
+# kanban_list's reply carries `total`, the cards matching its filters, and
+# `by_status` with no status filter, ahead of `tasks`. Upstream's `count` is
+# the page (200 rows at most), so a large board's count was unreadable, and a
+# full page spills to a file the front door has no tool to open (#9361). Own
+# COUNT with list_tasks' WHERE, on the handler's connection; order-independent
+# w.r.t. the other kanban_tools.py patches. See
+# deploy/docker/patches/kanban_list_total.py.
+#
 # Hotfix: the notifier delivered at-MOST-once. `claim_unseen_events_for_sub`
 # committed the subscription's cursor (now in `_Collector._claim_for_sub`,
 # gateway/kanban_watchers_notifier.py) and only then, in `deliver()`, tried to
@@ -2478,6 +2486,9 @@ COPY deploy/docker/patches/kanban_wake_nudge.py \
      deploy/docker/patches/kanban_comment_status.py \
      deploy/docker/patches/apply_kanban_comment_status.py \
      deploy/docker/patches/verify_kanban_comment_status.py \
+     deploy/docker/patches/kanban_list_total.py \
+     deploy/docker/patches/apply_kanban_list_total.py \
+     deploy/docker/patches/verify_kanban_list_total.py \
      deploy/docker/patches/kanban_notify_delivery.py \
      deploy/docker/patches/apply_kanban_notify_delivery.py \
      deploy/docker/patches/verify_kanban_notify_delivery.py \
@@ -2549,6 +2560,7 @@ COPY deploy/docker/patches/kanban_wake_nudge.py \
 RUN install -m 0644 /tmp/latency-patches/kanban_wake_nudge.py /opt/hermes/hermes_cli/kanban_wake_nudge.py && \
     cp /tmp/latency-patches/kanban_auto_subscribe.py /opt/hermes/tools/kanban_auto_subscribe.py && \
     cp /tmp/latency-patches/kanban_comment_status.py /opt/hermes/tools/kanban_comment_status.py && \
+    cp /tmp/latency-patches/kanban_list_total.py /opt/hermes/tools/kanban_list_total.py && \
     cp /tmp/latency-patches/kanban_notify_delivery.py /opt/hermes/gateway/kanban_notify_delivery.py && \
     cp /tmp/latency-patches/kanban_chat_notify.py /opt/hermes/gateway/kanban_chat_notify.py && \
     cp /tmp/latency-patches/kanban_event_routing.py /opt/hermes/tools/kanban_event_routing.py && \
@@ -2574,6 +2586,10 @@ RUN install -m 0644 /tmp/latency-patches/kanban_wake_nudge.py /opt/hermes/hermes
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/apply_kanban_comment_status.py /opt/hermes && \
     grep -qF '**_comment_delivery_fields(kb, conn, tid)' /opt/hermes/tools/kanban_tools.py && \
     grep -q "from tools.kanban_comment_status import" /opt/hermes/tools/kanban_tools.py && \
+    /opt/hermes/.venv/bin/python3 /tmp/latency-patches/apply_kanban_list_total.py /opt/hermes && \
+    grep -qF '**_kanban_list_totals(' /opt/hermes/tools/kanban_tools.py && \
+    grep -q "from tools.kanban_list_total import" /opt/hermes/tools/kanban_tools.py && \
+    grep -qF 'read `total`.' /opt/hermes/tools/kanban_tools_schemas.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/apply_kanban_event_routing.py /opt/hermes && \
     grep -qF 'platform, chat_id, thread_id = _kanban_event_route(' /opt/hermes/tools/kanban_tools.py && \
     grep -q "from tools.kanban_event_routing import" /opt/hermes/tools/kanban_tools.py && \
@@ -2659,6 +2675,7 @@ RUN install -m 0644 /tmp/latency-patches/kanban_wake_nudge.py /opt/hermes/hermes
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_wake_nudge.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_auto_subscribe.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_comment_status.py && \
+    /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_list_total.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_notify_delivery.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_chat_notify.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_event_routing.py && \
@@ -3634,8 +3651,10 @@ ENV PYTHONUNBUFFERED=1 \
 # prove, the second for `gcloud storage`. Only gsutil's tree is touched:
 # elsewhere in the SDK a directory named `test` is a command group
 # (`gcloud firebase test`). What goes is each directory and file that carries
-# a test name. A vendored library's single module named `test.py` (chardet,
-# crcmod, fasteners) stays, because no name here is `test.py`.
+# a test name, plus vendored `requirements*.txt` manifests that scanners report
+# against unused legacy pins (`boto` `requests`/`rsa`, `pyasn1-modules`). A
+# vendored library's single module named `test.py` (chardet, crcmod, fasteners)
+# stays, because no name here is `test.py`.
 ARG GCLOUD_VERSION=595.0.0
 ARG KUBECTL_VERSION=1.36.8
 ARG KUBECTL_SHA256_AMD64=ce77dd448bc306a1dee7b5913fa805b2dd1d6039340b8032b17be1b1c0c79f4d
@@ -3700,7 +3719,7 @@ RUN : "Debian packages as the archive has them, layer rebuilt when DEBIAN_SNAPSH
     GSUTIL=/usr/lib/google-cloud-sdk/platform/gsutil && \
     test -f "${GSUTIL}/gslib/commands/test.py" && test -d "${GSUTIL}/gslib/tests" && \
     find "${GSUTIL}" -type d \( -name tests -o -name test -o -name tests_async -o -name system_tests -o -name testdata \) -prune -exec rm -rf {} + && \
-    find "${GSUTIL}" -type f \( -name 'test_*.py' -o -name '*_test.py' -o -name conftest.py -o -name 'test_*.pyc' -o -name '*_test.*.pyc' \) -delete && \
+    find "${GSUTIL}" -type f \( -name 'test_*.py' -o -name '*_test.py' -o -name conftest.py -o -name 'test_*.pyc' -o -name '*_test.*.pyc' -o -name 'requirements*.txt' \) -delete && \
     rm -f "${GSUTIL}/gslib/commands/test.py" "${GSUTIL}"/gslib/commands/__pycache__/test.*.pyc && \
     scratch="$(mktemp -d)" && \
     HOME="${scratch}" CLOUDSDK_CONFIG="${scratch}/gcloud" gsutil version -l >/dev/null && \
@@ -3901,11 +3920,11 @@ COPY --chown=root:root --chmod=0755 \
      deploy/shared/terminal_env_pin.py \
      /opt/defaults/scripts/
 
-# No lockfile ships, and no test of this repository or of gsutil, as in the
-# agent image (the comment above hermes-cleaned says why). .dockerignore keeps
-# this repository's tests out of the COPY above, and proxy-tools removes
-# gsutil's; this fails the build if either is back. It writes nothing, so the
-# layer is empty. The lockfile search is the whole filesystem. The test
+# No lockfile ships, and no test of this repository or test/`requirements*.txt`
+# of gsutil, as in the agent image (the comment above hermes-cleaned says why).
+# .dockerignore keeps this repository's tests out of the COPY above, and
+# proxy-tools removes gsutil's tests and vendored `requirements*.txt`; this
+# fails the build if any are back. It writes nothing, so the layer is empty. The lockfile search is the whole filesystem. The test
 # searches are the two trees, each with its own names, because a `test`
 # directory elsewhere in the SDK or in the interpreter is not a test, and a
 # `testdata` directory under /opt/defaults holds this repository's fixtures,
@@ -3914,8 +3933,8 @@ RUN leftover="$(find / -xdev \( -name uv.lock -o -name package-lock.json -o -nam
     { test -z "${leftover}" || { echo "a lockfile is in the image: ${leftover}" >&2; exit 1; }; } && \
     leftover="$(find /opt/defaults \( -type d \( -name tests -o -name __tests__ \) -o -type f \( -name 'test_*.py' -o -name conftest.py \) \) -print | head -n 5)" && \
     { test -z "${leftover}" || { echo "a test of this repository is in the image: ${leftover}" >&2; exit 1; }; } && \
-    leftover="$(find /usr/lib/google-cloud-sdk/platform/gsutil \( -type d \( -name tests -o -name test -o -name testdata -o -name tests_async -o -name system_tests \) -o -type f \( -name 'test_*.py' -o -name '*_test.py' -o -name conftest.py \) \) -print | head -n 5)" && \
-    { test -z "${leftover}" || { echo "a test of gsutil is in the image: ${leftover}" >&2; exit 1; }; } && \
+    leftover="$(find /usr/lib/google-cloud-sdk/platform/gsutil \( -type d \( -name tests -o -name test -o -name testdata -o -name tests_async -o -name system_tests \) -o -type f \( -name 'test_*.py' -o -name '*_test.py' -o -name conftest.py -o -name 'requirements*.txt' \) \) -print | head -n 5)" && \
+    { test -z "${leftover}" || { echo "a test or requirements file of gsutil is in the image: ${leftover}" >&2; exit 1; }; } && \
     test ! -e /usr/lib/google-cloud-sdk/platform/gsutil/gslib/commands/test.py
 
 USER 10000:10000
