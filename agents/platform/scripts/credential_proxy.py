@@ -985,7 +985,7 @@ API_RELAY_STRIPPED_QUERY_KEYS = frozenset({
     "key", "access_token", "oauth_token", "bearer_token",
     "$key", "$access_token", "$oauth_token", "$bearer_token",
 })
-# The strip reads a key as the profile check reads one
+# The strip reads a key as the profile check reads one for its list of names
 # (profile_api_relay_refusal): by api_relay_query_key, in any letter case, and
 # after `;` as after `&`. It is not verified that a Google front end reads a
 # key in each of these forms and spellings; the strip holds in each case.
@@ -3396,13 +3396,34 @@ PROFILE_API_RELAY_UNFILTERED = (
 # project field in its two spellings) and the quota project. They are held
 # in lower case, and a key is compared in lower case: no read of
 # PROFILE_API_RELAY_RULES needs one of them in its query in any letter case.
-PROFILE_API_RELAY_REFUSED_QUERY_KEYS = frozenset({
-    "name", "parent", "projectid", "project_id", "userproject", "user_project", "$userproject",
-})
+# Each key is held bare and with a leading `$`, as
+# API_RELAY_STRIPPED_QUERY_KEYS holds its keys.
+PROFILE_API_RELAY_REFUSED_QUERY_KEY_NAMES = (
+    "name", "parent", "projectid", "project_id", "userproject", "user_project",
+)
+PROFILE_API_RELAY_REFUSED_QUERY_KEYS = frozenset(
+    spelling
+    for key in PROFILE_API_RELAY_REFUSED_QUERY_KEY_NAMES
+    for spelling in (key, f"${key}")
+)
 PROFILE_API_RELAY_QUERY_KEY = (
     "this Cloud API read has a query key that can name another project (one of "
-    + ", ".join(sorted(PROFILE_API_RELAY_REFUSED_QUERY_KEYS))
-    + ", in any letter case), so a profile caller doesn't get it"
+    + ", ".join(sorted(PROFILE_API_RELAY_REFUSED_QUERY_KEY_NAMES))
+    + ", bare or with a leading $, in any letter case), so a profile caller doesn't get it"
+)
+# The form of a query key of a profile caller's read, as decoded once: one or
+# more ASCII letters, ASCII digits and `_`, `.`, `$`, `[`, `]`, `-`. Each key
+# that a caller in this repository sends on a read of PROFILE_API_RELAY_RULES
+# has this form (`interval.endTime`, `aggregation.groupByFields`,
+# `pageToken`). A key in another form is refused, also the empty key of a
+# piece that has text; a byte order mark is not in the form. The check splits
+# a query at `&` and at `;` (PROFILE_API_RELAY_QUERY_SEPARATORS), so the text
+# behind a raw `;` in a value is a key.
+PROFILE_API_RELAY_QUERY_KEY_FORM = re.compile(r"[A-Za-z0-9_.$\[\]-]+")
+PROFILE_API_RELAY_QUERY_KEY_FORM_REFUSED = (
+    "this Cloud API read has a query key in a form that a profile caller doesn't get: for a profile"
+    " caller a key is one or more ASCII letters, digits and the characters _ . $ [ ] -, and a raw ;"
+    " separates keys as & does"
 )
 # A query is split at `&` and at `;` for this check: a front end that takes
 # `;` as a separator must not see a key that the check did not see.
@@ -3467,7 +3488,8 @@ def profile_api_relay_refusal(
     caller has a task credential with a target (a report credential has none);
     the task names its project by ID; the query has no key of
     PROFILE_API_RELAY_REFUSED_QUERY_KEYS (api_relay_query_key reads a key, as
-    for the keys that the relay strips); the read names its project by ID; the
+    for the keys that the relay strips), and each key, decoded once, has the
+    form of PROFILE_API_RELAY_QUERY_KEY_FORM; the read names its project by ID; the
     project is the task's project; the task's target is not excluded or held,
     as on the exec route; and a Monitoring or Trace read, for which the broker
     has no filter that leaves an excluded cluster out, is refused while the
@@ -3489,6 +3511,9 @@ def profile_api_relay_refusal(
     for pair in PROFILE_API_RELAY_QUERY_SEPARATORS.split(query):
         if api_relay_query_key(pair).lower() in PROFILE_API_RELAY_REFUSED_QUERY_KEYS:
             return task_confinement.RULE_TASK_TARGET, PROFILE_API_RELAY_QUERY_KEY
+        # An empty piece has no key. Each other piece has a key of the form.
+        if pair and not PROFILE_API_RELAY_QUERY_KEY_FORM.fullmatch(api_relay_decoded_query_key(pair)):
+            return task_confinement.RULE_TASK_TARGET, PROFILE_API_RELAY_QUERY_KEY_FORM_REFUSED
     project = profile_api_relay_project(rule_id, path, resource)
     if project is None:
         return task_confinement.RULE_TASK_TARGET, PROFILE_API_RELAY_NO_PROJECT
@@ -18605,11 +18630,16 @@ def api_relay_audit_subcommand(host: str, universe_domain: str) -> str:
     return LABEL_OTHER
 
 
+def api_relay_decoded_query_key(pair: str) -> str:
+    """The key of one `key=value` pair of a relayed query, decoded once."""
+    return urllib.parse.unquote_plus(pair.partition("=")[0])
+
+
 def api_relay_query_key(pair: str) -> str:
     """The key of one `key=value` pair of a relayed query, as the strip, the
-    `fields` step and the profile check read it: decoded once, with leading
-    byte order marks removed."""
-    return urllib.parse.unquote_plus(pair.partition("=")[0]).lstrip(API_RELAY_QUERY_KEY_BOM)
+    `fields` step and the list of names of the profile check read it: decoded
+    once, with leading byte order marks removed."""
+    return api_relay_decoded_query_key(pair).lstrip(API_RELAY_QUERY_KEY_BOM)
 
 
 def _strip_query_keys(query: str, keys: frozenset[str]) -> str:
@@ -18635,7 +18665,7 @@ def strip_credential_query_keys(query: str) -> str:
     stays is forwarded byte-for-byte: the filter grammar is Google's to
     validate, and a re-encoding here would be a second opinion about it.
 
-    A key is read as the profile check reads one (profile_api_relay_refusal):
+    A key is read as the profile check reads one for its list of names (profile_api_relay_refusal):
     by api_relay_query_key, in any letter case, and after `;` as after `&`.
     Each piece whose key is stripped goes, and no other piece: the other
     pieces of its `&` pair keep their `;`. So a value that holds a raw `;`

@@ -2034,6 +2034,24 @@ MUTATIONS: list[Mutation] = [
         "binds, or the quota project, is a second place for another project",
     ),
     Mutation(
+        "A3-profile-relay-admits-a-key-in-another-form",
+        "agents/platform/scripts/credential_proxy.py",
+        ('        if pair and not PROFILE_API_RELAY_QUERY_KEY_FORM.fullmatch(api_relay_decoded_query_key(pair)):\n',
+         '        if False:\n'),
+        "test_A3_a_profile_relay_read_has_no_query_key_that_names_another_project",
+        "skip the form of a query key, so the profile check holds a key to "
+        "its list of names alone",
+    ),
+    Mutation(
+        "A3-profile-relay-holds-no-dollar-spelling",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    for spelling in (key, f"${key}")\n',
+         '    for spelling in (key,)\n'),
+        "test_A3_a_profile_relay_read_has_no_query_key_that_names_another_project",
+        "hold each key of the profile check bare only, so the check reads "
+        "one of the two spellings of a key",
+    ),
+    Mutation(
         "A3-profile-relay-accepts-a-project-number",
         "agents/platform/scripts/credential_proxy.py",
         ('    if scope_exclude.PROJECT_NUMBER.fullmatch(project):\n',
@@ -2103,8 +2121,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-relay-key-reader-keeps-leading-byte-order-marks",
         "agents/platform/scripts/credential_proxy.py",
-        ('    return urllib.parse.unquote_plus(pair.partition("=")[0]).lstrip(API_RELAY_QUERY_KEY_BOM)\n',
-         '    return urllib.parse.unquote_plus(pair.partition("=")[0])\n'),
+        ('    return api_relay_decoded_query_key(pair).lstrip(API_RELAY_QUERY_KEY_BOM)\n',
+         '    return api_relay_decoded_query_key(pair)\n'),
         "test_A3_the_relay_strip_reads_a_credential_key_in_each_form_the_profile_check_reads",
         "leave leading byte order marks on a query key, so the reader gives "
         "the key with its marks",

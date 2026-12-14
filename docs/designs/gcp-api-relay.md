@@ -126,7 +126,7 @@ it saw must be what is forwarded; the query check is also what keeps a byte`http
    response class: `key`, `access_token`, `oauth_token` and its deprecated spelling
    `bearer_token`, each bare and with a leading `$`. A key is read by `api_relay_query_key`
    (decoded once, with leading byte order marks removed), in any letter case, and after `;` as
-   after `&`, as `profile_api_relay_refusal` reads a key for a profile caller
+   after `&`, as `profile_api_relay_refusal` reads a key for its list of names
    ([the broker surface of a profile](profile-broker-surface.md)); it is not verified that a
    Google front end reads a key in each of these forms and spellings, and the strip
    holds in each case. Each piece whose key is one of these goes, and no other piece. So

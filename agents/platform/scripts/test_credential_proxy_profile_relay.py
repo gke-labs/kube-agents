@@ -30,6 +30,7 @@ import io
 import json
 import logging
 import os
+import string
 import tempfile
 import threading
 import types
@@ -268,7 +269,11 @@ class ProfileApiRelayRefusalTest(unittest.TestCase):
     def test_a_query_key_that_can_name_another_project_is_refused(self):
         refused = (task_confinement.RULE_TASK_TARGET, credential_proxy.PROFILE_API_RELAY_QUERY_KEY)
         for rule_id, (_, path) in get_paths(TARGET.project).items():
-            for key in ("name", "parent", "projectId", "project_id", "userProject", "user_project", "$userProject"):
+            for key in (
+                "name", "parent", "projectId", "project_id", "userProject", "user_project",
+                # Each key is held bare and with a leading `$`.
+                "$name", "$parent", "$projectId", "$project_id", "$userProject", "$user_project",
+            ):
                 for query in (
                     f"{key}=projects/{OTHER_PROJECT}", f"pageSize=5&{key}={OTHER_PROJECT}", f"{key}={OTHER_PROJECT}&view=FULL",
                     key, f"&&{key}=", f"pageSize=5;{key}={OTHER_PROJECT}", f"{key.upper()}={OTHER_PROJECT}",
@@ -287,17 +292,55 @@ class ProfileApiRelayRefusalTest(unittest.TestCase):
             "", "filter=metric.type%3D%22a%22&interval.endTime=2026-01-01T00%3A00%3A00Z&pageSize=5",
             # A value or a longer key that holds a refused word is not that key.
             "filter=name%3Dparent", "displayName=a&names=b&parentId=c&view=FULL", "query=up%7Bname%3D%22a%22%7D",
-            # A byte order mark in front of another key.
-            "%EF%BB%BFdisplayName=a&%EF%BB%BFnames=b",
+            # Each character of the form, also under an escape, and a key with no value.
+            "interval.endTime=2026-01-01T00%3A00%3A00Z&aggregation.groupByFields=a&$alt=json&%24.xgafv=2",
+            "match[]=up&match%5B%5D=up&page-size=5&page_token=a&prettyPrint",
+            # An empty piece has no key.
+            "pageSize=5&&view=FULL", "pageSize=5&", ";pageSize=5;",
         )
         for rule_id, (_, path) in get_paths(TARGET.project).items():
             for query in queries:
                 with self.subTest(rule=rule_id, query=query):
                     self.assertIsNone(self.refusal(rule_id, path, query=query))
 
+    def test_a_query_key_in_another_form_is_refused(self):
+        refused = (task_confinement.RULE_TASK_TARGET, credential_proxy.PROFILE_API_RELAY_QUERY_KEY_FORM_REFUSED)
+        queries = (
+            # A byte that is no UTF-8 text, a NUL, a space, a `+`, a zero width character.
+            "name%FF=projects/x", "%FFname=projects/x", "name%00=projects/x", "%00name=projects/x",
+            "%20name=projects/x", "name%20=projects/x", "+name=projects/x", "name+=projects/x",
+            "%E2%80%8Bname=projects/x", "name%E2%80%8B=projects/x", "na%E2%80%8Bme=projects/x",
+            # The same for a key that is not in the list.
+            "page%20Size=5", "pageSize%00=5", "view%E2%80%8B=FULL", "pageSize=5&filter%FF=a", "pageSize=5;+view=FULL",
+            # A byte order mark is not in the form: in front of a key that is not in the list, inside and behind a key.
+            "%EF%BB%BFdisplayName=a", "displayName=a&%EF%BB%BFnames=b", "na%EF%BB%BFme=projects/x",
+            "name%EF%BB%BF=projects/x",
+            # Other characters, a second encode, and a piece with a value and no key.
+            "page%2FSize=5", "page%3ASize=5", "page%2CSize=5", "page%7ESize=5", "%25EF%25BB%25BFname=projects/x",
+            "n%2561me=projects/x", "=projects/x", "pageSize=5&=a", "%3Dname=projects/x", "%C3%B1ame=projects/x",
+            # A raw `;` separates keys, so the text behind one in a value is a key.
+            "filter=a;b%20c", "filter=a;b%20c=d&pageSize=5",
+        )
+        for rule_id, (_, path) in get_paths(TARGET.project).items():
+            for query in queries:
+                with self.subTest(rule=rule_id, query=query):
+                    self.assertEqual(refused, self.refusal(rule_id, path, query=query))
+
+    def test_the_form_has_each_character_of_its_set_and_no_other(self):
+        form = credential_proxy.PROFILE_API_RELAY_QUERY_KEY_FORM
+        admitted = {chr(code) for code in range(0x250) if form.fullmatch(chr(code))}
+        self.assertEqual(set(string.ascii_letters + string.digits + "_.$[]-"), admitted)
+        for key in ("", "a b", "a\nb", "ab\n", "\ufeffab", "ab\u200b"):
+            with self.subTest(key=key):
+                self.assertIsNone(form.fullmatch(key))
+
     def test_the_message_names_each_refused_key(self):
-        for key in credential_proxy.PROFILE_API_RELAY_REFUSED_QUERY_KEYS:
-            self.assertIn(key, credential_proxy.PROFILE_API_RELAY_QUERY_KEY)
+        self.assertEqual(
+            {spelling for key in credential_proxy.PROFILE_API_RELAY_REFUSED_QUERY_KEY_NAMES for spelling in (key, f"${key}")},
+            set(credential_proxy.PROFILE_API_RELAY_REFUSED_QUERY_KEYS),
+        )
+        names = ", ".join(sorted(credential_proxy.PROFILE_API_RELAY_REFUSED_QUERY_KEY_NAMES))
+        self.assertIn(f"(one of {names}, bare or with a leading $,", credential_proxy.PROFILE_API_RELAY_QUERY_KEY)
 
     def test_the_check_and_the_strip_list_read_a_key_the_same_way(self):
         # A key that the strip list sees under an escape is a key for the check too.
@@ -317,8 +360,9 @@ class ProfileApiRelayRefusalTest(unittest.TestCase):
             workload="system:serviceaccount:ns:other", role=credential_proxy.CALLER_ROLE_SHELL,
         )
         for rule_id, (_, path) in get_paths(OTHER_PROJECT).items():
-            with self.subTest(rule=rule_id):
-                self.assertIsNone(self.refusal(rule_id, path, principal=principal, query="name=projects/x"))
+            for query in ("name=projects/x", "$name=projects/x", "page%20Size=5", "=a"):
+                with self.subTest(rule=rule_id, query=query):
+                    self.assertIsNone(self.refusal(rule_id, path, principal=principal, query=query))
 
     def test_a_read_whose_project_the_broker_cannot_read_is_refused(self):
         for resource in (None, "", "folders/123", "projects/", "projects"):
@@ -713,6 +757,10 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
                     self.get("gcp.api.monitoring.timeseries-list", query=query), task_confinement.RULE_TASK_TARGET,
                     credential_proxy.PROFILE_API_RELAY_QUERY_KEY,
                 )
+        self.assert_refused(
+            self.get("gcp.api.monitoring.timeseries-list", query="pageSize=5&page%20Size=5"),
+            task_confinement.RULE_TASK_TARGET, credential_proxy.PROFILE_API_RELAY_QUERY_KEY_FORM_REFUSED,
+        )
         # The keys of the read itself are forwarded as the caller wrote them.
         status, body = self.get("gcp.api.monitoring.timeseries-list", query="pageSize=5")
         self.assertEqual(200, status, body)
