@@ -2178,6 +2178,10 @@
       .wb-filter-pill.zero {
         opacity: 0.55;
       }
+      .wb-filter-pill.stage-blocked {
+        border-color: #d93025;
+        color: #c5221f;
+      }
       .alerts-workbench {
         display: grid;
         grid-template-columns: minmax(300px, 39%) minmax(0, 1fr);
@@ -5900,6 +5904,7 @@
         merged_verifying: { text: "Verifying Deploy", cls: "active" },
         verified_deployed: { text: "Verified Deployed", cls: "pr" },
         deploy_failed: { text: "Deploy Failed", cls: "blocked" },
+        awaiting_approval: { text: "Needs Fix PR", cls: "active" },
         blocked: { text: "Blocked", cls: "blocked" },
         no_fix_needed: { text: "Diagnosed", cls: "done" },
       };
@@ -5913,6 +5918,7 @@
       };
 
       const WB_STALE_ACTIVE_SECONDS = 7200;
+      const wbSendingPosts = new Set();
 
       function cleanPreviewText(raw) {
         return String(raw || "")
@@ -5980,6 +5986,7 @@
         )
           return "active";
         if (st === "pr_ready") return "pr_ready";
+        if (st === "awaiting_approval") return "needs_fix";
         if (st === "blocked" || st === "deploy_failed") return "blocked";
         return "settled";
       }
@@ -6023,6 +6030,10 @@
           states[3] = "done";
           states[4] = "done";
           states[5] = "blocked";
+        } else if (stage === "awaiting_approval") {
+          states[1] = "done";
+          states[2] = "done";
+          states[3] = "active";
         } else if (stage === "blocked") {
           states[1] = "done";
           states[2] = post.summary && post.summary.has_diagnosis ? "done" : "blocked";
@@ -6045,8 +6056,8 @@
           "Route",
           "Diagnose",
           "Auto-PR",
-          hasPR ? "Merge PR" : "No PR",
-          hasPR ? "Verified" : "Complete",
+          hasPR || stage === "awaiting_approval" ? "Merge PR" : "No PR",
+          hasPR || stage === "awaiting_approval" ? "Verified" : "Complete",
         ];
         return `<div class="wb-stepper" aria-label="Incident pipeline">${labels
           .map((lbl, idx) => {
@@ -6081,6 +6092,21 @@
             pill: "Stale",
             title: "Alert triage went stale",
             sub: clean || "No update received for over 2 hours.",
+          };
+        }
+        const replies = (p && p.summary && typeof p.summary.replies === "number") ? p.summary.replies : -1;
+        if (/invalid tool call/i.test(clean)) {
+          return {
+            pill: "Tool error",
+            title: "Model hit a tool-call error",
+            sub: clean,
+          };
+        }
+        if (replies === 0 && !clean) {
+          return {
+            pill: "No reply",
+            title: "No agent response recorded",
+            sub: "The alert turn was sent to the planning model but received no reply (likely dropped during a gateway restart or burst). Use Retry triage below.",
           };
         }
         if (/pull request|gitops|repository|\bpr\b/i.test(clean)) {
@@ -6164,9 +6190,13 @@
           const active = (post.summary && post.summary.active_work) || {};
           return `<div class="wb-pr-hero running"><div class="wb-pr-hero-text"><div class="wb-pr-hero-title">${stage === "routing" ? "Routing alert to cluster specialist&hellip;" : "Cluster specialist diagnosing workload&hellip;"}</div><div class="wb-pr-hero-sub">${escapeHtml(active.assignee || "Cluster agent")} — if a manifest fix is needed, a GitOps PR opens automatically next</div></div></div>`;
         }
+        const sendBusy = !!(inflight[post.id] || wbSendingPosts.has(post.id));
+        if (stage === "awaiting_approval") {
+          return `<div class="wb-pr-hero running"><div class="wb-pr-hero-text"><div class="wb-pr-hero-title">Fix proposed &mdash; ready to open GitOps PR</div><div class="wb-pr-hero-sub">Diagnosis proposed a GitOps change and is waiting for authorization to open a Pull Request.</div></div><div class="wb-pr-hero-actions"><button type="button" class="wb-btn primary" data-wb-send-post="${escapeHtml(post.id)}" data-wb-send-text="apply"${sendBusy ? " disabled" : ""}>${sendBusy ? "Opening Fix PR…" : "Open Fix PR (apply)"}</button></div></div>`;
+        }
         if (stage === "blocked") {
           const blk = classifyBlockedAlert(post);
-          return `<div class="wb-pr-hero blocked"><div class="wb-pr-hero-text"><div class="wb-pr-hero-title">${escapeHtml(blk.title)}</div><div class="wb-pr-hero-sub">${escapeHtml(blk.sub)}</div></div></div>`;
+          return `<div class="wb-pr-hero blocked"><div class="wb-pr-hero-text"><div class="wb-pr-hero-title">${escapeHtml(blk.title)}</div><div class="wb-pr-hero-sub">${escapeHtml(blk.sub)}</div></div><div class="wb-pr-hero-actions"><button type="button" class="wb-btn" data-wb-send-post="${escapeHtml(post.id)}" data-wb-send-text="Please retry triaging this alert and open a GitOps PR if a manifest fix is needed."${sendBusy ? " disabled" : ""}>${sendBusy ? "Retrying…" : "Retry triage"}</button></div></div>`;
         }
         return `<div class="wb-pr-hero neutral"><div class="wb-pr-hero-text"><div class="wb-pr-hero-title">Diagnosis complete &middot; no PR opened</div><div class="wb-pr-hero-sub">Triaged without a GitOps PR (or self-healed).</div></div></div>`;
       }
@@ -6260,6 +6290,8 @@
           alertsTraceExpanded,
           [...feedNew],
           [...pinnedIds],
+          [...wbSendingPosts],
+          Object.keys(inflight).filter((k) => inflight[k]),
           channelErrors.alerts || "",
           allPosts.map((p) => [p.id, p.message_count, p.last_active, p.summary]),
           allPosts.length === 0 ? lastScope : null,
@@ -6280,7 +6312,7 @@
           return;
         }
 
-        const counts = { active: 0, pr_ready: 0, blocked: 0, settled: 0 };
+        const counts = { active: 0, pr_ready: 0, needs_fix: 0, blocked: 0, settled: 0 };
         let liveTickerPost = null;
         allPosts.forEach((p) => {
           const b = alertActionBucketOf(p);
@@ -6292,18 +6324,21 @@
           ["all", `All (${allPosts.length})`, allPosts.length],
           ["active", `● Active (${counts.active})`, counts.active],
           ["pr_ready", `PR Ready (${counts.pr_ready})`, counts.pr_ready],
-          ["blocked", `Blocked (${counts.blocked})`, counts.blocked],
+          ["needs_fix", `Needs Fix PR (${counts.needs_fix})`, counts.needs_fix],
+          ["blocked", `${counts.blocked > 0 ? "⚠ " : ""}Blocked (${counts.blocked})`, counts.blocked],
           ["settled", `Settled (${counts.settled})`, counts.settled],
         ]
           .map(
             ([key, label, n]) =>
-              `<button type="button" class="wb-filter-pill${n === 0 && key !== "all" ? " zero" : ""}${alertsFilter === key ? " active" : ""}" data-wb-filter="${key}">${escapeHtml(label)}</button>`,
+              `<button type="button" class="wb-filter-pill${n === 0 && key !== "all" ? " zero" : ""}${key === "blocked" && n > 0 ? " stage-blocked" : ""}${alertsFilter === key ? " active" : ""}" data-wb-filter="${key}">${escapeHtml(label)}</button>`,
           )
           .join("");
 
         const tickerHtml = liveTickerPost
           ? `<span class="pulse-active-ticker" title="${escapeHtml(postSubject(liveTickerPost))}"><span class="live-dot"></span><span class="pulse-ticker-text">Working: ${escapeHtml(postSubject(liveTickerPost))}</span></span>`
-          : "";
+          : counts.blocked > 0
+            ? `<button type="button" class="wb-btn" style="border-color:var(--err,#d93025);color:var(--err,#d93025);padding:3px 9px;font-size:12px;" data-wb-filter="blocked">&#9888; ${counts.blocked} timed out / blocked</button>`
+            : "";
 
         toolbar.hidden = false;
         toolbar.innerHTML = `
@@ -6326,7 +6361,7 @@
 
         let selectedPost = filtered.find((p) => p.id === alertsSelectedId);
         if (!selectedPost && filtered.length > 0) {
-          for (const bucket of ["active", "pr_ready", "blocked", "settled"]) {
+          for (const bucket of ["active", "pr_ready", "needs_fix", "blocked", "settled"]) {
             selectedPost = filtered.find((p) => alertActionBucketOf(p) === bucket);
             if (selectedPost) break;
           }
@@ -6338,6 +6373,7 @@
         [
           ["active", "In Progress"],
           ["pr_ready", "PR Ready to Review"],
+          ["needs_fix", "Needs Fix PR"],
           ["blocked", "Timed out or blocked"],
           ["settled", "Diagnosed & Complete"],
         ].forEach(([key, label]) => {
@@ -6378,7 +6414,12 @@
                       : prs.length > 0
                         ? `<span class="wb-stage-pill pr">${prs[0].kind === "MR" ? `MR !${escapeHtml(prs[0].number)}` : `PR #${escapeHtml(prs[0].number)}`}</span>`
                         : `<span class="wb-stage-pill ${stInfo.cls}">${escapeHtml(stInfo.text)}</span>`;
-                  return `<button type="button" class="wb-row${p.id === alertsSelectedId ? " selected" : ""}${isUnread ? " unread" : ""}${stageCls}" data-wb-select="${escapeHtml(p.id)}"><div class="wb-row-top"><span class="wb-row-title">${escapeHtml(postSubject(p) || p.title || p.id)}${newBadge}</span><span class="wb-row-age">${escapeHtml(relativeTime(p.last_active || p.started_at))}</span></div><div class="wb-row-sub">${escapeHtml(cleanPreviewText(p.summary && p.summary.latest) || "Triaging…")}</div><div class="wb-row-foot">${pill}</div></button>`;
+                  const previewText =
+                    cleanPreviewText(p.summary && p.summary.latest) ||
+                    (stage === "blocked"
+                      ? classifyBlockedAlert(p).title
+                      : "Triaging…");
+                  return `<button type="button" class="wb-row${p.id === alertsSelectedId ? " selected" : ""}${isUnread ? " unread" : ""}${stageCls}" data-wb-select="${escapeHtml(p.id)}"><div class="wb-row-top"><span class="wb-row-title">${escapeHtml(postSubject(p) || p.title || p.id)}${newBadge}</span><span class="wb-row-age">${escapeHtml(relativeTime(p.last_active || p.started_at))}</span></div><div class="wb-row-sub">${escapeHtml(previewText)}</div><div class="wb-row-foot">${pill}</div></button>`;
                 })
                 .join("")}</div>`,
             )
@@ -11962,11 +12003,33 @@
           submitMessage(chip.dataset.prompt),
         );
       });
-      document.addEventListener("click", (e) => {
+      document.addEventListener("click", async (e) => {
         const resetBtn = e.target.closest("[data-wb-reset-filter]");
-        if (!resetBtn) return;
-        alertsFilter = "all";
-        renderFeed(false);
+        if (resetBtn) {
+          alertsFilter = "all";
+          renderFeed(false);
+          return;
+        }
+        const sendBtn = e.target.closest("[data-wb-send-post]");
+        if (sendBtn) {
+          const postId = sendBtn.dataset.wbSendPost;
+          const sendText = sendBtn.dataset.wbSendText;
+          if (!postId || !sendText) return;
+          if (inflight[postId] || wbSendingPosts.has(postId)) return;
+          wbSendingPosts.add(postId);
+          renderFeed(false);
+          try {
+            await openPost(postId);
+            const sideInput = $("side-input");
+            if (sideInput && pane.mode === "post" && pane.id === postId && !inflight[postId]) {
+              sideInput.value = sendText;
+              await sendFromSide();
+            }
+          } finally {
+            wbSendingPosts.delete(postId);
+            renderFeed(false);
+          }
+        }
       });
       $("btn-new-chat").addEventListener("click", newChat);
       document.querySelectorAll("[data-channel]").forEach((b) => {

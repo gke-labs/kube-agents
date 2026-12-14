@@ -106,6 +106,7 @@ const (
 	stageMergedVerifying  = "merged_verifying"
 	stageVerifiedDeployed = "verified_deployed"
 	stageDeployFailed     = "deploy_failed"
+	stageAwaitingApproval = "awaiting_approval"
 	stageNoFixNeeded      = "no_fix_needed"
 	stageBlocked            = "blocked"
 	lifecycleStateMerged    = "merged"
@@ -199,10 +200,22 @@ var (
 	}
 
 	// noPullRequestOpenedPattern matches assistant replies that explicitly
-	// state no pull/merge request (or PR/MR) was opened (distinct from "no new
-	// pull request", which still references an existing fix PR). Incidental
-	// upstream PR links in such replies must not classify the alert as pr_ready.
-	noPullRequestOpenedPattern = regexp.MustCompile(`(?i)\bno\s+(?:pull\s+request|merge\s+request|pr|mr)\s+(?:was\s+)?opened\b`)
+	// state no pull/merge request (or PR/MR) was opened or needed, including
+	// qualified phrasing like "No new GitOps Pull Request was opened" or
+	// "No corrective GitOps pull request is needed". Incidental PR links in
+	// such replies must not classify the alert as pr_ready.
+	noPullRequestOpenedPattern = regexp.MustCompile(`(?i)\bno\s+(?:(?:new|additional|corrective|follow-?up|further|gitops)\s+)*(?:pull\s+request|merge\s+request|pr|mr)\s+(?:(?:was|is|were)\s+)?(?:opened|needed|required|created)\b`)
+	existingOpenPRPattern      = regexp.MustCompile(`(?i)\balready\s+open\b`)
+
+	// awaitingApprovalPattern matches triage reports that proposed a GitOps
+	// fix and are waiting on the operator to reply "apply" to open the PR/MR.
+	awaitingApprovalPattern = regexp.MustCompile("(?i)(?:to\\s+authorize\\*{0,2}:\\s*\\*{0,2}\\s*reply\\s+['`*\"]*apply|reply\\s+['`*\"]*apply['`*\"]*\\s+to\\s+open\\s+a\\s+(?:gitops\\s+)?(?:pull\\s+request|merge\\s+request|pr|mr))")
+
+	// assistantErrorPattern matches raw gateway/model error replies that
+	// should land in blocked rather than no_fix_needed.
+	assistantErrorPattern = regexp.MustCompile(`(?i)^(?:model generated invalid tool call|error:|failed to )`)
+	markdownHeadingLine   = regexp.MustCompile(`^#{1,6}\s+`)
+	markdownRuleLine      = regexp.MustCompile(`^[-*_]{3,}$`)
 )
 
 // classifySession sorts a session into the list's groups. The console's own
@@ -283,10 +296,14 @@ type pullRequestRef struct {
 	Kind     string `json:"kind,omitempty"`
 }
 
+func saysNoPROpened(text string) bool {
+	return noPullRequestOpenedPattern.MatchString(text) && !existingOpenPRPattern.MatchString(text)
+}
+
 // extractPullRequestRefs parses HTTP(S) pull and merge request URLs from text
 // and derives each one's parent repository name and URL.
 func extractPullRequestRefs(text string) []pullRequestRef {
-	if text == "" || noPullRequestOpenedPattern.MatchString(text) {
+	if text == "" || saysNoPROpened(text) {
 		return nil
 	}
 	matches := httpURLPattern.FindAllString(text, -1)
@@ -606,22 +623,25 @@ func (s *server) summarizeWithCount(ctx context.Context, sid string, msgCount in
 		}
 		out.Replies++
 	}
+	hasModelError := postKanbanAssistant != "" && assistantErrorPattern.MatchString(postKanbanAssistant)
 	if newestKanbanDiag != "" && (postKanbanAssistant == "" || isRoutingAck(postKanbanAssistant)) {
 		out.Latest = summaryLine(newestKanbanDiag)
 	}
-	if newestKanbanDiag != "" || (postKanbanAssistant != "" && !isRoutingAck(postKanbanAssistant)) {
+	if newestKanbanDiag != "" || (postKanbanAssistant != "" && !isRoutingAck(postKanbanAssistant) && !hasModelError) {
 		out.HasDiagnosis = true
 	}
-	if noPullRequestOpenedPattern.MatchString(out.Latest) ||
-		noPullRequestOpenedPattern.MatchString(postKanbanAssistant) ||
-		noPullRequestOpenedPattern.MatchString(newestKanbanDiag) {
+	noPROpened := saysNoPROpened(postKanbanAssistant) ||
+		saysNoPROpened(newestKanbanDiag)
+	if noPROpened {
 		prRefs = nil
 	}
+	awaitingApproval := !noPROpened && len(prRefs) == 0 &&
+		(awaitingApprovalPattern.MatchString(newestKanbanDiag) || awaitingApprovalPattern.MatchString(postKanbanAssistant))
 	out.Skills = skills
 	out.Agents = agents
 	out.PullRequests = prRefs
 	headTruncated := len(first) > 0 && len(latest) > 0 && latest[0].ID > first[0].ID
-	out.PipelineStage, out.ActiveWork, out.Trace = s.derivePipelineAndTrace(kind, latest, prRefs, out.HasDiagnosis, headTruncated)
+	out.PipelineStage, out.ActiveWork, out.Trace = s.derivePipelineAndTrace(kind, latest, prRefs, out.HasDiagnosis, headTruncated, awaitingApproval, hasModelError)
 	return out, true
 }
 
@@ -643,6 +663,8 @@ func (s *server) derivePipelineAndTrace(
 	prRefs []pullRequestRef,
 	hasDiagnosis bool,
 	headTruncated bool,
+	awaitingApproval bool,
+	hasModelError bool,
 ) (string, *activeWork, []traceHop) {
 	var hops []traceHop
 	type pendingTask struct {
@@ -968,11 +990,15 @@ func (s *server) derivePipelineAndTrace(
 			TaskID:    running.id,
 			Timestamp: running.since,
 		})
+	case hasModelError:
+		stage = stageBlocked
 	case func() bool {
 		b, f := classifyKanbanStatus(lastTerminalStatus)
 		return b || f
 	}():
 		stage = stageBlocked
+	case awaitingApproval:
+		stage = stageAwaitingApproval
 	case hasDiagnosis:
 		stage = stageNoFixNeeded
 	default:
@@ -1018,15 +1044,27 @@ func summarySubject(text string) string {
 	return summaryLine(body)
 }
 
-// summaryLine is the first non-blank line of a message, cut to
-// summaryMaxRunes.
+// summaryLine is the first substantive non-blank line of a message (skipping
+// standalone Markdown headings and horizontal rules when body text follows),
+// cut to summaryMaxRunes.
 func summaryLine(text string) string {
 	line := ""
+	fallback := ""
 	for _, l := range strings.Split(text, "\n") {
-		if l = strings.TrimSpace(l); l != "" {
-			line = l
-			break
+		if l = strings.TrimSpace(l); l == "" {
+			continue
 		}
+		if fallback == "" {
+			fallback = l
+		}
+		if markdownHeadingLine.MatchString(l) || markdownRuleLine.MatchString(l) {
+			continue
+		}
+		line = l
+		break
+	}
+	if line == "" {
+		line = fallback
 	}
 	if utf8.RuneCountInString(line) <= summaryMaxRunes {
 		return line

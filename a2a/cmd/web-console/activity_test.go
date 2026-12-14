@@ -556,6 +556,8 @@ func TestDerivePipelineAndTraceStagesAndLifecycle(t *testing.T) {
 		prRefs,
 		true,
 		false,
+		false,
+		false,
 	)
 	if stage != stagePRReady || active != nil || len(hops) < 2 {
 		t.Fatalf("want pr_ready with >=2 hops, got stage=%q active=%+v hops=%d", stage, active, len(hops))
@@ -570,6 +572,8 @@ func TestDerivePipelineAndTraceStagesAndLifecycle(t *testing.T) {
 		},
 		prRefs,
 		true,
+		false,
+		false,
 		false,
 	)
 	if stage != stageVerifiedDeployed {
@@ -587,6 +591,8 @@ func TestDerivePipelineAndTraceStagesAndLifecycle(t *testing.T) {
 		},
 		prRefs,
 		true,
+		false,
+		false,
 		false,
 	)
 	if stage != stageDeployFailed || hops[len(hops)-1].State != traceStateFailed {
@@ -618,6 +624,8 @@ func TestDerivePipelineAndTraceStagesAndLifecycle(t *testing.T) {
 			nil,
 			true,
 			false,
+			false,
+			false,
 		)
 		if gotStage != stageBlocked || gotActive != nil {
 			t.Fatalf("status %q: want stage=%q active=nil, got stage=%q active=%+v", st, stageBlocked, gotStage, gotActive)
@@ -636,6 +644,8 @@ func TestDerivePipelineAndTraceStagesAndLifecycle(t *testing.T) {
 		prRefs,
 		true,
 		false,
+		false,
+		false,
 	)
 	if stage != stageNoFixNeeded {
 		t.Fatalf("closed_unmerged: want %q, got %q", stageNoFixNeeded, stage)
@@ -652,6 +662,8 @@ func TestDerivePipelineAndTraceStagesAndLifecycle(t *testing.T) {
 		},
 		nil,
 		true,
+		false,
+		false,
 		false,
 	)
 	if stage != stageOpeningPR || active == nil || active.TaskID != "t_newpr" {
@@ -689,5 +701,69 @@ func TestExtractPullRequestRefsSkipsNoPROpened(t *testing.T) {
 	refs := extractPullRequestRefs(existingPR)
 	if len(refs) != 1 || refs[0].Number != "14" {
 		t.Fatalf("expected existing PR #14 to be preserved, got %+v", refs)
+	}
+	alreadyMergedPR := "No new GitOps Pull Request was opened because clusters/prod/app.yaml on main already has the fix from https://gitea.example.com/platform-ops/fleet-gitops/pulls/14."
+	if refs := extractPullRequestRefs(alreadyMergedPR); len(refs) != 0 {
+		t.Fatalf("expected no PR refs when reply says no new GitOps PR was opened because fix is already on main, got %+v", refs)
+	}
+}
+
+func TestSummarizeAwaitingApprovalAndModelErrorAndHeadingSkip(t *testing.T) {
+	// 1. Report with markdown heading + "To authorize: reply 'apply'" -> awaiting_approval and substantive summaryLine.
+	gw1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[
+			{"id":1,"role":"user","content":"Controllers on GKE cluster 'demo' have stopped making progress","timestamp":100},
+			{"id":2,"role":"user","content":"[kanban] Task t_st1 completed.\nTitle: Triage stalled controllers in ate-system\nAssignee: @cluster-demo\nResult: ## What's wrong\n\nState at 14:02 UTC: Deployment/ate-controller is stalled.\n\n## What to do\n- Option A: Add LimitRange.\n- To authorize: reply 'apply' to open a GitOps Pull Request with the recommended fix.","timestamp":120},
+			{"id":3,"role":"assistant","content":"[SILENT]","timestamp":125}
+		]}`))
+	}))
+	defer gw1.Close()
+	s1 := newServer(config{HermesURL: gw1.URL})
+	out1, ok := s1.summarizeWithCount(context.Background(), "k8s-evt-11112222", 3)
+	if !ok {
+		t.Fatalf("expected summarizeWithCount ok")
+	}
+	if out1.PipelineStage != stageAwaitingApproval {
+		t.Fatalf("want stage=%q for 'To authorize: reply apply', got %q", stageAwaitingApproval, out1.PipelineStage)
+	}
+	if strings.HasPrefix(out1.Latest, "##") || !strings.Contains(out1.Latest, "State at 14:02 UTC") {
+		t.Fatalf("expected summaryLine to skip '## What's wrong' heading, got %q", out1.Latest)
+	}
+
+	// 2. Assistant replying with raw model tool error -> blocked and HasDiagnosis=false.
+	gw2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[
+			{"id":1,"role":"user","content":"A Kubernetes Warning event needs triage","timestamp":100},
+			{"id":2,"role":"assistant","content":"Model generated invalid tool call: mcp__router__list_agents","timestamp":110}
+		]}`))
+	}))
+	defer gw2.Close()
+	s2 := newServer(config{HermesURL: gw2.URL})
+	out2, ok := s2.summarizeWithCount(context.Background(), "k8s-evt-33334444", 2)
+	if !ok {
+		t.Fatalf("expected summarizeWithCount ok")
+	}
+	if out2.PipelineStage != stageBlocked || out2.HasDiagnosis {
+		t.Fatalf("want stage=%q HasDiagnosis=false for invalid tool call error, got stage=%q HasDiagnosis=%v", stageBlocked, out2.PipelineStage, out2.HasDiagnosis)
+	}
+
+	// 3. Multi-line reply where line 1 says "No new PR was opened" and line 2 says "PR #14 is already open" preserves pr_ready.
+	gw3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[
+			{"id":1,"role":"user","content":"A Kubernetes Warning event needs triage","timestamp":100},
+			{"id":2,"role":"assistant","content":"No new GitOps pull request was opened.\nPR #14 is already open at https://gitea.example.com/platform-ops/fleet-gitops/pulls/14.","timestamp":110}
+		]}`))
+	}))
+	defer gw3.Close()
+	s3 := newServer(config{HermesURL: gw3.URL})
+	out3, ok := s3.summarizeWithCount(context.Background(), "k8s-evt-55556666", 2)
+	if !ok {
+		t.Fatalf("expected summarizeWithCount ok")
+	}
+	if out3.PipelineStage != stagePRReady || len(out3.PullRequests) != 1 || out3.PullRequests[0].Number != "14" {
+		t.Fatalf("want stage=%q with PR #14 preserved on multi-line reply, got stage=%q prs=%+v", stagePRReady, out3.PipelineStage, out3.PullRequests)
 	}
 }
