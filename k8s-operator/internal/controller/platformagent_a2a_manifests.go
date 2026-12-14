@@ -8584,6 +8584,13 @@ func (r *PlatformAgentReconciler) a2aSessionDNSClusterIPs(ctx context.Context, a
 	return r.ungatedDNSClusterIPs(ctx, agent)
 }
 
+// reconcileA2ANetworkFencesNow is reconcileA2ANetworkFences on a reading it
+// takes itself, for a caller outside reconcileA2AStack's pass (the refusal
+// path): that pass reads once and so must not use this.
+func (r *PlatformAgentReconciler) reconcileA2ANetworkFencesNow(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (gatewayFenced, profileFenced bool, err error) {
+	return r.reconcileA2ANetworkFences(ctx, agent, r.readProfileNamespace(ctx, agent))
+}
+
 // reconcileA2ANetworkFences applies the NetworkPolicies that fence the next
 // stack: the bus's ingress policy, the session pods' egress one, and the
 // capability verifier's, plus the gateway's own fence while the gateway
@@ -8609,15 +8616,12 @@ func (r *PlatformAgentReconciler) a2aSessionDNSClusterIPs(ctx context.Context, a
 // gatewayFenced reports whether this pass applied the gateway's own fence.
 // reconcileA2A reads it so that fence is written once per pass (see the
 // gateway section there); the refusal path has no use for it.
-func (r *PlatformAgentReconciler) reconcileA2ANetworkFences(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (gatewayFenced, profileFenced bool, err error) {
-	return r.reconcileA2ANetworkFencesRead(ctx, agent, r.readProfileNamespace(ctx, agent))
-}
-
-// reconcileA2ANetworkFencesRead is reconcileA2ANetworkFences on a reading of
-// the profile namespace the caller took: reconcileA2AStack's, the one its
-// identity map and dispatcher take too, so profileFenced never says ready on
-// a pass whose profile list was dropped as absent (#9533).
-func (r *PlatformAgentReconciler) reconcileA2ANetworkFencesRead(ctx context.Context, agent *agentv1alpha1.PlatformAgent, ns profileNamespaceReading) (gatewayFenced, profileFenced bool, err error) {
+//
+// It works on a reading of the profile namespace the caller took:
+// reconcileA2AStack's, the one its identity map and dispatcher take too, so
+// profileFenced never says ready on a pass whose profile list was dropped as
+// absent (#9533). Callers outside that pass use reconcileA2ANetworkFencesNow.
+func (r *PlatformAgentReconciler) reconcileA2ANetworkFences(ctx context.Context, agent *agentv1alpha1.PlatformAgent, ns profileNamespaceReading) (gatewayFenced, profileFenced bool, err error) {
 	dnsClusterIPs := r.a2aSessionDNSClusterIPs(ctx, agent)
 	// The profile namespace's fence goes first, and the bus admits that
 	// namespace only once the fence is in place (agentprofile_namespace.go).
@@ -9028,7 +9032,7 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	// disappear with the stack they fence — including the skew freeze, where a
 	// frozen, running bus keeps its ingress policy and the workers on it keep
 	// their egress one.
-	gatewayFenced, profileFenced, err := r.reconcileA2ANetworkFencesRead(ctx, agent, profileNS)
+	gatewayFenced, profileFenced, err := r.reconcileA2ANetworkFences(ctx, agent, profileNS)
 	var pnErr *profileNamespaceError
 	if goerrors.As(err, &pnErr) {
 		*profileErr = pnErr.err
