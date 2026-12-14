@@ -1428,25 +1428,40 @@ func ScrubInline(s string) string {
 	if s == "" || s == Redacted {
 		return s
 	}
-	return scrubJoinedJWTsLast(scrubInlineTo(s, nil), lastStepParts(s))
+	return scrubGluedAuthorizationLast(scrubInlineJoinedJWTs(s), lastStepParts(s))
 }
 
-// scrubJoinedJWTsLast is a scrub's last step on out, its output: the joined
-// JWT parts left there (scrubLastStepOf), then the credentials after
-// Authorization keys glued onto a value.
-func scrubJoinedJWTsLast(out string, t lastStepTexts) string {
-	// The joined JWT parts' step first, as it stands on its own; the glued
-	// Authorization credentials' after it, so what it redacts, the rules'
-	// re-read included, stays redacted.
-	out = scrubLastStepOf(out, lastStepTexts{parts: t.parts})
+// scrubInlineJoinedJWTs is ScrubInline as it stands without the glued
+// Authorization step: the rules, then the joined JWT parts' last step.
+func scrubInlineJoinedJWTs(s string) string {
+	return scrubLastStepOf(scrubInlineTo(s, nil), lastStepTexts{parts: jwtJoinedParts(s)})
+}
+
+// scrubGluedAuthorizationLast is the glued Authorization step on out, a
+// scrub's whole output: it only adds markers to it. Where an Authorization
+// key glued onto a value was found (t.gluedAuth), the key already stands
+// inside the key-value rule's marker in out, so the auth-scheme rule no
+// longer leaves the credential to that rule: the rules read out once more
+// and take the credential with their own grammar. Then the credentials t
+// holds are redacted where they are left (redactLastStep), the two read
+// again until they change nothing, at most glueAuthorizationRounds times, so
+// a second scrub changes nothing (#9536).
+func scrubGluedAuthorizationLast(out string, t lastStepTexts) string {
 	if !t.gluedAuth {
 		return out
 	}
-	// With the glued key inside a marker, the auth-scheme rule no longer
-	// leaves the credential to the key-value rule, so the rules read the
-	// text once more whatever the step changed: the auth-scheme rule then
-	// takes the credential with its own grammar (#9536).
-	return redactLastStep(scrubInlineTo(redactLastStep(out, t), nil), t)
+	creds := lastStepTexts{creds: t.creds}
+	// The rules and the credentials, read until they change nothing: the
+	// markers this step adds stand where the rules' own read put none, and
+	// a second scrub must change nothing. The rules only add markers.
+	for range glueAuthorizationRounds {
+		next := redactLastStep(scrubInlineTo(out, nil), creds)
+		if next == out {
+			break
+		}
+		out = next
+	}
+	return out
 }
 
 // scrubLastStepOf redacts the texts of t left in out (redactLastStep).
@@ -3548,6 +3563,9 @@ const (
 	// redacted wherever it stands; a shorter one only where it is a whole
 	// run of credential bytes (redactShortCredentials).
 	credentialMinWhole = 4
+	// glueAuthorizationRounds bounds how many times the glued Authorization
+	// step reads the rules and the credentials again.
+	glueAuthorizationRounds = 3
 	// lastStepPieceCreds and lastStepPieceWindow bound the credentials, and
 	// the bytes from a marker, that redactPartPiecesAtMarkers reads for a
 	// credential's piece.
@@ -3624,7 +3642,7 @@ func redactJWTJoinedParts(s string, parts []string) string {
 }
 
 // lastStepTexts are what a scrub's last step redacts where its rules leave
-// them (scrubJoinedJWTsLast): the parts of JWTs joined onto a token
+// them (scrubLastStepOf, scrubGluedAuthorizationLast): the parts of JWTs joined onto a token
 // (jwtJoinedParts) and the credentials after Authorization keys glued onto a
 // value (gluedAuthorizationCredentials).
 type lastStepTexts struct {
@@ -3701,7 +3719,10 @@ func redactPartPiecesAtMarkers(s string, parts, creds []string) string {
 	seen := make(map[string]bool, len(creds))
 	overflow := false
 	for _, c := range creds {
-		if seen[c] {
+		// A short credential is redacted as a whole run only
+		// (redactShortCredentials): its one-byte pieces would take a
+		// separator beside any marker.
+		if seen[c] || len(c) < credentialMinWhole {
 			continue
 		}
 		seen[c] = true
@@ -3731,15 +3752,17 @@ func redactPartPiecesAtMarkers(s string, parts, creds []string) string {
 			from = f
 		}
 		if at > last && credentialByte(s[at-1]) {
+			// A credential holds no stop byte, so its piece lies within the
+			// run of credential bytes by the marker.
+			g := at
+			for g > last && g > at-lastStepPieceWindow && credentialByte(s[g-1]) {
+				g--
+			}
 			if overflow {
-				g := at
-				for g > last && g > at-lastStepPieceWindow && credentialByte(s[g-1]) {
-					g--
-				}
 				from = min(from, g)
 			}
 			for _, cf := range finders {
-				if k := cf.headEndingAt(s, max(last, at-min(len(cf.cred), lastStepPieceWindow)), at); k > 0 {
+				if k := cf.headEndingAt(s, max(g, at-len(cf.cred)), at); k > 0 {
 					from = min(from, at-k)
 				}
 			}
@@ -3756,15 +3779,15 @@ func redactPartPiecesAtMarkers(s string, parts, creds []string) string {
 			last = to
 		}
 		if after < len(s) && credentialByte(s[after]) {
+			g := after
+			for g < len(s) && g < after+lastStepPieceWindow && credentialByte(s[g]) {
+				g++
+			}
 			if overflow {
-				g := after
-				for g < len(s) && g < after+lastStepPieceWindow && credentialByte(s[g]) {
-					g++
-				}
 				last = max(last, g)
 			}
 			for _, cf := range finders {
-				if k := cf.tailStartingAt(s, after, min(len(s), after+min(len(cf.cred), lastStepPieceWindow))); k > 0 {
+				if k := cf.tailStartingAt(s, after, min(g, after+len(cf.cred))); k > 0 {
 					last = max(last, after+k)
 				}
 			}

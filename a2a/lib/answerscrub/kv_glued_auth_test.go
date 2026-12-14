@@ -97,7 +97,7 @@ func TestGluedAuthorizationOnlyAddsToJoinedJWTs(t *testing.T) {
 	glue := []string{"", "-", "_", "Q", "ghp_" + body(14), "AKIA" + strings.ToUpper(body(16)) + "zz", "ya29." + body(20)}
 	tails := []string{"", " end", "password=hunter2SYNTH", "Password : hunter2SYNTH", "-password is hunter2SYNTH", "s3://AKID:hunter2SYNTH@b/x", "authorization: Bearer " + body(30), "\n"}
 	asBefore := func(s string) string {
-		return scrubJoinedJWTsLast(scrubInlineTo(s, nil), lastStepTexts{parts: jwtJoinedParts(s)})
+		return scrubInlineJoinedJWTs(s)
 	}
 	for i := 0; i < 5000; i++ {
 		var sb strings.Builder
@@ -307,5 +307,41 @@ func TestGluedAuthorizationVeryShortCredential(t *testing.T) {
 	got := redactLastStep("x ab1 and xab1y end", lastStepTexts{creds: []string{"ab1"}})
 	if want := "x " + Redacted + " and xab1y end"; got != want {
 		t.Errorf("redactLastStep = %q, want %q", got, want)
+	}
+}
+
+// The final pass's spellings: an escaped tail with no joined JWT in the
+// text, the tracked path with one, neighbouring words, and inputs a second
+// scrub changed.
+func TestGluedAuthorizationFinalReviewSpellings(t *testing.T) {
+	jwt := " end eyJAAAAAAAAAAAA.BBBBBBBBBBBB.CCCCCC_eyJDDDDDDDDDDD.EEEEEEEEEEE.FFFFFFFF"
+	for _, in := range []string{
+		`x password=hunter2SYNTHAuthorization: Bearer sK7qP2mX9v\R4tL8wN3zB6yH1cF5dG0jA end`,
+		`x password=hunter2SYNTHAuthorization: Bearer sK7qP2mX9v\nR4tL8wN3zB6yH1cF5dG0jA end`,
+		`x password=hunter2SYNTHAuthorization: Bearer sK7qP2mX9v[R4tL8wN3zB6yH1cF5dG0jA end`,
+		`auth=97bxGPAuthorization: Basic dXNlcjpw\/YXNzU1lOVEgSYNTH==` + jwt,
+		`auth=97bxGPAuthorization: Bearer sK7qP2mX9v\R4tL8wN3zB6yH1cF5dG0jA` + jwt,
+	} {
+		var s Seen
+		s.CollectToolResult(stdoutResult(t, in))
+		for _, out := range []string{ScrubInline(in), Scrub(in, nil), Scrub("said "+in, &s)} {
+			if strings.Contains(out, "R4tL8") || strings.Contains(out, "YXNzU1") || strings.Contains(out, "sK7q") {
+				t.Errorf("scrub(%q) = %q, keeps the credential", in, out)
+			}
+		}
+	}
+	for _, in := range []string{
+		"secret:n s://:c@Authorization: ://",
+		"passwd=\"`Authorization:\\\"Bearer `s://:Y@x",
+		"`pass`:AUTHORIZATION :jmzx`pass`=Authorization:'bearer\tt://:q@N}",
+	} {
+		if once := ScrubInline(in); ScrubInline(once) != once {
+			t.Errorf("ScrubInline is not idempotent on %q:\n once %q\ntwice %q", in, once, ScrubInline(once))
+		}
+		var s Seen
+		s.CollectToolResult(stdoutResult(t, in))
+		if once := Scrub("said "+in, &s); Scrub(once, &s) != once {
+			t.Errorf("tracked Scrub is not idempotent on %q:\n once %q\ntwice %q", in, once, Scrub(once, &s))
+		}
 	}
 }

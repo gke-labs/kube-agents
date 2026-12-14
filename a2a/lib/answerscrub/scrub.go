@@ -588,9 +588,15 @@ func (r *runEnd) end(text string, at int) int {
 // values exact-matched out, then the shape rules. seen may be nil (no
 // tool results read, or nothing seen).
 func Scrub(text string, seen *Seen) string {
-	// The joined JWT parts are read from the text as given: the seen pass
-	// can take a JWT match's start before the inline rules see it.
-	return scrubJoinedJWTsLast(ScrubInline(seen.Redact(text)), lastStepParts(text))
+	// The scrub as it stands first: the seen pass, the rules, and the joined
+	// JWT parts' last step, those parts read from the text as given (the
+	// seen pass can take a JWT match's start before the rules see it). The
+	// glued Authorization step then adds to that whole output, its keys
+	// read from the text as given and as the seen pass leaves it (#9536).
+	redacted := seen.Redact(text)
+	out := scrubLastStepOf(scrubInlineJoinedJWTs(redacted), lastStepTexts{parts: jwtJoinedParts(text)})
+	given, after := lastStepParts(text), lastStepParts(redacted)
+	return scrubGluedAuthorizationLast(out, lastStepTexts{creds: append(given.creds, after.creds...), gluedAuth: given.gluedAuth || after.gluedAuth})
 }
 
 var (
