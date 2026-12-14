@@ -416,7 +416,11 @@ type ScopeExcludeSpec struct {
 	// nodes of a cluster whose name starts with the excluded name and a hyphen,
 	// or with those 16 characters, are left out too. An entry that names a node
 	// by instance id alone stays in. A read of its node's serial port is
-	// refused. A session's
+	// refused, and so is a describe of its node, the node's boot disk or its
+	// node pool's instance group, all matched by that name; a describe by
+	// numeric id runs, and one whose name the broker can't read, or naming
+	// more than one resource, is refused.
+	// A session's
 	// or profile task's gcloud container clusters list and operations list
 	// leave it out as well (by name, so a same-named cluster elsewhere too).
 	// Every other caller's project-wide reads stay allowed (the project's
