@@ -312,9 +312,9 @@ document, in the intro of [Decisions](#decisions), in row 3, in "The older child
 [Version skew](#version-skew), in [Proof](#proof) and in this section follow these rows.
 The "Where" cells of rows 4, 13, 15 and 16, the steps of [Version skew](#version-skew) and the
 [Proof](#proof) list do not yet name these parts of it: the policy for the ConfigMap of the table, the field
-for the account, the bound on the reads, the two checks of row 13, and the test of row 16.
+for the account, the bound on the reads, and the test of row 16.
 Step 1 of [Version skew](#version-skew) names rows 13 and 15 by their numbers. The item "Merge" of
 [What stays out](#what-stays-out) is not changed for the two checks. The repository list of an
 entry is in the lane of [Proof](#proof), and in no "Where" cell and no step of
-[Version skew](#version-skew). The statement of row 13 on the CODEOWNERS file is from a word search of
-the code on `main` at `8845d0a3f`.
+[Version skew](#version-skew). The statement of row 13 that the broker reads no CODEOWNERS file is
+from a word search of the code on `main` at `8845d0a3f`.
