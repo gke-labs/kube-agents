@@ -142,9 +142,14 @@ revision aren't the top ordinals, no partition keeps every pod where it is; the 
 all and says so. A frozen bus is read on every reconcile. The partition goes back to 0 only once
 every server answers and the image is safe for each, and only a partition the operator set is
 released. The freeze can't hold an OnDelete StatefulSet, and the operator says so.
-Known limits: after an image is set back by hand while frozen, a pod that had moved sits on a
-revision that is neither the current nor the update one, so the operator holds every pod but a
-recreated moved pod comes back on the image set back; and servers added by a scale-up while frozen start
+Known limits: after an image is set back by hand while frozen, or set to a third image, a pod that
+had moved sits on a revision that is neither the current nor the update one. No partition keeps it
+there: the StatefulSet controller rolls every pod at or above the partition onto the update
+revision, so a partition at its ordinal would roll it onto the newest image now. The operator holds
+every pod (partition = replicas), which leaves the stranded pod running what it ran, and the hold
+names each such pod, its image and the current revision's image, which is what a recreate brings
+back (amended 12/14, #9300). The OnDelete note alone freezes nothing, so a pass that holds nothing
+doesn't report `RollPaused` (#9301). And servers added by a scale-up while frozen start
 on the new revision. A freeze that takes over a partition a person set records it (annotation
 `kubeagents.x-k8s.io/a2a-bus-roll-prior-partition`) and restores it on release, not 0. The partition is
 written with its own field manager, never the operator's apply, so an operator from before this

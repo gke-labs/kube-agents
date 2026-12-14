@@ -658,6 +658,10 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 	// against the hold rule and a roll is pending; released only once every
 	// server answers and it is safe for each; otherwise left as it is.
 	freezeNote := ""
+	// freezeStands: a freeze is set or stands after this pass. Only then is
+	// a freeze with no hold reported as RollPaused: the OnDelete note alone
+	// freezes nothing (#9301).
+	freezeStands := false
 	if stsRead != nil && srv.read && srv.anyRead {
 		floor, hasFloor := a2aBusFloor(rec, srv)
 		unsafeLive := a2aBusSpecImageMovesUnsafely(live, floor, hasFloor, rec != nil || recErr != nil, srv)
@@ -669,20 +673,23 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 			if a2aBusRollFrozen(stsRead) {
 				frozenAt = a2aBusRollPartition(stsRead)
 			}
-			partition, whole, pending, err := r.a2aBusFreezePartition(ctx, agent, stsRead, frozenAt)
+			read, err := r.a2aBusFreezePartition(ctx, agent, stsRead, frozenAt)
 			if err != nil {
 				return a2aBusGuard{}, err
 			}
-			if pending {
-				if err := r.setA2ABusRollFreeze(ctx, agent, stsRead, a2aBusRollFreeze, partition); err != nil {
+			if read.pending {
+				if err := r.setA2ABusRollFreeze(ctx, agent, stsRead, a2aBusRollFreeze, read.partition); err != nil {
 					return a2aBusGuard{}, err
 				}
-				freezeNote = fmt.Sprintf(a2aBusRollFreezeNote, stsRead.Name, partition)
-				if whole {
+				freezeNote = fmt.Sprintf(a2aBusRollFreezeNote, stsRead.Name, read.partition)
+				if read.whole {
 					freezeNote += a2aBusRollFreezeWholeNote
 				}
+				freezeNote += a2aBusStrandedNote(read)
+				freezeStands = true
 			} else if frozenAt >= 0 {
 				freezeNote = fmt.Sprintf(a2aBusRollFreezeNote, stsRead.Name, frozenAt)
+				freezeStands = true
 			}
 		case !unsafeLive && srv.known:
 			if err := r.setA2ABusRollFreeze(ctx, agent, stsRead, a2aBusRollRelease, 0); err != nil {
@@ -690,16 +697,18 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 			}
 		case a2aBusRollFrozen(stsRead):
 			freezeNote = fmt.Sprintf(a2aBusRollFreezeNote, stsRead.Name, a2aBusRollPartition(stsRead))
+			freezeStands = true
 		}
 	}
 	// A freeze stands on a pass that couldn't judge it (no server answered):
 	// still reported.
 	if freezeNote == "" && a2aBusRollFrozen(stsRead) && !(srv.read && srv.anyRead && srv.known) {
 		freezeNote = fmt.Sprintf(a2aBusRollFreezeNote, stsRead.Name, a2aBusRollPartition(stsRead))
+		freezeStands = true
 	}
 	// A freeze that stands with no hold to report it (a server that doesn't
 	// answer keeps it from being released) is reported here.
-	if freezeNote != "" && d.Refused == "" {
+	if freezeNote != "" && d.Refused == "" && freezeStands {
 		version = a2aBusVersionState{status: metav1.ConditionFalse, reason: a2aBusVersionReasonRollPaused, message: freezeNote}
 	}
 	if settledNow && requeue == 0 && !pinned && r.a2aBusWalkHoldsARequest(ctx, agent) {

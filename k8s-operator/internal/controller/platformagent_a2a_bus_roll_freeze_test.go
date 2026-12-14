@@ -542,3 +542,52 @@ func TestAnUnversionedPinOverARecordStillFreezes(t *testing.T) {
 		t.Fatalf("partition %d, frozen %v; want the roll frozen at 2", p, a2aBusRollFrozen(rig.sts()))
 	}
 }
+
+// #9300: a third unsafe image while frozen moves the update revision off the
+// one the moved pod runs. No partition keeps that pod on its revision: one at
+// its ordinal would roll it onto the third image now, so the partition goes to
+// the replicas, and the hold has to say that a recreated pod comes back on the
+// pre-roll revision.
+func TestAThirdImageWhileFrozenSaysAMovedPodComesBackOnThePreRollRevision(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.12.15", "nats:2.15.0-alpine", recJSON("2.12.15"))
+	rig.version["test-agent-a2a-nats-2"] = "2.15.0"
+	setBusRollState(t, rig, "test-agent-a2a-nats-2")
+	rig.reconcile()
+	if p := busRollPartition(t, rig); p != 2 {
+		t.Fatalf("partition %d after the hold, want 2", p)
+	}
+	// A third image: the update revision is rev-third; pod-2 is still on
+	// rev-new, pods 0 and 1 on rev-old.
+	rig.setLiveImage("nats:2.16.0-alpine")
+	sts := rig.sts()
+	sts.Status.UpdateRevision, sts.Status.UpdatedReplicas = "rev-third", 0
+	if err := rig.cl.Status().Update(context.Background(), sts); err != nil {
+		t.Fatal(err)
+	}
+	g := rig.reconcile()
+	if p := busRollPartition(t, rig); p != 3 {
+		t.Fatalf("partition %d after a third image, want 3 so pod-2 isn't rolled onto it", p)
+	}
+	if !strings.Contains(g.message, "test-agent-a2a-nats-2") || !strings.Contains(g.message, "older") {
+		t.Fatalf("hold %q; want it to name pod-2 as running a revision a recreate won't bring back, and that it would come back on the older one", g.message)
+	}
+}
+
+// #9301: under OnDelete, with an unsafe image left in the StatefulSet that
+// this pass replaces (the guard applies a safe image), nothing is frozen and
+// nothing is held, so A2ABusServerVersion isn't RollPaused.
+func TestAnOnDeleteBusTheGuardDoesntHoldIsntReportedPaused(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.12.15", "nats:2.15.0-alpine", recJSON("2.12.15"))
+	sts := rig.sts()
+	sts.Spec.UpdateStrategy = appsv1.StatefulSetUpdateStrategy{Type: appsv1.OnDeleteStatefulSetStrategyType}
+	if err := rig.cl.Update(context.Background(), sts); err != nil {
+		t.Fatal(err)
+	}
+	g := rig.reconcile()
+	if g.image == "" || g.message != "" {
+		t.Fatalf("guard = %+v; want a safe image applied with no hold", g)
+	}
+	if g.version.reason == a2aBusVersionReasonRollPaused {
+		t.Fatalf("A2ABusServerVersion %+v; want no RollPaused: nothing is frozen or held", g.version)
+	}
+}

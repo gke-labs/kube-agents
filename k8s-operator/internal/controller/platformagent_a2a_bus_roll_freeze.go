@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -81,6 +82,7 @@ const a2aBusRollPriorPartitionAnnotation = "kubeagents.x-k8s.io/a2a-bus-roll-pri
 const (
 	a2aBusRollFreezeNote      = "Meanwhile the operator has paused the roll of StatefulSet %s at partition %d (annotated " + a2aBusRollFrozenAnnotation + "): no further server moves onto that image, and a recreated pod comes back on the revision it ran. It releases the partition once every server answers and the StatefulSet's image is safe for each; until then it reads the pods again on every reconcile."
 	a2aBusRollFreezeWholeNote = " The pods on the new revision aren't the top ordinals, so no partition keeps every pod where it is: it holds them all, and a pod on the new revision below it that is recreated comes back on the older one."
+	a2aBusRollStrandedNote    = " %s, a revision the StatefulSet no longer names, so no partition keeps it there: one at its ordinal would roll it onto the StatefulSet's image now. A pod among them that is recreated comes back on %s, an older server over stores the newer one wrote."
 	a2aBusRollOnDeleteNote    = "The operator can't pause the roll of StatefulSet %s: its update strategy is OnDelete, so any pod deleted comes back on the StatefulSet's image."
 )
 
@@ -123,13 +125,47 @@ func a2aBusRollPending(sts *appsv1.StatefulSet) bool {
 // update revision other than the current one, or a pod (not terminating) on
 // a revision other than the update revision, as after an image set back by
 // hand while frozen, which makes the update revision the current one again.
-func (r *PlatformAgentReconciler) a2aBusFreezePartition(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet, frozenAt int32) (partition int32, whole, pending bool, err error) {
+// a2aBusStrandedPod is a live bus pod on neither the StatefulSet's current
+// nor its update revision, and the server image it runs.
+type a2aBusStrandedPod struct {
+	name, image string
+}
+
+// a2aBusFreezeRead is what a2aBusFreezePartition reads off the live pods.
+type a2aBusFreezeRead struct {
+	partition int32
+	// whole: the pods on the update revision aren't the top ordinals.
+	whole bool
+	// pending: a roll is pending.
+	pending bool
+	// stranded: live pods on neither revision (#9300), lowest ordinal first.
+	stranded []a2aBusStrandedPod
+	// currentImage is the server image of a live pod on the current
+	// revision, "" when none is read.
+	currentImage string
+}
+
+// a2aBusFreezePartition reads the partition the freeze holds, from the live
+// pods and status.updateRevision.
+//
+// A pod can be stranded on neither revision: one that moved to an earlier
+// update revision before the StatefulSet's image changed again (a third
+// image, #9300, or an image set back). No partition keeps such a pod on its
+// revision. The StatefulSet controller rolls every pod at or above the
+// partition onto the update revision, so a partition at its ordinal would
+// roll it onto the newest image now. Below the partition, a pod is left as
+// it runs until it is recreated, and then comes back on the current
+// revision. So the replicas are the only safe partition: the stranded pod
+// keeps running what it ran, and the hold names it and what a recreate does.
+func (r *PlatformAgentReconciler) a2aBusFreezePartition(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet, frozenAt int32) (a2aBusFreezeRead, error) {
 	replicas := int32(1)
 	if sts.Spec.Replicas != nil {
 		replicas = *sts.Spec.Replicas
 	}
-	update := sts.Status.UpdateRevision
-	pending = a2aBusRollPending(sts)
+	update, current := sts.Status.UpdateRevision, sts.Status.CurrentRevision
+	pending := a2aBusRollPending(sts)
+	var stranded []a2aBusStrandedPod
+	currentImage := ""
 	updated, live := map[int32]bool{}, map[int32]bool{}
 	// Only the StatefulSet's own pods, read at their canonical names, as
 	// every other bus pod reader does: a pod carrying the bus label that the
@@ -140,12 +176,13 @@ func (r *PlatformAgentReconciler) a2aBusFreezePartition(ctx context.Context, age
 		case apierrors.IsNotFound(err):
 			continue
 		case err != nil:
-			return 0, false, false, fmt.Errorf("reading A2A bus pod %d for the roll freeze: %w", ord, err)
+			return a2aBusFreezeRead{}, fmt.Errorf("reading A2A bus pod %d for the roll freeze: %w", ord, err)
 		}
 		if owner := metav1.GetControllerOf(p); owner == nil || owner.UID != sts.UID {
 			continue
 		}
-		onUpdate := p.Labels[appsv1.ControllerRevisionHashLabelKey] == update
+		rev := p.Labels[appsv1.ControllerRevisionHashLabelKey]
+		onUpdate := rev == update
 		if onUpdate {
 			updated[ord] = true
 		}
@@ -153,6 +190,12 @@ func (r *PlatformAgentReconciler) a2aBusFreezePartition(ctx context.Context, age
 			live[ord] = true
 			if !onUpdate {
 				pending = true
+			}
+			switch {
+			case rev == current && currentImage == "":
+				currentImage = a2aBusPodServerImage(p)
+			case !onUpdate && rev != current:
+				stranded = append(stranded, a2aBusStrandedPod{name: p.Name, image: a2aBusPodServerImage(p)})
 			}
 		}
 	}
@@ -167,12 +210,42 @@ func (r *PlatformAgentReconciler) a2aBusFreezePartition(ctx context.Context, age
 	for ord := range updated {
 		lowest = min(lowest, ord)
 	}
+	read := a2aBusFreezeRead{partition: lowest, pending: pending, stranded: stranded, currentImage: currentImage}
 	for ord := lowest; ord < replicas; ord++ {
 		if !updated[ord] && live[ord] {
-			return replicas, true, pending, nil
+			read.partition, read.whole = replicas, true
+			break
 		}
 	}
-	return lowest, false, pending, nil
+	return read, nil
+}
+
+// a2aBusPodServerImage is the image of a bus pod's server container, "" when
+// it has none.
+func a2aBusPodServerImage(p *corev1.Pod) string {
+	for _, c := range p.Spec.Containers {
+		if c.Name == a2aNATSServerContainer {
+			return c.Image
+		}
+	}
+	return ""
+}
+
+// a2aBusStrandedNote names the stranded pods and what a recreate does to
+// them, or "" when there are none.
+func a2aBusStrandedNote(read a2aBusFreezeRead) string {
+	if len(read.stranded) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(read.stranded))
+	for _, p := range read.stranded {
+		parts = append(parts, fmt.Sprintf("%s runs %s", p.name, p.image))
+	}
+	back := "the StatefulSet's current revision"
+	if read.currentImage != "" {
+		back = fmt.Sprintf("the StatefulSet's current revision, %s", read.currentImage)
+	}
+	return fmt.Sprintf(a2aBusRollStrandedNote, strings.Join(parts, ", "), back)
 }
 
 // a2aBusRollFreezeAction is what one pass does to the freeze.
