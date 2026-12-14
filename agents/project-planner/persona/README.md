@@ -13,6 +13,16 @@ It's published as the `persona-project-planner` image (`a2a/Dockerfile.persona-p
 - [`skills/version-control/`](skills/version-control/SKILL.md) is a copy of the cluster persona's skill, `SKILL.md` and `scripts/vcs.py`, byte for byte. `a2a/lib/persona/coreagent/project_planner_persona_test.go` holds the copy to its source. The instructions forbid its write verbs. The broker refuses them unless the task's credential carries the change permit.
 - [`skills/project-records/`](skills/project-records/SKILL.md) is the persona's own: where the GitOps repository keeps decision and lesson records and how to read their status.
 
+## Plans
+
+A person can ask the planner to plan a change rolled out in phases: "plan rolling this fix to staging, then prod". A plan is a project record at `knowledge/plan/PLN-YYYY-NNN.md` on the project repository: an intent, the sources it rests on, and one to six phases, each with a gate that says when the phase is done. [`docs/designs/memory.md`](../../../docs/designs/memory.md) has the record's fields and the gate kinds.
+
+1. The planner opens the sources the person names, or the ones the change rests on, and drafts the phases and their gates. It cites only pull requests and issues it could open, and records it read in the project repository.
+2. It replies with three things: the plan file, its path and a GitHub new-file link on the project repository. The file reads `status: active`, with its first phase approved and the rest not. `planner_state.py plan-proposal` builds the file and refuses a plan the curator would drop.
+3. The person opens the pull request from the link. While it's open the plan is only proposed, and merging it approves the plan and its first phase. Whoever the install lets merge on the project repository approves; the planner checks no approver of its own.
+
+The planner never commits a plan, pushes, branches, or opens or comments on a pull request, whatever the request says. Asked to, it says it can't and gives the three things above.
+
 ## What it needs before it runs
 
 Every version-control verb needs a task credential from the dispatcher, and a consult names no cluster. The profile's `spec.repositoryReads: true` (the chart's default for this profile) has the dispatcher mint its read-tier tasks a repository-read credential: the broker admits it to the version-control read verbs alone, and never to a write. Without the opt-in, every read is refused and the persona says it can't read.
