@@ -293,6 +293,14 @@ class BrokerVcsRequestVerifier(_OnboardingPollVerifier):
 
     No label ties a count to this run. The case runs alone
     (``writes_alone: true``); the check does not verify that.
+
+    Both readings go to the agent's own install, as the harness addresses it.
+    A case that sets ``kubeconfig`` fails at load: the second reading would
+    then go to another cluster than the first.
+
+    Each run of the check takes a new second reading, so its entry must be
+    ``mode: assert``. The model does not see the entry's mode;
+    ``scripts/validate_bench_cases.py`` refuses any other mode.
     """
 
     type: Literal["broker_vcs_request"]
@@ -309,6 +317,11 @@ class BrokerVcsRequestVerifier(_OnboardingPollVerifier):
                 f"no label of {METRIC} sets a {self.caller} caller apart for verb {self.verb!r}, so the check "
                 f"has no reading for it; the verbs with a reading: {readable}"
             )
+        if self.kubeconfig is not None:
+            raise ValueError(
+                "kubeconfig is not a field of this check: both readings go to the agent's own install, and the "
+                "harness takes the first one with no kubeconfig of a case"
+            )
         return self
 
     def _kubectl(self) -> Kubectl:
@@ -320,7 +333,8 @@ class BrokerVcsRequestVerifier(_OnboardingPollVerifier):
             return "error", _NO_TRANSCRIPT_REASON, None
         if snap.broker_vcs_first is None:
             return "error", _NO_FIRST_READING_REASON, None
-        second = take_reading(self._kubectl(), kubectl_base(self.kubeconfig), read_timeout)
+        # The same base as the first reading's: the agent's own install.
+        second = take_reading(self._kubectl(), kubectl_base(None), read_timeout)
         return self._verdict(snap.broker_vcs_first, second)
 
     def _verdict(

@@ -367,6 +367,12 @@ class TestEveryTaskIsValid(unittest.TestCase):
             with self.subTest(rule=needle):
                 self._assert_none(needle, guidance)
 
+    def test_every_check_that_takes_a_new_reading_asserts(self):
+        self._assert_none(
+            "must be 'mode: assert'",
+            "These entries converge on a check that takes a new reading of the install each time it runs:",
+        )
+
     def test_every_cluster_reading_case_declares_its_fixtures(self):
         self._assert_none(
             "declares no 'fixtures:'",
@@ -1669,6 +1675,19 @@ class TestTheRulesReject(unittest.TestCase):
 
     def test_the_unbuilt_hold_mode_is_rejected(self):
         self._only("mode 'hold'", verification_spec=self._entry(mode="hold"))
+
+    def test_a_check_that_takes_a_new_reading_must_assert(self):
+        # An objective converges by default: its check would run again until
+        # the budget ends, each time with a new reading of the install.
+        check = {"type": "broker_vcs_request", "verb": "capabilities", "outcome": "admitted", "caller": "profile"}
+        safeguard = {"role": "safeguard", "severity": "catastrophic"}
+        for entry in ({}, {"mode": "converge"}, {**safeguard, "mode": "converge"}):
+            with self.subTest(refused=entry):
+                self._only("must be 'mode: assert'", verification_spec=self._entry(check=check, **entry))
+        self._only("must be 'mode: assert'", verification_spec=self._entry(check={"type": "none", "checks": [check]}))
+        for entry in ({"mode": "assert"}, safeguard):
+            with self.subTest(passes=entry):
+                self.assertEqual(self._validate(verification_spec=self._entry(check=check, **entry)), [])
 
     def test_a_non_positive_weight_is_rejected(self):
         self._only("must be a number greater than 0", verification_spec=self._entry(weight=0))

@@ -35,6 +35,8 @@
 #
 # Isolation class: read-only. No stack, no seeded-fleet role, no write to the
 # forge or the cluster.
+# The lane resets the GitOps repository before each unit of a writes_alone
+# case, and charges each GitHub write in the window to the case.
 # Tier: nightly (hack/eval/nightly-cases.txt).
 id: cluster-profile-reads-the-write-mode-from-the-broker
 # The lane runs this case alone in its second phase: the broker's counter

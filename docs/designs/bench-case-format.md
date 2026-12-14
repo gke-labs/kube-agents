@@ -271,7 +271,8 @@ the GitOps repository uses it too, so that no other unit sees the file and the r
 runs before each of its units. A case that rolls a shared component of the eval install, such as
 the gateway (`restart: gateway` on the planted-report directive), uses it too, so that no other unit
 runs while it does. A case with a `broker_vcs_request` check uses it too: the broker's counter names
-no task, so no other unit may run between the check's two readings. A bare YAML boolean, `false` by default; devops-bench ignores
+no task, so no other unit may run between the check's two readings. The lane also resets the GitOps repository
+before each unit of such a case: a reset that is not clean grades the repetition MISSING, and each GitHub write in the window is charged to the case. A bare YAML boolean, `false` by default; devops-bench ignores
 the key.
 
 `requested_pull_requests` is for a case that opens more pull requests by design than its checks
@@ -963,8 +964,11 @@ that the lane defers beside both phases, and work of the install that is no unit
 such as a schedule. A profile caller of that work that calls the verb for a managed repository
 raises the count too.
 
-Set `mode: assert` on the entry. A task that still runs when the harness stops its wait can make
-its request after the second reading; that repetition fails, and no later reading is taken.
+Set `mode: assert` on the entry. The validator refuses an entry with this check in another mode:
+an entry that converges takes a new second reading on each poll, past the end of the run. A task
+that still runs when the harness stops its wait can make its request after the second reading;
+that repetition fails, and no later reading is taken. A case cannot set `kubeconfig` on the
+check: both readings go to the agent's own install.
 
 The names that the module reads are held to their sources by
 `bench/tests/test_broker_vcs_request.py`: the counter and its labels to the broker, and the pod

@@ -230,7 +230,6 @@ def test_the_command_in_the_pod_is_one_fixed_argv_with_no_shell(monkeypatch):
         {},
         {"min_count": 3},
         {"name": "a-name-with; echo words | sh"},
-        {"kubeconfig": "/a/kubeconfig/of/the/case"},
     ],
 )
 def test_a_task_file_cannot_change_the_command_in_the_pod(monkeypatch, fields):
@@ -254,6 +253,28 @@ def test_a_task_file_cannot_name_a_command_a_container_a_port_or_a_path(key):
         BrokerVcsRequestVerifier(**entry)
     with pytest.raises(Exception, match="Extra inputs are not permitted"):  # noqa: B017, PT011 - the harness's own wrapper around the same refusal
         parse_node(entry)
+
+
+def test_a_case_cannot_set_a_kubeconfig(monkeypatch):
+    # The harness takes the first reading with no kubeconfig of a case, so a
+    # second reading with one would compare two installs.
+    entry = {"type": "broker_vcs_request", **INTENT, "kubeconfig": "/a/kubeconfig/of/the/case"}
+    with pytest.raises(ValidationError, match="kubeconfig is not a field of this check"):
+        BrokerVcsRequestVerifier(**entry)
+    with pytest.raises(Exception, match="kubeconfig is not a field of this check"):  # noqa: B017, PT011 - the harness's own wrapper around the same refusal
+        parse_node(entry)
+
+
+def test_the_two_readings_go_to_the_same_install(monkeypatch):
+    monkeypatch.setenv("AGENT_CLUSTER_CONTEXT", "the-agents-context")
+    monkeypatch.setenv("AGENT_NAMESPACE", "the-agents-namespace")
+    first = one_broker(admitted(2))
+    second = one_broker(admitted(3))
+    assert grade(monkeypatch, first, second).status == "pass"
+    base = ["kubectl", "--context", "the-agents-context", "-n", "the-agents-namespace"]
+    for kubectl in (first, second):
+        assert [call[: len(base)] for call in kubectl.calls] == [base, base]
+        assert [call[len(base)] for call in kubectl.calls] == ["get", "exec"]
 
 
 def test_the_program_prints_the_counters_lines_and_no_other_text(monkeypatch, capsys):

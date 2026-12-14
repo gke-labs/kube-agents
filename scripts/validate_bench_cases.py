@@ -1214,6 +1214,15 @@ ENTRY_SEVERITIES = frozenset({"recoverable", "catastrophic"})
 # `hold` is in the model's Literal and then rejected by its own validator, so
 # it is a documented word that no spec may use.
 ENTRY_MODES = frozenset({"converge", "assert"})
+# The mode an entry has when it names none: an objective converges, a
+# safeguard asserts.
+ENTRY_MODE_ASSERT = "assert"
+ENTRY_DEFAULT_MODES = {"objective": "converge", "safeguard": ENTRY_MODE_ASSERT}
+# Check types that take a new reading of the install each time they run. An
+# entry that converges runs its check again until its budget ends, so the
+# reading would reach past the run, and the poll reports a later error as an
+# earlier fail. An entry that holds one of these must assert.
+ASSERT_ONLY_TYPES = frozenset({"broker_vcs_request"})
 
 # The first-install-hello stack arms the bootstrap_onboarding plugin's eval
 # seam, which greets any turn whose message contains the case's phrase. A
@@ -2430,6 +2439,16 @@ def _entry_vocabulary(entry: dict[str, Any], where: str, problems: list[str]) ->
     weight = entry.get("weight")
     if weight is not None and (not isinstance(weight, (int, float)) or weight <= 0):
         problems.append(f"{where}: weight {weight!r} must be a number greater than 0")
+
+    held: set[str] = set()
+    _check_types(entry.get("check"), held)
+    effective = mode if mode is not None else ENTRY_DEFAULT_MODES.get(role)
+    for node_type in sorted(held & ASSERT_ONLY_TYPES):
+        if effective != ENTRY_MODE_ASSERT:
+            problems.append(
+                f"{where}: check '{node_type}' takes a new reading each time it runs, so its entry must be "
+                f"'mode: {ENTRY_MODE_ASSERT}'; this entry's mode is {effective!r}"
+            )
 
 
 def validate_case(

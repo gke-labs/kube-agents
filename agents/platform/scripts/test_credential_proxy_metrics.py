@@ -824,7 +824,8 @@ class ForgeBudgetSeriesTest(unittest.TestCase):
 class VcsProviderLabelsTest(unittest.TestCase):
     """The version-control family carries a provider beside verb and status:
     the built forge a request resolved to, `none` on every exit before one
-    did (the ungated capabilities verb included), so a query by provider
+    did (the ungated capabilities verb included, for every caller but a
+    profile), so a query by provider
     finds which forge is failing and a query by verb and status alone sums
     the forges."""
 
