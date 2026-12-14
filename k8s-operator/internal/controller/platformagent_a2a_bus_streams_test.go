@@ -408,6 +408,13 @@ func newBusStreamsRig(t *testing.T, replicas int, objs ...client.Object) *busStr
 		}).
 		Build()
 	r := &PlatformAgentReconciler{Client: rig.cl, APIReader: rig.cl, Scheme: setupScheme(), Recorder: rig.recorder}
+	// The rig's pods carry addresses nothing listens on. Left to the real
+	// reader, each read of a server's streams dials one and waits out
+	// a2aBusVarzTimeout; the outcome is the same unreadable server, three
+	// seconds later. A test that serves stream reports replaces this.
+	r.busServerStreams = func(_ context.Context, _ *agentv1alpha1.PlatformAgent, pod string) (map[string]a2aBusStreamCluster, error) {
+		return nil, fmt.Errorf("pod %s: the rig serves no stream reports", pod)
+	}
 	rig.poller = &BusStreamPoller{r: r, source: rig.source, now: func() time.Time { return rig.now },
 		streaks: map[types.UID]*busStreamStreak{}}
 	return rig
