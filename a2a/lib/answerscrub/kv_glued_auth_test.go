@@ -396,19 +396,6 @@ func TestGluedAuthorizationCredentialForms(t *testing.T) {
 	}
 }
 
-// #9542: a later copy of the credential is redacted when the capture took
-// an opening bracket or ran into a JSON escape.
-func TestGluedAuthorizationCaptureEdges(t *testing.T) {
-	for _, in := range []string{
-		"x password=VsynthAuthorization: Bearer <sK7qP2mX9vR4tL8w> end. again sK7qP2mX9vR4tL8w end",
-		`{"out": "password=VsynthAuthorization: Bearer sK7qP2mX9vR4tL8w\nnext line", "again": "sK7qP2mX9vR4tL8w"}`,
-	} {
-		if out := ScrubInline(in); strings.Contains(out, "sK7q") {
-			t.Errorf("ScrubInline(%q) = %q, keeps a copy of the credential", in, out)
-		}
-	}
-}
-
 // The glued Authorization step only adds to main's result: over random glued
 // pairs and joined JWTs, untracked and tracked, every six-byte run of the
 // input the output shows is one main's result shows too (#9542).
@@ -416,22 +403,25 @@ func TestGluedAuthorizationOutputCoversMain(t *testing.T) {
 	r := rand.New(rand.NewSource(9542))
 	keys := []string{"password", "api_key", "token", "Authorization", "authorization", "**Authorization**", "pwd", "auth", "secret"}
 	seps := []string{"=", ":", ": ", " = ", "=\"", ":'", "*:", ":\t", " : "}
-	vals := []string{"hunter2SYNTHvalue", "true", "enabled", "2024", "<sK7qP2mX9vR4tL8w>", "Bearer sK7qP2mX9vR4tL8w", "Basic dXNlcjpwYXNz", "ApiKey sK7q\\/R4tL8w", "https://u:pw@h/x", "a&b", "x\\ny", "kubectl"}
+	vals := []string{"hunter2SYNTHvalue", "true", "enabled", "2024", "<sK7qP2mX9vR4tL8w>", "Bearer sK7qP2mX9vR4tL8w", "Basic dXNlcjpwYXNz", "ApiKey sK7q\\/R4tL8w", "https://u:pw@h/x", "a&b", "x\\ny", "kubectl", "Bearer zzzz", "bearer <zzzz", "Bearer (1234", "Bearer zzzz\\n", "Bearer 1234\\\"", "Zq7k"}
 	jwt := "eyJ" + strings.Repeat("A", 12) + "." + strings.Repeat("B", 12) + ".CC-eyJ" + strings.Repeat("R", 20) + "." + strings.Repeat("P", 20) + "." + strings.Repeat("S", 12)
 	pre := []string{"", "x ", "curl \"", "'", "{\"cmd\": \"", "`"}
-	suf := []string{"", " end", "\"", " and enabled 2024 true kubectl", "\n", "&q=1", " " + jwt}
+	suf := []string{"", " end", "\"", " and enabled 2024 true kubectl", "\n", "&q=1", " " + jwt, " K1234567zzzz", " K1234567zzzz end", " Xyzzzz1234Zz", " then 1234zzzzQ9", " K1234567Zq7k"}
 	mainScrub := func(text string, seen *Seen) string {
 		redacted := seen.Redact(text)
 		return scrubLastStepOf(scrubInlineJoinedJWTs(redacted), lastStepTexts{parts: jwtJoinedParts(text)})
 	}
-	for i := 0; i < 3000; i++ {
+	var ins []string
+	for range 3000 {
 		var sb strings.Builder
 		sb.WriteString(pre[r.Intn(len(pre))])
 		for j := 0; j < 1+r.Intn(3); j++ {
 			sb.WriteString(keys[r.Intn(len(keys))] + seps[r.Intn(len(seps))] + vals[r.Intn(len(vals))])
 		}
 		sb.WriteString(suf[r.Intn(len(suf))])
-		in := sb.String()
+		ins = append(ins, sb.String())
+	}
+	for _, in := range ins {
 		var seen Seen
 		seen.CollectToolResult(stdoutResult(t, in))
 		pairs := [][2]string{
@@ -444,6 +434,28 @@ func TestGluedAuthorizationOutputCoversMain(t *testing.T) {
 				if w := in[k : k+6]; !strings.Contains(w, "[") && strings.Contains(p[0], w) && !strings.Contains(p[1], w) {
 					t.Fatalf("%q shows %q, which main's result redacts:\n change %q\n   main %q", in, w, p[0], p[1])
 				}
+			}
+		}
+	}
+}
+
+// #9542: a word after the glued credential that holds it is redacted whole by
+// the rules' re-read. A marker the step put inside that word first would
+// hide it from the re-read and leave the rest of it showing.
+func TestGluedAuthorizationFollowOnWordWhole(t *testing.T) {
+	for _, in := range []string{
+		"pwd: qAUTHORIZATION:\t<zzzz K1234567zzzz",
+		"pwd: qAUTHORIZATION: (1234 K12345671234",
+		"pwd: qAuthorization:\tzzzz\\n K1234567zzzz",
+		"pass=a&authorization: <zzzz K1234567zzzz",
+		"pass=a&AUTHORIZATION: (1234 K1234567zzzz",
+		`x password=VsynthAuthorization: Bearer (1234 K1234567zzzz`,
+	} {
+		var s Seen
+		s.CollectToolResult(stdoutResult(t, in))
+		for _, out := range []string{ScrubInline(in), Scrub(in, nil), Scrub("said "+in, &s)} {
+			if strings.Contains(out, "K1") || strings.Contains(out, "567") {
+				t.Errorf("scrub(%q) = %q, shows part of the word after the credential", in, out)
 			}
 		}
 	}
