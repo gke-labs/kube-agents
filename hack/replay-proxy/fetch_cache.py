@@ -30,7 +30,11 @@ producing build in the window now counts 0 times (a producer of it was later
 found to disagree with its tag) is refused and counted (`skipped`), even when
 an earlier pass uploaded it. An older-layout answer (`answers/`, one per
 key, from records written before alternates) is still taken as before, and
-can be as old as the bucket's lifecycle.
+can be as old as the bucket's lifecycle. Objects other than alternates (those
+answers, slots, variants, stored messages) come only from builds any of whose
+in-window records lists a graded run (`runs`), so a build that grades nothing on
+the lane's matrix, such as the Slack nightly, never takes a graded build's room;
+the summary's `ungraded_build` counts, per kind, what that leaves out.
 
 For each key two or more alternates arrived for, it writes
 `weights/<fingerprint>.json` (replay_cache.WEIGHTS_DIR): per answer, how many
@@ -169,7 +173,7 @@ two), it takes the night with the most jobs, the older on a tie, and the
 summary says `no_majority`. A build whose newest record lists no
 graded run (`runs` empty: one not yet past its first verdict, or a lane that
 grades no case on this matrix, such as the Slack nightly) never sets the
-night, here or in `--night-out`; its objects and runs are fetched as before.
+night, here or in `--night-out`; its runs are fetched as before.
 A build's records all name its job, so it reads the newest record of each
 build; only when the night's builds name more
 than one commit does it read all their records, and print the commit whose
@@ -322,6 +326,9 @@ SUMMARY_LEFT_OUT_BYTES = "left_out_bytes"
 SUMMARY_DISK_BY_BUDGET = "disk_by_budget"
 BUDGET_SERVED = "served"
 BUDGET_MESSAGES = "messages"
+# Summary field: per kind, the objects other than alternates left out because only
+# builds that graded no run of the lane's mode and forge confirmed them (Fetched.ungraded_build).
+SUMMARY_UNGRADED_BUILD = "ungraded_build"
 # --ancestor-of: `git merge-base --is-ancestor` exits 0 for an ancestor (or the
 # commit itself), 1 for none; anything else (128 for an object git can't read)
 # leaves the commit unknown. A lookup is local, so a minute is generous.
@@ -501,6 +508,8 @@ class Fetched:
     removed: Dict[str, int] = field(default_factory=dict)
     # Alternates the lane may not load (NOT_PRODUCED, ZERO_COUNT, ANCHOR_PREFERRED).
     skipped: Dict[str, int] = field(default_factory=dict)
+    # Per kind, objects other than alternates only ungraded builds confirmed (SUMMARY_UNGRADED_BUILD).
+    ungraded_build: Dict[str, int] = field(default_factory=dict)
     runs: Dict[str, List[Dict[str, object]]] = field(default_factory=dict)
     # The newest night of the lane's mode and forge (newest_night), as --night-out writes it.
     night_builds: List[str] = field(default_factory=list)
@@ -1228,7 +1237,17 @@ class Fetcher:
                 recent[key] = P.read_json(os.path.join(stage, BUILDS_DIR, build, os.path.basename(key)))
             kept = self._case_builds(recent) if self.cases is not None else set()
             result.case_builds = sorted(kept)
+            # Builds any of whose in-window records of the lane's mode and forge
+            # lists a graded run: only they supply objects other than alternates,
+            # so a build that grades nothing here (the Slack nightly) takes no
+            # room. Any record, not the newest: a pass that couldn't read its
+            # verdicts lists none, and the build's objects still came from runs.
+            graded_builds = {RECORD_KEY_RE.match(key).group(1)  # type: ignore[union-attr]
+                             for key, record in recent.items()
+                             if isinstance(record, dict) and self._same_job(record) and graded(record)}
             confirmed: Dict[str, Tuple[str, int, str]] = {}
+            # Objects other than alternates only ungraded builds confirmed so far.
+            ungraded: Dict[str, Tuple[str, int, str]] = {}
             # Per build, the alternates its in-window records say it produced
             # (listed or counted), and its newest record's count of each (weight()).
             produced_by: Dict[str, Set[Tuple[str, str]]] = {}
@@ -1261,7 +1280,7 @@ class Fetcher:
                 produced_by.setdefault(build, set()).update(produced, counts)
                 for pair, count in counts.items():
                     counted.setdefault(build, {}).setdefault(pair, count)  # newest record first
-                # Objects and runs still come from an ungraded build; only the night skips it.
+                # An ungraded build's runs and alternates still count; the night skips it.
                 # Its newest record decides, as in night_commit(): an older one listing runs does not,
                 # nor does one behind a newest record that is unreadable or names no job.
                 if key == newest_key[build] and graded(record):
@@ -1278,8 +1297,13 @@ class Fetcher:
                 for item in items:
                     if P.alternate_parts(item[0]) is not None:
                         alternates.setdefault(item[0], item)
-                    else:
+                    elif build in graded_builds:
                         confirmed.setdefault(item[0], item)
+                    else:
+                        ungraded.setdefault(item[0], item)
+            for name in ungraded:
+                if name not in confirmed:
+                    result.count(result.ungraded_build, name.partition("/")[0])
             if self.ancestry is not None:
                 commits = ancestor_builds(commits, self.ancestry)[0]
             result.night_builds, result.night_commit_builds, *_ = newest_night(started, commits, names)
@@ -1578,6 +1602,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                    objects=result.objects,
                    downloaded=result.downloaded, bytes=result.bytes, fetched=result.by_kind,
                    left_out=result.left_out, removed=result.removed, skipped=result.skipped)
+    summary[SUMMARY_UNGRADED_BUILD] = result.ungraded_build
     summary[SUMMARY_DISK] = result.disk
     summary[SUMMARY_DISK_BY_BUDGET] = result.disk_by_budget
     summary[SUMMARY_LEFT_OUT_BYTES] = result.left_out_bytes
