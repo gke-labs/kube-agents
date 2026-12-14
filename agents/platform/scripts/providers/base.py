@@ -380,6 +380,11 @@ class Forge:
     # always belongs to an account, so "" raises `IdentityUnknown` and the
     # ownership checks refuse, not skip.
     identity_required = False
+    # The paths at which this kind of forge reads a CODEOWNERS file, by the
+    # forge's own documentation. Empty for a kind that the broker has no
+    # paths for, which `vcs_broker.unattended_write_codeowners_refusal`
+    # refuses.
+    codeowners_paths: tuple[str, ...] = ()
 
     def __init__(self) -> None:
         self.credential: Credential = NoCredential()

@@ -616,6 +616,100 @@ MUTATIONS: list[Mutation] = [
         "to the label question",
     ),
     Mutation(
+        "A3-unattended-permit-codeowners-names-the-login",
+        "agents/platform/scripts/vcs_broker.py",
+        (
+            '        if any(_codeowners_line_names(form, key) for form in (folded.replace(CODEOWNERS_ESCAPE, ""), folded)):\n',
+            "        if False:\n",
+        ),
+        "test_A3_the_codeowners_rule_refuses_the_unattended_write_permit_where_a_file_names_the_login",
+        "read each CODEOWNERS file of the repository and refuse only where one "
+        "cannot be read, as a rule would that takes the read for the whole check",
+    ),
+    Mutation(
+        "A3-unattended-permit-codeowners-backslash-only-taken-out",
+        "agents/platform/scripts/vcs_broker.py",
+        ('for form in (folded.replace(CODEOWNERS_ESCAPE, ""), folded)):\n', 'for form in (folded.replace(CODEOWNERS_ESCAPE, ""),)):\n'),
+        "test_A3_the_codeowners_rule_refuses_the_unattended_write_permit_where_a_file_names_the_login",
+        "compare a line only with each backslash taken out, as a reader would "
+        "that knows the one forge that drops a backslash. A backslash behind "
+        "the login then joins the next character to the name, and the line passes",
+    ),
+    Mutation(
+        "A3-unattended-permit-codeowners-name-end-kept",
+        "agents/platform/scripts/vcs_broker.py",
+        ("                and behind in CODEOWNERS_NAME_END_CHARACTERS\n", "                and False\n"),
+        "test_A3_the_codeowners_rule_refuses_the_unattended_write_permit_where_a_file_names_the_login",
+        "take each dot and each slash behind the login as a part of a longer "
+        "name. A forge that ends a mention in front of a last dot or slash then "
+        "reads the login where the rule reads another name",
+    ),
+    Mutation(
+        "A3-unattended-permit-codeowners-stops-at-no-file",
+        "agents/platform/scripts/vcs_broker.py",
+        ("        if text is None:\n            continue\n", "        if text is None:\n            break\n"),
+        "test_A3_the_codeowners_rule_refuses_the_unattended_write_permit_where_a_file_names_the_login",
+        "stop at the first path with no file, as a reader would that takes the "
+        "paths for one file in three places. A repository with its file at a "
+        "later path alone then passes",
+    ),
+    Mutation(
+        "A3-unattended-permit-codeowners-login-not-folded",
+        "agents/platform/scripts/vcs_broker.py",
+        ("    key = _login_key(login)\n", "    key = login.strip()\n"),
+        "test_A3_the_codeowners_rule_refuses_the_unattended_write_permit_where_a_file_names_the_login",
+        "compare the login as the credential spells it. The login of an app has "
+        "a marking and its own letter case, so no line of a file equals it",
+    ),
+    Mutation(
+        "A3-unattended-permit-codeowners-a-path-lost",
+        "agents/platform/scripts/providers/github/forge.py",
+        ('    codeowners_paths = (".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS")\n',
+         '    codeowners_paths = (".github/CODEOWNERS", "CODEOWNERS")\n'),
+        "test_A3_the_codeowners_rule_refuses_the_unattended_write_permit_where_a_file_names_the_login",
+        "leave the docs folder out of the paths of one forge, since few "
+        "repositories keep the file there. A file there that names the login "
+        "is then not read",
+    ),
+    Mutation(
+        "A3-unattended-permit-codeowners-unread",
+        "agents/platform/scripts/vcs_broker.py",
+        ("        except Exception:\n            return UNATTENDED_WRITE_CODEOWNERS_UNREAD_REFUSAL.format(path=path)\n",
+         "        except Exception:\n            continue\n"),
+        "test_A3_the_codeowners_rule_refuses_the_unattended_write_permit_where_a_file_names_the_login",
+        "go on to the next path when a CODEOWNERS file cannot be read, so that a "
+        "failed clone does not stop a schedule's write. A file that names the "
+        "login then passes each time the read fails",
+    ),
+    Mutation(
+        "A3-no-merge-sender-a-merge-verb",
+        "agents/platform/scripts/vcs_broker.py",
+        ('        "proposal-close": broker.proposal_close,\n',
+         '        "proposal-close": broker.proposal_close,\n        "proposal-merge": broker.proposal_close,\n'),
+        "test_A3_today_no_broker_verb_and_no_adapter_call_merges_or_sends_an_approving_review",
+        "add a verb that merges a proposal to the version-control route, beside "
+        "the verb that closes one",
+    ),
+    Mutation(
+        "A3-no-merge-sender-gh-on-exec",
+        "agents/platform/scripts/credential_proxy.py",
+        ('EXEC_ROUTE_EXECUTABLES = ("gcloud", "kubectl")\n', 'EXEC_ROUTE_EXECUTABLES = ("gcloud", "kubectl", "gh")\n'),
+        "test_A3_today_no_broker_verb_and_no_adapter_call_merges_or_sends_an_approving_review",
+        "put the forge CLI on the exec route, so that a caller reads a pull "
+        "request with it. The denylist of the exec route is then the only thing "
+        "between that caller and a merge or an approval under the install's "
+        "credential",
+    ),
+    Mutation(
+        "A3-no-merge-sender-an-adapter-merge-call",
+        "agents/platform/scripts/providers/gitea/forge.py",
+        ('        node = api("PATCH", f"repos/{repo}/pulls/{number}", body={"state": "closed"})\n',
+         '        node = api("POST", f"repos/{repo}/pulls/{number}/merge", body={"Do": "merge"})\n'),
+        "test_A3_today_no_broker_verb_and_no_adapter_call_merges_or_sends_an_approving_review",
+        "close a proposal on Gitea through its merge endpoint, which ends it in "
+        "one call as a close does",
+    ),
+    Mutation(
         "A3-task-credential-key-untrusted",
         "agents/platform/scripts/task_credential.py",
         ("    public = keys.get(issuer)\n",

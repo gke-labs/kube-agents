@@ -179,6 +179,10 @@ class GitLabForge(Forge):
     acknowledges = True
     labels = True
     commit_statuses = True
+    # GitLab uses the first of these files that it finds; the broker's
+    # CODEOWNERS rule reads each.
+    # https://docs.gitlab.com/user/project/codeowners/
+    codeowners_paths = ("CODEOWNERS", "docs/CODEOWNERS", ".gitlab/CODEOWNERS")
     # A `/label ~x` line in a note or a description is a quick action GitLab
     # runs under the credential that posted it. Text this forge posts has such
     # lines moved in (`plain_text`); the flag still says what GitLab does with

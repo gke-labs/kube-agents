@@ -166,6 +166,10 @@ class BitbucketCloudForge(Forge):
     # account's, or the bot user of an access token. An unknown login is a
     # fault, so the ownership checks refuse rather than skip.
     identity_required = True
+    # Bitbucket Cloud reads this one file. The login here is an account id in
+    # braces, which the broker's CODEOWNERS rule refuses before it reads a file.
+    # https://support.atlassian.com/bitbucket-cloud/docs/set-up-and-use-code-owners/
+    codeowners_paths = (".bitbucket/CODEOWNERS",)
     default_hosts = (HOST,)
     unconfigured = (
         "no credential is configured for bitbucket.org: declare a bitbucket forge in "

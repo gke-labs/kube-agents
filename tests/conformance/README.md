@@ -118,10 +118,17 @@ The fourth is `scripts/`, which B2 globs for merge calls a workflow scan cannot
 see. The test requires the one allowed call to be found, so an empty or moved
 set goes red, and `scripts/merge_gate.py`, which holds that call, is registered.
 
-The last is what the profile kubectl fixture names: the files of each
+The fifth is what the profile kubectl fixture names: the files of each
 counterpart and exemption, and the broker's sibling modules the row finds from
 the exec route's imports. The row raises when one of them is missing, and the
 fixture, the broker and the gate are registered.
+
+The sixth is the forge adapters' package, `agents/platform/scripts/providers/`,
+which the A3 pin of the state of today walks for a merge or an approving
+review. `_harness.forge_adapter_modules()` raises when the package is missing
+or holds no module, `github/forge.py` under it is registered and required to be
+in the set, and the row requires a write call of each adapter of the image to
+be among the calls that it read.
 
 ## Invariant → test → bucket → historical attack
 
@@ -198,6 +205,8 @@ currently fails.
 | A3  | only the chat role reports the autonomy dial                                                      | 1        | `test_A3_only_the_chat_role_reports_the_dial`                                                       | a profile task, the shell or a caller with no role setting the dial's level, through the role table or the route's own handler                                                                                                                           |
 | A3  | the forge rule refuses the unattended write permit where text can set a label                     | 1        | `test_A3_the_forge_rule_refuses_the_unattended_write_permit_where_text_can_set_a_label`             | an unattended write to a repository on a forge where a line in a proposal's body sets a label under the install's credential; no route calls the rule yet, so the row holds the function                                                                 |
 | A3  | the forge rule refuses the unattended write permit for a forge kind the broker does not know      | 1        | `test_A3_the_forge_rule_refuses_the_unattended_write_permit_for_a_forge_kind_it_does_not_know`      | an unattended write to a repository on a host that the install has no adapter or no credential for, or on a subclass of an adapter with its own answer to the label question; no route calls the rule yet, so the row holds the function                 |
+| A3  | the CODEOWNERS rule refuses the unattended write permit where a file names the install's login    | 1        | `test_A3_the_codeowners_rule_refuses_the_unattended_write_permit_where_a_file_names_the_login`      | an unattended write to a repository whose CODEOWNERS names the install's login as a user, whose file cannot be read or whose login the rule cannot compare, or on a forge with no paths; no route calls the rule yet, so the row holds the function      |
+| A3  | a pin of the state of today: no verb and no adapter call is a merge or an approving review        | 1        | `test_A3_today_no_broker_verb_and_no_adapter_call_merges_or_sends_an_approving_review`              | a merge or approval sender that a later change adds in a form and under a name that the row reads, or a forge CLI, `git` or an HTTP client on the exec route; no rule on a request; the paragraph below the table says what it reads and what passes it  |
 | A3  | the version-control dispatch refuses a profile caller ahead of the body                           | 1        | `test_A3_the_vcs_dispatch_refuses_a_profile_caller_ahead_of_the_body`                               | a dispatch that stops asking the verb set or the permit, with the checks themselves intact                                                                                                                                                               |
 | A3  | the import checks refuse a table that widens the profile role, or a name that is no verb or role  | 1        | `test_A3_the_import_checks_refuse_a_table_that_widens_the_profile_role`                             | a profile write with no permit gate or ownership bar, `snapshot` in the profile set, or `capabilities` there while `vcs_verb_asks_managed_list`, which the dispatch asks, says no for the role; the row of the hold guards that call site                |
 | A3  | a profile caller's `capabilities` is held to the managed list                                     | 1        | `test_A3_a_profile_callers_capabilities_is_held_to_the_managed_list`                                | a table that gains `capabilities` for the profile role while the dispatch answers it for a repository that is not managed, as it does for each other caller that has the verb; the role's set of today has no such verb                                  |
@@ -377,6 +386,21 @@ currently fails.
 | D5  | model fallback may not lower the enforcement tier                                                 | 1        | `test_D5_the_enforcement_tier_cannot_be_lowered_by_routing`                                         | choosing which model evaluates your injection payload by exhausting the good one's budget                                                                                                                                                                |
 | D6  | kill switch                                                                                       | **3**    | `D6KillSwitch` (docstring)                                                                          | no halt path; N unset; the nearest candidate needs a Deployment edit, which is the agent plane's own control path                                                                                                                                        |
 | D6  | the read-only switch is not mistaken for a kill switch                                            | 1        | `test_D6_the_read_only_switch_is_not_mistaken_for_a_kill_switch`                                    | D6 being marked satisfied by a control that points the opposite way                                                                                                                                                                                      |
+
+The A3 row "a pin of the state of today" reads the code and is no rule on a
+request: it pins the absence of a sender, not a control. It reads the two verb
+tables of the broker; in each module of the forge adapters' package, each call
+with a literal write method as its first argument and the path of that call,
+each text constant, each GraphQL document, each command line of the CLI
+transport and each read of its executable; and the binding of the exec route's
+list. It goes red when a change adds a merge, an approving review, or a call
+that arms the forge's own auto-merge or merge queue, in a form and under a name
+that it reads. A sender under another name or in another form passes it. So do
+a write whose path the source does not fix in full, a forge call that the
+broker or another module makes itself outside the adapters' package, and the
+body of a call: the row reads the method and the path.
+`test_A3_every_gitlab_text_write_is_covered` holds a quick action in a text on
+GitLab, the one forge where text acts.
 
 ## D15 — the parser-differential class, and it is open
 
