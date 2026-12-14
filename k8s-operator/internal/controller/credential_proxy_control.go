@@ -617,6 +617,23 @@ func (r *PlatformAgentReconciler) reconcileCredentialProxyHandoff(ctx context.Co
 		return 0, nil
 	}
 
+	// Which pods are current: the Deployment's newest ReplicaSet's, once
+	// the Deployment controller has observed its spec and unless the
+	// template carries fields another manager added; otherwise the stamped
+	// template hash, as before (credential_proxy_handoff_currency.go).
+	currentRS, currentRSKnown, err := r.credentialProxyCurrentReplicaSet(ctx, proxyDep)
+	if err != nil {
+		return 0, err
+	}
+	foreign := r.credentialProxyForeignFields(agent, proxyDep)
+	byReplicaSet := currentRSKnown && len(foreign) == 0
+	podMatches := func(pod *corev1.Pod) bool {
+		if byReplicaSet {
+			return podOnReplicaSet(pod, currentRS)
+		}
+		return matchesProxyPodTemplate(pod, proxyDep)
+	}
+
 	probed := make([]brokerPodProbe, 0, len(live))
 	var targetCandidates []brokerPodProbe
 	var retireOnly []brokerPodProbe
@@ -626,7 +643,7 @@ func (r *PlatformAgentReconciler) reconcileCredentialProxyHandoff(ctx context.Co
 			pod:     pod,
 			status:  status,
 			snap:    snap,
-			matches: matchesProxyPodTemplate(pod, proxyDep),
+			matches: podMatches(pod),
 			legacy:  qerr == nil && status == http.StatusNotFound,
 			err:     qerr,
 		}
@@ -693,6 +710,19 @@ func (r *PlatformAgentReconciler) reconcileCredentialProxyHandoff(ctx context.Co
 		}
 		return strings.Compare(a.pod.Name, b.pod.Name)
 	})
+
+	// A rollout the handoff won't promote, because its template carries
+	// fields another manager added, is said so on the PlatformAgent.
+	if currentRSKnown && len(foreign) > 0 && !podOnReplicaSet(targetCandidates[0].pod, currentRS) {
+		for _, c := range targetCandidates[1:] {
+			if podOnReplicaSet(c.pod, currentRS) {
+				credentialProxyHandoffHeldFrom(ctx).set(credentialProxyHandoffHeldMessage(proxyDep, foreign))
+				log.Info("credential-proxy rollout held: its template carries fields another manager added",
+					"deployment", proxyDep.Name, "namespace", proxyDep.Namespace, "pod", c.pod.Name, "active", targetCandidates[0].pod.Name)
+				break
+			}
+		}
+	}
 
 	target := targetCandidates[0]
 	if target.err != nil {
