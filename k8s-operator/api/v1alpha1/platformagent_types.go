@@ -133,7 +133,9 @@ type ProjectPlannerSpec struct {
 // built-in AgentSchedules, and the jobs the agent image ships in the Platform
 // Agent's cron roster. A built-in AgentSchedule's spec is the operator's to
 // write, and the admission policy freezes it except spec.suspend, so this is
-// the one supported way to change a built-in without a release.
+// the one supported way to change a built-in without a release. It also
+// names the chat channel a built-in AgentSchedule's reports post to
+// (destinations).
 type PlatformAgentSchedulesSpec struct {
 	// SuspendAll suspends every built-in schedule that no entry in
 	// overrides names: the built-in AgentSchedules, and the scheduled jobs
@@ -161,6 +163,54 @@ type PlatformAgentSchedulesSpec struct {
 	// +kubebuilder:validation:MaxItems=64
 	// +optional
 	Overrides []AgentScheduleOverride `json:"overrides,omitempty"`
+
+	// Destinations sends a built-in AgentSchedule's reports to a chat channel
+	// other than the home channel, keyed on the schedule's rendered name. It
+	// is independent of overrides: an entry neither suspends nor resumes a
+	// schedule, and a name may be in both lists. Only a built-in AgentSchedule
+	// that posts to chat takes one. An entry that names no built-in, a job id
+	// in the Platform Agent's cron roster, a canary or another schedule that
+	// delivers locally, or a chat platform the A2A gateway does not serve on
+	// this install is not honoured, and is reported on the PlatformAgent's
+	// BuiltinSchedules condition; that schedule's reports keep going to the
+	// home channel. The gateway's bot must be a member of the channel. A
+	// channel the platform refuses fails the post, and the report is not
+	// posted to the home channel in its place.
+	// +listType=map
+	// +listMapKey=name
+	// +kubebuilder:validation:MaxItems=64
+	// +optional
+	Destinations []AgentScheduleDestination `json:"destinations,omitempty"`
+}
+
+// AgentScheduleDestination is the chat channel one built-in AgentSchedule's
+// reports post to: one channel per chat platform, at least one set. With
+// more than one set, a report posts once, on the first of them the A2A
+// gateway serves.
+// +kubebuilder:validation:XValidation:rule="has(self.slack) || has(self.googleChat) || has(self.teams)",message="a destination sets at least one of slack, googleChat and teams"
+type AgentScheduleDestination struct {
+	// Name is the built-in AgentSchedule's rendered name.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	Name string `json:"name"`
+	// Slack is a Slack channel id: a public channel's (C...) or a private
+	// channel's (G...). Not a channel name, and not a direct message.
+	// +kubebuilder:validation:Pattern=`^[CG][A-Z0-9]{2,}$`
+	// +kubebuilder:validation:MaxLength=32
+	// +optional
+	Slack string `json:"slack,omitempty"`
+	// GoogleChat is a Google Chat space name: spaces/<id>.
+	// +kubebuilder:validation:Pattern=`^spaces/[^/\s]+$`
+	// +kubebuilder:validation:MaxLength=64
+	// +optional
+	GoogleChat string `json:"googleChat,omitempty"`
+	// Teams is a Microsoft Teams conversation id (19:... or a:...), with no
+	// thread suffix (;messageid=).
+	// +kubebuilder:validation:Pattern=`^(19:|a:)[^\s/?#%\\]+$`
+	// +kubebuilder:validation:MaxLength=255
+	// +kubebuilder:validation:XValidation:rule="!self.lowerAscii().contains(';messageid=')",message="a Teams destination is a channel, group or personal chat id, with no thread suffix (;messageid=)"
+	// +optional
+	Teams string `json:"teams,omitempty"`
 }
 
 // AgentScheduleOverride suspends, or turns back on, one built-in schedule.
@@ -416,7 +466,11 @@ type ScopeExcludeSpec struct {
 	// nodes of a cluster whose name starts with the excluded name and a hyphen,
 	// or with those 16 characters, are left out too. An entry that names a node
 	// by instance id alone stays in. A read of its node's serial port is
-	// refused. A session's
+	// refused, and so is a describe of its node, the node's boot disk or its
+	// node pool's instance group, all matched by that name; a describe by
+	// numeric id runs, and one whose name the broker can't read, or naming
+	// more than one resource, is refused.
+	// A session's
 	// or profile task's gcloud container clusters list and operations list
 	// leave it out as well (by name, so a same-named cluster elsewhere too).
 	// Every other caller's project-wide reads stay allowed (the project's
@@ -482,6 +536,97 @@ type PlatformAgentIntegrationSpec struct {
 	// cost queries against the install's Cloud Billing export.
 	// +optional
 	BillingExport *BillingExportSpec `json:"billingExport,omitempty"`
+
+	// MCPServers turns on external MCP servers behind the credential broker.
+	// An item in the list is the switch for one server that the broker's code
+	// names: it gives the site and the Secret key with the credential. Empty,
+	// the default, turns on none. An item turns a server on only on a broker
+	// image that serves the server it names.
+	// +listType=map
+	// +listMapKey=name
+	// +kubebuilder:validation:MaxItems=8
+	// +optional
+	MCPServers []ExternalMCPServerSpec `json:"mcpServers,omitempty"`
+
+	// Console configures the gateway's side of the web console (#9208).
+	// +optional
+	Console *ConsoleIntegrationSpec `json:"console,omitempty"`
+}
+
+// ConsoleIntegrationSpec is the gateway's side of the web console.
+type ConsoleIntegrationSpec struct {
+	// IdentityToken is how the A2A gateway checks the ingress gateway's
+	// signed login token, which the web console forwards with a console turn
+	// and a read of a person's conversations: the web console's own setting
+	// (webConsole.gateway.identityToken) less its header. Set, the gateway
+	// serves the console read route and attributes a verified console turn
+	// to its person; unset, it does neither and the console reads no
+	// conversations.
+	// +optional
+	IdentityToken *ConsoleIdentityTokenSpec `json:"identityToken,omitempty"`
+}
+
+// ConsoleIdentityTokenSpec is the login token check the gateway applies.
+// +kubebuilder:validation:XValidation:rule="has(self.jwksUri) != has(self.jwks)",message="set exactly one of jwksUri and jwks"
+type ConsoleIdentityTokenSpec struct {
+	// Issuer is the token's iss, an https address.
+	// +kubebuilder:validation:Pattern=`^https://[^\s/@]+(/\S*)?$`
+	// +kubebuilder:validation:MaxLength=512
+	Issuer string `json:"issuer"`
+
+	// Audiences are the aud values the gateway accepts. Prefer an audience
+	// minted for the gateway alone, where the issuer can mint one, so a
+	// token the console reads can't be replayed to the gateway.
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=16
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=512
+	Audiences []string `json:"audiences"`
+
+	// JWKSURI is where the issuer publishes its keys. It must be reachable
+	// from the gateway's egress policy: a public https address, or one in
+	// the custom egress CIDRs. Otherwise write the keys in with jwks.
+	// +kubebuilder:validation:Pattern=`^https://[^\s/@]+(/\S*)?$`
+	// +kubebuilder:validation:MaxLength=512
+	// +optional
+	JWKSURI string `json:"jwksUri,omitempty"`
+
+	// JWKS is the issuer's key set document, as JSON text.
+	// +kubebuilder:validation:MaxLength=65536
+	// +optional
+	JWKS string `json:"jwks,omitempty"`
+
+	// RequiredClaims names claims the token must carry, each equal to one
+	// of the listed values: what marks the install's own people where the
+	// issuer is a general login system.
+	// +kubebuilder:validation:MaxItems=16
+	// +listType=map
+	// +listMapKey=name
+	// +optional
+	RequiredClaims []ConsoleRequiredClaim `json:"requiredClaims,omitempty"`
+
+	// MaxLifetimeSeconds refuses a token its issuer gave a longer life,
+	// since the console can replay a person's token to the gateway until it
+	// expires. Unset is an hour.
+	// +kubebuilder:validation:Minimum=60
+	// +kubebuilder:validation:Maximum=86400
+	// +optional
+	MaxLifetimeSeconds *int32 `json:"maxLifetimeSeconds,omitempty"`
+}
+
+// ConsoleRequiredClaim is one claim a login token must carry, and the values
+// it may hold.
+type ConsoleRequiredClaim struct {
+	// Name is the claim, e.g. hd.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=128
+	Name string `json:"name"`
+	// Values are the accepted values, compared as exact text.
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=512
+	Values []string `json:"values"`
 }
 
 // GoogleChatSpec contains the configuration for the Google Chat integration,

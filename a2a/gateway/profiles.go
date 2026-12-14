@@ -207,6 +207,16 @@ func routeChildScript(route *profileRoute) string {
 	return route.ChildScript
 }
 
+// submissionDepth is the depth a submission's authority block carries
+// (#9355): a profile child's recorded depth, at least 1, and 0 (no key) for
+// anything else, which the dispatcher never reads a depth from.
+func submissionDepth(ts taskStart) int {
+	if ts.Route == nil || ts.Route.Kind != lib.SubmitKindChild {
+		return 0
+	}
+	return max(1, ts.Depth)
+}
+
 // submissionPayload is the submission's message: the text, for a profile
 // route with parameters, a change requested or a turn cap the
 // taskParameters part beside it, and any extra parts after (a session
