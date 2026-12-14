@@ -511,6 +511,16 @@ func (s *sideDoorAdapter) SubmissionMatched(ctx context.Context, conversation, t
 	return false
 }
 
+// SetChainReader hands the record's chain read to every door that can use it
+// (ChainReaderSink); implemented unconditionally, as SetProbe is.
+func (s *sideDoorAdapter) SetChainReader(read ChainReader) {
+	for _, d := range s.doors {
+		if sink, ok := d.Door.(ChainReaderSink); ok {
+			sink.SetChainReader(read)
+		}
+	}
+}
+
 // SetTaskLocator hands the door task index to every door that can use it
 // (TaskLocatorSink); implemented unconditionally, as SetProbe is.
 func (s *sideDoorAdapter) SetTaskLocator(locate TaskLocator) {

@@ -118,7 +118,7 @@ func armInjectMap(t *testing.T, c *Config) {
 func doorDelegation(t *testing.T) func(*Config) {
 	return func(c *Config) {
 		armDoorMap(t, c)
-		c.TargetAllowedUsers = map[string]map[string][]string{targetPlatform: {a2aBackend: {"1001"}}}
+		c.DoorDelegateAllowedUsers = map[string][]string{a2aBackend: {"1001"}}
 	}
 }
 
@@ -1076,7 +1076,7 @@ func TestTheA2ADoorShowsADelegatingTurnAsOneTask(t *testing.T) {
 	t.Parallel()
 	spawn := &fakeSpawner{}
 	r := startA2ARigOpts(t, func(d *A2ADoor) Adapter { return d }, spawn, func(c *Config) {
-		c.TargetAllowedUsers = map[string]map[string][]string{targetPlatform: {a2aBackend: {a2aTestCaller}}}
+		c.DoorDelegateAllowedUsers = map[string][]string{a2aBackend: {a2aTestCaller}}
 	})
 	ctx := context.Background()
 	root := taskOf(t, r.rpc(t, a2aTestCaller, a2aMethodSend, sendParams("/session how is the fleet?", "m-chain-1", "", false)))
@@ -1314,12 +1314,9 @@ func TestASettledChainProbesAsItsLastTask(t *testing.T) {
 // carries none.
 func TestTheProbesUsageIsTheFrontDoorsTurnsOverTheChain(t *testing.T) {
 	t.Parallel()
-	r, spawn, obs := startObservedRig(t, func(c *Config) {
-		doorDelegation(t)(c)
-		// The door delegates only to a listed target, and a wake only to an
-		// agent profile (delegateEntryCheck), so triage is listed too.
-		c.TargetAllowedUsers["triage"] = map[string][]string{a2aBackend: {"1001"}}
-	})
+	// The door's list covers every target, and a wake delegates only to an
+	// agent profile (delegateEntryCheck), so the wake's child is triage's.
+	r, spawn, obs := startObservedRig(t, doorDelegation(t))
 	// The wake's child is triage's.
 	r.g.profiles.put("triage", &lib.AgentCard{Name: "triage"})
 	ctx := context.Background()
