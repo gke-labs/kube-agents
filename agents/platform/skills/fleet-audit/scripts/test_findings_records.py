@@ -232,6 +232,21 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         self.assertIn("names 2 clusters", err)
 
+    def test_a_skipped_only_record_carrying_a_resolved_entry_is_refused(self):
+        path = self.dir / "skip.json"
+        self.record(path, "skipped", {"cluster": "prod-b", "reason": "control plane unreachable"})
+        # validate_record lets a cluster-less record carry resolved entries
+        # (the parent's own record does); a child's is refused at assemble.
+        self.record(path, "resolved", {"check": "netpol-missing", "cluster": "prod-a", "namespace": "payments",
+                                       "object": "Namespace/payments", "reason": "Re-ran the check; the object is gone."})
+        saved = self.dir / "skip.txt"
+        saved.write_text(audit_report.seal_record(audit_report.load_record_file(str(path), AUDIT)), encoding="utf-8")
+        a = self.child_result("prod-a")
+        rc, out, err = self.assemble([a, saved], expect=["prod-a", "prod-b"])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("skips its cluster but carries", err)
+        self.assertEqual(json.loads(out.read_text())["resolved_because"], [])
+
     def test_record_file_without_expect_cluster_is_refused(self):
         a = self.child_result("prod-a")
         rc, _, err = self.assemble([a])
