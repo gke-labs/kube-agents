@@ -241,11 +241,11 @@ Resize or add them before applying the example. An `e2-standard-4` node has unde
 the system DaemonSets take theirs, so the example's 4 vCPU proxy request fits on none of them.
 On default and fixed profiles (`""`, `small`, `medium`, `fleet`), the proxy Deployment recreates its pod (`Recreate`) and leaves the new proxy pod `Pending` until a node fits.
 
-Under `spec.deployment.sizingProfile: auto`, the proactive floor sets `medium` or `fleet` from the largest tier earned across the table's fleet metrics and PR volume (100 / 500 authored PRs, 25 / 100 open PRs, 100 / 500 node pools). It also promotes or steps down from live pod and broker metrics with no human in the loop.
+Under `spec.deployment.sizingProfile: auto`, the proactive floor sets `medium` or `fleet` from the largest tier earned across the table's live fleet metrics and active PR volume (25 / 100 open PRs, 100 / 500 node pools). It also promotes or steps down from live pod and broker metrics with no human in the loop.
 
 On GKE Autopilot, `medium` and `fleet` raise requests on `agent-api-auth` and the shell sandbox (`500m / 2Gi` on `medium`, `1 / 4Gi` on `fleet`) so non-bursting clusters do not clamp them to their `small` rows. Under `auto` in-cluster, the proxy Deployment rolls with active-standby `RollingUpdate` (`maxSurge: 1, maxUnavailable: 0`): if the new surge pod stays `Pending`, the existing active broker pod keeps serving. Only a fresh install with no running pod stays unavailable until a node fits.
 
-Before each tier transition, the operator checks
+Before each tier transition — and before raising Autopilot gateway or shell requests on a same-tier upgrade — the operator checks
 the namespace's `ResourceQuota` (including the broker's surge pod) and `LimitRange` bounds, not node
 allocatable capacity. It rolls back a `Pending` surge pod past two minutes with `SizingCappedByQuota` (`SurgeUnschedulable`) while keeping the running pod active. A Standard pool still needs nodes that fit the `fleet` row's 4 vCPU proxy
 request (`e2-standard-8` or larger) before load or count reaches `fleet` (`medium`'s 1 vCPU request fits an `e2-standard-4`). A `LimitRange` whose `max`, per container or per pod, is below a row's figure holds

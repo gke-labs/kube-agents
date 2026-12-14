@@ -1245,32 +1245,40 @@ func foldUsageBody(body io.Reader, counters []string, kinds []usageReadingKind) 
 					if fleetShape != nil {
 						switch name {
 						case fleetNodesSeries:
-							if value < float64(math.MaxInt64) {
-								fleetShape.Nodes = int64(value)
+							if value >= float64(math.MaxInt64) {
+								return usageReading{}, &usageScrapeError{Kind: usageScrapeKindSample}
 							}
+							fleetShape.Nodes = int64(value)
 							continue
 						case fleetNodePoolsSeries:
-							if value < float64(math.MaxInt64) {
-								fleetShape.NodePools = int64(value)
+							if value >= float64(math.MaxInt64) {
+								return usageReading{}, &usageScrapeError{Kind: usageScrapeKindSample}
 							}
+							fleetShape.NodePools = int64(value)
 							continue
 						case fleetControllersSeries:
-							if value < float64(math.MaxInt64) {
-								fleetShape.Controllers = int64(value)
+							if value >= float64(math.MaxInt64) {
+								return usageReading{}, &usageScrapeError{Kind: usageScrapeKindSample}
 							}
+							fleetShape.Controllers = int64(value)
 							continue
 						case fleetPodsSeries:
-							if value < float64(math.MaxInt64) {
-								fleetShape.Pods = int64(value)
+							if value >= float64(math.MaxInt64) {
+								return usageReading{}, &usageScrapeError{Kind: usageScrapeKindSample}
 							}
+							fleetShape.Pods = int64(value)
 							continue
 						case fleetMaxClusterPodsSeries:
-							if value < float64(math.MaxInt64) {
-								fleetShape.MaxClusterPods = int64(value)
+							if value >= float64(math.MaxInt64) {
+								return usageReading{}, &usageScrapeError{Kind: usageScrapeKindSample}
 							}
+							fleetShape.MaxClusterPods = int64(value)
 							continue
 						case fleetShapeClustersSeries:
-							if usageLabelValue(metric, fleetShapeOutcomeLabel) == fleetShapeOutcomeCounted && value < float64(math.MaxInt64) {
+							if usageLabelValue(metric, fleetShapeOutcomeLabel) == fleetShapeOutcomeCounted {
+								if value >= float64(math.MaxInt64) {
+									return usageReading{}, &usageScrapeError{Kind: usageScrapeKindSample}
+								}
 								fleetShapeCounted = int64(value)
 							}
 							continue
