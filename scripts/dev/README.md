@@ -8,8 +8,8 @@ shared helpers two of them source live in the sibling [`../installer/`](../insta
 | Script                                     | What it does                                                                            |
 | ------------------------------------------ | --------------------------------------------------------------------------------------- |
 | `audit_canary_compare.py`                  | Compares each recent canary run of a fleet audit with the live run beside it, read-only |
-| `check_image_override.py`                  | Checks the images the operator derives from an agent image override exist (see below)   |
-| `dev_rebuild_agent.sh`                     | Rebuilds the agent image and the two that follow its tag, and redeploys (see below)     |
+| `check_image_override.py`                  | Checks the images an agent image override or a sandbox pin needs exist (see below)      |
+| `dev_rebuild_agent.sh`                     | Rebuilds the agent, its two sidecars and the shell sandbox, and redeploys (see below)   |
 | `measure_kubectl_admission_overhead.sh`    | Times kubectl with and without its wrapper inside a pod; prints p50 and p95 (see below) |
 | `profile_kubectl_costs.py`                 | Profiles each fleet-wide `kubectl get` and writes `deploy/sandbox/kubectl-costs.json`   |
 | `profile_kubectl_costs_job.sh`             | Runs that profiler as a Job on a tier's reference cluster                               |
@@ -18,15 +18,23 @@ shared helpers two of them source live in the sibling [`../installer/`](../insta
 | `teardown_dev_01_gcp_artifact_registry.sh` | Deletes the throwaway dev Artifact Registry this tooling created                        |
 | `update_cluster_name.sh`                   | Patches the target GKE cluster name into the deployed `PlatformAgent` spec; run by hand |
 
-`dev_rebuild_agent.sh` is what `make dev-rebuild-agent` runs. It builds three images under one
-dev tag, because the operator takes two sidecar images from the agent image on the
-`PlatformAgent` (the same registry path and tag): `platform-agent`, `credential-proxy` and
+`dev_rebuild_agent.sh` is what `make dev-rebuild-agent` runs. It builds four images under one
+dev tag. Three go together because the operator takes two sidecar images from the agent image on
+the `PlatformAgent` (the same registry path and tag): `platform-agent`, `credential-proxy` and
 `hermes-bridge`, the last one the bridge binary alone under the same tag
 ([where the bridge runs](../../a2a/docs/hermes-bridge.md)). An operator that has
-`A2A_BRIDGE_IMAGE` or `CREDENTIAL_PROXY_IMAGE` set keeps that image for the sidecar. `kube-proxy`,
-the shell sandbox and the `a2a-*` images follow the operator's image, so a rebuild does not move
-them. Before it patches the `PlatformAgent` it runs `check_image_override.py` and stops if either
-derived image is missing.
+`A2A_BRIDGE_IMAGE` or `CREDENTIAL_PROXY_IMAGE` set keeps that image for the sidecar. The fourth,
+`agent-sandbox`, the operator takes from its own release, so the script pins it with
+`spec.harness.experimental.shellSandbox.image`, because the agent runs skill scripts in the sandbox
+from that image's copy of the skills, and it waits until `<agent>-shell-0` runs that image, so an eval
+run started after it finishes runs the branch's scripts. The pin outlives operator and agent upgrades, and the operator reports
+`ShellSandboxPinned` while it differs from the operator's own image, so returning the install to a
+release starts with `make dev-rebuild-agent ARGS="platform --clear-sandbox-pin"`, which removes every pin of the shape it writes (an `agent-sandbox` image at a `dev-` tag,
+in any registry) from every `PlatformAgent`, warns about and leaves any other pin, waits for the
+`<agent>-shell` StatefulSet to roll off the pinned image, and reads back the image its pod runs.
+`kube-proxy` and the `a2a-*` images follow the operator's image, so a rebuild does not move them.
+Before it patches the `PlatformAgent` it runs `check_image_override.py` and stops if a derived
+image or the sandbox image is missing.
 
 `check_image_override.py` is the same check for an override made any other way, such as
 `helm upgrade --set platformAgent.deployment.image.tag=...` on a shared install. Run it first:
@@ -39,7 +47,9 @@ python3 scripts/dev/check_image_override.py --agent-image <repository>/platform-
 It prints the credential broker and hermes-bridge images the operator will render for that agent
 image, using the operator's own derivation, and exits 1 when one of them is missing from Artifact
 Registry, with the shape of the `credentialProxy.image` or `hermesBridge.image` flags that pin one
-that exists. Pass such pins as `--proxy-image` and `--bridge-image` to check them instead. With
+that exists. Pass such pins as `--proxy-image` and `--bridge-image` to check them instead. A
+sandbox pin goes in as `--sandbox-image`; a missing one also exits 1, naming the
+`spec.harness.experimental.shellSandbox.image` field to point at one that exists. With
 `--context` it reads `CREDENTIAL_PROXY_IMAGE` and `A2A_BRIDGE_IMAGE` off the operator first, since
 either one replaces its derivation, and for a digest-pinned agent image it takes the CR's tag from
 `--cr-tag`. An image it cannot ask about (another registry, or a failed `gcloud` call) is reported

@@ -347,5 +347,411 @@ class RedactReplyTest(unittest.TestCase):
         self.assertIsNone(ccm.redact_reply("gke", call(resourceType="all"), reply({"output": table})))
 
 
+def kubectl(*words):
+    return ["kubectl", *words]
+
+
+TABLE = (
+    "NAME                                                 AGE   READY   STATUS     STATUS AGE\n"
+    "containercluster.container.cnrm.cloud.google.com/c   5d    True    UpToDate   5d\n"
+)
+
+
+class KubectlCheckTest(unittest.TestCase):
+    def test_every_spelling_that_resolves_to_the_two_crds_reaches_them(self):
+        for target in ("containerclusters", "ContainerNodePool", "gcpcontainercluster/c", "pods,containerclusters",
+                       "containerclusters.container.cnrm.cloud.google.com", "gcp", "all",
+                       "containercluster.v1beta1.container.cnrm.cloud.google.com/c", "contaınerclusters"):
+            self.assertTrue(ccm.kubectl_reaches(kubectl("get", target)), target)
+        self.assertTrue(ccm.kubectl_reaches(kubectl(
+            "get", "--raw", "/apis/container.cnrm.cloud.google.com/v1beta1/containerclusters?limit=500")))
+        self.assertTrue(ccm.kubectl_reaches(kubectl(
+            "get", "--raw", "/apis/container%2ecnrm.cloud.google.com/v1beta1/containerclusters")))
+        for argv in (kubectl("get", "pods"), kubectl("get", "-n", "infra", "deploy/web"),
+                     kubectl("api-resources", "-o", "wide"), kubectl("get", "storagebuckets"),
+                     # Groups whose names end with the two kinds' group are other groups.
+                     kubectl("get", "edgecontainerclusters.edgecontainer.cnrm.cloud.google.com", "-A",
+                             "-o", "jsonpath={.items[*].metadata.name}"),
+                     kubectl("get", "--raw", "/apis/edgecontainer.cnrm.cloud.google.com/v1beta1/edgecontainerclusters"),
+                     kubectl("get", "x.edge-container.cnrm.cloud.google.com")):
+            self.assertFalse(ccm.kubectl_reaches(argv), argv)
+
+    def test_forms_that_cant_be_redacted_are_refused(self):
+        refused = {
+            ccm.REFUSED_KUBECTL_DESCRIBE: [kubectl("describe", "containercluster", "c")],
+            ccm.REFUSED_KUBECTL_FORMAT: [
+                kubectl("get", "containerclusters", "-o", "jsonpath={.spec}"),
+                kubectl("get", "containerclusters", "-ojsonpath={.spec}"),
+                kubectl("get", "containerclusters", "-Ao", "custom-columns=M:.spec"),
+                kubectl("get", "containerclusters", "-Ao=go-template={{.spec}}"),
+                kubectl("get", "containerclusters", "--output=template"),
+                kubectl("get", "containerclusters", "--output", "custom-columns-file=f"),
+                kubectl("get", "containerclusters", "-o", "yaml", "--template={{.spec}}"),
+                kubectl("wait", "containercluster/c", "--for=condition=Ready", "-o", "wide"),
+            ],
+            ccm.REFUSED_KUBECTL_WATCH: [
+                kubectl("get", "containerclusters", "-w"),
+                kubectl("get", "containerclusters", "-Aw", "-o", "yaml"),
+                kubectl("get", "containerclusters", "--watch-only"),
+                kubectl("get", "containerclusters", "--watch=false"),
+            ],
+            ccm.REFUSED_KUBECTL_SORT: [
+                kubectl("get", "containerclusters", "--sort-by=.spec.nodeConfig.metadata.k"),
+                kubectl("get", "containerclusters", "--sort_by", "{.spec.location}"),
+            ],
+            ccm.REFUSED_KUBECTL_WAIT: [
+                kubectl("wait", "containercluster/c", "--for=jsonpath={.spec.nodeConfig.metadata.k}=x"),
+                kubectl("wait", "containercluster/c", "--for", "JSONPath={.spec}"),
+            ],
+            ccm.REFUSED_KUBECTL_ARGUMENTS: [
+                kubectl("get", "containerclusters", "-Xo", "yaml"),
+                kubectl("get", "containerclusters", "--no-headers=maybe"),
+            ],
+        }
+        for refusal, argvs in refused.items():
+            for argv in argvs:
+                self.assertEqual(ccm.kubectl_refusal(argv), refusal, argv)
+
+    def test_forms_that_can_be_redacted_and_other_reads_pass(self):
+        for argv in (
+            kubectl("get", "containerclusters"),
+            kubectl("get", "containerclusters", "-A", "-o", "wide", "--show-labels", "-L", "team"),
+            kubectl("get", "containerclusters", "-oyaml"),
+            kubectl("get", "containernodepools", "--output=json", "--sort-by=.metadata.name"),
+            kubectl("get", "containerclusters", "-o", "name"),
+            kubectl("wait", "containercluster/c", "--for=condition=Ready"),
+            kubectl("get", "--raw", "/apis/container.cnrm.cloud.google.com/v1beta1/containerclusters?limit=500"),
+            kubectl("describe", "pod", "web"),
+            kubectl("get", "pods", "-o", "jsonpath={.items[*].metadata.name}", "-w"),
+            kubectl("explain", "containercluster.spec.nodeConfig.metadata"),
+            ["gcloud", "container", "clusters", "describe", "containerclusters"],
+        ):
+            self.assertIsNone(ccm.kubectl_refusal(argv), argv)
+
+
+class KubectlArgvTest(unittest.TestCase):
+    def test_a_table_read_of_the_two_kinds_runs_with_its_kinds_and_header(self):
+        self.assertEqual(ccm.kubectl_argv(kubectl("get", "containerclusters", "--no-headers", "-A")),
+                         (kubectl("get", "containerclusters", "-A", "--show-kind"), True))
+        self.assertEqual(ccm.kubectl_argv(kubectl("get", "gcp", "-o", "wide", "--no_headers=false")),
+                         (kubectl("get", "gcp", "-o", "wide", "--show-kind"), False))
+
+    def test_other_reads_run_as_they_came(self):
+        for argv in (kubectl("get", "containerclusters", "-o", "yaml"), kubectl("get", "pods", "--no-headers"),
+                     kubectl("get", "--raw", "/apis/container.cnrm.cloud.google.com/v1beta1/containerclusters"),
+                     kubectl("wait", "containercluster/c", "--for=condition=Ready")):
+            ran, drop = ccm.kubectl_argv(argv)
+            self.assertIs(ran, argv)
+            self.assertFalse(drop)
+
+
+class KubectlRedactTest(unittest.TestCase):
+    def test_yaml_and_json_reads_lose_values_and_keep_keys_and_settings(self):
+        out, outcome = ccm.kubectl_redact_output(kubectl("get", "containercluster", "c", "-o", "yaml"),
+                                                 yaml.safe_dump(CLUSTER), False)
+        self.assertEqual(outcome, "redacted")
+        self.assertNotIn(PLANTED, out)
+        doc = yaml.safe_load(out)
+        self.assertEqual(set(doc["spec"]["nodeConfig"]["metadata"]), {"startup-script", "k"})
+        self.assertEqual(doc["metadata"]["annotations"]["cnrm.cloud.google.com/project-id"], "p")
+        listing = {"apiVersion": "v1", "kind": "List", "items": [CLUSTER, POOL, POD]}
+        out, outcome = ccm.kubectl_redact_output(kubectl("get", "containerclusters,containernodepools,pods",
+                                                         "--output", "JSON"), json.dumps(listing), False)
+        self.assertEqual(outcome, "redacted")
+        self.assertNotIn(PLANTED, out)
+        self.assertEqual(json.loads(out)["items"][2], POD)
+
+    def test_wait_json_with_several_objects_is_read_object_by_object(self):
+        argv = kubectl("wait", "containerclusters", "--all", "-n", "infra", "--for=condition=Ready", "-o", "json")
+        printed = json.dumps(CLUSTER, indent=4) + "\n" + json.dumps(POOL, indent=4) + "\n"
+        out, outcome = ccm.kubectl_redact_output(argv, printed, False)
+        self.assertEqual(outcome, "redacted")
+        self.assertNotIn(PLANTED, out)
+        documents = [json.loads(document) for document in ccm._json_documents(out)]  # noqa: SLF001 - the reader under test
+        self.assertEqual([document["metadata"]["name"] for document in documents], ["c", "np"])
+        self.assertEqual(set(documents[0]["spec"]["nodeConfig"]["metadata"]), {"startup-script", "k"})
+        others = json.dumps(POD) + "\n" + json.dumps(POD) + "\n"
+        self.assertEqual(ccm.kubectl_redact_output(argv, others, False), (others, "kept"))
+        for broken in (printed + "{", printed + json.dumps({"metadata": {}}), printed.replace("}\n{", "}{\"a\": 1}\n{", 1)):
+            with self.subTest(broken=broken[-40:]):
+                self.assertEqual(ccm.kubectl_redact_output(argv, broken, False),
+                                 (ccm.WITHHELD_KUBECTL_OUTPUT, "withheld"))
+
+    def test_a_raw_read_is_read_as_json(self):
+        listing = {"apiVersion": "container.cnrm.cloud.google.com/v1beta1", "kind": "ContainerClusterList",
+                   "metadata": {"continue": ""}, "items": [CLUSTER]}
+        out, outcome = ccm.kubectl_redact_output(
+            kubectl("get", "--raw", "/apis/container.cnrm.cloud.google.com/v1beta1/containerclusters?limit=500"),
+            json.dumps(listing), False)
+        self.assertEqual(outcome, "redacted")
+        self.assertNotIn(PLANTED, out)
+
+    def test_a_table_with_the_printer_and_label_columns_passes(self):
+        argv = kubectl("get", "containerclusters", "-L", "example.com/team")
+        table = TABLE.replace("STATUS AGE\n", "STATUS AGE   TEAM\n", 1).replace("5d\n", "5d           a\n")
+        self.assertEqual(ccm.kubectl_redact_output(argv, table, False), (table, "kept"))
+        crd = "NAME                                                            CREATED AT\n" \
+              "customresourcedefinition.apiextensions.k8s.io/containerclusters.container.cnrm.cloud.google.com   2026-01-01\n"
+        self.assertEqual(ccm.kubectl_redact_output(
+            kubectl("get", "crd", "containerclusters.container.cnrm.cloud.google.com"), crd, False), (crd, "kept"))
+
+    def test_no_headers_drops_the_header_after_it_is_judged(self):
+        ran, drop = ccm.kubectl_argv(kubectl("get", "containerclusters", "--no-headers"))
+        out, outcome = ccm.kubectl_redact_output(ran, TABLE, False, drop)
+        self.assertEqual((out, outcome), (TABLE.split("\n", 1)[1], "kept"))
+        # The pool's name is a character longer, so its NAME column is too.
+        pools = TABLE.replace("containercluster.", "containernodepool.").replace("NAME ", "NAME  ", 1)
+        two = TABLE + "\n" + pools
+        out, _ = ccm.kubectl_redact_output(ran, two, False, True)
+        self.assertEqual(out, TABLE.split("\n", 1)[1] + "\n" + pools.split("\n", 1)[1])
+
+    def test_output_it_cant_read_is_withheld(self):
+        withheld = (ccm.WITHHELD_KUBECTL_OUTPUT, "withheld")
+        spec_column = TABLE.replace("STATUS AGE", "STARTUP", 1)
+        self.assertEqual(ccm.kubectl_redact_output(kubectl("get", "containerclusters"), spec_column, False), withheld)
+        self.assertEqual(ccm.kubectl_redact_output(kubectl("get", "containerclusters", "-o", "json"),
+                                                   json.dumps(CLUSTER)[:40], False), withheld)
+        self.assertEqual(ccm.kubectl_redact_output(kubectl("get", "containerclusters", "-o", "yaml"),
+                                                   yaml.safe_dump(CLUSTER), True), withheld)
+        self.assertEqual(ccm.kubectl_redact_output(kubectl("get", "containerclusters", "-o", "json"),
+                                                   '{"kind": "List", "kind": "List"}', False), withheld)
+
+    def test_names_waits_and_other_reads_pass_as_they_came(self):
+        for argv, out in (
+            (kubectl("get", "containerclusters", "-o", "name"), "containercluster.container.cnrm.cloud.google.com/c\n"),
+            (kubectl("wait", "containercluster/c", "--for=condition=Ready"), "containercluster/c condition met\n"),
+            (kubectl("get", "pods", "-o", "yaml"), yaml.safe_dump(POD)),
+        ):
+            got, outcome = ccm.kubectl_redact_output(argv, out, False)
+            self.assertEqual(got, out)
+        self.assertEqual(ccm.kubectl_redact_output(kubectl("get", "pods", "-o", "yaml"), "x", True), ("x", None))
+
+
+class KubectlRawTest(unittest.TestCase):
+    RAW = kubectl("get", "--raw", "/apis/container.cnrm.cloud.google.com/v1beta1/containerclusters?limit=500")
+
+    def test_a_typed_lists_items_are_its_kind_whether_or_not_they_name_it(self):
+        bare = {key: value for key, value in CLUSTER.items() if key not in ("apiVersion", "kind")}
+        listing = {"apiVersion": "container.cnrm.cloud.google.com/v1beta1", "kind": "ContainerClusterList", "items": [bare]}
+        out, outcome = ccm.kubectl_redact_output(self.RAW, json.dumps(listing), False)
+        self.assertEqual(outcome, "redacted")
+        self.assertNotIn(PLANTED, out)
+
+    def test_a_raw_answer_that_names_no_kind_is_withheld(self):
+        self.assertEqual(ccm.kubectl_redact_output(self.RAW, json.dumps({"items": [CLUSTER]}), False),
+                         (ccm.WITHHELD_KUBECTL_OUTPUT, "withheld"))
+
+    def test_discovery_of_the_group_passes(self):
+        discovery = json.dumps({"apiVersion": "v1", "kind": "APIResourceList",
+                                "groupVersion": "container.cnrm.cloud.google.com/v1beta1", "resources": []})
+        argv = kubectl("get", "--raw", "/apis/container.cnrm.cloud.google.com/v1beta1")
+        self.assertEqual(ccm.kubectl_redact_output(argv, discovery, False), (discovery, "kept"))
+
+
+class KccHealthReadsTest(unittest.TestCase):
+    """fleet-audit's Config Connector read (kcc_health.read_objects) through
+    the broker's kubectl filter: none of its commands is refused or rewritten,
+    discovery and the namespaces come back as they came, and a redacted page
+    of clusters and node pools gives the same findings as the page itself.
+    (The broker's raw-path rule refuses those pages today, before this
+    filter; this holds if it ever admits them.)"""
+
+    def setUp(self):
+        import sys
+        from pathlib import Path
+
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills" / "fleet-audit" / "scripts"))
+        self.addCleanup(sys.path.pop, 0)
+        import kcc_health
+
+        self.kcc = kcc_health
+
+    def objects(self):
+        def unready(obj, why):
+            obj = json.loads(json.dumps(obj))
+            obj.setdefault("status", {})["conditions"] = [
+                {"type": "Ready", "status": "False", "reason": "DependencyNotReady", "message": why}]
+            return obj
+
+        cluster = unready(CLUSTER, "waiting on a topic")
+        cluster["spec"]["resourceID"] = "real-c"
+        pool = unready(POOL, "waiting on the cluster")
+        pool["metadata"]["namespace"] = "infra"
+        pool["spec"].update(clusterRef={"name": "c"}, location="us-central1",
+                            projectRef={"external": "projects/p2"})
+        return {"containerclusters": [cluster], "containernodepools": [pool]}
+
+    def read(self, filtered):
+        lines = "\n".join(
+            f"{plural:<20} gcp{kind.lower()}   container.cnrm.cloud.google.com/v1beta1   true   {kind}   "
+            "get,list,watch   gcp"
+            for plural, kind in (("containerclusters", "ContainerCluster"), ("containernodepools", "ContainerNodePool"))
+        ) + "\n"
+        objects = self.objects()
+        seen = []
+
+        def run(argv, *, env=None, timeout=None):
+            if argv[1] == "api-resources":
+                out = lines
+            else:
+                plural = argv[3].split("?", 1)[0].rsplit("/", 1)[-1]
+                kind = {"containerclusters": "ContainerClusterList", "containernodepools": "ContainerNodePoolList"}[plural]
+                out = json.dumps({"apiVersion": "container.cnrm.cloud.google.com/v1beta1", "kind": kind,
+                                  "metadata": {"continue": ""}, "items": objects[plural]})
+            if filtered:
+                self.assertIsNone(ccm.kubectl_refusal(argv), argv)
+                ran, drop = ccm.kubectl_argv(argv)
+                self.assertEqual((ran, drop), (argv, False))
+                filtered_out, outcome = ccm.kubectl_redact_output(argv, out, False, drop)
+                seen.append((argv[1], outcome))
+                if argv[1] == "api-resources":
+                    self.assertEqual(filtered_out, out)
+                else:
+                    self.assertEqual(outcome, "redacted")
+                    self.assertNotIn(PLANTED, filtered_out)
+                out = filtered_out
+            return self.kcc.Result(0, out, "")
+
+        import time
+        from pathlib import Path
+
+        read = self.kcc.read_objects(Path("k"), run=run, deadline=time.monotonic() + 60, workers=1,
+                                     kinds=self.kcc.CONTAINER_KINDS)
+        return self.kcc.read_fields(read), seen
+
+    def test_the_redacted_read_gives_the_same_findings(self):
+        plain, _ = self.read(filtered=False)
+        redacted, seen = self.read(filtered=True)
+        self.assertEqual(redacted, plain)
+        records = plain[self.kcc.UNREADY_FIELD]
+        self.assertEqual({r["kind"] for r in records}, {"ContainerCluster", "ContainerNodePool"})
+        cluster = next(r for r in records if r["kind"] == "ContainerCluster")
+        self.assertEqual((cluster["project"], cluster["resource"]), ("p", "real-c"))
+        self.assertEqual(sorted(seen), [("api-resources", None), ("get", "redacted"), ("get", "redacted")])
+
+    def test_the_namespace_read_passes_as_it_came(self):
+        argv = ["kubectl", "get", "namespaces", "-o", "json"]
+        out = json.dumps({"apiVersion": "v1", "kind": "List", "items": [
+            {"apiVersion": "v1", "kind": "Namespace",
+             "metadata": {"name": "infra", "annotations": {"cnrm.cloud.google.com/project-id": "p"}}}]})
+        self.assertIsNone(ccm.kubectl_refusal(argv))
+        self.assertEqual(ccm.kubectl_redact_output(argv, out, False), (out, None))
+
+
+class KubectlReviewFixesTest(unittest.TestCase):
+    def test_yaml_cut_inside_a_lists_items_is_withheld(self):
+        whole = yaml.safe_dump({"apiVersion": "v1", "items": [CLUSTER, POD], "kind": "List"})
+        cut = whole[:whole.index("- apiVersion: v1")]
+        argv = kubectl("get", "containerclusters,pods", "-o", "yaml")
+        self.assertEqual(ccm.kubectl_redact_output(argv, cut, False), (ccm.WITHHELD_KUBECTL_OUTPUT, "withheld"))
+        self.assertEqual(ccm.kubectl_redact_output(argv, whole, False)[1], "redacted")
+
+    def test_an_all_namespaces_listing_judges_only_the_two_kinds_sections(self):
+        pods = "NAMESPACE   NAME      READY   STATUS    RESTARTS   AGE\ninfra       pod/web   1/1     Running   0          5m\n"
+        clusters = ("NAMESPACE   NAME                                                 AGE   READY   STATUS     STATUS AGE\n"
+                    "infra       containercluster.container.cnrm.cloud.google.com/c   5d    True    UpToDate   5d\n")
+        argv = kubectl("get", "all,containerclusters", "--all-namespaces", "--show-kind")
+        out = pods + "\n" + clusters
+        self.assertEqual(ccm.kubectl_redact_output(argv, out, False), (out, "kept"))
+        bad = pods + "\n" + clusters.replace("STATUS AGE", "STARTUP", 1)
+        self.assertEqual(ccm.kubectl_redact_output(argv, bad, False)[1], "withheld")
+
+    def test_show_kind_goes_before_an_end_of_flags(self):
+        self.assertEqual(ccm.kubectl_argv(kubectl("get", "--", "containerclusters"))[0],
+                         kubectl("get", "--show-kind", "--", "containerclusters"))
+
+    def test_a_bare_equals_value_is_read_as_a_string(self):
+        obj = json.loads(json.dumps(CLUSTER))
+        obj["metadata"]["annotations"]["note"] = "="
+        out, outcome = ccm.kubectl_redact_output(kubectl("get", "containercluster", "c", "-o", "yaml"),
+                                                 yaml.safe_dump(obj).replace("note: '='", "note: ="), False)
+        self.assertEqual(outcome, "redacted")
+        self.assertNotIn(PLANTED, out)
+
+    def test_sort_keys_without_a_leading_dot_pass(self):
+        for key in ("metadata.name", "{metadata.name}", ".metadata.creationTimestamp"):
+            self.assertIsNone(ccm.kubectl_refusal(kubectl("get", "containerclusters", "--sort-by", key)), key)
+
+
+
+class KubectlFlagWalkTest(unittest.TestCase):
+    """The argv is read as pflag reads it (review round 1 on the first commit)."""
+
+    def test_a_detached_value_spelled_like_an_output_flag_is_the_value(self):
+        for argv in (
+            kubectl("get", "containerclusters", "-o", "jsonpath={.spec.nodeConfig.metadata}", "-n", "-oname", "-A"),
+            kubectl("get", "containerclusters", "-o", "jsonpath={.spec}", "-L", "-oname"),
+            kubectl("get", "containerclusters", "-o", "jsonpath={.spec}", "--namespace", "-oname"),
+            kubectl("get", "containerclusters", "-o", "jsonpath={.spec}", "-l", "--output=name"),
+        ):
+            self.assertEqual(ccm.kubectl_refusal(argv), ccm.REFUSED_KUBECTL_FORMAT, argv)
+        for argv in (kubectl("get", "containerclusters", "-o", "yaml", "-n", "-oname", "-A"),
+                     kubectl("get", "containercluster", "c", "-o", "yaml", "--ignore-not-found", "--", "-oname")):
+            self.assertIsNone(ccm.kubectl_refusal(argv), argv)
+            out, outcome = ccm.kubectl_redact_output(argv, yaml.safe_dump(CLUSTER), False)
+            self.assertEqual(outcome, "redacted", argv)
+            self.assertNotIn(PLANTED, out)
+
+    def test_two_output_formats_and_unknown_flags_are_refused(self):
+        for argv in (kubectl("get", "containerclusters", "-o", "name", "-o", "jsonpath={.spec}"),
+                     kubectl("get", "containerclusters", "-oname", "--output=yaml"),
+                     kubectl("get", "containerclusters", "--frobnicate", "-o", "yaml"),
+                     kubectl("get", "containerclusters", "-o", "yaml", "-n")):
+            self.assertEqual(ccm.kubectl_refusal(argv), ccm.REFUSED_KUBECTL_ARGUMENTS, argv)
+
+    def test_a_no_headers_value_is_left_where_it_is(self):
+        argv = kubectl("get", "containerclusters", "-L", "--no-headers")
+        self.assertEqual(ccm.kubectl_argv(argv), (argv + ["--show-kind"], False))
+        argv = kubectl("get", "containerclusters", "--no-headers", "-L", "--no-headers")
+        self.assertEqual(ccm.kubectl_argv(argv),
+                         (kubectl("get", "containerclusters", "-L", "--no-headers", "--show-kind"), True))
+
+    def test_verbosity_is_refused_and_a_verbose_read_withheld(self):
+        for words in (["-v=8"], ["-v8"], ["-v", "8"], ["--v=8"], ["--v", "9"], ["--vmodule=round_trippers=9"],
+                      ["-Av8"], ["-o", "yaml", "-v9"]):
+            argv = kubectl("get", "containercluster", "c", *words)
+            self.assertEqual(ccm.kubectl_refusal(argv), ccm.REFUSED_KUBECTL_VERBOSITY, argv)
+            self.assertEqual(ccm.kubectl_argv(argv), (argv, False))
+            self.assertEqual(ccm.kubectl_redact_output(argv, yaml.safe_dump(CLUSTER), False)[1], "withheld")
+        self.assertIsNone(ccm.kubectl_refusal(kubectl("get", "pods", "-v=8")))
+
+    def test_help_passes_as_it_came(self):
+        usage = "Display one or many resources.\n\nUsage:\n  kubectl get [flags]\n"
+        for argv in (kubectl("describe", "containercluster", "--help"), kubectl("get", "containerclusters", "-h"),
+                     kubectl("get", "containerclusters", "-o", "yaml", "--help")):
+            self.assertIsNone(ccm.kubectl_refusal(argv), argv)
+            self.assertEqual(ccm.kubectl_argv(argv), (argv, False))
+        for argv in (kubectl("get", "containerclusters", "-h"), kubectl("get", "containerclusters", "-o", "yaml", "--help")):
+            self.assertEqual(ccm.kubectl_redact_output(argv, usage, False), (usage, "kept"), argv)
+        # A help flag pflag takes as another flag's value is no help.
+        self.assertEqual(ccm.kubectl_refusal(kubectl("describe", "containercluster", "-n", "--help")),
+                         ccm.REFUSED_KUBECTL_DESCRIBE)
+        self.assertEqual(ccm.kubectl_refusal(kubectl("describe", "containercluster", "--help=false")),
+                         ccm.REFUSED_KUBECTL_DESCRIBE)
+
+
+# Tables printed by kubectl's own table printer (k8s.io/cli-runtime v0.37.2 printers.NewTablePrinter,
+# with --show-kind as the broker runs it) from the ContainerCluster CRD's columns, with invented values:
+# empty READY and STATUS cells, labels, <none>, and the padding kubectl leaves at the end of a row.
+KUBECTL_PRINTER_TABLES = {
+    'default': (kubectl("get", "containerclusters"), "NAME                                                             AGE   READY   STATUS               STATUS AGE\ncontainercluster.container.cnrm.cloud.google.com/prod-cluster    5d    True    UpToDate             5d\ncontainercluster.container.cnrm.cloud.google.com/c               12m   False   DependencyNotReady   3m\ncontainercluster.container.cnrm.cloud.google.com/no-status-yet   40s                                \n"),
+    'all-namespaces': (kubectl("get", "containerclusters", "-A"), "NAMESPACE   NAME                                                             AGE   READY   STATUS               STATUS AGE\ninfra       containercluster.container.cnrm.cloud.google.com/prod-cluster    5d    True    UpToDate             5d\ninfra       containercluster.container.cnrm.cloud.google.com/c               12m   False   DependencyNotReady   3m\napps        containercluster.container.cnrm.cloud.google.com/no-status-yet   40s                                \n"),
+    'label-column': (kubectl("get", "containerclusters", "-L", "team", "-L", "example.com/owner"), "NAME                                                             AGE   READY   STATUS               STATUS AGE   TEAM   OWNER\ncontainercluster.container.cnrm.cloud.google.com/prod-cluster    5d    True    UpToDate             5d           sre    \ncontainercluster.container.cnrm.cloud.google.com/c               12m   False   DependencyNotReady   3m                  \ncontainercluster.container.cnrm.cloud.google.com/no-status-yet   40s                                                    \n"),
+    'show-labels': (kubectl("get", "containerclusters", "--show-labels"), "NAME                                                             AGE   READY   STATUS               STATUS AGE   LABELS\ncontainercluster.container.cnrm.cloud.google.com/prod-cluster    5d    True    UpToDate             5d           team=sre\ncontainercluster.container.cnrm.cloud.google.com/c               12m   False   DependencyNotReady   3m           <none>\ncontainercluster.container.cnrm.cloud.google.com/no-status-yet   40s                                             <none>\n"),
+    'wide': (kubectl("get", "containerclusters", "-o", "wide"), "NAME                                                             AGE   READY   STATUS               STATUS AGE\ncontainercluster.container.cnrm.cloud.google.com/prod-cluster    5d    True    UpToDate             5d\ncontainercluster.container.cnrm.cloud.google.com/c               12m   False   DependencyNotReady   3m\ncontainercluster.container.cnrm.cloud.google.com/no-status-yet   40s                                \n"),
+}
+
+
+class KubectlPrinterTablesTest(unittest.TestCase):
+    def test_tables_kubectls_printer_writes_pass_as_they_came(self):
+        for name, (argv, table) in KUBECTL_PRINTER_TABLES.items():
+            with self.subTest(name=name):
+                self.assertEqual(ccm.kubectl_redact_output(argv, table, False), (table, "kept"))
+
+    def test_a_second_word_in_a_printed_cell_is_withheld(self):
+        argv, table = KUBECTL_PRINTER_TABLES["default"]
+        bad = table.replace("DependencyNotReady   3m", "DependencyNotReady   3m x", 1)
+        self.assertEqual(ccm.kubectl_redact_output(argv, bad, False), (ccm.WITHHELD_KUBECTL_OUTPUT, "withheld"))
+
 if __name__ == "__main__":
     unittest.main()

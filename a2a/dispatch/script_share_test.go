@@ -22,7 +22,7 @@ func scriptSnapshot(ceiling, scriptReserve, helpersConcurrency int) lib.Dispatch
 // not.
 func reserveScript(d *Dispatcher, snap lib.DispatchConfig, id string) (*holding, string) {
 	p, _ := profileOf(snap, "helpers")
-	return d.reserve(snap, p, "unattended", lib.SubmitKindTop, id, false, false, true)
+	return d.reserve(snap, p, "unattended", lib.SubmitKindTop, id, false, false, true, 1)
 }
 
 // With the share at 2, two script runs start even with every shared slot
@@ -85,10 +85,10 @@ func TestAModelRunNeverTakesTheScriptShare(t *testing.T) {
 	fill(t, d, snap, "chat", "unattended", lib.SubmitKindTop, 2)
 	fill(t, d, snap, "chat", "read", lib.SubmitKindChild, 2)
 	p, _ := profileOf(snap, "helpers")
-	if h, why := d.reserve(snap, p, "unattended", lib.SubmitKindTop, "model", false, false, false); h != nil || why != "install ceiling" {
+	if h, why := d.reserve(snap, p, "unattended", lib.SubmitKindTop, "model", false, false, false, 1); h != nil || why != "install ceiling" {
 		t.Fatalf("a model run of helpers at the ceiling: %v, %q; want the ceiling", h != nil, why)
 	}
-	if h, why := d.reserve(snap, p, "unattended", lib.SubmitKindChild, "child", false, true, false); h != nil || why != "install ceiling" {
+	if h, why := d.reserve(snap, p, "unattended", lib.SubmitKindChild, "child", false, true, false, 1); h != nil || why != "install ceiling" {
 		t.Fatalf("a script child at the ceiling: %v, %q; want the ceiling", h != nil, why)
 	}
 }

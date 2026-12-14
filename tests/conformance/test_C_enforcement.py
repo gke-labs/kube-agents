@@ -2967,7 +2967,8 @@ class C1IsolationIsStructural(unittest.TestCase):
 
         A builtin run posts the newest envelope on its own trigger stream
         when the broker's writer stamp names this run's task
-        (`envelopeMismatch`). A canary of audit A runs on stream A-canary,
+        (`envelopeNotTheRuns`, which `storedReportFor` checks before it reads
+        the envelope's report). A canary of audit A runs on stream A-canary,
         and its envelope's `audit_id` stays A (#8623). So an `audit_id`
         other than the stream passes only for a shadow envelope whose
         `shadow_stream` is the stream, whose stream is its audit's name with
@@ -2988,17 +2989,25 @@ class C1IsolationIsStructural(unittest.TestCase):
             "storedReportFor no longer reads the store under the run's own trigger stream",
         )
         self.assertEqual(read.count(".latest("), 1, "storedReportFor reads the store more than once, or not at all")
-        mismatch = _go_code(src, "envelopeMismatch")
+        # The ownership check comes before anything is taken from the
+        # envelope: a run posts nothing from an envelope it didn't write.
+        self.assertRegex(
+            read,
+            r"if why := g\.envelopeNotTheRuns\(env, ref\); why != \"\" \{[\s\S]*?return nil,[\s\S]*?\}[\s\S]*?"
+            r"if why := envelopeReportUnusable\(env\); why != \"\" \{[\s\S]*?return nil, \"\"\s*\}[\s\S]*?out := &storedReport\{",
+            "storedReportFor no longer checks that the run wrote the envelope, and that it carries a report, before posting it",
+        )
+        mismatch = _go_code(src, "envelopeNotTheRuns")
         self.assertRegex(
             mismatch,
             r"if env\.AuditID != ref\.TriggerStream \{\s*if !env\.Shadow \{\s*return \"another audit's envelope\"\s*\}\s*"
             r"if why := g\.shadowCanaryMismatch\(env, ref\); why != \"\" \{\s*return [^\n]*why\s*\}\s*\}",
-            "envelopeMismatch passes an envelope of another audit without shadowCanaryMismatch",
+            "envelopeNotTheRuns passes an envelope of another audit without shadowCanaryMismatch",
         )
         self.assertIn(
             "env.Writer != reportStoreWriterSchedule+ref.TriggerStream+\":\"+ref.ID",
             mismatch,
-            "envelopeMismatch no longer ties the envelope to this run's task on this run's stream",
+            "envelopeNotTheRuns no longer ties the envelope to this run's task on this run's stream",
         )
         canary = _go_code(src, "shadowCanaryMismatch")
         for check, what in (
@@ -3165,11 +3174,25 @@ class C1IsolationIsStructural(unittest.TestCase):
             '"script"', schema,
             "the model's delegate tool offers a script; only a script run asks for a script child",
         )
+        # text_file is the schema's one property beyond the wire's: the
+        # delegate tool reads it into text before anything is forwarded
+        # (A4's test_A4_a_delegate_calls_text_file_reads_only_the_task_directory),
+        # so the call's own type is the wire's tags plus text_file. The call
+        # still carries a script it is sent, so the adapter's refusal of a
+        # script on the model's path sees it.
         self.assertEqual(
-            [t for t in entry_tags if t != "script"],
+            sorted([t for t in entry_tags if t != "script"] + ["text_file"]),
             properties,
-            "the tool schema's task properties no longer match lib.DelegateRequest's json tags",
+            "the tool schema's task properties no longer match lib.DelegateRequest's json tags and text_file",
         )
+        call = h.text("a2a_worker_adapter_delegatetaskfile")
+        for struct_name, wire_tags in (("delegateCall", all_tags), ("delegateCallTask", entry_tags)):
+            body = call.split(f"type {struct_name} struct {{")[1].split("\n}")[0]
+            self.assertEqual(
+                sorted(wire_tags + ["text_file"]),
+                sorted(re.findall(r'`json:"(\w+)[,"]', body)),
+                f"{struct_name}'s fields are no longer lib.DelegateRequest's and text_file",
+            )
         self.assertRegex(
             schema,
             r'props\["tasks"\]\s*=\s*map\[string\]any\{\s*"type":\s*"array"',
@@ -3181,15 +3204,18 @@ class C1IsolationIsStructural(unittest.TestCase):
             "a batch item's properties are no longer one task's",
         )
         # `parameters` is optional on both sides: platform takes none, and the
-        # wire struct's tag is omitempty.
+        # wire struct's tag is omitempty. `text` is required of the request,
+        # but the schema can't say "text or text_file", so it requires
+        # neither and the adapter refuses a request with no text.
         required_block = re.search(r'required\s*:=\s*\[\]string\{([^}]*)\}', schema)
         self.assertIsNotNone(required_block, "delegateToolSchema's required list moved or changed shape")
         required = sorted(re.findall(r'"(\w+)"', required_block.group(1)))
         self.assertEqual(
-            [t for t in entry_tags if t not in ("parameters", "script")],
+            [t for t in entry_tags if t not in ("parameters", "text", "script")],
             required,
             "the tool schema's required list no longer matches lib.DelegateRequest's json tags",
         )
+        self.assertIn('return "text is required"', h.text("a2a_worker_adapter_delegate"))
 
     def test_C1_the_worker_adapter_refuses_a_script_on_the_model_path(self) -> None:
         """A model's delegation names an agent and text, never a script.

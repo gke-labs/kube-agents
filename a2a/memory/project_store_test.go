@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 	"unicode/utf8"
 )
 
@@ -804,5 +805,71 @@ func TestAnEmptyAnswerNeverEmptiesTheProjectBank(t *testing.T) {
 				t.Fatalf("%+v; Hindsight calls %v deleted %v, want the index refused and the bank untouched", resp, hs.paths, hs.deleted)
 			}
 		})
+	}
+}
+
+// slowRecallHindsight answers every recall after delay, with one active hit
+// for the repository the recall's tags name, and counts the recalls in
+// flight at once.
+type slowRecallHindsight struct {
+	delay             time.Duration
+	mu                sync.Mutex
+	inFlight, maxSeen int
+}
+
+func (f *slowRecallHindsight) serve(w http.ResponseWriter, r *http.Request) {
+	if !strings.HasSuffix(r.URL.Path, "/memories/recall") {
+		_ = json.NewEncoder(w).Encode(map[string]any{"items": []HindsightDocument{}})
+		return
+	}
+	var body struct {
+		Tags []string `json:"tags"`
+	}
+	raw, _ := io.ReadAll(r.Body)
+	_ = json.Unmarshal(raw, &body)
+	f.mu.Lock()
+	f.inFlight++
+	f.maxSeen = max(f.maxSeen, f.inFlight)
+	f.mu.Unlock()
+	time.Sleep(f.delay)
+	f.mu.Lock()
+	f.inFlight--
+	f.mu.Unlock()
+	repo := strings.TrimPrefix(body.Tags[0], ProjectTagPrefix)
+	_ = json.NewEncoder(w).Encode(map[string]any{"results": []map[string]any{{
+		"id": "m-" + repo, "document_id": DocPrefix + repo + ":LES-2026-300", "text": repo, "tags": body.Tags,
+	}}})
+}
+
+// Several project repositories are recalled side by side, never more than
+// projectRecallConcurrency at once, so eight repositories whose recalls
+// take 400 ms each answer well inside the gateway's 3 s wait (in turn they
+// would take 3.2 s), and the answer keeps the list's order.
+func TestTheProjectQueryRecallsTheRepositoriesSideBySide(t *testing.T) {
+	repos := []string{"acme/p1", "acme/p2", "acme/p3", "acme/p4", "acme/p5", "acme/p6", "acme/p7", "acme/p8"}
+	listProject(t, repos...)
+	hs := &slowRecallHindsight{delay: 400 * time.Millisecond}
+	srv := httptest.NewServer(http.HandlerFunc(hs.serve))
+	defer srv.Close()
+	cur, err := NewCurator(CuratorConfig{RepoDir: t.TempDir(), RepoID: "acme/gitops", Hindsight: NewHindsightClient(srv.URL, DefaultBankID)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	resp := cur.HandleProjectQuery(context.Background(), projectQuery(t, map[string]any{"max_records": maxProjectRecords}))
+	took := time.Since(start)
+	if resp.Error != "" || len(resp.Results) != len(repos) {
+		t.Fatalf("%+v, want one record per repository", resp)
+	}
+	for i, r := range resp.Results {
+		if r.Repo != repos[i] {
+			t.Fatalf("result %d is %s's, want %s's: the list's order", i, r.Repo, repos[i])
+		}
+	}
+	if took >= 3*time.Second {
+		t.Errorf("the query took %v, past the gateway's 3 s wait", took)
+	}
+	if hs.maxSeen != projectRecallConcurrency {
+		t.Errorf("%d recalls in flight at most, want projectRecallConcurrency (%d)", hs.maxSeen, projectRecallConcurrency)
 	}
 }

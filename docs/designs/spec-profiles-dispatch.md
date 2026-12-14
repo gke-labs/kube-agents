@@ -351,8 +351,15 @@ paths:
   dispatcher tells them apart by the submission's requester: the trigger ingress writes
   `trigger`, and every task below copies its parent's. A child the dispatcher re-adopts after a
   restart counts as an unattended chain's until it ends. So a trigger's run and its children
-  never hold the slots people need (a user schedule's run takes its creator's tier, as before). Amended 12/11 (#9351): a
-  script share (`scriptReserve`) sits outside the ceiling, for top-level script runs only (a
+  never hold the slots people need (a user schedule's run takes its creator's tier, as before). Amended 12/11 (#9355): a child below an unattended trigger's run never takes the last
+  free shared slot, which stays for a top-level run, so one fan-out (or several) can't hold
+  every shared slot. A grandchild or deeper may take it, since its parent is waiting on it. That
+  helps only while the slot is free: a second top-level run can take it first, and then two
+  fanned-out chains can each wait on the other until the queue timeout, as before this change.
+  The gateway stamps the depth onto the submission's authority block from its own record of
+  the chain, never from anything the submitting task sends, and a submission without one (an
+  older gateway's) reads as depth 1. A user schedule's chain counts too: its run's block, like
+  every trigger run's, names the `trigger` backend. Amended 12/11 (#9351): a script share (`scriptReserve`) sits outside the ceiling, for top-level script runs only (a
   trigger naming a profile script, which runs no model). While it is above 0 a script run waits
   for the share and never takes a ceiling slot, and no other task takes the share; a script
   child is a child, placed on the ceiling. It defaults to 2 when a bound profile declares
@@ -560,7 +567,7 @@ leave open:
 - **Holding.** The submission stays unacknowledged for the task's whole life. This replaces
   the subagent spec's ack after Job create. The worker renews on its `.lease` subject every
   `renewSeconds`, and the dispatcher extends the record by `leaseSeconds`. When the worker
-  has published the task's terminal it sends a renewal with `final` set (`LeaseRenewal.Final`).
+  has published the task's terminal it sends a renewal with `final` set (`LeaseRenewal.Final`), naming that terminal's state (`LeaseRenewal.State`), which the dispatcher counts and never acts on.
   The dispatcher has no read on `.events`, so that renewal is how it learns the task ended:
   it turns the record into a tombstone and frees the slot, then acks the submission and waits
   for the server to confirm the ack (an ack that never lands, as on a durable the operator

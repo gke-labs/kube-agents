@@ -25,17 +25,32 @@ const (
 
 	taskEndsName     = "task_ends_total"
 	taskDurationName = "task_duration_seconds"
+	// workerStatesName counts the state a worker's final renewal named,
+	// for the tasks that ended finished: the worker's own word, labelled
+	// worker_state so a reader cannot mistake it for an end the dispatcher
+	// decided. No health rule, gate or breaker reads it (the approver's
+	// condition on the split, docs/designs/profile-pod-telemetry.md).
+	workerStatesName = "task_worker_states_total"
 
 	// metricsMaxRequestsInFlight caps concurrent scrapes, as the gateway's
 	// listener does (metricsMaxConnections in a2a/gateway/metrics.go).
 	metricsMaxRequestsInFlight = 16
 
-	// metricsLabelOther stands in for a kind outside the closed list.
+	// metricsLabelOther stands in for a kind or a worker state outside the
+	// closed list.
 	metricsLabelOther = "other"
+	// workerStateUnstated is a final renewal that named no state: a worker
+	// that predates the field.
+	workerStateUnstated = "unstated"
 )
 
-// The values of the end label. finished is the worker's final renewal,
-// which carries no state today, so it says the task ended and not how. Every
+// metricsWorkerStateLabels is every value of the worker_state label, for
+// seed: the terminal states (lib.TaskState.Terminal), other and unstated.
+var metricsWorkerStateLabels = []string{string(lib.StateCompleted), string(lib.StateFailed), string(lib.StateCanceled), string(lib.StateRejected), metricsLabelOther, workerStateUnstated}
+
+// The values of the end label. finished is the worker's final renewal: the
+// end label says the task ended and not how, and the state the renewal names
+// is the worker's own word, counted apart (workerStatesName). Every
 // other end is one the dispatcher decided and wrote itself: a failure, by
 // its reason, a cancel (a stop, or an administrator ending the tier), or a
 // refusal at admission. A task that waited past its queue timeout is a
@@ -70,6 +85,7 @@ type Metrics struct {
 	registry     *prometheus.Registry
 	taskEnds     *prometheus.CounterVec
 	taskDuration *prometheus.HistogramVec
+	workerStates *prometheus.CounterVec
 }
 
 // NewMetrics registers the dispatcher's series.
@@ -80,7 +96,7 @@ func NewMetrics() *Metrics {
 		taskEnds: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: metricsNamespace, Subsystem: metricsSubsystem, Name: taskEndsName,
 			Help: "Profile tasks ended by this dispatcher process, by profile, tier, kind and end. " +
-				"finished is the worker's final renewal and says nothing of the outcome; " +
+				"finished is the worker's final renewal, whose stated outcome is task_worker_states_total; " +
 				"every failed_, canceled and rejected end is the dispatcher's own.",
 		}, labels),
 		taskDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
@@ -90,7 +106,13 @@ func NewMetrics() *Metrics {
 			Buckets: taskDurationBuckets,
 		}, labels),
 	}
-	m.registry.MustRegister(m.taskEnds, m.taskDuration)
+	m.workerStates = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: metricsNamespace, Subsystem: metricsSubsystem, Name: workerStatesName,
+		Help: "The terminal state a worker's final renewal named, for profile tasks that ended finished. " +
+			"This is the worker's own word, not checked by the dispatcher; no alert or gate reads it. " +
+			"unstated is a final renewal that named none.",
+	}, []string{"profile", "tier", "kind", "worker_state"})
+	m.registry.MustRegister(m.taskEnds, m.taskDuration, m.workerStates)
 	return m
 }
 
@@ -120,7 +142,7 @@ func (m *Metrics) taskEnded(profile, tier, kind, end string, ran time.Duration, 
 // increase() over it misses that first end; a series scraped at zero first
 // does not. The dispatcher runs as one pod, and a new pod starts every series
 // again, so ends between its start and its first scrape can still be missed.
-// That is 16 series per profile and tier. Durations are not seeded: the health
+// That is 16 series per profile and tier, and the worker states 12 more. Durations are not seeded: the health
 // rule reads the counter only, and a histogram series is 15 (12 buckets, +Inf,
 // sum, count), up to 150 per profile and tier once each held end has occurred.
 func (m *Metrics) seed(profile, tier, kind string) {
@@ -130,6 +152,40 @@ func (m *Metrics) seed(profile, tier, kind string) {
 	for _, end := range metricsEnds {
 		m.taskEnds.WithLabelValues(profile, tier, kind, end)
 	}
+	for _, state := range metricsWorkerStateLabels {
+		m.workerStates.WithLabelValues(profile, tier, kind, state)
+	}
+}
+
+// workerStateOf bounds a worker's stated state to the label's closed list:
+// a terminal state as itself, any other text as other, none as none. The
+// dispatcher applies it where it reads the renewal, so a worker's text never
+// reaches a log line or a map unbounded.
+func workerStateOf(state lib.TaskState) lib.TaskState {
+	switch {
+	case state == "", state.Terminal():
+		return state
+	}
+	return lib.TaskState(metricsLabelOther)
+}
+
+// workerStated counts the state a finished task's worker named. A state
+// outside the closed list counts as other, none as unstated.
+func (m *Metrics) workerStated(profile, tier, kind string, state lib.TaskState) {
+	if m == nil {
+		return
+	}
+	if !slices.Contains(metricsKinds, kind) {
+		kind = metricsLabelOther
+	}
+	label := string(state)
+	switch {
+	case state == "":
+		label = workerStateUnstated
+	case !state.Terminal():
+		label = metricsLabelOther
+	}
+	m.workerStates.WithLabelValues(profile, tier, kind, label).Inc()
 }
 
 // endOf names the end of a terminal the dispatcher wrote, in state with
@@ -175,6 +231,9 @@ func (d *Dispatcher) countSettled(h *holding, rec lib.LeaseRecord) {
 	}
 	start := recordStart(rec)
 	d.metrics.taskEnded(h.profile, h.tier, h.kind, end, d.now().Sub(start), !start.IsZero())
+	if end == EndFinished {
+		d.metrics.workerStated(h.profile, h.tier, h.kind, h.workerState)
+	}
 }
 
 // Metrics is the dispatcher's series, for its metrics listener.

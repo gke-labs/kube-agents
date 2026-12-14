@@ -15,6 +15,9 @@ from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import chat_message as cm
+
+#: The shared label-check fixtures, beside the Go rule (a2a/lib/chattext).
+CHATTEXT_TESTDATA = Path(__file__).resolve().parents[3] / "a2a" / "lib" / "chattext" / "testdata"
 import slack_presenter as sp
 
 #: The Go port's shared cases (a2a/lib/chatanswer), whose expected values are this module's.
@@ -43,7 +46,7 @@ class StandaloneTest(unittest.TestCase):
             elif isinstance(node, ast.ImportFrom) and node.module:
                 roots.add(node.module.split(".")[0])
         self.assertEqual(
-            roots - {"__future__", "re", "unicodedata", "urllib", "collections", "typing", "chat_notify", "slack_moments", "slack_presenter",
+            roots - {"__future__", "bisect", "re", "unicodedata", "urllib", "collections", "typing", "chat_notify", "slack_moments", "slack_presenter",
                      "slack_status"},
             set(),
         )
@@ -113,6 +116,19 @@ class ButtonTextTest(unittest.TestCase):
         links = cm._links([("\U0001f9d1\u200d\U0001f4bb On-call runbook", "https://example.com/runbook"),
                            ("Pro\u00adcedure", "https://example.com/p")])
         self.assertEqual([l["text"] for l in links], ["\U0001f9d1\U0001f4bb On-call runbook", "Procedure"])
+
+    def test_the_label_host_check_answers_as_the_validator_does(self):
+        # The vector the Go rule and the console page are held to (#9316).
+        cases = json.loads((CHATTEXT_TESTDATA / "label-host-cases.json").read_text())
+        self.assertGreaterEqual(len(cases), 10)
+        for c in cases:
+            with self.subTest(case=c["name"]):
+                self.assertEqual(cm._label_misnames_host(c["label"], c["dest"]), c["misnames"])
+
+    def test_the_ignorable_ranges_are_the_go_rules(self):
+        # chattext.LabelIgnorable's set, which a Go test keeps current in this file.
+        want = json.loads((CHATTEXT_TESTDATA / "label-ignorable-ranges.json").read_text())
+        self.assertEqual([list(r) for r in cm.LABEL_IGNORABLE_RANGES], want)
 
     def test_letters_emoji_and_punctuation_are_kept(self):
         for label in ("Région · Zürich", "🚀 Canary first", "a – b"):
@@ -379,6 +395,16 @@ class PrOpenedTest(unittest.TestCase):
         self.assertEqual(chat["note"], "Opened PR #412 for review.")
         self.assertEqual([link["text"] for link in chat["links"]], ["Open PR ↗", "Files changed ↗"])
         self.assertEqual(chat["links"][1]["url"], pr + "/files")
+
+    def test_a_draft_proposal_says_it_is_a_draft(self):
+        pr = "https://github.com/acme/fleet-config/pull/412"
+        headline = "I opened draft PR #412 in fleet-config. It's yours to review and mark ready."
+        self.assertEqual(cm.pr_message(pr, "fleet-config", "412", f"Opened {pr}", draft=True)["headline"], headline)
+        self.assertTrue(cm.pr_text(pr, "fleet-config", "412", "x", draft=True).startswith(headline))
+        mr = "https://gitlab.com/platform/infra/-/merge_requests/12"
+        mr_headline = "I opened draft merge request !12 in infra. It's yours to review and mark ready."
+        self.assertEqual(cm.pr_message(mr, "infra", "12", f"Opened {mr}", draft=True)["headline"], mr_headline)
+        self.assertTrue(cm.pr_text(mr, "infra", "12", "x", draft=True).startswith(mr_headline))
 
     def test_a_merged_proposal_says_it_auto_merged(self):
         pr = "https://github.com/acme/fleet-config/pull/412"

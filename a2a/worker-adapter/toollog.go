@@ -4,8 +4,14 @@ package workeradapter
 // a tool call starts and one when its result is in, with the task, the
 // harness's id for the call, the tool's name, the status and, on the second,
 // the time between the two as the adapter measured it. A call of the
-// harness's skill tool also names its skill. The lines hold no tool input
-// and no result, and they are not audit records: they are what the harness
+// harness's skill tool also names its skill. A failed read_file call's second
+// line also names the path it asked for and why it failed, as the harness
+// classed it (#9028). The path is bounded to the persona's and the
+// workspace's directories: it is written only when, cleaned, it lies under
+// one of them, and is "other" anywhere else, so the key holds no text from
+// outside those roots. It is cut to the field budget, and written for no successful read
+// and no other tool. Beyond that the lines hold no tool
+// input and no result, and they are not audit records: they are what the harness
 // reported, which a process in the worker can omit or forge
 // (docs/designs/profile-worker-hooks.md, "The per-tool record").
 //
@@ -16,7 +22,12 @@ package workeradapter
 
 import (
 	"log/slog"
+	"path/filepath"
+	"strings"
 	"time"
+	"unicode"
+
+	"github.com/gke-labs/kube-agents/a2a/lib/coreagentwire"
 )
 
 const (
@@ -39,6 +50,9 @@ const (
 	toolLineStatusKey   = "status"
 	toolLineDurationKey = "durationMs"
 	toolLineSkillKey    = "skill"
+	// A failed read_file call's keys (#9028).
+	toolLinePathKey       = "path"
+	toolLineErrorClassKey = "errorClass"
 
 	// toolLineOtherSkill is the skill key's value for a skill call that
 	// names no skill of the task's persona, so the key holds no free text.
@@ -58,7 +72,15 @@ type ToolLines struct {
 	// Skills are the names of the skills of the task's persona: the only
 	// names the skill key carries.
 	Skills []string
+	// PathRoots are the persona's and the workspace's directories: the only
+	// places a failed read's path key names. Workdir, the first, is also what
+	// a relative path is read against, as the harness reads it.
+	PathRoots []string
 }
+
+// toolLineOtherPath is the path key's value for a failed read of a path
+// outside every root, so the key holds no free text.
+const toolLineOtherPath = "other"
 
 // toolLog writes one task's per-tool lines. A nil toolLog writes nothing.
 // It is used from the adapter's event loop only.
@@ -66,6 +88,14 @@ type toolLog struct {
 	log    *slog.Logger
 	task   string
 	skills map[string]bool
+	roots  []string
+	// workdir is what a relative path is read against: PathRoots' first, or
+	// "" when it isn't a usable root.
+	workdir string
+	// scrub is the task's answer scrub (adapter.scrub): the task's seen
+	// values and the shape rules. A path it changes holds a value it
+	// redacts and is written as other. Nil (a test's log) skips it.
+	scrub func(string) string
 	// open is the calls whose result is not in yet, by call id.
 	open map[string]openToolCall
 }
@@ -73,6 +103,7 @@ type toolLog struct {
 type openToolCall struct {
 	tool    string
 	skill   string // the skill key's value, or "" for a tool that is not the skill tool
+	path    string // a read_file call's path, cleaned and cut; written only if it fails
 	started time.Time
 }
 
@@ -85,7 +116,19 @@ func newToolLog(log *slog.Logger, task string, lines *ToolLines) *toolLog {
 	for _, name := range lines.Skills {
 		skills[name] = true
 	}
-	return &toolLog{log: log, task: task, skills: skills, open: map[string]openToolCall{}}
+	var roots []string
+	workdir := ""
+	for i, root := range lines.PathRoots {
+		// Not "/": a root there would bound nothing.
+		if root == "" || !filepath.IsAbs(root) || filepath.Clean(root) == string(filepath.Separator) {
+			continue
+		}
+		roots = append(roots, filepath.Clean(root))
+		if i == 0 {
+			workdir = filepath.Clean(root)
+		}
+	}
+	return &toolLog{log: log, task: task, skills: skills, roots: roots, workdir: workdir, open: map[string]openToolCall{}}
 }
 
 // started writes the first line of a tool call (EventActivity) and keeps the
@@ -96,6 +139,9 @@ func (l *toolLog) started(ev Event) {
 		return
 	}
 	call := openToolCall{tool: truncate(ev.Tool, toolLineFieldMax), started: ev.At}
+	if ev.Tool == coreAgentReadTool {
+		call.path = truncate(l.boundedPath(ev.ReadPath), toolLineFieldMax)
+	}
 	if ev.SkillCall {
 		call.skill = toolLineOtherSkill
 		if l.skills[ev.Skill] {
@@ -132,7 +178,77 @@ func (l *toolLog) ended(ev Event) {
 	if known && !call.started.IsZero() && !ev.At.IsZero() {
 		attrs = append(attrs, toolLineDurationKey, ev.At.Sub(call.started).Milliseconds())
 	}
+	if ev.Failed && call.tool == coreAgentReadTool {
+		// The path only from the kept call: a result carries none.
+		if known && call.path != "" {
+			attrs = append(attrs, toolLinePathKey, call.path)
+		}
+		if class := readErrorClass(ev.ErrorClass); class != "" {
+			attrs = append(attrs, toolLineErrorClassKey, class)
+		}
+	}
 	l.log.Info(toolCallEndedMsg, attrs...)
+}
+
+// boundedPath is a read's path as the line writes it: cleaned, and read
+// against the workdir when relative, if it lies under a root; "other"
+// when it doesn't, or carries a rune logSafe would drop; "" for none.
+func (l *toolLog) boundedPath(path string) string {
+	if path == "" {
+		return ""
+	}
+	// A leading "~" is the harness's home, which no root is: written as
+	// a workspace path it would name a file that was never read.
+	if logSafe(path) != path || strings.HasPrefix(path, "~") {
+		return toolLineOtherPath
+	}
+	// The roots bound where a path points, not what its text holds: a
+	// relative path is joined to the workdir whatever it says, so a
+	// credential handed to read_file as a path would pass the bound. The
+	// scrub runs on the raw text, before the join and Clean reshape it.
+	if l.scrub != nil && l.scrub(path) != path {
+		return toolLineOtherPath
+	}
+	if !filepath.IsAbs(path) {
+		if l.workdir == "" {
+			return toolLineOtherPath
+		}
+		path = filepath.Join(l.workdir, path)
+	}
+	path = filepath.Clean(path)
+	for _, root := range l.roots {
+		if path == root || strings.HasPrefix(path, root+string(filepath.Separator)) {
+			return path
+		}
+	}
+	return toolLineOtherPath
+}
+
+// readErrorClass is a failed read's class as the line writes it: one of the
+// harness's values, "other" for a value it doesn't know (so the key holds no
+// free text), and "" for none, from a harness that classes none.
+func readErrorClass(class string) string {
+	switch class {
+	case "":
+		return ""
+	case coreagentwire.ErrorClassMissing, coreagentwire.ErrorClassRefused, coreagentwire.ErrorClassOther:
+		return class
+	default:
+		return coreagentwire.ErrorClassOther
+	}
+}
+
+// logSafe drops every rune of s that could break or disguise a log line: the
+// control characters (newlines and escapes among them), the line and
+// paragraph separators, and the format characters (bidirectional overrides
+// among them).
+func logSafe(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.In(r, unicode.Zl, unicode.Zp, unicode.Cf) {
+			return -1
+		}
+		return r
+	}, s)
 }
 
 func (l *toolLog) attrs(id string, call openToolCall, status string) []any {
