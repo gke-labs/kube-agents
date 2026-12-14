@@ -104,9 +104,10 @@ spec:
                       type: string
                     mode:
                       default: chat
-                      description:
-                        Mode is chat (the home channel) or local (kept, not
-                        posted).
+                      description: |-
+                        Mode is chat (the home channel, or for a built-in schedule its
+                        destination in the PlatformAgent's spec.schedules.destinations) or local
+                        (kept, not posted).
                       enum:
                         - chat
                         - local
