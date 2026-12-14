@@ -1068,3 +1068,227 @@ class PostMergeSteadyStateTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# --- the project repository (--role project) ---------------------------------
+
+PROJECT_REPO = "gke-agentic/kube-agents-evals-2-project"
+PLANTED_PROJECT_TEXT = "---\nid: PLN-2026-901\nmanaged-by: kube-agents-bench\n---\n"
+FOREIGN_PROJECT_TEXT = "---\nid: PLN-2026-901\n---\nA human's plan.\n"
+
+
+class ContentsOnlyGitHub:
+    """The project repository as a contents: write token reaches it: the
+    repository lookup and its contents, and nothing else (a pull or branch
+    read is a 403, as GitHub answers a token without that permission)."""
+
+    def __init__(self, files=None, default="main", refuse_delete=()):
+        self.files = dict(files or {})
+        self.default = default
+        self.refuse_delete = set(refuse_delete)
+        self.calls = []
+
+    def __call__(self, method, path, token, body=None):
+        self.calls.append((method, path, body))
+        assert token == "tok"
+        if not path.startswith(f"/repos/{PROJECT_REPO}"):
+            raise AssertionError(f"a call outside the project repository: {method} {path}")
+        if method == "GET" and path == f"/repos/{PROJECT_REPO}":
+            return {"default_branch": self.default}
+        if path.startswith(f"/repos/{PROJECT_REPO}/contents/"):
+            file_path = urllib.parse.unquote(path.split("/contents/", 1)[1].split("?", 1)[0])
+            if method == "GET":
+                assert path.endswith(f"?ref={self.default}"), path
+                if file_path not in self.files:
+                    raise _http_error(404)
+                text = self.files[file_path]
+                return {"path": file_path, "sha": f"sha-{len(text)}", "content": base64.b64encode(text.encode()).decode()}
+            if method == "DELETE":
+                if file_path in self.refuse_delete:
+                    raise _http_error(409)
+                assert body["sha"] == f"sha-{len(self.files[file_path])}" and body["branch"] == self.default, body
+                del self.files[file_path]
+                return {}
+        raise _http_error(403)
+
+
+def run_project_main(github, *args, repo=PROJECT_REPO):
+    out, err = io.StringIO(), io.StringIO()
+    with mock.patch.dict(os.environ, {helper.TOKEN_ENV: "tok"}), mock.patch.object(helper.ledgers, "api", github), \
+            mock.patch.object(helper, "pause", lambda s: None), redirect_stdout(out), redirect_stderr(err):
+        rc = helper.main(["--role", "project", "--repo", repo, "--project", PROJECT, "--build", BUILD, *args])
+    return rc, out.getvalue(), err.getvalue()
+
+
+class ProjectRepoResetTest(unittest.TestCase):
+    def test_the_planted_project_files_are_pinned(self):
+        # Literal, as bench/tf/prebuilt/project-planner-fixture/plant.py's
+        # PROJECT_PATHS writes them: the plan and its two quiet-for lessons.
+        self.assertEqual(
+            helper.PROJECT_PLANTED_FILES,
+            ("knowledge/plan/PLN-2026-901.md", "knowledge/lesson/LES-2026-904.md", "knowledge/lesson/LES-2026-905.md"),
+        )
+        self.assertFalse(set(helper.PROJECT_PLANTED_FILES) & set(helper.PLANTED_STACK_FILES))
+
+    def test_labelled_files_go_and_everything_else_stays(self):
+        planted = {path: PLANTED_PROJECT_TEXT for path in helper.PROJECT_PLANTED_FILES}
+        github = ContentsOnlyGitHub(files={**planted, "knowledge/plan/PLN-2026-001.md": PLANTED_PROJECT_TEXT, "planner.yaml": "x: 1\n"})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "project-lease.json"
+            rc, out, err = run_project_main(github, "--scope", "lease", "--record", str(path))
+            record = json.loads(path.read_text())
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(sorted(github.files), ["knowledge/plan/PLN-2026-001.md", "planner.yaml"])
+        self.assertEqual(record["stack_files_deleted"], list(helper.PROJECT_PLANTED_FILES))
+        self.assertEqual((record["role"], record["repo"], record["clean"]), ("project", PROJECT_REPO, True))
+        self.assertIn("deleted 3 stack file(s)", out)
+
+    def test_only_the_repository_lookup_and_the_planted_paths_are_called(self):
+        github = ContentsOnlyGitHub()
+        rc, _, err = run_project_main(github)
+        self.assertEqual(rc, 0, err)
+        reads = [f"/repos/{PROJECT_REPO}/contents/{path}?ref=main" for path in helper.PROJECT_PLANTED_FILES]
+        self.assertEqual([path for _, path, _ in github.calls], [f"/repos/{PROJECT_REPO}", *reads, *reads])
+        self.assertEqual(err, "")
+
+    def test_a_file_without_the_label_stays_and_is_clean(self):
+        plan = helper.PROJECT_PLANTED_FILES[0]
+        github = ContentsOnlyGitHub(files={plan: FOREIGN_PROJECT_TEXT})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "r.json"
+            rc, _, _ = run_project_main(github, "--record", str(path))
+            record = json.loads(path.read_text())
+        self.assertEqual(rc, 0)
+        self.assertIn(plan, github.files)
+        self.assertEqual(record["stack_files_kept"], [plan])
+        self.assertEqual([m for m, _, _ in github.calls if m == "DELETE"], [])
+
+    def test_a_refused_delete_is_not_clean(self):
+        plan = helper.PROJECT_PLANTED_FILES[0]
+        github = ContentsOnlyGitHub(files={plan: PLANTED_PROJECT_TEXT}, refuse_delete={plan})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "r.json"
+            rc, _, err = run_project_main(github, "--record", str(path))
+            record = json.loads(path.read_text())
+        self.assertEqual(rc, 1)
+        self.assertEqual(record["stack_files_undeleted"], [plan])
+        self.assertFalse(record["clean"])
+        self.assertIn("was not deleted", err)
+
+    def test_dry_run_deletes_nothing(self):
+        plan = helper.PROJECT_PLANTED_FILES[0]
+        github = ContentsOnlyGitHub(files={plan: PLANTED_PROJECT_TEXT})
+        rc, out, _ = run_project_main(github, "--dry-run")
+        self.assertEqual(rc, 0)
+        self.assertIn(plan, github.files)
+        self.assertIn("would delete 1 stack file(s)", out)
+
+    def test_any_repository_but_the_leased_projects_project_repository_is_refused(self):
+        for repo in (REPO, "gke-agentic/kube-agents-evals-3-project", "other-org/kube-agents-evals-2-project", "kube-agents-evals-2-project"):
+            with self.subTest(repo=repo):
+                github = ContentsOnlyGitHub()
+                rc, _, err = run_project_main(github, repo=repo)
+                self.assertEqual(rc, 2)
+                self.assertEqual(github.calls, [], "refused before any call")
+                self.assertRegex(err, r"^ERROR: .*(refusing to touch it|is not an owner/name repository)")
+
+    def test_the_project_role_is_github_only_and_takes_no_cluster(self):
+        for extra in (["--forge", "gitlab"], ["--kcc-cluster", "evalfleet-a"]):
+            with self.subTest(extra=extra), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                helper.main(["--role", "project", "--repo", PROJECT_REPO, "--project", PROJECT, "--build", BUILD, *extra])
+
+    def test_the_gitops_role_is_the_default_and_unchanged(self):
+        github = FakeGitHub(pulls=[pull(1)], branches=["fix-payments-api-oom"])
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, {helper.TOKEN_ENV: "tok"}), mock.patch.object(helper.ledgers, "api", github), \
+                mock.patch.object(helper, "pause", lambda s: None), redirect_stdout(out), redirect_stderr(err), \
+                tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "r.json"
+            rc = helper.main(["--repo", REPO, "--project", PROJECT, "--build", BUILD, "--record", str(path)])
+            record = json.loads(path.read_text())
+        self.assertEqual(rc, 0, err.getvalue())
+        self.assertEqual((record["role"], record["closed"]), ("gitops", [1]))
+        contents = {urllib.parse.unquote(p.split("/contents/", 1)[1].split("?", 1)[0]) for _, p, _ in github.calls if "/contents/" in p}
+        self.assertFalse(contents & set(helper.PROJECT_PLANTED_FILES), "the GitOps reset never reads the project files")
+
+
+class ProjectRepoResetStepTest(unittest.TestCase):
+    """reset_project_repo with the mint and the helper stubbed."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = pathlib.Path(tmp.name)
+        (self.dir / "ci_reset_agent_pulls.py").write_text(STUB_HELPER)
+        self.body_file = self.dir / "mint-body"
+
+    def run_step(self, label, key_file="/etc/ledger-app-key/key.pem", project_repo=PROJECT_REPO, mint_rc=None, helper_rc=0):
+        mint = "\n".join(
+            [
+                "_ledger_token_mint() {",
+                f'  printf "%s" "${{LEDGER_MINT_BODY:-}}" > "{self.body_file}"',
+                (f"  return {mint_rc}" if mint_rc is not None else '  echo "tok-write 2026-10-01T23:00:00Z"'),
+                "}",
+                "sleep() { :; }",
+            ]
+        )
+        body = "\n".join(
+            [
+                lifted_line(r"^LEDGER_MINT_RETRYABLE=\d+$"),
+                lifted_line(r"^LEDGER_RESET_MINT_ATTEMPTS=\d+$"),
+                lifted_line(r"^LEDGER_RESET_MINT_RETRY_DELAY=\d+$"),
+                lifted_line(r"^PROJECT_REPO_WRITE_PERMISSIONS=.*$"),
+                f'EVAL_LEDGER_APP_ID=4739812; EVAL_LEDGER_APP_KEY_FILE="{key_file}"',
+                'EVAL_FORGE_KIND="github"',
+                f'EVAL_LEDGER_REPO="{REPO}"; EVAL_PROJECT_REPO="{project_repo}"; PROJECT_ID="{PROJECT}"; BUILD_ID={BUILD}',
+                f'SCRIPT_DIR="{self.dir}"; ARTIFACT_DIR="{self.dir}/artifacts"',
+                mint,
+                lifted("ledger_reset_token"),
+                lifted("forge_write_token"),
+                lifted("reset_project_repo"),
+                f'reset_project_repo "{label}"',
+                'echo "RC=$?"',
+            ]
+        )
+        return run_bash(body, {"HELPER_RC": str(helper_rc)})
+
+    def test_the_mint_is_the_project_repository_and_contents_write_alone(self):
+        result = self.run_step("lease")
+        self.assertIn("RC=0", result.stdout, result.stderr)
+        self.assertEqual(
+            json.loads(self.body_file.read_text()),
+            {"repositories": ["kube-agents-evals-2-project"], "permissions": {"contents": "write"}},
+        )
+
+    def test_the_helper_is_told_the_project_role_and_never_the_token(self):
+        result = self.run_step("lease")
+        argv = json.loads(re.search(r"HELPER argv=(.*)", result.stdout).group(1))
+        self.assertEqual(
+            argv,
+            ["--role", "project", "--repo", PROJECT_REPO, "--project", PROJECT, "--build", BUILD, "--scope", "lease",
+             "--record", f"{self.dir}/artifacts/agent-pulls-reset/project-lease.json"],
+        )
+        self.assertNotIn("tok-write", " ".join(argv))
+        self.assertIn("HELPER token=tok-write", result.stdout)
+
+    def test_no_project_repository_or_no_key_skips_out_loud(self):
+        for kwargs, needle in (({"project_repo": ""}, "has no project repository"), ({"key_file": ""}, "EVAL_LEDGER_APP_KEY_FILE is unset")):
+            with self.subTest(**kwargs):
+                result = self.run_step("lease", **kwargs)
+                self.assertIn(needle, result.stdout)
+                self.assertNotIn("HELPER", result.stdout)
+                self.assertFalse(self.body_file.exists())
+                self.assertIn("RC=0", result.stdout)
+
+    def test_a_refused_mint_or_a_helper_failure_warns_and_returns_one(self):
+        result = self.run_step("lease", mint_rc=1)
+        self.assertIn("does not hold that repository", result.stderr)
+        self.assertNotIn("HELPER", result.stdout)
+        self.assertIn("RC=1", result.stdout)
+        result = self.run_step("lease", helper_rc=1)
+        self.assertIn("the helper exited 1", result.stderr)
+        self.assertIn("RC=1", result.stdout)
+
+    def test_the_lease_time_call_follows_the_pulls_reset_and_never_stops_the_run(self):
+        src = SCRIPT.read_text(encoding="utf-8")
+        self.assertRegex(src, r'(?m)^reset_agent_pulls "lease" \|\| echo "WARNING[^\n]*\nreset_project_repo "lease" \|\| echo "WARNING')

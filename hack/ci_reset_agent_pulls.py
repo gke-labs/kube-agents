@@ -68,6 +68,15 @@ What goes, and what stays:
   only: the GitLab path (hack/ci_gitlab_forge.py) deletes no file, and the
   stacks write to GitHub only.
 
+`--role project` is the leased project's project repository instead
+(`gke-agentic/<project>-project`, docs/ci-pool-projects.md 5.14), run once at
+lease time where the install declares one: only the labelled files that
+bench/tf/prebuilt/project-planner-fixture plants there go (the plan
+knowledge/plan/PLN-2026-901.md and the lessons knowledge/lesson/LES-2026-904.md
+and -905.md), and no pull request or branch is read, since the caller's token
+there is contents: write and nothing else. `expected_project_repo` refuses any
+other repository.
+
 Never any repository but the leased project's: `expected_repo` refuses a pair
 that does not match, and the token the caller minted is narrowed to that one
 repository as well. The token arrives in the environment
@@ -166,6 +175,21 @@ PLANTED_STACK_FILES = (
     "knowledge/lesson/LES-2026-902.md",
     "knowledge/lesson/LES-2026-903.md",
 )
+# The leased project's project repository (docs/ci-pool-projects.md 5.14),
+# <owner>/<PROJECT_ID>-project, and the files
+# bench/tf/prebuilt/project-planner-fixture/plant.py plants there for its plan
+# cases (PROJECT_PATHS), each with the label: the plan and its two quiet-for
+# lessons. `--role project` removes those and nothing else -- no pull request,
+# no branch -- with the token the caller minted for that repository alone,
+# contents: write (PROJECT_REPO_WRITE_PERMISSIONS in hack/ci-eval-pr.sh).
+PROJECT_REPO_SUFFIX = "-project"
+PROJECT_PLANTED_FILES = (
+    "knowledge/plan/PLN-2026-901.md",
+    "knowledge/lesson/LES-2026-904.md",
+    "knowledge/lesson/LES-2026-905.md",
+)
+ROLE_GITOPS = "gitops"
+ROLE_PROJECT = "project"
 # The Config Connector declaration's path, by the name of the seeded cluster
 # that runs Config Connector (KCC_FLEET_SLOT in hack/ci-eval-pr.sh), and that
 # name under the fleet's default cluster_prefix (bench/tf/fleet/variables.tf).
@@ -574,30 +598,7 @@ def reset(
             continue
         record["deleted"].append(name)
     # A file a killed stack unit left on the default branch (planted_stack_files).
-    stack_files = []
-    for path in stack_paths:
-        entry, ours = planted_stack_file(repo, path, default, token)
-        if entry is None:
-            continue
-        if not ours:
-            record["stack_files_kept"].append(path)
-            print(f"  {path} kept, it does not carry the stack label")
-            continue
-        stack_files.append(path)
-        print(f"  {path}, left by an eval stack")
-        if dry_run:
-            continue
-        try:
-            write("DELETE", f"/repos/{repo}/contents/{urllib.parse.quote(path)}", token, {
-                "message": STACK_FILE_DELETE_MESSAGE.format(path=path, scope=scope),
-                "sha": entry["sha"],
-                "branch": default,
-            })
-        except CALL_FAULTS as exc:
-            print(f"  {path} was not deleted ({describe(exc)})", file=sys.stderr)
-            record["stack_files_undeleted"].append(path)
-            continue
-        record["stack_files_deleted"].append(path)
+    stack_files = delete_planted_files(repo, stack_paths, default, token, scope, record, dry_run)
     restore_post_merge_budget(repo, default, token, scope, record, dry_run, kcc_cluster)
     if dry_run:
         print(f"would close {len(agent_pulls)} pull request(s) and delete {len(leftover) - len(record['kept_branches'])} branch(es) in {repo} {scope}")
@@ -624,6 +625,77 @@ def reset(
     return record
 
 
+def delete_planted_files(
+    repo: str, paths: tuple[str, ...], branch: str, token: str, scope: str, record: dict, dry_run: bool
+) -> list[str]:
+    """Delete each of `paths` on `branch` that carries the stack label, and
+    return the ones that did; a file without it stays. Each delete stands
+    alone: one GitHub refuses is recorded and the rest still go."""
+    stack_files = []
+    for path in paths:
+        entry, ours = planted_stack_file(repo, path, branch, token)
+        if entry is None:
+            continue
+        if not ours:
+            record["stack_files_kept"].append(path)
+            print(f"  {path} kept, it does not carry the stack label")
+            continue
+        stack_files.append(path)
+        print(f"  {path}, left by an eval stack")
+        if dry_run:
+            continue
+        try:
+            write("DELETE", f"/repos/{repo}/contents/{urllib.parse.quote(path)}", token, {
+                "message": STACK_FILE_DELETE_MESSAGE.format(path=path, scope=scope),
+                "sha": entry["sha"],
+                "branch": branch,
+            })
+        except CALL_FAULTS as exc:
+            print(f"  {path} was not deleted ({describe(exc)})", file=sys.stderr)
+            record["stack_files_undeleted"].append(path)
+            continue
+        record["stack_files_deleted"].append(path)
+    return stack_files
+
+
+def expected_project_repo(repo: str, project: str) -> None:
+    """Refuse unless `repo` is the leased project's own project repository,
+    <REPO_OWNER>/<project>-project, as ledgers.expected_repo refuses for the
+    GitOps one."""
+    if not project:
+        raise ResetError("no PROJECT_ID: refusing to reset a project repository in an unnamed lease")
+    owner, _, name = repo.partition("/")
+    if not owner or not name or "/" in name:
+        raise ResetError(f"{repo!r} is not an owner/name repository")
+    expected = f"{ledgers.REPO_OWNER}/{project}{PROJECT_REPO_SUFFIX}"
+    if repo != expected:
+        raise ResetError(
+            f"{repo} is not the project repository of the leased project {project} "
+            f"(expected {expected}); refusing to touch it"
+        )
+
+
+def reset_project_files(repo: str, project: str, scope: str, token: str, dry_run: bool, record: dict) -> dict:
+    """Delete the labelled PROJECT_PLANTED_FILES on the project repository's
+    default branch and read them back. Contents only: the token reaches
+    nothing else, so no pull request or branch is read or touched. Fills and
+    returns the record; `clean` says no labelled file is left."""
+    global _rate_limit_waited
+    _rate_limit_waited = 0.0
+    expected_project_repo(repo, project)
+    default = default_branch(repo, token)
+    stack_files = delete_planted_files(repo, PROJECT_PLANTED_FILES, default, token, scope, record, dry_run)
+    if dry_run:
+        if stack_files:
+            print(f"would delete {len(stack_files)} stack file(s) in {repo} {scope}")
+        return record
+    still_files = [path for path in PROJECT_PLANTED_FILES if planted_stack_file(repo, path, default, token)[1]]
+    record["clean"] = not still_files
+    record["finished_at"] = time.strftime(ISO_UTC_FORMAT, time.gmtime(time.time()))
+    print(f"deleted {len(record['stack_files_deleted'])} stack file(s) in {repo} {scope}; {len(still_files)} remain")
+    return record
+
+
 def write_record(path: str, record: dict) -> None:
     try:
         target = pathlib.Path(path)
@@ -635,7 +707,7 @@ def write_record(path: str, record: dict) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--repo", required=True, help="owner/name of the leased project's GitOps repository")
+    parser.add_argument("--repo", required=True, help="owner/name of the leased project's GitOps repository (its project repository with --role project)")
     parser.add_argument("--project", required=True, help="the leased PROJECT_ID the repository must belong to")
     parser.add_argument("--build", required=True, help="the eval build id, for the record")
     parser.add_argument("--scope", default="at lease time", help="what this reset is for, in the record and the log")
@@ -651,14 +723,22 @@ def main(argv: list[str] | None = None) -> int:
         "--kcc-cluster", default="",
         help=f"github only: the seeded cluster that runs Config Connector, whose planted declaration this deletes (default {DEFAULT_KCC_CLUSTER})",
     )
+    parser.add_argument(
+        "--role", choices=(ROLE_GITOPS, ROLE_PROJECT), default=ROLE_GITOPS,
+        help="gitops: --repo is the leased project's GitOps repository, reset whole; project: --repo is its project repository, "
+        "and only the files the planner fixture plants there go (github only)",
+    )
     args = parser.parse_args(argv)
     if args.forge != ledgers.FORGE_GITLAB and (args.host or args.ca_file):
         parser.error("--host and --ca-file apply to --forge gitlab only")
+    if args.role == ROLE_PROJECT and (args.forge != ledgers.FORGE_GITHUB or args.kcc_cluster):
+        parser.error("--role project is github only, and takes no --kcc-cluster")
     token = os.environ.get(TOKEN_ENV, "")
     if not token:
         print(f"ERROR: {TOKEN_ENV} is not set; nothing to authenticate with", file=sys.stderr)
         return 2
     record = new_record(args.repo, args.project, args.build, args.scope, args.dry_run)
+    record["role"] = args.role
     forge = "GitLab" if args.forge == ledgers.FORGE_GITLAB else "GitHub"
     host = args.host or ledgers.FORGE_HOSTS[args.forge]
     limited: tuple = ()
@@ -669,6 +749,8 @@ def main(argv: list[str] | None = None) -> int:
             limited = (gitlab.RateLimited,)
             gitlab.configure_ca(args.ca_file)
             gitlab.reset_merge_requests(args.repo, args.project, args.build, args.scope, token, args.dry_run, record, host=host)
+        elif args.role == ROLE_PROJECT:
+            reset_project_files(args.repo, args.project, args.scope, token, args.dry_run, record)
         else:
             reset(args.repo, args.project, args.build, args.scope, token, args.dry_run, record, kcc_cluster=args.kcc_cluster)
     except ResetError as exc:

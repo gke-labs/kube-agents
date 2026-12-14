@@ -37,6 +37,7 @@ from tests.testing.common import get_isolated_test_env
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 _CI_DEPLOY = _REPO_ROOT / "hack" / "ci-deploy.sh"
+_CI_EVAL_PR = _REPO_ROOT / "hack" / "ci-eval-pr.sh"
 _PROJECT_LIST = _REPO_ROOT / "hack" / "eval" / "project-repos.txt"
 
 _PROJECT_START = "# The project repository (docs/ci-pool-projects.md 5.14)"
@@ -206,6 +207,59 @@ class ForgeArgsTest(unittest.TestCase):
             added["platformAgent.integration.repositories[1].repository"], f"https://{_GHE_HOST}/{_PROJECT_REPO}"
         )
         self.assertEqual(added["platformAgent.integration.repositories[1].role"], "project")
+
+
+def _eval_pr_function(name):
+    match = re.search(rf"^{name}\(\) \{{.*?^\}}", _CI_EVAL_PR.read_text(encoding="utf-8"), re.S | re.M)
+    assert match, f"no {name} in hack/ci-eval-pr.sh"
+    return match.group(0)
+
+
+_EVAL_PR_PROJECT_START = "# The project repository, under the conditions hack/ci-deploy.sh declares one"
+
+
+class EvalProjectRepoTest(unittest.TestCase):
+    """hack/ci-eval-pr.sh names the repository the deploy declared, or none."""
+
+    def _eval(self, listed, kind="github", gitops_override="", ledger=_GITOPS, project=_PROJECT):
+        text = _CI_EVAL_PR.read_text(encoding="utf-8")
+        start = text.index(_EVAL_PR_PROJECT_START)
+        block = text[start : text.index("\nfi\n", start) + len("\nfi\n")]
+        with tempfile.TemporaryDirectory() as tmp:
+            script_dir = pathlib.Path(tmp)
+            (script_dir / "ci-deploy.sh").write_text(_CI_DEPLOY.read_text(encoding="utf-8"), encoding="utf-8")
+            (script_dir / "eval").mkdir()
+            (script_dir / "eval" / "project-repos.txt").write_text(listed, encoding="utf-8")
+            env = {
+                "SCRIPT_DIR": str(script_dir),
+                "PROJECT_ID": project,
+                "EVAL_FORGE_KIND": kind,
+                "EVAL_LEDGER_REPO": ledger,
+                "EVAL_GITOPS_REPO": gitops_override,
+            }
+            out = _run(
+                "set -euo pipefail\n" + _eval_pr_function("eval_project_repo") + "\n" + block + 'printf "RESULT=%s\\n" "${EVAL_PROJECT_REPO}"\n',
+                env,
+            )
+        return out.rpartition("RESULT=")[2].strip()
+
+    def test_a_listed_project_names_the_deploy_repository(self):
+        self.assertEqual(self._eval(f"{_PROJECT}\n"), _resolve(f"{_PROJECT}\n")[0])
+        self.assertEqual(self._eval(f"{_PROJECT}\n"), _PROJECT_REPO)
+
+    def test_where_the_deploy_declares_none_this_names_none(self):
+        listed = f"{_PROJECT}\n"
+        self.assertEqual(self._eval("kube-agents-evals-3\n"), "")
+        self.assertEqual(self._eval(listed, kind="gitlab"), "")
+        self.assertEqual(self._eval(listed, gitops_override=_GITOPS), "")
+        self.assertEqual(self._eval(listed, ledger=""), "")
+
+    def test_the_lift_reads_the_deploy_list_name(self):
+        # The list's name is the deploy's constant, lifted with the function:
+        # one name, so the two scripts cannot read different lists.
+        self.assertRegex(_CI_DEPLOY.read_text(encoding="utf-8"), r'(?m)^EVAL_PROJECT_REPOS_FILE="eval/project-repos\.txt"$')
+        self.assertIn("EVAL_PROJECT_REPOS_FILE=", _eval_pr_function("eval_project_repo"))
+        self.assertNotRegex(_CI_EVAL_PR.read_text(encoding="utf-8"), r"(?m)^EVAL_PROJECT_REPOS_FILE=")
 
 
 def _hashes(values):

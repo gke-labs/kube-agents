@@ -80,9 +80,16 @@ class _Harness(unittest.TestCase):
                 _function("task_stack"),
                 _function("ledger_reset_token"),
                 _function("forge_write_token"),
+                _constant("PROJECT_REPO_WRITE_VARIABLE"),
+                _constant("PROJECT_REPO_WRITE_MARKER_RE"),
+                _constant("PROJECT_REPO_WRITE_PERMISSIONS"),
                 _function("stack_writes_gitops"),
+                _function("stack_writes_project_repo"),
+                _function("write_token_renewer"),
                 _function("start_gitops_write_token"),
                 _function("stop_gitops_write_token"),
+                _function("start_project_write_token"),
+                _function("stop_project_write_token"),
                 # Seconds rather than forty minutes, so the renewal is observable.
                 "LEDGER_TOKEN_RENEW_SECONDS=1",
                 "LEDGER_TOKEN_RENEW_TICK_SECONDS=1",
@@ -369,12 +376,14 @@ class GitopsWriteTokenTest(_Harness):
         # bash 5.2 can drop a trapped signal during a loop jump (`continue` /
         # `break`) or re-enter the parser when a signal lands inside `$(...)`,
         # leaving `stop_gitops_write_token`'s `wait` blocked forever.
-        start_fn = _function("start_gitops_write_token")
-        subshell = re.search(r"^\s*\(\n\s*waited=0.*?^\s*\) &$", start_fn, re.S | re.M)
-        self.assertIsNotNone(subshell, "could not find the renewer subshell in start_gitops_write_token")
+        # Both write tokens' renewers are this one function, started with `&`.
+        for start in ("start_gitops_write_token", "start_project_write_token"):
+            with self.subTest(start=start):
+                self.assertRegex(_function(start), r"\n  write_token_renewer [^\n]* &\n")
+                self.assertNotRegex(_function(start), r"\n  \(\n", "a renewer subshell of its own")
         offenders = find_renewal_trap_offenders(
             (
-                ("start_gitops_write_token subshell", subshell.group(0)),
+                ("write_token_renewer", _function("write_token_renewer")),
                 ("forge_write_token", _function("forge_write_token")),
                 ("ledger_reset_token", _function("ledger_reset_token")),
                 ("_ledger_token_mint", _function("_ledger_token_mint")),
@@ -398,6 +407,189 @@ class GitopsWriteTokenTest(_Harness):
         if "SKIP=" in proc.stdout:
             self.skipTest("this bash has no BASHPID; the Prow image's does")
         self.assertIn("STOPPED=ok", proc.stdout)
+
+
+_PROJECT_REPO = "gke-agentic/kube-agents-evals-2-project"
+
+
+class ProjectWriteTokenTest(_Harness):
+    """The project repository's token: its own repository by name, contents: write only."""
+
+    _task = GitopsWriteTokenTest._task
+
+    def test_the_token_is_narrowed_to_the_project_repository_and_contents_write(self):
+        proc = self._run(
+            """\
+            rc=0
+            start_project_write_token "case rep 1" "${TOKEN_FILE}" || rc=$?
+            echo "RC=${rc}"
+            echo "EXPORTED=${TF_VAR_project_repo_write_token_file}"
+            echo "REPO=${TF_VAR_project_repo}"
+            echo "AT_LAUNCH=$(cat "${TOKEN_FILE}")"
+            echo "MODE=$(stat -c %a "${TOKEN_FILE}" 2>/dev/null || stat -f %Lp "${TOKEN_FILE}")"
+            renewed=""
+            for _ in $(seq 1 50); do renewed="$(cat "${TOKEN_FILE}")"; [ "${renewed}" != "tok-write-1" ] && break; command sleep 0.2; done
+            echo "RENEWED=${renewed}"
+            renewer="${PROJECT_WRITE_TOKEN_RENEWER}"
+            stop_project_write_token "${TOKEN_FILE}"
+            kill -0 "${renewer}" 2>/dev/null && echo "RENEWER=alive" || echo "RENEWER=gone"
+            [ -e "${TOKEN_FILE}" ] && echo "FILE=left" || echo "FILE=removed"
+            echo "UNSET=${TF_VAR_project_repo_write_token_file:-}${TF_VAR_project_repo:-}"
+            """,
+            EVAL_PROJECT_REPO=_PROJECT_REPO,
+        )
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        out = proc.stdout
+        self.assertIn("RC=0", out)
+        self.assertIn(f"EXPORTED={self.tmp / 'unit.gitops-token'}", out)
+        self.assertIn(f"REPO={_PROJECT_REPO}\n", out)
+        self.assertIn("AT_LAUNCH=tok-write-1", out)
+        self.assertIn("MODE=600", out)
+        self.assertRegex(out, r"RENEWED=tok-write-([2-9]|[1-9][0-9]+)\n")
+        self.assertIn("RENEWER=gone", out)
+        self.assertIn("FILE=removed", out)
+        self.assertIn("UNSET=\n", out)
+        self.assertNotIn("tok-write", proc.stderr, "the token is never printed")
+        self.assertNotIn("tok-write-1", out.split("AT_LAUNCH=")[0], "the token is never printed")
+        bodies = self._bodies()
+        self.assertGreaterEqual(len(bodies), 2, "the launch mint and at least one renewal")
+        for body in bodies:
+            self.assertEqual(body, {"repositories": ["kube-agents-evals-2-project"], "permissions": {"contents": "write"}})
+
+    def test_each_token_reaches_only_its_own_repository(self):
+        proc = self._run(
+            """\
+            start_gitops_write_token "case rep 1" "${TOKEN_FILE}"
+            start_project_write_token "case rep 1" "${TOKEN_FILE}.project"
+            echo "GITOPS=$(cat "${TOKEN_FILE}")"
+            echo "PROJECT=$(cat "${TOKEN_FILE}.project")"
+            command sleep 2
+            stop_project_write_token "${TOKEN_FILE}.project"
+            stop_gitops_write_token "${TOKEN_FILE}"
+            """,
+            EVAL_PROJECT_REPO=_PROJECT_REPO,
+        )
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        # Two mints at launch, each to its own file: the tokens differ.
+        self.assertIn("GITOPS=tok-write-1", proc.stdout)
+        self.assertIn("PROJECT=tok-write-2", proc.stdout)
+        gitops_permissions = {"pull_requests": "write", "contents": "write", "issues": "write"}
+        seen = set()
+        for body in self._bodies():
+            self.assertEqual(len(body["repositories"]), 1, f"a mint names one repository: {body}")
+            repo = body["repositories"][0]
+            want = {"kube-agents-evals-2-infra": gitops_permissions, "kube-agents-evals-2-project": {"contents": "write"}}
+            self.assertIn(repo, want)
+            self.assertEqual(body["permissions"], want[repo], repo)
+            seen.add(repo)
+        self.assertEqual(seen, {"kube-agents-evals-2-infra", "kube-agents-evals-2-project"})
+
+    def test_without_a_project_repository_nothing_is_minted_and_the_unit_runs(self):
+        proc = self._run(
+            """\
+            rc=0
+            start_project_write_token "case rep 1" "${TOKEN_FILE}" || rc=$?
+            echo "RC=${rc}"
+            echo "EXPORTED=${TF_VAR_project_repo_write_token_file:-}${TF_VAR_project_repo:-}"
+            [ -e "${TOKEN_FILE}" ] && echo "FILE=written" || echo "FILE=none"
+            stop_project_write_token "${TOKEN_FILE}"
+            """,
+            EVAL_PROJECT_REPO="",
+        )
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        self.assertIn("RC=0", proc.stdout)
+        self.assertIn("EXPORTED=\n", proc.stdout)
+        self.assertIn("FILE=none", proc.stdout)
+        self.assertIn("has no project repository on this install", proc.stdout)
+        self.assertEqual(self._bodies(), [])
+
+    def test_a_refused_mint_writes_nothing_and_says_so(self):
+        proc = self._run(
+            """\
+            rc=0
+            start_project_write_token "case rep 1" "${TOKEN_FILE}" || rc=$?
+            echo "RC=${rc}"
+            echo "EXPORTED=${TF_VAR_project_repo_write_token_file:-}${TF_VAR_project_repo:-}"
+            [ -e "${TOKEN_FILE}" ] && echo "FILE=written" || echo "FILE=none"
+            """,
+            MINT="refused",
+            EVAL_PROJECT_REPO=_PROJECT_REPO,
+        )
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        self.assertIn("RC=1", proc.stdout)
+        self.assertIn("EXPORTED=\n", proc.stdout)
+        self.assertIn("FILE=none", proc.stdout)
+        self.assertIn("does not hold that repository", proc.stderr)
+
+    def test_a_transient_mint_returns_the_retryable_code_and_its_last_line(self):
+        proc = self._run(
+            """\
+            rc=0
+            start_project_write_token "case rep 1" "${TOKEN_FILE}" || rc=$?
+            echo "RC=${rc}"
+            echo "LAST=${PROJECT_WRITE_TOKEN_LAST_FAILURE}"
+            """,
+            MINT="transient",
+            EVAL_PROJECT_REPO=_PROJECT_REPO,
+        )
+        retryable = _constant("LEDGER_MINT_RETRYABLE").split("=", 1)[1]
+        self.assertIn(f"RC={retryable}", proc.stdout)
+        self.assertIn("LAST=GitHub answered HTTP 500 minting", proc.stdout)
+
+    def test_without_the_app_key_a_token_file_the_environment_names_is_kept(self):
+        own = self.tmp / "mine"
+        own.write_text("a developer's token\n")
+        proc = self._run(
+            """\
+            rc=0
+            start_project_write_token "case rep 1" "${TOKEN_FILE}" || rc=$?
+            echo "RC=${rc}"
+            echo "REPO=${TF_VAR_project_repo}"
+            stop_project_write_token "${TOKEN_FILE}"
+            echo "STILL=${TF_VAR_project_repo_write_token_file}"
+            [ -e "${TF_VAR_project_repo_write_token_file}" ] && echo "OWN=kept" || echo "OWN=removed"
+            """,
+            EVAL_LEDGER_APP_KEY_FILE="",
+            EVAL_PROJECT_REPO=_PROJECT_REPO,
+            TF_VAR_project_repo_write_token_file=str(own),
+        )
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        self.assertIn("RC=0", proc.stdout)
+        self.assertIn(f"REPO={_PROJECT_REPO}\n", proc.stdout)
+        self.assertIn(f"STILL={own}", proc.stdout)
+        self.assertIn("OWN=kept", proc.stdout)
+        self.assertEqual(self._bodies(), [])
+
+    def test_without_the_app_key_or_a_file_the_unit_does_not_run(self):
+        proc = self._run(
+            """\
+            rc=0
+            start_project_write_token "case rep 1" "${TOKEN_FILE}" || rc=$?
+            echo "RC=${rc}"
+            """,
+            EVAL_LEDGER_APP_KEY_FILE="",
+            EVAL_PROJECT_REPO=_PROJECT_REPO,
+        )
+        self.assertIn("RC=1", proc.stdout)
+        self.assertIn("has no token to write", proc.stderr)
+
+    def test_only_a_stack_that_declares_the_variable_writes_to_the_project_repository(self):
+        writer = self._task("writer", "prebuilt/writer", 'variable "project_repo_write_token_file" {\n  type = string\n}\n')
+        reader = self._task("reader", "prebuilt/reader", 'variable "project_repo" {\n  type = string\n}\n')
+        gitops = self._task("gitops", "prebuilt/gitops", 'variable "bench_gitops_write_token_file" {\n  type = string\n}\n')
+        quoted = self._task("quoted", "prebuilt/quoted", '# variable "project_repo_write_token_file" {}\n')
+        noop = self._task("noop", "", "")
+        proc = self._run(
+            f"""\
+            for t in writer:{writer} reader:{reader} gitops:{gitops} quoted:{quoted} noop:{noop}; do
+              stack_writes_project_repo "${{t#*:}}" && echo "${{t%%:*}}=yes" || echo "${{t%%:*}}=no"
+            done
+            stack_writes_gitops "{writer}" && echo "AS_GITOPS=yes" || echo "AS_GITOPS=no"
+            """
+        )
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        for line in ("writer=yes", "reader=no", "gitops=no", "quoted=no", "noop=no", "AS_GITOPS=no"):
+            self.assertIn(line, proc.stdout)
 
 
 class WritingStackInputsTest(_Harness):
@@ -452,12 +644,38 @@ class CallSiteTest(unittest.TestCase):
         start = unit.index('start_gitops_write_token "${name} rep ${rep}" "${gitops_token_file}"')
         skip = unit.index('"did not run: no GitOps write token for its stack"')
         bench = unit.index("uv run devops-bench")
-        stop = unit.index('stop_gitops_write_token "${gitops_token_file}"')
+        # The last stop: a project token that fails stops this one first, before the skip.
+        stop = unit.rindex('stop_gitops_write_token "${gitops_token_file}"')
         self.assertLess(unit.index('mint_ledger_token "${name} rep ${rep}"'), writes)
         self.assertLess(writes, start)
         self.assertLess(start, skip)
         self.assertLess(skip, bench)
         self.assertLess(bench, stop)
+
+    def test_run_one_unit_holds_the_project_token_around_devops_bench(self):
+        unit = _function("run_one_unit")
+        writes = unit.index('if stack_writes_project_repo "${task}"; then')
+        start = unit.index('start_project_write_token "${name} rep ${rep}" "${project_token_file}"')
+        skip = unit.index('"did not run: no project repo write token for its stack"')
+        bench = unit.index("uv run devops-bench")
+        stop = unit.rindex('stop_project_write_token "${project_token_file}"')
+        self.assertLess(unit.index('export_writing_stack_inputs "${name} rep ${rep}"'), writes)
+        self.assertLess(writes, start)
+        self.assertLess(start, skip)
+        self.assertLess(skip, bench)
+        self.assertLess(bench, stop)
+        # A refused project token releases the GitOps one before the skip.
+        failure = unit[start:skip]
+        self.assertIn('stop_project_write_token "${project_token_file}"', failure)
+        self.assertIn('stop_gitops_write_token "${gitops_token_file}"', failure)
+        self.assertIn("unset_writing_stack_inputs", failure)
+
+    def test_the_project_inputs_are_exported_by_the_project_token_only(self):
+        text = _CI_EVAL_PR.read_text(encoding="utf-8")
+        outside = text.replace(_function("start_project_write_token"), "")
+        for name in ("TF_VAR_project_repo", "TF_VAR_project_repo_write_token_file"):
+            with self.subTest(name=name):
+                self.assertNotRegex(outside, rf"export [^\n]*\b{name}=")
 
     def test_the_writing_stack_inputs_are_exported_per_unit_only(self):
         # No run-wide export: stale-audit-ledger, unread-target-ledger and
