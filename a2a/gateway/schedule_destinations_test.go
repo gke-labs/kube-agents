@@ -476,7 +476,8 @@ const operatorDestinationsSource = "../../k8s-operator/internal/controller/platf
 // module, so nothing compiles the two paths together. The gateway reads
 // ScheduleDestinationsFile; the operator's source must declare that directory
 // as the gateway's and that file name, and a gateway given no other file
-// reads it.
+// reads it. The operator writes an entry's platform keys too, so its source
+// must declare each with the value the readers look up.
 func TestTheTableFileIsWhereTheOperatorMountsIt(t *testing.T) {
 	t.Parallel()
 	raw, err := os.ReadFile(operatorDestinationsSource)
@@ -486,9 +487,12 @@ func TestTheTableFileIsWhereTheOperatorMountsIt(t *testing.T) {
 	for _, want := range []string{
 		`a2aGatewayScheduleDestinationsDir = "` + ScheduleDestinationsDir + `"`,
 		`"` + lib.ScheduleDestinationsFileName + `"`,
+		`scheduleDestinationKeySlack = "` + lib.ScheduleDestinationKeySlack + `"`,
+		`scheduleDestinationKeyGchat = "` + lib.ScheduleDestinationKeyGchat + `"`,
+		`scheduleDestinationKeyTeams = "` + lib.ScheduleDestinationKeyTeams + `"`,
 	} {
 		if !strings.Contains(string(raw), want) {
-			t.Errorf("%s declares no %s; the gateway would read a file the operator does not mount", operatorDestinationsSource, want)
+			t.Errorf("%s declares no %s; the gateway would read a file the operator does not mount, or a key it does not write", operatorDestinationsSource, want)
 		}
 	}
 	if got, want := (&Gateway{}).scheduleDestinationsPath(), ScheduleDestinationsDir+"/"+lib.ScheduleDestinationsFileName; got != want {
