@@ -1475,6 +1475,11 @@ class EvaluateTest(unittest.TestCase):
         assert "get-server-config lists no EXTENDED channel" in ffs.evaluate(entry, [unlisted], **kwargs)
         assert ffs.evaluate(entry, [regular], **kwargs) == "cluster currentMasterVersion offered_off_channel: observed nothing"
 
+    def test_offered_off_channel_drift_does_not_hold_a_wait(self):
+        # Only the provider's version lists or the next reconcile's pin step
+        # move a master on or off its roster, never a five-minute wait.
+        assert ffs.OP_OFFERED_OFF_CHANNEL in ffs.OPS_A_WAIT_CANNOT_CLEAR
+
     def test_offered_off_channel_is_cluster_only_and_takes_no_value(self):
         def load(entry):
             path = pathlib.Path(tempfile.mkdtemp()) / "fixtures.json"

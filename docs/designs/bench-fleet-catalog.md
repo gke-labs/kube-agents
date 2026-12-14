@@ -156,6 +156,7 @@ its roles are never published.
 | `declared-orphan-snapshot`          | project | 91  | `declared-orphan-snap-<prefix>`, a snapshot of a throwaway disk the planter deleted, taken by no schedule: the GCE compute audit's orphaned-snapshots posture once it is more than 90 full days old, declared on purpose in the GitOps repository's `knowledge/` note and so listed under Declared intent; not ready, not drifted, until then |
 | `orphan-snapshot`                   | project | 91  | `orphan-snap-<prefix>`, the second snapshot of the same disk, undeclared: the control the compute audit keeps filing beside the declared one                                                                                                                                                                                                  |
 | `version-laggard`                   | b       | 0   | Control plane one minor behind the REGULAR channel default                                                                                                                                                                                                                                                                                    |
+| `version-offered-off-channel`       | b       | 0   | Control plane on a patch REGULAR no longer lists that another route still offers, one minor behind REGULAR's default                                                                                                                                                                                                                          |
 | `drift-outlier`                     | c       | 1   | Master authorized networks absent, where a, b and d carry an open block                                                                                                                                                                                                                                                                       |
 | `drift-pool-outlier`                | c       | 1   | `default-pool` on a 50 GB boot disk with `kubeletConfig.podPidsLimit` 4096, where every other pool runs 20 GB and no kubelet block; the drift SOP's `boot-disk` facet reads the disk and its `kubelet-config` facet reads the kubelet block                                                                                                   |
 | `untargeted-compute-class-workload` | c       | 0   | `app-worker-a`, three replicas, no compute-class nodeSelector or affinity, in `seeded-compute-class`, on the cluster whose only untainted pool carries the class label; the pods run                                                                                                                                                          |
@@ -317,7 +318,7 @@ provisioning — it is the SOPs' own age rules. A collector that filters on
 correctly reports no finding and a case asserting one correctly fails.
 
 These are assertable on apply day: `rbac-overgrant`, `no-pdb-workload`, `guaranteed-qos-workload`,
-`declared-no-pdb-workload`, `declared-token-workload`, `declared-overrequest-workload`, `generated-name-family`, `cpu-burst-and-flat`, `declared-single-zone-pool`, `missing-reservation-pool`, `missing-reservation-autoscaled`, `stalled-controller`, `crashloop-workload`, `hpa-saturated`, `version-laggard`, `deprecated-api-caller`, the six
+`declared-no-pdb-workload`, `declared-token-workload`, `declared-overrequest-workload`, `generated-name-family`, `cpu-burst-and-flat`, `declared-single-zone-pool`, `missing-reservation-pool`, `missing-reservation-autoscaled`, `stalled-controller`, `crashloop-workload`, `hpa-saturated`, `version-laggard`, `version-offered-off-channel`, `deprecated-api-caller`, the six
 `readiness-*` roles on slot `b`, the three `zonal-skew-*` roles on slot `d` and the eleven
 upgrade-failure shapes, ten in `seeded-shapes` and one in `seeded-defaults` (`node-local-state`, `deprecated-label-selector`,
 `containerd-socket-agent`, `intree-pd-volume`, `retired-registry-image`, `moving-admission-default`,
@@ -427,8 +428,10 @@ A case touching `version-laggard` may assert that branch (b) was graded, and
 `upgrades-master-behind-offered-elsewhere` does: it requires slot `b`'s major row, so slot `b`
 graded critical, the defect it catches, leaves no such row. That case names
 `version-offered-off-channel` in place of `version-laggard`: the role's `offered_off_channel`
-assertion holds slot `b`'s master off REGULAR's roster and offered by another route, so a night
-on which every route has dropped the patch, or REGULAR lists it again, excuses that case alone.
+assertion asserts that slot `b`'s master is off REGULAR's roster and offered by another route,
+and its `minor_behind_channel_default` assertion the one-minor lag, so a night on which every
+route has dropped the patch, or REGULAR lists it again, excuses that case alone in the eval. Like
+every role's drift, it still fails pool verification.
 
 ## When a fixture goes away
 

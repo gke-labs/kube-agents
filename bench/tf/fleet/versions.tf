@@ -39,7 +39,8 @@ terraform {
       version = "~> 3.0"
     }
     # Runs seeded_b_pin.py: the google provider has no per-channel valid
-    # version list, and seeded-b's pin must come from REGULAR's own (main.tf).
+    # version list, and seeded-b's pin must come from REGULAR's own, a
+    # same-minor step off a withdrawn patch excepted (main.tf).
     external = {
       source  = "hashicorp/external"
       version = "~> 2.3"

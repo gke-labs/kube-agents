@@ -536,10 +536,11 @@ fixtures:
       NO_MINOR_UPGRADES maintenance exclusion. The pin is drawn from REGULAR's
       own list on a create and is the running version inside the lag minor,
       so once REGULAR moves past the running patch the version stays absent
-      from REGULAR until GKE's own patch auto-upgrade moves it; while another
-      roster or validMasterVersions still offers it (so on 2026-10-14; nothing
-      in the stack keeps it) upgrade check 3.1 branch (a) does not fire and
-      the cluster carries branch (b) at major. A held version newer than every
+      from REGULAR until GKE's own patch auto-upgrade moves it, or until no
+      route offers it and seeded_b_pin.py steps it (role
+      version-offered-off-channel). While another roster or
+      validMasterVersions still offers it, upgrade check 3.1 branch (a) does
+      not fire and the cluster carries branch (b) at major. A held version newer than every
       REGULAR patch of its minor is drift (`not_ahead_of_channel` in
       fixtures.json): agents read it as current or ahead, not behind. See
       docs/designs/bench-fleet-catalog.md.
@@ -554,12 +555,16 @@ fixtures:
       channel no longer lists that another route at the location still
       offers: another channel's validVersions or validMasterVersions. The
       precondition of upgrades-master-behind-offered-elsewhere, held as its
-      own role so that drift here excuses that case and no other. On
+      own role so that drift here excuses that case and no other in the
+      eval; like every role, drift here still fails pool verification. It
+      also asserts the one-minor lag behind REGULAR's default, so that the
+      role holds the case's whole precondition. On
       REGULAR's roster the case passes without exercising the route check;
       offered by no route, branch (a) critical is correct and the case
       fails a correct run. seeded_b_pin.py steps a master offered by no
       route to a patch of its minor that only another route offers and that
-      is not newer than REGULAR's newest patch of that minor.
+      is not newer than REGULAR's newest patch of that minor, with no upper
+      limit when REGULAR lists no patch of the minor.
 
   - role: drift-outlier
     slot: c

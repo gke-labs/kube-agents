@@ -38,10 +38,13 @@ another route offers, fails a correct run. The pin then steps to the newest
 patch of the running minor above it that REGULAR does not list, another route
 does, and that is not newer than REGULAR's newest patch of that minor (a patch
 ahead of every REGULAR patch reads as current or ahead to agents, the
-version-laggard role's `not_ahead_of_channel`). A REGULAR cluster accepts such
-a patch: measured on 2026-12-14, GKE created a REGULAR cluster at
-us-central1-a on 1.35.9-gke.1673001, which STABLE and validMasterVersions
-listed and REGULAR did not. With no such patch the running version stays.
+version-laggard role's `not_ahead_of_channel`). When REGULAR lists no patch
+of that minor there is no upper limit. A REGULAR cluster accepts such a
+patch: measured on 2026-12-14 at us-central1-a, GKE created a REGULAR cluster
+on 1.35.9-gke.1673001, which STABLE and validMasterVersions listed and REGULAR
+did not, and upgraded the master of an existing REGULAR cluster from
+1.35.8-gke.1796003 to it, the clusters.update this pin asks for. With no such
+patch the running version stays.
 
 The provider only ever raises a master, so no choice asks for a downgrade. A read that fails exits non-zero with the reason: it is the
 data source failing, never a create.

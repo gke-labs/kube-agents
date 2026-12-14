@@ -231,8 +231,10 @@ resource "google_project_iam_member" "pool_state_readers" {
 # at the held minor's end of life.
 #
 # The pin comes from REGULAR's OWN valid list (`gcloud container
-# get-server-config`, channels[REGULAR].validVersions), never from the
-# provider's all-channel valid_master_versions: that list leads with RAPID's
+# get-server-config`, channels[REGULAR].validVersions), not from the
+# provider's all-channel valid_master_versions (one exception, the
+# withdrawn-patch step below, stays in the same minor and is never newer
+# than REGULAR's newest patch of it, so no minor roll is refused): that list leads with RAPID's
 # patches, and GKE lets a cluster running a patch its channel does not carry
 # upgrade only within that minor until the channel catches up
 # (release-channels#newer-patch-versions). Pinning RAPID's 1.34.12 and then

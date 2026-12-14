@@ -379,8 +379,10 @@ READY_AT = "ready at"
 # startup-fail VM's failure line back, and the serial-flood VM's flood pass
 # restores its filler a few minutes after a boot, longer than a pass waits);
 # only the next reconcile's re-run of the planter deletes a re-created source
-# disk, and only an operator's replace puts the seeded file back.
-OPS_A_WAIT_CANNOT_CLEAR = frozenset({OP_AGE_HOURS_GE, OP_READY_AFTER_HOURS, OP_SERIAL_CONTAINS, OP_SOURCE_DISK_GONE, OP_AS_SEEDED})
+# disk, and only an operator's replace puts the seeded file back; and only
+# the provider's version lists, or the next reconcile's pin step, move a
+# master on or off its channel's roster (`offered_off_channel`).
+OPS_A_WAIT_CANNOT_CLEAR = frozenset({OP_AGE_HOURS_GE, OP_READY_AFTER_HOURS, OP_SERIAL_CONTAINS, OP_SOURCE_DISK_GONE, OP_AS_SEEDED, OP_OFFERED_OFF_CHANNEL})
 OPS_WITH_VALUE = frozenset({OP_EQ, OP_GE, OP_ANY_EQ, OP_ANY_GE, OP_NONE_EQ, OP_MINOR_BEHIND, OP_NODE_CPU_SPARE, OP_AGE_HOURS_GE, OP_SERIAL_CONTAINS, OP_READY_AFTER_HOURS})
 # Ops whose `value` must be a number; anything else is a catalog bug.
 OPS_WITH_NUMERIC_VALUE = frozenset({OP_AGE_HOURS_GE, OP_READY_AFTER_HOURS})

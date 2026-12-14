@@ -3262,6 +3262,13 @@ class FixtureDrift(unittest.TestCase):
         # An unset channel on the same op is the stack's to restore: the re-apply advice.
         unset = self.judge(with_lines([['cluster currentMasterVersion not_ahead_of_channel: observed "1.34.12-gke.1011000"; release channel unset']]))["advice"]
         self.assertIn("re-applied", unset)
+        # On the roster only the provider clears it; offered by no route, the pin step can: the re-apply advice.
+        on_roster = 'cluster currentMasterVersion offered_off_channel: observed "1.35.10-gke.1204000", on REGULAR\'s roster, so the route check is not exercised'
+        roster_only = self.judge(with_lines([[on_roster]]))["advice"]
+        self.assertIn("until the provider drops it from that roster", roster_only)
+        self.assertNotIn("re-applied", roster_only)
+        no_route = self.judge(with_lines([['cluster currentMasterVersion offered_off_channel: observed "1.35.8-gke.1975000", offered by no route at the location']]))["advice"]
+        self.assertIn("re-applied", no_route)
 
     def test_the_same_role_on_the_same_project_two_scans_running_degrades(self):
         result = self.judge(scan(drifted={project(1): [DRIFT_ROLE]}, previous={project(1): [DRIFT_ROLE]}))

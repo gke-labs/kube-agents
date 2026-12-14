@@ -133,14 +133,18 @@ has moved past (`upgrades-readiness-target-patch-valid`,
 between a channel roll and the next reconcile. The one exception is a running patch no
 route at the zone offers any more: the script steps it to the newest patch of its minor
 above it that REGULAR does not list, another route offers, and that is not newer than
-REGULAR's newest patch of that minor, so the master stays off REGULAR's roster and offered.
-GKE's own patch auto-upgrade, which the
+REGULAR's newest patch of that minor (with no upper limit when REGULAR lists no patch of the
+minor), so the master stays off REGULAR's roster and offered. An existing REGULAR cluster accepts
+that master upgrade: in a dev project on 2026-12-14 one moved from `1.35.8-gke.1796003` to the
+STABLE-only `1.35.9-gke.1673001`. GKE's own patch auto-upgrade, which the
 exclusion lets through, can still move the master within the minor in a maintenance
 window once the channel's upgrade target passes it. The pin is drawn from
 REGULAR's own version list by `seeded_b_pin.py` (one of the stack's two `external` data sources),
-never from the provider's all-channel list: GKE lets a cluster running a patch its
-channel does not carry upgrade only within that minor, so a pin from a newer channel
-turns the next minor roll into a refused apply on every project. When `seeded-b` is
+not from the provider's all-channel list, the withdrawn-patch step above excepted: GKE lets a
+cluster running a patch its channel does not carry upgrade only within that minor, so a pin from
+a newer channel turns the next minor roll into a refused apply on every project. The step does
+not cause that: it stays in the same minor and is never newer than REGULAR's newest patch of it,
+so REGULAR still carries a patch the next minor roll can start from. When `seeded-b` is
 found below the lag minor on such a patch, the script steps it first, to the newest
 REGULAR patch of that minor above the running one if there is one, else holds it at the
 running version, and the apply after that step does the minor bump, one minor per apply
@@ -183,7 +187,7 @@ shows that one in-place update, by design; it is the window rolling forward, not
 drift. The exclusion gates GKE's _automatic_ upgrades only; manually initiated upgrades
 (including the provider's) begin immediately and ignore maintenance policy. What gates
 those is GKE's channel rule above, which is why the pin stays inside REGULAR's own
-list. The window has a hard ceiling the API enforces: an
+list, apart from the same-minor withdrawn-patch step. The window has a hard ceiling the API enforces: an
 exclusion cannot outlive the held minor's end of life (observed live: 1.34 capped at
 2027-01-25), so as EOL approaches, applies start failing with exactly that 400 — the
 built-in warning to shorten the window variable or plan the re-lag. The exclusion therefore dies in one of

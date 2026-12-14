@@ -1796,7 +1796,9 @@ so and name the remedy instead: an `age_hours_ge` line, seeded-c's `createTime` 
 24-hour age gate, clears itself at `createTime` plus 24 hours and the advice gives that time
 to retest after, and a `version-laggard` line reading `not_ahead_of_channel` with "newer than
 every", a master ahead of its channel, clears when REGULAR ships a newer patch of the minor `seeded_b_pin.py` holds, or sooner when seeded-b is
-re-created under a lease, and a `declared-*` line reading `as_seeded`, the pool repository's
+re-created under a lease, a `version-offered-off-channel` line reading `offered_off_channel` with
+"on REGULAR's roster", which `seeded_b_pin.py` keeps until the provider drops that patch from the
+roster, and a `declared-*` line reading `as_seeded`, the pool repository's
 declared-intent note not the one provisioning seeds (reachable from a hand-published document
 only, since this job reads no repository), clears when the pool owner runs the command the drift
 line names, which prints the replace command; one ordinary drift line beside them keeps the re-apply advice, the
