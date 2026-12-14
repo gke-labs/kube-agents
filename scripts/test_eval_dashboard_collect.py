@@ -3365,6 +3365,10 @@ REPLAY_LINE = (
     "Replay in presubmits: the proxy replays the nightly's answers for 2 case(s) hack/eval/replay-presubmit-cases.txt"
     f" lists at PULL_BASE_SHA={REPLAY_SHA}: case-r,case-s; every other request goes live.\n"
 )
+REPLAY_LIVE_LINE = (
+    "WARNING: replay in presubmits: could not read hack/eval/replay-presubmit-cases.txt at PULL_BASE_SHA;"
+    " the run goes on with no cache seeded, so every request goes live.\n"
+)
 REPLAY_GRADING = (
     "Task case-r Result: [UNSTABLE] passed 2 of 3 repetitions\n"
     "  rep 1: pass -- VerificationCorrectness=1.0 [OutcomeScore=1.0]\n"
@@ -3402,8 +3406,8 @@ class ReplayMarker(unittest.TestCase):
             "artifacts/results_case-live_rep1.json": replay_record(replay_served_requests=5, replay_requests=5),
         }
 
-    def collect(self, log):
-        files = self.files(log)
+    def collect(self, log, **extra):
+        files = {**self.files(log), **extra}
         read = mock.Mock(side_effect=files.get)
         run = collect.build_run("1", read)
         return {t["name"]: t for t in run["tasks"]}, [c.args[0] for c in read.call_args_list]
@@ -3472,6 +3476,28 @@ class ReplayMarker(unittest.TestCase):
         for unread in (None, "{not json", "[]", "5", replay_record(), json.dumps({"replay_served_requests": True})):
             self.assertEqual(collect.replay_state(unread), {"state": "unavailable", "reason": "not_recorded"}, unread)
 
+    def test_a_run_that_fell_back_to_live_marks_nothing(self):
+        tasks, reads = self.collect(REPLAY_LINE + REPLAY_LIVE_LINE)
+        self.assertFalse([name for name in reads if name.startswith("artifacts/results_")], "a run that went live reads no copy")
+        for task in tasks.values():
+            for rep in task["reps"]:
+                self.assertNotIn("replay", rep, "no cache was seeded, so nothing was served and no count is missing")
+
+    def test_a_lost_repetition_that_never_started_gets_no_marker(self):
+        stub = json.dumps([{"status": "failed", "errors": ["KUBE_AGENTS_INFRA_FAILURE: mint"], "trajectory": [], "tokens": {"total": 0}, "output": "", "replay_counts_absent": "no_line_matched_this_run"}])
+        tasks, _ = self.collect(REPLAY_LINE, **{"artifacts/results_case-s_rep2.json": stub})
+        self.assertNotIn("replay", tasks["case-s"]["reps"][1], "record_unit_not_run's stub sent no request")
+        ran = replay_record(trajectory=[{"role": "assistant"}], replay_counts_absent="no_line_matched_this_run")
+        tasks, _ = self.collect(REPLAY_LINE, **{"artifacts/results_case-s_rep2.json": ran})
+        self.assertEqual(tasks["case-s"]["reps"][1]["replay"], {"state": "unavailable", "reason": "no_line_matched_this_run"}, "a lost repetition that reached the model is still marked")
+        tasks, _ = self.collect(REPLAY_LINE, **{"artifacts/results_case-s_rep2.json": replay_record(replay_counts_absent="collection_incomplete")})
+        self.assertEqual(tasks["case-s"]["reps"][1]["replay"], {"state": "unavailable", "reason": "collection_incomplete"}, "only an empty trajectory is the stub; a record without one is not")
+
+    def test_a_deeply_nested_copy_is_unrecorded_not_a_crash(self):
+        deep = "[" * 100000 + "]" * 100000
+        self.assertEqual(collect.replay_state(deep), {"state": "unavailable", "reason": "not_recorded"})
+        self.assertFalse(collect._never_ran(deep))
+
     def test_the_names_are_replay_records_and_the_line_is_ci_envs(self):
         import ast
 
@@ -3488,6 +3514,9 @@ class ReplayMarker(unittest.TestCase):
         self.assertEqual(line + "\n", REPLAY_LINE)
         self.assertEqual(collect.parse_build_log(line)["replay_cases"], ["case-r", "case-s"])
         self.assertIn(collect._REPLAY_CASE_ID.pattern, env, "the case-id shape is the script's REPLAY_PRESUBMIT_CASE_RE")
+        [live] = re.findall(r'echo "(WARNING: replay in presubmits: \$1;[^"]*)"', env)
+        self.assertTrue(collect._REPLAY_PRESUBMIT_LIVE_LINE.match(live.replace("$1", "no directory to fetch the cache into")), "the live line is _replay_presubmit_live's echo")
+        self.assertEqual(live.replace("$1", "could not read hack/eval/replay-presubmit-cases.txt at PULL_BASE_SHA") + "\n", REPLAY_LIVE_LINE)
 
 
 if __name__ == "__main__":

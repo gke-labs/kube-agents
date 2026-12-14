@@ -350,7 +350,9 @@ layout and are collected from the moment they start running.
       no count. The key is **absent** when `replay_served_requests` is
       zero (every request went live), for a case the line does not name
       (its requests all go live), for a lost (`infra`) repetition with no
-      copy, and on every build without the line. Labelling only: nothing
+      copy or whose copy is the never-started stub (an empty `trajectory`),
+      on every build without the line, and on a build whose log says the
+      run fell back to live (`hack/ci-env.sh` `_replay_presubmit_live`). Labelling only: nothing
       grades, classifies or counts on it. `classify.py` folds it into the
       per-case `replay` of `brief.json`: the run page shows the served
       count; the public gate comment says only that some requests were

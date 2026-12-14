@@ -668,6 +668,14 @@ _REPLAY_PRESUBMIT_LINE = re.compile(
     r"^Replay in presubmits: the proxy replays the nightly's answers for \d+ case\(s\) \S+"
     r" lists at PULL_BASE_SHA=\S+: (?P<cases>\S+); every other request goes live\."
 )
+# hack/ci-env.sh's _replay_presubmit_live prints this when the run falls back
+# to live after the line above: no cache was seeded, so every request goes live
+# and nothing can have been served. On the paths before the keep directory is
+# set no collector writes counts, so without it every listed case's copies
+# would read `not_recorded`. The build then marks no repetition.
+_REPLAY_PRESUBMIT_LIVE_LINE = re.compile(
+    r"^WARNING: replay in presubmits: .*; the run goes on with no cache seeded, so every request goes live\.$"
+)
 _REPLAY_CASE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
 REPLAY_CASES_SEPARATOR = ","
 # The harness's copy of a repetition's results.json in the job's artifacts
@@ -695,6 +703,9 @@ REPLAY_REQUESTS_KEY = "requests"
 REPLAY_STATE_UNAVAILABLE = "unavailable"
 REPLAY_REASON_NOT_RECORDED = "not_recorded"
 REPLAY_REASON_UNRECOGNISED = "unrecognised"
+# The results record's turn list; empty in the stub of a repetition that never
+# started (hack/ci-eval-pr.sh record_unit_not_run).
+RECORD_TRAJECTORY = "trajectory"
 # A lost repetition's `reps[].result` (SCHEMA.md).
 REP_RESULT_INFRA = "infra"
 
@@ -863,6 +874,7 @@ def parse_build_log(text: str) -> dict:
     not_evaluated_line = False
     lane_excluded: list[str] = []
     replay_cases: list[str] = []
+    replay_went_live = False
     for line in text.splitlines():
         # The agent's own words first, and consumed whole: every other
         # pattern below that is an unanchored `search` (the lease, the final
@@ -897,6 +909,9 @@ def parse_build_log(text: str) -> dict:
         if m:
             if m.group("name") not in lane_excluded:
                 lane_excluded.append(m.group("name"))
+            continue
+        if _REPLAY_PRESUBMIT_LIVE_LINE.match(line):
+            replay_went_live = True
             continue
         m = _REPLAY_PRESUBMIT_LINE.match(line)
         if m:
@@ -944,7 +959,7 @@ def parse_build_log(text: str) -> dict:
         "eval_duration_s": eval_duration_s,
         "not_evaluated_line": not_evaluated_line,
         "lane_excluded": lane_excluded,
-        "replay_cases": replay_cases,
+        "replay_cases": [] if replay_went_live else replay_cases,
     }
 
 
@@ -965,7 +980,7 @@ def replay_state(text: str | None) -> dict | None:
         return unrecorded
     try:
         data = json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):
         return unrecorded
     if isinstance(data, list):
         data = data[0] if data else None
@@ -985,19 +1000,33 @@ def replay_state(text: str | None) -> dict | None:
     return unrecorded
 
 
+def _never_ran(text: str) -> bool:
+    """Whether a results copy is a repetition that sent no request: the stub
+    hack/ci-eval-pr.sh's record_unit_not_run writes, whose trajectory is an
+    empty list."""
+    try:
+        data = json.loads(text)
+    except (ValueError, RecursionError):
+        return False
+    if isinstance(data, list):
+        data = data[0] if data else None
+    return isinstance(data, dict) and data.get(RECORD_TRAJECTORY) == []
+
+
 def attach_replay(tasks: list[dict], replay_cases: list[str], read) -> None:
     """Mark each graded repetition of a replayed case (`reps[].replay`).
 
     Only the cases the replay line named, and only repetitions the grading
-    log recorded; a lost (`infra`) repetition with no copy ran nothing to
-    replay and gets no key. Display only: no result or reason moves.
+    log recorded; a lost (`infra`) repetition with no copy, or whose copy is
+    the never-started stub, ran nothing to replay and gets no key. A build
+    whose log says the run fell back to live marks nothing. Display only: no result or reason moves.
     """
     for task in tasks:
         if task["name"] not in replay_cases:
             continue
         for rep in task.get("reps") or []:
             text = read_retrying(read, RESULTS_COPY_FILE.format(case=task["name"], rep=rep["n"]))
-            if text is None and rep["result"] == REP_RESULT_INFRA:
+            if rep["result"] == REP_RESULT_INFRA and (text is None or _never_ran(text)):
                 continue
             state = replay_state(text)
             if state is not None:
