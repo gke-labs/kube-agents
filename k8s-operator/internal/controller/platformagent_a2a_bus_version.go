@@ -688,7 +688,7 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 				freezeNote += a2aBusStrandedNote(read)
 				freezeStands = true
 			} else if frozenAt >= 0 {
-				freezeNote = fmt.Sprintf(a2aBusRollFreezeNote, stsRead.Name, frozenAt)
+				freezeNote = fmt.Sprintf(a2aBusRollFreezeNote, stsRead.Name, frozenAt) + a2aBusStrandedNote(read)
 				freezeStands = true
 			}
 		case !unsafeLive && srv.known:
@@ -696,15 +696,21 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 				return a2aBusGuard{}, err
 			}
 		case a2aBusRollFrozen(stsRead):
-			freezeNote = fmt.Sprintf(a2aBusRollFreezeNote, stsRead.Name, a2aBusRollPartition(stsRead))
-			freezeStands = true
+			note, err := r.a2aBusStandingFreezeNote(ctx, agent, stsRead)
+			if err != nil {
+				return a2aBusGuard{}, err
+			}
+			freezeNote, freezeStands = note, true
 		}
 	}
 	// A freeze stands on a pass that couldn't judge it (no server answered):
 	// still reported.
 	if freezeNote == "" && a2aBusRollFrozen(stsRead) && !(srv.read && srv.anyRead && srv.known) {
-		freezeNote = fmt.Sprintf(a2aBusRollFreezeNote, stsRead.Name, a2aBusRollPartition(stsRead))
-		freezeStands = true
+		note, err := r.a2aBusStandingFreezeNote(ctx, agent, stsRead)
+		if err != nil {
+			return a2aBusGuard{}, err
+		}
+		freezeNote, freezeStands = note, true
 	}
 	// A freeze that stands with no hold to report it (a server that doesn't
 	// answer keeps it from being released) is reported here.

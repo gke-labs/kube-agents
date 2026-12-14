@@ -568,8 +568,11 @@ func TestAThirdImageWhileFrozenSaysAMovedPodComesBackOnThePreRollRevision(t *tes
 	if p := busRollPartition(t, rig); p != 3 {
 		t.Fatalf("partition %d after a third image, want 3 so pod-2 isn't rolled onto it", p)
 	}
-	if !strings.Contains(g.message, "test-agent-a2a-nats-2") || !strings.Contains(g.message, "older") {
-		t.Fatalf("hold %q; want it to name pod-2 as running a revision a recreate won't bring back, and that it would come back on the older one", g.message)
+	if !strings.Contains(g.message, "test-agent-a2a-nats-2 runs") || !strings.Contains(g.message, "instead of the image it ran") {
+		t.Fatalf("hold %q; want it to name pod-2 as running a revision a recreate won't bring back, and what it comes back on instead", g.message)
+	}
+	if strings.Contains(g.message, "an older server over stores the newer one wrote") {
+		t.Fatalf("hold %q; the note mustn't assume which server is older: a freeze also stands over a downgrade", g.message)
 	}
 }
 
@@ -617,5 +620,32 @@ func TestAHoldDoesntPromiseARecreatedPodItsRevisionAfterTheImageChanged(t *testi
 	g := rig.reconcile()
 	if !strings.Contains(g.message, "as long as the StatefulSet's image isn't changed again") {
 		t.Fatalf("hold %q; want the recreate promise qualified once the image has changed", g.message)
+	}
+}
+
+// Review round 1 (M): a standing freeze names a stranded pod on every pass
+// that reports it, not only the pass that set it. Here the image is set back
+// by hand while frozen and pod-2, stranded on the moved revision, doesn't
+// answer: the frozen branch reports the freeze, and names pod-2.
+func TestAStandingFreezeNamesAStrandedPodWhoseServerIsDown(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.12.15", "nats:2.15.0-alpine", recJSON("2.12.15"))
+	rig.version["test-agent-a2a-nats-2"] = "2.15.0"
+	setBusRollState(t, rig, "test-agent-a2a-nats-2")
+	rig.reconcile()
+	rig.setLiveImage(busWalkImage21215)
+	sts := rig.sts()
+	sts.Status.UpdateRevision, sts.Status.CurrentRevision, sts.Status.UpdatedReplicas = "rev-old", "rev-old", 2
+	if err := rig.cl.Status().Update(context.Background(), sts); err != nil {
+		t.Fatal(err)
+	}
+	unreadBusServers(rig, "test-agent-a2a-nats-2")
+	restartFrozenBusPod(t, rig, "test-agent-a2a-nats-0")
+	g := rig.reconcile()
+	msg := g.message
+	if msg == "" {
+		msg = g.version.message
+	}
+	if !strings.Contains(msg, "test-agent-a2a-nats-2 runs") {
+		t.Fatalf("freeze report %q; want it to name the stranded pod-2", msg)
 	}
 }

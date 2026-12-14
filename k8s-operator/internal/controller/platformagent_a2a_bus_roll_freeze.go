@@ -82,7 +82,7 @@ const a2aBusRollPriorPartitionAnnotation = "kubeagents.x-k8s.io/a2a-bus-roll-pri
 const (
 	a2aBusRollFreezeNote      = "Meanwhile the operator has paused the roll of StatefulSet %s at partition %d (annotated " + a2aBusRollFrozenAnnotation + "): no further server moves onto that image, and a recreated pod comes back on the revision it ran, as long as the StatefulSet's image isn't changed again. It releases the partition once every server answers and the StatefulSet's image is safe for each; until then it reads the pods again on every reconcile."
 	a2aBusRollFreezeWholeNote = " The pods on the new revision aren't the top ordinals, so no partition keeps every pod where it is: it holds them all, and a pod on the new revision below it that is recreated comes back on the older one."
-	a2aBusRollStrandedNote    = " %s, from a revision the StatefulSet no longer names, so no partition keeps it there: one at its ordinal would roll it onto the StatefulSet's image now. A pod among them that is recreated comes back on %s, an older server over stores the newer one wrote."
+	a2aBusRollStrandedNote    = " %s, from a revision the StatefulSet no longer names, so no partition keeps it there: one at its ordinal would roll it onto the StatefulSet's image now. A pod among them that is recreated comes back on %s instead of the image it ran."
 	a2aBusRollOnDeleteNote    = "The operator can't pause the roll of StatefulSet %s: its update strategy is OnDelete, so any pod deleted comes back on the StatefulSet's image."
 )
 
@@ -232,6 +232,18 @@ func a2aBusPodServerImage(p *corev1.Pod) string {
 		}
 	}
 	return ""
+}
+
+// a2aBusStandingFreezeNote is the note for a freeze that stands at its
+// partition on a pass that doesn't move it: the partition, and any pod on
+// neither revision, read from the live pods as the pass that set it does.
+func (r *PlatformAgentReconciler) a2aBusStandingFreezeNote(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet) (string, error) {
+	partition := a2aBusRollPartition(sts)
+	read, err := r.a2aBusFreezePartition(ctx, agent, sts, partition)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf(a2aBusRollFreezeNote, sts.Name, partition) + a2aBusStrandedNote(read), nil
 }
 
 // a2aBusStrandedNote names the stranded pods and what a recreate does to
