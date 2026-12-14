@@ -56,12 +56,19 @@ const (
 	// tierRBACClusterRolePrefix starts each ClusterRole's name, which is
 	// kubeagents-tier.<agent namespace>.<tier>: ClusterRoles are cluster-
 	// scoped and tiers are per install, and neither name can hold a dot.
-	tierRBACClusterRolePrefix = "kubeagents-tier."
+	tierRBACClusterRolePrefix    = "kubeagents-tier."
+	tierRBACClusterRoleSeparator = "."
+	tierClusterRoleKind          = "ClusterRole"
 	// tierPermissionsBudget is what the rendered tiers may take of each
 	// ConfigMap: each tier costs the larger of its JSON entry and its
 	// ClusterRole YAML. Well under 1 MiB, leaving room for the keys and the
 	// deny-all entries past it.
 	tierPermissionsBudget = 700 * 1024
+	// tierPermissionsFileCap is the most tier-permissions.json may take with
+	// the deny-all entries past the budget, which the budget doesn't count.
+	// Past it the pass fails with an error naming the count, rather than at
+	// the ConfigMap's own 1 MiB limit with an opaque apply error.
+	tierPermissionsFileCap = 960 * 1024
 
 	tierPermissionsRenderedCondition = "TierPermissionsRendered"
 	tierPermissionsAllRendered       = "AllRendered"
@@ -154,10 +161,10 @@ func tierClusterRole(namespace string, e a2aTierPermissionsEntry) *rbacv1.Cluste
 		})
 	}
 	return &rbacv1.ClusterRole{
-		TypeMeta: metav1.TypeMeta{APIVersion: rbacv1.SchemeGroupVersion.String(), Kind: "ClusterRole"},
+		TypeMeta: metav1.TypeMeta{APIVersion: rbacv1.SchemeGroupVersion.String(), Kind: tierClusterRoleKind},
 		ObjectMeta: metav1.ObjectMeta{
-			Name:        tierRBACClusterRolePrefix + namespace + "." + e.Name,
-			Labels:      map[string]string{"app.kubernetes.io/part-of": "kube-agents", tierPermissionsTierLabel: e.Name},
+			Name:        tierRBACClusterRolePrefix + namespace + tierRBACClusterRoleSeparator + e.Name,
+			Labels:      map[string]string{labelPartOf: partOfKubeAgents, tierPermissionsTierLabel: e.Name},
 			Annotations: map[string]string{tierPermissionsHashAnnotation: e.Hash},
 		},
 		Rules: rules,
@@ -177,6 +184,13 @@ func tierPermissionsEntries(namespace string, tiers []agentv1alpha1.Tier) ([]a2a
 	var out []a2aTierPermissionsEntry
 	for _, t := range tiers {
 		if t.DeletionTimestamp != nil || t.Spec.Permissions == nil || t.Spec.Permissions.Kubernetes == nil {
+			continue
+		}
+		// A Tier every other reader skips (a legacy name, a built-in name at
+		// the wrong mode: tierSkipReason) is skipped here too: it would
+		// narrow a built-in tier from a resource reported as skipped, and
+		// take budget from the tiers that count.
+		if tierSkipReason(t.Name, string(t.Spec.Mode)) != "" {
 			continue
 		}
 		rules := canonicalTierRules(t.Spec.Permissions.Kubernetes.Rules)
@@ -219,6 +233,9 @@ func buildA2ATierPermissionsConfigMap(agent *agentv1alpha1.PlatformAgent, entrie
 	raw, err := json.MarshalIndent(a2aTierPermissionsFile{Tiers: entries}, "", "  ")
 	if err != nil {
 		return nil, err
+	}
+	if len(raw) > tierPermissionsFileCap {
+		return nil, fmt.Errorf("%d tiers set permissions, and %s would take %d bytes, over the %d the operator allows: reduce the number of tiers that set permissions", len(entries), a2aTierPermissionsKey, len(raw), tierPermissionsFileCap)
 	}
 	return &corev1.ConfigMap{
 		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},

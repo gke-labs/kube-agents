@@ -394,3 +394,47 @@ func TestTheTierPermissionsConditionMovesOnASettledCR(t *testing.T) {
 		t.Fatalf("the last tier dropped its permissions and the persisted condition is %+v, want removed", c)
 	}
 }
+
+// A Tier every other reader skips (tierSkipReason) renders nothing: not a
+// legacy name, and not a built-in name at the wrong mode. The built-in read
+// tier at its own mode renders as any other.
+func TestATierOtherReadersSkipRendersNoPermissions(t *testing.T) {
+	agent := a2aTestAgent()
+	unattendedRead := tierWithPermissions("read", sreRules()...)
+	unattendedRead.Spec.Mode = agentv1alpha1.TierModeUnattended
+	tiers := []agentv1alpha1.Tier{
+		tierWithPermissions("cluster-admin", sreRules()...),
+		tierWithPermissions("developer-team", sreRules()...),
+		unattendedRead,
+		tierWithPermissions("sre", sreRules()...),
+	}
+	entries, denied := tierPermissionsEntries(agent.Namespace, tiers)
+	if len(entries) != 1 || entries[0].Name != "sre" || len(denied) != 0 {
+		t.Errorf("entries = %+v, denied = %v, want sre alone", entries, denied)
+	}
+	entries, _ = tierPermissionsEntries(agent.Namespace, []agentv1alpha1.Tier{tierWithPermissions("read", sreRules()...)})
+	if len(entries) != 1 || entries[0].Name != "read" {
+		t.Errorf("the built-in read tier at its own mode: entries = %+v, want it rendered", entries)
+	}
+}
+
+// Deny-all entries past the budget aren't charged against it, so the file has
+// a cap of its own: past it the render fails with an error naming the count,
+// not at the ConfigMap's 1 MiB with an opaque apply error.
+func TestTheTierPermissionsFileHasACap(t *testing.T) {
+	agent := a2aTestAgent()
+	var entries []a2aTierPermissionsEntry
+	for i := range 5000 {
+		entries = append(entries, a2aTierPermissionsEntry{
+			Name: fmt.Sprintf("tier-%04d", i), Hash: tierRulesHash([]a2aTierRule{}),
+			Error:      "its rules don't fit the space left for tier permissions, so it renders with none",
+			Kubernetes: a2aTierKubernetesRules{Rules: []a2aTierRule{}},
+		})
+	}
+	if _, err := buildA2ATierPermissionsConfigMap(agent, entries); err == nil || !strings.Contains(err.Error(), "5000 tiers") {
+		t.Errorf("a file over the cap: err = %v, want one naming the 5000 tiers", err)
+	}
+	if _, err := buildA2ATierPermissionsConfigMap(agent, entries[:100]); err != nil {
+		t.Errorf("a file under the cap: %v", err)
+	}
+}
