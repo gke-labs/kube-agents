@@ -203,14 +203,40 @@ class RecordsTest(unittest.TestCase):
         self.assertIn("was not delegated", err)
         self.assertEqual([c["name"] for c in json.loads(out.read_text())["scope"]["clusters"]], ["prod-a"])
 
-    def test_two_records_for_one_cluster_keep_the_first(self):
-        a = self.child_result("prod-a")
-        again = self.dir / "again.txt"
-        again.write_text(a.read_text(), encoding="utf-8")
-        rc, out, err = self.assemble([a, again], expect=["prod-a"])
+    def test_a_cluster_two_records_name_is_taken_from_neither(self):
+        a = self.child_result("prod-a", [finding("prod-a")])
+        b = self.child_result("prod-b")
+        # A second child claims prod-a too (a sibling's cluster).
+        rogue = self.dir / "rogue.txt"
+        rogue.write_text(a.read_text(), encoding="utf-8")
+        rc, out, err = self.assemble([a, b, rogue], expect=["prod-a", "prod-b"])
         self.assertEqual(rc, 0, err)
-        self.assertIn("already covered", err)
-        self.assertEqual(len(json.loads(out.read_text())["scope"]["clusters"]), 1)
+        self.assertIn("more than one child's record named 'prod-a'", err)
+        document = json.loads(out.read_text())
+        self.assertEqual([c["name"] for c in document["scope"]["clusters"]], ["prod-b"])
+        self.assertEqual(document["findings"], [])
+        self.assertEqual([e["cluster"] for e in document["scope"]["skipped"]], ["prod-a"])
+
+    def test_a_record_covering_two_clusters_is_refused(self):
+        path = self.dir / "two.json"
+        self.record(path, "scope", scope("prod-a"))
+        self.record(path, "skipped", {"cluster": "prod-b", "reason": "control plane unreachable"})
+        rc, out, err = self.run_cmd(["record", "--audit", AUDIT, "--file", str(path), "--seal"])
+        self.assertEqual(rc, 2)
+        self.assertIn("this one names 2", err)
+        # Sealed by hand anyway, assemble refuses it too.
+        saved = self.dir / "two.txt"
+        saved.write_text(audit_report.seal_record(audit_report.load_record_file(str(path), AUDIT)), encoding="utf-8")
+        a2 = self.child_result("prod-c")
+        rc, out, err = self.assemble([saved, a2], expect=["prod-a", "prod-b", "prod-c"])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("names 2 clusters", err)
+
+    def test_record_file_without_expect_cluster_is_refused(self):
+        a = self.child_result("prod-a")
+        rc, _, err = self.assemble([a])
+        self.assertEqual(rc, 2)
+        self.assertIn("--expect-cluster: required", err)
 
     def test_no_usable_record_at_all_writes_nothing(self):
         bad = self.dir / "bad.txt"
@@ -333,13 +359,13 @@ class RecordsTest(unittest.TestCase):
         a = self.child_result("prod-a")
         rc, _, err = self.assemble([a, bad], expect=["prod-a"])
         self.assertEqual(rc, 0, err)
-        self.assertIn("names no cluster", err)
+        self.assertIn("names 0 clusters", err)
 
     def test_a_long_refusal_reason_is_cut(self):
         bad = self.dir / "bad.txt"
         bad.write_text("x", encoding="utf-8")
         with mock.patch.object(audit_report, "parse_record", return_value=(None, "r" * 1000)):
-            _, refused = audit_report.assemble_document([(str(bad), "x")], None, AUDIT, [])
+            _, refused = audit_report.assemble_document([(str(bad), "x")], None, AUDIT, ["prod-a"])
         self.assertEqual(len(refused[0]), len(str(bad)) + 2 + audit_report.RECORD_REASON_CHARS)
 
     def test_a_skipped_cluster_recorded_twice_is_refused_at_record_time(self):
@@ -408,7 +434,7 @@ class RecordsTest(unittest.TestCase):
             self.assemble([a], expect=["prod-a"])
         self.assertIn("--overwrite", str(refused.exception))
         self.assertIn("Apply a default-deny policy.", out.read_text())
-        rc, _, err = self.run_cmd(["assemble", "--audit", AUDIT, "--out", str(out), "--record-file", str(a), "--overwrite"])
+        rc, _, err = self.run_cmd(["assemble", "--audit", AUDIT, "--out", str(out), "--record-file", str(a), "--expect-cluster", "prod-a", "--overwrite"])
         self.assertEqual(rc, 0, err)
         self.assertNotIn("Apply a default-deny policy.", out.read_text())
 
