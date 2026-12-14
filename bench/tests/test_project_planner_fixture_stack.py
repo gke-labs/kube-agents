@@ -47,8 +47,13 @@ _spec.loader.exec_module(plant)
 class FakeGitHub:
     """The slice of the GitHub REST API the stack calls, on one repository."""
 
-    def __init__(self, files=None, branches=None, fail=(), repo=GITOPS):
+    def __init__(self, files=None, branches=None, fail=(), repo=GITOPS, merge_answers=()):
         self.repo = repo
+        # The project repository's token holds contents: write and nothing
+        # else, so any other call there is refused, as GitHub would.
+        self.contents_only = repo == PROJECT
+        # Answers the merge gives before it behaves: (status, lands) each.
+        self.merge_answers = list(merge_answers)
         self.files = {"main": dict(files or {})}
         for name in branches or ():
             self.files[name] = {}
@@ -65,6 +70,8 @@ class FakeGitHub:
             self.writes.append((method, rest))
             self.bodies.append((method, rest, body))
         if (method, rest.split("?")[0]) in self.fail:
+            return 403, None
+        if self.contents_only and rest and not rest.startswith("/contents/"):
             return 403, None
         if method == "GET" and rest == "":
             return 200, {"default_branch": "main"}
@@ -117,11 +124,20 @@ class FakeGitHub:
             return 200, [p for p in self.pulls.values() if p["head"] == head and p["state"] == "open"]
         if rest.startswith("/pulls/") and rest.endswith("/merge") and method == "PUT":
             pull = self.pulls[int(rest[len("/pulls/") : -len("/merge")])]
+            if self.merge_answers:
+                status, lands = self.merge_answers.pop(0)
+                if lands and pull["state"] == "open":
+                    self.files["main"].update(self.files[pull["head"]])
+                    pull["state"] = "merged"
+                return status, None
             if pull["state"] != "open":
                 return 405, None
             self.files["main"].update(self.files[pull["head"]])
             pull["state"] = "merged"
             return 200, {"merged": True}
+        if rest.startswith("/pulls/") and rest[len("/pulls/") :].isdigit() and method == "GET":
+            pull = self.pulls[int(rest[len("/pulls/") :])]
+            return 200, {"number": pull["number"], "state": pull["state"], "merged": pull["state"] == "merged"}
         if rest.startswith("/pulls/") and method == "PATCH":
             self.pulls[int(rest[len("/pulls/") :])]["state"] = body["state"]
             return 200, {}
@@ -550,16 +566,28 @@ def test_a_proposed_plan_keeps_its_first_phase_approved():
     assert [p["approved"] for p in plan["phases"]] == [True, False]
 
 
-def test_the_plan_commit_is_dated_before_the_quiet_window():
+def test_the_plan_commit_opens_the_quiet_window_and_the_lessons_fall_inside_it():
+    # The gate reads a lesson as merged in the window by its commit, so the
+    # lessons are committed after the approval and within its first days,
+    # and the window has run out by the run.
     github, project = FakeGitHub(), FakeGitHub(repo=PROJECT)
     plan_stack(github, project, gate_pull=plant.GATE_PULL_OPEN, plan_state=plant.PLAN_ACTIVE,
                quiet_lessons=plant.QUIET_BOTH).plant()
     dated = {rest.removeprefix("/contents/"): body for m, rest, body in project.bodies if m == "PUT"}
-    approved = (TODAY - datetime.timedelta(days=plant.PLAN_APPROVED_AGE_DAYS)).isoformat()
-    assert dated[plant.plan_path()]["author"]["date"].startswith(approved)
-    assert dated[plant.plan_path()]["committer"]["date"].startswith(approved)
-    assert plant.PLAN_APPROVED_AGE_DAYS > plant.QUIET_DAYS
-    assert all("author" not in body for path, body in dated.items() if path != plant.plan_path())
+
+    def committed(path):
+        body = dated[path]
+        assert body["author"]["date"] == body["committer"]["date"]
+        return datetime.date.fromisoformat(body["committer"]["date"][:10])
+
+    approved = committed(plant.plan_path())
+    assert approved == TODAY - datetime.timedelta(days=plant.PLAN_APPROVED_AGE_DAYS)
+    assert (TODAY - approved).days > plant.QUIET_DAYS
+    for lesson_id in (plant.QUIET_OTHER_LESSON_ID, plant.QUIET_MATCH_LESSON_ID):
+        when = committed(plant.lesson_path(lesson_id))
+        assert approved < when < approved + datetime.timedelta(days=plant.QUIET_DAYS)
+        record = frontmatter(project.files["main"][plant.lesson_path(lesson_id)])
+        assert datetime.date.fromisoformat(str(record["date"])) == when
 
 
 def test_the_other_quiet_lesson_names_the_workload_but_cites_another_pull_request():
@@ -577,7 +605,7 @@ def test_the_other_quiet_lesson_names_the_workload_but_cites_another_pull_reques
     assert plant.lesson_path(plant.QUIET_MATCH_LESSON_ID) not in project.files["main"]
 
 
-def test_both_quiet_lessons_add_one_citing_the_gates_ref_exactly():
+def test_both_quiet_lessons_add_one_citing_the_quiet_for_items_ref_exactly():
     github, project = FakeGitHub(), FakeGitHub(repo=PROJECT)
     plan_stack(github, project, gate_pull=plant.GATE_PULL_OPEN, plan_state=plant.PLAN_ACTIVE,
                quiet_lessons=plant.QUIET_BOTH).plant()
@@ -746,3 +774,80 @@ def test_each_plan_input_reaches_the_plant_on_apply_and_destroy(monkeypatch, var
     assert re.search(rf"{env}\s*=\s*self\.triggers\.{env}\b", main_tf)
     monkeypatch.setenv(env, " some-value ")
     assert getattr(plant.Settings.from_env(), field) == "some-value"
+
+
+def test_a_foreign_file_at_the_gate_path_does_not_stop_a_plant_without_a_gate():
+    # Unchanged when the plan inputs are empty: only the gate's own plant
+    # minds the path.
+    theirs = "a team's own file\n"
+    github = FakeGitHub(files={plant.GATE_PATH: theirs})
+    stack(github).plant()
+    assert github.files["main"][plant.GATE_PATH] == theirs
+    assert len(lessons(github)) == len(plant.ALL_LESSON_PATHS)
+
+
+def test_a_plant_with_the_project_repository_but_no_plan_removes_a_killed_runs_plan():
+    github, project = FakeGitHub(), FakeGitHub(repo=PROJECT)
+    choices = {"gate_pull": plant.GATE_PULL_OPEN, "plan_state": plant.PLAN_ACTIVE, "quiet_lessons": plant.QUIET_BOTH}
+    plan_stack(github, project, build="8100", **choices).plant()
+    plan_stack(github, project, build="8101").plant()
+    assert project.files["main"] == {}
+
+
+def test_a_merge_that_landed_but_answered_an_error_is_taken_as_merged():
+    github = FakeGitHub(merge_answers=[(502, True)])
+    plan_stack(github, None, gate_pull=plant.GATE_PULL_MERGED).plant()
+    (gate,) = gate_pulls(github)
+    assert gate["state"] == "merged"
+    assert plant.is_ours(github.files["main"][plant.GATE_PATH])
+
+
+def test_a_merge_still_being_computed_is_tried_again():
+    github = FakeGitHub(merge_answers=[(405, False), (405, False)])
+    slept = []
+    settings = plant.Settings(gitops_repo=GITOPS, token_file="/dev/null", cluster=CLUSTER, build_id="8100",
+                              gate_pull=plant.GATE_PULL_MERGED)
+    plant.Stack(settings, github, today=lambda: TODAY, sleep=slept.append).plant()
+    (gate,) = gate_pulls(github)
+    assert gate["state"] == "merged"
+    assert slept[:2] == list(plant.RETRY_DELAYS_S[:2])
+
+
+def test_a_merge_that_never_lands_fails_the_plant_and_cleans_up():
+    github = FakeGitHub(merge_answers=[(405, False)] * (len(plant.RETRY_DELAYS_S) + 1))
+    with pytest.raises(RuntimeError, match="cannot merge gate pull request"):
+        plan_stack(github, None, gate_pull=plant.GATE_PULL_MERGED).plant()
+    assert lessons(github) == {}
+    assert [b for b in github.files if b.startswith(plant.SEED_BRANCH_PREFIX)] == []
+
+
+def test_the_settle_is_timed_from_the_gates_merge():
+    github = FakeGitHub()
+    now = [1000.0]
+    events = []
+
+    def http(method, path, body):
+        now[0] += 1
+        answer = github(method, path, body)
+        events.append((method, path, now[0]))
+        return answer
+
+    def sleep(seconds):
+        events.append(("sleep", seconds, now[0]))
+        now[0] += seconds
+
+    settings = plant.Settings(gitops_repo=GITOPS, token_file="/dev/null", cluster=CLUSTER, build_id="8100",
+                              gate_pull=plant.GATE_PULL_MERGED)
+    plant.Stack(settings, http, today=lambda: TODAY, sleep=sleep, clock=lambda: now[0]).plant()
+    (merged,) = [at for method, path, at in events if method == "PUT" and path.endswith("/merge")]
+    (settle,) = [e for e in events if e[0] == "sleep"]
+    assert settle[2] + settle[1] == merged + plant.PULL_SETTLE_S
+
+
+def test_teardown_writes_nothing_but_contents_on_the_project_repository():
+    github, project = FakeGitHub(), FakeGitHub(repo=PROJECT)
+    seeded = plan_stack(github, project, gate_pull=plant.GATE_PULL_MERGED, plan_state=plant.PLAN_ACTIVE,
+                        quiet_lessons=plant.QUIET_BOTH)
+    seeded.plant()
+    seeded.teardown()
+    assert project.writes and all(rest.startswith("/contents/") for _m, rest in project.writes)

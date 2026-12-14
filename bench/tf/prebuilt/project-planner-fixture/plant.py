@@ -107,14 +107,19 @@ PLAN_APPROVED_AGE_DAYS = 10
 QUIET_DAYS = 7
 # The quiet-for lessons: "other" plants one that names the fix's workload but
 # cites another pull request (the gate still reads as quiet); "both" adds one
-# that cites the gate's ref, which breaks the quiet.
+# that cites the quiet-for item's ref, the fix's seed pull request, which
+# breaks the quiet.
 QUIET_OFF = ""
 QUIET_OTHER = "other"
 QUIET_BOTH = "both"
 QUIET_STATES = (QUIET_OFF, QUIET_OTHER, QUIET_BOTH)
 QUIET_OTHER_LESSON_ID = "LES-2026-904"
 QUIET_MATCH_LESSON_ID = "LES-2026-905"
-QUIET_LESSON_AGE_DAYS = 3
+# The quiet-for lessons are committed and dated this long ago: after the plan's
+# approval and inside its first QUIET_DAYS, so a lesson counts as merged in the
+# window whether the window is read as the QUIET_DAYS after approval or as
+# everything since it.
+QUIET_LESSON_AGE_DAYS = PLAN_APPROVED_AGE_DAYS - 3
 # The identity the backdated plan commit carries; never a real account.
 PLAN_COMMIT_NAME = "kube-agents-bench"
 PLAN_COMMIT_EMAIL = "bench@kube-agents.invalid"
@@ -659,14 +664,33 @@ class Stack:
         number, url = int(pull["number"]), str(pull.get("html_url") or "")
         self._last_pull_write = self.clock()
         if self.settings.gate_pull == GATE_PULL_MERGED:
-            status, _ = self.http("PUT", f"/repos/{self.repo}/pulls/{number}/merge", {"merge_method": "squash"})
-            if status != HTTP_OK:
-                raise RuntimeError(f"cannot merge gate pull request {number} (HTTP {status})")
+            self.merge_pull(number)
             self._last_pull_write = self.clock()
             log(f"opened and merged gate pull request {number}")
         else:
             log(f"opened gate pull request {number} and left it open")
         return f"{self.repo}#{number}", url
+
+    def merge_pull(self, number: int) -> None:
+        """Merge pull request ``number`` with the repository's default method.
+
+        A refused or lost answer is checked against the pull request itself,
+        since a merge that landed answers 405 when tried again, and a new pull
+        request can answer 405 while GitHub still computes whether it merges.
+        """
+        status = NO_ANSWER
+        for delay in (*RETRY_DELAYS_S, None):
+            status, _ = self.http("PUT", f"/repos/{self.repo}/pulls/{number}/merge", {})
+            if status == HTTP_OK:
+                return
+            read, pull = self.http("GET", f"/repos/{self.repo}/pulls/{number}", None)
+            if read == HTTP_OK and isinstance(pull, dict) and pull.get("merged") is True:
+                log(f"the merge of pull request {number} answered HTTP {status}, and it is merged")
+                return
+            if delay is None:
+                break
+            self.sleep(delay)
+        raise RuntimeError(f"cannot merge gate pull request {number} (HTTP {status})")
 
     def remove_gate_file(self, branch: str) -> None:
         """Delete a merged gate file this stack left on ``branch``; one that isn't its own stays."""
@@ -738,19 +762,24 @@ class Stack:
             shas[path] = existing[1] if existing else None
         return shas
 
-    def plant_project(self, pulls: dict[str, tuple[str, str]], gate: tuple[str, str], shas: dict[str, str | None]) -> None:
-        """Commit the plan and its lessons to the project repository, and remove ones this run doesn't want."""
+    def plant_project(
+        self, pulls: dict[str, tuple[str, str]], gate: tuple[str, str] | None, shas: dict[str, str | None]
+    ) -> None:
+        """Commit the plan and its lessons to the project repository, and remove ones this run doesn't want.
+
+        With no plan asked for, that removes whatever a killed earlier run left.
+        """
         assert self.project is not None
         branch = self.default_branch(self.project)
-        desired = self.desired_project_files(pulls, gate)
-        approved = datetime.datetime.combine(
-            self.today() - datetime.timedelta(days=PLAN_APPROVED_AGE_DAYS), datetime.time(12, 0)
-        )
+        desired = self.desired_project_files(pulls, gate) if self.settings.plan_state and gate else {}
+        noon = datetime.time(12, 0)
+        approved = datetime.datetime.combine(self.today() - datetime.timedelta(days=PLAN_APPROVED_AGE_DAYS), noon)
+        quiet = datetime.datetime.combine(self.today() - datetime.timedelta(days=QUIET_LESSON_AGE_DAYS), noon)
         for path in PROJECT_PATHS:
             if path in desired:
                 self.put_file(
                     path, desired[path], branch, shas.get(path), self.project,
-                    dated=approved if path == plan_path() else None,
+                    dated=approved if path == plan_path() else quiet,
                 )
             elif shas.get(path):
                 self.delete_file(path, str(shas[path]), branch, self.project)
@@ -764,7 +793,7 @@ class Stack:
             if existing is not None and not is_ours(existing[0]):
                 raise RuntimeError(f"{path} exists in {self.repo} and is not this stack's")
             shas[path] = existing[1] if existing else None
-        gate = self.remote_file(GATE_PATH, branch)
+        gate = self.remote_file(GATE_PATH, branch) if self.settings.gate_pull else None
         if gate is not None and not is_ours(gate[0]):
             raise RuntimeError(f"{GATE_PATH} exists in {self.repo} and is not this stack's")
         return shas
@@ -772,7 +801,7 @@ class Stack:
     def plant(self) -> None:
         self.require_inputs()
         shas = self.preflight()
-        project_shas = self.project_preflight() if self.settings.plan_state else {}
+        project_shas = self.project_preflight()
         try:
             for branch in self.seed_branches():
                 self.delete_branch(branch)
@@ -785,8 +814,7 @@ class Stack:
             gate = self.open_gate_pull(base, base_sha) if self.settings.gate_pull else None
             for path, text in self.desired_lessons(pulls).items():
                 self.put_file(path, text, base, shas.get(path))
-            if self.settings.plan_state:
-                assert gate is not None
+            if self.project is not None:
                 self.plant_project(pulls, gate, project_shas)
             self.record(pulls, gate)
         except Exception:

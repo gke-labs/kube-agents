@@ -78,7 +78,7 @@ variable "plan_state" {
 }
 
 variable "plan_quiet_lessons" {
-  description = "The plan's quiet-for lessons in project_repo: empty for none, other (cites another pull request), or both (adds one citing the gate's ref)"
+  description = "The plan's quiet-for lessons in project_repo: empty for none, other (cites another pull request), or both (adds one citing the quiet-for item's ref, the fix's seed pull request)"
   type        = string
   default     = ""
 }
