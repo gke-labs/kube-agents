@@ -5,7 +5,9 @@ repository the broker keeps the open proposals this install authored: number,
 branch, source repository, labels and update time. One job refreshes them
 every `LISTING_INTERVAL_SECONDS` through the forge-call budget
 (`forge_budget`), and jobs that all ask "which proposals does the install have
-open" read the kept answer in place of calling the forge.
+open" read the kept answer in place of calling the forge. The readings sweep
+reads it as a signal only (`ProposalListing.signal`): whether a repository's
+open proposals changed since its step 1 last listed it.
 
 The contract of an answer (`ProposalListing.read`):
 
@@ -66,7 +68,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterable, Iterator
+from typing import Any, Callable, Iterable, Iterator, NamedTuple
 
 import forge_budget
 from providers import ForgeUnsupported, IdentityUnknown, LIST_CAP_FIELD, MAX_PAGE_SIZE, WorkspaceError
@@ -74,7 +76,7 @@ from vcs_broker import OPEN_PROPOSAL_STATE, _login_key
 
 # The managed key's `provider:` separator and a forge's host, as the readings
 # sweep spells them: the two walk the same list.
-from vcs_readings import MANAGED_KEY_SEPARATOR, _host
+from vcs_readings import CONNECTION_OK, MANAGED_KEY_SEPARATOR, _host, connection_state
 
 LOGGER = logging.getLogger(__name__)
 
@@ -183,6 +185,7 @@ ROW_FIELDS = ("number", "source", "sourceRepo", "labels", "updated")
 NUMBER_FIELD = "number"
 AUTHOR_FIELD = "author"
 LABELS_FIELD = "labels"
+UPDATED_FIELD = "updated"
 TRUNCATED_FIELD = "truncated"
 # What the walk asks `proposal_list` for: a state, a page size and a page.
 LIST_STATE_FIELD = "state"
@@ -200,6 +203,20 @@ MANAGED_UNAVAILABLE_CODE = "MANAGED_REPOSITORIES_UNAVAILABLE"
 MANAGED_UNAVAILABLE_STATUS = 503
 
 _STAMP_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+
+
+class Signal(NamedTuple):
+    """What `ProposalListing.signal` gives the readings sweep for one repository.
+
+    Two of them are equal while nothing is known to have changed. `rows` is
+    the number and update time of every kept row. `changes` counts the times
+    the kept rows changed since the broker started, so a proposal the broker
+    opened and a refresh then found gone again, which leaves the same rows,
+    still shows.
+    """
+
+    changes: int
+    rows: frozenset[tuple[int, str]]
 
 
 class _Unreadable(Exception):
@@ -244,13 +261,25 @@ class _Entry:
     # A refresh of this repository ended, in any way but a rate-limit refusal
     # or a hold, since the broker started.
     attempted: bool = False
+    # The last refresh that ended stored its list: the rows are the forge's
+    # answer and not ones kept through a failure.
+    refreshed: bool = False
     login: str = ""
+    # How the last refresh that ended left the repository's connection to its
+    # forge (a `vcs_readings` connection state) and when, in epoch seconds;
+    # None until one ends. A rate-limit refusal, a hold and a credential that
+    # cannot name itself leave it as it was.
+    connection: tuple[str, float] | None = None
     # (forge host, casefolded path), to find the entry of a proposal the broker opened.
     scope: tuple[str, str] | None = None
     # While a refresh of this repository is in flight: the rows of the
     # proposals the broker opened since it began, which its list may have
     # been read too early to hold. None when no refresh is in flight.
     opened: list[dict[str, Any]] | None = None
+    # How many times the kept rows changed since the broker started: a
+    # refresh that stored other rows than it found, and a proposal the broker
+    # added on opening it (`Signal.changes`).
+    changes: int = 0
 
 
 @dataclass
@@ -292,6 +321,11 @@ def _row(proposal: dict[str, Any]) -> dict[str, Any]:
 def none_bound(managed: int) -> int:
     """The most of `managed` repositories that may answer `none`."""
     return min(max(NONE_BOUND_FLOOR, managed // NONE_BOUND_DIVISOR), max(0, managed - 1) // NONE_BOUND_HALF)
+
+
+def _marks(rows: Iterable[dict[str, Any]]) -> frozenset[tuple[int, str]]:
+    """The number and update time of each row: what tells two sets of rows apart."""
+    return frozenset((row[NUMBER_FIELD], str(row.get(UPDATED_FIELD) or "")) for row in rows)
 
 
 def _valid_number(value: Any) -> bool:
@@ -595,7 +629,7 @@ class ProposalListing:
                     rows = self._list(forge, transport.api, path, login, progress)
                 except WorkspaceError as exc:
                     if exc.fields.get(CODE_FIELD) in REFUSED_CODES:
-                        self._refused(key, entry)
+                        self._refused(key, entry, connection_state(exc))
                         return None
                     raise
         except Exception as exc:  # noqa: BLE001 -- one repository never ends the pass
@@ -669,30 +703,37 @@ class ProposalListing:
             listed = {row[NUMBER_FIELD] for row in rows}
             rows = [*rows, *(row for row in entry.opened or () if row[NUMBER_FIELD] not in listed)]
             entry.opened = None
+            if entry.rows is None or _marks(entry.rows) != _marks(rows):
+                entry.changes += 1
             entry.rows = tuple(rows)
             entry.last_known = ()
             entry.read_at, entry.read_tick = progress.started_at, progress.started_tick
             entry.failures = 0
             entry.refused = False
             entry.attempted = True
+            entry.refreshed = True
             entry.login = login
             entry.scope = scope
+            entry.connection = (CONNECTION_OK, self._clock())
             was_too_many, entry.too_many = entry.too_many, 0
             self._note_none(key, entry)
         if was_too_many:
             self._log_readable_again(key)
 
-    def _refused(self, key: str, entry: _Entry) -> None:
+    def _refused(self, key: str, entry: _Entry, connection: str) -> None:
         """The forge refused the repository as missing or not readable: not a failure, and no listing.
 
         The rows of the listing it had stay as its last known ones.
+        `connection` is the connection state the refusal stands for.
         """
         with self._lock:
+            entry.connection = (connection, self._clock())
             entry.opened = None
             self._end_listing(entry)
             entry.failures = 0
             entry.refused = True
             entry.attempted = True
+            entry.refreshed = False
             was_too_many, entry.too_many = entry.too_many, 0
             self._note_none(key, entry)
         if was_too_many:
@@ -713,6 +754,7 @@ class ProposalListing:
             return
         with self._lock:
             entry.attempted = True
+            entry.refreshed = False
             entry.failures += 1
             failures = entry.failures
             if entry.rows is None:
@@ -720,6 +762,11 @@ class ProposalListing:
             else:
                 self._end_if_too_old(key, entry, self._monotonic())
             self._note_none(key, entry)
+            if isinstance(exc, _Unreadable):
+                # The forge answered with a credential it accepted; the answer's shape is no connection fault.
+                entry.connection = (CONNECTION_OK, self._clock())
+            elif not isinstance(exc, IdentityUnknown):
+                entry.connection = (connection_state(exc), self._clock())
         if isinstance(exc, _StillNameless):
             # Said once this pass, for the first repository on the credential.
             return
@@ -739,8 +786,10 @@ class ProposalListing:
         """
         with self._lock:
             entry.attempted = True
+            entry.refreshed = False
             entry.refused = False
             entry.failures = 0
+            entry.connection = (CONNECTION_OK, self._clock())
             was_too_many, entry.too_many = entry.too_many, limit
             self._note_none(key, entry)
         if not was_too_many:
@@ -1001,6 +1050,7 @@ class ProposalListing:
                 entry.last_known = (*entry.last_known, dict(row))
         elif all(kept[NUMBER_FIELD] != row[NUMBER_FIELD] for kept in entry.rows):
             entry.rows = (*entry.rows, row)
+            entry.changes += 1
 
     # ---- the read interface --------------------------------------------
 
@@ -1152,6 +1202,40 @@ class ProposalListing:
         answer[REASON_FIELD] = REASON_TOO_MANY_OPEN
         answer[LIMIT_FIELD] = entry.too_many
         answer[DETAIL_FIELD] = detail % entry.too_many
+
+    def signal(self, key: str, max_age: float) -> Signal | None:
+        """What the readings sweep compares to tell whether `key`'s open proposals changed.
+
+        The number and update time of every kept row, and the count of the
+        times the kept rows changed: it differs from an earlier one when a
+        proposal entered or left the install's open set or has a newer update
+        time, and when one entered and left between the two, as a proposal
+        the broker opened and the forge merged before the next refresh does.
+        None when the listing confirms nothing: the
+        managed key has no rows, they were read more than `max_age` seconds
+        ago, or the last refresh that ended did not store its list.
+        """
+        tick = self._monotonic()
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None or entry.rows is None or not entry.refreshed or tick - entry.read_tick > max_age:
+                return None
+            return Signal(entry.changes, _marks(entry.rows))
+
+    def connection(self, key: str) -> tuple[str, float] | None:
+        """How `key`'s last refresh that ended left its connection to the forge, and when.
+
+        A `vcs_readings` connection state and epoch seconds, for the readings
+        sweep, which with this listing on asks the forge about a repository far
+        less often than the listing does. None for a repository no refresh has
+        ended for. A refresh the forge refused for rate limit, one the budget
+        held and one whose credential cannot name itself leave the last answer
+        in place. The sweep reports those states only from calls of its own,
+        so a repository it does not list keeps the state it had.
+        """
+        with self._lock:
+            entry = self._entries.get(key)
+            return entry.connection if entry is not None else None
 
     # ---- what an operator reads ----------------------------------------
 

@@ -337,10 +337,10 @@ func TestTheProposalListingSwitchReachesTheBrokerFromTheCR(t *testing.T) {
 	}
 }
 
-// Unset, the listing is on only when the incident count runs: the opt-in on
-// and a pull request limit set. The broker learns both from the same
-// spec.deployment.env entries the agent reads, so both names have to reach
-// the broker too.
+// Unset, and with the readings sweep off, the listing is on only when the
+// incident count runs: the opt-in on and a pull request limit set. The broker
+// learns both from the same spec.deployment.env entries the agent reads, so
+// both names have to reach the broker too.
 func TestTheIncidentCountSettingsReachTheBrokerFromTheCR(t *testing.T) {
 	settings := map[string]string{
 		"INCIDENT_TRIAGE_OPEN_PULL_REQUEST":      "true",

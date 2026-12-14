@@ -3422,7 +3422,7 @@ class CollaborationTest(unittest.TestCase):
         self.assertTrue(vcs_broker.VcsBroker.proposal_listing_is_off(caught.exception))
         self.assertEqual(
             "the listing of open proposals is off on this install "
-            "(CREDENTIAL_PROXY_VCS_PROPOSAL_LISTING is off, or unset on an install that does not limit its automatic incident pull requests), "
+            "(CREDENTIAL_PROXY_VCS_PROPOSAL_LISTING is off, or unset on an install where neither the readings sweep nor the incident count runs), "
             "so no open proposals are listed and nothing is refreshed",
             str(caught.exception),
         )

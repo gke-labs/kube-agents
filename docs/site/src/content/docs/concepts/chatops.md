@@ -941,7 +941,7 @@ platformAgent:
 
 A triage whose pull request would pass the limit still runs, but its report asks for a reply, as without the setting, and a note in the alert's thread says that the limit held its pull request back. An incident whose branch already has a pull request is not held: its card revises that pull request. As with the switch, the agent ignores the variable in its own `.env` file.
 
-If the open pull requests cannot be counted, the triage is held the same way, with a note that says so. The count reads the credential broker's kept listing of the install's open pull requests and makes no forge call of its own. The broker keeps that listing when `INCIDENT_TRIAGE_OPEN_PULL_REQUEST` is on and a limit is set, and refreshes it every 10 minutes.
+If the open pull requests cannot be counted, the triage is held the same way, with a note that says so. The count reads the credential broker's kept listing of the install's open pull requests and makes no forge call of its own. The broker keeps that listing wherever its readings sweep runs, which is the default, and also when `INCIDENT_TRIAGE_OPEN_PULL_REQUEST` is on and a limit is set, and refreshes it every 10 minutes.
 
 The pull requests cannot be counted when the broker does not answer in time or when that listing is switched off. They also cannot be counted when the broker's listing of a repository is more than a day old, or when it has no listing for a repository and does not count it from what it last saw. `CREDENTIAL_PROXY_VCS_PROPOSAL_LISTING` set to `off` in `platformAgent.deployment.env` switches the listing off; with it off and a limit set, every triage's pull request is held.
 

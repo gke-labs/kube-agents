@@ -1641,7 +1641,9 @@ class ReadingsMetricTest(_BrokerFixture):
 
     def test_the_failure_counter_carries_every_reason(self):
         metrics = CredentialProxyHandler.metrics
-        reasons = ("forge", "identity", "truncated", "detail_truncated", "rate_limited", "warming", "quota_floor")
+        reasons = (
+            "forge", "identity", "truncated", "detail_truncated", "rate_limited", "warming", "quota_floor", "held",
+        )
         for reason in reasons:
             metrics.record_reading_failure(reason)
         metrics.record_reading_failure("rate_limited")

@@ -1764,6 +1764,7 @@ VCS_READINGS_FAILURE_REASONS = frozenset({
     vcs_readings.REASON_RATE_LIMITED,
     vcs_readings.REASON_WARMING,
     vcs_readings.REASON_QUOTA_FLOOR,
+    vcs_readings.REASON_HELD,
 })
 # The broker's own failures, by kind and, for a timeout, by the tool it ran:
 # work it took on and could not carry out
@@ -18838,11 +18839,12 @@ VCS_JOB_STATE_ON = "on"
 VCS_JOB_STATE_OFF = "off"
 
 
-def _job_switch_on(env: str, job: str, default_on: bool) -> bool:
+def _job_switch_on(env: str, job: str, default_on: bool, quiet: bool = False) -> bool:
     """Whether the switch `env` has the background job `job` on.
 
     Off for a spelling in VCS_READINGS_OFF_VALUES and on for an "on" spelling.
-    Unset is `default_on`, and so is anything else, with a warning.
+    Unset is `default_on`, and so is anything else, with a warning unless
+    `quiet`, for a second reader of a switch its own job already warned on.
     """
     value = os.environ.get(env, "").strip().lower()
     if not value:
@@ -18851,6 +18853,8 @@ def _job_switch_on(env: str, job: str, default_on: bool) -> bool:
         return False
     if value in VCS_READINGS_ON_VALUES:
         return True
+    if quiet:
+        return default_on
     LOGGER.warning(
         "%s=%r is neither on nor off; the %s stays %s",
         env,
@@ -18861,9 +18865,9 @@ def _job_switch_on(env: str, job: str, default_on: bool) -> bool:
     return default_on
 
 
-def readings_sweep_enabled() -> bool:
+def readings_sweep_enabled(quiet: bool = False) -> bool:
     """Whether VCS_READINGS_ENV leaves the readings sweep on (the default)."""
-    return _job_switch_on(VCS_READINGS_ENV, VCS_READINGS_JOB, VCS_READINGS_DEFAULT_ON)
+    return _job_switch_on(VCS_READINGS_ENV, VCS_READINGS_JOB, VCS_READINGS_DEFAULT_ON, quiet)
 
 
 def start_readings_sweep(executor: CommandExecutor, broker) -> None:
@@ -18886,6 +18890,9 @@ def start_readings_sweep(executor: CommandExecutor, broker) -> None:
         metrics=CredentialProxyHandler.metrics,
         managed_repositories=sweep_repositories,
         app_credential=sweep_app_credential,
+        budget=getattr(broker, "forge_budget", None),
+        # Asked each sweep: None while the listing is off.
+        proposal_listing=lambda: getattr(broker, "proposal_listings", None),
     )
     CredentialProxyHandler.readings_sweep = sweep
     sweep.start()
@@ -18895,14 +18902,16 @@ def start_readings_sweep(executor: CommandExecutor, broker) -> None:
 # Whether the broker keeps the shared proposal listing (spec.deployment.env).
 # "off" (or "false", "0", "no": the spellings VCS_READINGS_ENV takes) keeps
 # none and an "on" spelling keeps one. Unset, and for anything else with a
-# warning, it follows the incident count, the only thing that counts from the
-# listing (session_kv_server.py; the watcher's notice reports on that count):
-# on when the count runs, which takes the opt-in VCS_PROPOSAL_LISTING_OPT_IN_ENV
-# and a pull request limit in VCS_PROPOSAL_LISTING_LIMIT_ENV, and off
-# otherwise, so an install that counts nothing from it lists nothing. Off, the
-# broker starts no refresh, makes no forge or identity call for the listing,
-# and refuses `proposal-listing` saying so; an incident count then comes back
-# unknown.
+# warning, it follows its readers (`proposal_listing_default_on`): on where one
+# runs, off otherwise, so an install where nothing reads it lists nothing. The
+# readers are the readings sweep, whose step 1 takes its signal from the
+# listing, and the incident count (session_kv_server.py; the watcher's notice
+# reports on that count), which runs with the opt-in
+# VCS_PROPOSAL_LISTING_OPT_IN_ENV and a pull request limit in
+# VCS_PROPOSAL_LISTING_LIMIT_ENV. Off, the broker starts no refresh, makes no
+# forge or identity call for the listing, and refuses `proposal-listing` saying
+# so; an incident count then comes back unknown, and the readings sweep lists
+# every managed repository each pass and names no job.
 VCS_PROPOSAL_LISTING_ENV = "CREDENTIAL_PROXY_VCS_PROPOSAL_LISTING"
 # The incident count's two variables (INCIDENT_TRIAGE_OPEN_PR_ENV, whose on
 # value is INCIDENT_TRIAGE_OPEN_PR_ON, and INCIDENT_TRIAGE_MAX_OPEN_PR_ENV in
@@ -18914,9 +18923,15 @@ VCS_PROPOSAL_LISTING_ENV = "CREDENTIAL_PROXY_VCS_PROPOSAL_LISTING"
 VCS_PROPOSAL_LISTING_OPT_IN_ENV = "INCIDENT_TRIAGE_OPEN_PULL_REQUEST"
 VCS_PROPOSAL_LISTING_OPT_IN_ON = "true"
 VCS_PROPOSAL_LISTING_LIMIT_ENV = "INCIDENT_TRIAGE_MAX_OPEN_PULL_REQUESTS"
+# What the broker logs once at start when the switch keeps no listing while the
+# readings sweep, which reads it, runs.
+VCS_PROPOSAL_LISTING_OFF_BESIDE_SWEEP = (
+    "%s keeps no shared proposal listing while the proposal readings sweep runs: the sweep lists every "
+    "managed repository each pass and names no job to the forge-call budget"
+)
 
 
-def proposal_listing_default_on() -> bool:
+def incident_count_runs() -> bool:
     """Whether the incident count, which counts from the listing, runs: the opt-in on and a limit above 0."""
     if os.environ.get(VCS_PROPOSAL_LISTING_OPT_IN_ENV, "").strip().lower() != VCS_PROPOSAL_LISTING_OPT_IN_ON:
         return False
@@ -18926,8 +18941,13 @@ def proposal_listing_default_on() -> bool:
         return False
 
 
+def proposal_listing_default_on() -> bool:
+    """Whether a job that reads the shared listing runs: the readings sweep, whose step 1 takes its signal from it, or the incident count."""
+    return readings_sweep_enabled(quiet=True) or incident_count_runs()
+
+
 def proposal_listing_enabled() -> bool:
-    """Whether the broker keeps the shared proposal listing: VCS_PROPOSAL_LISTING_ENV, or the incident count when unset."""
+    """Whether the broker keeps the shared proposal listing: VCS_PROPOSAL_LISTING_ENV, or its readers when unset."""
     return _job_switch_on(VCS_PROPOSAL_LISTING_ENV, VCS_PROPOSAL_LISTING_JOB, proposal_listing_default_on())
 
 
@@ -18943,7 +18963,11 @@ def start_proposal_listing(executor: CommandExecutor, broker) -> None:
     """
     if not proposal_listing_enabled():
         broker.proposal_listings_off = VCS_PROPOSAL_LISTING_ENV
-        LOGGER.info("proposal listing refresh off (%s)", VCS_PROPOSAL_LISTING_ENV)
+        if readings_sweep_enabled(quiet=True):
+            # Only the switch gets here: unset, the listing follows the sweep.
+            LOGGER.warning(VCS_PROPOSAL_LISTING_OFF_BESIDE_SWEEP, VCS_PROPOSAL_LISTING_ENV)
+        else:
+            LOGGER.info("proposal listing refresh off (%s)", VCS_PROPOSAL_LISTING_ENV)
         return
     listing = proposal_listing.ProposalListing(
         registry=broker.registry,
@@ -18958,6 +18982,17 @@ def start_proposal_listing(executor: CommandExecutor, broker) -> None:
     CredentialProxyHandler.proposal_listings = listing
     listing.start()
     LOGGER.info("proposal listing refresh started")
+
+
+def start_listing_then_sweep(executor: CommandExecutor, broker) -> None:
+    """Start the shared listing, then the readings sweep.
+
+    The listing first: the sweep reads it once at the start of each pass, and a
+    first pass that found none would keep no listing and list every repository
+    a second time.
+    """
+    start_proposal_listing(executor, broker)
+    start_readings_sweep(executor, broker)
 
 
 def warn_on_credential_reach(broker) -> None:
@@ -19815,14 +19850,14 @@ class ProxyMetrics:
         fresh = health if now - reported_at <= vcs_readings.VCS_READINGS_STALE_SECONDS else ()
         if fresh:
             lines += [
-                f"# HELP {vcs_readings.VCS_FORGE_CONNECTED_METRIC} Whether every managed repository on the provider's forges answered the last readings sweep (1) or one did not (0).",
+                f"# HELP {vcs_readings.VCS_FORGE_CONNECTED_METRIC} Whether the last check of every managed repository on the provider's forges got an answer (1) or one did not (0).",
                 f"# TYPE {vcs_readings.VCS_FORGE_CONNECTED_METRIC} gauge",
             ]
             for forge in fresh:
                 value = VCS_FORGE_CONNECTED if forge.connected else VCS_FORGE_NOT_CONNECTED
                 lines.append(f"{vcs_readings.VCS_FORGE_CONNECTED_METRIC}{{{labels(forge)}}} {value}")
             lines += [
-                f"# HELP {vcs_readings.VCS_FORGE_REPOSITORIES_METRIC} Managed repositories on the provider's forges by how the last readings sweep left each one's connection.",
+                f"# HELP {vcs_readings.VCS_FORGE_REPOSITORIES_METRIC} Managed repositories on the provider's forges by how the last check of each one left its connection: the readings sweep's own attempt, or the shared listing's refresh when that is the newer.",
                 f"# TYPE {vcs_readings.VCS_FORGE_REPOSITORIES_METRIC} gauge",
             ]
             for forge in fresh:
@@ -19833,7 +19868,7 @@ class ProxyMetrics:
                         f"{counts.get(state, 0)}"
                     )
         lines += [
-            f"# HELP {vcs_readings.VCS_FORGE_CHECKED_AGE_METRIC} Seconds since the readings sweep last attempted a managed repository of the provider; present from the first sweep on, however old.",
+            f"# HELP {vcs_readings.VCS_FORGE_CHECKED_AGE_METRIC} Seconds since a managed repository of the provider was last checked, by the readings sweep or by the shared listing's refresh; present from the first sweep on, however old.",
             f"# TYPE {vcs_readings.VCS_FORGE_CHECKED_AGE_METRIC} gauge",
         ]
         for forge in health:
@@ -27077,8 +27112,7 @@ def serve(args: argparse.Namespace) -> None:
 
     def _activate_background() -> None:
         if role in BROKER_ROLES:
-            start_readings_sweep(executor, CredentialProxyHandler.vcs)
-            start_proposal_listing(executor, CredentialProxyHandler.vcs)
+            start_listing_then_sweep(executor, CredentialProxyHandler.vcs)
         if start_slack_callback is not None:
             start_slack_callback()
 

@@ -6915,10 +6915,10 @@ class ListingNoneSweepTest(unittest.TestCase):
         self.assertEqual([("proposal-listing", {})], self.calls)
 
     def test_an_install_that_counts_nothing_from_the_listing_asks_the_broker_nothing(self):
-        # The broker keeps the listing by default only for an install whose
-        # incident count reads it: the opt-in on and a limit above 0. On any
-        # other install the verb is refused, so the sweep does not send it:
-        # no hop, no refusal for the broker to count, no stderr line.
+        # The incident count reads the listing only with the opt-in on and a
+        # limit above 0. On any other install nothing counts from it, and a
+        # broker that keeps none refuses the verb, so the sweep does not send
+        # it: no hop, no refusal for the broker to count, no stderr line.
         self.counted(self.A, self.DAY_AGO)
         for opt_in, limit in (
             (None, None), (None, "5"), ("true", None), ("true", "0"), ("true", "-2"), ("true", "banana"),

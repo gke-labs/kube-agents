@@ -33,8 +33,11 @@ import (
 // The ForgeConnected condition, from the broker's report of the forges the
 // install's managed repositories live on, which the usage poller reads off the
 // stateful broker's metrics listener. The broker's readings sweep attempts
-// every managed repository on a timer, the GitOps repository among them, and
+// every managed repository, the GitOps repository among them, and
 // reports each provider's repositories by how the attempt left the connection.
+// With the broker's kept listing of open proposals on, the sweep attempts a
+// repository when that listing shows a change and at least once a day; between
+// attempts the repository's state is what that listing's last refresh met.
 // Without the condition a credential that expired, or a GitHub App that lost
 // its installation, shows only when a task fails. The condition does not touch
 // Ready, since the agent still answers.
@@ -42,7 +45,7 @@ const (
 	forgeConnectedCondition = "ForgeConnected"
 
 	// forgeReasonRepositoriesAnswer is the True reason: every managed
-	// repository of every provider answered the last sweep.
+	// repository of every provider answered the last check of it.
 	forgeReasonRepositoriesAnswer = "RepositoriesAnswer"
 	// The False reasons, one a connection state: the worst state any
 	// repository is in, in vcsConnectionStates' order.
