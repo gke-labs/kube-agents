@@ -45,6 +45,13 @@ func sessionTurnCredentialPod(rec *SessionRecord, addressee string) string {
 	return ""
 }
 
+// credentialsSessionTurn is whether a turn is held to its requester's tier
+// as a credentialed one (startTaskWith's credentialed): it qualifies for a
+// session turn credential and its requester's tier is one a turn runs at.
+func (g *Gateway) credentialsSessionTurn(ts taskStart, ownSession bool) bool {
+	return g.mintsSessionTurnCredential(ts, ownSession) && capability.IsInteractiveProfileTier(g.tierOf(ts.Requester))
+}
+
 // mintsSessionTurnCredential says ts is a turn the gateway mints a session
 // turn credential for, every one of these holding:
 //   - the run claims' mint is armed (Config.MintRunClaims), and the session
@@ -59,14 +66,6 @@ func sessionTurnCredentialPod(rec *SessionRecord, addressee string) string {
 //     verified human's, as runClaimsFor holds a profile task's to
 //     (mintsRunClaims, lib.ValidateRequester): never the console or the A2A
 //     doors, and never a trigger.
-//
-// credentialsSessionTurn is whether a turn is held to its requester's tier
-// as a credentialed one (startTaskWith's credentialed): it qualifies for a
-// session turn credential and its requester's tier is one a turn runs at.
-func (g *Gateway) credentialsSessionTurn(ts taskStart, ownSession bool) bool {
-	return g.mintsSessionTurnCredential(ts, ownSession) && capability.IsInteractiveProfileTier(g.tierOf(ts.Requester))
-}
-
 func (g *Gateway) mintsSessionTurnCredential(ts taskStart, ownSession bool) bool {
 	if !g.cfg.MintRunClaims || !g.cfg.SessionClusterView || g.cfg.SessionSigningSeedFile == "" {
 		return false

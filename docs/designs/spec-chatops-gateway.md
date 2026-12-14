@@ -935,7 +935,7 @@ leaves the record as it was:
    the dispatcher as its delegate, because the dispatcher is the one verifier caller for a
    profile task. The tier is the authors' (the requester, the thread's writers and the task's
    steer authors), each mapped by the PlatformAgent's `spec.tiers.membership` or else `read`;
-   authors at different tiers are refused (with `A2A_TIER_IDENTITY=true`, a session turn too, #9519), and so is a tier that isn't loaded and interactive,
+   authors at different tiers are refused (with `A2A_TIER_IDENTITY=true`, a session turn too, #9519, and a session pod is reused only at the tier its turns ran at, #9693), and so is a tier that isn't loaded and interactive,
    or one wider than the gateway's own authority tier besides `profile.run` (#3659). The
    console is `read`, and a requester with no identity is refused. The one path that mints
    `unattended` is the trigger ingress (`trigger_ingress.go`, scheduling-on-profiles.md §3), which
@@ -1104,7 +1104,9 @@ died), the pod was spawned without the flag (an older gateway's, which exits aft
 one-shot Delegate's off the session route), a stopped task is still finishing on it, its last task
 never started, its lifetime has no room left for a whole task, it runs another harness than the
 gateway's (its `a2a.kubeagents.dev/session-harness` stamp; a pod with none counts as
-`claude-code`), or the read that checks all this fails. The old pod is retired as before. `A2A_SESSION_REUSE=false` on the gateway turns reuse off,
+`claude-code`), the read that checks all this fails, or, with `A2A_TIER_IDENTITY=true`, the turn
+would run at another tier than the one the pod's turns ran at, or the pod has no such stamp (#9693).
+The old pod is retired as before. `A2A_SESSION_REUSE=false` on the gateway turns reuse off,
 for running pods too, and every turn spawns.
 
 The session pod's harness follows the PlatformAgent's `spec.harness.sessionWorker.type`. The

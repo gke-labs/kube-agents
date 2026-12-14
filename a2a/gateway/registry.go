@@ -197,10 +197,13 @@ type SessionRecord struct {
 	SessionAuthorsFor     string          `json:"sessionAuthorsFor,omitempty"`
 	SessionAuthorsUnknown bool            `json:"sessionAuthorsUnknown,omitempty"`
 	SessionAuthorsSince   time.Time       `json:"sessionAuthorsSince,omitzero"`
-	// SessionTier is the tier the incarnation named by SessionTierFor runs
-	// at, stamped by its credentialed turns while the tier-identity switch
-	// is on (Config.TierIdentity, #9693). A pod keeps its working state
-	// from one turn to the next, so a turn at any other tier, or on an
+	// SessionTier is what the incarnation named by SessionTierFor holds
+	// working state from, stamped while the tier-identity switch is on
+	// (Config.TierIdentity, #9693): a person's turn stamps its tier, or
+	// sessionTierUncredentialed for a turn without a session turn
+	// credential, and a wake keeps its parent's (startWake carries it to a
+	// fresh incarnation). A pod keeps its working state from one turn to
+	// the next, so a turn that would stamp anything else, or one on an
 	// unstamped incarnation, starts a fresh pod rather than reuse it
 	// (sessionPodTierFits). A turn while the switch is off clears it.
 	// Older gateways ignore both fields.

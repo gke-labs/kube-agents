@@ -64,12 +64,14 @@ func TestASessionPodIsReusedAtTheTierItWasStampedWith(t *testing.T) {
 	wantReusedPod(t, rec, got, deletes)
 }
 
-// An author demoted since the pod's turns ran: the pod holds a higher tier's
-// working state, so the turn starts a fresh pod.
+// An author demoted since the pod's turns ran (from oncall to read): the pod
+// holds a higher tier's working state, so the turn starts a fresh pod. Not
+// parallel: it loads oncall into the process-wide table, as tierGateway does.
 func TestADemotionBetweenTurnsStartsAFreshPod(t *testing.T) {
-	t.Parallel()
+	t.Cleanup(func() { capability.LoadTiers(nil) })
+	capability.LoadTiers([]capability.TierDefinition{{Name: "oncall", Mode: capability.TierModeInteractive}})
 	c := startCredRig(t, tierSwitchOnWithReuse)
-	rec := c.reusablePodThread(t, "discord:g1/t-stamp-demoted", "chat-otter-0202", string(capability.TierDeveloperTeam))
+	rec := c.reusablePodThread(t, "discord:g1/t-stamp-demoted", "chat-otter-0202", "oncall")
 	got, deletes := c.turnFromTheRig(t, rec)
 	wantFreshPod(t, rec, got, deletes)
 }
@@ -128,15 +130,15 @@ func TestASwitchOffTurnClearsTheStamp(t *testing.T) {
 	}
 }
 
-// A turn that carries no session turn credential (here an unattended
-// member's, a tier no person's turn runs at) has no tier to match: it
+// A turn that carries no session turn credential (here a member mapped to a
+// tier nothing defines) has no tier to match: it
 // doesn't run on a pod a credentialed tier's turns stamped, and the fresh
 // pod it starts is stamped as uncredentialed, so a credentialed turn won't
 // reuse it either.
 func TestAnUncredentialedTurnDoesntReuseATierStampedPod(t *testing.T) {
 	t.Parallel()
 	c := startCredRig(t, tierSwitchOnWithReuse)
-	c.g.tierMembers = map[TaskRequester]capability.Tier{{Backend: rigRequester.Backend, Subject: rigRequester.Subject}: capability.TierUnattended}
+	c.g.tierMembers = map[TaskRequester]capability.Tier{{Backend: rigRequester.Backend, Subject: rigRequester.Subject}: "ghost"}
 	rec := c.reusablePodThread(t, "discord:g1/t-stamp-uncred", "chat-otter-0207", string(capability.TierRead))
 	got, deletes := c.turnFromTheRig(t, rec)
 	wantFreshPod(t, rec, got, deletes)
@@ -164,17 +166,66 @@ func TestAWakeOnAFreshPodCarriesTheStampOver(t *testing.T) {
 	c := startCredRig(t, func(cfg *Config) { cfg.TierIdentity = true })
 	rec := c.liveSessionRecord(t, "discord:g1/t-stamp-wake", "chat-otter-0209")
 	rec.SessionTier, rec.SessionTierFor = string(capability.TierRead), rec.BusSession
+	c.startWakeOn(t, rec)
+	if rec.BusSession == "chat-otter-0209" {
+		t.Fatal("the wake reused the pod; this test needs a fresh incarnation")
+	}
+	if rec.SessionTier != string(capability.TierRead) || rec.SessionTierFor != rec.BusSession {
+		t.Fatalf("the wake's pod is stamped %q for %q, want %q for %q", rec.SessionTier, rec.SessionTierFor, capability.TierRead, rec.BusSession)
+	}
+}
+
+// A stamp names the incarnation it was left on: one left on an earlier
+// incarnation (here a pod since replaced without a restamp) doesn't let the
+// current pod be reused, even at the same tier.
+func TestAStampFromAnEarlierIncarnationDoesntApproveReuse(t *testing.T) {
+	t.Parallel()
+	c := startCredRig(t, tierSwitchOnWithReuse)
+	rec := c.reusablePodThread(t, "discord:g1/t-stamp-earlier", "chat-otter-0210", "")
+	rec.SessionTier, rec.SessionTierFor = string(capability.TierRead), "chat-otter-0199"
+	if err := c.g.reg.Put(context.Background(), rec); err != nil {
+		t.Fatal(err)
+	}
+	got, deletes := c.turnFromTheRig(t, rec)
+	wantFreshPod(t, rec, got, deletes)
+}
+
+// A wake on the live pod leaves its stamp as it was: it continues the turn
+// that delegated, at that turn's tier.
+func TestAWakeOnTheLivePodLeavesTheStamp(t *testing.T) {
+	t.Parallel()
+	c := startCredRig(t, tierSwitchOnWithReuse)
+	rec := c.reusablePodThread(t, "discord:g1/t-stamp-wake-live", "chat-otter-0211", "oncall")
+	c.startWakeOn(t, rec)
+	if rec.BusSession != "chat-otter-0211" {
+		t.Fatal("the wake didn't reuse the pod; this test needs the live one")
+	}
+	if rec.SessionTier != "oncall" || rec.SessionTierFor != rec.BusSession {
+		t.Fatalf("the wake restamped the pod: %q for %q", rec.SessionTier, rec.SessionTierFor)
+	}
+}
+
+// With the switch off, a wake clears the stamp as every turn does: its pod
+// holds shared-identity state from then on.
+func TestAWakeWithTheSwitchOffClearsTheStamp(t *testing.T) {
+	t.Parallel()
+	c := startCredRig(t, func(cfg *Config) { cfg.SessionReuse = true })
+	rec := c.reusablePodThread(t, "discord:g1/t-stamp-wake-off", "chat-otter-0212", string(capability.TierRead))
+	c.startWakeOn(t, rec)
+	if rec.SessionTier != "" || rec.SessionTierFor != "" {
+		t.Fatalf("the switch-off wake left the stamp: %q for %q", rec.SessionTier, rec.SessionTierFor)
+	}
+}
+
+// startWakeOn starts a wake for the rig's requester's turn on rec's
+// current incarnation.
+func (c *credRig) startWakeOn(t *testing.T, rec *SessionRecord) {
+	t.Helper()
 	requester := TaskRequester{Backend: rigRequester.Backend, Subject: rigRequester.Subject}
 	parent := TaskRef{ID: "task-parent", Requester: &requester, Addressee: rec.BusSession}
 	child := TaskRef{ID: "task-child", Requester: &requester}
 	authority := Authority{Via: &AuthorityVia{TaskID: child.ID, Session: parent.Addressee}}
 	if ok, why := c.g.startWake(context.Background(), rec, child, parent, authority, TaskRef{}, "the child's result", false, c.g.log); !ok {
 		t.Fatalf("the wake didn't start: %s", why)
-	}
-	if rec.BusSession == "chat-otter-0209" {
-		t.Fatal("the wake reused the pod; this test needs a fresh incarnation")
-	}
-	if rec.SessionTier != string(capability.TierRead) || rec.SessionTierFor != rec.BusSession {
-		t.Fatalf("the wake's pod is stamped %q for %q, want %q for %q", rec.SessionTier, rec.SessionTierFor, capability.TierRead, rec.BusSession)
 	}
 }

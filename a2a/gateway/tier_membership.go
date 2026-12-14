@@ -163,11 +163,6 @@ func (g *Gateway) tierFor(authors []TaskRequester, unknown bool) (capability.Tie
 	return tier, nil
 }
 
-// sessionTierRefusalAhead is sessionTierRefusal for a person's own turn,
-// asked before the route moves, for the pod the turn will run on: the live
-// pod's own authors when it is reused, and, for a fresh pod, every author
-// still on the record, as delegateAuthors reads them once a new incarnation
-// has replaced the current one. It changes nothing.
 // sessionPodTierFits reports whether a person's own turn by requester may
 // reuse the conversation's live pod, as far as tiers go: with the
 // tier-identity switch on, only when the incarnation is stamped with
@@ -215,6 +210,11 @@ func (g *Gateway) stampSessionTier(rec *SessionRecord, requester TaskRequester, 
 	rec.SessionTier, rec.SessionTierFor = g.sessionTurnStamp(requester, credentialed), rec.BusSession
 }
 
+// sessionTierRefusalAhead is sessionTierRefusal for a person's own turn,
+// asked before the route moves, for the pod the turn will run on: the live
+// pod's own authors when it is reused, and, for a fresh pod, every author
+// still on the record, as delegateAuthors reads them once a new incarnation
+// has replaced the current one. It changes nothing.
 func (g *Gateway) sessionTierRefusalAhead(rec *SessionRecord, requester TaskRequester, fresh bool) string {
 	if fresh {
 		next := *rec
