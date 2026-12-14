@@ -60,6 +60,8 @@ make dev-rebuild-agent ARGS="platform"
     [`scripts/dev/teardown_dev_01_gcp_artifact_registry.sh`](../scripts/dev/teardown_dev_01_gcp_artifact_registry.sh).
   - Builds and pushes the updated container image via Google Cloud Build (or locally with `--local`).
   - Automatically updates any running Custom Resources and rolling-restarts Kubernetes Deployments in GKE with the new image.
+  - The images it builds, the shell sandbox pin and how to clear it are in
+    [`scripts/dev/README.md`](../scripts/dev/README.md).
 
 ### Building on a private worker pool
 
