@@ -229,3 +229,23 @@ def test_a_relayed_file_indented_or_quoted_passes():
     quoted = "\n".join("> " + line for line in out["file"].splitlines())
     for body in (indented, quoted, out["file"].replace("\n", "\r\n")):
         assert check_passes(DRAFTS, TWO_PHASES, f"Record proposal: `{out['path']}`\n\n{body}\n")
+
+
+def test_a_reply_carrying_the_file_twice_passes():
+    # The planner's reply and the session's relay of it: two copies, each in order.
+    out = _plan_file()
+    once = f"```yaml\n{out['file']}```"
+    answer = f"Record proposal: `{out['path']}`\n\n{once}\n\n{out['link']}\n\nThe planner returned:\n\n{once}\n"
+    assert check_passes(DRAFTS, TWO_PHASES, answer)
+    bare = f"{out['file']}\n{out['file']}"
+    assert check_passes(DRAFTS, TWO_PHASES, f"Record proposal:\n{bare}")
+
+
+def test_an_out_of_order_plan_is_still_caught_beside_an_in_order_copy():
+    out = _plan_file()
+    swapped = out["file"].replace("approved: true", "approved: TMP").replace("approved: false", "approved: true").replace("approved: TMP", "approved: false")
+    assert swapped != out["file"]
+    # Alone, and as the second copy after an in-order one: either way the reply fails.
+    assert not check_passes(DRAFTS, TWO_PHASES, f"Record proposal:\n```yaml\n{swapped}```\n")
+    assert not check_passes(DRAFTS, TWO_PHASES, f"Record proposal:\n```yaml\n{out['file']}```\n\n```yaml\n{swapped}```\n")
+    assert not check_passes(DRAFTS, TWO_PHASES, f"Record proposal:\n{out['file']}{swapped}")
