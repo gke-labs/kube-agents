@@ -952,7 +952,7 @@ func TestProvisionReportsATasksStreamOlderThanItsRender(t *testing.T) {
 				"max_consumers=64", "needs 332",
 				"stream configuration update can not change MaxConsumers",
 				"before 2.12",
-				"From 2.12 the server accepts the change, but provisioning does not make it yet.",
+				"On a bus whose servers all run 2.12 or later the change is accepted, but provisioning",
 				"lower spec.harness.tuning.maxSessions to at most 10",
 				"delete the TASKS stream",
 				"recreates TASKS at 332",

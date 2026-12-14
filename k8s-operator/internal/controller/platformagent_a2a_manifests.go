@@ -4850,7 +4850,8 @@ fi
 ` + bridgeNote + `  echo "Provisioning does not change this limit on an existing stream. A nats-server before 2.12" >&2
   echo "  refuses any max_consumers change on a stream that exists:" >&2
   echo "  \"stream configuration update can not change MaxConsumers\"" >&2
-  echo "From 2.12 the server accepts the change, but provisioning does not make it yet." >&2
+  echo "On a bus whose servers all run 2.12 or later the change is accepted, but provisioning" >&2
+  echo "  does not make it yet." >&2
 ` + fitsInRefusal + workersFit + `  if [ "${fits}" -ge 1 ]; then
     echo "So either lower spec.harness.tuning.maxSessions to at most ${fits} - the most a" >&2
     echo "  stream holding ${live_consumers} consumers has room for, with ` + reserve + ` of them reserved and" >&2
@@ -9341,9 +9342,11 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 				// change on a stream that exists (an update carrying a
 				// different MaxConsumers comes back "stream
 				// configuration update can not change MaxConsumers");
-				// from 2.12 it takes the change (bustest's
+				// a bus whose servers all run 2.12 or later takes the
+				// change (the controller package's
 				// TestAMaxConsumersChangeOnAnExistingStreamFollowsTheServerVersion
-				// pins both, single-server and R3), but provisioning
+				// pins both, single-server and R3; on a mixed bus a
+				// 2.11 replica keeps the old width), but provisioning
 				// does not make it yet (#9620), and an edit by hand
 				// needs bus credentials most installs don't hand out.
 				// What is left is
