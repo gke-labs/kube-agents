@@ -9,7 +9,27 @@ callout load, and profiles can list them; people aren't mapped to tiers yet, and
 writeMode isn't enforced. Rendered only when the API
 server serves the Tier kind, so a helm upgrade that hasn't applied crds/ skips them
 rather than failing on an unknown kind (upgrade.sh applies crds/ first).
+
+With platformAgent.security.tierIdentity Enabled, both carry spec.permissions
+(kube-agents.builtinTierPermissions, #9517); with it Disabled, the default,
+they carry none, as before. With it Enabled, kube-agents-tier-permissions
+(tier-permissions-admission-policy.yaml) checks these two as it does any tier
+with permissions: installing, upgrading, rolling back and uninstalling the
+chart need escalate on clusterroles, which a cluster administrator holds.
 */}}
+{{- define "kube-agents.builtinTierPermissions" -}}
+{{- if eq (.Values.platformAgent.security.tierIdentity | default "Disabled") "Enabled" -}}
+{{- $rules := (.Files.Get "files/builtin-tier-read-rules.yaml" | fromYaml).rules -}}
+{{- $rules = concat $rules (.Values.platformAgent.security.builtinTierExtraReadRules | default list) -}}
+{{- if gt (len $rules) 64 -}}
+{{- fail (printf "platformAgent.security.builtinTierExtraReadRules: the built-in Tiers would carry %d read rules, over the Tier CRD's 64; merge rules that share an API group" (len $rules)) -}}
+{{- end -}}
+permissions:
+  kubernetes:
+    # One line: the rules are long, and every byte is stored in the release record (#8800).
+    rules: {{ toJson $rules }}
+{{- end -}}
+{{- end }}
 {{- if and .Values.platformAgent.enabled (.Capabilities.APIVersions.Has "kubeagents.x-k8s.io/v1alpha1/Tier") }}
 ---
 apiVersion: kubeagents.x-k8s.io/v1alpha1
@@ -22,6 +42,9 @@ metadata:
 spec:
   mode: interactive
   writeMode: propose
+  {{- with include "kube-agents.builtinTierPermissions" . }}
+  {{- . | nindent 2 }}
+  {{- end }}
 ---
 apiVersion: kubeagents.x-k8s.io/v1alpha1
 kind: Tier
@@ -33,4 +56,7 @@ metadata:
 spec:
   mode: unattended
   writeMode: propose
+  {{- with include "kube-agents.builtinTierPermissions" . }}
+  {{- . | nindent 2 }}
+  {{- end }}
 {{- end }}

@@ -2253,6 +2253,24 @@
             },
             "disallowSecretsRead": {
               "type": ["boolean", "null"]
+            },
+            "tierIdentity": {
+              "type": "string",
+              "enum": ["Disabled", "Enabled"]
+            },
+            "builtinTierExtraReadRules": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["apiGroups", "resources", "verbs"],
+                "properties": {
+                  "apiGroups": { "type": "array", "items": { "type": "string" } },
+                  "resources": { "type": "array", "items": { "type": "string" } },
+                  "resourceNames": { "type": "array", "items": { "type": "string" } },
+                  "verbs": { "type": "array", "items": { "type": "string", "enum": ["get", "list", "watch"] } }
+                }
+              }
             }
           }
         },
