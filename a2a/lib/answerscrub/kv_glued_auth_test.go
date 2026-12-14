@@ -264,7 +264,7 @@ func TestGluedAuthorizationLongerThanTheReadAndByteClass(t *testing.T) {
 	if got := redactLastStep(in, lastStepTexts{creds: []string{long}}); strings.Contains(got, "xxxx") {
 		t.Errorf("redactLastStep left a piece of a credential longer than the read: %.80q", got)
 	}
-	re := regexp.MustCompile(`^[^\s"'\x60,;)\]}>|\[\\]$`)
+	re := regexp.MustCompile(`^[^\s"'\x60,;)\]}>|\[]$`)
 	for c := 0; c < 256; c++ {
 		if got, want := credentialByte(byte(c)), re.MatchString(string([]byte{byte(c)})); got != want && c < 0x80 {
 			t.Errorf("credentialByte(%#x) = %v, the pattern's class says %v", c, got, want)
@@ -342,6 +342,39 @@ func TestGluedAuthorizationFinalReviewSpellings(t *testing.T) {
 		s.CollectToolResult(stdoutResult(t, in))
 		if once := Scrub("said "+in, &s); Scrub(once, &s) != once {
 			t.Errorf("tracked Scrub is not idempotent on %q:\n once %q\ntwice %q", in, once, Scrub(once, &s))
+		}
+	}
+}
+
+// The fourth pass's spellings: an escaped credential after a glued key with
+// no scheme, a quoted one, = or a tab or blanks before the scheme, an
+// ApiKey scheme, and markdown keys; and punctuation or a short word taken
+// for a credential leaves the answer's text alone.
+func TestGluedAuthorizationFourthReviewSpellings(t *testing.T) {
+	for _, in := range []string{
+		`x password=abcAuthorization: sK7qP2mX9v\/R4tL8wN3zB y`,
+		`x password=abcAuthorization: "sK7qP2mX9v\/R4tL8wN3zB" y`,
+		`x password=abcAuthorization=Bearer sK7qP2mX9v\/R4tL8wN3zB y`,
+		"x password=abcAuthorization:\tBearer sK7qP2mX9v\\/R4tL8wN3zB y",
+		`x password=abcAuthorization : Bearer sK7qP2mX9v\/R4tL8wN3zB y`,
+		"x access_token:\t6JpWbyUsWnpAauthorization=ApiKey sK7qP2mX9v\\/R4tL8wN3zB\\",
+		`echo pwd=ART**Authorization**="sK7qP2mX9vR4tL8wN3zB== y`,
+		`x pwd=OwhpLb**Authorization** : sK7qP2mX9vR4tL8wN3zB`,
+	} {
+		var s Seen
+		s.CollectToolResult(stdoutResult(t, in))
+		for _, out := range []string{ScrubInline(in), Scrub(in, nil), Scrub("said "+in, &s)} {
+			if strings.Contains(out, "R4tL8") || strings.Contains(out, "sK7q") {
+				t.Errorf("scrub(%q) = %q, keeps the credential", in, out)
+			}
+		}
+	}
+	for _, tc := range []struct{ in, keep string }{
+		{"x password=KIHAuthorization: - y\n- item one", "- item one"},
+		{"x password=KIHAuthorization: the y and the rest", "and the rest"},
+	} {
+		if out := ScrubInline(tc.in); !strings.Contains(out, tc.keep) {
+			t.Errorf("ScrubInline(%q) = %q, redacts the text %q", tc.in, out, tc.keep)
 		}
 	}
 }

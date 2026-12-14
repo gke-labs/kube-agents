@@ -3909,7 +3909,7 @@ func credentialByte(c byte) bool {
 
 // credentialStopBytes are the bytes gluedAuthorizationPattern's credential
 // stops at: RE2's \s and the punctuation in its class.
-const credentialStopBytes = "\t\n\f\r \"'`,;)]}>|[\\"
+const credentialStopBytes = "\t\n\f\r \"'`,;)]}>|["
 
 // jwtPartByte says whether c can stand in a JWT part.
 func jwtPartByte(c byte) bool {
@@ -3929,10 +3929,29 @@ func reverseString(s string) string {
 // key-value rule reads the key as part of that value, and the auth-scheme
 // rule leaves a credential after an Authorization key to it, so neither
 // redacts the credential (#9536).
-var gluedAuthorizationPattern = regexp.MustCompile(`(?i)[^\s"'](authorization)\\?["']?[ \t]*[:=][ \t]*\\?["'\x60]?[ \t]*(?:(?:bearer|basic|token|apikey|api-key|digest|negotiate|ntlm|oauth|hawk|aws4-hmac-sha256|mutual)[ \t]+\\?["'\x60]?)?([^\s"'\x60,;)\]}>|\[\\]+)`)
+var gluedAuthorizationPattern = regexp.MustCompile(`(?i)[^\s"'](authorization)(?:\*\*|__|[*_\x60])?\\?["']?[ \t]*[:=][ \t]*\\?["'\x60]?[ \t]*(?:(?:bearer|basic|token|apikey|api-key|digest|negotiate|ntlm|oauth|hawk|aws4-hmac-sha256|mutual)[ \t]+\\?["'\x60]?)?([^\s"'\x60,;)\]}>|\[]+)`)
 
 // inlineAuthSchemeWordPattern is an HTTP auth scheme word standing alone.
 var inlineAuthSchemeWordPattern = regexp.MustCompile(`(?i)^(?:bearer|basic|token|apikey|api-key|digest|negotiate|ntlm|oauth|hawk|aws4-hmac-sha256|mutual)$`)
+
+// credentialLike says whether c, the text after a glued Authorization key,
+// can be a credential: it holds a letter or a digit, is no scheme word
+// alone, and, under credentialMinWhole bytes, is not a lower-case word
+// (a list bullet, "the"), which redacting as a whole run would blank across
+// the answer.
+func credentialLike(c string) bool {
+	alnum, lower := false, true
+	for i := 0; i < len(c); i++ {
+		b := c[i]
+		if b|0x20 >= 'a' && b|0x20 <= 'z' || b >= '0' && b <= '9' {
+			alnum = true
+		}
+		if !(b >= 'a' && b <= 'z') {
+			lower = false
+		}
+	}
+	return alnum && !inlineAuthSchemeWordPattern.MatchString(c) && !(len(c) < credentialMinWhole && lower)
+}
 
 // gluedAuthorizationCredentials returns the credential after each
 // Authorization key glued onto a value in s (gluedAuthorizationPattern)
@@ -3955,7 +3974,7 @@ func gluedAuthorizationCredentials(s string) ([]string, bool) {
 		glued = true
 		// A scheme word alone is no credential: redacting it everywhere
 		// would blank every header that names the scheme.
-		if c := s[m[4]:m[5]]; !inlineAuthSchemeWordPattern.MatchString(c) {
+		if c := s[m[4]:m[5]]; credentialLike(c) {
 			creds = append(creds, c)
 		}
 	}
