@@ -293,6 +293,10 @@ var SensitiveEnvVars = map[string]struct{}{
 	"NATS_USER":         {},
 	"NATS_PASSWORD":     {},
 	"VCS_FORGES_CONFIG": {},
+	// EXTERNAL_MCP_SERVERS_CONFIG names the file with the external MCP
+	// servers that are on (spec.integration.mcpServers). An override would
+	// point the broker at a list the operator did not render.
+	"EXTERNAL_MCP_SERVERS_CONFIG": {},
 	// Universe-domain variables decide which Google API host receives the
 	// credential proxy's cloud-platform access token and which universe the
 	// watchers and relays address. Only spec.harness.universeDomain (or the
@@ -425,10 +429,12 @@ func A2ANATSCAMountPathOverlaps(p string) bool {
 }
 
 // ReservedVolumePrefixes lists volume name prefixes reserved for operator-managed
-// forge credential and CA projections (`vcs-forge-credentials-*`, `vcs-forge-ca-*`).
+// forge credential and CA projections (`vcs-forge-credentials-*`, `vcs-forge-ca-*`)
+// and external MCP server credential projections (`external-mcp-credentials-*`).
 var ReservedVolumePrefixes = []string{
 	ForgeCredentialVolumePrefix,
 	ForgeCAVolumePrefix,
+	ExternalMCPCredentialVolumePrefix,
 }
 
 // BusCredentialRouteKind says which of the two sources a user-authored volume
