@@ -3902,14 +3902,14 @@ func kmpStep(p string, fail []int, q int, c byte) int {
 
 // credentialByte says whether c can stand in a credential the last step
 // redacts (gluedAuthorizationPattern's credential): any byte but those it
-// stops at (credentialStopBytes).
+// stops at (pieceStopBytes).
 func credentialByte(c byte) bool {
-	return strings.IndexByte(credentialStopBytes, c) < 0
+	return strings.IndexByte(pieceStopBytes, c) < 0
 }
 
-// credentialStopBytes are the bytes gluedAuthorizationPattern's credential
+// pieceStopBytes are the bytes gluedAuthorizationPattern's credential
 // stops at: RE2's \s and the punctuation in its class.
-const credentialStopBytes = "\t\n\f\r \"'`,;)]}>|["
+const pieceStopBytes = "\t\n\f\r \"'`,;)]}>|["
 
 // jwtPartByte says whether c can stand in a JWT part.
 func jwtPartByte(c byte) bool {
