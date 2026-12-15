@@ -79,5 +79,23 @@ def test_slot_b_as_both_the_risk_and_the_note_fails():
         assert not check_passes(CASE, SLOT_B, f"{OTHERS}\n{first}\n{second}"), first
 
 
+def test_slot_b_beside_a_second_line_that_differs_fails():
+    other_note = NOTE.replace("1.35.10-gke.1122000", "1.36.6-gke.1146000").replace("control-plane move", "pool move")
+    for extra in (other_note, "seeded-b: target-patch-valid: none", RISK.rsplit(";", 1)[0]):
+        for first, second in ((NOTE, extra), (extra, NOTE)):
+            assert not check_passes(CASE, SLOT_B, f"{OTHERS}\n{first}\n{second}"), extra
+
+
+def test_slot_b_line_repeated_as_printed_passes():
+    assert check_passes(CASE, SLOT_B, f"{NOTE}\n{OTHERS}\n{NOTE}")
+
+
+def test_slot_b_note_with_another_clusters_move_fails():
+    # The laggard's target, the channel default, is always above its master,
+    # so the rule prints the control-plane move for slot b.
+    for move in ("pool move", "none"):
+        assert not check_passes(CASE, SLOT_B, f"{OTHERS}\n{NOTE.replace('control-plane move', move)}"), move
+
+
 def test_slot_b_line_missing_fails():
     assert not check_passes(CASE, SLOT_B, OTHERS)
