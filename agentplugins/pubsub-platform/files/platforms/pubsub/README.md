@@ -60,6 +60,9 @@ platforms:
           topic: "gke-alerts"
           subscription: "gke-alerts-sub"
 
+          # Name of the system that sends the alerts of this route
+          sender: "cloud-monitoring"
+
           # Optional programmatic validation snippet
           validation_code: |
             def validate(payload, config):
@@ -99,6 +102,13 @@ platforms:
 | `skills`          | `list[string]` | No       | List of skill command aliases (without leading `/`) that the agent should execute with the rendered prompt.                                                            |
 | `deliver`         | `string`       | Yes      | Destination platform for the response. Can be `log` (default) or any active platform adapter name (e.g., `google_chat`, `discord`).                                    |
 | `deliver_extra`   | `dict`         | No       | Extra configuration variables for the target delivery adapter (e.g., `chat_id`, `thread_id`). Values support placeholder rendering.                                    |
+| `sender`          | `string`       | No       | Name of the system that sends the alerts of the route: a DNS-1123 label of at most 40 characters. A route with no `sender` gets a warning at startup (see below).      |
+
+### The sender of a route
+
+`sender` names the system that sends the alerts of a route, for example `sender: datadog-prod`. The name is a DNS-1123 label of at most 40 characters: lowercase letters, digits and `-`, with a letter or a digit at each end. Put quotes around a name of digits only (`sender: "1234"`): YAML reads `1234` as a number, and a number is not a name.
+
+In this release a route with no `sender` runs as before, and the adapter logs one warning for it at startup. A later release starts no run for a route that names no sender. Before that upgrade, add `sender` to each route that you created, or remove the route. A `sender` that is not such a name counts as no sender and gets its own warning. The route that the product ships for the stockout investigator needs no `sender` and gets no warning.
 
 ### The alert data block
 

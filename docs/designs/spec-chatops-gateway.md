@@ -1754,6 +1754,10 @@ not be silent about it.
   beside the inject notify route, for an armed door alone. No other door or route can produce
   a planted report.
 
+A turn through the door carries no click mark and names no clicked message. A proposal for a
+turn that the door delivers as a click on a planted report is
+[`inject-door-click.md`](inject-door-click.md).
+
 All five adapter operations are implemented rather than a subset the session manager has to
 special-case. The session key is `inject:<key>`, `Kind` is `dm`, `Roster` is the requester alone
 with `complete: true` - a synthetic conversation has one participant and no membership API to be

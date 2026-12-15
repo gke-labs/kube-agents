@@ -496,7 +496,10 @@ def _go_trim(value: Any) -> str:
 def _whole_number_in(value: Any, lo: int, hi: int) -> bool:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return False
-    return float(value).is_integer() and lo <= value <= hi
+    if isinstance(value, int):
+        # Exact, and no float() of an integer too large for one.
+        return lo <= value <= hi
+    return value.is_integer() and lo <= value <= hi
 
 
 def _gate_refusals(at: str, item: Any) -> list[str]:
@@ -589,6 +592,25 @@ def plan_refusals(meta: dict, managed: frozenset[str] | None = None) -> list[str
     if status in ("active", "done") and approved and not approved[0]:
         errs.append("an active or done plan needs its first phase approved")
     return errs
+
+
+def load_plan_frontmatter(frontmatter: str) -> Any:
+    """A plan's frontmatter as the record readers take it.
+
+    YAML's timestamp resolver is off, so an unquoted date in a title, intent or
+    phase name stays the text written: the curator reads it through JSON as
+    that string, and decision_memory.py's parse_record reads it the same way.
+    """
+    import yaml  # noqa: PLC0415 -- the worker ships python3-yaml; only the plan readers need it
+
+    class TextTimestampLoader(yaml.SafeLoader):
+        pass
+
+    TextTimestampLoader.yaml_implicit_resolvers = {
+        ch: [(tag, rx) for tag, rx in resolvers if tag != "tag:yaml.org,2002:timestamp"]
+        for ch, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+    }
+    return yaml.load(frontmatter, Loader=TextTimestampLoader)  # noqa: S506 -- a SafeLoader subclass
 
 
 def plan_proposal(plan_id: str, title: str, intent: str, sources: list[dict], phases: Any, managed: list[str],

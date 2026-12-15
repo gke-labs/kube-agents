@@ -32,6 +32,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -431,6 +432,48 @@ func TestTheDispatchConfigSharesCoverTheConfigMap(t *testing.T) {
 	// the sum is over by the first entry's comma alone.
 	if estimate-largest > 1 {
 		t.Errorf("the shares sum to %d bytes, %d over the larger ConfigMap's %d", estimate, estimate-largest, largest)
+	}
+}
+
+// With a script share in the written config (#9351), set on the CR or
+// defaulted from a profile that declares spec.scripts, the shares still
+// cover the ConfigMap, over by the first entry's comma alone: the measure
+// resolves the share as the written config does.
+func TestTheDispatchConfigSharesCoverTheScriptShare(t *testing.T) {
+	withOperatorBusPrincipal(t)
+	t.Setenv(a2aProfileDispatcherEnvVar, "false")
+	t.Setenv(a2aDispatcherJobPolicyEnvVar, "true")
+	for _, share := range []*int{nil, ptr.To(1), ptr.To(agentv1alpha1.MaxProfileScriptReserve)} {
+		name := "defaulted"
+		if share != nil {
+			name = fmt.Sprint(*share)
+		}
+		agent := profileTunedAgent(nil, nil)
+		agent.Spec.Harness.Tuning.Profiles.ScriptReserve = share
+		profiles := twoTierProfiles(agent, 5)
+		profiles[0].Spec.Scripts = []agentv1alpha1.AgentProfileScript{{Name: "stall-scan", Path: "/opt/scripts/stall_scan.py"}}
+		if resolveProfileScriptReserve(agent, profiles) == 0 {
+			t.Fatalf("share %s: the written config has no script share; the test proves nothing", name)
+		}
+		var ptrs []*agentv1alpha1.AgentProfile
+		for i := range profiles {
+			ptrs = append(ptrs, &profiles[i])
+		}
+		base, shares, err := a2aDispatchConfigShares(agent, ptrs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		estimate := base
+		for _, n := range shares {
+			estimate += n
+		}
+		cm, err := buildA2ADispatchConfigMapWith(agent, profiles, dispatchJobTemplates(agent, profiles, true, a2aTaskSigningKeyPlaceholder), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if actual := len(cm.Data[a2aDispatchConfigKey]); estimate < actual || estimate-actual > 1 {
+			t.Errorf("share %s: the shares sum to %d bytes against the %d the ConfigMap holds; want at most 1 over", name, estimate, actual)
+		}
 	}
 }
 

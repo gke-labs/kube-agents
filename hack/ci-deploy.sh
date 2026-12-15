@@ -923,6 +923,12 @@ readonly BUILD_FLIGHTCONTROL_MAX_RESUBMITS=1
 # case is four submits, each under its own BUILD_WAIT_CAP_SECONDS, plus two
 # backoffs; the Prow job's timeout ends a run that long before section 4 does.
 readonly BUILD_RATE_LIMIT_ERROR="429 Too Many Requests"
+# Matched only on an error line: the platform image's verify step prints the
+# phrase in an ok line whenever it runs (verify_scheduler_failure_line.py), so
+# a bare match read every such failed build as rate limited (#9211). The same
+# pattern as .github/scripts/cloud_build_submit.sh's (#7666);
+# tests/test_ci_deploy_image_build.py holds the two equal.
+readonly BUILD_RATE_LIMIT_PATTERN="ERROR:.*${BUILD_RATE_LIMIT_ERROR}"
 readonly BUILD_RATE_LIMIT_BACKOFF_SECONDS="${CI_BUILD_RATE_LIMIT_BACKOFF_SECONDS:-300}"
 readonly BUILD_RATE_LIMIT_MAX_RESUBMITS=2
 
@@ -2540,7 +2546,7 @@ else
           # The 429 is asked first: a log carrying both lines (a rate-limited pull
           # that BuildKit then reports as flightcontrol) gets the backoff, and a
           # spent budget on one line still leaves the other's to try.
-          if [ "${CLOUD_BUILD_RATE_LIMIT_RESUBMITS}" -lt "${BUILD_RATE_LIMIT_MAX_RESUBMITS}" ] && grep -qF "${BUILD_RATE_LIMIT_ERROR}" "${CLOUD_BUILD_LOG}"; then
+          if [ "${CLOUD_BUILD_RATE_LIMIT_RESUBMITS}" -lt "${BUILD_RATE_LIMIT_MAX_RESUBMITS}" ] && grep -qE "${BUILD_RATE_LIMIT_PATTERN}" "${CLOUD_BUILD_LOG}"; then
             CLOUD_BUILD_RATE_LIMIT_RESUBMITS=$((CLOUD_BUILD_RATE_LIMIT_RESUBMITS + 1))
             echo "WARNING: Cloud Build ${CLOUD_BUILD_ID} died on a registry '${BUILD_RATE_LIMIT_ERROR}' (#7033) (resubmit ${CLOUD_BUILD_RATE_LIMIT_RESUBMITS} of ${BUILD_RATE_LIMIT_MAX_RESUBMITS}); submitting it again in ${BUILD_RATE_LIMIT_BACKOFF_SECONDS}s" >&2
             rm -f "${CLOUD_BUILD_LOG}"
@@ -2553,7 +2559,7 @@ else
             rm -f "${CLOUD_BUILD_LOG}"
             continue
           fi
-          if grep -qF "${BUILD_RATE_LIMIT_ERROR}" "${CLOUD_BUILD_LOG}"; then
+          if grep -qE "${BUILD_RATE_LIMIT_PATTERN}" "${CLOUD_BUILD_LOG}"; then
             echo "ERROR: Cloud Build ${CLOUD_BUILD_ID} died on a registry '${BUILD_RATE_LIMIT_ERROR}' again, after its ${BUILD_RATE_LIMIT_MAX_RESUBMITS} resubmits (#7033)" >&2
           fi
           if grep -qF "${BUILD_FLIGHTCONTROL_ERROR}" "${CLOUD_BUILD_LOG}"; then

@@ -2432,6 +2432,19 @@ class TestPlanRecordsMatchTheSharedRows(unittest.TestCase):
             out = json.loads(buf.getvalue())
             self.assertEqual((rc, out["records"]), (0, 1), out)
 
+    def test_a_plan_renders_its_intent_and_phases_for_the_index(self):
+        # The same text plan_test.go pins for RenderForIndex.
+        want = (
+            "PLN-2026-014 (plan, active, 2026-12-12): Roll the checkout-api liveness fix to prod\n"
+            "Intent: Stop checkout-api's warm-up crash loop in prod without a second outage.\n"
+            "Phase 1, staging (approved): pr-merged acme/gitops#310; quiet-for 7 days, cites acme/gitops#301\n"
+            "Phase 2, prod (not approved): pr-merged acme/gitops#311\n"
+            "\n"
+            "Why the phases are ordered this way, the rollback, and what done means."
+        )
+        rec = dm.parse_record(self._rows()[0]["text"], "knowledge/plan/PLN-2026-014.md")
+        self.assertEqual(rec.render_for_index(), want)
+
     def test_plan_record_dirs_match_the_shared_rows(self):
         # tests/data/plan_record_dirs.json, which the curator's planRecordDirs
         # runs too (plan_test.go), so validate checks the directories the
@@ -2460,6 +2473,8 @@ class TestPlanRecordsMatchTheSharedRows(unittest.TestCase):
             out = buf.getvalue()
             self.assertEqual(rc, 1, out)
             self.assertIn("whole number from 1 to 365", out)
+            # Rendering it for the index doesn't raise either.
+            self.assertIn("quiet-for 0 days", dm.parse_record(text, "x").render_for_index())
 
     def test_an_intent_yaml_root_moves_the_plan_directory(self):
         with tempfile.TemporaryDirectory() as tmp:

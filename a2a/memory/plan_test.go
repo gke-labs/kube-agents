@@ -333,3 +333,24 @@ func TestASnapshotKeepsThePlansOfItsIntentRoots(t *testing.T) {
 		}
 	}
 }
+
+// planIndexText is how the index renders the shared table's first row:
+// test_decision_memory.py pins the same text for render_for_index.
+const planIndexText = "PLN-2026-014 (plan, active, 2026-12-12): Roll the checkout-api liveness fix to prod\n" +
+	"Intent: Stop checkout-api's warm-up crash loop in prod without a second outage.\n" +
+	"Phase 1, staging (approved): pr-merged acme/gitops#310; quiet-for 7 days, cites acme/gitops#301\n" +
+	"Phase 2, prod (not approved): pr-merged acme/gitops#311\n" +
+	"\n" +
+	"Why the phases are ordered this way, the rollback, and what done means."
+
+// A recalled plan carries its intent, what is approved and each gate.
+func TestAPlanRendersItsIntentAndPhasesForTheIndex(t *testing.T) {
+	rows := loadPlanRows(t)
+	rec, err := ParseRecord(rows[0].Text, "knowledge/plan/PLN-2026-014.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := rec.RenderForIndex(); got != planIndexText {
+		t.Fatalf("rendered:\n%s\nwant:\n%s", got, planIndexText)
+	}
+}

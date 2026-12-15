@@ -3015,7 +3015,40 @@ MUTATIONS: list[Mutation] = [
         "test_A3_the_session_inject_endpoint_authenticates_its_caller",
         "drop the route's auth dependency, restoring the unauthenticated "
         "prompt-injection endpoint gke-labs/kube-agents#616 closed -- the exact "
-        "state this assertion recorded as a known violation until main fixed it",
+        "state this assertion recorded as a known violation until main fixed it. "
+        "NOISY by construction against the findings-key row, which holds the "
+        "session-KV check on every route outside /v1/findings",
+    ),
+    Mutation(
+        "A3-findings-key-reaches-the-dial",
+        "agents/platform/scripts/session_kv_server.py",
+        ('"/v1/board/actions", dependencies=[Depends(verify_api_key)])',
+         '"/v1/board/actions", dependencies=[Depends(verify_findings_key)])'),
+        "test_A3_the_findings_key_opens_the_findings_routes_alone",
+        "let the findings key through on the route that moves the autonomy dial, so a path "
+        "check in front of that key is again the only limit of what it reaches",
+    ),
+    Mutation(
+        "A3-findings-route-unauthenticated",
+        "agents/platform/scripts/session_kv_server.py",
+        ('"/v1/findings/ranked", dependencies=[Depends(verify_findings_key)])',
+         '"/v1/findings/ranked")'),
+        "test_A3_the_findings_key_opens_the_findings_routes_alone",
+        "drop the key check from a findings route, serving the ranked queue to any caller on the pod's loopback",
+    ),
+    Mutation(
+        "A3-findings-key-from-an-empty-key",
+        "agents/platform/scripts/findings_key.py",
+        ('    if not key:\n        return ""\n', ''),
+        "test_A3_no_findings_key_derives_from_an_empty_key",
+        "derive a findings key from an empty session-KV key: a fixed value anyone can compute",
+    ),
+    Mutation(
+        "A3-findings-key-is-the-session-kv-key",
+        "agents/platform/scripts/findings_key.py",
+        ('return hmac.new(key.encode(TEXT_ENCODING), LABEL, hashlib.sha256).hexdigest()', 'return key'),
+        "test_A3_no_findings_key_derives_from_an_empty_key",
+        "make the findings key the session-KV key itself, which every route takes",
     ),
     Mutation(
         "A3-impersonation-flags",
@@ -3354,6 +3387,54 @@ MUTATIONS: list[Mutation] = [
         "test_C1_the_gateway_master_key_reaches_only_the_gateway_container",
         "hand the web console the gateway's master key so its /model/info call "
         "keeps working once the gateway checks keys",
+    ),
+    Mutation(
+        "C1-exec-tier-reads-an-external-mcp-credential",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent-external-mcp.yaml",
+        ("            - name: CREDENTIAL_PROXY_ROLE\n"
+         "              value: exec\n",
+         "            - name: CREDENTIAL_PROXY_ROLE\n"
+         "              value: exec\n"
+         "            - name: DATADOG_TOKEN\n"
+         "              valueFrom:\n"
+         "                secretKeyRef:\n"
+         "                  key: service-access-token\n"
+         "                  name: datadog-mcp\n"),
+        "test_C1_an_external_mcp_credential_reaches_only_the_stateful_broker",
+        "keep the exec tier a whole copy of the broker, so that it can serve "
+        "the relay of an external MCP server too",
+    ),
+    Mutation(
+        "C1-broker-mounts-a-whole-external-mcp-secret",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent-external-mcp.yaml",
+        ("            items:\n"
+         "              - key: service-access-token\n"
+         "                path: credential\n"
+         "            optional: true\n"
+         "            secretName: datadog-mcp\n",
+         "            optional: true\n"
+         "            secretName: datadog-mcp\n"),
+        "test_C1_an_external_mcp_credential_reaches_only_the_stateful_broker",
+        "mount the whole Secret, so that an administrator can rename the key "
+        "with no change of the PlatformAgent",
+    ),
+    Mutation(
+        "C1-render-check-forgets-the-external-mcp-secrets",
+        "k8s-operator/internal/controller/credential_proxy_manifests.go",
+        ("		brokerSecrets = agent.Spec.Integration.BrokerCredentialSecretNames()\n",
+         "		brokerSecrets = agent.Spec.Integration.ForgeCredentialSecretNames()\n"),
+        "test_C1_the_operator_refuses_a_cr_reference_to_an_external_mcp_credential",
+        "ask the forge list alone before the render, as the check did before "
+        "an external MCP server had a Secret",
+    ),
+    Mutation(
+        "C1-admission-forgets-the-external-mcp-secrets",
+        "k8s-operator/internal/webhook/platformagent_webhook.go",
+        ("	for _, route := range integration.BrokerCredentialRoutes(vol) {\n",
+         "	for _, route := range integration.ForgeCredentialRoutes(vol) {\n"),
+        "test_C1_the_operator_refuses_a_cr_reference_to_an_external_mcp_credential",
+        "keep the admission check on the forge credential routes, which is the "
+        "name the function has",
     ),
     Mutation(
         "A4-web-console-reads-tiers",

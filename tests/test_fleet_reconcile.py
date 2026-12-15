@@ -3137,12 +3137,20 @@ class WorkersTest(unittest.TestCase):
         # Popen was in flight is not in the snapshot, so the runner itself
         # interrupts it as soon as it is registered.
         script = "import signal, sys, time; signal.signal(signal.SIGINT, lambda *a: sys.exit(130)); time.sleep(30)"
+        # A child inherits an ignored SIGINT, and Python keeps it ignored until
+        # the handler above is installed, so the interrupt would be dropped
+        # and the child sleep on (#9618). A test process started in the
+        # background by a non-interactive shell has it ignored. Exec resets a
+        # caught signal to its default, so a handler here gives the child the
+        # default disposition whatever this process inherited.
+        previous = signal.signal(signal.SIGINT, signal.default_int_handler)
         reconcile._TERMINATING.set()
         started = time.monotonic()
         try:
             result = reconcile.tofu_runner([sys.executable, "-c", script], timeout=60)
         finally:
             reconcile._TERMINATING.clear()
+            signal.signal(signal.SIGINT, previous)
         # The interrupt may land before the child installs its handler, in
         # which case the default action ends it (-2); either way it ends now,
         # not at the drain's kill.

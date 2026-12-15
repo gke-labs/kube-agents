@@ -87,8 +87,8 @@ func (l *fakeLister) Keys() <-chan string { return l.keys }
 // Stop does nothing, so the cancel and the drain are tested on their own.
 func (l *fakeLister) Stop() error { return nil }
 
-// listerKV hands listReportKeys a fakeLister started by start, with the
-// context listReportKeys passed it.
+// listerKV hands listReportKeys or listSessionKeys a fakeLister started by
+// start, with the context the listing passed it.
 type listerKV struct {
 	jetstream.KeyValue
 	start func(ctx context.Context) *fakeLister

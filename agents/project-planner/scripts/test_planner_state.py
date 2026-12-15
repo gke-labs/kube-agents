@@ -623,6 +623,31 @@ class ThePlanProposal(unittest.TestCase):
         with self.assertRaisesRegex(ps.Refused, "DEC- or LES-"):
             self.make(phases=[{"name": "a", "gate": [{"kind": "record-active", "ref": "DEC-2026-\u0660\u0661\u0662"}]}])
 
+    def test_an_unquoted_date_reads_as_the_text_written(self):
+        meta = ps.load_plan_frontmatter("title: 2026-04-19\nphases:\n  - name: 2026-1-5\n  - name: 2026-01-05\n")
+        self.assertEqual(meta["title"], "2026-04-19")
+        self.assertEqual([p["name"] for p in meta["phases"]], ["2026-1-5", "2026-01-05"])
+
+    def test_a_huge_day_count_is_refused_not_raised(self):
+        for days in (10 ** 400, -(10 ** 400), 1e308 * 10):
+            gate = [{"kind": "quiet-for", "days": days, "cites": "acme/gitops#297"}]
+            with self.subTest(days=str(days)[:12]), self.assertRaisesRegex(ps.Refused, "whole number"):
+                self.make(phases=[{"name": "a", "gate": gate}])
+        code, out = ps.run(["plan-proposal", "--id", "PLN-2026-014", "--title", "t", "--intent", "i",
+                            "--source", "pr:acme/gitops#297", "--managed", "acme/gitops",
+                            "--phases-file", self._phases_file('[{"name": "a", "gate": [{"kind": "quiet-for", "days": 1'
+                                                               + "0" * 400 + ', "cites": "acme/gitops#297"}]}]'),
+                            "--project-repo", "acme/records", "--body-file", self._phases_file("b\n"), "--date", "2026-12-14"],
+                           store_factory=lambda: self.fail("no store"))
+        self.assertEqual(code, 2, out)
+
+    def _phases_file(self, text):
+        handle = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+        handle.write(text)
+        handle.close()
+        self.addCleanup(os.unlink, handle.name)
+        return handle.name
+
     def test_the_intent_limit_counts_the_trimmed_text(self):
         out = self.make(intent=" " * 590 + "abcdefghijkl")
         self.assertIn('intent: "abcdefghijkl"', out["file"])
@@ -675,7 +700,7 @@ class ThePlanProposal(unittest.TestCase):
         checked = 0
         for row in rows:
             try:
-                meta = yaml.safe_load(row["text"].split("---\n")[1])
+                meta = ps.load_plan_frontmatter(row["text"].split("---\n")[1])
             except yaml.YAMLError:
                 continue
             if not isinstance(meta, dict) or meta.get("type") != "plan":
