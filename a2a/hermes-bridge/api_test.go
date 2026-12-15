@@ -461,6 +461,20 @@ func TestAPI_FailuresAreNamed(t *testing.T) {
 			w.WriteHeader(http.StatusBadGateway)
 			_, _ = io.WriteString(w, `{"error":{"message":"credits exhausted","code":"agent_incomplete"}}`)
 		}, "reason: hermes-rate-limited - HTTP 502; session: a2a-ctx-fail; body tail: "},
+		// The model provider's own 5xx, once Hermes's retries ran out
+		// (#9785): the provider failed the turn, not the agent's work.
+		{"turn failed on the provider's server error", func(w http.ResponseWriter, _ *http.Request, _ apiCall) {
+			w.Header().Set("X-Hermes-Completed", "false")
+			w.Header().Set("X-Hermes-Failure-Reason", "server_error")
+			w.Header().Set("X-Hermes-Error", "HTTP 500: Internal error encountered.")
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"content":""},"finish_reason":"error"}],`+
+				`"hermes":{"completed":false,"partial":true,"failed":true,"error":"HTTP 500: Internal error encountered.","error_code":"agent_error"}}`)
+		}, "reason: hermes-provider-error - HTTP 200, turn failed; session: a2a-ctx-fail; error: HTTP 500: Internal error encountered."},
+		{"provider overloaded with no text", func(w http.ResponseWriter, _ *http.Request, _ apiCall) {
+			w.Header().Set("X-Hermes-Failure-Reason", "overloaded")
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = io.WriteString(w, `{"error":{"message":"HTTP 529: overloaded","code":"agent_incomplete"}}`)
+		}, "reason: hermes-provider-error - HTTP 502; session: a2a-ctx-fail; body tail: "},
 		{"other reason with no text", func(w http.ResponseWriter, _ *http.Request, _ apiCall) {
 			w.Header().Set("X-Hermes-Failure-Reason", "tool_error")
 			w.WriteHeader(http.StatusBadGateway)

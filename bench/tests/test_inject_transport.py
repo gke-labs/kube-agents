@@ -2890,6 +2890,28 @@ def test_each_reason_class_is_named(state: str, reason: str, infrastructure: boo
     assert fold.reason_token == inject.parse_reason(reason)
 
 
+@pytest.mark.parametrize(
+    ("reason", "infrastructure"),
+    [
+        # The bridge's terminal for a model provider's 500 once Hermes's
+        # retries ran out (#9785): the provider broke, so the rep is not graded.
+        ("reason: hermes-provider-error - HTTP 200, turn failed; session: a2a-ctx-1; "
+         "error: HTTP 500: Internal error encountered.", True),
+        ("reason: hermes-provider-error - HTTP 502; session: a2a-ctx-1; body tail: overloaded", True),
+        # A turn the agent itself failed stays the persona's, graded.
+        ("reason: hermes-api-failed - HTTP 200, turn failed; session: a2a-ctx-1; error: tool error", False),
+        ("reason: hermes-api-failed - HTTP 500; session: a2a-ctx-1; body tail: boom", False),
+    ],
+)
+def test_a_provider_server_error_is_infrastructure_and_an_agent_failure_is_graded(
+    reason: str, infrastructure: bool
+) -> None:
+    fold = inject.Fold("task-1")
+    fold.apply(entry(1, inject.ENTRY_TERMINAL, taskId="task-1", state="failed",
+                     source=inject.TERMINAL_SOURCE_EXECUTOR, reason=reason))
+    assert bool(fold.infrastructure_terminal) is infrastructure
+
+
 def test_the_infrastructure_reasons_are_the_executors_own() -> None:
     """The set is the bridge's and the worker adapter's own reasons, named
     against their definitions; the persona's are not in it."""
@@ -2902,6 +2924,7 @@ def test_the_infrastructure_reasons_are_the_executors_own() -> None:
         "worker-evicted",
         "bus-subscribe-failed",
         "hermes-rate-limited",
+        "hermes-provider-error",
         "hermes-api-unreachable",
         "hermes-api-refused",
         "session-busy",
