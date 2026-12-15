@@ -7304,8 +7304,8 @@ Mutation(
     Mutation(
         "A3-console-reply-subject-before-the-owner-check",
         "a2a/gateway/gateway.go",
-        ("\tif backend == consoleBackend {\n\t\tif notice, ok := g.consoleOwnerCheck(rec, msg); !ok {",
-         "\tif backend == consoleBackend && g.consoleReplies != nil {\n\t\tg.consoleReplies.AcceptReply(rec.Key, msg.ConsoleReplySubject)\n\t}\n\tif backend == consoleBackend {\n\t\tif notice, ok := g.consoleOwnerCheck(rec, msg); !ok {"),
+        ("\t\thadOwner := rec.Owner != nil\n\t\tif notice, ok := g.consoleOwnerCheck(rec, msg); !ok {",
+         "\t\thadOwner := rec.Owner != nil\n\t\tif g.consoleReplies != nil {\n\t\t\tg.consoleReplies.AcceptReply(rec.Key, msg.ConsoleReplySubject)\n\t\t}\n\t\tif notice, ok := g.consoleOwnerCheck(rec, msg); !ok {"),
         "test_A3_a_reply_subject_is_taken_only_after_the_owner_check",
         "take the reply subject as the frame arrives, since a refused turn's "
         "notice should reach it -- anyone with the conversation's token then "
