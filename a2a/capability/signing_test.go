@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/nats-io/nkeys"
@@ -198,8 +199,15 @@ func TestParseEntryKeysRefusesAKeyThatIsNotAClusterPublicKey(t *testing.T) {
 	upub, _ := user.PublicKey()
 	cseed, _ := signingKey(t)
 	for _, v := range []string{"x", upub, string(cseed)} {
-		if _, err := ParseEntryKeys(v); err == nil {
+		_, err := ParseEntryKeys(v)
+		if err == nil {
 			t.Errorf("%.12s... was accepted", v)
+			continue
+		}
+		// The verifier logs this error: it names the entry's place, and a
+		// seed pasted in by mistake does not reach the log.
+		if strings.Contains(err.Error(), v) {
+			t.Errorf("the error repeats the refused entry: %d bytes of it", len(v))
 		}
 	}
 	if ks, err := ParseEntryKeys(""); err != nil || ks.Len() != 0 {
@@ -323,5 +331,28 @@ func TestTheSignatureIsUnpaddedBase64URL(t *testing.T) {
 	}
 	if got := base64.RawURLEncoding.EncodeToString(sig); !bytes.Contains(raw, []byte(`"sig":"`+got+`"}`)) {
 		t.Fatalf("the stored value %s doesn't end in the signature's base64url", raw)
+	}
+}
+
+// A signature has one spelling: a last character whose spare bits are set
+// decodes leniently to the same bytes, and is refused.
+func TestASignatureHasOneSpelling(t *testing.T) {
+	seed, ks := signingKey(t)
+	signed := mustSign(t, seed, "root.r1", testEntryBytes(t))
+	// The last base64url character is before `"}`; 64 bytes encode to 86
+	// characters, leaving 4 spare bits in the last one.
+	i := len(signed) - 3
+	alphabet := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+	pos := strings.IndexByte(alphabet, signed[i])
+	other := append([]byte(nil), signed...)
+	other[i] = alphabet[pos|1]
+	if other[i] == signed[i] {
+		other[i] = alphabet[pos&^1]
+	}
+	if _, err := openEntry(signed, "root.r1", ks); err != nil {
+		t.Fatalf("the signature as minted: %v", err)
+	}
+	if _, err := openEntry(other, "root.r1", ks); !errors.Is(err, ErrBadSignature) {
+		t.Fatalf("another spelling of the same signature: %v, want a refusal", err)
 	}
 }

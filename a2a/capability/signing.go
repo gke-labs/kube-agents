@@ -65,7 +65,8 @@ type EntrySigner func(key string, b []byte) ([]byte, error)
 
 // SeedFileSigner signs with the seed at path, read afresh on every call:
 // the kubelet rewrites a mounted Secret's file in place when it changes. The
-// seed's bytes are cleared and the key pair wiped on every way out.
+// bytes read from the file and the decoded seed are cleared, and the key pair
+// wiped, on every way out.
 func SeedFileSigner(path string) EntrySigner {
 	return func(key string, b []byte) ([]byte, error) {
 		seed, err := os.ReadFile(filepath.Clean(path))
@@ -78,7 +79,8 @@ func SeedFileSigner(path string) EntrySigner {
 }
 
 func signEntry(seed []byte, key string, b []byte) ([]byte, error) {
-	prefix, _, err := nkeys.DecodeSeed(seed)
+	prefix, raw, err := nkeys.DecodeSeed(seed)
+	clear(raw)
 	if err != nil || prefix != SigningSeedPrefix {
 		// The error names the seed's kind, never its bytes.
 		return nil, errors.New("the capability signing seed is not a cluster nkey seed")
@@ -112,13 +114,15 @@ type EntryKeys struct {
 // whitespace, as the operator renders A2A_CAP_SIGNING_PUBLIC_KEYS.
 func ParseEntryKeys(list string) (*EntryKeys, error) {
 	ks := &EntryKeys{}
-	for _, f := range strings.FieldsFunc(list, func(r rune) bool { return r == ',' || r == ' ' || r == '\n' || r == '\t' }) {
+	// An error names the entry's place in the list, never its text: a seed
+	// pasted in by mistake would otherwise reach the log.
+	for i, f := range strings.FieldsFunc(list, func(r rune) bool { return r == ',' || r == ' ' || r == '\n' || r == '\t' }) {
 		kp, err := nkeys.FromPublicKey(f)
 		if err != nil {
-			return nil, fmt.Errorf("capability signing key %q: %w", f, err)
+			return nil, fmt.Errorf("capability signing key %d of the list is not a public nkey", i+1)
 		}
 		if p, _ := kp.PublicKey(); !nkeys.IsValidPublicClusterKey(p) {
-			return nil, fmt.Errorf("capability signing key %q is not a cluster key", f)
+			return nil, fmt.Errorf("capability signing key %d of the list is not a cluster key", i+1)
 		}
 		ks.keys = append(ks.keys, kp)
 	}
@@ -184,7 +188,8 @@ func cutSignature(raw []byte) (b, sig []byte, ok bool) {
 		return nil, nil, false
 	}
 	enc := body[i+len(marker) : len(body)-1]
-	sig, err := base64.RawURLEncoding.DecodeString(string(enc))
+	// Strict, so one signature has one spelling.
+	sig, err := base64.RawURLEncoding.Strict().DecodeString(string(enc))
 	if err != nil || len(sig) == 0 {
 		return nil, nil, false
 	}
