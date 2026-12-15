@@ -1815,8 +1815,71 @@ class RiskBrokerIntegrationTests(unittest.TestCase):
                         self.forge.fail_status_reads = False
                         self.forge.fail_status_contexts.clear()
                     self.assertFalse(res["labelled"])
-                    self.assertEqual(self._automerge_posts(), [])
-                    self.assertEqual(self.forge.statuses[am_key][0], "success")
+                    # A carried label is taken off, so its status goes without the read.
+                    carried_label = has_labels and not text_sets and failure == "read"
+                    self.assertEqual(self._automerge_posts(), ["pending"] if carried_label else [])
+                    self.assertEqual(self.forge.statuses[am_key][0], "pending" if carried_label else "success")
+
+    def test_practice_label_takes_back_a_carried_label_and_its_status_when_the_status_read_fails(self) -> None:
+        """The label comes off first, so the green status must not wait on a read that fails."""
+        self.addCleanup(self._restore_forge)
+        am_key = self._revocation_proposal(124, "platform-agent/carried-label-read-fails")
+        self._grant_green(124, am_key)
+        self.assertIn(automerge_eligibility.AUTOMERGE_LABEL, self.forge.proposals[124]["labels"])
+        self.forge.status_calls.clear()
+        self.forge.status_reads.clear()
+        self.forge.fail_status_reads = True
+        try:
+            res = self._practice(124, dial=False)
+        finally:
+            self.forge.fail_status_reads = False
+        self.assertFalse(res["labelled"])
+        self.assertNotIn(automerge_eligibility.AUTOMERGE_LABEL, self.forge.proposals[124]["labels"])
+        self.assertEqual(self._automerge_posts(), ["pending"])
+        am_state, am_desc = self.forge.statuses[am_key]
+        self.assertEqual(am_state, "pending")
+        self.assertIn(vcs_broker.DIAL_BELOW_AUTOMERGE_REASON, am_desc)
+        # The carried label stands in for the read.
+        self.assertNotIn(am_key, self.forge.status_reads)
+
+    def test_practice_label_reads_the_status_of_a_recipe_fix_that_carries_the_label(self) -> None:
+        """A recipe's fix carries the label and no status: a failed read leaves it with no first `pending`."""
+        self.addCleanup(self._restore_forge)
+        am_key = self._revocation_proposal(125, "platform-agent/carried-label-recipe-fix")
+        self.forge.proposals[125]["labels"] = [automerge_eligibility.AUTOMERGE_LABEL]
+        self.forge.statuses.pop(am_key, None)
+        self.forge.status_calls.clear()
+        self.forge.fail_status_reads = True
+        try:
+            with mock.patch.object(vcs_broker.VcsBroker, "_is_recognized_recipe_proposal", return_value=True):
+                res = self._practice(125, dial=False)
+        finally:
+            self.forge.fail_status_reads = False
+        self.assertFalse(res["labelled"])
+        self.assertNotIn(automerge_eligibility.AUTOMERGE_LABEL, self.forge.proposals[125]["labels"])
+        self.assertEqual(self._automerge_posts(), [])
+        self.assertNotIn(am_key, self.forge.statuses)
+
+    def test_practice_label_reads_the_status_where_a_comment_can_set_the_label(self) -> None:
+        """Where text sets labels a carried label is anyone's: the read still decides, and a head never green gets no `pending`."""
+        self.addCleanup(self._restore_forge)
+        am_key = self._revocation_proposal(126, "platform-agent/carried-label-text-forge")
+        self._set_forge_mode(True, True)
+        for read_fails in (True, False):
+            with self.subTest(read_fails=read_fails):
+                self.forge.proposals[126]["labels"] = [automerge_eligibility.AUTOMERGE_LABEL]
+                self.forge.statuses.pop(am_key, None)
+                self.forge.status_calls.clear()
+                self.forge.status_reads.clear()
+                self.forge.fail_status_reads = read_fails
+                try:
+                    res = self._practice(126, dial=False)
+                finally:
+                    self.forge.fail_status_reads = False
+                self.assertFalse(res["labelled"])
+                self.assertIn(am_key, self.forge.status_reads)
+                self.assertEqual(self._automerge_posts(), [])
+                self.assertNotIn(am_key, self.forge.statuses)
 
     def test_risk_label_provenance_refusal_takes_back_a_green_status(self) -> None:
         """Retargeted off the base branch with the same head: refused before the rules, and the green status goes."""

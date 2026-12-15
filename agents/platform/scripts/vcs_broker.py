@@ -4455,8 +4455,10 @@ class VcsBroker:
         When it does not grant the `on` label, a green `kube-agents/auto-merge`
         status on the open head is read and, if the newest, turned `pending`
         (`_automerge_status_is_green`, `_post_automerge_pending`), under any
-        switch value. Where no label is the broker's alone, only a hold on
-        every proposal does that: the rules were not judged here.
+        switch value; where labels are the broker's alone, an `on` label
+        carried by a judged proposal that is no recipe's fix stands in for the
+        read. Where no label is the broker's alone, only a hold on every
+        proposal does that: the rules were not judged here.
         """
         number = validate_number(payload.get("number"))
         bound = self._bind(payload)
@@ -4469,6 +4471,9 @@ class VcsBroker:
         # Whether `reason` is the recipe checks' refusal of a proposal that is
         # no recipe's and that the risk rules did not judge.
         recipe_refusal_only = False
+        # Whether the proposal was judged here and is no recipe's fix, so an
+        # `on` label it carries came with a green auto-merge status.
+        risk_judged = False
         # A schedule's proposal is judged no further: no reserved label, and no
         # `success` auto-merge status from `_practice_risk_qualifies` either.
         held = schedule_label_refusal(proposal) if on else None
@@ -4491,6 +4496,7 @@ class VcsBroker:
                 (reason is not None and " is the " in reason and " recipe's," in reason)
                 or self._is_recognized_recipe_proposal(bound, payload, proposal, view.get("diff"))
             )
+            risk_judged = not is_recipe_pr
             if (
                 reason is not None
                 and not is_recipe_pr
@@ -4521,6 +4527,13 @@ class VcsBroker:
             # label is unaffected.
             reason, want = hold, None
         carried = _reserved_labels_on(proposal)
+        labels_ok = self._risk_label_gate(bound)[0]
+        # Where labels are the broker's alone, the `on` label a risk-judged
+        # proposal carries is the mark an earlier judgement left, and is taken
+        # back without a status read, as `proposal_risk_label` does: the head
+        # may never have had a green status. A recipe's fix carries the label
+        # and no status, so its head is read.
+        carried_green = labels_ok and risk_judged and automerge_eligibility.AUTOMERGE_LABEL in carried
         after: dict[str, Any] | None = None
         added = False
         if want is not None and want not in carried:
@@ -4563,11 +4576,14 @@ class VcsBroker:
             # judged here and only a hold on every proposal takes it back.
             held_reason = _automerge_status_install_hold(switch) or (
                 (AUTOMERGE_NOT_REJUDGED_REASON if recipe_refusal_only else reason)
-                if self._risk_label_gate(bound)[0]
+                if labels_ok
                 else None
             )
             head_rev = str(proposal.get("sourceRevision") or "")
-            if held_reason and self._automerge_status_is_green(bound, number, head_rev):
+            # The label comes off above, so its status is not left to a read
+            # that can fail: only a later judgement whose read succeeds would
+            # take it back.
+            if held_reason and (carried_green or self._automerge_status_is_green(bound, number, head_rev)):
                 # The judgement took time, and nothing above read the proposal
                 # again where no label was carried or added.
                 latest = after

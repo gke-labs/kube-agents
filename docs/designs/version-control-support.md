@@ -1307,9 +1307,11 @@ a switch value other than `on`, `KUBEAGENTS_AUTOMERGE_MAX_RISK` unset or `off`, 
 allow the change, or a proposal retargeted off the base branch. `proposal-risk-label` takes it back
 for each of these on every forge; `proposal-practice-label` does so for the last two only where
 labels are the broker's alone. For these, where the proposal carries no `kube-agents:auto-merge`
-label, the broker reads the head's status first through the provider's `commit_status_get`, so an
-unlabelled head that was never green gets no `pending`, and a read that fails or is incomplete
-takes nothing back.
+label, the broker reads the head's status first through the provider's `commit_status_get`. A head
+that was never green then gets no `pending`, and a read that fails or is incomplete takes nothing
+back. `proposal-practice-label` also reads first where the label is carried by a recipe's fix,
+which gets the label and no status. It reads first, too, where a comment can set the label, with
+the switch `off`, and on a schedule's proposal.
 
 The chat announcement says "draft". The broker's `proposal-claim` answer carries the forge's
 `draft`, the `pr_opened` event carries it on, and the headline reads "I opened draft PR #N".
