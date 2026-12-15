@@ -62,6 +62,7 @@ const (
 
 	a2aTaskSigningKeySuffix    = "-a2a-task-signing-key"
 	a2aSessionSigningKeySuffix = "-a2a-session-signing-key"
+	a2aCapSigningKeySuffix     = "-a2a-cap-signing-key"
 
 	// DefaultUniverseDomain is Google Cloud's commercial API universe domain.
 	DefaultUniverseDomain = "googleapis.com"
@@ -157,6 +158,14 @@ func A2ASessionSigningKeySecretName(agentName string) string {
 	return agentName + a2aSessionSigningKeySuffix
 }
 
+// A2ACapSigningKeySecretName is the Secret holding the capability-signing
+// key (#9150): the A2A gateway signs the capability entries it mints with
+// its seed, and the verifier checks those signatures against its public
+// half. The gateway alone mounts it.
+func A2ACapSigningKeySecretName(agentName string) string {
+	return agentName + a2aCapSigningKeySuffix
+}
+
 // A2ANATSTLSSecretName is the Secret holding the bus's serving certificate
 // and key, which the NATS pod mounts for its client listener.
 func A2ANATSTLSSecretName(agentName string) string {
@@ -190,6 +199,9 @@ func A2ACredentialSecretNames(agentName string) []string {
 		// The session-signing seed: with a session pod's own token, it signs
 		// a claims-only credential for that pod's turn.
 		A2ASessionSigningKeySecretName(agentName),
+		// The capability-signing seed: it signs a capability entry the
+		// verifier accepts.
+		A2ACapSigningKeySecretName(agentName),
 	}
 }
 
@@ -484,15 +496,15 @@ const BusCredentialRouteVolumeSource = -1
 // ServiceAccount, so the name on the volume changes nothing about what the
 // callout sees. The Secrets in A2ACredentialSecretNames need no token minting
 // at all and are the cheaper route; a check on the audience alone would narrow
-// the expensive route and advertise the cheap one. There are seven of them:
+// the expensive route and advertise the cheap one. There are eight of them:
 // the creds Secret holds the static passwords (`bridge-password` among them),
 // the nats-config Secret holds nats.conf with every one of those passwords
 // inline, the callout-keys Secret holds the issuer seed that signs every
 // identity the bus accepts, which is worth more than any password in the
 // others, and the two TLS Secrets hold the keys that let a pod pass as the
 // bus: the serving key, and the CA key that can mint another. The sixth holds
-// the dispatcher's task-signing seed, and the seventh the gateway's
-// session-signing seed.
+// the dispatcher's task-signing seed, the seventh the gateway's
+// session-signing seed, and the eighth the gateway's capability-signing seed.
 //
 // Volume shapes only. A `secret` volume and a projected `secret` source are
 // the two volume shapes that put a Secret's data in the container; the other
@@ -1787,7 +1799,7 @@ type DeploymentSpec struct {
 	// to one of the Secrets the operator renders bus credentials into
 	// (<agent>-a2a-nats-creds, <agent>-a2a-nats-config, <agent>-a2a-callout-keys,
 	// <agent>-a2a-nats-tls, <agent>-a2a-nats-ca, <agent>-a2a-task-signing-key,
-	// <agent>-a2a-session-signing-key), as either a secret volume or a projected secret source. The refusal is on
+	// <agent>-a2a-session-signing-key, <agent>-a2a-cap-signing-key), as either a secret volume or a projected secret source. The refusal is on
 	// the name and the shape of the source, not on what a given Secret happens to
 	// hold at the time. Reading those Secrets through env is not refused here. On
 	// an install running the A2A surface the same entries are dropped from the
@@ -1805,7 +1817,8 @@ type DeploymentSpec struct {
 	// at admission -- a ServiceAccount token projection for the "a2a-bus"
 	// audience, or a reference to <agent>-a2a-nats-creds, <agent>-a2a-nats-config,
 	// <agent>-a2a-callout-keys, <agent>-a2a-nats-tls, <agent>-a2a-nats-ca,
-	// <agent>-a2a-task-signing-key or <agent>-a2a-session-signing-key -- and
+	// <agent>-a2a-task-signing-key, <agent>-a2a-session-signing-key or
+	// <agent>-a2a-cap-signing-key -- and
 	// dropped from the render on an install
 	// running the A2A surface.
 	// +listType=map

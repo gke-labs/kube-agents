@@ -8414,6 +8414,10 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 	// mounted for the gateway alone, which signs session turn credentials
 	// with it behind A2A_MINT_RUN_CLAIMS (a2a/gateway/session_credential.go).
 	withA2ASessionSigningSeed(agent, &dep.Spec.Template.Spec, a2aGatewayContainerName)
+	// The capability-signing seed (platformagent_a2a_capsigningkey.go),
+	// mounted for the gateway alone, which signs the capability entries it
+	// mints with it.
+	withA2ACapSigningSeed(agent, &dep.Spec.Template.Spec, a2aGatewayContainerName)
 	return dep
 }
 
@@ -8813,6 +8817,12 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	if _, err := r.ensureA2ASessionSigningKeySecret(ctx, agent); err != nil {
 		return state, fmt.Errorf("failed to ensure the A2A session-signing key: %w", err)
 	}
+	// Before the gateway, which mounts its seed, and the verifier, which is
+	// rendered with its public half.
+	capSigningKey, err := r.ensureA2ACapSigningKeySecret(ctx, agent)
+	if err != nil {
+		return state, fmt.Errorf("failed to ensure the A2A capability-signing key: %w", err)
+	}
 
 	// Before the config and every client: the server mounts the serving pair
 	// and each client mounts the bundle, and a pod started against a Secret
@@ -9059,7 +9069,7 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	// carries the reasoning. Applied before the Job rather than after it because
 	// ordering inside one reconcile buys nothing here: the Job takes seconds
 	// to schedule and complete either way.
-	if err := r.reconcileA2AVerifier(ctx, agent); err != nil {
+	if err := r.reconcileA2AVerifier(ctx, agent, capSigningKey.Public); err != nil {
 		return state, err
 	}
 

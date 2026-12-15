@@ -889,7 +889,8 @@ spec:
                         at admission -- a ServiceAccount token projection for the "a2a-bus"
                         audience, or a reference to <agent>-a2a-nats-creds, <agent>-a2a-nats-config,
                         <agent>-a2a-callout-keys, <agent>-a2a-nats-tls, <agent>-a2a-nats-ca,
-                        <agent>-a2a-task-signing-key or <agent>-a2a-session-signing-key -- and
+                        <agent>-a2a-task-signing-key, <agent>-a2a-session-signing-key or
+                        <agent>-a2a-cap-signing-key -- and
                         dropped from the render on an install
                         running the A2A surface.
                       items:
@@ -2592,7 +2593,7 @@ spec:
                         to one of the Secrets the operator renders bus credentials into
                         (<agent>-a2a-nats-creds, <agent>-a2a-nats-config, <agent>-a2a-callout-keys,
                         <agent>-a2a-nats-tls, <agent>-a2a-nats-ca, <agent>-a2a-task-signing-key,
-                        <agent>-a2a-session-signing-key), as either a secret volume or a projected secret source. The refusal is on
+                        <agent>-a2a-session-signing-key, <agent>-a2a-cap-signing-key), as either a secret volume or a projected secret source. The refusal is on
                         the name and the shape of the source, not on what a given Secret happens to
                         hold at the time. Reading those Secrets through env is not refused here. On
                         an install running the A2A surface the same entries are dropped from the
@@ -6372,7 +6373,7 @@ spec:
                               credentialsRef, or a Secret with one of these name forms: a name that
                               ends with -a2a-nats-creds, -a2a-nats-config, -a2a-callout-keys,
                               -a2a-nats-tls, -a2a-nats-ca, -a2a-task-signing-key,
-                              -a2a-session-signing-key, -a2a-mcp-token, -a2a-inject, -a2a-door,
+                              -a2a-session-signing-key, -a2a-cap-signing-key, -a2a-mcp-token, -a2a-inject, -a2a-door,
                               -kube-proxy-tls, -credential-proxy-control or -profile-identities, a
                               name of the form <name>-inference-key-<class> or <name>-bus-run-<run>,
                               and litellm-caller-keys. The operator leaves such an item out.
