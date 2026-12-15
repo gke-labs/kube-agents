@@ -77,7 +77,7 @@ func Main(ctx context.Context, args []string, w io.Writer) int {
 	in := Inputs{Namespace: *ns, Profiles: splitList(*profiles), LiveUserSchedules: *live}
 	code, res := Run(ctx, *dir, in, *tz, clientCreator{c}, w)
 	if *resultFile != "" {
-		if err := os.WriteFile(*resultFile, res.JSON(), 0o644); err != nil {
+		if err := os.WriteFile(*resultFile, res.JSON(), 0o600); err != nil {
 			fmt.Fprintln(w, "cron-migrate: writing the result:", err)
 		}
 	}
