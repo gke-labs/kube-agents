@@ -712,8 +712,10 @@ func TestTheDescendantWalkIsBounded(t *testing.T) {
 		parent = id
 	}
 	got := e.descendants("tok", "task-root")
-	if len(got) != maxChildLineDepth || got[len(got)-1].depth != maxChildLineDepth {
-		t.Fatalf("walk found %d tasks to depth %d, want %d", len(got), got[len(got)-1].depth, maxChildLineDepth)
+	// Eight, written out: the bound is part of what steps show, and a test
+	// that read it from the constant would follow any change to it.
+	if len(got) != 8 || got[len(got)-1].depth != 8 {
+		t.Fatalf("walk found %d tasks to depth %d, want 8", len(got), got[len(got)-1].depth)
 	}
 	c := statusEvents(t, "cyc")
 	put(c, "cyc", parentLineFrame("line-a", "task-a", "prod-east", "task-b"))
@@ -868,5 +870,47 @@ func TestAChildLinesParentCountsTowardTheBytes(t *testing.T) {
 	e.mu.Unlock()
 	if got != want {
 		t.Fatalf("statusBytes = %d, want %d with the parent counted", got, want)
+	}
+}
+
+// A full conversation keeps a waiting child's line over a turn's own working
+// line, even when the children name that turn as their parent: the walk
+// starts from task ids and doesn't need the turn's own line, and no step
+// shows a working line, so passing over a parent line protects a child's
+// parent only (#9762).
+func TestAFullLogDropsATurnsWorkingLineBeforeAWaitingChild(t *testing.T) {
+	e := statusEvents(t, "tok")
+	put(e, "tok", lineFrame("line-root", "task-root", "⏳ submitted…"))
+	put(e, "tok", ConsoleOutFrame{MessageID: "line-root", Text: "🔄 working root", Edit: true})
+	for i := range maxStatusLines {
+		id := fmt.Sprintf("task-c%02d", i)
+		put(e, "tok", parentLineFrame("line-"+id, id, "prod-east", "task-root"))
+		put(e, "tok", ConsoleOutFrame{MessageID: "line-" + id, Text: "⏳ queued " + id, Edit: true})
+	}
+	if line, _, _ := e.taskStatus("tok", "task-c00"); line != "⏳ queued task-c00" {
+		t.Fatalf("the oldest waiting child's line = %q, want it kept over the turn's working line", line)
+	}
+	if got := len(e.descendants("tok", "task-root")); got != maxStatusLines {
+		t.Fatalf("the walk found %d children, want all %d", got, maxStatusLines)
+	}
+}
+
+// A parent that isn't a task id's shape (spaces, a subject separator, empty)
+// links nothing: the child's line is kept and readable by its own id, but the
+// walk never reaches it (#9762).
+func TestAnInvalidParentLinksNothing(t *testing.T) {
+	e := statusEvents(t, "tok")
+	for i, bad := range []string{"task root", "task.root", "task-root>"} {
+		id := fmt.Sprintf("task-c%d", i)
+		put(e, "tok", parentLineFrame("line-"+id, id, "prod-east", bad))
+		put(e, "tok", ConsoleOutFrame{MessageID: "line-" + id, Text: "⏳ queued " + id, Edit: true})
+		if line, _, _ := e.taskStatus("tok", id); line != "⏳ queued "+id {
+			t.Fatalf("parent %q: the child's own line = %q, want it kept", bad, line)
+		}
+	}
+	for _, root := range []string{"task root", "task.root", "task-root>"} {
+		if got := e.descendants("tok", root); len(got) != 0 {
+			t.Fatalf("an invalid parent %q linked %q", root, childIDs(got))
+		}
 	}
 }
