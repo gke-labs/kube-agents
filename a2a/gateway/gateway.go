@@ -3865,7 +3865,7 @@ var (
 // collects as public. It reads two shapes:
 //   - The token error_during_execution (core-agent's, and agy's) with its
 //     error on the reason line: core-models' cut stream gives
-//     "incomplete-stream" (a core-models release after v0.16.1 adds it),
+//     "incomplete-stream" (core-models v0.17.0 and later),
 //     a genai.APIError gives "api-error-<status>", and an expired
 //     deadline or core-models' header timeout gives "timeout". So that a
 //     late failure in a long turn names its kind (#7966), these come first:

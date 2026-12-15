@@ -32,6 +32,7 @@ _COVERED_READS = {
     "kube-proxy/testdata": "kube-proxy/testdata/**",
     "tests/scale/kwok/profiles": "tests/scale/kwok/profiles/**",
     "images.json": "images.json",
+    "scripts/generate_docs.py": "scripts/generate_docs.py",
 }
 
 # Directories operator tests read today that the filter does not cover.

@@ -76,6 +76,12 @@ on:
       # kwok-seed's payload_test.go holds the scale lane's profile files to
       # the shapes the seeder documents (smoke-heavy is smoke plus a payload).
       - "tests/scale/kwok/profiles/**"
+      # `make manifests` trims the CRDs from gen_crd_docs.go's field model
+      # (cmd/crd-trim), and cmd/crd-trim's kinds test reads generate_docs.py's
+      # list of documented kinds, so a change to either must run the manifests
+      # gate and that test.
+      - "scripts/gen_crd_docs.go"
+      - "scripts/generate_docs.py"
       - ".github/workflows/k8s-operator-test.yml"
   workflow_dispatch:
 
@@ -140,6 +146,8 @@ jobs:
               - "a2a/cmd/verifier/capbucket.go"
               - "kube-proxy/testdata/**"
               - "tests/scale/kwok/profiles/**"
+              - "scripts/gen_crd_docs.go"
+              - "scripts/generate_docs.py"
               - ".github/workflows/k8s-operator-test.yml"
 
       - name: Set up Go

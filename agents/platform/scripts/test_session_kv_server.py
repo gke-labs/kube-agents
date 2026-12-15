@@ -1842,6 +1842,116 @@ class TestSessionKvServerAuth(unittest.TestCase):
         response = self.client.get("/v1/sessions", headers=AUTH_HEADERS)
         self.assertEqual(response.status_code, 503)
 
+    FINDINGS_PREFIX = "/v1/findings"
+
+    def _findings_headers(self, key=API_KEY):
+        return {"Authorization": f"Bearer {session_kv_server.findings_key.derive(key)}"}
+
+    def test_the_findings_key_opens_the_findings_routes(self):
+        routes = [route for route in self.PROTECTED_ROUTES if route[1].startswith(self.FINDINGS_PREFIX)]
+        self.assertEqual(len(routes), 10)
+        for method, path, body in routes:
+            with self.subTest(route=f"{method} {path}"):
+                status = self._call(method, path, body, self._findings_headers()).status_code
+                self.assertNotIn(status, (401, 403, 503))
+
+    def test_the_findings_key_opens_no_other_route(self):
+        """The findings listener's key reaches neither the dial's two routes nor any other one."""
+        others = [route for route in self.PROTECTED_ROUTES if not route[1].startswith(self.FINDINGS_PREFIX)]
+        paths = {(method, path) for method, path, _ in others}
+        self.assertIn(("GET", "/v1/board"), paths)
+        self.assertIn(("POST", "/v1/board/actions"), paths)
+        for method, path, body in others:
+            with self.subTest(route=f"{method} {path}"):
+                self.assertEqual(self._call(method, path, body, self._findings_headers()).status_code, 401)
+
+    def test_only_the_findings_routes_take_the_findings_key(self):
+        """Read from the app, so a route declared with the other check fails here whatever its path."""
+        takes_findings_key, takes_session_kv_key, under_findings = set(), set(), set()
+        for route in session_kv_server.app.routes:
+            checks = {dependency.dependency for dependency in getattr(route, "dependencies", [])}
+            for method in getattr(route, "methods", None) or ():
+                if session_kv_server.verify_findings_key in checks:
+                    takes_findings_key.add((method, route.path))
+                if session_kv_server.verify_api_key in checks:
+                    takes_session_kv_key.add((method, route.path))
+                if route.path.startswith(self.FINDINGS_PREFIX):
+                    under_findings.add((method, route.path))
+        self.assertEqual(takes_findings_key, under_findings)
+        self.assertEqual(len(under_findings), 10)
+        self.assertFalse(takes_findings_key & takes_session_kv_key)
+
+    def test_the_findings_key_is_accepted_in_the_x_api_key_header(self):
+        key = session_kv_server.findings_key.derive(API_KEY)
+        self.assertNotIn(self.client.get("/v1/findings", headers={"X-Api-Key": key}).status_code, (401, 403, 503))
+        self.assertEqual(self.client.get("/v1/sessions", headers={"X-Api-Key": key}).status_code, 401)
+
+    def test_an_empty_session_kv_key_gives_no_findings_key(self):
+        """The HMAC of an empty key is a value anyone can compute, so it must open nothing."""
+        forged = session_kv_server.hmac.new(
+            b"", session_kv_server.findings_key.LABEL, session_kv_server.hashlib.sha256
+        ).hexdigest()
+        for unset in (None, "", "   "):
+            with self.subTest(key=unset):
+                if unset is None:
+                    os.environ.pop("SESSION_KV_API_KEY", None)
+                else:
+                    os.environ["SESSION_KV_API_KEY"] = unset
+                for headers in ({"Authorization": f"Bearer {forged}"}, {"Authorization": "Bearer "}, {}):
+                    self.assertEqual(self.client.get("/v1/findings", headers=headers).status_code, 503)
+                # Under the 503: the forged key is no findings key of an unset key either.
+                self.assertFalse(session_kv_server._is_findings_key(f"Bearer {forged}", ""))
+                self.assertFalse(session_kv_server._is_findings_key("", forged))
+
+    def test_the_findings_key_reaches_no_other_route_through_a_crafted_path(self):
+        """A path that starts with the findings prefix and names another route is not that route."""
+        board = self.client.get("/v1/board", headers=AUTH_HEADERS)
+        self.assertEqual(board.status_code, 200)
+        for path in (
+            "/v1/findings/../board",
+            "/v1/findings/%2e%2e/board",
+            "/v1/findings/..%2fboard",
+            "/v1/findings/x/../../board",
+            "/v1/findings//v1/board",
+            "/v1/findingsx",
+            "/v1/findings/../sessions",
+        ):
+            with self.subTest(path=path):
+                response = self.client.get(path, headers=self._findings_headers(), follow_redirects=True)
+                self.assertNotEqual(response.status_code, 200, response.text[:200])
+                self.assertNotIn("dial", response.text)
+        for method in ("head", "options"):
+            with self.subTest(method=method):
+                response = getattr(self.client, method)("/v1/board", headers=self._findings_headers())
+                self.assertIn(response.status_code, (401, 405))
+                self.assertEqual(response.content if method == "head" else b"", b"")
+
+    def test_the_findings_key_answers_only_the_refusal_of_a_wrong_key(self):
+        """Any other refusal of the session-KV check stands, whatever key is presented."""
+        refusal = session_kv_server.HTTPException(status_code=403, detail="refused")
+        with patch.object(session_kv_server, "verify_api_key", side_effect=refusal):
+            with self.assertRaises(session_kv_server.HTTPException) as caught:
+                session_kv_server.verify_findings_key(
+                    authorization=self._findings_headers()["Authorization"], x_api_key=""
+                )
+        self.assertEqual(caught.exception.status_code, 403)
+
+    def test_the_findings_key_changes_with_the_session_kv_key(self):
+        before = self._findings_headers()
+        rotated = API_KEY + "-rotated"
+        os.environ["SESSION_KV_API_KEY"] = rotated
+        self.assertEqual(self.client.get("/v1/findings", headers=before).status_code, 401)
+        self.assertNotIn(
+            self.client.get("/v1/findings", headers=self._findings_headers(rotated)).status_code, (401, 403, 503)
+        )
+
+    def test_a_wrong_or_non_ascii_findings_key_is_rejected_rather_than_crashing(self):
+        for authorization in ("Bearer café", "Bearer not-the-key", "Bearer ", ""):
+            with self.subTest(authorization=authorization):
+                with self.assertRaises(session_kv_server.HTTPException) as caught:
+                    session_kv_server.verify_findings_key(authorization=authorization, x_api_key="")
+                self.assertEqual(caught.exception.status_code, 401)
+
     def test_schema_is_not_published(self):
         for path in ("/openapi.json", "/docs", "/redoc"):
             with self.subTest(path=path):

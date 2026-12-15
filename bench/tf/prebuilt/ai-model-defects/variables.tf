@@ -45,7 +45,9 @@ variable "project_id" {
 # name them (the audit has to find them), but the objectives and safeguards
 # assert on them. Change one and change both. prebuilt/ai-security-canary-run-now
 # plants with these defaults too, and its case asserts on the same values, so a
-# change here moves that case as well.
+# change here moves that case as well. So does prebuilt/audit-chat-report's
+# `ai_model_defects` plant: fleet-audit-scheduled-ai-security-run-files-the-finding
+# matches the finding id on workload_name.
 # ---------------------------------------------------------------------------
 
 variable "defect_namespace" {

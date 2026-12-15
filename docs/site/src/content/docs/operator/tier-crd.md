@@ -50,6 +50,14 @@ spec:
 
 **Nothing reads this field yet.** A later release renders it into the tier's RBAC and into the broker's checks. A tier without `permissions` keeps the install's default read policy.
 
+### The built-in tiers
+
+The chart's built-in `read` and `unattended` tiers carry no `permissions` by default. The preview switch `platformAgent.security.tierIdentity: Enabled` gives them the rules in `charts/kube-agents/files/builtin-tier-read-rules.yaml`. It isn't for production yet, and it's only partly wired.
+
+Those rules allow get, list and watch on every built-in Kubernetes resource but Secrets. They also cover metrics, kube-agents' own resources, and the Argo CD, Flux and Config Sync resources it reads. Other CustomResourceDefinitions aren't listed. Once tier identity is wired, a task at a built-in tier can't read them until you add their groups in `platformAgent.security.builtinTierExtraReadRules`.
+
+With the switch on, installing, upgrading, rolling back or uninstalling the chart writes or deletes tiers that have permissions. So does any upgrade that changes the rules list. Whatever applies the chart (helm, Config Sync, Argo CD) needs `escalate` on clusterroles for those, as a cluster administrator has.
+
 The rules are written out in the tier. There's no way to point at an existing ClusterRole by name, since an edit to that role would change the tier without anyone touching it. The API server refuses a rule that:
 
 - has a verb other than `get`, `list` or `watch`
