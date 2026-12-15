@@ -21,9 +21,12 @@ and exits 1 when anything on it isn't what main declared or what GKE manages:
 - no pod outside it, whatever controls it, runs with the host's network, PID
   or IPC namespace, a hostPath volume, privileged, or with a capability that
   reaches other pods' traffic (ephemeral containers included), unless the
-  chart labels it or, in GKE's namespaces, GKE manages it (its owner chain
-  reaches a controller with GKE's add-on label, or it is a bare pod running
-  only gke.gcr.io images);
+  chart labels it or, in GKE's namespaces (kube-system, gmp-system, and any
+  gke-* namespace carrying GKE's add-on label), GKE manages it: no ephemeral
+  container, and either its owner chain reaches a controller with GKE's add-on
+  label and it runs only GKE's images (gke.gcr.io or a regional gke-release
+  mirror), or it is GKE's balloon pod (only gke.gcr.io/pause running /pause,
+  no args), or a mirrored static pod running only GKE's images;
 - the project's Cloud DNS zones are the expected ones plus GKE's per-cluster zones;
 - the project's IAM passes scripts/verify_ci_pool_project.py's IAM check;
 - LiteLLM, the replay proxy, their ConfigMap and the two inference Services
@@ -33,8 +36,9 @@ and exits 1 when anything on it isn't what main declared or what GKE manages:
   EndpointSlices point only at those pods.
 
 It bounds itself (--deadline-seconds) and, when the budget runs out or the
-caller's `timeout` sends SIGTERM, still prints and writes what it found and
-names the checks it did not run.
+caller's `timeout` sends SIGTERM (the first one; any later one is ignored),
+still prints and writes what it found and names the checks it did not run, or
+says it stopped between two checks.
 
 Exit 0 when every check passes, 1 when any finds a mismatch, 2 when something
 could not be read (the caller treats it as 1: an answer path it can't vouch for
@@ -47,6 +51,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import signal
 import subprocess
@@ -65,7 +70,8 @@ HELM_RELEASE_ANNOTATION = "meta.helm.sh/release-name"
 GKE_ADDON_LABEL = "addonmanager.kubernetes.io/mode"
 # Namespaces GKE runs its own add-ons in; a webhook carrying the add-on
 # manager's label must have its Service in one of these.
-GKE_NAMESPACE_RE = re.compile(r"^(kube-system|gmp-system|gke-[a-z0-9-]+)$")
+GKE_BASE_NAMESPACES = frozenset({"kube-system", "gmp-system"})
+GKE_NAMESPACE_RE = re.compile(r"^(" + "|".join(sorted(GKE_BASE_NAMESPACES)) + r"|gke-[a-z0-9-]+)$")
 # A webhook served by the control plane itself, as GKE's common webhooks are.
 LOCALHOST_URL_RE = re.compile(r"^https://localhost(:\d+)?(/|$)")
 # GKE's private zone for a cluster's Cloud DNS: gke-<cluster>-<8 hex>-dns.
@@ -78,9 +84,23 @@ ANSWER_DEPLOYMENTS = ("litellm", "inference-replay-shadow")
 ANSWER_CONFIGMAPS = ("litellm-config",)
 ANSWER_SERVICES = ("inference-gateway", "inference-gateway-upstream")
 DIGEST_RE = re.compile(r"@(sha256:[0-9a-f]{64})$")
-# GKE's own image registry: a bare pod in a GKE namespace whose every image
-# comes from here (GKE's balloon pod runs gke.gcr.io/pause) is GKE's.
+# GKE's own image registry. A static pod the kubelet mirrors (its annotation
+# below) running only these images is GKE's.
 GKE_IMAGE_REGISTRY = "gke.gcr.io/"
+MIRROR_POD_ANNOTATION = "kubernetes.io/config.mirror"
+# Where GKE's add-on images come from: gke.gcr.io, or a regional mirror of
+# gke-release (us-central1-artifactregistry.gcr.io/gke-release/...).
+GKE_IMAGE_RE = re.compile(r"^(gke\.gcr\.io/|[a-z0-9-]+-artifactregistry\.gcr\.io/gke-release/)")
+# The one bare pod GKE runs on the pool's host clusters: the balloon pod, only
+# gke.gcr.io/pause running /pause. Pause has no shell, so on the host's network
+# it can do nothing; any other image or command in a bare pod is not GKE's.
+GKE_PAUSE_IMAGE = "gke.gcr.io/pause:"
+GKE_PAUSE_COMMANDS = ((), ("/pause",))
+# (GKE_BASE_NAMESPACES, above: the namespaces GKE always has. A gke-* namespace
+# counts as GKE's only when it carries GKE's add-on label: gke_namespace.)
+# How far up a pod's owner chain is followed (Pod -> ReplicaSet -> Deployment
+# is two hops; a chain longer than this, or one that loops, is not GKE's).
+MAX_OWNER_HOPS = 8
 # The controllers a pod's owner chain is followed through, by kind.
 OWNER_KINDS = {"ReplicaSet": "replicasets", "Deployment": "deployments", "DaemonSet": "daemonsets",
                "StatefulSet": "statefulsets", "Job": "jobs", "CronJob": "cronjobs"}
@@ -174,6 +194,7 @@ class Check:
         self.findings: List[str] = []
         self.unread: List[str] = []
         self.notes: List[str] = []
+        self._labelled_namespaces: Optional[set] = None
 
     # --- reads -------------------------------------------------------------
     def kubectl_raw(self, *argv: str, namespace: Optional[str] = None, stdin: Optional[str] = None) -> str:
@@ -203,8 +224,19 @@ class Check:
         release = (meta.get("annotations") or {}).get(HELM_RELEASE_ANNOTATION)
         return labels.get(HELM_MANAGED_BY[0]) == HELM_MANAGED_BY[1] and release in self.args.releases
 
-    @staticmethod
-    def gke_webhook(cfg: Dict[str, Any]) -> bool:
+    def gke_namespace(self, ns: str) -> bool:
+        """kube-system and gmp-system, or a gke-* namespace carrying GKE's
+        add-on label, as every one GKE creates does. One rule for every check."""
+        if not GKE_NAMESPACE_RE.match(ns):
+            return False
+        if ns in GKE_BASE_NAMESPACES:
+            return True
+        if self._labelled_namespaces is None:  # read once, only when a gke-* namespace comes up
+            self._labelled_namespaces = {n["metadata"]["name"] for n in self.items("namespaces")
+                                         if GKE_ADDON_LABEL in (n["metadata"].get("labels") or {})}
+        return ns in self._labelled_namespaces
+
+    def gke_webhook(self, cfg: Dict[str, Any]) -> bool:
         hooks = cfg.get("webhooks") or []
         if not hooks:
             return False
@@ -213,7 +245,7 @@ class Check:
             return True
         labels = cfg.get("metadata", {}).get("labels") or {}
         return GKE_ADDON_LABEL in labels and all(
-            GKE_NAMESPACE_RE.match((c.get("service") or {}).get("namespace") or "") for c in configs)
+            self.gke_namespace((c.get("service") or {}).get("namespace") or "") for c in configs)
 
     @staticmethod
     def owned(obj: Dict[str, Any]) -> bool:
@@ -250,7 +282,7 @@ class Check:
             meta = ds["metadata"]
             if meta["namespace"] == self.args.namespace:
                 continue  # check_namespace's
-            gke = GKE_ADDON_LABEL in (meta.get("labels") or {}) and GKE_NAMESPACE_RE.match(meta["namespace"])
+            gke = GKE_ADDON_LABEL in (meta.get("labels") or {}) and self.gke_namespace(meta["namespace"])
             if gke or self.chart_owned(ds) or self.owned(ds):
                 continue
             self.findings.append(f"daemonset {meta['namespace']}/{meta['name']} is neither GKE's, the chart's nor owned")
@@ -278,30 +310,42 @@ class Check:
         return None
 
     def gke_managed(self, pod: Dict[str, Any], owners: Dict[Tuple[str, str, str], Dict[str, Any]]) -> bool:
-        """Whether a pod in a GKE namespace is GKE's: its owner chain reaches a
-        controller carrying GKE's add-on label, or it is a bare or static
-        (Node-owned) pod whose every image comes from GKE's registry."""
+        """Whether a pod in a GKE namespace is GKE's. Never with an ephemeral
+        container. Otherwise: its owner chain reaches a controller carrying
+        GKE's add-on label and it runs only GKE's images; or it is GKE's balloon
+        pod (only gke.gcr.io/pause, running /pause, no args); or it is a static
+        pod the kubelet mirrors (Node-owned, with the mirror annotation) running
+        only GKE's images."""
         meta = pod["metadata"]
         refs = meta.get("ownerReferences") or []
         spec = pod.get("spec") or {}
-        images = [c.get("image") or "" for c in (spec.get("initContainers") or []) + (spec.get("containers") or [])
-                  + (spec.get("ephemeralContainers") or [])]
-        gke_images = bool(images) and all(i.startswith(GKE_IMAGE_REGISTRY) for i in images)
-        # A bare pod, or a static pod the kubelet mirrors (owned by its Node,
-        # as kube-proxy is on a cluster without Dataplane V2), is GKE's when
-        # it runs only GKE's images.
-        if not refs or all(r.get("kind") == "Node" for r in refs):
-            return gke_images
-        seen = set()
-        while refs:
-            ref = refs[0]
-            key = (OWNER_KINDS.get(ref.get("kind", ""), ""), meta["namespace"], ref.get("name", ""))
-            owner = owners.get(key)
-            if owner is None or key in seen:
+        # An ephemeral container is attached to a running pod (kubectl debug),
+        # never declared by its controller, so no owner vouches for one.
+        if spec.get("ephemeralContainers"):
+            return False
+        containers = (spec.get("initContainers") or []) + (spec.get("containers") or [])
+        if not containers:
+            return False
+        if not refs:
+            return all((c.get("image") or "").startswith(GKE_PAUSE_IMAGE)
+                       and tuple(c.get("command") or ()) in GKE_PAUSE_COMMANDS and not c.get("args")
+                       for c in containers)
+        # A static pod the kubelet mirrors (owned by its Node, as kube-proxy is
+        # on a cluster without Dataplane V2) is GKE's when it runs only GKE's images.
+        if all(r.get("kind") == "Node" for r in refs):
+            return MIRROR_POD_ANNOTATION in (meta.get("annotations") or {}) and all(
+                GKE_IMAGE_RE.match(c.get("image") or "") for c in containers)
+        for _ in range(MAX_OWNER_HOPS):  # bounded, so a looping chain ends
+            if not refs:
                 return False
-            seen.add(key)
+            ref = refs[0]
+            owner = owners.get((OWNER_KINDS.get(ref.get("kind", ""), ""), meta["namespace"], ref.get("name", "")))
+            if owner is None:
+                return False
             if GKE_ADDON_LABEL in (owner.get("labels") or {}):
-                return True
+                # A controller with GKE's label still runs only GKE's images;
+                # a container added to its template is not GKE's.
+                return all(GKE_IMAGE_RE.match(c.get("image") or "") for c in containers)
             refs = owner.get("ownerReferences") or []
         return False
 
@@ -309,7 +353,8 @@ class Check:
         """Pods outside the agent namespace that could reach the answer path from the node.
 
         Outside GKE's namespaces a pod that reaches the host is a finding unless
-        the chart labels it; inside them, unless GKE manages it (gke_managed).
+        the chart labels it; inside them, unless GKE manages it (gke_managed). A
+        gke-* namespace without GKE's add-on label is not GKE's.
         """
         owners: Optional[Dict[Tuple[str, str, str], Dict[str, Any]]] = None
         for pod in self.items("pods", all_namespaces=True):
@@ -319,7 +364,7 @@ class Check:
             how = self.reaches_host(pod)
             if not how:
                 continue
-            if GKE_NAMESPACE_RE.match(meta["namespace"]):
+            if self.gke_namespace(meta["namespace"]):
                 if owners is None:  # read once, only when a GKE pod reaches the host
                     owners = {(kind, o["metadata"].get("namespace", ""), o["metadata"]["name"]): o["metadata"]
                               for kind in set(OWNER_KINDS.values())
@@ -490,12 +535,17 @@ def parse(argv: Sequence[str]) -> argparse.Namespace:
     p.add_argument("--deadline-seconds", type=float, default=DEFAULT_DEADLINE_SECONDS,
                    help="the script's own budget; it stops and writes its report when it runs out")
     args = p.parse_args(list(argv))
+    if not math.isfinite(args.deadline_seconds) or args.deadline_seconds <= 0:
+        p.error("--deadline-seconds must be a positive, finite number of seconds")
     args.releases = {r for r in args.releases.split(",") if r}
     args.allowed_zones = {z for z in args.allowed_zones.split(",") if z}
     return args
 
 
 def _on_term(signum: int, frame: Any) -> None:
+    # `timeout` can signal the process and then its group: take the first
+    # signal only, so a second can't cut the report short.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
     raise TimedOut(f"signal {signum}")
 
 

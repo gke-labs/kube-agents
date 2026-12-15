@@ -4,8 +4,10 @@ Run: python3 -m unittest discover -s hack/replay-proxy -p 'test_*.py'
 
 Every read goes through a fake runner holding one clean cluster, which each
 test spoils in one place; what the real cluster prints is what the scan of the
-pool's host clusters read for this change (GKE's webhooks, add-on DaemonSets and
-per-cluster DNS zones).
+pool's host clusters read (GKE's webhooks, add-on DaemonSets and per-cluster DNS
+zones; the gke-* namespaces' add-on label, the balloon pod's shape, and GKE's
+image registries: gke.gcr.io and regional gke-release mirrors, read read-only on
+all 36 readable pool host clusters, 2026-12-15).
 """
 
 import copy
@@ -79,12 +81,19 @@ class Cluster:
             "name": "anetd", "namespace": "kube-system", "labels": {pc.GKE_ADDON_LABEL: "Reconcile"}})]
         self.zones = ["eval-internal", "gke-platform-agent-host-2d9f4197-dns"]
         self.other_replicasets = []
+        self.other_deployments = []
+        # gke-* namespaces GKE creates carry its add-on label; kube-system doesn't.
+        self.namespaces = [{"metadata": {"name": n, "labels": l}} for n, l in (
+            ("kube-system", {}), ("gke-managed-system", {pc.GKE_ADDON_LABEL: "Reconcile"}),
+            ("gke-gmp-system", {pc.GKE_ADDON_LABEL: "Reconcile"}),
+            ("gke-zzz", {}), ("default", {}), ("tools", {}), (NS, CHART))]
         # Every pod on the cluster: GKE's host-network add-ons, the chart's
         # shell (added capabilities, in the agent namespace), an ordinary pod.
         self.all_pods = [
             {"metadata": {"name": "anetd-x", "namespace": "kube-system",
-                          "ownerReferences": [{"kind": "DaemonSet", "name": "anetd"}]}, "spec": {"hostNetwork": True}},
-            # GKE's balloon pod: bare, on the host's network, only gke.gcr.io images.
+                          "ownerReferences": [{"kind": "DaemonSet", "name": "anetd"}]},
+             "spec": {"hostNetwork": True, "containers": [{"image": "gke.gcr.io/anetd:v1"}]}},
+            # GKE's balloon pod: bare, on the host's network, gke.gcr.io/pause running /pause.
             {"metadata": {"name": "gke-system-balloon-pod-x", "namespace": "kube-system"},
              "spec": {"hostNetwork": True, "containers": [{"image": "gke.gcr.io/pause:3.6"}]}},
             {"metadata": {"name": "platform-agent-shell-0", "namespace": NS, "labels": CHART},
@@ -144,6 +153,10 @@ class Cluster:
             out = {"items": self.daemonsets}
         elif verb[1] == "pods" and "-A" in argv:
             out = {"items": self.all_pods}
+        elif verb[1] == "namespaces":
+            out = {"items": self.namespaces}
+        elif verb[1] == "deployments" and "-A" in argv:
+            out = {"items": self.namespaced["deployments"] + self.other_deployments}
         elif verb[1] == "pods" and ns == NS:
             # The namespace sweep and the answer-path read ask for the same list.
             out = {"items": self.pods + self.namespaced["pods"]}
@@ -350,6 +363,71 @@ class HostReachTest(_MismatchBase):
         self.assertEqual((code, c.findings), (pc.EXIT_CLEAN, []))
 
 
+def gke_deployment_pod(cl, name, image, deploy_labels=None, rs_refs=None):
+    """A host-network pod in kube-system, owned through a ReplicaSet by a Deployment."""
+    cl.other_replicasets.append({"metadata": {"name": name + "-rs", "namespace": "kube-system", "labels": {},
+                                              "ownerReferences": rs_refs if rs_refs is not None
+                                              else [{"kind": "Deployment", "name": name}]}})
+    cl.other_deployments.append({"metadata": {"name": name, "namespace": "kube-system",
+                                              "labels": {pc.GKE_ADDON_LABEL: "Reconcile"} if deploy_labels is None
+                                              else deploy_labels}})
+    cl.all_pods.append({"metadata": {"name": name + "-x", "namespace": "kube-system",
+                                     "ownerReferences": [{"kind": "ReplicaSet", "name": name + "-rs"}]},
+                        "spec": {"hostNetwork": True, "containers": [{"image": image}]}})
+
+
+class GkeOwnerChainTest(_MismatchBase):
+    GKE_IMAGE = "us-central1-artifactregistry.gcr.io/gke-release/kube-dns:v1"
+
+    def test_a_pod_whose_deployment_carries_gkes_label_two_hops_up_passes(self):
+        cl = Cluster()
+        gke_deployment_pod(cl, "kube-dns", self.GKE_IMAGE)
+        code, c = check(cl)
+        self.assertEqual((code, c.findings), (pc.EXIT_CLEAN, []))
+
+    def test_a_container_added_to_gkes_controller_is_not_gkes(self):
+        cl = Cluster()
+        gke_deployment_pod(cl, "kube-dns", "evil/sniffer")
+        self.assert_mismatch(cl, "kube-system/kube-dns-x")
+
+    def test_an_owner_chain_that_loops_is_not_gkes(self):
+        cl = Cluster()
+        gke_deployment_pod(cl, "loop", self.GKE_IMAGE, deploy_labels={},
+                           rs_refs=[{"kind": "ReplicaSet", "name": "loop-rs"}])
+        self.assert_mismatch(cl, "kube-system/loop-x")
+
+    def test_a_pod_owned_by_a_node_and_a_controller_is_not_a_static_pod(self):
+        cl = Cluster()
+        cl.all_pods.append({"metadata": {"name": "mixed-owner", "namespace": "kube-system",
+                                         "annotations": {pc.MIRROR_POD_ANNOTATION: "a"},
+                                         "ownerReferences": [{"kind": "Node", "name": "n"},
+                                                             {"kind": "ReplicaSet", "name": "nope"}]},
+                            "spec": {"hostNetwork": True, "containers": [{"image": "gke.gcr.io/x:1"}]}})
+        self.assert_mismatch(cl, "kube-system/mixed-owner")
+
+    def test_a_balloon_shaped_pod_with_args_is_not_gkes(self):
+        cl = Cluster()
+        cl.all_pods.append({"metadata": {"name": "pause-args", "namespace": "kube-system"},
+                            "spec": {"hostNetwork": True,
+                                     "containers": [{"image": "gke.gcr.io/pause:3.6", "args": ["--x"]}]}})
+        self.assert_mismatch(cl, "kube-system/pause-args")
+
+
+class GkeNamespaceRuleTest(_MismatchBase):
+    def test_a_labelled_namespace_not_named_gke_is_judged_by_the_chart_rule(self):
+        # Whatever order the pods come in: kube-system's first, then tools'.
+        cl = Cluster()
+        cl.namespaces.append({"metadata": {"name": "zz-tools", "labels": {pc.GKE_ADDON_LABEL: "Reconcile"}}})
+        cl.all_pods.append({"metadata": {"name": "p", "namespace": "zz-tools"},
+                            "spec": {"hostNetwork": True, "containers": [{"image": "gke.gcr.io/pause:3.6"}]}})
+        self.assert_mismatch(cl, "zz-tools/p runs with")
+
+    def test_a_daemonset_in_an_unlabelled_gke_named_namespace_is_not_gkes(self):
+        cl = Cluster()
+        cl.daemonsets.append({"metadata": {"name": "ds", "namespace": "gke-zzz", "labels": {pc.GKE_ADDON_LABEL: "Reconcile"}}})
+        self.assert_mismatch(cl, "gke-zzz/ds")
+
+
 class GkeNamespaceTest(_MismatchBase):
     def test_a_host_network_deployment_in_kube_system_is_a_mismatch(self):
         # Its ReplicaSet exists and is owned, but nothing in the chain carries
@@ -378,13 +456,48 @@ class GkeNamespaceTest(_MismatchBase):
     def test_a_static_pod_running_gkes_images_passes_and_one_running_others_does_not(self):
         node = [{"kind": "Node", "name": "gke-node-1"}]
         cl = Cluster()
-        cl.all_pods.append({"metadata": {"name": "kube-proxy-gke-node-1", "namespace": "kube-system", "ownerReferences": node},
+        mirror = {pc.MIRROR_POD_ANNOTATION: "abc"}
+        cl.all_pods.append({"metadata": {"name": "kube-proxy-gke-node-1", "namespace": "kube-system", "ownerReferences": node,
+                                         "annotations": mirror},
                             "spec": {"hostNetwork": True, "containers": [{"image": "gke.gcr.io/kube-proxy-amd64:v1.33"}]}})
         code, c = check(cl)
         self.assertEqual((code, c.findings), (pc.EXIT_CLEAN, []))
-        cl.all_pods.append({"metadata": {"name": "static-sniffer", "namespace": "kube-system", "ownerReferences": node},
+        cl.all_pods.append({"metadata": {"name": "static-sniffer", "namespace": "kube-system", "ownerReferences": node,
+                                         "annotations": mirror},
                             "spec": {"hostNetwork": True, "containers": [{"image": "evil/sniffer"}]}})
         self.assert_mismatch(cl, "kube-system/static-sniffer")
+
+    def test_a_bare_pod_running_another_gke_image_or_command_is_a_mismatch(self):
+        # Only the balloon pod's shape passes: gke.gcr.io/pause running /pause.
+        for name, container in (("proxy-image", {"image": "gke.gcr.io/kube-proxy-amd64:v1.33"}),
+                                ("pause-with-shell", {"image": "gke.gcr.io/pause:3.6", "command": ["/bin/sh", "-c", "x"]})):
+            with self.subTest(name=name):
+                cl = Cluster()
+                cl.all_pods.append({"metadata": {"name": name, "namespace": "kube-system"},
+                                    "spec": {"hostNetwork": True, "containers": [container]}})
+                self.assert_mismatch(cl, f"kube-system/{name}")
+
+    def test_a_node_owned_pod_without_the_mirror_annotation_is_a_mismatch(self):
+        cl = Cluster()
+        cl.all_pods.append({"metadata": {"name": "fake-static", "namespace": "kube-system",
+                                         "ownerReferences": [{"kind": "Node", "name": "n"}]},
+                            "spec": {"hostNetwork": True, "containers": [{"image": "gke.gcr.io/kube-proxy-amd64:v1"}]}})
+        self.assert_mismatch(cl, "kube-system/fake-static")
+
+    def test_an_ephemeral_container_on_an_addon_pod_is_a_mismatch(self):
+        cl = Cluster()
+        pod = copy.deepcopy(cl.all_pods[0])  # anetd, owned by GKE's add-on DaemonSet
+        pod["metadata"]["name"] = "anetd-debugged"
+        pod["spec"]["ephemeralContainers"] = [{"image": "busybox"}]
+        cl.all_pods.append(pod)
+        self.assert_mismatch(cl, "kube-system/anetd-debugged")
+
+    def test_a_gke_named_namespace_without_gkes_label_is_not_gkes(self):
+        # A balloon-shaped pod passes in kube-system but not in a look-alike namespace.
+        cl = Cluster()
+        cl.all_pods.append({"metadata": {"name": "lookalike", "namespace": "gke-zzz"},
+                            "spec": {"hostNetwork": True, "containers": [{"image": "gke.gcr.io/pause:3.6"}]}})
+        self.assert_mismatch(cl, "gke-zzz/lookalike")
 
     def test_gkes_daemonset_pods_and_balloon_pod_pass(self):
         code, c = check(Cluster())
@@ -402,6 +515,49 @@ class HostPathTest(_MismatchBase):
 
 
 class TimeoutTest(unittest.TestCase):
+    def setUp(self):
+        # pc.main installs a SIGTERM handler and sets a deadline for the whole
+        # process; put both back so no later test or the runner inherits them.
+        import signal
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
+        self.addCleanup(pc._DEADLINE.__setitem__, 0, pc._DEADLINE[0])
+
+    def test_a_timeout_between_checks_still_reports(self):
+        import contextlib, io, os, tempfile
+        report = os.path.join(tempfile.mkdtemp(), "r.json")
+        original = pc.Check.run_all
+
+        def run_all(self):
+            self.findings.append("found before the cut")
+            raise pc.TimedOut("signal 15")
+        pc.Check.run_all = run_all
+        self.addCleanup(setattr, pc.Check, "run_all", original)
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = pc.main(["--project", "p", "--report", report], Cluster())
+        out = json.load(open(report))
+        self.assertEqual(code, pc.EXIT_MISMATCH)
+        self.assertEqual(out["findings"], ["found before the cut"])
+        self.assertTrue(any("between checks" in u for u in out["unread"]), out)
+
+    def test_a_call_that_outlasts_the_budget_becomes_a_timeout(self):
+        import time
+        pc._DEADLINE[0] = time.monotonic() + 0.5
+        with self.assertRaises(pc.TimedOut):
+            pc.run(["sleep", "5"])
+
+    def test_the_first_sigterm_ignores_any_second_one(self):
+        import signal
+        signal.signal(signal.SIGTERM, pc._on_term)
+        with self.assertRaises(pc.TimedOut):
+            pc._on_term(signal.SIGTERM, None)
+        self.assertIs(signal.getsignal(signal.SIGTERM), signal.SIG_IGN)
+
+    def test_a_non_finite_or_non_positive_deadline_is_refused(self):
+        import contextlib, io
+        for bad in ("nan", "inf", "0", "-5"):
+            with self.subTest(bad=bad), self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                pc.parse(["--project", "p", "--deadline-seconds", bad])
+
     def test_a_check_cut_short_still_reports_what_it_found_and_what_it_didnt_run(self):
         import os, tempfile
         cl = Cluster()
@@ -426,8 +582,9 @@ class TimeoutTest(unittest.TestCase):
         import os, subprocess, sys, tempfile
         d = tempfile.mkdtemp()
         slow = os.path.join(d, "kubectl")
+        self.started = os.path.join(d, "started")
         with open(slow, "w") as fh:
-            fh.write("#!/bin/sh\nexec sleep 30\n")
+            fh.write(f"#!/bin/sh\ntouch {self.started}\nexec sleep 30\n")
         os.chmod(slow, 0o755)
         report = os.path.join(d, "r.json")
         here = os.path.dirname(os.path.abspath(__file__))
@@ -448,8 +605,7 @@ class TimeoutTest(unittest.TestCase):
     def test_sigterm_is_ignored_once_the_checks_are_done(self):
         # So a second signal can't cut the report short while it is written.
         import os, signal, tempfile
-        before = signal.getsignal(signal.SIGTERM)
-        self.addCleanup(signal.signal, signal.SIGTERM, before)
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)  # setUp restores what was there
         import contextlib, io
         with contextlib.redirect_stdout(io.StringIO()):
             pc.main(["--project", "p", "--report", os.path.join(tempfile.mkdtemp(), "r.json")], Cluster())
@@ -457,8 +613,13 @@ class TimeoutTest(unittest.TestCase):
 
     def test_sigterm_from_the_callers_timeout_still_writes_the_report(self):
         import signal, time
+        import os
         proc, report = self._script("--deadline-seconds", "100")
-        time.sleep(1.5)
+        # Signal once the check is running (its first read has started), not
+        # after a fixed sleep a slow host could outlast.
+        deadline = time.monotonic() + 30
+        while not os.path.exists(self.started) and time.monotonic() < deadline:
+            time.sleep(0.05)
         proc.send_signal(signal.SIGTERM)
         out, _ = proc.communicate(timeout=20)
         self.assertEqual(proc.returncode, pc.EXIT_UNREAD)
