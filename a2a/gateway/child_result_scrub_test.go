@@ -230,9 +230,10 @@ func TestAWakePieceTheWindowCutEndsInTheTruncatedNote(t *testing.T) {
 }
 
 func TestTheGatewaysScrubIsIdempotent(t *testing.T) {
-	// A second pass changes nothing (#9807; #9847's seal over ScrubInline's
-	// fixed point leans on it): over the shared fixture's texts raw, and over
-	// the masked sealed record.
+	// A second pass of the gateway's scrub changes nothing over the shared
+	// fixture's texts raw and the masked sealed record (#9807). Not every
+	// text is a fixed point yet: answerscrub's contract test names the known
+	// exception (#9847).
 	raw, err := os.ReadFile(filepath.Join("..", "..", "tests", "conformance", "fixtures", "credential-shapes.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -251,8 +252,8 @@ func TestTheGatewaysScrubIsIdempotent(t *testing.T) {
 		texts[c.ID] = c.Text
 	}
 	for id, text := range texts {
-		once := answerscrub.ScrubInline(text)
-		if twice := answerscrub.ScrubInline(once); twice != once {
+		once := gatewayScrub(text)
+		if twice := gatewayScrub(once); twice != once {
 			t.Errorf("%s: a second pass changed the text:\n once %q\ntwice %q", id, once, twice)
 		}
 	}
@@ -539,5 +540,29 @@ func TestALongJWTTheCapSplitsIsMaskedOnEveryRoute(t *testing.T) {
 	out, _, cut := scrubWindow(text, batchShare(lib.DelegateBatchMax))
 	if got := cutBatchText(out, lib.DelegateBatchMax, false, cut); strings.Contains(got, "eyJhbGci") || strings.Contains(got, "mHJ10bJL") {
 		t.Errorf("fan-out share: a JWT head survived: %q", got[:min(len(got), 80)])
+	}
+}
+
+// TestAFanOutEntryReadsTheWakesWindowForALongJWT: a JWT whose payload runs
+// past a fan-out entry's share by more than the margin is read whole by the
+// window a single child's wake reads, so no head of it reaches the wake.
+func TestAFanOutEntryReadsTheWakesWindowForALongJWT(t *testing.T) {
+	for _, kb := range []int{17, 25} {
+		token := "eyJhbGciOiJSUzI1NiJ9." + strings.Repeat("Qk9EWWJvZHk", kb*1024/11) + ".SIGNATUREsignature0123"
+		for _, n := range []int{2, lib.DelegateBatchMax} {
+			out, _, cut := scrubWindow("failed: "+token, lib.DelegateTextCap)
+			if got := cutBatchText(out, n, false, cut); strings.Contains(got, "eyJhbGci") || strings.Contains(got, "Qk9EWWJv") {
+				t.Errorf("%d KiB payload, batch of %d: a JWT head reached the entry: %q", kb, n, got[:min(len(got), 60)])
+			}
+		}
+	}
+}
+
+// TestAWakeScrubsTheChildsEarlierTurns: an earlier turn's answer a wake
+// carries is scrubbed and counted like the result.
+func TestAWakeScrubsTheChildsEarlierTurns(t *testing.T) {
+	result, _, turns, scrubbed := wakeChildTexts(lib.StateCompleted, "done", "", []string{"first answer: " + childTestToken})
+	if !scrubbed || strings.Contains(turns[0], childTestToken) || !strings.Contains(turns[0], answerscrub.Redacted) || result != "done" {
+		t.Fatalf("turns = %q scrubbed = %v, want the earlier turn masked and counted", turns, scrubbed)
 	}
 }

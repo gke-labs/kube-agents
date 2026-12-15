@@ -220,10 +220,10 @@ func (g *Gateway) batchChildEnded(ctx context.Context, rec *SessionRecord, child
 		return
 	}
 	// The child's words reach the session's model in the batch's wake, so
-	// they're scrubbed first, over its share of the wake, as a single
-	// child's wake is (#9807).
+	// they're scrubbed first, over the window a single child's wake reads
+	// (lib.DelegateTextCap), then cut to its share (#9807).
 	n := max(parent.BatchSize, len(parent.Children))
-	text, scrubbed, windowCut := scrubWindow(strings.TrimSpace(end.Text), batchShare(n))
+	text, scrubbed, windowCut := scrubWindow(strings.TrimSpace(end.Text), lib.DelegateTextCap)
 	if scrubbed {
 		g.noteChildScrubbed(scrubPathFanOut, child, child.ParentTaskID, end.State)
 	}
