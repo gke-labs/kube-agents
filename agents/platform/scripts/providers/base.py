@@ -103,7 +103,7 @@ STATUS_SUCCESS = "success"
 STATUS_PENDING = "pending"
 STATUS_FAILURE = "failure"
 # How many status rows a `commit_status_get` that pages by row looks through for
-# its context; Gitea and GitLab keep their own bound. Past the
+# its context; a forge that pages another way keeps its own bound. Past the
 # bound the read is refused, not answered "none": a status left unread may be
 # the green one.
 MAX_STATUS_ROWS = 1000

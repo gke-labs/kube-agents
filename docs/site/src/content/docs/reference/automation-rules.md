@@ -193,7 +193,7 @@ itself, verifies the head commit SHA before and after applying labels, and refus
 to add, remove, or create `kube-agents:*` auto-merge or `risk:*` labels.
 
 A green `kube-agents/auto-merge` commit status on the current head of a pull request that no longer
-qualifies is set to pending at its next risk classification, label or no label.
+qualifies is set to pending when it is next re-evaluated, label or no label.
 
 Before pushing a new commit in `publish`, the broker strips carried `risk:*` and auto-merge labels,
 then re-evaluates the pushed head SHA. Your auto-merge pipeline should require the green

@@ -6229,7 +6229,7 @@ class VcsBroker:
         # A schedule's proposal gets its risk label, no auto-merge label and no
         # `success` auto-merge status: its eligibility is not evaluated, and a
         # reserved label it carries is not kept (the on label comes off under a
-        # `pending` status, below). Off, nothing is labelled and the schedule check is not asked.
+        # `pending` status, below). Off, no auto-merge label is granted and the schedule check is not asked.
         held = schedule_label_refusal(proposal) if wants_rules else None
         if prov_ok and held is not None:
             eval_reason = held
@@ -6359,12 +6359,12 @@ class VcsBroker:
                     else AUTOMERGE_SWITCH_NOT_ON_REASON.format(switch=switch)
                 )
                 self._post_automerge_pending(bound, number, head_rev, held_reason)
-        elif not prov_ok and base and not transient_mismatch and proposal.get("state") == OPEN_PROPOSAL_STATE:
+        elif not prov_ok and base and proposal.get("target") != base and not transient_mismatch:
             # An open proposal retargeted off the base branch is refused before
             # its rules are read and grants no merge either, so a green status
-            # an earlier judgement left on its head is taken back. `base` is
-            # set only by that refusal, and only when the base branch was read:
-            # a failed lookup takes nothing back.
+            # an earlier judgement left on its head is taken back. A refusal
+            # carries `base` only once the proposal was found open and the base
+            # branch was read: a failed lookup takes nothing back.
             self._take_back_green_automerge_status(bound, number, head_rev, prov_reason)
 
         if not prov_ok:
