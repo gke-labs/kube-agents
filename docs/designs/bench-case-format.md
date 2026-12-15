@@ -151,6 +151,28 @@ platform-default install), and `harness_planted_reply` is `completed` only when 
 attached report as well. A restart that does not complete, a kept report missing a fact, or a session pod already
 there is infrastructure. `report:` with `restart:` is refused: a planted report is never stored, so it cannot outlive
 the restart.
+A first line of `[bench:click-on-planted-report]`, with `report:` and `click:` lines under it, sends a click on
+an option of a triage report ([`bench/kube_agents_bench/option_click.py`](../../bench/kube_agents_bench/option_click.py),
+[inject-door-click.md](inject-door-click.md)). Each field is one line, and a report of several lines writes each
+line break as `\n`. The harness plants the report into a fresh conversation through the inject door's plant route,
+and it reads the `messageId` of the planted entry. Then it sends `click:` with that id as the door's `clicked`, and
+the door delivers the turn as a click on the report. `click:` is a fixed option reply, `apply` or
+`apply Option <letter>`. The reader refuses any other text, which the door would answer with a 400. The harness
+writes `harness_report_planted` for the plant. The directive needs a door that has the `clicked` field: an older
+door drops the key, and the click is then a typed turn, which is a steer while a task runs and a turn with no
+report with no task running. Without `running:`, the click is the conversation's first turn, and its answer is the
+deliverable. Cards the conversation's session filed are then waited out before the checks run, as a first turn's
+are, and a click that starts no task is infrastructure.
+An optional `running:` line grades a click while a task runs. The harness sends that ask after the plant and waits
+until the door's read route shows its task at work. Then it sends the click, which the gateway refuses. The
+deliverable of this use is the answer of the `running:` ask, and the harness waits for no card. The entry
+`harness_option_click_refused` is `completed` when the door answers the click with the code `no-task` and no task
+id, and the entries of that answer hold the gateway's refusal notice and no acknowledgement of a steer. An answer
+with a task id, or with the code `no-answer` or `queued`, is an `error` of that entry. The entry
+`harness_option_click_no_task` is `completed` when the transcript has no task entry other than the first task's
+after that task has ended. The `running:` ask must do its work in its own turn, for much longer than a read and a
+request take, and file no card. If its task ends before the click arrives, the click opens a turn. The harness
+stops the task of that turn, and the run is infrastructure. Inject transport only.
 A first line of `[bench:reply-under-home-post: <marker>]`, with the reply on the lines under it,
 grades a reply to a post the agent made on its own (its setup has the agent post a scheduled report
 or an alert into the home channel): the transport waits for the bot's newest top-level post holding

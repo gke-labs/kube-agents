@@ -1631,11 +1631,13 @@ not be silent about it.
   terminal cannot come. Everything else is a refusal, carried as a code the caller branches on
   rather than as prose it would have to match: `unverified-author` (the door's principal map does
   not carry the author, so the gateway dropped the message), `publish-failed`, `no-task` (a steer,
-  a status answer or a stop) and `no-answer` (the bound expired with the gateway visibly doing
+  a status answer, a stop or a refused option click) and `no-answer` (the bound expired with the gateway visibly doing
   nothing, or the door's own retention scrolled past the answer: more tasks than it keeps started
   on the conversation, or the conversation itself was evicted and minted again under the wait). A repeat of the same backend message id is answered with the same refusal, and the
   reply the conversation received is in the same payload. All four are infrastructure to the
-  harness: in none of them did an agent see the prompt.
+  harness: in none of them did an agent see the prompt. The exception is a `no-task` that a
+  directive of the harness requests: the `stop` of a stopped ask, and an option click that the
+  gateway refuses while a task runs. The harness grades that answer.
 
   A refusal is read off the end of the turn rather than guessed from the transcript. The gateway
   tells the adapter when an inbound turn finishes and when it drops a message
@@ -1754,9 +1756,29 @@ not be silent about it.
   beside the inject notify route, for an armed door alone. No other door or route can produce
   a planted report.
 
-A turn through the door carries no click mark and names no clicked message. A proposal for a
-turn that the door delivers as a click on a planted report is
-[`inject-door-click.md`](inject-door-click.md).
+The body of `POST /inject` may also carry `clicked`: the `messageId` of a report that the plant
+route planted on the same conversation. The door then delivers the turn as a click on that
+report: with the click mark, with `clicked` as the id of the clicked message, with the root of
+that planted report as the turn's `replyTo`, and with the text as it came. The door reads the
+root from its own record of its plants. The record is in memory, it ends with the door's copy of
+the conversation, and the door does not rebuild it after a restart of the gateway. From there the
+gateway treats the turn as it treats a click of a chat adapter ("Proactive posts"). The door
+refuses each of these with a 400 and its reason, before the turn reaches the gateway. The limits
+of the other fields answer first, as before: a text past the door's bound keeps its 413.
+
+- A `clicked` that names no report that the plant route planted on this conversation: an id that
+  the door does not hold, a message of another conversation, a post of a turn, and a post of the
+  notify route. The door keeps its record with its copy of the conversation. So it also refuses
+  a click on a plant after a restart of the gateway, and after it evicts the conversation. A
+  retry of a click after a restart is refused in the same way: this refusal comes before the
+  dedupe on the message id.
+- A `clicked` that is not well formed: the bounds of `messageId` apply.
+- `clicked` with `replyTo`, with `intent`, or with `profile` or `parameters`.
+- `clicked` with a text that is not a fixed option reply (`apply` or `apply Option <letter>`).
+
+A plant can be clicked more than one time. A click on a plant that the plant route no longer
+keeps is not refused, and its turn carries no report. A turn without `clicked` carries no click
+mark and names no clicked message. [`inject-door-click.md`](inject-door-click.md) has the design.
 
 All five adapter operations are implemented rather than a subset the session manager has to
 special-case. The session key is `inject:<key>`, `Kind` is `dm`, `Roster` is the requester alone
@@ -2472,7 +2494,7 @@ bus (the session at work there answers it; a report kept since that task opened 
 either), so the next opening turn there is not under a report it was not about (the executor's
 session keeps what that turn was shown, and the next turn is as likely to be about the next report,
 or the alert the thread hangs under, as about this one; the bridge's own lookup serves it, as it did
-before); a turn naming none anywhere else carries nothing. A thread on its own session pod is the exception: every opening typed turn there carries the thread's newest report within 14 days, neither a turn nor a steer forgets it, and the pod frames a report it was already shown only once; a click there carries the report kept as its message, or none, as on the platform route, and forgets nothing. The gateway reads its memory alone for a click on either route, since a stored report names no message. The turn's submission gets it as a
+before); a turn naming none anywhere else carries nothing. A thread on its own session pod is the exception: every opening typed turn there carries the thread's newest report within 14 days, neither a turn nor a steer forgets it, and the pod frames a report it was already shown only once; a click there carries the report kept as its message, or none, as on the platform route, and forgets nothing. The gateway reads its memory alone for a click in a chat thread on either route, since a stored report names no message. A click through the inject door names a root: the door sets the root of the clicked planted report as the turn's `replyTo`, and the turn carries the report kept on that root ("The inject backend"). The turn's submission gets it as a
 `pushedReport` part (`spec-a2a-payloads.md`), which the hermes-bridge frames ahead of the words on
 the platform route, the install's default, and the a2a-worker frames the same way on the session
 route (`lib.FrameReport`). Memory is the first read; each report is also

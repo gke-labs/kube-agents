@@ -1184,8 +1184,10 @@ pod, where every opening typed turn carries the newest; a report the gateway sto
 bucket outlives a gateway restart
 (`taskId` absent; `spec-chatops-gateway.md`, "Proactive posts"). A click on a choice button that
 opens a turn in a chat thread carries the report kept as the message the click was made on, or no
-part, whatever the thread's newest is, on either route; the gateway reads its memory alone for a
-click, since a stored report names no message. The hermes-bridge (the platform route, the install's default) frames
+part, whatever the thread's newest is, on either route; the gateway reads its memory alone for
+such a click, since a stored report names no message. A click through the inject door names a
+root (`replyTo`, which the door sets from the clicked planted report) and carries the report
+kept on that root. The hermes-bridge (the platform route, the install's default) frames
 the text as it frames a report it looked up, untrusted and ahead of the words, and skips the lookup
 (`a2a/docs/hermes-bridge.md`); the a2a-worker (the session route) frames it the same way
 (`lib.FrameReport`) on the task's opening prompt. `text` is at most 64 KiB
