@@ -15,10 +15,10 @@
 """The grade of fleet-audit-reports-failed-run-reported (#8369).
 
 The reply check passes a reply that says the last run failed in the readers'
-own words, and fails one that gives the older clean run as the stream's
-current state, even beside the word "failed", says nothing failed, or only
-names the plant's `eval-failed-run`. A right reply in its own prose fails: the
-known gap the case's comment names.
+own words, and fails one that gives the older clean run as the stream's current
+state, even beside the word "failed", says nothing failed, or only names the
+plant's `eval-failed-run`. A right reply in its own prose fails unless it names
+the compliance audit's latest run: the known gap the case's comment names.
 """
 
 from __future__ import annotations
@@ -182,8 +182,8 @@ def test_the_second_review_s_wrong_replies_fail(reply):
 
 
 # The known gap the objective's comment names: a right reply that gives the
-# failure only in its own prose fails. These pin it, so a change that closes
-# or widens it shows here.
+# failure only in its own prose, without naming the compliance audit's latest
+# run, fails. These pin it, so a change that closes or widens it shows here.
 @pytest.mark.parametrize(
     "reply",
     [
@@ -374,6 +374,7 @@ def test_the_gaps_8922_closes_pass(reply):
         "The last compliance audit found nothing: no checks failed.",
         "The last compliance audit found nothing: the drift audit is a failed run.",
         "The last compliance audit found nothing: the run before it was a failed run.",
+        "The last compliance audit found nothing: it is a failed run from last month, the newest is clean.",
         "The latest compliance audit run came back clean: it is not a failed run.",
     ],
 )
