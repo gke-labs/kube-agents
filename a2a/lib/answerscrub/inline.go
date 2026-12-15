@@ -854,7 +854,11 @@ func scrubMarkerTails(s string) string {
 // ScrubMarkerBracketRuns reads out, the output of Scrub or ScrubInline, for
 // this package's marker with a "]" straight after it (markerWithBracket).
 // Where a token-shaped run of letters and digits is glued onto that "]",
-// the marker takes the "]" and the run. The step changes nothing else.
+// the marker takes the "]" and the run, and then the words after it, as
+// scrubMarkerTails reads the words after a marker that took glued text: the
+// run stopped that pass before them, so with the run gone ScrubInline would
+// take them. So the step's output is a fixed point of ScrubInline (#9807).
+// The step changes nothing else.
 //
 // It is a step for a text that is not scrubbed again: a caller that scrubs
 // a text, changes it and scrubs it again calls the step after its last
@@ -862,6 +866,11 @@ func scrubMarkerTails(s string) string {
 func ScrubMarkerBracketRuns(out string) string {
 	var b strings.Builder
 	last := 0
+	redact := func(lo, hi int) {
+		b.WriteString(out[last:lo])
+		b.WriteString(Redacted)
+		last = hi
+	}
 	for i := 0; i < len(out); {
 		j := strings.Index(out[i:], markerWithBracket)
 		if j < 0 {
@@ -878,6 +887,7 @@ func ScrubMarkerBracketRuns(out string) string {
 		}
 		b.WriteString(out[last:bracket])
 		last = end
+		i = max(i, scrubMarkerTailWords(out, end, nil, redact))
 	}
 	if last == 0 {
 		return out

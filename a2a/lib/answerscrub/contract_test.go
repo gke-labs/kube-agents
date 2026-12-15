@@ -85,6 +85,11 @@ func contractCorpus(seed uint64, n int) []string {
 		func() string {
 			return "eyJhbGciOiJIUzI1NiJ9." + alnum(20) + "." + alnum(24) + "-eyJhbGciOiJIUzI1NiJ9." + alnum(20) + "." + alnum(24)
 		},
+		// A marker with a token-shaped run glued onto its "]", the spelling
+		// ScrubMarkerBracketRuns takes, with and without a word after it.
+		func() string { return "token=v1.[REDACTED]" + alnum(12) + " " + alnum(10) },
+		func() string { return "token=abc&session=[REDACTED]" + alnum(12) },
+		func() string { return "api_key=[redacted]" + alnum(16) + " then " + app() },
 	}
 	var out []string
 	for range n {
@@ -131,5 +136,36 @@ func TestScrubInlineIsAFixedPointAndScrubAgreesWithIt(t *testing.T) {
 	t.Logf("%d of %d texts changed", changed, len(corpus))
 	if floor := len(corpus) / 8; changed < floor {
 		t.Fatalf("%d of %d texts changed, want at least %d", changed, len(corpus), floor)
+	}
+}
+
+// TestTheExecutorsPipelineIsAFixedPointOfTheGatewaysScrub: the executors
+// publish ScrubMarkerBracketRuns(Scrub(x, seen)), and the gateway scrubs what
+// a child publishes again on its way to a parent (#9807). Over the executors'
+// output with no seen values, the gateway's pass changes nothing, so a seal
+// made over it survives the gateway (#9847, option D), and the gateway's
+// pass is a fixed point of itself.
+func TestTheExecutorsPipelineIsAFixedPointOfTheGatewaysScrub(t *testing.T) {
+	gateway := func(s string) string { return ScrubMarkerBracketRuns(ScrubInline(s)) }
+	corpus := contractCorpus(9807, 400)
+	bracketed := 0
+	for i, text := range corpus {
+		if strings.Contains(ScrubInline(text), markerWithBracket) {
+			bracketed++
+		}
+		executor := ScrubMarkerBracketRuns(Scrub(text, nil))
+		if g := gateway(executor); g != executor {
+			t.Errorf("text %d: the gateway's scrub changed the executors' output:\nexecutor %q\n gateway %q", i, executor, g)
+		}
+		once := gateway(text)
+		if twice := gateway(once); twice != once {
+			t.Errorf("text %d: the gateway's scrub is not a fixed point:\n once %q\ntwice %q", i, once, twice)
+		}
+	}
+	// Texts whose first pass leaves a marker glued to a "]": the case the
+	// bracket step exists for, so a corpus without them proves nothing here.
+	t.Logf("%d of %d texts reach the bracket step", bracketed, len(corpus))
+	if floor := len(corpus) / 40; bracketed < floor {
+		t.Fatalf("%d of %d texts reach the bracket step, want at least %d", bracketed, len(corpus), floor)
 	}
 }
