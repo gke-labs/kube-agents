@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -33,6 +34,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/yaml"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
@@ -406,4 +408,72 @@ func TestReconcileHermesCronEdges(t *testing.T) {
 			t.Errorf("status writes over three unchanged passes = %d, want 1", writes)
 		}
 	})
+}
+
+// olderCRDWithoutHermesCronDir is the CRD directory with spec.schedules
+// hermesCron removed, as a release before #5625 serves it.
+func olderCRDWithoutHermesCronDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	files, err := os.ReadDir(envtestCRDDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range files {
+		raw, err := os.ReadFile(filepath.Join(envtestCRDDir, file.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if file.Name() == platformAgentCRDFile {
+			doc := parseCRD(t, raw)
+			for _, spec := range crdSpecSchemas(t, doc) {
+				schedules := spec["properties"].(map[string]any)["schedules"].(map[string]any)["properties"].(map[string]any)
+				if _, ok := schedules["hermesCron"]; !ok {
+					t.Fatal("this release's CRD has no spec.schedules.hermesCron; the fixture would not be a skew")
+				}
+				delete(schedules, "hermesCron")
+			}
+			if raw, err = yaml.Marshal(doc); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(dir, file.Name()), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+// An older CRD and this release's operator (N+1 operator, N CRD): the API
+// server prunes a stored hermesCron, so the operator reads it as unset,
+// writes no HermesCron condition and renders no yield list. An older operator
+// with this release's CRD never reads the field, so it suspends and resumes
+// no AgentSchedule: the switch acts only on the agent image's Hermes cron.
+func TestAnOlderCRDPrunesHermesCronEnvtest(t *testing.T) {
+	cfg, scheme := startEnvtestConfigWithCRDs(t, olderCRDWithoutHermesCronDir(t))
+	cl, err := client.New(cfg, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	agent := hermesCronAgent(hermesCronOff, 0)
+	agent.Spec.Harness = &agentv1alpha1.HarnessSpec{ClusterName: "c", Location: "l", ProjectID: "p"}
+	mustCreate(ctx, t, cl, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: agent.Namespace}})
+	agent.UID = ""
+	mustCreate(ctx, t, cl, agent)
+	stored := &agentv1alpha1.PlatformAgent{}
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(agent), stored); err != nil {
+		t.Fatal(err)
+	}
+	if got := hermesCronSetting(stored); got != "" {
+		t.Fatalf("the older CRD kept hermesCron %q; the fixture is not a skew", got)
+	}
+	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme, Recorder: record.NewFakeRecorder(4),
+		BuiltinSchedules: func(*agentv1alpha1.PlatformAgent) []builtinSchedule { return nil }}
+	if err := r.reconcileHermesCron(ctx, stored, "img:1"); err != nil {
+		t.Fatal(err)
+	}
+	if apimeta.FindStatusCondition(stored.Status.Conditions, hermesCronConditionType) != nil || hermesCronInEffect(stored) || hermesCronEnv(stored) != nil {
+		t.Fatalf("a pruned hermesCron acted: %+v", stored.Status)
+	}
 }
