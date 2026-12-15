@@ -432,11 +432,12 @@ func TestTheUnattendedWritesPolicyKeepsTheWebConsoleOutOfTheList(t *testing.T) {
 
 // TestTheOperatorUsesTheListOnlyWhileThePolicyIsInTheCluster runs the operator
 // of this commit against the shipped policy file. With the policy and its
-// binding in the cluster an entry is copied to spec.writes of its built-in.
-// With either gone the next pass takes the copy out and the condition says so.
-// With both back the copy is back, also for an entry written in between, with
-// the account that entry states: the operator keeps no record of when an entry
-// was written.
+// binding in the cluster an entry that arrives is copied to spec.writes of its
+// built-in. With either gone the next pass takes the copy out and the condition
+// says so. With both back the copy is not back: the operator keeps a record,
+// and an entry that it did not see arrive while the two were there stays
+// unused until it is removed and set again. An entry written in between, with
+// the account that entry states, is never in use.
 func TestTheOperatorUsesTheListOnlyWhileThePolicyIsInTheCluster(t *testing.T) {
 	g := newUnattendedPolicyRig(t, "unattended-writes-operator")
 	applyAdmissionPolicyFile(g.ctx, t, g.admin, unattendedWritesPolicyFile)
@@ -447,7 +448,7 @@ func TestTheOperatorUsesTheListOnlyWhileThePolicyIsInTheCluster(t *testing.T) {
 	profile := testAgentProfile(g.namespace, rows[0].Spec.ProfileRef.Name)
 	mustCreate(g.ctx, t, g.admin, &profile)
 	first := g.entry(unattendedPolicyRowFirst, unattendedPolicyAdmin, proposal)
-	if err := g.clients[unattendedPolicyAdmin].Create(g.ctx, g.agent(unattendedPolicyAgent, first)); err != nil {
+	if err := g.clients[unattendedPolicyAdmin].Create(g.ctx, g.agent(unattendedPolicyAgent)); err != nil {
 		t.Fatal(err)
 	}
 	r := &PlatformAgentReconciler{
@@ -470,9 +471,21 @@ func TestTheOperatorUsesTheListOnlyWhileThePolicyIsInTheCluster(t *testing.T) {
 		}
 		return sched.Spec.Writes
 	}
+	// set is the first account's update of the list, and the pass after it.
+	set := func(entries ...agentv1alpha1.AgentScheduleUnattendedWrite) *metav1.Condition {
+		t.Helper()
+		if err := g.setList(t, unattendedPolicyAdmin, unattendedPolicyAgent, entries...); err != nil {
+			t.Fatal(err)
+		}
+		return pass()
+	}
 	want := []agentv1alpha1.AgentScheduleWriteFamily{proposal}
 
+	// The operator sees the policy and its binding, and then the entry arrives.
 	if cond := pass(); cond != nil {
+		t.Errorf("the policy and its binding are there, no entry: condition = %+v, want none", cond)
+	}
+	if cond := set(first); cond != nil {
 		t.Errorf("the policy and its binding are there: condition = %+v, want none", cond)
 	}
 	if got := writes(unattendedPolicyRowFirst); !slices.Equal(got, want) {
@@ -486,6 +499,8 @@ func TestTheOperatorUsesTheListOnlyWhileThePolicyIsInTheCluster(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// The entries that stay in the list beside the first one.
+	var others []agentv1alpha1.AgentScheduleUnattendedWrite
 	for _, gone := range []struct {
 		kind   string
 		object client.Object
@@ -510,6 +525,7 @@ func TestTheOperatorUsesTheListOnlyWhileThePolicyIsInTheCluster(t *testing.T) {
 			if err := g.setList(t, unattendedPolicyPipeline, unattendedPolicyAgent, first, between); err != nil {
 				t.Fatalf("an entry written while the policy is gone: %v", err)
 			}
+			others = append(others, between)
 			if pass(); len(writes(unattendedPolicyRowSecond)) != 0 {
 				t.Errorf("without the policy: the entry written in between is in use: spec.writes = %v", writes(unattendedPolicyRowSecond))
 			}
@@ -517,19 +533,36 @@ func TestTheOperatorUsesTheListOnlyWhileThePolicyIsInTheCluster(t *testing.T) {
 		if err := g.admin.Create(g.ctx, gone.object); err != nil {
 			t.Fatal(err)
 		}
-		if cond := pass(); cond != nil {
-			t.Errorf("with the %s back: condition = %+v, want none", gone.kind, cond)
+		// With both back the operator still does not use the entry, and says so.
+		cond = pass()
+		if cond == nil || cond.Reason != builtinSchedulesReasonUnattendedWriteNotHonoured ||
+			!strings.Contains(cond.Message, unattendedPolicyRowFirst) || !strings.Contains(cond.Message, "set it again") {
+			t.Errorf("with the %s back: condition = %+v, want %s naming the entry and what to do", gone.kind, cond, builtinSchedulesReasonUnattendedWriteNotHonoured)
+		}
+		if got := writes(unattendedPolicyRowFirst); len(got) != 0 {
+			t.Errorf("with the %s back: spec.writes = %v, want no copy before the entry is set again", gone.kind, got)
+		}
+		// Removed, one pass, and set again by the account that it names.
+		if cond := set(others...); (cond == nil) != (len(others) == 0) || (cond != nil && strings.Contains(cond.Message, unattendedPolicyRowFirst)) {
+			t.Errorf("with the %s back and the entry removed: condition = %+v, want it to name only the other entries: %v", gone.kind, cond, others)
+		}
+		if cond := set(append(slices.Clone(others), first)...); (cond == nil) != (len(others) == 0) || (cond != nil && strings.Contains(cond.Message, unattendedPolicyRowFirst)) {
+			t.Errorf("with the %s back and the entry set again: condition = %+v, want it to name only the other entries: %v", gone.kind, cond, others)
 		}
 		if got := writes(unattendedPolicyRowFirst); !slices.Equal(got, want) {
-			t.Errorf("with the %s back: spec.writes = %v, want %v", gone.kind, got, want)
+			t.Errorf("with the %s back and the entry set again: spec.writes = %v, want %v", gone.kind, got, want)
 		}
 	}
-	// The entry written in between is in use now, with the account it states.
-	if got := writes(unattendedPolicyRowSecond); !slices.Equal(got, want) {
-		t.Errorf("with the policy back: spec.writes of the entry written in between = %v, want %v", got, want)
+	// The entry written in between is not in use, with the policy back and
+	// after later passes. It states an account that did not write it.
+	if got := writes(unattendedPolicyRowSecond); len(got) != 0 {
+		t.Errorf("with the policy back: spec.writes of the entry written in between = %v, want none", got)
+	}
+	if cond := pass(); cond == nil || !strings.Contains(cond.Message, unattendedPolicyRowSecond) {
+		t.Errorf("with the policy back: condition = %+v, want it to name the entry written in between", cond)
 	}
 	list := g.stored(t, unattendedPolicyAgent).Spec.Schedules.UnattendedWrites
-	if len(list) != 2 || list[1].SetBy != g.username(unattendedPolicyAdmin) {
+	if len(list) != 2 || list[0].SetBy != g.username(unattendedPolicyAdmin) || list[0].Name != unattendedPolicyRowSecond {
 		t.Errorf("the stored list = %+v, want the entry written in between with the account it states", list)
 	}
 }

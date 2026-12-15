@@ -1705,8 +1705,9 @@ Another, `kube-agents-unattended-writes`, is generated from
 create or update of a `PlatformAgent` that adds or changes an entry of
 `spec.schedules.unattendedWrites` whose `setBy` is not the requester's user
 name, and any change of that list by the web console's ServiceAccount. The
-operator uses the list only while this policy and its binding are in the
-cluster.
+operator uses an entry of the list only when it saw the entry arrive while this
+policy and its binding were in the cluster as they ship. After a change of the
+policy or of its binding, set each entry again.
 
 Another, `kube-agents-web-console-cr`, is generated from
 `k8s-operator/config/admission/web-console-cr-policy.yaml` and renders where the

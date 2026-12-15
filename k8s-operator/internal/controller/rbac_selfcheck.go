@@ -284,8 +284,8 @@ var requiredPermissions = []requiredPermission{
 	{Group: "admissionregistration.k8s.io", Resources: []string{"validatingadmissionpolicies"}, Verbs: []string{"get"}, Name: agentScheduleCreatorPolicyName},
 	{Group: "admissionregistration.k8s.io", Resources: []string{"validatingadmissionpolicybindings"}, Verbs: []string{"get"}, Name: agentScheduleCreatorPolicyName},
 	// The unattended writes admission policy and its binding, read by name
-	// before an entry of spec.schedules.unattendedWrites is used
-	// (unattendedWritesNotInUse).
+	// at each pass for the operator's record of
+	// spec.schedules.unattendedWrites (readUnattendedWritesPolicy).
 	{Group: "admissionregistration.k8s.io", Resources: []string{"validatingadmissionpolicies"}, Verbs: []string{"get"}, Name: unattendedWritesPolicyName},
 	{Group: "admissionregistration.k8s.io", Resources: []string{"validatingadmissionpolicybindings"}, Verbs: []string{"get"}, Name: unattendedWritesPolicyName},
 	{Group: "coordination.k8s.io", Resources: []string{"leases"}, Verbs: rbacReadVerbs},

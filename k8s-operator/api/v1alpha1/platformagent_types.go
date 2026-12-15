@@ -192,9 +192,13 @@ type PlatformAgentSchedulesSpec struct {
 	// copies nothing to a schedule's spec.writes. An entry that names no
 	// built-in, a job id in the Platform Agent's cron roster or a canary, or
 	// a family its built-in does not take, is reported on the
-	// PlatformAgent's BuiltinSchedules condition. The operator uses the list
-	// only while the admission policy that holds setBy
-	// (kube-agents-unattended-writes) and its binding are in the cluster.
+	// PlatformAgent's BuiltinSchedules condition. The operator uses an entry
+	// only when it saw the entry arrive while the admission policy that holds
+	// setBy (kube-agents-unattended-writes) and its binding were in the
+	// cluster with the spec that the operator ships. It keeps a record of
+	// each entry in status.unattendedWrites. An entry that it does not use is
+	// named on the BuiltinSchedules condition, and stays unused until it is
+	// removed and set again.
 	// +listType=map
 	// +listMapKey=name
 	// +kubebuilder:validation:MaxItems=64
@@ -234,6 +238,69 @@ type AgentScheduleUnattendedWrite struct {
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=512
 	SetBy string `json:"setBy"`
+}
+
+// UnattendedWriteMark says whether the operator uses an entry of
+// spec.schedules.unattendedWrites.
+// +kubebuilder:validation:Enum=checked;unchecked
+type UnattendedWriteMark string
+
+const (
+	// UnattendedWriteMarkChecked: the operator saw the entry arrive while the
+	// admission policy kube-agents-unattended-writes and its binding were in
+	// force. The operator uses the entry.
+	UnattendedWriteMarkChecked UnattendedWriteMark = "checked"
+	// UnattendedWriteMarkUnchecked: the operator did not see the entry arrive
+	// while the policy and its binding were in force. The operator does not
+	// use the entry. The mark stays until the entry is removed.
+	UnattendedWriteMarkUnchecked UnattendedWriteMark = "unchecked"
+)
+
+// UnattendedWritesStatus is the operator's record of
+// spec.schedules.unattendedWrites. Only the operator writes it.
+type UnattendedWritesStatus struct {
+	// Policy is the version of the ValidatingAdmissionPolicy
+	// kube-agents-unattended-writes that the operator read at the pass that
+	// wrote this record. It is empty when the policy or its binding was not
+	// in force at that pass.
+	// +optional
+	Policy *UnattendedWritesObjectVersion `json:"policy,omitempty"`
+	// Binding is the version of the ValidatingAdmissionPolicyBinding
+	// kube-agents-unattended-writes, as policy is for the policy.
+	// +optional
+	Binding *UnattendedWritesObjectVersion `json:"binding,omitempty"`
+	// Entries has one item for each entry of spec.schedules.unattendedWrites
+	// at that pass, also for an entry that the operator does not use.
+	// +listType=atomic
+	// +kubebuilder:validation:MaxItems=64
+	// +optional
+	Entries []UnattendedWriteEntryStatus `json:"entries,omitempty"`
+}
+
+// UnattendedWritesObjectVersion names one version of an object: two reads
+// with the same uid and the same generation read the same spec.
+type UnattendedWritesObjectVersion struct {
+	// UID is the object's metadata.uid.
+	// +kubebuilder:validation:MaxLength=128
+	UID string `json:"uid"`
+	// Generation is the object's metadata.generation.
+	Generation int64 `json:"generation"`
+}
+
+// UnattendedWriteEntryStatus is the operator's record of one entry of
+// spec.schedules.unattendedWrites.
+type UnattendedWriteEntryStatus struct {
+	// Digest is the SHA-256 of the whole entry, in hex, with its families as
+	// a set. An entry whose name, setBy or set of families changes has
+	// another digest, and is a new entry for the record.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=128
+	Digest string `json:"digest"`
+	// Mark is checked for an entry that the operator uses, and unchecked for
+	// an entry that it does not use. To use an unchecked entry, remove it,
+	// wait until the BuiltinSchedules condition does not name it, and set it
+	// again.
+	Mark UnattendedWriteMark `json:"mark"`
 }
 
 // AgentScheduleDestination is the chat channel one built-in AgentSchedule's

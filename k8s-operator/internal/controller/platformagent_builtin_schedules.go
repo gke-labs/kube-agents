@@ -458,7 +458,7 @@ const builtinSchedulesTerminatingRequeue = time.Minute
 // schedules (schedulesUnreadable): the condition then carries only what the PlatformAgent's own
 // spec shows, an override naming nothing, a destination not honoured and an unattended write
 // entry not honoured. Each row's spec.writes is what spec.schedules.unattendedWrites gives it at
-// this pass (unattendedWrites). It returns the BuiltinSchedules condition to write (nil: none),
+// this pass (unattendedWritesOfThisPass). It returns the BuiltinSchedules condition to write (nil: none),
 // and how soon to look again (zero: no need).
 func (r *PlatformAgentReconciler) reconcileBuiltinSchedules(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (condition *metav1.Condition, requeue time.Duration, err error) {
 	shippedRows := r.shippedBuiltinRows(agent)
@@ -467,10 +467,10 @@ func (r *PlatformAgentReconciler) reconcileBuiltinSchedules(ctx context.Context,
 	// every state, as an override naming nothing is.
 	_, destinations := scheduleDestinations(agent, shippedRows)
 	// What spec.schedules.unattendedWrites gives each row at this pass, and what it leaves out.
-	writes, unattended := unattendedWrites(agent, shippedRows, r.unattendedWritesNotInUse(ctx, agent))
-	if unattended.notInUse != "" {
-		// Nothing watches the admission policy: look again for it.
-		requeue = unattendedWritesPolicyRetry
+	// The operator's record of the list is kept at each pass, also with schedules unreadable.
+	writes, unattended, requeue, err := r.unattendedWritesOfThisPass(ctx, agent, shippedRows)
+	if err != nil {
+		return nil, 0, err
 	}
 	if r.schedulesUnreadable {
 		return unattended.onto(agent, builtinSchedulesCondition(agent, nil, nil, nil, shipped, destinations)), requeue, nil

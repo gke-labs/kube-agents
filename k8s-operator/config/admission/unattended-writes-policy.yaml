@@ -12,9 +12,11 @@
 # (docs/designs/unattended-write-permit.md; the list of its own is the security approver's answer
 # of 2026-12-14 on #6526). A field anyone can write says nothing,
 # so this policy holds setBy to the user name the API server authenticated for the write. The
-# operator uses the list only while this policy and its binding are in the cluster
-# (k8s-operator/internal/controller/platformagent_unattended_writes.go): it reads both by name at
-# each pass, and with one of them gone it uses no entry.
+# operator uses an entry only when it saw the entry arrive while this policy and its binding were
+# in force: the two are in the cluster, each with the spec of this file. It reads both by name at
+# each pass, compares their spec with its own copy of this file, and keeps a record of each entry
+# in the PlatformAgent's status.unattendedWrites
+# (k8s-operator/internal/controller/platformagent_unattended_writes_record.go).
 #
 # WHAT IT CHECKS, for a CREATE or an UPDATE of a PlatformAgent:
 #
@@ -37,13 +39,19 @@
 #      cluster.
 #
 # WHAT IT DOES NOT CHECK. A removal of an entry by any other requester passes: it gives nothing. An
-# entry stored while this policy was not in the cluster keeps the setBy it states, unchecked, and
-# the operator starts to use it once the policy and its binding are there: read the list before
-# turning the admission policies on. A first install can be such a time too: where the
-# PlatformAgent is created before this policy is enforced, an entry in the values of the install
-# is stored unchecked, so read the list after a first install. The API server's audit log has
-# the true writer of every entry. The operator reads that this policy and its binding exist, by name; it does not compare
-# their content with this file.
+# entry stored while this policy was not in the cluster keeps the setBy it states, unchecked. The
+# operator does not use that entry: an entry that it did not see arrive while this policy and its
+# binding were in force stays unused until it is removed and set again. That holds for an entry in
+# the values of a first install, for each entry after a rollback to a release without the record,
+# and for each entry after a change of this policy or of its binding. The PlatformAgent's
+# BuiltinSchedules condition names each entry that is not used. The API server's audit log has
+# the true writer of every entry.
+#
+# The file in k8s-operator/config/admission is also the operator's own copy: the operator embeds
+# it (unattended_writes_policy.go in that folder) and takes the policy and its binding as in force
+# only while the spec of each one in the cluster is the spec of that file. A change of a spec in
+# this file makes each entry unused on each install at the upgrade: the upgrade note of that
+# release (docs/upgrade-pending) tells the user to set each entry again.
 #
 # The status subresource is a separate resource and is not matched.
 #

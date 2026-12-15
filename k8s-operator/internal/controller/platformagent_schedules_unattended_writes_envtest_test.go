@@ -114,8 +114,8 @@ func platformAgentCRDBeforeTheList(t *testing.T) (release, older map[string]any)
 }
 
 // unattendedListRows is one row for each way the operator holds a built-in
-// off, and one that runs. Each takes the proposal family, so an entry is in
-// use where the admission policy is in the cluster.
+// off, and one that runs. Each takes the proposal family, so an entry that
+// the operator uses gives its built-in that family.
 func unattendedListRows() []builtinSchedule {
 	ceiling := []agentv1alpha1.AgentScheduleWriteFamily{agentv1alpha1.AgentScheduleWriteFamilyProposal}
 	rows := []builtinSchedule{
@@ -211,10 +211,11 @@ func requesterUsername(ctx context.Context, t *testing.T, c client.Client) strin
 }
 
 // unattendedListSuspends stores a PlatformAgent whose built-ins are held off
-// in each way the operator knows, with or without an entry of the list for
-// each built-in, runs the operator on it, and returns spec.suspend of each
-// built-in. With the list, it also holds that the entries are in use: each
-// built-in carries its families in spec.writes.
+// in each way the operator knows, runs the operator on it, with or without an
+// entry of the list for each built-in set after the operator's first pass,
+// and returns spec.suspend of each built-in. With the list, it also holds
+// that the entries are in use: each built-in carries its families in
+// spec.writes.
 func unattendedListSuspends(ctx context.Context, t *testing.T, c client.Client, scheme *runtime.Scheme, namespace string, suspendAll, withList bool) map[string]bool {
 	t.Helper()
 	rows := unattendedListRows()
@@ -226,14 +227,24 @@ func unattendedListSuspends(ctx context.Context, t *testing.T, c client.Client, 
 		SuspendAll: suspendAll,
 		Overrides:  []agentv1alpha1.AgentScheduleOverride{{Name: unattendedRowOverrideOff, Suspend: true}},
 	}
-	if withList {
-		schedules.UnattendedWrites = unattendedListEntries(requesterUsername(ctx, t, c), names...)
-	}
 	mustCreate(ctx, t, c, unattendedListPlatformAgent(namespace, unattendedListAgent, true, schedules))
 	key := types.NamespacedName{Namespace: namespace, Name: unattendedListAgent}
 	r := unattendedListReconciler(c, scheme, rows)
 
 	builtinPass(ctx, t, r, key)
+	if withList {
+		// The operator uses an entry only when it saw the entry arrive, so the
+		// list is set after the operator's first pass.
+		stored := &agentv1alpha1.PlatformAgent{}
+		if err := c.Get(ctx, key, stored); err != nil {
+			t.Fatal(err)
+		}
+		stored.Spec.Schedules.UnattendedWrites = unattendedListEntries(requesterUsername(ctx, t, c), names...)
+		if err := c.Update(ctx, stored); err != nil {
+			t.Fatalf("%s: setting the list: %v", namespace, err)
+		}
+		builtinPass(ctx, t, r, key)
+	}
 	// Someone suspends one built-in directly, after the operator rendered it.
 	direct := &agentv1alpha1.AgentSchedule{}
 	if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: unattendedRowDirectEdit}, direct); err != nil {
@@ -286,7 +297,8 @@ func unattendedListSuspends(ctx context.Context, t *testing.T, c client.Client, 
 }
 
 // TestTheUnattendedWritesListChangesNoSuspendEnvtest: with the admission
-// policy in the cluster and each entry in use, each built-in that its row, a
+// policy in the cluster and each entry set after the operator's first pass,
+// so that it is in use, each built-in that its row, a
 // direct edit, an override, suspendAll or the run-now-only rule holds off
 // stays off, with and without an entry for it in the list, and the list stays
 // stored under the operator's whole reconcile.

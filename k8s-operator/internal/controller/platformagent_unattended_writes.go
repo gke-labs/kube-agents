@@ -17,17 +17,12 @@ limitations under the License.
 package controller
 
 import (
-	"context"
 	"fmt"
 	"slices"
 	"strings"
 	"time"
 
-	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
@@ -42,13 +37,18 @@ import (
 // It reports the rest on the BuiltinSchedules condition. The list never sets
 // spec.suspend: overrideFor and desiredBuiltinSpec's switch do not read it.
 //
-// The operator uses the list only while the admission policy that holds an
-// entry's setBy to the requester's user name, and its binding, are in the
-// cluster (config/admission/unattended-writes-policy.yaml). It reads both by
-// name at each pass that has an entry, and keeps no record: with one of them
-// gone it copies nothing and, in a pass that can write the schedules, takes an
-// earlier copy out of spec.writes; with both back it uses each entry as it is
-// stored. It reads that the two objects are there, not what is in them.
+// The operator uses an entry only when it saw the entry arrive while the
+// admission policy that holds an entry's setBy to the requester's user name,
+// and its binding, were in force (config/admission/unattended-writes-policy.yaml).
+// In force: the two objects are in the cluster, and the spec of each one is
+// the spec of that file (platformagent_unattended_writes_policy.go). The
+// operator keeps a record of each entry in status.unattendedWrites
+// (platformagent_unattended_writes_record.go). It reads the PlatformAgent, the
+// policy and the binding at each pass, also with an empty list, and it uses
+// the entries that the record marks checked. Each other entry gives nothing:
+// in a pass that can write the schedules, an earlier copy goes out of
+// spec.writes. An entry that is not used stays so until it is removed and
+// set again.
 const (
 	// unattendedWritesPolicyName names the admission policy and its binding.
 	unattendedWritesPolicyName = "kube-agents-unattended-writes"
@@ -57,16 +57,17 @@ const (
 	unattendedWriteFamilyFormat = "%s (%s)"
 	// builtinSchedulesReasonUnattendedWriteNotHonoured: an entry of
 	// spec.schedules.unattendedWrites, or one of its families, is not copied
-	// to the schedule's spec.writes, or the list is not in use.
+	// to the schedule's spec.writes, or the operator does not use the entry.
 	builtinSchedulesReasonUnattendedWriteNotHonoured = "UnattendedWriteNotHonoured"
-	// unattendedWritesPolicyRetry is how soon a PlatformAgent whose list is
-	// not in use is looked at again: nothing watches the admission policy, and
-	// Helm may apply it after the operator rolls.
+	// unattendedWritesPolicyRetry is how soon a PlatformAgent with an entry
+	// is looked at again while the operator does not read the admission policy
+	// and its binding in force: nothing watches the two, and Helm may apply
+	// them after the operator rolls.
 	unattendedWritesPolicyRetry = 2 * time.Minute
 )
 
 // `get` on the unattended writes admission policy and its binding, by name:
-// the read of unattendedWritesNotInUse. No list, watch or write.
+// the read of readUnattendedWritesPolicy. No list, watch or write.
 // +kubebuilder:rbac:groups=admissionregistration.k8s.io,resources=validatingadmissionpolicies;validatingadmissionpolicybindings,resourceNames=kube-agents-unattended-writes,verbs=get
 
 // unattendedWriteProblems is what the BuiltinSchedules condition reports
@@ -82,22 +83,28 @@ type unattendedWriteProblems struct {
 	canary []string
 	// cut is "<name> (<family>)" for a family above the ceiling of its row.
 	cut []string
-	// notInUse is why the operator uses no entry at this pass, or "": the
-	// admission policy or its binding is not in the cluster, or a read of
-	// one failed.
-	notInUse string
+	// unused is each entry that the operator does not use at this pass, with
+	// the reason (nextUnattendedWritesRecord).
+	unused []unattendedWriteUnused
+	// policy is why the pass did not read the admission policy and its
+	// binding in force, or "".
+	policy string
+	// notStored is the error of the status write of the operator's record,
+	// or "". A pass that did not store its record uses no entry.
+	notStored string
 }
 
 // any reports whether there is anything to say.
 func (p unattendedWriteProblems) any() bool {
-	return len(p.unknown)+len(p.roster)+len(p.canary)+len(p.cut) > 0 || p.notInUse != ""
+	return len(p.unknown)+len(p.roster)+len(p.canary)+len(p.cut)+len(p.unused) > 0 || p.notStored != ""
 }
 
 // message is the condition's text for the problems.
 func (p unattendedWriteProblems) message() string {
-	if p.notInUse != "" {
-		return "spec.schedules.unattendedWrites is not in use, and the operator copies no family to a schedule's spec.writes: " + p.notInUse
+	if p.notStored != "" {
+		return fmt.Sprintf(unattendedWritesRecordNotStoredFormat, p.notStored)
 	}
+	unused := unattendedWritesUnusedMessage(p.unused, p.policy)
 	var parts []string
 	say := func(names []string, what string) {
 		if len(names) > 0 {
@@ -109,9 +116,13 @@ func (p unattendedWriteProblems) message() string {
 	say(p.canary, "unattended write entr(ies) naming a canary, which takes no write family")
 	say(p.cut, "write famil(ies) above the ceiling of the schedule's row")
 	if len(parts) == 0 {
-		return ""
+		return unused
 	}
-	return strings.Join(parts, "; ") + ". An entry or a family named here is not copied to the schedule's spec.writes"
+	cut := strings.Join(parts, "; ") + ". An entry or a family named here is not copied to the schedule's spec.writes"
+	if unused == "" {
+		return cut
+	}
+	return cut + "; " + unused
 }
 
 // onto adds the problems to the BuiltinSchedules condition of the pass (nil:
@@ -142,20 +153,15 @@ func unattendedWriteEntries(agent *agentv1alpha1.PlatformAgent) []agentv1alpha1.
 	return agent.Spec.Schedules.UnattendedWrites
 }
 
-// unattendedWrites is what the operator copies to spec.writes for
-// spec.schedules.unattendedWrites, schedule name to families, and what it
-// leaves out. shipped is the built-in table as it renders with schedules on,
-// as for scheduleDestinations. notInUse is unattendedWritesNotInUse's: when
-// it says why, no entry is used. A schedule with no family left is not in the
-// result.
-func unattendedWrites(agent *agentv1alpha1.PlatformAgent, shipped []builtinSchedule, notInUse string) (map[string][]agentv1alpha1.AgentScheduleWriteFamily, unattendedWriteProblems) {
+// unattendedWrites is what the operator copies to spec.writes for entries,
+// schedule name to families, and what it leaves out. entries is the entries
+// of spec.schedules.unattendedWrites that the operator uses at this pass
+// (unattendedWritesOfThisPass). shipped is the built-in table as it renders
+// with schedules on, as for scheduleDestinations. A schedule with no family
+// left is not in the result.
+func unattendedWrites(entries []agentv1alpha1.AgentScheduleUnattendedWrite, shipped []builtinSchedule) (map[string][]agentv1alpha1.AgentScheduleWriteFamily, unattendedWriteProblems) {
 	var problems unattendedWriteProblems
-	entries := unattendedWriteEntries(agent)
 	if len(entries) == 0 {
-		return nil, problems
-	}
-	if notInUse != "" {
-		problems.notInUse = notInUse
 		return nil, problems
 	}
 	rows := map[string]builtinSchedule{}
@@ -204,36 +210,4 @@ func rowsWithUnattendedWrites(rows []builtinSchedule, writes map[string][]agentv
 		out = append(out, row)
 	}
 	return out
-}
-
-// unattendedWritesNotInUse says why the operator uses no entry of
-// spec.schedules.unattendedWrites at this pass, or "" when it uses them: the
-// admission policy that holds setBy and its binding are both in the cluster.
-// It reads the two by name, uncached, and only for a PlatformAgent that has
-// an entry. Gone (NotFound), unreadable for want of the grant (Forbidden) and
-// any other failed read all mean no entry is used: an entry gives nothing
-// while the operator cannot see the policy.
-func (r *PlatformAgentReconciler) unattendedWritesNotInUse(ctx context.Context, agent *agentv1alpha1.PlatformAgent) string {
-	if len(unattendedWriteEntries(agent)) == 0 {
-		return ""
-	}
-	for _, object := range []struct {
-		kind string
-		into client.Object
-	}{
-		{"ValidatingAdmissionPolicy", &admissionregistrationv1.ValidatingAdmissionPolicy{}},
-		{"ValidatingAdmissionPolicyBinding", &admissionregistrationv1.ValidatingAdmissionPolicyBinding{}},
-	} {
-		err := r.a2aReader().Get(ctx, types.NamespacedName{Name: unattendedWritesPolicyName}, object.into)
-		switch {
-		case err == nil:
-		case apierrors.IsNotFound(err):
-			return fmt.Sprintf("the %s %s is not in the cluster", object.kind, unattendedWritesPolicyName)
-		case apierrors.IsForbidden(err):
-			return fmt.Sprintf("the operator can't read the %s %s (its role lacks the get grant)", object.kind, unattendedWritesPolicyName)
-		default:
-			return fmt.Sprintf("the read of the %s %s failed: %v", object.kind, unattendedWritesPolicyName, err)
-		}
-	}
-	return ""
 }

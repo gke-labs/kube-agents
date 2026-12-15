@@ -7349,9 +7349,13 @@ spec:
                         copies nothing to a schedule's spec.writes. An entry that names no
                         built-in, a job id in the Platform Agent's cron roster or a canary, or
                         a family its built-in does not take, is reported on the
-                        PlatformAgent's BuiltinSchedules condition. The operator uses the list
-                        only while the admission policy that holds setBy
-                        (kube-agents-unattended-writes) and its binding are in the cluster.
+                        PlatformAgent's BuiltinSchedules condition. The operator uses an entry
+                        only when it saw the entry arrive while the admission policy that holds
+                        setBy (kube-agents-unattended-writes) and its binding were in the
+                        cluster with the spec that the operator ships. It keeps a record of
+                        each entry in status.unattendedWrites. An entry that it does not use is
+                        named on the BuiltinSchedules condition, and stays unused until it is
+                        removed and set again.
                       items:
                         description: |-
                           AgentScheduleUnattendedWrite opts one built-in AgentSchedule into write
@@ -8715,6 +8719,85 @@ spec:
                         exports nothing; Default still means the GKE managed collector, and is what an
                         install gets when discovery is switched off or could not complete.
                       type: string
+                  type: object
+                unattendedWrites:
+                  description: |-
+                    UnattendedWrites is the operator's record of
+                    spec.schedules.unattendedWrites: the version of the admission policy
+                    kube-agents-unattended-writes and of its binding that the operator
+                    read, and a mark for each entry of the list. The operator uses an entry
+                    only when its mark is checked. Only the operator writes this field.
+                  properties:
+                    binding:
+                      description: |-
+                        Binding is the version of the ValidatingAdmissionPolicyBinding
+                        kube-agents-unattended-writes, as policy is for the policy.
+                      properties:
+                        generation:
+                          description: Generation is the object's metadata.generation.
+                          format: int64
+                          type: integer
+                        uid:
+                          description: UID is the object's metadata.uid.
+                          maxLength: 128
+                          type: string
+                      required:
+                        - generation
+                        - uid
+                      type: object
+                    entries:
+                      description: |-
+                        Entries has one item for each entry of spec.schedules.unattendedWrites
+                        at that pass, also for an entry that the operator does not use.
+                      items:
+                        description: |-
+                          UnattendedWriteEntryStatus is the operator's record of one entry of
+                          spec.schedules.unattendedWrites.
+                        properties:
+                          digest:
+                            description: |-
+                              Digest is the SHA-256 of the whole entry, in hex, with its families as
+                              a set. An entry whose name, setBy or set of families changes has
+                              another digest, and is a new entry for the record.
+                            maxLength: 128
+                            minLength: 1
+                            type: string
+                          mark:
+                            description: |-
+                              Mark is checked for an entry that the operator uses, and unchecked for
+                              an entry that it does not use. To use an unchecked entry, remove it,
+                              wait until the BuiltinSchedules condition does not name it, and set it
+                              again.
+                            enum:
+                              - checked
+                              - unchecked
+                            type: string
+                        required:
+                          - digest
+                          - mark
+                        type: object
+                      maxItems: 64
+                      type: array
+                      x-kubernetes-list-type: atomic
+                    policy:
+                      description: |-
+                        Policy is the version of the ValidatingAdmissionPolicy
+                        kube-agents-unattended-writes that the operator read at the pass that
+                        wrote this record. It is empty when the policy or its binding was not
+                        in force at that pass.
+                      properties:
+                        generation:
+                          description: Generation is the object's metadata.generation.
+                          format: int64
+                          type: integer
+                        uid:
+                          description: UID is the object's metadata.uid.
+                          maxLength: 128
+                          type: string
+                      required:
+                        - generation
+                        - uid
+                      type: object
                   type: object
                 universeDomainSource:
                   description: |-

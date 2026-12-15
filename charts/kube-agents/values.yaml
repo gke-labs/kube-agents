@@ -37,8 +37,8 @@
 # clusterroles.
 # And templates/unattended-writes-admission-policy.yaml: a new or changed entry of the
 # PlatformAgent's spec.schedules.unattendedWrites carries the requester's user name in
-# setBy, and the web console changes no entry. The operator uses that list only while
-# this policy is in the cluster.
+# setBy, and the web console changes no entry. The operator uses an entry of that list
+# only when it saw the entry arrive while this policy was in the cluster as it ships.
 #
 # What the policies do and do not enforce is in the header of
 # templates/agent-rbac-admission-policy.yaml. Read it before relying on them:

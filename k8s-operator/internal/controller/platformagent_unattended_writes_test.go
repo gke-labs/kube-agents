@@ -30,6 +30,7 @@ import (
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -48,6 +49,8 @@ const (
 	// A job id of the image's cron roster that is no row of the test table.
 	unattendedRosterJob       = "stall-watch"
 	unattendedTestEventBuffer = 16
+	// The kind of the pass's own read of the PlatformAgent.
+	unattendedPlatformAgentKind = "PlatformAgent"
 )
 
 // unattendedPolicyKinds are the two objects the operator reads by name.
@@ -80,11 +83,39 @@ func unattendedTestAgent(entries ...agentv1alpha1.AgentScheduleUnattendedWrite) 
 	return agent
 }
 
-// unattendedPolicyObjects is the admission policy and its binding, as the
-// operator reads them: by name.
-func unattendedPolicyObjects() (*admissionregistrationv1.ValidatingAdmissionPolicy, *admissionregistrationv1.ValidatingAdmissionPolicyBinding) {
-	return &admissionregistrationv1.ValidatingAdmissionPolicy{ObjectMeta: metav1.ObjectMeta{Name: unattendedWritesPolicyName}},
-		&admissionregistrationv1.ValidatingAdmissionPolicyBinding{ObjectMeta: metav1.ObjectMeta{Name: unattendedWritesPolicyName}}
+// unattendedPolicyObjects is the admission policy and its binding of the
+// shipped file, as the operator reads them: by name, each with a uid and a
+// generation, which a fake client does not give.
+func unattendedPolicyObjects(t *testing.T) (*admissionregistrationv1.ValidatingAdmissionPolicy, *admissionregistrationv1.ValidatingAdmissionPolicyBinding) {
+	t.Helper()
+	policy, binding := loadAdmissionPolicyFile(t, unattendedWritesPolicyFile)
+	policy.UID, policy.Generation = "policy-uid", 1
+	binding.UID, binding.Generation = "binding-uid", 1
+	return &policy, &binding
+}
+
+// unattendedSetList stores entries as the list of the rig's PlatformAgent.
+func unattendedSetList(t *testing.T, g *builtinRig, entries ...agentv1alpha1.AgentScheduleUnattendedWrite) {
+	t.Helper()
+	ctx := context.Background()
+	agent := &agentv1alpha1.PlatformAgent{}
+	if err := g.c.Get(ctx, client.ObjectKeyFromObject(g.agent), agent); err != nil {
+		t.Fatal(err)
+	}
+	agent.Spec.Schedules = &agentv1alpha1.PlatformAgentSchedulesSpec{UnattendedWrites: entries}
+	if err := g.c.Update(ctx, agent); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// unattendedStoredRecord is the operator's record on the rig's PlatformAgent.
+func unattendedStoredRecord(t *testing.T, g *builtinRig) *agentv1alpha1.UnattendedWritesStatus {
+	t.Helper()
+	agent := &agentv1alpha1.PlatformAgent{}
+	if err := g.c.Get(context.Background(), client.ObjectKeyFromObject(g.agent), agent); err != nil {
+		t.Fatal(err)
+	}
+	return agent.Status.UnattendedWrites
 }
 
 // An entry is cut to the ceiling of its row: a family the row names is kept,
@@ -97,7 +128,7 @@ func TestAnUnattendedWriteEntryIsCutToTheCeilingOfItsRow(t *testing.T) {
 		unattendedEntry(unattendedRosterJob, agentv1alpha1.AgentScheduleWriteFamilyProposal),
 		unattendedEntry("no-such-schedule", agentv1alpha1.AgentScheduleWriteFamilyProposal),
 	)
-	writes, problems := unattendedWrites(agent, unattendedTestRows(), "")
+	writes, problems := unattendedWrites(unattendedWriteEntries(agent), unattendedTestRows())
 	if want := map[string][]agentv1alpha1.AgentScheduleWriteFamily{unattendedRowCeiling: unattendedProposal()}; !reflect.DeepEqual(writes, want) {
 		t.Errorf("writes = %v, want %v", writes, want)
 	}
@@ -125,13 +156,13 @@ func TestAnEntryWithNoFamilyOptsIntoNothing(t *testing.T) {
 		"no list":   builtinTestAgent(),
 		"no family": unattendedTestAgent(unattendedEntry(unattendedRowCeiling)),
 	} {
-		writes, problems := unattendedWrites(agent, unattendedTestRows(), "")
+		writes, problems := unattendedWrites(unattendedWriteEntries(agent), unattendedTestRows())
 		if len(writes) != 0 || problems.any() {
 			t.Errorf("%s: writes = %v, problems = %+v, want none", name, writes, problems)
 		}
 	}
-	// With no entry, a reason the list is not in use is not a problem either.
-	if _, problems := unattendedWrites(builtinTestAgent(), unattendedTestRows(), "the policy is gone"); problems.any() {
+	// With no entry, a policy that is not in force is not a problem either.
+	if problems := (unattendedWriteProblems{policy: "the policy is gone"}); problems.any() || problems.message() != "" {
 		t.Errorf("no list, policy gone: problems = %+v, want none", problems)
 	}
 }
@@ -151,36 +182,45 @@ func TestNoShippedRowTakesAWriteFamily(t *testing.T) {
 		}
 		entries = append(entries, unattendedEntry(row.Name, agentv1alpha1.AgentScheduleWriteFamilyProposal))
 	}
-	if writes, _ := unattendedWrites(unattendedTestAgent(entries...), rows, ""); len(writes) != 0 {
+	if writes, _ := unattendedWrites(entries, rows); len(writes) != 0 {
 		t.Errorf("an entry for each shipped row gives %v, want nothing", writes)
 	}
 }
 
-// The operator copies an entry to spec.writes only while the admission policy
-// and its binding are both in the cluster. With one of them gone it takes the
-// copy out and says so; with both back the copy is back. spec.suspend is the
-// same in each state.
-func TestTheListIsInUseOnlyWhileThePolicyAndItsBindingAreThere(t *testing.T) {
-	ctx := context.Background()
-	agent := unattendedTestAgent(unattendedEntry(unattendedRowCeiling, agentv1alpha1.AgentScheduleWriteFamilyProposal))
-	policy, binding := unattendedPolicyObjects()
-	g := newBuiltinRig(t, agent, unattendedTestRows(), policy, binding)
-	writes := func() []agentv1alpha1.AgentScheduleWriteFamily {
-		t.Helper()
-		sched, ok := g.get(t, unattendedRowCeiling)
-		if !ok {
-			t.Fatalf("%s is not rendered", unattendedRowCeiling)
-		}
-		if sched.Spec.Suspend {
-			t.Errorf("%s is suspended; the list sets no spec.suspend", unattendedRowCeiling)
-		}
-		return sched.Spec.Writes
+// unattendedWritesOf is spec.writes of the rig's schedule name. The list sets
+// no spec.suspend.
+func unattendedWritesOf(t *testing.T, g *builtinRig, name string) []agentv1alpha1.AgentScheduleWriteFamily {
+	t.Helper()
+	sched, ok := g.get(t, name)
+	if !ok {
+		t.Fatalf("%s is not rendered", name)
 	}
+	if sched.Spec.Suspend {
+		t.Errorf("%s is suspended; the list sets no spec.suspend", name)
+	}
+	return sched.Spec.Writes
+}
 
+// The operator copies an entry to spec.writes only when the entry arrived
+// while the admission policy and its binding were both in the cluster. With
+// one of them gone it takes the copy out and says so. With both back the
+// entry stays unused, and the condition names it, until it is removed and set
+// again. spec.suspend is the same in each state.
+func TestAnEntryIsInUseOnlyWhenItArrivedWhileThePolicyAndItsBindingAreThere(t *testing.T) {
+	ctx := context.Background()
+	policy, binding := unattendedPolicyObjects(t)
+	g := newBuiltinRig(t, unattendedTestAgent(), unattendedTestRows(), policy, binding)
+	entry := unattendedEntry(unattendedRowCeiling, agentv1alpha1.AgentScheduleWriteFamilyProposal)
+
+	// The operator sees the policy and its binding first, then the entry.
+	if cond, requeue := g.pass(t); cond != nil || requeue != 0 {
+		t.Fatalf("both in the cluster, no entry: condition = %+v, requeue = %v, want none", cond, requeue)
+	}
+	unattendedSetList(t, g, entry)
 	if cond, requeue := g.pass(t); cond != nil || requeue != 0 {
 		t.Fatalf("both in the cluster: condition = %+v, requeue = %v, want none", cond, requeue)
 	}
-	if got := writes(); !slices.Equal(got, unattendedProposal()) {
+	if got := unattendedWritesOf(t, g, unattendedRowCeiling); !slices.Equal(got, unattendedProposal()) {
 		t.Fatalf("both in the cluster: spec.writes = %v, want %v", got, unattendedProposal())
 	}
 	if sched, _ := g.get(t, unattendedRowNone); len(sched.Spec.Writes) != 0 {
@@ -196,42 +236,62 @@ func TestTheListIsInUseOnlyWhileThePolicyAndItsBindingAreThere(t *testing.T) {
 		}
 		cond, requeue := g.pass(t)
 		if cond == nil || cond.Reason != builtinSchedulesReasonUnattendedWriteNotHonoured ||
-			!strings.Contains(cond.Message, "not in use") || !strings.Contains(cond.Message, gone.kind) {
-			t.Errorf("without the %s: condition = %+v, want %s naming it", gone.kind, cond, builtinSchedulesReasonUnattendedWriteNotHonoured)
+			!strings.Contains(cond.Message, gone.kind+" ") || !strings.Contains(cond.Message, "not in the cluster") || !strings.Contains(cond.Message, entry.Name) {
+			t.Errorf("without the %s: condition = %+v, want %s naming it and the entry", gone.kind, cond, builtinSchedulesReasonUnattendedWriteNotHonoured)
 		}
 		if requeue != unattendedWritesPolicyRetry {
 			t.Errorf("without the %s: requeue = %v, want %v", gone.kind, requeue, unattendedWritesPolicyRetry)
 		}
-		if got := writes(); len(got) != 0 {
+		if got := unattendedWritesOf(t, g, unattendedRowCeiling); len(got) != 0 {
 			t.Errorf("without the %s: spec.writes = %v, want the earlier copy taken out", gone.kind, got)
 		}
+		// The object made again is another object.
 		gone.object.SetResourceVersion("")
+		gone.object.SetUID(gone.object.GetUID() + "-again")
 		if err := g.c.Create(ctx, gone.object); err != nil {
 			t.Fatal(err)
 		}
-		if cond, _ := g.pass(t); cond != nil {
-			t.Errorf("with the %s back: condition = %+v, want none", gone.kind, cond)
+		cond, requeue = g.pass(t)
+		if cond == nil || cond.Reason != builtinSchedulesReasonUnattendedWriteNotHonoured ||
+			!strings.Contains(cond.Message, entry.Name+": "+unattendedWritesUnusedBeforeInForceText) || !strings.Contains(cond.Message, "set it again") {
+			t.Errorf("with the %s back: condition = %+v, want the entry named as not used, with what to do", gone.kind, cond)
 		}
-		if got := writes(); !slices.Equal(got, unattendedProposal()) {
-			t.Errorf("with the %s back: spec.writes = %v, want %v", gone.kind, got, unattendedProposal())
+		if requeue != 0 {
+			t.Errorf("with the %s back: requeue = %v, want none", gone.kind, requeue)
+		}
+		if got := unattendedWritesOf(t, g, unattendedRowCeiling); len(got) != 0 {
+			t.Errorf("with the %s back: spec.writes = %v, want no copy: the entry was there before", gone.kind, got)
+		}
+		// Removed, one pass, and set again: the entry arrives with both there.
+		unattendedSetList(t, g)
+		if cond, _ := g.pass(t); cond != nil {
+			t.Errorf("with the %s back and the entry removed: condition = %+v, want none", gone.kind, cond)
+		}
+		unattendedSetList(t, g, entry)
+		if cond, _ := g.pass(t); cond != nil {
+			t.Errorf("with the %s back and the entry set again: condition = %+v, want none", gone.kind, cond)
+		}
+		if got := unattendedWritesOf(t, g, unattendedRowCeiling); !slices.Equal(got, unattendedProposal()) {
+			t.Errorf("with the %s back and the entry set again: spec.writes = %v, want %v", gone.kind, got, unattendedProposal())
 		}
 	}
 }
 
 // newUnattendedRigWithPolicyRead is newBuiltinRig whose client calls read,
-// with the kind, before each read of the admission policy or of its binding,
-// and fails that read with the error read returns.
+// with the kind, before each read of the PlatformAgent, of the admission
+// policy or of its binding, and fails that read with the error read returns.
 func newUnattendedRigWithPolicyRead(t *testing.T, agent *agentv1alpha1.PlatformAgent, rows []builtinSchedule, read func(kind string) error, objs ...client.Object) *builtinRig {
 	t.Helper()
 	base := []client.Object{agent, &agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Name: rows[0].Spec.ProfileRef.Name, Namespace: agent.Namespace}}}
 	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(append(base, objs...)...).
+		WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
 		WithInterceptorFuncs(interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 			kind := ""
-			switch obj.(type) {
-			case *admissionregistrationv1.ValidatingAdmissionPolicy:
-				kind = "ValidatingAdmissionPolicy"
-			case *admissionregistrationv1.ValidatingAdmissionPolicyBinding:
-				kind = "ValidatingAdmissionPolicyBinding"
+			switch object := obj.(type) {
+			case *agentv1alpha1.PlatformAgent:
+				kind = unattendedPlatformAgentKind
+			case *unstructured.Unstructured:
+				kind = object.GetKind()
 			}
 			if kind != "" {
 				if err := read(kind); err != nil {
@@ -246,33 +306,59 @@ func newUnattendedRigWithPolicyRead(t *testing.T, agent *agentv1alpha1.PlatformA
 	return &builtinRig{c: c, r: r, agent: agent, rec: rec}
 }
 
-// A PlatformAgent with no entry makes no read of the policy: an install that
-// lacks it, as every install before this list, gets no condition for it. One
-// with an entry reads the policy and its binding, one time each.
-func TestAPlatformAgentWithNoEntryMakesNoReadOfThePolicy(t *testing.T) {
-	reads := 0
-	count := func(string) error { reads++; return nil }
-	policy, binding := unattendedPolicyObjects()
-	g := newUnattendedRigWithPolicyRead(t, builtinTestAgent(), unattendedTestRows(), count, policy, binding)
+// Each pass reads the PlatformAgent, then the policy, then its binding, one
+// time each, also for a PlatformAgent with no entry. An install that lacks
+// the policy and has no entry gets no condition for it, and no record.
+func TestEachPassReadsThePlatformAgentThenThePolicyThenItsBinding(t *testing.T) {
+	var reads []string
+	note := func(kind string) error { reads = append(reads, kind); return nil }
+	want := append([]string{unattendedPlatformAgentKind}, unattendedPolicyKinds...)
+
+	g := newUnattendedRigWithPolicyRead(t, builtinTestAgent(), unattendedTestRows(), note)
+	if cond, requeue := g.pass(t); cond != nil || requeue != 0 {
+		t.Errorf("no entry and no policy: condition = %+v, requeue = %v, want none", cond, requeue)
+	}
+	// The policy is not in the cluster, so the pass does not read the binding.
+	if absent := want[:len(want)-1]; !slices.Equal(reads, absent) {
+		t.Errorf("no entry and no policy: the reads are %v, want %v", reads, absent)
+	}
+	if record := unattendedStoredRecord(t, g); record != nil {
+		t.Errorf("no entry and no policy: the record = %+v, want none", record)
+	}
+
+	reads = nil
+	policy, binding := unattendedPolicyObjects(t)
+	g = newUnattendedRigWithPolicyRead(t, builtinTestAgent(), unattendedTestRows(), note, policy, binding)
 	if cond, requeue := g.pass(t); cond != nil || requeue != 0 {
 		t.Errorf("no entry: condition = %+v, requeue = %v, want none", cond, requeue)
 	}
-	if reads != 0 {
-		t.Errorf("no entry: %d reads of the policy and its binding, want 0", reads)
+	if !slices.Equal(reads, want) {
+		t.Errorf("no entry: the reads are %v, want %v", reads, want)
 	}
-	policy, binding = unattendedPolicyObjects()
+	record := unattendedStoredRecord(t, g)
+	if record == nil || record.Policy == nil || record.Binding == nil || len(record.Entries) != 0 {
+		t.Fatalf("no entry: the record = %+v, want the two versions and no item", record)
+	}
+	if got, want := *record.Policy, (agentv1alpha1.UnattendedWritesObjectVersion{UID: string(policy.UID), Generation: policy.Generation}); got != want {
+		t.Errorf("no entry: the record's policy version = %+v, want %+v", got, want)
+	}
+
+	reads = nil
+	policy, binding = unattendedPolicyObjects(t)
 	withEntry := unattendedTestAgent(unattendedEntry(unattendedRowCeiling, agentv1alpha1.AgentScheduleWriteFamilyProposal))
-	g = newUnattendedRigWithPolicyRead(t, withEntry, unattendedTestRows(), count, policy, binding)
+	g = newUnattendedRigWithPolicyRead(t, withEntry, unattendedTestRows(), note, policy, binding)
 	g.pass(t)
-	if reads != len(unattendedPolicyKinds) {
-		t.Errorf("an entry: %d reads of the policy and its binding, want %d", reads, len(unattendedPolicyKinds))
+	if !slices.Equal(reads, want) {
+		t.Errorf("an entry: the reads are %v, want %v", reads, want)
 	}
 }
 
 // A read of the policy or of its binding that the API server refuses, or that
-// fails in another way, means no entry is used, as a missing object does: the
-// copy is taken out, the condition says which read, and the pass looks again.
-func TestAReadOfThePolicyThatFailsMeansNoEntryIsUsed(t *testing.T) {
+// fails in another way, shows nothing of the two: at that pass no entry is
+// used, the copy is taken out, the condition says which read, the record
+// stays as it is, and the pass looks again. The next pass with two good reads
+// uses the entry again: its mark is still checked.
+func TestAReadOfThePolicyThatFailsMeansNoEntryIsUsedAtThatPass(t *testing.T) {
 	failures := map[string]error{
 		"refused": apierrors.NewForbidden(schema.GroupResource{Group: admissionregistrationv1.GroupName, Resource: "validatingadmissionpolicies"}, unattendedWritesPolicyName, errors.New("no get grant")),
 		"failed":  apierrors.NewServiceUnavailable("the API server is busy"),
@@ -286,28 +372,130 @@ func TestAReadOfThePolicyThatFailsMeansNoEntryIsUsed(t *testing.T) {
 				}
 				return nil
 			}
-			agent := unattendedTestAgent(unattendedEntry(unattendedRowCeiling, agentv1alpha1.AgentScheduleWriteFamilyProposal))
-			policy, binding := unattendedPolicyObjects()
-			g := newUnattendedRigWithPolicyRead(t, agent, unattendedTestRows(), read, policy, binding)
+			entry := unattendedEntry(unattendedRowCeiling, agentv1alpha1.AgentScheduleWriteFamilyProposal)
+			policy, binding := unattendedPolicyObjects(t)
+			g := newUnattendedRigWithPolicyRead(t, unattendedTestAgent(), unattendedTestRows(), read, policy, binding)
+			g.pass(t)
+			unattendedSetList(t, g, entry)
 			if cond, _ := g.pass(t); cond != nil {
 				t.Fatalf("%s, %s: before the failure: condition = %+v, want none", name, kind, cond)
 			}
-			if sched, _ := g.get(t, unattendedRowCeiling); !slices.Equal(sched.Spec.Writes, unattendedProposal()) {
-				t.Fatalf("%s, %s: before the failure: spec.writes = %v, want %v", name, kind, sched.Spec.Writes, unattendedProposal())
+			if got := unattendedWritesOf(t, g, unattendedRowCeiling); !slices.Equal(got, unattendedProposal()) {
+				t.Fatalf("%s, %s: before the failure: spec.writes = %v, want %v", name, kind, got, unattendedProposal())
 			}
+			before := unattendedStoredRecord(t, g)
+
 			failing = true
 			cond, requeue := g.pass(t)
 			if cond == nil || cond.Reason != builtinSchedulesReasonUnattendedWriteNotHonoured ||
-				!strings.Contains(cond.Message, "not in use") || !strings.Contains(cond.Message, kind+" ") {
-				t.Errorf("%s, %s: condition = %+v, want %s naming the read", name, kind, cond, builtinSchedulesReasonUnattendedWriteNotHonoured)
+				!strings.Contains(cond.Message, kind+" ") || !strings.Contains(cond.Message, entry.Name) || strings.Contains(cond.Message, "set it again") {
+				t.Errorf("%s, %s: condition = %+v, want %s naming the read and the entry, with nothing to set again", name, kind, cond, builtinSchedulesReasonUnattendedWriteNotHonoured)
 			}
 			if requeue != unattendedWritesPolicyRetry {
 				t.Errorf("%s, %s: requeue = %v, want %v", name, kind, requeue, unattendedWritesPolicyRetry)
 			}
-			if sched, _ := g.get(t, unattendedRowCeiling); len(sched.Spec.Writes) != 0 {
-				t.Errorf("%s, %s: spec.writes = %v, want the copy taken out", name, kind, sched.Spec.Writes)
+			if got := unattendedWritesOf(t, g, unattendedRowCeiling); len(got) != 0 {
+				t.Errorf("%s, %s: spec.writes = %v, want the copy taken out", name, kind, got)
+			}
+			if after := unattendedStoredRecord(t, g); !reflect.DeepEqual(before, after) {
+				t.Errorf("%s, %s: the record changed at the pass with the failed read: %+v, then %+v", name, kind, before, after)
+			}
+
+			failing = false
+			if cond, requeue := g.pass(t); cond != nil || requeue != 0 {
+				t.Errorf("%s, %s: after the failure: condition = %+v, requeue = %v, want none", name, kind, cond, requeue)
+			}
+			if got := unattendedWritesOf(t, g, unattendedRowCeiling); !slices.Equal(got, unattendedProposal()) {
+				t.Errorf("%s, %s: after the failure: spec.writes = %v, want %v again", name, kind, got, unattendedProposal())
+			}
+			if after := unattendedStoredRecord(t, g); !reflect.DeepEqual(before, after) || after.Entries[0].Mark != agentv1alpha1.UnattendedWriteMarkChecked {
+				t.Errorf("%s, %s: after the failure: the record = %+v, want it as before, the entry checked", name, kind, after)
 			}
 		}
+	}
+}
+
+// A read of the PlatformAgent that fails is the pass's error: no schedule is
+// written.
+func TestAReadOfThePlatformAgentThatFailsEndsThePass(t *testing.T) {
+	failure := apierrors.NewServiceUnavailable("the API server is busy")
+	read := func(kind string) error {
+		if kind == unattendedPlatformAgentKind {
+			return failure
+		}
+		return nil
+	}
+	g := newUnattendedRigWithPolicyRead(t, builtinTestAgent(), unattendedTestRows(), read)
+	if _, _, err := g.r.reconcileBuiltinSchedules(context.Background(), g.agent); !errors.Is(err, failure) {
+		t.Errorf("err = %v, want the failed read of the PlatformAgent", err)
+	}
+	if _, ok := g.get(t, unattendedRowCeiling); ok {
+		t.Errorf("the pass rendered a schedule after the failed read")
+	}
+}
+
+// A status write of the record that fails means no entry is used at that
+// pass: the copy of an earlier pass is taken out, the condition says that the
+// record is not stored, and the pass runs again soon.
+func TestARecordThatIsNotStoredMeansNoEntryIsUsedAtThatPass(t *testing.T) {
+	failure := apierrors.NewServiceUnavailable("the API server is busy")
+	failing := false
+	entry := unattendedEntry(unattendedRowCeiling, agentv1alpha1.AgentScheduleWriteFamilyProposal)
+	second := unattendedEntry(unattendedRowNone)
+	policy, binding := unattendedPolicyObjects(t)
+	agent := unattendedTestAgent()
+	base := []client.Object{agent, policy, binding, &agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Name: unattendedTestRows()[0].Spec.ProfileRef.Name, Namespace: agent.Namespace}}}
+	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(base...).WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
+		WithInterceptorFuncs(interceptor.Funcs{SubResourceUpdate: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			if failing {
+				return failure
+			}
+			return c.SubResource(subResourceName).Update(ctx, obj, opts...)
+		}}).Build()
+	g := &builtinRig{c: c, agent: agent, rec: record.NewFakeRecorder(unattendedTestEventBuffer), r: &PlatformAgentReconciler{Client: c, Scheme: c.Scheme(),
+		BuiltinSchedules: func(*agentv1alpha1.PlatformAgent) []builtinSchedule { return unattendedTestRows() }}}
+	g.pass(t)
+	unattendedSetList(t, g, entry)
+	g.pass(t)
+	if got := unattendedWritesOf(t, g, unattendedRowCeiling); !slices.Equal(got, unattendedProposal()) {
+		t.Fatalf("before the failure: spec.writes = %v, want %v", got, unattendedProposal())
+	}
+	before := unattendedStoredRecord(t, g)
+	held := g.agent.Status.UnattendedWrites.DeepCopy()
+
+	// A second entry arrives, so the pass has a new record to store.
+	unattendedSetList(t, g, entry, second)
+	failing = true
+	cond, requeue := g.pass(t)
+	if cond == nil || cond.Reason != builtinSchedulesReasonUnattendedWriteNotHonoured || !strings.Contains(cond.Message, "did not store its record") {
+		t.Errorf("condition = %+v, want %s saying that the record is not stored", cond, builtinSchedulesReasonUnattendedWriteNotHonoured)
+	}
+	if requeue != unattendedWritesRecordRetry {
+		t.Errorf("requeue = %v, want %v", requeue, unattendedWritesRecordRetry)
+	}
+	if got := unattendedWritesOf(t, g, unattendedRowCeiling); len(got) != 0 {
+		t.Errorf("spec.writes = %v, want the copy of the earlier pass taken out", got)
+	}
+	if after := unattendedStoredRecord(t, g); !reflect.DeepEqual(before, after) {
+		t.Errorf("the stored record changed: %+v, then %+v", before, after)
+	}
+	if !reflect.DeepEqual(g.agent.Status.UnattendedWrites, held) {
+		t.Errorf("the reconcile's object got a record that is not stored: %+v, want %+v", g.agent.Status.UnattendedWrites, held)
+	}
+
+	failing = false
+	if cond, requeue := g.pass(t); cond != nil || requeue != 0 {
+		t.Errorf("the next pass: condition = %+v, requeue = %v, want none", cond, requeue)
+	}
+	if got := unattendedWritesOf(t, g, unattendedRowCeiling); !slices.Equal(got, unattendedProposal()) {
+		t.Errorf("the next pass: spec.writes = %v, want %v again", got, unattendedProposal())
+	}
+	after := unattendedStoredRecord(t, g)
+	if after == nil || len(after.Entries) != 2 || after.Entries[0].Mark != agentv1alpha1.UnattendedWriteMarkChecked || after.Entries[1].Mark != agentv1alpha1.UnattendedWriteMarkChecked {
+		t.Errorf("the next pass: the record = %+v, want the two entries checked", after)
+	}
+	if !reflect.DeepEqual(g.agent.Status.UnattendedWrites, after) {
+		t.Errorf("the reconcile's object holds %+v, want the stored record %+v", g.agent.Status.UnattendedWrites, after)
 	}
 }
 
@@ -385,6 +573,9 @@ func policyVariable(t *testing.T, policy admissionregistrationv1.ValidatingAdmis
 // The policy decides that an entry is unchanged by comparing its keys one by
 // one. So each key of an entry in the CRD must be a key the policy compares:
 // a new key fails here until the policy's `unchecked` variable compares it.
+// A new key also needs a look at the operator's digest of an entry
+// (unattendedWriteDigest): two entries that the policy takes as equal have
+// one digest.
 func TestThePolicyComparesEachKeyOfAnEntry(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join(envtestCRDDir, platformAgentCRDFile))
 	if err != nil {
@@ -396,7 +587,7 @@ func TestThePolicyComparesEachKeyOfAnEntry(t *testing.T) {
 		item := spec["properties"].(map[string]any)["schedules"].(map[string]any)["properties"].(map[string]any)[unattendedListField].(map[string]any)["items"].(map[string]any)
 		keys := slices.Sorted(maps.Keys(item["properties"].(map[string]any)))
 		if !slices.Equal(keys, []string{"families", "name", "setBy"}) {
-			t.Errorf("version %d: an entry has the keys %v, want [families name setBy]: a new key needs a comparison in the policy's unchecked variable, and then this list", i, keys)
+			t.Errorf("version %d: an entry has the keys %v, want [families name setBy]: a new key needs a comparison in the policy's unchecked variable, a look at the operator's digest of an entry, and then this list", i, keys)
 		}
 		for _, key := range keys {
 			if !strings.Contains(unchecked, "o."+key) || !strings.Contains(unchecked, "e."+key) {
