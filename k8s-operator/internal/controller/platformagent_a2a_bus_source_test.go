@@ -193,11 +193,11 @@ func TestTheAgentAPIAuthBusAudienceIsStrippedFromUserVolumes(t *testing.T) {
 			{ServiceAccountToken: &corev1.ServiceAccountTokenProjection{Audience: "a2a-bus-agent-api-auth", Path: "token"}},
 		}}}},
 	} {
-		if !a2aHasBusCredentialRoute(vol, "platform-agent") {
+		if !a2aHasBusCredentialRoute(vol) {
 			t.Errorf("volume %q projects the agent-api-auth bus audience and is not a bus credential route", vol.Name)
 		}
 	}
-	if a2aHasBusCredentialRoute(corev1.Volume{Name: "vault", VolumeSource: busSourceTokenProjection("vault")}, "platform-agent") {
+	if a2aHasBusCredentialRoute(corev1.Volume{Name: "vault", VolumeSource: busSourceTokenProjection("vault")}) {
 		t.Error("a volume projecting an unreserved audience is a bus credential route")
 	}
 }
