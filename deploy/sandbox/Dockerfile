@@ -27,15 +27,16 @@
 #
 # The golang pair is the builder of the Go CLI builder stages below, the same
 # pin the other Go builder stages of the repository take. Nothing of those
-# stages ships but the compiled binaries and the license text of their sources.
+# stages ships except the compiled binaries, the license text of their sources,
+# and OpenTofu's MPL-2.0 source archive and build wrapper from `tofu-builder`.
 ARG PYTHON_IMAGE=python
 ARG PYTHON_VERSION=3.14-slim@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e
 ARG GOLANG_IMAGE=golang
 ARG GOLANG_VERSION=1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1
 # `base` is the start of the image: the python base and the apt layer. The
 # image itself continues from it at the last FROM of this file; the Go CLI
-# builder stages sit between the two, and the image takes the binaries and
-# licenses from them.
+# builder stages sit between the two, and the image takes the binaries,
+# licenses, and OpenTofu's bundled source archive from them.
 FROM ${PYTHON_IMAGE}:${PYTHON_VERSION} AS base
 
 # No bytecode caches from any process the container's own environment reaches,
@@ -355,7 +356,7 @@ RUN OPENTOFU_MODULE=github.com/opentofu/opentofu && \
         echo "the go.mod file the module proxy gave for ${OPENTOFU_MODULE}@v${OPENTOFU_VERSION} is not the go.mod of the checked module" >&2; \
         exit 1; \
     fi && \
-    mkdir -p /tmp/tofu-build /out && \
+    mkdir -p /tmp/tofu-build /out /out/src && \
     (cd /tmp/tofu-build && \
         go mod init build && \
         awk '/^replace \(/,/^\)/ { print; next } /^replace / { print }' "${MODULE_CACHE}/${OPENTOFU_MODULE}@v${OPENTOFU_VERSION}/go.mod" >> go.mod && \
@@ -369,6 +370,17 @@ RUN OPENTOFU_MODULE=github.com/opentofu/opentofu && \
         done && \
         go build -trimpath -ldflags="-s -w -X github.com/opentofu/opentofu/version.dev=no" -o /out/tofu "${OPENTOFU_MODULE}/cmd/tofu") && \
     cp "${MODULE_CACHE}/${OPENTOFU_MODULE}@v${OPENTOFU_VERSION}/LICENSE" /out/LICENSE && \
+    cp "${MODULE_CACHE}/cache/download/${OPENTOFU_MODULE}/@v/v${OPENTOFU_VERSION}.zip" /out/src/opentofu-source.zip && \
+    tar -czf /out/src/build-wrapper.tar.gz -C /tmp/tofu-build go.mod go.sum && \
+    printf '%s\n' \
+        "OpenTofu v${OPENTOFU_VERSION} source archive (MPL-2.0)" \
+        "Module: ${OPENTOFU_MODULE}@v${OPENTOFU_VERSION}" \
+        "Module sum: ${OPENTOFU_MODULE_SUM}" \
+        "" \
+        "opentofu-source.zip is the verified upstream Go module archive." \
+        "build-wrapper.tar.gz holds the wrapper go.mod and go.sum used to compile /usr/local/bin/tofu." \
+        "Upstream repository: https://github.com/opentofu/opentofu/tree/v${OPENTOFU_VERSION}" \
+        > /out/src/README && \
     rm -rf /tmp/tofu-build && \
     go version -m /out/tofu && \
     BUILT_MODULE="$(go version -m /out/tofu | awk '$1 == "mod" { print $2 "@" $3 " " $4 }')" && \
@@ -528,10 +540,19 @@ RUN test -s /usr/share/licenses/leeway/LICENSE && \
 # licence. Built from its checked Go module in `tofu-builder`;
 # hack/install-opentofu.sh, CI's installer, pins the same OPENTOFU_VERSION,
 # and tests/test_install_opentofu.py fails if they drift apart. The module's
-# LICENSE goes to /usr/share/licenses/tofu.
+# LICENSE goes to /usr/share/licenses/tofu, and its MPL-2.0 source archive and
+# build wrapper go.mod/go.sum go to /usr/share/src/opentofu.
+# Create destination directories at 0755 before COPY --chmod=0644 so buildx's
+# fsutil MkdirAll does not leave /usr/share/src, /usr/share/src/opentofu, or
+# /usr/share/licenses/tofu at 0644 (untraversable for non-root users).
+RUN install -d -m 0755 /usr/share/licenses/tofu /usr/share/src /usr/share/src/opentofu
 COPY --from=tofu-builder --chmod=0755 /out/tofu /usr/local/bin/tofu
 COPY --from=tofu-builder --chmod=0644 /out/LICENSE /usr/share/licenses/tofu/LICENSE
+COPY --from=tofu-builder --chmod=0644 /out/src/opentofu-source.zip /out/src/build-wrapper.tar.gz /out/src/README /usr/share/src/opentofu/
 RUN test -s /usr/share/licenses/tofu/LICENSE && \
+    test -s /usr/share/src/opentofu/opentofu-source.zip && \
+    test -s /usr/share/src/opentofu/build-wrapper.tar.gz && \
+    test -s /usr/share/src/opentofu/README && \
     tofu version
 
 # In the agent container `python3` resolves through PATH into the Hermes venv,
@@ -941,7 +962,7 @@ COPY --chmod=0644 deploy/sandbox/kubectl-kuberc.yaml /usr/local/share/kube-agent
 # kubectl cannot decode, an option `describe` does not have, or a value the option
 # does not take (`version --client` fails on the first only). It does not show the
 # default took effect: smoke-test.sh section 5 does, on the running image.
-RUN su agent -s /bin/sh -c 'test -r /usr/local/share/kube-agents/kubectl-costs.json && test -r /usr/local/share/kube-agents/kubectl-kuberc.yaml && test ! -w /usr/local/share/kube-agents/kubectl-kuberc.yaml && test ! -w /usr/local/share/kube-agents && /usr/local/bin/kubectl describe --help >/dev/null'
+RUN su agent -s /bin/sh -c 'test -r /usr/local/share/kube-agents/kubectl-costs.json && test -r /usr/local/share/kube-agents/kubectl-kuberc.yaml && test ! -w /usr/local/share/kube-agents/kubectl-kuberc.yaml && test ! -w /usr/local/share/kube-agents && test -r /usr/share/licenses/tofu/LICENSE && test -r /usr/share/src/opentofu/opentofu-source.zip && test -r /usr/share/src/opentofu/build-wrapper.tar.gz && test -r /usr/share/src/opentofu/README && test ! -w /usr/share/src/opentofu && /usr/local/bin/kubectl describe --help >/dev/null'
 
 # What the agent's shell actually reads and runs, staged at /opt/defaults for the
 # entrypoint to copy onto the volume (step 1a). Same two-part arrangement as the
