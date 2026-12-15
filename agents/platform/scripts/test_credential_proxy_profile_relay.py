@@ -13,6 +13,8 @@ gets the clause that leaves out the container logs of the profile namespace
 and of the platform namespace, and a filter that can't take it is refused.
 That step also refuses the read, with a scope rule, when the broker can't
 read the scope file.
+Two tests hold the task keys on the relay's audit record: each record of a
+profile task has them, and a caller with no task gets none.
 The last tests hold the answer: for a caller of REDACTED_OUTPUT_ROLES the
 handler relays a body of the JSON type alone, passes it through
 redact_reply_body and sends its own `Content-Type` with it, and the shell
@@ -46,7 +48,9 @@ import task_confinement
 import task_credential
 from credential_proxy import CredentialProxyHandler, Policy
 from credential_proxy_client import ClusterTarget
-from test_credential_proxy_profile import DOC, POD, POD_UID, PROFILE_SA, TARGET, VALID
+from test_credential_proxy_profile import (
+    CLAIMS_ONLY, DOC, POD, POD_UID, PROFILE_SA, SCHEDULED, TARGET, VALID, expected_task_keys, task_keys_of,
+)
 
 OTHER_CLUSTER = ClusterTarget(project=TARGET.project, location=TARGET.location, cluster="cluster-b")
 OTHER_PROJECT = "proj-b"
@@ -935,6 +939,79 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
         status, body = self.get("gcp.api.monitoring.timeseries-list", project=OTHER_PROJECT, token=None)
         self.assertEqual(200, status, body)
         self.assertEqual(1, len(self.relay.fetches))
+
+    # -- the task keys on the audit record (#6674) --
+
+    @staticmethod
+    def audits_of(logs):
+        """The tool-execution audit mapping of each record that carries one, in order."""
+        mappings = [getattr(record, credential_proxy.AUDIT_EXTRA_KEY, None) for record in logs.records]
+        return [m for m in mappings if m and m.get("event_type") == credential_proxy.TOOL_EXECUTION_AUDIT_EVENT]
+
+    def test_the_records_of_a_profile_task_carry_the_task_keys_of_its_credential(self):
+        monitoring = "gcp.api.monitoring.timeseries-list"
+
+        def an_answer_of_another_type(token):
+            answer = credential_proxy.ApiRelayResponse(status=200, content_type="text/plain", body=b"text")
+            with mock.patch.object(self.relay, "answer", answer):
+                return self.get(monitoring, token=token)
+
+        # Each status that the relay writes: `started` and one verdict.
+        reads = {
+            "a forwarded GET": (lambda token: self.get(monitoring, token=token), "completed"),
+            "a forwarded Logging read": (lambda token: self.logging_read(token=token), "completed"),
+            "a path that is not in normal form": (
+                lambda token: self.request("GET", MONITORING_HOST, f"v3/projects/{TARGET.project}/../x", token=token),
+                "rejected",
+            ),
+            "a read of another project, which the profile check refuses": (
+                lambda token: self.get(monitoring, project=OTHER_PROJECT, token=token), "blocked",
+            ),
+            "a Logging filter that the body step refuses": (
+                lambda token: self.logging_read(filter_text="(severity>=ERROR", token=token), "blocked",
+            ),
+            "an upstream answer of another type": (an_answer_of_another_type, "failed"),
+        }
+        for credential, case in (("a builtin schedule trigger", SCHEDULED), ("no trigger", VALID)):
+            for name, (read, verdict) in reads.items():
+                with self.subTest(name, credential=credential):
+                    with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+                        read(case["token"])
+                    audits = self.audits_of(logs)
+                    self.assertEqual(["started", verdict], [audit["status"] for audit in audits])
+                    for audit in audits:
+                        self.assertEqual(expected_task_keys(case), task_keys_of(audit))
+                        self.assertEqual(credential_proxy.API_RELAY_AUDIT_TOOL, audit["tool"])
+                        self.assertEqual(POD, audit["pod"])
+        self.assertEqual(
+            {"task", "jti", "profile", "tier", "trigger", "triggerOrigin"}, set(expected_task_keys(SCHEDULED)),
+        )
+
+    def test_a_caller_with_no_task_gets_the_records_with_no_task_key(self):
+        monitoring = "gcp.api.monitoring.timeseries-list"
+
+        def as_the_profile(token):
+            return self.get(monitoring, token=token)
+
+        def as_the_shell(token):
+            self.as_the_shell()
+            return self.get(monitoring, token=token)
+
+        for name, read, token, verdict in (
+            ("a profile caller with no task credential", as_the_profile, None, "blocked"),
+            # The gate admits a claims-only credential as no task.
+            ("a profile caller with a claims-only credential", as_the_profile, CLAIMS_ONLY["token"], "blocked"),
+            # Last: it changes the caller of the server.
+            ("the shell role", as_the_shell, None, "completed"),
+        ):
+            with self.subTest(name):
+                with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+                    read(token)
+                audits = self.audits_of(logs)
+                self.assertEqual(["started", verdict], [audit["status"] for audit in audits])
+                for audit in audits:
+                    self.assertEqual({}, task_keys_of(audit))
+                    self.assertEqual(credential_proxy.API_RELAY_AUDIT_TOOL, audit["tool"])
 
     # -- the answer: a caller of REDACTED_OUTPUT_ROLES gets it through redact_reply_body --
 

@@ -4330,6 +4330,8 @@ class TaskKeysOnTheAuditRecordTest(unittest.TestCase):
     writes one, and the verdict. This server has no version control and the
     schedule tool is off, so those two routes answer a fault and a refusal;
     ProfileVcsRouteTest and test_schedule_tool.py hold their other answers.
+    The Cloud API relay is off too, so a read that passes its checks answers a
+    fault; test_credential_proxy_profile_relay.py holds a forwarded read.
     """
 
     _restore = staticmethod(ProfileRouteTest._restore)
@@ -4351,6 +4353,11 @@ class TaskKeysOnTheAuditRecordTest(unittest.TestCase):
             {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
              "params": {"name": "schedule", "arguments": {"action": "list"}}},
             "schedule",
+        ),
+        "relay": (
+            "GET",
+            f"{credential_proxy.API_RELAY_PREFIX}monitoring.googleapis.com/v3/projects/{TARGET.project}/timeSeries",
+            {}, "gcp-api",
         ),
     }
 
@@ -4393,11 +4400,12 @@ class TaskKeysOnTheAuditRecordTest(unittest.TestCase):
                     self.assertEqual(POD, audit["pod"])
 
     def test_each_record_of_a_request_has_the_keys(self):
-        # The exec route and the MCP relay write one record before the
-        # decision and one verdict; each other route writes its one line.
+        # The exec route, the MCP relay and the Cloud API relay write one
+        # record before the decision and one verdict; each other route writes
+        # its one line.
         expected = {
             "exec": ["started", "completed"], "vcs": ["failed"], "mcp": ["started", "failed"], "store": 1,
-            "schedule": ["blocked"],
+            "schedule": ["blocked"], "relay": ["started", "failed"],
         }
         self.assertEqual(set(self.ROUTES), set(expected))
         for route, statuses in expected.items():
@@ -4433,7 +4441,7 @@ class TaskKeysOnTheAuditRecordTest(unittest.TestCase):
         CredentialProxyHandler.authenticator = _StubAuthenticator(
             credential_proxy.Principal(workload="system:serviceaccount:ns:agent", uid="u", role=credential_proxy.CALLER_ROLE_SHELL)
         )
-        for route in ("exec", "vcs", "store"):
+        for route in ("exec", "vcs", "store", "relay"):
             with self.subTest(route=route):
                 for audit in self.send(route, None):
                     self.assertEqual({}, task_keys_of(audit))
