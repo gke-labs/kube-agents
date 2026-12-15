@@ -4283,6 +4283,16 @@ Mutation(
         "then read agent-api-auth's token from inside that container",
     ),
     Mutation(
+        "C1-rendered-role-grants-a-subresource-wildcard",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("rules:\n  - apiGroups:\n      - kubeagents.x-k8s.io\n",
+         "rules:\n  - apiGroups:\n      - \"\"\n    resources:\n      - \"*/token\"\n"
+         "    verbs:\n      - create\n  - apiGroups:\n      - kubeagents.x-k8s.io\n"),
+        "test_C1_no_rendered_identity_can_reach_a_service_account_token",
+        "grant token create on every kind's token subresource in one line -- "
+        "serviceaccounts/token among them, under a spelling a literal match misses",
+    ),
+    Mutation(
         "C1-rendered-binding-names-a-built-in-role-that-mints",
         "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
         ("  kind: ClusterRole\n  name: kubeagents:minimal:kubeagents-system:platformagent\nsubjects:\n",

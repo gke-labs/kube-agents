@@ -317,7 +317,9 @@ class C1IsolationIsStructural(unittest.TestCase):
         groups = set(rule.get("apiGroups") or [])
         resources = set(rule.get("resources") or [])
         verbs = set(rule.get("verbs") or [])
-        if "*" in resources:
+        # RBAC matches `*`, `*/<sub>` and `<resource>/*`; any of them is read
+        # as every resource here rather than parsed.
+        if any("*" in r for r in resources):
             resources |= cls._WORKLOAD_RESOURCES | cls._EXEC_RESOURCES | cls._RBAC_RESOURCES | cls._IDENTITY_RESOURCES | {"serviceaccounts/token"}
         if not groups & {"", "apps", "batch", "rbac.authorization.k8s.io", "*"}:
             return set()
@@ -386,7 +388,9 @@ class C1IsolationIsStructural(unittest.TestCase):
                 name = key[2]
                 self.assertNotIn("aggregationRule", d, f"{fixture}: {d['kind']} {name} aggregates rules this test cannot read")
                 gateway_only = key[0] == "Role" and bool(subjects.get(key)) and all(
-                    sub.get("kind") == "ServiceAccount" and sub.get("name", "").endswith("-a2a-gateway")
+                    sub.get("kind") == "ServiceAccount"
+                    and sub.get("name", "").endswith("-a2a-gateway")
+                    and sub.get("namespace") == key[1]
                     for sub in subjects[key]
                 )
                 for rule in d.get("rules") or []:
