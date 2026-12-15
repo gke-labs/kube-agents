@@ -113,3 +113,22 @@ func TestTheOptionalKeysArePinned(t *testing.T) {
 		}
 	}
 }
+
+// The optional block doesn't nest (#9721). Validating refuses an inner
+// optional block by name, in any case the decoder reads; a profile worker
+// ignores and lists it, as a worker from before this check does, so a persona
+// that loaded on the release before still loads.
+func TestAnOptionalBlockDoesNotNest(t *testing.T) {
+	for _, key := range []string{"optional", "Optional", "OPTIONAL"} {
+		block := "  " + key + ":\n    maxOutputTokens: 4096\n"
+		_, err := LoadWithOptions(withOptional(t, block), Options{StrictOptional: true})
+		wantRefused(t, err, "optional."+key+": can't hold another optional block")
+		p, err := LoadWithOptions(withOptional(t, block), Options{})
+		if err != nil {
+			t.Fatalf("%s: a profile worker refused a nested optional block it used to ignore: %v", key, err)
+		}
+		if !slices.Equal(p.IgnoredOptional, []string{key}) || p.Manifest.Optional.MaxOutputTokens != nil {
+			t.Fatalf("%s: IgnoredOptional = %q, MaxOutputTokens = %v; want the key ignored and nothing read from inside it", key, p.IgnoredOptional, p.Manifest.Optional.MaxOutputTokens)
+		}
+	}
+}
