@@ -758,10 +758,16 @@ class RecordsTest(unittest.TestCase):
         return [{"check": check, "cluster": name, "namespace": f"ns-{check}-{i}", "object": f"Namespace/ns-{check}-{i}",
                  "severity": severity, "excerpt": "e" * excerpt_len, "impact": "i" * 150} for i in range(n)]
 
-    def left_out_count(self, entry):
+    def left_out_by_severity(self, entry):
+        """The per-severity counts the left-out line names, e.g. {"critical": 2, "minor": 30}."""
         import re
-        m = re.search(r"(\d+) findings were left out", entry.get("limitations", ""))
-        return int(m.group(1)) if m else 0
+        m = re.search(r"(?:^|; )([^;]*?) findings were left out", entry.get("limitations", ""))
+        if not m:
+            return {}
+        return {sev: int(n) for n, sev in re.findall(r"(\d+) ([a-z]+)", m.group(1))}
+
+    def left_out_count(self, entry):
+        return sum(self.left_out_by_severity(entry).values())
 
     def test_a_busy_cluster_seals_its_most_severe_findings_and_counts_the_rest(self):
         cands = self.candidates(30, "netpol-missing", "minor") + self.candidates(10, "cluster-admin-binding", "critical")
@@ -776,6 +782,9 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(kept.count("cluster-admin-binding"), 10)
         entry = record["clusters"][0]
         self.assertEqual(len(kept) + self.left_out_count(entry), 40)
+        # Only minor ones were left out, and the severity counts add up per severity.
+        kept_minor = sum(1 for f in record["findings"] if f["severity"] == "minor")
+        self.assertEqual(self.left_out_by_severity(entry), {"minor": 30 - kept_minor})
         self.assertIn("by check: netpol-missing", entry["limitations"])
         # finish reads the count as a coverage gap.
         document = {"audit": AUDIT, "scope": {"clusters": record["clusters"], "skipped": []}, "findings": record["findings"]}
@@ -790,6 +799,21 @@ class RecordsTest(unittest.TestCase):
         self.seal(rec)
         self.assertGreater(len(record["findings"]), 0)
         self.assertEqual(len(record["findings"]) + self.left_out_count(record["clusters"][0]), 500)
+        self.assertEqual(list(self.left_out_by_severity(record["clusters"][0])), ["minor"])
+
+    def test_the_left_out_line_names_each_severity_in_order(self):
+        cands = (self.candidates(60, "cluster-admin-binding", "critical") + self.candidates(60, "wildcard-rbac", "major")
+                 + self.candidates(60, "netpol-missing", "minor"))
+        rec = self.dir / "rec.json"
+        self.assertEqual(self.from_manifest(rec, self.child_manifest(candidates=cands))[0], 0)
+        record = audit_report.load_record_file(str(rec), AUDIT)
+        entry = record["clusters"][0]
+        counts = self.left_out_by_severity(entry)
+        for sev in ("critical", "major", "minor"):
+            kept = sum(1 for f in record["findings"] if f["severity"] == sev)
+            self.assertEqual(kept + counts.get(sev, 0), 60, sev)
+        self.assertRegex(entry["limitations"], r"\d+ critical, \d+ major and \d+ minor findings were left out")
+        self.seal(rec)
 
     def test_a_candidate_over_the_item_cap_keeps_its_finding_with_the_excerpt_cut(self):
         # A long excerpt (cluster content an attacker may shape) can't take a
