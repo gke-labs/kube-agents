@@ -236,7 +236,7 @@ func (g *Gateway) handleSessionCredentialAsk(ctx context.Context, pod string, da
 		rec, e = g.reg.Get(ctx, key)
 		return e
 	}); err != nil {
-		g.log.Warn("session credential ask refused: the conversation could not be read", "taskId", ask.Task, "err", err)
+		g.log.Warn("session credential ask refused: the conversation could not be read", lib.LogKeyTask, ask.Task, "err", err)
 		return refusedAskForNow(askReadFailed)
 	}
 	if rec == nil {
@@ -251,7 +251,7 @@ func (g *Gateway) handleSessionCredentialAsk(ctx context.Context, pod string, da
 		return refusedAskForNow(askReadFailed)
 	}
 	if sessionTurnCredentialPod(rec, pod) != pod {
-		g.log.Warn("session credential ask refused: the pod does not run the task's conversation", "taskId", ask.Task, "pod", pod)
+		g.log.Warn("session credential ask refused: the pod does not run the task's conversation", lib.LogKeyTask, ask.Task, correlationAttr(rec.correlationFor(ask.Task)), "pod", pod)
 		return refusedAsk(askNotThisPods)
 	}
 	i := -1
@@ -287,7 +287,7 @@ func (g *Gateway) handleSessionCredentialAsk(ctx context.Context, pod string, da
 	if start.IsZero() || start.After(time.Now()) {
 		start = time.Now()
 	}
-	part, cred, ok, retry := g.sessionTurnCredentialFor(ctx, rec, *rec.Tasks[i].Requester, ask.Task, pod, time.Now(), start)
+	part, cred, ok, retry := g.sessionTurnCredentialFor(ctx, rec, *rec.Tasks[i].Requester, ask.Task, rec.Tasks[i].CorrelationID, pod, time.Now(), start)
 	switch {
 	case !ok && retry:
 		// The pod is not Running in the API yet, or the read of it failed
@@ -304,7 +304,7 @@ func (g *Gateway) handleSessionCredentialAsk(ctx context.Context, pod string, da
 	rec.Tasks[i].SessionCredential = &cred
 	rec.Tasks[i].SessionCredentialDue = false
 	if err := withRetry(kvRetryAttempts, func() error { return g.reg.Put(ctx, rec) }); err != nil {
-		g.log.Warn("session credential ask refused: the turn's credential could not be recorded, so its end could not revoke it", "taskId", ask.Task, "err", err)
+		g.log.Warn("session credential ask refused: the turn's credential could not be recorded, so its end could not revoke it", lib.LogKeyTask, ask.Task, correlationAttr(rec.Tasks[i].CorrelationID), "err", err)
 		if errors.Is(err, ErrFenced) {
 			// A newer gateway term holds the record: it answers, and a
 			// refusal from here could reach the pod first.
@@ -312,6 +312,6 @@ func (g *Gateway) handleSessionCredentialAsk(ctx context.Context, pod string, da
 		}
 		return refusedAskForNow("the credential could not be recorded")
 	}
-	g.log.Info("session turn credential minted on the pod's ask", "taskId", ask.Task, "pod", pod, "expires", cred.Expires)
+	g.log.Info("session turn credential minted on the pod's ask", lib.LogKeyTask, ask.Task, correlationAttr(rec.Tasks[i].CorrelationID), "pod", pod, "expires", cred.Expires)
 	return lib.SessionTurnCredentialAnswer{Token: c.Token}
 }

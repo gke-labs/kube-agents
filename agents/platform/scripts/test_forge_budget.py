@@ -118,6 +118,24 @@ class Priorities(BudgetCase):
         self.assertEqual({(1, PROVIDER): 10_000}, self.budget.calls())
         self.assertEqual({}, self.budget.held_calls())
 
+    def test_above_reserve_is_what_the_forge_reported_and_nothing_else(self):
+        # No reading: the forge has reported nothing.
+        self.assertFalse(self.budget.above_reserve(KEY))
+        self.budget.observe(KEY, PROVIDER, reading(5000, 501, self.clock.now + 600))
+        self.assertTrue(self.budget.above_reserve(KEY))
+        self.assertFalse(self.budget.above_reserve(QuotaKey("github.com", "other")))
+        self.budget.observe(KEY, PROVIDER, reading(5000, 500, self.clock.now + 600))
+        self.assertFalse(self.budget.above_reserve(KEY))
+        # A count whose window is over is no longer a report.
+        self.budget.observe(KEY, PROVIDER, reading(5000, 4000, self.clock.now + 600))
+        self.clock.now += 601
+        self.assertFalse(self.budget.above_reserve(KEY))
+
+    def test_the_quota_key_is_the_forge_s_host_and_scope(self):
+        scoped = SimpleNamespace(name=PROVIDER, hosts=("github.com",), quota_scope=lambda repo: repo.split("/")[0])
+        self.assertEqual(KEY, forge_budget.quota_key(scoped, "acme/infra"))
+        self.assertEqual(QuotaKey("bare"), forge_budget.quota_key(SimpleNamespace(name="bare", hosts=()), "acme/infra"))
+
     def test_a_named_job_is_held_at_the_reserve_until_the_reset(self):
         self.budget.observe(KEY, PROVIDER, reading(5000, 500, START + 600))
         refusal = self.held("issue-poll")

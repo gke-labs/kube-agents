@@ -921,7 +921,8 @@ ruleset requires these checks — on the head for a pull request to enter the qu
 commit for it to merge: `cla/google`, `actionlint`, `build`, `prettier`, `validate`,
 `Run Controller Tests`, `Run Python Unit Tests`, `Documentation Checks`,
 `Validate Conventional Commit PR Title`, `Agent instructions cite assets that exist`,
-`Run A2A Module Tests`, `Run k8s-api-proxy Tests`, `Smoke gate`, and `Merge labels`. It also
+`Run A2A Module Tests`, `Run k8s-api-proxy Tests`, `Security invariants`, `Smoke gate`, and
+`Merge labels`. It also
 requires conversation resolution, but **zero** approving reviews, because approval is the labels' business, which `Merge labels`
 checks. A reader who checks the repository settings for the review requirement therefore finds
 nothing and concludes wrongly. Only these checks block a merge: a red or cancelled check outside
@@ -931,7 +932,8 @@ job is not in the list itself.
 
 `Run Python Unit Tests`, `Documentation Checks`, `Validate Conventional Commit PR Title` and
 `Agent instructions cite assets that exist` joined the set on 2026-09-02,
-`Run A2A Module Tests` on 2026-10-13, and `Run k8s-api-proxy Tests` on 2026-10-28; before its
+`Run A2A Module Tests` on 2026-10-13, `Run k8s-api-proxy Tests` on 2026-10-28, and
+`Security invariants` on 2026-12-15; before its
 date, a pull request one of them had not run on could merge without it. `Smoke gate` and `Merge labels` joined with the move to the merge queue. The ruleset holds the full set, so read it from the rules for the branch:
 
 ```bash
