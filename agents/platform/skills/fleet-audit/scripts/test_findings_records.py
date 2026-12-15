@@ -596,6 +596,22 @@ class RecordsTest(unittest.TestCase):
         names = [c["name"] for c in json.loads(out.read_text())["scope"]["clusters"]]
         self.assertEqual(names, ["acme-prod/us-east1/prod-a", "project/acme-dev"])
 
+    def test_the_folded_projects_are_counted_in_the_gap(self):
+        for more, want in (("40", "plus 40 more projects not listed by name"), ("unknown", "plus an unknown number of more projects")):
+            with self.subTest(more):
+                out = self.dir / f"f-{more}.json"
+                rc, _, err = self.run_cmd(["assemble", "--audit", AUDIT, "--out", str(out), "--listing-unavailable", "acme-prod",
+                                           "--listing-unavailable", "acme-dev", "--listing-unavailable-more", more])
+                self.assertEqual(rc, 0, err)
+                entries = json.loads(out.read_text())["scope"]["clusters"]
+                self.assertIn(want, entries[0]["limitations"])
+                self.assertNotIn("more projects", entries[1]["limitations"])
+        for argv, want in ((["--listing-unavailable-more", "3"], "only beside --listing-unavailable"),
+                           (["--listing-unavailable", "acme-prod", "--listing-unavailable-more", "0"], "a positive count")):
+            rc, _, err = self.run_cmd(["assemble", "--audit", AUDIT, "--out", str(self.dir / "x.json"), *argv])
+            self.assertEqual(rc, 2)
+            self.assertIn(want, err)
+
     def test_listing_unavailable_takes_only_a_project_id(self):
         rc, out, err = self.run_cmd(["assemble", "--audit", AUDIT, "--out", str(self.dir / "ok.json"), "--listing-unavailable", "example.com:acme-prod"])
         self.assertEqual(rc, 0, err)

@@ -24110,9 +24110,12 @@ def assemble_document(
     return document, refused
 
 
-def add_listing_unavailable(document: dict, projects: list[str]) -> None:
+def add_listing_unavailable(document: dict, projects: list[str], more: str | None = None) -> None:
     """Give each project the delegate tool's page didn't list its clusters for
-    a `project/<id>` scope entry carrying CLUSTER_LISTING_UNAVAILABLE, in place."""
+    a `project/<id>` scope entry carrying CLUSTER_LISTING_UNAVAILABLE, in place.
+    `more` is the count the page folded into ", and N more" (or "unknown"),
+    named once, on the first entry, so those projects' gap isn't silent."""
+    first = True
     scope = document.setdefault("scope", {})
     clusters = scope.setdefault("clusters", [])
     named = {str(e.get("name")) for e in clusters if isinstance(e, dict)}
@@ -24120,8 +24123,13 @@ def add_listing_unavailable(document: dict, projects: list[str]) -> None:
         name = f"project/{project}"
         if name in named:
             continue
+        limitation = CLUSTER_LISTING_UNAVAILABLE
+        if first and more is not None:
+            count = "an unknown number of" if more == "unknown" else more
+            limitation += f"; plus {count} more projects not listed by name, whose clusters were not delegated either"
+        first = False
         clusters.append({"name": name, "project": project, "location": "global", "checks_run": [],
-                         "limitations": CLUSTER_LISTING_UNAVAILABLE})
+                         "limitations": limitation})
         named.add(name)
 
 
@@ -24343,6 +24351,11 @@ def handle_assemble(args: argparse.Namespace) -> None:
     for project in unlisted:
         if not _PROJECT_ID.match(project):
             raise ValidationError(f"--listing-unavailable takes a project id, not {project[:100]!r}")
+    more = args.listing_unavailable_more
+    if more is not None and not unlisted:
+        raise ValidationError("--listing-unavailable-more: only beside --listing-unavailable, for the projects the page folded")
+    if more is not None and more != "unknown" and not (more.isdigit() and int(more) > 0):
+        raise ValidationError(f"--listing-unavailable-more takes a positive count or `unknown`, not {more[:40]!r}")
     if not (pairs or args.manifest_file or unlisted):
         raise ValidationError("assemble: give --record-file pairs, --manifest-file, or --listing-unavailable")
     out = Path(args.out or findings_path_for(audit_id))
@@ -24365,7 +24378,7 @@ def handle_assemble(args: argparse.Namespace) -> None:
             except (OSError, UnicodeDecodeError) as exc:
                 results.append((target, path, f"(unreadable: {exc})"))
         document, refused = assemble_document(results, own, audit_id)
-    add_listing_unavailable(document, unlisted)
+    add_listing_unavailable(document, unlisted, more)
     for line in refused:
         log(f"assemble: {line}" if line.startswith("--own-records") else f"assemble: refused {line}")
     validate_findings(_with_pending_recommendations(document), audit_id)
@@ -30031,6 +30044,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="A project in scope whose clusters the delegate tool's page didn't list: one it names among the projects "
         "listed elsewhere. Each gets a scope entry naming the gap, `cluster listing unavailable`. Repeat per project; with "
         "--record-file or --manifest-file, or alone when no cluster was listed.",
+    )
+    assemble_parser.add_argument(
+        "--listing-unavailable-more",
+        metavar="N",
+        help="The count the delegate tool's page folded into \", and N more\" projects listed elsewhere, or `unknown`: "
+        "named in the gap beside the --listing-unavailable projects.",
     )
     assemble_parser.add_argument("--own-records", metavar="PATH", help="The parent's own working record (skipped, declared, resolved, searched), built with `record`.")
     assemble_parser.add_argument("--out", default=None, help="Write here rather than to the run's findings path.")
