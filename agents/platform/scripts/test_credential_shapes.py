@@ -814,7 +814,9 @@ class ScalesLinearlyTest(unittest.TestCase):
         return sum(text.count(text[i]) for i in range(len(text)))
 
     def test_a_linear_call_passes_and_a_quadratic_one_fails(self) -> None:
-        self.assertTrue(scales_linearly(self.linear, "ab" * 400_000))
+        # Big enough that each timing is a tenth of a second or more, so
+        # scheduler noise on a loaded runner doesn't decide the ratio.
+        self.assertTrue(scales_linearly(self.linear, "ab" * 2_000_000))
         self.assertFalse(scales_linearly(self.quadratic, "ab" * 2_000))
 
 
