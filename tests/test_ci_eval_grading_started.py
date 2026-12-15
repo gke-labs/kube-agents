@@ -7,9 +7,11 @@ grading (the lease, the deploy); one with it and no full `eval-verdict.json` was
 cut mid-grading.
 
 This runs the real `write_grading_started` out of the real file with the
-script's own constant, and checks that the top-level call comes after the
-fan-out clock starts and before the first unit can launch: the replay lane's
-live arm, the deferred launcher and the main queue.
+script's own constant, and checks that the top-level call comes once the
+fan-out begins and before the first unit can launch: the replay lane's live
+arm, the deferred launcher and the main queue. The marker only informs a reader,
+so it never stops the eval: with no artifact directory it writes nothing, and a
+write that fails is a warning.
 
 Run:
   python3 -m unittest discover -s tests -p 'test_ci_eval_grading_started.py' -v
@@ -18,6 +20,7 @@ Run:
 import json
 import pathlib
 import re
+import shlex
 import subprocess
 import tempfile
 import unittest
@@ -48,7 +51,8 @@ class GradingStartedTest(unittest.TestCase):
     def test_the_artifact_is_named_grading_started_json(self):
         self.assertEqual(lift_constant(CONSTANT, source(), SCRIPT).strip(), f'readonly {CONSTANT}="grading-started.json"')
 
-    def run_writer(self, cases, repetitions):
+    def run_program(self, cases, repetitions, artifact_dir, cwd):
+        """Runs the real writer under set -u in `cwd`; ARTIFACT_DIR is unset when artifact_dir is None."""
         text = source()
         program = "\n".join(
             [
@@ -56,13 +60,20 @@ class GradingStartedTest(unittest.TestCase):
                 lift_constant(CONSTANT, text, SCRIPT),
                 lift_function(FUNCTION, text, SCRIPT),
                 "TASK_NAMES=(" + " ".join(cases) + ")",
-                f"EVAL_REPETITIONS={repetitions}",
+                f"EVAL_REPETITIONS={shlex.quote(str(repetitions))}",
                 FUNCTION,
+                "echo after-the-marker",
             ]
         )
+        env = {"PATH": "/usr/bin:/bin"}
+        if artifact_dir is not None:
+            env["ARTIFACT_DIR"] = str(artifact_dir)
+        return subprocess.run(["bash", "-c", program], env=env, cwd=cwd, capture_output=True, text=True, check=False)
+
+    def run_writer(self, cases, repetitions):
         with tempfile.TemporaryDirectory() as tmp:
             before = datetime.now(timezone.utc)
-            result = subprocess.run(["bash", "-c", program], env={"ARTIFACT_DIR": tmp, "PATH": "/usr/bin:/bin"}, capture_output=True, text=True, check=False)
+            result = self.run_program(cases, repetitions, tmp, tmp)
             after = datetime.now(timezone.utc)
             self.assertEqual(result.returncode, 0, result.stderr)
             doc = json.loads((pathlib.Path(tmp) / "grading-started.json").read_text(encoding="utf-8"))
@@ -82,11 +93,37 @@ class GradingStartedTest(unittest.TestCase):
         self.assertIs(type(doc["repetitions"]), int)
         self.assertEqual((doc["cases"], doc["repetitions"]), (1, 10))
 
-    def test_the_call_comes_after_the_fanout_clock_and_before_any_unit_launches(self):
+    def test_every_repetitions_spelling_is_a_json_integer(self):
+        # The EVAL_REPETITIONS check takes 02 and +3; the marker must still be valid JSON.
+        for spelling, number in (("02", 2), ("+3", 3), (" 3", 3)):
+            with self.subTest(spelling=spelling):
+                doc, _, _ = self.run_writer(["only-case"], spelling)
+                self.assertIs(type(doc["repetitions"]), int)
+                self.assertEqual(doc["repetitions"], number)
+
+    def test_with_no_artifact_directory_it_writes_nothing_and_the_eval_goes_on(self):
+        with tempfile.TemporaryDirectory() as cwd:
+            result = self.run_program(["a"], 2, None, cwd)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), "after-the-marker")
+            self.assertEqual(list(pathlib.Path(cwd).iterdir()), [])
+
+    def test_a_failed_write_is_a_warning_and_the_eval_goes_on(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = pathlib.Path(tmp) / "no-such-dir"
+            result = self.run_program(["a"], 2, missing, tmp)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), "after-the-marker")
+            self.assertIn("WARNING", result.stderr)
+            self.assertFalse(missing.exists())
+
+    def test_the_call_comes_as_the_fanout_begins_and_before_any_unit_launches(self):
         text = source()
         call = top_level_line(rf"^{FUNCTION}$", text)
+        fanout = top_level_line(r'^profile_begin "task fan-out', text)
         clock = top_level_line(r'^EVAL_FANOUT_STARTED_EPOCH="\$\(date -u \+%s\)"$', text)
-        self.assertLess(clock, call, "written once the fan-out clock starts")
+        self.assertLess(fanout, call, "written once the fan-out begins, with its matrix final")
+        self.assertLess(call, clock, "written before the fan-out clock, which sits right before the replay lane's live arm")
         for first_launch in (r"^run_replay_lane_live_arm$", r"^start_deferred_launcher$", r'^launch_units "\$\{UNIT_QUEUE\}"'):
             with self.subTest(first_launch):
                 self.assertLess(call, top_level_line(first_launch, text), "written before any unit can launch")
