@@ -1465,6 +1465,7 @@ func (r *PlatformAgentReconciler) reconcileA2ADispatcherHolding(ctx context.Cont
 		}
 	}
 	dispatcher := buildA2ADispatcherDeployment(agent)
+	withA2ASpanExportEnv(&dispatcher.Spec.Template.Spec, a2aDispatcherContainerName, a2aSpanExportEnv(agent, a2aDispatcherSpanServiceSuffix, r.resolveA2ASpanCollector(ctx, agent)))
 	// The seed is a file mount, so a repaired key wouldn't reach a running
 	// dispatcher. A hash of its public half on the pod template rolls the
 	// dispatcher when the key changes, as the callout rolls on its env.

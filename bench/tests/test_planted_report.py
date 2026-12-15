@@ -691,6 +691,42 @@ def test_the_kept_report_is_read_until_the_card_report_arrives(monkeypatch):
     assert transport.kept_report("inject:conv-1", "file a card") == ("task-card", "np-quartz-7 92%")
 
 
+class _SessionPodHarness:
+    """A harness whose opening turn the door says a session pod ran."""
+
+    def __init__(self, pod):
+        self.pod = pod
+
+    def _execute_inject(self, prompt, *, follow_up=None):
+        result = _result("answered it myself")
+        result.metadata["session_pod"] = self.pod
+        return result
+
+
+def test_a_session_pod_opening_ends_the_run_at_once(monkeypatch):
+    # #9097: the run needs the opening off session pods (the isolation check),
+    # so the transport stops before the first read instead of waiting 1800 s. The fake clock moves with each sleep, so a transport
+    # that waits again ends at the deadline and fails here rather than hanging.
+    reads = []
+    transport, _ = _plant_transport(monkeypatch, reads=[{"entries": []}])
+    transport._harness = _SessionPodHarness("kube-agents-session-abc")
+    real_read = harness._read_conversation
+    monkeypatch.setattr(harness, "_read_conversation", lambda *a: reads.append(a) or real_read(*a))
+    with pytest.raises(planted_report.PlantUnavailable, match="session pod kube-agents-session-abc ran the opening"):
+        transport.kept_report("inject:conv-1", "file a card")
+    assert reads == []
+    # The pod is still recorded for the isolation check.
+    assert transport.session_pod("inject:conv-1") == "kube-agents-session-abc"
+
+
+@pytest.mark.parametrize("pod", [None, ""])
+def test_an_opening_with_no_session_pod_still_waits_for_the_kept_report(monkeypatch, pod):
+    kept = {"entries": [{"kind": "post", "report": True, "kept": True, "replyTo": "task-card", "text": "np-quartz-7 92%"}]}
+    transport, _ = _plant_transport(monkeypatch, reads=[{"entries": []}, kept])
+    transport._harness = _SessionPodHarness(pod)
+    assert transport.kept_report("inject:conv-1", "file a card") == ("task-card", "np-quartz-7 92%")
+
+
 def test_no_kept_report_within_the_wait_is_unavailable(monkeypatch):
     transport, _ = _plant_transport(monkeypatch, reads=[{"entries": []}])
     with pytest.raises(planted_report.PlantUnavailable, match="no kept report arrived"):
@@ -825,7 +861,10 @@ def test_a_session_pod_the_door_said_ran_the_opening_fails_the_isolation_check(m
     kept = {"entries": [{"kind": "post", "report": True, "kept": True, "replyTo": "task-card", "text": "r"}]}
     transport, _ = _plant_transport(monkeypatch, reads=[kept])
     transport._harness = _RecordingHarness({"conversation": "inject:run/case/1", "session_pod": "warm-7"})
-    transport.kept_report("run/case/1", "file a card")
+    # Since #9097 the opening itself stops there, the same infrastructure end
+    # the isolation check would reach after the wait.
+    with pytest.raises(planted_report.PlantUnavailable, match="session pod warm-7 ran the opening"):
+        transport.kept_report("run/case/1", "file a card")
     assert transport.session_pod("run/case/1") == "warm-7"
 
 

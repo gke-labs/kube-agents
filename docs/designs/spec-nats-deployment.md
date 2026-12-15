@@ -1791,9 +1791,11 @@ deployment's job is to keep the substrate intact and reachable:
 
 **Tracing.** Trace context and the correlation identifier travel in the message envelope,
 next to the capability identifier - the payload spec owns those fields. What this layer
-owes: the client library creates publish and consume spans carrying that context, so one
-trace spans chat ingress, every hop, and whatever the hop did. The server does not
-participate in traces and does not need to.
+carries: the A2A gateway sets the envelope's `traceparent` when it submits a profile task, and
+the dispatcher continues it, so one trace spans the submit, the dispatcher's take and a held
+task's run. The client library creates no spans of its own, and no span comes from inside a
+worker; [`profile-pod-telemetry.md`](profile-pod-telemetry.md) ("Task spans") owns the detail.
+The server does not participate in traces and does not need to.
 
 **Metrics.** Standard server metrics via the Prometheus exporter. Beyond that, per-consumer
 health is a first-class signal: `num_pending`, ack-pending depth, and delivery-binding
