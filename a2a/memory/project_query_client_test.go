@@ -217,6 +217,20 @@ func TestConfiguredManagedRepos(t *testing.T) {
 	if got, err := ConfiguredManagedRepos(); err != nil || len(got) != 0 {
 		t.Errorf("no forge served: %v %v, want an empty list", got, err)
 	}
+	// A key that is there but can't be read is an error, not the default.
+	servedPath := filepath.Join(dir, servedForgesStateKey)
+	if err := os.Remove(servedPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(servedPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := ConfiguredManagedRepos(); err == nil {
+		t.Errorf("an unreadable served forges key: read as %v, want an error", got)
+	}
+	if err := os.Remove(servedPath); err != nil {
+		t.Fatal(err)
+	}
 	write(servedForgesStateKey, `["github:ghe.example.com","gitlab:gitlab.example.com"]`)
 	for name, v := range map[string]string{
 		"bare strings":          `["acme/app","https://github.com/acme/web"]`,
