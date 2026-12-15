@@ -415,3 +415,69 @@ func TestCredentialProxyHandoffWaitsForTheOldReplicaSetsReplacement(t *testing.T
 		t.Fatalf("held pod state = %q, want standby", got)
 	}
 }
+
+// A held pod is not activated while the old ReplicaSet's pod is being
+// deleted and its replacement isn't listed yet: a pod being deleted still
+// counts as the other ReplicaSet's match.
+func TestCredentialProxyHandoffHoldsWhileTheOldPodIsDeleted(t *testing.T) {
+	t.Parallel()
+	h := newHandoffRollout(t, handoffRolloutOpts{
+		oldRevision: 1, newRevision: 2,
+		oldState: credentialProxyStateActive, newState: credentialProxyStateStandby, newWarm: true,
+		newOwned: true,
+	})
+	defer h.cleanup()
+	h.plantForeignEnv()
+	ctx := context.Background()
+	h.oldPod.Finalizers = []string{"kubeagents.test/hold"}
+	if err := h.cl.Update(ctx, h.oldPod); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.cl.Delete(ctx, h.oldPod); err != nil {
+		t.Fatal(err)
+	}
+
+	if held := h.pass(t); held == "" {
+		t.Fatal("held = \"\", want the rollout held")
+	}
+	if got := h.newSrv.currentState(); got != credentialProxyStateStandby {
+		t.Fatalf("held pod state = %q, want standby", got)
+	}
+}
+
+// The condition helpers: a held pass writes the message, a full pass that
+// held nothing removes it, a parked pass leaves it, and a condition with
+// another message is not current.
+func TestCredentialProxyHandoffHeldConditionHelpers(t *testing.T) {
+	t.Parallel()
+	agent := &agentv1alpha1.PlatformAgent{ObjectMeta: metav1.ObjectMeta{Generation: 3}}
+	now := metav1.Now()
+
+	if !credentialProxyHandoffHeldConditionCurrent(agent, "", true) {
+		t.Fatal("no condition, nothing held: want current")
+	}
+	if credentialProxyHandoffHeldConditionCurrent(agent, "held A", true) {
+		t.Fatal("no condition, held: want not current")
+	}
+	setCredentialProxyHandoffHeldCondition(agent, "held A", true, now)
+	if !credentialProxyHandoffHeldConditionCurrent(agent, "held A", true) {
+		t.Fatal("written message: want current")
+	}
+	if credentialProxyHandoffHeldConditionCurrent(agent, "held B", true) {
+		t.Fatal("another message: want not current")
+	}
+	if !credentialProxyHandoffHeldConditionCurrent(agent, "", false) {
+		t.Fatal("parked pass that held nothing: want current, the condition left as it stands")
+	}
+	setCredentialProxyHandoffHeldCondition(agent, "", false, now)
+	if len(agent.Status.Conditions) != 1 {
+		t.Fatal("parked pass removed the condition")
+	}
+	if credentialProxyHandoffHeldConditionCurrent(agent, "", true) {
+		t.Fatal("full pass that held nothing with the condition set: want not current")
+	}
+	setCredentialProxyHandoffHeldCondition(agent, "", true, now)
+	if len(agent.Status.Conditions) != 0 {
+		t.Fatal("full pass that held nothing kept the condition")
+	}
+}

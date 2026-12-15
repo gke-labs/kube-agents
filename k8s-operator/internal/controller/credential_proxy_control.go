@@ -629,7 +629,8 @@ func (r *PlatformAgentReconciler) reconcileCredentialProxyHandoff(ctx context.Co
 	byReplicaSet := currentRSKnown && len(foreign) == 0
 	// With such fields on the template, a pod of the newest ReplicaSet is
 	// held when a pod of another ReplicaSet matches the stamped hash as
-	// well: then only an outside edit tells them apart. A held pod never
+	// well, even one being deleted (its replacement may not be listed
+	// yet): then only an outside edit tells them apart. A held pod never
 	// matches and is never activated, so the hold survives the active pod
 	// restarting as a standby, when the newest-first tie-break would
 	// otherwise pick it (credential_proxy_handoff_currency.go).
@@ -638,7 +639,7 @@ func (r *PlatformAgentReconciler) reconcileCredentialProxyHandoff(ctx context.Co
 		otherMatches := false
 		for i := range pods.Items {
 			pod := &pods.Items[i]
-			if pod.DeletionTimestamp == nil && !podOnReplicaSet(pod, currentRS) && matchesProxyPodTemplate(pod, proxyDep) {
+			if !podOnReplicaSet(pod, currentRS) && matchesProxyPodTemplate(pod, proxyDep) {
 				otherMatches = true
 				break
 			}
