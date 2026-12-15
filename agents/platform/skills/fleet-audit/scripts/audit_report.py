@@ -24323,6 +24323,19 @@ def _cut_text(text: str, over: int) -> str:
     return data[:keep].decode("utf-8", errors="ignore") + RECORD_CUT_MARK
 
 
+def _redacted_candidate(finding: dict) -> dict:
+    """`finding` with its evidence excerpt and impact redacted, as `finish`
+    publishes them. Done before the seal, so the record the worker returns
+    verbatim carries no secret the child's scrub would then change, which
+    would break the seal's digest and lose the cluster."""
+    out = copy.deepcopy(finding)
+    if isinstance(out.get("evidence"), dict) and isinstance(out["evidence"].get("excerpt"), str):
+        out["evidence"]["excerpt"] = publishable_text(out["evidence"]["excerpt"])
+    if isinstance(out.get("impact"), str):
+        out["impact"] = publishable_text(out["impact"])
+    return out
+
+
 def _fit_item(finding: dict) -> dict | None:
     """`finding`, or a copy with its evidence excerpt and then its impact cut
     to fit the one-item cap, marked as cut. Its id, check, object and
@@ -24400,7 +24413,7 @@ def record_from_manifest(record: dict, manifest: dict, cluster: str, audit_id: s
     budget = RECORD_MAX_BYTES - RECORD_LEFT_OUT_RESERVE
     commands = _record_commands(out["clusters"])
     for drafted in findings:
-        finding = _fit_item(compact_record_finding(drafted, commands))
+        finding = _fit_item(compact_record_finding(_redacted_candidate(drafted), commands))
         if finding is None:
             left_out[drafted["check"]] = left_out.get(drafted["check"], 0) + 1
             severity = str(drafted.get("severity") or "unrated")
@@ -24428,9 +24441,17 @@ def record_from_manifest(record: dict, manifest: dict, cluster: str, audit_id: s
 def handle_record(args: argparse.Namespace) -> None:
     """Add one item to a working findings record, or print it sealed."""
     audit_id = validate_audit_id(args.audit)
-    record = load_record_file(args.file, audit_id)
     if bool(args.from_manifest) != bool(args.cluster):
         raise ValidationError("--from-manifest and --cluster go together: the manifest, and the cluster you were delegated")
+    items = [flag for flag in RECORD_ITEM_PARTS if getattr(args, flag)]
+    if args.seal and items:
+        raise ValidationError(f"--seal prints the record: give it alone, or with --from-manifest, not with --{items[0]}")
+    if not (args.seal or items or args.from_manifest):
+        raise ValidationError("record: give one item flag, --from-manifest, or --seal")
+    if args.seal and args.from_manifest:
+        _record_and_seal_from_manifest(args, audit_id)
+        return
+    record = load_record_file(args.file, audit_id)
     if args.seal:
         validate_record(record, audit_id)
         if len(_record_clusters(record)) != 1:
@@ -24453,6 +24474,26 @@ def handle_record(args: argparse.Namespace) -> None:
     os.replace(tmp, target)
     counts = ", ".join(f"{len(updated[p])} {p}" for p in RECORD_PARTS if updated[p])
     log(f"record: {args.file} holds {counts}.")
+
+
+def _record_and_seal_from_manifest(args: argparse.Namespace, audit_id: str) -> None:
+    """`record --from-manifest ... --seal`: a cluster child's one command,
+    which the worker returns verbatim (verbatim-results.json). It drafts the
+    record from the manifest, creates `--file` itself and prints the record
+    sealed. The file is created exclusively (O_CREAT|O_EXCL|O_NOFOLLOW): a
+    path that already exists, a symlink included, is refused, so no earlier
+    call can place the record or point it elsewhere."""
+    manifest = load_manifest(args.from_manifest, audit_id, command="record")
+    record = record_from_manifest(empty_record(audit_id), manifest, args.cluster, audit_id)
+    validate_record(record, audit_id)
+    line = seal_record(record)
+    try:
+        fd = os.open(args.file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    except FileExistsError as exc:
+        raise ValidationError(f"--file: {args.file} already exists; the sealed record is created by this command alone") from exc
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, indent=2) + "\n")
+    sys.stdout.write(line + "\n")
 
 
 def handle_assemble(args: argparse.Namespace) -> None:
@@ -30127,14 +30168,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     record_parser.add_argument("--audit", required=True, help="Audit id.")
     record_parser.add_argument("--file", required=True, help="The working record, created on the first item.")
-    record_item = record_parser.add_mutually_exclusive_group(required=True)
+    record_item = record_parser.add_mutually_exclusive_group()
     record_item.add_argument("--scope", action="store_true", help="One cluster's scope entry; a second for the same cluster adds checks.")
     record_item.add_argument("--finding", action="store_true", help="One finding, after its cluster's scope entry.")
     record_item.add_argument("--skipped", action="store_true", help='A cluster not inspected: {"cluster": ..., "reason": ...}.')
     record_item.add_argument("--declared", action="store_true", help="One declared posture.")
     record_item.add_argument("--resolved", action="store_true", help="One resolved_because entry.")
     record_item.add_argument("--searched", action="store_true", help="One declared_intent_searched repository, as a JSON string.")
-    record_item.add_argument("--seal", action="store_true", help="Print the record as one sealed line, the task's result.")
+    record_parser.add_argument(
+        "--seal",
+        action="store_true",
+        help="Print the record as one sealed line, the task's result. With --from-manifest, a cluster child's one "
+        "command: draft the record, create --file (refused if it exists) and print it sealed.",
+    )
     record_item.add_argument(
         "--from-manifest",
         metavar="PATH",

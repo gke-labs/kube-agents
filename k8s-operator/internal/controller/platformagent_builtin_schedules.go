@@ -117,20 +117,36 @@ func fleetAuditFinishSteps(audit, source, finishFlag string) string {
 // manifest of its own, so it waives one, which publishes the run as partial, as on main.
 const collectorRecordWaiver = "--no-collector-manifest \"the cluster tasks ran the collector; each collection reached this run as its child's sealed record\""
 
+// collectorChildRecordFile is a cluster child's record, which its seal creates exclusively, and
+// collectorChildManifestFile the collector's manifest it reads. Each child runs in its own pod,
+// whose /tmp is emptied after the task, so fixed paths name one child's files.
+const (
+	collectorChildRecordFile   = "/tmp/fleet-audit-record.json"
+	collectorChildManifestFile = "/tmp/fleet-audit-manifest.json"
+)
+
+// collectorChildSealCommand is the one command a cluster child runs to draft, create and print
+// its sealed record, alone, so the worker returns its stdout record verbatim. Every token is
+// plain once the placeholders are filled: a quote, a variable or a second command would take it
+// off the allowlist (verbatim-results.json, whose entry matches this form and no other).
+func collectorChildSealCommand(audit string) string {
+	return "python3 " + fleetAuditScripts + "audit_report.py record --audit " + audit + " --file " + collectorChildRecordFile +
+		" --from-manifest " + collectorChildManifestFile + " --cluster <project>/<location>/<cluster> --seal"
+}
+
 // collectorChildRecordSteps is the record route for an audit whose collector, collect.py, reads
 // one cluster (#9572). Each child collects its own cluster and returns its collection as a
-// sealed record (`record --from-manifest`, then `--seal`), which carries the audit's check
-// roster, so neither prompt has to. The parent merges the records by the saved paths, each
-// bound to the cluster it delegated. It has no collector manifest of its own, so it finishes
-// with the waiver, as a parent without one always has. The sealed record goes back as the
-// child's reply text, which streams; a tool call's arguments don't stream on the worker route,
-// so a long one can sit past the gateway's idle bound (#9058).
+// sealed record (`record --from-manifest ... --seal`), which carries the audit's check roster,
+// so neither prompt has to. The seal runs as its own plain command, so it qualifies for the
+// worker's verbatim allowlist (#5620): the worker returns the record from that call's stdout,
+// and the model never retypes it. The parent merges the records by the saved paths, each bound
+// to the cluster it delegated. It has no collector manifest of its own, so it finishes with the
+// waiver, as a parent without one always has.
 func collectorChildRecordSteps(audit string) string {
-	return "Each cluster task's text: run `d=$(mktemp -d /tmp/audit.XXXXXX); python3 " + fleetAuditScripts + "collect.py " + audit +
-		" --project <project> --cluster <location>/<cluster> --scope-projects <project> --out \"$d/manifest.json\"; " +
-		"python3 " + fleetAuditScripts + "audit_report.py record --audit " + audit + " --file \"$d/record.json\" --from-manifest \"$d/manifest.json\" --cluster <project>/<location>/<cluster> && " +
-		"python3 " + fleetAuditScripts + "audit_report.py record --audit " + audit + " --file \"$d/record.json\" --seal`, " +
-		"and return the line it prints, starting FLEET_AUDIT_RECORD, as your reply's own text, never inside a tool call's arguments, exactly as printed: unchanged, whole, on one line.\n\n" +
+	return "Each cluster task's text: run `python3 " + fleetAuditScripts + "collect.py " + audit +
+		" --project <project> --cluster <location>/<cluster> --scope-projects <project> --out " + collectorChildManifestFile + "`, " +
+		"then, as its own command, exactly `" + collectorChildSealCommand(audit) + "`, " +
+		"and end with a one-line reply; the worker returns the record that command prints, so never copy it into your reply.\n\n" +
 		"When every result is in, each child's report has a line `Saved verbatim to <path>`, the file its result was saved to. Never copy a child's quoted text into a file yourself. " +
 		"Give `assemble` one `--record-file` pair for each cluster you delegated; a cluster whose report has no `Saved verbatim to` line, or no report, gets its pair with nothing after the `=`. " +
 		fleetAuditFinishSteps(audit,

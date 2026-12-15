@@ -9,6 +9,12 @@
       "script": "/opt/kube-agents/scripts/fleet-audit/upgrade_retrospective.py",
       "flag": "--cluster-review",
       "prefix": "UPGRADE_RETROSPECTIVE_REVIEW "
+    },
+    {
+      "script": "/opt/kube-agents/scripts/fleet-audit/audit_report.py",
+      "flag": "--seal",
+      "prefix": "FLEET_AUDIT_RECORD ",
+      "args": "record --audit (compliance-audit|ai-security-audit) --file /tmp/fleet-audit-record\\.json --from-manifest /tmp/fleet-audit-manifest\\.json --cluster [A-Za-z0-9.:-]+/[a-z0-9-]+/[a-z0-9-]+ --seal"
     }
   ]
 }
