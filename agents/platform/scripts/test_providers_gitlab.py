@@ -940,5 +940,183 @@ class QuickActionLineTest(unittest.TestCase):
         self.assertEqual({"body": self.POSTED}, api.calls[0][3])
 
 
+# GitLab's score for one combined request, measured on gitlab.com at
+# `BATCH_ROWS_MAX` rows with the documents `BATCH_SELECTIONS` builds: a fixed
+# part, and a part for each project by shape. A request that scores over the
+# cut-off is refused and still costs a call.
+MEASURED_SCORE_FIXED = 3
+MEASURED_SCORE_PER_PROJECT = {"issues-updated": 16, "issues-labelled": 16, "proposals-open": 19, "head-revision": 15}
+SCORE_CUT_OFF = 250
+
+
+class Graphql:
+    """Answers each combined request with the next `data`; records the document and variables."""
+
+    def __init__(self, *answers):
+        self.answers = list(answers)
+        self.sent = []
+
+    def __call__(self, document, variables):
+        self.sent.append((document, variables))
+        answer = self.answers.pop(0)
+        if isinstance(answer, WorkspaceError):
+            raise answer
+        return answer
+
+
+def issue_node(iid, **extra):
+    node = {"iid": str(iid), "title": f"issue {iid}", "state": "opened", "updatedAt": "2026-10-01T00:00:00Z",
+            "labels": {"nodes": [{"title": "status:in-progress"}]}}
+    node.update(extra)
+    return node
+
+
+def mr_node(iid, source=1001, target=1001):
+    return {"iid": str(iid), "updatedAt": "2026-10-02T00:00:00Z", "sourceBranch": f"platform-agent/fix-{iid}",
+            "sourceProjectId": source, "targetProjectId": target, "labels": {"nodes": []}}
+
+
+class BatchListTest(unittest.TestCase):
+    """The batch listing on GitLab: one GraphQL request for several projects."""
+
+    def query(self, shape, **fields):
+        return providers.batch_query({"shape": shape, **fields})
+
+    def test_every_size_keeps_a_request_under_the_score_gitlab_refuses(self):
+        self.assertEqual(set(providers.BATCH_SHAPES), set(GitLabForge.batch_sizes))
+        for shape, size in GitLabForge.batch_sizes.items():
+            with self.subTest(shape=shape):
+                score = MEASURED_SCORE_FIXED + size * MEASURED_SCORE_PER_PROJECT[shape]
+                self.assertLess(score, SCORE_CUT_OFF)
+
+    def test_the_endpoint_is_the_configured_hosts_own(self):
+        self.assertEqual("https://gitlab.com/api/graphql", forge().graphql_url)
+        self.assertEqual("https://gitlab.example.com/api/graphql", forge("gitlab.example.com").graphql_url)
+
+    def test_one_request_asks_every_project_under_its_own_alias_and_variable(self):
+        graphql = Graphql({"r0": {"issues": {"nodes": [issue_node(7)]}}, "r1": {"issues": {"nodes": []}}})
+        answers = forge().batch_list(
+            graphql, ["acme/infra", "acme/sub/tools"], self.query("issues-updated", since="2026-09-30T22:00:00-02:00")
+        )
+        self.assertEqual(1, len(graphql.sent))
+        document, variables = graphql.sent[0]
+        self.assertEqual(
+            {"since": "2026-10-01T00:00:00Z", "rows": 5, "r0": "acme/infra", "r1": "acme/sub/tools"}, variables
+        )
+        self.assertTrue(document.startswith("query($since: Time, $rows: Int, $r0: ID!, $r1: ID!) {"))
+        self.assertIn("r0: project(fullPath: $r0) { issues(updatedAfter: $since, sort: UPDATED_DESC, first: $rows)", document)
+        self.assertIn("r1: project(fullPath: $r1)", document)
+        # Any state: a closed issue was updated too.
+        self.assertNotIn("state:", document)
+        self.assertEqual(
+            {
+                "acme/infra": {
+                    "issues": [
+                        {"number": 7, "title": "issue 7", "state": "open", "labels": ["status:in-progress"],
+                         "updated": "2026-10-01T00:00:00Z"}
+                    ],
+                    "complete": True,
+                },
+                "acme/sub/tools": {"issues": [], "complete": True},
+            },
+            answers,
+        )
+
+    def test_labelled_issues_are_open_ones_with_the_label_as_a_variable(self):
+        graphql = Graphql({"r0": {"issues": {"nodes": [issue_node(1), issue_node(2, state="closed")]}}})
+        answer = forge().batch_list(graphql, ["acme/infra"], self.query("issues-labelled", label="status:in-progress", rows=2))
+        document, variables = graphql.sent[0]
+        self.assertIn("issues(state: opened, labelName: $label, sort: UPDATED_DESC, first: $rows)", document)
+        self.assertEqual({"label": ["status:in-progress"], "rows": 2, "r0": "acme/infra"}, variables)
+        self.assertNotIn("status:in-progress", document)
+        # Two rows asked and two sent: GitLab may hold more.
+        self.assertIs(False, answer["acme/infra"]["complete"])
+        self.assertEqual(["open", "closed"], [row["state"] for row in answer["acme/infra"]["issues"]])
+
+    def test_a_label_gitlab_reads_as_a_keyword_is_refused_before_the_request(self):
+        for label in ("None", "any"):
+            graphql = Graphql()
+            with self.subTest(label=label), self.assertRaises(WorkspaceError):
+                forge().batch_list(graphql, ["acme/infra"], self.query("issues-labelled", label=label))
+            self.assertEqual([], graphql.sent)
+
+    def test_open_proposals_are_filtered_on_the_author_by_gitlab(self):
+        graphql = Graphql({"r0": {"mergeRequests": {"nodes": [mr_node(3), mr_node(4, source=2002)]}}})
+        query = {**self.query("proposals-open"), "author": "project_1001_bot_3f2a9c"}
+        answer = forge().batch_list(graphql, ["acme/infra"], query)
+        document, variables = graphql.sent[0]
+        self.assertIn("mergeRequests(state: opened, authorUsername: $author, sort: UPDATED_DESC, first: $rows)", document)
+        self.assertEqual("project_1001_bot_3f2a9c", variables["author"])
+        rows = answer["acme/infra"]["proposals"]
+        self.assertEqual(
+            {"number": 3, "source": "platform-agent/fix-3", "sourceRepo": "acme/infra", "labels": [],
+             "updated": "2026-10-02T00:00:00Z", "author": "project_1001_bot_3f2a9c"},
+            rows[0],
+        )
+        # A merge request from a fork is not from this repository.
+        self.assertEqual("", rows[1]["sourceRepo"])
+
+    def test_an_author_that_is_no_account_name_is_refused_before_the_request(self):
+        for author in ("", None, 'x" OR "1', "a b"):
+            graphql = Graphql()
+            with self.subTest(author=author), self.assertRaises(WorkspaceError):
+                forge().batch_list(graphql, ["acme/infra"], {**self.query("proposals-open"), "author": author})
+            self.assertEqual([], graphql.sent)
+
+    def test_the_head_revision_is_the_last_commit_of_the_default_branch(self):
+        graphql = Graphql({
+            "r0": {"repository": {"tree": {"lastCommit": {"sha": "a" * 40}}}},
+            "r1": {"repository": {"tree": None}},
+        })
+        answers = forge().batch_list(graphql, ["acme/infra", "acme/empty"], self.query("head-revision"))
+        document, variables = graphql.sent[0]
+        self.assertEqual("query($r0: ID!, $r1: ID!) {", document[: document.index("{") + 1])
+        self.assertEqual({"r0": "acme/infra", "r1": "acme/empty"}, variables)
+        self.assertEqual({"revision": "a" * 40}, answers["acme/infra"])
+        # A project with no commit yet has no head.
+        self.assertEqual({"revision": ""}, answers["acme/empty"])
+
+    def test_a_project_gitlab_answers_null_for_fails_the_request_by_name(self):
+        # Null is GitLab's answer for a project that is gone and for one the token cannot read.
+        graphql = Graphql({"r0": {"repository": {"tree": {"lastCommit": {"sha": "a" * 40}}}}, "r1": None})
+        with self.assertRaises(WorkspaceError) as caught:
+            forge().batch_list(graphql, ["acme/infra", "acme/gone"], self.query("head-revision"))
+        self.assertEqual(404, caught.exception.status)
+        self.assertEqual("acme/gone", caught.exception.fields["repository"])
+        self.assertIn("acme/gone", str(caught.exception))
+
+    def test_a_key_the_answer_carries_beside_the_aliases_is_never_read(self):
+        graphql = Graphql({
+            "r0": {"repository": {"tree": {"lastCommit": {"sha": "a" * 40}}}},
+            "r9": {"repository": {"tree": {"lastCommit": {"sha": "b" * 40}}}},
+            "other/project": {"repository": {"tree": {"lastCommit": {"sha": "c" * 40}}}},
+        })
+        self.assertEqual(
+            {"acme/infra": {"revision": "a" * 40}},
+            forge().batch_list(graphql, ["acme/infra"], self.query("head-revision")),
+        )
+
+    def test_a_number_arrives_as_text_and_leaves_as_a_number(self):
+        graphql = Graphql({"r0": {"issues": {"nodes": [issue_node(12), issue_node("x12"), {"iid": 5, "labels": None}]}}})
+        rows = forge().batch_list(graphql, ["acme/infra"], self.query("issues-labelled", label="x"))["acme/infra"]["issues"]
+        self.assertEqual([12, None, 5], [row["number"] for row in rows])
+        self.assertEqual([], rows[2]["labels"])
+
+    def test_a_refusal_of_the_combined_request_is_passed_on(self):
+        refused = WorkspaceError("the forge refused a combined request", status=502, code="FORGE_CALL_FAILED")
+        with self.assertRaises(WorkspaceError) as caught:
+            forge().batch_list(Graphql(refused), ["acme/infra"], self.query("head-revision"))
+        self.assertIs(refused, caught.exception)
+
+
+class QuotaWindowTest(unittest.TestCase):
+    def test_the_limit_gitlab_reports_is_a_minutes(self):
+        # `RateLimit-Limit` is the quota of the current minute, so the budget
+        # spreads it over one.
+        self.assertEqual(60.0, GitLabForge.quota_window_seconds)
+        self.assertEqual({}, dict(GitLabForge.quota_windows))
+        self.assertEqual("core", GitLabForge.quota_resource("https://gitlab.com/api/graphql"))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1154,6 +1154,52 @@ class FixtureDriftTest(unittest.TestCase):
         self.assertEqual(verdict["verdict"], "infra")
 
 
+class ReplayMarkerTest(unittest.TestCase):
+    """Each case's `replay` folds its repetitions' `reps[].replay`
+    (SCHEMA.md); it is a label, so the verdict is the same without it."""
+
+    def marked(self, *states):
+        t = task("case-r", "p" * len(states))
+        for r, state in zip(t["reps"], states):
+            if state is not None:
+                r["replay"] = state
+        return t
+
+    def test_a_served_repetition_marks_the_case(self):
+        self.assertEqual(classify.replay_of(self.marked({"state": "served", "served_requests": 3}, None, None)), {"served": True, "served_requests": 3, "unavailable": []})
+
+    def test_the_served_requests_are_summed_over_the_repetitions(self):
+        got = classify.replay_of(self.marked({"state": "served", "served_requests": 3, "requests": 4}, {"state": "served", "served_requests": 5}, {"state": "unavailable", "reason": "not_recorded"}))
+        self.assertEqual(got, {"served": True, "served_requests": 8, "unavailable": ["not_recorded"]})
+        for count in (None, "3", True, -2):
+            self.assertEqual(classify.replay_of(self.marked({"state": "served", "served_requests": count}))["served_requests"], 0, count)
+
+    def test_a_fully_live_case_has_no_marker(self):
+        self.assertIsNone(classify.replay_of(self.marked(None, None, None)))
+        self.assertIsNone(classify.replay_of({"name": "case-r", "result": "pass"}), "a single-rep-era task")
+
+    def test_unavailable_counts_give_their_reasons_and_never_claim_replay(self):
+        got = classify.replay_of(self.marked({"state": "unavailable", "reason": "not_recorded"}, {"state": "unavailable", "reason": "collection_incomplete"}, {"state": "unavailable", "reason": "not_recorded"}))
+        self.assertEqual(got, {"served": False, "served_requests": 0, "unavailable": ["collection_incomplete", "not_recorded"]})
+        self.assertEqual(classify.replay_of(self.marked({"state": "unavailable"}))["unavailable"], ["unrecognised"])
+        self.assertIsNone(classify.replay_of(self.marked({"state": "other"}, "served")), "an unknown shape is no marker")
+
+    def test_the_verdict_is_the_same_with_and_without_the_marker(self):
+        finished = datetime(2026, 9, 8, 15, 0, tzinfo=timezone.utc)
+        for failing in ((), (sorted(ADMITTED)[0],)):
+            live = run(1, 913, finished, tasks=gate_tasks(failing))
+            replayed = run(1, 913, finished, tasks=gate_tasks(failing))
+            for t in replayed["tasks"]:
+                t["reps"][0]["replay"] = {"state": "served", "served_requests": 4, "requests": 6}
+                t["reps"][1]["replay"] = {"state": "unavailable", "reason": "collection_incomplete"}
+            plain, marked = classify_run(live, [live]), classify_run(replayed, [replayed])
+            self.assertTrue(all(c["replay"] == {"served": True, "served_requests": 4, "unavailable": ["collection_incomplete"]} for c in marked["cases"]))
+            self.assertTrue(all(c["replay"] is None for c in plain["cases"]))
+            for c in marked["cases"] + plain["cases"]:
+                c.pop("replay")
+            self.assertEqual(marked, plain)
+
+
 # A stored-report miss's reason ends with the finding ids its document held
 # (bench/kube_agents_bench/verifiers.py stored_ids_note). An id can hold
 # `rate-limit`, which STORM_REASON_RE reads as a rate-limited run.
