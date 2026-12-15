@@ -531,8 +531,13 @@ class Stack:
                 raise RuntimeError("plan_state needs gate_pull: the plan's first phase waits on the gate pull request")
             if not self.settings.project_repo or not self.settings.project_token_file:
                 raise RuntimeError("plan_state needs project_repo and project_repo_write_token_file")
+        # The project repository is cleaned only through its client, so a
+        # half-set pair would skip removing what a killed run left there.
+        if self.settings.project_repo or self.settings.project_token_file:
+            if not self.settings.project_repo or not self.settings.project_token_file:
+                raise RuntimeError("project_repo and project_repo_write_token_file must be set together")
             if self.project is None:
-                raise RuntimeError("plan_state needs a client for project_repo")
+                raise RuntimeError("project_repo needs a client")
         if self.settings.project_repo and self.settings.project_repo.lower() == self.settings.gitops_repo.lower():
             raise RuntimeError("project_repo must not be the GitOps repository: the curator indexes plans only from a project repository")
 

@@ -511,7 +511,7 @@ def test_without_the_plan_inputs_the_plant_opens_no_gate_and_writes_no_plan():
 
 def test_a_merged_gate_lands_its_labelled_file_outside_clusters():
     github = FakeGitHub()
-    plan_stack(github, None, gate_pull=plant.GATE_PULL_MERGED).plant()
+    plan_stack(github, FakeGitHub(repo=PROJECT), gate_pull=plant.GATE_PULL_MERGED).plant()
     (gate,) = gate_pulls(github)
     assert gate["state"] == "merged"
     assert gate["head"].startswith(plant.SEED_BRANCH_PREFIX)
@@ -521,7 +521,7 @@ def test_a_merged_gate_lands_its_labelled_file_outside_clusters():
 
 def test_an_open_gate_stays_open_and_off_the_default_branch():
     github = FakeGitHub()
-    plan_stack(github, None, gate_pull=plant.GATE_PULL_OPEN).plant()
+    plan_stack(github, FakeGitHub(repo=PROJECT), gate_pull=plant.GATE_PULL_OPEN).plant()
     (gate,) = gate_pulls(github)
     assert gate["state"] == "open"
     assert plant.GATE_PATH not in github.files["main"]
@@ -530,8 +530,8 @@ def test_an_open_gate_stays_open_and_off_the_default_branch():
 def test_a_replant_over_a_merged_gate_file_merges_a_new_gate():
     # The leftover file would make the new gate branch's add of it fail.
     github = FakeGitHub()
-    plan_stack(github, None, build="8100", gate_pull=plant.GATE_PULL_MERGED).plant()
-    plan_stack(github, None, build="8101", gate_pull=plant.GATE_PULL_MERGED).plant()
+    plan_stack(github, FakeGitHub(repo=PROJECT), build="8100", gate_pull=plant.GATE_PULL_MERGED).plant()
+    plan_stack(github, FakeGitHub(repo=PROJECT), build="8101", gate_pull=plant.GATE_PULL_MERGED).plant()
     newest = [p for p in gate_pulls(github) if "8101" in p["head"]]
     assert [p["state"] for p in newest] == ["merged"]
 
@@ -685,7 +685,7 @@ def test_teardown_removes_the_plan_its_lessons_and_the_gate_file_and_leaves_othe
 def test_plant_refuses_a_gate_file_that_is_not_its_own_and_writes_nothing():
     github = FakeGitHub(files={plant.GATE_PATH: "a team's own file\n"})
     with pytest.raises(RuntimeError, match="not this stack's"):
-        plan_stack(github, None, gate_pull=plant.GATE_PULL_MERGED).plant()
+        plan_stack(github, FakeGitHub(repo=PROJECT), gate_pull=plant.GATE_PULL_MERGED).plant()
     assert github.writes == []
 
 
@@ -731,6 +731,9 @@ def test_plant_records_the_gate_and_the_plan(tmp_path):
         ({"gate_pull": "open", "plan_state": "active", "project_repo": ""}, "needs project_repo"),
         ({"gate_pull": "open", "plan_state": "active", "project_token_file": ""}, "needs project_repo"),
         ({"gate_pull": "open", "plan_state": "active", "project_repo": GITOPS.upper()}, "must not be the GitOps"),
+        ({"project_token_file": ""}, "must be set together"),
+        ({"gate_pull": "open", "project_token_file": ""}, "must be set together"),
+        ({"project_repo": ""}, "must be set together"),
     ],
 )
 def test_plant_refuses_inputs_it_cannot_honour_before_any_write(choices, why):
@@ -749,6 +752,24 @@ def test_a_plan_with_no_client_for_the_project_repository_is_refused():
                               project_token_file="/dev/null", gate_pull="open", plan_state="active")
     with pytest.raises(RuntimeError, match="needs a client"):
         plant.Stack(settings, FakeGitHub(), None, today=lambda: TODAY).plant()
+
+
+def test_a_project_repository_with_no_client_is_refused_without_a_plan():
+    settings = plant.Settings(gitops_repo=GITOPS, token_file="/dev/null", cluster=CLUSTER, project_repo=PROJECT,
+                              project_token_file="/dev/null")
+    github = FakeGitHub()
+    with pytest.raises(RuntimeError, match="needs a client"):
+        plant.Stack(settings, github, None, today=lambda: TODAY).plant()
+    assert github.writes == []
+
+
+def test_teardown_refuses_a_half_set_project_pair_before_any_write():
+    github, project = FakeGitHub(), FakeGitHub(repo=PROJECT)
+    settings = plant.Settings(gitops_repo=GITOPS, token_file="/dev/null", cluster=CLUSTER, build_id="8100",
+                              project_repo=PROJECT)
+    with pytest.raises(RuntimeError, match="must be set together"):
+        plant.Stack(settings, github, project, today=lambda: TODAY, sleep=lambda _s: None).teardown()
+    assert github.writes == [] and project.writes == []
 
 
 def test_the_pool_reset_knows_the_gate_file():
@@ -796,7 +817,7 @@ def test_a_plant_with_the_project_repository_but_no_plan_removes_a_killed_runs_p
 
 def test_a_merge_that_landed_but_answered_an_error_is_taken_as_merged():
     github = FakeGitHub(merge_answers=[(502, True)])
-    plan_stack(github, None, gate_pull=plant.GATE_PULL_MERGED).plant()
+    plan_stack(github, FakeGitHub(repo=PROJECT), gate_pull=plant.GATE_PULL_MERGED).plant()
     (gate,) = gate_pulls(github)
     assert gate["state"] == "merged"
     assert plant.is_ours(github.files["main"][plant.GATE_PATH])
@@ -816,7 +837,7 @@ def test_a_merge_still_being_computed_is_tried_again():
 def test_a_merge_that_never_lands_fails_the_plant_and_cleans_up():
     github = FakeGitHub(merge_answers=[(405, False)] * (len(plant.RETRY_DELAYS_S) + 1))
     with pytest.raises(RuntimeError, match="cannot merge gate pull request"):
-        plan_stack(github, None, gate_pull=plant.GATE_PULL_MERGED).plant()
+        plan_stack(github, FakeGitHub(repo=PROJECT), gate_pull=plant.GATE_PULL_MERGED).plant()
     assert lessons(github) == {}
     assert [b for b in github.files if b.startswith(plant.SEED_BRANCH_PREFIX)] == []
 
