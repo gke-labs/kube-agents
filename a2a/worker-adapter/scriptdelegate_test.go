@@ -650,6 +650,11 @@ func TestAScriptsWaitReturnsEachChildsEndCappedAndScrubbed(t *testing.T) {
 	if out := waitOutcome(t, done, 45*time.Second); out.err != nil || out.res.State != lib.StateCompleted {
 		t.Fatalf("run: state=%q err=%v", out.res.State, out.err)
 	}
+	// The settled round was closed on the gateway, as a model's delivery
+	// closes it, so a later child's answer isn't left to this task.
+	if w := waitClosedParts(t, r.url, r.addressee, r.taskID); len(w) != 1 || w[0].Round != 0 {
+		t.Errorf("wait-closed parts = %+v, want one for round one", w)
+	}
 }
 
 // One round is live at a time, and a script makes at most the rounds the
@@ -761,6 +766,11 @@ func TestAScriptsWaitAnswersAtTheDeadlineReserveWithTheUnreportedEntry(t *testin
 	}
 	if took := time.Since(start); took > 4*time.Second {
 		t.Errorf("the task took %s; the wait should answer at the reserve, 2s in", took)
+	}
+	// The reserve settles the round, and settling it closes it on the
+	// gateway: the child still out isn't left to this task.
+	if w := waitClosedParts(t, r.url, r.addressee, r.taskID); len(w) != 1 || w[0].Round != 0 {
+		t.Errorf("wait-closed parts = %+v, want one for round one", w)
 	}
 }
 

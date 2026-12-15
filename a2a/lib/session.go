@@ -133,8 +133,9 @@ const (
 	EnvProfileDelegates = "A2A_PROFILE_DELEGATES"
 	// EnvProfileScriptsOnly is "true" on a profile worker whose AgentProfile
 	// sets spec.scriptsOnly, and empty on every other profile worker: the
-	// operator renders it on every worker pod, after every other entry, so
-	// neither an image's ENV nor anything earlier in the pod's env sets it.
+	// operator renders it on every worker pod, after every entry built from
+	// the profile's own fields, so neither an image's ENV nor the profile
+	// sets it.
 	// Only the literal "true" is on. With EnvProfileDelegates, it is the
 	// worker's own gate on a script run's delegate socket
 	// (ScriptDelegateRequest): a profile whose pods may run model turns never

@@ -54,6 +54,11 @@ on:
       # from this file across the module line, so an operator-only edit of the
       # directory or the key has to run it.
       - "k8s-operator/internal/controller/platformagent_schedule_destinations.go"
+      # worker-adapter's scriptdelegate_test.go reads the operator's scripts-only
+      # env entry from this file and runs the helper scripts' delegate client
+      # against the real worker, so an edit to either alone has to run it.
+      - "k8s-operator/internal/controller/agentprofile_pool.go"
+      - "agents/platform/scripts/delegate_client.py"
       # cmd/session-persona's tests read these from outside the module: the
       # cluster skills the worker image ships a session copy of, and the
       # broker policy the session's read tables must stay a subset of. An
@@ -191,6 +196,8 @@ jobs:
               - "k8s-operator/go.sum"
               - "k8s-operator/api/v1alpha1/session_resources.go"
               - "k8s-operator/internal/controller/platformagent_schedule_destinations.go"
+              - "k8s-operator/internal/controller/agentprofile_pool.go"
+              - "agents/platform/scripts/delegate_client.py"
               - "agents/cluster/skills/**"
               - "agents/tse/persona/**"
               - "agents/tse/skills/**"
