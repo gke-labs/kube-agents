@@ -770,8 +770,9 @@ def task_mode() -> bool:
     return bool(os.environ.get(TASK_TOKEN_FILE_ENV, "").strip())
 
 
-# The broker routes a report credential (one naming no target cluster:
-# task_credential.REPORT_TIER) is admitted on, and refused on every other,
+# The broker routes a report credential (one naming no target cluster, with a
+# trigger: task_credential.TaskClaims.report_only) is admitted on, and refused
+# on every other,
 # /v1/exec included (credential_proxy.REPORT_CREDENTIAL_ROUTES). A claims-only
 # credential (#5624) names no target either, and is withheld the same way,
 # except on the schedule tool's route: the broker treats it as no task
@@ -789,7 +790,9 @@ VCS_ROUTE = "/v1/vcs/"
 # REPORT_VCS_READ_SCHEDULES, I-145), and the client can't see that table, so
 # it sends the credential and the broker decides. For a schedule it doesn't
 # list, the request is refused as it was when sent with no task credential.
-REPORT_TIER = "unattended"
+# The same holds for the tier: a report credential is at a tier whose mode is
+# unattended, which only the broker's tiers file says (tier_modes), so the
+# client reads no tier and the broker refuses a credential at any other.
 REPO_READ_VCS_VERBS = frozenset({
     "identity",
     "clone",
@@ -869,9 +872,11 @@ def _unattended_write_path(path: str) -> bool:
 
 
 def _is_report_credential(nats: dict) -> bool:
-    # taskcred's ReportOnly, read unverified: a trigger, the report tier and no
-    # repository read (a claims-only credential carries no trigger).
-    return isinstance(nats.get("trigger"), dict) and nats.get("tier") == REPORT_TIER and nats.get("repo_read") is not True
+    # taskcred's ReportOnly, read unverified and without the tier: a trigger
+    # and no repository read. A claims-only credential carries no trigger, so
+    # the two never overlap. The tier's mode is the broker's to check: the
+    # agent pod has no tiers file, and a send filter decides nothing.
+    return isinstance(nats.get("trigger"), dict) and nats.get("repo_read") is not True
 
 
 def _audit_reports_path(path: str) -> bool:

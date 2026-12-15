@@ -41,11 +41,11 @@ func (m *mintLog) wrap(d *Dispatcher) {
 	if inner == nil {
 		return
 	}
-	d.mint = func(c taskcred.Claims) (string, error) {
+	d.mint = func(c taskcred.Claims, unattended taskcred.UnattendedMode) (string, error) {
 		m.mu.Lock()
 		m.claims = append(m.claims, c)
 		m.mu.Unlock()
-		return inner(c)
+		return inner(c, unattended)
 	}
 }
 
@@ -637,9 +637,13 @@ func (b *bus) submitRawParams(profile, tier, kind, taskID, capKey string, params
 // task waits to be offered again rather than failing.
 func TestACredentialThatCannotBeMintedOrReadBackSendsNoConfirm(t *testing.T) {
 	other, _ := signingKey(t)
-	for name, mint := range map[string]func(taskcred.Claims) (string, error){
-		"the mint fails":        func(taskcred.Claims) (string, error) { return "", errors.New("signer unavailable") },
-		"signed by another key": func(c taskcred.Claims) (string, error) { return taskcred.Mint(other, c) },
+	for name, mint := range map[string]func(taskcred.Claims, taskcred.UnattendedMode) (string, error){
+		"the mint fails": func(taskcred.Claims, taskcred.UnattendedMode) (string, error) {
+			return "", errors.New("signer unavailable")
+		},
+		"signed by another key": func(c taskcred.Claims, u taskcred.UnattendedMode) (string, error) {
+			return taskcred.MintWith(other, c, u)
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			b := newBus(t, "tse-0")

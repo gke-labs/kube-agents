@@ -44,7 +44,7 @@ func TestASessionCredentialVerifiesUnderTheSessionKeyOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("VerifySession refused a claims-only session credential: %v", err)
 	}
-	if !got.ClaimsOnly() || got.Pod != "chat-session-abc12" {
+	if !got.ClaimsOnly(nil) || got.Pod != "chat-session-abc12" {
 		t.Errorf("claims = %+v", got)
 	}
 	if _, err := VerifySession(token, sessionKeysFor(t, taskPub), now, testLifetime, testSkew); err == nil {

@@ -81,7 +81,7 @@ func VerifySession(token string, trusted SessionKeys, now time.Time, maxLifetime
 	if err != nil {
 		return Claims{}, fmt.Errorf("session credential: %w", err)
 	}
-	if !c.ClaimsOnly() {
+	if !c.ClaimsOnly(nil) {
 		return Claims{}, fmt.Errorf("a session credential must be claims-only: a requester and interactive, with no target, permit, trigger or scheduled run")
 	}
 	present, err := sessionAbsentClaimsPresent(token)

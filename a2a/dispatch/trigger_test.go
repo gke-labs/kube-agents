@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gke-labs/kube-agents/a2a/authcallout"
 	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/taskcred"
@@ -161,6 +162,13 @@ func TestTheProxyTokenCarriesTheAdmittedTrigger(t *testing.T) {
 // half and the dispatcher's log.
 func triggeredRun(t *testing.T, tier, trigger string, params map[string]string) (lib.DispatchMessage, string, string) {
 	t.Helper()
+	return triggeredRunAs(t, tier, "", &fakeVerifier{}, trigger, params)
+}
+
+// triggeredRunAs is triggeredRun for a profile whose unattended-mode tier is
+// unattendedTier ("" for none beyond the built-in one), checked by v.
+func triggeredRunAs(t *testing.T, tier, unattendedTier string, v Verifier, trigger string, params map[string]string) (lib.DispatchMessage, string, string) {
+	t.Helper()
 	b := newBus(t, "tse-1")
 	tiers := []string{"read", "unattended"}
 	if tier != "read" && tier != "unattended" {
@@ -169,12 +177,15 @@ func triggeredRun(t *testing.T, tier, trigger string, params map[string]string) 
 	b.ensure("tse", 2, 0, tiers...)
 	w := b.worker("tse", tier, "tse-1", answerAccept, time.Second)
 	ti := oneProfile("tse", 2)
-	ti.update(func(c *lib.DispatchConfig) { c.Profiles[0] = testProfile("tse", 2, tiers...) })
+	ti.update(func(c *lib.DispatchConfig) {
+		c.Profiles[0] = testProfile("tse", 2, tiers...)
+		c.Profiles[0].UnattendedTier = unattendedTier
+	})
 	ti.pool.Set("tse", tier, "tse-1")
 	ti.pool.SetUID("tse", tier, "tse-1", "uid-tse-1")
 	kp, pub := signingKey(t)
 	logs := &syncBuffer{}
-	b.runKeyedWith(ti, kp, 0, &fakeVerifier{}, func(d *Dispatcher) {
+	b.runKeyedWith(ti, kp, 0, v, func(d *Dispatcher) {
 		d.log = slog.New(slog.NewTextHandler(logs, nil))
 	})
 	env := submissionEnv(t, "tse", "task-1", "cap-ok", params)
@@ -257,10 +268,9 @@ func TestAReadTaskWithNoClusterGetsNoProxyToken(t *testing.T) {
 	}
 }
 
-// A task at a custom tier, even one in unattended mode, gets no report
-// credential: only the tier named unattended binds a trigger today (#6091),
-// so the mint keys on the name, and a trigger that reached a custom tier
-// anyway is dropped, not minted.
+// A task at a custom tier that is not in unattended mode for its profile
+// gets no report credential: the mint keys on the tier's mode, and a trigger
+// that reached an interactive-mode tier anyway is dropped, not minted.
 func TestACustomTierWithATriggerAndNoClusterGetsNoProxyToken(t *testing.T) {
 	confirm, pub, logs := triggeredRun(t, "nightly", scheduleTriggerJSON, nil)
 	if confirm.ProxyToken != "" {
@@ -269,6 +279,108 @@ func TestACustomTierWithATriggerAndNoClusterGetsNoProxyToken(t *testing.T) {
 	checkBusCredentialIsBare(t, confirm, pub)
 	if !strings.Contains(logs, "trigger dropped") {
 		t.Errorf("no log line for the dropped trigger in:\n%s", logs)
+	}
+}
+
+// nightlyUnattended is the tier table of a profile whose unattended-mode tier
+// is nightly: the mode the dispatcher minted with, for reading the
+// credential back.
+func nightlyUnattended(tier string) bool { return tier == "nightly" }
+
+// A task at the profile's own unattended-mode tier that a trigger started,
+// naming no cluster, gets a report credential as one at the built-in tier
+// does: the mint keys on the tier's mode (#6091). It reads back under that
+// mode, and not under taskcred's default, which knows the built-in tier
+// alone, so the dispatcher's mode is what admitted it.
+func TestACustomUnattendedModeTierWithATriggerAndNoClusterGetsAReportCredential(t *testing.T) {
+	confirm, pub, logs := triggeredRunAs(t, "nightly", "nightly", &fakeVerifier{}, scheduleTriggerJSON, nil)
+	if confirm.ProxyToken == "" {
+		t.Fatalf("no proxy token on the confirm; want a report credential:\n%s", logs)
+	}
+	proxyC, err := taskcred.VerifyWith(confirm.ProxyToken, []string{pub}, taskcred.AudienceCredentialProxy, time.Now(),
+		authcallout.DefaultTaskCredentialMaxLifetime, authcallout.TaskCredentialSkew, nightlyUnattended)
+	if err != nil {
+		t.Fatalf("the report credential does not verify under the profile's tier mode: %v", err)
+	}
+	want := taskcred.Trigger{Name: scheduleTrigger.Name, Origin: scheduleTrigger.Origin, Stream: scheduleTrigger.Stream}
+	if proxyC.Tier != "nightly" || proxyC.Target != nil || proxyC.Trigger == nil || *proxyC.Trigger != want || !proxyC.ReportOnly(nightlyUnattended) {
+		t.Errorf("proxy token: tier %q, target %+v, trigger %+v; want nightly, none, %+v, a report credential", proxyC.Tier, proxyC.Target, proxyC.Trigger, want)
+	}
+	if _, err := taskcred.Verify(confirm.ProxyToken, []string{pub}, taskcred.AudienceCredentialProxy, time.Now(),
+		authcallout.DefaultTaskCredentialMaxLifetime, authcallout.TaskCredentialSkew); err == nil {
+		t.Error("the custom-tier report credential verifies with no tier table: taskcred's default must know the built-in tier alone")
+	}
+	checkBusCredentialIsBare(t, confirm, pub)
+	if strings.Contains(logs, "trigger dropped") {
+		t.Errorf("a minted report credential was logged as dropped:\n%s", logs)
+	}
+}
+
+// grantVerifier answers with capability.PermitsProfileScript against a grant
+// for exactly what it is asked about, trigger included: the verifier's own
+// rules for a trigger's grant, not a fake's.
+type grantVerifier struct{}
+
+func (grantVerifier) CheckProfileRun(_ context.Context, _ capability.Ref, profile string, tier capability.Tier, target capability.Scope, trigger *capability.Trigger, childScript string, claims capability.RunClaims) (capability.Response, error) {
+	g := capability.Entry{Tier: tier, Scope: target, Profile: profile, Trigger: trigger}
+	checked, err := capability.PermitsProfileScript(g, profile, tier, target, trigger, childScript, claims)
+	return capability.Response{Allowed: err == nil, RunClaimsChecked: checked}, err
+}
+
+// End to end on the Go side (#6091): a schedule's grant at a custom
+// unattended-mode tier carries the trigger, the verifier permits the run on
+// it, and the dispatcher mints the report credential. The broker's half is
+// test_credential_proxy_profile's CustomTierReportCredentialTest, on a
+// credential of the same shape.
+func TestAScheduleGrantAtACustomUnattendedModeTierEndsInAReportCredential(t *testing.T) {
+	t.Cleanup(func() { capability.LoadTiers(nil) })
+	if skipped := capability.LoadTiers([]capability.TierDefinition{{Name: "nightly", Mode: capability.TierModeUnattended}}); len(skipped) != 0 {
+		t.Fatalf("the tier definition was skipped: %v", skipped)
+	}
+	grant := capability.Entry{Tier: "nightly", Scope: "project/p", Delegate: "dispatcher", Profile: "tse", Trigger: &scheduleTrigger}
+	if err := grant.Validate(); err != nil {
+		// The grant side of a trigger at a custom unattended-mode tier
+		// lands separately; until it does, capability refuses the grant by
+		// the tier's name, and there is no run to mint for.
+		t.Skipf("capability does not yet bind a trigger at a custom unattended-mode tier: %v", err)
+	}
+	confirm, pub, logs := triggeredRunAs(t, "nightly", "nightly", grantVerifier{}, scheduleTriggerJSON, nil)
+	if confirm.ProxyToken == "" {
+		t.Fatalf("no report credential minted:\n%s", logs)
+	}
+	proxyC, err := taskcred.VerifyWith(confirm.ProxyToken, []string{pub}, taskcred.AudienceCredentialProxy, time.Now(),
+		authcallout.DefaultTaskCredentialMaxLifetime, authcallout.TaskCredentialSkew, nightlyUnattended)
+	if err != nil || !proxyC.ReportOnly(nightlyUnattended) || proxyC.Trigger == nil || proxyC.Trigger.Name != scheduleTrigger.Name {
+		t.Fatalf("proxy token %+v, err %v; want a report credential carrying the trigger", proxyC, err)
+	}
+}
+
+// Every Go verifier still refuses a trigger at an interactive-mode tier: the
+// grant (capability), and taskcred under the dispatcher's mode, where a
+// trigger with no target at a tier not in unattended mode is no report
+// credential.
+func TestATriggerAtAnInteractiveModeTierIsRefused(t *testing.T) {
+	t.Cleanup(func() { capability.LoadTiers(nil) })
+	capability.LoadTiers([]capability.TierDefinition{{Name: "oncall", Mode: capability.TierModeInteractive}})
+	for _, tier := range []capability.Tier{capability.TierRead, "oncall"} {
+		grant := capability.Entry{Tier: tier, Scope: "project/p", Delegate: "dispatcher", Profile: "tse", Trigger: &scheduleTrigger}
+		if err := grant.Validate(); err == nil {
+			t.Errorf("a trigger's grant at interactive-mode tier %q validated", tier)
+		}
+		kp, _ := signingKey(t)
+		c := taskcred.Claims{Task: "task-1", Profile: "tse", Tier: string(tier), Pod: "tse-1", PodUID: "uid-tse-1",
+			Audience: taskcred.AudienceCredentialProxy, Expires: time.Now().Add(time.Minute),
+			Trigger: &taskcred.Trigger{Name: scheduleTrigger.Name, Origin: scheduleTrigger.Origin}}
+		for name, mode := range map[string]taskcred.UnattendedMode{"the default": nil, "the profile's mode": nightlyUnattended} {
+			if _, err := taskcred.MintWith(kp, c, mode); err == nil {
+				t.Errorf("taskcred minted a report credential at interactive-mode tier %q under %s", tier, name)
+			}
+		}
+	}
+	// And the dispatcher mints nothing for one.
+	confirm, _, logs := triggeredRunAs(t, "oncall", "nightly", &fakeVerifier{}, scheduleTriggerJSON, nil)
+	if confirm.ProxyToken != "" || !strings.Contains(logs, "trigger dropped") {
+		t.Errorf("a trigger at an interactive-mode tier: proxy token %q; want none, logged as dropped:\n%s", confirm.ProxyToken, logs)
 	}
 }
 

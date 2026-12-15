@@ -1891,10 +1891,10 @@ class TestTaskCredential(SubmittedPayloadTestCase):
         ):
             with self.subTest(path=path):
                 self.assertEqual({}, self.headers_for(path))
-        # A trigger at another tier, or no trigger (a claims-only credential),
-        # is no report credential: it goes on no version-control route.
+        # No trigger (a claims-only credential, or none at all) is no report
+        # credential: it goes on no version-control route. A trigger at any
+        # tier is sent (the test above); the broker checks the tier's mode.
         for nats in (
-            {"type": "task", "tier": "read", "trigger": {"name": "schedule/s"}},
             {"type": "task", "tier": "unattended"},
             {"type": "task", "tier": "unattended", "trigger": "schedule/s"},
             {"type": "task", "tier": "read", "requester": {"subject": "u"}, "interactive": True},
@@ -1929,11 +1929,10 @@ class TestTaskCredential(SubmittedPayloadTestCase):
             ):
                 with self.subTest(path=path, permits=nats.get("permits")):
                     self.assertEqual({}, self.headers_for(path))
-        # Only a report credential: a trigger at another tier, no trigger, a
-        # claims-only credential and a repository-read credential go on no
-        # write verb, with a permit claim or without one.
+        # Only a report credential: no trigger, a claims-only credential and a
+        # repository-read credential go on no write verb, with a permit claim
+        # or without one.
         for nats in (
-            {"type": "task", "tier": "read", "trigger": trigger, "permits": ["vcs:unattended-write"]},
             {"type": "task", "tier": "unattended", "permits": ["vcs:unattended-write"]},
             {"type": "task", "tier": "unattended", "trigger": "schedule/s"},
             self.CLAIMS_ONLY_NATS,
@@ -1959,10 +1958,24 @@ class TestTaskCredential(SubmittedPayloadTestCase):
         self.assertEqual(credential_proxy.PROFILE_PERMIT_GATED_VCS_VERBS, verbs - credential_proxy_client.REPO_READ_VCS_VERBS)
         self.assertLessEqual(verbs, credential_proxy.ROLE_VCS_VERBS[credential_proxy.CALLER_ROLE_PROFILE])
 
-    def test_the_report_tier_is_the_verifiers(self):
-        import task_credential
-
-        self.assertEqual(task_credential.REPORT_TIER, credential_proxy_client.REPORT_TIER)
+    def test_a_report_credential_at_a_custom_tier_is_sent_on_the_version_control_read_verbs(self):
+        # The client reads no tier: a report credential at a custom
+        # unattended-mode tier goes where one at the built-in tier goes, and
+        # the broker, which reads the tiers file, decides. A claims-only
+        # credential at the same tier still goes on none of them.
+        trigger = {"name": "schedule/s", "origin": "builtin", "stream": "s"}
+        token = self.jwt_shaped({"type": "task", "tier": "nightly", "trigger": trigger})
+        self.token_path.write_text(token, encoding="utf-8")
+        sent = {credential_proxy_client.TASK_CREDENTIAL_HEADER: token}
+        for verb in sorted(credential_proxy_client.REPO_READ_VCS_VERBS | credential_proxy_client.UNATTENDED_WRITE_VCS_VERBS):
+            with self.subTest(verb=verb):
+                self.assertEqual(sent, self.headers_for("/v1/vcs/" + verb))
+        self.assertEqual(sent, self.headers_for("/v1/audit-reports"))
+        self.assertEqual({}, self.headers_for("/v1/exec"))
+        self.token_path.write_text(self.jwt_shaped({**self.CLAIMS_ONLY_NATS, "tier": "nightly"}), encoding="utf-8")
+        for verb in sorted(credential_proxy_client.REPO_READ_VCS_VERBS | credential_proxy_client.UNATTENDED_WRITE_VCS_VERBS):
+            with self.subTest(claims_only=verb):
+                self.assertEqual({}, self.headers_for("/v1/vcs/" + verb))
 
     def test_the_repo_read_verbs_are_the_brokers(self):
         import credential_proxy

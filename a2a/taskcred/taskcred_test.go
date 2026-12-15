@@ -421,8 +421,8 @@ func TestATargetlessProxyCredentialIsAReportOrClaimsOnlyCredential(t *testing.T)
 	if err != nil || got.Target != nil || got.Trigger == nil || *got.Trigger != trig || got.Tier != ReportTier {
 		t.Fatalf("a report credential: %+v, %v", got, err)
 	}
-	if !got.ReportOnly() || got.ClaimsOnly() {
-		t.Errorf("a report credential: ReportOnly %v, ClaimsOnly %v; want true, false", got.ReportOnly(), got.ClaimsOnly())
+	if !got.ReportOnly(nil) || got.ClaimsOnly(nil) {
+		t.Errorf("a report credential: ReportOnly %v, ClaimsOnly %v; want true, false", got.ReportOnly(nil), got.ClaimsOnly(nil))
 	}
 
 	for name, edit := range map[string]func(*Claims){
@@ -863,7 +863,7 @@ func TestMintRefusesAProjectTargetThatValidateAdmits(t *testing.T) {
 
 	c := base
 	c.Target = &Target{Project: "proj-a"}
-	if err := c.validate(); err != nil {
+	if err := c.validate(nil); err != nil {
 		t.Fatalf("validate refuses a project target: %v", err)
 	}
 	if _, err := Mint(kp, c); err == nil || !strings.Contains(err.Error(), "not minted yet") {
@@ -892,7 +892,7 @@ func TestMintRefusesAProjectTargetThatValidateAdmits(t *testing.T) {
 		c := base
 		c.Target = &Target{Project: "proj-a"}
 		edit(&c)
-		if err := c.validate(); err == nil {
+		if err := c.validate(nil); err == nil {
 			t.Errorf("%s beside a project target: validate admits it; want a refusal", name)
 		}
 	}

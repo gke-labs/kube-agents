@@ -37,7 +37,8 @@ none. Both verifiers hold that rule (`agents/platform/scripts/task_credential.py
   name no project (`GCLOUD_PROJECTLESS_SURFACES`, among them `billing`, `storage`,
   `organizations` and `resource-manager`), `projects list` and `projects search`, the flags
   `--organization`, `--folder` and `--billing-account`, and `gcloud config` and `gcloud auth`.
-- With no target, a task gets a broker credential only at the `unattended` tier with a trigger.
+- With no target, a task gets a broker credential only at a tier in unattended mode with a trigger:
+  the built-in `unattended` tier, or a tier the tiers file defines in that mode.
   That credential reaches the audit-report routes of `REPORT_CREDENTIAL_ROUTES` in
   `credential_proxy.py`, plus the seven version-control read verbs for a schedule the broker's
   `REPORT_VCS_READ_SCHEDULES` table lists on the task's profile (it ships empty), and no other route. Each other task with no cluster gets no broker

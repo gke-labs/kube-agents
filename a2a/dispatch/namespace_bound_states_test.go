@@ -129,7 +129,7 @@ func TestGatewayBelowB_ATaskWithNoTargetGetsNoCredentialWithATarget(t *testing.T
 				}
 				return
 			}
-			if proxy := verifyAs(t, confirms[0].ProxyToken, pub, taskcred.AudienceCredentialProxy); !proxy.ClaimsOnly() || proxy.Target != nil {
+			if proxy := verifyAs(t, confirms[0].ProxyToken, pub, taskcred.AudienceCredentialProxy); !proxy.ClaimsOnly(nil) || proxy.Target != nil {
 				t.Errorf("the proxy token = %+v, want a claims-only credential with no target", proxy)
 			}
 		})

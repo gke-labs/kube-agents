@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import base64
 import json
+import os
+import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 import task_credential
 from task_credential import TaskCredentialError
@@ -1018,3 +1021,175 @@ class ClaimsOnlyTest(unittest.TestCase):
         ):
             with self.subTest(edit=name):
                 self.assertFalse(replace(report, **edit).report_only)
+
+
+# The fixtures' signing key, taskcred's fixtureKey(t, 0x11): a raw Ed25519 seed
+# of 32 0x11 bytes. Re-signing a fixture with it after an edit makes a token
+# the file's trusted key verifies, for a shape the Go minter makes only with a
+# tiers table it reads from its own config.
+FIXTURE_SEED = bytes([0x11]) * 32
+REPORT_FIXTURE = "a report credential: unattended, a builtin schedule trigger, no target"
+INTERACTIVE_FIXTURE = "an interactive credential with its requester"
+SCHEDULED_RUN_FIXTURE = "a scheduled run alone"
+CLAIMS_ONLY_CUSTOM_FIXTURE = "a claims-only credential at a custom tier"
+REPO_READ_CUSTOM_FIXTURE = "a repository-read credential at a custom tier"
+
+
+def _b64url(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def resigned(token: str, **nats_edits) -> str:
+    """token with its nats claims edited, signed again with FIXTURE_SEED."""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    header, payload, _ = token.split(".")
+    claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+    claims["nats"].update(nats_edits)
+    body = _b64url(json.dumps(claims, separators=(",", ":")).encode("utf-8"))
+    signature = Ed25519PrivateKey.from_private_bytes(FIXTURE_SEED).sign(f"{header}.{body}".encode("ascii"))
+    return f"{header}.{body}.{_b64url(signature)}"
+
+
+class ReportCredentialModeTest(unittest.TestCase):
+    """The report credential and its negative guards key on the tier's mode.
+
+    The mode comes from the tiers file A2A_TIERS_FILE names (tier_modes):
+    a custom tier in unattended mode carries a report credential, and none
+    of the shapes kept off the unattended tier; a tier the file doesn't
+    define in that mode is treated as before.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.doc = load_fixtures()
+        cls.cases = {case["name"]: case for case in cls.doc["cases"]}
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.tiers_file = os.path.join(directory.name, "tiers.json")
+        env = patch.dict(os.environ, {"A2A_TIERS_FILE": self.tiers_file})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def write_tiers(self, content: str) -> None:
+        tmp = self.tiers_file + ".new"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.replace(tmp, self.tiers_file)
+
+    def define(self, *definitions: tuple[str, str]) -> None:
+        self.write_tiers(json.dumps({"tiers": [{"name": n, "mode": m} for n, m in definitions]}))
+
+    def verify(self, token: str, now: int | None = None):
+        return task_credential.verify(
+            token, tuple(self.doc["trusted"]), now if now is not None else self.cases[REPORT_FIXTURE]["now"],
+            self.doc["max_lifetime_seconds"], self.doc["skew_seconds"],
+        )
+
+    def at(self, fixture: str, tier: str) -> str:
+        return resigned(self.cases[fixture]["token"], tier=tier)
+
+    def test_the_resigned_fixture_still_verifies(self):
+        # The re-signing helper itself: an unedited re-sign is accepted, so a
+        # refusal below is the edit's, not the signature's.
+        claims = self.verify(self.at(REPORT_FIXTURE, "unattended"))
+        self.assertTrue(claims.report_only)
+
+    def test_a_custom_unattended_mode_tier_carries_a_report_credential(self):
+        self.define(("nightly", "unattended"))
+        claims = self.verify(self.at(REPORT_FIXTURE, "nightly"))
+        self.assertEqual("nightly", claims.tier)
+        self.assertIsNone(claims.target)
+        self.assertTrue(claims.report_only)
+        self.assertFalse(claims.claims_only or claims.repo_read_only)
+
+    def test_a_tier_not_known_to_be_unattended_carries_none(self):
+        for name, definitions, tier in (
+            ("an unknown tier", [("nightly", "unattended")], "weekly"),
+            ("a custom interactive tier", [("oncall", "interactive")], "oncall"),
+            ("a redefined built-in", [("read", "unattended")], "read"),
+            ("a bad mode", [("nightly", "batch")], "nightly"),
+            ("a repeated definition", [("nightly", "interactive"), ("nightly", "unattended")], "nightly"),
+            ("a skipped first definition", [("nightly", "Unattended"), ("nightly", "unattended")], "nightly"),
+            ("a legacy tier", [("platform", "unattended")], "platform"),
+        ):
+            with self.subTest(case=name):
+                self.define(*definitions)
+                with self.assertRaisesRegex(TaskCredentialError, "names no target"):
+                    self.verify(self.at(REPORT_FIXTURE, tier))
+
+    def test_a_missing_or_unusable_file_admits_the_built_in_tier_alone(self):
+        for name, write in (
+            ("missing", None),
+            ("not JSON", "tiers: [nightly]"),
+            ("an unknown field", '{"tiers":[{"name":"nightly","mode":"unattended"}],"x":1}'),
+            ("trailing data", '{"tiers":[{"name":"nightly","mode":"unattended"}]}{}'),
+        ):
+            with self.subTest(file=name):
+                if os.path.exists(self.tiers_file):
+                    os.remove(self.tiers_file)
+                if write is not None:
+                    self.write_tiers(write)
+                self.assertTrue(self.verify(self.at(REPORT_FIXTURE, "unattended")).report_only)
+                with self.assertRaisesRegex(TaskCredentialError, "names no target"):
+                    self.verify(self.at(REPORT_FIXTURE, "nightly"))
+        with patch.dict(os.environ, {"A2A_TIERS_FILE": ""}):
+            self.assertTrue(self.verify(self.at(REPORT_FIXTURE, "unattended")).report_only)
+            with self.assertRaisesRegex(TaskCredentialError, "names no target"):
+                self.verify(self.at(REPORT_FIXTURE, "nightly"))
+
+    def test_the_negative_guards_refuse_a_custom_unattended_mode_tier(self):
+        self.define(("nightly", "unattended"))
+        claims_only = self.cases[CLAIMS_ONLY_CUSTOM_FIXTURE]
+        repo_read = self.cases[REPO_READ_CUSTOM_FIXTURE]
+        for name, token, now, pattern in (
+            # Interactive, so the run-claims guard refuses it before the
+            # targetless check; claims_only's own guard is the property test's.
+            ("claims-only", claims_only["token"], claims_only["now"], "interactive or names a scheduled run at tier 'nightly'"),
+            ("repository-read", repo_read["token"], repo_read["now"], "repository-read task credential is at tier 'nightly'"),
+            ("interactive", self.at(INTERACTIVE_FIXTURE, "nightly"), None, "interactive or names a scheduled run at tier 'nightly'"),
+            ("a scheduled run", self.at(SCHEDULED_RUN_FIXTURE, "nightly"), None, "interactive or names a scheduled run at tier 'nightly'"),
+        ):
+            with self.subTest(shape=name), self.assertRaisesRegex(TaskCredentialError, pattern):
+                self.verify(token, now)
+
+    def test_the_negative_guards_let_other_tiers_through_as_before(self):
+        # A custom interactive tier, and a tier with no known mode, pass every
+        # guard as any custom tier did before the mode was read.
+        claims_only = self.cases[CLAIMS_ONLY_CUSTOM_FIXTURE]
+        repo_read = self.cases[REPO_READ_CUSTOM_FIXTURE]
+        for definitions in ([("nightly", "interactive")], [("weekly", "unattended")]):
+            with self.subTest(file=definitions):
+                self.define(*definitions)
+                self.assertTrue(self.verify(claims_only["token"], claims_only["now"]).claims_only)
+                self.assertTrue(self.verify(repo_read["token"], repo_read["now"]).repo_read_only)
+                self.assertTrue(self.verify(self.at(INTERACTIVE_FIXTURE, "nightly")).interactive)
+                self.assertIsNotNone(self.verify(self.at(SCHEDULED_RUN_FIXTURE, "nightly")).scheduled_run)
+
+    def test_the_properties_read_the_mode(self):
+        # On TaskClaims directly, so each property's tier condition is seen
+        # without the verifier refusing first.
+        self.define(("nightly", "unattended"), ("oncall", "interactive"))
+        requester = task_credential.TaskRequester("slack", "hmac:0123456789abcdef0123456789abcdef")
+        trigger = task_credential.TaskTrigger("schedule/a", "builtin", "a")
+        base = task_credential.TaskClaims(
+            task="task-1", profile="auditor", tier="read", pod="auditor-read-x7k2p",
+            pod_uid="0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0", expires=2, issued_at=1, jti="j", issuer="i",
+            target=None,
+        )
+        report = replace(base, trigger=trigger)
+        claims_only = replace(base, requester=requester, interactive=True)
+        repo_read = replace(base, repo_read=True)
+        for tier, want_report, want_other in (
+            ("unattended", True, False),
+            ("nightly", True, False),
+            ("oncall", False, True),
+            ("weekly", False, True),
+            ("read", False, True),
+        ):
+            with self.subTest(tier=tier):
+                self.assertEqual(want_report, replace(report, tier=tier).report_only)
+                self.assertEqual(want_other, replace(claims_only, tier=tier).claims_only)
+                self.assertEqual(want_other, replace(repo_read, tier=tier).repo_read_only)

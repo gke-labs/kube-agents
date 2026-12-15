@@ -69,7 +69,7 @@ func TestAChildBelowATriggersRunGetsNoRepositoryReadCredentialEndToEnd(t *testin
 			b.waitTerminal("task-1", 10*time.Second)
 			got := false
 			for _, c := range confirmsOf(w) {
-				if c.ProxyToken != "" && verifyAs(t, c.ProxyToken, pub, taskcred.AudienceCredentialProxy).RepoReadOnly() {
+				if c.ProxyToken != "" && verifyAs(t, c.ProxyToken, pub, taskcred.AudienceCredentialProxy).RepoReadOnly(nil) {
 					got = true
 				}
 			}
@@ -96,8 +96,8 @@ func TestAnOptedInReadTaskNamingNoClusterGetsARepositoryReadCredential(t *testin
 				t.Fatalf("%d confirms; want one carrying a proxy token", len(confirms))
 			}
 			c := verifyAs(t, confirms[0].ProxyToken, pub, taskcred.AudienceCredentialProxy)
-			if !c.RepoReadOnly() || c.ClaimsOnly() || c.ReportOnly() {
-				t.Fatalf("proxy token %+v: RepoReadOnly %v, ClaimsOnly %v, ReportOnly %v; want a repository-read credential", c, c.RepoReadOnly(), c.ClaimsOnly(), c.ReportOnly())
+			if !c.RepoReadOnly(nil) || c.ClaimsOnly(nil) || c.ReportOnly(nil) {
+				t.Fatalf("proxy token %+v: RepoReadOnly %v, ClaimsOnly %v, ReportOnly %v; want a repository-read credential", c, c.RepoReadOnly(nil), c.ClaimsOnly(nil), c.ReportOnly(nil))
 			}
 			if c.Target != nil || len(c.Permits) != 0 || c.Trigger != nil || c.Requester != nil || c.Interactive || c.ScheduledRun != nil {
 				t.Errorf("proxy token carries more than repo_read: %+v", c)
@@ -130,7 +130,7 @@ func TestAnOptedInInteractiveTurnGetsARepositoryReadCredentialWithTheRequester(t
 		t.Fatalf("%d confirms; want one carrying a proxy token", len(confirms))
 	}
 	c := verifyAs(t, confirms[0].ProxyToken, pub, taskcred.AudienceCredentialProxy)
-	if !c.RepoReadOnly() || c.ClaimsOnly() || c.Interactive || c.Requester == nil ||
+	if !c.RepoReadOnly(nil) || c.ClaimsOnly(nil) || c.Interactive || c.Requester == nil ||
 		*c.Requester != (taskcred.Requester{Backend: "slack", Subject: testSubject}) {
 		t.Fatalf("proxy token %+v; want a repository-read credential carrying the requester and not interactive", c)
 	}
@@ -158,7 +158,7 @@ func TestWithoutTheOptInAReadTaskNamingNoClusterGetsNoRepositoryReadCredential(t
 	if len(confirms) != 1 || confirms[0].ProxyToken == "" {
 		t.Fatalf("%d confirms; want one carrying a claims-only proxy token", len(confirms))
 	}
-	if c := verifyAs(t, confirms[0].ProxyToken, pub, taskcred.AudienceCredentialProxy); !c.ClaimsOnly() || c.RepoRead {
+	if c := verifyAs(t, confirms[0].ProxyToken, pub, taskcred.AudienceCredentialProxy); !c.ClaimsOnly(nil) || c.RepoRead {
 		t.Fatalf("proxy token %+v; want the claims-only credential, as before", c)
 	}
 }
@@ -253,8 +253,8 @@ func TestTheRepositoryReadMintHoldsEveryGate(t *testing.T) {
 				t.Fatal("no proxy token minted")
 			}
 			c := verifyAs(t, proxy, pub, taskcred.AudienceCredentialProxy)
-			if (tc.mint == "repo-read") != c.RepoReadOnly() || (tc.mint == "target") != (c.Target != nil) || (tc.mint == "report") != c.ReportOnly() {
-				t.Fatalf("proxy token %+v (RepoReadOnly %v, ReportOnly %v); want %s", c, c.RepoReadOnly(), c.ReportOnly(), tc.mint)
+			if (tc.mint == "repo-read") != c.RepoReadOnly(nil) || (tc.mint == "target") != (c.Target != nil) || (tc.mint == "report") != c.ReportOnly(nil) {
+				t.Fatalf("proxy token %+v (RepoReadOnly %v, ReportOnly %v); want %s", c, c.RepoReadOnly(nil), c.ReportOnly(nil), tc.mint)
 			}
 			if tc.mint == "repo-read" && c.ScheduledRun != nil {
 				t.Fatalf("proxy token %+v carries a scheduled run; a repository-read credential never does", c)

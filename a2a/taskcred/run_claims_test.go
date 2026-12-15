@@ -234,8 +234,8 @@ func TestAClaimsOnlyCredential(t *testing.T) {
 		if got.Target != nil || got.Requester == nil || *got.Requester != testRequester || !got.Interactive {
 			t.Errorf("tier %s: claims %+v", tier, got)
 		}
-		if !got.ClaimsOnly() || got.ReportOnly() {
-			t.Errorf("tier %s: ClaimsOnly %v, ReportOnly %v; want true, false", tier, got.ClaimsOnly(), got.ReportOnly())
+		if !got.ClaimsOnly(nil) || got.ReportOnly(nil) {
+			t.Errorf("tier %s: ClaimsOnly %v, ReportOnly %v; want true, false", tier, got.ClaimsOnly(nil), got.ReportOnly(nil))
 		}
 		if _, err := Verify(handMintClaims(t, kp, now, c), []string{pub}, AudienceCredentialProxy, now, testLifetime, testSkew); err != nil {
 			t.Errorf("tier %s: Verify refused a hand-signed claims-only credential: %v", tier, err)
@@ -244,7 +244,7 @@ func TestAClaimsOnlyCredential(t *testing.T) {
 	// A credential with a target is never claims-only, run claims or not.
 	withTarget := proxyClaims(now)
 	withTarget.Requester, withTarget.Interactive = &testRequester, true
-	if withTarget.ClaimsOnly() || withTarget.ReportOnly() {
+	if withTarget.ClaimsOnly(nil) || withTarget.ReportOnly(nil) {
 		t.Error("a credential with a target reads as claims-only or report-only")
 	}
 
@@ -261,7 +261,7 @@ func TestAClaimsOnlyCredential(t *testing.T) {
 	} {
 		c := claimsOnlyClaims(now)
 		edit(&c)
-		if c.ClaimsOnly() {
+		if c.ClaimsOnly(nil) {
 			t.Errorf("%s: reads as claims-only", name)
 		}
 		if _, err := Mint(kp, c); err == nil {
@@ -275,7 +275,7 @@ func TestAClaimsOnlyCredential(t *testing.T) {
 	// the proxy's alone.
 	c := claimsOnlyClaims(now)
 	c.Audience = AudienceNATS
-	if c.ClaimsOnly() {
+	if c.ClaimsOnly(nil) {
 		t.Error("a nats credential reads as claims-only")
 	}
 	if _, err := Mint(kp, c); err == nil {
