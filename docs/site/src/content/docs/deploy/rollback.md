@@ -276,7 +276,9 @@ and earlier overwrite none, so with those every other default-profile plugin dir
 
 Cron definitions are merged per job id: `N-1`'s image wins every key
 it ships, the scheduler's own state stays, and a job only `N` shipped keeps its entry and keeps
-firing, now against `N-1`'s tools. The rest of what the image seeds is copied with `cp -ru`,
+firing, now against `N-1`'s tools. The exception is a job the Hermes cron off-switch keeps off
+because its built-in AgentSchedule runs it: from the release that carries the off-switch, it stays
+off on a rollback while the operator still marks it. The rest of what the image seeds is copied with `cp -ru`,
 which skips any file the volume holds that is newer, so those files stay at `N`'s copy, and the
 state the agent itself wrote is kept.
 

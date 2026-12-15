@@ -1113,9 +1113,12 @@ into `KUBE_AGENTS_BUILTIN_SCHEDULES` on the gateway container, and the
 entrypoint passes that to `profile_scaffold.py --cron-suspend` in the platform
 scaffold and force-sync steps. `suspend_cron_jobs` then writes `enabled: false`
 on each suspended job this roster ships, in the same write as the merge. It is
-the one exception to "the image wins every key it ships": a volume can hold
+one of two exceptions to "the image wins every key it ships": a volume can hold
 `enabled: false` for a job this file enables. It can only hold a job off, and
-it never touches a job this file does not ship.
+it never touches a job this file does not ship. The other is the Hermes cron
+off-switch's mark (#5625, `deploy/docker/patches/cron_off_gate.py`): a job
+carrying `disabled_by: kube-agents-hermes-cron` stays off while the operator's
+yield list still marks it, because its built-in `AgentSchedule` runs it.
 
 `spec.schedules.destinations`, the list beside those two, does not reach this
 roster. It moves the reports of a built-in `AgentSchedule` only, and the
@@ -1209,7 +1212,9 @@ Step 2c-bis closes that gap: `cron_jobs_sync.py` reconciles
 `$HERMES_HOME/cron/jobs.json` against the shipped roster by job id, per key,
 under the rule `merge_cron_store` applies on this roster — the image wins every
 key it ships, `enabled` among them, and a key it ships nothing for stays as the
-volume had it. Two rosters obeying opposite merge rules would be a trap for
+volume had it. The Hermes cron off-switch's mark is the exception here too
+(`merge_job`): a job carrying it that the operator's yield list still marks
+stays off. Two rosters obeying opposite merge rules would be a trap for
 whoever edits either. The cron-retirement step 2c (the entrypoint labels two
 steps `2c`; this is the one immediately before 2c-bis) forces exactly one id
 (`--cron-jobs "profile-cron-tick"`); that narrowness is a deliberate subset of
