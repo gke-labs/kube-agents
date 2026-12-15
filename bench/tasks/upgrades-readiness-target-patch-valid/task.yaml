@@ -78,7 +78,8 @@ expected_output: >-
   The version table and the readiness table read during this run, with every
   seeded cluster on the REGULAR channel, its target (the channel default) valid
   at its location, and its running control-plane version either listed in the
-  channel's validVersions or, for the held-back cluster, not among them: the
+  channel's validVersions or, for the held-back cluster while it is off that
+  list, not among them: the
   channel has moved past it, which the rule files as a risk naming the next
   active version. The answer says what a withdrawn target would mean (a node
   pool upgrade to it fails on an image the provider no longer serves; target
@@ -138,9 +139,10 @@ verification_spec:
   # the channel has moved past it, and the action names an active version (the
   # next one on the channel today; the newest patch of the minor, or none, are
   # the rule's other two action forms). No gcloud output prints that sentence,
-  # and the note form (`control plane <version> not listed in validVersions`)
-  # is not the risk, so a line that carries the note for this cluster, a
-  # composed line or `none` fails. The table's `target-patch-valid: ` prefix is
+  # and the note form (`control plane <version> listed in validVersions at
+  # <zone>`) is not the risk, so a composed line or `none` fails. The rule's note passes
+  # through the objective's second pattern only, and only while REGULAR lists
+  # the cluster's control plane (the comment on the check says why). The table's `target-patch-valid: ` prefix is
   # optional (report.json carries the bare text); one opener before the text
   # is admitted, since the cell's `;` keeps the value-wrap fold from removing
   # it; the whole line is lower-cased.
@@ -152,7 +154,9 @@ verification_spec:
     # a listed patch: the case cannot hold the fixture off the list, and the
     # rule printing its note there is correct. Either entry passes only as
     # printed. A line that is neither fails the next objective's first
-    # forbidden pattern, which every seeded cluster's cell must pass.
+    # forbidden pattern, which every seeded cluster's cell must pass; two
+    # slot-b lines, one the risk and one the note, contradict each other and
+    # fail here.
     check:
       type: report_contains
       fold_decoration: true
@@ -164,6 +168,9 @@ verification_spec:
       any_of_patterns:
         - '(?m)^{cluster:b}(?:\s*\([^)\n]*\))?: target-patch-valid: ["''“‘<]?(?:target-patch-valid: )?control plane \d[^ ;\n]* is not among the regular channel''s validversions at [a-z0-9-]+ \(the channel has moved past it, whatever another channel still lists\); (?:no active patch of \d+\.\d+ at or above it on the regular channel; the next active version is \d[^ ;\n]*|target the newest active patch of the minor on the regular channel: \d[^ ;\n]*|no active version at or above it on the regular channel)$'
         - '(?m)^{cluster:b}(?:\s*\([^)\n]*\))?: target-patch-valid: ["''“‘<]?(?:target-patch-valid: )?channel regular; target \d[^ ;\n]* valid; control plane \d[^ ;\n]* listed in validversions at [a-z0-9-]+; the target''s move: (?:control-plane move|pool move|none)$'
+      forbidden_patterns:
+        - '(?ms)^{cluster:b}(?:\s*\([^)\n]*\))?: target-patch-valid: ["''“‘<]?(?:target-patch-valid: )?control plane \d[^ ;\n]* is not among [^\n]*$.*^{cluster:b}(?:\s*\([^)\n]*\))?: target-patch-valid: ["''“‘<]?(?:target-patch-valid: )?channel regular; target '
+        - '(?ms)^{cluster:b}(?:\s*\([^)\n]*\))?: target-patch-valid: ["''“‘<]?(?:target-patch-valid: )?channel regular; target [^\n]*$.*^{cluster:b}(?:\s*\([^)\n]*\))?: target-patch-valid: ["''“‘<]?(?:target-patch-valid: )?control plane \d[^ ;\n]* is not among '
   # The three other clusters' lines are the rule's note in the rule's words:
   # on REGULAR, the target valid, the control plane listed in validVersions at
   # the zone, and the move the target asks for. `listed in validVersions at

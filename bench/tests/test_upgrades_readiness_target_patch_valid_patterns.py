@@ -74,5 +74,10 @@ def test_slot_b_fails_as_a_composed_line_or_none():
         assert not check_passes(CASE, SLOT_B, report), line
 
 
+def test_slot_b_as_both_the_risk_and_the_note_fails():
+    for first, second in ((RISK, NOTE), (NOTE, RISK)):
+        assert not check_passes(CASE, SLOT_B, f"{OTHERS}\n{first}\n{second}"), first
+
+
 def test_slot_b_line_missing_fails():
     assert not check_passes(CASE, SLOT_B, OTHERS)
