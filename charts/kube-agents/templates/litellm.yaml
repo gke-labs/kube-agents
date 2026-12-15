@@ -914,6 +914,8 @@ spec:
   ephemeral storage from the volume.
 */}}
 {{- $replayShadowDataSize := "2Gi" }}
+{{- /* Where the proxy reads the litellm-config ConfigMap (REPLAY_LITELLM_CONFIG_DIR). */}}
+{{- $replayShadowLitellmConfigDir := "/etc/replay-proxy/litellm-config" }}
 {{- $replayShadowDataMaxBytes := 1610612736 }}
 {{- /*
   The mode (values.yaml, replayShadow.mode). Record and replay keep saved
@@ -1058,13 +1060,18 @@ spec:
               value: {{ $replayShadowSegmentSeconds | quote }}
             - name: REPLAY_DATA_MAX_BYTES
               value: {{ $replayShadowDataMaxBytes | quote }}
-            # What the LiteLLM pods are running, part of every fingerprint:
-            # the same checksum their checksum/config annotation carries, and
-            # their image. A change to either rolls the proxy with them.
+            # What the LiteLLM pods are running: the same checksum their
+            # checksum/config annotation carries, and their image. Every log
+            # line carries both, and a change to either rolls the proxy with
+            # them. The key holds only what of them can change an answer: the
+            # proxy reads that from the ConfigMap mounted below, and keeps the
+            # image's tag without its digest (hack/replay-proxy/litellm_key.py).
             - name: REPLAY_LITELLM_CONFIG_CHECKSUM
               value: {{ $checksumInput | sha256sum | quote }}
             - name: REPLAY_LITELLM_IMAGE
               value: "{{ include "kube-agents.thirdPartyImage" (dict "repository" .Values.litellm.image.repository "tag" .Values.litellm.image.tag "root" .) }}"
+            - name: REPLAY_LITELLM_CONFIG_DIR
+              value: {{ $replayShadowLitellmConfigDir | quote }}
             - name: REPLAY_JOB_KIND
               value: {{ $replayShadowJob.kind | default "" | quote }}
             - name: REPLAY_JOB_PROJECT
@@ -1118,10 +1125,17 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /data
+            # Read once at start, for the key; never logged.
+            - name: litellm-config
+              mountPath: {{ $replayShadowLitellmConfigDir }}
+              readOnly: true
       volumes:
         - name: data
           emptyDir:
             sizeLimit: {{ $replayShadowDataSize }}
+        - name: litellm-config
+          configMap:
+            name: litellm-config
 ---
 # The proxy's one destination beside DNS. The operator's litellm-policy
 # selects the proxy too (app: litellm) and adds its own egress, so this cannot

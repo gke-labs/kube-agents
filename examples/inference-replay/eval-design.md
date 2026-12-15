@@ -687,13 +687,43 @@ Agents don't ask for a specific model. They send the name
 `model-default`, and LiteLLM decides which model that means and how hard it thinks. LiteLLM also
 edits requests with a few plugins (for example, one that strips old thinking text). So a pull
 request that changes any of that sends exactly the same requests as before, and without extra care
-it would get answers from the old setup. To stop that, the key also includes LiteLLM's config
-fingerprint (the chart already keeps one, in the `checksum/config` annotation), the LiteLLM image
-version, and the normalizer's version hash. The config includes the provider route, so moving a
-model between the Gemini Developer API and Vertex AI counts as a model change. The nightly and
-presubmit eval jobs each set their provider in their own Prow job config, kept equal by hand, so if
-the two ever diverge, their replay keys stop matching: that is safe, but replay then serves nothing
-across the lanes.
+it would get answers from the old setup. To stop that, the key also includes the part of LiteLLM's
+setup that can change an answer, and the normalizer's version hash. The config includes the provider
+route, so moving a model between the Gemini Developer API and Vertex AI counts as a model change. The
+nightly and presubmit eval jobs each set their provider in their own Prow job config, kept equal by
+hand, so if the two ever diverge, their replay keys stop matching: that is safe, but replay then
+serves nothing across the lanes.
+
+The key used to include LiteLLM's whole config checksum (the `checksum/config` annotation, which
+hashes `config.yaml` and every hook's source) and its full image reference. Then any LiteLLM change
+made every recorded answer miss, a logging callback or a digest pin included. The proxy now reads
+the `litellm-config` ConfigMap itself (`hack/replay-proxy/litellm_key.py`) and keys on:
+
+- `config.yaml` without the settings that can't change an answer: the gateway's master key and
+  `custom_auth`, `require_auth_for_metrics_endpoint`, the router's fallbacks, timeout, retries and
+  budget, and the `prometheus`, `otel` and trace-logger callbacks. A fallback's answer is never
+  saved, and a call that times out or runs over budget has no answer to save. Every other line stays
+  in: the model and its route, `thinking`, `reasoning_effort`, `max_tokens`, `drop_params`,
+  `modify_params`, the order of the hooks, and any parameter or setting nobody has classified;
+- the source of every ConfigMap file except the caller-auth hook, the trace logger and its rule
+  file, and the redaction files. The thinking-replay and cache-marker hooks rewrite requests; the
+  OAuth2 and session-affinity hooks write into them; a file nobody has classified is keyed too;
+- the image without its digest. The version tag stays in, since a LiteLLM release can translate a
+  request to Gemini differently. A reference with a digest and no tag stays whole;
+- redaction, per request. When the redaction hook is off, or running the redactor over every string
+  of the request (and of the JSON documents inside them) changes nothing, the model sees the request
+  as sent, and the key says `none`. Otherwise it holds a hash of the hook, `redactor.py` and
+  `redaction.yaml`. The proxy trusts that check only when the gateway's `redactor.py` is byte for
+  byte the copy in its own image, the hook's source is the one the check was written against, and
+  `redaction.yaml` carries no operator rules; failing any of these, every request keys on the
+  redaction input.
+
+A file, setting or callback is keyed unless the module names it neutral, and a config the module
+can't read with certainty falls back to the full key. `tests/test_litellm_replay_key.py` renders the
+chart's value variants and fails on anything not classified, so a new hook or setting needs a
+decision before it merges. `REPLAY_LITELLM_KEY=full` restores the old key exactly. Every log line
+still carries the full checksum and image, and a saved answer carries the ones it was recorded
+under, so a served line shows when the full config differed.
 
 **Backup-model answers are never saved.** LiteLLM can be set up with a backup it uses when the main
 model fails. The backup is the same model with less thinking, so the model name in the reply looks
