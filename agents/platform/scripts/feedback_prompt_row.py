@@ -145,9 +145,12 @@ def hermes_due(installed_at: float, delay: int) -> float:
     first = day_start + TICK_SECONDS_OF_DAY
     if first <= installed_at:
         first += DAY
-    ticks = max(1, math.ceil((delay - (fp.DUE_SLACK_SECONDS if delay >= DAY else 0)) / DAY))
-    while not fp.due(first, first + ticks * DAY, delay):
-        ticks += 1
+    # first is a whole second and ticks fall a whole day apart, so fp.due's test
+    # is exactly ticks * DAY >= delay - slack: integer ceiling division, with
+    # no float to round (delay has no upper bound).
+    slack = fp.DUE_SLACK_SECONDS if delay >= DAY else 0
+    ticks = max(1, -(-(delay - slack) // DAY))
+    assert fp.due(first, first + ticks * DAY, delay)
     return first + ticks * DAY
 
 

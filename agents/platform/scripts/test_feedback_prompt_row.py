@@ -170,6 +170,11 @@ class GoLiveOnAnOlderInstall(Case):
             with self.subTest(delay=delay):
                 got = row.hermes_due(INSTALLED.timestamp(), fp.parse_delay(delay))
                 self.assertEqual(datetime.fromtimestamp(got, timezone.utc), want)
+        # Integer arithmetic for any delay: 2**84 + 2**30 days would leave a float ceiling ~1e9 days short.
+        huge = (2**84 + 2**30) * row.DAY
+        got = row.hermes_due(INSTALLED.timestamp(), huge)
+        self.assertIsInstance(got, int)
+        self.assertEqual((got - int(tick(0).timestamp())) // row.DAY, 2**84 + 2**30)
         # An install after the day's tick arms on the next day's.
         late = datetime(2026, 11, 2, 13, 0, tzinfo=timezone.utc)
         self.assertEqual(datetime.fromtimestamp(row.hermes_due(late.timestamp(), 7 * row.DAY), timezone.utc), tick(8))
