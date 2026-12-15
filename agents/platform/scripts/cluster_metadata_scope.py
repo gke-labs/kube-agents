@@ -111,8 +111,8 @@ SERIAL_PORT_READ = ("compute", "instances", "get-serial-port-output")
 CLUSTERS_LIST = ("container", "clusters", "list")
 OPERATIONS_LIST = ("container", "operations", "list")
 # The project-wide Compute listings that show an excluded cluster's nodes by
-# name (#7066): its node VMs, their boot disks and its node pools' managed
-# instance groups, each named gke-<cluster>- or gk3-<cluster>-
+# name (#7066): its node VMs and its node pools' managed instance groups, each
+# named gke-<cluster>- or gk3-<cluster>-
 # (scope_exclude.NODE_NAME_START).
 NODE_LISTINGS = (
     ("compute", "instances", "list"),

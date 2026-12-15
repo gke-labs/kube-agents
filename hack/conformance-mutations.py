@@ -2797,7 +2797,7 @@ MUTATIONS: list[Mutation] = [
         ("    elif any(words[:len(listing)] == listing for listing in NODE_LISTINGS):\n",
          "    elif False:\n"),
         "test_A3_a_compute_listing_leaves_out_an_excluded_clusters_nodes",
-        "leave the Compute instance, disk and instance group listings unfiltered, "
+        "leave the Compute instance and instance group listings unfiltered, "
         "so a session lists an excluded cluster's nodes by name",
     ),
     Mutation(
