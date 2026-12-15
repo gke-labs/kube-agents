@@ -2150,6 +2150,45 @@ func (r *Registry) DropWarmClaim(ctx context.Context, pod string) error {
 // Returning false halts the scan early without error.
 type SessionCallback func(rec *SessionRecord) (bool, error)
 
+// listSessionKeys reads every session record's key (listKeysDrained).
+func listSessionKeys(ctx context.Context, kv jetstream.KeyValue) ([]string, error) {
+	return listKeysDrained(ctx, func(lctx context.Context) (jetstream.KeyLister, error) {
+		return kv.ListKeysFiltered(lctx, sessionRecordKeys)
+	})
+}
+
+// listKeysDrained reads every key list starts listing. The listing runs under
+// a child context, cancelled when the read stops, and the channel is drained
+// to its close. The bucket's key lister checks the context before each send on
+// its buffered channel (256), but not during the send, so a read that stopped
+// with more keys to come than the channel holds would leave that goroutine
+// blocked on the send for the life of the process (#8810). Stop only
+// unsubscribes the watcher, so it does not free it. listReportKeys does the
+// same for the report prune's capped read.
+func listKeysDrained(ctx context.Context, list func(context.Context) (jetstream.KeyLister, error)) ([]string, error) {
+	lctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	lister, err := list(lctx)
+	if err != nil {
+		return nil, err
+	}
+	var keys []string
+	for key := range lister.Keys() {
+		if ctx.Err() != nil {
+			break
+		}
+		keys = append(keys, key)
+	}
+	cancel()
+	_ = lister.Stop()
+	for range lister.Keys() {
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return keys, nil
+}
+
 // ScanSessions streams session records via a callback, starting from the given cursor.
 // It supports cursor resumption across passes: keys are sorted lexicographically,
 // and when cursor is non-empty, records with keys <= cursor are skipped.
@@ -2161,20 +2200,12 @@ func (r *Registry) ScanSessions(ctx context.Context, cursor string, cb SessionCa
 	if err != nil {
 		return "", false, err
 	}
-	lister, err := kv.ListKeysFiltered(ctx, "sessions.>")
+	keys, err := listSessionKeys(ctx, kv)
 	if err != nil {
-		return "", false, err
-	}
-	defer func() {
-		_ = lister.Stop()
-	}()
-
-	var keys []string
-	for key := range lister.Keys() {
 		if ctx.Err() != nil {
 			return cursor, false, ctx.Err()
 		}
-		keys = append(keys, key)
+		return "", false, err
 	}
 	sort.Strings(keys)
 

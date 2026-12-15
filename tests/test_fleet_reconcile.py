@@ -35,6 +35,8 @@ import unittest
 import urllib.error
 from unittest import mock
 
+from tests.testing import termination_handlers
+
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 _MODULE_PATH = _REPO_ROOT / "hack" / "fleet_reconcile.py"
 
@@ -151,7 +153,8 @@ def setUpModule():
     # boskos_pool holds every lease a second before releasing it (its cache
     # lag); the reconcile's holds last minutes, so nothing here depends on it.
     # The applied.json marker goes through gcloud, which the suite never runs.
-    global _real_pool_pause, _real_gcloud
+    global _real_pool_pause, _real_gcloud, _TERMINATION_HANDLERS
+    _TERMINATION_HANDLERS = termination_handlers.install()
     _real_pool_pause = boskos_pool.pause
     boskos_pool.pause = lambda seconds: None
     _real_gcloud = reconcile.gcloud_runner
@@ -159,8 +162,11 @@ def setUpModule():
 
 
 def tearDownModule():
-    boskos_pool.pause = _real_pool_pause
-    reconcile.gcloud_runner = _real_gcloud
+    try:
+        boskos_pool.pause = _real_pool_pause
+        reconcile.gcloud_runner = _real_gcloud
+    finally:
+        _TERMINATION_HANDLERS.uninstall()
 
 
 class _Boskos:
@@ -3137,12 +3143,20 @@ class WorkersTest(unittest.TestCase):
         # Popen was in flight is not in the snapshot, so the runner itself
         # interrupts it as soon as it is registered.
         script = "import signal, sys, time; signal.signal(signal.SIGINT, lambda *a: sys.exit(130)); time.sleep(30)"
+        # A child inherits an ignored SIGINT, and Python keeps it ignored until
+        # the handler above is installed, so the interrupt would be dropped
+        # and the child sleep on (#9618). A test process started in the
+        # background by a non-interactive shell has it ignored. Exec resets a
+        # caught signal to its default, so a handler here gives the child the
+        # default disposition whatever this process inherited.
+        previous = signal.signal(signal.SIGINT, signal.default_int_handler)
         reconcile._TERMINATING.set()
         started = time.monotonic()
         try:
             result = reconcile.tofu_runner([sys.executable, "-c", script], timeout=60)
         finally:
             reconcile._TERMINATING.clear()
+            signal.signal(signal.SIGINT, previous)
         # The interrupt may land before the child installs its handler, in
         # which case the default action ends it (-2); either way it ends now,
         # not at the drain's kill.
@@ -3153,8 +3167,23 @@ class WorkersTest(unittest.TestCase):
         # Real children this time: each worker's apply is a process that
         # exits 130 on SIGINT. Signals reach the main thread only, so it is
         # the forward in _run_workers that must stop them.
+        #
+        # Timing: on a loaded runner the two children can take many seconds
+        # to start. fire() waits up to CHILD_START_S for both, and the exit is
+        # timed from the moment it sent the interrupt, not from the test's
+        # start, so a slow start is not read as a slow exit. A child the
+        # interrupt missed sleeps out CHILD_SLEEP_S before the run returns
+        # (tofu_runner waits for it), so the exit-time assertion catches it
+        # only while the sleep outlasts the latest fire plus the exit bound:
+        # hence the sleep is derived from the two, with a margin.
+        CHILD_START_S, EXIT_BOUND_S = 60, 20
+        CHILD_SLEEP_S = CHILD_START_S + EXIT_BOUND_S + 10
         with tempfile.TemporaryDirectory() as tmp:
-            script = "import os, signal, sys, time; open(os.path.join(%r, str(os.getpid())), 'w').close(); signal.signal(signal.SIGINT, lambda *a: sys.exit(130)); time.sleep(30)" % tmp
+            # The handler goes in before the pidfile, so a pidfile means the
+            # child is ready for the interrupt: a child started with SIGINT
+            # ignored (as a backgrounded run inherits it) would otherwise drop
+            # an interrupt that lands between the two.
+            script = "import os, signal, sys, time; signal.signal(signal.SIGINT, lambda *a: sys.exit(130)); open(os.path.join(%r, str(os.getpid())), 'w').close(); time.sleep(%d)" % (tmp, CHILD_SLEEP_S)
 
             def tofu(argv, **kw):
                 if argv[1] == "apply":
@@ -3165,30 +3194,49 @@ class WorkersTest(unittest.TestCase):
                     return subprocess.CompletedProcess(argv, 0, UPDATE_ONLY, "")
                 return subprocess.CompletedProcess(argv, 0, "", "")
 
+            fired_at = []
+            # Set once the run returns, so fire() stops polling instead of
+            # outliving the test (and the temporary directory it reads).
+            stop = threading.Event()
+
             def fire():
-                for _ in range(750):
+                deadline = time.monotonic() + CHILD_START_S
+                while time.monotonic() < deadline and not stop.wait(0.02):
                     if len(os.listdir(tmp)) >= 2:
+                        fired_at.append(time.monotonic())
                         os.kill(os.getpid(), signal.SIGINT)
                         return
-                    time.sleep(0.02)
 
             boskos = _Boskos(free=[P7, P8])
             previous = signal.signal(signal.SIGINT, boskos_pool.terminate)
             outcomes = {}
-            started = time.monotonic()
             fire_thread = threading.Thread(target=fire, daemon=True)
+            terminated = False
+            started = time.monotonic()
             try:
                 fire_thread.start()
                 with mock.patch.object(boskos_pool.urllib.request, "urlopen", boskos), mock.patch("sys.stdout", io.StringIO()):
-                    with self.assertRaises(boskos_pool.Terminated):
+                    try:
                         reconcile.reconcile_pool(BOSKOS, OWNER, runner=tofu, known=KNOWN, run=reconcile.Run(workers=2), outcomes=outcomes)
+                    except boskos_pool.Terminated:
+                        terminated = True
             finally:
+                ended = time.monotonic()
+                stop.set()
                 signal.signal(signal.SIGINT, previous)
                 reconcile._TERMINATING.clear()
                 boskos_pool._DEFERRED.clear()
                 boskos_pool._HOLD_DEPTH = 0
                 fire_thread.join(timeout=5)
-            self.assertLess(time.monotonic() - started, 20, "the children exited on the interrupt, not on the 30 s sleep")
+            # In this order, so a slow start (or a run that ended before its
+            # children started) is named as one rather than surfacing as a
+            # run that wasn't terminated.
+            if not fired_at and ended - started < CHILD_START_S:
+                self.fail("the run ended before both children started, so no interrupt was sent")
+            self.assertTrue(fired_at, f"both children didn't start within {CHILD_START_S} s, so no interrupt was sent")
+            self.assertTrue(terminated, "the run didn't stop on the interrupt (Terminated not raised)")
+            self.assertLess(time.monotonic() - fired_at[0], EXIT_BOUND_S,
+                            f"the children exited on the interrupt, not on the {CHILD_SLEEP_S} s sleep")
             pids = [int(name) for name in os.listdir(tmp)]
             self.assertEqual(len(pids), 2)
             for pid in pids:

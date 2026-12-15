@@ -23,6 +23,7 @@ other failure is resubmitted.
 
 import os
 import pathlib
+import re
 import subprocess
 import tempfile
 import time
@@ -49,6 +50,13 @@ _RATE_LIMIT_LOG_LINE = (
     "429 Too Many Requests"
 )
 _RATE_LIMIT_WARNING = "#7033"
+# The platform image's verify step prints this whenever it runs
+# (deploy/docker/plugins/verify_scheduler_failure_line.py): the phrase, on a
+# line that is not an error (#9211).
+_SCHEDULER_OK_LINE = (
+    "Step #2 - \"platform\":   ok   the scheduler's line for 'HTTP 429 Too Many Requests' "
+    "still says 'failed: provider rate limit'"
+)
 
 # Answers `builds submit` with the id and URL the real --format prints, one
 # tab between (the Nth submit gets _BUILD_ID + N - 1, so the second is
@@ -74,7 +82,7 @@ case "$1 $2" in
     n="$(grep -c '^builds log' "${{GCLOUD_CALLS}}")"
     IFS='|' read -r -a lines <<< "${{GCLOUD_LOG_LINE:-{_LOG_LINE}}}"
     [ "${{n}}" -gt "${{#lines[@]}}" ] && n="${{#lines[@]}}"
-    echo "${{lines[$((n - 1))]}}"; exit 0 ;;
+    printf '%b\\n' "${{lines[$((n - 1))]}}"; exit 0 ;;
 esac
 exit 0
 """
@@ -283,6 +291,30 @@ class CiDeployImageBuildTest(unittest.TestCase):
         self.assertEqual(len(warning), 2, result.stderr)
         self.assertIn("resubmit 2 of 2", warning[1])
         self.assertIn(_THIRD_BUILD_ID, self._calls("builds describe")[-1])
+
+    def test_an_ok_line_naming_429_does_not_make_a_failure_a_rate_limit(self):
+        # #9211: the verify step's ok line is in the log whenever it runs; a compile
+        # error after it is not resubmitted, and not blamed on the registry.
+        result = self._run("FAILURE", log_line=f"{_SCHEDULER_OK_LINE}\\n{_LOG_LINE}")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(len(self._calls("builds submit")), 1, self.calls.read_text())
+        self.assertNotIn(_RATE_LIMIT_WARNING, result.stderr)
+
+    def test_an_ok_line_naming_429_does_not_stop_a_real_rate_limit_resubmit(self):
+        result = self._run("FAILURE SUCCESS", log_line=f"{_SCHEDULER_OK_LINE}\\n{_RATE_LIMIT_LOG_LINE}")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(len(self._calls("builds submit")), 2, self.calls.read_text())
+        self.assertIn(_RATE_LIMIT_WARNING, result.stderr)
+
+    def test_the_rate_limit_pattern_is_the_publish_workflows(self):
+        # #9211 took .github/scripts/cloud_build_submit.sh's match (#7666); the
+        # presubmit smoke and main's publish must agree on which builds to retry.
+        submit = (_REPO_ROOT / ".github" / "scripts" / "cloud_build_submit.sh").read_text()
+        published = re.search(r"^readonly RATE_LIMIT_PATTERN='([^']*)'$", submit, re.M).group(1)
+        deploy = _CI_DEPLOY.read_text()
+        phrase = re.search(r'^readonly BUILD_RATE_LIMIT_ERROR="([^"]*)"$', deploy, re.M).group(1)
+        pattern = re.search(r'^readonly BUILD_RATE_LIMIT_PATTERN="([^"]*)"$', deploy, re.M).group(1)
+        self.assertEqual(pattern.replace("${BUILD_RATE_LIMIT_ERROR}", phrase), published)
 
     def test_a_third_rate_limited_build_fails_the_run(self):
         result = self._run("FAILURE", log_line=_RATE_LIMIT_LOG_LINE)

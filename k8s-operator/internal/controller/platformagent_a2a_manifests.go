@@ -138,7 +138,10 @@ const (
 	// change awaiting the confirm of the person who asked, the gateway's
 	// alone.
 	a2aScheduleProposalsBucket = "SCHEDULE_PROPOSALS"
-	a2aKVStreamPrefix          = "KV_"
+	// a2aEventReportsBucket is lib.EventReportsBucket: an event trigger's
+	// finished runs, written by the gateway alone.
+	a2aEventReportsBucket = "EVENT_REPORTS"
+	a2aKVStreamPrefix     = "KV_"
 
 	// a2aProfileSubmitStream holds the profiles' submissions, every subject
 	// under a2aProfileSubmitPrefix (lib.ProfileSubmitStream and
@@ -2015,7 +2018,15 @@ func a2aTeamsHomeConversation(agent *agentv1alpha1.PlatformAgent) string {
 	if agent.Spec.Integration == nil || agent.Spec.Integration.Teams == nil {
 		return ""
 	}
-	home := strings.TrimSpace(agent.Spec.Integration.Teams.HomeChannel)
+	return teamsConversationID(agent.Spec.Integration.Teams.HomeChannel)
+}
+
+// teamsConversationID is s trimmed when it is a Teams conversation id by the
+// gateway's rule for a home channel (one token, no whitespace inside, in one
+// of the two shapes Teams issues, no thread suffix), and "" otherwise. The
+// same rule reads teams.homeChannel and a schedule's Teams destination.
+func teamsConversationID(s string) string {
+	home := strings.TrimSpace(s)
 	if home == "" || strings.ContainsAny(home, a2aTeamsHomeRefused) || strings.Contains(strings.ToLower(home), a2aTeamsHomeThreadToken) || strings.IndexFunc(home, unicode.IsSpace) >= 0 {
 		return ""
 	}
@@ -2403,6 +2414,7 @@ var a2aProvisionedStreams = []string{
 	"KV_runtime-state", "KV_session-state", "KV_cap", "KV_feedback", "KV_people",
 	"KV_PROFILE_LEASES", "PROFILE_SUBMITS", "DISPATCH_STOPS", "KV_SCHEDULED_REPORTS",
 	"KV_SCHEDULE_THREADS", "KV_NOTIFY_THREADS", "KV_SCHEDULE_PROPOSALS",
+	"KV_EVENT_REPORTS",
 }
 
 // a2aSeedJetStreamGrants is seed's publish allow-list for the JetStream API,
@@ -2697,6 +2709,11 @@ func a2aAgentJetStreamGrants() []string {
 //     $KV.SCHEDULE_PROPOSALS.>. No consumer verb: an entry is read by its
 //     key, and the bucket's max age clears old ones.
 //
+//   - KV_EVENT_REPORTS, an event trigger's finished runs
+//     (a2a/gateway/event_reports.go): the same two verbs, STREAM.INFO to
+//     bind it and DIRECT.GET for the read-back of a create that met an
+//     existing key. Its creates are publishes on $KV.EVENT_REPORTS.>.
+//
 // Reads go through DIRECT.GET and not STREAM.MSG.GET because every stream the
 // provision script creates has allow_direct set: the script says
 // --allow-direct on each `stream add`, and a KV bucket always has it. nats.go
@@ -2783,6 +2800,7 @@ func a2aGatewayJetStreamGrants() []string {
 	kvScheduleThreads := a2aKVStreamPrefix + a2aScheduleThreadsBucket
 	kvNotifyThreads := a2aKVStreamPrefix + a2aNotifyThreadsBucket
 	kvScheduleProposals := a2aKVStreamPrefix + a2aScheduleProposalsBucket
+	kvEventReports := a2aKVStreamPrefix + a2aEventReportsBucket
 	return []string{
 		"$JS.API.STREAM.INFO." + a2aTasksStream,
 		"$JS.API.CONSUMER.CREATE." + a2aTasksStream + ".>",
@@ -2811,6 +2829,8 @@ func a2aGatewayJetStreamGrants() []string {
 		"$JS.API.DIRECT.GET." + kvNotifyThreads + ".>",
 		"$JS.API.STREAM.INFO." + kvScheduleProposals,
 		"$JS.API.DIRECT.GET." + kvScheduleProposals + ".>",
+		"$JS.API.STREAM.INFO." + kvEventReports,
+		"$JS.API.DIRECT.GET." + kvEventReports + ".>",
 	}
 }
 
@@ -4660,6 +4680,16 @@ $NATS kv info NOTIFY_THREADS >/dev/null 2>&1 || $NATS kv add NOTIFY_THREADS --hi
 # 8MiB holds over a hundred at that cap.
 $NATS kv info SCHEDULE_PROPOSALS >/dev/null 2>&1 || $NATS kv add SCHEDULE_PROPOSALS --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=8388608 --max-value-size=65536 --ttl=1h
 
+# EVENT_REPORTS: one record per finished run of an event trigger (every
+# trigger source but schedule), the same record SCHEDULED_REPORTS holds
+# (a2a/gateway/event_reports.go). Written only by the gateway. Its own bucket
+# because both are discard=new: a burst of event runs fills this one and
+# refuses its later records, never a schedule's, whose record goes before
+# its post. History 1; a 14-day max age, a value capped at 256KiB like
+# SCHEDULED_REPORTS' for a cut report's JSON escaping, and 64MiB, about
+# 2,500 full-size records.
+$NATS kv info EVENT_REPORTS >/dev/null 2>&1 || $NATS kv add EVENT_REPORTS --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=67108864 --max-value-size=262144 --ttl=336h
+
 # PROFILE_SUBMITS: new tasks for AgentProfiles, one subject per task
 # (a2a.submit.<profile>.<tier>.<kind>.<task>), published by the gateway and
 # held by the dispatcher on the operator's durables (contract on #3655). It is
@@ -4847,10 +4877,11 @@ fi
   echo "TASKS holds max_consumers=${live_consumers} but this PlatformAgent needs ${required_consumers}:" >&2
   echo "  ` + sessionsIs + `, each session ` + perSessionWhat + `," >&2
 ` + warmNote + `  echo "  plus ` + reserve + ` reserved for the standing durables, the web rail and tasks/get replays." >&2
-` + bridgeNote + `  echo "Provisioning does not change this limit on an existing stream, and it could not be" >&2
-  echo "edited anyway: nats-server refuses a max_consumers change on a stream that exists," >&2
+` + bridgeNote + `  echo "Provisioning does not change this limit on an existing stream. A nats-server before 2.12" >&2
+  echo "  refuses any max_consumers change on a stream that exists:" >&2
   echo "  \"stream configuration update can not change MaxConsumers\"" >&2
-  echo "and the bus this operator renders is pinned to nats:2.11, where that refusal holds." >&2
+  echo "On a bus whose servers all run 2.12 or later the change is accepted, but provisioning" >&2
+  echo "  does not make it yet." >&2
 ` + fitsInRefusal + workersFit + `  if [ "${fits}" -ge 1 ]; then
     echo "So either lower spec.harness.tuning.maxSessions to at most ${fits} - the most a" >&2
     echo "  stream holding ${live_consumers} consumers has room for, with ` + reserve + ` of them reserved and" >&2
@@ -8524,7 +8555,10 @@ type a2aProvisionState struct {
 	// reconcile has to look again: the next publisher run, or the moment
 	// the document goes stale, whichever is first; zero for no deadline.
 	scopeCondition *metav1.Condition
-	scopeRequeue   time.Duration
+	// scopeClustersCondition is the ScopeClustersListed condition
+	// (scopeClustersListedCondition), nil without an ok document.
+	scopeClustersCondition *metav1.Condition
+	scopeRequeue           time.Duration
 	// builtinSchedulesCondition is the BuiltinSchedules condition
 	// reconcileBuiltinSchedules computed, nil when there's nothing to say;
 	// builtinSchedulesRequeue is how soon the renderer wants to look again
@@ -8693,14 +8727,20 @@ func (r *PlatformAgentReconciler) reconcileA2ANetworkFences(ctx context.Context,
 	// renders a fence that the held path removes, or that fences the gateway
 	// the render path then creates; a stale miss skips it for one pass on the
 	// refusal path only (on the render path reconcileA2A picks it up).
-	if err := r.Get(ctx, types.NamespacedName{Name: a2aGatewayName(agent), Namespace: agent.Namespace}, &appsv1.Deployment{}); err == nil {
+	// Only a gateway this agent controls: another agent's Deployment can have
+	// this name (an agent named "<this>-a2a" renders "<this>-a2a-gateway" as
+	// its own agent Deployment), and fencing it would confine that agent's
+	// pods with this one's gateway policy.
+	gatewayDep := &appsv1.Deployment{}
+	switch err := r.Get(ctx, types.NamespacedName{Name: a2aGatewayName(agent), Namespace: agent.Namespace}, gatewayDep); {
+	case err == nil && metav1.IsControlledBy(gatewayDep, agent):
 		fences = append(fences,
 			a2aGatewayFencePolicyWithOperatorPeer(agent, r.OperatorNamespace),
 			// Its egress policy goes with it, on the same terms (#6553).
 			r.a2aGatewayEgressPolicy(ctx, agent, dnsClusterIPs),
 		)
 		gatewayFenced = true
-	} else if !errors.IsNotFound(err) {
+	case err != nil && !errors.IsNotFound(err):
 		return false, false, false, err
 	}
 	// The dispatcher's fence, on the gateway's terms: its metrics listener
@@ -9116,6 +9156,7 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 		return state, err
 	}
 	state.scopeCondition = scopeOutcome.condition
+	state.scopeClustersCondition = scopeOutcome.clustersCondition
 	state.scopeRequeue = scopeOutcome.requeue
 
 	// The built-in AgentSchedules (platformagent_builtin_schedules.go).
@@ -9336,13 +9377,19 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 				// so it goes out only on the refusal it fixes; the pod
 				// log still says what happened either way.
 				//
-				// No way out it names is a stream edit, because
+				// No way out it names is a stream edit. Before 2.12,
 				// max_consumers is the one limit nats-server will not
-				// change on a stream that exists — an update carrying
-				// a different MaxConsumers comes back "stream
-				// configuration update can not change MaxConsumers",
-				// and the bus this operator renders is pinned to
-				// nats:2.11, where that holds. What is left is
+				// change on a stream that exists (an update carrying a
+				// different MaxConsumers comes back "stream
+				// configuration update can not change MaxConsumers");
+				// a bus whose servers all run 2.12 or later takes the
+				// change (the controller package's
+				// TestAMaxConsumersChangeOnAnExistingStreamFollowsTheServerVersion
+				// pins both, single-server and R3; on a mixed bus a
+				// 2.11 replica keeps the old width), but provisioning
+				// does not make it yet (#9620), and an edit by hand
+				// needs bus credentials most installs don't hand out.
+				// What is left is
 				// lowering maxSessions until the budget fits the
 				// stream — or, where the CR declares a bridge sidecar
 				// with more workers than the bridge's default, its
@@ -9455,7 +9502,7 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 		buildHomeChannelProjection(agent, state.homeRecord),
 		// The schedule destinations table, which no Role names
 		// (platformagent_schedule_destinations.go).
-		buildScheduleDestinations(agent),
+		buildScheduleDestinations(agent, r.shippedBuiltinRows(agent)),
 	} {
 		if err := ctrl.SetControllerReference(agent, obj, r.Scheme); err != nil {
 			return state, err
@@ -9532,6 +9579,7 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	// applied (calloutGeneration, below) its only error direction is a false
 	// negative that gatewayHeld's requeue clears.
 	dep := buildA2AGatewayDeployment(agent)
+	withA2ASpanExportEnv(&dep.Spec.Template.Spec, a2aGatewayContainerName, a2aSpanExportEnv(agent, a2aGatewaySpanServiceSuffix, r.resolveA2ASpanCollector(ctx, agent)))
 	if err := ctrl.SetControllerReference(agent, dep, r.Scheme); err != nil {
 		return state, err
 	}

@@ -949,7 +949,7 @@ hindsight:
     # tag, because that is what mirror-images pushes.
     image:
       repository: ghcr.io/vectorize-io/hindsight-api
-      tag: "0.10.3@sha256:f80f304db313cbc8775acd601fda7d094f5854ebf9bc252d8134eb9276d56b40"
+      tag: "1.3.2@sha256:d0b69080da1ac67179a7646803ffa5a35b6d88a160c4b01cb33104fe4a1de35a"
       pullPolicy: IfNotPresent
     # Rollout strategy for the hindsight-api Deployment.
     #
@@ -1666,14 +1666,16 @@ platformAgent:
       #   queueBoundSeconds: 600
       #   failClosed: true
       # profiles sizes AgentProfile work: ceiling is the most
-      # profile tasks running at once across every profile (default: maxInProgress,
+      # profile tasks running at once across every profile, script share aside (default: maxInProgress,
       # 6 unless set), childReserve the share of it kept for child tasks (default
       # max(1, ceil(ceiling/3)); with the interactive reserve, max(1, ceiling/3
       # rounded), trimmed to leave a free slot, so ceilings 1 and 2 warn), and warmReplicas the warm workers kept per
       # interactive (profile, tier) (default 1, or on defaultRoute: session the
-      # profile's concurrency split over its interactive tiers). The <release namespace>-profiles
+      # profile's concurrency split over its interactive tiers). scriptReserve is
+      # the script share, slots outside the ceiling only helper script runs
+      # take (default 2 if a profile declares scripts, else 0). The <release namespace>-profiles
       # namespace's pod quota is the warm workers, a surge pod per warm pool, and
-      # the ceiling. The dispatcher's intervals: leaseSeconds (90), renewSeconds
+      # the ceiling (and share, twice, under Job mode). The dispatcher's intervals: leaseSeconds (90), renewSeconds
       # (20), restartGraceSeconds (60) and acceptTimeoutSeconds (10); a lease is
       # at least three renewals and the restart grace at least two.
       # profiles:
@@ -2127,6 +2129,28 @@ platformAgent:
     #   installs (`<name>-kube-proxy` strips secret payloads from every response
     #   with `KUBE_PROXY_REDACT_SECRETS=true`).
     disallowSecretsRead: null
+    # PREVIEW, not for production yet: the per-tier identity switch (#9489),
+    # `Disabled` (the default) or `Enabled`. Only partly wired until #9522
+    # lands: today it only gives the chart's built-in `read` and `unattended`
+    # Tiers their read rules (files/builtin-tier-read-rules.yaml). It renders no
+    # PlatformAgent field, and the broker, kube-proxy and gateway don't read
+    # it yet. Once tier identity is wired, a task at a built-in tier reads only
+    # the resources those rules name: every built-in Kubernetes resource but
+    # Secrets, plus metrics, kube-agents' own resources and the Argo CD, Flux
+    # and Config Sync resources; a cluster's other CustomResourceDefinitions
+    # only once added below. With it Enabled, whatever applies the chart
+    # (helm, Config Sync, Argo CD) needs escalate on clusterroles, on every
+    # install, rollback and uninstall, and every upgrade that changes the rules.
+    tierIdentity: Disabled
+    # Read rules added to both built-in Tiers when tierIdentity is Enabled, in
+    # the Tier's own shape: a list of {apiGroups, resources, verbs}, verbs from
+    # get, list and watch. The Tier CRD refuses *, core Secrets, and a proxy,
+    # exec, attach, portforward or node subresource. Name a
+    # cluster's own CustomResourceDefinition groups here, e.g.
+    #   - apiGroups: [cert-manager.io]
+    #     resources: [certificates, issuers]
+    #     verbs: [get, list, watch]
+    builtinTierExtraReadRules: []
   # The GCP projects, folders, organisations, Shared VPC hosts and Metrics
   # Scopes, beyond the project the agent runs in, whose GKE clusters the hourly
   # Cluster Agent reconcile enumerates, and what it leaves unmanaged: rendered
@@ -2305,8 +2329,22 @@ platformAgent:
   #       - name: compliance-audit
   #         suspend: false
   #
+  # destinations sends a built-in AgentSchedule's reports to a channel other
+  # than the home channel, one channel per chat platform. It takes a built-in
+  # AgentSchedule that posts to chat, and no roster job id and no canary; an
+  # entry the operator does not honour is reported on the PlatformAgent's
+  # BuiltinSchedules condition, and that schedule keeps the home channel.
+  #
+  #   schedules:
+  #     destinations:
+  #       - name: <built-in AgentSchedule>
+  #         slack: C0123ABCD
+  #         googleChat: spaces/AAAAexample
+  #
   # Reference: docs/site/src/content/docs/concepts/autonomous-watchdogs.md,
-  # "Disabling a watchdog"
+  # "Disabling a watchdog", and
+  # docs/site/src/content/docs/operator/platformagent-crd.md, "A schedule's
+  # reports in another channel"
   schedules: {}
   integration:
     # The forges the agent talks to, and the repositories on them. Set these
@@ -2395,6 +2433,37 @@ platformAgent:
     # the PlatformAgent CRD from this chart: helm upgrade does not update
     # CRDs, so apply charts/kube-agents/crds/ first.
     repositories: []
+    # The external MCP servers that are on, behind the credential broker
+    # (PlatformAgent.spec.integration.mcpServers). An item is the switch for
+    # one server that the broker's code names; the first is `datadog`. `site`
+    # is one value from the closed list of that server: for datadog, the site
+    # domain of the organization. `credentialsRef` names the key of a Secret
+    # in the agent's namespace (the release namespace) that holds the
+    # credential the broker sends to the server; the operator mounts that one
+    # key into the credential broker's pod only. It may not name the Secret
+    # of a forge's credentialsRef, or a Secret with one of these name forms:
+    # a name that ends with -a2a-nats-creds, -a2a-nats-config,
+    # -a2a-callout-keys, -a2a-nats-tls, -a2a-nats-ca, -a2a-task-signing-key,
+    # -a2a-session-signing-key, -a2a-mcp-token, -a2a-inject, -a2a-door,
+    # -kube-proxy-tls, -credential-proxy-control or -profile-identities, a
+    # name of the form <name>-inference-key-<class> or <name>-bus-run-<run>,
+    # and litellm-caller-keys. Empty, the default,
+    # turns on none. An item turns a server on only on a broker image that
+    # serves the server it names; the operator mounts the key on each image. In this
+    # tree, no code outside the operator, the chart, the tests and the docs
+    # names the variable EXTERNAL_MCP_SERVERS_CONFIG, the list key
+    # external-mcp-servers.json or the mount folder
+    # /var/run/kube-agents/external-mcp-credentials.
+    # Needs the PlatformAgent CRD from this chart: helm upgrade does not
+    # update CRDs, so apply charts/kube-agents/crds/ first.
+    #
+    #   mcpServers:
+    #     - name: datadog
+    #       site: datadoghq.eu
+    #       credentialsRef:
+    #         name: datadog-mcp
+    #         key: token
+    mcpServers: []
     # Deprecated: use `forges` and `repositories` above. Kept so existing values files keep working.
     github:
       # Target GitHub Organization where the GitHub App is installed (optional).
@@ -2882,11 +2951,10 @@ profiles:
     lifecycle:
       activeDeadlineSeconds: 3000
       ttlSecondsAfterFinished: 600
-    # One at a time, on purpose. The real limit is the install's: unattended
-    # runs share the dispatcher slots its reserves leave (2 at the default
-    # ceiling), with fleet-audit's schedules among them. More here would let
-    # helper scripts fill those slots and starve fleet-audit's runs.
-    concurrency: 1
+    # Two at a time: the dispatcher's script share (scriptReserve, 2 by
+    # default) holds helper script runs, outside the ceiling scheduled model
+    # runs use. Keep this at most the share.
+    concurrency: 2
     resources:
       requests:
         cpu: 100m

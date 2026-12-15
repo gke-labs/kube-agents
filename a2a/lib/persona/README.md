@@ -11,14 +11,14 @@ This is the persona format. The bus persona content (the session agent's
 persona and the `a2a-topics` skill) is a different thing and lives in
 [`a2a/persona`](../../persona/README.md).
 
-| Path                     | What it holds                                                                                                                                                                                                                                     |
-| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `persona.yaml`           | The manifest: `apiVersion: persona.kube-agents.x-k8s.io/v1alpha1`, `name`, `description` (at most 1024 bytes), `model` (a hint), `tools`, `parameters`, `requires.commands` (a hint), `harness` (hints), `answer.opensWith` (optional; see below) |
-| `instructions.md`        | The instructions, AGENTS.md-compatible                                                                                                                                                                                                            |
-| `skills/<name>/`         | Agent Skills: `SKILL.md` with `name` (the directory name) and `description` (at most 1024 bytes), optionally `license` and `metadata`, plus the skill's files                                                                                     |
-| `mcp.yaml`               | Optional. `servers.<name>` with `broker: <relay server>` and an optional `include` tool list                                                                                                                                                      |
-| `README.md`              | Optional, never rendered                                                                                                                                                                                                                          |
-| `skills_manifest.sha256` | Optional. The build-time content manifest: one `sha256sum` line per file in the persona but itself (see below)                                                                                                                                    |
+| Path                     | What it holds                                                                                                                                                                                                                                                                                                |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `persona.yaml`           | The manifest: `apiVersion: persona.kube-agents.x-k8s.io/v1alpha1`, `name`, `description` (at most 1024 bytes), `model` (a hint), `tools`, `parameters`, `requires.commands` (a hint), `harness` (hints), `answer.opensWith` (optional; see below), `optional` (fields an older worker may ignore; see below) |
+| `instructions.md`        | The instructions, AGENTS.md-compatible                                                                                                                                                                                                                                                                       |
+| `skills/<name>/`         | Agent Skills: `SKILL.md` with `name` (the directory name) and `description` (at most 1024 bytes), optionally `license` and `metadata`, plus the skill's files                                                                                                                                                |
+| `mcp.yaml`               | Optional. `servers.<name>` with `broker: <relay server>` and an optional `include` tool list                                                                                                                                                                                                                 |
+| `README.md`              | Optional, never rendered                                                                                                                                                                                                                                                                                     |
+| `skills_manifest.sha256` | Optional. The build-time content manifest: one `sha256sum` line per file in the persona but itself (see below)                                                                                                                                                                                               |
 
 `tools` is the allowlist. An entry is a built-in (`read_file`,
 `web_search`, `shell`), an MCP server from `mcp.yaml` (`gke`), or one of
@@ -51,6 +51,43 @@ waits for its children, and the answer it gives once they report is checked
 like any other. A session turn that delegates ends with its delegation line,
 which isn't checked, and a persona without the key isn't checked at all.
 Every harness gets the same check.
+
+`optional` holds fields a worker that predates them may ignore. Every
+other key in `persona.yaml` is decoded strictly, so a worker refuses a
+persona that sets a field it doesn't know, and a new top-level field takes
+two releases: one for workers to learn it, the next for a persona to set it.
+A field under `optional` can be set in the release that adds it.
+
+- A profile worker that doesn't know a key under `optional` ignores it. It
+  also ignores an allowed key it doesn't act on yet. It logs one warning
+  naming each ignored key, so a persona ahead of its worker, or a rollback
+  that drops a field's effect, shows in its log.
+- Validating a persona (`persona validate`, `manifest` and `render`, and CI
+  over the shipped personas) refuses any key under `optional` that isn't in
+  `OptionalKeys`. A test pins that list, so adding a key is a deliberate,
+  reviewed change.
+- A field that grants or limits authority is never optional. Under
+  `optional`, every loader refuses `tier` and any key that names a
+  top-level field, so such a field stays at the top level, where an older
+  worker refuses the persona instead of ignoring the field.
+- Only a field whose absence costs reliability or quality belongs under
+  `optional`, never one whose absence weakens safety.
+- The block tolerates keys a worker doesn't know, not values it rejects.
+  A worker refuses a persona whose known optional key holds a value it
+  doesn't accept, so a later release can't widen a key's values without
+  the two-release path.
+
+The allowed keys are:
+
+- `maxOutputTokens`: a positive whole number as YAML reads it, the most
+  output tokens one model response may produce. `1e3` is 1000 and `0x10`
+  is 16, and a leading zero reads as octal, so `017` is 15. No worker
+  honours it yet.
+
+Workers from before the block refuse `optional` itself, as an unknown
+top-level key. So no shipped persona uses it until a release that reads it
+has shipped and one more after it. A CI check refuses the block in shipped
+personas until then.
 
 A persona holds no image references, no credentials and no secrets. Every
 MCP server is a server on the credential broker's MCP relay, which
@@ -89,7 +126,9 @@ one.
   `---` or starts with `...` or `%` is refused, and so is a byte-order mark
   or a line break other than LF or CRLF anywhere in the file, and one that
   never closes is refused too, so where it ends never depends on a parser;
-- unknown and repeated keys in `persona.yaml` and `mcp.yaml`;
+- unknown and repeated keys in `persona.yaml` and `mcp.yaml`, outside the
+  `optional` block (see above);
+- `tier`, or a key that names a top-level field, under `optional`;
 - a file over 1 MiB, or a persona over 16 MiB in total.
 
 An `@` in `instructions.md` or a skill's markdown is plain text: the core-agent

@@ -77,7 +77,10 @@
           "refusal:task_confinement._detached_value: {} needs a value",
           "refusal:task_confinement._attached_value: the value of {} looks like a flag, which a profi",
           "refusal:task_confinement.confine: an empty command",
-          "refusal:task_confinement.confine: {} is not an executable a profile task may run"
+          "refusal:task_confinement.confine: {} is not an executable a profile task may run",
+          "refusal:task_confinement._confine_kubectl: this profile task's target is project {} and no",
+          "refusal:task_confinement._confine_kubectl: this profile task's target is project {}, which",
+          "rule:credential_proxy.RULE_PROJECT_TASK_KUBECONFIG"
         ]
       },
       "counterpart": {
@@ -131,7 +134,8 @@
           "rule:scope_exclude.RULE_EXCLUDED_CLUSTER",
           "rule:scope_exclude.RULE_EXCLUDE_UNREADABLE",
           "call:self.exclusions.check",
-          "call:self._refuse_excluded_cluster"
+          "call:self._refuse_excluded_cluster",
+          "call:self.exclusions.check_project"
         ]
       },
       "counterpart": {
@@ -593,6 +597,12 @@
     "table:credential_proxy.LISTING_FILTERED_ROLES": "gcloud's project-wide cluster listings, which stay on the broker",
     "table:credential_proxy.ROUTE_ROLES": "which routes the role reaches; a routed worker's kubectl reaches none of them",
     "refusal:task_confinement._check_embedded: {} names another cluster; a profile task reaches": "a gcloud argument's embedded cluster, not kubectl",
-    "refusal:task_confinement._check_embedded: {} names projects/{}; a profile task reaches onl": "a gcloud argument's embedded project, not kubectl"
+    "refusal:task_confinement._check_embedded: {} names projects/{}; a profile task reaches onl": "a gcloud argument's embedded project, not kubectl",
+    "call:isinstance": "type tests on the task's target that pick the project-target path; the kubeconfig refusal they lead to is the target-cluster rule, and the exclusion check is the excluded-cluster rule",
+    "call:os.getenv": "reads the management project's name from the environment for the project exclusion check, which holds no rule itself",
+    "call:os.getenv(scope_policy.MANAGEMENT_PROJECT_ENV, '').strip": "reads the management project's name from the environment for the project exclusion check, which holds no rule itself",
+    "rule:scope_policy.RULE_SCOPE_ARGUMENT": "the scope role's rules; the profile block names scope_policy only for its management-project environment name",
+    "rule:scope_policy.RULE_SCOPE_ARGV": "the scope role's rules; the profile block names scope_policy only for its management-project environment name",
+    "rule:scope_policy.RULE_SCOPE_REQUEST": "the scope role's rules; the profile block names scope_policy only for its management-project environment name"
   }
 }

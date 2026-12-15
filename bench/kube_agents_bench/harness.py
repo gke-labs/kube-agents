@@ -3857,7 +3857,10 @@ class _InjectPlantTransport:
     def kept_report(self, conversation: str, opening: str) -> tuple[str, str]:
         """Send ``opening`` as the conversation's first turn, then read the
         conversation until the gateway keeps a relayed report on it (the entry
-        the door marks ``kept``) and return its root and text."""
+        the door marks ``kept``) and return its root and text. When the door
+        says a session pod ran the opening, the run cannot pass its isolation
+        check, so it is :class:`planted_report.PlantUnavailable` at once, not
+        after the wait."""
         # Its own message id: the door answers a repeated id from the first
         # submission, so a reply sharing it would be folded as the opening.
         result = self._harness._execute_inject(
@@ -3869,6 +3872,16 @@ class _InjectPlantTransport:
         self._door_conversation = str(result.metadata.get("conversation") or "")
         if "session_pod" in result.metadata:
             self._opening_pod = "" if result.metadata["session_pod"] is None else str(result.metadata["session_pod"])
+        if self._opening_pod:
+            # The run needs no session pod on the conversation before the reply
+            # (planted_report's isolation check, which reads this same pod), so
+            # whatever the wait would bring, it ends as infrastructure. End it
+            # here instead of after _KEPT_REPORT_WAIT_SECONDS of the lane's
+            # budget (#9097).
+            raise planted_report.PlantUnavailable(
+                f"session pod {self._opening_pod} ran the opening on {conversation}, and a kept-report run "
+                "needs the opening off session pods, so it cannot run on this door"
+            )
         base_url, token, respawn = _inject_door_access()
         deadline = self._clock() + _KEPT_REPORT_WAIT_SECONDS
         while True:

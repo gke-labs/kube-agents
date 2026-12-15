@@ -2243,6 +2243,13 @@ RUN /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_state_db_sync
 # w.r.t. the other kanban_tools.py patches. See
 # deploy/docker/patches/kanban_list_total.py.
 #
+# kanban_list takes an optional `order`: `newest` (filed) or
+# `recently-finished` (completed) first; the default stays upstream's priority
+# then oldest first. Past 200 matching cards the newest were on no page (#9369).
+# Passes order_by to list_tasks, adding a completed_at sort upstream lacks; its
+# anchors (the list_tasks call, the `limit` parameter) share no line with the
+# total patch's. See deploy/docker/patches/kanban_list_order.py.
+#
 # Hotfix: the notifier delivered at-MOST-once. `claim_unseen_events_for_sub`
 # committed the subscription's cursor (now in `_Collector._claim_for_sub`,
 # gateway/kanban_watchers_notifier.py) and only then, in `deliver()`, tried to
@@ -2442,6 +2449,13 @@ RUN /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_state_db_sync
 # kanban_scheduling repair never releases such a follow-up early.
 # See the module docstring in deploy/docker/patches/kanban_self_copy.py.
 #
+# kanban_spillover_guard: kanban_create refuses a card whose title or body
+# names a saved tool result (`cache/spillover/` or a `<persisted-output>`
+# block). The file exists only where the creator's tool ran, so the worker
+# can't read it: a front door handed a worker its own saved board listing,
+# and the card blocked asking the person for a task ID (#9314).
+# See the module docstring in deploy/docker/patches/kanban_spillover_guard.py.
+#
 # kanban_unknown_assignee: kanban_create refuses a card whose assignee is not
 # a profile the dispatcher can run. No worker claims a card for a name that is
 # no profile, so it waits in `ready` and the card that created it waits for
@@ -2489,6 +2503,9 @@ COPY deploy/docker/patches/kanban_wake_nudge.py \
      deploy/docker/patches/kanban_list_total.py \
      deploy/docker/patches/apply_kanban_list_total.py \
      deploy/docker/patches/verify_kanban_list_total.py \
+     deploy/docker/patches/kanban_list_order.py \
+     deploy/docker/patches/apply_kanban_list_order.py \
+     deploy/docker/patches/verify_kanban_list_order.py \
      deploy/docker/patches/kanban_notify_delivery.py \
      deploy/docker/patches/apply_kanban_notify_delivery.py \
      deploy/docker/patches/verify_kanban_notify_delivery.py \
@@ -2533,6 +2550,9 @@ COPY deploy/docker/patches/kanban_wake_nudge.py \
      deploy/docker/patches/kanban_self_copy.py \
      deploy/docker/patches/apply_kanban_self_copy.py \
      deploy/docker/patches/verify_kanban_self_copy.py \
+     deploy/docker/patches/kanban_spillover_guard.py \
+     deploy/docker/patches/apply_kanban_spillover_guard.py \
+     deploy/docker/patches/verify_kanban_spillover_guard.py \
      deploy/docker/patches/kanban_unknown_assignee.py \
      deploy/docker/patches/apply_kanban_unknown_assignee.py \
      deploy/docker/patches/verify_kanban_unknown_assignee.py \
@@ -2561,6 +2581,7 @@ RUN install -m 0644 /tmp/latency-patches/kanban_wake_nudge.py /opt/hermes/hermes
     cp /tmp/latency-patches/kanban_auto_subscribe.py /opt/hermes/tools/kanban_auto_subscribe.py && \
     cp /tmp/latency-patches/kanban_comment_status.py /opt/hermes/tools/kanban_comment_status.py && \
     cp /tmp/latency-patches/kanban_list_total.py /opt/hermes/tools/kanban_list_total.py && \
+    cp /tmp/latency-patches/kanban_list_order.py /opt/hermes/tools/kanban_list_order.py && \
     cp /tmp/latency-patches/kanban_notify_delivery.py /opt/hermes/gateway/kanban_notify_delivery.py && \
     cp /tmp/latency-patches/kanban_chat_notify.py /opt/hermes/gateway/kanban_chat_notify.py && \
     cp /tmp/latency-patches/kanban_event_routing.py /opt/hermes/tools/kanban_event_routing.py && \
@@ -2590,6 +2611,10 @@ RUN install -m 0644 /tmp/latency-patches/kanban_wake_nudge.py /opt/hermes/hermes
     grep -qF '**_kanban_list_totals(' /opt/hermes/tools/kanban_tools.py && \
     grep -q "from tools.kanban_list_total import" /opt/hermes/tools/kanban_tools.py && \
     grep -qF 'read `total`.' /opt/hermes/tools/kanban_tools_schemas.py && \
+    /opt/hermes/.venv/bin/python3 /tmp/latency-patches/apply_kanban_list_order.py /opt/hermes && \
+    grep -qF 'order_by=_kanban_list_order_by(' /opt/hermes/tools/kanban_tools.py && \
+    grep -q "from tools.kanban_list_order import" /opt/hermes/tools/kanban_tools.py && \
+    grep -qF '"enum": ["priority", "newest", "recently-finished"]' /opt/hermes/tools/kanban_tools_schemas.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/apply_kanban_event_routing.py /opt/hermes && \
     grep -qF 'platform, chat_id, thread_id = _kanban_event_route(' /opt/hermes/tools/kanban_tools.py && \
     grep -q "from tools.kanban_event_routing import" /opt/hermes/tools/kanban_tools.py && \
@@ -2653,6 +2678,9 @@ RUN install -m 0644 /tmp/latency-patches/kanban_wake_nudge.py /opt/hermes/hermes
     cp /tmp/latency-patches/kanban_self_copy.py /opt/hermes/tools/kanban_self_copy.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/apply_kanban_self_copy.py /opt/hermes && \
     test "$(grep -c '_kanban_refuse_self_copy(self_task, assignee, parents)' /opt/hermes/tools/kanban_tools.py)" = "1" && \
+    cp /tmp/latency-patches/kanban_spillover_guard.py /opt/hermes/tools/kanban_spillover_guard.py && \
+    /opt/hermes/.venv/bin/python3 /tmp/latency-patches/apply_kanban_spillover_guard.py /opt/hermes && \
+    test "$(grep -c '_kanban_refuse_spillover_reference(title, args.get("body"))' /opt/hermes/tools/kanban_tools.py)" = "1" && \
     cp /tmp/latency-patches/kanban_unknown_assignee.py /opt/hermes/tools/kanban_unknown_assignee.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/apply_kanban_unknown_assignee.py /opt/hermes && \
     test "$(grep -c '_kanban_refuse_unknown_assignee(assignee)' /opt/hermes/tools/kanban_tools.py)" = "1" && \
@@ -2676,6 +2704,7 @@ RUN install -m 0644 /tmp/latency-patches/kanban_wake_nudge.py /opt/hermes/hermes
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_auto_subscribe.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_comment_status.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_list_total.py && \
+    /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_list_order.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_notify_delivery.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_chat_notify.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_event_routing.py && \
@@ -2690,6 +2719,7 @@ RUN install -m 0644 /tmp/latency-patches/kanban_wake_nudge.py /opt/hermes/hermes
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_eval_run_tag.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_ended_run.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_self_copy.py && \
+    /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_spillover_guard.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_unknown_assignee.py && \
     KUBE_AGENTS_REDACTOR_MODULE=/tmp/latency-patches/redactor.py \
       /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_credential_redaction.py && \

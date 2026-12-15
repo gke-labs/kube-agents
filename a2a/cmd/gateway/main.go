@@ -27,6 +27,7 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/gateway"
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/spans"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 )
@@ -76,6 +77,13 @@ func run() int {
 			return exitFailure
 		}
 		return 0
+	}
+	// Task spans (spans.Setup): off unless the operator named a collector. A
+	// failure to start the exporter leaves the binary running without them.
+	if shutdownSpans, err := spans.Setup(ctx); err != nil {
+		log.Warn("task spans: the exporter did not start; spans are off", "err", err)
+	} else {
+		defer spans.Flush(shutdownSpans, log)
 	}
 	if err := realMain(ctx, log); err != nil {
 		return exitFailure

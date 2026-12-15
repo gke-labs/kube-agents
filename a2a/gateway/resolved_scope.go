@@ -69,6 +69,18 @@ type resolvedScope struct {
 	// page (resolvedClustersOf), so a malformed listing costs the page, never
 	// the admissions the rows decide.
 	Clusters json.RawMessage `json:"clusters,omitempty"`
+	// ClustersOmitted is set only on a document the publisher wrote without
+	// its clusters map for size (scope_publisher.py encode_document): how
+	// many projects' listings it dropped (#9649). Kept raw, as Clusters is,
+	// so a malformed mark costs only the warning (clustersOmittedCount),
+	// never the read of the rows the admissions decide.
+	ClustersOmitted json.RawMessage `json:"clustersOmitted,omitempty"`
+	// Carried is the publisher's carry-forward of members it counts against
+	// the cap but gives no row (a Metrics Scope member no run could name, a
+	// member also declared explicitly or the management project), kept raw:
+	// admissions never read it, and only scopeHoldsNoCluster does, failing
+	// closed on any entry it can't account for.
+	Carried json.RawMessage `json:"carried,omitempty"`
 }
 
 // resolvedClusters is one member project's entry in the document's
@@ -452,4 +464,17 @@ func (g *Gateway) resolvedClusters(doc *resolvedScope) (map[string]resolvedClust
 		return c.clustersOf(doc)
 	}
 	return resolvedClustersOf(doc)
+}
+
+// clustersOmittedCount is doc's clustersOmitted mark as a count, and false
+// when there is none or it isn't a non-negative whole number.
+func clustersOmittedCount(doc *resolvedScope) (int, bool) {
+	if doc == nil || len(doc.ClustersOmitted) == 0 || string(doc.ClustersOmitted) == "null" {
+		return 0, false
+	}
+	var n int
+	if json.Unmarshal(doc.ClustersOmitted, &n) != nil || n < 0 {
+		return 0, false
+	}
+	return n, true
 }
