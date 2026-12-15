@@ -83,7 +83,9 @@ ENV PYTHONDONTWRITEBYTECODE=1
 # image from when the credential-proxy stage added Google's apt repository on it, and
 # a sandbox that can add an apt repository is a sandbox that can install a real
 # gcloud. ca-certificates is installed explicitly below because the minimal
-# Ubuntu base omits it.
+# Ubuntu base omits it. /usr/local/bin/python3 is symlinked to Ubuntu's
+# /usr/bin/python3 so callers pinned to the former python:slim path (such as
+# bench/kube_agents_bench/oom_repro/cli.py) continue to work.
 #
 # `apt-get upgrade` because `install` leaves a package the Ubuntu base already
 # holds at the base's version, even when Ubuntu has published a security
@@ -111,6 +113,7 @@ RUN sed -i 's|^Components: .*|Components: main universe|' /etc/apt/sources.list.
       python3 \
       vim \
       wget && \
+    ln -sf /usr/bin/python3 /usr/local/bin/python3 && \
     rm -rf /var/lib/apt/lists/*
 
 # yq is compiled here from its source and not downloaded as a release binary. A

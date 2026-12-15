@@ -35,6 +35,7 @@ SOURCES_GUARD = (
 APT_UPDATE = "apt-get update"
 SANDBOX_USERDEL = "userdel -r ubuntu"
 SANDBOX_USERADD = "useradd --no-create-home --home-dir /home/agent --shell /bin/bash --uid 1000 agent"
+SANDBOX_PYTHON3_SYMLINK = "ln -sf /usr/bin/python3 /usr/local/bin/python3"
 SANDBOX_COMPILEALL = 'python3 -m compileall -q -j 0 "$STDLIB" "$PURELIB"'
 SANDBOX_PURELIB_CHECK = 'find "$PURELIB" -name \'*.pyc\' ! -name \'*.opt-*.pyc\''
 SANDBOX_LIBXML2_GUARD = "for package in bind9-libs liblmdb0 libxml2 libxml2-16; do"
@@ -101,6 +102,8 @@ def _sandbox_ubuntu_problems(text: str) -> list[str]:
         useradd_at = user_run.find(SANDBOX_USERADD)
         if userdel_at == NOT_FOUND or userdel_at > useradd_at:
             problems.append("userdel -r ubuntu must run before useradd --uid 1000 agent")
+    if not any(SANDBOX_PYTHON3_SYMLINK in run for run in flat_runs):
+        problems.append("sandbox must symlink /usr/bin/python3 to /usr/local/bin/python3")
     if not any(
         SANDBOX_COMPILEALL in run and SANDBOX_PURELIB_CHECK in run for run in flat_runs
     ):
@@ -142,6 +145,7 @@ class UbuntuSourcesRestrictedTest(unittest.TestCase):
         self.assertEqual(_sandbox_ubuntu_problems(text), [])
         broken = {
             "missing userdel": text.replace(SANDBOX_USERDEL, "true"),
+            "missing python3 symlink": text.replace(SANDBOX_PYTHON3_SYMLINK, "true"),
             "compileall stdlib only": text.replace(
                 SANDBOX_COMPILEALL, 'python3 -m compileall -q -j 0 "$STDLIB"'
             ),
