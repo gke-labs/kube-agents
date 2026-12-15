@@ -7878,6 +7878,48 @@ class ClusterReviewMergeTest(unittest.TestCase):
                         self.assertEqual(at_now(off["sections"]), same["sections"])
                         self.assertEqual(at_now(off["reviews"]), same["reviews"])
 
+    def gap_operation(self, cluster, end):
+        """An upgrade operation on `cluster` (a key) that reached DONE at `end`."""
+        name = cluster.split("/")[-1]
+        # Fractional seconds, as GKE writes them.
+        stamp = lambda t: t.strftime("%Y-%m-%dT%H:%M:%S.%fZ")  # noqa: E731
+        return {
+            "name": f"operation-gap-{name}", "operationType": "UPGRADE_NODES", "status": "DONE",
+            "startTime": stamp(end - timedelta(minutes=10)), "endTime": stamp(end),
+            "targetLink": f"https://container.googleapis.com/v1/projects/000000000000/zones/{LOCATION}/clusters/{name}/nodePools/default-pool",
+            "selfLink": f"https://container.googleapis.com/v1/projects/000000000000/zones/{LOCATION}/operations/operation-gap-{name}",
+        }
+
+    def test_a_merge_after_its_children_selects_each_cluster_on_its_childs_clock(self):
+        # The parent merges minutes after its children reviewed. An operation
+        # that ended in that gap, at the edge of a window that hangs off the
+        # clock (the settle floor; `since`'s start), must be read as the child
+        # read it: the merge reports what the run that read reports, not a
+        # cluster the child held (or never saw) as one to review.
+        gap = timedelta(minutes=5)
+        edges = {
+            # Settling for the child at NOW, settled for the parent at NOW + gap.
+            "settle floor": (GEMMA, NOW - ur.AFTER_UPGRADE_SETTLE + timedelta(seconds=30)),
+            # Inside a first run's window for the child, before it for the parent.
+            "since": (SEEDED, ur.parse_since(None, NOW) + timedelta(seconds=30)),
+        }
+        for edge, (cluster, end) in edges.items():
+            with self.subTest(edge=edge):
+                self.tearDown()
+                self.setUp()
+                operations = OPERATIONS + [self.gap_operation(cluster, end)]
+                fleet = lambda: FakeFleet(operations=operations)  # noqa: E731
+                direct = ur.collect_fleet(args(dry_run=True), run=fleet(), now=NOW, session_factory=FakeSession, max_workers=1)
+                merged = ur.merge_reviews(args(dry_run=True), self.results(fleet, NOW), now=NOW + gap)
+                self.assertEqual(merged["refused_reviews"], {})
+                # The parent's own stamps are its second: when it generated
+                # the report, and the run's window it heads the report with.
+                # Past those, the merge is the run that read.
+                text = json.dumps(self.comparable(merged))
+                for at in (lambda t: t, lambda t: ur.parse_since(None, t)):
+                    text = text.replace(ur.fmt_ts(at(NOW + gap)), ur.fmt_ts(at(NOW)))
+                self.assertEqual(json.loads(text), self.comparable(direct))
+
     def test_a_record_outside_the_merges_projects_is_refused_on_record(self):
         # A merge handed other projects than it delegated must not report a
         # clean, empty run: each record is refused, a failed read, and the
@@ -7979,6 +8021,70 @@ class ClusterReviewMergeTest(unittest.TestCase):
                 self.assert_held(merged, GEMMA, reason)
                 self.assertIn(SEEDED, [r["cluster"] for r in merged["reviews"]])
 
+    def test_select_clusters_takes_each_clusters_settle_floor_and_window_from_its_clock(self):
+        # The merge hands select_clusters each cluster's (now, since) from its
+        # child's record; a cluster without one keeps the run's own.
+        child_now = NOW - timedelta(minutes=5)
+        child_since = ur.parse_since(None, child_now)
+        end = child_now - ur.AFTER_UPGRADE_SETTLE + timedelta(seconds=30)
+        ops = [{**self.gap_operation(GEMMA, end), "project": PROJECT}]
+        clusters = [cluster_doc("seeded-a"), cluster_doc("gemma-gpu-upgraded")]
+        run_since = ur.parse_since(None, NOW)
+        selected, _, upgrading = ur.select_clusters(clusters, ur.empty_ledger(), ops, since=run_since, forced=set(), now=NOW, clocks={GEMMA: (child_now, child_since)})
+        # Settling on the child's clock, though settled on the run's.
+        self.assertEqual([u["cluster"] for u in upgrading], [GEMMA])
+        self.assertTrue(upgrading[0]["settling"])
+        # A cluster with no clock keeps the run's window.
+        self.assertEqual({s.key: s.window_start for s in selected}, {SEEDED: run_since})
+        selected, _, _ = ur.select_clusters(clusters, ur.empty_ledger(), [], since=run_since, forced=set(), now=NOW, clocks={GEMMA: (child_now, child_since)})
+        self.assertEqual({s.key: s.window_start for s in selected}, {SEEDED: run_since, GEMMA: child_since})
+
+    def test_the_merge_hands_select_clusters_each_childs_second_and_its_since(self):
+        # No report line shows a cluster's `since` today (a new cluster is
+        # first seen either way, and its operations come from its record), so
+        # the window is pinned where the merge hands it over.
+        results = self.results(FakeFleet, NOW)
+        with mock.patch.object(ur, "select_clusters", wraps=ur.select_clusters) as spy:
+            ur.merge_reviews(args(dry_run=True), results, now=NOW + timedelta(minutes=5))
+        self.assertEqual(spy.call_args.kwargs["clocks"], {t: (NOW, ur.parse_since(None, NOW)) for t in (SEEDED, GEMMA)})
+
+    def test_a_child_reviews_on_the_whole_second_it_records(self):
+        # The record's clock has whole seconds; the child selects on that same
+        # second, so its review (or its hold) is what the merge selects on.
+        ledger, guards = self.state()
+        text = ur.seal_slice(ur.state_slice(GEMMA, ledger, guards, ur.run_flags(args())))
+        # Settling on the recorded second, settled 0.6 s later.
+        operations = OPERATIONS + [self.gap_operation(GEMMA, NOW - ur.AFTER_UPGRADE_SETTLE + timedelta(milliseconds=300))]
+        body = ur.cluster_review(GEMMA, text, run=FakeFleet(operations=operations), now=NOW + timedelta(milliseconds=600), session_factory=FakeSession)
+        self.assertEqual(body["clock"], ur.fmt_ts(NOW))
+        self.assertIsNone(body["calls"].get("review"), "the child held the cluster on its recorded second")
+
+    def test_a_record_whose_clock_is_not_this_runs_is_its_clusters_gap(self):
+        # The merge selects a cluster on its record's clock, so a clock that
+        # isn't a time, runs ahead of the parent's, or predates any child
+        # this run could have delegated is refused, not selected on.
+        good = self.results(FakeFleet, NOW)
+        ledger, guards = self.state()
+        text = ur.seal_slice(ur.state_slice(GEMMA, ledger, guards, ur.run_flags(args())))
+        unreadable = ur.cluster_review(GEMMA, text, run=FakeFleet(), now=NOW, session_factory=FakeSession)
+        unreadable["clock"] = "yesterday"
+        ahead = self.results(FakeFleet, NOW + ur.CHILD_CLOCK_AHEAD_TOLERANCE + timedelta(seconds=1), targets=(GEMMA,))[0]
+        cases = {
+            "unreadable": ((GEMMA, "the child said:\n" + ur.seal_review(unreadable) + "\n"), NOW, ur.CHILD_CLOCK_UNREADABLE_TEXT),
+            "ahead": (ahead, NOW, "is ahead of the parent's"),
+            "stale": (good[1], NOW + ur.CHILD_CLOCK_MAX_AGE + timedelta(seconds=1), "older than this run could have delegated it"),
+        }
+        for name, (pair, now, reason) in cases.items():
+            with self.subTest(case=name):
+                merged = self.merged_with([good[0], pair] if name != "stale" else good, now=now)
+                self.assert_held(merged, GEMMA, reason)
+                if name != "stale":
+                    self.assertIn(SEEDED, [r["cluster"] for r in merged["reviews"]])
+        # At the bounds, a record is used.
+        for now in (NOW + ur.CHILD_CLOCK_MAX_AGE, NOW - ur.CHILD_CLOCK_AHEAD_TOLERANCE):
+            with self.subTest(at=now):
+                self.assertEqual(self.merged_with(good, now=now)["refused_reviews"], {})
+
     def test_a_record_over_another_slice_is_refused(self):
         stale = self.results(FakeFleet, NOW)
         ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
@@ -8005,7 +8111,7 @@ class ClusterReviewMergeTest(unittest.TestCase):
                   "version": "1.33.5-gke.1000", "status": "RUNNING", "autoscaling": {"enabled": True, "autoprovisioned": True}} for i in range(200)]
         calls = {"review": {"cluster": SEEDED, "pools": pools}}
         self.assertGreater(len(json.dumps(calls)), ur.CLUSTER_REVIEW_MAX_BYTES)
-        body = {"kind": ur.CLUSTER_REVIEW_KIND, "version": ur.CLUSTER_REVIEW_VERSION, "checks_revision": ur.CHECKS_REVISION, "target": SEEDED, "slice_digest": "x", "calls": calls, "error": None}
+        body = {"kind": ur.CLUSTER_REVIEW_KIND, "version": ur.CLUSTER_REVIEW_VERSION, "checks_revision": ur.CHECKS_REVISION, "target": SEEDED, "slice_digest": "x", "clock": ur.fmt_ts(NOW), "calls": calls, "error": None}
         line = ur.seal_review(body)
         self.assertLess(len(line.encode()), ur.CLUSTER_REVIEW_MAX_BYTES)
         sealed = json.loads(line[len(ur.CLUSTER_REVIEW_PREFIX):])
@@ -8036,7 +8142,7 @@ class ClusterReviewMergeTest(unittest.TestCase):
         # truncated and merged.
         bomb = cases["past the decompressed cap"]
         self.assertLess(len(bomb), 4096)
-        body = {"kind": ur.CLUSTER_REVIEW_KIND, "version": ur.CLUSTER_REVIEW_VERSION, "checks_revision": ur.CHECKS_REVISION, "target": SEEDED, "slice_digest": "x", "calls": bomb, "error": None, "digest": "0" * 64}
+        body = {"kind": ur.CLUSTER_REVIEW_KIND, "version": ur.CLUSTER_REVIEW_VERSION, "checks_revision": ur.CHECKS_REVISION, "target": SEEDED, "slice_digest": "x", "clock": ur.fmt_ts(NOW), "calls": bomb, "error": None, "digest": "0" * 64}
         parsed, reason = ur.parse_review(ur.CLUSTER_REVIEW_PREFIX + ur._canonical(body), SEEDED, "x")
         self.assertIsNone(parsed)
         self.assertIn("past the cap", reason)
@@ -8081,7 +8187,7 @@ class ClusterReviewMergeTest(unittest.TestCase):
         # interpreter, small enough to pass the size caps.
         deep = b"[" * 20000 + b"]" * 20000
         calls = base64.b64encode(zlib.compress(deep, 9)).decode()
-        body = {"kind": ur.CLUSTER_REVIEW_KIND, "version": ur.CLUSTER_REVIEW_VERSION, "checks_revision": ur.CHECKS_REVISION, "target": SEEDED, "slice_digest": "x", "calls": calls, "error": None, "digest": "0" * 64}
+        body = {"kind": ur.CLUSTER_REVIEW_KIND, "version": ur.CLUSTER_REVIEW_VERSION, "checks_revision": ur.CHECKS_REVISION, "target": SEEDED, "slice_digest": "x", "clock": ur.fmt_ts(NOW), "calls": calls, "error": None, "digest": "0" * 64}
         parsed, reason = ur.parse_review(ur.CLUSTER_REVIEW_PREFIX + ur._canonical(body), SEEDED, "x")
         self.assertIsNone(parsed)
         self.assertIn("nest deeper", reason)
@@ -8117,7 +8223,7 @@ class ClusterReviewMergeTest(unittest.TestCase):
     def test_an_oversized_review_is_replaced_by_one_naming_the_cap(self):
         # Hex doesn't compress below half its length, so this is over the cap encoded.
         pad = secrets.token_hex(ur.CLUSTER_REVIEW_MAX_BYTES)
-        body = {"kind": ur.CLUSTER_REVIEW_KIND, "version": ur.CLUSTER_REVIEW_VERSION, "checks_revision": ur.CHECKS_REVISION, "target": SEEDED, "slice_digest": "x", "calls": {"review": {"cluster": SEEDED, "pad": pad}}, "error": None}
+        body = {"kind": ur.CLUSTER_REVIEW_KIND, "version": ur.CLUSTER_REVIEW_VERSION, "checks_revision": ur.CHECKS_REVISION, "target": SEEDED, "slice_digest": "x", "clock": ur.fmt_ts(NOW), "calls": {"review": {"cluster": SEEDED, "pad": pad}}, "error": None}
         line = ur.seal_review(body)
         self.assertLess(len(line.encode()), ur.CLUSTER_REVIEW_MAX_BYTES)
         parsed, reason = ur.parse_review(line, SEEDED, "x")
