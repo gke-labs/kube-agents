@@ -18,7 +18,9 @@ The stub serves one transcript with the routes of the inject door: the plant
 route, the submit, the read with its probe, and the cancel. It keeps its plants
 for each conversation, and it refuses a click as the door does. A count of reads
 moves the first task from ``submitted`` to
-``working`` and to its end, so no test depends on a time.
+``working`` and to its end, so no test depends on a time. A script of faults
+for one call makes the tunnel drop, a standby answer, or a reply get lost, and
+the stub answers a second POST of a message id as the door does.
 """
 
 from __future__ import annotations
@@ -73,6 +75,40 @@ CLICK_ANSWERS = {
     "no-answer": (inject.REFUSAL_NO_ANSWER, ""),
     "publish-failed": (inject.REFUSAL_PUBLISH_FAILED, ""),
     "unverified-author": (inject.REFUSAL_UNVERIFIED_AUTHOR, ""),
+}
+#: The four calls of a click while a task runs that go to the door before the
+#: wait for the end of the first task.
+PREFLIGHT, RUNNING_ASK_POST, AWAIT_WORKING, CLICK_POST = "preflight", "running-ask", "await-working", "click"
+#: The faults of the stub's script, each for one request of a call. ``drop``:
+#: the tunnel dropped, and the door did not get the request. ``standby``: a
+#: standby answered. ``error``: a status that the retry set does not cover.
+#: ``lost-reply``: the door did the request, and its reply did not arrive.
+#: ``proxy-502`` and ``proxy-504``: an error answer that the retry set covers,
+#: with no wait named, as a proxy in front of the door gives.
+#: ``first-not-answered``: the answer of the door to a second POST of a message
+#: id while its first POST has no answer (``answerDuplicate`` in
+#: ``a2a/gateway/inject.go``): a 200 with the code ``no-answer`` and no task.
+DROP, STANDBY, ERROR, LOST_REPLY = "drop", "standby", "error", "lost-reply"
+PROXY_502, PROXY_504 = "proxy-502", "proxy-504"
+FIRST_NOT_ANSWERED = "first-not-answered"
+#: The status of the stub for a request that gets no reply.
+NO_REPLY = 0
+STANDBY_STATUS = 503
+#: What the stub answers for a fault with which the door did not do the request.
+NOT_DONE = {
+    DROP: (NO_REPLY, {}),
+    STANDBY: (STANDBY_STATUS, {"error": "this gateway replica is the standby"}),
+    ERROR: (500, {"error": "the door failed"}),
+    PROXY_502: (502, {"error": "bad gateway"}),
+    PROXY_504: (504, {"error": "gateway timeout"}),
+    FIRST_NOT_ANSWERED: (
+        200,
+        {
+            "conversation": KEY, "accepted": False, "refusal": inject.REFUSAL_NO_ANSWER, "deduplicated": True,
+            "note": "the first POST with this message id has not been answered", "entries": [],
+            "firstEventGraceSeconds": 1,
+        },
+    ),
 }
 
 
@@ -336,8 +372,15 @@ class _DoorHandler(BaseHTTPRequestHandler):
     server: _Door
 
     def _respond(self, status: int, body: dict[str, Any]) -> None:
+        if status == NO_REPLY:
+            # The connection closes, and the client gets no response.
+            self.close_connection = True
+            return
         payload = json.dumps(body).encode()
         self.send_response(status)
+        if status == STANDBY_STATUS:
+            # A standby names a wait (``standbyHandler`` in ``a2a/gateway/standby.go``).
+            self.send_header(inject.RETRY_AFTER_HEADER, "2")
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
@@ -362,7 +405,7 @@ class _DoorHandler(BaseHTTPRequestHandler):
                 planted_on = unquote(path[len(inject.CONVERSATIONS_PATH) : -len(inject.PLANT_REPORT_SUFFIX)])
                 status, body = self.server.plant(door_key(planted_on), request)
             else:
-                status, body = self.server.submit(request)
+                status, body = self.server.post(request)
         self._respond(status, body)
 
     def do_GET(self) -> None:
@@ -420,10 +463,31 @@ class _Door(ThreadingHTTPServer):
         self.ends_before_click = False
         self.click_while_running = "refuse"
         self.idle_click_starts_task = True
+        # The task of a click with no task running ends at once, or it runs on.
+        self.idle_click_task_ends = True
         self.idle_click_answer = "nothing-to-apply"
         # The gateway starts a task for the click when the first task ends.
         self.late_click_task = False
         self.reads_fail_after_click = False
+        # The faults of each call, one for each of its next requests, and the
+        # count of the requests of each call.
+        self.faults: dict[str, list[str]] = {}
+        self.calls: dict[str, int] = {}
+        # The first answer to each message id, for a second POST of it.
+        self.answers: dict[str, dict[str, Any]] = {}
+
+    def _fault(self, call: str) -> str:
+        """Count one request of ``call``, and take its fault from the script, or ``""``."""
+        self.calls[call] = self.calls.get(call, 0) + 1
+        return self.faults[call].pop(0) if self.faults.get(call) else ""
+
+    def post(self, request: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """One POST of the running ask or of the click, with its fault."""
+        fault = self._fault(CLICK_POST if inject.CLICKED_FIELD in request else RUNNING_ASK_POST)
+        if fault in NOT_DONE:
+            return NOT_DONE[fault]
+        answer = self.submit(request)
+        return (NO_REPLY, {}) if fault == LOST_REPLY else answer
 
     def _append(self, kind: str, **fields: Any) -> None:
         self.entries.append(entry(len(self.entries) + 1, kind, **fields))
@@ -467,9 +531,15 @@ class _Door(ThreadingHTTPServer):
     def submit(self, request: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         self.submissions.append(request)
         before = len(self.entries)
-        reply = {"conversation": KEY, "messageId": str(request.get("messageId") or ""), "firstEventGraceSeconds": 1}
+        message_id = str(request.get("messageId") or "")
+        reply = {"conversation": KEY, "messageId": message_id, "firstEventGraceSeconds": 1}
+        if message_id and message_id in self.answers:
+            # ``answerDuplicate`` in ``a2a/gateway/inject.go``: the task and the
+            # code of the first answer, and the whole transcript.
+            return 200, {**reply, "entries": list(self.entries), "deduplicated": True, **self.answers[message_id]}
 
         def answer(**fields: Any) -> tuple[int, dict[str, Any]]:
+            self.answers[message_id] = fields
             return 200, {**reply, "entries": self.entries[before:], **fields}
 
         if inject.CLICKED_FIELD not in request:
@@ -490,7 +560,9 @@ class _Door(ThreadingHTTPServer):
             self.reads_after_click = 0
         if (self.active and self.click_while_running == "open") or (not self.active and self.idle_click_starts_task):
             self._append(inject.ENTRY_TASK, taskId=CLICK_TASK)
-            if not self.active:
+            if not self.active and not self.idle_click_task_ends:
+                self.active, self.state = CLICK_TASK, inject.STATE_WORKING
+            elif not self.active:
                 # No task runs: the click's turn runs, and here it ends at once.
                 self._append(inject.ENTRY_POST, text=OPTION_B_ANSWER, messageId="inj-click-answer")
                 self._append(
@@ -505,12 +577,22 @@ class _Door(ThreadingHTTPServer):
 
     def cancel(self, request: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         self.cancels.append(request)
-        if self.active and request.get("taskId") == self.active:
+        if self.active == CLICK_TASK and request.get("taskId") == CLICK_TASK:
+            self.active = ""
+        elif self.active and request.get("taskId") == self.active:
             # The executor confirms the stop of the task that the record holds.
             self._end_first(inject.STATE_CANCELED, "reason: canceled-by-request")
         return 200, {"conversation": KEY, "entries": [], "cancelPublished": True}
 
     def read(self, after: int, probed: bool, task: str) -> tuple[int, dict[str, Any]]:
+        call = ""
+        if probed and not self.submissions:
+            call = PREFLIGHT
+        elif probed and self.active == FIRST_TASK and self.reads_after_click is None and not self.cancels:
+            call = AWAIT_WORKING
+        fault = self._fault(call) if call else ""
+        if fault:
+            return NOT_DONE[fault]
         failed = (
             (self.reads_fail_after_click and self.reads_after_click is not None)
             or (self.transcript_read_fails and not probed and not self.submissions)
@@ -586,6 +668,23 @@ def door(monkeypatch: pytest.MonkeyPatch) -> Generator[_Door, None, None]:
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.fixture
+def respawns(door: _Door, monkeypatch: pytest.MonkeyPatch) -> list[dict[str, bool]]:
+    """What the retry loop passed to each respawn of the tunnel before a
+    retry. The wait that a standby names is not slept."""
+    seen: list[dict[str, bool]] = []
+    base_url, token, _ = harness._inject_door_access()
+
+    def _respawn(**how: bool) -> None:
+        # The plant opens the tunnel with no reset. That is no retry.
+        if how["reset"]:
+            seen.append(how)
+
+    monkeypatch.setattr(harness, "_inject_door_access", lambda: (base_url, token, _respawn))
+    monkeypatch.setattr(harness, "_wait_retry_after", lambda exc: None)
+    return seen
 
 
 def _run(prompt: str) -> AgentResult:
@@ -911,12 +1010,14 @@ def test_a_first_task_that_its_executor_failed_around_is_infrastructure(door):
 
 def test_a_first_task_still_at_work_at_its_budget_is_stopped_and_graded(door, monkeypatch):
     """The budget is a floor for this test, not a limit: the first read shows
-    the task at work, and a read after the budget shows it at work again."""
-    monkeypatch.setenv("AGENT_INJECT_TIMEOUT", "2")
+    the task at work, and a read after the budget shows it at work again. The
+    budget is two times the smallest one that the harness takes (the stub's
+    grace of 1 s and the margin of 0.5 s), so it is not near that limit."""
+    monkeypatch.setenv("AGENT_INJECT_TIMEOUT", "3")
     door.working_after_reads, door.ends_after_reads = 1, 10**9
     got = _run(CLICK_WHILE_RUNNING)
     assert _cancelled(door) == [FIRST_TASK]
-    assert any(f"task {FIRST_TASK} did not reach a terminal state within 2s; cancelled" in e for e in got.errors), got.errors
+    assert any(f"task {FIRST_TASK} did not reach a terminal state within 3s; cancelled" in e for e in got.errors), got.errors
     assert not got.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
     assert _entry(got, option_click.REFUSED_ENTRY)["status"] == "completed"
     assert _entry(got, option_click.NO_TASK_ENTRY)["status"] == "completed"
@@ -926,4 +1027,154 @@ def test_a_door_lost_after_the_click_is_infrastructure_and_the_first_task_is_sto
     door.reads_fail_after_click = True
     reason = _infra(_run(CLICK_WHILE_RUNNING))
     assert "the inject door could not be reached" in reason
+    assert _cancelled(door) == [FIRST_TASK]
+
+
+# --- a transport failure in a call before the wait for the end ---------------
+
+#: Each call, and the tasks that the harness stops when the run ends at it.
+CALLS = [(PREFLIGHT, []), (RUNNING_ASK_POST, []), (AWAIT_WORKING, [FIRST_TASK]), (CLICK_POST, [FIRST_TASK])]
+
+
+@pytest.mark.parametrize(
+    ("call", "fault"),
+    [
+        (PREFLIGHT, DROP), (PREFLIGHT, STANDBY),
+        (RUNNING_ASK_POST, DROP), (RUNNING_ASK_POST, STANDBY),
+        (AWAIT_WORKING, DROP), (AWAIT_WORKING, STANDBY),
+        (CLICK_POST, STANDBY),
+    ],
+)
+def test_a_failure_that_the_retry_set_covers_is_retried_through_a_new_tunnel_and_the_run_is_graded(
+    door, respawns, call, fault
+):
+    door.working_after_reads = 1
+    door.faults[call] = [fault]
+    got = _run(CLICK_WHILE_RUNNING)
+    assert not got.errors, got.errors
+    assert respawns == [{"reset": True, "after_standby": fault == STANDBY}]
+    assert door.calls[call] == 2
+    assert _entry(got, option_click.REFUSED_ENTRY)["status"] == "completed"
+    assert _entry(got, option_click.NO_TASK_ENTRY)["status"] == "completed"
+    assert got.metadata["task_id"] == FIRST_TASK and door.cancels == []
+
+
+@pytest.mark.parametrize(("call", "stopped"), CALLS)
+def test_a_failure_that_the_retry_set_does_not_cover_is_infrastructure_with_no_retry(door, respawns, call, stopped):
+    door.working_after_reads = 1
+    door.faults[call] = [ERROR]
+    reason = _infra(_run(CLICK_WHILE_RUNNING))
+    assert DIRECTIVE in reason and "the inject door could not be reached" in reason and "HTTP 500" in reason
+    assert respawns == [] and door.calls[call] == 1
+    assert _cancelled(door) == stopped
+
+
+@pytest.mark.parametrize(("call", "stopped"), CALLS)
+def test_failures_up_to_the_ceiling_are_infrastructure(door, respawns, call, stopped):
+    """A try after the ceiling would get a good answer, and the run would be graded."""
+    door.working_after_reads = 1
+    door.faults[call] = [STANDBY] * harness._MAX_TRANSPORT_FAILURES
+    reason = _infra(_run(CLICK_WHILE_RUNNING))
+    assert DIRECTIVE in reason and "the inject door could not be reached" in reason
+    assert door.calls[call] == harness._MAX_TRANSPORT_FAILURES
+    assert respawns == [{"reset": True, "after_standby": True}] * (harness._MAX_TRANSPORT_FAILURES - 1)
+    assert _cancelled(door) == stopped
+
+
+def test_a_running_ask_with_a_lost_reply_is_sent_again_and_gets_the_task_that_it_started(door, respawns):
+    """The door did the first POST. It answers the second one with the same task."""
+    door.faults[RUNNING_ASK_POST] = [LOST_REPLY]
+    got = _run(CLICK_WHILE_RUNNING)
+    assert not got.errors, got.errors
+    first, again, click = door.submissions
+    assert first == again and first["messageId"] == MESSAGE_ID and inject.CLICKED_FIELD in click
+    assert respawns == [{"reset": True, "after_standby": False}]
+    assert got.metadata["task_id"] == FIRST_TASK
+    assert _entry(got, option_click.REFUSED_ENTRY)["status"] == "completed"
+    assert _entry(got, option_click.NO_TASK_ENTRY)["args"] == {"first_task": FIRST_TASK, "other_tasks": []}
+
+
+def test_a_running_ask_with_a_lost_reply_gets_its_cancel_when_the_run_ends_early(door, respawns):
+    """The retry gives the id of the task, so the harness can stop it."""
+    door.faults[RUNNING_ASK_POST] = [LOST_REPLY]
+    door.faults[AWAIT_WORKING] = [ERROR]
+    reason = _infra(_run(CLICK_WHILE_RUNNING))
+    assert "the inject door could not be reached" in reason
+    assert _clicks(door) == []
+    assert _cancelled(door) == [FIRST_TASK]
+
+
+@pytest.mark.parametrize(
+    ("faults", "clicks_at_the_door", "retries"),
+    [([LOST_REPLY], 1, 0), ([DROP], 0, 0), ([STANDBY, LOST_REPLY], 1, 1)],
+    ids=["the-door-did-the-click", "the-door-did-not-get-the-click", "after-the-answer-of-a-standby"],
+)
+def test_a_click_with_no_reply_is_infrastructure_and_is_not_sent_again(door, respawns, faults, clicks_at_the_door, retries):
+    """The harness cannot tell the two first cases apart. The answer to a
+    second POST of the click is not the first answer of the door, so the run
+    is not graded on it."""
+    door.faults[CLICK_POST] = list(faults)
+    reason = _infra(_run(CLICK_WHILE_RUNNING))
+    assert DIRECTIVE in reason and "the reply to the click was lost" in reason
+    assert "the click was not sent again" in reason
+    assert door.calls[CLICK_POST] == len(faults) and len(_clicks(door)) == clicks_at_the_door
+    assert len(respawns) == retries
+    assert _cancelled(door) == [FIRST_TASK]
+
+
+def test_a_running_ask_with_no_reply_to_each_try_gets_its_cancel_from_a_read_of_the_task(door, respawns):
+    """The door did the first POST, and no try got a reply. The harness has
+    no task id from an answer, so it reads the task that the conversation runs."""
+    door.faults[RUNNING_ASK_POST] = [LOST_REPLY] * harness._MAX_TRANSPORT_FAILURES
+    reason = _infra(_run(CLICK_WHILE_RUNNING))
+    assert "the inject door could not be reached" in reason
+    assert door.calls[RUNNING_ASK_POST] == harness._MAX_TRANSPORT_FAILURES and _clicks(door) == []
+    assert _cancelled(door) == [FIRST_TASK]
+
+
+@pytest.mark.parametrize(
+    "faults",
+    [[LOST_REPLY, ERROR], [LOST_REPLY, STANDBY, STANDBY], [LOST_REPLY, FIRST_NOT_ANSWERED]],
+    ids=["then-an-error-answer", "then-a-standby-up-to-the-ceiling", "then-an-answer-with-no-task"],
+)
+def test_a_running_ask_with_a_lost_reply_and_then_an_answer_with_no_task_gets_its_cancel(door, respawns, faults):
+    """The door did the first POST. The last try has an answer, and that
+    answer has no task: the harness reads the task of the first try."""
+    door.faults[RUNNING_ASK_POST] = list(faults)
+    reason = _infra(_run(CLICK_WHILE_RUNNING))
+    assert DIRECTIVE in reason
+    assert door.calls[RUNNING_ASK_POST] == len(faults) and _clicks(door) == []
+    assert _cancelled(door) == [FIRST_TASK]
+
+
+def test_a_running_ask_with_answers_only_and_no_task_gets_no_read_for_a_task(door, respawns):
+    """Each try has an answer, so the door started no task. A read for a
+    task is a second probed read ahead of the running ask."""
+    door.faults[RUNNING_ASK_POST] = [STANDBY, ERROR]
+    reason = _infra(_run(CLICK_WHILE_RUNNING))
+    assert "the inject door could not be reached" in reason
+    assert door.calls[PREFLIGHT] == 1 and door.cancels == []
+
+
+def test_a_click_with_no_reply_that_opened_a_task_gets_that_task_stopped(door, respawns):
+    """The other order: the first task ended before the click arrived, the
+    click opened a task that runs on, and the reply to the click was lost."""
+    door.ends_before_click, door.idle_click_task_ends = True, False
+    door.faults[CLICK_POST] = [LOST_REPLY]
+    reason = _infra(_run(CLICK_WHILE_RUNNING))
+    assert "the reply to the click was lost" in reason
+    assert len(_clicks(door)) == 1
+    assert _cancelled(door) == [CLICK_TASK, FIRST_TASK]
+
+
+@pytest.mark.parametrize("fault", [PROXY_502, PROXY_504])
+def test_a_click_after_an_error_answer_that_is_not_of_a_standby_is_not_sent_again(door, respawns, fault):
+    """The retry set covers the status, but only a standby says that the door
+    has no click."""
+    door.working_after_reads = 1
+    door.faults[CLICK_POST] = [fault]
+    reason = _infra(_run(CLICK_WHILE_RUNNING))
+    assert DIRECTIVE in reason and "the inject door could not be reached" in reason
+    assert "the reply to the click was lost" not in reason
+    assert door.calls[CLICK_POST] == 1 and respawns == []
     assert _cancelled(door) == [FIRST_TASK]

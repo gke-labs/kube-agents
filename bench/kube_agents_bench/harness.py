@@ -3776,6 +3776,11 @@ _OPENING_SUFFIX = "-opening"
 #: The suffix of an option click's message id (:mod:`option_click`), so the
 #: click never shares the id of the ask that runs before it.
 _OPTION_CLICK_SUFFIX = "/click"
+#: Why a click POST with no reply ends the run as infrastructure. The door may
+#: have the click. It answers a second POST of it with the whole transcript,
+#: or it delivers the click again (``answerDuplicate`` and ``handleInject`` in
+#: ``a2a/gateway/inject.go``). Neither is its first answer to the click.
+_CLICK_REPLY_LOST = "the reply to the click was lost, so the first answer of the door is not known; the click was not sent again"
 _KEPT_REPORT_POLL_SECONDS = 5
 #: How long the inject door may take to answer after the restart.
 _DOOR_BACK_WAIT_SECONDS = 120
@@ -5145,11 +5150,17 @@ class KubeAgentsHarness(AgentHarness):
         task to its end, and reads the transcript. It records
         :data:`option_click.REFUSED_ENTRY` and :data:`option_click.NO_TASK_ENTRY`
         ahead of the first task's record. The one limit of each wait is the
-        budget of the first task (``AGENT_INJECT_TIMEOUT``).
+        budget of the first task (``AGENT_INJECT_TIMEOUT``). The preflight,
+        the running ask, the wait for its work, the wait for its end and each
+        read of the conversation are retried through a respawned tunnel
+        (:func:`_transport_retrying`). The click is retried only after the
+        answer of a standby, as the plant is. A cancel, and the read that
+        finds a task to stop, have one try.
 
         Infrastructure: another transport; a plant that failed; a transcript
         with no entry of the plant; a ``running:`` task that ended, or was not
-        at work, before the click was sent; a click that the door could not
+        at work, before the click was sent; a click with no reply
+        (:data:`_CLICK_REPLY_LOST`); a click that the door could not
         hand to the gateway (``publish-failed``, ``unverified-author``); and a
         first task that ended before the click arrived
         (:func:`option_click.ended_before_click`). In that order the click
@@ -5230,16 +5241,38 @@ class KubeAgentsHarness(AgentHarness):
         try:
             # Refused before anything is started, as the inject transport
             # refuses it.
-            first.preflight()
+            _transport_retrying(first.preflight, what=f"preflight on {conversation}", respawn=respawn)
             inject.check_budget(timeout, first.first_event_grace)
         except inject.BudgetBelowFloor as exc:
             return AgentResult.errored(f"AGENT_INJECT_TIMEOUT: {exc}")
         except inject.InjectUnavailable as exc:
             return _infra_failure(f"{directive}: the inject door could not be reached: {exc}")
 
+        def _only_a_standby_is_retried(exc: inject.InjectUnavailable) -> None:
+            # The rule of the plant, for the click: a standby takes no click.
+            # After each other failure the door can have the click, and the
+            # click is not sent again.
+            if not exc.answered or exc.retry_after is None:
+                raise exc
+
+        # The tries of the running ask that got no reply. The door can have
+        # started the task of such a try, whatever a later try gets.
+        ask_tries_with_no_reply: list[bool] = []
+
+        def _note_a_try_with_no_reply(exc: inject.InjectUnavailable) -> None:
+            if not exc.answered:
+                ask_tries_with_no_reply.append(True)
+
         exchange: inject.Exchange | None = None
         try:
-            first_id = first.submit()
+            # A repeat of this POST gets the task that the first one started
+            # (the door dedupes on the message id), so a lost reply is retried.
+            first_id = _transport_retrying(
+                first.submit,
+                what=f"submit on {first.conversation}",
+                respawn=respawn,
+                on_failure=_note_a_try_with_no_reply,
+            )
             if not first_id:
                 if first.refusal == inject.REFUSAL_QUEUED:
                     first.leave_line()
@@ -5247,7 +5280,11 @@ class KubeAgentsHarness(AgentHarness):
             # The budget of the first task is the one limit of this wait and
             # of the wait for its end. The reads decide, not a time.
             deadline = time.monotonic() + timeout
-            fold = first.await_working(first_id, deadline)
+            fold = _transport_retrying(
+                lambda: first.await_working(first_id, deadline),
+                what=f"wait for work on {first.conversation}",
+                respawn=respawn,
+            )
             if fold.final or not fold.started:
                 how = f"ended {fold.terminal}" if fold.final else f"was not at work within {timeout:.0f}s"
                 return _infra_failure(f"{directive}: task {first_id} of the running ask {how}, so the click was not sent")
@@ -5255,7 +5292,23 @@ class KubeAgentsHarness(AgentHarness):
                 base_url=base_url, conversation=first.conversation, prompt=click.click, token=token,
                 author=author, message_id=f"{message_id}{_OPTION_CLICK_SUFFIX}", clicked=clicked,
             )
-            click_task = clicker.submit()
+            try:
+                click_task = _transport_retrying(
+                    clicker.submit,
+                    what=f"click on {first.conversation}",
+                    respawn=respawn,
+                    on_failure=_only_a_standby_is_retried,
+                )
+            except inject.InjectUnavailable as exc:
+                if clicker.unanswered_post:
+                    # The click can have opened a task, if the first task
+                    # ended before it arrived. One read gives the task that
+                    # the conversation runs, and that task is stopped.
+                    stray = clicker.recover_task_id()
+                    if stray and stray != first_id:
+                        clicker.cancel(stray, settle=0)
+                    return _infra_failure(f"{directive}: {_CLICK_REPLY_LOST}: {exc}")
+                raise
             if not click_task and clicker.refusal in (inject.REFUSAL_PUBLISH_FAILED, inject.REFUSAL_UNVERIFIED_AUTHOR):
                 # The door did not hand the click to the gateway.
                 return _infra_failure(f"{directive}: the click started no task ({clicker.refusal_text}): {clicker.note}")
@@ -5289,9 +5342,17 @@ class KubeAgentsHarness(AgentHarness):
         except inject.InjectUnavailable as exc:
             return _infra_failure(f"{directive}: the inject door could not be reached: {exc}")
         finally:
-            # A first task that this run follows no more is stopped.
-            if exchange is None and first.task_id:
-                first.cancel(first.task_id, settle=0)
+            # A first task that this run follows no more is stopped. After a
+            # try of the running ask with no reply, one read gives the task
+            # that it started (a read that fails gives none, and nothing is
+            # stopped). The transport keeps that mark for its last POST only,
+            # and an answer to a later try clears it, so it is set again here.
+            if exchange is None:
+                if ask_tries_with_no_reply:
+                    first.unanswered_post = True
+                stray = first.recover_task_id()
+                if stray:
+                    first.cancel(stray, settle=0)
         assert exchange is not None
         infrastructure = _inject_infrastructure(first, exchange, timeout, timed_out, stop_pending)
         if infrastructure is not None:
