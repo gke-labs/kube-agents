@@ -226,8 +226,12 @@ const (
 	// has not finished rolling out the template that confers the scope role,
 	// so no publisher Job starts (scopeBrokerServesPublisher).
 	scopeResolvedReasonBrokerNotReady = "ScopeBrokerNotReady"
-	// ScopeClustersListed says whether an ok resolved scope still carries its
-	// clusters map (#9649). scope_publisher.py drops the map when the document
+	// ScopeClustersListed says whether an ok resolved scope's cluster
+	// listings are available: in their own ConfigMap, which the document
+	// points to with clustersRef (#9662), or in the document's own clusters
+	// map (#9649). Past one ConfigMap the publisher writes no listing object
+	// and marks clustersListingOverflow (ListingTooLarge). Without a pointer,
+	// scope_publisher.py drops the in-document map when the document
 	// with it would exceed its budget (encode_document) and publishes the rows
 	// alone: admission is unchanged (ScopeResolved stays true), but the
 	// gateway's scopeClusters page then lists no cluster, so a delegating
@@ -813,10 +817,12 @@ func scopeResolvedCondition(agent *agentv1alpha1.PlatformAgent, data map[string]
 }
 
 // scopeClustersListedCondition is the ScopeClustersListed condition for the
-// document in data: True when an ok document carries its clusters map,
-// False/TooLarge when the publisher marked it as dropped for size
-// (clustersOmitted) and kept the rows (#9649), and nil otherwise: no ok
-// document this operator reads, or one with no listing at all.
+// document in data, for an ok document: True when it points to this agent's
+// listing ConfigMap for its own run (clustersRef, #9662) or carries its
+// clusters map; False/ListingTooLarge when the publisher marked the listing
+// object as over budget (clustersListingOverflow); False/TooLarge when it
+// dropped the map for size (clustersOmitted) with no pointer (#9649); and nil
+// otherwise: no ok document this operator reads, or one with no listing.
 func scopeClustersListedCondition(agent *agentv1alpha1.PlatformAgent, data map[string]string) *metav1.Condition {
 	raw, ok := data[scopeResolvedDataKey]
 	if !ok {

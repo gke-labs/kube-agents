@@ -343,6 +343,10 @@ func freshWithin(stamp string, now time.Time, bound time.Duration) bool {
 // doesn't re-parse up to the publisher's 900 KiB budget on every submission.
 type resolvedListingCache interface {
 	clustersOf(doc *resolvedScope) (map[string]resolvedClusters, bool)
+	// listedFromConfigMap is whether the listing clustersOf last served
+	// for doc came from the listings' own ConfigMap (#9662), not the
+	// document's own map.
+	listedFromConfigMap(doc *resolvedScope) bool
 }
 
 // resolvedScopeSource reads the resolved scope document.
@@ -370,9 +374,10 @@ type configMapResolvedScope struct {
 
 	// The parsed `clusters` map of listingDoc, the document load served:
 	// a fresh read is a new pointer, so the cache follows the document.
-	listingDoc   *resolvedScope
-	listing      map[string]resolvedClusters
-	listingKnown bool
+	listingDoc    *resolvedScope
+	listing       map[string]resolvedClusters
+	listingKnown  bool
+	listingServed bool
 
 	// clustersName is the cluster listings' ConfigMap (#9662,
 	// A2A_SCOPE_CLUSTERS_CONFIGMAP), "" when none is named; log says once per
@@ -393,22 +398,31 @@ func (s *configMapResolvedScope) clustersOf(doc *resolvedScope) (map[string]reso
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if doc == nil || doc != s.listingDoc {
-		listing, known := s.listingFor(doc)
+		listing, known, served := s.listingFor(doc)
 		if doc == nil {
 			return listing, known
 		}
-		s.listingDoc, s.listing, s.listingKnown = doc, listing, known
+		s.listingDoc, s.listing, s.listingKnown, s.listingServed = doc, listing, known, served
 	}
 	return s.listing, s.listingKnown
+}
+
+func (s *configMapResolvedScope) listedFromConfigMap(doc *resolvedScope) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return doc != nil && doc == s.listingDoc && s.listingServed
 }
 
 // listingFor is doc's cluster listings: from their own ConfigMap when doc
 // points there and the bytes match the pointer, else the document's own map
 // (resolvedClustersOf). A listing that can't be read, is refused, is missing
-// or doesn't match never errors: the fallback serves, and it is logged.
-func (s *configMapResolvedScope) listingFor(doc *resolvedScope) (map[string]resolvedClusters, bool) {
+// or doesn't match never errors: the fallback serves, and a failed read is
+// logged here. served says whether the ConfigMap's listing was used; when it
+// wasn't, warnClustersOmitted still reports a document that dropped its map.
+func (s *configMapResolvedScope) listingFor(doc *resolvedScope) (listing map[string]resolvedClusters, known, served bool) {
 	if doc == nil || s.clustersName == "" || len(doc.ClustersRef) == 0 || doc.V != resolvedScopeVersion || doc.State != resolvedScopeStateOK {
-		return resolvedClustersOf(doc)
+		listing, known = resolvedClustersOf(doc)
+		return listing, known, false
 	}
 	var ref struct {
 		Name       string `json:"name"`
@@ -416,12 +430,14 @@ func (s *configMapResolvedScope) listingFor(doc *resolvedScope) (map[string]reso
 		SHA256     string `json:"sha256"`
 	}
 	if json.Unmarshal(doc.ClustersRef, &ref) != nil || ref.Name != s.clustersName || ref.ResolvedAt != doc.ResolvedAt || ref.SHA256 == "" {
-		return resolvedClustersOf(doc)
+		listing, known = resolvedClustersOf(doc)
+		return listing, known, false
 	}
 	if ref.SHA256 == s.verifiedSHA && s.verified != nil {
 		listed := *doc
 		listed.Clusters = s.verified
-		return resolvedClustersOf(&listed)
+		listing, known = resolvedClustersOf(&listed)
+		return listing, known, true
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), resolvedScopeReadTimeout)
 	defer cancel()
@@ -431,12 +447,14 @@ func (s *configMapResolvedScope) listingFor(doc *resolvedScope) (map[string]reso
 			s.warnedFor = doc.ResolvedAt
 			s.log.Warn("scope cluster listings unreadable; using the resolved scope's own map", "configmap", s.clustersName, "resolvedAt", doc.ResolvedAt, "err", err)
 		}
-		return resolvedClustersOf(doc)
+		listing, known = resolvedClustersOf(doc)
+		return listing, known, false
 	}
 	s.verifiedSHA, s.verified = ref.SHA256, raw
 	listed := *doc
 	listed.Clusters = raw
-	return resolvedClustersOf(&listed)
+	listing, known = resolvedClustersOf(&listed)
+	return listing, known, true
 }
 
 // readListing is the listing ConfigMap's map as JSON, when its gzip bytes'
@@ -566,12 +584,15 @@ func (g *Gateway) scopeVerdict(decl *scopeDeclaration, idx *resolvedIndex, armed
 }
 
 // resolvedClusters is the document's parsed `clusters` map, from the
-// source's cache when it keeps one.
-func (g *Gateway) resolvedClusters(doc *resolvedScope) (map[string]resolvedClusters, bool) {
+// source's cache when it keeps one, and whether the listings' own ConfigMap
+// served it (#9662).
+func (g *Gateway) resolvedClusters(doc *resolvedScope) (map[string]resolvedClusters, bool, bool) {
 	if c, ok := g.resolvedScope.(resolvedListingCache); ok {
-		return c.clustersOf(doc)
+		listing, known := c.clustersOf(doc)
+		return listing, known, c.listedFromConfigMap(doc)
 	}
-	return resolvedClustersOf(doc)
+	listing, known := resolvedClustersOf(doc)
+	return listing, known, false
 }
 
 // clustersOmittedCount is doc's clustersOmitted mark as a count, and false

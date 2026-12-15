@@ -1637,8 +1637,18 @@ class ClustersMapTest(unittest.TestCase):
         # The drop is marked in the document itself, for the operator's ScopeClustersListed
         # condition (#9649): the count of projects whose listings went.
         self.assertEqual(published[pub.DOC_CLUSTERS_OMITTED], 4000)
-        self.assertTrue(any("dropping 4000 projects' cluster listings" in str(c) for c in log.call_args_list),
-                        f"dropping the map is logged with its count: {log.call_args_list}")
+        logged = " ".join(str(c) for c in log.call_args_list)
+        self.assertIn("without its 4000 projects' cluster listings", logged, "dropping the map is logged with its count")
+        self.assertIn("reads unread", logged, "with no listing object, the listings are gone")
+        # With a pointer to the listing object, the log says the listings are still there
+        # rather than lost (#9775 review).
+        doc[pub.DOC_CLUSTERS_REF] = {"name": "pa-scope-clusters", "resolvedAt": PREVIOUS_TIME, "sha256": "x"}
+        with mock.patch.object(pub, "log") as log:
+            published = json.loads(pub.encode_document(doc))
+        logged = " ".join(str(c) for c in log.call_args_list)
+        self.assertEqual(published[pub.DOC_CLUSTERS_REF]["name"], "pa-scope-clusters")
+        self.assertIn("ConfigMap pa-scope-clusters, still carries them", logged)
+        self.assertNotIn("reads unread", logged)
 
     def test_an_ok_probe_with_no_clusters_writes_an_empty_list(self):
         previous = {"v": 1, "resolvedAt": PREVIOUS_TIME, "state": "ok", "projects": [

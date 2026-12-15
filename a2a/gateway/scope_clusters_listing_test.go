@@ -191,6 +191,55 @@ func TestAListingThatCantBeTrustedFallsBackToTheDocumentsMap(t *testing.T) {
 	}
 }
 
+// TestTheOmittedWarningFollowsWhetherTheListingServed (#9775 review): a
+// document that dropped its own map but points to its listing ConfigMap
+// warns that pages list none only when the listing didn't serve: no listing
+// ConfigMap named, a pointer for another object, or bytes that don't match.
+// When the listing served, it stays quiet.
+func TestTheOmittedWarningFollowsWhetherTheListingServed(t *testing.T) {
+	t.Parallel()
+	data, sha := listingGzip(t, map[string]resolvedClusters{"team-a": {At: listingTestResolveAt, Clusters: [][]string{{"us-east1", "listed-a"}}}})
+	other, _ := listingGzip(t, map[string]resolvedClusters{"team-x": {At: listingTestResolveAt}})
+	withListing := func(b []byte) *k8sfake.Clientset {
+		return k8sfake.NewSimpleClientset(&corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Namespace: listingTestNS, Name: listingTestClusters},
+			BinaryData: map[string][]byte{scopeClustersDataKey: b},
+		})
+	}
+	dropped := func(refName string) *resolvedScope {
+		doc := listingDoc(t, refName, listingTestResolveAt, sha)
+		doc.Clusters = nil
+		doc.ClustersOmitted = json.RawMessage("3630")
+		return doc
+	}
+	const line = "resolved scope has no clusters map (omitted for size)"
+	for name, c := range map[string]struct {
+		client   *k8sfake.Clientset
+		clusters string
+		refName  string
+		wantWarn bool
+	}{
+		"the listing served":         {client: withListing(data), clusters: listingTestClusters, refName: listingTestClusters},
+		"no listing ConfigMap named": {client: withListing(data), refName: listingTestClusters, wantWarn: true},
+		"another object's pointer":   {client: withListing(data), clusters: listingTestClusters, refName: "somebody-else", wantWarn: true},
+		"bytes that don't match":     {client: withListing(other), clusters: listingTestClusters, refName: listingTestClusters, wantWarn: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			logs := &lockedBuffer{}
+			s := listingSource(c.client, &lockedBuffer{})
+			s.clustersName = c.clusters
+			g := &Gateway{log: slog.New(slog.NewTextHandler(logs, nil)), resolvedScope: s}
+			doc := dropped(c.refName)
+			_, _, listed := g.resolvedClusters(doc)
+			g.warnClustersOmitted(doc, listed)
+			if got := strings.Contains(logs.String(), line); got != c.wantWarn {
+				t.Fatalf("warned %v, want %v (listed %v): %s", got, c.wantWarn, listed, logs.String())
+			}
+		})
+	}
+}
+
 // TestSetScopeClustersArmsTheListingOnlyOnTheConfigMapSource: the setter
 // names the listing on the gateway's own reader, and is a no-op before the
 // resolved scope is armed or with no name.

@@ -615,9 +615,10 @@ def encode_document(document: dict) -> str:
 
     The `clusters` map goes first: it is for cluster listings (the helper scripts and the A2A
     gateway's scopeClusters page), and the rows are what the gateway admits on, so a document
-    whose rows fit is published without the map rather than as `too-large` with no rows. A
-    helper-script reader then finds every member unread until a run fits, and the gateway's
-    page reads its cluster count as unknown.
+    whose rows fit is published without the map rather than as `too-large` with no rows. With
+    a `clustersRef` (attach_listing wrote the listing object), readers still list from there.
+    Without one, a helper-script reader finds every member unread until a run fits, and the
+    gateway's page reads its cluster count as unknown.
     """
     text = json.dumps(document, separators=(",", ":"), ensure_ascii=False)
     if len(text.encode("utf-8")) <= MAX_DOCUMENT_BYTES:
@@ -629,9 +630,11 @@ def encode_document(document: dict) -> str:
         rows_only[DOC_CLUSTERS_OMITTED] = len(document[DOC_CLUSTERS])
         text = json.dumps(rows_only, separators=(",", ":"), ensure_ascii=False)
         if len(text.encode("utf-8")) <= MAX_DOCUMENT_BYTES:
+            ref = document.get(DOC_CLUSTERS_REF)
+            where = (f"their listing object, ConfigMap {ref.get(REF_NAME)}, still carries them" if isinstance(ref, dict)
+                     else "and no listing object carries them, so every project's cluster list reads unread")
             log(f"the resolved scope with the clusters map is over the {MAX_DOCUMENT_BYTES}-byte budget; "
-                f"publishing the rows without it, dropping {len(document[DOC_CLUSTERS])} projects' cluster "
-                "listings, so every project's cluster list reads unread.")
+                f"publishing the rows without its {len(document[DOC_CLUSTERS])} projects' cluster listings; {where}.")
             return text
     log(f"the resolved scope is {len(text.encode('utf-8'))} bytes, over the {MAX_DOCUMENT_BYTES}-byte "
         f"budget; publishing {STATE_TOO_LARGE} with no rows.")
