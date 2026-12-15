@@ -2061,6 +2061,9 @@ class ProfileVcsRouteTest(unittest.TestCase):
     UPDATE_PAYLOAD = {"repository": "https://github.com/acme/infra", "number": 7, "title": "t", "body": "b"}
 
     def payload_for(self, verb):
+        if verb == credential_proxy.providers.BATCH_VERB:
+            # The one verb that names its repositories in a list.
+            return {"repositories": [self.PAYLOAD["repository"]], "shape": "head-revision"}
         return {"proposal-create": self.CREATE_PAYLOAD, "proposal-update": self.UPDATE_PAYLOAD}.get(verb, self.PAYLOAD)
 
     def vcs_post(self, verb, token):

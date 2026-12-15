@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	dto "github.com/prometheus/client_model/go"
 
@@ -404,5 +405,51 @@ func TestAnUnstartedEndIsCountedBeforeTheTerminalLands(t *testing.T) {
 	}
 	if n := len(b.terminalsOf("task-refused")); n != 0 {
 		t.Errorf("%d terminals, want none: the refused publish never landed, so the count came first", n)
+	}
+}
+
+// noTombstoneUser is a dispatcher user refused the write of one tombstone,
+// the refusal of taskID on (profile, tier), and allowed the rest. Its KV put
+// is never acknowledged, so entomb retries it until the dispatcher stops.
+func noTombstoneUser(profile, tier, taskID string) []*natsserver.User {
+	key := lib.ProfileLeaseKey(profile, tier, lib.ProfileLeaseRefusedPod, taskID)
+	return []*natsserver.User{{Username: "disp-notomb", Password: dispPass, Permissions: &natsserver.Permissions{
+		Publish: &natsserver.SubjectPermission{Allow: []string{">"}, Deny: []string{lib.ProfileLeaseSubject(key)}}}}}
+}
+
+// The tombstone decides an unstarted end, so the end is counted only once it
+// is written (#9611). A refusal whose tombstone write fails until the
+// dispatcher stops has no tombstone, so it has no counted end, and no
+// terminal either: the end is decided at the next delivery's attempt.
+func TestAnUnstartedEndIsNotCountedBeforeItsTombstoneIsWritten(t *testing.T) {
+	b := newBusWith(t, noTombstoneUser("tse", "read", "task-refused"), "tse-0")
+	b.ensure("tse", 2, 0, "read")
+	var g grantSwitch
+	g.set("disp-notomb")
+	ti := oneProfile("tse", 2, "tse-0")
+	d, stop := b.runPrepared(b.connectAs(&g), testConfig(), ti, &fakeVerifier{}, nil)
+	// No capability key: refused at admission, so endUnstarted entombs it.
+	b.submitWith("tse", "read", lib.SubmitKindTop, "task-refused", "", map[string]string{})
+	durable := lib.ProfileDurableName("tse", "read", lib.SubmitKindTop)
+	waitFor(t, 30*time.Second, "the refused submission delivered and held", func() bool {
+		ack, _ := b.pending(durable)
+		return ack == 1
+	})
+	// Held is delivered, not yet admitted: the lease read before admission
+	// is bounded by kvOpTimeout, and admission refuses it in-process before
+	// any write. One kvOpTimeout plus two retry steps covers both, so a count
+	// placed before entomb would already have landed. The real order passes
+	// however long this takes.
+	time.Sleep(kvOpTimeout + 2*settleRetry)
+	stop()
+	key := lib.ProfileLeaseKey("tse", "read", lib.ProfileLeaseRefusedPod, "task-refused")
+	if _, ok := b.tombstones()[key]; ok {
+		t.Fatalf("the refusal's tombstone was written; the test's write refusal didn't hold")
+	}
+	if n := endsOf(t, d.Metrics(), "tse", "read", lib.SubmitKindTop, EndRejected); n != 0 {
+		t.Errorf("rejected ends = %v with no tombstone written, want 0: the end is counted before its tombstone", n)
+	}
+	if n := len(b.terminalsOf("task-refused")); n != 0 {
+		t.Errorf("%d terminals with no tombstone written, want none", n)
 	}
 }

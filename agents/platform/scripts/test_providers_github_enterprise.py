@@ -258,17 +258,26 @@ class VerbsAgainstTheMockTest(MockGitHubEnterpriseCase):
         dotcom = providers.Registry({"forges": [{"provider": "github", "host": "github.com"}]}).forges[0]
         broker = self.broker()
         forge = broker.registry.forges[0]
+        cases = []
         for fixture_file in sorted(FIXTURES.glob("*.json")):
-            verb = fixture_file.stem
             fixture = json.loads(fixture_file.read_text())
+            if fixture_file.stem == providers.BATCH_VERB:
+                # One recording a shape, each answered by the per-repository call.
+                cases += [
+                    (f"{fixture_file.stem} {shape}", "batch_rows", {"payload": part["query"], "responses": part["responses"]})
+                    for shape, part in sorted(fixture.items())
+                ]
+            else:
+                cases.append((fixture_file.stem, fixture_file.stem.replace("-", "_"), fixture))
+        for verb, call, fixture in cases:
             with self.subTest(verb=verb):
                 recorded = Recorded(fixture["responses"])
-                expected = getattr(dotcom, verb.replace("-", "_"))(recorded, "acme/infra", dict(fixture["payload"]))
+                expected = getattr(dotcom, call)(recorded, "acme/infra", dict(fixture["payload"]))
                 self.mock.requests.clear()
                 self.mock.answers = [r for r in fixture["responses"]]
                 binding = broker._bind({"repository": REPO_URL})
                 self.assertIs(forge, binding.forge)
-                answer = getattr(forge, verb.replace("-", "_"))(binding.api, binding.repo, dict(fixture["payload"]))
+                answer = getattr(forge, call)(binding.api, binding.repo, dict(fixture["payload"]))
                 self.assertEqual(expected, answer)
                 self.assertEqual(len(recorded.calls), len(self.mock.requests))
                 for (method, path, params, body, raw), seen in zip(recorded.calls, self.mock.requests):
