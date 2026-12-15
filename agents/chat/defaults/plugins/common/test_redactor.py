@@ -840,7 +840,6 @@ class TestLinearJwt(unittest.TestCase):
         "eyJ-eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
         "xeyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
         "eyJAAAA.eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
-        "eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q.eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
         "\\neyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
         "eyJhbGciOiJIUzI1.eyJzdWIi.SflKxwRJSMeKKF2Q",
         "eyJ-" * 50 + ".eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
@@ -875,6 +874,22 @@ class TestJwtOverlap(unittest.TestCase):
         third = "-eyJ" + "X" * 12 + "." + "Y" * 12 + "." + "Z" * 12
         text = f"x {self.SHORT}eyJ" + "R" * 12 + "." + "P" * 12 + third + " end"
         self.assertEqual("x [REDACTED_SECRET] end", AuditRedactor.redact_text(text))
+
+    def test_a_jwt_starting_in_the_matchs_middle_part_goes_too(self):
+        text = "x eyJ" + "A" * 12 + "." + "B" * 12 + "eyJ" + "R" * 12 + "." + "P" * 12 + "." + "S" * 12 + " end"
+        self.assertEqual("x [REDACTED_SECRET] end", AuditRedactor.redact_text(text))
+
+    def test_a_wrapped_jwt_starting_in_an_earlier_matchs_part_goes_whole(self):
+        for text in (
+            "x eyJ" + "A" * 12 + "." + "B" * 12 + "eyJ" + "R" * 12 + "." + "P" * 12 + "." + "S" * 10 + "-\n" + "T" * 10 + "\nnext\n",
+            "x eyJ" + "A" * 10 + "." + "B" * 10 + "." + "C" * 6 + "eyJ" + "D" * 10 + "." + "E" * 10 + "." + "F" * 4 + "_\n  " + "G" * 10 + "\nnext\n",
+        ):
+            with self.subTest(text=text[:30]):
+                self.assertEqual("x [REDACTED_SECRET]\nnext\n", AuditRedactor.redact_text(text))
+
+    def test_two_jwts_joined_by_a_dot_go_as_one(self):
+        jwt = "eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q"
+        self.assertEqual("x [REDACTED_SECRET] end", AuditRedactor.redact_text(f"x {jwt}.{jwt} end"))
 
     def test_a_key_glued_to_the_end_of_an_overlap_keeps_its_value_masked(self):
         # The glued-key pass reads the whole run the JWT mask takes, so a key

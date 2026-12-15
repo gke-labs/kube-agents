@@ -1038,7 +1038,7 @@ func (g *Gateway) mintTriggerGrant(ctx context.Context, taskID string, e capabil
 	if g.triggerMint != nil {
 		return g.triggerMint(ctx, taskID, e)
 	}
-	return capability.NewMinter(g.client.JetStream()).Mint(ctx, taskID, e)
+	return g.capMinter().Mint(ctx, taskID, e)
 }
 
 // setTriggerPending records key's mint attempt.
