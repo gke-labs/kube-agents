@@ -23837,7 +23837,7 @@ RECORD_FILE_TARGET = re.compile(rf"\A{_RECORD_FILE_LABEL}/{_RECORD_FILE_LABEL}/{
 # --from-manifest` leaves the least severe out and names how many, by check,
 # in the cluster's limitations; the reserve keeps room for that line.
 RECORD_LEFT_OUT_TEXT = (
-    "{count} findings were left out of this cluster's findings record, over its size cap (by check: {checks})"
+    "{by_severity} findings were left out of this cluster's findings record, over its size cap (by check: {checks})"
 )
 RECORD_LEFT_OUT_RESERVE = 2 * 1024
 # Marks an excerpt or impact `record --from-manifest` cut to fit one item.
@@ -24331,22 +24331,29 @@ def record_from_manifest(record: dict, manifest: dict, cluster: str, audit_id: s
         )
     findings = sorted(document["findings"], key=lambda f: SEVERITY_RANK.get(str(f.get("severity")), len(SEVERITIES)))
     left_out: dict[str, int] = {}
+    left_out_severity: dict[str, int] = {}
     # Room for the limitation that counts what is left out.
     budget = RECORD_MAX_BYTES - RECORD_LEFT_OUT_RESERVE
     for drafted in findings:
         finding = _fit_item(drafted)
         if finding is None:
             left_out[drafted["check"]] = left_out.get(drafted["check"], 0) + 1
+            severity = str(drafted.get("severity") or "unrated")
+            left_out_severity[severity] = left_out_severity.get(severity, 0) + 1
             continue
         trial = add_record_item(out, "findings", finding)
         if _sealed_size(trial) > budget:
             left_out[finding["check"]] = left_out.get(finding["check"], 0) + 1
+            severity = str(finding.get("severity") or "unrated")
+            left_out_severity[severity] = left_out_severity.get(severity, 0) + 1
             continue
         out = trial
     if left_out and out["clusters"]:
         entry = out["clusters"][-1]
+        parts = [f"{n} {sev}" for sev, n in sorted(left_out_severity.items(),
+                                                     key=lambda kv: SEVERITY_RANK.get(kv[0], len(SEVERITIES)))]
         note = RECORD_LEFT_OUT_TEXT.format(
-            count=sum(left_out.values()),
+            by_severity=parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1],
             checks=", ".join(f"{check} {n}" for check, n in sorted(left_out.items(), key=lambda kv: (-kv[1], kv[0]))),
         )
         entry["limitations"] = "; ".join(part for part in (str(entry.get("limitations") or "").strip(), note) if part)
