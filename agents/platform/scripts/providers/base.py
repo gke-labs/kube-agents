@@ -520,6 +520,9 @@ class Forge:
     # does to the text it posts itself. Where it
     # can, no label is the broker's alone, so the broker applies none it
     # reserves (`vcs_broker.VcsBroker.proposal_practice_label`).
+    # `credential_proxy.unattended_write_forge_refusal` reads this attribute
+    # of the adapter class of a forge; it does not read a value that one
+    # object sets.
     text_sets_labels = False
     # The commands this forge runs from a line of a proposal's description or
     # of a comment on it, under the credential that posted the text, that can

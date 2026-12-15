@@ -3654,6 +3654,8 @@ def unattended_write_forge_refusal(forge: Any) -> str | None:
     ``vcs_broker`` read). There a line in a proposal's body sets a label
     under the install's credential, so no label is the broker's alone. Only
     the answer ``False`` passes; an answer that is no plain "no" refuses.
+    The answer is the ``text_sets_labels`` of the adapter class, not of the
+    object.
 
     Row 13 also names the command bots of a repository. That is a rule on the
     repository, not on its forge, and it is not decided here.
@@ -3665,7 +3667,7 @@ def unattended_write_forge_refusal(forge: Any) -> str | None:
     """
     if not any(type(forge) is cls for cls in providers.AVAILABLE):
         return UNATTENDED_WRITE_UNKNOWN_FORGE_REFUSAL
-    if forge.text_sets_labels is not False:
+    if type(forge).text_sets_labels is not False:
         return UNATTENDED_WRITE_LABEL_TEXT_REFUSAL
     return None
 
