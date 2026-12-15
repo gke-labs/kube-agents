@@ -405,6 +405,41 @@ class GkeOwnerChainTest(_MismatchBase):
                             "spec": {"hostNetwork": True, "containers": [{"image": "gke.gcr.io/x:1"}]}})
         self.assert_mismatch(cl, "kube-system/mixed-owner")
 
+    def balloon(self, **spec):
+        base = {"hostNetwork": True, "containers": [{"image": "gke.gcr.io/pause:3.6", "command": ["/pause"]}]}
+        base.update(spec)
+        return {"metadata": {"name": "balloon-like", "namespace": spec.pop("_ns", "kube-system")}, "spec": base}
+
+    def test_a_pause_pod_with_a_volume_mounted_over_its_binary_is_not_gkes(self):
+        # A ConfigMap mounted over /pause (subPath, mode 0755) runs any binary.
+        cl = Cluster()
+        pod = self.balloon(volumes=[{"name": "bin", "configMap": {"name": "x", "defaultMode": 493}}])
+        pod["spec"]["containers"][0]["volumeMounts"] = [{"name": "bin", "mountPath": "/pause", "subPath": "pause"}]
+        cl.all_pods.append(pod)
+        self.assert_mismatch(cl, "kube-system/balloon-like")
+
+    def test_a_pause_pod_with_any_host_setting_beyond_the_network_is_not_gkes(self):
+        for name, spec, container in (
+                ("privileged", {}, {"securityContext": {"privileged": True}}),
+                ("capability", {}, {"securityContext": {"capabilities": {"add": ["NET_ADMIN"]}}}),
+                ("hostPID", {"hostPID": True}, {}),
+                ("hostIPC", {"hostIPC": True}, {}),
+                ("hostPath", {"volumes": [{"name": "h", "hostPath": {"path": "/"}}]}, {}),
+                ("init container", {"initContainers": [{"image": "gke.gcr.io/pause:3.6"}]}, {})):
+            with self.subTest(name=name):
+                cl = Cluster()
+                pod = self.balloon(**spec)
+                pod["spec"]["containers"][0].update(container)
+                cl.all_pods.append(pod)
+                self.assert_mismatch(cl, "kube-system/balloon-like")
+
+    def test_a_balloon_shaped_pod_outside_kube_system_is_not_gkes(self):
+        cl = Cluster()
+        pod = self.balloon()
+        pod["metadata"]["namespace"] = "gke-managed-system"
+        cl.all_pods.append(pod)
+        self.assert_mismatch(cl, "gke-managed-system/balloon-like")
+
     def test_a_balloon_shaped_pod_with_args_is_not_gkes(self):
         cl = Cluster()
         cl.all_pods.append({"metadata": {"name": "pause-args", "namespace": "kube-system"},

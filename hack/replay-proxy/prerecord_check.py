@@ -25,8 +25,9 @@ and exits 1 when anything on it isn't what main declared or what GKE manages:
   gke-* namespace carrying GKE's add-on label), GKE manages it: no ephemeral
   container, and either its owner chain reaches a controller with GKE's add-on
   label and it runs only GKE's images (gke.gcr.io or a regional gke-release
-  mirror), or it is GKE's balloon pod (only gke.gcr.io/pause running /pause,
-  no args), or a mirrored static pod running only GKE's images;
+  mirror), or it has the balloon pod's whole shape (balloon_shaped: kube-system,
+  host network only, no volumes or init containers, gke.gcr.io/pause running
+  /pause unprivileged), or it is a mirrored static pod running only GKE's images;
 - the project's Cloud DNS zones are the expected ones plus GKE's per-cluster zones;
 - the project's IAM passes scripts/verify_ci_pool_project.py's IAM check;
 - LiteLLM, the replay proxy, their ConfigMap and the two inference Services
@@ -84,9 +85,7 @@ ANSWER_DEPLOYMENTS = ("litellm", "inference-replay-shadow")
 ANSWER_CONFIGMAPS = ("litellm-config",)
 ANSWER_SERVICES = ("inference-gateway", "inference-gateway-upstream")
 DIGEST_RE = re.compile(r"@(sha256:[0-9a-f]{64})$")
-# GKE's own image registry. A static pod the kubelet mirrors (its annotation
-# below) running only these images is GKE's.
-GKE_IMAGE_REGISTRY = "gke.gcr.io/"
+# What the kubelet stamps on the API copy of a static pod it runs.
 MIRROR_POD_ANNOTATION = "kubernetes.io/config.mirror"
 # Where GKE's add-on images come from: gke.gcr.io, or a regional mirror of
 # gke-release (us-central1-artifactregistry.gcr.io/gke-release/...).
@@ -96,6 +95,7 @@ GKE_IMAGE_RE = re.compile(r"^(gke\.gcr\.io/|[a-z0-9-]+-artifactregistry\.gcr\.io
 # it can do nothing; any other image or command in a bare pod is not GKE's.
 GKE_PAUSE_IMAGE = "gke.gcr.io/pause:"
 GKE_PAUSE_COMMANDS = ((), ("/pause",))
+BALLOON_NAMESPACE = "kube-system"
 # (GKE_BASE_NAMESPACES, above: the namespaces GKE always has. A gke-* namespace
 # counts as GKE's only when it carries GKE's add-on label: gke_namespace.)
 # How far up a pod's owner chain is followed (Pod -> ReplicaSet -> Deployment
@@ -309,11 +309,31 @@ class Check:
                 return "capability " + ",".join(sorted(added & HOST_REACHING_CAPABILITIES))
         return None
 
+    @staticmethod
+    def balloon_shaped(pod: Dict[str, Any]) -> bool:
+        """The whole shape of GKE's balloon pod, as the pool runs it: in
+        kube-system, on the host's network and nothing else of the host's, no
+        init containers, no volumes (so no mounts), and every container gke.gcr.io/pause
+        running /pause with no args and no privilege. A volume (even
+        a ConfigMap mounted over /pause) or any other host setting is not it."""
+        meta, spec = pod["metadata"], pod.get("spec") or {}
+        if meta["namespace"] != BALLOON_NAMESPACE or spec.get("initContainers") or spec.get("volumes"):
+            return False
+        if spec.get("hostPID") or spec.get("hostIPC"):
+            return False
+        containers = spec.get("containers") or []
+        return bool(containers) and all(
+            (c.get("image") or "").startswith(GKE_PAUSE_IMAGE)
+            and tuple(c.get("command") or ()) in GKE_PAUSE_COMMANDS and not c.get("args")
+            and not (c.get("securityContext") or {}).get("privileged")
+            and not ((c.get("securityContext") or {}).get("capabilities") or {}).get("add")
+            for c in containers)
+
     def gke_managed(self, pod: Dict[str, Any], owners: Dict[Tuple[str, str, str], Dict[str, Any]]) -> bool:
         """Whether a pod in a GKE namespace is GKE's. Never with an ephemeral
         container. Otherwise: its owner chain reaches a controller carrying
-        GKE's add-on label and it runs only GKE's images; or it is GKE's balloon
-        pod (only gke.gcr.io/pause, running /pause, no args); or it is a static
+        GKE's add-on label and it runs only GKE's images; or it is a bare pod in
+        the balloon pod's whole shape (balloon_shaped); or it is a static
         pod the kubelet mirrors (Node-owned, with the mirror annotation) running
         only GKE's images."""
         meta = pod["metadata"]
@@ -327,9 +347,7 @@ class Check:
         if not containers:
             return False
         if not refs:
-            return all((c.get("image") or "").startswith(GKE_PAUSE_IMAGE)
-                       and tuple(c.get("command") or ()) in GKE_PAUSE_COMMANDS and not c.get("args")
-                       for c in containers)
+            return self.balloon_shaped(pod)
         # A static pod the kubelet mirrors (owned by its Node, as kube-proxy is
         # on a cluster without Dataplane V2) is GKE's when it runs only GKE's images.
         if all(r.get("kind") == "Node" for r in refs):
