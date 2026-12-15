@@ -58,9 +58,8 @@ parameters. Its persona is agents/cluster/persona, published as the
 persona-cluster image. The operator runs its warm worker pool only while the
 profile dispatcher runs, which is the default (operator.profileDispatcher). The
 parameters are the persona's own (agents/cluster/persona/persona.yaml), in its order, and
-not values: the design has the worker refuse a task when the two lists differ
-(docs/designs/spec-subagent-profiles.md), and tests/test_optional_profiles.py
-holds them equal until it does.
+not values: nothing compares the two lists at run time, so
+tests/test_optional_profiles.py holds them equal.
 */}}
 {{- if and .Values.platformAgent.enabled .Values.profiles .Values.profiles.cluster .Values.profiles.cluster.enabled }}
 {{- $cluster := .Values.profiles.cluster -}}

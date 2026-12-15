@@ -462,9 +462,9 @@ class HelmClusterProfileTest(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
     def test_parameters_are_the_personas(self):
-        # The design has the worker refuse a task when the CR's parameters and
-        # the persona's differ, so the chart's fixed list has to be the
-        # persona's own, in its order: nothing says the comparison ignores it.
+        # Nothing compares the CR's parameters with the persona's at run time,
+        # so this holds the chart's fixed list to the persona's own, in its
+        # order.
         persona = yaml.safe_load(_CLUSTER_PERSONA.read_text(encoding="utf-8"))
         want = [(p["name"], bool(p.get("required", False))) for p in persona["parameters"]]
         self.assertTrue(want, "the cluster persona declares no parameters")
@@ -586,9 +586,9 @@ class HelmFleetAuditProfileTest(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
     def test_its_parameters_are_the_personas(self):
-        # The design has the worker refuse a task whose CR parameters and
-        # persona parameters differ; no code does that yet, so this test holds
-        # the chart's list to the persona's own (dry_run alone) until it does.
+        # Nothing compares the CR's parameters with the persona's at run time,
+        # so this test holds the chart's list to the persona's own (dry_run
+        # alone).
         persona = yaml.safe_load(_FLEET_AUDIT_PERSONA.read_text(encoding="utf-8"))
         want = [(p["name"], bool(p.get("required", False))) for p in persona["parameters"]]
         self.assertEqual(want, [("dry_run", False)])
