@@ -3942,7 +3942,7 @@ class UnattendedWriteForgeRulesTest(unittest.TestCase):
         # no line here, so it changes this test on purpose.
         answers = {
             "github": None,
-            "gitea": None,
+            "gitea": self.off_the_list,
             "gitlab": self.label_text,
             "bitbucket": self.off_the_list,
             "bitbucket-datacenter": self.off_the_list,
@@ -3953,8 +3953,8 @@ class UnattendedWriteForgeRulesTest(unittest.TestCase):
                 self.assertEqual(answers[cls.name], self.refusal(forge))
         self.assertEqual(3, len({self.unknown, self.label_text, self.off_the_list}))
 
-    def test_the_list_is_github_and_gitea(self):
-        self.assertEqual(frozenset({"github", "gitea"}), self.kinds)
+    def test_the_list_is_github_only(self):
+        self.assertEqual(frozenset({"github"}), self.kinds)
         # Each name of the list is the name of one adapter class of the image.
         names = [cls.name for cls in self.providers.AVAILABLE]
         for kind in sorted(self.kinds):
@@ -3970,7 +3970,7 @@ class UnattendedWriteForgeRulesTest(unittest.TestCase):
                 forge.text_sets_labels = False
                 self.assertEqual(self.off_the_list, self.refusal(forge))
                 refused.append(cls.name)
-        self.assertEqual(["gitlab", "bitbucket", "bitbucket-datacenter"], refused)
+        self.assertEqual(["gitlab", "gitea", "bitbucket", "bitbucket-datacenter"], refused)
 
     def test_the_kind_is_the_name_of_the_class_and_not_of_the_object(self):
         # An object can give itself a name; the stub of the registry does.
@@ -3984,7 +3984,7 @@ class UnattendedWriteForgeRulesTest(unittest.TestCase):
                 with self.subTest(kind=cls.name, named=kind):
                     forge.name = kind
                     self.assertEqual(self.off_the_list, self.refusal(forge))
-        self.assertEqual(["bitbucket", "bitbucket-datacenter"], asked)
+        self.assertEqual(["gitea", "bitbucket", "bitbucket-datacenter"], asked)
 
     def test_a_name_of_the_list_is_matched_whole(self):
         # A kind whose name only starts like a name of the list, is a part of
@@ -4000,7 +4000,7 @@ class UnattendedWriteForgeRulesTest(unittest.TestCase):
                 with self.subTest(kind=cls.name, named=name), mock.patch.object(cls, "name", name):
                     self.assertEqual(self.off_the_list, self.refusal(forge))
             self.assertIsNone(self.refusal(forge))
-        self.assertEqual(["github", "gitea"], asked)
+        self.assertEqual(["github"], asked)
 
     def test_a_stub_is_a_forge_kind_that_the_broker_does_not_know(self):
         # The registry gives a stub for a host that it has a name for and no

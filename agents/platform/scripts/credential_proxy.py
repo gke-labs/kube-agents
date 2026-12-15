@@ -3620,15 +3620,18 @@ UNATTENDED_WRITE_LABEL_TEXT_REFUSAL = (
     "alone, and a repository there never takes a write under the unattended write permit"
 )
 # The forge kinds whose repositories can take a write under the unattended
-# write permit, each by the name of its adapter class. They are the two kinds
-# of which row 13 of docs/designs/unattended-write-permit.md says, after its
-# sentences on the merge label: "This holds on GitHub and Gitea". The list is
-# a rule beside the two forge rules of that row, from the security approver's
-# answer on which kinds get the permit: a kind that is not here is refused,
+# write permit, each by the name of its adapter class. The list is a rule
+# beside the two forge rules of row 13 of
+# docs/designs/unattended-write-permit.md, from the security approver's
+# answers on which kinds get the permit: a kind that is not here is refused,
 # also one that has an adapter in this image and where no text sets a label.
-# Another kind joins the list when the rules of rows 8 and 13 of the design
-# are shown to hold there.
-UNATTENDED_WRITE_FORGE_KINDS = frozenset({"github", "gitea"})
+# It holds GitHub only. Row 13 says of the merge label "This holds on GitHub
+# and Gitea". Gitea is off the list all the same, by the security approver's
+# answer: row 8 asks the broker to read if a proposal "is armed by the
+# forge's own auto-merge", and Gitea stays off until a Gitea release has a
+# field for that state. Another kind joins the list when the rules of rows 8
+# and 13 of the design are shown to hold there.
+UNATTENDED_WRITE_FORGE_KINDS = frozenset({"github"})
 UNATTENDED_WRITE_FORGE_KIND_REFUSAL = (
     "the unattended write permit is only for a repository on a kind of forge that is on the "
     "broker's list for the permit, and the forge of this repository is of another kind"

@@ -3630,18 +3630,21 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             self.assertNotEqual(cp.UNATTENDED_WRITE_UNKNOWN_FORGE_REFUSAL, refusal(cls.__new__(cls)), cls.name)
 
     def test_A3_the_forge_rule_refuses_the_unattended_write_permit_for_a_forge_kind_off_its_list(self) -> None:
-        # Row 13 says after its sentences on the merge label: "This holds on
-        # GitHub and Gitea". The broker's list for the permit holds these two
-        # kinds, and the permit is for a repository on one of them. Each
-        # other kind is refused, also one that has an adapter in the image
-        # and where no text sets a label. No route calls the rule yet (the
-        # gate does not read the permit), so the row holds the function.
+        # The broker's list for the permit holds GitHub only, and the permit
+        # is for a repository on a kind of the list. Row 13 says after its
+        # sentences on the merge label: "This holds on GitHub and Gitea".
+        # Gitea is off the list all the same, until a Gitea release has a
+        # field for the auto-merge state that row 8 asks the broker to read.
+        # Each other kind is refused, also one that has an adapter in the
+        # image and where no text sets a label. No route calls the rule yet
+        # (the gate does not read the permit), so the row holds the function.
         cp = h.credential_proxy
         refusal = cp.unattended_write_forge_refusal
-        self.assertEqual(frozenset({"github", "gitea"}), cp.UNATTENDED_WRITE_FORGE_KINDS)
+        self.assertEqual(frozenset({"github"}), cp.UNATTENDED_WRITE_FORGE_KINDS)
         adapters = {cls.name: cls for cls in cp.providers.AVAILABLE}
         self.assertEqual(len(cp.providers.AVAILABLE), len(adapters), "two adapters of the image have one name")
         off_the_list = sorted(set(adapters) - cp.UNATTENDED_WRITE_FORGE_KINDS)
+        self.assertIn("gitea", off_the_list)
         self.assertIn("bitbucket", off_the_list)
         for name in off_the_list:
             with self.subTest(kind=name):

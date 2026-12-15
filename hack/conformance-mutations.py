@@ -780,10 +780,10 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-unattended-permit-list-with-one-more-forge-kind",
         "agents/platform/scripts/credential_proxy.py",
-        ('UNATTENDED_WRITE_FORGE_KINDS = frozenset({"github", "gitea"})\n',
-         'UNATTENDED_WRITE_FORGE_KINDS = frozenset({"github", "gitea", "bitbucket"})\n'),
+        ('UNATTENDED_WRITE_FORGE_KINDS = frozenset({"github"})\n',
+         'UNATTENDED_WRITE_FORGE_KINDS = frozenset({"github", "gitea"})\n'),
         "test_A3_the_forge_rule_refuses_the_unattended_write_permit_for_a_forge_kind_off_its_list",
-        "put a third kind on the list of the unattended permit, as a change "
+        "put a second kind on the list of the unattended permit, as a change "
         "would that takes an adapter of the image for a kind that is shown",
     ),
     Mutation(
