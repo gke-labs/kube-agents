@@ -175,6 +175,7 @@ func TestTheDispatcherJobPolicyHoldsJobsToTheRenderedTemplate(t *testing.T) {
 	// Job runs the operator's stager and the copier's staging container
 	// as init containers, which the policy's hardening floor must admit.
 	SetStagerImage(testStagerImage)
+	t.Cleanup(func() { SetStagerImage("") })
 	stagedProfile := unattendedProfile(agent, "staged")
 	stagedProfile.Spec.Tools = []agentv1alpha1.AgentProfileTool{{Name: "jq", Image: "registry.example/jq:1"}}
 	staged := buildProfileJobTemplate(agent, &stagedProfile, false, a2aTaskSigningKeyPlaceholder)

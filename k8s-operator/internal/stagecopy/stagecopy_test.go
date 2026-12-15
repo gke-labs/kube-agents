@@ -210,7 +210,7 @@ func TestASymlinkIsCopiedAsALink(t *testing.T) {
 // copy creates keeps the setgid bit the kernel gives it, as cp -a does, so
 // files nested below get the volume's group (#9370 review). A source
 // directory's own setgid is still dropped where the parent has none
-// (TestACopyDropsSetuidAndKeepsTheRest).
+// (TestASourceDirectorysSetgidIsDroppedUnderAPlainParent).
 func TestNewDirectoriesKeepTheSetgidBitTheirParentGives(t *testing.T) {
 	root := t.TempDir()
 	stagecopytest.Build(t, root, []entry{
@@ -436,5 +436,30 @@ func TestACopyByAUserWhoDoesNotOwnTheSourcePasses(t *testing.T) {
 	})
 	if err != nil || checked == 0 {
 		t.Fatalf("compared %d entries: %v", checked, err)
+	}
+}
+
+// A source directory's own setgid bit doesn't come through where the
+// destination's parent has none: only the bit a setgid parent gives a new
+// directory is kept (TestNewDirectoriesKeepTheSetgidBitTheirParentGives).
+func TestASourceDirectorysSetgidIsDroppedUnderAPlainParent(t *testing.T) {
+	src := t.TempDir()
+	stagecopytest.Build(t, src, []entry{{Path: "files/shared", Dir: true, Mode: os.ModeSetgid | 0o775}, {Path: "files/shared/f", Body: "x"}})
+	if fi, _ := os.Stat(filepath.Join(src, "files", "shared")); fi.Mode()&os.ModeSetgid == 0 {
+		t.Skip("this filesystem doesn't keep setgid on a directory the test owns")
+	}
+	dst := t.TempDir()
+	if fi, _ := os.Stat(dst); fi.Mode()&os.ModeSetgid != 0 {
+		t.Fatal("the destination is setgid already, so the test proves nothing")
+	}
+	if err := stagecopy.Payload(filepath.Join(src, "files"), dst); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(filepath.Join(dst, "shared"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fi.Mode() & (os.ModePerm | os.ModeSetgid); got != 0o775 {
+		t.Fatalf("shared mode %v, want 0775 without the source's setgid", got)
 	}
 }

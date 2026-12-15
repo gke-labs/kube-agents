@@ -41,6 +41,7 @@ type profileWorkerGolden struct {
 func renderProfileWorkerGolden(t *testing.T) []profileWorkerGolden {
 	t.Helper()
 	agent := a2aTestAgent()
+	t.Cleanup(func() { SetStagerImage("") })
 	var out []profileWorkerGolden
 	for _, c := range profileWorkerGoldenCases {
 		var mutate []func(*agentv1alpha1.AgentProfile)

@@ -30,9 +30,10 @@
 // itself, only its entries, so the kubelet-owned mount root keeps its own mode
 // and times (the plugin script's `cp -a /files/.` re-applied /files's, which
 // GNU cp treats as an error when not root; profilepod's script already copied
-// entry by entry for that reason). It drops the setuid and setgid bits, which
-// cp also drops whenever it cannot keep the owner, the case in a non-root
-// staging container. And it refuses a device, FIFO or socket, which a static
+// entry by entry for that reason). It drops a source's setuid and setgid
+// bits, which cp also drops whenever it cannot keep the owner, the case in a
+// non-root staging container; a directory keeps the setgid bit it inherits
+// from a setgid parent (an fsGroup volume), as cp -a keeps it. And it refuses a device, FIFO or socket, which a static
 // payload has no use for, where cp would have recreated it.
 package stagecopy
 
