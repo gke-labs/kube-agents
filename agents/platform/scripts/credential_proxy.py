@@ -20153,9 +20153,17 @@ class MetricsHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _control_authorized(self, *, drain_on_reject: bool = False) -> BrokerLifecycle | None:
+    def _control_authorized(self, *, drain_on_reject: bool = False, handoff: bool = True) -> BrokerLifecycle | None:
+        """Return the lifecycle when the request carries the control credential.
+
+        handoff marks the active-standby routes (/control/status, /activate,
+        /drain): they answer only with standby on. The control file is also
+        mounted without standby, so the operator can read the tier-identity
+        probe's results (#9522); there, draining or activating the only broker
+        stays refused, as it was with no control file at all.
+        """
         lifecycle = CredentialProxyHandler.lifecycle
-        if lifecycle is None or lifecycle.control_file is None:
+        if lifecycle is None or lifecycle.control_file is None or (handoff and not lifecycle.enabled):
             if drain_on_reject:
                 drain_request_body(self, CONTROL_MAX_REQUEST_BYTES)
             self.send_error(HTTPStatus.NOT_FOUND)
