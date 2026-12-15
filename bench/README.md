@@ -279,7 +279,7 @@ validator check lands with the first stack that needs it:
    labels (a network, a subnetwork, a backend service, a health check, a service attachment, a
    router) carries the description prefix `kube-agents-bench plant`. A GCE address and a GCE
    instance carry the prefix as well as the label: the Compute sweep matches those two on the
-   description alone (a bench cluster's node VMs carry the label). A network peering takes
+   description alone (an instance, because a bench cluster's node VMs carry the label and go with their cluster). A network peering takes
    neither mark and goes with its plant network. The sweeps key on these marks and
    on nothing else: `hack/ci-teardown.sh` runs `hack/ci_sweep_bench_plants.sh` at every lease
    start and end against the host cluster's webhook configurations, node readiness rules,
