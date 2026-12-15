@@ -858,8 +858,8 @@ class HelmHelpersClusterProfileTest(unittest.TestCase):
         self.assertIs(spec["scriptsOnly"], True)
         # It ships with an empty allowlist.
         self.assertNotIn("scripts", spec)
-        # The cluster target, all required, in the persona's order: the worker
-        # refuses a profile whose parameters differ from its persona's.
+        # The cluster target, all required, in the persona's order: nothing at
+        # run time compares the profile's parameters with its persona's.
         persona = yaml.safe_load(_HELPERS_CLUSTER_PERSONA.read_text(encoding="utf-8"))
         self.assertEqual(spec["parameters"], [{"name": p["name"], "required": True} for p in persona["parameters"]])
         self.assertEqual([p["name"] for p in spec["parameters"]], ["project", "cluster", "location"])

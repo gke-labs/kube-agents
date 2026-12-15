@@ -31,7 +31,7 @@ spec:
   persona:
     image: registry.example.com/kube-agents/persona-auditor:1.0
   harness:
-    image: registry.example.com/kube-agents/agent-worker:1.0
+    image: registry.example.com/kube-agents/a2a-worker:1.0
     model: model-default
     maxTurns: 50
     # type: core-agent # optional; absent is core-agent, the harness the worker image carries
@@ -94,7 +94,7 @@ The chart refuses some entries the resource would take: a name longer than 44 ch
 
 A profile binds to the PlatformAgent in its own namespace. The operator renders three things per profile:
 
-- A ServiceAccount per allowed tier, `agentprofile-<name>-<tier>`, in the profile namespace (see below). Each has token automount off and no RoleBinding, and carries the profile's name and UID, since an owner reference can't cross namespaces. If `spec.identity.serviceAccountName` names an existing ServiceAccount in the profile namespace, that one is used and none is created. A named ServiceAccount can serve only one tier, so the CRD refuses it alongside more than one entry in `allowedTiers`. Naming a ServiceAccount does hand the profile's pods whatever RBAC it holds.
+- A ServiceAccount per allowed tier, `agentprofile-<name>-<tier>`, in the profile namespace (see below). Each has token automount off and no RoleBinding, and carries the profile's name and UID, since an owner reference can't cross namespaces. If `spec.identity.serviceAccountName` names an existing ServiceAccount in the profile namespace, that one is used and none is created. A named ServiceAccount can serve only one tier, so the CRD refuses it alongside more than one entry in `allowedTiers`. Named or not, its token authenticates the pods to the bus and the credential broker and never authorizes a cluster call, so RBAC bound to it isn't used for the profile's cluster work.
 - A bus identity per tier in the auth callout's identity map, user `profile-<name>-<tier>`. A pod's own connection may take work the dispatcher sends to that pod on `a2a.dispatch.<name>.<tier>.<pod>`, accept it and renew its lease there, and use the topics the profile names. For each task, the pod opens a second connection with a credential that the dispatcher signs for that task and that pod. That connection may publish the events of that task and read its input. Nothing else. The task-subject scope is one task: a pod's own connection reaches no task subject.
 - An agent card on `a2a.agents.<name>`, rendered from `spec.description`, `allowedTiers`, `clusterRef`, `parameters`, `yieldToPinned`, `delegates`, `scriptsOnly`, `concurrency` and the names of `spec.scripts` (names only, never a path or a timeout). Deleting the profile publishes a tombstone in its place before the profile is removed. With more than one PlatformAgent in the namespace, the profile binds to the active (oldest) one, which publishes the tombstone. A profile deleted while its namespace holds no PlatformAgent, or while the operator has no bus identity, is removed without one.
 
@@ -155,7 +155,7 @@ After a rollback to a release before the field, that release's dispatcher mints 
 
 Before `yieldToPinned`, every profile that takes a target handed off to a pinned profile: a generic profile you created yourself, not the chart's, needs `yieldToPinned: true` for its pinned profiles to keep receiving its tasks. The chart refuses to render its `cluster` profile against an AgentProfile CRD that predates the field, since the API server would drop it silently; apply `charts/kube-agents/crds/` first, as `upgrade.sh` does.
 
-`parameters` lists the task parameters the profile's persona declares, at most 16, each a lower-case identifier the worker exports as `PROFILE_TASK_<NAME>`. The gateway and the dispatcher read it here because neither can read the persona image: the gateway sends cluster work to a profile that declares `project`, `location` and `cluster`, and the dispatcher refuses a submission missing a `required` one. The list must match the persona's, and a worker refuses to run a task when they differ.
+`parameters` lists the task parameters the profile's persona declares, at most 16, each a lower-case identifier the worker exports as `PROFILE_TASK_<NAME>`. The gateway and the dispatcher read it here because neither can read the persona image: the gateway sends cluster work to a profile that declares `project`, `location` and `cluster`, and the dispatcher refuses a submission missing a `required` one. Nothing compares this list with the persona's, so keep the two the same.
 
 `scripts` lists the helper scripts the profile may run as a script-run task: a built-in schedule's run that execs one of them with no model turn. A script runs only in Job mode, on a worker that verifies the task's credential before it starts. That is at an unattended tier, or at the `read` tier for a child task whose grant names that one script.
 

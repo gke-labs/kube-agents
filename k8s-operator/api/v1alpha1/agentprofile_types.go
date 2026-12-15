@@ -99,7 +99,8 @@ type AgentProfileSpec struct {
 
 	// Identity names the ServiceAccount the profile's pods run as. Absent, the
 	// operator creates one with zero RBAC bindings: the token exists to
-	// authenticate to the bus, not to talk to the API server.
+	// authenticate to the bus and the credential broker, not to talk to the
+	// API server.
 	// +optional
 	Identity AgentProfileIdentity `json:"identity,omitempty"`
 
@@ -395,9 +396,10 @@ type AgentProfileIdentity struct {
 	// with no RBAC bindings. The pods' token for it authenticates them to the
 	// bus and the credential broker. It never authorizes a cluster call:
 	// those go through the broker and kube-proxy on a per-task credential,
-	// as the broker's shared identity, or, with spec.security.tierIdentity
-	// active, as the tier's own ServiceAccount on the target cluster. RBAC
-	// bound to this ServiceAccount is therefore not used for them.
+	// as the broker's shared identity, or, with the PlatformAgent's
+	// spec.security.tierIdentity active, as the tier's own ServiceAccount on
+	// the target cluster. RBAC bound to this ServiceAccount is therefore not
+	// used for them.
 	// +kubebuilder:validation:MaxLength=253
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
 	// +kubebuilder:validation:XValidation:rule="!self.startsWith('agentprofile-')",message="serviceAccountName may not name an operator-created AgentProfile ServiceAccount (agentprofile-*): that ServiceAccount belongs to another profile"

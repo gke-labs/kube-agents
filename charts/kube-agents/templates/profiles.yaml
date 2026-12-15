@@ -284,8 +284,8 @@ tests/test_optional_profiles.py holds the defaults here equal to values.yaml's. 
   scriptsOnly: true
   {{- /* The persona's own parameters (agents/helpers/persona/persona.yaml), in
   its order: the non-target set helper schedules pass. The gateway refuses a
-  parameter the card doesn't declare, and the worker refuses a list that
-  differs from the persona's. */}}
+  parameter the card doesn't declare. Nothing compares this list with the
+  persona's, so the two are kept the same by hand. */}}
   parameters:
     - name: dry_run
       required: false
