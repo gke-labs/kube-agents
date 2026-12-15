@@ -984,33 +984,33 @@ persists after the one retry answers the forge's own code, and the token is
 spent either way. The `shell` role can call
 it; `ROLE_VCS_VERBS` refuses it to the `mcp` role.
 
-| Verb                                 | Request                                                              | Response                                                                                 |
-| ------------------------------------ | -------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
-| `capabilities`                       | `{repository}`                                                       | `{forge, repo, proposalNoun, verbs, acknowledge, labels, missing, baseBranch, fileUrl?}` |
-| `clone`                              | `{repository, branch?}`                                              | `{forge, repo, branch, revision, size, bundleBase64, baseBranch}`                        |
-| `snapshot`                           | `{repository, ref?, paths?, maxBytes?}`                              | `{forge, repo, role, ref, revision, size, archiveBase64, history: "none"}`               |
-| `publish`                            | `{repository, branch, target, baseRevision, bundleBase64, advance?}` | `{forge, repo, branch, revision, decisionMemoryMarkdown?}`                               |
-| `proposal-create`                    | `{repository, source, target, title, body?, draft?}`                 | `{proposal, forge, repo, claim?}`                                                        |
-| `proposal-claim`                     | `{claim, url}`                                                       | `{url, number, title, state, draft}`                                                     |
-| `proposal-practice-label`            | `{repository, number}`                                               | `{labelled, label, switch, reason, checks}`                                              |
-| `proposal-list`                      | `{repository, state?, limit?, page?, labels?, source?, target?}`     | `{proposals, count, truncated, listCap?}`                                                |
-| `issue-list`                         | `{repository, state?, limit?, labels?, excludeLabels?, query?}`      | `{issues, count, truncated}`                                                             |
-| `proposal-view` / `issue-view`       | `{repository, number, comments?, diff?, limit?}`                     | `{proposal\|issue, comments?, commentCount?, commentsTruncated?, diff?}`                 |
-| `proposal-comment` / `issue-comment` | `{repository, number, body}`                                         | `{comment}`                                                                              |
-| `issue-create`                       | `{repository, title, body?, labels?}`                                | `{issue}`                                                                                |
-| `proposal-update` / `issue-update`   | `{repository, number, title?, body?, labelsAdd?, labelsRemove?}`     | `{proposal\|issue}`                                                                      |
-| `proposal-close` / `issue-close`     | `{repository, number}` / `{repository, number, reason?}`             | `{proposal\|issue}`                                                                      |
-| `proposal-commits`                   | `{repository, number, limit?, page?}`                                | `{commits, count, truncated}`                                                            |
-| `proposal-reviews`                   | `{repository, number, limit?}`                                       | `{reviews, count, truncated}` (library callers only)                                     |
-| `proposal-closer`                    | `{repository, number}`                                               | `{actor, bot}` (library callers only)                                                    |
-| `proposal-listing`                   | `{repository?, maxAge?}`                                             | `{interval, repositories}` (library callers only)                                        |
-| `proposal-acknowledge`               | `{repository, number, comment: {id, kind}}`                          | `{acknowledged}`                                                                         |
-| `label-ensure`                       | `{repository, name, color?, description?}`                           | `{label}`                                                                                |
-| `identity`                           | `{repository, login?, bot?}`                                         | `{identity: {login, subject, canWrite}}`                                                 |
-| `branch-view`                        | `{repository, branch}`                                               | `{branch: {name, exists, revision}}`                                                     |
-| `branch-delete`                      | `{repository, branch, revision}`                                     | `{branch: {name, deleted, revision}}`                                                    |
-| `revision-contains`                  | `{repository, ancestor, revision}`                                   | `{contains}` (library callers only, like `snapshot`)                                     |
-| `batch-list`                         | `{repositories, shape, rows?, since?, label?}`                       | `{shape, repositories}` (library callers only; [the batch listing](#the-batch-listing))  |
+| Verb                                 | Request                                                                   | Response                                                                                 |
+| ------------------------------------ | ------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| `capabilities`                       | `{repository}`                                                            | `{forge, repo, proposalNoun, verbs, acknowledge, labels, missing, baseBranch, fileUrl?}` |
+| `clone`                              | `{repository, branch?}`                                                   | `{forge, repo, branch, revision, size, bundleBase64, baseBranch}`                        |
+| `snapshot`                           | `{repository, ref?, paths?, maxBytes?}`                                   | `{forge, repo, role, ref, revision, size, archiveBase64, history: "none"}`               |
+| `publish`                            | `{repository, branch, target, baseRevision, bundleBase64, advance?}`      | `{forge, repo, branch, revision, decisionMemoryMarkdown?}`                               |
+| `proposal-create`                    | `{repository, source, target, title, body?, draft?}`                      | `{proposal, forge, repo, claim?}`                                                        |
+| `proposal-claim`                     | `{claim, url}`                                                            | `{url, number, title, state, draft}`                                                     |
+| `proposal-practice-label`            | `{repository, number}`                                                    | `{labelled, label, switch, reason, checks}`                                              |
+| `proposal-list`                      | `{repository, state?, limit?, page?, labels?, source?, target?}`          | `{proposals, count, truncated, listCap?}`                                                |
+| `issue-list`                         | `{repository, state?, limit?, labels?, excludeLabels?, query?, onePage?}` | `{issues, count, truncated}`                                                             |
+| `proposal-view` / `issue-view`       | `{repository, number, comments?, diff?, limit?}`                          | `{proposal\|issue, comments?, commentCount?, commentsTruncated?, diff?}`                 |
+| `proposal-comment` / `issue-comment` | `{repository, number, body}`                                              | `{comment}`                                                                              |
+| `issue-create`                       | `{repository, title, body?, labels?}`                                     | `{issue}`                                                                                |
+| `proposal-update` / `issue-update`   | `{repository, number, title?, body?, labelsAdd?, labelsRemove?}`          | `{proposal\|issue}`                                                                      |
+| `proposal-close` / `issue-close`     | `{repository, number}` / `{repository, number, reason?}`                  | `{proposal\|issue}`                                                                      |
+| `proposal-commits`                   | `{repository, number, limit?, page?}`                                     | `{commits, count, truncated}`                                                            |
+| `proposal-reviews`                   | `{repository, number, limit?}`                                            | `{reviews, count, truncated}` (library callers only)                                     |
+| `proposal-closer`                    | `{repository, number}`                                                    | `{actor, bot}` (library callers only)                                                    |
+| `proposal-listing`                   | `{repository?, maxAge?}`                                                  | `{interval, repositories}` (library callers only)                                        |
+| `proposal-acknowledge`               | `{repository, number, comment: {id, kind}}`                               | `{acknowledged}`                                                                         |
+| `label-ensure`                       | `{repository, name, color?, description?}`                                | `{label}`                                                                                |
+| `identity`                           | `{repository, login?, bot?}`                                              | `{identity: {login, subject, canWrite}}`                                                 |
+| `branch-view`                        | `{repository, branch}`                                                    | `{branch: {name, exists, revision}}`                                                     |
+| `branch-delete`                      | `{repository, branch, revision}`                                          | `{branch: {name, deleted, revision}}`                                                    |
+| `revision-contains`                  | `{repository, ancestor, revision}`                                        | `{contains}` (library callers only, like `snapshot`)                                     |
+| `batch-list`                         | `{repositories, shape, rows?, since?, label?}`                            | `{shape, repositories}` (library callers only; [the batch listing](#the-batch-listing))  |
 
 `baseBranch` is the repository's configured base, or null when it has none.
 Where it is set, `proposal-create`'s `target`, and a first-round `publish`'s,
@@ -1058,7 +1058,10 @@ the credential is and whether a login may write — decided by the callers rathe
 than by any forge's API surface, as [the migration](#the-protocol-past-its-first-feature)
 requires. `issue-list`'s `query?` is free text each forge composes into
 its own search grammar (plain words only for the profile role, above), and its `excludeLabels?` is what a sweep that must skip
-its own claim marker asks with. `proposal-list` filters on the branches instead
+its own claim marker asks with. Its `onePage?`, with no `query` and no
+`excludeLabels`, asks GitHub for one request: `truncated` is then true when that
+page came back full, pull requests counted, and no further page or search is
+read. The other forges ignore it. `proposal-list` filters on the branches instead
 — `source?` and `target?` — because "is there already a proposal for this
 branch" is the question every write flow opens with. Gitea's answer also carries
 `listCap`, the most rows one listing reads, when its walk stopped at its page cap

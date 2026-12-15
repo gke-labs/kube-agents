@@ -483,7 +483,7 @@ class RunResolverPollTest(unittest.TestCase):
                     resolver.main()
                 self.assertEqual(
                     seen,
-                    [argparse.Namespace(subcommand="poll", walk=True, after=after, behind="", turn="", unfinished="", run_seconds=480)],
+                    [argparse.Namespace(subcommand="poll", walk=True, after=after, behind="", turn="", unfinished="", large="", run_seconds=480)],
                 )
                 # And the hop is still sized by the gate's limit, not by the saved name.
                 self.assertEqual(resolver._forward_timeout(seen[0]), 480 + resolver.POLL_FINISH_SECONDS)
@@ -571,6 +571,11 @@ class RunResolverPollTest(unittest.TestCase):
         "usage: resolver.py [-h] {poll,claim,transition} ...\n"
         "resolver.py: error: unrecognized arguments: --walk --run-seconds 480 --after=acme/r01\n"
     )
+    # The gate's one line for it, true whichever argument was refused.
+    FELL_BACK = (
+        "github_scan_gate: the resolver in the sandbox refused an argument of the walking poll; "
+        "running its plain poll for this run\n"
+    )
 
     def test_a_resolver_that_cannot_walk_is_asked_for_its_plain_poll(self):
         answers = [
@@ -587,8 +592,27 @@ class RunResolverPollTest(unittest.TestCase):
         self.assertEqual([call.args[0][2:] for call in mock_run.call_args_list][1], ["poll"])
         # The plain poll has no limit of its own: this job waits as it did before the walk.
         self.assertEqual(mock_run.call_args_list[1].kwargs["timeout"], 3 * 300)
-        self.assertEqual(err.getvalue().count("\n"), 1)
-        self.assertIn("plain poll", err.getvalue())
+        self.assertEqual(err.getvalue(), self.FELL_BACK)
+
+    def test_a_resolver_that_walks_and_refuses_a_newer_argument_is_asked_for_its_plain_poll(self):
+        """One that knows the walk and not `--large`: the same fall-back, and a line that is true of it."""
+        refusal = (
+            "usage: resolver.py [-h] {poll,claim,transition} ...\n"
+            'resolver.py: error: unrecognized arguments: --large={"acme/r02": 3}\n'
+        )
+        answers = [_completed("", 2, refusal), _completed(json.dumps({"status": "NO_ISSUES"}), 0)]
+        err = io.StringIO()
+        with mock.patch.object(gate, "_resolver_path", return_value=Path(__file__)), \
+             mock.patch("gitops_workspace.get_managed_repos", return_value=["acme/r01", "acme/r02"]), \
+             mock.patch.object(subprocess, "run", side_effect=answers) as mock_run, \
+             contextlib.redirect_stderr(err):
+            payload = gate.run_resolver_poll("acme/r01", large={"acme/r02": 3})
+        self.assertEqual(payload, {"status": "NO_ISSUES"})
+        first, second = (call.args[0][2:] for call in mock_run.call_args_list)
+        self.assertEqual(first[-1], '--large={"acme/r02": 3}')
+        self.assertEqual(second, ["poll"])
+        # The line names no repository and none of the refused argument's value.
+        self.assertEqual(err.getvalue(), self.FELL_BACK)
 
     def test_any_other_failure_of_the_walking_poll_is_not_retried(self):
         for desc, answer in (
@@ -863,7 +887,7 @@ class IssuePollWalkTest(unittest.TestCase):
         self.assertEqual(self.tick(self.FOUND, card_id=None, minutes=10)[0], "o/a")
         self.assertEqual(self.saved(), {"after": "o/a", "unfiled": 1})
         place = self.tick(self.FOUND, card_id="t_1", minutes=20)
-        self.assertEqual(place, ("o/a", None, "", None))
+        self.assertEqual(place, ("o/a", None, "", None, None))
         self.assertEqual(self.saved(), {"after": "o/e", "behind": {"p": ["p/a", "p/z"]}})
 
     def test_a_card_that_is_never_filed_does_not_hold_the_position_for_good(self):
@@ -996,7 +1020,7 @@ class IssuePollWalkTest(unittest.TestCase):
         self.assertEqual(self.saved(), {"after": "beta/r06", "behind": behind})
         with mock.patch.object(gate, "run_resolver_poll", return_value={"status": "NO_ISSUES"}) as poll:
             gate.sweep_issues()
-        self.assertEqual(poll.call_args.args, ("beta/r06", behind, "", None))
+        self.assertEqual(poll.call_args.args, ("beta/r06", behind, "", None, None))
         # A run that reports none left behind clears them.
         self.sweep({"status": "NO_ISSUES", "walk": _walk(after="beta/r06", seen=12)}, minutes=10)
         self.assertEqual(self.saved(), {"after": "beta/r06"})
@@ -1008,7 +1032,7 @@ class IssuePollWalkTest(unittest.TestCase):
         self.assertEqual(self.saved(), {"after": "beta/r06", "behind": behind, "turn": "beta"})
         with mock.patch.object(gate, "run_resolver_poll", return_value={"status": "NO_ISSUES"}) as poll:
             gate.sweep_issues()
-        self.assertEqual(poll.call_args.args, ("beta/r06", behind, "beta", None))
+        self.assertEqual(poll.call_args.args, ("beta/r06", behind, "beta", None, None))
         # A run that names no turn clears it; one that is no name is none.
         for turn in (None, 7, "", "be\nta"):
             with self.subTest(turn=turn):
@@ -1097,7 +1121,7 @@ class IssuePollWalkTest(unittest.TestCase):
         self.assertEqual(self.saved(), {"after": "o/a", "unfinished": ["o/b", "git.corp.example/x/y"]})
         with mock.patch.object(gate, "run_resolver_poll", return_value={"status": "NO_ISSUES"}) as poll:
             gate.sweep_issues()
-        self.assertEqual(poll.call_args.args, ("o/a", None, "", ["o/b", "git.corp.example/x/y"]))
+        self.assertEqual(poll.call_args.args, ("o/a", None, "", ["o/b", "git.corp.example/x/y"], None))
         # A run that reports none clears them; what is no list of names is none.
         self.sweep({"status": "NO_ISSUES", "walk": _walk(after="o/c", seen=3)}, minutes=10)
         self.assertEqual(self.saved(), {"after": "o/c"})
@@ -1107,6 +1131,91 @@ class IssuePollWalkTest(unittest.TestCase):
                 self.assertEqual(gate._load_issue_poll_state(), {"after": "o/a"})
         self.state_file.write_text(json.dumps({"unfinished": [f"o/r{n}" for n in range(40)]}), encoding="utf-8")
         self.assertEqual(len(gate._load_issue_poll_state()["unfinished"]), gate.STATE_UNFINISHED_MOST)
+
+    def test_the_repositories_listed_with_two_calls_are_saved_with_their_visits_and_handed_to_the_next_run(self):
+        large = {"git.corp.example/x/y": 0, "o/b": 4}
+        self.sweep({"status": "NO_ISSUES", "walk": {**_walk(after="o/a", seen=4), "large": large}})
+        self.assertEqual(self.saved(), {"after": "o/a", "large": large})
+        # The next run is handed each with its count, and what it reports is saved over them.
+        counted = {"git.corp.example/x/y": 1, "o/b": 5}
+        answer = {"status": "NO_ISSUES", "walk": {**_walk(after="o/c", seen=3), "large": counted}}
+        with mock.patch.object(gate, "_resolver_path", return_value=Path(__file__)), \
+             mock.patch.object(subprocess, "run", return_value=_completed(json.dumps(answer), 0)) as run:
+            gate.sweep_issues()
+        argv = run.call_args.args[0][2:]
+        self.assertEqual(argv[-2:], ["--after=o/a", f"--large={json.dumps(large)}"])
+        self.assertEqual(self.saved(), {"after": "o/c", "large": counted})
+        # The resolver reads the argument as the gate wrote it.
+        resolver_dir = Path(__file__).resolve().parent.parent / "skills/github-issue-resolver/scripts"
+        sys.path.insert(0, str(resolver_dir))
+        self.addCleanup(sys.path.remove, str(resolver_dir))
+        resolver = importlib.import_module("resolver")
+        seen = []
+        with mock.patch.object(sys, "argv", ["resolver.py", *argv]), \
+             mock.patch.object(resolver.sandbox_exec, "sandbox_enabled", return_value=False), \
+             mock.patch.object(resolver, "handle_poll", seen.append):
+            resolver.main()
+        self.assertEqual(resolver._saved_large(seen[0].large), large)
+        # The two bounds are one number, the most visits saved is the most reported, and the names are one.
+        self.assertEqual(gate.STATE_LARGE_MOST, resolver.POLL_LARGE_MOST)
+        self.assertEqual(gate.STATE_LARGE_VISITS_MOST, resolver.POLL_LARGE_TEST_EVERY - 1)
+        self.assertEqual(gate.WALK_LARGE_FIELD, resolver.WALK_LARGE_FIELD)
+        self.assertEqual(gate.RESOLVER_LARGE_FLAG, resolver.WALK_LARGE_FLAG)
+        # A run that reports none forgets them, and the next run is handed none.
+        self.sweep({"status": "NO_ISSUES", "walk": _walk(after="o/d", seen=3)}, minutes=10)
+        self.assertEqual(self.saved(), {"after": "o/d"})
+        with mock.patch.object(gate, "run_resolver_poll", return_value={"status": "NO_ISSUES"}) as poll:
+            gate.sweep_issues()
+        self.assertEqual(poll.call_args.args, ("o/d", None, "", None, None))
+
+    def test_a_saved_record_of_them_that_is_damaged_or_too_long_is_cut_to_what_it_can_be(self):
+        self.state_file.parent.mkdir(parents=True)
+        for large in ("o/b", [7], ["o/b\n"], [""], None, ["x" * 600], 7, True, {}, {"": 1}, {"o/b\n": 1}, {"x" * 600: 1}, [["o/b"]], [{"o/b": 1}]):
+            with self.subTest(large=large):
+                self.state_file.write_text(json.dumps({"after": "o/a", "large": large}), encoding="utf-8")
+                self.assertEqual(gate._load_issue_poll_state(), {"after": "o/a"})
+        # A bare list of names, as the file's first shape was: each at no visits.
+        self.state_file.write_text(json.dumps({"large": ["o/b", 7, "o/a"]}), encoding="utf-8")
+        self.assertEqual(gate._load_issue_poll_state(), {"large": {"o/a": 0, "o/b": 0}})
+        # A count that is not one the poll reports is no visits, and the repository is still kept.
+        for visits in (-1, 6, 10**30, 1.5, 2.0, "3", None, True, False, [2], {"n": 2}):
+            with self.subTest(visits=visits):
+                self.state_file.write_text(json.dumps({"large": {"o/a": visits, "o/b": 5}}), encoding="utf-8")
+                self.assertEqual(gate._load_issue_poll_state(), {"large": {"o/a": 0, "o/b": 5}})
+                self.sweep({"status": "NO_ISSUES", "walk": {**_walk(after="o/a", seen=4), "large": {"o/a": visits, "o/b": 5}}})
+                self.assertEqual(self.saved()["large"], {"o/a": 0, "o/b": 5})
+        # No more than the cap, the first by name, from a file and from a run's report.
+        names = [f"o/r{n:03d}" for n in range(200)]
+        kept = {name: 2 for name in names[: gate.STATE_LARGE_MOST]}
+        for record in ({name: 2 for name in reversed(names)}, names):
+            self.state_file.write_text(json.dumps({"large": record}), encoding="utf-8")
+            self.assertEqual(gate._load_issue_poll_state()["large"], kept if isinstance(record, dict) else dict.fromkeys(kept, 0))
+        self.sweep({"status": "NO_ISSUES", "walk": {**_walk(after="o/a", seen=4), "large": {**{name: 2 for name in names}, "o/x\n": 1}}})
+        self.assertEqual(self.saved()["large"], kept)
+        self.assertEqual(gate.STATE_LARGE_MOST, 64)
+        self.assertEqual(gate.STATE_LARGE_VISITS_MOST, 5)
+
+    def test_a_run_with_no_report_forgets_them_and_keeps_the_place(self):
+        """An older resolver's plain answer: the flag it refused is not handed to it again."""
+        walk = {**_walk(after="o/b", seen=2, behind={"o": ["o/c", "o/b"]}), "unfinished": ["o/d"], "large": {"o/a": 3}}
+        self.sweep({"status": "NO_ISSUES", "walk": walk})
+        place = {"after": "o/b", "behind": {"o": ["o/c", "o/b"]}, "unfinished": ["o/d"]}
+        self.assertEqual(self.saved(), {**place, "large": {"o/a": 3}})
+        self.sweep({"status": "NO_ISSUES", "managed_repos": ["o/a"], "unreachable_repos": []}, minutes=10)
+        self.assertEqual(self.saved(), place)
+
+    def test_a_card_that_was_not_filed_keeps_the_place_and_still_saves_them(self):
+        self.sweep({"status": "NO_ISSUES", "walk": _walk(after="o/a", seen=1)})
+        found = {
+            "status": "FOUND",
+            "repository": "o/b",
+            "issue_number": 7,
+            "title_plain": "broken",
+            "walk": {**_walk(after="o/c", seen=2), "large": {"o/b": 2}},
+        }
+        result, _ = self.sweep(found, minutes=10)
+        result.settle(False)
+        self.assertEqual(self.saved(), {"after": "o/a", "large": {"o/b": 2}, "unfiled": 1})
 
     def test_a_repository_the_walk_passed_is_named_unreachable_to_the_room(self):
         payload = {"status": "NO_ISSUES", "unreachable_repos": ["o/b"], "walk": _walk(after="o/c", seen=2)}

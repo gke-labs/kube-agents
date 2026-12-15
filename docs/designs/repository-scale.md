@@ -2,7 +2,8 @@
 
 **Status:** proposed 2026-12-09. Issue: gke-labs/kube-agents#6363. Section 5's budget and section
 6.4's shared listing are built, each less the parts section 15 lists, and so are the issue poll's
-walk on the per-repository path (section 7), the batch verb of section 6.1, which no job calls yet,
+walk and its one listing on the per-repository path (sections 7 and 6.3), the batch verb of section
+6.1, which no job calls yet,
 and the lag and listing-age series of section 9; nothing else in this document is. It extends
 section 6 of [`version-control-support.md`](version-control-support.md), which
 owns the `forges` and `repositories` lists, and it changes five statements of
@@ -469,12 +470,41 @@ label, up to 100 of them: that is how a claim left stuck for two hours is found 
 released. The second lists open issues without the skip labels: that is the new work. Both are
 open issues.
 
-On the per-repository path one listing of open issues, one page of 100 with the most recently
-updated first, serves both, with the labels checked in the resolver. A repository whose page comes
-back full has 100 open issues or more. It is remembered as large in the poll's position file, and
-from the next run it takes today's two filtered calls in place of the single listing, so a stuck
-claim or an eligible issue behind the first hundred is still found. It goes back to the single
-listing when both filtered calls return less than a full page.
+On the per-repository path one listing of open issues, one page of 100 in one forge request,
+serves both, with the labels checked in the resolver. This is built for the walking poll: the
+`issue-list` field `onePage`. A page that comes back full may not be the whole repository, and on
+GitHub its pull requests count towards the 100. That visit then makes today's two filtered calls
+as well, so a stuck claim or an eligible issue behind the first hundred rows is still found, and
+the choice is the one the two calls make. A listing the forge refuses for anything but rate limit,
+on a forge that has an issue tracker, is treated as a full page: the two calls decide the answer.
+
+Such a repository is kept as large in the poll's position file, and from the next run it takes the
+two filtered calls with no first listing. Every sixth visit since it was kept or last tested
+(`POLL_LARGE_TEST_EVERY`) takes the single listing again as a test. A whole answer is that visit's
+answer, one call, and the repository is no longer large. Any other answer is followed by the two
+filtered calls, three calls in that visit, and the count starts again. Short filtered calls alone
+do not end it: a GitHub repository with few issues and a page of open pull requests has short
+filtered calls and a full listing on every visit, so it takes 3, 2, 2, 2, 2, 2 calls and then the
+same again. A repository that shrinks goes back to one call at its next test, after five more
+two-call visits at most.
+
+The file keeps each large repository's count of visits since it was kept or last tested. Only a
+visit that listed the repository with the two filtered calls and no test listing counts. One whose
+filtered calls were refused or stopped by rate limit, or that was left unfinished, leaves the count
+where it was, and a test listing stopped by rate limit is tried again at the next visit. A test
+listing that answered full, or was refused for anything else, starts the count again whatever the
+two calls after it answer. A visit left unfinished changes nothing here, whenever it ends: its
+repository is neither counted, nor forgotten, nor started again at 0. A saved count that is not a
+whole number from 0 to 5 is read as 0, and so is a bare list of names. The file keeps 64 large
+repositories, the first in name order; one past that takes three calls a visit. A repository that
+left the managed list is dropped. So is one a visit finds on a forge with no issue tracker, whatever
+its count: it has no listing to count or test, and kept it would take the two refused calls on every
+visit. A run with no walk report forgets them all: the plain poll the scan gate runs when the
+resolver in the sandbox refuses an argument it does not know gives none.
+
+The plain poll the agent runs keeps the two calls: a planned follow-up makes it a manual path only.
+Gitea reads one listing in pages of the server's size, so there it is one call of the broker and
+not always one request.
 
 On GitLab the two questions stay two shapes of the batch verb, because they differ in kind. "Open
 issues carrying the in-progress label" finds stuck claims, which by definition were not updated
@@ -617,8 +647,9 @@ not named and stays handed on. Only a visit waited for the whole 4
 minutes counts, the first time and the second: one the end of the run cut short is neither kept nor
 passed, and a kept one stays kept. So a repository whose visit never ends costs, in each round, half
 a run twice and the second visits of what the first of those runs went on to, and is reported each
-time it is passed. Each repository still takes today's two calls: the single listing of section
-6.3 is not built. A run chooses the best issue among the repositories it saw, by the poll's own
+time it is passed. Each repository takes the one listing of section 6.3, or the two filtered calls
+while the saved place names it large, with that section's test listing every sixth visit. A run
+chooses the best issue among the repositories it saw, by the poll's own
 ranking, so a run that saw the whole list chooses as today. A run files one card and the position
 moves past every repository that answered, so while runs see part of the list a repository holding
 several new issues gets one card each time the walk comes round to it, one a round and not one a
