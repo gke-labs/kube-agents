@@ -14,7 +14,7 @@ this proves the result behaves, in two steps:
    500 but produced text with the 200 Hermes owes: ``hermes.failed`` in the body,
    ``X-Hermes-Completed: false`` and a clean ``X-Hermes-Error``. Before the patch
    aiohttp raised writing that header and the client saw the connection close,
-   which the Hermes bridge reads as EOF (#9784).
+   which the Hermes bridge reads as EOF (#9785).
 
 Usage::
 
@@ -28,7 +28,9 @@ import asyncio
 import json
 import os
 import re
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 from unittest import mock
 
@@ -39,9 +41,12 @@ HEADER = "X-Hermes-Error"
 FAILURES: list[str] = []
 
 # The shape of the error a Vertex INTERNAL failure reaches Hermes with through
-# LiteLLM (the #9784 run's gateway log), with a CR and a NUL added.
+# LiteLLM (the #9784 run's gateway log), with a leading newline (for the trim),
+# and an ESC, a DEL, a CR and a NUL added: aiohttp refuses every C0 character but
+# tab, and DEL, so the fold must cover the whole range, not only line breaks. All
+# of them sit inside the 200 characters the header keeps.
 LITELLM_500 = (
-    "API call failed after 3 retries. HTTP 500: b'{\n  \"error\": {\n    \"code\": 500,\n"
+    "\nAPI call failed after 3 retries.\x1b[0m\x7f HTTP 500: b'{\n  \"error\": {\n    \"code\": 500,\n"
     "    \"message\": \"Internal error encountered.\",\n    \"status\": \"INTERNAL\"\n  }\n}\n'\r\n\x00\n"
     "LiteLLM: model group 'model-default' failed with the error above. No fallback was attempted."
 )
@@ -95,6 +100,10 @@ def check_statement(source: str) -> None:
 
 
 async def _serve_failed_turn() -> tuple[int, dict, dict]:
+    # The adapter opens its response and idempotency stores under HERMES_HOME.
+    # The build's HERMES_HOME is /opt/data, a VOLUME this step runs as root over,
+    # so a scratch home keeps root-owned databases out of the image.
+    os.environ["HERMES_HOME"] = tempfile.mkdtemp(prefix="verify-api-error-header-")
     sys.path.insert(0, str(HERMES))
     from aiohttp import web
     from aiohttp.test_utils import TestClient, TestServer
@@ -148,12 +157,21 @@ def note_premise() -> None:
 def check_handler() -> None:
     """Step 2: the real handler answers the failed turn instead of dropping it."""
     note_premise()
+    previous_home = os.environ.get("HERMES_HOME")
     try:
         status, headers, body = asyncio.run(_serve_failed_turn())
     except Exception as exc:  # a dropped connection surfaces here as a client error
         fail(f"the chat-completions handler did not answer a turn that failed on a multi-line 500: "
              f"{type(exc).__name__}: {exc}")
         return
+    finally:
+        scratch = os.environ.get("HERMES_HOME", "")
+        if previous_home is None:
+            os.environ.pop("HERMES_HOME", None)
+        else:
+            os.environ["HERMES_HOME"] = previous_home
+        if scratch.startswith(tempfile.gettempdir()) and scratch != previous_home:
+            shutil.rmtree(scratch, ignore_errors=True)
     if status != 200:
         fail(f"the failed turn with text answered HTTP {status}, want 200 with failure extras")
     if headers.get("X-Hermes-Completed") != "false":

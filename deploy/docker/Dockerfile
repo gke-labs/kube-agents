@@ -2006,7 +2006,7 @@ RUN install -m 0644 /tmp/kanban-scheduling/kanban_priority.py /opt/hermes/hermes
 # turn that failed but produced text answers 200 with the error text in
 # X-Hermes-Error, which keeps its newlines, and a provider's multi-line error
 # (LiteLLM's 500 for a Vertex INTERNAL) made aiohttp refuse the header, so the
-# connection dropped and the bridge saw EOF (#9784). The header value now has
+# connection dropped and the bridge saw EOF (#9785). The header value now has
 # its control characters folded to spaces. Upstream
 # NousResearch/hermes-agent#133872; this patch goes when a Hermes bump carries
 # the fix. See the module docstring in

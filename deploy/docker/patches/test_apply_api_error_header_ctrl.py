@@ -85,11 +85,39 @@ class VerifyTest(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertTrue(any("control character" in f for f in failures), failures)
 
+    def test_a_fold_of_line_breaks_only_fails(self):
+        # aiohttp refuses ESC and DEL too, so a fold of CR/LF/NUL alone is not enough.
+        root = stage()
+        apply(root)
+        path = root / ROUTES_RELATIVE
+        source = path.read_text()
+        weakened = source.replace('r"[\\x00-\\x1f\\x7f]+"', 'r"[\\n\\r\\x00]+"')
+        self.assertNotEqual(weakened, source, "the replace no longer matches the applier's regex")
+        path.write_text(weakened)
+        rc, failures = run_verifier(root)
+        self.assertEqual(rc, 1)
+        self.assertTrue(any("control character" in f for f in failures), failures)
+
+    def test_a_fold_without_the_trim_fails(self):
+        root = stage()
+        apply(root)
+        path = root / ROUTES_RELATIVE
+        source = path.read_text()
+        weakened = source.replace("limit=200)).strip()", "limit=200))")
+        self.assertNotEqual(weakened, source, "the replace no longer matches the applier's output")
+        path.write_text(weakened)
+        rc, failures = run_verifier(root)
+        self.assertEqual(rc, 1)
+        self.assertTrue(any("did not trim" in f for f in failures), failures)
+
     def test_a_fold_that_drops_the_text_fails(self):
         root = stage()
         apply(root)
         path = root / ROUTES_RELATIVE
-        path.write_text(path.read_text().replace('r"[\\x00-\\x1f\\x7f]+", " "', 'r"[\\s\\S]+", " "'))
+        source = path.read_text()
+        weakened = source.replace('r"[\\x00-\\x1f\\x7f]+", " "', 'r"[\\s\\S]+", " "')
+        self.assertNotEqual(weakened, source, "the replace no longer matches the applier's regex")
+        path.write_text(weakened)
         rc, failures = run_verifier(root)
         self.assertEqual(rc, 1)
         self.assertTrue(any("lost the error text" in f for f in failures), failures)
