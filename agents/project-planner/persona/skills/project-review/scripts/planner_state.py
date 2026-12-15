@@ -53,12 +53,10 @@ The rules `save` holds, so a run can't break them by wording:
   says nothing: a candidate's merged fix is closed when it's first named.
 - `reported` drops an entry when its item is closed or merged (the run lists
   its ref in `closed`), or when it's older than REPORTED_MAX_AGE_DAYS.
-- `save` reads the plans itself. The digest reports a plan only by the line
-  that read wrote, word for word, and its plan lines are exactly the plans
-  whose phase or gate result changed from the last saved state's `plans`. A
-  silent run has no plan whose result changed. The saved `plans` is what
-  `save` read. Without --repo, `save` reads no plans and refuses a plan line,
-  but a record id in other text passes.
+- `save` reads the plans itself, and the saved `plans` is what it read. A
+  silent run has no plan whose phase or gate result changed from the last
+  saved state's `plans`. The digest's lines aren't checked against the plans
+  (#9937). Without --repo, `save` reads no plans.
 
 Every subcommand prints one JSON object on stdout. Exit 0 on success, 2 on a
 refusal (the object's `error` says why), 1 on a store that can't answer.
@@ -753,7 +751,9 @@ class Git:
             done = subprocess.run(["git", "--literal-pathspecs", "-C", str(self.repo), *args], capture_output=True,
                                   stdin=subprocess.DEVNULL, env=env, text=True, errors="replace", check=False,
                                   timeout=min(60, left))
-        except (OSError, subprocess.SubprocessError):
+        except (OSError, subprocess.SubprocessError, ValueError):
+            # ValueError: a path from the clone's own files with a NUL or a lone surrogate, which no argv
+            # can carry. git couldn't say, so the path is left out, as an unreadable one is.
             return None
         return done.stdout if done.returncode == 0 else None
 

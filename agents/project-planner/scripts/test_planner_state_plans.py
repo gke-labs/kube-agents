@@ -735,8 +735,12 @@ class TheValidatorAgrees(unittest.TestCase):
         names = {re.search(rf'\t{term.split()[-1]}\s*=\s*"([^"]+)"', go).group(1) for term in terms}
         self.assertEqual(ps.SKIP_RECORD_FILES, names)
         self.assertEqual(ps.PLAN_LEAVES, ("plan", "plans"))
+        # Every field line must carry a plain json name, so a field the curator decodes can't be missed.
         meta = re.search(r"type RecordMeta struct \{(.*?)\n\}", go, re.S).group(1)
-        self.assertEqual(ps.RECORD_META_KEYS, tuple(re.findall(r'json:"([a-z_]+)', meta)))
+        fields = [line.strip() for line in meta.splitlines() if line.strip() and not line.strip().startswith("//")]
+        tags = [re.fullmatch(r'[A-Z]\w* +[^`]+`json:"([a-z_]+)(?:,omitempty)?" yaml:"\1(?:,omitempty)?"`', field) for field in fields]
+        self.assertTrue(all(tags), [field for field, tag in zip(fields, tags) if not tag])
+        self.assertEqual(ps.RECORD_META_KEYS, tuple(tag.group(1) for tag in tags))
 
 
 def given(plans=None, **over):
@@ -832,6 +836,18 @@ class ThePlanDirectoriesAreTheCuratorsTable(unittest.TestCase):
                 git = ps.Git(repo.root, "HEAD", ps.time.monotonic() + 60)
                 roots, _ = ps.record_roots(git)
                 self.assertEqual(ps.plan_folders(roots), row["dirs"])
+
+
+class AnIntentRootGitCantTakeIsLeftOut(unittest.TestCase):
+    def test_a_root_with_a_nul_or_a_lone_surrogate_is_left_out_and_the_rest_read(self):
+        for bad in ('"a\\0b"', '"x\\ud800"'):
+            with self.subTest(root=bad), tempfile.TemporaryDirectory() as tmp:
+                repo = Repo(Path(tmp))
+                repo.commit({".kube-agents/intent.yaml": f"paths:\n- {bad}\n- knowledge\n",
+                             PLAN_PATH: plan_text()}, NOW - timedelta(days=8))
+                files, left_out = ps.plan_files(ps.Git(repo.root, "HEAD", ps.time.monotonic() + 60))
+                self.assertEqual(files, [PLAN_PATH])
+                self.assertGreaterEqual(left_out, 1)
 
 
 class TheGitReadsAreNotRepeated(unittest.TestCase):
