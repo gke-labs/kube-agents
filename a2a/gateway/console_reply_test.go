@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -52,6 +53,20 @@ func TestATurnsReplySubjectGetsTheConversationsOutput(t *testing.T) {
 	_ = r.browser.Flush()
 	r.send(t, "tab-r", ConsoleInFrame{MessageID: "m1", Text: "hello", ReplySubject: lib.ConsoleTurnReplySubject(crReplyToken)})
 	waitFor(t, "inbound", func() bool { return len(r.inbound()) == 1 })
+	if got := r.inbound()[0].ConsoleReplySubject; got != lib.ConsoleTurnReplySubject(crReplyToken) {
+		t.Fatalf("inbound carries reply subject %q", got)
+	}
+	// Nothing is mirrored until the gateway admits the turn.
+	if _, err := r.adapter.Post("console:tab-r", "before admission"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := out.NextMsg(5 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if m, err := reply.NextMsg(300 * time.Millisecond); err == nil {
+		t.Fatalf("a turn not yet admitted got %s on its reply subject", m.Data)
+	}
+	r.adapter.AcceptReply("console:tab-r", lib.ConsoleTurnReplySubject(crReplyToken))
 	id, err := r.adapter.Post("console:tab-r", "working")
 	if err != nil {
 		t.Fatal(err)
@@ -74,8 +89,7 @@ func TestATurnsReplySubjectGetsTheConversationsOutput(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = r.browser.Flush()
-	r.send(t, "tab-r", ConsoleInFrame{MessageID: "m2", Text: "again", ReplySubject: lib.ConsoleTurnReplySubject(next)})
-	waitFor(t, "second inbound", func() bool { return len(r.inbound()) == 2 })
+	r.adapter.AcceptReply("console:tab-r", lib.ConsoleTurnReplySubject(next))
 	if _, err := r.adapter.Post("console:tab-r", "second answer"); err != nil {
 		t.Fatal(err)
 	}
@@ -84,6 +98,14 @@ func TestATurnsReplySubjectGetsTheConversationsOutput(t *testing.T) {
 	}
 	if m, err := reply.NextMsg(300 * time.Millisecond); err == nil {
 		t.Fatalf("the first turn's subject still got %s", m.Data)
+	}
+	// An admitted turn that names none stops the mirror.
+	r.adapter.AcceptReply("console:tab-r", "")
+	if _, err := r.adapter.Post("console:tab-r", "third answer"); err != nil {
+		t.Fatal(err)
+	}
+	if m, err := second.NextMsg(300 * time.Millisecond); err == nil {
+		t.Fatalf("a cleared reply subject still got %s", m.Data)
 	}
 }
 
@@ -99,6 +121,10 @@ func TestARefusedReplySubjectLeavesOutputOnOutAlone(t *testing.T) {
 		_ = r.browser.Flush()
 		r.send(t, "tab-x", ConsoleInFrame{MessageID: "m1", Text: "hello", ReplySubject: bad})
 		waitFor(t, "inbound", func() bool { return len(r.inbound()) == 1 })
+		if got := r.inbound()[0].ConsoleReplySubject; got != "" {
+			t.Fatalf("%q: inbound carries %q", bad, got)
+		}
+		r.adapter.AcceptReply("console:tab-x", bad)
 		if _, err := r.adapter.Post("console:tab-x", "answer"); err != nil {
 			t.Fatal(err)
 		}
@@ -130,8 +156,7 @@ func TestAReplySubjectLapses(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = r.browser.Flush()
-	r.send(t, "tab-t", ConsoleInFrame{MessageID: "m1", Text: "hello", ReplySubject: lib.ConsoleTurnReplySubject(crReplyToken)})
-	waitFor(t, "inbound", func() bool { return len(r.inbound()) == 1 })
+	r.adapter.AcceptReply("console:tab-t", lib.ConsoleTurnReplySubject(crReplyToken))
 	r.adapter.mu.Lock()
 	r.adapter.now = func() time.Time { return now.Add(consoleReplyTTL) }
 	r.adapter.mu.Unlock()
@@ -140,5 +165,54 @@ func TestAReplySubjectLapses(t *testing.T) {
 	}
 	if m, err := reply.NextMsg(300 * time.Millisecond); err == nil {
 		t.Fatalf("a lapsed reply subject got %s", m.Data)
+	}
+}
+
+type recordingReplySink struct {
+	mu    sync.Mutex
+	calls []string
+}
+
+func (s *recordingReplySink) AcceptReply(conversation, subject string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls = append(s.calls, conversation+" "+subject)
+}
+
+func (s *recordingReplySink) got() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.calls...)
+}
+
+// The gateway hands a console turn's reply subject on only once it admits
+// the turn: on an owned conversation, another person's turn is refused
+// before its subject is taken, so it can't redirect the owner's output.
+func TestOnlyAnAdmittedConsoleTurnSetsTheReplySubject(t *testing.T) {
+	t.Parallel()
+	r := startRig(t)
+	sink := &recordingReplySink{}
+	r.g.SetConsoleReplySink(sink)
+	conv := "console:" + crTokenA
+	const aliceReply, bobReply = "a2a.console.reply.0123456789abcdef0123456789abcdef", "a2a.console.reply.fedcba9876543210fedcba9876543210"
+	turn := func(sub, id, reply string) InboundMessage {
+		return InboundMessage{Conversation: conv, Backend: consoleBackend, Kind: "dm",
+			AuthorID: consolePersonPrefix + sub, ConsolePerson: sub, MessageID: id, Text: "hello from " + sub, ConsoleReplySubject: reply}
+	}
+	r.adapter.inbox <- turn("alice", "m1", aliceReply)
+	waitFor(t, "alice's subject taken", func() bool { g := sink.got(); return len(g) == 1 && g[0] == conv+" "+aliceReply })
+	r.adapter.inbox <- turn("bob", "m2", bobReply)
+	waitFor(t, "bob is refused", func() bool {
+		r.adapter.mu.Lock()
+		defer r.adapter.mu.Unlock()
+		for _, p := range r.adapter.posts {
+			if p.Conversation == conv && p.Text == consoleOwnerNotice {
+				return true
+			}
+		}
+		return false
+	})
+	if g := sink.got(); len(g) != 1 {
+		t.Fatalf("after bob's refused turn the sink got %v; want alice's alone", g)
 	}
 }

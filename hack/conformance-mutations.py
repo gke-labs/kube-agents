@@ -7295,11 +7295,21 @@ Mutation(
     Mutation(
         "A3-console-reply-subject-unchecked",
         "a2a/gateway/console.go",
-        ("\tif !lib.ValidConsoleTurnReplySubject(subject) {", "\tif subject == \"\" {"),
+        ("\tif !lib.ValidConsoleTurnReplySubject(subject) {\n\t\tdelete(a.replies, token)", "\tif subject == \"\" {\n\t\tdelete(a.replies, token)"),
         "test_A3_only_a_fixed_shape_reply_subject_is_taken",
         "take any reply subject the frame names, since only the web console "
         "sends one -- any publisher on chat.console.*.in then steers a "
         "conversation's output to a subject it reads",
+    ),
+    Mutation(
+        "A3-console-reply-subject-before-the-owner-check",
+        "a2a/gateway/gateway.go",
+        ("\tif backend == consoleBackend {\n\t\tif notice, ok := g.consoleOwnerCheck(rec, msg); !ok {",
+         "\tif backend == consoleBackend && g.consoleReplies != nil {\n\t\tg.consoleReplies.AcceptReply(rec.Key, msg.ConsoleReplySubject)\n\t}\n\tif backend == consoleBackend {\n\t\tif notice, ok := g.consoleOwnerCheck(rec, msg); !ok {"),
+        "test_A3_a_reply_subject_is_taken_only_after_the_owner_check",
+        "take the reply subject as the frame arrives, since a refused turn's "
+        "notice should reach it -- anyone with the conversation's token then "
+        "redirects its owner's output to a subject they read",
     ),
     Mutation(
         "A3-console-alerts-before-the-token-check",

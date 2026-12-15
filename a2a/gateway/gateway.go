@@ -584,6 +584,9 @@ type Gateway struct {
 	// consoleIdentity checks the login token a console read ask carries
 	// (#9208); nil refuses every ask.
 	consoleIdentity *identitytoken.Verifier
+	// consoleReplies takes an admitted console turn's reply subject
+	// (SetConsoleReplySink); nil sends console output to .out alone.
+	consoleReplies ConsoleReplySink
 	log             *slog.Logger
 	spawner         spawner // nil until SpawnSessions arms (W4)
 	// usage reads what "/feedback summary" prints (feedback_summary.go);
@@ -1989,6 +1992,13 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 		if notice, ok := g.consoleOwnerCheck(rec, msg); !ok {
 			g.post(rec.Key, notice)
 			return
+		}
+		// Admitted: the turn's output also goes where it asked (#9346),
+		// and a turn that names no reply subject stops the last one's. On
+		// an owned conversation only the owner gets here, so no one else
+		// can redirect the owner's output.
+		if g.consoleReplies != nil {
+			g.consoleReplies.AcceptReply(rec.Key, msg.ConsoleReplySubject)
 		}
 	}
 	rec.LastActivity = time.Now().UTC()
@@ -5464,6 +5474,16 @@ func randHex(n int) string {
 	}
 	return hex.EncodeToString(b)
 }
+
+// ConsoleReplySink takes the reply subject an admitted console turn named
+// (ConsoleAdapter.AcceptReply).
+type ConsoleReplySink interface {
+	AcceptReply(conversation, subject string)
+}
+
+// SetConsoleReplySink wires the console adapter that mirrors a turn's
+// output to its reply subject. Call it before Run.
+func (g *Gateway) SetConsoleReplySink(s ConsoleReplySink) { g.consoleReplies = s }
 
 // consoleOwnerNotice is what a console turn on someone else's conversation is
 // told. It names no one.

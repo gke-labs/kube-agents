@@ -632,10 +632,16 @@ func (a *ConsoleAdapter) inbound(m *nats.Msg) (InboundMessage, string, bool) {
 		AuthorID: consoleAuthor, MessageID: f.MessageID,
 		Profile: f.Addressee, Parameters: f.Parameters, ReplyTo: f.ReplyTo,
 	}
-	// The turn's reply subject, taken before the token check so a refusal's
-	// notice reaches it too.
+	// The turn's reply subject, checked here and taken only once the
+	// gateway admits the turn (Gateway.routeTurn, after the conversation's
+	// owner check), so a turn refused there can't redirect the owner's
+	// output.
 	if f.ReplySubject != "" {
-		a.noteReply(conversation, f.ReplySubject, f.MessageID)
+		if lib.ValidConsoleTurnReplySubject(f.ReplySubject) {
+			msg.ConsoleReplySubject = f.ReplySubject
+		} else {
+			a.log.Warn("console reply subject ignored: not a2a.console.reply.<32 hex>", "conversation", conversation, "messageId", f.MessageID, "replySubject", truncateRunes(f.ReplySubject, consoleMessageIDCap))
+		}
 	}
 	// A login token, checked when the gateway checks them: a verified one
 	// makes the turn that person's (and lets it own the conversation,
@@ -665,20 +671,21 @@ func (a *ConsoleAdapter) inbound(m *nats.Msg) (InboundMessage, string, bool) {
 	return msg, "", true
 }
 
-// noteReply records subject as conversation's reply subject when it is a
-// console turn's (lib.ValidConsoleTurnReplySubject); anything else is
-// ignored and logged, bounded, and the output goes to .out alone.
-func (a *ConsoleAdapter) noteReply(conversation, subject, messageID string) {
-	if !lib.ValidConsoleTurnReplySubject(subject) {
-		a.log.Warn("console reply subject ignored: not a2a.console.reply.<32 hex>", "conversation", conversation, "messageId", messageID, "replySubject", truncateRunes(subject, consoleMessageIDCap))
-		return
-	}
+// AcceptReply records subject as conversation's reply subject
+// (ConsoleReplySink), for a turn the gateway admitted; an empty subject, or
+// one that isn't a console turn's (lib.ValidConsoleTurnReplySubject, checked
+// again here since the caller passes it on), clears the conversation's.
+func (a *ConsoleAdapter) AcceptReply(conversation, subject string) {
 	token, ok := consoleConversationToken(conversation)
 	if !ok {
 		return
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if !lib.ValidConsoleTurnReplySubject(subject) {
+		delete(a.replies, token)
+		return
+	}
 	if a.replies == nil {
 		a.replies = map[string]consoleReply{}
 	}
