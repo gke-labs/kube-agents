@@ -900,9 +900,14 @@ class TheCommandLine(PlanCase):
                                  store=store, forge=FakeForge())
         self.assertEqual(code, 2, out)
         self.assertIsNone(store.saved)
-        # Without the repository, save reads no plans, so a plan line has nothing to stand on.
-        code, out = self.run_cmd("save", "--file", str(tmp / "state.json"), "--digest", str(tmp / "digest.md"), store=FakeStore())
-        self.assertEqual(code, 2, out)
+        # Without the repository, save reads no plans and checks no plan line, as before the plans
+        # check: today's review runs save without --repo and may cite a plan's record id.
+        store, forge = FakeStore(), FakeForge(BOTH_DONE)
+        code, out = self.run_cmd("save", "--file", str(tmp / "state.json"), "--digest", str(tmp / "digest.md"), store=store,
+                                 forge=forge)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(store.saved[0]["plans"], {})
+        self.assertEqual(forge.calls, [])
 
 
 if __name__ == "__main__":

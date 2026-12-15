@@ -57,7 +57,7 @@ The rules `save` holds, so a run can't break them by wording:
   that read wrote, word for word, and its plan lines are exactly the plans
   whose phase or gate result changed from the last saved state's `plans`. A
   silent run has no plan whose result changed. The saved `plans` is what
-  `save` read.
+  `save` read. Without --repo, `save` reads no plans and checks no plan line.
 
 Every subcommand prints one JSON object on stdout. Exit 0 on success, 2 on a
 refusal (the object's `error` says why), 1 on a store that can't answer.
@@ -337,7 +337,8 @@ def next_state(previous: dict, given: dict, digest: str | None, now: datetime, p
             raise Refused("the digest names a candidate twice")
         if sorted(keys) != new:
             raise Refused("the candidates the digest names must be exactly the state's newly named ones")
-        in_plans = digest_plan_lines(digest)
+        # No --repo, no plans read: the digest's plan lines go unchecked, as before the plans check.
+        in_plans = digest_plan_lines(digest) if plans is not None else []
         for line in in_plans:
             if line not in report["lines"]:
                 raise Refused("a digest names a plan only in the plans check's own lines, word for word; run plans again and"
@@ -1493,7 +1494,7 @@ def run(argv: list[str] | None = None, store_factory=open_store, now=utc_now,
         digest = _read(args.digest) if args.digest else None
         when = now()
         previous = store.current()
-        found = read_plans(args, forge_factory)
+        found = read_plans(args, forge_factory) if args.repo else None
         state = next_state(previous, given, digest, when, found)
         return 0, {"saved": store.save(state, digest, when), "named": len(state["named"])}
     except Refused as exc:
