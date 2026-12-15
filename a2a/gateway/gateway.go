@@ -987,6 +987,11 @@ func New(o Options) (*Gateway, error) {
 		consoleIssuer = consoleIdentity.Issuer()
 	}
 	tierMembers := buildTierMembers(o.Config.TierMembership, ps, consoleIssuer)
+	if consoleIssuer == "" {
+		if n := countConsoleMembers(o.Config.TierMembership); n > 0 {
+			log.Warn("console tier members left out: no console login check, so no console turn is verified as anyone", "entries", n)
+		}
+	}
 	if len(tierMembers) > 0 {
 		log.Info("tier membership loaded", "entries", len(tierMembers))
 	}

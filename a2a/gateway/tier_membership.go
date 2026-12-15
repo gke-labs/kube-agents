@@ -61,13 +61,7 @@ func parseTierMembership(raw string) ([]TierMember, error) {
 		if entry == "" {
 			continue
 		}
-		// The tier is after the last '=': a console entry's issuer is a URL.
-		eq := strings.LastIndex(entry, "=")
-		ok := eq > 0
-		who, tier := entry, ""
-		if ok {
-			who, tier = entry[:eq], entry[eq+1:]
-		}
+		who, tier, ok := strings.Cut(entry, "=")
 		backend, user, ok2 := strings.Cut(who, ":")
 		if !ok || !ok2 || strings.TrimSpace(user) == "" {
 			return nil, fmt.Errorf("%s: entry %q isn't backend:user=tier", EnvTierMembership, entry)
@@ -78,7 +72,7 @@ func parseTierMembership(raw string) ([]TierMember, error) {
 		if !lib.ValidSubjectToken(tier) {
 			return nil, fmt.Errorf("%s: entry %q names tier %q, which isn't a subject token", EnvTierMembership, entry, tier)
 		}
-		if backend == consoleBackend && strings.ContainsAny(user, " \t\r\n") {
+		if strings.Contains(tier, "=") || (backend == consoleBackend && strings.ContainsAny(user, " \t\r\n")) {
 			return nil, fmt.Errorf("%s: entry %q names a console person as %q; want the login token's subject", EnvTierMembership, entry, user)
 		}
 		// The key a turn is matched on (requesterSubject): a Google Chat id
@@ -95,6 +89,17 @@ func parseTierMembership(raw string) ([]TierMember, error) {
 		out = append(out, TierMember{Backend: backend, User: user, Tier: capability.Tier(tier)})
 	}
 	return out, nil
+}
+
+// countConsoleMembers is how many entries name a console person.
+func countConsoleMembers(members []TierMember) int {
+	n := 0
+	for _, m := range members {
+		if m.Backend == consoleBackend {
+			n++
+		}
+	}
+	return n
 }
 
 // buildTierMembers keys the membership by requester: the backend and the
