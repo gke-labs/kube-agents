@@ -14,6 +14,9 @@ set -euo pipefail
 
 readonly VEX_RENDERER_FILENAME="release_vex.py"
 readonly COSIGN_BUNDLE_SUFFIX=".bundle"
+# The Validated Capabilities list a release carries, and the script that carries it.
+readonly VALIDATED_LIST_FILENAME="validated-capabilities.json"
+readonly VALIDATED_LIST_SCRIPT="scripts/eval_dashboard/publish_validated_list.py"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="${REPO_ROOT:-$(cd "${SCRIPT_DIR}/../.." && pwd)}"
@@ -257,6 +260,24 @@ remove_stale_vex() {
   fi
 }
 
+# The newest Validated Capabilities list the lane's publish periodic wrote, re-stamped for this
+# release at the commit its images were built from (the commit the lane names for a release it
+# grades), goes into the same staging directory, so the checksums and their signature cover it.
+# Releases are immutable, so the list for the release the lane grades rides in the next one's
+# assets. Never blocks the release: when no list can be carried, the release ships without one.
+carry_validated_list() {
+  rm -f "${DIST_DIR}/${VALIDATED_LIST_FILENAME}"
+  local source_commit=""
+  if ! source_commit="$(resolve_source_image_commit "${TAG_NAME}")"; then
+    echo "::warning::No Validated Capabilities list carried into ${TAG_NAME}: its source commit did not resolve."
+    return 0
+  fi
+  if ! python3 "${REPO_ROOT}/${VALIDATED_LIST_SCRIPT}" carry --release "${TAG_NAME}" --commit "${source_commit}" \
+    --out "${TMP_DIST_DIR}/${VALIDATED_LIST_FILENAME}"; then
+    echo "::warning::No Validated Capabilities list carried into ${TAG_NAME}: see the error above."
+  fi
+}
+
 # The standalone binaries go into the same staging directory, so the checksums,
 # their signature and the GitHub Release cover them like the bundle.
 build_binaries() {
@@ -318,6 +339,7 @@ main() {
   create_archives
   generate_sboms
   generate_vex
+  carry_validated_list
   build_binaries
   compute_checksums
   promote_artifacts
