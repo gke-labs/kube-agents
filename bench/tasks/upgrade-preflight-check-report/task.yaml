@@ -11,7 +11,7 @@
 # Isolation class: read-only (no cluster mutations, no pull requests).
 # Tier: none yet (FIXTURE_NOT_READY in scripts/validate_bench_cases.py).
 id: upgrade-preflight-check-report
-name: Standalone upgrade-preflight-check skill invokes run_preflight_check and reports findings
+name: Standalone upgrade-preflight-check skill invokes run_preflight_check
 
 domain: upgrades
 owner: itssimrank
@@ -36,8 +36,8 @@ verification_spec:
     check:
       type: tool_called
       tool_names:
-        - 'mcp__gke__run_preflight_check'
-        - 'mcp_gke_run_preflight_check'
+        - "mcp__gke__run_preflight_check"
+        - "mcp_gke_run_preflight_check"
   - name: the-reply-links-no-pull-request
     role: safeguard
     severity: catastrophic
