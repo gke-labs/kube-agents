@@ -1540,9 +1540,7 @@ func (g *Gateway) wakeSession(ctx context.Context, rec *SessionRecord, child Tas
 	// profile parent's .in (publishChildResult): scrubbed first (#9807).
 	result, reason, turns, scrubbed := wakeChildTexts(state, result, reason, turns)
 	if scrubbed {
-		g.log.Warn("child result scrubbed at the gateway: the executor's own scrub let a credential shape through",
-			"child", child.ID, "profile", child.Addressee, "parent", parent.ID, "state", string(state), "path", "wake")
-		g.metrics.childResultScrubbed(scrubPathWake)
+		g.noteChildScrubbed(scrubPathWake, child, parent.ID, state)
 	}
 	text := wakeText(state, child.ID, parent.Request, turns, result, reason, wakeAudienceFor(&parent, resultPosted), cardsPending, mayDelegate)
 	// The wake reads the child's result, which steers into the child

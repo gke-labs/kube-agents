@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
-	"github.com/gke-labs/kube-agents/a2a/lib/answerscrub"
 	"github.com/gke-labs/kube-agents/a2a/lib/chatmsg"
 )
 
@@ -81,12 +80,13 @@ func batchShare(n int) int {
 
 // cutBatchText is a child's text as its entry in a wake of n carries it:
 // backtick runs broken (so its fence stays bounded), then cut on a rune
-// boundary to its share, the cut named: a result's as posted whole in the
+// boundary to its share, the cut named (also when the scrub's window had
+// already cut it, windowCut): a result's as posted whole in the
 // conversation, a question's as posted nowhere (wakeBatchQuestionCutNote).
-func cutBatchText(text string, n int, question bool) string {
+func cutBatchText(text string, n int, question, windowCut bool) string {
 	text = breakBacktickRuns(strings.TrimSpace(text), wakeFenceMax-1)
 	share := batchShare(n)
-	if len(text) <= share {
+	if len(text) <= share && !windowCut {
 		return text
 	}
 	note := fmt.Sprintf(wakeBatchCutNote, n)
@@ -158,7 +158,7 @@ func batchWakeText(ask string, kids []TaskRef, audience wakeAudience, cards, may
 		// Scrubbed again, uncounted: an end a gateway from before #9807
 		// recorded holds its text raw. One this gateway recorded was
 		// scrubbed before its cut, and a second pass changes nothing.
-		body := answerscrub.ScrubInline(end.Text)
+		body := gatewayScrub(end.Text)
 		if strings.TrimSpace(body) == "" {
 			body = wakeBatchNoText
 		}
@@ -220,14 +220,14 @@ func (g *Gateway) batchChildEnded(ctx context.Context, rec *SessionRecord, child
 		return
 	}
 	// The child's words reach the session's model in the batch's wake, so
-	// they're scrubbed first, as a single child's wake is (#9807).
-	text, scrubbed := scrubWakePiece(end.Text)
+	// they're scrubbed first, over its share of the wake, as a single
+	// child's wake is (#9807).
+	n := max(parent.BatchSize, len(parent.Children))
+	text, scrubbed, windowCut := scrubWindow(strings.TrimSpace(end.Text), batchShare(n))
 	if scrubbed {
-		log.Warn("child result scrubbed at the gateway: the executor's own scrub let a credential shape through",
-			"profile", child.Addressee, "state", string(end.State), "path", scrubPathFanOut)
-		g.metrics.childResultScrubbed(scrubPathFanOut)
+		g.noteChildScrubbed(scrubPathFanOut, child, child.ParentTaskID, end.State)
 	}
-	end.Text = cutBatchText(text, max(parent.BatchSize, len(parent.Children)), end.State == lib.StateInputRequired)
+	end.Text = cutBatchText(text, n, end.State == lib.StateInputRequired, windowCut)
 	rec.setBatchEnd(child.ID, &end)
 	left := 0
 	if known {

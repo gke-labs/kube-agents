@@ -132,9 +132,11 @@ func TestAFragmentTheWindowsEdgeCutIsNeverRelayed(t *testing.T) {
 }
 
 func TestAnExecutorScrubbedTextPassesTheGatewayUnchanged(t *testing.T) {
-	// The executor's Scrub is a superset of the gateway's ScrubInline, so a
-	// result the executor scrubbed is not changed again in transit: read over
-	// the shared fixture's answer-scope texts.
+	// The executors publish ScrubMarkerBracketRuns(Scrub(text, seen)), and
+	// the gateway's pass is the same two steps, so a result the executor
+	// scrubbed is not changed again in transit: read over the shared
+	// fixture's texts, and over the bracket-glued spelling the second step
+	// exists for.
 	raw, err := os.ReadFile(filepath.Join("..", "..", "tests", "conformance", "fixtures", "credential-shapes.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -150,8 +152,19 @@ func TestAnExecutorScrubbedTextPassesTheGatewayUnchanged(t *testing.T) {
 		t.Fatal(err)
 	}
 	n := 0
+	fixture.Cases = append(fixture.Cases,
+		struct {
+			ID    string   `json:"id"`
+			Text  string   `json:"text"`
+			Scope []string `json:"scope"`
+		}{ID: "bracket-glued-run", Text: "token=v1.[REDACTED]a1B2c3D4e5 f6G7h8J9k0"},
+		struct {
+			ID    string   `json:"id"`
+			Text  string   `json:"text"`
+			Scope []string `json:"scope"`
+		}{ID: "bracket-glued-pair", Text: "token=abc&session=[REDACTED]a1B2c3D4e5"})
 	for _, c := range fixture.Cases {
-		executor := answerscrub.Scrub(c.Text, nil)
+		executor := answerscrub.ScrubMarkerBracketRuns(answerscrub.Scrub(c.Text, nil))
 		if out, scrubbed := childResultText(executor); scrubbed || out != executor {
 			t.Errorf("%s: the gateway changed an executor-scrubbed text:\n got %q\nwant %q", c.ID, out, executor)
 		}
@@ -382,7 +395,9 @@ func TestAPrimedChildsFailureReasonIsScrubbed(t *testing.T) {
 	g := &Gateway{log: slog.New(slog.NewTextHandler(io.Discard, nil))}
 	reason := strings.Repeat("x", primerTurnEndCap-10) + " " + childTestToken
 	failed := &lib.Task{State: lib.StateFailed, FinalMessage: &lib.Message{Parts: []lib.Part{{Kind: "text", Text: reason}}}}
-	got := primerTurnEndWith(failed, func(s string) string { return g.scrubPrimerText(s, primerTurnEndCap, TaskRef{ID: "c"}) })
+	got := primerTurnEndWith(failed, func(s string) string {
+		return g.scrubPrimerText(s, primerTurnEndCap, TaskRef{ID: "c"}, lib.StateFailed)
+	})
 	if strings.Contains(got, "ghp_") {
 		t.Fatalf("failure reason = %q, want no token fragment", got)
 	}
@@ -448,5 +463,67 @@ func TestTheRehydrationPrimerReplaysAFailedChildsReasonScrubbed(t *testing.T) {
 	})
 	if strings.Contains(primer, childTestToken) || !strings.Contains(primer, answerscrub.Redacted) {
 		t.Fatalf("primer = %q, want the failed child's reason masked", primer)
+	}
+}
+
+// TestABracketGluedRunIsMaskedAtTheGateway: a token-shaped run glued onto a
+// marker's "]" in a text no executor scrubbed is masked at the gateway, as
+// the executors' own bracket step masks it.
+func TestABracketGluedRunIsMaskedAtTheGateway(t *testing.T) {
+	out, scrubbed := childResultText("token=v1.[REDACTED]a1B2c3D4e5")
+	if !scrubbed || strings.Contains(out, "a1B2c3D4e5") {
+		t.Fatalf("got %q, want the glued run masked", out)
+	}
+	if piece, changed := scrubWakePiece("token=v1.[REDACTED]a1B2c3D4e5"); !changed || strings.Contains(piece, "a1B2c3D4e5") {
+		t.Fatalf("wake piece %q, want the glued run masked", piece)
+	}
+}
+
+// TestAPrimedChildsLongAnswerKeepsItsTextAndItsCutMark: a clean answer longer
+// than the primer's cap is cut there, every byte before the cut kept, and the
+// cut marked with "…".
+func TestAPrimedChildsLongAnswerKeepsItsTextAndItsCutMark(t *testing.T) {
+	g := &Gateway{log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	text := strings.Repeat("all pods are healthy. ", 2000)
+	got := g.scrubPrimerText(text, primerTaskResultCap, TaskRef{ID: "c"}, lib.StateCompleted)
+	if want := text[:primerTaskResultCap-len("…")] + "…"; got != want {
+		t.Fatalf("got %d bytes ending %q, want the first %d bytes and the mark", len(got), got[max(0, len(got)-20):], primerTaskResultCap-len("…"))
+	}
+}
+
+// TestAWindowCutFanOutEntryNamesTheBatchsCut: an entry the scrub's window cut
+// ends in the batch's own cut note, for a result and for a question, even when
+// the scrub shortened it below its share.
+func TestAWindowCutFanOutEntryNamesTheBatchsCut(t *testing.T) {
+	text := "-----BEGIN RSA PRIVATE KEY-----\n" + strings.Repeat("A", 64<<10)
+	for _, question := range []bool{false, true} {
+		out, _, cut := scrubWindow(text, batchShare(2))
+		if !cut {
+			t.Fatal("the window did not cut the text")
+		}
+		got := cutBatchText(out, 2, question, cut)
+		note := fmt.Sprintf(wakeBatchCutNote, 2)
+		if question {
+			note = fmt.Sprintf(wakeBatchQuestionCutNote, 2)
+		}
+		if !strings.HasSuffix(got, note) || strings.Contains(got, wakeTruncatedNote) {
+			t.Fatalf("question=%v: entry = %q, want it to end in the batch's note", question, got)
+		}
+	}
+}
+
+// TestTheScrubWarningNamesTheSameFieldsOnEveryRoute: the Warn names the child,
+// its profile, the parent, the state and the route, whichever route logs it.
+func TestTheScrubWarningNamesTheSameFieldsOnEveryRoute(t *testing.T) {
+	for _, path := range metricsScrubPaths {
+		var buf lockedBuffer
+		g := &Gateway{log: slog.New(slog.NewTextHandler(&buf, nil))}
+		g.noteChildScrubbed(path, TaskRef{ID: "kid", Addressee: "cluster"}, "mom", lib.StateCompleted)
+		line := buf.String()
+		for _, want := range []string{"child=kid", "profile=cluster", "parent=mom", "state=completed", "path=" + path} {
+			if !strings.Contains(line, want) {
+				t.Errorf("%s: warning %q lacks %q", path, line, want)
+			}
+		}
 	}
 }

@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
-	"github.com/gke-labs/kube-agents/a2a/lib/answerscrub"
 	"github.com/nats-io/nats.go/jetstream"
 )
 
@@ -392,14 +391,14 @@ func (g *Gateway) buildRehydrationPrimer(ctx context.Context, rec *SessionRecord
 				// lands mid-transcript and survives it.
 				text := joinTextParts(art.Parts)
 				if ref.Role == taskRoleChild {
-					text = g.scrubPrimerText(text, primerTaskResultCap, ref)
+					text = g.scrubPrimerText(text, primerTaskResultCap, ref, task.State)
 				}
 				answered = truncateRunes(text, primerTaskResultCap)
 			}
 			ended = primerTurnEnd(task)
 			if ref.Role == taskRoleChild && task.FinalMessage != nil {
 				ended = primerTurnEndWith(task, func(reason string) string {
-					return g.scrubPrimerText(reason, primerTurnEndCap, ref)
+					return g.scrubPrimerText(reason, primerTurnEndCap, ref, task.State)
 				})
 			}
 			// A turn that asked to delegate ended with the hand-off line
@@ -559,24 +558,16 @@ func primerTurnEndWith(task *lib.Task, prepare func(string) string) string {
 }
 
 // scrubPrimerText is a child's words as a re-spawned parent's rehydration
-// primer replays them, before the primer's cut to limit bytes: scrubbed over
-// limit plus childResultScrubMargin, as a wake scrubs them (#9807), so the
-// cut can't split a credential shape the scrub would have masked whole. A
-// text the window cut loses the window's last childResultScrubMargin bytes,
-// so a scrub that shortened it can't pull the window's edge into the part
-// kept. A change logs the Warn and counts on the primer path.
-func (g *Gateway) scrubPrimerText(text string, limit int, child TaskRef) string {
-	window := truncateBytes(text, limit+childResultScrubMargin)
-	out := answerscrub.ScrubInline(window)
-	if out != window {
-		g.log.Warn("child result scrubbed at the gateway: the executor's own scrub let a credential shape through",
-			"child", child.ID, "profile", child.Addressee, "parent", child.ParentTaskID, "path", scrubPathPrimer)
-		g.metrics.childResultScrubbed(scrubPathPrimer)
+// primer replays them, cut to limit bytes: scrubbed over the part of them
+// that can survive the cut (scrubWindow), as a wake scrubs them (#9807), and
+// ending in "…" when cut, as truncateRunes marks the primer's own cuts. A
+// change logs the Warn and counts on the primer route.
+func (g *Gateway) scrubPrimerText(text string, limit int, child TaskRef, state lib.TaskState) string {
+	out, changed, cut := scrubWindow(text, limit)
+	if changed {
+		g.noteChildScrubbed(scrubPathPrimer, child, child.ParentTaskID, state)
 	}
-	if len(window) < len(text) {
-		out = truncateBytes(out, max(0, len(out)-childResultScrubMargin))
-	}
-	return out
+	return capWithNote(out, cut, limit, "…")
 }
 
 // primerTurnEndCap bounds the reason quoted for a turn that didn't finish:
