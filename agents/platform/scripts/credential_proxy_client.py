@@ -772,7 +772,9 @@ def task_mode() -> bool:
 
 # The broker routes a report credential (one naming no target cluster:
 # task_credential.REPORT_TIER) is admitted on, and refused on every other,
-# /v1/exec included (credential_proxy.REPORT_CREDENTIAL_ROUTES). A claims-only
+# /v1/exec included (credential_proxy.REPORT_CREDENTIAL_ROUTES), except the
+# version-control read verbs (report_vcs_read_permits) and the sa-role-watch
+# reads (report_sa_role_watch_permits, SA_ROLE_WATCH_ROUTES). A claims-only
 # credential (#5624) names no target either, and is withheld the same way,
 # except on the schedule tool's route: the broker treats it as no task
 # everywhere, so withholding it changes no answer, and on that route alone it

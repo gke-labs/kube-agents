@@ -1089,6 +1089,16 @@ MUTATIONS: list[Mutation] = [
         "no target to confine it",
     ),
     Mutation(
+        "A3-sa-role-watch-switch-ignored",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if not sa_role_watch_routes_on():\n        return False\n    trigger = getattr(task, \"trigger\", None)\n",
+         "    if False:\n        return False\n    trigger = getattr(task, \"trigger\", None)\n"),
+        "test_A3_the_sa_role_watch_reads_admit_that_scripts_report_credential_alone",
+        "serve the reads whatever the switch says, since the claim is checked "
+        "anyway -- until an install with no admission pin on the helpers "
+        "profile lets a repointed entry carry the grant",
+    ),
+    Mutation(
         "A3-sa-role-watch-any-script",
         "agents/platform/scripts/credential_proxy.py",
         ('    if getattr(trigger, "script", "") != SA_ROLE_WATCH_SCRIPT:\n',

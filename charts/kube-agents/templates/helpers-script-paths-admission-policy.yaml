@@ -33,9 +33,13 @@ helpers_script_paths_policy_envtest_test.go runs rendered copies of this templat
 tests/test_chart_helpers_script_paths_policy.py holds those copies equal to the render and
 the policy to the chart's helpers profile.
 
+Rendered under kube-agents.helpersScriptPinShips, the one guard platform-agent-cr.yaml also
+sets the broker's CREDENTIAL_PROXY_SA_ROLE_WATCH_ROUTES under: the broker serves the
+sa-role-watch routes only where this policy ships.
+
 Requires Kubernetes >= 1.30, where ValidatingAdmissionPolicy reached v1.
 */}}
-{{- if and .Values.admissionPolicy.enabled (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version) }}
+{{- if include "kube-agents.helpersScriptPinShips" . }}
 {{- $images := include "kube-agents.helpersProfileImageRepositories" . | fromJson }}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy

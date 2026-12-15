@@ -91,7 +91,7 @@ These are the places the design doesn't yet say where a job goes, or says someth
 - `feedback-prompt`'s two once-only markers
 - `github-repo-watcher/unreadable-prs.json` and `<PLATFORM_AGENT_HOME>/memory/repo_scan_state.json`
 
-Each needs a home. Direction (2026-11-11): run-over-run state becomes one small KV record per job in the broker store that [`fleet-audit-report-store.md`](fleet-audit-report-store.md) moves behind `/v1/audit-reports` (Track 4a, #5619). A report one job writes for another goes in the same store. How these jobs run is O7.
+Each needs a home. Direction (2026-11-11): run-over-run state becomes one small KV record per job in the broker store that [`fleet-audit-report-store.md`](fleet-audit-report-store.md) moves behind `/v1/audit-reports` (Track 4a, #5619). A report one job writes for another goes in the same store. `sa-role-watch`'s script mode (#5622) keeps its ledger there: one write-once state record per run (`state-<task id>`) in the audit-report store, found through the stream's `latest`. How these jobs run is O7.
 
 **O3. Session KV reads.** `findings-morning-nudge`, `upgrade-readiness-weekly-review` and the weekly brief reach the findings queue on Session KV at `127.0.0.1:8699`, which only works inside the agent pod. `eod-event-watcher-daily-report` and `github-repo-watcher` (`memory_proposals` reading `post_merge_records`) open Session KV's SQLite file directly. A `CronJob` needs a network route to the findings queue and the intercepted-events ledger, or those stores need to move. Direction (2026-11-11): broker verbs front the findings queue and a read-only events-ledger endpoint, scoped by task grant like `/v1/audit-reports`. No job opens `session_kv.db` directly. Detail in Track 4a (#5619). Today mode doesn't change.
 

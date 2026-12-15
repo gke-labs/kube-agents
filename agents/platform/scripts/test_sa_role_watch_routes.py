@@ -38,6 +38,18 @@ from test_sa_role_watch import (
 )
 
 PROFILES_NAMESPACE = NAMESPACE + "-profiles"
+_SWITCH = mock.patch.dict(os.environ, {cp.SA_ROLE_WATCH_ROUTES_ENV: cp.SA_ROLE_WATCH_ROUTES_ON})
+
+
+def setUpModule():
+    # The routes answer only with the broker's switch on; the tests that hold
+    # the switch itself turn it off inside.
+    _SWITCH.start()
+
+
+def tearDownModule():
+    _SWITCH.stop()
+
 POOL_GSA = "pool-a@team-proj.iam.gserviceaccount.com"
 HELPER_GSA = "litellm@mgmt-proj.iam.gserviceaccount.com"
 PROFILE_GSA = "profile-worker@mgmt-proj.iam.gserviceaccount.com"
@@ -78,7 +90,7 @@ class FakeExecutor:
         self.timed_out = timed_out
         self.truncated = truncated
 
-    def execute_helper_read(self, argv, bound):
+    def execute_helper_read(self, argv, bound, caller=None):
         self.calls.append((list(argv), bound))
         r = self.sandbox(argv, timeout=bound)
         return cp.ExecutionResult(
@@ -269,6 +281,115 @@ class RoutesAndGate(unittest.TestCase):
                         self.assertEqual({}, client.task_credential_headers(path))
 
 
+class TheRoutesSwitch(unittest.TestCase):
+    """The routes answer only while CREDENTIAL_PROXY_SA_ROLE_WATCH_ROUTES is "1"."""
+
+    def test_off_refuses_every_route_with_a_valid_claim(self):
+        sandbox = FakeSandbox(agents=[agent_with_harness()], policies={MANAGEMENT: read_only_policy()})
+        for value in (None, "", "0", "true", "yes", " 1", "1 "):
+            env = {k: v for k, v in os.environ.items() if k != cp.SA_ROLE_WATCH_ROUTES_ENV}
+            if value is not None:
+                env[cp.SA_ROLE_WATCH_ROUTES_ENV] = value
+            with mock.patch.dict(os.environ, env, clear=True):
+                for path in (PLATFORM_AGENT, SERVICE_ACCOUNTS, f"{IAM_POLICY}?project={MANAGEMENT}"):
+                    with self.subTest(value=value, path=path):
+                        executor = FakeExecutor(sandbox)
+                        self.assertFalse(cp.report_sa_role_watch_permits(tick(), "GET", path))
+                        admitted, replies = admit(tick(), "GET", path)
+                        self.assertFalse(admitted)
+                        self.assertEqual(cp.RULE_REPORT_CREDENTIAL_ROUTE, replies[0][1]["rule"])
+                        status, body = serve(tick(), "GET", path, executor)
+                        self.assertEqual((403, cp.RULE_SA_ROLE_WATCH_ROUTE), (status, body.get("rule")))
+                        self.assertEqual([], executor.calls)
+
+    def test_on_serves_a_valid_claim(self):
+        sandbox = FakeSandbox(agents=[agent_with_harness()], policies={MANAGEMENT: read_only_policy()})
+        with mock.patch.dict(os.environ, {cp.SA_ROLE_WATCH_ROUTES_ENV: "1"}):
+            for path in (PLATFORM_AGENT, SERVICE_ACCOUNTS, f"{IAM_POLICY}?project={MANAGEMENT}"):
+                with self.subTest(path=path):
+                    self.assertTrue(admit(tick(), "GET", path)[0])
+                    status, body = serve(tick(), "GET", path, FakeExecutor(sandbox))
+                    self.assertEqual(200, status, body)
+
+
+class TheBrokersReadPath(unittest.TestCase):
+    """CommandExecutor.execute_helper_read itself, with _execute recorded."""
+
+    def executor(self, ambient=None):
+        ex = cp.CommandExecutor.__new__(cp.CommandExecutor)
+        ex.executables = {"kubectl": "/usr/local/bin/kubectl", "gcloud": "/usr/bin/gcloud", "gh": "/usr/bin/gh", "sh": "/bin/sh", "git": "/usr/bin/git"}
+        ex.refused: list = []
+        ex.ran: list = []
+        ex._ambient_target = lambda: ambient
+        ex._refuse_excluded = lambda target: ex.refused.append(target)
+
+        def execute(command, *args, **kwargs):
+            ex.ran.append((command, args, kwargs))
+            return cp.ExecutionResult(exit_code=0, stdout="{}", stderr="", duration_ms=1, truncated=False, timed_out=False)
+
+        ex._execute = execute
+        return ex
+
+    def test_only_kubectl_and_gcloud_run(self):
+        ex = self.executor()
+        for argv in (["gh", "api", "user"], ["sh", "-c", "id"], ["git", "status"], ["/usr/local/bin/kubectl", "get", "pods"], []):
+            with self.subTest(argv=argv), self.assertRaises(ValueError):
+                ex.execute_helper_read(argv, 5)
+        self.assertEqual([], ex.ran)
+        self.assertEqual(frozenset({"gcloud", "kubectl"}), cp.SA_ROLE_WATCH_EXECUTABLES)
+
+    def test_kubectl_is_held_to_the_exclusions_and_bounded(self):
+        ambient = cp.task_confinement.ClusterTarget(project="mgmt-proj", location="us-central1", cluster="mgmt")
+        ex = self.executor(ambient)
+        caller = object()
+        ex.execute_helper_read(["kubectl", "get", "serviceaccounts", "-n", NAMESPACE, "-o", "json"], 7, caller=caller)
+        self.assertEqual([ambient], ex.refused)
+        (command, args, kwargs), = ex.ran
+        self.assertEqual(
+            ["/usr/local/bin/kubectl", f"--request-timeout={cp.DEFAULT_KUBECTL_REQUEST_TIMEOUT}", "get", "serviceaccounts", "-n", NAMESPACE, "-o", "json"],
+            command,
+        )
+        # The base kubeconfig: no kubeconfig of a pool member or of the caller's.
+        self.assertEqual((), args)
+        self.assertEqual({"timeout_seconds": 7, "caller": caller}, kwargs)
+
+    def test_an_excluded_ambient_cluster_stops_the_read(self):
+        ambient = cp.task_confinement.ClusterTarget(project="mgmt-proj", location="us-central1", cluster="mgmt")
+        ex = self.executor(ambient)
+
+        def refuse(target):
+            raise cp.scope_exclude.ExcludedCluster("scope.excluded-cluster", "excluded")
+
+        ex._refuse_excluded = refuse
+        with self.assertRaises(cp.scope_exclude.ExcludedCluster):
+            ex.execute_helper_read(["kubectl", "get", "platformagents.kubeagents.x-k8s.io", "-n", NAMESPACE, "-o", "json"], 7)
+        self.assertEqual([], ex.ran)
+
+    def test_gcloud_runs_on_its_own_with_the_bound(self):
+        ex = self.executor()
+        ex.execute_helper_read(["gcloud", "projects", "get-iam-policy", MANAGEMENT, "--format=json"], 9)
+        self.assertEqual([(["/usr/bin/gcloud", "projects", "get-iam-policy", MANAGEMENT, "--format=json"], (), {"timeout_seconds": 9, "caller": None})], ex.ran)
+
+    def test_the_route_passes_its_connection_and_derives_once(self):
+        sandbox = FakeSandbox(agents=[agent_with_harness()], policies={MANAGEMENT: read_only_policy()})
+        seen: list = []
+
+        class Recording(FakeExecutor):
+            def execute_helper_read(self, argv, bound, caller=None):
+                seen.append((argv[:3], caller))
+                return super().execute_helper_read(argv, bound, caller)
+
+        handler, replies = handler_for(tick(), "GET", f"{IAM_POLICY}?project={MANAGEMENT}", Recording(sandbox))
+        handler.connection = connection = object()
+        with mock.patch.dict(os.environ, {cp.PLATFORM_NAMESPACE_ENV: NAMESPACE}):
+            handler._handle_sa_role_watch()
+        self.assertEqual(200, replies[0][0], replies)
+        self.assertTrue(seen and all(c is connection for _, c in seen))
+        reads = [tuple(a) for a, _ in seen]
+        self.assertEqual(1, reads.count(("kubectl", "get", "platformagents.kubeagents.x-k8s.io")), reads)
+        self.assertEqual(1, sum(1 for a in reads if a[0] == "gcloud"), reads)
+
+
 class Answers(unittest.TestCase):
     def test_the_platform_agent_field_allowlist(self):
         wi = "iam.gke.io/gcp-service-account"
@@ -432,6 +553,16 @@ class Answers(unittest.TestCase):
             body,
         )
 
+    def test_a_member_named_like_a_public_one_drops(self):
+        policy = {"bindings": [{"role": "roles/owner", "members": [
+            "allUsersX", "allauth", "allUsers:x", "group:allUsers", "allAuthenticatedUsers2", "ALLUSERS",
+        ]}]}
+        sandbox = FakeSandbox(agents=[agent_with_harness()], policies={MANAGEMENT: policy})
+        status, body = serve(tick(), "GET", f"{IAM_POLICY}?project={MANAGEMENT}", FakeExecutor(sandbox))
+        self.assertEqual(200, status, body)
+        self.assertEqual({"bindings": [{"role": "roles/owner", "members": ["ALLUSERS"]}]}, body)
+        self.assertEqual(frozenset({"allusers", "allauthenticatedusers"}), cp.SA_ROLE_WATCH_PUBLIC_MEMBERS)
+
     def test_a_failed_read_is_a_plain_error(self):
         leak = "token ya29.leaked-from-stderr"
         for name, executor, want in (
@@ -451,7 +582,7 @@ class Answers(unittest.TestCase):
         class Raises:
             calls: list = []
 
-            def execute_helper_read(self, argv, bound):
+            def execute_helper_read(self, argv, bound, caller=None):
                 raise RuntimeError("kubectl said: " + leak)
 
         status, body = serve(tick(), "GET", PLATFORM_AGENT, Raises())

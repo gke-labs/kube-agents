@@ -38,6 +38,7 @@ CI_ENV = "CI"
 NO_HELM_ON_CI = "helm is not on PATH but CI is set: the policy would pass unread on a runner. Install helm rather than skipping."
 UPDATE_ENV = "UPDATE_HELPERS_POLICY_TESTDATA"
 POLICY = "kube-agents-helpers-script-paths"
+SWITCH = "CREDENTIAL_PROXY_SA_ROLE_WATCH_ROUTES"
 TEMPLATE = "templates/helpers-script-paths-admission-policy.yaml"
 TESTDATA = REPO_ROOT / "k8s-operator" / "internal" / "controller" / "testdata"
 SCRIPT_PATH = "/opt/kube-agents/scripts/helpers/sa_role_watch.py"
@@ -140,6 +141,57 @@ class TheHelpersScriptPathsPolicy(unittest.TestCase):
                     path.write_text(text, encoding="utf-8")
                 self.assertEqual(text, path.read_text(encoding="utf-8"), f"{path} is not the chart's render; rerun with {UPDATE_ENV}=1")
                 self.assertEqual(2, len([d for d in yaml.safe_load_all(text) if d]))
+
+    def render(self, *sets: str, kube: str | None = None) -> subprocess.CompletedProcess:
+        args = [HELM, "template", "t", str(REPO_ROOT / CHART)]
+        if kube:
+            args += ["--kube-version", kube]
+        for value in (*CHART_SETS, *sets):
+            args += ["--set", value]
+        return subprocess.run(args, capture_output=True, text=True)
+
+    def test_the_broker_switch_and_the_policy_render_together(self) -> None:
+        """The broker's sa-role-watch switch is set on the PlatformAgent exactly
+        where the policy renders: one guard (kube-agents.helpersScriptPinShips)."""
+        for sets, kube, ships in (
+            ((), None, True),
+            (("admissionPolicy.enabled=false",), None, False),
+            ((), "1.29.0", False),
+            ((), "1.30.0", True),
+            (("admissionPolicy.enabled=false",), "1.30.0", False),
+            (("profiles.helpers.enabled=true",), "1.29.0", False),
+        ):
+            with self.subTest(sets=sets, kube=kube):
+                out = self.render(*sets, kube=kube)
+                self.assertEqual(0, out.returncode, out.stderr)
+                docs = [d for d in yaml.safe_load_all(out.stdout) if isinstance(d, dict)]
+                agent = [d for d in docs if d.get("kind") == "PlatformAgent"]
+                self.assertEqual(1, len(agent))
+                env = [e for e in (agent[0]["spec"].get("deployment") or {}).get("env") or [] if e["name"] == SWITCH]
+                policy = named(docs, "ValidatingAdmissionPolicy", POLICY) + named(docs, "ValidatingAdmissionPolicyBinding", POLICY)
+                self.assertEqual([{"name": SWITCH, "value": "1"}] if ships else [], env)
+                self.assertEqual(2 if ships else 0, len(policy))
+
+    def test_deployment_env_cannot_set_the_switch(self) -> None:
+        for entry in (
+            (f"platformAgent.deployment.env[0].name={SWITCH}", "platformAgent.deployment.env[0].value=1"),
+            (f"platformAgent.deployment.env[0].name={SWITCH}", "platformAgent.deployment.env[0].value=0"),
+        ):
+            for policy_on in ("true", "false"):
+                with self.subTest(entry=entry, policy_on=policy_on):
+                    out = self.render(*entry, f"admissionPolicy.enabled={policy_on}")
+                    self.assertNotEqual(0, out.returncode)
+                    self.assertIn(f"platformAgent.deployment.env sets {SWITCH}", out.stderr)
+
+    def test_the_guard_is_one_define(self) -> None:
+        templates = REPO_ROOT / CHART / "templates"
+        callers = sorted(
+            f.name for f in templates.iterdir() if f.is_file() and 'include "kube-agents.helpersScriptPinShips"' in f.read_text()
+        )
+        self.assertEqual(["helpers-script-paths-admission-policy.yaml", "platform-agent-cr.yaml"], callers)
+        setters = sorted(f.name for f in templates.iterdir() if f.is_file() and f'"{SWITCH}"' in f.read_text())
+        self.assertEqual(["platform-agent-cr.yaml"], setters)
+        self.assertNotIn("admissionPolicy.enabled", (templates / "helpers-script-paths-admission-policy.yaml").read_text().split("*/}}", 1)[1])
 
     def test_the_admission_gate_turns_it_off(self) -> None:
         docs = rendered_chart(("admissionPolicy.enabled=false",))

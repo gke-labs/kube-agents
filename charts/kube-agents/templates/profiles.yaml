@@ -327,8 +327,8 @@ tests/test_optional_profiles.py holds the defaults here equal to values.yaml's. 
   {{- /* The helper scripts, each where a2a/Dockerfile.worker puts it. Not a
   value: the credential broker gives a run of sa-role-watch on this profile
   reads of its own, and the kube-agents-helpers-script-paths admission policy
-  refuses that entry at any other path, scriptsOnly other than true, and an
-  image outside the repositories rendered here. */}}
+  refuses that entry at any other path, scriptsOnly other than true, any
+  spec.tools, and an image outside the repositories rendered here. */}}
   scripts:
     - name: sa-role-watch
       path: /opt/kube-agents/scripts/helpers/sa_role_watch.py

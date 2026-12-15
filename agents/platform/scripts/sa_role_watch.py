@@ -78,15 +78,18 @@ sandbox, and its task's report credential names no target, so it reads through
 three broker routes made for it (``credential_proxy_client.SA_ROLE_WATCH_*``):
 the PlatformAgent and the two namespaces' ServiceAccounts, each cut to the
 fields this script reads, and one project's policy, cut to the bindings of the
-accounts the broker derives itself with this module's own functions. The
+accounts the broker derives itself with this module's own functions and of
+``allUsers`` and ``allAuthenticatedUsers``, with a binding's condition reduced
+to a marker that one is there. The
 broker serves only the projects that derivation names. It checks the
 management project (``KA_PARAM_MANAGEMENT_PROJECT``) alone, with no fleet scope.
 ``KA_PARAM_NAMESPACE`` names the namespace and ``KA_PARAM_DRY_RUN`` keeps the
 ledger unwritten. The ledger is the audit-report store's state record of the
 run (``state-<task id>``, written once), found through the stream's ``latest``
-as the fleet-audit scripts find theirs (``report_status.current_run_record``),
-or the one-time seed (``state-seed``) in this file's ledger format before any
-run has written one. The run writes its state record, then its ring entry and
+as the fleet-audit scripts find theirs (``report_status.current_run_record``):
+failing every published run, a ``state-seed`` record if one exists (none is
+written yet), in this file's ledger format; runs that published with neither
+fail the run. The run writes its state record, then its ring entry and
 ``latest``, and only then prints, so a retried run that finds its record
 already written posts nothing. A run with nothing to say prints ``[SILENT]``.
 """
@@ -971,7 +974,8 @@ PARAM_MANAGEMENT_PROJECT_ENV = "KA_PARAM_MANAGEMENT_PROJECT"
 PARAM_NAMESPACE_ENV = "KA_PARAM_NAMESPACE"
 PARAM_DRY_RUN_ENV = "KA_PARAM_DRY_RUN"
 #: What a run with nothing to say prints: the gateway posts an empty result,
-#: and leaves this one unposted (a2a/gateway/scheduled_reports.go).
+#: and leaves this one unposted when the schedule is silent-when-clean
+#: (a2a/gateway/scheduled_reports.go).
 SILENT_MARKER = "[SILENT]"
 #: A project id, plain, domain-scoped or a number: what the broker's policy
 #: route takes (credential_proxy.SA_ROLE_WATCH_PROJECT_RE).

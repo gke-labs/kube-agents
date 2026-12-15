@@ -64,6 +64,11 @@ imagePullSecrets:
 {{- end -}}
 {{- end }}
 
+{{/* doc: docs/helpers.md#kube-agentshelpersscriptpinships */}}
+{{- define "kube-agents.helpersScriptPinShips" -}}
+{{- if and .Values.admissionPolicy.enabled (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version) -}}true{{- end -}}
+{{- end }}
+
 {{/* doc: docs/helpers.md#kube-agentsthirdpartyimage */}}
 {{- define "kube-agents.thirdPartyImage" -}}
 {{- $registry := include "kube-agents.thirdPartyImageRegistry" .root -}}

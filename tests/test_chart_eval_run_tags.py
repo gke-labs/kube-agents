@@ -29,6 +29,10 @@ _REQUIRED = [
     "--set", "platformAgent.harness.location=us-central1",
     "--set", "platformAgent.harness.projectId=ci-project",
     "--set", "platformAgent.deployment.incidentWorkloadDedupSeconds=null",
+    # The helpers profile's broker switch (CREDENTIAL_PROXY_SA_ROLE_WATCH_ROUTES)
+    # is an entry of its own while admission policies are on; off so these
+    # renders show this file's entries alone.
+    "--set", "admissionPolicy.enabled=false",
 ]
 _NAME = "KUBEAGENTS_EVAL_RUN_TAGS"
 _VALUE_FROM = {"secretKeyRef": {"name": "eval-flags", "key": "tags"}}

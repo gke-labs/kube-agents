@@ -3315,9 +3315,14 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # sa-role-watch reads, but only for a built-in run whose script claim
         # is sa-role-watch, on the helpers profile, by GET on a route matched
         # whole. Driven through _admit_task with a gate that admits a stand-in,
-        # and through the route itself, which refuses every other caller.
+        # and through the route itself, which refuses every other caller. The
+        # routes answer only while the broker's switch is on: the chart sets
+        # it where the helpers profile's admission pin ships.
         cp = h.credential_proxy
         principal = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_PROFILE, pod="p", pod_uid="u")
+        switch = mock.patch.dict("os.environ", {cp.SA_ROLE_WATCH_ROUTES_ENV: cp.SA_ROLE_WATCH_ROUTES_ON})
+        switch.start()
+        self.addCleanup(switch.stop)
 
         def tick(**over):
             trigger = dict(name="schedule/sa-role-watch", origin="builtin", stream="sa-role-watch", script="sa-role-watch")
@@ -3353,6 +3358,13 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             with self.subTest(admitted=path):
                 admitted, replies = admit(tick(), method, path)
                 self.assertTrue(admitted, replies)
+        for off in ("", "0", "true", " 1"):
+            with mock.patch.dict("os.environ", {cp.SA_ROLE_WATCH_ROUTES_ENV: off}):
+                for method, path in reads:
+                    with self.subTest(switch=off, refused=path):
+                        admitted, replies = admit(tick(), method, path)
+                        self.assertFalse(admitted)
+                        self.assertEqual(cp.RULE_REPORT_CREDENTIAL_ROUTE, replies[0][1]["rule"])
         refused_paths = [
             ("POST", cp.SA_ROLE_WATCH_PLATFORM_AGENT_ROUTE),
             ("GET", cp.SA_ROLE_WATCH_PLATFORM_AGENT_ROUTE + "/"),
@@ -3393,7 +3405,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         ran: list = []
 
         class Executor:
-            def execute_helper_read(self, argv, bound):
+            def execute_helper_read(self, argv, bound, caller=None):
                 ran.append(argv)
                 if argv[2] == "serviceaccount":
                     body = listed["kubeagents-system"]["items"][0]

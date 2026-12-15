@@ -188,7 +188,12 @@ class WorkerHelperScriptsTest(unittest.TestCase):
 
     def test_a_python3_ahead_on_path_runs_the_env_line_and_not_the_images(self):
         """The control for the run below: with the source's env line, a python3
-        ahead on PATH is what runs; with the image's line, it is not."""
+        ahead on PATH is what runs; with the image's line, it is not.
+
+        The planted directory stands in for the PATH prefix the operator renders
+        for a profile pod (agentprofile_pool.go: rendered.PathPrefix, then
+        /opt/credential-proxy/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin),
+        which a script run inherits."""
         for interpreter, shadowed in ((SOURCE_SHEBANG, True), (IMAGE_SHEBANG, False)):
             with self.subTest(interpreter=interpreter), tempfile.TemporaryDirectory() as tmp:
                 d = image_layout(tmp, interpreter)

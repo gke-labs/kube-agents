@@ -80,6 +80,16 @@ NAMESPACE_PACKAGES = frozenset({"google.cloud"})
 # Imported inside a try/except in gitops_workspace.py, for the agent pod, where
 # Hermes is; the broker takes the fallback. Not a requirement of this image.
 GUARDED_ABSENT_IMPORTS = frozenset({"hermes_cli.kanban_db"})
+# Imports the walk does not follow, keyed by the importing file: function-level
+# imports on paths the broker never takes. The broker imports sa_role_watch for
+# its derivation alone (credential_proxy._sa_role_watch_module, which calls
+# read_platform_agent and management_watch). Its fleet-scope path imports
+# fleet_scope_targets, which the agent pod runs, and its script mode imports
+# report_status, which a2a/Dockerfile.worker ships beside it in the worker image.
+UNTAKEN_IMPORTS = frozenset({
+    ("fleet_scope_targets", "agents/platform/scripts/sa_role_watch.py"),
+    ("report_status", "agents/platform/scripts/sa_role_watch.py"),
+})
 
 # A pinned requirement: the name, then the version. pip-compile, which Dependabot
 # recompiles the lock with, writes the extras a package was resolved with between
@@ -193,6 +203,8 @@ def _third_party_imports() -> dict[str, str]:
             for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
                 for module in _imported_modules(node):
                     top = module.split(".")[0]
+                    if (top, path.relative_to(REPO_ROOT).as_posix()) in UNTAKEN_IMPORTS:
+                        continue
                     if top in local:
                         queue.append(top)
                     elif top not in sys.stdlib_module_names:
@@ -266,6 +278,36 @@ class ImageIsNotBuiltOnHermesTest(unittest.TestCase):
         script = START_SERVICES.read_text(encoding="utf-8")
         self.assertNotIn(f"PROXY_PYTHON:-{HERMES_VENV_PYTHON}", script)
         self.assertIn('PROXY_PYTHON="${PROXY_PYTHON:-/usr/local/bin/python3}"', script)
+
+
+class UntakenImportsTest(unittest.TestCase):
+    def test_each_untaken_import_is_function_level_in_its_file(self) -> None:
+        # A module-level import would run whenever the broker imports the
+        # file, so it can't be left out of the walk.
+        for module, rel in sorted(UNTAKEN_IMPORTS):
+            with self.subTest(module=module, file=rel):
+                tree = ast.parse((REPO_ROOT / rel).read_text(encoding="utf-8"))
+                top_level = {m.split(".")[0] for node in tree.body for m in _imported_modules(node)}
+                anywhere = {m.split(".")[0] for node in ast.walk(tree) for m in _imported_modules(node)}
+                self.assertIn(module, anywhere)
+                self.assertNotIn(module, top_level)
+
+    def test_the_broker_derivation_takes_no_untaken_path(self) -> None:
+        source = (REPO_ROOT / "agents/platform/scripts/sa_role_watch.py").read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        functions = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+        # What the broker calls, and every function of the file they call in turn.
+        todo, reached = ["read_platform_agent", "management_watch"], set()
+        while todo:
+            name = todo.pop()
+            if name in reached or name not in functions:
+                continue
+            reached.add(name)
+            todo += [c.func.id for c in ast.walk(functions[name]) if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)]
+        for name in sorted(reached):
+            imported = {m.split(".")[0] for node in ast.walk(functions[name]) for m in _imported_modules(node)}
+            with self.subTest(function=name):
+                self.assertFalse(imported & {m for m, _ in UNTAKEN_IMPORTS})
 
 
 class RequirementsCoverTheImportsTest(unittest.TestCase):

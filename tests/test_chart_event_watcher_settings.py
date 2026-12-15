@@ -35,6 +35,10 @@ _REQUIRED = [
     # The fold window defaults to an entry of its own; nulled so these renders
     # show the watcher settings alone.
     "--set", "platformAgent.deployment.incidentWorkloadDedupSeconds=null",
+    # The helpers profile's broker switch (CREDENTIAL_PROXY_SA_ROLE_WATCH_ROUTES)
+    # is an entry of its own while admission policies are on; off so these
+    # renders show this file's entries alone.
+    "--set", "admissionPolicy.enabled=false",
 ]
 _VALUE_FROM = {"configMapKeyRef": {"name": "watcher", "key": "span"}}
 # Each key, the variable it becomes, and a value of its kind that is not the default.

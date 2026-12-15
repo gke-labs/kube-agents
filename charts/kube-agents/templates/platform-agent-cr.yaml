@@ -778,6 +778,21 @@ spec:
     {{- $redaction := (.Values.litellm | default dict).redaction | default dict }}
     {{- /* On unless set false (#8467); hasKey, as in litellm.yaml. */}}
     {{- $diskRedaction := and .Values.litellm .Values.litellm.enabled (ternary $redaction.enabled true (hasKey $redaction "enabled")) }}
+    {{- /*
+      CREDENTIAL_PROXY_SA_ROLE_WATCH_ROUTES=1 turns on the broker's sa-role-watch
+      routes (#5622), which trust the helpers profile's script entry. It is set
+      under kube-agents.helpersScriptPinShips, the guard the
+      kube-agents-helpers-script-paths admission policy renders under, so the
+      routes are on exactly where that policy pins the profile. deployment.env
+      may not name it: the render fails rather than let a value decide it.
+    */}}
+    {{- $saRoleWatchRoutesName := "CREDENTIAL_PROXY_SA_ROLE_WATCH_ROUTES" }}
+    {{- if hasKey $userEnvNames $saRoleWatchRoutesName }}
+    {{- fail (printf "platformAgent.deployment.env sets %s. The chart sets it itself, where the kube-agents-helpers-script-paths admission policy ships (admissionPolicy.enabled, Kubernetes >= 1.30). Remove the entry." $saRoleWatchRoutesName) }}
+    {{- end }}
+    {{- if include "kube-agents.helpersScriptPinShips" . }}
+    {{- $env = append $env (dict "name" $saRoleWatchRoutesName "value" "1") }}
+    {{- end }}
     {{- with concat $env $userEnv }}
     env:
       {{- /*
