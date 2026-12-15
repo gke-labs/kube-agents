@@ -818,6 +818,12 @@ type PlatformAgentReconciler struct {
 	// undersized and cleared when the CR is deleted.
 	dataVolumeUndersizedWarned sync.Map
 
+	// foreignFieldMemory holds, per CR, which foreign pod-template fields
+	// reportForeignTemplateFields has written an Event for while they stay.
+	// Keyed by the CR's ObjectKey, value *foreignFieldMemory; cleared when the
+	// CR is deleted.
+	foreignFieldMemory sync.Map
+
 	// gatewayLeaseSeen records each A2A gateway Lease this process has seen
 	// exist, and gatewayLeaseGoneAt when it first saw a seen one missing:
 	// a deletion's recreate is held back from then (ensureA2AGatewayLease).
@@ -1275,6 +1281,9 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// The pass's profile-namespace failures, for the ProfileNamespaceReady
 	// condition the status writers set (profile_namespace_condition.go).
 	ctx = withProfileNamespaceFailures(ctx)
+	// The pass's foreign pod-template fields, for the ForeignPodTemplateFields
+	// condition the status writers set (foreign_template_fields.go).
+	ctx = withForeignTemplateFields(ctx)
 	// A bus migration's Jobs and pods are not watched, so while one runs
 	// every return polls it (busMigrationRequeue), whichever branch it takes;
 	// a clean requeue and an error keep their own retry.
@@ -2393,6 +2402,7 @@ func (r *PlatformAgentReconciler) handleDeletion(ctx context.Context, agent *age
 		r.replicasLimitedLogged.Delete(client.ObjectKeyFromObject(agent))
 		r.forgetDataVolumeExpansion(agent)
 		r.forgetA2AGatewayLease(agent)
+		r.forgetForeignTemplateFields(agent)
 		controllerutil.RemoveFinalizer(agent, platformAgentFinalizer)
 		if err := r.Update(ctx, agent); err != nil {
 			return ctrl.Result{}, err
@@ -2407,9 +2417,19 @@ func (r *PlatformAgentReconciler) handleDeletion(ctx context.Context, agent *age
 // resource cannot reach the cluster unlabelled. Owner references are still set
 // by the caller: the cluster-scoped RBAC objects deliberately have none,
 // because a namespaced owner cannot own a cluster-scoped resource.
+//
+// A Deployment then has the pod-template fields another manager added
+// reported (reportForeignTemplateFields): the apply takes back what the
+// render sets but leaves what another manager added.
 func (r *PlatformAgentReconciler) applyManaged(ctx context.Context, agent *agentv1alpha1.PlatformAgent, obj client.Object) error {
 	withCommonLabels(obj, agent)
-	return r.Patch(ctx, obj, client.Apply, client.ForceOwnership, client.FieldOwner(fieldOwner))
+	if err := r.Patch(ctx, obj, client.Apply, client.ForceOwnership, client.FieldOwner(fieldOwner)); err != nil {
+		return err
+	}
+	if dep, ok := obj.(*appsv1.Deployment); ok {
+		r.reportForeignTemplateFields(ctx, agent, dep)
+	}
+	return nil
 }
 
 func (r *PlatformAgentReconciler) reconcileServiceAccount(ctx context.Context, agent *agentv1alpha1.PlatformAgent) error {
@@ -6004,6 +6024,12 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	// A full pass: no failure means a clean one, so the condition goes.
 	profileNamespaceMsg := profileNamespaceFailuresFrom(ctx).message()
 	profileNamespaceUnchanged := profileNamespaceConditionCurrent(agent, profileNamespaceMsg, true)
+	// Foreign pod-template fields, on the same terms: what this pass found,
+	// cleared by a full pass that found none. A Deployment the pass didn't
+	// apply is looked at again first, so its fields aren't cleared unseen.
+	r.recheckUnappliedForeignTemplateFields(ctx, agent)
+	foreignFieldsMsg := foreignTemplateFieldsFrom(ctx).message()
+	foreignFieldsUnchanged := foreignTemplateFieldsConditionCurrent(agent, foreignFieldsMsg, true)
 
 	// The replica cap, the same class: present while the spec asks for more
 	// gateway replicas than the render runs, absent otherwise, and compared on
@@ -6147,6 +6173,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 		hostPathDroppedUnchanged &&
 		containersDroppedUnchanged &&
 		profileNamespaceUnchanged &&
+		foreignFieldsUnchanged &&
 		replicasLimitedUnchanged &&
 		execReadyUnchanged &&
 		a2aGatewayUnchanged &&
@@ -6236,6 +6263,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	setHostPathDroppedCondition(agent, hostPathDroppedMsg, now, attachedPluginVols)
 	setContainersDroppedCondition(agent, containersDroppedMsg, now, attachedStaging)
 	setProfileNamespaceCondition(agent, profileNamespaceMsg, true, now)
+	setForeignTemplateFieldsCondition(agent, foreignFieldsMsg, true, now)
 	setReplicasLimitedCondition(agent, replicasLimitedMsg, now)
 	setCredentialProxyExecReadyCondition(agent, execReady, now)
 
@@ -7655,8 +7683,16 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	// A park reached few of the profile-namespace sites, so it writes a
 	// failure it hit and never clears one.
 	profileNamespaceMsg := profileNamespaceFailuresFrom(ctx).message()
+	// Foreign pod-template fields, on the same terms: a park writes what it
+	// found and never clears. A park stops partway, so every Deployment the
+	// pass didn't reach is looked at again first (from the API server, with
+	// its remembered scope): without that, a message holding only the early
+	// Deployments' findings would replace the condition and drop the rest.
+	r.recheckUnappliedForeignTemplateFields(ctx, agent)
+	foreignFieldsMsg := foreignTemplateFieldsFrom(ctx).message()
 	if degradedStatusCurrent(agent, reason, message, rendered, hostPathDroppedMsg, attachedPluginVols, containersDroppedMsg, attachedStaging, replicasLimitedMsg, dataVolumeMsg, dataVolumeKnown, execReady) &&
-		profileNamespaceConditionCurrent(agent, profileNamespaceMsg, false) {
+		profileNamespaceConditionCurrent(agent, profileNamespaceMsg, false) &&
+		foreignTemplateFieldsConditionCurrent(agent, foreignFieldsMsg, false) {
 		return nil
 	}
 
@@ -7664,7 +7700,8 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	// check the live object before attempting an Update that would conflict (409).
 	if r.liveAgentSatisfies(ctx, agent, func(live *agentv1alpha1.PlatformAgent) bool {
 		return degradedStatusCurrent(live, reason, message, rendered, hostPathDroppedMsg, attachedPluginVols, containersDroppedMsg, attachedStaging, replicasLimitedMsg, dataVolumeMsg, dataVolumeKnown, execReady) &&
-			profileNamespaceConditionCurrent(live, profileNamespaceMsg, false)
+			profileNamespaceConditionCurrent(live, profileNamespaceMsg, false) &&
+			foreignTemplateFieldsConditionCurrent(live, foreignFieldsMsg, false)
 	}) {
 		return nil
 	}
@@ -7691,6 +7728,7 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	setCredentialProxyExecReadyCondition(agent, execReady, now)
 	setDataVolumeExpansionCondition(agent, dataVolumeMsg, dataVolumeKnown, now)
 	setProfileNamespaceCondition(agent, profileNamespaceMsg, false, now)
+	setForeignTemplateFieldsCondition(agent, foreignFieldsMsg, false, now)
 	// Degraded is updateStatusReady's to rank, and a park returns before it
 	// runs; the poller-owned reasons (BusStreamsPresent / A2ABusStreamsMissing,
 	// SlackConnected / SlackConnectionFailed and A2ABusServersCurrent /
