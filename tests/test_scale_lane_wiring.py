@@ -1213,7 +1213,7 @@ def _generator_reads(text: str) -> list:
 
 
 def _header_columns(header: str) -> list:
-    """A header row's columns, the two a `fake` table has more among them."""
+    """A header row's columns, the four a `fake` table has more among them."""
     for extra, cells in _FAKE_EXTRAS.items():
         header = header.replace(extra, cells)
     return [cell.strip() for cell in header.strip("|").split("|")]
@@ -2064,7 +2064,7 @@ class SaturationWiringTest(unittest.TestCase):
             [column for column in _header_columns(generator_header) if column not in _GENERATOR_COLUMNS + _FAKE_COLUMNS],
             [column for column in _header_columns(kubectl_header) if column not in _KUBECTL_COLUMNS],
         )
-        # A fake sweep's table has two columns more, on every line of the generator's table and on none of the
+        # A fake sweep's table has four columns more, on every line of the generator's table and on none of the
         # CLI's, which the fake upstream cannot serve; each line holds them once, straight before the limit mode.
         generator_lines = (generator_header, rules[0], generator_row, skipped_row)
         kubectl_lines = (kubectl_header, rules[1], kubectl_row)
