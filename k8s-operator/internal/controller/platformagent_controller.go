@@ -1281,6 +1281,9 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// The pass's profile-namespace failures, for the ProfileNamespaceReady
 	// condition the status writers set (profile_namespace_condition.go).
 	ctx = withProfileNamespaceFailures(ctx)
+	// The cluster's other PlatformAgents, for the SinglePlatformAgent
+	// condition the status writers set (platformagent_single.go).
+	ctx = r.withPlatformAgentPeers(ctx, instance)
 	// The pass's foreign pod-template fields, for the ForeignPodTemplateFields
 	// condition the status writers set (foreign_template_fields.go).
 	ctx = withForeignTemplateFields(ctx)
@@ -6030,6 +6033,9 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	r.recheckUnappliedForeignTemplateFields(ctx, agent)
 	foreignFieldsMsg := foreignTemplateFieldsFrom(ctx).message()
 	foreignFieldsUnchanged := foreignTemplateFieldsConditionCurrent(agent, foreignFieldsMsg, true)
+	// The cluster's other PlatformAgents, as this pass read them.
+	peers := platformAgentPeersFrom(ctx)
+	singlePlatformAgentUnchanged := singlePlatformAgentConditionCurrent(agent, peers)
 
 	// The replica cap, the same class: present while the spec asks for more
 	// gateway replicas than the render runs, absent otherwise, and compared on
@@ -6174,6 +6180,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 		containersDroppedUnchanged &&
 		profileNamespaceUnchanged &&
 		foreignFieldsUnchanged &&
+		singlePlatformAgentUnchanged &&
 		replicasLimitedUnchanged &&
 		execReadyUnchanged &&
 		a2aGatewayUnchanged &&
@@ -6263,6 +6270,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	setHostPathDroppedCondition(agent, hostPathDroppedMsg, now, attachedPluginVols)
 	setContainersDroppedCondition(agent, containersDroppedMsg, now, attachedStaging)
 	setProfileNamespaceCondition(agent, profileNamespaceMsg, true, now)
+	setSinglePlatformAgentCondition(agent, peers, now)
 	setForeignTemplateFieldsCondition(agent, foreignFieldsMsg, true, now)
 	setReplicasLimitedCondition(agent, replicasLimitedMsg, now)
 	setCredentialProxyExecReadyCondition(agent, execReady, now)
@@ -7690,9 +7698,11 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	// Deployments' findings would replace the condition and drop the rest.
 	r.recheckUnappliedForeignTemplateFields(ctx, agent)
 	foreignFieldsMsg := foreignTemplateFieldsFrom(ctx).message()
+	peers := platformAgentPeersFrom(ctx)
 	if degradedStatusCurrent(agent, reason, message, rendered, hostPathDroppedMsg, attachedPluginVols, containersDroppedMsg, attachedStaging, replicasLimitedMsg, dataVolumeMsg, dataVolumeKnown, execReady) &&
 		profileNamespaceConditionCurrent(agent, profileNamespaceMsg, false) &&
-		foreignTemplateFieldsConditionCurrent(agent, foreignFieldsMsg, false) {
+		foreignTemplateFieldsConditionCurrent(agent, foreignFieldsMsg, false) &&
+		singlePlatformAgentConditionCurrent(agent, peers) {
 		return nil
 	}
 
@@ -7701,7 +7711,8 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	if r.liveAgentSatisfies(ctx, agent, func(live *agentv1alpha1.PlatformAgent) bool {
 		return degradedStatusCurrent(live, reason, message, rendered, hostPathDroppedMsg, attachedPluginVols, containersDroppedMsg, attachedStaging, replicasLimitedMsg, dataVolumeMsg, dataVolumeKnown, execReady) &&
 			profileNamespaceConditionCurrent(live, profileNamespaceMsg, false) &&
-			foreignTemplateFieldsConditionCurrent(live, foreignFieldsMsg, false)
+			foreignTemplateFieldsConditionCurrent(live, foreignFieldsMsg, false) &&
+			singlePlatformAgentConditionCurrent(live, peers)
 	}) {
 		return nil
 	}
@@ -7729,6 +7740,7 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	setDataVolumeExpansionCondition(agent, dataVolumeMsg, dataVolumeKnown, now)
 	setProfileNamespaceCondition(agent, profileNamespaceMsg, false, now)
 	setForeignTemplateFieldsCondition(agent, foreignFieldsMsg, false, now)
+	setSinglePlatformAgentCondition(agent, peers, now)
 	// Degraded is updateStatusReady's to rank, and a park returns before it
 	// runs; the poller-owned reasons (BusStreamsPresent / A2ABusStreamsMissing,
 	// SlackConnected / SlackConnectionFailed and A2ABusServersCurrent /
@@ -7849,7 +7861,11 @@ func (r *PlatformAgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		// The A2A gateway's Lease, so a deletion is seen and the Lease
 		// recreated (ensureA2AGatewayLease). The cache holds only Leases
 		// carrying a2aGatewayLeaseLabel (ManagerCacheOptions).
-		Owns(&coordinationv1.Lease{}, builder.WithPredicates(a2aGatewayLeaseEvents))
+		Owns(&coordinationv1.Lease{}, builder.WithPredicates(a2aGatewayLeaseEvents)).
+		// Every other PlatformAgent, on a create, a delete or the start of a
+		// deletion, so each rewrites its SinglePlatformAgent condition.
+		Watches(&agentv1alpha1.PlatformAgent{}, handler.EnqueueRequestsFromMapFunc(enqueueOtherPlatformAgents(mgr.GetClient())),
+			builder.WithPredicates(platformAgentPeerEvents))
 
 	enqueueAgentsInNamespace := func(ctx context.Context, namespace string) []reconcile.Request {
 		var list agentv1alpha1.PlatformAgentList

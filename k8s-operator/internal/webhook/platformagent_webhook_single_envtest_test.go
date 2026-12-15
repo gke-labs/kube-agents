@@ -27,6 +27,7 @@ import (
 	"github.com/go-logr/logr"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
@@ -233,4 +234,32 @@ func TestAStoredAgentWithoutAMemoryBlockTakesItsFinalizerEnvtest(t *testing.T) {
 	e.namespaces(stored.Namespace)
 	e.storeWithoutAdmission(probe, "hostPath", stored)
 	e.finalizerAdded(&controller.PlatformAgentReconciler{Client: e.client, APIReader: e.client, Scheme: e.scheme}, stored)
+}
+
+// A second PlatformAgent stored without admission goes on reconciling once
+// it runs: the operator's finalizer add is admitted, and the next pass names
+// the first on SinglePlatformAgent. Before, the finalizer add was refused
+// and every pass ended there with no status.
+func TestASecondStoredAgentReconcilesAndNamesTheFirstEnvtest(t *testing.T) {
+	e := startAdmissionEnvtest(t)
+	first, second, third := envtestAgent("single-first", "first"), envtestAgent("single-second", "second"), envtestAgent("single-third", "third")
+	e.namespaces(first.Namespace, second.Namespace, third.Namespace)
+	e.retry("create the first agent through admission", func() error { return e.client.Create(e.ctx, first) })
+	e.storeWithoutAdmission(third, "only one PlatformAgent", second)
+
+	r := &controller.PlatformAgentReconciler{Client: e.client, APIReader: e.client, Scheme: e.scheme}
+	e.finalizerAdded(r, second)
+	// The next pass parks (no sandbox keypair here) and writes the status.
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(second)}
+	if _, err := r.Reconcile(e.ctx, req); err != nil {
+		t.Fatalf("the next pass: %v", err)
+	}
+	got := &agentv1alpha1.PlatformAgent{}
+	if err := e.client.Get(e.ctx, req.NamespacedName, got); err != nil {
+		t.Fatal(err)
+	}
+	c := apimeta.FindStatusCondition(got.Status.Conditions, "SinglePlatformAgent")
+	if c == nil || c.Status != metav1.ConditionFalse || c.Reason != "OtherPlatformAgents" || !strings.Contains(c.Message, "single-first/first") {
+		t.Fatalf("SinglePlatformAgent %+v, want False OtherPlatformAgents naming single-first/first", c)
+	}
 }

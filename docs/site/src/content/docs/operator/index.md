@@ -132,7 +132,9 @@ Controls that must hold regardless are enforced in the render as well as at admi
 
 Such an entry can be stored when the webhook was off or unreachable, or before a release refused it.
 
-An update that leaves the spec unchanged is then admitted with a warning naming each such entry, so labels, annotations, finalizers and the operator's own writes still go through, and the condition naming the entry still reaches status. Any other refusal still refuses the update, including a second refusal on the same entry, and any change to the spec is checked in full. The spec is compared as the defaulting webhook leaves it, so a stored object that lacks a default still counts as unchanged.
+An update that leaves the spec unchanged is then admitted with a warning naming each such entry, so labels, annotations, finalizers and the operator's own writes still go through, and the condition naming the entry still reaches status. Any other refusal still refuses the update, including a second refusal on the same entry, and any change to the spec is checked in full.
+
+**An update that leaves the spec as it is stored is also admitted while another `PlatformAgent` exists.** One `PlatformAgent` per cluster is supported, and the webhook refuses a second on create and on any change to its spec. An update that leaves a stored agent's spec as it is, such as the operator's finalizer add, a label or an annotation, is admitted with a warning. The agent then reconciles and renders its workloads, and every `PlatformAgent` names the others on its `SinglePlatformAgent` condition. The spec is compared as the defaulting webhook leaves it, so a stored object that lacks a default still counts as unchanged.
 
 **The webhook server listens on port `10250`, not Kubebuilder's usual `9443`.** GKE creates one
 firewall rule from the control plane to the nodes, and it permits only `tcp:443` and `tcp:10250`. The

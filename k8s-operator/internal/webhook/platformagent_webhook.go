@@ -29,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/utils/ptr"
@@ -216,15 +217,23 @@ func (v *PlatformAgentCustomValidator) ValidateUpdate(ctx context.Context, oldOb
 	// an entry the render leaves out of the Pod anyway
 	// (controller.RenderLeavesOut). Refusing it would only keep the finalizer
 	// off, and the reconcile stopped before the render wrote the condition
-	// that names the entry (gke-labs/kube-agents#9279). Any other refusal
-	// still refuses: its entry, or the cluster state it reads, is held at
-	// admission alone. A change to the spec is checked in full.
+	// that names the entry (gke-labs/kube-agents#9279). The one-PlatformAgent-
+	// per-cluster refusal is admitted on the same terms: the operator names
+	// the other agents on the SinglePlatformAgent condition, and refusing
+	// the update would stop the agent's reconcile before it writes that
+	// condition. Any other refusal still refuses: its entry, or the cluster
+	// state it reads, is held at admission alone. A create, and a change to
+	// the spec, are checked in full.
 	var invalid *apierrors.StatusError
 	if !goerrors.As(err, &invalid) || !apierrors.IsInvalid(err) || invalid.ErrStatus.Details == nil {
 		return warnings, err
 	}
 	kept := make([]string, 0, len(invalid.ErrStatus.Details.Causes))
 	for _, cause := range invalid.ErrStatus.Details.Causes {
+		if isOnePlatformAgentPerCluster(cause) {
+			kept = append(kept, fmt.Sprintf(unchangedSpecOtherAgentsFmt, cause.Message))
+			continue
+		}
 		if !controller.RenderLeavesOut(platformAgent, cause.Field) {
 			return warnings, err
 		}
@@ -237,6 +246,25 @@ func (v *PlatformAgentCustomValidator) ValidateUpdate(ctx context.Context, oldOb
 // unchanged spec is admitted with: the field, then the refusal's message.
 const unchangedSpecKeptFmt = "%s: %s. The stored spec already has this entry, and the operator leaves it out of the Pod; " +
 	"this update leaves the spec as it is, so it is admitted, and a change to the spec is refused until it is fixed"
+
+// unchangedSpecOtherAgentsFmt is the warning an update with an unchanged
+// spec is admitted with while another PlatformAgent exists.
+const unchangedSpecOtherAgentsFmt = "%s. This update leaves the spec as it is, so it is admitted; the operator names the other " +
+	"PlatformAgents on the SinglePlatformAgent condition, and a change to the spec is refused while another exists"
+
+// onePlatformAgentPerClusterDetail is the refusal of a second PlatformAgent.
+const onePlatformAgentPerClusterDetail = "only one PlatformAgent is allowed per cluster"
+
+// onePlatformAgentPerCluster is the refusal of a second PlatformAgent.
+func onePlatformAgentPerCluster() *field.Error {
+	return field.Forbidden(field.NewPath(""), onePlatformAgentPerClusterDetail)
+}
+
+// isOnePlatformAgentPerCluster says whether cause is that refusal.
+func isOnePlatformAgentPerCluster(cause metav1.StatusCause) bool {
+	e := onePlatformAgentPerCluster()
+	return cause.Type == metav1.CauseType(e.Type) && cause.Field == e.Field && cause.Message == e.ErrorBody()
+}
 
 // specUnchanged says whether platformAgent's spec is the stored one's, as the
 // defaulter leaves each. The defaulter runs on every update before this
@@ -286,7 +314,7 @@ func (v *PlatformAgentCustomValidator) validatePlatformAgent(ctx context.Context
 				continue
 			}
 			if item.Name != platformAgent.Name || item.Namespace != platformAgent.Namespace {
-				allErrs = append(allErrs, field.Forbidden(field.NewPath(""), "only one PlatformAgent is allowed per cluster"))
+				allErrs = append(allErrs, onePlatformAgentPerCluster())
 				break
 			}
 		}
