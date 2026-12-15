@@ -618,7 +618,7 @@ func cardAnswerText(c kanbanCardRow, act *activityState) string {
 			return out
 		}
 	}
-	title := shortCardClusterOrTitle(titleText(c.Title, runSeen(act)))
+	title := shortCardClusterOrTitle(titleTextScrubbed(c.Title, runSeen(act)))
 	if title == "" {
 		return fmt.Sprintf("Kanban card `%s` finished with status `%s`.", c.ID, st)
 	}

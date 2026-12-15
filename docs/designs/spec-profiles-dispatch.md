@@ -45,7 +45,8 @@ a **harness**, with the model chosen through LiteLLM (`harness.model`). Models g
 LiteLLM only (#2922).
 
 **Harness-agnostic.** Nothing may require one harness's specific functionality. Claude Code
-is the design center. Antigravity is the alternative and has to keep working.
+is the design center. Antigravity is experimental and internal only, off unless its
+existing gates are set.
 
 ### Persona format
 
@@ -65,8 +66,8 @@ mcp.yaml                MCP servers the persona needs, by reference to brokered 
 A thin **adapter** per harness runs at task start, in the worker, and writes that harness's
 own configuration into a **per-task configuration directory outside the task's workspace**, so
 the agent, which can write its working directory, can't change the configuration it runs
-under. Claude Code and Antigravity get the first
-two adapters. An adapter only maps: anything a harness can't express is dropped with a
+under. Antigravity, which is experimental and internal only, has no
+adapter. An adapter only maps: anything a harness can't express is dropped with a
 warning, never a hard failure, so no persona can depend on one harness's feature. Task
 parameters (for example the target cluster) reach the agent as a preamble the dispatcher
 renders into the first message, so the persona stays static and harness-neutral.
@@ -442,7 +443,7 @@ leave open:
   `proxyToken` with no cluster that carries the trigger. The broker admits a report credential to
   the audit-report routes and refuses it on every other route, `/v1/exec` included (#5619). The one exception is the seven
   version-control read verbs, for a schedule the broker's table (`REPORT_VCS_READ_SCHEDULES`) lists on its profile; the table
-  ships empty. The worker sends a report credential only on the audit-report routes and those read verbs, so its other calls
+  ships empty. The worker sends a report credential only on the audit-report routes, on those read verbs and on the three proposal write verbs (`publish`, `proposal-create`, `proposal-update`), which the broker refuses for it today, so its other calls
   go as a task with no `proxyToken`'s do.
   Both verifiers, the broker and the kube-proxy gate also read one more `proxyToken` with no
   cluster, a claims-only credential: `requester` and `interactive`, no permit, trigger or
@@ -472,8 +473,8 @@ leave open:
   session-signing key never verifies a profile worker's, the callout's or the kube-proxy gate's.
   The gateway mints with it, behind `A2A_MINT_RUN_CLAIMS` (off by default), for a person's own
   session turn ([spec-a2a-payloads.md](spec-a2a-payloads.md), "Session turn credential").
-  The [unattended write permit](unattended-write-permit.md) design proposes named version-control
-  routes on both lists for a run that holds its permit; the lists are as stated here until then.
+  The [unattended write permit](unattended-write-permit.md) design names version-control
+  routes on both lists for a run that holds its permit. The worker's list has them already; the broker's list is as stated here until its gate reads the permit.
   Any other task with a trigger and no cluster gets no `proxyToken`, and the dispatcher logs the
   trigger as dropped. The tier must be `unattended` exactly, because that's the only tier a grant
   binds a trigger at. When the submission's

@@ -188,7 +188,8 @@ func (g *driftGuard) check(ctx context.Context, log *slog.Logger, js jetstream.J
 	}
 	if len(drift) != 0 {
 		log.Error("ALERT verifier_cap_bucket_drift: the cap bucket lost a provisioned setting; "+
-			"refusing every capability until it is back",
+			"refusing every capability until it is back. To clear it, "+
+			"restore the provisioned setting (this line lists it), or, if that isn't possible, delete the bucket and let provisioning recreate it; this drops every live capability, so in-flight tasks fail their next check",
 			"stream", capability.Stream, "drift", drift)
 		return
 	}

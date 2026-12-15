@@ -180,17 +180,21 @@ LABEL_FIELDS: tuple[str, ...] = ("labels", "labelsAdd", "labelsRemove", "exclude
 # `proposal-reviews` and `proposal-closer` are forge reads, kept here rather than in
 # COLLABORATION_VERBS because only a library caller runs them. `batch-list` is
 # the broker's because it names several repositories, which no forge verb does.
+# `proposal-listing` is the broker's because it answers from the listings the
+# broker keeps and calls no forge.
 BROKER_VERBS: tuple[str, ...] = (
     "capabilities", "clone", "snapshot", "publish", "identity", "branch-view", "branch-delete",
     "branch-protection", "proposal-claim", "revision-contains", "proposal-practice-label",
     "proposal-classify-risk", "proposal-risk-label", "proposal-reviews", "proposal-closer",
     BATCH_VERB,
+    "proposal-listing",
 )
 # Served to library callers only (`vcs_client.snapshot`, the `pr_opened` hook's
 # claim, the post-merge check's ancestry and change-request reads, the fleet
 # audit's auto-merge label, deterministic PR risk classification and labelling,
-# the proposal sweep's closer check, and the autonomy dial's branch protection
-# check), so `capabilities` does not advertise them: no `vcs.py` command runs
+# the proposal sweep's closer check, the autonomy dial's branch protection
+# check, and the jobs that read the kept listing of open proposals), so
+# `capabilities` does not advertise them: no `vcs.py` command runs
 # them, and an advertised verb sends the agent to a command that does not exist.
 LIBRARY_VERBS: frozenset[str] = frozenset(
     {
@@ -204,6 +208,7 @@ LIBRARY_VERBS: frozenset[str] = frozenset(
         "proposal-reviews",
         "proposal-closer",
         BATCH_VERB,
+        "proposal-listing",
     }
 )
 
@@ -432,6 +437,10 @@ class Forge:
     # CLI-backed forge grants no forge CLI.
     transport = "http"
     cli = ""
+    # True for an adapter whose `proposal_list` reads the forge's listing from
+    # its first page again for every page asked of it. A caller that walks
+    # every page keeps the forge pages of one walk only for such an adapter.
+    list_rereads_pages = False
     # Arguments the CLI is given on a raw read (`raw=`, a media type the body
     # comes back as text in, such as a diff), after the request's own. A CLI
     # that guards its output against terminal escape sequences needs to be
@@ -536,6 +545,11 @@ class Forge:
     # always belongs to an account, so "" raises `IdentityUnknown` and the
     # ownership checks refuse, not skip.
     identity_required = False
+    # The paths at which this kind of forge reads a CODEOWNERS file, by the
+    # forge's own documentation. Empty for a kind that the broker has no
+    # paths for, which `vcs_broker.unattended_write_codeowners_refusal`
+    # refuses.
+    codeowners_paths: tuple[str, ...] = ()
 
     def __init__(self) -> None:
         self.credential: Credential = NoCredential()

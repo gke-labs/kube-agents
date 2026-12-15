@@ -73,6 +73,11 @@ func TestAnUpdateThatLeavesTheSpecAsStoredIsAdmittedWithWarnings(t *testing.T) {
 				{Secret: &corev1.SecretProjection{LocalObjectReference: corev1.LocalObjectReference{Name: "litellm-caller-keys"}}},
 			}}}}},
 		}, "spec.deployment.sidecarVolumes[0].projected.sources[1].secret.name", true},
+		// The name rule reads the form of the name, so the render leaves out a
+		// volume with the key form and another name in front too.
+		{"a secret volume with the inference key form and another name in front", &agentv1alpha1.DeploymentSpec{
+			ExtraVolumes: []corev1.Volume{{Name: "keys", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "other-agent-inference-key-agent"}}}},
+		}, "spec.deployment.extraVolumes[0].secret.secretName", true},
 		{"a sensitive environment variable", &agentv1alpha1.DeploymentSpec{
 			Env: []corev1.EnvVar{{Name: "API_SERVER_KEY", Value: "x"}},
 		}, "spec.deployment.env[0].name", true},

@@ -157,6 +157,10 @@ class BitbucketDataCenterForge(Forge):
     labels = False
     commit_statuses = True
     identity_required = True
+    # Bitbucket Data Center reads this one file; the broker's CODEOWNERS rule
+    # reads it.
+    # https://confluence.atlassian.com/bitbucketserver/code-owners-1296171116.html
+    codeowners_paths = (".bitbucket/CODEOWNERS",)
 
     #: How many pages of repositories `reach` reads.
     REACH_PAGES = 10
