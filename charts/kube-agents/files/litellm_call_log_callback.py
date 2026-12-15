@@ -1,4 +1,4 @@
-"""One log line per LiteLLM call, for tracing a model call through the gateway.
+"""Log lines for each LiteLLM call, for tracing a model call through the gateway.
 
 The worker's gateway proxy logs every model call with LiteLLM's call ID (the
 `x-litellm-call-id` response header, its `gatewayCallId`). This hook writes the
@@ -6,14 +6,21 @@ gateway's side of the same call to stderr, which the pod's log shipper takes
 to Cloud Logging, so a call the worker saw stall (gke-labs/kube-agents#9504)
 can be found here and its two ends compared:
 
-- `litellm call started` when LiteLLM sends the request upstream;
-- `litellm call finished` when a call ends, with whether it succeeded, when
-  its first chunk and its end came, and the finish reason its answer carried.
-  A streamed call that never ends upstream never logs `finished` as a success.
+- `litellm call started` for each attempt LiteLLM prepares, its time as
+  `upstreamMs`: one per attempt, so a retried call has more than one, and a
+  request the gateway refuses before sending it has one too (then a failure);
+- `litellm call finished` when a call ends, with whether it succeeded, when it
+  started (`startMs`), when its first chunk came (`firstChunkMs`, left out
+  where LiteLLM only records it at the end, as on the Gemini-native streaming
+  route), when it ended, and the finish reason its answer carried. A streamed
+  call that never ends upstream has `started` lines and no `finished` line.
 
-Each line carries the call ID, the model, whether the call streamed, timings,
-a status, the finish reason (an enum word) and, for a failure, the exception's
-class name. Never a request or response body, a message, a header, a key, an
+Each line carries the call ID, whether the call streamed, timings, a status,
+the finish reason (an enum word) and, for a failure, the exception's class
+name. The call ID is logged only in LiteLLM's own form, a UUID: LiteLLM takes a
+caller's `x-litellm-call-id` request header as the ID, and a UUID can't carry a
+key or a message. No model name, since a refused request's model is what its
+caller wrote. Never a request or response body, a message, a header, a key, an
 exception message or anything else a caller or model wrote: every field is
 built from a fixed set of names and values here, not copied from the call. The
 field set is pinned by tests/test_litellm_call_log.py.
@@ -38,10 +45,10 @@ except ImportError:  # pragma: no cover
         pass
 
 # The only keys a line may hold.
-FIELDS = frozenset({"msg", "callId", "model", "stream", "status", "startMs", "firstChunkMs", "endMs", "totalMs", "finishReason", "error"})
+FIELDS = frozenset({"msg", "callId", "stream", "status", "upstreamMs", "startMs", "firstChunkMs", "endMs", "totalMs", "finishReason", "error"})
 
-_CALL_ID = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
-_MODEL = re.compile(r"^[A-Za-z0-9._:/@-]{1,128}$")
+# LiteLLM's own call IDs are UUIDs; nothing else is logged.
+_CALL_ID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 _WORD = re.compile(r"^[A-Za-z_]{1,40}$")
 _EXCEPTION = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,79}$")
 
@@ -69,14 +76,16 @@ def _finish_reason(response_obj: Any) -> str:
 
 
 def build_line(msg: str, kwargs: Any, response_obj: Any = None, start_time: Any = None, end_time: Any = None,
-               status: str = "") -> dict[str, Any] | None:
+               status: str = "", upstream_time: Any = None) -> dict[str, Any] | None:
     """The line for one event, or None when the call has no usable ID."""
     kwargs = kwargs if isinstance(kwargs, dict) else {}
     call_id = _str(kwargs.get("litellm_call_id"), _CALL_ID)
     if not call_id:
         return None
-    line: dict[str, Any] = {"msg": msg, "callId": call_id, "model": _str(kwargs.get("model"), _MODEL),
-                            "stream": kwargs.get("stream") is True}
+    line: dict[str, Any] = {"msg": msg, "callId": call_id, "stream": kwargs.get("stream") is True}
+    upstream = _epoch_ms(upstream_time)
+    if upstream is not None:
+        line["upstreamMs"] = upstream
     start = _epoch_ms(start_time)
     if start is not None:
         line["startMs"] = start
@@ -84,7 +93,7 @@ def build_line(msg: str, kwargs: Any, response_obj: Any = None, start_time: Any 
         line["status"] = status
         first = _epoch_ms(kwargs.get("completion_start_time"))
         end = _epoch_ms(end_time)
-        if first is not None:
+        if first is not None and first != end:
             line["firstChunkMs"] = first
         if end is not None:
             line["endMs"] = end
@@ -113,7 +122,7 @@ def _emit(line: dict[str, Any] | None) -> None:
 
 class CallLogger(CustomLogger):
     def log_pre_api_call(self, model, messages, kwargs):  # noqa: ARG002 -- messages are never read
-        _emit(build_line("litellm call started", kwargs, start_time=dt.datetime.now(dt.timezone.utc)))
+        _emit(build_line("litellm call started", kwargs, upstream_time=dt.datetime.now(dt.timezone.utc)))
 
     async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
         _emit(build_line("litellm call finished", kwargs, response_obj, start_time, end_time, "success"))

@@ -114,6 +114,19 @@ class CallLogLineTest(unittest.TestCase):
         self.assertEqual(9000, line["totalMs"])
         self.assertEqual(int(_kwargs()["completion_start_time"].timestamp() * 1000), line["firstChunkMs"])
         self.assertTrue(line["stream"])
+        self.assertNotIn("model", line, "a refused request's model is what its caller wrote")
+
+    def test_a_first_chunk_recorded_only_at_the_end_is_left_out(self):
+        end = dt.datetime(2026, 12, 15, 9, 29, 52, tzinfo=dt.timezone.utc)
+        lines = self.emitted(self.mod.proxy_handler_instance.async_log_success_event,
+                             _kwargs(completion_start_time=end), _Response("stop"), None, end)
+        self.assertNotIn("firstChunkMs", lines[0])
+
+    def test_a_caller_chosen_call_id_that_is_not_a_uuid_is_not_logged(self):
+        for call_id in ("sk-CALLER-chosen-id-5678", "9DA8BDA6-85A0-4B7E-B4F3-7EE2BC11BC0A", "a" * 36):
+            with self.subTest(call_id=call_id):
+                self.assertEqual([], self.emitted(self.mod.proxy_handler_instance.async_log_success_event,
+                                                  _kwargs(litellm_call_id=call_id), _Response("stop"), None, None))
 
     def test_a_failure_logs_only_the_exception_class(self):
         exc = RuntimeError("upstream said " + _SECRET)
@@ -126,12 +139,13 @@ class CallLogLineTest(unittest.TestCase):
         lines = self.emitted(self.mod.proxy_handler_instance.log_pre_api_call, "m", [{"content": _SECRET}], _kwargs())
         self.assert_clean(lines)
         self.assertEqual("litellm call started", lines[0]["msg"])
+        self.assertIn("upstreamMs", lines[0])
+        self.assertNotIn("startMs", lines[0])
 
     def test_odd_values_are_dropped_not_copied(self):
         lines = self.emitted(self.mod.proxy_handler_instance.async_log_success_event,
                              _kwargs(model="model\n" + _SECRET + " x", stream="yes"), _Response("stop: " + _SECRET), None, None)
         self.assert_clean(lines)
-        self.assertEqual("", lines[0]["model"])
         self.assertFalse(lines[0]["stream"])
         self.assertNotIn("finishReason", lines[0])
 
