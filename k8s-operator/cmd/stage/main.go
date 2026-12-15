@@ -12,6 +12,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"os"
 
 	"github.com/gke-labs/kube-agents/k8s-operator/internal/stagecopy"
@@ -22,13 +23,23 @@ const terminationLog = "/dev/termination-log"
 
 const usage = "usage: stage install <dst> | stage plugin <dst> | stage payload <src> <dst>"
 
+// messagePrefix opens the failure line, on stderr and in the termination message.
+const messagePrefix = "stage: "
+
 func main() {
-	if err := run(os.Args[1:]); err != nil {
-		msg := "stage: " + err.Error()
-		fmt.Fprintln(os.Stderr, msg)
-		_ = os.WriteFile(terminationLog, []byte(msg), 0o644) // #nosec G306 -- the kubelet's termination message, read by the kubelet
-		os.Exit(1)
+	os.Exit(report(run(os.Args[1:]), terminationLog, os.Stderr))
+}
+
+// report prints a failure to stderr, writes it to messagePath, and gives the
+// exit code: 1 for a failure, 0 for none.
+func report(err error, messagePath string, stderr io.Writer) int {
+	if err == nil {
+		return 0
 	}
+	msg := messagePrefix + err.Error()
+	_, _ = fmt.Fprintln(stderr, msg)
+	_ = os.WriteFile(messagePath, []byte(msg), 0o644) // #nosec G306 -- the kubelet's termination message, read by the kubelet
+	return 1
 }
 
 func run(args []string) error {
