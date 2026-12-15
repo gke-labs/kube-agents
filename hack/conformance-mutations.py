@@ -7284,6 +7284,24 @@ Mutation(
         "transcript",
     ),
     Mutation(
+        "A3-console-reply-subject-any-segment",
+        "a2a/lib/console_read.go",
+        ("\t\tif (c < '0' || c > '9') && (c < 'a' || c > 'f') {", "\t\tif c == ' ' {"),
+        "test_A3_only_a_fixed_shape_reply_subject_is_taken",
+        "take any byte in the token, since the web console mints hex anyway -- "
+        "a frame then names a wildcard or a deeper subject and the gateway "
+        "publishes a conversation's output there",
+    ),
+    Mutation(
+        "A3-console-reply-subject-unchecked",
+        "a2a/gateway/console.go",
+        ("\tif !lib.ValidConsoleTurnReplySubject(subject) {", "\tif subject == \"\" {"),
+        "test_A3_only_a_fixed_shape_reply_subject_is_taken",
+        "take any reply subject the frame names, since only the web console "
+        "sends one -- any publisher on chat.console.*.in then steers a "
+        "conversation's output to a subject it reads",
+    ),
+    Mutation(
         "A3-console-alerts-before-the-token-check",
         "a2a/gateway/console_read.go",
         ("\tsubject, err := identity.Verify(ctx, ask.Token)\n",

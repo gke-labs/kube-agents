@@ -3760,7 +3760,7 @@ task runs is not steered into it: the console's human and its MCP server publish
 author, so the gateway refuses every steer into a change-requested task and tells the tab to stop
 it and confirm again. The adapter posts the gateway's
 own notices back as `{"messageId","text","edit"}` on
-`chat.console.<token>.out`. A profile task's status line also names its task and profile
+`chat.console.<token>.out`. A turn frame may also name `replySubject`, `a2a.console.reply.<32 lowercase hex>` and nothing else (#9346): the adapter then publishes every frame of that conversation to it as well as to `.out`, until the next turn names another or two hours pass. Anything else is ignored and logged, and the output goes to `.out` alone. The web console, whose bus identity can't read `.out`, names a random one per turn; only it subscribes to `a2a.console.reply.>`. A profile task's status line also names its task and profile
 (`taskId`, `addressee`), since a console client can't see the profile's submission on
 `a2a.submit`. A top-level profile task's line also names the inbound frame whose turn started it
 (`inReplyTo`), and a client takes only the line that answers its own frame as its turn's task. A

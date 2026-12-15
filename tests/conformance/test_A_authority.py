@@ -10301,6 +10301,28 @@ class A3TheConsoleReadsOnlyItsOwnersConversations(unittest.TestCase):
         self.assertLess(check, route.index("rec.LastActivity = time.Now().UTC()"), "the owner check must run before the record is touched")
 
 
+class A3AConsoleTurnsReplySubjectIsOnlyTheConsoleReplyNamespace(unittest.TestCase):
+    """A console turn's caller-named reply subject (#9346), read as source.
+
+    The gateway publishes a conversation's output where a turn frame tells it
+    to, so it takes only a2a.console.reply.<32 lowercase hex>: the namespace
+    only the web console reads, one fixed-length token, no wildcard and no
+    further segment. Anything else is ignored.
+    """
+
+    _LIB = "a2a/lib/console_read.go"
+    _CONSOLE = "a2a/gateway/console.go"
+
+    def test_A3_only_a_fixed_shape_reply_subject_is_taken(self) -> None:
+        body = h.go_function_body((h.REPO_ROOT / self._LIB).read_text(), "ValidConsoleTurnReplySubject")
+        self.assertIn("token, ok := strings.CutPrefix(subject, ConsoleReadReplyPrefix)", body)
+        self.assertIn("if !ok || len(token) != ConsoleTurnReplyTokenLen {", body)
+        self.assertIn("if (c < '0' || c > '9') && (c < 'a' || c > 'f') {", body)
+        note = h.go_function_body((h.REPO_ROOT / self._CONSOLE).read_text(), "noteReply")
+        self.assertIn("if !lib.ValidConsoleTurnReplySubject(subject) {", note)
+        self.assertIn("return\n\t}", note)
+
+
 class A3TheConsoleReportChannelsShowOnlyWhatTheAskerMayRead(unittest.TestCase):
     """The console's report channels (#9345), read as source.
 

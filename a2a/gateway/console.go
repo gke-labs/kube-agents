@@ -189,6 +189,24 @@ type ConsoleInFrame struct {
 	// it refuses drops the frame with a notice. Without the setting it is
 	// ignored. Never logged.
 	Token string `json:"token,omitempty"`
+	// ReplySubject, when set, names where this turn's output also goes
+	// (#9346): every frame the gateway publishes on the conversation's .out
+	// is published there too, until the next turn names another or
+	// consoleReplyTTL passes. Only a2a.console.reply.<32 hex> is taken
+	// (lib.ValidConsoleTurnReplySubject); anything else is ignored, logged,
+	// and the output goes to .out alone. The web console, which can't read
+	// .out, names a random one per turn.
+	ReplySubject string `json:"replySubject,omitempty"`
+}
+
+// consoleReplyTTL bounds how long a turn's reply subject keeps receiving the
+// conversation's output: past the longest turn the gateway runs.
+const consoleReplyTTL = 2 * time.Hour
+
+// consoleReply is the reply subject a conversation's latest turn named.
+type consoleReply struct {
+	subject string
+	until   time.Time
 }
 
 // consolePersonPrefix marks a console AuthorID that names a verified person,
@@ -357,6 +375,11 @@ type ConsoleAdapter struct {
 	bootID string
 	// identity checks the login token a frame carries; nil checks none.
 	identity *identitytoken.Verifier
+	// replies holds each conversation's latest turn's reply subject, by
+	// conversation token (ConsoleInFrame.ReplySubject). Guarded by mu.
+	replies map[string]consoleReply
+	// now is the clock, for tests.
+	now func() time.Time
 }
 
 // SetIdentityVerifier makes the adapter check each frame's login token
@@ -609,6 +632,11 @@ func (a *ConsoleAdapter) inbound(m *nats.Msg) (InboundMessage, string, bool) {
 		AuthorID: consoleAuthor, MessageID: f.MessageID,
 		Profile: f.Addressee, Parameters: f.Parameters, ReplyTo: f.ReplyTo,
 	}
+	// The turn's reply subject, taken before the token check so a refusal's
+	// notice reaches it too.
+	if f.ReplySubject != "" {
+		a.noteReply(conversation, f.ReplySubject, f.MessageID)
+	}
 	// A login token, checked when the gateway checks them: a verified one
 	// makes the turn that person's (and lets it own the conversation,
 	// Gateway.consoleOwnerCheck); a refused one drops the frame, said so,
@@ -637,6 +665,68 @@ func (a *ConsoleAdapter) inbound(m *nats.Msg) (InboundMessage, string, bool) {
 	return msg, "", true
 }
 
+// noteReply records subject as conversation's reply subject when it is a
+// console turn's (lib.ValidConsoleTurnReplySubject); anything else is
+// ignored and logged, bounded, and the output goes to .out alone.
+func (a *ConsoleAdapter) noteReply(conversation, subject, messageID string) {
+	if !lib.ValidConsoleTurnReplySubject(subject) {
+		a.log.Warn("console reply subject ignored: not a2a.console.reply.<32 hex>", "conversation", conversation, "messageId", messageID, "replySubject", truncateRunes(subject, consoleMessageIDCap))
+		return
+	}
+	token, ok := consoleConversationToken(conversation)
+	if !ok {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.replies == nil {
+		a.replies = map[string]consoleReply{}
+	}
+	now := a.clock()
+	// Drop expired entries as new ones arrive, so the map stays bounded by
+	// the conversations active within consoleReplyTTL.
+	for k, r := range a.replies {
+		if !now.Before(r.until) {
+			delete(a.replies, k)
+		}
+	}
+	a.replies[token] = consoleReply{subject: subject, until: now.Add(consoleReplyTTL)}
+}
+
+func (a *ConsoleAdapter) clock() time.Time {
+	if a.now != nil {
+		return a.now()
+	}
+	return time.Now()
+}
+
+// replyFor is the reply subject conversation token's output also goes to,
+// "" when none is current.
+func (a *ConsoleAdapter) replyFor(token string) string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	r, ok := a.replies[token]
+	if !ok || !a.clock().Before(r.until) {
+		return ""
+	}
+	return r.subject
+}
+
+// publishOut publishes a frame's bytes on the conversation's .out, and on
+// its current turn's reply subject too. The .out publish is the answer of
+// record; a reply-subject publish that fails is logged, not returned.
+func (a *ConsoleAdapter) publishOut(token string, data []byte) error {
+	if err := a.nc.Publish(consoleOutSubject(token), data); err != nil {
+		return err
+	}
+	if reply := a.replyFor(token); reply != "" {
+		if err := a.nc.Publish(reply, data); err != nil {
+			a.log.Warn("console reply subject publish failed", "err", err)
+		}
+	}
+	return nil
+}
+
 func (a *ConsoleAdapter) publish(conversation, messageID, text string, edit bool) error {
 	return a.publishFrame(conversation, ConsoleOutFrame{MessageID: messageID, Text: text, Edit: edit})
 }
@@ -650,7 +740,7 @@ func (a *ConsoleAdapter) publishFrame(conversation string, f ConsoleOutFrame) er
 	if err != nil {
 		return err
 	}
-	return a.nc.Publish(consoleOutSubject(token), data)
+	return a.publishOut(token, data)
 }
 
 // PostTerminal publishes one task's terminal frame (TerminalPoster), bounded
@@ -707,7 +797,7 @@ func (a *ConsoleAdapter) publishBounded(token, note string, f ConsoleOutFrame) e
 			return err
 		}
 		if int64(len(data)) <= limit {
-			return a.nc.Publish(consoleOutSubject(token), data)
+			return a.publishOut(token, data)
 		}
 		// Shrink the text by the share of the frame that is over, and a
 		// tenth more, so the loop ends in a step or two.
