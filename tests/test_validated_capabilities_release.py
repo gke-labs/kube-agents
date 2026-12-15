@@ -11,7 +11,9 @@ Run:
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import subprocess
@@ -229,10 +231,12 @@ class BucketReadTimeoutTest(unittest.TestCase):
                 raise AssertionError(f"gsutil called with timeout={timeout!r}: an unbounded read can hang Sunday")
             raise subprocess.TimeoutExpired(cmd, timeout)
 
-        with mock.patch.object(self.mod.subprocess, "run", side_effect=hung):
+        stderr = io.StringIO()
+        with mock.patch.object(self.mod.subprocess, "run", side_effect=hung), contextlib.redirect_stderr(stderr):
             decision = tuple(self.mod.decide(NEW_GA, JOB, SUNDAY_BUILD, SUNDAY))
         self.assertTrue(calls, "Sunday reads the bucket")
         self.assertEqual(decision, ("grade", NEW_GA))
+        self.assertRegex(stderr.getvalue(), r"WARNING: gsutil ls \S+ failed \(.+\); counted as absent")
 
 
 class GsutilReadTest(unittest.TestCase):
@@ -262,22 +266,31 @@ class GsutilReadTest(unittest.TestCase):
             self.put(build, "artifacts/eval-verdict.json", verdict if isinstance(verdict, bytes) else json.dumps(verdict))
 
     def decide(self, with_gsutil=True):
+        """Decides through the gsutil on PATH. Without it, PATH is an empty directory alone, so no
+        gsutil installed on the machine (a CI runner's /usr/bin has one) can answer."""
         if with_gsutil:
             gsutil = self.bin / "gsutil"
             gsutil.write_text(FAKE_GSUTIL)
             gsutil.chmod(0o755)
-        env = {"PATH": f"{self.bin}{os.pathsep}/usr/bin{os.pathsep}/bin", "FAKE_BUCKET": str(self.bucket)}
-        with mock.patch.dict(os.environ, env):
-            return tuple(self.mod.decide(NEW_GA, JOB, SUNDAY_BUILD, SUNDAY, logs_root=LOGS_ROOT))
+            path = f"{self.bin}{os.pathsep}/usr/bin{os.pathsep}/bin"
+        else:
+            path = str(self.bin)
+        env = {"PATH": path, "FAKE_BUCKET": str(self.bucket)}
+        stderr = io.StringIO()
+        with mock.patch.dict(os.environ, env), contextlib.redirect_stderr(stderr):
+            decision = tuple(self.mod.decide(NEW_GA, JOB, SUNDAY_BUILD, SUNDAY, logs_root=LOGS_ROOT))
+        self.stderr = stderr.getvalue()
+        return decision
 
     def test_the_stand_in_serves_a_saturday_verdict(self):
         # The control: through this gsutil, a full Saturday verdict skips Sunday.
         self.saturday_build()
         self.assertEqual(self.decide(), ("skip", OLD_GA, "8000"))
 
-    def test_no_gsutil_on_path_grades_the_newest_ga(self):
+    def test_no_gsutil_on_path_grades_the_newest_ga_and_says_the_read_failed(self):
         self.saturday_build()
         self.assertEqual(self.decide(with_gsutil=False), ("grade", NEW_GA))
+        self.assertRegex(self.stderr, rf"WARNING: gsutil ls {LOGS_ROOT}/{JOB}/ failed \(.+\); counted as absent")
 
     def test_a_verdict_that_is_not_utf8_counts_as_absent(self):
         self.saturday_build(verdict=NOT_UTF8)
