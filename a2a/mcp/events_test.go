@@ -271,6 +271,21 @@ func waitCursor(t *testing.T, e *Events, n uint64) {
 
 // cursorReaches reports whether the cursor reached n within the wait. It
 // fails nothing itself, so it can run off the test goroutine.
+// frameKept waits until e keeps the frame with messageID for token.
+func frameKept(e *Events, token, messageID string, within time.Duration) bool {
+	deadline := time.Now().Add(within)
+	for {
+		page, _ := e.snapshot(token)
+		if slices.ContainsFunc(page.Frames, func(f EventFrame) bool { return f.MessageID == messageID }) {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func cursorReaches(e *Events, n uint64, within time.Duration) bool {
 	deadline := time.Now().Add(within)
 	for e.Cursor() < n {
@@ -549,6 +564,14 @@ func TestTheListenerDrainsABurst(t *testing.T) {
 	if len(p.Frames) != maxEventsPerConversation || p.Dropped != burst-maxEventsPerConversation {
 		t.Errorf("%d kept, %d dropped", len(p.Frames), p.Dropped)
 	}
+	// The newest, in order: the first frame kept is the burst's
+	// (burst-maxEventsPerConversation)th, the last its last.
+	if n := len(p.Frames); n > 0 {
+		first, last := p.Frames[0].MessageID, p.Frames[n-1].MessageID
+		if first != fmt.Sprintf("n-%d", burst-maxEventsPerConversation) || last != fmt.Sprintf("n-%d", burst-1) {
+			t.Errorf("kept %s through %s; want the newest %d", first, last, maxEventsPerConversation)
+		}
+	}
 
 	// No clock decides when the burst is over: how long a drain takes
 	// depends on the runner. The turn gathers, with no quiet end, until the
@@ -559,6 +582,7 @@ func TestTheListenerDrainsABurst(t *testing.T) {
 	// the root's result. Its goroutine can outlive the test, so it reports
 	// here and never through t.
 	type drain struct {
+		kept   bool
 		cursor uint64
 		took   time.Duration
 	}
@@ -570,10 +594,16 @@ func TestTheListenerDrainsABurst(t *testing.T) {
 			_ = gnc.Publish(fmt.Sprintf(consoleOutSubject, token), data)
 		}
 		publishNotify(gnc, token, notifyFrame("n-real", "task-root1", cardReport))
-		// The burst and the report are this listener's only frames.
+		// The root's result goes out only once the listener has kept the
+		// report itself. A count of frames heard isn't that: the gateway's
+		// earlier result frame is kept and counted too (#9895), so a count
+		// of burst+1 was reached one frame before the report. The turn
+		// notes the result on its own subscription, which isn't behind the
+		// burst, so a result sent on the count could end the gathering
+		// before the listener kept the report.
 		e := <-heard
-		cursorReaches(e, burst+1, burstDrainWait)
-		drained <- drain{e.Cursor(), time.Since(start)}
+		kept := frameKept(e, token, "n-real", burstDrainWait)
+		drained <- drain{kept, e.Cursor(), time.Since(start)}
 		publishNotify(gnc, token, resultFrame(fmt.Sprintf("task-root%d", turn), false))
 	}})
 	heard <- tb.Events()
@@ -584,8 +614,8 @@ func TestTheListenerDrainsABurst(t *testing.T) {
 	go func() { answered <- s.CallTool(context.Background(), ToolSendMessage, args) }()
 	select {
 	case d := <-drained:
-		if d.cursor < burst+1 {
-			t.Errorf("during a turn the listener heard %d of %d frames in %s", d.cursor, burst+1, d.took)
+		if !d.kept {
+			t.Errorf("during a turn the listener hadn't kept the report after %s (cursor %d)", d.took, d.cursor)
 		} else {
 			t.Logf("during a turn, published and drained %d frames in %s", burst+1, d.took)
 		}
