@@ -227,7 +227,7 @@ func TestTheFleetAuditPersonaBuildsItsDocumentByAssembleAndFill(t *testing.T) {
 			t.Errorf("the persona still says %q", stale)
 		}
 	}
-	for _, part := range []string{"`assemble` once, `fill` once per finding it lists, then `finish --assembled`", "give its cluster to `assemble` all the same"} {
+	for _, part := range []string{"`assemble` once, `fill` once per finding it lists, then `finish --assembled`", "give its cluster to `assemble` all the same", "End the run only after `finish` succeeds (exit status 0)", "end with a reply that says the run stored no report and why"} {
 		if !strings.Contains(string(instructions), part) {
 			t.Errorf("the instructions don't say %q", part)
 		}
