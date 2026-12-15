@@ -102,8 +102,9 @@ BATCH_VERB = "batch-list"
 STATUS_SUCCESS = "success"
 STATUS_PENDING = "pending"
 STATUS_FAILURE = "failure"
-# How many status rows one `commit_status_get` looks through for its context.
-# Past it the read is refused, not answered "none": a status left unread may be
+# How many status rows a `commit_status_get` that pages by row looks through for
+# its context; a forge with its own page helper keeps its own bound. Past the
+# bound the read is refused, not answered "none": a status left unread may be
 # the green one.
 MAX_STATUS_ROWS = 1000
 STATUS_UNREAD_CODE = "FORGE_CALL_FAILED"
@@ -575,8 +576,9 @@ class Forge:
     # find their own items by branch prefix and body marker. Off by default,
     # so a new forge that forgets it refuses a label instead of dropping one.
     labels = False
-    # Whether the broker can record SHA-bound commit statuses on this forge.
-    # Broker-internal only: no caller route exposes commit-status writes.
+    # Whether the broker can record and read back SHA-bound commit statuses on
+    # this forge. Broker-internal only: no caller route exposes commit-status
+    # writes or reads.
     commit_statuses = False
     # Whether text anyone writes on this forge -- a comment, a description --
     # can set a label there (a `/label` quick action), whatever the broker

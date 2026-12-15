@@ -1818,6 +1818,81 @@ class RiskBrokerIntegrationTests(unittest.TestCase):
                     self.assertEqual(self._automerge_posts(), [])
                     self.assertEqual(self.forge.statuses[am_key][0], "success")
 
+    def test_risk_label_provenance_refusal_takes_back_a_green_status(self) -> None:
+        """Retargeted off the base branch with the same head: refused before the rules, and the green status goes."""
+        self.addCleanup(self._restore_forge)
+        am_key = self._revocation_proposal(121, "platform-agent/read-first-retargeted")
+        self.addCleanup(self.forge.proposals[121].update, {"target": "main", "state": "open"})
+        for mode_name, has_labels, text_sets in self.FORGE_MODES:
+            self._set_forge_mode(has_labels, text_sets)
+            with self.subTest(mode=mode_name, refusal="retargeted"):
+                self._grant_green(121, am_key)
+                self._strip_automerge_label(121)
+                self.forge.proposals[121]["target"] = "release"
+                with mock.patch.object(vcs_broker, "dial_allows_automerge", return_value=True):
+                    res = self._risk_label(self._make_broker(switch="on"), 121)
+                self.forge.proposals[121]["target"] = "main"
+                self.assertFalse(res["labelled"])
+                self.assertFalse(res["automerge_status_posted"])
+                am_state, am_desc = self.forge.statuses[am_key]
+                self.assertEqual(am_state, "pending")
+                self.assertTrue(am_desc.startswith(vcs_broker.DM_STATUS_HELD_PREFIX), am_desc)
+                self.assertIn("does not target the repository's base branch", am_desc)
+            with self.subTest(mode=mode_name, refusal="not-open"):
+                # A proposal that is no longer open is refused too, and its head gets no `pending`.
+                self._grant_green(121, am_key)
+                self._strip_automerge_label(121)
+                self.forge.status_calls.clear()
+                self.forge.proposals[121]["state"] = "merged"
+                with mock.patch.object(vcs_broker, "dial_allows_automerge", return_value=True):
+                    res = self._risk_label(self._make_broker(switch="on"), 121)
+                self.forge.proposals[121]["state"] = "open"
+                self.assertFalse(res["automerge_status_posted"])
+                self.assertEqual(self._automerge_posts(), [])
+                self.assertEqual(self.forge.statuses[am_key][0], "success")
+
+    def test_practice_label_posts_nothing_on_a_head_that_merged_while_it_was_judged(self) -> None:
+        """No label carried or added: the proposal is read again before `pending` goes on its head."""
+        self.addCleanup(self._restore_forge)
+        am_key = self._revocation_proposal(122, "platform-agent/read-first-practice-merged")
+        self.addCleanup(self.forge.proposals[122].update, {"state": "open"})
+        read_status = self.forge.commit_status_get
+
+        def merged_after_the_read(api: Any, repo: str, payload: dict[str, Any]) -> dict[str, Any]:
+            answer = read_status(api, repo, payload)
+            self.forge.proposals[122]["state"] = "merged"
+            return answer
+
+        for mode_name, has_labels, text_sets in self.FORGE_MODES:
+            self._set_forge_mode(has_labels, text_sets)
+            with self.subTest(mode=mode_name):
+                self._grant_green(122, am_key)
+                self._strip_automerge_label(122)
+                self.forge.status_calls.clear()
+                with mock.patch.object(self.forge, "commit_status_get", merged_after_the_read):
+                    self._practice(122, switch="off")
+                self.forge.proposals[122]["state"] = "open"
+                self.assertEqual(self._automerge_posts(), [])
+                self.assertEqual(self.forge.statuses[am_key][0], "success")
+                # Still open, the same judgement takes it back.
+                self._practice(122, switch="off")
+                self.assertEqual(self.forge.statuses[am_key][0], "pending")
+
+    def test_practice_label_take_back_does_not_name_a_recipe_refusal_the_rules_did_not_judge(self) -> None:
+        """Retargeted, the risk rules are not judged again: the status says so, not that a budget file is missing."""
+        self.addCleanup(self._restore_forge)
+        am_key = self._revocation_proposal(123, "platform-agent/read-first-practice-retargeted")
+        self.addCleanup(self.forge.proposals[123].update, {"target": "main"})
+        self._grant_green(123, am_key)
+        self.forge.proposals[123]["target"] = "release"
+        res = self._practice(123)
+        self.assertFalse(res["labelled"])
+        self.assertNotIn(automerge_eligibility.AUTOMERGE_LABEL, self.forge.proposals[123]["labels"])
+        self.assertEqual(
+            self.forge.statuses[am_key],
+            ("pending", f"{vcs_broker.DM_STATUS_HELD_PREFIX}{vcs_broker.AUTOMERGE_NOT_REJUDGED_REASON}"),
+        )
+
     def test_pod_restarting_and_runtime_medium_edits_withheld_from_automerge(self) -> None:
         """Pod-restarting image/resource edits and runtime-risky medium edits never receive auto-merge."""
         cm_base = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: app-cm\n  namespace: shop\ndata:\n  MODE: fast\n"

@@ -107,6 +107,8 @@ from providers import (
     MAX_PAGE_SIZE,
     NoCredential,
     Registry,
+    STATUS_PENDING,
+    STATUS_SUCCESS,
     Transport,
     batch_query,
     pinned_base,
@@ -683,16 +685,16 @@ _PACKAGING_UNSUPPORTED_CODES: frozenset[str] = frozenset(
 )
 RISK_VERDICT_STATUS_CONTEXT = "kube-agents/risk"
 RISK_AUTOMERGE_STATUS_CONTEXT = "kube-agents/auto-merge"
-# The auto-merge status states the broker reads back and posts when it takes a
-# green one back (`_take_back_green_automerge_status`).
-_STATUS_STATE_SUCCESS = "success"
-_STATUS_STATE_PENDING = "pending"
 _AUTOMERGE_SWITCH_ON = "on"
 _INSTALL_MAX_RISK_OFF = "off"
 # Why a green auto-merge status does not stand under a switch value that grants none.
 AUTOMERGE_SWITCH_NOT_ON_REASON = "KUBEAGENTS_AUTOMERGE is {switch}, not on"
 # Why none stands while the install's ceiling is unset; `automation_rules.decide_risk`'s words.
 INSTALL_MAX_RISK_OFF_REASON = f"{automation_rules.INSTALL_MAX_RISK_ENV} disables risk-based auto-merge"
+# Why none stands on a proposal the recipe checks refuse and the risk rules did not judge again.
+AUTOMERGE_NOT_REJUDGED_REASON = "the proposal was not judged eligible for risk-based auto-merge again"
+# How much of a revision id a log line about the auto-merge status read carries.
+_STATUS_LOG_REV_CHARS = 12
 
 
 def _is_packaging_unsupported(verdict: risk_classifier.ClassificationResult) -> bool:
@@ -4462,6 +4464,9 @@ class VcsBroker:
         proposal = view.get("proposal") or {}
         checks: list[dict] = []
         risk_verdict: risk_classifier.ClassificationResult | None = None
+        # Whether `reason` is the recipe checks' refusal of a proposal that is
+        # no recipe's and that the risk rules did not judge.
+        recipe_refusal_only = False
         # A schedule's proposal is judged no further: no reserved label, and no
         # `success` auto-merge status from `_practice_risk_qualifies` either.
         held = schedule_label_refusal(proposal) if on else None
@@ -4500,9 +4505,11 @@ class VcsBroker:
                     reason = None
                 elif risk_verdict is not None and risk_reason:
                     reason = risk_reason
+                else:
+                    recipe_refusal_only = True
         else:
-            # Off reads no cluster and no rules; it only takes back a label an
-            # earlier `practice` or `on` left.
+            # Off reads no cluster and no rules; it only takes back a label,
+            # and a green auto-merge status, an earlier `practice` or `on` left.
             reason = "KUBEAGENTS_AUTOMERGE is off"
         want = automerge_eligibility.LABEL_FOR_SWITCH.get(switch) if reason is None else None
         hold = automerge_label_hold() if want == automerge_eligibility.AUTOMERGE_LABEL else None
@@ -4553,17 +4560,19 @@ class VcsBroker:
             # taken back. Where no label is the broker's, the rules were not
             # judged here and only a hold on every proposal takes it back.
             held_reason = _automerge_status_install_hold(switch) or (
-                reason if self._risk_label_gate(bound)[0] else None
+                (AUTOMERGE_NOT_REJUDGED_REASON if recipe_refusal_only else reason)
+                if self._risk_label_gate(bound)[0]
+                else None
             )
-            latest = after if after is not None else proposal
-            if (
-                held_reason
-                and latest.get("state") == OPEN_PROPOSAL_STATE
-                and latest.get("sourceRevision") == proposal.get("sourceRevision")
-            ):
-                self._take_back_green_automerge_status(
-                    bound, number, str(proposal.get("sourceRevision") or ""), held_reason
-                )
+            head_rev = str(proposal.get("sourceRevision") or "")
+            if held_reason and self._automerge_status_is_green(bound, number, head_rev):
+                # The judgement took time, and nothing above read the proposal
+                # again where no label was carried or added.
+                latest = after
+                if latest is None:
+                    latest = (bound.forge.proposal_view(bound.api, bound.repo, {"number": number}) or {}).get("proposal") or {}
+                if latest.get("state") == OPEN_PROPOSAL_STATE and latest.get("sourceRevision") == head_rev:
+                    self._post_automerge_pending(bound, number, head_rev, held_reason)
         LOGGER.info(
             "practice label repo=%s number=%s switch=%s labelled=%s reason=%s checks=%s",
             bound.repo, number, switch, reason is None, reason or "eligible",
@@ -5989,11 +5998,11 @@ class VcsBroker:
             answer = bound.forge.commit_status_get(
                 bound.api, bound.repo, {"revision": head_rev, "context": RISK_AUTOMERGE_STATUS_CONTEXT}
             )
-            return ((answer or {}).get("status") or {}).get("state") == _STATUS_STATE_SUCCESS
+            return ((answer or {}).get("status") or {}).get("state") == STATUS_SUCCESS
         except Exception as exc:  # noqa: BLE001 -- unread is not green; the judgement goes on
             LOGGER.warning(
                 "auto-merge status read failed, nothing taken back repo=%s number=%s rev=%s: %s",
-                bound.repo, number, head_rev[:12], str(exc)[:_MAX_DM_LOG_CHARS],
+                bound.repo, number, head_rev[:_STATUS_LOG_REV_CHARS], str(exc)[:_MAX_DM_LOG_CHARS],
             )
             return False
 
@@ -6006,13 +6015,17 @@ class VcsBroker:
         """
         if not self._automerge_status_is_green(bound, number, head_rev):
             return False
+        return self._post_automerge_pending(bound, number, head_rev, reason)
+
+    def _post_automerge_pending(self, bound: Binding, number: int, head_rev: str, reason: str) -> bool:
+        """Post a `pending` auto-merge status that names `reason` on `head_rev`; True when posted. Never raises."""
         try:
             bound.forge.commit_status_set(
                 bound.api,
                 bound.repo,
                 {
                     "revision": head_rev,
-                    "state": _STATUS_STATE_PENDING,
+                    "state": STATUS_PENDING,
                     "context": RISK_AUTOMERGE_STATUS_CONTEXT,
                     "description": f"{DM_STATUS_HELD_PREFIX}{reason}"[:_MAX_STATUS_DESC_LEN],
                 },
@@ -6343,22 +6356,12 @@ class VcsBroker:
                     if want_auto_eval is None
                     else AUTOMERGE_SWITCH_NOT_ON_REASON.format(switch=switch)
                 )
-                try:
-                    bound.forge.commit_status_set(
-                        bound.api,
-                        bound.repo,
-                        {
-                            "revision": head_rev,
-                            "state": "pending",
-                            "context": RISK_AUTOMERGE_STATUS_CONTEXT,
-                            "description": f"held: {held_reason}"[:_MAX_STATUS_DESC_LEN],
-                        },
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    LOGGER.info(
-                        "auto-merge status revocation failed repo=%s number=%s: %s",
-                        bound.repo, number, str(exc)[:300],
-                    )
+                self._post_automerge_pending(bound, number, head_rev, held_reason)
+        elif not prov_ok and not transient_mismatch and proposal.get("state") == OPEN_PROPOSAL_STATE:
+            # A proposal refused before its rules are read (retargeted off the
+            # base branch, not this credential's own) grants no merge either,
+            # so a green status an earlier judgement left on its head is taken back.
+            self._take_back_green_automerge_status(bound, number, head_rev, prov_reason)
 
         if not prov_ok:
             want_risk_apply: str | None = None
