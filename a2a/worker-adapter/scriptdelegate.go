@@ -174,10 +174,10 @@ func openScriptDelegateDir(root string, origin *lib.Envelope, log *slog.Logger) 
 }
 
 // close stops the listener and removes the directory with everything in it.
-func (d *scriptDelegateDir) close() {
+func (d *scriptDelegateDir) close() error {
 	close(d.done)
 	_ = d.ln.Close()
-	_ = os.RemoveAll(d.dir)
+	return os.RemoveAll(d.dir)
 }
 
 // serveScriptDelegateConn reads one request and answers it once. A wait
@@ -365,6 +365,7 @@ func (a *adapter) startScriptDelegate(ctx context.Context, origin *lib.Envelope,
 	if err != nil {
 		return nil, nil, err
 	}
+	a.log.Info("script's delegate socket opened", "task", a.taskID)
 	var targets lib.DelegateTargets
 	if t := scriptDelegateTargetsOf(origin).DelegateTargets; t != nil {
 		targets = *t
@@ -382,7 +383,11 @@ func (a *adapter) startScriptDelegate(ctx context.Context, origin *lib.Envelope,
 		once.Do(func() {
 			close(stop)
 			<-stopped
-			d.close()
+			if err := d.close(); err != nil {
+				a.log.Warn("script's delegate directory not removed", "task", a.taskID, "err", err)
+				return
+			}
+			a.log.Info("script's delegate socket closed and its directory removed", "task", a.taskID)
 		})
 	}
 	return &run, end, nil
