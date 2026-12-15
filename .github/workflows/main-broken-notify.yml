@@ -36,9 +36,10 @@ name: Notify on Broken Main
 # `Conformance` joined on 2026-12-08, after its `Security invariants` job went
 # red on main with no `ci:main-broken` issue filed (gke-labs/kube-agents#8676).
 # It has no `paths:` filter and reruns the whole suite on every push, so its
-# green is a statement about the tree. It joins ahead of becoming a required
-# context, as the agent-image Python sweep below did: a broken security
-# invariant on main is a break in the tree whether or not the queue gates on it.
+# green is a statement about the tree. It joined ahead of becoming a required
+# context, which its job did on 2026-12-15, as the agent-image Python sweep
+# below did: a broken security invariant on main is a break in the tree
+# whether or not the queue gates on it.
 # Its `pip install` line (PyYAML and cryptography from a hashed lock)
 # carries the PyPI-outage risk accepted for
 # `Run Bench Harness Tests` below.
