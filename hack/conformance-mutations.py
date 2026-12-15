@@ -7196,6 +7196,15 @@ Mutation(
         "checked the login -- every person then reads every private schedule's output",
     ),
     Mutation(
+        "A3-console-reports-default-tier-matches",
+        "a2a/gateway/console_reports.go",
+        (' && r.Tier != string(capability.TierRead)', ''),
+        "test_A3_a_user_schedules_report_reaches_only_its_creator_or_an_explicit_tier",
+        "match a record at the default tier like any other, since the reader "
+        "was listed explicitly -- a person pinned at read then reads every "
+        "unlisted creator's reports",
+    ),
+    Mutation(
         "A3-console-reports-old-records-shown",
         "a2a/gateway/console_reports.go",
         ("\tdefault:\n\t\treturn false", "\tdefault:\n\t\treturn true"),

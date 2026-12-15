@@ -83,8 +83,11 @@ type fakeConsoleReader struct {
 	reports map[string]map[string]*ScheduledReport
 	// tiers is the explicit tier membership, by requester.
 	tiers map[TaskRequester]string
-	// reportErr fails every report read.
-	reportErr error
+	// reportErr fails the key listing; readErr fails reading the record
+	// at readErrKey.
+	reportErr  error
+	readErr    error
+	readErrKey string
 }
 
 func (f fakeConsoleReader) ReportKeys(_ context.Context, bucket string) ([]reportKey, error) {
@@ -98,6 +101,9 @@ func (f fakeConsoleReader) ReportKeys(_ context.Context, bucket string) ([]repor
 	return out, nil
 }
 func (f fakeConsoleReader) Report(_ context.Context, bucket, key string) (*ScheduledReport, error) {
+	if f.readErr != nil && key == f.readErrKey {
+		return nil, f.readErr
+	}
 	return f.reports[bucket][key], nil
 }
 func (f fakeConsoleReader) ExplicitTier(p TaskRequester) string {

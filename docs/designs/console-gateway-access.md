@@ -1141,7 +1141,7 @@ What a reviewer should weigh, stated without softening:
    from `EVENT_REPORTS`, newest first and only what the asker may read. Event runs and built-in
    schedules' runs are readable by everyone the console admits. A user schedule's runs are
    readable by its creator and by people an explicit membership entry lists at the creator's
-   tier; the default tier everyone unlisted gets doesn't count. No membership entry can list a
+   tier; the default tier everyone unlisted gets doesn't count, on either side: an unlisted creator's run is recorded at it, so a report at the default tier matches no tier. No membership entry can list a
    console login until #9346, so until then only the creator sees them, and only signed in as the
    identity that made the schedule: a person who made one from a chat backend doesn't see its
    reports in the console until a console login is linked to that identity (#9555). A record

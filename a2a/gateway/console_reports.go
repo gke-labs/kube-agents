@@ -11,6 +11,7 @@ import (
 
 	"github.com/nats-io/nats.go/jetstream"
 
+	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/lib"
 )
 
@@ -24,7 +25,8 @@ import (
 //     admits;
 //   - a user schedule's run: its creator, and people whose tier, from an
 //     explicit membership entry, is the creator's tier. The default tier
-//     every unlisted person gets doesn't count: it would mean everyone. No
+//     every unlisted person gets doesn't count, on either side: it would
+//     mean everyone, and an unlisted creator's run is recorded at it. No
 //     membership entry lists a console login yet, so until one can (#9346)
 //     only the creator, signed in as the identity that made the schedule,
 //     sees it;
@@ -181,7 +183,10 @@ func scheduledReportVisible(r *ScheduledReport, person TaskRequester, tier strin
 		if *r.Creator == person {
 			return true
 		}
-		return tier != "" && tier == r.Tier
+		// The default tier never matches: an unlisted creator's run is
+		// recorded at it (tierOf), and a person listed explicitly at it
+		// must not read every unlisted creator's reports.
+		return tier != "" && tier == r.Tier && r.Tier != string(capability.TierRead)
 	default:
 		return false
 	}

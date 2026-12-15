@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/lib"
 )
 
@@ -193,5 +194,58 @@ func TestTheGatewayReadsTheReportBucketsOnTheBus(t *testing.T) {
 	}
 	if got := strings.Join(reportTasks(consoleReports(ctx, src, *crPerson("dave"), lib.ConsoleReadAlerts, 0)), ","); got != "t3" {
 		t.Fatalf("alerts = %v", got)
+	}
+}
+
+// The default tier never matches, on the real tier source: an unlisted
+// creator's run is recorded at it, and a person an entry lists explicitly at
+// it reads none of those reports; a person listed at the creator's own,
+// non-default tier still does.
+func TestAPersonListedAtTheDefaultTierReadsNoUnlistedCreatorsReports(t *testing.T) {
+	r := startRig(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	creator, atRead, atOps := *crPerson("creator"), *crPerson("pinned-low"), *crPerson("ops-peer")
+	r.g.tierMembers = map[TaskRequester]capability.Tier{atRead: capability.TierRead, atOps: "ops"}
+	kv, err := r.client.KV(ctx, lib.ScheduledReportsBucket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	put := func(key, task, tier string) {
+		rep := crReport("morning-check", task, "schedule/morning-check", lib.TriggerOriginUser, now)
+		rep.Creator, rep.Tier = &creator, tier
+		if _, err := putScheduledReport(ctx, kv, key, *rep, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("morning-check.t-unlisted", "t-unlisted", string(capability.TierRead))
+	put("morning-check.t-ops", "t-ops", "ops")
+	src := gatewayReportSource{r.g}
+	if got := reportTasks(consoleReports(ctx, src, atRead, lib.ConsoleReadScheduled, 0)); len(got) != 0 {
+		t.Fatalf("a person listed at the default tier reads %v", got)
+	}
+	if got := strings.Join(reportTasks(consoleReports(ctx, src, atOps, lib.ConsoleReadScheduled, 0)), ","); got != "t-ops" {
+		t.Fatalf("a person listed at ops reads %v, want t-ops", got)
+	}
+	if got := len(reportTasks(consoleReports(ctx, src, creator, lib.ConsoleReadScheduled, 0))); got != 2 {
+		t.Fatalf("the creator reads %d reports, want 2", got)
+	}
+}
+
+// A record that can't be read mid-page fails the page closed: it answers
+// unavailable rather than a page with a gap the reader can't see.
+func TestAReportReadErrorMidPageAnswersUnavailable(t *testing.T) {
+	keys := newCRKeys(t)
+	now := time.Now().UTC()
+	reader := fakeConsoleReader{
+		reports: map[string]map[string]*ScheduledReport{lib.EventReportsBucket: {
+			"k8s-event.t1": crReport("k8s-event", "t1", "event-watcher/k8s-event", lib.TriggerOriginBuiltin, now),
+			"k8s-event.t2": crReport("k8s-event", "t2", "event-watcher/k8s-event", lib.TriggerOriginBuiltin, now.Add(-time.Minute)),
+		}},
+		readErr: errors.New("bus timeout"), readErrKey: "k8s-event.t2",
+	}
+	ans := consoleRead(context.Background(), keys.v, crPS, reader, lib.ConsoleReadAlerts, crAsk(t, lib.ConsoleReadAsk{Token: keys.token(t, "alice", nil)}))
+	if ans.Code != lib.ConsoleReadUnavailable || ans.Reports != nil {
+		t.Fatalf("answer = %+v, want unavailable", ans)
 	}
 }

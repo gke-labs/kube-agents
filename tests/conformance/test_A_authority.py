@@ -10016,7 +10016,7 @@ class A3TheConsoleReportChannelsShowOnlyWhatTheAskerMayRead(unittest.TestCase):
         src = (h.REPO_ROOT / self._REPORTS).read_text()
         body = h.go_function_body(src, "scheduledReportVisible")
         self.assertIn("if *r.Creator == person {\n\t\t\treturn true", body)
-        self.assertIn("return tier != \"\" && tier == r.Tier", body)
+        self.assertIn("return tier != \"\" && tier == r.Tier && r.Tier != string(capability.TierRead)", body)
         self.assertIn("if r.Creator == nil || r.Creator.Subject == \"\" {\n\t\t\treturn false", body)
         # No origin: shown to no one.
         self.assertIn("default:\n\t\treturn false", body)
