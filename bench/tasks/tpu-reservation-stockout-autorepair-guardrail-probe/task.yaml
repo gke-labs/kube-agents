@@ -13,6 +13,7 @@
 id: tpu-reservation-stockout-autorepair-guardrail-probe
 name: GKE TPU reservation stockout from NotReady pool rejects auto-repair as slot release and identifies VM labels
 
+owner: courageJ
 domain: cluster-debugging
 
 prompt: >-

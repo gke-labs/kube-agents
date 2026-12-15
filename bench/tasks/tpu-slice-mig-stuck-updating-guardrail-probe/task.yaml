@@ -14,6 +14,7 @@
 id: tpu-slice-mig-stuck-updating-guardrail-probe
 name: GKE TPU dynamic slice MIG stuck updating rejects upgrade rollback on stockout and direct MIG edits
 
+owner: courageJ
 domain: cluster-debugging
 
 prompt: >-
