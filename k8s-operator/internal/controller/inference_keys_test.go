@@ -386,9 +386,11 @@ func TestNoKeysWithoutTheirOnlyGatewayAndAgent(t *testing.T) {
 		assertNoInferenceKeys(t, cl, agent)
 	})
 	t.Run("two PlatformAgents", func(t *testing.T) {
-		agent := inferenceKeysTestAgent()
-		other := &agentv1alpha1.PlatformAgent{ObjectMeta: metav1.ObjectMeta{Name: "other", Namespace: agent.Namespace}}
+		// This agent is the newer of the two, so the other is the active one
+		// and this one writes nothing (by creation time, not by name).
+		agent, other := keyAgentsByAge(t)
 		r, cl, _ := inferenceKeysFixture(t, other)
+		setStoredAgentCreated(t, r, agent)
 		out := r.reconcileInferenceKeys(ctx, agent)
 		if out.condition == nil || out.condition.Reason != inferenceKeysReasonNotWritten || !strings.Contains(out.condition.Message, "2 PlatformAgents") {
 			t.Errorf("condition %+v", out.condition)
@@ -1957,5 +1959,65 @@ func TestTheConditionIsWrittenAfterTheRecordMovedTheVersion(t *testing.T) {
 	}
 	if len(recordedSecretUIDs(stored)) == 0 {
 		t.Error("the record was lost")
+	}
+}
+
+// keyAgentsByAge returns the fixture's agent, created an hour after other,
+// and other, so other is the namespace's active agent by creation time. The
+// older one's name sorts after the newer one's, so a name-order fallback
+// would pick the wrong one.
+func keyAgentsByAge(t *testing.T) (*agentv1alpha1.PlatformAgent, *agentv1alpha1.PlatformAgent) {
+	t.Helper()
+	base := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	agent := inferenceKeysTestAgent()
+	agent.CreationTimestamp = metav1.NewTime(base.Add(time.Hour))
+	other := &agentv1alpha1.PlatformAgent{ObjectMeta: metav1.ObjectMeta{
+		Name: "zzz-older", Namespace: agent.Namespace, UID: "older-uid", CreationTimestamp: metav1.NewTime(base),
+	}}
+	return agent, other
+}
+
+// setStoredAgentCreated gives the fixture's stored copy of agent the creation
+// time agent carries, which the namespace list reads.
+func setStoredAgentCreated(t *testing.T, r *PlatformAgentReconciler, agent *agentv1alpha1.PlatformAgent) {
+	t.Helper()
+	var stored agentv1alpha1.PlatformAgent
+	if err := r.Get(context.Background(), client.ObjectKeyFromObject(agent), &stored); err != nil {
+		t.Fatal(err)
+	}
+	stored.CreationTimestamp = agent.CreationTimestamp
+	if err := r.Update(context.Background(), &stored); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The active (older) agent writes its caller keys though a newer, parked
+// agent shares the namespace; the parked one is refused. Before the active
+// agent rule, any second agent stopped both.
+func TestTheActiveAgentWritesItsKeysBesideAParkedOne(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	parked := &agentv1alpha1.PlatformAgent{ObjectMeta: metav1.ObjectMeta{
+		// Sorts first by name, so a name or list-order pick would choose it.
+		Name: "aaa-parked", Namespace: "test-ns", UID: "parked-uid", CreationTimestamp: metav1.NewTime(base.Add(time.Hour)),
+	}}
+	r, cl, agent := inferenceKeysFixture(t, parked)
+	agent.CreationTimestamp = metav1.NewTime(base)
+	setStoredAgentCreated(t, r, agent)
+	if err := r.Get(ctx, client.ObjectKeyFromObject(agent), agent); err != nil {
+		t.Fatal(err)
+	}
+
+	out := r.reconcileInferenceKeys(ctx, agent)
+	if out.condition != nil && out.condition.Reason == inferenceKeysReasonNotWritten {
+		t.Fatalf("the active agent was refused beside a parked one: %+v", out.condition)
+	}
+	if got, _ := readCallerKeysMap(t, cl, agent); len(got) == 0 {
+		t.Fatal("the active agent wrote no caller keys")
+	}
+
+	out = r.reconcileInferenceKeys(ctx, parked)
+	if out.condition == nil || out.condition.Reason != inferenceKeysReasonNotWritten || !strings.Contains(out.condition.Message, "not the active one") {
+		t.Fatalf("the parked agent's outcome = %+v, want NotWritten as not the active one", out.condition)
 	}
 }

@@ -339,3 +339,31 @@ func TestManifestCommandFromGitRefusesAPersonaThatDoesNotLoad(t *testing.T) {
 		t.Fatal("manifest --git accepted a persona whose persona.yaml doesn't parse")
 	}
 }
+
+// manifest --git checks the optional block strictly too, as every authoring
+// command does (#9071).
+func TestManifestCommandFromGitRefusesAnUnknownOptionalKey(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
+	repo := t.TempDir()
+	dir := filepath.Join(repo, "persona")
+	if err := os.Rename(copyDir(t, "../../lib/persona/testdata/example"), dir); err != nil {
+		t.Fatal(err)
+	}
+	manifest := filepath.Join(dir, "persona.yaml")
+	data, err := os.ReadFile(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(manifest, append(data, []byte("optional:\n  laterField: 1\n")...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "-C", repo, "init", "-q").CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v\n%s", err, out)
+	}
+	var out, errb strings.Builder
+	if code := run([]string{"manifest", "--git", "--in", dir}, &out, &errb); code == 0 || !strings.Contains(errb.String(), "optional.laterField: is not a known optional field") {
+		t.Fatalf("manifest --git: exit %d, stderr %q; want an unknown optional key refused", code, errb.String())
+	}
+}

@@ -1434,11 +1434,12 @@ class RuntimeTest(unittest.TestCase):
                 self._incident(adapter)
                 check(adapter)
 
-    def _options_incident(self, adapter, *replies, recommended=None, user=None):
+    def _options_incident(self, adapter, *replies, recommended=None, user=None, text=None):
         """An alert with one option button per entry of ``replies``, the last one clicked by ``user``.
 
         Each entry names an option as "<its reply>: <its title>". The button shows the title and
-        carries the reply alone, as ``slack_ux_incident`` draws it.
+        carries the reply alone, and the message's text offers each title whole, as
+        ``slack_ux_incident`` draws and writes them. ``text`` replaces that text.
         """
         forms = [runtime.BUTTON_FORM.fullmatch(reply) for reply in replies]
         choices = [
@@ -1446,10 +1447,14 @@ class RuntimeTest(unittest.TestCase):
             if form.group(1) else (form.group(2), incident.SINGLE_REPLY, i == recommended)
             for i, form in enumerate(forms)
         ]
-        triage = {"headline": "Pod OOMKilled", "links": [], "fold_title": "Options", "choices": choices}
+        triage = {
+            "headline": "Pod OOMKilled", "links": [], "fold_title": "Options", "choices": choices,
+            "titles": [incident._own_title(form.group(2)) for form in forms],
+        }
         body, action = _alert_choice(len(replies) - 1, "")
         if user is not None:
             body["user"] = user
+        body["message"]["text"] = incident.fallback_text(triage) if text is None else text
         body["message"]["blocks"] = incident.blocks_triage(triage, [])
         clicked = body["message"]["blocks"][1]["elements"][len(replies) - 1]
         action["text"], action["value"] = clicked["text"], clicked["value"]
@@ -1476,10 +1481,10 @@ class RuntimeTest(unittest.TestCase):
                 "apply A: Don't restart it", f"apply B: {presenter._clip(long_title, presenter.BUTTON_TEXT_MAX)}",
                 "apply C: Scale &amp; wait",
             )),
-            # The alert's text offers the title whole, and the button shows a stem of it: text that
-            # starts with the stem is that option's, as far as the button can tell.
+            # The alert's text offers the title whole, and the button shows a stem of it: the whole
+            # title is that option's too.
             (quoted, self._drops, (f"apply B: {long_title}", f"apply Option B: {long_title}.")),
-            # Less than the stem, the stem under another letter, and the start of a title no button clips.
+            # Less than the stem, the title under another letter, and the start of a title no button clips.
             (quoted, self._runs, (
                 f"apply B: {long_title[:40]}", f"apply C: {long_title}", "apply A: Don't restart it now",
             )),
@@ -1492,9 +1497,132 @@ class RuntimeTest(unittest.TestCase):
                     self._options_incident(adapter, *labels)
                     check(adapter)
 
+    def test_other_words_after_a_clipped_title_do_not_drop_the_click(self):
+        title = "Roll back checkout-gateway to the last revision that served without OOMKills in prod"
+        lettered = ("apply Option A: Raise the limit", f"apply Option B: {title}")
+        # The labels of the alert, the recommended option, and how a reply names the clipped option.
+        forms = ((lettered, None, "apply B"), (lettered, 1, "apply Option B"), ((f"apply: {title}",), None, "apply"))
+        for labels, recommended, reply in forms:
+            # The recommended button clips the title shorter, to keep room for its suffix.
+            room = presenter.BUTTON_TEXT_MAX - (len(incident.RECOMMENDED_SUFFIX) if recommended else 0)
+            shown = presenter._clip(title, room)
+            stem = shown.removesuffix("…")
+            self.assertLess(len(stem), len(title))
+            cases = (
+                # The title to its end, whole or as the button shows it, with the ellipsis or without.
+                (self._drops, f"{reply}: {title}"),
+                (self._drops, f"{reply}: {title.lower()}."),
+                (self._drops, f"{reply}: {shown}"),
+                (self._drops, f"{reply}: {stem}"),
+                # Other words after the whole title, and after the shown part of it.
+                (self._runs, f"{reply}: {title}, then wait for the canary"),
+                (self._runs, f"{reply}: {title} - wait, not yet"),
+                (self._runs, f"{reply}: {stem} but not in prod"),
+                (self._runs, f"{reply}: {shown} but not in prod"),
+                # More than the button shows and less than the whole title.
+                (self._runs, f"{reply}: {title.rsplit(' ', 1)[0]}"),
+            )
+            for check, text in cases:
+                with self.subTest(recommended=recommended, text=text):
+                    importlib.reload(runtime)
+                    adapter = _Adapter(replies=[{"type": "message", "user": "U2", "text": text, "ts": "223.000"}])
+                    self._options_incident(adapter, *labels, recommended=recommended)
+                    check(adapter)
+
+    def test_a_clipped_title_counts_whole_only_as_the_alerts_text_offers_it(self):
+        title = "Roll back checkout-gateway to the last revision that served without OOMKills in prod"
+        shown = presenter._clip(title, presenter.BUTTON_TEXT_MAX)
+        labels = ("apply Option A: Raise the limit", f"apply Option B: {title}")
+        lead, sep = presenter.CHOICES_LEAD, presenter.CHOICE_SEPARATOR
+        offers = f"{lead}apply Option A: Raise the limit{sep}apply Option B: {title}"
+        texts = (
+            # No line of offers.
+            "*Pod OOMKilled*",
+            # The offer of another letter, and an offer of B that does not start as the button does.
+            f"*Pod OOMKilled*\n{lead}apply Option A: Raise the limit",
+            f"*Pod OOMKilled*\n{lead}apply Option A: {title}{sep}apply Option B: Restore the secret",
+            # The same line where the alert builder does not write it: under the first paragraph,
+            # which is the report, and before the last line of the first paragraph.
+            f"*Pod OOMKilled*\n\n{offers}",
+            f"{offers}\n*Pod OOMKilled*",
+        )
+        for alert_text in texts:
+            for check, typed in (
+                (self._runs, f"apply B: {title}"),
+                (self._runs, "apply B: Restore the secret"),
+                (self._drops, f"apply B: {shown}"),
+                (self._drops, f"apply B: {shown.removesuffix('…')}"),
+            ):
+                with self.subTest(alert_text=alert_text, typed=typed):
+                    importlib.reload(runtime)
+                    adapter = _Adapter(replies=[{"type": "message", "user": "U2", "text": typed, "ts": "223.000"}])
+                    self._options_incident(adapter, *labels, text=alert_text)
+                    check(adapter)
+
+    def test_a_button_that_shows_its_whole_title_takes_no_other_title_from_the_alerts_text(self):
+        labels = ("apply Option A: Raise the limit", "apply Option B: Restore the secret")
+        lead, sep = presenter.CHOICES_LEAD, presenter.CHOICE_SEPARATOR
+        alert_text = f"*Pod OOMKilled*\n{lead}apply Option A: Raise the limit{sep}apply Option B: Restore the secret and wait"
+        for check, typed in ((self._drops, "apply B: Restore the secret"), (self._runs, "apply B: Restore the secret and wait")):
+            with self.subTest(typed=typed):
+                importlib.reload(runtime)
+                adapter = _Adapter(replies=[{"type": "message", "user": "U2", "text": typed, "ts": "223.000"}])
+                self._options_incident(adapter, *labels, text=alert_text)
+                check(adapter)
+
+    def test_a_clipped_title_with_a_link_counts_whole_as_slack_sends_it(self):
+        # Slack sends a url as <url>, in the alert's text and in a typed reply.
+        title = "Open https://grafana.example.com/d/abc and compare the memory of checkout-gateway with last week"
+        linked = title.replace("https://grafana.example.com/d/abc", "<https://grafana.example.com/d/abc>")
+        self.assertTrue(presenter._clip(title, presenter.BUTTON_TEXT_MAX).endswith("…"))
+        labels = ("apply Option A: Raise the limit", f"apply Option B: {title}")
+        lead, sep = presenter.CHOICES_LEAD, presenter.CHOICE_SEPARATOR
+        alert_text = f"*Pod OOMKilled*\n{lead}apply Option A: Raise the limit{sep}apply Option B: {linked}\n\nreport"
+        for check, typed in (
+            (self._drops, f"apply B: {linked}"),
+            (self._drops, f"apply B: {title}"),
+            (self._runs, f"apply B: {linked} and then the limits"),
+        ):
+            with self.subTest(typed=typed):
+                importlib.reload(runtime)
+                adapter = _Adapter(replies=[{"type": "message", "user": "U2", "text": typed, "ts": "223.000"}])
+                self._options_incident(adapter, *labels, text=alert_text)
+                check(adapter)
+
+    def test_the_offers_of_an_alerts_text_are_read_by_letter(self):
+        lead, sep = presenter.CHOICES_LEAD, presenter.CHOICE_SEPARATOR
+        cases = (
+            ("", {}),
+            ("*Pod OOMKilled*\nno offers here", {}),
+            (f"*Pod OOMKilled*\n{lead}apply: Roll back checkout-gateway", {"": "Roll back checkout-gateway"}),
+            (
+                f"*Pod OOMKilled*\n{lead}apply Option A: Raise the limit{sep}apply Option B: Restore the secret\n\nreport",
+                {"A": "Raise the limit", "B": "Restore the secret"},
+            ),
+            # A separator in a title: the part after it is no offer, so it stays in that title.
+            (
+                f"{lead}apply Option A: Scale down{sep}then up{sep}apply Option B: apply: the fix",
+                {"A": f"Scale down{sep}then up", "B": "apply: the fix"},
+            ),
+            # A link as Slack sends it is read as it was typed.
+            (
+                f"{lead}apply Option A: Open <https://grafana.example.com/d/x>{sep}"
+                "apply Option B: Drain <http://checkout.example.com|checkout.example.com>",
+                {"A": "Open https://grafana.example.com/d/x", "B": "Drain checkout.example.com"},
+            ),
+            # Only the last line of the first paragraph is the line of offers: the same words in
+            # another line of it, or under it in the report, are not.
+            (f"{lead}apply Option A: Raise the limit\n*Pod OOMKilled*", {}),
+            (f"*Pod OOMKilled*\n\n{lead}apply Option A: Raise the limit", {}),
+            (f"*Pod OOMKilled*\n{lead}apply Option A: Raise the limit\n\n{lead}apply Option A: Drop the limit", {"A": "Raise the limit"}),
+        )
+        for text, titles in cases:
+            with self.subTest(text=text):
+                self.assertEqual(runtime._offered_titles(text), titles)
+
     def test_a_title_clipped_after_a_sentence_end_counts_whole_too(self):
         # The clip cuts at a space. After a "." or "!" the button shows that mark before the
-        # ellipsis, and the typed whole title still starts with the button's stem.
+        # ellipsis, and the whole title that the alert's text offers still starts as the button does.
         for end in ".!":
             title = (
                 f"Roll back payments-api to the release of 14:02 and wait for the rollout{end} "
@@ -1700,6 +1828,11 @@ class RuntimeTest(unittest.TestCase):
             (f"apply B: {typed_title}", self._drops),
             (f"apply B: {typed_title.removesuffix('…')}", self._drops),
             ("apply B: Restore the secret", self._runs),
+            # The value of such a button holds the whole title. Other words after the title, or
+            # after the part that the button shows, are another reply.
+            (f"apply B: {title}", self._drops),
+            (f"apply B: {title} and then wait", self._runs),
+            (f"apply B: {typed_title.removesuffix('…')} but not yet", self._runs),
         ):
             with self.subTest(typed=typed):
                 importlib.reload(runtime)

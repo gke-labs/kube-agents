@@ -336,6 +336,8 @@ the issue.
 
 **Tool pins.** A job of the same weekly workflow reports the pins of these tools in the image
 Dockerfiles: helm, yq and tofu in `deploy/sandbox/Dockerfile`, and gh in `deploy/docker/Dockerfile`.
+The report also has a row for Node and a row for kubectl, which stay a bump by hand; the next
+paragraph has their rules, and the rest of this one is about the four tools above.
 gh pins a version and the sha256 of the download for amd64 and for arm64, plus the sha256 of the
 license text that the image ships (`GH_LICENSE_SHA256`), read from the source repository at the tag
 of the version. helm, yq and tofu are compiled from their Go modules in builder stages, so each
@@ -361,9 +363,19 @@ one patch file, the artifact `tool-pin-patch`. To apply it, run
 root, and open a pull request with the change. A Critical or High security fix does not wait for
 the weekly run or for the cooldown: bump the pin by hand at once. A run by hand with `skip_cooldown`
 on, and `dry_run` left on, gives the patch for a release that is younger than 7 days. That patch
-holds each tool with a newer patch release; remove the part of a tool that must wait. kubectl,
-leeway and gcloud stay a bump by hand. kubectl has a copy in each Dockerfile that installs it, and a
-version change measures its cost table again. The Go that compiles yq, helm, leeway and tofu is not
+holds each of those four tools with a newer patch release; remove the part of a tool that must wait.
+
+Node, kubectl, leeway and gcloud stay a bump by hand. The report has a row for Node (`NODE_VERSION`
+in `deploy/docker/Dockerfile`) and a row for kubectl (`KUBECTL_VERSION` in
+`deploy/sandbox/Dockerfile`), and the patch never holds them. A newer release on the line of such a
+pin shows with the words `by hand`, and the cooldown applies to it. The line of Node is its major
+(`26`); the line of kubectl is its minor (`1.36`), and a newer minor shows as a newer line. kubectl
+has a copy in each Dockerfile that installs it, and a version change measures its cost table again.
+The report reads the copy in `deploy/sandbox/Dockerfile` only. A Node bump moves `NODE_VERSION` and
+the two `NODE_SHA256_*` lines below it, with the digests from the `SHASUMS256.txt` of the release. leeway and gcloud are not in the
+report.
+
+The Go that compiles yq, helm, leeway and tofu is not
 a tool pin: it is the Go builder image (`GOLANG_VERSION`), and `*_MIN_GO_VERSION` in the Dockerfile
 (`YQ_MIN_GO_VERSION`, `HELM_MIN_GO_VERSION`, `LEEWAY_MIN_GO_VERSION`, `OPENTOFU_MIN_GO_VERSION`)
 is the lowest Go each build accepts. The builder tag names a Go patch, so the images do not take a
@@ -1012,7 +1024,10 @@ Before enabling on-demand mode, verify two runtime assumptions against the live 
 `GITHUB_TOKEN` sees `OWNER`/`MEMBER` in GraphQL `authorAssociation` for private org members (see
 [`pr-comment-conversation.md`](designs/pr-comment-conversation.md) — installation tokens without org
 `members: read` can return `CONTRIBUTOR`), and (b) that one real comment post succeeds under the
-`permission-pull-requests: write`-only App token. To switch the blocking job to on-demand: (1) list
+`permission-pull-requests: write`-only App token. For (b), run `auto-enqueue.yml` by hand with
+`smoke_trigger_test_pr` set to your own open pull request and `dry_run` off: the run mints that
+token, posts one test comment that is not a command, and skips the sweep.
+To switch the blocking job to on-demand: (1) list
 the posting App under `trusted_apps` in `GoogleCloudPlatform/oss-test-infra`'s
 `prow/oss/plugins.yaml`, (2) set `SMOKE_TRIGGER_MODE=approval` (and
 `SMOKE_TRIGGER_ALLOW_EXTERNAL=true` only after `trusted_apps` is live, otherwise approved external

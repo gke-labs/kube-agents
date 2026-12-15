@@ -188,6 +188,10 @@ func provision(t *testing.T, url string) {
 	if _, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: lib.NotifyThreadsBucket, History: 1, TTL: 7 * 24 * time.Hour}); err != nil {
 		t.Fatalf("create %s: %v", lib.NotifyThreadsBucket, err)
 	}
+	// `nats kv add EVENT_REPORTS`: an event trigger's runs.
+	if _, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: lib.EventReportsBucket, History: 1, TTL: 14 * 24 * time.Hour}); err != nil {
+		t.Fatalf("create %s: %v", lib.EventReportsBucket, err)
+	}
 }
 
 // deleteTasksStream takes the task stream away, which is how a test makes the

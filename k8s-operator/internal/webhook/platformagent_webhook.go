@@ -109,12 +109,6 @@ const (
 // both claims to a size no disk can reach, and a claim cannot shrink back.
 var maxStorageSize = resource.MustParse("64Ti")
 
-// restrictedServiceAccounts is the set of high-privilege service account names forbidden in PlatformAgent spec.
-var restrictedServiceAccounts = map[string]struct{}{
-	"cluster-admin": {},
-	"system:admin":  {},
-}
-
 // log is for logging in this package.
 var platformagentlog = logf.Log.WithName("platformagent-resource")
 
@@ -497,10 +491,11 @@ func (v *PlatformAgentCustomValidator) validatePlatformAgent(ctx context.Context
 	// at webhook admission time.
 	if platformAgent.Spec.Security != nil && platformAgent.Spec.Security.ServiceAccountName != "" {
 		sa := platformAgent.Spec.Security.ServiceAccountName
-		if _, isRestricted := restrictedServiceAccounts[sa]; isRestricted {
+		// The controller parks on the same rule (controller.RestrictedServiceAccountName).
+		if controller.RestrictedServiceAccountName(sa) {
 			allErrs = append(allErrs, field.Forbidden(
 				field.NewPath("spec", "security", "serviceAccountName"),
-				fmt.Sprintf("binding to privileged service account %q is forbidden", sa),
+				controller.RestrictedServiceAccountMessage(sa),
 			))
 		}
 		// The name the broker and its Workload Identity binding run as must not

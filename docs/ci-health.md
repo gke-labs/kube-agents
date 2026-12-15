@@ -679,7 +679,12 @@ a not-evaluated run, a lost pod and a deadline kill.
   the gate is healthy and what failed passes on other pull requests' recent
   runs, that it looks specific to this pull request; a mix says both;
 - the run's wall clock and links: the build log, `run.html#build=<build id>`
-  on the dashboard, and the incident brief when there is an incident.
+  on the dashboard, and the incident brief when there is an incident;
+- when the run replayed recorded answers for some cases, one line saying some
+  requests were served from replay (or that replay counts are unavailable for
+  part of the run), with no count and a link to the run page, which has the
+  counts or the reason they are unavailable
+  ([Replay in presubmits](../hack/replay-proxy/README.md#replay-in-presubmits)).
 
 The pull request is public, so the comment names no case and prints no case
 count, repetition count, reason or agent text: which cases failed, how many
