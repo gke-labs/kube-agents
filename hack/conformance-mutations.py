@@ -240,6 +240,86 @@ MUTATIONS: list[Mutation] = [
         "the host cluster, so a task the dispatcher gave no target still works",
     ),
     Mutation(
+        'A3-project-task-other-project-in-a-path',
+        'agents/platform/scripts/task_confinement.py',
+        ('    for project in _EMBEDDED_PROJECT.findall(value):\n        if project != target.project:',
+         '    for project in _EMBEDDED_PROJECT.findall(value):\n        if False and project != target.project:'),
+        'test_A3_a_project_task_call_naming_another_project_is_refused',
+        'read a projects/<id> path as free text, so a describe or a logging read names any project',
+    ),
+    Mutation(
+        'A3-project-task-runs-kubectl',
+        'agents/platform/scripts/task_confinement.py',
+        ('        if not local:\n            raise ConfinementRefusal(\n                f"this profile task\'s target is project {target.project} and no cluster, so kubectl reaches',
+         '        if False:\n            raise ConfinementRefusal(\n                f"this profile task\'s target is project {target.project} and no cluster, so kubectl reaches'),
+        'test_A3_a_project_task_gets_no_kubectl_and_no_cluster_credential',
+        "let a project task's kubectl run isolated rather than refused, so a project-wide kubectl looks harmless",
+    ),
+    Mutation(
+        'A3-project-task-location-left-to-a-default',
+        'agents/platform/scripts/task_confinement.py',
+        ('    if project_task and command in GCLOUD_PROJECT_TASK_NEEDS_LOCATION:',
+         '    if False and project_task and command in GCLOUD_PROJECT_TASK_NEEDS_LOCATION:'),
+        'test_A3_a_project_task_names_a_location_where_the_call_needs_one',
+        'let a describe or node-pool read with no location run, gcloud filling it from a stored default the broker never sees',
+    ),
+    Mutation(
+        'A3-project-task-empty-location',
+        'agents/platform/scripts/task_confinement.py',
+        ('            if name in GCLOUD_LOCATION_FLAGS | {GCLOUD_CLUSTER_FLAG} and not value.strip():',
+         '            if False and name in GCLOUD_LOCATION_FLAGS | {GCLOUD_CLUSTER_FLAG} and not value.strip():'),
+        'test_A3_a_project_task_names_no_empty_location_or_cluster',
+        'let an empty --location or --cluster through, gcloud filling it from a stored default the broker never sees',
+    ),
+    Mutation(
+        'A3-project-task-member-lookup',
+        'agents/platform/scripts/task_confinement.py',
+        ('        if command in GCLOUD_PROJECT_TASK_REFUSED_COMMANDS:',
+         '        if False and command in GCLOUD_PROJECT_TASK_REFUSED_COMMANDS:'),
+        'test_A3_a_project_task_makes_no_member_lookup',
+        'give a project task the Shared VPC and Metrics Scope lookups a cluster task has, which name other projects',
+    ),
+    Mutation(
+        'A3-project-task-scope-above-a-project',
+        'agents/platform/scripts/task_confinement.py',
+        ('        if name in GCLOUD_ORG_SCOPE_FLAGS:',
+         '        if False and name in GCLOUD_ORG_SCOPE_FLAGS:'),
+        'test_A3_a_project_task_reads_no_projectless_surface_and_no_scope_above_a_project',
+        'admit --organization beside a project read, since the command itself is on the confined list',
+    ),
+    Mutation(
+        'A3-project-task-relay-read',
+        'agents/platform/scripts/credential_proxy.py',
+        ('    if not isinstance(target, ClusterTarget):\n        return task_confinement.RULE_TASK_TARGET, PROFILE_API_RELAY_PROJECT_TASK\n',
+         '    if False:\n        return task_confinement.RULE_TASK_TARGET, PROFILE_API_RELAY_PROJECT_TASK\n'),
+        'test_A3_a_project_task_gets_no_cloud_api_relay_read',
+        "let a project task through to the relay's cluster-shaped checks before the broker-surface design decides its grant",
+    ),
+    Mutation(
+        'A3-project-task-excluded-project-runs',
+        'agents/platform/scripts/scope_exclude.py',
+        ('            if project_excluded(project, patterns):',
+         '            if False and project_excluded(project, patterns):'),
+        'test_A3_an_excluded_project_runs_no_project_task',
+        'check only excluded clusters for a project task, as the broker did before, so an excluded project gets a task',
+    ),
+    Mutation(
+        'A3-project-task-runs-under-hold-all',
+        'agents/platform/scripts/scope_exclude.py',
+        ('        self.holds.check_all()\n',
+         '        pass\n'),
+        'test_A3_a_hold_on_every_cluster_stops_a_project_task_and_one_on_a_cluster_does_not',
+        'skip the holds for a project task because it names no cluster, so spec.hold.all leaves its reads running',
+    ),
+    Mutation(
+        'A3-project-task-listing-unfiltered',
+        'agents/platform/scripts/credential_proxy.py',
+        ('LISTING_FILTERED_ROLES = frozenset({CALLER_ROLE_SESSION, CALLER_ROLE_PROFILE})',
+         'LISTING_FILTERED_ROLES = frozenset({CALLER_ROLE_SESSION})'),
+        'test_A3_a_project_task_lists_and_reads_no_excluded_cluster',
+        "drop the profile role from the listing filter, so a project task's clusters list shows an excluded cluster",
+    ),
+    Mutation(
         "A3-profile-reaches-forge",
         "agents/platform/scripts/credential_proxy.py",
         ('    ("/v1/forge/", (CALLER_ROLE_SHELL,)),\n',
@@ -514,6 +594,39 @@ MUTATIONS: list[Mutation] = [
         "further down, which a read never reaches",
     ),
     Mutation(
+        "A3-batch-listing-skips-the-managed-list",
+        "agents/platform/scripts/credential_proxy.py",
+        ('            if project is None and not self._repository_is_permitted(repository, forge):\n'
+         '                if self.repository_refusal_status == HTTPStatus.SERVICE_UNAVAILABLE:\n'
+         '                    return TOOL_STATUS_ERROR\n'
+         '                return TOOL_STATUS_BLOCKED\n'
+         '            if not isinstance(forge, providers.StubForge):\n',
+         '            if not isinstance(forge, providers.StubForge):\n'),
+        "test_A3_the_batch_listing_refuses_a_repository_that_is_not_declared",
+        "resolve each name of a batch listing for its forge and leave the managed "
+        "list to the verb, which never asks it -- any repository the token reaches is read",
+    ),
+    Mutation(
+        "A3-batch-listing-checks-the-first-name-only",
+        "agents/platform/scripts/credential_proxy.py",
+        ('        reached: set[str] = set()\n        for name in named:\n',
+         '        reached: set[str] = set()\n        for name in named[:1]:\n'),
+        "test_A3_a_batch_that_mixes_declared_and_undeclared_repositories_is_refused_whole",
+        "check the repository a batch listing leads with, as the single-repository "
+        "gate checks its one name, so an undeclared repository rides in behind a declared one",
+    ),
+    Mutation(
+        "A3-batch-answer-read-by-position",
+        "agents/platform/scripts/vcs_broker.py",
+        ('                        answers[index] = self._batch_entry(shape, (found or {}).get(bound[index].repo), viewer)\n',
+         '                        answers[index] = self._batch_entry(\n'
+         '                            shape, list((found or {}).values())[chunk.index(index)], viewer\n'
+         '                        )\n'),
+        "test_A3_a_batch_answer_never_carries_a_row_from_an_undeclared_repository",
+        "take a combined answer's entries in the order the forge gave them, not by "
+        "the name each was asked under, so an entry for another repository is handed to a caller",
+    ),
+    Mutation(
         "A3-profile-write-needs-no-permit-gate",
         "agents/platform/scripts/credential_proxy.py",
         ('    if ungated:\n        raise ValueError(\n',
@@ -554,8 +667,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-profile-capabilities-skips-the-managed-list",
         "agents/platform/scripts/credential_proxy.py",
-        ('                resolves = vcs_verb_asks_managed_list(role, verb) and outside is None\n',
-         '                resolves = verb not in vcs_broker.UNGATED_VERBS and outside is None\n'),
+        ('                resolves = vcs_verb_asks_managed_list(role, verb) and outside is None and not batch\n',
+         '                resolves = verb not in vcs_broker.UNGATED_VERBS and outside is None and not batch\n'),
         "test_A3_a_profile_callers_capabilities_is_held_to_the_managed_list",
         "decide the resolve from the ungated set alone again, as the dispatch "
         "did before, since capabilities spends no credential -- with the verb "
@@ -2056,6 +2169,24 @@ MUTATIONS: list[Mutation] = [
         "binds, or the quota project, is a second place for another project",
     ),
     Mutation(
+        "A3-profile-relay-admits-a-key-in-another-form",
+        "agents/platform/scripts/credential_proxy.py",
+        ('        if pair and not PROFILE_API_RELAY_QUERY_KEY_FORM.fullmatch(api_relay_decoded_query_key(pair)):\n',
+         '        if False:\n'),
+        "test_A3_a_profile_relay_read_has_no_query_key_that_names_another_project",
+        "skip the form of a query key, so the profile check holds a key to "
+        "its list of names alone",
+    ),
+    Mutation(
+        "A3-profile-relay-holds-no-dollar-spelling",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    for spelling in (key, f"${key}")\n',
+         '    for spelling in (key,)\n'),
+        "test_A3_a_profile_relay_read_has_no_query_key_that_names_another_project",
+        "hold each key of the profile check bare only, so the check reads "
+        "one of the two spellings of a key",
+    ),
+    Mutation(
         "A3-profile-relay-accepts-a-project-number",
         "agents/platform/scripts/credential_proxy.py",
         ('    if scope_exclude.PROJECT_NUMBER.fullmatch(project):\n',
@@ -2121,6 +2252,24 @@ MUTATIONS: list[Mutation] = [
         "test_A3_the_relay_strip_reads_a_credential_key_in_each_form_the_profile_check_reads",
         "read one key in each `&` pair, so a credential key behind a `;` "
         "stays in the query that the relay forwards",
+    ),
+    Mutation(
+        "A3-relay-key-reader-keeps-leading-byte-order-marks",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    return api_relay_decoded_query_key(pair).lstrip(API_RELAY_QUERY_KEY_BOM)\n',
+         '    return api_relay_decoded_query_key(pair)\n'),
+        "test_A3_the_relay_strip_reads_a_credential_key_in_each_form_the_profile_check_reads",
+        "leave leading byte order marks on a query key, so the reader gives "
+        "the key with its marks",
+    ),
+    Mutation(
+        "A3-relay-strip-holds-no-dollar-spelling",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    "$key", "$access_token", "$oauth_token", "$bearer_token",\n',
+         ''),
+        "test_A3_the_relay_strip_reads_a_credential_key_in_each_form_the_profile_check_reads",
+        "hold each stripped key bare only, so the strip reads one of the "
+        "two spellings of a key",
     ),
     Mutation(
         "A3-relay-handler-forwards-the-callers-query",
@@ -6680,6 +6829,40 @@ Mutation(
         "add a peer to the dispatcher's fence admitting every pod in its "
         "namespace, the agent's own sandbox included on a single-namespace "
         "install, to the counter",
+    ),
+    Mutation(
+        "C1-span-egress-every-address",
+        "k8s-operator/internal/controller/platformagent_a2a_spans.go",
+        ("			NamespaceSelector: &metav1.LabelSelector{\n",
+         "			IPBlock: &networkingv1.IPBlock{CIDR: \"0.0.0.0/0\"},\n			NamespaceSelector: &metav1.LabelSelector{\n"),
+        "test_C1_the_a2a_gateway_reaches_the_span_collector_on_one_port_in_one_namespace",
+        "give the gateway's span rule an ipBlock for every address, which "
+        "opens the gateway's egress to the internet on the collector port",
+    ),
+    Mutation(
+        "C1-span-egress-second-port",
+        "k8s-operator/internal/controller/platformagent_a2a_spans.go",
+        ("Ports: []networkingv1.NetworkPolicyPort{tcpPort(a2aSpanCollectorPort)},",
+         "Ports: []networkingv1.NetworkPolicyPort{tcpPort(a2aSpanCollectorPort), tcpPort(apiServerHTTPSPort)},"),
+        "test_C1_the_a2a_gateway_reaches_the_span_collector_on_one_port_in_one_namespace",
+        "add a second port to the gateway's span rule, so the collector's "
+        "namespace is reachable on more than OTLP/HTTP",
+    ),
+    Mutation(
+        "C1-span-egress-without-a-namespace",
+        "k8s-operator/internal/controller/platformagent_a2a_spans.go",
+        ("	if collectorNamespace == \"\" {\n		return nil\n	}\n", ""),
+        "test_C1_the_a2a_gateway_reaches_the_span_collector_on_one_port_in_one_namespace",
+        "render the span rule with no namespace to name, an empty selector "
+        "that admits every namespace's pods on the collector port",
+    ),
+    Mutation(
+        "C1-span-egress-export-off-still-rendered",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent-settled.yaml",
+        ("  name: platformagent-a2a-gateway-egress\n", "  name: platformagent-a2a-gateway-egress-gone\n"),
+        "test_C1_the_a2a_gateway_reaches_the_span_collector_on_one_port_in_one_namespace",
+        "rename the gateway's egress policy in the settled golden, so the "
+        "export-off check reads no policy at all",
     ),
     Mutation(
         "C1-kube-proxy-proxy-port-admits-every-pod",

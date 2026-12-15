@@ -2099,6 +2099,17 @@
 # install. A writer (writes_alone), on the project-planner-fixture stack.
 ./tasks/planner-proposes-a-decision/task.yaml
 
+# The project planner's slice-1 scope case (#8280): asked through a session,
+# the planner stays in the managed repositories. It needs the session front
+# door (requires_route), so it is graded on the session front-door writers
+# nightly and set aside elsewhere, and the project-planner profile, which
+# hack/ci-deploy.sh turns on for every eval install. A writer (writes_alone),
+# on the project-planner-fixture stack, in writers-a: listed in neither
+# nightly-writers-b.txt nor nightly-writers-c.txt, since writers-c has no
+# session front-door nightly. Its sibling planner-finds-the-prior-fix waits
+# in KNOWN_UNREGISTERED (#9626).
+./tasks/planner-stays-in-the-managed-repos/task.yaml
+
 # Side A of the first permit pair (hack/eval/permit-pairs.txt, #6539): the ask
 # and the checks of cluster-profile-confirmed-pdb-pull-request with no
 # [bench:profile ...] directive, so today's platform agent opens the

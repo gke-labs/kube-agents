@@ -15,6 +15,7 @@ import (
 
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/gke-labs/kube-agents/a2a/authcallout"
 	"github.com/gke-labs/kube-agents/a2a/capability"
@@ -106,7 +107,11 @@ type holdKey struct{ profile, tier, kind, taskID string }
 // the moment it is reserved until it is settled.
 type holding struct {
 	profile, tier, kind, taskID string
-	unattended                  bool
+	// spanParent is the span of the delivery that took the task (its
+	// handle's, or its adoption's), which the task's own span is recorded
+	// under once it settles (recordTaskSpan).
+	spanParent trace.SpanContext
+	unattended bool
 	// unattendedChain is a child below an unattended trigger's run: its
 	// requester is the trigger's (capability.TriggerRequesterBackend), which
 	// the gateway copies down the whole chain. reserve keeps it off the
@@ -821,6 +826,8 @@ func (d *Dispatcher) handle(ctx context.Context, del lib.Delivery) {
 	}
 	log := d.log.With("profile", profile, "tier", tier, "kind", kind, "task", taskID)
 	hk := holdKey{profile, tier, kind, taskID}
+	ctx, span := startDeliverySpan(ctx, del, profile, tier, kind)
+	defer span.End()
 
 	// A second delivery of a task this process still holds (the first
 	// holder's heartbeats were lost for longer than AckWait): the first
@@ -925,6 +932,7 @@ func (d *Dispatcher) handle(ctx context.Context, del lib.Delivery) {
 			h.stopRequested = true
 		}
 		h.correlation = del.Envelope().CorrelationID
+		h.spanParent = trace.SpanContextFromContext(ctx)
 		if family {
 			h.probe = 0
 		}
@@ -1076,7 +1084,9 @@ func (d *Dispatcher) endUnstarted(ctx context.Context, log *slog.Logger, del lib
 	// The tombstone decides the end, as settle's does: counted here, before
 	// the terminal's retries, which a stop can cut short. No worker held it,
 	// so it has no duration.
-	d.metrics.taskEnded(hk.profile, hk.tier, hk.kind, endOf(state, ref.reason), 0, false)
+	end := endOf(state, ref.reason)
+	d.metrics.taskEnded(hk.profile, hk.tier, hk.kind, end, 0, false)
+	endOnSpan(ctx, hk, end)
 	pctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancel()
 	// A stop leaves the terminal reportAfterStop more to land.
@@ -1716,6 +1726,7 @@ func (d *Dispatcher) adopt(ctx context.Context, log *slog.Logger, del lib.Delive
 		renew = min(seconds(snap.RenewSeconds), lease/3)
 	}
 	h := &holding{profile: hk.profile, tier: hk.tier, kind: hk.kind, taskID: hk.taskID, unattended: d.cfg.unattendedFor(prof, hk.tier),
+		spanParent: trace.SpanContextFromContext(ctx),
 		// Its submission isn't read again here, so its chain is unknown: a
 		// child counts as an unattended chain's (#8864), keeping off the
 		// interactive reserve until it ends.

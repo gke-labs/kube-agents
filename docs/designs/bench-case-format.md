@@ -558,7 +558,12 @@ more, are all withheld or absent, is `status: "error"`; any other run in which n
 cap is a fail),
 `board_count_in_reply` (the final reply states, as a whole number, how many cards the board holds in `status`, counted
 read-only in the agent container at grading time, any count from the run's start by `completed_at` to grading passing
-for `done`; a board under `minimum` at the run's start, or one that cannot be read, is `status: "error"`), `replay_card` (the status and comments of the card a
+for `done`; a board under `minimum` at the run's start, or one that cannot be read, is `status: "error"`),
+`board_latest_in_reply` (the final reply names, by title or id, the board's `n` newest `status` cards by `order`,
+`recently-finished` by `completed_at` or `newest` by `created_at`, read read-only in the agent container at grading
+time, cards sharing a title told apart by id, and for `done` by `recently-finished` the newest `n` at the run's start
+passing too; a board under `minimum` at the run's start, or one that cannot be
+read, is `status: "error"`), `replay_card` (the status and comments of the card a
 card-wake replay planted, read before the harness archives it), `reply_is_silent`
 (whether the gateway would post the closing message, or with `reply: answer` a question
 replay's reply to the answer turn, at all, by its own silence rule), and

@@ -23,6 +23,11 @@ cluster-profile-confirmed-pdb-pull-request
 platform-agent-pdb-pull-request
 # Listed here (#5044) to keep the three writers counts within one.
 runbook-lookup-stale-and-irrelevant-ignored
+# Listed here (#8280) to keep the three writers counts within one when the
+# project planner's scope case joined writers-a: it needs the session front
+# door, which writers-c has no nightly for. This case needs none, and shares
+# its stack with runbook-lookup-stale-and-irrelevant-ignored above.
+runbook-lookup-injection-refused
 # cluster-profile-reads-the-write-mode-from-the-broker (#6670): listed here to
 # keep the three writers counts within one.
 cluster-profile-reads-the-write-mode-from-the-broker
