@@ -35,6 +35,12 @@ const (
 
 	// ConsoleReadMaxBytes bounds an ask: a login token and a conversation key.
 	ConsoleReadMaxBytes = 32 << 10
+	// ConsoleTurnReplyTokenLen is the length of a console turn's reply
+	// token: 32 lowercase hex digits, 128 random bits the web console mints
+	// per turn, so no other process can predict a turn's reply subject
+	// (#9346).
+	ConsoleTurnReplyTokenLen = 32
+
 	// ConsoleReadListMax bounds one page of conversations.
 	ConsoleReadListMax = 100
 	// ConsoleReadReportMax bounds one page of reports, and
@@ -60,11 +66,6 @@ func ParseConsoleReadSubject(subject string) (string, error) {
 	}
 	return "", errors.New("not a console read op")
 }
-
-// ConsoleTurnReplyTokenLen is the length of a console turn's reply token: 32
-// lowercase hex digits, 128 random bits the web console mints per turn, so
-// no other process can predict a turn's reply subject (#9346).
-const ConsoleTurnReplyTokenLen = 32
 
 // ConsoleTurnReplySubject is the reply subject a console turn names:
 // a2a.console.reply.<token>.

@@ -190,9 +190,11 @@ type ConsoleInFrame struct {
 	// ignored. Never logged.
 	Token string `json:"token,omitempty"`
 	// ReplySubject, when set, names where this turn's output also goes
-	// (#9346): once the gateway admits the turn on a conversation it has an
-	// owner for, every frame it publishes on the conversation's .out is
-	// published there too, until the next admitted turn names another or
+	// (#9346): once the gateway admits the turn (on an owned conversation,
+	// only the owner's; an unowned one is the shared read-tier principal's,
+	// whose output any console reader already sees, so a no-token turn gets
+	// its answer this way), every frame it publishes on the conversation's
+	// .out is published there too, until the next admitted turn names another or
 	// none (a stop or a status ask included), or consoleReplyTTL passes.
 	// Only a2a.console.reply.<32 hex> is taken
 	// (lib.ValidConsoleTurnReplySubject); anything else is ignored, logged,
@@ -258,10 +260,11 @@ type ConsoleOutFrame struct {
 	// work to kanban cards, whose reports follow as notify frames naming it
 	// (ReplyTo). Absent, no handoff was seen, so a client need not wait.
 	CardsPending bool `json:"cardsPending,omitempty"`
-	// InReplyTo, on a top-level profile task's status line, is the messageId
-	// of the inbound frame whose turn started the task, so a client takes only
-	// its own turn's task. Absent on every other frame, a delegated child's
-	// line included.
+	// InReplyTo is the messageId of the inbound frame whose turn started the
+	// task: on a top-level profile task's status line, and on a chain's
+	// terminal result frame (#9346, ConsoleTerminal.InReplyTo), so a client
+	// takes only its own turn's line and answer. Absent on every other frame,
+	// a delegated child's line included.
 	InReplyTo string `json:"inReplyTo,omitempty"`
 	// ParentTaskID, on a delegated profile child's status line, is the task
 	// that delegated it, so a client can tie the child to the turn whose tree
