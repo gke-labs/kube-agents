@@ -97,7 +97,8 @@ kube-agents/
 ├── examples/                                      gitops-repo template + inference/
 │                                                  integration READMEs
 ├── k8s-operator/                                  operator, event watcher, Minty READMEs
-├── mocks/                                         mock fleet (mocks/fleet/)
+├── mocks/                                         mock fleet (mocks/fleet/) and
+│                                                  scripted mock LLM (mocks/llm/)
 ├── scripts/                                       installer/, dev/, release/,
 │                                                  feedback_form/ and testdata/ READMEs
 ├── terraform/                                     companion Terraform modules +
