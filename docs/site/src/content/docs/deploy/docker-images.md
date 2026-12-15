@@ -352,7 +352,7 @@ they are the same word for almost every entry, but where they differ the name wi
 `docker.io/pgvector/pgvector` lands as `<prefix>/hindsight-postgresql`. Every consumer below
 assumes that flat layout.
 
-A copy in the mirror keeps the tag. A mirrored install pulls it by tag alone, except the release chart's shipped persona and worker images, which it pulls by digest unless `global.imageRegistryKeepsDigest` is `false` (above).
+A copy in the mirror keeps the tag. A mirrored install pulls it by tag alone, except the release chart's shipped persona and worker images, which it pulls by digest under the conditions above (`global.imageRegistryKeepsDigest: false` turns that off).
 
 ### 2. Point the install at it
 
