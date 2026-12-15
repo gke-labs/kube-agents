@@ -1096,6 +1096,7 @@ func (g *Gateway) publishChildResult(ctx context.Context, rec *SessionRecord, pa
 	if scrubbed {
 		g.log.Warn("child result scrubbed at the gateway: the executor's own scrub let a credential shape through",
 			"child", child.ID, "profile", child.Addressee, "parent", parent.ID, "state", string(state))
+		g.metrics.childResultScrubbed("child_result")
 	}
 	if g.childResultFails != nil && g.childResultFails() {
 		return errors.New("publish: failed by the test hook")
