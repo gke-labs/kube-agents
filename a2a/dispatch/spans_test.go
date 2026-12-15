@@ -86,6 +86,9 @@ func TestAHeldTaskRecordsItsDeliveryAndItsRunInTheGatewaysTrace(t *testing.T) {
 
 	b.submitTraced("tse", "read", lib.SubmitKindTop, "task-1", "cap-ok", gatewayTraceparent)
 	waitFor(t, 15*time.Second, "the task span", func() bool { return len(endedNamed(recorder, taskSpanName)) == 1 })
+	// The handle records the task span when it settles the task and ends its
+	// delivery span when it returns, so the delivery span lands second.
+	waitFor(t, 5*time.Second, "the delivery span", func() bool { return len(endedNamed(recorder, deliverySpanName)) == 1 })
 
 	gateway := trace.SpanContextFromContext(spans.FromTraceparent(context.Background(), gatewayTraceparent))
 	deliveries := endedNamed(recorder, deliverySpanName)
@@ -196,6 +199,9 @@ func TestASubmissionWithoutTraceparentStartsItsOwnTrace(t *testing.T) {
 
 	b.submitTraced("tse", "read", lib.SubmitKindTop, "task-1", "cap-ok", "")
 	waitFor(t, 15*time.Second, "the task span", func() bool { return len(endedNamed(recorder, taskSpanName)) == 1 })
+	// The handle records the task span when it settles the task and ends its
+	// delivery span when it returns, so the delivery span lands second.
+	waitFor(t, 5*time.Second, "the delivery span", func() bool { return len(endedNamed(recorder, deliverySpanName)) == 1 })
 	delivery := endedNamed(recorder, deliverySpanName)[0]
 	if delivery.Parent().IsValid() {
 		t.Errorf("the delivery span has parent %s, want a root span", delivery.Parent().SpanID())
