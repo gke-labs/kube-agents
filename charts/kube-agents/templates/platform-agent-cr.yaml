@@ -1053,6 +1053,12 @@ spec:
     {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.security.disallowSecretsRead" "path" (list "security") "field" "disallowSecretsRead") }}
     disallowSecretsRead: {{ .Values.platformAgent.security.disallowSecretsRead }}
     {{- end }}
+    {{- /* The per-tier identity switch (#9522): rendered only when Enabled, so a
+    default render carries no field. */}}
+    {{- if eq (.Values.platformAgent.security.tierIdentity | default "Disabled" | toString) "Enabled" }}
+    {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.security.tierIdentity" "path" (list "security") "field" "tierIdentity") }}
+    tierIdentity: Enabled
+    {{- end }}
   {{- /*
     Rendered whenever the install carries the value, empty lists included, and never
     through compactFields or `with`, which would drop an emptied block: the reconcile
