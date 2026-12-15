@@ -61,8 +61,8 @@ GITLAB_CASES_FILE = EVAL_DIR / "gitlab-cases.txt"
 GHES_CASES_FILE = EVAL_DIR / "ghes-cases.txt"
 # The validated-capabilities suite has no roster file: a case is on its lane when its
 # task file carries the bare line `suite: validated-capabilities`, and in section N
-# (one ci-kube-agents-validated-capabilities periodic each) when it carries
-# `suite_part: N`; no line is part 1. The two patterns are the
+# (selectable with EVAL_VALIDATED_CAPABILITIES_PART; the lane's jobs all run every
+# section) when it carries `suite_part: N`; no line is part 1. The two patterns are the
 # whole grammar, the twins of VALIDATED_CAPABILITIES_SUITE_LINE_RE and
 # VALIDATED_CAPABILITIES_PART_LINE_RE in hack/ci-eval-pr.sh; the validator refuses a
 # task file whose YAML says the suite or the part in any other spelling, so
