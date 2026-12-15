@@ -19,7 +19,8 @@
 # words are the agent's and are not graded. The harness folds each card the
 # front door filed in as "Result of delegated task <id>:" (harness.py
 # _append_final), so the step may sit at the end of the text or right before
-# the next delegated result, and one result declaring two steps fails.
+# the next delivered section (a result, question or artifact, or the lifted
+# acknowledgement), and one result declaring two steps fails.
 #
 # What it does not grade: the click, or that an answer with no obvious next
 # step declares none. A diagnosis that leaves several equally good fixes may
