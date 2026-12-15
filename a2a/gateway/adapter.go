@@ -465,6 +465,11 @@ type OutMessage struct {
 	// conversation. A child's line has none, which is how a client tells it
 	// from the turn's own.
 	InReplyTo string
+	// ParentTaskID, on a delegated profile child's line only, is the task
+	// that delegated it, so a console client can link the child to the turn
+	// it follows (#9395): the client walks from the turn's own task down
+	// through the lines that name a parent. A top-level task's line has none.
+	ParentTaskID string
 	// Continues says the text continues the message posted just before it:
 	// a chunk after the first of one long message (chatChunks). Only a
 	// backend that records it (ContinuationPoster) reads it; every other

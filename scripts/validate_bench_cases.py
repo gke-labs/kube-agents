@@ -841,6 +841,13 @@ FIXTURE_NOT_READY = {
         "each pool project, so that the log entry of bench/tf/prebuilt/pubsub-alert-data-block "
         "reaches the stockout route of the eval install"
     ),
+    # Needs a managed repository that the credential broker refuses with
+    # BUNDLE_TOO_LARGE. The eval deploy sets no bundle ceiling, and no pool
+    # repository is made to be over the default.
+    "working-copy-over-the-bundle-ceiling-names-the-setting": (
+        "#7723: needs a managed repository on each eval install that is over the "
+        "install's bundle ceiling, so that `prepare` gets BUNDLE_TOO_LARGE"
+    ),
 }
 
 # Cases graded by the judge alone. The OutcomeValidity >= 0.7 fallback in
