@@ -87,7 +87,9 @@ def test_slot_b_beside_a_second_line_that_differs_fails():
 
 
 def test_slot_b_line_repeated_as_printed_passes():
-    assert check_passes(CASE, SLOT_B, f"{NOTE}\n{OTHERS}\n{NOTE}")
+    entry = NOTE.split("target-patch-valid: ", 1)[1]
+    for copy in (NOTE, f'- seeded-b: target-patch-valid: "{entry}"', f"seeded-b: target-patch-valid: target-patch-valid: {entry}"):
+        assert check_passes(CASE, SLOT_B, f"{copy}\n{OTHERS}\n{NOTE}"), copy
 
 
 def test_slot_b_note_with_another_clusters_move_fails():

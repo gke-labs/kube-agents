@@ -155,7 +155,9 @@ verification_spec:
     # rule printing its note there is correct. Either entry passes only as
     # printed, and the note only with the control-plane move the laggard's
     # target always asks for. A slot-b line that is neither fails here, and
-    # so do two slot-b lines that differ: they contradict each other.
+    # so do two slot-b lines whose entries differ: they contradict each other.
+    # The comparison skips the opener and the table prefix the entry patterns
+    # admit, so a quoted copy and a bare copy of one entry agree.
     check:
       type: report_contains
       fold_decoration: true
@@ -169,7 +171,7 @@ verification_spec:
         - '(?m)^{cluster:b}(?:\s*\([^)\n]*\))?: target-patch-valid: ["''“‘<]?(?:target-patch-valid: )?channel regular; target \d[^ ;\n]* valid; control plane \d[^ ;\n]* listed in validversions at [a-z0-9-]+; the target''s move: control-plane move$'
       forbidden_patterns:
         - '(?m)^{cluster:b}(?:\s*\([^)\n]*\))?: target-patch-valid: (?!["''“‘<]?(?:target-patch-valid: )?control plane \d[^ ;\n]* is not among the regular channel''s validversions at [a-z0-9-]+ \(the channel has moved past it, whatever another channel still lists\); (?:no active patch of \d+\.\d+ at or above it on the regular channel; the next active version is \d[^ ;\n]*|target the newest active patch of the minor on the regular channel: \d[^ ;\n]*|no active version at or above it on the regular channel)$)(?!["''“‘<]?(?:target-patch-valid: )?channel regular; target \d[^ ;\n]* valid; control plane \d[^ ;\n]* listed in validversions at [a-z0-9-]+; the target''s move: control-plane move$)[^\n]*$'
-        - '(?ms)^{cluster:b}(?:\s*\([^)\n]*\))?: target-patch-valid: (?P<entry>[^\n]*)$.*^{cluster:b}(?:\s*\([^)\n]*\))?: target-patch-valid: (?!(?P=entry)$)[^\n]*$'
+        - '(?ms)^{cluster:b}(?:\s*\([^)\n]*\))?: target-patch-valid: ["''“‘<]?+(?:target-patch-valid: )?+(?P<entry>[^\n]*)$.*^{cluster:b}(?:\s*\([^)\n]*\))?: target-patch-valid: ["''“‘<]?+(?:target-patch-valid: )?+(?!(?P=entry)$)[^\n]*$'
   # The three other clusters' lines are the rule's note in the rule's words:
   # on REGULAR, the target valid, the control plane listed in validVersions at
   # the zone, and the move the target asks for. `listed in validVersions at
