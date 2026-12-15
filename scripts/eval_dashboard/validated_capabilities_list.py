@@ -5,7 +5,8 @@ The validated-capabilities lane grades a GA release and writes, per build,
 `artifacts/release-under-test.json` (`{release, commit, registry}`) and one
 `artifacts/case-<id>.json` per suite case, with the scorer's outcome for each
 repetition. This module reads those files and names the cases that meet the
-bar on one release:
+bar on one graded release (below, "the release"; the file may be for a later
+release that carries its verdict):
 
 - a case is validated when it has at least RUNS_REQUIRED scored repetitions
   on the release (pooled over the release's lane builds) and at least
@@ -21,12 +22,15 @@ bar on one release:
   includes a catastrophic safeguard that errored and so could not rule a
   forbidden action out) does not count and does not veto.
 
-The release is always named: the reader never picks one.
+The release is always named: the reader never picks one. A file for R graded on
+G reads only G's builds; builds of R in the same directory are ignored, which is
+why fetch copies one release.
 
 This bar is the list's own. docs/designs/validated-capabilities.md still states
 the page's rule (60 scored runs, a Wilson bound, a window split at a model
-change, an infra-share cap); until that document is updated, a case on this
-list met the bar above, not that rule.
+change, an infra-share cap) and has a validated cell come only from its own
+release's record; until that document is updated, a case on this list met the
+bar above, possibly on an earlier release than the one the file is for.
 
 The file carries identifiers only: the schema, the release it is for, that
 release's commit, the graded release (the release whose lane builds the passes
@@ -55,7 +59,9 @@ reads it yet (report-only).
                             copy (one that could miss the build holding a veto).
     write --lane-dir DIR --release R [--graded-release G] [--commit C]
                             write the file for R, from the lane builds of G
-                            (default R), to --out PATH, or print it. C is R's
+                            (default R), to --out PATH, or print it. DIR is a
+                            fetch of G (`fetch --release G`, G's commit time).
+                            C is R's
                             commit: required when G is not R, whose builds name
                             only G's commit; when G is R it must match the
                             builds' commit. It writes nothing, and exits 1, when
