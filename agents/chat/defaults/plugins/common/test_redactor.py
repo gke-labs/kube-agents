@@ -840,7 +840,6 @@ class TestLinearJwt(unittest.TestCase):
         "eyJ-eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
         "xeyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
         "eyJAAAA.eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
-        "eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q.eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
         "\\neyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
         "eyJhbGciOiJIUzI1.eyJzdWIi.SflKxwRJSMeKKF2Q",
         "eyJ-" * 50 + ".eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
@@ -858,6 +857,66 @@ class TestLinearJwt(unittest.TestCase):
             with self.subTest(text=text[:16]):
                 # Well under a second on a laptop; the plain pattern ran for minutes.
                 self.assertTrue(finishes_within(4.0, AuditRedactor._mask_jwts, text), "not linear")
+
+
+class TestJwtOverlap(unittest.TestCase):
+    """A JWT that starts inside an earlier match's last part and runs on past it is masked through to its end."""
+
+    REAL = "eyJ" + "R" * 20 + "." + "P" * 20 + "." + "S" * 20
+    SHORT = "eyJ" + "A" * 12 + "." + "B" * 12 + ".CC-"
+
+    def test_the_later_parts_go_with_the_mask(self):
+        for text in (f"x {self.SHORT}{self.REAL} end", f"x {self.SHORT}{self.SHORT}{self.REAL} end"):
+            with self.subTest(text=text[:20]):
+                self.assertEqual("x [REDACTED_SECRET] end", AuditRedactor.redact_text(text))
+
+    def test_a_jwt_starting_in_a_joined_jwts_middle_part_goes_too(self):
+        third = "-eyJ" + "X" * 12 + "." + "Y" * 12 + "." + "Z" * 12
+        text = f"x {self.SHORT}eyJ" + "R" * 12 + "." + "P" * 12 + third + " end"
+        self.assertEqual("x [REDACTED_SECRET] end", AuditRedactor.redact_text(text))
+
+    def test_a_jwt_starting_in_the_matchs_middle_part_goes_too(self):
+        text = "x eyJ" + "A" * 12 + "." + "B" * 12 + "eyJ" + "R" * 12 + "." + "P" * 12 + "." + "S" * 12 + " end"
+        self.assertEqual("x [REDACTED_SECRET] end", AuditRedactor.redact_text(text))
+
+    def test_a_wrapped_jwt_starting_in_an_earlier_matchs_part_goes_whole(self):
+        for text in (
+            "x eyJ" + "A" * 12 + "." + "B" * 12 + "eyJ" + "R" * 12 + "." + "P" * 12 + "." + "S" * 10 + "-\n" + "T" * 10 + "\nnext\n",
+            "x eyJ" + "A" * 10 + "." + "B" * 10 + "." + "C" * 6 + "eyJ" + "D" * 10 + "." + "E" * 10 + "." + "F" * 4 + "_\n  " + "G" * 10 + "\nnext\n",
+        ):
+            with self.subTest(text=text[:30]):
+                self.assertEqual("x [REDACTED_SECRET]\nnext\n", AuditRedactor.redact_text(text))
+
+    def test_two_jwts_joined_by_a_dot_go_as_one(self):
+        jwt = "eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q"
+        self.assertEqual("x [REDACTED_SECRET] end", AuditRedactor.redact_text(f"x {jwt}.{jwt} end"))
+
+    def test_a_key_glued_to_the_end_of_an_overlap_keeps_its_value_masked(self):
+        # The glued-key pass reads the whole run the JWT mask takes, so a key
+        # glued to its end stays and its value is masked.
+        for text in (f"x {self.SHORT}{self.REAL}password=hunter2SYNTHvalue", f'x {self.SHORT}{self.REAL}_secret":"hunter2SYNTHvalue"'):
+            with self.subTest(text=text[-30:]):
+                out = AuditRedactor.redact_text(text)
+                self.assertNotIn("hunter2SYNTHvalue", out)
+                self.assertNotIn("R" * 20, out)
+
+    def test_an_eyj_in_the_last_part_that_starts_no_longer_jwt_changes_nothing(self):
+        for text in (f"x {self.SHORT}eyJtail end", "x eyJ" + "A" * 12 + "." + "B" * 12 + ".CCeyJ" + "D" * 12 + " end"):
+            with self.subTest(text=text[:30]):
+                self.assertEqual("x [REDACTED_SECRET] end", AuditRedactor.redact_text(text))
+
+    def test_overlaps_are_read_in_linear_time(self):
+        for text in (
+            (self.SHORT * 200_000) + "end",
+            ("eyJ" + "A" * 12 + "." + "B" * 12 + ".eyJ") * 200_000,
+            # One last part full of `eyJ`s that start nothing: each start is
+            # skipped past, not stepped over one character at a time.
+            "eyJ" + "A" * 12 + "." + "B" * 12 + "." + "eyJ" * 200_000 + ".x",
+        ):
+            with self.subTest(text=text[:20]):
+                start = time.perf_counter()
+                AuditRedactor._mask_jwts(text)
+                self.assertLess(time.perf_counter() - start, 8.0)
 
 
 class TestLinearSecretKv(unittest.TestCase):

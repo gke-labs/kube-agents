@@ -120,6 +120,15 @@ const (
 	// records today, so turning an emitter on for a profile needs no change here.
 	fluentBitAuditTailPath = fluentBitDataMount + "/logs/" + auditFileName + "," +
 		fluentBitDataMount + "/profiles/*/logs/" + auditFileName
+	// shutdownDiagLogName is the file the gateway appends a process listing to on
+	// each shutdown signal, under logs/: gateway/shutdown_forensics.py in Hermes,
+	// SHUTDOWN_DIAG_LOG in deploy/shared/docker-entrypoint.sh. It is a forensics
+	// file for the volume, not a log, and the sidecar's logs input leaves it out
+	// (fluentBitLogsExcludePath; gke-labs/kube-agents#9235).
+	shutdownDiagLogName = "gateway-shutdown-diag.log"
+	// fluentBitLogsExcludePath is the Exclude_Path of the sidecar's logs input: the
+	// files under its Path that it does not tail.
+	fluentBitLogsExcludePath = fluentBitDataMount + "/logs/" + shutdownDiagLogName
 	// fluentBitStateMount is where the fluent-bit sidecar keeps its two tail
 	// cursor databases (fluentBitLogsDBFile, fluentBitAuditDBFile): a per-agent
 	// directory on the namespace's system-metadata claim, mounted read-write at
@@ -3151,7 +3160,9 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 	// behind would land on the plugin's (#9034, platformagent_plugin_volume_names.go).
 	// So does a volume source naming a claim the operator or the chart manages
 	// for another component, with every mount naming its volume
-	// (platformagent_managed_claims.go), and the volume of a storage left out
+	// (platformagent_managed_claims.go), a volume sourcing an inference key
+	// Secret, with every mount naming it (platformagent_container_security.go),
+	// and the volume of a storage left out
 	// for an invalid name (storageDroppedVolumeNames): the CR's mounts of it
 	// go, since no volume of that name is rendered.
 	droppedVolumes := hostPathVolumeNames(agent)
@@ -3159,21 +3170,26 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 	pluginCollisions := pluginVolumeCollisions(agent, attachedPluginVols)
 	managed := managedClaimVolumeNames(agent)
 	invalidStorages := storageDroppedVolumeNames(agent)
-	if len(pluginCollisions) > 0 || len(managed) > 0 || len(invalidStorages) > 0 {
-		merged := make(map[string]bool, len(droppedVolumes)+len(pluginCollisions)+len(managed)+len(invalidStorages))
-		for _, set := range []map[string]bool{droppedVolumes, managed, pluginCollisions, invalidStorages} {
+	inferenceKeyVolumes := inferenceKeyVolumeNames(agent)
+	if len(pluginCollisions) > 0 || len(managed) > 0 || len(invalidStorages) > 0 || len(inferenceKeyVolumes) > 0 {
+		merged := make(map[string]bool, len(droppedVolumes)+len(pluginCollisions)+len(managed)+len(invalidStorages)+len(inferenceKeyVolumes))
+		for _, set := range []map[string]bool{droppedVolumes, managed, pluginCollisions, invalidStorages, inferenceKeyVolumes} {
 			for name := range set {
 				merged[name] = true
 			}
 		}
 		droppedVolumes = merged
 	}
-	dropUserVolume := func(v corev1.Volume) bool { return pluginCollisions[v.Name] || managedClaimVolume(agent, v) }
+	dropUserVolume := func(v corev1.Volume) bool {
+		return pluginCollisions[v.Name] || managedClaimVolume(agent, v) || inferenceKeyVolumeDropped(agent, v)
+	}
 	if agent.Spec.Deployment != nil {
 		// A CR container under one of the operator's container names is two
 		// containers of one name, which the API server refuses: the operator's
 		// keeps the name, and the CR's is left out before anything else reads
-		// it (#9120, platformagent_operator_container_names.go).
+		// it (#9120, platformagent_operator_container_names.go). So is one
+		// whose securityContext the operator refuses
+		// (platformagent_container_security.go).
 		staging := attachedPluginStaging(agentPlugins, opts.imageVolumeSupported)
 		initContainers = stripContainerMountsNamed(keptCRContainers(agent, agent.Spec.Deployment.InitContainers, false, staging), droppedVolumes)
 		sidecars = stripContainerMountsNamed(keptCRContainers(agent, agent.Spec.Deployment.Sidecars, true, staging), droppedVolumes)
@@ -3559,9 +3575,9 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 		// validateExtraVolumeMounts so buildPodTemplateSpec never renders a
 		// forge Secret into the platform-agent container even when called
 		// directly in unit tests.
-		var forgeSecrets []string
+		var brokerSecrets []string
 		if agent.Spec.Integration != nil {
-			forgeSecrets = agent.Spec.Integration.ForgeCredentialSecretNames()
+			brokerSecrets = agent.Spec.Integration.BrokerCredentialSecretNames()
 		}
 		kept = extEnvs[:0]
 		for _, e := range extEnvs {
@@ -3570,7 +3586,7 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 				e.Name == agentv1alpha1.KubeProxyUniverseDomainEnv || strings.HasPrefix(e.Name, agentv1alpha1.CloudSDKEndpointOverridesEnvPrefix) {
 				continue
 			}
-			if e.ValueFrom != nil && e.ValueFrom.SecretKeyRef != nil && slices.Contains(forgeSecrets, e.ValueFrom.SecretKeyRef.Name) {
+			if e.ValueFrom != nil && e.ValueFrom.SecretKeyRef != nil && slices.Contains(brokerSecrets, e.ValueFrom.SecretKeyRef.Name) {
 				continue
 			}
 			kept = append(kept, e)
@@ -4527,6 +4543,9 @@ func buildCredentialProxyPolicyConfigMap(agent *agentv1alpha1.PlatformAgent) *co
 	if billing := billingExportJSON(agent); billing != "" {
 		data[billingExportKey] = billing
 	}
+	if servers := externalMCPServersJSON(agent); servers != "" {
+		data[externalMCPServersKey] = servers
+	}
 	return &corev1.ConfigMap{
 		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
 		ObjectMeta: metav1.ObjectMeta{
@@ -5191,6 +5210,7 @@ func buildCredentialProxyEnvForPlugins(agent *agentv1alpha1.PlatformAgent, agent
 	// Reserved for the same reason: a CR env entry must not point the broker
 	// at a billing setting the operator did not render.
 	envVars = append(envVars, buildBillingExportEnv(agent)...)
+	envVars = append(envVars, buildExternalMCPServersEnv(agent)...)
 	// What the broker's own Pod changes about its configuration. The agent-API
 	// front door is gone — it stayed in the agent Pod, so none of its three
 	// variables are set here — Envoy listens on the Pod IP rather than loopback,
@@ -5406,6 +5426,9 @@ kubectl config set-context "$KUBE_CONTEXT_NAME" --namespace="$KUBE_DEFAULT_NAMES
 		}
 		envVars = mergeCredentialProxyEnv(envVars, custom)
 	}
+	// The per-tier identity switch, only while it is active
+	// (platformagent_tier_identity.go).
+	envVars = append(envVars, tierIdentityEnv(agent)...)
 	return envVars
 }
 
@@ -5485,6 +5508,16 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		// the a2a-chat role. Rendered only while a relay is armed, so reserved
 		// by name.
 		credentialProxyA2AChatCallersEnvVar,
+		// The per-tier identity switch: one that could set it would turn tier
+		// identity on before TierIdentityReady, or off once it is active.
+		// Rendered only while active, so reserved by name.
+		tierIdentityEnvVar,
+		// The probe's cluster list and the control credential's path: one
+		// that could set them would point the probe, or the bearer check,
+		// at a file of its choosing. Rendered only while the switch is set,
+		// so reserved by name.
+		tierIdentityScopeFileEnvVar,
+		credentialProxyControlFileEnv,
 		// The Teams inbound receiver's audience and callers: one that could
 		// set them would choose who may post onto the Teams queue.
 		credentialProxyTeamsInboundAudienceEnvVar,
@@ -5696,6 +5729,10 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 	// The audit-report store's names (auditReportStoreEnvNames) and broker
 	// active-standby control env vars.
 	for _, name := range auditReportStoreEnvNames {
+		reserved[name] = struct{}{}
+	}
+	// The findings listener's names (findingsListenerEnvNames).
+	for _, name := range findingsListenerEnvNames {
 		reserved[name] = struct{}{}
 	}
 	reserved[credentialProxyPlannerProfileEnv] = struct{}{}
@@ -7044,6 +7081,7 @@ func buildFluentBitConfigMap(agent *agentv1alpha1.PlatformAgent) *corev1.ConfigM
     Name              tail
     Tag               agent.logs
     Path              ` + fluentBitDataMount + `/logs/*.log
+    Exclude_Path      ` + fluentBitLogsExcludePath + `
     DB                ` + fluentBitStateMount + `/` + fluentBitLogsDBFile + `
     DB.locking        true
     DB.journal_mode   ` + sqliteJournalModeDelete + `

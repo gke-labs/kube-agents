@@ -28,7 +28,13 @@ so importing this module has no side effects.
 
 Environment:
     AGENT_LOCAL_PORT: Local side of the port-forward (default ``8642``). The
-        remote side is always the Service's 8642 and is not configurable.
+        remote side is always the Service's 8642 and is not configurable. A
+        listener already on the port that this process did not spawn is
+        refused: ``PLATFORM_AGENT_TOKEN`` would go to whatever install it
+        reaches.
+    AGENT_URL: An agent API base URL to use instead of spawning a
+        port-forward; the way to use a listener you opened yourself, such as
+        the relay ``bench/README.md`` gives for a sandboxed install.
     AGENT_API_PATH: Request path (default ``/v1/responses``).
     AGENT_SERVICE_NAME: Service to port-forward to (default ``platform-agent``).
     AGENT_NAMESPACE: Namespace of the service (default ``kubeagents-system``).
@@ -119,9 +125,11 @@ Environment:
         ``<AGENT_SERVICE_NAME>-a2a-inject``, which is what the operator
         renders under its eval flag).
     AGENT_INJECT_LOCAL_PORT: Local side of that port-forward (default
-        ``28099``). The remote side is always the Service's 8099.
+        ``28099``). The remote side is always the Service's 8099. A listener
+        already on the port that this process did not spawn is refused: the
+        door's token would go to whatever install it reaches.
     AGENT_INJECT_URL: A gateway base URL to use instead of spawning a
-        port-forward.
+        port-forward; the way to use a listener you opened yourself.
     AGENT_GATEWAY_LEASE: The gateway's Lease (default
         ``<AGENT_SERVICE_NAME>-a2a-gateway``). When it names a holder, the
         tunnel forwards to that pod rather than the Service, and finds the
@@ -164,8 +172,9 @@ Environment:
         waits for its task's terminal before the run is infrastructure and
         the task is cancelled; ``AGENT_INJECT_TIMEOUT``'s value when unset.
         The door's token is ``AGENT_A2A_DOOR_TOKEN``, its tunnel port
-        ``AGENT_A2A_DOOR_LOCAL_PORT``, and ``AGENT_A2A_DOOR_URL`` names a door
-        to call without a tunnel.
+        ``AGENT_A2A_DOOR_LOCAL_PORT`` (refused when a listener this process
+        did not spawn holds it), and ``AGENT_A2A_DOOR_URL`` names a door to
+        call without a tunnel.
 
     The conversation key and the backend message id are not configurable.
     Both are ``<run>/<case>/<rep>``: the run id is a ``devops-bench-<hex>``
@@ -383,6 +392,15 @@ _INJECT_DEFAULT_LOCAL_PORT = 28099
 # door asks (#2478), well away from the door's own 8098 and from the inject
 # tunnel's.
 _A2A_DOOR_DEFAULT_LOCAL_PORT = 28098
+# Each bearer-token port's tunnel: the variable naming it, its default, and the
+# variable that names a listener the caller opened on purpose. A listener
+# this process did not spawn on one of these ports is refused, because the
+# token would go to whatever install it reaches.
+_TOKEN_PORTS = (
+    ("AGENT_LOCAL_PORT", SERVICE_API_PORT, "AGENT_URL"),
+    ("AGENT_INJECT_LOCAL_PORT", _INJECT_DEFAULT_LOCAL_PORT, "AGENT_INJECT_URL"),
+    ("AGENT_A2A_DOOR_LOCAL_PORT", _A2A_DOOR_DEFAULT_LOCAL_PORT, "AGENT_A2A_DOOR_URL"),
+)
 #: The longest a door ask waits between reads of its task.
 _A2A_DOOR_ASK_POLL_CEILING = 5.0
 # The trajectory entries a card-wait run or a door ask records for the door:
@@ -439,6 +457,9 @@ _INJECT_STATUS_TURN_SUFFIX = "/status-"
 # reads both headers back; change them together.
 _RESULT_SECTION = "Result of delegated task {tid}:\n{text}"
 _QUESTION_SECTION = "Question from delegated task {tid}:\n{text}"
+# A hand-off turn's acknowledgement under its own header, behind the delivered
+# sections (_lift_handoff_ack), so no section parser reads it as a report.
+_ACK_SECTION = chat_shape.ACK_HEADER_PREFIX + "{tid}:\n{text}"
 # What the gateway's relay and chunker add to a session child's posts
 # (a2a/gateway relay.go, text.go): the mark ahead of a question posted to the
 # room, the fence that closes a chunk cut inside a fenced block (the next
@@ -808,6 +829,9 @@ _PF_PROCESSES: dict[int, subprocess.Popen[bytes]] = {}
 # aimed where it wants.
 _PF_TARGETS: dict[int, str] = {}
 _PF_PORT_LOCKS: dict[int, threading.Lock] = {}
+# Every port this process has spawned a forward on, live or not, for the
+# life of the process: the door request guard reads it to the end.
+_PF_SPAWNED: set[int] = set()
 _PF_LOG_DIR: Path | None = None
 # True while _PF_LOG_DIR is this process's own temp directory, and therefore
 # ours to delete. Under ARTIFACTS it is Prow's, and deleting it at exit would
@@ -886,6 +910,61 @@ def _port_open(port: int, host: str = "127.0.0.1") -> bool:
             return True
     except OSError:
         return False
+
+
+class _ForeignListener(RuntimeError):
+    """A bearer-token port is held by a listener this process did not spawn."""
+
+
+def _refuse_foreign_listener(local_port: int) -> None:
+    """Raise :class:`_ForeignListener` when ``local_port`` is one of
+    :data:`_TOKEN_PORTS` and this process owns no live forward on it.
+
+    Another session's ``kubectl port-forward`` on the same port reaches its
+    own install, and riding it would hand this run's token to that install.
+    """
+    with _PF_LOCK:
+        proc = _PF_PROCESSES.get(local_port)
+    if proc is not None and proc.poll() is None:
+        return
+    for port_env, default, url_env in _TOKEN_PORTS:
+        try:
+            port = int(os.environ.get(port_env) or default)
+        except ValueError:
+            continue
+        if port == local_port:
+            raise _ForeignListener(
+                f"port {local_port} already has a listener this run did not open (another session's "
+                f"port-forward?); set {port_env} to a free port, or {url_env} to use that listener on purpose"
+            )
+
+
+def _token_port_refusal(port: int) -> str | None:
+    """Why a request to ``port`` must not be sent (:data:`inject.PORT_GUARD`),
+    or ``None``.
+
+    Only a bearer-token port this process once forwarded is guarded: once
+    that forward is gone, whatever answers there is not this run's tunnel,
+    and every request carries the token.
+    """
+    with _PF_LOCK:
+        if port not in _PF_SPAWNED:
+            return None
+    try:
+        _refuse_foreign_listener(port)
+    except _ForeignListener:
+        return f"port {port}: this run's port-forward there is gone, so the request was not sent"
+    return None
+
+
+def _refused_listener(exc: BaseException) -> bool:
+    """Whether ``exc`` was raised, directly or as a cause, by :func:`_refuse_foreign_listener`."""
+    seen: BaseException | None = exc
+    while seen is not None:
+        if isinstance(seen, _ForeignListener):
+            return True
+        seen = seen.__cause__
+    return False
 
 
 @atexit.register
@@ -1140,17 +1219,22 @@ def _ensure_port_forward(
 ) -> None:
     """Start a background ``kubectl port-forward`` if the port is closed.
 
-    An already-open port is a no-op: the harness never assumes it owns the
-    transport. Serialised per port, so different ports establish in parallel.
+    An already-open port is a no-op when this process's live forward holds
+    it, and refused otherwise on a bearer-token port
+    (:func:`_refuse_foreign_listener`). Serialised per port, so different
+    ports establish in parallel.
     ``service`` and ``remote_port`` default to the agent's HTTP endpoint; the
     inject transport forwards the gateway's inject Service instead.
 
     Raises:
+        _ForeignListener: A bearer-token port is held by a listener this
+            process did not spawn.
         RuntimeError: The forward could not be spawned, exited, or did not open
             the port in time.
     """
     with _port_establishment_lock(local_port):
         if _port_open(local_port):
+            _refuse_foreign_listener(local_port)
             return
 
         with _PF_LOCK:
@@ -1177,6 +1261,7 @@ def _ensure_port_forward(
         with _PF_LOCK:
             _PF_PROCESSES[local_port] = proc
             _PF_TARGETS[local_port] = cmd[2]
+            _PF_SPAWNED.add(local_port)
 
         try:
             deadline = time.monotonic() + 15
@@ -1229,7 +1314,8 @@ def _reset_port_forward(
 
     A forward this process did not spawn is left alone (nothing is registered
     to kill), and the re-establish is then a no-op -- someone else owns the
-    tunnel and terminating it is not ours to do.
+    tunnel and terminating it is not ours to do -- or, on a bearer-token
+    port, refused (:func:`_refuse_foreign_listener`).
 
     Raises:
         RuntimeError: The replacement forward could not be established.
@@ -1267,8 +1353,8 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 # ProxyHandler({}): urllib's default handler honours ``http_proxy`` and has no
 # implicit loopback bypass, so a proxy set in the environment would receive the
-# bearer token in cleartext. The destination is always 127.0.0.1.
-_OPENER = urllib.request.build_opener(_NoRedirect, urllib.request.ProxyHandler({}))
+# bearer token in cleartext.
+_OPENER = urllib.request.build_opener(_NoRedirect, urllib.request.ProxyHandler({}), inject.PortGuard)
 
 _SESSION_ID_HEADER = "X-Hermes-Session-Id"
 _FAILURE_REASON_HEADER = "X-Hermes-Failure-Reason"
@@ -1382,7 +1468,7 @@ _TOTAL_BUCKETS = ("input", "cached", "cache_write", "output")
 def _canonical_session_tokens(
     tokens: dict[str, Any],
     session_id: str,
-    local_port: int,
+    base_url: str,
     headers: dict[str, str],
     timeout: float,
 ) -> None:
@@ -1395,7 +1481,7 @@ def _canonical_session_tokens(
     """
     quoted = urllib.parse.quote(session_id, safe="")
     probe = urllib.request.Request(
-        f"http://127.0.0.1:{local_port}/api/sessions/{quoted}", headers=headers, method="GET"
+        f"{base_url}/api/sessions/{quoted}", headers=headers, method="GET"
     )
     try:
         with _OPENER.open(probe, timeout=timeout) as response:
@@ -1473,6 +1559,10 @@ _MAX_SILENT_TURNS = 3
 # abandoned. An idle keepalive dropping between turns is not a broken agent, and
 # retrying costs one poll interval against the whole delegated result.
 _MAX_TRANSPORT_FAILURES = 3
+# The pause before retrying a turn on a listener AGENT_URL names, where no
+# tunnel reset stands between attempts to give the relay time to recover.
+_AGENT_URL_RETRY_PAUSE = 2.0
+_AGENT_URL_SCHEMES = ("http://", "https://")
 
 
 def _predates_run(created_at: int | None, floor: int | None) -> bool:
@@ -1535,6 +1625,7 @@ _RELAYED_SECTION_PREFIXES = (
 # skipped, is the body it attributes.
 _DELIVERED_HEADER_LINE = re.compile(
     r"(?:\A|\n)(?P<header>(?:Result of delegated task \S+|Question from delegated task \S+"
+    r"|Acknowledgement from delegating task \S+"
     r"|Artifact [^\n]* produced by delegated task \S+):)[ \t]*\n"
 )
 
@@ -1831,6 +1922,54 @@ def _lift_posts(text: str, posts: list[str], lifted: set[int]) -> str:
             current += post
     stretches.append(current)
     return "\n\n".join(part.strip() for part in stretches if part.strip())
+
+
+def _lift_handoff_ack(result: AgentResult, fold: inject.Fold, *, profile: bool) -> None:
+    """Grade a platform turn's hand-off acknowledgement as progress, behind the report.
+
+    The door is driven as Discord is, and on Discord, as on Slack, a turn that
+    hands the ask to kanban cards posts its acknowledgement ("reviewing
+    inference-gpu.") and the card's report follows. That is what the person
+    reads, and it stays; but left ahead of the delivered report, the
+    acknowledgement is graded as the answer's opening. With the door's
+    hand-off mark on the turn's terminal (:attr:`inject.Fold.handed_to_cards`)
+    and a card's result delivered under its header, the turn's own text moves
+    behind the delivered sections: the graded text opens on the report, and
+    nothing the turn said is dropped, since the mark says the turn filed cards,
+    not that it said nothing else (a turn can answer and file a card).
+
+    The turn's text goes under its own header (``_ACK_SECTION``), so the
+    report's section ends where it did and no parser reads the acknowledgement
+    as part of it: it counts as a message the thread received, never as a
+    result or the answer.
+
+    With no mark (a door older than it, or a turn that filed none), a chain
+    that did not complete, or no result delivered (a card that never
+    reported, or one that paused on a question), nothing changes: a turn whose card never reported is graded on
+    its own text and fails a check that wants the report's answer. The session
+    route and a profile-addressed turn have their own folds and are left to
+    them. Text whose part ahead of the sections is not the turn's posts joined
+    (a deliverable adopted from the stream) is left as it is.
+    """
+    if not fold.handed_to_cards or fold.terminal != inject.STATE_COMPLETED or fold.route == inject.ROUTE_SESSION or profile:
+        return
+    own = "".join(fold.shown_posts).strip()
+    if not own:
+        return
+
+    def behind(text: str) -> str:
+        first = _DELIVERED_HEADER_LINE.search(text)
+        if first is None or text[: first.start()].strip() != own:
+            return text
+        delivered = text[first.start() :].strip()
+        if not any(m.group("header").startswith(chat_shape.RESULT_HEADER_PREFIX) for m in _DELIVERED_HEADER_LINE.finditer(delivered)):
+            return text
+        return f"{delivered}\n\n" + _ACK_SECTION.format(tid=fold.task_id, text=own)
+
+    result.output = behind(str(result.output or ""))
+    final = str(result.metadata.get("final_message") or "")
+    if final:
+        result.metadata["final_message"] = behind(final)
 
 
 def _one_space(text: str) -> str:
@@ -3729,7 +3868,10 @@ class _InjectPlantTransport:
     def kept_report(self, conversation: str, opening: str) -> tuple[str, str]:
         """Send ``opening`` as the conversation's first turn, then read the
         conversation until the gateway keeps a relayed report on it (the entry
-        the door marks ``kept``) and return its root and text."""
+        the door marks ``kept``) and return its root and text. When the door
+        says a session pod ran the opening, the run cannot pass its isolation
+        check, so it is :class:`planted_report.PlantUnavailable` at once, not
+        after the wait."""
         # Its own message id: the door answers a repeated id from the first
         # submission, so a reply sharing it would be folded as the opening.
         result = self._harness._execute_inject(
@@ -3741,6 +3883,16 @@ class _InjectPlantTransport:
         self._door_conversation = str(result.metadata.get("conversation") or "")
         if "session_pod" in result.metadata:
             self._opening_pod = "" if result.metadata["session_pod"] is None else str(result.metadata["session_pod"])
+        if self._opening_pod:
+            # The run needs no session pod on the conversation before the reply
+            # (planted_report's isolation check, which reads this same pod), so
+            # whatever the wait would bring, it ends as infrastructure. End it
+            # here instead of after _KEPT_REPORT_WAIT_SECONDS of the lane's
+            # budget (#9097).
+            raise planted_report.PlantUnavailable(
+                f"session pod {self._opening_pod} ran the opening on {conversation}, and a kept-report run "
+                "needs the opening off session pods, so it cannot run on this door"
+            )
         base_url, token, respawn = _inject_door_access()
         deadline = self._clock() + _KEPT_REPORT_WAIT_SECONDS
         while True:
@@ -3774,6 +3926,8 @@ class _InjectPlantTransport:
                 respawn(reset=True)
                 _read_conversation(base_url, token, conversation, respawn)
                 break
+            except _ForeignListener as exc:
+                raise planted_report.PlantUnavailable(str(exc)) from exc
             except (RuntimeError, inject.InjectUnavailable) as exc:
                 if self._clock() >= deadline:
                     raise planted_report.PlantUnavailable(
@@ -3917,7 +4071,8 @@ def _transport_retrying(
     :data:`_MAX_TRANSPORT_FAILURES` attempts in all, a failure the retry set
     does not cover raised at once, a standby's Retry-After waited first, and
     ``respawn(reset=True, after_standby=...)`` before each retry (a respawn
-    that fails is counted, not raised: the ceiling ends it). ``on_failure``
+    that fails is counted, not raised: the ceiling ends it; a refused port
+    ends it at once). ``on_failure``
     sees each failure before it is counted.
     """
     failures = 0
@@ -3934,6 +4089,8 @@ def _transport_retrying(
             _wait_retry_after(exc)
             try:
                 respawn(reset=True, after_standby=exc.retry_after is not None)
+            except _ForeignListener as pf_exc:
+                raise inject.InjectUnavailable(str(pf_exc), retryable=False) from pf_exc
             except RuntimeError as pf_exc:
                 _log.warning("inject: port-forward respawn failed before retry: %s", pf_exc)
 
@@ -4687,6 +4844,8 @@ def _a2a_door_client(
                 if not exc.retryable:
                     raise _TransportError(f"A2A door {what}: {exc}") from None
                 last = exc
+            except _ForeignListener as exc:
+                raise _TransportError(f"A2A door {what}: {exc}") from exc
             except RuntimeError as exc:  # a tunnel that won't come up
                 last = exc
             _log.warning("A2A door %s failed (%d/%d): %s", what, attempt, _MAX_TRANSPORT_FAILURES, last)
@@ -4711,6 +4870,7 @@ class KubeAgentsHarness(AgentHarness):
         from kube_agents_bench.cancel import install_cancel_scoring_guard
 
         install_cancel_scoring_guard()
+        inject.PORT_GUARD = _token_port_refusal
 
     # The purge's floor (:func:`_pod_start`), set by :meth:`run`; ``None`` for
     # a run that could not read it, or an ``_execute`` called without ``run``.
@@ -5074,6 +5234,8 @@ class KubeAgentsHarness(AgentHarness):
                 try:
                     _tunnel(reset=False)
                     break
+                except _ForeignListener as exc:
+                    return _infra_failure(str(exc))
                 except RuntimeError as exc:
                     failures += 1
                     if failures >= _MAX_TRANSPORT_FAILURES:
@@ -5337,6 +5499,8 @@ class KubeAgentsHarness(AgentHarness):
                 try:
                     _tunnel(reset=False)
                     break
+                except _ForeignListener as exc:
+                    return _infra_failure(str(exc))
                 except RuntimeError as exc:
                     failures += 1
                     if failures >= _MAX_TRANSPORT_FAILURES:
@@ -5864,6 +6028,8 @@ class KubeAgentsHarness(AgentHarness):
         transport.
         """
         api_path = os.environ.get("AGENT_API_PATH", "/v1/responses")
+        agent_url = os.environ.get("AGENT_URL", "").strip()
+        base_url = agent_url.rstrip("/")
         try:
             local_port = _numeric_env("AGENT_LOCAL_PORT", str(SERVICE_API_PORT), int)
             timeout = _numeric_env("AGENT_HTTP_TIMEOUT", _DEFAULT_HTTP_TIMEOUT, float)
@@ -5880,6 +6046,8 @@ class KubeAgentsHarness(AgentHarness):
         # another host and send the bearer token there.
         if not api_path.startswith("/"):
             return AgentResult.errored(f"AGENT_API_PATH must start with '/': {api_path!r}")
+        if agent_url and not agent_url.startswith(_AGENT_URL_SCHEMES):
+            return AgentResult.errored(f"AGENT_URL must start with http:// or https://: {agent_url!r}")
 
         # A tunnel that cannot be established is the same outage as one that
         # dies mid-run -- the gateway pod replaced, its node draining, its
@@ -5892,11 +6060,14 @@ class KubeAgentsHarness(AgentHarness):
         # which repetition voting cannot absorb. INFRA instead drops the
         # repetition from the denominator, the class terminal 429s join
         # via #1095's _RETRYABLE_STATUSES entry.
+        own_tunnel = not base_url
         transport_failures = 0
-        while True:
+        while own_tunnel:
             try:
                 _ensure_port_forward(local_port)
                 break
+            except _ForeignListener as exc:
+                return _infra_failure(str(exc))
             except RuntimeError as exc:
                 transport_failures += 1
                 _log.warning(
@@ -5914,9 +6085,11 @@ class KubeAgentsHarness(AgentHarness):
                         f"times running; last failure: {exc}"
                     )
 
-        # 127.0.0.1 rather than localhost, matching _port_open's probe host: a
-        # v4/v6 mismatch would make the probe and the request disagree.
-        url = f"http://127.0.0.1:{local_port}{api_path}"
+        if own_tunnel:
+            # 127.0.0.1 rather than localhost, matching _port_open's probe host: a
+            # v4/v6 mismatch would make the probe and the request disagree.
+            base_url = f"http://127.0.0.1:{local_port}"
+        url = f"{base_url}{api_path}"
         run_id = _run_id()
         eval_run = _eval_run_identity(_PINNED_EVAL_RUN_ID.get() or run_id)
         _write_eval_run(eval_run)
@@ -6000,13 +6173,18 @@ class KubeAgentsHarness(AgentHarness):
                 if transport_failures >= _MAX_TRANSPORT_FAILURES:
                     # Not AgentResult.errored: see _infra_failure. This is the
                     # run class, not an answer.
+                    tunnel_log = f"; tunnel log: {_tail(_pf_log_path(local_port))}" if own_tunnel else ""
                     return _infra_failure(
                         f"the opening turn failed in transport {transport_failures} times "
-                        f"running; last failure: {exc}; "
-                        f"tunnel log: {_tail(_pf_log_path(local_port))}"
+                        f"running; last failure: {exc}{tunnel_log}"
                     )
+                if not own_tunnel:
+                    time.sleep(_AGENT_URL_RETRY_PAUSE)
+                    continue
                 try:
                     _reset_port_forward(local_port)
+                except _ForeignListener as pf_exc:
+                    return _infra_failure(str(pf_exc))
                 except RuntimeError as pf_exc:
                     # Counted, not returned: a forward that will not come back
                     # is the same outage, and the loop's own ceiling ends it.
@@ -6021,7 +6199,8 @@ class KubeAgentsHarness(AgentHarness):
                 return _post_turn(url, {**body, "input": poll}, headers, turn_timeout)
 
             def _respawn_tunnel() -> None:
-                _reset_port_forward(local_port)
+                if own_tunnel:
+                    _reset_port_forward(local_port)
 
             try:
                 session_id = (
@@ -6062,7 +6241,7 @@ class KubeAgentsHarness(AgentHarness):
             _canonical_session_tokens(
                 result.tokens,
                 session_id,
-                local_port,
+                base_url,
                 headers,
                 min(timeout, _SESSION_LOOKUP_TIMEOUT),
             )
@@ -6612,6 +6791,8 @@ class KubeAgentsHarness(AgentHarness):
             try:
                 _tunnel(reset=False)
                 break
+            except _ForeignListener as exc:
+                return _infra_failure(str(exc))
             except RuntimeError as exc:
                 transport_failures += 1
                 _log.warning(
@@ -6732,7 +6913,7 @@ class KubeAgentsHarness(AgentHarness):
                 attempt, what=f"exchange on {task.conversation}", respawn=_tunnel, on_failure=note_failure
             )
 
-        def _abandon(task: inject.InjectTask) -> str:
+        def _abandon(task: inject.InjectTask, exc: BaseException) -> str:
             """Cancel a task the transport gave up on, and say what happened.
 
             The exchange raises when the gateway cannot be reached at all --
@@ -6750,7 +6931,17 @@ class KubeAgentsHarness(AgentHarness):
             client is still there), and the retries that would have been
             answered with the id by the dedupe have failed too. One read of
             the conversation recovers it when the transport allows.
+
+            A port the run refused (:func:`_refuse_foreign_listener`) gets
+            nothing: every request there would carry the token to whatever
+            holds it.
             """
+            if _refused_listener(exc):
+                return (
+                    "; nothing was sent to cancel "
+                    + (f"task {task.task_id}" if task.task_id else "a task the POST may have started")
+                    + " over the refused port, so it runs until the bridge's own deadline"
+                )
             task_id = task.task_id or task.recover_task_id()
             if not task_id and task.refusal == inject.REFUSAL_QUEUED:
                 # Queued at the session cap and given up on: the gateway
@@ -6844,6 +7035,8 @@ class KubeAgentsHarness(AgentHarness):
                     _wait_retry_after(exc)
                     try:
                         _tunnel(reset=True, after_standby=exc.retry_after is not None)
+                    except _ForeignListener as pf_exc:
+                        raise _TransportError(f"the stop could not reach the gateway: {pf_exc}") from pf_exc
                     except RuntimeError as pf_exc:
                         _log.warning("inject: port-forward respawn failed before retry: %s", pf_exc)
             if started:
@@ -6875,6 +7068,8 @@ class KubeAgentsHarness(AgentHarness):
             try:
                 sent, detail = _send_stop()
             except _TransportError as exc:
+                if _refused_listener(exc):
+                    raise
                 mid_turn_sent.append((False, str(exc), exc))
                 return None
             _log.info("inject: mid-turn stop sent %.1fs after the task was first seen working",
@@ -6896,11 +7091,11 @@ class KubeAgentsHarness(AgentHarness):
             return AgentResult.errored(f"AGENT_INJECT_TIMEOUT: {exc}")
         except inject.InjectUnavailable as exc:
             return _with_context(
-                _infra_failure(f"the inject exchange on {conversation} failed: {exc}{_abandon(task)}"),
+                _infra_failure(f"the inject exchange on {conversation} failed: {exc}{_abandon(task, exc)}"),
                 _last_context_id(task),
             )
         except _TransportError as exc:
-            return _with_context(_infra_failure(f"{exc}{_abandon(task)}"), _last_context_id(task))
+            return _with_context(_infra_failure(f"{exc}{_abandon(task, exc)}"), _last_context_id(task))
         identity["inject_only"] = task.inject_only
         identity["backend"] = task.backend
 
@@ -7053,6 +7248,9 @@ class KubeAgentsHarness(AgentHarness):
                     return _infra_failure(str(exc))
             if not folds:
                 _fold_children(cards_found=False)
+            # A platform turn that handed the ask to cards: its own text goes
+            # behind a delivered report (#8908).
+            _lift_handoff_ack(result, exchange.fold, profile=target is not None)
             if folds[0] or covered:
                 return result
             turns = 0
@@ -7072,7 +7270,7 @@ class KubeAgentsHarness(AgentHarness):
                     turn_exchange = _exchange(follow, turn_timeout, opening=False)
                 except inject.InjectUnavailable as exc:
                     raise _TransportError(
-                        f"{exc}{_abandon(follow)}",
+                        f"{exc}{_abandon(follow, exc)}",
                         retryable=exc.retryable,
                     ) from exc
                 if turn_exchange.outcome == inject.OUTCOME_NOT_ACCEPTED:
@@ -7106,6 +7304,9 @@ class KubeAgentsHarness(AgentHarness):
                 )
             except _DelegationTransportExhausted as exc:
                 return _infra_failure(str(exc))
+            # The status-turn wait delivers its results here, after the lift
+            # above found none to open on.
+            _lift_handoff_ack(result, exchange.fold, profile=target is not None)
         return result
 
     def _stop_after_first_card(
@@ -7715,6 +7916,11 @@ class KubeAgentsHarness(AgentHarness):
                     if exc.retryable:
                         try:
                             reset()
+                        except _ForeignListener as pf_exc:
+                            if outstanding:
+                                _archive_stalled_cards(list(outstanding), _EXEC_TIMEOUT, floor=self._pod_floor)
+                            _purge_with_fan_out(awaited, _EXEC_TIMEOUT, self._pod_floor)
+                            raise _DelegationTransportExhausted(str(pf_exc)) from pf_exc
                         except RuntimeError as pf_exc:
                             # Counted, not raised: a forward that will not
                             # come back is the same outage, and the ceiling

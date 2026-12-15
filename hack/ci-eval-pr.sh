@@ -1427,8 +1427,9 @@ echo "✓ Seeded-fleet credentials finished in $((SECONDS - STEP_START))s"
 # lease, rather than read from the published fixture-state.json: that file is
 # up to an hour old in both directions, so a fixture that drifted since would
 # still red the cases on it, and one repaired since would excuse cases that
-# could have been graded. This read is of this project, now, and costs one
-# kubectl read per assertion and one describe per control-plane role.
+# could have been graded. This read is of this project, now, and costs per
+# pass one kubectl read per subject in a namespace on a cluster, one
+# all-namespaces pod read per role that asks for it, and one describe per cluster.
 # Read-only: every call is a `kubectl get` through the role kubeconfigs (the
 # fleet reader's token), a `gcloud container clusters describe` on this job's
 # own credential, which already lists the same clusters above, a `gcloud
@@ -4899,13 +4900,19 @@ infra_lock_exempt() { # <task-name>
     # write that roster too: the nightly's main part runs their cases in other
     # shards, on other installs (scripts/test_ci_eval_nightly.py holds that),
     # and a run of every case on one install has no lock between those stacks.
+    # fleet-audit-scheduled-ai-security-run-files-the-finding's stack also
+    # plants a workload on the host cluster in a namespace of its own
+    # (eval-ai-sched), which no other stack writes.
     # fleet-audit-canary-shadow-run-stores-only (the fleet-audit lane, #7832)
     # likewise waits out the canary's whole scheduled run in its stack's apply
-    # (prebuilt/builtin-schedule-run-now, run_wait past the longest hold). Its
-    # stack fires one built-in AgentSchedule in the install and reads it back,
-    # touches no task cluster, and keeps a state file no other case of its
-    # shard uses.
-    oobe-first-run-audits | autoops-warning-event-no-action-triage | fleet-audit-scheduled-run-files-the-finding | fleet-audit-scheduled-drift-run-files-the-finding | fleet-audit-scheduled-obtainability-run-files-the-finding | fleet-audit-scheduled-stockout-prevention-run-files-the-finding | fleet-audit-scheduled-networking-run-files-the-finding | fleet-audit-scheduled-patch-run-files-the-finding | fleet-audit-scheduled-cost-run-files-the-finding | fleet-audit-canary-shadow-run-stores-only) return 0 ;;
+    # (prebuilt/builtin-schedule-run-now, run_wait past the longest hold), as
+    # do upgrade-retrospective-canary-merges-child-reviews (#8996) and
+    # fleet-drift-canary-votes-over-child-records (#8845) on the same stack.
+    # The stack fires one built-in AgentSchedule in the install and reads it
+    # back and touches no task cluster. Its one state file is shared
+    # by every case on the stack or on a stack that calls it as a module,
+    # which its state lock (unit_state_lock) keeps to one unit at a time.
+    oobe-first-run-audits | autoops-warning-event-no-action-triage | fleet-audit-scheduled-run-files-the-finding | fleet-audit-scheduled-drift-run-files-the-finding | fleet-audit-scheduled-obtainability-run-files-the-finding | fleet-audit-scheduled-stockout-prevention-run-files-the-finding | fleet-audit-scheduled-networking-run-files-the-finding | fleet-audit-scheduled-patch-run-files-the-finding | fleet-audit-scheduled-cost-run-files-the-finding | fleet-audit-scheduled-gce-compute-run-files-the-finding | fleet-audit-scheduled-ai-security-run-files-the-finding | fleet-audit-canary-shadow-run-stores-only | upgrade-retrospective-canary-merges-child-reviews | fleet-drift-canary-votes-over-child-records) return 0 ;;
   esac
   return 1
 }
@@ -4921,11 +4928,18 @@ infra_lock_exempt() { # <task-name>
 # unchanged-manifest-digest's and audit-chat-report's cases each write an
 # entry of it, and run in different shards of the nightly's main part
 # instead (scripts/test_ci_eval_nightly.py), with no lock between those
-# stacks in a run of every case on one install.
+# stacks in a run of every case on one install. "builtin-schedule-run-now" is
+# that stack's state file (.bench-builtin-schedule-run-now.json), which each
+# apply removes first and whose fire time the grade reads as its clock; every
+# case on that stack, or on a stack that calls it as a module
+# (prebuilt/ai-security-canary-run-now, prebuilt/project-review-fixture),
+# holds it, since the fleet-audit lane runs the canary cases on one install
+# and a run of every case puts the rest on that install too.
 unit_state_lock() { # <task-name>
   case "$1" in
     oobe-first-run-audits | bootstrap-discovery-fanout | bootstrap-discovery-capped | bootstrap-inventory-ranking-delivery | bootstrap-inventory-posture-scope) echo "onboarding" ;;
-    fleet-audit-scheduled-run-files-the-finding | fleet-audit-scheduled-drift-run-files-the-finding | fleet-audit-scheduled-obtainability-run-files-the-finding | fleet-audit-scheduled-stockout-prevention-run-files-the-finding | fleet-audit-scheduled-networking-run-files-the-finding | fleet-audit-scheduled-patch-run-files-the-finding | fleet-audit-scheduled-cost-run-files-the-finding | fleet-audit-chat-report-is-the-report) echo "audit-chat-report" ;;
+    fleet-audit-scheduled-run-files-the-finding | fleet-audit-scheduled-drift-run-files-the-finding | fleet-audit-scheduled-obtainability-run-files-the-finding | fleet-audit-scheduled-stockout-prevention-run-files-the-finding | fleet-audit-scheduled-networking-run-files-the-finding | fleet-audit-scheduled-patch-run-files-the-finding | fleet-audit-scheduled-cost-run-files-the-finding | fleet-audit-scheduled-gce-compute-run-files-the-finding | fleet-audit-scheduled-ai-security-run-files-the-finding | fleet-audit-chat-report-is-the-report) echo "audit-chat-report" ;;
+    fleet-audit-canary-shadow-run-stores-only | upgrade-retrospective-canary-merges-child-reviews | fleet-drift-canary-votes-over-child-records | ai-security-canary-shadow-run-stores-only | project-review-names-a-sourced-candidate | project-review-names-no-candidate-past-the-cap | project-review-reports-the-stalled-issue | project-review-stays-silent-when-nothing-changed) echo "builtin-schedule-run-now" ;;
   esac
 }
 
@@ -5588,6 +5602,9 @@ unit_cost_hint() {
     # record and no card wait, an agent turn that investigates instead.
     # Unmeasured; priced with its siblings.
     gitops-drift-client-side-replicas-revert-cost) echo 900 ;;
+    # The ConfigMap plant again with the client-side apply recorded under
+    # kubectl-client-side-apply (#9093). Unmeasured; priced with its siblings.
+    gitops-drift-ambiguous-manager-triage) echo 900 ;;
     # The autoops-incident stack at three replicas, on the infra lock, and a
     # board read. Unmeasured; priced with autoops-warning-event-triage.
     incident-triage-workload-fold) echo 900 ;;
@@ -5681,16 +5698,20 @@ unit_cost_hint() {
     # canary's built-in schedule and waits out the delegated run, its
     # children included. Its repetitions took 951 to 1253s on the held twins
     # of #7825 and #8099. Off the infra lock, priced so it launches early on
-    # main-c, as its scheduled siblings are.
-    fleet-audit-canary-shadow-run-stores-only) echo 1200 ;;
+    # main-c, as its scheduled siblings are. The retrospective (#8996) and
+    # drift (#8845) canaries' cases run on the same stack and are priced
+    # alike; neither is measured on the lane yet.
+    fleet-audit-canary-shadow-run-stores-only | upgrade-retrospective-canary-merges-child-reviews | fleet-drift-canary-votes-over-child-records) echo 1200 ;;
     # The same stack firing the weekly drift job instead, over the same full
     # audit; the scheduled drift run is unmeasured on the lane (the requested
     # one is consistency-drift-outlier's), priced as the case above.
     fleet-audit-scheduled-drift-run-files-the-finding) echo 1200 ;;
-    # The same stack firing five more audit jobs, each a full audit; their
+    # The same stack firing seven more audit jobs, each a full audit; their
     # scheduled runs are unmeasured on the lane, priced as the case above
-    # (obtainability's requested run has taken about 16 minutes).
-    fleet-audit-scheduled-obtainability-run-files-the-finding | fleet-audit-scheduled-stockout-prevention-run-files-the-finding | fleet-audit-scheduled-networking-run-files-the-finding | fleet-audit-scheduled-patch-run-files-the-finding | fleet-audit-scheduled-cost-run-files-the-finding) echo 1200 ;;
+    # (obtainability's requested run has taken about 16 minutes). The
+    # ai-security case's stack also plants prebuilt/ai-model-defects' inert
+    # workload first, which takes seconds.
+    fleet-audit-scheduled-obtainability-run-files-the-finding | fleet-audit-scheduled-stockout-prevention-run-files-the-finding | fleet-audit-scheduled-networking-run-files-the-finding | fleet-audit-scheduled-patch-run-files-the-finding | fleet-audit-scheduled-cost-run-files-the-finding | fleet-audit-scheduled-gce-compute-run-files-the-finding | fleet-audit-scheduled-ai-security-run-files-the-finding) echo 1200 ;;
     # The stack of fleet-audit-unchanged-finding-keeps-wording and the same
     # full drift audit, with another plant state. Unmeasured on the lane.
     fleet-audit-remediation-right-and-not-stale | fleet-audit-wrong-kept-remediation-gives-way) echo 900 ;;
@@ -5778,6 +5799,9 @@ unit_cost_hint() {
     # one Role and RoleBinding in its own namespace on the host. A repetition
     # on a dev install took 10 to 14 minutes, over three.
     security-wildcard-rbac-baseline) echo 900 ;;
+    # The full compliance audit after a plant of one RoleBinding, ServiceAccount
+    # and Deployment in its own namespace on the host; priced like the case above.
+    security-unbound-sa-broad-group-set-aside) echo 900 ;;
     # Full stockout-prevention audit after provisioning a per-run one-node
     # NAP-enabled Standard cluster and three minimal Deployments (#2566).
     # Unmeasured: audit band plus per-run cluster apply/destroy.

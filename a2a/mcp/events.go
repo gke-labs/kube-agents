@@ -176,10 +176,19 @@ type eventLog struct {
 	statusBytes int
 }
 
+// maxChildLineDepth bounds how far below a turn's task descendants walks: a
+// child is depth 1, its child depth 2. The gateway's own delegation depth
+// defaults to 3; this leaves room for an install that raises it, and the
+// conversation's line cap bounds the walk besides.
+const maxChildLineDepth = 8
+
 // The bounds on what a conversation keeps of its status lines and notices
 // (#9081): a line or notice past maxStatusTextRunes is cut, and past the
-// count the least recently written goes. Across every conversation they
-// hold at most maxStatusBytesTotal; past it a new one isn't kept.
+// count the least recently written notice goes, and for lines the order
+// keepLineLocked gives (a line moved past waiting, then a delegated child's,
+// then any, with a child's line that another names as its parent passed over
+// while another of the same kind remains). Across every conversation they hold at most
+// maxStatusBytesTotal; past it a new one isn't kept.
 const (
 	maxStatusLines     = 32
 	maxLateNotices     = 16
@@ -202,7 +211,15 @@ var maxStatusBytesTotal = 4 << 20
 type statusLine struct {
 	messageID, taskID, addressee, text string
 	edited                             bool
-	seq                                uint64
+	// child is a line whose first frame named no turn (no InReplyTo): a
+	// delegated child's (#9238). A full log drops a child's line before a
+	// turn's own, once the log holds no line an edit moved past waiting.
+	child bool
+	// parent is the task a child's first frame names as the one that
+	// delegated it (ParentTaskID, #9395), "" when it names none: a turn's
+	// own line, or a line from a gateway that predates the field.
+	parent string
+	seq    uint64
 }
 
 // lateNotice is one plain notice heard on the conversation, with its seq.
@@ -481,7 +498,12 @@ func (e *Events) noteNoticeLocked(l *eventLog, f ConsoleOutFrame) {
 	case f.Edit, at >= 0:
 	case lib.ValidSubjectToken(f.TaskID) && lib.ValidSubjectToken(f.Addressee):
 		e.statusSeq++
-		e.keepLineLocked(l, statusLine{messageID: f.MessageID, taskID: f.TaskID, addressee: f.Addressee, text: text, seq: e.statusSeq})
+		parent := ""
+		if f.InReplyTo == "" && lib.ValidSubjectToken(f.ParentTaskID) {
+			parent = f.ParentTaskID
+		}
+		e.keepLineLocked(l, statusLine{messageID: f.MessageID, taskID: f.TaskID, addressee: f.Addressee, text: text,
+			child: f.InReplyTo == "", parent: parent, seq: e.statusSeq})
 	case !strings.Contains(text, taskIDPrefix):
 		// A notice that names no task can't be read by task id
 		// (taskStatus), so it isn't kept: a turn's "⏳ submitted…" and the
@@ -505,7 +527,10 @@ func (e *Events) noteNoticeLocked(l *eventLog, f ConsoleOutFrame) {
 }
 
 // keepLineLocked appends sl to l's lines, within the bounds: past
-// maxStatusLines the least recently written goes, and past
+// maxStatusLines one line other than sl goes, the least recently written of
+// the first kind present: a line an edit moved past waiting that isn't a
+// child's line some kept line names as its parent; a child's line no kept
+// line names as its parent; any child's line; any line. Past
 // maxStatusBytesTotal sl isn't kept.
 func (e *Events) keepLineLocked(l *eventLog, sl statusLine) {
 	size := statusSize(sl)
@@ -516,7 +541,38 @@ func (e *Events) keepLineLocked(l *eventLog, sl statusLine) {
 	l.statusBytes += size
 	e.statusBytes += size
 	for len(l.lines) > maxStatusLines {
-		e.dropLineLocked(l, 0)
+		// What a step or a get shows of a line is its waiting text, so the
+		// least recently written line an edit has moved past waiting
+		// (working or done) goes first, unless it's a child's line another
+		// kept line names as its parent. Then the least recently written
+		// child's line no kept line names as its parent, so delegated
+		// children's lines never push out a turn's own; then any child's
+		// line; then the least recently written line. sl itself, the
+		// last, is never the one: a new line in a full log would otherwise
+		// go as it arrives. A line no edit has rewritten yet isn't settled:
+		// its waiting edit may be coming, and an edit to a dropped line is
+		// ignored.
+		older := l.lines[:len(l.lines)-1]
+		// A child's line that another kept line names as its parent (a
+		// working child that delegated, #9395) is passed over while another
+		// candidate of the same kind remains: dropping it would leave its
+		// child's line orphaned, out of the turn's walk. A turn's own line
+		// isn't: the walk starts from the turn's task id, not its line, and a
+		// working line is never shown (#9762).
+		isParent := func(sl statusLine) bool {
+			return sl.child && slices.ContainsFunc(l.lines, func(c statusLine) bool { return c.parent == sl.taskID })
+		}
+		at := slices.IndexFunc(older, func(sl statusLine) bool { return sl.edited && !waitingLine(sl.text) && !isParent(sl) })
+		if at < 0 {
+			at = slices.IndexFunc(older, func(sl statusLine) bool { return sl.child && !isParent(sl) })
+		}
+		if at < 0 {
+			at = slices.IndexFunc(older, func(sl statusLine) bool { return sl.child })
+		}
+		if at < 0 {
+			at = 0
+		}
+		e.dropLineLocked(l, at)
 	}
 }
 
@@ -530,7 +586,7 @@ func (e *Events) dropLineLocked(l *eventLog, i int) {
 
 // statusSize is what a status line holds.
 func statusSize(sl statusLine) int {
-	return len(sl.messageID) + len(sl.taskID) + len(sl.addressee) + len(sl.text)
+	return len(sl.messageID) + len(sl.taskID) + len(sl.addressee) + len(sl.text) + len(sl.parent)
 }
 
 // taskStatusAnywhere is taskStatus from whichever log holds taskID's status
@@ -538,23 +594,111 @@ func statusSize(sl statusLine) int {
 // by id may not know its conversation. Only a log with a line for the task
 // answers, so another conversation's notices never come with it.
 func (e *Events) taskStatusAnywhere(taskID string) (line string, lineSeq uint64, notices []lateNotice) {
-	if e == nil || taskID == "" {
-		return "", 0, nil
-	}
-	e.mu.Lock()
-	var token string
-	for t, l := range e.logs {
-		for _, sl := range l.lines {
-			if sl.taskID == taskID {
-				token = t
-			}
-		}
-	}
-	e.mu.Unlock()
+	token := e.lineToken(taskID)
 	if token == "" {
 		return "", 0, nil
 	}
 	return e.taskStatus(token, taskID)
+}
+
+// StatusCursor is the newest status-line or notice write's seq
+// (statusSeq): a write after it has a higher seq.
+func (e *Events) StatusCursor() uint64 {
+	if e == nil {
+		return 0
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.statusSeq
+}
+
+// childLine is one delegated task found below a turn's task: its id, the
+// profile it runs on, and how far below the root it is.
+type childLine struct {
+	taskID, addressee string
+	depth             int
+}
+
+// descendants are the tasks conversation token's log knows to be delegated
+// below roots (a turn's task and the tasks it follows), nearest first, each
+// from a line whose first frame named its parent (ParentTaskID, #9395): the
+// roots' children, then theirs, to maxChildLineDepth. Only lines in the same
+// conversation are walked, and only from the roots down, so another turn's
+// children never appear. A task seen once, a root included, isn't walked
+// again, so a cycle in what frames claimed ends the walk.
+func (e *Events) descendants(token string, roots ...string) []childLine {
+	if e == nil {
+		return nil
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	l := e.logs[token]
+	if l == nil {
+		return nil
+	}
+	var out []childLine
+	seen := map[string]bool{}
+	var frontier []string
+	for _, r := range roots {
+		if r != "" && !seen[r] {
+			seen[r] = true
+			frontier = append(frontier, r)
+		}
+	}
+	for depth := 1; depth <= maxChildLineDepth && len(frontier) > 0; depth++ {
+		var next []string
+		for _, parent := range frontier {
+			for _, sl := range l.lines {
+				if sl.parent != parent || seen[sl.taskID] {
+					continue
+				}
+				seen[sl.taskID] = true
+				out = append(out, childLine{taskID: sl.taskID, addressee: sl.addressee, depth: depth})
+				next = append(next, sl.taskID)
+			}
+		}
+		frontier = next
+	}
+	return out
+}
+
+// lineToken is the conversation whose log holds taskID's status line, or ""
+// when no log does.
+func (e *Events) lineToken(taskID string) string {
+	if taskID == "" {
+		return ""
+	}
+	return e.findToken(func(sl statusLine) bool { return sl.taskID == taskID })
+}
+
+// treeToken is the conversation a walk below taskID reads: the one holding
+// taskID's own line, or, for a task with none (a turn to the session or
+// platform agent posts no line that names its task), the one holding a line
+// that names taskID as its parent.
+func (e *Events) treeToken(taskID string) string {
+	if taskID == "" {
+		return ""
+	}
+	if t := e.lineToken(taskID); t != "" {
+		return t
+	}
+	return e.findToken(func(sl statusLine) bool { return sl.parent == taskID })
+}
+
+// findToken is the conversation whose log holds a line match accepts, or ""
+// when none does.
+func (e *Events) findToken(match func(statusLine) bool) string {
+	if e == nil {
+		return ""
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for t, l := range e.logs {
+		if slices.ContainsFunc(l.lines, match) {
+			return t
+		}
+	}
+	return ""
 }
 
 // taskStatus is what conversation token's log holds for taskID: its status

@@ -803,6 +803,12 @@ ADVICE_POOL_DRIFT_SILENT = (
 ADVICE_POOL_DRIFT_SILENT_TAIL = (
     " {findings} reds no run: an install passes its lease with that gap, so a red on a project with only that finding is yours to read."
 )
+# Appended when a lease-silent finding is one that still reds a nightly drift
+# case (pool_state.reds_nightly_drift_case): no pull request's run reds on it,
+# but the nightly does.
+ADVICE_POOL_DRIFT_NIGHTLY_TAIL = (
+    " A nightly drift case on a project with {findings} does red: it publishes to the drift topic and reads its subscription itself."
+)
 ADVICE_CEILING = (
     "Retest once workers are finishing again; those runs read NOT EVALUATED, not red."
     " platform-agent-gateway.log in a run's artifacts says whether the dispatcher stalled (#1879) or 429s starved the workers."
@@ -895,6 +901,14 @@ def reader_clock(value: datetime | None) -> str:
     return f"{local.hour % NOON or NOON}:{local.minute:02d} {'AM' if local.hour < NOON else 'PM'} {READER_TZ_LABEL}"
 
 
+# The note a stored-report miss appends to its reason: the finding ids the stored
+# document held (bench/kube_agents_bench/verifiers.py stored_ids_note). The ids are
+# eval-fleet resource names, and one can hold a phrase the patterns below read as
+# the harness's own wording (`deployment-rate-limiter` and `rate.?limit`). So those
+# patterns read the reason with the note taken out, closed or cut off by a trim.
+STORED_IDS_NOTE_RE = re.compile(r" \((?:its finding ids: [^)]*|its document holds no finding)(?:\)|$)")
+
+
 def rep_kind(rep: dict) -> str:
     """pass | fail | storm | ceiling | fixture | forge | dependent for one repetition.
 
@@ -920,13 +934,13 @@ def rep_kind(rep: dict) -> str:
         return REP_FORGE
     if result != REP_RESULT_INFRA and reason.startswith(FORGE_SAFEGUARD_MARKER):
         return REP_FORGE
-    if result != REP_RESULT_INFRA and "KUBE_AGENTS_INFRA_FAILURE" not in reason and REPLAY_ERROR_RE.search(reason):
+    if result != REP_RESULT_INFRA and "KUBE_AGENTS_INFRA_FAILURE" not in reason and REPLAY_ERROR_RE.search(STORED_IDS_NOTE_RE.sub("", reason)):
         return REP_FAIL
     if result == REP_RESULT_INFRA:
         return REP_STORM
     if RUNG_2_ERRORED_PHRASE in reason:
         return REP_FAIL
-    if STORM_REASON_RE.search(reason):
+    if STORM_REASON_RE.search(STORED_IDS_NOTE_RE.sub("", reason)):
         return REP_STORM
     return REP_FAIL
 
@@ -2560,18 +2574,20 @@ def _pool_drift_advice(incident: dict) -> str:
     projects they are on; a finding a leased run passes with gets the
     opposite advice, on its own or as a tail after the others."""
     loud, silent, loud_projects = pool_drift_split(incident)
+    nightly = [finding for finding in silent if pool_state.reds_nightly_drift_case(finding)]
+    nightly_tail = ADVICE_POOL_DRIFT_NIGHTLY_TAIL.format(findings=", ".join(nightly)) if nightly else ""
     if silent and not loud:
         return ADVICE_POOL_DRIFT_SILENT.format(
             findings=", ".join(silent),
             projects=_project_list(list(incident.get("projects") or [])) or "the drifted projects",
-        )
+        ) + nightly_tail
     text = ADVICE_POOL_DRIFT.format(
         findings=", ".join(loud) or "the findings",
         projects=_project_list(loud_projects) or "the drifted projects",
     )
     if silent:
         text += ADVICE_POOL_DRIFT_SILENT_TAIL.format(findings=", ".join(silent))
-    return text
+    return text + nightly_tail
 
 
 # --------------------------------------------------------------------------- #

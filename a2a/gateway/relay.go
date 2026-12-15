@@ -1416,6 +1416,12 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 			return true
 		}
 	}
+	// An event trigger's run is also kept in EVENT_REPORTS, best effort: the
+	// record is for readers, nothing waits on it, and a failed write is
+	// logged and never redelivered (recordEventReport).
+	if recordsEventRun(rec, ref, muted) {
+		g.recordEventReport(ctx, rec, ref, taskID, s, result)
+	}
 
 	// The terminal's chat message is its mark alone, with no fallback; a
 	// terminal without one takes the default (applyTerminalMark), drawn below
@@ -1429,8 +1435,23 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 	// A task that handed the ask to cards, a delegated child's included,
 	// leaves the answer to a card's report for the whole chain.
 	toCards := cardsPending(s.Status.State, terminal) || handedOff(s.Status.State, rs.handoff)
+	if s.Status.State == lib.StateCompleted {
+		// Which sign of cards, if any, a completed turn carried: the
+		// executor's hand-off artifact, a terminal mark that leaves them
+		// running, both or neither. A turn that filed a card but reads as
+		// neither is answered as if it had answered itself (#8908).
+		g.log.Info("completed turn's hand-off read", "taskId", taskID, "conversation", rec.Key,
+			"handoffArtifact", rs.handoff, "cardsMark", cardsPending(s.Status.State, terminal), "toCards", toCards)
+	}
 	if toCards {
 		rec.markCardsAnswer(taskID)
+		// A HandOffObserver (the inject door) is told at the chain's end
+		// (observeTaskTerminal) for either sign of cards; a console chain
+		// is marked below, for the hand-off artifact alone, as before.
+		if !isConsoleConversation(rec.Key) && g.observesHandOffs(rec.Key) {
+			root, _ := rec.observedAs(taskID)
+			rec.markCardsPending(root)
+		}
 	}
 
 	// doneLine is the task's live message on a backend that answers on the

@@ -13,3 +13,9 @@
 # held twins with the lane on matched its nights case by case (#7832). The
 # install suspends every canary's built-in cron, which a case fires by run-now.
 ./tasks/fleet-audit-canary-shadow-run-stores-only/task.yaml
+# The upgrade retrospective canary's case (#8996): green on a held twin on
+# main's build with the lane on.
+./tasks/upgrade-retrospective-canary-merges-child-reviews/task.yaml
+# The drift canary's case (#8845): green on a held twin on main's build with
+# the lane on.
+./tasks/fleet-drift-canary-votes-over-child-records/task.yaml

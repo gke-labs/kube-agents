@@ -97,7 +97,10 @@ class PublishToCandidateRegistryTest(unittest.TestCase):
         for job in self.jobs.values():
             for step in job["steps"]:
                 for line in str(step.get("run", "")).splitlines():
-                    match = re.fullmatch(r'cosign sign --yes "(.+)/([a-z0-9-]+)@\$([A-Z0-9_]+)"', line.strip())
+                    match = re.fullmatch(
+                        r'(?:\.github/scripts/cosign_retry\.sh )?cosign sign --yes "(.+)/([a-z0-9-]+)@\$([A-Z0-9_]+)"',
+                        line.strip(),
+                    )
                     if match:
                         signed.setdefault(match.group(2), []).append(match.group(1))
         self.assertEqual(sorted(signed), sorted(parse_required_release_images(_COMMON_SH.read_text())))

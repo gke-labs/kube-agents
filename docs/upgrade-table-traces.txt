@@ -52,3 +52,65 @@ db81adc7c74b5793ceed351a0274332281b46c17 a TeamBinding member's `user` with Unic
 b99543f65074f2ac5bdedf79c7c8b3f31cae20bf only a named principal may create or change a TeamBinding
 e2c94c823dae1e8c307331b75cedcecc43556c01 Microsoft Teams can receive messages without a public address (preview)
 63420fc21dbfb930a3fe33c1cc69e1e583ae8b45 the warm pool of a profile with `spec.targetShape: namespace` restarts its worker after each task
+81089f52349c422fd8393d516a5a1cadba175a27 a scheduled run's report credential can read repositories for a schedule the broker lists
+5dfda43edd641a3e794c012c1f9c25a5211a634a the A2A bus gains the `SCHEDULE_PROPOSALS` bucket, for confirming a schedule before it is written
+9c1244ff6ddf566698209760aa200d0de60143e0 a held A2A bus pauses its StatefulSet roll instead of letting an unsafe image keep rolling
+d2aac2635be909cf8d306faac6072713d83db14b the A2A bus reports Current only once every bus server runs the operator's NATS version, and holds bus migrations until then
+ed15a65bd38580c13673f46e5be072e600d35da8 the agent API admits the web console's pods alone
+f118756c971a40a822587b736faa38ff5d77c3cc the agent images drop Debian's `python3-venv` and its `pip` and `setuptools` wheels
+a9392834f202c65c4941f2950e1f361ea91e6aef the `platform-agent` image leaves out the `pillow-heif` Python package and its bundled `libx265`, `libheif` and `libde265`
+0991c2444050d4f6a79b79f7063f8a463b54a12c the operator refuses an AgentProfile with `spec.targetShape` that lists a tier of the unattended mode
+60e6ba5487c31f3013ffd6a05f9a61c20e18df7f binding an AgentProfile no longer restarts kube-proxy or the credential proxy
+a64e326a059bd6c46267551835d01007b495793b the credential broker's bus identity may publish schedule tool requests on `credential.schedule.ask.*`, and the gateway may read them and answer under `credential.schedule.reply.>`, which the broker alone reads
+2318d1cfd30d3f63a7287574677eb3e9167ba55f the chart can render the project planner profile
+18c82761a0f278d214df7b3df0f7017d0cf1fa48 Config Connector cluster and node pool reads leave out node metadata values
+345ff98b852a6eed1ad7a1884962eb880c05dd84 a PlatformAgent init container or sidecar named like an attached AgentPlugin's staging container is left out of the agent Pod
+345ff98b852a6eed1ad7a1884962eb880c05dd84 a PlatformAgent init container or sidecar under the name of one of the operator's containers is left out of the agent Pod and refused by the webhook
+22cafc519acf1cf4c2b23ac412cc6730ed23c952 a `risk: high` scheduled run refuses more reads
+ef4b3ce13bea8aca1ec5771a9173159f824e3e3b the gateway records the home-channel threads its keyed notify posts open
+879e89a13c47cedca3e515ed609baf97afccbb57 gke MCP reads of Config Connector clusters and node pools leave out node metadata values
+4085189e21449858b07c629001a01d79d554934b an enabled helpers-cluster AgentProfile lists the unattended tier, scripts only
+5c346c8879ced1ad5e102c31b55cd287decd0056 hindsight's API no longer restarts when its database moves
+ecf86b77ea8375c9986be6f66db80edbf4a9534f a click on an option of an incident alert sends a fixed reply
+1ad052ad0b6cba9f7a3a452030638e9df3a8de77 a newly bound AgentProfile waits until every proxy replica has loaded it
+2b785c8df90a24d1ecb984680f460f9a09a4d9e8 the project-planner persona declares how its answer opens
+e4493a2f6fb7e806036c9e62fcdb982ae7c08565 request redaction at the gateway is on by default, with IP literals left alone
+a5bcdf58962d7fe8cf25b2bd49ba7c909c25aa49 the operator writes a ScheduleRunners object in each namespace with a PlatformAgent, ahead of the gateway running a person's schedule now
+42ad0ee83dcba2d0e152c73025823c1f04f0047f a built-in fleet-audit run that completes without storing its report reads Failed, reason no-stored-report
+a67b6328cb914d7729c2b19f90850430071ca78b a session turn that delegates no longer posts its bare `delegated to platform` message, and a door's answer after a delegation starts with the opening the question asked for
+07899a2a8b451e174b6d328fe41e72a52ddad452 a storage whose volume is an attached AgentPlugin's volume name is left out of the agent Pod
+07899a2a8b451e174b6d328fe41e72a52ddad452 a storage whose name is no valid claim name is left out of the agent Pod and refused by the webhook; the spec's mounts of an invalid storage's volume are left out with it
+1e5a60e9a1d1aff50cb9b594e3ccef8a6ba74917 a storage whose volume the API server would refuse is left out of the agent Pod and refused by the webhook
+33dc9060a553a2df6acd76335848ebb5a44d55bc the memory curator answers the project query on the bus
+17e4a91fe5cf91aafec959a4990accfac654b450 LiteLLM, fluent-bit, the GitHub token minter and cert-manager are pinned by version and digest
+4559da25e93f33c520c58d4a14d26fcbdc05f312 a tier member's `user` with Unicode white space is refused
+40813aa9d269eeae2aac08d35c54bd102a35936c a PlatformAgent volume source may not name a claim the operator or the chart manages for another component
+2bd1823e33f8a3c573e365b4f05181ce31ffd194 a PlatformAgent volume named like an attached AgentPlugin's volume is left out of the agent Pod
+9ce798a226e152a7f4e9768f2b3993a127b9df2a the ai-security-audit canary runs daily where the fleet-audit profile is enabled
+3bce6add66c2835b0a8453339aede8eb5af4d140 Broker kubectl reads of Config Connector clusters and node pools leave out node metadata values
+a26ff8b9865324e6b51bfb85d5b44a0008bfe150 the browser credentials' read grant leaves out every memory subject
+742e4dfb7e4e2d96c24e8e8232001df5694cdb4e the browser credentials' read grant leaves out the curator's outcome topic
+725dfbf424c0fc710980b0abb8fe0327f9208f30 the gateway attaches project memory to the project planner's tasks
+3913ccb33d6f4523690e83fb2620a3f1597491be a release chart pins the shipped profiles' persona and worker images by the digests the release records
+29b1eb27507623b1007c3cdc6d02a95a72ed533e the gateway's shutdown diagnostic log lists process names, not command lines
+d5903a7d234215d73915da098da96deb9aa61658 the upgrade retrospective canary runs weekly where the fleet-audit profile is enabled
+5936c920a96976f0344b35e914bfa57f63975127 the web console runs as `<agent>-web-console`
+63c77fb529169e7c775163ce46fab08d118e1e7b the A2A bus version record goes back to what the servers ran when no server ever ran the recorded version
+0a082753642b84d05c7fb7c37a3da8fd6cd03b62 the A2A capability verifier accepts only minted entries
+a08fd3cf973a37062502fea3343959f6b4736649 The `envoy`, `golang`, `python` and `distroless-static` base images are pinned by tag and digest
+70a967d649cc94443252d8938ea52455c1706f5f `exclude.clusters` refuses describes of an excluded cluster's nodes by name
+7e2feaf60e2c8b7aad741ef5d17d9aef98ecbc57 the A2A gateway checks the web console's login token
+e025a2be22e179401ec4d2b57433050dc0d93d66 text the broker posts to GitLab can no longer trigger quick actions
+adfdd5cba81b1159894d9d78a1a8fcca8d3d699f GKE cluster and node-pool reads leave out node metadata values
+fbab7f04586bf5cfbf199b7e00793ac6772c8e87 helper script runs get a script share of their own, outside the profile ceiling, and the helpers profile runs two at a time
+95bbc588f9d7641047208f8513d7218d71810ff8 hindsight-api bumps from 0.10.3 to 1.3.2
+6858804310b688f5cef61238be83c20f63e28bad the install creates one log-based metric of the skill calls of profile tasks
+4ad77e8859394d489220458b3ef15cd85d0960de kube-proxy reads of the Config Connector kinds that hold VM instance metadata leave out its values
+275b3e75e8716a0e5c39688616dae6b1f20a498b The PlatformAgent gains `spec.integration.mcpServers`
+07f03bb505768f6962ead6f58aabecc0fd8d4db5 a profile ceiling of 7, 10, 13 and every third one after keeps one interactive slot fewer and one shared slot more
+dfaef77e29242af19374abe65bb9be58c1290917 a Pub/Sub platform plugin route that names no sender gets a warning at startup
+8dff00d4504195f45eb9ae71c67f2e11911688c1 an init container or sidecar whose `securityContext` the webhook refuses, and a volume whose source is an inference key Secret, are left out of the agent Pod
+2530053f05f837e381d78c6b55631ef95f8f1e78 a child task below a scheduled or event run no longer gets an AgentProfile's repository-read credential
+63bfbd9bcb4d320a2b2b3a284c73717c12d58fe3 a PlatformAgent whose `spec.security.serviceAccountName` names `cluster-admin` or `system:admin` parks Degraded under `RestrictedServiceAccountName`
+6a0e71f9353ac6145197c5fb52cf010cd162430f the MCP servers' stderr log and the session store's log are written masked
+c0fecfa33e9b87734cf80e7bc2debe071469eb08 the upgrade retrospective files its ledger issue in the `role: gitops` repository

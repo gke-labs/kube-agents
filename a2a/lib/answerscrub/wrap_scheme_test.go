@@ -136,6 +136,7 @@ func TestSchemeWordCredentialKeepsALineThatIsNotItsRest(t *testing.T) {
 // Many scheme-word credentials, each wrapped across many lines, are read in
 // linear time: each line is taken once.
 func TestSchemeWordCredentialsWrappedAcrossManyLinesAreReadInLinearTime(t *testing.T) {
+	largeInput(t)
 	one := "Authorization: Bearer SYNTHETIC-SCHEME-WRAP-\n" + strings.Repeat("AAAA-\n", 1000) + "END0\n"
 	in := strings.Repeat(one, 64)
 	start := time.Now()

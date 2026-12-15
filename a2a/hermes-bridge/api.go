@@ -136,7 +136,8 @@ const (
 	// failed turn under; the image's api_failure_reason_header patch adds it
 	// to both the 200 and the 502 answer. apiRateLimitedReasons are the
 	// reasons the CLI exits 75 on, so a turn that gave up on the provider is
-	// hermes-rate-limited on either executor.
+	// hermes-rate-limited on either executor; apiProviderErrorReasons name
+	// the provider's own server error (apiFailedReason).
 	apiFailureReasonHeader = "X-Hermes-Failure-Reason"
 	// apiBodyTailBytes bounds the error body quoted in a failed terminal.
 	apiBodyTailBytes = 2048
@@ -214,6 +215,27 @@ var errRefusedBeforeTurn = errors.New("the API server refused the turn before it
 // apiRateLimitedReasons is the set apiFailureReasonHeader is checked against:
 // the reasons apply_quiet_rate_limit_exit.py exits 75 on.
 var apiRateLimitedReasons = map[string]bool{"rate_limit": true, "billing": true}
+
+// apiProviderErrorReasons are the failure reasons Hermes's error classifier
+// gives a model provider's own server error once its retries run out:
+// server_error for a 500 or 502, overloaded for a 503 or 529. Such a turn
+// failed on the provider, not on the agent's work, so it ends as
+// hermes-provider-error, which the eval bench counts as infrastructure
+// (#9785). A 5xx from the API server with no such header is the server's
+// own failure and stays hermes-api-failed.
+var apiProviderErrorReasons = map[string]bool{"server_error": true, "overloaded": true}
+
+// apiFailedReason is the reason token for a turn that ran and failed, from
+// the failure reason Hermes named in apiFailureReasonHeader.
+func apiFailedReason(resp *http.Response) string {
+	switch failure := resp.Header.Get(apiFailureReasonHeader); {
+	case apiRateLimitedReasons[failure]:
+		return "hermes-rate-limited"
+	case apiProviderErrorReasons[failure]:
+		return "hermes-provider-error"
+	}
+	return "hermes-api-failed"
+}
 
 // apiRefusalErrorCodes maps the status of each refusal the server answers
 // before a turn starts, and asks the client to send again, to the error code
@@ -748,11 +770,13 @@ func (b *Bridge) apiTurn(run *taskRun, taskCtx context.Context, sessionID, promp
 		return "", false
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		reason := "hermes-api-failed"
+		reason := apiFailedReason(resp)
 		refusedBeforeTurn := apiRefusedBeforeTurn(resp, raw)
 		switch {
-		case resp.StatusCode == apiRateLimitedStatus || apiRateLimitedReasons[resp.Header.Get(apiFailureReasonHeader)]:
+		case resp.StatusCode == apiRateLimitedStatus || reason == "hermes-rate-limited":
 			reason = "hermes-rate-limited"
+		case reason == "hermes-provider-error":
+			// The turn ran and the model provider failed it (apiFailedReason).
 		case refusedBeforeTurn || (resp.StatusCode >= http.StatusBadRequest && resp.StatusCode < http.StatusInternalServerError):
 			// The server refuses a request in 4xx before an agent runs
 			// (the key, the session headers, the profile, the body), and
@@ -789,10 +813,7 @@ func (b *Bridge) apiTurn(run *taskRun, taskCtx context.Context, sessionID, promp
 		return "", false
 	}
 	if apiTurnFailed(&out) {
-		reason := "hermes-api-failed"
-		if apiRateLimitedReasons[resp.Header.Get(apiFailureReasonHeader)] {
-			reason = "hermes-rate-limited"
-		}
+		reason := apiFailedReason(resp)
 		// A turn that ran and failed still read tokens: its usage goes out
 		// ahead of the failed terminal, as the worker adapter's does.
 		b.publishTurnUsage(run, &out, took)
@@ -929,6 +950,9 @@ func (b *Bridge) sendTurn(ctx context.Context, req *http.Request, body []byte, t
 		if refusals == 0 {
 			b.cfg.Logger.Warn("the API server refused the turn before it started, at its concurrent-run cap or while its gateway drains; retrying it",
 				"task", taskID, "turn", turn, "status", resp.StatusCode, "retry_for", giveUp.Sub(now).Round(time.Second))
+		}
+		if b.onRunCapWait != nil {
+			b.onRunCapWait()
 		}
 		select {
 		case <-ctx.Done():

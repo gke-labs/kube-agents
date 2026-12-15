@@ -15,9 +15,9 @@
 > is retired (#4243); every read it served goes through `snapshot`. The CRD declares forges and repositories in `spec.integration.forges`
 > and `spec.integration.repositories`; each provider states its own hosts, grammar and credential.
 > This is the design for driving any forge, and the order the rest has to
-> happen in. Not in yet: the size refusals that name their setting, and the
-> single-branch clone for a request that names no `branch`
-> ([The size of a working copy](#the-size-of-a-working-copy)).
+> happen in. Not in yet: the single-branch clone for a request that names no
+> `branch`, and the `CLONE_TOO_LARGE` and `depth` refusals that stop naming a
+> `branch` ([The size of a working copy](#the-size-of-a-working-copy)).
 
 **Scope:** what it takes for a kube-agents install to read and change a
 repository, open and answer change proposals, and file and resolve issues on a
@@ -737,13 +737,9 @@ history, and no caller can name a smaller one. `submit-suggestion prepare
 after the copy comes down, and it refuses the base itself as that name. A
 branch with an open proposal holds the base's history and its own revisions.
 
-Today, on `main`, a base whose history is over the bundle ceiling is refused
-with `BUNDLE_TOO_LARGE`, and the refusal reads "`<repository>`'s history is
-`<size>` bytes, over the `<ceiling>`-byte ceiling. Name a `branch` to fetch one
-line of development.", a step the submit path cannot take for a new change.
-
-The design, not on `main` yet: the refusal names the step a person can take,
-since nothing in the request makes the bundle smaller. Its new text:
+A base whose history is over the bundle ceiling is refused with
+`BUNDLE_TOO_LARGE`. The refusal names the step a person can take, since nothing
+in the request makes the bundle smaller:
 
 ```text
 <repository>'s history on <branch> is <size> bytes, over the <ceiling>-byte ceiling for a working copy. An admin can raise the ceiling: set CREDENTIAL_PROXY_MAX_BUNDLE_BYTES in spec.deployment.env of the PlatformAgent (the chart value platformAgent.deployment.env).
@@ -751,8 +747,8 @@ since nothing in the request makes the bundle smaller. Its new text:
 
 The site's
 [Declarative workflow](../site/src/content/docs/concepts/declarative-workflow.md#size-ceilings-on-the-working-copy)
-page tells an operator how to set the variable. The tests that go with this
-text: a repository over the default bundle ceiling gets a working copy once the
+page tells an operator how to set the variable. Two tests go with this text: a
+repository over the default bundle ceiling gets a working copy once the
 variable is raised, and the remedy the refusal names is followed from the
 refusal to a prepared working copy.
 
@@ -773,9 +769,9 @@ remote, the single-branch clone fails on the missing branch, and that failure
 is read as the missing base. The test that goes with it: a clone with no
 `branch` fetches one branch.
 
-`main` has none of this section's changes yet. Its refusal reads as quoted
-above, its clone fetches every branch when no `branch` is named, and the tests
-above are not written.
+The clone part is not on `main` yet: its clone fetches every branch when no
+`branch` is named, `CLONE_TOO_LARGE` and the refusal of a `depth` still name a
+`branch`, and the test of the single-branch clone is not written.
 
 ### One git in the sandbox
 
@@ -1011,6 +1007,7 @@ it; `ROLE_VCS_VERBS` refuses it to the `mcp` role.
 | `branch-view`                        | `{repository, branch}`                                               | `{branch: {name, exists, revision}}`                                                     |
 | `branch-delete`                      | `{repository, branch, revision}`                                     | `{branch: {name, deleted, revision}}`                                                    |
 | `revision-contains`                  | `{repository, ancestor, revision}`                                   | `{contains}` (library callers only, like `snapshot`)                                     |
+| `batch-list`                         | `{repositories, shape, rows?, since?, label?}`                       | `{shape, repositories}` (library callers only; [the batch listing](#the-batch-listing))  |
 
 `baseBranch` is the repository's configured base, or null when it has none.
 Where it is set, `proposal-create`'s `target`, and a first-round `publish`'s,
@@ -1040,7 +1037,7 @@ thing, and the contract test holds them together. The issue verbs come as one
 group in the same way, all or none.
 
 The rows down to `issue-create` except `snapshot`, `proposal-claim` and `proposal-practice-label`, and the two branch rows, are the
-version-control skill's. `snapshot`, `proposal-claim`, `revision-contains`, `proposal-reviews`, `proposal-closer`, and `proposal-practice-label` are the library verbs (`LIBRARY_VERBS` in
+version-control skill's. `snapshot`, `branch-protection`, `proposal-claim`, `revision-contains`, `proposal-practice-label`, `proposal-classify-risk`, `proposal-risk-label`, `proposal-reviews`, `proposal-closer` and `batch-list` are the library verbs (`LIBRARY_VERBS` in
 `providers/base.py`), which `capabilities` leaves out of `verbs`. `snapshot` is served to library callers
 (`vcs_client.snapshot`), which `inspect-repository` is. `proposal-claim` is served to the `pr_opened` plugin,
 which presents the token from a proposal record line. `revision-contains` is for the
@@ -1306,6 +1303,71 @@ The chat announcement says "draft". The broker's `proposal-claim` answer carries
 Counts do not change. A draft is an open proposal: it counts toward the limit on open triage
 proposals, and one nobody acts on is counted in `kubeagents_vcs_proposals_ignored`, as a ready
 proposal is.
+
+### The batch listing
+
+`batch-list` asks several repositories one question in one request
+([Repository scale, section 6.1](repository-scale.md#61-one-request-for-many-repositories-gitlab)
+says why). It is the one verb that names more than one repository, in
+`repositories` in place of `repository`.
+
+The broker's HTTP layer resolves every name and holds each to the project list
+and the managed list, the checks a single-repository read passes, before the
+verb is entered. One name that fails refuses the whole request with the answer
+a single-repository read of that name gets, and no forge is called. The verb is
+served to the shell role alone.
+
+A request asks one `shape`:
+
+| `shape`           | Field                               | What each repository answers                                            |
+| ----------------- | ----------------------------------- | ----------------------------------------------------------------------- |
+| `issues-updated`  | `since`, a time with its UTC offset | `issues`: issues of any state updated since then                        |
+| `issues-labelled` | `label`, one label name             | `issues`: open issues carrying the label                                |
+| `proposals-open`  | none                                | `proposals`: open proposals whose author is the install's own login     |
+| `head-revision`   | none                                | `revision`: the commit at the head of the default branch, `""` for none |
+
+A listing shape answers at most `rows` rows a repository (5 when absent, 20 at
+most), most recently updated first, and `complete`. `complete` is false when
+the forge sent exactly `rows` rows: it may hold more, and the caller lists that
+repository with `issue-list` or `proposal-list`. An issue row is `number`,
+`title`, `state`, `labels` and `updated`. A proposal row is `number`, `source`,
+`sourceRepo`, `labels` and `updated`. The names mean what they mean on
+`issue-list` and `proposal-list`. `updated` has the precision the forge's
+endpoint gives: GitLab's combined request answers to the second, where its
+`issue-list` and `proposal-list` answer milliseconds. Compare it as a time, not
+as text.
+
+The answer is `{shape, repositories}`, with one entry for each name in the
+order asked: `{repository, forge, repo}` and the shape's fields. The broker
+reads each repository's part of a forge's answer by the name it asked under,
+so an answer never holds a repository the request did not name.
+
+How a provider answers depends on what it declares, and the caller sees no difference:
+
+- A provider that declares a size for the shape (`Forge.batch_sizes`) gets
+  combined requests of at most that many repositories (`Forge.batch_list`).
+  GitLab does, through its GraphQL endpoint, with each project's path sent as a
+  variable. One stored token must be able to read every repository of a request.
+- Any other provider is asked once for each repository (`Forge.batch_rows`).
+  GitHub, Gitea and both Bitbucket providers are. The two Bitbucket providers
+  have no issue tracker and refuse the issue shapes with 501 before any call.
+  For `head-revision` GitHub and Gitea refuse the commit listing of an empty
+  repository with 409, which is answered as `""`, and Bitbucket Cloud is asked
+  for the commit at `HEAD`, because its commit listing is of every branch. An
+  empty repository on either Bitbucket provider was not checked.
+
+For `proposals-open` the broker looks up the install's login once for each
+forge in the request. GitLab filters on it; for the other providers the broker
+drops the rows of other authors, and `complete` is still judged on what the
+forge sent. Gitea's issue listing is asked with no order parameter, and
+Bitbucket Data Center's pull request listing with `order=NEWEST`. Neither was
+checked against an instance to answer in update order, so each provider puts
+the rows the forge sent in update order itself: the order within the page
+holds, and which rows make the page is the forge's choice.
+
+A refusal by a forge fails the whole request, with the calls before it spent.
+On GitLab a project the token cannot read, or that does not exist, is a 404
+`REPOSITORY_NOT_FOUND` that names it.
 
 ### Replacing `gh`
 

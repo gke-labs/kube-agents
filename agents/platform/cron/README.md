@@ -1117,6 +1117,15 @@ the one exception to "the image wins every key it ships": a volume can hold
 `enabled: false` for a job this file enables. It can only hold a job off, and
 it never touches a job this file does not ship.
 
+`spec.schedules.destinations`, the list beside those two, does not reach this
+roster. It moves the reports of a built-in `AgentSchedule` only, and the
+operator reports an entry under a job id here on the `BuiltinSchedules`
+condition and writes nothing for it. A roster job's report keeps the home
+channel: the job id on `/v1/cron-reports` is a body field the model's own
+`report_to_chat` argument can fill, so it cannot choose a channel
+(`docs/designs/scheduling-on-profiles.md`, "A destination override per
+schedule").
+
 An on-demand run turns a suspended job on: `cron.jobs.trigger_job` writes
 `enabled: true`. `agents/chat/scripts/cron_suspend_policy.py` runs in
 `profile-cron-tick` on every tick and writes `enabled: false` again, with the

@@ -129,6 +129,7 @@ API_ERROR = HERMES / "agent" / "turn_api_error.py"
 ITERATION_PREP = HERMES / "agent" / "turn_iteration_prep.py"
 CLI = HERMES / "cli.py"
 CHAT_MIXIN = HERMES / "hermes_cli" / "cli_chat_turn_mixin.py"
+SETUP_MIXIN = HERMES / "hermes_cli" / "cli_agent_setup_mixin.py"
 
 #: ``ast.unparse`` normalises quoting; derive the spellings rather than guess.
 BREAK_VERDICT = ast.unparse(ast.parse('_verdict("break")', mode="eval").body)
@@ -1508,6 +1509,32 @@ if len(exits) == 1:
         and "_kube_kanban_turn_seen" in "\n".join(calls),
         f"calls in block: {calls}",
     )
+    check(
+        "and it hands close_no_turn_chat the exception _init_agent kept",
+        "init_error=getattr(cli, '_kube_agent_init_error', None)" in "\n".join(calls),
+        f"calls in block: {calls}",
+    )
+
+# _init_agent's except keeps the exception it printed, for the no-turn comment.
+setup_tree = ast.parse(SETUP_MIXIN.read_text())
+init_agent = next(
+    (
+        n
+        for n in ast.walk(setup_tree)
+        if isinstance(n, ast.FunctionDef) and n.name == "_init_agent"
+    ),
+    None,
+)
+init_handlers = [
+    h
+    for h in (ast.walk(init_agent) if init_agent is not None else ())
+    if isinstance(h, ast.ExceptHandler) and "self._kube_agent_init_error = e" in ast.unparse(h)
+]
+check(
+    "_init_agent's except keeps the init error on the CLI, once",
+    len(init_handlers) == 1 and "Failed to initialize agent" in ast.unparse(init_handlers[0]),
+    f"found {len(init_handlers)}",
+)
 
 
 class _Turn:
@@ -1794,6 +1821,41 @@ check(
     f"guard={KD.check_respawn_guard(conn, no_turn_card)!r}",
 )
 check("and the next dispatch_once respawns the no-turn card", respawn_once(no_turn_card))
+
+# A worker whose init was refused: the comment names the reason, through
+# upstream's redactor, so a key in the exception text never reaches the card.
+init_card, init_run = claimed_card("Cluster agent init refused (context window)")
+conn = board()
+worker = spawn_worker(conn, init_card)
+init_secret = "ghp_" + "Q7x" * 12
+init_error = ValueError(
+    "Model model-default has a context window of 32,768 tokens, which is below "
+    f"the minimum 64,000 required by Hermes Agent. token={init_secret}"
+)
+code = (
+    close_no_turn(connect=board, environ=env_for(init_card, init_run), init_error=init_error)
+    if close_no_turn
+    else None
+)
+exit_worker(worker, code)
+conn = board()
+init_comments = [
+    r["body"]
+    for r in conn.execute("SELECT body FROM task_comments WHERE task_id = ?", (init_card,))
+]
+check(
+    "a refused init's comment names the init error, not credentials",
+    code == 1
+    and len(init_comments) == 1
+    and "context window of 32,768 tokens" in init_comments[0]
+    and "credentials" not in init_comments[0],
+    f"code={code!r} comments={init_comments}",
+)
+check(
+    "and the key in the exception text is redacted out of it",
+    len(init_comments) == 1 and init_secret not in init_comments[0],
+    f"comments={init_comments}",
+)
 
 # A burst of three no-turn workers in the same reaper pass (credentials unresolved
 # or agent init failed across the fleet). The reaper's burst breaker would give up

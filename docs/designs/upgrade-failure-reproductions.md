@@ -410,8 +410,7 @@ design's Scope table; no scenario script plants it and no run upgraded a cluster
 
 Fleet: `readiness-lb-drain-timeout` on seeded-b (`drain-timeout-<prefix>-b`, a backend service on
 the default pool's instance group draining for 720 seconds, a fifth over the 600 seconds GKE waits
-per node, behind a TCP health check and no forwarding rule) carries the before-state once the pool
-projects are re-applied with it.
+per node, behind a TCP health check and no forwarding rule) carries the before-state.
 
 Reproduction: none. Detection, where to look, mitigation and what reads it today: [catalogue entry
 21](upgrade-failure-catalogue.md#21-the-load-balancers-connection-drain-outlasts-the-nodes-deregistration-wait).

@@ -1,5 +1,5 @@
 {
-  "version": "0487d3a969104ab6",
+  "version": "b1b9ccd24e45b63d",
   "shard": 0,
   "shards": 1,
   "identities": [
@@ -32,6 +32,7 @@
           "$JS.API.STREAM.CREATE.KV_SCHEDULE_THREADS",
           "$JS.API.STREAM.CREATE.KV_NOTIFY_THREADS",
           "$JS.API.STREAM.CREATE.KV_SCHEDULE_PROPOSALS",
+          "$JS.API.STREAM.CREATE.KV_EVENT_REPORTS",
           "$JS.API.STREAM.INFO.TASKS",
           "$JS.API.STREAM.INFO.DIRECTORY",
           "$JS.API.STREAM.INFO.TOPICS-STATE",
@@ -48,6 +49,7 @@
           "$JS.API.STREAM.INFO.KV_SCHEDULE_THREADS",
           "$JS.API.STREAM.INFO.KV_NOTIFY_THREADS",
           "$JS.API.STREAM.INFO.KV_SCHEDULE_PROPOSALS",
+          "$JS.API.STREAM.INFO.KV_EVENT_REPORTS",
           "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
           "$JS.API.CONSUMER.CREATE.TASKS.gateway-relay",
           "$JS.API.CONSUMER.CREATE.TASKS.gateway-relay.>",
@@ -184,6 +186,7 @@
           "_INBOX.web-console.>"
         ],
         "subscribe": [
+          "a2a.console.reply.>",
           "_INBOX.web-console.>"
         ]
       }
@@ -205,6 +208,7 @@
           "$KV.SCHEDULE_THREADS.>",
           "$KV.NOTIFY_THREADS.>",
           "$KV.SCHEDULE_PROPOSALS.>",
+          "$KV.EVENT_REPORTS.>",
           "chat.console.*.out",
           "chat.notify.reply.agent.>",
           "$KV.cap.root.*",
@@ -233,17 +237,24 @@
           "$JS.API.CONSUMER.DELETE.KV_people.*",
           "$JS.API.STREAM.INFO.KV_SCHEDULED_REPORTS",
           "$JS.API.DIRECT.GET.KV_SCHEDULED_REPORTS.>",
+          "$JS.API.CONSUMER.CREATE.KV_SCHEDULED_REPORTS.>",
+          "$JS.API.CONSUMER.DELETE.KV_SCHEDULED_REPORTS.*",
           "$JS.API.STREAM.INFO.KV_SCHEDULE_THREADS",
           "$JS.API.DIRECT.GET.KV_SCHEDULE_THREADS.>",
           "$JS.API.STREAM.INFO.KV_NOTIFY_THREADS",
           "$JS.API.DIRECT.GET.KV_NOTIFY_THREADS.>",
           "$JS.API.STREAM.INFO.KV_SCHEDULE_PROPOSALS",
           "$JS.API.DIRECT.GET.KV_SCHEDULE_PROPOSALS.>",
+          "$JS.API.STREAM.INFO.KV_EVENT_REPORTS",
+          "$JS.API.DIRECT.GET.KV_EVENT_REPORTS.>",
+          "$JS.API.CONSUMER.CREATE.KV_EVENT_REPORTS.>",
+          "$JS.API.CONSUMER.DELETE.KV_EVENT_REPORTS.*",
           "$JS.API.STREAM.INFO.DIRECTORY",
           "$JS.API.DIRECT.GET.DIRECTORY.a2a.agents.*",
           "$JS.ACK.TASKS.>",
           "$JS.FC.>",
-          "_INBOX.gateway.>"
+          "_INBOX.gateway.>",
+          "a2a.console.reply.>"
         ],
         "subscribe": [
           "a2a.tasks.*.*.events",
@@ -256,6 +267,7 @@
           "$KV.people.>",
           "chat.console.*.in",
           "chat.console.*.confirm",
+          "a2a.console.read.>",
           "chat.notify.gchat",
           "chat.notify.slack",
           "chat.notify.teams",
