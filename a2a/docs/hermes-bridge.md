@@ -1186,7 +1186,7 @@ In a run of `key=value` pairs with no blank between them (joined by a mark such 
 
 Where the value behind a prose credential noun and verb is the key of a pair (`the token is API_TOKEN='…'`, or `The password is:` with `password: …` on the next line), the scrub redacts that key as the prose value, and more with it: under a credential key, the pair's value as the `key=value` rule redacts it there; under any other key, the first word of the pair's value when that word is token-shaped and starts no pair of a credential key. Where the pair's value is a second pair or holds one (`the token is API_TOKEN: token: …`), the value of the second pair is redacted under its own key as well.
 
-Where the scrub's marker has a `]` straight after it and a token-shaped run of letters and digits glued onto that `]`, the scrub's last step takes the `]` and the run with the marker, when plain text follows the run and the run reads as no part of a pair's key.
+Where the scrub's marker has a `]` straight after it and a token-shaped run of letters and digits glued onto that `]`, a step after the last scrub of a text takes the `]` and the run with the marker (`answerscrub.ScrubMarkerBracketRuns`): the bridge runs it on the answer, a step title and a command text, and the worker adapter in its scrub of a task's text.
 
 In both modes, values under keys with `token`, `secret`, `password`,
 `passwd`, `authorization`, `passphrase`, `api_key`/`api-key`, `private_key`, `ssh_key`,
