@@ -1,0 +1,451 @@
+package cronmigrate
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+	"testing"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/validation"
+
+	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
+	"github.com/gke-labs/kube-agents/k8s-operator/internal/controller"
+)
+
+// The embedded templates are the two shipped rosters, compared as
+// cron_job_template.py compares a job: id, stripped prompt and script, skills.
+func TestBuiltinTemplatesMatchTheShippedRosters(t *testing.T) {
+	var want []builtinJob
+	for _, p := range []string{"agents/platform/cron/jobs.json", "agents/chat/defaults/cron/jobs.json"} {
+		data, err := os.ReadFile(filepath.Join("..", "..", "..", p))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var roster struct {
+			Jobs []struct {
+				ID     string   `json:"id"`
+				Prompt string   `json:"prompt"`
+				Skills []string `json:"skills"`
+				Skill  string   `json:"skill"`
+				Script string   `json:"script"`
+			} `json:"jobs"`
+		}
+		if err := json.Unmarshal(data, &roster); err != nil {
+			t.Fatal(err)
+		}
+		for _, j := range roster.Jobs {
+			skills := j.Skills
+			if skills == nil && j.Skill != "" {
+				skills = []string{j.Skill}
+			}
+			if skills == nil {
+				skills = []string{}
+			}
+			want = append(want, builtinJob{Roster: p, ID: j.ID, Prompt: strings.TrimSpace(j.Prompt), Skills: skills, Script: strings.TrimSpace(j.Script)})
+		}
+	}
+	var got []builtinJob
+	if err := json.Unmarshal(builtinJobsJSON, &got); err != nil {
+		t.Fatal(err)
+	}
+	for i := range got {
+		if got[i].Skills == nil {
+			got[i].Skills = []string{}
+		}
+	}
+	if !slices.EqualFunc(got, want, func(a, b builtinJob) bool {
+		return a.Roster == b.Roster && a.ID == b.ID && a.Prompt == b.Prompt && a.Script == b.Script && slices.Equal(a.Skills, b.Skills)
+	}) {
+		t.Fatalf("builtin_jobs.json is out of step with the shipped rosters: regenerate it from agents/platform/cron/jobs.json and agents/chat/defaults/cron/jobs.json (%d entries, want %d)", len(got), len(want))
+	}
+}
+
+func inputs(live int) Inputs {
+	return Inputs{Namespace: "kubeagents-system", Profiles: []string{"ops", "cluster"}, LiveUserSchedules: live}
+}
+
+func jobsFileOf(jobs ...string) []byte {
+	return []byte(`{"jobs":[` + strings.Join(jobs, ",") + `],"updated_at":"2026-12-01T00:00:00Z"}`)
+}
+
+const userJob = `{"id":"nightly-drift","name":"Nightly drift","schedule":{"kind":"cron","expr":"0  3 * * *","display":"daily"},"prompt":"  Check the fleet for drift.  ","skills":["fleet-audit"],"max_turns":40,"enabled":true,"deliver":"local"}`
+
+func onlyOutcome(t *testing.T, files []File, in Inputs) Outcome {
+	t.Helper()
+	out := Plan(files, in)
+	if len(out) != 1 {
+		t.Fatalf("outcomes = %+v, want one", out)
+	}
+	return out[0]
+}
+
+// A hand-made job becomes a suspended origin: user schedule with no creator:
+// the reconciler reads it NeedsAdoption and it never runs until adopted.
+func TestAJobBecomesASuspendedCreatorlessUserSchedule(t *testing.T) {
+	o := onlyOutcome(t, []File{{Profile: "ops", Data: jobsFileOf(userJob)}}, inputs(0))
+	s := o.Schedule
+	if s == nil {
+		t.Fatalf("skipped: %s", o.Skipped)
+	}
+	if !s.Spec.Suspend {
+		t.Error("a migrated schedule is not suspended")
+	}
+	if s.Labels[agentv1alpha1.AgentScheduleOriginLabel] != agentv1alpha1.AgentScheduleOriginUser || s.Labels[MigratedFromLabel] != MigratedFromHermesCron {
+		t.Errorf("labels = %v", s.Labels)
+	}
+	for _, k := range []string{agentv1alpha1.AgentScheduleCreatedByBackendAnnotation, agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation, agentv1alpha1.AgentScheduleCreatedUnderPolicyAnnotation} {
+		if _, ok := s.Annotations[k]; ok {
+			t.Errorf("a migrated schedule names a creator (%s)", k)
+		}
+	}
+	if s.Spec.Schedule != "0 3 * * *" || s.Spec.Prompt != "Check the fleet for drift." || s.Spec.ProfileRef.Name != "ops" ||
+		!slices.Equal(s.Spec.Skills, []string{"fleet-audit"}) || s.Spec.Delivery.Mode != agentv1alpha1.AgentScheduleDeliveryLocal ||
+		s.Spec.MaxTurns == nil || *s.Spec.MaxTurns != 40 || s.Spec.Script != "" {
+		t.Errorf("spec = %+v", s.Spec)
+	}
+	if s.Namespace != "kubeagents-system" || s.Annotations[JobIDAnnotation] != "nightly-drift" || s.Annotations[JobNameAnnotation] != "Nightly drift" {
+		t.Errorf("meta = %+v", s.ObjectMeta)
+	}
+	if errs := validation.IsDNS1123Label(s.Name); len(errs) > 0 || !strings.HasPrefix(s.Name, "user-ops-") {
+		t.Errorf("name %q: %v", s.Name, errs)
+	}
+	if again := onlyOutcome(t, []File{{Profile: "ops", Data: jobsFileOf(userJob)}}, inputs(0)); again.Schedule.Name != s.Name {
+		t.Errorf("the name is not deterministic: %s then %s", s.Name, again.Schedule.Name)
+	}
+}
+
+func withField(job, key, value string) string {
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(job), &m); err != nil {
+		panic(err)
+	}
+	if value == "" {
+		delete(m, key)
+	} else {
+		m[key] = json.RawMessage(value)
+	}
+	b, _ := json.Marshal(m)
+	return string(b)
+}
+
+func builtinEntry(t *testing.T) builtinJob {
+	t.Helper()
+	for _, js := range builtinJobs() {
+		for _, j := range js {
+			if j.Script == "" {
+				return j
+			}
+		}
+	}
+	t.Fatal("no prompt built-in in the roster")
+	return builtinJob{}
+}
+
+// Each job the import must not create is skipped with its reason.
+func TestJobsTheImportCannotCreateAreSkipped(t *testing.T) {
+	b := builtinEntry(t)
+	skills, _ := json.Marshal(b.Skills)
+	prompt, _ := json.Marshal(b.Prompt)
+	unchangedBuiltin := fmt.Sprintf(`{"id":%q,"schedule":{"kind":"cron","expr":"0 3 * * *"},"prompt":%s,"skills":%s,"enabled":true}`, b.ID, prompt, skills)
+	long := strings.Repeat("x", promptMaxBytes+1)
+	var manySkills []string
+	for i := 0; i < skillsMax+1; i++ {
+		manySkills = append(manySkills, fmt.Sprintf("s%d", i))
+	}
+	many, _ := json.Marshal(manySkills)
+	var bigSkills []string
+	for i := 0; i < skillsMax; i++ {
+		bigSkills = append(bigSkills, strings.Repeat("k", 2000))
+	}
+	big, _ := json.Marshal(bigSkills)
+	for name, tc := range map[string]struct {
+		job, profile, why string
+	}{
+		"unchanged built-in":   {unchangedBuiltin, "ops", "built-in"},
+		"retired built-in":     {withField(userJob, "id", `"blueprint-sync"`), "ops", "retired"},
+		"script":               {withField(userJob, "script", `"report.py"`), "ops", "script"},
+		"no agent":             {withField(userJob, "no_agent", `true`), "ops", "script"},
+		"one-shot that ran":    {withField(userJob, "state", `"completed"`), "ops", "already ran"},
+		"interval":             {withField(userJob, "schedule", `{"kind":"interval","minutes":30}`), "ops", "interval"},
+		"no schedule":          {withField(userJob, "schedule", ""), "ops", "no schedule"},
+		"six fields":           {withField(userJob, "schedule", `"0 0 3 * * *"`), "ops", "5-field"},
+		"time zone prefix":     {withField(userJob, "schedule", `"TZ=UTC 0 3 * *"`), "ops", "cron expression"},
+		"too often":            {withField(userJob, "schedule", `"*/1 * * * *"`), "ops", "more often"},
+		"unknown profile":      {userJob, "gone", "profile"},
+		"no prompt":            {withField(userJob, "prompt", `"   "`), "ops", "no prompt"},
+		"prompt too big":       {withField(userJob, "prompt", `"`+long+`"`), "ops", "prompt is over"},
+		"too many skills":      {withField(userJob, "skills", string(many)), "ops", "more than"},
+		"skills not names":     {withField(userJob, "skills", `{"a":1}`), "ops", "skills"},
+		"max_turns zero":       {withField(userJob, "max_turns", `0`), "ops", "max_turns"},
+		"max_turns fraction":   {withField(userJob, "max_turns", `1.5`), "ops", "max_turns"},
+		"max_turns over":       {withField(userJob, "max_turns", `1001`), "ops", "max_turns"},
+		"annotation too big":   {withField(userJob, "name", `"`+strings.Repeat("n", annotationValueMax+1)+`"`), "ops", "over"},
+		"object too big":       {withField(userJob, "skills", string(big)), "ops", "bytes"},
+		"no id":                {withField(userJob, "id", ""), "ops", "no id"},
+		"not an object":        {`"just a string"`, "ops", "not a job"},
+		"cron kind, bad field": {withField(userJob, "schedule", `{"kind":"once","at":"2026-12-25T00:00:00Z"}`), "ops", "\"once\""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			o := onlyOutcome(t, []File{{Profile: tc.profile, Data: jobsFileOf(tc.job)}}, Inputs{Namespace: "ns", Profiles: []string{"ops"}})
+			if o.Schedule != nil || !strings.Contains(o.Skipped, tc.why) {
+				t.Errorf("outcome = %+v, want skipped for %q", o, tc.why)
+			}
+		})
+	}
+}
+
+// An id alone proves nothing: a built-in the person edited is their job.
+func TestAnEditedBuiltinIsImported(t *testing.T) {
+	b := builtinEntry(t)
+	edited := fmt.Sprintf(`{"id":%q,"schedule":{"kind":"cron","expr":"0 3 * * *"},"prompt":"My own version.","enabled":true}`, b.ID)
+	o := onlyOutcome(t, []File{{Profile: "ops", Data: jobsFileOf(edited)}}, inputs(0))
+	if o.Schedule == nil || o.Schedule.Annotations[JobIDAnnotation] != b.ID {
+		t.Fatalf("an edited built-in was not imported: %+v", o)
+	}
+	// The same prompt and script with other skills is an edit too.
+	prompt, _ := json.Marshal(b.Prompt)
+	reskilled := fmt.Sprintf(`{"id":%q,"schedule":{"kind":"cron","expr":"0 3 * * *"},"prompt":%s,"skills":["my-own-skill"],"enabled":true}`, b.ID, prompt)
+	if o := onlyOutcome(t, []File{{Profile: "ops", Data: jobsFileOf(reskilled)}}, inputs(0)); o.Schedule == nil {
+		t.Fatalf("a built-in with other skills was not imported: %s", o.Skipped)
+	}
+}
+
+func TestDeliveryMapsToTheCRDsTwoModes(t *testing.T) {
+	for deliver, want := range map[string]struct {
+		mode     string
+		lossless bool
+	}{
+		`"local"`:             {agentv1alpha1.AgentScheduleDeliveryLocal, true},
+		`"local, local"`:      {agentv1alpha1.AgentScheduleDeliveryLocal, true},
+		`"chat"`:              {agentv1alpha1.AgentScheduleDeliveryChat, true},
+		``:                    {agentv1alpha1.AgentScheduleDeliveryChat, true},
+		`"all"`:               {agentv1alpha1.AgentScheduleDeliveryChat, false},
+		`"origin"`:            {agentv1alpha1.AgentScheduleDeliveryChat, false},
+		`"slack:C123:T9"`:     {agentv1alpha1.AgentScheduleDeliveryChat, false},
+		`["local","chat"]`:    {agentv1alpha1.AgentScheduleDeliveryChat, false},
+		`"google_chat,local"`: {agentv1alpha1.AgentScheduleDeliveryChat, false},
+	} {
+		o := onlyOutcome(t, []File{{Profile: "ops", Data: jobsFileOf(withField(userJob, "deliver", deliver))}}, inputs(0))
+		if o.Schedule == nil {
+			t.Fatalf("%s: skipped: %s", deliver, o.Skipped)
+		}
+		_, noted := o.Schedule.Annotations[DeliverAnnotation]
+		if o.Schedule.Spec.Delivery.Mode != want.mode || noted == want.lossless {
+			t.Errorf("deliver %s: mode %s, annotated %v; want %s, annotated %v", deliver, o.Schedule.Spec.Delivery.Mode, noted, want.mode, !want.lossless)
+		}
+	}
+}
+
+// What the CRD cannot hold is kept for the person adopting it.
+func TestWhatTheCRDCannotHoldIsAnnotated(t *testing.T) {
+	job := withField(withField(withField(userJob, "enabled", `false`), "model", `"big-model"`), "risk", `"low"`)
+	in := inputs(0)
+	in.Timezones = map[string]string{"ops": "Europe/Paris"}
+	o := onlyOutcome(t, []File{{Profile: "ops", Data: jobsFileOf(job)}}, in)
+	a := o.Schedule.Annotations
+	if a[TimezoneAnnotation] != "Europe/Paris" || a[PausedAnnotation] != "true" || a[DroppedAnnotation] != "model,risk" || len(o.Notes) != 3 {
+		t.Errorf("annotations %v, notes %v", a, o.Notes)
+	}
+	for _, pausedJob := range []string{withField(userJob, "state", `"paused"`), withField(userJob, "paused_at", `"2026-12-01T00:00:00Z"`)} {
+		if o := onlyOutcome(t, []File{{Profile: "ops", Data: jobsFileOf(pausedJob)}}, inputs(0)); o.Schedule.Annotations[PausedAnnotation] != "true" {
+			t.Errorf("%s is not read as paused", pausedJob)
+		}
+	}
+}
+
+// A bad file is that profile's alone; a bare list reads; a repeated id in a
+// file keeps the first; the same id in two profiles is two schedules.
+func TestFilesAndDuplicates(t *testing.T) {
+	out := Plan([]File{
+		{Profile: "broken", Data: []byte(`{"jobs": [`)},
+		{Profile: "cluster", Data: []byte(`[` + userJob + `]`)},
+		{Profile: "ops", Data: jobsFileOf(userJob, withField(userJob, "prompt", `"Second."`))},
+		{Profile: "unread", Err: errors.New("unread.json is not a regular file")},
+	}, inputs(0))
+	var got []string
+	names := map[string]bool{}
+	for _, o := range out {
+		if o.Schedule != nil {
+			got = append(got, "created "+o.Profile)
+			names[o.Schedule.Name] = true
+		} else {
+			got = append(got, "skipped "+o.Profile+": "+o.Skipped)
+		}
+	}
+	want := []string{
+		"skipped broken: the profile's cron/jobs.json is unreadable: not a jobs object or list",
+		"created cluster",
+		"created ops",
+		"skipped ops: a second job with this id in the same file (the first was taken)",
+		"skipped unread: the profile's cron/jobs.json is unreadable: unread.json is not a regular file",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("outcomes:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	if len(names) != 2 {
+		t.Errorf("the same id in two profiles made %d names", len(names))
+	}
+}
+
+// The import creates at most the install's cap minus the user schedules it
+// already has, in profile then file order, and skips the rest.
+func TestTheCapLimitsWhatIsCreated(t *testing.T) {
+	var jobs []string
+	for i := 0; i < 5; i++ {
+		jobs = append(jobs, withField(userJob, "id", fmt.Sprintf(`"job-%d"`, i)))
+	}
+	for live, want := range map[int]int{0: 5, controller.MaxUserSchedules - 2: 2, controller.MaxUserSchedules: 0, controller.MaxUserSchedules + 3: 0} {
+		created := 0
+		for i, o := range Plan([]File{{Profile: "ops", Data: jobsFileOf(jobs...)}}, inputs(live)) {
+			if o.Schedule != nil {
+				created++
+				if i >= want {
+					t.Errorf("live %d: job %d created out of file order", live, i)
+				}
+			} else if !strings.Contains(o.Skipped, "most it admits") {
+				t.Errorf("live %d: %s", live, o.Skipped)
+			}
+		}
+		if created != want {
+			t.Errorf("live %d: created %d, want %d", live, created, want)
+		}
+	}
+}
+
+func TestLongProfileNamesStayValidNames(t *testing.T) {
+	profile := strings.Repeat("Very_Long.Profile", 6)
+	n := scheduleName(profile, "x")
+	if errs := validation.IsDNS1123Label(n); len(errs) > 0 {
+		t.Fatalf("%q: %v", n, errs)
+	}
+	if scheduleName(profile, "x") == scheduleName(profile, "y") || scheduleName("a", "b-c") == scheduleName("a-b", "c") {
+		t.Error("names collide")
+	}
+}
+
+// fakeCreator remembers what it created, answers AlreadyExists for a name it
+// has, and fails a name it is told to.
+type fakeCreator struct {
+	made map[string]bool
+	fail string
+}
+
+func (f *fakeCreator) Create(_ context.Context, s *agentv1alpha1.AgentSchedule) error {
+	if s.Name == f.fail {
+		return errors.New("the API server is unavailable")
+	}
+	if f.made[s.Name] {
+		return apierrors.NewAlreadyExists(schema.GroupResource{Group: "kubeagents.x-k8s.io", Resource: "agentschedules"}, s.Name)
+	}
+	f.made[s.Name] = true
+	return nil
+}
+
+func writeProfile(t *testing.T, dir, profile, jobs string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(dir, profile, "cron"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, profile, jobsFile), []byte(jobs), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Running it again creates nothing: each name already exists, and an
+// existing schedule (adopted or not) is left as it is.
+func TestRunningAgainCreatesNothing(t *testing.T) {
+	dir := t.TempDir()
+	writeProfile(t, dir, "ops", string(jobsFileOf(userJob, withField(userJob, "id", `"second"`))))
+	cr := &fakeCreator{made: map[string]bool{}}
+	var first, second bytes.Buffer
+	if code := Run(context.Background(), dir, inputs(0), "", cr, &first); code != 0 {
+		t.Fatalf("first run = %d:\n%s", code, first.String())
+	}
+	if code := Run(context.Background(), dir, inputs(0), "", cr, &second); code != 0 || !strings.Contains(second.String(), "0 created, 2 already there") {
+		t.Fatalf("second run = %d:\n%s", code, second.String())
+	}
+	if len(cr.made) != 2 {
+		t.Errorf("made %d", len(cr.made))
+	}
+}
+
+// A failed create makes the run fail, so the operator runs it again; the
+// others are still created.
+func TestAFailedCreateFailsTheRun(t *testing.T) {
+	dir := t.TempDir()
+	writeProfile(t, dir, "ops", string(jobsFileOf(userJob, withField(userJob, "id", `"second"`))))
+	failing := scheduleName("ops", "nightly-drift")
+	cr := &fakeCreator{made: map[string]bool{}, fail: failing}
+	var out bytes.Buffer
+	if code := Run(context.Background(), dir, inputs(0), "", cr, &out); code != 1 || len(cr.made) != 1 || !strings.Contains(out.String(), "failed "+failing) {
+		t.Fatalf("code %d, made %v:\n%s", code, cr.made, out.String())
+	}
+}
+
+// The volume is the agent's to write: a jobs.json that is a symlink out of
+// the profiles directory (to the Job's own token, say) is never read, nor a
+// FIFO, nor a file over the bound.
+func TestReadingTheVolumeStaysInsideItAndBounded(t *testing.T) {
+	outside := t.TempDir()
+	secret := filepath.Join(outside, "token")
+	if err := os.WriteFile(secret, []byte(`[{"id":"leak","schedule":"0 3 * * *","prompt":"SECRET-TOKEN"}]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "escape", "cron"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secret, filepath.Join(dir, "escape", jobsFile)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "fifo", "cron"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(dir, "fifo", jobsFile), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeProfile(t, dir, "huge", strings.Repeat(" ", fileMaxBytes+1))
+	writeProfile(t, dir, "ops", string(jobsFileOf(userJob)))
+	if err := os.WriteFile(filepath.Join(dir, "ops", configFile), []byte("timezone: America/Toronto\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeProfile(t, dir, "cluster", string(jobsFileOf(withField(userJob, "id", `"other"`))))
+	if err := os.MkdirAll(filepath.Join(dir, "empty"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	files, tz, err := ReadProfiles(dir, "Asia/Tokyo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := map[string]File{}
+	for _, f := range files {
+		read[f.Profile] = f
+		if strings.Contains(string(f.Data), "SECRET-TOKEN") {
+			t.Fatalf("read a file outside the profiles directory through %s", f.Profile)
+		}
+	}
+	for _, p := range []string{"escape", "fifo", "huge"} {
+		if read[p].Err == nil {
+			t.Errorf("%s was read: %q", p, read[p].Data)
+		}
+	}
+	if _, ok := read["empty"]; ok {
+		t.Error("a profile with no cron/jobs.json produced a file")
+	}
+	if read["ops"].Err != nil || read["cluster"].Err != nil {
+		t.Errorf("good files unread: %v %v", read["ops"].Err, read["cluster"].Err)
+	}
+	if tz["ops"] != "America/Toronto" || tz["cluster"] != "Asia/Tokyo" {
+		t.Errorf("time zones = %v", tz)
+	}
+}
