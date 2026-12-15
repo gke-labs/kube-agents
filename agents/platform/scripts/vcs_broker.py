@@ -130,6 +130,9 @@ FORGE_READ_TOKEN_KEY = "read-token"
 # under everything else.
 DEFAULT_MAX_CLONE_BYTES = 256 << 20  # 256 MiB
 DEFAULT_MAX_BUNDLE_BYTES = 64 << 20  # 64 MiB
+# The variable that overrides the bundle ceiling. `BUNDLE_TOO_LARGE` on `clone`
+# names it, so the refusal and the read cannot name two settings.
+MAX_BUNDLE_BYTES_ENV = "CREDENTIAL_PROXY_MAX_BUNDLE_BYTES"
 # The `snapshot` tar's ceiling, and the variable that overrides it. Below the
 # bundle's: the answer is base64 inside one JSON body, and each of the copies
 # a reply holds (the file, the base64 text, the JSON text, its encoding) is
@@ -417,7 +420,7 @@ def max_bundle_bytes() -> int:
     refuses -- at a size no error code names and no document advertises. It
     reads the ceiling here rather than restating it.
     """
-    return _positive_int("CREDENTIAL_PROXY_MAX_BUNDLE_BYTES", DEFAULT_MAX_BUNDLE_BYTES)
+    return _positive_int(MAX_BUNDLE_BYTES_ENV, DEFAULT_MAX_BUNDLE_BYTES)
 
 
 # How `VcsBroker._scratch` names a directory, and the one grammar that reads
@@ -1564,8 +1567,12 @@ class VcsBroker:
         an omission. `git bundle create` in a shallow repository succeeds and
         writes a bundle whose boundary revisions name parents the bundle does
         not carry; cloning it fails with "remote did not send all necessary
-        objects". Naming a `branch` is the size control that does work, because
-        it makes the clone single-branch.
+        objects". Naming a `branch` makes the broker's own clone single-branch,
+        which is what the clone ceiling measures. It does not make the bundle
+        smaller: the bundle holds `HEAD` and one branch either way, the named
+        one, else the pinned base, else the remote's default. Nothing in a
+        request brings that history under the bundle ceiling, so
+        `BUNDLE_TOO_LARGE` names the setting that raises it.
 
         With no `branch` named, a repository with a pinned base is checked out
         on that base rather than on the remote's default: the copy is what a
@@ -1634,9 +1641,12 @@ class VcsBroker:
             size = bundle.stat().st_size
             if size > self.max_bundle_bytes:
                 raise WorkspaceError(
-                    f"{bound.repo}'s history is {size} bytes, over the "
-                    f"{self.max_bundle_bytes}-byte ceiling. Name a `branch` to "
-                    "fetch one line of development.",
+                    f"{bound.repo}'s history on {branch} is {size} bytes, over "
+                    f"the {self.max_bundle_bytes}-byte ceiling for a working "
+                    "copy. An admin can raise the ceiling: set "
+                    f"{MAX_BUNDLE_BYTES_ENV} in spec.deployment.env of the "
+                    "PlatformAgent (the chart value "
+                    "platformAgent.deployment.env).",
                     status=413,
                     code="BUNDLE_TOO_LARGE",
                 )
