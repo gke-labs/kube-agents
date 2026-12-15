@@ -325,11 +325,11 @@ func TestEachTaskOfASessionPodHasItsOwnTaskKeys(t *testing.T) {
 // adapterSourceDirs are the folders of the adapter's non-test source.
 var adapterSourceDirs = []string{".", filepath.Join("..", "cmd", "worker-adapter")}
 
-// eachAdapterCall calls visit for each call expression in the adapter's
-// non-test source, with the constants of its file's package level that hold
-// a string literal, and with the name of the function that the call is in
-// ("" outside a function).
-func eachAdapterCall(t *testing.T, visit func(fset *token.FileSet, consts map[string]string, fn string, call *ast.CallExpr)) {
+// eachAdapterNode calls visit for each node of the adapter's non-test
+// source, with the constants of its file's package level that hold a string
+// literal, and with the name of the function that the node is in ("" outside
+// a function).
+func eachAdapterNode(t *testing.T, visit func(fset *token.FileSet, consts map[string]string, fn string, n ast.Node)) {
 	t.Helper()
 	fset := token.NewFileSet()
 	for _, dir := range adapterSourceDirs {
@@ -375,8 +375,8 @@ func eachAdapterCall(t *testing.T, visit func(fset *token.FileSet, consts map[st
 					fn = f.Name.Name
 				}
 				ast.Inspect(decl, func(n ast.Node) bool {
-					if call, ok := n.(*ast.CallExpr); ok {
-						visit(fset, consts, fn, call)
+					if n != nil {
+						visit(fset, consts, fn, n)
 					}
 					return true
 				})
@@ -429,11 +429,71 @@ func libKey(e ast.Expr, name string) bool {
 	return ok && pkg.Name == "lib" && sel.Sel.Name == name
 }
 
+// taskKey reports whether e is the task key as a string literal, "task" or
+// "taskId", or a constant of its file's package that holds one of these
+// values as a string literal.
+func taskKey(consts map[string]string, e ast.Expr) bool {
+	text := ""
+	switch v := e.(type) {
+	case *ast.BasicLit:
+		if v.Kind == token.STRING {
+			text, _ = strconv.Unquote(v.Value)
+		}
+	case *ast.Ident:
+		text = consts[v.Name]
+	}
+	return text == "task" || text == "taskId"
+}
+
+// keyListItems gives the items that n puts into a list of log keys and
+// values: the elements of a slice literal of any, and the items that an
+// append call adds. A list that is built in a variable before its call, and
+// a list for a function that is no method of a logger, is one of the two.
+func keyListItems(n ast.Node) []ast.Expr {
+	switch v := n.(type) {
+	case *ast.CompositeLit:
+		list, ok := v.Type.(*ast.ArrayType)
+		if !ok || list.Len != nil {
+			return nil
+		}
+		switch elt := list.Elt.(type) {
+		case *ast.Ident:
+			if elt.Name != "any" {
+				return nil
+			}
+		case *ast.InterfaceType:
+			if elt.Methods != nil && len(elt.Methods.List) > 0 {
+				return nil
+			}
+		default:
+			return nil
+		}
+		return v.Elts
+	case *ast.CallExpr:
+		if fn, ok := v.Fun.(*ast.Ident); ok && fn.Name == "append" && len(v.Args) > 1 {
+			return v.Args[1:]
+		}
+	}
+	return nil
+}
+
+// taskKeyInList reports whether n puts the task key into a key list: as a
+// literal or a constant of the package with its value (literal), or as
+// lib.LogKeyTask (named).
+func taskKeyInList(consts map[string]string, n ast.Node) (literal, named bool) {
+	for _, item := range keyListItems(n) {
+		literal = literal || taskKey(consts, item)
+		named = named || libKey(item, "LogKeyTask")
+	}
+	return literal, named
+}
+
 // No log call of the adapter passes the task key as a literal, as "task" or
 // as "taskId", and none passes a constant of its own package with one of
 // these values: a line on the task's logger would then have the key two
 // times, and a line on another logger passes lib.LogKeyTask, which the
-// closed list below holds.
+// closed list below holds. No key list has it either, also a list that is
+// built before its call or that goes to a function that is no logger method.
 func TestNoLogCallPassesTheTaskKeyAsALiteral(t *testing.T) {
 	// The methods of a logger that take keys, and the method that makes a
 	// logger with keys.
@@ -441,20 +501,15 @@ func TestNoLogCallPassesTheTaskKeyAsALiteral(t *testing.T) {
 		"Debug": true, "Info": true, "Warn": true, "Error": true, "Log": true, "With": true,
 		"DebugContext": true, "InfoContext": true, "WarnContext": true, "ErrorContext": true,
 	}
-	taskKey := func(consts map[string]string, e ast.Expr) bool {
-		text := ""
-		switch v := e.(type) {
-		case *ast.BasicLit:
-			if v.Kind == token.STRING {
-				text, _ = strconv.Unquote(v.Value)
-			}
-		case *ast.Ident:
-			text = consts[v.Name]
-		}
-		return text == "task" || text == "taskId"
-	}
 	calls := 0
-	eachAdapterCall(t, func(fset *token.FileSet, consts map[string]string, fn string, call *ast.CallExpr) {
+	eachAdapterNode(t, func(fset *token.FileSet, consts map[string]string, fn string, n ast.Node) {
+		if literal, _ := taskKeyInList(consts, n); literal {
+			t.Errorf("%s: a key list in %s has the task key as a literal", fset.Position(n.Pos()), fn)
+		}
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return
+		}
 		sel, ok := call.Fun.(*ast.SelectorExpr)
 		if !ok {
 			return
@@ -548,7 +603,17 @@ func TestTheLinesThatPassTheTaskKeyThemselvesAreAClosedList(t *testing.T) {
 
 	gotLines, gotLoggers, gotTaskLoggers, gotWorkerLines := map[string]bool{}, map[string]bool{}, map[string]bool{}, map[string]bool{}
 	gotBareTaskLoggers, withEnvelope := map[string]bool{}, map[*ast.CallExpr]bool{}
-	eachAdapterCall(t, func(fset *token.FileSet, _ map[string]string, fn string, call *ast.CallExpr) {
+	eachAdapterNode(t, func(fset *token.FileSet, _ map[string]string, fn string, n ast.Node) {
+		// A key list with the task key, also one that is built before its
+		// call: a line that takes it has the key a second time, and the
+		// lists below do not see it.
+		if _, named := taskKeyInList(nil, n); named {
+			t.Errorf("%s: a key list in %s has the task key", fset.Position(n.Pos()), fn)
+		}
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return
+		}
 		if name, ok := call.Fun.(*ast.Ident); ok && name.Name == "withTaskKey" {
 			gotTaskLoggers[fn] = true
 			if !withEnvelope[call] {
@@ -601,6 +666,50 @@ func TestTheLinesThatPassTheTaskKeyThemselvesAreAClosedList(t *testing.T) {
 		if !slices.Equal(list.got, list.want) {
 			t.Errorf("%s:\n got %q\nwant %q", list.what, list.got, list.want)
 		}
+	}
+}
+
+// The key list check sees the task key in each form of a list: a slice
+// literal of any, also one that is built before its call or that goes to a
+// function that is no logger method, and the items of an append call. It
+// does not take another use of the word for a key.
+func TestTheKeyListCheckSeesAListThatIsBuiltBeforeItsCall(t *testing.T) {
+	consts := map[string]string{"ownKey": "task"}
+	for _, tc := range []struct {
+		name, body     string
+		literal, named bool
+	}{
+		{"a list for a function that is no logger method, with the literal", `taskguard.Guard(a.log, "x", []any{"task", id}, func() {})`, true, false},
+		{"a list for a function that is no logger method, with the lib key", `taskguard.Guard(a.log, "x", []any{lib.LogKeyTask, id}, func() {})`, false, true},
+		{"a list in a variable, with the lib key", "attrs := []any{lib.LogKeyTask, id}\na.log.Info(\"msg\", attrs...)", false, true},
+		{"a list in a variable, with the old key", "attrs := []any{\"taskId\", id}\na.log.Info(\"msg\", attrs...)", true, false},
+		{"a list of interface{}", `attrs := []interface{}{"task", id}`, true, false},
+		{"a list with a constant of the package", `attrs := []any{ownKey, id}`, true, false},
+		{"append with the literal", `attrs = append(attrs, "task", id)`, true, false},
+		{"append with the lib key", `attrs = append(attrs, "call", call, lib.LogKeyTask, id)`, false, true},
+		{"the name of a guarded step", `taskguard.Guard(a.log, "task", nil, func() {})`, false, false},
+		{"a text that starts with the word", `fields = append(fields, "task "+id)`, false, false},
+		{"a list with other keys", `attrs := []any{"tool", tool, "call", id}`, false, false},
+		{"a map", `m := map[string]any{"task": id}`, false, false},
+		{"a list of strings", `names := []string{"task", "entry"}`, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			file, err := parser.ParseFile(token.NewFileSet(), "case.go", "package p\nfunc f() {\n"+tc.body+"\n}\n", 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var literal, named bool
+			ast.Inspect(file, func(n ast.Node) bool {
+				if n != nil {
+					l, m := taskKeyInList(consts, n)
+					literal, named = literal || l, named || m
+				}
+				return true
+			})
+			if literal != tc.literal || named != tc.named {
+				t.Errorf("the check gave literal %v and named %v, want %v and %v", literal, named, tc.literal, tc.named)
+			}
+		})
 	}
 }
 
