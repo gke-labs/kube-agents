@@ -2428,3 +2428,112 @@ class CuratorOffRecallTests(unittest.TestCase):
 if __name__ == "__main__":
     unittest.main()
 
+
+
+class TestPlanRecordsMatchTheSharedRows(unittest.TestCase):
+    """tests/data/plan_records.json, which the curator runs too
+    (a2a/memory/plan_test.go): validate passes a file in a plan directory
+    exactly when the curator would index it."""
+
+    @staticmethod
+    def _rows():
+        path = Path(__file__).resolve().parents[5] / "tests" / "data" / "plan_records.json"
+        return json.loads(path.read_text(encoding="utf-8"))["cases"]
+
+    def _validate(self, text, project):
+        with tempfile.TemporaryDirectory() as tmp:
+            plan_dir = Path(tmp) / "knowledge" / "plan"
+            plan_dir.mkdir(parents=True)
+            (plan_dir / "PLN-2026-014.md").write_text(text, encoding="utf-8")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = dm.main(["--repo", tmp, "validate", *(["--project"] if project else [])])
+            return rc, json.loads(buf.getvalue())
+
+    def test_every_row(self):
+        rows = self._rows()
+        self.assertGreater(len(rows), 40)
+        for row in rows:
+            with self.subTest(row=row["name"]):
+                rc, out = self._validate(row["text"], row["project"])
+                self.assertEqual(out["records"], 1, out)
+                self.assertEqual(rc == 0, row["valid"], out)
+
+    def test_a_plan_outside_a_plan_directory_is_not_read_as_one(self):
+        # The shared loaders skip a plan, as the curator's do; only the plan
+        # directories are read for one.
+        with tempfile.TemporaryDirectory() as tmp:
+            decision_dir = Path(tmp) / "knowledge" / "decision"
+            decision_dir.mkdir(parents=True)
+            (decision_dir / "PLN-2026-014.md").write_text(self._rows()[0]["text"], encoding="utf-8")
+            self.assertEqual(dm.load_records(Path(tmp)), [])
+            self.assertEqual(dm.load_plan_records(Path(tmp)), [])
+
+    def test_one_root_spelled_two_ways_reads_each_plan_once(self):
+        # ./knowledge, knowledge and knowledge// are one directory to the
+        # curator (filepath.Join cleans them), so validate reads each plan
+        # once and reports no duplicate id.
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / ".kube-agents").mkdir()
+            (Path(tmp) / ".kube-agents" / "intent.yaml").write_text(
+                "paths: [./knowledge, knowledge, knowledge//]\n", encoding="utf-8")
+            plan_dir = Path(tmp) / "knowledge" / "plan"
+            plan_dir.mkdir(parents=True)
+            (plan_dir / "PLN-2026-014.md").write_text(self._rows()[0]["text"], encoding="utf-8")
+            self.assertEqual(dm._plan_record_dirs(Path(tmp)), ["knowledge/plan", "knowledge/plans"])
+            self.assertEqual([r.path for r in dm.load_plan_records(Path(tmp))], ["knowledge/plan/PLN-2026-014.md"])
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = dm.main(["--repo", tmp, "validate", "--project"])
+            out = json.loads(buf.getvalue())
+            self.assertEqual((rc, out["records"]), (0, 1), out)
+
+    def test_a_plan_renders_its_intent_and_phases_for_the_index(self):
+        # The same text plan_test.go pins for RenderForIndex.
+        want = (
+            "PLN-2026-014 (plan, active, 2026-12-12): Roll the checkout-api liveness fix to prod\n"
+            "Intent: Stop checkout-api's warm-up crash loop in prod without a second outage.\n"
+            "Phase 1, staging (approved): pr-merged acme/gitops#310; quiet-for 7 days, cites acme/gitops#301\n"
+            "Phase 2, prod (not approved): pr-merged acme/gitops#311\n"
+            "\n"
+            "Why the phases are ordered this way, the rollback, and what done means."
+        )
+        rec = dm.parse_record(self._rows()[0]["text"], "knowledge/plan/PLN-2026-014.md")
+        self.assertEqual(rec.render_for_index(), want)
+
+    def test_plan_record_dirs_match_the_shared_rows(self):
+        # tests/data/plan_record_dirs.json, which the curator's planRecordDirs
+        # runs too (plan_test.go), so validate checks the directories the
+        # curator indexes for every intent.yaml spelling.
+        table = Path(__file__).resolve().parents[5] / "tests" / "data" / "plan_record_dirs.json"
+        rows = json.loads(table.read_text(encoding="utf-8"))["cases"]
+        self.assertGreaterEqual(len(rows), 10)
+        for row in rows:
+            with self.subTest(row["name"]), tempfile.TemporaryDirectory() as tmp:
+                if row["intent"] is not None:
+                    (Path(tmp) / ".kube-agents").mkdir()
+                    (Path(tmp) / ".kube-agents" / "intent.yaml").write_text(row["intent"], encoding="utf-8")
+                self.assertEqual(dm._plan_record_dirs(Path(tmp)), row["dirs"])
+
+    def test_a_huge_quiet_for_days_is_refused_not_a_crash(self):
+        # An unquoted integer past float's range reads as a Python int;
+        # validate reports it as out of range instead of raising.
+        text = self._rows()[0]["text"].replace("days: 7", "days: " + "9" * 400, 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            plan_dir = Path(tmp) / "knowledge" / "plan"
+            plan_dir.mkdir(parents=True)
+            (plan_dir / "PLN-2026-014.md").write_text(text, encoding="utf-8")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = dm.main(["--repo", tmp, "validate", "--project"])
+            out = buf.getvalue()
+            self.assertEqual(rc, 1, out)
+            self.assertIn("whole number from 1 to 365", out)
+            # Rendering it for the index doesn't raise either.
+            self.assertIn("quiet-for 0 days", dm.parse_record(text, "x").render_for_index())
+
+    def test_an_intent_yaml_root_moves_the_plan_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / ".kube-agents").mkdir()
+            (Path(tmp) / ".kube-agents" / "intent.yaml").write_text("paths: [docs/memory/decisions]\n", encoding="utf-8")
+            self.assertEqual(dm._plan_record_dirs(Path(tmp)), ["docs/memory/plan", "docs/memory/plans"])

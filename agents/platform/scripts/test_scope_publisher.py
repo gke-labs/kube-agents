@@ -1600,6 +1600,9 @@ class ClustersMapTest(unittest.TestCase):
         self.assertEqual(published["state"], pub.STATE_OK)
         self.assertEqual(len(published["projects"]), 4000)
         self.assertNotIn("clusters", published)
+        # The drop is marked in the document itself, for the operator's ScopeClustersListed
+        # condition (#9649): the count of projects whose listings went.
+        self.assertEqual(published[pub.DOC_CLUSTERS_OMITTED], 4000)
         self.assertTrue(any("dropping 4000 projects' cluster listings" in str(c) for c in log.call_args_list),
                         f"dropping the map is logged with its count: {log.call_args_list}")
 
@@ -1617,6 +1620,15 @@ class ClustersMapTest(unittest.TestCase):
         document = self._build(broker, _scope(folders=[FOLDER_A.split("/")[1]]))
         self.assertEqual(document["clusters"]["team-a"]["clusters"],
                          [["asia-east1", "beta"], ["us-west1", "alpha"], ["us-west1", "zeta"]])
+
+    def test_a_document_that_fits_carries_no_omitted_mark(self):
+        # Only a dropped map is marked: a document with its map, or with no listing at all
+        # (the key left out because the map is empty), carries no clustersOmitted.
+        base = {"v": 1, "resolvedAt": PREVIOUS_TIME, "memberHash": MEMBER_HASH_VECTOR_HASH,
+                "state": pub.STATE_OK, "excludedProjects": [], "projects": []}
+        with_map = {**base, "clusters": {"team-a": {"at": PREVIOUS_TIME, "clusters": [["us-east1", "a"]]}}}
+        for document in (base, with_map):
+            self.assertNotIn(pub.DOC_CLUSTERS_OMITTED, json.loads(pub.encode_document(document)))
 
     def test_a_thousand_clusters_fit_well_inside_the_budget(self):
         # The design's target: about 40 bytes a cluster, so 1,000 clusters across 100
