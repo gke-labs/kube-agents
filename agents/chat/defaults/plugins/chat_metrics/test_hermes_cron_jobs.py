@@ -75,6 +75,18 @@ class HermesCronJobsGaugeTest(unittest.TestCase):
         (bad / "jobs.json").write_text("{not json", encoding="utf-8")
         self.assertEqual(self.gauge().counts(), {STATE_YIELD_UNREADABLE: 0})
 
+    def test_a_fifo_or_symlink_at_a_stores_name_is_unreadable_without_blocking(self):
+        import os
+
+        self.store(self.root, [{"id": "oobe"}])
+        alice = self.root / "profiles" / "alice" / "cron"
+        alice.mkdir(parents=True)
+        os.mkfifo(alice / "jobs.json")
+        self.assertEqual(self.gauge().counts(), {STATE_YIELD_UNREADABLE: 0})
+        (alice / "jobs.json").unlink()
+        (alice / "jobs.json").symlink_to(self.root / "cron" / "jobs.json")
+        self.assertEqual(self.gauge().counts(), {STATE_YIELD_UNREADABLE: 0})
+
     def test_no_stores_count_zero(self):
         self.assertEqual(self.gauge().counts(), {STATE_RUNNING: 0, STATE_YIELDED: 0, STATE_YIELD_UNREADABLE: 0})
 

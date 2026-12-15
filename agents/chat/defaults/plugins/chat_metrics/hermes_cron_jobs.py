@@ -32,6 +32,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import stat
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -68,16 +69,34 @@ def _gate_reader() -> Callable[[], Any]:
 
 
 def _store_jobs(path: Path) -> Optional[list]:
-    """The jobs in one store; [] when there is none; None when it can't be read."""
+    """The jobs in one store; [] when there is none; None when it can't be read.
+
+    The store is on the agent-writable volume, so what sits at its name is
+    checked on the open descriptor before a byte is read: a FIFO would block
+    the gateway's scrape thread and a symlink could point anywhere, so either
+    reads as unreadable (the count is unknown), as does a file past the cap.
+    """
     try:
-        if os.stat(path).st_size > MAX_STORE_BYTES:
-            return None
-        with open(path, "rb") as handle:
-            doc = json.loads(handle.read(MAX_STORE_BYTES + 1).decode("utf-8"))
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
     except FileNotFoundError:
         return []
+    except OSError:
+        return None
+    try:
+        status = os.fstat(fd)
+        if not stat.S_ISREG(status.st_mode) or status.st_size > MAX_STORE_BYTES:
+            return None
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            raw = handle.read(MAX_STORE_BYTES + 1)
+        if len(raw) > MAX_STORE_BYTES:
+            return None
+        doc = json.loads(raw.decode("utf-8"))
     except (OSError, ValueError, UnicodeDecodeError):
         return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
     jobs = doc.get("jobs") if isinstance(doc, dict) else doc
     return jobs if isinstance(jobs, list) else None
 
