@@ -16,7 +16,7 @@
 ./tasks/fleet-audit-canary-shadow-run-stores-only/task.yaml
 # The upgrade retrospective canary's case (#8996): green on a held twin on
 # main's build with the lane on.
-./tasks/upgrade-retrospective-canary-merges-child-reviews/task.yaml
+# DO NOT MERGE: twin-only, upgrade-retrospective-canary-merges-child-reviews runs from presubmit-cases.txt here.
 # The drift canary's case (#8845): green on a held twin on main's build with
 # the lane on.
 ./tasks/fleet-drift-canary-votes-over-child-records/task.yaml
