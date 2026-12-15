@@ -131,3 +131,56 @@ func TestAUserSchedulesSubmitSpanNamesNoTrigger(t *testing.T) {
 		}
 	}
 }
+
+func submitSpanOf(t *testing.T, recorder *tracetest.SpanRecorder, task string) map[string]string {
+	t.Helper()
+	for _, s := range recorder.Ended() {
+		if s.Name() != submitSpanName {
+			continue
+		}
+		got := map[string]string{}
+		for _, kv := range s.Attributes() {
+			got[string(kv.Key)] = kv.Value.Emit()
+		}
+		if got[spans.AttrTask] == task {
+			return got
+		}
+	}
+	t.Fatalf("no %s span for %s", submitSpanName, task)
+	return nil
+}
+
+// Through the trigger ingress: a user schedule's run binds no trigger, so its
+// submit span names none, though its submission claims schedule/<name> with
+// origin user. publishTriggerRun hands the span the bound trigger.
+func TestAUserSchedulesRunPublishesASubmitSpanWithNoTrigger(t *testing.T) {
+	recorder := recordGatewaySpans(t)
+	tr := startUserScheduleRig(t, true, nil)
+	reply := tr.submit(t, "schedule", goodUserScheduleSubmit(tr, userScheduleCreator))
+	if reply.Refused != nil || reply.TaskID == "" {
+		t.Fatalf("reply = %+v", reply)
+	}
+	waitFor(t, "the submission", func() bool { return len(tr.submissions()) == 1 })
+	got := submitSpanOf(t, recorder, reply.TaskID)
+	if _, ok := got[spans.AttrTrigger]; ok {
+		t.Errorf("a user schedule's run carries trigger=%q; its grant binds none", got[spans.AttrTrigger])
+	}
+	if _, ok := got[spans.AttrTriggerOrigin]; ok {
+		t.Errorf("a user schedule's run carries triggerOrigin=%q", got[spans.AttrTriggerOrigin])
+	}
+}
+
+// And a built-in schedule's run carries the trigger its grant binds.
+func TestABuiltinSchedulesRunPublishesASubmitSpanWithItsTrigger(t *testing.T) {
+	recorder := recordGatewaySpans(t)
+	tr := startTriggerRig(t, nil)
+	reply := tr.submit(t, "schedule", goodScheduleSubmit())
+	if reply.Refused != nil || reply.TaskID == "" {
+		t.Fatalf("reply = %+v", reply)
+	}
+	waitFor(t, "the submission", func() bool { return len(tr.submissions()) == 1 })
+	got := submitSpanOf(t, recorder, reply.TaskID)
+	if got[spans.AttrTrigger] != "schedule/compliance-audit" || got[spans.AttrTriggerOrigin] != lib.TriggerOriginBuiltin {
+		t.Errorf("trigger=%q triggerOrigin=%q, want schedule/compliance-audit builtin", got[spans.AttrTrigger], got[spans.AttrTriggerOrigin])
+	}
+}

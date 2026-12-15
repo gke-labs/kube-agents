@@ -292,3 +292,52 @@ func TestATriggeredTasksSpanCarriesItsTriggersNameAndOrigin(t *testing.T) {
 		spans.AttrTask: "task-9", spans.AttrJTI: "jti-1", spans.AttrTrigger: "schedule/compliance", spans.AttrTriggerOrigin: "builtin",
 	})
 }
+
+// Each branch of taskCredentials that mints a credential-proxy token records
+// that token's id on the holding, the jti the task span carries: the
+// repository-read, claims-only, cluster-target and report-tier trigger
+// credentials. A trigger off the report tier mints none and records none.
+func TestEachCredentialProxyBranchRecordsItsTokensID(t *testing.T) {
+	b := newBus(t, "tse-0")
+	ti := oneProfile("tse", 2, "tse-0")
+	ti.pool.SetUID("tse", "read", "tse-0", "uid-0")
+	ti.pool.Set("tse", taskcred.ReportTier, "tse-0")
+	ti.pool.SetUID("tse", taskcred.ReportTier, "tse-0", "uid-0")
+	kp, pub := signingKey(t)
+	d, _, _ := b.runKeyed(ti, kp, 0)
+	req := &taskcred.Requester{Backend: "slack", Subject: testSubject}
+	trigger := &taskcred.Trigger{Name: "schedule/compliance", Origin: "builtin"}
+	for _, tc := range []struct {
+		name string
+		h    *holding
+		mint bool
+	}{
+		{"a repository-read task", &holding{kind: lib.SubmitKindTop, tier: "read", repositoryReads: true}, true},
+		{"a claims-only turn", &holding{kind: lib.SubmitKindTop, tier: "read", claims: runClaims{requester: req, interactive: true}}, true},
+		{"a cluster task", &holding{kind: lib.SubmitKindTop, tier: "read",
+			cluster: &taskcred.Target{Project: "proj-1", Location: "us-central1", Cluster: "prod-1"}}, true},
+		{"a report-tier trigger", &holding{kind: lib.SubmitKindTop, tier: taskcred.ReportTier, unattended: true, trigger: trigger}, true},
+		{"a trigger off the report tier", &holding{kind: lib.SubmitKindTop, tier: "read", trigger: trigger}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := tc.h
+			h.profile, h.taskID = "tse", "task-1"
+			_, proxy, err := d.taskCredentials(quietLog(), h, "tse-0", "uid-0", time.Now().Add(time.Hour))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !tc.mint {
+				if proxy != "" || h.proxyJTI != "" {
+					t.Fatalf("minted %q, recorded jti %q; want neither", proxy, h.proxyJTI)
+				}
+				return
+			}
+			if proxy == "" {
+				t.Fatal("no credential-proxy token minted")
+			}
+			if want := verifyAs(t, proxy, pub, taskcred.AudienceCredentialProxy).ID; h.proxyJTI == "" || h.proxyJTI != want {
+				t.Fatalf("recorded jti %q, want the minted token's %q", h.proxyJTI, want)
+			}
+		})
+	}
+}
