@@ -46,6 +46,18 @@ def _expected_sources() -> list[dict]:
     ]
 
 
+def _assert_hashed_shards_rendered_empty(case: unittest.TestCase, docs: list[dict]) -> None:
+    """Each hashed shard is rendered, labelled with its number, with no data for an apply to
+    overwrite, so the operator's copies survive an upgrade and a rollback deletes them."""
+    names = [src["configMap"]["name"] for src in _expected_sources()[1:]]
+    shards = {d["metadata"]["name"]: d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"] in names}
+    case.assertEqual(sorted(shards), sorted(names))
+    for n, name in enumerate(names, start=1):
+        case.assertNotIn("data", shards[name])
+        case.assertNotIn("binaryData", shards[name])
+        case.assertEqual(shards[name]["metadata"]["labels"]["kubeagents.x-k8s.io/minter-policy-shard"], str(n))
+
+
 def _config_volume(deployment: dict) -> dict:
     volumes = {v["name"]: v for v in deployment["spec"]["template"]["spec"]["volumes"]}
     return volumes["config-volume"]
@@ -72,12 +84,20 @@ class TheMinterProjectsEveryPolicyShard(unittest.TestCase):
         docs = [d for d in yaml.safe_load_all(subprocess.run(cmd, capture_output=True, text=True, check=True).stdout) if d]
         deployment = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "github-token-minter")
         self.assertEqual(_config_volume(deployment), {"name": "config-volume", "projected": {"sources": _expected_sources()}})
+        _assert_hashed_shards_rendered_empty(self, docs)
 
     def test_the_kustomize_template_projects_the_same_sources(self) -> None:
         text = _KUSTOMIZE_DEPLOYMENT.read_text(encoding="utf-8")
         docs = [d for d in yaml.safe_load_all(re.sub(r"\$\{[A-Z_]+\}", "x", text)) if d]
         deployment = next(d for d in docs if d["kind"] == "Deployment")
         self.assertEqual(_config_volume(deployment), {"name": "config-volume", "projected": {"sources": _expected_sources()}})
+
+    def test_the_kustomize_manifests_render_the_hashed_shards_empty(self) -> None:
+        directory = _KUSTOMIZE_DEPLOYMENT.parent
+        resources = yaml.safe_load((directory / "kustomization.yaml").read_text(encoding="utf-8"))["resources"]
+        self.assertIn("policy-shards.yaml", resources)
+        docs = [d for d in yaml.safe_load_all((directory / "policy-shards.yaml").read_text(encoding="utf-8")) if d]
+        _assert_hashed_shards_rendered_empty(self, docs)
 
 
 if __name__ == "__main__":

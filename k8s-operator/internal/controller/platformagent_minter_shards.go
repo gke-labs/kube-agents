@@ -104,8 +104,8 @@ type minterShardsPlan struct {
 	// repositories is how many active repositories should have a policy.
 	repositories int
 	// served is how many of them the minter will read a policy for after the
-	// sync: on shard 0, or on its hashed shard where the live minter
-	// Deployment projects the hashed shards.
+	// sync: on shard 0, or on its hashed shard where that shard exists and
+	// the live minter Deployment projects the hashed shards.
 	served int
 	// readerProjects is whether the live minter Deployment reads the hashed
 	// shards (minterReaderProjectsShards).
@@ -195,9 +195,13 @@ func planMinterPolicyShards(logger logr.Logger, agent *agentv1alpha1.PlatformAge
 		if !readerProjects {
 			continue
 		}
-		hashed := plan.shards[minterPolicyShardOf(key)].object
+		home := minterPolicyShardOf(key)
+		if !plan.exists[home] {
+			continue
+		}
+		hashed := plan.shards[home].object
 		if hashed == nil {
-			hashed = stored[minterPolicyShardOf(key)]
+			hashed = stored[home]
 		}
 		if hashed != nil {
 			if _, ok := hashed.Data[key]; ok {
@@ -208,7 +212,8 @@ func planMinterPolicyShards(logger logr.Logger, agent *agentv1alpha1.PlatformAge
 	return plan, true
 }
 
-// newMinterPolicyShard is an empty hashed shard, as the sync creates it.
+// newMinterPolicyShard is an empty hashed shard, as the chart renders it: the
+// plan for a shard that does not exist, which the sync never writes.
 func newMinterPolicyShard(namespace string, n int) *corev1.ConfigMap {
 	return &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
@@ -243,6 +248,14 @@ func (p minterShardsPlan) summary() minterPolicyPlan {
 			if share(p.shards[n]) > share(p.shards[worst]) {
 				worst = n
 			}
+		}
+	}
+	// A shard whose held policies keep their bytes (rewrites held) is the
+	// one the message is about, shard 0 first: it holds the most.
+	for n := 0; n <= minterPolicyShardCount; n++ {
+		if p.shards[n].rewritesHeld {
+			worst = n
+			break
 		}
 	}
 	out := p.shards[worst]
@@ -332,9 +345,14 @@ func (r *PlatformAgentReconciler) applyMinterPolicyShards(ctx context.Context, p
 			continue
 		}
 		if !plan.exists[n] {
-			if err := r.Create(ctx, p.object); err != nil {
-				return err
-			}
+			// Never created here: the chart (or the Kustomize manifests)
+			// renders the hashed shards, and a rollback deletes them so no copy
+			// outlives the operator that keeps it in step. An operator that
+			// recreated one, in a rollback's window or after a hand delete,
+			// would leave a copy the next upgrade's minter reads before this
+			// operator's first pass. A minter that reads the hashed shards
+			// comes with the chart that renders them, so an absent shard's
+			// repositories count as withheld until it exists.
 			continue
 		}
 		if err := r.Update(ctx, p.object); err != nil {

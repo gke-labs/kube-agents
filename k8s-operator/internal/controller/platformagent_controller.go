@@ -3359,14 +3359,22 @@ func minterPrimaryOrg(agent *agentv1alpha1.PlatformAgent) (primaryOrg, skip stri
 // syncGithubTokenMinterConfigMap from pruning, for the Degraded condition: a
 // revocation that silently does not happen is what a condition reports. It is
 // nil where the sync would not run, or would have nothing to prune: no minter
-// ConfigMap, no base template, or no policy the operator tracks.
+// ConfigMap, no base template, or no policy the operator tracks on any of the
+// nine policy ConfigMaps (a shard 0 filled past its room tracks none, and the
+// hashed shards hold them all).
 func (r *PlatformAgentReconciler) minterHeldEntries(ctx context.Context, agent *agentv1alpha1.PlatformAgent, managedReposStr, contextReposStr, projectReposStr string) []string {
-	minterCM := &corev1.ConfigMap{}
-	if err := r.Get(ctx, client.ObjectKey{Name: minterConfigMapName, Namespace: agent.Namespace}, minterCM); err != nil {
+	stored, found, err := r.readMinterPolicyShards(ctx, agent.Namespace)
+	if err != nil || !found {
 		return nil
 	}
-	if strings.TrimSpace(minterCM.Data[minterBaseTemplateKey]) == "" ||
-		len(parseManagedKeysAnnotation(minterCM.Annotations[AnnotationManagedMinterKeys])) == 0 {
+	minterCM := stored[0]
+	tracked := false
+	for _, cm := range stored {
+		if cm != nil && len(parseManagedKeysAnnotation(cm.Annotations[AnnotationManagedMinterKeys])) > 0 {
+			tracked = true
+		}
+	}
+	if strings.TrimSpace(minterCM.Data[minterBaseTemplateKey]) == "" || !tracked {
 		return nil
 	}
 	primaryOrg, skip := minterPrimaryOrg(agent)
@@ -3463,6 +3471,7 @@ func (r *PlatformAgentReconciler) minterPolicyNearLimitStatus(ctx context.Contex
 	current := minterShardsPlan{readerProjects: minterReaderProjectsShards(r.readMinterDeployment(ctx, agent.Namespace))}
 	keys := map[string]struct{}{}
 	for n, cm := range stored {
+		current.shards[n].name = minterPolicyShardNames()[n]
 		if cm == nil {
 			continue
 		}

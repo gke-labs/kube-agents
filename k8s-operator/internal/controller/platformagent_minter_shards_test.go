@@ -251,20 +251,45 @@ func TestTheMinterPolicyShardsCopyShardZeroByteForByte(t *testing.T) {
 	}
 }
 
-// Without the chart's hashed shards (an install from before them), the sync
-// creates a hashed shard only once it holds a policy.
-func TestTheMinterPolicySyncCreatesAMissingHashedShardOnlyToFillIt(t *testing.T) {
+// The operator never creates a hashed shard: the chart renders them, and a
+// rollback that deleted them must not find them recreated. Without them, a
+// repository shard 0 holds is still served, and one only its absent hashed
+// shard would hold counts as withheld.
+func TestTheMinterPolicySyncNeverCreatesAHashedShard(t *testing.T) {
 	policy := chartMinterDefaultPolicy(t)
-	repos := minterLimitRepos(0, 1, 0)
-	stored, _ := minterShardSync(t, []client.Object{minterLimitBase(policy), minterShardDeployment(false)}, minterLimitList(t, repos))
-	home := minterPolicyShardOf(minterShardKey(repos[0]))
+	repos := minterLimitRepos(0, 20, 0)
+	stored, writes := minterShardSync(t, []client.Object{minterLimitBase(policy), minterShardDeployment(true)}, minterLimitList(t, repos))
 	for n := 1; n <= minterPolicyShardCount; n++ {
-		if (stored[n] != nil) != (n == home) {
-			t.Fatalf("hashed shard %d exists=%v; only shard %d holds a policy", n, stored[n] != nil, home)
+		if stored[n] != nil {
+			t.Fatalf("the sync created hashed shard %d", n)
 		}
 	}
-	if stored[home].Labels[minterPolicyShardLabel] != fmt.Sprint(home) {
-		t.Fatalf("a created shard is not labelled with its number")
+	if len(writes) != 1 || writes[0] != minterConfigMapName || len(minterLimitKeyHashes(stored[0])) != len(repos) {
+		t.Fatalf("writes %v, shard 0 holds %d of %d policies", writes, len(minterLimitKeyHashes(stored[0])), len(repos))
+	}
+
+	held := minterLimitRepos(0, 1200, 0)
+	start, _ := minterShardSync(t, append(minterChartShards(), minterLimitBase(policy), minterShardDeployment(true)), minterLimitList(t, held))
+	added := minterLimitRepos(5000, 400, 0)
+	list := minterLimitList(t, append(append([]string{}, held...), added...))
+	var copied [minterPolicyShardCount + 1]*corev1.ConfigMap
+	for n, cm := range start {
+		copied[n] = cm.DeepCopy()
+	}
+	const gone = 3
+	copied[gone] = nil
+	plan, ok := planMinterPolicyShards(logr.Discard(), minterLimitAgent(), copied, true, list, "", "")
+	if !ok {
+		t.Fatalf("no plan")
+	}
+	want := 0
+	for _, name := range added {
+		if minterPolicyShardOf(minterShardKey(name)) == gone {
+			want++
+		}
+	}
+	if s := plan.summary(); want == 0 || s.withheld != want {
+		t.Fatalf("with hashed shard %d absent, %d withheld, want %d", gone, s.withheld, want)
 	}
 }
 
@@ -481,6 +506,47 @@ func TestARepositoryRemovedWhileRolledBackIsNotMintedAfterTheReupgrade(t *testin
 
 // The minter counts as reading the hashed shards only with a projected
 // volume naming all nine and a finished rollout.
+// The pruning hold is reported where only the hashed shards track policies,
+// as after an install's first sync past shard 0's room.
+func TestThePruningHoldIsReportedWhenOnlyAHashedShardTracksAPolicy(t *testing.T) {
+	policy := chartMinterDefaultPolicy(t)
+	key := minterShardKey("only-hashed")
+	home := minterPolicyShardOf(key)
+	objs := []client.Object{minterLimitAgent(), minterLimitBase(policy)}
+	for _, obj := range minterChartShards() {
+		cm := obj.(*corev1.ConfigMap)
+		if cm.Name == minterPolicyShardName(home) {
+			cm.Data[key] = "a policy"
+			cm.Annotations = map[string]string{AnnotationManagedMinterKeys: serializeManagedKeysAnnotation(map[string]struct{}{key: {}})}
+		}
+		objs = append(objs, cm)
+	}
+	scheme := setupScheme()
+	r := &PlatformAgentReconciler{Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build(), Scheme: scheme}
+	unreadable := `[{"type":"github","url":"not a url"}]`
+	if held := r.minterHeldEntries(context.Background(), minterLimitAgent(), unreadable, "", ""); len(held) == 0 {
+		t.Fatalf("an unreadable entry holds a prune on a hashed shard, and no hold is reported")
+	}
+}
+
+// Where shard 0's rewrites are held, the status names shard 0, whatever the
+// fullest hashed shard is.
+func TestTheStatusNamesShardZeroWhileItsRewritesAreHeld(t *testing.T) {
+	policy := chartMinterDefaultPolicy(t)
+	first, _ := minterShardSync(t, append(minterChartShards(), minterLimitBase(policy), minterShardDeployment(true)), minterLimitList(t, minterLimitRepos(0, 1200, 0)))
+	list := minterLimitList(t, minterLimitRepos(0, 1500, 0))
+	start, _ := minterShardSync(t, minterShardObjects(first, minterShardDeployment(true)), list)
+	start[0].Data[minterBaseTemplateKey] = policy + "# " + strings.Repeat("x", 197) + "\n"
+	plan, ok := planMinterPolicyShards(logr.Discard(), minterLimitAgent(), start, true, list, "", "")
+	if !ok || !plan.shards[0].rewritesHeld {
+		t.Fatalf("fixture: ok=%v, shard 0 rewritesHeld=%v", ok, plan.shards[0].rewritesHeld)
+	}
+	s := plan.summary()
+	if s.configMapName() != minterConfigMapName || !strings.Contains(minterPolicyOverLimitMessage(s), "ConfigMap "+minterConfigMapName+" ") {
+		t.Fatalf("shard 0's rewrites held, the status names %s", s.configMapName())
+	}
+}
+
 func TestTheMinterReadsTheHashedShardsOnlyOnceRolledOut(t *testing.T) {
 	if minterReaderProjectsShards(nil) {
 		t.Fatalf("no Deployment reads the shards")
