@@ -1838,6 +1838,19 @@ class RiskBrokerIntegrationTests(unittest.TestCase):
                 self.assertEqual(am_state, "pending")
                 self.assertTrue(am_desc.startswith(vcs_broker.DM_STATUS_HELD_PREFIX), am_desc)
                 self.assertIn("does not target the repository's base branch", am_desc)
+            with self.subTest(mode=mode_name, refusal="base-unread"):
+                # The base branch could not be read: that is no retarget, and nothing is taken back.
+                self._grant_green(121, am_key)
+                self._strip_automerge_label(121)
+                self.forge.status_calls.clear()
+                broker = self._make_broker(switch="on")
+                unread = vcs_broker.WorkspaceError("base lookup failed", status=502, code="FORGE_CALL_FAILED")
+                with mock.patch.object(vcs_broker, "dial_allows_automerge", return_value=True), \
+                        mock.patch.object(broker, "_practice_base", side_effect=unread):
+                    res = self._risk_label(broker, 121)
+                self.assertFalse(res["automerge_status_posted"])
+                self.assertEqual(self._automerge_posts(), [])
+                self.assertEqual(self.forge.statuses[am_key][0], "success")
             with self.subTest(mode=mode_name, refusal="not-open"):
                 # A proposal that is no longer open is refused too, and its head gets no `pending`.
                 self._grant_green(121, am_key)

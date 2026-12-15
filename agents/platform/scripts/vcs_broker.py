@@ -4454,7 +4454,9 @@ class VcsBroker:
 
         When it does not grant the `on` label, a green `kube-agents/auto-merge`
         status on the open head is read and, if the newest, turned `pending`
-        (`_take_back_green_automerge_status`), under any switch value.
+        (`_automerge_status_is_green`, `_post_automerge_pending`), under any
+        switch value. Where no label is the broker's alone, only a hold on
+        every proposal does that: the rules were not judged here.
         """
         number = validate_number(payload.get("number"))
         bound = self._bind(payload)
@@ -6227,7 +6229,7 @@ class VcsBroker:
         # A schedule's proposal gets its risk label, no auto-merge label and no
         # `success` auto-merge status: its eligibility is not evaluated, and a
         # reserved label it carries is not kept (the on label comes off under a
-        # `pending` status, below). Off, nothing is labelled and nothing is asked.
+        # `pending` status, below). Off, nothing is labelled and the schedule check is not asked.
         held = schedule_label_refusal(proposal) if wants_rules else None
         if prov_ok and held is not None:
             eval_reason = held
@@ -6357,10 +6359,12 @@ class VcsBroker:
                     else AUTOMERGE_SWITCH_NOT_ON_REASON.format(switch=switch)
                 )
                 self._post_automerge_pending(bound, number, head_rev, held_reason)
-        elif not prov_ok and not transient_mismatch and proposal.get("state") == OPEN_PROPOSAL_STATE:
-            # A proposal refused before its rules are read (retargeted off the
-            # base branch, not this credential's own) grants no merge either,
-            # so a green status an earlier judgement left on its head is taken back.
+        elif not prov_ok and base and not transient_mismatch and proposal.get("state") == OPEN_PROPOSAL_STATE:
+            # An open proposal retargeted off the base branch is refused before
+            # its rules are read and grants no merge either, so a green status
+            # an earlier judgement left on its head is taken back. `base` is
+            # set only by that refusal, and only when the base branch was read:
+            # a failed lookup takes nothing back.
             self._take_back_green_automerge_status(bound, number, head_rev, prov_reason)
 
         if not prov_ok:
