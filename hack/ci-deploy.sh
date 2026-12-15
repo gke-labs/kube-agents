@@ -1224,8 +1224,8 @@ else
     # The GitHub token minter, from the image step 4 builds beside the others
     # (cloudbuild-ci.yaml's github-token-minter step). The chart renders it
     # only when the minter is on. On the release-candidate path it needs no
-    # line: its tag follows the agent image's and its repository is the
-    # published one.
+    # line: its tag follows the operator image's, then the agent image's,
+    # and its repository is the published one.
     --set-string "githubMinter.image.repository=${AR_REPO}/${GITHUB_TOKEN_MINTER_IMAGE_NAME}"
     --set-string "githubMinter.image.tag=${TAG}"
   )

@@ -57,6 +57,9 @@ _OWN_REPOSITORY = "registry.example.invalid/own/minter"
 _AGENT_TAG = "v7.7.7"
 _OWN_TAG = "v9.9.9"
 _OPERATOR_TAG = "v8.8.8"
+# A digest of another image's manifest, and one of the minter's own.
+_OTHER_IMAGE_DIGEST = "sha256:" + "a" * 64
+_OWN_DIGEST = "sha256:" + "b" * 64
 _INTEGER_TAG = 20261201
 
 
@@ -113,6 +116,26 @@ class GithubMinterImageTest(unittest.TestCase):
             "--set", f"platformAgent.deployment.image.tag={_AGENT_TAG}",
         )
         self.assertEqual(image, f"{self.repository}:{_OPERATOR_TAG}")
+
+    def test_a_digest_of_the_operator_image_does_not_come_with_its_tag(self):
+        """The digest names the operator manifest: with it, each minter pod would fail its pull."""
+        image = _minter_image(
+            "--set", f"operator.image.tag={_OPERATOR_TAG}@{_OTHER_IMAGE_DIGEST}",
+        )
+        self.assertEqual(image, f"{self.repository}:{_OPERATOR_TAG}")
+
+    def test_a_digest_of_the_agent_image_does_not_come_with_its_tag(self):
+        image = _minter_image(
+            "--set", f"platformAgent.deployment.image.tag={_AGENT_TAG}@{_OTHER_IMAGE_DIGEST}",
+        )
+        self.assertEqual(image, f"{self.repository}:{_AGENT_TAG}")
+
+    def test_a_digest_in_its_own_tag_stays(self):
+        image = _minter_image(
+            "--set", f"operator.image.tag={_OPERATOR_TAG}@{_OTHER_IMAGE_DIGEST}",
+            "--set", f"githubMinter.image.tag={_OWN_TAG}@{_OWN_DIGEST}",
+        )
+        self.assertEqual(image, f"{self.repository}:{_OWN_TAG}@{_OWN_DIGEST}")
 
     def test_its_own_tag_wins_over_the_operator_and_agent_images(self):
         image = _minter_image(

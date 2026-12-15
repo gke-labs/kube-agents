@@ -214,7 +214,7 @@ The build differs from upstream's own image in two ways. It compiles with the Go
 
 The image follows the rules of the other images this project builds:
 
-- The chart's `githubMinter.image.tag` is empty by default, which takes the operator image's tag, then the agent image's tag, and then the chart's `appVersion`. Set `githubMinter.image.repository` and `githubMinter.image.tag` to pull another build.
+- The chart's `githubMinter.image.tag` is empty by default, which takes the operator image's tag, then the agent image's tag, and then the chart's `appVersion`. A digest in one of those two tags does not come across, because it names another image. Set `githubMinter.image.repository` and `githubMinter.image.tag` to pull another build.
 - `global.imageRegistry` moves it to a mirror, where `make mirror-images` copies it as `github-token-minter`. `global.thirdPartyImageRegistry` does not apply to it.
 - The image is published for `linux/amd64` only.
 
