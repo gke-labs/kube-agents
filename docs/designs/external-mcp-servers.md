@@ -702,9 +702,10 @@ Not checked:
   `omit_tools` query applies to a connection with a token.
 - The form of a Datadog Service Access Token, and so if the Datadog entry adds a token shape (row
   22).
-- A relay call through a proxy, with and without the CA bundle: no code for it exists, and no
-  reader ran one (row 21). The same applies to a proxy URL of the scheme `https`, which the CRD
-  admits.
+- A relay call through a proxy, with and without the CA bundle: the tunnel code for an external
+  host has unit tests with a fake proxy, and no reader ran a call through a real proxy (row 21).
+  That code refuses a proxy URL of the scheme `https`, which the CRD admits: it makes no TLS
+  connection to a proxy.
 - The exact read tool names against a live `tools/list`.
 - Each Wiz fact.
 - That a job whose list has `no_mcp` and a server name keeps that server (row 16); no shipped job
