@@ -1193,7 +1193,7 @@ RUNNER_SLUGS = {PROW_RUNNER_MEMBER: "prow-runner", NIGHTLY_RUNNER_MEMBER: "night
 
 # What a stack case needs to plant its own VPC network, subnetwork and Cloud
 # Router (and an internal address) in the leased project:
-# bench/tf/prebuilt/subnet-range-exhaustion and the Cloud NAT case. Both runners
+# bench/tf/prebuilt/subnet-range-exhaustion. Both runners
 # hold it as one project-level custom role. It is custom because
 # roles/compute.networkAdmin holds almost a thousand permissions. What it
 # creates the plant sweep deletes (COMPUTE_SWEEP_PERMISSIONS, below), by the
