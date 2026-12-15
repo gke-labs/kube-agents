@@ -52,13 +52,15 @@ both exit 0. Nothing mechanical flags that conflict, so revisit each entry on ev
 The second pins `domutils` to `^4.1.2` for GHSA-42h4-gpjh-8xhf: `removeSubsets()` takes quadratic
 time on many nodes. `css-select` 6, which `svgo` pulls in, declares `^3.2.2`, and no 3.x release of
 `domutils` has the fix. This entry crosses a major version, so it is the conflict the paragraph
-above describes. `domutils` 4 is ESM-only and needs Node.js 20.19 or later. `domutils` 4.1.2
-declares `dom-serializer` `^3.2.0`, which has the fix for GHSA-q2fm-67v7-6h8w, so the earlier
-`dom-serializer` entry under `domutils` is gone. The site build does not test this entry, for the
-reason the next paragraph gives. `svgo` gives `css-select` its own adapter, with its own
-`removeSubsets`, and does not call the `domutils` one. Revisit the entry on every `astro` or `svgo`
-bump, and drop it once `svgo` asks for a `css-select` whose `domutils` range starts at 4.1.0 or
-later.
+above describes. `domutils` 4 is ESM-only and needs Node.js 20.19 or later. 4.1.2 is also the first
+release that declares `dom-serializer` `^3.2.0`, which has the fix for GHSA-q2fm-67v7-6h8w. `domutils` 4
+no longer exports `isTag`, which the default adapter of `css-select` 6 calls, so `css-select` 6
+works here only with an adapter of the caller. `svgo`, its one user in this tree, passes its own
+adapter, with its own `removeSubsets`. A new package that uses `css-select` 6 with the default
+adapter fails at run time, and `npm ci` does not show it. The site build does not test this entry,
+for the reason the next paragraph gives. Revisit the entry on every
+`astro` or `svgo` bump, and drop it once `svgo` asks for a `css-select` whose `domutils` range
+starts at 4.1.2 or later.
 
 The third pins `css-what` to `^8.1.0` for GHSA-2xp8-p559-r942, GHSA-9j36-46c5-8qff and
 GHSA-4x64-245j-54h4. `svgo` 4, which `astro` pulls in, and its `css-select` 6 both declare `^7.0.0`,
