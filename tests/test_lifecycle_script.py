@@ -442,7 +442,10 @@ KUBE_AGENTS_SOURCE_ONLY=true source "{_LIFECYCLE_SH}"
                 # there to be preserved or clobbered. With sigint_after, the
                 # run gets its own process group and Ctrl-C (SIGINT to the
                 # group, as a terminal sends it) once that text has reached
-                # the file.
+                # the file. SIGINT at its default in the child: a runner
+                # started with it ignored (a `&` job of a non-interactive
+                # shell) would hand that on, and bash cannot trap a signal it
+                # started with ignored.
                 with open(stdout_path, "a") as out:
                     if sigint_after is None:
                         return subprocess.run(
@@ -452,6 +455,7 @@ KUBE_AGENTS_SOURCE_ONLY=true source "{_LIFECYCLE_SH}"
                     proc = subprocess.Popen(
                         ["bash", "-c", script], stdout=out, stderr=subprocess.PIPE,
                         text=True, env=env, cwd=cwd, start_new_session=True,
+                        preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
                     )
                     deadline = time.time() + _SIGINT_DEADLINE_SECONDS
                     while sigint_after not in pathlib.Path(stdout_path).read_text():
@@ -3580,6 +3584,8 @@ class RedactHelmReleaseMetadataTest(unittest.TestCase):
         # Ctrl-C reaches the whole process group. Were the filter to die of it,
         # terraform's graceful-shutdown output would hit a closed pipe and
         # SIGPIPE would kill it before it saved state and released the lock.
+        # SIGINT at its default in the child: inherited ignored from the
+        # runner, it would pass even with the function's own ignore gone.
         proc = subprocess.Popen(
             ["bash", "-c", _source("redact_helm_release_metadata")],
             stdin=subprocess.PIPE,
@@ -3588,6 +3594,7 @@ class RedactHelmReleaseMetadataTest(unittest.TestCase):
             env=get_isolated_test_env(),
             cwd=str(_LIFECYCLE_SH.parent),
             start_new_session=True,
+            preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
         )
         try:
             proc.stdin.write(b"applying\n")

@@ -25,6 +25,7 @@ import urllib.error
 import urllib.request
 import uuid
 from datetime import datetime, timedelta, timezone
+from http import HTTPStatus
 from typing import Any, Callable, Dict, NamedTuple, Optional, Sequence, Set
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout, wait as futures_wait
 from contextlib import ExitStack, asynccontextmanager, closing, nullcontext
@@ -39,6 +40,7 @@ import board_snapshot
 import chat_notify
 import clean_merges
 import dial_state
+import findings_key
 from fix_recipes import registry as fix_recipes_registry
 import cron_schedule
 import findings_nudge_card
@@ -864,6 +866,30 @@ def verify_api_key(
     presented = _presented_api_key(authorization, x_api_key)
     if not presented or not hmac.compare_digest(presented.encode("utf-8"), expected.encode("utf-8")):
         raise HTTPException(status_code=401, detail="invalid or missing API key")
+
+
+def _is_findings_key(authorization: str, x_api_key: str) -> bool:
+    return findings_key.matches(_presented_api_key(authorization, x_api_key), _expected_api_key())
+
+
+def verify_findings_key(
+    authorization: str = Header(default=""),
+    x_api_key: str = Header(default=""),
+) -> None:
+    """Admit the pod's session-KV key, or the findings key, on the findings routes.
+
+    The findings key (``findings_key.derive``) is the key the planned findings
+    listener in agent-api-auth is to forward with, and only the routes under
+    ``/v1/findings`` take it, so a path check in front of it is not the only
+    limit of what the key reaches. Fails closed as :func:`verify_api_key`
+    does: with the session-KV key unset there is no findings key, and every
+    request is refused.
+    """
+    try:
+        verify_api_key(authorization, x_api_key)
+    except HTTPException as refused:
+        if refused.status_code != HTTPStatus.UNAUTHORIZED or not _is_findings_key(authorization, x_api_key):
+            raise
 
 
 # Identity fields that predate pseudonymisation. `user_id` is only plaintext on
@@ -12164,7 +12190,7 @@ def _findings_write(operation, *args, **kwargs) -> Any:
         raise HTTPException(status_code=503, detail=f"the findings queue is busy: {exc}") from None
 
 
-@app.post("/v1/findings", dependencies=[Depends(verify_api_key)])
+@app.post("/v1/findings", dependencies=[Depends(verify_findings_key)])
 def register_findings(body: Dict[str, Any]) -> Dict[str, Any]:
     """Upsert a batch of findings under §5.2's per-state rules.
 
@@ -12229,13 +12255,13 @@ def get_clean_merges(repo: str = "") -> Dict[str, Any]:
         raise HTTPException(status_code=503, detail=f"the post-merge records could not be read: {exc}") from None
 
 
-@app.get("/v1/findings/ranked", dependencies=[Depends(verify_api_key)])
+@app.get("/v1/findings/ranked", dependencies=[Depends(verify_findings_key)])
 def get_ranked_findings() -> Dict[str, Any]:
     with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=5.0)) as conn:
         return {"findings": findings_queue.ranked_findings(conn)}
 
 
-@app.get("/v1/findings", dependencies=[Depends(verify_api_key)])
+@app.get("/v1/findings", dependencies=[Depends(verify_findings_key)])
 def get_findings(
     cluster: str = "", state: str = "", severity: str = "", limit: int = 200, project: str = "", check_prefix: str = ""
 ) -> Dict[str, Any]:
@@ -12247,7 +12273,7 @@ def get_findings(
     return {"findings": findings}
 
 
-@app.post("/v1/findings/{finding_id}/surfaced", dependencies=[Depends(verify_api_key)])
+@app.post("/v1/findings/{finding_id}/surfaced", dependencies=[Depends(verify_findings_key)])
 def mark_finding_surfaced(finding_id: str, body: Dict[str, Any] | None = None) -> Dict[str, Any]:
     """After the send. `publisher`, `added_class` and `run` are sent by a paced publisher alone (§7.2).
 
@@ -12266,7 +12292,7 @@ def mark_finding_surfaced(finding_id: str, body: Dict[str, Any] | None = None) -
     )
 
 
-@app.get("/v1/findings/additions", dependencies=[Depends(verify_api_key)])
+@app.get("/v1/findings/additions", dependencies=[Depends(verify_findings_key)])
 def get_finding_additions(day: str = "") -> Dict[str, Any]:
     """Items added on a UTC day (default today) by class, and the line of each, across every state (§7.2)."""
     day = day or datetime.now(timezone.utc).date().isoformat()
@@ -12277,19 +12303,19 @@ def get_finding_additions(day: str = "") -> Dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from None
 
 
-@app.patch("/v1/findings/{finding_id}", dependencies=[Depends(verify_api_key)])
+@app.patch("/v1/findings/{finding_id}", dependencies=[Depends(verify_findings_key)])
 def patch_finding(finding_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
     """The three human transitions (§3.2), the early end of a snooze, and PR reconciliation."""
     return _findings_write(findings_queue.patch_finding, finding_id, body)
 
 
-@app.post("/v1/findings/expire-snoozes", dependencies=[Depends(verify_api_key)])
+@app.post("/v1/findings/expire-snoozes", dependencies=[Depends(verify_findings_key)])
 def expire_finding_snoozes() -> Dict[str, Any]:
     """Return every finding whose `snoozed_until` has lapsed to `surfaced` (§3.2)."""
     return {"expired": _findings_write(findings_queue.expire_snoozes)}
 
 
-@app.post("/v1/findings/{finding_id}/verified", dependencies=[Depends(verify_api_key)])
+@app.post("/v1/findings/{finding_id}/verified", dependencies=[Depends(verify_findings_key)])
 def record_finding_verification(finding_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
     """§7.4's three outcomes: still_failing, resolved, unverifiable."""
     return _findings_write(
@@ -12302,7 +12328,7 @@ def record_finding_verification(finding_id: str, body: Dict[str, Any]) -> Dict[s
     )
 
 
-@app.get("/v1/findings/publication/{publisher}", dependencies=[Depends(verify_api_key)])
+@app.get("/v1/findings/publication/{publisher}", dependencies=[Depends(verify_findings_key)])
 def get_queue_publication(publisher: str) -> Dict[str, Any]:
     with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=5.0)) as conn:
         row = findings_queue.get_publication(conn, publisher)
@@ -12311,7 +12337,7 @@ def get_queue_publication(publisher: str) -> Dict[str, Any]:
     return row
 
 
-@app.put("/v1/findings/publication/{publisher}", dependencies=[Depends(verify_api_key)])
+@app.put("/v1/findings/publication/{publisher}", dependencies=[Depends(verify_findings_key)])
 def put_queue_publication(publisher: str, body: Dict[str, Any]) -> Dict[str, Any]:
     return _findings_write(findings_queue.put_publication, publisher, body)
 

@@ -72,6 +72,9 @@ _FAKE_SHA256SUM = r"""#!/usr/bin/env bash
 python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest() + "  -")'
 """
 
+# The next patch on MOCK_TARGET_RELEASE_TAG's line.
+_PATCH_VERSION = ".".join(MOCK_TARGET_RELEASE_TAG.split(".")[:2] + [str(int(MOCK_TARGET_RELEASE_TAG.split(".")[2]) + 1)])
+
 # What a release line cut before the two newest profile images carries in its
 # own common.sh: the profile images it publishes, without those two.
 _OLDER_LINE_UNPUBLISHED = ("persona-helpers-cluster", "persona-project-planner")
@@ -105,14 +108,14 @@ class ReleaseImageDigestsTest(unittest.TestCase):
     def _env(self, **overrides):
         return get_isolated_test_env(overrides=overrides, bin_dir=self._bin.name)
 
-    def _tag(self, **env):
+    def _tag(self, version=MOCK_TARGET_RELEASE_TAG, commit=None, **env):
         return subprocess.run(
-            ["bash", str(_TAG_GA_RELEASE_SH), MOCK_TARGET_RELEASE_TAG, self.head],
+            ["bash", str(_TAG_GA_RELEASE_SH), version, commit or self.head],
             capture_output=True, text=True, cwd=self.repo_dir, env=self._env(**env),
         )
 
-    def _verify(self, release_commit, **env):
-        script = f'source "{_COMMON_SH}"; verify_release_image_digests "{MOCK_TARGET_RELEASE_TAG}" "{release_commit}"'
+    def _verify(self, release_commit, version=MOCK_TARGET_RELEASE_TAG, **env):
+        script = f'source "{_COMMON_SH}"; verify_release_image_digests "{version}" "{release_commit}"'
         return subprocess.run(["bash", "-c", script], capture_output=True, text=True, cwd=self.repo_dir, env=self._env(**env))
 
     def test_the_release_commit_records_each_profile_image_digest(self):
@@ -184,6 +187,50 @@ class ReleaseImageDigestsTest(unittest.TestCase):
         proc = self._tag(RELEASE_STAMP_IMAGE_DIGESTS="true")
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("stale tag", proc.stderr)
+
+    def _line_commit_after_release(self):
+        """Releases MOCK_TARGET_RELEASE_TAG with digests, then adds one commit to
+        its release line, as a merge there would."""
+        self.assertEqual(self._tag(RELEASE_STAMP_IMAGE_DIGESTS="true").returncode, 0)
+        line_branch = "release/" + ".".join(MOCK_TARGET_RELEASE_TAG.split(".")[:2])
+        self.git("checkout", "-q", line_branch)
+        (pathlib.Path(self.repo_dir) / "LINE_FIX.md").write_text("a fix on the line\n")
+        self.git("add", "LINE_FIX.md")
+        self.git("commit", "-q", "-m", "fix: a fix on the release line")
+        line = self.git("rev-parse", "HEAD").stdout.strip()
+        # The release scripts refuse to release from a checked-out line.
+        self.git("checkout", "-q", "--detach", line)
+        return line
+
+    def test_a_patch_on_a_line_that_tracks_the_file_records_its_own_digests(self):
+        line = self._line_commit_after_release()
+        proc = self._tag(_PATCH_VERSION, line, RELEASE_STAMP_IMAGE_DIGESTS="true")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        patch = self.git("rev-parse", f"{_PATCH_VERSION}^{{commit}}").stdout.strip()
+        recorded = self.git("show", f"{patch}:{_DIGESTS_FILE}").stdout
+        self.assertIn(f'appVersion: "{_PATCH_VERSION}"', recorded)
+        self.assertNotIn(f'appVersion: "{MOCK_TARGET_RELEASE_TAG}"', recorded)
+        verify = self._verify(patch, _PATCH_VERSION)
+        self.assertEqual(verify.returncode, 0, verify.stderr)
+
+    def test_a_resumed_release_refuses_a_line_tag_carrying_the_previous_releases_digests(self):
+        line = self._line_commit_after_release()
+        self.git("tag", _PATCH_VERSION, line)
+        proc = self._tag(_PATCH_VERSION, line, RELEASE_STAMP_IMAGE_DIGESTS="true")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("stale tag", proc.stderr)
+        self.assertIn(f"is not for {_PATCH_VERSION}", proc.stderr)
+
+    def test_the_verify_step_fails_when_the_file_lacks_a_listed_image(self):
+        self.assertEqual(self._tag(RELEASE_STAMP_IMAGE_DIGESTS="true").returncode, 0)
+        release = self.git("rev-parse", f"{MOCK_TARGET_RELEASE_TAG}^{{commit}}").stdout.strip()
+        self.git("checkout", "-q", "--detach", release)
+        path = pathlib.Path(self.repo_dir) / _DIGESTS_FILE
+        path.write_text("".join(l for l in path.read_text().splitlines(True) if not l.startswith("  persona-tse:")))
+        self.git("commit", "-q", "-am", "chore: drop one digest")
+        proc = self._verify(self.git("rev-parse", "HEAD").stdout.strip())
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("records no digest for persona-tse", proc.stderr)
 
     def test_without_the_switch_a_tag_without_digests_is_still_reused(self):
         self.assertEqual(self._tag().returncode, 0)

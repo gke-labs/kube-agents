@@ -115,7 +115,7 @@ func TestTheReserveInvariantsHoldUnderAnyOrder(t *testing.T) {
 						held = append(held[:i], held[i+1:]...)
 					} else {
 						s := shapes[rnd.Intn(len(shapes))]
-						if h, _ := d.reserve(snap, p, s.tier, s.kind, fmt.Sprintf("t-%d", step), false, s.unattendedChain, 1); h != nil {
+						if h, _ := d.reserve(snap, p, s.tier, s.kind, fmt.Sprintf("t-%d", step), false, s.unattendedChain, false, 1); h != nil {
 							held = append(held, h)
 						}
 					}

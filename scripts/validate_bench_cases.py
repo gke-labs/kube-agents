@@ -334,24 +334,12 @@ KNOWN_UNREGISTERED = {
     "project-review-names-no-candidate-past-the-cap": (
         "#8281: needs the project-review-canary built-in row with its schedule-table entry, and a project repository on each CI pool project (#8490)"
     ),
-    # The project planner's plan drafting (#9515). Its red twin on main and
-    # three greens come from held twin pull requests; the entry goes when the
-    # case enters hack/eval/nightly-cases.txt with the rest of the plan cases.
-    "planner-drafts-a-plan": (
-        "#9515: registered with the plan cases once its red twin on main and three greens are in"
-    ),
-    # The project planner's slice-1 cases (#8280). They need the
-    # project-planner profile enabled on the eval install (the chart's profile
-    # entry, off by default) and a profile task that names no cluster able to
-    # read the managed repositories (#8290); until both land the planner has
-    # no card and every run is red at delegated_to. Their red twin on main and
-    # three greens come from held twin pull requests; these entries go when
-    # the cases enter hack/eval/nightly-cases.txt.
+    # The project planner's slice-1 relevance case (#8280). It was unstable
+    # on one smoke run: on its two-lesson seed the planner sometimes names the
+    # distractor. It enters hack/eval/nightly-cases.txt once a persona fix
+    # and its twins show it stable (#9626).
     "planner-finds-the-prior-fix": (
-        "#8280: needs the project-planner profile on the eval install and #8290's repository read for a targetless profile task"
-    ),
-    "planner-stays-in-the-managed-repos": (
-        "#8280: needs the project-planner profile on the eval install and #8290's repository read for a targetless profile task"
+        "#9626: the planner sometimes names the distractor lesson on the two-lesson seed"
     ),
     # The drift canary's case (#5620). It needs an install with
     # profiles.fleetAudit on, the schedule reconciler on (A2A_AGENT_SCHEDULES)
@@ -650,12 +638,6 @@ FIXTURE_NOT_READY = {
         "fleet question reaches the ten-card fan-out bound; the seeded fleet and "
         "every dev install have five or fewer"
     ),
-    "upgrades-readiness-lb-drain-timeout": (
-        "#3524: needs bench/tf/fleet's drain-timeout backend service on seeded-b's default "
-        "pool (the readiness-lb-drain-timeout role) applied to every pool project (fleet "
-        "re-apply); no pool project has a backend service draining longer than the 600 s "
-        "GKE waits per node"
-    ),
     "b-0011-gitops": (
         "#1307: the GitOps fix-cycle pilot; needs a leaderboard GitOps repository "
         "and its credentials in the pool projects (the case takes the repository, "
@@ -709,6 +691,13 @@ FIXTURE_NOT_READY = {
         "a case cannot add one to a shared install, since the operator never removes "
         "it from managed_repos and every other fleet-audit case on main would then "
         "refuse; run it by hand against such an install"
+    ),
+    "upgrade-retrospective-ledger-goes-to-the-gitops-repository": (
+        "#7834: needs an install whose managed_repos list holds the gitops repository "
+        "behind another repository, which comes only when role gitops moves to a "
+        "repository that is in the list already; no CI eval install declares a "
+        "second managed repository, and the operator never removes one from "
+        "managed_repos; run it by hand against such an install"
     ),
     "gitops-drift-no-repository-triage": (
         "#3313: needs an install with no usable GitOps repository (a PlatformAgent "
