@@ -49,6 +49,9 @@ BRANCH_REF_PREFIXES = ("refs/heads/",)
 # no caller reads to the end. A truncated listing says that it is truncated.
 DEFAULT_PAGE_SIZE = 30
 MAX_PAGE_SIZE = 100
+# What a listing answer carries when its adapter stopped at its own page cap
+# and so cannot say where the listing ends: the most rows the adapter reads.
+LIST_CAP_FIELD = "listCap"
 # A conversation is the exception: it is one thread, not a tracker, and the
 # caller reading it is deciding which requests it has already answered, so its
 # markers on a later page have to be seen. Read page by page up to this.
