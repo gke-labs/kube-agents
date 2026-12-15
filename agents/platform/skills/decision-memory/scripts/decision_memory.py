@@ -1103,8 +1103,11 @@ def _plan_record_dirs(repo: Path) -> List[str]:
             loaded = yaml.safe_load(intent_file.read_text(encoding="utf-8", errors="replace"))
         except yaml.YAMLError:
             loaded = None
-        if isinstance(loaded, dict) and isinstance(loaded.get("paths"), list):
-            for raw_p in loaded["paths"]:
+        paths = loaded.get("paths") if isinstance(loaded, dict) else None
+        # The curator decodes paths into []string, so a list or mapping entry fails the file,
+        # which reads as knowledge.
+        if isinstance(paths, list) and not any(isinstance(raw_p, (list, dict)) for raw_p in paths):
+            for raw_p in paths:
                 # In intentRoots' order: trim, then the ".." guard and the
                 # leaf strip on that raw string; only the joined directory
                 # is cleaned below, as filepath.Join cleans it.

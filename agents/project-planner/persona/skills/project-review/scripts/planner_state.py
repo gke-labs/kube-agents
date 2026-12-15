@@ -839,12 +839,28 @@ def record_roots(git: Git) -> tuple[list[str], bool]:
     if text is not None and intent is None and text.strip():
         # The curator falls back to knowledge on a file it can't read too; this one may be one it can.
         return ["knowledge"], True
-    if intent and isinstance(intent.get("paths"), list):
-        for raw in intent["paths"]:
-            clean = _plain(raw).strip("/") if isinstance(raw, str) else ""
-            if clean and clean != "." and ".." not in clean and clean not in roots:
-                roots.append(clean)
-    return roots or ["knowledge"], False
+    paths = intent.get("paths") if intent else None
+    # The curator decodes paths into []string through JSON: an entry that is a list or a mapping
+    # fails the whole file, which reads as knowledge, and a plain scalar YAML 1.1 reads as a number,
+    # a bool or a null becomes Go's spelling of it (0x10 is "16", yes is "true"). That spelling isn't
+    # mirrored here, so such an entry makes the roots uncertain.
+    if not isinstance(paths, list) or any(isinstance(raw, (list, dict)) for raw in paths):
+        return ["knowledge"], False
+    uncertain = False
+    for raw in paths:
+        if raw is not None and not (isinstance(raw, str) and not _GO_YAML_NON_STRING.fullmatch(raw.strip())):
+            uncertain = True
+            continue
+        clean = _plain(raw).strip("/") if isinstance(raw, str) else ""
+        if clean and clean != "." and ".." not in clean and clean not in roots:
+            roots.append(clean)
+    return roots or ["knowledge"], uncertain
+
+
+# Plain scalar text that sigs.k8s.io/yaml may read as something other than that text: anything
+# number-led, .inf and .nan, and YAML 1.1's bool and null words. A quoted one is text to both, but the loader
+# here can't tell them apart, so either counts as uncertain.
+_GO_YAML_NON_STRING = re.compile(r"(?i)[-+0-9].*|\.[0-9].*|[-+]?\.(inf|nan)|y|n|yes|no|on|off|true|false|null|~")
 
 
 def strip_knowledge_leaf(root: str) -> str:

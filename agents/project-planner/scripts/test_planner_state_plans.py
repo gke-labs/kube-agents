@@ -838,6 +838,31 @@ class ThePlanDirectoriesAreTheCuratorsTable(unittest.TestCase):
                 self.assertEqual(ps.plan_folders(roots), row["dirs"])
 
 
+class AnIntentRootTheCuratorMaySpellOtherwise(unittest.TestCase):
+    """The curator reads paths through JSON, so a plain scalar YAML 1.1 reads as a number, a bool or a
+    null comes out in Go's spelling (0x10 is "16", yes is "true"). Such a root is uncertain here."""
+
+    def roots(self, intent):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Repo(Path(tmp))
+            repo.commit({".kube-agents/intent.yaml": intent}, NOW - timedelta(days=8))
+            return ps.record_roots(ps.Git(repo.root, "HEAD", ps.time.monotonic() + 60))
+
+    def test_a_number_bool_or_null_word_is_uncertain(self):
+        for entry in ("1", "0x10", "1e3", "017", ".5", ".inf", "-1", "yes", "On", "true", "'null'"):
+            with self.subTest(entry=entry):
+                self.assertEqual(self.roots(f"paths:\n- {entry}\n- docs\n"), (["docs"], True))
+
+    def test_plain_path_text_is_certain(self):
+        for entry in ("docs", "docs/v2", "'docs'", "knowledge/decisions", ".kube-agents", "a1"):
+            with self.subTest(entry=entry):
+                self.assertFalse(self.roots(f"paths:\n- {entry}\n")[1])
+
+    def test_a_null_entry_is_skipped_as_the_curator_skips_it(self):
+        self.assertEqual(self.roots("paths:\n- null\n- docs\n"), (["docs"], False))
+        self.assertEqual(self.roots("paths:\n-\n- docs\n"), (["docs"], False))
+
+
 class AnIntentRootGitCantTakeIsLeftOut(unittest.TestCase):
     def test_a_root_with_a_nul_or_a_lone_surrogate_is_left_out_and_the_rest_read(self):
         for bad in ('"a\\0b"', '"x\\ud800"'):
