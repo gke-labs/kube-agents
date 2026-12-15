@@ -19,6 +19,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -355,11 +356,34 @@ func isBuiltin(id string, j hermesJob, skills []string, builtins map[string][]bu
 		if js == nil {
 			js = []string{}
 		}
-		if strings.TrimSpace(j.Prompt) == b.Prompt && strings.TrimSpace(j.Script) == b.Script && slices.Equal(js, bs) {
+		if promptMatches(b.Prompt, strings.TrimSpace(j.Prompt)) && strings.TrimSpace(j.Script) == b.Script && slices.Equal(js, bs) {
 			return true
 		}
 	}
 	return false
+}
+
+// The SOP pins a roster prompt may hold in place of numbers, which the image
+// build fills (scripts/generate_sop_geography.py --fill): the image's copy,
+// and so a volume's, holds the numbers. A placeholder matches only the shape
+// the fill writes, so nothing else in the prompt can differ.
+var sopPins = map[string]string{
+	regexp.QuoteMeta("{sop-line-count}"):     `[0-9]+`,
+	regexp.QuoteMeta("{section-line-range}"): `[0-9]+-[0-9]+`,
+}
+
+// promptMatches is the job's stripped prompt equal to the template's, with
+// each SOP pin placeholder standing for the numbers the build fills in.
+func promptMatches(template, prompt string) bool {
+	if !strings.Contains(template, "{") {
+		return template == prompt
+	}
+	pattern := regexp.QuoteMeta(template)
+	for placeholder, shape := range sopPins {
+		pattern = strings.ReplaceAll(pattern, placeholder, shape)
+	}
+	re, err := regexp.Compile("^" + pattern + "$")
+	return err == nil && re.MatchString(prompt)
 }
 
 // cronExpr is the job's 5-field cron expression, or why it has none: an

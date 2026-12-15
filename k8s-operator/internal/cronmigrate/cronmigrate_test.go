@@ -449,3 +449,33 @@ func TestReadingTheVolumeStaysInsideItAndBounded(t *testing.T) {
 		t.Errorf("time zones = %v", tz)
 	}
 }
+
+// A built-in whose prompt holds the SOP pins is unchanged when the volume's
+// copy holds the numbers the image build filled in, and edited when anything
+// else stands there.
+func TestABuiltinWithFilledSOPPinsIsStillABuiltin(t *testing.T) {
+	var pinned builtinJob
+	for _, js := range builtinJobs() {
+		for _, j := range js {
+			if strings.Contains(j.Prompt, "{sop-line-count}") {
+				pinned = j
+			}
+		}
+	}
+	if pinned.ID == "" {
+		t.Skip("no roster prompt holds SOP pins")
+	}
+	job := func(prompt string) string {
+		p, _ := json.Marshal(prompt)
+		sk, _ := json.Marshal(pinned.Skills)
+		return fmt.Sprintf(`{"id":%q,"schedule":{"kind":"cron","expr":"0 3 * * *"},"prompt":%s,"skills":%s}`, pinned.ID, p, sk)
+	}
+	filled := strings.ReplaceAll(strings.ReplaceAll(pinned.Prompt, "{sop-line-count}", "412"), "{section-line-range}", "120-188")
+	if o := onlyOutcome(t, []File{{Profile: "ops", Data: jobsFileOf(job(filled))}}, inputs(0)); o.Schedule != nil {
+		t.Errorf("the image's filled copy of %s was imported as a person's job", pinned.ID)
+	}
+	edited := strings.ReplaceAll(strings.ReplaceAll(pinned.Prompt, "{sop-line-count}", "all"), "{section-line-range}", "120-188")
+	if o := onlyOutcome(t, []File{{Profile: "ops", Data: jobsFileOf(job(edited))}}, inputs(0)); o.Schedule == nil {
+		t.Errorf("a pin filled with words is not an edit: %s", o.Skipped)
+	}
+}
