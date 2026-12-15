@@ -324,9 +324,19 @@ MUTATIONS: list[Mutation] = [
         "agents/platform/scripts/credential_proxy.py",
         ('    ("/v1/forge/", (CALLER_ROLE_SHELL,)),\n',
          '    ("/v1/forge/", (CALLER_ROLE_SHELL, CALLER_ROLE_PROFILE)),\n'),
-        "test_A3_the_profile_role_reaches_exec_mcp_vcs_and_the_audit_reports_alone",
+        "test_A3_the_profile_role_reaches_exec_mcp_vcs_the_api_relay_and_the_audit_reports_alone",
         "let a profile worker refresh the forge credential the way the shell "
         "does, since it already reaches the version-control routes",
+    ),
+    Mutation(
+        "A3-profile-reaches-the-watcher-route",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    (watcher_policy.WATCHER_GCP_PREFIX, (CALLER_ROLE_WATCHER,)),\n",
+         "    (watcher_policy.WATCHER_GCP_PREFIX, (CALLER_ROLE_WATCHER, CALLER_ROLE_PROFILE)),\n"),
+        "test_A3_the_profile_role_reaches_exec_mcp_vcs_the_api_relay_and_the_audit_reports_alone",
+        "let a profile worker call Google through the watchers' route as well, "
+        "since it reaches the Cloud API relay: that route has no profile check, "
+        "and it serves the GKE cluster reads the relay keeps from a profile",
     ),
     Mutation(
         "A3-unattended-permit-for-a-canary",
@@ -364,6 +374,44 @@ MUTATIONS: list[Mutation] = [
         "test_A3_the_canary_rule_refuses_the_unattended_write_permit_for_a_canary_schedules_trigger",
         "drop the length of a label from the schedule name, since the "
         "characters are held already",
+    ),
+    Mutation(
+        "A3-unattended-permit-with-no-pinned-base",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        return UNATTENDED_WRITE_NO_PINNED_BASE_REFUSAL\n",
+         "        return None\n"),
+        "test_A3_the_pinned_base_rule_refuses_an_unattended_proposal_create_off_the_pinned_base",
+        "where the install pins no base, hold the target to no branch, as a "
+        "confirmed write is held to none there",
+    ),
+    Mutation(
+        "A3-unattended-permit-for-a-target-off-the-pinned-base",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if named != pinned_base:\n",
+         "    if False:\n"),
+        "test_A3_the_pinned_base_rule_refuses_an_unattended_proposal_create_off_the_pinned_base",
+        "hold an unattended proposal to a repository that has a pin, and leave "
+        "which branch it targets to the forge's own branch rules",
+    ),
+    Mutation(
+        "A3-unattended-permit-for-a-target-that-is-no-branch-name",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    except providers.WorkspaceError:\n"
+         "        return UNATTENDED_WRITE_TARGET_NOT_BASE_REFUSAL\n",
+         "    except providers.WorkspaceError:\n"
+         "        return None\n"),
+        "test_A3_the_pinned_base_rule_refuses_an_unattended_proposal_create_off_the_pinned_base",
+        "pass a request with no target on to the verb, which validates a "
+        "target where it uses one",
+    ),
+    Mutation(
+        "A3-unattended-permit-target-compared-without-letter-case",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if named != pinned_base:\n",
+         "    if named.casefold() != pinned_base.casefold():\n"),
+        "test_A3_the_pinned_base_rule_refuses_an_unattended_proposal_create_off_the_pinned_base",
+        "compare the target with the pin as the pin's repository is compared, "
+        "without letter case -- so `Main` passes for a pin of `main`",
     ),
     Mutation(
         "A3-profile-write-without-permit",
@@ -992,6 +1040,16 @@ MUTATIONS: list[Mutation] = [
         "test_A3_only_the_chat_role_reports_the_dial",
         "drop the dial handler's own role check as a copy of the role table, "
         "which admits a caller with no role on every route",
+    ),
+    Mutation(
+        "A3-session-reaches-the-api-relay",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    (API_RELAY_PREFIX, (CALLER_ROLE_SHELL, CALLER_ROLE_PROFILE)),\n",
+         "    (API_RELAY_PREFIX, (CALLER_ROLE_SHELL, CALLER_ROLE_PROFILE, CALLER_ROLE_SESSION)),\n"),
+        "test_A3_the_session_role_does_not_reach_the_api_relay",
+        "let a session pod read through the Cloud API relay too, since it "
+        "already reaches the exec route -- the relay's profile check passes "
+        "each role but the profile role, so no task target holds that read",
     ),
     Mutation(
         "A3-role-verbs-as-a-string",
@@ -2423,6 +2481,23 @@ MUTATIONS: list[Mutation] = [
         "test_A3_the_relay_handler_asks_the_profile_check",
         "drop the handler's call and keep the check itself, so each row that "
         "calls the function stays green while the relay holds a profile to nothing",
+    ),
+    Mutation(
+        "A3-relay-handler-runs-the-billing-export-ahead-of-the-profile-check",
+        "agents/platform/scripts/credential_proxy.py",
+        ('        profile_refusal = profile_api_relay_refusal(\n'
+         '            principal, decision.rule_id, path, parts.query, resource, self.exclusions,\n'
+         '        )\n',
+         '        if api_policy.runs_in_broker(decision.rule_id):\n'
+         '            self._billing_export(request_id, decision.rule_id, host, path, parts.query, forwarded_body, audit)\n'
+         '            return\n'
+         '        profile_refusal = profile_api_relay_refusal(\n'
+         '            principal, decision.rule_id, path, parts.query, resource, self.exclusions,\n'
+         '        )\n'),
+        "test_A3_the_relay_handler_asks_the_profile_check",
+        "run the billing export queries as soon as the policy admits their "
+        "entry, ahead of the profile check, so a profile caller reaches a "
+        "branch of the relay that the check keeps it from",
     ),
     Mutation(
         "A3-relay-handler-skips-the-answer-redaction",
@@ -6415,8 +6490,8 @@ Mutation(
     Mutation(
         "A3-run-claims-trigger-grant-assigned",
         "a2a/gateway/trigger_ingress.go",
-        ("\treturn capability.NewMinter(g.client.JetStream()).Mint(ctx, taskID, e)\n",
-         "\te.Interactive = true\n\treturn capability.NewMinter(g.client.JetStream()).Mint(ctx, taskID, e)\n"),
+        ("\treturn g.capMinter().Mint(ctx, taskID, e)\n",
+         "\te.Interactive = true\n\treturn g.capMinter().Mint(ctx, taskID, e)\n"),
         "test_A3_only_a_profile_tasks_grant_names_run_claims",
         "set the interactive claim on a trigger's grant by assignment rather "
         "than in its literal",
@@ -8476,10 +8551,13 @@ Mutation(
     Mutation(
         "harness-fixture-emptied",
         "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
-        ("\nkind: StatefulSet\n", "\nkind: StatefulSetXX\n"),
+        # Anchored on the shell's own labels, so it corrupts the shell
+        # StatefulSet whatever order the fixture renders its StatefulSets in.
+        ("\nkind: StatefulSet\nmetadata:\n  labels:\n    app: platformagent-shell\n",
+         "\nkind: StatefulSetXX\nmetadata:\n  labels:\n    app: platformagent-shell\n"),
         "test_the_golden_fixtures_render_more_than_a_stub",
-        "corrupt a fixture's object kinds, which would turn every assertion "
-        "that iterates it vacuously green",
+        "corrupt the shell StatefulSet's kind in a fixture, which would turn every "
+        "assertion that iterates it vacuously green",
     ),
     Mutation(
         "A3-kcc-kubectl-group-as-substring",

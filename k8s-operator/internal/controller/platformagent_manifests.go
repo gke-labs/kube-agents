@@ -5426,6 +5426,9 @@ kubectl config set-context "$KUBE_CONTEXT_NAME" --namespace="$KUBE_DEFAULT_NAMES
 		}
 		envVars = mergeCredentialProxyEnv(envVars, custom)
 	}
+	// The per-tier identity switch, only while it is active
+	// (platformagent_tier_identity.go).
+	envVars = append(envVars, tierIdentityEnv(agent)...)
 	return envVars
 }
 
@@ -5505,6 +5508,16 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		// the a2a-chat role. Rendered only while a relay is armed, so reserved
 		// by name.
 		credentialProxyA2AChatCallersEnvVar,
+		// The per-tier identity switch: one that could set it would turn tier
+		// identity on before TierIdentityReady, or off once it is active.
+		// Rendered only while active, so reserved by name.
+		tierIdentityEnvVar,
+		// The probe's cluster list and the control credential's path: one
+		// that could set them would point the probe, or the bearer check,
+		// at a file of its choosing. Rendered only while the switch is set,
+		// so reserved by name.
+		tierIdentityScopeFileEnvVar,
+		credentialProxyControlFileEnv,
 		// The Teams inbound receiver's audience and callers: one that could
 		// set them would choose who may post onto the Teams queue.
 		credentialProxyTeamsInboundAudienceEnvVar,

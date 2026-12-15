@@ -261,7 +261,11 @@ def test_a_rate_limited_failure_is_a_429_not_a_failed_prompt():
 def test_agent_env_clears_the_inject_door(monkeypatch):
     monkeypatch.setattr(operations.kube, "kubectl", lambda *a, **k: "dG9rZW4=")
     env = operations.agent_env("ctx", "ns", 12345)
-    assert env["AGENT_TRANSPORT"] == "api" and env["AGENT_INJECT_TOKEN"] == "" and env["AGENT_LOCAL_PORT"] == "12345"
+    assert env["AGENT_TRANSPORT"] == "api" and env["AGENT_INJECT_TOKEN"] == ""
+    # The relay on 12345 is the caller's own listener, which the harness rides
+    # only when AGENT_URL names it; on AGENT_LOCAL_PORT it would be refused.
+    assert env["AGENT_URL"] == "http://127.0.0.1:12345"
+    assert "AGENT_LOCAL_PORT" not in env
 
 
 def test_triage_lost_counts_every_marker():

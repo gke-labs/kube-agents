@@ -49,7 +49,7 @@ spec:
           verbs: ["get", "list", "watch"]
 ```
 
-**Nothing reads this field yet.** A later release renders it into the tier's RBAC and into the broker's checks. A tier without `permissions` keeps the install's default read policy.
+**Only the operator's `TierIdentityReady` check reads this field so far.** A later release renders it into the tier's RBAC and into the broker's checks. A tier without `permissions` keeps the install's default read policy.
 
 ### The built-in tiers
 

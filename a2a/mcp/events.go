@@ -185,9 +185,10 @@ const maxChildLineDepth = 8
 // The bounds on what a conversation keeps of its status lines and notices
 // (#9081): a line or notice past maxStatusTextRunes is cut, and past the
 // count the least recently written notice goes, and for lines the order
-// keepLineLocked gives (a line moved past waiting that is no kept line's
-// parent, then a delegated child's, then any). Across every conversation
-// they hold at most maxStatusBytesTotal; past it a new one isn't kept.
+// keepLineLocked gives (a line moved past waiting, then a delegated child's,
+// then any, with a child's line that another names as its parent passed over
+// while another of the same kind remains). Across every conversation they hold at most
+// maxStatusBytesTotal; past it a new one isn't kept.
 const (
 	maxStatusLines     = 32
 	maxLateNotices     = 16
@@ -526,10 +527,11 @@ func (e *Events) noteNoticeLocked(l *eventLog, f ConsoleOutFrame) {
 }
 
 // keepLineLocked appends sl to l's lines, within the bounds: past
-// maxStatusLines the least recently written line other than sl that an edit
-// moved past waiting, and that no kept line names as its parent, goes; or
-// else the least recently written child's line, or else the least recently
-// written line. Past maxStatusBytesTotal sl isn't kept.
+// maxStatusLines one line other than sl goes, the least recently written of
+// the first kind present: a line an edit moved past waiting that isn't a
+// child's line some kept line names as its parent; a child's line no kept
+// line names as its parent; any child's line; any line. Past
+// maxStatusBytesTotal sl isn't kept.
 func (e *Events) keepLineLocked(l *eventLog, sl statusLine) {
 	size := statusSize(sl)
 	if e.statusBytes+size > maxStatusBytesTotal {
@@ -541,20 +543,24 @@ func (e *Events) keepLineLocked(l *eventLog, sl statusLine) {
 	for len(l.lines) > maxStatusLines {
 		// What a step or a get shows of a line is its waiting text, so the
 		// least recently written line an edit has moved past waiting
-		// (working or done) goes first. Then the least recently written
-		// child's line, so delegated children's lines never push out a
-		// turn's own; then the least recently written line. sl itself, the
+		// (working or done) goes first, unless it's a child's line another
+		// kept line names as its parent. Then the least recently written
+		// child's line no kept line names as its parent, so delegated
+		// children's lines never push out a turn's own; then any child's
+		// line; then the least recently written line. sl itself, the
 		// last, is never the one: a new line in a full log would otherwise
 		// go as it arrives. A line no edit has rewritten yet isn't settled:
 		// its waiting edit may be coming, and an edit to a dropped line is
 		// ignored.
 		older := l.lines[:len(l.lines)-1]
-		// A line that another kept line names as its parent (a working
-		// child that delegated, #9395) is passed over while another candidate
-		// of the same kind remains: dropping it would leave its child's line
-		// orphaned, out of the turn's walk.
+		// A child's line that another kept line names as its parent (a
+		// working child that delegated, #9395) is passed over while another
+		// candidate of the same kind remains: dropping it would leave its
+		// child's line orphaned, out of the turn's walk. A turn's own line
+		// isn't: the walk starts from the turn's task id, not its line, and a
+		// working line is never shown (#9762).
 		isParent := func(sl statusLine) bool {
-			return slices.ContainsFunc(l.lines, func(c statusLine) bool { return c.parent == sl.taskID })
+			return sl.child && slices.ContainsFunc(l.lines, func(c statusLine) bool { return c.parent == sl.taskID })
 		}
 		at := slices.IndexFunc(older, func(sl statusLine) bool { return sl.edited && !waitingLine(sl.text) && !isParent(sl) })
 		if at < 0 {

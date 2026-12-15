@@ -3140,7 +3140,8 @@ CALLER_ROLES = (
 # `redact_tool_output` before answering: the callers whose model reads the
 # answer with nothing between it and the broker. The Cloud API relay's
 # handler has the same step for them (`_handle_api_relay`); the route table
-# admits neither role on that relay (ROUTE_ROLES). The shell is not one: its
+# admits the profile role on that relay and not the session role
+# (ROUTE_ROLES). The shell is not one: its
 # commands run for the gateway's Hermes runtime, whose terminal-output
 # redaction, with the patterns deploy/docker/patches/credential_redaction.py
 # adds, masks them before the model reads them. The scope Job's answers feed
@@ -3389,8 +3390,9 @@ def vcs_verb_asks_managed_list(role: str, verb: str) -> bool:
 
 # The entries of the Cloud API relay that the profile check passes
 # (docs/designs/profile-broker-surface.md): the Monitoring reads, the Logging
-# read and the Trace reads. The route table does not admit the role on the
-# relay yet (ROUTE_ROLES). The two GKE cluster entries stay the shell's.
+# read and the Trace reads. The route table admits the role on the relay
+# (ROUTE_ROLES), and this set is all that a profile caller gets there. The
+# two GKE cluster entries stay the shell's.
 PROFILE_API_RELAY_RULES = frozenset({
     "gcp.api.monitoring.timeseries-list",
     "gcp.api.monitoring.metricdescriptors-list",
@@ -3730,6 +3732,62 @@ def unattended_write_canary_refusal(trigger: Any) -> str | None:
         return UNATTENDED_WRITE_NO_SCHEDULE_REFUSAL
     if schedule.endswith(UNATTENDED_WRITE_CANARY_SUFFIX):
         return UNATTENDED_WRITE_CANARY_REFUSAL
+    return None
+
+
+UNATTENDED_WRITE_NO_PINNED_BASE_REFUSAL = (
+    "a proposal under the unattended write permit targets only the base branch that this "
+    "install pins for the repository, and it pins none for this repository"
+)
+UNATTENDED_WRITE_TARGET_NOT_BASE_REFUSAL = (
+    "a proposal under the unattended write permit targets only the base branch that this "
+    "install pins for the repository, and the target of this request is not that branch"
+)
+
+
+def unattended_write_pinned_base_refusal(target: Any, pinned_base: Any) -> str | None:
+    """Why an unattended ``proposal-create`` onto ``target`` is refused under the pinned base rule, or None.
+
+    Row 16 of docs/designs/unattended-write-permit.md: "an unattended
+    `proposal-create` targets only the pinned base branch, and is refused
+    where none is pinned." So this reads the target of the request and the
+    base that the install pins for the repository of the request, and nothing
+    else: no table, no trigger, no forge. ``pinned_base`` is the pin as the
+    broker stores it (``providers.pinned_base``), or None; where the pin is
+    kept and who reads it for the request is the caller's. The pin is
+    compared as it is given: ``parse_pinned_bases`` holds a stored pin to its
+    one spelling at boot, and this rule does not.
+
+    Where none is pinned the write is refused, whatever the target is: a pin
+    that is None, that is no text, or that is empty. A confirmed write is
+    different there: with no pin it is held to no branch, and the target of
+    the request stands (``VcsBroker._refuse_off_base`` answers None).
+
+    The row does not say how the two names are compared, and it does not name
+    a request with no target. Two picks:
+
+    * The compare is the one of the confirmed path
+      (``VcsBroker._refuse_off_base``): the target is held to a branch name,
+      with the white space around it removed, one leading ``refs/heads/`` is
+      removed, and what is left is compared with the pin exactly. ``Main`` is
+      another branch than ``main``, and so is ``heads/main``.
+    * A target that is absent, or that is no acceptable branch name, is not
+      the pinned base, so it is refused. This rule puts no target in for the
+      request.
+
+    Nothing calls this yet. The gate does not read the unattended permit
+    (``profile_vcs_refusal``), so no credential reaches a write under it; the
+    change that makes the gate read the permit asks this for the target of a
+    ``proposal-create`` and the pin of its repository.
+    """
+    if not isinstance(pinned_base, str) or not pinned_base:
+        return UNATTENDED_WRITE_NO_PINNED_BASE_REFUSAL
+    try:
+        named = providers.short_branch(providers.validate_branch(target))
+    except providers.WorkspaceError:
+        return UNATTENDED_WRITE_TARGET_NOT_BASE_REFUSAL
+    if named != pinned_base:
+        return UNATTENDED_WRITE_TARGET_NOT_BASE_REFUSAL
     return None
 
 
@@ -4159,8 +4217,8 @@ ROUTE_ROLES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # here and falls back to four (broker_admission.sweep_width).
     (ADMISSION_PATH, (CALLER_ROLE_SHELL,)),
     # The profile role reaches this route, the MCP relay's profile set, the
-    # version-control routes (#4458) and the audit-report store: the Cloud API
-    # relay, the watcher and Pub/Sub routes all stay closed to it.
+    # version-control routes (#4458), the audit-report store and the Cloud API
+    # relay's profile set: the watcher and Pub/Sub routes stay closed to it.
     # The scope role reaches it alone too (scope_policy).
     ("/v1/exec", (CALLER_ROLE_SHELL, CALLER_ROLE_SESSION, CALLER_ROLE_PROFILE, CALLER_ROLE_SCOPE)),
     # The feedback form verb: the sandbox's one way to file a report about
@@ -4170,8 +4228,10 @@ ROUTE_ROLES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("/v1/forge/", (CALLER_ROLE_SHELL,)),
     # The constant, not a literal: required_roles() answers () on a miss and
     # _role_permits then admits every role, so a prefix spelled twice is a
-    # rename away from opening the relay to the gateway.
-    (API_RELAY_PREFIX, (CALLER_ROLE_SHELL,)),
+    # rename away from opening the relay to the gateway. A profile worker
+    # reaches the entries of PROFILE_API_RELAY_RULES alone, for the project of
+    # the task in hand (profile_api_relay_refusal).
+    (API_RELAY_PREFIX, (CALLER_ROLE_SHELL, CALLER_ROLE_PROFILE)),
     # The remote MCP relay belongs to the gateway, where Hermes runs the
     # mcp-remote children; the sandbox has no MCP client. Session pods are not
     # admitted here yet: that is a new read path for them, argued in the change
@@ -20093,9 +20153,17 @@ class MetricsHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _control_authorized(self, *, drain_on_reject: bool = False) -> BrokerLifecycle | None:
+    def _control_authorized(self, *, drain_on_reject: bool = False, handoff: bool = True) -> BrokerLifecycle | None:
+        """Return the lifecycle when the request carries the control credential.
+
+        handoff marks the active-standby routes (/control/status, /activate,
+        /drain): they answer only with standby on. The control file is also
+        mounted without standby, so the operator can read the tier-identity
+        probe's results (#9522); there, draining or activating the only broker
+        stays refused, as it was with no control file at all.
+        """
         lifecycle = CredentialProxyHandler.lifecycle
-        if lifecycle is None or lifecycle.control_file is None:
+        if lifecycle is None or lifecycle.control_file is None or (handoff and not lifecycle.enabled):
             if drain_on_reject:
                 drain_request_body(self, CONTROL_MAX_REQUEST_BYTES)
             self.send_error(HTTPStatus.NOT_FOUND)
@@ -22951,8 +23019,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             relay_exclusions = getattr(self, "exclusions", None)
             if (decision.rule_id == api_policy.GKE_CLUSTER_LIST_RULE and relay_exclusions is not None
                     and CALLER_ROLE_SHELL in LISTING_FILTERED_ROLES):
-                # The relay is the shell's: its listing drops excluded clusters
-                # only when the shell is among the filtered callers (#7031).
+                # The cluster listing is the shell's (the profile check refuses
+                # the entry): it drops excluded clusters only when the shell is
+                # among the filtered callers (#7031).
                 # The route's pattern fixes the path: v1/projects/<project>/...
                 try:
                     upstream = replace(upstream, body=cluster_metadata_scope.filtered_cluster_list(
