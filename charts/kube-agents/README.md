@@ -307,7 +307,7 @@ operator as `A2A_NATS_HOP_IMAGES`, comma-separated `version=image` pairs, each
 image rendered like the four above but under the mirror as
 `<prefix>/<name>:<tag>`, the copy `make mirror-images` writes. An unset or empty
 list takes the chart's pins (`kube-agents.a2aBusHopImageDefaults`), which
-`make images-check` holds to `images.json`. The operator walks the bus through them, in order, to the nats pin.
+`make images-check` holds to `images.json`. The operator walks the bus through them, in order, to the nats pin. A list that leaves out or adds a version, or whose tag says another, isn't used, and the operator's own hops are: an `A2ABusHopImagesIgnored` Warning event says why, and so does the `A2ABusServerVersion` condition while the bus steps.
 
 ### LiteLLM gateway
 
@@ -1694,7 +1694,11 @@ create or update that sets, changes or removes a `Tier`'s `spec.permissions`,
 or a delete of a tier that has them, unless the requester may `escalate`
 clusterroles. A delete in a namespace that is being deleted isn't checked, so
 the namespace controller can empty it. The limits on the rules themselves are in
-the `Tier` CRD and hold without it.
+the `Tier` CRD and hold without it. With the preview
+`platformAgent.security.tierIdentity: Enabled`, the chart's own `read` and
+`unattended` tiers carry read rules, so whatever applies the chart needs
+`escalate` on clusterroles to install, roll back or uninstall it, or to upgrade
+it with changed rules.
 
 Another, `kube-agents-web-console-cr`, is generated from
 `k8s-operator/config/admission/web-console-cr-policy.yaml` and renders where the

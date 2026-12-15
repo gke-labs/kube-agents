@@ -1,7 +1,7 @@
-"""The profile role on the Cloud API relay: the holds, before the grant.
+"""The profile role on the Cloud API relay: the holds of the grant.
 
-docs/designs/profile-broker-surface.md proposes the Monitoring, Trace and
-Logging entries of the relay for a profile caller. These tests hold the checks
+docs/designs/profile-broker-surface.md gives a profile caller the Monitoring,
+Trace and Logging entries of the relay. These tests hold the checks
 that the broker makes for such a caller
 (credential_proxy.profile_api_relay_refusal): the listed entries and no other,
 a task credential with a target, the project of the task named by its ID, no
@@ -17,8 +17,8 @@ The last tests hold the answer: for a caller of REDACTED_OUTPUT_ROLES the
 handler relays a body of the JSON type alone, passes it through
 redact_reply_body and sends its own `Content-Type` with it, and the shell
 role gets the upstream's type and bytes.
-The route table still refuses the profile role on the relay; a test here
-widens it for its own server.
+Each test runs on the shipped route table, which admits the profile role on
+the relay.
 """
 
 from __future__ import annotations
@@ -30,6 +30,7 @@ import io
 import json
 import logging
 import os
+import string
 import tempfile
 import threading
 import types
@@ -202,6 +203,19 @@ class ProfileApiRelayRefusalTest(unittest.TestCase):
             "a request with no principal is not a profile caller",
         )
 
+    def test_a_project_task_gets_no_relay_read(self):
+        # #6667: what the relay grants a project target is the broker-surface
+        # design's to decide (profile-reads-with-no-cluster.md row 16), so
+        # until it does, each entry of the set is refused, on the task's own
+        # project too.
+        principal = profile_principal(target=task_confinement.ProjectTarget(TARGET.project))
+        for rule_id, path, resource in self.each_read():
+            with self.subTest(rule=rule_id):
+                self.assertEqual(
+                    (task_confinement.RULE_TASK_TARGET, credential_proxy.PROFILE_API_RELAY_PROJECT_TASK),
+                    self.refusal(rule_id, path, resource, principal=principal),
+                )
+
     def test_the_two_cluster_entries_are_refused(self):
         for rule_id, path in gke_paths(TARGET.project).items():
             with self.subTest(rule=rule_id):
@@ -268,10 +282,16 @@ class ProfileApiRelayRefusalTest(unittest.TestCase):
     def test_a_query_key_that_can_name_another_project_is_refused(self):
         refused = (task_confinement.RULE_TASK_TARGET, credential_proxy.PROFILE_API_RELAY_QUERY_KEY)
         for rule_id, (_, path) in get_paths(TARGET.project).items():
-            for key in ("name", "parent", "projectId", "project_id", "userProject", "user_project", "$userProject"):
+            for key in (
+                "name", "parent", "projectId", "project_id", "userProject", "user_project",
+                # Each key is held bare and with a leading `$`.
+                "$name", "$parent", "$projectId", "$project_id", "$userProject", "$user_project",
+            ):
                 for query in (
                     f"{key}=projects/{OTHER_PROJECT}", f"pageSize=5&{key}={OTHER_PROJECT}", f"{key}={OTHER_PROJECT}&view=FULL",
                     key, f"&&{key}=", f"pageSize=5;{key}={OTHER_PROJECT}", f"{key.upper()}={OTHER_PROJECT}",
+                    # Leading byte order marks are not a part of the key (api_relay_query_key).
+                    f"%EF%BB%BF{key}={OTHER_PROJECT}", f"pageSize=5;%EF%BB%BF%EF%BB%BF{key.upper()}",
                 ):
                     with self.subTest(rule=rule_id, query=query):
                         self.assertEqual(refused, self.refusal(rule_id, path, query=query))
@@ -285,29 +305,77 @@ class ProfileApiRelayRefusalTest(unittest.TestCase):
             "", "filter=metric.type%3D%22a%22&interval.endTime=2026-01-01T00%3A00%3A00Z&pageSize=5",
             # A value or a longer key that holds a refused word is not that key.
             "filter=name%3Dparent", "displayName=a&names=b&parentId=c&view=FULL", "query=up%7Bname%3D%22a%22%7D",
+            # Each character of the form, also under an escape, and a key with no value.
+            "interval.endTime=2026-01-01T00%3A00%3A00Z&aggregation.groupByFields=a&$alt=json&%24.xgafv=2",
+            "match[]=up&match%5B%5D=up&page-size=5&page_token=a&prettyPrint",
+            # An empty piece has no key.
+            "pageSize=5&&view=FULL", "pageSize=5&", ";pageSize=5;",
         )
         for rule_id, (_, path) in get_paths(TARGET.project).items():
             for query in queries:
                 with self.subTest(rule=rule_id, query=query):
                     self.assertIsNone(self.refusal(rule_id, path, query=query))
 
+    def test_a_query_key_in_another_form_is_refused(self):
+        refused = (task_confinement.RULE_TASK_TARGET, credential_proxy.PROFILE_API_RELAY_QUERY_KEY_FORM_REFUSED)
+        queries = (
+            # A byte that is no UTF-8 text, a NUL, a space, a `+`, a zero width character.
+            "name%FF=projects/x", "%FFname=projects/x", "name%00=projects/x", "%00name=projects/x",
+            "%20name=projects/x", "name%20=projects/x", "+name=projects/x", "name+=projects/x",
+            "%E2%80%8Bname=projects/x", "name%E2%80%8B=projects/x", "na%E2%80%8Bme=projects/x",
+            # The same for a key that is not in the list.
+            "page%20Size=5", "pageSize%00=5", "view%E2%80%8B=FULL", "pageSize=5&filter%FF=a", "pageSize=5;+view=FULL",
+            # A byte order mark is not in the form: in front of a key that is not in the list, inside and behind a key.
+            "%EF%BB%BFdisplayName=a", "displayName=a&%EF%BB%BFnames=b", "na%EF%BB%BFme=projects/x",
+            "name%EF%BB%BF=projects/x",
+            # Other characters, a second encode, and a piece with a value and no key.
+            "page%2FSize=5", "page%3ASize=5", "page%2CSize=5", "page%7ESize=5", "%25EF%25BB%25BFname=projects/x",
+            "n%2561me=projects/x", "=projects/x", "pageSize=5&=a", "%3Dname=projects/x", "%C3%B1ame=projects/x",
+            # A raw `;` separates keys, so the text behind one in a value is a key.
+            "filter=a;b%20c", "filter=a;b%20c=d&pageSize=5",
+        )
+        for rule_id, (_, path) in get_paths(TARGET.project).items():
+            for query in queries:
+                with self.subTest(rule=rule_id, query=query):
+                    self.assertEqual(refused, self.refusal(rule_id, path, query=query))
+
+    def test_the_form_has_each_character_of_its_set_and_no_other(self):
+        form = credential_proxy.PROFILE_API_RELAY_QUERY_KEY_FORM
+        admitted = {chr(code) for code in range(0x250) if form.fullmatch(chr(code))}
+        self.assertEqual(set(string.ascii_letters + string.digits + "_.$[]-"), admitted)
+        for key in ("", "a b", "a\nb", "ab\n", "\ufeffab", "ab\u200b"):
+            with self.subTest(key=key):
+                self.assertIsNone(form.fullmatch(key))
+
     def test_the_message_names_each_refused_key(self):
-        for key in credential_proxy.PROFILE_API_RELAY_REFUSED_QUERY_KEYS:
-            self.assertIn(key, credential_proxy.PROFILE_API_RELAY_QUERY_KEY)
+        self.assertEqual(
+            {spelling for key in credential_proxy.PROFILE_API_RELAY_REFUSED_QUERY_KEY_NAMES for spelling in (key, f"${key}")},
+            set(credential_proxy.PROFILE_API_RELAY_REFUSED_QUERY_KEYS),
+        )
+        names = ", ".join(sorted(credential_proxy.PROFILE_API_RELAY_REFUSED_QUERY_KEY_NAMES))
+        self.assertIn(f"(one of {names}, bare or with a leading $,", credential_proxy.PROFILE_API_RELAY_QUERY_KEY)
 
     def test_the_check_and_the_strip_list_read_a_key_the_same_way(self):
         # A key that the strip list sees under an escape is a key for the check too.
-        for pair, key in (("k%65y=1", "key"), ("a+b=1", "a b"), ("name", "name"), ("=x", "")):
+        for pair, key in (
+            ("k%65y=1", "key"), ("a+b=1", "a b"), ("name", "name"), ("=x", ""),
+            ("%EF%BB%BFname=1", "name"), ("%EF%BB%BF%ef%bb%bfk%65y", "key"), ("%EF%BB%BF=x", ""),
+            # Only a byte order mark, only in front, and after one decode.
+            ("a%EF%BB%BFb=1", "a\ufeffb"), ("ab%EF%BB%BF", "ab\ufeff"), ("+b=1", " b"),
+            ("%E2%80%8Bb", "\u200bb"), ("%25EF%25BB%25BFb", "%EF%BB%BFb"),
+        ):
             self.assertEqual(key, credential_proxy.api_relay_query_key(pair))
         self.assertEqual("pageSize=5", credential_proxy.strip_credential_query_keys("k%65y=1&pageSize=5"))
+        self.assertEqual("pageSize=5", credential_proxy.strip_credential_query_keys("%EF%BB%BFk%65y=1&pageSize=5"))
 
     def test_another_role_keeps_each_query_key(self):
         principal = credential_proxy.Principal(
             workload="system:serviceaccount:ns:other", role=credential_proxy.CALLER_ROLE_SHELL,
         )
         for rule_id, (_, path) in get_paths(OTHER_PROJECT).items():
-            with self.subTest(rule=rule_id):
-                self.assertIsNone(self.refusal(rule_id, path, principal=principal, query="name=projects/x"))
+            for query in ("name=projects/x", "$name=projects/x", "page%20Size=5", "=a"):
+                with self.subTest(rule=rule_id, query=query):
+                    self.assertIsNone(self.refusal(rule_id, path, principal=principal, query=query))
 
     def test_a_read_whose_project_the_broker_cannot_read_is_refused(self):
         for resource in (None, "", "folders/123", "projects/", "projects"):
@@ -422,9 +490,9 @@ class _RecordingRelay:
 class ProfileApiRelayRouteTest(unittest.TestCase):
     """The relay handler over a socket, for a profile caller with a real task credential.
 
-    The route table refuses the profile role on the relay. Each test but the
-    first serves the handler behind a table that the test widens, so that the
-    handler's own check is what answers.
+    Each test serves the handler behind the shipped route table, which admits
+    the profile role on the relay, so that the handler's own check is what
+    answers.
     """
 
     HANDLER_ATTRIBUTES = (
@@ -471,18 +539,6 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
         elif attribute in CredentialProxyHandler.__dict__:
             delattr(CredentialProxyHandler, attribute)
 
-    def widen(self):
-        """Serve the relay to the profile role too, for this test only."""
-        widened = tuple(
-            (prefix, roles + (credential_proxy.CALLER_ROLE_PROFILE,))
-            if prefix == credential_proxy.API_RELAY_PREFIX
-            else (prefix, roles)
-            for prefix, roles in credential_proxy.ROUTE_ROLES
-        )
-        patcher = mock.patch.object(credential_proxy, "ROUTE_ROLES", widened)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-
     def raw_request(self, method, host, path, body=None, token=VALID["token"], query=""):
         """The status, the headers and the bytes of the answer."""
         connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=30)
@@ -527,14 +583,16 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
             self.assertEqual(message, body.get("message"), body)
         self.assertEqual([], self.relay.fetches, "a refused read reached the upstream")
 
-    def test_the_route_table_still_refuses_the_profile_role(self):
+    def test_the_shipped_route_table_admits_the_profile_role_beside_the_shell(self):
+        self.assertEqual(
+            (credential_proxy.CALLER_ROLE_SHELL, credential_proxy.CALLER_ROLE_PROFILE),
+            credential_proxy.required_roles(credential_proxy.API_RELAY_PREFIX + "x"),
+        )
         status, body = self.get("gcp.api.monitoring.timeseries-list")
-        self.assertEqual(403, status, body)
-        self.assertEqual("CALLER_ROLE_FORBIDDEN", body.get("code"), body)
-        self.assertEqual([], self.relay.fetches)
+        self.assertEqual(200, status, body)
+        self.assertEqual(1, len(self.relay.fetches))
 
     def test_each_get_entry_on_the_project_of_the_task_is_forwarded(self):
-        self.widen()
         for rule_id, (host, path) in get_paths(TARGET.project).items():
             with self.subTest(rule=rule_id):
                 self.relay.fetches.clear()
@@ -543,7 +601,6 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
                 self.assertEqual([(host, f"/{path}", {})], self.relay.fetches)
 
     def test_the_logging_entry_on_the_project_of_the_task_is_forwarded(self):
-        self.widen()
         status, body = self.logging_read()
         self.assertEqual(200, status, body)
         self.assertEqual(1, len(self.relay.fetches))
@@ -554,19 +611,16 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
     # -- the log rule: the container logs of the profile and platform namespaces stay out --
 
     def test_a_logging_read_leaves_out_the_two_namespaces_when_no_cluster_is_excluded(self):
-        self.widen()
         status, body = self.logging_read()
         self.assertEqual(200, status, body)
         self.assertEqual(f"(\n{CALLER_FILTER}\n) AND {NAMESPACE_CLAUSE} AND {INSERTS}", self.forwarded_filter())
 
     def test_a_logging_read_with_no_filter_gets_the_clause_as_its_filter(self):
-        self.widen()
         status, body = self.logging_read(filter_text=None)
         self.assertEqual(200, status, body)
         self.assertEqual(f"{NAMESPACE_CLAUSE} AND {INSERTS}", self.forwarded_filter())
 
     def test_a_logging_read_gets_both_clauses_while_the_install_excludes_another_cluster(self):
-        self.widen()
         CredentialProxyHandler.exclusions = exclusions_for(self, excluded=(OTHER_CLUSTER,))
         status, body = self.logging_read()
         self.assertEqual(200, status, body)
@@ -575,14 +629,12 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
         )
 
     def test_a_filter_that_names_the_namespaces_can_not_shed_the_clause(self):
-        self.widen()
         asked = 'resource.labels.namespace_name="kubeagents-system" OR severity>=DEFAULT'
         status, body = self.logging_read(filter_text=asked)
         self.assertEqual(200, status, body)
         self.assertEqual(f"(\n{asked}\n) AND {NAMESPACE_CLAUSE} AND {INSERTS}", self.forwarded_filter())
 
     def test_a_filter_that_could_swallow_the_clause_is_refused_with_no_cluster_excluded(self):
-        self.widen()
         for filter_text in (
             'jsonPayload.message="unterminated',
             "resource.labels.namespace_name='kubeagents-system'",
@@ -595,7 +647,6 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
                 self.assertEqual(credential_proxy.cluster_metadata_scope.WITHHELD_FILTER, answer[1]["message"])
 
     def test_a_logging_read_is_refused_when_the_broker_can_not_name_the_platform_namespace(self):
-        self.widen()
         with mock.patch.dict(os.environ):
             del os.environ[credential_proxy.PLATFORM_NAMESPACE_ENV]
             answer = self.logging_read()
@@ -603,7 +654,6 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
         self.assertEqual(credential_proxy.cluster_metadata_scope.WITHHELD_NAMESPACES_UNKNOWN, answer[1]["message"])
 
     def test_the_shell_role_gets_no_namespace_clause_and_the_inserts_clause(self):
-        self.widen()
         CredentialProxyHandler.authenticator = _StubAuthenticator(
             credential_proxy.Principal(
                 workload="system:serviceaccount:kubeagents-system:shell", role=credential_proxy.CALLER_ROLE_SHELL,
@@ -630,7 +680,6 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
         # The relay asks the upstream for no content coding and decodes none.
         # A caller of REDACTED_OUTPUT_ROLES gets the broker's own two fields
         # and no byte of the upstream body.
-        self.widen()
         self.upstream_answers(credential_proxy.ApiRelayResponse(
             status=200, content_type="application/json", body=gzip.compress(json.dumps(self.PAGE).encode()),
             content_coding="gzip",
@@ -655,7 +704,6 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
         self.assertFalse(any("api forwarded" in message for message in messages), messages)
 
     def test_an_answer_with_no_content_coding_or_with_no_body_is_relayed_to_a_profile_caller(self):
-        self.widen()
         for name, upstream, relayed in (
             (
                 "no content coding",
@@ -677,14 +725,12 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
                 self.assertEqual((200, relayed), self.get("gcp.api.monitoring.timeseries-list"))
 
     def test_another_project_is_refused(self):
-        self.widen()
         for rule_id in get_paths(OTHER_PROJECT):
             with self.subTest(rule=rule_id):
                 self.assert_refused(self.get(rule_id, project=OTHER_PROJECT), task_confinement.RULE_TASK_TARGET)
         self.assert_refused(self.logging_read(project=OTHER_PROJECT), task_confinement.RULE_TASK_TARGET)
 
     def test_a_project_number_is_refused(self):
-        self.widen()
         self.assert_refused(
             self.get("gcp.api.monitoring.timeseries-list", project=PROJECT_NUMBER), task_confinement.RULE_TASK_TARGET,
             credential_proxy.PROFILE_API_RELAY_PROJECT_NUMBER,
@@ -695,13 +741,16 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
         )
 
     def test_a_query_key_that_can_name_another_project_is_refused(self):
-        self.widen()
         for query in (f"name=projects/{OTHER_PROJECT}", f"pageSize=5&%24userProject={OTHER_PROJECT}"):
             with self.subTest(query=query):
                 self.assert_refused(
                     self.get("gcp.api.monitoring.timeseries-list", query=query), task_confinement.RULE_TASK_TARGET,
                     credential_proxy.PROFILE_API_RELAY_QUERY_KEY,
                 )
+        self.assert_refused(
+            self.get("gcp.api.monitoring.timeseries-list", query="pageSize=5&page%20Size=5"),
+            task_confinement.RULE_TASK_TARGET, credential_proxy.PROFILE_API_RELAY_QUERY_KEY_FORM_REFUSED,
+        )
         # The keys of the read itself are forwarded as the caller wrote them.
         status, body = self.get("gcp.api.monitoring.timeseries-list", query="pageSize=5")
         self.assertEqual(200, status, body)
@@ -709,12 +758,10 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
         self.assertEqual([(host, f"/{path}?pageSize=5", {})], self.relay.fetches)
 
     def test_a_caller_with_no_task_credential_is_refused(self):
-        self.widen()
         self.assert_refused(self.get("gcp.api.cloudtrace.traces-list", token=None), task_confinement.RULE_TASK_TARGET)
         self.assert_refused(self.logging_read(token=None), task_confinement.RULE_TASK_TARGET)
 
     def test_a_cluster_entry_is_refused(self):
-        self.widen()
         for rule_id, path in gke_paths(TARGET.project).items():
             with self.subTest(rule=rule_id):
                 self.assert_refused(
@@ -722,19 +769,16 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
                 )
 
     def test_a_task_whose_target_is_excluded_is_refused(self):
-        self.widen()
         CredentialProxyHandler.exclusions = exclusions_for(self, excluded=(TARGET,))
         self.assert_refused(self.get("gcp.api.monitoring.timeseries-list"), scope_exclude.RULE_EXCLUDED_CLUSTER)
         self.assert_refused(self.logging_read(), scope_exclude.RULE_EXCLUDED_CLUSTER)
 
     def test_a_task_whose_target_is_held_is_refused(self):
-        self.widen()
         CredentialProxyHandler.exclusions = exclusions_for(self, held=(TARGET,))
         self.assert_refused(self.get("gcp.api.cloudtrace.traces-get"), scope_exclude.RULE_HELD_CLUSTER)
         self.assert_refused(self.logging_read(), scope_exclude.RULE_HELD_CLUSTER)
 
     def test_a_get_entry_is_refused_while_the_install_excludes_another_cluster(self):
-        self.widen()
         CredentialProxyHandler.exclusions = exclusions_for(self, excluded=(OTHER_CLUSTER,))
         for rule_id in get_paths(TARGET.project):
             with self.subTest(rule=rule_id):
@@ -743,7 +787,6 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
     def test_the_logging_read_of_a_profile_leaves_out_the_cluster_that_the_install_excludes(self):
         # The check passes the Logging entry while a cluster is excluded only
         # because the handler adds this clause to the filter that it forwards.
-        self.widen()
         CredentialProxyHandler.exclusions = exclusions_for(self, excluded=(OTHER_CLUSTER,))
         clause = CredentialProxyHandler.exclusions.log_exclusion_clause()
         self.assertIn(OTHER_CLUSTER.cluster, clause)
@@ -763,7 +806,6 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
 
     def test_a_logging_read_that_the_profile_check_refuses_writes_no_body_checked_line(self):
         # That line says that the relay accepted the read for the resource.
-        self.widen()
         answer, lines = self.body_checked_lines(self.logging_read, project=OTHER_PROJECT)
         self.assert_refused(answer, task_confinement.RULE_TASK_TARGET)
         self.assertEqual([], lines)
@@ -776,7 +818,6 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
         # The audit record of a refusal is on its warning line: the verdict
         # `blocked` and the rule of the answer. A refused read writes no other
         # verdict between `started` and its answer.
-        self.widen()
         profile_line = credential_proxy.API_RELAY_PROFILE_REFUSED_LOG.split("%", 1)[0]
         log_rule_line = credential_proxy.API_RELAY_BLOCKED_LOG.split("%", 1)[0]
         for name, read, rule, line in (
@@ -833,7 +874,6 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
         # The body step asks the scope file for the clause of the excluded
         # clusters before the profile check runs, so the refusal is its own:
         # the answer and the line `scope refusal` (_refuse_excluded_cluster).
-        self.widen()
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         missing = os.path.join(folder.name, "scope.json")
@@ -872,7 +912,6 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
 
     def test_an_exec_pod_holds_a_profile_caller_the_same_way(self):
         # The exec tier serves the relay too (credential_proxy.exec_pod_serves).
-        self.widen()
         CredentialProxyHandler.broker_role = credential_proxy.EXEC_ROLE
         self.assert_refused(
             self.get("gcp.api.monitoring.timeseries-list", project=OTHER_PROJECT), task_confinement.RULE_TASK_TARGET,
@@ -887,7 +926,6 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
         self.assertEqual(1, len(self.relay.fetches))
 
     def test_the_shell_role_is_not_held_by_the_profile_check(self):
-        self.widen()
         CredentialProxyHandler.authenticator = _StubAuthenticator(
             credential_proxy.Principal(
                 workload="system:serviceaccount:kubeagents-system:shell", role=credential_proxy.CALLER_ROLE_SHELL,
@@ -928,7 +966,6 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
         )
 
     def test_the_answer_of_a_logging_read_is_redacted_for_a_profile_caller(self):
-        self.widen()
         self.answer(self.entries(f"the job printed:\n{self.TOKEN}\nand stopped"))
         with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
             status, headers, raw = self.raw_logging_read()
@@ -942,7 +979,6 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
         self.assertFalse(any(self.TOKEN in line for line in logs.output), logs.output)
 
     def test_the_answer_of_a_get_entry_is_redacted_for_a_profile_caller(self):
-        self.widen()
         self.answer(json.dumps({"timeSeries": [{"metric": {"labels": {"note": f"key {self.TOKEN}"}}}]}).encode())
         status, headers, raw = self.raw_get()
         self.assertEqual(200, status, raw)
@@ -951,7 +987,6 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
 
     def test_an_answer_with_no_shape_reaches_a_profile_caller_byte_for_byte(self):
         # Digests and UUIDs are not shapes, and nothing is re-serialised.
-        self.widen()
         page = (
             b'{"entries":   [{"textPayload": "image@sha256:3f1c9a6e2b7d4c8f0a5e1b9d7c3a2f6e4d8b0c1a9e7f5d3b2c4a6e8f0d1b3c5a'
             b' uid 6f1e2d3c-4b5a-4968-8776-5a4b3c2d1e0f"}]}'
@@ -965,7 +1000,6 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
 
     def test_an_error_answer_of_the_upstream_is_redacted_for_a_profile_caller(self):
         # The JSON body of an error status goes back too, so the step reads it.
-        self.widen()
         self.answer(json.dumps({"error": {"code": 403, "message": f"denied for {self.TOKEN}"}}).encode(), status=403)
         status, _, raw = self.raw_logging_read()
         self.assertEqual(403, status, raw)
@@ -975,7 +1009,6 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
         # A caller of REDACTED_OUTPUT_ROLES gets a body of the JSON type alone.
         # For a body of another type the handler answers on its own account:
         # its own two fields and no byte of the upstream body.
-        self.widen()
         page = "a page of the upstream in plain text"
         self.answer(f"{page}\n".encode(), content_type="text/plain")
         with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
@@ -1009,7 +1042,6 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
     def test_an_answer_of_the_json_type_that_does_not_parse_as_json_is_redacted_as_text_for_a_profile_caller(self):
         # The type decides what the relay passes on; the redaction reads a
         # body that does not parse as JSON as text.
-        self.widen()
         self.answer(f"upstream said é {self.TOKEN}\n".encode())
         status, headers, raw = self.raw_get()
         self.assertEqual((200, "upstream said é [REDACTED]\n".encode()), (status, raw))
@@ -1023,7 +1055,6 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
         parameter = "a-parameter-of-the-stand-in-upstream"
         content_type = f"application/json; charset=UTF-8; note={parameter}"
         page = json.dumps({"timeSeries": []}).encode()
-        self.widen()
         self.answer(page, content_type=content_type)
         status, headers, raw = self.raw_get()
         self.assertEqual((200, page, "application/json"), (status, raw, headers["Content-Type"]))
@@ -1041,7 +1072,6 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
         # `redact_reply_body` reads a body as UTF-8 text for a role of its set;
         # for another body the handler answers on its own account. The answer
         # has the JSON type, so the step that reads the body is the one asked.
-        self.widen()
         self.answer(b"\xff\xfe upstream said hello\n")
         status, _, raw = self.raw_get()
         self.assertEqual(
@@ -1058,7 +1088,6 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
     def test_an_answer_that_the_redaction_cannot_process_is_a_502_and_is_not_relayed(self):
         # A stand-in for the function raises: whatever makes it fail, the
         # handler answers on its own account and sends no byte of the upstream.
-        self.widen()
         page = self.entries(f"the job printed:\n{self.TOKEN}\nand stopped")
         self.answer(page)
         failure = mock.patch.object(
@@ -1095,9 +1124,9 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
         self.assertFalse(any("api reply redacted" in line for line in logs.output), logs.output)
 
     def test_the_answer_is_redacted_for_the_two_roles_of_the_list_alone(self):
-        # The route table refuses both roles on the relay (the first test of
-        # this class holds that for the profile role). The handler passes the
-        # caller's role to redact_reply_body with the default set.
+        # The route table admits the profile role on the relay and not the
+        # session role (the first test of this class holds both). The handler
+        # passes the caller's role to redact_reply_body with the default set.
         page = self.entries(f"token {self.TOKEN}")
         for role, redacted in (
             (credential_proxy.CALLER_ROLE_PROFILE, True),
@@ -1120,8 +1149,7 @@ class ApiRelayAnswerTypeTest(unittest.TestCase):
     `Content-Type`, `application/json`.
     An answer with no body passes, with no `Content-Type`, and the shell role
     gets the type and the bytes as they came. The handler is called as the
-    route would call it once a role of the set is admitted, with an upstream
-    that stands in.
+    route would call it, with an upstream that stands in.
     """
 
     # A plain page of the stand-in upstream. No answer here carries its text

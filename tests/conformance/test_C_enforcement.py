@@ -1247,6 +1247,41 @@ class C1IsolationIsStructural(unittest.TestCase):
             "the dispatcher's fence admits more than the collector, to more than the metrics port",
         )
 
+    def test_C1_the_a2a_gateway_reaches_the_span_collector_on_one_port_in_one_namespace(self) -> None:
+        """The gateway's span rule reaches one namespace, on the OTLP/HTTP port, and
+        nothing else; with export off the policy has no such rule.
+
+        The gateway's egress policy is default-deny. Task spans (#6674) add one
+        rule to it, to the collector the operator resolved. A rule with an
+        ipBlock, a pod selector across namespaces, an empty peer or a second port
+        would widen what the gateway can reach far beyond the collector.
+
+        The rule's shape is read from its builder, since no golden renders the
+        gateway beside a collector; the settled golden, whose install exports
+        nothing, shows the policy without it.
+        """
+        spans_src = h.text("a2a_spans_go")
+        port = re.search(r"a2aSpanCollectorPort = (\d+)", spans_src)
+        self.assertIsNotNone(port, "the span collector port constant is gone")
+        self.assertEqual(port.group(1), "4318", "the span rule's port is not OTLP/HTTP's")
+        rule = _go_code(spans_src, "otlpSpanEgressRule")
+        self.assertRegex(rule, r'if collectorNamespace == "" \{\s*return nil', "the rule is rendered with no namespace to name")
+        self.assertEqual(rule.count("tcpPort("), 1, "the span rule names more than one port")
+        self.assertIn("tcpPort(a2aSpanCollectorPort)", rule)
+        self.assertEqual(rule.count("NetworkPolicyPeer{{"), 1, "the span rule names more than one peer")
+        for widening in ("IPBlock", "PodSelector", "MatchExpressions"):
+            self.assertNotIn(widening, rule, "the span rule's peer carries %s" % widening)
+        self.assertRegex(rule, r"MatchLabels: map\[string\]string\{\w+: collectorNamespace\}",
+                         "the span rule's peer is not the collector's namespace alone")
+        builder = _go_code(h.text("a2a_gateway_egress_go"), "buildA2AGatewayEgressPolicyWithCollector")
+        self.assertEqual(builder.count("otlpSpanEgressRule("), 1)
+
+        documents = h.yaml_documents("golden_settled")
+        policies = [p for p in h.objects_of_kind(documents, "NetworkPolicy") if p["metadata"]["name"].endswith("-a2a-gateway-egress")]
+        self.assertEqual(len(policies), 1, "the settled golden no longer renders the gateway's egress policy")
+        ports = {p.get("port") for r in policies[0]["spec"].get("egress") or [] for p in r.get("ports") or []}
+        self.assertNotIn(4318, ports, "the gateway reaches a collector on an install that exports nothing")
+
     def test_C1_kube_proxy_admits_the_collector_and_the_operator_to_its_metrics_port_and_nobody_else(self) -> None:
         """kube-proxy's metrics port admits the collector and the operator's pods,
         and the operator reaches no other port.
@@ -2319,7 +2354,7 @@ class C1IsolationIsStructural(unittest.TestCase):
             with self.subTest(role=role, relayed="no body"):
                 sent, body = answer_for(role, proxy.ApiRelayResponse(status=204, content_type="text/html", body=b""))
                 self.assertEqual((None, 204, b""), (sent["refused"], sent["status"], body))
-        # Each other role gets the answer as it came: the shell is the role that the route admits.
+        # Each other role gets the answer as it came: of those roles the route admits the shell.
         for content_type in ("text/plain", ""):
             with self.subTest(role=proxy.CALLER_ROLE_SHELL, content_type=content_type):
                 sent, body = answer_for(
@@ -2387,9 +2422,9 @@ class C1IsolationIsStructural(unittest.TestCase):
 
         The mapping holds the relay's own refusal (`refused`: its status and
         payload) or the relayed status and headers; the bytes are the body.
-        ROUTE_ROLES admits neither role of REDACTED_OUTPUT_ROLES on the relay:
-        the handler is called as the route would call it once a role is
-        admitted.
+        Of REDACTED_OUTPUT_ROLES, ROUTE_ROLES admits the profile role on the
+        relay and not the session role: the handler is called as the route
+        would call it.
         """
         import email.message
         import types

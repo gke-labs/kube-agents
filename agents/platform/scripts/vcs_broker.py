@@ -89,16 +89,26 @@ import risk_classifier
 import scope_exclude
 from fix_recipes import registry as fix_recipes_registry
 from providers import (
+    AVAILABLE,
+    BATCH_HEAD_REVISION,
+    BATCH_ISSUE_SHAPES,
+    BATCH_ISSUES_LABELLED,
+    BATCH_PROPOSALS_OPEN,
+    BATCH_ROW_FIELDS,
+    BATCH_ROWS_KEY,
+    BATCH_VERB,
     CliTransport,
     HttpTransport,
     BrokeredCredential,
     Forge,
     ForgeUnsupported,
     IdentityUnknown,
+    ISSUE_VERBS,
     MAX_PAGE_SIZE,
     NoCredential,
     Registry,
     Transport,
+    batch_query,
     pinned_base,
     short_branch,
     tls_refusal as tls_refusal_default,
@@ -121,6 +131,9 @@ FORGE_READ_TOKEN_KEY = "read-token"
 # under everything else.
 DEFAULT_MAX_CLONE_BYTES = 256 << 20  # 256 MiB
 DEFAULT_MAX_BUNDLE_BYTES = 64 << 20  # 64 MiB
+# The variable that overrides the bundle ceiling. `BUNDLE_TOO_LARGE` on `clone`
+# names it, so the refusal and the read cannot name two settings.
+MAX_BUNDLE_BYTES_ENV = "CREDENTIAL_PROXY_MAX_BUNDLE_BYTES"
 # The `snapshot` tar's ceiling, and the variable that overrides it. Below the
 # bundle's: the answer is base64 inside one JSON body, and each of the copies
 # a reply holds (the file, the base64 text, the JSON text, its encoding) is
@@ -212,6 +225,60 @@ SCHEDULE_HEAD_UNREAD_REASON = (
     "the forge named no head branch for the proposal, so whether it is a schedule's "
     "cannot be established"
 )
+# Why `unattended_write_codeowners_refusal` refuses, one text for each cause.
+UNATTENDED_WRITE_CODEOWNERS_KIND_REFUSAL = (
+    "the broker has no CODEOWNERS path for this kind of forge, so whether a CODEOWNERS "
+    "file of the repository names the install's forge login cannot be established"
+)
+UNATTENDED_WRITE_CODEOWNERS_LOGIN_REFUSAL = (
+    "the install's forge login is empty or is not a name that this rule can compare with a "
+    "CODEOWNERS file, so whether a CODEOWNERS file of the repository names it cannot be established"
+)
+UNATTENDED_WRITE_CODEOWNERS_UNREAD_REFUSAL = (
+    "{path} could not be read, so whether it names the install's forge login cannot be established"
+)
+UNATTENDED_WRITE_CODEOWNERS_CHARACTER_REFUSAL = (
+    "{path} has a character outside ASCII in a line that is no comment, so whether it names "
+    "the install's forge login cannot be established"
+)
+UNATTENDED_WRITE_CODEOWNERS_NAMED_REFUSAL = (
+    "{path} names the install's forge login, and a repository whose CODEOWNERS names "
+    "that login takes no unattended write"
+)
+# A login that the CODEOWNERS rule can compare with a file, once its marking
+# is gone: only the characters of a name. An empty login, an account id in
+# braces (the login on one kind of forge), an email and a name with a space
+# are none.
+_CODEOWNERS_LOGIN = re.compile(r"[A-Za-z0-9._/-]+")
+# The characters of a name in a CODEOWNERS file, as the rule reads it: the
+# login stands in a line as a whole name where none of these is directly in
+# front of it or behind it.
+CODEOWNERS_NAME_CHARACTERS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-/")
+# What starts a mention of a user in a CODEOWNERS file.
+CODEOWNERS_MENTION_MARK = "@"
+# The name characters that a forge can leave out of a mention when they end
+# it: a forge that finds a mention by a pattern ends the name in front of
+# one of these where no other character of a name follows it.
+CODEOWNERS_NAME_END_CHARACTERS = frozenset("./")
+CODEOWNERS_NAME_INNER_CHARACTERS = CODEOWNERS_NAME_CHARACTERS - CODEOWNERS_NAME_END_CHARACTERS
+# What a line of a CODEOWNERS file can hold for the rule to compare it:
+# printable ASCII, a tab and a carriage return.
+CODEOWNERS_LINE_CHARACTERS = frozenset(map(chr, range(0x20, 0x7F))) | {"\t", "\r"}
+# The one character that ends a line of a CODEOWNERS file for the rule, and
+# the carriage return that can stand in front of it.
+CODEOWNERS_LINE_END = "\n"
+CODEOWNERS_CARRIAGE_RETURN = "\r"
+# What starts a comment line of a CODEOWNERS file, as its first character.
+CODEOWNERS_COMMENT_MARK = "#"
+# What can end a line for a reader other than the rule: a carriage return and
+# each other line break character. A line that starts with the comment mark
+# and holds one of them, but for a carriage return at its end, is read as
+# each other line: the part behind it can be a line of its own for a forge.
+CODEOWNERS_OTHER_LINE_ENDS = frozenset("\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029")
+# A byte order mark, which the rule takes off the start of the text.
+CODEOWNERS_BYTE_ORDER_MARK = "\ufeff"
+# What escapes the next character of a line; the rule takes each one out.
+CODEOWNERS_ESCAPE = "\\"
 # What a head still starts with, once `refs/heads/` is gone, when the forge
 # named a ref that is no branch (a pull ref, a tag).
 FULL_REF_PREFIX = "refs/"
@@ -408,7 +475,7 @@ def max_bundle_bytes() -> int:
     refuses -- at a size no error code names and no document advertises. It
     reads the ceiling here rather than restating it.
     """
-    return _positive_int("CREDENTIAL_PROXY_MAX_BUNDLE_BYTES", DEFAULT_MAX_BUNDLE_BYTES)
+    return _positive_int(MAX_BUNDLE_BYTES_ENV, DEFAULT_MAX_BUNDLE_BYTES)
 
 
 # How `VcsBroker._scratch` names a directory, and the one grammar that reads
@@ -798,6 +865,143 @@ def schedule_label_refusal(proposal: Mapping[str, Any]) -> str | None:
     return None
 
 
+def _codeowners_line_names(line: str, key: str) -> bool:
+    """Whether `key` stands in `line` as a whole name: no name character is
+    directly in front of it or behind it. Behind an `@`, a `.` or a `/` that
+    no letter, digit, `_` or `-` follows ends the name too. A plain search,
+    with no pattern."""
+    start = line.find(key)
+    while start != -1:
+        end = start + len(key)
+        front, behind = line[start - 1 : start], line[end : end + 1]
+        if front not in CODEOWNERS_NAME_CHARACTERS:
+            if behind not in CODEOWNERS_NAME_CHARACTERS:
+                return True
+            if (
+                front == CODEOWNERS_MENTION_MARK
+                and behind in CODEOWNERS_NAME_END_CHARACTERS
+                and line[end + 1 : end + 2] not in CODEOWNERS_NAME_INNER_CHARACTERS
+            ):
+                return True
+        start = line.find(key, start + 1)
+    return False
+
+
+def _codeowners_text_refusal(text: str, key: str) -> str | None:
+    """The refusal text for what the lines of one CODEOWNERS file hold, or None.
+
+    `key` is the login as `_login_key` spells it. The lines are read as
+    `unattended_write_codeowners_refusal` says.
+    """
+    if text.startswith(CODEOWNERS_BYTE_ORDER_MARK):
+        text = text[len(CODEOWNERS_BYTE_ORDER_MARK) :]
+    for line in text.split(CODEOWNERS_LINE_END):
+        if line.startswith(CODEOWNERS_COMMENT_MARK) and CODEOWNERS_OTHER_LINE_ENDS.isdisjoint(line.removesuffix(CODEOWNERS_CARRIAGE_RETURN)):
+            continue
+        if not CODEOWNERS_LINE_CHARACTERS.issuperset(line):
+            return UNATTENDED_WRITE_CODEOWNERS_CHARACTER_REFUSAL
+        folded = line.lower()
+        if any(_codeowners_line_names(form, key) for form in (folded.replace(CODEOWNERS_ESCAPE, ""), folded)):
+            return UNATTENDED_WRITE_CODEOWNERS_NAMED_REFUSAL
+    return None
+
+
+def unattended_write_codeowners_refusal(
+    forge: Any, login: Any, read_file: Callable[[str], str | None]
+) -> str | None:
+    """Why a repository takes no unattended write for what its CODEOWNERS files name, or None.
+
+    Row 13 of docs/designs/unattended-write-permit.md: the forge login of the
+    install is no code owner of a repository that takes unattended writes.
+    This is the rule that refuses unattended writes to a repository whose
+    CODEOWNERS names that login.
+
+    `forge` is the forge of the repository. Its class must be exactly one of
+    the adapters of this image (`providers.AVAILABLE`), as
+    `credential_proxy.unattended_write_forge_refusal` asks: a stub of the
+    registry, a subclass and a stand-in are refused. Its `codeowners_paths`
+    are the paths that this reads: a tuple of texts that is not empty. `login`
+    is the login that the install's credential acts as.
+
+    `read_file` reads one path of the repository. It returns the text of the
+    file, decoded as strict UTF-8. It returns None only where it has shown
+    that no file is at the path. It raises for each other answer: no access,
+    a failed clone, a file over its size limit, text that is no UTF-8. It
+    reads the ref from which the forge takes the file for a proposal onto the
+    base of the write; the caller knows that ref.
+
+    How a file is read. One byte order mark at the start of the text is taken
+    off. The text is split into lines at a line feed only. A comment line is
+    a line whose first character is `#`; each other line is read, and so is
+    a `#` line that holds another line break character (a carriage return
+    that is not at its end, a form feed and the like), because the part
+    behind it can be a line of its own for a forge.
+
+    A line names the login where the login stands in it as a whole name,
+    with an `@` in front or with none. For that, the line is put in ASCII
+    lower case, and the login is spelled as `_login_key` spells it (lower
+    case, with a marking such as `[bot]` taken off). A whole name has no name
+    character (a letter, a digit, `.`, `_`, `-`, `/`) directly in front of it
+    or behind it. So `@x`, `x`, `@X`, `@x[bot]` and `@x:random(1)` name the
+    login `x`, and `@x-admin`, `@org/x`, `@x/team` and `@x.dev` do not.
+    Behind an `@`, a `.` or a `/` that no letter, digit, `_` or `-` follows
+    ends the name too: `@x.`, `@x/` and `@x./y` name `x`, because a forge
+    that finds a mention by a pattern ends the name in front of such a
+    character. The line is compared two times: with each backslash taken
+    out, and as it stands, where a backslash is no name character. So
+    `@x\\y` names `x`, and so does a name with a backslash inside it. No
+    pattern runs on the text of a file. Each path of the forge is read, not
+    only the first file that the forge would use. No file at each path
+    passes.
+
+    It refuses where it cannot say: a forge with no paths here, a login
+    outside `[A-Za-z0-9._/-]` (an empty login, an account id in braces), a
+    read that raises, an answer that is no text, and a line that is no
+    comment line and has a character outside printable ASCII, a tab and a
+    carriage return. A forge can fold a letter outside ASCII onto an ASCII
+    letter, and the rule does not know each such fold.
+
+    What it does not read: a team or a group is not compared (`@org/team`,
+    and a group with no `/` where a forge has one), because the file does not
+    name the members; a role (`@@maintainer` on one kind of forge) is not
+    compared; an email is not compared, because the broker has no email of
+    its account. It refuses more, and never less, in three forms: a name
+    behind a `#` later in a line counts; a name in a line with a blank in
+    front of its `#` counts; the local part and the domain of an email count
+    where they are the login.
+
+    Nothing calls this yet. The gate does not read the unattended permit
+    (`credential_proxy.profile_vcs_refusal`), so no credential reaches a write
+    under it; the change that makes the gate read the permit asks this for
+    the repository that the write names, with a reader for that ref.
+    """
+    paths = getattr(forge, "codeowners_paths", None)
+    if (
+        type(forge) not in AVAILABLE
+        or not isinstance(paths, tuple)
+        or not paths
+        or not all(isinstance(path, str) and path for path in paths)
+    ):
+        return UNATTENDED_WRITE_CODEOWNERS_KIND_REFUSAL
+    spelled = _AUTOMATION_MARKING.sub("", login.strip()) if isinstance(login, str) else ""
+    if not _CODEOWNERS_LOGIN.fullmatch(spelled):
+        return UNATTENDED_WRITE_CODEOWNERS_LOGIN_REFUSAL
+    key = _login_key(login)
+    for path in paths:
+        try:
+            text = read_file(path)
+        except Exception:
+            return UNATTENDED_WRITE_CODEOWNERS_UNREAD_REFUSAL.format(path=path)
+        if text is None:
+            continue
+        if not isinstance(text, str):
+            return UNATTENDED_WRITE_CODEOWNERS_UNREAD_REFUSAL.format(path=path)
+        refusal = _codeowners_text_refusal(text, key)
+        if refusal is not None:
+            return refusal.format(path=path)
+    return None
+
+
 def _canonical_branch(value: Any, field: str) -> str:
     """A profile caller's branch name, refused unless it is already the short name.
 
@@ -1073,6 +1277,11 @@ class Binding:
         self.ensure()
         return self.refused_drops(lambda: self.transport().api(method, path, **kwargs))
 
+    def graphql(self, query: str, variables: Mapping[str, Any] | None = None) -> Any:
+        """One request to the forge's GraphQL endpoint, on the credential made current first."""
+        self.ensure()
+        return self.refused_drops(lambda: self.transport().graphql(query, variables))
+
     def whoami(self) -> str:
         """The credential's login, on the credential made current first.
 
@@ -1277,6 +1486,7 @@ class VcsBroker:
                 max_bytes=self._http_max_bytes,
                 whoami_route=forge.whoami_route,
                 whoami_graphql=getattr(forge, "whoami_graphql", ""),
+                graphql_url=getattr(forge, "graphql_url", ""),
                 opener=self._http_opener,
                 outer_deadline=self._request_deadline,
                 ca_file=forge.ca_file,
@@ -1549,8 +1759,12 @@ class VcsBroker:
         an omission. `git bundle create` in a shallow repository succeeds and
         writes a bundle whose boundary revisions name parents the bundle does
         not carry; cloning it fails with "remote did not send all necessary
-        objects". Naming a `branch` is the size control that does work, because
-        it makes the clone single-branch.
+        objects". Naming a `branch` makes the broker's own clone single-branch,
+        which is what the clone ceiling measures. It does not make the bundle
+        smaller: the bundle holds `HEAD` and one branch either way, the named
+        one, else the pinned base, else the remote's default. Nothing in a
+        request brings that history under the bundle ceiling, so
+        `BUNDLE_TOO_LARGE` names the setting that raises it.
 
         With no `branch` named, a repository with a pinned base is checked out
         on that base rather than on the remote's default: the copy is what a
@@ -1619,9 +1833,12 @@ class VcsBroker:
             size = bundle.stat().st_size
             if size > self.max_bundle_bytes:
                 raise WorkspaceError(
-                    f"{bound.repo}'s history is {size} bytes, over the "
-                    f"{self.max_bundle_bytes}-byte ceiling. Name a `branch` to "
-                    "fetch one line of development.",
+                    f"{bound.repo}'s history on {branch} is {size} bytes, over "
+                    f"the {self.max_bundle_bytes}-byte ceiling for a working "
+                    "copy. An admin can raise the ceiling: set "
+                    f"{MAX_BUNDLE_BYTES_ENV} in spec.deployment.env of the "
+                    "PlatformAgent (the chart value "
+                    "platformAgent.deployment.env).",
                     status=413,
                     code="BUNDLE_TOO_LARGE",
                 )
@@ -3920,6 +4137,103 @@ class VcsBroker:
     def label_ensure(self, payload):
         self._refuse_decision_override_labels(payload)
         return self._forge_verb("label-ensure", payload)
+
+    def batch_list(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """One question asked of several repositories: the batch listing.
+
+        `repositories` names them, and `shape` is the one question
+        (`providers.batch_query`): issues updated since a time, open issues
+        carrying a label, the open proposals this install authored, or the
+        head revision. The HTTP layer has held every name to the managed list
+        before this is entered (`batch_repositories`); nothing here widens
+        what it checked, and the answer has one entry for each name asked, in
+        the order asked, and nothing else.
+
+        A forge that declares a size for the shape (`Forge.batch_sizes`)
+        answers with combined requests of at most that many repositories.
+        Any other forge is asked once for each repository. Either way a
+        listing shape answers at most `rows` rows a repository, most recently
+        updated first, and `complete: false` when the forge sent exactly
+        `rows`: it may hold more, and the caller lists that repository with
+        the ordinary paged verb.
+
+        A library verb: no `vcs.py` command runs it. A refusal by a forge
+        fails the whole request, with the calls before it spent.
+        """
+        named = batch_repositories(payload)
+        query = batch_query(payload)
+        shape = query["shape"]
+        # Resolved and checked against what each forge serves before any call.
+        bound = [self._bind({"repository": name}) for name in named]
+        groups: dict[int, list[int]] = {}
+        for index, binding in enumerate(bound):
+            forge = binding.forge
+            if shape in BATCH_ISSUE_SHAPES and not set(ISSUE_VERBS) & set(forge.verbs):
+                raise ForgeUnsupported(
+                    f"{forge.name} has no issue tracker in this install, so `{BATCH_VERB}` cannot "
+                    f"ask it the {shape} shape."
+                )
+            if shape == BATCH_ISSUES_LABELLED:
+                forge.refuse_labels("issue-list", {"labels": [query["label"]]})
+            groups.setdefault(id(forge), []).append(index)
+        answers: list[dict[str, Any]] = [{} for _ in named]
+        for members in groups.values():
+            first = bound[members[0]]
+            asked = dict(query)
+            viewer = ""
+            if shape == BATCH_PROPOSALS_OPEN:
+                # One lookup a forge, on the first repository's credential.
+                viewer = self._viewer(first)
+                if not viewer:
+                    raise IdentityUnknown(first.forge.name)
+                asked["author"] = viewer
+            sizes = getattr(first.forge, "batch_sizes", None) or {}
+            size = sizes.get(shape) if isinstance(sizes, Mapping) else None
+            if isinstance(size, int) and not isinstance(size, bool) and size > 0:
+                for start in range(0, len(members), size):
+                    chunk = members[start : start + size]
+                    lead = bound[chunk[0]]
+                    found = lead.forge.batch_list(lead.graphql, [bound[index].repo for index in chunk], asked)
+                    for index in chunk:
+                        answers[index] = self._batch_entry(shape, (found or {}).get(bound[index].repo), viewer)
+            else:
+                for index in members:
+                    binding = bound[index]
+                    answers[index] = self._batch_entry(
+                        shape, binding.forge.batch_rows(binding.api, binding.repo, asked), viewer
+                    )
+        return {
+            "shape": shape,
+            "repositories": [
+                {"repository": name, "forge": binding.forge.name, "repo": binding.repo, **answer}
+                for name, binding, answer in zip(named, bound, answers)
+            ],
+        }
+
+    @staticmethod
+    def _batch_entry(shape: str, answer: Any, viewer: str) -> dict[str, Any]:
+        """One repository's part of a batch answer, cut to the fields the verb promises.
+
+        A forge's answer that is not the promised shape is a fault, not an
+        empty repository. A `proposals-open` row is kept only when its author
+        is `viewer`.
+        """
+        if not isinstance(answer, dict):
+            raise WorkspaceError(
+                "the forge's answer left out a repository the request named",
+                status=502,
+                code="FORGE_CALL_FAILED",
+            )
+        if shape == BATCH_HEAD_REVISION:
+            return {"revision": str(answer.get("revision") or "")}
+        key = BATCH_ROWS_KEY[shape]
+        rows = [row for row in (answer.get(key) or []) if isinstance(row, dict)]
+        if shape == BATCH_PROPOSALS_OPEN:
+            rows = [row for row in rows if _login_key(str(row.get("author") or "")) == _login_key(viewer)]
+        return {
+            key: [{field: row.get(field) for field in BATCH_ROW_FIELDS[key]} for row in rows],
+            "complete": answer.get("complete") is True,
+        }
 
     def identity(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Who this credential is on this forge, and whether a login may write.
@@ -6467,6 +6781,19 @@ def write_mode_detail(raw: str) -> str:
 # accident of one forge.
 UNGATED_VERBS = frozenset({"capabilities"})
 
+# The batch listing names several repositories, in this field in place of
+# `repository`. The HTTP layer holds every one of them to the check a
+# single-repository read passes, before the verb is entered.
+BATCH_REPOSITORIES_FIELD = "repositories"
+
+
+def batch_repositories(payload: Mapping[str, Any]) -> list[str]:
+    """The repositories a batch listing names, or a refusal when it names none."""
+    named = payload.get(BATCH_REPOSITORIES_FIELD)
+    if not isinstance(named, list) or not named or not all(isinstance(name, str) and name.strip() for name in named):
+        raise WorkspaceError(f"{BATCH_REPOSITORIES_FIELD} must be a non-empty list of repository names")
+    return list(named)
+
 # The verbs that serve a repository of any role and choose the credential by
 # that role themselves. The HTTP layer still resolves the repository, so the
 # host allowlist holds, but does not ask the managed list. `snapshot` presents
@@ -6511,6 +6838,7 @@ VCS_VERBS = frozenset(
         "proposal-practice-label",
         "proposal-classify-risk",
         "proposal-risk-label",
+        BATCH_VERB,
     }
 )
 
@@ -6553,6 +6881,7 @@ def route_table(broker: VcsBroker) -> dict[str, Callable[[dict], dict]]:
         "proposal-practice-label": broker.proposal_practice_label,
         "proposal-classify-risk": broker.proposal_classify_risk,
         "proposal-risk-label": broker.proposal_risk_label,
+        BATCH_VERB: broker.batch_list,
     }
 
 
@@ -6570,6 +6899,8 @@ __all__ = [
     "ROLE_SELECTED_VERBS",
     "ROLE_UNREGISTERED",
     "UNGATED_VERBS",
+    "BATCH_REPOSITORIES_FIELD",
+    "batch_repositories",
     "PROPOSE_VERBS",
     "PROPOSAL_DRAFT_ENV",
     "WRITE_MODE_ENV",

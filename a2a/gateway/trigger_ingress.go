@@ -679,7 +679,10 @@ func (g *Gateway) publishTriggerRun(ctx context.Context, rec *SessionRecord, s l
 	if err := g.reg.IndexTask(ctx, taskID, rec.Key); err != nil {
 		g.log.Error("trigger task index write failed", "taskId", taskID, "err", err)
 	}
-	if _, err := g.client.PublishSeq(ctx, lib.TaskSubmitSubject(route.Profile, string(tier), lib.SubmitKindTop, taskID), env, lib.WithResend()); err != nil {
+	pubCtx, submitSpan := startSubmitSpan(ctx, env, route.Profile, string(tier), lib.SubmitKindTop)
+	_, err = g.client.PublishSeq(pubCtx, lib.TaskSubmitSubject(route.Profile, string(tier), lib.SubmitKindTop, taskID), env, lib.WithResend())
+	endSubmitSpan(submitSpan, err)
+	if err != nil {
 		g.log.Error("trigger task publish failed", "trigger", s.Trigger.Name, "taskId", taskID, "err", err)
 		g.mu.Lock()
 		delete(g.taskSessions, taskID)
@@ -1035,7 +1038,7 @@ func (g *Gateway) mintTriggerGrant(ctx context.Context, taskID string, e capabil
 	if g.triggerMint != nil {
 		return g.triggerMint(ctx, taskID, e)
 	}
-	return capability.NewMinter(g.client.JetStream()).Mint(ctx, taskID, e)
+	return g.capMinter().Mint(ctx, taskID, e)
 }
 
 // setTriggerPending records key's mint attempt.
