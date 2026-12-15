@@ -152,12 +152,15 @@ func TestARunWithNoClusterInScopeIsFailedForThat(t *testing.T) {
 		tweak func(*SessionRecord)
 		want  string
 	}{
-		"no cluster in scope":                  {want: scheduledCauseNoClusterInScope},
-		"no cluster in scope, a narrower run":  {tweak: narrowRunScope, want: scheduledCauseNoClusterInScope},
-		"a member holds a cluster":             {doc: scopeDoc{memberCluster: []string{"us-east1", "prod"}}, want: scheduledCauseNoStoredReport},
-		"the scope edited since the listing":   {doc: scopeDoc{staleHash: true}, want: scheduledCauseNoStoredReport},
-		"the listing two days old":             {doc: scopeDoc{resolvedAgo: 48 * time.Hour}, want: scheduledCauseNoStoredReport},
-		"a folder's member that can't be read": {scope: folderScopeTest, doc: scopeDoc{memberOutcome: "denied"}, want: scheduledCauseNoStoredReport},
+		"no cluster in scope":                 {want: scheduledCauseNoClusterInScope},
+		"no cluster in scope, a narrower run": {tweak: narrowRunScope, want: scheduledCauseNoClusterInScope},
+		"a member holds a cluster":            {doc: scopeDoc{memberCluster: []string{"us-east1", "prod"}}, want: scheduledCauseNoStoredReport},
+		// The run's page, narrowed to one cluster outside the listing, lists
+		// nothing; the scope still holds a cluster.
+		"a member holds a cluster, a narrower run": {doc: scopeDoc{memberCluster: []string{"us-east1", "prod"}}, tweak: narrowRunScope, want: scheduledCauseNoStoredReport},
+		"the scope edited since the listing":       {doc: scopeDoc{staleHash: true}, want: scheduledCauseNoStoredReport},
+		"the listing two days old":                 {doc: scopeDoc{resolvedAgo: 48 * time.Hour}, want: scheduledCauseNoStoredReport},
+		"a folder's member that can't be read":     {scope: folderScopeTest, doc: scopeDoc{memberOutcome: "denied"}, want: scheduledCauseNoStoredReport},
 		// Every project listed and empty, but a selector's members may be
 		// missing without a trace: a folder left out whole for the cap, or a
 		// source denied beside one that answered.
