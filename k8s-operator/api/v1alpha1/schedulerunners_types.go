@@ -52,8 +52,9 @@ type ScheduleRunnersSpec struct {
 // +kubebuilder:validation:XValidation:rule="self.metadata.name == 'kube-agents-schedule-runners'",message="a ScheduleRunners object is named kube-agents-schedule-runners"
 
 // ScheduleRunners is the AgentSchedule creator admission policy's param in
-// one namespace: the identities that may set a creator's schedule's run-now
-// there. The operator owns it; it has no status.
+// one namespace: the identity that may run a creator's schedule now, stamp a
+// creator on create, or change a creator's schedule's spec with its creator
+// kept, there. The operator owns it; it has no status.
 type ScheduleRunners struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
