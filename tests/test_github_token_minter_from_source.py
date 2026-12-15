@@ -361,10 +361,21 @@ class GithubTokenMinterFromSourceTest(unittest.TestCase):
         self._assert_caught("MINTY_MIN_GO_VERSION=1.27.5", "MINTY_MIN_GO_VERSION=1.9.10", "below 1.27.5")
 
     def test_a_builder_tag_that_names_a_go_below_the_floor_is_caught(self) -> None:
-        pinned = re.search(r"ARG GOLANG_VERSION=(\d+\.\d+\.\d+)", self.dockerfile).group(1)
-        major, minor, patch = _GO_FLOOR
-        self.assertGreater(patch, 0)
-        self._assert_caught(f"ARG GOLANG_VERSION={pinned}-", f"ARG GOLANG_VERSION={major}.{minor}.{patch - 1}-", "a Go below")
+        # The full line of the pin, whatever its form: a later pin can name a minor version only, or have no suffix.
+        pins = re.findall(rf"^ARG {_GOLANG_VERSION_ARG}=\S+$", self.dockerfile, re.MULTILINE)
+        self.assertEqual(len(pins), 1, pins)
+        digest = "@sha256:" + "a" * 64
+        # Patch tags of a Go below each floor that this file can have.
+        for tag in ("1.26.12-alpine", "1.26.12", "1.9.10-alpine", "1.26.12-alpine" + digest, "1.26.12" + digest):
+            with self.subTest(tag=tag):
+                found = self._problems(self.dockerfile.replace(pins[0], f"ARG {_GOLANG_VERSION_ARG}={tag}"))
+                self.assertTrue(any(f"defaults to {tag}, a Go below" in problem for problem in found), found)
+        # Tags that no default can be, so a later bump of the default leaves each a change.
+        for tag in ("1.99.0-alpine", "1.99-alpine", "1.99.0", "1.99-alpine" + digest):
+            with self.subTest(tag=tag):
+                changed = self.dockerfile.replace(pins[0], f"ARG {_GOLANG_VERSION_ARG}={tag}")
+                self.assertNotEqual(changed, self.dockerfile)
+                self.assertFalse([problem for problem in self._problems(changed) if "a Go below" in problem])
 
     def test_notices_from_another_command_or_with_a_network_are_caught(self) -> None:
         self._assert_caught("RUN GOPROXY=off GOARCH=", "RUN GOARCH=", "the notices RUN does not have")
