@@ -172,3 +172,36 @@ func TestAChildsResultReachesTheParentsInScrubbed(t *testing.T) {
 		t.Fatalf("parent read %q, want the token masked", got.Text)
 	}
 }
+
+func TestASessionParentsWakeCarriesTheChildsResultScrubbed(t *testing.T) {
+	t.Parallel()
+	r, spawn := startRigWithSpawner(t)
+	_, _, child := delegated(t, r, spawn, "discord:g1/t-wake-scrub", "")
+	completeTask(t, r.execFor(t, child, targetPlatform), "the deploy log shows "+childTestToken)
+	waitFor(t, "wake spawn", func() bool { return len(spawn.calls()) == 2 })
+	wake := r.awaitTask(t, spawn.calls()[1].Session)
+	got := envText(t, wake)
+	if strings.Contains(got, childTestToken) || !strings.Contains(got, answerscrub.Redacted) {
+		t.Fatalf("wake text = %q, want the token masked", got)
+	}
+	if !loggedContaining(r, "child result scrubbed at the gateway", child.TaskID)() {
+		t.Fatalf("no scrub warning naming the child:\n%s", r.logs.String())
+	}
+}
+
+func TestAWakePieceTheWindowCutEndsInTheTruncatedNote(t *testing.T) {
+	var b strings.Builder
+	for b.Len() < 8<<10 {
+		b.WriteString("token: " + childTestJWT + "\n")
+	}
+	for b.Len() < lib.DelegateTextCap+childResultScrubMargin+4096 {
+		b.WriteString("pod restarted\n")
+	}
+	result, _, _, scrubbed := wakeChildTexts(b.String(), "", nil)
+	if !scrubbed || !strings.HasSuffix(result, wakeTruncatedNote) || strings.Contains(result, "eyJhbGci") {
+		t.Fatalf("len %d, scrubbed %v, note %v", len(result), scrubbed, strings.HasSuffix(result, wakeTruncatedNote))
+	}
+	if plain, _, _, s := wakeChildTexts("fleet is green", "", []string{"first answer"}); s || plain != "fleet is green" {
+		t.Fatalf("plain = %q (scrubbed %v)", plain, s)
+	}
+}

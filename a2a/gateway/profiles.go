@@ -1156,6 +1156,36 @@ func childResultTextWith(text string, scrub func(string) string) (string, bool) 
 	return out, scrubbed
 }
 
+// wakeChildTexts is a child's result, reason and earlier turns' answers as a
+// session parent's wake carries them, and whether any changed: each scrubbed
+// as childResultTextWith scrubs a child's result, over lib.DelegateTextCap,
+// the most of it a wake can carry, plus childResultScrubMargin. A piece the
+// window cut loses the window's last childResultScrubMargin bytes and ends in
+// wakeTruncatedNote; fenceWakeBody cuts the rest to the wake's own budget.
+func wakeChildTexts(result, reason string, turns []string) (string, string, []string, bool) {
+	scrubbed := false
+	piece := func(text string) string {
+		window := truncateBytes(text, lib.DelegateTextCap+childResultScrubMargin)
+		out := answerscrub.ScrubInline(window)
+		if out != window {
+			scrubbed = true
+		}
+		if len(window) < len(text) {
+			out = truncateBytes(out, max(0, len(out)-childResultScrubMargin)) + wakeTruncatedNote
+		}
+		return out
+	}
+	result, reason = piece(result), piece(reason)
+	if len(turns) > 0 {
+		out := make([]string, len(turns))
+		for i, t := range turns {
+			out[i] = piece(t)
+		}
+		turns = out
+	}
+	return result, reason, turns, scrubbed
+}
+
 // truncateBytes cuts s to at most n bytes without splitting a UTF-8 rune.
 func truncateBytes(s string, n int) string {
 	if len(s) <= n {
