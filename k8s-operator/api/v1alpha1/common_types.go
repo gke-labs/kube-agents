@@ -3317,6 +3317,11 @@ type AgentStatus struct {
 	// +optional
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 
+	// HermesCron is what the operator last observed of the agent image's
+	// Hermes cron (spec.schedules.hermesCron, #5625).
+	// +optional
+	HermesCron *HermesCronStatus `json:"hermesCron,omitempty"`
+
 	// EffectiveSizingTier is the sizing tier the operator last rendered the
 	// credential proxy, the agent-api-auth sidecar and the shell container at:
 	// "small", "medium" or "fleet". Under spec.deployment.sizingProfile "auto"
@@ -4467,4 +4472,23 @@ type SessionWorkerSpec struct {
 	// +kubebuilder:validation:Enum=core-agent;claude-code
 	// +optional
 	Type string `json:"type,omitempty"`
+}
+
+
+// HermesCronStatus is the agent image's Hermes cron, as the operator last saw it.
+type HermesCronStatus struct {
+	// LastImage is the last platform agent image this agent ran that carries
+	// Hermes cron. The release that removes Hermes cron holds the agent on it
+	// while jobs still run there.
+	// +optional
+	LastImage string `json:"lastImage,omitempty"`
+
+	// OffSinceGeneration is the generation at which spec.schedules.hermesCron
+	// Off took effect, cleared when it is On or removed.
+	// +optional
+	OffSinceGeneration int64 `json:"offSinceGeneration,omitempty"`
+
+	// Yielded is how many Hermes cron jobs yield to a built-in AgentSchedule.
+	// +optional
+	Yielded int32 `json:"yielded,omitempty"`
 }

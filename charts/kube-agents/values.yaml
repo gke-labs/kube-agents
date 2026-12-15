@@ -2341,6 +2341,16 @@ platformAgent:
   #         slack: C0123ABCD
   #         googleChat: spaces/AAAAexample
   #
+  # hermesCron: Off turns the agent image's Hermes cron off job by job: each
+  # job a live built-in AgentSchedule replaces yields to it, and every other
+  # job, a person's own included, keeps running on Hermes cron. It is refused
+  # until this release replaces the roster and the install runs the
+  # replacements; the PlatformAgent's HermesCron condition says what is
+  # missing. On (or unset, the default) leaves Hermes cron as it is.
+  #
+  #   schedules:
+  #     hermesCron: Off
+  #
   # Reference: docs/site/src/content/docs/concepts/autonomous-watchdogs.md,
   # "Disabling a watchdog", and
   # docs/site/src/content/docs/operator/platformagent-crd.md, "A schedule's

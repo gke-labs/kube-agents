@@ -6247,6 +6247,7 @@ func buildBaseContainers(agent *agentv1alpha1.PlatformAgent, image string, envVa
 	// the container that opens the connection has no reason to see the Secret mount
 	// the init container read from.
 	volumeMounts = append(volumeMounts, buildShellSandboxClientKeyMount())
+	volumeMounts = append(volumeMounts, hermesCronMounts(agent)...)
 	if a2aHomeChannelProjected(agent) {
 		volumeMounts = append(volumeMounts, homeChannelProjectionMount(agentChatHomeDir))
 	}
@@ -6373,6 +6374,9 @@ func buildBaseContainers(agent *agentv1alpha1.PlatformAgent, image string, envVa
 	// had and nothing in the Deployment to show why. Collapse here, once, at the only
 	// point every append has already run, rather than at each of them; last-wins is the
 	// semantics they were all written for, so this changes no rendered value.
+	// The agent image's Hermes cron off-switch, only while Off is in effect
+	// (platformagent_hermes_cron.go).
+	gatewayEnvVars = append(gatewayEnvVars, hermesCronEnv(agent)...)
 	gatewayEnvVars = lastWinsEnv(gatewayEnvVars)
 
 	containers := []corev1.Container{
@@ -6804,6 +6808,8 @@ func buildDefaultVolumes(agent *agentv1alpha1.PlatformAgent) []corev1.Volume {
 			},
 		})
 	}
+	// The Hermes cron yield list, only while Off is in effect.
+	vols = append(vols, hermesCronVolumes(agent)...)
 	return vols
 }
 

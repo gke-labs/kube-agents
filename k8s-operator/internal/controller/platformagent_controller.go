@@ -1659,6 +1659,12 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// builder sees metadata-discovered custom universes even when
 	// spec.harness.universeDomain is omitted, while keeping instance.Status
 	// untouched for updateStatusReady / updateStatusDegraded.
+	// The agent image's Hermes cron off-switch, before the render copy: the
+	// agent container's builder reads what it records
+	// (platformagent_hermes_cron.go).
+	if err := r.reconcileHermesCron(ctx, instance, resolveAgentImage(instance.Spec.Deployment, defaultPlatformAgentImage())); err != nil {
+		return ctrl.Result{}, err
+	}
 	renderAgent := instance.DeepCopy()
 	renderAgent.Status.ResolvedUniverseDomain, renderAgent.Status.UniverseDomainSource = r.resolvedUniverseDomainPair(ctx, instance)
 	// The session cap, fitted to the TASKS stream's live width
