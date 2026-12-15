@@ -197,8 +197,9 @@ type ScheduledReport struct {
 	// schedule's run (TaskRef.ScheduledRun) carries its creator, the
 	// pseudonymous requester its turn ran as, and the creator's tier, both
 	// as pinned on its entry at mint. Empty on a record from before the
-	// fields, which a reader treats as creator-unknown and never shows wider
-	// than a built-in run's. A gateway from before the fields ignores them.
+	// fields, which the console's report read shows to no one: without its
+	// origin it can't be told from a user schedule's. A gateway from before
+	// the fields ignores them.
 	Origin  string         `json:"origin,omitempty"`
 	Creator *TaskRequester `json:"creator,omitempty"`
 	Tier    string         `json:"tier,omitempty"`

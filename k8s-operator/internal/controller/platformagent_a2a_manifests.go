@@ -2688,9 +2688,10 @@ func a2aAgentJetStreamGrants() []string {
 //   - KV_SCHEDULED_REPORTS, a schedule trigger's finished runs
 //     (a2a/gateway/scheduled_reports.go): STREAM.INFO to bind it and
 //     DIRECT.GET for the run's record, read back before each write so a
-//     redelivered terminal never posts twice. No consumer verb: the gateway
-//     lists no keys. Create and Update are publishes on
-//     $KV.SCHEDULED_REPORTS.>.
+//     redelivered terminal never posts twice; and the watcher's
+//     CONSUMER.CREATE and CONSUMER.DELETE for the console's #scheduled read
+//     (a2a/gateway/console_reports.go), which lists the keys by their
+//     headers. Create and Update are publishes on $KV.SCHEDULED_REPORTS.>.
 //
 //   - KV_SCHEDULE_THREADS, each schedule's home-channel thread for a UTC
 //     day (a2a/gateway/schedule_threads.go): the same two verbs, STREAM.INFO
@@ -2712,7 +2713,9 @@ func a2aAgentJetStreamGrants() []string {
 //   - KV_EVENT_REPORTS, an event trigger's finished runs
 //     (a2a/gateway/event_reports.go): the same two verbs, STREAM.INFO to
 //     bind it and DIRECT.GET for the read-back of a create that met an
-//     existing key. Its creates are publishes on $KV.EVENT_REPORTS.>.
+//     existing key and the console's page, and the watcher's
+//     CONSUMER.CREATE and CONSUMER.DELETE for the console's #alerts read.
+//     Its creates are publishes on $KV.EVENT_REPORTS.>.
 //
 // Reads go through DIRECT.GET and not STREAM.MSG.GET because every stream the
 // provision script creates has allow_direct set: the script says
@@ -2823,6 +2826,8 @@ func a2aGatewayJetStreamGrants() []string {
 		"$JS.API.CONSUMER.DELETE." + kvPeople + ".*",
 		"$JS.API.STREAM.INFO." + kvScheduledReports,
 		"$JS.API.DIRECT.GET." + kvScheduledReports + ".>",
+		"$JS.API.CONSUMER.CREATE." + kvScheduledReports + ".>",
+		"$JS.API.CONSUMER.DELETE." + kvScheduledReports + ".*",
 		"$JS.API.STREAM.INFO." + kvScheduleThreads,
 		"$JS.API.DIRECT.GET." + kvScheduleThreads + ".>",
 		"$JS.API.STREAM.INFO." + kvNotifyThreads,
@@ -2831,6 +2836,8 @@ func a2aGatewayJetStreamGrants() []string {
 		"$JS.API.DIRECT.GET." + kvScheduleProposals + ".>",
 		"$JS.API.STREAM.INFO." + kvEventReports,
 		"$JS.API.DIRECT.GET." + kvEventReports + ".>",
+		"$JS.API.CONSUMER.CREATE." + kvEventReports + ".>",
+		"$JS.API.CONSUMER.DELETE." + kvEventReports + ".*",
 	}
 }
 
