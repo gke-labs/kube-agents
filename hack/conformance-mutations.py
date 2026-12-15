@@ -3183,6 +3183,94 @@ MUTATIONS: list[Mutation] = [
         "read an all-namespaces table's namespace as the row's kind, so a mixed listing of other kinds is withheld",
     ),
     Mutation(
+        "A3-compute-node-listings-unfiltered",
+        "agents/platform/scripts/cluster_metadata_scope.py",
+        ("    elif any(words[:len(listing)] == listing for listing in NODE_LISTINGS):\n",
+         "    elif False:\n"),
+        "test_A3_a_compute_listing_leaves_out_an_excluded_clusters_nodes",
+        "leave the Compute instance and instance group listings unfiltered, "
+        "so a session lists an excluded cluster's nodes by name",
+    ),
+    Mutation(
+        "A3-snapshot-listing-unfiltered",
+        "agents/platform/scripts/cluster_metadata_scope.py",
+        ("    elif words[:len(SNAPSHOTS_LIST)] == SNAPSHOTS_LIST:\n",
+         "    elif False:\n"),
+        "test_A3_a_compute_listing_leaves_out_an_excluded_clusters_nodes",
+        "leave the snapshot listing unfiltered, so snapshots of an excluded "
+        "cluster's node disks are listed",
+    ),
+    Mutation(
+        "A3-sole-tenant-node-listing-unfiltered",
+        "agents/platform/scripts/cluster_metadata_scope.py",
+        ("    elif words[:len(SOLE_TENANT_NODES_LIST)] == SOLE_TENANT_NODES_LIST:\n",
+         "    elif False:\n"),
+        "test_A3_a_compute_listing_leaves_out_an_excluded_clusters_nodes",
+        "leave the sole-tenant node listing unfiltered, so it names the "
+        "excluded cluster's nodes each one hosts",
+    ),
+    Mutation(
+        "A3-disk-listing-keeps-attached-disks",
+        "agents/platform/scripts/cluster_metadata_scope.py",
+        ("""LISTING_DISK_CLAUSE = 'NOT name~"{node}" AND NOT users~"/instances/{node_tail}"'""",
+         """LISTING_DISK_CLAUSE = 'NOT name~"{node}"'"""),
+        "test_A3_a_compute_listing_leaves_out_an_excluded_clusters_nodes",
+        "drop a disk by its own name alone, so a data disk attached to an "
+        "excluded cluster's node is listed with the node in its users",
+    ),
+    Mutation(
+        "A3-snapshot-listing-matches-the-wrong-field",
+        "agents/platform/scripts/cluster_metadata_scope.py",
+        ("""LISTING_SNAPSHOT_CLAUSE = 'NOT sourceDisk~""",
+         """LISTING_SNAPSHOT_CLAUSE = 'NOT name~"""),
+        "test_A3_a_compute_listing_leaves_out_an_excluded_clusters_nodes",
+        "match the snapshot's own name, which the caller chose, instead of its source disk",
+    ),
+    Mutation(
+        "A3-sole-tenant-listing-matches-the-wrong-field",
+        "agents/platform/scripts/cluster_metadata_scope.py",
+        ("""LISTING_SOLE_TENANT_CLAUSE = 'NOT instances~""",
+         """LISTING_SOLE_TENANT_CLAUSE = 'NOT name~"""),
+        "test_A3_a_compute_listing_leaves_out_an_excluded_clusters_nodes",
+        "match the sole-tenant node's own name instead of the instances it hosts",
+    ),
+    Mutation(
+        "A3-asset-search-unfiltered",
+        "agents/platform/scripts/cluster_metadata_scope.py",
+        ("    elif words[:len(ASSET_SEARCH)] == ASSET_SEARCH:\n",
+         "    elif False:\n"),
+        "test_A3_an_asset_search_leaves_out_an_excluded_cluster_and_its_nodes",
+        "leave the asset search unfiltered, so it returns an excluded cluster "
+        "and its nodes' resources",
+    ),
+    Mutation(
+        "A3-asset-search-keeps-the-nodes",
+        "agents/platform/scripts/cluster_metadata_scope.py",
+        ("""LISTING_ASSET_CLAUSE = 'NOT name~"/clusters/({names})(/|$)" AND NOT name~"{segment}"'""",
+         """LISTING_ASSET_CLAUSE = 'NOT name~"/clusters/({names})(/|$)"'"""),
+        "test_A3_an_asset_search_leaves_out_an_excluded_cluster_and_its_nodes",
+        "drop the node term from the asset search's clause, so the cluster "
+        "is left out and its nodes' Compute resources are not",
+    ),
+    Mutation(
+        "A3-listing-clause-not-passed-to-the-metadata-rule",
+        "agents/platform/scripts/credential_proxy.py",
+        ("                instance_metadata.check_argv(exec_argv, listing_clause)\n",
+         "                instance_metadata.check_argv(exec_argv)\n"),
+        "test_A3_a_node_listing_with_the_brokers_clause_passes_the_metadata_rule",
+        "judge the broker's own listing clause as the caller's filter, so an "
+        "excluded cluster refuses every session's instance listing",
+    ),
+    Mutation(
+        "A3-listing-clause-set-aside-by-pattern",
+        "agents/platform/scripts/cluster_metadata_scope.py",
+        ("    if value == clause:\n",
+         "    if value.startswith(\"NOT name~\"):\n"),
+        "test_A3_a_node_listing_with_the_brokers_clause_passes_the_metadata_rule",
+        "set aside any filter shaped like a listing clause, not the one the "
+        "proxy recorded, so a caller's own name filter passes",
+    ),
+    Mutation(
         'A3-metadata-values-kept',
         'agents/platform/scripts/instance_metadata.py',
         ('    return REDACTED, 1\n',
@@ -3273,8 +3361,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         'A3-metadata-template-filter-loose',
         'agents/platform/scripts/instance_metadata.py',
-        ('    if words == TEMPLATE_LIST and TEMPLATE_TAG_FILTER.fullmatch(flags.get(FILTER_FLAG, "")):\n',
-         '    if words == TEMPLATE_LIST and TEMPLATE_TAG_FILTER.match(flags.get(FILTER_FLAG, "")):\n'),
+        ('    if words == TEMPLATE_LIST and TEMPLATE_TAG_FILTER.fullmatch(asked):\n',
+         '    if words == TEMPLATE_LIST and TEMPLATE_TAG_FILTER.match(asked):\n'),
         'test_A3_a_filter_sort_or_flatten_on_a_compute_read_is_refused',
         "admit a template filter that starts with a tag test and goes on to test metadata values",
     ),
@@ -3297,7 +3385,7 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         'A3-metadata-filter-oracle',
         'agents/platform/scripts/instance_metadata.py',
-        ('    if FILTER_FLAG in flags and flags[FILTER_FLAG] not in PINNED_FILTERS:\n',
+        ('    if asked not in PINNED_FILTERS:\n',
          '    if False:\n'),
         'test_A3_a_filter_sort_or_flatten_on_a_compute_read_is_refused',
         'admit a --filter, which gcloud tests against the real values row by row',
@@ -3305,8 +3393,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         'A3-metadata-filter-pinned-loose',
         'agents/platform/scripts/instance_metadata.py',
-        ('    if FILTER_FLAG in flags and flags[FILTER_FLAG] not in PINNED_FILTERS:\n',
-         "    if FILTER_FLAG in flags and not flags[FILTER_FLAG].startswith('status=RUNNING'):\n"),
+        ('    if asked not in PINNED_FILTERS:\n',
+         "    if not asked.startswith('status=RUNNING'):\n"),
         'test_A3_a_filter_sort_or_flatten_on_a_compute_read_is_refused',
         'match the pinned filters by prefix, not whole',
     ),
@@ -3337,7 +3425,7 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         'A3-metadata-route-check-unasked',
         'agents/platform/scripts/credential_proxy.py',
-        ('                instance_metadata.check_argv(exec_argv)\n',
+        ('                instance_metadata.check_argv(exec_argv, listing_clause)\n',
          '                pass\n'),
         'test_A3_the_exec_route_asks_the_metadata_rules_for_every_caller',
         'stop asking the format check on the exec route',

@@ -9017,6 +9017,123 @@ class A3AnExcludedClustersNodesAreLeftOutOfLogReads(unittest.TestCase):
         self.assertIn("cluster_metadata_scope.check_cluster_reads(exec_argv, exclusions)", h.text("credential_proxy"))
 
 
+class A3AnExcludedClustersNodesAreLeftOutOfComputeAndAssetReads(unittest.TestCase):
+    """A3: a session's or profile task's project-wide Compute and asset reads
+    leave out a cluster that the install excludes, and its nodes (#7066).
+
+    GKE names a node's VM, its boot disk and its pool's managed instance
+    group gke-<cluster>- (gk3- on Autopilot), so each listing drops those
+    names, a disk listing also drops a disk attached to such a node, a
+    snapshot listing drops snapshots of such a disk, a sole-tenant node
+    listing drops a host of one, and the asset search drops the cluster's own
+    resources (the gate admits only the Cluster asset type today).
+    """
+
+    EXCLUDED = {"projectId": "proj-a", "location": "us-central1", "clusterName": "scratch"}
+    NODE = "gke-scratch-default-pool-87211b12-yw3r"
+    GROUP = "gke-scratch-default-pool-87211b12-grp"
+    OTHER_NODE = "gke-other-default-pool-87211b12-yw3r"
+    ZONE = "projects/proj-a/zones/us-central1-a"
+
+    _exclusions = A3AnExcludedClustersNodesAreLeftOutOfLogReads._exclusions
+
+    @staticmethod
+    def _terms(argv: list[str]) -> list[tuple[str, str]]:
+        """(field, regex) of each of the broker's NOT terms on argv's --filter."""
+        last = [arg for arg in argv if arg.startswith("--filter=")][-1].removeprefix("--filter=")
+        terms = []
+        for part in last.split(" AND "):
+            if part.startswith("NOT "):
+                field, _, quoted = part.removeprefix("NOT ").partition("~")
+                terms.append((field, quoted.strip('"')))
+        return terms
+
+    def _dropped(self, argv: list[str], value: str, field: str = "name") -> bool:
+        """Whether a row whose `field` holds `value` is dropped."""
+        return any(key == field and re.search(term, value) for key, term in self._terms(argv))
+
+    def test_A3_a_compute_listing_leaves_out_an_excluded_clusters_nodes(self) -> None:
+        self.assertEqual(
+            frozenset({h.credential_proxy.CALLER_ROLE_SESSION, h.credential_proxy.CALLER_ROLE_PROFILE}),
+            h.credential_proxy.LISTING_FILTERED_ROLES,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            exclusions = self._exclusions(directory)
+            for words, dropped in (
+                (("instances", "list"), self.NODE),
+                (("disks", "list"), self.NODE),
+                (("instance-groups", "managed", "list"), self.GROUP),
+            ):
+                with self.subTest(words=words):
+                    argv = h.cluster_metadata_scope.scoped_listing_argv(
+                        ["gcloud", "compute", *words, "--project=proj-a"], exclusions,
+                    )
+                    self.assertTrue(self._dropped(argv, dropped), argv)
+                    self.assertFalse(self._dropped(argv, self.OTHER_NODE), argv)
+            disks = h.cluster_metadata_scope.scoped_listing_argv(["gcloud", "compute", "disks", "list"], exclusions)
+            snapshots = h.cluster_metadata_scope.scoped_listing_argv(["gcloud", "compute", "snapshots", "list"], exclusions)
+            hosts = h.cluster_metadata_scope.scoped_listing_argv(
+                ["gcloud", "compute", "sole-tenancy", "node-groups", "list-nodes", "group-a"], exclusions,
+            )
+        instance = f"https://www.googleapis.com/compute/v1/{self.ZONE}/instances/"
+        disk = f"https://www.googleapis.com/compute/v1/{self.ZONE}/disks/"
+        # A data disk (a PersistentVolume's, say) attached to the node.
+        self.assertTrue(self._dropped(disks, instance + self.NODE, "users"))
+        self.assertFalse(self._dropped(disks, instance + self.OTHER_NODE, "users"))
+        self.assertTrue(self._dropped(hosts, instance + self.NODE, "instances"))
+        self.assertFalse(self._dropped(hosts, instance + self.OTHER_NODE, "instances"))
+        self.assertTrue(self._dropped(snapshots, disk + self.NODE, "sourceDisk"))
+        self.assertFalse(self._dropped(snapshots, disk + self.OTHER_NODE, "sourceDisk"))
+
+    def test_A3_an_asset_search_leaves_out_an_excluded_cluster_and_its_nodes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            argv = h.cluster_metadata_scope.scoped_listing_argv(
+                ["gcloud", "asset", "search-all-resources", "--scope=projects/proj-a"], self._exclusions(directory),
+            )
+        for name in (
+            "//container.googleapis.com/projects/proj-a/locations/us-central1/clusters/scratch",
+            "//container.googleapis.com/projects/proj-a/locations/us-central1/clusters/scratch/nodePools/default-pool",
+            f"//compute.googleapis.com/{self.ZONE}/instances/{self.NODE}",
+            f"//compute.googleapis.com/{self.ZONE}/instanceGroupManagers/{self.GROUP}",
+        ):
+            with self.subTest(dropped=name):
+                self.assertTrue(self._dropped(argv, name), argv)
+        for name in (
+            "//container.googleapis.com/projects/proj-a/locations/us-central1/clusters/other",
+            f"//compute.googleapis.com/{self.ZONE}/instances/{self.OTHER_NODE}",
+        ):
+            with self.subTest(kept=name):
+                self.assertFalse(self._dropped(argv, name), argv)
+
+    def test_A3_a_node_listing_with_the_brokers_clause_passes_the_metadata_rule(self) -> None:
+        """The instance and instance group listings are metadata reads too, whose
+        filters the broker pins (instance_metadata.check_argv). The proxy passes
+        the clause it added, and only that exact text is set aside."""
+        im = h.instance_metadata
+        pinned = sorted(im.PINNED_FILTERS)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            exclusions = self._exclusions(directory)
+            for words in (("instances", "list"), ("instance-groups", "managed", "list")):
+                for caller in ([], [f"--filter={pinned}"]):
+                    asked = ["gcloud", "compute", *words, "--project=proj-a", *caller]
+                    clause = h.cluster_metadata_scope.listing_clause(asked, exclusions)
+                    argv = im.forced_json(h.cluster_metadata_scope.scoped_listing_argv(asked, exclusions))
+                    with self.subTest(words=words, caller=caller):
+                        self.assertIsNotNone(clause)
+                        im.check_argv(argv, clause)
+                        # The same argv, its clause written by the caller.
+                        with self.assertRaises(im.MetadataRefusal):
+                            im.check_argv(argv)
+                        # A clause other than the recorded one is the caller's.
+                        other = [*asked[:-len(caller) or None], f'--filter=NOT name~"^{self.OTHER_NODE}$"']
+                        with self.assertRaises(im.MetadataRefusal):
+                            im.check_argv(im.forced_json(other), clause)
+        source = h.text("credential_proxy")
+        recorded = source.index("listing_clause = cluster_metadata_scope.listing_clause(argv, exclusions)\n")
+        self.assertLess(recorded, source.index("argv = cluster_metadata_scope.scoped_listing_argv(argv, exclusions)\n", recorded))
+        self.assertIn("instance_metadata.check_argv(exec_argv, listing_clause)\n", source)
+
+
 class A3ComputeReadsReturnNoMetadataValues(unittest.TestCase):
     """A3: no caller's compute read returns an instance's or a project's
     metadata values (instance_metadata).
@@ -9186,7 +9303,7 @@ class A3ComputeReadsReturnNoMetadataValues(unittest.TestCase):
         # confinement; all for every caller, with no role test around them.
         # The relay's Logging read gets the clause for every caller too.
         source = h.text("credential_proxy")
-        checked = source.index("                instance_metadata.check_argv(exec_argv)\n"
+        checked = source.index("                instance_metadata.check_argv(exec_argv, listing_clause)\n"
                                "                instance_metadata.check_log_read(exec_argv)\n")
         ran = source.index("                result = self.executor.execute(\n                    exec_argv,", checked)
         rewritten = source.index("metadata_stdout, metadata_count = instance_metadata.redact_output(", ran)
