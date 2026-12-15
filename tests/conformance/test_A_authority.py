@@ -8442,8 +8442,12 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         # Only while the broker serves GitHub at github.com: the forges it
         # serves come from the operator's served_forges, and an unreadable
         # value is an unreadable list.
-        self.assertIn("served, err := configuredServedForges(host)\n\tif err != nil {\n\t\treturn nil, err\n\t}\n"
-                      "\tif !served[githubRepoType+\":\"+githubCanonicalHost] {\n\t\treturn nil, nil\n\t}\n", project)
+        # served_forges is read before the list, so an unreadable value fails
+        # the list even when the list is missing or yields no key.
+        served_read = "served, err := configuredServedForges(host)\n\tif err != nil {\n\t\treturn nil, err\n\t}\n"
+        self.assertIn(served_read, project)
+        self.assertLess(project.index(served_read), project.index("readFileViaRoot(projectPath)"))
+        self.assertIn("\tif !served[githubRepoType+\":\"+githubCanonicalHost] {\n\t\treturn nil, nil\n\t}\n", project)
         strict = self._go_body(client, "func parseProjectReposStrict(")
         # In that shape, only what the broker keys for the planner's github.com
         # reads counts: typed exactly github, a github.com owner/name, on an
@@ -8463,6 +8467,7 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         # A key counts only when its <type>:<host> is a forge the broker
         # serves, the only keys its gate matches.
         self.assertIn("served, err := configuredServedForges(host)\n\tif err != nil {\n\t\treturn nil, err\n\t}\n", managed_reader)
+        self.assertLess(managed_reader.index("served, err := configuredServedForges(host)"), managed_reader.index("readFileViaRoot(managedPath)"))
         self.assertTrue(managed_reader.endswith("\treturn slices.DeleteFunc(keys, func(key string) bool { return !served[repoKeyForge(key)] }), nil"))
         served_src = (h.REPO_ROOT / "a2a/memory/served_forges.go").read_text()
         served_fn = self._go_body(served_src, "func configuredServedForges(")
