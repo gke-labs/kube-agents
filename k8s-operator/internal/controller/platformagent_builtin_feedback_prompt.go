@@ -35,9 +35,6 @@ const (
 	helpersProfileName     = "helpers"
 	// The helpers profile's spec.scripts name for feedback_prompt_row.py.
 	feedbackPromptScript = "feedback-prompt"
-	// A run reads and writes a few small store records and prints one line;
-	// the script's own timeout is 300 s (the chart's spec.scripts entry).
-	feedbackPromptDeadlineSeconds = 600
 
 	// The row's parameters (agents/helpers/persona/persona.yaml).
 	feedbackPromptInstalledAtParameter = "installed_at"
@@ -59,11 +56,14 @@ func feedbackPromptRow(agent *agentv1alpha1.PlatformAgent) builtinSchedule {
 		Name:   feedbackPromptCanaryName,
 		Canary: true,
 		Spec: agentv1alpha1.AgentScheduleSpec{
-			Schedule:              feedbackPromptSchedule,
-			ProfileRef:            agentv1alpha1.AgentScheduleProfileRef{Name: helpersProfileName},
-			Script:                feedbackPromptScript,
-			Parameters:            feedbackPromptParameters(agent),
-			ActiveDeadlineSeconds: ptrInt64(feedbackPromptDeadlineSeconds),
+			Schedule:   feedbackPromptSchedule,
+			ProfileRef: agentv1alpha1.AgentScheduleProfileRef{Name: helpersProfileName},
+			Script:     feedbackPromptScript,
+			// No activeDeadlineSeconds: a run takes the profile's deadline
+			// whatever the row says (the Accepted condition notes a row's
+			// value isn't applied), and the script's own spec.scripts
+			// timeout, 300 s, bounds it well inside that.
+			Parameters: feedbackPromptParameters(agent),
 		},
 	}
 }

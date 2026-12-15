@@ -45,6 +45,9 @@ func TestFeedbackPromptCanaryRow(t *testing.T) {
 	if row.Spec.ProfileRef.Name != "helpers" || row.Spec.Script != "feedback-prompt" || row.Spec.Prompt != "" || row.Spec.Schedule != "0 13 * * *" {
 		t.Fatalf("row spec %+v, want the helpers profile's feedback-prompt script at 13:00 with no prompt", row.Spec)
 	}
+	if row.Spec.ActiveDeadlineSeconds != nil {
+		t.Fatalf("row deadline %d: a run takes the profile's, so the row sets none", *row.Spec.ActiveDeadlineSeconds)
+	}
 	want := map[string]string{"installed_at": "2026-11-02T14:30:00Z", "enabled": "false", "delay": "3d"}
 	if !maps.Equal(row.Spec.Parameters, want) {
 		t.Fatalf("parameters %v, want %v", row.Spec.Parameters, want)
