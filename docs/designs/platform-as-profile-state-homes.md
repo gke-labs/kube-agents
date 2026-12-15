@@ -151,6 +151,51 @@ gets no findings read. Question 4 has the words of the two answers and the point
 read of a task with a cluster target needs no trigger (a recommendation of question 4 with no
 answer). It never crosses installs.
 A shadow run reads as a live run does: the four read routes change nothing.
+The read of a task with a cluster target uses the list route, with the project and the cluster of
+the task's target; the ranked list, the day's additions and a publisher's record stay with the
+tasks that keep the full read (a recommendation with no answer).
+Which findings a task with a cluster target reads when two clusters of one project have one name
+has no answer: the table `findings` has the columns `project` and `cluster` and no column for a
+location.
+What a task with a cluster target and a namespace reads of the findings queue has no answer: the
+table `findings` has a column `namespace`, and the list route takes no namespace filter.
+
+**How the broker holds a read.** The names in this part are new with this design. The broker
+admits the full read only when each of these holds:
+
+- the caller has the profile role;
+- the task holds a report credential;
+- its trigger has the origin `builtin`, a stream, and the name `schedule/<stream>`;
+- its profile is on the read allowlist.
+
+An event trigger with a report credential gets no read, and each other credential form with no
+cluster target gets none. Each condition of the full read has a rule id of its own for the case
+that it does not hold, in the form of the ids of a report read: `findings.role`,
+`findings.no-task-credential`, `findings.task-target` (a task with a target has no full read),
+`findings.trigger-origin`, `findings.trigger-stream` (no stream, or a name that is not
+`schedule/<stream>`) and `findings.profile` (a profile that the allowlist does not name). The
+gate refuses a repository-read credential and a namespace credential before this rule, with the
+ids that it has for them. The role entry of the findings prefix matches the path part of a
+request, also for the list route with a query. The broker admits only the query parameters of
+the route, each one time.
+
+The read allowlist is one environment name of the broker,
+`CREDENTIAL_PROXY_FINDINGS_READ_PROFILES`, which the broker reads once at its start and parses in
+the way of the report list. Its value is a setting of the install: the operator reads
+`A2A_FINDINGS_READ_PROFILES` from its own environment, and the chart renders that name from the
+value `operator.findingsReadProfiles`, which is empty by default. The report list is a constant
+of the operator; this list is a setting, so that an install names its own profiles. Unset or
+empty, no profile task reads findings. The operator renders the listener's switch, token, port,
+Service and policy rule only when the allowlist names a profile; the listener of the report
+store runs on each install.
+
+The broker reaches the listener through a relay with three rules. The path of the token file is
+a constant of the broker code. The relay sends only a token of the audience
+`kubeagents-findings-listener`. The address has one form: the Service of the listener in the
+namespace of the install, on the port 8701. When one of the three does not hold, the relay is
+not configured and sends nothing. The operator renders the address on the broker as
+`FINDINGS_LISTENER_URL`, and it reserves that name and
+`CREDENTIAL_PROXY_FINDINGS_READ_PROFILES`. A pod of the broker's exec tier gets no relay.
 
 **Who may write.** A profile task writes the queue only when each of these holds:
 
@@ -212,10 +257,11 @@ by verb. Question 3 has the verbs of a script run with no model turn.
 
 | Thing that changes      | What                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Broker verbs            | `findings.read`: the ranked list, the list, one day's additions, a publisher's record. `findings.write`: register, mark surfaced, update, record a verification, expire snoozes, write a publisher's record.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| Broker route table      | A prefix for the profile role, default deny, with the checks above. The routes also join `REPORT_CREDENTIAL_ROUTES` by name: the weekly review and the nudge have no cluster target, so as scheduled runs they hold a report credential.                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| Broker verbs            | `findings.read`: the ranked list, the list, one day's additions, a publisher's record. On the broker's prefix `/v1/findings` these are four routes: `GET /v1/findings/ranked`, `GET /v1/findings`, `GET /v1/findings/additions` and `GET /v1/findings/publication/<publisher>`. `findings.write`: register, mark surfaced, update, record a verification, expire snoozes, write a publisher's record.                                                                                                                                                                                                                                                                                                                |
+| Broker route table      | A prefix for the profile role, default deny, with the checks above. The six write routes also join `REPORT_CREDENTIAL_ROUTES` by name: the weekly review and the nudge have no cluster target, so as scheduled runs they hold a report credential. Decided on 2026-12-15 for the four read routes, in the place of entries of that tuple: "Own route list with its own permit function, at the same gate" ([the answer](https://github.com/gke-labs/kube-agents/pull/9804#issuecomment-7743542489)). Reason: the tuple is also the 404 test of the report store's handler; its entries take no query string, and two read routes take one; a conformance row holds each entry to the store's prefix.                 |
 | The table of streams    | New. One row for each built-in schedule that may write the queue: its verbs, its source, its check family, and the publisher that it may act as. The stream rows are no columns of the first version of the table that the write-permit design ([#6672](https://github.com/gke-labs/kube-agents/issues/6672)) renders. They are a table of their own, or columns that are rendered only one release after both readers know them. Question 4 has the answer, and that choice is open. The rules are those of that table: a version; an absent table, an unknown version or an unknown column means no queue write; the rows come from the PlatformAgent and the operator's table, not from the AgentSchedule object. |
 | Listener                | It forwards each named route to Session KV on the pod's loopback, with the findings key, which is derived from the Session KV key (question 2). Two facts: the Session KV key, which its container already holds for the watcher, admits each Session KV route, and the findings key admits the findings routes alone; and the container outlives the agent's container, so these routes fail while Session KV is down, which the report routes do not. The other form, in which the listener opens the database file, needs a new mount in `agent-api-auth`: that container does not mount the `system-metadata` volume.                                                                                            |
+| Operator and chart      | The setting of the read allowlist (`A2A_FINDINGS_READ_PROFILES`, `operator.findingsReadProfiles`) and its render on the broker. When the allowlist names a profile: the switch, the token, the port, the Service and the policy rule of the listener.                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | The report store design | [`fleet-audit-report-store.md`](fleet-audit-report-store.md) says that the listener serves the store routes and nothing else. The queue gets a second listener of the same form (question 2), so that sentence does not change. This document does not edit it.                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | The scripts of a job    | A script reaches the queue through the broker when it runs on a profile, in the way that the report scripts reach the store. In a shadow run it skips each queue write, as the `dry_run` parameter says.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | The platform's tools    | The inventory plans a home for the findings tools of `platform_control` on the broker relay. Those tools then call these verbs, under the same rule. This design adds no second path. One result needs a decision. Today the tool `update_finding` is the only writer of a person's decision (accept, snooze, dismiss), in a turn that the person started. Such a task has no trigger, so the proposed rule refuses it. See question 6.                                                                                                                                                                                                                                                                              |
@@ -226,8 +272,9 @@ by verb. Question 3 has the verbs of a script run with no model turn.
 What this design does not add: a copy of a finding in the report store, a copy of a report in the
 queue, or a way for a profile to write the queue without a schedule row.
 
-Who owns the rows: the findings routes, their entries in `REPORT_CREDENTIAL_ROUTES` and their
-conformance rows are rows of this design. Each other broker route and verb is a row of the
+Who owns the rows: the findings routes, the entries of the write routes in
+`REPORT_CREDENTIAL_ROUTES`, the list of the four read routes (the row "Broker route table") and
+their conformance rows are rows of this design. Each other broker route and verb is a row of the
 broker-surface design ([#6670](https://github.com/gke-labs/kube-agents/issues/6670)). The findings
 change is a change of `credential_proxy.py`.
 

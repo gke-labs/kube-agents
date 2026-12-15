@@ -719,8 +719,17 @@ func extractArgWith(m map[string]any, seen *answerscrub.Seen, clean func(string,
 // matched before that whitespace changes; the scrub after sees a value a
 // dropped character split, joined back. Callers cap the result after
 // (capRunes), so a cap can't cut a value the scrub would have matched
-// whole. Empty when nothing printable is left.
+// whole. Empty when nothing printable is left. After the last scrub the
+// marker takes a run glued onto a "]" after it
+// (answerscrub.ScrubMarkerBracketRuns).
 func titleText(s string, seen *answerscrub.Seen) string {
+	return answerscrub.ScrubMarkerBracketRuns(titleTextScrubbed(s, seen))
+}
+
+// titleTextScrubbed is titleText up to its last scrub, for a title that
+// goes into a text that is scrubbed again (cardAnswerText): the step after
+// the last scrub is that text's.
+func titleTextScrubbed(s string, seen *answerscrub.Seen) string {
 	return answerscrub.Scrub(strings.Join(strings.Fields(printableText(answerscrub.Scrub(s, seen), false)), " "), seen)
 }
 
@@ -728,7 +737,7 @@ func titleText(s string, seen *answerscrub.Seen) string {
 // titleText, but its line breaks kept, since a line break ends a command
 // as `;` does. Only the words parsed out of it reach a title.
 func commandText(s string, seen *answerscrub.Seen) string {
-	return answerscrub.Scrub(strings.TrimSpace(printableText(answerscrub.Scrub(s, seen), true)), seen)
+	return answerscrub.ScrubMarkerBracketRuns(answerscrub.Scrub(strings.TrimSpace(printableText(answerscrub.Scrub(s, seen), true)), seen))
 }
 
 // printableText maps whitespace to a space (a line break kept as one when
