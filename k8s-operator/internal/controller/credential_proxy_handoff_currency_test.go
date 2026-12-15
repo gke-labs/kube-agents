@@ -466,6 +466,11 @@ func TestCredentialProxyHandoffHeldConditionHelpers(t *testing.T) {
 	if credentialProxyHandoffHeldConditionCurrent(agent, "held B", true) {
 		t.Fatal("another message: want not current")
 	}
+	agent.Generation = 4
+	if credentialProxyHandoffHeldConditionCurrent(agent, "held A", true) {
+		t.Fatal("condition from an older generation: want not current")
+	}
+	setCredentialProxyHandoffHeldCondition(agent, "held A", true, now)
 	if !credentialProxyHandoffHeldConditionCurrent(agent, "", false) {
 		t.Fatal("parked pass that held nothing: want current, the condition left as it stands")
 	}
@@ -479,5 +484,30 @@ func TestCredentialProxyHandoffHeldConditionHelpers(t *testing.T) {
 	setCredentialProxyHandoffHeldCondition(agent, "", true, now)
 	if len(agent.Status.Conditions) != 0 {
 		t.Fatal("full pass that held nothing kept the condition")
+	}
+}
+
+// A held pod that isn't running yet (Pending, no IP) still holds the
+// rollout, and the pass says so: otherwise a full pass would remove the
+// condition until the pod runs.
+func TestCredentialProxyHandoffRecordsAHoldWhoseNewPodIsPending(t *testing.T) {
+	t.Parallel()
+	h := newHandoffRollout(t, handoffRolloutOpts{
+		oldRevision: 1, newRevision: 2,
+		oldState: credentialProxyStateActive, newState: credentialProxyStateStandby,
+		newOwned: true,
+	})
+	defer h.cleanup()
+	h.plantForeignEnv()
+	h.newPod.Status = corev1.PodStatus{Phase: corev1.PodPending}
+	if err := h.cl.Status().Update(context.Background(), h.newPod); err != nil {
+		t.Fatal(err)
+	}
+
+	if held := h.pass(t); !strings.Contains(held, "MARKER") {
+		t.Fatalf("held = %q, want the planted field named", held)
+	}
+	if got := h.oldSrv.currentState(); got != credentialProxyStateActive {
+		t.Fatalf("old pod state = %q, want active", got)
 	}
 }

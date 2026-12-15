@@ -652,6 +652,17 @@ func (r *PlatformAgentReconciler) reconcileCredentialProxyHandoff(ctx context.Co
 			}
 		}
 	}
+	// A rollout the handoff won't promote, because its template carries
+	// fields another manager added, is said so on the PlatformAgent, whether
+	// or not its held pod is running yet.
+	for i := range pods.Items {
+		if pod := &pods.Items[i]; heldPods[pod.Name] && pod.DeletionTimestamp == nil {
+			credentialProxyHandoffHeldFrom(ctx).set(credentialProxyHandoffHeldMessage(proxyDep, foreign))
+			log.Info("credential-proxy rollout held: its template carries fields another manager added",
+				"deployment", proxyDep.Name, "namespace", proxyDep.Namespace, "pod", pod.Name)
+			break
+		}
+	}
 	podMatches := func(pod *corev1.Pod) bool {
 		if heldPods[pod.Name] {
 			return false
@@ -739,16 +750,6 @@ func (r *PlatformAgentReconciler) reconcileCredentialProxyHandoff(ctx context.Co
 		return strings.Compare(a.pod.Name, b.pod.Name)
 	})
 
-	// A rollout the handoff won't promote, because its template carries
-	// fields another manager added, is said so on the PlatformAgent.
-	for _, c := range targetCandidates {
-		if heldPods[c.pod.Name] {
-			credentialProxyHandoffHeldFrom(ctx).set(credentialProxyHandoffHeldMessage(proxyDep, foreign))
-			log.Info("credential-proxy rollout held: its template carries fields another manager added",
-				"deployment", proxyDep.Name, "namespace", proxyDep.Namespace, "pod", c.pod.Name)
-			break
-		}
-	}
 	// A held pod sorts last, but can still lead when no other pod is
 	// running: the other ReplicaSet's replacement is starting. Wait for it.
 	if heldPods[targetCandidates[0].pod.Name] {
