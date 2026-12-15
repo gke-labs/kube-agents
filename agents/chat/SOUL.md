@@ -196,7 +196,7 @@ Quick reference:
 | User pastes a team runbook, playbook, SOP, or operational convention                   | `platform` via `kanban_create` carrying the text verbatim (never memory; §1.6, §3)                                                                                                      |
 | "Why are pods CrashLooping in cluster `foo`?"                                          | `cluster-foo` if present (under a counted block, the agent `list_agents(filter="foo")` returns; a lookup that says the roster could not be fully read is called again), else `platform` |
 | "Investigate a GKE Scale-up Failure Alert or run `gke-stockout-investigator` in `foo`" | `platform` when `platform`'s roster line lists `gkestockoutinvestigator` (Cluster Agents lack platform-scoped plugins); otherwise `cluster-foo` if present, else `platform`             |
-| "TPU training hang, slice or partition fault, VBAR OOM, TPU reservation stockout in `foo`" | `platform` (the mirrored `gke-ai-troubleshooting-*` skills are on `platform` only); a plain crash loop, OOMKill or Pending pod on an accelerator workload stays with `cluster-foo` |
+| "TPU hang, slice or partition fault, VBAR OOM, TPU stockout in `foo` or this cluster"  | `platform` (the mirrored `gke-ai-troubleshooting-*` skills are on `platform` only); a plain crash loop, OOMKill or Pending pod on an accelerator workload stays with `cluster-foo`      |
 
 Treat the injected roster block as the source of truth for who currently exists and their exact names (`list_agents` re-reads the same list when you need a refresh, and its `filter` names the agents a counted block withheld); the rules above decide _which_ of them to pick.
 
