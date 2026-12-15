@@ -10232,5 +10232,42 @@ class A3TheConsoleReadsOnlyItsOwnersConversations(unittest.TestCase):
         self.assertLess(check, route.index("rec.LastActivity = time.Now().UTC()"), "the owner check must run before the record is touched")
 
 
+class A3TheConsoleReportChannelsShowOnlyWhatTheAskerMayRead(unittest.TestCase):
+    """The console's report channels (#9345), read as source.
+
+    The scheduled and alerts reads sit behind the read route's token check.
+    A user schedule's report is shown only to its creator, or to a person an
+    explicit membership entry lists at the creator's tier; the default tier
+    doesn't count, and a record with no origin is shown to no one. No answer
+    carries a creator or a tier.
+    """
+
+    _READ = "a2a/gateway/console_read.go"
+    _REPORTS = "a2a/gateway/console_reports.go"
+
+    def test_A3_the_report_reads_take_the_routes_token_check(self) -> None:
+        body = h.go_function_body((h.REPO_ROOT / self._READ).read_text(), "consoleRead")
+        verify = body.index("subject, err := identity.Verify(ctx, ask.Token)")
+        reports = body.index("return consoleReports(ctx, r, person, op, ask.Limit)")
+        self.assertLess(verify, reports, "the report reads must come after the token check")
+        self.assertEqual(body.count("consoleReports("), 1, "one report read, after the token check")
+
+    def test_A3_a_user_schedules_report_reaches_only_its_creator_or_an_explicit_tier(self) -> None:
+        src = (h.REPO_ROOT / self._REPORTS).read_text()
+        body = h.go_function_body(src, "scheduledReportVisible")
+        self.assertIn("if *r.Creator == person {\n\t\t\treturn true", body)
+        self.assertIn("return tier != \"\" && tier == r.Tier && r.Tier != string(capability.TierRead)", body)
+        self.assertIn("if r.Creator == nil || r.Creator.Subject == \"\" {\n\t\t\treturn false", body)
+        # No origin: shown to no one.
+        self.assertIn("default:\n\t\treturn false", body)
+        tier = h.go_function_body(src, "ExplicitTier")
+        self.assertIn("return string(s.g.tierMembers[person])", tier)
+
+    def test_A3_a_report_page_never_names_a_creator_or_a_tier(self) -> None:
+        body = h.go_function_body((h.REPO_ROOT / self._REPORTS).read_text(), "consoleReportOf")
+        self.assertNotIn("Creator", body)
+        self.assertNotIn("Tier", body)
+
+
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()
