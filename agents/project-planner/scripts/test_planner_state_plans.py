@@ -342,7 +342,8 @@ class TheOpenPhaseAndItsGate(PlanCase):
             (lambda t: t.replace("status: active", "\u017ftatus: done"), False),
             (lambda t: t.replace("status: active", "\ufb06atus: done"), True),
             (lambda t: t.replace("status: active", "\ufb05atus: done"), True),
-            (lambda t: t.replace("id: PLN", "\u0130d: PLN"), False),
+            (lambda t: t.replace("id: PLN", "\u0130d: PLN"), False),  # Go 1.27 folds neither dotted nor dotless i
+            (lambda t: t.replace("id: PLN", "\u0131d: PLN"), False),
             (lambda t: t.replace("type: plan", "Type: plan").replace("id: PLN", "ID: PLN"), True),
             (lambda t: t.replace("type: plan", "TYPE: lesson\ntype: plan"), True),
             (lambda t: t.replace("  approved: true", "  Approved: true", 1), False),
