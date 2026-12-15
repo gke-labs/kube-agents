@@ -1165,15 +1165,7 @@ func childResultTextWith(text string, scrub func(string) string) (string, bool) 
 // window cut loses the window's last childResultScrubMargin bytes and ends in
 // wakeTruncatedNote; fenceWakeBody cuts the rest to the wake's own budget.
 func wakeChildTexts(state lib.TaskState, result, reason string, turns []string) (string, string, []string, bool) {
-	piece := func(text string) (string, bool) {
-		window := truncateBytes(text, lib.DelegateTextCap+childResultScrubMargin)
-		out := answerscrub.ScrubInline(window)
-		changed := out != window
-		if len(window) < len(text) {
-			out = truncateBytes(out, max(0, len(out)-childResultScrubMargin)) + wakeTruncatedNote
-		}
-		return out, changed
-	}
+	piece := scrubWakePiece
 	// Both are scrubbed, but only the one wakeText carries counts: the
 	// other never reaches the parent, so a change to it is no signal.
 	result, resultChanged := piece(result)
@@ -1192,6 +1184,22 @@ func wakeChildTexts(state lib.TaskState, result, reason string, turns []string) 
 		turns = out
 	}
 	return result, reason, turns, scrubbed
+}
+
+// scrubWakePiece is one piece of a child's words as a session parent's wake
+// carries it, and whether the scrub changed it: scrubbed over
+// lib.DelegateTextCap, the most of it a wake can carry, plus
+// childResultScrubMargin. A piece the window cut loses the window's last
+// childResultScrubMargin bytes and ends in wakeTruncatedNote; the wake's own
+// cut (fenceWakeBody, cutBatchText) takes it to its budget.
+func scrubWakePiece(text string) (string, bool) {
+	window := truncateBytes(text, lib.DelegateTextCap+childResultScrubMargin)
+	out := answerscrub.ScrubInline(window)
+	changed := out != window
+	if len(window) < len(text) {
+		out = truncateBytes(out, max(0, len(out)-childResultScrubMargin)) + wakeTruncatedNote
+	}
+	return out, changed
 }
 
 // wakeCarriesReason is whether a wake for a child that ended in state

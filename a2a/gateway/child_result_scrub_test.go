@@ -1,7 +1,10 @@
 package gateway
 
 import (
+	"context"
 	"encoding/json"
+	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -295,5 +298,94 @@ func TestWakeCarriesReasonAgreesWithWakeText(t *testing.T) {
 		if got := wakeCarriesReason(state); got != carriesReason {
 			t.Errorf("%s: wakeCarriesReason = %v, wakeText carries the reason = %v", state, got, carriesReason)
 		}
+	}
+}
+
+// TestAFanOutWakeCarriesEachChildsResultScrubbed: a session parent that
+// delegated to a batch wakes once with every child's text, each scrubbed
+// before its cut to the batch's share.
+func TestAFanOutWakeCarriesEachChildsResultScrubbed(t *testing.T) {
+	t.Parallel()
+	r, spawn := startBatchRig(t, 2)
+	f := fanOut(t, r, spawn, "discord:g1/t-fanout-scrub", platformTask("one"), platformTask("two"))
+	completeTask(t, r.execFor(t, f.envs[0], targetPlatform), "the deploy log shows "+childTestToken)
+	completeTask(t, r.execFor(t, f.envs[1], targetPlatform), "all green")
+	waitFor(t, "wake spawn", func() bool { return len(spawn.calls()) == 2 })
+	got := envText(t, r.awaitTask(t, spawn.calls()[1].Session))
+	if strings.Contains(got, childTestToken) || !strings.Contains(got, answerscrub.Redacted) || !strings.Contains(got, "all green") {
+		t.Fatalf("fan-out wake = %q, want the token masked and the other result whole", got)
+	}
+	if !loggedContaining(r, "child result scrubbed at the gateway", f.kids[0].ID, scrubPathFanOut)() {
+		t.Fatalf("no scrub warning naming the child on the fan-out path:\n%s", r.logs.String())
+	}
+	if loggedContaining(r, "child result scrubbed at the gateway", f.kids[1].ID)() {
+		t.Fatalf("a scrub warning for the clean child:\n%s", r.logs.String())
+	}
+	if r.g.metrics != nil {
+		if n := counterValue(t, r.g.metrics.childResultsScrubbed.WithLabelValues(scrubPathFanOut)); n != 1 {
+			t.Fatalf("child_results_scrubbed_total{path=fanout} = %v, want 1", n)
+		}
+	}
+}
+
+// TestTheRehydrationPrimerReplaysAChildsWordsScrubbed: a re-spawned parent's
+// primer replays what a child it delegated to answered, and how a failed one
+// ended, scrubbed before the primer's cut; the parent's own turns are not the
+// child's words and are left as they are.
+func TestTheRehydrationPrimerReplaysAChildsWordsScrubbed(t *testing.T) {
+	t.Parallel()
+	logs := &lockedBuffer{}
+	r := startRigWithLogger(t, nil, slog.New(slog.NewTextHandler(logs, nil)))
+	r.logs = logs
+	conv := "discord:g1/primer-scrub"
+	r.adapter.inbox <- InboundMessage{
+		Conversation: conv, Kind: "group", AuthorID: "1001",
+		MessageID: "d-primer-scrub-1", Text: "check the deploy",
+	}
+	origin := r.awaitTask(t, "platform")
+	exec := r.execFor(t, origin, "platform")
+	ctx := context.Background()
+	if err := exec.PublishArtifact(ctx, lib.Artifact{
+		Name:  lib.ArtifactResult,
+		Parts: []lib.Part{{Kind: "text", Text: "the deploy log shows " + childTestToken}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec.PublishStatus(ctx, lib.StateCompleted, true); err != nil {
+		t.Fatal(err)
+	}
+	someone := TaskRequester{Backend: "discord", Subject: "someone-hash"}
+	rec := &SessionRecord{
+		Key: conv, ContextID: origin.ContextID, Addressee: "platform",
+		Tasks: []TaskRef{
+			{ID: origin.TaskID, Addressee: "platform", Role: taskRoleChild, Requester: &someone},
+			{ID: "task-now", Addressee: "platform", Request: "and now?", Requester: &someone},
+		},
+	}
+	var primer string
+	waitFor(t, "the child's result on the stream", func() bool {
+		primer, _, _, _ = r.g.buildRehydrationPrimer(ctx, rec, "task-now")
+		return strings.Contains(primer, "which you delegated to, answered")
+	})
+	if strings.Contains(primer, childTestToken) || !strings.Contains(primer, answerscrub.Redacted) {
+		t.Fatalf("primer = %q, want the child's token masked", primer)
+	}
+	if !loggedContaining(r, "child result scrubbed at the gateway", origin.TaskID, scrubPathPrimer)() {
+		t.Fatalf("no scrub warning on the primer path:\n%s", r.logs.String())
+	}
+}
+
+// TestAPrimedChildsFailureReasonIsScrubbed: a failed child's reason is
+// scrubbed before primerTurnEndCap cuts it, so the cut can't split a token.
+func TestAPrimedChildsFailureReasonIsScrubbed(t *testing.T) {
+	g := &Gateway{log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	reason := strings.Repeat("x", primerTurnEndCap-10) + " " + childTestToken
+	failed := &lib.Task{State: lib.StateFailed, FinalMessage: &lib.Message{Parts: []lib.Part{{Kind: "text", Text: reason}}}}
+	got := primerTurnEndWith(failed, func(s string) string { return g.scrubPrimerText(s, primerTurnEndCap, TaskRef{ID: "c"}) })
+	if strings.Contains(got, "ghp_") {
+		t.Fatalf("failure reason = %q, want no token fragment", got)
+	}
+	if plain := primerTurnEnd(failed); !strings.Contains(plain, "ghp_") {
+		t.Fatalf("unscrubbed reason = %q: the test no longer puts a token fragment at the cut", plain)
 	}
 }

@@ -74,11 +74,15 @@ const (
 	// childResultsScrubbedName counts the child results the gateway's own
 	// scrub changed on their way to a parent (#9807), by path.
 	childResultsScrubbedName = "child_results_scrubbed_total"
-	// scrubPathChildResult and scrubPathWake are the scrub counter's path
-	// label: a profile parent's .in (publishChildResult) and a session
-	// parent's wake (wakeSession).
+	// scrubPathChildResult, scrubPathWake, scrubPathFanOut and
+	// scrubPathPrimer are the scrub counter's path label: a profile
+	// parent's .in (publishChildResult), a session parent's wake
+	// (wakeSession), a fan-out's wake (batchChildEnded) and a re-spawned
+	// parent's rehydration primer (buildRehydrationPrimer).
 	scrubPathChildResult = "child_result"
 	scrubPathWake        = "wake"
+	scrubPathFanOut      = "fanout"
+	scrubPathPrimer      = "primer"
 	// messagesInboundName counts the chat messages the gateway accepted as
 	// turns, by platform: the next-mode half of status.usage's
 	// chatMessagesInboundTotal, which the chat_metrics plugin counts for the
@@ -281,7 +285,7 @@ var (
 	metricsRatings         = []string{FeedbackUp, FeedbackDown}
 	metricsAnswers         = []string{answerReply, answerCard}
 	metricsPostKinds       = []string{postKindAlert, postKindReport}
-	metricsScrubPaths      = []string{scrubPathChildResult, scrubPathWake}
+	metricsScrubPaths      = []string{scrubPathChildResult, scrubPathWake, scrubPathFanOut, scrubPathPrimer}
 	// metricsRatedPlatforms are the backends that draw rating controls on
 	// the posts the agent makes on its own, each given a zero
 	// post_feedback_total series per rating and kind;

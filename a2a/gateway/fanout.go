@@ -215,7 +215,15 @@ func (g *Gateway) batchChildEnded(ctx context.Context, rec *SessionRecord, child
 		}
 		return
 	}
-	end.Text = cutBatchText(end.Text, max(parent.BatchSize, len(parent.Children)), end.State == lib.StateInputRequired)
+	// The child's words reach the session's model in the batch's wake, so
+	// they're scrubbed first, as a single child's wake is (#9807).
+	text, scrubbed := scrubWakePiece(end.Text)
+	if scrubbed {
+		log.Warn("child result scrubbed at the gateway: the executor's own scrub let a credential shape through",
+			"profile", child.Addressee, "state", string(end.State), "path", scrubPathFanOut)
+		g.metrics.childResultScrubbed(scrubPathFanOut)
+	}
+	end.Text = cutBatchText(text, max(parent.BatchSize, len(parent.Children)), end.State == lib.StateInputRequired)
 	rec.setBatchEnd(child.ID, &end)
 	left := 0
 	if known {

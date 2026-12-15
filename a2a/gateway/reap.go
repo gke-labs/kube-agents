@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/answerscrub"
 	"github.com/nats-io/nats.go/jetstream"
 )
 
@@ -389,9 +390,18 @@ func (g *Gateway) buildRehydrationPrimer(ctx context.Context, rec *SessionRecord
 				// UTF-8 becomes U+FFFD rather than an error. spawn.go's outer
 				// truncateRunes only guards the primer's tail; a byte cut here
 				// lands mid-transcript and survives it.
-				answered = truncateRunes(joinTextParts(art.Parts), primerTaskResultCap)
+				text := joinTextParts(art.Parts)
+				if ref.Role == taskRoleChild {
+					text = g.scrubPrimerText(text, primerTaskResultCap, ref)
+				}
+				answered = truncateRunes(text, primerTaskResultCap)
 			}
 			ended = primerTurnEnd(task)
+			if ref.Role == taskRoleChild && task.FinalMessage != nil {
+				ended = primerTurnEndWith(task, func(reason string) string {
+					return g.scrubPrimerText(reason, primerTurnEndCap, ref)
+				})
+			}
 			// A turn that asked to delegate ended with the hand-off line
 			// ("delegated to <addressee>"), which is never a deliverable.
 			// With a child it is skipped above, and the child's labelled
@@ -528,6 +538,12 @@ func joinPrimerTurns(turns []string, kept []int, gap int) string {
 // carried one, so a follow-up such as "did that work?" can be answered. A
 // completed or still-open task says nothing.
 func primerTurnEnd(task *lib.Task) string {
+	return primerTurnEndWith(task, func(reason string) string { return reason })
+}
+
+// primerTurnEndWith is primerTurnEnd with the reason passed through prepare
+// before its cut: a child's reason is scrubbed there (scrubPrimerText).
+func primerTurnEndWith(task *lib.Task, prepare func(string) string) string {
 	switch task.State {
 	case lib.StateFailed, lib.StateCanceled, lib.StateRejected:
 	default:
@@ -536,10 +552,31 @@ func primerTurnEnd(task *lib.Task) string {
 	end := string(task.State)
 	if task.FinalMessage != nil {
 		if reason := strings.TrimSpace(joinTextParts(task.FinalMessage.Parts)); reason != "" {
-			end += ": " + truncateRunes(reason, primerTurnEndCap)
+			end += ": " + truncateRunes(prepare(reason), primerTurnEndCap)
 		}
 	}
 	return end
+}
+
+// scrubPrimerText is a child's words as a re-spawned parent's rehydration
+// primer replays them, before the primer's cut to limit bytes: scrubbed over
+// limit plus childResultScrubMargin, as a wake scrubs them (#9807), so the
+// cut can't split a credential shape the scrub would have masked whole. A
+// text the window cut loses the window's last childResultScrubMargin bytes,
+// so a scrub that shortened it can't pull the window's edge into the part
+// kept. A change logs the Warn and counts on the primer path.
+func (g *Gateway) scrubPrimerText(text string, limit int, child TaskRef) string {
+	window := truncateBytes(text, limit+childResultScrubMargin)
+	out := answerscrub.ScrubInline(window)
+	if out != window {
+		g.log.Warn("child result scrubbed at the gateway: the executor's own scrub let a credential shape through",
+			"child", child.ID, "profile", child.Addressee, "parent", child.ParentTaskID, "path", scrubPathPrimer)
+		g.metrics.childResultScrubbed(scrubPathPrimer)
+	}
+	if len(window) < len(text) {
+		out = truncateBytes(out, max(0, len(out)-childResultScrubMargin))
+	}
+	return out
 }
 
 // primerTurnEndCap bounds the reason quoted for a turn that didn't finish:
