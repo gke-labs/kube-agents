@@ -43,6 +43,12 @@ from ..base import (
     quota_reading,
     TALLY_TOTAL,
     tally_with_open,
+    MAX_STATUS_ROWS,
+    STATUS_FAILURE,
+    STATUS_PENDING,
+    STATUS_SUCCESS,
+    commit_status_answer,
+    commit_status_unread,
 )
 from ..credentials import (
     BrokeredCredential,
@@ -82,6 +88,14 @@ DIFF_MEDIA_TYPE = "application/vnd.github.v3.diff"
 # GitHub mixes in. Enough for a label a few hundred proposals share; bounded
 # so a repository that is nearly all proposals cannot make one call unbounded.
 MAX_ISSUE_PAGES = 10
+
+# GitHub's commit-status states as the broker's: `error` is not green.
+STATUS_STATES = {
+    STATUS_SUCCESS: STATUS_SUCCESS,
+    STATUS_PENDING: STATUS_PENDING,
+    STATUS_FAILURE: STATUS_FAILURE,
+    "error": STATUS_FAILURE,
+}
 
 # `repos/{r}/collaborators/{login}/permission` values that mean "may write".
 WRITE_PERMISSIONS = frozenset({"admin", "write", "maintain"})
@@ -1230,6 +1244,26 @@ class GitHubForge(Forge):
                 "description": description,
             }
         }
+
+    def commit_status_get(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
+        """From the combined status, which holds each context's newest status once."""
+        revision = validate_revision(payload.get("revision"), "revision")
+        context = validate_status_context(payload.get("context"))
+        for page in range(1, MAX_STATUS_ROWS // MAX_PAGE_SIZE + 1):
+            answer = api(
+                "GET",
+                f"repos/{repo}/commits/{revision}/status",
+                params={"per_page": MAX_PAGE_SIZE, "page": page},
+            ) or {}
+            batch = [node for node in (answer.get("statuses") or []) if isinstance(node, dict)]
+            for node in batch:
+                if node.get("context") == context:
+                    return commit_status_answer(
+                        revision, context, node.get("state"), STATUS_STATES, node.get("description")
+                    )
+            if len(batch) < MAX_PAGE_SIZE:
+                return {"status": None}
+        raise commit_status_unread(self.name, revision)
 
     def branch_protection(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
         """Read branch protection, active rulesets, and repository auto-merge setting."""

@@ -683,6 +683,16 @@ _PACKAGING_UNSUPPORTED_CODES: frozenset[str] = frozenset(
 )
 RISK_VERDICT_STATUS_CONTEXT = "kube-agents/risk"
 RISK_AUTOMERGE_STATUS_CONTEXT = "kube-agents/auto-merge"
+# The auto-merge status states the broker reads back and posts when it takes a
+# green one back (`_take_back_green_automerge_status`).
+_STATUS_STATE_SUCCESS = "success"
+_STATUS_STATE_PENDING = "pending"
+_AUTOMERGE_SWITCH_ON = "on"
+_INSTALL_MAX_RISK_OFF = "off"
+# Why a green auto-merge status does not stand under a switch value that grants none.
+AUTOMERGE_SWITCH_NOT_ON_REASON = "KUBEAGENTS_AUTOMERGE is {switch}, not on"
+# Why none stands while the install's ceiling is unset; `automation_rules.decide_risk`'s words.
+INSTALL_MAX_RISK_OFF_REASON = f"{automation_rules.INSTALL_MAX_RISK_ENV} disables risk-based auto-merge"
 
 
 def _is_packaging_unsupported(verdict: risk_classifier.ClassificationResult) -> bool:
@@ -4436,8 +4446,13 @@ class VcsBroker:
           workload's namespace (the `no-pdb` recipe's `checks.py`, through
           `fix_recipes.registry.checks_module`).
 
-        Off, it reads nothing and answers so. A failed read is a reason not to
-        label, never an error, except a forge read of the proposal itself.
+        Off, it reads no cluster and no rules and answers so. A failed read is
+        a reason not to label, never an error, except a forge read of the
+        proposal itself.
+
+        When it does not grant the `on` label, a green `kube-agents/auto-merge`
+        status on the open head is read and, if the newest, turned `pending`
+        (`_take_back_green_automerge_status`), under any switch value.
         """
         number = validate_number(payload.get("number"))
         bound = self._bind(payload)
@@ -4532,6 +4547,23 @@ class VcsBroker:
         # so it comes off whatever the state; an older one stays on a merge.
         if stale and getattr(bound.forge, "labels", False) and (added or (after or {}).get("state") == OPEN_PROPOSAL_STATE):
             bound.forge.proposal_update(bound.api, bound.repo, {"number": number, "labelsRemove": stale})
+        if want != automerge_eligibility.AUTOMERGE_LABEL:
+            # This judgement grants no merge, so a green auto-merge status an
+            # earlier one left on the judged head, still the open head, is
+            # taken back. Where no label is the broker's, the rules were not
+            # judged here and only a hold on every proposal takes it back.
+            held_reason = _automerge_status_install_hold(switch) or (
+                reason if self._risk_label_gate(bound)[0] else None
+            )
+            latest = after if after is not None else proposal
+            if (
+                held_reason
+                and latest.get("state") == OPEN_PROPOSAL_STATE
+                and latest.get("sourceRevision") == proposal.get("sourceRevision")
+            ):
+                self._take_back_green_automerge_status(
+                    bound, number, str(proposal.get("sourceRevision") or ""), held_reason
+                )
         LOGGER.info(
             "practice label repo=%s number=%s switch=%s labelled=%s reason=%s checks=%s",
             bound.repo, number, switch, reason is None, reason or "eligible",
@@ -5944,6 +5976,55 @@ class VcsBroker:
             LOGGER.info("practice risk fallback failed repo=%s number=%s: %s", bound.repo, number, str(exc)[:300])
             return False, "", None
 
+    def _automerge_status_is_green(self, bound: Binding, number: int, head_rev: str) -> bool:
+        """Whether the newest auto-merge status the forge holds on `head_rev` is `success`.
+
+        False when it is anything else, when the head carries none, and when
+        the read fails: an unread head may never have been green, and a
+        `pending` posted there would be the first status it gets.
+        """
+        if not getattr(bound.forge, "commit_statuses", False) or not _OBJECT_ID.fullmatch(head_rev):
+            return False
+        try:
+            answer = bound.forge.commit_status_get(
+                bound.api, bound.repo, {"revision": head_rev, "context": RISK_AUTOMERGE_STATUS_CONTEXT}
+            )
+            return ((answer or {}).get("status") or {}).get("state") == _STATUS_STATE_SUCCESS
+        except Exception as exc:  # noqa: BLE001 -- unread is not green; the judgement goes on
+            LOGGER.warning(
+                "auto-merge status read failed, nothing taken back repo=%s number=%s rev=%s: %s",
+                bound.repo, number, head_rev[:12], str(exc)[:_MAX_DM_LOG_CHARS],
+            )
+            return False
+
+    def _take_back_green_automerge_status(self, bound: Binding, number: int, head_rev: str, reason: str) -> bool:
+        """Post `pending` over a green auto-merge status on `head_rev`; True when posted.
+
+        Read first: a head whose newest status is not green gets nothing, so
+        no proposal that was never eligible is left with a standing `pending`.
+        Never raises.
+        """
+        if not self._automerge_status_is_green(bound, number, head_rev):
+            return False
+        try:
+            bound.forge.commit_status_set(
+                bound.api,
+                bound.repo,
+                {
+                    "revision": head_rev,
+                    "state": _STATUS_STATE_PENDING,
+                    "context": RISK_AUTOMERGE_STATUS_CONTEXT,
+                    "description": f"{DM_STATUS_HELD_PREFIX}{reason}"[:_MAX_STATUS_DESC_LEN],
+                },
+            )
+            return True
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.info(
+                "auto-merge status revocation failed repo=%s number=%s: %s",
+                bound.repo, number, str(exc)[:_MAX_DM_LOG_CHARS],
+            )
+            return False
+
     @staticmethod
     def _risk_label_gate(bound: Binding) -> tuple[bool, str]:
         """Check whether this forge supports broker-exclusive proposal labels."""
@@ -6249,8 +6330,19 @@ class VcsBroker:
                         lbl.casefold() == automerge_eligibility.AUTOMERGE_LABEL.casefold()
                         for lbl in carried_auto
                     )
+                    # No label says a green status is on this head where the
+                    # forge carries none or an earlier judgement took it off,
+                    # so the status is read, last: what holds above needs no read.
+                    or self._automerge_status_is_green(bound, number, head_rev)
                 )
             ):
+                # `practice` grants its own label and no green status, so its
+                # reason here is the switch, not the rules that allowed.
+                held_reason = (
+                    eval_reason
+                    if want_auto_eval is None
+                    else AUTOMERGE_SWITCH_NOT_ON_REASON.format(switch=switch)
+                )
                 try:
                     bound.forge.commit_status_set(
                         bound.api,
@@ -6259,7 +6351,7 @@ class VcsBroker:
                             "revision": head_rev,
                             "state": "pending",
                             "context": RISK_AUTOMERGE_STATUS_CONTEXT,
-                            "description": f"held: {eval_reason}"[:_MAX_STATUS_DESC_LEN],
+                            "description": f"held: {held_reason}"[:_MAX_STATUS_DESC_LEN],
                         },
                     )
                 except Exception as exc:  # noqa: BLE001
@@ -6851,6 +6943,18 @@ def refuse_draft_quick_actions(forge: Any, payload: Mapping[str, Any]) -> None:
             status=403,
             code=DRAFT_QUICK_ACTION_CODE,
         )
+
+
+def _automerge_status_install_hold(switch: str) -> str | None:
+    """Why no proposal may keep a green auto-merge status now, whatever it changes, or None."""
+    if switch != _AUTOMERGE_SWITCH_ON:
+        return AUTOMERGE_SWITCH_NOT_ON_REASON.format(switch=switch)
+    hold = automerge_label_hold()
+    if hold is not None:
+        return hold
+    if automation_rules.install_max_risk_ceiling() == _INSTALL_MAX_RISK_OFF:
+        return INSTALL_MAX_RISK_OFF_REASON
+    return None
 
 
 def automerge_label_hold(environ: Mapping[str, str] | None = None) -> str | None:
