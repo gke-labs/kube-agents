@@ -86,10 +86,11 @@ func TestTheSinglePlatformAgentCondition(t *testing.T) {
 		t.Fatalf("the older of two: %s %s", s, r)
 	}
 	if want := "The cluster has 1 other PlatformAgent(s): ns-b/b. Only one PlatformAgent per cluster is supported. " +
-		"The oldest, which a later release keeps, is ns-a/a, this one. A later release will park every PlatformAgent but the oldest."; m != want {
+		"The oldest, which a later release keeps, is ns-a/a, this one. A newer PlatformAgent in the same namespace as an older one is already parked " +
+		"(Ready reason AnotherPlatformAgentInNamespace). A later release will park every PlatformAgent but the oldest."; m != want {
 		t.Fatalf("the older of two:\n got %q\nwant %q", m, want)
 	}
-	if _, _, m := singlePlatformAgentCondition(platformAgentPeersOf(&newer, both)); !strings.Contains(m, ": ns-a/a. ") || !strings.Contains(m, "is ns-a/a. A later") {
+	if _, _, m := singlePlatformAgentCondition(platformAgentPeersOf(&newer, both)); !strings.Contains(m, ": ns-a/a. ") || !strings.Contains(m, "is ns-a/a. A newer") {
 		t.Fatalf("the newer of two names the older as the oldest, not itself: %q", m)
 	}
 

@@ -253,7 +253,7 @@ var platformAgentConditionDocs = []conditionDoc{
 	{
 		Type:    singlePlatformAgentConditionType,
 		Written: "By each pass that reaches the Ready or Degraded status write, from that pass's list of the cluster's PlatformAgents, and again when another PlatformAgent is created, deleted or starts deleting. A pass that cannot list them leaves it as it stands",
-		Meaning: "Whether this is the cluster's only PlatformAgent. One PlatformAgent per cluster is supported. `True`, `Single`: no other PlatformAgent exists, leaving out any being deleted. `False`, `OtherPlatformAgents`: the message names the others as namespace/name, up to 10 and then how many more, and names the oldest (the earliest created, ties broken by namespace/name), which a later release keeps reconciling while it parks every other PlatformAgent. Every agent goes on reconciling meanwhile. Neither `Ready` nor `Degraded` follows it.",
+		Meaning: "Whether this is the cluster's only PlatformAgent. One PlatformAgent per cluster is supported. `True`, `Single`: no other PlatformAgent exists, leaving out any being deleted. `False`, `OtherPlatformAgents`: the message names the others as namespace/name, up to 10 and then how many more, and names the oldest (the earliest created, ties broken by namespace/name), which a later release keeps reconciling while it parks every other PlatformAgent. A newer agent in the same namespace as an older one is already parked, with `Ready` reason `AnotherPlatformAgentInNamespace`, and still sets this condition; agents in other namespaces go on reconciling meanwhile. Neither `Ready` nor `Degraded` follows it.",
 	},
 	{
 		Type:    hostPathDroppedConditionType,

@@ -41,9 +41,11 @@ import (
 // It is True, reason Single, when no other agent that isn't being deleted
 // exists, and False, reason OtherPlatformAgents, naming them, when any does.
 // It also names the oldest (oldestPlatformAgent), which a later release
-// keeps reconciling while it parks the rest. Both status writers set it
-// from what the pass read (withPlatformAgentPeers), and a pass that could
-// not list the agents leaves it as it stands.
+// keeps reconciling while it parks the rest. A newer agent in the same
+// namespace as an older one is already parked (platformagent_park.go), and
+// its pass still sets this condition. Both status writers set it from what
+// the pass read (withPlatformAgentPeers), and a pass that could not list the
+// agents leaves it as it stands.
 const singlePlatformAgentConditionType = "SinglePlatformAgent"
 
 const (
@@ -133,7 +135,8 @@ func singlePlatformAgentCondition(p platformAgentPeers) (metav1.ConditionStatus,
 	}
 	return metav1.ConditionFalse, singlePlatformAgentReasonOthers, fmt.Sprintf(
 		"The cluster has %d other PlatformAgent(s): %s%s. Only one PlatformAgent per cluster is supported. "+
-			"The oldest, which a later release keeps, is %s%s. A later release will park every PlatformAgent but the oldest.",
+			"The oldest, which a later release keeps, is %s%s. A newer PlatformAgent in the same namespace as an older one is already parked "+
+			"(Ready reason AnotherPlatformAgentInNamespace). A later release will park every PlatformAgent but the oldest.",
 		len(p.others), strings.Join(names, ", "), more, p.oldest, which)
 }
 
