@@ -58,10 +58,23 @@ const (
 	partialMetadataObjMarker      = "as=PartialObjectMetadata"
 	partialMetadataObjContentType = "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1"
 	serverMajorVersion            = "1"
-	serverMinorVersion            = "34"
-	serverGitVersion              = "v1.34.1-gke.1000000"
-	serverPlatform                = "linux/amd64"
+
+	// The kinds of the discovery and metadata documents the fake writes.
+	partialMetadataKind     = "PartialObjectMetadata"
+	partialMetadataListKind = "PartialObjectMetadataList"
+	apiVersionsKind         = "APIVersions"
+	apiResourceListKind     = "APIResourceList"
+	apiGroupListKind        = "APIGroupList"
+	// nameIndexSeparator precedes the index that ends a generated name.
+	nameIndexSeparator = "-"
+	serverMinorVersion = "34"
+	serverGitVersion   = "v1.34.1-gke.1000000"
+	serverPlatform     = "linux/amd64"
 )
+
+// readVerbs is what discovery advertises for every kind: the fake serves reads
+// and no writes. Shared and never modified.
+var readVerbs = metav1.Verbs{"get", "list", "watch"}
 
 func wantsPartialMetadataList(accept string) bool {
 	return strings.Contains(accept, partialMetadataMarker)
@@ -75,7 +88,7 @@ func partialMetaFrom(acc metav1.Object) metav1.PartialObjectMetadata {
 	return metav1.PartialObjectMetadata{
 		TypeMeta: metav1.TypeMeta{
 			APIVersion: metav1.SchemeGroupVersion.String(),
-			Kind:       "PartialObjectMetadata",
+			Kind:       partialMetadataKind,
 		},
 		ObjectMeta: metav1.ObjectMeta{
 			Name:              acc.GetName(),
@@ -105,7 +118,7 @@ func writePartialMetadataList(w http.ResponseWriter, items []runtime.Object, lm 
 	out := metav1.PartialObjectMetadataList{
 		TypeMeta: metav1.TypeMeta{
 			APIVersion: metav1.SchemeGroupVersion.String(),
-			Kind:       "PartialObjectMetadataList",
+			Kind:       partialMetadataListKind,
 		},
 		ListMeta: lm,
 		Items:    make([]metav1.PartialObjectMetadata, 0, len(items)),
@@ -123,7 +136,7 @@ func writePartialMetadataList(w http.ResponseWriter, items []runtime.Object, lm 
 }
 
 func decimalSuffixIndex(name string) (int, bool) {
-	dash := strings.LastIndex(name, "-")
+	dash := strings.LastIndex(name, nameIndexSeparator)
 	if dash < 0 || dash == len(name)-1 {
 		return 0, false
 	}
@@ -149,25 +162,25 @@ func (h *Handler) serveDiscovery(w http.ResponseWriter, r *http.Request) bool {
 		}
 	case apiPath:
 		payload = metav1.APIVersions{
-			TypeMeta: metav1.TypeMeta{Kind: "APIVersions"},
+			TypeMeta: metav1.TypeMeta{Kind: apiVersionsKind},
 			Versions: []string{apiVersionV1},
 		}
 	case apiV1Path:
 		payload = metav1.APIResourceList{
-			TypeMeta:     metav1.TypeMeta{Kind: "APIResourceList"},
+			TypeMeta:     metav1.TypeMeta{Kind: apiResourceListKind},
 			GroupVersion: apiVersionV1,
 			APIResources: []metav1.APIResource{
-				{Name: "namespaces", SingularName: "namespace", Namespaced: false, Kind: "Namespace", Verbs: metav1.Verbs{"get", "list", "watch"}},
-				{Name: "nodes", SingularName: "node", Namespaced: false, Kind: "Node", Verbs: metav1.Verbs{"get", "list", "watch"}},
-				{Name: "pods", SingularName: "pod", Namespaced: true, Kind: "Pod", Verbs: metav1.Verbs{"get", "list", "watch"}},
-				{Name: "services", SingularName: "service", Namespaced: true, Kind: "Service", Verbs: metav1.Verbs{"get", "list", "watch"}},
-				{Name: "events", SingularName: "event", Namespaced: true, Kind: "Event", Verbs: metav1.Verbs{"get", "list", "watch"}},
-				{Name: "resourcequotas", SingularName: "resourcequota", Namespaced: true, Kind: "ResourceQuota", Verbs: metav1.Verbs{"get", "list", "watch"}},
+				{Name: "namespaces", SingularName: "namespace", Namespaced: false, Kind: "Namespace", Verbs: readVerbs},
+				{Name: "nodes", SingularName: "node", Namespaced: false, Kind: "Node", Verbs: readVerbs},
+				{Name: "pods", SingularName: "pod", Namespaced: true, Kind: "Pod", Verbs: readVerbs},
+				{Name: "services", SingularName: "service", Namespaced: true, Kind: "Service", Verbs: readVerbs},
+				{Name: "events", SingularName: "event", Namespaced: true, Kind: "Event", Verbs: readVerbs},
+				{Name: "resourcequotas", SingularName: "resourcequota", Namespaced: true, Kind: "ResourceQuota", Verbs: readVerbs},
 			},
 		}
 	case apisPath:
 		payload = metav1.APIGroupList{
-			TypeMeta: metav1.TypeMeta{Kind: "APIGroupList", APIVersion: apiVersionV1},
+			TypeMeta: metav1.TypeMeta{Kind: apiGroupListKind, APIVersion: apiVersionV1},
 			Groups: []metav1.APIGroup{
 				apiGroup(appsv1.GroupName, appsv1.SchemeGroupVersion.Version),
 				apiGroup(batchv1.GroupName, batchv1.SchemeGroupVersion.Version),
@@ -177,38 +190,38 @@ func (h *Handler) serveDiscovery(w http.ResponseWriter, r *http.Request) bool {
 		}
 	case apisAppsV1Path:
 		payload = metav1.APIResourceList{
-			TypeMeta:     metav1.TypeMeta{Kind: "APIResourceList", APIVersion: apiVersionV1},
+			TypeMeta:     metav1.TypeMeta{Kind: apiResourceListKind, APIVersion: apiVersionV1},
 			GroupVersion: appsv1.SchemeGroupVersion.String(),
 			APIResources: []metav1.APIResource{
-				{Name: "deployments", SingularName: "deployment", Namespaced: true, Kind: "Deployment", Verbs: metav1.Verbs{"get", "list", "watch"}},
-				{Name: "replicasets", SingularName: "replicaset", Namespaced: true, Kind: "ReplicaSet", Verbs: metav1.Verbs{"get", "list", "watch"}},
-				{Name: "statefulsets", SingularName: "statefulset", Namespaced: true, Kind: "StatefulSet", Verbs: metav1.Verbs{"get", "list", "watch"}},
-				{Name: "daemonsets", SingularName: "daemonset", Namespaced: true, Kind: "DaemonSet", Verbs: metav1.Verbs{"get", "list", "watch"}},
+				{Name: "deployments", SingularName: "deployment", Namespaced: true, Kind: "Deployment", Verbs: readVerbs},
+				{Name: "replicasets", SingularName: "replicaset", Namespaced: true, Kind: "ReplicaSet", Verbs: readVerbs},
+				{Name: "statefulsets", SingularName: "statefulset", Namespaced: true, Kind: "StatefulSet", Verbs: readVerbs},
+				{Name: "daemonsets", SingularName: "daemonset", Namespaced: true, Kind: "DaemonSet", Verbs: readVerbs},
 			},
 		}
 	case apisBatchV1Path:
 		payload = metav1.APIResourceList{
-			TypeMeta:     metav1.TypeMeta{Kind: "APIResourceList", APIVersion: apiVersionV1},
+			TypeMeta:     metav1.TypeMeta{Kind: apiResourceListKind, APIVersion: apiVersionV1},
 			GroupVersion: batchv1.SchemeGroupVersion.String(),
 			APIResources: []metav1.APIResource{
-				{Name: "jobs", SingularName: "job", Namespaced: true, Kind: "Job", Verbs: metav1.Verbs{"get", "list", "watch"}},
-				{Name: "cronjobs", SingularName: "cronjob", Namespaced: true, Kind: "CronJob", Verbs: metav1.Verbs{"get", "list", "watch"}},
+				{Name: "jobs", SingularName: "job", Namespaced: true, Kind: "Job", Verbs: readVerbs},
+				{Name: "cronjobs", SingularName: "cronjob", Namespaced: true, Kind: "CronJob", Verbs: readVerbs},
 			},
 		}
 	case apisAutoscalingPath:
 		payload = metav1.APIResourceList{
-			TypeMeta:     metav1.TypeMeta{Kind: "APIResourceList", APIVersion: apiVersionV1},
+			TypeMeta:     metav1.TypeMeta{Kind: apiResourceListKind, APIVersion: apiVersionV1},
 			GroupVersion: autoscalingv2.SchemeGroupVersion.String(),
 			APIResources: []metav1.APIResource{
-				{Name: "horizontalpodautoscalers", SingularName: "horizontalpodautoscaler", Namespaced: true, Kind: "HorizontalPodAutoscaler", Verbs: metav1.Verbs{"get", "list", "watch"}},
+				{Name: "horizontalpodautoscalers", SingularName: "horizontalpodautoscaler", Namespaced: true, Kind: "HorizontalPodAutoscaler", Verbs: readVerbs},
 			},
 		}
 	case apisPolicyV1Path:
 		payload = metav1.APIResourceList{
-			TypeMeta:     metav1.TypeMeta{Kind: "APIResourceList", APIVersion: apiVersionV1},
+			TypeMeta:     metav1.TypeMeta{Kind: apiResourceListKind, APIVersion: apiVersionV1},
 			GroupVersion: policyv1.SchemeGroupVersion.String(),
 			APIResources: []metav1.APIResource{
-				{Name: "poddisruptionbudgets", SingularName: "poddisruptionbudget", Namespaced: true, Kind: "PodDisruptionBudget", Verbs: metav1.Verbs{"get", "list", "watch"}},
+				{Name: "poddisruptionbudgets", SingularName: "poddisruptionbudget", Namespaced: true, Kind: "PodDisruptionBudget", Verbs: readVerbs},
 			},
 		}
 	default:
@@ -231,11 +244,15 @@ func apiGroup(name, ver string) metav1.APIGroup {
 
 func extendedKinds(gen *Generator, sizes Sizes) []*kind {
 	nsCount := sizes.Namespaces
-	hasExtendedNamespaced := sizes.Services > 0 || sizes.Deployments > 0 ||
+	// A namespace is served for every namespaced object the cluster holds,
+	// Pods and Events included, so a client that lists Namespaces and walks
+	// each one reaches them.
+	hasNamespaced := sizes.Pods > 0 || sizes.Events > 0 ||
+		sizes.Services > 0 || sizes.Deployments > 0 ||
 		sizes.ReplicaSets > 0 || sizes.StatefulSets > 0 || sizes.DaemonSets > 0 ||
 		sizes.Jobs > 0 || sizes.CronJobs > 0 || sizes.HPAs > 0 ||
 		sizes.PDBs > 0 || sizes.ResourceQuotas > 0
-	if nsCount == 0 && hasExtendedNamespaced {
+	if nsCount == 0 && hasNamespaced {
 		nsCount = gen.effectiveNamespaceCount()
 	}
 	return []*kind{

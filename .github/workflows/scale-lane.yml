@@ -42,7 +42,6 @@ on:
       - "k8s-operator/cmd/kwok-load/**"
       # The seeder reuses this package's object generator, so a change to the
       # shapes it emits changes what the lane measures.
-      - "k8s-operator/internal/testing/fakeapiserver/**"
       - "k8s-operator/pkg/fakeapiserver/**"
       # The proxy is what both jobs measure, so a change to its code runs
       # them: two jobs on the smoke profile, about five minutes of runner
