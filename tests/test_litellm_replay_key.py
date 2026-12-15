@@ -343,7 +343,9 @@ class KillSwitchTest(unittest.TestCase):
 
     def test_any_other_value_fails_the_render(self):
         sets = _PROXY_ON + ("litellm.replayShadow.litellmKey=partial",)
-        self.assertNotEqual(_helm_template(sets).returncode, 0, "the schema refuses it")
+        res = _helm_template(sets)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("schema", res.stderr, "the schema refuses it")
         res = _helm_template(sets, extra=("--skip-schema-validation",))
         self.assertNotEqual(res.returncode, 0, "so does the template, without the schema")
         self.assertIn("litellmKey", res.stderr)

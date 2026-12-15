@@ -469,6 +469,10 @@ class ReaderTest(unittest.TestCase):
                                 "general_settings:\n  inner: some text\n    master_key: os.environ/LITELLM_MASTER_KEY\n")
         read = K.answer_config_yaml(config, PINNED)
         self.assertIn("master_key: os.environ/LITELLM_MASTER_KEY", read.text)
+        # Under a top-level key with a value, the indented line still continues it.
+        config = CONFIG.replace("general_settings:\n  master_key: os.environ/LITELLM_MASTER_KEY\n",
+                                "general_settings: some text\n  master_key: os.environ/LITELLM_MASTER_KEY\n")
+        self.assertIn("master_key: os.environ/LITELLM_MASTER_KEY", K.answer_config_yaml(config, PINNED).text)
 
     def test_a_block_indicator_on_a_top_level_or_neutral_key_falls_back(self):
         for indicator in ("|", ">", "|-", ">-", "|+", "|2"):
@@ -479,6 +483,9 @@ class ReaderTest(unittest.TestCase):
                               f"  require_auth_for_metrics_endpoint: {indicator}\n    false\n")):
                 with self.subTest(indicator=indicator, line=new.split(":")[0]):
                     self.assertEqual(classify(files(edited(old, new))).fallback, K.FALLBACK_CONFIG_UNPARSED)
+                # An empty block scalar, with nothing under it to continue.
+                empty = edited("  master_key: os.environ/LITELLM_MASTER_KEY\n", f"  master_key: {indicator}\n")
+                self.assertEqual(classify(files(empty)).fallback, K.FALLBACK_CONFIG_UNPARSED)
 
     def test_a_quote_inside_a_plain_scalar_falls_back(self):
         """A quote opens only where a scalar starts; read anywhere else, it can hide keyed lines.
@@ -506,7 +513,7 @@ class ReaderTest(unittest.TestCase):
                     config = twin.format(q1=q1, q2=q2, model=model, tokens=tokens)
                     with self.assertRaises(K.Unparsed):
                         K.answer_config_yaml(config, PINNED)
-        for line in ("  a: it's", '  a: say "hi"', "  a: [x, y'z]", "  a: -'x'", "  a:'x'"):
+        for line in ("  a: it's", '  a: say "hi"', "  a: [x, y'z]", "  a: -'x'", "  a:'x'", "  -'x'"):
             with self.subTest(line=line):
                 with self.assertRaises(K.Unparsed):
                     K.answer_config_yaml("general_settings:\n" + line + "\n", PINNED)
