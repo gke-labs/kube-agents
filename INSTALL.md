@@ -1212,6 +1212,7 @@ kubectl apply -f config/admission/a2a-gateway-pod-policy.yaml
 kubectl apply -f config/admission/a2a-dispatcher-job-policy.yaml
 kubectl apply -f config/admission/agentschedule-builtin-policy.yaml
 kubectl apply -f config/admission/agentschedule-creator-policy.yaml
+kubectl apply -f config/admission/agentschedule-provenance-policy.yaml
 kubectl apply -f config/admission/operator-rbac-policy.yaml
 # Setting, changing or removing a Tier's spec.permissions, or deleting a Tier that has them,
 # needs escalate on clusterroles.
