@@ -1,0 +1,462 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
+)
+
+// The per-tier identity switch (#9522, design #9489): spec.security.tierIdentity,
+// the TierIdentityReady condition, status.tierIdentity, and A2A_TIER_IDENTITY
+// on the gateway, the broker and kube-proxy.
+//
+// Two gates keep Enabled from ever being a half-switch. This release's: every
+// entry of tierIdentityPrerequisites is in it. This install's: the broker's own
+// tier-identity probe has passed for every in-scope cluster and tier. Enabled
+// renders the env only after both, the first time; then it stays on, and a
+// cluster or tier that stops passing has its commands refused by the broker
+// and kube-proxy, never sent on the shared identity.
+const (
+	tierIdentityReadyConditionType = "TierIdentityReady"
+
+	// tierIdentityEnvVar is the one switch every component reads: "true" is
+	// on, anything else (unset included) is off.
+	tierIdentityEnvVar  = "A2A_TIER_IDENTITY"
+	tierIdentityEnvOn   = "true"
+	tierIdentityEnabled = "Enabled"
+
+	reasonTierIdentityPrerequisitesMissing    = "PrerequisitesMissing"
+	reasonTierIdentityTiersWithoutPermissions = "TiersWithoutPermissions"
+	reasonTierIdentityProbeUnavailable        = "ProbeUnavailable"
+	reasonTierIdentityProbeStale              = "ProbeStale"
+	reasonTierIdentityNoClusters              = "NoClustersProbed"
+	reasonTierIdentityClustersNotReady        = "ClustersNotReady"
+	reasonTierIdentityReadyNotEnabled         = "ReadyNotEnabled"
+	reasonTierIdentityReady                   = "Ready"
+
+	// tierIdentityResultsPath is where the broker serves its last probe run,
+	// read-only, behind its control credential (#9520). A read never mints.
+	tierIdentityResultsPath = "/tier-identity"
+
+	// tierIdentityProbeInterval is how often the broker runs its probe; a
+	// run older than two intervals is stale.
+	tierIdentityProbeInterval = 10 * time.Minute
+
+	// tierIdentityMaxFailuresNamed bounds how many failing cluster and tier
+	// pairs the condition's message names before it counts the rest.
+	tierIdentityMaxFailuresNamed = 5
+
+	// tierIdentityMaxMessageChars caps the condition's message (the API
+	// server allows 32768; this keeps it readable in kubectl).
+	tierIdentityMaxMessageChars = 1024
+)
+
+// tierIdentityPrerequisite is a piece tier identity needs that ships in a
+// release of its own. Each one's pull request sets InRelease in the same
+// change, with a test, so the table is all true exactly when this release can
+// run tier identity.
+type tierIdentityPrerequisite struct {
+	Issue     string
+	What      string
+	InRelease bool
+}
+
+var tierIdentityPrerequisites = []tierIdentityPrerequisite{
+	{Issue: "#9520", What: "the broker's per-tier token mint", InRelease: false},
+	{Issue: "#9521", What: "kube-proxy's per-tier token mint", InRelease: false},
+	{Issue: "#9693", What: "a fresh session pod when a thread's tier changes", InRelease: false},
+}
+
+// missingTierIdentityPrerequisites returns the prerequisites this release
+// lacks.
+func missingTierIdentityPrerequisites() []tierIdentityPrerequisite {
+	var missing []tierIdentityPrerequisite
+	for _, p := range tierIdentityPrerequisites {
+		if !p.InRelease {
+			missing = append(missing, p)
+		}
+	}
+	return missing
+}
+
+// tierIdentitySetting is spec.security.tierIdentity, "" when unset.
+func tierIdentitySetting(agent *agentv1alpha1.PlatformAgent) string {
+	if agent == nil || agent.Spec.Security == nil {
+		return ""
+	}
+	return agent.Spec.Security.TierIdentity
+}
+
+// tierIdentityActive reports whether the components run with tier identity
+// on: Enabled, this release carries every prerequisite, and the switch has
+// taken effect (status.tierIdentity.activatedGeneration).
+func tierIdentityActive(agent *agentv1alpha1.PlatformAgent) bool {
+	return tierIdentitySetting(agent) == tierIdentityEnabled &&
+		len(missingTierIdentityPrerequisites()) == 0 &&
+		agent.Status.TierIdentity != nil && agent.Status.TierIdentity.ActivatedGeneration > 0
+}
+
+// tierIdentityEnv is the env the gateway, the broker and kube-proxy carry for
+// the switch: A2A_TIER_IDENTITY=true while it is active, nothing otherwise.
+func tierIdentityEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
+	if !tierIdentityActive(agent) {
+		return nil
+	}
+	return []corev1.EnvVar{{Name: tierIdentityEnvVar, Value: tierIdentityEnvOn}}
+}
+
+// tierIdentityResults is the broker's last tier-identity probe run, as it
+// serves it at tierIdentityResultsPath.
+type tierIdentityResults struct {
+	// ProbedAt is when the run finished.
+	ProbedAt time.Time `json:"probedAt"`
+	// ServiceAccountUniqueID is the broker Google service account's numeric
+	// unique ID.
+	ServiceAccountUniqueID string `json:"serviceAccountUniqueID,omitempty"`
+	// Clusters is every in-scope cluster the run reached.
+	Clusters []tierIdentityClusterResult `json:"clusters"`
+}
+
+type tierIdentityClusterResult struct {
+	// Cluster is project/location/name.
+	Cluster string                   `json:"cluster"`
+	Tiers   []tierIdentityTierResult `json:"tiers"`
+}
+
+type tierIdentityTierResult struct {
+	Tier string `json:"tier"`
+	// Mint and Read are "ok", or why the mint of the tier's ServiceAccount
+	// token, or the read its rules allow, failed.
+	Mint string `json:"mint"`
+	Read string `json:"read"`
+}
+
+// tierIdentityResultsSource reads the broker's last probe run. unavailable is
+// set, and results nil, when no broker serves one; it says why.
+type tierIdentityResultsSource interface {
+	Read(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (results *tierIdentityResults, unavailable string, err error)
+}
+
+// brokerTierIdentityResults reads the results from each Ready broker pod's
+// control listener, with the control credential. The first pod that serves
+// them wins.
+type brokerTierIdentityResults struct{ r *PlatformAgentReconciler }
+
+func (b brokerTierIdentityResults) Read(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (*tierIdentityResults, string, error) {
+	bearer, ok, err := b.r.readCredentialProxyControlBearer(ctx, agent)
+	if err != nil {
+		return nil, "", err
+	}
+	if !ok {
+		return nil, "the broker has no control credential yet", nil
+	}
+	pods := &corev1.PodList{}
+	if err := b.r.podReader().List(ctx, pods, client.InNamespace(agent.Namespace), client.MatchingLabels(credentialProxySelector(agent))); err != nil {
+		return nil, "", err
+	}
+	var why []string
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if !isPodReady(pod) || pod.Status.PodIP == "" || pod.DeletionTimestamp != nil {
+			continue
+		}
+		res, reason := b.readPod(ctx, pod.Status.PodIP, bearer)
+		if res != nil {
+			return res, "", nil
+		}
+		why = append(why, fmt.Sprintf("pod %s %s", pod.Name, reason))
+	}
+	if len(why) == 0 {
+		return nil, "no Ready broker pod", nil
+	}
+	return nil, strings.Join(why, "; "), nil
+}
+
+func (b brokerTierIdentityResults) readPod(ctx context.Context, podIP, bearer string) (*tierIdentityResults, string) {
+	url := fmt.Sprintf("%s://%s%s", credentialProxyControlScheme, net.JoinHostPort(podIP, strconv.Itoa(int(credentialProxyMetricsPort))), tierIdentityResultsPath)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, "can't be asked: " + err.Error()
+	}
+	req.Header.Set("Authorization", credentialProxyControlBearerPrefix+bearer)
+	resp, err := b.r.brokerControlHTTPClient().Do(req)
+	if err != nil {
+		return nil, "didn't answer: " + err.Error()
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, credentialProxyControlMaxBodyBytes))
+	if err != nil {
+		return nil, "answered unreadably: " + err.Error()
+	}
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusNotFound:
+		return nil, "doesn't serve " + tierIdentityResultsPath + ": its image predates #9520, or it has no control credential"
+	case http.StatusUnauthorized:
+		return nil, "refused the control credential"
+	default:
+		return nil, "answered " + strconv.Itoa(resp.StatusCode)
+	}
+	var res tierIdentityResults
+	if err := json.Unmarshal(body, &res); err != nil {
+		return nil, "served results that don't parse: " + err.Error()
+	}
+	if res.ProbedAt.IsZero() {
+		return nil, "served results with no probe time"
+	}
+	return &res, ""
+}
+
+func (r *PlatformAgentReconciler) tierIdentityResultsSource() tierIdentityResultsSource {
+	if r.TierIdentityResults != nil {
+		return r.TierIdentityResults
+	}
+	return brokerTierIdentityResults{r: r}
+}
+
+// tierIdentityReadEvery bounds how often a reconcile reads the broker's
+// results: the broker reruns its probe every tierIdentityProbeInterval, so a
+// pass inside this window reuses the last read.
+const tierIdentityReadEvery = time.Minute
+
+type tierIdentityCachedRead struct {
+	at          time.Time
+	generation  int64
+	results     *tierIdentityResults
+	unavailable string
+}
+
+// tierIdentityCache keeps each agent's last read of the broker's results.
+type tierIdentityCache struct {
+	mu    sync.Mutex
+	reads map[types.UID]tierIdentityCachedRead
+}
+
+// readTierIdentityResults reads the broker's results, reusing a read of the
+// same generation made within tierIdentityReadEvery.
+func (r *PlatformAgentReconciler) readTierIdentityResults(ctx context.Context, agent *agentv1alpha1.PlatformAgent, now time.Time) (*tierIdentityResults, string, error) {
+	c := &r.tierIdentityReads
+	c.mu.Lock()
+	last, ok := c.reads[agent.UID]
+	c.mu.Unlock()
+	if ok && last.generation == agent.Generation && now.Sub(last.at) < tierIdentityReadEvery {
+		return last.results, last.unavailable, nil
+	}
+	results, unavailable, err := r.tierIdentityResultsSource().Read(ctx, agent)
+	if err != nil {
+		return nil, "", err
+	}
+	c.mu.Lock()
+	if c.reads == nil {
+		c.reads = map[types.UID]tierIdentityCachedRead{}
+	}
+	c.reads[agent.UID] = tierIdentityCachedRead{at: now, generation: agent.Generation, results: results, unavailable: unavailable}
+	c.mu.Unlock()
+	return results, unavailable, nil
+}
+
+// tierIdentityVerdict is TierIdentityReady's status, reason and message.
+type tierIdentityVerdict struct {
+	Status  metav1.ConditionStatus
+	Reason  string
+	Message string
+}
+
+// evaluateTierIdentity decides TierIdentityReady from the release's
+// prerequisites, the Tiers, and the broker's last probe run. active says
+// whether the switch has already taken effect, which a failing verdict then
+// says stays on.
+func evaluateTierIdentity(setting string, active bool, tiers []agentv1alpha1.Tier, results *tierIdentityResults, unavailable string, now time.Time) tierIdentityVerdict {
+	notReady := func(reason, msg string) tierIdentityVerdict {
+		if active {
+			msg += "; tier identity stays on: commands on the clusters and tiers named are refused until they pass"
+		}
+		return tierIdentityVerdict{Status: metav1.ConditionFalse, Reason: reason, Message: msg}
+	}
+	if missing := missingTierIdentityPrerequisites(); len(missing) > 0 {
+		parts := make([]string, len(missing))
+		for i, p := range missing {
+			parts[i] = fmt.Sprintf("%s (%s)", p.What, p.Issue)
+		}
+		return tierIdentityVerdict{Status: metav1.ConditionFalse, Reason: reasonTierIdentityPrerequisitesMissing,
+			Message: "tier identity can't take effect in this release: it needs " + strings.Join(parts, ", ") + "; nothing has changed"}
+	}
+	var bare []string
+	for i := range tiers {
+		t := &tiers[i]
+		if t.DeletionTimestamp != nil {
+			continue
+		}
+		if t.Spec.Permissions == nil {
+			bare = append(bare, t.Name)
+		}
+	}
+	sort.Strings(bare)
+	if len(bare) > 0 {
+		return notReady(reasonTierIdentityTiersWithoutPermissions,
+			fmt.Sprintf("tiers %s have no spec.permissions; with tier identity on they are refused", strings.Join(bare, ", ")))
+	}
+	if results == nil {
+		return notReady(reasonTierIdentityProbeUnavailable, "the broker serves no tier-identity results: "+unavailable)
+	}
+	if age := now.Sub(results.ProbedAt); age > 2*tierIdentityProbeInterval {
+		return notReady(reasonTierIdentityProbeStale,
+			fmt.Sprintf("the broker's last tier-identity run was at %s, %s ago", results.ProbedAt.UTC().Format(time.RFC3339), age.Round(time.Minute)))
+	}
+	if len(results.Clusters) == 0 {
+		return notReady(reasonTierIdentityNoClusters, "the broker's last tier-identity run reached no in-scope cluster")
+	}
+	var failing []string
+	failedClusters, tierNames := 0, map[string]bool{}
+	for _, c := range results.Clusters {
+		bad := false
+		for _, t := range c.Tiers {
+			tierNames[t.Tier] = true
+			switch {
+			case t.Mint != "ok":
+				failing = append(failing, fmt.Sprintf("%s tier %s: mint: %s", c.Cluster, t.Tier, t.Mint))
+				bad = true
+			case t.Read != "ok":
+				failing = append(failing, fmt.Sprintf("%s tier %s: read: %s", c.Cluster, t.Tier, t.Read))
+				bad = true
+			}
+		}
+		if len(c.Tiers) == 0 {
+			failing = append(failing, c.Cluster+": no tier probed")
+			bad = true
+		}
+		if bad {
+			failedClusters++
+		}
+	}
+	if len(failing) > 0 {
+		named := failing
+		more := ""
+		if len(named) > tierIdentityMaxFailuresNamed {
+			named = named[:tierIdentityMaxFailuresNamed]
+			more = fmt.Sprintf("; %d more", len(failing)-tierIdentityMaxFailuresNamed)
+		}
+		return notReady(reasonTierIdentityClustersNotReady,
+			fmt.Sprintf("%d of %d clusters not ready: %s%s", failedClusters, len(results.Clusters), strings.Join(named, "; "), more))
+	}
+	summary := fmt.Sprintf("every tier minted and read on %d clusters (%d tiers)", len(results.Clusters), len(tierNames))
+	if setting != tierIdentityEnabled {
+		return tierIdentityVerdict{Status: metav1.ConditionTrue, Reason: reasonTierIdentityReadyNotEnabled,
+			Message: summary + "; set spec.security.tierIdentity: Enabled to turn it on"}
+	}
+	return tierIdentityVerdict{Status: metav1.ConditionTrue, Reason: reasonTierIdentityReady, Message: summary}
+}
+
+// reconcileTierIdentity observes the switch and writes TierIdentityReady and
+// status.tierIdentity onto agent, persisting them only when they changed.
+// It runs before the render copy is taken, so the gateway, broker and
+// kube-proxy builders read the activation it records.
+func (r *PlatformAgentReconciler) reconcileTierIdentity(ctx context.Context, agent *agentv1alpha1.PlatformAgent) error {
+	before := agent.Status.DeepCopy()
+	setting := tierIdentitySetting(agent)
+	if setting == "" {
+		apimeta.RemoveStatusCondition(&agent.Status.Conditions, tierIdentityReadyConditionType)
+		agent.Status.TierIdentity = nil
+	} else {
+		tiers := &agentv1alpha1.TierList{}
+		if err := r.a2aReader().List(ctx, tiers, client.InNamespace(agent.Namespace)); err != nil && !apimeta.IsNoMatchError(err) {
+			return err
+		}
+		now := time.Now()
+		var results *tierIdentityResults
+		unavailable := ""
+		if len(missingTierIdentityPrerequisites()) == 0 {
+			var err error
+			results, unavailable, err = r.readTierIdentityResults(ctx, agent, now)
+			if err != nil {
+				return err
+			}
+		}
+		st := agent.Status.TierIdentity
+		if st == nil {
+			st = &agentv1alpha1.TierIdentityStatus{}
+		}
+		if setting != tierIdentityEnabled {
+			st.ActivatedGeneration = 0
+		}
+		v := evaluateTierIdentity(setting, tierIdentityActive(agent), tiers.Items, results, unavailable, now)
+		if setting == tierIdentityEnabled && st.ActivatedGeneration == 0 && v.Status == metav1.ConditionTrue {
+			st.ActivatedGeneration = agent.Generation
+		}
+		if results != nil {
+			st.BrokerServiceAccountUniqueID = results.ServiceAccountUniqueID
+			probed := metav1.NewTime(results.ProbedAt)
+			st.LastProbeTime = &probed
+		}
+		if st.ActivatedGeneration > 0 {
+			v.Message = fmt.Sprintf("active since generation %d; %s", st.ActivatedGeneration, v.Message)
+		}
+		agent.Status.TierIdentity = st
+		apimeta.SetStatusCondition(&agent.Status.Conditions, metav1.Condition{
+			Type:               tierIdentityReadyConditionType,
+			Status:             v.Status,
+			Reason:             v.Reason,
+			Message:            truncateForCondition(v.Message, tierIdentityMaxMessageChars),
+			ObservedGeneration: agent.Generation,
+		})
+	}
+	if tierIdentityStatusEqual(before, &agent.Status) {
+		return nil
+	}
+	return r.Status().Update(ctx, agent)
+}
+
+// tierIdentityStatusEqual compares the parts of two statuses the switch
+// writes: its condition (time aside) and status.tierIdentity.
+func tierIdentityStatusEqual(a, b *agentv1alpha1.AgentStatus) bool {
+	ca := apimeta.FindStatusCondition(a.Conditions, tierIdentityReadyConditionType)
+	cb := apimeta.FindStatusCondition(b.Conditions, tierIdentityReadyConditionType)
+	if (ca == nil) != (cb == nil) {
+		return false
+	}
+	if ca != nil && (ca.Status != cb.Status || ca.Reason != cb.Reason || ca.Message != cb.Message || ca.ObservedGeneration != cb.ObservedGeneration) {
+		return false
+	}
+	ta, tb := a.TierIdentity, b.TierIdentity
+	if (ta == nil) != (tb == nil) {
+		return false
+	}
+	if ta == nil {
+		return true
+	}
+	return ta.ActivatedGeneration == tb.ActivatedGeneration &&
+		ta.BrokerServiceAccountUniqueID == tb.BrokerServiceAccountUniqueID &&
+		ta.LastProbeTime.Equal(tb.LastProbeTime)
+}

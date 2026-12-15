@@ -314,6 +314,9 @@ func buildKubeProxyDeploymentWithGateEnv(agent *agentv1alpha1.PlatformAgent, otl
 	// cluster's API from the same scope.json the credential broker reads, and checks
 	// in-cluster as the cluster the harness names (kubeProxyHostClusterID).
 	envVars = append(envVars, corev1.EnvVar{Name: "KUBE_PROXY_SCOPE_FILE", Value: path.Join(brokerScopeDir, scopeFileName)})
+	// The per-tier identity switch, only while it is active
+	// (platformagent_tier_identity.go).
+	envVars = append(envVars, tierIdentityEnv(agent)...)
 	// spec.hold: the same refusal from a file that changes without a roll.
 	envVars = append(envVars, corev1.EnvVar{Name: kubeProxyHoldFileEnvVar, Value: holdFilePath()})
 	if host := kubeProxyHostClusterID(agent); host != "" {

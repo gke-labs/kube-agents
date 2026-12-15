@@ -2337,6 +2337,20 @@ type SecuritySpec struct {
 	// renamed reads as new.
 	// +optional
 	DisallowSecretsRead *bool `json:"disallowSecretsRead,omitempty"`
+
+	// TierIdentity is the per-tier identity switch (#9489): with it Enabled,
+	// cluster commands run as each tier's own Kubernetes ServiceAccount on the
+	// target cluster, minted per command, instead of the broker's shared
+	// identity. Absent reads as Disabled.
+	//
+	// Enabled takes effect only once this release carries every piece it needs
+	// and the TierIdentityReady condition has been True for this generation;
+	// until then the condition says what is missing and nothing changes. Once
+	// active it stays on: a cluster or tier that stops passing has its commands
+	// refused, never sent on the shared identity.
+	// +kubebuilder:validation:Enum=Disabled;Enabled
+	// +optional
+	TierIdentity string `json:"tierIdentity,omitempty"`
 }
 
 // WorkloadIdentityFederationSpec names the pool the proxy federates through and
@@ -3301,6 +3315,12 @@ type AgentStatus struct {
 	// +listMapKey=type
 	// +optional
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
+
+	// TierIdentity is what the operator last observed of the per-tier
+	// identity switch (spec.security.tierIdentity). Absent while the switch is
+	// unset.
+	// +optional
+	TierIdentity *TierIdentityStatus `json:"tierIdentity,omitempty"`
 
 	// EffectiveSizingTier is the sizing tier the operator last rendered the
 	// credential proxy, the agent-api-auth sidecar and the shell container at:
@@ -4452,4 +4472,25 @@ type SessionWorkerSpec struct {
 	// +kubebuilder:validation:Enum=core-agent;claude-code
 	// +optional
 	Type string `json:"type,omitempty"`
+}
+
+// TierIdentityStatus is the per-tier identity switch's observed state.
+type TierIdentityStatus struct {
+	// ActivatedGeneration is the generation at which the switch took effect:
+	// set the first time TierIdentityReady is True with tierIdentity Enabled,
+	// and cleared when it is Disabled or removed. While set, the components
+	// run with tier identity on.
+	// +optional
+	ActivatedGeneration int64 `json:"activatedGeneration,omitempty"`
+
+	// BrokerServiceAccountUniqueID is the numeric unique ID of the broker's
+	// Google service account, as the broker reports it. Target-cluster
+	// bindings name the account by this ID.
+	// +optional
+	BrokerServiceAccountUniqueID string `json:"brokerServiceAccountUniqueID,omitempty"`
+
+	// LastProbeTime is when the broker last ran its tier-identity probe, as
+	// it reports it.
+	// +optional
+	LastProbeTime *metav1.Time `json:"lastProbeTime,omitempty"`
 }
