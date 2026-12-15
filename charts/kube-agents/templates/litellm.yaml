@@ -941,6 +941,11 @@ spec:
   it again.
 */}}
 {{- $replayShadowMode := $replayShadow.mode | default "shadow" }}
+{{- /* The replay key's kill switch (values.yaml, replayShadow.litellmKey). */}}
+{{- $replayShadowLitellmKey := $replayShadow.litellmKey | default "answer" }}
+{{- if not (has $replayShadowLitellmKey (list "answer" "full")) }}
+{{- fail (printf "litellm.replayShadow.litellmKey %q is not one of answer, full" $replayShadowLitellmKey) }}
+{{- end }}
 {{- $replayShadowAllowServe := default false $replayShadow.allowServe }}
 {{- if or (and (eq $replayShadowMode "replay") (not $replayShadowAllowServe)) (and $replayShadowAllowServe (ne $replayShadowMode "replay")) }}
 {{- fail "litellm.replayShadow: mode replay and allowServe true go together; set both or neither" }}
@@ -1076,6 +1081,8 @@ spec:
               value: "{{ include "kube-agents.thirdPartyImage" (dict "repository" .Values.litellm.image.repository "tag" .Values.litellm.image.tag "root" .) }}"
             - name: REPLAY_LITELLM_CONFIG_DIR
               value: {{ $replayShadowLitellmConfigDir | quote }}
+            - name: REPLAY_LITELLM_KEY
+              value: {{ $replayShadowLitellmKey | quote }}
             - name: REPLAY_JOB_KIND
               value: {{ $replayShadowJob.kind | default "" | quote }}
             - name: REPLAY_JOB_PROJECT

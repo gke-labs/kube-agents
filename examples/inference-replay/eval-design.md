@@ -701,7 +701,9 @@ the `litellm-config` ConfigMap itself (`hack/replay-proxy/litellm_key.py`) and k
 
 - `config.yaml` without the settings that can't change an answer: the gateway's master key,
   `custom_auth` while it names the caller-auth hook, `require_auth_for_metrics_endpoint`, and the
-  `prometheus`, `otel` and trace-logger callbacks. Every other line stays in: the model and its
+  `prometheus`, `otel` and trace-logger callbacks. `custom_auth` and the trace-logger callback are
+  neutral only while the file they name is at its pin, so wiring in an edited hook changes the key.
+  Every other line stays in: the model and its
   route, `thinking`, `reasoning_effort`, `max_tokens`, `drop_params`, `modify_params`, the order of
   the hooks, any parameter or setting nobody has classified, and the router's fallbacks, timeout,
   retries and budget. Those decide whether or where a call goes rather than what the model says, but
@@ -725,13 +727,15 @@ the `litellm-config` ConfigMap itself (`hack/replay-proxy/litellm_key.py`) and k
   not something the proxy predicts.
 
 A file, setting or callback is keyed unless the module names it neutral, and a config the module
-can't read with certainty falls back to the full key, as do files that don't rebuild the LiteLLM
+can't read with certainty falls back to the full key: among others, one with a quote anywhere but
+where a scalar starts, an anchor, alias, tag or merge key, or a block scalar on a top-level or
+neutral key. So do files that don't rebuild the LiteLLM
 pods' `checksum/config` (an edit to the ConfigMap since the pods rolled).
 `tests/test_litellm_replay_key.py` renders the chart's value variants and fails on anything not
 classified, so a new hook or setting needs a decision before it merges. Settings LiteLLM takes from
 its environment rather than the ConfigMap (`VERTEXAI_PROJECT`, `VERTEXAI_LOCATION`, `SESSION_KV_SALT`,
 `KUBE_AGENTS_SESSION_AFFINITY_SLOTS`) are outside the key, as they were before.
-`REPLAY_LITELLM_KEY=full` restores the old key's shape, the checksum and full image; recordings made
+`REPLAY_LITELLM_KEY=full` (the chart's `litellm.replayShadow.litellmKey: full`) restores the old key's shape, the checksum and full image; recordings made
 before this change still miss under it, because the normalizer's version moved with it. Every log
 line still carries the full checksum and image, and a saved answer carries the ones it was recorded
 under, so a served line shows when the full config differed.

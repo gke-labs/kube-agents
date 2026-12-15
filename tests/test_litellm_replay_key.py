@@ -152,12 +152,16 @@ def _helm():
     return "helm"
 
 
-def _render(sets=()):
-    args = [_helm(), "template", "test-release", str(_CHART), "--show-only", "templates/litellm.yaml"]
+def _helm_template(sets=(), extra=()):
+    args = [_helm(), "template", "test-release", str(_CHART), "--show-only", "templates/litellm.yaml", *extra]
     for value in (*_REQUIRED, *sets):
         typed = _TYPED_VALUE_RE.search(value) is not None
         args += ["--set" if typed else "--set-string", value]
-    res = subprocess.run(args, capture_output=True, text=True, timeout=_HELM_TIMEOUT_SECONDS)
+    return subprocess.run(args, capture_output=True, text=True, timeout=_HELM_TIMEOUT_SECONDS)
+
+
+def _render(sets=()):
+    res = _helm_template(sets)
     if res.returncode != 0:
         raise AssertionError(res.stderr)
     return [d for d in yaml.safe_load_all(res.stdout) if isinstance(d, dict)]
@@ -274,7 +278,7 @@ class RenderedConfigMapTest(unittest.TestCase):
     def test_dropping_the_neutral_lines_means_the_same_to_yaml(self):
         for name, data in self.rendered.items():
             with self.subTest(variant=name):
-                read = litellm_key.answer_config_yaml(data["config.yaml"])
+                read = litellm_key.answer_config_yaml(data["config.yaml"], frozenset(litellm_key.NEUTRAL_FILE_SHA256))
                 self.assertEqual(yaml.safe_load(read.text), _without_neutral(yaml.safe_load(data["config.yaml"])))
 
     def test_each_neutral_file_is_pinned_at_the_charts_copy(self):
@@ -318,9 +322,31 @@ class ProxyMountTest(unittest.TestCase):
         [volume] = [v for v in pod["volumes"] if v["name"] == mount["name"]]
         self.assertEqual(volume, {"name": mount["name"], "configMap": {"name": "litellm-config"}})
         self.assertNotIn("subPath", mount)
-        self.assertNotIn("REPLAY_LITELLM_KEY", env, "the answer key is the default")
+        self.assertEqual(env["REPLAY_LITELLM_KEY"], "answer", "the answer key is the default")
         for name in ("REPLAY_LITELLM_CONFIG_CHECKSUM", "REPLAY_LITELLM_IMAGE"):
             self.assertTrue(env[name])
+
+
+class KillSwitchTest(unittest.TestCase):
+    """litellm.replayShadow.litellmKey sets REPLAY_LITELLM_KEY, answer or full and nothing else."""
+
+    @staticmethod
+    def env(sets):
+        [container] = _find(_render(sets), "Deployment", _PROXY)["spec"]["template"]["spec"]["containers"]
+        return {e["name"]: e.get("value") for e in container["env"]}
+
+    def test_both_values(self):
+        for value in ("answer", "full"):
+            with self.subTest(value=value):
+                self.assertEqual(self.env(_PROXY_ON + (f"litellm.replayShadow.litellmKey={value}",))
+                                 ["REPLAY_LITELLM_KEY"], value)
+
+    def test_any_other_value_fails_the_render(self):
+        sets = _PROXY_ON + ("litellm.replayShadow.litellmKey=partial",)
+        self.assertNotEqual(_helm_template(sets).returncode, 0, "the schema refuses it")
+        res = _helm_template(sets, extra=("--skip-schema-validation",))
+        self.assertNotEqual(res.returncode, 0, "so does the template, without the schema")
+        self.assertIn("litellmKey", res.stderr)
 
 
 if __name__ == "__main__":

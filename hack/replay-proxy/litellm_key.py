@@ -44,7 +44,7 @@ import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 
 # REPLAY_LITELLM_KEY: `answer` keys on what this module derives, `full` on the
 # whole config checksum and image, as before it existed.
@@ -153,6 +153,13 @@ NEUTRAL_CONFIG_VALUES = {
 CALLBACKS_PATH = ("litellm_settings", "callbacks")
 # Callbacks that only observe: metrics, traces and the trace file.
 NEUTRAL_CALLBACKS = ("prometheus", "otel", "llm_trace_logger.proxy_handler_instance")
+# A neutral setting or callback that names a file is neutral only while that
+# file is at its pin (NEUTRAL_FILE_SHA256): wiring in an edited hook, or one
+# that is missing, is keyed like any other line.
+NEUTRAL_NAMES_FILE = {
+    ("general_settings", "custom_auth"): CALLER_AUTH_FILE,
+    "llm_trace_logger.proxy_handler_instance": TRACE_LOGGER_FILE,
+}
 REDACTION_CALLBACK = "litellm_redaction_callback.proxy_handler_instance"
 
 # config.yaml is read line by line, as a restricted YAML: block mappings and
@@ -169,6 +176,16 @@ FLOW_CLOSE = "]}"
 FLOW_SEQUENCE_OPEN = "["
 FLOW_SEQUENCE_CLOSE = "]"
 FLOW_SEPARATOR = ","
+# YAML opens a quoted scalar only where a scalar starts: first on the line, or
+# after `- ` (a sequence item), `: ` (a mapping value), `[`, `{` or `,` (flow
+# collections). A quote anywhere else belongs to a plain scalar, and the
+# reader refuses it rather than guess where a quote opens.
+QUOTE_AFTER_SPACE = (":",)
+QUOTE_AFTER = ("[", "{", ",")
+# A value that is only a block scalar indicator (`|`, `>-`, `|2+` ...): the
+# lines under it are text, whatever they look like.
+BLOCK_INDICATOR_RE = re.compile(r"[|>][-+0-9]*")
+SPACE = " "
 # An anchor, an alias or a tag, and a merge key: any of them lets one
 # setting's value stand in another. The characters are refused anywhere in the
 # file, inside quotes and comments too: a reader that decides where a quoted
@@ -251,6 +268,24 @@ class Unparsed(ValueError):
     """config.yaml holds something the line reader does not follow; the key falls back to full."""
 
 
+def _quote_may_open(text: str, index: int) -> bool:
+    """Whether a quote at `index` starts a scalar, as YAML reads it (QUOTE_AFTER, QUOTE_AFTER_SPACE)."""
+    before = text[:index]
+    trimmed = before.rstrip(SPACE)
+    if not trimmed.strip(SPACE + SEQUENCE_ITEM):
+        # The start of the line, or after `- ` items: each dash needs its space.
+        return not trimmed or len(before) > len(trimmed)
+    if trimmed.endswith(QUOTE_AFTER):
+        return True
+    return trimmed.endswith(QUOTE_AFTER_SPACE) and len(before) > len(trimmed)
+
+
+def _names_a_pinned_file(name: Any, pinned: FrozenSet[str]) -> bool:
+    """Whether a neutral setting or callback names no file, or one at its pin."""
+    named = NEUTRAL_NAMES_FILE.get(name)
+    return named is None or named in pinned
+
+
 def _code(text: str) -> str:
     """The line without its comment; raise Unparsed if a quote or a flow collection does not close on it."""
     quote = None
@@ -272,6 +307,8 @@ def _code(text: str) -> str:
             if char == DOUBLE_QUOTE:
                 quote = None
         elif char in (SINGLE_QUOTE, DOUBLE_QUOTE):
+            if not _quote_may_open(text, index):
+                raise Unparsed("quote inside a plain scalar")
             quote = char
         elif char == COMMENT_CHAR and (index == 0 or text[index - 1] == " "):
             end = index
@@ -285,19 +322,20 @@ def _code(text: str) -> str:
         index += 1
     if quote is not None or depth:
         raise Unparsed("unclosed")
-    return text[:end].rstrip()
+    # Spaces only: YAML keeps a no-break space in a plain scalar.
+    return text[:end].rstrip(SPACE)
 
 
 def _flow_names(value: str) -> List[str]:
     """The names in a one-line flow sequence of plain or quoted words; raise Unparsed for anything else."""
     if not (value.startswith(FLOW_SEQUENCE_OPEN) and value.endswith(FLOW_SEQUENCE_CLOSE)):
         raise Unparsed("callbacks")
-    inner = value[1:-1].strip()
+    inner = value[1:-1].strip(SPACE)
     if not inner:
         return []
     names = []
     for item in inner.split(FLOW_SEPARATOR):
-        item = item.strip()
+        item = item.strip(SPACE)
         if len(item) >= 2 and item[0] == item[-1] and item[0] in (SINGLE_QUOTE, DOUBLE_QUOTE):
             item = item[1:-1]
         if not PLAIN_NAME_RE.fullmatch(item):
@@ -329,8 +367,12 @@ class AnswerConfigYaml:
     neutral: Tuple[str, ...]
 
 
-def answer_config_yaml(text: str) -> AnswerConfigYaml:
+def answer_config_yaml(text: str, pinned: FrozenSet[str]) -> AnswerConfigYaml:
     """config.yaml with every NEUTRAL_CONFIG_PATHS setting and NEUTRAL_CALLBACKS entry removed.
+
+    `pinned` holds the neutral files present at their pins: a setting or
+    callback that names one of NEUTRAL_NAMES_FILE is neutral only while its
+    file is in it.
 
     Every other line is kept as written, so any edit outside the neutral
     settings changes the result. Raises Unparsed for anything the reader does
@@ -339,7 +381,8 @@ def answer_config_yaml(text: str) -> AnswerConfigYaml:
     anchor, alias, tag or merge key, refused inside quotes too), a
     duplicate key, a document marker, a quote or bracket left open at the end
     of a line, callbacks not written as one flow sequence of names, or a line
-    continuing a neutral setting's value.
+    continuing a neutral setting's value, a quote anywhere but where a scalar
+    starts, and a top-level or neutral key whose value is a block indicator.
     """
     if NODE_PROPERTY_RE.search(text):
         raise Unparsed("anchor, alias, tag or merge key")
@@ -410,8 +453,11 @@ def answer_config_yaml(text: str) -> AnswerConfigYaml:
             raise Unparsed("duplicate key")
         siblings.add(key)
         full_path = path + (key,)
+        if BLOCK_INDICATOR_RE.fullmatch(value) and (len(full_path) == 1 or full_path in NEUTRAL_CONFIG_PATHS):
+            raise Unparsed("block scalar")
         neutral = in_neutral or (full_path in NEUTRAL_CONFIG_PATHS
-                                 and NEUTRAL_CONFIG_VALUES.get(full_path, value) == value)
+                                 and NEUTRAL_CONFIG_VALUES.get(full_path, value) == value
+                                 and _names_a_pinned_file(full_path, pinned))
         stack.append(_Frame(indent, key, not value, neutral=neutral))
         if neutral:
             if not in_neutral:
@@ -423,7 +469,7 @@ def answer_config_yaml(text: str) -> AnswerConfigYaml:
                 raise Unparsed("redaction callback twice")
             callbacks = []
             for name in names:
-                if name in NEUTRAL_CALLBACKS:
+                if name in NEUTRAL_CALLBACKS and _names_a_pinned_file(name, pinned):
                     neutral_found.append(".".join(CALLBACKS_PATH) + ":" + name)
                 elif name == REDACTION_CALLBACK:
                     redaction_position = len(callbacks)
@@ -491,12 +537,13 @@ def classify(files: Dict[str, bytes], image: str, checksum: str) -> LitellmKey:
         return _full(FALLBACK_CHECKSUM_MISMATCH)
     if CONFIG_FILE not in files:
         return _full(FALLBACK_NO_CONFIG)
+    unpinned = tuple(n for n, pin in NEUTRAL_FILE_SHA256.items() if n in files and sha256_hex(files[n]) != pin)
+    pinned = frozenset(n for n in NEUTRAL_FILE_SHA256 if n in files and n not in unpinned)
     try:
-        config = answer_config_yaml(files[CONFIG_FILE].decode(FILE_ENCODING))
+        config = answer_config_yaml(files[CONFIG_FILE].decode(FILE_ENCODING), pinned)
     except (Unparsed, UnicodeDecodeError):
         return _full(FALLBACK_CONFIG_UNPARSED)
     unknown = sorted(n for n in files if n not in NEUTRAL_FILES + KEYED_FILES + REDACTION_FILES)
-    unpinned = tuple(n for n, pin in NEUTRAL_FILE_SHA256.items() if n in files and sha256_hex(files[n]) != pin)
     redaction_active = config.redaction_position is not None or REDACTION_HOOK_FILE in files
     neutral_files = [n for n in NEUTRAL_FILE_SHA256 if n in files and n not in unpinned]
     # Everything else is keyed by its bytes: the redaction files and the trace

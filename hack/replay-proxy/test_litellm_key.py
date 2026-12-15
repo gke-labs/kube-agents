@@ -51,6 +51,7 @@ router_settings:
       time_period: "1d"
 """
 REDACTION_CONFIG = 'ip:\n  action: "off"\n  allowCidrs: []\nrules: []\n'
+PINNED = frozenset(K.NEUTRAL_FILE_SHA256)
 NO_REDACTION = CONFIG.replace(', "litellm_redaction_callback.proxy_handler_instance"', "")
 PLANTED = "sk-PLANTEDreplaykeycanary0123456789abcdef"
 
@@ -215,6 +216,34 @@ class MissTest(unittest.TestCase):
             with self.subTest(edit=list(edit)):
                 self.assertNotEqual(key(traced(**edit)), key(traced()))
 
+    def test_wiring_a_neutral_hook_off_its_pin_is_keyed(self):
+        """custom_auth and the trace-logger callback are neutral only while their file is at its pin."""
+        edited_auth = files()["litellm_caller_auth.py"] + b"\n# edited\n"
+        wired = files(litellm_caller_auth__py=edited_auth)
+        unwired = files(edited("  custom_auth: litellm_caller_auth.caller_auth\n", ""), litellm_caller_auth__py=edited_auth)
+        self.assertNotEqual(key(wired), key(unwired))
+        missing = files(litellm_caller_auth__py=None)
+        self.assertNotEqual(key(missing), key(files(edited("  custom_auth: litellm_caller_auth.caller_auth\n", ""),
+                                                    litellm_caller_auth__py=None)))
+        logger = (CHART_FILES / "llm_trace_logger.py").read_bytes() + b"\n# edited\n"
+        bare = CONFIG.replace('"otel", ', "")
+        with_cb = files(bare.replace("callbacks: [", 'callbacks: ["llm_trace_logger.proxy_handler_instance", '),
+                        llm_trace_logger__py=logger)
+        without_cb = files(bare, llm_trace_logger__py=logger)
+        self.assertNotEqual(key(with_cb), key(without_cb))
+        pinned = (CHART_FILES / "llm_trace_logger.py").read_bytes()
+        self.assertEqual(key(files(bare.replace("callbacks: [", 'callbacks: ["llm_trace_logger.proxy_handler_instance", '),
+                                   llm_trace_logger__py=pinned)), key(files(bare, llm_trace_logger__py=pinned)))
+
+    def test_the_key_version_is_in_the_answer_config(self):
+        before = classify().answer_config
+        original = K.LITELLM_KEY_VERSION
+        K.LITELLM_KEY_VERSION = "f" * len(original)
+        try:
+            self.assertNotEqual(classify().answer_config, before)
+        finally:
+            K.LITELLM_KEY_VERSION = original
+
     def test_an_image_version_tag(self):
         self.assertMisses(image="ghcr.io/berriai/litellm:v1.108.19@sha256:" + "1" * 64)
 
@@ -275,15 +304,20 @@ class NeutralTest(unittest.TestCase):
 
     def test_each_neutral_callback(self):
         bare = CONFIG.replace('"otel", "prometheus", ', "")
-        base = files(bare)
+        # The trace logger's file at its pin, so its callback can be neutral.
+        logger = (CHART_FILES / "llm_trace_logger.py").read_bytes()
+        base = files(bare, llm_trace_logger__py=logger)
         self.assertKeeps(base)
         for name in ("prometheus", "otel", "llm_trace_logger.proxy_handler_instance"):
             with self.subTest(name=name):
-                self.assertKeeps(files(bare.replace("callbacks: [", f'callbacks: ["{name}", ')), base=base)
+                self.assertKeeps(files(bare.replace("callbacks: [", f'callbacks: ["{name}", '),
+                                       llm_trace_logger__py=logger), base=base)
 
     def test_each_neutral_file(self):
         self.assertEqual(set(K.NEUTRAL_FILES), {"litellm_caller_auth.py", "llm_trace_logger.py"})
-        self.assertKeeps(files(litellm_caller_auth__py=None))
+        # The hook goes with the line that wires it in.
+        self.assertKeeps(files(edited("  custom_auth: litellm_caller_auth.caller_auth\n", ""),
+                               litellm_caller_auth__py=None))
         self.assertKeeps(files(llm_trace_logger__py=(CHART_FILES / "llm_trace_logger.py").read_bytes()))
 
 
@@ -376,7 +410,7 @@ class ReaderTest(unittest.TestCase):
         self.assertEqual(refused, expected)
 
     def test_the_answer_config_drops_only_neutral_lines(self):
-        read = K.answer_config_yaml(CONFIG)
+        read = K.answer_config_yaml(CONFIG, PINNED)
         for gone in ("master_key", "custom_auth", "require_auth", '"otel"', '"prometheus"', "litellm_redaction_callback"):
             self.assertNotIn(gone, read.text)
         for kept in ("model_list:", "thinking", "general_settings:", "router_settings:", "fallbacks", "timeout",
@@ -430,17 +464,79 @@ class ReaderTest(unittest.TestCase):
                 self.assertEqual(chosen.fallback, K.FALLBACK_CONFIG_UNPARSED)
 
     def test_a_scalar_continuation_is_never_a_setting(self):
-        # `general_settings` holds a string here; the indented line is part of it.
+        # `inner` holds a string here; the indented line is part of it.
         config = CONFIG.replace("general_settings:\n  master_key: os.environ/LITELLM_MASTER_KEY\n",
-                                "general_settings: >\n  master_key: os.environ/LITELLM_MASTER_KEY\n")
-        read = K.answer_config_yaml(config)
+                                "general_settings:\n  inner: some text\n    master_key: os.environ/LITELLM_MASTER_KEY\n")
+        read = K.answer_config_yaml(config, PINNED)
         self.assertIn("master_key: os.environ/LITELLM_MASTER_KEY", read.text)
+
+    def test_a_block_indicator_on_a_top_level_or_neutral_key_falls_back(self):
+        for indicator in ("|", ">", "|-", ">-", "|+", "|2"):
+            for old, new in (("general_settings:\n", f"general_settings: {indicator}\n"),
+                             ("  master_key: os.environ/LITELLM_MASTER_KEY\n",
+                              f"  master_key: {indicator}\n    os.environ/LITELLM_MASTER_KEY\n"),
+                             ("  require_auth_for_metrics_endpoint: false\n",
+                              f"  require_auth_for_metrics_endpoint: {indicator}\n    false\n")):
+                with self.subTest(indicator=indicator, line=new.split(":")[0]):
+                    self.assertEqual(classify(files(edited(old, new))).fallback, K.FALLBACK_CONFIG_UNPARSED)
+
+    def test_a_quote_inside_a_plain_scalar_falls_back(self):
+        """A quote opens only where a scalar starts; read anywhere else, it can hide keyed lines.
+
+        Both twins (and the same with the quotes swapped) gave one answer
+        config for different models and max_tokens before the reader refused them.
+        """
+        twin = (
+            "model_list:\n"
+            "  - model_name: model-default\n"
+            "    model_info:\n"
+            "      x{q1}y: {q2}c{q1} # d\n"
+            "general_settings:\n"
+            "  master_key:\n"
+            "      z{q2} # {q2}\n"
+            "    litellm_params:\n"
+            "      model: {model}\n"
+            "      max_tokens: {tokens}\n"
+            "litellm_settings:\n"
+            '  callbacks: ["prometheus"]\n'
+        )
+        for q1, q2 in (("'", '"'), ('"', "'")):
+            for model, tokens in (("gemini/gemini-3.8-flash", 8192), ("gemini/some-other-model", 16)):
+                with self.subTest(q1=q1, model=model):
+                    config = twin.format(q1=q1, q2=q2, model=model, tokens=tokens)
+                    with self.assertRaises(K.Unparsed):
+                        K.answer_config_yaml(config, PINNED)
+        for line in ("  a: it's", '  a: say "hi"', "  a: [x, y'z]", "  a: -'x'", "  a:'x'"):
+            with self.subTest(line=line):
+                with self.assertRaises(K.Unparsed):
+                    K.answer_config_yaml("general_settings:\n" + line + "\n", PINNED)
+        for line in ("  a: 'x'", '  a: "x"', '  a: ["x", \'y\']', '  a: {"k": "v"}', '  - "x"', '  a: ["x","y"]'):
+            with self.subTest(line=line):
+                K.answer_config_yaml("general_settings:\n" + line + "\n", PINNED)
+
+    def test_a_no_break_space_never_makes_a_value_neutral(self):
+        nbsp = "\u00a0"
+        self.assertNotIn(nbsp, K.REFUSED_CHARS_RE.pattern)
+        auth = files(CONFIG.replace("custom_auth: litellm_caller_auth.caller_auth",
+                                    "custom_auth: litellm_caller_auth.caller_auth" + nbsp))
+        self.assertTrue(classify(auth).answer)
+        self.assertNotEqual(key(auth), key())
+        self.assertNotEqual(key(auth), key(files(edited("  custom_auth: litellm_caller_auth.caller_auth\n", ""))))
+        callback = files(CONFIG.replace('"otel"', '"otel' + nbsp + '"'))
+        self.assertEqual(classify(callback).fallback, K.FALLBACK_CONFIG_UNPARSED)
 
     def test_a_quoted_or_nested_key_is_keyed(self):
         for config in (CONFIG.replace("  master_key:", '  "master_key":'),
-                       CONFIG.replace("general_settings:\n  master_key", "general_settings:\n  inner:\n    master_key")):
+                       CONFIG.replace("general_settings:\n  master_key", "general_settings:\n  inner:\n    master_key"),
+                       # The whole path decides, not its last two steps.
+                       CONFIG + "elsewhere:\n  general_settings:\n    master_key: os.environ/OTHER_MASTER_KEY\n"):
             with self.subTest(config=config[-200:]):
-                self.assertIn("os.environ/LITELLM_MASTER_KEY", K.answer_config_yaml(config).text)
+                text = K.answer_config_yaml(config, PINNED).text
+                self.assertTrue("os.environ/LITELLM_MASTER_KEY" in text or "os.environ/OTHER_MASTER_KEY" in text)
+
+    def test_a_neutral_name_nested_under_another_key_is_keyed(self):
+        base = CONFIG + "elsewhere:\n  general_settings:\n    master_key: a\n"
+        self.assertNotEqual(key(files(base)), key(files(base.replace("master_key: a", "master_key: b"))))
 
     def test_missing_or_broken_inputs_fall_back(self):
         self.assertEqual(classify(files(config__yaml=None)).fallback, K.FALLBACK_NO_CONFIG)
@@ -525,6 +621,8 @@ class ProxyTest(unittest.TestCase):
                             ["fingerprint"], old)
         self.assertEqual(replay_proxy.Config.from_env({"REPLAY_LITELLM_KEY": "full"}).litellm_key_mode, "full")
         self.assertEqual(replay_proxy.Config.from_env({}).litellm_key_mode, "answer")
+        self.assertEqual(replay_proxy.Config.from_env({"REPLAY_LITELLM_CONFIG_DIR": "/etc/x"}).litellm_config_dir,
+                         "/etc/x")
 
     def test_a_checksum_the_files_do_not_rebuild_gives_the_full_key(self):
         proxy = self.proxy(files(), checksum="0" * 64)
