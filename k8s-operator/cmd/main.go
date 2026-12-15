@@ -422,6 +422,13 @@ func main() {
 			os.Exit(1)
 		}
 	}
+	// The ChatDeliveryHealthy condition, from each agent's AgentSchedules'
+	// report deliveries, on the leader; see
+	// internal/controller/chat_delivery.go.
+	if err := mgr.Add(controller.NewChatDeliveryPoller(reconciler)); err != nil {
+		setupLog.Error(err, "Failed to add the chat delivery poller to the manager")
+		os.Exit(1)
+	}
 	// The A2A bus-stream check, read from the bus's metrics exporter on the
 	// leader; see internal/controller/platformagent_a2a_bus_streams.go.
 	if err := mgr.Add(controller.NewBusStreamPoller(reconciler)); err != nil {
