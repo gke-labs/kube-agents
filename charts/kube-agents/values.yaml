@@ -2129,6 +2129,28 @@ platformAgent:
     #   installs (`<name>-kube-proxy` strips secret payloads from every response
     #   with `KUBE_PROXY_REDACT_SECRETS=true`).
     disallowSecretsRead: null
+    # PREVIEW, not for production yet: the per-tier identity switch (#9489),
+    # `Disabled` (the default) or `Enabled`. Only partly wired until #9522
+    # lands: today it only gives the chart's built-in `read` and `unattended`
+    # Tiers their read rules (files/builtin-tier-read-rules.yaml). It renders no
+    # PlatformAgent field, and the broker, kube-proxy and gateway don't read
+    # it yet. Once tier identity is wired, a task at a built-in tier reads only
+    # the resources those rules name: every built-in Kubernetes resource but
+    # Secrets, plus metrics, kube-agents' own resources and the Argo CD, Flux
+    # and Config Sync resources; a cluster's other CustomResourceDefinitions
+    # only once added below. With it Enabled, whatever applies the chart
+    # (helm, Config Sync, Argo CD) needs escalate on clusterroles, on every
+    # install, rollback and uninstall, and every upgrade that changes the rules.
+    tierIdentity: Disabled
+    # Read rules added to both built-in Tiers when tierIdentity is Enabled, in
+    # the Tier's own shape: a list of {apiGroups, resources, verbs}, verbs from
+    # get, list and watch. The Tier CRD refuses *, core Secrets, and a proxy,
+    # exec, attach, portforward or node subresource. Name a
+    # cluster's own CustomResourceDefinition groups here, e.g.
+    #   - apiGroups: [cert-manager.io]
+    #     resources: [certificates, issuers]
+    #     verbs: [get, list, watch]
+    builtinTierExtraReadRules: []
   # The GCP projects, folders, organisations, Shared VPC hosts and Metrics
   # Scopes, beyond the project the agent runs in, whose GKE clusters the hourly
   # Cluster Agent reconcile enumerates, and what it leaves unmanaged: rendered
@@ -2422,7 +2444,7 @@ platformAgent:
     # of a forge's credentialsRef, or a Secret with one of these name forms:
     # a name that ends with -a2a-nats-creds, -a2a-nats-config,
     # -a2a-callout-keys, -a2a-nats-tls, -a2a-nats-ca, -a2a-task-signing-key,
-    # -a2a-session-signing-key, -a2a-mcp-token, -a2a-inject, -a2a-door,
+    # -a2a-session-signing-key, -a2a-cap-signing-key, -a2a-mcp-token, -a2a-inject, -a2a-door,
     # -kube-proxy-tls, -credential-proxy-control or -profile-identities, a
     # name of the form <name>-inference-key-<class> or <name>-bus-run-<run>,
     # and litellm-caller-keys. Empty, the default,

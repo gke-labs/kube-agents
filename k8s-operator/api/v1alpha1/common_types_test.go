@@ -258,11 +258,12 @@ func TestBusCredentialRoutes(t *testing.T) {
 	}
 	// The Secrets the render writes bus credentials or keys into, spelled as the
 	// render spells them (a2aTestCreds, buildA2ANATSConfigSecret, ensureA2ACalloutKeys,
-	// ensureA2ANATSTLS, ensureA2ATaskSigningKeySecret, ensureA2ASessionSigningKeySecret).
+	// ensureA2ANATSTLS, ensureA2ATaskSigningKeySecret, ensureA2ASessionSigningKeySecret,
+	// ensureA2ACapSigningKeySecret).
 	if got := A2ACredentialSecretNames("test-agent"); !reflect.DeepEqual(got, []string{
 		"test-agent-a2a-nats-creds", "test-agent-a2a-nats-config", "test-agent-a2a-callout-keys",
 		"test-agent-a2a-nats-tls", "test-agent-a2a-nats-ca", "test-agent-a2a-task-signing-key",
-		"test-agent-a2a-session-signing-key"}) {
+		"test-agent-a2a-session-signing-key", "test-agent-a2a-cap-signing-key"}) {
 		t.Fatalf("A2ACredentialSecretNames(test-agent) = %v", got)
 	}
 	if A2ABusTokenAudience != "a2a-bus" {

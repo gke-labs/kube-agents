@@ -333,7 +333,9 @@ func TestAProfileParentDelegatesWaitsAndEndsItsChain(t *testing.T) {
 	// A delegated child's status line names its profile, so a console
 	// client can key the line to the child (#9238), but no turn: only a
 	// top-level profile task's line names the turn that started it, so the
-	// child's is never taken for the turn's own task.
+	// child's is never taken for the turn's own task. It names the task
+	// that delegated it instead (#9395), so a client can walk from the turn's
+	// task down to the child.
 	waitFor(t, "the child's status line", func() bool {
 		for _, m := range r.adapter.stopPostsCopy() {
 			if m.Stop == childEnv.TaskID {
@@ -343,8 +345,12 @@ func TestAProfileParentDelegatesWaitsAndEndsItsChain(t *testing.T) {
 		return false
 	})
 	for _, m := range r.adapter.stopPostsCopy() {
-		if m.Stop == childEnv.TaskID && (m.Profile != "prod-east" || m.InReplyTo != "") {
-			t.Errorf("the child's status line names profile %q, answering %q; want prod-east and no turn", m.Profile, m.InReplyTo)
+		if m.Stop == childEnv.TaskID && (m.Profile != "prod-east" || m.InReplyTo != "" || m.ParentTaskID != origin.TaskID) {
+			t.Errorf("the child's status line names profile %q, answering %q, under parent %q; want prod-east, no turn, and parent %s",
+				m.Profile, m.InReplyTo, m.ParentTaskID, origin.TaskID)
+		}
+		if m.Stop == origin.TaskID && m.ParentTaskID != "" {
+			t.Errorf("the top-level task's status line names a parent, %q", m.ParentTaskID)
 		}
 	}
 	childSubject := ""

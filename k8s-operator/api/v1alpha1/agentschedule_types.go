@@ -371,7 +371,8 @@ type AgentScheduleRun struct {
 	// bare token of the executor's terminal reason, for example
 	// deadline-exceeded, script-timeout or canceled-by-request, and never
 	// its detail; or no-stored-report, a completed run whose schedule stores
-	// its report that stored none. Empty when the run succeeded, when the
+	// its report that stored none; or no-cluster-in-scope, such a run on an
+	// install whose scope holds no cluster. Empty when the run succeeded, when the
 	// task gave no token the gateway knows, and on a Lost run.
 	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9._-]{1,64}$`
 	// +optional

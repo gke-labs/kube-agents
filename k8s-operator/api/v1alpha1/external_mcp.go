@@ -104,7 +104,7 @@ type ExternalMCPServerSpec struct {
 	// credentialsRef, or a Secret with one of these name forms: a name that
 	// ends with -a2a-nats-creds, -a2a-nats-config, -a2a-callout-keys,
 	// -a2a-nats-tls, -a2a-nats-ca, -a2a-task-signing-key,
-	// -a2a-session-signing-key, -a2a-mcp-token, -a2a-inject, -a2a-door,
+	// -a2a-session-signing-key, -a2a-cap-signing-key, -a2a-mcp-token, -a2a-inject, -a2a-door,
 	// -kube-proxy-tls, -credential-proxy-control or -profile-identities, a
 	// name of the form <name>-inference-key-<class> or <name>-bus-run-<run>,
 	// and litellm-caller-keys. The operator leaves such an item out.

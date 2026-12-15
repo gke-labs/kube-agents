@@ -535,6 +535,107 @@ def read_status_count(shell: Callable[[str, float], str], status: str, timeout: 
     return (min(before, now) if before is not None else now), now
 
 
+# The column each board_latest_in_reply order sorts on, newest first.
+LATEST_ORDER_COLUMNS = {"recently-finished": "completed_at", "newest": "created_at"}
+# Rows past the n-th read back, so cards tied with it on the column are seen too.
+LATEST_TIE_ROWS = 50
+
+_LATEST_SCRIPT = r"""
+import json, sqlite3, sys
+
+ROOT, BOARD, SENTINEL, STATUS, COLUMN, N, SINCE = (sys.argv[1:8] + [""])[:7]
+SQLITE_BUSY_TIMEOUT = 10
+out = {"count": None, "before_count": None, "now": None, "before": None, "error": None}
+
+
+def top(conn, extra, params):
+    rows = conn.execute(
+        "SELECT id, title, %s FROM tasks WHERE status = ? AND %s IS NOT NULL%s ORDER BY %s DESC, id DESC LIMIT ?"
+        % (COLUMN, COLUMN, extra, COLUMN), [STATUS] + params + [int(N)]).fetchall()
+    return [[str(r[0]), r[1] or "", r[2]] for r in rows]
+
+
+try:
+    conn = sqlite3.connect("file:%s/%s?mode=ro" % (ROOT, BOARD), uri=True, timeout=SQLITE_BUSY_TIMEOUT)
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(tasks)")}
+    if COLUMN not in cols:
+        raise ValueError("no %s column" % COLUMN)
+    out["count"] = conn.execute("SELECT COUNT(*) FROM tasks WHERE status = ?", (STATUS,)).fetchone()[0]
+    out["now"] = top(conn, "", [])
+    if SINCE:
+        since = int(float(SINCE))
+        out["before"] = top(conn, " AND %s <= ?" % COLUMN, [since])
+        if "completed_at" in cols:
+            out["before_count"] = conn.execute(
+                "SELECT COUNT(*) FROM tasks WHERE status = ? AND (completed_at IS NULL OR completed_at <= ?)",
+                (STATUS, since)).fetchone()[0]
+except Exception as exc:
+    out["error"] = "%s: %s" % (type(exc).__name__, exc)
+print(SENTINEL)
+print(json.dumps(out))
+"""
+
+
+def latest_command(status: str, order: str, n: int, since: float | None = None) -> str:
+    """The ``sh -c`` line that reads the board's newest ``status`` cards by ``order`` in the pod."""
+    args = " ".join(shlex.quote(a) for a in [DATA_ROOT, BOARD_FILE, BOARD_PRESENT, status,
+                                             LATEST_ORDER_COLUMNS[order], str(n + LATEST_TIE_ROWS),
+                                             "" if since is None else str(since)])
+    return (
+        f'PY={shlex.quote(HERMES_PYTHON)}; [ -x "$PY" ] || PY={shlex.quote(FALLBACK_PYTHON)}; '
+        f'"$PY" -c {shlex.quote(_LATEST_SCRIPT)} {args}'
+    )
+
+
+@dataclass(frozen=True)
+class LatestCards:
+    """The board's newest ``status`` cards by one column, now and at the run's start.
+
+    Each list is ``(id, title, value)``, newest first, the n-th card and every card
+    tied with it on the column included; ``before`` is ``None`` without ``since``.
+    ``count_before`` is the ``status`` cards there at the run's start (by
+    ``completed_at``), or ``count_now`` when that cannot be read.
+    """
+
+    count_now: int
+    count_before: int
+    now: tuple[tuple[str, str, Any], ...]
+    before: tuple[tuple[str, str, Any], ...] | None
+
+
+def _ties(rows: Any, n: int) -> tuple[tuple[str, str, Any], ...] | None:
+    if not isinstance(rows, list):
+        return None
+    clean = [(str(r[0]), str(r[1]), r[2]) for r in rows if isinstance(r, list) and len(r) == 3]
+    if len(clean) <= n:
+        return tuple(clean)
+    cutoff = clean[n - 1][2]
+    return tuple(r for r in clean if r[2] >= cutoff)
+
+
+def read_latest(shell: Callable[[str, float], str], status: str, order: str, n: int, timeout: float,
+                since: float | None = None) -> LatestCards | None:
+    """The board's newest ``status`` cards by ``order``; ``None`` when the board could not be read."""
+    reply = shell(latest_command(status, order, n, since), timeout)
+    marker = reply.find(BOARD_PRESENT)
+    if marker < 0:
+        return None
+    try:
+        payload = json.loads(reply[marker + len(BOARD_PRESENT) :].strip())
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(payload, dict) or payload.get("error"):
+        return None
+    now_count, now = _int(payload.get("count")), _ties(payload.get("now"), n)
+    if now_count is None or now is None:
+        return None
+    before_count = _int(payload.get("before_count"))
+    return LatestCards(
+        count_now=now_count,
+        count_before=min(before_count, now_count) if before_count is not None else now_count,
+        now=now, before=_ties(payload.get("before"), n) if since is not None else None)
+
+
 def api_session_id(context_id: str) -> str:
     """The Hermes session the bridge's api executor runs ``context_id``'s turns in.
 
