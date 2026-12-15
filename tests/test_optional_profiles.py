@@ -533,6 +533,14 @@ class AgentProfileFieldGuardTest(unittest.TestCase):
             r'\{\{- include "kube-agents.agentProfileFieldGuard" \(dict "value" "profiles.helpers.enabled" "field" "scriptsOnly"\) \}\}\n\s*scriptsOnly: true',
         )
 
+    def test_the_helpers_profile_guards_scripts(self):
+        # An older CRD would prune spec.scripts and the profile would run no
+        # scripts, so its built-in script rows would be refused; the render fails there instead.
+        self.assertRegex(
+            self.template,
+            r'\{\{- include "kube-agents.agentProfileFieldGuard" \(dict "value" "profiles.helpers.enabled" "field" "scripts"\) \}\}\n\s*scripts:\n',
+        )
+
     def test_the_guard_reads_the_installed_agentprofile_crd(self):
         self.assertIn('lookup "apiextensions.k8s.io/v1" "CustomResourceDefinition" "" "agentprofiles.kubeagents.x-k8s.io"', self.guard)
         self.assertIn("{{- if .storage -}}", self.guard)
