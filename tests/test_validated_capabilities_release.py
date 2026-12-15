@@ -13,8 +13,10 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest import mock
 from datetime import datetime, timezone
@@ -42,6 +44,18 @@ PARTIAL = {"outcome": "red", "partial": True}
 MAX_READ_SECONDS = 300
 # bench-gate writes a full verdict with this outcome when infrastructure lost every repetition.
 NOT_EVALUATED = {"outcome": "not_evaluated"}
+# Bytes that are not UTF-8, as a corrupt or binary object in the bucket returns them.
+NOT_UTF8 = b"\xff\xfe{\x80"
+# A stand-in for gsutil on PATH: `ls PREFIX` lists the child directories of PREFIX
+# under $FAKE_BUCKET, `cat URL` prints the file; any other read fails, as gsutil does.
+FAKE_GSUTIL = """#!/bin/sh
+path="$FAKE_BUCKET/${2#gs://}"
+case "$1" in
+  ls) [ -d "$path" ] || exit 1; for d in "$path"/*/; do [ -d "$d" ] && echo "${2%/}/$(basename "$d")/"; done ;;
+  cat) [ -f "$path" ] || exit 1; cat "$path" ;;
+  *) exit 1 ;;
+esac
+"""
 
 
 def load():
@@ -219,6 +233,79 @@ class BucketReadTimeoutTest(unittest.TestCase):
             decision = tuple(self.mod.decide(NEW_GA, JOB, SUNDAY_BUILD, SUNDAY))
         self.assertTrue(calls, "Sunday reads the bucket")
         self.assertEqual(decision, ("grade", NEW_GA))
+
+
+class GsutilReadTest(unittest.TestCase):
+    """The default reads run the gsutil on PATH; what it returns, or its absence, never crashes a Sunday."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = load()
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        self.bucket = self.root / "bucket"
+
+    def put(self, build, name, data):
+        path = self.bucket / LOGS_ROOT.removeprefix("gs://") / JOB / build / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data if isinstance(data, bytes) else data.encode())
+
+    def saturday_build(self, build="8000", verdict=FULL_GREEN):
+        self.put(build, "started.json", json.dumps({"timestamp": int(SATURDAY_AFTERNOON.timestamp())}))
+        self.put(build, "artifacts/release-under-test.json", json.dumps({"release": OLD_GA}))
+        if verdict is not None:
+            self.put(build, "artifacts/eval-verdict.json", verdict if isinstance(verdict, bytes) else json.dumps(verdict))
+
+    def decide(self, with_gsutil=True):
+        if with_gsutil:
+            gsutil = self.bin / "gsutil"
+            gsutil.write_text(FAKE_GSUTIL)
+            gsutil.chmod(0o755)
+        env = {"PATH": f"{self.bin}{os.pathsep}/usr/bin{os.pathsep}/bin", "FAKE_BUCKET": str(self.bucket)}
+        with mock.patch.dict(os.environ, env):
+            return tuple(self.mod.decide(NEW_GA, JOB, SUNDAY_BUILD, SUNDAY, logs_root=LOGS_ROOT))
+
+    def test_the_stand_in_serves_a_saturday_verdict(self):
+        # The control: through this gsutil, a full Saturday verdict skips Sunday.
+        self.saturday_build()
+        self.assertEqual(self.decide(), ("skip", OLD_GA, "8000"))
+
+    def test_no_gsutil_on_path_grades_the_newest_ga(self):
+        self.saturday_build()
+        self.assertEqual(self.decide(with_gsutil=False), ("grade", NEW_GA))
+
+    def test_a_verdict_that_is_not_utf8_counts_as_absent(self):
+        self.saturday_build(verdict=NOT_UTF8)
+        self.assertEqual(self.decide(), ("grade", OLD_GA))
+
+    def test_a_started_json_that_is_not_utf8_passes_the_build_over(self):
+        self.saturday_build()
+        self.put("8000", "started.json", NOT_UTF8)
+        self.assertEqual(self.decide(), ("grade", NEW_GA))
+
+
+class TimestampOutOfRangeTest(unittest.TestCase):
+    """A started.json timestamp JSON can carry but no clock can hold passes that build over."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = load()
+
+    def test_the_build_is_passed_over_and_an_older_saturday_build_still_decides(self):
+        for stamp in ("NaN", "Infinity", "-Infinity", "1e30", "-1e30"):
+            with self.subTest(timestamp=stamp):
+                bucket = (
+                    Bucket()
+                    .build("8000", started=SATURDAY_AFTERNOON, release=OLD_GA, verdict=FULL_GREEN)
+                    .build("8001", release=OLD_GA, verdict=FULL_GREEN, raw={"started.json": f'{{"timestamp": {stamp}}}'})
+                )
+                decision = tuple(self.mod.decide(NEW_GA, JOB, SUNDAY_BUILD, SUNDAY, logs_root=LOGS_ROOT, ls=bucket.ls, cat=bucket.cat))
+                self.assertEqual(decision, ("skip", OLD_GA, "8000"))
 
 
 class CliTest(unittest.TestCase):
