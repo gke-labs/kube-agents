@@ -78,7 +78,8 @@ on:
       # startup test reads too (kube-proxy-test.yml runs on kube-proxy/**).
       - "kube-proxy/testdata/**"
       # kwok-seed's payload_test.go holds the scale lane's profile files to
-      # the shapes the seeder documents (smoke-heavy is smoke plus a payload).
+      # the shapes the seeder documents (smoke-heavy is smoke plus a payload),
+      # and kwok-fake-upstream's main_test.go reads every one of them too.
       - "tests/scale/kwok/profiles/**"
       # `make manifests` trims the CRDs from gen_crd_docs.go's field model
       # (cmd/crd-trim), and cmd/crd-trim's kinds test reads generate_docs.py's

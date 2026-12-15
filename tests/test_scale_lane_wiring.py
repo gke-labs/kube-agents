@@ -20,7 +20,9 @@ compared with baseline.sh, so both start the proxy as the same identity; and
 the workflow must run it in a job of its own, on the smoke profile only, with
 its own artifact, and start on a change to the proxy's code or to the load
 generator's (k8s-operator/cmd/kwok-load), which is the sweep's caller unless
-`SATURATION_CALLER` says `kubectl`.
+`SATURATION_CALLER` says `kubectl`, or to the fake upstream's
+(k8s-operator/cmd/kwok-fake-upstream), which is behind the proxy when
+`SATURATION_UPSTREAM` says `fake`.
 
 How a caller's read is classified is the one piece of the sweep's logic that
 is tested and not only wired: `classify_read` is read out of the script,
@@ -30,7 +32,8 @@ test. Bash never runs: what is checked is the rule as written, and the sweep
 is still the only thing that executes it.
 
 Two more pieces are read and evaluated the same way: the loop `stop_process`
-waits in, whose longest wait is worked out for every call and held under a
+waits in, whose longest wait is worked out for every call, the proxy's and
+the fake upstream's, and held under a
 ceiling set by where the call is (in `cleanup`, the stops' waits summed
 against the exit trap's; a cell's anywhere else; a loop anywhere in `cleanup`,
 or a stop in another function it reaches, fails, since such a stop cannot be
@@ -40,7 +43,10 @@ flag `run_generator` passes, against the flags main.go registers; every key
 the script reads from a row's `generator.result`, against the JSON tags of the
 structs load.go and histogram.go print, column by column in the header's
 order; and the request a worker makes, worked out from the lines that build it
-as load.go joins it, against a `kubectl` caller's. Everything else is a wiring
+as load.go joins it, against a `kubectl` caller's. For the fake upstream two
+things are evaluated: every flag `start_fake_upstream` passes, against the
+flags its main.go registers, and how long the wait for its serving line may
+take, from the loop read line by line. Everything else is a wiring
 pin: it holds the script's text and its order, says so, and does not show that
 a cancelled run behaves. For the generator those are: the lines that build its
 command line; its run of a cell's length under a `timeout` of that plus the
@@ -56,8 +62,34 @@ failures cell; that it runs in the background with its pid among the callers',
 which the cell and the exit trap stop; the caller's default, in the script and
 per event in the workflow; that the record names the caller for a generator
 sweep only; the two notes under the table's heading and what each says; and
-the cell counts of each caller's header, rule, row and skipped row. For an
-interrupted sweep those are: the order the record is owed and settled in; the
+the cell counts of each caller's header, rule, row and skipped row. For the
+fake upstream those are: its command line, verbatim, and that it passes no
+seed while its default is the seeder's; that it is alive after the wait; the serving line's prefix and scheme
+and the binary's name, against main.go; the profile's keys and the three
+counts handed to the generator, against kwok-seed's; every place the code
+holds `$FAKE_UPSTREAM_BIN`, each a listed mention or that one command, every
+place it holds the name, each a listed mention that runs nothing, and every
+place it holds what it is built from or its pid (`FAKE_UPSTREAM_PACKAGE`,
+`FAKE_UPSTREAM_MODULE_DIR`, `FAKE_UPSTREAM_PID`), each listed; that the three
+default ports differ; the selector's `!=` and the warm-up's one object; its
+build, start and bounded wait at the top level before the record is owed; its
+one stop, in the exit trap after the proxy's; every place the code branches on
+the upstream, whole, and every other use of the setting; that the variables
+only a `kwok` sweep sets (`KC`, `CA`, `SERVER`, `CTX`, `PROXY_TOKEN_FILE`) and
+every `kc_admin` call stand in a `kwok` branch; the proxy's upstream flags,
+one set per upstream, with the static upstream's flag against server.go; the
+refusal of `fake` with the `kubectl` caller; that the record names the
+upstream for a `fake` sweep only, and a row its `upstream` object; the two
+readings of the fake's CPU, made as the proxy's is outside a group, and its
+peak resident set since it started; the read of the generator's CPU, whole:
+its own process, found under its `timeout`, behind the fake only; the four
+columns only a `fake` table has, in its header, rule, row and skipped row,
+the last from keys the generator prints; the note's sentence that the cells'
+answers are gzip and the listed reads identity; the heading, the passage of the generator's
+note and the naming of the reads that follow the record's upstream, and what
+the `fake` passage says, with the static transport's idle connections against
+static.go; and that no event in the workflow sets the upstream.
+For an interrupted sweep those are: the order the record is owed and settled in; the
 signal traps, and that they are the script's only traps; the `--max-time` on
 every `curl`; the `timeout`, with its length, on every `kubectl` in the
 script's code that is neither a listed mention that runs nothing (the table's
@@ -80,7 +112,12 @@ function that shadows it; a variable these pins read (`KC`, `CTX`, `kill_at`,
 the cluster itself take, which have no bound; the generator run through a
 variable, other than `$GENERATOR_BIN`, that holds its name or its path; what
 kwok-load, `timeout` and the jq programs do with the lines pinned here, since
-no test runs the script, the generator or jq; and any interrupted run.
+no test runs the script, the generator or jq; that a `kwok` sweep's record
+and table are byte for byte what they were, which is read from the branches
+and not run; what the fake upstream serves and what the proxy does with a
+static upstream; the fake upstream started, or its pid or its build inputs
+read, through indirection (`${!name}`, a glob, a second variable); and any
+interrupted run.
 """
 
 import json
@@ -88,6 +125,7 @@ import pathlib
 import re
 import signal
 import unittest
+import urllib.parse
 
 import yaml
 
@@ -104,6 +142,10 @@ _LOAD_GENERATOR = _GENERATOR_DIR / "load.go"
 _GENERATOR_MAIN = _GENERATOR_DIR / "main.go"
 #: The files that declare the structs the generator prints as JSON.
 _GENERATOR_RESULT_FILES = (_LOAD_GENERATOR, _GENERATOR_DIR / "histogram.go")
+#: The fake upstream's command, and the seeder whose profile format and seed it shares.
+_FAKE_UPSTREAM_DIR = _REPO_ROOT / "k8s-operator" / "cmd" / "kwok-fake-upstream"
+_FAKE_UPSTREAM_MAIN = _FAKE_UPSTREAM_DIR / "main.go"
+_SEEDER_DIR = _REPO_ROOT / "k8s-operator" / "cmd" / "kwok-seed"
 _KUBE_PROXY_MANIFESTS = _REPO_ROOT / "k8s-operator" / "internal" / "controller" / "kube_proxy_manifests.go"
 
 #: `readonly NAME="value"` lines of the script, the only form its constants take.
@@ -122,6 +164,8 @@ _SWEEP_PROFILE = "smoke"
 _PROXY_CODE_PATHS = ("k8s-api-proxy/pkg/**", "k8s-api-proxy/cmd/**", "k8s-api-proxy/go.mod", "k8s-api-proxy/go.sum")
 #: The load generator's code: the sweep's callers by default, so a change to it starts the lane too.
 _GENERATOR_CODE_PATH = "k8s-operator/cmd/kwok-load/**"
+#: The fake upstream's code: behind the proxy in a `fake` sweep, so a change to it starts the lane too.
+_FAKE_UPSTREAM_CODE_PATH = "k8s-operator/cmd/kwok-fake-upstream/**"
 #: What saturation.sh repeats from baseline.sh: the proxy's identity and RBAC,
 #: its certificate, the caller's kubeconfig and the paths it probes.
 _SHARED_WITH_BASELINE = (
@@ -195,10 +239,20 @@ _STOP_BODY = re.compile(
 )
 _STOP_LOOP_EXIT = '      kill -0 "$pid" 2>/dev/null || break\n'
 _STOP_LOOP_SLEEP = re.compile(r'      sleep "\$(?P<constant>[A-Z_]+)"\n')
-#: Every call of it: the proxy's pid, and the grace when it is not the default.
+#: Every call of it: the proxy's pid or the fake upstream's, and the grace when it is not the default.
 #: Wherever on a line it is made: what follows the name is its arguments.
 _STOP_CALL = re.compile(r"\bstop_process (?P<arguments>.*)$", re.MULTILINE)
-_STOP_CALL_ARGUMENTS = re.compile(r'"\$PROXY_PID"(?: "\$(?P<grace>[A-Z_]+)")?')
+_STOP_CALL_ARGUMENTS = re.compile(r'"\$(?P<pid>PROXY_PID|FAKE_UPSTREAM_PID)"(?: "\$(?P<grace>[A-Z_]+)")?')
+_FAKE_UPSTREAM_PID = "FAKE_UPSTREAM_PID"
+#: The exit trap's two stops, whole and in order: the proxy, then the upstream it forwards to.
+_EXIT_TRAP_STOPS = (
+    '  if [ -n "$PROXY_PID" ] && kill -0 "$PROXY_PID" 2>/dev/null; then\n'
+    '    stop_process "$PROXY_PID" "$EXIT_STOP_TIMEOUT_SECONDS"\n'
+    "  fi\n"
+    '  if [ -n "$FAKE_UPSTREAM_PID" ] && kill -0 "$FAKE_UPSTREAM_PID" 2>/dev/null; then\n'
+    '    stop_process "$FAKE_UPSTREAM_PID" "$FAKE_UPSTREAM_STOP_TIMEOUT_SECONDS"\n'
+    "  fi\n"
+)
 _STOP_FUNCTION = "stop_process"
 #: The exit trap's function. A stop made in it, or in a function it reaches,
 #: runs after the signal, whatever grace it passes.
@@ -397,6 +451,7 @@ _CALLER_OTHER_USES = {
     'case "$SATURATION_CALLER" in\n  "$CALLER_KUBECTL"|"$CALLER_GENERATOR") ;;\n': 1,
     '  *) die "SATURATION_CALLER=$SATURATION_CALLER must be $CALLER_GENERATOR or $CALLER_KUBECTL" ;;\n': 1,
     'log "callers: $SATURATION_CALLER"\n': 1,
+    'if [ "$SATURATION_UPSTREAM" = "$UPSTREAM_FAKE" ] && [ "$SATURATION_CALLER" = "$CALLER_KUBECTL" ]; then\n': 1,
     '--arg caller "$SATURATION_CALLER" --arg generator_caller "$CALLER_GENERATOR" ': 2,
 }
 #: The jq side of the same choice: what each program is handed to compare the caller with.
@@ -417,6 +472,7 @@ _GENERATOR_NAME_MENTIONS = (
     'CELL_BUDGET_DESCRIPTION="${SATURATION_CELL_SECONDS}s of one $GENERATOR_BINARY, a worker per caller"\n',
     'log "building $GENERATOR_BINARY into $SATURATION_BIN_DIR"\n',
     ' || die "$GENERATOR_BINARY did not build"\n',
+    'GENERATOR_PID="$(pgrep -n -P "$wrapper" -x "$GENERATOR_BINARY" 2>/dev/null || true)"',
 )
 #: generator_result's branch for a generator that printed a result, whole: it sets the note and ends nothing.
 _GENERATOR_HAS_RESULT = (
@@ -465,12 +521,328 @@ _GENERATOR_NOTE_SAYS = (
     "`upstream 429` and `errors and non-2xx`",
     "dial and TLS handshake",
 )
+#: The setting that picks what is behind the proxy. Every place the script's code holds it is one of
+#: the branches below, each with what its branches do, whole, or a listed use that branches on nothing.
+_UPSTREAM_SETTING = re.compile(r"\$\{?SATURATION_UPSTREAM\b")
+_UPSTREAM_DEFAULT = '\nreadonly SATURATION_UPSTREAM="${SATURATION_UPSTREAM:-$UPSTREAM_KWOK}"\n'
+_UPSTREAM_IS_FAKE = 'if [ "$SATURATION_UPSTREAM" = "$UPSTREAM_FAKE" ]; then\n'
+_UPSTREAM_IS_KWOK = 'if [ "$SATURATION_UPSTREAM" = "$UPSTREAM_KWOK" ]; then\n'
+#: The one read made through a fresh proxy: the CLI's behind a cluster, one bounded request behind the fake.
+_WARMUP_FUNCTION = "warm_up"
+_WARMUP_BODY = (
+    "  " + _UPSTREAM_IS_FAKE
+    + '    curl -fsS --max-time "$FAKE_READ_TIMEOUT_SECONDS" --cacert "$PROXY_CERT" -o /dev/null "$PROXY_BASE_URL$FAKE_WARMUP_PATH"\n'
+    "  else\n"
+    '    timeout -k "$CALLER_KILL_AFTER_SECONDS" "$SATURATION_CELL_SECONDS" \\\n'
+    '      kubectl --kubeconfig "$CALLER_KUBECONFIG" --context "$PROXY_CONTEXT" "${WARMUP_READ[@]}" >/dev/null\n'
+    "  fi\n"
+)
+_WARMUP_CALLS = (
+    '  warm_up || die "calibration: the warm-up read through the proxy failed or did not finish within ${WARMUP_BOUND_SECONDS}s; see $proxy_log"\n',
+    '  warm_up || die "cell $label: the warm-up read through the proxy failed or did not finish within ${WARMUP_BOUND_SECONDS}s; see $proxy_log"\n',
+)
+#: One calibration read: the same request by either client, its body on stdout.
+_CALIBRATION_READ_FUNCTION = "calibration_read"
+_CALIBRATION_READ_BODY = (
+    "  " + _UPSTREAM_IS_FAKE
+    + '    curl -fsS --max-time "$FAKE_READ_TIMEOUT_SECONDS" --cacert "$PROXY_CERT" "$PROXY_BASE_URL$1" 2>"$2"\n'
+    "  else\n"
+    '    timeout -k "$CALLER_KILL_AFTER_SECONDS" "$SATURATION_CELL_SECONDS" \\\n'
+    '      kubectl --kubeconfig "$CALLER_KUBECONFIG" --context "$PROXY_CONTEXT" get --raw "$1" 2>"$2"\n'
+    "  fi\n"
+)
+_CALIBRATION_READ_CALL = (
+    "    set +e\n"
+    '    calibration_read "$path" "$err" | wc -c >"$size"\n'
+    '    rc="${PIPESTATUS[0]}"\n'
+    "    set -e\n"
+)
+#: What is behind the proxy, at the top level: the fake needs no cluster and hands the proxy a URL;
+#: the cluster's coordinates, the token's path and the three flags that carry them stand in the other branch.
+_UPSTREAM_SITE_COORDINATES = (
+    "\n" + _UPSTREAM_IS_FAKE
+    + '  UPSTREAM_DESCRIPTION="a fake upstream (run label $NAME)"\n'
+    '  STATE_DIR="$KWOK_STATE_DIR"\n'
+    '  PROXY_UPSTREAM_FLAGS=("--$PROXY_UPSTREAM_URL_FLAG=$FAKE_UPSTREAM_URL")\n'
+    '  WARMUP_BOUND_SECONDS="$FAKE_READ_TIMEOUT_SECONDS"\n'
+    "else\n"
+    '  UPSTREAM_DESCRIPTION="kwok cluster $NAME"\n'
+    '  KC="$("$CLUSTER_SCRIPT" kubeconfig "$NAME")"\n'
+    '  CA="$("$CLUSTER_SCRIPT" ca "$NAME")"\n'
+    '  SERVER="$("$CLUSTER_SCRIPT" server "$NAME")"\n'
+    '  CTX="$(kubectl config current-context --kubeconfig "$KC")"\n'
+    '  STATE_DIR="$(dirname "$KC")"\n'
+    '  PROXY_TOKEN_FILE="$STATE_DIR/$NAME.$RECORD_PREFIX.token"\n'
+    '  PROXY_UPSTREAM_FLAGS=(--kube-api-server="$SERVER" --kube-ca-file="$CA" --kube-token-file="$PROXY_TOKEN_FILE")\n'
+    '  WARMUP_BOUND_SECONDS="$SATURATION_CELL_SECONDS"\n'
+    "fi\n"
+)
+#: The fake upstream's build, start and wait, under the test that it is the upstream.
+_UPSTREAM_SITE_START = (
+    "\n" + _UPSTREAM_IS_FAKE
+    + '  if [ -n "$SATURATION_SKIP_BUILD" ]; then\n'
+    '    [ -x "$FAKE_UPSTREAM_BIN" ] || die "SATURATION_SKIP_BUILD is set but $FAKE_UPSTREAM_BIN is missing"\n'
+    '    log "reusing $FAKE_UPSTREAM_BIN"\n'
+    "  else\n"
+    '    log "building $FAKE_UPSTREAM_BINARY into $SATURATION_BIN_DIR"\n'
+    '    (cd "$FAKE_UPSTREAM_MODULE_DIR" && CGO_ENABLED=0 go build -o "$FAKE_UPSTREAM_BIN" "$FAKE_UPSTREAM_PACKAGE")'
+    ' || die "$FAKE_UPSTREAM_BINARY did not build"\n'
+    "  fi\n"
+    '  log "starting $FAKE_UPSTREAM_BINARY on $FAKE_UPSTREAM_URL with the counts of $PROFILE_FILE (log $FAKE_UPSTREAM_LOG)"\n'
+    '  start_fake_upstream "$FAKE_UPSTREAM_LOG"\n'
+    '  wait_fake_upstream_serving "$FAKE_UPSTREAM_LOG"\n'
+    '  kill -0 "$FAKE_UPSTREAM_PID" 2>/dev/null || die "$FAKE_UPSTREAM_BINARY printed its serving line and then exited;'
+    ' see $FAKE_UPSTREAM_LOG"\n'
+    "fi\n"
+)
+#: The proxy's ServiceAccount, RBAC and token: every call to the cluster after the context lookup, for a cluster only.
+_UPSTREAM_SITE_IDENTITY = (
+    "\n" + _UPSTREAM_IS_KWOK
+    + '  log "proxy identities in namespace $RBAC_NAMESPACE"\n'
+    '  kc_admin create serviceaccount "$PROXY_SA" -n "$RBAC_NAMESPACE" --dry-run=client -o yaml | kc_admin apply -f -\n'
+    '  kc_admin create clusterrolebinding "$PROXY_VIEW_BINDING" --clusterrole="$VIEW_CLUSTERROLE" \\\n'
+    '    --serviceaccount="$RBAC_NAMESPACE:$PROXY_SA" --dry-run=client -o yaml | kc_admin apply -f -\n'
+    '  kc_admin create clusterrole "$PROXY_NODES_ROLE" --verb="$PROXY_NODES_VERBS" --resource="$PROXY_NODES_RESOURCE" \\\n'
+    "    --dry-run=client -o yaml | kc_admin apply -f -\n"
+    '  kc_admin create clusterrolebinding "$PROXY_NODES_BINDING" --clusterrole="$PROXY_NODES_ROLE" \\\n'
+    '    --serviceaccount="$RBAC_NAMESPACE:$PROXY_SA" --dry-run=client -o yaml | kc_admin apply -f -\n'
+    "  (\n"
+    "    umask 077\n"
+    '    kc_admin create token "$PROXY_SA" -n "$RBAC_NAMESPACE" --duration "${TOKEN_DURATION_SECONDS}s" >"$PROXY_TOKEN_FILE"\n'
+    "  )\n"
+    "fi\n"
+)
+#: The combination the script refuses before it does anything: no sweep has run the CLI against the fake.
+_UPSTREAM_SITE_REFUSAL = (
+    '\nif [ "$SATURATION_UPSTREAM" = "$UPSTREAM_FAKE" ] && [ "$SATURATION_CALLER" = "$CALLER_KUBECTL" ]; then\n'
+    '  die "SATURATION_UPSTREAM=$UPSTREAM_FAKE cannot be combined with the $CALLER_KUBECTL caller: '
+)
+_UPSTREAM_REFUSAL_END = '"\nfi\n'
+#: The top-level branches, and the two inside the functions the script reads through the proxy with.
+_UPSTREAM_TOP_LEVEL_SITES = (_UPSTREAM_SITE_REFUSAL, _UPSTREAM_SITE_COORDINATES, _UPSTREAM_SITE_START, _UPSTREAM_SITE_IDENTITY)
+_UPSTREAM_FUNCTION_SITES = (_WARMUP_FUNCTION, _CALIBRATION_READ_FUNCTION)
+#: The setting's other uses, with how often each stands in the code: its default, its check, two
+#: messages, and the value handed to the jq that builds a row and to the one that builds the record.
+_UPSTREAM_OTHER_USES = {
+    'readonly SATURATION_UPSTREAM="${SATURATION_UPSTREAM:-$UPSTREAM_KWOK}"\n': 1,
+    'case "$SATURATION_UPSTREAM" in\n  "$UPSTREAM_KWOK"|"$UPSTREAM_FAKE") ;;\n': 1,
+    '  *) die "SATURATION_UPSTREAM=$SATURATION_UPSTREAM must be $UPSTREAM_KWOK or $UPSTREAM_FAKE" ;;\n': 1,
+    'log "upstream: $SATURATION_UPSTREAM"\n': 1,
+    '--arg upstream "$SATURATION_UPSTREAM" --arg fake_upstream "$UPSTREAM_FAKE" ': 2,
+}
+#: What only a `kwok` sweep sets. Under `set -u` a `fake` sweep that read one would end there, so every
+#: place the code holds one is in a branch a `fake` sweep does not take, or in `kc_admin`, which it never calls.
+_KWOK_ONLY_VARIABLES = ("KC", "CA", "SERVER", "CTX", "PROXY_TOKEN_FILE")
+_KWOK_ONLY_ELSE = "else\n"
+#: The proxy's start, as far as its upstream goes: one array, set once per upstream.
+_PROXY_UPSTREAM_ARGUMENT = '      "${PROXY_UPSTREAM_FLAGS[@]}" \\\n'
+_PROXY_UPSTREAM_FLAGS = "PROXY_UPSTREAM_FLAGS"
+_PROXY_START_FUNCTION = "start_proxy"
+_PROXY_CLUSTER_FLAG = "--kube-"
+#: The fake upstream's command line, as start_fake_upstream runs it, whole: in the background, its pid kept.
+_FAKE_START_FUNCTION = "start_fake_upstream"
+_FAKE_START_COMMAND = '"$FAKE_UPSTREAM_BIN" --listen-addr "$LOOPBACK:$SATURATION_FAKE_UPSTREAM_PORT" --profile "$PROFILE_FILE"'
+_FAKE_START_BODY = '  local log_file="$1"\n  ' + _FAKE_START_COMMAND + ' >"$log_file" 2>&1 &\n  FAKE_UPSTREAM_PID=$!\n'
+_FAKE_START_CALL = "start_fake_upstream "
+_FAKE_UPSTREAM_FLAGS = ("listen-addr", "profile")
+_FAKE_SEED_FLAG = "seed"
+#: Every place the code holds its binary's variable is a listed mention that runs nothing, or that command.
+_FAKE_BIN_USE = re.compile(r"\$\{?FAKE_UPSTREAM_BIN\b")
+_FAKE_BIN_NAMED = (
+    '[ -x "$FAKE_UPSTREAM_BIN" ] || die "SATURATION_SKIP_BUILD is set but $FAKE_UPSTREAM_BIN is missing"',
+    'log "reusing $FAKE_UPSTREAM_BIN"',
+    'go build -o "$FAKE_UPSTREAM_BIN" "$FAKE_UPSTREAM_PACKAGE"',
+)
+#: Its name, as a variable and as a literal: every place the code holds either is listed here and runs nothing.
+_FAKE_NAME = re.compile(r"FAKE_UPSTREAM_BINARY|kwok-fake-upstream")
+_FAKE_NAME_MENTIONS = (
+    'readonly FAKE_UPSTREAM_PACKAGE="./cmd/kwok-fake-upstream/"\n',
+    'readonly FAKE_UPSTREAM_BINARY="kwok-fake-upstream"\n',
+    '\nFAKE_UPSTREAM_BIN="$SATURATION_BIN_DIR/$FAKE_UPSTREAM_BINARY"\n',
+    'die "$FAKE_UPSTREAM_BINARY did not print ',
+    '--arg fake_binary "$FAKE_UPSTREAM_BINARY" --argjson static_idle ',
+    'log "building $FAKE_UPSTREAM_BINARY into $SATURATION_BIN_DIR"\n',
+    ' || die "$FAKE_UPSTREAM_BINARY did not build"\n',
+    'log "starting $FAKE_UPSTREAM_BINARY on $FAKE_UPSTREAM_URL ',
+    'die "$FAKE_UPSTREAM_BINARY printed its serving line ',
+)
+#: What the fake upstream is built from, and its pid: every place the code holds one of the three names is
+#: listed here, with how often, so a second start from the package, or a signal or an assignment to the
+#: pid, is a line this file has to be told about.
+_FAKE_INPUT_OR_PID = re.compile(r"FAKE_UPSTREAM_(?:PACKAGE|MODULE_DIR|PID)")
+_FAKE_INPUT_AND_PID_MENTIONS = {
+    'readonly FAKE_UPSTREAM_MODULE_DIR="$GENERATOR_MODULE_DIR"\n': 1,
+    'readonly FAKE_UPSTREAM_PACKAGE="./cmd/kwok-fake-upstream/"\n': 1,
+    '    (cd "$FAKE_UPSTREAM_MODULE_DIR" && CGO_ENABLED=0 go build -o "$FAKE_UPSTREAM_BIN" "$FAKE_UPSTREAM_PACKAGE") || die ': 1,
+    'FAKE_UPSTREAM_PID=""\n': 1,
+    "  FAKE_UPSTREAM_PID=$!\n": 1,
+    '    kill -0 "$FAKE_UPSTREAM_PID" 2>/dev/null || break\n': 1,
+    '  kill -0 "$FAKE_UPSTREAM_PID" 2>/dev/null || die "$FAKE_UPSTREAM_BINARY printed its serving line ': 1,
+    '  fake_cpu_start_usec="$(pid_cpu_usec "$FAKE_UPSTREAM_PID")"\n': 1,
+    '  fake_cpu_end_usec="$(pid_cpu_usec "$FAKE_UPSTREAM_PID")"\n': 1,
+    '  fake_hwm="$(proc_mem "$FAKE_UPSTREAM_PID" VmHWM)"\n': 1,
+    '  [ -n "$FAKE_UPSTREAM_PID" ] || return 0\n': 1,
+    '  if [ -n "$FAKE_UPSTREAM_PID" ] && kill -0 "$FAKE_UPSTREAM_PID" 2>/dev/null; then\n': 1,
+    '    stop_process "$FAKE_UPSTREAM_PID" "$FAKE_UPSTREAM_STOP_TIMEOUT_SECONDS"\n': 1,
+}
+#: The fake upstream's cost over a cell, read as the proxy's is outside a group: the CPU window's two
+#: readings, in run_cell beside the host's, and its peak resident set; and the row's object for them.
+_PID_CPU_FUNCTION = "pid_cpu_usec"
+_PROXY_CPU_FROM_PID = '  else\n    pid_cpu_usec "$PROXY_PID"\n  fi\n'
+_FAKE_CPU_WINDOW_OPENS = (
+    '  host_cpu_start="$(host_cpu_ticks)"\n'
+    '  fake_cpu_start_usec="$(pid_cpu_usec "$FAKE_UPSTREAM_PID")"\n'
+    '  fake_cpu_start_at="$(now_float)"\n'
+)
+_FAKE_CPU_WINDOW_CLOSES = (
+    '  host_cpu_end="$(host_cpu_ticks)"\n'
+    '  fake_cpu_end_usec="$(pid_cpu_usec "$FAKE_UPSTREAM_PID")"\n'
+    '  fake_cpu_end_at="$(now_float)"\n'
+    '  fake_hwm="$(proc_mem "$FAKE_UPSTREAM_PID" VmHWM)"\n'
+)
+_ROW_UPSTREAM = (
+    "    } + (if $upstream == $fake_upstream then (\n"
+    "      (($fake_cpu_end_at | tonumber) - ($fake_cpu_start_at | tonumber)) as $window\n"
+    '      | (if $fake_cpu_start == "" or $fake_cpu_end == "" then null\n'
+    "        else (($fake_cpu_end | tonumber) - ($fake_cpu_start | tonumber)) / $usec end) as $fake_seconds\n"
+    '      | (if $generator_cpu == "" then null else ($generator_cpu | tonumber) / $usec end) as $generator_seconds\n'
+    "      | {\n"
+    "        upstream: {\n"
+    "          cpu_seconds: $fake_seconds, cpu_window_seconds: $window,\n"
+    "          cpu_cores_average: (if $fake_seconds == null or $window <= 0 then null else $fake_seconds / $window end),\n"
+    "          cpu_source: $fake_cpu_source, vm_hwm_since_start_bytes: $fake_hwm\n"
+    "        },\n"
+    "        caller_cpu: {\n"
+    "          cpu_seconds: $generator_seconds, cpu_window_seconds: $window,\n"
+    "          cpu_cores_average: (if $generator_seconds == null or $window <= 0 then null else $generator_seconds / $window end),\n"
+    '          cpu_source: $fake_cpu_source, read_at: "the last sample before the generator exited"\n'
+    "        }\n"
+    "      }) else {} end)')\"\n"
+)
+#: The generator's CPU, for a `fake` sweep only: its own process, found as the child named for the
+#: generator of the child named `timeout` of the cell's one caller, read as the proxy's is outside a
+#: group, the latest reading kept. Whole: a read of another pid, or one made behind a cluster, is a change here.
+_GENERATOR_CPU_FUNCTION = "read_generator_cpu"
+_GENERATOR_CPU_BODY = (
+    "  local wrapper usec\n"
+    '  [ -n "$FAKE_UPSTREAM_PID" ] || return 0\n'
+    '  if [ -z "$GENERATOR_PID" ] && [ "${#CALLER_PIDS[@]}" -gt 0 ]; then\n'
+    '    wrapper="$(pgrep -n -P "${CALLER_PIDS[0]}" -x "$TIMEOUT_COMMAND" 2>/dev/null || true)"\n'
+    '    if [ -n "$wrapper" ]; then GENERATOR_PID="$(pgrep -n -P "$wrapper" -x "$GENERATOR_BINARY" 2>/dev/null || true)"; fi\n'
+    "  fi\n"
+    '  usec="$(pid_cpu_usec "$GENERATOR_PID")"\n'
+    '  if [ -n "$usec" ]; then LAST_GENERATOR_CPU_USEC="$usec"; fi\n'
+)
+_GENERATOR_CPU_SAMPLED = "  read_proxy_cpu\n  read_generator_cpu\n"
+_GENERATOR_CPU_RESET = '  SAMPLES_FAILED=0\n  GENERATOR_PID=""\n  LAST_GENERATOR_CPU_USEC=""\n'
+_GENERATOR_CPU_ARGUMENT = '    --arg generator_cpu "$LAST_GENERATOR_CPU_USEC" \\\n'
+_ROW_UPSTREAM_ARGUMENTS = (
+    '    --arg fake_cpu_start "$fake_cpu_start_usec" --arg fake_cpu_end "$fake_cpu_end_usec" \\\n'
+    '    --arg fake_cpu_start_at "$fake_cpu_start_at" --arg fake_cpu_end_at "$fake_cpu_end_at" \\\n'
+    '    --argjson fake_hwm "$fake_hwm" --arg fake_cpu_source "$CPU_SOURCE_PROC" --argjson usec "$USEC_PER_SECOND" \\\n'
+)
+#: The ports the script listens on by default, each its own.
+_DEFAULT_PORTS = ("SATURATION_PROXY_PORT", "SATURATION_PROXY_METRICS_PORT", "SATURATION_FAKE_UPSTREAM_PORT")
+_DEFAULT_PORT = re.compile(r":-(?P<port>\d+)\}")
+#: The callers' selector, decoded: the one form the fake upstream serves on a name, which excludes one object at most.
+_DISTINCT_SELECTOR = "fieldSelector=metadata.name!=saturation-caller-"
+#: The fake's warm-up read: one object, so the cell's idle memory is read from a proxy that holds no page.
+_FAKE_WARMUP = "/api/v1/nodes?limit=1"
+#: The README's sentence on the wait for the fake upstream, from the loop's constant plus the look after it.
+_README_FAKE_LOOKS = "{looks} looks at its log, a second apart"
+#: A flag a Go command registers under a named constant, on its flag set `fs`.
+_GO_NAMED_FLAG = re.compile(r"^\tfs\.\w+\(&cfg\.\w+, (?P<constant>flag\w+), ", re.MULTILINE)
+#: The wait for its serving line: a counted loop of one look at its log, the test that it still runs
+#: and one sleep, then one more look, then the end of the run.
+_FAKE_WAIT_FUNCTION = "wait_fake_upstream_serving"
+_FAKE_WAIT = re.compile(
+    r'  local log_file="\$1"\n  for _ in \$\(seq 1 "\$(?P<passes>[A-Z_]+)"\); do\n(?P<loop>[\s\S]*?)  done\n(?P<after>[\s\S]*)'
+)
+_FAKE_SERVING_LOOK = 'grep -qxF "$FAKE_UPSTREAM_SERVING_PREFIX$FAKE_UPSTREAM_URL" "$log_file"'
+_FAKE_WAIT_LOOP = [
+    f"    {_FAKE_SERVING_LOOK} 2>/dev/null && return 0",
+    '    kill -0 "$FAKE_UPSTREAM_PID" 2>/dev/null || break',
+    '    sleep "$POLL_SECONDS"',
+]
+_FAKE_WAIT_AFTER = f"  if {_FAKE_SERVING_LOOK}; then return 0; fi"
+_FAKE_WAIT_END = '  die "$FAKE_UPSTREAM_BINARY did not print '
+_FAKE_WAIT_MESSAGE_COUNT = re.compile(r" in \$\(\( (?P<passes>[A-Z_]+) \+ (?P<after>\d+) \)\) looks at its log, \$\{POLL_SECONDS\}s apart")
+_FAKE_UPSTREAM_URL = '\nreadonly FAKE_UPSTREAM_URL="$FAKE_UPSTREAM_SCHEME$LOOPBACK:$SATURATION_FAKE_UPSTREAM_PORT"\n'
+#: The longest the script may wait for the fake upstream to start serving, before any record is owed.
+_FAKE_START_CEILING_SECONDS = 60
+#: The profile a Go command reads: its struct's fields with their JSON tags, in order.
+_GO_PROFILE_STRUCT = re.compile(r"^type profile struct \{\n(?P<body>.*?)^\}\n", re.MULTILINE | re.DOTALL)
+_GO_PROFILE_FIELD = re.compile(r'^\t(?P<field>\w+)\s+int\s+`json:"(?P<tag>[^"`]+)"`$', re.MULTILINE)
+#: The three counts each command hands the generator, as each writes it.
+_SEEDER_SIZES = "fakeapiserver.Sizes{Nodes: prof.Nodes, Pods: prof.Pods, Events: prof.Events}"
+_FAKE_SIZES = "fakeapiserver.Sizes{Nodes: p.Nodes, Pods: p.Pods, Events: p.Events}"
+#: The record's upstream, written for a `fake` sweep only, and what the table reads it into.
+_RECORD_UPSTREAM = "      } end) + (if $upstream == $fake_upstream then {upstream: $upstream} else {} end)),\n"
+_FAKE_BINDING = "    | (.sweep.upstream == $fake_upstream) as $fake\n    | "
+_HEADING = (
+    '    | "## Proxy saturation: \\(.sweep.name) sweep, \\(.profile.name) on'
+    ' \\(if $fake then "a fake upstream, run label" else "kwok cluster" end) \\($name) (\\(.git_commit[0:12]))",\n'
+)
+_READS_LINE = (
+    '    (.sweep.reads[] | "- `\\(.name)`: \\(if $fake then "one `GET \\(.path)` through the proxy" else'
+    ' "`kubectl get --raw \\(.path)`" end), \\(.seconds) s, \\(.bytes | mib) MiB"),\n'
+)
+#: The passage of the generator's note that follows the upstream: what each branch is, and what each says.
+_UPSTREAM_PASSAGE = re.compile(r'\\\(if \$fake then "(?P<fake>[^"]*)" else "(?P<kwok>[^"]*)" end\) There is no warm-up')
+_KWOK_PASSAGE = (
+    "A low rate was the proxy at its limit only where the `upstream 429` and `errors and non-2xx` columns are 0: the API"
+    " server behind the proxy runs on this machine too, and what it throttles or fails is counted there, not as the proxy"
+    " refusing."
+)
+_FAKE_PASSAGE_SAYS = (
+    "The upstream here is no API server",
+    "one `\\($fake_binary)` process on this machine",
+    "generates and encodes each page",
+    "replays the stored bytes",
+    "in gzip for a request that accepts it",
+    "puts no limit on the requests it serves at once",
+    "points to the proxy, provided the whole-host CPU column is well under 100%, the `fake CPU cores` column is low and"
+    " `errors and non-2xx` is 0",
+    "where the host was busy the machine was the limit",
+    "The three CPU columns, of the proxy, the fake and the generator, say which of them used the machine",
+    "The answers in the cells are gzip, since the generator asks for it and reads the bytes without inflating them",
+    "the sizes of the reads listed below this note are of identity bytes",
+    "Do not compare a row here with a row of a sweep against a kwok cluster",
+    "the pages are synthetic",
+    "no credentials, token refresh or RBAC",
+    "plain HTTP/1.1 through its static transport",
+    "its upstream TLS is not exercised",
+    "at most \\($static_idle) idle connections",
+)
+#: What the passage must not claim: that a plateau is the proxy's limit, without the conditions.
+_FAKE_PASSAGE_DOES_NOT_SAY = ("the limit was the proxy", "is the proxy's limit", "the API server behind the proxy")
+_FAKE_BRANCH = "if $fake then"
 #: The table's rows as write_summary prints them: a skipped cell's, a generator cell's, a CLI cell's.
 _TABLE_ROW = re.compile(r'^ +(?:then|else) "(?P<row>\| \\\(\.callers\) .*\|)"$', re.MULTILINE)
 _TABLE_RULE = re.compile(r'^ +"(?P<rule>\| ---: .*\|)",?$', re.MULTILINE)
 #: A skipped cell's extra `n/a`s, for the columns the generator's table has more.
 _SKIPPED_EXTRA = '\\(if $generator then " n/a | n/a | n/a |" else "" end)'
 _SKIPPED_EXTRA_CELL = " n/a | n/a | n/a |"
+#: The four columns only a `fake` sweep's table has, for who used the machine beside the proxy and what the
+#: answers weighed: what each line of the generator's table holds for them, as jq writes it, and the cells
+#: that stands for.
+_WIRE_COLUMN = "MiB on the wire per 2xx"
+_FAKE_COLUMNS = ("fake CPU cores", "fake peak RSS since start MiB", "generator CPU cores", _WIRE_COLUMN)
+_FAKE_HEADER_CELLS = " fake CPU cores | fake peak RSS since start MiB | generator CPU cores | MiB on the wire per 2xx |"
+_FAKE_RULE_CELLS = " ---: | ---: | ---: | ---: |"
+_FAKE_SKIPPED_CELLS = " n/a | n/a | n/a | n/a |"
+_WIRE_CELL = (
+    '\\(if .generator.result == null or .generator.result.by_status_class["2xx"] == 0 then "n/a" else'
+    ' (.generator.result.bytes_read / .generator.result.by_status_class["2xx"] | mib_fine) end)'
+)
+_FAKE_ROW_CELLS = (
+    " \\(.upstream.cpu_cores_average | one_decimal) | \\(.upstream.vm_hwm_since_start_bytes | mib)"
+    " | \\(.caller_cpu.cpu_cores_average | one_decimal) | " + _WIRE_CELL + " |"
+)
+_FAKE_EXTRAS = {
+    f'\\(if $fake then "{cells}" else "" end)': cells
+    for cells in (_FAKE_HEADER_CELLS, _FAKE_RULE_CELLS, _FAKE_SKIPPED_CELLS, _FAKE_ROW_CELLS)
+}
 #: A jq string interpolation, parentheses nested up to two deep inside it.
 _JQ_INTERPOLATION = re.compile(r"\\\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)")
 #: The CLI table's header, as it was before the generator had one of its own.
@@ -490,6 +862,7 @@ _GENERATOR_COLUMN_KEYS = (
     ("upstream 429", ("upstream_429",)),
     ("exhausted after retries", ("exhausted_after_retries",)),
     ("errors and non-2xx", ("", "errors", "requests_completed", "by_status_class.2xx")),
+    (_WIRE_COLUMN, ("", "by_status_class.2xx", "bytes_read", "by_status_class.2xx")),
 )
 _GENERATOR_COLUMNS = tuple(column for column, _ in _GENERATOR_COLUMN_KEYS)
 #: The two forms a latency cell and the failures cell take around their reads.
@@ -779,14 +1152,39 @@ def _go_json_fields(name: str) -> dict:
     raise AssertionError(f"kwok-load no longer declares the struct {name} among the ones it prints")
 
 
-def _table_cells(template: str, generator: bool) -> int:
-    """How many cells a line of the table has for one caller, its jq interpolations taken as text of one cell."""
+def _go_profile_fields(path: pathlib.Path) -> list:
+    """The fields of the `profile` struct a Go command reads a profile file into, each with its JSON tag, in order."""
+    struct = _GO_PROFILE_STRUCT.search(path.read_text())
+    if struct is None:
+        raise AssertionError(f"{path.relative_to(_REPO_ROOT)} no longer declares the struct profile")
+    fields = [(field.group("field"), field.group("tag")) for field in _GO_PROFILE_FIELD.finditer(struct.group("body"))]
+    if len(fields) != len(struct.group("body").strip().splitlines()):
+        raise AssertionError(f"{path.relative_to(_REPO_ROOT)}: a line of the struct profile is not an int field with a JSON tag")
+    return fields
+
+
+def _go_named_flags(path: pathlib.Path) -> list:
+    """The flags a Go command registers under named constants; fails when a registration is not read."""
+    text = path.read_text()
+    flags = [_go_string_constant(path, match.group("constant")) for match in _GO_NAMED_FLAG.finditer(text)]
+    registered = len(_GO_FLAG_CALL.findall(text))
+    if not flags or len(flags) != registered:
+        raise AssertionError(f"{path.relative_to(_REPO_ROOT)} registers {registered} flags and this file reads {len(flags)}")
+    return flags
+
+
+def _table_cells(template: str, generator: bool, fake: bool = False) -> int:
+    """How many cells a line of the table has for one caller and upstream, its jq interpolations taken as text of one cell."""
     template = template.replace(_SKIPPED_EXTRA, _SKIPPED_EXTRA_CELL if generator else "")
+    for extra, cells in _FAKE_EXTRAS.items():
+        template = template.replace(extra, cells if fake else "")
     return _JQ_INTERPOLATION.sub("x", template).count("|") - 1
 
 
 def _row_cells(template: str) -> list:
-    """A row of the table as its cells, each with the jq interpolations it holds."""
+    """A row of the table as its cells, each with the jq interpolations it holds; a `fake` table's two cells among them."""
+    for extra, cells in _FAKE_EXTRAS.items():
+        template = template.replace(extra, cells)
     held = []
 
     def mask(found):
@@ -815,6 +1213,9 @@ def _generator_reads(text: str) -> list:
 
 
 def _header_columns(header: str) -> list:
+    """A header row's columns, the two a `fake` table has more among them."""
+    for extra, cells in _FAKE_EXTRAS.items():
+        header = header.replace(extra, cells)
     return [cell.strip() for cell in header.strip("|").split("|")]
 
 
@@ -1066,7 +1467,8 @@ class SaturationWiringTest(unittest.TestCase):
         may hold no loop at all (no `do` or `done` as a word, a quoted one
         included) and no such stop. Anywhere else each is held to a cell's.
         That `cleanup` is the one exit trap, among the traps listed, is a
-        wiring pin.
+        wiring pin, and so is which process a stop names: the proxy's pid
+        anywhere, the fake upstream's once, in `cleanup`, after the proxy's.
         """
         text = _SATURATION.read_text()
         self.assertEqual(text.count('wait "$PROXY_PID"'), 0)
@@ -1078,6 +1480,7 @@ class SaturationWiringTest(unittest.TestCase):
         self.assertGreater(len(calls), 0)
         self.assertEqual(len(calls), code.count(_STOP_FUNCTION) - 1, "a use of stop_process that is not a call this file can read")
         exit_seconds = []
+        fake_upstream_stops = []
         for found in calls:
             arguments = found.group("arguments")
             on_exit = any(start <= found.start() < end for start, end in exit_spans)
@@ -1086,6 +1489,8 @@ class SaturationWiringTest(unittest.TestCase):
                 self.assertIsNotNone(call, "a stop_process call this file cannot read")
                 seconds = _stop_wait_seconds(text, self.script, call.group("grace"))
                 self.assertGreater(seconds, 0)
+                if call.group("pid") == _FAKE_UPSTREAM_PID:
+                    fake_upstream_stops.append(on_exit)
                 if not on_exit:
                     self.assertLessEqual(seconds, _CELL_STOP_CEILING_SECONDS)
                     continue
@@ -1104,6 +1509,11 @@ class SaturationWiringTest(unittest.TestCase):
         # The exit trap stops the proxy itself, and all its stops fit in what a cancelled job has left.
         self.assertGreater(len(exit_seconds), 0)
         self.assertLessEqual(sum(exit_seconds), _EXIT_STOP_CEILING_SECONDS, "the exit trap's stops together wait too long")
+        # The fake upstream serves the whole sweep, so it has one stop, where every way out of the script
+        # passes: the exit trap, after the proxy that forwards to it. Each is stopped only while it runs.
+        self.assertEqual(fake_upstream_stops, [True], "the fake upstream is not stopped once, on the exit path")
+        self.assertEqual(code[trap_start:trap_end].count(_EXIT_TRAP_STOPS), 1)
+        self.assertEqual(len(exit_seconds), 2)
 
     def test_record_is_owed_from_before_the_first_cell_until_it_is_in_place(self):
         """A wiring pin, of text and order, not of a cancelled run: where the owed flag is raised and where it is dropped.
@@ -1651,20 +2061,331 @@ class SaturationWiringTest(unittest.TestCase):
         self.assertNotIn(".generator", kubectl_row)
         # The columns both tables have are the same ones, in the same order.
         self.assertEqual(
-            [column for column in _header_columns(generator_header) if column not in _GENERATOR_COLUMNS],
+            [column for column in _header_columns(generator_header) if column not in _GENERATOR_COLUMNS + _FAKE_COLUMNS],
             [column for column in _header_columns(kubectl_header) if column not in _KUBECTL_COLUMNS],
         )
+        # A fake sweep's table has two columns more, on every line of the generator's table and on none of the
+        # CLI's, which the fake upstream cannot serve; each line holds them once, straight before the limit mode.
+        generator_lines = (generator_header, rules[0], generator_row, skipped_row)
+        kubectl_lines = (kubectl_header, rules[1], kubectl_row)
+        for line, extra in zip((generator_header, rules[0], skipped_row, generator_row), _FAKE_EXTRAS):
+            with self.subTest(fake_columns=_FAKE_EXTRAS[extra]):
+                self.assertEqual(line.count(extra), 1)
+                self.assertEqual(line.count("$fake"), 1)
+        for line in kubectl_lines:
+            self.assertNotIn("$fake", line)
+        self.assertIn("whole-host CPU busy % |" + list(_FAKE_EXTRAS)[0] + " limit mode | outcome |", generator_header)
+        self.assertEqual([column for column in _header_columns(generator_header) if column in _FAKE_COLUMNS], list(_FAKE_COLUMNS))
         tables = (
-            (True, (generator_header, rules[0], generator_row, skipped_row)),
-            (False, (kubectl_header, rules[1], kubectl_row, skipped_row)),
+            (True, False, generator_lines, len(_header_columns(generator_header)) - len(_FAKE_COLUMNS)),
+            (True, True, generator_lines, len(_header_columns(generator_header))),
+            (False, False, kubectl_lines + (skipped_row,), len(_header_columns(kubectl_header))),
         )
-        for generator, lines in tables:
-            with self.subTest(generator=generator):
-                cells = [_table_cells(line, generator) for line in lines]
-                self.assertEqual(cells, [len(_header_columns(lines[0]))] * len(lines))
+        for generator, fake, lines, columns in tables:
+            with self.subTest(generator=generator, fake=fake):
+                cells = [_table_cells(line, generator, fake) for line in lines]
+                self.assertEqual(cells, [columns] * len(lines))
         # Which table: the branches are written generator first, in the header and in the rows.
         self.assertIn("    (if $generator then\n      \"| N | cap | ", summary)
         self.assertIn('      elif $generator\n      then "| \\(.callers) | ', summary)
+
+    def test_fake_upstream_is_started_with_flags_it_has(self):
+        """The fake upstream's command line, flag by flag, against the flags its main.go registers.
+
+        Evaluated: every `--flag` in `start_fake_upstream` is one the
+        command registers, read from main.go, so a renamed flag fails here
+        and not as a fake upstream that never prints its line. A wiring pin
+        for the rest: the function, whole (the command in the background,
+        its pid kept); that it passes no seed, while the command's default
+        is the seeder's, so the fake serves the generator's objects the
+        seeder starts from, before the seeder moves them into its
+        namespaces and drops the Pods' ownerReferences and status; the line the script waits for, its prefix and scheme against
+        main.go's; the binary's name and package; that the command reads a
+        profile under the keys kwok-seed reads it under, and hands the
+        generator the three counts kwok-seed hands it. Neither command runs.
+        """
+        text = _code(_SATURATION.read_text())
+        body = _function_body(text, _FAKE_START_FUNCTION)
+        registered = _go_named_flags(_FAKE_UPSTREAM_MAIN)
+        used = [use.group("flag") for use in _FLAG_USE.finditer(body)]
+        for flag in used:
+            with self.subTest(flag=flag):
+                self.assertIn(flag, registered)
+        self.assertEqual(sorted(used), sorted(_FAKE_UPSTREAM_FLAGS))
+        self.assertEqual(body, _FAKE_START_BODY)
+        self.assertNotIn(_FAKE_SEED_FLAG, used)
+        self.assertIn(_FAKE_SEED_FLAG, registered)
+        self.assertEqual(
+            _go_int_constant(_FAKE_UPSTREAM_MAIN, "defaultSeed"), _go_int_constant(_SEEDER_DIR / "main.go", "defaultSeed")
+        )
+        seed_step = next(run for run in _runs(_workflow()["jobs"][_SWEEP_JOB]) if "kwok-seed" in run)
+        self.assertNotIn(f"--{_FAKE_SEED_FLAG}", seed_step)
+        self.assertEqual(self.script["FAKE_UPSTREAM_SERVING_PREFIX"], _go_string_constant(_FAKE_UPSTREAM_MAIN, "servingPrefix"))
+        self.assertEqual(self.script["FAKE_UPSTREAM_SCHEME"], _go_string_constant(_FAKE_UPSTREAM_MAIN, "servingScheme"))
+        self.assertIn('servingLineFormat = servingPrefix + servingScheme + "%s\\n"', _FAKE_UPSTREAM_MAIN.read_text())
+        self.assertIn(_FAKE_UPSTREAM_URL, text)
+        self.assertEqual(self.script["FAKE_UPSTREAM_BINARY"], _go_string_constant(_FAKE_UPSTREAM_MAIN, "programName"))
+        package = _FAKE_UPSTREAM_DIR.relative_to(_REPO_ROOT / "k8s-operator").as_posix()
+        self.assertEqual(self.script["FAKE_UPSTREAM_PACKAGE"], f"./{package}/")
+        self.assertIn('\nreadonly FAKE_UPSTREAM_MODULE_DIR="$GENERATOR_MODULE_DIR"\n', text)
+        self.assertEqual(_go_profile_fields(_FAKE_UPSTREAM_MAIN), _go_profile_fields(_SEEDER_DIR / "profile.go"))
+        self.assertIn(_SEEDER_SIZES, (_SEEDER_DIR / "main.go").read_text())
+        self.assertIn(_FAKE_SIZES, _FAKE_UPSTREAM_MAIN.read_text())
+        # What the callers and the script's own warm-up ask the fake for: a selector of the one form it
+        # serves on a name, `!=`, which excludes one object at most, and a warm-up of one object.
+        self.assertEqual(urllib.parse.unquote(self.script["DISTINCT_SELECTOR_PREFIX"]), _DISTINCT_SELECTOR)
+        self.assertEqual(self.script["FAKE_WARMUP_PATH"], _FAKE_WARMUP)
+        # Three listeners on loopback, each on a port of its own by default.
+        ports = [_DEFAULT_PORT.search(self.script[name]).group("port") for name in _DEFAULT_PORTS]
+        self.assertEqual(len(set(ports)), len(_DEFAULT_PORTS), f"two of the default ports are one: {ports}")
+
+    def test_fake_upstream_starts_under_a_bound_and_every_use_of_its_binary_is_counted(self):
+        """The wait for the fake upstream's serving line is timed here; where its binary is run is a wiring pin.
+
+        Evaluated: the wait's loop is read line by line and must be one
+        look at the log, the test that the process still runs and one
+        sleep, so its longest wait is its passes times the sleep, held
+        under a ceiling; a line this file cannot time fails. What follows
+        the loop is one more look and then the end of the run, so the
+        script goes on only with the line in the log, and the message
+        counts the looks as the loop makes them. A wiring pin: every place
+        the code holds `$FAKE_UPSTREAM_BIN` is a listed mention that runs
+        nothing or the one command in `start_fake_upstream`; every place it
+        holds the name is a listed mention; and the build, the start and
+        the wait stand together at the top level, before the record is
+        owed, so a fake upstream that does not start leaves no record.
+        Nothing here starts one.
+        """
+        text = _code(_SATURATION.read_text())
+        wait = _FAKE_WAIT.fullmatch(_function_body(text, _FAKE_WAIT_FUNCTION))
+        self.assertIsNotNone(wait, "wait_fake_upstream_serving is no longer its local, one counted loop and what follows it")
+        self.assertEqual(wait.group("loop").splitlines(), _FAKE_WAIT_LOOP, "the wait's loop holds a line this file cannot read")
+        seconds = int(self.script[wait.group("passes")]) * float(self.script["POLL_SECONDS"])
+        self.assertGreater(seconds, 0)
+        self.assertLessEqual(seconds, _FAKE_START_CEILING_SECONDS)
+        after = wait.group("after").splitlines()
+        self.assertEqual(after[0], _FAKE_WAIT_AFTER)
+        self.assertTrue(after[-1].startswith(_FAKE_WAIT_END), "the wait no longer ends the run when the line never came")
+        self.assertEqual(wait.group(0).count("return 0"), 2)
+        self.assertEqual(
+            _FAKE_WAIT_MESSAGE_COUNT.findall(after[-1]),
+            [(wait.group("passes"), str(after.count(_FAKE_WAIT_AFTER)))],
+            "the message's count is not the loop's constant plus the looks made after the loop",
+        )
+        looks = _README_FAKE_LOOKS.format(looks=int(self.script[wait.group("passes")]) + after.count(_FAKE_WAIT_AFTER))
+        self.assertIn(looks, " ".join(_README.read_text().split()))
+        unnamed = text
+        for mention in _FAKE_BIN_NAMED:
+            with self.subTest(mention=mention):
+                self.assertEqual(text.count(mention), 1, "a mention the script no longer makes once; fix _FAKE_BIN_NAMED")
+            unnamed = unnamed.replace(mention, " " * len(mention))
+        start, end = _function_spans(text)[_FAKE_START_FUNCTION]
+        self.assertEqual(text.count(_FAKE_START_COMMAND), 1)
+        command = text.index(_FAKE_START_COMMAND)
+        self.assertTrue(start <= command < end)
+        self.assertEqual(
+            [use.start() for use in _FAKE_BIN_USE.finditer(unnamed)],
+            [command + 1],
+            "a use of the fake upstream's binary that is neither a listed mention nor its one start",
+        )
+        self.assertEqual(len(re.findall(r"(?<![\w$])FAKE_UPSTREAM_BIN=", text)), 1)
+        unnamed = text
+        for mention in _FAKE_NAME_MENTIONS:
+            with self.subTest(mention=mention.strip()):
+                self.assertEqual(text.count(mention), 1, "a mention the script no longer makes once; fix _FAKE_NAME_MENTIONS")
+            unnamed = unnamed.replace(mention, " " * len(mention))
+        self.assertEqual(
+            [_command_rest(unnamed, unnamed.rindex("\n", 0, use.start()) + 1).strip() for use in _FAKE_NAME.finditer(unnamed)],
+            [],
+            "the fake upstream's name where this file cannot say it runs nothing: list the mention",
+        )
+        # What it is built from, and its pid: every place the code holds one is listed, so the package is
+        # built once and run nowhere, and the pid is set at the start, read where listed and signalled by the trap alone.
+        unnamed = text
+        for mention, times in _FAKE_INPUT_AND_PID_MENTIONS.items():
+            with self.subTest(mention=mention.strip()):
+                self.assertEqual(text.count(mention), times, "a mention the script no longer makes; fix _FAKE_INPUT_AND_PID_MENTIONS")
+            unnamed = unnamed.replace(mention, " " * len(mention))
+        self.assertEqual(
+            [_command_rest(unnamed, unnamed.rindex("\n", 0, use.start()) + 1).strip() for use in _FAKE_INPUT_OR_PID.finditer(unnamed)],
+            [],
+            "the fake upstream's package, module directory or pid where this file has not been told of it: list the mention",
+        )
+        # Started once, and its pid set there and where it is declared empty, before the exit trap can read it.
+        self.assertEqual(text.count(_FAKE_START_CALL), 1)
+        self.assertEqual(len(re.findall(r"(?<![\w$])FAKE_UPSTREAM_PID=", text)), 2)
+        self.assertLess(text.index('\nFAKE_UPSTREAM_PID=""\n'), text.index("\ntrap cleanup EXIT\n"))
+        self.assertEqual(text.count(_UPSTREAM_SITE_START), 1)
+        self.assertLess(text.index(_UPSTREAM_SITE_START), text.index("\nRECORD_OWED=true\n"))
+
+    def test_every_branch_on_the_upstream_does_what_its_upstream_needs(self):
+        """A wiring pin: each place the script branches on the upstream, whole, and every other use of the setting.
+
+        Behind the fake upstream the script asks no cluster for anything:
+        the cluster's coordinates, the proxy's ServiceAccount, RBAC and
+        token, and the three flags that carry them to the proxy stand in the
+        `kwok` branches, and the fake's build, start and wait in the other.
+        The two reads the script makes itself through a proxy are the CLI's
+        behind a cluster and one bounded `curl` behind the fake, where no
+        CLI caller has been run; the same reason refuses the fake with the
+        `kubectl` caller, before the cluster is asked or anything is built.
+        Every place the code holds the setting is counted: the six
+        branches, or a listed use that branches on nothing. Every place it
+        holds a variable only a `kwok` sweep sets is in a `kwok` branch or
+        in `kc_admin`, which only such a branch calls: under `set -u` a
+        `fake` sweep that read one would end there. The proxy is started
+        with one array of upstream flags, set once per upstream, and the
+        static upstream's flag is the one server.go registers. Text only:
+        no branch runs here.
+        """
+        text = _code(_SATURATION.read_text())
+        for site in _UPSTREAM_TOP_LEVEL_SITES:
+            with self.subTest(site=site.strip().splitlines()[1].strip()):
+                self.assertEqual(text.count(site), 1)
+        self.assertEqual(_function_body(text, _WARMUP_FUNCTION), _WARMUP_BODY)
+        self.assertEqual(_function_body(text, _CALIBRATION_READ_FUNCTION), _CALIBRATION_READ_BODY)
+        self.assertEqual(text.count(_UPSTREAM_IS_FAKE), 4)
+        self.assertEqual(text.count(_UPSTREAM_IS_KWOK), 1)
+        for use, times in _UPSTREAM_OTHER_USES.items():
+            with self.subTest(use=use.strip()):
+                self.assertEqual(text.count(use), times)
+        self.assertEqual(
+            len(_UPSTREAM_SETTING.findall(text)),
+            len(_UPSTREAM_TOP_LEVEL_SITES)
+            + len(_UPSTREAM_FUNCTION_SITES)
+            + sum(times * len(_UPSTREAM_SETTING.findall(use)) for use, times in _UPSTREAM_OTHER_USES.items()),
+            "a use of the setting that is neither one of the branches read here nor a listed use",
+        )
+        # The setting is assigned nowhere but its default; the other two are messages.
+        self.assertEqual(len(re.findall(r"(?<![\w$])SATURATION_UPSTREAM=", text)), 3)
+        self.assertIn(_UPSTREAM_DEFAULT, text)
+        self.assertNotEqual(self.script["UPSTREAM_KWOK"], self.script["UPSTREAM_FAKE"])
+        # The refusal ends the script, and comes before the cluster is asked and before anything is built or started.
+        refusal = text.index(_UPSTREAM_SITE_REFUSAL)
+        self.assertTrue(_command_rest(text, refusal + len(_UPSTREAM_SITE_REFUSAL)).endswith(_UPSTREAM_REFUSAL_END[0]))
+        self.assertTrue(text.startswith(_UPSTREAM_REFUSAL_END, text.index("\n", refusal + len(_UPSTREAM_SITE_REFUSAL)) - 1))
+        order = [refusal] + [text.index(site) for site in (_UPSTREAM_SITE_COORDINATES, _UPSTREAM_SITE_START, _UPSTREAM_SITE_IDENTITY)]
+        self.assertEqual(order, sorted(order))
+        self.assertLess(order[-1], text.index("\nRECORD_OWED=true\n"))
+        # The script's own reads through the proxy: each function is called where the CLI read stood, and nowhere else.
+        for call in _WARMUP_CALLS:
+            with self.subTest(call=call.strip()[:40]):
+                self.assertEqual(text.count(call), 1)
+        self.assertEqual(len(re.findall(rf"(?<![\w-]){_WARMUP_FUNCTION}(?![\w(-])", text)), len(_WARMUP_CALLS))
+        self.assertIn(_WARMUP_CALLS[0], _function_body(text, "run_calibration"))
+        self.assertIn(_WARMUP_CALLS[1], _function_body(text, "run_cell"))
+        self.assertIn(_CALIBRATION_READ_CALL, _function_body(text, "calibrate"))
+        self.assertEqual(len(re.findall(rf"(?<![\w-]){_CALIBRATION_READ_FUNCTION}(?![\w(-])", text)), 1)
+        self.assertEqual(text.count("WARMUP_BOUND_SECONDS"), 4)
+        # What only a kwok sweep sets is read only where a fake sweep does not go.
+        coordinates = text.index(_UPSTREAM_SITE_COORDINATES)
+        identity = text.index(_UPSTREAM_SITE_IDENTITY)
+        kwok_only = [
+            (coordinates + _UPSTREAM_SITE_COORDINATES.index(_KWOK_ONLY_ELSE), coordinates + len(_UPSTREAM_SITE_COORDINATES)),
+            (identity, identity + len(_UPSTREAM_SITE_IDENTITY)),
+        ]
+        self.assertEqual(_UPSTREAM_SITE_COORDINATES.count(_KWOK_ONLY_ELSE), 1)
+        wrapper = _function_spans(text)[_DIRECT_WRAPPER]
+        for name in _KWOK_ONLY_VARIABLES:
+            uses = [use.start() for use in re.finditer(rf"\$\{{?{name}\b", text)]
+            with self.subTest(variable=name):
+                self.assertGreater(len(uses), 0)
+                self.assertEqual(
+                    [at for at in uses if not any(start <= at < end for start, end in kwok_only + [wrapper])],
+                    [],
+                    "a variable only a kwok sweep sets, read where a fake sweep goes too",
+                )
+                self.assertEqual(len(re.findall(rf"(?<![\w$]){name}=", text)), 1)
+        wrapped = [call.start() for call in re.finditer(_DIRECT_WRAPPER_CALL, text)]
+        self.assertGreater(len(wrapped), 0)
+        self.assertEqual([at for at in wrapped if not kwok_only[1][0] <= at < kwok_only[1][1]], [])
+        # The proxy's start names no cluster: its upstream is the one array, set once in each branch above.
+        proxy = _function_body(text, _PROXY_START_FUNCTION)
+        self.assertEqual(proxy.count(_PROXY_UPSTREAM_ARGUMENT), 1)
+        self.assertNotIn(_PROXY_CLUSTER_FLAG, proxy)
+        self.assertEqual(text.count(_PROXY_UPSTREAM_FLAGS), 3)
+        self.assertEqual(text.count(_PROXY_CLUSTER_FLAG), 3)
+        self.assertEqual(self.script["PROXY_UPSTREAM_URL_FLAG"], _go_string_constant(_PROXY_SERVER, "upstreamURLFlag"))
+        self.assertEqual(text.count("PROXY_UPSTREAM_URL_FLAG"), 2)
+        self.assertEqual(self.script["FAKE_UPSTREAM_SCHEME"], "http://")
+        self.assertEqual(self.script["PROXY_AUTH_MODE"], _go_string_constant(_PROXY_SERVER, "authModeNone"))
+        # The workflow sets no upstream on any event, so every run it makes is the script's default: the cluster it seeds.
+        for name, job in _workflow()["jobs"].items():
+            with self.subTest(job=name):
+                self.assertNotIn("SATURATION_UPSTREAM", job.get("env", {}))
+                for step in job["steps"]:
+                    self.assertNotIn("SATURATION_UPSTREAM", step.get("env", {}))
+                    self.assertNotIn("SATURATION_UPSTREAM", step.get("run", ""))
+        self.assertEqual(self.script["UPSTREAM_KWOK"], "kwok")
+
+    def test_record_heading_and_note_follow_the_upstream(self):
+        """A wiring pin: the record names the upstream for a `fake` sweep only, and the table reads it in three places.
+
+        A `kwok` sweep's record has no `sweep.upstream`, and each of the
+        three places prints, for a record without it, the text it printed
+        before there was a choice: the heading's `kwok cluster`, the
+        sentence on the API server in the generator's note, held here word
+        for word, and `kubectl get --raw` before each read's path. For a
+        `fake` record they say what the upstream was and what a sweep behind
+        it does not show. jq never runs here.
+        """
+        text = _code(_SATURATION.read_text())
+        self.assertEqual(_function_body(text, "build_record").count(_RECORD_UPSTREAM), 1)
+        self.assertEqual(text.count("sweep.upstream"), 1)
+        self.assertEqual(text.count("$upstream == $fake_upstream"), 2)
+        self.assertEqual(text.count("$fake_upstream"), 3)
+        self.assertEqual(text.count("--arg fake_upstream "), 3)
+        self.assertEqual(text.count('--arg fake_upstream "$UPSTREAM_FAKE" '), 3)
+        # A row behind the fake carries what that process cost over the cell, read as the proxy's CPU is
+        # outside a group; a row behind a cluster has no such key, and the readings are empty there.
+        cell = _function_body(text, "run_cell")
+        for piece in (_FAKE_CPU_WINDOW_OPENS, _FAKE_CPU_WINDOW_CLOSES, _ROW_UPSTREAM_ARGUMENTS, _ROW_UPSTREAM):
+            with self.subTest(piece=piece.strip().splitlines()[-1].strip()[:50]):
+                self.assertEqual(cell.count(piece), 1)
+        self.assertEqual(_function_body(text, "proxy_cpu_usec").count(_PROXY_CPU_FROM_PID), 1)
+        self.assertEqual(len(re.findall(rf"(?<![\w-]){_PID_CPU_FUNCTION}(?![\w(-])", text)), 4)
+        # The generator's CPU: read in every sample, of the generator's own process, behind the fake only;
+        # reset for every cell; handed to the row's jq, which writes it under the fake-only key above.
+        self.assertEqual(_function_body(text, _GENERATOR_CPU_FUNCTION), _GENERATOR_CPU_BODY)
+        self.assertTrue(_function_body(text, "sample_cell").endswith(_GENERATOR_CPU_SAMPLED))
+        self.assertEqual(len(re.findall(rf"(?<![\w-]){_GENERATOR_CPU_FUNCTION}(?![\w(-])", text)), 1)
+        self.assertEqual(cell.count(_GENERATOR_CPU_RESET), 1)
+        self.assertEqual(cell.count(_GENERATOR_CPU_ARGUMENT), 1)
+        self.assertEqual(len(re.findall(r"(?<![\w$])GENERATOR_PID=", text)), 3)
+        self.assertEqual(len(re.findall(r"(?<![\w$])LAST_GENERATOR_CPU_USEC=", text)), 3)
+        self.assertEqual(self.script["TIMEOUT_COMMAND"], _TIMEOUT_USE.split()[0])
+        self.assertEqual(text.count("TIMEOUT_COMMAND"), 2)
+        self.assertEqual(text.count(".caller_cpu."), 1)
+        self.assertEqual(text.count("caller_cpu"), 2)
+        self.assertTrue(_function_body(text, _PID_CPU_FUNCTION).startswith('  if [ -n "$1" ] && [ -r "/proc/$1/stat" ]; then\n'))
+        self.assertEqual(text.count(".upstream."), 2)
+        summary = _function_body(text, "write_summary")
+        self.assertEqual(summary.count(_FAKE_BINDING), 1)
+        self.assertEqual(summary.count(_HEADING), 1)
+        self.assertEqual(summary.count(_READS_LINE), 1)
+        self.assertEqual(summary.count(_FAKE_BRANCH), 3 + len(_FAKE_EXTRAS))
+        self.assertEqual(
+            summary.count("$fake"), 3 + len(_FAKE_EXTRAS) + 1 + summary.count("$fake_upstream") + summary.count("$fake_binary")
+        )
+        note = _NOTE.search(summary)
+        self.assertIsNotNone(note)
+        passages = list(_UPSTREAM_PASSAGE.finditer(note.group("generator")))
+        self.assertEqual(len(passages), 1, "the generator's note no longer holds one passage chosen by the upstream")
+        self.assertEqual(passages[0].group("kwok"), _KWOK_PASSAGE)
+        for says in _FAKE_PASSAGE_SAYS:
+            with self.subTest(fake_passage=says):
+                self.assertIn(says, passages[0].group("fake"))
+        for claim in _FAKE_PASSAGE_DOES_NOT_SAY:
+            with self.subTest(fake_passage_does_not_say=claim):
+                self.assertNotIn(claim, passages[0].group("fake"))
+        self.assertEqual(
+            int(self.script["PROXY_STATIC_IDLE_CONNECTIONS"]),
+            _go_int_constant(_REPO_ROOT / "k8s-api-proxy" / "pkg" / "upstream" / "static.go", "staticMaxIdleConnsPerHost"),
+        )
+        self.assertEqual(summary.count('--argjson static_idle "$PROXY_STATIC_IDLE_CONNECTIONS" '), 1)
+        # The program is in single quotes, so a quote in the passage would end it; and the CLI's note has no passage.
+        self.assertNotIn("'", passages[0].group("fake"))
+        self.assertNotIn(_FAKE_BRANCH, note.group("kubectl"))
 
     def test_calibration_has_a_proxy_of_its_own(self):
         """A cell that also served the calibration reads would start from a larger idle RSS than the rest."""
@@ -1754,15 +2475,16 @@ class SaturationWiringTest(unittest.TestCase):
             next(i for i, step in enumerate(steps) if _SATURATION.name in step.get("run", "")),
         )
 
-    def test_a_change_to_the_proxys_or_the_generators_code_starts_the_lane(self):
+    def test_a_change_to_the_proxys_the_generators_or_the_fake_upstreams_code_starts_the_lane(self):
         workflow = _workflow()
         # PyYAML reads the bare `on:` key as the boolean True.
         triggers = workflow.get("on", workflow.get(True))
         paths = triggers["pull_request"]["paths"]
-        for path in _PROXY_CODE_PATHS + (_GENERATOR_CODE_PATH, "tests/scale/kwok/**"):
+        for path in _PROXY_CODE_PATHS + (_GENERATOR_CODE_PATH, _FAKE_UPSTREAM_CODE_PATH, "tests/scale/kwok/**"):
             with self.subTest(path=path):
                 self.assertIn(path, paths)
         self.assertEqual(_GENERATOR_CODE_PATH, f"{_GENERATOR_DIR.relative_to(_REPO_ROOT).as_posix()}/**")
+        self.assertEqual(_FAKE_UPSTREAM_CODE_PATH, f"{_FAKE_UPSTREAM_DIR.relative_to(_REPO_ROOT).as_posix()}/**")
 
 
 if __name__ == "__main__":
