@@ -105,8 +105,10 @@ another resource whose name is one of the kinds' words counts as well.
 A help request passes, since kubectl then reads nothing. A raw read of their collections, which the
 broker's raw path rule admits for Config Connector groups, is parsed as JSON and redacted, and must
 name its kind. The JSON or YAML output of any other `get` or `wait` that names one of the kinds' API
-groups is redacted the same way. Output it can't read, or that was cut short, is withheld: the
-command's output is replaced by a note.
+groups is redacted the same way, and the JSON of a watch that only names a group (a watch on the kinds
+is refused) is read one object at a time. Output it can't
+read, or that was cut short, is withheld: the command's output is replaced by a note. For a read
+that only names a group, the note says so, since that output may hold none of the kinds.
 
 Both broker paths also decide by the kinds' API groups. A word that carries one of those groups,
 or a raw path in one, counts as one of the kinds unless it names another kind of that group in the
@@ -147,6 +149,12 @@ broker's word list doesn't derive. The broker's tables
 Re-run `hack/kcc-instance-metadata-sweep.py --check` against the latest Config Connector release
 monthly, and on any Config Connector bump. Customers' Config Connector versions move without us, and
 a bare short name a newer release adds is only caught by this re-run outside JSON and YAML output.
+`.github/workflows/kcc-instance-metadata-sweep.yml` does the monthly re-run
+(`scripts/kcc_sweep_latest_release.py`). It is red, and opens or updates one tracking issue, when the
+release has something the record doesn't account for. A release can lag the commit the record was
+taken from, and a line that only says the release lacks a kind the record has fails nothing. The
+job reads releases only, since a kind on Config Connector's main branch reaches no customer until a
+release ships it.
 
 ## Where it applies
 

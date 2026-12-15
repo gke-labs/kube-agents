@@ -788,6 +788,17 @@ class _LifecycleBase(unittest.TestCase):
         self.artifacts = self.tmp / "artifacts"
         self.argv = self.tmp / "argv"
         self.fake = self.tmp / "collector.py"
+        # The pre-record check (#9151): passes unless FAKE_PRERECORD_EXIT says
+        # otherwise; each run's argv goes to FAKE_PRERECORD_CALLS when set.
+        self.prerecord = self.tmp / "prerecord_check.py"
+        self.prerecord.write_text(textwrap.dedent("""\
+            import os, sys
+            calls = os.environ.get("FAKE_PRERECORD_CALLS")
+            if calls:
+                open(calls, "a").write(" ".join(sys.argv[1:]) + "\\n")
+            print("MISMATCH fake" if os.environ.get("FAKE_PRERECORD_EXIT", "0") != "0" else "", end="")
+            sys.exit(int(os.environ.get("FAKE_PRERECORD_EXIT", "0")))
+        """))
 
     def _fake_collector(self, ignore_term=False):
         handler = "signal.SIG_IGN" if ignore_term else "lambda *a: sys.exit(0)"
@@ -809,8 +820,10 @@ class _LifecycleBase(unittest.TestCase):
         functions = "".join(lift_function(n, text, _CI_ENV) for n in (
             *_RESOLVE, *_PRESUBMIT_CASES, "_replay_shadow_deployed_env", "_replay_shadow_deployed_mode", "_replay_shadow_deployed_kind",
             "_replay_checkout_commit", "_replay_lane_commit_source",
+            "_replay_prerecord_check",
             "start_replay_shadow_collector", "signal_replay_shadow_collector", "wait_replay_shadow_collector"))
         return ("set -euo pipefail\n" + constants + f"REPLAY_SHADOW_COLLECTOR_SCRIPT={str(self.fake)!r}\n"
+                + f"REPLAY_PRERECORD_CHECK_SCRIPT={str(self.prerecord)!r}\nREPLAY_PRERECORD_VERIFIER=/v.py\n"
                 + 'REPLAY_SHADOW_COLLECTOR_PID=""\n' + functions + body)
 
     def _run(self, body, stop_wait=2, **overrides):
@@ -997,6 +1010,56 @@ class ModeCollectorTest(_LifecycleBase):
         self.assertTrue(os.path.isdir(pairs["--keep-dir"]))
         self.assertNotIn(str(self.artifacts), pairs["--keep-dir"], "kept answers stay out of the public artifacts")
         self.assertIn("wait=255", proc.stdout)
+
+    def test_a_night_whose_answer_path_fails_the_pre_record_check_records_nothing(self):
+        # #9151: a mismatch, an unread check or a timeout all mean shadow mode:
+        # no cache bucket, no recording, and the nightly carries on.
+        for code in ("1", "2", "124"):
+            with self.subTest(code=code):
+                self.argv.unlink(missing_ok=True)
+                proc = self._start(FAKE_GCLOUD_ACCOUNT=_RECORDER, FAKE_DEPLOYED="record", FAKE_PRERECORD_EXIT=code,
+                                   EVAL_REPLAY_PRERECORD_ENFORCE="true")
+                argv, _ = self._argv_pairs()
+                self.assertNotIn("--mode", argv, "a shadow collector takes no --mode")
+                self.assertNotIn("--publish-bucket", argv)
+                self.assertIn("records nothing into the shared replay cache", proc.stderr)
+                self.assertIn("MISMATCH fake", proc.stderr)
+
+    def test_a_failed_pre_record_check_only_reports_unless_enforced(self):
+        # The default: the findings are logged and the night still records,
+        # so a check that misreads a healthy night can't stop the cache.
+        for enforce in (None, "false"):
+            with self.subTest(enforce=enforce):
+                self.argv.unlink(missing_ok=True)
+                extra = {} if enforce is None else {"EVAL_REPLAY_PRERECORD_ENFORCE": enforce}
+                proc = self._start(FAKE_GCLOUD_ACCOUNT=_RECORDER, FAKE_DEPLOYED="record", FAKE_PRERECORD_EXIT="1", **extra)
+                _, pairs = self._argv_pairs()
+                self.assertEqual((pairs["--mode"], pairs["--publish-bucket"]), ("record", "kube-agents-replay-cache"))
+                self.assertIn("so this night still records", proc.stderr)
+                log = (self.artifacts / "replay-shadow-collector.log").read_text()
+                self.assertIn("MISMATCH fake", log, "the finding is in the collector's log too")
+
+    def test_the_pre_record_check_reads_this_runs_project_namespace_and_cluster(self):
+        calls = self.tmp / "prerecord-calls"
+        self._start(FAKE_GCLOUD_ACCOUNT=_RECORDER, FAKE_DEPLOYED="record", FAKE_PRERECORD_CALLS=str(calls))
+        _, pairs = self._argv_pairs()
+        self.assertEqual(pairs["--mode"], "record")
+        argv = calls.read_text().split()
+        flags = dict(zip(argv[::2], argv[1::2]))
+        self.assertEqual(flags["--namespace"], "kubeagents-system")
+        self.assertEqual(flags["--context"], "gke_p_us-central1_platform-agent-host")
+        self.assertEqual(flags["--verifier"], "/v.py")
+        self.assertTrue(flags["--report"].endswith("/replay-prerecord-check.json"))
+
+    def test_only_a_recording_night_runs_the_pre_record_check(self):
+        calls = self.tmp / "prerecord-calls"
+        for overrides in ({"FAKE_DEPLOYED": "shadow"}, {"FAKE_GCLOUD_ACCOUNT": _PROW_DEFAULT, "FAKE_DEPLOYED": "record"}):
+            with self.subTest(**overrides):
+                self.argv.unlink(missing_ok=True)
+                overrides.setdefault("FAKE_GCLOUD_ACCOUNT", _RECORDER)
+                self._start(FAKE_PRERECORD_CALLS=str(calls), **overrides)
+                self._argv_pairs()
+        self.assertFalse(calls.exists(), "a shadow or untrusted night never runs the check")
 
     def test_only_a_recording_collector_names_the_checkouts_commit(self):
         head = subprocess.run(["git", "-C", str(_ROOT), "rev-parse", "HEAD"], capture_output=True, text=True,
@@ -1565,10 +1628,11 @@ class PresubmitReplayResolveTest(unittest.TestCase):
         self.assertEqual(values["cache"], "")
 
 
-def _presubmit_repo(tmp, base_list, head_list=None, presubmit=("case-a", "case-b", "case.c")):
+def _presubmit_repo(tmp, base_list, head_list=None, presubmit=("case-a", "case-b", "case.c"), head_roster=None):
     """A checkout whose base commit lists `base_list`, and whose pull request commit lists `head_list`.
 
-    `base_list` None leaves the file out of the base. Returns (repo, base sha)."""
+    `base_list` None leaves the file out of the base. `head_roster`, a tuple of case ids, is the pull
+    request's own copy of the presubmit roster. Returns (repo, base sha)."""
     repo = pathlib.Path(tmp, "repo")
     repo.mkdir()
     _git(repo, "init", "-q", "-b", "main")
@@ -1582,8 +1646,12 @@ def _presubmit_repo(tmp, base_list, head_list=None, presubmit=("case-a", "case-b
     _git(repo, "add", "-A")
     _git(repo, "commit", "-q", "-m", "base")
     base = _git(repo, "rev-parse", "HEAD")
-    if head_list is not None:
-        (repo / "hack/eval/replay-presubmit-cases.txt").write_text("# header\n" + head_list)
+    if head_list is not None or head_roster is not None:
+        if head_list is not None:
+            (repo / "hack/eval/replay-presubmit-cases.txt").write_text("# header\n" + head_list)
+        if head_roster is not None:
+            (repo / "hack/eval/presubmit-cases.txt").write_text(
+                "# roster\n" + "".join(f"./tasks/{case}/task.yaml\n" for case in head_roster))
         _git(repo, "add", "-A")
         _git(repo, "commit", "-q", "-m", "pull request")
     return repo, base
@@ -1636,6 +1704,20 @@ class PresubmitCasesTest(unittest.TestCase):
         repo, base = _presubmit_repo(self.tmp, "case-a\n", head_list="")
         values, _, _ = self._cases(repo, base)
         self.assertEqual((values["mode"], values["cases"]), ("replay", "case-a"))
+
+    def test_the_roster_is_read_from_the_base_not_the_pull_requests_checkout(self):
+        # The base lists case-z for replay; only the pull request's roster copy runs it.
+        roster = ("case-a", "case-b", "case.c", "case-z")
+        repo, base = _presubmit_repo(self.tmp, "case-z\n", head_list="case-z\n", head_roster=roster)
+        values, args, out = self._cases(repo, base)
+        self.assertEqual((values["rc"], values["mode"], values["cases"]), ("1", "shadow", ""))
+        self.assertIn("'case-z' is not in hack/eval/presubmit-cases.txt", out)
+        self.assertFalse(any("serveCases" in a for a in args))
+        # The base's roster runs it: the same list is taken.
+        shutil.rmtree(repo)
+        repo, base = _presubmit_repo(self.tmp, "case-z\n", presubmit=roster)
+        values, _, _ = self._cases(repo, base)
+        self.assertEqual((values["rc"], values["mode"], values["cases"]), ("0", "replay", "case-z"))
 
     def test_a_listed_case_replays_with_both_switches_and_one_serve_case_each(self):
         repo, base = _presubmit_repo(self.tmp, "case-a  # first\n\ncase.c\n")
@@ -1701,6 +1783,11 @@ class PreparePresubmitCacheTest(_LifecycleBase):
         fetch = textwrap.dedent(f"""\
             import os, sys
             open({str(self.calls)!r}, "a").write("fetch WHOSE " + " ".join(sys.argv[1:]) + "\\n")
+            if os.environ.get("FAKE_FETCH_PARTIAL"):
+                # A download cut off part way: one answer under --dest, then the exit code.
+                dest = os.path.join(sys.argv[sys.argv.index("--dest") + 1], "alts", "fp")
+                os.makedirs(dest, exist_ok=True)
+                open(os.path.join(dest, "answer.json"), "w").write("{{}}")
             sys.exit(int(os.environ.get("FAKE_FETCH_RC", "0")))
         """)
         seed = textwrap.dedent(f"""\
@@ -1784,6 +1871,14 @@ class PreparePresubmitCacheTest(_LifecycleBase):
         self.assertIn("every request goes live", proc.stderr)
         self.assertIn("list_failed_permission_denied", proc.stderr, "the missing read grant is named")
 
+    def test_a_fetch_that_fails_part_way_leaves_nothing_to_seed(self):
+        proc, calls, values = self._prepare(FAKE_DEPLOYED="replay", FAKE_FETCH_RC="1", FAKE_FETCH_PARTIAL="1")
+        fetch = calls[0].split()[2:]
+        self.assertEqual(values["seed-dir"], dict(zip(fetch, fetch[1:]))["--dest"])
+        self.assertEqual(os.listdir(values["seed-dir"]), [], "the partial download is not left for the collector")
+        self.assertEqual([c.split()[0] for c in calls], ["fetch"], "nothing is seeded now")
+        self.assertIn("every request goes live", proc.stderr)
+
     def test_a_seed_that_fails_warns_and_the_collector_seeds_later(self):
         proc, calls, values = self._prepare(FAKE_DEPLOYED="replay", FAKE_SEED_RC="1")
         self.assertEqual([c.split()[0] for c in calls], ["fetch", "seed"])
@@ -1819,6 +1914,11 @@ class PreparePresubmitEmptyListTest(PreparePresubmitCacheTest):
     def test_a_fetch_that_fails_runs_live_with_a_warning(self):
         proc, calls, _ = self._prepare(FAKE_DEPLOYED="replay", FAKE_FETCH_RC="1")
         self.assertEqual(calls, [], "nothing is fetched, so nothing can fail")
+        self.assertNotIn("WARNING", proc.stderr)
+
+    def test_a_fetch_that_fails_part_way_leaves_nothing_to_seed(self):
+        proc, calls, values = self._prepare(FAKE_DEPLOYED="replay", FAKE_FETCH_RC="1", FAKE_FETCH_PARTIAL="1")
+        self.assertEqual((calls, values["seed-dir"]), ([], ""), "nothing is fetched, so no directory is left")
         self.assertNotIn("WARNING", proc.stderr)
 
     def test_a_seed_that_fails_warns_and_the_collector_seeds_later(self):
