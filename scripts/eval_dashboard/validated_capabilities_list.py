@@ -28,9 +28,11 @@ the page's rule (60 scored runs, a Wilson bound, a window split at a model
 change, an infra-share cap); until that document is updated, a case on this
 list met the bar above, not that rule.
 
-The file carries identifiers only: the schema, the release, its commit, the
-lane builds read and the validated case ids. It carries no count, rate or
-reason. Nothing reads it yet (report-only).
+The file carries identifiers only: the schema, the release it is for, that
+release's commit, the graded release (the release whose lane builds the passes
+came from; it equals the release when that release was graded itself) and the
+validated case ids. It carries no count, rate, reason or build id. Nothing
+reads it yet (report-only).
 
     fetch --out-dir DIR --release R --not-before TIME
                             copy the release and case files of every lane build
@@ -51,11 +53,15 @@ reason. Nothing reads it yet (report-only).
                             copy is staged beside it and moved into place only when
                             the whole fetch succeeds, so write never reads a partial
                             copy (one that could miss the build holding a veto).
-    write --lane-dir DIR --release R
-                            write the file for R to --out PATH, or print it. It
-                            writes nothing, and exits 1, when no lane build names
-                            R, its builds name two commits, or any build's release
-                            or case file is unreadable or malformed.
+    write --lane-dir DIR --release R [--graded-release G] [--commit C]
+                            write the file for R, from the lane builds of G
+                            (default R), to --out PATH, or print it. C is R's
+                            commit: required when G is not R, whose builds name
+                            only G's commit; when G is R it must match the
+                            builds' commit. It writes nothing, and exits 1, when
+                            no lane build names G, its builds name two commits,
+                            C is missing or does not match, or any build's
+                            release or case file is unreadable or malformed.
 """
 
 from __future__ import annotations
@@ -130,7 +136,7 @@ KEY_RUNG = "rung"
 OUT_SCHEMA = "schema"
 OUT_RELEASE = "release"
 OUT_COMMIT = "commit"
-OUT_BUILDS = "builds"
+OUT_GRADED_RELEASE = "graded_release"
 OUT_CASES = "cases"
 OUTPUT_INDENT = 2
 
@@ -264,19 +270,35 @@ def is_validated(case: str, builds: list[Build]) -> bool:
     return len(scored) >= RUNS_REQUIRED and scored.count(KIND_PASS) * denominator >= len(scored) * numerator
 
 
-def validated_list(builds: list[Build], release: str) -> dict:
-    """The file's content for the named release; builds of any other release are ignored."""
-    of_release = sorted((b for b in builds if b.release == release), key=_build_key)
-    commits = {b.commit for b in of_release}
+def builds_of(builds: list[Build], release: str) -> list[Build]:
+    """The lane builds that graded `release`, oldest first."""
+    return sorted((b for b in builds if b.release == release), key=_build_key)
+
+
+def validated_list(builds: list[Build], release: str, graded_release: str | None = None, commit: str | None = None) -> dict:
+    """The file's content for `release`, validated on the builds of `graded_release` (default `release`).
+
+    `commit` is the release's commit. The builds name only the graded release's commit, so it is
+    required when the two releases differ, and must match the builds' commit when they are the same.
+    """
+    graded = graded_release or release
+    of_graded = builds_of(builds, graded)
+    commits = {b.commit for b in of_graded}
     if len(commits) > 1:
-        raise ValueError(f"the lane builds of release {release} name more than one commit: {sorted(commits)}")
-    cases = sorted({case for b in of_release for case in b.cases})
+        raise ValueError(f"the lane builds of release {graded} name more than one commit: {sorted(commits)}")
+    graded_commit = commits.pop() if commits else ""
+    if graded != release:
+        if not commit:
+            raise ValueError(f"the commit of release {release} is required: its list is graded on release {graded}, whose builds name only {graded}'s commit")
+    elif commit and graded_commit and commit != graded_commit:
+        raise ValueError(f"commit {commit} is not the commit the lane builds of release {release} name: {graded_commit}")
+    cases = sorted({case for b in of_graded for case in b.cases})
     return {
         OUT_SCHEMA: SCHEMA_VERSION,
         OUT_RELEASE: release,
-        OUT_COMMIT: commits.pop() if commits else "",
-        OUT_BUILDS: [b.build for b in of_release],
-        OUT_CASES: [case for case in cases if is_validated(case, of_release)],
+        OUT_COMMIT: commit or graded_commit,
+        OUT_GRADED_RELEASE: graded,
+        OUT_CASES: [case for case in cases if is_validated(case, of_graded)],
     }
 
 
@@ -493,7 +515,9 @@ def main(argv=None, runner=subprocess.run) -> int:
     )
     write_parser = sub.add_parser("write", help="write validated-capabilities.json for one release")
     write_parser.add_argument("--lane-dir", required=True, type=pathlib.Path)
-    write_parser.add_argument("--release", required=True, help="the release to read")
+    write_parser.add_argument("--release", required=True, help="the release the file is for")
+    write_parser.add_argument("--graded-release", help="the release whose lane builds to read (default: --release)")
+    write_parser.add_argument("--commit", help="the commit of --release (required when --graded-release differs from it)")
     write_parser.add_argument("--out", type=pathlib.Path, help="the file to write (default: print it)")
     args = parser.parse_args(argv)
     if args.command == "fetch":
@@ -504,13 +528,15 @@ def main(argv=None, runner=subprocess.run) -> int:
             return 1
         print(f"copied {copied} build(s) into {args.out_dir}")
         return 0
+    graded = args.graded_release or args.release
     try:
-        doc = validated_list(read_lane(args.lane_dir), args.release)
+        builds = read_lane(args.lane_dir)
+        if not builds_of(builds, graded):
+            print(f"error: no lane build under {args.lane_dir} names release {graded}; nothing written", file=sys.stderr)
+            return 1
+        doc = validated_list(builds, args.release, graded, args.commit)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
-        return 1
-    if not doc[OUT_BUILDS]:
-        print(f"error: no lane build under {args.lane_dir} names release {args.release}; nothing written", file=sys.stderr)
         return 1
     text = json.dumps(doc, indent=OUTPUT_INDENT) + "\n"
     if args.out is None:
