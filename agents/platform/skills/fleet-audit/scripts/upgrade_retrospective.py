@@ -1373,9 +1373,10 @@ NO_OPERATION_LINE = "no upgrade operation in the window"
 # the whole upgrade.
 AFTER_UPGRADE_SETTLE = timedelta(minutes=15)
 # Profile work: each cluster child records the second it selected on
-# (`clock`), and the merge selects that cluster on it, so an operation that
-# ended between the child's second and the parent's sits on the same side of
-# the settle floor and `since` for both. A record's clock may run this far
+# (`clock`), and the merge selects that cluster on it, so an operation whose
+# end the settle floor or `since`'s start passes between the child's second
+# and the parent's sits on the same side of that edge for both. The parent's
+# task deadline is pinned below this age by a test. A record's clock may run this far
 # ahead of the parent's (two pods' clocks) and be this much older (the
 # parent's task deadline, 3600 s on the canary row, with room); outside that,
 # the record is that cluster's gap.
@@ -8116,10 +8117,12 @@ def _parse_review(text: str, target: str, expected_slice: str, now: datetime | N
         body = json.loads(lines[0])
     except (ValueError, RecursionError):
         return None, "the review is not JSON (cut short on the way?)"
-    if not isinstance(body, dict) or set(body) != REVIEW_KEYS | {"digest"}:
-        return None, "the review's keys are not a cluster review's"
-    if body["kind"] != CLUSTER_REVIEW_KIND or body["version"] != CLUSTER_REVIEW_VERSION:
+    # Kind and version before the key set: each version has its own keys, so
+    # a record from another release is named as that, not as a malformed one.
+    if not isinstance(body, dict) or body.get("kind") != CLUSTER_REVIEW_KIND or body.get("version") != CLUSTER_REVIEW_VERSION:
         return None, f"the review is not a version-{CLUSTER_REVIEW_VERSION} cluster review"
+    if set(body) != REVIEW_KEYS | {"digest"}:
+        return None, "the review's keys are not a cluster review's"
     # Decoded before the digest, which covers the decoded record
     # (`_sealed_line`); the decode is bounded, so an unchecked record costs
     # the parent at most REVIEW_CALLS_DECODED_MAX_BYTES.

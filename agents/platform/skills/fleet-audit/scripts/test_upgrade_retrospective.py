@@ -7782,6 +7782,15 @@ class SlicesNextStepTest(unittest.TestCase):
             self.assertIn(part, text)
         self.assertNotIn("\n", text)
 
+    def test_a_record_outlives_the_task_that_delegated_it(self):
+        # The parent refuses a child's record older than CHILD_CLOCK_MAX_AGE;
+        # a task deadline past it would hold every cluster of a slow run.
+        if not self.PROMPT.is_file():
+            self.skipTest("the operator source is not beside these scripts")
+        deadlines = [int(s) for s in re.findall(r"ActiveDeadlineSeconds:\s*ptrInt64\((\d+)\)", self.PROMPT.read_text())]
+        self.assertTrue(deadlines)
+        self.assertLess(timedelta(seconds=max(deadlines)), ur.CHILD_CLOCK_MAX_AGE)
+
 
 class ClusterReviewMergeTest(unittest.TestCase):
     """Profile work (#5620): each cluster child reviews its one cluster over
@@ -7900,7 +7909,9 @@ class ClusterReviewMergeTest(unittest.TestCase):
         edges = {
             # Settling for the child at NOW, settled for the parent at NOW + gap.
             "settle floor": (GEMMA, NOW - ur.AFTER_UPGRADE_SETTLE + timedelta(seconds=30)),
-            # Inside a first run's window for the child, before it for the parent.
+            # Inside a first run's window for the child, before it for the
+            # parent. This one also passes with the parent's `since`, since no
+            # report line shows it; the spy test below pins that hand-off.
             "since": (SEEDED, ur.parse_since(None, NOW) + timedelta(seconds=30)),
         }
         for edge, (cluster, end) in edges.items():
@@ -8117,6 +8128,18 @@ class ClusterReviewMergeTest(unittest.TestCase):
         sealed = json.loads(line[len(ur.CLUSTER_REVIEW_PREFIX):])
         self.assertIsNone(sealed["error"])
         self.assertEqual(ur._decode_calls(sealed["calls"]), calls)
+
+    def test_a_record_from_another_record_version_is_named_as_that(self):
+        # A release's record carries that release's keys: version 2 had no
+        # clock. During a rollout the reason must name the version, not
+        # read as a record someone tampered with.
+        body = {"kind": ur.CLUSTER_REVIEW_KIND, "version": ur.CLUSTER_REVIEW_VERSION, "checks_revision": ur.CHECKS_REVISION, "target": SEEDED, "slice_digest": "x", "clock": ur.fmt_ts(NOW), "calls": {"review": {}}, "error": None}
+        older = {k: v for k, v in body.items() if k != "clock"} | {"version": ur.CLUSTER_REVIEW_VERSION - 1}
+        newer = body | {"version": ur.CLUSTER_REVIEW_VERSION + 1, "added": 1}
+        for name, record in (("older", older), ("newer", newer)):
+            with self.subTest(record=name):
+                _, reason = ur.parse_review(ur.seal_review(record), SEEDED, "x", now=NOW)
+                self.assertEqual(reason, f"the review is not a version-{ur.CLUSTER_REVIEW_VERSION} cluster review")
 
     def test_reads_that_dont_decode_are_refused_not_read(self):
         def encoded(raw: bytes) -> str:

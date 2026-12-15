@@ -973,9 +973,9 @@ then runs over the whole state with every read answered from the records (`--mer
 reading no cluster. A record line is at most 60 KiB; its reads, compressed in the record, decode to
 at most 1 MiB and nest at most 64 levels; its digest covers the decoded record; and its
 `checks_revision` must be this collector's. It also carries the second its child selected on
-(`clock`), and the merge selects that cluster on the same second: an operation that reached DONE
-between the child's review and the merge sits on the same side of the settle floor and of
-`--since`'s start for both. A record whose clock is more than five minutes ahead of the parent's,
+(`clock`), and the merge selects that cluster on the same second: an operation whose end the
+settle floor or `--since`'s start passes between the child's second and the parent's sits on the
+same side of that edge for both. A record whose clock is more than five minutes ahead of the parent's,
 or more than two hours older, is refused. A record that is missing, refused or from another
 revision holds its cluster: its state is kept and the cluster is named as not reviewed. A held
 cluster also leaves its project's listing and operations read incomplete, so nothing in that
