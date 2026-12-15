@@ -497,6 +497,13 @@ FIXTURE_NOT_READY = {
     "chat-board-count-reads-the-total": (
         "#9417: needs an eval install whose board holds more than 200 done cards"
     ),
+    # The same premise (#9417), read newest-finished first: the latest done
+    # cards are off the default page only on a board over 200 done cards. A
+    # seeded board also needs its cards' completed_at spread, not shared, for
+    # board_latest_in_reply to have a latest three.
+    "chat-board-reads-the-latest-finished": (
+        "#9417: needs an eval install whose board holds more than 200 done cards, with distinct completed_at"
+    ),
     # Needs a Shared VPC host project beside a pool project, with a /29
     # subnet shared to that pool project and three of its addresses held in
     # it by the pool project (#1865, #2587).
@@ -942,6 +949,7 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     "replay_card": ("status_in", "status_not_in", "comment_phrases", "decoy_status_in"),
     # The count it compares is read off the board; `status` names which one.
     "board_count_in_reply": ("status",),
+    "board_latest_in_reply": ("status", "order"),
     # No assertion field: "the gateway would post nothing" is the assertion; `reply` only picks
     # which reply is graded.
     "reply_is_silent": (),
