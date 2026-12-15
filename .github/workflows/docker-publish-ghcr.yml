@@ -265,6 +265,8 @@ jobs:
           push: true
           tags: |
             ${{ env.CANDIDATE_REGISTRY_PREFIX }}/github-token-minter:${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
 
       - name: Build and Push Agent Sandbox
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0

@@ -289,7 +289,7 @@
       "tagPolicy": "release",
       "override": "GITHUB_MINTER_IMAGE",
       "pulledBy": "The optional GitHub integration. The chart takes the tag from githubMinter.image.tag, else the agent image's tag, else the chart's appVersion.",
-      "description": "Mints short-lived GitHub App tokens for the GitOps workflow. It is abcxyz/github-token-minter (minty) compiled from the source of its upstream tag (deploy/github-token-minter/Dockerfile), so the binary has the Go standard library of this project's Go builder and not the one of the day upstream built its image. The modules it links are upstream's."
+      "description": "Mints short-lived GitHub App tokens for the GitOps workflow. It is abcxyz/github-token-minter (minty) compiled from the source of its upstream tag (deploy/github-token-minter/Dockerfile), so the binary has the Go standard library of this project's Go builder and not the one of the day upstream built its image. The modules it links are the ones of deploy/github-token-minter/go.mod, which are upstream's or newer."
     },
     {
       "name": "hindsight-api",

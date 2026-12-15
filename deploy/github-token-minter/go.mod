@@ -9,11 +9,13 @@
 // a version. Move it by hand, with the ARG lines of the Dockerfile
 // (tests/test_github_token_minter_from_source.py holds them equal).
 //
-// Every other requirement is newer than the one upstream's go.mod names at
-// that tag: the image is built with the latest release of each module that
-// compiles and passes upstream's tests, which the image build runs. Move them
-// with `go get -u tool && go mod tidy` in this directory, then put the holds
-// below back; Dependabot proposes the same moves each week.
+// No other requirement is older than the one upstream's go.mod names at that
+// tag, and most are newer: the image is built with the latest release of each
+// module that compiles and passes upstream's tests, which the image build
+// runs. Move them by hand with `go get -u tool && go mod tidy` in this
+// directory, then put the holds below back. Every requirement is indirect,
+// because the module has no source, and a Dependabot version update moves
+// direct requirements only: `make new-pins LATEST=1` shows what is behind.
 module github.com/gke-labs/kube-agents/deploy/github-token-minter
 
 go 1.27.0

@@ -7,8 +7,8 @@
 # golang.org/x/net v0.38.0 and google.golang.org/grpc v1.70.0), and a scanner
 # reports their CVEs for /minty until upstream tags again. Compiled here, the
 # binary has the Go of the builder image that the rest of the repository builds
-# with, and the modules of the go.mod beside this file, which are newer than
-# upstream's and which Dependabot moves each week.
+# with, and the modules of the go.mod beside this file, which are upstream's
+# or newer and which a person moves (the comment at the top of that go.mod).
 #
 # go.mod and go.sum in this directory are a module with no Go source. It
 # requires upstream's module at the commit of the tag and names upstream's
@@ -94,7 +94,7 @@ COPY deploy/github-token-minter/go.mod deploy/github-token-minter/go.sum ./
 # 3. `go test` runs upstream's tests with the modules of this go.mod, for the
 #    build host. The source is upstream's and the modules are not, so the tests
 #    are the check that a module this go.mod moves has not changed what the
-#    source does with it: a Dependabot pull request that breaks one fails the
+#    source does with it: a change to go.mod that breaks one fails the
 #    image build. `go test` runs `go vet` too, which reports a call that a
 #    newer module no longer accepts. The tests take under a minute.
 # 4. `go list -deps` downloads the modules the command links for the target
