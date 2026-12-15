@@ -14,11 +14,15 @@ also ships the license notices of the Go modules its binary links: a stage
 that is not shipped collects them from the binary of the tool's builder stage
 (hack/licenses/binary_notices.sh), one COPY brings them to the tool's
 directory, and a RUN proves them. The steps that collect them have no network.
-The same RUN opens /usr/share/licenses to every user (a `COPY --chmod=0644`
-made it with that mode) and reads each tool's files as a user that is not
-root. Held here too, and that the stage saves the
-source of tofu (OpenTofu has the Mozilla Public License 2.0) and the image
-proves its one zip file.
+The same RUN opens /usr/share/licenses and each tool's directory to every
+user (a `COPY --chmod=0644` made each with that mode), and the `su agent` RUN
+of the image reads each tool's files as the agent, inside its one quoted
+command. Held here too, and that the stage saves the source of tofu (OpenTofu
+has the Mozilla Public License 2.0): the zip file of its module, and beside it
+the go.mod and go.sum of the module that tofu-builder compiled it in, which
+that stage archives after the compile and before it removes the module. The
+image proves both files, and the agent reads both and cannot write their
+directory.
 
 Each check also runs against a changed copy that breaks it, so a reader that
 matches nothing cannot pass. The limit: these tests read the Dockerfile's
@@ -76,13 +80,6 @@ NOTICES_PROXY = "GOPROXY=file:///mnt/modules"
 NOTICES_TOOLCHAIN_PIN = "ENV GOTOOLCHAIN=local"
 #: The option of a RUN that takes its network away: go-licenses asks the host of each module path for an address otherwise.
 NO_NETWORK = "--network=none"
-#: The command that opens the notices root to every user, and the one that reads each tool's files as a user that is not root.
-OPEN_ROOT = f"chmod 0755 {LICENSES_ROOT}"
-AS_NOBODY = "setpriv --reuid=nobody --regid=nogroup --clear-groups sh -c "
-READ_AS_NOBODY = (
-    AS_NOBODY + f"'for tool in yq helm leeway tofu; do cat {LICENSES_ROOT}/$tool/README {LICENSES_ROOT}/$tool/LICENSE {LICENSES_ROOT}/$tool/third_party/go/LICENSE >/dev/null || exit 1; done"
-    + f" && head -c 4 {LICENSES_ROOT}/tofu/source/opentofu-v*.zip >/dev/null'"
-)
 #: In a tool's directory: the files that prove its notices are there, beside the license of its own module.
 NOTICES_PROOFS = ("README", "third_party/go/LICENSE")
 #: Each tool the sandbox image compiles from source, and the Go module of the tool.
@@ -92,9 +89,32 @@ COMPILED_TOOL_MODULES = {
     "leeway": "github.com/go-steer/leeway",
     "tofu": "github.com/opentofu/opentofu",
 }
+#: The command that opens the notices root and the directory of each compiled tool to every user.
+OPEN_DIRS = f"chmod 0755 {LICENSES_ROOT} " + " ".join(f"{LICENSES_ROOT}/{tool}" for tool in COMPILED_TOOL_MODULES)
+#: The start of the RUN that runs one quoted command as the agent, and in that command the read of each tool's files.
+AS_AGENT = "RUN su agent -s /bin/sh -c '"
+QUOTE = "'"
+AGENT_READS = "for tool in " + " ".join(COMPILED_TOOL_MODULES) + f"; do cat {LICENSES_ROOT}/$tool/README {LICENSES_ROOT}/$tool/LICENSE {LICENSES_ROOT}/$tool/third_party/go/LICENSE >/dev/null || exit 1; done"
 #: The tools whose source the image has beside the notices, with the option that saves it and the proof of its one zip file.
 SOURCE_OPTION = "--source"
 TOOLS_WITH_SOURCE = {"tofu": f'set -- {LICENSES_ROOT}/tofu/source/opentofu-v*.zip && test "$#" -eq 1 && test -s "$1"'}
+#: The archive of the go.mod and go.sum of the module a builder stage compiled such a tool in: the command of the
+#: stage that writes it, between the compile and the removal of the module, and the option that saves it.
+BUILD_MODULE_FILE = "build-module.tar.gz"
+BUILD_MODULE_ARCHIVE = f"tar -czf /out/{BUILD_MODULE_FILE} go.mod go.sum"
+BUILD_MODULE_OPTION = f"--build-module /mnt/out/{BUILD_MODULE_FILE}"
+COMPILE = "go build -trimpath "
+#: What the agent does with the source of such a tool: it reads the license of the tool's own module (a nested
+#: directory), the zip file and the archive, and it cannot write their directory.
+AGENT_SOURCE_READS = {
+    tool: (
+        f"test -r {LICENSES_ROOT}/{tool}/third_party/{COMPILED_TOOL_MODULES[tool]}/LICENSE",
+        f"head -c 4 {LICENSES_ROOT}/{tool}/source/opentofu-v*.zip >/dev/null",
+        f"test -r {LICENSES_ROOT}/{tool}/source/{BUILD_MODULE_FILE}",
+        f"test ! -w {LICENSES_ROOT}/{tool}/source",
+    )
+    for tool in TOOLS_WITH_SOURCE
+}
 ALLOWED_LICENSES = REPO_ROOT / "hack" / "licenses" / "allowed-licenses.txt"
 ALLOWED_TOOL_LICENSES = REPO_ROOT / "hack" / "licenses" / "allowed-licenses-tools.txt"
 #: The license of OpenTofu and of the HashiCorp libraries, which only the list for third-party tools has.
@@ -268,8 +288,50 @@ def collect_run(tool: str) -> str:
     return (
         f"RUN {NO_NETWORK} --mount=type=bind,from={tool}-builder,source=/out,target=/mnt/out "
         f"--mount=type=bind,from={tool}-builder,source={BUILDER_MODULE_CACHE},target=/mnt/modules "
-        f"/licenses/binary_notices.sh {SOURCE_OPTION + ' ' if tool in TOOLS_WITH_SOURCE else ''}/mnt/out/{tool} {NOTICES_OUT}/{tool}"
+        f"/licenses/binary_notices.sh {SOURCE_OPTION + ' ' + BUILD_MODULE_OPTION + ' ' if tool in TOOLS_WITH_SOURCE else ''}/mnt/out/{tool} {NOTICES_OUT}/{tool}"
     )
+
+
+def agent_commands(image: list[str]) -> list[str]:
+    """The commands of the one RUN of the image that runs as the agent, when that RUN is one quoted command and no more.
+
+    Text after the closing quote (`|| true`, `; true`) is outside the command, and the build then passes when the
+    command fails: such a RUN has no commands here."""
+    runs = [line for line in image if line.startswith(AS_AGENT)]
+    if len(runs) != 1:
+        return []
+    rest = runs[0][len(AS_AGENT) :]
+    if not rest.endswith(QUOTE) or QUOTE in rest[: -len(QUOTE)]:
+        return []
+    return rest[: -len(QUOTE)].split(" && ")
+
+
+def source_faults(text: str, tool: str) -> list[str]:
+    """What is wrong with how the sandbox image gets the source of one compiled tool, beside what module_notices_faults holds."""
+    found = instructions(text)
+    wrong = []
+    builder = [line for line in stage_instructions(text, NOTICES_STAGE_FROM.replace(NOTICES_STAGE, f"{tool}-builder")) if line.startswith("RUN ") and BUILD_MODULE_ARCHIVE in line]
+    module_dir = f"/tmp/{tool}-build"
+    if len(builder) != 1 or builder[0].count(BUILD_MODULE_ARCHIVE) != 1:
+        wrong.append(f"{tool}-builder does not archive the go.mod and go.sum of its build once: {BUILD_MODULE_ARCHIVE}")
+    else:
+        run = builder[0]
+        enters, removal = run.find(f"(cd {module_dir} && "), run.find(f"rm -rf {module_dir}")
+        # The command after the compile, in the subshell that is in the module's directory, and before the removal.
+        step = re.search(re.escape(COMPILE) + r"[^&|;()]*&& " + re.escape(BUILD_MODULE_ARCHIVE) + r"\) && ", run)
+        if step is None or not (-1 < enters < step.start() < removal):
+            wrong.append(f"{tool}-builder does not archive the go.mod and go.sum in {module_dir} right after the compile and before it removes the directory, as a command whose failure fails the build")
+    image = found[len(found) - found[::-1].index("FROM base") :] if "FROM base" in found else []
+    after = image[image.index(NOTICES_COPY) + 1 :] if NOTICES_COPY in image else []
+    proofs = (TOOLS_WITH_SOURCE[tool], f"test -s {LICENSES_ROOT}/{tool}/source/{BUILD_MODULE_FILE}")
+    for proof in proofs:
+        if not any(line.startswith("RUN ") and stops_the_run(line, proof) for line in after):
+            wrong.append(f"no RUN after the COPY proves the source of {tool}: {proof}")
+    commands = agent_commands(after)
+    for command in AGENT_SOURCE_READS[tool]:
+        if command not in commands:
+            wrong.append(f"the agent does not prove the source of {tool} in the one quoted command of its RUN: {command}")
+    return wrong
 
 
 def module_notices_faults(text: str, tool: str, module: str) -> list[str]:
@@ -305,10 +367,13 @@ def module_notices_faults(text: str, tool: str, module: str) -> list[str]:
     runs = [line for line in after if line.startswith("RUN ") and proofs[0] in line]
     if len(runs) != 1 or not all(stops_the_run(runs[0], proof) for proof in proofs):
         wrong.append(f"no RUN after the COPY proves the notices of {tool}: {', '.join(proofs)}")
-    elif tool in TOOLS_WITH_SOURCE and not stops_the_run(runs[0], TOOLS_WITH_SOURCE[tool]):
-        wrong.append(f"the RUN does not prove the one zip file of the source of {tool}")
-    if len(runs) == 1 and not (stops_the_run(runs[0], OPEN_ROOT) and stops_the_run(runs[0], READ_AS_NOBODY) and runs[0].index(OPEN_ROOT) < runs[0].index(AS_NOBODY)):
-        wrong.append(f"the RUN does not open {LICENSES_ROOT} to every user and then read the notices as a user that is not root")
+    if len(runs) == 1 and not stops_the_run(runs[0], OPEN_DIRS):
+        wrong.append(f"the RUN after the COPY does not open {LICENSES_ROOT} and the directory of each tool to every user: {OPEN_DIRS}")
+    # Root reads through any mode: only the read as the agent, in a later RUN, sees a directory that only root enters.
+    if len(runs) == 1 and AGENT_READS not in agent_commands(after[after.index(runs[0]) + 1 :]):
+        wrong.append(f"no RUN after it reads the notices of each tool as the agent, in one quoted command: {AGENT_READS}")
+    if tool in TOOLS_WITH_SOURCE:
+        wrong += source_faults(text, tool)
     # A recursive chmod of a tool's directory in a later layer holds each of its files a second time.
     for line in after:
         for command in COMMAND_END.split(line):
@@ -414,9 +479,14 @@ class ImageToolNoticesTest(unittest.TestCase):
                     "a later chmod of the directory": text + f"RUN chmod -R go=rX {LICENSES_ROOT}/{tool}\n",
                     "a network in the collection": text.replace(f"RUN {NO_NETWORK} \\\n    --mount=type=bind,from={tool}-builder", f"RUN --mount=type=bind,from={tool}-builder"),
                     "a toolchain that Go may download": text.replace(f"AS {NOTICES_STAGE}\n{NOTICES_TOOLCHAIN_PIN}\n", f"AS {NOTICES_STAGE}\n"),
-                    "a root that only root enters": text.replace(f"    {OPEN_ROOT} && \\\n", ""),
-                    "no read as another user": text.replace(f" && \\\n    {AS_NOBODY}", f" && \\\n    sh -c "),
-                    "a read as another user whose failure passes": text.replace(" >/dev/null || exit 1; done", " >/dev/null || true; done"),
+                    "directories that only root enters": text.replace(f" && \\\n    {OPEN_DIRS}\n", "\n"),
+                    "a directory of a tool that only root enters": text.replace(OPEN_DIRS, OPEN_DIRS.replace(f" {LICENSES_ROOT}/{tool}", "")),
+                    "the directories opened before the copy": text.replace(f" && \\\n    {OPEN_DIRS}\n", "\n").replace(NOTICES_COPY, f"RUN {OPEN_DIRS}\n{NOTICES_COPY}"),
+                    "a read as root": text.replace(AS_AGENT, "RUN sh -c '"),
+                    "a read as the agent before the copy": self.agent_run_first(text),
+                    "a read as the agent whose failure passes": text.replace(" >/dev/null || exit 1; done", " >/dev/null || true; done"),
+                    "a read as the agent whose failure passes after the quote": text.replace(AGENT_SOURCE_READS["tofu"][-1] + QUOTE, AGENT_SOURCE_READS["tofu"][-1] + QUOTE + " || true"),
+                    "a read as the agent that ends before the notices": text.replace(f" && {AGENT_READS}", f"{QUOTE} && sh -c {QUOTE}{AGENT_READS}"),
                     "a read that leaves a tool out": text.replace("for tool in yq helm leeway tofu; do cat", "for tool in " + " ".join(name for name in COMPILED_TOOL_MODULES if name != tool) + "; do cat"),
                     "no stage": text.replace(NOTICES_STAGE_FROM, NOTICES_STAGE_FROM.replace(NOTICES_STAGE, "other")),
                 }
@@ -425,6 +495,15 @@ class ImageToolNoticesTest(unittest.TestCase):
                         self.assertNotEqual(changed, text)
                         self.assertNotEqual(module_notices_faults(changed, tool, module), [])
 
+    @staticmethod
+    def agent_run_first(text: str) -> str:
+        """The Dockerfile with its `su agent` RUN before the COPY of the notices, where it reads nothing of them."""
+        lines = text.splitlines(keepends=True)
+        run = next(line for line in lines if line.startswith(AS_AGENT))
+        lines.remove(run)
+        lines.insert(lines.index(NOTICES_COPY + "\n"), run)
+        return "".join(lines)
+
     def test_the_image_has_the_source_of_tofu(self):
         text = (REPO_ROOT / SANDBOX).read_text()
         docs = DOCS_PAGE.read_text()
@@ -432,12 +511,39 @@ class ImageToolNoticesTest(unittest.TestCase):
             with self.subTest(tool=tool):
                 module = COMPILED_TOOL_MODULES[tool]
                 self.assertEqual(module_notices_faults(text, tool, module), [])
+                self.assertEqual(source_faults(text, tool), [])
                 self.assertIn(f"`{LICENSES_ROOT}/{tool}/source/`", docs)
+                self.assertIn(f"`{BUILD_MODULE_FILE}`", docs)
+                archive_proof = f"test -s {LICENSES_ROOT}/{tool}/source/{BUILD_MODULE_FILE}"
+                archive_step = f" && \\\n        {BUILD_MODULE_ARCHIVE}) && \\\n"
+                removal = f"    rm -rf /tmp/{tool}-build && \\\n"
+                self.assertIn(archive_step, text)
+                self.assertIn(removal, text)
+                zip_read, archive_read, no_write = AGENT_SOURCE_READS[tool][1:]
                 broken = {
-                    "no source": text.replace(f"binary_notices.sh {SOURCE_OPTION} /mnt/out/{tool}", f"binary_notices.sh /mnt/out/{tool}"),
+                    "no source": text.replace(f"binary_notices.sh {SOURCE_OPTION} {BUILD_MODULE_OPTION} /mnt/out/{tool}", f"binary_notices.sh /mnt/out/{tool}"),
+                    "no go.mod and go.sum of the build": text.replace(f" {BUILD_MODULE_OPTION} ", " "),
+                    "the go.mod and go.sum of another file": text.replace(f" {BUILD_MODULE_OPTION} ", f" {BUILD_MODULE_OPTION.replace(BUILD_MODULE_FILE, 'LICENSE')} "),
+                    "no archive in the builder stage": text.replace(archive_step, ") && \\\n"),
+                    "an archive after the directory is removed": text.replace(archive_step, ") && \\\n").replace(removal, f"{removal}    {BUILD_MODULE_ARCHIVE} && \\\n"),
+                    "an archive outside the directory of the module": text.replace(archive_step, f") && \\\n    {BUILD_MODULE_ARCHIVE} && \\\n"),
+                    "an archive before the compile": text.replace(archive_step, ") && \\\n").replace(f"        {COMPILE}-ldflags=\"-s -w -X github.com/opentofu", f"        {BUILD_MODULE_ARCHIVE} && \\\n        {COMPILE}-ldflags=\"-s -w -X github.com/opentofu"),
+                    "an archive whose failure passes": text.replace(archive_step, f" && \\\n        {BUILD_MODULE_ARCHIVE} || true) && \\\n"),
+                    "an archive in another builder stage": text.replace(archive_step, ") && \\\n").replace("/cmd/leeway\") && \\\n", f"/cmd/leeway\" && \\\n        {BUILD_MODULE_ARCHIVE}) && \\\n"),
                     "no proof": text.replace(proof, "true"),
                     "a proof whose failure passes": text.replace(proof, f"{{ {proof} || true; }}"),
-                    "no read of the source as another user": text.replace(f" && head -c 4 {LICENSES_ROOT}/{tool}/source/opentofu-v*.zip >/dev/null'", "'"),
+                    "no proof of the archive": text.replace(f"    {archive_proof} && \\\n", ""),
+                    "a proof of the archive whose failure passes": text.replace(f"{archive_proof} &&", f"{archive_proof} || true &&"),
+                    "a proof before the copy": text.replace(f"    {archive_proof} && \\\n", "").replace(NOTICES_COPY, f"RUN {archive_proof}\n{NOTICES_COPY}"),
+                    "no read of the zip file as the agent": text.replace(f" && {zip_read}", ""),
+                    "no read of the archive as the agent": text.replace(f" && {archive_read}", ""),
+                    "no read of a nested directory as the agent": text.replace(f" && {AGENT_SOURCE_READS[tool][0]}", ""),
+                    "a directory of the source that the agent may write": text.replace(f" && {no_write}{QUOTE}", QUOTE),
+                    "reads as root": text.replace(AS_AGENT, "RUN sh -c '"),
+                    "reads whose failure passes after the quote": text.replace(no_write + QUOTE, no_write + QUOTE + " || true"),
+                    "reads whose failure passes after a second command": text.replace(no_write + QUOTE, no_write + QUOTE + "; sh -c 'true'"),
+                    "reads outside the quoted command": text.replace(f" && {zip_read}", f"{QUOTE} && sh -c {QUOTE}{zip_read}"),
+                    "reads as the agent before the copy": self.agent_run_first(text),
                 }
                 for name, changed in broken.items():
                     with self.subTest(name):

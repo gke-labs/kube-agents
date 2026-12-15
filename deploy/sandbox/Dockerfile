@@ -31,7 +31,8 @@
 # The tool-notices stage, on the same pair, is not shipped either: the image
 # takes from it the license and notice files of the Go modules those binaries
 # link, and the zip file of the Go module of OpenTofu, which is the source of
-# the tofu binary.
+# the tofu binary, with the go.mod and go.sum that tofu-builder compiled it
+# with.
 ARG PYTHON_IMAGE=python
 ARG PYTHON_VERSION=3.14-slim@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e
 ARG GOLANG_IMAGE=golang
@@ -371,7 +372,8 @@ RUN OPENTOFU_MODULE=github.com/opentofu/opentofu && \
                 go get "${req}" || exit 1; \
             fi; \
         done && \
-        go build -trimpath -ldflags="-s -w -X github.com/opentofu/opentofu/version.dev=no" -o /out/tofu "${OPENTOFU_MODULE}/cmd/tofu") && \
+        go build -trimpath -ldflags="-s -w -X github.com/opentofu/opentofu/version.dev=no" -o /out/tofu "${OPENTOFU_MODULE}/cmd/tofu" && \
+        tar -czf /out/build-module.tar.gz go.mod go.sum) && \
     cp "${MODULE_CACHE}/${OPENTOFU_MODULE}@v${OPENTOFU_VERSION}/LICENSE" /out/LICENSE && \
     rm -rf /tmp/tofu-build && \
     go version -m /out/tofu && \
@@ -417,6 +419,14 @@ RUN OPENTOFU_MODULE=github.com/opentofu/opentofu && \
 # distribution in Executable Form. `--source` puts the zip file of the module
 # that tofu-builder compiled, checked against the sum the binary has, in
 # source/ of the tool's directory: about 8 MB, one file, not unpacked.
+# `--build-module` puts beside it the archive that tofu-builder made of the
+# go.mod and go.sum of the module it compiled tofu in, after the compile and
+# before it removed that module. That go.mod has what the zip file does not:
+# the version the build set for each module, with the floors of the loop
+# there, and the replacements. The script stops unless that go.mod requires
+# each module of the binary at the version the binary has. The two are in an
+# archive, as the zip file is one file: a scanner that reads the filesystem
+# of the image takes a go.mod for a list of what is installed.
 #
 # One file keeps the files of the source from a scanner that reads the
 # filesystem of the image. It does not keep them from a scanner that opens
@@ -450,7 +460,7 @@ RUN --network=none \
 RUN --network=none \
     --mount=type=bind,from=tofu-builder,source=/out,target=/mnt/out \
     --mount=type=bind,from=tofu-builder,source=/go/pkg/mod/cache/download,target=/mnt/modules \
-    /licenses/binary_notices.sh --source /mnt/out/tofu /out/licenses/tofu
+    /licenses/binary_notices.sh --source --build-module /mnt/out/build-module.tar.gz /mnt/out/tofu /out/licenses/tofu
 # Each file readable by every user and each directory open to every user, as
 # the image ships them under /usr/share/licenses, which the image stage opens.
 RUN chmod -R u=rwX,go=rX /out/licenses
@@ -614,16 +624,18 @@ RUN test -s /usr/share/licenses/tofu/LICENSE && \
 # later layer holds the files a second time. The RUN proves, for each tool,
 # the README, the license of Go, and the license of the tool's own module
 # among those of the modules it links; and for tofu the one zip file of its
-# source, which the README names with its version.
+# source, which the README names with its version, and the archive of the
+# go.mod and go.sum of its build.
 #
-# The RUN also opens /usr/share/licenses itself. The first COPY above with
-# `--chmod=0644` made that directory, and BuildKit gave it the mode of the
-# option, in which only root enters it: the agent, uid 1000, could read no
-# license file of the image. The chmod is of the one directory and not
-# recursive, so it holds no file of an earlier layer a second time. The last
-# command reads the files of each tool as `nobody`, a user that is not root
-# and owns nothing, as the checks before it run as root and pass on any mode.
-# It reads the start of the zip file of tofu's source the same way.
+# The RUN also opens /usr/share/licenses and the directory of each of the
+# four. A COPY above with `--chmod=0644` made each of them, and BuildKit gives
+# a directory that a COPY makes the mode of the option, in which only root
+# enters it: the agent, uid 1000, could read no license file of the image. The
+# chmod names the five directories and is not recursive, so it holds no file
+# of an earlier layer a second time. The directories below them come from the
+# tool-notices stage with the modes they have there. These checks run as root
+# and pass on any mode: the `su agent` RUN below, after the login exists,
+# reads the files as the agent.
 COPY --from=tool-notices /out/licenses/ /usr/share/licenses/
 RUN test -s /usr/share/licenses/yq/README && test -s /usr/share/licenses/yq/third_party/go/LICENSE && \
     test -s /usr/share/licenses/yq/third_party/github.com/mikefarah/yq/v4/LICENSE && \
@@ -634,8 +646,8 @@ RUN test -s /usr/share/licenses/yq/README && test -s /usr/share/licenses/yq/thir
     test -s /usr/share/licenses/tofu/README && test -s /usr/share/licenses/tofu/third_party/go/LICENSE && \
     test -s /usr/share/licenses/tofu/third_party/github.com/opentofu/opentofu/LICENSE && \
     set -- /usr/share/licenses/tofu/source/opentofu-v*.zip && test "$#" -eq 1 && test -s "$1" && \
-    chmod 0755 /usr/share/licenses && \
-    setpriv --reuid=nobody --regid=nogroup --clear-groups sh -c 'for tool in yq helm leeway tofu; do cat /usr/share/licenses/$tool/README /usr/share/licenses/$tool/LICENSE /usr/share/licenses/$tool/third_party/go/LICENSE >/dev/null || exit 1; done && head -c 4 /usr/share/licenses/tofu/source/opentofu-v*.zip >/dev/null'
+    test -s /usr/share/licenses/tofu/source/build-module.tar.gz && \
+    chmod 0755 /usr/share/licenses /usr/share/licenses/yq /usr/share/licenses/helm /usr/share/licenses/leeway /usr/share/licenses/tofu
 
 # In the agent container `python3` resolves through PATH into the Hermes venv,
 # so a shell command there gets these for free; here python3 is the bare base
@@ -1044,7 +1056,16 @@ COPY --chmod=0644 deploy/sandbox/kubectl-kuberc.yaml /usr/local/share/kube-agent
 # kubectl cannot decode, an option `describe` does not have, or a value the option
 # does not take (`version --client` fails on the first only). It does not show the
 # default took effect: smoke-test.sh section 5 does, on the running image.
-RUN su agent -s /bin/sh -c 'test -r /usr/local/share/kube-agents/kubectl-costs.json && test -r /usr/local/share/kube-agents/kubectl-kuberc.yaml && test ! -w /usr/local/share/kube-agents/kubectl-kuberc.yaml && test ! -w /usr/local/share/kube-agents && /usr/local/bin/kubectl describe --help >/dev/null'
+#
+# The same login reads the license files of the four compiled tools (the
+# tool-notices COPY above): for each the README, the LICENSE and the license
+# of Go, and for tofu the license of its own module, five directories below
+# /usr/share/licenses, the zip file of its source and the archive of the
+# go.mod and go.sum of its build. A directory on one of those paths that only
+# root enters fails the read. The login cannot write the directory of the
+# source. All of it is inside the one quoted command, so a failure of any part
+# fails the build.
+RUN su agent -s /bin/sh -c 'test -r /usr/local/share/kube-agents/kubectl-costs.json && test -r /usr/local/share/kube-agents/kubectl-kuberc.yaml && test ! -w /usr/local/share/kube-agents/kubectl-kuberc.yaml && test ! -w /usr/local/share/kube-agents && /usr/local/bin/kubectl describe --help >/dev/null && for tool in yq helm leeway tofu; do cat /usr/share/licenses/$tool/README /usr/share/licenses/$tool/LICENSE /usr/share/licenses/$tool/third_party/go/LICENSE >/dev/null || exit 1; done && test -r /usr/share/licenses/tofu/third_party/github.com/opentofu/opentofu/LICENSE && head -c 4 /usr/share/licenses/tofu/source/opentofu-v*.zip >/dev/null && test -r /usr/share/licenses/tofu/source/build-module.tar.gz && test ! -w /usr/share/licenses/tofu/source'
 
 # What the agent's shell actually reads and runs, staged at /opt/defaults for the
 # entrypoint to copy onto the volume (step 1a). Same two-part arrangement as the

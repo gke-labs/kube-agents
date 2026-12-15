@@ -55,7 +55,7 @@ The `kubectl` directory holds the `LICENSES` tree of the Kubernetes release: the
 
 The directory of `helm`, `yq`, `leeway` and `tofu` holds the license of the project in `LICENSE`, a `README`, and `third_party/`. `third_party/` has the license of each Go module that the binary of the tool includes, and the license of Go itself. It also has the other license and notice files that are beside the license in the module, such as `NOTICE`, `PATENTS`, `AUTHORS` or a second license file. The image build reads the list of modules and their versions from the binary, and it fails when a module has no license file. To read the same list, run `go version -m` on the binary.
 
-The directory of `tofu` also holds `source/`: the source code of OpenTofu at the version of the binary, as the zip file of its Go module. OpenTofu has the Mozilla Public License 2.0.
+The directory of `tofu` also holds `source/`: the source code of OpenTofu at the version of the binary, as the zip file of its Go module. OpenTofu has the Mozilla Public License 2.0. Beside the zip file, `build-module.tar.gz` has the `go.mod` and `go.sum` that the image build compiled OpenTofu with. That `go.mod` sets the version of each module in the binary. The `README` gives the module, its version, the checksum of the zip file, and the address of the tag upstream.
 
 The Hermes agent files in `platform-agent` include JavaScript that the Hermes build made: the dashboard (`/opt/hermes/hermes_cli/web_dist`) and the terminal interface (`/opt/hermes/ui-tui/dist`). Each includes npm packages. The Hermes build does not record which packages, so the image has no license files for them.
 

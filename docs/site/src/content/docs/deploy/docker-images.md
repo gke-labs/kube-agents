@@ -514,6 +514,11 @@ than the Go of the stage, with cgo, or with build tags. It also stops when the b
 module with a directory, and when the modules that Go finds for the binary are not the modules
 that the binary names.
 
+For `tofu` the stage also saves the source: the zip file of the OpenTofu module, and the `go.mod`
+and `go.sum` that its builder stage compiled it with. The stage stops when the checksum of the zip
+file is not the one in the binary. It also stops when that `go.mod` does not require each module
+of the binary at the version in the binary.
+
 A rebuilt `platform-agent` image needs a `hermes-bridge` image at the same registry path and tag
 for the bridge sidecar. `make docker-build-hermes-bridge` with the same variables builds the bridge
 image, which is the bridge binary on the distroless base; otherwise set `A2A_BRIDGE_IMAGE` on the

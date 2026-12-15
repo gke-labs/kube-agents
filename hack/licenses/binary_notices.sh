@@ -2,7 +2,7 @@
 # Third-party license notices for a Go binary of a third-party program that an
 # image compiles from source: the license of each Go module the binary links.
 #
-#   hack/licenses/binary_notices.sh [--source] <binary> <out-dir>
+#   hack/licenses/binary_notices.sh [--source [--build-module <archive>]] <binary> <out-dir>
 #
 # The module list is the one in the binary. `go version -m` prints it from the
 # binary's Go build information: the package, the module and version of the
@@ -24,8 +24,19 @@
 # With --source it also writes <out-dir>/source/<name>-<version>.zip: the zip
 # file of the program's Go module, which is the source the binary was compiled
 # from, and stops unless the sum Go computes of it is the one the binary has
-# for the module. The README names the file. The zip file stays one file, so
-# the source of the program is in the image and no go.mod of it is.
+# for the module. The README names the file, and for a module on github.com
+# the address of the tag of that version. The zip file stays one file, so the
+# source of the program is in the image and no go.mod of it is.
+#
+# With --build-module it also copies <archive> to
+# <out-dir>/source/build-module.tar.gz: the go.mod and go.sum of the module
+# that the build compiled the program in, as a tar file with gzip. That go.mod
+# is where the build set the version of each module and its replacements; the
+# zip file of the program has the go.mod of the program, whose versions are
+# for some modules earlier. The script stops unless the archive has the two
+# files, and unless that go.mod requires each module of the binary at the
+# version the binary has. It may require more: modules of the build list of
+# which the binary links no package.
 #
 # The binary is read and not run. GO_LICENSES_BIN is as for notices.sh. GOPROXY
 # and GOSUMDB are the caller's: a build stage that has the module cache of the
@@ -62,6 +73,17 @@ README_FILE=README
 # The option that saves the source of the program, and its directory under <out-dir>.
 SOURCE_OPTION=--source
 SOURCE_DIR=source
+# The option that names the archive of the module the build compiled in, the
+# name of its copy in that directory, and the two files it has.
+BUILD_MODULE_OPTION=--build-module
+BUILD_MODULE_FILE=build-module.tar.gz
+BUILD_MODULE_GO_MOD=go.mod
+BUILD_MODULE_GO_SUM=go.sum
+# The host whose module paths of three parts name a repository, and what the
+# address of a tag of that repository has between the path and the version.
+TAG_HOST=github.com
+TAG_PATH_PARTS=3
+TAG_ADDRESS_PART=/tree/
 # What `go mod download -json` prints for a module: the file of its zip, and its sum.
 DOWNLOAD_ZIP='s/^[[:space:]]*"Zip": "\([^"]*\)".*$/\1/p'
 DOWNLOAD_SUM='s/^[[:space:]]*"Sum": "\([^"]*\)".*$/\1/p'
@@ -74,6 +96,11 @@ MODULES_FILE=modules
 LISTED_FILE=listed
 MODULE_DIR=module
 DOWNLOAD_FILE=download
+# There too: the directory of the files of the build's module, the modules its
+# go.mod requires, and the modules of the binary that are not among them.
+BUILD_MODULE_DIR=build-module
+BUILD_REQUIRED_FILE=build-required
+BUILD_MISSING_FILE=build-missing
 # One line for each package of the build that is in a module: the path and the
 # version of that module.
 GO_LIST_MODULE_FORMAT='{{with .Module}}{{.Path}}{{"\t"}}{{.Version}}{{end}}'
@@ -81,14 +108,21 @@ GO_LIST_MODULE_FORMAT='{{with .Module}}{{.Path}}{{"\t"}}{{.Version}}{{end}}'
 here=$(cd "$(dirname "$0")" && pwd)
 usage() { sed -n '5p' "$0" >&2; exit 2; }
 with_source=""
+build_module=""
 if [ "${1:-}" = "$SOURCE_OPTION" ]; then
   with_source=yes
   shift
+  if [ "${1:-}" = "$BUILD_MODULE_OPTION" ]; then
+    [ $# -ge 2 ] || usage
+    build_module=$2
+    shift 2
+  fi
 fi
 [ $# -eq 2 ] || usage
 binary=$1 out=$2
 fail() { echo "binary_notices.sh: $binary: $*" >&2; exit 1; }
 [ -f "$binary" ] || fail "no such file"
+if [ -n "$build_module" ] && [ ! -f "$build_module" ]; then fail "no such archive of the build's module: $build_module"; fi
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -169,6 +203,33 @@ if [ -n "$with_source" ]; then
   mkdir -p "$out/$SOURCE_DIR"
   cp "$zip" "$out/$source_file"
 fi
+build_module_file=""
+if [ -n "$build_module" ]; then
+  mkdir "$tmp/$BUILD_MODULE_DIR"
+  tar -xzf "$build_module" -C "$tmp/$BUILD_MODULE_DIR" || fail "$build_module is not a tar file with gzip"
+  for file in "$BUILD_MODULE_GO_MOD" "$BUILD_MODULE_GO_SUM"; do
+    [ -s "$tmp/$BUILD_MODULE_DIR/$file" ] || fail "$build_module has no $file"
+  done
+  [ "$(find "$tmp/$BUILD_MODULE_DIR" -mindepth 1 | wc -l)" -eq 2 ] || fail "$build_module has more than $BUILD_MODULE_GO_MOD and $BUILD_MODULE_GO_SUM"
+  # Each `require` of that go.mod, on one line or in a block: the path and the version.
+  awk '
+    $1 == "require" && $2 == "(" { block = 1; next }
+    block && $1 == ")" { block = 0; next }
+    block && NF >= 2 { print $1 "\t" $2; next }
+    $1 == "require" && NF >= 3 { print $2 "\t" $3 }' "$tmp/$BUILD_MODULE_DIR/$BUILD_MODULE_GO_MOD" | LC_ALL=C sort -u > "$tmp/$BUILD_REQUIRED_FILE"
+  LC_ALL=C comm -23 "$tmp/$MODULES_FILE.sorted" "$tmp/$BUILD_REQUIRED_FILE" > "$tmp/$BUILD_MISSING_FILE"
+  if [ -s "$tmp/$BUILD_MISSING_FILE" ]; then
+    echo "binary_notices.sh: $binary: the $BUILD_MODULE_GO_MOD in $build_module does not require these modules of the binary at these versions:" >&2
+    cat "$tmp/$BUILD_MISSING_FILE" >&2
+    exit 1
+  fi
+  build_module_file=$SOURCE_DIR/$BUILD_MODULE_FILE
+  cp "$build_module" "$out/$build_module_file"
+fi
+tag_address=""
+case $module in
+  "$TAG_HOST"/*) [ "$(printf '%s\n' "$module" | awk -F / '{ print NF }')" -ne "$TAG_PATH_PARTS" ] || tag_address=https://$module$TAG_ADDRESS_PART$module_version ;;
+esac
 {
   echo "Licenses for $(basename "$binary"), which this image compiles from the source of"
   echo "the Go module $module at $module_version ($package, $built_go,"
@@ -196,5 +257,16 @@ fi
     echo "(\`go mod download -json\` prints the sum of a module). The modules it"
     echo "requires are at the versions that the binary names, which for some are later"
     echo "than the versions in its go.mod."
+    if [ -n "$tag_address" ]; then
+      echo "The tag of that version: $tag_address"
+    fi
+  fi
+  if [ -n "$build_module_file" ]; then
+    echo
+    echo "$build_module_file: the $BUILD_MODULE_GO_MOD and $BUILD_MODULE_GO_SUM of the module"
+    echo "that the build compiled $package in, as a tar file"
+    echo "with gzip. That $BUILD_MODULE_GO_MOD requires $module at"
+    echo "$module_version and sets the versions and the replacements that the build had:"
+    echo "it requires each module that the binary names, at the version the binary names."
   fi
 } > "$out/$README_FILE"

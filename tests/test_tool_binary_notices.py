@@ -50,7 +50,7 @@ TOOL_DIR = REPO_ROOT / "hack" / "licenses"
 SCRIPTS = ("notices.sh", "binary_notices.sh", "allowed-licenses.txt", "allowed-licenses-tools.txt")
 EXCEPTIONS = "go-notice-exceptions.txt"
 #: The tools the two scripts run that the shared minimal bin does not have.
-MORE_TOOLS = ("comm", "rmdir", "diff")
+MORE_TOOLS = ("comm", "rmdir", "diff", "wc")
 FAILURE_EXIT = 1
 USAGE_EXIT = 2
 
@@ -76,6 +76,15 @@ UNIDENTIFIED_LICENSE = "a short license notice\n"
 #: The zip file of the program's module, as the fake go names it.
 ZIP_BYTES = b"the zip file of the program's module\n"
 SOURCE_FILE = f"source/program-{PROGRAM_VERSION}.zip"
+#: The copy of the go.mod and go.sum of the module the build compiled the program in.
+BUILD_MODULE_FILE = "source/build-module.tar.gz"
+BUILD_MODULE_OPTION = "--build-module"
+#: A module that the build's go.mod requires and the binary links no package of.
+NOT_LINKED = "example.org/notlinked v0.1.0"
+#: A program whose module path names a repository on github.com, and the address of the tag of its version.
+HOSTED_PROGRAM = "github.com/example/program"
+HOSTED_TAG = f"https://{HOSTED_PROGRAM}/tree/{PROGRAM_VERSION}"
+USAGE = "binary_notices.sh [--source [--build-module <archive>]] <binary> <out-dir>"
 ALLOWED_SPDX = "Apache-2.0"
 SOURCE_CONDITION_SPDX = "MPL-2.0"
 
@@ -221,6 +230,28 @@ class ToolBinaryNoticesTest(unittest.TestCase):
             env=get_isolated_test_env(overrides={"PATH": str(self.bin_dir), "GO_LICENSES_BIN": str(self.go_licenses)}, absent=("GOOS", "GOARCH", "GOFLAGS", "NOTICES_FOR", "LICENSE_FILE")),
             cwd=self.base,
         )
+
+    def _build_module(self, requires: dict[str, str] | None = None, files: tuple[str, ...] = ("go.mod", "go.sum")) -> pathlib.Path:
+        """An archive as a builder stage writes it: the go.mod of the module the build compiled in, and its go.sum."""
+        requires = dict(self.modules) if requires is None else requires
+        directory = pathlib.Path(tempfile.mkdtemp(dir=self.base))
+        first, *rest = requires.items()
+        block = "".join(f"\t{module} {version} // indirect\n" for module, version in rest)
+        (directory / "go.mod").write_text(f"module build\n\ngo 1.99.0\n\nrequire {first[0]} {first[1]}\n\nrequire (\n{block}\t{NOT_LINKED}\n)\n\nreplace {REPLACED} => {REPLACEMENT} {REPLACEMENT_VERSION}\n")
+        for name in files:
+            if name != "go.mod":
+                (directory / name).write_text("a line\n")
+        archive = directory / "archive.tar.gz"
+        subprocess.run(["tar", "-czf", str(archive), "-C", str(directory), *files], check=True)
+        return archive
+
+    def _host_the_program(self) -> None:
+        """The same fixture for a program whose module is HOSTED_PROGRAM."""
+        for tree in (self.sources, self.fixture / "saved"):
+            (tree / HOSTED_PROGRAM).parent.mkdir(parents=True)
+            (tree / PROGRAM).rename(tree / HOSTED_PROGRAM)
+        for name in ("buildinfo", "listed", "versions", "packages", "report", "download"):
+            (self.fixture / name).write_text((self.fixture / name).read_text().replace(PROGRAM, HOSTED_PROGRAM))
 
     def _calls(self) -> list[str]:
         return (self.fixture / "go-licenses.log").read_text().splitlines()
@@ -402,6 +433,56 @@ class ToolBinaryNoticesTest(unittest.TestCase):
         readme = (self.out / "README").read_text()
         self.assertIn(f"{SOURCE_FILE}: the source code of {PROGRAM} at", readme)
         self.assertIn(_sum(PROGRAM), readme)
+        # No address of a tag for a module path that names no repository on github.com.
+        self.assertNotIn("The tag of that version", readme)
+
+    def test_the_readme_has_the_address_of_the_tag_of_a_module_on_github(self) -> None:
+        self._host_the_program()
+        proc = self._run("--source")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        readme = (self.out / "README").read_text()
+        self.assertIn(f"the Go module {HOSTED_PROGRAM} at {PROGRAM_VERSION} ", readme)
+        self.assertIn(f"The tag of that version: {HOSTED_TAG}\n", readme)
+        self.assertIn(_sum(PROGRAM), readme)
+        # Without the source the README names no source, and no tag of it.
+        self.out = self.base / "out-no-source"
+        proc = self._run()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn(HOSTED_TAG, (self.out / "README").read_text())
+
+    def test_the_build_module_option_saves_the_go_mod_and_go_sum_of_the_build(self) -> None:
+        archive = self._build_module()
+        proc = self._run("--source", BUILD_MODULE_OPTION, str(archive))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual((self.out / BUILD_MODULE_FILE).read_bytes(), archive.read_bytes())
+        self.assertEqual(sorted(path.name for path in (self.out / "source").iterdir()), sorted(pathlib.PurePosixPath(file).name for file in (BUILD_MODULE_FILE, SOURCE_FILE)))
+        readme = (self.out / "README").read_text()
+        self.assertIn(f"{BUILD_MODULE_FILE}: the go.mod and go.sum of the module", readme)
+        self.assertIn(f"{SOURCE_FILE}: the source code of {PROGRAM} at", readme)
+        # Without the option the image has no such file and the README names none.
+        self.out = self.base / "out-no-build-module"
+        proc = self._run("--source")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse((self.out / BUILD_MODULE_FILE).exists())
+        self.assertNotIn(BUILD_MODULE_FILE, (self.out / "README").read_text())
+
+    def test_a_go_mod_of_the_build_that_is_not_the_one_of_the_binary_stops_the_save(self) -> None:
+        cases = {
+            "a module of the binary that it does not require": {module: version for module, version in self.modules.items() if module != PLAIN},
+            "another version of a module of the binary": {**self.modules, PLAIN: "v0.4.1"},
+            "another version of the program": {**self.modules, PROGRAM: "v1.2.4"},
+        }
+        for name, requires in cases.items():
+            with self.subTest(name):
+                self.out = self.base / f"out-{len(name)}"
+                self._assert_stops("does not require these modules of the binary at these versions:", "--source", BUILD_MODULE_OPTION, str(self._build_module(requires)))
+                self.assertFalse((self.out / BUILD_MODULE_FILE).exists())
+
+    def test_an_archive_that_is_not_the_two_files_stops_the_save(self) -> None:
+        self._assert_stops("has no go.sum", "--source", BUILD_MODULE_OPTION, str(self._build_module(files=("go.mod",))))
+        self._assert_stops("has more than go.mod and go.sum", "--source", BUILD_MODULE_OPTION, str(self._build_module(files=("go.mod", "go.sum", "main.go"))))
+        self._assert_stops("is not a tar file with gzip", "--source", BUILD_MODULE_OPTION, str(self.binary))
+        self._assert_stops("no such archive of the build's module", "--source", BUILD_MODULE_OPTION, str(self.base / "absent.tar.gz"))
 
     def test_without_the_option_no_source_is_saved(self) -> None:
         proc = self._run()
@@ -419,7 +500,13 @@ class ToolBinaryNoticesTest(unittest.TestCase):
     def test_another_option_is_a_usage_error(self) -> None:
         proc = self._run("--sources")
         self.assertEqual(proc.returncode, USAGE_EXIT, proc.stderr)
-        self.assertIn("binary_notices.sh [--source] <binary> <out-dir>", proc.stderr)
+        self.assertIn(USAGE, proc.stderr)
+        # The archive of the build's module is beside the source, and only there.
+        for options in ((BUILD_MODULE_OPTION, str(self._build_module())), ("--source", BUILD_MODULE_OPTION)):
+            with self.subTest(options=options):
+                proc = self._run(*options)
+                self.assertEqual(proc.returncode, USAGE_EXIT, proc.stderr)
+                self.assertIn(USAGE, proc.stderr)
 
     def test_the_shipped_list_of_exceptions_has_lines_the_script_reads(self) -> None:
         lines = [line.split() for line in (TOOL_DIR / EXCEPTIONS).read_text().splitlines() if line.strip() and not line.startswith("#")]
