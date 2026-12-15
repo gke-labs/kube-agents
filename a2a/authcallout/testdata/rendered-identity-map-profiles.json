@@ -1,5 +1,5 @@
 {
-  "version": "4175eb965a3e2f22",
+  "version": "7c198fdea14aa114",
   "shard": 0,
   "shards": 1,
   "identities": [
@@ -139,12 +139,12 @@
     },
     {
       "serviceAccount": "system:serviceaccount:kubeagents-system:agent",
-      "user": "session-revocations",
+      "user": "broker",
       "account": "TRUSTED",
       "grants": {
         "publish": [
           "credential.schedule.ask.*",
-          "_INBOX.session-revocations.>"
+          "_INBOX.broker.>"
         ],
         "subscribe": [
           "credential.session.turnend",

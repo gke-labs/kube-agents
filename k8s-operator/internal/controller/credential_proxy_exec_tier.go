@@ -201,6 +201,7 @@ var credentialProxyExecTierEnvDropped = map[string]bool{
 	credentialProxySessionRevocationsEnvVar: true,
 	credentialProxyNATSURLEnvVar:            true,
 	a2aNATSCAFileEnv:                        true,
+	a2aBusUserEnv:                           true,
 	// The external MCP server list: the relay is the stateful broker's, and
 	// an exec pod mounts no credential of a server.
 	externalMCPServersEnv: true,
