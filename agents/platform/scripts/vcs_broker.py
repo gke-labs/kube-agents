@@ -856,6 +856,26 @@ class ScheduleBranchRefused(ProposalNotOurs):
         )
 
 
+class ProposalStateRefused(ProposalNotOurs):
+    """An unattended write names a proposal that a person holds, or whose state was not read.
+
+    The proposal rule of an unattended `publish` or `proposal-update`
+    (docs/designs/unattended-write-permit.md, row 8): a proposal that has an
+    approving review, carries a reserved auto-merge label, or is armed by the
+    forge's own auto-merge or merge queue, and a state that the forge did not
+    give. Its own code, so the caller can tell it from the ownership refusal.
+    A forge call that failed is no such refusal: it keeps the forge's own
+    status. Its message says which state refused the write.
+
+    Nothing raises this yet. The rule that reads the states is a later change.
+    It raises this class also for an adapter's `ProposalStateUnread`, so the
+    caller gets one class for a proposal that a person holds and for a state
+    that was not read.
+    """
+
+    code = "PROPOSAL_STATE_REFUSED"
+
+
 def schedule_branch_reserved(ref: str) -> bool:
     """Whether a ref names `SCHEDULE_BRANCH_NAMESPACE` or a branch below it.
 
@@ -7009,6 +7029,7 @@ __all__ = [
     "ProposalOpenedNotDraft",
     "ProfileLabelsRefused",
     "ScheduleBranchRefused",
+    "ProposalStateRefused",
     "ROLE_CONTEXT",
     "ROLE_MANAGED",
     "ROLE_SELECTED_VERBS",
