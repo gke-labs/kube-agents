@@ -53,17 +53,40 @@ def test_the_derived_list_has_every_header_the_harness_writes():
         assert prefix.lower() in headers
 
 
-def lead(header: str) -> str:
-    """A header's leading words, before any regex in it: what any spelling of
-    a section-end list names it by (`artifact` for the artifact header)."""
-    words = []
-    for word in header.split():
-        if any(ch in word for ch in "[]()\\*+?|"):
-            break
-        words.append(word)
-        if len(words) == 2:
-            break
-    return " ".join(words)
+# The regex parts a header carries in DELIVERED_HEADER (an artifact's name);
+# the words around them are what a section-end list has to spell out.
+_HEADER_REGEX_PART = re.compile(r"\[[^\]]*\][*+]?|\\S\+|\.\*")
+
+
+def header_words(header: str) -> list[str]:
+    """A header's literal parts, around any regex in it: `result of delegated
+    task`, or `artifact` and `produced by delegated task`."""
+    return [part.strip() for part in _HEADER_REGEX_PART.split(header) if part.strip()]
+
+
+def names_header(group: str, header: str) -> bool:
+    """Whether a section-end list names header: every literal part of it, in
+    any of the lists' spellings (a trailing space or `\\b`)."""
+    return all(words in group for words in header_words(header))
+
+
+@pytest.mark.parametrize(
+    ("group", "header"),
+    [
+        ("result of delegated task |acknowledgement from delegated task ", "acknowledgement from delegating task "),
+        ("result of delegated task |acknowledgement from the delegating task ", "acknowledgement from delegating task "),
+        ("result of delegated task |artifact [^\\n]* made by delegated task ", "artifact [^\\n]* produced by delegated task "),
+    ],
+)
+def test_a_list_that_misspells_a_header_does_not_name_it(group, header):
+    assert not names_header(group, header)
+
+
+def test_both_list_spellings_name_every_header():
+    trailing_space = "result of delegated task |acknowledgement from delegating task |question from delegated task |artifact [^\\n]* produced by delegated task "
+    word_boundary = "result of delegated task\\b|acknowledgement from delegating task\\b|question from delegated task\\b|artifact\\b.*\\bproduced by delegated task\\b"
+    for group in (trailing_space, word_boundary):
+        assert all(names_header(group, h) for h in delivered_headers())
 
 
 def _groups(pattern: str) -> list[str]:
@@ -151,7 +174,7 @@ def test_there_are_terminator_lists_to_check():
 
 @pytest.mark.parametrize(("case", "check", "group"), terminator_lists())
 def test_every_terminator_list_names_every_delivered_header(case, check, group):
-    missing = [h for h in delivered_headers() if lead(h) not in group]
+    missing = [h for h in delivered_headers() if not names_header(group, h)]
     assert not missing, f"{case} / {check}: the section-end list leaves out {missing}"
 
 
