@@ -208,7 +208,8 @@ const consoleIdentityTimeout = 15 * time.Second
 // the profile's submission. A top-level task's line also names the inbound
 // frame whose turn started it (InReplyTo); a delegated child's line doesn't,
 // so a line with TaskID and no InReplyTo is a child's (#9238), and is never
-// the turn's own task. Every other field is absent on a notice.
+// the turn's own task. A child's line names the task that delegated it
+// instead (ParentTaskID, #9395). Every other field is absent on a notice.
 type ConsoleOutFrame struct {
 	MessageID string        `json:"messageId"`
 	Text      string        `json:"text"`
@@ -238,6 +239,11 @@ type ConsoleOutFrame struct {
 	// its own turn's task. Absent on every other frame, a delegated child's
 	// line included.
 	InReplyTo string `json:"inReplyTo,omitempty"`
+	// ParentTaskID, on a delegated profile child's status line, is the task
+	// that delegated it, so a client can tie the child to the turn whose tree
+	// it is in (#9395). Absent on every other frame, a top-level line
+	// included; an older client ignores it.
+	ParentTaskID string `json:"parentTaskId,omitempty"`
 }
 
 // ConsoleTerminal is one task's end as a console conversation is told it.
@@ -746,15 +752,16 @@ func (a *ConsoleAdapter) Edit(conversation, messageID, text string) error {
 
 // PostMessage and EditMessage publish text only: a chat message falls back
 // to its text (ErrTextOnly). A profile task's status line also names its
-// task and profile (addressee, taskId) and the inbound frame it answers
-// (inReplyTo), the one notice that does: a console client sees no profile
-// submission to learn the task from.
+// task and profile (addressee, taskId), and the inbound frame it answers
+// (inReplyTo) or, for a delegated child, the task that delegated it
+// (parentTaskId): the one notice that does. A console client sees no
+// profile submission to learn the task from.
 func (a *ConsoleAdapter) PostMessage(conversation string, m OutMessage) (string, error) {
 	if m.Chat != nil || m.Stop == "" || m.Profile == "" {
 		return postTextOnly(a.Post, conversation, m)
 	}
 	id := a.mintID()
-	if err := a.publishFrame(conversation, ConsoleOutFrame{MessageID: id, Text: m.Text, Addressee: m.Profile, TaskID: m.Stop, InReplyTo: m.InReplyTo}); err != nil {
+	if err := a.publishFrame(conversation, ConsoleOutFrame{MessageID: id, Text: m.Text, Addressee: m.Profile, TaskID: m.Stop, InReplyTo: m.InReplyTo, ParentTaskID: m.ParentTaskID}); err != nil {
 		return "", err
 	}
 	return id, nil
