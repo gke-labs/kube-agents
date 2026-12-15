@@ -243,10 +243,9 @@ func TestTierIdentityEnvIsReservedOnTheBroker(t *testing.T) {
 	}
 }
 
-// rewriteTo sends every request to base, keeping its path, so a reader that
-// builds pod-IP URLs reaches a test server.
+// rewriteTo answers every request with handler, so a reader that builds
+// pod-IP URLs can be tested without a listener.
 type rewriteTo struct {
-	base    string
 	handler func(*http.Request) (int, string)
 }
 
@@ -571,6 +570,19 @@ func TestMergeTierIdentityResults(t *testing.T) {
 	b.Ready = false
 	if mergeTierIdentityResults([]*tierIdentityResults{a, b}).Ready {
 		t.Errorf("a pod reporting not ready left the merge ready")
+	}
+	// Notes are kept once each; a pod whose run probed nothing doesn't hide
+	// another pod's results.
+	n1 := &tierIdentityResults{ProbedAt: now, Note: "no tier sets permissions"}
+	n2 := &tierIdentityResults{ProbedAt: now, Note: "no tier sets permissions"}
+	if got := mergeTierIdentityResults([]*tierIdentityResults{n1, n2}).Note; got != "no tier sets permissions" {
+		t.Errorf("merged note = %q", got)
+	}
+	withTierIdentityPrerequisites(t)
+	merged := mergeTierIdentityResults([]*tierIdentityResults{passingResults(now, "c1"), n1})
+	v := evaluateTierIdentity(tierIdentityEnabled, false, nil, merged, "", now)
+	if v.Reason != reasonTierIdentityClustersNotReady || !strings.Contains(v.Message, "c1 tier read: mint: not probed by every broker pod") {
+		t.Errorf("a pod that probed nothing hid the other's results: %+v", v)
 	}
 }
 

@@ -24,6 +24,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -97,6 +98,19 @@ const (
 	// tierIdentityMaxMessageChars caps the condition's message (the API
 	// server allows 32768; this keeps it readable in kubectl).
 	tierIdentityMaxMessageChars = 1024
+
+	// tierIdentityScopeFileEnvVar names the resolved-scope document the
+	// broker's probe and kube-proxy's rounds read their in-scope clusters from
+	// (#9520, #9521); without it they cover the host cluster only.
+	tierIdentityScopeFileEnvVar = "A2A_TIER_IDENTITY_SCOPE_FILE"
+
+	// tierIdentityReadEvery bounds how often a reconcile reads the broker's
+	// results: the broker reruns its probe every tierIdentityProbeInterval, so
+	// a pass inside this window reuses the last read.
+	tierIdentityReadEvery = time.Minute
+
+	// tierIdentityScopeFileMode is the resolved-scope volume's file mode.
+	tierIdentityScopeFileMode = int32(0o444)
 )
 
 // tierIdentityPrerequisite is a piece tier identity needs that ships in a
@@ -168,11 +182,6 @@ func tierIdentityEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
 	return []corev1.EnvVar{{Name: tierIdentityEnvVar, Value: tierIdentityEnvOn}}
 }
 
-// tierIdentityScopeFileEnvVar names the resolved-scope document the broker's
-// probe reads its in-scope clusters from (#9520); without it the probe covers
-// the host cluster only.
-const tierIdentityScopeFileEnvVar = "A2A_TIER_IDENTITY_SCOPE_FILE"
-
 // credentialProxyControlMounted reports whether the broker mounts its control
 // credential: for standby's handoff, and whenever the tier-identity switch is
 // set, so the operator can read the probe's results before the switch is on.
@@ -202,7 +211,7 @@ func tierIdentityScopeVolumes(agent *agentv1alpha1.PlatformAgent) []corev1.Volum
 				Items:                []corev1.KeyToPath{{Key: scopeResolvedDataKey, Path: scopeResolvedDataKey}},
 				// The publisher writes it after the broker starts.
 				Optional:    ptr.To(true),
-				DefaultMode: ptr.To(int32(0444)),
+				DefaultMode: ptr.To(tierIdentityScopeFileMode),
 			},
 		},
 	}}
@@ -397,7 +406,7 @@ func mergeTierIdentityResults(answers []*tierIdentityResults) *tierIdentityResul
 		if out.ServiceAccountUniqueID == "" {
 			out.ServiceAccountUniqueID = a.ServiceAccountUniqueID
 		}
-		if a.Note != "" {
+		if a.Note != "" && !slices.Contains(notes, a.Note) {
 			notes = append(notes, a.Note)
 		}
 		out.Ready = out.Ready && a.Ready
@@ -503,11 +512,6 @@ func (r *PlatformAgentReconciler) tierIdentityResultsSource() tierIdentityResult
 	return brokerTierIdentityResults{r: r}
 }
 
-// tierIdentityReadEvery bounds how often a reconcile reads the broker's
-// results: the broker reruns its probe every tierIdentityProbeInterval, so a
-// pass inside this window reuses the last read.
-const tierIdentityReadEvery = time.Minute
-
 type tierIdentityCachedRead struct {
 	at          time.Time
 	generation  int64
@@ -600,10 +604,10 @@ func evaluateTierIdentity(setting string, active bool, tiers []agentv1alpha1.Tie
 		return notReady(reasonTierIdentityProbeStale,
 			fmt.Sprintf("the broker's last tier-identity run was at %s, %s ago", results.ProbedAt.UTC().Format(time.RFC3339), age.Round(time.Minute)))
 	}
-	if results.Note != "" {
-		return notReady(reasonTierIdentityNoClusters, "the broker's last tier-identity run probed nothing: "+results.Note)
-	}
 	if len(results.Clusters) == 0 {
+		if results.Note != "" {
+			return notReady(reasonTierIdentityNoClusters, "the broker's last tier-identity run probed nothing: "+results.Note)
+		}
 		return notReady(reasonTierIdentityNoClusters, "the broker's last tier-identity run reached no in-scope cluster")
 	}
 	// Every Tier with permissions has to have been probed on every cluster:
@@ -658,8 +662,12 @@ func evaluateTierIdentity(setting string, active bool, tiers []agentv1alpha1.Tie
 		return notReady(reasonTierIdentityClustersNotReady,
 			fmt.Sprintf("%d of %d clusters not ready: %s%s", failedClusters, len(results.Clusters), strings.Join(named, "; "), more))
 	}
-	if !results.Ready {
-		return notReady(reasonTierIdentityClustersNotReady, "the broker reports its last tier-identity run not ready")
+	if !results.Ready || results.Note != "" {
+		msg := "the broker reports its last tier-identity run not ready"
+		if results.Note != "" {
+			msg += ": " + results.Note
+		}
+		return notReady(reasonTierIdentityClustersNotReady, msg)
 	}
 	summary := fmt.Sprintf("every tier minted and read on %d clusters (%d tiers)", len(results.Clusters), len(tierNames))
 	if setting != tierIdentityEnabled {
