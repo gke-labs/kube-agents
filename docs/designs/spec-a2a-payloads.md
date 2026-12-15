@@ -802,7 +802,7 @@ table in markdown is text, never a table (use `fold.table`).
 
 A fixed option reply is exactly `apply` or `apply Option <letter>`, with one capital letter. It is the one `reply` that may leave `text` out, and the validator takes it on any choice: it names an option by its letter and holds no other text. Its one emitter is the triage of an alert, where the option's title stays display only (`<title>` on the button, `apply Option B` as its reply). An incident option button that an earlier release drew carries `<title> — apply Option B` as its reply and keeps working: where the adapter has the button's label, a click whose text is exactly `<label> — <fixed option reply>` arrives as the fixed option reply alone.
 
-A choice may also carry `next: true`, which marks a finished answer's optional next step: a click arrives as the `choices` rule says, but nothing waits on it, so a renderer never reads a typed reply as its answer. A choice's `gateway` mark, which hands its press to the gateway unclaimed (#8959), is set by the gateway alone: a message that carries it is refused.
+A choice may also carry `next: true`, which marks a finished answer's optional next step: a click arrives as the `choices` rule says, but nothing waits on it, so a renderer never reads a typed reply as its answer. A choice's `gateway` mark, which hands its press to the gateway unclaimed (#8959), is set by the gateway alone: a message that carries it is refused. A choice whose `text` or `reply` reads as a gateway confirm card's answer (`confirm proposal` or `cancel proposal`, case aside, alone or followed by more) is refused too: only the gateway's own card offers one ([scheduling section 6](scheduling-on-profiles.md#6-user-created-schedules)).
 
 Block order is fixed so every renderer agrees: headline and note, detail, rows, after, fold,
 then the buttons, choices before links. In `progress` the `plan` follows the headline and
@@ -1025,7 +1025,7 @@ credential (`requester` and `interactive`, no target, permit, trigger or schedul
 the session-signing seed it alone mounts (`A2A_SESSION_SIGNING_SEED_FILE`, read afresh on every
 mint so a rotated key is used at the next turn). It names the turn's task, the `chat` profile, the
 requester's tier when it is minted (at submission, or at the pod's ask below), and the session pod and the UID the API server gives it at that
-moment. It expires at the turn's deadline (`A2A_TASK_DEADLINE_SECONDS`) plus the verifiers' clock
+moment. The tier is the turn's own author's (`tierOf`): the claim the credential broker and kube-proxy will select the tier's ServiceAccount from once tiers have their own identities (#9489). With that switch on (`A2A_TIER_IDENTITY=true`), a session thread runs at one tier, as a profile task's does: a turn by a person at a different tier from the thread's other authors is refused before it is minted, with the profile rule's notice (#9519). It expires at the turn's deadline (`A2A_TASK_DEADLINE_SECONDS`) plus the verifiers' clock
 skew, capped at the credential lifetime ceiling (`A2A_TASK_CREDENTIAL_MAX_LIFETIME`, which the
 operator renders on the gateway beside the seed). It goes only on a person's own turn: no role
 (never a child or a wake), no `via`, not below a scheduled run, from a door a person speaks through

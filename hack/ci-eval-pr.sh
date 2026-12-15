@@ -1427,8 +1427,9 @@ echo "✓ Seeded-fleet credentials finished in $((SECONDS - STEP_START))s"
 # lease, rather than read from the published fixture-state.json: that file is
 # up to an hour old in both directions, so a fixture that drifted since would
 # still red the cases on it, and one repaired since would excuse cases that
-# could have been graded. This read is of this project, now, and costs one
-# kubectl read per assertion and one describe per control-plane role.
+# could have been graded. This read is of this project, now, and costs per
+# pass one kubectl read per subject in a namespace on a cluster, one
+# all-namespaces pod read per role that asks for it, and one describe per cluster.
 # Read-only: every call is a `kubectl get` through the role kubeconfigs (the
 # fleet reader's token), a `gcloud container clusters describe` on this job's
 # own credential, which already lists the same clusters above, a `gcloud
@@ -4905,12 +4906,13 @@ infra_lock_exempt() { # <task-name>
     # fleet-audit-canary-shadow-run-stores-only (the fleet-audit lane, #7832)
     # likewise waits out the canary's whole scheduled run in its stack's apply
     # (prebuilt/builtin-schedule-run-now, run_wait past the longest hold), as
-    # does upgrade-retrospective-canary-merges-child-reviews on the same stack
-    # (#8996). The stack fires one built-in AgentSchedule in the install and
-    # reads it back and touches no task cluster. Its one state file is shared
+    # do upgrade-retrospective-canary-merges-child-reviews (#8996) and
+    # fleet-drift-canary-votes-over-child-records (#8845) on the same stack.
+    # The stack fires one built-in AgentSchedule in the install and reads it
+    # back and touches no task cluster. Its one state file is shared
     # by every case on the stack or on a stack that calls it as a module,
     # which its state lock (unit_state_lock) keeps to one unit at a time.
-    oobe-first-run-audits | autoops-warning-event-no-action-triage | fleet-audit-scheduled-run-files-the-finding | fleet-audit-scheduled-drift-run-files-the-finding | fleet-audit-scheduled-obtainability-run-files-the-finding | fleet-audit-scheduled-stockout-prevention-run-files-the-finding | fleet-audit-scheduled-networking-run-files-the-finding | fleet-audit-scheduled-patch-run-files-the-finding | fleet-audit-scheduled-cost-run-files-the-finding | fleet-audit-scheduled-gce-compute-run-files-the-finding | fleet-audit-scheduled-ai-security-run-files-the-finding | fleet-audit-canary-shadow-run-stores-only | upgrade-retrospective-canary-merges-child-reviews) return 0 ;;
+    oobe-first-run-audits | autoops-warning-event-no-action-triage | fleet-audit-scheduled-run-files-the-finding | fleet-audit-scheduled-drift-run-files-the-finding | fleet-audit-scheduled-obtainability-run-files-the-finding | fleet-audit-scheduled-stockout-prevention-run-files-the-finding | fleet-audit-scheduled-networking-run-files-the-finding | fleet-audit-scheduled-patch-run-files-the-finding | fleet-audit-scheduled-cost-run-files-the-finding | fleet-audit-scheduled-gce-compute-run-files-the-finding | fleet-audit-scheduled-ai-security-run-files-the-finding | fleet-audit-canary-shadow-run-stores-only | upgrade-retrospective-canary-merges-child-reviews | fleet-drift-canary-votes-over-child-records) return 0 ;;
   esac
   return 1
 }
@@ -5696,8 +5698,10 @@ unit_cost_hint() {
     # canary's built-in schedule and waits out the delegated run, its
     # children included. Its repetitions took 951 to 1253s on the held twins
     # of #7825 and #8099. Off the infra lock, priced so it launches early on
-    # main-c, as its scheduled siblings are.
-    fleet-audit-canary-shadow-run-stores-only | upgrade-retrospective-canary-merges-child-reviews) echo 1200 ;;
+    # main-c, as its scheduled siblings are. The retrospective (#8996) and
+    # drift (#8845) canaries' cases run on the same stack and are priced
+    # alike; neither is measured on the lane yet.
+    fleet-audit-canary-shadow-run-stores-only | upgrade-retrospective-canary-merges-child-reviews | fleet-drift-canary-votes-over-child-records) echo 1200 ;;
     # The same stack firing the weekly drift job instead, over the same full
     # audit; the scheduled drift run is unmeasured on the lane (the requested
     # one is consistency-drift-outlier's), priced as the case above.

@@ -355,6 +355,7 @@ WATCHED_WORKFLOWS = (
     "Operator Tests",
     "Prettier Check",
     "Python Unit Tests",
+    "Python Unit Tests on the self-hosted pool",
     "Step 0 on bash 3.2",
     "Validate Repo Structure",
     "k8s-api-proxy Tests",

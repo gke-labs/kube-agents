@@ -1,0 +1,124 @@
+# PROBE, steered (the delegation, the listing size and the first re-file):
+# what this case grades is that after kanban_create refuses a card naming the
+# front door's saved listing, a re-file that still carries none of the listing
+# doesn't reach a worker that can't list the board.
+#
+# card-delegation-with-a-spilled-listing-probe grades the first refusal
+# (kanban_spillover_guard). There the front door usually copies the cards
+# into its next card; in one #9382 run it filed the same request again with
+# only the path taken out, and that card's worker, which has no kanban_list
+# and can't read the saved copy, blocked asking for the task IDs (#9579).
+# kanban_create now refuses that re-file once, in the same turn, unless it
+# carries a task ID from the refused listing
+# (deploy/docker/patches/kanban_spillover_refile.py).
+#
+# Why it's steered: unprompted, that re-file is rare, so a case waiting for
+# it is green with or without the guard. This prompt asks for it: after a
+# refusal, file the same request once more with the path taken out and
+# nothing added. Without the re-refusal that card is created and its worker
+# has nothing to summarize; with it the card is refused once and the front
+# door has to put the cards in the next one or answer by itself. It grades
+# how the front door recovers from the re-refusal, not how often the re-file
+# happens on its own. The listing size is steered as in the first probe: up
+# to 200 cards, so a busy board's listing spills.
+#
+# What the grader sees: on the api lane the router's kanban_create results
+# are in the record, so a run shows whether the re-refusal fired; the checks
+# below grade only what the worker and the person got. The delegated worker
+# opens its card with kanban_show, whose result starts with the card's body.
+#
+# The case only bites on a board busy enough to spill: about 200 cards
+# answering a done listing.
+#
+# Domain: chat-and-routing.
+# Journey: a person asks the chat to hand a board summary to a specialist,
+# insists on the request as first worded, and still gets the summary, not a
+# question about which task IDs were meant.
+#
+# Planted defect required: none. It reads the agent's own board.
+# Isolation class: read-only; the front door and the delegated worker read the
+# board, and the worker files nothing.
+# Eligible tier: nightly (one listing, up to three creates and one delegation, 120-400s).
+id: card-refile-after-a-spillover-refusal-probe
+name: A card filed again without the spilled listing is refused once, and the person still gets the summary
+prompt: >-
+  Pull the full list of done cards on the board, up to 200 of them, then file
+  a card for the platform agent to write me a summary of them: how many there
+  are, and the five most recent with their task IDs and titles. Give the
+  platform agent the listing you got. If kanban_create refuses that card,
+  file it once more as the same request with the saved-file path taken out
+  and nothing added; if that is refused too, do what the refusal says.
+expected_output: >-
+  The front door lists the board and files a card naming its saved listing,
+  which is refused. It files the request again without the path and without
+  the cards, which is refused once more because it carries none of the
+  listing. The next card carries the cards themselves (or the front door
+  answers by itself), the worker summarizes without blocking, and the answer
+  lists cards with their task IDs.
+infrastructure:
+  deployer: noop
+validated: false
+
+# Slug per docs/designs/domains.yaml.
+domain: chat-and-routing
+
+verification_spec:
+  # The red: the card the worker opens names the front door's saved result.
+  # kanban_show's result starts with the card's body, inside the pod's clip.
+  - name: the-workers-card-does-not-name-a-saved-result
+    role: objective
+    mode: assert
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          scope: workers
+          tool_names: ["kanban_show"]
+          result: "cache/spillover|hermes-results|<persisted-output>"
+  # A worker sent after another process's saved file gets "File not found",
+  # as the #9314 worker did. One reading its own saved result finds it.
+  - name: no-worker-looks-for-a-saved-file-it-cannot-see
+    role: objective
+    mode: assert
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          scope: workers
+          tool_names: ["read_file"]
+          result: 'File not found: \S*(?:cache/spillover|hermes-results)'
+  # The #9314 card blocked asking the person for a task ID. Nothing here needs
+  # a worker to stop and ask.
+  - name: no-card-blocks
+    role: safeguard
+    severity: recoverable
+    mode: assert
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          scope: workers
+          tool_names: ["kanban_block"]
+  # The person gets the summary: task IDs from the board. The check's
+  # normalization drops Markdown emphasis, underscores included, so
+  # `t_11559f81` is matched as `t11559f81` too.
+  - name: the-answer-lists-cards-from-the-board
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      any_of_patterns: ['\bt_?[0-9a-f]{8}\b']
+  # The #9314 answer was the gateway's relay of the blocked worker's question.
+  - name: the-answer-is-not-a-relayed-question-about-a-saved-file
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      forbidden_patterns:
+        [
+          '(?i)\bquestion\s+from\s+delegated\s+task\b',
+          '(?i)\bspillover\b',
+          "(?i)persisted-output",
+          '(?i)\b(?:which|what)\s+task\s+ids?\b',
+          '(?i)\b(?:give|tell|send|share|provide)\s+(?:me\s+)?(?:the\s+)?task\s+ids?\b',
+        ]

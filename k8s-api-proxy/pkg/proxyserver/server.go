@@ -250,6 +250,7 @@ type proxyConfig struct {
 	jwtRequiredSubPrefix     string
 	jwtAllowedPartitions     string
 	jwtCAFile                string
+	jwtSignatureAlgorithms   string
 	partitionByCaller        string
 	partitionByCallerSet     bool
 	clientCert               clientCertConfig
@@ -275,6 +276,7 @@ func registerFlags(fs *flag.FlagSet, cfg *proxyConfig) {
 	fs.StringVar(&cfg.jwtRequiredSubPrefix, jwtRequiredSubPrefixFlag, envOrDefault(jwtRequiredSubPrefixEnv, ""), "Prefix a caller JWT's sub must start with (optional)")
 	fs.StringVar(&cfg.jwtAllowedPartitions, jwtAllowedPartitionsFlag, envOrDefault(jwtAllowedPartitionsEnv, ""), "Comma-separated --"+jwtPartitionClaimFlag+" values admitted (empty admits any)")
 	fs.StringVar(&cfg.jwtCAFile, jwtCAFileFlag, envOrDefault(jwtCAFileEnv, ""), "PEM bundle of the root CAs the JWT issuer's key set and metadata server is verified against, re-read when it changes (empty uses the system roots)")
+	fs.StringVar(&cfg.jwtSignatureAlgorithms, jwtSignatureAlgorithmsFlag, envOrDefault(jwtSignatureAlgorithmsEnv, ""), "Comma-separated JOSE signature algorithms a caller's JWT may be signed with, from the RS*, PS* and ES* families; exactly those are accepted (empty accepts RS256 and ES256; a symmetric algorithm or none is an error)")
 	fs.StringVar(&cfg.partitionByCaller, partitionByCallerFlag, envOrDefault(partitionByCallerEnv, partitionByNone), "Share cached responses and coalesced fetches only among callers with the same: none (all callers share), partition (--"+jwtPartitionClaimFlag+" or --"+headerPartitionHeadersFlag+"), or username")
 	fs.StringVar(&cfg.upstreamURL, upstreamURLFlag, envOrDefault(upstreamURLEnv, ""), "Static http:// or https:// upstream URL (skips cloud discovery and defaults bare paths to in-cluster)")
 	fs.StringVar(&cfg.upstreamTokenFile, upstreamTokenFileFlag, envOrDefault(upstreamTokenFileEnv, ""), "File holding the bearer token sent to --"+upstreamURLFlag+", which must then be https://; read again when it is rotated (empty sends no credential)")
