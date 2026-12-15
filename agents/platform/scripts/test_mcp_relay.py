@@ -13,7 +13,9 @@ import dataclasses
 import gzip
 import http.client
 import json
+import os
 import socket
+import ssl
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -21,6 +23,7 @@ from unittest import mock
 
 import config_connector_metadata
 import credential_proxy
+import mcp_external_transport
 import mcp_policy
 from credential_proxy import CredentialProxyHandler, Policy
 
@@ -38,14 +41,23 @@ class McpRelayOverTheSocketTest(unittest.TestCase):
     def setUp(self):
         owner = self
         self.upstream_requests = []
+        # The header lines of each upstream request, in the order they came.
+        self.upstream_header_lines = []
+        # The connections that the fake upstream accepted.
+        self.upstream_connections = 0
         self.reply = {"status": 200, "content_type": "application/json; charset=UTF-8",
                       "body": b'{"jsonrpc":"2.0","id":1,"result":{"content":[]}}'}
 
         class UpstreamHandler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
 
+            def setup(self):
+                owner.upstream_connections += 1
+                super().setup()
+
             def do_POST(self):  # noqa: N802
                 length = int(self.headers.get("Content-Length", "0"))
+                owner.upstream_header_lines.append(self.headers.items())
                 owner.upstream_requests.append(
                     (self.command, self.path, dict(self.headers), self.rfile.read(length))
                 )
@@ -72,6 +84,9 @@ class McpRelayOverTheSocketTest(unittest.TestCase):
                 super().__init__()
                 self.port = port
                 self.hosts = []
+                self.external_entries = []
+                # The connects of the connections that the external seam gave.
+                self.external_connects = 0
 
             def authorization_header(self):
                 return "Bearer broker-token"
@@ -84,6 +99,17 @@ class McpRelayOverTheSocketTest(unittest.TestCase):
                 return http.client.HTTPConnection(
                     "127.0.0.1", self.port, timeout=credential_proxy.API_RELAY_CONNECT_TIMEOUT_S
                 )
+
+            def external_connection(self, entry):
+                self.external_entries.append(entry)
+                relay = self
+
+                class CountedConnection(http.client.HTTPConnection):
+                    def connect(self):
+                        relay.external_connects += 1
+                        super().connect()
+
+                return CountedConnection("127.0.0.1", self.port, timeout=credential_proxy.API_RELAY_CONNECT_TIMEOUT_S)
 
         self.relay = FakeRelay(self.upstream.server_address[1])
 
@@ -896,6 +922,175 @@ class McpRelayOverTheSocketTest(unittest.TestCase):
         # The message itself reached the upstream: this is the relayed path,
         # not a refusal written through _json.
         self.assertEqual(1, len(self.upstream_requests))
+
+    # -- the seam for an external entry ------------------------------------
+    #
+    # No handler calls it yet: these tests call `fetch` as a later handler will.
+
+    EXTERNAL_KEY = "test-key-value"
+
+    def _external_entry(self, **changes):
+        """An external entry of no vendor, with a host: MCP_SERVERS holds none yet."""
+        fields = dict(
+            name="example",
+            host="mcp.example.com",
+            path="/v1/mcp",
+            tools=frozenset({"search_things"}),
+            credential_mode=mcp_policy.CREDENTIAL_STATIC_HEADER,
+            query="toolsets=core",
+            header="X-Example-Key",
+            protocol_version="2025-06-18",
+        )
+        fields.update(changes)
+        return mcp_policy.McpServer(**fields)
+
+    def _external_fetch(self, entry, authorization=""):
+        pairs = mcp_external_transport.upstream_headers(entry, self.EXTERNAL_KEY, "2025-06-18")
+        return self.relay.fetch(
+            entry.host,
+            mcp_policy.request_target(entry),
+            authorization,
+            external_connection=self.relay.external_connection(entry),
+            body=b"{}",
+            headers=(("Content-Type", credential_proxy.MCP_RELAY_CONTENT_TYPE),) + pairs,
+        )
+
+    def test_an_external_fetch_sends_the_pairs_it_got_and_no_google_credential(self):
+        entry = self._external_entry()
+        response = self._external_fetch(entry)
+        self.assertEqual(response.status, 200)
+        # The connection came from the external seam, not from the Google one.
+        self.assertEqual((self.relay.hosts, self.relay.external_entries), ([], [entry]))
+        [(method, path, _, forwarded)] = self.upstream_requests
+        self.assertEqual((method, path, forwarded), ("POST", "/v1/mcp?toolsets=core", b"{}"))
+        # Each header line of the request: no `Authorization` line, no
+        # `X-Goog-User-Project` line, and no value of the broker's Google token.
+        self.assertEqual(
+            self.upstream_header_lines,
+            [[
+                ("Host", f"127.0.0.1:{self.relay.port}"),
+                ("Accept", "application/json"),
+                ("Content-Type", "application/json"),
+                ("X-Example-Key", self.EXTERNAL_KEY),
+                ("User-Agent", mcp_external_transport.USER_AGENT),
+                ("MCP-Protocol-Version", "2025-06-18"),
+                ("Content-Length", "2"),
+            ]],
+        )
+
+    def test_an_external_fetch_whose_entry_names_authorization_sends_only_the_key_there(self):
+        entry = self._external_entry(header="Authorization", header_value_prefix="Bearer ")
+        self.assertEqual(self._external_fetch(entry).status, 200)
+        [lines] = self.upstream_header_lines
+        self.assertEqual(
+            [value for name, value in lines if name.lower() == "authorization"], [f"Bearer {self.EXTERNAL_KEY}"]
+        )
+        self.assertNotIn("broker-token", repr(lines))
+
+    def test_an_external_fetch_refuses_an_authorization_value_before_a_connect(self):
+        entry = self._external_entry()
+        with self.assertRaises(ValueError):
+            self._external_fetch(entry, authorization=self.relay.authorization_header())
+        self.assertEqual(self.upstream_requests, [])
+        # No connect: the connection of the seam did not connect, and the
+        # fake upstream accepted no connection. The first count is exact at
+        # this line; the count of the upstream can only be late.
+        self.assertEqual(self.relay.external_entries, [entry])
+        self.assertEqual(self.relay.external_connects, 0)
+        self.assertEqual(self.upstream_connections, 0)
+
+    def test_a_google_fetch_reaches_no_proxy_with_the_proxy_variables_set(self):
+        # ONE test of its own for the Proof part of the design: with
+        # HTTPS_PROXY set, a call to a Google host does not go through the
+        # tunnel. `connection` is the real one of GoogleApiRelay here. The
+        # stand-in for the TLS context leaves the socket plain, and the patch
+        # of `socket.create_connection` sends the Google host to the fake upstream.
+        proxy = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.addCleanup(proxy.close)
+        proxy.bind(("127.0.0.1", 0))
+        proxy.listen()
+        proxy_address = proxy.getsockname()
+        proxy_connections = []
+
+        def refuse_each_connection():
+            while True:
+                try:
+                    accepted, _ = proxy.accept()
+                except OSError:
+                    return  # the test closed the listener
+                proxy_connections.append(accepted.getpeername())
+                accepted.close()
+
+        threading.Thread(target=refuse_each_connection, daemon=True).start()
+
+        class PlainContext:
+            verify_mode = ssl.CERT_REQUIRED
+            check_hostname = True
+
+            def wrap_socket(self, sock, server_hostname=None):
+                return sock
+
+        class GoogleWayRelay(credential_proxy.GoogleApiRelay):
+            def authorization_header(self):
+                return "Bearer broker-token"
+
+        relay = GoogleWayRelay()
+        relay._tls_context = PlainContext()
+        upstream = ("127.0.0.1", self.upstream.server_address[1])
+        google = ("container.googleapis.com", credential_proxy.API_RELAY_UPSTREAM_PORT)
+        created = []
+        real_create_connection = socket.create_connection
+
+        def create_connection(address, *args, **kwargs):
+            created.append(address)
+            if address == google:
+                return real_create_connection(upstream, *args, **kwargs)
+            if address == proxy_address:
+                return real_create_connection(address, *args, **kwargs)
+            raise AssertionError("a connection to another address")
+
+        url = f"http://127.0.0.1:{proxy_address[1]}"
+        with mock.patch.dict(os.environ, {"HTTPS_PROXY": url, "https_proxy": url}, clear=True), mock.patch.object(
+            socket, "create_connection", side_effect=create_connection
+        ):
+            response = relay.fetch(
+                google[0],
+                "/mcp",
+                relay.authorization_header(),
+                body=b"{}",
+                headers=(("Content-Type", credential_proxy.MCP_RELAY_CONTENT_TYPE),),
+            )
+        self.assertEqual(response.status, 200)
+        # The one connection went to the Google host, and the proxy got none.
+        self.assertEqual(created, [google])
+        self.assertEqual(proxy_connections, [])
+        self.assertEqual(
+            self.upstream_header_lines,
+            [[
+                ("Host", google[0]),
+                ("Authorization", "Bearer broker-token"),
+                ("Accept", "application/json"),
+                ("Content-Type", "application/json"),
+                ("Content-Length", "2"),
+            ]],
+        )
+
+    def test_the_relays_external_connection_is_the_one_of_the_module_for_the_brokers_environment(self):
+        relay = credential_proxy.GoogleApiRelay()
+        entry = self._external_entry()
+        with mock.patch.dict(os.environ, {}, clear=True):
+            direct = relay.external_connection(entry)
+            os.environ["HTTPS_PROXY"] = "http://proxy.corp.example:3128"
+            tunnel = relay.external_connection(entry)
+        self.assertIsInstance(direct, mcp_external_transport.CheckedConnection)
+        self.assertEqual((direct.host, direct.port), ("mcp.example.com", mcp_policy.UPSTREAM_PORT))
+        self.assertEqual((tunnel.host, tunnel.port), ("proxy.corp.example", 3128))
+        for connection in (direct, tunnel):
+            self.assertEqual(connection.timeout, credential_proxy.API_RELAY_CONNECT_TIMEOUT_S)
+            self.assertIs(connection._context, relay._tls_context)
+        # An entry of the Google credential mode gets no external connection.
+        with self.assertRaises(mcp_external_transport.NotExternalEntry):
+            relay.external_connection(mcp_policy.server("gke"))
 
 
 
