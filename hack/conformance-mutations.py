@@ -2003,6 +2003,15 @@ MUTATIONS: list[Mutation] = [
         "served at, counts, though the broker's gate matches it for nothing",
     ),
     Mutation(
+        "A3-managed-key-decoded-host-not-ascii",
+        "a2a/memory/broker_github_slug.go",
+        ("\t\tif !isASCII(u.Hostname()) {\n\t\t\treturn \"\", \"\", false\n\t\t}\n", ""),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "key a url whose host is a percent-escape of non-ASCII letters, which "
+        "url.Parse decodes and lower-cases to github.com while the broker "
+        "keys the escaped text",
+    ),
+    Mutation(
         "A3-project-list-without-github-counted",
         "a2a/memory/project_query_client.go",
         ("\tif !served[githubRepoType+\":\"+githubCanonicalHost] {\n\t\treturn nil, nil\n\t}\n", ""),

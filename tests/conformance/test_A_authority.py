@@ -8492,6 +8492,9 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         self.assertIn('if key := brokerRepoKey(e.repoType, e.url, installHost); key != "" && !slices.Contains(keys, key) {', managed)
         self.assertIn("func TestBrokerRepoKeyMatchesTheSharedRows(", (h.REPO_ROOT / "a2a/memory/broker_github_slug_test.go").read_text())
         key = self._go_body((h.REPO_ROOT / "a2a/memory/broker_github_slug.go").read_text(), "func brokerRepoKey(")
+        # url.Parse decodes a percent-escape in the host, which urlsplit keeps,
+        # so the decoded host is held to ASCII as the raw text is.
+        self.assertIn('if !isASCII(u.Hostname()) {\n\t\t\treturn "", "", false', self._go_body((h.REPO_ROOT / "a2a/memory/broker_github_slug.go").read_text(), "func brokerRepoRef("))
         # A github.com entry counts only on a github.com install, and another
         # forge's type on a spelling of github.com never counts.
         self.assertIn('\t\t\tif installHost != githubCanonicalHost {\n\t\t\t\treturn ""\n\t\t\t}\n', key)
