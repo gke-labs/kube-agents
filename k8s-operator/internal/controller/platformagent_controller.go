@@ -3983,6 +3983,39 @@ func (r *PlatformAgentReconciler) heldGitHubOrg(ctx context.Context, agent *agen
 	return r.heldGatewayEnvValue(ctx, agent, "GITHUB_ORG", " while the git declaration is refused")
 }
 
+// heldBrokerGitHubOrg returns the GITHUB_ORG the live broker carries, read
+// only while the minter policy sync skips (minterPrimaryOrg), as heldGitHubOrg
+// does for the gateway. The sync leaves the minter's policies as they were in
+// that state, and the broker names owners to the minter as bound to it, so it
+// keeps the organization too rather than rolling without it. A read that fails
+// is returned and the pass retried; no broker yet holds nothing.
+func (r *PlatformAgentReconciler) heldBrokerGitHubOrg(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (string, error) {
+	if agent.Spec.Integration == nil || r.Client == nil {
+		return "", nil
+	}
+	if _, skip := minterPrimaryOrg(agent); skip == "" {
+		return "", nil
+	}
+	live := &appsv1.Deployment{}
+	if err := r.Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: credentialProxyName(agent)}, live); err != nil {
+		if errors.IsNotFound(err) {
+			return "", nil
+		}
+		return "", fmt.Errorf("reading the live broker's GITHUB_ORG to hold it while the git declaration is refused: %w", err)
+	}
+	for _, container := range live.Spec.Template.Spec.Containers {
+		if container.Name != credentialProxyContainerName {
+			continue
+		}
+		for _, env := range container.Env {
+			if env.Name == "GITHUB_ORG" && env.ValueFrom == nil {
+				return env.Value, nil
+			}
+		}
+	}
+	return "", nil
+}
+
 // heldEnabledProfiles returns the KUBE_AGENTS_ENABLED_PROFILES value the live
 // gateway carries when the AgentProfile list cannot be freshly rendered
 // (`agentProfilesUnreadable`), so the gateway pod is not rolled and an already
@@ -4569,6 +4602,11 @@ func (r *PlatformAgentReconciler) reconcileCredentialProxy(ctx context.Context, 
 		return 0, profileRead.err
 	}
 	profiles := profileRead.config
+	heldOrg, err := r.heldBrokerGitHubOrg(ctx, agent)
+	if err != nil {
+		return 0, err
+	}
+	profiles.HeldGitHubOrg = heldOrg
 	autopilot, recorded, err := r.credentialProxyAutopilot(ctx, agent)
 	if err != nil {
 		return 0, err
