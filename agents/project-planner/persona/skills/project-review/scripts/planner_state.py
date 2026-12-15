@@ -696,7 +696,25 @@ def record_meta(text: str | None) -> dict | str:
     if end < 0:
         return NO_FRONTMATTER
     meta = load_mapping(rest[:end])
-    return meta if meta is not None else UNREADABLE
+    return as_curator_keys(meta) if meta is not None else UNREADABLE
+
+
+# RecordMeta's json tags (a2a/memory/types.go; a test holds the two equal).
+RECORD_META_KEYS = ("type", "id", "title", "status", "date", "repo", "role", "untrusted", "declares", "scope",
+                    "guard", "evidence", "supersedes", "superseded_by", "sources", "intent", "phases")
+
+
+def as_curator_keys(meta: dict) -> dict:
+    """The frontmatter's top-level keys as the curator matches them. sigs.k8s.io/yaml goes through JSON,
+    which matches a struct field by case-folded name, and its keys arrive sorted, so of `status`,
+    `Status` and `STATUS` the last in byte order wins. Nested keys (a phase's, a gate's) are matched
+    exactly there, and here."""
+    view = {key: value for key, value in meta.items() if not (isinstance(key, str) and key.casefold() in RECORD_META_KEYS)}
+    named = sorted((key for key in meta if isinstance(key, str) and key.casefold() in RECORD_META_KEYS),
+                   key=lambda key: key.encode("utf-8", "surrogatepass"))
+    for key in named:
+        view[key.casefold()] = meta[key]
+    return view
 
 
 def record_id(meta: dict) -> str:
@@ -728,6 +746,7 @@ class Git:
 
     def __init__(self, repo: Path, rev: str = "HEAD", deadline: float | None = None):
         self.repo, self.calls = repo, 0
+        self._entry_cache: dict[str, tuple[str, int | None]] = {}
         self.deadline = deadline if deadline is not None else time.monotonic() + RUN_SECONDS_MAX
         resolved = self._run("rev-parse", "--verify", "--quiet", "--end-of-options", f"{rev}^{{commit}}")
         # Resolved once, after --end-of-options so no value reads as an option; every later read names the commit.
@@ -767,11 +786,20 @@ class Git:
         return found
 
     def entry(self, path: str) -> tuple[str, int | None] | None:
-        """The entry's mode and size at the revision, ("", None) when there's none, None when git couldn't say."""
+        """The entry's mode and size at the revision, ("", None) when there's none, None when git couldn't say.
+        Answers are kept, as one revision never changes, and a path under a missing directory is missing
+        without asking git; an answer git couldn't give is asked again."""
+        if path in self._entry_cache:
+            return self._entry_cache[path]
+        parts = path.split("/")
+        if any(self._entry_cache.get("/".join(parts[:i])) == ("", None) for i in range(1, len(parts))):
+            return ("", None)
         entries = self._entries(path)
         if entries is None:
             return None
-        return next(((mode, size) for mode, name, size in entries if name == path), ("", None))
+        found = next(((mode, size) for mode, name, size in entries if name == path), ("", None))
+        self._entry_cache[path] = found
+        return found
 
     def mode(self, path: str) -> str | None:
         found = self.entry(path)
@@ -870,6 +898,8 @@ def plan_files(git: Git) -> tuple[list[str], int]:
         if linked is not False:
             left_out += 1
             continue
+        if git.entry(folder) == ("", None):
+            continue  # no such folder: nothing to list
         listed = git.files(folder)
         if listed is None:
             left_out += 1

@@ -331,6 +331,25 @@ class TheOpenPhaseAndItsGate(PlanCase):
                 self.repo.commit({PLAN_PATH: text}, NOW - timedelta(days=8))
                 self.assertEqual(bool(self.results()), found)
 
+    def test_top_level_keys_match_as_the_curator_matches_them(self):
+        # Pinned against ParseRecord: a top-level key matches its field case-folded, and of two
+        # spellings the last in byte order wins; a phase's own keys are matched exactly.
+        for edit, found in (
+            (lambda t: t.replace("status: active", "Status: done"), False),
+            (lambda t: t.replace("status: active", "STATUS: done\nStatus: active"), True),
+            (lambda t: t.replace("status: active", "Status: done\nstatus: active"), True),
+            (lambda t: t.replace("status: active", "status: done\nStatus: active"), False),
+            (lambda t: t.replace("status: active", "\u017ftatus: done"), False),
+            (lambda t: t.replace("type: plan", "Type: plan").replace("id: PLN", "ID: PLN"), True),
+            (lambda t: t.replace("type: plan", "TYPE: lesson\ntype: plan"), True),
+            (lambda t: t.replace("  approved: true", "  Approved: true", 1), False),
+        ):
+            with self.subTest(text=edit("type: plan\nid: PLN status: active  approved: true")), \
+                    tempfile.TemporaryDirectory() as tmp:
+                self.repo = Repo(Path(tmp))
+                self.repo.commit({PLAN_PATH: edit(plan_text())}, NOW - timedelta(days=8))
+                self.assertEqual(bool(self.results()), found)
+
 
 class WhatTheCloneHolds(PlanCase):
     """Nothing in the clone can stop the run, and nothing unread reads as met."""
@@ -707,10 +726,15 @@ class TheValidatorAgrees(unittest.TestCase):
                          (dm.PLAN_MAX_PHASES, dm.PLAN_MAX_GATE_ITEMS, dm.PLAN_MAX_QUIET_DAYS))
         # The curator's skip list, which the review must match file for file (decision_memory.py's also skips template.md).
         go = (HERE.parents[2] / "a2a" / "memory" / "types.go").read_text(encoding="utf-8")
-        body = re.search(r"func isSkippedRootKnowledgeFile\(lower string\) bool \{\n\treturn (.*)\n", go).group(1)
-        names = {re.search(rf'\t{name}\s*=\s*"([^"]+)"', go).group(1) for name in re.findall(r"lower == (\w+)", body)}
+        # The whole body, however it wraps; any term that isn't `lower == <constant>` fails here, not silently.
+        body = re.search(r"func isSkippedRootKnowledgeFile\(lower string\) bool \{\n\s*return (.*?)\n\}", go, re.S).group(1)
+        terms = [term.strip() for term in body.split("||")]
+        self.assertTrue(all(re.fullmatch(r"lower == \w+", term) for term in terms), terms)
+        names = {re.search(rf'\t{term.split()[-1]}\s*=\s*"([^"]+)"', go).group(1) for term in terms}
         self.assertEqual(ps.SKIP_RECORD_FILES, names)
         self.assertEqual(ps.PLAN_LEAVES, ("plan", "plans"))
+        meta = re.search(r"type RecordMeta struct \{(.*?)\n\}", go, re.S).group(1)
+        self.assertEqual(ps.RECORD_META_KEYS, tuple(re.findall(r'json:"([a-z_]+)', meta)))
 
 
 def given(plans=None, **over):
@@ -848,6 +872,34 @@ class ThePlanDirectoriesAreTheCuratorsTable(unittest.TestCase):
                 git = ps.Git(repo.root, "HEAD", ps.time.monotonic() + 60)
                 roots, _ = ps.record_roots(git)
                 self.assertEqual(ps.plan_folders(roots), row["dirs"])
+
+
+class TheGitReadsAreNotRepeated(unittest.TestCase):
+    """One revision never changes, so a path is asked about once, and a missing folder is not listed."""
+
+    def count(self, files):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Repo(Path(tmp))
+            repo.commit(files, NOW - timedelta(days=8))
+            git = ps.Git(repo.root, "HEAD", ps.time.monotonic() + 60)
+            asked = []
+            run = git._run
+            git._run = lambda *args: asked.append(args) or run(*args)
+            ps.plan_files(git)
+            return asked
+
+    def test_no_knowledge_folder_costs_one_read_per_root_entry(self):
+        asked = self.count({"README.md": "x\n"})
+        # .kube-agents, then knowledge; knowledge/plan and knowledge/plans sit under a missing folder.
+        self.assertEqual([args[-1] for args in asked], [".kube-agents", "knowledge"])
+
+    def test_each_path_is_asked_once(self):
+        asked = self.count({".kube-agents/intent.yaml": "paths: [docs/knowledge]\n",
+                            "docs/knowledge/x.md": "x\n", "docs/knowledge/plans/a.md": "x\n"})
+        specs = [args[-1] for args in asked if args[0] == "ls-tree"]
+        self.assertEqual(len(specs), len(set(specs)), specs)
+        self.assertNotIn("docs/knowledge/plan/", specs)  # no such folder: not listed
+        self.assertIn("docs/knowledge/plans/", specs)
 
 
 class TheManagedList(PlanCase):
