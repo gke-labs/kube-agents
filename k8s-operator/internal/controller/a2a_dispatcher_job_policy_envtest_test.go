@@ -25,6 +25,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -44,6 +45,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
+	"github.com/gke-labs/kube-agents/k8s-operator/internal/profilepod"
 )
 
 // The policy source the chart's copy is generated from, relative to this package.
@@ -169,6 +171,16 @@ func TestTheDispatcherJobPolicyHoldsJobsToTheRenderedTemplate(t *testing.T) {
 		}, restricted},
 	}
 	templates := map[string]*corev1.PodTemplateSpec{"tse": tse}
+	// A profile with a tools image, rendered with the stager (#9327): its
+	// Job runs the operator's stager and the copier's staging container
+	// as init containers, which the policy's hardening floor must admit.
+	SetStagerImage(testStagerImage)
+	t.Cleanup(func() { SetStagerImage("") })
+	stagedProfile := unattendedProfile(agent, "staged")
+	stagedProfile.Spec.Tools = []agentv1alpha1.AgentProfileTool{{Name: "jq", Image: "registry.example/jq:1"}}
+	staged := buildProfileJobTemplate(agent, &stagedProfile, false, a2aTaskSigningKeyPlaceholder)
+	SetStagerImage("")
+	templates["staged"] = staged
 	staticProfile := map[string]string{}
 	names := make([]string, 0, len(static))
 	for name := range static {
@@ -233,6 +245,17 @@ func TestTheDispatcherJobPolicyHoldsJobsToTheRenderedTemplate(t *testing.T) {
 	}
 	if err := dispatcher.Create(ctx, dispatcherJob("from-the-param", &held, nil)); err != nil {
 		t.Errorf("a Job from the param's defaulted template: refused, want admitted: %v", err)
+	}
+
+	// The staged profile's Job: the stager and the copier's staging
+	// container in its init containers, admitted as its template.
+	if !slices.ContainsFunc(staged.Spec.InitContainers, func(c corev1.Container) bool {
+		return c.Name == profilepod.StagerName && c.Image == testStagerImage
+	}) {
+		t.Fatalf("the staged profile's template has no stager: %v", podContainerNames(staged.Spec))
+	}
+	if err := dispatcher.Create(ctx, dispatcherJob("staged", staged, nil)); err != nil {
+		t.Errorf("a Job with the stager, as its profile's template renders it: refused, want admitted: %v", err)
 	}
 
 	// Each case its own Job name, so one wrongly admitted doesn't make

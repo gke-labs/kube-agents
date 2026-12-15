@@ -83,8 +83,12 @@ func TestATraceparentNeedsASpan(t *testing.T) {
 }
 
 func TestTaskAttributesAreTheAllowedKeysAlone(t *testing.T) {
-	allowed := map[string]bool{AttrProfile: true, AttrTier: true, AttrKind: true, AttrEnd: true}
-	attrs := append(TaskAttributes("cluster", "read", "top"), End("finished"))
+	allowed := map[string]bool{
+		AttrTask: true, AttrJTI: true, AttrProfile: true, AttrTier: true, AttrTrigger: true, AttrTriggerOrigin: true,
+		AttrKind: true, AttrEnd: true,
+	}
+	attrs := append(TaskAttributes("cluster", "read", "top"), TaskKeys("task-1", "jti-1", "schedule/x", "builtin")...)
+	attrs = append(attrs, End("finished"))
 	if len(attrs) != len(allowed) {
 		t.Fatalf("%d attributes, want %d", len(attrs), len(allowed))
 	}
@@ -92,5 +96,20 @@ func TestTaskAttributesAreTheAllowedKeysAlone(t *testing.T) {
 		if !allowed[string(a.Key)] {
 			t.Errorf("attribute %s is not one the design allows on a task span", a.Key)
 		}
+	}
+}
+
+func TestTaskKeysUseTheBrokersNamesAndLeaveEmptyOnesOff(t *testing.T) {
+	// One name per task key, the same in each signal.
+	if AttrTask != "task" || AttrJTI != "jti" || AttrProfile != "profile" || AttrTier != "tier" ||
+		AttrTrigger != "trigger" || AttrTriggerOrigin != "triggerOrigin" {
+		t.Fatal("a task key's name is not the broker's")
+	}
+	keys := TaskKeys("task-1", "", "", "")
+	if len(keys) != 1 || string(keys[0].Key) != AttrTask || keys[0].Value.Emit() != "task-1" {
+		t.Errorf("TaskKeys with only a task = %v, want the task alone", keys)
+	}
+	if keys := TaskKeys("", "", "", ""); len(keys) != 0 {
+		t.Errorf("TaskKeys with nothing = %v, want none", keys)
 	}
 }
