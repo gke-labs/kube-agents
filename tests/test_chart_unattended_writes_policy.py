@@ -2,9 +2,9 @@
 
 k8s-operator/config/admission/unattended-writes-policy.yaml holds `setBy` of an
 entry of the PlatformAgent's `spec.schedules.unattendedWrites` to the requester.
-The operator uses that list only while the policy and its binding are in the
-cluster, and it reads both by one name with a `get` its ClusterRole grants for
-that name alone. So the name in the operator's source, the names the chart
+The operator uses an entry of that list only when it saw the entry arrive while
+the policy and its binding were in the cluster as they ship, and it reads both
+by one name with a `get` its ClusterRole grants for that name alone. So the name in the operator's source, the names the chart
 renders and the name in the chart's ClusterRole rule must be one name, or an
 install would carry the policy and use no entry. The envtest runs the source
 file; this holds the chart's copy and its gate.

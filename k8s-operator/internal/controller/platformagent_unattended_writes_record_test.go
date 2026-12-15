@@ -17,12 +17,15 @@ limitations under the License.
 package controller
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
@@ -81,7 +84,7 @@ func TestTheRuleOfOnePassOfTheUnattendedWritesRecord(t *testing.T) {
 	old, arrived := unattendedEntry("old", proposal), unattendedEntry("arrived", proposal)
 	inForce := recordTestInForce()
 	versions := func(read unattendedWritesPolicyRead, items ...agentv1alpha1.UnattendedWriteEntryStatus) *agentv1alpha1.UnattendedWritesStatus {
-		return &agentv1alpha1.UnattendedWritesStatus{Policy: &read.policy, Binding: &read.binding, Entries: items}
+		return &agentv1alpha1.UnattendedWritesStatus{Policy: &read.policy, Binding: &read.binding, Settled: true, Entries: items}
 	}
 	item := func(entry agentv1alpha1.AgentScheduleUnattendedWrite, mark agentv1alpha1.UnattendedWriteMark) agentv1alpha1.UnattendedWriteEntryStatus {
 		return agentv1alpha1.UnattendedWriteEntryStatus{Digest: unattendedWriteDigest(entry), Mark: mark}
@@ -149,7 +152,7 @@ func TestTheRuleOfOnePassOfTheUnattendedWritesRecord(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			entries := []agentv1alpha1.AgentScheduleUnattendedWrite{old, arrived}
-			record, use, unused := nextUnattendedWritesRecord(tc.stored, entries, tc.read)
+			record, use, unused := nextUnattendedWritesRecord(tc.stored, entries, tc.read, false)
 			marks := recordTestMarks(t, record, entries)
 			if marks[old.Name] != tc.wantOld || marks[arrived.Name] != tc.wantArrived {
 				t.Errorf("marks = %v, want %s for the stored entry and %s for the new one", marks, tc.wantOld, tc.wantArrived)
@@ -203,17 +206,17 @@ func TestAnUncheckedEntryIsNotUsedUntilItIsRemovedAndSetAgain(t *testing.T) {
 	var record *agentv1alpha1.UnattendedWritesStatus
 	var use []agentv1alpha1.AgentScheduleUnattendedWrite
 	for i, read := range []unattendedWritesPolicyRead{notInForce, inForce, inForce, changed, changed, notInForce, inForce, inForce} {
-		record, use, _ = nextUnattendedWritesRecord(record, list, read)
+		record, use, _ = nextUnattendedWritesRecord(record, list, read, true)
 		if len(use) != 0 || recordTestMarks(t, record, list)[entry.Name] != recordUnchecked {
 			t.Fatalf("pass %d: the entry is used (%v) or its mark is %v, want unchecked and not used", i, recordTestNames(use), record.Entries)
 		}
 	}
 	// Step 5: the entry is removed, and its item with it.
-	record, use, unused := nextUnattendedWritesRecord(record, nil, inForce)
+	record, use, unused := nextUnattendedWritesRecord(record, nil, inForce, true)
 	if len(record.Entries) != 0 || len(use) != 0 || len(unused) != 0 {
 		t.Fatalf("after the removal: record = %+v, use = %v, unused = %v, want no item and nothing to say", record.Entries, use, unused)
 	}
-	record, use, unused = nextUnattendedWritesRecord(record, list, inForce)
+	record, use, unused = nextUnattendedWritesRecord(record, list, inForce, true)
 	if got := recordTestNames(use); !slices.Equal(got, []string{entry.Name}) || len(unused) != 0 || recordTestMarks(t, record, list)[entry.Name] != recordChecked {
 		t.Errorf("set again: use = %v, unused = %v, record = %+v, want the entry checked and used", got, unused, record.Entries)
 	}
@@ -225,13 +228,13 @@ func TestTheRecordDropsTheItemOfAnEntryThatIsGone(t *testing.T) {
 	proposal := agentv1alpha1.AgentScheduleWriteFamilyProposal
 	stays, goes := unattendedEntry("stays"), unattendedEntry("goes", proposal)
 	inForce := recordTestInForce()
-	stored := &agentv1alpha1.UnattendedWritesStatus{Policy: &inForce.policy, Binding: &inForce.binding, Entries: []agentv1alpha1.UnattendedWriteEntryStatus{
+	stored := &agentv1alpha1.UnattendedWritesStatus{Policy: &inForce.policy, Binding: &inForce.binding, Settled: true, Entries: []agentv1alpha1.UnattendedWriteEntryStatus{
 		{Digest: unattendedWriteDigest(stays), Mark: recordUnchecked},
 		{Digest: unattendedWriteDigest(goes), Mark: recordChecked},
 	}}
 	// stays gets a family: its digest changes, so it is a new entry.
 	changed := unattendedEntry("stays", proposal)
-	record, use, unused := nextUnattendedWritesRecord(stored, []agentv1alpha1.AgentScheduleUnattendedWrite{changed}, inForce)
+	record, use, unused := nextUnattendedWritesRecord(stored, []agentv1alpha1.AgentScheduleUnattendedWrite{changed}, inForce, true)
 	want := []agentv1alpha1.UnattendedWriteEntryStatus{{Digest: unattendedWriteDigest(changed), Mark: recordChecked}}
 	if !slices.Equal(record.Entries, want) {
 		t.Errorf("the record's items = %+v, want only the changed entry, checked: %+v", record.Entries, want)
@@ -241,25 +244,84 @@ func TestTheRecordDropsTheItemOfAnEntryThatIsGone(t *testing.T) {
 	}
 }
 
-// The record holds at most unattendedWritesRecordMaxEntries items: an entry
-// past that is not in the record and is not used.
-func TestTheRecordHoldsAtMostTheLimitOfItems(t *testing.T) {
+// The record holds at most unattendedWritesRecordMaxEntries items. A list
+// with more entries is never covered: no entry of it is checked, also in an
+// interval that is covered for a shorter list. When the list gets shorter,
+// the entry that the record had no item for is not used: it is not new.
+func TestAListAboveTheLimitGivesNoCheckedEntry(t *testing.T) {
 	var list []agentv1alpha1.AgentScheduleUnattendedWrite
 	for i := range unattendedWritesRecordMaxEntries + 1 {
 		list = append(list, unattendedEntry(fmt.Sprintf("schedule-%d", i)))
 	}
 	inForce := recordTestInForce()
-	covered := &agentv1alpha1.UnattendedWritesStatus{Policy: &inForce.policy, Binding: &inForce.binding}
-	record, use, unused := nextUnattendedWritesRecord(covered, list, inForce)
-	if len(record.Entries) != unattendedWritesRecordMaxEntries || len(use) != unattendedWritesRecordMaxEntries {
-		t.Errorf("the record has %d items and %d entries are used, want %d of each", len(record.Entries), len(use), unattendedWritesRecordMaxEntries)
+	// The interval is covered, and one entry is checked from before.
+	covered := &agentv1alpha1.UnattendedWritesStatus{Policy: &inForce.policy, Binding: &inForce.binding, Settled: true, Entries: []agentv1alpha1.UnattendedWriteEntryStatus{
+		{Digest: unattendedWriteDigest(list[1]), Mark: recordChecked},
+	}}
+	record, use, unused := nextUnattendedWritesRecord(covered, list, inForce, true)
+	if len(use) != 0 {
+		t.Errorf("a list above the limit: %d entries are used, want none", len(use))
 	}
-	last := list[unattendedWritesRecordMaxEntries].Name
-	if want := []unattendedWriteUnused{{name: last, why: unattendedWriteUnusedPastTheLimit}}; !slices.Equal(unused, want) {
-		t.Errorf("unused = %+v, want %+v", unused, want)
+	if len(unused) != len(list) || slices.ContainsFunc(unused, func(entry unattendedWriteUnused) bool { return entry.why != unattendedWriteUnusedPastTheLimit }) {
+		t.Errorf("a list above the limit: unused = %+v, want each of the %d entries, past the limit", unused, len(list))
+	}
+	if len(record.Entries) != unattendedWritesRecordMaxEntries ||
+		slices.ContainsFunc(record.Entries, func(item agentv1alpha1.UnattendedWriteEntryStatus) bool { return item.Mark != recordUnchecked }) {
+		t.Errorf("a list above the limit: the record's items = %+v, want the first %d entries, each unchecked", record.Entries, unattendedWritesRecordMaxEntries)
+	}
+	if record.Policy != nil || record.Binding != nil {
+		t.Errorf("a list above the limit: the record holds a version (%+v, %+v), want none: the next pass must not be covered", record.Policy, record.Binding)
+	}
+
+	// The first entry is removed: the entry that was past the limit is now
+	// below it, and the record has no item for it.
+	shorter := list[1:]
+	moved := shorter[len(shorter)-1]
+	record, use, unused = nextUnattendedWritesRecord(record, shorter, inForce, true)
+	if len(use) != 0 {
+		t.Errorf("the list at the limit again: the entries %v are used, want none", recordTestNames(use))
+	}
+	if marks := recordTestMarks(t, record, shorter); marks[moved.Name] != recordUnchecked || marks[list[1].Name] != recordUnchecked {
+		t.Errorf("the list at the limit again: the entry that moved below the limit has the mark %q and the one that was checked has %q, want unchecked for both", marks[moved.Name], marks[list[1].Name])
+	}
+	if len(unused) != len(shorter) || record.Policy == nil || record.Binding == nil {
+		t.Errorf("the list at the limit again: %d entries are named and the record's versions are %+v and %+v, want each of the %d entries named and the two versions", len(unused), record.Policy, record.Binding, len(shorter))
+	}
+	// The same at each later pass, until the entry is removed and set again.
+	record, use, _ = nextUnattendedWritesRecord(record, shorter, inForce, true)
+	if len(use) != 0 {
+		t.Errorf("the next pass: the entries %v are used, want none", recordTestNames(use))
+	}
+	record, _, _ = nextUnattendedWritesRecord(record, shorter[:len(shorter)-1], inForce, true)
+	if _, use, _ = nextUnattendedWritesRecord(record, shorter, inForce, true); !slices.Equal(recordTestNames(use), []string{moved.Name}) {
+		t.Errorf("the entry removed and set again: use = %v, want only %s", recordTestNames(use), moved.Name)
 	}
 	if unattendedWritesRecordMaxEntries != unattendedListMaxEntries {
 		t.Errorf("the record's limit is %d, want the list's limit %d", unattendedWritesRecordMaxEntries, unattendedListMaxEntries)
+	}
+}
+
+// unattendedWritesShippedSpecsDigest is the SHA-256 of the JSON of the spec of
+// the policy and of the binding in the shipped file.
+const unattendedWritesShippedSpecsDigest = "f33751bb80ea706466aa1cca726138c22aff9b847b4c451ec147d4b0e1d6c4b0"
+
+// The spec of the shipped policy and of its binding is pinned: a change of it
+// gives the two objects another version on each install.
+func TestTheShippedSpecsOfThePolicyAndOfItsBindingArePinned(t *testing.T) {
+	specs, err := shippedUnattendedWritesSpecs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The JSON of a map has its keys in order, so it is the same for the same specs.
+	raw, err := json.Marshal(specs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(raw)
+	if got := hex.EncodeToString(sum[:]); got != unattendedWritesShippedSpecsDigest {
+		t.Errorf("the spec of the policy file changed (digest %s, pinned %s). A change of the spec of the policy file makes each entry of each install unchecked at the upgrade. "+
+			"Add the upgrade note (a file below docs/upgrade-pending that tells the user to remove each entry and set it again), then change the digest here",
+			got, unattendedWritesShippedSpecsDigest)
 	}
 }
 
@@ -351,7 +413,7 @@ func TestAFailedReadKeepsTheRecordAndUsesNoEntry(t *testing.T) {
 	proposal := agentv1alpha1.AgentScheduleWriteFamilyProposal
 	checked, arrived := unattendedEntry("checked", proposal), unattendedEntry("arrived", proposal)
 	inForce := recordTestInForce()
-	stored := &agentv1alpha1.UnattendedWritesStatus{Policy: &inForce.policy, Binding: &inForce.binding, Entries: []agentv1alpha1.UnattendedWriteEntryStatus{
+	stored := &agentv1alpha1.UnattendedWritesStatus{Policy: &inForce.policy, Binding: &inForce.binding, Settled: true, Entries: []agentv1alpha1.UnattendedWriteEntryStatus{
 		{Digest: unattendedWriteDigest(checked), Mark: recordChecked},
 	}}
 	before := stored.DeepCopy()
@@ -360,7 +422,7 @@ func TestAFailedReadKeepsTheRecordAndUsesNoEntry(t *testing.T) {
 	if failed.inForce() {
 		t.Fatalf("a failed read counts as in force")
 	}
-	record, use, unused := nextUnattendedWritesRecord(stored, list, failed)
+	record, use, unused := nextUnattendedWritesRecord(stored, list, failed, false)
 	if record != stored || !reflect.DeepEqual(stored, before) {
 		t.Errorf("the record after a failed read = %+v, want the stored one as it was: %+v", record, before)
 	}
@@ -368,12 +430,12 @@ func TestAFailedReadKeepsTheRecordAndUsesNoEntry(t *testing.T) {
 	if len(use) != 0 || !slices.Equal(unused, want) {
 		t.Errorf("use = %v, unused = %+v, want no entry used and %+v", recordTestNames(use), unused, want)
 	}
-	if record, _, _ := nextUnattendedWritesRecord(nil, list, failed); record != nil {
+	if record, _, _ := nextUnattendedWritesRecord(nil, list, failed, false); record != nil {
 		t.Errorf("a failed read with no record gives the record %+v, want none", record)
 	}
 	// The next pass, with the policy unchanged: the checked entry is used
 	// again, and the entry that arrived in between is new in a covered interval.
-	record, use, unused = nextUnattendedWritesRecord(record, list, inForce)
+	record, use, unused = nextUnattendedWritesRecord(record, list, inForce, false)
 	if got := recordTestNames(use); !slices.Equal(got, []string{"checked", "arrived"}) || len(unused) != 0 {
 		t.Errorf("after the failed read: use = %v, unused = %+v, want the two entries used", got, unused)
 	}
@@ -383,7 +445,7 @@ func TestAFailedReadKeepsTheRecordAndUsesNoEntry(t *testing.T) {
 	// The next pass, with the policy changed in between: each mark is unchecked.
 	changed := inForce
 	changed.policy.Generation++
-	record, use, _ = nextUnattendedWritesRecord(stored, list, changed)
+	record, use, _ = nextUnattendedWritesRecord(stored, list, changed, false)
 	if marks := recordTestMarks(t, record, list); len(use) != 0 || marks["checked"] != recordUnchecked || marks["arrived"] != recordUnchecked {
 		t.Errorf("after the failed read and a changed policy: use = %v, marks = %v, want no entry used and the two unchecked", recordTestNames(use), marks)
 	}
@@ -392,16 +454,16 @@ func TestAFailedReadKeepsTheRecordAndUsesNoEntry(t *testing.T) {
 // No record is the same as an empty record, so a pass with no entry and no
 // policy writes nothing.
 func TestNoRecordEqualsAnEmptyRecord(t *testing.T) {
-	record, _, _ := nextUnattendedWritesRecord(nil, nil, unattendedWritesPolicyRead{notInForce: recordTestNotInForce})
+	record, _, _ := nextUnattendedWritesRecord(nil, nil, unattendedWritesPolicyRead{notInForce: recordTestNotInForce}, false)
 	if !unattendedWritesRecordsEqual(nil, record) {
 		t.Errorf("no entry and not in force: the new record %+v differs from no record", record)
 	}
 	inForce := recordTestInForce()
-	record, _, _ = nextUnattendedWritesRecord(nil, nil, inForce)
+	record, _, _ = nextUnattendedWritesRecord(nil, nil, inForce, false)
 	if unattendedWritesRecordsEqual(nil, record) {
 		t.Errorf("no entry and in force: the new record equals no record, want the two versions in it")
 	}
-	again, _, _ := nextUnattendedWritesRecord(record, nil, inForce)
+	again, _, _ := nextUnattendedWritesRecord(record, nil, inForce, false)
 	if !unattendedWritesRecordsEqual(record, again) {
 		t.Errorf("a second pass with nothing changed gives another record: %+v, then %+v", record, again)
 	}
@@ -420,14 +482,28 @@ func TestTheTextNamesEachEntryThatIsNotUsed(t *testing.T) {
 		{name: "last", why: unattendedWriteUnusedPastTheLimit},
 	}, recordTestNotInForce)
 	for _, want := range []string{
-		"before: " + unattendedWritesUnusedBeforeInForceText,
-		"changed: " + unattendedWritesUnusedPolicyChangedText,
+		// The two reasons with one text name their entries together.
+		"changed, before: " + unattendedWritesUnusedNotSeenText,
 		"absent: " + recordTestNotInForce,
-		"last: " + unattendedWritesUnusedPastTheLimitText,
-		"remove it, wait until this condition does not name it, and set it again",
+		fmt.Sprintf("last: the list has more than %d entries", unattendedWritesRecordMaxEntries),
+		fmt.Sprintf("removed and set again after the list has at most %d entries", unattendedWritesRecordMaxEntries),
+		"remove it, wait until this condition does not name it and status.unattendedWrites.settled is true, and set it again",
 	} {
 		if !strings.Contains(message, want) {
 			t.Errorf("the text does not hold %q: %s", want, message)
+		}
+	}
+	// An entry that a change of the policy unchecks at this pass, and the same
+	// entry at the next pass, which sees it only as unchecked, get one text:
+	// the text of the first pass is not always stored.
+	atTheChange := unattendedWritesUnusedMessage([]unattendedWriteUnused{{name: "only", why: unattendedWriteUnusedPolicyChanged}}, "")
+	atTheNextPass := unattendedWritesUnusedMessage([]unattendedWriteUnused{{name: "only", why: unattendedWriteUnusedBeforeInForce}}, "")
+	if atTheChange != atTheNextPass {
+		t.Errorf("two texts for an entry that a version change unchecked: %q at the pass of the change, %q at the next pass", atTheChange, atTheNextPass)
+	}
+	for _, cause := range []string{"the entry is older", "the policy or its binding changed since", "the entry was set before status.unattendedWrites.settled was true"} {
+		if !strings.Contains(atTheNextPass, cause) {
+			t.Errorf("the text does not name the cause %q: %s", cause, atTheNextPass)
 		}
 	}
 	for _, why := range unattendedWriteUnusedReasons {
@@ -544,5 +620,127 @@ func TestTheOperatorEmbedsTheShippedPolicyFile(t *testing.T) {
 		if len(d.path) == 0 || d.path[len(d.path)-1] == admissionSpecEachItem || d.value == "" {
 			t.Errorf("the default %+v names no field or no value", d)
 		}
+	}
+}
+
+// The record is settled when the stored record holds the versions of the
+// read and is settled, or this process read those versions for the settle
+// time. Other versions, no version and "not in force" clear the flag. A new
+// entry is checked only when the stored record is settled: the flag that the
+// pass writes does not count for that pass.
+func TestTheRecordIsSettledAndANewEntryIsCheckedOnlyAfterIt(t *testing.T) {
+	entry := unattendedEntry("first", agentv1alpha1.AgentScheduleWriteFamilyProposal)
+	list := []agentv1alpha1.AgentScheduleUnattendedWrite{entry}
+	inForce := recordTestInForce()
+	changed := inForce
+	changed.binding.Generation++
+	notInForce := unattendedWritesPolicyRead{notInForce: recordTestNotInForce}
+	stored := func(settled bool) *agentv1alpha1.UnattendedWritesStatus {
+		return &agentv1alpha1.UnattendedWritesStatus{Policy: &inForce.policy, Binding: &inForce.binding, Settled: settled}
+	}
+	for _, tc := range []struct {
+		name         string
+		stored       *agentv1alpha1.UnattendedWritesStatus
+		read         unattendedWritesPolicyRead
+		sawForSettle bool
+		wantSettled  bool
+		wantMark     agentv1alpha1.UnattendedWriteMark
+		wantWhy      unattendedWriteUnusedReason
+	}{
+		{name: "not settled, and not seen for the settle time: the flag stays off",
+			stored: stored(false), read: inForce, wantMark: recordUnchecked, wantWhy: unattendedWriteUnusedBeforeSettled},
+		{name: "not settled, and seen for the settle time: the flag is set, and the new entry of this pass is unchecked",
+			stored: stored(false), read: inForce, sawForSettle: true, wantSettled: true, wantMark: recordUnchecked, wantWhy: unattendedWriteUnusedBeforeSettled},
+		{name: "settled: the flag is kept, also by a process that did not see the versions for the settle time, and a new entry is checked",
+			stored: stored(true), read: inForce, wantSettled: true, wantMark: recordChecked},
+		{name: "settled, and another version: the flag is cleared",
+			stored: stored(true), read: changed, sawForSettle: true, wantMark: recordUnchecked, wantWhy: unattendedWriteUnusedPolicyChanged},
+		{name: "settled, and not in force: the flag is cleared",
+			stored: stored(true), read: notInForce, sawForSettle: true, wantMark: recordUnchecked, wantWhy: unattendedWriteUnusedNotInForce},
+		{name: "no record: the flag is off, also when the process saw the versions for the settle time",
+			stored: nil, read: inForce, sawForSettle: true, wantMark: recordUnchecked, wantWhy: unattendedWriteUnusedBeforeInForce},
+	} {
+		record, use, unused := nextUnattendedWritesRecord(tc.stored, list, tc.read, tc.sawForSettle)
+		if record.Settled != tc.wantSettled {
+			t.Errorf("%s: settled = %v, want %v", tc.name, record.Settled, tc.wantSettled)
+		}
+		if mark := recordTestMarks(t, record, list)[entry.Name]; mark != tc.wantMark || (len(use) == 1) != (tc.wantMark == recordChecked) {
+			t.Errorf("%s: the new entry has the mark %q and %d entries are used, want %q", tc.name, mark, len(use), tc.wantMark)
+		}
+		var wantUnused []unattendedWriteUnused
+		if tc.wantWhy != "" {
+			wantUnused = []unattendedWriteUnused{{name: entry.Name, why: tc.wantWhy}}
+		}
+		if !slices.Equal(unused, wantUnused) {
+			t.Errorf("%s: unused = %+v, want %+v", tc.name, unused, wantUnused)
+		}
+	}
+
+	// A known digest keeps its mark with a record that is not settled.
+	known := stored(false)
+	known.Entries = []agentv1alpha1.UnattendedWriteEntryStatus{{Digest: unattendedWriteDigest(entry), Mark: recordChecked}}
+	if _, use, unused := nextUnattendedWritesRecord(known, list, inForce, false); len(use) != 1 || len(unused) != 0 {
+		t.Errorf("a checked entry with a record that is not settled: use = %v, unused = %+v, want the entry used", recordTestNames(use), unused)
+	}
+	// The text of the new reason says when to set an entry.
+	text := unattendedWritesUnusedMessage([]unattendedWriteUnused{{name: entry.Name, why: unattendedWriteUnusedBeforeSettled}}, "")
+	for _, want := range []string{entry.Name + ": each one was set before status.unattendedWrites.settled was true; set an entry after it is true", "status.unattendedWrites.settled is true, and set it again"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("the text does not hold %q: %s", want, text)
+		}
+	}
+}
+
+// unattendedTestClock is a clock that a test moves. It stands for the clock
+// of one operator process.
+type unattendedTestClock struct {
+	now time.Time
+}
+
+// unattendedTestClockOf gives r, which stands for one operator process, a
+// clock of its own that starts at start.
+func unattendedTestClockOf(r *PlatformAgentReconciler, start time.Time) *unattendedTestClock {
+	clock := &unattendedTestClock{now: start}
+	r.unattendedWritesProcess().now = func() time.Time { return clock.now }
+	return clock
+}
+
+// pastTheSettleTime moves the clock by more than the settle time.
+func (c *unattendedTestClock) pastTheSettleTime() {
+	c.now = c.now.Add(unattendedWritesSettle + unattendedWritesSettleMargin)
+}
+
+// The memory of one process: the first sight of a pair of versions starts the
+// time, the same versions keep it, another pair starts it again, a read that
+// is not in force clears it, and a failed read leaves it as it is.
+func TestAProcessRemembersSinceWhenItSawTheVersions(t *testing.T) {
+	clock := &unattendedTestClock{now: time.Unix(1000, 0)}
+	process := &unattendedWritesProcess{now: func() time.Time { return clock.now }}
+	inForce := recordTestInForce()
+	changed := inForce
+	changed.policy.UID = "another-policy-uid"
+	first := clock.now
+	if since, ok := process.sawSince(inForce); !ok || !since.Equal(first) {
+		t.Errorf("the first sight: since %v, ok %v, want %v", since, ok, first)
+	}
+	clock.pastTheSettleTime()
+	if since, ok := process.sawSince(inForce); !ok || !since.Equal(first) {
+		t.Errorf("the same versions later: since %v, ok %v, want the first sight %v", since, ok, first)
+	}
+	if since, ok := process.sawSince(unattendedWritesPolicyRead{failed: "the read failed"}); ok || !since.IsZero() {
+		t.Errorf("a failed read: since %v, ok %v, want no time", since, ok)
+	}
+	if since, ok := process.sawSince(inForce); !ok || !since.Equal(first) {
+		t.Errorf("after a failed read: since %v, ok %v, want the first sight %v", since, ok, first)
+	}
+	if since, ok := process.sawSince(changed); !ok || !since.Equal(clock.now) {
+		t.Errorf("another pair of versions: since %v, ok %v, want the time of this read %v", since, ok, clock.now)
+	}
+	if _, ok := process.sawSince(unattendedWritesPolicyRead{notInForce: recordTestNotInForce}); ok {
+		t.Errorf("a read that is not in force gives a time")
+	}
+	clock.pastTheSettleTime()
+	if since, ok := process.sawSince(changed); !ok || !since.Equal(clock.now) {
+		t.Errorf("in force again: since %v, ok %v, want the time of this read %v: the read that was not in force cleared the memory", since, ok, clock.now)
 	}
 }

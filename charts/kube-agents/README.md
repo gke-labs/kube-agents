@@ -1707,7 +1707,8 @@ create or update of a `PlatformAgent` that adds or changes an entry of
 name, and any change of that list by the web console's ServiceAccount. The
 operator uses an entry of the list only when it saw the entry arrive while this
 policy and its binding were in the cluster as they ship. After a change of the
-policy or of its binding, set each entry again.
+policy or of its binding, the operator uses no entry until each one is removed
+and set again.
 
 Another, `kube-agents-web-console-cr`, is generated from
 `k8s-operator/config/admission/web-console-cr-policy.yaml` and renders where the

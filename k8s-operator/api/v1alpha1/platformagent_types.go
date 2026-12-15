@@ -196,9 +196,9 @@ type PlatformAgentSchedulesSpec struct {
 	// only when it saw the entry arrive while the admission policy that holds
 	// setBy (kube-agents-unattended-writes) and its binding were in the
 	// cluster with the spec that the operator ships. It keeps a record of
-	// each entry in status.unattendedWrites. An entry that it does not use is
-	// named on the BuiltinSchedules condition, and stays unused until it is
-	// removed and set again.
+	// each entry in status.unattendedWrites. An entry whose mark there is
+	// unchecked is named on the BuiltinSchedules condition, and stays unused
+	// until it is removed and set again.
 	// +listType=map
 	// +listMapKey=name
 	// +kubebuilder:validation:MaxItems=64
@@ -262,15 +262,22 @@ type UnattendedWritesStatus struct {
 	// Policy is the version of the ValidatingAdmissionPolicy
 	// kube-agents-unattended-writes that the operator read at the pass that
 	// wrote this record. It is empty when the policy or its binding was not
-	// in force at that pass.
+	// in force at that pass, and when the list had more entries than this
+	// record holds.
 	// +optional
 	Policy *UnattendedWritesObjectVersion `json:"policy,omitempty"`
 	// Binding is the version of the ValidatingAdmissionPolicyBinding
 	// kube-agents-unattended-writes, as policy is for the policy.
 	// +optional
 	Binding *UnattendedWritesObjectVersion `json:"binding,omitempty"`
+	// Settled is true when the operator read the policy and its binding in
+	// the versions of this record for at least one minute. The operator gives
+	// the mark checked to a new entry only when the stored record is settled.
+	// +optional
+	Settled bool `json:"settled,omitempty"`
 	// Entries has one item for each entry of spec.schedules.unattendedWrites
-	// at that pass, also for an entry that the operator does not use.
+	// at that pass, also for an entry that the operator does not use. It
+	// holds at most the first 64 entries of the list.
 	// +listType=atomic
 	// +kubebuilder:validation:MaxItems=64
 	// +optional
@@ -296,10 +303,11 @@ type UnattendedWriteEntryStatus struct {
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=128
 	Digest string `json:"digest"`
-	// Mark is checked for an entry that the operator uses, and unchecked for
-	// an entry that it does not use. To use an unchecked entry, remove it,
-	// wait until the BuiltinSchedules condition does not name it, and set it
-	// again.
+	// Mark is checked for an entry that the operator saw arrive while the
+	// policy and its binding were in force, and unchecked for each other
+	// entry. The operator uses only a checked entry. To use an unchecked
+	// entry, remove it, wait until the BuiltinSchedules condition does not
+	// name it and settled is true, and set it again.
 	Mark UnattendedWriteMark `json:"mark"`
 }
 

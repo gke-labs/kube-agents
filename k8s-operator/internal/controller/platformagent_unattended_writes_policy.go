@@ -63,6 +63,8 @@ const (
 	// unattendedWritesShippedFileFormat: the operator cannot read its own copy
 	// of the file. It counts as a failed read.
 	unattendedWritesShippedFileFormat = "the operator can't read its own copy of the policy file: %v"
+	// unattendedWritesShippedNoSpecFormat: that copy has no spec of a kind.
+	unattendedWritesShippedNoSpecFormat = "the file has no spec of a %s"
 )
 
 // admissionSpecDefault is a value that the API server stores for a field that
@@ -127,7 +129,7 @@ var shippedUnattendedWritesSpecs = sync.OnceValues(func() (map[string]map[string
 	}
 	for _, kind := range []string{unattendedWritesPolicyKind, unattendedWritesBindingKind} {
 		if specs[kind] == nil {
-			return nil, fmt.Errorf("the file has no spec of a %s", kind)
+			return nil, fmt.Errorf(unattendedWritesShippedNoSpecFormat, kind)
 		}
 	}
 	return specs, nil

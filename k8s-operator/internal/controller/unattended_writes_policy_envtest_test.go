@@ -43,8 +43,8 @@ import (
 // The unattended writes admission policy
 // (config/admission/unattended-writes-policy.yaml) in a real API server: who
 // may set an entry of spec.schedules.unattendedWrites, what the web console
-// may do to the list, and the operator's use of the list only while the
-// policy and its binding are in the cluster.
+// may do to the list, and that the operator takes each copy out of
+// spec.writes while the policy or its binding is not in the cluster.
 
 const (
 	unattendedPolicyAgent = "platform-agent"
@@ -480,11 +480,24 @@ func TestTheOperatorUsesTheListOnlyWhileThePolicyIsInTheCluster(t *testing.T) {
 		return pass()
 	}
 	want := []agentv1alpha1.AgentScheduleWriteFamily{proposal}
+	// settle moves the operator's clock past the settle time and runs a pass:
+	// the stored record is settled after it.
+	clock := unattendedTestClockOf(r, time.Unix(1000, 0))
+	settle := func() {
+		t.Helper()
+		clock.pastTheSettleTime()
+		pass()
+		if record := g.stored(t, unattendedPolicyAgent).Status.UnattendedWrites; record == nil || !record.Settled {
+			t.Fatalf("after the settle time and a pass the record = %+v, want it settled", record)
+		}
+	}
 
-	// The operator sees the policy and its binding, and then the entry arrives.
+	// The operator sees the policy and its binding for the settle time, and
+	// then the entry arrives.
 	if cond := pass(); cond != nil {
 		t.Errorf("the policy and its binding are there, no entry: condition = %+v, want none", cond)
 	}
+	settle()
 	if cond := set(first); cond != nil {
 		t.Errorf("the policy and its binding are there: condition = %+v, want none", cond)
 	}
@@ -546,6 +559,7 @@ func TestTheOperatorUsesTheListOnlyWhileThePolicyIsInTheCluster(t *testing.T) {
 		if cond := set(others...); (cond == nil) != (len(others) == 0) || (cond != nil && strings.Contains(cond.Message, unattendedPolicyRowFirst)) {
 			t.Errorf("with the %s back and the entry removed: condition = %+v, want it to name only the other entries: %v", gone.kind, cond, others)
 		}
+		settle()
 		if cond := set(append(slices.Clone(others), first)...); (cond == nil) != (len(others) == 0) || (cond != nil && strings.Contains(cond.Message, unattendedPolicyRowFirst)) {
 			t.Errorf("with the %s back and the entry set again: condition = %+v, want it to name only the other entries: %v", gone.kind, cond, others)
 		}

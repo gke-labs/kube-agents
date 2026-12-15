@@ -26,6 +26,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -187,6 +188,30 @@ func TestNoShippedRowTakesAWriteFamily(t *testing.T) {
 	}
 }
 
+// unattendedSettledRecord gives the rig's operator a test clock and brings
+// the stored record to settled: one pass that stores the versions of the
+// policy and of its binding and asks for a pass after the settle time, then
+// the clock moves past the settle time, and one more pass. The rig's
+// PlatformAgent has no entry at this time.
+func unattendedSettledRecord(t *testing.T, g *builtinRig) *unattendedTestClock {
+	t.Helper()
+	clock := unattendedTestClockOf(g.r, time.Unix(1000, 0))
+	if cond, requeue := g.pass(t); cond != nil || requeue != unattendedWritesSettle+unattendedWritesSettleMargin {
+		t.Fatalf("the first pass, no entry: condition = %+v, requeue = %v, want no condition and a pass again in %v", cond, requeue, unattendedWritesSettle+unattendedWritesSettleMargin)
+	}
+	if record := unattendedStoredRecord(t, g); record == nil || record.Policy == nil || record.Settled {
+		t.Fatalf("the first pass: the record = %+v, want the versions, not settled", record)
+	}
+	clock.pastTheSettleTime()
+	if cond, requeue := g.pass(t); cond != nil || requeue != 0 {
+		t.Fatalf("the pass after the settle time: condition = %+v, requeue = %v, want none", cond, requeue)
+	}
+	if record := unattendedStoredRecord(t, g); record == nil || !record.Settled {
+		t.Fatalf("the pass after the settle time: the record = %+v, want it settled", record)
+	}
+	return clock
+}
+
 // unattendedWritesOf is spec.writes of the rig's schedule name. The list sets
 // no spec.suspend.
 func unattendedWritesOf(t *testing.T, g *builtinRig, name string) []agentv1alpha1.AgentScheduleWriteFamily {
@@ -212,10 +237,9 @@ func TestAnEntryIsInUseOnlyWhenItArrivedWhileThePolicyAndItsBindingAreThere(t *t
 	g := newBuiltinRig(t, unattendedTestAgent(), unattendedTestRows(), policy, binding)
 	entry := unattendedEntry(unattendedRowCeiling, agentv1alpha1.AgentScheduleWriteFamilyProposal)
 
-	// The operator sees the policy and its binding first, then the entry.
-	if cond, requeue := g.pass(t); cond != nil || requeue != 0 {
-		t.Fatalf("both in the cluster, no entry: condition = %+v, requeue = %v, want none", cond, requeue)
-	}
+	// The operator sees the policy and its binding first, for the settle
+	// time, and then the entry.
+	clock := unattendedSettledRecord(t, g)
 	unattendedSetList(t, g, entry)
 	if cond, requeue := g.pass(t); cond != nil || requeue != 0 {
 		t.Fatalf("both in the cluster: condition = %+v, requeue = %v, want none", cond, requeue)
@@ -253,19 +277,23 @@ func TestAnEntryIsInUseOnlyWhenItArrivedWhileThePolicyAndItsBindingAreThere(t *t
 		}
 		cond, requeue = g.pass(t)
 		if cond == nil || cond.Reason != builtinSchedulesReasonUnattendedWriteNotHonoured ||
-			!strings.Contains(cond.Message, entry.Name+": "+unattendedWritesUnusedBeforeInForceText) || !strings.Contains(cond.Message, "set it again") {
+			!strings.Contains(cond.Message, entry.Name+": "+unattendedWritesUnusedNotSeenText) || !strings.Contains(cond.Message, "set it again") {
 			t.Errorf("with the %s back: condition = %+v, want the entry named as not used, with what to do", gone.kind, cond)
 		}
-		if requeue != 0 {
-			t.Errorf("with the %s back: requeue = %v, want none", gone.kind, requeue)
+		// The record has new versions and is not settled: the pass comes again
+		// after the settle time.
+		if requeue != unattendedWritesSettle+unattendedWritesSettleMargin {
+			t.Errorf("with the %s back: requeue = %v, want %v", gone.kind, requeue, unattendedWritesSettle+unattendedWritesSettleMargin)
 		}
 		if got := unattendedWritesOf(t, g, unattendedRowCeiling); len(got) != 0 {
 			t.Errorf("with the %s back: spec.writes = %v, want no copy: the entry was there before", gone.kind, got)
 		}
-		// Removed, one pass, and set again: the entry arrives with both there.
+		// Removed, a pass after the settle time, and set again: the entry
+		// arrives with both there and the record settled.
 		unattendedSetList(t, g)
-		if cond, _ := g.pass(t); cond != nil {
-			t.Errorf("with the %s back and the entry removed: condition = %+v, want none", gone.kind, cond)
+		clock.pastTheSettleTime()
+		if cond, requeue := g.pass(t); cond != nil || requeue != 0 || !unattendedStoredRecord(t, g).Settled {
+			t.Errorf("with the %s back and the entry removed: condition = %+v, requeue = %v, record = %+v, want no condition and a settled record", gone.kind, cond, requeue, unattendedStoredRecord(t, g))
 		}
 		unattendedSetList(t, g, entry)
 		if cond, _ := g.pass(t); cond != nil {
@@ -329,8 +357,11 @@ func TestEachPassReadsThePlatformAgentThenThePolicyThenItsBinding(t *testing.T) 
 	reads = nil
 	policy, binding := unattendedPolicyObjects(t)
 	g = newUnattendedRigWithPolicyRead(t, builtinTestAgent(), unattendedTestRows(), note, policy, binding)
-	if cond, requeue := g.pass(t); cond != nil || requeue != 0 {
-		t.Errorf("no entry: condition = %+v, requeue = %v, want none", cond, requeue)
+	unattendedTestClockOf(g.r, time.Unix(1000, 0))
+	// The record gets the two versions and is not settled: the pass comes
+	// again after the settle time, also with no entry.
+	if cond, requeue := g.pass(t); cond != nil || requeue != unattendedWritesSettle+unattendedWritesSettleMargin {
+		t.Errorf("no entry: condition = %+v, requeue = %v, want no condition and a pass again in %v", cond, requeue, unattendedWritesSettle+unattendedWritesSettleMargin)
 	}
 	if !slices.Equal(reads, want) {
 		t.Errorf("no entry: the reads are %v, want %v", reads, want)
@@ -375,7 +406,7 @@ func TestAReadOfThePolicyThatFailsMeansNoEntryIsUsedAtThatPass(t *testing.T) {
 			entry := unattendedEntry(unattendedRowCeiling, agentv1alpha1.AgentScheduleWriteFamilyProposal)
 			policy, binding := unattendedPolicyObjects(t)
 			g := newUnattendedRigWithPolicyRead(t, unattendedTestAgent(), unattendedTestRows(), read, policy, binding)
-			g.pass(t)
+			unattendedSettledRecord(t, g)
 			unattendedSetList(t, g, entry)
 			if cond, _ := g.pass(t); cond != nil {
 				t.Fatalf("%s, %s: before the failure: condition = %+v, want none", name, kind, cond)
@@ -454,7 +485,7 @@ func TestARecordThatIsNotStoredMeansNoEntryIsUsedAtThatPass(t *testing.T) {
 		}}).Build()
 	g := &builtinRig{c: c, agent: agent, rec: record.NewFakeRecorder(unattendedTestEventBuffer), r: &PlatformAgentReconciler{Client: c, Scheme: c.Scheme(),
 		BuiltinSchedules: func(*agentv1alpha1.PlatformAgent) []builtinSchedule { return unattendedTestRows() }}}
-	g.pass(t)
+	unattendedSettledRecord(t, g)
 	unattendedSetList(t, g, entry)
 	g.pass(t)
 	if got := unattendedWritesOf(t, g, unattendedRowCeiling); !slices.Equal(got, unattendedProposal()) {
@@ -496,6 +527,97 @@ func TestARecordThatIsNotStoredMeansNoEntryIsUsedAtThatPass(t *testing.T) {
 	}
 	if !reflect.DeepEqual(g.agent.Status.UnattendedWrites, after) {
 		t.Errorf("the reconcile's object holds %+v, want the stored record %+v", g.agent.Status.UnattendedWrites, after)
+	}
+}
+
+// The pass reads the PlatformAgent, the policy and its binding through the
+// operator's reader with no cache (a2aReader), not through the manager's
+// client, whose reads come from a cache. Here each read of one of the three
+// through the manager's client fails. The pass still sees the entry arrive
+// and uses it, and the manager's client gets no such read.
+func TestThePassReadsThroughTheReaderWithNoCache(t *testing.T) {
+	policy, binding := unattendedPolicyObjects(t)
+	agent := unattendedTestAgent()
+	rows := unattendedTestRows()
+	base := []client.Object{agent, policy, binding, &agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Name: rows[0].Spec.ProfileRef.Name, Namespace: agent.Namespace}}}
+	direct := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(base...).WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).Build()
+	var throughTheManager []string
+	manager := interceptor.NewClient(direct, interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+		kind := ""
+		switch object := obj.(type) {
+		case *agentv1alpha1.PlatformAgent:
+			kind = unattendedPlatformAgentKind
+		case *admissionregistrationv1.ValidatingAdmissionPolicy:
+			kind = unattendedWritesPolicyKind
+		case *admissionregistrationv1.ValidatingAdmissionPolicyBinding:
+			kind = unattendedWritesBindingKind
+		case *unstructured.Unstructured:
+			if slices.Contains(unattendedPolicyKinds, object.GetKind()) {
+				kind = object.GetKind()
+			}
+		}
+		if kind == "" {
+			return c.Get(ctx, key, obj, opts...)
+		}
+		throughTheManager = append(throughTheManager, kind)
+		return apierrors.NewServiceUnavailable("a read of the " + kind + " through the manager's client")
+	}})
+	g := &builtinRig{c: direct, agent: agent, rec: record.NewFakeRecorder(unattendedTestEventBuffer), r: &PlatformAgentReconciler{
+		Client: manager, APIReader: direct, Scheme: direct.Scheme(),
+		BuiltinSchedules: func(*agentv1alpha1.PlatformAgent) []builtinSchedule { return rows },
+	}}
+
+	unattendedSettledRecord(t, g)
+	unattendedSetList(t, g, unattendedEntry(unattendedRowCeiling, agentv1alpha1.AgentScheduleWriteFamilyProposal))
+	if cond, requeue := g.pass(t); cond != nil || requeue != 0 {
+		t.Errorf("the entry arrived: condition = %+v, requeue = %v, want none", cond, requeue)
+	}
+	if got := unattendedWritesOf(t, g, unattendedRowCeiling); !slices.Equal(got, unattendedProposal()) {
+		t.Errorf("the entry arrived: spec.writes = %v, want %v", got, unattendedProposal())
+	}
+	if len(throughTheManager) != 0 {
+		t.Errorf("the pass read %v through the manager's client, want each of these reads through the reader with no cache", throughTheManager)
+	}
+}
+
+// The stored record of a pass is the one of the pass's own read of the
+// PlatformAgent, not the one on the reconcile's object. Here the reconcile's
+// object carries an older record, in which the entry is checked, and the
+// stored record says unchecked: the entry is not used, and the pass writes no
+// record.
+func TestThePassTakesTheStoredRecordFromItsOwnRead(t *testing.T) {
+	policy, binding := unattendedPolicyObjects(t)
+	entry := unattendedEntry(unattendedRowCeiling, agentv1alpha1.AgentScheduleWriteFamilyProposal)
+	// The entry is there at the first pass, so the stored record marks it unchecked.
+	g := newBuiltinRig(t, unattendedTestAgent(entry), unattendedTestRows(), policy, binding)
+	g.pass(t)
+	stored := &agentv1alpha1.PlatformAgent{}
+	if err := g.c.Get(context.Background(), client.ObjectKeyFromObject(g.agent), stored); err != nil {
+		t.Fatal(err)
+	}
+	record := stored.Status.UnattendedWrites
+	if record == nil || len(record.Entries) != 1 || record.Entries[0].Mark != agentv1alpha1.UnattendedWriteMarkUnchecked || record.Policy == nil || record.Binding == nil {
+		t.Fatalf("the stored record = %+v, want the two versions and the entry unchecked; the fixture would not show the case", record)
+	}
+
+	older := stored.DeepCopy()
+	older.Status.UnattendedWrites.Entries[0].Mark = agentv1alpha1.UnattendedWriteMarkChecked
+	cond, _, err := g.r.reconcileBuiltinSchedules(context.Background(), older)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cond == nil || cond.Reason != builtinSchedulesReasonUnattendedWriteNotHonoured || !strings.Contains(cond.Message, entry.Name+": "+unattendedWritesUnusedNotSeenText) {
+		t.Errorf("condition = %+v, want %s naming the entry as not used", cond, builtinSchedulesReasonUnattendedWriteNotHonoured)
+	}
+	if got := unattendedWritesOf(t, g, unattendedRowCeiling); len(got) != 0 {
+		t.Errorf("spec.writes = %v, want none: the stored record marks the entry unchecked", got)
+	}
+	after := &agentv1alpha1.PlatformAgent{}
+	if err := g.c.Get(context.Background(), client.ObjectKeyFromObject(g.agent), after); err != nil {
+		t.Fatal(err)
+	}
+	if after.ResourceVersion != stored.ResourceVersion || !reflect.DeepEqual(after.Status.UnattendedWrites, record) {
+		t.Errorf("the pass wrote the PlatformAgent: the record %+v at resourceVersion %s, then %+v at %s", record, stored.ResourceVersion, after.Status.UnattendedWrites, after.ResourceVersion)
 	}
 }
 

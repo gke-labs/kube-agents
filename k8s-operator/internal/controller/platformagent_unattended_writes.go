@@ -64,6 +64,9 @@ const (
 	// and its binding in force: nothing watches the two, and Helm may apply
 	// them after the operator rolls.
 	unattendedWritesPolicyRetry = 2 * time.Minute
+	// unattendedWritesNotCopiedText ends the condition's text for the entries
+	// and the families that a row does not take.
+	unattendedWritesNotCopiedText = ". An entry or a family named here is not copied to the schedule's spec.writes"
 )
 
 // `get` on the unattended writes admission policy and its binding, by name:
@@ -118,11 +121,11 @@ func (p unattendedWriteProblems) message() string {
 	if len(parts) == 0 {
 		return unused
 	}
-	cut := strings.Join(parts, "; ") + ". An entry or a family named here is not copied to the schedule's spec.writes"
+	cut := strings.Join(parts, unattendedWritesPartSeparator) + unattendedWritesNotCopiedText
 	if unused == "" {
 		return cut
 	}
-	return cut + "; " + unused
+	return cut + unattendedWritesPartSeparator + unused
 }
 
 // onto adds the problems to the BuiltinSchedules condition of the pass (nil:

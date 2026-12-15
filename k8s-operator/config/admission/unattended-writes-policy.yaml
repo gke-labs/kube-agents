@@ -51,7 +51,7 @@
 # it (unattended_writes_policy.go in that folder) and takes the policy and its binding as in force
 # only while the spec of each one in the cluster is the spec of that file. A change of a spec in
 # this file makes each entry unused on each install at the upgrade: the upgrade note of that
-# release (docs/upgrade-pending) tells the user to set each entry again.
+# release (docs/upgrade-pending) tells the user to remove each entry and to set it again.
 #
 # The status subresource is a separate resource and is not matched.
 #

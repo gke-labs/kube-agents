@@ -7353,9 +7353,9 @@ spec:
                         only when it saw the entry arrive while the admission policy that holds
                         setBy (kube-agents-unattended-writes) and its binding were in the
                         cluster with the spec that the operator ships. It keeps a record of
-                        each entry in status.unattendedWrites. An entry that it does not use is
-                        named on the BuiltinSchedules condition, and stays unused until it is
-                        removed and set again.
+                        each entry in status.unattendedWrites. An entry whose mark there is
+                        unchecked is named on the BuiltinSchedules condition, and stays unused
+                        until it is removed and set again.
                       items:
                         description: |-
                           AgentScheduleUnattendedWrite opts one built-in AgentSchedule into write
@@ -8748,7 +8748,8 @@ spec:
                     entries:
                       description: |-
                         Entries has one item for each entry of spec.schedules.unattendedWrites
-                        at that pass, also for an entry that the operator does not use.
+                        at that pass, also for an entry that the operator does not use. It
+                        holds at most the first 64 entries of the list.
                       items:
                         description: |-
                           UnattendedWriteEntryStatus is the operator's record of one entry of
@@ -8764,10 +8765,11 @@ spec:
                             type: string
                           mark:
                             description: |-
-                              Mark is checked for an entry that the operator uses, and unchecked for
-                              an entry that it does not use. To use an unchecked entry, remove it,
-                              wait until the BuiltinSchedules condition does not name it, and set it
-                              again.
+                              Mark is checked for an entry that the operator saw arrive while the
+                              policy and its binding were in force, and unchecked for each other
+                              entry. The operator uses only a checked entry. To use an unchecked
+                              entry, remove it, wait until the BuiltinSchedules condition does not
+                              name it and settled is true, and set it again.
                             enum:
                               - checked
                               - unchecked
@@ -8784,7 +8786,8 @@ spec:
                         Policy is the version of the ValidatingAdmissionPolicy
                         kube-agents-unattended-writes that the operator read at the pass that
                         wrote this record. It is empty when the policy or its binding was not
-                        in force at that pass.
+                        in force at that pass, and when the list had more entries than this
+                        record holds.
                       properties:
                         generation:
                           description: Generation is the object's metadata.generation.
@@ -8798,6 +8801,12 @@ spec:
                         - generation
                         - uid
                       type: object
+                    settled:
+                      description: |-
+                        Settled is true when the operator read the policy and its binding in
+                        the versions of this record for at least one minute. The operator gives
+                        the mark checked to a new entry only when the stored record is settled.
+                      type: boolean
                   type: object
                 universeDomainSource:
                   description: |-

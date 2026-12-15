@@ -2351,11 +2351,13 @@ platformAgent:
   # BuiltinSchedules condition and copies nothing to the schedule. setBy is
   # the user name of the account that applies the entry (with Helm, the
   # account that runs Helm): the kube-agents-unattended-writes admission policy
-  # refuses a new or changed entry that names another account, and the
-  # operator uses the list only while that policy is in the cluster
-  # (admissionPolicy.enabled, Kubernetes 1.30 or later). An entry set here at
-  # a first install can be stored before the policy is enforced, with its
-  # setBy unchecked: read the list after the install.
+  # refuses a new or changed entry that names another account. The operator
+  # uses an entry only when it saw the entry arrive while that policy was in
+  # the cluster as it ships (admissionPolicy.enabled, Kubernetes 1.30 or
+  # later). An entry set here at a first install is in the list before the
+  # operator's first pass, so the operator does not use it: remove it, wait
+  # until the BuiltinSchedules condition does not name it and
+  # status.unattendedWrites.settled is true, and set it again.
   #
   #   schedules:
   #     unattendedWrites:

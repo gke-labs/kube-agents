@@ -230,11 +230,15 @@ func unattendedListSuspends(ctx context.Context, t *testing.T, c client.Client, 
 	mustCreate(ctx, t, c, unattendedListPlatformAgent(namespace, unattendedListAgent, true, schedules))
 	key := types.NamespacedName{Namespace: namespace, Name: unattendedListAgent}
 	r := unattendedListReconciler(c, scheme, rows)
+	clock := unattendedTestClockOf(r, time.Unix(1000, 0))
 
 	builtinPass(ctx, t, r, key)
 	if withList {
-		// The operator uses an entry only when it saw the entry arrive, so the
-		// list is set after the operator's first pass.
+		// The operator uses an entry only when it saw the entry arrive with a
+		// settled record, so the list is set after the operator's first pass
+		// and a pass after the settle time.
+		clock.pastTheSettleTime()
+		builtinPass(ctx, t, r, key)
 		stored := &agentv1alpha1.PlatformAgent{}
 		if err := c.Get(ctx, key, stored); err != nil {
 			t.Fatal(err)

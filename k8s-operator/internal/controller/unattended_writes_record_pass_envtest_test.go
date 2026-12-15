@@ -50,6 +50,10 @@ const (
 	// unattendedRecordReconciles is the most reconciles a test gives the whole
 	// reconcile to come to rest. It is a far backstop, not a measure.
 	unattendedRecordReconciles = 8
+	// unattendedNotSettledRequeue is the requeue of a pass that leaves a
+	// record with the two versions that is not settled, with the test clock:
+	// that clock does not move inside a pass.
+	unattendedNotSettledRequeue = unattendedWritesSettle + unattendedWritesSettleMargin
 )
 
 // unattendedSteppedClient is a client with a step before a Get and before a
@@ -118,8 +122,10 @@ type unattendedRecordRig struct {
 	*unattendedPolicyRig
 	// stepped is the client that the operator reads and writes through.
 	stepped *unattendedSteppedClient
-	r       *PlatformAgentReconciler
-	rows    []builtinSchedule
+	// clock is the clock of the operator.
+	clock *unattendedTestClock
+	r     *PlatformAgentReconciler
+	rows  []builtinSchedule
 }
 
 // newUnattendedRecordRig is the rig, with the shipped policy file applied
@@ -138,6 +144,7 @@ func newUnattendedRecordRig(t *testing.T, namespace string, policy bool) *unatte
 	mustCreate(g.ctx, t, g.admin, &profile)
 	g.stepped = &unattendedSteppedClient{Client: g.admin}
 	g.r = g.operator(g.stepped)
+	g.clock = unattendedTestClockOf(g.r, time.Unix(1000, 0))
 	return g
 }
 
@@ -188,6 +195,17 @@ func (g *unattendedRecordRig) passOf(t *testing.T, r *PlatformAgentReconciler) (
 		t.Fatalf("reconciling the built-in schedules: %v", err)
 	}
 	return cond, requeue
+}
+
+// settle moves the operator's clock past the settle time and runs a pass:
+// the stored record is settled after it, and a new entry can get checked.
+func (g *unattendedRecordRig) settle(t *testing.T) {
+	t.Helper()
+	g.clock.pastTheSettleTime()
+	g.pass(t)
+	if record := g.record(t); record == nil || !record.Settled {
+		t.Fatalf("after the settle time and a pass the record = %+v, want it settled", record)
+	}
 }
 
 // record is the stored record.
@@ -247,7 +265,7 @@ func wantUnattendedWriteNamed(t *testing.T, what string, cond *metav1.Condition,
 // unattendedUncheckedText is the text of the condition for the entry name
 // that was in the list before the operator saw the policy in force.
 func unattendedUncheckedText(name string) string {
-	return name + ": " + unattendedWritesUnusedBeforeInForceText
+	return name + ": " + unattendedWritesUnusedNotSeenText
 }
 
 // makeAgain creates object, which was deleted, again: another object with
@@ -267,9 +285,10 @@ func (g *unattendedRecordRig) makeAgain(t *testing.T, object client.Object) {
 func (g *unattendedRecordRig) startWithACheckedEntry(t *testing.T) {
 	t.Helper()
 	g.create(t)
-	if cond, requeue := g.pass(t); cond != nil || requeue != 0 {
-		t.Fatalf("the first pass, with no entry: condition = %+v, requeue = %v, want none", cond, requeue)
+	if cond, requeue := g.pass(t); cond != nil || requeue != unattendedNotSettledRequeue {
+		t.Fatalf("the first pass, with no entry: condition = %+v, requeue = %v, want no condition and a pass again in %v", cond, requeue, unattendedNotSettledRequeue)
 	}
+	g.settle(t)
 	g.set(t, g.first())
 	if cond, requeue := g.pass(t); cond != nil || requeue != 0 {
 		t.Fatalf("the pass after the entry arrived: condition = %+v, requeue = %v, want none", cond, requeue)
@@ -302,8 +321,8 @@ func (g *unattendedRecordRig) policyGoesAndComesBack(t *testing.T, entries ...ag
 func TestUnattendedWritesRecord01AnEntryThatArrivesWhileThePolicyIsInForceIsChecked(t *testing.T) {
 	g := newUnattendedRecordRig(t, "unattended-record-1", true)
 	g.create(t)
-	if cond, requeue := g.pass(t); cond != nil || requeue != 0 {
-		t.Fatalf("the first pass, with no entry: condition = %+v, requeue = %v, want none", cond, requeue)
+	if cond, requeue := g.pass(t); cond != nil || requeue != unattendedNotSettledRequeue {
+		t.Fatalf("the first pass, with no entry: condition = %+v, requeue = %v, want no condition and a pass again in %v", cond, requeue, unattendedNotSettledRequeue)
 	}
 	policy, binding := storedUnattendedWritesPolicy(g.ctx, t, g.admin)
 	want := &agentv1alpha1.UnattendedWritesStatus{
@@ -314,6 +333,7 @@ func TestUnattendedWritesRecord01AnEntryThatArrivesWhileThePolicyIsInForceIsChec
 		t.Fatalf("the record after the first pass = %+v, want the two versions and no item: %+v", got, want)
 	}
 
+	g.settle(t)
 	g.set(t, g.first())
 	if cond, requeue := g.pass(t); cond != nil || requeue != 0 {
 		t.Errorf("the entry arrived: condition = %+v, requeue = %v, want none", cond, requeue)
@@ -363,6 +383,12 @@ func TestUnattendedWritesRecord01ThroughTheWholeReconcile(t *testing.T) {
 		t.Fatalf("no entry: the record = %+v, want the two versions", record)
 	}
 
+	// The record is settled after the settle time, and then the entry arrives.
+	g.clock.pastTheSettleTime()
+	rest("after the settle time")
+	if record := g.record(t); record == nil || !record.Settled {
+		t.Fatalf("after the settle time: the record = %+v, want it settled", record)
+	}
 	g.set(t, g.first())
 	rest("the entry arrived")
 	g.wantMarks(t, "the entry arrived", map[string]agentv1alpha1.UnattendedWriteMark{unattendedPolicyRowFirst: agentv1alpha1.UnattendedWriteMarkChecked})
@@ -378,11 +404,25 @@ func TestUnattendedWritesRecord01ThroughTheWholeReconcile(t *testing.T) {
 		t.Fatal(err)
 	}
 	g.makeAgain(t, policy)
-	rest("the policy made again")
-	g.wantMarks(t, "the policy made again", map[string]agentv1alpha1.UnattendedWriteMark{unattendedPolicyRowFirst: agentv1alpha1.UnattendedWriteMarkUnchecked})
-	g.wantWrites(t, "the policy made again", unattendedPolicyRowFirst)
+	// The first reconcile sees the new policy and stores the record; its later
+	// status write ends as a requeue. The second reconcile sees the entry only
+	// as unchecked, and it is the one that stores the condition. The stored
+	// text is true for an entry that was in use until the policy changed.
+	for _, pass := range []string{"the first reconcile after the policy is made again", "the second reconcile"} {
+		if _, err := g.r.Reconcile(g.ctx, req); err != nil {
+			t.Fatalf("%s: Reconcile: %v", pass, err)
+		}
+		g.wantMarks(t, pass, map[string]agentv1alpha1.UnattendedWriteMark{unattendedPolicyRowFirst: agentv1alpha1.UnattendedWriteMarkUnchecked})
+		g.wantWrites(t, pass, unattendedPolicyRowFirst)
+	}
 	agent = g.stored(t, unattendedPolicyAgent)
-	wantUnattendedWriteNamed(t, "the policy made again", meta.FindStatusCondition(agent.Status.Conditions, builtinSchedulesConditionType), unattendedPolicyRowFirst, "set it again")
+	wantUnattendedWriteNamed(t, "the stored condition of the second reconcile", meta.FindStatusCondition(agent.Status.Conditions, builtinSchedulesConditionType),
+		unattendedPolicyRowFirst+": "+unattendedWritesUnusedNotSeenText, "the policy or its binding changed since", "set it again")
+	// It is the same text at rest.
+	rest("the policy made again")
+	agent = g.stored(t, unattendedPolicyAgent)
+	wantUnattendedWriteNamed(t, "the policy made again, at rest", meta.FindStatusCondition(agent.Status.Conditions, builtinSchedulesConditionType),
+		unattendedPolicyRowFirst+": "+unattendedWritesUnusedNotSeenText)
 }
 
 // Test 2: an entry that is there at the first pass of an object, with no
@@ -393,9 +433,9 @@ func TestUnattendedWritesRecord02AnEntryAtTheFirstPassIsUnchecked(t *testing.T) 
 	g.create(t, g.first())
 	for _, pass := range []string{"the first pass", "the second pass"} {
 		cond, requeue := g.pass(t)
-		wantUnattendedWriteNamed(t, pass, cond, unattendedUncheckedText(unattendedPolicyRowFirst), "remove it, wait until this condition does not name it, and set it again")
-		if requeue != 0 {
-			t.Errorf("%s: requeue = %v, want none", pass, requeue)
+		wantUnattendedWriteNamed(t, pass, cond, unattendedUncheckedText(unattendedPolicyRowFirst), "remove it, wait until this condition does not name it and status.unattendedWrites.settled is true, and set it again")
+		if requeue != unattendedNotSettledRequeue {
+			t.Errorf("%s: requeue = %v, want %v", pass, requeue, unattendedNotSettledRequeue)
 		}
 		g.wantMarks(t, pass, map[string]agentv1alpha1.UnattendedWriteMark{unattendedPolicyRowFirst: agentv1alpha1.UnattendedWriteMarkUnchecked})
 		g.wantWrites(t, pass, unattendedPolicyRowFirst)
@@ -468,8 +508,8 @@ func TestUnattendedWritesRecord03AnEntryFromBeforeThePolicyIsNeverUsed(t *testin
 	for _, pass := range []string{"pass 2", "pass 3", "pass 4"} {
 		cond, requeue := g.pass(t)
 		wantUnattendedWriteNamed(t, pass, cond, unattendedUncheckedText(unattendedPolicyRowFirst))
-		if requeue != 0 {
-			t.Errorf("%s: requeue = %v, want none", pass, requeue)
+		if requeue != unattendedNotSettledRequeue {
+			t.Errorf("%s: requeue = %v, want %v", pass, requeue, unattendedNotSettledRequeue)
 		}
 		g.wantMarks(t, pass, unchecked)
 		g.wantWrites(t, pass, unattendedPolicyRowFirst)
@@ -480,6 +520,7 @@ func TestUnattendedWritesRecord03AnEntryFromBeforeThePolicyIsNeverUsed(t *testin
 		t.Errorf("the entry removed: condition = %+v, want none", cond)
 	}
 	g.wantMarks(t, "the entry removed", map[string]agentv1alpha1.UnattendedWriteMark{})
+	g.settle(t)
 	g.set(t, g.first())
 	if cond, _ := g.pass(t); cond != nil {
 		t.Errorf("the entry set again: condition = %+v, want none", cond)
@@ -505,9 +546,9 @@ func TestUnattendedWritesRecord04And14APolicyMadeAgainUnchecksEachMarkAndTheCopy
 
 	cond, requeue := g.pass(t)
 	wantUnattendedWriteNamed(t, "the policy made again", cond,
-		unattendedPolicyRowFirst+", "+unattendedPolicyRowSecond+": "+unattendedWritesUnusedPolicyChangedText, "set it again")
-	if requeue != 0 {
-		t.Errorf("the policy made again: requeue = %v, want none", requeue)
+		unattendedPolicyRowFirst+", "+unattendedPolicyRowSecond+": "+unattendedWritesUnusedNotSeenText, "set it again")
+	if requeue != unattendedNotSettledRequeue {
+		t.Errorf("the policy made again: requeue = %v, want %v", requeue, unattendedNotSettledRequeue)
 	}
 	g.wantMarks(t, "the policy made again", map[string]agentv1alpha1.UnattendedWriteMark{
 		unattendedPolicyRowFirst:  agentv1alpha1.UnattendedWriteMarkUnchecked,
@@ -559,9 +600,9 @@ func TestUnattendedWritesRecord05And13AChangeAndTheChangeBackUncheckEachMark(t *
 		before := g.record(t)
 		tc.changeAndChange()
 		cond, requeue := g.pass(t)
-		wantUnattendedWriteNamed(t, tc.name, cond, unattendedPolicyRowFirst+": "+unattendedWritesUnusedPolicyChangedText, "set it again")
-		if requeue != 0 {
-			t.Errorf("%s: requeue = %v, want none", tc.name, requeue)
+		wantUnattendedWriteNamed(t, tc.name, cond, unattendedPolicyRowFirst+": "+unattendedWritesUnusedNotSeenText, "set it again")
+		if requeue != unattendedNotSettledRequeue {
+			t.Errorf("%s: requeue = %v, want %v", tc.name, requeue, unattendedNotSettledRequeue)
 		}
 		g.wantMarks(t, tc.name, unchecked)
 		g.wantWrites(t, tc.name, unattendedPolicyRowFirst)
@@ -577,7 +618,7 @@ func TestUnattendedWritesRecord05And13AChangeAndTheChangeBackUncheckEachMark(t *
 
 		// Removed, one pass, and set again, for the next case.
 		g.set(t)
-		g.pass(t)
+		g.settle(t)
 		g.set(t, g.first())
 		g.pass(t)
 		g.wantMarks(t, tc.name+", the entry set again", checked)
@@ -753,6 +794,7 @@ func TestUnattendedWritesRecord12TwoOperators(t *testing.T) {
 	g := newUnattendedRecordRig(t, "unattended-record-12", true)
 	g.create(t)
 	g.pass(t)
+	g.settle(t)
 	// An entry arrives, so operator A has a record to write.
 	g.set(t, g.first())
 	operatorB := g.operator(g.admin)
@@ -869,12 +911,18 @@ func TestUnattendedWritesRecordUnderACRDWithoutTheRecordNoEntryIsUsed(t *testing
 	// The first pass can rewrite an object that an earlier probe stored.
 	g.pass(t)
 	g.set(t, g.first())
-	for _, pass := range []string{"the pass after the entry arrived", "the next pass"} {
+	// The record never gets settled here. The last pass is after the settle
+	// time: no time is left, and the pass still comes again only after one
+	// more settle time.
+	for _, pass := range []string{"the pass after the entry arrived", "the next pass", "the pass after the settle time"} {
+		if pass == "the pass after the settle time" {
+			g.clock.pastTheSettleTime()
+		}
 		version := g.stored(t, unattendedPolicyAgent).ResourceVersion
 		cond, requeue := g.pass(t)
 		wantUnattendedWriteNamed(t, pass, cond, unattendedPolicyRowFirst)
-		if requeue != 0 {
-			t.Errorf("%s: requeue = %v, want none", pass, requeue)
+		if requeue != unattendedNotSettledRequeue {
+			t.Errorf("%s: requeue = %v, want %v", pass, requeue, unattendedNotSettledRequeue)
 		}
 		after := g.stored(t, unattendedPolicyAgent)
 		if after.Status.UnattendedWrites != nil {
@@ -885,4 +933,119 @@ func TestUnattendedWritesRecordUnderACRDWithoutTheRecordNoEntryIsUsed(t *testing
 		}
 		g.wantWrites(t, pass, unattendedPolicyRowFirst)
 	}
+}
+
+// The settle time. The policy and its binding are made, and one pass stores
+// their versions: the record is not settled. An entry that is set then is
+// unchecked, at a pass before the settle time is over and at each pass after
+// it. An entry that is set after the record is settled is checked.
+func TestUnattendedWritesRecordANewEntryIsCheckedOnlyAfterTheRecordIsSettled(t *testing.T) {
+	g := newUnattendedRecordRig(t, "unattended-record-settle", true)
+	g.create(t)
+	if cond, requeue := g.pass(t); cond != nil || requeue != unattendedNotSettledRequeue {
+		t.Fatalf("the first pass: condition = %+v, requeue = %v, want no condition and a pass again in %v", cond, requeue, unattendedNotSettledRequeue)
+	}
+	if record := g.record(t); record == nil || record.Policy == nil || record.Binding == nil || record.Settled {
+		t.Fatalf("the first pass: the record = %+v, want the two versions, not settled", record)
+	}
+
+	// An entry is set at once, and a pass runs before the settle time is over.
+	g.set(t, g.first())
+	early := unattendedWritesSettle / 2
+	g.clock.now = g.clock.now.Add(early)
+	unchecked := map[string]agentv1alpha1.UnattendedWriteMark{unattendedPolicyRowFirst: agentv1alpha1.UnattendedWriteMarkUnchecked}
+	cond, requeue := g.pass(t)
+	wantUnattendedWriteNamed(t, "before the settle time is over", cond,
+		unattendedPolicyRowFirst+": "+unattendedWritesUnusedBeforeSettledText, "status.unattendedWrites.settled is true, and set it again")
+	if want := unattendedWritesSettle - early + unattendedWritesSettleMargin; requeue != want {
+		t.Errorf("before the settle time is over: requeue = %v, want the time that is left, %v", requeue, want)
+	}
+	g.wantMarks(t, "before the settle time is over", unchecked)
+	g.wantWrites(t, "before the settle time is over", unattendedPolicyRowFirst)
+	if record := g.record(t); record.Settled {
+		t.Errorf("before the settle time is over: the record is settled: %+v", record)
+	}
+
+	// The settle time is over: the record is settled, and the entry stays unchecked.
+	g.clock.pastTheSettleTime()
+	cond, requeue = g.pass(t)
+	wantUnattendedWriteNamed(t, "after the settle time", cond, unattendedUncheckedText(unattendedPolicyRowFirst))
+	if requeue != 0 {
+		t.Errorf("after the settle time: requeue = %v, want none", requeue)
+	}
+	if record := g.record(t); !record.Settled {
+		t.Errorf("after the settle time: the record is not settled: %+v", record)
+	}
+	g.wantMarks(t, "after the settle time", unchecked)
+	g.wantWrites(t, "after the settle time", unattendedPolicyRowFirst)
+
+	// A second entry is set now: it is checked, and the first stays unchecked.
+	g.set(t, g.first(), g.second())
+	cond, _ = g.pass(t)
+	wantUnattendedWriteNamed(t, "a second entry after the record is settled", cond, unattendedUncheckedText(unattendedPolicyRowFirst))
+	if cond != nil && strings.Contains(cond.Message, unattendedPolicyRowSecond) {
+		t.Errorf("a second entry after the record is settled: the condition names it: %s", cond.Message)
+	}
+	g.wantMarks(t, "a second entry after the record is settled", map[string]agentv1alpha1.UnattendedWriteMark{
+		unattendedPolicyRowFirst:  agentv1alpha1.UnattendedWriteMarkUnchecked,
+		unattendedPolicyRowSecond: agentv1alpha1.UnattendedWriteMarkChecked,
+	})
+	g.wantWrites(t, "a second entry after the record is settled", unattendedPolicyRowFirst)
+	g.wantWrites(t, "a second entry after the record is settled", unattendedPolicyRowSecond, agentv1alpha1.AgentScheduleWriteFamilyProposal)
+}
+
+// Two processes. The first operator stores the versions, and the record is
+// not settled. A second operator, with a memory and a clock of its own that
+// is far ahead of the first one's, runs a pass on that record: it does not
+// write settled, and a new entry is unchecked. After its own clock moves by
+// the settle time, its pass writes settled.
+func TestUnattendedWritesRecordASecondProcessCountsItsOwnTime(t *testing.T) {
+	g := newUnattendedRecordRig(t, "unattended-record-two-processes", true)
+	g.create(t)
+	g.pass(t)
+	second := g.operator(g.admin)
+	secondClock := unattendedTestClockOf(second, g.clock.now.Add(24*time.Hour))
+
+	g.set(t, g.first())
+	cond, requeue := g.passOf(t, second)
+	wantUnattendedWriteNamed(t, "the first pass of the second process", cond, unattendedPolicyRowFirst+": "+unattendedWritesUnusedBeforeSettledText)
+	if requeue != unattendedNotSettledRequeue {
+		t.Errorf("the first pass of the second process: requeue = %v, want %v", requeue, unattendedNotSettledRequeue)
+	}
+	if record := g.record(t); record.Settled {
+		t.Errorf("the first pass of the second process wrote settled: %+v", record)
+	}
+	g.wantMarks(t, "the first pass of the second process", map[string]agentv1alpha1.UnattendedWriteMark{unattendedPolicyRowFirst: agentv1alpha1.UnattendedWriteMarkUnchecked})
+	g.wantWrites(t, "the first pass of the second process", unattendedPolicyRowFirst)
+
+	secondClock.pastTheSettleTime()
+	g.passOf(t, second)
+	if record := g.record(t); !record.Settled {
+		t.Errorf("the second process, after the settle time of its own clock: the record is not settled: %+v", record)
+	}
+	g.wantMarks(t, "the second process, after the settle time of its own clock", map[string]agentv1alpha1.UnattendedWriteMark{unattendedPolicyRowFirst: agentv1alpha1.UnattendedWriteMarkUnchecked})
+}
+
+// A restart. A new operator process, with an empty memory, runs on a stored
+// record that is settled, with the same versions: the stored flag counts, and
+// a new entry is checked at its first pass.
+func TestUnattendedWritesRecordARestartKeepsASettledRecord(t *testing.T) {
+	g := newUnattendedRecordRig(t, "unattended-record-restart", true)
+	g.create(t)
+	g.pass(t)
+	g.settle(t)
+	before := g.record(t)
+
+	restarted := g.operator(g.admin)
+	unattendedTestClockOf(restarted, time.Unix(1, 0))
+	g.set(t, g.first())
+	if cond, requeue := g.passOf(t, restarted); cond != nil || requeue != 0 {
+		t.Errorf("the first pass after the restart: condition = %+v, requeue = %v, want none", cond, requeue)
+	}
+	record := g.record(t)
+	if !record.Settled || *record.Policy != *before.Policy || *record.Binding != *before.Binding {
+		t.Errorf("the first pass after the restart: the record = %+v, want it settled with the versions of %+v", record, before)
+	}
+	g.wantMarks(t, "the first pass after the restart", map[string]agentv1alpha1.UnattendedWriteMark{unattendedPolicyRowFirst: agentv1alpha1.UnattendedWriteMarkChecked})
+	g.wantWrites(t, "the first pass after the restart", unattendedPolicyRowFirst, agentv1alpha1.AgentScheduleWriteFamilyProposal)
 }

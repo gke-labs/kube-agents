@@ -1218,7 +1218,8 @@ kubectl apply -f config/admission/operator-rbac-policy.yaml
 kubectl apply -f config/admission/tier-permissions-policy.yaml
 # Holds setBy of each new or changed entry of spec.schedules.unattendedWrites to the requester's
 # user name.
-# Without it the operator uses no entry of that list.
+# Without it the operator uses no entry of that list. Set an entry after the PlatformAgent has
+# status.unattendedWrites.settled: the operator does not use an entry that is set before.
 kubectl apply -f config/admission/unattended-writes-policy.yaml
 # Names no principal as shipped, so it refuses each create and each change of a TeamBinding.
 # First put the user names that may write one into the `principals` variable, as a CEL list in
