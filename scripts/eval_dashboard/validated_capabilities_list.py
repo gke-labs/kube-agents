@@ -43,8 +43,10 @@ reads it yet (report-only).
                             of R into DIR/<job>/<build>/artifacts/. Each job is
                             walked newest first and stops at the first build that
                             started before TIME (no build can grade R before R
-                            exists, so give R's commit time); a build of another
-                            release is skipped, never a stop, so a build of R
+                            exists, so give R's commit time). A build of another
+                            release, or a finished build of R that ended before
+                            grading began (no grading-started.json and no case
+                            file), is skipped, never a stop, so a build of R
                             behind it is still read. It fails on any failed read,
                             on a build of R that did not run to its end (no
                             finished.json, a result other than SUCCESS or
@@ -132,6 +134,9 @@ COMPLETED_RESULTS = frozenset({"SUCCESS", "FAILURE"})
 # carry the lane's suite verdict (hack/ci-eval-pr.sh writes it after the last case), not marked
 # partial (bench-gate suite --partial marks a run the deadline or an error ended early).
 VERDICT_FILE = "eval-verdict.json"
+# Written by hack/ci-eval-pr.sh when the suite's fan-out starts, before the first case runs: a
+# finished build without it ended at its lease or deploy and graded nothing.
+GRADING_STARTED_FILE = "grading-started.json"
 KEY_PARTIAL = "partial"
 KEY_RELEASE = "release"
 KEY_COMMIT = "commit"
@@ -371,7 +376,7 @@ def _copy_build(job: str, build: str, build_names: list[str], dest: pathlib.Path
     `build_names` was listed before artifacts/: Prow writes finished.json after the last artifact,
     so a build that ended between the two listings is not taken as finished with only some cases.
     """
-    finished = periodics.FINISHED in build_names
+    finished = ended = periodics.FINISHED in build_names
     source = f"{logs_root}/{job}/{build}/{periodics.ARTIFACTS_DIR}"
     names = _names_under(f"{source}/", runner)
     if RELEASE_FILE not in names:
@@ -411,6 +416,9 @@ def _copy_build(job: str, build: str, build_names: list[str], dest: pathlib.Path
                 raise FetchError(f"could not copy {VERDICT_FILE} of build {build} of {job}: {_first_error_line(proc)}")
             verdict = _read_json(dest / VERDICT_FILE)
             finished = isinstance(verdict, dict) and verdict.get(KEY_PARTIAL) is not True
+    if not finished and ended and GRADING_STARTED_FILE not in names and not cases:
+        # It ended before grading began, so it holds no repetition, and no veto, to miss.
+        return False
     if not finished:
         raise FetchError(f"build {build} of {job} has no completed finished.json or no full suite verdict (cut, stopped, or failed before grading), so its case files may be incomplete")
     return True
