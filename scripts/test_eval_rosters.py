@@ -609,6 +609,19 @@ class NightlySortedSectionTest(unittest.TestCase):
 
 
 class SplitLostNothingTest(unittest.TestCase):
+    def test_every_demoted_case_is_dated_on_the_roster_page(self):
+        # The dashboard's Cases page reads a demoted case's pill from a
+        # `- **case** —` bullet on docs/eval-gate-roster.md that says
+        # `demoted YYYY-MM-DD` (render.demotion_dates); without one, a case
+        # the roster no longer admits reads as an admitted nightly-only case
+        # (#9784's review). Read with the renderer's own parser.
+        from eval_dashboard import render
+
+        dates = render.demotion_dates()
+        for case in sorted(DEMOTED):
+            with self.subTest(case=case):
+                self.assertIn(case, dates, "a demotion is dated in its hold-out bullet on the roster page")
+
     def test_the_presubmit_file_is_the_tasks_array_at_the_split_plus_the_promoted_less_the_held_out(self):
         expected = [
             c for c in with_insertions(PRESUBMIT_AT_SPLIT, PROMOTED_AFTER_THE_SPLIT)

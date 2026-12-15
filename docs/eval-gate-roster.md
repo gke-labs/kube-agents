@@ -177,6 +177,12 @@ roster line on 2026-11-02 (its bullet stays for the record):
   inject door, which sets a `worker_commands` check aside, so the route is graded only on a
   developer's run over the agent API, as #3975's measuring run was. Enters again only once a CI
   lane grades that route check and the record under it holds; #3598 stays open as that tracker.
+- **pdb-remediation-pr** —
+  [#9784](https://github.com/gke-labs/kube-agents/issues/9784): demoted 2026-12-15 after every
+  repetition's model calls failed upstream on unrelated pull requests, so the case could not pass
+  on any of them; the failure is being traced there. Its removal left `remediation` with no
+  presubmit case, so the domain is on the `domains.yaml` allowlist again. Nightly since; it
+  enters again, with its roster line, once it passes again (the restore steps are on #9784).
 
 **autoops-warning-event-triage** is no longer in the presubmit at all (tofu wall clock,
 [#1218](https://github.com/gke-labs/kube-agents/pull/1218)); it runs and accrues its
@@ -190,8 +196,9 @@ record.
 remediation domain's second writer, was on the roster from 2026-10-14
 ([#2016](https://github.com/gke-labs/kube-agents/issues/2016) step 4; the entry under
 "Admitted on the record since the split" below has the record) until its demotion to the
-nightly on 2026-10-17 ([#3120](https://github.com/gke-labs/kube-agents/issues/3120)), and is on
-it again since 2026-10-26 (the first entry under that heading). How it got there, kept for
+nightly on 2026-10-17 ([#3120](https://github.com/gke-labs/kube-agents/issues/3120)), and was on
+it again from 2026-10-26 (the first entry under that heading) until its demotion of 2026-12-15
+(the hold-out entry above). How it got there, kept for
 the measurements it cites: it held no presubmit seat before 2026-09-28. Its record —
 clean on the four graded nights 2026-09-16 to 09-20 (420–1153 s a repetition), after misses
 across #1079's five presubmit runs (the misses traced to
@@ -447,7 +454,7 @@ Admitted on the record since the split:
   cases, its three repetitions one after another on its task lock, hinted at 600 s in
   `unit_cost_hint` (down from the audits' 900 s on its measured 165–397 s). Taking the line took `consistency` off the `docs/designs/domains.yaml`
   allowlist, and made the ledger path blocking (below).
-- **pdb-remediation-pr**, 2026-10-26
+- **pdb-remediation-pr**, 2026-10-26 to 2026-12-15 (the hold-out entry above has the demotion)
   ([#3120](https://github.com/gke-labs/kube-agents/issues/3120)), back from its demotion on
   2026-10-17 (rung-4 collapses on #2971, #3017 and #3329: the worker found checkout-gateway with
   no PodDisruptionBudget, then declined to open a pull request because the pool's `*-infra`

@@ -59,11 +59,12 @@
 # with a tofu stack of its own: it plants one disabled alert policy in the
 # leased project per repetition, a few seconds of apply and destroy), the
 # install's own first-run chain (since 2026-12-08, deferred, its stack off
-# the infra lock), the two cases here that request a pull request (the
-# remediation writer pdb-remediation-pr and the source-control branch-reuse
-# writer), and the held-out seats (the compliance canary among them since
-# 2026-09-29, ~1000-2000s a repetition; its three repetitions serialize on
-# the task lock). upgrades-lagging-master-probe
+# the infra lock), the one case here that requests a pull request (the
+# source-control branch-reuse writer; the remediation writer
+# pdb-remediation-pr runs nightly since 2026-12-15, #9784), and the
+# held-out seats (the compliance canary among them since 2026-09-29,
+# ~1000-2000s a repetition; its three repetitions serialize on the task
+# lock). upgrades-lagging-master-probe
 # left for the nightly 2026-10-16 (#3269) and came back 2026-10-23 on three
 # clean nightlies after its prompt fix (#3338); consistency-authorized-networks-probe
 # left 2026-10-21 (#3598), putting consistency on the docs/designs/domains.yaml
@@ -71,8 +72,9 @@
 # 2026-10-26. The remediation writer
 # pdb-remediation-pr took its roster line 2026-10-14 (#2016), which took
 # remediation off that allowlist, was demoted to the nightly 2026-10-17
-# (#3120), which put it back on, and returned 2026-10-26 after #3145;
-# rca-remediation-pr stays demoted (#1189). The 2026-08-26
+# (#3120), which put it back on, and returned 2026-10-26 after #3145; it
+# left for the nightly again 2026-12-15 (#9784), putting remediation back on
+# the allowlist. rca-remediation-pr stays demoted (#1189). The 2026-08-26
 # smoke run (build 2092638061140643840, kube-agents-evals-3) measured what
 # six full audits cost: obtainability-planted-pdb PASSED in 962s and
 # compliance-rbac-overgrant in 606s, the three that failed did so on
