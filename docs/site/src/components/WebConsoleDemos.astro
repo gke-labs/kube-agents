@@ -110,15 +110,14 @@ const demos = [
     const tabs = root.querySelectorAll<HTMLButtonElement>('[data-demo-target]');
     const panels = root.querySelectorAll<HTMLElement>('[data-demo-panel]');
 
-    const activate = (target: string, updateHash = false) => {
-      let matched = false;
+    const activate = (target: string, updateHash = false): boolean => {
+      const matched = Array.from(tabs).some((t) => t.dataset.demoTarget === target);
+      if (!matched) return false;
       tabs.forEach((t) => {
         const active = t.dataset.demoTarget === target;
-        if (active) matched = true;
         t.classList.toggle('is-active', active);
         t.setAttribute('aria-selected', active ? 'true' : 'false');
       });
-      if (!matched) return;
       panels.forEach((p) => {
         const active = p.dataset.demoPanel === target;
         p.classList.toggle('is-active', active);
@@ -129,6 +128,7 @@ const demos = [
       if (updateHash && history.replaceState) {
         history.replaceState(null, '', `#demo-${target}`);
       }
+      return true;
     };
 
     tabs.forEach((tab) => {
@@ -139,8 +139,7 @@ const demos = [
 
     const syncFromHash = () => {
       const m = window.location.hash.match(/^#demo-([a-z0-9-]+)$/);
-      if (m) {
-        activate(m[1], false);
+      if (m && activate(m[1], false)) {
         root.scrollIntoView({ behavior: 'smooth', block: 'start' });
       }
     };

@@ -49,3 +49,4 @@ kube-agents installs into a single `kubeagents-system` namespace and co-exists a
 - [Models, cost, and BYOT](/kube-agents/overview/models-and-cost/) — supported model providers, prompt caching, and spend caps.
 - [Trust, security, and autonomy](/kube-agents/overview/trust-and-autonomy/) — read-only boundaries, `devops-bench` exams, three autonomy levels, and two-layer memory.
 - [A day with kube-agents](/kube-agents/overview/day-in-the-life/) — from hour-one scan to day-one audits and pull requests.
+- [Agent access to clusters that are not GKE](/kube-agents/reference/non-gke-clusters/) — what needs GKE or Google Cloud today when managing non-GKE clusters.
