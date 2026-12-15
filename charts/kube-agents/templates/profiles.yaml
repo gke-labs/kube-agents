@@ -200,9 +200,8 @@ spec:
 The helpers profile (#5622): runs the install's deterministic helper scripts
 as script-run tasks, one script from spec.scripts per task, with no model turn.
 Its persona is agents/helpers/persona, published as the persona-helpers image,
-which grants no tools. It ships with no scripts, so a task on it has nothing
-to run: each helper's port adds its script to the worker image and its entry
-here, with the schedule that runs it. scriptsOnly is always set, so the gateway
+which grants no tools. Each helper's port adds its script to the worker image
+and its entry here, with the schedule that runs it. scriptsOnly is always set, so the gateway
 refuses a prompt task (a chat turn, a delegation, a schedule's prompt run). It
 takes no target; its parameters are the persona's non-target set. Off by
 default.
@@ -305,6 +304,21 @@ tests/test_optional_profiles.py holds the defaults here equal to values.yaml's. 
       required: false
     - name: min_excess_over_floor
       required: false
+    - name: installed_at
+      required: false
+    - name: enabled
+      required: false
+    - name: delay
+      required: false
+  {{- /* The helper scripts the profile may run (#5622), each a port of a
+  Hermes job, copied into the worker image under /opt/kube-agents/scripts/
+  (a2a/Dockerfile.worker) and run by a built-in schedule. Not a value: the
+  operator's rows name these. */}}
+  {{- include "kube-agents.agentProfileFieldGuard" (dict "value" "profiles.helpers.enabled" "field" "scripts") }}
+  scripts:
+    - name: feedback-prompt
+      path: /opt/kube-agents/scripts/helpers/feedback_prompt_row.py
+      timeoutSeconds: 120
   {{- include "kube-agents.helpersProfileTail" $hp }}
 {{- end }}
 {{- if and .Values.platformAgent.enabled .Values.profiles .Values.profiles.helpersCluster .Values.profiles.helpersCluster.enabled }}
