@@ -60,6 +60,19 @@ QUOTA_WINDOW_SECONDS = 3600.0
 # one where it has several.
 QUOTA_RESOURCE_CORE = "core"
 
+# The refusal of an adapter when the forge answers for a repository with
+# another name than the one that the install has (`RepositoryNameDiffers`).
+# The status and the code are those of the redirect refusal of the HTTP
+# transport; the text is for this case.
+REPOSITORY_NAME_DIFFERS_STATUS = 502
+REPOSITORY_NAME_DIFFERS_CODE = "FORGE_REDIRECTED"
+REPOSITORY_NAME_DIFFERS_TEXT = (
+    "The forge does not answer for the repository that this install names: its "
+    "answer has another name, as for a repository that was renamed or moved. "
+    "Nothing you can do from here will fix it. An administrator corrects the "
+    "repository of this install; report it and stop rather than retrying."
+)
+
 # The batch listing (`batch-list`): one question asked of several repositories
 # in one request. A request asks one shape.
 BATCH_ISSUES_UPDATED = "issues-updated"
@@ -282,6 +295,22 @@ class LabelsUnsupported(ForgeUnsupported):
             "their branch prefix and a marker in their body instead.",
             status=501,
             code="LABELS_UNSUPPORTED",
+        )
+
+
+class RepositoryNameDiffers(WorkspaceError):
+    """The forge answers for a repository with another name than the one that the install has.
+
+    Raised by an adapter that reads the repository before it lists the
+    proposals of a branch. A class of its own, so that a caller that logs a
+    failed forge call can pass this one refusal on.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(
+            REPOSITORY_NAME_DIFFERS_TEXT,
+            status=REPOSITORY_NAME_DIFFERS_STATUS,
+            code=REPOSITORY_NAME_DIFFERS_CODE,
         )
 
 

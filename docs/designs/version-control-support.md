@@ -1927,7 +1927,14 @@ an empty answer: an empty login would drop the ownership checks.
 **Redirects.** Every git invocation a minted token rides on the instance sets
 `http.https://<host>/.followRedirects=false`, with or without a CA bundle, so a
 redirect never carries the token to another host. github.com keeps git's own
-redirect handling, so a repository renamed there still clones.
+redirect handling, so a repository renamed there still clones. Before the list
+of the proposals of a branch, the adapter of github.com reads the repository
+and compares the name that the forge answers for with the declared name,
+without letter case. When the two differ, each broker call that lists the
+proposals of a branch is refused with `FORGE_REDIRECTED`: `proposal-list` with
+a source branch, `branch-delete`, a `publish` to a branch that exists (before
+its push), and each `publish` of a profile task. Declare the repository by its
+new name.
 
 **A private CA.** A GitHub Enterprise Server behind a private CA names it in
 `caBundleRef`, as a self-managed GitLab does

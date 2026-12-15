@@ -35,6 +35,7 @@ from ..base import (
     Forge,
     QUOTA_RESOURCE_CORE,
     QuotaReading,
+    RepositoryNameDiffers,
     WorkspaceError,
     batch_answer,
     empty_repository,
@@ -50,6 +51,7 @@ from ..credentials import (
     MintedWriteCredential,
     NoCredential,
 )
+from ..errors import UNRECOGNISED
 from ..validate import (
     MAX_CONVERSATION_SIZE,
     MAX_PAGE_SIZE,
@@ -158,6 +160,16 @@ BYPASS_ALLOWANCE_KEYS = ("users", "teams", "apps")
 HTTP_FORBIDDEN = 403
 HTTP_NOT_FOUND = 404
 MAX_RULESET_LOOKUPS = 10
+
+# The list of the proposals of a branch, on the transport that follows a
+# redirect of the forge: before the list, the adapter reads the repository and
+# compares the name that the forge answers for with the name that the install
+# has. The other transport refuses each redirect itself.
+TRANSPORT_THAT_FOLLOWS_A_REDIRECT = "cli"
+# The field of the answer of `GET repos/{repo}` with the name of the
+# repository that the forge answers for. When the two names differ, the
+# refusal is `RepositoryNameDiffers`.
+REPOSITORY_NAME_FIELD = "full_name"
 
 
 #: The hosts the github.com forge resolves: github.com and the spelling of it a
@@ -609,8 +621,11 @@ class GitHubForge(Forge):
             # name is also accepted here and matches the same branch on every
             # fork, which would let a fork's proposal answer for ours; a
             # published branch always lives on the repository itself.
+            branch = validate_branch(source, "source")
+            if self.transport == TRANSPORT_THAT_FOLLOWS_A_REDIRECT:
+                self._require_the_named_repository(api, repo)
             owner = repo.split("/")[0]
-            params["head"] = f"{owner}:{validate_branch(source, 'source')}"
+            params["head"] = f"{owner}:{branch}"
         target = payload.get("target")
         if target is not None:
             params["base"] = validate_branch(target, "target")
@@ -653,6 +668,21 @@ class GitHubForge(Forge):
             return self._proposals_labelled(api, repo, params, labels)
         nodes = api("GET", f"repos/{repo}/pulls", params=params)
         return listing([translate.proposal(node) for node in nodes], limit, "proposals")
+
+    def _require_the_named_repository(self, api: Callable, repo: str) -> None:
+        """Refuse when the forge answers for another repository than `repo`.
+
+        One read of the repository by the name that the install has. The two
+        names compare without letter case, as the list of the install's
+        repositories compares a name. An answer with no name is a forge call
+        that did not answer.
+        """
+        node = api("GET", f"repos/{repo}")
+        name = node.get(REPOSITORY_NAME_FIELD) if isinstance(node, dict) else None
+        if not isinstance(name, str):
+            raise WorkspaceError(UNRECOGNISED.text, status=UNRECOGNISED.status, code=UNRECOGNISED.code)
+        if name.lower() != repo.lower():
+            raise RepositoryNameDiffers()
 
     def _proposals_labelled(
         self, api: Callable, repo: str, params: dict[str, Any], labels: list[str]
