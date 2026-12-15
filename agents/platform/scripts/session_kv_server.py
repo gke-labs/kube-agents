@@ -878,8 +878,8 @@ def verify_findings_key(
 ) -> None:
     """Admit the pod's session-KV key, or the findings key, on the findings routes.
 
-    The findings key (``findings_key.derive``) is the key the planned findings
-    listener in agent-api-auth is to forward with, and only the routes under
+    The findings key (``findings_key.derive``) is the key the findings listener
+    in agent-api-auth (findings_listener.py) forwards with, and only the routes under
     ``/v1/findings`` take it, so a path check in front of it is not the only
     limit of what the key reaches. Fails closed as :func:`verify_api_key`
     does: with the session-KV key unset there is no findings key, and every
