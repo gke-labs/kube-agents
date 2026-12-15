@@ -1959,6 +1959,9 @@ SHELL_KUBECTL_REFUSAL_HINT = (
     "and the operator's AGENT_SANDBOX_IMAGE."
 )
 RULE_CALLER_KUBECTL_FLAG = "caller.kubectl-flag"
+# A project task (#6667) names no cluster, so it is given no kubeconfig, and a
+# request for one is refused rather than ignored.
+RULE_PROJECT_TASK_KUBECONFIG = "project-task-kubeconfig"
 RULE_CALLER_VCS_VERB = "caller.vcs-verb-role"
 # A profile caller at the version-control routes without a task credential,
 # or at a write verb without the permit its credential must carry (#3993).
@@ -3403,6 +3406,13 @@ PROFILE_API_RELAY_ENTRY_REFUSED = (
     " and no other entry"
 )
 PROFILE_API_RELAY_NO_TASK = "a profile caller needs a task credential that names a cluster for a Cloud API read"
+# A project target (#6667) gets no Cloud API relay read: what the relay grants a
+# project task is the broker-surface design's to decide
+# (docs/designs/profile-reads-with-no-cluster.md row 16).
+PROFILE_API_RELAY_PROJECT_TASK = (
+    "a profile task whose target is a project and no cluster gets no Cloud API relay read; its gcloud reads "
+    "of its project go through /v1/exec"
+)
 PROFILE_API_RELAY_NO_PROJECT = (
     "the broker can't read the project of this Cloud API read, so a profile caller doesn't get it"
 )
@@ -3535,6 +3545,8 @@ def profile_api_relay_refusal(
     target = getattr(principal, "task_target", None)
     if target is None:
         return task_confinement.RULE_TASK_TARGET, PROFILE_API_RELAY_NO_TASK
+    if not isinstance(target, ClusterTarget):
+        return task_confinement.RULE_TASK_TARGET, PROFILE_API_RELAY_PROJECT_TASK
     if scope_exclude.PROJECT_NUMBER.fullmatch(target.project):
         return task_confinement.RULE_TASK_TARGET, PROFILE_API_RELAY_TASK_PROJECT_NUMBER
     for pair in PROFILE_API_RELAY_QUERY_SEPARATORS.split(query):
@@ -4581,6 +4593,27 @@ REPO_READ_CREDENTIAL_ROUTES: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
 def repo_read_credential_permits(method: str, path: str) -> bool:
     """Whether a repository-read credential may make this request (REPO_READ_CREDENTIAL_ROUTES)."""
     return any(method == allowed and pattern.fullmatch(path) for allowed, pattern in REPO_READ_CREDENTIAL_ROUTES)
+
+
+# The version-control verbs of an unattended write, each by name: the three
+# write verbs and the reads that a publish needs
+# (docs/designs/unattended-write-permit.md, row 9). No rule of the broker reads
+# this list yet: the gate does not read the unattended permit, and a report
+# credential is refused on each of the three writes (REPORT_CREDENTIAL_ROUTES).
+# The worker's client sends a report credential on these verbs
+# (credential_proxy_client.UNATTENDED_WRITE_VCS_VERBS, held identical by a
+# test), so the list is here first. A verb that joins the profile role later
+# does not join it.
+UNATTENDED_WRITE_VCS_VERBS = frozenset({
+    "publish",
+    "proposal-create",
+    "proposal-update",
+    "clone",
+    "branch-view",
+    "proposal-list",
+    "proposal-view",
+    "identity",
+})
 
 
 # The one MCP server a credential with a namespace target reaches: the
@@ -7388,9 +7421,10 @@ class Principal:
     pod: str = ""
     pod_uid: str = ""
     # A profile caller's verified task credential (task_credential.TaskClaims)
-    # and its target as a cluster triple; None without one.
+    # and its target: a cluster triple, or a project alone (#6667,
+    # task_confinement.ProjectTarget); None without one.
     task: Any = None
-    task_target: ClusterTarget | None = None
+    task_target: "ClusterTarget | task_confinement.ProjectTarget | None" = None
     # The verified requester and interactive claims, on the schedule tool's
     # route alone (ScheduleClaims); None on every other route, and without a
     # credential that carries a requester.
@@ -8679,7 +8713,9 @@ class ProfileTaskGate:
 
         Raises TaskCredentialRefused for a credential that is present and
         fails: one that doesn't verify, is bound to another pod, UID, profile
-        or tier, or names a target that isn't a GKE cluster. A report
+        or tier, or names a target that isn't a GKE cluster or a project a
+        GKE context could name. A project target (#6667) is admitted with a
+        ``task_confinement.ProjectTarget``. A report
         credential (no target, ``report_only``) is admitted with no
         ``task_target``; the handler holds it to REPORT_CREDENTIAL_ROUTES. A
         repository-read credential (no target, ``repo_read_only``, #8290) is
@@ -8744,9 +8780,28 @@ class ProfileTaskGate:
             raise TaskCredentialRefused(
                 f"the task credential's target has an attribute this broker does not read (jti {claims.jti})"
             )
+        if claims.target.is_project and claims.target.namespace is not None:
+            # A namespace is held only on a cluster target, so a project
+            # target with one is refused rather than admitted as a project.
+            raise TaskCredentialRefused(
+                f"the task credential's target names no cluster and has a namespace (jti {claims.jti})"
+            )
+        if claims.target.is_project:
+            # A project target (#6667): confined to its project, with no
+            # cluster (task_confinement.ProjectTarget).
+            project = task_confinement.project_target_from_claims(claims.target.project)
+            if project is None:
+                raise TaskCredentialRefused(
+                    f"the task credential's target project is not a GCP project id (jti {claims.jti})"
+                )
+            return _schedule_claims(
+                replace(principal, caller=f"task {claims.task} jti {claims.jti}", task=claims, task_target=project),
+                claims,
+                carry_schedule_claims,
+            )
         if not claims.target.is_cluster:
-            # A target that names a project alone (#6667) is confined by no
-            # rule here yet: refused, never read as a cluster.
+            # The verifier admits no third shape; refused here too, never read
+            # as a cluster.
             raise TaskCredentialRefused(f"the task credential's target names no cluster (jti {claims.jti})")
         target = task_confinement.target_from_claims(
             claims.target.project, claims.target.location, claims.target.cluster
@@ -12461,8 +12516,9 @@ def exec_response(result: ExecutionResult, role: str | None) -> tuple[dict[str, 
     a cut (`_withheld_exec_stream`, its shapes in the count); every other role
     gets the command's text as it was
     captured. Nothing else in the reply changes: the exit code, the flags, and
-    `bytesWritten`, which counts the command's own stdout bytes the cap kept,
-    not the length of the redacted text or of the note.
+    `bytesWritten`, which counts the command's own stdout bytes the cap kept
+    (after the Config Connector or gcloud metadata redaction, when one ran),
+    not the length of the tool-output redactor's text or of the note.
     """
     stdout, stderr, redacted = result.stdout, result.stderr, 0
     if role in REDACTED_OUTPUT_ROLES:
@@ -21933,8 +21989,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         # same keys in JSON, so its node metadata can be read and redacted
         # (container_metadata.forced_json).
         argv = container_metadata.forced_json(argv)
-        # A table read of Config Connector clusters or node pools runs with
-        # each row's kind and its header, so their rows can be told and their
+        # A table read of the Config Connector kinds that carry VM metadata runs
+        # with each row's kind and its header, so their rows can be told and their
         # columns judged, for every caller (config_connector_metadata.kubectl_argv);
         # also before confinement. The header goes after, when the caller
         # asked for none.
@@ -22005,7 +22061,35 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             if principal.task_target is not None:
                 try:
                     target = principal.task_target
-                    self.exclusions.check(target.project, target.location, target.cluster)
+                    if isinstance(target, task_confinement.ProjectTarget) and wants_kubeconfig:
+                        # Row 5: a project task names no cluster, so it is
+                        # given no kubeconfig, and asking for one is refused
+                        # rather than ignored.
+                        LOGGER.warning(
+                            "command outside the task's target request_id=%s principal=%s rule=%s",
+                            request_id, principal_label, RULE_PROJECT_TASK_KUBECONFIG,
+                            extra=audit(AUDIT_STATUS_BLOCKED, rule=RULE_PROJECT_TASK_KUBECONFIG),
+                        )
+                        count(TOOL_STATUS_BLOCKED)
+                        self._json(HTTPStatus.FORBIDDEN, {
+                            "status": "blocked",
+                            "code": "SECURITY_POLICY_BLOCKED",
+                            "rule": RULE_PROJECT_TASK_KUBECONFIG,
+                            "message": (
+                                f"this profile task's target is project {target.project} and no cluster, "
+                                "so it gets no kubeconfig."
+                            ),
+                        })
+                        return
+                    if isinstance(target, task_confinement.ProjectTarget):
+                        # Row 8 of profile-reads-with-no-cluster.md: an excluded
+                        # project, a number entry, or a hold on every cluster
+                        # refuses a project task; a hold on some doesn't.
+                        self.exclusions.check_project(
+                            target.project, os.getenv(scope_policy.MANAGEMENT_PROJECT_ENV, "").strip(),
+                        )
+                    else:
+                        self.exclusions.check(target.project, target.location, target.cluster)
                 except scope_exclude.ExcludedCluster as exc:
                     self._refuse_excluded_cluster(exc, request_id, audit, count)
                     return
@@ -22185,8 +22269,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             except instance_metadata.MetadataRefusal as exc:
                 self._refuse_instance_metadata(exc, request_id, audit, count)
                 return
-            # A kubectl read of Config Connector clusters or node pools in a
-            # form whose node metadata values can't be taken out (describe, a
+            # A kubectl read of the Config Connector kinds that carry VM metadata
+            # in a form whose metadata values can't be taken out (describe, a
             # template, a watch, a sort on a value), for every caller
             # (config_connector_metadata); kube-proxy applies the same rule to
             # a profile worker's kubectl when it is routed there.
@@ -22286,10 +22370,14 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     exec_argv, result.stdout, result.stdout_truncated or result.timed_out,
                 )
                 if metadata_count:
-                    result = replace(result, stdout=metadata_stdout, stdout_cut_at=None)
+                    # bytesWritten counts what goes back, as below.
+                    result = replace(
+                        result, stdout=metadata_stdout, stdout_cut_at=None,
+                        stdout_bytes=len(metadata_stdout.encode("utf-8")),
+                    )
                     LOGGER.info("command metadata values redacted request_id=%s values=%d", request_id, metadata_count)
-                # A Config Connector cluster or node pool read's node metadata
-                # values go here, for every caller (config_connector_metadata).
+                # The VM metadata values of a Config Connector read go here, for
+                # every caller (config_connector_metadata).
                 node_stdout, node_outcome = config_connector_metadata.kubectl_redact_output(
                     exec_argv, result.stdout,
                     # Cut by the cap, a timeout, the drain stopping it, or a
@@ -22298,7 +22386,11 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     node_drop_headers,
                 )
                 if node_outcome is not None and node_stdout is not result.stdout:
-                    result = replace(result, stdout=node_stdout, stdout_cut_at=None)
+                    # bytesWritten counts what goes back, so it can't tell the
+                    # length of a value it replaced.
+                    result = replace(
+                        result, stdout=node_stdout, stdout_cut_at=None, stdout_bytes=len(node_stdout.encode("utf-8")),
+                    )
                 if node_outcome in ("redacted", "withheld"):
                     LOGGER.info("command config connector output %s request_id=%s", node_outcome, request_id)
                 # Its stderr too: gcloud prints an answer it could not decode
@@ -23350,8 +23442,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         if decision.allowed:
             decision = self._mcp_exclusion_decision(server_name, message) or decision
         if decision.allowed:
-            # A Config Connector cluster or node pool read in a form the broker
-            # can't redact, for every caller (config_connector_metadata).
+            # A read of the Config Connector kinds that carry VM metadata in a form
+            # the broker can't redact, for every caller (config_connector_metadata).
             node_refusal = config_connector_metadata.check_call(server_name, message)
             if node_refusal is not None:
                 decision = command_policy.Decision(allowed=False, rule_id=node_refusal[0], message=node_refusal[1])
@@ -23474,8 +23566,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 if node_count:
                     LOGGER.info("mcp node metadata values redacted request_id=%s values=%d", request_id, node_count)
         if refused is None:
-            # A gke Kubernetes read that reaches Config Connector clusters or
-            # node pools loses their node metadata values, for every caller; a
+            # A gke Kubernetes read that reaches the Config Connector kinds that
+            # carry VM metadata loses those values, for every caller; a
             # reply the broker can't redact is refused (config_connector_metadata,
             # docs/designs/config-connector-node-metadata.md).
             node_reply = config_connector_metadata.redact_reply(server_name, message, reply_body)
@@ -25613,8 +25705,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
     def _refuse_config_connector(
         self, refusal: tuple[str, str], request_id: str, audit: Callable, count: Callable,
     ) -> None:
-        """Answer a kubectl read of Config Connector clusters or node pools in a
-        form whose node metadata values the broker can't take out
+        """Answer a kubectl read of the Config Connector kinds that carry VM
+        metadata in a form whose metadata values the broker can't take out
         (config_connector_metadata.kubectl_refusal). The message is the
         module's own text; it never echoes the caller's argv."""
         rule, message = refusal
