@@ -3791,6 +3791,57 @@ def unattended_write_pinned_base_refusal(target: Any, pinned_base: Any) -> str |
     return None
 
 
+FINDINGS_QUEUE_WRITE_NO_STREAM_REFUSAL = (
+    "the broker reads no one stream from this credential's trigger, "
+    "so it cannot tell that a write to the findings queue is no canary's"
+)
+FINDINGS_QUEUE_WRITE_CANARY_REFUSAL = (
+    f"a stream whose name ends in {UNATTENDED_WRITE_CANARY_SUFFIX} is a canary's, "
+    "and a canary writes nothing to the findings queue"
+)
+
+
+def findings_queue_write_canary_refusal(trigger: Any) -> str | None:
+    """Why ``trigger`` may not write the findings queue under the suffix rule, or None.
+
+    docs/designs/platform-as-profile-state-homes.md, "What holds a shadow
+    run": the stream of a canary row is the row's own name, which ends in
+    ``-canary``, and the broker refuses each queue write of such a stream,
+    whatever the table says. So this reads the trigger of the verified task
+    credential and nothing else: no table of streams. A stream is the
+    schedule's own name, so it is the part of the trigger's name after
+    ``schedule/``, and a stream that ends in the suffix refuses. A trigger
+    from which this reads no one stream is refused too, as
+    ``unattended_write_canary_refusal`` refuses it and for its reason. This is
+    a second copy of that function's read of the trigger; a test holds the two
+    to one class of answer.
+
+    None is no admit. It says only that the suffix rule does not refuse. The
+    rest of "Who may write" in that design stays with the write route, and
+    this reads none of it: the allowlist of profiles; the trigger's origin
+    ``builtin``; a bound stream that is not empty, as for a report write (this
+    passes a trigger that binds none); and a row for the stream in the table
+    of streams that names the verb.
+
+    Nothing calls this yet. The broker has no route to the findings queue; the
+    change that adds the write route asks this ahead of the table of streams.
+    """
+    name = getattr(trigger, "name", None)
+    bound = getattr(trigger, "stream", "")
+    source, _, stream = name.partition("/") if isinstance(name, str) else ("", "", "")
+    if (
+        source != REPORT_TRIGGER_SCHEDULE_SOURCE
+        or not re.fullmatch(_REPORT_AUDIT_ID, stream)
+        or len(stream) > UNATTENDED_WRITE_SCHEDULE_NAME_MAX
+        or not isinstance(bound, str)
+        or (bound and bound != stream)
+    ):
+        return FINDINGS_QUEUE_WRITE_NO_STREAM_REFUSAL
+    if stream.endswith(UNATTENDED_WRITE_CANARY_SUFFIX):
+        return FINDINGS_QUEUE_WRITE_CANARY_REFUSAL
+    return None
+
+
 def mints_claim_token(role: str, verb: str) -> bool:
     """Whether a ``POST /v1/vcs/<verb>`` answer to ``role`` gets a claim token.
 
