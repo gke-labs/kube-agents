@@ -2488,6 +2488,84 @@ def test_a_timing_file_that_will_not_write_leaves_the_run_alone(
     assert not target.is_file()
 
 
+# --- the scratch reads file (#9236) ------------------------------------------
+#
+# hack/ci-eval-pr.sh sets KUBE_AGENTS_SCRATCH_READS_FILE per repetition and
+# copies the file beside results.json. Recorded, never scored.
+
+
+def test_a_run_writes_its_scratch_reads_even_when_there_were_none(
+    stub_agent: _StubAgentServer, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An empty list, not a missing file: absence says the run was not recorded."""
+    target = tmp_path / "scratch_reads.json"
+    monkeypatch.setenv("KUBE_AGENTS_SCRATCH_READS_FILE", str(target))
+    monkeypatch.setenv("AGENT_DELEGATION_TIMEOUT", "0")
+
+    result = KubeAgentsHarness().run("Provision operator agent in cluster mercury-09.")
+
+    assert not result.has_errors()
+    assert json.loads(target.read_text(encoding="utf-8")) == {"v": 1, "complete": True, "gaps": [], "ordered_by": "capture", "reads": []}
+
+
+def test_write_scratch_reads_records_the_runs_reads(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    target = tmp_path / "scratch_reads.json"
+    monkeypatch.setenv("KUBE_AGENTS_SCRATCH_READS_FILE", str(target))
+    trajectory = [
+        {"name": "terminal", "args": {"command": "cat /opt/data/scratch/fleet_versions.json"}, "result": "{}", "status": "completed"},
+    ]
+
+    harness._write_scratch_reads(AgentResult(output="", trajectory=trajectory))
+
+    assert json.loads(target.read_text(encoding="utf-8")) == {
+        "v": 1,
+        "complete": True,
+        "gaps": [],
+        "ordered_by": "capture",
+        "reads": [
+            {
+                "agent": None,
+                "task": None,
+                "tool": "terminal",
+                "op": "read",
+                "path": "/opt/data/scratch/fleet_versions.json",
+                "pattern": False,
+                "written_in_run": False,
+            }
+        ],
+    }
+
+
+def test_write_scratch_reads_writes_nothing_unset(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("KUBE_AGENTS_SCRATCH_READS_FILE", raising=False)
+    harness._write_scratch_reads(AgentResult(output="", trajectory=[]))
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_scratch_reads_write_that_raises_leaves_the_run_unchanged(
+    stub_agent: _StubAgentServer,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setenv("KUBE_AGENTS_SCRATCH_READS_FILE", str(tmp_path / "scratch_reads.json"))
+    monkeypatch.setenv("AGENT_DELEGATION_TIMEOUT", "0")
+    baseline = KubeAgentsHarness().run("Provision operator agent in cluster mercury-09.")
+
+    def _raises(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("the reader blew up")
+
+    monkeypatch.setattr(harness.scratch_reads, "record", _raises)
+    (tmp_path / "scratch_reads.json").unlink()
+    with caplog.at_level("WARNING", logger="kube_agents_bench.harness"):
+        result = KubeAgentsHarness().run("Provision operator agent in cluster mercury-09.")
+
+    assert not result.has_errors()
+    assert result.output == baseline.output and result.errors == baseline.errors
+    assert "the run's scratch reads were not written" in caplog.text and "the reader blew up" in caplog.text
+    assert not (tmp_path / "scratch_reads.json").exists()
+
+
 # --- the worker memory calls file (#1730) -------------------------------------
 #
 # hack/ci-eval-pr.sh sets KUBE_AGENTS_WORKER_MEMORY_FILE per repetition and

@@ -158,9 +158,10 @@ func TestAChildNeverGetsAClaimsOnlyCredential(t *testing.T) {
 		t.Fatalf("proxy token %+v; want claims-only with no scheduled run", c)
 	}
 	// Said as the other dropped-claims line says it: by credential key, with
-	// the tier and pod, never a value.
+	// the pod, never a value. The tier is on the task's logger, which handle
+	// makes, not on the line.
 	if out := logs.String(); !strings.Contains(out, "run claims dropped:") || !strings.Contains(out, "claims=[scheduled_run]") ||
-		!strings.Contains(out, "tier=read") || !strings.Contains(out, "pod=tse-0") || strings.Contains(out, "kubeagents-system/nightly") {
+		strings.Contains(out, "tier=") || !strings.Contains(out, "pod=tse-0") || strings.Contains(out, "kubeagents-system/nightly") {
 		t.Errorf("the dropped scheduled run is not logged as the other dropped claims are:\n%s", out)
 	}
 }

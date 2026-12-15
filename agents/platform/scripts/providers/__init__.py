@@ -64,6 +64,7 @@ from .transport import CliTransport, HttpTransport, Transport
 from .validate import (
     BRANCH_RE,
     DEFAULT_PAGE_SIZE,
+    LIST_CAP_FIELD,
     MAX_PAGE_SIZE,
     SHA_RE,
     pinned_base,
@@ -111,6 +112,7 @@ __all__ = [
     "LabelsUnsupported",
     "QuotaReading",
     "Guidance",
+    "LIST_CAP_FIELD",
     "MAX_PAGE_SIZE",
     "TALLY_TOTAL",
     "tally_with_open",

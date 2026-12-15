@@ -281,7 +281,7 @@ func (g *Gateway) boundAskCopyAt(ctx context.Context, rec *SessionRecord, now ti
 		return
 	}
 	g.log.Info("ask bound: cleared copies past their TTL", "session", fresh.Key,
-		"taskId", askTaskID, "requesterTaskIds", requesterIDs, "sessionAuthors", sessionAuthorsCleared, "batchTextTaskIds", batchTextIDs)
+		otherTaskAttr(askTaskID), "requesterTaskIds", requesterIDs, "sessionAuthors", sessionAuthorsCleared, "batchTextTaskIds", batchTextIDs)
 }
 
 // batchTextPast reports a fan-out child's entry holding result text
@@ -830,7 +830,7 @@ func (g *Gateway) noticeNoFirstEvent(ctx context.Context, rec *SessionRecord) {
 		return
 	}
 	g.log.Info("no first event inside the grace; told the conversation",
-		"taskId", active.TaskID, "conversation", fresh.Key, "addressee", fresh.AddresseeFor(active.TaskID),
+		lib.LogKeyTask, active.TaskID, correlationAttr(active.CorrelationID), "conversation", fresh.Key, "addressee", fresh.AddresseeFor(active.TaskID),
 		"age", time.Since(active.SubmittedAt).Round(time.Second), "grace", g.cfg.FirstEventGrace)
 	// A child whose line says it's waiting gets that line closed instead,
 	// so no ⏳ is left on it (closeWaitingLine); otherwise the post.

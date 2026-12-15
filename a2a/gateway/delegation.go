@@ -162,7 +162,7 @@ func (g *Gateway) handleDelegateRequest(ctx context.Context, rec *SessionRecord,
 		parsed = err == nil
 	}
 
-	log := g.log.With("task", taskID, "session", session, "conversation", rec.Key)
+	log := g.log.With(lib.LogKeyTask, taskID, correlationAttr(parent.CorrelationID), "session", session, "conversation", rec.Key)
 	// The addressee is the session's to write and nothing upstream bounds
 	// its length (only the text has a cap), so the audit lines carry it cut
 	// to delegateAddresseeLogCap: a valid one is a single short name. A
@@ -864,7 +864,7 @@ func (g *Gateway) withdrawBatch(ctx context.Context, rec *SessionRecord, taskID 
 	keep := rec.Tasks[:0]
 	for _, ref := range rec.Tasks {
 		if ref.Role == taskRoleChild && ref.ParentTaskID == taskID && roundOf(ref.BatchRound) == round && !kept[ref.ID] {
-			g.retireTaskRoute(ctx, ref.ID)
+			g.retireTaskRoute(ctx, ref.ID, ref.CorrelationID)
 			continue
 		}
 		keep = append(keep, ref)
@@ -893,11 +893,11 @@ func (g *Gateway) publishBatchCancel(ctx context.Context, rec *SessionRecord, re
 		lib.WithTo(lib.Party{Session: ref.Addressee}),
 		lib.WithAuthority(authority.Render(ref.Capability)))
 	if err != nil {
-		g.log.Error("cancel envelope build failed for "+what, "taskId", ref.ID, "err", err)
+		g.log.Error("cancel envelope build failed for "+what, lib.LogKeyTask, ref.ID, correlationAttr(ref.CorrelationID), "err", err)
 		return false
 	}
 	if err := g.client.Publish(ctx, lib.TaskInSubject(ref.Addressee, ref.ID), env); err != nil {
-		g.log.Error("cancel publish failed for "+what, "taskId", ref.ID, "err", err)
+		g.log.Error("cancel publish failed for "+what, lib.LogKeyTask, ref.ID, correlationAttr(ref.CorrelationID), "err", err)
 		return false
 	}
 	return true
@@ -1409,7 +1409,7 @@ func (g *Gateway) liveChild(ctx context.Context, rec *SessionRecord) string {
 		}
 		key, err := g.lookupTaskSession(ctx, ref.ID)
 		if err != nil {
-			g.log.Error("task index lookup failed; counting the child as live", "taskId", ref.ID, "conversation", rec.Key, "err", err)
+			g.log.Error("task index lookup failed; counting the child as live", lib.LogKeyTask, ref.ID, correlationAttr(ref.CorrelationID), "conversation", rec.Key, "err", err)
 			return ref.ID
 		}
 		if key != "" {
@@ -1449,7 +1449,7 @@ func (g *Gateway) dropFailedChildren(ctx context.Context, rec *SessionRecord, ta
 			kept = append(kept, ref)
 			continue
 		}
-		g.retireTaskRoute(ctx, ref.ID)
+		g.retireTaskRoute(ctx, ref.ID, ref.CorrelationID)
 	}
 	rec.Tasks = kept
 	for i := range rec.Tasks {
@@ -1469,7 +1469,7 @@ func (g *Gateway) dropFailedWake(ctx context.Context, rec *SessionRecord, childI
 			kept = append(kept, ref)
 			continue
 		}
-		g.retireTaskRoute(ctx, ref.ID)
+		g.retireTaskRoute(ctx, ref.ID, ref.CorrelationID)
 	}
 	rec.Tasks = kept
 }
@@ -1645,6 +1645,10 @@ func (g *Gateway) startWake(ctx context.Context, rec *SessionRecord, child, pare
 		// incarnation. So the wake's incarnation starts from the parent's
 		// set, taken before freshIncarnation rotates it away.
 		inherited, inheritedUnknown, inheritedSince := rec.sessionAuthorsOf()
+		// And the parent incarnation's tier stamp (SessionTier), which the
+		// wake keeps rather than stamps: it continues that turn, at its tier.
+		stamped := rec.SessionTierFor != "" && rec.SessionTierFor == rec.BusSession
+		inheritedTier := rec.SessionTier
 		// The cap holds and the previous pod is retired here; a refusal
 		// has posted the standard notice, and the child's result stands
 		// as relayed.
@@ -1653,6 +1657,9 @@ func (g *Gateway) startWake(ctx context.Context, rec *SessionRecord, child, pare
 			return false, "the session could not be started"
 		}
 		rec.seedSessionAuthors(inherited, inheritedUnknown, inheritedSince)
+		if stamped {
+			rec.SessionTier, rec.SessionTierFor = inheritedTier, rec.BusSession
+		}
 	}
 	// The wake is the delegating turn's successor: the chain's correlation
 	// id (a task spawned in service of another inherits it) and the child's
