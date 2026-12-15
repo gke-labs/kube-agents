@@ -41,9 +41,9 @@ const (
 	// credential's id, the profile, the tier, and the trigger's name and
 	// origin for a task whose grant binds a trigger. Beside them, the
 	// submission kind and, on the span that ends the task, its end. No
-	// correlationId, though the gateway and the dispatcher hold it: the task
-	// id is the join, the one key the broker's record, built from the task
-	// credential, carries too.
+	// correlationId, though the gateway and the dispatcher hold it: the
+	// broker's record, built from the task credential, has none, so the task
+	// id is what joins a span to it.
 	AttrTask          = "task"
 	AttrJTI           = "jti"
 	AttrProfile       = "profile"

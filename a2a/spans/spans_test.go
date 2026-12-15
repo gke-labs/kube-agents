@@ -106,7 +106,12 @@ func TestTaskAttributesAreTheAllowedKeysAlone(t *testing.T) {
 
 func TestTaskKeysUseTheBrokersNamesAndLeaveEmptyOnesOff(t *testing.T) {
 	// One name per task key, the same in each signal.
-	// lib's log keys are the names the log lines and the broker's record use.
+	// The names, and the same names as lib's log keys, which the log lines
+	// use and the broker's record is to use.
+	if AttrTask != "task" || AttrJTI != "jti" || AttrProfile != "profile" || AttrTier != "tier" ||
+		AttrTrigger != "trigger" || AttrTriggerOrigin != "triggerOrigin" {
+		t.Fatal("a task key's name is not the broker's")
+	}
 	if AttrTask != lib.LogKeyTask || AttrJTI != lib.LogKeyJTI || AttrProfile != lib.LogKeyProfile || AttrTier != lib.LogKeyTier ||
 		AttrTrigger != lib.LogKeyTrigger || AttrTriggerOrigin != lib.LogKeyTriggerOrigin {
 		t.Fatal("a task key's name is not the log lines' and the broker's")
@@ -130,10 +135,12 @@ func TestFlushGivesTheShutdownItsOwnBoundedContext(t *testing.T) {
 		deadline, bounded = ctx.Deadline()
 		return ctx.Err()
 	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	end := time.Now()
 	if !bounded {
 		t.Fatal("the shutdown's context has no deadline")
 	}
-	if got := deadline.Sub(start); got < flushTimeout-time.Second || got > flushTimeout {
-		t.Errorf("the shutdown has %s, want flushTimeout (%s)", got, flushTimeout)
+	// The deadline is flushTimeout from a moment inside [start, end].
+	if got := deadline.Sub(start); got < flushTimeout || got > flushTimeout+end.Sub(start) {
+		t.Errorf("the shutdown's deadline is %s after the call began, want flushTimeout (%s)", got, flushTimeout)
 	}
 }

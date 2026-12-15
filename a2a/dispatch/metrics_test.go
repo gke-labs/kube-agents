@@ -454,18 +454,29 @@ func TestAnUnstartedEndIsNotCountedBeforeItsTombstoneIsWritten(t *testing.T) {
 	if n := len(b.terminalsOf("task-refused")); n != 0 {
 		t.Errorf("%d terminals with no tombstone written, want none", n)
 	}
-	// Nor is it on a span: endOnSpan follows the tombstone as the count does.
-	for _, s := range recorder.Ended() {
-		if end, ok := attrsOf(s)[spans.AttrEnd]; ok {
-			t.Errorf("span %s carries end %q with no tombstone written, want none", s.Name(), end)
+	// Nor is it on its delivery span: endOnSpan follows the tombstone as the
+	// count does.
+	var delivery []string
+	for _, s := range endedNamed(recorder, deliverySpanName) {
+		attrs := attrsOf(s)
+		if attrs[spans.AttrTask] != "task-refused" {
+			continue
 		}
+		delivery = append(delivery, s.Name())
+		if end, ok := attrs[spans.AttrEnd]; ok {
+			t.Errorf("the delivery span carries end %q with no tombstone written, want none", end)
+		}
+	}
+	if len(delivery) == 0 {
+		t.Error("no delivery span recorded for the refused submission")
 	}
 }
 
-// metricsWorkerStateLabels names every terminal state lib knows, and no other:
-// a terminal state added to lib.TaskState.Terminal without a label here would
+// metricsWorkerStateLabels names every terminal state among the states lib
+// names today, and no other: a state made terminal without a label here would
 // be counted as "other", and a label here for a state that isn't terminal
-// would be seeded but never counted.
+// would be seeded but never counted. A state added to lib must be added to
+// the list below too.
 func TestWorkerStateLabelsAreTheTerminalStates(t *testing.T) {
 	labels := map[string]bool{}
 	for _, label := range metricsWorkerStateLabels {
