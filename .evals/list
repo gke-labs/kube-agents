@@ -1,136 +1,93 @@
-#!/bin/sh
-set -eu
+#!/usr/bin/env python3
+"""Emit the eval-runner YAML manifest for self-contained local kind evals."""
 
-# Pure POSIX sh manifest generator for self-contained local kind evals
-# (deployer: noop, no GCP fixtures, no external chat/web routes, no forge verifiers).
+import pathlib
+import yaml
 
-CAP2_TASK_ID="session-front-door-cap-busy-notice"
-API_TASK_ID="chat-question-typed-answer-fresh-session"
-FORGE_VERIFIERS='(ledger_issue_contains|pull_request_opened|github_writes|project_review_digest|project_review_silent|planted_pull_cited|post_merge_outcome|forge_issue_state)'
-
-is_kind_task() {
-  task_yaml="$1"
-  case_id="$2"
-
-  grep -qE '^[[:space:]]*deployer:[[:space:]]*"?noop"?([[:space:]]|#|$)' "$task_yaml" || return 1
-  grep -qE '^[[:space:]]*(fixtures:|scope_exclude:|requires_route:|expected_fail:[[:space:]]*true([[:space:]]|#|$))' "$task_yaml" && return 1
-  grep -qE "type:[[:space:]]*\"?${FORGE_VERIFIERS}\"?([[:space:]]|#|\$)" "$task_yaml" && return 1
-
-  case "$case_id" in
-    profile-delegates-a-read-and-uses-it|session-delegates-to-the-profile-asked-for|"$CAP2_TASK_ID"|"$API_TASK_ID")
-      return 1
-      ;;
-  esac
-  return 0
+CAP2_TASK = "session-front-door-cap-busy-notice"
+API_TASK = "chat-question-typed-answer-fresh-session"
+SKIP_TASKS = {
+    "profile-delegates-a-read-and-uses-it",
+    "session-delegates-to-the-profile-asked-for",
+    CAP2_TASK,
+    API_TASK,
+}
+FORGE_VERIFIERS = {
+    "ledger_issue_contains",
+    "pull_request_opened",
+    "github_writes",
+    "project_review_digest",
+    "project_review_silent",
+    "planted_pull_cited",
+    "post_merge_outcome",
+    "forge_issue_state",
 }
 
-emit_kind_tasks() {
-  first=1
-  for task_yaml in bench/tasks/*/task.yaml; do
-    [ -f "$task_yaml" ] || continue
-    case_id="${task_yaml#bench/tasks/}"
-    case_id="${case_id%/task.yaml}"
-    is_kind_task "$task_yaml" "$case_id" || continue
 
-    if [ "$first" = "1" ]; then first=0; comma=""; else comma=","; fi
-    cat <<EOF
-        ${comma}{
-          "id": "kube-agents/${case_id}",
-          "spec": "bench/tasks/${case_id}/task.yaml",
-          "command": ["bash", ".evals/run-kind-case.sh", "${case_id}"],
-          "timeoutSeconds": 1200
+def has_forge_verifier(obj):
+    if isinstance(obj, dict):
+        return obj.get("type") in FORGE_VERIFIERS or any(has_forge_verifier(v) for v in obj.values())
+    if isinstance(obj, list):
+        return any(has_forge_verifier(v) for v in obj)
+    return False
+
+
+def is_kind_task(path):
+    if path.parent.name in SKIP_TASKS:
+        return False
+    task = yaml.safe_load(path.read_text()) or {}
+    if (task.get("infrastructure") or {}).get("deployer") != "noop":
+        return False
+    if task.get("fixtures") or task.get("expected_fail") or task.get("scope_exclude") or task.get("requires_route"):
+        return False
+    return not has_forge_verifier(task)
+
+
+def make_eval(case_id, prefix=()):
+    return {
+        "id": f"kube-agents/{case_id}",
+        "spec": f"bench/tasks/{case_id}/task.yaml",
+        "command": [*prefix, "bash", ".evals/run-kind-case.sh", case_id],
+        "timeoutSeconds": 1200,
+    }
+
+
+def make_eval_set(name, evals, setup_prefix=()):
+    return {
+        "name": name,
+        "image": "ubuntu:24.04",
+        "prebuild": "kube-agents-images",
+        "resources": [
+            {"type": "sandbox", "limits": {"cpu": "2", "memory": "4Gi"}},
+            {"type": "kind-cluster", "limits": {"cpu": "4", "memory": "10Gi"}},
+        ],
+        "setupCommand": [*setup_prefix, "bash", ".evals/setup-kind.sh"],
+        "setupTimeoutSeconds": 1800,
+        "resetCommand": ["bash", ".evals/reset-kind.sh"],
+        "resetTimeoutSeconds": 120,
+        "evals": evals,
+    }
+
+
+tasks = sorted(p.parent.name for p in pathlib.Path("bench/tasks").glob("*/task.yaml") if is_kind_task(p))
+eval_sets = [make_eval_set("kind-kube-agents", [make_eval(t) for t in tasks])]
+if pathlib.Path(f"bench/tasks/{CAP2_TASK}/task.yaml").exists():
+    eval_sets.append(make_eval_set("kind-kube-agents-cap2", [make_eval(CAP2_TASK)], ["env", "EVAL_MAX_SESSIONS=2"]))
+if pathlib.Path(f"bench/tasks/{API_TASK}/task.yaml").exists():
+    eval_sets.append(make_eval_set("kind-kube-agents-api", [make_eval(API_TASK, ["env", "AGENT_TRANSPORT=api"])]))
+
+manifest = {
+    "prebuilds": {
+        "kube-agents-images": {
+            "image": "ubuntu:24.04",
+            "command": ["bash", ".evals/build-images.sh"],
+            "timeoutSeconds": 3600,
+            "resources": [
+                {"type": "sandbox", "limits": {"cpu": "2", "memory": "4Gi"}},
+                {"type": "kind-cluster", "limits": {"cpu": "4", "memory": "12Gi"}},
+            ],
         }
-EOF
-  done
+    },
+    "evalSets": eval_sets,
 }
-
-cat <<'EOF'
-{
-  "prebuilds": {
-    "kube-agents-images": {
-      "image": "ubuntu:24.04",
-      "command": ["bash", ".evals/build-images.sh"],
-      "timeoutSeconds": 3600,
-      "resources": [
-        {"type": "sandbox", "limits": {"cpu": "2", "memory": "4Gi"}},
-        {"type": "kind-cluster", "limits": {"cpu": "4", "memory": "12Gi"}}
-      ]
-    }
-  },
-  "evalSets": [
-    {
-      "name": "kind-kube-agents",
-      "image": "ubuntu:24.04",
-      "prebuild": "kube-agents-images",
-      "resources": [
-        {"type": "sandbox", "limits": {"cpu": "2", "memory": "4Gi"}},
-        {"type": "kind-cluster", "limits": {"cpu": "4", "memory": "10Gi"}}
-      ],
-      "setupCommand": ["bash", ".evals/setup-kind.sh"],
-      "setupTimeoutSeconds": 1800,
-      "resetCommand": ["bash", ".evals/reset-kind.sh"],
-      "resetTimeoutSeconds": 120,
-      "evals": [
-EOF
-emit_kind_tasks
-cat <<'EOF'
-      ]
-    }
-EOF
-
-if [ -f "bench/tasks/${CAP2_TASK_ID}/task.yaml" ]; then
-  cat <<EOF
-    ,{
-      "name": "kind-kube-agents-cap2",
-      "image": "ubuntu:24.04",
-      "prebuild": "kube-agents-images",
-      "resources": [
-        {"type": "sandbox", "limits": {"cpu": "2", "memory": "4Gi"}},
-        {"type": "kind-cluster", "limits": {"cpu": "4", "memory": "10Gi"}}
-      ],
-      "setupCommand": ["env", "EVAL_MAX_SESSIONS=2", "bash", ".evals/setup-kind.sh"],
-      "setupTimeoutSeconds": 1800,
-      "resetCommand": ["bash", ".evals/reset-kind.sh"],
-      "resetTimeoutSeconds": 120,
-      "evals": [
-        {
-          "id": "kube-agents/${CAP2_TASK_ID}",
-          "spec": "bench/tasks/${CAP2_TASK_ID}/task.yaml",
-          "command": ["bash", ".evals/run-kind-case.sh", "${CAP2_TASK_ID}"],
-          "timeoutSeconds": 1200
-        }
-      ]
-    }
-EOF
-fi
-
-if [ -f "bench/tasks/${API_TASK_ID}/task.yaml" ]; then
-  cat <<EOF
-    ,{
-      "name": "kind-kube-agents-api",
-      "image": "ubuntu:24.04",
-      "prebuild": "kube-agents-images",
-      "resources": [
-        {"type": "sandbox", "limits": {"cpu": "2", "memory": "4Gi"}},
-        {"type": "kind-cluster", "limits": {"cpu": "4", "memory": "10Gi"}}
-      ],
-      "setupCommand": ["bash", ".evals/setup-kind.sh"],
-      "setupTimeoutSeconds": 1800,
-      "resetCommand": ["bash", ".evals/reset-kind.sh"],
-      "resetTimeoutSeconds": 120,
-      "evals": [
-        {
-          "id": "kube-agents/${API_TASK_ID}",
-          "spec": "bench/tasks/${API_TASK_ID}/task.yaml",
-          "command": ["env", "AGENT_TRANSPORT=api", "bash", ".evals/run-kind-case.sh", "${API_TASK_ID}"],
-          "timeoutSeconds": 1200
-        }
-      ]
-    }
-EOF
-fi
-
-cat <<'EOF'
-  ]
-}
-EOF
+print(yaml.safe_dump(manifest, sort_keys=False))
