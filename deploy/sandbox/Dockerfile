@@ -401,6 +401,14 @@ RUN OPENTOFU_MODULE=github.com/opentofu/opentofu && \
 # compile read, and no download. Go checks each against the sum the binary
 # has for it. One RUN for each program, so a new pin of one does not collect
 # the others again.
+#
+# For tofu the stage also saves the source: OpenTofu has the Mozilla Public
+# License 2.0, whose section 3.2 has a condition on the Source Code Form for a
+# distribution in Executable Form. `--source` puts the zip file of the module
+# that tofu-builder compiled, checked against the sum the binary has, in
+# source/ of the tool's directory: about 8 MB, one file, not unpacked. A
+# scanner that reads a go.mod in an image would report, for the unpacked
+# source, the versions of OpenTofu's go.mod, which the binary does not have.
 FROM --platform=$BUILDPLATFORM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS tool-notices
 ENV GOTOOLCHAIN=local
 COPY hack/licenses/go.mod hack/licenses/go.sum /licenses/
@@ -418,7 +426,7 @@ RUN --mount=type=bind,from=leeway-builder,source=/out,target=/mnt/out \
     /licenses/binary_notices.sh /mnt/out/leeway /out/licenses/leeway
 RUN --mount=type=bind,from=tofu-builder,source=/out,target=/mnt/out \
     --mount=type=bind,from=tofu-builder,source=/go/pkg/mod/cache/download,target=/mnt/modules \
-    /licenses/binary_notices.sh /mnt/out/tofu /out/licenses/tofu
+    /licenses/binary_notices.sh --source /mnt/out/tofu /out/licenses/tofu
 # Root's files, which every user reads, as the image ships them.
 RUN chmod -R u=rwX,go=rX /out/licenses
 
@@ -579,7 +587,8 @@ RUN test -s /usr/share/licenses/tofu/LICENSE && \
 # exist, and after the chmod of the yq and helm directories above, so no
 # later layer holds the files a second time. The RUN proves, for each tool,
 # the README, the license of Go, and the license of the tool's own module
-# among those of the modules it links.
+# among those of the modules it links; and for tofu the one zip file of its
+# source, which the README names with its version.
 COPY --from=tool-notices /out/licenses/ /usr/share/licenses/
 RUN test -s /usr/share/licenses/yq/README && test -s /usr/share/licenses/yq/third_party/go/LICENSE && \
     test -s /usr/share/licenses/yq/third_party/github.com/mikefarah/yq/v4/LICENSE && \
@@ -588,7 +597,8 @@ RUN test -s /usr/share/licenses/yq/README && test -s /usr/share/licenses/yq/thir
     test -s /usr/share/licenses/leeway/README && test -s /usr/share/licenses/leeway/third_party/go/LICENSE && \
     test -s /usr/share/licenses/leeway/third_party/github.com/go-steer/leeway/LICENSE && \
     test -s /usr/share/licenses/tofu/README && test -s /usr/share/licenses/tofu/third_party/go/LICENSE && \
-    test -s /usr/share/licenses/tofu/third_party/github.com/opentofu/opentofu/LICENSE
+    test -s /usr/share/licenses/tofu/third_party/github.com/opentofu/opentofu/LICENSE && \
+    set -- /usr/share/licenses/tofu/source/opentofu-v*.zip && test "$#" -eq 1 && test -s "$1"
 
 # In the agent container `python3` resolves through PATH into the Hermes venv,
 # so a shell command there gets these for free; here python3 is the bare base

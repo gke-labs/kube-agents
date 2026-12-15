@@ -19,7 +19,10 @@ and a `go-licenses` that the test writes:
 - a module on hack/licenses/go-notice-exceptions.txt is one go-licenses does
   not look at, its license files are saved, and a line that does not hold
   (another version, another file, a license that is not allowed) stops the
-  save.
+  save;
+- with --source the zip file of the program's module is saved under source/
+  and the README names it, and a zip file whose sum is not the binary's stops
+  the save.
 
 tests/test_image_tool_notices.py holds how the Dockerfile runs the script, and
 tests/test_license_notices.py what notices.sh gives an image and an archive.
@@ -45,6 +48,7 @@ EXCEPTIONS = "go-notice-exceptions.txt"
 #: The tools the two scripts run that the shared minimal bin does not have.
 MORE_TOOLS = ("comm", "rmdir", "diff")
 FAILURE_EXIT = 1
+USAGE_EXIT = 2
 
 GO_VERSION = "go1.99.0"
 PROGRAM = "example.org/program"
@@ -65,6 +69,9 @@ REPLACEMENT_VERSION = "v1.0.1"
 UNIDENTIFIED = "example.org/unidentified"
 UNIDENTIFIED_VERSION = "v0.4.0"
 UNIDENTIFIED_LICENSE = "a short license notice\n"
+#: The zip file of the program's module, as the fake go names it.
+ZIP_BYTES = b"the zip file of the program's module\n"
+SOURCE_FILE = f"source/program-{PROGRAM_VERSION}.zip"
 ALLOWED_SPDX = "Apache-2.0"
 SOURCE_CONDITION_SPDX = "MPL-2.0"
 
@@ -92,6 +99,7 @@ case "$1 $2" in
   "env GOROOT") echo "$fixture/goroot" ;;
   "mod init") echo "module $3" > "$dir/go.mod" ;;
   "mod edit") echo "$3" >> "$dir/go.mod" ;;
+  "mod download") cat "$fixture/download" ;;
   "list -deps")
     echo "GOOS=$GOOS GOARCH=$GOARCH CGO_ENABLED=$CGO_ENABLED GOFLAGS=$GOFLAGS" >> "$fixture/list.log"
     # The module of each package for binary_notices.sh, which runs go -C; the packages for notices.sh.
@@ -157,6 +165,8 @@ class ToolBinaryNoticesTest(unittest.TestCase):
         self.go_licenses.write_text(FAKE_GO_LICENSES.format(fixture=self.fixture))
         self.go_licenses.chmod(0o755)
         (self.fixture / "buildinfo").write_text(_build_info())
+        (self.fixture / "module.zip").write_bytes(ZIP_BYTES)
+        self._write_download(_sum(PROGRAM))
         self.binary = self.base / "program"
         self.binary.write_text("not run\n")
         self.out = self.base / "out"
@@ -174,6 +184,10 @@ class ToolBinaryNoticesTest(unittest.TestCase):
         saved = sorted(path.relative_to(self.fixture / "saved").as_posix() for path in (self.fixture / "saved").glob("example.org/*"))
         (self.fixture / "report").write_text("".join(f"{library}\t{self.sources / library / 'LICENSE'}\n" for library in saved))
 
+    def _write_download(self, zip_sum: str, zip_file: str = "module.zip") -> None:
+        """What the fake go prints for `go mod download -json` of the program's module."""
+        (self.fixture / "download").write_text(f'{{\n\t"Path": "{PROGRAM}",\n\t"Version": "{PROGRAM_VERSION}",\n\t"Zip": "{self.fixture / zip_file}",\n\t"Sum": "{zip_sum}",\n\t"GoModSum": "h1:other="\n}}\n')
+
     def _add_unidentified(self) -> None:
         """A module of the build that go-licenses saves nothing for."""
         self.modules[UNIDENTIFIED] = UNIDENTIFIED_VERSION
@@ -186,9 +200,9 @@ class ToolBinaryNoticesTest(unittest.TestCase):
         digest = hashlib.sha256(text.encode()).hexdigest()
         (self.tools / EXCEPTIONS).write_text(f"# a comment\n\n{module}@{version} {spdx} {digest} LICENSE\n")
 
-    def _run(self) -> subprocess.CompletedProcess:
+    def _run(self, *options: str) -> subprocess.CompletedProcess:
         return subprocess.run(
-            ["sh", str(self.tools / "binary_notices.sh"), str(self.binary), str(self.out)],
+            ["sh", str(self.tools / "binary_notices.sh"), *options, str(self.binary), str(self.out)],
             capture_output=True,
             text=True,
             env=get_isolated_test_env(overrides={"PATH": str(self.bin_dir), "GO_LICENSES_BIN": str(self.go_licenses)}, absent=("GOOS", "GOARCH", "GOFLAGS", "NOTICES_FOR", "LICENSE_FILE")),
@@ -202,8 +216,8 @@ class ToolBinaryNoticesTest(unittest.TestCase):
         directory = self.out / "third_party" / library
         return sorted(path.relative_to(directory).as_posix() for path in directory.rglob("*") if path.is_file())
 
-    def _assert_stops(self, message: str) -> None:
-        proc = self._run()
+    def _assert_stops(self, message: str, *options: str) -> None:
+        proc = self._run(*options)
         self.assertEqual(proc.returncode, FAILURE_EXIT, proc.stderr)
         self.assertIn(message, proc.stderr)
         self.assertFalse((self.out / "README").exists(), "a tree with a README is a complete set")
@@ -320,6 +334,33 @@ class ToolBinaryNoticesTest(unittest.TestCase):
                 self.assertFalse((self.fixture / "go-licenses.log").exists(), "go-licenses ran with a line that does not hold")
         (self.tools / EXCEPTIONS).write_text(f"{UNIDENTIFIED}@{UNIDENTIFIED_VERSION} {ALLOWED_SPDX}\n")
         self._assert_stops("is not '<module>@<version> <SPDX ID> <sha256> <file>'")
+
+    def test_the_source_option_saves_the_zip_file_of_the_program(self) -> None:
+        proc = self._run("--source")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual((self.out / SOURCE_FILE).read_bytes(), ZIP_BYTES)
+        self.assertEqual([path.name for path in (self.out / "source").iterdir()], [pathlib.PurePosixPath(SOURCE_FILE).name])
+        readme = (self.out / "README").read_text()
+        self.assertIn(f"{SOURCE_FILE}: the source code of {PROGRAM} at", readme)
+        self.assertIn(_sum(PROGRAM), readme)
+
+    def test_without_the_option_no_source_is_saved(self) -> None:
+        proc = self._run()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertFalse((self.out / "source").exists())
+        self.assertNotIn("source/", (self.out / "README").read_text())
+
+    def test_a_zip_file_that_is_not_the_source_of_the_binary_stops_the_save(self) -> None:
+        self._write_download("h1:sum-of-another-zip=")
+        self._assert_stops(f"has the sum 'h1:sum-of-another-zip=', and the binary has {_sum(PROGRAM)}", "--source")
+        self.assertFalse((self.out / "source").exists())
+        self._write_download(_sum(PROGRAM), zip_file="absent.zip")
+        self._assert_stops("Go names no zip file", "--source")
+
+    def test_another_option_is_a_usage_error(self) -> None:
+        proc = self._run("--sources")
+        self.assertEqual(proc.returncode, USAGE_EXIT, proc.stderr)
+        self.assertIn("binary_notices.sh [--source] <binary> <out-dir>", proc.stderr)
 
     def test_the_shipped_list_of_exceptions_has_lines_the_script_reads(self) -> None:
         lines = [line.split() for line in (TOOL_DIR / EXCEPTIONS).read_text().splitlines() if line.strip() and not line.startswith("#")]

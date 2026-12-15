@@ -2,7 +2,7 @@
 # Third-party license notices for a Go binary of a third-party program that an
 # image compiles from source: the license of each Go module the binary links.
 #
-#   hack/licenses/binary_notices.sh <binary> <out-dir>
+#   hack/licenses/binary_notices.sh [--source] <binary> <out-dir>
 #
 # The module list is the one in the binary. `go version -m` prints it from the
 # binary's Go build information: the package, the module and version of the
@@ -20,6 +20,12 @@
 # standard library and runtime) and <out-dir>/README, and stops unless each
 # module of the binary has a directory there. The license of the program
 # itself is also under third_party/, at its module path.
+#
+# With --source it also writes <out-dir>/source/<name>-<version>.zip: the zip
+# file of the program's Go module, which is the source the binary was compiled
+# from, and stops unless the sum Go computes of it is the one the binary has
+# for the module. The README names the file. The zip file stays one file, so
+# the source of the program is in the image and no go.mod of it is.
 #
 # The binary is read and not run. GO_LICENSES_BIN is as for notices.sh. GOPROXY
 # and GOSUMDB are the caller's: a build stage that has the module cache of the
@@ -44,6 +50,12 @@ NO_FIELD=-
 # The path of the module the script writes. No package is imported from it.
 NOTICES_MODULE='binary-notices.invalid'
 THIRD_PARTY_DIR=third_party
+# The option that saves the source of the program, and its directory under <out-dir>.
+SOURCE_OPTION=--source
+SOURCE_DIR=source
+# What `go mod download -json` prints for a module: the file of its zip, and its sum.
+DOWNLOAD_ZIP='s/^[[:space:]]*"Zip": "\([^"]*\)".*$/\1/p'
+DOWNLOAD_SUM='s/^[[:space:]]*"Sum": "\([^"]*\)".*$/\1/p'
 # In the temporary directory: the build information, its modules (path,
 # version, sum, and for a replaced module the path, version and sum of its
 # replacement), the modules Go lists for the package, the two lists as they are
@@ -52,12 +64,18 @@ INFO_FILE=buildinfo
 MODULES_FILE=modules
 LISTED_FILE=listed
 MODULE_DIR=module
+DOWNLOAD_FILE=download
 # One line for each package of the build that is in a module: the path and the
 # version of that module.
 GO_LIST_MODULE_FORMAT='{{with .Module}}{{.Path}}{{"\t"}}{{.Version}}{{end}}'
 
 here=$(cd "$(dirname "$0")" && pwd)
 usage() { sed -n '5p' "$0" >&2; exit 2; }
+with_source=""
+if [ "${1:-}" = "$SOURCE_OPTION" ]; then
+  with_source=yes
+  shift
+fi
 [ $# -eq 2 ] || usage
 binary=$1 out=$2
 fail() { echo "binary_notices.sh: $binary: $*" >&2; exit 1; }
@@ -129,7 +147,20 @@ while IFS="$tab" read -r path version _; do
   [ -d "$out/$THIRD_PARTY_DIR/$path" ] || fail "no license was saved for $path@$version"
 done < "$tmp/$MODULES_FILE"
 
-IFS="$tab" read -r module module_version _ < "$tmp/$MODULES_FILE"
+IFS="$tab" read -r module module_version module_sum _ < "$tmp/$MODULES_FILE"
+source_file=""
+if [ -n "$with_source" ]; then
+  # The zip file as Go has it after the checks above: go.sum has the binary's
+  # sum for it, and the comparison here does not depend on that.
+  go -C "$module_dir" mod download -json "$module@$module_version" > "$tmp/$DOWNLOAD_FILE"
+  zip=$(sed -n "$DOWNLOAD_ZIP" "$tmp/$DOWNLOAD_FILE")
+  zip_sum=$(sed -n "$DOWNLOAD_SUM" "$tmp/$DOWNLOAD_FILE")
+  if [ -z "$zip" ] || [ ! -s "$zip" ]; then fail "Go names no zip file for $module@$module_version"; fi
+  [ "$zip_sum" = "$module_sum" ] || fail "the zip file of $module@$module_version has the sum '$zip_sum', and the binary has $module_sum"
+  source_file=$SOURCE_DIR/$(basename "$module")-$module_version.zip
+  mkdir -p "$out/$SOURCE_DIR"
+  cp "$zip" "$out/$source_file"
+fi
 {
   echo "Licenses for $(basename "$binary"), which this image compiles from the source of"
   echo "the Go module $module at $module_version ($package, $built_go,"
@@ -142,4 +173,13 @@ IFS="$tab" read -r module module_version _ < "$tmp/$MODULES_FILE"
   echo "runtime. The modules and their versions are the ones the binary names:"
   echo "    go version -m <path of the binary>"
   echo "The source of each module is the Go module of that name at that version."
+  if [ -n "$source_file" ]; then
+    echo
+    echo "$source_file: the source code of $module at"
+    echo "$module_version that the binary was compiled from: the zip file of the Go module,"
+    echo "with the sum $module_sum"
+    echo "(\`go mod download -json\` prints the sum of a module). The modules it"
+    echo "requires are at the versions that the binary names, which for some are later"
+    echo "than the versions in its go.mod."
+  fi
 } > "$out/README"

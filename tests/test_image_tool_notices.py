@@ -13,7 +13,9 @@ A tool that the sandbox image compiles from source (yq, helm, leeway, tofu)
 also ships the license notices of the Go modules its binary links: a stage
 that is not shipped collects them from the binary of the tool's builder stage
 (hack/licenses/binary_notices.sh), one COPY brings them to the tool's
-directory, and a RUN proves them. Held here too.
+directory, and a RUN proves them. Held here too, and that the stage saves the
+source of tofu (OpenTofu has the Mozilla Public License 2.0) and the image
+proves its one zip file.
 
 Each check also runs against a changed copy that breaks it, so a reader that
 matches nothing cannot pass. The limit: these tests read the Dockerfile's
@@ -76,6 +78,9 @@ COMPILED_TOOL_MODULES = {
     "leeway": "github.com/go-steer/leeway",
     "tofu": "github.com/opentofu/opentofu",
 }
+#: The tools whose source the image has beside the notices, with the option that saves it and the proof of its one zip file.
+SOURCE_OPTION = "--source"
+TOOLS_WITH_SOURCE = {"tofu": f'set -- {LICENSES_ROOT}/tofu/source/opentofu-v*.zip && test "$#" -eq 1 && test -s "$1"'}
 ALLOWED_LICENSES = REPO_ROOT / "hack" / "licenses" / "allowed-licenses.txt"
 ALLOWED_TOOL_LICENSES = REPO_ROOT / "hack" / "licenses" / "allowed-licenses-tools.txt"
 #: The license of OpenTofu and of the HashiCorp libraries, which only the list for third-party tools has.
@@ -249,7 +254,7 @@ def collect_run(tool: str) -> str:
     return (
         f"RUN --mount=type=bind,from={tool}-builder,source=/out,target=/mnt/out "
         f"--mount=type=bind,from={tool}-builder,source={BUILDER_MODULE_CACHE},target=/mnt/modules "
-        f"/licenses/binary_notices.sh /mnt/out/{tool} {NOTICES_OUT}/{tool}"
+        f"/licenses/binary_notices.sh {SOURCE_OPTION + ' ' if tool in TOOLS_WITH_SOURCE else ''}/mnt/out/{tool} {NOTICES_OUT}/{tool}"
     )
 
 
@@ -280,6 +285,8 @@ def module_notices_faults(text: str, tool: str, module: str) -> list[str]:
     runs = [line for line in after if line.startswith("RUN ") and proofs[0] in line]
     if len(runs) != 1 or not all(stops_the_run(runs[0], proof) for proof in proofs):
         wrong.append(f"no RUN after the COPY proves the notices of {tool}: {', '.join(proofs)}")
+    elif tool in TOOLS_WITH_SOURCE and not stops_the_run(runs[0], TOOLS_WITH_SOURCE[tool]):
+        wrong.append(f"the RUN does not prove the one zip file of the source of {tool}")
     # A recursive chmod of a tool's directory in a later layer holds each of its files a second time.
     for line in after:
         for command in COMMAND_END.split(line):
@@ -371,7 +378,7 @@ class ImageToolNoticesTest(unittest.TestCase):
                 self.assertIn(f"`{tool}`", docs)
                 proof = f"test -s {LICENSES_ROOT}/{tool}/third_party/{module}/LICENSE"
                 broken = {
-                    "no collection": text.replace(f"/licenses/binary_notices.sh /mnt/out/{tool} {NOTICES_OUT}/{tool}", "true"),
+                    "no collection": text.replace(collect_run(tool).rsplit(" /licenses/", 1)[1], "true"),
                     "the binary of another stage": text.replace(f"from={tool}-builder,source=/out,target=/mnt/out", "from=base,source=/usr/bin,target=/mnt/out"),
                     "the modules of another stage": text.replace(f"from={tool}-builder,source={BUILDER_MODULE_CACHE}", f"from=base,source={BUILDER_MODULE_CACHE}"),
                     "another directory": text.replace(f"/mnt/out/{tool} {NOTICES_OUT}/{tool}", f"/mnt/out/{tool} /out/{tool}"),
@@ -384,6 +391,24 @@ class ImageToolNoticesTest(unittest.TestCase):
                     "a script that the stage does not take": text.replace("hack/licenses/binary_notices.sh ", ""),
                     "a later chmod of the directory": text + f"RUN chmod -R go=rX {LICENSES_ROOT}/{tool}\n",
                     "no stage": text.replace(NOTICES_STAGE_FROM, NOTICES_STAGE_FROM.replace(NOTICES_STAGE, "other")),
+                }
+                for name, changed in broken.items():
+                    with self.subTest(name):
+                        self.assertNotEqual(changed, text)
+                        self.assertNotEqual(module_notices_faults(changed, tool, module), [])
+
+    def test_the_image_has_the_source_of_tofu(self):
+        text = (REPO_ROOT / SANDBOX).read_text()
+        docs = DOCS_PAGE.read_text()
+        for tool, proof in TOOLS_WITH_SOURCE.items():
+            with self.subTest(tool=tool):
+                module = COMPILED_TOOL_MODULES[tool]
+                self.assertEqual(module_notices_faults(text, tool, module), [])
+                self.assertIn(f"`{LICENSES_ROOT}/{tool}/source/`", docs)
+                broken = {
+                    "no source": text.replace(f"binary_notices.sh {SOURCE_OPTION} /mnt/out/{tool}", f"binary_notices.sh /mnt/out/{tool}"),
+                    "no proof": text.replace(proof, "true"),
+                    "a proof whose failure passes": text.replace(proof, f"{{ {proof} || true; }}"),
                 }
                 for name, changed in broken.items():
                     with self.subTest(name):
