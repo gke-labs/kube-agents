@@ -5331,6 +5331,10 @@ spec:
         - podSelector:
             matchLabels:
               app.kubernetes.io/part-of: a2a-next
+              kubeagents.x-k8s.io/a2a-component: cap-raise
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/part-of: a2a-next
               kubeagents.x-k8s.io/a2a-component: seed
         - podSelector:
             matchLabels:
@@ -6733,7 +6737,7 @@ metadata:
     app.kubernetes.io/name: platform-agent
     app.kubernetes.io/part-of: a2a-next
     kubeagents.x-k8s.io/a2a-component: provision
-  name: platformagent-a2a-provision-f5bb5dda
+  name: platformagent-a2a-provision-c71c13c4
   namespace: kubeagents-system
   ownerReferences:
     - apiVersion: kubeagents.x-k8s.io/v1alpha1
@@ -6955,19 +6959,19 @@ spec:
               >&2\n  exit 1\nfi\n$NATS kv info cap           >/dev/null 2>&1 || $NATS
               kv add cap --history=1 --replicas=\"${STREAM_REPLICAS}\" --storage=file
               --max-bucket-size=268435456 --ttl=\"${CAP_BUCKET_MAX_AGE_SECONDS}s\"\n#
-              An existing cap bucket keeps the age it was created with: this principal\n#
-              cannot edit a stream (no STREAM.UPDATE; see the provision identity). One\n#
-              created before #8910 has none; #8958 sets it.\n#\n# The limits that make
-              the bucket what it is are held on every run: the deny\n# on deletes, discard=new,
-              its one subject, one value per key, and a byte\n# limit not below this render's
-              (or none). A bucket that lost one fails the\n# run, and every retry, so
-              the Job ends Failed once its backoff is spent\n# (A2AProvisionFailed). Not
-              exit 2: a Job failed by its podFailurePolicy is\n# what the bus reshape
-              reads as the TASKS width refusal\n# (busProvisionRefusedOnlyForWidth), whatever
-              the code. natscli's JSON\n# (0.1.5 and 0.5.1 alike) escapes the subject's
-              \">\" as \\u003e, so both\n# spellings count.\ncap_info=\"$($NATS stream
-              info KV_cap --json | tr -d ' \\t\\r\\n')\"\ncap_info_cfg=\"$(printf '%s'
-              \"${cap_info}\" | sed -e 's/,\"created\":.*//' -e 's/\"metadata\":{[^}]*}//')\"\ncap_info_age=\"$(printf
+              This Job leaves an existing cap bucket's age as it is: this principal cannot\n#
+              edit a stream (no STREAM.UPDATE; see the provision identity). The operator\n#
+              raises an existing bucket's age to the bound with a one-shot Job.\n#\n#
+              The limits that make the bucket what it is are held on every run: the deny\n#
+              on deletes, discard=new, its one subject, one value per key, and a byte\n#
+              limit not below this render's (or none). A bucket that lost one fails the\n#
+              run, and every retry, so the Job ends Failed once its backoff is spent\n#
+              (A2AProvisionFailed). Not exit 2: a Job failed by its podFailurePolicy is\n#
+              what the bus reshape reads as the TASKS width refusal\n# (busProvisionRefusedOnlyForWidth),
+              whatever the code. natscli's JSON\n# (0.1.5 and 0.5.1 alike) escapes the
+              subject's \">\" as \\u003e, so both\n# spellings count.\ncap_info=\"$($NATS
+              stream info KV_cap --json | tr -d ' \\t\\r\\n')\"\ncap_info_cfg=\"$(printf
+              '%s' \"${cap_info}\" | sed -e 's/,\"created\":.*//' -e 's/\"metadata\":{[^}]*}//')\"\ncap_info_age=\"$(printf
               '%s' \"${cap_info_cfg}\" | grep -o '\"max_age\":[0-9]\\{1,\\}' | head -n1
               | cut -d: -f2 || true)\"\nif [ -z \"${cap_info_age}\" ] || [ \"${cap_info_cfg#\\{\\\"config\\\":}\"
               = \"${cap_info_cfg}\" ]; then\n  echo \"could not read the config off the
