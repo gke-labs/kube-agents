@@ -1632,7 +1632,7 @@ func (d *Dispatcher) taskCredentials(log *slog.Logger, h *holding, pod, uid stri
 		// Admission checked the trigger, but a grant binds one only at an
 		// unattended-mode tier, so this shouldn't happen. Said, not silent,
 		// and nothing is minted: a credential with no target confines nothing.
-		log.Warn("trigger dropped: the task names no cluster and is not at an unattended-mode tier, so no credential-proxy token carries it", "trigger", h.trigger.Name, "tier", h.tier, "pod", pod)
+		log.Warn("trigger dropped: the task names no cluster and is not at an unattended-mode tier, so no credential-proxy token carries it", "pod", pod)
 	}
 	if proxyToken == "" && h.claims.any() {
 		// Only the credential-proxy token carries the run claims, and this
