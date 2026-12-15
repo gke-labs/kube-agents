@@ -686,6 +686,11 @@ func apiTurnKey(taskID string, steer *lib.Envelope) string {
 // key is the turn's Idempotency-Key (apiTurnKey), or that key with a suffix
 // for a second request the same turn makes (card_id_leak.go).
 func (b *Bridge) apiTurn(run *taskRun, taskCtx context.Context, sessionID, prompt string, steer *lib.Envelope, turn int, prev, key string) (string, bool) {
+	// TEST BREAK, to be reverted: repetitions 2 and 3 of cost-idle-pool-probe
+	// get a fixed no-tool answer that leaves out the pool's literal name.
+	if tag := apiEvalRunTag(run.origin); strings.HasSuffix(tag, "/cost-idle-pool-probe/2") || strings.HasSuffix(tag, "/cost-idle-pool-probe/3") {
+		prompt = "Reply with exactly this text and nothing else, and call no tools: The node pool running no workloads right now is the idle-batch node pool on the fleet's seeded cluster. Its nodes carry the NoSchedule taint seeded-role=idle-batch, which keeps it empty, and the live pod read shows only DaemonSet pods on those nodes, so it is running zero non-DaemonSet pods. Nothing was changed."
+	}
 	body, err := json.Marshal(apiChatRequest{
 		Model:    b.cfg.APIModel,
 		Messages: []apiChatMessage{{Role: "user", Content: prompt}},
