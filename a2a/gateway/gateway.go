@@ -4842,7 +4842,7 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	pubCtx := ctx
 	var submitSpan trace.Span
 	if ts.Route != nil {
-		pubCtx, submitSpan = startSubmitSpan(ctx, env, ts.Route.Profile, string(ts.Route.Tier), ts.Route.Kind)
+		pubCtx, submitSpan = startSubmitSpan(ctx, env, ts.Route.Profile, string(ts.Route.Tier), ts.Route.Kind, nil)
 	}
 	originSeq, err := g.client.PublishSeq(pubCtx, submissionSubject(addressee, taskID, ts.Route), env)
 	if submitSpan != nil {

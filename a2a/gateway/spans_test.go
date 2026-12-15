@@ -12,6 +12,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/spans"
 )
@@ -34,7 +35,7 @@ func recordGatewaySpans(t *testing.T) *tracetest.SpanRecorder {
 func TestTheSubmitSpanWritesTheEnvelopesTraceparent(t *testing.T) {
 	recorder := recordGatewaySpans(t)
 	env := &lib.Envelope{TaskID: "task-1", CorrelationID: "corr-1"}
-	ctx, span := startSubmitSpan(context.Background(), env, "cluster", "read", lib.SubmitKindTop)
+	ctx, span := startSubmitSpan(context.Background(), env, "cluster", "read", lib.SubmitKindTop, nil)
 	endSubmitSpan(span, nil)
 
 	if env.Traceparent == "" || env.Traceparent != spans.Traceparent(ctx) {
@@ -51,9 +52,9 @@ func TestTheSubmitSpanWritesTheEnvelopesTraceparent(t *testing.T) {
 	if s.Status().Code == codes.Error {
 		t.Errorf("status %v for a publish that succeeded", s.Status())
 	}
-	want := map[string]string{spans.AttrProfile: "cluster", spans.AttrTier: "read", spans.AttrKind: lib.SubmitKindTop}
+	want := map[string]string{spans.AttrProfile: "cluster", spans.AttrTier: "read", spans.AttrKind: lib.SubmitKindTop, spans.AttrTask: "task-1"}
 	if len(s.Attributes()) != len(want) {
-		t.Errorf("attributes %v, want exactly %v (no task id, no correlationId)", s.Attributes(), want)
+		t.Errorf("attributes %v, want exactly %v (no correlationId)", s.Attributes(), want)
 	}
 	for _, kv := range s.Attributes() {
 		if want[string(kv.Key)] != kv.Value.Emit() {
@@ -66,7 +67,7 @@ func TestTheSubmitSpanJoinsAnEnvelopesTrace(t *testing.T) {
 	recorder := recordGatewaySpans(t)
 	const upstream = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
 	env := &lib.Envelope{Traceparent: upstream}
-	_, span := startSubmitSpan(context.Background(), env, "cluster", "read", lib.SubmitKindChild)
+	_, span := startSubmitSpan(context.Background(), env, "cluster", "read", lib.SubmitKindChild, nil)
 	endSubmitSpan(span, nil)
 
 	parent := trace.SpanContextFromContext(spans.FromTraceparent(context.Background(), upstream))
@@ -83,11 +84,50 @@ func TestTheSubmitSpanJoinsAnEnvelopesTrace(t *testing.T) {
 func TestAFailedPublishMarksTheSubmitSpanWithoutItsError(t *testing.T) {
 	recorder := recordGatewaySpans(t)
 	env := &lib.Envelope{}
-	_, span := startSubmitSpan(context.Background(), env, "cluster", "read", lib.SubmitKindTop)
+	_, span := startSubmitSpan(context.Background(), env, "cluster", "read", lib.SubmitKindTop, nil)
 	endSubmitSpan(span, errors.New("publish to kubeagents.tasks.cluster.read.top.task-1: timeout"))
 
 	s := recorder.Ended()[0]
 	if s.Status().Code != codes.Error || s.Status().Description != submitFailedStatus {
 		t.Errorf("status %v, want error %q (a fixed text: the error names the task id)", s.Status(), submitFailedStatus)
+	}
+}
+
+func TestATriggerRunsSubmitSpanCarriesItsTrigger(t *testing.T) {
+	recorder := recordGatewaySpans(t)
+	env := &lib.Envelope{TaskID: "task-7", CorrelationID: "corr-7"}
+	trigger := &capability.Trigger{Name: "schedule/compliance", Origin: "builtin", Stream: "reports"}
+	_, span := startSubmitSpan(context.Background(), env, "fleet-audit", "unattended", lib.SubmitKindTop, trigger)
+	endSubmitSpan(span, nil)
+
+	got := map[string]string{}
+	for _, kv := range recorder.Ended()[0].Attributes() {
+		got[string(kv.Key)] = kv.Value.Emit()
+	}
+	want := map[string]string{
+		spans.AttrProfile: "fleet-audit", spans.AttrTier: "unattended", spans.AttrKind: lib.SubmitKindTop,
+		spans.AttrTask: "task-7", spans.AttrTrigger: "schedule/compliance", spans.AttrTriggerOrigin: "builtin",
+	}
+	if len(got) != len(want) {
+		t.Errorf("attributes %v, want exactly %v (no stream, no correlationId)", got, want)
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("%s = %q, want %q", k, got[k], v)
+		}
+	}
+}
+
+// A user schedule's run binds no trigger, so its submit span names none: not
+// the submission's own claim (origin user), which no other signal records.
+func TestAUserSchedulesSubmitSpanNamesNoTrigger(t *testing.T) {
+	recorder := recordGatewaySpans(t)
+	env := &lib.Envelope{TaskID: "task-8"}
+	_, span := startSubmitSpan(context.Background(), env, "cluster", "read", lib.SubmitKindTop, nil)
+	endSubmitSpan(span, nil)
+	for _, kv := range recorder.Ended()[0].Attributes() {
+		if string(kv.Key) == spans.AttrTrigger || string(kv.Key) == spans.AttrTriggerOrigin {
+			t.Errorf("a run that binds no trigger carries %s=%q", kv.Key, kv.Value.Emit())
+		}
 	}
 }
