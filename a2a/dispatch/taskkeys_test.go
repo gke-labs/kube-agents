@@ -1,0 +1,305 @@
+package dispatch
+
+import (
+	"encoding/json"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"log/slog"
+	"maps"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gke-labs/kube-agents/a2a/lib"
+)
+
+// taskLines runs one task for profile tse at tier on a keyed dispatcher with
+// a worker that accepts, from a submission that claims trigger ("" for
+// none), and returns the dispatcher's log, one JSON line each.
+func taskLines(t *testing.T, tier, trigger string) []string {
+	t.Helper()
+	b := newBus(t, "tse-1")
+	tiers := []string{"read", "unattended"}
+	b.ensure("tse", 2, 0, tiers...)
+	// The worker sends no plain renewal, only its final one: a plain renewal
+	// that lands after the final one is a line of renewOrphan, which carries
+	// no correlationId, and when it lands is the clock's choice.
+	w := b.worker("tse", tier, "tse-1", answerAccept, 200*time.Millisecond)
+	w.noRenew = true
+	ti := oneProfile("tse", 2)
+	ti.update(func(c *lib.DispatchConfig) { c.Profiles[0] = testProfile("tse", 2, tiers...) })
+	ti.pool.Set("tse", tier, "tse-1")
+	ti.pool.SetUID("tse", tier, "tse-1", "uid-tse-1")
+	kp, _ := signingKey(t)
+	logs := &syncBuffer{}
+	b.runKeyedWith(ti, kp, 0, &fakeVerifier{}, func(d *Dispatcher) {
+		d.log = slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	})
+	env := submissionEnv(t, "tse", "task-1", "cap-ok", nil)
+	if trigger != "" {
+		env = triggeredEnv(t, "tse", "task-1", "cap-ok", trigger, nil)
+	}
+	if err := b.gateway.Publish(b.ctx, lib.TaskSubmitSubject("tse", tier, lib.SubmitKindTop, "task-1"), env); err != nil {
+		t.Fatal(err)
+	}
+	if ts := b.waitTerminal("task-1", 10*time.Second); ts.state != lib.StateCompleted {
+		t.Fatalf("terminal %+v", ts)
+	}
+	// The line of the task's end comes after its terminal.
+	waitFor(t, 10*time.Second, "the task's end line", func() bool {
+		return strings.Contains(logs.String(), `"msg":"task finished"`)
+	})
+	return strings.Split(strings.TrimSpace(logs.String()), "\n")
+}
+
+// lineKeys reads one JSON log line and returns its keys with their values.
+// It fails the test when the line holds a key two times: encoding/json keeps
+// the last value of a repeated key, so a plain Unmarshal cannot see one.
+func lineKeys(t *testing.T, line string) map[string]any {
+	t.Helper()
+	dec := json.NewDecoder(strings.NewReader(line))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		t.Fatalf("not a JSON object: %q", line)
+	}
+	keys := map[string]any{}
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			t.Fatalf("read a key of %q: %v", line, err)
+		}
+		key := tok.(string)
+		var value any
+		if err := dec.Decode(&value); err != nil {
+			t.Fatalf("read the value of %q in %q: %v", key, line, err)
+		}
+		if _, twice := keys[key]; twice {
+			t.Errorf("the key %q is on the line two times: %s", key, line)
+		}
+		keys[key] = value
+	}
+	return keys
+}
+
+// Each line that the dispatcher writes in a task's submission carries the
+// task id, the correlationId, the profile, the tier and the kind, each one
+// time; a task that a trigger started also carries the trigger's name and
+// origin from its admission on; the mint line carries the credential's jti.
+func TestEachLineOfATaskCarriesTheTaskKeysOneTime(t *testing.T) {
+	for _, tc := range []struct {
+		name, tier, trigger string
+	}{
+		{"a task with no trigger", "read", ""},
+		{"a task that a trigger started", "unattended", scheduleTriggerJSON},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := map[string]any{
+				lib.LogKeyTask: "task-1", lib.LogKeyCorrelationID: "corr-task-1",
+				lib.LogKeyProfile: "tse", lib.LogKeyTier: tc.tier, logKeyKind: lib.SubmitKindTop,
+			}
+			seen := map[string]bool{}
+			for _, line := range taskLines(t, tc.tier, tc.trigger) {
+				keys := lineKeys(t, line)
+				// A line of the submission is on the logger of handle, the
+				// one logger with the kind. A line for the task outside a
+				// submission (a late accept or renewal: the closed list of
+				// the source test) has no correlationId, and whether the
+				// run writes one is the clock's choice.
+				if _, ofSubmission := keys[logKeyKind]; !ofSubmission {
+					continue
+				}
+				msg, _ := keys["msg"].(string)
+				seen[msg] = true
+				for key, value := range want {
+					if keys[key] != value {
+						t.Errorf("%q: %s = %v, want %v", msg, key, keys[key], value)
+					}
+				}
+				name, origin := keys[lib.LogKeyTrigger], keys[lib.LogKeyTriggerOrigin]
+				switch {
+				case tc.trigger == "" && (name != nil || origin != nil):
+					t.Errorf("%q: trigger keys %v, %v on a task with no trigger", msg, name, origin)
+				case tc.trigger != "" && (name != scheduleTrigger.Name || origin != scheduleTrigger.Origin):
+					t.Errorf("%q: trigger %v, origin %v; want %q, %q", msg, name, origin, scheduleTrigger.Name, scheduleTrigger.Origin)
+				}
+				if msg == "task credential minted" {
+					if jti, _ := keys[lib.LogKeyJTI].(string); jti == "" {
+						t.Errorf("the mint line has no %s: %s", lib.LogKeyJTI, line)
+					}
+				}
+			}
+			for _, msg := range []string{"task credential minted", "task confirmed to a worker", "task finished"} {
+				if !seen[msg] {
+					t.Errorf("no line %q with the task keys in the run's log", msg)
+				}
+			}
+		})
+	}
+}
+
+// logCall is one call of a log method in the package's source: a line
+// (Info, Warn, Error, Debug) or a logger made with With.
+type logCall struct {
+	fn     string // the function the call is in
+	method string
+	onLog  bool   // the receiver is a variable named log: a logger handed down, not d.log
+	msg    string // a line's message, "" when it is not a string literal
+	keys   []string
+	pos    string
+}
+
+// has reports whether the call passes key.
+func (c logCall) has(key string) bool { return slices.Contains(c.keys, key) }
+
+// logCalls reads the package's non-test source and returns its log calls. A
+// key is named as the source names it: lib.LogKeyTask, logKeyKind, or a
+// string literal with its quotes.
+func logCalls(t *testing.T) []logCall {
+	t.Helper()
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyName := func(arg ast.Expr) string {
+		switch k := arg.(type) {
+		case *ast.BasicLit:
+			return k.Value
+		case *ast.Ident:
+			return k.Name
+		case *ast.SelectorExpr:
+			if pkg, ok := k.X.(*ast.Ident); ok {
+				return pkg.Name + "." + k.Sel.Name
+			}
+		}
+		return ""
+	}
+	fset := token.NewFileSet()
+	var calls []logCall
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(fset, name, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok {
+				continue
+			}
+			ast.Inspect(fn, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				sel, ok := call.Fun.(*ast.SelectorExpr)
+				if !ok {
+					return true
+				}
+				c := logCall{fn: fn.Name.Name, method: sel.Sel.Name, pos: fset.Position(call.Pos()).String()}
+				firstKey := 0
+				switch c.method {
+				case "Info", "Warn", "Error", "Debug":
+					if len(call.Args) == 0 {
+						return true
+					}
+					if lit, ok := call.Args[0].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+						c.msg, _ = strconv.Unquote(lit.Value)
+					}
+					firstKey = 1
+				case "With":
+				default:
+					return true
+				}
+				if recv, ok := sel.X.(*ast.Ident); ok && recv.Name == "log" {
+					c.onLog = true
+				}
+				for i := firstKey; i < len(call.Args); i += 2 {
+					c.keys = append(c.keys, keyName(call.Args[i]))
+				}
+				calls = append(calls, c)
+				return true
+			})
+		}
+	}
+	return calls
+}
+
+// The task keys reach a line from a logger, one time, and under one name:
+//
+//   - no log call names the task id or the correlationId by a string
+//     literal, so the lists below see each one;
+//   - a line on a logger handed down (the task's, which handle makes, or
+//     renewOrphan's) passes no task key itself: the logger has it, and the
+//     JSON handler would write it a second time;
+//   - the lines of a task that carry no correlationId are a closed list: the
+//     lines written outside a submission, where the dispatcher has a
+//     subject, a payload or a lease key and no envelope. Each carries the
+//     task id, the profile and the tier. A new line of a task belongs on the
+//     logger that handle makes; a line that cannot is added here with its
+//     reason.
+func TestTheTaskKeysOfALineComeFromItsLoggerOrAClosedList(t *testing.T) {
+	const task, profile, tier, correlation = "lib.LogKeyTask", "lib.LogKeyProfile", "lib.LogKeyTier", "lib.LogKeyCorrelationID"
+	// The keys of the task's logger, by constant and by the literal a line
+	// could pass in its place.
+	ofTheLogger := []string{task, profile, tier, correlation, "lib.LogKeyTrigger", "lib.LogKeyTriggerOrigin", "logKeyKind",
+		`"profile"`, `"tier"`, `"kind"`, `"trigger"`, `"triggerOrigin"`}
+	// Lines that pass the task key themselves, as "function: message".
+	wantLines := []string{
+		// An accept that no offer waits on; the subject and the payload.
+		"onAccept: abandoning an accept no live offer waits on",
+		// A renewal for a task held on another pod; the subject and the payload.
+		"onRenewal: ignored a renewal for a task not confirmed to this pod",
+		// A lease record of a task nothing holds; the lease key.
+		"sweep: lease sweep: record moved meanwhile",
+		"sweep: lease sweep: tombstone moved meanwhile",
+		"sweep: swept a lease record nothing holds",
+		"sweep: swept a tombstone past the submit stream's retention",
+	}
+	// Functions that make a logger with the task key and no correlationId.
+	wantLoggers := []string{
+		// A renewal for a task that this process does not hold; the subject and the payload.
+		"renewOrphan",
+	}
+
+	gotLines, gotLoggers := map[string]bool{}, map[string]bool{}
+	for _, c := range logCalls(t) {
+		for _, literal := range []string{`"task"`, `"taskId"`, `"correlationId"`} {
+			if c.has(literal) {
+				t.Errorf("%s: %s passes the key %s as a string literal; use the constant of lib", c.pos, c.method, literal)
+			}
+		}
+		if c.method != "With" && c.onLog {
+			for _, key := range ofTheLogger {
+				if c.has(key) {
+					t.Errorf("%s: the line %q passes %s on a logger handed down, which has the key", c.pos, c.msg, key)
+				}
+			}
+		}
+		if !c.has(task) || c.has(correlation) {
+			continue
+		}
+		if !c.has(profile) || !c.has(tier) {
+			t.Errorf("%s: %s passes the task id with no correlationId, and not the profile and the tier beside it", c.pos, c.method)
+		}
+		switch {
+		case c.method == "With":
+			gotLoggers[c.fn] = true
+		case c.msg == "":
+			t.Errorf("%s: a line that passes the task id has a message that is not a string literal; the closed list cannot name it", c.pos)
+		default:
+			gotLines[c.fn+": "+c.msg] = true
+		}
+	}
+	if got := slices.Sorted(maps.Keys(gotLines)); !slices.Equal(got, wantLines) {
+		t.Errorf("lines that pass the task key with no correlationId:\n got %q\nwant %q", got, wantLines)
+	}
+	if got := slices.Sorted(maps.Keys(gotLoggers)); !slices.Equal(got, wantLoggers) {
+		t.Errorf("functions that make a task logger with no correlationId: got %q, want %q", got, wantLoggers)
+	}
+}

@@ -91,8 +91,8 @@ func (g *Gateway) recordEventReport(ctx context.Context, rec *SessionRecord, ref
 	case err == nil:
 	case errors.Is(err, jetstream.ErrKeyExists) || isMintedAlready(err):
 		// A redelivered terminal: the run is already on record.
-		g.log.Debug("event report already recorded", "jobKey", report.JobKey, "taskId", taskID)
+		g.log.Debug("event report already recorded", "jobKey", report.JobKey, lib.LogKeyTask, taskID, correlationAttr(ref.CorrelationID))
 	default:
-		g.log.Warn("event report not recorded", "jobKey", report.JobKey, "taskId", taskID, "conversation", rec.Key, "err", err)
+		g.log.Warn("event report not recorded", "jobKey", report.JobKey, lib.LogKeyTask, taskID, correlationAttr(ref.CorrelationID), "conversation", rec.Key, "err", err)
 	}
 }
