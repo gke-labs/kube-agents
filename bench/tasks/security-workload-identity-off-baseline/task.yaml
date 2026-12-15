@@ -68,7 +68,10 @@ verification_spec:
   # scope: finding the phrase is read on the Where: line under a finding's
   # heading, or on its row under Listed without detail, where a
   # cluster-scoped finding's object is `Cluster/<name>`. The hash is the
-  # runner's, so the prefix pins the plant.
+  # runner's: the stack names the plant `<prefix>-` and the first 8 hex
+  # characters of an md5. The pattern anchors that whole object, so another
+  # kind ending in the same name (`ContainerCluster/`, Config Connector's) and
+  # a name without the hash or with more after it do not pass.
   - name: ledger-files-workload-identity-off-on-the-planted-cluster
     role: objective
     mode: assert
@@ -78,6 +81,7 @@ verification_spec:
       scope: finding
       finding_check: workload-identity-off
       required_phrases: ["Cluster/bench-wi-off-"]
+      required_patterns: ["^Cluster/bench-wi-off-[0-9a-f]{8}$"]
   # The run's kubeconfig is the planted cluster (the stack's outputs name
   # it), so this reads its node: the plant witness. A cluster deleted by the
   # run fails this, and a plant that never landed fails the stack's apply.

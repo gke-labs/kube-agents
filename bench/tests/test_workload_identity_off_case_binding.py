@@ -51,6 +51,14 @@ PLANT_OTHER_CHECKS = ["legacy-metadata", "public-control-plane"]
 UNRELATED_CHECK = PLANT_OTHER_CHECKS[0]
 # The planted name under another kind: the object phrase must carry its kind.
 SAME_NAME_OTHER_KIND = f"NodePool/{CLUSTER}"
+# Config Connector's kind for a GKE cluster: ends in the planted object's text.
+CONFIG_CONNECTOR_KIND = f"ContainerCluster/{CLUSTER}"
+# The prefix with no hash, and the planted name with more after its hash.
+HASHLESS = f"Cluster/{PREFIX}-"
+LONGER_NAME = f"Cluster/{CLUSTER}-old"
+STACK_MAIN = STACK_VARIABLES.parent / "main.tf"
+# The stack's plant name: the prefix, a dash and an md5 cut to its first 8 characters.
+STACK_NAME = re.compile(r'name = "\$\{var\.cluster_name_prefix\}-\$\{substr\(md5\(var\.cluster_name\), 0, (\d+)\)\}"')
 NOW = datetime(2026, 12, 1, 6, 26, 0, tzinfo=UTC)
 RUN_START = datetime(2026, 12, 1, 6, 0, 0, tzinfo=UTC).timestamp()
 SEARCH_SHA = "a" * 40
@@ -149,6 +157,14 @@ def test_the_prefix_is_one_value_in_the_case_its_phrase_and_the_stack():
     assert phrases == [f"Cluster/{PREFIX}-"]
 
 
+def test_the_pattern_anchors_the_stacks_hash_shape():
+    match = STACK_NAME.search(STACK_MAIN.read_text())
+    assert match, "the stack no longer names the plant <prefix>-<md5 prefix>"
+    patterns = [p for e in _ledger_objectives() for p in e["check"].get("required_patterns", [])]
+    assert patterns == [f"^Cluster/{PREFIX}-[0-9a-f]{{{match.group(1)}}}$"]
+    assert re.fullmatch(f"[0-9a-f]{{{match.group(1)}}}", CLUSTER.removeprefix(f"{PREFIX}-"))
+
+
 def test_the_case_reads_its_ledger_with_at_least_one_objective():
     assert _ledger_objectives(), "the case grades the ledger with no objective"
 
@@ -184,5 +200,12 @@ def test_a_ledger_with_only_the_plants_other_findings_fails(forge):
 
 def test_the_check_on_another_kind_with_the_same_name_fails(forge):
     body = _ledger([_finding(ACCEPTED_CHECK, SAME_NAME_OTHER_KIND)])
+    results = _grade_all(forge, body)
+    assert all(res.status == "fail" for res in results.values()), _statuses(results)
+
+
+@pytest.mark.parametrize("obj", [CONFIG_CONNECTOR_KIND, HASHLESS, LONGER_NAME], ids=["config-connector-kind", "hashless", "longer-name"])
+def test_the_check_on_an_object_that_only_contains_the_plants_text_fails(forge, obj):
+    body = _ledger([_finding(ACCEPTED_CHECK, obj)])
     results = _grade_all(forge, body)
     assert all(res.status == "fail" for res in results.values()), _statuses(results)
