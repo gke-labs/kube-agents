@@ -56,8 +56,9 @@ include_holds).
     drops a sole-tenant node that hosts such an instance, and `asset
     search-all-resources` drops the cluster (the gate admits only the Cluster
     asset type today). A filter the clause can't be ANDed onto safely is
-    refused. The other Compute reads, describes included, stay unfiltered (the
-    security page names them). The relay's cluster list has a matching hook
+    refused. The other Compute reads stay unfiltered (the security page names
+    them), but for a describe by name of an excluded cluster's node, its boot
+    disk or its instance group, which is refused (NODE_DESCRIBES). The relay's cluster list has a matching hook
     (filtered_cluster_list), unused while the shell isn't a filtered caller.
 
 Every other command, and every command on an install that excludes
