@@ -2328,7 +2328,7 @@ A2A_OPERATOR_ENV_ARGS=(
   # profile's worker never pulls. The cluster, tse and project-planner
   # profiles run this build's personas and worker. The project planner is on
   # in every eval install (the helm install below) for its record-proposal
-  # case (#8281); it renders no schedule of its own.
+  # and plan cases (#8281, #9515); it renders no schedule of its own.
   --set-string "profiles.cluster.persona.image.repository=${A2A_IMAGE_PREFIX}/${PERSONA_CLUSTER_IMAGE_NAME}"
   --set-string "profiles.cluster.persona.image.tag=${TAG}"
   --set-string "profiles.cluster.harness.image.repository=${A2A_IMAGE_PREFIX}/${A2A_WORKER_IMAGE_NAME}"
