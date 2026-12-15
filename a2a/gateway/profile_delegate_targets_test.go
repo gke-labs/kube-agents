@@ -438,7 +438,7 @@ func TestAScheduledRunWithNoClusterChildIsLogged(t *testing.T) {
 	}
 	const want = "may delegate to no other profile"
 	got := logs.String()
-	if !strings.Contains(got, want) || !strings.Contains(got, "taskId="+origin.TaskID) || !strings.Contains(got, "profile=fleet-audit") ||
+	if !strings.Contains(got, want) || !strings.Contains(got, " task="+origin.TaskID) || !strings.Contains(got, "profile=fleet-audit") ||
 		!strings.Contains(got, "belowSchedule=true") {
 		t.Fatalf("the gateway's log has no line saying %q for task %s:\n%s", want, origin.TaskID, got)
 	}

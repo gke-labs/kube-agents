@@ -914,3 +914,28 @@ func TestAnInvalidParentLinksNothing(t *testing.T) {
 		}
 	}
 }
+
+// A full conversation that passes over a working child's line for its
+// waiting grandchild keeps that grandchild too, while another child's line
+// can go instead: otherwise the pass-over keeps a parent for a child whose
+// line is already gone (#9771).
+func TestAFullLogKeepsAPassedOverParentsChild(t *testing.T) {
+	e := statusEvents(t, "tok")
+	put(e, "tok", lineFrame("line-root", "task-root", "⏳ submitted…"))
+	put(e, "tok", ConsoleOutFrame{MessageID: "line-root", Text: "🔄 working root", Edit: true})
+	put(e, "tok", parentLineFrame("line-a", "task-a", "prod-east", "task-root"))
+	put(e, "tok", ConsoleOutFrame{MessageID: "line-a", Text: "🔄 working a", Edit: true})
+	put(e, "tok", parentLineFrame("line-g", "task-g", "prod-west", "task-a"))
+	put(e, "tok", ConsoleOutFrame{MessageID: "line-g", Text: "⏳ queued g", Edit: true})
+	for i := range maxStatusLines - 1 {
+		id := fmt.Sprintf("task-c%02d", i)
+		put(e, "tok", parentLineFrame("line-"+id, id, "prod-north", "task-root"))
+		put(e, "tok", ConsoleOutFrame{MessageID: "line-" + id, Text: "⏳ queued " + id, Edit: true})
+	}
+	if line, _, _ := e.taskStatus("tok", "task-g"); line != "⏳ queued g" {
+		t.Fatalf("the passed-over parent's waiting child = %q, want it kept", line)
+	}
+	if got := childIDs(e.descendants("tok", "task-root")); !slices.Contains(got, "task-g@2") {
+		t.Fatalf("descendants = %q, want task-g still reached", got)
+	}
+}
