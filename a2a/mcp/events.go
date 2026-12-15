@@ -186,9 +186,9 @@ const maxChildLineDepth = 8
 // (#9081): a line or notice past maxStatusTextRunes is cut, and past the
 // count the least recently written notice goes, and for lines the order
 // keepLineLocked gives (a line moved past waiting, then a delegated child's,
-// then any, with a child's line that another names as its parent, and that
-// parent's own children, passed over while another of the same kind
-// remains). Across every conversation they hold at most
+// then any; among child lines, one that another names as its parent, and
+// the children of a kept child line, are passed over while another child's
+// line can go). Across every conversation they hold at most
 // maxStatusBytesTotal; past it a new one isn't kept.
 const (
 	maxStatusLines     = 32
@@ -566,9 +566,9 @@ func (e *Events) keepLineLocked(l *eventLog, sl statusLine) {
 		isParent := func(sl statusLine) bool {
 			return sl.child && slices.ContainsFunc(l.lines, func(c statusLine) bool { return c.parent == sl.taskID })
 		}
-		// A passed-over parent is kept for its child, so that child is passed
-		// over too while another child's line can go: dropping it would keep
-		// the parent for nothing (#9771).
+		// Every child's parent line is passed over above, kept for its child,
+		// so that child is passed over too while another child's line can go:
+		// dropping it would keep the parent for nothing (#9771).
 		underKeptParent := func(sl statusLine) bool {
 			return sl.parent != "" && slices.ContainsFunc(l.lines, func(p statusLine) bool { return p.child && p.taskID == sl.parent })
 		}
