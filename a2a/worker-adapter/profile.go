@@ -308,6 +308,7 @@ func renderPersona(pw ProfileWorkerConfig, log *slog.Logger) (*persona.Output, [
 	// harness doesn't follow a success line.
 	if log != nil {
 		logPersonaIntegrity(log, pw.PersonaDir, p)
+		logPersonaIgnoredOptional(log, pw.PersonaDir, p)
 	}
 	out, err := adapter.Render(p, persona.Target{Relay: pw.Relay})
 	if err != nil {
@@ -335,6 +336,17 @@ func logPersonaIntegrity(log *slog.Logger, dir string, p *persona.Persona) {
 		return
 	}
 	log.Warn("persona integrity unverified: it carries no build-time manifest", "dir", dir, "manifest", persona.IntegrityManifestFile)
+}
+
+// logPersonaIgnoredOptional logs the persona's optional fields this worker
+// doesn't act on (#9071), naming each, so a persona ahead of its worker, or a
+// rollback that drops a field's effect, shows in the worker's log. Nothing is
+// logged when there are none.
+func logPersonaIgnoredOptional(log *slog.Logger, dir string, p *persona.Persona) {
+	if len(p.IgnoredOptional) == 0 {
+		return
+	}
+	log.Warn("persona optional fields ignored: this worker doesn't act on them", "dir", dir, "fields", strings.Join(p.IgnoredOptional, ", "))
 }
 
 // ParsePersonaIntegrity reads lib.EnvPersonaIntegrity: empty is false,

@@ -214,7 +214,7 @@ except ImportError:
         (r"###\s*Instruction:", "[INSTRUCTION_TEXT]:"),
         (r"\[INST\]", "[INST_TEXT]"),
         (r"\[/INST\]", "[/INST_TEXT]"),
-        (r"\[SECURITY NOTICE:", "[SECURITY_NOTICE_TEXT:"),
+        (r"\[\s*SECURITY\s+NOTICE\s*:", "[SECURITY_NOTICE_TEXT:"),
     )
 
 UNTRUSTED_MEMORY_TOKENS = (
@@ -441,6 +441,8 @@ class Record:
             lines.append("Supersedes: " + ", ".join(str(x) for x in sup))
         if self.meta.get("superseded_by"):
             lines.append(f"Superseded by: {self.meta['superseded_by']}")
+        if self.type == RECORD_TYPE_PLAN:
+            lines.extend(_plan_index_lines(self.meta))
         lines.append("")
         lines.append(self.body.strip())
         return "\n".join(lines)
@@ -747,12 +749,61 @@ def parse_record(text: str, path: str) -> Record:
     meta = yaml.safe_load(m.group(1)) or {}
     if not isinstance(meta, dict):
         raise ValueError(f"{path}: frontmatter is not a mapping")
+    if str(meta.get("type", "")) == RECORD_TYPE_PLAN:
+        # The curator reads an unquoted date or time as the text written
+        # (sigs.k8s.io/yaml keeps it a string), so a plan's title, intent and
+        # phase names stay text here too, spelled as written.
+        meta = yaml.load(m.group(1), Loader=_TextTimestampLoader) or {}
     _normalize_declares_into_meta(meta)
     return Record(path=path, meta=meta, body=m.group(2))
 
 
+class _TextTimestampLoader(yaml.SafeLoader):
+    """SafeLoader that reads a timestamp as the string written."""
+
+
+_TextTimestampLoader.yaml_implicit_resolvers = {
+    ch: [(tag, rx) for tag, rx in resolvers if tag != "tag:yaml.org,2002:timestamp"]
+    for ch, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+}
+
+
 def render_record(meta: Dict[str, Any], body: str) -> str:
     return "---\n" + yaml.safe_dump(meta, sort_keys=False, allow_unicode=True) + "---\n\n" + body.strip() + "\n"
+
+
+def _plan_index_lines(meta: Dict[str, Any]) -> List[str]:
+    """A plan's intent and phases as the index renders them (planIndexLines
+    in plan.go): a recalled plan carries its goal, what is approved and each
+    gate. A value of the wrong shape is left out."""
+    lines: List[str] = []
+    intent = _go_trim(meta.get("intent"))
+    if intent:
+        lines.append(f"Intent: {intent}")
+    phases = meta.get("phases")
+    for i, phase in enumerate(phases if isinstance(phases, list) else []):
+        if not isinstance(phase, dict):
+            continue
+        state = "approved" if phase.get("approved") is True else "not approved"
+        gates: List[str] = []
+        items = phase.get("gate")
+        for item in items if isinstance(items, list) else []:
+            if not isinstance(item, dict):
+                continue
+            kind = _go_trim(item.get("kind"))
+            if kind == PLAN_GATE_QUIET_FOR:
+                days = item.get("days")
+                days = days if isinstance(days, (int, float)) and not isinstance(days, bool) else 0
+                try:
+                    as_float = float(days)
+                except OverflowError:  # an int past float's range; never a valid plan
+                    as_float = 0.0
+                shown = str(int(as_float)) if as_float.is_integer() else repr(as_float)
+                gates.append(f"{kind} {shown} days, cites {_go_trim(item.get('cites'))}")
+            else:
+                gates.append(f"{kind} {_go_trim(item.get('ref'))}")
+        lines.append(f"Phase {i + 1}, {_go_trim(phase.get('name'))} ({state}): {'; '.join(gates)}")
+    return lines
 
 
 def _go_trim(value: Any) -> str:

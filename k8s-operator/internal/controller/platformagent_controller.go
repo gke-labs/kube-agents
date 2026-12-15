@@ -58,6 +58,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
@@ -586,6 +587,9 @@ const (
 	// ServiceAccount the operator creates for another workload. See
 	// ReservedServiceAccountOverride.
 	reasonReservedServiceAccount = "ReservedServiceAccountName"
+	// reasonRestrictedServiceAccount: spec.security.serviceAccountName is a
+	// name the broker may not run as. See RestrictedServiceAccountOverride.
+	reasonRestrictedServiceAccount = "RestrictedServiceAccountName"
 )
 
 var (
@@ -815,6 +819,12 @@ type PlatformAgentReconciler struct {
 	// undersized and cleared when the CR is deleted.
 	dataVolumeUndersizedWarned sync.Map
 
+	// foreignFieldMemory holds, per CR, which foreign pod-template fields
+	// reportForeignTemplateFields has written an Event for while they stay.
+	// Keyed by the CR's ObjectKey, value *foreignFieldMemory; cleared when the
+	// CR is deleted.
+	foreignFieldMemory sync.Map
+
 	// gatewayLeaseSeen records each A2A gateway Lease this process has seen
 	// exist, and gatewayLeaseGoneAt when it first saw a seen one missing:
 	// a deletion's recreate is held back from then (ensureA2AGatewayLease).
@@ -889,6 +899,12 @@ type PlatformAgentReconciler struct {
 
 	// nowFn overrides wall-clock time for deterministic soak/cooldown tests.
 	nowFn func() time.Time
+
+	// parkedSince is when this operator process first saw each parked agent
+	// (platformagent_park.go), by UID. In memory: a restart starts the
+	// settle period again, which only delays a wind-down.
+	parkedMu    sync.Mutex
+	parkedSince map[types.UID]time.Time
 
 	// busConfigLoadTime stands in for reading a bus server's config_load_time
 	// from its /varz (a2aBusReadVarz), in tests. Nil reads it.
@@ -1272,6 +1288,9 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// The pass's profile-namespace failures, for the ProfileNamespaceReady
 	// condition the status writers set (profile_namespace_condition.go).
 	ctx = withProfileNamespaceFailures(ctx)
+	// The pass's foreign pod-template fields, for the ForeignPodTemplateFields
+	// condition the status writers set (foreign_template_fields.go).
+	ctx = withForeignTemplateFields(ctx)
 	// A bus migration's Jobs and pods are not watched, so while one runs
 	// every return polls it (busMigrationRequeue), whichever branch it takes;
 	// a clean requeue and an error keep their own retry.
@@ -1325,6 +1344,7 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// 1. Intercept Deletion
 	if !instance.ObjectMeta.DeletionTimestamp.IsZero() {
 		r.forgetA2ABusWalk(instance)
+		r.forgetParked(instance.UID)
 		return r.handleDeletion(ctx, instance)
 	}
 
@@ -1427,16 +1447,31 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		exitWrite(dispatcherJobModeCondition, r.syncDispatcherJobMode(ctx, instance, dispatcherJobMode))
 	}()
 
+	// 2y. One PlatformAgent per namespace (platformagent_park.go): a newer
+	// agent in a namespace that holds an older one is parked. It renders
+	// nothing below, winds down what it already runs, and acts on nothing
+	// of the active agent's. After 2a (the namespace's ScheduleRunners lists
+	// only the active agent's gateway) and the status steps above, before
+	// any refusal or render.
+	if parked, res, err := r.parkIfNotActive(ctx, instance); parked {
+		return res, err
+	}
+
 	// 2z. Refuse an override that names one of the operator's own
 	// ServiceAccounts, before step 3 writes it with the broker's Workload
 	// Identity annotation. The webhook refuses it at admission, but the chart
 	// ships the webhook off and it fails open, so this is the check that holds.
 	// The same rescue as the volume refusal below: keep the guardrails, render
-	// no workload.
-	if msg := ReservedServiceAccountOverride(instance); msg != "" {
+	// no workload. A restricted name (RestrictedServiceAccountName) is refused
+	// the same way, under its own reason.
+	saReason, msg := reasonReservedServiceAccount, ReservedServiceAccountOverride(instance)
+	if msg == "" {
+		saReason, msg = reasonRestrictedServiceAccount, RestrictedServiceAccountOverride(instance)
+	}
+	if msg != "" {
 		log.Info(msg)
 		guardrailErr := r.reconcileAgentNetworkGuardrails(ctx, instance)
-		if statusErr := r.updateStatusDegraded(ctx, instance, reasonReservedServiceAccount, msg, brokerNotReconciled); statusErr != nil {
+		if statusErr := r.updateStatusDegraded(ctx, instance, saReason, msg, brokerNotReconciled); statusErr != nil {
 			return ctrl.Result{}, statusErr
 		}
 		if guardrailErr != nil {
@@ -2260,6 +2295,14 @@ func (r *PlatformAgentReconciler) handleDeletion(ctx context.Context, agent *age
 		if err := r.cleanupAgentRBAC(ctx, agent, true); err != nil {
 			return ctrl.Result{}, err
 		}
+		// With another agent in the namespace, this one's profile fence goes
+		// too, once that agent's own profile fence is in place: it selects
+		// every pod in the profile namespace, so left behind it widens the
+		// remaining agent's fence (platformagent_park.go). A lone agent's is
+		// left for the chart's uninstall (removeProfileQuotaOnDeletion).
+		if err := r.deleteProfileFenceBesideAnotherAgent(ctx, agent); err != nil {
+			return ctrl.Result{}, err
+		}
 
 		// The auth callout's ClusterRoleBinding, which nothing else reclaims.
 		//
@@ -2385,6 +2428,7 @@ func (r *PlatformAgentReconciler) handleDeletion(ctx context.Context, agent *age
 		r.replicasLimitedLogged.Delete(client.ObjectKeyFromObject(agent))
 		r.forgetDataVolumeExpansion(agent)
 		r.forgetA2AGatewayLease(agent)
+		r.forgetForeignTemplateFields(agent)
 		controllerutil.RemoveFinalizer(agent, platformAgentFinalizer)
 		if err := r.Update(ctx, agent); err != nil {
 			return ctrl.Result{}, err
@@ -2399,9 +2443,19 @@ func (r *PlatformAgentReconciler) handleDeletion(ctx context.Context, agent *age
 // resource cannot reach the cluster unlabelled. Owner references are still set
 // by the caller: the cluster-scoped RBAC objects deliberately have none,
 // because a namespaced owner cannot own a cluster-scoped resource.
+//
+// A Deployment then has the pod-template fields another manager added
+// reported (reportForeignTemplateFields): the apply takes back what the
+// render sets but leaves what another manager added.
 func (r *PlatformAgentReconciler) applyManaged(ctx context.Context, agent *agentv1alpha1.PlatformAgent, obj client.Object) error {
 	withCommonLabels(obj, agent)
-	return r.Patch(ctx, obj, client.Apply, client.ForceOwnership, client.FieldOwner(fieldOwner))
+	if err := r.Patch(ctx, obj, client.Apply, client.ForceOwnership, client.FieldOwner(fieldOwner)); err != nil {
+		return err
+	}
+	if dep, ok := obj.(*appsv1.Deployment); ok {
+		r.reportForeignTemplateFields(ctx, agent, dep)
+	}
+	return nil
 }
 
 func (r *PlatformAgentReconciler) reconcileServiceAccount(ctx context.Context, agent *agentv1alpha1.PlatformAgent) error {
@@ -5996,6 +6050,12 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	// A full pass: no failure means a clean one, so the condition goes.
 	profileNamespaceMsg := profileNamespaceFailuresFrom(ctx).message()
 	profileNamespaceUnchanged := profileNamespaceConditionCurrent(agent, profileNamespaceMsg, true)
+	// Foreign pod-template fields, on the same terms: what this pass found,
+	// cleared by a full pass that found none. A Deployment the pass didn't
+	// apply is looked at again first, so its fields aren't cleared unseen.
+	r.recheckUnappliedForeignTemplateFields(ctx, agent)
+	foreignFieldsMsg := foreignTemplateFieldsFrom(ctx).message()
+	foreignFieldsUnchanged := foreignTemplateFieldsConditionCurrent(agent, foreignFieldsMsg, true)
 
 	// The replica cap, the same class: present while the spec asks for more
 	// gateway replicas than the render runs, absent otherwise, and compared on
@@ -6139,6 +6199,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 		hostPathDroppedUnchanged &&
 		containersDroppedUnchanged &&
 		profileNamespaceUnchanged &&
+		foreignFieldsUnchanged &&
 		replicasLimitedUnchanged &&
 		execReadyUnchanged &&
 		a2aGatewayUnchanged &&
@@ -6228,6 +6289,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	setHostPathDroppedCondition(agent, hostPathDroppedMsg, now, attachedPluginVols)
 	setContainersDroppedCondition(agent, containersDroppedMsg, now, attachedStaging)
 	setProfileNamespaceCondition(agent, profileNamespaceMsg, true, now)
+	setForeignTemplateFieldsCondition(agent, foreignFieldsMsg, true, now)
 	setReplicasLimitedCondition(agent, replicasLimitedMsg, now)
 	setCredentialProxyExecReadyCondition(agent, execReady, now)
 
@@ -7497,10 +7559,10 @@ func requestedRuntimeClasses(agent *agentv1alpha1.PlatformAgent) []string {
 type workloadRenderState int
 
 const (
-	// brokerNotReconciled is the four refusals above reconcileCredentialProxy,
+	// brokerNotReconciled is the refusals above reconcileCredentialProxy,
 	// which return with the broker and its exec tier untouched:
-	// ReservedServiceAccountName, ForbiddenVolumeMount,
-	// ShellSandboxCannotBeDisabled, RuntimeClassNotFound.
+	// ReservedServiceAccountName, RestrictedServiceAccountName, ForbiddenVolumeMount,
+	// ShellSandboxCannotBeDisabled, RuntimeClassNotFound, UniverseDomainMismatch.
 	brokerNotReconciled workloadRenderState = iota
 	// workloadNotRendered is the refusals between the broker's reconcile and
 	// the render, which return with the workload untouched:
@@ -7630,7 +7692,7 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	}
 	// DataVolumeNotExpanded rides along on every park, rendered or not:
 	// reconcilePVC grows the agent's claim before every refusal but the
-	// reserved-ServiceAccount one, and on that one the record is the previous
+	// reserved- and restricted-ServiceAccount ones, and on those the record is the previous
 	// pass's, which still describes the claims. An unknown state (no claim
 	// read by this process yet) leaves the condition as it stands.
 	dataVolumeMsg, dataVolumeKnown := r.dataVolumeExpansionMessage(agent)
@@ -7647,8 +7709,16 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	// A park reached few of the profile-namespace sites, so it writes a
 	// failure it hit and never clears one.
 	profileNamespaceMsg := profileNamespaceFailuresFrom(ctx).message()
+	// Foreign pod-template fields, on the same terms: a park writes what it
+	// found and never clears. A park stops partway, so every Deployment the
+	// pass didn't reach is looked at again first (from the API server, with
+	// its remembered scope): without that, a message holding only the early
+	// Deployments' findings would replace the condition and drop the rest.
+	r.recheckUnappliedForeignTemplateFields(ctx, agent)
+	foreignFieldsMsg := foreignTemplateFieldsFrom(ctx).message()
 	if degradedStatusCurrent(agent, reason, message, rendered, hostPathDroppedMsg, attachedPluginVols, containersDroppedMsg, attachedStaging, replicasLimitedMsg, dataVolumeMsg, dataVolumeKnown, execReady) &&
-		profileNamespaceConditionCurrent(agent, profileNamespaceMsg, false) {
+		profileNamespaceConditionCurrent(agent, profileNamespaceMsg, false) &&
+		foreignTemplateFieldsConditionCurrent(agent, foreignFieldsMsg, false) {
 		return nil
 	}
 
@@ -7656,7 +7726,8 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	// check the live object before attempting an Update that would conflict (409).
 	if r.liveAgentSatisfies(ctx, agent, func(live *agentv1alpha1.PlatformAgent) bool {
 		return degradedStatusCurrent(live, reason, message, rendered, hostPathDroppedMsg, attachedPluginVols, containersDroppedMsg, attachedStaging, replicasLimitedMsg, dataVolumeMsg, dataVolumeKnown, execReady) &&
-			profileNamespaceConditionCurrent(live, profileNamespaceMsg, false)
+			profileNamespaceConditionCurrent(live, profileNamespaceMsg, false) &&
+			foreignTemplateFieldsConditionCurrent(live, foreignFieldsMsg, false)
 	}) {
 		return nil
 	}
@@ -7683,6 +7754,7 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	setCredentialProxyExecReadyCondition(agent, execReady, now)
 	setDataVolumeExpansionCondition(agent, dataVolumeMsg, dataVolumeKnown, now)
 	setProfileNamespaceCondition(agent, profileNamespaceMsg, false, now)
+	setForeignTemplateFieldsCondition(agent, foreignFieldsMsg, false, now)
 	// Degraded is updateStatusReady's to rank, and a park returns before it
 	// runs; the poller-owned reasons (BusStreamsPresent / A2ABusStreamsMissing,
 	// SlackConnected / SlackConnectionFailed and A2ABusServersCurrent /
@@ -7708,6 +7780,14 @@ const conditionReasonIntegrationWarning = "IntegrationWarning"
 func (r *PlatformAgentReconciler) recordIntegrationWarnings(agent *agentv1alpha1.PlatformAgent) {
 	if agent.Spec.Integration == nil {
 		return
+	}
+	// An external MCP server item that the operator does not give to the
+	// broker: an item that the Go list does not know, or one whose
+	// credentialsRef names a Secret with a name form of the operator's
+	// credential Secrets or the Secret of a forge's credentialsRef, which only
+	// the webhook refuses at admission.
+	for _, warning := range agent.Spec.Integration.ExternalMCPServerWarnings() {
+		r.recordEvent(agent, corev1.EventTypeWarning, conditionReasonIntegrationWarning, warning)
 	}
 	resolved, err := agent.Spec.Integration.ResolveGit()
 	if err != nil {
@@ -7810,6 +7890,28 @@ func (r *PlatformAgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		}
 		return reqs
 	}
+
+	// A PlatformAgent's deletion promotes the next oldest agent in its
+	// namespace, which is parked until then (platformagent_park.go): enqueue
+	// the others so that one renders without waiting for its park requeue.
+	bld = bld.Watches(
+		&agentv1alpha1.PlatformAgent{},
+		handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, obj client.Object) []reconcile.Request {
+			var others []reconcile.Request
+			for _, req := range enqueueAgentsInNamespace(ctx, obj.GetNamespace()) {
+				if req.Name != obj.GetName() {
+					others = append(others, req)
+				}
+			}
+			return others
+		}),
+		builder.WithPredicates(predicate.Funcs{
+			CreateFunc:  func(event.CreateEvent) bool { return false },
+			UpdateFunc:  func(event.UpdateEvent) bool { return false },
+			DeleteFunc:  func(event.DeleteEvent) bool { return true },
+			GenericFunc: func(event.GenericEvent) bool { return false },
+		}),
+	)
 
 	// Only register AgentPlugin watch if CRD exists in cluster RESTMapper
 	gvk := agentv1alpha1.GroupVersion.WithKind("AgentPlugin")

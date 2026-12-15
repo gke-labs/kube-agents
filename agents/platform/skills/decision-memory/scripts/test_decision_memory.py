@@ -4,6 +4,7 @@ temporary repository and Hindsight is a local fake HTTP server.
 A live run against a real Hindsight is opt-in: set DECISION_MEMORY_LIVE_URL.
 """
 
+import ast
 import io
 import json
 import os
@@ -2302,6 +2303,61 @@ class LiveHindsightTests(unittest.TestCase):
             r.close()
 
 
+# Forms of the notice marker, as inputs of the matcher: one space, more whitespace between
+# the two words, whitespace after the bracket and before the colon, another letter case, a
+# line break, and a space that is not ASCII.
+NOTICE_MARKER_FORMS = (
+    "[SECURITY NOTICE:",
+    "[SECURITY  NOTICE:",
+    "[SECURITY\tNOTICE:",
+    "[ SECURITY NOTICE:",
+    "[SECURITY NOTICE :",
+    "[ security  notice :",
+    "[SECURITY\nNOTICE:",
+    "[\u00a0SECURITY\u00a0NOTICE\u00a0:",
+)
+# Texts with no marker: the two words apart, no bracket, and no colon.
+TEXTS_WITH_NO_NOTICE_MARKER = (
+    "a plain line with [brackets] and a colon: the security review is on Monday",
+    "SECURITY NOTICE: no bracket",
+    "[SECURITY NOTICE] has no colon",
+)
+
+
+class NoticeMarkerPatternTest(unittest.TestCase):
+    """The recall filter replaces the notice marker with any whitespace between its parts."""
+
+    def test_each_whitespace_form_of_the_marker_is_replaced(self):
+        for form in NOTICE_MARKER_FORMS:
+            with self.subTest(form=form):
+                cleaned = dm._neutralize_untrusted_memory(f"before {form} after")
+                self.assertIn("[SECURITY_NOTICE_TEXT:", cleaned)
+                self.assertNotIn("NOTICE", cleaned.upper().replace("SECURITY_NOTICE_TEXT", ""))
+
+    def test_a_text_with_no_marker_is_unchanged(self):
+        for text in TEXTS_WITH_NO_NOTICE_MARKER:
+            with self.subTest(text=text):
+                self.assertEqual(dm._neutralize_untrusted_memory(text), text)
+
+    def test_the_list_for_a_tree_with_no_shared_module_is_the_shared_list(self):
+        # The script holds a copy of the shared list for a tree where the shared module cannot be
+        # imported. Both are read as source, so the test does not depend on which one is in use.
+        script = Path(dm.__file__).resolve()
+        shared = script.parents[3] / "scripts" / "untrusted_text.py"
+
+        def assigned(tree, name):
+            return [
+                ast.literal_eval(node.value)
+                for node in ast.walk(tree)
+                if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == name
+                and isinstance(node.value, ast.Tuple)
+            ]
+
+        copies = assigned(ast.parse(script.read_text(encoding="utf-8")), "_SHARED_PROMPT_DELIMITER_TOKENS")
+        sources = assigned(ast.parse(shared.read_text(encoding="utf-8")), "LLM_PROMPT_DELIMITER_TOKENS")
+        self.assertEqual(len(copies), 1)
+        self.assertEqual(copies, sources)
+
 
 class CuratorOffRecallTests(unittest.TestCase):
     """#9199: recall calls the curator over the bus only when the operator rendered it.
@@ -2432,6 +2488,19 @@ class TestPlanRecordsMatchTheSharedRows(unittest.TestCase):
             out = json.loads(buf.getvalue())
             self.assertEqual((rc, out["records"]), (0, 1), out)
 
+    def test_a_plan_renders_its_intent_and_phases_for_the_index(self):
+        # The same text plan_test.go pins for RenderForIndex.
+        want = (
+            "PLN-2026-014 (plan, active, 2026-12-12): Roll the checkout-api liveness fix to prod\n"
+            "Intent: Stop checkout-api's warm-up crash loop in prod without a second outage.\n"
+            "Phase 1, staging (approved): pr-merged acme/gitops#310; quiet-for 7 days, cites acme/gitops#301\n"
+            "Phase 2, prod (not approved): pr-merged acme/gitops#311\n"
+            "\n"
+            "Why the phases are ordered this way, the rollback, and what done means."
+        )
+        rec = dm.parse_record(self._rows()[0]["text"], "knowledge/plan/PLN-2026-014.md")
+        self.assertEqual(rec.render_for_index(), want)
+
     def test_plan_record_dirs_match_the_shared_rows(self):
         # tests/data/plan_record_dirs.json, which the curator's planRecordDirs
         # runs too (plan_test.go), so validate checks the directories the
@@ -2460,6 +2529,8 @@ class TestPlanRecordsMatchTheSharedRows(unittest.TestCase):
             out = buf.getvalue()
             self.assertEqual(rc, 1, out)
             self.assertIn("whole number from 1 to 365", out)
+            # Rendering it for the index doesn't raise either.
+            self.assertIn("quiet-for 0 days", dm.parse_record(text, "x").render_for_index())
 
     def test_an_intent_yaml_root_moves_the_plan_directory(self):
         with tempfile.TemporaryDirectory() as tmp:

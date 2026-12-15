@@ -38,7 +38,7 @@ _LEADING_MENTION_RE = re.compile(r"^<@[UWB][A-Z0-9]+>\s*")
 # and as the alert's text fallback offers it (slack_ux_incident.OFFER). A click
 # sends the reply alone (OPTION_REPLY / SINGLE_REPLY). Group 1 is the text
 # after a colon; it counts only as an option of this report (_is_apply), as
-# slack_ux_clicks._typed_apply counts it only as the alert's own button text.
+# slack_ux_clicks._typed_apply counts it only as the alert's own option text.
 _APPLY_STRUCK = re.compile(r"(?<![\w~])~(?=\S)[^~\n]+?(?<=\S)~(?![\w~])")
 _APPLY_MARKUP = str.maketrans("", "", "*_~`'\"‘’“”")
 _APPLY_LEAD = re.compile(
@@ -190,7 +190,7 @@ _TOKENS = (
     (r"\[/INST\]", "[/INST_TEXT]"),
     (r"<untrusted_report>", "[untrusted_report_tag]"),
     (r"</untrusted_report>", "[/untrusted_report_tag]"),
-    (r"\[SECURITY NOTICE:", "[SECURITY_NOTICE_TEXT:"),
+    (r"\[\s*SECURITY\s+NOTICE\s*:", "[SECURITY_NOTICE_TEXT:"),
 )
 
 _TOKEN_PATTERNS = tuple(

@@ -103,7 +103,7 @@ var untrustedMemoryTokens = []struct {
 	{regexp.MustCompile(`(?i)\[/INST\]`), "[/INST_TEXT]"},
 	{regexp.MustCompile(`(?i)<` + pySpace + `*untrusted_report\b[^>]*>`), "[untrusted_report_tag]"},
 	{regexp.MustCompile(`(?i)<` + pySpace + `*/` + pySpace + `*untrusted_report\b[^>]*>`), "[/untrusted_report_tag]"},
-	{regexp.MustCompile(`(?i)\[SECURITY` + pySpace + `+NOTICE:`), "[SECURITY_NOTICE_TEXT:"},
+	{regexp.MustCompile(`(?i)\[` + pySpace + `*SECURITY` + pySpace + `+NOTICE` + pySpace + `*:`), "[SECURITY_NOTICE_TEXT:"},
 	{regexp.MustCompile(`(?i)<` + pySpace + `*untrusted_memory_data\b[^>]*>`), "[untrusted_memory_data_tag]"},
 	{regexp.MustCompile(`(?i)<` + pySpace + `*/` + pySpace + `*untrusted_memory_data\b[^>]*>`), "[/untrusted_memory_data_tag]"},
 	{regexp.MustCompile(`(?i)<` + pySpace + `*untrusted_memory_data`), "[untrusted_memory_data_tag"},

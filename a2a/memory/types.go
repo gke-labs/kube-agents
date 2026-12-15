@@ -1023,6 +1023,9 @@ func (r Record) RenderForIndex() string {
 	if r.Meta.SupersededBy != "" {
 		lines = append(lines, "Superseded by: "+r.Meta.SupersededBy)
 	}
+	if r.Meta.Type == RecordTypePlan {
+		lines = append(lines, planIndexLines(r.Meta)...)
+	}
 	lines = append(lines, "", strings.TrimSpace(r.Body))
 	return strings.Join(lines, "\n")
 }

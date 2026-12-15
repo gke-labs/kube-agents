@@ -1445,8 +1445,8 @@ func TestEveryJobTierHasABudgetThatHoldsOnlyItsJobPods(t *testing.T) {
 			// An integer minAvailable, the form a budget supports for
 			// Job-owned pods, at a floor no install's pods can reach; and a
 			// pod that isn't Ready may be evicted.
-			if got.Spec.MinAvailable == nil || got.Spec.MinAvailable.Type != intstr.Int || int32(got.Spec.MinAvailable.IntValue()) != agentv1alpha1.MaxProfileCeiling || got.Spec.MaxUnavailable != nil {
-				t.Errorf("%s: minAvailable %v maxUnavailable %v, want minAvailable %d alone", name, got.Spec.MinAvailable, got.Spec.MaxUnavailable, agentv1alpha1.MaxProfileCeiling)
+			if got.Spec.MinAvailable == nil || got.Spec.MinAvailable.Type != intstr.Int || int32(got.Spec.MinAvailable.IntValue()) != agentv1alpha1.MaxProfileCeiling+agentv1alpha1.MaxProfileScriptReserve || got.Spec.MaxUnavailable != nil {
+				t.Errorf("%s: minAvailable %v maxUnavailable %v, want minAvailable %d alone", name, got.Spec.MinAvailable, got.Spec.MaxUnavailable, agentv1alpha1.MaxProfileCeiling+agentv1alpha1.MaxProfileScriptReserve)
 			}
 			if got.Spec.UnhealthyPodEvictionPolicy == nil || *got.Spec.UnhealthyPodEvictionPolicy != policyv1.AlwaysAllow {
 				t.Errorf("%s: unhealthyPodEvictionPolicy %v, want AlwaysAllow", name, got.Spec.UnhealthyPodEvictionPolicy)
