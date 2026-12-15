@@ -263,7 +263,7 @@ func validClusterTarget(t clusterTarget) bool {
 func (g *Gateway) scopeClustersParts(parent TaskRef, taskID string) []lib.Part {
 	part, err := lib.ScopeClustersPart(g.profileScopeClusters(parent))
 	if err != nil {
-		g.log.Warn("scope clusters not attached to a profile task", "taskId", taskID, "err", err)
+		g.log.Warn("scope clusters not attached to a profile task", lib.LogKeyTask, taskID, correlationAttr(parent.CorrelationID), "err", err)
 		return nil
 	}
 	return []lib.Part{part}

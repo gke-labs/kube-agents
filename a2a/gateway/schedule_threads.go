@@ -83,10 +83,11 @@ var errThreadClaimBusy = errors.New("the day's first post is still opening its t
 // canWait says whether the run's terminal can come back for another try. A
 // run that finds another's live claim on the day waits for it only then;
 // one that can't come back posts as a new message past the claim.
-func (g *Gateway) postScheduledReport(ctx context.Context, route reportRoute, report ScheduledReport, canWait bool) (homePost, error) {
+// correlationID is the run's task's, for the log lines.
+func (g *Gateway) postScheduledReport(ctx context.Context, route reportRoute, report ScheduledReport, correlationID string, canWait bool) (homePost, error) {
 	home := route.channel
 	key := route.threadKey(report.JobKey, report.FinishedAt)
-	logArgs := []any{"jobKey", report.JobKey, "taskId", report.TaskID, "threadKey", key}
+	logArgs := []any{"jobKey", report.JobKey, lib.LogKeyTask, report.TaskID, correlationAttr(correlationID), "threadKey", key}
 
 	lookupCtx, cancel := context.WithTimeout(ctx, threadLookupBudget(ctx))
 	thread, rev, owned, err := g.dayThread(lookupCtx, g.threadStore(lookupCtx), key, report.TaskID)
