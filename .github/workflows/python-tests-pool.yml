@@ -37,7 +37,9 @@ permissions:
 
 jobs:
   test-shard-pool:
-    name: Python shard ${{ matrix.shard }}/5 on the pool (not required)
+    # The shard number is inside the last parentheses: the flaky-check sweep
+    # strips them, so one pool fault on several shards is one report.
+    name: Python shard on the pool (not required, ${{ matrix.shard }}/5)
     runs-on: kube-agents-ubuntu-latest
     timeout-minutes: 30
     strategy:

@@ -43,7 +43,7 @@ def _inputs(step: dict) -> dict:
     return {key: value for key, value in (step.get("with") or {}).items() if key not in _CACHE_INPUTS}
 
 
-def _what_runs(job: dict) -> list[tuple]:
+def _what_runs(job: dict, *, drop: tuple[str, ...] = ()) -> list[tuple]:
     """Each step's name, action, inputs, command, directory, environment and conditions."""
     return [
         (
@@ -57,13 +57,16 @@ def _what_runs(job: dict) -> list[tuple]:
             step.get("continue-on-error"),
         )
         for step in job["steps"]
-        if step.get("name") != _HOSTED_ONLY_STEP
+        if step.get("name") not in drop
     ]
 
 
 class PythonTestsPoolCopyTest(unittest.TestCase):
     def test_the_copy_runs_the_hosted_steps(self) -> None:
-        self.assertEqual(_what_runs(_job(_COPY, _COPY_JOB)), _what_runs(_job(_HOSTED, _HOSTED_JOB)))
+        self.assertEqual(
+            _what_runs(_job(_COPY, _COPY_JOB)),
+            _what_runs(_job(_HOSTED, _HOSTED_JOB), drop=(_HOSTED_ONLY_STEP,)),
+        )
 
     def test_the_copy_runs_the_hosted_shards_under_the_hosted_bound(self) -> None:
         hosted, copy = _job(_HOSTED, _HOSTED_JOB), _job(_COPY, _COPY_JOB)
