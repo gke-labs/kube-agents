@@ -7328,7 +7328,7 @@ class A3TheTaskPlaneSubjectSaysWhoWroteIt(unittest.TestCase):
         """The broker's one bus identity, widened for the schedule relay (cron epic #4685, piece 4).
 
         The callout allows one identity per ServiceAccount, so the broker's
-        revocation process and its schedule relay share `session-revocations`.
+        revocation process and its schedule relay share `broker`.
         The widening is exactly the asks on `credential.schedule.ask.*` to
         publish and the answers under `credential.schedule.reply.>` to read: a
         wider publish would let the broker reach subjects no broker process
@@ -7336,23 +7336,47 @@ class A3TheTaskPlaneSubjectSaysWhoWroteIt(unittest.TestCase):
         """
         grants = self._rendered_publish_grants()
         self.assertEqual(
-            ["credential.schedule.ask.*", "_INBOX.session-revocations.>"],
-            grants.get("session-revocations"),
+            ["credential.schedule.ask.*", "_INBOX.broker.>"],
+            grants.get("broker"),
             "the broker identity's publish grants: the asks and its own inbox, which nothing reads",
         )
-        body = h.go_function_body(h.text("a2a_session_revocations"), "sessionRevocationsIdentity")
+        body = h.go_function_body(h.text("a2a_session_revocations"), "brokerBusIdentity")
         self.assertNotRegex(body, r"denyPublish|denySubscribe|\$JS", "the broker identity grows a deny or a JetStream subject")
         self.assertEqual(1, body.count("_INBOX."), "the broker identity names an inbox beyond its own publish one")
         consts = self._go_string_consts(h.text("a2a_session_revocations"), h.text("a2a_identities"))
         self.assertEqual("credential.schedule.ask.*", consts.get("a2aScheduleAskWildcard"), "the schedule-ask subject")
         self.assertEqual("credential.schedule.reply.>", consts.get("a2aScheduleReplyWildcard"), "the schedule-answer namespace")
         subscribe = re.search(r"\n\t\tsubscribe:\s*\[\]string\{(.*?)\n\t\t\}", body, re.DOTALL)
-        self.assertIsNotNone(subscribe, "sessionRevocationsIdentity sets subscribe in a shape this test cannot read")
+        self.assertIsNotNone(subscribe, "brokerBusIdentity sets subscribe in a shape this test cannot read")
         self.assertEqual(
             ["a2aSessionTurnEndSubject", "a2aScheduleReplyWildcard"],
             re.findall(r"\b(a2a\w+),", subscribe.group(1)),
             "the broker identity's subscribe grants",
         )
+
+    def test_A3_the_broker_carries_its_identitys_user_and_the_exec_tier_does_not(self) -> None:
+        """The broker container's A2A_BUS_USER is its one bus identity's user (#9149).
+
+        The revocation process takes its inbox owner from A2A_BUS_USER, so the
+        prefix follows the map's user in the same render, from one constant.
+        The callout keys the identity on the broker's ServiceAccount token, not
+        on this name, so the name grants nothing. The exec tier, which shares
+        the ServiceAccount but mounts no bus token, drops it with the rest of
+        the revocation process's environment.
+        """
+        source = h.text("a2a_session_revocations")
+        consts = self._go_string_consts(source, h.text("a2a_identities"))
+        self.assertEqual("broker", consts.get("a2aBrokerBusUser"), "the broker identity's user")
+        identity = h.go_function_body(source, "brokerBusIdentity")
+        self.assertRegex(identity, r"\buser:\s+a2aBrokerBusUser,", "the broker identity's user is not the constant")
+        env = h.go_function_body(source, "credentialProxySessionRevocationsEnv")
+        self.assertRegex(
+            env,
+            r"\{Name:\s*a2aBusUserEnv,\s*Value:\s*a2aBrokerBusUser\}",
+            "the broker container's A2A_BUS_USER is not the identity's user",
+        )
+        self.assertEqual(1, env.count("a2aBusUserEnv"), "the broker container's A2A_BUS_USER is set more than once")
+        self.assertIn("\ta2aBusUserEnv:", h.text("exec_tier_env_go"), "the exec tier keeps the broker's A2A_BUS_USER")
 
     def test_A3_the_schedule_ask_has_one_writer_one_reader_and_its_answer_one_of_each(self) -> None:
         """Only the broker asks, only the gateway hears and answers, only the broker reads the answers.
@@ -7372,7 +7396,7 @@ class A3TheTaskPlaneSubjectSaysWhoWroteIt(unittest.TestCase):
         for probe in (ask_probe, answer_probe):
             self.assertFalse(self._subject_matches("a2a.>", probe), f"{probe} sits under a2a.>")
         grants = self._rendered_publish_grants()
-        for probe, want in ((ask_probe, ["session-revocations"]), (answer_probe, ["gateway"])):
+        for probe, want in ((ask_probe, ["broker"]), (answer_probe, ["gateway"])):
             writers = sorted(u for u, allow in grants.items() if any(self._subject_matches(g, probe) for g in allow))
             self.assertEqual(want, writers, f"principals whose publish grants reach {probe}")
         # Readers. The static users from the served config; every callout

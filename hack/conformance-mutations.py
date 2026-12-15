@@ -8323,6 +8323,25 @@ Mutation(
         "credential subject, the turn-credential answers' family included",
     ),
     Mutation(
+        "A3-broker-bus-user-not-rendered",
+        "k8s-operator/internal/controller/credential_proxy_session_revocations.go",
+        ("\t\t{Name: a2aBusUserEnv, Value: a2aBrokerBusUser},\n", ""),
+        "test_A3_the_broker_carries_its_identitys_user_and_the_exec_tier_does_not",
+        "leave A2A_BUS_USER out of the broker container, since the callout keys "
+        "the identity on the token anyway. The revocation process then dials "
+        "with its built-in name, which drifts from the map's user at the next "
+        "rename",
+    ),
+    Mutation(
+        "A3-exec-tier-keeps-the-broker-bus-user",
+        "k8s-operator/internal/controller/credential_proxy_exec_tier.go",
+        ("\ta2aBusUserEnv:                           true,\n", ""),
+        "test_A3_the_broker_carries_its_identitys_user_and_the_exec_tier_does_not",
+        "let the exec tier inherit A2A_BUS_USER, one fewer name on its drop list. "
+        "Every exec replica then carries the broker's bus name and rolls whenever "
+        "it changes, with no bus token to use it",
+    ),
+    Mutation(
         "A3-schedule-asks-widened-to-every-schedule-subject",
         "k8s-operator/internal/controller/credential_proxy_session_revocations.go",
         ('\ta2aScheduleAskWildcard   = "credential.schedule.ask.*"',
