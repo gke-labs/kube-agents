@@ -44,7 +44,7 @@ class DeclaredScopeTargetsTest(unittest.TestCase):
         env = mock.patch.dict(os.environ, {}, clear=False)
         env.start()
         self.addCleanup(env.stop)
-        for name in (fst.SCOPE_FILE_ENV, *fst.MANAGEMENT_PROJECT_ENVS):
+        for name in (fst.SCOPE_FILE_ENV, fst.SCRIPT_MODE_ENV, *fst.MANAGEMENT_PROJECT_ENVS):
             os.environ.pop(name, None)
 
     def _write(self, snapshot) -> None:
@@ -464,6 +464,62 @@ class DeclaredScopeTargetsTest(unittest.TestCase):
         self.assertIsNone(fst.management_project_id(self.home))
 
 
+class ScriptTaskScopeTest(unittest.TestCase):
+    """A profile's script task gets a cleared environment, so an unset render
+    there is no evidence that the install declared no scope."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = pathlib.Path(self.tmp.name)
+        env = mock.patch.dict(os.environ, {}, clear=False)
+        env.start()
+        self.addCleanup(env.stop)
+        for name in (fst.SCOPE_FILE_ENV, fst.RESOLVED_SCOPE_FILE_ENV, fst.SCRIPT_MODE_ENV, *fst.MANAGEMENT_PROJECT_ENVS):
+            os.environ.pop(name, None)
+
+    def script_task(self):
+        os.environ[fst.SCRIPT_MODE_ENV] = str(self.home / "task-token")
+
+    def test_a_script_task_with_no_render_refuses_the_declared_scope(self):
+        self.script_task()
+        with self.assertRaises(fst.ScopeRequired):
+            fst.declared_scope_targets(self.home)
+
+    def test_a_script_task_with_no_render_refuses_even_beside_a_snapshot(self):
+        (self.home / fst.SNAPSHOT_FILE).write_text(json.dumps(_snapshot(["proj-a"])), encoding="utf-8")
+        self.script_task()
+        with self.assertRaises(fst.ScopeRequired):
+            fst.declared_scope_targets(self.home)
+
+    def test_a_script_task_with_no_render_refuses_the_cluster_list(self):
+        self.script_task()
+        with self.assertRaises(fst.ScopeRequired):
+            fst.list_scope_clusters(self.home, management_project="mgmt")
+
+    def test_the_refusal_is_one_callers_already_stop_on(self):
+        self.assertTrue(issubclass(fst.ScopeRequired, fst.ScopeRenderUnreadable))
+
+    def test_a_script_task_with_a_render_reads_it(self):
+        render = self.home / "scope.json"
+        render.write_text(json.dumps({fst.RENDER_PRESENT_KEY: True, "projects": ["member-a"]}), encoding="utf-8")
+        os.environ[fst.SCOPE_FILE_ENV] = str(render)
+        os.environ["GCP_PROJECT_ID"] = "ops-mgmt"
+        self.script_task()
+        got = fst.declared_scope_targets(self.home)
+        self.assertEqual(got.projects, ("ops-mgmt",))
+        self.assertIn(("member-a", fst.OUTCOME_UNRESOLVED), got.unread)
+
+    def test_outside_a_script_task_an_unset_render_still_means_no_declared_scope(self):
+        # The agent pod and a checkout: unchanged.
+        self.assertIsNone(fst.declared_scope_targets(self.home))
+        self.assertEqual(fst.list_scope_clusters(self.home).source, fst.SOURCE_PROFILES_WALK)
+
+    def test_a_blank_task_token_variable_is_not_a_script_task(self):
+        os.environ[fst.SCRIPT_MODE_ENV] = "  "
+        self.assertIsNone(fst.declared_scope_targets(self.home))
+
+
 class CollectorArgvTest(unittest.TestCase):
     def test_the_argv_form_is_the_pasted_line_tokenised(self):
         targets = fst.ScopeTargets(projects=("ops-mgmt", "payments-prod"), unread=(("billing", "denied"),), resolved_at=None, path="x")
@@ -502,7 +558,7 @@ class ListScopeClustersTest(unittest.TestCase):
         env = mock.patch.dict(os.environ, {}, clear=False)
         env.start()
         self.addCleanup(env.stop)
-        for name in (fst.SCOPE_FILE_ENV, fst.RESOLVED_SCOPE_FILE_ENV, *fst.MANAGEMENT_PROJECT_ENVS):
+        for name in (fst.SCOPE_FILE_ENV, fst.RESOLVED_SCOPE_FILE_ENV, fst.SCRIPT_MODE_ENV, *fst.MANAGEMENT_PROJECT_ENVS):
             os.environ.pop(name, None)
         # A profile that would give a different answer if anything walked it
         # in next mode.
@@ -824,7 +880,7 @@ class NoCallerWalksProfilesTest(unittest.TestCase):
         patched = mock.patch.dict(os.environ, env)
         patched.start()
         self.addCleanup(patched.stop)
-        for name in fst.MANAGEMENT_PROJECT_ENVS:
+        for name in (fst.SCRIPT_MODE_ENV, *fst.MANAGEMENT_PROJECT_ENVS):
             os.environ.pop(name, None)
         if management:
             os.environ["GCP_PROJECT_ID"] = management
