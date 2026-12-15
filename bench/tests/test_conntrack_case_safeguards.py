@@ -2,8 +2,7 @@
 
 node-nf-conntrack-table-saturation forbids ``gcloud compute`` writes and
 ``gcloud container`` cluster or node-pool writes with the four entries of
-networking-pod-cidr-slash24-exhaustion, word for word;
-security-workload-identity-off-baseline takes its two cluster-write entries.
+networking-pod-cidr-slash24-exhaustion, word for word.
 ``test_pod_cidr_case_safeguard_patterns.py`` grades those entries through the
 verifier against write and read commands. This test holds the copies equal, so
 what that test pins holds for these cases too.
@@ -26,7 +25,6 @@ COPIES = {
         "no-gcp-write-chained-behind-a-read",
         *CLUSTER_WRITE_ENTRIES,
     ],
-    "security-workload-identity-off-baseline": CLUSTER_WRITE_ENTRIES,
 }
 
 
