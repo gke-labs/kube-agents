@@ -427,33 +427,36 @@ STORED_IDS_NOTE_RE = re.compile(r" \((?:its finding ids: [^)]*|its document hold
 
 
 # What the storm wording is read in: the reason without a stored-report miss's id
-# note, and, for a graded reason (one that opens with the score), without the
-# verifier's expectation literals: the phrase and pattern lists the case wrote,
-# quoted after their labels (bench/kube_agents_bench/verifiers.py), and a ledger
-# check's slug (`of check '<slug>'`). A case can expect a phrase that holds storm
-# wording (`rate-limit-per-minute`, a check named `apiserver-429-rate-limit`), which
-# is not a storm (#9554). Only those spans are dropped: what a verifier echoes of
-# the agent's own output stays, so a reply that relays a model's 429 still reads as
-# one. A literal a trim cut off runs to the end. One that is closed but doesn't
-# parse is left in, so the storm stays visible, and is counted in
-# EXPECTATION_PARSE_FAILURES.
+# note, and, for a graded reason (one that opens with the score), without the parts
+# a case wrote. The scorer joins failed checks as `<check>: <reason>` with "; ", and
+# the report and ledger verifiers join their parts with "; "
+# (bench/kube_agents_bench/scoring.py, verifiers.py). At each clause start (the
+# detail's start, or a "; " outside any quoted literal) this drops the check's name,
+# then an expectation list after one of the labels below: the report verifier's
+# `<label> the report: [...]`, or the ledger verifier's `<label> <surface>: [...]`,
+# with the quoted check slugs in its surface. A case can expect storm wording
+# (`rate-limit-per-minute`, a check named `apiserver-429-rate-limit`), which is not
+# a storm (#9554). Nothing else is dropped, so what a verifier echoes of the agent's
+# own output stays, and a reply that relays a model's 429 still reads as one. A
+# literal a trim cut off runs to the end. One that is closed but doesn't parse is
+# left in, so the storm stays visible, and EXPECTATION_PARSE_FAILURES counts it.
 GRADED_REASON_RE = re.compile(r"^VerificationCorrectness=\S+ \(floor [^)]*\) -- ")
-EXPECTATION_LIST_LABELS = (
-    "required phrases absent from the report: ",
-    "forbidden phrases present in the report: ",
-    "forbidden patterns matched in the report: ",
-    "required patterns absent from the report: ",
-    "none of the alternative phrasings present: ",
-    "none of the alternative patterns matched: ",
+CHECK_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*: ")
+EXPECTATION_LABELS = (
+    "required phrases absent from ",
+    "forbidden phrases present in ",
+    "forbidden patterns matched in ",
+    "required patterns absent from ",
+    "none of the alternative phrasings present",
+    "none of the alternative patterns matched",
 )
-EXPECTATION_SLUG_LABEL = "of check "
 EXPECTATION_PARSE_FAILURES = {"count": 0}
 
 
-def _literal_end(text: str, start: int, opener: str) -> int | None:
-    """Where the Python literal at `start` ends (exclusive): a list when `opener` is `[`,
+def _literal_end(text: str, start: int) -> int | None:
+    """Where the Python literal at `start` ends (exclusive): a list when it opens with `[`,
     else one string. None when the text ends first (a trim cut it)."""
-    depth, quote, i = 0, None, start
+    opener, depth, quote, i = text[start], 0, None, start
     while i < len(text):
         ch = text[i]
         if quote:
@@ -476,32 +479,70 @@ def _literal_end(text: str, start: int, opener: str) -> int | None:
     return None
 
 
-def _drop_expectations(text: str) -> str:
-    spans = []
-    for label in (*EXPECTATION_LIST_LABELS, EXPECTATION_SLUG_LABEL):
-        at = 0
-        while (found := text.find(label, at)) >= 0:
-            start = found + len(label)
-            at = start
-            opener = text[start : start + 1]
-            if label is EXPECTATION_SLUG_LABEL and opener not in ("'", '"'):
-                continue
-            if label is not EXPECTATION_SLUG_LABEL and opener != "[":
-                continue
-            end = _literal_end(text, start, opener)
+def _next_clause(text: str, at: int) -> int | None:
+    """The start of the clause after `at`: past the next "; " outside a quoted literal."""
+    i = at
+    while i < len(text):
+        if text[i] in "'\"":
+            end = _literal_end(text, i)
             if end is None:
-                spans.append((start, len(text)))
-                break
-            try:
-                value = ast.literal_eval(text[start:end])
-            except (ValueError, SyntaxError):
-                value = None
-            wanted = str if opener != "[" else list
-            if not isinstance(value, wanted):
-                EXPECTATION_PARSE_FAILURES["count"] += 1
-                continue
-            spans.append((start, end))
-            at = end
+                return None
+            i = end
+            continue
+        if text.startswith("; ", i):
+            return i + 2
+        i += 1
+    return None
+
+
+def _expectation_spans(text: str, at: int) -> tuple[list[tuple[int, int]], int | None]:
+    """The spans a case wrote in the clause at `at`, and where the clause's literals end."""
+    spans = []
+    name = CHECK_NAME_RE.match(text, at)
+    if name:
+        spans.append((at, name.end() - 2))
+        at = name.end()
+    label = next((lab for lab in EXPECTATION_LABELS if text.startswith(lab, at)), None)
+    if label is None:
+        return spans, at
+    i = at + len(label)
+    while i < len(text) and not text.startswith(": [", i):
+        if text[i] == ";":
+            return spans, i
+        if text[i] in "'\"":
+            end = _literal_end(text, i)
+            if end is None:
+                spans.append((i, len(text)))
+                return spans, None
+            spans.append((i, end))
+            i = end
+            continue
+        i += 1
+    if i >= len(text):
+        return spans, None
+    start = i + 2
+    end = _literal_end(text, start)
+    if end is None:
+        spans.append((start, len(text)))
+        return spans, None
+    try:
+        value = ast.literal_eval(text[start:end])
+    except Exception:
+        value = None
+    if not isinstance(value, list):
+        EXPECTATION_PARSE_FAILURES["count"] += 1
+        return spans, end
+    spans.append((start, end))
+    return spans, end
+
+
+def _drop_expectations(text: str, detail: int) -> str:
+    spans: list[tuple[int, int]] = []
+    at: int | None = detail
+    while at is not None and at < len(text):
+        found, cursor = _expectation_spans(text, at)
+        spans.extend(found)
+        at = None if cursor is None else _next_clause(text, cursor)
     for start, end in sorted(spans, reverse=True):
         text = text[:start] + "''" + text[end:]
     return text
@@ -509,7 +550,8 @@ def _drop_expectations(text: str) -> str:
 
 def storm_text(reason: str) -> str:
     text = STORED_IDS_NOTE_RE.sub("", reason)
-    return _drop_expectations(text) if GRADED_REASON_RE.match(text) else text
+    graded = GRADED_REASON_RE.match(text)
+    return _drop_expectations(text, graded.end()) if graded else text
 
 
 def rep_kind(rep: dict) -> str:

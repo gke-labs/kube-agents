@@ -217,11 +217,13 @@ layout and are collected from the moment they start running.
       ` (its document holds no finding)`) taken out first, since a listed
       finding id can hold `rate-limit`. They read the storm wording with that
       note out too, and, in a graded reason (one that opens with the
-      `VerificationCorrectness=… (floor …) -- ` score), with the verifier's
-      expectation literals out: the phrase and pattern lists after their
-      labels, and a ledger check's `'<slug>'`. A case can expect storm
-      wording, which is not a storm (#9554). What a verifier quotes of the
-      agent's own output stays, so a reply relaying a model's 429 still counts.
+      `VerificationCorrectness=… (floor …) -- ` score), without what the case
+      wrote: at each clause start, each failed check's name, and an expectation
+      list after the report or ledger verifier's label (`required phrases absent
+from the report: […]`, `… absent from <surface>: […]`), with the quoted
+      check slugs in a ledger surface. A case can expect storm wording, which
+      is not a storm. Everything else stays, so a reply relaying a model's 429,
+      quoted by a verifier, still counts.
     - `reason` — the free text after the first space-padded `--` separator
       (later separators belong to the reason — fail reasons contain the
       delimiter themselves), with the trailing `[OutcomeScore=…]` metrics
