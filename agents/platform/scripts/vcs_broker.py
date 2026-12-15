@@ -4195,7 +4195,7 @@ class VcsBroker:
                         updated["risk"] = _risk_summary_payload(risk_res)
                         if isinstance(risk_res.get("applied_labels"), list):
                             prop["labels"] = list(risk_res["applied_labels"])
-                elif getattr(bound.forge, "labels", False) and not bound.forge.text_sets_labels:
+                elif getattr(bound.forge, "labels", False) and not type(bound.forge).text_sets_labels:
                     carried = _reserved_labels_on(prop) + _risk_labels_on(prop)
                     if carried and prop.get("state") == OPEN_PROPOSAL_STATE:
                         try:
@@ -4449,7 +4449,7 @@ class VcsBroker:
                 reason is not None
                 and not is_recipe_pr
                 and getattr(bound.forge, "labels", False)
-                and not bound.forge.text_sets_labels
+                and not type(bound.forge).text_sets_labels
                 and proposal.get("state") == OPEN_PROPOSAL_STATE
                 and viewer
                 and _login_key(str(proposal.get("author") or "")) == _login_key(viewer)
@@ -4545,7 +4545,7 @@ class VcsBroker:
         the safety checks once they ran."""
         if not getattr(bound.forge, "labels", False):
             return "this forge has no labels"
-        if bound.forge.text_sets_labels:
+        if type(bound.forge).text_sets_labels:
             return "on this forge a comment or a description can set a label, so no label is the broker's alone"
         if proposal.get("state") != OPEN_PROPOSAL_STATE:
             return "the proposal is not open"
@@ -4933,7 +4933,7 @@ class VcsBroker:
         left on a forge that cannot be asked, rather than failing a publish
         that has already landed."""
         has_labels = bool(getattr(bound.forge, "labels", False))
-        can_strip_labels = has_labels and not bound.forge.text_sets_labels
+        can_strip_labels = has_labels and not type(bound.forge).text_sets_labels
         wants_open_for_status = (
             self._auto_label_risk
             and bool(getattr(bound.forge, "commit_statuses", False))
@@ -5925,7 +5925,7 @@ class VcsBroker:
         """Check whether this forge supports broker-exclusive proposal labels."""
         if not getattr(bound.forge, "labels", False):
             return False, "this forge has no labels"
-        if bound.forge.text_sets_labels:
+        if type(bound.forge).text_sets_labels:
             return False, "on this forge a comment or a description can set a label, so no label is the broker's alone"
         return True, ""
 
@@ -6318,7 +6318,7 @@ class VcsBroker:
                     want_auto = None
                     keep_auto.clear()
 
-        can_manage_labels = bool(getattr(bound.forge, "labels", False)) and not bound.forge.text_sets_labels
+        can_manage_labels = bool(getattr(bound.forge, "labels", False)) and not type(bound.forge).text_sets_labels
         should_reconcile_stale = can_manage_labels and (
             gate_ok or bool(added) or proposal.get("state") == OPEN_PROPOSAL_STATE
         )

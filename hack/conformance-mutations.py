@@ -561,6 +561,15 @@ MUTATIONS: list[Mutation] = [
         "reaches the risk verb's label write with no label verb",
     ),
     Mutation(
+        "A3-risk-label-gate-reads-the-label-answer-from-the-object",
+        "agents/platform/scripts/vcs_broker.py",
+        ('        if type(bound.forge).text_sets_labels:\n            return False, "on this forge',
+         '        if bound.forge.text_sets_labels:\n            return False, "on this forge'),
+        "test_A3_the_label_rules_put_no_reserved_label_where_text_can_set_a_label",
+        "read the label answer from the forge object, the usual form of an "
+        "attribute read, where the label rules read the answer of the class",
+    ),
+    Mutation(
         "A3-a-schedules-label-on-an-unread-head-branch",
         "agents/platform/scripts/vcs_broker.py",
         ("    if not name or name.startswith(FULL_REF_PREFIX):\n        return SCHEDULE_HEAD_UNREAD_REASON\n",
