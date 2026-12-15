@@ -299,7 +299,9 @@ type TriggerRun struct {
 	// published again exactly as minted: the creator's tier it runs at, the
 	// creator as its requester, the schedule it belongs to (<ns>/<name>),
 	// and the run claims its grant binds, which its authority must equal.
-	// Empty on a built-in schedule's run, which runs at the unattended tier.
+	// Empty on a built-in schedule's run at the built-in unattended tier; a
+	// built-in run at a Tier resource of the unattended mode (#9769) records
+	// that tier alone.
 	Tier         string              `json:"tier,omitempty"`
 	Creator      *TaskRequester      `json:"creator,omitempty"`
 	ScheduledRun string              `json:"scheduledRun,omitempty"`

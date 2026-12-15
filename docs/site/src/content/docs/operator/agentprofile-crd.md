@@ -115,7 +115,7 @@ The operator looks for AgentProfiles once, at startup. If the CRD isn't installe
 
 Writing an `AgentProfile` grants a bus identity, so treat create and update on `agentprofiles` like create on RoleBindings in that namespace. A profile's name is its addressee on the task subjects, the same space the gateway's session pods use. A profile named exactly like a live session pod could write that session's task events, so nobody who can't already act as that session should be able to create profiles.
 
-`allowedTiers` lists the tiers the profile may run at, at most four: the built-in `read` and `unattended`, or a [`Tier`](/kube-agents/operator/tier-crd/) in the install's namespace. A task runs at its requester's tier, and the dispatcher will refuse one whose tier the profile doesn't list. Work a scheduled run delegates runs at `read`, but the gateway hands it only to a profile that also lists `unattended`. Absent means `read` alone.
+`allowedTiers` lists the tiers the profile may run at, at most four: the built-in `read` and `unattended`, or a [`Tier`](/kube-agents/operator/tier-crd/) in the install's namespace. A task runs at its requester's tier, and the dispatcher will refuse one whose tier the profile doesn't list. Work a scheduled run delegates runs at `read`, but the gateway hands it only to a profile that also lists `unattended` or another `unattended`-mode tier. Absent means `read` alone.
 
 A listed tier name is at most 10 lowercase letters or digits, with no hyphen. It becomes part of the profile's bus identity (`profile-<name>-<tier>`, one 63-character label) and of its queue names, so the cap keeps every derived name valid, and the missing hyphen keeps two profiles' queue names from colliding. A longer or hyphenated `Tier` can exist, but no profile can list it.
 
@@ -167,7 +167,7 @@ There are at most 16, each with a unique `name` that is a DNS-1123 label. Each `
 
 The gateway refuses a scriptsOnly profile a chat turn, a model child, and a schedule run with a prompt. A schedule's run is answered `invalid`, "accepts scripts only", which the operator doesn't retry.
 
-A scheduled script run may hand it a script child, for a script its `scripts` lists, on a cluster target, when its `allowedTiers` lists both `unattended` and `read`. A scheduled run's child goes only to a profile that lists `unattended`, and the child runs at `read`, so a profile listing either alone refuses it. The profile is on no other delegate target list: not a session's, a wake's, a prompt run's or a person's task's. A script run's list names it with the scripts it would accept there.
+A scheduled script run may hand it a script child, for a script its `scripts` lists, on a cluster target, when its `allowedTiers` lists both an `unattended`-mode tier and `read`. A scheduled run's child goes only to a profile that lists an `unattended`-mode tier, and the child runs at `read`, so a profile listing either alone refuses it. The profile is on no other delegate target list: not a session's, a wake's, a prompt run's or a person's task's. A script run's list names it with the scripts it would accept there.
 
 Pinned to a cluster, it doesn't take the generic cluster agent's turns for that cluster, which stay with the generic agent. Its `allowedTiers` still bound the cluster's other profiles, as any pin's do, so it lists every tier the cluster's turns use: a scriptsOnly profile pinned with `unattended` alone refuses each `read` turn to the generic agent for that cluster. The dispatcher refuses a task that reaches it anyway, as `scripts-only`.
 

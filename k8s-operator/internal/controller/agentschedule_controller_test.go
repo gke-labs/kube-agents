@@ -799,6 +799,66 @@ func TestAgentScheduleNotAcceptedFiresNothing(t *testing.T) {
 	}
 }
 
+// A built-in schedule's profile is held to a tier of the unattended mode by
+// its mode (#9769): a Tier resource the operator rendered at that mode fires,
+// as the built-in unattended does. One rendered interactive, or listed but
+// not yet rendered with a mode, doesn't.
+func TestAgentScheduleTakesAProfilesUnattendedModeTierResource(t *testing.T) {
+	cluster := func(s *agentv1alpha1.AgentSchedule) {
+		s.Spec.Parameters = map[string]string{"project": "p1", "location": "us-east1", "cluster": "prod"}
+	}
+	// The Tier resource itself, as an install holds it: the profile as stored
+	// carries no tier modes, so the schedule check reads them from the Tiers
+	// as the profile's renderers do. mode "" is no Tier at all.
+	for _, tc := range []struct {
+		name, mode string
+		mutate     func(*agentv1alpha1.AgentSchedule)
+		pinned     bool
+		fires      bool
+	}{
+		{name: "a Tier of the unattended mode, naming a cluster", mode: tierModeUnattended, mutate: cluster, fires: true},
+		{name: "a Tier of the unattended mode, on a pinned profile", mode: tierModeUnattended, pinned: true, fires: true},
+		// The gateway refuses a run at a Tier resource that names no
+		// cluster, so the schedule isn't accepted to fire into that.
+		{name: "a Tier of the unattended mode, naming no cluster", mode: tierModeUnattended},
+		{name: "a Tier of the interactive mode", mode: tierModeInteractive, mutate: cluster},
+		{name: "no Tier", mode: "", mutate: cluster},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newScheduleFixture(t, tc.mutate, agentv1alpha1.AgentProfileTierRead, "nightly")
+			var p agentv1alpha1.AgentProfile
+			if err := f.c.Get(context.Background(), types.NamespacedName{Namespace: "kubeagents-system", Name: "fleet-audit"}, &p); err != nil {
+				t.Fatal(err)
+			}
+			if tc.mode != "" {
+				tier := testTier("nightly", tc.mode)
+				tier.Namespace = "kubeagents-system"
+				if err := f.c.Create(context.Background(), &tier); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.pinned {
+				p.Spec.ClusterRef = &agentv1alpha1.AgentProfileClusterRef{ProjectID: "p1", Location: "us-east1", Cluster: "prod"}
+			}
+			if err := f.c.Update(context.Background(), &p); err != nil {
+				t.Fatal(err)
+			}
+			f.at(t, hourAt(1, 0))
+			f.at(t, hourAt(2, 0))
+			c := meta.FindStatusCondition(f.get(t).Status.Conditions, agentv1alpha1.AgentScheduleConditionAccepted)
+			if tc.fires {
+				if len(f.gw.sends) == 0 || c == nil || c.Reason == agentScheduleReasonProfileDisallowed {
+					t.Fatalf("sends = %v, Accepted = %+v; want it fired", f.gw.sends, c)
+				}
+				return
+			}
+			if len(f.gw.sends) != 0 || c == nil || c.Reason != agentScheduleReasonProfileDisallowed {
+				t.Fatalf("sends = %v, Accepted = %+v; want none and reason %s", f.gw.sends, c, agentScheduleReasonProfileDisallowed)
+			}
+		})
+	}
+}
+
 // A schedule outside an install's namespace never fires.
 func TestAgentScheduleWithNoPlatformAgentFiresNothing(t *testing.T) {
 	f := newScheduleFixtureWith(t, nil, false)

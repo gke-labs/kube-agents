@@ -371,6 +371,23 @@ func TestGatewayJetStreamGrantOnARealServer(t *testing.T) {
 	_, err = events.Get(ctx, eventKey)
 	allowed("DIRECT.GET KV_EVENT_REPORTS (read back)", err)
 
+	// The console's report channels: a headers-only watch over each report
+	// bucket's keys, run to its end-of-records marker and stopped.
+	for _, bucket := range []string{a2aScheduledReportsBucket, a2aEventReportsBucket} {
+		kv, err := js.KeyValue(ctx, bucket)
+		allowed("STREAM.INFO KV_"+bucket+" (bind for the report list)", err)
+		w, err := kv.WatchAll(ctx, jetstream.IgnoreDeletes(), jetstream.MetaOnly())
+		allowed("CONSUMER.CREATE KV_"+bucket+" (headers-only watch)", err)
+		if err == nil {
+			for e := range w.Updates() {
+				if e == nil {
+					break
+				}
+			}
+			allowed("CONSUMER.DELETE KV_"+bucket+" (watch stop)", w.Stop())
+		}
+	}
+
 	if v := log.publishViolations("gateway"); len(v) != 0 {
 		t.Errorf("the gateway's own operations tripped %d publish violations; each is a grant a2aGatewayJetStreamGrants is missing:\n%s",
 			len(v), strings.Join(v, "\n"))

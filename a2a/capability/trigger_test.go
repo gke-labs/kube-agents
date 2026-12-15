@@ -26,29 +26,57 @@ func TestATriggerIsForTheUnattendedTierAlone(t *testing.T) {
 	}
 	read := profileGrant(TierRead, "tse")
 	read.Trigger = &ok
-	mustRefuse(t, read.Validate(), "trigger at a tier that is not unattended")
+	mustRefuse(t, read.Validate(), "trigger at a tier that is not of the unattended mode")
 	bad := Trigger{Name: "schedule/a.b", Origin: "builtin"}
 	mustRefuse(t, triggeredGrant(&bad).Validate(), "trigger")
 }
 
-// A loaded tier in unattended mode may have any name, but only the built-in
-// unattended tier binds a trigger. The broker's report credential (#5619)
-// rests on that: taskcred and the Python verifier take a credential with no
-// target only at the literal tier "unattended", so a trigger at an
-// unattended-mode tier of another name would be a credential they refuse. If
-// this ever has to change, those two rules move with it.
-func TestOnlyTheBuiltinUnattendedTierBindsATrigger(t *testing.T) {
+// A trigger binds at a tier of the unattended mode by its mode, not its name
+// (#9769): the built-in unattended, or a loaded tier of that mode, whatever it
+// is called. A loaded interactive tier, and a tier the table doesn't hold, are
+// refused. The broker's report credential (#5619) still rests on the literal
+// tier: taskcred and the Python verifier take a credential with no target only
+// at "unattended", and the gateway refuses a trigger run at another name that
+// names no cluster, so no such credential is ever asked for.
+func TestATriggerBindsAtAnUnattendedModeTierByItsMode(t *testing.T) {
 	restoreTiers(t)
-	if skipped := LoadTiers([]TierDefinition{{Name: "nightly", Mode: TierModeUnattended}}); len(skipped) != 0 {
+	if skipped := LoadTiers([]TierDefinition{{Name: "nightly", Mode: TierModeUnattended}, {Name: "oncall", Mode: TierModeInteractive}}); len(skipped) != 0 {
 		t.Fatalf("skipped %v", skipped)
 	}
 	ok := scheduleTrigger
 	nightly := profileGrant("nightly", "fleet-audit")
-	if err := nightly.Validate(); err != nil {
-		t.Fatalf("an unattended-mode grant with no trigger should validate: %v", err)
-	}
 	nightly.Trigger = &ok
-	mustRefuse(t, nightly.Validate(), "trigger at a tier that is not unattended")
+	if err := nightly.Validate(); err != nil {
+		t.Fatalf("a trigger at a loaded unattended-mode tier should validate: %v", err)
+	}
+	oncall := profileGrant("oncall", "fleet-audit")
+	oncall.Trigger = &ok
+	mustRefuse(t, oncall.Validate(), "trigger at a tier that is not of the unattended mode")
+	// A tier no table holds is no profile tier, so the profile rule refuses
+	// it first; the trigger rule would too.
+	unknown := profileGrant("weekly", "fleet-audit")
+	unknown.Trigger = &ok
+	if err := unknown.Validate(); err == nil {
+		t.Fatal("a trigger at a tier the table doesn't hold should be refused")
+	}
+}
+
+// IsUnattendedProfileTier is the mode, read from the table in force: the two
+// built-in tiers at their own modes, a loaded tier at the mode it was loaded
+// with, and a tier the table doesn't hold at neither. A legacy tier is no
+// profile tier.
+func TestIsUnattendedProfileTierReadsTheMode(t *testing.T) {
+	restoreTiers(t)
+	LoadTiers([]TierDefinition{{Name: "nightly", Mode: TierModeUnattended}, {Name: "oncall", Mode: TierModeInteractive}})
+	for tier, want := range map[Tier]bool{TierUnattended: true, "nightly": true, TierRead: false, "oncall": false, "weekly": false, TierPlatform: false} {
+		if got := IsUnattendedProfileTier(tier); got != want {
+			t.Errorf("IsUnattendedProfileTier(%q) = %v, want %v", tier, got, want)
+		}
+	}
+	LoadTiers(nil)
+	if IsUnattendedProfileTier("nightly") {
+		t.Error("a tier dropped from the table should no longer be of the unattended mode")
+	}
 }
 
 // profile.run permits only when the request's trigger is the grant's, both

@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -366,9 +367,11 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 			return g.triggerRefused(s.Trigger.Name, reason, detail)
 		}
 	}
-	// The tier the run goes at: unattended for a built-in schedule or an
-	// event, and for a user schedule (#5624) its creator's, resolved now by
-	// the lookup that person's own turn takes (tierFor), never unattended.
+	// The tier the run goes at: for a built-in schedule or an event, the
+	// unattended-mode tier the profile's card lists (the built-in unattended,
+	// or a Tier resource of that mode, #9769), set below once the card is
+	// read; for a user schedule (#5624) its creator's, resolved now by the
+	// lookup that person's own turn takes (tierFor), never unattended.
 	// A creator with no identity the install still accepts
 	// (creatorAccepted) is refused, and not retried; nothing falls back to
 	// a wider tier.
@@ -398,6 +401,13 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 	card, ok := g.profiles.lookup(s.Profile)
 	if !ok {
 		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedProfileUnknown, "no profile "+s.Profile+" in the directory")
+	}
+	if !user {
+		// A profile that lists no unattended-mode tier is refused below as
+		// it always was, at the built-in tier's name.
+		if t := cardUnattendedTier(card); t != "" {
+			tier = t
+		}
 	}
 	if !cardAllowsTier(card, tier) {
 		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedTierNotAllowed, "profile "+s.Profile+" does not allow the "+string(tier)+" tier")
@@ -430,6 +440,15 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 	if route.Profile != s.Profile {
 		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, "the submission's target routes to profile "+route.Profile+", not "+s.Profile)
 	}
+	// A run naming no cluster gets a report credential, which the
+	// dispatcher, taskcred and the broker grant at the built-in unattended
+	// tier alone. A run at a Tier resource of that mode (#9769) names a
+	// cluster, or it is refused here rather than started with no credential.
+	if !user && tier != capability.TierUnattended {
+		if _, ok := scopeCluster(route.Scope); !ok {
+			return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedTierNotAllowed, "a run at tier "+string(tier)+" must name a cluster; a run that names none runs only at the built-in unattended tier")
+		}
+	}
 
 	// A run recorded but not yet published (its publish failed, or the
 	// gateway stopped) is published again with the same grant and envelope
@@ -447,6 +466,13 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 		}
 		if user && (run.Tier != string(tier) || *run.Creator != *creator) {
 			return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedTierNotAllowed, "the schedule's creator or their tier changed since this run was minted")
+		}
+		// A built-in run is held the same way to the unattended-mode tier
+		// its grant was minted at (#9769), an empty record being the
+		// built-in tier: the checks above ran at the card's tier now, and
+		// the run is published at the recorded one.
+		if recorded := cmp.Or(run.Tier, string(capability.TierUnattended)); !user && recorded != string(tier) {
+			return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedTierNotAllowed, "the profile's unattended-mode tier changed since this run was minted")
 		}
 		// The route, resolved again from the pinned request, is the one the
 		// grant was minted for, or the run isn't sent: the task's record
@@ -531,6 +557,11 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 			run = TriggerRun{Key: s.IdempotencyKey, Task: taskID, Capability: &minted, CorrelationID: "corr-" + randHex(contextIDHexWidth), Trigger: trigger, Delivery: &delivery, Request: triggerRunRequest(s, route)}
 			if user {
 				run.Tier, run.Creator, run.ScheduledRun, run.RunClaims = string(tier), creator, scheduledRun, authorityRunClaims(claims)
+			} else if tier != capability.TierUnattended {
+				// A built-in run at a Tier resource of the unattended mode
+				// (#9769) is published again at the tier its grant names.
+				// At the built-in tier the record stays as before.
+				run.Tier = string(tier)
 			}
 			break
 		}
@@ -1195,6 +1226,23 @@ func cardAllowsTier(card lib.AgentCard, tier capability.Tier) bool {
 	}
 	return false
 }
+
+// cardUnattendedTier is the tier of the unattended mode a profile's card
+// lists, "" for none (#9769): the built-in unattended, or a Tier resource of
+// that mode, read from the tier table, since the card carries names alone.
+// The operator renders at most one live (decideTiers refuses a second).
+func cardUnattendedTier(card lib.AgentCard) capability.Tier {
+	for _, t := range card.Tiers {
+		if capability.IsUnattendedProfileTier(capability.Tier(t)) {
+			return capability.Tier(t)
+		}
+	}
+	return ""
+}
+
+// cardListsUnattendedMode reports whether a profile's card lists a tier of
+// the unattended mode.
+func cardListsUnattendedMode(card lib.AgentCard) bool { return cardUnattendedTier(card) != "" }
 
 // triggerLimiter is the gateway's per-trigger rate cap, made on first use.
 func (g *Gateway) triggerLimiter() *triggerRateLimiter {

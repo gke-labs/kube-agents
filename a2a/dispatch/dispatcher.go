@@ -30,6 +30,9 @@ const (
 	leaseWildcard  = "a2a.dispatch.*.*.*.lease"
 	// answerTokens is the token count of an accept or lease subject.
 	answerTokens = 6
+	// logKeyKind is the log key of a task's submission kind. The other
+	// keys of a task line are lib's (lib.LogKeyTask and its siblings).
+	logKeyKind = "kind"
 
 	// ticksPerRenewal is how often a hold checks its lease and deadline,
 	// per renewal interval.
@@ -826,7 +829,11 @@ func (d *Dispatcher) handle(ctx context.Context, del lib.Delivery) {
 		_ = del.Term()
 		return
 	}
-	log := d.log.With("profile", profile, "tier", tier, "kind", kind, "task", taskID)
+	// One logger for the task: each of its lines carries the task keys
+	// (docs/designs/profile-pod-telemetry.md, "The task keys"), so no line
+	// below passes one of them again. The trigger's keys join at admission.
+	log := d.log.With(lib.LogKeyProfile, profile, lib.LogKeyTier, tier, logKeyKind, kind, lib.LogKeyTask, taskID,
+		lib.LogKeyCorrelationID, del.Envelope().CorrelationID)
 	hk := holdKey{profile, tier, kind, taskID}
 	ctx, span := startDeliverySpan(ctx, del, profile, tier, kind)
 	defer span.End()
@@ -854,7 +861,7 @@ func (d *Dispatcher) handle(ctx context.Context, del lib.Delivery) {
 
 	// Started already? A lease record means the task was confirmed to a
 	// worker, so it is never offered again: re-adopted or failed.
-	rec, key, found, err := d.findLease(ctx, profile, tier, taskID)
+	rec, key, found, err := d.findLease(ctx, log, profile, tier, taskID)
 	if err != nil {
 		// Unknown is not "never started": offering it could run it twice.
 		log.Warn("could not read the task's lease; the submission stays queued", "err", err)
@@ -911,6 +918,9 @@ func (d *Dispatcher) handle(ctx context.Context, del lib.Delivery) {
 	}
 	if err != nil {
 		return // stopping: the lib gives the delivery back
+	}
+	if adm.trigger != nil {
+		log = log.With(lib.LogKeyTrigger, adm.trigger.Name, lib.LogKeyTriggerOrigin, adm.trigger.Origin)
 	}
 	if ref != nil {
 		log.Info("submission refused at admission", "reason", ref.reason, "detail", ref.detail)
@@ -1557,7 +1567,7 @@ func (d *Dispatcher) taskCredentials(log *slog.Logger, h *holding, pod, uid stri
 		// turn of an opted-in profile gets this, not a claims-only one.
 		rc := runClaims{requester: h.claims.requester}
 		if dropped := (runClaims{interactive: h.claims.interactive, scheduledRun: h.claims.scheduledRun}); dropped.any() {
-			log.Warn("run claims dropped: a repository-read credential carries only the requester", "claims", dropped.names(), "tier", h.tier, "pod", pod)
+			log.Warn("run claims dropped: a repository-read credential carries only the requester", "claims", dropped.names(), "pod", pod)
 		}
 		rr := base
 		rr.RepoRead = true
@@ -1576,7 +1586,7 @@ func (d *Dispatcher) taskCredentials(log *slog.Logger, h *holding, pod, uid stri
 		if h.claims.scheduledRun != nil {
 			// Can't happen today (interactive with a scheduled run fails
 			// the grant's own validation), but say so if it ever does.
-			log.Warn("run claims dropped: a claims-only credential carries only the requester and interactive, so none carries the scheduled run", "claims", runClaims{scheduledRun: h.claims.scheduledRun}.names(), "tier", h.tier, "pod", pod)
+			log.Warn("run claims dropped: a claims-only credential carries only the requester and interactive, so none carries the scheduled run", "claims", runClaims{scheduledRun: h.claims.scheduledRun}.names(), "pod", pod)
 		}
 		proxyToken, err = d.mintOne(log, base, taskcred.AudienceCredentialProxy, nil, nil, rc, mode, now)
 		if err != nil {
@@ -1592,7 +1602,7 @@ func (d *Dispatcher) taskCredentials(log *slog.Logger, h *holding, pod, uid stri
 			if h.onJob {
 				proxy.Permits = []taskcred.Permit{taskcred.PermitVCSProposalCreate}
 			} else {
-				log.Error("a task with a confirmed change reached a pool pod; minting no write permit", "task", h.taskID, "profile", h.profile, "tier", h.tier)
+				log.Error("a task with a confirmed change reached a pool pod; minting no write permit")
 			}
 		}
 		// So does the child script: admission puts a script child on a Job.
@@ -1600,7 +1610,7 @@ func (d *Dispatcher) taskCredentials(log *slog.Logger, h *holding, pod, uid stri
 			if h.onJob {
 				proxy.ChildScript = h.childScript
 			} else {
-				log.Error("a script child reached a pool pod; minting no child script", "task", h.taskID, "profile", h.profile, "tier", h.tier)
+				log.Error("a script child reached a pool pod; minting no child script")
 			}
 		}
 		proxyToken, err = d.mintOne(log, proxy, taskcred.AudienceCredentialProxy, h.cluster, h.trigger, h.claims, mode, now)
@@ -1628,7 +1638,7 @@ func (d *Dispatcher) taskCredentials(log *slog.Logger, h *holding, pod, uid stri
 		// Only the credential-proxy token carries the run claims, and this
 		// task gets none. Named by field, never by value: a requester's
 		// subject is a person's pseudonym.
-		log.Warn("run claims dropped: no credential-proxy token is minted for the task, so none carries them", "claims", h.claims.names(), "tier", h.tier, "pod", pod)
+		log.Warn("run claims dropped: no credential-proxy token is minted for the task, so none carries them", "claims", h.claims.names(), "pod", pod)
 	}
 	return natsToken, proxyToken, nil
 }
@@ -1700,7 +1710,7 @@ func (d *Dispatcher) mintOne(log *slog.Logger, c taskcred.Claims, aud taskcred.A
 	if err != nil {
 		return "", fmt.Errorf("the %s credential just minted does not verify: %w", aud, err)
 	}
-	log.Info("task credential minted", "pod", c.Pod, "audience", string(aud), "jti", back.ID, "expires", back.Expires, "permits", back.Permits)
+	log.Info("task credential minted", "pod", c.Pod, "audience", string(aud), lib.LogKeyJTI, back.ID, "expires", back.Expires, "permits", back.Permits)
 	return token, nil
 }
 
@@ -2218,7 +2228,7 @@ func (d *Dispatcher) onAccept(msg *nats.Msg) {
 		return
 	}
 	if logIt {
-		d.log.Warn("abandoning an accept no live offer waits on", "subject", msg.Subject, "task", acc.TaskID)
+		d.log.Warn("abandoning an accept no live offer waits on", "subject", msg.Subject, lib.LogKeyTask, acc.TaskID, lib.LogKeyProfile, profile, lib.LogKeyTier, tier)
 	}
 	_ = d.send(lib.DispatchSubject(profile, tier, pod),
 		lib.DispatchMessage{Type: lib.DispatchAbandon, TaskID: acc.TaskID, Reason: abandonWithdrawn})
@@ -2260,7 +2270,7 @@ func (d *Dispatcher) onRenewal(msg *nats.Msg) {
 	}
 	if elsewhere {
 		if logIt {
-			d.log.Warn("ignored a renewal for a task not confirmed to this pod", "subject", msg.Subject, "task", r.TaskID)
+			d.log.Warn("ignored a renewal for a task not confirmed to this pod", "subject", msg.Subject, lib.LogKeyTask, r.TaskID, lib.LogKeyProfile, profile, lib.LogKeyTier, tier)
 		}
 		return
 	}
@@ -2323,19 +2333,20 @@ func deliverRenewal(h *holding, rn renewal) {
 // and reads released under one lock): then the final is that hold's. A
 // tombstone is never renewed: its task is over.
 func (d *Dispatcher) renewOrphan(profile, tier, pod, key string, r lib.LeaseRenewal, logIt bool) {
+	log := d.log.With(lib.LogKeyTask, r.TaskID, lib.LogKeyProfile, profile, lib.LogKeyTier, tier)
 	ctx, cancel := context.WithTimeout(context.Background(), kvOpTimeout)
 	defer cancel()
 	kv, err := d.bus.KV(ctx, lib.ProfileLeaseBucket)
 	if err != nil {
 		if logIt {
-			d.log.Warn("renewal for a task not held here: lease bucket unavailable", "key", key, "err", err)
+			log.Warn("renewal for a task not held here: lease bucket unavailable", "key", key, "err", err)
 		}
 		return
 	}
 	entry, err := kv.Get(ctx, key)
 	if err != nil {
 		if logIt {
-			d.log.Warn("ignored a renewal for a task not confirmed to this pod", "key", key, "err", err)
+			log.Warn("ignored a renewal for a task not confirmed to this pod", "key", key, "err", err)
 		}
 		return
 	}
@@ -2343,7 +2354,7 @@ func (d *Dispatcher) renewOrphan(profile, tier, pod, key string, r lib.LeaseRene
 	if rec.Finished() {
 		// The task is over: a tombstone is never renewed back to life.
 		if logIt {
-			d.log.Warn("ignored a renewal for a finished task", "key", key, "final", r.Final)
+			log.Warn("ignored a renewal for a finished task", "key", key, "final", r.Final)
 		}
 		return
 	}
@@ -2364,7 +2375,7 @@ func (d *Dispatcher) renewOrphan(profile, tier, pod, key string, r lib.LeaseRene
 		// names: the record is written back readable (the dispatcher is the
 		// bucket's one writer, by compare-and-set as for any refresh), or a
 		// re-adoption after the restart grace would fail a live task.
-		d.log.Warn("renewal for a task not held here rewrites its unreadable record", "key", key)
+		log.Warn("renewal for a task not held here rewrites its unreadable record", "key", key)
 	}
 	now := d.now()
 	rec.RenewedAt, rec.ExpiresAt = now, now.Add(recordLease(rec, seconds(d.src.Config().LeaseSeconds)))
@@ -2373,7 +2384,7 @@ func (d *Dispatcher) renewOrphan(profile, tier, pod, key string, r lib.LeaseRene
 		return
 	}
 	if _, err := kv.Update(ctx, key, data, entry.Revision()); err != nil {
-		d.log.Debug("renewal for a task not held here: record moved meanwhile", "key", key, "err", err)
+		log.Debug("renewal for a task not held here: record moved meanwhile", "key", key, "err", err)
 	}
 }
 
@@ -2464,20 +2475,20 @@ func (d *Dispatcher) sweep(ctx context.Context) {
 				return
 			}
 			if err := kv.Delete(kctx, k, jetstream.LastRevision(entry.Revision())); err != nil {
-				d.log.Debug("lease sweep: tombstone moved meanwhile", "key", k, "err", err)
+				d.log.Debug("lease sweep: tombstone moved meanwhile", "key", k, "err", err, lib.LogKeyTask, taskID, lib.LogKeyProfile, profile, lib.LogKeyTier, tier)
 				return
 			}
-			d.log.Info("swept a tombstone past the submit stream's retention", "key", k, "finishedAt", rec.FinishedAt)
+			d.log.Info("swept a tombstone past the submit stream's retention", "key", k, "finishedAt", rec.FinishedAt, lib.LogKeyTask, taskID, lib.LogKeyProfile, profile, lib.LogKeyTier, tier)
 			return
 		}
 		if !bound || !rec.Expired(now, d.cfg.SweepAfter) {
 			return
 		}
 		if err := kv.Delete(kctx, k, jetstream.LastRevision(entry.Revision())); err != nil {
-			d.log.Debug("lease sweep: record moved meanwhile", "key", k, "err", err)
+			d.log.Debug("lease sweep: record moved meanwhile", "key", k, "err", err, lib.LogKeyTask, taskID, lib.LogKeyProfile, profile, lib.LogKeyTier, tier)
 			return
 		}
-		d.log.Info("swept a lease record nothing holds", "key", k, "expiresAt", rec.ExpiresAt)
+		d.log.Info("swept a lease record nothing holds", "key", k, "expiresAt", rec.ExpiresAt, lib.LogKeyTask, taskID, lib.LogKeyProfile, profile, lib.LogKeyTier, tier)
 	})
 	if err != nil {
 		// The next sweep starts over; say so, rather than leave the rest
@@ -2611,8 +2622,8 @@ func (d *Dispatcher) send(subject string, msg lib.DispatchMessage) error {
 
 // findLease looks the task up by ProfileLeaseKeyFilter. With more than one
 // record a tombstone wins (the task is over, whatever else the bucket
-// holds), else the latest renewed.
-func (d *Dispatcher) findLease(ctx context.Context, profile, tier, taskID string) (lib.LeaseRecord, string, bool, error) {
+// holds), else the latest renewed. log is the task's logger.
+func (d *Dispatcher) findLease(ctx context.Context, log *slog.Logger, profile, tier, taskID string) (lib.LeaseRecord, string, bool, error) {
 	kctx, cancel := context.WithTimeout(ctx, kvOpTimeout)
 	defer cancel()
 	kv, err := d.bus.KV(kctx, lib.ProfileLeaseBucket)
@@ -2643,7 +2654,7 @@ func (d *Dispatcher) findLease(ctx context.Context, profile, tier, taskID string
 		}
 		rec, readable := d.decodeLease(k, entry.Value(), entry.Created())
 		if !readable {
-			d.log.Warn("unreadable lease record; treating the task as started at its write", "key", k, "written", entry.Created())
+			log.Warn("unreadable lease record; treating the task as started at its write", "key", k, "written", entry.Created())
 		}
 		if bestKey == "" || (rec.Finished() && !best.Finished()) ||
 			(rec.Finished() == best.Finished() && rec.RenewedAt.After(best.RenewedAt)) {

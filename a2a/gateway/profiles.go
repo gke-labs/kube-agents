@@ -806,7 +806,9 @@ func (g *Gateway) profileRouteRunning(addressee string, params map[string]string
 // yield to pinned profiles keeps its persona there, but not a tier the pin
 // refuses (spec-profiles-dispatch.md, "Tiers and identity"). A pin only ever
 // narrows, so every profile pinned to the target is checked, and a card with
-// no tiers (an operator from before them) isn't.
+// no tiers (an operator from before them) isn't. The tier is matched by name:
+// a task runs with its tier's identity, so a pin that lists one tier of a mode
+// doesn't admit another of the same mode (#9769).
 func (g *Gateway) checkPinnedTiers(profile string, target *clusterTarget, tier capability.Tier) error {
 	if target == nil {
 		return nil
@@ -817,6 +819,28 @@ func (g *Gateway) checkPinnedTiers(profile string, target *clusterTarget, tier c
 		}
 		if card, ok := g.profiles.lookup(pin); ok && len(card.Tiers) > 0 && !slices.Contains(card.Tiers, string(tier)) {
 			return refused(noticePinnedTier, *target, pin, tier)
+		}
+	}
+	return nil
+}
+
+// checkPinnedScheduledWork holds every profile pinned to target, other than
+// profile, to taking scheduled work: a tier of the unattended mode on its
+// card, by mode, whatever it is called (#9769). It is the scheduled-child
+// rule's pin check alone: that child runs at read, with read's identity, which
+// checkPinnedTiers holds to each pin, so only the pin's consent to scheduled
+// work is asked here, not a tier the child never runs at. A card with no
+// tiers isn't checked, as in checkPinnedTiers.
+func (g *Gateway) checkPinnedScheduledWork(profile string, target *clusterTarget) error {
+	if target == nil {
+		return nil
+	}
+	for _, pin := range g.profiles.pinnedTo(*target) {
+		if pin == profile {
+			continue
+		}
+		if card, ok := g.profiles.lookup(pin); ok && len(card.Tiers) > 0 && !cardListsUnattendedMode(card) {
+			return refused(noticePinnedTier, *target, pin, capability.TierUnattended)
 		}
 	}
 	return nil
