@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -69,6 +70,12 @@ type TokenValidator struct {
 	client   kubernetes.Interface
 	audience string
 
+	// extraAudiences are the audiences besides the primary one a token may
+	// be bound to, each of which keys identity map entries of its own (see
+	// Attested.Audience). Empty on a callout that serves the bus audience
+	// alone, which is every callout until the operator renders one.
+	extraAudiences []string
+
 	// now is injectable for tests. cacheTTL is reviewCacheTTL, or zero in
 	// a test that has to see every review. reviewBudget is
 	// authDecisionBudget, or the suite's connect budget in its harness.
@@ -108,7 +115,8 @@ type reviewed struct {
 	source reviewSource
 }
 
-// NewTokenValidator builds a validator bound to one audience.
+// NewTokenValidator builds a validator bound to one primary audience and any
+// number of extra ones.
 //
 // The audience is not optional and it is not decoration. A TokenReview that
 // requests no audience validates the token against the API server's own
@@ -118,12 +126,33 @@ type reviewed struct {
 // another pod's default token could authenticate to the bus as it. Binding to
 // a dedicated audience means the only tokens the bus accepts are ones minted
 // for the bus, by a projected volume that names it.
-func NewTokenValidator(client kubernetes.Interface, audience string) (*TokenValidator, error) {
+//
+// An extra audience is a second credential for a ServiceAccount the map
+// already serves. A ServiceAccount token is issued per pod, so the primary
+// audience cannot tell two containers in one pod apart; a token projected for
+// an extra audience into one container alone can, since a container cannot
+// read a volume projected into its neighbour. Each extra audience keys map
+// entries of its own (Identity.Audience), and a token bound to two of the
+// audiences this validator accepts is refused rather than resolved, since
+// which entry it meant is not something to pick. Every extra audience is held
+// to the primary's rule: not empty, and not the API server's default, which a
+// TokenReview names by omission and this one never omits.
+func NewTokenValidator(client kubernetes.Interface, audience string, extraAudiences ...string) (*TokenValidator, error) {
 	if client == nil {
 		return nil, fmt.Errorf("token validator needs a Kubernetes client")
 	}
 	if audience == "" {
 		return nil, fmt.Errorf("token validator needs an audience; see NewTokenValidator on why it may not be empty")
+	}
+	seen := map[string]bool{audience: true}
+	for _, extra := range extraAudiences {
+		if extra == "" || strings.TrimSpace(extra) != extra {
+			return nil, fmt.Errorf("token validator extra audience %q is empty or padded; see NewTokenValidator on why it may not be empty", extra)
+		}
+		if seen[extra] {
+			return nil, fmt.Errorf("token validator audience %q is named twice", extra)
+		}
+		seen[extra] = true
 	}
 	keyMaterial := make([]byte, cacheKeyMaterialLen)
 	if _, err := rand.Read(keyMaterial); err != nil {
@@ -132,6 +161,7 @@ func NewTokenValidator(client kubernetes.Interface, audience string) (*TokenVali
 	return &TokenValidator{
 		client:           client,
 		audience:         audience,
+		extraAudiences:   slices.Clone(extraAudiences),
 		now:              time.Now,
 		cacheTTL:         reviewCacheTTL,
 		reviewBudget:     authDecisionBudget,
@@ -161,6 +191,13 @@ type Attested struct {
 	// falling back to whatever the map holds for it.
 	PodName string
 	PodUID  string
+
+	// Audience is the extra audience the token is bound to, and empty when
+	// it is bound to the primary one. Empty for the primary rather than its
+	// name so an identity map entry that names no audience, which is every
+	// entry written before audiences keyed the map, still means the bus
+	// audience whatever this callout is configured to call it.
+	Audience string
 }
 
 // Validate returns what the cluster vouches for about the token. Every failure
@@ -274,13 +311,14 @@ func (v *TokenValidator) remember(key [sha256.Size]byte, att Attested) {
 }
 
 // review asks the API server, and refuses every answer short of an
-// authenticated ServiceAccount for the bound audience.
+// authenticated ServiceAccount for exactly one of the accepted audiences.
 func (v *TokenValidator) review(ctx context.Context, token string) (Attested, error) {
+	audiences := append([]string{v.audience}, v.extraAudiences...)
 	review, err := v.client.AuthenticationV1().TokenReviews().Create(ctx, &authnv1.TokenReview{
 		ObjectMeta: metav1.ObjectMeta{},
 		Spec: authnv1.TokenReviewSpec{
 			Token:     token,
-			Audiences: []string{v.audience},
+			Audiences: audiences,
 		},
 	}, metav1.CreateOptions{})
 	if err != nil {
@@ -303,9 +341,28 @@ func (v *TokenValidator) review(ctx context.Context, token string) (Attested, er
 	// that ignored spec.Audiences would report Authenticated with an
 	// audience set that does not contain ours. That combination is exactly
 	// the hole the audience binding exists to close, so it is asserted
-	// here rather than inferred from Authenticated alone.
-	if !slices.Contains(review.Status.Audiences, v.audience) {
-		return Attested{}, fmt.Errorf("token authenticated but not for audience %q (got %v)", v.audience, review.Status.Audiences)
+	// here rather than inferred from Authenticated alone. Exactly one: a
+	// token bound to two accepted audiences would resolve to whichever
+	// entry was looked up first, and TokenRequest will mint one.
+	var matched []string
+	for _, a := range audiences {
+		if slices.Contains(review.Status.Audiences, a) {
+			matched = append(matched, a)
+		}
+	}
+	switch {
+	case len(matched) == 0:
+		quoted := make([]string, len(audiences))
+		for i, a := range audiences {
+			quoted[i] = strconv.Quote(a)
+		}
+		return Attested{}, fmt.Errorf("token authenticated but not for audience %s (got %v)", strings.Join(quoted, " or "), review.Status.Audiences)
+	case len(matched) > 1:
+		return Attested{}, fmt.Errorf("token authenticated for more than one accepted audience %q, so it names no single identity map entry", matched)
+	}
+	attestedAudience := matched[0]
+	if attestedAudience == v.audience {
+		attestedAudience = ""
 	}
 
 	username := review.Status.User.Username
@@ -321,6 +378,7 @@ func (v *TokenValidator) review(ctx context.Context, token string) (Attested, er
 		ServiceAccount: username,
 		PodName:        extraOne(review.Status.User.Extra, extraPodName),
 		PodUID:         extraOne(review.Status.User.Extra, extraPodUID),
+		Audience:       attestedAudience,
 	}, nil
 }
 

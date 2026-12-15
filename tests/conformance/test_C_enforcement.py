@@ -249,6 +249,108 @@ class C1IsolationIsStructural(unittest.TestCase):
                 f"{fixture}: a watcher-audience token is mounted in {sorted(mounts)}",
             )
 
+    _AGENT_API_AUTH_BUS_AUDIENCE = "a2a-bus-agent-api-auth"
+
+    def test_C1_the_agent_api_auth_bus_token_stays_out_of_the_agent_container(self) -> None:
+        """agent-api-auth's own bus principal is a token only that container holds.
+
+        The callout keys its identity map on (ServiceAccount, audience), so a
+        token for the agent-api-auth bus audience authenticates as a principal
+        apart from the gateway pod's, but only while no other container can
+        read it. Three ways one could: another container mounting the
+        projection, the platform-agent container (which runs model-chosen
+        tools) mounting something at the path agent-api-auth reads it from,
+        and a shared process namespace, through which a neighbour reads
+        /proc/<pid>/root of the container that holds it. Checked on every
+        golden. Until the operator projects the audience the first two hold
+        because nothing mounts it; the process namespace holds regardless.
+        """
+        for fixture, documents in h.golden_documents().items():
+            spec = self._gateway(documents)["spec"]["template"]["spec"]
+            self.assertNotEqual(
+                spec.get("shareProcessNamespace"), True,
+                f"{fixture}: the gateway pod shares one process namespace across its containers",
+            )
+            mounts, paths = set(), set()
+            for workload in h.objects_of_kind(documents, "Deployment") + h.objects_of_kind(documents, "StatefulSet"):
+                name = workload["metadata"]["name"]
+                pod = workload["spec"]["template"]["spec"]
+                held = {
+                    v["name"]
+                    for v in pod.get("volumes", [])
+                    for source in (v.get("projected") or {}).get("sources", [])
+                    if (source.get("serviceAccountToken") or {}).get("audience") == self._AGENT_API_AUTH_BUS_AUDIENCE
+                }
+                for container in h.containers_of(workload):
+                    for m in container.get("volumeMounts", []):
+                        if m["name"] in held:
+                            mounts.add((name, container["name"]))
+                            paths.add(m["mountPath"].rstrip("/"))
+            gateway = self._gateway(documents)["metadata"]["name"]
+            self.assertLessEqual(
+                mounts, {(gateway, "agent-api-auth")},
+                f"{fixture}: the agent-api-auth bus audience is mounted in {sorted(mounts)}",
+            )
+            agent = next(c for c in h.containers_of(self._gateway(documents)) if c["name"] == "platform-agent")
+            for m in agent.get("volumeMounts", []):
+                mine = m["mountPath"].rstrip("/")
+                for path in paths:
+                    self.assertFalse(
+                        mine == path or mine.startswith(path + "/") or path.startswith(mine + "/"),
+                        f"{fixture}: platform-agent mounts {m['mountPath']}, which overlaps {path}",
+                    )
+
+    # Built-in ClusterRoles a rendered binding may name, and that none of them
+    # grants serviceaccounts/token. system:auth-delegator is tokenreviews and
+    # subjectaccessreviews create, both questions to the API server.
+    _BUILTIN_ROLES_WITHOUT_TOKEN_CREATE = frozenset({"system:auth-delegator"})
+
+    @staticmethod
+    def _grants_token_create(rule: dict) -> bool:
+        groups = rule.get("apiGroups") or []
+        resources = rule.get("resources") or []
+        verbs = rule.get("verbs") or []
+        return (
+            ("" in groups or "*" in groups)
+            and any(r in ("serviceaccounts/token", "serviceaccounts/*", "*") for r in resources)
+            and ("create" in verbs or "*" in verbs)
+        )
+
+    def test_C1_no_rendered_identity_can_mint_a_service_account_token(self) -> None:
+        """No ServiceAccount the operator renders can create serviceaccounts/token.
+
+        A token audience reserved for one container is that container's alone
+        only while nothing in the pod can ask the API server for one: TokenRequest
+        mints a token for any audience the caller names. So no Role or
+        ClusterRole the operator renders grants create on serviceaccounts/token
+        (or a wildcard that covers it), and every binding it renders names
+        either one of those roles or a built-in role known not to grant it.
+        Checked on every golden.
+        """
+        for fixture, documents in h.golden_documents().items():
+            rendered = {
+                (d["kind"], d["metadata"]["name"])
+                for d in documents
+                if d.get("kind") in ("Role", "ClusterRole")
+            }
+            for d in documents:
+                if d.get("kind") not in ("Role", "ClusterRole"):
+                    continue
+                for rule in d.get("rules") or []:
+                    self.assertFalse(
+                        self._grants_token_create(rule),
+                        f"{fixture}: {d['kind']} {d['metadata']['name']} grants serviceaccounts/token create: {rule}",
+                    )
+            for d in documents:
+                if d.get("kind") not in ("RoleBinding", "ClusterRoleBinding"):
+                    continue
+                ref = d["roleRef"]
+                self.assertTrue(
+                    (ref["kind"], ref["name"]) in rendered or ref["name"] in self._BUILTIN_ROLES_WITHOUT_TOKEN_CREATE,
+                    f"{fixture}: {d['kind']} {d['metadata']['name']} binds {ref['kind']} {ref['name']}, "
+                    "which is neither rendered here nor known not to grant serviceaccounts/token",
+                )
+
     # The inference gateway's master key: the Secret the chart generates, the
     # one workload and container allowed to read it, and the chart values that
     # add workloads beside the gateway.

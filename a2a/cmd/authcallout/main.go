@@ -41,10 +41,15 @@ const (
 	envAuthMapKey    = "A2A_AUTHMAP_KEY"
 	envAuthMapShards = "A2A_AUTHMAP_SHARDS"
 	envAudience      = "A2A_TOKEN_AUDIENCE"
-	envIssuerSeed    = "A2A_ISSUER_SEED"
-	envXKeySeed      = "A2A_XKEY_SEED"
-	envGrantTTL      = "A2A_GRANT_TTL_SECONDS"
-	envStatusAddr    = "A2A_STATUS_ADDR"
+	// envExtraAudiences lists, comma separated, the token audiences besides
+	// envAudience that key identity map entries of their own (see
+	// authcallout.NewTokenValidator). Optional: unset or empty, the callout
+	// accepts the primary audience alone, as it always has.
+	envExtraAudiences = "A2A_TOKEN_EXTRA_AUDIENCES"
+	envIssuerSeed     = "A2A_ISSUER_SEED"
+	envXKeySeed       = "A2A_XKEY_SEED"
+	envGrantTTL       = "A2A_GRANT_TTL_SECONDS"
+	envStatusAddr     = "A2A_STATUS_ADDR"
 
 	// envReservedPrincipals carries the static nats.conf user names, comma
 	// separated, which the operator renders from the list it renders
@@ -157,6 +162,12 @@ func run(log *slog.Logger) error {
 		// every readable token in the cluster into a bus credential.
 		return fmt.Errorf("%s is required; see authcallout.NewTokenValidator on why it may not be empty", envAudience)
 	}
+	var extraAudiences []string
+	if raw := os.Getenv(envExtraAudiences); raw != "" {
+		// Split, not trimmed: NewTokenValidator refuses an empty or
+		// padded entry rather than this guessing what was meant.
+		extraAudiences = strings.Split(raw, ",")
+	}
 	issuerSeed := os.Getenv(envIssuerSeed)
 	if issuerSeed == "" {
 		return fmt.Errorf("%s is required", envIssuerSeed)
@@ -221,7 +232,7 @@ func run(log *slog.Logger) error {
 	// A map refused because a profile entry names a tier this process hadn't
 	// loaded yet is re-judged when the tier table changes (#3659).
 	capability.OnTiersChanged(store.Revalidate)
-	validator, err := authcallout.NewTokenValidator(clientset, audience)
+	validator, err := authcallout.NewTokenValidator(clientset, audience, extraAudiences...)
 	if err != nil {
 		return err
 	}

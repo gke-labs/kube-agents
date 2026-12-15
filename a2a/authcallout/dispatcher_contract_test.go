@@ -111,7 +111,7 @@ func TestTheOperatorsDispatcherMapParses(t *testing.T) {
 			}
 		}
 	}
-	if _, ok := m.Lookup(renderedDispatcherSA); !ok {
+	if _, ok := m.Lookup(renderedDispatcherSA, ""); !ok {
 		t.Fatal("the operator's map has no dispatcher")
 	}
 }

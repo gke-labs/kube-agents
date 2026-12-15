@@ -38,7 +38,7 @@ func TestTheOperatorsMigrationMapParses(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the operator's map mid-migration does not parse: %v", err)
 	}
-	id, ok := m.Lookup(renderedMigrationSA)
+	id, ok := m.Lookup(renderedMigrationSA, "")
 	if !ok {
 		t.Fatal("the operator's map has no stream identity")
 	}
@@ -163,7 +163,7 @@ func TestTheFrozenMapAdmitsOnlyTheMigration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := m.Lookup(gatewaySA); ok {
+	if _, ok := m.Lookup(gatewaySA, ""); ok {
 		t.Fatal("the frozen map names the gateway")
 	}
 	h := startHarness(t, renderedMigrationMap(t), map[string]Attested{

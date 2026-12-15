@@ -25,7 +25,7 @@ func TestParseIdentityMapAcceptsARenderedMap(t *testing.T) {
 	if m.Version != "v1" {
 		t.Errorf("version = %q, want v1", m.Version)
 	}
-	id, ok := m.Lookup("system:serviceaccount:kubeagents-system:agent-a2a-gateway")
+	id, ok := m.Lookup("system:serviceaccount:kubeagents-system:agent-a2a-gateway", "")
 	if !ok {
 		t.Fatal("gateway ServiceAccount not found")
 	}
@@ -42,7 +42,7 @@ func TestLookupReportsAnUnmappedServiceAccount(t *testing.T) {
 	// The refusal path the DoD asserts against a live server starts here:
 	// an identity the cluster will happily vouch for, that this deployment
 	// has no entry for, must be distinguishable from a mapped one.
-	if _, ok := m.Lookup("system:serviceaccount:kubeagents-system:some-other-sa"); ok {
+	if _, ok := m.Lookup("system:serviceaccount:kubeagents-system:some-other-sa", ""); ok {
 		t.Error("an unmapped ServiceAccount was found in the map")
 	}
 }
@@ -203,7 +203,7 @@ func TestParseIdentityMapAcceptsANarrowedEntryWithNoGrants(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseIdentityMap refused a narrowed entry with no grants: %v", err)
 	}
-	id, ok := m.Lookup("system:serviceaccount:ns:session")
+	id, ok := m.Lookup("system:serviceaccount:ns:session", "")
 	if !ok {
 		t.Fatal("the narrowed entry is not in the parsed map")
 	}

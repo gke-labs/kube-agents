@@ -771,14 +771,16 @@ split into `agent` and `bridge`, and neither holds the other's streams.
 Five of those static users are permanent - the callout, which cannot authenticate
 through itself; `web` and `console`, because a browser never can; `sys`, which is a
 human rather than a workload; and `bridge`, for a reason worth stating because it looks
-like an omission. The callout keys its map on the ServiceAccount username `TokenReview`
-returns, and a sidecar shares its pod's ServiceAccount. A token presented by the bridge
-would therefore resolve to the `agent` entry rendered for the container beside it, and
+like an omission. The callout resolves the ServiceAccount username `TokenReview`
+returns, and a sidecar shares its pod's ServiceAccount. A token for the bus audience
+presented by the bridge would therefore resolve to the `agent` entry rendered for the
+container beside it, and
 each would hold the union of the two grant sets - `worker` rebuilt under a new name,
 arrived at by moving the bridge onto the mechanism meant to narrow it. `Narrowing` does
-not help: it is pod-scoped, and both workloads are in the same pod. The bridge gets a
-token when it stops sharing a pod with the agent, which is the same event that retires
-it. The rest are waiting on something nameable. The single source for all of it - the
+not help: it is pod-scoped, and both workloads are in the same pod. An extra audience
+projected into the bridge alone would separate them (see "Extra audiences" below), but the
+bridge retires when it stops sharing a pod with the agent, so the password stays until
+then. The rest are waiting on something nameable. The single source for all of it - the
 config's APP and `$SYS` static user blocks, the callout's map, and the `NATS_USER` a
 client is handed so it can set its inbox prefix - is `platformagent_a2a_identities.go`;
 before the callout those three lived in a config string, a Secret and a container env
@@ -1529,6 +1531,20 @@ key that can mint another, `<agent>-a2a-task-signing-key`, the dispatcher's task
 seed (#3889), `<agent>-a2a-session-signing-key`, the gateway's session-signing seed (#5624), and `<agent>-a2a-cap-signing-key`, the gateway's capability-signing seed (#9150). The Secrets are cheaper than the projection, because reading one needs no
 token at all. All of them are closed together, because closing one narrows the expensive
 route, leaves the cheap ones, and names the class while doing it.
+
+**Extra audiences.** The callout keys its identity map on (ServiceAccount, audience), not
+on the ServiceAccount alone. `A2A_TOKEN_AUDIENCE` is the primary audience, and an entry
+that names no `audience` matches it. `A2A_TOKEN_EXTRA_AUDIENCES`, comma separated and unset
+by default, lists the others the callout accepts, and an entry with `audience` set matches
+only a token for that one. That is how one container in a pod becomes a principal of its
+own: the kubelet projects a token per container, so a token for an extra audience
+projected into one container alone is out of its neighbours' reach, unlike the pod's
+`a2a-bus` token. The TokenReview asks for every accepted audience at once and refuses a
+token bound to more than one of them, since that token names no single entry. An entry for
+an extra audience may not narrow: narrowing derives the user from the pod or the task,
+which the pod's primary entry already does. The operator reserves `a2a-bus-agent-api-auth`,
+for the gateway's `agent-api-auth` container, in the same two layers as `a2a-bus`. Nothing
+projects it or maps it yet, and no install sets the extra-audience list.
 
 Two layers, and they are not the same layer. The admission refusal is unconditional, is
 the only one that tells the CR's author why, and covers mounts as well as volumes:

@@ -51,7 +51,7 @@ func TestUpdateServesTheMapAndItsVersion(t *testing.T) {
 	if s.Version() != "v1" {
 		t.Errorf("Version = %q, want v1", s.Version())
 	}
-	if _, ok := s.Current().Lookup("system:serviceaccount:ns:gateway"); !ok {
+	if _, ok := s.Current().Lookup("system:serviceaccount:ns:gateway", ""); !ok {
 		t.Error("the served map does not resolve the identity it was given")
 	}
 }
@@ -217,7 +217,7 @@ func TestAShardedMapIsServedOnceEveryShardOfOneVersionHasArrived(t *testing.T) {
 		t.Errorf("Pending = %q after a complete set", s.Pending())
 	}
 	for _, user := range []string{"gateway", "session", "verifier"} {
-		if _, ok := s.Current().Lookup("system:serviceaccount:ns:" + user); !ok {
+		if _, ok := s.Current().Lookup("system:serviceaccount:ns:"+user, ""); !ok {
 			t.Errorf("the assembled map does not resolve %s, which arrived in one of the shards", user)
 		}
 	}
@@ -251,10 +251,10 @@ func TestAReRenderKeepsThePreviousMapUntilEveryShardIsOnTheNewVersion(t *testing
 	if s.Version() != "v2" {
 		t.Errorf("serving %q after both shards reached v2", s.Version())
 	}
-	if _, ok := s.Current().Lookup("system:serviceaccount:ns:session"); ok {
+	if _, ok := s.Current().Lookup("system:serviceaccount:ns:session", ""); ok {
 		t.Error("the v2 map still resolves an identity only v1 carried; the shards were mixed")
 	}
-	if _, ok := s.Current().Lookup("system:serviceaccount:ns:worker"); !ok {
+	if _, ok := s.Current().Lookup("system:serviceaccount:ns:worker", ""); !ok {
 		t.Error("the v2 map does not resolve the identity v2's second shard carried")
 	}
 }

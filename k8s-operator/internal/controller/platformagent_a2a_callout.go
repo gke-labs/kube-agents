@@ -384,7 +384,8 @@ func a2aStripCABundleMountPath(mounts []corev1.VolumeMount) []corev1.VolumeMount
 // tells the author why, and this is what holds when admission did not run.
 func a2aHasBusCredentialRoute(v corev1.Volume, agentName string) bool {
 	for _, route := range agentv1alpha1.BusCredentialRoutes(v, agentName) {
-		if route.Kind == agentv1alpha1.BusCredentialRouteAudience || route.Kind == agentv1alpha1.BusCredentialRouteSecret {
+		switch route.Kind {
+		case agentv1alpha1.BusCredentialRouteAudience, agentv1alpha1.BusCredentialRouteAgentAPIAuthAudience, agentv1alpha1.BusCredentialRouteSecret:
 			return true
 		}
 	}

@@ -344,13 +344,15 @@ in the bridge's log still means what it says.
 
 **Static is the answer here, not a residue.** `bridge` replaced the shared `worker` user
 rather than inheriting it, and it stays a password principal on purpose. The auth
-callout keys its map on the username TokenReview returns, which names a ServiceAccount;
-a sidecar shares its pod's ServiceAccount, so a projected token would resolve the bridge
-to the same map entry as the `agent` principal in the container beside it and hand each
-of them the union of the two grant sets — which is the `worker` user rebuilt under a new
-name. The callout cannot see which container opened a connection, and `Narrowing` is
-pod-scoped, so no map shape available today separates them. The bridge gets a token when
-it stops sharing a pod with the agent, which is the same event that retires it.
+callout resolves the username TokenReview returns, which names a ServiceAccount; a
+sidecar shares its pod's ServiceAccount, so a token for the `a2a-bus` audience would
+resolve the bridge to the same map entry as the `agent` principal in the container beside
+it and hand each of them the union of the two grant sets — which is the `worker` user
+rebuilt under a new name. The callout cannot see which container opened a connection, and
+`Narrowing` is pod-scoped. The one map shape that does separate two containers is an
+extra token audience projected into one of them alone, since the map is keyed on
+(ServiceAccount, audience); nothing renders one for the bridge, which retires when it
+stops sharing a pod with the agent.
 
 What the split bought, measured from this side: the bridge holds no grant on
 `TOPICS-STATE` or `TOPICS-JOURNAL` at all — not the reads and not the writes. The

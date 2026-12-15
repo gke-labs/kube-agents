@@ -32,13 +32,23 @@ import (
 const (
 	// A2ABusTokenAudience is the audience every A2A bus token is bound to. The
 	// operator projects a ServiceAccount token for it into the platform-agent
-	// container, and the auth callout accepts no other
-	// audience. It lives here rather than in the controller because the
+	// container, and it is the auth callout's primary audience: the one an
+	// identity map entry naming no audience matches. It lives here rather than in the controller because the
 	// validating webhook needs the same value: a user-authored volume that
 	// projects a token for this audience under any name is the bus credential
 	// by another route, and BusCredentialRoutes below is what both halves of
 	// that reservation key on.
 	A2ABusTokenAudience = "a2a-bus"
+
+	// A2AAgentAPIAuthBusTokenAudience is the bus audience reserved for the
+	// gateway's agent-api-auth container. The callout keys its identity map
+	// on (ServiceAccount, audience), so a token for this audience projected
+	// into that container alone authenticates as a principal of its own,
+	// apart from the gateway pod's A2ABusTokenAudience entry that every
+	// container in the pod could present. Reserved like A2ABusTokenAudience
+	// (BusCredentialRoutes below) so no CR volume projects it into another
+	// container. Nothing projects or maps it yet.
+	A2AAgentAPIAuthBusTokenAudience = "a2a-bus-agent-api-auth"
 
 	// WatcherTokenAudience is the audience the gateway's watchers present to
 	// the credential proxy for the watcher role.
@@ -462,6 +472,11 @@ const (
 	// whose audience is WatcherTokenAudience: a valid watcher-role token for the
 	// credential proxy, under whatever volume name the CR chose.
 	BusCredentialRouteWatcherAudience BusCredentialRouteKind = "watcher-audience"
+	// BusCredentialRouteAgentAPIAuthAudience is a projected
+	// serviceAccountToken source whose audience is
+	// A2AAgentAPIAuthBusTokenAudience: a bus token for the principal the
+	// callout maps to the agent-api-auth container alone.
+	BusCredentialRouteAgentAPIAuthAudience BusCredentialRouteKind = "agent-api-auth-audience"
 	// BusCredentialRouteSecret is a volume that mounts one of the Secrets the
 	// operator renders with a bus credential in it (A2ACredentialSecretNames),
 	// either as a `secret` volume or as a projected `secret` source.
@@ -491,7 +506,8 @@ const BusCredentialRouteVolumeSource = -1
 // while the render strips it (see a2aStripBusCredentialSources in the
 // controller).
 //
-// Two routes. A projected serviceAccountToken for A2ABusTokenAudience is the
+// Two routes. A projected serviceAccountToken for A2ABusTokenAudience (or
+// A2AAgentAPIAuthBusTokenAudience, the agent-api-auth container's own) is the
 // token the platform-agent container presents, minted for the pod's
 // ServiceAccount, so the name on the volume changes nothing about what the
 // callout sees. The Secrets in A2ACredentialSecretNames need no token minting
@@ -548,6 +564,8 @@ func BusCredentialRoutes(v corev1.Volume, agentName string) []BusCredentialRoute
 					routes = append(routes, BusCredentialRoute{Kind: BusCredentialRouteAudience, Source: i})
 				case WatcherTokenAudience:
 					routes = append(routes, BusCredentialRoute{Kind: BusCredentialRouteWatcherAudience, Source: i})
+				case A2AAgentAPIAuthBusTokenAudience:
+					routes = append(routes, BusCredentialRoute{Kind: BusCredentialRouteAgentAPIAuthAudience, Source: i})
 				}
 			}
 			if src.Secret != nil && isCredential(src.Secret.Name) {

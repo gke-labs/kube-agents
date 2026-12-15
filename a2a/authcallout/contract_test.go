@@ -125,7 +125,7 @@ func TestEveryRenderedPrincipalIsUsable(t *testing.T) {
 	}
 
 	for _, id := range m.Identities {
-		found, ok := m.Lookup(id.ServiceAccount)
+		found, ok := m.Lookup(id.ServiceAccount, "")
 		if !ok {
 			t.Errorf("%q does not resolve by its own ServiceAccount %q", id.User, id.ServiceAccount)
 			continue

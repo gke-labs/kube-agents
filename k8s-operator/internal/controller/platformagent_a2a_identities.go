@@ -1321,13 +1321,14 @@ func curatorIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 // again under a better name. A static password is what keeps them two
 // principals.
 //
-// Not an absolute about tokens -- an absolute about THIS callout. It keys its
-// map on the ServiceAccount alone (a2a/authcallout/service.go) and derives
-// Narrowing from the pod, so neither field distinguishes two containers that
-// share one. A map keyed on (ServiceAccount, audience) would, since a container
-// cannot read a volume projected into its neighbour; that is the shape to reach
-// for if the bridge ever needs a token before it leaves the pod, and it is
-// unbuilt because the bridge is the only workload that would use it.
+// Not an absolute about tokens -- an absolute about the bus audience. The
+// callout derives Narrowing from the pod, and a token for A2ABusTokenAudience
+// is the pod's, so neither distinguishes two containers that share one. The
+// callout's map is keyed on (ServiceAccount, audience), and an extra audience
+// projected into one container alone would, since a container cannot read a
+// volume projected into its neighbour; that is the shape to reach for if the
+// bridge ever needs a token before it leaves the pod. Nothing renders one for
+// the bridge.
 //
 // Narrower than `worker` on the axis a subject grant can narrow, and NOT on the
 // other one. Publishing task events is scoped to the one addressee the bridge
