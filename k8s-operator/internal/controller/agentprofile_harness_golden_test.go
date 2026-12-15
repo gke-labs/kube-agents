@@ -13,16 +13,23 @@ import (
 var updateProfileWorkerGolden = flag.Bool("update-profile-worker-golden", false, "rewrite testdata/profile-worker-templates.json from the current render")
 
 // profileWorkerGoldenCases are the profiles the golden renders: the test
-// profile as is, without model or turns, and with a tools image.
+// profile as is, without model or turns, and with a tools image, mounted as
+// an image volume or, where image volumes are off, staged by the operator's
+// copier (#9327).
 var profileWorkerGoldenCases = []struct {
 	Name   string
 	Mutate func(*agentv1alpha1.AgentProfile)
+	// Staged renders without image volumes, with the stager's image set.
+	Staged bool
 }{
-	{"default", nil},
-	{"no model or turns", func(p *agentv1alpha1.AgentProfile) { p.Spec.Harness.Model, p.Spec.Harness.MaxTurns = "", 0 }},
-	{"tools", func(p *agentv1alpha1.AgentProfile) {
+	{Name: "default"},
+	{Name: "no model or turns", Mutate: func(p *agentv1alpha1.AgentProfile) { p.Spec.Harness.Model, p.Spec.Harness.MaxTurns = "", 0 }},
+	{Name: "tools", Mutate: func(p *agentv1alpha1.AgentProfile) {
 		p.Spec.Tools = []agentv1alpha1.AgentProfileTool{{Name: "kubectl", Image: "registry.example/tools-kubectl:1"}}
 	}},
+	{Name: "tools staged by the copier", Mutate: func(p *agentv1alpha1.AgentProfile) {
+		p.Spec.Tools = []agentv1alpha1.AgentProfileTool{{Name: "kubectl", Image: "registry.example/tools-kubectl:1"}}
+	}, Staged: true},
 }
 
 type profileWorkerGolden struct {
@@ -41,11 +48,15 @@ func renderProfileWorkerGolden(t *testing.T) []profileWorkerGolden {
 			mutate = append(mutate, c.Mutate)
 		}
 		p := testAgentProfile(agent.Namespace, "auditor", mutate...)
+		if c.Staged {
+			SetStagerImage(testStagerImage)
+		}
 		out = append(out, profileWorkerGolden{
 			Name:        c.Name,
-			Pool:        buildProfilePool(agent, &p, "read", agentProfileServiceAccountName(&p, "read"), true),
-			JobTemplate: buildProfileJobTemplateAt(agent, &p, "read", true, ""),
+			Pool:        buildProfilePool(agent, &p, "read", agentProfileServiceAccountName(&p, "read"), !c.Staged),
+			JobTemplate: buildProfileJobTemplateAt(agent, &p, "read", !c.Staged, ""),
 		})
+		SetStagerImage("")
 	}
 	return out
 }
