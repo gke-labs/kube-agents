@@ -2835,10 +2835,11 @@ func (a *adapter) terminalEnvelope(state lib.TaskState, reason, evidence string)
 
 // scrub is what of a model-written text this task publishes: the task's seen
 // values exact-matched out, then the shape rules (answerscrub.Scrub), one
-// shared implementation for the bridge and session paths. Then the step for
-// a text that is not scrubbed again (answerscrub.ScrubMarkerBracketRuns).
+// shared implementation for the bridge and session paths. Then the steps for
+// a text that is not scrubbed again (answerscrub.ScrubKeySeparatorForms,
+// answerscrub.ScrubMarkerBracketRuns).
 func (a *adapter) scrub(text string) string {
-	return answerscrub.ScrubMarkerBracketRuns(a.scrubFirst(text))
+	return answerscrub.ScrubMarkerBracketRuns(answerscrub.ScrubKeySeparatorForms(a.scrubFirst(text)))
 }
 
 // publishedActivityTitle is a tool call's title as publishActivity carries
@@ -2848,9 +2849,9 @@ func (a *adapter) publishedActivityTitle(tool string, input json.RawMessage) str
 	return a.scrub(activityTitleScrubbed(tool, input, a.scrubFirst))
 }
 
-// scrubFirst is scrub with no ScrubMarkerBracketRuns step, for a text that
-// scrub reads again
-// (the file name in an activity title).
+// scrubFirst is scrub with none of the steps for a text that is not scrubbed
+// again, for a text that scrub reads again (the file name in an activity
+// title).
 func (a *adapter) scrubFirst(text string) string {
 	if text == "" {
 		return ""
