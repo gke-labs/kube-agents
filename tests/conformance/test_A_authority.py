@@ -4060,6 +4060,31 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         stand_in = types.SimpleNamespace(codeowners_paths=("CODEOWNERS",))
         for forge in (None, object(), stub, providers.Forge.__new__(providers.Forge), subclass.__new__(subclass), stand_in):
             self.assertEqual(vcs.UNATTENDED_WRITE_CODEOWNERS_KIND_REFUSAL, refusal(forge, login, reader({})), repr(forge))
+        # The class test is by identity: a class that is none of the adapter
+        # classes is refused, whatever it has in common with one.
+        for cls in providers.AVAILABLE:
+            kind = type(
+                "Kind",
+                (type,),
+                {"__eq__": lambda one, two: True, "__hash__": lambda one, cls=cls: hash(cls)},
+            )
+            other = kind(
+                cls.__name__,
+                (),
+                {
+                    "name": cls.name,
+                    "codeowners_paths": cls.codeowners_paths,
+                    "__module__": cls.__module__,
+                    "__qualname__": cls.__qualname__,
+                },
+            )
+            self.assertIn(other, providers.AVAILABLE)
+            self.assertIn(other, frozenset(providers.AVAILABLE))
+            self.assertEqual(vcs.UNATTENDED_WRITE_CODEOWNERS_KIND_REFUSAL, refusal(other(), login, reader({})), cls.name)
+            # An object of the base class of the adapters, with the adapter's paths.
+            base = providers.Forge.__new__(providers.Forge)
+            base.codeowners_paths = cls.codeowners_paths
+            self.assertEqual(vcs.UNATTENDED_WRITE_CODEOWNERS_KIND_REFUSAL, refusal(base, login, reader({})), cls.name)
 
     def test_A3_today_no_broker_verb_and_no_adapter_call_merges_or_sends_an_approving_review(self) -> None:
         # A pin of the state of today, for "never send an approving review or
