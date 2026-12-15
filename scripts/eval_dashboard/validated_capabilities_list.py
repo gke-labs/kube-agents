@@ -61,12 +61,12 @@ reads it yet (report-only).
                             write the file for R, from the lane builds of G
                             (default R), to --out PATH, or print it. DIR is a
                             fetch of G (`fetch --release G`, G's commit time).
-                            C is R's
+                            C, a full 40-character lowercase commit id, is R's
                             commit: required when G is not R, whose builds name
                             only G's commit; when G is R it must match the
                             builds' commit. It writes nothing, and exits 1, when
                             no lane build names G, its builds name two commits,
-                            C is missing or does not match, or any build's
+                            C is missing, malformed or does not match, or any build's
                             release or case file is unreadable or malformed.
 """
 
@@ -79,6 +79,7 @@ import fnmatch
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -145,6 +146,8 @@ OUT_COMMIT = "commit"
 OUT_GRADED_RELEASE = "graded_release"
 OUT_CASES = "cases"
 OUTPUT_INDENT = 2
+# --commit is a full git commit id, so a typo or a short form never reaches a published file.
+FULL_COMMIT_RE = re.compile(r"[0-9a-f]{40}")
 
 # The lane's jobs, one per suite part.
 LANE_JOBS = tuple(periodics.VALIDATED_CAPABILITIES_SLICE_JOBS.values())
@@ -535,6 +538,9 @@ def main(argv=None, runner=subprocess.run) -> int:
         print(f"copied {copied} build(s) into {args.out_dir}")
         return 0
     graded = args.graded_release or args.release
+    if args.commit is not None and not FULL_COMMIT_RE.fullmatch(args.commit):
+        print(f"error: --commit {args.commit!r} is not a full 40-character lowercase commit id; nothing written", file=sys.stderr)
+        return 1
     try:
         builds = read_lane(args.lane_dir)
         if not builds_of(builds, graded):
