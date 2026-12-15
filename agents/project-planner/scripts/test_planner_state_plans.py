@@ -656,7 +656,10 @@ class TheValidatorAgrees(unittest.TestCase):
         finally:
             sys.path.pop(0)
         self.assertEqual(ps.PLAN_STATUSES, dm.PLAN_STATUSES)
-        self.assertEqual(ps.PLAN_ID_RE.pattern, dm._PLAN_ID_RE.pattern)
+        # The same ids, though the spelling differs (the drafter's needs a year group).
+        for plan_id in ("PLN-2026-901", "PLN-2026-123456", "PLN-2026-90", "PLN-2026-1234567", "PLN-26-901",
+                        "pln-2026-901", "PLN-2026-901x", " PLN-2026-901", "PLN-2026-901\n", "XPLN-2026-901"):
+            self.assertEqual(bool(ps.PLAN_ID_RE.fullmatch(plan_id)), bool(dm._PLAN_ID_RE.fullmatch(plan_id)), plan_id)
         self.assertEqual(tuple(ps.GATE_READS), dm.PLAN_GATE_KINDS)
         self.assertEqual((ps.PLAN_MAX_PHASES, ps.PLAN_MAX_GATE_ITEMS, ps.PLAN_MAX_QUIET_DAYS),
                          (dm.PLAN_MAX_PHASES, dm.PLAN_MAX_GATE_ITEMS, dm.PLAN_MAX_QUIET_DAYS))
