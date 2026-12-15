@@ -199,9 +199,10 @@
 {{- end }}
 {{- $callbackList = append $callbackList "litellm_cache_control_strip_callback.proxy_handler_instance" }}
 {{- /*
-  The call log runs on every install too: one line per call with LiteLLM's
-  call ID, model, timings, status and finish reason, never a body or header,
-  so a model call the worker logged (its gatewayCallId) can be traced here.
+  The call log runs on every install too: a started line per attempt and a
+  finished line per call, with LiteLLM's call ID (a UUID), timings, status and
+  finish reason; never a body, a header or a model name. A model call the
+  worker logged (its gatewayCallId) can be traced here.
   Its header and tests/test_litellm_call_log.py say what a line may hold.
 */}}
 {{- $callLogSource := .Files.Get "files/litellm_call_log_callback.py" }}
