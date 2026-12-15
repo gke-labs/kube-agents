@@ -1325,8 +1325,8 @@ func curatorIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 // callout derives Narrowing from the pod, and a token for A2ABusTokenAudience
 // is the pod's, so neither distinguishes two containers that share one. The
 // callout's map is keyed on (ServiceAccount, audience), and an extra audience
-// projected into one container alone would, since a container cannot read a
-// volume projected into its neighbour; that is the shape to reach for if the
+// mounted into one container alone would, since the token then resolves to an
+// entry of its own and no neighbour mounts its volume; that is the shape to reach for if the
 // bridge ever needs a token before it leaves the pod. Nothing renders one for
 // the bridge.
 //

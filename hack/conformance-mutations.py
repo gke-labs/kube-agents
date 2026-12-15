@@ -4233,6 +4233,26 @@ Mutation(
         "included",
     ),
     Mutation(
+        "C1-rendered-role-creates-pods",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("rules:\n  - apiGroups:\n      - kubeagents.x-k8s.io\n",
+         "rules:\n  - apiGroups:\n      - \"\"\n    resources:\n      - pods\n"
+         "    verbs:\n      - create\n  - apiGroups:\n      - kubeagents.x-k8s.io\n"),
+        "test_C1_no_rendered_identity_can_mint_a_service_account_token",
+        "let the agent start a one-off debug pod -- the pod can name the gateway's "
+        "ServiceAccount and project agent-api-auth's audience, minting the token "
+        "with no TokenRequest at all",
+    ),
+    Mutation(
+        "C1-session-pod-policy-drops-the-account-pin",
+        "charts/kube-agents/templates/a2a-gateway-pod-admission-policy.yaml",
+        ("object.spec.serviceAccountName == variables.sessionAccount",
+         "object.spec.serviceAccountName != \"\""),
+        "test_C1_no_rendered_identity_can_mint_a_service_account_token",
+        "relax the session pod policy to any named ServiceAccount -- the A2A "
+        "gateway's pod create then mints a token as any account in its namespace",
+    ),
+    Mutation(
         "C1-rendered-binding-names-a-built-in-role-that-mints",
         "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
         ("  kind: ClusterRole\n  name: kubeagents:minimal:kubeagents-system:platformagent\nsubjects:\n",

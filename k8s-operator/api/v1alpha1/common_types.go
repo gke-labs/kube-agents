@@ -42,10 +42,11 @@ const (
 
 	// A2AAgentAPIAuthBusTokenAudience is the bus audience reserved for the
 	// gateway's agent-api-auth container. The callout keys its identity map
-	// on (ServiceAccount, audience), so a token for this audience projected
-	// into that container alone authenticates as a principal of its own,
-	// apart from the gateway pod's A2ABusTokenAudience entry that every
-	// container in the pod could present. Reserved like A2ABusTokenAudience
+	// on (ServiceAccount, audience), so a token for this audience resolves to
+	// an entry of its own rather than to the gateway pod's
+	// A2ABusTokenAudience entry, which any container given a bus-audience
+	// token would resolve to; mounted into agent-api-auth alone, it makes
+	// that container a principal apart from its neighbours. Reserved like A2ABusTokenAudience
 	// (BusCredentialRoutes below) so no CR volume projects it into another
 	// container. Nothing projects or maps it yet.
 	A2AAgentAPIAuthBusTokenAudience = "a2a-bus-agent-api-auth"
@@ -1815,7 +1816,8 @@ type DeploymentSpec struct {
 	// SidecarVolumes specifies custom volumes to mount for the sidecar containers.
 	// An entry is refused at admission if it takes a reserved volume name, or if
 	// its source is one of the routes to the agent's A2A bus credentials: a
-	// ServiceAccount token projection for the "a2a-bus" audience, or a reference
+	// ServiceAccount token projection for the "a2a-bus" or
+	// "a2a-bus-agent-api-auth" audience, or a reference
 	// to one of the Secrets the operator renders bus credentials into
 	// (<agent>-a2a-nats-creds, <agent>-a2a-nats-config, <agent>-a2a-callout-keys,
 	// <agent>-a2a-nats-tls, <agent>-a2a-nats-ca, <agent>-a2a-task-signing-key,
@@ -1834,8 +1836,8 @@ type DeploymentSpec struct {
 
 	// ExtraVolumes specifies custom volumes to mount for the main container.
 	// The same reserved names and reserved sources as SidecarVolumes are refused
-	// at admission -- a ServiceAccount token projection for the "a2a-bus"
-	// audience, or a reference to <agent>-a2a-nats-creds, <agent>-a2a-nats-config,
+	// at admission -- a ServiceAccount token projection for the "a2a-bus" or
+	// "a2a-bus-agent-api-auth" audience, or a reference to <agent>-a2a-nats-creds, <agent>-a2a-nats-config,
 	// <agent>-a2a-callout-keys, <agent>-a2a-nats-tls, <agent>-a2a-nats-ca,
 	// <agent>-a2a-task-signing-key, <agent>-a2a-session-signing-key or
 	// <agent>-a2a-cap-signing-key -- and

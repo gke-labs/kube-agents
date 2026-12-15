@@ -379,8 +379,8 @@ migrated, and a reader checking whether an install has taken the split should re
 
 Both edits are in `env`, and that is the supported route on purpose. A `sidecarVolumes`
 entry that mounts `<agent>-a2a-nats-creds` — or the `<agent>-a2a-nats-config` or
-`<agent>-a2a-callout-keys` Secret, or a projection of the `a2a-bus` audience under any
-name — is refused at admission, and stripped from the render on an install running the
+`<agent>-a2a-callout-keys` Secret, or a projection of the `a2a-bus` or
+`a2a-bus-agent-api-auth` audience under any name — is refused at admission, and stripped from the render on an install running the
 A2A surface, because a volume hands a second container far more than the `bridge`
 principal's one password. `<agent>-a2a-nats-creds` and the `nats.conf` in
 `<agent>-a2a-nats-config` both carry `sys-password`, which is the `$SYS` account, and

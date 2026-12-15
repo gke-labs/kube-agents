@@ -162,12 +162,7 @@ func run(log *slog.Logger) error {
 		// every readable token in the cluster into a bus credential.
 		return fmt.Errorf("%s is required; see authcallout.NewTokenValidator on why it may not be empty", envAudience)
 	}
-	var extraAudiences []string
-	if raw := os.Getenv(envExtraAudiences); raw != "" {
-		// Split, not trimmed: NewTokenValidator refuses an empty or
-		// padded entry rather than this guessing what was meant.
-		extraAudiences = strings.Split(raw, ",")
-	}
+	extraAudiences := parseExtraAudiences(os.Getenv(envExtraAudiences))
 	issuerSeed := os.Getenv(envIssuerSeed)
 	if issuerSeed == "" {
 		return fmt.Errorf("%s is required", envIssuerSeed)
@@ -406,4 +401,14 @@ func connectToBus(log *slog.Logger, onClosed func()) (*nats.Conn, error) {
 		return nil, fmt.Errorf("connecting to the bus: %w", err)
 	}
 	return nc, nil
+}
+
+// parseExtraAudiences splits envExtraAudiences. Split, not trimmed, and no
+// empty item dropped: NewTokenValidator refuses an empty or padded entry
+// rather than this guessing what was meant. Unset or empty is no extras.
+func parseExtraAudiences(raw string) []string {
+	if raw == "" {
+		return nil
+	}
+	return strings.Split(raw, ",")
 }

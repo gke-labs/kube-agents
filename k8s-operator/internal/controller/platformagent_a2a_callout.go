@@ -376,7 +376,8 @@ func a2aStripCABundleMountPath(mounts []corev1.VolumeMount) []corev1.VolumeMount
 //
 // This is a guard against a misconfiguration by the CR's author, who is the
 // platform operator, and not a boundary against a hostile sidecar: KSA tokens
-// are pod-scoped and the callout cannot tell which container presented one.
+// are pod-scoped and the callout cannot tell which container presented a
+// bus-audience one.
 // Reading the reservation as stronger than that was the defect in the
 // name-only version above (gke-labs#1667).
 //

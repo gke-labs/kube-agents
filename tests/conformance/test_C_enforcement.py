@@ -257,13 +257,13 @@ class C1IsolationIsStructural(unittest.TestCase):
         The callout keys its identity map on (ServiceAccount, audience), so a
         token for the agent-api-auth bus audience authenticates as a principal
         apart from the gateway pod's, but only while no other container can
-        read it. Three ways one could: another container mounting the
-        projection, the platform-agent container (which runs model-chosen
-        tools) mounting something at the path agent-api-auth reads it from,
-        and a shared process namespace, through which a neighbour reads
-        /proc/<pid>/root of the container that holds it. Checked on every
-        golden. Until the operator projects the audience the first two hold
+        read it. Two ways one could from inside the pod: another container
+        mounting the projected volume (a mount is per container, the volume
+        per pod), and a shared process namespace, through which a neighbour
+        reads /proc/<pid>/root of the container that holds it. Checked on
+        every golden. Until the operator projects the audience the first holds
         because nothing mounts it; the process namespace holds regardless.
+        Minting a token instead is the next test's.
         """
         for fixture, documents in h.golden_documents().items():
             spec = self._gateway(documents)["spec"]["template"]["spec"]
@@ -271,7 +271,7 @@ class C1IsolationIsStructural(unittest.TestCase):
                 spec.get("shareProcessNamespace"), True,
                 f"{fixture}: the gateway pod shares one process namespace across its containers",
             )
-            mounts, paths = set(), set()
+            mounts = set()
             for workload in h.objects_of_kind(documents, "Deployment") + h.objects_of_kind(documents, "StatefulSet"):
                 name = workload["metadata"]["name"]
                 pod = workload["spec"]["template"]["spec"]
@@ -285,25 +285,44 @@ class C1IsolationIsStructural(unittest.TestCase):
                     for m in container.get("volumeMounts", []):
                         if m["name"] in held:
                             mounts.add((name, container["name"]))
-                            paths.add(m["mountPath"].rstrip("/"))
             gateway = self._gateway(documents)["metadata"]["name"]
             self.assertLessEqual(
                 mounts, {(gateway, "agent-api-auth")},
                 f"{fixture}: the agent-api-auth bus audience is mounted in {sorted(mounts)}",
             )
-            agent = next(c for c in h.containers_of(self._gateway(documents)) if c["name"] == "platform-agent")
-            for m in agent.get("volumeMounts", []):
-                mine = m["mountPath"].rstrip("/")
-                for path in paths:
-                    self.assertFalse(
-                        mine == path or mine.startswith(path + "/") or path.startswith(mine + "/"),
-                        f"{fixture}: platform-agent mounts {m['mountPath']}, which overlaps {path}",
-                    )
 
     # Built-in ClusterRoles a rendered binding may name, and that none of them
     # grants serviceaccounts/token. system:auth-delegator is tokenreviews and
     # subjectaccessreviews create, both questions to the API server.
     _BUILTIN_ROLES_WITHOUT_TOKEN_CREATE = frozenset({"system:auth-delegator"})
+
+    # Creating a workload is the other way to mint a token: a pod that names a
+    # ServiceAccount may project a token for any audience. The one rendered
+    # role that may create pods is the A2A gateway's, for session pods, and
+    # the chart's admission policy pins those to the session ServiceAccount.
+    _WORKLOAD_RESOURCES = frozenset({
+        "pods", "deployments", "statefulsets", "daemonsets", "replicasets",
+        "replicationcontrollers", "jobs", "cronjobs", "*",
+    })
+    _POD_CREATORS = {"platformagent-a2a-gateway": frozenset({"pods"})}
+    _SESSION_POD_ACCOUNT_PIN = (
+        "object.spec.serviceAccountName == variables.sessionAccount"
+    )
+
+    @classmethod
+    def _creates_workloads(cls, rule: dict) -> set:
+        groups = rule.get("apiGroups") or []
+        verbs = rule.get("verbs") or []
+        if not ("create" in verbs or "*" in verbs):
+            return set()
+        if not any(g in ("", "apps", "batch", "*") for g in groups):
+            return set()
+        return set(rule.get("resources") or []) & cls._WORKLOAD_RESOURCES
+
+    @staticmethod
+    def _impersonates(rule: dict) -> bool:
+        verbs = rule.get("verbs") or []
+        return "impersonate" in verbs or ("*" in verbs and "*" in (rule.get("apiGroups") or []))
 
     @staticmethod
     def _grants_token_create(rule: dict) -> bool:
@@ -321,12 +340,21 @@ class C1IsolationIsStructural(unittest.TestCase):
 
         A token audience reserved for one container is that container's alone
         only while nothing in the pod can ask the API server for one: TokenRequest
-        mints a token for any audience the caller names. So no Role or
-        ClusterRole the operator renders grants create on serviceaccounts/token
-        (or a wildcard that covers it), and every binding it renders names
-        either one of those roles or a built-in role known not to grant it.
-        Checked on every golden.
+        mints a token for any audience the caller names, and so does a pod that
+        names the ServiceAccount and projects one. So no Role or ClusterRole
+        the operator renders grants create on serviceaccounts/token (or a
+        wildcard that covers it), impersonation, or create on a workload,
+        except the A2A gateway's pod create, which the chart's admission
+        policy holds to the session ServiceAccount; none aggregates rules it
+        does not list; and every binding it renders names one of those roles
+        or a built-in role known not to grant them. Checked on every golden.
         """
+        policy = (h.REPO_ROOT / "charts/kube-agents/templates/a2a-gateway-pod-admission-policy.yaml").read_text()
+        self.assertIn(
+            self._SESSION_POD_ACCOUNT_PIN, policy,
+            "the A2A gateway's pod create is allowed below only because the chart's "
+            "admission policy pins its pods to the session ServiceAccount",
+        )
         for fixture, documents in h.golden_documents().items():
             rendered = {
                 (d["kind"], d["metadata"]["name"])
@@ -336,10 +364,25 @@ class C1IsolationIsStructural(unittest.TestCase):
             for d in documents:
                 if d.get("kind") not in ("Role", "ClusterRole"):
                     continue
+                name = d["metadata"]["name"]
+                self.assertNotIn(
+                    "aggregationRule", d,
+                    f"{fixture}: {d['kind']} {name} aggregates rules this test cannot read",
+                )
                 for rule in d.get("rules") or []:
                     self.assertFalse(
                         self._grants_token_create(rule),
-                        f"{fixture}: {d['kind']} {d['metadata']['name']} grants serviceaccounts/token create: {rule}",
+                        f"{fixture}: {d['kind']} {name} grants serviceaccounts/token create: {rule}",
+                    )
+                    self.assertFalse(
+                        self._impersonates(rule),
+                        f"{fixture}: {d['kind']} {name} grants impersonation: {rule}",
+                    )
+                    allowed = self._POD_CREATORS.get(name, frozenset()) if d["kind"] == "Role" else frozenset()
+                    self.assertLessEqual(
+                        self._creates_workloads(rule), allowed,
+                        f"{fixture}: {d['kind']} {name} may create workloads, each of which may "
+                        f"project a token for any audience: {rule}",
                     )
             for d in documents:
                 if d.get("kind") not in ("RoleBinding", "ClusterRoleBinding"):

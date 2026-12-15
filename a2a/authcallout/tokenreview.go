@@ -134,9 +134,11 @@ type reviewed struct {
 // read a volume projected into its neighbour. Each extra audience keys map
 // entries of its own (Identity.Audience), and a token bound to two of the
 // audiences this validator accepts is refused rather than resolved, since
-// which entry it meant is not something to pick. Every extra audience is held
-// to the primary's rule: not empty, and not the API server's default, which a
-// TokenReview names by omission and this one never omits.
+// which entry it meant is not something to pick. An extra audience may not be
+// empty, padded or named twice. Nothing here can tell whether a value is one
+// of the API server's own audiences, which every pod's default token carries:
+// naming one would reopen the hole the paragraph above describes, for the
+// entries that name it, so the operator that renders the list must not.
 func NewTokenValidator(client kubernetes.Interface, audience string, extraAudiences ...string) (*TokenValidator, error) {
 	if client == nil {
 		return nil, fmt.Errorf("token validator needs a Kubernetes client")
