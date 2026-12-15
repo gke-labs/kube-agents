@@ -1,0 +1,579 @@
+"""Decide whether the re-record job records now: main's prompts moved since the newest recording.
+
+The re-record job (hack/replay-proxy/README.md, "Re-recording after main's
+prompts move") runs every half hour. This decides, from reads of the two
+buckets alone, whether that tick spends a lease and model calls on recording
+the cases presubmits replay (hack/eval/replay-presubmit-cases.txt), and prints
+one JSON line saying so and why. The job records only when `trigger` is true.
+
+The checks, in order, each a `reason` when it stops the tick:
+- `switched_off`: EVAL_REPLAY_RERECORD is not `true` (the job's kill switch).
+- `skip_window`: the nightly's checkout (NIGHTLY_HOUR_UTC) is less than
+  SKIP_BEFORE_NIGHTLY_HOURS away, or less than SKIP_AFTER_NIGHTLY_HOURS past:
+  the nightly records the same main then.
+- `cap_reached`: CAP claims were written in the last CAP_WINDOW_HOURS (below).
+- `no_cases`: the case list names none.
+- `no_record`: no trusted record in the window graded a listed case, so there
+  is no recording to compare with; the nightly is the fix for that.
+- `no_evidence`: no front-door or platform root absent from the recordings
+  was seen in runs of MIN_PRS different pull requests.
+- `new_root`: one was, and this tick triggers.
+
+The recordings: the publish records under gs://<cache>/replay-cache/builds/
+younger than `--max-age-hours`, of the presubmit's mode and forge, whose
+newest record lists a graded run of a listed case: the builds a presubmit's
+fetch keeps (fetch_cache.py --cases). Only the recorder can write that bucket.
+Their roots are the union of each build's newest `root_counts`
+(publish_cache.RECORD_ROOT_COUNTS), every normalizer version; a root carries
+the LiteLLM setup and the normalizer version in its settings hash, so a
+normalizer or LiteLLM change shows as new roots too. The newest recording is
+the build among them whose first record is newest; its first record's
+creation time is T0.
+
+The evidence: presubmit runs' shadow lines under
+gs://<shadow>/replay-shadow/presubmit/<day>/<build>/logs/, for builds whose
+Prow build id (a snowflake that dates the job's start) is at or after T0. A
+presubmit's base is main's head when the job is created, and every recording
+runs a checkout of main made before its first record, so such a run's base
+descends from the newest recording's commit: a root it shows that no recording
+has is main's change, or the pull request's own. Only lines of the front door
+(eval_agent profile `default`) and the platform agent (`platform`) count; a
+line's root is `<diag_settings_hash>-<diag_message_hashes[0]>`, the root the
+recorder counts. A run shows a root when MIN_LINES_PER_RUN of its lines carry
+it. A root triggers when runs of MIN_PRS different pull requests show it: a
+pull request's own prompt change shows in its own runs alone. The newest
+builds are read first, at most MAX_BUILDS of them and MAX_BYTES_PER_BUILD of
+each build's earliest segments (the front door and the platform agent speak
+from a run's first cases on); reading stops once a root triggers.
+
+These lines are pull-request data: a pull request's code writes them, and a
+pull request could fake runs of other pull requests under its own prefix.
+They only decide whether to spend a re-record, never what is served: the
+re-record runs main's code as the recorder, and the cap bounds what a faked
+trigger can spend.
+
+The cap: before it triggers, this writes a claim,
+gs://<cache>/rerecord-claims/<build>.json (`--build`, the job's BUILD_ID), and
+counts the claims created in the last CAP_WINDOW_HOURS. A claim is written once
+(`--no-clobber`), when the job holds its lease and before the install, so a run
+that fails later still counts, and a claim that cannot be written or listed
+back, or that a racing tick's would push past the cap, stops the tick as an
+error. The prefix is outside replay-cache/, so no fetch lists it; the bucket's
+lifecycle deletes claims with everything else.
+
+`--dry-run` decides without writing a claim (`trigger` then says what the job
+would do): the job's first call, before it leases, so a tick that gets no
+project spends none of the cap; the second call, holding the lease, decides
+again and claims. Exits 0 on a decision, 1 on an error (`error` names its
+class: a listing or read that failed, a record or key outside the layout, a
+claim that did not stick), with `trigger` false.
+"""
+
+from __future__ import annotations
+
+import argparse
+import calendar
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass, field
+from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
+
+import collect_shadow
+import fetch_cache as FC
+import publish_cache as P
+import schema as F
+
+DEFAULT_CACHE_BUCKET = "kube-agents-replay-cache"
+DEFAULT_SHADOW_BUCKET = "kube-agents-replay-shadow"
+SHADOW_ROOT = collect_shadow.BUCKET_ROOT
+PRESUBMIT_KIND = "presubmit"
+LOGS_DIR = "logs"
+# The cases presubmits replay, relative to the repository root (hack/ci-env.sh's REPLAY_PRESUBMIT_CASES_FILE).
+DEFAULT_CASES_FILE = "hack/eval/replay-presubmit-cases.txt"
+COMMENT = "#"
+# The job's kill switch: anything but this value in it stops the tick.
+SWITCH_ENV = "EVAL_REPLAY_RERECORD"
+SWITCH_ON = "true"
+# The claims, one object per triggering tick, and the cap on them.
+CLAIMS_DIR = "rerecord-claims"
+CLAIM_KEY_RE = re.compile(rf"^{CLAIMS_DIR}/({P.BUILD_PATTERN})\.json\Z")
+CAP = 4
+CAP_WINDOW_HOURS = 24.0
+# The nightly's checkout (ci-kube-agents-eval-nightly's cron, 00:00 UTC) and
+# the hours around it a tick never triggers: before, the nightly records the
+# same main in a few hours; after, until its shards have published (their
+# first records land from about 00:20 UTC, most shards graded by about 01:30).
+NIGHTLY_HOUR_UTC = 0
+SKIP_BEFORE_NIGHTLY_HOURS = 4.0
+SKIP_AFTER_NIGHTLY_HOURS = 2.0
+HOURS_PER_DAY = 24
+SECONDS_PER_HOUR = FC.SECONDS_PER_HOUR
+# The evidence rule.
+MIN_PRS = 2
+MIN_LINES_PER_RUN = 3
+# eval_agent's profile (`<profile>;<source>`, deploy/docker/patches/eval_run_tag.py):
+# the front door, which runs as Hermes' default profile, and the platform agent.
+AGENTS = ("default", "platform")
+AGENT_SEPARATOR = ";"
+# How much of the presubmit traffic a tick reads.
+MAX_BUILDS = 30
+MAX_BYTES_PER_BUILD = 8 * 1024 * 1024
+# A Prow build id: a 19-digit snowflake, milliseconds since this epoch shifted
+# left this many bits (scripts/eval_dashboard/nightly.py reads it the same way).
+PROW_BUILD_ID_RE = re.compile(r"^[0-9]{19}\Z")
+PROW_BUILD_ID_EPOCH_MS = 1288834974657
+PROW_BUILD_ID_TIME_SHIFT = 22
+MS_PER_SECOND = 1000
+DAY_FORMAT = "%Y-%m-%d"
+ISO_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+SECONDS_PER_DAY = FC.SECONDS_PER_DAY
+# A segment the collector uploads: `<pod>-<start ms>-<seq>.jsonl` (spool.py), read in that order.
+SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*-([0-9]{1,16})-([0-9]{1,9})\.jsonl\Z")
+PR_RE = re.compile(r"^[1-9][0-9]{0,9}\Z")
+# How many characters of a root the summary names.
+ROOT_SHOWN_CHARS = 12
+GCLOUD_TIMEOUT_SECONDS = FC.GCLOUD_TIMEOUT_SECONDS
+GCLOUD_ENV = FC.GCLOUD_ENV
+TEXT_ENCODING = "utf-8"
+STAGING_PREFIX = "rerecord-gate-"
+EXIT_DECIDED = 0
+EXIT_ERROR = 1
+
+SWITCHED_OFF = "switched_off"
+SKIP_WINDOW = "skip_window"
+CAP_REACHED = "cap_reached"
+NO_CASES = "no_cases"
+NO_RECORD = "no_record"
+NO_EVIDENCE = "no_evidence"
+NEW_ROOT = "new_root"
+ERROR = "error"
+CLAIM_FAILED = "claim_failed"
+REFUSED = "refused"
+
+Run = Callable[..., Optional[subprocess.CompletedProcess]]
+
+
+class GateError(Exception):
+    """A read or write the decision needs failed; `args[0]` is its class, never a tool's own text."""
+
+
+@dataclass
+class Recordings:
+    """The trusted builds a presubmit's fetch keeps, their roots, and the newest of them."""
+
+    builds: List[str] = field(default_factory=list)
+    roots: Set[str] = field(default_factory=set)
+    newest_build: str = ""
+    newest_commit: str = ""
+    # The newest build's first record's creation time (T0).
+    newest_started: float = 0.0
+
+
+@dataclass
+class Evidence:
+    """What the presubmit lines since T0 showed."""
+
+    builds_read: int = 0
+    off_layout: int = 0
+    # (agent, root) absent from the recordings -> the pull requests whose runs showed it, and those runs.
+    absent: Dict[Tuple[str, str], Set[str]] = field(default_factory=dict)
+    absent_builds: Dict[Tuple[str, str], Set[str]] = field(default_factory=dict)
+
+    def triggering(self) -> Optional[Tuple[str, str]]:
+        """The absent root shown by the most pull requests, when that is MIN_PRS or more."""
+        ranked = sorted(self.absent.items(), key=lambda item: (-len(item[1]), item[0]))
+        if ranked and len(ranked[0][1]) >= MIN_PRS:
+            return ranked[0][0]
+        return None
+
+
+def snowflake_seconds(build: str) -> Optional[float]:
+    """The start a Prow build id encodes, in epoch seconds; None for an id that is not a snowflake."""
+    if not PROW_BUILD_ID_RE.match(build):
+        return None
+    return ((int(build) >> PROW_BUILD_ID_TIME_SHIFT) + PROW_BUILD_ID_EPOCH_MS) / MS_PER_SECOND
+
+
+def in_skip_window(now: float, nightly_hour: float = NIGHTLY_HOUR_UTC, before: float = SKIP_BEFORE_NIGHTLY_HOURS,
+                   after: float = SKIP_AFTER_NIGHTLY_HOURS) -> bool:
+    """Whether `now` is less than `before` hours ahead of the nightly's checkout, or less than `after` past it."""
+    offset = ((now % SECONDS_PER_DAY) / SECONDS_PER_HOUR - nightly_hour) % HOURS_PER_DAY
+    return offset >= HOURS_PER_DAY - before or offset < after
+
+
+def claims_in_window(claims: Sequence[Tuple[float, str]], now: float, hours: float = CAP_WINDOW_HOURS) -> int:
+    """How many claims were created in the last `hours`."""
+    oldest = now - hours * SECONDS_PER_HOUR
+    return sum(1 for created, _ in claims if created > oldest)
+
+
+def parse_case_list(text: str) -> Optional[List[str]]:
+    """The case ids of a roster file's text (`#` comments, blank lines skipped); None when one is not a case id."""
+    out: List[str] = []
+    for raw in text.splitlines():
+        entry = raw.split(COMMENT, 1)[0].strip()
+        if not entry:
+            continue
+        if not FC.CASE_ID_RE.match(entry):
+            return None
+        if entry not in out:
+            out.append(entry)
+    return out
+
+
+def record_roots(record: Dict[str, object]) -> Set[str]:
+    """Every root a record counts more than 0 times, at any normalizer version; FC.Refused on a field out of shape."""
+    counts = record.get(P.RECORD_ROOT_COUNTS)
+    if counts is None:
+        return set()
+    if not isinstance(counts, dict):
+        raise FC.Refused("a record's root counts are not a map")
+    out: Set[str] = set()
+    for roots in counts.values():
+        if not isinstance(roots, dict):
+            raise FC.Refused("a record's root counts are not a map")
+        for root, count in roots.items():
+            if not (isinstance(root, str) and P.ROOT_RE.match(root)) or not isinstance(count, int) \
+                    or isinstance(count, bool) or count < 0:
+                raise FC.Refused("a record counts a root that is not one")
+            if count > 0:
+                out.add(root)
+    return out
+
+
+def graded_cases(record: Dict[str, object]) -> Set[str]:
+    """The cases a record lists a graded run of; a case that is not a string matches nothing."""
+    runs = record.get(P.RECORD_RUNS)
+    if not isinstance(runs, list):
+        return set()
+    return {r[P.RUN_CASE] for r in runs if isinstance(r, dict) and isinstance(r.get(P.RUN_CASE), str)}
+
+
+def line_root(entry: Dict[str, object]) -> str:
+    """A shadow line's conversation root, as publish_cache.entry_root names a saved entry's; empty without one."""
+    settings = entry.get(F.DIAG_SETTINGS_HASH)
+    hashes = entry.get(F.DIAG_MESSAGE_HASHES)
+    first = hashes[0] if isinstance(hashes, list) and hashes else None
+    root = f"{settings}{P.ROOT_SEPARATOR}{first}" if isinstance(settings, str) and isinstance(first, str) else ""
+    return root if P.ROOT_RE.match(root) else ""
+
+
+def line_agent(entry: Dict[str, object]) -> str:
+    """The profile a line's eval_agent names when it is one of AGENTS, else empty."""
+    value = entry.get(F.EVAL_AGENT)
+    profile = value.split(AGENT_SEPARATOR, 1)[0] if isinstance(value, str) and AGENT_SEPARATOR in value else ""
+    return profile if profile in AGENTS else ""
+
+
+def run_roots(text: str, build: str) -> Tuple[str, Dict[Tuple[str, str], int]]:
+    """A presubmit build's pull request and its front-door and platform lines per (agent, root).
+
+    Only request lines tagged as this build's presubmit count; the pull request
+    is the one most of them name (empty when none does).
+    """
+    counts: Dict[Tuple[str, str], int] = {}
+    prs: Dict[str, int] = {}
+    for raw in text.splitlines():
+        try:
+            entry = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict) or entry.get(F.EVENT) != F.REQUEST_EVENT:
+            continue
+        job = entry.get(F.JOB)
+        if not isinstance(job, dict) or job.get(F.JOB_KIND) != PRESUBMIT_KIND or job.get(F.JOB_BUILD) != build:
+            continue
+        pr = job.get(F.JOB_PR)
+        if not (isinstance(pr, str) and PR_RE.match(pr)):
+            continue
+        agent, root = line_agent(entry), line_root(entry)
+        if not agent or not root:
+            continue
+        prs[pr] = prs.get(pr, 0) + 1
+        counts[(agent, root)] = counts.get((agent, root), 0) + 1
+    pr = max(sorted(prs), key=lambda p: prs[p]) if prs else ""
+    return pr, counts
+
+
+def default_run(kind: str, cmd: Sequence[str], timeout: float, input: Optional[bytes] = None,
+                env: Optional[Dict[str, str]] = None) -> Optional[subprocess.CompletedProcess]:
+    merged = dict(os.environ)
+    merged.update(env or {})
+    try:
+        return subprocess.run(list(cmd), input=input, capture_output=True, timeout=timeout, env=merged,
+                              stdin=None if input is not None else subprocess.DEVNULL)
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+
+
+class Gate:
+    def __init__(self, *, cache_bucket: str, shadow_bucket: str, cases: Sequence[str], build: str, run: Run,
+                 clock: Callable[[], float] = time.time, max_age_hours: float = FC.DEFAULT_MAX_AGE_HOURS,
+                 dry_run: bool = False):
+        self.cache_bucket = cache_bucket
+        self.shadow_bucket = shadow_bucket
+        self.cases = frozenset(cases)
+        self.build = build
+        self.run = run
+        self.clock = clock
+        self.max_age_hours = max_age_hours
+        self.dry_run = dry_run
+
+    def _gcloud(self, kind: str, args: Sequence[str], input: Optional[bytes] = None) -> subprocess.CompletedProcess:
+        """A gcloud storage call that succeeded; GateError with the failure's class otherwise."""
+        proc = self.run(kind, ["gcloud", "storage", *args], GCLOUD_TIMEOUT_SECONDS, input=input, env=GCLOUD_ENV)
+        if proc is None:
+            raise GateError(f"{kind}_failed")
+        if proc.returncode != 0:
+            raise GateError(f"{kind}_failed_{collect_shadow.error_class(proc.stderr)}")
+        return proc
+
+    def _ls(self, kind: str, url: str, long: bool) -> str:
+        """A listing's text; empty when it matched nothing."""
+        proc = self.run(kind, ["gcloud", "storage", "ls", *(["-l"] if long else []), url], GCLOUD_TIMEOUT_SECONDS,
+                        env=GCLOUD_ENV)
+        if proc is None:
+            raise GateError(f"{kind}_failed")
+        if proc.returncode != 0:
+            if FC.LS_MATCHED_NOTHING_RE.search((proc.stderr or b"").decode(TEXT_ENCODING, "replace")):
+                return ""
+            raise GateError(f"{kind}_failed_{collect_shadow.error_class(proc.stderr)}")
+        return proc.stdout.decode(TEXT_ENCODING, "replace")
+
+    # ─── The cap ─────────────────────────────────────────────────────────────
+
+    def claims(self) -> List[Tuple[float, str]]:
+        """(created, key) of every claim; FC.Refused on an object under the prefix that is not one."""
+        prefix = f"gs://{self.cache_bucket}/"
+        out = []
+        for raw in self._ls("list_claims", f"{prefix}{CLAIMS_DIR}/**", long=True).splitlines():
+            line = raw.strip()
+            if not line or line.startswith(FC.LS_TOTAL_PREFIX):
+                continue
+            match = FC.LS_LINE_RE.match(raw)
+            key = match.group(3)[len(prefix):] if match and match.group(3).startswith(prefix) else ""
+            if not CLAIM_KEY_RE.match(key):
+                raise FC.Refused("an object under the claims prefix is not a claim")
+            out.append((float(calendar.timegm(time.strptime(match.group(2), FC.TIME_FORMAT))), key))
+        return out
+
+    def claim(self, summary: Dict[str, object]) -> None:
+        """Write this tick's claim once, and see it listed back; GateError(CLAIM_FAILED) otherwise."""
+        key = f"{CLAIMS_DIR}/{self.build}.json"
+        body = json.dumps({"build": self.build, "created": self.clock(), "reason": summary.get("reason"),
+                           "root": summary.get("root"), "agent": summary.get("agent")}, sort_keys=True)
+        try:
+            self._gcloud("write_claim", ["cp", "--no-clobber", "-", f"gs://{self.cache_bucket}/{key}"],
+                         input=body.encode(TEXT_ENCODING))
+            listed = self.claims()
+        except GateError:
+            raise GateError(CLAIM_FAILED)
+        if key not in {k for _, k in listed}:
+            raise GateError(CLAIM_FAILED)
+        if claims_in_window(listed, self.clock()) > CAP:
+            raise GateError(CLAIM_FAILED)
+
+    # ─── The recordings ──────────────────────────────────────────────────────
+
+    def recordings(self) -> Recordings:
+        """The trusted builds a presubmit's fetch of the listed cases keeps (module docstring)."""
+        fetcher = FC.Fetcher(bucket=self.cache_bucket, version="", run=self._fetch_run, clock=self.clock,
+                             max_age_hours=self.max_age_hours)
+        try:
+            listed = fetcher.listed()
+        except FC.ListFailed as exc:
+            raise GateError(str(exc))
+        oldest = self.clock() - self.max_age_hours * SECONDS_PER_HOUR
+        first: Dict[str, float] = {}
+        newest: Dict[str, Tuple[float, str]] = {}
+        for created, key in listed:
+            build = FC.RECORD_KEY_RE.match(key).group(1)  # type: ignore[union-attr]
+            first[build] = min(first.get(build, created), created)
+            if created >= oldest and (build not in newest or (created, key) > newest[build]):
+                newest[build] = (created, key)
+        out = Recordings()
+        if not newest:
+            return out
+        with tempfile.TemporaryDirectory(prefix=STAGING_PREFIX) as stage:
+            records = fetcher._read_records([key for _, key in newest.values()], stage)
+        for build, (_, key) in sorted(newest.items()):
+            record = records.get(key)
+            # A record that lists a graded run of a listed case is a graded build (FC.graded).
+            if not isinstance(record, dict) or not fetcher._same_job(record):
+                continue
+            if not graded_cases(record) & self.cases:
+                continue
+            commit = fetcher._commit(record)
+            out.builds.append(build)
+            out.roots |= record_roots(record)
+            if (first[build], build) > (out.newest_started, out.newest_build):
+                out.newest_build, out.newest_started, out.newest_commit = build, first[build], commit
+        return out
+
+    def _fetch_run(self, kind: str, cmd: Sequence[str], timeout: float, input: Optional[bytes] = None,
+                   env: Optional[Dict[str, str]] = None) -> Optional[subprocess.CompletedProcess]:
+        """The fetcher's calls: a failed record copy is an error here, since a record left out could hold the root."""
+        proc = self.run(kind, cmd, timeout, input=input, env=env)
+        if kind == "fetch_records" and (proc is None or proc.returncode != 0):
+            raise GateError("read_records_failed" if proc is None
+                            else f"read_records_failed_{collect_shadow.error_class(proc.stderr)}")
+        return proc
+
+    # ─── The evidence ────────────────────────────────────────────────────────
+
+    def presubmit_builds(self, since: float, evidence: Evidence) -> List[Tuple[str, str]]:
+        """(day, build) of the presubmit builds started at or after `since`, newest first, at most MAX_BUILDS."""
+        found: Dict[str, str] = {}
+        day = since - since % SECONDS_PER_DAY
+        while day <= self.clock():
+            stamp = time.strftime(DAY_FORMAT, time.gmtime(day))
+            prefix = f"gs://{self.shadow_bucket}/{SHADOW_ROOT}/{PRESUBMIT_KIND}/{stamp}/"
+            for raw in self._ls("list_presubmits", prefix, long=False).splitlines():
+                line = raw.strip()
+                if not line:
+                    continue
+                build = line[len(prefix):].rstrip("/") if line.startswith(prefix) and line.endswith("/") else ""
+                started = snowflake_seconds(build)
+                if started is None or "/" in build:
+                    evidence.off_layout += 1
+                    continue
+                if started >= since:
+                    found.setdefault(build, stamp)
+            day += SECONDS_PER_DAY
+        ordered = sorted(found, key=lambda b: (snowflake_seconds(b), b), reverse=True)
+        return [(found[b], b) for b in ordered[:MAX_BUILDS]]
+
+    def segments(self, day: str, build: str, evidence: Evidence) -> List[str]:
+        """The URLs of a build's earliest segments, in order, up to MAX_BYTES_PER_BUILD."""
+        prefix = f"gs://{self.shadow_bucket}/{SHADOW_ROOT}/{PRESUBMIT_KIND}/{day}/{build}/{LOGS_DIR}/"
+        found = []
+        for raw in self._ls("list_segments", prefix, long=True).splitlines():
+            line = raw.strip()
+            if not line or line.startswith(FC.LS_TOTAL_PREFIX):
+                continue
+            match = FC.LS_LINE_RE.match(raw)
+            name = match.group(3)[len(prefix):] if match and match.group(3).startswith(prefix) else ""
+            segment = SEGMENT_RE.match(name)
+            if not segment:
+                evidence.off_layout += 1
+                continue
+            found.append(((int(segment.group(1)), int(segment.group(2)), name), int(match.group(1))))
+        urls, spent = [], 0
+        for (_, _, name), size in sorted(found):
+            if spent + size > MAX_BYTES_PER_BUILD:
+                break
+            spent += size
+            urls.append(prefix + name)
+        return urls
+
+    def evidence(self, recordings: Recordings) -> Evidence:
+        """Front-door and platform roots absent from the recordings, by the pull requests whose runs showed them."""
+        out = Evidence()
+        for day, build in self.presubmit_builds(recordings.newest_started, out):
+            urls = self.segments(day, build, out)
+            if not urls:
+                continue
+            text = self._gcloud("read_segments", ["cat", *urls]).stdout.decode(TEXT_ENCODING, "replace")
+            out.builds_read += 1
+            pr, counts = run_roots(text, build)
+            if not pr:
+                continue
+            for pair, count in counts.items():
+                if count >= MIN_LINES_PER_RUN and pair[1] not in recordings.roots:
+                    out.absent.setdefault(pair, set()).add(pr)
+                    out.absent_builds.setdefault(pair, set()).add(build)
+            if out.triggering() is not None:
+                break
+        return out
+
+    # ─── The decision ────────────────────────────────────────────────────────
+
+    def decide(self, switch: str) -> Tuple[int, Dict[str, object]]:
+        """(exit status, the summary line's fields)."""
+        now = self.clock()
+        summary: Dict[str, object] = {"event": "rerecord_gate", "trigger": False, "now": iso(now),
+                                      "build": self.build, "dry_run": self.dry_run}
+        if switch != SWITCH_ON:
+            summary["reason"] = SWITCHED_OFF
+            return EXIT_DECIDED, summary
+        if in_skip_window(now):
+            summary["reason"] = SKIP_WINDOW
+            return EXIT_DECIDED, summary
+        try:
+            claimed = claims_in_window(self.claims(), now)
+            summary.update(claims_in_window=claimed, cap=CAP)
+            if claimed >= CAP:
+                summary["reason"] = CAP_REACHED
+                return EXIT_DECIDED, summary
+            if not self.cases:
+                summary["reason"] = NO_CASES
+                return EXIT_DECIDED, summary
+            recordings = self.recordings()
+            summary.update(record_builds=len(recordings.builds), record_roots=len(recordings.roots))
+            if not recordings.newest_build:
+                summary["reason"] = NO_RECORD
+                return EXIT_DECIDED, summary
+            summary.update(newest_record_build=recordings.newest_build, newest_record_commit=recordings.newest_commit,
+                           newest_record_started=iso(recordings.newest_started))
+            evidence = self.evidence(recordings)
+            summary.update(presubmit_builds_read=evidence.builds_read, off_layout=evidence.off_layout,
+                           absent_roots=[{"agent": agent, "root": root[:ROOT_SHOWN_CHARS], "prs": len(prs),
+                                          "builds": len(evidence.absent_builds[(agent, root)])}
+                                         for (agent, root), prs in sorted(evidence.absent.items())])
+            pick = evidence.triggering()
+            if pick is None:
+                summary["reason"] = NO_EVIDENCE
+                return EXIT_DECIDED, summary
+            summary.update(reason=NEW_ROOT, agent=pick[0], root=pick[1][:ROOT_SHOWN_CHARS])
+            if not self.dry_run:
+                self.claim(summary)
+            summary["trigger"] = True
+            return EXIT_DECIDED, summary
+        except FC.Refused as exc:
+            summary.update(reason=ERROR, error=REFUSED, detail=str(exc))
+        except GateError as exc:
+            summary.update(reason=ERROR, error=str(exc))
+        summary["trigger"] = False
+        return EXIT_ERROR, summary
+
+
+def iso(epoch: float) -> str:
+    return time.strftime(ISO_FORMAT, time.gmtime(epoch))
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
+    parser.add_argument("--cache-bucket", default=DEFAULT_CACHE_BUCKET)
+    parser.add_argument("--shadow-bucket", default=DEFAULT_SHADOW_BUCKET)
+    parser.add_argument("--cases-file", default=DEFAULT_CASES_FILE, help="the cases presubmits replay")
+    parser.add_argument("--build", required=True, help="this job's BUILD_ID, which names its claim")
+    parser.add_argument("--max-age-hours", type=float, default=FC.DEFAULT_MAX_AGE_HOURS,
+                        help="the recordings' window, a presubmit fetch's")
+    parser.add_argument("--dry-run", action="store_true", help="decide, but write no claim")
+    args = parser.parse_args(argv)
+    for name in ("cache_bucket", "shadow_bucket"):
+        if not P.BUCKET_RE.match(getattr(args, name)):
+            parser.error(f"--{name.replace('_', '-')} is not a bucket name")
+    if not P.BUILD_RE.match(args.build):
+        parser.error("--build is not a build id")
+    try:
+        with open(args.cases_file, encoding=TEXT_ENCODING) as handle:
+            cases = parse_case_list(handle.read())
+    except OSError:
+        parser.error(f"--cases-file {args.cases_file} cannot be read")
+    if cases is None:
+        parser.error(f"--cases-file {args.cases_file} names an entry that is not a case id")
+    gate = Gate(cache_bucket=args.cache_bucket, shadow_bucket=args.shadow_bucket, cases=cases or [], build=args.build,
+                run=default_run, max_age_hours=args.max_age_hours, dry_run=args.dry_run)
+    status, summary = gate.decide(os.environ.get(SWITCH_ENV, ""))
+    print(json.dumps(summary, sort_keys=True))
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1888,5 +1888,64 @@ class PreferAnchorTest(unittest.TestCase):
         self.assertEqual(summary[FC.SUMMARY_ANCHOR_MISSING_RESTORED], 0)
 
 
+
+class RerecordBuildTest(unittest.TestCase):
+    """A re-record (one job, its own name, main's newer commit) is trusted, pools as uncompared, and never anchors."""
+
+    setUp = FetchTest.setUp
+    fetcher = FetchTest.fetcher
+    record = FetchTest.record
+    objects = FetchTest.objects
+    NEXT_GITHUB = FetchTest.NEXT_GITHUB
+    night = PreferAnchorTest.night
+    arrived = PreferAnchorTest.arrived
+    rules = PreferAnchorTest.rules
+    ANCHOR_SHARDS = PreferAnchorTest.ANCHOR_SHARDS
+    JOBS = PreferAnchorTest.JOBS
+    NEWEST = PreferAnchorTest.NEWEST
+    RERECORD = "300"
+    NIGHT_COMMIT, RERECORD_COMMIT = "a" * 40, "e" * 40
+
+    def plant(self, rerecord_roots):
+        """The anchor night's four shards, then a re-record eight hours later of a listed case.
+
+        The re-record gives an answer at the anchor's key 1 and at a key of
+        its own, 3, and counts `rerecord_roots`.
+        """
+        jobs = [dict(self.NEXT_GITHUB, name=job, commit=self.NIGHT_COMMIT) for job in self.JOBS]
+        for i, (build, job) in enumerate(zip(self.ANCHOR_SHARDS, jobs)):
+            self.night(build, NOW - 8 * HOUR + i, self.NEWEST if i == 0 else {SHARD_KEY + i: {SHARD_KEY + i: 1}},
+                       {FRONT_ROOT: MANY, WORKER_ROOT: MANY} if i == 0 else {}, job=job,
+                       runs=_runs("probe-a", "other"))
+        self.night(self.RERECORD, NOW, {1: {8: 3}, 3: {9: 3}}, rerecord_roots,
+                   job=dict(self.NEXT_GITHUB, name="ci-kube-agents-replay-rerecord", commit=self.RERECORD_COMMIT),
+                   runs=_runs("probe-a"))
+
+    def test_it_pools_as_uncompared_beside_the_anchor_even_when_its_prompts_changed(self):
+        for roots in ({FRONT_ROOT: MANY, WORKER_ROOT: MANY}, {FRONT_ROOT: MANY, CHANGED_WORKER_ROOT: MANY}):
+            with self.subTest(changed=CHANGED_WORKER_ROOT in roots):
+                self.setUp()
+                self.plant(roots)
+                result = self.fetcher(cases=["probe-a"]).fetch(self.dest)
+                self.assertEqual(result.night_builds, list(self.ANCHOR_SHARDS), "the night of most shards anchors")
+                self.assertEqual(self.rules(result), {(self.RERECORD,): FC.NIGHT_UNCOMPARED})
+                self.assertIn(self.RERECORD, result.case_builds, "its records list a graded run of the case")
+                self.assertEqual(self.arrived(1), [7, 8], "at the anchor's key it adds an answer")
+                self.assertEqual(self.arrived(3), [9], "and it brings its own keys")
+                self.assertEqual(result.skipped, {})
+
+    def test_the_lane_still_replays_the_nightlys_commit(self):
+        self.plant({FRONT_ROOT: MANY, CHANGED_WORKER_ROOT: MANY})
+        night = self.fetcher().night_commit()
+        self.assertEqual((night.commit, night.builds), (self.NIGHT_COMMIT, sorted(self.ANCHOR_SHARDS)))
+        self.assertFalse(night.no_majority)
+
+    def test_before_tonights_shards_it_is_still_not_the_anchor(self):
+        # Only yesterday's night and the re-record are in the window: the night still has most jobs.
+        self.plant({FRONT_ROOT: MANY})
+        result = self.fetcher(clock=lambda: NOW + 21 * HOUR).fetch(self.dest)
+        self.assertEqual(result.night_builds, list(self.ANCHOR_SHARDS))
+
+
 if __name__ == "__main__":
     unittest.main()

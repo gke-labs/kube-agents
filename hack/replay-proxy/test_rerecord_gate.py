@@ -1,0 +1,525 @@
+"""The re-record gate: when main's prompts moved since the newest recording, and nothing else, it triggers."""
+
+import contextlib
+import io
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import time
+import unittest
+
+import rerecord_gate as G
+
+CACHE = "replay-cache-bucket"
+SHADOW = "replay-shadow-bucket"
+BUILD = "2132700000000000000"
+CASES = ("probe-a", "probe-b")
+# 2026-12-15 12:00 UTC: outside the skip window.
+NOON = 1_797_336_000.0
+HOUR = 3600
+VERSION = "f246cb61aa625224"
+OTHER_VERSION = "0123456789abcdef"
+FRONT = "1" * 64 + "-" + "2" * 16
+PLATFORM = "3" * 64 + "-" + "4" * 16
+NEW_PLATFORM = "5" * 64 + "-" + "6" * 16
+NEW_FRONT = "7" * 64 + "-" + "8" * 16
+CLUSTER_ROOT = "9" * 64 + "-" + "a" * 16
+NEXT_GITHUB = {"name": "ci-kube-agents-eval-nightly", "mode": "next", "forge": "github", "commit": "c" * 40}
+RERECORD_JOB = dict(NEXT_GITHUB, name="ci-kube-agents-replay-rerecord", commit="d" * 40)
+
+
+def snowflake(epoch):
+    """A Prow build id that dates a job's start at `epoch`."""
+    return str((int(epoch * 1000) - G.PROW_BUILD_ID_EPOCH_MS) << G.PROW_BUILD_ID_TIME_SHIFT)
+
+
+def day(epoch):
+    return time.strftime("%Y-%m-%d", time.gmtime(epoch))
+
+
+class FakeBuckets:
+    """The gcloud storage calls the gate makes, over a directory per bucket; each object has a creation time."""
+
+    def __init__(self, root):
+        self.root = root
+        self.created = {}
+        self.fail = {}
+        self.calls = []
+
+    def put(self, bucket, key, content, created=NOON):
+        path = os.path.join(self.root, bucket, key)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as handle:
+            handle.write(content)
+        self.created[(bucket, key)] = created
+
+    def keys(self, bucket):
+        return sorted(k for b, k in self.created if b == bucket)
+
+    def _split(self, url):
+        bucket, _, key = url[len("gs://"):].partition("/")
+        return bucket, key
+
+    def __call__(self, kind, cmd, timeout, input=None, env=None):
+        self.calls.append((kind, list(cmd)))
+        if kind in self.fail:
+            status = self.fail[kind]
+            return None if status is None else subprocess.CompletedProcess(cmd, 1, b"", status.encode())
+        args = cmd[2:]
+        if args[0] == "ls":
+            long = args[1] == "-l"
+            bucket, prefix = self._split(args[-1])
+            recursive = prefix.endswith("**")
+            prefix = prefix.rstrip("*")
+            lines = []
+            children = set()
+            for key in self.keys(bucket):
+                if not key.startswith(prefix):
+                    continue
+                rest = key[len(prefix):]
+                if not recursive and "/" in rest:
+                    children.add(f"gs://{bucket}/{prefix}{rest.split('/', 1)[0]}/")
+                    continue
+                size = os.path.getsize(os.path.join(self.root, bucket, key))
+                stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.created[(bucket, key)]))
+                lines.append(f"{size:>10}  {stamp}  gs://{bucket}/{key}" if long else f"gs://{bucket}/{key}")
+            lines += sorted(children) if not long else []
+            if not lines:
+                return subprocess.CompletedProcess(cmd, 1, b"", b"One or more URLs matched no objects.")
+            if long:
+                lines.append(f"TOTAL: {len(lines)} objects")
+            return subprocess.CompletedProcess(cmd, 0, ("\n".join(lines) + "\n").encode(), b"")
+        if args[0] == "cat":
+            out = b""
+            for url in args[1:]:
+                bucket, key = self._split(url)
+                with open(os.path.join(self.root, bucket, key), "rb") as handle:
+                    out += handle.read()
+            return subprocess.CompletedProcess(cmd, 0, out, b"")
+        if args[0] == "cp" and "-I" in args:
+            dest = args[-1]
+            os.makedirs(dest, exist_ok=True)
+            for url in filter(None, input.decode().split("\n")):
+                bucket, key = self._split(url)
+                src = os.path.join(self.root, bucket, key)
+                if os.path.exists(src):
+                    shutil.copyfile(src, os.path.join(dest, os.path.basename(key)))
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+        if args[0] == "cp" and args[1:3] == ["--no-clobber", "-"]:
+            bucket, key = self._split(args[3])
+            if (bucket, key) not in self.created:
+                self.put(bucket, key, input.decode(), created=self.now)
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+        raise AssertionError(cmd)
+
+
+class GateTest(unittest.TestCase):
+    def setUp(self):
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        self.buckets = FakeBuckets(root)
+        self.now = NOON
+        self.buckets.now = NOON
+
+    def gate(self, **overrides):
+        settings = dict(cache_bucket=CACHE, shadow_bucket=SHADOW, cases=CASES, build=BUILD, run=self.buckets,
+                        clock=lambda: self.now)
+        settings.update(overrides)
+        return G.Gate(**settings)
+
+    def decide(self, switch="true", **overrides):
+        self.buckets.now = self.now
+        return self.gate(**overrides).decide(switch)
+
+    def record(self, build, ms, created, roots, runs=(("probe-a", 1, "pass"),), job=NEXT_GITHUB, version=VERSION):
+        body = {"build": build, "objects": {}, "runs": [{"case": c, "rep": r, "outcome": o} for c, r, o in runs],
+                "job": job, "root_counts": {version: roots} if roots is not None else None}
+        if roots is None:
+            del body["root_counts"]
+        self.buckets.put(CACHE, f"replay-cache/builds/{build}/publish-{ms}.json", json.dumps(body), created)
+
+    def nightly(self, created=NOON - 11 * HOUR, roots=None, build="2100"):
+        """A trusted night that graded a listed case and counted the front door's and the platform's roots."""
+        self.record(build, 1, created, roots or {FRONT: 60, PLATFORM: 80})
+
+    def presubmit(self, started, pr, lines, build=None, pod="inference-replay-shadow-abc", seq=1, start_ms=1000):
+        """A presubmit build's segment: `lines` are (agent profile, root, count)."""
+        build = build or snowflake(started)
+        out = []
+        for agent, root, count in lines:
+            settings, _, first = root.partition("-")
+            for _ in range(count):
+                out.append(json.dumps({"event": "replay_shadow_request", "eval_agent": f"{agent};card",
+                                       "diag_settings_hash": settings, "diag_message_hashes": [first, "f" * 16],
+                                       "job": {"kind": "presubmit", "build": build, "pr": str(pr),
+                                               "project": "p"}}))
+        key = f"replay-shadow/presubmit/{day(started)}/{build}/logs/{pod}-{start_ms}-{seq:06d}.jsonl"
+        self.buckets.put(SHADOW, key, "\n".join(out) + "\n", started + 1800)
+        return build
+
+    def claim(self, build, created):
+        self.buckets.put(CACHE, f"rerecord-claims/{build}.json", "{}", created)
+
+    def claims(self):
+        return [k for k in self.buckets.keys(CACHE) if k.startswith("rerecord-claims/")]
+
+    # ─── The order of the checks ─────────────────────────────────────────────
+
+    def test_anything_but_true_in_the_switch_stops_it_before_any_read(self):
+        for switch in ("", "false", "TRUE", "1"):
+            with self.subTest(switch=switch):
+                status, summary = self.decide(switch)
+                self.assertEqual((status, summary["trigger"], summary["reason"]), (0, False, G.SWITCHED_OFF))
+        self.assertEqual(self.buckets.calls, [])
+
+    def test_the_skip_window_is_four_hours_before_the_nightly_and_two_after(self):
+        midnight = NOON - 12 * HOUR
+        for offset, skipped in ((-4 * HOUR - 1, False), (-4 * HOUR, True), (-1, True), (0, True),
+                                (2 * HOUR - 1, True), (2 * HOUR, False), (12 * HOUR, False)):
+            with self.subTest(hours=offset / HOUR):
+                self.assertEqual(G.in_skip_window(midnight + offset), skipped)
+
+    def test_inside_the_skip_window_it_stops_before_any_read(self):
+        self.now = NOON + 10 * HOUR
+        status, summary = self.decide()
+        self.assertEqual((status, summary["reason"]), (0, G.SKIP_WINDOW))
+        self.assertEqual(self.buckets.calls, [])
+
+    def test_four_claims_in_a_day_stop_it_and_an_older_one_does_not_count(self):
+        for i in range(G.CAP):
+            self.claim(f"{i}", NOON - (i + 1) * HOUR)
+        status, summary = self.decide()
+        self.assertEqual((status, summary["reason"], summary["claims_in_window"]), (0, G.CAP_REACHED, G.CAP))
+        self.assertFalse(any(kind == "list_records" for kind, _ in self.buckets.calls), "no record is read")
+        self.setUp()
+        for i in range(G.CAP):
+            self.claim(f"{i}", NOON - 25 * HOUR if i == 0 else NOON - i * HOUR)
+        self.assertEqual(self.decide()[1]["reason"], G.NO_RECORD)
+
+    def test_an_empty_case_list_records_nothing(self):
+        self.assertEqual(self.decide(cases=())[1]["reason"], G.NO_CASES)
+
+    # ─── The recordings ──────────────────────────────────────────────────────
+
+    def test_with_no_trusted_recording_of_a_listed_case_there_is_nothing_to_compare_with(self):
+        cases = {
+            "no record": lambda: None,
+            "another mode": lambda: self.record("1", 1, NOON - HOUR, {FRONT: 1}, job=dict(NEXT_GITHUB, mode="today")),
+            "another forge": lambda: self.record("1", 1, NOON - HOUR, {FRONT: 1},
+                                                 job=dict(NEXT_GITHUB, forge="gitlab")),
+            "no job": lambda: self.record("1", 1, NOON - HOUR, {FRONT: 1}, job=None),
+            "graded nothing": lambda: self.record("1", 1, NOON - HOUR, {FRONT: 1}, runs=()),
+            "another case": lambda: self.record("1", 1, NOON - HOUR, {FRONT: 1}, runs=(("other", 1, "pass"),)),
+            "out of the window": lambda: self.record("1", 1, NOON - 31 * HOUR, {FRONT: 1}),
+        }
+        for name, plant in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                plant()
+                self.presubmit(NOON - HOUR, 1, [("platform", NEW_PLATFORM, 5)])
+                self.presubmit(NOON - HOUR + 60, 2, [("platform", NEW_PLATFORM, 5)])
+                status, summary = self.decide()
+                self.assertEqual((status, summary["trigger"], summary["reason"]), (0, False, G.NO_RECORD))
+
+    def test_the_newest_recording_is_the_build_whose_first_record_is_newest(self):
+        # The newest is the build whose first record is newest, whatever the build ids or newest records say.
+        self.nightly(created=NOON - 11 * HOUR, build="2100")
+        self.record("2100", 2, NOON - HOUR, {FRONT: 60, PLATFORM: 80})
+        self.record("2000", 1, NOON - 3 * HOUR, {NEW_PLATFORM: 9}, job=RERECORD_JOB)
+        self.record("2000", 2, NOON - 2 * HOUR, {NEW_PLATFORM: 9, FRONT: 3}, job=RERECORD_JOB)
+        status, summary = self.decide()
+        self.assertEqual((summary["newest_record_build"], summary["newest_record_commit"],
+                          summary["newest_record_started"]), ("2000", "d" * 40, G.iso(NOON - 3 * HOUR)))
+        self.assertEqual((summary["record_builds"], summary["record_roots"]), (2, 3))
+
+    def test_roots_come_from_every_kept_builds_newest_record_at_every_version(self):
+        self.nightly(build="2100", roots={FRONT: 60})
+        self.record("2101", 1, NOON - 10 * HOUR, {PLATFORM: 5}, version=OTHER_VERSION)
+        self.record("2102", 1, NOON - 10 * HOUR, {NEW_PLATFORM: 5}, runs=(("other", 1, "pass"),))
+        recordings = self.gate().recordings()
+        self.assertEqual(recordings.roots, {FRONT, PLATFORM}, "a build of no listed case is not fetched")
+        self.assertEqual(sorted(recordings.builds), ["2100", "2101"])
+
+    def test_a_root_counted_zero_times_is_not_recorded(self):
+        self.nightly(roots={FRONT: 60, PLATFORM: 0})
+        self.assertEqual(self.gate().recordings().roots, {FRONT})
+
+    def test_a_record_out_of_shape_is_an_error_not_a_trigger(self):
+        self.buckets.put(CACHE, "replay-cache/builds/2100/publish-1.json",
+                         json.dumps({"runs": [{"case": "probe-a"}], "job": NEXT_GITHUB, "root_counts": {VERSION: {"x": 1}}}),
+                         NOON - HOUR)
+        status, summary = self.decide()
+        self.assertEqual((status, summary["trigger"], summary["error"]), (1, False, G.REFUSED))
+
+    # ─── The evidence ────────────────────────────────────────────────────────
+
+    def two_prs(self, root=NEW_PLATFORM, agent="platform", count=5, start=NOON - 2 * HOUR):
+        self.presubmit(start, 101, [(agent, root, count), ("default", FRONT, 5)])
+        self.presubmit(start + 60, 102, [(agent, root, count), ("default", FRONT, 5)])
+
+    def test_a_platform_root_two_pull_requests_show_triggers_and_claims(self):
+        self.nightly()
+        self.two_prs()
+        status, summary = self.decide()
+        self.assertEqual((status, summary["trigger"], summary["reason"], summary["agent"], summary["root"]),
+                         (0, True, G.NEW_ROOT, "platform", NEW_PLATFORM[:G.ROOT_SHOWN_CHARS]))
+        self.assertEqual(self.claims(), [f"rerecord-claims/{BUILD}.json"])
+        write = [cmd for kind, cmd in self.buckets.calls if kind == "write_claim"]
+        self.assertEqual(write, [["gcloud", "storage", "cp", "--no-clobber", "-",
+                                  f"gs://{CACHE}/rerecord-claims/{BUILD}.json"]])
+
+    def test_a_front_door_root_triggers_too(self):
+        self.nightly()
+        self.two_prs(root=NEW_FRONT, agent="default")
+        self.assertEqual(self.decide()[1]["agent"], "default")
+
+    def test_a_dry_run_says_it_would_trigger_and_writes_no_claim(self):
+        self.nightly()
+        self.two_prs()
+        status, summary = self.decide(dry_run=True)
+        self.assertEqual((status, summary["trigger"], summary["dry_run"]), (0, True, True))
+        self.assertEqual(self.claims(), [])
+
+    def test_roots_the_recordings_have_are_no_evidence(self):
+        self.nightly()
+        self.two_prs(root=PLATFORM)
+        status, summary = self.decide()
+        self.assertEqual((status, summary["reason"], summary["absent_roots"]), (0, G.NO_EVIDENCE, []))
+        self.assertEqual(summary["presubmit_builds_read"], 2)
+
+    def test_one_pull_requests_runs_are_its_own_change_however_many(self):
+        self.nightly()
+        for i in range(3):
+            self.presubmit(NOON - 2 * HOUR + i * 60, 101, [("platform", NEW_PLATFORM, 5)])
+        status, summary = self.decide()
+        self.assertEqual(summary["reason"], G.NO_EVIDENCE)
+        self.assertEqual(summary["absent_roots"], [{"agent": "platform", "root": NEW_PLATFORM[:G.ROOT_SHOWN_CHARS],
+                                                    "prs": 1, "builds": 3}])
+
+    def test_two_pull_requests_showing_different_roots_do_not_trigger(self):
+        self.nightly()
+        self.presubmit(NOON - 2 * HOUR, 101, [("platform", NEW_PLATFORM, 5)])
+        self.presubmit(NOON - 2 * HOUR + 60, 102, [("platform", NEW_FRONT, 5)])
+        self.assertEqual(self.decide()[1]["reason"], G.NO_EVIDENCE)
+
+    def test_a_run_shows_a_root_only_on_enough_lines(self):
+        self.nightly()
+        self.presubmit(NOON - 2 * HOUR, 101, [("platform", NEW_PLATFORM, G.MIN_LINES_PER_RUN)])
+        self.presubmit(NOON - 2 * HOUR + 60, 102, [("platform", NEW_PLATFORM, G.MIN_LINES_PER_RUN - 1)])
+        self.assertEqual(self.decide()[1]["reason"], G.NO_EVIDENCE)
+
+    def test_only_the_front_door_and_the_platform_agent_count(self):
+        self.nightly()
+        self.two_prs(root=CLUSTER_ROOT, agent="cluster-kube-agents-evals-13-seeded-d-us-central1-a")
+        self.assertEqual(self.decide()[1]["reason"], G.NO_EVIDENCE)
+
+    def test_runs_that_started_before_the_newest_recording_are_not_read(self):
+        self.nightly(created=NOON - 3 * HOUR)
+        self.two_prs(start=NOON - 3 * HOUR - 120)
+        status, summary = self.decide()
+        self.assertEqual((summary["reason"], summary["presubmit_builds_read"]), (G.NO_EVIDENCE, 0))
+
+    def test_a_rerecord_moves_the_line_and_its_roots_silence_the_trigger(self):
+        self.nightly()
+        self.two_prs(start=NOON - 4 * HOUR)
+        self.assertTrue(self.decide(dry_run=True)[1]["trigger"])
+        self.record("2200", 1, NOON - 2 * HOUR, {NEW_PLATFORM: 9, FRONT: 9}, job=RERECORD_JOB)
+        self.two_prs(start=NOON - HOUR)
+        status, summary = self.decide(dry_run=True)
+        self.assertEqual((summary["trigger"], summary["reason"], summary["presubmit_builds_read"]),
+                         (False, G.NO_EVIDENCE, 2))
+
+    def test_lines_of_another_build_or_kind_or_without_a_pull_request_are_skipped(self):
+        self.nightly()
+        build = self.presubmit(NOON - 2 * HOUR, 101, [("platform", NEW_PLATFORM, 5)])
+        line = {"event": "replay_shadow_request", "eval_agent": "platform;card",
+                "diag_settings_hash": NEW_PLATFORM[:64], "diag_message_hashes": [NEW_PLATFORM[65:]]}
+        planted = []
+        for job in ({"kind": "presubmit", "build": "1" * 19, "pr": "102"},
+                    {"kind": "nightly", "build": None, "pr": "102"},
+                    {"kind": "presubmit", "build": None, "pr": ""}):
+            other = snowflake(NOON - HOUR + len(planted) * 60)
+            planted.append(other)
+            job = dict(job, build=job["build"] or other)
+            self.buckets.put(SHADOW, f"replay-shadow/presubmit/{day(NOON)}/{other}/logs/p-1-000001.jsonl",
+                             "\n".join([json.dumps(dict(line, job=job))] * 5) + "\n")
+        self.assertEqual(self.decide()[1]["reason"], G.NO_EVIDENCE)
+        self.assertTrue(build)
+
+    def test_the_newest_builds_go_first_and_reading_stops_at_the_trigger(self):
+        self.nightly()
+        self.presubmit(NOON - 3 * HOUR, 100, [("platform", PLATFORM, 5)])
+        self.two_prs(start=NOON - HOUR)
+        status, summary = self.decide(dry_run=True)
+        self.assertEqual((summary["trigger"], summary["presubmit_builds_read"]), (True, 2))
+
+    def test_at_most_max_builds_are_read(self):
+        self.nightly()
+        for i in range(G.MAX_BUILDS + 2):
+            self.presubmit(NOON - 3 * HOUR + i * 60, 100, [("platform", PLATFORM, 5)])
+        self.assertEqual(self.decide()[1]["presubmit_builds_read"], G.MAX_BUILDS)
+
+    def test_a_build_is_read_from_its_earliest_segments_up_to_the_budget(self):
+        self.nightly()
+        build = snowflake(NOON - HOUR)
+        prefix = f"replay-shadow/presubmit/{day(NOON)}/{build}/logs/"
+        big = "x" * (G.MAX_BYTES_PER_BUILD // 2)
+        for name in ("p-2000-000001.jsonl", "p-1000-000002.jsonl", "p-1000-000001.jsonl"):
+            self.buckets.put(SHADOW, prefix + name, big)
+        self.buckets.put(SHADOW, prefix + "stray.txt", "x")
+        evidence = G.Evidence()
+        urls = self.gate().segments(day(NOON), build, evidence)
+        self.assertEqual([u.rsplit("/", 1)[1] for u in urls], ["p-1000-000001.jsonl", "p-1000-000002.jsonl"])
+        self.assertEqual(evidence.off_layout, 1)
+
+    def test_a_folder_that_is_not_a_snowflake_build_is_skipped_and_counted(self):
+        self.nightly()
+        self.buckets.put(SHADOW, f"replay-shadow/presubmit/{day(NOON)}/not-a-build/logs/p-1-000001.jsonl", "")
+        self.assertEqual(self.decide()[1]["off_layout"], 1)
+
+    def test_the_days_listed_run_from_the_newest_recordings_day_to_today(self):
+        self.nightly(created=NOON - 20 * HOUR)
+        self.two_prs(start=NOON - 19 * HOUR)
+        status, summary = self.decide(dry_run=True)
+        self.assertTrue(summary["trigger"], summary)
+        listed = [cmd[-1] for kind, cmd in self.buckets.calls if kind == "list_presubmits"]
+        self.assertEqual([u.rstrip("/").rsplit("/", 1)[1] for u in listed], [day(NOON - 20 * HOUR), day(NOON)])
+
+    # ─── Errors ──────────────────────────────────────────────────────────────
+
+    def test_a_read_that_fails_is_an_error_naming_its_class(self):
+        for kind, expected in (("list_claims", "list_claims_failed_permission_denied"),
+                               ("list_records", "list_failed_permission_denied"),
+                               ("fetch_records", "read_records_failed_permission_denied"),
+                               ("list_presubmits", "list_presubmits_failed_permission_denied"),
+                               ("list_segments", "list_segments_failed_permission_denied"),
+                               ("read_segments", "read_segments_failed_permission_denied")):
+            with self.subTest(kind=kind):
+                self.setUp()
+                self.nightly()
+                self.two_prs()
+                self.buckets.fail[kind] = "AccessDeniedException: 403 forbidden"
+                status, summary = self.decide()
+                self.assertEqual((status, summary["trigger"], summary["reason"], summary["error"]),
+                                 (1, False, G.ERROR, expected))
+                self.assertEqual(self.claims(), [])
+
+    def test_a_timed_out_call_is_an_error(self):
+        self.buckets.fail["list_claims"] = None
+        self.assertEqual(self.decide()[1]["error"], "list_claims_failed")
+
+    def test_a_claim_that_cannot_be_written_or_read_back_stops_the_trigger(self):
+        for kind in ("write_claim",):
+            with self.subTest(kind=kind):
+                self.setUp()
+                self.nightly()
+                self.two_prs()
+                self.buckets.fail[kind] = "503 backendError"
+                status, summary = self.decide()
+                self.assertEqual((status, summary["trigger"], summary["error"]), (1, False, G.CLAIM_FAILED))
+        self.setUp()
+        self.nightly()
+        self.two_prs()
+        original = self.buckets.__class__.__call__
+
+        def drop_write(buckets, kind, cmd, timeout, input=None, env=None):
+            if kind == "write_claim":
+                buckets.calls.append((kind, list(cmd)))
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+            return original(buckets, kind, cmd, timeout, input=input, env=env)
+
+        status, summary = self.decide(run=lambda *a, **k: drop_write(self.buckets, *a, **k))
+        self.assertEqual((status, summary["trigger"], summary["error"]), (1, False, G.CLAIM_FAILED))
+
+    def test_a_claim_that_finds_the_cap_passed_by_a_racing_tick_stops_the_trigger(self):
+        for i in range(G.CAP - 1):
+            self.claim(f"{i}", NOON - HOUR)
+        self.nightly()
+        self.two_prs()
+        original = self.buckets.__class__.__call__
+
+        def racing(buckets, kind, cmd, timeout, input=None, env=None):
+            if kind == "write_claim":
+                self.claim("racer", NOON)
+            return original(buckets, kind, cmd, timeout, input=input, env=env)
+
+        status, summary = self.decide(run=lambda *a, **k: racing(self.buckets, *a, **k))
+        self.assertEqual((status, summary["trigger"], summary["error"]), (1, False, G.CLAIM_FAILED))
+
+    def test_an_object_under_the_claims_prefix_that_is_not_a_claim_is_refused(self):
+        self.buckets.put(CACHE, "rerecord-claims/x/../y.json", "{}")
+        status, summary = self.decide()
+        self.assertEqual((status, summary["error"]), (1, G.REFUSED))
+
+    # ─── Pieces ──────────────────────────────────────────────────────────────
+
+    def test_a_snowflake_dates_the_start(self):
+        self.assertAlmostEqual(G.snowflake_seconds(snowflake(NOON)), NOON, places=2)
+        for build in ("123", "x" * 19, "1" * 20, ""):
+            self.assertIsNone(G.snowflake_seconds(build))
+
+    def test_a_line_root_is_the_recorders_root(self):
+        import publish_cache as P
+        entry = {"diag_settings_hash": "1" * 64, "diag_message_hashes": ["2" * 16, "3" * 16]}
+        self.assertEqual(G.line_root(entry), P.entry_root(entry))
+        self.assertEqual(G.line_root({"diag_settings_hash": "1" * 64}), "")
+
+    def test_the_case_list_reads_as_the_roster_files_do(self):
+        self.assertEqual(G.parse_case_list("# x\n\nprobe-a  # why\nprobe-b\nprobe-a\n"), ["probe-a", "probe-b"])
+        self.assertIsNone(G.parse_case_list("probe a\n"))
+        self.assertEqual(G.parse_case_list("# none\n"), [])
+
+    def test_the_shipped_case_list_parses_and_is_the_one_ci_env_reads(self):
+        root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
+        with open(os.path.join(root, G.DEFAULT_CASES_FILE)) as handle:
+            self.assertTrue(G.parse_case_list(handle.read()))
+        with open(os.path.join(root, "hack", "ci-env.sh")) as handle:
+            self.assertIn(f'readonly REPLAY_PRESUBMIT_CASES_FILE="{G.DEFAULT_CASES_FILE}"', handle.read())
+
+
+class MainTest(unittest.TestCase):
+    def setUp(self):
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        self.cases = os.path.join(root, "cases.txt")
+        with open(self.cases, "w") as handle:
+            handle.write("probe-a\n")
+
+    def main(self, *argv, switch="false"):
+        out, err = io.StringIO(), io.StringIO()
+        saved = os.environ.get(G.SWITCH_ENV)
+        os.environ[G.SWITCH_ENV] = switch
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                status = G.main(list(argv))
+        except SystemExit as exc:
+            status = exc.code
+        finally:
+            if saved is None:
+                os.environ.pop(G.SWITCH_ENV, None)
+            else:
+                os.environ[G.SWITCH_ENV] = saved
+        return status, out.getvalue(), err.getvalue()
+
+    def test_it_prints_one_json_line(self):
+        status, out, _ = self.main("--build", BUILD, "--cases-file", self.cases)
+        self.assertEqual(status, 0)
+        lines = out.splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(json.loads(lines[0])["reason"], G.SWITCHED_OFF)
+
+    def test_arguments_out_of_shape_are_refused(self):
+        for argv in ((), ("--build", "../x", "--cases-file", self.cases),
+                     ("--build", BUILD, "--cases-file", self.cases, "--cache-bucket", "gs://x"),
+                     ("--build", BUILD, "--cases-file", self.cases + ".missing")):
+            with self.subTest(argv=argv):
+                self.assertEqual(self.main(*argv)[0], 2)
+        with open(self.cases, "w") as handle:
+            handle.write("probe a\n")
+        self.assertEqual(self.main("--build", BUILD, "--cases-file", self.cases)[0], 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
