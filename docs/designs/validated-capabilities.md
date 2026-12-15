@@ -142,10 +142,12 @@ item with its cost.
   the same job. Sunday at 14:00 UTC is the backup for Saturday: a Sunday build grades the
   release the same job's Saturday build graded, even when a GA was cut since, and exits 0
   before its lease when that build reached a verdict, red or green (a deadline-cut partial verdict,
-  or one with every repetition lost to infrastructure, does not count); with no Saturday build it
+  or one with every repetition lost to infrastructure, does not count), ran to its end, and is the
+  job's latest build before it (a Rerun since, whatever its result, makes Sunday grade, so a skip
+  never names a build older than the one the CI health watch last read); with no Saturday build it
   grades the newest GA. `hack/validated_capabilities_release.py` holds that rule, and the job
   runs `main`'s copy before it checks out the release. A Rerun follows the same rule: on Sunday
-  it is a backup and may exit 0 having graded nothing; on any other day it grades the newest GA
+  it is a backup and may exit 0 having graded nothing when no other build ran since Saturday's; on any other day it grades the newest GA
   of its day.
   A per-release trigger on the tag push is held in reserve: it races the image publish and
   multiplies the cost by the release rate.

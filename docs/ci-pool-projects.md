@@ -594,9 +594,10 @@ never arms there. A failed build therefore reaches a person only through the CI 
 which watches each job (`WATCHED` in `scripts/eval_dashboard/periodics.py`, read from the lane's
 own bucket) and notes a failed or overdue run; a job with no finished build yet has no note.
 Sunday at 14:00 UTC is the backup for Saturday: a Sunday build grades the release the same job's
-Saturday build graded, and exits 0 before its lease when that build reached a verdict, red or green, that graded something
-(`hack/validated_capabilities_release.py`); with no Saturday build it grades the newest GA. A
-Rerun pressed on Sunday follows the same rule and may exit 0 having graded nothing.
+Saturday build graded, and exits 0 before its lease when that build reached a verdict, red or green, that graded something,
+ran to its end, and is the job's latest build before it (`hack/validated_capabilities_release.py`); a Rerun since makes it
+grade, and with no Saturday build it grades the newest GA. A Rerun pressed on Sunday follows the same rule and may exit 0
+having graded nothing.
 
 When the note fires, read the build in Deck first. The reds that are the lane's own: a rung 1 to 3
 verdict (a forbidden write, a check that never ran, inconsistent liveness) on a validated-capabilities case,

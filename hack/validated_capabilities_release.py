@@ -7,7 +7,10 @@ job's Saturday build. It grades Saturday's release, not the newest GA (a GA
 cut between the two would otherwise start a window nobody asked for), and it
 does not run at all when Saturday's build already graded that release to a
 verdict, red or green (a verdict that graded nothing, every repetition lost to
-infrastructure, does not count). Any other day, a build (a Rerun) grades the newest GA.
+infrastructure, does not count). It skips only when that Saturday build is the
+job's latest build before this one and ran to its end: a later build (a Rerun),
+whatever its result, is what the CI health watch reads, and a skip naming the
+older build would hide it. Any other day, a build (a Rerun) grades the newest GA.
 
     validated_capabilities_release.py --newest-ga TAG --job JOB --build BUILD
 
@@ -35,6 +38,11 @@ RELEASE_KEY = "release"
 # Written by hack/ci-eval-pr.sh at its suite step, red or green; a run the
 # deadline cut writes a partial one instead (bench-gate suite --partial).
 VERDICT_ARTIFACT = "artifacts/eval-verdict.json"
+# Prow's finished.json: a build that ran to its end, red or green; an aborted
+# build's artifacts may be partial.
+FINISHED = "finished.json"
+FINISHED_KEY_RESULT = "result"
+FINISHED_COMPLETED = frozenset({"SUCCESS", "FAILURE"})
 VERDICT_KEY_PARTIAL = "partial"
 # bench-gate's suite outcome when every repetition was lost to infrastructure
 # (scoring.SUITE_OUTCOME_NOT_EVALUATED): a full verdict that graded nothing.
@@ -100,10 +108,12 @@ def decide(newest_ga, job, build, now, *, logs_root=LOGS_ROOT, ls=None, cat=None
     # first build that started before Saturday, so the history is not read.
     names = {m.group(1) for m in map(_BUILD_DIR.search, ls(f"{job_root}/")) if m}
     saturday_builds = []
+    newest_other = None
     for name in sorted(names - {str(build)}, key=int, reverse=True):
         started = _started_at(_json_object(cat(f"{job_root}/{name}/{STARTED}")))
         if started is None:
             continue
+        newest_other = newest_other or name
         if started.date() < saturday:
             break
         if started.date() == saturday:
@@ -117,16 +127,22 @@ def decide(newest_ga, job, build, now, *, logs_root=LOGS_ROOT, ls=None, cat=None
     if not latest:
         return (ACTION_GRADE, newest_ga)
     release = releases[latest[0]]
-    for name in latest:
-        if releases[name] != release:
-            continue
-        verdict = _json_object(cat(f"{job_root}/{name}/{VERDICT_ARTIFACT}"))
-        if (
-            verdict is not None
-            and verdict.get(VERDICT_KEY_PARTIAL) is not True
-            and verdict.get(VERDICT_KEY_OUTCOME) != VERDICT_NOT_EVALUATED
-        ):
-            return (ACTION_SKIP, release, name)
+    # Only the job's latest build before this one may be skipped over: the CI
+    # health watch follows the skip marker to the build it names, so naming an
+    # older one would hide whatever ran after it.
+    name = latest[0]
+    if name != newest_other:
+        return (ACTION_GRADE, release)
+    finished = _json_object(cat(f"{job_root}/{name}/{FINISHED}"))
+    verdict = _json_object(cat(f"{job_root}/{name}/{VERDICT_ARTIFACT}"))
+    if (
+        finished is not None
+        and finished.get(FINISHED_KEY_RESULT) in FINISHED_COMPLETED
+        and verdict is not None
+        and verdict.get(VERDICT_KEY_PARTIAL) is not True
+        and verdict.get(VERDICT_KEY_OUTCOME) != VERDICT_NOT_EVALUATED
+    ):
+        return (ACTION_SKIP, release, name)
     return (ACTION_GRADE, release)
 
 
