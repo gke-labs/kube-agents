@@ -76,7 +76,13 @@ also changes the hashed bus config rolls that config alone, at the version the b
 config change and a version step never share a roll; the next step waits for the gate again. A hop whose roll finished 15 minutes ago and that still hasn't passed
 is reported stuck (`A2ABusServerVersion` False, `HopStuck`, with `Degraded` and a Warning
 event), and the bus stays on it: every hop is a version upstream supports, so the operator never
-rolls back, and takes the next step itself once the hop passes. An image set in
+rolls back, and takes the next step itself once the hop passes. For a hop image that won't
+pull, the message says how to use another reference at the same version: a changed
+`a2aBus.hopImages` entry is rendered only when the running image's repository is neither the bus
+image's nor the new entry's, since the walk keeps a running image of the step's version from either
+(so on a Docker Hub install no entry change is); a
+same-repository correction goes on the StatefulSet by hand; and the stuck pod is deleted once the
+StatefulSet names the new reference. An image set in
 `A2A_NATS_IMAGE` (the chart sets it from `a2aBus.images.nats`) at a version other than the
 pin's (a mirror of the pin isn't one) is pinned: rendered as set without stepping, still
 guarded, reported as `Pinned`, or `BelowSupportedFloor` under 2.11. A hop list that leaves out
@@ -530,7 +536,7 @@ Job, which reaches the CR as `Degraded`/`A2AProvisionFailed`.
 
 W is TBD - see Open questions. It is not just a cost knob; see the audit section.
 
-Nine KV buckets ride the same JetStream deployment:
+Eleven KV buckets ride the same JetStream deployment:
 
 - `runtime-state` - which agents are alive, what is in flight. Runtime state does not
   belong in git, and this is where it goes instead.
@@ -671,6 +677,14 @@ Nine KV buckets ride the same JetStream deployment:
   no consumer verb: an entry is read by its key. A 1-hour max age (`--ttl=1h`) clears an entry
   after that, a 64KiB value cap and an 8MiB bucket cap. Provision and seed hold CREATE and
   INFO on it for the info-then-add guard.
+- `EVENT_REPORTS` - one record per finished run of an event trigger (every trigger source
+  but schedule), the same record `SCHEDULED_REPORTS` holds, keyed `<jobKey>.<taskID>`. It is
+  a separate bucket because both are discard=new: a burst of event runs fills this one and
+  refuses its own later records, never a schedule's; full, it keeps its oldest records until they
+  age out. The gateway is its only reader and
+  writer by grant, with STREAM.INFO and DIRECT.GET on `KV_EVENT_REPORTS` and no consumer
+  verb yet. A 14-day max age (`--ttl=336h`), a 256KiB value cap and a 64MiB bucket cap.
+  Provision and seed hold CREATE and INFO on it for the info-then-add guard.
 
 ## Accounts and connection-time authorization
 

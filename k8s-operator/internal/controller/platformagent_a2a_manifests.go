@@ -138,7 +138,10 @@ const (
 	// change awaiting the confirm of the person who asked, the gateway's
 	// alone.
 	a2aScheduleProposalsBucket = "SCHEDULE_PROPOSALS"
-	a2aKVStreamPrefix          = "KV_"
+	// a2aEventReportsBucket is lib.EventReportsBucket: an event trigger's
+	// finished runs, written by the gateway alone.
+	a2aEventReportsBucket = "EVENT_REPORTS"
+	a2aKVStreamPrefix     = "KV_"
 
 	// a2aProfileSubmitStream holds the profiles' submissions, every subject
 	// under a2aProfileSubmitPrefix (lib.ProfileSubmitStream and
@@ -2411,6 +2414,7 @@ var a2aProvisionedStreams = []string{
 	"KV_runtime-state", "KV_session-state", "KV_cap", "KV_feedback", "KV_people",
 	"KV_PROFILE_LEASES", "PROFILE_SUBMITS", "DISPATCH_STOPS", "KV_SCHEDULED_REPORTS",
 	"KV_SCHEDULE_THREADS", "KV_NOTIFY_THREADS", "KV_SCHEDULE_PROPOSALS",
+	"KV_EVENT_REPORTS",
 }
 
 // a2aSeedJetStreamGrants is seed's publish allow-list for the JetStream API,
@@ -2705,6 +2709,11 @@ func a2aAgentJetStreamGrants() []string {
 //     $KV.SCHEDULE_PROPOSALS.>. No consumer verb: an entry is read by its
 //     key, and the bucket's max age clears old ones.
 //
+//   - KV_EVENT_REPORTS, an event trigger's finished runs
+//     (a2a/gateway/event_reports.go): the same two verbs, STREAM.INFO to
+//     bind it and DIRECT.GET for the read-back of a create that met an
+//     existing key. Its creates are publishes on $KV.EVENT_REPORTS.>.
+//
 // Reads go through DIRECT.GET and not STREAM.MSG.GET because every stream the
 // provision script creates has allow_direct set: the script says
 // --allow-direct on each `stream add`, and a KV bucket always has it. nats.go
@@ -2791,6 +2800,7 @@ func a2aGatewayJetStreamGrants() []string {
 	kvScheduleThreads := a2aKVStreamPrefix + a2aScheduleThreadsBucket
 	kvNotifyThreads := a2aKVStreamPrefix + a2aNotifyThreadsBucket
 	kvScheduleProposals := a2aKVStreamPrefix + a2aScheduleProposalsBucket
+	kvEventReports := a2aKVStreamPrefix + a2aEventReportsBucket
 	return []string{
 		"$JS.API.STREAM.INFO." + a2aTasksStream,
 		"$JS.API.CONSUMER.CREATE." + a2aTasksStream + ".>",
@@ -2819,6 +2829,8 @@ func a2aGatewayJetStreamGrants() []string {
 		"$JS.API.DIRECT.GET." + kvNotifyThreads + ".>",
 		"$JS.API.STREAM.INFO." + kvScheduleProposals,
 		"$JS.API.DIRECT.GET." + kvScheduleProposals + ".>",
+		"$JS.API.STREAM.INFO." + kvEventReports,
+		"$JS.API.DIRECT.GET." + kvEventReports + ".>",
 	}
 }
 
@@ -4674,6 +4686,16 @@ $NATS kv info NOTIFY_THREADS >/dev/null 2>&1 || $NATS kv add NOTIFY_THREADS --hi
 # entry holds the whole proposed schedule: a value is capped at 64KiB, and
 # 8MiB holds over a hundred at that cap.
 $NATS kv info SCHEDULE_PROPOSALS >/dev/null 2>&1 || $NATS kv add SCHEDULE_PROPOSALS --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=8388608 --max-value-size=65536 --ttl=1h
+
+# EVENT_REPORTS: one record per finished run of an event trigger (every
+# trigger source but schedule), the same record SCHEDULED_REPORTS holds
+# (a2a/gateway/event_reports.go). Written only by the gateway. Its own bucket
+# because both are discard=new: a burst of event runs fills this one and
+# refuses its later records, never a schedule's, whose record goes before
+# its post. History 1; a 14-day max age, a value capped at 256KiB like
+# SCHEDULED_REPORTS' for a cut report's JSON escaping, and 64MiB, about
+# 2,500 full-size records.
+$NATS kv info EVENT_REPORTS >/dev/null 2>&1 || $NATS kv add EVENT_REPORTS --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=67108864 --max-value-size=262144 --ttl=336h
 
 # PROFILE_SUBMITS: new tasks for AgentProfiles, one subject per task
 # (a2a.submit.<profile>.<tier>.<kind>.<task>), published by the gateway and
