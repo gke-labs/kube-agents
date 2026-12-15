@@ -557,7 +557,8 @@ func parseResourcePath(path string) (parsedRoute, bool) {
 			objectName:     tail[1],
 		}, true
 	case tailNamespacedListParts:
-		if tail[0] != pathSegmentNamespaces {
+		// An empty namespace segment is no namespace, not every namespace.
+		if tail[0] != pathSegmentNamespaces || tail[1] == "" {
 			return parsedRoute{}, false
 		}
 		return parsedRoute{
@@ -567,7 +568,8 @@ func parseResourcePath(path string) (parsedRoute, bool) {
 			resourceName:   tail[2],
 		}, true
 	case tailNamespacedGetParts:
-		if tail[0] != pathSegmentNamespaces {
+		// An empty namespace segment is no namespace, not every namespace.
+		if tail[0] != pathSegmentNamespaces || tail[1] == "" {
 			return parsedRoute{}, false
 		}
 		return parsedRoute{

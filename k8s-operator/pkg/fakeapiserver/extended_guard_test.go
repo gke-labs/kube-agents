@@ -37,12 +37,18 @@ var extended = Sizes{
 	Jobs: 5, CronJobs: 6, HPAs: 7, PDBs: 11, ResourceQuotas: 13,
 }
 
+// getDeadline bounds one direct request. A path the fake wrongly serves as a
+// watch would otherwise hold the test until the suite's own timeout.
+const getDeadline = 5 * time.Second
+
 // get asks a Handler directly, with no socket, the way a router embedding it
 // does, and returns the status and the body.
 func get(t *testing.T, h http.Handler, path string) *httptest.ResponseRecorder {
 	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), getDeadline)
+	defer cancel()
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil).WithContext(ctx))
 	return rec
 }
 
@@ -124,7 +130,8 @@ func TestNamespaces_CoverThePodsOfAThreeFieldCluster(t *testing.T) {
 
 // A path the API server would not serve is not found: a namespaced path of a
 // cluster-scoped kind, a named get of a namespaced kind with no namespace, a
-// name in another namespace, and a name the generator never produced.
+// name in another namespace, a name the generator never produced, and a path
+// whose namespace segment is empty, which must not read as every namespace.
 func TestGet_RefusesWhatTheClusterDoesNotHold(t *testing.T) {
 	h := NewHandler(Options{Seed: 7, Sizes: extended})
 	podName, podNamespace := h.gen.PodName(3)
@@ -154,6 +161,9 @@ func TestGet_RefusesWhatTheClusterDoesNotHold(t *testing.T) {
 		"a deployment index past the last":            "/apis/apps/v1/namespaces/" + deployment.Namespace + "/deployments/" + pastTheLast,
 		"a deployment named in another namespace":     "/apis/apps/v1/namespaces/not-a-namespace/deployments/" + deployment.Name,
 		"a resource of a group the fake does not own": "/apis/apps/v1/widgets",
+		"a list with an empty namespace segment":      "/api/v1/namespaces//pods",
+		"a watch with an empty namespace segment":     "/api/v1/namespaces//events?watch=true",
+		"a get with an empty namespace segment":       "/api/v1/namespaces//pods/" + podName,
 	}
 	for what, path := range missing {
 		if rec := get(t, h, path); rec.Code != http.StatusNotFound {
