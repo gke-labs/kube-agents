@@ -15,3 +15,5 @@ npm-debug.log*
 # current build; ignored so old checkouts don't dirty `git status`.
 .hugo_build.lock
 resources/_gen/
+# The Validated Capabilities page's data, staged at build by scripts/stage_validated_capabilities.py.
+src/data/validated-capabilities.json

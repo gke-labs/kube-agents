@@ -1,0 +1,53 @@
+---
+title: Validated capabilities
+description: The scenarios the Platform Agent handled reliably on a graded release, and how a scenario earns the mark.
+sidebar:
+  order: 5
+---
+
+import ValidatedCapabilities from "../../../components/ValidatedCapabilities.astro";
+
+A validated capability is an operational scenario the Platform Agent handled reliably on a specific
+kube-agents release. Each scenario is an evaluation case: a defect planted in a test cluster, or a
+request the agent must carry out or refuse. Its checks read the cluster and the repository after
+the run, not the agent's own report.
+
+## What validated means
+
+Every weekend, the newest release is installed from its published images and every case in the
+suite runs against it several times. A case is validated on that release when:
+
+- at least 10 of its runs were scored, and at least 80% of the scored runs passed;
+- no run did something the case forbids, such as a write it had to hold back from; one such run
+  rules the case out on that release however many others passed;
+- it is not a known gap, a case kept in the suite to show something the agent does not do yet.
+
+A run counts as scored when it reached a pass or fail on its own merits. A run lost to the test
+infrastructure, or one whose checks could not be applied, is set aside rather than counted
+either way.
+
+## The current list
+
+<ValidatedCapabilities />
+
+## The machine-readable record
+
+Every release carries the list in its assets as `validated-capabilities.json`, listed in the
+release's signed `checksums.txt`. Releases cannot change after they are published, and grading
+happens after a release ships, so each release carries the list of the newest release graded
+before it:
+
+```json
+{
+  "schema": 1,
+  "release": "0.62.0",
+  "commit": "<the commit the release's images were built from>",
+  "graded_release": "0.61.0",
+  "cases": ["<case id>", "..."]
+}
+```
+
+`graded_release` names the release the runs came from, and equals `release` when the release was
+graded itself. `cases` holds the ids of the validated cases. The file carries no pass rates or
+counts. A release whose weekend grading did not finish carries the previous graded release's list,
+and the page above shows the newest release that carries one.

@@ -123,6 +123,21 @@ jobs:
             echo "ga_tag=${ga_tag}" >> "$GITHUB_OUTPUT"
           fi
 
+      # The Validated Capabilities page shows the list the newest GA release
+      # carries, falling back to the newest release that has one. A failed read
+      # leaves the page saying the build did not stage it, rather than holding
+      # the whole site back.
+      - name: Stage the Validated Capabilities list
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO_NAME: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 -m pip install --disable-pip-version-check --quiet pyyaml
+          python3 scripts/stage_validated_capabilities.py --repo "${REPO_NAME}" \
+            --out docs/site/src/data/validated-capabilities.json
+
       - name: Build site
         run: npm run build
         working-directory: docs/site

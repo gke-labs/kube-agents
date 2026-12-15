@@ -1,0 +1,35 @@
+---
+// The Validated Capabilities list, from the data file scripts/stage_validated_capabilities.py
+// stages at build (docs-deploy.yml). A build without the staging step, such as a local
+// preview, has no file and says so.
+const staged = import.meta.glob('../data/validated-capabilities.json', { eager: true, import: 'default' });
+const data = Object.values(staged)[0] as
+  | { found: boolean; carried_by?: string; graded_release?: string; cases?: { id: string; name: string }[] }
+  | undefined;
+const releaseUrl = (tag: string) => `https://github.com/gke-labs/kube-agents/releases/tag/${tag}`;
+---
+
+{!data && <p>This build of the site did not stage the list. The published site shows it.</p>}
+{data && !data.found && <p>No release carries a validated capabilities list yet.</p>}
+{data && data.found && (
+  <>
+    <p>
+      From the list release <a href={releaseUrl(data.carried_by!)}>{data.carried_by}</a> carries,
+      graded on release <a href={releaseUrl(data.graded_release!)}>{data.graded_release}</a>.
+    </p>
+    {data.cases!.length === 0 ? (
+      <p>No case met the bar on that release.</p>
+    ) : (
+      <table>
+        <thead>
+          <tr><th>Capability</th><th>Case</th></tr>
+        </thead>
+        <tbody>
+          {data.cases!.map((c) => (
+            <tr><td>{c.name}</td><td><code>{c.id}</code></td></tr>
+          ))}
+        </tbody>
+      </table>
+    )}
+  </>
+)}
