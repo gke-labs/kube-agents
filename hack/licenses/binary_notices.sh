@@ -24,8 +24,11 @@
 # With --source it also writes <out-dir>/source/<name>-<version>.zip: the zip
 # file of the program's Go module, which is the source the binary was compiled
 # from, and stops unless the sum Go computes of it is the one the binary has
-# for the module. The README names the file, and for a module on github.com
-# the address of the tag of that version. The zip file stays one file, so the
+# for the module. <name> is the last part of the module path that is not a
+# major version (yq for github.com/mikefarah/yq/v4). The script stops for a
+# program whose own module the build replaced: the zip file would be of the
+# module that was not compiled. The README names the file, and for a module on
+# github.com at a version that is a tag the address of that tag. The zip file stays one file, so the
 # source of the program is in the image and no go.mod of it is.
 #
 # With --build-module it also copies <archive> to
@@ -84,6 +87,14 @@ BUILD_MODULE_GO_SUM=go.sum
 TAG_HOST=github.com
 TAG_PATH_PARTS=3
 TAG_ADDRESS_PART=/tree/
+# A version that names no tag: a pseudo-version, which ends with the time and
+# the start of the hash of a commit, and a version with build metadata
+# (+incompatible).
+PSEUDO_VERSION='[.-][0-9]{14}-[0-9a-f]{12}$'
+VERSION_METADATA='+'
+# The last part of a module path of a major version of 2 or more, which is
+# not part of the name of the program.
+MAJOR_VERSION_PART='s|/v[0-9][0-9]*$||'
 # What `go mod download -json` prints for a module: the file of its zip, and its sum.
 DOWNLOAD_ZIP='s/^[[:space:]]*"Zip": "\([^"]*\)".*$/\1/p'
 DOWNLOAD_SUM='s/^[[:space:]]*"Sum": "\([^"]*\)".*$/\1/p'
@@ -155,6 +166,10 @@ awk -F '\t' -v module="$INFO_MODULE" -v dependency="$INFO_DEPENDENCY" -v replace
   $2 == replacement { new_path = $3; new_version = $4; new_sum = $5 }
   END { flush() }' "$tmp/$INFO_FILE" > "$tmp/$MODULES_FILE"
 [ -s "$tmp/$MODULES_FILE" ] || fail "the build information names no module"
+IFS="$tab" read -r module module_version module_sum module_replacement _ < "$tmp/$MODULES_FILE"
+if [ -n "$with_source" ] && [ "$module_replacement" != "$NO_FIELD" ]; then
+  fail "the build replaced $module, the module of the program, by $module_replacement: $SOURCE_OPTION saves the source of a module that is not replaced"
+fi
 
 module_dir=$tmp/$MODULE_DIR
 mkdir "$module_dir"
@@ -189,7 +204,6 @@ while IFS="$tab" read -r path version _; do
   [ -d "$out/$THIRD_PARTY_DIR/$path" ] || fail "no license was saved for $path@$version"
 done < "$tmp/$MODULES_FILE"
 
-IFS="$tab" read -r module module_version module_sum _ < "$tmp/$MODULES_FILE"
 source_file=""
 if [ -n "$with_source" ]; then
   # The zip file as Go has it after the checks above: go.sum has the binary's
@@ -199,7 +213,7 @@ if [ -n "$with_source" ]; then
   zip_sum=$(sed -n "$DOWNLOAD_SUM" "$tmp/$DOWNLOAD_FILE")
   if [ -z "$zip" ] || [ ! -s "$zip" ]; then fail "Go names no zip file for $module@$module_version"; fi
   [ "$zip_sum" = "$module_sum" ] || fail "the zip file of $module@$module_version has the sum '$zip_sum', and the binary has $module_sum"
-  source_file=$SOURCE_DIR/$(basename "$module")-$module_version.zip
+  source_file=$SOURCE_DIR/$(basename "$(printf '%s\n' "$module" | sed "$MAJOR_VERSION_PART")")-$module_version.zip
   mkdir -p "$out/$SOURCE_DIR"
   cp "$zip" "$out/$source_file"
 fi
@@ -229,7 +243,12 @@ if [ -n "$build_module" ]; then
   cp "$build_module" "$out/$build_module_file"
 fi
 tag_address=""
-case $module in
+# No address for a version that is not a tag: it would name no page.
+not_a_tag=$(printf '%s\n' "$module_version" | LC_ALL=C grep -E "$PSEUDO_VERSION") || not_a_tag=""
+case $module_version in *"$VERSION_METADATA"*) not_a_tag=$module_version ;; esac
+tagged_module=$module
+[ -z "$not_a_tag" ] || tagged_module=""
+case $tagged_module in
   "$TAG_HOST"/*) [ "$(printf '%s\n' "$module" | awk -F / '{ print NF }')" -ne "$TAG_PATH_PARTS" ] || tag_address=https://$module$TAG_ADDRESS_PART$module_version ;;
 esac
 {

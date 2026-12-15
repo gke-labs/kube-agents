@@ -84,6 +84,9 @@ NOT_LINKED = "example.org/notlinked v0.1.0"
 #: A program whose module path names a repository on github.com, and the address of the tag of its version.
 HOSTED_PROGRAM = "github.com/example/program"
 HOSTED_TAG = f"https://{HOSTED_PROGRAM}/tree/{PROGRAM_VERSION}"
+# A module path of a major version, and versions that name no tag.
+MAJOR_PROGRAM = f"{PROGRAM}/v4"
+NOT_TAGS = ("v0.0.0-20260102030405-0123456789ab", "v1.2.4-0.20260102030405-0123456789ab", f"{PROGRAM_VERSION}+incompatible")
 USAGE = "binary_notices.sh [--source [--build-module <archive>]] <binary> <out-dir>"
 ALLOWED_SPDX = "Apache-2.0"
 SOURCE_CONDITION_SPDX = "MPL-2.0"
@@ -245,13 +248,15 @@ class ToolBinaryNoticesTest(unittest.TestCase):
         subprocess.run(["tar", "-czf", str(archive), "-C", str(directory), *files], check=True)
         return archive
 
-    def _host_the_program(self) -> None:
-        """The same fixture for a program whose module is HOSTED_PROGRAM."""
+    def _host_the_program(self, module: str = HOSTED_PROGRAM, version: str = PROGRAM_VERSION) -> None:
+        """The same fixture for a program whose module is `module` at `version`."""
         for tree in (self.sources, self.fixture / "saved"):
-            (tree / HOSTED_PROGRAM).parent.mkdir(parents=True)
-            (tree / PROGRAM).rename(tree / HOSTED_PROGRAM)
+            moved = tree / "moved"
+            (tree / PROGRAM).rename(moved)
+            (tree / module).parent.mkdir(parents=True, exist_ok=True)
+            moved.rename(tree / module)
         for name in ("buildinfo", "listed", "versions", "packages", "report", "download"):
-            (self.fixture / name).write_text((self.fixture / name).read_text().replace(PROGRAM, HOSTED_PROGRAM))
+            (self.fixture / name).write_text((self.fixture / name).read_text().replace(PROGRAM, module).replace(PROGRAM_VERSION, version))
 
     def _calls(self) -> list[str]:
         return (self.fixture / "go-licenses.log").read_text().splitlines()
@@ -450,6 +455,33 @@ class ToolBinaryNoticesTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertNotIn(HOSTED_TAG, (self.out / "README").read_text())
 
+    def test_a_version_that_is_not_a_tag_gets_no_address(self) -> None:
+        for number, version in enumerate(NOT_TAGS):
+            with self.subTest(version):
+                self.setUp()
+                self._host_the_program(version=version)
+                self.out = self.base / f"out-{number}"
+                proc = self._run("--source")
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                readme = (self.out / "README").read_text()
+                self.assertIn(f"the Go module {HOSTED_PROGRAM} at {version} ", readme)
+                self.assertNotIn("The tag of that version", readme)
+
+    def test_the_zip_file_of_a_major_version_has_the_name_of_the_program(self) -> None:
+        self._host_the_program(module=MAJOR_PROGRAM)
+        proc = self._run("--source")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual([path.name for path in (self.out / "source").iterdir()], [pathlib.PurePosixPath(SOURCE_FILE).name])
+        self.assertIn(f"{SOURCE_FILE}: the source code of {MAJOR_PROGRAM} at", (self.out / "README").read_text())
+
+    def test_a_replaced_module_of_the_program_stops_the_save_of_its_source(self) -> None:
+        info = (self.fixture / "buildinfo").read_text()
+        own = f"\tmod\t{PROGRAM}\t{PROGRAM_VERSION}\t{_sum(PROGRAM)}\n"
+        self.assertIn(own, info)
+        (self.fixture / "buildinfo").write_text(info.replace(own, f"\tmod\t{PROGRAM}\t{PROGRAM_VERSION}\n\t=>\t{REPLACEMENT}\t{REPLACEMENT_VERSION}\t{_sum(REPLACEMENT)}\n"))
+        self._assert_stops(f"the build replaced {PROGRAM}, the module of the program, by {REPLACEMENT}", "--source")
+        self.assertFalse((self.out / "source").exists())
+
     def test_the_build_module_option_saves_the_go_mod_and_go_sum_of_the_build(self) -> None:
         archive = self._build_module()
         proc = self._run("--source", BUILD_MODULE_OPTION, str(archive))
@@ -482,6 +514,13 @@ class ToolBinaryNoticesTest(unittest.TestCase):
         self._assert_stops("has no go.sum", "--source", BUILD_MODULE_OPTION, str(self._build_module(files=("go.mod",))))
         self._assert_stops("has more than go.mod and go.sum", "--source", BUILD_MODULE_OPTION, str(self._build_module(files=("go.mod", "go.sum", "main.go"))))
         self._assert_stops("is not a tar file with gzip", "--source", BUILD_MODULE_OPTION, str(self.binary))
+        # Two members, and one is a link: the names and the count are right, and the link is no regular file.
+        directory = self._build_module().parent
+        (directory / "go.sum").unlink()
+        (directory / "go.sum").symlink_to("go.mod")
+        linked = directory / "linked.tar.gz"
+        subprocess.run(["tar", "-czf", str(linked), "-C", str(directory), "go.mod", "go.sum"], check=True)
+        self._assert_stops("has a member that is not a regular file", "--source", BUILD_MODULE_OPTION, str(linked))
         self._assert_stops("no such archive of the build's module", "--source", BUILD_MODULE_OPTION, str(self.base / "absent.tar.gz"))
 
     def test_without_the_option_no_source_is_saved(self) -> None:

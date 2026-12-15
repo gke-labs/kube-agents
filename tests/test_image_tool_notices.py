@@ -47,6 +47,8 @@ ROOT_AND_PARENTS = frozenset({LICENSES_ROOT, *(str(parent) for parent in pathlib
 COMMAND_END = re.compile(r"&&|\|\||[;|&]")
 #: What follows a command whose failure fails the RUN: `&&`, or the end of the RUN. After `||` or `;` the RUN goes on.
 THEN_OR_END = re.compile(r"\s*(?:&&|$)")
+#: An end of a command that is not `&&`: `||`, `;`, `|`, or `&`.
+NOT_THEN = re.compile(r"\|\||;|\||(?<!&)&(?!&)")
 #: A chmod option that makes it recursive: `--recursive`, or an `R` in a cluster of short options (`-R`, `-Rf`, `-fR`). No mode has an `R`.
 RECURSIVE_OPTION = re.compile(r"--recursive|-[A-Za-z]*R[A-Za-z]*")
 #: The actions of `find` that run a command for each file found.
@@ -211,10 +213,10 @@ def stops_the_run(run: str, command: str) -> bool:
     return bool(ends) and all(THEN_OR_END.match(run, end) for end in ends)
 
 
-def whole_root_chmods(text: str) -> list[str]:
-    """Each command that changes modes under the whole notices root: a recursive chmod, or a `find … -exec chmod`, of the root or a directory above it."""
+def tree_chmods(lines: list[str]) -> list[tuple[str, list[str]]]:
+    """Each command of these instructions that changes the modes of whole trees, with those trees: a recursive chmod, or a `find … -exec chmod`."""
     found = []
-    for instruction in instructions(text):
+    for instruction in lines:
         for command in COMMAND_END.split(instruction):
             words = command.split()
             programs = [pathlib.PurePosixPath(word).name for word in words]
@@ -229,9 +231,14 @@ def whole_root_chmods(text: str) -> list[str]:
             else:
                 operands = [word for word in words[at + 1 :] if not word.startswith("-")]
                 recursive = any(RECURSIVE_OPTION.fullmatch(word) for word in words[at + 1 :])
-            if recursive and any((operand.strip("\"'").rstrip("/") or "/") in ROOT_AND_PARENTS for operand in operands):
-                found.append(command.strip())
+            if recursive:
+                found.append((command.strip(), [operand.strip("\"'").rstrip("/") or "/" for operand in operands]))
     return found
+
+
+def whole_root_chmods(text: str) -> list[str]:
+    """Each command that changes modes under the whole notices root: a recursive chmod, or a `find … -exec chmod`, of the root or a directory above it."""
+    return [command for command, trees in tree_chmods(instructions(text)) if ROOT_AND_PARENTS.intersection(trees)]
 
 
 def kubernetes_tar_faults(text: str) -> list[str]:
@@ -296,14 +303,19 @@ def agent_commands(image: list[str]) -> list[str]:
     """The commands of the one RUN of the image that runs as the agent, when that RUN is one quoted command and no more.
 
     Text after the closing quote (`|| true`, `; true`) is outside the command, and the build then passes when the
-    command fails: such a RUN has no commands here."""
+    command fails: such a RUN has no commands here. The same holds for a `||`, a `;`, a `|` or a `&` inside the
+    quotes, other than in the loop AGENT_READS."""
     runs = [line for line in image if line.startswith(AS_AGENT)]
     if len(runs) != 1:
         return []
     rest = runs[0][len(AS_AGENT) :]
     if not rest.endswith(QUOTE) or QUOTE in rest[: -len(QUOTE)]:
         return []
-    return rest[: -len(QUOTE)].split(" && ")
+    command = rest[: -len(QUOTE)]
+    # Outside the one loop this file names, each command ends with `&&`: after `||` or `;` a failure before it passes.
+    if NOT_THEN.search(command.replace(AGENT_READS, "")):
+        return []
+    return command.split(" && ")
 
 
 def source_faults(text: str, tool: str) -> list[str]:
@@ -375,11 +387,10 @@ def module_notices_faults(text: str, tool: str, module: str) -> list[str]:
     if tool in TOOLS_WITH_SOURCE:
         wrong += source_faults(text, tool)
     # A recursive chmod of a tool's directory in a later layer holds each of its files a second time.
-    for line in after:
-        for command in COMMAND_END.split(line):
-            words = command.split()
-            if "chmod" in words and any(RECURSIVE_OPTION.fullmatch(word) for word in words) and any(word.startswith(f"{LICENSES_ROOT}/{tool}") for word in words):
-                wrong.append(f"a later layer changes the modes of the notices of {tool}: {command.strip()}")
+    tool_root = pathlib.PurePosixPath(LICENSES_ROOT, tool)
+    for command, trees in tree_chmods(after):
+        if any(pathlib.PurePosixPath(tree) == tool_root or tool_root in pathlib.PurePosixPath(tree).parents for tree in trees):
+            wrong.append(f"a later layer changes the modes of the notices of {tool}: {command}")
     return wrong
 
 
@@ -477,6 +488,10 @@ class ImageToolNoticesTest(unittest.TestCase):
                     "no proof of the README": text.replace(f"test -s {LICENSES_ROOT}/{tool}/README", "true"),
                     "a script that the stage does not take": text.replace("hack/licenses/binary_notices.sh ", ""),
                     "a later chmod of the directory": text + f"RUN chmod -R go=rX {LICENSES_ROOT}/{tool}\n",
+                    "a later chmod of a directory below it": text + f"RUN chmod -R go=rX {LICENSES_ROOT}/{tool}/third_party\n",
+                    "a later chmod of the directory in quotes": text + f'RUN chmod -R go=rX "{LICENSES_ROOT}/{tool}"\n',
+                    "a later chmod of the directory by the path of chmod": text + f"RUN /bin/chmod -R go=rX {LICENSES_ROOT}/{tool}\n",
+                    "a later chmod of each file that find names": text + f"RUN find {LICENSES_ROOT}/{tool} -type f -exec chmod 0644 {{}} +\n",
                     "a network in the collection": text.replace(f"RUN {NO_NETWORK} \\\n    --mount=type=bind,from={tool}-builder", f"RUN --mount=type=bind,from={tool}-builder"),
                     "a toolchain that Go may download": text.replace(f"AS {NOTICES_STAGE}\n{NOTICES_TOOLCHAIN_PIN}\n", f"AS {NOTICES_STAGE}\n"),
                     "directories that only root enters": text.replace(f" && \\\n    {OPEN_DIRS}\n", "\n"),
@@ -540,6 +555,9 @@ class ImageToolNoticesTest(unittest.TestCase):
                     "no read of a nested directory as the agent": text.replace(f" && {AGENT_SOURCE_READS[tool][0]}", ""),
                     "a directory of the source that the agent may write": text.replace(f" && {no_write}{QUOTE}", QUOTE),
                     "reads as root": text.replace(AS_AGENT, "RUN sh -c '"),
+                    "reads whose failure passes after a later command inside the quotes": text.replace(no_write + QUOTE, no_write + " && echo later || true" + QUOTE),
+                    "reads whose failure passes after a list inside the quotes": text.replace(no_write + QUOTE, no_write + " && echo later ; true" + QUOTE),
+                    "reads with a later command that is the start of a pipe": text.replace(no_write + QUOTE, no_write + " && echo later | cat" + QUOTE),
                     "reads whose failure passes after the quote": text.replace(no_write + QUOTE, no_write + QUOTE + " || true"),
                     "reads whose failure passes after a second command": text.replace(no_write + QUOTE, no_write + QUOTE + "; sh -c 'true'"),
                     "reads outside the quoted command": text.replace(f" && {zip_read}", f"{QUOTE} && sh -c {QUOTE}{zip_read}"),
