@@ -142,6 +142,48 @@ func a2aBusHopImage(hop a2aBusServerVersion, live, target string, hops []a2aBusH
 	return own
 }
 
+// a2aBusHopEntry is the hop table's image for hop, below target; "" for the
+// operator's own version or one the table doesn't list.
+func a2aBusHopEntry(hop, target a2aBusServerVersion, hops []a2aBusHop) string {
+	if hop == target {
+		return ""
+	}
+	for _, h := range hops {
+		if h.Version == hop {
+			return h.Image
+		}
+	}
+	return ""
+}
+
+// a2aBusImageNeverStarted reports whether at least one bus pod names image
+// for its server container and none of them has started it
+// (a2aBusContainerStarted). Pods that can't be listed count as started.
+func (r *PlatformAgentReconciler) a2aBusImageNeverStarted(ctx context.Context, agent *agentv1alpha1.PlatformAgent, image string) bool {
+	pods := &corev1.PodList{}
+	if err := r.podReader().List(ctx, pods, client.InNamespace(agent.Namespace), client.MatchingLabels{"app": a2aNATSName(agent)}); err != nil {
+		return false
+	}
+	n := 0
+	for i := range pods.Items {
+		p := &pods.Items[i]
+		named := false
+		for _, c := range p.Spec.Containers {
+			if c.Name == a2aNATSServerContainer && c.Image == image {
+				named = true
+			}
+		}
+		if !named {
+			continue
+		}
+		if a2aBusContainerStarted(p) {
+			return false
+		}
+		n++
+	}
+	return n > 0
+}
+
 // a2aBusWalkStep is what the walk renders this reconcile.
 type a2aBusWalkStep struct {
 	decision a2aBusImageDecision
@@ -161,10 +203,26 @@ const a2aBusRecordAhead = "RecordNotRunning"
 // and never while a bus migration holds provisioning. The next step's
 // version is recorded before it is rendered, as the guard does. At target
 // the gate is read until it holds, and the walk is done.
+// While A2A_NATS_HOP_IMAGES is ignored, the condition says so and why.
 func (r *PlatformAgentReconciler) walkA2ABus(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet, start a2aBusServerVersion, seeded *a2aBusVersionRecord, target a2aBusServerVersion, want, live string, configRolls bool, srv a2aBusServers) a2aBusWalkStep {
-	hops := a2aBusHops()
+	hops, ignored := a2aBusHopsRead()
+	step := r.walkA2ABusOn(ctx, agent, sts, start, seeded, target, want, live, configRolls, srv, hops)
+	if ignored != nil && (step.version.reason == a2aBusVersionReasonStepping || step.version.reason == a2aBusVersionReasonHopStuck) {
+		step.version.message += " " + a2aBusHopsIgnoredNote(ignored)
+	}
+	return step
+}
+
+func (r *PlatformAgentReconciler) walkA2ABusOn(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet, start a2aBusServerVersion, seeded *a2aBusVersionRecord, target a2aBusServerVersion, want, live string, configRolls bool, srv a2aBusServers, hops []a2aBusHop) a2aBusWalkStep {
 	hop := start
 	keep := a2aBusHopImage(hop, live, want, hops)
+	// A step's image that no server has started is replaced by the step's
+	// entry when that differs (a corrected tag or digest, or a mirror):
+	// nothing runs it, so there's no running server to respell. The
+	// operator's own image, the last step, is left to the guard.
+	if own := a2aBusHopEntry(hop, target, hops); live != "" && keep == live && own != "" && own != live && r.a2aBusImageNeverStarted(ctx, agent, live) {
+		keep = own
+	}
 	next, more := nextA2ABusStep(hop, target, want, hops)
 	progress := r.busWalkProgressOf(agent, hop)
 	now := a2aBusWalkNow()
@@ -257,7 +315,7 @@ func (r *PlatformAgentReconciler) walkA2ABus(ctx context.Context, agent *agentv1
 		stay.version = a2aBusVersionState{
 			status: metav1.ConditionFalse,
 			reason: a2aBusVersionReasonHopStuck,
-			message: fmt.Sprintf("The A2A bus is stepping its NATS server to %s, one version at a time, and its step to %s hasn't had every server current for %s or more after its roll: %s. Check that the %s image pulled on every bus pod (a mirrored install needs every hop image), and that the bus has a quorum of running, current servers. The operator keeps the bus on that step, a version upstream supports, and takes the next by itself once they are; a pod that never pulled its image retries on its own once the image is there. To use another reference instead, at the same version, check the image the bus StatefulSet names: the operator keeps a running image of the step's version from its own repository or the step's, so a changed entry in a2aBus.hopImages (%s) is rendered only when the running image's repository is neither the bus image's (a2aBus.images.nats) nor the new entry's, which never holds where the running hop shares the bus image's repository (a Docker Hub install, say); a tag or digest corrected in the same repository is set on the StatefulSet's nats container by hand, and kept. A list naming another version is ignored, and the operator's own hops are used. Once the StatefulSet names the new reference, delete the pod stuck on the old one, which an OrderedReady StatefulSet doesn't replace while it was never Ready: it comes back on the new reference unless a partition above its ordinal is set. That isn't the %s fix-up for a pinned image that never pulled: the step's version stays the same, so it needs no partition step and no image set back.",
+			message: fmt.Sprintf("The A2A bus is stepping its NATS server to %s, one version at a time, and its step to %s hasn't had every server current for %s or more after its roll: %s. Check that the %s image pulled on every bus pod (a mirrored install needs every hop image), and that the bus has a quorum of running, current servers. The operator keeps the bus on that step, a version upstream supports, and takes the next by itself once they are; a pod that never pulled its image retries on its own once the image is there. To use another reference instead, change the step's entry in a2aBus.hopImages (%s) to an image of the same version: the operator renders it while no server has started the image the step renders. Once the StatefulSet names it, delete the pod stuck on the old image, which an OrderedReady StatefulSet doesn't replace while it was never Ready: it comes back on the new reference unless a partition above its ordinal is set. If a server has started on the old image, the operator keeps it; a tag or digest corrected in the same repository then goes on the StatefulSet's nats container by hand. That isn't the %s fix-up for a pinned image that never pulled: the step's version stays the same, so it needs no partition step and no image set back.",
 				target, hop, a2aBusWalkStuckAfter, gate.Failed, hop, a2aNATSHopImagesEnvVar, a2aBusImageHeldConditionType),
 		}
 		return stay
