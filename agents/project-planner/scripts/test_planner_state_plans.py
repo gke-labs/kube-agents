@@ -383,7 +383,7 @@ class WhatTheCloneHolds(PlanCase):
         self.assertFalse(marker.exists())
 
     def test_a_plan_that_wont_load_is_skipped_and_logged(self):
-        for bad in (plan_text().replace("date: '2026-12-01'", "date: 2026-13-45"),
+        for bad in (plan_text().replace("title: Roll the liveness fix to prod", "title: 'unterminated"),
                     plan_text().replace("title: Roll the liveness fix to prod", "title: " + "[" * 20000)):
             with self.subTest(bad=bad[:60]), tempfile.TemporaryDirectory() as tmp:
                 self.repo = Repo(Path(tmp))

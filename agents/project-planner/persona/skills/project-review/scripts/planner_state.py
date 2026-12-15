@@ -554,7 +554,8 @@ def _plain(value: Any) -> str:
 def _whole_number_in(value: Any, lo: int, hi: int) -> bool:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return False
-    return float(value).is_integer() and lo <= value <= hi
+    # The range first: float() of an int past about 1.8e308 raises.
+    return lo <= value <= hi and float(value).is_integer()
 
 
 def plan_problems(meta: dict) -> list[str]:
@@ -629,6 +630,12 @@ def _no_alias_loader():
                 raise yaml.composer.ComposerError(None, None, "an alias is refused here", self.peek_event().start_mark)
             return super().compose_node(parent, index)
 
+    # A timestamp reads as the string written, as the curator's string fields
+    # and the validator's loader (decision_memory._TextTimestampLoader) read it.
+    NoAliasLoader.yaml_implicit_resolvers = {
+        ch: [(tag, rx) for tag, rx in resolvers if tag != "tag:yaml.org,2002:timestamp"]
+        for ch, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+    }
     return NoAliasLoader
 
 
