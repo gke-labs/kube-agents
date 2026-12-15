@@ -723,7 +723,9 @@ A click on a choice arrives like any message in the conversation: a new turn onc
 has ended, a steer while it runs, under the steering rules above (so on the fixed route,
 which refuses steers, a click on a mid-task `notice` gets the refusal). The one exception is a
 click whose reply is a fixed option reply (below): it is never a steer, and with a task running
-the gateway refuses it and runs no turn (`spec-chatops-gateway.md`, "Proactive posts"). (The Hermes bridge emits
+the gateway refuses it and runs no turn (`spec-chatops-gateway.md`, "Proactive posts"). The gateway
+also refuses such a click, and runs no turn, where the turn would run on a session pod and the
+gateway holds no report for the clicked message (the same section). (The Hermes bridge emits
 no `input-required` today, so choices live on `result` and `notice` for now.)
 
 ### The object
@@ -1025,7 +1027,7 @@ credential (`requester` and `interactive`, no target, permit, trigger or schedul
 the session-signing seed it alone mounts (`A2A_SESSION_SIGNING_SEED_FILE`, read afresh on every
 mint so a rotated key is used at the next turn). It names the turn's task, the `chat` profile, the
 requester's tier when it is minted (at submission, or at the pod's ask below), and the session pod and the UID the API server gives it at that
-moment. It expires at the turn's deadline (`A2A_TASK_DEADLINE_SECONDS`) plus the verifiers' clock
+moment. The tier is the turn's own author's (`tierOf`): the claim the credential broker and kube-proxy will select the tier's ServiceAccount from once tiers have their own identities (#9489). With that switch on (`A2A_TIER_IDENTITY=true`), a session thread runs at one tier, as a profile task's does: a turn by a person at a different tier from the thread's other authors is refused before it is minted, with the profile rule's notice (#9519). A reused session pod keeps its earlier turns' working state, so it takes a turn only at the tier its incarnation is stamped with. A turn at any other tier, or on an incarnation with no stamp, starts a fresh pod. So does a turn without a session turn credential on a tier's pod, or a tier's turn on a pod such a turn used. A wake keeps its parent turn's stamp (#9693). It expires at the turn's deadline (`A2A_TASK_DEADLINE_SECONDS`) plus the verifiers' clock
 skew, capped at the credential lifetime ceiling (`A2A_TASK_CREDENTIAL_MAX_LIFETIME`, which the
 operator renders on the gateway beside the seed). It goes only on a person's own turn: no role
 (never a child or a wake), no `via`, not below a scheduled run, from a door a person speaks through
@@ -1187,7 +1189,12 @@ bucket outlives a gateway restart
 (`taskId` absent; `spec-chatops-gateway.md`, "Proactive posts"). A click on a choice button that
 opens a turn in a chat thread carries the report kept as the message the click was made on, or no
 part, whatever the thread's newest is, on either route; the gateway reads its memory alone for a
-click, since a stored report names no message. The hermes-bridge (the platform route, the install's default) frames
+click, since a stored report names no message. With no report kept as that message, a click whose
+text is a fixed option reply opens a turn on the platform route alone: the turn carries no part, and
+the bridge looks the report up; with none stored for the thread the turn carries the fixed option
+reply alone. On the session route the gateway opens no turn for that click and says so in the thread
+(`spec-chatops-gateway.md`, "Proactive posts"): it opens the turn of an option click there only
+when it finds the report of the clicked message kept as the click arrives. The hermes-bridge (the platform route, the install's default) frames
 the text as it frames a report it looked up, untrusted and ahead of the words, and skips the lookup
 (`a2a/docs/hermes-bridge.md`); the a2a-worker (the session route) frames it the same way
 (`lib.FrameReport`) on the task's opening prompt. `text` is at most 64 KiB
@@ -1254,7 +1261,9 @@ declares its one next step on a last line of its own, `[next: <label>]`, carries
 step as its only choice, `next` and not `primary`, and leaves the line out of `headline`, `detail`
 and `fold`, by `slack_moments.next_step`'s rule; a step that rule refuses for its length or a
 bracket (`slack_moments.refused_step`, a scrubbed `[redacted]` in it, say), or that the gateway
-would read as a command, is no choice; one refused for its length or a bracket closes the
+would read as a command, or that reads as a fixed option reply (above), is no choice, and an
+option whose label reads as either keeps the options as text; a step refused for its length or a
+bracket, or because it reads as a fixed option reply, closes the
 layout's rest (the `detail`, or the `fold` past its cap) in words as `Next step: <label>`, unless
 it holds a link or a mention or the answer offers options, and a command word is never said, so
 the text invites no command its button was refused to prevent; the line is plumbing, so the text fallback

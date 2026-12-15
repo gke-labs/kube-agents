@@ -23,7 +23,9 @@ import the Go package. So this is a second implementation of
   * Where this is stricter it says so: base64url must be canonical, the header
     must carry exactly ``typ`` and ``alg``, and a JSON ``null`` is refused where
     Go would read the zero value (a null target included). Each of those is a
-    fixture with ``go_ok`` and ``proxy_ok`` apart.
+    fixture with ``go_ok`` and ``proxy_ok`` apart. A trusted key is an Ed25519
+    cluster key only, where Go (nkeys v0.5) also takes an ML-DSA cluster key; a
+    test on each side holds that.
 
 The credential authenticates nothing by itself. The broker binds it to the pod
 the API server attested by TokenReview (pod name and UID) and to that pod's
@@ -380,9 +382,10 @@ def _crc16_xmodem(data: bytes) -> int:
 def decode_cluster_public_key(public: str) -> bytes:
     """The 32-byte Ed25519 key a task-signing public key (C...) encodes.
 
-    taskcred.ValidPublicKey (nkeys.IsValidPublicClusterKey), plus a length
-    check nkeys leaves to its caller: exactly 56 base32 characters, so exactly
-    the 35 bytes of prefix, key and checksum.
+    Stricter than taskcred.ValidPublicKey (nkeys.IsValidPublicClusterKey),
+    which since nkeys v0.5 also accepts an ML-DSA cluster key: exactly 56 base32
+    characters, so exactly the 35 bytes of prefix, key and checksum of an
+    Ed25519 key.
     """
     if not isinstance(public, str) or len(public) != NKEY_PUBLIC_LENGTH or not _BASE32.match(public):
         raise TaskCredentialError("not a task-signing public key: wrong length or alphabet")

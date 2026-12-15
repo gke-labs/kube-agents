@@ -2688,9 +2688,10 @@ func a2aAgentJetStreamGrants() []string {
 //   - KV_SCHEDULED_REPORTS, a schedule trigger's finished runs
 //     (a2a/gateway/scheduled_reports.go): STREAM.INFO to bind it and
 //     DIRECT.GET for the run's record, read back before each write so a
-//     redelivered terminal never posts twice. No consumer verb: the gateway
-//     lists no keys. Create and Update are publishes on
-//     $KV.SCHEDULED_REPORTS.>.
+//     redelivered terminal never posts twice; and the watcher's
+//     CONSUMER.CREATE and CONSUMER.DELETE for the console's #scheduled read
+//     (a2a/gateway/console_reports.go), which lists the keys by their
+//     headers. Create and Update are publishes on $KV.SCHEDULED_REPORTS.>.
 //
 //   - KV_SCHEDULE_THREADS, each schedule's home-channel thread for a UTC
 //     day (a2a/gateway/schedule_threads.go): the same two verbs, STREAM.INFO
@@ -2712,7 +2713,9 @@ func a2aAgentJetStreamGrants() []string {
 //   - KV_EVENT_REPORTS, an event trigger's finished runs
 //     (a2a/gateway/event_reports.go): the same two verbs, STREAM.INFO to
 //     bind it and DIRECT.GET for the read-back of a create that met an
-//     existing key. Its creates are publishes on $KV.EVENT_REPORTS.>.
+//     existing key and the console's page, and the watcher's
+//     CONSUMER.CREATE and CONSUMER.DELETE for the console's #alerts read.
+//     Its creates are publishes on $KV.EVENT_REPORTS.>.
 //
 // Reads go through DIRECT.GET and not STREAM.MSG.GET because every stream the
 // provision script creates has allow_direct set: the script says
@@ -2823,6 +2826,8 @@ func a2aGatewayJetStreamGrants() []string {
 		"$JS.API.CONSUMER.DELETE." + kvPeople + ".*",
 		"$JS.API.STREAM.INFO." + kvScheduledReports,
 		"$JS.API.DIRECT.GET." + kvScheduledReports + ".>",
+		"$JS.API.CONSUMER.CREATE." + kvScheduledReports + ".>",
+		"$JS.API.CONSUMER.DELETE." + kvScheduledReports + ".*",
 		"$JS.API.STREAM.INFO." + kvScheduleThreads,
 		"$JS.API.DIRECT.GET." + kvScheduleThreads + ".>",
 		"$JS.API.STREAM.INFO." + kvNotifyThreads,
@@ -2831,6 +2836,8 @@ func a2aGatewayJetStreamGrants() []string {
 		"$JS.API.DIRECT.GET." + kvScheduleProposals + ".>",
 		"$JS.API.STREAM.INFO." + kvEventReports,
 		"$JS.API.DIRECT.GET." + kvEventReports + ".>",
+		"$JS.API.CONSUMER.CREATE." + kvEventReports + ".>",
+		"$JS.API.CONSUMER.DELETE." + kvEventReports + ".*",
 	}
 }
 
@@ -4101,6 +4108,13 @@ func buildA2ANATSNetworkPolicy(agent *agentv1alpha1.PlatformAgent) *networkingv1
 						labelPartOf:       a2aPartOf,
 						a2aComponentLabel: busMigrationComponent,
 					}}},
+					// The cap bucket's age raise Job
+					// (platformagent_a2a_cap_raise.go), which authenticates
+					// as its run's identity.
+					{PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{
+						labelPartOf:       a2aPartOf,
+						a2aComponentLabel: capRaiseComponent,
+					}}},
 					// Seed tooling: hand-applied, not a render, but a
 					// legitimate bus client whose re-run must refuse at auth
 					// if anything, not hang at the dial.
@@ -4585,9 +4599,9 @@ if [ "${#` + a2aCapBucketMaxAgeEnv + `}" -gt 9 ] || [ "${` + a2aCapBucketMaxAgeE
   exit 1
 fi
 $NATS kv info cap           >/dev/null 2>&1 || $NATS kv add cap --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=268435456 --ttl="${` + a2aCapBucketMaxAgeEnv + `}s"
-# An existing cap bucket keeps the age it was created with: this principal
-# cannot edit a stream (no STREAM.UPDATE; see the provision identity). One
-# created before #8910 has none; #8958 sets it.
+# This Job leaves an existing cap bucket's age as it is: this principal cannot
+# edit a stream (no STREAM.UPDATE; see the provision identity). The operator
+# raises an existing bucket's age to the bound with a one-shot Job.
 #
 # The limits that make the bucket what it is are held on every run: the deny
 # on deletes, discard=new, its one subject, one value per key, and a byte
@@ -8294,6 +8308,9 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 	}...)
 	env = append(env, chatEnv...)
 	env = append(env, injectEnv...)
+	// The per-tier identity switch, only while it is active
+	// (platformagent_tier_identity.go).
+	env = append(env, tierIdentityEnv(agent)...)
 	env = append(env, clusterViewEnv...)
 	env = append(env, a2aTargetAllowlistEnv(agent)...)
 	env = append(env, a2aTierMembershipEnv(agent)...)
@@ -8955,7 +8972,11 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	if err := r.applyA2AProfileNames(ctx, agent, gateProfiles, gateErr); err != nil {
 		return state, err
 	}
-	authMaps, authMapVersion, err := buildA2AAuthMapConfigMapsHeld(agent, profiles, dispatchable, draining)
+	// The cap bucket's raise principal, while its run is open
+	// (platformagent_a2a_cap_raise.go), from the run record the operator
+	// writes, not from the PlatformAgent.
+	capRaise := r.capRaiseIdentities(ctx, agent, a2aKVCompactClock())
+	authMaps, authMapVersion, err := buildA2AAuthMapConfigMapsHeld(agent, profiles, dispatchable, draining, capRaise)
 	if err != nil {
 		return state, fmt.Errorf("failed to render the A2A identity map: %w", err)
 	}
@@ -9495,6 +9516,12 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	// once, and the next hour's goes ahead. Best effort: it returns no error.
 	if a2aKVCompactWanted(agent, state.done) {
 		state.kvCompactRequeue = r.reconcileA2ASessionStateCompact(ctx, agent, a2aKVCompactClock())
+	}
+	// The cap bucket's age raise (platformagent_a2a_cap_raise.go): drives a
+	// run the bus poll opened, and removes what a closed one left. Gated as
+	// the compact is. Best effort: it returns no error.
+	if d := r.reconcileA2ACapRaise(ctx, agent, a2aKVCompactClock(), a2aKVCompactWanted(agent, state.done)); d > 0 && (state.kvCompactRequeue <= 0 || d < state.kvCompactRequeue) {
+		state.kvCompactRequeue = d
 	}
 
 	// Identity before workload: the gateway pod must not start before the

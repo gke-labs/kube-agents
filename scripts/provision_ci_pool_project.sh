@@ -605,7 +605,9 @@ done
 # The set kube-agents-evals holds, kept as measured rather than trimmed. No
 # Artifact Registry role: AR_REPO and CACHE_IMAGE reach hack/ci-deploy.sh's
 # `gcloud builds submit` as substitutions, so Cloud Build does the push and the
-# GKE nodes do the pull. This account touches the registry at no point.
+# GKE nodes do the pull. This account never writes to the registry; the nightly
+# runner reads one tag's digest through roles/viewer before it records
+# (hack/replay-proxy/prerecord_check.py).
 # monitoring.alertPolicyEditor: the monitoring-alert-policy-read case's fixture
 # stack plants one alert policy per lease and deletes it on teardown; no other
 # role here carries alertPolicies.create.
@@ -1016,13 +1018,12 @@ if [ "${SKIP_HOST_CLUSTER}" != "true" ]; then
     # lease's helm upgrade to decide, and pinning it true here would be
     # overwritten by the next one anyway. This line turns the ingress on for a
     # project this script onboards; it repairs no project already registered,
-    # because verify_ci_pool_project.py does not check the ingress and section
-    # 8 of docs/ci-pool-projects.md forbids re-running this script on one. The registered
-    # projects were repaired out of band rather than by this line, and section
-    # 3 of that page carries the reading, the two mechanisms that did it, and
-    # the projects still without it. A project this line never reached fails a
-    # drift case as broken rather than reporting the gap, and with no verifier
-    # check there is nothing between leases that would say so.
+    # because section 8 of docs/ci-pool-projects.md forbids re-running this
+    # script on one. The registered projects were repaired out of band rather
+    # than by this line, and section 3 of that page carries the reading and the
+    # two mechanisms that did it. verify_ci_pool_project.py's drift_audit_ingress
+    # check, in the hourly pool-state scan, is what reports a project this line
+    # never reached, or one that lost a piece since.
     #
     # drift_pubsub_topic_publishers is the pool's one departure from what an
     # install provisions, and it is confined to the pool for the reason the

@@ -3223,7 +3223,9 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 	// Two halves. The name half takes the reserved volume name. The source
 	// half takes any user volume that would deliver the same credential under
 	// another name -- a serviceAccountToken projection for the bus audience,
-	// or any of the Secrets the bus renders credentials into -- and every
+	// or a Secret with the name of one that the operator writes for its own
+	// workloads (the bus credentials, the inference gateway's caller keys) --
+	// and every
 	// mount naming it, because a mount
 	// with no volume is a Deployment the API server refuses. Neither half is a
 	// boundary against a hostile sidecar: KSA tokens are pod-scoped and the
@@ -3242,8 +3244,8 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 	droppedSources := a2aBusCredentialVolumeNames(agent)
 	initContainers = stripContainerMountsNamed(initContainers, droppedSources)
 	sidecars = stripContainerMountsNamed(sidecars, droppedSources)
-	sidecarVolumes = a2aStripBusCredentialSources(sidecarVolumes, agent.Name)
-	extraVolumes = a2aStripBusCredentialSources(extraVolumes, agent.Name)
+	sidecarVolumes = a2aStripBusCredentialSources(sidecarVolumes)
+	extraVolumes = a2aStripBusCredentialSources(extraVolumes)
 
 	// The rest of the pod's operator volume names, and the mounts of its
 	// credential volumes the CR's containers may not hold (#8853): a CR volume
@@ -5426,6 +5428,9 @@ kubectl config set-context "$KUBE_CONTEXT_NAME" --namespace="$KUBE_DEFAULT_NAMES
 		}
 		envVars = mergeCredentialProxyEnv(envVars, custom)
 	}
+	// The per-tier identity switch, only while it is active
+	// (platformagent_tier_identity.go).
+	envVars = append(envVars, tierIdentityEnv(agent)...)
 	return envVars
 }
 
@@ -5505,6 +5510,16 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		// the a2a-chat role. Rendered only while a relay is armed, so reserved
 		// by name.
 		credentialProxyA2AChatCallersEnvVar,
+		// The per-tier identity switch: one that could set it would turn tier
+		// identity on before TierIdentityReady, or off once it is active.
+		// Rendered only while active, so reserved by name.
+		tierIdentityEnvVar,
+		// The probe's cluster list and the control credential's path: one
+		// that could set them would point the probe, or the bearer check,
+		// at a file of its choosing. Rendered only while the switch is set,
+		// so reserved by name.
+		tierIdentityScopeFileEnvVar,
+		credentialProxyControlFileEnv,
 		// The Teams inbound receiver's audience and callers: one that could
 		// set them would choose who may post onto the Teams queue.
 		credentialProxyTeamsInboundAudienceEnvVar,
@@ -5716,6 +5731,10 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 	// The audit-report store's names (auditReportStoreEnvNames) and broker
 	// active-standby control env vars.
 	for _, name := range auditReportStoreEnvNames {
+		reserved[name] = struct{}{}
+	}
+	// The findings listener's names (findingsListenerEnvNames).
+	for _, name := range findingsListenerEnvNames {
 		reserved[name] = struct{}{}
 	}
 	reserved[credentialProxyPlannerProfileEnv] = struct{}{}

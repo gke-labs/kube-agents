@@ -735,7 +735,12 @@ func buildCredentialProxyContainerForPlugins(agent *agentv1alpha1.PlatformAgent,
 	envVars = append(envVars, projectPlannerEnv(agent, credentialProxyPlannerProfileEnv)...)
 	if credentialProxyActiveStandby(agent) {
 		envVars = append(envVars, credentialProxyControlEnv(agent)...)
+	} else if tierIdentitySetting(agent) != "" {
+		// The control credential alone, without standby: the operator reads
+		// the broker's tier-identity results behind it.
+		envVars = append(envVars, corev1.EnvVar{Name: credentialProxyControlFileEnv, Value: credentialProxyControlFilePath()})
 	}
+	envVars = append(envVars, tierIdentityScopeEnv(agent)...)
 	volumeMounts := buildCredentialProxyVolumeMounts(agent)
 	securityContext := &corev1.SecurityContext{
 		AllowPrivilegeEscalation: ptr.To(false), ReadOnlyRootFilesystem: ptr.To(true), Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
@@ -861,9 +866,10 @@ func buildCredentialProxyVolumeMounts(agent *agentv1alpha1.PlatformAgent) []core
 	// The token for the audit-report store and nothing else
 	// (auditReportStoreBrokerVolumes); AUDIT_REPORT_STORE_TOKEN_FILE names it.
 	mounts = append(mounts, auditReportStoreBrokerMounts(agent)...)
-	if credentialProxyActiveStandby(agent) {
+	if credentialProxyControlMounted(agent) {
 		mounts = append(mounts, credentialProxyControlMountSpec())
 	}
+	mounts = append(mounts, tierIdentityScopeMounts(agent)...)
 	_, tiersMount, _ := a2aTiersVolumeAndMount(agent)
 	mounts = append(mounts, tiersMount)
 	mounts = append(mounts, outboundCABrokerMounts(agent)...)
@@ -1097,9 +1103,10 @@ func buildCredentialProxyRuntimeVolumes(agent *agentv1alpha1.PlatformAgent) []co
 	volumes = append(volumes, outboundCABrokerVolumes(agent)...)
 	// The token the broker presents to the audit-report store.
 	volumes = append(volumes, auditReportStoreBrokerVolumes(agent)...)
-	if credentialProxyActiveStandby(agent) {
+	if credentialProxyControlMounted(agent) {
 		volumes = append(volumes, credentialProxyControlVolumeSpec(agent))
 	}
+	volumes = append(volumes, tierIdentityScopeVolumes(agent)...)
 	// The install's tier table (#6091): the operator's rendered, non-secret
 	// tiers ConfigMap, mounted read-only.
 	tiersVolume, _, _ := a2aTiersVolumeAndMount(agent)

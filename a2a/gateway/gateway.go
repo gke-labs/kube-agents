@@ -1675,7 +1675,9 @@ func (g *Gateway) handleInbound(msg InboundMessage) {
 
 	backend, principal, ok := g.verifySender(msg)
 	// A verified click on an incident option runs no turn when it finds a
-	// task running (routeTurn refuses it) or when the session cap refuses
+	// task running (routeTurn refuses it), when its turn would run on a
+	// session pod with no report kept for the clicked message (routeTurn
+	// refuses that too), or when the session cap refuses
 	// its turn, and then the adapter must hear that it does not go on, as
 	// for a dropped one, so the clicked message is not rewritten as answered
 	// and keeps its buttons. Only routeTurn knows, under the session lock
@@ -2154,12 +2156,27 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	answersFresh := msg.Intent == "" && rec.FreshPrompt != nil && rec.SessionRouted &&
 		(active == nil || active.Detached) && freshAnswer(msg.Text) != 0
 	dropPress := msg.GatewayPressOn != "" && !answersFresh
-	refusedClick := !dropPress && isOptionClick(msg) && !g.leftCapLine(rec.Key, msg) &&
+	// An option click whose turn would run on a session pod with no report
+	// kept for the clicked message is refused as well (unreportedOptionClick):
+	// no turn runs, nothing is queued, and the clicked message keeps its
+	// buttons. It is decided ahead of the running-task refusal, whose "click
+	// the option again" such a click cannot follow, and ahead of the session
+	// cap, so the click takes no slot and no place in the line.
+	unreportedClick := !dropPress && !g.leftCapLine(rec.Key, msg) && g.unreportedOptionClick(rec, msg)
+	refusedClick := !dropPress && !unreportedClick && isOptionClick(msg) && !g.leftCapLine(rec.Key, msg) &&
 		((active != nil && !active.Detached) || (msg.capRetry == 0 && g.parkedAtCap(rec.Key)))
-	parked := !dropPress && !refusedClick && g.routeParked(rec, msg, backend, stopping)
+	parked := !dropPress && !unreportedClick && !refusedClick && g.routeParked(rec, msg, backend, stopping)
 	switch {
 	case dropPress:
 		g.log.Info("dropping a press on a gateway prompt it can't answer", "conversation", msg.Conversation, "backend", backend)
+	case unreportedClick:
+		g.log.Info("option click refused: no report is kept for its message on the session route", "conversation", msg.Conversation)
+		// A retry from the session cap's line has its queued notice, which
+		// carries the refusal (capRetryDone): one line for the click, not
+		// two.
+		if !g.noteUnreportedRetry(rec.Key, msg) {
+			g.post(rec.Key, noticeTurnNotStarted+noticeOptionClickNoReport)
+		}
 	case refusedClick:
 		g.log.Info("option click refused: it would join another turn", "conversation", msg.Conversation)
 		// A retry from the session cap's line lost its buttons when it was
@@ -2336,6 +2353,13 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 				return
 			}
 		}
+		// A session thread runs at one tier once tiers have their own
+		// identities (sessionTierRefusal). Each branch below that starts a
+		// session turn asks first, for the pod the turn will run on, before
+		// anything about the route moves, as a profile task's tier is
+		// checked above: a refused turn leaves an open "/new" prompt, a
+		// clicked option and the pod as they were.
+		gate := g.sessionTurnGateFor(rec, msg, backend)
 		if route != nil {
 			// Steers and a stop reach the task on its own .in, under the
 			// profile it resolved to; the next plain ask re-homes as after a
@@ -2354,8 +2378,9 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 			// leaves the record exactly as it was — on first contact that is
 			// the bare identity record the mint just Created (contextId,
 			// default route, no task): the early return skips the Put below,
-			// so nothing the refused turn did persists.
-			if g.refuseAtSessionCap(ctx, rec, rec.PodName != "") {
+			// so nothing the refused turn did persists. The tier check
+			// comes first: a delegate always gets a fresh pod.
+			if gate.refused(true) || g.refuseAtSessionCap(ctx, rec, rec.PodName != "") {
 				return
 			}
 			// A lingering previous incarnation is not this task's executor,
@@ -2385,7 +2410,7 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 			// live pod when it can take it, and to a fresh incarnation
 			// otherwise; nextIncarnation says when, and the fresh path
 			// holds the cap.
-			if !g.nextIncarnation(ctx, rec) {
+			if !g.nextIncarnation(ctx, rec, gate) {
 				return
 			}
 		} else {
@@ -2399,8 +2424,9 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 				// addressee - written literally it publishes the task to a
 				// subject no executor owns (the exact failure New()'s
 				// config guard describes). The upgrade spawns, so it pays
-				// the same cap toll as first contact.
-				if g.refuseAtSessionCap(ctx, rec, rec.PodName != "") {
+				// the same cap toll as first contact, after the tier check
+				// a fresh pod's turn meets.
+				if gate.refused(true) || g.refuseAtSessionCap(ctx, rec, rec.PodName != "") {
 					return
 				}
 				// A lingering pre-flip incarnation gets the Delegate
@@ -3544,11 +3570,46 @@ func (g *Gateway) sessionCommand(ctx context.Context, rec *SessionRecord, msg In
 		return true
 	}
 	msg = wordsAfter(msg, rest)
-	if !g.nextIncarnation(ctx, rec) {
+	if !g.nextIncarnation(ctx, rec, g.sessionTurnGateFor(rec, msg, backend)) {
 		return false
 	}
 	g.setAsideFresh(rec)
 	g.startTask(ctx, rec, msg, backend, principal, authority, nil)
+	return true
+}
+
+// sessionTurnGate is what a person's own session turn from one message is
+// checked against, by tier, before the route moves: whether it may reuse
+// the live pod (podFits) and whether it is refused (refused).
+type sessionTurnGate struct {
+	g         *Gateway
+	rec       *SessionRecord
+	requester TaskRequester
+}
+
+func (g *Gateway) sessionTurnGateFor(rec *SessionRecord, msg InboundMessage, backend string) *sessionTurnGate {
+	return &sessionTurnGate{g: g, rec: rec, requester: TaskRequester{Backend: backend, Subject: requesterSubject(g.ps, backend, msg.AuthorID)}}
+}
+
+// podFits is whether the turn may reuse the live pod at its tier
+// (sessionPodTierFits).
+func (s *sessionTurnGate) podFits() bool {
+	return s.g.sessionPodTierFits(s.rec, s.requester)
+}
+
+// refused is the tier check the turn meets before the route moves
+// (sessionTierRefusalAhead), given whether it is bound for a fresh pod:
+// true, with the refusal posted and logged, refuses the turn.
+func (s *sessionTurnGate) refused(fresh bool) bool {
+	if s.g.spawner == nil {
+		return false
+	}
+	notice := s.g.sessionTierRefusalAhead(s.rec, s.requester, fresh)
+	if notice == "" {
+		return false
+	}
+	s.g.log.Info("session turn refused: the thread's authors are at different tiers", "conversation", s.rec.Key, "freshPod", fresh)
+	s.g.post(s.rec.Key, noticeTurnNotStarted+notice)
 	return true
 }
 
@@ -4177,6 +4238,31 @@ func isOptionClick(msg InboundMessage) bool {
 	return msg.Click && chattext.IsOptionReply(msg.Text)
 }
 
+// unreportedOptionClick reports whether msg is an option click whose turn
+// would run on a session pod and carry no report: the conversation is on
+// the session-pod route, or the turn this message opens would move it there
+// (opensOnSessionRoute), and the gateway holds no report kept as the clicked
+// message (relayedReport, which reads memory alone for a click). Such a turn
+// would carry the fixed option reply alone, and a session pod has no lookup
+// for the report, so routeTurn refuses the click. On the platform route the
+// click goes on: the executor's own lookup reads the report stored for the
+// thread (a2a/docs/hermes-bridge.md).
+func (g *Gateway) unreportedOptionClick(rec *SessionRecord, msg InboundMessage) bool {
+	if !isOptionClick(msg) || !g.opensOnSessionRoute(rec) {
+		return false
+	}
+	_, _, kept := g.relayedReport(rec, msg.ReplyTo, true, msg.Clicked)
+	return !kept
+}
+
+// opensOnSessionRoute reports whether a plain turn that opens on rec runs on
+// a session pod: rec is on the session-pod route, or it is a fixed-route
+// record on an install whose default route is the session route, which
+// routeTurn moves there as it opens the turn (the pre-flip upgrade).
+func (g *Gateway) opensOnSessionRoute(rec *SessionRecord) bool {
+	return rec.SessionRouted || (g.spawner != nil && g.cfg.DefaultAddressee == RouteSession)
+}
+
 // optionClickVerdict is the word a VerifiedObserver is owed on a verified
 // option click, held back until the turn knows it: true once routeTurn is
 // about to start the click's own turn or the turn takes a place in the
@@ -4485,6 +4571,15 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		addressee = ts.Addressee
 	}
 	ownSession := rec.BusSession != "" && addressee == rec.BusSession
+	// A session thread runs at one tier once tiers have their own identities
+	// (sessionTierRefusal). routeTurn refuses a plain turn before the route
+	// moves; this holds every other way into a credentialed session turn to
+	// the same rule, before anything is minted or published.
+	if notice := g.sessionTierRefusal(rec, ts, ownSession); notice != "" {
+		g.log.Info("session turn refused: the thread's authors are at different tiers", "conversation", rec.Key)
+		g.post(rec.Key, noticeTurnNotStarted+notice)
+		return "", false
+	}
 	// correlationId is minted here and nowhere else — the originating user
 	// interaction (payload spec field rule). A turn opened on another
 	// turn's behalf carries that turn's instead.
@@ -4610,12 +4705,20 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// unreadable seed).
 	credentialed := false
 	var sessionCredential *SessionCredentialRef
-	if g.mintsSessionTurnCredential(ts, ownSession) && capability.IsInteractiveProfileTier(g.tierOf(ts.Requester)) {
+	if g.credentialsSessionTurn(ts, ownSession) {
 		credentialed = true
 		if part, cred, ok := g.sessionTurnCredential(ctx, rec, ts, taskID, addressee, time.Now()); ok {
 			extra = append(extra, part)
 			sessionCredential = &cred
 		}
+	}
+	// The pod now holds this turn's state: stamp the tier it ran at, or,
+	// with the switch off, clear the stamp (stampSessionTier), so the next
+	// person's turn reuses the pod only at the same tier (sessionPodTierFits).
+	// A wake continues the turn that delegated, at its tier, and keeps that
+	// turn's stamp (startWake carries it to a fresh incarnation).
+	if ownSession && (ts.Role != taskRoleWake || !g.cfg.TierIdentity) {
+		g.stampSessionTier(rec, ts.Requester, credentialed)
 	}
 	// A qualifying turn whose pod is started after its submission had no pod
 	// UID to bind (#7878). It carries the due marker instead, and its worker
