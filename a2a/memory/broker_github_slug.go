@@ -45,7 +45,7 @@ var (
 // It takes https:// and http:// urls on github.com, github.com/owner/name, and
 // a bare owner/name, each with an optional trailing .git or slash.
 func brokerGitHubSlug(raw string) string {
-	host, path, ok := brokerRepoRef(raw)
+	host, path, ok := brokerRepoRef(raw, false)
 	segments := strings.Split(path, "/")
 	if !ok || (host != "" && host != githubCanonicalHost) || len(segments) != githubRepoPathSegment {
 		return ""
@@ -63,7 +63,10 @@ func brokerGitHubSlug(raw string) string {
 // or http:// url with no userinfo, port, query or fragment, a schemeless path
 // whose first segment is a known host, or a bare path (host ""). Every
 // segment is one repo_ref._safe_segment takes. ok is false for anything else.
-func brokerRepoRef(raw string) (host, path string, ok bool) {
+// With port, a numeric port is dropped from the host, as urlsplit's hostname
+// drops it: the broker keys another forge's url that way, and the operator
+// seeds a forge on a non-default port with its port (gitspec.go RepoURL).
+func brokerRepoRef(raw string, port bool) (host, path string, ok bool) {
 	text := pythonStrip(raw)
 	// Non-ASCII anywhere is left out: Go's lower-casing folds some letters to
 	// ASCII ones (U+0130 to i) that Python's doesn't, which would turn a host
@@ -73,7 +76,7 @@ func brokerRepoRef(raw string) (host, path string, ok bool) {
 	}
 	if strings.Contains(text, "://") {
 		u, err := url.Parse(text)
-		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil || u.Port() != "" ||
+		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil || (u.Port() != "" && !port) ||
 			u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" || u.RawPath != "" {
 			return "", "", false
 		}
@@ -120,8 +123,8 @@ func brokerRepoRef(raw string) (host, path string, ok bool) {
 //     on an install whose GitHub host is github.com.
 //   - A github entry on the install's GitHub Enterprise host is keyed under that
 //     host, with an owner/name path whose owner isn't a spelling of github.com.
-//   - Any other type is keyed under the host its url states, with at least two
-//     path segments (a group alone is skipped).
+//   - Any other type is keyed under the host its url states, less any port,
+//     with at least two path segments (a group alone is skipped).
 //
 // Two entries the broker keys are left out, since no forge ever asks for
 // their key, so the planner can't read them: a type that is github in
@@ -147,14 +150,14 @@ func brokerRepoKey(repoType, rawURL, installHost string) string {
 		if installHost == githubCanonicalHost {
 			return ""
 		}
-		host, path, ok := brokerRepoRef(rawURL)
+		host, path, ok := brokerRepoRef(rawURL, false)
 		segments := strings.Split(path, "/")
 		if !ok || host != installHost || len(segments) != githubRepoPathSegment || githubHostSpellings[strings.ToLower(segments[0])] {
 			return ""
 		}
 		return githubRepoType + ":" + host + "/" + strings.ToLower(path)
 	}
-	host, path, ok := brokerRepoRef(rawURL)
+	host, path, ok := brokerRepoRef(rawURL, true)
 	if !ok || host == "" || githubHostSpellings[host] || len(strings.Split(path, "/")) < githubRepoPathSegment {
 		return ""
 	}
