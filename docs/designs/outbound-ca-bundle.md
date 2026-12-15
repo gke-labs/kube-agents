@@ -18,9 +18,7 @@ written; the bundle also requires `httpsProxy`, because a proxy for plain HTTP a
 nothing.
 
 The pods that trust it are the ones the proxy setting reaches: the credential broker, the A2A
-gateway, the Teams inbound receiver, LiteLLM, `kube-proxy` ([`kube-proxy`](#kube-proxy)) and, where the install has one, the GitHub token minter. The agent container gets nothing, as with the proxy variables. They trust it for every outside call, not for named hosts, because the proxy
-re-signs every host. The bundle is added to the public CAs, so a host on `noProxy` that shows a
-public certificate keeps working.
+gateway, the Teams inbound receiver, LiteLLM, `kube-proxy` ([`kube-proxy`](#kube-proxy)) and, where the install has one, the GitHub token minter. The agent container gets nothing, as with the proxy variables. Those pods trust it for outbound calls beside the public CAs, with one explicit exception on the credential broker: the broker's Google API relays (`GoogleApiRelay`, serving `/v1/gcp/`, `/v1/mcp/`, `/v1/watcher/gcp/`, `/v1/pubsub/gcp/`, and `/v1/k8s/` endpoint discovery) verify against the public roots only by default and ignore `SSL_CERT_FILE`, so a re-signing proxy must exempt `*.googleapis.com` (or the install's custom universe domain) unless the admin opts in with `spec.proxy.trustCABundleForCloudAPIRelay: true` (which exposes the relay's Google access token to the proxy). The bundle is added to the public CAs, so a host on `noProxy` that shows a public certificate keeps working.
 
 An install that sets no bundle renders the same objects as before.
 
@@ -43,11 +41,11 @@ It is wider than any trust the install grants today, so the setting is guarded:
 The pods take a CA in three different ways. Each line below was measured in the image named,
 against an HTTPS server signed by a test CA and against a public site.
 
-| Pod                         | Image                               | What works                                                                                        |
-| --------------------------- | ----------------------------------- | ------------------------------------------------------------------------------------------------- |
-| A2A gateway, Teams receiver | Go on `distroless/static`           | `SSL_CERT_DIR` naming the mounted directory: the test CA and the public site are both accepted    |
-| LiteLLM                     | the LiteLLM image at `v1.108.6`     | One file holding the image's bundle and the CA, named by `SSL_CERT_FILE` and `REQUESTS_CA_BUNDLE` |
-| Credential broker           | the repo's `credential-proxy` image | The same file, named by `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE` and git's `http.sslCAInfo`          |
+| Pod                         | Image                               | What works                                                                                                                                                                                                                                                                                                                     |
+| --------------------------- | ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| A2A gateway, Teams receiver | Go on `distroless/static`           | `SSL_CERT_DIR` naming the mounted directory: the test CA and the public site are both accepted                                                                                                                                                                                                                                 |
+| LiteLLM                     | the LiteLLM image at `v1.108.6`     | One file holding the image's bundle and the CA, named by `SSL_CERT_FILE` and `REQUESTS_CA_BUNDLE`                                                                                                                                                                                                                              |
+| Credential broker           | the repo's `credential-proxy` image | The same file, named by `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `HTTPLIB2_CA_CERTS`, `GRPC_DEFAULT_SSL_ROOTS_FILE_PATH`, `CREDENTIAL_PROXY_OUTBOUND_CA_BUNDLE` (git's `http.sslCAInfo`), and — only when `spec.proxy.trustCABundleForCloudAPIRelay: true` — `CREDENTIAL_PROXY_CLOUD_API_RELAY_CA_BUNDLE` (for `GoogleApiRelay`) |
 
 What the measurements ruled out:
 
@@ -68,14 +66,18 @@ read-only:
 
 - The file is not written by the main container, and not into a volume it can write. A brokered
   command can write the broker's scratch volumes, so a trust file there could be changed by one.
-- In the broker, child commands already inherit `SSL_CERT_FILE` and `REQUESTS_CA_BUNDLE` (the
-  executor's forwarded list); git gets `http.sslCAInfo` in the configuration layer the broker
-  forces on every git it runs, beside the per-forge entries.
-- The exec tier, the pods that run the brokered commands, is a copy of the broker's Deployment
-  with every Secret-backed volume dropped but two, kept by name. It keeps the proxy variables,
-  so it keeps this bundle's volume: the bundle holds public certificates, and a brokered command
-  sent through the proxy fails on the certificate without it. The other is the profile identity
-  map, which names ServiceAccounts.
+- In the broker, child commands already inherit `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`,
+  `HTTPLIB2_CA_CERTS` and `GRPC_DEFAULT_SSL_ROOTS_FILE_PATH` (the executor's forwarded list); git
+  gets `http.sslCAInfo` in the configuration layer the broker forces on every git it runs, beside
+  the per-forge entries. `GoogleApiRelay` ignores `SSL_CERT_FILE` and verifies against the system
+  public roots only unless the operator renders `CREDENTIAL_PROXY_CLOUD_API_RELAY_CA_BUNDLE`
+  (reserved in `SensitiveEnvVars` and `mergeCredentialProxyEnv`) from
+  `spec.proxy.trustCABundleForCloudAPIRelay: true`.
+- The exec tier, the pods that run the brokered commands and `/v1/gcp/`, is a copy of the broker's
+  Deployment with every Secret-backed volume dropped but two, kept by name. It keeps the proxy
+  variables, the bundle's volume, and (when opted in) `CREDENTIAL_PROXY_CLOUD_API_RELAY_CA_BUNDLE`:
+  the bundle holds public certificates, and a brokered command sent through the proxy fails on the
+  certificate without it. The other is the profile identity map, which names ServiceAccounts.
 - The gateway, the Teams receiver and `kube-proxy` take a volume and one variable. No file is
   built. `kube-proxy` is the same Go image family as the first row of the table; it was measured
   on an install, not in the table's run.
@@ -106,12 +108,13 @@ fleet control planes. It takes both `spec.proxy` and the bundle:
 
 ### A fleet cluster reached by IP address
 
-The bundle does not fix one case. `kube-proxy` and the broker's `kubectl` reach a fleet cluster's
-API server by its DNS endpoint or by an IP address. `kube-proxy` reaches the install's own
-cluster the same way when the agent names it by its `gke_` ID, so what follows holds for it too. By DNS endpoint, the server's certificate is
-checked against the system roots, which the bundle adds to. By IP address, it is checked against
-that cluster's own CA, so behind a proxy that re-signs HTTPS the call fails whatever the bundle
-holds.
+The bundle does not fix one case. `kube-proxy`, the broker's `kubectl`, and the broker's
+fleet-Kubernetes watcher relay (`/v1/k8s/`) reach a fleet cluster's API server by its DNS endpoint
+or by an IP address. `kube-proxy` reaches the install's own cluster the same way when the agent
+names it by its `gke_` ID, so what follows holds for it too. By DNS endpoint, the server's
+certificate is checked against the system roots, which the bundle adds to. By IP address, it is
+checked against that cluster's own CA, so behind a proxy that re-signs HTTPS the call fails
+whatever the bundle holds.
 
 To resolve it, the address is listed in `spec.proxy.noProxy`, so the call skips the proxy and
 sees the cluster's own certificate. This needs nothing outside the install, it is the setting the
