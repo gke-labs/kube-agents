@@ -125,8 +125,13 @@ UNSTORABLE_NO_ANSWER = "no_answer"
 # The response names a finish_reason other than `stop` or `tool_calls`
 # (replay_proxy.STORABLE_FINISH_REASONS): cut off at the token limit
 # (`length`), filtered (`content_filter`), a reply the model did not finish.
-# A response naming none is stored, served as `stop`.
+# A response that was not streamed naming none is stored, served as `stop`.
 UNSTORABLE_UNFINISHED = "unfinished_reply"
+# A stream that carried an error event (LiteLLM ends a stream it cannot finish
+# with one, after the deltas it had sent), and a stream that ended naming no
+# finish_reason: either way the model did not finish the answer.
+UNSTORABLE_STREAM_ERROR = "stream_error"
+UNSTORABLE_STREAM_UNFINISHED = "stream_without_finish_reason"
 UNSTORABLE_NO_MODEL_GROUP = "no_model_group_header"
 UNSTORABLE_OTHER_MODEL_GROUP = "answered_by_other_model_group"
 UNSTORABLE_FALLBACK = "fallback_attempted"

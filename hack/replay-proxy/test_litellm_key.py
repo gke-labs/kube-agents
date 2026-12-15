@@ -156,6 +156,14 @@ class MissTest(unittest.TestCase):
             with self.subTest(new=new):
                 self.assertMisses(files(edited(old, new)))
 
+    def test_each_router_setting(self):
+        """Fallbacks, timeout, retries and budget decide whether or where a call goes; still keyed."""
+        for old, new in (('["model-default-low"]', '["model-default-lower"]'), ("timeout: 600", "timeout: 30"),
+                         ("num_retries: 2", "num_retries: 5"), ("retry_after: 5", "retry_after: 9"),
+                         ("budget_limit: 10.0000", "budget_limit: 99.0000")):
+            with self.subTest(new=new):
+                self.assertMisses(files(edited(old, new)))
+
     def test_another_custom_auth_hook(self):
         self.assertMisses(files(CONFIG.replace("custom_auth: litellm_caller_auth.caller_auth",
                                                "custom_auth: my_auth.route_by_key")))
@@ -200,13 +208,12 @@ class MissTest(unittest.TestCase):
                 self.assertNotEqual(key(changed), key(again))
                 self.assertIn(name.replace("__", "."), classify(changed).unpinned)
 
-    def test_a_changed_trace_logger_keys_its_rule_file_and_the_redactor(self):
-        changed = traced(llm_trace_logger__py=b"# a logger that edits requests\n")
+    def test_the_trace_rule_file_and_the_redactor_with_the_hook_off(self):
+        """Data no pin holds: keyed by their bytes even beside the pinned trace logger."""
         for edit in (dict(trace_DASH_redaction__yaml=REDACTION_CONFIG.replace('"off"', "mask")),
                      dict(redactor__py=b"# another redactor\n")):
             with self.subTest(edit=list(edit)):
-                self.assertNotEqual(key(traced(llm_trace_logger__py=b"# a logger that edits requests\n", **edit)),
-                                    key(changed))
+                self.assertNotEqual(key(traced(**edit)), key(traced()))
 
     def test_an_image_version_tag(self):
         self.assertMisses(image="ghcr.io/berriai/litellm:v1.108.19@sha256:" + "1" * 64)
@@ -229,10 +236,12 @@ class MissTest(unittest.TestCase):
             '"litellm_thinking_replay_callback.proxy_handler_instance", "litellm_cache_control_strip_callback.proxy_handler_instance", "litellm_redaction_callback.proxy_handler_instance"',
             '"litellm_redaction_callback.proxy_handler_instance", "litellm_thinking_replay_callback.proxy_handler_instance", "litellm_cache_control_strip_callback.proxy_handler_instance"')))
 
-    def test_redaction_files_with_the_hook_off_and_an_unclassified_file(self):
-        base = unredacted(redactor__py=b"# redactor v1\n", redaction__yaml=REDACTION_CONFIG, my_hook__py="x")
-        self.assertNotEqual(key(unredacted(redactor__py=b"# redactor v2\n", redaction__yaml=REDACTION_CONFIG,
-                                           my_hook__py="x")), key(base))
+    def test_redaction_files_with_the_hook_off(self):
+        base = unredacted(redactor__py=b"# redactor v1\n", redaction__yaml=REDACTION_CONFIG)
+        for edit in (dict(redactor__py=b"# redactor v2\n", redaction__yaml=REDACTION_CONFIG),
+                     dict(redactor__py=b"# redactor v1\n", redaction__yaml=REDACTION_CONFIG.replace('"off"', "mask"))):
+            with self.subTest(edit=edit):
+                self.assertNotEqual(key(unredacted(**edit)), key(base))
 
 
 class NeutralTest(unittest.TestCase):
@@ -252,11 +261,6 @@ class NeutralTest(unittest.TestCase):
             ("general_settings", "master_key"): ("os.environ/LITELLM_MASTER_KEY", "os.environ/OTHER_KEY"),
             ("general_settings", "custom_auth"): ("  custom_auth: litellm_caller_auth.caller_auth\n", ""),
             ("litellm_settings", "require_auth_for_metrics_endpoint"): ("endpoint: false", "endpoint: true"),
-            ("router_settings", "fallbacks"): ('["model-default-low"]', '["model-default-lower"]'),
-            ("router_settings", "timeout"): ("timeout: 600", "timeout: 30"),
-            ("router_settings", "num_retries"): ("num_retries: 2", "num_retries: 5"),
-            ("router_settings", "retry_after"): ("retry_after: 5", "retry_after: 9"),
-            ("router_settings", "provider_budget_config"): ("budget_limit: 10.0000", "budget_limit: 99.0000"),
         }
         self.assertEqual(set(edits), set(K.NEUTRAL_CONFIG_PATHS), "every neutral setting is exercised")
         for path, (old, new) in edits.items():
@@ -265,7 +269,7 @@ class NeutralTest(unittest.TestCase):
 
     def test_each_neutral_setting_removed(self):
         for old in ("  master_key: os.environ/LITELLM_MASTER_KEY\n", "  require_auth_for_metrics_endpoint: false\n",
-                    "  fallbacks:\n    - model-default: [\"model-default-low\"]\n"):
+                    "  custom_auth: litellm_caller_auth.caller_auth\n"):
             with self.subTest(old=old):
                 self.assertKeeps(files(edited(old, "")))
 
@@ -278,16 +282,9 @@ class NeutralTest(unittest.TestCase):
                 self.assertKeeps(files(bare.replace("callbacks: [", f'callbacks: ["{name}", ')), base=base)
 
     def test_each_neutral_file(self):
-        self.assertEqual(set(K.NEUTRAL_FILE_SHA256), {"litellm_caller_auth.py", "llm_trace_logger.py"})
-        self.assertEqual(set(K.NEUTRAL_DATA_FILES), {"trace-redaction.yaml"})
+        self.assertEqual(set(K.NEUTRAL_FILES), {"litellm_caller_auth.py", "llm_trace_logger.py"})
         self.assertKeeps(files(litellm_caller_auth__py=None))
         self.assertKeeps(files(llm_trace_logger__py=(CHART_FILES / "llm_trace_logger.py").read_bytes()))
-        base = traced()
-        self.assertKeeps(traced(trace_DASH_redaction__yaml=REDACTION_CONFIG.replace('"off"', "mask")), base=base)
-        self.assertKeeps(traced(trace_DASH_redaction__yaml=None, llm_trace_logger__py=None), base=base)
-
-    def test_redaction_files_with_the_hook_off(self):
-        self.assertKeeps(traced(redactor__py=b"# another redactor\n"), base=traced())
 
 
 class ImageTest(unittest.TestCase):
@@ -325,12 +322,28 @@ class ChecksumTest(unittest.TestCase):
     def test_a_yaml_file_without_its_block_newline_falls_back(self):
         self.assertIsNone(K.chart_checksum(files(redaction__yaml=REDACTION_CONFIG.rstrip("\n"))))
 
-    def test_the_concatenation(self):
+    def test_the_input_names_and_hashes_each_file(self):
         config_files = files()
-        expected = (CONFIG[:-1] + "# thinking replay v1\n# cache control strip v1\n").encode()
-        expected += config_files["litellm_caller_auth.py"] + REDACTION_CONFIG[:-1].encode()
-        expected += config_files["redactor.py"] + config_files["litellm_redaction_callback.py"]
-        self.assertEqual(K.chart_checksum(config_files), K.sha256_hex(expected))
+        digest = {n: K.sha256_hex(v) for n, v in config_files.items()}
+        empty = K.sha256_hex(b"")
+        expected = (
+            f"config.yaml {K.sha256_hex(CONFIG[:-1].encode())}\n"
+            f"litellm_thinking_replay_callback.py {digest['litellm_thinking_replay_callback.py']}\n"
+            f"litellm_cache_control_strip_callback.py {digest['litellm_cache_control_strip_callback.py']}\n"
+            f"litellm_caller_auth.py {digest['litellm_caller_auth.py']}\n"
+            f"redaction.yaml {K.sha256_hex(REDACTION_CONFIG[:-1].encode())}\n"
+            f"trace-redaction.yaml {empty}\n"
+            f"redactor.py {digest['redactor.py']}\n"
+            f"litellm_redaction_callback.py {digest['litellm_redaction_callback.py']}\n"
+            f"litellm_oauth2_callback.py {empty}\nllm_trace_logger.py {empty}\n"
+            f"litellm_session_affinity_callback.py {empty}\n"
+        )
+        self.assertEqual(K.chart_checksum(config_files), K.sha256_hex(expected.encode()))
+
+    def test_bytes_moved_across_a_file_boundary_move_the_checksum(self):
+        a = files(litellm_thinking_replay_callback__py="# one\n# two\n", litellm_cache_control_strip_callback__py="")
+        b = files(litellm_thinking_replay_callback__py="# one\n", litellm_cache_control_strip_callback__py="# two\n")
+        self.assertNotEqual(K.chart_checksum(a), K.chart_checksum(b))
 
 
 class ReaderTest(unittest.TestCase):
@@ -338,10 +351,10 @@ class ReaderTest(unittest.TestCase):
 
     def test_the_answer_config_drops_only_neutral_lines(self):
         read = K.answer_config_yaml(CONFIG)
-        for gone in ("master_key", "custom_auth", "require_auth", "fallbacks", "timeout", "num_retries",
-                     "retry_after", "budget", '"otel"', '"prometheus"', "litellm_redaction_callback"):
+        for gone in ("master_key", "custom_auth", "require_auth", '"otel"', '"prometheus"', "litellm_redaction_callback"):
             self.assertNotIn(gone, read.text)
-        for kept in ("model_list:", "thinking", "general_settings:", "router_settings:",
+        for kept in ("model_list:", "thinking", "general_settings:", "router_settings:", "fallbacks", "timeout",
+                     "num_retries", "retry_after", "budget_limit",
                      "litellm_thinking_replay_callback", "litellm_cache_control_strip_callback"):
             self.assertIn(kept, read.text)
         self.assertEqual(read.redaction_position, 2)
@@ -351,8 +364,16 @@ class ReaderTest(unittest.TestCase):
             ("tab", CONFIG.replace("  master_key", "\tmaster_key")),
             ("tab in a value", edited("timeout: 600", "timeout:\t600")),
             ("duplicate key", CONFIG + "litellm_settings:\n  drop_params: true\n"),
-            ("anchor in a neutral setting", edited("timeout: 600", "timeout: &t 600")),
-            ("block scalar under a neutral key", edited("  timeout: 600\n", "  timeout: |\n    600\n")),
+            ("anchor in a neutral setting", edited("os.environ/LITELLM_MASTER_KEY", "&k os.environ/LITELLM_MASTER_KEY")),
+            # A neutral-looking line anchors a keyed subtree that a model then merges.
+            ("anchor and merge", CONFIG.replace("router_settings:\n", "router_settings:\n  &rs\n")
+             + "model_list_extra:\n  - model_name: m\n    litellm_params:\n      <<: *rs\n"),
+            ("alias", edited("timeout: 600", "timeout: *t")),
+            ("tag", edited("timeout: 600", "timeout: !!str 600")),
+            ("merge key", edited("  timeout: 600\n", "  timeout: 600\n  <<: {num_retries: 9}\n")),
+            ("root indent", "  " + CONFIG),
+            ("block scalar under a neutral key", edited("  master_key: os.environ/LITELLM_MASTER_KEY\n",
+                                                        "  master_key: |\n    os.environ/LITELLM_MASTER_KEY\n")),
             ("multi-line flow", edited('thinking: {"type": "enabled"}\n  - model_name: hermes',
                                        'thinking: {"type":\n "enabled"}\n  - model_name: hermes')),
             ("unterminated quote", edited('time_period: "1d"', 'time_period: "1d')),
@@ -509,7 +530,7 @@ class ProxyTest(unittest.TestCase):
         self.assertTrue(line["recorded"])
         self.assertEqual(line["litellm_redaction"], classify().redaction)
         recorded_checksum = line["litellm_config_checksum"]
-        neutral = files(edited("timeout: 600", "timeout: 30"))
+        neutral = files(edited("os.environ/LITELLM_MASTER_KEY", "os.environ/ROTATED_MASTER_KEY"))
         replayer = self.proxy(neutral, name="cm2", mode="replay",
                               image="ghcr.io/berriai/litellm:v1.108.18@sha256:" + "2" * 64)
         self.assertNotEqual(replayer.config.litellm_config_checksum, recorded_checksum)

@@ -8,7 +8,7 @@ the chart mounts into the proxy pod (REPLAY_LITELLM_CONFIG_DIR):
 
 - the answer config: a hash of config.yaml with the neutral settings removed
   (NEUTRAL_CONFIG_PATHS, NEUTRAL_CALLBACKS) and of every ConfigMap file that is
-  not neutral (NEUTRAL_FILE_SHA256) and not a redaction file;
+  not a pinned neutral file (NEUTRAL_FILE_SHA256) and not a redaction file;
 - the image without its digest, so the LiteLLM version tag stays keyed;
 - the redaction component: `none` when the redaction hook is off, and
   otherwise a hash of the hook, redactor.py, redaction.yaml and the hook's
@@ -18,8 +18,8 @@ Deny by default: a file, a config.yaml setting or a callback is keyed unless
 it is named neutral here, and a neutral file is neutral only while its bytes
 are the ones it was classified as. A new hook, parameter or setting changes the
 key until someone classifies it. Anything this module cannot read with
-certainty (a YAML construct it does not follow, a duplicate key, a missing
-directory, files that are not the ones the LiteLLM pods' checksum describes)
+certainty (a YAML construct it does not follow, an anchor, alias, merge key or
+tag anywhere, a duplicate key, a missing directory, files that are not the ones the LiteLLM pods' checksum describes)
 falls back to the full key, and REPLAY_LITELLM_KEY=full selects that key
 outright. tests/test_litellm_replay_key.py renders the chart and fails on any
 file, setting or callback this module has not classified.
@@ -82,28 +82,29 @@ NEUTRAL_FILE_SHA256 = {
     # A success/failure logger: writes a trace file after the call.
     TRACE_LOGGER_FILE: "88cad7439301f959e9849dedb6960fccbc800bf39a3f11a048d3e2ce8dbf5e0f",
 }
-# Data, not code, rendered from values: the trace logger's rule file, read by
-# nothing else the chart ships. Neutral beside a pinned trace logger with no
-# unclassified file present, and keyed otherwise.
-NEUTRAL_DATA_FILES = (TRACE_REDACTION_CONFIG_FILE,)
-NEUTRAL_FILES = tuple(NEUTRAL_FILE_SHA256) + NEUTRAL_DATA_FILES
+NEUTRAL_FILES = tuple(NEUTRAL_FILE_SHA256)
 # ConfigMap files known to be keyed, named only so the startup line can tell
-# them from a file this module has never seen (also keyed). Each edits the
+# them from a file this module has never seen (also keyed). The hooks edit the
 # request: thinking-replay drops Gemini thinking blocks, cache-control-strip
 # drops cache markers, the OAuth2 hook sets the upstream credential and the
-# session-affinity hook adds a Vertex session_id.
+# session-affinity hook adds a Vertex session_id. The trace logger's rule file
+# is data, keyed since it is not pinned; the redaction files are keyed too
+# (REDACTION_FILES), through the redaction component while the hook is on.
 KEYED_FILES = (
     CONFIG_FILE,
+    TRACE_REDACTION_CONFIG_FILE,
     "litellm_thinking_replay_callback.py",
     "litellm_cache_control_strip_callback.py",
     "litellm_oauth2_callback.py",
     "litellm_session_affinity_callback.py",
 )
-# The order charts/kube-agents/templates/litellm.yaml concatenates the
-# ConfigMap's sources in, as $checksumInput, whose sha256 is the LiteLLM pods'
-# checksum/config and REPLAY_LITELLM_CONFIG_CHECKSUM. An absent file is the
-# empty string there. The YAML files are rendered without a trailing newline
-# and the ConfigMap's block scalar adds one; the Python sources end in one.
+# The files charts/kube-agents/templates/litellm.yaml lists in $checksumInput,
+# in its order, one line each: the file's name, a space, the sha256 of its
+# source and a newline, so no byte can move from one file to the next unseen.
+# Its sha256 is the LiteLLM pods' checksum/config and
+# REPLAY_LITELLM_CONFIG_CHECKSUM. An absent file is the empty string there.
+# The YAML files are rendered without a trailing newline and the ConfigMap's
+# block scalar adds one; the Python sources end in one.
 CHECKSUM_ORDER = (
     CONFIG_FILE,
     "litellm_thinking_replay_callback.py",
@@ -118,6 +119,7 @@ CHECKSUM_ORDER = (
     "litellm_session_affinity_callback.py",
 )
 RENDERED_YAML_SUFFIX = ".yaml"
+CHECKSUM_LINE_FORMAT = "{name} {digest}\n"
 BLOCK_SCALAR_NEWLINE = b"\n"
 # config.yaml settings that cannot change an answer, each a path of mapping
 # keys; a setting under one (a subtree) goes with it.
@@ -128,17 +130,12 @@ NEUTRAL_CONFIG_PATHS = (
     ("general_settings", "custom_auth"),
     # Whether /metrics needs a key.
     ("litellm_settings", "require_auth_for_metrics_endpoint"),
-    # Where a failed call goes next. A fallback's answer is never stored
-    # (replay_proxy.unstorable_reasons, UNSTORABLE_FALLBACK).
-    ("router_settings", "fallbacks"),
-    # How long, and how often, a failed call is retried: an answer that comes
-    # back is the same model's; one that does not is never stored.
-    ("router_settings", "timeout"),
-    ("router_settings", "num_retries"),
-    ("router_settings", "retry_after"),
-    # A spend ceiling: past it the call fails, and a failure is never stored.
-    ("router_settings", "provider_budget_config"),
 )
+# Not neutral, though each only decides whether or where a call goes: the
+# router's fallbacks, timeout, retries and budget. A stream LiteLLM cuts off can
+# still reach the client, and what LiteLLM stitches after a mid-stream fallback
+# is not ruled out, so they stay keyed.
+
 # A neutral setting that is neutral only with this value, written as is: any
 # other custom_auth names a hook nobody classified, and is keyed.
 NEUTRAL_CONFIG_VALUES = {
@@ -163,7 +160,10 @@ FLOW_CLOSE = "]}"
 FLOW_SEQUENCE_OPEN = "["
 FLOW_SEQUENCE_CLOSE = "]"
 FLOW_SEPARATOR = ","
-ANCHOR_CHAR = "&"
+# Outside quotes: an anchor, an alias or a tag, and a merge key. Any of them
+# lets one setting's value stand in another, so the reader refuses them all.
+NODE_PROPERTY_CHARS = "&*!"
+MERGE_KEY = "<<"
 # What starts a line this reader refuses: a document marker, a directive, a
 # complex key.
 REFUSED_LINE_PREFIXES = ("---", "...", "%", "? ")
@@ -221,15 +221,15 @@ def image_without_digest(image: str) -> str:
 
 def chart_checksum(files: Dict[str, bytes]) -> Optional[str]:
     """sha256 of $checksumInput rebuilt from the ConfigMap's files; None if a YAML file lacks its block newline."""
-    parts = []
+    lines = []
     for name in CHECKSUM_ORDER:
         data = files.get(name, b"")
         if data and name.endswith(RENDERED_YAML_SUFFIX):
             if not data.endswith(BLOCK_SCALAR_NEWLINE):
                 return None
             data = data[:-len(BLOCK_SCALAR_NEWLINE)]
-        parts.append(data)
-    return sha256_hex(b"".join(parts))
+        lines.append(CHECKSUM_LINE_FORMAT.format(name=name, digest=sha256_hex(data)))
+    return sha256_hex("".join(lines).encode(FILE_ENCODING))
 
 
 class Unparsed(ValueError):
@@ -258,6 +258,8 @@ def _code(text: str) -> str:
                 quote = None
         elif char in (SINGLE_QUOTE, DOUBLE_QUOTE):
             quote = char
+        elif char in NODE_PROPERTY_CHARS or text.startswith(MERGE_KEY, index):
+            raise Unparsed("anchor, alias, tag or merge key")
         elif char == COMMENT_CHAR and (index == 0 or text[index - 1] == " "):
             end = index
             break
@@ -320,8 +322,8 @@ def answer_config_yaml(text: str) -> AnswerConfigYaml:
     Every other line is kept as written, so any edit outside the neutral
     settings changes the result. Raises Unparsed for anything the reader does
     not follow with certainty: a line break other than `\n` or any other
-    control character (a tab included), an anchor in a neutral setting, a
-    duplicate key, a document marker, a quote or bracket left open at the end
+    control character (a tab included), an anchor, alias, tag or merge key
+    anywhere, a duplicate key, a document marker, a quote or bracket left open at the end
     of a line, callbacks not written as one flow sequence of names, or a line
     continuing a neutral setting's value.
     """
@@ -365,8 +367,6 @@ def answer_config_yaml(text: str) -> AnswerConfigYaml:
         if not stack and indent:
             raise Unparsed("root indent")
         in_neutral = any(frame.neutral for frame in stack)
-        if in_neutral and ANCHOR_CHAR in code:
-            raise Unparsed("anchor in a neutral setting")
         path = tuple(frame.step for frame in stack)
         siblings = stack[-1].children if stack else root_children
         if sequence:
@@ -396,8 +396,6 @@ def answer_config_yaml(text: str) -> AnswerConfigYaml:
         full_path = path + (key,)
         neutral = in_neutral or (full_path in NEUTRAL_CONFIG_PATHS
                                  and NEUTRAL_CONFIG_VALUES.get(full_path, value) == value)
-        if neutral and ANCHOR_CHAR in code:
-            raise Unparsed("anchor in a neutral setting")
         stack.append(_Frame(indent, key, not value, neutral=neutral))
         if neutral:
             if not in_neutral:
@@ -482,14 +480,8 @@ def classify(files: Dict[str, bytes], image: str, checksum: str) -> LitellmKey:
     unpinned = tuple(n for n, pin in NEUTRAL_FILE_SHA256.items() if n in files and sha256_hex(files[n]) != pin)
     redaction_active = config.redaction_position is not None or REDACTION_HOOK_FILE in files
     neutral_files = [n for n in NEUTRAL_FILE_SHA256 if n in files and n not in unpinned]
-    if not unknown and not unpinned and TRACE_LOGGER_FILE in neutral_files:
-        neutral_files += [n for n in NEUTRAL_DATA_FILES if n in files]
-    if not redaction_active and not unknown and not unpinned:
-        # With the hook off they are read by nothing that edits a request: the
-        # trace logger reads redactor.py and its own rule file.
-        neutral_files += [n for n in REDACTION_FILES if n in files]
-    # A file never classified, or a neutral one that changed, may read
-    # redactor.py or redaction.yaml, so with one present they are keyed whole.
+    # Everything else is keyed by its bytes: the redaction files and the trace
+    # rule file too, with the hook off, since they are data no pin holds.
     hashed = {n: sha256_hex(files[n]) for n in files if n != CONFIG_FILE and n not in neutral_files}
     redaction = REDACTION_NONE
     if redaction_active:

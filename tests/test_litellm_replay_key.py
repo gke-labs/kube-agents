@@ -105,6 +105,11 @@ _KEYED_PATHS = {
     ("litellm_settings", "drop_params"),
     ("general_settings",),
     ("router_settings",),
+    # They decide whether or where a call goes; a stream LiteLLM cuts off can
+    # still reach the client, so they stay keyed.
+    ("router_settings", "timeout"),
+    ("router_settings", "num_retries"),
+    ("router_settings", "retry_after"),
 }
 _KEYED_VALUES = {
     # Gemini thinking on.
@@ -113,7 +118,13 @@ _KEYED_VALUES = {
     ("model_list", "[]", "litellm_params", "additional_drop_params"),
     # Where Claude prompts get cache markers: edits the request.
     ("router_settings", "default_litellm_params"),
+    ("router_settings", "fallbacks"),
+    ("router_settings", "provider_budget_config"),
 }
+# What a keyed hook must not read: were one to, the files it reads would carry
+# its behaviour while keyed only as data, and a later relaxation of how they
+# are keyed would silently stop covering it.
+_REDACTION_REFERENCE_RE = re.compile(r"redactor|redaction\.yaml|trace-redaction|[A-Z_]*REDACTION_CONFIG")
 # Callbacks known to edit the request (each one's file is in KEYED_FILES).
 _KEYED_CALLBACKS = {
     "litellm_thinking_replay_callback.proxy_handler_instance",
@@ -239,6 +250,20 @@ class RenderedConfigMapTest(unittest.TestCase):
             with self.subTest(variant=name):
                 files = {k: v.encode() for k, v in data.items()}
                 self.assertEqual(litellm_key.chart_checksum(files), self.checksums[name])
+
+    def test_no_anchor_alias_tag_or_merge_key(self):
+        """The module's reader refuses them (litellm_key._code); the chart renders none."""
+        for name, data in self.rendered.items():
+            for line in data["config.yaml"].splitlines():
+                with self.subTest(variant=name, line=line):
+                    litellm_key._code(line.lstrip(" "))
+
+    def test_no_keyed_hook_reads_the_redaction_files(self):
+        hooks = [n for n in litellm_key.KEYED_FILES if n.endswith(".py")]
+        self.assertTrue(hooks)
+        for name in hooks:
+            with self.subTest(hook=name):
+                self.assertIsNone(_REDACTION_REFERENCE_RE.search((_CHART_FILES / name).read_text()))
 
     def test_custom_auth_names_the_neutral_hook(self):
         for name, data in self.rendered.items():

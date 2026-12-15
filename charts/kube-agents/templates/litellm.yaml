@@ -330,9 +330,13 @@
   edit to config.yaml does. With redaction or trace logging off their extras
   are empty strings, as are the OAuth2 and session-affinity hooks' sources
   while those hooks are not shipped. The slot count reaches the pod as an env
-  var, which rolls it by itself.
+  var, which rolls it by itself. Each file is one line, its ConfigMap key and
+  its sha256, so no byte can pass from one file to the next without moving
+  the checksum; the replay proxy rebuilds this from the mounted files and
+  trusts them only when it matches (hack/replay-proxy/litellm_key.py,
+  chart_checksum).
 */}}
-{{- $checksumInput := printf "%s%s%s%s%s%s%s%s%s%s%s" $config $thinkingReplaySource $cacheControlStripSource $callerAuthSource $redactionConfig $traceRedactionConfig $redactorSource $redactionCallbackSource $oauthHookSource $traceLogSource $sessionAffinitySource }}
+{{- $checksumInput := printf "config.yaml %s\nlitellm_thinking_replay_callback.py %s\nlitellm_cache_control_strip_callback.py %s\nlitellm_caller_auth.py %s\nredaction.yaml %s\ntrace-redaction.yaml %s\nredactor.py %s\nlitellm_redaction_callback.py %s\nlitellm_oauth2_callback.py %s\nllm_trace_logger.py %s\nlitellm_session_affinity_callback.py %s\n" (sha256sum $config) (sha256sum $thinkingReplaySource) (sha256sum $cacheControlStripSource) (sha256sum $callerAuthSource) (sha256sum $redactionConfig) (sha256sum $traceRedactionConfig) (sha256sum $redactorSource) (sha256sum $redactionCallbackSource) (sha256sum $oauthHookSource) (sha256sum $traceLogSource) (sha256sum $sessionAffinitySource) }}
 {{- /*
   The shadow-mode replay proxy (litellm.replayShadow; values.yaml says what it
   is). On, it and the LiteLLM pods are told apart by one label key with two

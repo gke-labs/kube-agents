@@ -463,6 +463,43 @@ class ObserveFailureTest(ProxyTestCase):
         self.check(b"<html>upstream error page</html>", stream=False)
 
 
+class StreamStorableTest(ProxyTestCase):
+    """A stream counts as finished only when it names a finish_reason and carries no error event."""
+
+    def unstorable(self, body, stream):
+        FakeLiteLLM.custom_body = body
+        status, _, payload = self.request("POST", "/v1/chat/completions", chat("t_11111111", stream=stream))
+        self.assertEqual((status, payload), (200, body), "the client gets every byte")
+        return self.lines(1)[0]["unstorable"]
+
+    def test_a_partial_answer_then_an_error_event_is_unstorable(self):
+        body = (sse(json.dumps({"choices": [{"index": 0, "delta": {"role": "assistant", "content": "Half an"}}]}))
+                + sse(json.dumps({"error": {"message": "upstream went away", "code": 500}})) + b"data: [DONE]\n\n")
+        self.assertIn("stream_error", self.unstorable(body, stream=True))
+
+    def test_an_error_event_after_a_finish_reason_is_unstorable(self):
+        body = (sse(json.dumps({"choices": [{"index": 0, "finish_reason": "stop",
+                                             "delta": {"role": "assistant", "content": "Done."}}]}))
+                + sse(json.dumps({"error": {"message": "late"}})) + b"data: [DONE]\n\n")
+        self.assertIn("stream_error", self.unstorable(body, stream=True))
+
+    def test_a_stream_without_a_finish_reason_is_unstorable(self):
+        body = sse(json.dumps({"choices": [{"index": 0, "delta": {"role": "assistant", "content": "Done."}}]}))
+        self.assertIn("stream_without_finish_reason", self.unstorable(body + b"data: [DONE]\n\n", stream=True))
+
+    def test_a_finished_stream_is_storable(self):
+        body = sse(json.dumps({"choices": [{"index": 0, "finish_reason": "stop",
+                                            "delta": {"role": "assistant", "content": "Done."}}]}))
+        self.assertEqual(self.unstorable(body + b"data: [DONE]\n\n", stream=True), [])
+
+    def test_a_response_not_streamed_may_name_no_finish_reason(self):
+        body = json.dumps({"choices": [{"index": 0, "message": {"role": "assistant", "content": "Done."}}]}).encode()
+        # The fake sends only extra_headers with a custom body that is not streamed.
+        FakeLiteLLM.extra_headers = {"x-litellm-model-group": "model-default", "x-litellm-attempted-fallbacks": "0"}
+        self.addCleanup(setattr, FakeLiteLLM, "extra_headers", {})
+        self.assertEqual(self.unstorable(body, stream=False), [])
+
+
 class MergeDeltaTest(unittest.TestCase):
     def test_tool_call_index_must_be_a_small_int(self):
         # 256 first: code without the bound accepts it and fails here, before

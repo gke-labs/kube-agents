@@ -233,6 +233,8 @@ HEX_BASE = 16
 # What a broken upstream raises: a timeout or reset (OSError), or a response
 # cut short (http.client.IncompleteRead and the other HTTPExceptions).
 UPSTREAM_ERRORS = (OSError, http.client.HTTPException)
+# The key of a stream event that reports an error instead of a delta.
+STREAM_ERROR_KEY = "error"
 # Streamed fields concatenated across deltas.
 CONCAT_KEYS = ("content", "reasoning_content", "arguments")
 
@@ -405,6 +407,9 @@ class ResponseObserver:
         self.message: Dict[str, Any] = {}
         self.usage: Optional[Dict[str, Any]] = None
         self.finish_reason: Optional[str] = None
+        # A stream event carrying `error`: LiteLLM's way to end a stream it
+        # could not finish, after whatever deltas it had already sent.
+        self.stream_error = False
 
     def feed(self, data: bytes) -> None:
         self.seen += len(data)
@@ -436,6 +441,8 @@ class ResponseObserver:
         chunk = json.loads(payload)  # ValueError (or RecursionError) on a payload that is not JSON
         if not isinstance(chunk, dict):
             raise TypeError("event is not an object")
+        if STREAM_ERROR_KEY in chunk:
+            self.stream_error = True
         if chunk.get("usage"):
             self.usage = chunk["usage"]
         choices = chunk.get("choices") or []
@@ -538,13 +545,15 @@ def unstorable_reasons(
     mapping: normalizer.Mapping, scrubber: request_store.Scrubber,
     upstream_incomplete: bool = False, client_disconnected: bool = False, observe_failed: bool = False,
     observe_too_large: bool = False, stored: Optional[Dict[str, Any]] = None,
-    finish_reason: Optional[str] = None,
+    finish_reason: Optional[str] = None, stream_error: bool = False,
 ) -> List[str]:
     """Why replay would not have saved this answer (eval-design.md); empty when it would.
 
     `stored` is the answer as it would be saved (replay_cache.stored_answer),
-    when the caller has it already. `finish_reason` is the response's: none,
-    or one of STORABLE_FINISH_REASONS, marks a finished answer.
+    when the caller has it already. `finish_reason` is the response's: one of
+    STORABLE_FINISH_REASONS marks a finished answer, and so does none on a
+    response that was not streamed. A stream that names none, or that carried
+    an error event (`stream_error`), ended without the model finishing.
     """
     for flag, reason in (
         (upstream_incomplete, F.UNSTORABLE_UPSTREAM_INCOMPLETE),
@@ -559,6 +568,10 @@ def unstorable_reasons(
     reasons = []
     if finish_reason and finish_reason not in STORABLE_FINISH_REASONS:
         reasons.append(F.UNSTORABLE_UNFINISHED)
+    if stream_error:
+        reasons.append(F.UNSTORABLE_STREAM_ERROR)
+    elif body.get(F.STREAM) and not finish_reason:
+        reasons.append(F.UNSTORABLE_STREAM_UNFINISHED)
     group = headers.get(MODEL_GROUP_HEADER)
     if group is None:
         reasons.append(F.UNSTORABLE_NO_MODEL_GROUP)
@@ -1461,6 +1474,7 @@ class ShadowProxy:
                 observe_too_large=upstream["observe_too_large"],
                 stored=stored,
                 finish_reason=upstream.get("finish_reason"),
+                stream_error=bool(upstream.get("stream_error")),
             )
         # The per-message and answer hashes are of the normalized, unscrubbed
         # content, as the fingerprint is: the scrubber blanks the rest of a
@@ -1706,6 +1720,7 @@ class Handler(BaseHTTPRequestHandler):
             result["usage"] = observer.usage if isinstance(observer.usage, dict) else None
             result["message"] = observer.message if isinstance(observer.message, dict) else {}
             result["finish_reason"] = observer.finish_reason
+            result["stream_error"] = observer.stream_error
         return result
 
     def _serve(self, body: Dict[str, Any], answer: Dict[str, Any], entry: Dict[str, Any], fingerprint: str) -> Dict[str, Any]:

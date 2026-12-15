@@ -699,19 +699,20 @@ hashes `config.yaml` and every hook's source) and its full image reference. Then
 made every recorded answer miss, a logging callback or a digest pin included. The proxy now reads
 the `litellm-config` ConfigMap itself (`hack/replay-proxy/litellm_key.py`) and keys on:
 
-- `config.yaml` without the settings that can't change an answer: the gateway's master key and
-  `custom_auth`, `require_auth_for_metrics_endpoint`, the router's fallbacks, timeout, retries and
-  budget, and the `prometheus`, `otel` and trace-logger callbacks. A fallback's answer is never
-  saved, and a call that times out or runs over budget has no answer to save. Every other line stays
-  in: the model and its route, `thinking`, `reasoning_effort`, `max_tokens`, `drop_params`,
-  `modify_params`, the order of the hooks, and any parameter or setting nobody has classified;
+- `config.yaml` without the settings that can't change an answer: the gateway's master key,
+  `custom_auth` while it names the caller-auth hook, `require_auth_for_metrics_endpoint`, and the
+  `prometheus`, `otel` and trace-logger callbacks. Every other line stays in: the model and its
+  route, `thinking`, `reasoning_effort`, `max_tokens`, `drop_params`, `modify_params`, the order of
+  the hooks, any parameter or setting nobody has classified, and the router's fallbacks, timeout,
+  retries and budget. Those decide whether or where a call goes rather than what the model says, but
+  a stream LiteLLM cuts off still reaches the client, and what LiteLLM sends after a fallback in the
+  middle of a stream hasn't been ruled out, so they stay keyed;
 - the source of every ConfigMap file except the caller-auth hook and the trace logger, each neutral
-  only while its bytes are the ones it was classified at, the trace logger's rule file, and the
-  redaction files. The thinking-replay and cache-marker hooks rewrite requests; the OAuth2 and
-  session-affinity hooks write into them; a file nobody has classified is keyed too, and so are
-  `redactor.py`, `redaction.yaml` and the trace rule file whenever one is present, since an
-  unclassified hook could read them. `custom_auth` is neutral only while it names the caller-auth
-  hook;
+  only while its sha256 is the one it was classified at. The thinking-replay and cache-marker hooks
+  rewrite requests, the OAuth2 and session-affinity hooks write into them, and a file nobody has
+  classified is keyed too. Data files no pin can hold (`redactor.py`, `redaction.yaml`, the trace
+  logger's rule file) are always keyed: through the redaction component while the hook is on, by
+  their bytes otherwise. A test fails if a keyed hook's source ever names them;
 - the image without its digest. The version tag stays in, since a LiteLLM release can translate a
   request to Gemini differently. A reference with a digest and no tag stays whole;
 - redaction. While the redaction hook is off the key says `none`. While it is on, every request keys
@@ -836,9 +837,11 @@ still takes only the merged pull request's last passing presubmit, since there o
 is the problem.
 
 Only real answers are stored: record mode refuses a non-200 response, a stream cut short, a client
-that went away, an answer with no content and no tool calls, a fallback's answer, and a reply whose
-`finish_reason` names anything but `stop` or `tool_calls` (cut off at the token limit, filtered). A
-reply naming none is stored and served as `stop`; every line logs the raw value.
+that went away, an answer with no content and no tool calls, a fallback's answer, a reply whose
+`finish_reason` names anything but `stop` or `tool_calls` (cut off at the token limit, filtered),
+and a stream that carried an error event or ended naming no `finish_reason` (LiteLLM ends a stream
+it can't finish with an error event, after the deltas it has sent). A reply that wasn't streamed and
+names none is stored and served as `stop`; every line logs the raw value.
 
 **Telling the runs in a build apart.** One presubmit build isn't one run. It's about 45 runs (around
 15 cases, three times each) going at the same time on the same install, and a build can pass while
