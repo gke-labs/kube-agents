@@ -356,3 +356,64 @@ func TestASignatureHasOneSpelling(t *testing.T) {
 		t.Fatalf("another spelling of the same signature: %v, want a refusal", err)
 	}
 }
+
+// A fixed vector: a known seed, key and entry, and the signature they make.
+// Signing and verifying share signedMessage, so a round trip cannot see a
+// change to the domain, the length prefixes or the field order; this pins
+// the one encoding every gateway and verifier release has to agree on.
+func TestTheSignatureMatchesAFixedVector(t *testing.T) {
+	const (
+		seed   = "SCAAOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOB6MEM"
+		public = "CDVEU3DD4KOFECV66VIHWEZOYX4ZKR3WV27L464SIIPOU2IUI3JCYEYG"
+		key    = "task.k"
+		entry  = `{"tier":"developer-team"}`
+		stored = `{"tier":"developer-team","sig":"t3KRn3Lze6tNXzfWylyH_yBIolHRXhlugcX4hdgDw46354r2zF0H5DwvihUU6gqZL1eP9uwJ2GhjuK964ETGDQ"}`
+	)
+	wantMsg := "\x1fkube-agents capability entry v1" + "\x06" + key + "\x19" + entry
+	if got := string(signedMessage(key, []byte(entry))); got != wantMsg {
+		t.Fatalf("signedMessage = %q, want %q", got, wantMsg)
+	}
+	out, err := signEntry([]byte(seed), key, []byte(entry))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(out) != stored {
+		t.Fatalf("signEntry = %s, want %s", out, stored)
+	}
+	ks, err := ParseEntryKeys(public)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, err := openEntry([]byte(stored), key, ks); err != nil || string(b) != entry {
+		t.Fatalf("openEntry(vector) = %s, %v", b, err)
+	}
+}
+
+// An entry whose own bytes carry a "sig" member is refused even when the
+// signature spliced after it verifies. The gateway never signs such a body
+// (signEntry refuses), so this is a signature made elsewhere with a listed
+// key: two "sig" members would decode differently in different readers.
+func TestASignedBodyThatAlreadyHasASigIsRefused(t *testing.T) {
+	kp, err := nkeys.CreateCluster()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := kp.PublicKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ks, err := ParseEntryKeys(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const key = "task.k"
+	b := []byte(`{"tier":"developer-team","sig":"x"}`)
+	sig, err := kp.Sign(signedMessage(key, b))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := append(append(append([]byte{}, b[:len(b)-1]...), `,"sig":"`+base64.RawURLEncoding.EncodeToString(sig)+`"`...), '}')
+	if _, err := openEntry(raw, key, ks); !errors.Is(err, ErrBadSignature) {
+		t.Fatalf("openEntry = %v, want ErrBadSignature", err)
+	}
+}

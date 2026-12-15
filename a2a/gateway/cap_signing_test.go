@@ -108,3 +108,27 @@ func TestAGatewayWithoutTheSeedMintsUnsigned(t *testing.T) {
 		t.Fatal("a gateway with no seed signed the entry")
 	}
 }
+
+// The production wiring: FromEnv reads the seed's path from
+// A2A_CAP_SIGNING_SEED_FILE (trimmed), and leaves it empty when the variable
+// is unset. Without this, a dropped line would mint unsigned entries that the
+// verifier still accepts, and nothing would fail.
+func TestFromEnvReadsTheCapSigningSeedPath(t *testing.T) {
+	setBaseEnv(t)
+	cfg, err := FromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.CapSigningSeedFile != "" {
+		t.Fatalf("CapSigningSeedFile = %q with the variable unset, want empty", cfg.CapSigningSeedFile)
+	}
+
+	t.Setenv(EnvCapSigningSeedFile, " /var/run/kube-agents/cap-signing/seed ")
+	cfg, err = FromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.CapSigningSeedFile != "/var/run/kube-agents/cap-signing/seed" {
+		t.Fatalf("CapSigningSeedFile = %q", cfg.CapSigningSeedFile)
+	}
+}
