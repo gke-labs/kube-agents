@@ -221,19 +221,47 @@ func TestAHopThatNeverPassesIsReportedStuckAfter15Minutes(t *testing.T) {
 	checkHopStuckFixUp(t, g.version.message)
 }
 
-// A hop's image is changed through its entry in a2aBus.hopImages, which keeps
-// the step's version: the stuck pod is deleted and comes back on the new
-// reference. That isn't the pinned-image fix-up A2ABusImageHeld gives, whose
-// partition step would stop the walk's roll onto the new reference.
+// The HopStuck advice for a step image that won't pull says what the walk
+// renders: a changed a2aBus.hopImages entry only from another repository, a
+// same-repository correction set on the StatefulSet by hand, a list naming
+// another version ignored, and the stuck pod deleted once the StatefulSet
+// names the new reference. That isn't the pinned-image fix-up A2ABusImageHeld
+// gives: no partition step, no image set back.
 func checkHopStuckFixUp(t *testing.T, msg string) {
 	t.Helper()
-	for _, want := range []string{"a2aBus.hopImages", "same version", "comes back on the new reference", a2aBusImageHeldConditionType} {
+	for _, want := range []string{"a2aBus.hopImages", a2aNATSHopImagesEnvVar, "same version", "another repository", "by hand", "is ignored", "Once the StatefulSet names the new reference, delete the pod", "no partition step", a2aBusImageHeldConditionType} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("message lacks %q: %s", want, msg)
 		}
 	}
-	if strings.Contains(msg, "rollingUpdate.partition") || strings.Contains(msg, "set the StatefulSet's server image back") {
-		t.Errorf("message gives the pinned-image fix-up: %s", msg)
+	for _, bad := range []string{"rollingUpdate.partition", "set the partition", "set the StatefulSet's server image back"} {
+		if strings.Contains(msg, bad) {
+			t.Errorf("message gives the pinned-image fix-up (%q): %s", bad, msg)
+		}
+	}
+}
+
+// What the HopStuck advice tells a person about a step image that won't pull
+// is what a2aBusHopImage renders.
+func TestAHopImageFixGoesThroughTheRepositoryRule(t *testing.T) {
+	v, _ := parseA2ABusServerVersion("2.12.15")
+	target := "mirror.example/x/nats:2.14.10-alpine"
+	bad := "mirror.example/x/nats-hop-2-12-15:2.12.15-alpine@sha256:" + strings.Repeat("a", 64)
+	fixed := "mirror.example/x/nats-hop-2-12-15:2.12.15-alpine@sha256:" + strings.Repeat("b", 64)
+	other := "registry.example/y/nats:2.12.15-alpine"
+	hopsWith := func(img string) []a2aBusHop { return []a2aBusHop{{Version: v, Image: img}} }
+	// A corrected digest in the same repository, through the entry, isn't
+	// rendered: the running image of that version from that repository is kept.
+	if got := a2aBusHopImage(v, bad, target, hopsWith(fixed)); got != bad {
+		t.Errorf("same-repository entry: renders %s, want the running %s kept", got, bad)
+	}
+	// An entry in another repository is rendered.
+	if got := a2aBusHopImage(v, bad, target, hopsWith(other)); got != other {
+		t.Errorf("another repository: renders %s, want %s", got, other)
+	}
+	// The same correction set on the StatefulSet by hand is kept.
+	if got := a2aBusHopImage(v, fixed, target, hopsWith(bad)); got != fixed {
+		t.Errorf("hand-set correction: renders %s, want %s kept", got, fixed)
 	}
 }
 

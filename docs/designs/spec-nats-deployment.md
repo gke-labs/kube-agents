@@ -76,7 +76,12 @@ also changes the hashed bus config rolls that config alone, at the version the b
 config change and a version step never share a roll; the next step waits for the gate again. A hop whose roll finished 15 minutes ago and that still hasn't passed
 is reported stuck (`A2ABusServerVersion` False, `HopStuck`, with `Degraded` and a Warning
 event), and the bus stays on it: every hop is a version upstream supports, so the operator never
-rolls back, and takes the next step itself once the hop passes. An image set in
+rolls back, and takes the next step itself once the hop passes. For a hop image that won't
+pull, the message says how to use another reference at the same version: a changed
+`a2aBus.hopImages` entry is rendered only from a repository other than the running image's, since
+the walk keeps a running image of the step's version from its own repository or the step's; a
+same-repository correction goes on the StatefulSet by hand; and the stuck pod is deleted once the
+StatefulSet names the new reference. An image set in
 `A2A_NATS_IMAGE` (the chart sets it from `a2aBus.images.nats`) at a version other than the
 pin's (a mirror of the pin isn't one) is pinned: rendered as set without stepping, still
 guarded, reported as `Pinned`, or `BelowSupportedFloor` under 2.11. A hop list that leaves out
