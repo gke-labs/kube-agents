@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Entrypoint for the credential-proxy container.
 #
-# Five peer services live here, not one service with helpers. They share a
+# Several peer services live here, not one service with helpers. They share a
 # container because they all need credentials, and credentials are deliberately
 # kept out of the agent sandbox — not because any of them belongs to another:
 #
@@ -12,6 +12,9 @@
 #                         and reports the ones a person made outside git
 #   audit_report_store.py the broker-only audit-report store listener, in the
 #                         api-proxy role only (start_audit_report_store)
+#   findings_listener.py  the broker-only door to the findings routes of
+#                         Session KV, in the api-proxy role only, and only
+#                         with its switch set (start_findings_listener)
 #
 # CREDENTIAL_PROXY_ROLE selects which of them start, because they no longer all
 # run in the same pod. It is the same variable and the same four values
@@ -112,6 +115,23 @@ readonly AUDIT_REPORT_STORE_HEALTHY_RUN_SECONDS=60
 # (audit_report_store.LISTEN_PORT, auditReportStorePort in the operator) so
 # that a port another process in the pod already holds is a loud ALERT naming it.
 readonly AUDIT_REPORT_STORE_SCRIPT=/opt/defaults/scripts/audit_report_store.py
+
+# The findings listener's restart policy (start_findings_listener), fixed for
+# the same reason as the audit-report store's.
+readonly FINDINGS_LISTENER_RETRY_MIN_SECONDS=5
+readonly FINDINGS_LISTENER_RETRY_MAX_SECONDS=300
+readonly FINDINGS_LISTENER_HEALTHY_RUN_SECONDS=60
+# The listener, run as a script, which binds port 8701
+# (findings_listener.LISTEN_PORT), and
+# its start: findings_key.py derives the findings key from SESSION_KV_API_KEY
+# and runs the listener in its own place, in an environment that has that key
+# and does not have SESSION_KV_API_KEY.
+readonly FINDINGS_LISTENER_SCRIPT=/opt/defaults/scripts/findings_listener.py
+readonly FINDINGS_KEY_SCRIPT=/opt/defaults/scripts/findings_key.py
+# What findings_key.py exits with when SESSION_KV_API_KEY is empty
+# (findings_key.EXIT_NO_KEY): there is no findings key, and no later start
+# would have one, so the supervisor stops.
+readonly FINDINGS_KEY_EXIT_NO_KEY=78
 
 # The session-credential revocation process's restart policy
 # (start_session_revocations), fixed for the same reason. Short at the
@@ -662,6 +682,7 @@ envoy_pid=""
 watcher_pid=""
 drift_pid=""
 store_pid=""
+findings_pid=""
 revocations_pid=""
 
 # Shut down every supervised process and the subshell supervising it, given the
@@ -770,6 +791,7 @@ terminate() {
   [[ -z "${watcher_pid}" ]] || supervisors+=("${watcher_pid}")
   [[ -z "${drift_pid}" ]] || supervisors+=("${drift_pid}")
   [[ -z "${store_pid}" ]] || supervisors+=("${store_pid}")
+  [[ -z "${findings_pid}" ]] || supervisors+=("${findings_pid}")
   [[ -z "${revocations_pid}" ]] || supervisors+=("${revocations_pid}")
   # One shared drain budget, not one each: the three run concurrently and the pod's
   # grace period does not grow with the number of processes in the container.
@@ -1341,6 +1363,50 @@ start_audit_report_store() {
   store_pid=$!
 }
 
+# The findings listener (agents/platform/scripts/findings_listener.py), in the
+# api-proxy role only, for the reasons of the audit-report store above: the
+# broker's door to the findings routes of Session KV, which runs in the agent
+# container of this pod. On only with FINDINGS_LISTENER_ENABLED exactly `1`.
+# The operator does not set it and reserves the name. Supervised and
+# restarted in place like the store, and not on the credential path.
+#
+# It is the one process of this script that does not get the whole
+# environment: FINDINGS_KEY_SCRIPT starts it without SESSION_KV_API_KEY and
+# with the findings key, which opens the findings routes of Session KV and no
+# other route. With SESSION_KV_API_KEY empty there is no findings key: one
+# ALERT, and no listener.
+start_findings_listener() {
+  [[ "${FINDINGS_LISTENER_ENABLED:-}" == "1" ]] || return 0
+
+  if [ -z "${FINDINGS_LISTENER_ALLOWED_SUBJECT:-}" ] || [ -z "${FINDINGS_LISTENER_ALLOWED_POD_PREFIX:-}" ]; then
+    echo "start-services: ALERT FINDINGS_LISTENER_ALLOWED_SUBJECT or FINDINGS_LISTENER_ALLOWED_POD_PREFIX is empty, so the findings listener refuses every request with 403." >&2
+  fi
+
+  (
+    # The watcher supervisor's trap, for the same reason: see drain_supervised.
+    trap 'exit 0' TERM
+    delay="${FINDINGS_LISTENER_RETRY_MIN_SECONDS}"
+    while true; do
+      started=$SECONDS
+      status=0
+      "${PROXY_PYTHON}" "${FINDINGS_KEY_SCRIPT}" "${PROXY_PYTHON}" "${FINDINGS_LISTENER_SCRIPT}" || status=$?
+      if [[ "${status}" -eq "${FINDINGS_KEY_EXIT_NO_KEY}" ]]; then
+        echo "start-services: ALERT SESSION_KV_API_KEY is empty, so there is no findings key and the findings listener is not started" >&2
+        exit 0
+      fi
+      ran=$((SECONDS - started))
+      if [[ "${ran}" -ge "${FINDINGS_LISTENER_HEALTHY_RUN_SECONDS}" ]]; then
+        delay="${FINDINGS_LISTENER_RETRY_MIN_SECONDS}"
+      fi
+      echo "start-services: findings listener exited after ${ran}s; retrying in ${delay}s" >&2
+      sleep "${delay}"
+      delay=$((delay * 2))
+      [[ "${delay}" -le "${FINDINGS_LISTENER_RETRY_MAX_SECONDS}" ]] || delay="${FINDINGS_LISTENER_RETRY_MAX_SECONDS}"
+    done
+  ) &
+  findings_pid=$!
+}
+
 # The session-credential revocation process (`a2a session-revocations`,
 # a2a/sessionrevoke), in the broker role only: it subscribes to session turn
 # ends on the bus and answers credential_proxy.py's SessionTurnGate on a 0600
@@ -1396,6 +1462,7 @@ if [[ "${CREDENTIAL_PROXY_ROLE}" != "broker" && "${CREDENTIAL_PROXY_ROLE}" != "e
 fi
 if [[ "${CREDENTIAL_PROXY_ROLE}" == "api-proxy" ]]; then
   start_audit_report_store
+  start_findings_listener
 fi
 if [[ "${CREDENTIAL_PROXY_ROLE}" == "broker" ]]; then
   start_session_revocations

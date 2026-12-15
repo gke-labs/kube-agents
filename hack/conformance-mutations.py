@@ -3395,14 +3395,36 @@ MUTATIONS: list[Mutation] = [
         "agents/platform/scripts/findings_key.py",
         ('    if not key:\n        return ""\n', ''),
         "test_A3_no_findings_key_derives_from_an_empty_key",
-        "derive a findings key from an empty session-KV key: a fixed value anyone can compute",
+        "derive a findings key from an empty session-KV key: a fixed value anyone can compute. "
+        "NOISY by construction against the listener-start row, which holds that an empty key "
+        "gives the listener no environment",
     ),
     Mutation(
         "A3-findings-key-is-the-session-kv-key",
         "agents/platform/scripts/findings_key.py",
         ('return hmac.new(key.encode(TEXT_ENCODING), LABEL, hashlib.sha256).hexdigest()', 'return key'),
         "test_A3_no_findings_key_derives_from_an_empty_key",
-        "make the findings key the session-KV key itself, which every route takes",
+        "make the findings key the session-KV key itself, which every route takes. "
+        "NOISY by construction against the listener-start row, which holds that the findings key "
+        "in the listener's environment is not the session-KV key",
+    ),
+    Mutation(
+        "A3-findings-listener-forwards-a-delete",
+        "agents/platform/scripts/findings_listener.py",
+        ('    Route("PUT", ("publication", None), body=True),\n)',
+         '    Route("PUT", ("publication", None), body=True),\n    Route("DELETE", (None,)),\n)'),
+        "test_A3_the_findings_listener_forwards_the_findings_routes_alone",
+        "add a delete of one finding to the listener's allowlist, a route Session KV does not "
+        "declare -- the allowlist is then wider than the findings routes",
+    ),
+    Mutation(
+        "A3-findings-listener-forwards-the-callers-path",
+        "agents/platform/scripts/findings_listener.py",
+        ('            return route, FINDINGS_PREFIX + "".join("/" + segment for segment in segments)\n',
+         '            return route, raw_path.decode("ascii").split("?", 1)[0]\n'),
+        "test_A3_the_findings_listener_forwards_the_findings_routes_alone",
+        "forward the path as the caller wrote it, since its segments passed the check -- the path "
+        "that goes to Session KV is then the caller's text and not one built from the findings prefix",
     ),
     Mutation(
         "A3-impersonation-flags",
@@ -7262,6 +7284,48 @@ Mutation(
         "transcript",
     ),
     Mutation(
+        "A3-console-alerts-before-the-token-check",
+        "a2a/gateway/console_read.go",
+        ("\tsubject, err := identity.Verify(ctx, ask.Token)\n",
+         "\tif op == lib.ConsoleReadAlerts {\n\t\treturn consoleReports(ctx, r, TaskRequester{}, op, ask.Limit)\n\t}\n\tsubject, err := identity.Verify(ctx, ask.Token)\n"),
+        "test_A3_the_report_reads_take_the_routes_token_check",
+        "answer #alerts before checking the login, since every admitted person "
+        "reads it anyway -- anyone on the bus then reads every event run's report",
+    ),
+    Mutation(
+        "A3-console-reports-any-user-schedule",
+        "a2a/gateway/console_reports.go",
+        ("\t\tif *r.Creator == person {\n\t\t\treturn true", "\t\tif true {\n\t\t\treturn true"),
+        "test_A3_a_user_schedules_report_reaches_only_its_creator_or_an_explicit_tier",
+        "show a user schedule's reports to everyone admitted, since the console "
+        "checked the login -- every person then reads every private schedule's output",
+    ),
+    Mutation(
+        "A3-console-reports-default-tier-matches",
+        "a2a/gateway/console_reports.go",
+        (' && r.Tier != string(capability.TierRead)', ''),
+        "test_A3_a_user_schedules_report_reaches_only_its_creator_or_an_explicit_tier",
+        "match a record at the default tier like any other, since the reader "
+        "was listed explicitly -- a person pinned at read then reads every "
+        "unlisted creator's reports",
+    ),
+    Mutation(
+        "A3-console-reports-old-records-shown",
+        "a2a/gateway/console_reports.go",
+        ("\tdefault:\n\t\treturn false", "\tdefault:\n\t\treturn true"),
+        "test_A3_a_user_schedules_report_reaches_only_its_creator_or_an_explicit_tier",
+        "show records from before the origin field, since most were built-in "
+        "-- an older user schedule's reports then reach everyone",
+    ),
+    Mutation(
+        "A3-console-reports-name-the-creator",
+        "a2a/gateway/console_reports.go",
+        ("\t\tText: text, Truncated: cut,\n", "\t\tText: text + \" (\" + r.Tier + \")\", Truncated: cut,\n"),
+        "test_A3_a_report_page_never_names_a_creator_or_a_tier",
+        "say who made a report, since it helps the reader -- the creator's "
+        "pseudonym and tier then leave the gateway",
+    ),
+    Mutation(
         "A3-console-owner-claimed-behind-a-parked-turn",
         "a2a/gateway/gateway.go",
         (" && (msg.capRetry != 0 || !g.parkedAtCap(rec.Key)) {", " {"),
@@ -7370,6 +7434,103 @@ Mutation(
         "test_C1_the_report_store_listener_reads_only_reserved_env",
         "let an install point the JWKS fetch at a proxy -- a CR then points it at "
         "a server of its own, hands it the pod's token, and signs broker tokens",
+    ),
+    Mutation(
+        "C1-findings-listener-switch-unreserved",
+        "k8s-operator/internal/controller/findings_listener.go",
+        ("var findingsListenerEnvNames = []string{\n\tfindingsListenerEnabledEnv,\n",
+         "var findingsListenerEnvNames = []string{\n"),
+        "test_C1_the_findings_listener_is_off_and_its_names_are_reserved",
+        "leave the switch off the reserved list since the operator does not render it -- "
+        "spec.deployment.env can then start the listener",
+    ),
+    Mutation(
+        "C1-findings-listener-names-not-merged-as-reserved",
+        "k8s-operator/internal/controller/platformagent_manifests.go",
+        ("\tfor _, name := range findingsListenerEnvNames {\n\t\treserved[name] = struct{}{}\n\t}\n", ""),
+        "test_C1_the_findings_listener_is_off_and_its_names_are_reserved",
+        "drop the loop that reserves the listener's names, since the operator sets none of them -- "
+        "each of them then passes from spec.deployment.env to agent-api-auth",
+    ),
+    Mutation(
+        "C1-findings-listener-starts-without-its-switch",
+        "deploy/shared/start-services.sh",
+        ('  [[ "${FINDINGS_LISTENER_ENABLED:-}" == "1" ]] || return 0\n\n  if [ -z "${FINDINGS_LISTENER_ALLOWED_SUBJECT:-}" ]',
+         '  if [ -z "${FINDINGS_LISTENER_ALLOWED_SUBJECT:-}" ]'),
+        "test_C1_the_findings_listener_is_off_and_its_names_are_reserved",
+        "start the listener on each install and let its caller check refuse -- the listener then "
+        "runs where the operator did not turn it on",
+    ),
+    Mutation(
+        "C1-findings-listener-switch-rendered",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("            - name: AUDIT_REPORT_STORE_ENABLED\n              value: \"1\"\n",
+         "            - name: AUDIT_REPORT_STORE_ENABLED\n              value: \"1\"\n"
+         "            - name: FINDINGS_LISTENER_ENABLED\n              value: \"1\"\n"),
+        "test_C1_the_findings_listener_is_off_and_its_names_are_reserved",
+        "render the listener's switch beside the store's, so that the listener is ready for its first caller -- "
+        "the listener then runs on each install",
+    ),
+    Mutation(
+        "C1-findings-listener-reads-the-session-kv-key",
+        "agents/platform/scripts/findings_listener.py",
+        ('findings_api_key = os.environ.get(LISTENER_KEY_ENV, "").strip()',
+         'findings_api_key = (os.environ.get(LISTENER_KEY_ENV, "") or os.environ.get("SESSION_KV_API_KEY", "")).strip()'),
+        "test_C1_the_findings_listener_reads_only_reserved_env",
+        "fall back to the Session KV key when the listener has no findings key -- the listener "
+        "then forwards with the key that every route of Session KV takes",
+    ),
+    Mutation(
+        "C1-findings-listener-pod-prefix-unreserved",
+        "k8s-operator/internal/controller/findings_listener.go",
+        ("\tfindingsListenerAllowedSubjectEnv,\n\tfindingsListenerAllowedPodPrefixEnv,\n",
+         "\tfindingsListenerAllowedSubjectEnv,\n"),
+        "test_C1_the_findings_listener_reads_only_reserved_env",
+        "leave the pod-prefix name off the reserved list since nothing renders it -- "
+        "spec.deployment.env can then name the pod-name prefix the listener accepts",
+    ),
+    Mutation(
+        "C1-findings-listener-session-kv-address-from-env",
+        "agents/platform/scripts/findings_listener.py",
+        ('SESSION_KV_URL = "http://127.0.0.1:8699"\n',
+         'SESSION_KV_URL = os.environ.get("SESSION_KV_URL", "http://127.0.0.1:8699")\n'),
+        "test_C1_the_findings_listener_reads_only_reserved_env",
+        "let an install move Session KV -- a CR then points the listener at a server of its "
+        "own, and each forward sends that server the findings key",
+    ),
+    Mutation(
+        "C1-findings-listener-started-directly",
+        "deploy/shared/start-services.sh",
+        ('"${PROXY_PYTHON}" "${FINDINGS_KEY_SCRIPT}" "${PROXY_PYTHON}" "${FINDINGS_LISTENER_SCRIPT}" || status=$?',
+         '"${PROXY_PYTHON}" "${FINDINGS_LISTENER_SCRIPT}" || status=$?'),
+        "test_C1_the_findings_listener_starts_without_the_session_kv_key",
+        "start the listener's script directly, one program less -- its process then has the "
+        "container's environment, the Session KV key included",
+    ),
+    Mutation(
+        "C1-findings-listener-environment-keeps-the-session-kv-key",
+        "agents/platform/scripts/findings_key.py",
+        ("child = {name: value for name, value in environ.items() if name != SESSION_KV_AUTH_ENV}",
+         "child = dict(environ)"),
+        "test_C1_the_findings_listener_starts_without_the_session_kv_key",
+        "copy the whole environment for the listener and add the findings key -- the listener's "
+        "process then holds the Session KV key as well",
+    ),
+    Mutation(
+        "C1-findings-listener-environment-for-an-empty-key",
+        "agents/platform/scripts/findings_key.py",
+        ("    if not findings_api_key:\n        return None\n    child =", "    child ="),
+        "test_C1_the_findings_listener_starts_without_the_session_kv_key",
+        "give the listener an environment when there is no findings key and let it refuse each "
+        "request itself -- the start then runs a listener for an empty Session KV key",
+    ),
+    Mutation(
+        "C1-findings-listener-start-passes-its-own-environment",
+        "agents/platform/scripts/findings_key.py",
+        ("os.execvpe(command[0], command, child)", "os.execvpe(command[0], command, dict(os.environ))"),
+        "test_C1_the_findings_listener_starts_without_the_session_kv_key",
+        "run the command in the key program's own environment -- the listener's process then "
+        "holds the Session KV key and no findings key",
     ),
     Mutation(
         "C1-session-pod-gets-a-second-token",

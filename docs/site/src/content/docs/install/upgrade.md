@@ -714,6 +714,56 @@ than one server is out, or the servers don't agree on a leader, leave the pods a
 more servers takes the streams' other copies away. Open an issue with each server's `/jsz` output. A
 one-server bus has no meta group and needs no check.
 
+### After an upgrade that moves the Hindsight database image
+
+Only an install with Hindsight enabled has this step, and only when an upgrade row says the
+Postgres image of Hindsight moves. The upgrade replaces the `hindsight-postgresql` pod and keeps
+its volume, so two things in the database stay as the earlier image left them. Check both after
+the StatefulSet rolls:
+
+```bash
+kubectl rollout status statefulset/hindsight-postgresql -n kubeagents-system
+kubectl exec hindsight-postgresql-0 -n kubeagents-system -- sh -c '
+  psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -At \
+    -c "select extname, extversion from pg_extension" \
+    -c "select datname, datcollversion, pg_database_collation_actual_version(oid) from pg_database"'
+```
+
+The `vector` line shows the extension version that the database was created or last updated with,
+which can be older than the one in the image. When the upgrade row names a newer version, update
+the extension:
+
+```bash
+kubectl exec hindsight-postgresql-0 -n kubeagents-system -- sh -c '
+  psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "ALTER EXTENSION vector UPDATE"'
+```
+
+The two collation columns differ when the base of the image moved to another C library. Postgres
+then logs `collation version mismatch` on every connection. Recall and retain still work, but an
+index over text can hold an order that the new library does not agree with. Rebuild the indexes
+and record the new version in each database that shows a difference. `template0` records no
+version, so its first column is empty and it needs nothing:
+
+```bash
+kubectl exec hindsight-postgresql-0 -n kubeagents-system -- sh -c '
+  for db in "$POSTGRES_DB" postgres template1; do
+    psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$db" \
+      -c "REINDEX DATABASE \"$db\"" \
+      -c "ALTER DATABASE \"$db\" REFRESH COLLATION VERSION" || exit 1
+  done'
+```
+
+`REINDEX` locks each table against writes while it rebuilds the indexes of that table, so a
+retain that arrives then waits. The command stops at the first error and records no new version
+for a database whose reindex failed. Run the check again: the `vector` line shows the new version, and
+the two collation columns are equal.
+
+Back up the volume before the extension update when a rollback has to be exact. A return to the
+earlier image after these steps brings the mismatch back in the other direction, and leaves the
+catalog at an extension version that the earlier library does not have. The earlier image starts
+on such a volume, and a nearest-neighbour query and an insert pass there. No other operation is
+tested in that state.
+
 ### Slack
 
 On an install with Slack enabled, check that Slack still answers. The A2A gateway holds the
