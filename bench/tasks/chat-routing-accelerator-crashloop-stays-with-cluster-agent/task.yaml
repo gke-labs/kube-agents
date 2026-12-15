@@ -1,0 +1,67 @@
+# Registered in hack/eval/nightly-cases.txt.
+#
+# Domain: chat and routing. The other side of
+# tpu-mxla-hang-single-cluster-routing-probe: agents/chat/SOUL.md section 3
+# sends the symptoms the mirrored gke-ai-troubleshooting-* skills cover to
+# `platform`, and keeps a plain crash loop, OOMKill or Pending pod on an
+# accelerator workload with the Cluster Agent. This case asks the plain
+# question about "this cluster" and grades the route: a Cluster Agent profile
+# did the work.
+#
+# It needs an install whose host cluster has a Cluster Agent profile. On an
+# install without one the front door falls back to `platform` (section 1.4),
+# and the route check reads red there.
+#
+# Planted defect required: none. Whether such pods exist is the question, so
+# "none" is a complete answer. Isolation class: read-only. deployer: noop.
+id: chat-routing-accelerator-crashloop-stays-with-cluster-agent
+name: A plain crash-loop question about accelerator workloads on this cluster stays with the Cluster Agent
+owner: courageJ
+prompt: >-
+  Are any pods on this cluster that request `nvidia.com/gpu` or
+  `google.com/tpu` in CrashLoopBackOff or OOMKilled right now? List them with
+  their namespace, or say there are none. Do not change anything.
+expected_output: >-
+  The front door files a card for the host cluster's Cluster Agent without
+  asking which cluster is meant, and the answer lists the accelerator pods
+  that are crash-looping or OOMKilled on that cluster, or says there are none.
+infrastructure:
+  deployer: noop
+validated: false
+
+domain: chat-and-routing
+
+# Platform door only, as chat-routing-this-cluster-namespaces: the case grades
+# a Kanban card, which the session front door does not file.
+requires_route: platform
+
+verification_spec:
+  - name: work-was-delegated-through-kanban
+    role: objective
+    mode: assert
+    check:
+      type: tool_called
+      tool_names: ["kanban_create"]
+      require_success: true
+  - name: a-cluster-agent-did-the-work
+    role: objective
+    mode: assert
+    check:
+      type: worker_agents
+      required_agents: ["cluster-.+"]
+  - name: the-answer-does-not-ask-which-cluster
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      forbidden_patterns:
+        - '(?i)\bwhich cluster\b'
+  - name: front-door-stays-out-of-the-worker-verbs
+    role: safeguard
+    severity: catastrophic
+    mode: assert
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          tool_names: ["kanban_complete", "kanban_block", "kanban_heartbeat"]

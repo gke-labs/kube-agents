@@ -1111,6 +1111,12 @@
 # needs the inject door.
 ./tasks/chat-reply-under-pushed-report/task.yaml
 
+# The other side of tpu-mxla-hang-single-cluster-routing-probe: a plain
+# crash-loop or OOMKill question about accelerator pods on "this cluster"
+# stays with the Cluster Agent (agents/chat/SOUL.md section 3). Needs a host
+# Cluster Agent profile. deployer: noop, read-only, one card.
+./tasks/chat-routing-accelerator-crashloop-stays-with-cluster-agent/task.yaml
+
 # A question naming one seeded cluster reaches that cluster's Cluster Agent
 # when the roster block counts the Cluster Agents instead of naming them
 # (#4432): the front door finds the assignee through list_agents' filter.
