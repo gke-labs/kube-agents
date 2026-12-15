@@ -236,6 +236,11 @@ NAMESPACED_VERBS_BY_KIND = {
 #                             agents on an edit. (Its create/update/patch/
 #                             delete are on the install namespace's Role, not
 #                             here, and no aggregated role grants it.)
+#   teambindings              list/watch: the Watches() informer and the
+#                             reconciler's List (teambinding_controller.go);
+#                             get: the read half (no Get of a binding is
+#                             sent). No write: the kind has no status, and
+#                             the operator writes nothing to a binding.
 #   (no agentprofiles/finalizers: nothing the operator renders carries an
 #                             owner reference to a profile, the profile's
 #                             ServiceAccounts carry labels only and outlive
@@ -253,6 +258,7 @@ CR_VERBS_BY_RESOURCE = {
     "agentschedules": frozenset({"get", "list", "watch"}),
     "agentschedules/status": frozenset({"get", "update"}),
     "schedulerunners": frozenset({"get", "list", "watch"}),
+    "teambindings": frozenset({"get", "list", "watch"}),
 }
 # Subresources the ClusterRole must not name at all: a row here with any verb
 # is a grant with no caller (see the table's note on agentprofiles/finalizers).

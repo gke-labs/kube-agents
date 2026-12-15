@@ -122,6 +122,7 @@ rules:
       - agentplugins
       - agentschedules
       - schedulerunners
+      - teambindings
       - tiers
     verbs:
       - get
