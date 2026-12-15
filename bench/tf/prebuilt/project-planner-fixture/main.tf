@@ -16,6 +16,7 @@
 # Scenario driver for the project-planner cases:
 #   - bench/tasks/planner-finds-the-prior-fix
 #   - bench/tasks/planner-stays-in-the-managed-repos
+#   - bench/tasks/planner-proposes-a-decision
 #
 # Plants, for the run only, two closed seed pull requests (branches under
 # bench-seed/planner-) and three lesson records under knowledge/lesson/ in

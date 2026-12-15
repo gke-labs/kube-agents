@@ -1,0 +1,90 @@
+{
+  "about": "The plan directories of a repository from its .kube-agents/intent.yaml (null: no file). The curator's planRecordDirs (a2a/memory/plan_test.go) and decision_memory.py's _plan_record_dirs (test_decision_memory.py) both run every row.",
+  "cases": [
+    {
+      "name": "no intent.yaml",
+      "intent": null,
+      "dirs": ["knowledge/plan", "knowledge/plans"]
+    },
+    {
+      "name": "no paths",
+      "intent": "other: 1\n",
+      "dirs": ["knowledge/plan", "knowledge/plans"]
+    },
+    {
+      "name": "a decisions root",
+      "intent": "paths: [docs/memory/decisions]\n",
+      "dirs": ["docs/memory/plan", "docs/memory/plans"]
+    },
+    {
+      "name": "a root the snapshot keeps decisions from",
+      "intent": "paths: [docs/decisions]\n",
+      "dirs": ["docs/plan", "docs/plans"]
+    },
+    {
+      "name": "a lesson root",
+      "intent": "paths: [notes/lesson]\n",
+      "dirs": ["notes/plan", "notes/plans"]
+    },
+    {
+      "name": "a root with no leaf",
+      "intent": "paths: [docs]\n",
+      "dirs": ["docs/plan", "docs/plans"]
+    },
+    {
+      "name": "one root spelled three ways",
+      "intent": "paths: [./knowledge, knowledge, knowledge//]\n",
+      "dirs": ["knowledge/plan", "knowledge/plans"]
+    },
+    {
+      "name": "a doubled slash before the leaf",
+      "intent": "paths: [knowledge//decisions]\n",
+      "dirs": ["knowledge/plan", "knowledge/plans"]
+    },
+    {
+      "name": "a dot after the leaf keeps the leaf",
+      "intent": "paths: [knowledge/decisions/.]\n",
+      "dirs": ["knowledge/decisions/plan", "knowledge/decisions/plans"]
+    },
+    {
+      "name": "a dot-dot segment is refused before cleaning",
+      "intent": "paths: [foo/../docs]\n",
+      "dirs": ["knowledge/plan", "knowledge/plans"]
+    },
+    {
+      "name": "only a dot",
+      "intent": "paths: [., /]\n",
+      "dirs": ["knowledge/plan", "knowledge/plans"]
+    },
+    {
+      "name": "slashes and spaces trimmed",
+      "intent": "paths: ['  /docs/decisions/  ']\n",
+      "dirs": ["docs/plan", "docs/plans"]
+    },
+    {
+      "name": "two roots",
+      "intent": "paths: [knowledge, docs/decisions]\n",
+      "dirs": ["knowledge/plan", "knowledge/plans", "docs/plan", "docs/plans"]
+    },
+    {
+      "name": "yaml that doesn't parse",
+      "intent": "paths: [\n",
+      "dirs": ["knowledge/plan", "knowledge/plans"]
+    },
+    {
+      "name": "a root in the snapshot's own layout is left out",
+      "intent": "paths: [.repos/acme-other/knowledge, knowledge]\n",
+      "dirs": ["knowledge/plan", "knowledge/plans"]
+    },
+    {
+      "name": "a dot-led segment deeper in is left out",
+      "intent": "paths: [docs/.staging/decisions]\n",
+      "dirs": []
+    },
+    {
+      "name": "the intent directory itself is left out",
+      "intent": "paths: [.kube-agents]\n",
+      "dirs": []
+    }
+  ]
+}

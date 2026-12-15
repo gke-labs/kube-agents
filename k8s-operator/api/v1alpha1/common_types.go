@@ -293,6 +293,10 @@ var SensitiveEnvVars = map[string]struct{}{
 	"NATS_USER":         {},
 	"NATS_PASSWORD":     {},
 	"VCS_FORGES_CONFIG": {},
+	// EXTERNAL_MCP_SERVERS_CONFIG names the file with the external MCP
+	// servers that are on (spec.integration.mcpServers). An override would
+	// point the broker at a list the operator did not render.
+	"EXTERNAL_MCP_SERVERS_CONFIG": {},
 	// Universe-domain variables decide which Google API host receives the
 	// credential proxy's cloud-platform access token and which universe the
 	// watchers and relays address. Only spec.harness.universeDomain (or the
@@ -425,10 +429,12 @@ func A2ANATSCAMountPathOverlaps(p string) bool {
 }
 
 // ReservedVolumePrefixes lists volume name prefixes reserved for operator-managed
-// forge credential and CA projections (`vcs-forge-credentials-*`, `vcs-forge-ca-*`).
+// forge credential and CA projections (`vcs-forge-credentials-*`, `vcs-forge-ca-*`)
+// and external MCP server credential projections (`external-mcp-credentials-*`).
 var ReservedVolumePrefixes = []string{
 	ForgeCredentialVolumePrefix,
 	ForgeCAVolumePrefix,
+	ExternalMCPCredentialVolumePrefix,
 }
 
 // BusCredentialRouteKind says which of the two sources a user-authored volume
@@ -1181,8 +1187,10 @@ type TuningSpec struct {
 	// the bridge runs more workers than its default of 2, where fewer is
 	// offered too (the operator's A2A_BRIDGE_CONCURRENCY for the bridge it
 	// renders, BRIDGE_CONCURRENCY for a bridge sidecar the CR declares) -
-	// and none is a stream edit, because max_consumers is the one limit
-	// nats-server will not change on a stream that already exists: lower
+	// and none is a stream edit: a nats-server before 2.12 will not change
+	// max_consumers on a stream that already exists, and on a bus whose
+	// servers all run 2.12 or later, where it would, provisioning does not
+	// make that change yet: lower
 	// this number (or that worker count) until it fits the stream, or
 	// delete TASKS and let provisioning recreate it at the width this
 	// number asks for, paying the task history the stream was holding.
@@ -1392,13 +1400,15 @@ type TuningSpec struct {
 // +kubebuilder:validation:XValidation:rule="(has(self.restartGraceSeconds) ? self.restartGraceSeconds : 60) >= 2 * (has(self.renewSeconds) ? self.renewSeconds : 20)",message="restartGraceSeconds must be at least two renewSeconds (defaults 60 and 20), so a live worker renews at least twice inside a restarted dispatcher's grace"
 type ProfileTuning struct {
 	// Ceiling is the most profile tasks running at once across every profile
-	// on the install, of every kind. The dispatcher keeps two disjoint
+	// on the install, of every kind but the script share's runs
+	// (ScriptReserve), which sit outside it. The dispatcher keeps two disjoint
 	// reserves in it, ChildReserve for child tasks (so waiting parents can't
-	// hold every slot) and max(1, ceil(Ceiling/3)) for interactive tiers (so
-	// unattended work can't starve people), trimmed child first to leave at
-	// least one slot for top-level unattended work. With the default
-	// reserves, ceilings of 1, 2 and 4 can't honour both in full, and the
-	// PlatformAgent warns. The profile namespace's pod quota is derived
+	// hold every slot) and max(1, Ceiling/3 rounded to the nearest) for
+	// interactive tiers (so unattended work can't starve people), trimmed
+	// child first to leave at least one slot for top-level unattended work.
+	// With the default reserves, raising the ceiling never lowers the slots
+	// left for that work, and ceilings of 1 and 2 can't honour both reserves
+	// in full, so the PlatformAgent warns. The profile namespace's pod quota is derived
 	// from it. Absent means maxInProgress's resolved value, so an install's
 	// footprint doesn't jump while both exist (spec-profiles-dispatch.md).
 	// +kubebuilder:validation:Minimum=1
@@ -1415,6 +1425,20 @@ type ProfileTuning struct {
 	// +kubebuilder:validation:Maximum=999
 	// +optional
 	ChildReserve *int `json:"childReserve,omitempty"`
+
+	// ScriptReserve is the script share: slots outside Ceiling that only
+	// helper script runs take (a schedule's or trigger's run of a profile
+	// script, which runs no model). While it is above 0 a script run waits
+	// for the share and never takes a ceiling slot, so helper scripts can't
+	// crowd out scheduled model runs; a script child still counts as a child
+	// on Ceiling. The profile namespace's Job pod quota grows by twice it
+	// under Job mode, where script runs run. Absent means 2 when any bound profile
+	// declares spec.scripts, 0 otherwise. 0 puts script runs back on the
+	// ceiling's shared slots.
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=100
+	// +optional
+	ScriptReserve *int `json:"scriptReserve,omitempty"`
 
 	// LeaseSeconds is how long a task's liveness lease lasts without a
 	// renewal before the dispatcher fails the task (it is never re-run).
@@ -1498,6 +1522,14 @@ const MaxProfileWarmReplicas = 100
 // MaxProfileCeiling is ProfileTuning.Ceiling's maximum, which the ceiling
 // also holds to when it defaults to maxInProgress.
 const MaxProfileCeiling = 1000
+
+// MaxProfileScriptReserve is ProfileTuning.ScriptReserve's maximum, the
+// dispatcher's own bound on its script share.
+const MaxProfileScriptReserve = 100
+
+// DefaultProfileScriptReserve is ProfileTuning.ScriptReserve's value when
+// it is absent and some bound profile declares spec.scripts.
+const DefaultProfileScriptReserve = 2
 
 // The ProfileTuning defaults. The ceiling's is maxInProgress's resolved
 // value, which the controller owns, and ChildReserve's is derived from the

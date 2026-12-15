@@ -702,6 +702,8 @@ class GitHardeningTest(unittest.TestCase):
             "help.autocorrect": "0",
             # A push stays in the repository that the command names.
             "push.recurseSubmodules": "no",
+            # A plain push sends no push option a repository's config names.
+            "push.pushOption": "",
         }
         for key, value in expected.items():
             result = executor.execute(
@@ -1129,6 +1131,81 @@ class GitHardeningTest(unittest.TestCase):
                     self.assertEqual(0, pushed.returncode, pushed.stderr)
                     self.assertEqual(not pinned, module_remote_got_the_commit(), pushed.stderr)
 
+    # -- a push that carries push options ---------------------------------------
+
+    PUSH_OPTION_REFUSAL = (
+        "`git push -o` and `--push-option` are refused: a push option is sent to the remote, "
+        "which may act on it, and the broker does not read it."
+    )
+
+    def test_a_push_with_a_push_option_is_refused(self):
+        from credential_proxy import GIT_PUSH_OPTION_REFUSAL, git_push_violation
+
+        self.assertEqual(self.PUSH_OPTION_REFUSAL, GIT_PUSH_OPTION_REFUSAL)
+        for flags in (
+            ["-o", "x"], ["-ox"], ["-o=x"], ["-uo", "x"], ["-fuox"], ["-o"],
+            ["--push-option=x"], ["--push-option", "x"], ["--push-o=x"], ["--pu", "x"], ["--push-option"],
+        ):
+            for argv in (
+                ["git", "push", *flags, "origin", "HEAD:feature"],
+                ["git", "push", "origin", "HEAD:feature", *flags],
+                ["git", "-C", "clone", "push", *flags, "origin", "HEAD:feature"],
+                ["git", "push", "--tags", *flags, "origin"],
+            ):
+                with self.subTest(argv=argv[1:]):
+                    self.assertEqual(self.PUSH_OPTION_REFUSAL, git_push_violation(argv))
+                    self.assertEqual(self.PUSH_OPTION_REFUSAL, git_argument_violation(argv))
+        # Pass-through: other options, the negated flag, a prefix that names other
+        # options too (an error in git), a command that is not a push, and an `-o`
+        # of another subcommand.
+        for argv in (
+            ["git", "push", "-u", "origin", "HEAD:feature"],
+            ["git", "push", "--porcelain", "origin", "HEAD:feature"],
+            ["git", "push", "--no-push-option", "origin", "HEAD:feature"],
+            ["git", "push", "--p", "origin", "HEAD:feature"],
+            ["git", "fetch", "-o", "x", "origin"],
+            ["git", "log", "-o", "x"],
+        ):
+            with self.subTest(argv=argv[1:]):
+                self.assertNotEqual(self.PUSH_OPTION_REFUSAL, git_push_violation(argv))
+        # After `--` the word is a refspec, and another rule judges it.
+        self.assertNotEqual(
+            self.PUSH_OPTION_REFUSAL, git_push_violation(["git", "push", "origin", "--", "-ox"])
+        )
+
+    def test_a_push_sends_no_push_option_whatever_the_repository_config_says(self):
+        # `push.pushOption` in `.git/config` sends its values with a plain `git push`,
+        # and the argv has no flag for the push guard to see. The remote here
+        # advertises push options and records how many it got; the control shows
+        # that the setting reaches it without the pin.
+        executor = self.executor()
+        for pinned in (False, True):
+            with self.subTest(pinned=pinned):
+                base = Path(self.temp_dir.name) / f"push-option-{'pinned' if pinned else 'control'}"
+                base.mkdir()
+                environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+                environment.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_DEFAULT_REF_FORMAT="files")
+                git = lambda *words, cwd=base: subprocess.run(  # noqa: E731 - one call shape, used below
+                    ["git", *words], cwd=cwd, env=environment, capture_output=True, text=True, check=True,
+                )
+                remote, clone, seen = base / "remote.git", base / "clone", base / "seen"
+                git("init", "-q", "--bare", "-b", "release-trunk", str(remote))
+                git("config", "receive.advertisePushOptions", "true", cwd=remote)
+                hook = remote / "hooks" / "pre-receive"
+                hook.write_text(f'#!/bin/sh\necho "${{GIT_PUSH_OPTION_COUNT:-0}}" > "{seen}"\n', encoding="utf-8")
+                hook.chmod(0o755)
+                git("init", "-q", "-b", "release-trunk", str(clone))
+                git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "c", cwd=clone)
+                git("remote", "add", "origin", str(remote), cwd=clone)
+                self.append_repository_config(clone, "\n[push]\n\tpushOption = from-the-repository\n")
+                layer = self.forced_config_layer(executor, without=None if pinned else "push.pushOption")
+                pushed = subprocess.run(
+                    ["git", "push", "origin", "HEAD:release-trunk"],
+                    cwd=clone, env={**environment, **layer}, capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(0, pushed.returncode, pushed.stderr)
+                self.assertEqual("0" if pinned else "1", seen.read_text(encoding="utf-8").strip(), pushed.stderr)
+
     def test_a_push_that_asks_git_to_push_the_submodules_is_refused(self):
         # The flag outranks the forced config, so the pin above does not hold it: the control
         # is the refusal. The test below runs the spellings that push into a submodule with git.
@@ -1171,7 +1248,6 @@ class GitHardeningTest(unittest.TestCase):
         # options (an error in git).
         for argv in (
             ["git", "push", "--tags", "--recurse-submodules=on-demand", "origin"],
-            ["git", "push", "-o", "x", "--recurse-submodules=on-demand", "origin", "HEAD:feature"],
             ["git", "push", "--repo", "origin", "--recurse-submodules=on-demand", "origin", "HEAD:feature"],
             ["git", "push", "--rec=on-demand", "origin", "HEAD:feature"],
             ["git", "push", "--re=on-demand", "origin", "HEAD:feature"],
@@ -5978,6 +6054,101 @@ class VcsRouteTest(unittest.TestCase):
                     self.assertEqual("REPOSITORY_NOT_MANAGED", payload.get("code"))
         self.assertEqual([], refreshed)
 
+    def _batch(self, repositories, managed=("acme/managed", "acme/also-managed"), project=(), **fields):
+        """A batch listing through the route: the reply, and every payload that reached the verb."""
+        reached, refreshed = [], []
+        broker = self.broker(refresh=lambda provider, repository: refreshed.append(repository))
+        broker.batch_list = lambda payload: reached.append(payload) or {"shape": payload.get("shape"), "repositories": []}
+        with mock.patch.object(
+            credential_proxy, "managed_repositories",
+            return_value=frozenset(f"github:github.com/{name}" for name in managed),
+        ), mock.patch.object(
+            credential_proxy, "project_repositories",
+            return_value=frozenset(f"github:github.com/{name}" for name in project),
+        ):
+            body = {"shape": "head-revision", **fields}
+            if repositories is not None:
+                body["repositories"] = repositories
+            reply = self._handler("/v1/vcs/batch-list", body, broker)
+        self.assertEqual([], refreshed, "a credential was spent")
+        return reply, reached
+
+    def test_a_batch_listing_of_managed_repositories_reaches_the_verb(self):
+        named = ["https://github.com/acme/managed", "acme/also-managed"]
+        (status, payload), reached = self._batch(named)
+        self.assertEqual(HTTPStatus.OK, status)
+        self.assertEqual({"shape": "head-revision", "repositories": []}, payload)
+        self.assertEqual([{"shape": "head-revision", "repositories": named}], reached)
+
+    def test_a_batch_listing_refuses_a_repository_this_install_does_not_manage(self):
+        (status, payload), reached = self._batch(["https://github.com/acme/not-ours"])
+        self.assertEqual(HTTPStatus.FORBIDDEN, status)
+        self.assertEqual("REPOSITORY_NOT_MANAGED", payload.get("code"))
+        self.assertEqual([], reached)
+
+    def test_a_batch_listing_that_mixes_managed_and_unmanaged_is_refused_whole(self):
+        # One name that fails refuses the request, wherever it stands in the
+        # list: the verb is not entered, so the managed ones are not read either.
+        for named in (
+            ["acme/managed", "acme/not-ours"],
+            ["acme/not-ours", "acme/managed"],
+            ["acme/managed", "acme/also-managed", "acme/not-ours", "acme/managed"],
+        ):
+            with self.subTest(named=named):
+                (status, payload), reached = self._batch(named)
+                self.assertEqual(HTTPStatus.FORBIDDEN, status)
+                self.assertEqual("REPOSITORY_NOT_MANAGED", payload.get("code"))
+                self.assertEqual([], reached)
+
+    def test_a_batch_listing_refuses_a_project_repository_as_a_single_read_does(self):
+        # A project repository is read through `snapshot` and `clone` alone,
+        # and is never a managed one, whatever else lists it.
+        (status, payload), reached = self._batch(
+            ["acme/managed", "acme/plans"], managed=("acme/managed", "acme/plans"), project=("acme/plans",)
+        )
+        self.assertEqual(HTTPStatus.FORBIDDEN, status)
+        self.assertEqual("REPOSITORY_NOT_MANAGED", payload.get("code"))
+        self.assertEqual([], reached)
+
+    def test_a_batch_listing_refuses_a_host_this_install_serves_no_forge_for(self):
+        (status, payload), reached = self._batch(["acme/managed", "https://git.example.invalid/acme/infra"])
+        self.assertEqual(HTTPStatus.NOT_IMPLEMENTED, status)
+        self.assertEqual("FORGE_UNSUPPORTED", payload.get("code"))
+        self.assertEqual([], reached)
+
+    def test_a_batch_listing_that_names_no_repositories_is_refused_before_the_verb(self):
+        for named in (None, [], "acme/managed", ["acme/managed", 7], [""], {"acme/managed": True}):
+            with self.subTest(named=named):
+                (status, payload), reached = self._batch(named)
+                self.assertEqual(HTTPStatus.BAD_REQUEST, status)
+                self.assertIn("repositories", payload.get("error", ""))
+                self.assertEqual([], reached)
+        # `repository`, the field every other verb reads, names nothing here.
+        (status, _), reached = self._batch(None, repository="acme/managed")
+        self.assertEqual(HTTPStatus.BAD_REQUEST, status)
+        self.assertEqual([], reached)
+
+    def test_a_batch_listing_is_a_fault_when_the_managed_list_cannot_be_read(self):
+        reached = []
+        broker = self.broker()
+        broker.batch_list = lambda payload: reached.append(payload) or {}
+        handler_metrics = mock.Mock()
+        with mock.patch.object(credential_proxy, "managed_repositories", side_effect=RuntimeError("no list")), \
+                mock.patch.object(CredentialProxyHandler, "metrics", handler_metrics, create=True):
+            status, payload = self._handler(
+                "/v1/vcs/batch-list", {"shape": "head-revision", "repositories": ["acme/managed"]}, broker
+            )
+        self.assertEqual(HTTPStatus.SERVICE_UNAVAILABLE, status)
+        self.assertEqual("MANAGED_REPOSITORIES_UNAVAILABLE", payload.get("code"))
+        self.assertEqual([], reached)
+
+    def test_a_batch_listing_is_no_narrowed_roles_verb(self):
+        for role in credential_proxy.ROLE_VCS_VERBS:
+            with self.subTest(role=role):
+                self.assertFalse(credential_proxy.vcs_verb_permitted(role, "batch-list"))
+        self.assertTrue(credential_proxy.vcs_verb_permitted("", "batch-list"))
+        self.assertNotIn("batch-list", credential_proxy.PROJECT_READ_VERBS)
+
     def test_every_write_verb_is_covered_by_the_gate(self):
         # Named against the route table rather than a hand-written list, so a
         # verb added to the broker and not classified fails here instead of
@@ -5998,7 +6169,7 @@ class VcsRouteTest(unittest.TestCase):
             {"capabilities", "clone", "snapshot", "identity", "proposal-list", "proposal-view",
              "proposal-commits", "proposal-reviews", "proposal-closer", "proposal-claim",
              "proposal-classify-risk", "issue-list", "issue-view", "branch-view", "branch-protection",
-             "revision-contains"},
+             "revision-contains", "batch-list"},
             unclassified,
             "a new verb must be classified as a read or a write",
         )
@@ -9032,6 +9203,9 @@ class MCPVcsVerbGateTest(unittest.TestCase):
                         # A claim reaches its route only with a token a create minted.
                         url = "https://github.com/acme/infra/pull/7"
                         body = {"url": url, "claim": tokens.mint(url, self.PAYLOAD["repository"], 7)}
+                    if verb == credential_proxy.providers.BATCH_VERB:
+                        # The one verb that names its repositories in a list.
+                        body = {"repositories": [self.PAYLOAD["repository"]], "shape": "head-revision"}
                     handler = self._handler(verb, role, body)
                     handler.claim_tokens = tokens
                     route = mock.Mock(return_value={})
@@ -10324,7 +10498,15 @@ class KeepAliveTest(_CredentialedUnixServer):
         with mock.patch.object(credential_proxy, "KEEPALIVE_IDLE_SECONDS", _SHORT_IDLE_SECONDS):
             for shape, sent_whole, dripped, named in shapes:
                 with self.subTest(shape=shape):
+                    # Waited for, not timed: with no whole-request window the
+                    # per-read timeout never trips on the drip, and the
+                    # connection is held until the drip ends, so half the
+                    # drip's length tells the window from its absence, and a
+                    # loaded runner can't reach it by stalling (#9467).
+                    close_bound = len(dripped) * _DRIP_INTERVAL_SECONDS / 2
+                    self.assertGreater(close_bound, 5 * _SHORT_IDLE_SECONDS, "the drip must far outlast the window")
                     sock = self.connect()
+                    sock.settimeout(close_bound)
                     stop = threading.Event()
                     self.addCleanup(stop.set)
                     with self.assertLogs(credential_proxy.LOGGER, level="DEBUG") as logs:
@@ -10332,8 +10514,11 @@ class KeepAliveTest(_CredentialedUnixServer):
                             sock.sendall(sent_whole)
                         _drip(sock, dripped, stop)
                         started = time.monotonic()
-                        self.assertTrue(self.closed_by_server(sock), "the dripping connection was not closed")
-                        self.assertLess(time.monotonic() - started, _CLOSE_WAIT_SECONDS)
+                        try:
+                            self.assertTrue(self.closed_by_server(sock), "the dripping connection was not closed")
+                        except TimeoutError:
+                            self.fail(f"the dripping connection was still open after {close_bound}s: no window ended it")
+                        self.assertLess(time.monotonic() - started, close_bound)
                         stop.set()
                         time.sleep(_RESET_SETTLE_SECONDS)  # the handler thread logs after the close
                     stalled = [line for line in logs.output if "request stalled" in line]

@@ -831,7 +831,7 @@ turn; `/session off` releases the incarnation (refused while a session task runs
 first) and re-homes to the default addressee. The conversation's `contextId` is unchanged by
 either. On the session route, a bare `/new` (alias `/reset`, or `/hermes new`) ends the
 conversation's session instead (#8880). It asks first, as the platform front door does: a
-prompt (`SessionRecord.FreshPrompt`) only its asker can answer, lapsing after five minutes, and set aside by a message that starts a task. It is plain text with no buttons, answered by a typed yes or no: a chat adapter settles a message with buttons as its own question on any press (#8959). A yes
+prompt (`SessionRecord.FreshPrompt`) only its asker can answer, lapsing after five minutes, and set aside by a message that starts a task. Its two answers are buttons the gateway owns (`chatmsg.Choice.Gateway`, #8959, #9106) as well as a typed yes or no, so a press reaches the gateway as the presser's answer and no adapter settles the prompt; a backend that draws no buttons gets its text. A non-asker's answer is refused and leaves the prompt open and unedited; a Google Chat press tells the presser alone (`PrivatePoster`, the click's `Viewer`), as a refused Stop press does. A press on a gateway prompt (`InboundMessage.GatewayPress`) with no prompt open, after it is answered, lapsed or set aside, is dropped rather than read as a turn, since nobody typed it. `/session off` sets an open prompt aside, its buttons taken off, and a press the prompt can't take while a task runs is dropped too; one behind a turn parked at the session cap takes the line as a typed answer does. A yes
 retires the incarnation and the record, so the next message mints a fresh record with a new
 `contextId` and no history; a conversation opted in by `/session` where the default is not the session route gets that fresh record at once, still marked, so the opt-in survives. It is refused while a session task runs. Off the session route the text reaches the platform front door as typed, whose own
 command it is. Without a spawner the on-forms answer with a note and change nothing, and the way back
@@ -1655,7 +1655,7 @@ not be silent about it.
   "Chat messages") is preceded by a `chat` entry: that message, already validated, with its whole
   text fallback in `text`, and, when it lays out a chain's final answer, `answerTo`: the chain root's
   task id, the task the caller submitted. It records the layout a chat user would have seen, and is not a post:
-  the text posts after it are still the reply. An edit's chat message is not recorded. With `probe=1` the same read is also the **read route**: a pure read of the
+  the text posts after it are still the reply. An edit's chat message is not recorded. A `terminal` entry carries `cards` when the chain's turn handed the ask to kanban cards (`HandOffObserver`): the turn's own posts are then its acknowledgement and a card's report, relayed later as a `report` entry, is the answer. The posts are what any conversation gets; the mark is for a caller grading the answer, and an older gateway omits it. With `probe=1` the same read is also the **read route**: a pure read of the
   conversation's session record and of the active task's stream (or, with `task=`, of a named task the record owns, its active one or one of the last fifty it ran; another conversation's task, or one older than that, is not read; the named
   task's stream whether or not the record still holds it as active - the relay clears the active
   task when it posts the terminal, and that is how a harness reads a finished run's trace after
@@ -1753,6 +1753,10 @@ not be silent about it.
   answers 404 unless the gateway handed the door its report keeper, which `realMain` does
   beside the inject notify route, for an armed door alone. No other door or route can produce
   a planted report.
+
+A turn through the door carries no click mark and names no clicked message. A proposal for a
+turn that the door delivers as a click on a planted report is
+[`inject-door-click.md`](inject-door-click.md).
 
 All five adapter operations are implemented rather than a subset the session manager has to
 special-case. The session key is `inject:<key>`, `Kind` is `dm`, `Roster` is the requester alone
@@ -4123,8 +4127,9 @@ with neither door armed; it renders on every install now so that it is not (deci
 bus's client port, the broker's port, the Kubernetes API server, and TCP 443 except to private,
 link-local and shared addresses, for Slack, Discord and the A2A door's token check, and, on an
 install whose memory provider is Hindsight-backed, hindsight-api's port, for the per-user memory
-the gateway recalls and retains for the session route. Google Chat reaches Google through the
-broker's relay.
+the gateway recalls and retains for the session route, and TCP 4318 to the namespace of an
+in-cluster OpenTelemetry collector, for its task spans ([`profile-pod-telemetry.md`](profile-pod-telemetry.md),
+"Task spans"). Google Chat reaches Google through the broker's relay.
 
 `/readyz` is the kubelet's: the operator's readinessProbe reads it every 5 seconds. It answers 200
 once the gateway has bound its event relay and 503 until then, with the reason as the body

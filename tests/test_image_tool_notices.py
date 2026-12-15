@@ -83,9 +83,21 @@ SANDBOX_TOOLS = (
         copy="COPY --from=yq-builder --chmod=0644 /out/LICENSE /usr/share/licenses/yq/LICENSE",
     ),
     Tool("kubectl", "-o /usr/local/libexec/kubectl ", (KUBERNETES_TAR,)),
-    Tool("helm", "/usr/local/bin/helm "),
-    Tool("leeway", "-C /usr/local/bin leeway "),
-    Tool("tofu", "-C /usr/local/bin tofu "),
+    Tool(
+        "helm",
+        "helm version --short",
+        copy="COPY --from=helm-builder --chmod=0644 /out/LICENSE /usr/share/licenses/helm/LICENSE",
+    ),
+    Tool(
+        "leeway",
+        "leeway version",
+        copy="COPY --from=leeway-builder --chmod=0644 /out/LICENSE /usr/share/licenses/leeway/LICENSE",
+    ),
+    Tool(
+        "tofu",
+        "tofu version",
+        copy="COPY --from=tofu-builder --chmod=0644 /out/LICENSE /usr/share/licenses/tofu/LICENSE",
+    ),
 )
 WORKER_TOOLS = (Tool("kubectl", "-o /usr/local/libexec/kubectl ", (KUBERNETES_TAR,)),)
 CREDENTIAL_PROXY_TOOLS = (
@@ -207,7 +219,7 @@ class ImageToolNoticesTest(unittest.TestCase):
                     self.assertNotEqual(faults(text.replace(f"test -s {LICENSES_ROOT}/{tool.name}/{license_file}", "true"), tool), [])
                 if tool.copy is not None:
                     self.assertNotEqual(faults(text.replace(tool.copy, "RUN true"), tool), [])
-                    self.assertNotEqual(faults(text.replace(tool.copy, tool.copy.replace("--from=yq-builder ", "--from=base ")), tool), [])
+                    self.assertNotEqual(faults(text.replace(tool.copy, tool.copy.replace(f"--from={tool.name}-builder ", "--from=base ")), tool), [])
                 for download in tool.downloads:
                     self.assertRegex(download.url, VERSION_IN_URL)
                     check = f'echo "${{{download.digest_arg}}}  {download.file}" | sha256sum -c -'
