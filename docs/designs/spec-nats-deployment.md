@@ -78,8 +78,9 @@ is reported stuck (`A2ABusServerVersion` False, `HopStuck`, with `Degraded` and 
 event), and the bus stays on it: every hop is a version upstream supports, so the operator never
 rolls back, and takes the next step itself once the hop passes. For a hop image that won't
 pull, the message says how to use another reference at the same version: a changed
-`a2aBus.hopImages` entry is rendered only from a repository other than the running image's, since
-the walk keeps a running image of the step's version from its own repository or the step's; a
+`a2aBus.hopImages` entry is rendered only when the running image's repository is neither the bus
+image's nor the new entry's, since the walk keeps a running image of the step's version from either
+(so on a Docker Hub install no entry change is); a
 same-repository correction goes on the StatefulSet by hand; and the stuck pod is deleted once the
 StatefulSet names the new reference. An image set in
 `A2A_NATS_IMAGE` (the chart sets it from `a2aBus.images.nats`) at a version other than the

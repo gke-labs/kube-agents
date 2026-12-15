@@ -229,7 +229,7 @@ func TestAHopThatNeverPassesIsReportedStuckAfter15Minutes(t *testing.T) {
 // gives: no partition step, no image set back.
 func checkHopStuckFixUp(t *testing.T, msg string) {
 	t.Helper()
-	for _, want := range []string{"a2aBus.hopImages", a2aNATSHopImagesEnvVar, "same version", "another repository", "by hand", "is ignored", "Once the StatefulSet names the new reference, delete the pod", "no partition step", a2aBusImageHeldConditionType} {
+	for _, want := range []string{"a2aBus.hopImages", a2aNATSHopImagesEnvVar, "same version", "the running image's repository is neither the bus image's", "a partition above its ordinal", "by hand", "is ignored", "Once the StatefulSet names the new reference, delete the pod", "no partition step", a2aBusImageHeldConditionType} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("message lacks %q: %s", want, msg)
 		}
@@ -262,6 +262,12 @@ func TestAHopImageFixGoesThroughTheRepositoryRule(t *testing.T) {
 	// The same correction set on the StatefulSet by hand is kept.
 	if got := a2aBusHopImage(v, fixed, target, hopsWith(bad)); got != fixed {
 		t.Errorf("hand-set correction: renders %s, want %s kept", got, fixed)
+	}
+	// On a Docker Hub install the running hop and the bus image share a
+	// repository, so an entry moved to a mirror isn't rendered either.
+	hub := "nats:2.12.15-alpine@sha256:" + strings.Repeat("c", 64)
+	if got := a2aBusHopImage(v, hub, defaultA2ANATSImage, hopsWith(other)); got != hub {
+		t.Errorf("Docker Hub install, mirrored entry: renders %s, want the running %s kept", got, hub)
 	}
 }
 
