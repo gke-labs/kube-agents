@@ -333,7 +333,7 @@ const (
 	// a2aConsoleReadSubjects is the gateway's console read route (#9208):
 	// asks the web console publishes and the gateway answers on
 	// a2aConsoleReplySubjects, the reply namespace the ask names.
-	a2aConsoleReadSubjects = "a2a.console.read.>"
+	a2aConsoleReadSubjects  = "a2a.console.read.>"
 	a2aConsoleReplySubjects = "a2a.console.reply.>"
 	// a2aConsoleSubjects covers both: an ask carries a person's login
 	// token, and an answer that person's conversations, so no principal

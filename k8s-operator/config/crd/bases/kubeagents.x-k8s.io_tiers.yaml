@@ -177,7 +177,7 @@ spec:
                                 rule: "!self.resources.exists(r, r.startsWith('nodes/'))"
                               - message: a tier rule may not read Secrets
                                 rule:
-                                  "!(self.apiGroups.exists(g, g == '') && self.resources.exists(r,
+                                  "!(self.apiGroups.exists(g, size(g) == 0) && self.resources.exists(r,
                                   r == 'secrets' || r.startsWith('secrets/')))"
                           maxItems: 64
                           minItems: 1
