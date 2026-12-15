@@ -481,6 +481,14 @@ class GateTest(unittest.TestCase):
         """How many segment copies named `build`'s objects."""
         return sum(1 for kind, urls in self.buckets.inputs if kind == "read_segments" and f"/{build}/" in urls)
 
+    def test_a_replaying_run_with_no_line_of_a_listed_case_takes_no_slot(self):
+        self.nightly()
+        self.two_prs(start=NOON - 3 * HOUR)
+        for i in range(G.MAX_BUILDS + 2):
+            self.presubmit(NOON - HOUR + i, 200 + i, [("platform", NEW_PLATFORM, 5)], tag="run-1/other-case/1")
+        status, summary = self.decide(dry_run=True)
+        self.assertEqual((summary["trigger"], summary["presubmit_builds_read"]), (True, 2))
+
     def test_a_tick_reads_at_most_its_byte_bound(self):
         self.nightly()
         big = "x" * (G.FIRST_BYTES_PER_BUILD - 1024) + "\n"
