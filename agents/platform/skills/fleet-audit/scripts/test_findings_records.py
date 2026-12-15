@@ -904,6 +904,92 @@ class RecordsTest(unittest.TestCase):
         self.assertIn("redacted by audit_report.py", excerpt)
         self.assertNotIn("MIIEvQIBADANBgkqhkiG9w0BAQEFAASC", excerpt)
 
+    # The one-command seal a cluster child runs, which the worker returns verbatim.
+
+    def seal_from_manifest(self, rec, manifest, cluster="acme-prod/us-east1/prod-a"):
+        return self.run_cmd(["record", "--audit", AUDIT, "--file", str(rec), "--from-manifest", str(manifest), "--cluster", cluster, "--seal"])
+
+    def test_the_one_command_seal_drafts_creates_and_prints_the_record(self):
+        rec = self.dir / "rec.json"
+        manifest = self.child_manifest(candidates=self.candidates(3))
+        rc, out, err = self.seal_from_manifest(rec, manifest)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out.count("\n"), 1)
+        self.assertTrue(out.startswith(audit_report.RECORD_PREFIX))
+        # The same record the two-step route seals.
+        two = self.dir / "two.json"
+        self.assertEqual(self.from_manifest(two, manifest)[0], 0)
+        self.assertEqual(out, self.seal(two))
+        self.assertEqual(oct(rec.stat().st_mode & 0o777), oct(0o600))
+        # The parent takes it.
+        saved = self.dir / "saved.txt"
+        saved.write_text(out)
+        rc, _, err = self.assemble([("acme-prod/us-east1/prod-a", saved)])
+        self.assertEqual(rc, 0, err)
+
+    def test_the_one_command_seal_refuses_a_file_already_there(self):
+        manifest = self.child_manifest(candidates=self.candidates(1))
+        planted = self.dir / "planted.json"
+        planted.write_text(json.dumps(audit_report.empty_record(AUDIT)))
+        rc, out, err = self.seal_from_manifest(planted, manifest)
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(out, "")
+        self.assertIn("already exists", err)
+
+    def test_the_one_command_seal_refuses_a_symlink_and_writes_nothing_through_it(self):
+        manifest = self.child_manifest(candidates=self.candidates(1))
+        elsewhere = self.dir / "elsewhere.json"
+        link = self.dir / "link.json"
+        link.symlink_to(elsewhere)
+        rc, out, err = self.seal_from_manifest(link, manifest)
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(out, "")
+        self.assertFalse(elsewhere.exists())
+        # A dangling or live link alike.
+        elsewhere.write_text("x")
+        rc, _, _ = self.seal_from_manifest(link, manifest)
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(elsewhere.read_text(), "x")
+
+    def test_seal_takes_no_item_flag_beside_it(self):
+        rc, _, err = self.run_cmd(["record", "--audit", AUDIT, "--file", str(self.dir / "r.json"), "--scope", "--seal"])
+        self.assertNotEqual(rc, 0)
+        self.assertIn("--seal prints the record", err)
+        rc, _, err = self.run_cmd(["record", "--audit", AUDIT, "--file", str(self.dir / "r.json")])
+        self.assertNotEqual(rc, 0)
+
+    def test_a_credential_in_a_manifest_excerpt_is_redacted_before_the_seal(self):
+        # A synthetic token in a collected excerpt and impact: masked in the
+        # sealed line, so the child's own scrub has nothing left to change
+        # and the seal still verifies at the parent.
+        token = "ghp_" + "SYNTHETIC" + "0" * 31
+        cands = self.candidates(1, severity="critical")
+        cands[0]["excerpt"] = f"env GITHUB_TOKEN={token}"
+        cands[0]["impact"] = f"the token {token} is readable"
+        rc, out, err = self.seal_from_manifest(self.dir / "rec.json", self.child_manifest(candidates=cands))
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn(token, out)
+        self.assertIn("redacted by audit_report.py", out)
+        saved = self.dir / "saved.txt"
+        saved.write_text(out)
+        rc, _, err = self.assemble([("acme-prod/us-east1/prod-a", saved)])
+        self.assertEqual(rc, 0, err)
+        document = json.loads((self.dir / "findings.json").read_text())
+        self.assertEqual(len(document["findings"]), 1)
+
+    def test_another_scripts_record_line_is_not_taken_as_this_ones(self):
+        # A drift record (another allowlisted script's prefix) in a child's
+        # saved result is not a findings record: the cluster is not inspected.
+        saved = self.dir / "saved.txt"
+        saved.write_text('FLEET_DRIFT_RECORD {"calls":"x","digest":"0"}\n')
+        b = self.child_result("acme-prod/us-east1/prod-b")
+        rc, out, err = self.assemble([("acme-prod/us-east1/prod-a", saved), ("acme-prod/us-east1/prod-b", b)])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("carried no findings record", err)
+        document = json.loads(out.read_text())
+        self.assertEqual([c["name"] for c in document["scope"]["clusters"]], ["acme-prod/us-east1/prod-b"])
+        self.assertIn("acme-prod/us-east1/prod-a", [s["cluster"] for s in document["scope"]["skipped"]])
+
     def test_a_cluster_that_fits_carries_no_left_out_note(self):
         rec = self.dir / "rec.json"
         self.assertEqual(self.from_manifest(rec, self.child_manifest(candidates=self.candidates(5)))[0], 0)

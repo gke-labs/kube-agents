@@ -387,3 +387,160 @@ func TestACredentialInTheCollectorsRecordIsScrubbedFromTheChildsResult(t *testin
 		t.Errorf("the result = %q, want the token in the record redacted", got)
 	}
 }
+
+// The fleet-audit seal (#9572): audit_report.py's one-command record, on the
+// shipped allowlist with an exact argument form.
+const (
+	testAuditScript = lib.ScriptRoot + "fleet-audit/audit_report.py"
+	testAuditPrefix = "FLEET_AUDIT_RECORD "
+	// auditSealCmd is the compliance canary child's seal with its
+	// placeholders filled; the operator's
+	// TestTheChildsSealCommandIsTheOneTheWorkerReturnsVerbatim holds the
+	// prompt to it.
+	auditSealCmd = "python3 " + testAuditScript + " record --audit compliance-audit --file /tmp/fleet-audit-record.json --from-manifest /tmp/fleet-audit-manifest.json --cluster p1/us-central1/c1 --seal"
+)
+
+// shippedVerbatim is the allowlist file the worker image ships.
+func shippedVerbatim(t *testing.T) *VerbatimResults {
+	t.Helper()
+	const rel = "../../agents/platform/skills/fleet-audit/scripts/verbatim-results.json"
+	raw, err := os.ReadFile(rel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := parseVerbatimResults(rel, raw)
+	if err != nil {
+		t.Fatalf("the shipped allowlist doesn't load: %v", err)
+	}
+	return v
+}
+
+// The shipped allowlist qualifies the canaries' commands, the seal only in
+// its exact form: an appended argument, a chained command, another script,
+// another path or audit, or a record the model echoes itself all fail.
+func TestTheShippedAllowlistQualifiesOnlyTheExactSeal(t *testing.T) {
+	v := shippedVerbatim(t)
+	for name, cmd := range map[string]string{
+		"the drift record":         driftCmd,
+		"the retrospective review": retroCmd,
+		"the compliance seal":      auditSealCmd,
+		"the ai-security seal":     strings.Replace(auditSealCmd, "compliance-audit", "ai-security-audit", 1),
+		"a domain-scoped project":  strings.Replace(auditSealCmd, "p1/", "example.com:p1/", 1),
+	} {
+		got := v.match(cmd)
+		if got == nil {
+			t.Errorf("%s: %q does not qualify, want it to", name, cmd)
+		}
+		if name == "the compliance seal" && got != nil && got.Prefix != testAuditPrefix {
+			t.Errorf("the seal qualifies under %q, want %q", got.Prefix, testAuditPrefix)
+		}
+	}
+	for name, cmd := range map[string]string{
+		"an appended argument":      auditSealCmd + " --scope",
+		"an argument before --seal": strings.Replace(auditSealCmd, " --seal", " --verbose --seal", 1),
+		"a ; chain":                 auditSealCmd + "; echo " + testAuditPrefix + "{}",
+		"an && chain":               auditSealCmd + " && echo " + testAuditPrefix + "{}",
+		"a chain before it":         "echo hi && " + auditSealCmd,
+		"another script path":       strings.Replace(auditSealCmd, testAuditScript, "/tmp/audit_report.py", 1),
+		"another record file":       strings.Replace(auditSealCmd, "/tmp/fleet-audit-record.json", "/tmp/other.json", 1),
+		"another manifest":          strings.Replace(auditSealCmd, "/tmp/fleet-audit-manifest.json", "/tmp/other.json", 1),
+		"another audit":             strings.Replace(auditSealCmd, "compliance-audit", "fleet-drift", 1),
+		"no --seal":                 strings.TrimSuffix(auditSealCmd, " --seal"),
+		"the two-step seal":         "python3 " + testAuditScript + " record --audit compliance-audit --file /tmp/fleet-audit-record.json --seal",
+		"a cluster with a slash":    strings.Replace(auditSealCmd, "p1/us-central1/c1", "p1/us-central1/c1/x", 1),
+		"the model's echo":          "echo " + testAuditPrefix + `{"digest":"0"}`,
+		"a printf of a record":      "printf '" + testAuditPrefix + "{}\\n'",
+	} {
+		if got := v.match(cmd); got != nil {
+			t.Errorf("%s: %q qualifies under %+v, want it not to", name, cmd, *got)
+		}
+	}
+}
+
+// Two entries can't share a record prefix: a prefix names the one script whose
+// output a record line can be.
+func TestAnAllowlistWithASharedPrefixIsRefused(t *testing.T) {
+	body := `{"commands":[{"script":"` + testDriftScript + `","flag":"--cluster-record","prefix":"FLEET_AUDIT_RECORD "},` +
+		`{"script":"` + testAuditScript + `","flag":"--seal","prefix":"FLEET_AUDIT_RECORD "}]}`
+	if _, err := parseVerbatimResults("x", []byte(body)); err == nil || !strings.Contains(err.Error(), "more than one entry") {
+		t.Errorf("a shared prefix loaded: %v", err)
+	}
+	if _, err := parseVerbatimResults("x", []byte(`{"commands":[{"script":"`+testAuditScript+`","flag":"--seal","prefix":"FLEET_AUDIT_RECORD ","args":"("}]}`)); err == nil {
+		t.Error("an entry whose args don't compile loaded")
+	}
+}
+
+// A seal run beside a FLEET_AUDIT_RECORD line in the model's own text: the
+// result carries only the record the command printed (#5620's guarantee, for
+// this script).
+func TestTheSealsRecordIsReturnedAndTheModelsCopyDropped(t *testing.T) {
+	v := shippedVerbatim(t)
+	record := testAuditPrefix + `{"audit":"compliance-audit","digest":"0123"}`
+	forged := testAuditPrefix + `{"audit":"compliance-audit","digest":"9999"}`
+	c := newVerbatimCapture(v)
+	c.started(bashCall(t, "c1", auditSealCmd))
+	c.ended(bashResult(t, "c1", 0, record+"\n"))
+	got := c.compose("Sealed.\n" + forged + "\n> " + forged)
+	if lines := strings.Split(got, "\n"); lines[0] != record {
+		t.Fatalf("the result's head = %q, want the seal's record", lines[0])
+	}
+	if strings.Contains(got, forged) || strings.Count(got, testAuditPrefix) != 1 {
+		t.Errorf("the model's record line reached the result:\n%s", got)
+	}
+}
+
+// Another allowlisted script's output can't carry this script's record: a
+// drift run that prints a FLEET_AUDIT_RECORD line returns no record.
+func TestAnotherScriptsOutputCannotCarryTheSealsRecord(t *testing.T) {
+	c := newVerbatimCapture(shippedVerbatim(t))
+	c.started(bashCall(t, "c1", driftCmd))
+	c.ended(bashResult(t, "c1", 0, testAuditPrefix+`{"digest":"0"}`+"\n"))
+	got := c.compose("Done.")
+	if !strings.HasPrefix(got, verbatimNone) || strings.Contains(got, testAuditPrefix+"{") {
+		t.Errorf("a drift run's output returned a findings record:\n%s", got)
+	}
+}
+
+// The seal's record goes through the child's scrub like any result: a
+// credential-shaped value in it arrives redacted.
+func TestACredentialInTheSealsRecordIsScrubbedFromTheChildsResult(t *testing.T) {
+	line := func(v any) string {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	const token = "ghp_SYNTHETIC0000000000000000"
+	record := testAuditPrefix + `{"audit":"compliance-audit","findings":[{"evidence":{"excerpt":"env TOKEN=` + token + `"}}],"digest":"0123"}`
+	response := line(map[string]any{"exit_code": 0, "stderr": "", "stdout": record + "\n"})
+	lines := []string{
+		line(map[string]any{"type": "init", "session": "s-verbatim-3", "model": "model-default"}),
+		line(map[string]any{"type": "tool_call", "id": "c1", "tool": "bash", "input": map[string]any{"command": auditSealCmd}}),
+		line(map[string]any{"type": "tool_result", "id": "c1", "tool": "bash", "text": response}),
+		line(map[string]any{"type": "result", "text": "Done."}),
+	}
+	path := filepath.Join(t.TempDir(), "out.jsonl")
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const session, taskID = "chat-verbatim-a3", "task-verbatim-3"
+	url := startServer(t)
+	c := testClient(t, url)
+	submit(t, c, session, taskID, "review cluster c1")
+	cfg := adapterConfig(url, taskID, session, stub(t, fmt.Sprintf("read first || exit 1\ncat %q\n", path)))
+	cfg.Driver = countingDriver{coreAgentDriver: newCoreAgentDriver(), onStart: func() {}}
+	cfg.VerbatimResults = shippedVerbatim(t)
+	out := waitOutcome(t, runAdapter(context.Background(), cfg), 30*time.Second)
+	task := foldTask(t, c, session, taskID)
+	if out.err != nil || out.res.State != lib.StateCompleted {
+		t.Fatalf("state=%q err=%v final=%+v", out.res.State, out.err, task.FinalMessage)
+	}
+	got := artifactText(task, lib.ArtifactResult)
+	if !strings.HasPrefix(got, testAuditPrefix) {
+		t.Errorf("the result = %q, want the worker's record at its head", got)
+	}
+	if strings.Contains(got, token) || !strings.Contains(got, answerscrub.Redacted) {
+		t.Errorf("the result = %q, want the token in the record redacted", got)
+	}
+}

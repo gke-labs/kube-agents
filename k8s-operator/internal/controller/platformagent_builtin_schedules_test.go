@@ -974,13 +974,23 @@ func TestTheRetrospectiveCanaryAssemblesFromTheMergesManifest(t *testing.T) {
 // from the collector's manifest, so neither prompt carries the check roster; the parent merges
 // the records by saved path, each bound to its delegated cluster, and finishes with the waiver,
 // since it holds no collector manifest of its own.
+// The seal a cluster child runs, placeholders filled, is the command the worker's verbatim
+// allowlist qualifies (a2a/worker-adapter verbatimresult_test.go, auditSealCmd). Changing one
+// without the other takes the record off the verbatim route.
+func TestTheChildsSealCommandIsTheOneTheWorkerReturnsVerbatim(t *testing.T) {
+	const auditSealCmd = "python3 /opt/kube-agents/scripts/fleet-audit/audit_report.py record --audit compliance-audit --file /tmp/fleet-audit-record.json --from-manifest /tmp/fleet-audit-manifest.json --cluster p1/us-central1/c1 --seal"
+	filled := strings.NewReplacer("<project>", "p1", "<location>", "us-central1", "<cluster>", "c1").Replace(collectorChildSealCommand("compliance-audit"))
+	if filled != auditSealCmd {
+		t.Errorf("the child's seal command = %q, want the worker test's %q", filled, auditSealCmd)
+	}
+}
+
 func TestTheCollectorCanariesRunTheRecordRoute(t *testing.T) {
 	for audit, prompt := range map[string]string{"compliance-audit": complianceAuditCanaryPrompt, "ai-security-audit": aiSecurityAuditCanaryPrompt} {
 		for _, part := range []string{
-			"/opt/kube-agents/scripts/fleet-audit/collect.py " + audit + " --project <project> --cluster <location>/<cluster> --scope-projects <project>",
-			"record --audit " + audit + " --file \"$d/record.json\" --from-manifest \"$d/manifest.json\" --cluster <project>/<location>/<cluster>",
-			"record --audit " + audit + " --file \"$d/record.json\" --seal",
-			"starting FLEET_AUDIT_RECORD, as your reply's own text, never inside a tool call's arguments, exactly as printed",
+			"/opt/kube-agents/scripts/fleet-audit/collect.py " + audit + " --project <project> --cluster <location>/<cluster> --scope-projects <project> --out /tmp/fleet-audit-manifest.json`",
+			"then, as its own command, exactly `python3 /opt/kube-agents/scripts/fleet-audit/audit_report.py record --audit " + audit + " --file /tmp/fleet-audit-record.json --from-manifest /tmp/fleet-audit-manifest.json --cluster <project>/<location>/<cluster> --seal`",
+			"the worker returns the record that command prints, so never copy it into your reply",
 			"each child's report has a line `Saved verbatim to <path>`",
 			"Never copy a child's quoted text",
 			"gets its pair with nothing after the `=`",
