@@ -680,11 +680,11 @@ class ValidatedPageTest(unittest.TestCase):
                     self.assertRegex(cells[column][0], r'class="[^"]*\bvcase\b')
 
     def test_the_lede_states_the_first_run_and_its_backup(self):
-        # Saturday grades the newest GA release; Sunday is its backup, grading the same
-        # release only when Saturday's build reached no verdict.
+        # Saturday grades the newest GA release; Sunday is its backup, which runs only when
+        # Saturday's build graded nothing.
         lede = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", self.page_text(RenderTest.FIELD, now=FRIDAY_EARLY))).lower()
         for words in ("Saturday and Sunday at 14:00 UTC", "the first grades the newest GA release",
-                      "the next is a backup that grades the same release only when the first build reached no verdict",
+                      "the next is a backup, which runs only when the first build graded nothing",
                       "next scheduled run"):
             with self.subTest(words=words):
                 self.assertIn(words.lower(), lede)
