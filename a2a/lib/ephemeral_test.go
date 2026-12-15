@@ -273,7 +273,7 @@ func TestASlotErrorEndsTheCreate(t *testing.T) {
 // on the older server an install runs, a create can still land on the
 // offline peer, and the helper's bounded retries are what recover it.)
 func TestEphemeralCreatesAnswerWithAServerDown(t *testing.T) {
-	t.Parallel()
+	// Serial: it bounds real consumer creates by wall clock, which parallel load can stretch.
 	servers := startCluster(t)
 	ctx := testCtx(t)
 	nc, err := nats.Connect(clientURL(servers[0]), nats.MaxReconnects(-1))

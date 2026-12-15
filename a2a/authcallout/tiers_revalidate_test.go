@@ -16,7 +16,7 @@ import (
 // reaches the callout through an informer in milliseconds, the tiers file
 // through the kubelet's mount up to a minute later (#3659).
 func TestAMapThatArrivesBeforeItsTierIsTakenWhenTheTierLoads(t *testing.T) {
-	t.Parallel()
+	// Serial: it loads the capability package's tier table, which every test in the process reads.
 	t.Cleanup(func() { capability.LoadTiers(nil) })
 	capability.LoadTiers(nil)
 	store, err := NewShardedStore(slog.New(slog.NewTextHandler(io.Discard, nil)), 1)

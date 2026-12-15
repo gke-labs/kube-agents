@@ -732,7 +732,7 @@ func TestSubscribeDurable_RetriesABindThatRacesStreamRecovery(t *testing.T) {
 // bounded, and the caller's context bounds it too. A consumer config no
 // server will accept must fail the process, not hang it.
 func TestSubscribeDurable_GivesUpOnABindTheServerWillNeverAccept(t *testing.T) {
-	t.Parallel()
+	// Serial: it bounds a real bind by wall clock, which parallel load can stretch.
 	s := startServer(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()

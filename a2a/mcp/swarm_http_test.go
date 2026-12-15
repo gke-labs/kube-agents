@@ -82,6 +82,7 @@ const (
 // TASKS window and drain limit restored after the test.
 func swarmServer(t *testing.T) (http.Handler, jetstream.JetStream, *Conversations) {
 	t.Helper()
+	t.Setenv(swapsPackageStateEnv, "1")
 	url, js := testBus(t)
 	convs := NewConversations()
 	oldWindow, oldLimit := swarmTaskWindow, swarmTaskLimit
@@ -640,6 +641,7 @@ func TestTheSwarmResponseIsTheBridges(t *testing.T) {
 // the TASKS window and drain limit restored after the test.
 func swarmBus(t *testing.T) (*swarmHandler, *NATSBus, jetstream.JetStream) {
 	t.Helper()
+	t.Setenv(swapsPackageStateEnv, "1")
 	url, js := testBus(t)
 	bus := dial(t, url)
 	oldWindow, oldLimit := swarmTaskWindow, swarmTaskLimit
