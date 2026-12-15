@@ -2,12 +2,15 @@ package gateway
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"slices"
 	"sync"
 	"time"
@@ -27,6 +30,12 @@ const (
 	resolvedScopeVersion = 1
 	// resolvedScopeDataKey is the ConfigMap key that holds the document.
 	resolvedScopeDataKey = "resolved-scope.json"
+	// scopeClustersDataKey is the cluster listings' one binaryData key in
+	// their own ConfigMap (#9662): the gzip JSON map clustersRef points to.
+	scopeClustersDataKey = "scope-clusters.json.gz"
+	// scopeClustersMaxBytes bounds what the gateway inflates from that key:
+	// past one ConfigMap, uncompressed, with room for JSON's spacing.
+	scopeClustersMaxBytes = 16 << 20
 	// resolvedScopeStateOK is the only document state that admits a target.
 	resolvedScopeStateOK = "ok"
 	// resolvedOutcomeOK is the only row outcome that admits a target.
@@ -69,6 +78,11 @@ type resolvedScope struct {
 	// page (resolvedClustersOf), so a malformed listing costs the page, never
 	// the admissions the rows decide.
 	Clusters json.RawMessage `json:"clusters,omitempty"`
+	// ClustersRef points to the cluster listings' own ConfigMap (#9662):
+	// its name, the run's resolvedAt and a sha256 of the gzip bytes. Kept
+	// raw: only the scopeClusters page reads it, through clustersOf, which
+	// falls back to the document's own map on anything it can't trust.
+	ClustersRef json.RawMessage `json:"clustersRef,omitempty"`
 	// ClustersOmitted is set only on a document the publisher wrote without
 	// its clusters map for size (scope_publisher.py encode_document): how
 	// many projects' listings it dropped (#9649). Kept raw, as Clusters is,
@@ -357,6 +371,14 @@ type configMapResolvedScope struct {
 	listingDoc   *resolvedScope
 	listing      map[string]resolvedClusters
 	listingKnown bool
+
+	// clustersName is the cluster listings' ConfigMap (#9662,
+	// A2A_SCOPE_CLUSTERS_CONFIGMAP), "" when none is named; log says once per
+	// document when its listing couldn't be used and the document's own map
+	// served instead.
+	clustersName string
+	log          *slog.Logger
+	warnedFor    string
 }
 
 // clustersOf is resolvedClustersOf(doc), parsed once per document read.
@@ -364,13 +386,74 @@ func (s *configMapResolvedScope) clustersOf(doc *resolvedScope) (map[string]reso
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if doc == nil || doc != s.listingDoc {
-		listing, known := resolvedClustersOf(doc)
+		listing, known := s.listingFor(doc)
 		if doc == nil {
 			return listing, known
 		}
 		s.listingDoc, s.listing, s.listingKnown = doc, listing, known
 	}
 	return s.listing, s.listingKnown
+}
+
+// listingFor is doc's cluster listings: from their own ConfigMap when doc
+// points there and the bytes match the pointer, else the document's own map
+// (resolvedClustersOf). A listing that can't be read, is refused, is missing
+// or doesn't match never errors: the fallback serves, and it is logged.
+func (s *configMapResolvedScope) listingFor(doc *resolvedScope) (map[string]resolvedClusters, bool) {
+	if doc == nil || s.clustersName == "" || len(doc.ClustersRef) == 0 || doc.V != resolvedScopeVersion || doc.State != resolvedScopeStateOK {
+		return resolvedClustersOf(doc)
+	}
+	var ref struct {
+		Name       string `json:"name"`
+		ResolvedAt string `json:"resolvedAt"`
+		SHA256     string `json:"sha256"`
+	}
+	if json.Unmarshal(doc.ClustersRef, &ref) != nil || ref.Name != s.clustersName || ref.ResolvedAt != doc.ResolvedAt || ref.SHA256 == "" {
+		return resolvedClustersOf(doc)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), resolvedScopeReadTimeout)
+	defer cancel()
+	raw, err := s.readListing(ctx, ref.SHA256)
+	if err != nil {
+		if s.log != nil && s.warnedFor != doc.ResolvedAt {
+			s.warnedFor = doc.ResolvedAt
+			s.log.Warn("scope cluster listings unreadable; using the resolved scope's own map", "configmap", s.clustersName, "resolvedAt", doc.ResolvedAt, "err", err)
+		}
+		return resolvedClustersOf(doc)
+	}
+	listed := *doc
+	listed.Clusters = raw
+	return resolvedClustersOf(&listed)
+}
+
+// readListing is the listing ConfigMap's map as JSON, when its gzip bytes'
+// sha256 is want: the digest covers exactly the bytes inflated.
+func (s *configMapResolvedScope) readListing(ctx context.Context, want string) (json.RawMessage, error) {
+	cm, err := s.client.CoreV1().ConfigMaps(s.namespace).Get(ctx, s.clustersName, metav1.GetOptions{})
+	if err != nil {
+		return nil, err
+	}
+	data, ok := cm.BinaryData[scopeClustersDataKey]
+	if !ok || len(data) == 0 {
+		return nil, errors.New("no cluster listing in the ConfigMap")
+	}
+	sum := sha256.Sum256(data)
+	if hex.EncodeToString(sum[:]) != want {
+		return nil, errors.New("the cluster listing is not the resolved scope's (digest mismatch)")
+	}
+	zr, err := gzip.NewReader(bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	defer zr.Close()
+	out, err := io.ReadAll(io.LimitReader(zr, scopeClustersMaxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(out) > scopeClustersMaxBytes {
+		return nil, errors.New("the cluster listing inflates past its bound")
+	}
+	return out, nil
 }
 
 func newConfigMapResolvedScope(client kubernetes.Interface, namespace, name string) *configMapResolvedScope {
@@ -409,6 +492,18 @@ func (s *configMapResolvedScope) read(ctx context.Context) (*resolvedScope, erro
 // a resolution can confirm is refused as unconfirmed.
 func (g *Gateway) SetResolvedScope(client kubernetes.Interface, namespace, name string) {
 	g.resolvedScope = newConfigMapResolvedScope(client, namespace, name)
+}
+
+// SetScopeClusters names the cluster listings' ConfigMap (#9662,
+// A2A_SCOPE_CLUSTERS_CONFIGMAP) to the armed resolved scope, whose
+// scopeClusters page then reads the listings there when the document points
+// to them. A no-op before SetResolvedScope or with no name.
+func (g *Gateway) SetScopeClusters(name string) {
+	if s, ok := g.resolvedScope.(*configMapResolvedScope); ok && name != "" {
+		s.mu.Lock()
+		s.clustersName, s.log = name, g.log
+		s.mu.Unlock()
+	}
 }
 
 // checkScope checks t against decl and, for a target only the resolved scope

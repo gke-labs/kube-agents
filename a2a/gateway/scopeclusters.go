@@ -68,7 +68,10 @@ func (g *Gateway) profileScopeClusters(parent TaskRef) lib.ScopeClusters {
 // it explains.
 func (g *Gateway) warnClustersOmitted(doc *resolvedScope) {
 	n, ok := clustersOmittedCount(doc)
-	if !ok || doc.V != resolvedScopeVersion || doc.State != resolvedScopeStateOK {
+	// A document that points to its listings' own ConfigMap (#9662) isn't
+	// short of them: that object serves the page, and listingFor says so if
+	// it can't.
+	if !ok || doc.V != resolvedScopeVersion || doc.State != resolvedScopeStateOK || len(doc.ClustersRef) > 0 {
 		return
 	}
 	g.clustersOmittedMu.Lock()

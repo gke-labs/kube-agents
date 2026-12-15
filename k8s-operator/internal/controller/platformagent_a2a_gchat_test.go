@@ -235,7 +235,7 @@ func TestAnUnarmedGatewayRendersAsBefore(t *testing.T) {
 			// The resolved scope's ConfigMap, last, whether or not Chat is
 			// armed.
 			if scopePublisherRendered(tc.agent) {
-				want = append(want, a2aResolvedScopeConfigMapEnvVar)
+				want = append(want, a2aResolvedScopeConfigMapEnvVar, a2aScopeClustersConfigMapEnvVar)
 			}
 			// The schedule check's switch, after it, with the reconciler on.
 			if AgentSchedulesEnabled() {

@@ -4291,6 +4291,7 @@ func TestManagedEnvPinsPlatformKeysButNotHome(t *testing.T) {
 		envDial + "=off\n" +
 		scopeFileEnvKey + "=" + scopeDir + "/" + scopeFileName + "\n" +
 		resolvedScopeFileEnvKey + "=" + resolvedScopeDir + "/" + scopeResolvedDataKey + "\n" +
+		scopeClustersFileEnvKey + "=" + scopeClustersDir + "/" + scopeClustersDataKey + "\n" +
 		reconcileProjectEnvKey + "=\n" +
 		dialAdminsEnvKey + "=\n" +
 		stallWatchExcludeNamespacesEnvKey + "=\n" +

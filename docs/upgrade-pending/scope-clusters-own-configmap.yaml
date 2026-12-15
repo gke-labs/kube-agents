@@ -1,0 +1,2 @@
+change: "the scope publisher writes the resolved scope's cluster listings to their own ConfigMap, `<agent>-scope-clusters`"
+meets: "Installs with a scope publisher. The operator creates and owns a ConfigMap named `<agent>-scope-clusters`, and the publisher writes the cluster listings there, compressed, so large scopes keep their listings. The agent mounts it read-only, and the gateway's Role can read it. Nothing to do on upgrade. After a rollback the ConfigMap stays, unused and harmless; remove it with `kubectl delete configmap <agent>-scope-clusters -n <namespace>`."

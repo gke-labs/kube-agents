@@ -60,6 +60,7 @@ var (
 		managedVolumeName,
 		scopeVolumeName,
 		resolvedScopeVolumeName,
+		scopeClustersVolumeName,
 		fluentBitConfigVolumeName,
 		systemMetadataVolumeName,
 		settingsVolumeName,

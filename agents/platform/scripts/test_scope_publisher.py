@@ -8,6 +8,8 @@ answer returned earlier in the run (the broker's member window). A command outsi
 contract fails the test, so the publisher cannot ship a call the real broker refuses.
 """
 
+import base64
+import hashlib
 import io
 import json
 import random
@@ -627,6 +629,29 @@ class KubeApiTest(unittest.TestCase):
         self.addCleanup(conflict.close)
         with self._urlopen(conflict), self.assertRaises(urllib.error.HTTPError):
             pub.write_document("kube-agents", "pa-resolved-scope", "{}", "42")
+
+    def test_the_listing_is_read_from_binary_data_through_its_pointer(self):
+        clusters = {"team-a": {"at": PREVIOUS_TIME, "clusters": [["us-east1", "a"]]}}
+        data = pub.encode_listing(clusters)
+        ref = {"name": "pa-scope-clusters", "resolvedAt": "t", "sha256": hashlib.sha256(data).hexdigest()}
+        answer = {"binaryData": {pub.CLUSTERS_DATA_KEY: base64.b64encode(data).decode()}}
+        with self._urlopen(answer):
+            self.assertEqual(pub.read_listing("kube-agents", "pa-scope-clusters", ref), clusters)
+        missing = urllib.error.HTTPError("u", 404, "Not Found", {}, None)
+        self.addCleanup(missing.close)
+        forbidden = urllib.error.HTTPError("u", 403, "Forbidden", {}, None)
+        self.addCleanup(forbidden.close)
+        for refusal in (missing, forbidden, {"binaryData": {pub.CLUSTERS_DATA_KEY: "not base64!"}}, {}):
+            with self._urlopen(refusal):
+                self.assertIsNone(pub.read_listing("kube-agents", "pa-scope-clusters", ref))
+
+    def test_the_listing_write_merge_patches_its_one_binary_key(self):
+        with self._urlopen({}):
+            pub.write_listing("kube-agents", "pa-scope-clusters", b"\x1f\x8b-gzip")
+        request = self.requests[0]
+        self.assertEqual(request.get_method(), "PATCH")
+        self.assertTrue(request.full_url.endswith("/configmaps/pa-scope-clusters"))
+        self.assertEqual(json.loads(request.data), {"binaryData": {pub.CLUSTERS_DATA_KEY: base64.b64encode(b"\x1f\x8b-gzip").decode()}})
 
     def test_an_ipv6_service_host_is_bracketed(self):
         with mock.patch.dict(pub.os.environ, {"KUBERNETES_SERVICE_HOST": "fd00::1"}), self._urlopen({}):
@@ -1646,3 +1671,123 @@ class ClustersMapTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ListingObjectTest(unittest.TestCase):
+    """The cluster listings' own ConfigMap (#9662)."""
+
+    CLUSTERS = {"team-a": {"at": PREVIOUS_TIME, "clusters": [["us-east1", "a"], ["us-east1", "b"]]},
+                "team-b": {"at": PREVIOUS_TIME, "clusters": []}}
+
+    def _document(self):
+        return {"v": 1, "resolvedAt": "2026-12-15T10:00:00Z", "memberHash": MEMBER_HASH_VECTOR_HASH,
+                "state": pub.STATE_OK, "excludedProjects": [], "projects": [], "clusters": dict(self.CLUSTERS)}
+
+    def test_the_listing_bytes_are_stable_and_round_trip_through_the_pointer(self):
+        data = pub.encode_listing(self.CLUSTERS)
+        self.assertEqual(data, pub.encode_listing(dict(reversed(list(self.CLUSTERS.items())))),
+                         "the same map gives the same bytes, whatever its key order")
+        ref = {"name": "pa-scope-clusters", "resolvedAt": "t", "sha256": hashlib.sha256(data).hexdigest()}
+        self.assertEqual(pub.decode_listing(data, ref), self.CLUSTERS)
+
+    def test_bytes_that_dont_match_the_pointer_are_not_read(self):
+        data = pub.encode_listing(self.CLUSTERS)
+        other = pub.encode_listing({"team-x": {"at": PREVIOUS_TIME, "clusters": [["us-east1", "x"]]}})
+        ref = {"name": "pa-scope-clusters", "resolvedAt": "t", "sha256": hashlib.sha256(data).hexdigest()}
+        for case, (blob, pointer) in {
+            "another run's bytes": (other, ref),
+            "bytes cut short": (data[:-4], ref),
+            "no pointer": (data, None),
+            "a pointer with no digest": (data, {"name": "pa-scope-clusters"}),
+        }.items():
+            with self.subTest(case):
+                self.assertIsNone(pub.decode_listing(blob, pointer))
+
+    def test_it_writes_the_listing_first_and_points_to_it(self):
+        document = self._document()
+        with mock.patch.object(pub, "write_listing") as write:
+            pub.attach_listing(document, "kube-agents", "pa-scope-clusters")
+        write.assert_called_once()
+        namespace, name, data = write.call_args[0]
+        self.assertEqual((namespace, name), ("kube-agents", "pa-scope-clusters"))
+        self.assertEqual(document[pub.DOC_CLUSTERS_REF], {"name": "pa-scope-clusters", "resolvedAt": "2026-12-15T10:00:00Z",
+                                                          "sha256": hashlib.sha256(data).hexdigest()})
+        self.assertEqual(document["clusters"], self.CLUSTERS, "the document keeps its own map for older readers")
+
+    def test_a_refused_listing_write_costs_only_the_pointer(self):
+        document = self._document()
+        with mock.patch.object(pub, "write_listing", side_effect=OSError("forbidden")), mock.patch.object(pub, "log"):
+            pub.attach_listing(document, "kube-agents", "pa-scope-clusters")
+        self.assertNotIn(pub.DOC_CLUSTERS_REF, document)
+        self.assertEqual(document["clusters"], self.CLUSTERS)
+
+    def test_a_listing_over_its_budget_is_not_written_and_is_marked(self):
+        document = self._document()
+        with mock.patch.object(pub, "LISTING_BUDGET", 10), mock.patch.object(pub, "write_listing") as write, \
+                mock.patch.object(pub, "log"):
+            pub.attach_listing(document, "kube-agents", "pa-scope-clusters")
+        write.assert_not_called()
+        self.assertNotIn(pub.DOC_CLUSTERS_REF, document)
+        self.assertEqual(document[pub.DOC_CLUSTERS_OVERFLOW], 2)
+        self.assertEqual(json.loads(pub.encode_document(document))["state"], pub.STATE_OK,
+                         "the rows still publish")
+
+    def test_no_listing_object_without_its_name_or_its_map(self):
+        for document, name in ((self._document(), None), ({**self._document(), "clusters": {}}, "pa-scope-clusters"),
+                               ({**self._document(), "state": pub.STATE_ERROR}, "pa-scope-clusters")):
+            with mock.patch.object(pub, "write_listing") as write:
+                pub.attach_listing(document, "kube-agents", name)
+            write.assert_not_called()
+            self.assertNotIn(pub.DOC_CLUSTERS_REF, document)
+
+    def test_a_dropped_document_map_keeps_its_pointer(self):
+        # Over the document's budget the map goes, as before, but the pointer stays, so the
+        # listing object still serves.
+        document = self._document()
+        document[pub.DOC_CLUSTERS_REF] = {"name": "pa-scope-clusters", "resolvedAt": document["resolvedAt"], "sha256": "x"}
+        with mock.patch.object(pub, "MAX_DOCUMENT_BYTES", len(json.dumps({k: v for k, v in document.items() if k != "clusters"})) + 40), \
+                mock.patch.object(pub, "log"):
+            published = json.loads(pub.encode_document(document))
+        self.assertNotIn("clusters", published)
+        self.assertEqual(published[pub.DOC_CLUSTERS_REF]["sha256"], "x")
+
+    def test_main_carries_a_dropped_map_forward_from_the_listing_object(self):
+        # The previous document dropped its map but pointed to the listing object: the run
+        # reads the listings there, so each project's last good probe carries forward.
+        listing = pub.encode_listing(self.CLUSTERS)
+        ref = {"name": "pa-scope-clusters", "resolvedAt": PREVIOUS_TIME, "sha256": hashlib.sha256(listing).hexdigest()}
+        previous = {"v": 1, "resolvedAt": PREVIOUS_TIME, "state": "ok", "excludedProjects": [], "projects": [
+            {"id": "team-a", "via": [FOLDER_A], "outcome": "ok", "confirmedAt": PREVIOUS_TIME}]}
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        scope_file = Path(tmp.name) / "scope.json"
+        scope_file.write_text(json.dumps(_scope(folders=["111111111111"])))
+        env = {"POD_NAMESPACE": "kube-agents", "KUBEAGENTS_RESOLVED_SCOPE_CONFIGMAP": "pa-resolved-scope",
+               "KUBEAGENTS_SCOPE_CLUSTERS_CONFIGMAP": "pa-scope-clusters",
+               "KUBEAGENTS_SCOPE_FILE": str(scope_file), "KUBEAGENTS_MANAGEMENT_PROJECT": MANAGEMENT}
+        # team-a's probe fails this run, so its entry can only come from the listing object.
+        broker = FakeBroker(assets={FOLDER_A: ["team-a"]}, probes={"team-a": DENIED_STDERR})
+        with mock.patch.dict(pub.os.environ, env, clear=True), \
+                mock.patch.object(pub, "read_previous", return_value=(previous, "42")), \
+                mock.patch.object(pub, "previous_ref", return_value=ref), \
+                mock.patch.object(pub, "read_listing", side_effect=lambda ns, name, r: pub.decode_listing(listing, r)) as read, \
+                mock.patch.object(pub, "write_listing") as wrote_listing, \
+                mock.patch.object(pub, "write_document") as written, \
+                mock.patch.object(pub, "broker_run", broker), \
+                mock.patch.object(rec, "log"), mock.patch.object(pub, "log"), mock.patch.object(rec, "COMMAND_RUNNER", None):
+            self.assertEqual(pub.main(), pub.EXIT_WRITTEN)
+        read.assert_called_once_with("kube-agents", "pa-scope-clusters", ref)
+        document = json.loads(written.call_args[0][2])
+        self.assertEqual(document["clusters"]["team-a"], self.CLUSTERS["team-a"])
+        self.assertTrue(wrote_listing.called)
+        self.assertEqual(document[pub.DOC_CLUSTERS_REF]["resolvedAt"], document["resolvedAt"])
+
+
+class ListingFixtureTest(unittest.TestCase):
+    def test_the_gateways_listing_fixture_is_what_encode_listing_writes(self):
+        # a2a/gateway's TestTheGatewayReadsTheListingThePublisherWrites reads this file, so the
+        # publisher's format and the gateway's reader are held to the same bytes.
+        clusters = {"team-a": {"at": "2026-12-15T10:00:00Z", "clusters": [["us-central1", "web"], ["europe-west1", "api"]]},
+                    "team-b": {"at": "2026-12-15T09:00:00Z", "clusters": []}}
+        fixture = Path(__file__).resolve().parents[3] / "a2a" / "gateway" / "testdata" / "scope-clusters-listing.json.gz"
+        self.assertEqual(fixture.read_bytes(), pub.encode_listing(clusters))

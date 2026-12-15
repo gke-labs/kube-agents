@@ -51,6 +51,8 @@ snapshot and owns its shape: that module's import has side effects.
 from __future__ import annotations
 
 import fnmatch
+import gzip
+import hashlib
 import json
 import os
 from dataclasses import dataclass
@@ -506,6 +508,12 @@ def declared_scope_targets(agent_home: str | os.PathLike | None = None) -> Scope
 # their own). `list_scope_clusters` is the narrow interface a later fleet read
 # cache can stand behind.
 RESOLVED_SCOPE_FILE_ENV = "KUBEAGENTS_RESOLVED_SCOPE_FILE"
+# The cluster listings' own ConfigMap, mounted beside it (#9662): the gzip map the
+# document's `clustersRef` points to. Read in place of the document's own map when its
+# sha256 and run match the pointer; anything else (unset, unmounted, another run's bytes)
+# falls back to the document's map, so an unreadable listing never reads as "no clusters".
+SCOPE_CLUSTERS_FILE_ENV = "KUBEAGENTS_SCOPE_CLUSTERS_FILE"
+RESOLVED_CLUSTERS_REF_KEY = "clustersRef"
 PROFILES_DIR = "profiles"
 # The resolved scope's wire keys (scope_publisher.py owns them; it is not
 # imported here, because it imports the reconcile, whose import has side effects).
@@ -654,6 +662,27 @@ def _read_resolved(path: str) -> tuple[dict | None, list, str | None]:
     return parsed, rows, None
 
 
+def _listing_map(document: dict) -> dict | None:
+    """The clusters map from the listing file the document points to, or None to use the
+    document's own map: no pointer, no file, another run's or another object's bytes, or
+    bytes that aren't the gzip JSON object the publisher writes."""
+    ref = document.get(RESOLVED_CLUSTERS_REF_KEY)
+    path = os.environ.get(SCOPE_CLUSTERS_FILE_ENV, "").strip()
+    if not path or not isinstance(ref, dict) or ref.get("resolvedAt") != document.get("resolvedAt"):
+        return None
+    try:
+        data = Path(path).read_bytes()
+    except OSError:
+        return None
+    if hashlib.sha256(data).hexdigest() != ref.get("sha256"):
+        return None
+    try:
+        value = json.loads(gzip.decompress(data).decode("utf-8"))
+    except (OSError, ValueError, EOFError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
 def _listed_entry(project: str, entry: object, excluded: set) -> ProjectClusters | None:
     """A member's LISTED entry from the `clusters` map, or None when the entry
     is missing or malformed (the member is then unread)."""
@@ -713,7 +742,9 @@ def _from_resolved(path: str, management_project: str | None) -> ScopeClusters:
                 entries.append(ProjectClusters(project, STATUS_LIST_LIVE, reason=LIVE_EXPLICIT_REASON))
                 seen.add(project)
     note = DOCUMENT_UNREAD_REASON.format(path=path, problem=problem) if problem else None
-    clusters_map = (document or {}).get(RESOLVED_CLUSTERS_KEY)
+    clusters_map = _listing_map(document) if document else None
+    if clusters_map is None:
+        clusters_map = (document or {}).get(RESOLVED_CLUSTERS_KEY)
     clusters_map = clusters_map if isinstance(clusters_map, dict) else {}
     for row in sorted(rows, key=lambda r: r["id"]):
         project = row["id"]

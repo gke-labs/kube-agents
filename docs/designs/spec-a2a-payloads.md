@@ -1134,7 +1134,11 @@ can't be read, gets an empty page with a known `count` of 0.
   reports it as `ScopeClustersListed=False/TooLarge`, and the gateway logs it once per document. The
   map's entries are read one by one, as the publisher reads a previous document's: an entry that
   isn't whole (an `at` not in the publisher's time format, a pair that isn't two strings) is left
-  out, and its project reads as one no probe has listed.
+  out, and its project reads as one no probe has listed. Since #9662 the map is read from the
+  cluster listings' own ConfigMap (`A2A_SCOPE_CLUSTERS_CONFIGMAP`) when the document's `clustersRef`
+  names it for this run and the gzip bytes' sha256 matches. A listing the gateway can't read, can't
+  trust or isn't allowed to read falls back to the document's own map, and is logged once per
+  document.
 - `unlistedProjects` names the projects in scope whose clusters no map entry carries, "listed
   elsewhere": a member no probe has listed yet, and, from a publisher that predates #7107, an
   explicitly declared project and the management project, which it never probes (from #7107 the
