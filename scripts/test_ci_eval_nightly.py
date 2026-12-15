@@ -525,10 +525,10 @@ class GitLabLaneTest(unittest.TestCase):
         # pdb-remediation-pr was the lane's one roster case from 2026-10-14
         # (#2016) until its demotion to the nightly on 2026-10-17 (#3120),
         # and the lane held none until vcs-spent-branch-reuse's roster line
-        # of 2026-10-23; pdb-remediation-pr took its line back on 2026-10-26:
-        # the roster intersected with the lane is those two, in roster order,
-        # and rung 4 is armed for both.
-        self.assertEqual(lines_tagged(result, "ROSTER"), ["pdb-remediation-pr,vcs-spent-branch-reuse"])
+        # of 2026-10-23; pdb-remediation-pr took its line back on 2026-10-26
+        # and left it again on 2026-12-15 (#9784): the roster intersected
+        # with the lane is vcs-spent-branch-reuse alone, and rung 4 is armed.
+        self.assertEqual(lines_tagged(result, "ROSTER"), ["vcs-spent-branch-reuse"])
         self.assertNotIn("rung 4 is disarmed", result.stdout)
 
     def test_a_roster_case_in_the_lane_arms_the_export(self):
@@ -536,7 +536,7 @@ class GitLabLaneTest(unittest.TestCase):
             hack = pathlib.Path(tmp) / "hack"
             shutil.copytree(HACK_DIR / "eval", hack / "eval")
             # Two roster cases, listed out of roster order; the real lane holds
-            # two since 2026-10-26 (pdb-remediation-pr, vcs-spent-branch-reuse).
+            # one since 2026-12-15 (vcs-spent-branch-reuse; #9784).
             (hack / "eval" / "gitlab-cases.txt").write_text("./tasks/agent-kanban-smoke/task.yaml\n./tasks/reliability-pdb-probe/task.yaml\n")
             result = load_matrix({"EVAL_FORGE": "gitlab"}, hack_dir=hack)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -613,15 +613,16 @@ class GitLabLaneTest(unittest.TestCase):
     def test_a_gitlab_nightly_runs_the_same_lane_list(self):
         """The GitLab nightly is the lane's list once a night, not the
         catalogue: nothing else grades the forge, and the roster export is
-        the lane's (pdb-remediation-pr and vcs-spent-branch-reuse since
-        2026-10-26; vcs-spent-branch-reuse alone from 2026-10-23; empty from
+        the lane's (vcs-spent-branch-reuse alone since pdb-remediation-pr left
+        the roster on 2026-12-15, #9784; both 2026-10-26 to 12-15;
+        vcs-spent-branch-reuse alone from 2026-10-23; empty from
         pdb-remediation-pr's demotion of 2026-10-17, #3120, until then)."""
         result = load_matrix({"EVAL_FORGE": "gitlab", "EVAL_TIER": "nightly"})
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(lines_tagged(result, "TASK"), self.lane_entries())
         self.assertIn(f"the gitlab lane runs {len(self.lane_entries())} case(s) on the nightly tier (eval/gitlab-cases.txt)", result.stdout)
         self.assertNotIn("nightly-only task(s) join the matrix", result.stdout)
-        self.assertEqual(lines_tagged(result, "ROSTER"), ["pdb-remediation-pr,vcs-spent-branch-reuse"])
+        self.assertEqual(lines_tagged(result, "ROSTER"), ["vcs-spent-branch-reuse"])
         self.assertNotIn("rung 4 is disarmed", result.stdout)
 
     def test_the_github_nightlys_part_split_is_refused_on_the_gitlab_lane(self):

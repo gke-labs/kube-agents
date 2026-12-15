@@ -139,22 +139,6 @@
 # since 2026-09-22 #1049's three (pdb-semantics, fleet-exposure-sweep,
 # healthy-namespace-silence) -- run in the nightly.
 ./tasks/obtainability-remediation-proposal/task.yaml
-# The remediation domain's writer: submit-suggestion's pull request on the
-# leased *-infra repository, graded by pull_request_opened. Seated held out
-# 2026-09-28 (#2016 step 2); roster line 2026-10-14 (#2016 step 4); demoted
-# to the nightly 2026-10-17 (#3120: the worker declined a pull request into
-# an *-infra repository with no manifest for checkout-gateway). Back
-# 2026-10-26 after #3145 (merged 2026-10-23) seeded that manifest into every
-# pool repository, on the writers nightly record: clean since the agent
-# model changed on 2026-10-19, the three nights since #3145 included, all
-# three under spec.mode next (#3783); median repetition 172s on those
-# nights. The evidence store reads `collecting` at the next-mode key.
-# It requests a pull request, so its three repetitions run in the fan-out's
-# second phase with vcs-spent-branch-reuse's, one at a time, each after the
-# repository reset and, on the inject lane, the GitHub-write settle. Hinted
-# at 1250s in unit_cost_hint. This line takes remediation off the
-# docs/designs/domains.yaml allowlist.
-./tasks/pdb-remediation-pr/task.yaml
 
 # Activated by #939, the first Phase 2 domain scenario to run. It was blocked
 # on A5 and nothing else -- no GitHub write, so no A1 and no A4 -- and it

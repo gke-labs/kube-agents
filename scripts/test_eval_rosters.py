@@ -327,6 +327,7 @@ DEMOTED_AFTER_THE_SPLIT = [
     # pdb-remediation-pr sat here 2026-10-17 to 2026-10-26 (#3120; its line followed
     # fleet-cost-idle-pool) and took its roster line back after #3145 seeded the manifest it needs.
     ("consistency-authorized-networks-probe", None),  # 2026-10-21, #3598 (the agent model of the day read seeded-c's leftover authorized-networks block as configured; #3448 for the 429s)
+    ("pdb-remediation-pr", None),  # 2026-12-15, #9784 (every repetition's first model call failed upstream)
 ]
 DEMOTED = {case for case, _ in DEMOTED_AFTER_THE_SPLIT}
 # The demotions recorded before the freeze (#3495), whose lines sit in the
@@ -1133,7 +1134,6 @@ class InjectLaneSafeguardsTest(unittest.TestCase):
 # no longer breaks its rule. Kept the way HELD_OUT_IN_PRESUBMIT is: a short
 # written list, each line with its issue, never a way to seat a new case.
 SEAT_BAR_EXEMPT = [
-    ("pdb-remediation-pr", "c-repository", 3994, "opens a pull request in the pool's GitOps repository and needs checkout-gateway's manifest there, and the scan asserts nothing on its roles about that repository"),
 ]
 FLEET_FIXTURE_STATE_SCRIPT = REPO_ROOT / "hack" / "fleet-fixture-state.py"
 FLEET_CATALOG = REPO_ROOT / "bench" / "tf" / "fleet" / "fixtures.json"
@@ -1342,13 +1342,13 @@ class SeatBarTest(unittest.TestCase):
         self.assertEqual(self.findings_for(doc, scan=dict(self.scan, **{"catalog-only-role": [{"op": "absent"}]})), [])
 
     def test_an_exemption_covers_its_own_mechanism_only(self):
-        # pdb-remediation-pr is exempt for its pool-repository write; a slot
-        # read added to it would be a c-slot finding the entry does not cover.
+        # An exemption is keyed by (case, rule): one for a pool-repository
+        # write (c-repository, as pdb-remediation-pr's was until it left the
+        # roster, #9784) does not cover a slot read added to the same case,
+        # which is a c-slot finding of its own.
         # (vcs-spent-branch-reuse lists no role, so the scan's declared-intent
         # note assertion, anywhere in the catalog, cleared its entry.)
-        exempt = {(case, rule) for case, rule, _, _ in SEAT_BAR_EXEMPT}
-        self.assertIn(("pdb-remediation-pr", "c-repository"), exempt)
-        self.assertNotIn(("pdb-remediation-pr", "c-slot"), exempt)
+        self.assertTrue(all(len(entry) == 4 for entry in SEAT_BAR_EXEMPT))
         doc = {"verification_spec": [{"name": "o", "role": "objective", "check": {
             "type": "report_contains", "required_phrases": ["seeded-b"]}}]}
         self.assertEqual(sorted(r for r, _ in self.findings_for(doc, requests=True, repository_roles=set())), ["c-repository", "c-slot"])
@@ -1554,8 +1554,8 @@ class PresubmitWallTimeTest(unittest.TestCase):
                 self.assertNotIn(case, safety)
 
     def test_a_deferred_seat_takes_no_lane(self):
-        """The presubmit's deferred cases leave phase one, and while the phases outlast the
-        chain they add nothing; priced as an ordinary seat, the same case would."""
+        """The presubmit's deferred cases leave both phases and add only what of their chain
+        runs past them (the deferred tail); priced as an ordinary seat, the same case adds more."""
         from unittest import mock
 
         src = SCRIPT.read_text(encoding="utf-8")
@@ -1567,8 +1567,8 @@ class PresubmitWallTimeTest(unittest.TestCase):
             base = eval_rosters.presubmit_wall_estimate()
         self.assertEqual(with_seat["phase one"], base["phase one"])
         self.assertEqual(with_seat["phase two"], base["phase two"])
-        self.assertEqual(with_seat["deferred tail"], 0)
-        self.assertEqual(with_seat["total"], base["total"])
+        self.assertEqual(base["deferred tail"], 0)
+        self.assertEqual(with_seat["total"], base["total"] + with_seat["deferred tail"])
         self.assertEqual(with_seat["deferred"], sorted(deferred))
         with mock.patch.object(eval_rosters, "parse_deferred_cases", return_value={}):
             undeferred = eval_rosters.presubmit_wall_estimate()

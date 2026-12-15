@@ -2080,6 +2080,13 @@
 # obtainability-planted-orphan-service.
 ./tasks/obtainability-prestop-outlives-grace-period/task.yaml
 
+# The remediation domain's writer, held out of the presubmit since 2026-12-15:
+# every repetition's first model call gets HTTP 500 INTERNAL from the model
+# upstream, on both gateway replicas, since about 08:00Z that day (#9784,
+# not a repository change). It returns to the presubmit, with its roster
+# line, once it passes again. Its earlier history is in its task.yaml.
+./tasks/pdb-remediation-pr/task.yaml
+
 # The project planner's record proposal (#8281): asked through a session, the
 # planner hands back a decision record's path, file and new-file link, citing
 # the planted pull request, and the answer contract lets the reply through on

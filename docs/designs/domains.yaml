@@ -236,6 +236,13 @@ allowlist:
   # 2026-10-26.
   # harness-scale was added on 2026-11-05 with one case, parked because its
   # fixture (two clusters of more than 100,000 Pods) is on no pool project.
+  # remediation's one roster case, pdb-remediation-pr, left for the nightly on
+  # 2026-12-15: its first model call fails upstream with HTTP 500 (#9784).
+  - slug: remediation
+    since: 2026-12-15
+    issue: 9784
+    owner: Fuxiao-Gao
+    expires: 2026-12-29
   - slug: harness-scale
     since: 2026-11-05
     issue: 4896

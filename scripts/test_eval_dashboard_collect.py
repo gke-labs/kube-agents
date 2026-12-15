@@ -1754,9 +1754,11 @@ class TestRepoDerivedFacts(unittest.TestCase):
         # same day (#4095), covering observability.
         # harness-scale is a new row whose only case is parked until its
         # fixture exists (#4896), so it starts on the allowlist.
+        # pdb-remediation-pr left the roster for the nightly on 2026-12-15
+        # (#9784), uncovering remediation again.
         self.assertEqual(
             cov["uncovered"],
-            ["harness-scale"],
+            ["remediation", "harness-scale"],
         )
         self.assertEqual(cov["domains_covered"], cov["domains_total"] - len(cov["uncovered"]))
 
@@ -1800,7 +1802,7 @@ class TestRepoDerivedFacts(unittest.TestCase):
         self.assertIn("reliability-pdb-probe", active)
         self.assertIn("incident-triage-oom-event-probe", active)  # a roster seat since 2026-09-22
         self.assertIn("compliance-rbac-overgrant", active)  # held out in the presubmit since 2026-09-29 (#2013), off the roster
-        self.assertIn("pdb-remediation-pr", active)  # held out from 2026-09-28, on the roster 2026-10-14 (#2016), nightly only 2026-10-17 to 10-26 (#3120)
+        self.assertNotIn("pdb-remediation-pr", active)  # held out from 2026-09-28, on the roster 2026-10-14 (#2016), nightly only 2026-10-17 to 10-26 (#3120), and nightly only since 2026-12-15 (#9784)
         self.assertNotIn("consistency-authorized-networks-probe", active)  # on the roster from the split, nightly only since 2026-10-21 (#3598)
         self.assertIn("consistency-drift-outlier", active)  # nightly from 2026-08-26, on the roster since 2026-10-26
         self.assertIn("monitoring-alert-policy-read", active)  # nightly from 2026-10-23, on the roster since 2026-11-02 (#4095)
