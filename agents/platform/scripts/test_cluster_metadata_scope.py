@@ -978,9 +978,10 @@ class UnfilteredComputeReadsAreNamedTest(unittest.TestCase):
         self.assertEqual(set(), (set(self.ON_THE_PAGE) | self.NAMES_NOTHING) - reads, "a placed read left the command list")
 
     def test_the_page_names_each_unfiltered_read(self):
-        bullet = next(
+        # The two bullets that name the unfiltered reads.
+        bullet = " ".join(
             line for line in self.PAGE.read_text(encoding="utf-8").splitlines()
-            if "These reads on the command list stay unfiltered" in line
+            if line.lstrip().startswith(("- These reads on the command list stay unfiltered", "- These stay unfiltered too"))
         )
         for read, words in self.ON_THE_PAGE.items():
             with self.subTest(read=" ".join(read)):
