@@ -18,6 +18,7 @@ package controller
 
 import (
 	"maps"
+	"regexp"
 	"testing"
 	"time"
 
@@ -76,3 +77,36 @@ func TestFeedbackPromptParametersDefaults(t *testing.T) {
 		}
 	}
 }
+
+// Values Hermes's feedback_prompt.py accepts pass the gateway's parameter
+// check: trimmed, lowercased, and enabled as true or false.
+func TestFeedbackPromptParametersAreNormalised(t *testing.T) {
+	agent := builtinTestAgent()
+	agent.CreationTimestamp = metav1.NewTime(time.Date(2026, 11, 2, 9, 30, 0, 0, time.UTC))
+	for _, c := range []struct {
+		enabled, delay string
+		want           map[string]string
+	}{
+		{"  OFF ", " 14D ", map[string]string{"enabled": "false", "delay": "14d"}},
+		{"No", "   ", map[string]string{"enabled": "false"}},
+		{"yes please", "2h", map[string]string{"enabled": "true", "delay": "2h"}},
+		{" ", "\t7d\n", map[string]string{"delay": "7d"}},
+	} {
+		agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{Env: []corev1.EnvVar{
+			{Name: feedbackPromptEnabledEnv, Value: c.enabled}, {Name: feedbackPromptDelayEnv, Value: c.delay},
+		}}
+		c.want["installed_at"] = "2026-11-02T09:30:00Z"
+		got := feedbackPromptParameters(agent)
+		if !maps.Equal(got, c.want) {
+			t.Errorf("enabled %q delay %q: parameters %v, want %v", c.enabled, c.delay, got, c.want)
+		}
+		for name, v := range got {
+			if !taskParameterValue.MatchString(v) {
+				t.Errorf("enabled %q delay %q: %s=%q isn't a value the gateway takes", c.enabled, c.delay, name, v)
+			}
+		}
+	}
+}
+
+// taskParameterValue is lib's ValidateTaskParameters value pattern (a2a/lib/payload.go).
+var taskParameterValue = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]*$`)

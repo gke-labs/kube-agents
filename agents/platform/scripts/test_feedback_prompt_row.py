@@ -242,6 +242,32 @@ class ClaimBeforePost(Case):
         self.assertPosted(self.run_at(tick(8)))
         self.assertSilent(self.run_at(tick(9)))
 
+    def test_a_first_run_that_asks_and_fails_at_latest_leaves_it_to_the_next_run(self):
+        # No latest yet: the reader must not fall back to the ring and read the failed run's claim.
+        self.store.fail_on = "latest"
+        self.assertEqual(self.run_at(tick(7)), (1, ""))
+        self.store.fail_on = None
+        self.assertPosted(self.run_at(tick(8)))
+        self.assertSilent(self.run_at(tick(9)))
+
+    def test_a_failed_ring_entry_writes_no_state(self):
+        # So failed runs never crowd the state latest names out of the store's history.
+        self.assertSilent(self.run_at(tick(0)))
+        states = len(self.store.records)
+        self.store.fail_on = "ring"
+        for day in range(7, 30):
+            self.assertEqual(self.run_at(tick(day)), (1, ""))
+        self.assertEqual(len(self.store.records), states)
+
+    def test_a_latest_whose_state_is_gone_fails_and_prints_nothing(self):
+        self.assertSilent(self.run_at(tick(0)))
+        self.store.records.clear()
+        self.assertEqual(self.run_at(tick(7)), (1, ""))
+
+    def test_a_latest_from_another_writer_fails_and_prints_nothing(self):
+        self.store.latest, self.store.latest_by = b"{}\n", "shell"
+        self.assertEqual(self.run_at(tick(7)), (1, ""))
+
     def test_an_unreadable_store_prints_nothing(self):
         self.store.reads_fail = True
         self.assertEqual(self.run_at(tick(7)), (1, ""))
@@ -280,8 +306,15 @@ class Inputs(Case):
         self.assertEqual(self.store.writes, 0)
 
     def test_a_record_from_another_version_fails(self):
-        self.store.records["state-seed"] = b'{"v":2}\n'
+        self.store.records["state-task-0000"] = b'{"v":2}\n'
+        self.store.latest, self.store.latest_by = b"{}\n", f"{rs.REPORT_WRITER_BUILTIN}:{STREAM}:task-0000"
         self.assertEqual(self.run_at(tick(7)), (1, ""))
+
+    def test_the_seed_is_not_read(self):
+        # Only the row writes this stream; a seed would be a state no run of it published.
+        self.store.records["state-seed"] = b'{"v":1,"sent":true}\n'
+        self.assertSilent(self.run_at(tick(0)))
+        self.assertPosted(self.run_at(tick(7)))
 
 
 if __name__ == "__main__":

@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"strings"
 	"time"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
@@ -71,10 +72,15 @@ func feedbackPromptRow(agent *agentv1alpha1.PlatformAgent) builtinSchedule {
 // feedbackPromptParameters are installed_at, and enabled and delay when the
 // PlatformAgent's spec.deployment.env sets them: the last literal entry of
 // each, as the container's environment would take it. A valueFrom is never
-// read, and an empty value is left out, which the script reads as unset, as
-// Hermes's does an empty variable. The script refuses a delay that doesn't
-// parse, and reads any enabled value but an explicit false as on, as
-// Hermes's does.
+// read. Each is read as Hermes's feedback_prompt.py reads its variable, and
+// passed in a form the gateway's parameter check takes (no spaces):
+//   - enabled is trimmed and lowercased, then passed as "false" for an
+//     explicit off (0, false, no, off) and "true" for anything else;
+//   - delay is trimmed and lowercased, and one that trims to nothing is left
+//     out, which the script reads as the default.
+//
+// A delay that still doesn't parse is the script's to refuse, as Hermes's
+// does, unless its characters are ones the gateway refuses first.
 func feedbackPromptParameters(agent *agentv1alpha1.PlatformAgent) map[string]string {
 	params := map[string]string{
 		feedbackPromptInstalledAtParameter: agent.CreationTimestamp.UTC().Format(time.RFC3339),
@@ -82,21 +88,27 @@ func feedbackPromptParameters(agent *agentv1alpha1.PlatformAgent) map[string]str
 	if agent.Spec.Deployment == nil {
 		return params
 	}
+	enabled, delay := "", ""
 	for _, v := range agent.Spec.Deployment.Env {
 		if v.ValueFrom != nil {
 			continue
 		}
 		switch v.Name {
 		case feedbackPromptEnabledEnv:
-			params[feedbackPromptEnabledParameter] = v.Value
+			enabled = strings.ToLower(strings.TrimSpace(v.Value))
 		case feedbackPromptDelayEnv:
-			params[feedbackPromptDelayParameter] = v.Value
+			delay = strings.ToLower(strings.TrimSpace(v.Value))
 		}
 	}
-	for _, name := range []string{feedbackPromptEnabledParameter, feedbackPromptDelayParameter} {
-		if v, ok := params[name]; ok && v == "" {
-			delete(params, name)
-		}
+	switch enabled {
+	case "":
+	case "0", "false", "no", "off":
+		params[feedbackPromptEnabledParameter] = "false"
+	default:
+		params[feedbackPromptEnabledParameter] = "true"
+	}
+	if delay != "" {
+		params[feedbackPromptDelayParameter] = delay
 	}
 	return params
 }

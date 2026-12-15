@@ -38,16 +38,20 @@ install.
 
 Its state is one record a run in the audit-report store (#5619), under its own
 schedule's stream, through the broker's report routes. A run writes only its
-own `state-<run>`, and the next run reads the newest published run's through
-`latest`. Only two runs ever write: the first run, which records when the row
-first ran (`first_seen`), and the run that settles the request (`sent`).
+own `state-<run>`, and the next run reads the state of the run `latest` names,
+and only that (never the ring). Only two runs ever write: the first run, which
+records when the row first ran (`first_seen`), and the run that settles the
+request (`sent`).
 
-At most once: the settling run writes its state, its ring entry and `latest`,
-in that order, and prints only once all three are written. The next run reads
-the state of the run `latest` names, so the claim counts from `latest` on. A
-run that dies after `latest` never posts, and its successor stays silent. A run
-whose writes stop short of `latest` printed nothing, so the next run asks. The
-operator runs one run of a schedule at a time.
+At most once: the settling run writes its ring entry, its state and `latest`,
+in that order, and prints only once all three are written. The claim counts
+from `latest` on. A run that dies after `latest` never posts, and its successor
+stays silent. A run whose writes stop short of `latest` printed nothing, and
+the next run reads the run before it, so it asks. With no `latest` at all, the
+next run takes `first_seen` from this schedule's earliest ring entry, since a
+run that failed after its ring entry did run then. A run that fails at its ring
+entry writes no state, so failed runs never crowd out the state `latest`
+names. The operator runs one run of a schedule at a time.
 
 Exit 0 on a decided run, 1 when an input or the store fails; the reason goes
 to stderr, and nothing is printed.
@@ -140,8 +144,11 @@ def hermes_due(installed_at: float, delay: int) -> float:
     return first + ticks * DAY
 
 
-def decide(previous: dict | None, due: float, now: float) -> tuple[str, dict | None]:
+def decide(previous: dict | None, due: float, now: float, ran_before: float | None = None) -> tuple[str, dict | None]:
     """What this run does: `(action, state to write or None)`, for Hermes's tick `due`.
+
+    `ran_before` is when an earlier run of the row ran without publishing
+    (Store.earliest_run), for a stream with no `latest`.
 
     Actions: `silent` (write nothing), `first` (record first_seen, stay
     silent), `before-row` (record sent, stay silent) and `post` (record sent,
@@ -152,6 +159,8 @@ def decide(previous: dict | None, due: float, now: float) -> tuple[str, dict | N
     first_seen = previous.get("first_seen") if previous is not None else None
     if not isinstance(first_seen, (int, float)) or isinstance(first_seen, bool):
         first_seen = None
+    if first_seen is None and ran_before is not None:
+        first_seen = ran_before
     if now < due - TICK_TOLERANCE_SECONDS:
         if first_seen is None:
             return "first", {"v": STATE_VERSION, "first_seen": int(now), "sent": False}
@@ -183,14 +192,27 @@ class Store:
         self.client, self.stream, self.repo, self.run, self.errors = client, stream, repo, run, errors
 
     def current(self) -> dict | None:
+        """The state of the run `latest` names, or None when there is no `latest` yet.
+
+        Only through `latest`, never the ring: a run whose writes stopped short
+        of `latest` printed nothing, so its state must not count. (report_status's
+        current_run_record falls back to the ring, which would read such a run's
+        claim and stay silent for good.)
+        """
         rs = _report_status()
+        stamp = f"{rs.REPORT_WRITER_BUILTIN}:{self.stream}:"
         try:
-            found = rs.current_run_record(self.client, rs.STATE_RECORD_PREFIX, self.stream, self.repo)
+            writer = self.client.latest_writer(self.stream, self.repo)
+            if writer is None:
+                return None
+            if not writer.startswith(stamp):
+                raise StoreError(f"latest was written by {writer!r}, not this schedule's run")
+            run = writer[len(stamp):]
+            data = self.client.read_run_record(rs.STATE_RECORD_PREFIX, self.stream, self.repo, run)
         except (*self.errors, ValueError) as exc:
             raise StoreError(f"the state could not be read: {exc}") from None
-        if found is None:
-            return None
-        run, data = found
+        if data is None:
+            raise StoreError(f"latest names {run}, whose state-{run} is gone")
         try:
             state = json.loads(data.decode("utf-8"))
         except (UnicodeDecodeError, ValueError):
@@ -199,8 +221,26 @@ class Store:
             raise StoreError(f"state-{run} is not a version-{STATE_VERSION} state")
         return state
 
+    def earliest_run(self) -> float | None:
+        """When this schedule's earliest ring entry was written, or None: for a stream with no `latest`.
+
+        A run that fails after its ring entry printed nothing, but it did run
+        then, so its stamp is when the row first ran. Only the time is read,
+        never a claim.
+        """
+        rs = _report_status()
+        stamp = f"{rs.REPORT_WRITER_BUILTIN}:{self.stream}:"
+        try:
+            for name in self.client.list_runs(self.stream, self.repo):
+                if (self.client.run_writer(self.stream, self.repo, name) or "").startswith(stamp):
+                    return datetime.strptime(name.removesuffix(".json"), RING_STAMP_FORMAT).replace(
+                        tzinfo=timezone.utc).timestamp()
+        except (*self.errors, ValueError) as exc:
+            raise StoreError(f"the run list could not be read: {exc}") from None
+        return None
+
     def save(self, state: dict, now: datetime) -> None:
-        """State, ring entry, latest: in that order, so the claim is published before anything prints."""
+        """Ring entry, state, latest: in that order, and all before anything prints."""
         rs = _report_status()
         envelope = {
             "audit_id": self.stream,
@@ -215,12 +255,14 @@ class Store:
         text = (json.dumps(envelope, indent=2, sort_keys=True) + "\n").encode("utf-8")
         done = "none"
         try:
+            # The ring entry first: a run that fails there writes no state, so
+            # failed runs never push out (STATE_HISTORY) the state latest names.
+            self.client.write_run(self.stream, self.repo, f"{now.strftime(RING_STAMP_FORMAT)}.json", text)
+            done = "the ring entry"
             # The store takes a run record only when its run_id is the record's run.
             self.client.write_run_record(rs.STATE_RECORD_PREFIX, self.stream, self.repo, self.run,
                                          record_bytes({**state, "run_id": self.run}))
-            done = "the state"
-            self.client.write_run(self.stream, self.repo, f"{now.strftime(RING_STAMP_FORMAT)}.json", text)
-            done = "the state and ring entry"
+            done = "the ring entry and state"
             self.client.write_latest(self.stream, self.repo, text)
         except (*self.errors, ValueError) as exc:
             raise StoreError(f"the store refused a write after {done}: {exc}") from None
@@ -264,7 +306,9 @@ def main(store_factory: Callable[[], Store] = open_store, clock: Callable[[], da
     when = clock() if clock is not None else datetime.now(timezone.utc)
     try:
         store = store_factory()
-        action, state = decide(store.current(), hermes_due(installed_at, delay), when.timestamp())
+        previous = store.current()
+        ran_before = store.earliest_run() if previous is None else None
+        action, state = decide(previous, hermes_due(installed_at, delay), when.timestamp(), ran_before)
         if state is not None:
             store.save(state, when)
     except StoreError as exc:
