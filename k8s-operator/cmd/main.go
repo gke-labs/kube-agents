@@ -309,8 +309,17 @@ func main() {
 	// version guard compares it with OPERATOR_IMAGE when that is set
 	// (controller.SetRunningOperatorImage): an env var left behind by an
 	// image bump would otherwise derive the gateway and broker of an older
-	// release. Unread (off the cluster, or the GET failed), the guard refuses.
-	runningImage, runningImageID := discoverOwnImage(mgr.GetAPIReader())
+	// release. Unread (off the cluster), the guard refuses; a GET that keeps
+	// failing through the startup wait exits the operator below.
+	runningImage, runningImageID, err := discoverOwnImage(mgr.GetAPIReader())
+	if err != nil {
+		// Read once, at start, for the operator's whole life: carrying on
+		// would render the shell staging scripts (and refuse run claims)
+		// until someone restarted it. Exiting hands the retry to the
+		// kubelet's restart backoff instead (#9370 review).
+		setupLog.Error(err, "Could not read the operator's own pod for the whole startup wait; exiting so the kubelet restarts the operator", "waited", ownDigestWait.String())
+		os.Exit(1)
+	}
 	// The stager's image: this one, by the digest the pod runs, so the copier
 	// staged pods run is this operator's (controller.SetStagerImage). Without
 	// a digest the render keeps the shell staging scripts.
@@ -558,12 +567,14 @@ func main() {
 
 // discoverOwnImage is the image of this pod's manager container (or its only
 // container), read through the API from the pod named by HOSTNAME in the
-// service account's namespace, or "" when any of that can't be read.
-func discoverOwnImage(reader client.Reader) (image, imageID string) {
+// service account's namespace. Off a cluster (no HOSTNAME or no service
+// account namespace) it is "" with no error; a pod read that still fails
+// when waitForOwnDigest's bound runs out is an error.
+func discoverOwnImage(reader client.Reader) (image, imageID string, err error) {
 	podName := os.Getenv(ownPodNameEnv)
-	nsBytes, err := os.ReadFile(serviceAccountNamespaceFile)
-	if err != nil || podName == "" {
-		return "", ""
+	nsBytes, readErr := os.ReadFile(serviceAccountNamespaceFile)
+	if readErr != nil || podName == "" {
+		return "", "", nil
 	}
 	key := types.NamespacedName{Namespace: strings.TrimSpace(string(nsBytes)), Name: podName}
 	read := func() (string, string, error) {
@@ -582,27 +593,29 @@ func discoverOwnImage(reader client.Reader) (image, imageID string) {
 // the manager rather than restarting it.
 const ownDigestWait = 30 * time.Second
 
-// waitForOwnDigest reads the operator's own image and, while its spec image
-// carries no digest and the status has not reported one yet, reads it again
-// every interval until wait has passed. The kubelet writes a container's
+// waitForOwnDigest reads the operator's own image and, while the read fails,
+// or its spec image carries no digest and the status has not reported one
+// yet, reads it again every interval until wait has passed. A read still
+// failing then is returned as the error: the caller exits rather than run
+// for its whole life on a startup read the API happened to fail. The kubelet writes a container's
 // imageID to the API after the container starts, so a first read can race
 // it; without the wait, a restart that lost the race would render the shell
 // staging scripts for that operator's whole life, and every staged pod would
 // roll each time a restart won or lost it (#9327).
-func waitForOwnDigest(read func() (string, string, error), wait, interval time.Duration) (image, imageID string) {
+func waitForOwnDigest(read func() (string, string, error), wait, interval time.Duration) (image, imageID string, err error) {
 	deadline := time.Now().Add(wait)
 	for {
 		img, id, err := read()
-		if err != nil {
-			setupLog.Info("Could not read the operator's own pod; the run claims switch stays refused and staging keeps the shell scripts", "error", err.Error())
-			return "", ""
-		}
-		if img == "" || controller.StagerImageRef(img, id) != "" {
-			return img, id
-		}
-		if !time.Now().Before(deadline) {
+		switch {
+		case err != nil && !time.Now().Before(deadline):
+			return "", "", err
+		case err != nil:
+			setupLog.Info("Could not read the operator's own pod; reading it again", "error", err.Error())
+		case img == "" || controller.StagerImageRef(img, id) != "":
+			return img, id, nil
+		case !time.Now().Before(deadline):
 			setupLog.Error(nil, "The operator's pod reports no image digest; staging keeps the shell scripts, so an image without /bin/sh cannot be staged until the operator restarts", "image", img, "waited", wait.String())
-			return img, id
+			return img, id, nil
 		}
 		time.Sleep(interval)
 	}

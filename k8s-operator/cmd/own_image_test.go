@@ -44,8 +44,8 @@ func TestTheOwnDigestIsWaitedForWhenTheFirstReadRacesTheKubelet(t *testing.T) {
 		}
 		return "registry.example/op:v1", "docker-pullable://registry.example/op@" + testDigest, nil
 	}
-	img, id := waitForOwnDigest(read, time.Second, time.Millisecond)
-	if img != "registry.example/op:v1" || id == "" || reads != 3 {
+	img, id, err := waitForOwnDigest(read, time.Second, time.Millisecond)
+	if err != nil || img != "registry.example/op:v1" || id == "" || reads != 3 {
 		t.Fatalf("image=%q imageID=%q after %d reads, want the digest on the third", img, id, reads)
 	}
 }
@@ -54,8 +54,8 @@ func TestTheOwnDigestWaitGivesUpAfterItsBound(t *testing.T) {
 	reads := 0
 	read := func() (string, string, error) { reads++; return "registry.example/op:v1", "", nil }
 	start := time.Now()
-	img, id := waitForOwnDigest(read, 50*time.Millisecond, 5*time.Millisecond)
-	if img != "registry.example/op:v1" || id != "" {
+	img, id, err := waitForOwnDigest(read, 50*time.Millisecond, 5*time.Millisecond)
+	if err != nil || img != "registry.example/op:v1" || id != "" {
 		t.Fatalf("image=%q imageID=%q, want the image and no digest", img, id)
 	}
 	if reads < 2 || time.Since(start) < 50*time.Millisecond {
@@ -63,11 +63,10 @@ func TestTheOwnDigestWaitGivesUpAfterItsBound(t *testing.T) {
 	}
 }
 
-func TestAPinnedOrUnreadOwnImageIsNotWaitedFor(t *testing.T) {
+func TestAPinnedOrImagelessOwnPodIsNotWaitedFor(t *testing.T) {
 	for name, read := range map[string]func() (string, string, error){
 		"pinned by digest": func() (string, string, error) { return "registry.example/op@" + testDigest, "", nil },
 		"no image":         func() (string, string, error) { return "", "", nil },
-		"read failed":      func() (string, string, error) { return "", "", errors.New("forbidden") },
 	} {
 		reads := 0
 		counted := func() (string, string, error) { reads++; return read() }
@@ -75,5 +74,39 @@ func TestAPinnedOrUnreadOwnImageIsNotWaitedFor(t *testing.T) {
 		if reads != 1 {
 			t.Errorf("%s: %d reads, want one", name, reads)
 		}
+	}
+}
+
+// A pod read that fails is read again within the bound: one failed GET at
+// start must not fix the staging shape for the operator's life (#9370 review).
+func TestAFailedOwnPodReadIsRetried(t *testing.T) {
+	reads := 0
+	read := func() (string, string, error) {
+		reads++
+		if reads < 3 {
+			return "", "", errors.New("etcdserver: request timed out")
+		}
+		return "registry.example/op:v1", "docker-pullable://registry.example/op@" + testDigest, nil
+	}
+	img, id, err := waitForOwnDigest(read, time.Second, time.Millisecond)
+	if err != nil || img != "registry.example/op:v1" || id == "" || reads != 3 {
+		t.Fatalf("image=%q imageID=%q err=%v after %d reads, want the digest on the third", img, id, err, reads)
+	}
+}
+
+// A read still failing when the bound runs out is the error the caller exits
+// on, so the kubelet restarts the operator rather than it running for its
+// whole life on the shell staging scripts.
+func TestAnOwnPodReadFailingForTheWholeBoundIsAnError(t *testing.T) {
+	reads := 0
+	failure := errors.New("connection refused")
+	read := func() (string, string, error) { reads++; return "", "", failure }
+	start := time.Now()
+	img, id, err := waitForOwnDigest(read, 50*time.Millisecond, 5*time.Millisecond)
+	if !errors.Is(err, failure) || img != "" || id != "" {
+		t.Fatalf("image=%q imageID=%q err=%v, want the read's error", img, id, err)
+	}
+	if reads < 2 || time.Since(start) < 50*time.Millisecond {
+		t.Fatalf("gave up after %d reads in %s, want it to keep reading for the bound", reads, time.Since(start))
 	}
 }
