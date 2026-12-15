@@ -3102,8 +3102,9 @@ CALLER_ROLE_A2A_REPORTS = "a2a-reports"
 # managed repository only, so the curator can verify active and superseded
 # records from Git without holding a forge credential of its own.
 CALLER_ROLE_CURATOR = "curator"
-# The callers whose project-wide cluster listings (`gcloud container clusters
-# list`, `operations list`) drop the install's excluded clusters (#7031). The
+# The callers whose project-wide listings (`gcloud container clusters list`,
+# `operations list` (#7031); the Compute node listings and the asset search
+# (#7066)) drop the install's excluded clusters and their nodes. The
 # platform agent's own shell keeps the full list: its upgrade-readiness watch
 # grades an excluded cluster's versions from it, as the exclusion's docs say.
 # The scope role is left out too: its lookups are the reconcile's own, matched
@@ -22191,11 +22192,16 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         # (cluster_metadata_scope). The describe and node-pool checks run after
         # the gates below, on the argv that will run.
         exclusions = getattr(self, "exclusions", None)
+        # The clause the broker ANDs onto a listing's filter, kept so the
+        # compute metadata rule below sets aside that exact text and judges
+        # only the caller's part (instance_metadata.check_argv).
+        listing_clause: str | None = None
         if exclusions is not None:
             try:
                 if principal.role in LISTING_FILTERED_ROLES:
-                    # A project-wide cluster listing drops excluded clusters for
-                    # these callers (cluster_metadata_scope.scoped_listing_argv).
+                    # A project-wide listing drops excluded clusters and their
+                    # nodes for these callers (cluster_metadata_scope.scoped_listing_argv).
+                    listing_clause = cluster_metadata_scope.listing_clause(argv, exclusions)
                     argv = cluster_metadata_scope.scoped_listing_argv(argv, exclusions)
                 argv = cluster_metadata_scope.scoped_argv(argv, exclusions)
             except scope_exclude.ExcludedCluster as exc:
@@ -22497,7 +22503,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             # compute audit clause, so it is refused here, after the gates
             # had their own rule (instance_metadata.check_log_read).
             try:
-                instance_metadata.check_argv(exec_argv)
+                instance_metadata.check_argv(exec_argv, listing_clause)
                 instance_metadata.check_log_read(exec_argv)
                 container_metadata.check_argv(exec_argv)
             except instance_metadata.MetadataRefusal as exc:

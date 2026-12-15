@@ -1418,8 +1418,10 @@ list` leave an excluded cluster out too. The broker adds a `--filter` clause tha
   Prometheus and Cloud Trace reads through its Cloud API relay. It has no filter that leaves a
   cluster out of those reads.
 
-  Other
-  project-wide reads, such as an asset search, the instance list or the instance-template list, aren't filtered, and every other
+  A session's or profile task's Compute instance, disk, managed instance group, snapshot and
+  sole-tenant node listings and asset search leave its nodes or the cluster out the same way. Other project-wide reads, such
+  as the instance-template list, aren't filtered (the
+  [security page](/kube-agents/reference/security-and-iam/) names them), and every other
   caller's project-wide reads stay allowed, such as the project's cluster list. Exclusion keeps the
   agents out of a cluster's API, workloads, metadata and logs, not out of every caller's view of the
   project's cluster list. These still cover an excluded
