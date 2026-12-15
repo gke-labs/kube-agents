@@ -1,0 +1,555 @@
+{
+  "comment": "Tiers files and the mode each listed tier must have once loaded: null for no mode. a2a/capability's TestTierFileFixtures (ParseTierFile, LoadTiers) and agents/platform/scripts/test_tier_modes.py (tier_modes.tier_mode) both read this file, so the two readers stay equal. A case's file is \"file\" written as UTF-8, or \"file_base64\" decoded, or absent when \"missing\" is true.",
+  "cases": [
+    {
+      "name": "the chart's defaults reproduce the built-ins",
+      "file": "{\"tiers\":[{\"name\":\"read\",\"mode\":\"interactive\"},{\"name\":\"unattended\",\"mode\":\"unattended\"}]}",
+      "modes": {
+        "read": "interactive",
+        "unattended": "unattended",
+        "platform": null,
+        "cluster-admin": null,
+        "developer-team": null,
+        "nightly": null
+      }
+    },
+    {
+      "name": "a custom tier of each mode",
+      "file": "{\"tiers\":[{\"name\":\"nightly\",\"mode\":\"unattended\"},{\"name\":\"oncall\",\"mode\":\"interactive\"}]}",
+      "modes": {
+        "read": "interactive",
+        "unattended": "unattended",
+        "platform": null,
+        "cluster-admin": null,
+        "developer-team": null,
+        "nightly": "unattended",
+        "oncall": "interactive",
+        "other": null
+      }
+    },
+    {
+      "name": "a built-in redefined changes nothing",
+      "file": "{\"tiers\":[{\"name\":\"unattended\",\"mode\":\"interactive\"},{\"name\":\"read\",\"mode\":\"unattended\"},{\"name\":\"nightly\",\"mode\":\"unattended\"}]}",
+      "modes": {
+        "read": "interactive",
+        "unattended": "unattended",
+        "platform": null,
+        "cluster-admin": null,
+        "developer-team": null,
+        "nightly": "unattended"
+      }
+    },
+    {
+      "name": "a legacy tier is never defined",
+      "file": "{\"tiers\":[{\"name\":\"platform\",\"mode\":\"interactive\"},{\"name\":\"cluster-admin\",\"mode\":\"unattended\"},{\"name\":\"developer-team\",\"mode\":\"unattended\"},{\"name\":\"nightly\",\"mode\":\"unattended\"}]}",
+      "modes": {
+        "read": "interactive",
+        "unattended": "unattended",
+        "platform": null,
+        "cluster-admin": null,
+        "developer-team": null,
+        "nightly": "unattended"
+      }
+    },
+    {
+      "name": "a mode other than interactive or unattended is skipped",
+      "file": "{\"tiers\":[{\"name\":\"a\",\"mode\":\"unattended\"},{\"name\":\"b\",\"mode\":\"Unattended\"},{\"name\":\"c\",\"mode\":\"\"},{\"name\":\"d\",\"mode\":\"batch\"},{\"name\":\"e\",\"mode\":\"unattended \"},{\"name\":\"f\",\"mode\":\"UNATTENDED\"}]}",
+      "modes": {
+        "read": "interactive",
+        "unattended": "unattended",
+        "platform": null,
+        "cluster-admin": null,
+        "developer-team": null,
+        "a": "unattended",
+        "b": null,
+        "c": null,
+        "d": null,
+        "e": null,
+        "f": null
+      }
+    },
+    {
+      "name": "a name that is not a DNS label is skipped",
+      "file": "{\"tiers\":[{\"name\":\"Nightly\",\"mode\":\"unattended\"},{\"name\":\"-x\",\"mode\":\"unattended\"},{\"name\":\"x-\",\"mode\":\"unattended\"},{\"name\":\"a.b\",\"mode\":\"unattended\"},{\"name\":\"\",\"mode\":\"unattended\"},{\"name\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"mode\":\"unattended\"},{\"name\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"mode\":\"unattended\"},{\"name\":\"a-b\",\"mode\":\"unattended\"},{\"name\":\"0\",\"mode\":\"interactive\"}]}",
+      "modes": {
+        "read": "interactive",
+        "unattended": "unattended",
+        "platform": null,
+        "cluster-admin": null,
+        "developer-team": null,
+        "Nightly": null,
+        "-x": null,
+        "x-": null,
+        "a.b": null,
+        "": null,
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": null,
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": "unattended",
+        "a-b": "unattended",
+        "0": "interactive"
+      }
+    },
+    {
+      "name": "a repeated name: the first stands",
+      "file": "{\"tiers\":[{\"name\":\"nightly\",\"mode\":\"unattended\"},{\"name\":\"nightly\",\"mode\":\"interactive\"}]}",
+      "modes": {
+        "read": "interactive",
+        "unattended": "unattended",
+        "platform": null,
+        "cluster-admin": null,
+        "developer-team": null,
+        "nightly": "unattended"
+      }
+    },
+    {
+      "name": "a repeated name: the first stands even when it was skipped",
+      "file": "{\"tiers\":[{\"name\":\"nightly\",\"mode\":\"bogus\"},{\"name\":\"nightly\",\"mode\":\"unattended\"}]}",
+      "modes": {
+        "read": "interactive",
+        "unattended": "unattended",
+        "platform": null,
+        "cluster-admin": null,
+        "developer-team": null,
+        "nightly": null
+      }
+    },
+    {
+      "name": "an unknown top-level field refuses the file",
+      "file": "{\"tiers\":[{\"name\":\"nightly\",\"mode\":\"unattended\"}],\"extra\":1}",
+      "modes": {
+        "read": "interactive",
+        "unattended": "unattended",
+        "platform": null,
+        "cluster-admin": null,
+        "developer-team": null,
+        "nightly": null
+      }
+    },
+    {
+      "name": "an unknown definition field refuses the file",
+      "file": "{\"tiers\":[{\"name\":\"oncall\",\"mode\":\"interactive\"},{\"name\":\"nightly\",\"mode\":\"unattended\",\"kind\":\"x\"}]}",
+      "modes": {
+        "read": "interactive",
+        "unattended": "unattended",
+        "platform": null,
+        "cluster-admin": null,
+        "developer-team": null,
+        "nightly": null,
+        "oncall": null
+      }
+    },
+    {
+      "name": "a second object after the first refuses the file",
+      "file": "{\"tiers\":[{\"name\":\"nightly\",\"mode\":\"unattended\"}]}{}",
+      "modes": {
+        "read": "interactive",
+        "unattended": "unattended",
+        "platform": null,
+        "cluster-admin": null,
+        "developer-team": null,
+        "nightly": null
+      }
+    },
+    {
+      "name": "a stray character after the object refuses the file",
+      "file": "{\"tiers\":[{\"name\":\"nightly\",\"mode\":\"unattended\"}]}}",
+      "modes": {
+        "read": "interactive",
+        "unattended": "unattended",
+        "platform": null,
+        "cluster-admin": null,
+        "developer-team": null,
+        "nightly": null
+      }
+    },
+    {
+      "name": "whitespace after the object is fine",
+      "file": "{\"tiers\":[{\"name\":\"nightly\",\"mode\":\"unattended\"}]}\n \t\r\n",
+      "modes": {
+        "read": "interactive",
+        "unattended": "unattended",
+        "platform": null,
+        "cluster-admin": null,
+        "developer-team": null,
+        "nightly": "unattended"
+      }
+    },
+    {
+      "name": "a missing file is the built-ins",
+      "missing": true,
+      "modes": {
+        "read": "interactive",
+        "unattended": "unattended",
+        "platform": null,
+        "cluster-admin": null,
+        "developer-team": null,
+        "nightly": null
+      }
+    },
+    {
+      "name": "an empty file is the built-ins",
+      "file": "",
+      "modes": {
+        "read": "interactive",
+        "unattended": "unattended",
+        "platform": null,
+        "cluster-admin": null,
+        "developer-team": null,
+        "nightly": null
+      }
+    },
+    {
+      "name": "a file that is not JSON is the built-ins",
+      "file": "tiers: [nightly]",
+      "modes": {
+        "read": "interactive",
+        "unattended": "unattended",
+        "platform": null,
+        "cluster-admin": null,
+        "developer-team": null,
+        "nightly": null
+      }
+    },
+    {
+      "name": "a top-level null is the built-ins",
+      "file": "null",
+      "modes": {
+        "read": "interactive",
+        "unattended": "unattended",
+        "platform": null,
+        "cluster-admin": null,
+        "developer-team": null,
+        "nightly": null
+      }
+    },
+    {
+      "name": "a top-level array is refused",
+      "file": "[{\"name\":\"nightly\",\"mode\":\"unattended\"}]",
+      "modes": {
+        "read": "interactive",
+        "unattended": "unattended",
+        "platform": null,
+        "cluster-admin": null,
+        "developer-team": null,
+        "nightly": null
+      }
+    },
+    {
+      "name": "tiers null is the built-ins",
+      "file": "{\"tiers\":null}",
+      "modes": {
+        "read": "interactive",
+        "unattended": "unattended",
+        "platform": null,
+        "cluster-admin": null,
+        "developer-team": null,
+        "nightly": null
+      }
+    },
+    {
+      "name": "tiers empty is the built-ins",
+      "file": "{\"tiers\":[]}",
+      "modes": {
+        "read": "interactive",
+        "unattended": "unattended",
+        "platform": null,
+        "cluster-admin": null,
+        "developer-team": null,
+        "nightly": null
+      }
+    },
+    {
+      "name": "an empty object is the built-ins",
+      "file": "{}",
+      "modes": {
+        "read": "interactive",
+        "unattended": "unattended",
+        "platform": null,
+        "cluster-admin": null,
+        "developer-team": null,
+        "nightly": null
+      }
+    },
+    {
+      "name": "tiers that is not an array refuses the file",
+      "file": "{\"tiers\":{\"name\":\"nightly\",\"mode\":\"unattended\"}}",
+      "modes": {
+        "read": "interactive",
+        "unattended": "unattended",
+        "platform": null,
+        "cluster-admin": null,
+        "developer-team": null,
+        "nightly": null
+      }
+    },
+    {
+      "name": "a null definition is skipped, the rest load",
+      "file": "{\"tiers\":[null,{\"name\":\"nightly\",\"mode\":\"unattended\"}]}",
+      "modes": {
+        "read": "interactive",
+        "unattended": "unattended",
+        "platform": null,
+        "cluster-admin": null,
+        "developer-team": null,
+        "nightly": "unattended"
+      }
+    },
+    {
+      "name": "a null name is skipped",
+      "file": "{\"tiers\":[{\"name\":null,\"mode\":\"unattended\"}]}",
+      "modes": {
+        "read": "interactive",
+        "unattended": "unattended",
+        "platform": null,
+        "cluster-admin": null,
+        "developer-team": null,
+        "nightly": null
+      }
+    },
+    {
+      "name": "a name that is not a string refuses the file",
+      "file": "{\"tiers\":[{\"name\":\"oncall\",\"mode\":\"interactive\"},{\"name\":1,\"mode\":\"unattended\"},{\"name\":\"nightly\",\"mode\":\"unattended\"}]}",
+      "modes": {
+        "read": "interactive",
+        "unattended": "unattended",
+        "platform": null,
+        "cluster-admin": null,
+        "developer-team": null,
+        "nightly": null,
+        "oncall": null
+      }
+    },
+    {
+      "name": "a mode that is not a string refuses the file",
+      "file": "{\"tiers\":[{\"name\":\"nightly\",\"mode\":true}]}",
+      "modes": {
+        "read": "interactive",
+        "unattended": "unattended",
+        "platform": null,
+        "cluster-admin": null,
+        "developer-team": null,
+        "nightly": null
+      }
+    },
+    {
+      "name": "a definition that is not an object refuses the file",
+      "file": "{\"tiers\":[\"nightly\",{\"name\":\"nightly\",\"mode\":\"unattended\"}]}",
+      "modes": {
+        "read": "interactive",
+        "unattended": "unattended",
+        "platform": null,
+        "cluster-admin": null,
+        "developer-team": null,
+        "nightly": null
+      }
+    },
+    {
+      "name": "keys match case-insensitively",
+      "file": "{\"TIERS\":[{\"Name\":\"nightly\",\"MODE\":\"unattended\"}]}",
+      "modes": {
+        "read": "interactive",
+        "unattended": "unattended",
+        "platform": null,
+        "cluster-admin": null,
+        "developer-team": null,
+        "nightly": "unattended"
+      }
+    },
+    {
+      "name": "a key folds as Go folds it: the long s is s",
+      "file": "{\"tier\u017f\":[{\"name\":\"nightly\",\"mode\":\"unattended\"}]}",
+      "modes": {
+        "read": "interactive",
+        "unattended": "unattended",
+        "platform": null,
+        "cluster-admin": null,
+        "developer-team": null,
+        "nightly": "unattended"
+      }
+    },
+    {
+      "name": "a key with a dotless i is not tiers",
+      "file": "{\"t\u0131ers\":[{\"name\":\"nightly\",\"mode\":\"unattended\"}]}",
+      "modes": {
+        "read": "interactive",
+        "unattended": "unattended",
+        "platform": null,
+        "cluster-admin": null,
+        "developer-team": null,
+        "nightly": null
+      }
+    },
+    {
+      "name": "an escaped key is its value",
+      "file": "{\"\\u0074iers\":[{\"name\":\"nightly\",\"mode\":\"unattended\"}]}",
+      "modes": {
+        "read": "interactive",
+        "unattended": "unattended",
+        "platform": null,
+        "cluster-admin": null,
+        "developer-team": null,
+        "nightly": "unattended"
+      }
+    },
+    {
+      "name": "a repeated tiers key decodes over the earlier elements",
+      "file": "{\"tiers\":[{\"name\":\"nightly\",\"mode\":\"unattended\"}],\"tiers\":[{\"mode\":\"interactive\"}]}",
+      "modes": {
+        "read": "interactive",
+        "unattended": "unattended",
+        "platform": null,
+        "cluster-admin": null,
+        "developer-team": null,
+        "nightly": "interactive"
+      }
+    },
+    {
+      "name": "a repeated tiers key: a null element keeps the earlier one",
+      "file": "{\"tiers\":[{\"name\":\"nightly\",\"mode\":\"unattended\"}],\"tiers\":[null]}",
+      "modes": {
+        "read": "interactive",
+        "unattended": "unattended",
+        "platform": null,
+        "cluster-admin": null,
+        "developer-team": null,
+        "nightly": "unattended"
+      }
+    },
+    {
+      "name": "a repeated tiers key: a shorter array truncates",
+      "file": "{\"tiers\":[{\"name\":\"nightly\",\"mode\":\"unattended\"},{\"name\":\"oncall\",\"mode\":\"interactive\"}],\"tiers\":[{}]}",
+      "modes": {
+        "read": "interactive",
+        "unattended": "unattended",
+        "platform": null,
+        "cluster-admin": null,
+        "developer-team": null,
+        "nightly": "unattended",
+        "oncall": null
+      }
+    },
+    {
+      "name": "a repeated tiers key: a truncated element comes back as it was",
+      "file": "{\"tiers\":[{\"name\":\"nightly\",\"mode\":\"unattended\"},{\"name\":\"oncall\",\"mode\":\"interactive\"}],\"tiers\":[{}],\"tiers\":[{},{\"mode\":\"unattended\"}]}",
+      "modes": {
+        "read": "interactive",
+        "unattended": "unattended",
+        "platform": null,
+        "cluster-admin": null,
+        "developer-team": null,
+        "nightly": "unattended",
+        "oncall": "unattended"
+      }
+    },
+    {
+      "name": "a repeated tiers key: an empty array drops the earlier elements",
+      "file": "{\"tiers\":[{\"name\":\"nightly\",\"mode\":\"unattended\"}],\"tiers\":[],\"tiers\":[{\"mode\":\"interactive\"}]}",
+      "modes": {
+        "read": "interactive",
+        "unattended": "unattended",
+        "platform": null,
+        "cluster-admin": null,
+        "developer-team": null,
+        "nightly": null
+      }
+    },
+    {
+      "name": "a repeated tiers key: null drops the earlier elements",
+      "file": "{\"tiers\":[{\"name\":\"nightly\",\"mode\":\"unattended\"}],\"tiers\":null,\"tiers\":[{\"mode\":\"interactive\"}]}",
+      "modes": {
+        "read": "interactive",
+        "unattended": "unattended",
+        "platform": null,
+        "cluster-admin": null,
+        "developer-team": null,
+        "nightly": null
+      }
+    },
+    {
+      "name": "a repeated name key: the last wins",
+      "file": "{\"tiers\":[{\"name\":\"first\",\"name\":\"nightly\",\"mode\":\"unattended\"}]}",
+      "modes": {
+        "read": "interactive",
+        "unattended": "unattended",
+        "platform": null,
+        "cluster-admin": null,
+        "developer-team": null,
+        "nightly": "unattended",
+        "first": null
+      }
+    },
+    {
+      "name": "a repeated name key: a null keeps the earlier value",
+      "file": "{\"tiers\":[{\"name\":\"nightly\",\"name\":null,\"mode\":\"unattended\"}]}",
+      "modes": {
+        "read": "interactive",
+        "unattended": "unattended",
+        "platform": null,
+        "cluster-admin": null,
+        "developer-team": null,
+        "nightly": "unattended"
+      }
+    },
+    {
+      "name": "NaN is not JSON",
+      "file": "{\"tiers\":[{\"name\":\"nightly\",\"mode\":\"unattended\"}],\"x\":NaN}",
+      "modes": {
+        "read": "interactive",
+        "unattended": "unattended",
+        "platform": null,
+        "cluster-admin": null,
+        "developer-team": null,
+        "nightly": null
+      }
+    },
+    {
+      "name": "a byte-order mark refuses the file",
+      "file": "\ufeff{\"tiers\":[{\"name\":\"nightly\",\"mode\":\"unattended\"}]}",
+      "modes": {
+        "read": "interactive",
+        "unattended": "unattended",
+        "platform": null,
+        "cluster-admin": null,
+        "developer-team": null,
+        "nightly": null
+      }
+    },
+    {
+      "name": "invalid UTF-8 in a name skips that definition",
+      "file_base64": "eyJ0aWVycyI6W3sibmFtZSI6Im7/eCIsIm1vZGUiOiJ1bmF0dGVuZGVkIn0seyJuYW1lIjoibmlnaHRseSIsIm1vZGUiOiJ1bmF0dGVuZGVkIn1dfQ==",
+      "modes": {
+        "read": "interactive",
+        "unattended": "unattended",
+        "platform": null,
+        "cluster-admin": null,
+        "developer-team": null,
+        "nightly": "unattended",
+        "n\ufffdx": null,
+        "nx": null
+      }
+    },
+    {
+      "name": "invalid UTF-8 outside a string refuses the file",
+      "file_base64": "eyJ0aWVycyI6W3sibmFtZSI6Im5pZ2h0bHkiLCJtb2RlIjoidW5hdHRlbmRlZCJ9Xf99",
+      "modes": {
+        "read": "interactive",
+        "unattended": "unattended",
+        "platform": null,
+        "cluster-admin": null,
+        "developer-team": null,
+        "nightly": null
+      }
+    },
+    {
+      "name": "a control character in a string refuses the file",
+      "file": "{\"tiers\":[{\"name\":\"nightly\",\"mode\":\"unattended\t\"}]}",
+      "modes": {
+        "read": "interactive",
+        "unattended": "unattended",
+        "platform": null,
+        "cluster-admin": null,
+        "developer-team": null,
+        "nightly": null
+      }
+    }
+  ]
+}
