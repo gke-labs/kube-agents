@@ -424,6 +424,7 @@ Every number above is a value under `platformAgent.healthRules.thresholds`. Ever
 
 - **LiteLLM** and **vLLM** export spans directly to the GKE OTel collector (`gke-managed-otel` namespace). That collector is the default, not a requirement — see [Deploy → Telemetry](/kube-agents/deploy/telemetry/#pointing-at-your-own-collector) for pointing the deploy at your own.
 - **Hermes** exports session, tool-call, and MCP spans via the `hermes_otel` plugin, enabled in every profile config (`agents/chat/config.yaml` for the Planning Agent, `agents/platform/config.yaml` for the Platform Agent, and the `agents/cluster/config.yaml` template for the per-cluster Cluster Agents).
+- The **A2A gateway** and the **profile dispatcher** export spans for each profile task: the gateway's submit, the dispatcher's take of it, and a held task's run. They send them over OTLP/HTTP to the agent's collector, as `<name>-a2a-gateway` and `<name>-a2a-dispatcher`. A span carries the profile, tier, submission kind and end, not the task id. No span comes from inside a profile worker.
 - Traces route to Google Cloud Trace.
 - All of this assumes a collector. On a cluster that has none, the operator disables the agent's exporter rather than pointing it at one that is not there — `status.telemetry.otlpEndpointSource` reads `None`, and export resumes on its own within 15 minutes of a collector appearing. See [Deploy → Telemetry](/kube-agents/deploy/telemetry/#pointing-at-your-own-collector).
 

@@ -217,6 +217,16 @@ SOURCES: dict[str, Source] = {
             "metadataServerAddresses",
         ),
     ),
+    # The task spans' egress rule on the A2A gateway (#6674): its builder,
+    # and the gateway egress policy that calls it.
+    "a2a_spans_go": Source(
+        "k8s-operator/internal/controller/platformagent_a2a_spans.go",
+        ("func otlpSpanEgressRule(", "a2aSpanCollectorPort ="),
+    ),
+    "a2a_gateway_egress_go": Source(
+        "k8s-operator/internal/controller/platformagent_a2a_gateway_egress.go",
+        ("func buildA2AGatewayEgressPolicyWithCollector(", "otlpSpanEgressRule(collectorNamespace)"),
+    ),
     "broker_split_go": Source(
         "k8s-operator/internal/controller/platformagent_broker_split.go",
         ("buildCredentialBrokerTokenReviewRole", "tokenreviews", "mcpRelayURLEnvVar", "mcpRelayPath =",
