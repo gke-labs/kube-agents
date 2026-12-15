@@ -263,10 +263,15 @@ worker exports a span.
 - The dispatcher's span `a2a.dispatch.task` is a held task's run, from its worker's confirm (or
   first renewal) to its end, under the delivery that handed it off.
 
-Each span carries the profile, the tier and the submission kind (`kubeagents.profile`,
-`kubeagents.tier`, `kubeagents.kind`), and a span that ends a task carries its end
-(`kubeagents.end`, the counter's values). No span carries the task id, the `correlationId` or the
-trigger's name: those keys reach spans in a later change.
+Each span carries task keys of "The task keys" under one name each: `task` (the task id), `profile`
+and `tier`, beside the submission kind (`kind`); a span that ends a task also carries its end (`end`,
+the counter's values). The trigger's name and origin (`trigger`, `triggerOrigin`) are on the gateway's
+submit span and the dispatcher's task span for a task whose grant binds a trigger; a user schedule's
+run binds none and carries neither, and a delivery span never does, since admission reads the
+trigger after it starts. The task span also carries `jti`, the id of the credential-proxy credential
+its worker was confirmed with, when the worker got one. A task adopted after a dispatcher restart
+has a task span with neither `jti` nor trigger. No span carries the `correlationId`: the task
+credential has none.
 
 The egress rule is a rule of the gateway's egress policy, `<name>-a2a-gateway-egress`: TCP 4318 to
 the pods of the collector's namespace, the namespace the operator reads from the endpoint's host

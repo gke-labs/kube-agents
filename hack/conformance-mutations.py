@@ -944,6 +944,14 @@ MUTATIONS: list[Mutation] = [
         "login then passes each time the read fails",
     ),
     Mutation(
+        "A3-unattended-permit-codeowners-forge-class-compared-with-in",
+        "agents/platform/scripts/vcs_broker.py",
+        ("        not any(type(forge) is cls for cls in AVAILABLE)\n", "        type(forge) not in AVAILABLE\n"),
+        "test_A3_the_codeowners_rule_refuses_the_unattended_write_permit_where_a_file_names_the_login",
+        "compare the class of the forge with `in`, the short form of a "
+        "membership test, where the rule compares by identity",
+    ),
+    Mutation(
         "A3-no-merge-sender-a-merge-verb",
         "agents/platform/scripts/vcs_broker.py",
         ('        "proposal-close": broker.proposal_close,\n',
@@ -8856,8 +8864,8 @@ Mutation(
     Mutation(
         "A3-kcc-output-backstop-off",
         "agents/platform/scripts/config_connector_metadata.py",
-        ("    if not kubectl_reaches(argv) and not _parsed_output_names_the_group(argv, verb, stdout):\n",
-         "    if not kubectl_reaches(argv):\n"),
+        ("    if not reaches and not _parsed_output_names_the_group(argv, verb, stdout):\n",
+         "    if not reaches:\n"),
         "test_A3_json_or_yaml_that_names_a_group_of_the_kinds_is_redacted_whatever_the_word",
         "return JSON or YAML of the kinds as it came when the word that read it isn't in the word list",
     ),
