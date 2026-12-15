@@ -252,4 +252,4 @@ To remove the profile:
 kubectl delete agentprofile pod-health -n kubeagents-system
 ```
 
-The delete waits until the profile's agent card is withdrawn from the bus. Then the operator removes the ServiceAccounts it created, the profile's queues and its warm pool. A ServiceAccount you named in `identity.serviceAccountName` is left in place. Delete the persona image from your registry yourself.
+The delete waits until the profile's agent card is withdrawn from the bus. Then the operator removes the ServiceAccounts it created, the profile's queues and its warm pool. A ServiceAccount you named in `identity.serviceAccountName` is left in place. The profile stays in the dispatcher's configuration, marked as draining, until the longest task deadline of the install's profiles has passed, and then it's dropped. Delete the persona image from your registry yourself.
