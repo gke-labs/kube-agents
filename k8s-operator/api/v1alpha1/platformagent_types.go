@@ -564,6 +564,26 @@ type ConsoleIntegrationSpec struct {
 	// conversations.
 	// +optional
 	IdentityToken *ConsoleIdentityTokenSpec `json:"identityToken,omitempty"`
+
+	// WebConsoleBus, set, admits the chart's web console pod to the A2A bus
+	// (#9346): the bus NetworkPolicy gains one ingress peer on the client
+	// port, the pod labelled app.kubernetes.io/name=web-console and
+	// app.kubernetes.io/instance=instance, in this namespace. What it may do
+	// there is its bus identity's grants alone. The chart sets it while a
+	// web console feature that uses the bus is on
+	// (webConsole.gatewayTurns); unset, the NetworkPolicy is as before.
+	// +optional
+	WebConsoleBus *WebConsoleBusSpec `json:"webConsoleBus,omitempty"`
+}
+
+// WebConsoleBusSpec names the web console pod the bus admits.
+type WebConsoleBusSpec struct {
+	// Instance is the web console pod's app.kubernetes.io/instance label:
+	// the Helm release it belongs to.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	Instance string `json:"instance"`
 }
 
 // ConsoleIdentityTokenSpec is the login token check the gateway applies.

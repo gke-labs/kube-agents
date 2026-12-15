@@ -165,6 +165,19 @@ spec:
           env:
             - name: PORT
               value: "8080"
+            {{- if .Values.webConsole.gatewayTurns }}
+            {{- /* The bus (#9346): address, CA and principal, as the
+                   operator gives its own bus clients (a2aNATSClientURL,
+                   a2aNATSCABundleVolume, A2A_BUS_USER). */}}
+            - name: WEB_CONSOLE_GATEWAY_TURNS
+              value: "true"
+            - name: NATS_URL
+              value: {{ printf "tls://%s-a2a-nats.%s.svc:4222" .Values.platformAgent.name .Release.Namespace | quote }}
+            - name: NATS_CA_FILE
+              value: /etc/a2a-nats-ca/ca.crt
+            - name: A2A_BUS_USER
+              value: web-console
+            {{- end }}
             {{- if $gateway }}
             - name: GATEWAY_HOSTS
               value: {{ join "," $gateway.hosts | quote }}
@@ -307,6 +320,11 @@ spec:
             - name: a2a-bus-token
               mountPath: /var/run/secrets/a2a-bus
               readOnly: true
+            {{- if .Values.webConsole.gatewayTurns }}
+            - name: a2a-nats-ca
+              mountPath: /etc/a2a-nats-ca
+              readOnly: true
+            {{- end }}
       volumes:
         {{- /* The console's bus token (#9208): audience a2a-bus, which only the
                bus's auth callout accepts, refreshed by the kubelet. Not read
@@ -318,6 +336,12 @@ spec:
                   audience: a2a-bus
                   expirationSeconds: 3600
                   path: token
+        {{- if .Values.webConsole.gatewayTurns }}
+        {{- /* The bus's CA, the operator's bundle for its clients. */}}
+        - name: a2a-nats-ca
+          configMap:
+            name: {{ printf "%s-a2a-nats-ca-bundle" .Values.platformAgent.name }}
+        {{- end }}
 ---
 apiVersion: v1
 kind: Service

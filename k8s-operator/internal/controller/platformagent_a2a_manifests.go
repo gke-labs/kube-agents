@@ -4158,7 +4158,35 @@ func buildA2ANATSNetworkPolicy(agent *agentv1alpha1.PlatformAgent) *networkingv1
 		})
 	}
 	policy.Spec.Ingress = append(policy.Spec.Ingress, a2aNATSRouteIngress(agent)...)
+	if peer, ok := webConsoleBusPeer(agent); ok {
+		policy.Spec.Ingress = append(policy.Spec.Ingress, networkingv1.NetworkPolicyIngressRule{
+			Ports: []networkingv1.NetworkPolicyPort{
+				{Protocol: &tcp, Port: ptr.To(intstr.FromInt32(a2aNATSClientPort))},
+			},
+			From: []networkingv1.NetworkPolicyPeer{peer},
+		})
+	}
 	return policy
+}
+
+// webConsoleBusPeer is the chart's web console pod as a bus NetworkPolicy
+// peer (#9346): its name label and its release's instance label, in the
+// agent's namespace (a peer with no namespace selector stays in the
+// policy's). Only while spec.integration.console.webConsoleBus is set, which
+// the chart sets while a web console feature that uses the bus is on; it is
+// the first network path from the web console to the bus, and its own rule
+// on the client port alone, so an install without it renders the policy as
+// before. What the pod may do there is its bus identity's grants
+// (webConsoleBusIdentity).
+func webConsoleBusPeer(agent *agentv1alpha1.PlatformAgent) (networkingv1.NetworkPolicyPeer, bool) {
+	in := agent.Spec.Integration
+	if in == nil || in.Console == nil || in.Console.WebConsoleBus == nil || in.Console.WebConsoleBus.Instance == "" {
+		return networkingv1.NetworkPolicyPeer{}, false
+	}
+	return networkingv1.NetworkPolicyPeer{PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{
+		"app.kubernetes.io/name":     webConsolePodName,
+		"app.kubernetes.io/instance": in.Console.WebConsoleBus.Instance,
+	}}}, true
 }
 
 // a2aNATSRouteIngress admits the cluster routes: 6222 from the bus's own

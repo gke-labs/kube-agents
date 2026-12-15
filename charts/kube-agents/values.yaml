@@ -2658,6 +2658,13 @@ plugins:
 # docs/site/src/content/docs/deploy/web-console.mdx.
 webConsole:
   enabled: false
+  # Send the console's turns to the A2A gateway on the bus instead of the
+  # agent API door (#9346), with each person's login token. Off by default.
+  # On, the web console pod gets the bus's address and CA, and the
+  # PlatformAgent's spec.integration.console.webConsoleBus, which admits that
+  # pod alone to the bus's client port; what it may do there is its bus
+  # identity's grants. The turn path itself follows in a later release.
+  gatewayTurns: false
   # GET /api/environment and PlatformAgent state: versions, install and
   # last-rollout dates, and counts of nodes, namespaces, pods and controllers
   # for feedback reports, the PlatformAgent's status.usage block (counters,

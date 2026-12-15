@@ -7284,6 +7284,25 @@ Mutation(
         "transcript",
     ),
     Mutation(
+        "A3-web-console-bus-peer-always",
+        "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
+        ("\tif in == nil || in.Console == nil || in.Console.WebConsoleBus == nil || in.Console.WebConsoleBus.Instance == \"\" {\n\t\treturn networkingv1.NetworkPolicyPeer{}, false",
+         "\tif in == nil || in.Console == nil || in.Console.WebConsoleBus == nil {\n\t\treturn networkingv1.NetworkPolicyPeer{PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{\"app.kubernetes.io/name\": webConsolePodName}}}, true"),
+        "test_A3_the_web_console_peer_exists_only_with_the_switch_and_only_on_the_client_port",
+        "admit the web console always, since its identity's grants bound it "
+        "anyway -- every install then opens a network path into the bus for "
+        "any pod labelled web-console",
+    ),
+    Mutation(
+        "A3-web-console-bus-peer-any-instance",
+        "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
+        ("\t\t\"app.kubernetes.io/instance\": in.Console.WebConsoleBus.Instance,\n", ""),
+        "test_A3_the_web_console_peer_exists_only_with_the_switch_and_only_on_the_client_port",
+        "select the web console by name alone, since the release is the only "
+        "one -- another workload labelled web-console in the namespace then "
+        "reaches the bus",
+    ),
+    Mutation(
         "A3-console-alerts-before-the-token-check",
         "a2a/gateway/console_read.go",
         ("\tsubject, err := identity.Verify(ctx, ask.Token)\n",

@@ -3012,6 +3012,9 @@
         "enabled": {
           "type": "boolean"
         },
+        "gatewayTurns": {
+          "type": "boolean"
+        },
         "environment": {
           "type": "object",
           "additionalProperties": false,

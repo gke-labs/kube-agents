@@ -1180,6 +1180,9 @@ spec:
   {{- if and .Values.webConsole.enabled (dig "gateway" "hosts" list .Values.webConsole) }}
   {{- $consoleToken = dig "gateway" "identityToken" dict .Values.webConsole }}
   {{- end }}
+  {{- /* The web console on the bus (#9346): its pod, by its release's
+         instance label, admitted to the bus's client port. */}}
+  {{- $consoleBus := and .Values.webConsole.enabled (.Values.webConsole.gatewayTurns | default false) }}
   {{- /* Runs the forge checks, and fails, before anything is written. */}}
   {{- $providers := include "kube-agents.forgeProviders" . }}
   {{- $forges := $integ.forges | default list }}
@@ -1324,7 +1327,7 @@ spec:
   {{- end }}
   {{- end }}
   {{- end }}
-  {{- if or (and $asAlias (or $aliasOrg $aliasRepo)) $listed $githubSet $mcpServers $integ.googleChat.enabled $integ.slack.enabled $integ.teams.enabled $integ.billingExport $consoleToken }}
+  {{- if or (and $asAlias (or $aliasOrg $aliasRepo)) $listed $githubSet $mcpServers $integ.googleChat.enabled $integ.slack.enabled $integ.teams.enabled $integ.billingExport $consoleToken $consoleBus }}
   integration:
     {{- if and $asAlias (or $aliasOrg $aliasRepo) }}
     github:
@@ -1534,9 +1537,17 @@ spec:
     billingExport:
       {{- toYaml . | nindent 6 }}
     {{- end }}
+    {{- if or $consoleToken $consoleBus }}
+    console:
+    {{- end }}
+    {{- if $consoleBus }}
+    {{- include "kube-agents.crdFieldGuard" (dict "value" "webConsole.gatewayTurns" "path" (list "integration") "field" "console") }}
+    {{- include "kube-agents.crdFieldGuard" (dict "value" "webConsole.gatewayTurns" "path" (list "integration" "console") "field" "webConsoleBus") }}
+      webConsoleBus:
+        instance: {{ $.Release.Name | quote }}
+    {{- end }}
     {{- with $consoleToken }}
     {{- include "kube-agents.crdFieldGuard" (dict "value" "webConsole.gateway.identityToken" "path" (list "integration") "field" "console") }}
-    console:
       identityToken:
         issuer: {{ .issuer | quote }}
         audiences: {{ toJson (.gatewayAudiences | default .audiences) }}

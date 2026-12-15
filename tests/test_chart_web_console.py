@@ -603,6 +603,58 @@ class WebConsoleGatewayIdentityTest(unittest.TestCase):
         )
 
 
+@unittest.skipUnless(shutil.which("helm"), "helm is not installed")
+class WebConsoleBusPathTest(unittest.TestCase):
+    """webConsole.gatewayTurns gives the web console the bus (#9346): the
+    PlatformAgent's spec.integration.console.webConsoleBus, naming the pod's
+    release, and the pod the bus's address, CA and principal as the
+    operator gives its own bus clients. Off, none of it renders."""
+
+    def _render(self, *extra):
+        return WebConsoleRenderTest()._render("--set", "webConsole.enabled=true", *extra)
+
+    def test_on_the_cr_names_the_release_and_the_pod_gets_the_bus(self) -> None:
+        docs = self._render("--set", "webConsole.gatewayTurns=true")
+        cr = next(d for d in docs if d["kind"] == "PlatformAgent")
+        self.assertEqual(cr["spec"]["integration"]["console"], {"webConsoleBus": {"instance": "t"}})
+        env = WebConsoleRenderTest()._console_env(docs)
+        self.assertEqual(env["WEB_CONSOLE_GATEWAY_TURNS"], "true")
+        self.assertEqual(env["NATS_URL"], "tls://platform-agent-a2a-nats.ns.svc:4222")
+        self.assertEqual(env["NATS_CA_FILE"], "/etc/a2a-nats-ca/ca.crt")
+        self.assertEqual(env["A2A_BUS_USER"], "web-console")
+        deployment = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "t-web-console")
+        pod = deployment["spec"]["template"]["spec"]
+        self.assertIn({"name": "a2a-nats-ca", "configMap": {"name": "platform-agent-a2a-nats-ca-bundle"}}, pod["volumes"])
+        mount = next(m for c in pod["containers"] for m in c.get("volumeMounts") or [] if m["name"] == "a2a-nats-ca")
+        self.assertEqual(mount, {"name": "a2a-nats-ca", "mountPath": "/etc/a2a-nats-ca", "readOnly": True})
+        # The pod's labels are the ones the operator's bus peer selects.
+        labels = deployment["spec"]["template"]["metadata"]["labels"]
+        self.assertEqual(labels.get("app.kubernetes.io/name"), "web-console")
+        self.assertEqual(labels.get("app.kubernetes.io/instance"), "t")
+
+    def test_off_nothing_of_the_bus_renders(self) -> None:
+        docs = self._render()
+        cr = next(d for d in docs if d["kind"] == "PlatformAgent")
+        self.assertNotIn("console", (cr["spec"].get("integration") or {}))
+        env = WebConsoleRenderTest()._console_env(docs)
+        for name in ("WEB_CONSOLE_GATEWAY_TURNS", "NATS_URL", "NATS_CA_FILE", "A2A_BUS_USER"):
+            self.assertNotIn(name, env)
+
+    def test_on_with_the_login_check_both_render(self) -> None:
+        docs = WebConsoleRenderTest()._render(*WebConsoleGatewayIdentityTest._BASE, "--set", "webConsole.gatewayTurns=true")
+        cr = next(d for d in docs if d["kind"] == "PlatformAgent")
+        console = cr["spec"]["integration"]["console"]
+        self.assertEqual(console["webConsoleBus"], {"instance": "t"})
+        self.assertEqual(console["identityToken"]["issuer"], "https://login.example.com")
+
+    def test_the_field_is_guarded_against_an_older_crd(self) -> None:
+        cr = (REPO_ROOT / "charts" / "kube-agents" / "templates" / "platform-agent-cr.yaml").read_text(encoding="utf-8")
+        self.assertIn(
+            '{{- include "kube-agents.crdFieldGuard" (dict "value" "webConsole.gatewayTurns" "path" (list "integration" "console") "field" "webConsoleBus") }}',
+            cr,
+        )
+
+
 GATEWAY_HOST = "console.agents.internal.example"
 GATEWAY_NAMESPACE = "istio-ingress"
 GATEWAY_POD_LABEL = {"kubeagents.x-k8s.io/console-ingress": "true"}

@@ -1067,7 +1067,11 @@ Layout:
   `app.kubernetes.io/component: profiles` label, admitted only once that namespace's own
   fence (DNS, the bus and LiteLLM out, nothing in) is in place; **amended 12/14 (#8958):**
   and the pods of the bus migration's Jobs and of the cap bucket's age-raise Job, by their
-  `kubeagents.x-k8s.io/a2a-component` labels), and ~~**no pod-network peer for 8222 or 9222**~~ **no
+  `kubeagents.x-k8s.io/a2a-component` labels; **amended 12/15 (#9346):** and, only while
+  `spec.integration.console.webConsoleBus` is set (the chart's `webConsole.gatewayTurns`),
+  the chart's web console pod, by `app.kubernetes.io/name: web-console` and its release's
+  `app.kubernetes.io/instance`, in its own rule on 4222 alone: the first network path from the
+  web console to the bus, used as its `web-console` identity's grants allow), and ~~**no pod-network peer for 8222 or 9222**~~ **no
   pod-network peer for 8222, and one for 9222: the console server (amended 9/24,
   below)**; **amended 11/09:** 8222 admits the operator's pod, the same peer as 4222, which
   reads `config_load_time` there to confirm a config reload (below). The demo's
