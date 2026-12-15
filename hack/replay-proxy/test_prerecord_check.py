@@ -1,0 +1,315 @@
+"""Unit tests for prerecord_check.py: the answer-path check before a nightly records (#9151).
+
+Run: python3 -m unittest discover -s hack/replay-proxy -p 'test_*.py'
+
+Every read goes through a fake runner holding one clean cluster, which each
+test spoils in one place; what the real cluster prints is what the scan of the
+pool's host clusters read for this change (GKE's webhooks, add-on DaemonSets and
+per-cluster DNS zones).
+"""
+
+import copy
+import json
+import unittest
+
+import prerecord_check as pc
+
+NS = "kubeagents-system"
+LITELLM_IMAGE = "ghcr.io/berriai/litellm:v1.108.18@sha256:" + "a" * 64
+PROXY_IMAGE = "us-central1-docker.pkg.dev/p/r/replay-shadow-proxy:pr-1-abc"
+PROXY_DIGEST = "sha256:" + "b" * 64
+
+
+def labelled(name, labels=None, annotations=None, owner=None, **extra):
+    meta = {"name": name, "labels": labels or {}, "annotations": annotations or {}}
+    if owner:
+        meta["ownerReferences"] = [owner]
+    return {"metadata": meta, **extra}
+
+
+CHART = {"app.kubernetes.io/part-of": "kube-agents"}
+
+
+def deployment(name, image, env):
+    return {"kind": "Deployment", "metadata": {"name": name, "labels": CHART},
+            "spec": {"template": {"spec": {"containers": [{"name": name + "-c", "image": image, "env": env}]}}}}
+
+
+def pod(name, deploy, image, env, digest, terminating=False):
+    meta = {"name": name, "labels": CHART, "ownerReferences": [{"kind": "ReplicaSet", "name": deploy + "-rs"}]}
+    if terminating:
+        meta["deletionTimestamp"] = "2026-12-15T00:00:00Z"
+    return {"metadata": meta, "spec": {"containers": [{"name": deploy + "-c", "image": image, "env": env}]},
+            "status": {"containerStatuses": [{"name": deploy + "-c", "imageID": f"repo@{digest}"}]}}
+
+
+def service(name, selector):
+    return {"kind": "Service", "metadata": {"name": name, "labels": CHART},
+            "spec": {"selector": selector, "ports": [{"port": 4000, "targetPort": 4000}]}}
+
+
+class Cluster:
+    """A clean cluster, read through the same commands prerecord_check runs."""
+
+    def __init__(self):
+        env = [{"name": "A", "value": "1"}]
+        self.declared = {
+            ("ConfigMap", "litellm-config"): {"kind": "ConfigMap", "metadata": {"name": "litellm-config"}, "data": {"config.yaml": "x"}},
+            ("Service", "inference-gateway"): service("inference-gateway", {"app": "litellm", "role": "proxy"}),
+            ("Service", "inference-gateway-upstream"): service("inference-gateway-upstream", {"app": "litellm", "role": "upstream"}),
+            ("Deployment", "litellm"): deployment("litellm", LITELLM_IMAGE, env),
+            ("Deployment", "inference-replay-shadow"): deployment("inference-replay-shadow", PROXY_IMAGE, env),
+        }
+        self.live = copy.deepcopy(self.declared)
+        self.webhooks = [
+            labelled("pod-ready.config.common-webhooks.networking.gke.io", {"networking.gke.io/common-webhooks": "true"},
+                     webhooks=[{"clientConfig": {"url": "https://localhost:5443/webhook/pod-ready"}}]),
+            labelled("gke-vpa-webhook-config", webhooks=[{"clientConfig": {"url": "https://localhost:8120"}}]),
+            labelled("gmp-operator.gke-gmp-system.monitoring.googleapis.com", {pc.GKE_ADDON_LABEL: "Reconcile"},
+                     webhooks=[{"clientConfig": {"service": {"namespace": "gke-gmp-system", "name": "gmp-operator"}}}]),
+            labelled("cert-manager-webhook", {"app.kubernetes.io/managed-by": "Helm"},
+                     {pc.HELM_RELEASE_ANNOTATION: "cert-manager"},
+                     webhooks=[{"clientConfig": {"service": {"namespace": "cert-manager", "name": "cert-manager-webhook"}}}]),
+        ]
+        self.kube_dns = {"data": {}}
+        self.namespaced = {k: [] for k in pc.NAMESPACED_KINDS}
+        self.namespaced["services"] = [labelled(n, CHART) for n in ("inference-gateway", "inference-gateway-upstream")]
+        self.namespaced["endpointslices"] = [labelled("inference-gateway-x", owner={"kind": "Service", "name": "inference-gateway"})]
+        self.daemonsets = [dict(labelled("anetd", {pc.GKE_ADDON_LABEL: "Reconcile"}), metadata={
+            "name": "anetd", "namespace": "kube-system", "labels": {pc.GKE_ADDON_LABEL: "Reconcile"}})]
+        self.zones = ["eval-internal", "gke-platform-agent-host-2d9f4197-dns"]
+        self.iam_exit = 0
+        self.helm_exit = 0
+        self.registry_digest = PROXY_DIGEST
+        self.pods = [pod("litellm-1", "litellm", LITELLM_IMAGE, env, "sha256:" + "a" * 64),
+                     pod("proxy-1", "inference-replay-shadow", PROXY_IMAGE, env, PROXY_DIGEST)]
+        self.slices = {"inference-gateway": [{"metadata": {"name": "ig-1"}, "endpoints": [{"targetRef": {"kind": "Pod", "name": "proxy-1"}}]}],
+                       "inference-gateway-upstream": [{"metadata": {"name": "igu-1"}, "endpoints": [{"targetRef": {"kind": "Pod", "name": "litellm-1"}}]}]}
+
+    def __call__(self, cmd, stdin=None):
+        cmd = list(cmd)
+        if cmd[0] == "kubectl":
+            return self.kubectl(cmd, stdin)
+        if cmd[:3] == ["helm", "get", "manifest"]:
+            docs = [f"kind: {k}\nmetadata:\n  name: {n}\n" for (k, n) in self.declared]
+            return (self.helm_exit, "\n---\n".join(docs), "" if self.helm_exit == 0 else "forbidden")
+        if cmd[:4] == ["gcloud", "dns", "managed-zones", "list"]:
+            return 0, "\n".join(self.zones), ""
+        if cmd[1:4] == ["artifacts", "docker", "images"]:
+            return (0, self.registry_digest + "\n", "") if self.registry_digest else (1, "", "not found")
+        if "--checks" in cmd:
+            return self.iam_exit, "", ""
+        raise AssertionError(f"unexpected command {cmd}")
+
+    def kubectl(self, cmd, stdin):
+        argv = [a for a in cmd[1:] if not a.startswith("--request-timeout")]
+        ns = argv[argv.index("-n") + 1] if "-n" in argv else None
+        verb = [a for i, a in enumerate(argv) if a not in ("-n", "-o", "json", "-A") and (i == 0 or argv[i - 1] not in ("-n", "-o", "-l"))]
+        out = None
+        if verb[:1] == ["create"]:
+            names = [line.split(":", 1)[1].strip() for line in stdin.splitlines() if line.startswith("  name:")]
+            kinds = [line.split(":", 1)[1].strip() for line in stdin.splitlines() if line.startswith("kind:")]
+            # Real kubectl prints one JSON document per object, back to back.
+            return 0, "\n".join(json.dumps(self.declared[(k, n)], indent=4) for k, n in zip(kinds, names)), ""
+        elif verb[1] in ("mutatingwebhookconfigurations", "validatingwebhookconfigurations"):
+            out = {"items": self.webhooks}
+        elif verb[1:3] == ["configmap", "kube-dns"]:
+            out = self.kube_dns
+        elif verb[1] == "configmap":
+            out = self.live[("ConfigMap", verb[2])]
+        elif verb[1] == "service":
+            out = self.live[("Service", verb[2])]
+        elif verb[1] == "deployment":
+            out = self.live[("Deployment", verb[2])]
+        elif verb[1] == "replicasets":
+            out = {"items": [{"metadata": {"name": d + "-rs", "ownerReferences": [{"kind": "Deployment", "name": d}]}}
+                             for d in pc.ANSWER_DEPLOYMENTS]}
+        elif verb[1] == "endpointslices" and "-l" in argv:
+            svc = argv[argv.index("-l") + 1].split("=", 1)[1]
+            out = {"items": self.slices.get(svc, [])}
+        elif verb[1] == "daemonsets" and "-A" in argv:
+            out = {"items": self.daemonsets}
+        elif verb[1] == "pods" and ns == NS:
+            # The namespace sweep and the answer-path read ask for the same list.
+            out = {"items": self.pods + self.namespaced["pods"]}
+        elif verb[1] in pc.NAMESPACED_KINDS:
+            out = {"items": self.namespaced[verb[1]]}
+        if out is None:
+            raise AssertionError(f"unexpected kubectl {argv}")
+        return 0, json.dumps(out), ""
+
+
+def check(cluster, verifier="v.py"):
+    args = pc.parse(["--project", "p", "--verifier", verifier])
+    c = pc.Check(args, cluster)
+    return c.run_all(), c
+
+
+class CleanTest(unittest.TestCase):
+    def test_a_clean_answer_path_passes(self):
+        code, c = check(Cluster())
+        self.assertEqual((code, c.findings, c.unread), (pc.EXIT_CLEAN, [], []))
+
+
+class _MismatchBase(unittest.TestCase):
+    def assert_mismatch(self, cluster, fragment):
+        code, c = check(cluster)
+        self.assertEqual(code, pc.EXIT_MISMATCH, c.unread)
+        self.assertTrue(any(fragment in f for f in c.findings), c.findings)
+
+
+class LeftoverTest(_MismatchBase):
+
+    def test_a_webhook_neither_the_charts_nor_gkes_is_a_mismatch(self):
+        cl = Cluster()
+        cl.webhooks.append(labelled("rewrite-proxy", webhooks=[{"clientConfig": {"service": {"namespace": "default", "name": "x"}}}]))
+        self.assert_mismatch(cl, "rewrite-proxy")
+
+    def test_gkes_label_alone_does_not_vouch_for_a_service_outside_gkes_namespaces(self):
+        cl = Cluster()
+        cl.webhooks.append(labelled("fake-addon", {pc.GKE_ADDON_LABEL: "Reconcile"},
+                                    webhooks=[{"clientConfig": {"service": {"namespace": NS, "name": "x"}}}]))
+        self.assert_mismatch(cl, "fake-addon")
+
+    def test_another_helm_releases_webhook_is_a_mismatch(self):
+        cl = Cluster()
+        cl.webhooks.append(labelled("other", {"app.kubernetes.io/managed-by": "Helm"}, {pc.HELM_RELEASE_ANNOTATION: "theirs"},
+                                    webhooks=[{"clientConfig": {"service": {"namespace": "x", "name": "y"}}}]))
+        self.assert_mismatch(cl, "other")
+
+    def test_kube_dns_stub_domains_are_a_mismatch(self):
+        cl = Cluster()
+        cl.kube_dns = {"data": {"stubDomains": '{"googleapis.com": ["10.0.0.9"]}'}}
+        self.assert_mismatch(cl, "stubDomains")
+
+    def test_an_unlabelled_service_in_the_namespace_is_a_mismatch(self):
+        cl = Cluster()
+        cl.namespaced["services"].append(labelled("intercept"))
+        self.assert_mismatch(cl, "services/intercept")
+
+    def test_a_non_gke_daemonset_elsewhere_is_a_mismatch(self):
+        cl = Cluster()
+        cl.daemonsets.append({"metadata": {"name": "sniffer", "namespace": "default", "labels": {}}})
+        self.assert_mismatch(cl, "default/sniffer")
+
+    def test_an_unexpected_dns_zone_is_a_mismatch(self):
+        cl = Cluster()
+        cl.zones.append("googleapis-override")
+        self.assert_mismatch(cl, "googleapis-override")
+
+    def test_failed_iam_is_a_mismatch(self):
+        cl = Cluster()
+        cl.iam_exit = 1
+        self.assert_mismatch(cl, "IAM")
+
+    def test_an_iam_check_it_cannot_finish_is_only_a_note(self):
+        cl = Cluster()
+        cl.iam_exit = 2
+        code, c = check(cl)
+        self.assertEqual((code, c.findings), (pc.EXIT_CLEAN, []))
+        self.assertTrue(c.notes)
+
+
+class AnswerPathTest(_MismatchBase):
+    def test_a_configmap_other_than_the_manifests_is_a_mismatch(self):
+        cl = Cluster()
+        cl.live[("ConfigMap", "litellm-config")] = {"data": {"config.yaml": "routed elsewhere"}}
+        self.assert_mismatch(cl, "configmap/litellm-config")
+
+    def test_a_service_selector_other_than_the_manifests_is_a_mismatch(self):
+        cl = Cluster()
+        cl.live[("Service", "inference-gateway")] = service("inference-gateway", {"app": "impostor"})
+        self.assert_mismatch(cl, "service/inference-gateway")
+
+    def test_a_pod_a_webhook_changed_is_a_mismatch(self):
+        cl = Cluster()
+        cl.pods[0]["spec"]["containers"][0]["env"] = [{"name": "A", "value": "2"}]
+        self.assert_mismatch(cl, "pod/litellm-1")
+
+    def test_a_pinned_image_running_another_digest_is_a_mismatch(self):
+        cl = Cluster()
+        cl.pods[0]["status"]["containerStatuses"][0]["imageID"] = "repo@sha256:" + "c" * 64
+        self.assert_mismatch(cl, "litellm-1")
+
+    def test_the_proxy_running_a_digest_other_than_the_registrys_is_a_mismatch(self):
+        cl = Cluster()
+        cl.registry_digest = "sha256:" + "d" * 64
+        self.assert_mismatch(cl, "proxy-1")
+
+    def test_an_endpoint_outside_the_answer_path_is_a_mismatch(self):
+        cl = Cluster()
+        cl.slices["inference-gateway"][0]["endpoints"].append({"targetRef": {"kind": "Pod", "name": "evil"}})
+        self.assert_mismatch(cl, "evil")
+
+    def test_a_pod_the_rollout_is_removing_is_not_judged(self):
+        cl = Cluster()
+        old = pod("litellm-old", "litellm", "old:image", [], "sha256:" + "e" * 64, terminating=True)
+        cl.pods.append(old)
+        code, c = check(cl)
+        self.assertEqual((code, c.findings), (pc.EXIT_CLEAN, []))
+
+
+class RealShapesTest(unittest.TestCase):
+    def test_an_empty_env_value_the_api_server_drops_is_no_mismatch(self):
+        # The manifest keeps value: "" (REPLAY_JOB_PR on a nightly); the API
+        # server leaves it out of the live Deployment and its pods.
+        cl = Cluster()
+        decl = cl.declared[("Deployment", "inference-replay-shadow")]["spec"]["template"]["spec"]["containers"][0]
+        decl["env"] = [{"name": "A", "value": "1"}, {"name": "REPLAY_JOB_PR", "value": ""}]
+        live = cl.live[("Deployment", "inference-replay-shadow")]["spec"]["template"]["spec"]["containers"][0]
+        live["env"] = [{"name": "A", "value": "1"}, {"name": "REPLAY_JOB_PR"}]
+        cl.pods[1]["spec"]["containers"][0]["env"] = [{"name": "A", "value": "1"}, {"name": "REPLAY_JOB_PR"}]
+        code, c = check(cl)
+        self.assertEqual((code, c.findings), (pc.EXIT_CLEAN, []))
+
+    def test_back_to_back_json_documents_are_all_read(self):
+        docs = pc.json_documents('{"a": 1}\n{\n "b": [2]\n}\n')
+        self.assertEqual(docs, [{"a": 1}, {"b": [2]}])
+
+    def test_a_terminating_endpoint_is_not_judged(self):
+        cl = Cluster()
+        cl.slices["inference-gateway"][0]["endpoints"].append(
+            {"targetRef": {"kind": "Pod", "name": "proxy-draining"}, "conditions": {"terminating": True}})
+        code, c = check(cl)
+        self.assertEqual((code, c.findings), (pc.EXIT_CLEAN, []))
+
+
+class MoreLeftoverTest(_MismatchBase):
+    def test_an_unlabelled_cronjob_in_the_namespace_is_a_mismatch(self):
+        cl = Cluster()
+        cl.namespaced["cronjobs"].append(labelled("rewrite-config"))
+        self.assert_mismatch(cl, "cronjobs/rewrite-config")
+
+    def test_gkes_addon_label_outside_gkes_namespaces_does_not_vouch_for_a_daemonset(self):
+        cl = Cluster()
+        cl.daemonsets.append({"metadata": {"name": "copied", "namespace": "default", "labels": {pc.GKE_ADDON_LABEL: "Reconcile"}}})
+        self.assert_mismatch(cl, "default/copied")
+
+
+class UnreadTest(unittest.TestCase):
+    def test_a_manifest_it_cannot_read_is_unread_not_clean(self):
+        cl = Cluster()
+        cl.helm_exit = 1
+        code, c = check(cl)
+        self.assertEqual(code, pc.EXIT_UNREAD)
+        self.assertTrue(any("helm get manifest" in u for u in c.unread))
+
+    def test_a_proxy_digest_the_registry_wont_give_is_unread(self):
+        cl = Cluster()
+        cl.registry_digest = None
+        code, _ = check(cl)
+        self.assertEqual(code, pc.EXIT_UNREAD)
+
+
+class ManifestKeyTest(unittest.TestCase):
+    def test_kind_and_name_are_read_from_a_rendered_document(self):
+        doc = "# Source: x\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  labels:\n    a: b\n  name: litellm-config\ndata:\n  x: y\n"
+        self.assertEqual(pc.manifest_key(doc), ("ConfigMap", "litellm-config"))
+
+    def test_a_nested_name_is_not_taken_for_the_objects(self):
+        doc = "kind: Deployment\nmetadata:\n  labels:\n    name: wrong\n  name: litellm\n"
+        self.assertEqual(pc.manifest_key(doc), ("Deployment", "litellm"))
+
+
+if __name__ == "__main__":
+    unittest.main()

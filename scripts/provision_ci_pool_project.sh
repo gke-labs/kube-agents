@@ -605,7 +605,9 @@ done
 # The set kube-agents-evals holds, kept as measured rather than trimmed. No
 # Artifact Registry role: AR_REPO and CACHE_IMAGE reach hack/ci-deploy.sh's
 # `gcloud builds submit` as substitutions, so Cloud Build does the push and the
-# GKE nodes do the pull. This account touches the registry at no point.
+# GKE nodes do the pull. This account never writes to the registry; the nightly
+# runner reads one tag's digest through roles/viewer before it records
+# (hack/replay-proxy/prerecord_check.py).
 # monitoring.alertPolicyEditor: the monitoring-alert-policy-read case's fixture
 # stack plants one alert policy per lease and deletes it on teardown; no other
 # role here carries alertPolicies.create.
