@@ -1269,7 +1269,7 @@ The switch takes effect in two steps, so it is never half on:
 1. **The release.** The operator turns it on only in a release that carries every piece it needs: the broker's and kube-proxy's per-tier mint, and a fresh session pod when a thread's tier changes. Until then `Enabled` changes nothing, and the `TierIdentityReady` condition names what is missing.
 2. **The install.** With the field set (`Disabled` or `Enabled`), the broker mounts its control credential and the resolved scope. It runs a probe every 10 minutes: for each in-scope cluster and tier, it mints the tier's token and makes one read the tier allows. The operator reads the results, never asking for a mint. `Enabled` takes effect the first time `TierIdentityReady` is `True`, recorded in `status.tierIdentity.activatedGeneration`.
 
-Once on, it stays on. A cluster or tier that later fails turns the condition `False` and names it, and the broker and kube-proxy refuse commands there rather than sending them on the shared identity. `Disabled`, or removing the field, turns it off.
+Once on, it stays on. A cluster or tier that later fails turns the condition `False` and names it, and the broker and kube-proxy refuse commands there rather than sending them on the shared identity. `Disabled`, or removing the field, turns it off. The activation is also kept in the annotation `kubeagents.x-k8s.io/tier-identity-activated-generation`, so rolling the operator back and forward again doesn't lose it.
 
 `status.tierIdentity.brokerServiceAccountUniqueID` is the broker Google service account's numeric ID, which target-cluster bindings name. The condition's reasons are listed in the conditions table above.
 
