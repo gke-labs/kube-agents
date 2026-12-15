@@ -953,7 +953,43 @@ func recordDelivery(st *agentv1alpha1.AgentScheduleStatus, taskID, delivery, rea
 			}
 		}
 	}
+	if made != nil {
+		trackDeliveryFailing(st, made)
+	}
 	return made
+}
+
+// agentScheduleDeliveryFailingStreak is how many failed posts in a row, with
+// no post between them, set DeliveryFailing.
+const agentScheduleDeliveryFailingStreak = 2
+
+// trackDeliveryFailing updates DeliveryFailing for a run whose delivery just
+// became final: a post clears it; a failed post sets it once the newest
+// agentScheduleDeliveryFailingStreak pieces of evidence (posted or
+// post_failed, newest first) are all failures, and refreshes its reason.
+// Every other delivery is no evidence and leaves it as it was, so it
+// outlives the runs RecentRuns keeps.
+func trackDeliveryFailing(st *agentv1alpha1.AgentScheduleStatus, run *agentv1alpha1.AgentScheduleRun) {
+	switch run.Delivery {
+	case agentv1alpha1.AgentScheduleReportPosted:
+		st.DeliveryFailing, st.DeliveryFailingReason = false, ""
+	case agentv1alpha1.AgentScheduleReportPostFailed:
+		if !st.DeliveryFailing {
+			streak := 0
+			for _, r := range st.RecentRuns { // newest first
+				if r.Delivery == agentv1alpha1.AgentScheduleReportPosted {
+					break
+				}
+				if r.Delivery == agentv1alpha1.AgentScheduleReportPostFailed {
+					streak++
+				}
+			}
+			st.DeliveryFailing = streak >= agentScheduleDeliveryFailingStreak
+		}
+		if st.DeliveryFailing {
+			st.DeliveryFailingReason = run.DeliveryReason
+		}
+	}
 }
 
 // knownDeliveryReason is reason when it has the CRD's shape, else empty.

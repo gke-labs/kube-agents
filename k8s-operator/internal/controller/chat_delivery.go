@@ -3,7 +3,6 @@ package controller
 import (
 	"context"
 	"fmt"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -12,7 +11,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -77,13 +75,16 @@ func chatDeliveryEvidence(delivery string) (posted, ok bool) {
 	return false, false
 }
 
-// chatScheduleFailing reports whether s is failing, and the newest failure's
-// reason. A schedule starts failing when its last chatDeliveryFailureStreak
-// pieces of evidence are all failed posts. One that was failing (wasFailing)
-// stays failing until its newest evidence is a post: the ten runs a schedule
-// keeps can age the failures out under silent or unconfirmed runs, and that
-// is no recovery.
-func chatScheduleFailing(s *agentv1alpha1.AgentSchedule, wasFailing bool) (bool, string) {
+// chatScheduleFailing reports whether s is failing, and why. The
+// AgentSchedule controller keeps status.deliveryFailing from every final
+// delivery: set at the second failed post in a row, cleared at the next
+// post, and kept while silent or unconfirmed runs push the failures out of
+// the ten runs a schedule keeps. A status written before that field
+// existed is read from its runs.
+func chatScheduleFailing(s *agentv1alpha1.AgentSchedule) (bool, string) {
+	if s.Status.DeliveryFailing {
+		return true, s.Status.DeliveryFailingReason
+	}
 	streak, reason := 0, ""
 	for _, run := range s.Status.RecentRuns { // newest first
 		posted, ok := chatDeliveryEvidence(run.Delivery)
@@ -101,12 +102,13 @@ func chatScheduleFailing(s *agentv1alpha1.AgentSchedule, wasFailing bool) (bool,
 			return true, reason
 		}
 	}
-	return wasFailing, reason
+	return false, ""
 }
 
 // chatScheduleRuns reports whether s is one whose runs bear on the
-// condition: it posts to chat, isn't suspended, and isn't refused. A
-// schedule that runs no more could never record the post that clears it.
+// condition: it posts to chat, isn't suspended, and the AgentSchedule
+// controller has accepted it. A schedule that runs no more, or that no
+// controller has seen, could never record the post that clears it.
 func chatScheduleRuns(s *agentv1alpha1.AgentSchedule) bool {
 	if mode := s.Spec.Delivery.Mode; mode != "" && mode != chatDeliveryModeChat {
 		return false
@@ -114,10 +116,8 @@ func chatScheduleRuns(s *agentv1alpha1.AgentSchedule) bool {
 	if s.Spec.Suspend {
 		return false
 	}
-	if c := meta.FindStatusCondition(s.Status.Conditions, agentv1alpha1.AgentScheduleConditionAccepted); c != nil && c.Status == metav1.ConditionFalse {
-		return false
-	}
-	return true
+	c := meta.FindStatusCondition(s.Status.Conditions, agentv1alpha1.AgentScheduleConditionAccepted)
+	return c != nil && c.Status == metav1.ConditionTrue
 }
 
 // chatScheduleUnconfirmed reports whether s's last
@@ -150,25 +150,22 @@ func chatDeliveryNames(names []string) string {
 }
 
 // chatDeliveryCondition is the ChatDeliveryHealthy condition for an agent
-// whose namespace holds schedules, or nil when none of them posts to chat,
-// and the names of the schedules failing now. wasFailing names those that
-// were failing on the last poll. A message names schedules and the gateway's
-// fixed reason tokens only, never a chat platform's error text.
-func chatDeliveryCondition(schedules []agentv1alpha1.AgentSchedule, wasFailing map[string]bool) (*metav1.Condition, map[string]bool) {
+// whose namespace holds schedules, or nil when none of them posts to chat.
+// A message names schedules and the gateway's fixed reason tokens only,
+// never a chat platform's error text.
+func chatDeliveryCondition(schedules []agentv1alpha1.AgentSchedule) *metav1.Condition {
 	var chat, failing, unconfirmed []string
-	failingNow := map[string]bool{}
 	for i := range schedules {
 		s := &schedules[i]
 		if !chatScheduleRuns(s) {
 			continue
 		}
 		chat = append(chat, s.Name)
-		if bad, reason := chatScheduleFailing(s, wasFailing[s.Name]); bad {
+		if bad, reason := chatScheduleFailing(s); bad {
 			if reason == "" {
 				reason = "no reason recorded"
 			}
 			failing = append(failing, fmt.Sprintf("%s (%s)", s.Name, reason))
-			failingNow[s.Name] = true
 			continue
 		}
 		if chatScheduleUnconfirmed(s) {
@@ -177,16 +174,16 @@ func chatDeliveryCondition(schedules []agentv1alpha1.AgentSchedule, wasFailing m
 	}
 	switch {
 	case len(chat) == 0:
-		return nil, failingNow
+		return nil
 	case len(failing) > 0:
 		return &metav1.Condition{
 			Type:   chatDeliveryConditionType,
 			Status: metav1.ConditionFalse,
 			Reason: chatDeliveryReasonNotDelivered,
-			Message: fmt.Sprintf("Scheduled reports are not reaching chat: %s %s with no post since. "+
+			Message: fmt.Sprintf("Scheduled reports are not reaching chat: posts failed for %s with no post since. "+
 				"The A2A gateway's log has the chat platform's answer; `kubectl get agentschedule -o yaml` shows each run's delivery.",
-				chatDeliveryFailedPrefix, chatDeliveryNames(failing)),
-		}, failingNow
+				chatDeliveryNames(failing)),
+		}
 	case len(unconfirmed) > 0:
 		return &metav1.Condition{
 			Type:   chatDeliveryConditionType,
@@ -194,41 +191,14 @@ func chatDeliveryCondition(schedules []agentv1alpha1.AgentSchedule, wasFailing m
 			Reason: chatDeliveryReasonUnconfirmed,
 			Message: fmt.Sprintf("No scheduled report is failing, but the last %d posts of %s have no known outcome; they may or may not be in the channel.",
 				chatDeliveryUnconfirmedStreak, chatDeliveryNames(unconfirmed)),
-		}, failingNow
+		}
 	}
 	return &metav1.Condition{
 		Type:    chatDeliveryConditionType,
 		Status:  metav1.ConditionTrue,
 		Reason:  chatDeliveryReasonDelivered,
 		Message: "Scheduled reports are reaching chat.",
-	}, failingNow
-}
-
-// chatDeliveryFailedPrefix opens the list of failing schedules in a False
-// condition's message, which chatDeliveryFailingFrom reads back.
-const chatDeliveryFailedPrefix = "posts failed for"
-
-// chatDeliveryNamed matches one "<name> (<reason>)" entry of that list: a
-// schedule's name is a DNS subdomain, so it holds no space or parenthesis.
-var chatDeliveryNamed = regexp.MustCompile(`([a-z0-9][-a-z0-9.]*) \([a-z_ ]+\)`)
-
-// chatDeliveryFailingFrom is the schedules a False condition names as
-// failing, for a poller that has no memory of its own yet (an operator
-// restart, a leader change). A message names at most chatDeliveryMaxNamed,
-// so a longer list is recovered in part.
-func chatDeliveryFailingFrom(cond *metav1.Condition) map[string]bool {
-	out := map[string]bool{}
-	if cond == nil || cond.Status != metav1.ConditionFalse {
-		return out
 	}
-	_, list, ok := strings.Cut(cond.Message, chatDeliveryFailedPrefix)
-	if !ok {
-		return out
-	}
-	for _, m := range chatDeliveryNamed.FindAllStringSubmatch(list, -1) {
-		out[m[1]] = true
-	}
-	return out
 }
 
 // ChatDeliveryPoller writes each PlatformAgent's ChatDeliveryHealthy
@@ -239,15 +209,11 @@ type ChatDeliveryPoller struct {
 	r              *PlatformAgentReconciler
 	firstPollDelay time.Duration
 	pollInterval   time.Duration
-	// failing is, per agent, the schedules failing on the last poll; an
-	// agent with no entry is seeded from its condition.
-	failing map[types.NamespacedName]map[string]bool
 }
 
 // NewChatDeliveryPoller is the poller main.go adds to the manager.
 func NewChatDeliveryPoller(r *PlatformAgentReconciler) *ChatDeliveryPoller {
-	return &ChatDeliveryPoller{r: r, firstPollDelay: chatDeliveryFirstPollDelay, pollInterval: chatDeliveryPollInterval,
-		failing: map[types.NamespacedName]map[string]bool{}}
+	return &ChatDeliveryPoller{r: r, firstPollDelay: chatDeliveryFirstPollDelay, pollInterval: chatDeliveryPollInterval}
 }
 
 // Start polls once after firstPollDelay and then every pollInterval until ctx
@@ -280,8 +246,9 @@ func (p *ChatDeliveryPoller) NeedLeaderElection() bool { return true }
 // pollOnce writes every agent's condition. An agent whose schedules can't be
 // listed, or whose write conflicts, is left for the next poll.
 // A parked agent is never written, as with the other pollers
-// (activeAgentKeys). With AgentSchedules unreadable, the condition is removed
-// rather than left stale.
+// (activeAgentKeys). When no AgentSchedule reconciler runs (schedules off,
+// AgentSchedules or AgentProfiles unreadable), nothing records a delivery,
+// so the condition is removed rather than left stale.
 func (p *ChatDeliveryPoller) pollOnce(ctx context.Context) {
 	log := logf.FromContext(ctx).WithName(chatDeliveryLogName)
 	var agents agentv1alpha1.PlatformAgentList
@@ -300,23 +267,22 @@ func (p *ChatDeliveryPoller) pollOnce(ctx context.Context) {
 	}
 }
 
+// schedulesRun reports whether an AgentSchedule reconciler runs to record
+// deliveries: the gates cmd/main.go registers it on.
+func (p *ChatDeliveryPoller) schedulesRun() bool {
+	return AgentSchedulesEnabled() && !p.r.schedulesUnreadable && !p.r.agentProfilesUnreadable
+}
+
 func (p *ChatDeliveryPoller) pollAgent(ctx context.Context, agent *agentv1alpha1.PlatformAgent) error {
-	key := client.ObjectKeyFromObject(agent)
 	existing := meta.FindStatusCondition(agent.Status.Conditions, chatDeliveryConditionType)
 	wasFalse := existing != nil && existing.Status == metav1.ConditionFalse
 	var want *metav1.Condition
-	if !p.r.schedulesUnreadable {
+	if p.schedulesRun() {
 		var schedules agentv1alpha1.AgentScheduleList
 		if err := p.r.List(ctx, &schedules, client.InNamespace(agent.Namespace)); err != nil {
 			return fmt.Errorf("listing AgentSchedules: %w", err)
 		}
-		was, known := p.failing[key]
-		if !known {
-			was = chatDeliveryFailingFrom(existing)
-		}
-		var now map[string]bool
-		want, now = chatDeliveryCondition(schedules.Items, was)
-		p.failing[key] = now
+		want = chatDeliveryCondition(schedules.Items)
 	}
 	base := agent.DeepCopy()
 	switch {
@@ -340,7 +306,7 @@ func (p *ChatDeliveryPoller) pollAgent(ctx context.Context, agent *agentv1alpha1
 	if p.r.Recorder != nil {
 		switch {
 		case want == nil:
-			if wasFalse && !p.r.schedulesUnreadable {
+			if wasFalse && p.schedulesRun() {
 				p.r.Recorder.Event(agent, corev1.EventTypeNormal, chatDeliveryReasonNoChatSchedules,
 					"No running schedule posts to chat any more, so ChatDeliveryHealthy is removed.")
 			}

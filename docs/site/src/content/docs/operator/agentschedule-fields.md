@@ -65,6 +65,8 @@ Every field of the `AgentSchedule` resource's `spec` and `status`, generated fro
 | `skipCounts.runClaimsOff` | `integer` | no |  |  | RunClaimsOff: the gateway refused a user schedule's run because it mints no run claims; user schedules need run claims on. |
 | `postFailed` | `integer` | no |  |  | PostFailed counts runs whose report the gateway couldn't post to chat, after its redeliveries or with no time left to try (Delivery post_failed). |
 | `postUnknown` | `integer` | no |  |  | PostUnknown counts runs whose report post started or timed out with no outcome (Delivery post_unknown): it may be in the channel, and the gateway never posts it again. |
+| `deliveryFailing` | `boolean` | no |  |  | DeliveryFailing is true from the run whose post failed for the second time with no post between (post_failed twice in a row, silent, local and post_unknown runs being no evidence either way) until a run's report is posted again. It outlives the runs RecentRuns keeps, so a streak that silent runs push out of the list still counts: the PlatformAgent's ChatDeliveryHealthy condition reads it. |
+| `deliveryFailingReason` | `string` | no |  | pattern `^[a-z][a-z0-9_]{0,63}$` | DeliveryFailingReason is the gateway's reason token on the newest failed post while DeliveryFailing holds. |
 | `recentRuns` | `[]object` | no |  | max items `10` | RecentRuns are the last ten runs, newest first. |
 | `recentRuns[].taskID` | `string` | yes |  |  | TaskID is the run's task. |
 | `recentRuns[].slotTime` | `metav1.Time` | yes |  |  | SlotTime is the slot it ran for. |

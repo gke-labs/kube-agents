@@ -446,6 +446,19 @@ type AgentScheduleStatus struct {
 	// gateway never posts it again.
 	// +optional
 	PostUnknown int64 `json:"postUnknown,omitempty"`
+	// DeliveryFailing is true from the run whose post failed for the second
+	// time with no post between (post_failed twice in a row, silent, local
+	// and post_unknown runs being no evidence either way) until a run's
+	// report is posted again. It outlives the runs RecentRuns keeps, so a
+	// streak that silent runs push out of the list still counts: the
+	// PlatformAgent's ChatDeliveryHealthy condition reads it.
+	// +optional
+	DeliveryFailing bool `json:"deliveryFailing,omitempty"`
+	// DeliveryFailingReason is the gateway's reason token on the newest
+	// failed post while DeliveryFailing holds.
+	// +kubebuilder:validation:Pattern=`^[a-z][a-z0-9_]{0,63}$`
+	// +optional
+	DeliveryFailingReason string `json:"deliveryFailingReason,omitempty"`
 	// RecentRuns are the last ten runs, newest first.
 	// +kubebuilder:validation:MaxItems=10
 	// +optional

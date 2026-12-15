@@ -53,8 +53,10 @@ func TestTheDeliveryReasonsAreTheGatewaysTokens(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if line := "pattern: " + deliveryReasonShape.String(); strings.Count(string(crd), line) != 1 {
-		t.Fatalf("the CRD has %d %q lines, want one, for deliveryReason", strings.Count(string(crd), line), line)
+	// One for a run's deliveryReason, one for the schedule's
+	// deliveryFailingReason, which copies it.
+	if line := "pattern: " + deliveryReasonShape.String(); strings.Count(string(crd), line) != 2 {
+		t.Fatalf("the CRD has %d %q lines, want two, for deliveryReason and deliveryFailingReason", strings.Count(string(crd), line), line)
 	}
 }
 

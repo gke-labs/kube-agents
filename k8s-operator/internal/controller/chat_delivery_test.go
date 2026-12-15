@@ -21,6 +21,7 @@ import (
 func chatSchedule(ns, name, mode string, deliveries ...string) agentv1alpha1.AgentSchedule {
 	s := agentv1alpha1.AgentSchedule{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name}}
 	s.Spec.Delivery.Mode = mode
+	s.Status.Conditions = []metav1.Condition{{Type: agentv1alpha1.AgentScheduleConditionAccepted, Status: metav1.ConditionTrue, Reason: "ScheduleValid"}}
 	for i, d := range deliveries {
 		run := agentv1alpha1.AgentScheduleRun{TaskID: fmt.Sprintf("%s-%d", name, i), Delivery: d}
 		if d == agentv1alpha1.AgentScheduleReportPostFailed || d == agentv1alpha1.AgentScheduleReportPostUnknown {
@@ -106,7 +107,7 @@ func TestChatDeliveryCondition(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cond, _ := chatDeliveryCondition(tc.schedules, nil)
+			cond := chatDeliveryCondition(tc.schedules)
 			if tc.status == "" {
 				if cond != nil {
 					t.Fatalf("want no condition, got %+v", cond)
@@ -139,7 +140,7 @@ func TestChatDeliveryConditionNamesABoundedNumberOfSchedules(t *testing.T) {
 	for i := range chatDeliveryMaxNamed + 3 {
 		schedules = append(schedules, chatSchedule("ns", fmt.Sprintf("audit-%02d", i), "", failed, failed))
 	}
-	cond, _ := chatDeliveryCondition(schedules, nil)
+	cond := chatDeliveryCondition(schedules)
 	if cond == nil || cond.Status != metav1.ConditionFalse {
 		t.Fatalf("got %+v", cond)
 	}
@@ -181,11 +182,22 @@ func (h *chatDeliveryHarness) condition() *metav1.Condition {
 
 func (h *chatDeliveryHarness) setRuns(name string, deliveries ...string) {
 	h.t.Helper()
+	h.setStatus(name, false, deliveries...)
+}
+
+// setStatus is setRuns with status.deliveryFailing as the AgentSchedule
+// controller would have left it.
+func (h *chatDeliveryHarness) setStatus(name string, failing bool, deliveries ...string) {
+	h.t.Helper()
 	var s agentv1alpha1.AgentSchedule
 	if err := h.cl.Get(context.Background(), client.ObjectKey{Namespace: "ns", Name: name}, &s); err != nil {
 		h.t.Fatal(err)
 	}
 	s.Status = chatSchedule("ns", name, "", deliveries...).Status
+	s.Status.DeliveryFailing = failing
+	if failing {
+		s.Status.DeliveryFailingReason = "platform_unavailable"
+	}
 	if err := h.cl.Update(context.Background(), &s); err != nil {
 		h.t.Fatal(err)
 	}
@@ -317,7 +329,7 @@ func TestChatDeliveryAFailureThatAgesOutIsNotARecovery(t *testing.T) {
 			for range 9 {
 				runs = append(runs, filler)
 			}
-			h.setRuns("audit", append(runs, failed)...)
+			h.setStatus("audit", true, append(runs, failed)...)
 			h.p.pollOnce(ctx)
 			if c := h.condition(); c == nil || c.Status != metav1.ConditionFalse {
 				t.Fatalf("an aged-out streak read as a recovery: %+v", c)
@@ -342,7 +354,7 @@ func TestChatDeliveryAFreshPollerKeepsAFailingScheduleFailing(t *testing.T) {
 	h.p.pollOnce(ctx)
 	h.events()
 	h.p = NewChatDeliveryPoller(h.p.r)
-	h.setRuns("audit", silent, silent, silent, silent, silent, silent, silent, silent, silent, failed)
+	h.setStatus("audit", true, silent, silent, silent, silent, silent, silent, silent, silent, silent, silent)
 	h.p.pollOnce(ctx)
 	if c := h.condition(); c == nil || c.Status != metav1.ConditionFalse {
 		t.Fatalf("a restarted poller forgot the failing schedule: %+v", c)
@@ -356,7 +368,9 @@ func TestChatDeliveryLeavesOutSchedulesThatDontRun(t *testing.T) {
 	suspended.Spec.Suspend = true
 	refused := chatSchedule("ns", "refused", "", failed, failed)
 	refused.Status.Conditions = []metav1.Condition{{Type: agentv1alpha1.AgentScheduleConditionAccepted, Status: metav1.ConditionFalse, Reason: "Refused"}}
-	cond, _ := chatDeliveryCondition([]agentv1alpha1.AgentSchedule{suspended, refused, chatSchedule("ns", "ok", "", posted)}, nil)
+	unseen := chatSchedule("ns", "unseen", "", failed, failed)
+	unseen.Status.Conditions = nil
+	cond := chatDeliveryCondition([]agentv1alpha1.AgentSchedule{suspended, refused, unseen, chatSchedule("ns", "ok", "", posted)})
 	if cond == nil || cond.Status != metav1.ConditionTrue {
 		t.Fatalf("a schedule that doesn't run held the condition: %+v", cond)
 	}
@@ -365,7 +379,7 @@ func TestChatDeliveryLeavesOutSchedulesThatDontRun(t *testing.T) {
 // A run still going, or whose delivery isn't final, between two failures is
 // no evidence either way.
 func TestChatDeliveryARunWithNoFinalDeliveryIsNoEvidence(t *testing.T) {
-	cond, _ := chatDeliveryCondition([]agentv1alpha1.AgentSchedule{chatSchedule("ns", "audit", "", failed, "", failed)}, nil)
+	cond := chatDeliveryCondition([]agentv1alpha1.AgentSchedule{chatSchedule("ns", "audit", "", failed, "", failed)})
 	if cond == nil || cond.Status != metav1.ConditionFalse {
 		t.Fatalf("got %+v", cond)
 	}
@@ -423,5 +437,32 @@ func TestChatDeliveryPollerSaysSoWhenTheLastChatScheduleGoesWhileFalse(t *testin
 	ev := h.events()
 	if len(ev) != 1 || !strings.HasPrefix(ev[0], corev1.EventTypeNormal+" "+chatDeliveryReasonNoChatSchedules) {
 		t.Fatalf("want one Normal when the condition goes while False, got %v", ev)
+	}
+}
+
+// The AgentSchedule controller's deliveryFailing holds the condition False
+// even with no failure left in the runs.
+func TestChatDeliveryReadsDeliveryFailing(t *testing.T) {
+	s := chatSchedule("ns", "audit", "", silent, silent, silent)
+	s.Status.DeliveryFailing, s.Status.DeliveryFailingReason = true, "rate_limited"
+	cond := chatDeliveryCondition([]agentv1alpha1.AgentSchedule{s})
+	if cond == nil || cond.Status != metav1.ConditionFalse || !strings.Contains(cond.Message, "audit (rate_limited)") {
+		t.Fatalf("got %+v", cond)
+	}
+}
+
+// With schedules switched off, no reconciler records a delivery, so the
+// condition is removed. Not parallel: it sets the operator's environment.
+func TestChatDeliveryPollerRemovesTheConditionWithSchedulesOff(t *testing.T) {
+	h := newChatDeliveryHarness(t, chatSchedule("ns", "audit", "", failed, failed))
+	ctx := context.Background()
+	h.p.pollOnce(ctx)
+	if h.condition() == nil {
+		t.Fatal("no condition with schedules on")
+	}
+	t.Setenv(AgentSchedulesEnvVar, "false")
+	h.p.pollOnce(ctx)
+	if c := h.condition(); c != nil {
+		t.Fatalf("a condition was left with schedules off: %+v", c)
 	}
 }

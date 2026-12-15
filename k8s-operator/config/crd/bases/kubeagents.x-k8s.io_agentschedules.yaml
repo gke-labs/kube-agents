@@ -281,6 +281,21 @@ spec:
                   x-kubernetes-list-map-keys:
                     - type
                   x-kubernetes-list-type: map
+                deliveryFailing:
+                  description: |-
+                    DeliveryFailing is true from the run whose post failed for the second
+                    time with no post between (post_failed twice in a row, silent, local
+                    and post_unknown runs being no evidence either way) until a run's
+                    report is posted again. It outlives the runs RecentRuns keeps, so a
+                    streak that silent runs push out of the list still counts: the
+                    PlatformAgent's ChatDeliveryHealthy condition reads it.
+                  type: boolean
+                deliveryFailingReason:
+                  description: |-
+                    DeliveryFailingReason is the gateway's reason token on the newest
+                    failed post while DeliveryFailing holds.
+                  pattern: ^[a-z][a-z0-9_]{0,63}$
+                  type: string
                 lastCompletionTime:
                   description: LastCompletionTime is when the most recent run ended.
                   format: date-time
