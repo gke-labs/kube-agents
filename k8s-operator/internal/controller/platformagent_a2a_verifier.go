@@ -415,10 +415,15 @@ func buildA2AVerifierNetworkPolicy(agent *agentv1alpha1.PlatformAgent, dnsCluste
 // administrator who set minAvailable on this budget would fail every
 // reconcile of the CR from then on — the fences and the provision Job after
 // this step included.
-func (r *PlatformAgentReconciler) reconcileA2AVerifier(ctx context.Context, agent *agentv1alpha1.PlatformAgent) error {
+//
+// capSigningPublic is the capability-signing public key, which the verifier
+// checks an entry's signature against (platformagent_a2a_capsigningkey.go).
+func (r *PlatformAgentReconciler) reconcileA2AVerifier(ctx context.Context, agent *agentv1alpha1.PlatformAgent, capSigningPublic string) error {
+	dep := buildA2AVerifierDeployment(agent)
+	withA2ACapSigningPublicKeys(&dep.Spec.Template.Spec, a2aVerifierContainerName, capSigningPublic)
 	owned := []client.Object{
 		buildA2AVerifierServiceAccount(agent),
-		buildA2AVerifierDeployment(agent),
+		dep,
 		buildA2AVerifierPDB(agent),
 	}
 	for _, obj := range owned {
