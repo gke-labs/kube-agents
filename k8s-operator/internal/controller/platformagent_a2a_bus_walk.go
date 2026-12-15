@@ -6,7 +6,10 @@ import (
 	"strings"
 	"sync"
 
+	corev1 "k8s.io/api/core/v1"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+
+	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
 
 // The A2A bus walks to the NATS server version the operator pins one hop at
@@ -67,13 +70,25 @@ func parseA2ABusHops(s string) ([]a2aBusHop, error) {
 
 var a2aBusHopsLogOnce sync.Once
 
+// a2aBusHopImagesIgnoredReason is the Warning sent when A2A_NATS_HOP_IMAGES
+// is ignored for the operator's own hops.
+const a2aBusHopImagesIgnoredReason = "A2ABusHopImagesIgnored"
+
 // a2aBusHops is the hop table: A2A_NATS_HOP_IMAGES when it reads, else the
-// compiled defaults. A value that doesn't read is logged once and never
-// leaves the walk without hops, which would jump the bus to the pin.
+// compiled defaults.
 func a2aBusHops() []a2aBusHop {
+	hops, _ := a2aBusHopsRead()
+	return hops
+}
+
+// a2aBusHopsRead is the hop table and, when A2A_NATS_HOP_IMAGES is set but
+// ignored, why. A value that doesn't read is logged once and never leaves the
+// walk without hops, which would jump the bus to the pin; the reconcile
+// reports it on the PlatformAgent (warnA2ABusHopsIgnored, a2aBusHopsIgnoredNote).
+func a2aBusHopsRead() ([]a2aBusHop, error) {
 	raw := os.Getenv(a2aNATSHopImagesEnvVar)
 	if strings.TrimSpace(raw) == "" {
-		return defaultA2ANATSHopImages
+		return defaultA2ANATSHopImages, nil
 	}
 	hops, err := parseA2ABusHops(raw)
 	if err == nil {
@@ -83,9 +98,30 @@ func a2aBusHops() []a2aBusHop {
 		a2aBusHopsLogOnce.Do(func() {
 			logf.Log.Error(err, "the A2A bus hop images can't be read; using the operator's own")
 		})
-		return defaultA2ANATSHopImages
+		return defaultA2ANATSHopImages, err
 	}
-	return hops
+	return hops, nil
+}
+
+// a2aBusHopsIgnoredNote is the sentence a walk's condition message carries
+// while A2A_NATS_HOP_IMAGES is ignored, naming why: on an install that can't
+// reach the operator's own images, it is why a step won't pull.
+func a2aBusHopsIgnoredNote(err error) string {
+	return fmt.Sprintf("%s (a2aBus.hopImages) was ignored, so the walk renders the operator's own hops, which a mirrored install may not be able to pull: %v.", a2aNATSHopImagesEnvVar, err)
+}
+
+// warnA2ABusHopsIgnored sends a Warning when A2A_NATS_HOP_IMAGES is ignored,
+// once per PlatformAgent and reason, and forgets it once the list reads.
+func (r *PlatformAgentReconciler) warnA2ABusHopsIgnored(agent *agentv1alpha1.PlatformAgent, err error) {
+	if err == nil {
+		r.busHopsIgnoredWarned.Delete(agent.UID)
+		return
+	}
+	if prev, ok := r.busHopsIgnoredWarned.Load(agent.UID); ok && prev.(string) == err.Error() {
+		return
+	}
+	r.busHopsIgnoredWarned.Store(agent.UID, err.Error())
+	r.recordEvent(agent, corev1.EventTypeWarning, a2aBusHopImagesIgnoredReason, a2aBusHopsIgnoredNote(err))
 }
 
 // a2aBusPinned reports whether want, the image the operator renders, is one

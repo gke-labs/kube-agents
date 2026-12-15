@@ -14,8 +14,9 @@ script gets that list from the report job and makes one issue agree with it:
     none                closed or none   nothing
 
 The report cannot say whether some pins are due: a pin that is older than the cadence and
-whose registry read failed, a `build-time` pin by digest whose digest read failed, and a
-pin whose age git did not give. Such a pin is in the
+whose registry read failed or whose pin is a platform digest, a `build-time` pin by digest
+whose digest the report could not compare (the read failed, or the pin is a platform
+digest), and a pin whose age git did not give. Such a pin is in the
 text as "not checked". Alone it opens no issue, and it keeps an open issue open: the
 report cannot say that the pin is current.
 
@@ -146,7 +147,7 @@ BODY = """\
 The weekly image pin report finds pins of `images.json` that are due for a refresh: older than {max_age_days} days, with a newer version or digest upstream, or at any age a {at_once} pin whose tag has a new digest.
 
 {table}
-{not_checked}
+{release_tags}{not_checked}
 ## Steps
 
 The refresh cadence and the steps of a refresh are in [`{refresh_doc}`]({refresh_doc_url}) (Image pins). The report of each week, with each pin, is the job summary of a run of [`image-pin-report.yml`]({runs_url}).
@@ -167,8 +168,9 @@ TABLE_HEAD = (
     "| --- | --- | --- | --- | --- | --- |",
 )
 NOT_CHECKED = (
-    "\nNot checked in this run: {names}. For each, a registry read failed on a pin that is older than "
-    "{max_age_days} days, the digest read failed on a {at_once} pin, or git gave no age. The report cannot say whether these pins are due, so the issue "
+    "\nNot checked in this run: {names}. For each, the pin is older than {max_age_days} days and a registry read failed "
+    "or the pin is a platform digest, the report could not compare the digest of a {at_once} pin, or git gave no age. "
+    "The report cannot say whether these pins are due, so the issue "
     "stays open while one is in this line.\n"
 )
 NEW_COMMENT = "The report of {date} adds to the pins that are due: {names}."
@@ -349,10 +351,10 @@ def read_data(text, pins, now):
         if not (moved is None or isinstance(moved, bool)) or not isinstance(row["not_checked"], bool):
             raise BadData(f"{name}: digest_moved or not_checked is not a flag")
         # The origin is the one of this checkout, not a value of the data. A pin of such an origin
-        # is in the data at any age: due for a new digest, or not checked for a failed digest read.
+        # is in the data at any age: due for a new digest, or not checked for a digest that the report could not compare.
         at_once = report.due_at_once(origin_of[name])
         # Inside the cadence the report writes two forms only: due (a new digest, checked) and not
-        # checked (the digest read failed).
+        # checked (the digest read failed, or the pin is a platform digest).
         young_form = (moved is True and not row["not_checked"]) or (moved is None and row["not_checked"])
         min_age_days = 0 if at_once and young_form else max_age_days + 1
         if not (age_days is None or (_is_int(age_days) and min_age_days <= age_days <= AGE_MAX_DAYS)):
@@ -426,6 +428,13 @@ def render_body(repo, max_age_days, due, not_checked, now):
         max_age_days=max_age_days,
         at_once=report.DUE_AT_ONCE_TEXT,
         table=table,
+        # `pin` is the tag of this checkout: read_data refuses a row with another one.
+        release_tags="".join(
+            f"\n{line}\n" if line else ""
+            for line in report.release_tag_lines(
+                _code(row["name"]) for row in due if row["digest_moved"] and report.is_release_tag(row["pin"])
+            )
+        ),
         not_checked=(
             NOT_CHECKED.format(names=_names(not_checked), max_age_days=max_age_days, at_once=report.DUE_AT_ONCE_TEXT)
             if not_checked
