@@ -616,8 +616,11 @@ shared cache:
 - **The re-record.** A periodic on `main` that runs the nightly's record path for only the cases
   presubmits replay, as `eval-baseline-recorder`, when presubmits show `main`'s prompts moved since
   the newest recording (Rollout, step 3). It is the nightly in every respect that matters for trust:
-  `main`'s code, the recorder's account, graded runs only. The presubmit lines that decide whether it
-  runs are pull-request data, so they decide only whether to spend a run, never what is served.
+  `main`'s code, the recorder's account, graded runs only, and the same exposure while it records:
+  presubmits can reach every eval pool project, so one can tamper with a recording's proxy or
+  LiteLLM. The presubmit lines that decide
+  whether it runs are pull-request data: faked ones can choose when up to four re-records a day
+  happen, but they never become answers.
 
 A pull request can also **reuse its own answers** when it's re-run (a `/retest`, or a new push that
 doesn't touch a case). Lots of the 150–290 presubmit builds a weekday are re-runs of the same pull
@@ -1115,10 +1118,12 @@ before stage 3 of the rollout (turning replay on):
    trusted recordings and the presubmits' shadow lines since, and triggers when runs of at least two
    different pull requests show a front-door or platform conversation root no recording has. On a
    trigger it runs the listed cases three times each in record mode, as the recorder, and publishes
-   as the nightly does; its build is a night of one job, so the replay lane and presubmit fetches
-   pool it as `uncompared` beside the nightly and don't anchor on it while a night of most shards
-   is in the window. It records at most four times a day and never from four hours before the
-   nightly's checkout to two hours after it. The mechanics are in
+   as the nightly does. The fetch keeps the job's builds out of every night by its name, so the
+   replay lane and presubmit fetches pool each as `uncompared` beside the nightly and never anchor
+   on it. It counts only lines of the presubmit that replays, answered by the recording's model. It
+   records at most four times a day and never from four hours before the nightly's checkout to two
+   hours after it, and is turned on only once the pre-record check is enforced on it. The mechanics
+   are in
    [Re-recording after main's prompts move](../../hack/replay-proxy/README.md#re-recording-after-mains-prompts-move).
 
 4. **Look at polling.** If shadow mode shows most of the remaining misses come from the `sleep 60`

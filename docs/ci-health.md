@@ -555,14 +555,16 @@ daily pass over every project. Six more, `ci-kube-agents-validated-capabilities-
 not pool jobs but the validated-capabilities lane's weekly jobs, each grading the whole suite, watched here because
 their record is their logs bucket and nothing else reads a failed build of them. Another,
 `ci-kube-agents-eval-replay-lane`, is the inference-replay lane, watched because it gates nothing
-and publishes no dashboard data, so nothing else reads a failed build of it either. The Slack lane's nightly,
+and publishes no dashboard data, so nothing else reads a failed build of it either, and so is
+`ci-kube-agents-replay-rerecord`, the replay re-record, whose red tick is a gate that could not read
+or claim, or a recording that failed. The Slack lane's nightly,
 `ci-kube-agents-eval-nightly-slack`, is not watched here: its own Prow job is advisory (its cases never red it), and `staging-promotion-pipeline.yml` (`step-3c-check-slack-canary`) gates staging promotion on its last 3 distinct UTC nights being green. `scripts/eval_dashboard/periodics.py` lists them in `WATCHED`, one entry
 per job with its label, its stale window, the report it writes, and the words
 its messages are built from, so adding the next periodic is one entry. The 15-minute tick's `Fetch the watched periodics'
 latest builds` step reads each job's `latest-build.txt` from
 `gs://kube-agents-periodic-logs`, the bucket the pool jobs log to (their own
 identities cannot write the Prow archive), or from the nightlies' bucket
-`gs://kube-agents-evals-nightly-logs` for the validated-capabilities jobs and the replay lane, which are
+`gs://kube-agents-evals-nightly-logs` for the validated-capabilities jobs, the replay lane and the re-record, which are
 decorated like the nightlies (each `WATCHED` entry names its root),
 walks back to a build with a `finished.json` (the newest is often still
 running; a validated-capabilities job's Sunday build that skipped carries
