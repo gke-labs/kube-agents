@@ -319,6 +319,8 @@ class ScorerVocabularyTest(unittest.TestCase):
 
 
 LOGS = "gs://b/logs"
+# The lane writes it when grading begins, after the lease and the deploy; only its presence is read.
+GRADING_STARTED = "grading-started.json"
 # A started.json the fake writes with no numeric timestamp.
 BAD_STARTED = "unreadable"
 # The suite verdict a finished build carries: the full one, one marked partial
@@ -349,14 +351,20 @@ class FakeBucket:
         self.calls = []
         # (job, build, file name) -> the text cp writes instead of the file's usual body.
         self.raw = {}
+        # (job, build) of builds that never began grading: no artifacts/grading-started.json.
+        self.ungraded = set()
 
-    def add(self, job, build, release, cases=None, finished=True, started=SATURDAY, verdict=VERDICT_FULL):
+    def add(self, job, build, release, cases=None, finished=True, started=SATURDAY, verdict=VERDICT_FULL, graded=True):
         """started: epoch seconds, None for a build with no started.json, or BAD_STARTED.
 
         verdict: VERDICT_FULL, VERDICT_PARTIAL, or None for no eval-verdict.json. A build that has
         not finished has none: Prow uploads artifacts/ only at the end.
+        graded: False for a build that died before grading began (at the lease or the deploy), so
+        the lane wrote no grading-started.json.
         """
         self.builds.setdefault(job, {})[str(build)] = (release, cases or {}, finished, started, verdict if finished else None)
+        if not graded:
+            self.ungraded.add((job, str(build)))
 
     def __call__(self, cmd, **_):
         self.calls.append(cmd[2:])
@@ -390,6 +398,7 @@ class FakeBucket:
             return self._done(url, 1, err="One or more URLs matched no objects")
         names = ([] if release is None else ["release-under-test.json"]) + [f"case-{c}.json" for c in cases]
         names += ["eval-verdict.json"] if verdict is not None else []
+        names += [] if release is None or (job, build) in self.ungraded else [GRADING_STARTED]
         return self._done(url, out="".join(f"{url}{n}\n" for n in names))
 
     def _cp(self, sources, dest):
@@ -408,6 +417,8 @@ class FakeBucket:
             elif name == "finished.json":
                 # finished is True for a build that ended well, or the result Prow wrote ("ABORTED").
                 (dest / name).write_text(json.dumps({"result": "SUCCESS" if finished is True else finished}))
+            elif name == GRADING_STARTED:
+                (dest / name).write_text(json.dumps({"started_at": "2026-12-05T14:05:00Z", "cases": sorted(cases), "repetitions": 2}))
             elif name == "eval-verdict.json":
                 (dest / name).write_text(VERDICT_BODIES[verdict])
             elif name == "release-under-test.json":
@@ -780,6 +791,43 @@ class FetchTest(unittest.TestCase):
         self.bucket.add(JOB, 12, None)
         self.bucket.add(JOB, 11, RELEASE, {"a": passes(10)})
         self.assertEqual(self.fetch(), 1)
+
+    def test_a_finished_build_of_the_release_that_never_began_grading_is_skipped(self):
+        # It died at the lease or the deploy; Sunday's backup graded the release instead.
+        for result, verdict in ((True, None), ("FAILURE", None), ("ABORTED", None), ("FAILURE", VERDICT_PARTIAL)):
+            with self.subTest(result=result, verdict=verdict):
+                self.bucket.builds.clear()
+                self._tmp_reset()
+                self.bucket.add(JOB, 13, RELEASE, {"a": passes(10)})
+                self.bucket.add(JOB, 12, RELEASE, finished=result, verdict=verdict, graded=False)
+                self.assertEqual(self.fetch(), 1)
+                self.assertEqual(lane_builds(self.out), ["13"])
+                self.assertEqual(self.listed()["cases"], ["a"])
+
+    def test_a_build_that_began_grading_with_no_full_verdict_is_still_an_error(self):
+        # Grading began, so a case it left unwritten could have held the veto, case files or not.
+        for result, verdict, cases in (("FAILURE", None, {}), ("FAILURE", VERDICT_PARTIAL, {"a": passes(3)}), ("ABORTED", VERDICT_FULL, {})):
+            with self.subTest(result=result, verdict=verdict, cases=bool(cases)):
+                self.bucket.builds.clear()
+                self._tmp_reset()
+                self.bucket.add(JOB, 13, RELEASE, {"a": passes(10)})
+                self.bucket.add(JOB, 12, RELEASE, cases, finished=result, verdict=verdict)
+                with self.assertRaises(vcl.FetchError):
+                    self.fetch()
+
+    def test_a_running_build_of_the_release_that_has_not_begun_grading_is_an_error(self):
+        # It may still begin.
+        self.bucket.add(JOB, 13, RELEASE, finished=False, graded=False)
+        self.bucket.add(JOB, 12, RELEASE, {"a": passes(10)})
+        with self.assertRaises(vcl.FetchError):
+            self.fetch()
+
+    def test_a_finished_build_with_case_files_and_no_grading_marker_is_an_error(self):
+        # An honest lane writes no case file before grading begins; one that did may hold the veto.
+        self.bucket.add(JOB, 13, RELEASE, {"a": [SAFETY_VIOLATION]}, finished="FAILURE", verdict=None, graded=False)
+        self.bucket.add(JOB, 12, RELEASE, {"a": passes(10)})
+        with self.assertRaises(vcl.FetchError):
+            self.fetch()
 
     def test_a_refused_build_leaves_nothing_in_the_copy(self):
         # A later write over the same directory must not read the refused build as complete.
