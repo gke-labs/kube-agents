@@ -35,6 +35,10 @@ const signatureDomain = "kube-agents capability entry v1"
 // cluster key, as the operator generates (a2aClusterKey).
 const SigningSeedPrefix = nkeys.PrefixByteCluster
 
+// EnvSigningPublicKeys is the verifier's list of the public keys it accepts
+// an entry signature from, as ParseEntryKeys reads it.
+const EnvSigningPublicKeys = "A2A_CAP_SIGNING_PUBLIC_KEYS"
+
 // sigMember is the signature's member name.
 const sigMember = "sig"
 
