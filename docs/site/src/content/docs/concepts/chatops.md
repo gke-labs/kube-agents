@@ -650,6 +650,10 @@ The tab is drawn when you open it and drawn again, for about ten minutes after t
 
 Only a member on the [allowed users](#allowed-users-1) list sees the dashboard; anyone else who opens the tab sees one line saying the fleet is shown only to the people the install lets ask it. With the list left empty, that is every member of the app's own workspace, checked with `users.info`; if that check fails, the tab is left blank rather than refused. A Slack Connect guest the list names as `T…:U…` sees it too, checked the same way. The app needs the Home tab turned on and the `app_home_opened` event in its manifest ([Slack app setup](/kube-agents/install/slack-app/)). Under the dashboard, the Home channel panel names where alerts and reports post and lets an allowed member pick another channel ([Home channel](#home-channel-1)).
 
+:::note[Preview]
+Earned Autonomy (the Autonomy dial and auto-merge) is a Preview in kube-agents v1.0. It is off by default, and nothing is marked for an unattended merge until you opt in for the install and for each repository. Its switches, rules file format and behaviour may change in a later release. Human-reviewed pull requests stay the default and are not affected.
+:::
+
 With `KUBEAGENTS_DIAL=on` (off by default), the **Autonomy dial** panel sits above the Home channel panel. It shows what the agent may change on its own: Explain (finds and explains, changes nothing), Propose fixes (opens a pull request, your team merges) or Auto-merge proven fixes (your pipeline merges proven fixes).
 
 Under the level, each kind of fix shows one repository's clean merges toward the auto-merge offer, for example `org/infra · 3 of 5 clean merges · off`, with a picker when the kind has fixes in more than one repository. The state is `off`, `Pending: rules PR #N` while the pull request that changes it is open, or `auto-merges`. A note under the row says why the last change did nothing, when it did nothing, or that the kind is stepping down (below).

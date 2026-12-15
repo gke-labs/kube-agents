@@ -1,15 +1,19 @@
 ---
 title: Autonomy pilot runbook
-description: Enable Earned Autonomy and the Autonomy dial for a phased pilot, from practice mode with zero unattended merges to automated merges in non-production environments.
+description: Enable Earned Autonomy and the Autonomy dial for a phased pilot, from practice mode with zero unattended merges to unattended merges in dev and test.
 sidebar:
   order: 11
 ---
+
+:::note[Preview]
+Earned Autonomy (the Autonomy dial and auto-merge) is a Preview in kube-agents v1.0. It is off by default, and nothing is marked for an unattended merge until you opt in for the install and for each repository. Its switches, rules file format and behaviour may change in a later release. Human-reviewed pull requests stay the default and are not affected.
+:::
 
 This pilot starts in safe practice mode where nothing merges unattended, and the Slack Autonomy dial pauses new auto-merge grants without redeploying ([details](#pausing-or-turning-it-off-permanently)). If your install does not use Slack, see [Without Slack](#without-slack).
 
 ## 1. Upgrade and enable practice mode
 
-Upgrade to a release with risk-gated post-merge verification ([Upgrade](/kube-agents/install/upgrade/)). On an `install.sh` install, merge these switches into `TF_VAR_extra_helm_values` in `install.env` with your Slack member IDs and run `./upgrade.sh --upgrade-mode=full` (see [Helm YAML and multi-project setup](#helm-yaml-and-multi-project-setup)):
+Upgrade to a release with risk-gated post-merge verification ([Upgrade](/kube-agents/install/upgrade/)). On an install without Slack, do not set `KUBEAGENTS_DIAL=on`; follow [Without Slack](#without-slack) instead. On an `install.sh` install, merge these switches into `TF_VAR_extra_helm_values` in `install.env` with your Slack member IDs and run `./upgrade.sh --upgrade-mode=full` (see [Helm YAML and multi-project setup](#helm-yaml-and-multi-project-setup)):
 
 ```bash
 TF_VAR_extra_helm_values='{platformAgent={deployment={env=[
@@ -49,6 +53,28 @@ Open the app's **Home** tab in Slack ([Slack setup](#slack-app-setup-and-hermes-
 ## Advanced and reference
 
 Start in Phase 1 (`practice` mode) above, validate signals on real pull requests, and move to Phase 2 only when your repository and merge pipeline are ready.
+
+### Opt-in layers and guardrails
+
+A pull request is marked for an unattended merge only when every opt-in layer is on.
+
+| Opt-in layer                                                                                        | Set by                        | Details                                                                 |
+| --------------------------------------------------------------------------------------------------- | ----------------------------- | ----------------------------------------------------------------------- |
+| Install switch `KUBEAGENTS_AUTOMERGE=on` (default `off`)                                            | Install operator              | [Environment variable reference](#environment-variable-reference)       |
+| Dial admins in `KUBEAGENTS_DIAL_ADMINS` (default none), while `KUBEAGENTS_DIAL=on`                  | Install operator              | [Environment variable reference](#environment-variable-reference)       |
+| Dial level **Auto-merge proven fixes** (default **Propose fixes**), while the dial is on            | A dial admin, in Slack        | [The Slack Home tab](/kube-agents/concepts/chatops/#the-slack-home-tab) |
+| Allow rule merged in the repository's `.kube-agents/automation.yaml`                                | A reviewer in each repository | [Format](/kube-agents/reference/automation-rules/#format)               |
+| `KUBEAGENTS_AUTOMERGE_MAX_RISK` set to `low` or `medium` (default `off`), for `max_risk` rules only | Install operator              | [Format](/kube-agents/reference/automation-rules/#format)               |
+
+| Guardrail                                                                                                                                                          | Details                                                                                                                     |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------- |
+| Deny by default: without a matching allow rule nothing is allowed, and a deny rule beats every allow rule.                                                         | [How a fix is decided](/kube-agents/reference/automation-rules/#how-a-fix-is-decided)                                       |
+| kube-agents never merges. It marks a qualifying pull request, and your pipeline merges it.                                                                         | [The auto-merge labels](/kube-agents/reference/automation-rules/#the-auto-merge-labels)                                     |
+| `no-pdb` is the only recipe today. The dial's **Request auto-merge** turns it on in `dev` only; an allow rule written by hand can name any environment.            | [Format](/kube-agents/reference/automation-rules/#format)                                                                   |
+| `max_risk` rules cover `dev` and `test` only, at `low` or `medium` risk only.                                                                                      | [Format](/kube-agents/reference/automation-rules/#format)                                                                   |
+| The credential broker checks each pull request before it marks it.                                                                                                 | [The auto-merge labels](/kube-agents/reference/automation-rules/#the-auto-merge-labels)                                     |
+| With `KUBEAGENTS_POST_MERGE_CHECK` enabled, kube-agents verifies a merged fix. If it is still broken, it opens a revert pull request and a step-down pull request. | [When an auto-merged fix is still broken](/kube-agents/reference/automation-rules/#when-an-auto-merged-fix-is-still-broken) |
+| The dial row shows each kind's clean merges per repository. The count informs the request and does not block it.                                                   | [The Slack Home tab](/kube-agents/concepts/chatops/#the-slack-home-tab)                                                     |
 
 ### Phase 2: Unattended auto-merge
 
@@ -166,6 +192,23 @@ All Earned Autonomy switches ship `off` by default. Configure them in `platformA
 
 ### Pausing or turning it off permanently
 
-To stop new auto-merge grants without redeploying, an admin in `KUBEAGENTS_DIAL_ADMINS` moves the Autonomy dial on the Slack Home tab back to **Propose fixes** (or **Explain** to pause all pull requests). The credential broker immediately blocks new grants and removes existing ones when a pull request is re-evaluated. For already-eligible open pull requests that must not merge before re-evaluation, hold or close them or pause your merge workflow.
+No single control halts everything at once. Each stop control below has its own scope and delay. Pausing your own merge workflow is the only one that stops every unattended merge at once.
+
+| Stop control and how it is set                                                                                 | What it stops                                                                            | Scope                                     | Takes effect                                | Limit                                                                                                 |
+| -------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- | ----------------------------------------- | ------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| Dial to **Propose fixes**, by a dial admin on the Slack Home tab                                               | New auto-merge labels and green statuses                                                 | Install                                   | At once, no restart                         | Slack only.                                                                                           |
+| Dial to **Explain**, by a dial admin on the Slack Home tab                                                     | Every pull request write                                                                 | Install                                   | At once, no restart                         | Slack only. kube-agents also stops judging open pull requests, and **Stop** on a dial row is refused. |
+| `KUBEAGENTS_AUTOMERGE=off` in `platformAgent.deployment.env`                                                   | New auto-merge labels and green statuses                                                 | Install                                   | After an upgrade that rolls the Pods        | Not instant.                                                                                          |
+| `KUBEAGENTS_WRITE_MODE=none` ([Explain-only mode](/kube-agents/reference/security-and-iam/#explain-only-mode)) | Every pull request write                                                                 | Install                                   | After an upgrade that rolls the broker      | Not instant. kube-agents also stops judging open pull requests.                                       |
+| `KUBEAGENTS_PROPOSAL_DRAFT=on` ([Draft mode](/kube-agents/reference/security-and-iam/#draft-mode))             | Ready pull requests: each one opens as a draft, with no auto-merge label or green status | Install                                   | After an upgrade that rolls the broker      | Not instant.                                                                                          |
+| **Stop** on a dial row, or a deny rule in `.kube-agents/automation.yaml`                                       | Auto-merge for the kind, risk level or reason code the rule names                        | One repository, the environments it names | When a person merges the rules pull request | Nothing changes until that merge. **Stop** is Slack only.                                             |
+| Automatic step-down, when `KUBEAGENTS_POST_MERGE_CHECK` finds an auto-merged fix still broken                  | That fix (a revert pull request) and its kind or reason code (a deny-rule pull request)  | One repository and environment            | When a person merges those pull requests    | It only opens pull requests. Until the deny rule merges, more of that kind can merge.                 |
+| Pausing your own merge workflow                                                                                | Every unattended merge                                                                   | The repository                            | At once                                     | Done in your pipeline, outside kube-agents. kube-agents never merges, so it cannot do this.           |
+
+None of these clears a mark at once. A pull request already marked can keep its `kube-agents:auto-merge` label or green `kube-agents/auto-merge` status, at least until kube-agents next judges it. Hold or close such a pull request, or pause your merge workflow.
+
+A green status can outlast the next judgement. On GitLab and Bitbucket the mark is the status alone, and none of these takes it back: lowering the dial, a deny rule, unsetting `KUBEAGENTS_AUTOMERGE_MAX_RISK`, or `KUBEAGENTS_AUTOMERGE=off`. On GitHub and Gitea the same holds once the fleet audit's re-check has removed the label. On GitLab a `pending` `kube-agents/auto-merge` status also counts as a running pipeline, so with **Pipelines must succeed** on it blocks a person's merge.
+
+Two related controls are not merge stops. [`spec.hold`](/kube-agents/operator/platformagent-crd/#spechold) pauses the agent's access to a cluster's Kubernetes API, and `stop` in chat cancels the running task in one conversation ([Follow-ups while a task runs](/kube-agents/concepts/chatops/#follow-ups-while-a-task-runs)).
 
 To turn the switches off permanently, set `KUBEAGENTS_AUTOMERGE` (and optionally `KUBEAGENTS_DIAL` and `KUBEAGENTS_POST_MERGE_CHECK`) back to `off` in `platformAgent.deployment.env` (or `spec.deployment.env` on a standalone `PlatformAgent` CR) and apply the upgrade.

@@ -5,6 +5,10 @@ sidebar:
   order: 12
 ---
 
+:::note[Preview]
+Earned Autonomy (the Autonomy dial and auto-merge) is a Preview in kube-agents v1.0. It is off by default, and nothing is marked for an unattended merge until you opt in for the install and for each repository. Its switches, rules file format and behaviour may change in a later release. Human-reviewed pull requests stay the default and are not affected.
+:::
+
 `.kube-agents/automation.yaml` in your GitOps repository lists the kinds of kube-agents fix your
 pipeline may merge without a human review, and in which environments. Nothing is allowed unless an
 allow rule names it, a deny rule beats every allow rule, and a file kube-agents cannot read in full
@@ -196,16 +200,17 @@ A green `kube-agents/auto-merge` commit status on the current head of a pull req
 qualifies is set to pending when it is next re-evaluated, label or no label.
 
 Before pushing a new commit in `publish`, the broker strips carried `risk:*` and auto-merge labels,
-then re-evaluates the pushed head SHA. Your auto-merge pipeline should require the green
+then re-evaluates the pushed head SHA. For `max_risk` pull requests, your auto-merge pipeline should require the green
 `kube-agents/auto-merge` commit status on the current head SHA (plus up-to-date base branches or a merge
-queue), rather than merging on the `kube-agents:auto-merge` label alone.
+queue), rather than merging on the `kube-agents:auto-merge` label alone. A `no-pdb` recipe pull request
+gets the label and never a green `kube-agents/auto-merge` status, so gate it on the label and CI.
 
 GitHub, GitLab, and Bitbucket branch protection cannot exempt pull requests from required human approvals by path or label. GitHub auto-merge and merge queues also enforce required review counts even for ruleset bypass actors. Unattended `max_risk` auto-merge therefore requires a dedicated zero-approval `dev` or `test` branch or repository gated on CI and the `kube-agents/auto-merge` commit status.
 
 Commit statuses (`kube-agents/risk` and `kube-agents/auto-merge`) are posted on GitHub, Gitea, GitLab, Bitbucket Cloud, and Bitbucket Data Center. Pull request labels are applied only on GitHub and Gitea. Bitbucket has no labels, and on GitLab a `/label` line in a comment or a description sets a
 label, so no label there is kube-agents' alone. Under `practice` the label is the only signal kube-agents grants:
 compare the pull requests that carry it with the ones your team merged. Under `on` your pipeline may
-merge a pull request that carries `kube-agents:auto-merge` or a green `kube-agents/auto-merge` commit status. kube-agents merges nothing in either
+merge a `max_risk` pull request whose head SHA carries a green `kube-agents/auto-merge` commit status, and a `no-pdb` pull request that carries `kube-agents:auto-merge`. kube-agents merges nothing in either
 mode.
 
 ## Unattended merge checks
