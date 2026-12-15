@@ -3397,11 +3397,16 @@ func minterHeldMessage(cmName string, held []string) string {
 // for MinterPolicyNearLimit and MinterPolicyOverLimit. ok is false where the
 // sync would not run, as minterHeldEntries' nil.
 func (r *PlatformAgentReconciler) minterPolicyPlanForStatus(ctx context.Context, agent *agentv1alpha1.PlatformAgent, managedReposStr, contextReposStr, projectReposStr string) (minterPolicyPlan, bool) {
-	minterCM := &corev1.ConfigMap{}
-	if err := r.Get(ctx, client.ObjectKey{Name: minterConfigMapName, Namespace: agent.Namespace}, minterCM); err != nil {
+	stored, ok, err := r.readMinterPolicyShards(ctx, agent.Namespace)
+	if err != nil || !ok {
 		return minterPolicyPlan{}, false
 	}
-	return planMinterPolicySync(logr.Discard(), agent, minterCM, managedReposStr, contextReposStr, projectReposStr)
+	readerProjects := minterReaderProjectsShards(r.readMinterDeployment(ctx, agent.Namespace))
+	plan, ok := planMinterPolicyShards(logr.Discard(), agent, stored, readerProjects, managedReposStr, contextReposStr, projectReposStr)
+	if !ok {
+		return minterPolicyPlan{}, false
+	}
+	return plan.summary(), true
 }
 
 // minterPolicyOverLimitMessage is the Degraded message for
@@ -3411,9 +3416,9 @@ func minterPolicyOverLimitMessage(plan minterPolicyPlan) string {
 	if plan.rewritesHeld {
 		held = "; the policies it holds keep their current content, since rewriting them from default.yaml would not fit either, and only removals are written"
 	}
-	return fmt.Sprintf("ConfigMap %s would hold %d bytes of data and %d bytes of annotations with a policy for each of the %d active GitHub repositories, past the API server's limits (%d and %d); "+
+	return fmt.Sprintf("ConfigMap %s would hold %d bytes of data and %d bytes of annotations with its share of the policies for the %d active GitHub repositories, past the API server's limits (%d and %d); "+
 		"%d of them have no minter policy and cannot be minted for until repositories are removed from the lists%s",
-		minterConfigMapName, plan.dataBytes, plan.annotationBytes, plan.repositories, corev1.MaxSecretSize, apivalidation.TotalAnnotationSizeLimitB, plan.withheld, held)
+		plan.configMapName(), plan.dataBytes, plan.annotationBytes, plan.repositories, corev1.MaxSecretSize, apivalidation.TotalAnnotationSizeLimitB, plan.withheld, held)
 }
 
 // minterPolicyNearLimitMessage is the MinterPolicyNearLimit condition's
@@ -3430,33 +3435,46 @@ func minterPolicyNearLimitMessage(plan minterPolicyPlan, ok bool) string {
 	}
 	return fmt.Sprintf("ConfigMap %s holds %d bytes of data (limit %d) and %d bytes of annotations (limit %d) for %d active GitHub repositories, past %d%% of a limit; "+
 		"past the limit, new repositories get no minter policy",
-		minterConfigMapName, plan.dataBytes, corev1.MaxSecretSize, plan.annotationBytes, apivalidation.TotalAnnotationSizeLimitB, plan.repositories, minterPolicyNearLimitPercent)
+		plan.configMapName(), plan.dataBytes, corev1.MaxSecretSize, plan.annotationBytes, apivalidation.TotalAnnotationSizeLimitB, plan.repositories, minterPolicyNearLimitPercent)
 }
 
 // minterPolicyNearLimitStatus is the MinterPolicyNearLimit message for this
 // pass, and whether the pass could tell. With a sync to plan it measures the
-// plan. With none (a git integration or repository list that cannot be read,
-// or no list at all) it measures the minter policy ConfigMap as it stands,
-// counting the policies the operator tracks in it, and an absent ConfigMap
-// holds nothing. Only a failed read of that ConfigMap leaves the condition as
-// it was.
+// ConfigMap that bounds what the minter serves (minterShardsPlan.summary). With none (a git integration or repository list
+// that cannot be read, or no list at all) it measures the policy ConfigMaps as
+// they stand, counting the policies the operator tracks in them, and an
+// absent shard 0 holds nothing. Only a failed read of one of them leaves the
+// condition as it was.
 func (r *PlatformAgentReconciler) minterPolicyNearLimitStatus(ctx context.Context, agent *agentv1alpha1.PlatformAgent, plan minterPolicyPlan, ok bool) (string, bool) {
 	if ok {
 		return minterPolicyNearLimitMessage(plan, true), true
 	}
-	cm := &corev1.ConfigMap{}
-	if err := r.Get(ctx, client.ObjectKey{Name: minterConfigMapName, Namespace: agent.Namespace}, cm); err != nil {
-		if errors.IsNotFound(err) {
-			return "", true
-		}
+	stored, found, err := r.readMinterPolicyShards(ctx, agent.Namespace)
+	if err != nil {
 		return "", false
 	}
-	current := minterPolicyPlan{
-		dataBytes:       minterConfigMapDataBytes(cm),
-		annotationBytes: minterConfigMapAnnotationBytes(cm),
-		repositories:    len(parseManagedKeysAnnotation(cm.Annotations[AnnotationManagedMinterKeys])),
+	if !found {
+		return "", true
 	}
-	return minterPolicyNearLimitMessage(current, true), true
+	// The bounding ConfigMap as it stands (minterShardsPlan.summary),
+	// counting every policy the operator tracks on any of them.
+	current := minterShardsPlan{readerProjects: minterReaderProjectsShards(r.readMinterDeployment(ctx, agent.Namespace))}
+	keys := map[string]struct{}{}
+	for n, cm := range stored {
+		if cm == nil {
+			continue
+		}
+		current.shards[n] = minterPolicyPlan{
+			dataBytes:       minterConfigMapDataBytes(cm),
+			annotationBytes: minterConfigMapAnnotationBytes(cm),
+			name:            cm.Name,
+		}
+		for key := range parseManagedKeysAnnotation(cm.Annotations[AnnotationManagedMinterKeys]) {
+			keys[key] = struct{}{}
+		}
+	}
+	current.repositories, current.served = len(keys), len(keys)
+	return minterPolicyNearLimitMessage(current.summary(), true), true
 }
 
 // minterPolicyNearLimitConditionCurrent reports whether the
@@ -3520,29 +3538,17 @@ func setMinterPolicyNearLimitCondition(agent *agentv1alpha1.PlatformAgent, msg s
 // (and default.yaml itself) are never claimed or pruned.
 func (r *PlatformAgentReconciler) syncGithubTokenMinterConfigMap(ctx context.Context, agent *agentv1alpha1.PlatformAgent, managedReposStr, contextReposStr, projectReposStr string) error {
 	logger := logf.FromContext(ctx)
-	minterCM := &corev1.ConfigMap{}
-	err := r.Get(ctx, client.ObjectKey{Name: minterConfigMapName, Namespace: agent.Namespace}, minterCM)
-	if err != nil {
-		if errors.IsNotFound(err) {
-			return nil
-		}
+	stored, ok, err := r.readMinterPolicyShards(ctx, agent.Namespace)
+	if err != nil || !ok {
 		return err
 	}
-	plan, ok := planMinterPolicySync(logger, agent, minterCM, managedReposStr, contextReposStr, projectReposStr)
+	readerProjects := minterReaderProjectsShards(r.readMinterDeployment(ctx, agent.Namespace))
+	plan, ok := planMinterPolicyShards(logger, agent, stored, readerProjects, managedReposStr, contextReposStr, projectReposStr)
 	if !ok {
 		return nil
 	}
-	if plan.withheld > 0 || plan.rewritesHeld {
-		logger.Info("withholding minter policy writes: the ConfigMap would pass the API server's size limits",
-			"configMap", minterConfigMapName, "dataBytes", plan.dataBytes, "annotationBytes", plan.annotationBytes,
-			"repositories", plan.repositories, "withheld", plan.withheld, "rewritesHeld", plan.rewritesHeld)
-	}
-	if !plan.updated {
-		return nil
-	}
-	minterCM.Data = plan.object.Data
-	minterCM.Annotations = plan.object.Annotations
-	return r.Update(ctx, minterCM)
+	logMinterShardsWithheld(ctx, plan)
+	return r.applyMinterPolicyShards(ctx, plan)
 }
 
 // minterPolicyPlan is what one minter policy sync writes, worked out without
@@ -3570,6 +3576,16 @@ type minterPolicyPlan struct {
 	// base template, would not fit: they keep their current content, and
 	// only prunes are written.
 	rewritesHeld bool
+	// name is the ConfigMap the sizes are for; empty means shard 0.
+	name string
+}
+
+// configMapName is the ConfigMap the plan's sizes are for.
+func (p minterPolicyPlan) configMapName() string {
+	if p.name == "" {
+		return minterConfigMapName
+	}
+	return p.name
 }
 
 // minterConfigMapDataBytes is the size the API server holds a ConfigMap's
@@ -3614,35 +3630,46 @@ func minterConfigMapFits(cm *corev1.ConfigMap) bool {
 // that does not fit (a base template grown past the limit), the held
 // policies keep their current content and only prunes are written.
 func planMinterPolicySync(logger logr.Logger, agent *agentv1alpha1.PlatformAgent, minterCM *corev1.ConfigMap, managedReposStr, contextReposStr, projectReposStr string) (minterPolicyPlan, bool) {
-	if minterCM.Data == nil {
+	tracked := false
+	if minterCM.Annotations != nil {
+		tracked = len(parseManagedKeysAnnotation(minterCM.Annotations[AnnotationManagedMinterKeys])) > 0
+	}
+	expected, unreadable, ok := minterExpectedPolicies(logger, agent, minterCM, tracked, managedReposStr, contextReposStr, projectReposStr)
+	if !ok {
 		return minterPolicyPlan{}, false
+	}
+	return planMinterPolicyObject(logger, minterCM, expected, unreadable), true
+}
+
+// minterExpectedPolicies is every active repository's policy key and the
+// content it must hold, rendered from shard 0's default.yaml, and the
+// repository entries that cannot be read (which hold every prune). ok is
+// false where the sync does not run: no base template, nothing listed and
+// nothing tracked on any shard (tracked), the organisation unresolved, or a
+// list that does not parse.
+func minterExpectedPolicies(logger logr.Logger, agent *agentv1alpha1.PlatformAgent, minterCM *corev1.ConfigMap, tracked bool, managedReposStr, contextReposStr, projectReposStr string) (map[string]string, []string, bool) {
+	if minterCM.Data == nil {
+		return nil, nil, false
 	}
 
 	baseTemplate, ok := minterCM.Data[minterBaseTemplateKey]
 	if !ok || strings.TrimSpace(baseTemplate) == "" {
-		return minterPolicyPlan{}, false
+		return nil, nil, false
 	}
 
 	managedReposStr = strings.TrimSpace(managedReposStr)
 	contextReposStr = strings.TrimSpace(contextReposStr)
 	projectReposStr = strings.TrimSpace(projectReposStr)
 
-	// Read operator-managed keys from annotation
-	existingAnn := ""
-	if minterCM.Annotations != nil {
-		existingAnn = minterCM.Annotations[AnnotationManagedMinterKeys]
-	}
-	operatorManagedKeys := parseManagedKeysAnnotation(existingAnn)
-
 	// If every list is empty and no keys are tracked as operator-managed, no-op to avoid touching unmanaged keys.
-	if managedReposStr == "" && contextReposStr == "" && projectReposStr == "" && len(operatorManagedKeys) == 0 {
-		return minterPolicyPlan{}, false
+	if managedReposStr == "" && contextReposStr == "" && projectReposStr == "" && !tracked {
+		return nil, nil, false
 	}
 
 	primaryOrg, skip := minterPrimaryOrg(agent)
 	if skip != "" {
 		logger.Info("skipping minter policy sync: " + skip)
-		return minterPolicyPlan{}, false
+		return nil, nil, false
 	}
 
 	// Every list is parsed before anything is computed from any: an
@@ -3653,17 +3680,17 @@ func planMinterPolicySync(logger logr.Logger, agent *agentv1alpha1.PlatformAgent
 	allBareRepos, unreadableManaged, err := minterBareRepos(logger, managedReposStr, primaryOrg, githubHost, gitopsStateManagedReposKey)
 	if err != nil {
 		logger.Error(err, "skipping minter policy sync due to unparseable repository list in ConfigMap", "list", gitopsStateManagedReposKey)
-		return minterPolicyPlan{}, false
+		return nil, nil, false
 	}
 	contextCandidates, unreadableContext, err := minterBareRepos(logger, contextReposStr, primaryOrg, githubHost, gitopsStateContextReposKey)
 	if err != nil {
 		logger.Error(err, "skipping minter policy sync due to unparseable repository list in ConfigMap", "list", gitopsStateContextReposKey)
-		return minterPolicyPlan{}, false
+		return nil, nil, false
 	}
 	projectCandidates, unreadableProject, err := minterBareRepos(logger, projectReposStr, primaryOrg, githubHost, gitopsStateProjectReposKey)
 	if err != nil {
 		logger.Error(err, "skipping minter policy sync due to unparseable repository list in ConfigMap", "list", gitopsStateProjectReposKey)
-		return minterPolicyPlan{}, false
+		return nil, nil, false
 	}
 	unreadable := slices.Concat(unreadableManaged, unreadableContext, unreadableProject)
 	// A project repository is never managed, whatever else lists it, in any
@@ -3700,6 +3727,14 @@ func planMinterPolicySync(logger logr.Logger, agent *agentv1alpha1.PlatformAgent
 		expected[bareRepo+minterPolicyKeySuffix] = readContent
 	}
 
+	return expected, unreadable, true
+}
+
+// planMinterPolicyObject plans one ConfigMap's policies: every expected key
+// where they all fit; the keys it holds already, rewritten, where they do not;
+// and, where even that does not fit, only prunes, each held key keeping its
+// bytes. It does not modify minterCM.
+func planMinterPolicyObject(logger logr.Logger, minterCM *corev1.ConfigMap, expected map[string]string, unreadable []string) minterPolicyPlan {
 	full := minterCM.DeepCopy()
 	fullUpdated := applyMinterPolicies(logger, full, expected, unreadable)
 	plan := minterPolicyPlan{
@@ -3709,7 +3744,7 @@ func planMinterPolicySync(logger logr.Logger, agent *agentv1alpha1.PlatformAgent
 	}
 	if minterConfigMapFits(full) {
 		plan.object, plan.updated = full, fullUpdated
-		return plan, true
+		return plan
 	}
 	held := make(map[string]string, len(expected))
 	for key, content := range expected {
@@ -3722,7 +3757,7 @@ func planMinterPolicySync(logger logr.Logger, agent *agentv1alpha1.PlatformAgent
 	reducedUpdated := applyMinterPolicies(logger, reduced, held, unreadable)
 	if minterConfigMapFits(reduced) {
 		plan.object, plan.updated = reduced, reducedUpdated
-		return plan, true
+		return plan
 	}
 	// Even the held policies, rewritten, do not fit (a base template grown
 	// past the limit). Prune all the same: every held key keeps the bytes it
@@ -3738,7 +3773,7 @@ func planMinterPolicySync(logger logr.Logger, agent *agentv1alpha1.PlatformAgent
 	if minterConfigMapFits(pruned) {
 		plan.object, plan.updated = pruned, prunedUpdated
 	}
-	return plan, true
+	return plan
 }
 
 // applyMinterPolicies writes expected (key to policy) into minterCM and
@@ -3748,6 +3783,10 @@ func planMinterPolicySync(logger logr.Logger, agent *agentv1alpha1.PlatformAgent
 func applyMinterPolicies(logger logr.Logger, minterCM *corev1.ConfigMap, expected map[string]string, unreadable []string) bool {
 	operatorManagedKeys := parseManagedKeysAnnotation(minterCM.Annotations[AnnotationManagedMinterKeys])
 	updated := false
+	if minterCM.Data == nil {
+		// A hashed shard the API server holds empty comes back with no data.
+		minterCM.Data = map[string]string{}
+	}
 
 	// Ensure every active repository has its policy entry. The operator claims and owns every
 	// <repo>.yaml key for an active repository: if unmanaged (!managed), it adopts the key and

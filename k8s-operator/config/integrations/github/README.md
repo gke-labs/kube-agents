@@ -9,6 +9,14 @@ This directory contains the configuration and deployment manifests for integrati
 
 These manifests mint on github.com only. For a GitHub Enterprise Server, use the chart, which sets the minter's API URL (`SOURCE_SYSTEM_API_BASE_URL`) and CA (`SSL_CERT_DIR`) from the GitHub forge: see [GitHub Enterprise Server in INSTALL.md](../../../../INSTALL.md#github-enterprise-server).
 
+## The policy ConfigMaps
+
+Minty reads its rules from nine ConfigMaps through one projected volume (`deployment.yaml.template`): `github-token-minter-config` (`configmap.yaml.template`) and `github-token-minter-config-1` to `-8` (`policy-shards.yaml`), which ship empty for the operator to fill. Re-applying these manifests keeps what the operator wrote. Going back to a release without the eight, delete them, so no policy copy outlives the operator that keeps it in step:
+
+```bash
+kubectl delete configmap -n kubeagents-system github-token-minter-config-{1..8}
+```
+
 ## How It All Works
 
 Minty acts as a secure broker between Google Cloud IAM (Workload Identity) and GitHub. When an agent requires access to a GitHub repository, the following flow occurs:

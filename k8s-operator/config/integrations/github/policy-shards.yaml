@@ -1,0 +1,60 @@
+# Hashed minter policy shards 1 to 8, empty: the operator fills them
+# (k8s-operator/internal/controller/platformagent_minter_shards.go). Rendered
+# with no data, as in the chart, so a re-apply keeps what the operator wrote.
+# Going back to a release without them, delete them by name.
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: github-token-minter-config-1
+  labels:
+    kubeagents.x-k8s.io/minter-policy-shard: "1"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: github-token-minter-config-2
+  labels:
+    kubeagents.x-k8s.io/minter-policy-shard: "2"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: github-token-minter-config-3
+  labels:
+    kubeagents.x-k8s.io/minter-policy-shard: "3"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: github-token-minter-config-4
+  labels:
+    kubeagents.x-k8s.io/minter-policy-shard: "4"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: github-token-minter-config-5
+  labels:
+    kubeagents.x-k8s.io/minter-policy-shard: "5"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: github-token-minter-config-6
+  labels:
+    kubeagents.x-k8s.io/minter-policy-shard: "6"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: github-token-minter-config-7
+  labels:
+    kubeagents.x-k8s.io/minter-policy-shard: "7"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: github-token-minter-config-8
+  labels:
+    kubeagents.x-k8s.io/minter-policy-shard: "8"

@@ -104,9 +104,36 @@ spec:
             - name: config-volume
               mountPath: /etc/minty/${GITHUB_ORG}
       volumes:
+        # The policies across nine ConfigMaps, as the chart lists them (charts/kube-agents/templates/github-minter.yaml).
         - name: config-volume
-          configMap:
-            name: github-token-minter-config
+          projected:
+            sources:
+              - configMap:
+                  name: github-token-minter-config
+              - configMap:
+                  name: github-token-minter-config-1
+                  optional: true
+              - configMap:
+                  name: github-token-minter-config-2
+                  optional: true
+              - configMap:
+                  name: github-token-minter-config-3
+                  optional: true
+              - configMap:
+                  name: github-token-minter-config-4
+                  optional: true
+              - configMap:
+                  name: github-token-minter-config-5
+                  optional: true
+              - configMap:
+                  name: github-token-minter-config-6
+                  optional: true
+              - configMap:
+                  name: github-token-minter-config-7
+                  optional: true
+              - configMap:
+                  name: github-token-minter-config-8
+                  optional: true
 ---
 apiVersion: v1
 kind: Service

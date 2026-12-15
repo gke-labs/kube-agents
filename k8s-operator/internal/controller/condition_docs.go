@@ -272,8 +272,8 @@ var platformAgentConditionDocs = []conditionDoc{
 	},
 	{
 		Type:    minterPolicyNearLimitConditionType,
-		Written: "Only while ConfigMap `github-token-minter-config`, with a token minter policy for every active same-organisation repository, is past 75% of an API server limit (1 MiB of data, 256 KiB of annotations), after a pass that reaches the ready status",
-		Meaning: "`status: True`, `Reason: ConfigMapSize`. The message gives both sizes, both limits and the repository count. Not `Degraded` while every repository still has its policy. It stays present past a limit, where `Degraded` reads `MinterPolicyOverLimit`. A refusal that returns before the status pass neither writes nor clears it. A pass that cannot plan the sync (the git integration or a repository list can't be read) measures the ConfigMap as it stands, and one that cannot read the ConfigMap leaves the condition as it was. Removing repositories from the lists clears it.",
+		Written: "Only while the policy ConfigMap that bounds what the token minter serves, with its share of the policies for every active same-organisation repository, is past 75% of an API server limit (1 MiB of data, 256 KiB of annotations), after a pass that reaches the ready status. That ConfigMap is `github-token-minter-config` while the minter reads it alone, and the fullest of `github-token-minter-config-1` to `-8` once the minter reads them all",
+		Meaning: "`status: True`, `Reason: ConfigMapSize`. The message names the ConfigMap and gives both sizes, both limits and the repository count. Not `Degraded` while every repository still has its policy. It stays present past a limit, where `Degraded` reads `MinterPolicyOverLimit`. A refusal that returns before the status pass neither writes nor clears it. A pass that cannot plan the sync (the git integration or a repository list can't be read) measures the ConfigMaps as they stand, and one that cannot read one of them leaves the condition as it was. Removing repositories from the lists clears it.",
 	},
 	{
 		Type:    credentialProxyExecReadyConditionType,
