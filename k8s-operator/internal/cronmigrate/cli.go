@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -49,7 +50,7 @@ func Main(ctx context.Context, args []string, w io.Writer) int {
 	dir := fl.String("profiles-dir", "", "the profiles directory, mounted read-only")
 	ns := fl.String("namespace", "", "the namespace to create schedules in")
 	profiles := fl.String("profiles", "", "comma-separated AgentProfiles a user schedule may name")
-	live := fl.Int("live-user-schedules", -1, "user schedules the install already has")
+	live := fl.Int("live-user-schedules", -1, "user schedules the install already has with a creator stamped (not migrated ones awaiting adoption, so a run again counts the same)")
 	tz := fl.String("default-timezone", "", "the agent's HERMES_TIMEZONE, if set")
 	if err := fl.Parse(args); err != nil {
 		return 2
@@ -92,13 +93,15 @@ func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creato
 	code := 0
 	created, existed, skipped := 0, 0, 0
 	for _, o := range Plan(files, in) {
-		where := o.Profile
+		// The profile and job id are the agent's to write: quoted, so a
+		// newline in one cannot forge a line of this log.
+		where := strconv.Quote(o.Profile)
 		if o.JobID != "" {
-			where += "/" + o.JobID
+			where += "/" + strconv.Quote(o.JobID)
 		}
 		if o.Schedule == nil {
 			skipped++
-			fmt.Fprintf(w, "skipped %s: %s\n", where, o.Skipped)
+			fmt.Fprintf(w, "skipped %s: %q\n", where, o.Skipped)
 			continue
 		}
 		switch err := cr.Create(ctx, o.Schedule); {
@@ -108,13 +111,20 @@ func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creato
 		case apierrors.IsAlreadyExists(err):
 			existed++
 			fmt.Fprintf(w, "exists %s from %s (left as it is)\n", o.Schedule.Name, where)
+			continue
+		case apierrors.IsInvalid(err):
+			// The API server refused the object itself: it would refuse it on
+			// every run, so it is a skip, not a failure to run again for.
+			skipped++
+			fmt.Fprintf(w, "skipped %s: %q\n", where, "the API server refused it: "+err.Error())
+			continue
 		default:
 			code = 1
 			fmt.Fprintf(w, "failed %s from %s: %v\n", o.Schedule.Name, where, err)
 			continue
 		}
 		for _, n := range o.Notes {
-			fmt.Fprintf(w, "  note %s: %s\n", o.Schedule.Name, n)
+			fmt.Fprintf(w, "  note %s: %q\n", o.Schedule.Name, n)
 		}
 	}
 	fmt.Fprintf(w, "cron-migrate: %d created, %d already there, %d skipped\n", created, existed, skipped)

@@ -21,10 +21,9 @@ import (
 	"github.com/gke-labs/kube-agents/k8s-operator/internal/controller"
 )
 
-// The embedded templates are the two shipped rosters, compared as
-// cron_job_template.py compares a job: id, stripped prompt and script, skills.
-func TestBuiltinTemplatesMatchTheShippedRosters(t *testing.T) {
-	var want []builtinJob
+// The embedded ids are the two shipped rosters' ids.
+func TestBuiltinIDsMatchTheShippedRosters(t *testing.T) {
+	var want []string
 	for _, p := range []string{"agents/platform/cron/jobs.json", "agents/chat/defaults/cron/jobs.json"} {
 		data, err := os.ReadFile(filepath.Join("..", "..", "..", p))
 		if err != nil {
@@ -32,40 +31,22 @@ func TestBuiltinTemplatesMatchTheShippedRosters(t *testing.T) {
 		}
 		var roster struct {
 			Jobs []struct {
-				ID     string   `json:"id"`
-				Prompt string   `json:"prompt"`
-				Skills []string `json:"skills"`
-				Skill  string   `json:"skill"`
-				Script string   `json:"script"`
+				ID string `json:"id"`
 			} `json:"jobs"`
 		}
 		if err := json.Unmarshal(data, &roster); err != nil {
 			t.Fatal(err)
 		}
 		for _, j := range roster.Jobs {
-			skills := j.Skills
-			if skills == nil && j.Skill != "" {
-				skills = []string{j.Skill}
-			}
-			if skills == nil {
-				skills = []string{}
-			}
-			want = append(want, builtinJob{Roster: p, ID: j.ID, Prompt: strings.TrimSpace(j.Prompt), Skills: skills, Script: strings.TrimSpace(j.Script)})
+			want = append(want, j.ID)
 		}
 	}
-	var got []builtinJob
-	if err := json.Unmarshal(builtinJobsJSON, &got); err != nil {
+	var got []string
+	if err := json.Unmarshal(builtinJobIDsJSON, &got); err != nil {
 		t.Fatal(err)
 	}
-	for i := range got {
-		if got[i].Skills == nil {
-			got[i].Skills = []string{}
-		}
-	}
-	if !slices.EqualFunc(got, want, func(a, b builtinJob) bool {
-		return a.Roster == b.Roster && a.ID == b.ID && a.Prompt == b.Prompt && a.Script == b.Script && slices.Equal(a.Skills, b.Skills)
-	}) {
-		t.Fatalf("builtin_jobs.json is out of step with the shipped rosters: regenerate it from agents/platform/cron/jobs.json and agents/chat/defaults/cron/jobs.json (%d entries, want %d)", len(got), len(want))
+	if !slices.Equal(got, want) {
+		t.Fatalf("builtin_job_ids.json is out of step with the shipped rosters: regenerate it from agents/platform/cron/jobs.json and agents/chat/defaults/cron/jobs.json\n got %v\nwant %v", got, want)
 	}
 }
 
@@ -137,25 +118,18 @@ func withField(job, key, value string) string {
 	return string(b)
 }
 
-func builtinEntry(t *testing.T) builtinJob {
+func aBuiltinID(t *testing.T) string {
 	t.Helper()
-	for _, js := range builtinJobs() {
-		for _, j := range js {
-			if j.Script == "" {
-				return j
-			}
-		}
+	var ids []string
+	if err := json.Unmarshal(builtinJobIDsJSON, &ids); err != nil || len(ids) == 0 {
+		t.Fatal("no built-in ids")
 	}
-	t.Fatal("no prompt built-in in the roster")
-	return builtinJob{}
+	return ids[0]
 }
 
 // Each job the import must not create is skipped with its reason.
 func TestJobsTheImportCannotCreateAreSkipped(t *testing.T) {
-	b := builtinEntry(t)
-	skills, _ := json.Marshal(b.Skills)
-	prompt, _ := json.Marshal(b.Prompt)
-	unchangedBuiltin := fmt.Sprintf(`{"id":%q,"schedule":{"kind":"cron","expr":"0 3 * * *"},"prompt":%s,"skills":%s,"enabled":true}`, b.ID, prompt, skills)
+	builtinByID := withField(userJob, "id", fmt.Sprintf("%q", aBuiltinID(t)))
 	long := strings.Repeat("x", promptMaxBytes+1)
 	var manySkills []string
 	for i := 0; i < skillsMax+1; i++ {
@@ -164,14 +138,16 @@ func TestJobsTheImportCannotCreateAreSkipped(t *testing.T) {
 	many, _ := json.Marshal(manySkills)
 	var bigSkills []string
 	for i := 0; i < skillsMax; i++ {
-		bigSkills = append(bigSkills, strings.Repeat("k", 2000))
+		bigSkills = append(bigSkills, fmt.Sprintf("%02d", i)+strings.Repeat("k", 2000))
 	}
 	big, _ := json.Marshal(bigSkills)
 	for name, tc := range map[string]struct {
 		job, profile, why string
 	}{
-		"unchanged built-in":   {unchangedBuiltin, "ops", "built-in"},
-		"retired built-in":     {withField(userJob, "id", `"blueprint-sync"`), "ops", "retired"},
+		"built-in id":          {builtinByID, "ops", "built-in"},
+		"retired built-in":     {withField(userJob, "id", `"blueprint-sync"`), "ops", "built-in"},
+		"duplicate skill":      {withField(userJob, "skills", `["x","y","x"]`), "ops", "twice"},
+		"never fires":          {withField(userJob, "schedule", `"0 0 30 2 *"`), "ops", "no date"},
 		"script":               {withField(userJob, "script", `"report.py"`), "ops", "script"},
 		"no agent":             {withField(userJob, "no_agent", `true`), "ops", "script"},
 		"one-shot that ran":    {withField(userJob, "state", `"completed"`), "ops", "already ran"},
@@ -200,22 +176,6 @@ func TestJobsTheImportCannotCreateAreSkipped(t *testing.T) {
 				t.Errorf("outcome = %+v, want skipped for %q", o, tc.why)
 			}
 		})
-	}
-}
-
-// An id alone proves nothing: a built-in the person edited is their job.
-func TestAnEditedBuiltinIsImported(t *testing.T) {
-	b := builtinEntry(t)
-	edited := fmt.Sprintf(`{"id":%q,"schedule":{"kind":"cron","expr":"0 3 * * *"},"prompt":"My own version.","enabled":true}`, b.ID)
-	o := onlyOutcome(t, []File{{Profile: "ops", Data: jobsFileOf(edited)}}, inputs(0))
-	if o.Schedule == nil || o.Schedule.Annotations[JobIDAnnotation] != b.ID {
-		t.Fatalf("an edited built-in was not imported: %+v", o)
-	}
-	// The same prompt and script with other skills is an edit too.
-	prompt, _ := json.Marshal(b.Prompt)
-	reskilled := fmt.Sprintf(`{"id":%q,"schedule":{"kind":"cron","expr":"0 3 * * *"},"prompt":%s,"skills":["my-own-skill"],"enabled":true}`, b.ID, prompt)
-	if o := onlyOutcome(t, []File{{Profile: "ops", Data: jobsFileOf(reskilled)}}, inputs(0)); o.Schedule == nil {
-		t.Fatalf("a built-in with other skills was not imported: %s", o.Skipped)
 	}
 }
 
@@ -335,13 +295,17 @@ func TestLongProfileNamesStayValidNames(t *testing.T) {
 // fakeCreator remembers what it created, answers AlreadyExists for a name it
 // has, and fails a name it is told to.
 type fakeCreator struct {
-	made map[string]bool
-	fail string
+	made    map[string]bool
+	fail    string
+	invalid string
 }
 
 func (f *fakeCreator) Create(_ context.Context, s *agentv1alpha1.AgentSchedule) error {
 	if s.Name == f.fail {
 		return errors.New("the API server is unavailable")
+	}
+	if s.Name == f.invalid {
+		return apierrors.NewInvalid(schema.GroupKind{Group: "kubeagents.x-k8s.io", Kind: "AgentSchedule"}, s.Name, nil)
 	}
 	if f.made[s.Name] {
 		return apierrors.NewAlreadyExists(schema.GroupResource{Group: "kubeagents.x-k8s.io", Resource: "agentschedules"}, s.Name)
@@ -450,32 +414,32 @@ func TestReadingTheVolumeStaysInsideItAndBounded(t *testing.T) {
 	}
 }
 
-// A built-in whose prompt holds the SOP pins is unchanged when the volume's
-// copy holds the numbers the image build filled in, and edited when anything
-// else stands there.
-func TestABuiltinWithFilledSOPPinsIsStillABuiltin(t *testing.T) {
-	var pinned builtinJob
-	for _, js := range builtinJobs() {
-		for _, j := range js {
-			if strings.Contains(j.Prompt, "{sop-line-count}") {
-				pinned = j
-			}
+// An object the API server refuses would be refused on every run: it is a
+// skip, so the import still finishes rather than failing forever.
+func TestAnObjectTheAPIServerRefusesIsSkippedNotRetried(t *testing.T) {
+	dir := t.TempDir()
+	writeProfile(t, dir, "ops", string(jobsFileOf(userJob, withField(userJob, "id", `"second"`))))
+	cr := &fakeCreator{made: map[string]bool{}, invalid: scheduleName("ops", "nightly-drift")}
+	var out bytes.Buffer
+	if code := Run(context.Background(), dir, inputs(0), "", cr, &out); code != 0 || len(cr.made) != 1 || !strings.Contains(out.String(), "1 created, 0 already there, 1 skipped") {
+		t.Fatalf("code %d, made %v:\n%s", code, cr.made, out.String())
+	}
+}
+
+// A job id is the agent's to write: a newline in it cannot forge a line of
+// the Job's log, which is how an operator audits what was imported.
+func TestAgentWrittenNamesCannotForgeLogLines(t *testing.T) {
+	dir := t.TempDir()
+	forged := "x\ncreated user-forged from \"ops\"/\"y\" (suspended, needs adoption)"
+	id, _ := json.Marshal(forged)
+	writeProfile(t, dir, "ops", string(jobsFileOf(withField(userJob, "id", string(id)), withField(withField(userJob, "id", `"z\nfake"`), "script", `"s.py"`))))
+	// A profile directory name can hold a newline too.
+	writeProfile(t, dir, "p\ncreated user-from-dir", string(jobsFileOf(userJob)))
+	var out bytes.Buffer
+	Run(context.Background(), dir, inputs(0), "", &fakeCreator{made: map[string]bool{}}, &out)
+	for _, line := range strings.Split(out.String(), "\n") {
+		if strings.HasPrefix(line, "created user-forged") || strings.HasPrefix(line, "fake") || strings.HasPrefix(line, "created user-from-dir") {
+			t.Fatalf("a forged log line:\n%s", out.String())
 		}
-	}
-	if pinned.ID == "" {
-		t.Skip("no roster prompt holds SOP pins")
-	}
-	job := func(prompt string) string {
-		p, _ := json.Marshal(prompt)
-		sk, _ := json.Marshal(pinned.Skills)
-		return fmt.Sprintf(`{"id":%q,"schedule":{"kind":"cron","expr":"0 3 * * *"},"prompt":%s,"skills":%s}`, pinned.ID, p, sk)
-	}
-	filled := strings.ReplaceAll(strings.ReplaceAll(pinned.Prompt, "{sop-line-count}", "412"), "{section-line-range}", "120-188")
-	if o := onlyOutcome(t, []File{{Profile: "ops", Data: jobsFileOf(job(filled))}}, inputs(0)); o.Schedule != nil {
-		t.Errorf("the image's filled copy of %s was imported as a person's job", pinned.ID)
-	}
-	edited := strings.ReplaceAll(strings.ReplaceAll(pinned.Prompt, "{sop-line-count}", "all"), "{section-line-range}", "120-188")
-	if o := onlyOutcome(t, []File{{Profile: "ops", Data: jobsFileOf(job(edited))}}, inputs(0)); o.Schedule == nil {
-		t.Errorf("a pin filled with words is not an edit: %s", o.Skipped)
 	}
 }

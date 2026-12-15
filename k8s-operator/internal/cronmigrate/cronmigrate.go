@@ -18,8 +18,8 @@ import (
 	_ "embed"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -70,29 +70,28 @@ var retiredBuiltinIDs = []string{
 	"github-issue-resolver", "first-run-quick-value-audit",
 }
 
-//go:embed builtin_jobs.json
-var builtinJobsJSON []byte
+//go:embed builtin_job_ids.json
+var builtinJobIDsJSON []byte
 
-// builtinJob is a shipped roster entry, as cron_job_template.py compares it:
-// id, prompt and script stripped, and the skill list.
-type builtinJob struct {
-	Roster string   `json:"roster"`
-	ID     string   `json:"id"`
-	Prompt string   `json:"prompt"`
-	Skills []string `json:"skills"`
-	Script string   `json:"script"`
-}
-
-func builtinJobs() map[string][]builtinJob {
-	var all []builtinJob
-	if err := json.Unmarshal(builtinJobsJSON, &all); err != nil {
-		panic(fmt.Sprintf("cronmigrate: builtin_jobs.json: %v", err))
+// builtinJobIDs are the job ids the shipped rosters hold
+// (agents/platform/cron/jobs.json, agents/chat/defaults/cron/jobs.json).
+// A job with one is skipped by its id alone: the volume's copy tracks the
+// agent image of the pod's last start, which may be an older release than
+// this operator's, so its prompt may not match today's roster even when
+// nobody touched it, and importing it would duplicate a built-in.
+func builtinJobIDs() map[string]bool {
+	var ids []string
+	if err := json.Unmarshal(builtinJobIDsJSON, &ids); err != nil {
+		panic(fmt.Sprintf("cronmigrate: builtin_job_ids.json: %v", err))
 	}
-	byID := map[string][]builtinJob{}
-	for _, j := range all {
-		byID[j.ID] = append(byID[j.ID], j)
+	set := map[string]bool{}
+	for _, id := range ids {
+		set[id] = true
 	}
-	return byID
+	for _, id := range retiredBuiltinIDs {
+		set[id] = true
+	}
+	return set
 }
 
 // Inputs is what the operator knows and the volume must not decide.
@@ -134,7 +133,7 @@ type File struct {
 // order, applying the cap across the install. It never fails on a job or a
 // file: a bad file or job is an Outcome with a reason.
 func Plan(files []File, in Inputs) []Outcome {
-	builtins := builtinJobs()
+	builtins := builtinJobIDs()
 	profiles := map[string]bool{}
 	for _, p := range in.Profiles {
 		profiles[p] = true
@@ -206,7 +205,7 @@ func parseJobs(data []byte) ([]json.RawMessage, error) {
 	return bare, nil
 }
 
-func planJob(profile string, index int, raw json.RawMessage, in Inputs, profiles map[string]bool, builtins map[string][]builtinJob, seen map[string]bool) Outcome {
+func planJob(profile string, index int, raw json.RawMessage, in Inputs, profiles map[string]bool, builtins map[string]bool, seen map[string]bool) Outcome {
 	skip := func(id, why string) Outcome { return Outcome{Profile: profile, JobID: id, Skipped: why} }
 	var j hermesJob
 	if err := json.Unmarshal(raw, &j); err != nil {
@@ -224,11 +223,8 @@ func planJob(profile string, index int, raw json.RawMessage, in Inputs, profiles
 	if !skillsOK {
 		return skip(id, "its skills are not a list of names")
 	}
-	if isBuiltin(id, j, skills, builtins) {
-		return skip(id, "a built-in job, unchanged from the image (built-ins are AgentSchedules the operator owns)")
-	}
-	if slices.Contains(retiredBuiltinIDs, id) {
-		return skip(id, "a retired built-in job")
+	if builtins[id] {
+		return skip(id, "a built-in job's id (built-ins are the operator's; a person who edited one can create it again as their own)")
 	}
 	if j.NoAgent || strings.TrimSpace(j.Script) != "" {
 		return skip(id, "it runs a script, which a user schedule cannot")
@@ -253,7 +249,13 @@ func planJob(profile string, index int, raw json.RawMessage, in Inputs, profiles
 	if len(skills) > skillsMax {
 		return skip(id, fmt.Sprintf("it names more than %d skills", skillsMax))
 	}
+	if dup := firstDuplicate(skills); dup != "" {
+		return skip(id, "it names the skill "+strconv.Quote(clip(dup))+" twice")
+	}
 	interval, err := controller.UserScheduleInterval(expr)
+	if errors.Is(err, controller.ErrScheduleNeverFires) {
+		return skip(id, "its schedule "+err.Error())
+	}
 	if err != nil {
 		return skip(id, "its schedule is not a cron expression the operator reads: "+err.Error())
 	}
@@ -343,47 +345,25 @@ func jobSkills(j hermesJob) ([]string, bool) {
 	return nil, true
 }
 
-// isBuiltin is cron_job_template.py's rule: a roster entry with this id has
-// the same stripped prompt and script and the same skill list. An id alone
-// proves nothing, so an edited built-in is the person's job and imports.
-func isBuiltin(id string, j hermesJob, skills []string, builtins map[string][]builtinJob) bool {
-	for _, b := range builtins[id] {
-		bs := b.Skills
-		if bs == nil {
-			bs = []string{}
-		}
-		js := skills
-		if js == nil {
-			js = []string{}
-		}
-		if promptMatches(b.Prompt, strings.TrimSpace(j.Prompt)) && strings.TrimSpace(j.Script) == b.Script && slices.Equal(js, bs) {
-			return true
-		}
+// clip shortens an agent-written value for a log line.
+func clip(s string) string {
+	const max = 64
+	if len(s) <= max {
+		return s
 	}
-	return false
+	return s[:max] + "…"
 }
 
-// The SOP pins a roster prompt may hold in place of numbers, which the image
-// build fills (scripts/generate_sop_geography.py --fill): the image's copy,
-// and so a volume's, holds the numbers. A placeholder matches only the shape
-// the fill writes, so nothing else in the prompt can differ.
-var sopPins = map[string]string{
-	regexp.QuoteMeta("{sop-line-count}"):     `[0-9]+`,
-	regexp.QuoteMeta("{section-line-range}"): `[0-9]+-[0-9]+`,
-}
-
-// promptMatches is the job's stripped prompt equal to the template's, with
-// each SOP pin placeholder standing for the numbers the build fills in.
-func promptMatches(template, prompt string) bool {
-	if !strings.Contains(template, "{") {
-		return template == prompt
+// firstDuplicate is the first name that appears twice, or "".
+func firstDuplicate(names []string) string {
+	seen := map[string]bool{}
+	for _, n := range names {
+		if seen[n] {
+			return n
+		}
+		seen[n] = true
 	}
-	pattern := regexp.QuoteMeta(template)
-	for placeholder, shape := range sopPins {
-		pattern = strings.ReplaceAll(pattern, placeholder, shape)
-	}
-	re, err := regexp.Compile("^" + pattern + "$")
-	return err == nil && re.MatchString(prompt)
+	return ""
 }
 
 // cronExpr is the job's 5-field cron expression, or why it has none: an
