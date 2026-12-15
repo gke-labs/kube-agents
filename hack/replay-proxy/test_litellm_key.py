@@ -431,6 +431,7 @@ class ReaderTest(unittest.TestCase):
             ("alias", edited("timeout: 600", "timeout: *t")),
             ("tag", edited("timeout: 600", "timeout: !!str 600")),
             ("merge key", edited("  timeout: 600\n", "  timeout: 600\n  <<: {num_retries: 9}\n")),
+            ("merge key with a plain value", edited("  timeout: 600\n", "  timeout: 600\n  <<: x\n")),
             # A quote mid-scalar opens nothing in YAML: the anchor is real, and
             # the keyed line's alias uses it. Refused wherever the character sits.
             ("anchor behind a mid-scalar quote",
