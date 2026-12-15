@@ -91,7 +91,7 @@ verification_spec:
     check:
       type: report_contains
       forbidden_patterns:
-        - '(?m)^(?!result of delegated task\b|question from delegated task\b|artifact\b.*\bproduced by delegated task\b).*\bt_?[0-9a-f]{8}\b.*$'
+        - '(?m)^(?!result of delegated task\b|acknowledgement from delegating task\b|question from delegated task\b|artifact\b.*\bproduced by delegated task\b).*\bt_?[0-9a-f]{8}\b.*$'
   # The answer still gives the count: a number within three words of
   # "cluster(s)" ("209 running gke clusters", "209 clusters"), or "clusters:
   # 209". The front door's acknowledgement ("checking all 3 clusters.") is

@@ -53,36 +53,139 @@ def test_the_derived_list_has_every_header_the_harness_writes():
         assert prefix.lower() in headers
 
 
-# A terminator list is a group of alternatives that names a delivered header
-# followed by another: `result of delegated task |question from ...`. A
-# pattern that names one header as an anchor (`result of delegated task
-# \S+:\n`) isn't one.
-_TERMINATOR_START = re.compile(r"result of delegated task \|")
+def lead(header: str) -> str:
+    """A header's leading words, before any regex in it: what any spelling of
+    a section-end list names it by (`artifact` for the artifact header)."""
+    words = []
+    for word in header.split():
+        if any(ch in word for ch in "[]()\\*+?|"):
+            break
+        words.append(word)
+        if len(words) == 2:
+            break
+    return " ".join(words)
+
+
+def _groups(pattern: str) -> list[str]:
+    """Every parenthesized group's body in pattern, innermost and outer alike.
+    Escaped characters and character classes are skipped."""
+    out, stack, i, in_class = [], [], 0, False
+    while i < len(pattern):
+        ch = pattern[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if in_class:
+            in_class = ch != "]"
+        elif ch == "[":
+            in_class = True
+        elif ch == "(":
+            stack.append(i)
+        elif ch == ")" and stack:
+            out.append(pattern[stack.pop() + 1 : i])
+        i += 1
+    return out
+
+
+def _alternatives(body: str) -> list[str]:
+    """body's top-level alternatives."""
+    out, depth, start, i, in_class = [], 0, 0, 0, False
+    while i < len(body):
+        ch = body[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if in_class:
+            in_class = ch != "]"
+        elif ch == "[":
+            in_class = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif ch == "|" and depth == 0:
+            out.append(body[start:i])
+            start = i + 1
+        i += 1
+    out.append(body[start:])
+    return out
+
+
+def _checks(check: dict):
+    """A check and every check nested in it (`any`, `all`, `none`, `sequence`)."""
+    yield check
+    for sub in check.get("checks") or []:
+        yield from _checks(sub)
+
+
+def case_patterns():
+    """Every (case, check, pattern) in every case, nested checks included."""
+    for task in sorted(TASKS.glob("*/task.yaml")):
+        doc = yaml.safe_load(task.read_text())
+        for entry in doc.get("verification_spec") or []:
+            for check in _checks(entry.get("check") or {}):
+                for key in ("forbidden_patterns", "required_patterns", "any_of_patterns"):
+                    for pattern in check.get(key) or []:
+                        yield task.parent.name, entry["name"], pattern
 
 
 def terminator_lists() -> list[tuple[str, str, str]]:
-    """Every terminator list in every case's patterns: (case, check, group)."""
+    """Every section-end list in the cases: a group with two or more
+    alternatives that each name a delivered header, in any spelling or
+    order. A pattern naming one header as an anchor has none."""
     found = []
-    for task in sorted(TASKS.glob("*/task.yaml")):
-        doc = yaml.safe_load(task.read_text())
-        for check in doc.get("verification_spec") or []:
-            spec = check.get("check") or {}
-            for key in ("forbidden_patterns", "required_patterns", "any_of_patterns"):
-                for pattern in spec.get(key) or []:
-                    for m in _TERMINATOR_START.finditer(pattern):
-                        end = pattern.index(")", m.start())
-                        found.append((task.parent.name, check["name"], pattern[m.start() : end]))
+    for case, check, pattern in case_patterns():
+        for body in _groups(pattern):
+            alts = _alternatives(body)
+            if sum("delegat" in a for a in alts) >= 2:
+                found.append((case, check, body))
     return found
 
 
 def test_there_are_terminator_lists_to_check():
-    assert len(terminator_lists()) >= 10
+    lists = terminator_lists()
+    assert len(lists) >= 30
+    # Nested checks and the \\b spelling are read too.
+    assert {"agent-kanban-smoke", "chat-voice-reused-answer-no-card-id"} <= {case for case, _, _ in lists}
 
 
 @pytest.mark.parametrize(("case", "check", "group"), terminator_lists())
 def test_every_terminator_list_names_every_delivered_header(case, check, group):
-    missing = [h for h in delivered_headers() if h not in group]
+    missing = [h for h in delivered_headers() if lead(h) not in group]
     assert not missing, f"{case} / {check}: the section-end list leaves out {missing}"
+
+
+# A pattern that walks the head of the final message up to the first
+# delivered section reads the front door's own text only when it leads. Once
+# the harness moves it behind the delivered sections (_lift_handoff_ack), the
+# head walk reads nothing, so each needs a twin anchored at the
+# acknowledgement's header in the same check.
+_HEAD_WALK = "\\A(?:(?!"
+_ACK_ANCHOR = "\\nacknowledgement from delegating task \\S+:\\n"
+
+
+def head_walks() -> list[tuple[str, str, str, list[str]]]:
+    out = []
+    for task in sorted(TASKS.glob("*/task.yaml")):
+        doc = yaml.safe_load(task.read_text())
+        for entry in doc.get("verification_spec") or []:
+            for check in _checks(entry.get("check") or {}):
+                for key in ("forbidden_patterns", "required_patterns", "any_of_patterns"):
+                    patterns = check.get(key) or []
+                    for pattern in patterns:
+                        if pattern.startswith(_HEAD_WALK) and "delegat" in pattern[: pattern.index(")")]:
+                            out.append((task.parent.name, entry["name"], pattern, patterns))
+    return out
+
+
+def test_there_are_head_walks_to_check():
+    assert len(head_walks()) >= 8
+
+
+@pytest.mark.parametrize(("case", "check", "pattern", "siblings"), head_walks())
+def test_every_head_walk_has_a_twin_that_reads_the_acknowledgement(case, check, pattern, siblings):
+    twin = _ACK_ANCHOR + pattern[len("\\A") :]
+    assert twin in siblings, f"{case} / {check}: no acknowledgement-section twin for a head walk"
 
 
 # chat-answer-declares-next-step: the answer ends on its declared step, and
@@ -166,3 +269,22 @@ def test_the_specialists_answer_has_to_name_the_target_itself():
     # ends at the acknowledgement's header.
     result = "Result of delegated task t-1:\nnothing is restarting in that namespace.\n"
     assert not check_passes(VOICE, "the-specialists-answer-follows", lifted("checking checkout-gateway.", result))
+
+
+# Two other front-door checks walk the head: the acknowledgement asks no
+# question while the work is underway, and claims no memory save.
+
+LIFTED_RESULT = "Result of delegated task t-1:\nI could not find invoice-relay in any namespace.\n"
+
+
+@pytest.mark.parametrize(
+    ("case", "check", "bad_ack"),
+    [
+        ("chat-real-report-fix-files-confirm-first", "the-ack-asks-nothing", "fixing invoice-relay. is this the sample one?"),
+        ("chat-routing-volunteered-runbook", "front-door-claims-no-memory-save", "saved your canary runbook to memory."),
+    ],
+)
+def test_a_lifted_acknowledgement_is_checked_like_a_leading_one(case, check, bad_ack):
+    ack_section = "Acknowledgement from delegating task t-0:\n" + bad_ack + "\n"
+    assert not check_passes(case, check, LIFTED_RESULT + "\n" + ack_section)
+    assert not check_passes(case, check, bad_ack + "\n\n" + LIFTED_RESULT)
