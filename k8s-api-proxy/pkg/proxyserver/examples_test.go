@@ -145,6 +145,9 @@ type exampleVolume struct {
 					Path string `json:"path"`
 				} `json:"items"`
 			} `json:"configMap"`
+			ClusterTrustBundle *struct {
+				Path string `json:"path"`
+			} `json:"clusterTrustBundle"`
 		} `json:"sources"`
 	} `json:"projected"`
 }
@@ -163,6 +166,9 @@ func (v exampleVolume) files() []string {
 			for _, item := range configMap.Items {
 				files = append(files, item.Path)
 			}
+		}
+		if bundle := source.ClusterTrustBundle; bundle != nil {
+			files = append(files, bundle.Path)
 		}
 	}
 	return slices.DeleteFunc(files, func(file string) bool { return file == "" })

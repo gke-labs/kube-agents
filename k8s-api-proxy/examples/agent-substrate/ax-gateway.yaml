@@ -1,0 +1,20 @@
+# For AX: a Gateway whose one rule is the Substrate rule in egress-policy-rules.yaml.
+# AX's manifest guide says each entry of `spec.egress` is a Substrate EgressRule and
+# that a header can take `actorJwt`; the fields under `actorJwt` are the ones
+# Substrate's guide gives. A task binds it with `spec.gateway: {name: k8s-api-proxy-gw}`.
+apiVersion: ax.io/v1alpha1
+kind: Gateway
+metadata:
+  name: k8s-api-proxy-gw
+  atespace: default
+spec:
+  egress:
+    - https:
+        hostnames: ["k8s-api-proxy.actor-proxy.svc.cluster.local"]
+        effects:
+          replaceHeaders:
+            - header: Authorization
+              prefix: "Bearer "
+              actorJwt:
+                audiences: ["k8s-api-proxy.actor-proxy.svc.cluster.local"]
+                expirationSeconds: 900

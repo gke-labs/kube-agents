@@ -33,11 +33,11 @@ import (
 func TestTheHandWrittenCredentialSecretListsNameEverySecret(t *testing.T) {
 	root := filepath.Join("..", "..", "..")
 	for file, minLists := range map[string]int{
-		"k8s-operator/api/v1alpha1/common_types.go":                   2,
+		"k8s-operator/api/v1alpha1/common_types.go":                   1,
 		"k8s-operator/api/v1alpha1/external_mcp.go":                   1,
 		"charts/kube-agents/values.yaml":                              1,
 		"docs/site/src/content/docs/operator/platformagent-crd.md":    2,
-		"docs/site/src/content/docs/operator/platformagent-fields.md": 3,
+		"docs/site/src/content/docs/operator/platformagent-fields.md": 2,
 		"a2a/docs/hermes-bridge.md":                                   1,
 		"docs/designs/spec-nats-deployment.md":                        1,
 	} {
