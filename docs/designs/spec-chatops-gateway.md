@@ -721,7 +721,7 @@ replay.
 
 **A fan-out's wake.** A batch of two or more wakes the session once, when the last of its children
 has ended, with every child's outcome. Each child's end is kept on its own history entry as it
-arrives (`BatchEnd`): its result, its reason, or its question, scrubbed with `answerscrub.ScrubInline`
+arrives (`BatchEnd`): its result, its reason, or its question, scrubbed with the gateway's scrub (the executors' two steps, `gatewayScrub`)
 (#9807) and then cut to its share of the wake; the wake scrubs each entry again, for one an older
 gateway recorded.
 That text is content under the content rule, and the session record outlives the stream copy it was
@@ -994,7 +994,7 @@ keeps listing such scripts and the dispatcher's refusal names Job mode when it c
 as to a model child, and it mints the script into that child's grant and authority block alone. A scriptsOnly profile
 takes a script child and refuses a model child. A child's
 end reaches a profile parent as a `childResult` message on the parent's `.in` (its text scrubbed with
-`answerscrub.ScrubInline` before its cut, #9807), and a refusal as a
+the gateway's scrub, `gatewayScrub`, before its cut, #9807), and a refusal as a
 `delegationRefused` one (#4860), which the parent reads while it waits open. Every request the gateway handles
 for a profile task uses one of its delegation rounds, minted or refused, except a busy refusal: with rounds left, a
 request before the current round settles is refused (`delegation.busy`) with `busy: true` and uses no round. A request once the task has used
@@ -1277,7 +1277,7 @@ the stream is the record. Task-stream retention bounds how far
 back rehydration reaches (72h placeholder in the payload spec). I think that's a
 feature: a three-day-silent thread restarting with fresh context is better than a bot
 that suddenly remembers June. If review disagrees, the fix is a compacted transcript
-topic, not longer task retention. A child's answer and failure reason in the primer are scrubbed with `answerscrub.ScrubInline` before
+topic, not longer task retention. A child's answer and failure reason in the primer are scrubbed with the gateway's scrub (`gatewayScrub`) before
 their cuts (#9807), as a wake's are.
 
 **Sweep**, as in the demo: a pod in a terminal phase whose task never emitted a final
