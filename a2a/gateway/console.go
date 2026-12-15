@@ -12,10 +12,12 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/nats-io/nats.go"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/identitytoken"
 )
 
 // The console backend: the web console's chat door, over core NATS.
@@ -181,7 +183,20 @@ type ConsoleInFrame struct {
 	// running is steered into it and carries no replyTo; the report is
 	// attached on an opening turn only.
 	ReplyTo string `json:"replyTo,omitempty"`
+	// Token is the ingress gateway's login token the web console read for
+	// the person typing (#9208). With A2A_CONSOLE_IDENTITY_TOKEN set the
+	// gateway verifies it and attributes the turn to that person; a token
+	// it refuses drops the frame with a notice. Without the setting it is
+	// ignored. Never logged.
+	Token string `json:"token,omitempty"`
 }
+
+// consolePersonPrefix marks a console AuthorID that names a verified person,
+// apart from the shared consoleAuthor.
+const consolePersonPrefix = "console-person:"
+
+// consoleIdentityTimeout bounds one token check, a key fetch included.
+const consoleIdentityTimeout = 15 * time.Second
 
 // ConsoleOutFrame is what the gateway publishes back. Edit true means
 // MessageID names a frame already shown and Text replaces it.
@@ -193,7 +208,8 @@ type ConsoleInFrame struct {
 // the profile's submission. A top-level task's line also names the inbound
 // frame whose turn started it (InReplyTo); a delegated child's line doesn't,
 // so a line with TaskID and no InReplyTo is a child's (#9238), and is never
-// the turn's own task. Every other field is absent on a notice.
+// the turn's own task. A child's line names the task that delegated it
+// instead (ParentTaskID, #9395). Every other field is absent on a notice.
 type ConsoleOutFrame struct {
 	MessageID string        `json:"messageId"`
 	Text      string        `json:"text"`
@@ -223,6 +239,11 @@ type ConsoleOutFrame struct {
 	// its own turn's task. Absent on every other frame, a delegated child's
 	// line included.
 	InReplyTo string `json:"inReplyTo,omitempty"`
+	// ParentTaskID, on a delegated profile child's status line, is the task
+	// that delegated it, so a client can tie the child to the turn whose tree
+	// it is in (#9395). Absent on every other frame, a top-level line
+	// included; an older client ignores it.
+	ParentTaskID string `json:"parentTaskId,omitempty"`
 }
 
 // ConsoleTerminal is one task's end as a console conversation is told it.
@@ -334,6 +355,14 @@ type ConsoleAdapter struct {
 	// repeat across gateway restarts, where a page still holding c-1 from
 	// the last boot would otherwise take a new c-1's edits as its own.
 	bootID string
+	// identity checks the login token a frame carries; nil checks none.
+	identity *identitytoken.Verifier
+}
+
+// SetIdentityVerifier makes the adapter check each frame's login token
+// (#9208). Called before Run.
+func (a *ConsoleAdapter) SetIdentityVerifier(v *identitytoken.Verifier) {
+	a.identity = v
 }
 
 // consolePublishViolationRe pulls the subject out of nats-server's
@@ -580,6 +609,23 @@ func (a *ConsoleAdapter) inbound(m *nats.Msg) (InboundMessage, string, bool) {
 		AuthorID: consoleAuthor, MessageID: f.MessageID,
 		Profile: f.Addressee, Parameters: f.Parameters, ReplyTo: f.ReplyTo,
 	}
+	// A login token, checked when the gateway checks them: a verified one
+	// makes the turn that person's (and lets it own the conversation,
+	// Gateway.consoleOwnerCheck); a refused one drops the frame, said so,
+	// rather than sending it as the shared console principal.
+	if f.Token != "" && a.identity != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), consoleIdentityTimeout)
+		subject, err := a.identity.Verify(ctx, f.Token)
+		cancel()
+		if err != nil || subject == "" {
+			a.log.Warn("console frame dropped", "reason", "login token", "conversation", conversation, "messageId", f.MessageID, "err", err)
+			// msg, not an empty message: Run posts the notice to
+			// msg.Conversation, as the oversize refusal below does.
+			return msg, "⚠️ your login could not be checked, so this message was not sent; reload the page to sign in again", false
+		}
+		msg.ConsolePerson = subject
+		msg.AuthorID = consolePersonPrefix + subject
+	}
 	if parts[3] == consoleConfirmSuffix {
 		msg.Intent = IntentConfirm
 	}
@@ -706,15 +752,16 @@ func (a *ConsoleAdapter) Edit(conversation, messageID, text string) error {
 
 // PostMessage and EditMessage publish text only: a chat message falls back
 // to its text (ErrTextOnly). A profile task's status line also names its
-// task and profile (addressee, taskId) and the inbound frame it answers
-// (inReplyTo), the one notice that does: a console client sees no profile
-// submission to learn the task from.
+// task and profile (addressee, taskId), and the inbound frame it answers
+// (inReplyTo) or, for a delegated child, the task that delegated it
+// (parentTaskId): the one notice that does. A console client sees no
+// profile submission to learn the task from.
 func (a *ConsoleAdapter) PostMessage(conversation string, m OutMessage) (string, error) {
 	if m.Chat != nil || m.Stop == "" || m.Profile == "" {
 		return postTextOnly(a.Post, conversation, m)
 	}
 	id := a.mintID()
-	if err := a.publishFrame(conversation, ConsoleOutFrame{MessageID: id, Text: m.Text, Addressee: m.Profile, TaskID: m.Stop, InReplyTo: m.InReplyTo}); err != nil {
+	if err := a.publishFrame(conversation, ConsoleOutFrame{MessageID: id, Text: m.Text, Addressee: m.Profile, TaskID: m.Stop, InReplyTo: m.InReplyTo, ParentTaskID: m.ParentTaskID}); err != nil {
 		return "", err
 	}
 	return id, nil

@@ -66,6 +66,11 @@ type Resolver struct {
 
 	// MaxDepth overrides the package bound. Zero means MaxDepth.
 	MaxDepth int
+
+	// Keys are the public keys an entry's signature is checked against
+	// (signing.go). An unsigned entry is accepted; a signed one is refused
+	// unless one of Keys made its signature over it at its key.
+	Keys *EntryKeys
 }
 
 // Resolve walks from ref to a root and returns the leaf entry, or the rule that
@@ -172,8 +177,19 @@ func (r *Resolver) fetch(ctx context.Context, ref Ref) (Entry, error) {
 	switch {
 	case errors.Is(err, ErrNotFound):
 		return Entry{}, refuse("no entry at the pinned revision")
+	case errors.Is(err, ErrNotMinted):
+		return Entry{}, refuse("the entry at the pinned revision was not written by a minter")
+	case errors.Is(err, ErrBucketDrifted):
+		return Entry{}, refuse("the capability bucket's config is not the provisioned one")
 	case err != nil:
 		return Entry{}, fmt.Errorf("capability store: %w", err)
+	}
+	b, err = openEntry(b, ref.Key, r.Keys)
+	switch {
+	case errors.Is(err, ErrBadSignature):
+		return Entry{}, refuse("the entry's signature is not valid")
+	case err != nil:
+		return Entry{}, err
 	}
 	var e Entry
 	if err := json.Unmarshal(b, &e); err != nil {

@@ -68,8 +68,12 @@ const (
 	busTokenAudienceForbiddenFmt     = "volume %q projects a serviceAccountToken for audience %q, which is the A2A bus token audience; the operator projects that token for the platform-agent container alone"                    // #nosec G101 -- Error message format, not a credential
 	watcherTokenAudienceForbiddenFmt = "volume %q projects a serviceAccountToken for audience %q, which is the credential proxy's watcher token audience; the operator projects that token for the agent-api-auth container alone" // #nosec G101 -- Error message format, not a credential
 	busCredsSecretForbiddenFmt       = "volume %q mounts Secret %q, which the operator renders with A2A bus credentials for its own workloads; it may not be mounted by the CR"                                                    // #nosec G101 -- Error message format, not a credential
-	forgeCredsSecretForbiddenFmt     = "volume %q mounts Secret %q, which is declared as a forge credentialsRef Secret for the credential proxy alone; it may not be mounted by the CR"                                            // #nosec G101 -- Error message format, not a credential
-	forgeCredsEnvForbiddenFmt        = "container %q references Secret %q, which is declared as a forge credentialsRef Secret for the credential proxy alone; it may not be referenced by the CR"                                  // #nosec G101 -- Error message format, not a credential
+	forgeCredsSecretForbiddenFmt     = "volume %q mounts Secret %q, which a forge or an external MCP server names in credentialsRef for the credential proxy alone; it may not be mounted by the CR"                               // #nosec G101 -- Error message format, not a credential
+	forgeCredsEnvForbiddenFmt        = "container %q references Secret %q, which a forge or an external MCP server names in credentialsRef for the credential proxy alone; it may not be referenced by the CR"                     // #nosec G101 -- Error message format, not a credential
+	// externalMCPOperatorSecretForbiddenFmt and externalMCPForgeSecretForbiddenFmt
+	// are the two refusals of validateExternalMCPCredentialsRefs.
+	externalMCPOperatorSecretForbiddenFmt = "credentialsRef names Secret %q, a Secret whose name has one of the forms that the field credentialsRef lists; an external MCP server may not use it as its credential" // #nosec G101 -- Error message format, not a credential
+	externalMCPForgeSecretForbiddenFmt    = "credentialsRef names Secret %q, the Secret of a forge's credentialsRef; an external MCP server may not use it as its credential"                                       // #nosec G101 -- Error message format, not a credential
 	// inferenceKeySecretForbiddenFmt is validateInferenceKeySource's refusal.
 	inferenceKeySecretForbiddenFmt = "volume %q mounts Secret %q, which the operator writes inference gateway caller keys into; each caller is given its own class's key by the operator, and the CR may not mount one" // #nosec G101 -- Error message format, not a credential
 )
@@ -104,12 +108,6 @@ const (
 // persistent disk. A larger value is a typo (Ei for Gi, say) that would patch
 // both claims to a size no disk can reach, and a claim cannot shrink back.
 var maxStorageSize = resource.MustParse("64Ti")
-
-// restrictedServiceAccounts is the set of high-privilege service account names forbidden in PlatformAgent spec.
-var restrictedServiceAccounts = map[string]struct{}{
-	"cluster-admin": {},
-	"system:admin":  {},
-}
 
 // log is for logging in this package.
 var platformagentlog = logf.Log.WithName("platformagent-resource")
@@ -493,10 +491,11 @@ func (v *PlatformAgentCustomValidator) validatePlatformAgent(ctx context.Context
 	// at webhook admission time.
 	if platformAgent.Spec.Security != nil && platformAgent.Spec.Security.ServiceAccountName != "" {
 		sa := platformAgent.Spec.Security.ServiceAccountName
-		if _, isRestricted := restrictedServiceAccounts[sa]; isRestricted {
+		// The controller parks on the same rule (controller.RestrictedServiceAccountName).
+		if controller.RestrictedServiceAccountName(sa) {
 			allErrs = append(allErrs, field.Forbidden(
 				field.NewPath("spec", "security", "serviceAccountName"),
-				fmt.Sprintf("binding to privileged service account %q is forbidden", sa),
+				controller.RestrictedServiceAccountMessage(sa),
 			))
 		}
 		// The name the broker and its Workload Identity binding run as must not
@@ -516,6 +515,11 @@ func (v *PlatformAgentCustomValidator) validatePlatformAgent(ctx context.Context
 	gitErrs, gitWarnings := validateGitIntegration(platformAgent.Spec.Integration)
 	allErrs = append(allErrs, gitErrs...)
 	warnings = append(warnings, gitWarnings...)
+
+	// 4a. An external MCP server's credentialsRef may not name a Secret with a
+	// name form of the operator's credential Secrets, or the Secret of a
+	// forge's credentialsRef.
+	allErrs = append(allErrs, validateExternalMCPCredentialsRefs(platformAgent)...)
 
 	// 5. The data volume size: above zero, at most maxStorageSize, and on an
 	// update never lower than the size the stored object resolves to.
@@ -939,7 +943,7 @@ func validateForgeCredentialSource(vol corev1.Volume, integration *agentv1alpha1
 		return nil
 	}
 	var errs field.ErrorList
-	for _, route := range integration.ForgeCredentialRoutes(vol) {
+	for _, route := range integration.BrokerCredentialRoutes(vol) {
 		at := path.Child("secret", "secretName")
 		if route.Source != agentv1alpha1.BusCredentialRouteVolumeSource {
 			at = path.Child("projected", "sources").Index(route.Source).Child("secret", "name")
@@ -953,13 +957,13 @@ func validateForgeCredentialEnvVars(containerName string, envVars []corev1.EnvVa
 	if integration == nil {
 		return nil
 	}
-	forgeSecrets := integration.ForgeCredentialSecretNames()
-	if len(forgeSecrets) == 0 {
+	brokerSecrets := integration.BrokerCredentialSecretNames()
+	if len(brokerSecrets) == 0 {
 		return nil
 	}
 	var errs field.ErrorList
 	for i, e := range envVars {
-		if e.ValueFrom != nil && e.ValueFrom.SecretKeyRef != nil && slices.Contains(forgeSecrets, e.ValueFrom.SecretKeyRef.Name) {
+		if e.ValueFrom != nil && e.ValueFrom.SecretKeyRef != nil && slices.Contains(brokerSecrets, e.ValueFrom.SecretKeyRef.Name) {
 			errs = append(errs, field.Forbidden(
 				path.Index(i).Child("valueFrom", "secretKeyRef", "name"),
 				fmt.Sprintf(forgeCredsEnvForbiddenFmt, containerName, e.ValueFrom.SecretKeyRef.Name),
@@ -974,12 +978,12 @@ func validateForgeCredentialContainerEnv(container corev1.Container, integration
 		return nil
 	}
 	errs := validateForgeCredentialEnvVars(container.Name, container.Env, integration, path.Child("env"))
-	forgeSecrets := integration.ForgeCredentialSecretNames()
-	if len(forgeSecrets) == 0 {
+	brokerSecrets := integration.BrokerCredentialSecretNames()
+	if len(brokerSecrets) == 0 {
 		return errs
 	}
 	for i, ef := range container.EnvFrom {
-		if ef.SecretRef != nil && slices.Contains(forgeSecrets, ef.SecretRef.Name) {
+		if ef.SecretRef != nil && slices.Contains(brokerSecrets, ef.SecretRef.Name) {
 			errs = append(errs, field.Forbidden(
 				path.Child("envFrom").Index(i).Child("secretRef", "name"),
 				fmt.Sprintf(forgeCredsEnvForbiddenFmt, container.Name, ef.SecretRef.Name),
@@ -1081,18 +1085,41 @@ func storageNames(storages []agentv1alpha1.StorageSpec) map[string]bool {
 // projected `secret` source: a container given another class's key would be
 // admitted by the gateway as that class. A guard against a misconfiguration
 // by the CR's author, as validateBusCredentialSource is; path is the volume's
-// own path.
+// own path. The render leaves such a volume out, with its mounts
+// (controller.InferenceKeySources, VolumesDropped).
 func validateInferenceKeySource(vol corev1.Volume, agentName string, path *field.Path) field.ErrorList {
 	var errs field.ErrorList
-	if vol.Secret != nil && agentv1alpha1.IsInferenceKeySecretName(agentName, vol.Secret.SecretName) {
-		errs = append(errs, field.Forbidden(path.Child("secret", "secretName"), fmt.Sprintf(inferenceKeySecretForbiddenFmt, vol.Name, vol.Secret.SecretName)))
+	for _, src := range controller.InferenceKeySources(agentName, vol) {
+		at := path.Child("secret", "secretName")
+		if src.Source >= 0 {
+			at = path.Child("projected", "sources").Index(src.Source).Child("secret", "name")
+		}
+		errs = append(errs, field.Forbidden(at, fmt.Sprintf(inferenceKeySecretForbiddenFmt, vol.Name, src.Secret)))
 	}
-	if vol.Projected != nil {
-		for i, src := range vol.Projected.Sources {
-			if src.Secret != nil && agentv1alpha1.IsInferenceKeySecretName(agentName, src.Secret.Name) {
-				errs = append(errs, field.Forbidden(path.Child("projected", "sources").Index(i).Child("secret", "name"),
-					fmt.Sprintf(inferenceKeySecretForbiddenFmt, vol.Name, src.Secret.Name)))
-			}
+	return errs
+}
+
+// validateExternalMCPCredentialsRefs refuses an external MCP server whose
+// credentialsRef names a Secret with one of the name forms of
+// agentv1alpha1.IsExternalMCPReservedSecretName (the credential Secrets that
+// the operator writes), or the Secret of a forge's credentialsRef. The render
+// leaves such an item out (ValidExternalMCPServers), because the chart's
+// default failurePolicy is Ignore. A guard against a misconfiguration by the
+// CR's author, as validateBusCredentialSource is.
+func validateExternalMCPCredentialsRefs(platformAgent *agentv1alpha1.PlatformAgent) field.ErrorList {
+	integration := platformAgent.Spec.Integration
+	if integration == nil {
+		return nil
+	}
+	var errs field.ErrorList
+	for i, server := range integration.MCPServers {
+		name := server.CredentialsRef.Name
+		path := integrationFieldRoot.Child("mcpServers").Index(i).Child("credentialsRef", "name")
+		switch {
+		case agentv1alpha1.IsExternalMCPReservedSecretName(name):
+			errs = append(errs, field.Forbidden(path, fmt.Sprintf(externalMCPOperatorSecretForbiddenFmt, name)))
+		case integration.ExternalMCPCredentialsRefNamesForgeSecret(name):
+			errs = append(errs, field.Forbidden(path, fmt.Sprintf(externalMCPForgeSecretForbiddenFmt, name)))
 		}
 	}
 	return errs
@@ -1133,36 +1160,14 @@ func integrationPath(p agentv1alpha1.IntegrationFieldPath) *field.Path {
 	return path
 }
 
+// validateContainerSecurity refuses each securityContext setting
+// controller.ContainerSecurityRefusals names; the render leaves such a
+// container out of the Pod (ContainersDropped).
 func validateContainerSecurity(sc *corev1.SecurityContext, path *field.Path) field.ErrorList {
 	var errs field.ErrorList
-	if sc == nil {
-		return errs
+	for _, r := range controller.ContainerSecurityRefusals(sc) {
+		errs = append(errs, field.Forbidden(path.Child("securityContext", r.Field...), r.Message))
 	}
-	if sc.Privileged != nil && *sc.Privileged {
-		errs = append(errs, field.Forbidden(
-			path.Child("securityContext", "privileged"),
-			"privileged containers are forbidden",
-		))
-	}
-	if sc.AllowPrivilegeEscalation != nil && *sc.AllowPrivilegeEscalation {
-		errs = append(errs, field.Forbidden(
-			path.Child("securityContext", "allowPrivilegeEscalation"),
-			"allowPrivilegeEscalation must be false",
-		))
-	}
-	if sc.RunAsUser != nil && *sc.RunAsUser == 0 {
-		errs = append(errs, field.Forbidden(
-			path.Child("securityContext", "runAsUser"),
-			"running containers as root (runAsUser=0) is forbidden",
-		))
-	}
-	if sc.Capabilities != nil && len(sc.Capabilities.Add) > 0 {
-		errs = append(errs, field.Forbidden(
-			path.Child("securityContext", "capabilities", "add"),
-			"adding capabilities is forbidden",
-		))
-	}
-
 	return errs
 }
 

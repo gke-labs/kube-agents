@@ -61,7 +61,7 @@ var (
 		"$JS.API.CONSUMER.DURABLE.CREATE.TASKS.bridge-platform",
 		"$JS.API.CONSUMER.DELETE.TASKS.bridge-platform",
 	}
-	consoleSubscribeDeny = []string{"a2a.cap.>", "a2a.dispatch.>", "a2a.stop.>", "a2a.console.read.>"}
+	consoleSubscribeDeny = []string{"a2a.cap.>", "a2a.dispatch.>", "a2a.stop.>", "a2a.console.>"}
 )
 
 // renderedConf is the operator's render the callout suite starts from.

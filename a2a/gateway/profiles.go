@@ -182,7 +182,7 @@ func (g *Gateway) mintTaskCapability(ctx context.Context, taskID, addressee stri
 	if route == nil {
 		return g.mintCapability(ctx, taskID, addressee)
 	}
-	ref, err := capability.NewMinter(g.client.JetStream()).Mint(ctx, taskID, capability.Entry{
+	ref, err := g.capMinter().Mint(ctx, taskID, capability.Entry{
 		Tier:         route.Tier,
 		Scope:        route.Scope,
 		Profile:      route.Profile,
@@ -205,6 +205,16 @@ func routeChildScript(route *profileRoute) string {
 		return ""
 	}
 	return route.ChildScript
+}
+
+// submissionDepth is the depth a submission's authority block carries
+// (#9355): a profile child's recorded depth, at least 1, and 0 (no key) for
+// anything else, which the dispatcher never reads a depth from.
+func submissionDepth(ts taskStart) int {
+	if ts.Route == nil || ts.Route.Kind != lib.SubmitKindChild {
+		return 0
+	}
+	return max(1, ts.Depth)
 }
 
 // submissionPayload is the submission's message: the text, for a profile
@@ -246,6 +256,17 @@ func topInReplyTo(ts taskStart) string {
 		return ""
 	}
 	return ts.MessageID
+}
+
+// lineParent is the task that delegated a profile child, for its status
+// line (OutMessage.ParentTaskID, #9395), and "" for any other task: a
+// top-level task, a wake, or a child routed to the platform agent or a
+// session, whose line names no profile.
+func lineParent(ts taskStart) string {
+	if ts.Route == nil || ts.Role != taskRoleChild {
+		return ""
+	}
+	return ts.ParentTaskID
 }
 
 // submissionSubject is where a new task is published: a profile's submission

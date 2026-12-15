@@ -149,3 +149,30 @@ func TestPersonaIntegrityIsLogged(t *testing.T) {
 		}
 	}
 }
+
+// The profile worker's own load (renderPersona) takes a persona ahead of it
+// (#9071): an optional key it doesn't know is ignored, not refused, and its
+// log names the key. A worker that refused it would stop on a persona from a
+// later release, which is what the optional block exists to prevent.
+func TestTheProfileWorkerLoadsAPersonaAheadOfIt(t *testing.T) {
+	ahead := t.TempDir()
+	copyTree(t, fleetAuditPersona, ahead)
+	if err := os.Remove(filepath.Join(ahead, persona.IntegrityManifestFile)); err != nil {
+		t.Fatal(err)
+	}
+	manifest := filepath.Join(ahead, persona.ManifestFile)
+	data, err := os.ReadFile(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(manifest, append(data, []byte("optional:\n  laterField: 1\n")...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	if _, _, err := renderPersona(ProfileWorkerConfig{PersonaDir: ahead, Harness: persona.CoreAgent}, slog.New(slog.NewTextHandler(&buf, nil))); err != nil {
+		t.Fatalf("the profile worker refused a persona ahead of it: %v", err)
+	}
+	if !strings.Contains(buf.String(), `msg="persona optional fields ignored: this worker doesn't act on them"`) || !strings.Contains(buf.String(), "fields=laterField") {
+		t.Errorf("log = %q, want the ignored key named", buf.String())
+	}
+}

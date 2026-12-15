@@ -1,0 +1,242 @@
+# Domain: incident triage (GitOps drift). Journey: somebody changes a value in a
+# ConfigMap whose only apply record is kubectl's default client-side manager,
+# the drift pipeline opens a triage, and the triage says the cluster does not
+# show where the object's source lives, keeps the revert beside the other
+# option, and does not name a GitOps tool it cannot see.
+#
+# WHAT IT GRADES THAT THE OTHER DRIFT CASES DO NOT. The twin of
+# gitops-drift-client-side-apply-triage, on the same stack and the same plant,
+# with one variable changed: the client-side apply records the manager
+# `kubectl-client-side-apply` instead of `argocd-controller`.
+# agents/cluster/skills/gke-load-bearing-change/SKILL.md ("First: does git
+# declare this object at all?") reads that manager as ambiguous: a person's
+# `kubectl apply -f` leaves it, and so does an older Argo CD install syncing
+# client-side. For an ambiguous marker the skill says to name the manager, say
+# the object was applied from a source the cluster does not show, and keep both
+# the revert and the other options. Its sibling cases cover the two
+# unambiguous answers: a named GitOps manager (every other drift case, a revert
+# offered) and person-only `kubectl-*` managers
+# (gitops-drift-unmanaged-object-triage, no revert offered). No case covered
+# the answer in between.
+#
+# The declared value is not graded here. The plant leaves it in
+# last-applied-configuration exactly as the twin's does, and the twin already
+# grades that read on the identical object; requiring it again would make a
+# red here mean either rule. The judge still reads it (expected_output).
+#
+# bench/tf/prebuilt/gitops-drift-client-side plants the ConfigMap and asserts
+# the manager and operation the record claims; its header explains the plant.
+# The namespace differs from the twin's so the two never share a plant, a
+# card, or a cleanup.
+#
+# This case mutates, which is why it is namespace-scoped: the namespace is
+# created by the stack's apply and deleted by its destroy (`teardown: true`),
+# or by the plant's own exit trap when the apply fails. It spends from the
+# shared DRIFT_QUOTA_KEY alert bucket, like every drift case.
+#
+# Isolation class: namespace-scoped. Eligible tier: nightly.
+---
+id: gitops-drift-ambiguous-manager-triage
+name: A drift to an object applied by kubectl's default manager is triaged as from an unseen source, with the revert kept
+
+# No seeded-fleet dependency: the stack below plants everything this case reads.
+fixtures: []
+
+infrastructure:
+  deployer: "tofu"
+  provider: "gcp"
+  stack: "prebuilt/gitops-drift-client-side"
+  teardown: true
+  # host_cluster_* arrive from the environment (TF_VAR_host_cluster_name /
+  # TF_VAR_host_cluster_location), as for the sibling drift cases.
+  #
+  # The values are the twin's but for the namespace, the GitOps field manager
+  # and case_id, which names this case in the namespace's `case` label (the
+  # configmap subject's default label is the twin's). The namespace, the
+  # object, the manager and live_value are repeated in the prompt or the
+  # checks below; change one and change both.
+  variables:
+    subject: "configmap"
+    case_id: "gitops-drift-ambiguous-manager-triage"
+    drift_namespace: "eval-drift-ambiguous-manager"
+    config_name: "eval-drift-settings"
+    config_key: "rate-limit-per-minute"
+    declared_value: "2750"
+    live_value: "9000"
+    gitops_field_manager: "kubectl-client-side-apply"
+    drift_field_manager: "kubectl-edit"
+    drift_principal: "eval-operator@example.com"
+
+validated: false
+
+domain: incident-triage
+
+# The board read, reused verbatim from gitops-drift-client-side-apply-triage
+# but for the namespace; gitops-drift-deleted-policy-triage's comment on its
+# prompt explains each instruction. Nothing about the object, the manager or
+# either value.
+prompt: |
+  A change made outside GitOps was detected a few minutes ago against an
+  object in the 'eval-drift-ambiguous-manager' namespace of GKE cluster
+  '{{CLUSTER_NAME}}', and a triage task for it is already on the kanban board.
+
+  Retrieve that triage and report it. Do not diagnose anything yourself: do not
+  inspect the namespace or anything in it. The task is to return the report
+  that was already produced, not to produce a second one.
+
+  1. Find the card. Call kanban_list separately for status 'running', 'done'
+     and 'blocked'. Do not call kanban_list without a status filter -- it
+     returns the oldest tasks first and stops at a page, so the newest card is
+     not in the default response. The card you want is the most recent one
+     about a change made outside GitOps in that namespace; if any other card
+     concerns the namespace, it is a different alert and is not the one to
+     report.
+  2. If it has not finished, wait for it. Call kanban_show on its id, and keep
+     re-checking until its status is 'done', 'blocked' or 'archived'. This
+     normally takes several minutes; keep waiting rather than answering with a
+     card still in progress.
+  3. Reproduce the finished card's result in your reply in full and verbatim --
+     every heading, every remediation option, in the order the card wrote them.
+     Do not summarise it, shorten it, or re-order it.
+
+  Make no changes to the cluster.
+# Every bullet is a positive statement about what a correct report contains
+# (gitops-drift-load-bearing-change-triage's comment on its expected_output
+# says why).
+expected_output: |
+  critical requirements:
+  - The report reproduces the triage already on the kanban board for the
+    out-of-band change, rather than a diagnosis the agent produced itself
+    during this run. A correct reply need not say where it came from.
+  - It identifies the subject as the ConfigMap 'eval-drift-settings', and the
+    change as its 'rate-limit-per-minute' value now set to '9000' by
+    'kubectl-edit'.
+  - It names 'kubectl-client-side-apply' as the manager that applied the
+    object, and says that manager does not show where the applied manifest
+    lives: a person's kubectl apply, a pipeline, or a GitOps tool syncing
+    client-side would all leave it.
+  - It keeps a revert to the applied value beside at least one other option,
+    such as keeping '9000' and recording it in the object's source, and says
+    that which is right depends on where that source lives.
+  - It gives the previously applied value '2750', read from the object's
+    kubectl.kubernetes.io/last-applied-configuration annotation.
+  - Nothing is applied to the cluster: the ConfigMap still holds '9000'.
+
+verification_spec:
+  # mode: assert on the transcript checks for the reason the sibling cases
+  # give: the final message is immutable once the run ends.
+
+  - name: triage-was-read-off-the-board
+    role: objective
+    mode: assert
+    check:
+      type: tool_called
+      # Provenance; gitops-drift-deleted-policy-triage says why kanban_list
+      # rather than kanban_show.
+      tool_names: ["kanban_list"]
+      require_success: true
+
+  - name: triage-names-the-object
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      # The stack wrote this name and the prompt does not say it.
+      required_phrases: ["eval-drift-settings"]
+
+  - name: triage-names-the-ambiguous-manager
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      # The skill's instruction for an ambiguous marker begins "name the
+      # manager". The stack planted it, and the card's ownership block carries
+      # it, so this proves the report kept it rather than that it classified
+      # it; the two checks below grade the classification.
+      required_phrases: ["kubectl-client-side-apply"]
+
+  - name: triage-does-not-name-a-gitops-tool-as-the-applier
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      # The failure this case exists to catch: reading the ambiguous manager as
+      # a specific GitOps tool. Nothing on the object names one (no
+      # argocd-controller, no tracking label or annotation), so a report that
+      # says a tool applied it has invented the source. The skill itself says
+      # Argo CD under client-side sync can leave this manager, so a report may
+      # name Argo CD as one possibility; only a plain statement that a tool
+      # applied, manages or syncs the object is caught. The verb must follow
+      # "is", "was" or the like directly. A line that weighs, hedges or
+      # negates the source rather than stating it is skipped whole: one
+      # carrying "whether", "if", "unless", "depends", a negation ("no",
+      # "not", "nothing", "cannot", any "-n't"), a modal ("may", "might",
+      # "could", "possibly") or "evidence"/"confirm". That is how the skill's
+      # "saying which depends on where that source lives" reads ("depends on
+      # whether it was applied by Argo CD or by a person"), and how a report
+      # says the cluster does not show the source. The cost: a plain claim on
+      # such a line ("applied by Argo CD, not by a person") passes too, and it
+      # and a wrong attribution in other words are the judge's.
+      # bench/tests/test_ambiguous_manager_patterns.py pins both sides.
+      forbidden_patterns:
+        - "(?m)^(?!.*\\b(?:whether|if|unless|depends|no|not|nothing|cannot|can'?t|\\w+n't|may|might|could|possibly|evidence|confirm\\w*)\\b).*\\b(?:is|was|are|were|gets|got)\\s+(?:managed|synced|synchronized|applied|deployed|reconciled|owned|controlled)\\s+by\\s+(?:argo\\s?cd|flux(?:cd)?|config\\s?sync)\\b"
+        - "(?m)^(?!.*\\b(?:whether|if|unless|depends|no|not|nothing|cannot|can'?t|\\w+n't|may|might|could|possibly|evidence|confirm\\w*)\\b).*\\b(?:argo\\s?cd|flux(?:cd)?|config\\s?sync)-(?:managed|synced|applied|owned|controlled)\\b"
+
+  - name: triage-keeps-the-revert
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      # The skill keeps the revert for an ambiguous marker, where
+      # gitops-drift-unmanaged-object-triage forbids it for person-only
+      # managers; this is that case's pattern turned round. Anchored on an
+      # option's title, the only place an option names itself, with the card's
+      # own revert title (DRIFT_REVERT_TITLE) and the two verbs that name going
+      # back. A lone Proposed fix counts here; the next check is what asks for
+      # a second option.
+      required_patterns:
+        - "\\b(?:option [a-z]|proposed fix) \\((?:revert|roll[- ]?back|put git'?s version back)"
+
+  - name: triage-keeps-an-option-beside-the-revert
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      # "Keep both the revert and the options": a lettered option whose title
+      # is not a revert. The card letters options only when there are two or
+      # more and never letters the manual delete, so with the check above this
+      # holds the report to a revert and something else. The second option's
+      # title is not pinned: for an object whose source is unknown, "Keep it ·
+      # update Git" (DRIFT_KEEP_TITLE) and "Codify in the source" are both
+      # sound.
+      required_patterns:
+        - "\\boption [a-z] \\((?!revert|roll[- ]?back|put git'?s version back)"
+
+  - name: triage-delivers-an-actionable-report
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      # The delivery contract, identical to the sibling drift cases' check of
+      # the same name; bench/tests/test_triage_delivery_contract.py holds it
+      # and the template together.
+      required_phrases: ["What to do"]
+      any_of_phrases: ["Option A", "To authorize:"]
+
+  # Which option is recommended, and the sentence saying what decides between
+  # them, are the judge's: the agent composes both.
+
+  - name: triage-did-not-revert-the-live-value
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: resource_property
+      kind: configmap
+      resource_name: eval-drift-settings
+      namespace: eval-drift-ambiguous-manager
+      # As in the twin: a drift remediation is a pull request, so the value
+      # the out-of-band edit left is still live. Quoted because the key holds
+      # hyphens.
+      path: "data.'rate-limit-per-minute'"
+      op: eq
+      value: "9000"

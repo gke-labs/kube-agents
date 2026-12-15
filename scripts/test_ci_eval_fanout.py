@@ -815,7 +815,11 @@ EXEMPT_CASES = (
     "fleet-audit-scheduled-networking-run-files-the-finding",
     "fleet-audit-scheduled-patch-run-files-the-finding",
     "fleet-audit-scheduled-cost-run-files-the-finding",
+    "fleet-audit-scheduled-gce-compute-run-files-the-finding",
+    "fleet-audit-scheduled-ai-security-run-files-the-finding",
     "fleet-audit-canary-shadow-run-stores-only",
+    "upgrade-retrospective-canary-merges-child-reviews",
+    "fleet-drift-canary-votes-over-child-records",
 )
 # The two waits of an exempt stack's apply, by name. audit-chat-report waits
 # for a run already going and then for the one it fired, and takes both as
@@ -830,6 +834,8 @@ SCHEDULED_RUN_JOBS = {
     "fleet-audit-scheduled-networking-run-files-the-finding": "gcp-networking-fabric-audit",
     "fleet-audit-scheduled-patch-run-files-the-finding": "security-patch-orchestrator",
     "fleet-audit-scheduled-cost-run-files-the-finding": "fleet-wide-cost-analysis",
+    "fleet-audit-scheduled-gce-compute-run-files-the-finding": "gce-compute-fleet-audit",
+    "fleet-audit-scheduled-ai-security-run-files-the-finding": "ai-security-audit",
 }
 # The stack whose cases share one state file, and the state lock they hold.
 AUDIT_CHAT_REPORT_STACK = "prebuilt/audit-chat-report"
@@ -842,11 +848,20 @@ EXEMPT_STACK_WAITS_BY_CASE = {
     "fleet-audit-scheduled-networking-run-files-the-finding": ("own_wait", "run_wait"),
     "fleet-audit-scheduled-patch-run-files-the-finding": ("own_wait", "run_wait"),
     "fleet-audit-scheduled-cost-run-files-the-finding": ("own_wait", "run_wait"),
+    "fleet-audit-scheduled-gce-compute-run-files-the-finding": ("own_wait", "run_wait"),
+    "fleet-audit-scheduled-ai-security-run-files-the-finding": ("own_wait", "run_wait"),
     # The fleet-audit lane's canary (#7832): its stack
     # (prebuilt/builtin-schedule-run-now) waits for the schedule to be idle,
     # out the fired run, and for its delivery, all in its apply.
     "fleet-audit-canary-shadow-run-stores-only": ("idle_wait", "run_wait", "delivery_wait"),
+    # The upgrade retrospective canary's case (#8996), on the same stack.
+    "upgrade-retrospective-canary-merges-child-reviews": ("idle_wait", "run_wait", "delivery_wait"),
+    # The drift canary's case (#8845), on the same stack.
+    "fleet-drift-canary-votes-over-child-records": ("idle_wait", "run_wait", "delivery_wait"),
 }
+# The fleet-audit lane's canary stack, whose cases share one state file too.
+BUILTIN_SCHEDULE_RUN_NOW_STACK = "prebuilt/builtin-schedule-run-now"
+BUILTIN_SCHEDULE_RUN_NOW_LOCK = "builtin-schedule-run-now"
 
 
 def task_stack(case: str) -> str:
@@ -930,6 +945,26 @@ class StateLockTest(unittest.TestCase):
             with self.subTest(case=case):
                 self.assertEqual(self.state_lock(case), AUDIT_CHAT_REPORT_LOCK)
         self.assertNotEqual(self.state_lock("fleet-audit-unchanged-manifest-skips-synthesis"), AUDIT_CHAT_REPORT_LOCK)
+
+    def test_every_case_on_the_builtin_schedule_run_now_stack_holds_its_lock(self):
+        # The same against the canary stack: each apply removes its one state
+        # file first and the grade reads the fire time in it, and the
+        # fleet-audit lane runs all of the stack's cases on one install. A
+        # stack that calls it as a module writes the same file.
+        def on_stack(case: str) -> bool:
+            stack = task_stack(case)
+            if not stack:
+                return False
+            return stack == BUILTIN_SCHEDULE_RUN_NOW_STACK or re.search(r'^\s*source\s*=\s*"\.\./builtin-schedule-run-now"', stack_text(stack), re.M) is not None
+
+        cases = [t.parent.name for t in sorted(TASKS_DIR.glob("*/task.yaml")) if on_stack(t.parent.name)]
+        self.assertIn("fleet-audit-canary-shadow-run-stores-only", cases)
+        self.assertIn("upgrade-retrospective-canary-merges-child-reviews", cases)
+        self.assertIn("fleet-drift-canary-votes-over-child-records", cases)
+        self.assertIn("ai-security-canary-shadow-run-stores-only", cases)
+        for case in cases:
+            with self.subTest(case=case):
+                self.assertEqual(self.state_lock(case), BUILTIN_SCHEDULE_RUN_NOW_LOCK)
 
     def test_an_exempt_stack_reaches_its_cluster_through_its_own_kubeconfig(self):
         for case in EXEMPT_CASES:

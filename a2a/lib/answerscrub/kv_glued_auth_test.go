@@ -56,6 +56,7 @@ func TestGluedAuthorizationLeavesTheRest(t *testing.T) {
 // The last step only adds markers, so a second scrub changes nothing, over
 // random glued pairs.
 func TestGluedAuthorizationIdempotent(t *testing.T) {
+	largeInput(t)
 	r := rand.New(rand.NewSource(9536))
 	keys := []string{"password", "api_key", "token", "Authorization", "authorization", "pwd", "auth", "client_secret", "x-api-key"}
 	seps := []string{"=", ":", ": ", " = ", "=\"", ":'", "*:", "_="}
@@ -82,6 +83,7 @@ func TestGluedAuthorizationIdempotent(t *testing.T) {
 // their wider pieces leaves nothing visible that the last step as it was
 // (joined parts, JWT part pieces alone) redacts.
 func TestGluedAuthorizationOnlyAddsToJoinedJWTs(t *testing.T) {
+	largeInput(t)
 	r := rand.New(rand.NewSource(9411))
 	al := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
 	body := func(n int) string {
@@ -264,6 +266,11 @@ func TestGluedAuthorizationLongerThanTheReadAndByteClass(t *testing.T) {
 	if got := redactLastStep(in, lastStepTexts{creds: []string{long}}); strings.Contains(got, "xxxx") {
 		t.Errorf("redactLastStep left a piece of a credential longer than the read: %.80q", got)
 	}
+	// Failing closed, the marker takes in the run of credential bytes by it
+	// even where no piece of the credential matches.
+	if got, want := redactLastStep("x Ab9yy"+Redacted+" end", lastStepTexts{creds: []string{long}}), "x "+Redacted+" end"; got != want {
+		t.Errorf("redactLastStep = %q, want %q (a credential longer than the read fails closed)", got, want)
+	}
 	re := regexp.MustCompile(`^[^\s"'\x60,;)\]}>|\[]$`)
 	for c := 0; c < 256; c++ {
 		if got, want := credentialByte(byte(c)), re.MatchString(string([]byte{byte(c)})); got != want && c < 0x80 {
@@ -388,5 +395,145 @@ func TestGluedAuthorizationCredentialForms(t *testing.T) {
 	in := `{"cmd": "password=abcAuthorization: Bearer sK7qP2mX9v\/R4tL8wN3zB\" and later sK7qP2mX9v/R4tL8wN3zB"}`
 	if out := ScrubInline(in); strings.Contains(out, "R4tL8") {
 		t.Errorf("ScrubInline(%q) = %q, keeps the credential's other form", in, out)
+	}
+}
+
+// The glued Authorization step only adds to main's result: over random glued
+// pairs and joined JWTs, untracked and tracked, every six-byte run of the
+// input the output shows is one main's result shows too (#9542).
+func TestGluedAuthorizationOutputCoversMain(t *testing.T) {
+	r := rand.New(rand.NewSource(9542))
+	keys := []string{"password", "api_key", "token", "Authorization", "authorization", "**Authorization**", "pwd", "auth", "secret"}
+	seps := []string{"=", ":", ": ", " = ", "=\"", ":'", "*:", ":\t", " : "}
+	vals := []string{"hunter2SYNTHvalue", "true", "enabled", "2024", "<sK7qP2mX9vR4tL8w>", "Bearer sK7qP2mX9vR4tL8w", "Basic dXNlcjpwYXNz", "ApiKey sK7q\\/R4tL8w", "https://u:pw@h/x", "a&b", "x\\ny", "kubectl", "Bearer zzzz", "bearer <zzzz", "Bearer (1234", "Bearer zzzz\\n", "Bearer 1234\\\"", "Zq7k"}
+	jwt := "eyJ" + strings.Repeat("A", 12) + "." + strings.Repeat("B", 12) + ".CC-eyJ" + strings.Repeat("R", 20) + "." + strings.Repeat("P", 20) + "." + strings.Repeat("S", 12)
+	pre := []string{"", "x ", "curl \"", "'", "{\"cmd\": \"", "`"}
+	suf := []string{"", " end", "\"", " and enabled 2024 true kubectl", "\n", "&q=1", " " + jwt, " K1234567zzzz", " K1234567zzzz end", " Xyzzzz1234Zz", " then 1234zzzzQ9", " K1234567Zq7k"}
+	mainScrub := func(text string, seen *Seen) string {
+		redacted := seen.Redact(text)
+		return scrubLastStepOf(scrubInlineJoinedJWTs(redacted), lastStepTexts{parts: jwtJoinedParts(text)})
+	}
+	var ins []string
+	for range 3000 {
+		var sb strings.Builder
+		sb.WriteString(pre[r.Intn(len(pre))])
+		for j := 0; j < 1+r.Intn(3); j++ {
+			sb.WriteString(keys[r.Intn(len(keys))] + seps[r.Intn(len(seps))] + vals[r.Intn(len(vals))])
+		}
+		sb.WriteString(suf[r.Intn(len(suf))])
+		ins = append(ins, sb.String())
+	}
+	for _, in := range ins {
+		var seen Seen
+		seen.CollectToolResult(stdoutResult(t, in))
+		pairs := [][2]string{
+			{ScrubInline(in), scrubInlineJoinedJWTs(in)},
+			{Scrub(in, nil), mainScrub(in, nil)},
+			{Scrub("said "+in, &seen), mainScrub("said "+in, &seen)},
+		}
+		for _, p := range pairs {
+			for k := 0; k+6 <= len(in); k++ {
+				if w := in[k : k+6]; !strings.Contains(w, "[") && strings.Contains(p[0], w) && !strings.Contains(p[1], w) {
+					t.Fatalf("%q shows %q, which main's result redacts:\n change %q\n   main %q", in, w, p[0], p[1])
+				}
+			}
+		}
+	}
+}
+
+// #9542: a word after the glued credential that holds it is redacted whole by
+// the rules' re-read. A marker the step put inside that word first would
+// hide it from the re-read and leave the rest of it showing.
+func TestGluedAuthorizationFollowOnWordWhole(t *testing.T) {
+	for _, in := range []string{
+		"pwd: qAUTHORIZATION:\t<zzzz K1234567zzzz",
+		"pwd: qAUTHORIZATION: (1234 K12345671234",
+		"pwd: qAuthorization:\tzzzz\\n K1234567zzzz",
+		"pass=a&authorization: <zzzz K1234567zzzz",
+		"pass=a&AUTHORIZATION: (1234 K1234567zzzz",
+		`x password=VsynthAuthorization: Bearer (1234 K1234567zzzz`,
+	} {
+		var s Seen
+		s.CollectToolResult(stdoutResult(t, in))
+		for _, out := range []string{ScrubInline(in), Scrub(in, nil), Scrub("said "+in, &s)} {
+			if strings.Contains(out, "K1") || strings.Contains(out, "567") {
+				t.Errorf("scrub(%q) = %q, shows part of the word after the credential", in, out)
+			}
+		}
+	}
+}
+
+// #9542: guards that otherwise no test pins: a long single-class credential
+// is redacted wherever it stands; a 4-byte credential after its glued key
+// is redacted; a key glued after an escaped line break is found by the
+// key-value coverage's second read; and repeated credentials count once
+// toward the fail-closed cap.
+func TestGluedAuthorizationGuards(t *testing.T) {
+	long := "x password=VsynthAuthorization: Bearer 123456789012345 end; pin 123456789012345 again"
+	if out := ScrubInline(long); strings.Contains(out, "1234567890") {
+		t.Errorf("ScrubInline(%q) = %q, keeps a long one-class credential", long, out)
+	}
+	four := "x password=VsynthAuthorization: Bearer abcd end"
+	if out := ScrubInline(four); strings.Contains(out, "abcd") {
+		t.Errorf("ScrubInline(%q) = %q, keeps a 4-byte credential", four, out)
+	}
+	esc := `x\npwd=abcAuthorization: sK7qP2mX9vR4tL8w end`
+	if creds, glued := gluedAuthorizationCredentials(esc); !glued || len(creds) == 0 {
+		t.Errorf("gluedAuthorizationCredentials(%q) = %q, %v: the escape read's coverage missed the key", esc, creds, glued)
+	}
+	var many []string
+	for range lastStepPieceCreds + 6 {
+		many = append(many, "sK7qP2mX9vR4tL8w")
+	}
+	if got, want := redactLastStep("x Zz"+Redacted+" end", lastStepTexts{creds: many}), "x Zz"+Redacted+" end"; got != want {
+		t.Errorf("redactLastStep with one credential repeated = %q, want %q", got, want)
+	}
+}
+
+// #9542: the short-credential floor. Under credentialMinWhole bytes, an
+// all lower-case run is no credential (a bullet, "the"); a capital, a digit
+// or a fourth byte makes it one, and a scheme word alone never is.
+func TestGluedAuthorizationCredentialFloor(t *testing.T) {
+	for c, want := range map[string]bool{"zqx": false, "the": false, "Zqx": true, "zq1": true, "abcd": true, "Bearer": false, "--": false} {
+		if got := credentialLike(c); got != want {
+			t.Errorf("credentialLike(%q) = %v, want %v", c, got, want)
+		}
+	}
+}
+
+// #9542: the original credential in its slot stays redacted past the marks
+// a key-value marker leaves (__, a stray ], a quote), on the tracked path
+// too, and where no marker took the key at all.
+func TestGluedAuthorizationOriginalInItsSlot(t *testing.T) {
+	for _, tc := range []struct{ in, cred string }{
+		{"pass=a+__Authorization__ = hunter2 end", "hunter2"},
+		{"pass=a&__Authorization__ = 482913 end", "482913"},
+		{`x api_key:\\__Authorization__": "ApiKey hunter2 end`, "hunter2"},
+		{"password=`VsynthAuthorization: Bearer hunter2", "hunter2"},
+		{"password=`VsynthAuthorization: hunter2", "hunter2"},
+		{"password=`Vsynth**Authorization**=ApiKey hunter2 next", "hunter2"},
+		{"password=`VsynthAuthorization: Bearer 482913", "482913"},
+		{"x password=VsynthAuthorization:" + strings.Repeat(" ", 80) + "hunter2 end", "hunter2"},
+		// A quote that ends the marker before the separator, a backslash in
+		// front of the credential, a long blank lead.
+		{`x password=VsynthAuthorization":hunter2 end`, "hunter2"},
+		{`x password=VsynthAuthorization':Bearer hunter2 end`, "hunter2"},
+		{`curl -H "x-api-key=VsynthAuthorization":Bearer hunter2" https://h`, "hunter2"},
+		{`pass=a&Authorization"=bearer  482913; more`, "482913"},
+		{`x password=VsynthAuthorization":Bearer 4829 end`, "4829"},
+		{`token: abcAuthorization"=Bearer hunter2`, "hunter2"},
+		{`x password=VsynthAuthorization: Bearer \\pw1 end`, "pw1"},
+		{"x password=VsynthAuthorization:Bearer" + strings.Repeat("\t", 70) + "hunter2 end", "hunter2"},
+		{"x password=VsynthAuthorization\"=ApiKey `hunter2 sK7qP2mX9vR4tL8w", "hunter2"},
+		{"x password=VsynthAuthorization\"=ApiKey `hunter2 sK7qP2mX9vR4tL8w", "sK7qP2mX9vR4tL8w"},
+		{`"api_key":"a.b*Authorization* = Digest <604whkv0zv0jv>\" endpwd: abcauthorization: \"OAuth hunter2,`, "hunter2"},
+	} {
+		var s Seen
+		s.CollectToolResult(stdoutResult(t, tc.in))
+		for _, out := range []string{ScrubInline(tc.in), Scrub(tc.in, nil), Scrub("said "+tc.in, &s)} {
+			if strings.Contains(out, tc.cred) {
+				t.Errorf("scrub(%q) = %q, keeps %q", tc.in, out, tc.cred)
+			}
+		}
 	}
 }

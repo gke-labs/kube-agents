@@ -516,6 +516,68 @@ class FetchTest(unittest.TestCase):
         self.assertEqual(summary[FC.SUMMARY_DISK], 4 * each)
         self.assertEqual(summary["left_out"], {"messages": 1})
 
+    # ── #8230: only builds that graded a run supply objects other than alternates. ──
+
+    SLACK_NIGHTLY = {"name": "ci-kube-agents-eval-nightly-slack", "mode": "next", "forge": "github"}
+
+    def test_a_build_that_graded_no_run_supplies_no_messages_variants_or_slots(self):
+        answer = f"answers/{fp(1)}.json"
+        kept = [f"slots/{fp(2)}.json", f"variants/{fp(3)}-{'a' * 16}.json", f"messages/{'b' * 16}.json"]
+        ungraded = [f"slots/{fp(4)}.json", f"variants/{fp(5)}-{'c' * 16}.json", f"messages/{'d' * 16}.json"]
+        self.targets[kept[0]] = self.targets[ungraded[0]] = fp(1)
+        self.objects(VERSION, answer, *kept, *ungraded)
+        self.record("100", 1, {VERSION: [answer, *kept]}, created=NOW - 7 * HOUR)
+        # The Slack nightly records as the lane's mode and forge, newer, and never lists a run.
+        self.record("300", 1, {VERSION: ungraded}, runs=(), created=NOW - 1 * HOUR, job=self.SLACK_NIGHTLY)
+        self.record("300", 2, {VERSION: ungraded}, runs=(), created=NOW, job=self.SLACK_NIGHTLY)
+        original = FC.default_run
+        FC.default_run = self.bucket
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                status = FC.main(["--bucket", BUCKET, "--dest", self.dest, "--version", VERSION])
+        finally:
+            FC.default_run = original
+        summary = json.loads(out.getvalue())
+        self.assertEqual(status, 0)
+        self.assertEqual(summary["fetched"], {"answers": 1, "slots": 1, "variants": 1, "messages": 1})
+        for name in ungraded:
+            self.assertFalse(os.path.exists(FC.object_path(self.dest, name)), name)
+        self.assertEqual(summary[FC.SUMMARY_UNGRADED_BUILD], {"slots": 1, "variants": 1, "messages": 1},
+                         "each object once, however many of the build's records confirmed it")
+        self.assertEqual((summary["records"], summary["builds"], summary["objects"]), (3, 2, 4))
+
+    def test_an_ungraded_builds_newer_messages_leave_a_graded_builds_older_one_its_room(self):
+        graded_message, *newer = [f"messages/{n:016x}.json" for n in (1, 2, 3)]
+        self.objects(VERSION, graded_message, *newer, content="x" * 100)
+        self.record("100", 1, {VERSION: [graded_message]}, created=NOW - 10 * HOUR)
+        self.record("300", 1, {VERSION: newer}, runs=(), created=NOW - 1 * HOUR, job=self.SLACK_NIGHTLY)
+        # Room for one message: newest first would have given it to the ungraded build.
+        result = self.fetcher(max_message_bytes=FC.disk_cost(100)).fetch(self.dest)
+        self.assertEqual(result.by_kind, {"messages": 1})
+        self.assertTrue(os.path.isfile(FC.object_path(self.dest, graded_message)))
+        self.assertEqual(result.left_out, {})
+        self.assertEqual(result.ungraded_build, {"messages": 2})
+
+    def test_an_object_an_ungraded_and_a_graded_build_both_confirmed_comes_in(self):
+        message = f"messages/{'b' * 16}.json"
+        self.objects(VERSION, message)
+        self.record("100", 1, {VERSION: [message]}, created=NOW - 10 * HOUR)
+        self.record("300", 1, {VERSION: [message]}, runs=(), created=NOW - 1 * HOUR, job=self.SLACK_NIGHTLY)
+        result = self.fetcher().fetch(self.dest)
+        self.assertEqual(result.by_kind, {"messages": 1})
+        self.assertEqual(result.ungraded_build, {})
+
+    def test_a_build_whose_newest_record_lists_no_runs_still_supplies_objects_when_an_older_one_does(self):
+        # publish_cache.py rebuilds `runs` each pass; a pass that can't read its verdicts lists none.
+        first, last = f"messages/{'b' * 16}.json", f"messages/{'c' * 16}.json"
+        self.objects(VERSION, first, last)
+        self.record("202", 1, {VERSION: [first]}, created=NOW - 2 * HOUR)
+        self.record("202", 2, {VERSION: [last]}, runs=(), created=NOW)
+        result = self.fetcher().fetch(self.dest)
+        self.assertEqual(result.by_kind, {"messages": 2})
+        self.assertEqual(result.ungraded_build, {})
+
     def test_the_default_message_budget_is_the_lanes(self):
         # hack/ci-env.sh passes REPLAY_LANE_MESSAGE_MAX_BYTES; the default is the same figure.
         env = (pathlib.Path(__file__).resolve().parents[1] / "ci-env.sh").read_text(encoding="utf-8")
@@ -1166,7 +1228,7 @@ class PrintCommitTest(FetchTest):
         status, out, _ = self.main()
         self.assertEqual((status, out), (0, COMMIT_B + "\n"))
 
-    def test_the_night_file_leaves_out_a_build_that_graded_nothing_but_fetches_its_objects(self):
+    def test_the_night_file_and_the_fetch_leave_out_a_build_that_graded_nothing(self):
         self.objects(VERSION, f"answers/{fp(1)}.json", f"answers/{fp(2)}.json")
         self.record("200", 1, {VERSION: [f"answers/{fp(1)}.json"]}, created=NOW - 7 * HOUR, job=self.job(COMMIT_B))
         self.record("300", 1, {VERSION: [f"answers/{fp(2)}.json"]}, runs=(), created=NOW - 1 * HOUR,
@@ -1175,8 +1237,9 @@ class PrintCommitTest(FetchTest):
         result = self.fetcher().fetch(self.dest, self.runs_out, night_out)
         with open(night_out) as handle:
             self.assertEqual(json.load(handle), {"builds": ["200"], "commit_builds": {COMMIT_B: ["200"]}})
-        self.assertEqual(sorted(os.listdir(os.path.join(self.dest, "answers"))), [f"{fp(1)}.json", f"{fp(2)}.json"],
-                         "the ungraded build's objects still come in")
+        self.assertEqual(os.listdir(os.path.join(self.dest, "answers")), [f"{fp(1)}.json"],
+                         "only a build that graded a run supplies objects other than alternates")
+        self.assertEqual(result.ungraded_build, {"answers": 1})
         with open(self.runs_out) as handle:
             self.assertEqual(json.load(handle), {"200": list(GRADED)},
                              "runs as before: a build with none never had an entry")
