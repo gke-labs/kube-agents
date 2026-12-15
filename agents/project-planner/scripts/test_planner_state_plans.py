@@ -601,6 +601,8 @@ class TheManagedListWithAClonePresent(unittest.TestCase):
         script = tmp / "vcs_wrapper.py"
         script.write_text(
             "import importlib.util, json, os, sys\n"
+            # No __pycache__ beside vcs.py: the persona's skills manifest lists every file it ships.
+            "sys.dont_write_bytecode = True\n"
             "from pathlib import Path\n"
             f"sys.path.insert(0, {str(self.PLATFORM_SCRIPTS)!r})\n"
             + ("os.environ['CREDENTIAL_PROXY_TASK_TOKEN_FILE'] = '/var/run/task/token'\n" if task_mode
@@ -619,6 +621,10 @@ class TheManagedListWithAClonePresent(unittest.TestCase):
             "vcs.client.call = call\n"
             "sys.exit(vcs.main(sys.argv[1:]))\n")
         return str(script)
+
+    def tearDown(self):
+        # A run of the real vcs.py leaves no bytecode in the persona.
+        self.assertFalse((self.VCS.parent / "__pycache__").exists(), "a run left __pycache__ beside the persona's vcs.py")
 
     def test_the_review_reads_the_managed_list_after_cloning(self):
         with tempfile.TemporaryDirectory() as tmp:
