@@ -135,7 +135,8 @@ func readTeamBindingsFile(path string) ([]byte, error) {
 // refused at each depth. An empty list is no error: it is the file of an
 // install that has no binding, and it gives no bindings. Each binding must be
 // whole: a name, a member list in
-// which each entry names a backend that a tier member can name and a user,
+// which each entry names a backend that a tier member can name (other than
+// the console, teamBindingBackends) and a user,
 // and a cluster list in which each entry has a name, the three parts of a
 // cluster and a namespace list with no empty entry. The operator renders the
 // file from objects that the API server validated, so a file of another form

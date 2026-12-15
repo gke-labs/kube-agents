@@ -161,9 +161,15 @@ func TestAConsoleMemberRendersUnderTheConsoleLoginsIssuer(t *testing.T) {
 	if env := a2aTierMembershipEnv(withMembers(a2aTestAgent(), members[1])); env != nil {
 		t.Fatalf("a console-only list with no console login check renders %+v; want nothing", env)
 	}
+	// A setting the operator won't render (a cluster-local key set) is no
+	// check to the gateway, so console entries stay out.
 	agent.Spec.Integration = &agentv1alpha1.PlatformAgentIntegrationSpec{Console: &agentv1alpha1.ConsoleIntegrationSpec{
-		IdentityToken: &agentv1alpha1.ConsoleIdentityTokenSpec{Issuer: "https://login.example.com", Audiences: []string{"kube-agents"}},
+		IdentityToken: &agentv1alpha1.ConsoleIdentityTokenSpec{Issuer: "https://login.example.com", Audiences: []string{"kube-agents"}, JWKSURI: "https://dex.auth.svc.cluster.local/keys"},
 	}}
+	if env := a2aTierMembershipEnv(agent); len(env) != 1 || env[0].Value != "gchat:alice@x.com=oncall" {
+		t.Fatalf("with an unrendered console login check: env = %+v", env)
+	}
+	agent.Spec.Integration.Console.IdentityToken.JWKSURI = "https://login.example.com/keys"
 	if env := a2aTierMembershipEnv(agent); len(env) != 1 || env[0].Value != "gchat:alice@x.com=oncall,console:alice=oncall" {
 		t.Fatalf("with a console login check: env = %+v", env)
 	}
@@ -206,5 +212,19 @@ func TestTierMembershipAdmissionWithoutTierAccess(t *testing.T) {
 	errs, _ = ValidateTierMembership(context.Background(), c, nil, withMembers(a2aTestAgent(), agentv1alpha1.TierMember{Backend: "slack", User: "U1", Tier: "developer-team"}), path)
 	if len(errs) != 1 {
 		t.Fatalf("a legacy tier passed without Tier access: %v", errs)
+	}
+}
+
+// Admission refuses a console member whose user holds a control character:
+// no login token's subject holds one, so the person would silently stay at
+// read.
+func TestAConsoleMemberWithAControlCharacterIsRefused(t *testing.T) {
+	path := field.NewPath("spec", "tiers", "membership")
+	errs, err := ValidateTierMembership(context.Background(), nil, nil, withMembers(a2aTestAgent(),
+		agentv1alpha1.TierMember{Backend: "console", User: "alice\x1b", Tier: "read"},
+		agentv1alpha1.TierMember{Backend: "console", User: "bob", Tier: "read"},
+	), path)
+	if err != nil || len(errs) != 1 || errs[0].Field != "spec.tiers.membership[0].user" {
+		t.Fatalf("errs = %v, err = %v; want one refusal of the first user", errs, err)
 	}
 }

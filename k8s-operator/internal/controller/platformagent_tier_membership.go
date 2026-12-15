@@ -39,15 +39,6 @@ func consoleMemberUsable(user string) bool {
 	return user != ""
 }
 
-// consoleMemberIssuer is the issuer a console member's subject is under:
-// the console login check's, the one issuer the gateway accepts tokens from,
-// or "" when the PlatformAgent sets no console login check.
-func consoleMemberIssuer(agent *agentv1alpha1.PlatformAgent) string {
-	if agent.Spec.Integration == nil || agent.Spec.Integration.Console == nil || agent.Spec.Integration.Console.IdentityToken == nil {
-		return ""
-	}
-	return agent.Spec.Integration.Console.IdentityToken.Issuer
-}
 
 // ValidateTierMembership checks spec.tiers.membership at admission (#3659):
 //   - a member's tier mustn't be unattended, the built-in or a Tier of that
@@ -109,6 +100,13 @@ func ValidateTierMembership(ctx context.Context, c client.Reader, old, agent *ag
 			errs = append(errs, field.Duplicate(p, m.Backend+":"+m.User))
 		}
 		seen[key] = true
+		// A console user no verified token could carry: refused here so
+		// the person isn't silently left at read (the render leaves such
+		// an entry out on a cluster without this webhook).
+		if m.Backend == consoleMemberBackend && !consoleMemberUsable(m.User) {
+			errs = append(errs, field.Invalid(p.Child("user"), m.User,
+				"a console member's user is the login token's subject, which never holds a control character"))
+		}
 		switch {
 		case slices.Contains(legacyTierNames, m.Tier):
 			errs = append(errs, field.Invalid(p.Child("tier"), m.Tier,
