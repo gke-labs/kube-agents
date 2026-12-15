@@ -453,3 +453,28 @@ func TestAnUnstartedEndIsNotCountedBeforeItsTombstoneIsWritten(t *testing.T) {
 		t.Errorf("%d terminals with no tombstone written, want none", n)
 	}
 }
+
+// metricsWorkerStateLabels names every terminal state lib knows, and no other:
+// a terminal state added to lib.TaskState.Terminal without a label here would
+// be counted as "other", and a label here for a state that isn't terminal
+// would be seeded but never counted.
+func TestWorkerStateLabelsAreTheTerminalStates(t *testing.T) {
+	labels := map[string]bool{}
+	for _, label := range metricsWorkerStateLabels {
+		labels[label] = true
+	}
+	all := []lib.TaskState{
+		lib.StateSubmitted, lib.StateWorking, lib.StateInputRequired, lib.StateCompleted,
+		lib.StateFailed, lib.StateCanceled, lib.StateRejected, lib.StateAuthRequired,
+	}
+	for _, state := range all {
+		if state.Terminal() != labels[string(state)] {
+			t.Errorf("state %q: Terminal() is %v, but a worker_state label: %v", state, state.Terminal(), labels[string(state)])
+		}
+	}
+	for label := range labels {
+		if label != metricsLabelOther && label != workerStateUnstated && !lib.TaskState(label).Terminal() {
+			t.Errorf("worker_state label %q is not a terminal state", label)
+		}
+	}
+}
