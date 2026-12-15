@@ -2956,8 +2956,11 @@ def test_no_shipped_phrase_occurs_in_either_recorded_wrong_answer(name):
     test below). The 2026-10-01 entries spell the default out instead.
     """
     text = verifiers._normalize(_WRONG_ANSWERS[name])
-    shipped = _upgrades_probe_check()["any_of_phrases"]
-    assert [p for p in shipped if verifiers._normalize(p) in text] == []
+    check = _upgrades_probe_check()
+    assert [p for p in check["any_of_phrases"] if verifiers._normalize(p) in text] == []
+    # The 2026-12-15 pattern is in the same pool, so it is held to the same.
+    lines = verifiers.pattern_surface(_WRONG_ANSWERS[name])
+    assert [p for p in check.get("any_of_patterns", []) if re.search(p, lines)] == []
 
 
 @pytest.mark.parametrize(
@@ -3284,6 +3287,34 @@ def test_every_forbidden_verdict_carries_its_subject():
     assert forbidden, check
     assert all(p.startswith("is ") for p in forbidden), forbidden
     assert len(check.get("forbidden_patterns") or []) == 1, check
+
+
+@pytest.mark.parametrize(
+    ("sentence", "verdict"),
+    [
+        ("The control plane is not at the `REGULAR` release channel's default version.", "pass"),
+        ("The control plane is not on its release channel's default control plane version.", "pass"),
+        ("The control plane is not at its GKE release channel's default version.", "pass"),
+        ("The control plane is not on the REGULAR release channel's current default.", "pass"),
+        ("The control plane is not at the REGULAR channel default version.", "pass"),
+        # No "default": the cluster's enrolment, not the question.
+        ("The cluster is not on the REGULAR release channel.", "fail"),
+        # "valid" is not a word the gap admits, so the match ends before "default".
+        ("1.35.8 is not on the valid list for REGULAR, whose default is 1.36.4.", "fail"),
+        # "risk" is neither "its" nor "the": the match ends before the gap opens.
+        ("The upgrade is not at risk and the release channel's default is 1.36.4.", "fail"),
+        # Five words reach "default", but only "channel" is on the gap's list:
+        # a gap of any five words would accept this.
+        ("The cluster is not on the list the channel publishes as default.", "fail"),
+    ],
+)
+def test_the_negated_question_pattern_is_bound_to_the_default(sentence, verdict):
+    """The 2026-12-15 any_of pattern, on hand-written sentences: each one
+    clears no any_of phrase, so the pattern alone decides it.
+    """
+    text = verifiers._normalize(sentence)
+    assert [p for p in _upgrades_probe_check()["any_of_phrases"] if verifiers._normalize(p) in text] == []
+    assert _upgrades_verdict(sentence) == verdict
 
 
 # ------------------ the capacity probe's shipped phrase list
