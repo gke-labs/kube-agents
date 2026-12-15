@@ -775,6 +775,27 @@ class LinearJwtShapeTest(unittest.TestCase):
                 self.assertTrue(finishes_within(8.0, redact, text), "not linear")
 
 
+class UrlPasswordBeforeJwtTest(unittest.TestCase):
+    """A password in a URL is read before a JWT, as the gateway reads them, and a cut
+    text's earliest shape start wins."""
+
+    def test_a_url_password_holding_a_jwt_run_goes_whole(self) -> None:
+        text = "db: postgres://admin:s3cret-eyJ" + "A" * 8 + "." + "B" * 8 + "." + "C" * 8 + "@db:5432 end"
+        for redact in (cs.redact, lambda t: cs.redact_tool_output_counted(t)[0]):
+            with self.subTest(redact=redact):
+                self.assertEqual(f"db: {cs.REDACTED}db:5432 end", redact(text))
+
+    def test_a_cut_url_password_holding_a_jwt_lead_goes_from_the_scheme(self) -> None:
+        text = "DATABASE_URL=postgres://admin:s3cret-eyJhbGci"
+        redacted, _ = cs.redact_tool_output_counted(text)
+        self.assertEqual(("DATABASE_URL=" + cs.REDACTED, 1), cs.redact_cut_tail(redacted))
+
+    def test_a_jwt_alone_is_still_a_jwt(self) -> None:
+        text = "token eyJ" + "A" * 8 + "." + "B" * 8 + "." + "C" * 8 + " end"
+        self.assertEqual("a signed JWT", cs.find_credential_shape(text))
+        self.assertEqual(f"token {cs.REDACTED} end", cs.redact(text))
+
+
 class JwtOverlapTest(unittest.TestCase):
     """A JWT that starts inside an earlier match's last part and runs on past it is masked through to its end."""
 

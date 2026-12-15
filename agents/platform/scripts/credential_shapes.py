@@ -156,13 +156,16 @@ CREDENTIAL_SHAPES: tuple[tuple[str, Any], ...] = (
     ),
     ("a Slack token", re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}")),
     ("an authorization header value", HEADER_VALUE_REDACT),
-    # The proxy's grammar (8+ per segment) rather than the chart's (10+): the
-    # looser one matches everything the stricter one does.
-    ("a signed JWT", _JwtShape(re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"))),
+    # Before the JWT, as in the gateway's redactor (`_redact_credentials`): a
+    # password that holds a JWT-shaped run goes whole with its scheme and user,
+    # where the JWT's mask first would leave the URL grammar nothing to match.
     (
         "a password in a URL",
         re.compile(r"\b[a-zA-Z][a-zA-Z0-9+.-]{0,31}://" + URL_USER_GRAMMAR + ":" + URL_PASSWORD_GRAMMAR + "@"),
     ),
+    # The proxy's grammar (8+ per segment) rather than the chart's (10+): the
+    # looser one matches everything the stricter one does.
+    ("a signed JWT", _JwtShape(re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"))),
 )
 
 
@@ -748,8 +751,11 @@ def redact_cut_tail(text: str) -> tuple[str, int]:
         return text[: after_mask.start()] + REDACTED, 1
     offset = max(0, len(text) - CUT_TAIL_WINDOW_CHARS)
     window = text[offset:]
-    for pattern in CUT_PREFIX_SHAPES:
-        match = pattern.search(window)
-        if match is not None:
-            return text[: offset + match.start()] + _kept_lead(match) + REDACTED, 1
+    # The match that starts first, whichever shape it is (list order breaks a
+    # tie): a later shape's start inside an earlier one's span (a JWT's lead in
+    # a URL's password) would otherwise leave the earlier one's start in place.
+    matches = [match for match in (pattern.search(window) for pattern in CUT_PREFIX_SHAPES) if match is not None]
+    if matches:
+        match = min(matches, key=lambda m: m.start())
+        return text[: offset + match.start()] + _kept_lead(match) + REDACTED, 1
     return text, 0
