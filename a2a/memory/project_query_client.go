@@ -75,6 +75,13 @@ func RequestProjectQuery(ctx context.Context, nc *nats.Conn, req ProjectQueryReq
 // forge at github.com (configuredServedForges), no entry counts; a
 // served_forges value that can't be read is an error.
 func ConfiguredProjectRepos() ([]string, error) {
+	// served_forges first: a value that can't be read fails the list even
+	// when the list is missing or yields no key, so the refusal names it.
+	host := configuredGitHubHost()
+	served, err := configuredServedForges(host)
+	if err != nil {
+		return nil, err
+	}
 	_, _, projectPath := gitopsStateFilePaths()
 	raw, err := readFileViaRoot(projectPath)
 	if err != nil {
@@ -83,14 +90,9 @@ func ConfiguredProjectRepos() ([]string, error) {
 		}
 		return nil, err
 	}
-	host := configuredGitHubHost()
 	slugs, err := parseProjectReposStrict(raw, host)
 	if err != nil || len(slugs) == 0 {
 		return slugs, err
-	}
-	served, err := configuredServedForges(host)
-	if err != nil {
-		return nil, err
 	}
 	if !served[githubRepoType+":"+githubCanonicalHost] {
 		return nil, nil
@@ -178,6 +180,12 @@ func parseProjectReposStrict(raw []byte, installHost string) ([]string, error) {
 // keys but never matches. A served_forges value that can't be read is an
 // error.
 func ConfiguredManagedRepos() ([]string, error) {
+	// served_forges first, as ConfiguredProjectRepos reads it.
+	host := configuredGitHubHost()
+	served, err := configuredServedForges(host)
+	if err != nil {
+		return nil, err
+	}
 	managedPath, _, _ := gitopsStateFilePaths()
 	raw, err := readFileViaRoot(managedPath)
 	if err != nil {
@@ -186,14 +194,9 @@ func ConfiguredManagedRepos() ([]string, error) {
 		}
 		return nil, err
 	}
-	host := configuredGitHubHost()
 	keys, err := parseManagedReposStrict(raw, host)
 	if err != nil || len(keys) == 0 {
 		return keys, err
-	}
-	served, err := configuredServedForges(host)
-	if err != nil {
-		return nil, err
 	}
 	return slices.DeleteFunc(keys, func(key string) bool { return !served[repoKeyForge(key)] }), nil
 }

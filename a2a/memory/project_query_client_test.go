@@ -383,3 +383,35 @@ func TestConfiguredProjectReposCountsWhatTheBrokerKeysForGitHub(t *testing.T) {
 		}
 	}
 }
+
+// A served_forges value that can't be read makes both lists unreadable, even
+// when a list is missing, empty or yields no key, so the refusal names the
+// broken key rather than reading as an unlisted repository.
+func TestAnUnreadableServedForgesKeyFailsAListThatYieldsNoKey(t *testing.T) {
+	for name, list := range map[string]string{
+		"missing":           "",
+		"empty":             `[]`,
+		"only skipped keys": `[{"type":"github","url":"https://github.com/acme/app?x=1"}]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("GITOPS_STATE_PATH", dir)
+			if err := os.WriteFile(filepath.Join(dir, servedForgesStateKey), []byte("junk"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if list != "" {
+				for _, f := range []string{"managed_repos", "project_repos"} {
+					if err := os.WriteFile(filepath.Join(dir, f), []byte(list), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if got, err := ConfiguredManagedRepos(); err == nil {
+				t.Errorf("managed list: read as %v, want an error", got)
+			}
+			if got, err := ConfiguredProjectRepos(); err == nil {
+				t.Errorf("project list: read as %v, want an error", got)
+			}
+		})
+	}
+}
