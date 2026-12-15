@@ -5,6 +5,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -534,6 +535,154 @@ class PackageReleaseBundleTest(unittest.TestCase):
         content = _PACKAGE_SCRIPT.read_text()
         self.assertIn('${archive_paths[@]+"${archive_paths[@]}"}', content)
 
+
+_LIST_ASSET = "validated-capabilities.json"
+_PUBLISH_BUILDS = "kube-agents-evals-nightly-logs/logs/ci-kube-agents-validated-capabilities-publish"
+_PUBLISHED_LIST = {"schema": 1, "release": "0.2.0", "commit": "6" * 40, "graded_release": "0.2.0", "cases": ["b", "a"]}
+
+
+def _write_fake_gcloud(bin_dir, bucket_root, log):
+    """gcloud storage ls/cp over a local directory standing in for gs://: no real bucket is read."""
+    script = pathlib.Path(bin_dir) / "gcloud"
+    script.write_text(
+        f"""#!{shutil.which("python3")}
+import pathlib, shutil, sys
+root = pathlib.Path({str(bucket_root)!r})
+with open({str(log)!r}, "a") as log:
+    log.write(" ".join(sys.argv[1:]) + "\\n")
+verb, args = sys.argv[2], sys.argv[3:]
+local = lambda url: root / url[len("gs://") :].rstrip("/")
+if verb == "ls":
+    path = local(args[0])
+    if not path.is_dir() or not any(path.iterdir()):
+        sys.exit("ERROR: One or more URLs matched no objects")
+    for child in sorted(path.iterdir()):
+        print(args[0].rstrip("/") + "/" + child.name + ("/" if child.is_dir() else ""))
+elif verb == "cp":
+    source = local(args[0])
+    if not source.is_file():
+        sys.exit("ERROR: One or more URLs matched no objects")
+    shutil.copy(source, pathlib.Path(args[1]) / source.name)
+else:
+    sys.exit(f"fake gcloud: unexpected {{sys.argv[1:]}}")
+"""
+    )
+    script.chmod(0o755)
+
+
+def _write_tag_resolving_git(bin_dir, version, commit):
+    """git as it is, except that refs/tags/<version> names `commit`: the checkout need hold no such tag."""
+    real = pathlib.Path(bin_dir) / "git"
+    target = os.path.realpath(real)
+    real.unlink()
+    real.write_text(
+        f"""#!/bin/sh
+if [ "$1" = "rev-parse" ] && [ "$2" = "--verify" ] && [ "$3" = "refs/tags/{version}^{{commit}}" ]; then
+  echo "{commit}"
+  exit 0
+fi
+exec "{target}" "$@"
+"""
+    )
+    real.chmod(0o755)
+
+
+class CarryValidatedListTest(unittest.TestCase):
+    """The release carries the newest list the publish periodic wrote, and is never blocked by it."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = pathlib.Path(tmp.name)
+        self.dist = self.root / "dist"
+        self.bucket = self.root / "bucket"
+        self.bucket.mkdir()
+        self.gcloud_log = self.root / "gcloud.log"
+        self.head = subprocess.check_output(["git", "-C", str(_REPO_ROOT), "rev-parse", "HEAD"], text=True).strip()
+        # The tag names another commit than the one packaged, so the list's commit shows which was used.
+        self.tagged = subprocess.check_output(["git", "-C", str(_REPO_ROOT), "rev-parse", "HEAD~1"], text=True).strip()
+        self.bin_dir = link_python3(create_minimal_tools_bin(self.root))
+        create_mock_helm_binary(self.bin_dir)
+        create_mock_syft_binary(self.bin_dir)
+        create_mock_go_binary(self.bin_dir)
+        _write_fake_gcloud(self.bin_dir, self.bucket, self.gcloud_log)
+        _write_tag_resolving_git(self.bin_dir, MOCK_RELEASE_BUNDLE_VERSION, self.tagged)
+
+    def publish_build(self, build, listed=_PUBLISHED_LIST, result="SUCCESS"):
+        build_dir = self.bucket / _PUBLISH_BUILDS / str(build)
+        (build_dir / "artifacts").mkdir(parents=True)
+        (build_dir / "finished.json").write_text(json.dumps({"result": result}))
+        if listed is not None:
+            (build_dir / "artifacts" / _LIST_ASSET).write_text(json.dumps(listed))
+
+    def package(self):
+        env = {
+            "VEX_STATEMENTS_FILE": empty_vex_statements_file(self),
+            "PATH": str(self.bin_dir),
+            "DIST_DIR": str(self.dist),
+            "CI": "true",
+            "REGISTRY_PREFIX": MOCK_DEFAULT_REGISTRY_PREFIX,
+            "TARGET_COMMIT": self.head,
+        }
+        proc = subprocess.run(
+            ["bash", str(_PACKAGE_SCRIPT), MOCK_RELEASE_BUNDLE_VERSION],
+            capture_output=True,
+            text=True,
+            env=get_isolated_test_env(overrides=env),
+            cwd=str(_REPO_ROOT),
+        )
+        self.assertEqual(proc.returncode, 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+        return proc
+
+    def checksummed(self):
+        lines = (self.dist / "checksums.txt").read_text().splitlines()
+        return dict(reversed(line.split(maxsplit=1)) for line in lines)
+
+    def test_the_carried_list_is_packaged_restamped_and_listed_in_the_checksums(self):
+        self.publish_build(7)
+        proc = self.package()
+        listed = self.dist / _LIST_ASSET
+        self.assertEqual(
+            json.loads(listed.read_text()),
+            {"schema": 1, "release": MOCK_RELEASE_BUNDLE_VERSION, "commit": self.tagged, "graded_release": "0.2.0", "cases": ["a", "b"]},
+        )
+        self.assertEqual(self.checksummed().get(_LIST_ASSET), hashlib.sha256(listed.read_bytes()).hexdigest())
+        self.assertNotIn("::warning::", proc.stdout + proc.stderr)
+        self.assertIn(f"gs://{_PUBLISH_BUILDS}/", self.gcloud_log.read_text())
+
+    def test_no_list_to_carry_ships_the_release_with_a_warning_and_no_list(self):
+        for builds in ({}, {7: "FAILURE"}):
+            with self.subTest(builds=builds):
+                shutil.rmtree(self.bucket)
+                self.bucket.mkdir()
+                for build, result in builds.items():
+                    self.publish_build(build, result=result)
+                proc = self.package()
+                self.assertIn(f"::warning::No Validated Capabilities list carried into {MOCK_RELEASE_BUNDLE_VERSION}", proc.stdout)
+                self.assertFalse((self.dist / _LIST_ASSET).exists())
+                self.assertNotIn(_LIST_ASSET, self.checksummed())
+                self.assertTrue((self.dist / f"kube-agents-{MOCK_RELEASE_BUNDLE_VERSION}.tar.gz").exists())
+
+    def test_a_malformed_published_list_ships_the_release_with_a_warning_and_no_list(self):
+        self.publish_build(7, {**_PUBLISHED_LIST, "graded_release": "0.1.0"})
+        proc = self.package()
+        self.assertIn("::warning::", proc.stdout)
+        self.assertFalse((self.dist / _LIST_ASSET).exists())
+
+    def test_an_unreachable_bucket_ships_the_release_with_a_warning_and_no_list(self):
+        (self.bin_dir / "gcloud").unlink()
+        proc = self.package()
+        self.assertIn("::warning::", proc.stdout)
+        self.assertFalse((self.dist / _LIST_ASSET).exists())
+
+    def test_a_list_an_earlier_run_left_is_removed_when_none_is_carried(self):
+        self.publish_build(7)
+        self.package()
+        self.assertTrue((self.dist / _LIST_ASSET).exists())
+        shutil.rmtree(self.bucket / _PUBLISH_BUILDS)
+        self.package()
+        self.assertFalse((self.dist / _LIST_ASSET).exists(), "the earlier run's list should be removed")
+        self.assertNotIn(_LIST_ASSET, self.checksummed())
 
 if __name__ == "__main__":
     unittest.main()
