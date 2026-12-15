@@ -496,7 +496,10 @@ def _go_trim(value: Any) -> str:
 def _whole_number_in(value: Any, lo: int, hi: int) -> bool:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return False
-    return float(value).is_integer() and lo <= value <= hi
+    if isinstance(value, int):
+        # Exact, and no float() of an integer too large for one.
+        return lo <= value <= hi
+    return value.is_integer() and lo <= value <= hi
 
 
 def _gate_refusals(at: str, item: Any) -> list[str]:

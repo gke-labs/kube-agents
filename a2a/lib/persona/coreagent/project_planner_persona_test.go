@@ -29,7 +29,7 @@ var projectPlannerVendored = map[string]string{
 }
 
 // The persona loads and renders for core-agent with read_file and shell
-// alone (no web search, no MCP server), its four skills, and one optional
+// alone (no web search, no MCP server), its five skills, and one optional
 // parameter, dry_run, which the review's canary sets: a consult names no
 // target, and neither does the weekly review.
 func TestTheProjectPlannerPersonaRendersWhole(t *testing.T) {
