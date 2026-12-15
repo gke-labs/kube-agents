@@ -334,17 +334,11 @@ KNOWN_UNREGISTERED = {
     "project-review-names-no-candidate-past-the-cap": (
         "#8281: needs the project-review-canary built-in row with its schedule-table entry, and a project repository on each CI pool project (#8490)"
     ),
-    # The drift canary's case (#5620). It needs an install with
+    # The ai-security-audit canary's case (#5620). It needs an install with
     # profiles.fleetAudit on, the schedule reconciler on (A2A_AGENT_SCHEDULES)
     # and `unattended` on the cluster profile's card, which only the
-    # fleet-audit lane sets (hack/eval/fleet-audit-lane-cases.txt, #7832). The
-    # entry goes when the case joins that file.
-    "fleet-drift-canary-votes-over-child-records": (
-        "#5620: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which only the fleet-audit lane sets; joins its file once measured"
-    ),
-    # The ai-security-audit canary's case (#5620), on the drift canary's terms
-    # above: the same install needs, which only the fleet-audit lane sets. The
-    # entry goes when the case joins hack/eval/fleet-audit-lane-cases.txt.
+    # fleet-audit lane sets. The entry goes when the case joins
+    # hack/eval/fleet-audit-lane-cases.txt.
     "ai-security-canary-shadow-run-stores-only": (
         "#5620: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which only the fleet-audit lane sets; joins its cases file once its greens are recorded"
     ),
