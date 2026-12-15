@@ -1221,7 +1221,10 @@ class ScriptModeTests(NudgeHarness):
         self.assertFalse(nudge.script_mode({nudge.SCRIPT_MODE_ENV: " "}))
         self.assertFalse(nudge.dry_run({nudge.DRY_RUN_ENV: "true"}))
         self.assertTrue(nudge.script_mode({nudge.SCRIPT_MODE_ENV: "/t"}))
-        for value, want in (("true", True), ("1", True), (" YES ", True), ("false", False), ("", False), ("0", False)):
+        for value, want in (
+            ("true", True), ("1", True), (" YES ", True), ("on", True), ("ture", True), ("y", True),
+            ("false", False), ("", False), ("0", False), (" No ", False), ("off", False),
+        ):
             with self.subTest(value=value):
                 self.assertEqual(nudge.dry_run({nudge.SCRIPT_MODE_ENV: "/t", nudge.DRY_RUN_ENV: value}), want)
 

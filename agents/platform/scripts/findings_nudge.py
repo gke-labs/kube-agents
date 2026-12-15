@@ -59,9 +59,12 @@ Script mode: the same script can run as a helpers profile's built-in script
 task (#5622), where the worker hands it a task credential
 (``CREDENTIAL_PROXY_TASK_TOKEN_FILE``) and its parameters as ``KA_PARAM_<NAME>``.
 There a quiet run prints exactly ``[SILENT]``, since the gateway posts an empty
-result; and ``KA_PARAM_DRY_RUN`` set to true reads and paces but changes
-nothing: no snooze expiry, no marks, no state or card written, and it prints
-``[SILENT]`` with only counts on stderr. :func:`report_envelope` builds the
+result; and ``KA_PARAM_DRY_RUN`` set to anything but an explicit false reads
+and paces but changes nothing: no snooze expiry, no marks, no state or card
+written, and it prints ``[SILENT]``, so a canary beside the Hermes job posts
+nothing. Its counts go to stderr, which the worker keeps only by size, so a
+dry run's visible result is its exit status; recording the counts in the run's
+own record comes with the run-record store. :func:`report_envelope` builds the
 ``kube-agents.report/v1`` object for a run's nudge; nothing stores it yet.
 Run as the Hermes job, the script behaves as described above.
 """
@@ -155,7 +158,9 @@ LOG_PREFIX = "findings_nudge"
 # Script mode (#5622): only a profile worker sets this, for a script task.
 SCRIPT_MODE_ENV = "CREDENTIAL_PROXY_TASK_TOKEN_FILE"
 DRY_RUN_ENV = "KA_PARAM_DRY_RUN"
-DRY_RUN_TRUE = frozenset({"1", "true", "yes"})
+# Only an explicit false (or no value) means a live run: a misspelled true is
+# a dry run, not a mutating one.
+DRY_RUN_FALSE = frozenset({"", "0", "false", "no", "off"})
 # What a quiet script-mode run prints: the gateway trims a script's result and
 # posts anything but this, an empty result included.
 SILENT_MARKER = "[SILENT]"
@@ -449,7 +454,7 @@ def script_mode(env=None) -> bool:
 def dry_run(env=None) -> bool:
     """Whether a script-mode run was asked to change nothing (KA_PARAM_DRY_RUN)."""
     env = os.environ if env is None else env
-    return script_mode(env) and (env.get(DRY_RUN_ENV) or "").strip().lower() in DRY_RUN_TRUE
+    return script_mode(env) and (env.get(DRY_RUN_ENV) or "").strip().lower() not in DRY_RUN_FALSE
 
 
 class StateStore(Protocol):
@@ -1222,7 +1227,8 @@ def _run(clock, store: StateStore | None, dry: bool, out, scripted: bool) -> int
         return _report_failure(store, state, today)
 
     if dry:
-        # Counts only: finding text stays out of the task's logs.
+        # Counts only, so finding text stays out of the task's logs. The worker
+        # keeps a script's stderr only by size: this line is for a local run.
         sys.stderr.write(
             f"{LOG_PREFIX}: dry run: would add {len(plan.add)}, remind {len(plan.remind)}, "
             f"name {len(plan.blocking)} blocking, daily part {'yes' if daily else 'no'}; changed nothing\n"
