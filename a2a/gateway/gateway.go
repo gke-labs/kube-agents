@@ -241,6 +241,8 @@ func (g *Gateway) startFresh(ctx context.Context, rec *SessionRecord, promptID s
 	if err := g.reg.DropDoorTasks(ctx, rec); err != nil {
 		g.log.Warn("fresh conversation: door task index cleanup failed", "conversation", rec.Key, "err", err)
 	}
+	// A fresh conversation withdraws any change still waiting for a confirm.
+	g.voidProposals(ctx, rec.Key, nil)
 	// A detached task's routing goes with the record, as the reaper drops it:
 	// its stragglers would find no record to land on.
 	if rec.ActiveTask != nil {
@@ -530,6 +532,13 @@ type Gateway struct {
 	// landed in, for a reply there to be answered with it
 	// (schedule_threads.go); nil keeps nothing.
 	reportIncidents reportIncidentWriter
+	// proposals is the registered kinds of a change a person confirms
+	// first (confirm.go), proposalKV the proposals bucket when a test
+	// sets it (else bound per call), and proposalClock what a proposal's
+	// expiry is read against: time.Now, unless a test steps it.
+	proposals     proposalKinds
+	proposalKV    jetstream.KeyValue
+	proposalClock func() time.Time
 	// reportStore reads a builtin audit run's report from the report store
 	// through the broker (report_store.go); nil reads nothing, and every
 	// report is the run's result.
@@ -1938,17 +1947,29 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	if g.spawner != nil && parksAtCap(backend) && !g.unpostableTrigger(msg.Conversation) {
 		ctx = withParkableTurn(ctx, msg)
 	}
+	// A press of a proposal's Confirm or Cancel (confirm.go) is the
+	// gateway's whatever the conversation is doing, and never a turn: the
+	// stored proposal decides who may answer and what is applied, and the
+	// session record is neither read nor written, so a press on a card
+	// after "/new" does not bring back the record "/new" removed. Answered
+	// before the session-cap line, which would otherwise queue it.
+	if id, confirm, ok := parseProposalAnswer(msg.Text); ok && msg.Intent == "" {
+		presser := TaskRequester{Backend: backend, Subject: requesterSubject(g.ps, backend, msg.AuthorID)}
+		g.answerProposal(ctx, msg.Conversation, presser, msg, backend, id, confirm)
+		return
+	}
 	rec, err := g.reg.Get(ctx, msg.Conversation)
 	if err != nil {
 		g.log.Error("session lookup failed", "conversation", msg.Conversation, "err", err)
 		return
 	}
 	// A press on a choice the gateway owns answers the prompt it was drawn
-	// on, and the "/new" prompt is the only such prompt. With none open (it
-	// was answered, lapsed, set aside, or its record went with a fresh
-	// start), the press is dropped: nobody typed it, so it is no turn, and a
-	// double click or a late press must not start a task reading "yes".
-	if msg.GatewayPress && (rec == nil || rec.FreshPrompt == nil) {
+	// on, and past a confirm card's (answered above) the "/new" prompt is
+	// the only such prompt. With none open (it was answered, lapsed, set
+	// aside, or its record went with a fresh start), the press is dropped:
+	// nobody typed it, so it is no turn, and a double click or a late press
+	// must not start a task reading "yes".
+	if msg.GatewayPressOn != "" && (rec == nil || rec.FreshPrompt == nil) {
 		g.log.Info("dropping a press on a gateway prompt that is no longer open", "conversation", msg.Conversation, "backend", backend)
 		return
 	}
@@ -2110,6 +2131,10 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	// A conversation with a turn waiting at the session cap: what a later
 	// message does waits behind that turn, but a stop or a status ask is
 	// answered now (routeParked).
+	if stopping {
+		// The stopper's own change still waiting for a confirm is withdrawn.
+		g.voidProposals(ctx, rec.Key, &TaskRequester{Backend: backend, Subject: requesterSubject(g.ps, backend, msg.AuthorID)})
+	}
 	// A click on an incident option (isOptionClick) is never a
 	// follow-up: with a task running here, or a turn of this conversation
 	// waiting at the session cap (which the click would be replayed into as
@@ -2128,7 +2153,7 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	// the prompt when it is replayed, unless a task it meets has set it aside.
 	answersFresh := msg.Intent == "" && rec.FreshPrompt != nil && rec.SessionRouted &&
 		(active == nil || active.Detached) && freshAnswer(msg.Text) != 0
-	dropPress := msg.GatewayPress && !answersFresh
+	dropPress := msg.GatewayPressOn != "" && !answersFresh
 	refusedClick := !dropPress && isOptionClick(msg) && !g.leftCapLine(rec.Key, msg) &&
 		((active != nil && !active.Detached) || (msg.capRetry == 0 && g.parkedAtCap(rec.Key)))
 	parked := !dropPress && !refusedClick && g.routeParked(rec, msg, backend, stopping)
