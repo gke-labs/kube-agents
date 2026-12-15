@@ -6731,7 +6731,7 @@ def _skews_first_seen(previous: dict | None, symptoms: list[str] | None, seen_at
     return {key: previous.get(key) or seen_at for key in (symptoms or []) if marker in key}
 
 
-def ledger_after(ledger: dict, reviews: list[dict], clusters: list[dict], seen_at: str, operations: dict[str, list[dict]] | None = None, removed: set[str] | None = None, skip: set[str] | None = None, refreshed: dict[str, list[str]] | None = None, advance: bool = True, attempted: set[str] | None = None, route: str = ROUTE_FULL, since: datetime | None = None, outside: set[str] | None = None) -> dict:
+def ledger_after(ledger: dict, reviews: list[dict], clusters: list[dict], seen_at: str, operations: dict[str, list[dict]] | None = None, removed: set[str] | None = None, skip: set[str] | None = None, refreshed: dict[str, list[str]] | None = None, advance: bool = True, attempted: set[str] | None = None, route: str = ROUTE_FULL, since: datetime | None = None, outside: set[str] | None = None, sinces: Mapping[str, datetime] | None = None) -> dict:
     """Every enumerated cluster's current versions; `last_run` moves only for
     a cluster this run reviewed in full, so a failed or partial read is
     retried next time (`partial_read` records the attempt and re-selects
@@ -6748,8 +6748,11 @@ def ledger_after(ledger: dict, reviews: list[dict], clusters: list[dict], seen_a
     recorded_in_full = reviewed - (outside or set())
 
     def floor_of(key: str) -> datetime | None:
+        # A merged cluster's window hangs off its child's clock (`sinces`),
+        # as its selection did, so what the child reviewed stays recorded.
+        start = (sinces or {}).get(key, since)
         last = parse_ts((entries.get(key) or {}).get("last_run"))
-        return min(since, last) if since and last else since
+        return min(start, last) if start and last else start
 
     partial = {r["cluster"] for r in reviews if r["partial"] and not r["reviewed"]} - (skip or set()) - (outside or set())
     # The gate of every cluster reviewed with an operation in the window,
@@ -7337,7 +7340,7 @@ def collect_fleet(args: argparse.Namespace, *, run: RunFn | None = None, now: da
             errors.append(listing_errors.get(project) or f"{OPERATIONS_READ} list failed")
         if errors:
             row["limitations"] = "reads that failed: " + "; ".join(errors)
-    new_ledger = ledger_after(ledger, reviews, clusters, seen_at, {s.key: s.operations for s in read}, removed, {row["cluster"] for row in upgrading} | set(deferred), refreshed_baselines, advance=not scoped, attempted={s.key for s in read}, route=route, since=since, outside=outside)
+    new_ledger = ledger_after(ledger, reviews, clusters, seen_at, {s.key: s.operations for s in read}, removed, {row["cluster"] for row in upgrading} | set(deferred), refreshed_baselines, advance=not scoped, attempted={s.key for s in read}, route=route, since=since, outside=outside, sinces={key: cluster_since for key, (_, cluster_since) in clocks.items()})
     new_ledger[LEDGER_PROJECTS_KEY] = sorted(new_fleet)
     # A pending gate on an unchanged cluster is read again from its ledger
     # anchors on a full run, inside the budget; the verdict and the family

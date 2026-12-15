@@ -7899,6 +7899,27 @@ class ClusterReviewMergeTest(unittest.TestCase):
             "selfLink": f"https://container.googleapis.com/v1/projects/000000000000/zones/{LOCATION}/operations/operation-gap-{name}",
         }
 
+    def test_a_merge_after_its_children_records_what_each_child_reviewed(self):
+        # A first-seen cluster whose operation ended just inside the child's
+        # `since` window, and before the parent's: the child reviews it, so
+        # the merge's ledger must list it as reviewed, as a run that read
+        # would. Pruned on the parent's `since`, it would be reviewed again
+        # by a later run whose window reaches back that far.
+        gap = timedelta(minutes=5)
+        operations = OPERATIONS + [self.gap_operation(SEEDED, ur.parse_since(None, NOW) + timedelta(seconds=30))]
+        fleet = lambda: FakeFleet(operations=operations)  # noqa: E731
+
+        def recorded():
+            return sorted(o["id"] for o in self.state()[0]["clusters"][SEEDED].get(ur.LEDGER_OPERATIONS_KEY) or [])
+
+        ur.collect_fleet(args(), run=fleet(), now=NOW, session_factory=FakeSession, max_workers=1)
+        direct = recorded()
+        self.assertIn("operation-gap-seeded-a", direct)
+        self.tearDown()
+        self.setUp()
+        ur.merge_reviews(args(), self.results(fleet, NOW), now=NOW + gap)
+        self.assertEqual(recorded(), direct)
+
     def test_a_merge_after_its_children_selects_each_cluster_on_its_childs_clock(self):
         # The parent merges minutes after its children reviewed. An operation
         # that ended in that gap, at the edge of a window that hangs off the
