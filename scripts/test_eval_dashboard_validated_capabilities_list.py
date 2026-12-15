@@ -829,6 +829,12 @@ class FetchTest(unittest.TestCase):
         with self.assertRaises(vcl.FetchError):
             self.fetch()
 
+    def test_a_complete_build_from_before_the_grading_marker_is_still_read(self):
+        # Releases graded before the lane wrote grading-started.json: a full verdict stands on its own.
+        self.bucket.add(JOB, 12, RELEASE, {"a": passes(10)}, graded=False)
+        self.assertEqual(self.fetch(), 1)
+        self.assertEqual(self.listed()["cases"], ["a"])
+
     def test_a_refused_build_leaves_nothing_in_the_copy(self):
         # A later write over the same directory must not read the refused build as complete.
         self.bucket.add(JOB, 12, RELEASE, {"a": passes(10)}, finished="ABORTED")
