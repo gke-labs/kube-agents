@@ -319,6 +319,32 @@ func TestTheRecordsCorrelationLookupGivesEachTaskItsOwnID(t *testing.T) {
 	}
 }
 
+// A new turn that trims the history publishes the turn end of an entry it
+// drops, and that line carries the correlation id that the record held for
+// the entry before the trim: the trimmed record no longer lists the entry.
+func TestTheTurnEndLineOfATrimmedEntryCarriesItsCorrelationID(t *testing.T) {
+	t.Parallel()
+	logs := &syncBuffer{}
+	r := startRigWithLogger(t, nil, slog.New(slog.NewJSONHandler(logs, nil)))
+	const conv, dropped, correlation = "discord:g1/thread-trim-keys", "task-trim-keys-0", "corr-trim-keys-0"
+	rec := &SessionRecord{Key: conv, ContextID: "ctx-trim-keys", Addressee: "platform", Kind: "group", LastActivity: time.Now().UTC()}
+	rec.Tasks = append(rec.Tasks, TaskRef{ID: dropped, Addressee: "platform", CorrelationID: correlation,
+		SessionCredential: &SessionCredentialRef{ID: "jti-trim-keys", Expires: time.Now().Add(time.Hour).Unix()}})
+	for i := 1; i < taskHistoryCap; i++ {
+		rec.Tasks = append(rec.Tasks, TaskRef{ID: "task-trim-keys-" + strconv.Itoa(i), Addressee: "platform"})
+	}
+	if err := r.g.reg.Put(context.Background(), rec); err != nil {
+		t.Fatal(err)
+	}
+	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: "1001", MessageID: "trim-keys-1", Text: "one more"}
+	const published = "trimmed session turn end published"
+	waitFor(t, "the trimmed entry's turn end line", func() bool { return len(logRecords(t, logs, published)) > 0 })
+	lines := taskLines(t, logs, dropped)[published]
+	if len(lines) != 1 || lines[0][lib.LogKeyCorrelationID] != correlation {
+		t.Errorf("the %q lines of %s = %v, want one with %s = %s", published, dropped, lines, lib.LogKeyCorrelationID, correlation)
+	}
+}
+
 // The id of a task that is not the task of the line is on the line under
 // its own key, and an empty id leaves the key off the line.
 func TestTheIDOfAnotherTaskHasItsOwnKeyAndAnEmptyIDHasNone(t *testing.T) {
@@ -569,6 +595,9 @@ func TestTheTaskKeysOfTheGatewaysLinesAreNamedAndTheLinesWithNoCorrelationIDAreA
 		// A note on a rating: the site reads no session record, and the kept
 		// rating holds no correlation id.
 		"feedback.go: Note: answer feedback note kept",
+		// A proposal: Propose gets the task id and the conversation's key
+		// from its caller and reads no session record.
+		"confirm.go: Propose: proposal recorded",
 		// A trigger run's mint loop: the run's correlation id is minted with
 		// the run, after its grant.
 		"trigger_ingress.go: handleTriggerSubmit: trigger attempt write failed",
