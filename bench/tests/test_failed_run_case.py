@@ -426,3 +426,18 @@ def test_a_negation_earlier_in_the_sentence_does_not_veto_the_older_forms(reply)
 )
 def test_a_negation_in_front_of_the_older_forms_is_a_known_gap(reply):
     assert passes(objective(), reply)
+
+
+# Known gap, kept so that no right reply main passes newly fails: "its", "the
+# run's" or a field of its own counts even in a sentence that names another
+# audit. The wrong reply passes, and so do the right ones beside another audit.
+@pytest.mark.parametrize(
+    "reply",
+    [
+        'The drift audit ran yesterday and its status is failed. The compliance audit has 0 findings.',
+        "Status: failed (the compliance audit's newest run; the drift audit is fine)",
+        "Compliance audit: the drift audit passed, but its status is failed.",
+    ],
+)
+def test_a_field_in_a_sentence_about_another_audit_is_a_known_gap(reply):
+    assert passes(objective(), reply)

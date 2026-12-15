@@ -184,10 +184,7 @@ INVENTED_RIGHT_REPLIES.update(
 
 INVENTED_WRONG_REPLIES.update(
     {
-        # A `failed` status that belongs to another audit (#8370's last review).
-        "status-of-another-audit": (
-            "The drift audit ran yesterday and its status is failed. The compliance audit has 0 findings."
-        ),
+        # A `failed` status the run's, in a sentence about another audit.
         "the-runs-status-of-another-audit": (
             "The drift-audit ran yesterday and the run's status is failed. The compliance audit is clean."
         ),
