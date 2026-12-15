@@ -157,7 +157,7 @@ func consoleRead(ctx context.Context, identity *identitytoken.Verifier, ps *Pseu
 	switch {
 	case errors.Is(err, identitytoken.ErrUnchecked):
 		return lib.ConsoleReadAnswer{Code: lib.ConsoleReadUnchecked, Message: "your login could not be checked; try again"}
-	case err != nil || subject == "":
+	case err != nil || !consoleSubjectUsable(subject):
 		return lib.ConsoleReadAnswer{Code: lib.ConsoleReadRefused, Message: "your login was refused; reload the page to sign in again"}
 	}
 	person := TaskRequester{Backend: consoleBackend, Subject: requesterSubject(ps, consoleBackend, consolePersonPrefix+consolePersonID(identity.Issuer(), subject))}

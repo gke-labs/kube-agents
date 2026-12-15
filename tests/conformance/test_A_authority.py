@@ -10249,7 +10249,7 @@ class A3AConsoleTurnRunsAboveReadOnlyForAVerifiedListedPerson(unittest.TestCase)
     def test_A3_a_console_person_is_named_only_after_the_gateway_verifies_the_token(self) -> None:
         src = (h.REPO_ROOT / self._CONSOLE).read_text()
         verify = src.index("subject, err := a.identity.Verify(ctx, f.Token)")
-        refuse = src.index("if err != nil || subject == \"\" {", verify)
+        refuse = src.index("if err != nil || !consoleSubjectUsable(subject) {", verify)
         person = src.index("msg.ConsolePerson = consolePersonID(a.identity.Issuer(), subject)", verify)
         self.assertLess(refuse, person, "the person must be set only after a refusal returns")
         self.assertIn("return issuer + \" \" + subject", h.go_function_body(src, "consolePersonID"))

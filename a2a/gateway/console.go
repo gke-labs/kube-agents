@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/nats-io/nats.go"
 
@@ -201,6 +202,22 @@ const consolePersonPrefix = "console-person:"
 // (the CRD's https pattern), so one space separates the two.
 func consolePersonID(issuer, subject string) string {
 	return issuer + " " + subject
+}
+
+// consoleSubjectUsable reports whether a verified token's subject can name a
+// person: non-empty, with no whitespace or control characters, so no two
+// subjects read as one person and a membership entry, which can't hold
+// them, names it exactly.
+func consoleSubjectUsable(subject string) bool {
+	if subject == "" {
+		return false
+	}
+	for _, r := range subject {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
 }
 
 // consoleIdentityTimeout bounds one token check, a key fetch included.
@@ -625,7 +642,7 @@ func (a *ConsoleAdapter) inbound(m *nats.Msg) (InboundMessage, string, bool) {
 		ctx, cancel := context.WithTimeout(context.Background(), consoleIdentityTimeout)
 		subject, err := a.identity.Verify(ctx, f.Token)
 		cancel()
-		if err != nil || subject == "" {
+		if err != nil || !consoleSubjectUsable(subject) {
 			a.log.Warn("console frame dropped", "reason", "login token", "conversation", conversation, "messageId", f.MessageID, "err", err)
 			// msg, not an empty message: Run posts the notice to
 			// msg.Conversation, as the oversize refusal below does.

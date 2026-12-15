@@ -4,8 +4,13 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"log/slog"
 	"testing"
 	"time"
+
+	"github.com/nats-io/nats.go"
+
+	"github.com/gke-labs/kube-agents/a2a/lib"
 )
 
 // The gateway's own login check, which is the only path for a console turn
@@ -35,5 +40,25 @@ func TestTheGatewaysLoginCheckRefusesEveryOtherToken(t *testing.T) {
 	}
 	if sub, err := keys.v.Verify(context.Background(), good); err != nil || sub != "alice" || keys.v.Issuer() != crIssuer {
 		t.Fatalf("the good token: %q, %v (issuer %q)", sub, err, keys.v.Issuer())
+	}
+}
+
+// A verified token whose subject holds whitespace or a control character
+// names no one: the frame is dropped and the read refused, so no two
+// subjects can read as one person.
+func TestASubjectThatCantNameAPersonIsRefused(t *testing.T) {
+	keys := newCRKeys(t)
+	for _, sub := range []string{"alice bob", " alice", "alice\t", "al\u0000ice"} {
+		tok := keys.token(t, sub, nil)
+		a := &ConsoleAdapter{log: slog.New(slog.DiscardHandler)}
+		a.SetIdentityVerifier(keys.v)
+		b, _ := json.Marshal(ConsoleInFrame{MessageID: "m1", Text: "hi", Token: tok})
+		if msg, notice, ok := a.inbound(&nats.Msg{Subject: "chat.console." + crTokenA + ".in", Data: b}); ok || msg.ConsolePerson != "" || notice == "" {
+			t.Errorf("subject %q: ok=%v person=%q notice=%q, want dropped with a notice", sub, ok, msg.ConsolePerson, notice)
+		}
+		ans := consoleRead(context.Background(), keys.v, crPS, fakeConsoleReader{}, lib.ConsoleReadConversations, crAsk(t, lib.ConsoleReadAsk{Token: tok}))
+		if ans.Code != lib.ConsoleReadRefused {
+			t.Errorf("subject %q: read answered %+v, want refused", sub, ans)
+		}
 	}
 }
