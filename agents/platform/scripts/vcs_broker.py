@@ -89,16 +89,25 @@ import risk_classifier
 import scope_exclude
 from fix_recipes import registry as fix_recipes_registry
 from providers import (
+    BATCH_HEAD_REVISION,
+    BATCH_ISSUE_SHAPES,
+    BATCH_ISSUES_LABELLED,
+    BATCH_PROPOSALS_OPEN,
+    BATCH_ROW_FIELDS,
+    BATCH_ROWS_KEY,
+    BATCH_VERB,
     CliTransport,
     HttpTransport,
     BrokeredCredential,
     Forge,
     ForgeUnsupported,
     IdentityUnknown,
+    ISSUE_VERBS,
     MAX_PAGE_SIZE,
     NoCredential,
     Registry,
     Transport,
+    batch_query,
     pinned_base,
     short_branch,
     tls_refusal as tls_refusal_default,
@@ -121,6 +130,9 @@ FORGE_READ_TOKEN_KEY = "read-token"
 # under everything else.
 DEFAULT_MAX_CLONE_BYTES = 256 << 20  # 256 MiB
 DEFAULT_MAX_BUNDLE_BYTES = 64 << 20  # 64 MiB
+# The variable that overrides the bundle ceiling. `BUNDLE_TOO_LARGE` on `clone`
+# names it, so the refusal and the read cannot name two settings.
+MAX_BUNDLE_BYTES_ENV = "CREDENTIAL_PROXY_MAX_BUNDLE_BYTES"
 # The `snapshot` tar's ceiling, and the variable that overrides it. Below the
 # bundle's: the answer is base64 inside one JSON body, and each of the copies
 # a reply holds (the file, the base64 text, the JSON text, its encoding) is
@@ -408,7 +420,7 @@ def max_bundle_bytes() -> int:
     refuses -- at a size no error code names and no document advertises. It
     reads the ceiling here rather than restating it.
     """
-    return _positive_int("CREDENTIAL_PROXY_MAX_BUNDLE_BYTES", DEFAULT_MAX_BUNDLE_BYTES)
+    return _positive_int(MAX_BUNDLE_BYTES_ENV, DEFAULT_MAX_BUNDLE_BYTES)
 
 
 # How `VcsBroker._scratch` names a directory, and the one grammar that reads
@@ -1073,6 +1085,11 @@ class Binding:
         self.ensure()
         return self.refused_drops(lambda: self.transport().api(method, path, **kwargs))
 
+    def graphql(self, query: str, variables: Mapping[str, Any] | None = None) -> Any:
+        """One request to the forge's GraphQL endpoint, on the credential made current first."""
+        self.ensure()
+        return self.refused_drops(lambda: self.transport().graphql(query, variables))
+
     def whoami(self) -> str:
         """The credential's login, on the credential made current first.
 
@@ -1277,6 +1294,7 @@ class VcsBroker:
                 max_bytes=self._http_max_bytes,
                 whoami_route=forge.whoami_route,
                 whoami_graphql=getattr(forge, "whoami_graphql", ""),
+                graphql_url=getattr(forge, "graphql_url", ""),
                 opener=self._http_opener,
                 outer_deadline=self._request_deadline,
                 ca_file=forge.ca_file,
@@ -1549,8 +1567,12 @@ class VcsBroker:
         an omission. `git bundle create` in a shallow repository succeeds and
         writes a bundle whose boundary revisions name parents the bundle does
         not carry; cloning it fails with "remote did not send all necessary
-        objects". Naming a `branch` is the size control that does work, because
-        it makes the clone single-branch.
+        objects". Naming a `branch` makes the broker's own clone single-branch,
+        which is what the clone ceiling measures. It does not make the bundle
+        smaller: the bundle holds `HEAD` and one branch either way, the named
+        one, else the pinned base, else the remote's default. Nothing in a
+        request brings that history under the bundle ceiling, so
+        `BUNDLE_TOO_LARGE` names the setting that raises it.
 
         With no `branch` named, a repository with a pinned base is checked out
         on that base rather than on the remote's default: the copy is what a
@@ -1619,9 +1641,12 @@ class VcsBroker:
             size = bundle.stat().st_size
             if size > self.max_bundle_bytes:
                 raise WorkspaceError(
-                    f"{bound.repo}'s history is {size} bytes, over the "
-                    f"{self.max_bundle_bytes}-byte ceiling. Name a `branch` to "
-                    "fetch one line of development.",
+                    f"{bound.repo}'s history on {branch} is {size} bytes, over "
+                    f"the {self.max_bundle_bytes}-byte ceiling for a working "
+                    "copy. An admin can raise the ceiling: set "
+                    f"{MAX_BUNDLE_BYTES_ENV} in spec.deployment.env of the "
+                    "PlatformAgent (the chart value "
+                    "platformAgent.deployment.env).",
                     status=413,
                     code="BUNDLE_TOO_LARGE",
                 )
@@ -3920,6 +3945,103 @@ class VcsBroker:
     def label_ensure(self, payload):
         self._refuse_decision_override_labels(payload)
         return self._forge_verb("label-ensure", payload)
+
+    def batch_list(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """One question asked of several repositories: the batch listing.
+
+        `repositories` names them, and `shape` is the one question
+        (`providers.batch_query`): issues updated since a time, open issues
+        carrying a label, the open proposals this install authored, or the
+        head revision. The HTTP layer has held every name to the managed list
+        before this is entered (`batch_repositories`); nothing here widens
+        what it checked, and the answer has one entry for each name asked, in
+        the order asked, and nothing else.
+
+        A forge that declares a size for the shape (`Forge.batch_sizes`)
+        answers with combined requests of at most that many repositories.
+        Any other forge is asked once for each repository. Either way a
+        listing shape answers at most `rows` rows a repository, most recently
+        updated first, and `complete: false` when the forge sent exactly
+        `rows`: it may hold more, and the caller lists that repository with
+        the ordinary paged verb.
+
+        A library verb: no `vcs.py` command runs it. A refusal by a forge
+        fails the whole request, with the calls before it spent.
+        """
+        named = batch_repositories(payload)
+        query = batch_query(payload)
+        shape = query["shape"]
+        # Resolved and checked against what each forge serves before any call.
+        bound = [self._bind({"repository": name}) for name in named]
+        groups: dict[int, list[int]] = {}
+        for index, binding in enumerate(bound):
+            forge = binding.forge
+            if shape in BATCH_ISSUE_SHAPES and not set(ISSUE_VERBS) & set(forge.verbs):
+                raise ForgeUnsupported(
+                    f"{forge.name} has no issue tracker in this install, so `{BATCH_VERB}` cannot "
+                    f"ask it the {shape} shape."
+                )
+            if shape == BATCH_ISSUES_LABELLED:
+                forge.refuse_labels("issue-list", {"labels": [query["label"]]})
+            groups.setdefault(id(forge), []).append(index)
+        answers: list[dict[str, Any]] = [{} for _ in named]
+        for members in groups.values():
+            first = bound[members[0]]
+            asked = dict(query)
+            viewer = ""
+            if shape == BATCH_PROPOSALS_OPEN:
+                # One lookup a forge, on the first repository's credential.
+                viewer = self._viewer(first)
+                if not viewer:
+                    raise IdentityUnknown(first.forge.name)
+                asked["author"] = viewer
+            sizes = getattr(first.forge, "batch_sizes", None) or {}
+            size = sizes.get(shape) if isinstance(sizes, Mapping) else None
+            if isinstance(size, int) and not isinstance(size, bool) and size > 0:
+                for start in range(0, len(members), size):
+                    chunk = members[start : start + size]
+                    lead = bound[chunk[0]]
+                    found = lead.forge.batch_list(lead.graphql, [bound[index].repo for index in chunk], asked)
+                    for index in chunk:
+                        answers[index] = self._batch_entry(shape, (found or {}).get(bound[index].repo), viewer)
+            else:
+                for index in members:
+                    binding = bound[index]
+                    answers[index] = self._batch_entry(
+                        shape, binding.forge.batch_rows(binding.api, binding.repo, asked), viewer
+                    )
+        return {
+            "shape": shape,
+            "repositories": [
+                {"repository": name, "forge": binding.forge.name, "repo": binding.repo, **answer}
+                for name, binding, answer in zip(named, bound, answers)
+            ],
+        }
+
+    @staticmethod
+    def _batch_entry(shape: str, answer: Any, viewer: str) -> dict[str, Any]:
+        """One repository's part of a batch answer, cut to the fields the verb promises.
+
+        A forge's answer that is not the promised shape is a fault, not an
+        empty repository. A `proposals-open` row is kept only when its author
+        is `viewer`.
+        """
+        if not isinstance(answer, dict):
+            raise WorkspaceError(
+                "the forge's answer left out a repository the request named",
+                status=502,
+                code="FORGE_CALL_FAILED",
+            )
+        if shape == BATCH_HEAD_REVISION:
+            return {"revision": str(answer.get("revision") or "")}
+        key = BATCH_ROWS_KEY[shape]
+        rows = [row for row in (answer.get(key) or []) if isinstance(row, dict)]
+        if shape == BATCH_PROPOSALS_OPEN:
+            rows = [row for row in rows if _login_key(str(row.get("author") or "")) == _login_key(viewer)]
+        return {
+            key: [{field: row.get(field) for field in BATCH_ROW_FIELDS[key]} for row in rows],
+            "complete": answer.get("complete") is True,
+        }
 
     def identity(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Who this credential is on this forge, and whether a login may write.
@@ -6467,6 +6589,19 @@ def write_mode_detail(raw: str) -> str:
 # accident of one forge.
 UNGATED_VERBS = frozenset({"capabilities"})
 
+# The batch listing names several repositories, in this field in place of
+# `repository`. The HTTP layer holds every one of them to the check a
+# single-repository read passes, before the verb is entered.
+BATCH_REPOSITORIES_FIELD = "repositories"
+
+
+def batch_repositories(payload: Mapping[str, Any]) -> list[str]:
+    """The repositories a batch listing names, or a refusal when it names none."""
+    named = payload.get(BATCH_REPOSITORIES_FIELD)
+    if not isinstance(named, list) or not named or not all(isinstance(name, str) and name.strip() for name in named):
+        raise WorkspaceError(f"{BATCH_REPOSITORIES_FIELD} must be a non-empty list of repository names")
+    return list(named)
+
 # The verbs that serve a repository of any role and choose the credential by
 # that role themselves. The HTTP layer still resolves the repository, so the
 # host allowlist holds, but does not ask the managed list. `snapshot` presents
@@ -6511,6 +6646,7 @@ VCS_VERBS = frozenset(
         "proposal-practice-label",
         "proposal-classify-risk",
         "proposal-risk-label",
+        BATCH_VERB,
     }
 )
 
@@ -6553,6 +6689,7 @@ def route_table(broker: VcsBroker) -> dict[str, Callable[[dict], dict]]:
         "proposal-practice-label": broker.proposal_practice_label,
         "proposal-classify-risk": broker.proposal_classify_risk,
         "proposal-risk-label": broker.proposal_risk_label,
+        BATCH_VERB: broker.batch_list,
     }
 
 
@@ -6570,6 +6707,8 @@ __all__ = [
     "ROLE_SELECTED_VERBS",
     "ROLE_UNREGISTERED",
     "UNGATED_VERBS",
+    "BATCH_REPOSITORIES_FIELD",
+    "batch_repositories",
     "PROPOSE_VERBS",
     "PROPOSAL_DRAFT_ENV",
     "WRITE_MODE_ENV",

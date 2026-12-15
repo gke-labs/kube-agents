@@ -9,6 +9,8 @@ the repository's chart is main's: no digest file and a placeholder appVersion.
 
 from __future__ import annotations
 
+import hashlib
+import os
 import pathlib
 import re
 import shutil
@@ -34,11 +36,75 @@ _PERSONA_DIGEST = "sha256:" + "a" * 64
 _WORKER_DIGEST = "sha256:" + "b" * 64
 _DEFAULT_PREFIX = "ghcr.io/gke-labs/kube-agents/"
 _PIN_ANNOTATION = "kubeagents.x-k8s.io/image-pin"
+# Helm 4 (the CI version) renders NOTES.txt on a client dry run without a
+# cluster; Helm 3 asks the API server for its version first and fails with this.
+_CLUSTER_UNREACHABLE = "cluster unreachable"
+_NOTES_NEED_CLUSTER = "this helm needs a cluster to render NOTES.txt (Helm 3); Helm 4 does not"
+# The first helm major that needs no cluster for it. Only an older helm may
+# skip: on this one or a newer one the failure stays a failure.
+_NOTES_WITHOUT_CLUSTER_HELM_MAJOR = 4
+_HELM_VERSION_COMMAND = ["helm", "version", "--short"]
+_HELM_MAJOR_PATTERN = re.compile(r"^v?(\d+)\.\d+")
+
+
+_SHIPPED_PROFILE_KEYS = ("tse", "cluster", "fleetAudit", "helpers", "helpersCluster", "projectPlanner")
+
+
+def _stamped_images():
+    """The images the release stamp records digests for (common.sh)."""
+    listed = re.search(r"RELEASE_PROFILE_DIGEST_IMAGES=\(\n(.*?)\n\)", _COMMON_SH.read_text(), re.S).group(1)
+    return re.findall(r'"([a-z0-9-]+)"', listed)
+
+
+def _digest_of(name):
+    return "sha256:" + hashlib.sha256(name.encode()).hexdigest()
 
 
 def _digests(app_version=_VERSION, images=None):
     images = {"persona-tse": _PERSONA_DIGEST, "a2a-worker": _WORKER_DIGEST} if images is None else images
     return {"appVersion": app_version, "images": images}
+
+
+def _helm_major(version):
+    """The major of a `helm version --short` line ("v3.21.4+g813176c"), or None
+    when it does not read as a version."""
+    found = _HELM_MAJOR_PATTERN.match(version.strip())
+    return int(found.group(1)) if found else None
+
+
+def _may_skip_for_a_cluster(version):
+    """Whether this helm is old enough to need a cluster for the notes. A
+    version that cannot be read is not: the test then runs and fails."""
+    major = _helm_major(version)
+    return major is not None and major < _NOTES_WITHOUT_CLUSTER_HELM_MAJOR
+
+
+def _local_helm_version():
+    try:
+        proc = subprocess.run(_HELM_VERSION_COMMAND, capture_output=True, text=True)
+    except OSError:
+        return ""
+    return proc.stdout if proc.returncode == 0 else ""
+
+
+_HELM_VERSION = _local_helm_version()
+
+
+class HelmVersionGateTest(unittest.TestCase):
+    def test_only_a_helm_older_than_the_first_that_needs_no_cluster_may_skip(self):
+        for version, may_skip in (
+            ("v3.21.4+g813176c", True),
+            ("v3.14.0", True),
+            ("3.18.2\n", True),
+            ("v4.2.3", False),
+            ("v4.2.3+gabcdef0", False),
+            ("v10.0.0", False),
+            ("", False),
+            ("helm: command failed", False),
+            ("version.BuildInfo{Version:\"v3.21.4\"}", False),
+        ):
+            with self.subTest(version=version):
+                self.assertEqual(_may_skip_for_a_cluster(version), may_skip)
 
 
 @unittest.skipUnless(shutil.which("helm"), "helm not installed")
@@ -176,9 +242,21 @@ class ProfileImageDigestTest(unittest.TestCase):
                 rendered = proc.stdout if proc.returncode == 0 else ""
                 self.assertNotIn(_PERSONA_DIGEST, rendered)
 
+    def _install_notes(self, *extra):
+        """A client dry-run install, which prints the notes `helm template` never
+        renders. No kubeconfig is handed over, and a helm old enough to still
+        want a cluster for it skips the test."""
+        proc = subprocess.run(
+            ["helm", "install", "--dry-run=client", "rel", str(self.chart), *_REQUIRED, *_ENABLE_TSE, *extra],
+            capture_output=True, text=True, env={**os.environ, "KUBECONFIG": os.devnull},
+        )
+        if proc.returncode != 0 and _CLUSTER_UNREACHABLE in proc.stderr and _may_skip_for_a_cluster(_HELM_VERSION):
+            self.skipTest(_NOTES_NEED_CLUSTER)
+        return proc
+
     def test_the_install_notes_say_whether_the_images_are_pinned(self):
         self._stamp(digests=_digests())
-        pinned = subprocess.run(["helm", "install", "--dry-run=client", "rel", str(self.chart), *_REQUIRED, *_ENABLE_TSE], capture_output=True, text=True)
+        pinned = self._install_notes()
         self.assertEqual(pinned.returncode, 0, pinned.stderr)
         self.assertIn("render by the digests this", pinned.stdout)
         self.assertIn(_PIN_ANNOTATION.replace(".", "\\."), pinned.stdout)
@@ -188,18 +266,39 @@ class ProfileImageDigestTest(unittest.TestCase):
              "global.imageRegistryKeepsDigest is false"),
         ):
             with self.subTest(extra=extra):
-                other = subprocess.run(
-                    ["helm", "install", "--dry-run=client", "rel", str(self.chart), *_REQUIRED, *_ENABLE_TSE, *extra],
-                    capture_output=True, text=True,
-                )
+                other = self._install_notes(*extra)
                 self.assertEqual(other.returncode, 0, other.stderr)
                 notes = " ".join(other.stdout.split())
                 self.assertIn("render by tag, not by the digests this release recorded", notes)
                 self.assertIn(reason, notes)
         self._stamp(digests=_digests(app_version="0.53.0"))
-        stale = subprocess.run(["helm", "install", "--dry-run=client", "rel", str(self.chart), *_REQUIRED, *_ENABLE_TSE], capture_output=True, text=True)
+        stale = self._install_notes()
         self.assertEqual(stale.returncode, 0, stale.stderr)
         self.assertIn("the recorded digests are for another chart version", " ".join(stale.stdout.split()))
+
+
+    def test_every_shipped_profile_pins_each_image_by_its_own_digest(self):
+        names = _stamped_images()
+        self._stamp(digests=_digests(images={n: _digest_of(n) for n in names}))
+        enable = [a for k in _SHIPPED_PROFILE_KEYS for a in ("--set", f"profiles.{k}.enabled=true")]
+        docs = [d for d in yaml.safe_load_all(self._render(*enable).stdout) if d]
+        profiles = [d for d in docs if d.get("kind") == "AgentProfile"]
+        self.assertEqual(len(_SHIPPED_PROFILE_KEYS), len(profiles), [p["metadata"]["name"] for p in profiles])
+        for profile in profiles:
+            for role in ("persona", "harness"):
+                ref = profile["spec"][role]["image"]
+                with self.subTest(profile=profile["metadata"]["name"], role=role):
+                    repo, _, digest = ref.partition("@")
+                    name = repo.rsplit("/", 1)[1].split(":")[0]
+                    self.assertTrue(repo.startswith(_DEFAULT_PREFIX), ref)
+                    self.assertEqual(_digest_of(name), digest, ref)
+
+    def test_the_opt_out_without_a_mirror_still_pins(self):
+        self._stamp(digests=_digests())
+        persona, worker, pin = self._images("--set", "global.imageRegistryKeepsDigest=false")
+        self.assertTrue(persona.endswith("@" + _PERSONA_DIGEST), persona)
+        self.assertTrue(worker.endswith("@" + _WORKER_DIGEST), worker)
+        self.assertEqual("persona: pinned by digest; worker: pinned by digest", pin)
 
 
 class ProfileDigestImageListTest(unittest.TestCase):
@@ -207,11 +306,12 @@ class ProfileDigestImageListTest(unittest.TestCase):
     run: the persona of each and the worker; tools images are not pinned."""
 
     def test_the_stamp_list_is_the_shipped_profiles_images(self):
-        listed = re.search(r"RELEASE_PROFILE_DIGEST_IMAGES=\(\n(.*?)\n\)", _COMMON_SH.read_text(), re.S).group(1)
-        stamped = set(re.findall(r'"([a-z0-9-]+)"', listed))
+        stamped = set(_stamped_images())
         values = yaml.safe_load(_VALUES.read_text())["profiles"]
         shipped = {"a2a-worker"}
-        for key in ("tse", "cluster", "fleetAudit", "helpers", "helpersCluster"):
+        for key in _SHIPPED_PROFILE_KEYS:
+            if key == "projectPlanner":
+                continue  # its persona default lives in its template defaults, below
             repo = values[key]["persona"]["image"]["repository"]
             self.assertTrue(repo.startswith(_DEFAULT_PREFIX), repo)
             shipped.add(repo[len(_DEFAULT_PREFIX):])

@@ -13,6 +13,12 @@ name: Bus nats-server Version Tests
 #   - the restore's age check admitting a stream the server trims late to its
 #     max_age, and a snapshot answering before its data moves (#8938): both
 #     are server timing the check depends on;
+#   - a restore pod run again over a stream the server trimmed after the
+#     first run restored it (#9549): the server's trim and its refusal of a
+#     restore onto a held name;
+#   - a provisioned stream a three-to-one run didn't carry (#9221): the
+#     standalone server refusing it at three replicas, and the provision
+#     script's add at one replica adopting the stored stream with its data;
 #   - the rendered nats.conf forming a cluster over verified routes, and its
 #     retry when the seed route port is taken;
 #   - bustest's own cluster check, a restart keeping the server's address and
@@ -62,6 +68,7 @@ on:
       - "k8s-operator/internal/controller/platformagent_a2a_bus_meta_repair.go"
       - "k8s-operator/internal/controller/platformagent_a2a_bus_version.go"
       - "k8s-operator/internal/controller/platformagent_a2a_manifests.go"
+      - "k8s-operator/internal/controller/platformagent_a2a_bus_migration.go"
       - "k8s-operator/go.mod"
       - "k8s-operator/go.sum"
       - "a2a/internal/bustest/**"
@@ -122,6 +129,7 @@ jobs:
               - "k8s-operator/internal/controller/platformagent_a2a_bus_meta_repair.go"
               - "k8s-operator/internal/controller/platformagent_a2a_bus_version.go"
               - "k8s-operator/internal/controller/platformagent_a2a_manifests.go"
+              - "k8s-operator/internal/controller/platformagent_a2a_bus_migration.go"
               - "k8s-operator/go.mod"
               - "k8s-operator/go.sum"
               - "a2a/internal/bustest/**"
@@ -239,7 +247,7 @@ jobs:
           # letting it skip while the job stays green (#8614).
           A2A_BUS_REAL_SERVER_REQUIRED: "1"
         run: |
-          go test -count=3 -run '^(TestTheNamedBinaryIsTheServerTheTestsReach|TestKillSendsOneSIGKILLAndNoGracefulStop|TestStartFormsAClusterWithOneMetaLeader|TestARestartedServerKeepsItsAddressAndItsStreams|TestOneToThreeKeepsTheBus|TestAppendMissingSubjectsOnARealServer|TestTheRenderedClusterFormsOverVerifiedRoutes|TestRenderedClusterStartRetriesWhenTheSeedRoutePortIsTaken|TestTheGateReadsARealServerAtItsVersion|TestTheRenderedProjectQueryCrossesAccountsOnTheShippedServer|TestNoBrowserReadsAMemorySubjectOnTheShippedServer|TestNoBrowserReadsTheCuratorOutcomesOnTheShippedServer|TestTheAgeCheckAdmitsAStreamTheServerTrimsToItsMaxAge|TestASnapshotAnswersBeforeItsDataMoves)$' \
+          go test -count=3 -run '^(TestTheNamedBinaryIsTheServerTheTestsReach|TestKillSendsOneSIGKILLAndNoGracefulStop|TestAMaxConsumersChangeOnAnExistingStreamFollowsTheServerVersion|TestAMaxConsumersChangeOnAnR3StreamFollowsTheServerVersion|TestStartFormsAClusterWithOneMetaLeader|TestARestartedServerKeepsItsAddressAndItsStreams|TestOneToThreeKeepsTheBus|TestAppendMissingSubjectsOnARealServer|TestTheRenderedClusterFormsOverVerifiedRoutes|TestRenderedClusterStartRetriesWhenTheSeedRoutePortIsTaken|TestTheGateReadsARealServerAtItsVersion|TestTheRenderedProjectQueryCrossesAccountsOnTheShippedServer|TestNoBrowserReadsAMemorySubjectOnTheShippedServer|TestNoBrowserReadsTheCuratorOutcomesOnTheShippedServer|TestTheAgeCheckAdmitsAStreamTheServerTrimsToItsMaxAge|TestARestoreRunAgainOverAStreamTheServerTrimmedEndsWhereTheFirstRunDid|TestASnapshotAnswersBeforeItsDataMoves|TestAStreamAThreeToOneRunDidNotCarryComesBackWithItsData)$' \
             ./internal/bustest/ ./internal/busmigrate/ ./internal/controller/
 
       # Runs after a red operator step too, so one run shows both modules, but

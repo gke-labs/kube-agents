@@ -32,6 +32,7 @@ import fnmatch
 import hashlib
 import json
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -213,7 +214,7 @@ except ImportError:
         (r"###\s*Instruction:", "[INSTRUCTION_TEXT]:"),
         (r"\[INST\]", "[INST_TEXT]"),
         (r"\[/INST\]", "[/INST_TEXT]"),
-        (r"\[SECURITY NOTICE:", "[SECURITY_NOTICE_TEXT:"),
+        (r"\[\s*SECURITY\s+NOTICE\s*:", "[SECURITY_NOTICE_TEXT:"),
     )
 
 UNTRUSTED_MEMORY_TOKENS = (
@@ -440,6 +441,8 @@ class Record:
             lines.append("Supersedes: " + ", ".join(str(x) for x in sup))
         if self.meta.get("superseded_by"):
             lines.append(f"Superseded by: {self.meta['superseded_by']}")
+        if self.type == RECORD_TYPE_PLAN:
+            lines.extend(_plan_index_lines(self.meta))
         lines.append("")
         lines.append(self.body.strip())
         return "\n".join(lines)
@@ -746,12 +749,61 @@ def parse_record(text: str, path: str) -> Record:
     meta = yaml.safe_load(m.group(1)) or {}
     if not isinstance(meta, dict):
         raise ValueError(f"{path}: frontmatter is not a mapping")
+    if str(meta.get("type", "")) == RECORD_TYPE_PLAN:
+        # The curator reads an unquoted date or time as the text written
+        # (sigs.k8s.io/yaml keeps it a string), so a plan's title, intent and
+        # phase names stay text here too, spelled as written.
+        meta = yaml.load(m.group(1), Loader=_TextTimestampLoader) or {}
     _normalize_declares_into_meta(meta)
     return Record(path=path, meta=meta, body=m.group(2))
 
 
+class _TextTimestampLoader(yaml.SafeLoader):
+    """SafeLoader that reads a timestamp as the string written."""
+
+
+_TextTimestampLoader.yaml_implicit_resolvers = {
+    ch: [(tag, rx) for tag, rx in resolvers if tag != "tag:yaml.org,2002:timestamp"]
+    for ch, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+}
+
+
 def render_record(meta: Dict[str, Any], body: str) -> str:
     return "---\n" + yaml.safe_dump(meta, sort_keys=False, allow_unicode=True) + "---\n\n" + body.strip() + "\n"
+
+
+def _plan_index_lines(meta: Dict[str, Any]) -> List[str]:
+    """A plan's intent and phases as the index renders them (planIndexLines
+    in plan.go): a recalled plan carries its goal, what is approved and each
+    gate. A value of the wrong shape is left out."""
+    lines: List[str] = []
+    intent = _go_trim(meta.get("intent"))
+    if intent:
+        lines.append(f"Intent: {intent}")
+    phases = meta.get("phases")
+    for i, phase in enumerate(phases if isinstance(phases, list) else []):
+        if not isinstance(phase, dict):
+            continue
+        state = "approved" if phase.get("approved") is True else "not approved"
+        gates: List[str] = []
+        items = phase.get("gate")
+        for item in items if isinstance(items, list) else []:
+            if not isinstance(item, dict):
+                continue
+            kind = _go_trim(item.get("kind"))
+            if kind == PLAN_GATE_QUIET_FOR:
+                days = item.get("days")
+                days = days if isinstance(days, (int, float)) and not isinstance(days, bool) else 0
+                try:
+                    as_float = float(days)
+                except OverflowError:  # an int past float's range; never a valid plan
+                    as_float = 0.0
+                shown = str(int(as_float)) if as_float.is_integer() else repr(as_float)
+                gates.append(f"{kind} {shown} days, cites {_go_trim(item.get('cites'))}")
+            else:
+                gates.append(f"{kind} {_go_trim(item.get('ref'))}")
+        lines.append(f"Phase {i + 1}, {_go_trim(phase.get('name'))} ({state}): {'; '.join(gates)}")
+    return lines
 
 
 def _go_trim(value: Any) -> str:
@@ -791,13 +843,141 @@ def sources_refusal(sources: Any) -> str:
     return ""
 
 
+# --------------------------------------------------------------------------
+# Plans (a2a/memory/plan.go). A plan is a project-repository record at
+# knowledge/plan/PLN-YYYY-NNN.md; tests/data/plan_records.json holds this
+# validator and the curator's to the same rows.
+# --------------------------------------------------------------------------
+
+RECORD_TYPE_PLAN = "plan"
+PLAN_STATUSES = (STATUS_PROPOSED, STATUS_ACTIVE, "done", "abandoned")
+PLAN_GATE_PR_MERGED = "pr-merged"
+PLAN_GATE_ISSUE_CLOSED = "issue-closed"
+PLAN_GATE_RECORD_ACTIVE = "record-active"
+PLAN_GATE_QUIET_FOR = "quiet-for"
+PLAN_GATE_KINDS = (PLAN_GATE_PR_MERGED, PLAN_GATE_ISSUE_CLOSED, PLAN_GATE_RECORD_ACTIVE, PLAN_GATE_QUIET_FOR)
+PLAN_MAX_PHASES = 6
+PLAN_MAX_GATE_ITEMS = 8
+PLAN_MAX_QUIET_DAYS = 365
+_PLAN_ID_RE = re.compile(r"PLN-[0-9]{4}-[0-9]{3,6}")
+_RECORD_ID_RE = re.compile(r"(DEC|LES)-[0-9]{4}-[0-9]{3,}")
+_PLAN_PHASE_KEYS = frozenset({"name", "approved", "gate"})
+_PLAN_GATE_KEYS = frozenset({"kind", "ref", "days", "cites"})
+
+
+def _plan_whole_number_in(value: Any, lo: int, hi: int) -> bool:
+    """A number with no fraction in [lo, hi]; a bool is not a number here,
+    as the curator's JSON decode never reads one as one."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    # The range first: float() of an int past about 1.8e308 raises.
+    return lo <= value <= hi and float(value).is_integer()
+
+
+def _plan_gate_refusals(at: str, item: Any) -> List[str]:
+    if not isinstance(item, dict):
+        return [f"{at} must be a mapping"]
+    errs = [f"{at}.{key} is not a gate item key" for key in item if key not in _PLAN_GATE_KEYS]
+    kind = _go_trim(item.get("kind"))
+    reads = {
+        PLAN_GATE_PR_MERGED: ("ref",),
+        PLAN_GATE_ISSUE_CLOSED: ("ref",),
+        PLAN_GATE_RECORD_ACTIVE: ("ref",),
+        PLAN_GATE_QUIET_FOR: ("days", "cites"),
+    }.get(kind)
+    if reads is None:
+        errs.append(f"{at}.kind must be one of {', '.join(PLAN_GATE_KINDS)}")
+        return sorted(errs)
+    for key in _PLAN_GATE_KEYS:
+        if key in item and key != "kind" and key not in reads:
+            errs.append(f"{at}.{key} is not read by {kind}")
+    if kind in (PLAN_GATE_PR_MERGED, PLAN_GATE_ISSUE_CLOSED):
+        if not _SOURCE_FORGE_REF.fullmatch(_go_trim(item.get("ref"))):
+            errs.append(f"{at}.ref must be owner/repo#N")
+    elif kind == PLAN_GATE_RECORD_ACTIVE:
+        if not _RECORD_ID_RE.fullmatch(_go_trim(item.get("ref"))):
+            errs.append(f"{at}.ref must be a DEC- or LES- record id")
+    else:
+        if not _plan_whole_number_in(item.get("days"), 1, PLAN_MAX_QUIET_DAYS):
+            errs.append(f"{at}.days must be a whole number from 1 to {PLAN_MAX_QUIET_DAYS}")
+        if not _SOURCE_FORGE_REF.fullmatch(_go_trim(item.get("cites"))):
+            errs.append(f"{at}.cites must be owner/repo#N")
+    return sorted(errs)
+
+
+def validate_plan(rec: Record, project: bool) -> List[str]:
+    """A plan's frontmatter problems (validatePlan in plan.go). ``project`` is
+    whether the plan is read as a project record; a plan is valid nowhere
+    else."""
+    errs: List[str] = []
+    meta = rec.meta
+    if not _PLAN_ID_RE.fullmatch(rec.id):
+        errs.append("id must look like PLN-2026-001")
+    # As the curator reads it: absent, null or empty is active, and a value
+    # that isn't text is no status a plan takes (Go decodes false as "false").
+    raw_status = meta.get("status")
+    status = STATUS_ACTIVE if raw_status in (None, "") else (raw_status if isinstance(raw_status, str) else "")
+    if status not in PLAN_STATUSES:
+        errs.append(f"a plan's status must be one of {PLAN_STATUSES}")
+    # The curator decodes title as text, so a number or a bool counts as one.
+    title = meta.get("title")
+    if not (_go_trim(title) if isinstance(title, str) else isinstance(title, (int, float, bool))):
+        errs.append("title is required")
+    if not _go_trim(meta.get("intent")):
+        errs.append("intent is required text")
+    if not project:
+        errs.append("a plan belongs in a project repository")
+    else:
+        why = sources_refusal(meta.get("sources"))
+        if why:
+            errs.append(f"sources: {why}")
+    phases = meta.get("phases")
+    if not isinstance(phases, list) or not phases or len(phases) > PLAN_MAX_PHASES:
+        errs.append(f"phases must be a list of 1 to {PLAN_MAX_PHASES} phases")
+        return errs
+    names = set()
+    approved: List[bool] = []
+    for i, phase in enumerate(phases):
+        at = f"phases[{i}]"
+        if not isinstance(phase, dict):
+            errs.append(f"{at} must be a mapping")
+            continue
+        errs.extend(sorted(f"{at}.{key} is not a phase key" for key in phase if key not in _PLAN_PHASE_KEYS))
+        name = _go_trim(phase.get("name"))
+        if not name:
+            errs.append(f"{at}.name is required text")
+        elif name in names:
+            errs.append(f"{at}.name {name!r} repeats an earlier phase")
+        names.add(name)
+        ok = phase.get("approved")
+        if not isinstance(ok, bool):
+            errs.append(f"{at}.approved must be true or false")
+        approved.append(ok is True)
+        gate = phase.get("gate")
+        if not isinstance(gate, list) or not gate or len(gate) > PLAN_MAX_GATE_ITEMS:
+            errs.append(f"{at}.gate must be a list of 1 to {PLAN_MAX_GATE_ITEMS} items")
+            continue
+        for j, item in enumerate(gate):
+            errs.extend(_plan_gate_refusals(f"{at}.gate[{j}]", item))
+    for i in range(1, len(approved)):
+        if approved[i] and not approved[i - 1]:
+            errs.append(f"phases[{i}] is approved after an unapproved phase")
+            break
+    if status in (STATUS_ACTIVE, "done") and approved and not approved[0]:
+        errs.append("an active or done plan needs its first phase approved")
+    return errs
+
+
 def validate_record(rec: Record, require_sources: bool = False) -> List[str]:
     """A record's frontmatter problems. Only a project record's sources are
     checked: one that declares ``role: project``, or every record under
     ``require_sources`` (validate --project). A shared record's sources are
-    kept as written and never checked."""
+    kept as written and never checked. A plan is valid only as a project
+    record, so it is read as one under ``require_sources`` alone."""
     if rec.meta.get("_parse_error"):
         return [str(rec.meta["_parse_error"])]
+    if rec.type == RECORD_TYPE_PLAN:
+        return validate_plan(rec, require_sources or _meta_role(rec.meta) == ROLE_PROJECT)
     errs = []
     if rec.type not in RECORD_TYPES:
         errs.append(f"type must be one of {RECORD_TYPES}")
@@ -909,6 +1089,69 @@ def load_records(repo: Path) -> List[Record]:
                 out.append(rec)
             except (ValueError, yaml.YAMLError) as exc:
                 out.append(Record(path=rel, meta={"_parse_error": str(exc)}, body=""))
+    return out
+
+
+def _plan_record_dirs(repo: Path) -> List[str]:
+    """<root>/plan and <root>/plans for each knowledge root, as the curator's
+    LoadPlanRecords finds them: the roots intent.yaml names (knowledge when it
+    names none), each with a trailing decision or lesson leaf dropped."""
+    roots: List[str] = []
+    intent_file = repo / ".kube-agents" / "intent.yaml"
+    if intent_file.is_file():
+        try:
+            loaded = yaml.safe_load(intent_file.read_text(encoding="utf-8", errors="replace"))
+        except yaml.YAMLError:
+            loaded = None
+        if isinstance(loaded, dict) and isinstance(loaded.get("paths"), list):
+            for raw_p in loaded["paths"]:
+                # In intentRoots' order: trim, then the ".." guard and the
+                # leaf strip on that raw string; only the joined directory
+                # is cleaned below, as filepath.Join cleans it.
+                clean = str(raw_p or "").strip().strip("/")
+                if clean and clean != "." and ".." not in clean and clean not in roots:
+                    roots.append(clean)
+    dirs: List[str] = []
+    for root in roots or ["knowledge"]:
+        base = root
+        for leaf in ("/decision", "/decisions", "/lesson", "/lessons"):
+            if base.endswith(leaf):
+                base = base[: -len(leaf)]
+                break
+        for leaf in ("plan", "plans"):
+            # One root spelled two ways (./knowledge, knowledge) is read once.
+            cand = posixpath.normpath(f"{base}/{leaf}")
+            # Left out with a dot-led segment, as the curator leaves it out
+            # (the verified snapshot keeps .repos and .staging there).
+            if cand not in dirs and not any(seg.startswith(".") for seg in cand.split("/")):
+                dirs.append(cand)
+    return dirs
+
+
+def load_plan_records(repo: Path) -> List[Record]:
+    """The plan files of a repository (LoadPlanRecords). A file that doesn't
+    parse is kept with its parse error, and one whose type isn't plan is kept
+    as it is; cmd_validate refuses both."""
+    out = []
+    seen = set()
+    for d in _plan_record_dirs(repo):
+        base = repo / d
+        if not base.is_dir():
+            continue
+        for p in sorted(base.glob("*.md")):
+            if p.name.lower() in SKIP_FILENAMES:
+                continue
+            rel = str(p.relative_to(repo))
+            if rel in seen:
+                continue
+            seen.add(rel)
+            try:
+                out.append(parse_record(p.read_text(encoding="utf-8", errors="replace"), rel))
+            except (ValueError, yaml.YAMLError) as exc:
+                out.append(Record(path=rel, meta={"_parse_error": str(exc)}, body=""))
+    # By path, as the curator sorts them, so the first of two files with one
+    # id is the same file in both.
+    out.sort(key=lambda r: r.path)
     return out
 
 
@@ -2114,9 +2357,13 @@ def _resolve_repo_dir(repo_arg: str) -> Path:
 def cmd_validate(a) -> Dict[str, Any]:
     repo = _resolve_repo_dir(a.repo)
     problems, ids = {}, {}
-    records = load_records(repo)
+    plans = load_plan_records(repo)
+    plan_paths = {rec.path for rec in plans}
+    records = load_records(repo) + plans
     for rec in records:
         errs = validate_record(rec, require_sources=bool(getattr(a, "project", False)))
+        if rec.path in plan_paths and not rec.meta.get("_parse_error") and rec.type != RECORD_TYPE_PLAN:
+            errs.append("only a plan belongs in a plan directory")
         if rec.id in ids:
             errs.append(f"duplicate id, also in {ids[rec.id]}")
         ids[rec.id] = rec.path

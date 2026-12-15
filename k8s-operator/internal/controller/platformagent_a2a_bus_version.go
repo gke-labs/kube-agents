@@ -834,8 +834,8 @@ func a2aBusImageHeldMessage(want string, d a2aBusImageDecision, rec *a2aBusVersi
 		default:
 			names += ", the " + a2aBusVersionAnnotation + " annotation records NATS server " + rec.Version.String() + ","
 		}
-		msg := fmt.Sprintf("%s: the bus StatefulSet names %s and not every bus server's version can be read from its /varz, so the operator can't tell the newest version that has run on the stores. It holds the change until every server answers; a roll back to the recorded version waits only for what may have run something newer. A server that can't start (an image set by hand that won't run, say) never answers: set its image back by hand to one the bus ran.",
-			kept, names)
+		msg := fmt.Sprintf("%s: the bus StatefulSet names %s and not every bus server's version can be read from its /varz, so the operator can't tell the newest version that has run on the stores. It holds the change until every server answers; a roll back to the recorded version waits only for what may have run something newer. A server that can't start never answers. If a pod is stuck on an image that never pulled, %s",
+			kept, names, a2aBusFixUpOrder)
 		if len(d.unreadBlockers) > 0 {
 			msg += " What holds it: " + strings.Join(d.unreadBlockers, ", ") + "."
 		}
@@ -874,14 +874,35 @@ func a2aBusImageHeldMessage(want string, d a2aBusImageDecision, rec *a2aBusVersi
 	}
 	if d.Refused == a2aBusImageOlder {
 		v, _ := a2aBusImageVersion(want)
-		why = fmt.Sprintf("it is NATS server %s, older than %s, which the bus has run, and an older server isn't promised to read a newer one's stores", v, rec.Version)
+		why = fmt.Sprintf("it is NATS server %s, older than %s, the version the %s annotation records, and an older server isn't promised to read a newer one's stores", v, rec.Version, a2aBusVersionAnnotation)
 	}
 	if d.Image == "" {
 		kept += " (the image it runs isn't this operator's repository with a version at or above that)"
 	}
-	return fmt.Sprintf("%s: %s. Upgrade the operator, or %s. Removing the %s annotation clears this guard; do that only for a bus whose data you can lose.",
+	msg := fmt.Sprintf("%s: %s. Upgrade the operator, or %s. Removing the %s annotation clears this guard; do that only for a bus whose data you can lose.",
 		kept, why, fix, a2aBusVersionAnnotation)
+	if d.Refused == a2aBusImageOlder {
+		// A record above every server can be one that really ran (an
+		// operator rollback) or a pinned image recorded before any server
+		// ran it that then never pulled; the fix-up is for the second.
+		msg += " If the record holds that version only because a pinned image never pulled and a pod is stuck on it, " + a2aBusFixUpOrder
+	}
+	return msg
 }
+
+// a2aBusFixUpOrder is the hand fix-up for bus pods stuck on an image that
+// never pulled, in the order that keeps a server from being moved onto an
+// image it can't run: the partition first, so a pod that starts late isn't
+// rolled down; a check that each stuck pod never started, since one that did
+// ran its version; and a pod deleted only once the StatefulSet's current
+// revision is the image set back, since a pod below the partition comes back
+// on the current revision, which after an unfinished roll is an older one.
+// The operator's freeze releases a partition it set itself.
+const a2aBusFixUpOrder = "note the bus StatefulSet's spec.updateStrategy.rollingUpdate.partition, then set it to the replica count, so the StatefulSet controller rolls no pod onto another image. " +
+	"Check that each stuck pod's server container never started (restart count 0, no running or terminated state); if one started, that version ran: don't set the image back, roll forward instead. " +
+	"Otherwise set the StatefulSet's server image back to one the bus ran, and check the pods again. " +
+	"Then check that the StatefulSet's status.currentRevision equals its status.updateRevision; a deleted pod comes back on the current revision, so if they differ, delete nothing, since a pod could come back on an older server. " +
+	"If they match, delete each stuck pod. Once every server answers, the operator lowers the record; then set the partition back to the value you noted, unless the StatefulSet carries the " + a2aBusRollFrozenAnnotation + " annotation, which the operator releases itself."
 
 func a2aBusImageHeldConditionCurrent(agent *agentv1alpha1.PlatformAgent, msg string) bool {
 	existing := meta.FindStatusCondition(agent.Status.Conditions, a2aBusImageHeldConditionType)

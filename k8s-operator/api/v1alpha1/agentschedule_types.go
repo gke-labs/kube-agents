@@ -76,7 +76,9 @@ const (
 	// never starts while the last one is still going.
 	AgentScheduleConcurrencyForbid = "Forbid"
 
-	// AgentScheduleDeliveryChat posts a run's report to the home channel.
+	// AgentScheduleDeliveryChat posts a run's report to the home channel, or
+	// for a built-in schedule to its destination in the PlatformAgent's
+	// spec.schedules.destinations.
 	AgentScheduleDeliveryChat = "chat"
 	// AgentScheduleDeliveryLocal keeps a run's report and posts nothing.
 	AgentScheduleDeliveryLocal = "local"
@@ -155,7 +157,9 @@ type AgentScheduleProfileRef struct {
 
 // AgentScheduleDelivery is where a run's report goes.
 type AgentScheduleDelivery struct {
-	// Mode is chat (the home channel) or local (kept, not posted).
+	// Mode is chat (the home channel, or for a built-in schedule its
+	// destination in the PlatformAgent's spec.schedules.destinations) or local
+	// (kept, not posted).
 	// +kubebuilder:validation:Enum=chat;local
 	// +kubebuilder:default=chat
 	// +optional
@@ -367,7 +371,8 @@ type AgentScheduleRun struct {
 	// bare token of the executor's terminal reason, for example
 	// deadline-exceeded, script-timeout or canceled-by-request, and never
 	// its detail; or no-stored-report, a completed run whose schedule stores
-	// its report that stored none. Empty when the run succeeded, when the
+	// its report that stored none; or no-cluster-in-scope, such a run on an
+	// install whose scope holds no cluster. Empty when the run succeeded, when the
 	// task gave no token the gateway knows, and on a Lost run.
 	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9._-]{1,64}$`
 	// +optional

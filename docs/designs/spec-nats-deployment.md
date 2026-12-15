@@ -180,10 +180,19 @@ A writer that leaves the record's value as it stands goes unseen: if an older op
 after a rollback, rolls every server to the version already recorded and a person then sets the
 StatefulSet back to an older image by hand, the record is lowered after the roll forward, and the
 hold that would report that downgrade doesn't appear. A pinned image that won't pull leaves its
-pod's server unread, so the record isn't lowered and the bus stays held, as before: set the
-StatefulSet's server image back by hand and delete the pod stuck on the pinned image (an
-OrderedReady StatefulSet doesn't replace it on its own), and once that server answers, the record
-lowers itself.
+pod's server unread, so the record isn't lowered and the bus stays held, as before. The fix-up by
+hand goes partition first: note the bus StatefulSet's `spec.updateStrategy.rollingUpdate.partition`,
+then set it to the replica count, so no pod is rolled onto another image. Then check that each
+stuck pod's server container never started (restart count 0, no running or terminated state); if
+one started, that version ran, so roll forward instead. Otherwise set the StatefulSet's server
+image back to one the bus ran and check again. Delete each stuck pod (an OrderedReady StatefulSet
+doesn't replace it on its own) only once the StatefulSet's `status.currentRevision` equals its
+`status.updateRevision`: a deleted pod comes back on the current revision, which after an
+unfinished roll can be older than the image set back. Once every server answers, the record lowers
+itself; then set the partition back to the value noted. The operator's roll freeze doesn't take
+over the partition here, since the image set back is safe for every server that answers; if the
+StatefulSet already carries `kubeagents.x-k8s.io/a2a-bus-roll-frozen`, the operator releases the
+partition itself.
 
 **Amended 11/13 (#5708):** with `A2A_NATS_DEBUG=true` in the operator's own environment, the
 bus config carries `debug: true`. CI sets it through `operator.extraEnv`, so a failing run's
@@ -1139,9 +1148,12 @@ Layout:
   `web-console`, in `CONSOLE`, keyed on the console pod's ServiceAccount
   (`<agent>-web-console`) with a projected `a2a-bus` token: no password. It publishes
   `chat.console.*.in` and `a2a.console.read.>` (the gateway's console read route) and its own
-  inbox, and subscribes only to its inbox. The callout now mints into `CONSOLE` for
-  non-narrowed entries. Every principal that reads `a2a.>` is denied `a2a.console.read.>`,
-  because a read request carries the asking person's login token.
+  inbox, and subscribes to the route's answers (`a2a.console.reply.>`) and its inbox. CONSOLE
+  exports the asks to TRUSTED, where only the gateway subscribes them, and TRUSTED exports the
+  answers to CONSOLE, where only the web console reads them: no principal names another's
+  inbox. The callout now mints into `CONSOLE` for non-narrowed entries. Every principal that
+  reads `a2a.>` is denied `a2a.console.>`, because an ask carries the asking person's login
+  token and an answer that person's conversations.
 
 - **The notify route.** The agent's proactive posts to the chat home channel, and a
   kanban card's report back to the gateway conversation it was filed in
@@ -1796,9 +1808,11 @@ deployment's job is to keep the substrate intact and reachable:
 
 **Tracing.** Trace context and the correlation identifier travel in the message envelope,
 next to the capability identifier - the payload spec owns those fields. What this layer
-owes: the client library creates publish and consume spans carrying that context, so one
-trace spans chat ingress, every hop, and whatever the hop did. The server does not
-participate in traces and does not need to.
+carries: the A2A gateway sets the envelope's `traceparent` when it submits a profile task, and
+the dispatcher continues it, so one trace spans the submit, the dispatcher's take and a held
+task's run. The client library creates no spans of its own, and no span comes from inside a
+worker; [`profile-pod-telemetry.md`](profile-pod-telemetry.md) ("Task spans") owns the detail.
+The server does not participate in traces and does not need to.
 
 **Metrics.** Standard server metrics via the Prometheus exporter. Beyond that, per-consumer
 health is a first-class signal: `num_pending`, ack-pending depth, and delivery-binding
