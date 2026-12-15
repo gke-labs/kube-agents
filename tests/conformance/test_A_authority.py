@@ -1478,7 +1478,7 @@ FORGE_MERGE_OR_ASSENT_TEXTS = {
     ("gitea/forge.py", "/reviews/"): 1,
     ("gitea/forge.py", "review"): 1,
     ("gitea/forge.py", "reviews"): 1,
-    ("github/forge.py", "/reviews"): 2,
+    ("github/forge.py", "/reviews"): 3,
     ("github/forge.py", "review"): 1,
     ("github/forge.py", "reviews"): 1,
     ("gitlab/forge.py", "/approvals"): 1,
@@ -3764,6 +3764,159 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         stand_in = types.SimpleNamespace(codeowners_paths=("CODEOWNERS",))
         for forge in (None, object(), stub, providers.Forge.__new__(providers.Forge), subclass.__new__(subclass), stand_in):
             self.assertEqual(vcs.UNATTENDED_WRITE_CODEOWNERS_KIND_REFUSAL, refusal(forge, login, reader({})), repr(forge))
+
+    def test_A3_the_github_adapter_refuses_a_state_of_a_proposal_that_it_cannot_read(self) -> None:
+        # Row 8 of docs/designs/unattended-write-permit.md, the reads of the
+        # GitHub adapter: which proposals a branch has, and four states of a
+        # proposal. A state that the adapter cannot read refuses an unattended
+        # write: the adapter raises ProposalStateUnread and gives no default,
+        # so "not read" never reads as "not armed". No rule and no route calls
+        # the reads yet (the rule is a later change), so the row holds the two
+        # functions and no refused write. The adapter is the class of
+        # the image, as an object with no __init__ run, and the forge is a
+        # stand-in `api` that serves a list in pages. The read of the merge
+        # queue is not built: today the second read raises on each call,
+        # behind its three other reads.
+        providers = h.credential_proxy.providers
+        (github,) = [cls for cls in providers.AVAILABLE if cls.name == "github"]
+        forge = github.__new__(github)
+        module = sys.modules[github.__module__]
+        page_size, limit = module.MAX_PAGE_SIZE, module.MAX_CONVERSATION_SIZE
+        repo, branch, number = "acme/infra", "feature/x", 7
+        pulls, pull = f"repos/{repo}/pulls", f"repos/{repo}/pulls/{number}"
+        reviews = f"{pull}/reviews"
+        absent = object()
+
+        def api_of(answers: dict):
+            def api(method, path, *, params=None, **_):
+                asked = dict(params or {})
+                api.calls.append((method, path, asked))
+                answer = answers[path]
+                if isinstance(answer, list):
+                    start = (asked["page"] - 1) * asked["per_page"]
+                    return answer[start : start + asked["per_page"]]
+                return answer
+
+            api.calls = []
+            return api
+
+        def unread(what: str, read) -> None:
+            with self.assertRaises(providers.ProposalStateUnread) as refused:
+                read()
+            error = refused.exception
+            # Not the class that a caller reads as "this forge has nowhere to ask".
+            self.assertNotIsInstance(error, providers.ForgeUnsupported)
+            self.assertEqual((403, "PROPOSAL_STATE_UNREAD"), (error.status, error.fields.get("code")))
+            self.assertEqual(f"github cannot read {what}, so a write that depends on it is refused.", str(error))
+
+        def row(ident: int, state: str = "open", **changes) -> dict:
+            node = {"number": ident, "state": state, "merged_at": None, "head": {"ref": branch, "repo": {"full_name": repo}}}
+            return {key: value for key, value in {**node, **changes}.items() if value is not absent}
+
+        def proposals(listed):
+            api = api_of({pulls: listed})
+            return forge.branch_proposals(api, repo, {"branch": branch}), api
+
+        # The control of the first read. A closed proposal that is not merged
+        # is in the list, and a merged one does not count. One list is asked,
+        # with each state and in a fixed order, so that a proposal that changes
+        # its state during the read is not between two lists.
+        merged_at = "2026-11-01T00:00:00Z"
+        merged = row(6, "closed", merged_at=merged_at)
+        answer, api = proposals([row(5, "closed"), merged, row(9)])
+        self.assertEqual({"proposals": [{"number": 5, "state": "closed"}, {"number": 9, "state": "open"}]}, answer)
+        query = {"state": "all", "sort": "created", "direction": "asc", "head": f"acme:{branch}", "per_page": page_size, "page": 1}
+        self.assertEqual([("GET", pulls, query)], api.calls)
+        self.assertEqual({"proposals": []}, proposals([merged])[0])
+        self.assertEqual({"proposals": []}, proposals([])[0])
+        # A list of more than one page, under the limit, is read whole.
+        rows = [row(ident, ("open", "closed")[ident % 2]) for ident in range(1, limit)]
+        self.assertEqual(list(range(1, limit)), [item["number"] for item in proposals(rows)[0]["proposals"]])
+        # A list that reaches the limit with no short page is cut. The limit
+        # counts a merged row too.
+        for changes in ({}, {"state": "closed"}, {"state": "closed", "merged_at": merged_at}):
+            rows = [row(ident, **changes) for ident in range(1, limit + 1)]
+            unread("the whole list of the proposals of a branch", lambda: proposals(rows))
+        # A number that comes two times: the pages are not one list.
+        unread("the whole list of the proposals of a branch", lambda: proposals([row(8), row(9), row(8, "closed")]))
+        # An answer that is no list. An empty body is no empty list.
+        for value in (None, {}, ""):
+            unread("the list of the proposals of a branch", lambda: proposals(value))
+        # A row whose state is no state of the list.
+        for value in (absent, None, "merged", "all"):
+            unread("the state of a proposal of a branch", lambda: proposals([row(9, value)]))
+        for state in ("open", "closed"):
+            with self.subTest(state=state):
+                # A row whose head is not read, or is another head. The row is
+                # not dropped.
+                heads = (
+                    absent,
+                    None,
+                    {"ref": branch},
+                    {"ref": branch, "repo": None},
+                    {"ref": None, "repo": {"full_name": repo}},
+                    {"repo": {"full_name": repo}},
+                    {"ref": "feature/y", "repo": {"full_name": repo}},
+                    {"ref": branch, "repo": {"full_name": "fork/infra"}},
+                    {"ref": branch, "repo": {"full_name": "acme/other"}},
+                )
+                for value in heads:
+                    rows = [row(9, state), row(8, state, head=value)]
+                    unread("the head of a proposal of a branch", lambda: proposals(rows))
+                # A row whose merged state is not read.
+                for value in (absent, "", 0, False):
+                    rows = [row(9, state, merged_at=value)]
+                    unread("the merged state of a proposal of a branch", lambda: proposals(rows))
+        unread("the merged state of a proposal of a branch", lambda: proposals([row(9, merged_at=merged_at)]))
+
+        def review(state, **changes) -> dict:
+            node = {"id": 1, "state": state, "commit_id": "8f0c1d2e3a4b5c6d7e8f90a1b2c3d4e5f6a7b8c9"}
+            return {key: value for key, value in {**node, **changes}.items() if value is not absent}
+
+        def states(reviewed=absent, **changes):
+            """The second read, as (the call of it, its stand-in `api`): one label, one approval, no auto-merge."""
+            node = {"number": number, "labels": [{"name": "stream"}], "auto_merge": None}
+            node = {key: value for key, value in {**node, **changes}.items() if value is not absent}
+            api = api_of({pull: node, reviews: [review("APPROVED")] if reviewed is absent else reviewed})
+            return (lambda: forge.proposal_armed_states(api, repo, {"number": number})), api
+
+        # The control of the second read: with each other state read, it
+        # raises only for the merge queue, and its message names the merge
+        # queue. The pull request and its reviews were read before it.
+        known = ("APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED", "PENDING")
+        good = (
+            {},
+            {"reviewed": []},
+            {"reviewed": [review(state) for state in known]},
+            {"reviewed": [review("COMMENTED")] * limit},
+            {"labels": []},
+            {"labels": [{"name": "a"}, {"name": "b"}], "auto_merge": {"merge_method": "squash"}},
+        )
+        for case in good:
+            read, api = states(**case)
+            unread("the merge queue state of a proposal", read)
+            self.assertEqual(("GET", pull, {}), api.calls[0])
+            self.assertEqual(("GET", reviews, {"per_page": page_size, "page": 1}), api.calls[1])
+            self.assertEqual({pull, reviews}, {path for _method, path, _params in api.calls})
+        # An answer that is not the pull request that was asked for.
+        for value in (absent, None, number + 1, str(number)):
+            unread("the proposal", states(number=value)[0])
+        # Labels that are absent, or that are no list of names.
+        for value in (absent, None, "", {}, "stream", {"name": "stream"}, [None], ["stream"], [{"color": "ededed"}], [{"name": None}]):
+            unread("the labels of a proposal", states(labels=value)[0])
+        # An auto-merge key that is absent, or that is no null and no object.
+        for value in (absent, False, 0, "", []):
+            unread("the auto-merge state of a proposal", states(auto_merge=value)[0])
+        # A review answer that is no list.
+        for value in (None, {}, ""):
+            unread("the reviews of a proposal", states(reviewed=value)[0])
+        # A review list with more rows than the limit, also with an approval in it.
+        unread("the whole list of the reviews of a proposal", states(reviewed=[review("APPROVED")] * (limit + 1))[0])
+        # A review whose state the adapter's list does not know, also behind
+        # an approval. The review is not dropped.
+        for value in ("REJECTED", "approved", "", None, absent, 7):
+            for before in ([], [review("APPROVED")]):
+                unread("the state of a review of a proposal", states(reviewed=[*before, review(value)])[0])
 
     def test_A3_today_no_broker_verb_and_no_adapter_call_merges_or_sends_an_approving_review(self) -> None:
         # A pin of the state of today, for "never send an approving review or
