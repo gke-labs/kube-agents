@@ -32,7 +32,7 @@ var (
 	operatorTierPermissionsFixture = filepath.Join("..", "..", "..", "agents", "platform", "scripts", "testdata", "operator-tier-permissions.json")
 )
 
-func tierWithPermissions(name string, rules ...agentv1alpha1.TierRule) agentv1alpha1.Tier {
+func permissionedTier(name string, rules ...agentv1alpha1.TierRule) agentv1alpha1.Tier {
 	t := testTier(name, agentv1alpha1.TierModeInteractive)
 	t.Spec.Permissions = &agentv1alpha1.TierPermissions{Kubernetes: &agentv1alpha1.TierKubernetesPermissions{Rules: rules}}
 	return t
@@ -49,10 +49,10 @@ func sreRules() []agentv1alpha1.TierRule {
 // permissions, one without, and an unattended tier.
 func fixtureTiers() []agentv1alpha1.Tier {
 	return []agentv1alpha1.Tier{
-		tierWithPermissions("sre", sreRules()...),
+		permissionedTier("sre", sreRules()...),
 		testTier("oncall", agentv1alpha1.TierModeInteractive),
 		testTier("nightly", agentv1alpha1.TierModeUnattended),
-		tierWithPermissions("auditor", agentv1alpha1.TierRule{
+		permissionedTier("auditor", agentv1alpha1.TierRule{
 			APIGroups: []string{"rbac.authorization.k8s.io"}, Resources: []string{"roles"}, ResourceNames: []string{"b", "a"}, Verbs: []string{"get"},
 		}),
 	}
@@ -70,7 +70,7 @@ func bigTier(name string, n int) agentv1alpha1.Tier {
 		rules = append(rules, agentv1alpha1.TierRule{APIGroups: []string{""}, Resources: []string{"configmaps"}, ResourceNames: names[:k], Verbs: []string{"get"}})
 		names = names[k:]
 	}
-	return tierWithPermissions(name, rules...)
+	return permissionedTier(name, rules...)
 }
 
 // TestTheTiersFileIsUnchangedByPermissions: a tier's permissions never reach
@@ -114,7 +114,7 @@ func TestTheTiersFileIsUnchangedByPermissions(t *testing.T) {
 // another order hash the same; different rules don't.
 func TestTheTierPermissionsFileIsCanonical(t *testing.T) {
 	agent := a2aTestAgent()
-	gone := tierWithPermissions("gone", sreRules()...)
+	gone := permissionedTier("gone", sreRules()...)
 	gone.DeletionTimestamp = &metav1.Time{Time: time.Now()}
 	entries, denied := tierPermissionsEntries(agent.Namespace, append(fixtureTiers(), gone))
 	if len(denied) != 0 {
@@ -414,19 +414,19 @@ func TestTheTierPermissionsConditionMovesOnASettledCR(t *testing.T) {
 // tier at its own mode renders as any other.
 func TestATierOtherReadersSkipRendersNoPermissions(t *testing.T) {
 	agent := a2aTestAgent()
-	unattendedRead := tierWithPermissions("read", sreRules()...)
+	unattendedRead := permissionedTier("read", sreRules()...)
 	unattendedRead.Spec.Mode = agentv1alpha1.TierModeUnattended
 	tiers := []agentv1alpha1.Tier{
-		tierWithPermissions("cluster-admin", sreRules()...),
-		tierWithPermissions("developer-team", sreRules()...),
+		permissionedTier("cluster-admin", sreRules()...),
+		permissionedTier("developer-team", sreRules()...),
 		unattendedRead,
-		tierWithPermissions("sre", sreRules()...),
+		permissionedTier("sre", sreRules()...),
 	}
 	entries, denied := tierPermissionsEntries(agent.Namespace, tiers)
 	if len(entries) != 1 || entries[0].Name != "sre" || len(denied) != 0 {
 		t.Errorf("entries = %+v, denied = %v, want sre alone", entries, denied)
 	}
-	entries, _ = tierPermissionsEntries(agent.Namespace, []agentv1alpha1.Tier{tierWithPermissions("read", sreRules()...)})
+	entries, _ = tierPermissionsEntries(agent.Namespace, []agentv1alpha1.Tier{permissionedTier("read", sreRules()...)})
 	if len(entries) != 1 || entries[0].Name != "read" {
 		t.Errorf("the built-in read tier at its own mode: entries = %+v, want it rendered", entries)
 	}
@@ -458,8 +458,8 @@ func TestTheTierPermissionsFileHasACap(t *testing.T) {
 func TestARepeatedRuleRendersOnce(t *testing.T) {
 	agent := a2aTestAgent()
 	rule := agentv1alpha1.TierRule{APIGroups: []string{""}, Resources: []string{"pods"}, Verbs: []string{"get"}}
-	once, _ := tierPermissionsEntries(agent.Namespace, []agentv1alpha1.Tier{tierWithPermissions("sre", rule)})
-	twice, _ := tierPermissionsEntries(agent.Namespace, []agentv1alpha1.Tier{tierWithPermissions("sre", rule, rule)})
+	once, _ := tierPermissionsEntries(agent.Namespace, []agentv1alpha1.Tier{permissionedTier("sre", rule)})
+	twice, _ := tierPermissionsEntries(agent.Namespace, []agentv1alpha1.Tier{permissionedTier("sre", rule, rule)})
 	if len(twice[0].Kubernetes.Rules) != 1 {
 		t.Errorf("a rule given twice renders %d rules, want 1", len(twice[0].Kubernetes.Rules))
 	}
