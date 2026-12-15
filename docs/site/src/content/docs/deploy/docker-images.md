@@ -478,8 +478,9 @@ Each of those stages downloads the Go module of the pinned version of its tool f
 `proxy.golang.org`, and checks its zip file against a module sum in the Dockerfile. It compares
 the `go.mod` file that the host gives beside the zip file with the `go.mod` file of that module.
 The `yq` stage downloads the Go modules that `yq` links from the same host and checks each against
-the `go.sum` file of that module. It does not read the Go checksum database. The stages of `helm`,
-`leeway` and `tofu` raise some of the modules that the tool links to a version without a known
+the `go.sum` file of that module. It does not read the Go checksum database.
+
+The stages of `helm`, `leeway` and `tofu` raise some of the modules that the tool links to a version without a known
 vulnerability. They download the linked modules from the same host and check them against the Go
 checksum database (`sum.golang.org`).
 
