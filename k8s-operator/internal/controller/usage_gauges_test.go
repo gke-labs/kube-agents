@@ -37,6 +37,8 @@ func gaugeTestAgent() *agentv1alpha1.PlatformAgent {
 		AutonomousPositiveFeedbackTotal: 3,
 		ClustersRegistered:              ptr.To(int64(3)),
 		ClustersMonitored:               ptr.To(int64(1)),
+		RepositoriesCount:               ptr.To(int64(4)),
+		PRsScannedForMemoryTotal:        12,
 		RemediationsMergedTotal:         ptr.To(int64(4)),
 		RemediationsOpen:                ptr.To(int64(2)),
 		ProposalsAuthored:               ptr.To(int64(7)),
@@ -301,7 +303,7 @@ func TestUsageGauges_PublishEveryFieldOfTheStatus(t *testing.T) {
 	g := newUsageGauges(reg)
 	agent := gaugeTestAgent()
 	g.publishUsage(agent)
-	for field, want := range map[string]float64{"toolExecutionsTotal": 5, "chatMessagesInboundTotal": 2, "negativeFeedbackTotal": 1, "positiveFeedbackTotal": 6, "autonomousNegativeFeedbackTotal": 4, "autonomousPositiveFeedbackTotal": 3, "eventsIngestedTotal": 0, "clustersRegistered": 3, "clustersMonitored": 1} {
+	for field, want := range map[string]float64{"toolExecutionsTotal": 5, "chatMessagesInboundTotal": 2, "negativeFeedbackTotal": 1, "positiveFeedbackTotal": 6, "autonomousNegativeFeedbackTotal": 4, "autonomousPositiveFeedbackTotal": 3, "eventsIngestedTotal": 0, "clustersRegistered": 3, "clustersMonitored": 1, "repositoriesCount": 4, "prsScannedForMemoryTotal": 12} {
 		if got := testutil.ToFloat64(g.usage.WithLabelValues("ns", "pa", field)); got != want {
 			t.Errorf("%s = %v, want %v", field, got, want)
 		}
@@ -401,9 +403,10 @@ func TestUsageGauges_CoverEveryNumericAndTimeFieldOfTheStatus(t *testing.T) {
 	for i := 0; i < typ.NumField(); i++ {
 		field := typ.Field(i)
 		tag := strings.Split(field.Tag.Get("json"), ",")[0]
-		// The two lists are not gauges: the interfaces are words, and the
-		// top tools are rows the summary block prints from the status.
-		if tag == "" || tag == "activeInterfaces" || tag == "topTools" {
+		// The non-numeric fields are not gauges: the interfaces are words,
+		// sizingTier is a string tier name, sizingCappedByQuota is a boolean,
+		// and topTools are rows the summary block prints from the status.
+		if tag == "" || tag == "activeInterfaces" || tag == "topTools" || tag == "sizingTier" || tag == "sizingCappedByQuota" {
 			continue
 		}
 		if !named[tag] {

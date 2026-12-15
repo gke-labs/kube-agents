@@ -25,6 +25,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -98,6 +99,13 @@ const (
 	imagePathSeparator   = "/"
 	imageTagSeparator    = ":"
 	imageDigestSeparator = "@"
+
+	// gitRepoSuffix is the optional ".git" suffix stripped when deduplicating
+	// configured repository identifiers for status.usage.repositoriesCount.
+	gitRepoSuffix = ".git"
+	// repoDedupKeySeparator joins forge, namespace, and repository parts when
+	// building a deduplication key for status.usage.repositoriesCount.
+	repoDedupKeySeparator = "|"
 )
 
 // The Kubernetes recommended labels, stamped on every object this controller
@@ -723,4 +731,59 @@ func resolveActiveInterfaces(agent *agentv1alpha1.PlatformAgent) []string {
 	}
 	slices.Sort(interfaces)
 	return interfaces
+}
+
+// resolveRepositoriesCount counts the distinct configured repositories on
+// agent's spec (from spec.integration.repositories, or 1 when the deprecated
+// spec.integration.github.gitRepo names a repository) with zero network calls.
+// Nil-safe on every pointer along the way; skips empty entries and
+// NoRepositorySentinel.
+func resolveRepositoriesCount(agent *agentv1alpha1.PlatformAgent) int64 {
+	if agent == nil || agent.Spec.Integration == nil {
+		return 0
+	}
+	resolved, err := agent.Spec.Integration.ResolveGit()
+	if err != nil || resolved == nil {
+		return 0
+	}
+	seen := make(map[string]struct{}, len(resolved.Repositories))
+	for _, repo := range resolved.Repositories {
+		if repo == nil {
+			continue
+		}
+		raw := strings.TrimSpace(repo.Repository)
+		if raw == "" || raw == agentv1alpha1.NoRepositorySentinel {
+			continue
+		}
+		var key string
+		if ref, resolveErr := repo.Resolve(); resolveErr == nil && repo.Forge != nil {
+			key = strings.ToLower(repo.Forge.Provider + repoDedupKeySeparator + repo.Forge.RepoURL(ref))
+		} else {
+			normalized := strings.TrimSuffix(strings.ToLower(raw), gitRepoSuffix)
+			key = strings.ToLower(strings.TrimSpace(repo.ForgeName)) +
+				repoDedupKeySeparator +
+				strings.ToLower(strings.TrimSpace(repo.EffectiveNamespace())) +
+				repoDedupKeySeparator +
+				normalized
+		}
+		seen[key] = struct{}{}
+	}
+	return int64(len(seen))
+}
+
+// resolveUsageSizing mirrors status.effectiveSizingTier and the
+// SizingCappedByQuota condition into status.usage so telemetry readers of
+// status.usage see the active sizing state. Returns ("", nil) before sizing
+// has been resolved and no SizingCappedByQuota condition is present.
+func resolveUsageSizing(agent *agentv1alpha1.PlatformAgent) (string, *bool) {
+	if agent == nil {
+		return "", nil
+	}
+	tier := agent.Status.EffectiveSizingTier
+	cappedCond := meta.FindStatusCondition(agent.Status.Conditions, sizingCappedByQuotaConditionType)
+	if tier == "" && cappedCond == nil {
+		return "", nil
+	}
+	capped := cappedCond != nil && cappedCond.Status == metav1.ConditionTrue
+	return tier, ptr.To(capped)
 }

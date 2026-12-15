@@ -9199,7 +9199,7 @@ spec:
                         LastActiveTime is the time of the last poll in which a counter above
                         moved: a brokered command ran or was refused, a proposal was opened, a
                         chat message reached the gateway, or an event was accepted for triage;
-                        BrokerFailuresTotal, ChatTurnsErroredTotal, BackgroundTasksGaveUpTotal,
+                        BrokerFailuresTotal, PRsScannedForMemoryTotal, ChatTurnsErroredTotal, BackgroundTasksGaveUpTotal,
                         NegativeFeedbackTotal, PositiveFeedbackTotal, the two autonomous
                         feedback totals and the three inference totals (InputTokensTotal,
                         OutputTokensTotal, SpendMicrosUSDTotal) alone leave it where it was,
@@ -9410,6 +9410,17 @@ spec:
                         RemediationsClosedUnmergedTotal. Does not move LastActiveTime.
                       format: int64
                       type: integer
+                    prsScannedForMemoryTotal:
+                      description: |-
+                        PRsScannedForMemoryTotal is the cumulative count of pull requests fetched
+                        from a forge for decision-memory scanning (such as historical bootstrap
+                        harvests). Read every five minutes from the credential broker's
+                        kubeagents_decision_memory_prs_scanned_total counter and kept monotonic
+                        across pod, process and operator restarts, like ToolExecutionsTotal.
+                        Does not move LastActiveTime or LastHumanActiveTime. Absent while the
+                        served CRD predates it.
+                      format: int64
+                      type: integer
                     remediationsClosedUnmergedTotal:
                       description: |-
                         RemediationsClosedUnmergedTotal is the forge's count now of this
@@ -9466,6 +9477,16 @@ spec:
                         counted. Moves LastActiveTime.
                       format: int64
                       type: integer
+                    repositoriesCount:
+                      description: |-
+                        RepositoriesCount is the number of distinct configured repositories in
+                        spec.integration.repositories (or 1 when the deprecated
+                        spec.integration.github.gitRepo field names a repository, 0 when none are
+                        configured). Resolved on every reconcile with zero network calls and
+                        written by the Ready status update when it changes. A 0 is a reading.
+                        Absent while the served CRD predates it.
+                      format: int64
+                      type: integer
                     sessionsTotal:
                       description: |-
                         SessionsTotal is the cumulative count of sessions the agent opened: the
@@ -9480,6 +9501,21 @@ spec:
                         and kept monotonic across restarts, like toolExecutionsTotal.
                       format: int64
                       type: integer
+                    sizingCappedByQuota:
+                      description: |-
+                        SizingCappedByQuota reports whether the SizingCappedByQuota condition is
+                        currently True on this PlatformAgent, mirrored beside SizingTier for
+                        status.usage readers. Absent before sizing is resolved and while the
+                        served CRD predates it.
+                      type: boolean
+                    sizingTier:
+                      description: |-
+                        SizingTier mirrors status.effectiveSizingTier ("small", "medium", or
+                        "fleet") inside status.usage so telemetry readers that inspect
+                        status.usage see the active resolved sizing tier alongside fleet and
+                        repository scale. Empty before the first reconcile pass that resolves
+                        sizing, and absent while the served CRD predates it.
+                      type: string
                     spendMicrosUSDTotal:
                       description: |-
                         SpendMicrosUSDTotal is the cumulative spend the inference gateway
