@@ -1637,6 +1637,10 @@ func (g *Gateway) startWake(ctx context.Context, rec *SessionRecord, child, pare
 		// incarnation. So the wake's incarnation starts from the parent's
 		// set, taken before freshIncarnation rotates it away.
 		inherited, inheritedUnknown, inheritedSince := rec.sessionAuthorsOf()
+		// And the parent incarnation's tier stamp (SessionTier), which the
+		// wake keeps rather than stamps: it continues that turn, at its tier.
+		stamped := rec.SessionTierFor != "" && rec.SessionTierFor == rec.BusSession
+		inheritedTier := rec.SessionTier
 		// The cap holds and the previous pod is retired here; a refusal
 		// has posted the standard notice, and the child's result stands
 		// as relayed.
@@ -1645,6 +1649,9 @@ func (g *Gateway) startWake(ctx context.Context, rec *SessionRecord, child, pare
 			return false, "the session could not be started"
 		}
 		rec.seedSessionAuthors(inherited, inheritedUnknown, inheritedSince)
+		if stamped {
+			rec.SessionTier, rec.SessionTierFor = inheritedTier, rec.BusSession
+		}
 	}
 	// The wake is the delegating turn's successor: the chain's correlation
 	// id (a task spawned in service of another inherits it) and the child's

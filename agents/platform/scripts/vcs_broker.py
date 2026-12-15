@@ -89,6 +89,7 @@ import risk_classifier
 import scope_exclude
 from fix_recipes import registry as fix_recipes_registry
 from providers import (
+    AVAILABLE,
     BATCH_HEAD_REVISION,
     BATCH_ISSUE_SHAPES,
     BATCH_ISSUES_LABELLED,
@@ -130,6 +131,9 @@ FORGE_READ_TOKEN_KEY = "read-token"
 # under everything else.
 DEFAULT_MAX_CLONE_BYTES = 256 << 20  # 256 MiB
 DEFAULT_MAX_BUNDLE_BYTES = 64 << 20  # 64 MiB
+# The variable that overrides the bundle ceiling. `BUNDLE_TOO_LARGE` on `clone`
+# names it, so the refusal and the read cannot name two settings.
+MAX_BUNDLE_BYTES_ENV = "CREDENTIAL_PROXY_MAX_BUNDLE_BYTES"
 # The `snapshot` tar's ceiling, and the variable that overrides it. Below the
 # bundle's: the answer is base64 inside one JSON body, and each of the copies
 # a reply holds (the file, the base64 text, the JSON text, its encoding) is
@@ -212,6 +216,13 @@ AGENT_BRANCH_PREFIX = "platform-agent/"
 # (`schedule_label_refusal`). No gate accepts the unattended permit yet, so
 # today every profile task is refused.
 SCHEDULE_BRANCH_NAMESPACE = AGENT_BRANCH_PREFIX + "schedule"
+# A schedule's report stream, the `<stream>` of that name: the schedule's own
+# name, a label as the credential's verifiers hold it (`task_credential._is_label`):
+# lower-case letters, digits and hyphens, a letter or a digit at each end, 63
+# characters at most. Row 7 asks for a check of the stream name's characters
+# and names no set; this is the set that the mint and the verifiers hold a
+# stream to.
+SCHEDULE_STREAM_NAME_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 # Why `schedule_label_refusal` holds a label back, as the label verbs answer it.
 SCHEDULE_HEAD_LABEL_REASON = (
     f"the proposal's head branch is under {SCHEDULE_BRANCH_NAMESPACE}, a schedule's "
@@ -221,6 +232,60 @@ SCHEDULE_HEAD_UNREAD_REASON = (
     "the forge named no head branch for the proposal, so whether it is a schedule's "
     "cannot be established"
 )
+# Why `unattended_write_codeowners_refusal` refuses, one text for each cause.
+UNATTENDED_WRITE_CODEOWNERS_KIND_REFUSAL = (
+    "the broker has no CODEOWNERS path for this kind of forge, so whether a CODEOWNERS "
+    "file of the repository names the install's forge login cannot be established"
+)
+UNATTENDED_WRITE_CODEOWNERS_LOGIN_REFUSAL = (
+    "the install's forge login is empty or is not a name that this rule can compare with a "
+    "CODEOWNERS file, so whether a CODEOWNERS file of the repository names it cannot be established"
+)
+UNATTENDED_WRITE_CODEOWNERS_UNREAD_REFUSAL = (
+    "{path} could not be read, so whether it names the install's forge login cannot be established"
+)
+UNATTENDED_WRITE_CODEOWNERS_CHARACTER_REFUSAL = (
+    "{path} has a character outside ASCII in a line that is no comment, so whether it names "
+    "the install's forge login cannot be established"
+)
+UNATTENDED_WRITE_CODEOWNERS_NAMED_REFUSAL = (
+    "{path} names the install's forge login, and a repository whose CODEOWNERS names "
+    "that login takes no unattended write"
+)
+# A login that the CODEOWNERS rule can compare with a file, once its marking
+# is gone: only the characters of a name. An empty login, an account id in
+# braces (the login on one kind of forge), an email and a name with a space
+# are none.
+_CODEOWNERS_LOGIN = re.compile(r"[A-Za-z0-9._/-]+")
+# The characters of a name in a CODEOWNERS file, as the rule reads it: the
+# login stands in a line as a whole name where none of these is directly in
+# front of it or behind it.
+CODEOWNERS_NAME_CHARACTERS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-/")
+# What starts a mention of a user in a CODEOWNERS file.
+CODEOWNERS_MENTION_MARK = "@"
+# The name characters that a forge can leave out of a mention when they end
+# it: a forge that finds a mention by a pattern ends the name in front of
+# one of these where no other character of a name follows it.
+CODEOWNERS_NAME_END_CHARACTERS = frozenset("./")
+CODEOWNERS_NAME_INNER_CHARACTERS = CODEOWNERS_NAME_CHARACTERS - CODEOWNERS_NAME_END_CHARACTERS
+# What a line of a CODEOWNERS file can hold for the rule to compare it:
+# printable ASCII, a tab and a carriage return.
+CODEOWNERS_LINE_CHARACTERS = frozenset(map(chr, range(0x20, 0x7F))) | {"\t", "\r"}
+# The one character that ends a line of a CODEOWNERS file for the rule, and
+# the carriage return that can stand in front of it.
+CODEOWNERS_LINE_END = "\n"
+CODEOWNERS_CARRIAGE_RETURN = "\r"
+# What starts a comment line of a CODEOWNERS file, as its first character.
+CODEOWNERS_COMMENT_MARK = "#"
+# What can end a line for a reader other than the rule: a carriage return and
+# each other line break character. A line that starts with the comment mark
+# and holds one of them, but for a carriage return at its end, is read as
+# each other line: the part behind it can be a line of its own for a forge.
+CODEOWNERS_OTHER_LINE_ENDS = frozenset("\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029")
+# A byte order mark, which the rule takes off the start of the text.
+CODEOWNERS_BYTE_ORDER_MARK = "\ufeff"
+# What escapes the next character of a line; the rule takes each one out.
+CODEOWNERS_ESCAPE = "\\"
 # What a head still starts with, once `refs/heads/` is gone, when the forge
 # named a ref that is no branch (a pull ref, a tag).
 FULL_REF_PREFIX = "refs/"
@@ -417,7 +482,7 @@ def max_bundle_bytes() -> int:
     refuses -- at a size no error code names and no document advertises. It
     reads the ceiling here rather than restating it.
     """
-    return _positive_int("CREDENTIAL_PROXY_MAX_BUNDLE_BYTES", DEFAULT_MAX_BUNDLE_BYTES)
+    return _positive_int(MAX_BUNDLE_BYTES_ENV, DEFAULT_MAX_BUNDLE_BYTES)
 
 
 # How `VcsBroker._scratch` names a directory, and the one grammar that reads
@@ -790,6 +855,47 @@ def schedule_branch_reserved(ref: str) -> bool:
     return name == SCHEDULE_BRANCH_NAMESPACE or name.startswith(SCHEDULE_BRANCH_NAMESPACE + "/")
 
 
+def under_schedule_stream(ref: Any, stream: Any) -> bool:
+    """Whether a ref names a branch under `SCHEDULE_BRANCH_NAMESPACE/<stream>/`.
+
+    The half of row 7 that admits (docs/designs/unattended-write-permit.md):
+    an unattended write of the schedule whose report stream is `stream`
+    reaches these branches and no other. The row's normal form: one leading
+    `refs/heads/` is removed, a ref with `..` is under no prefix, and `stream`
+    is held to `SCHEDULE_STREAM_NAME_RE`.
+
+    Every doubt answers False. The name is compared as written, letter case
+    included. A ref with white space around it, with an empty part (`//`) or
+    a `.` part, or with nothing below the stream is under no prefix, and so
+    is one that still has a ref prefix in front after the one `refs/heads/`
+    (`refs/heads/` again, `heads/`, `refs/tags/`). Every ref this admits is
+    one that `schedule_branch_reserved` reserves.
+
+    Two things are the caller's. True for `refs/heads/<name>` answers for the
+    branch `<name>`: `publish` pushes `refs/heads/<text>` with the text as
+    given, so a verb that writes the text asks with the bare name, as
+    `_canonical_branch` returns it. And the characters of the name below the
+    stream are not checked here: `validate_branch` holds a request's branch
+    name to them, and a proposal's head branch is the name the forge gives.
+
+    Nothing calls this yet. The gate does not read the unattended permit
+    (`credential_proxy.profile_vcs_refusal`); the change that makes the gate
+    read the permit asks this for the branch of a `publish` and for the head
+    branch of a proposal, with the stream of the task's trigger.
+    """
+    if not isinstance(ref, str) or not isinstance(stream, str):
+        return False
+    if SCHEDULE_STREAM_NAME_RE.fullmatch(stream) is None:
+        return False
+    if ref != ref.strip() or ".." in ref:
+        return False
+    stream_prefix = f"{SCHEDULE_BRANCH_NAMESPACE}/{stream}/"
+    branch = short_branch(ref)
+    if not branch.startswith(stream_prefix):
+        return False
+    return all(part not in ("", ".") for part in branch[len(stream_prefix):].split("/"))
+
+
 def schedule_label_refusal(proposal: Mapping[str, Any]) -> str | None:
     """Why a proposal gets no reserved auto-merge label for its head branch, or None.
 
@@ -804,6 +910,143 @@ def schedule_label_refusal(proposal: Mapping[str, Any]) -> str | None:
         return SCHEDULE_HEAD_UNREAD_REASON
     if schedule_branch_reserved(head):
         return SCHEDULE_HEAD_LABEL_REASON
+    return None
+
+
+def _codeowners_line_names(line: str, key: str) -> bool:
+    """Whether `key` stands in `line` as a whole name: no name character is
+    directly in front of it or behind it. Behind an `@`, a `.` or a `/` that
+    no letter, digit, `_` or `-` follows ends the name too. A plain search,
+    with no pattern."""
+    start = line.find(key)
+    while start != -1:
+        end = start + len(key)
+        front, behind = line[start - 1 : start], line[end : end + 1]
+        if front not in CODEOWNERS_NAME_CHARACTERS:
+            if behind not in CODEOWNERS_NAME_CHARACTERS:
+                return True
+            if (
+                front == CODEOWNERS_MENTION_MARK
+                and behind in CODEOWNERS_NAME_END_CHARACTERS
+                and line[end + 1 : end + 2] not in CODEOWNERS_NAME_INNER_CHARACTERS
+            ):
+                return True
+        start = line.find(key, start + 1)
+    return False
+
+
+def _codeowners_text_refusal(text: str, key: str) -> str | None:
+    """The refusal text for what the lines of one CODEOWNERS file hold, or None.
+
+    `key` is the login as `_login_key` spells it. The lines are read as
+    `unattended_write_codeowners_refusal` says.
+    """
+    if text.startswith(CODEOWNERS_BYTE_ORDER_MARK):
+        text = text[len(CODEOWNERS_BYTE_ORDER_MARK) :]
+    for line in text.split(CODEOWNERS_LINE_END):
+        if line.startswith(CODEOWNERS_COMMENT_MARK) and CODEOWNERS_OTHER_LINE_ENDS.isdisjoint(line.removesuffix(CODEOWNERS_CARRIAGE_RETURN)):
+            continue
+        if not CODEOWNERS_LINE_CHARACTERS.issuperset(line):
+            return UNATTENDED_WRITE_CODEOWNERS_CHARACTER_REFUSAL
+        folded = line.lower()
+        if any(_codeowners_line_names(form, key) for form in (folded.replace(CODEOWNERS_ESCAPE, ""), folded)):
+            return UNATTENDED_WRITE_CODEOWNERS_NAMED_REFUSAL
+    return None
+
+
+def unattended_write_codeowners_refusal(
+    forge: Any, login: Any, read_file: Callable[[str], str | None]
+) -> str | None:
+    """Why a repository takes no unattended write for what its CODEOWNERS files name, or None.
+
+    Row 13 of docs/designs/unattended-write-permit.md: the forge login of the
+    install is no code owner of a repository that takes unattended writes.
+    This is the rule that refuses unattended writes to a repository whose
+    CODEOWNERS names that login.
+
+    `forge` is the forge of the repository. Its class must be exactly one of
+    the adapters of this image (`providers.AVAILABLE`), as
+    `credential_proxy.unattended_write_forge_refusal` asks: a stub of the
+    registry, a subclass and a stand-in are refused. Its `codeowners_paths`
+    are the paths that this reads: a tuple of texts that is not empty. `login`
+    is the login that the install's credential acts as.
+
+    `read_file` reads one path of the repository. It returns the text of the
+    file, decoded as strict UTF-8. It returns None only where it has shown
+    that no file is at the path. It raises for each other answer: no access,
+    a failed clone, a file over its size limit, text that is no UTF-8. It
+    reads the ref from which the forge takes the file for a proposal onto the
+    base of the write; the caller knows that ref.
+
+    How a file is read. One byte order mark at the start of the text is taken
+    off. The text is split into lines at a line feed only. A comment line is
+    a line whose first character is `#`; each other line is read, and so is
+    a `#` line that holds another line break character (a carriage return
+    that is not at its end, a form feed and the like), because the part
+    behind it can be a line of its own for a forge.
+
+    A line names the login where the login stands in it as a whole name,
+    with an `@` in front or with none. For that, the line is put in ASCII
+    lower case, and the login is spelled as `_login_key` spells it (lower
+    case, with a marking such as `[bot]` taken off). A whole name has no name
+    character (a letter, a digit, `.`, `_`, `-`, `/`) directly in front of it
+    or behind it. So `@x`, `x`, `@X`, `@x[bot]` and `@x:random(1)` name the
+    login `x`, and `@x-admin`, `@org/x`, `@x/team` and `@x.dev` do not.
+    Behind an `@`, a `.` or a `/` that no letter, digit, `_` or `-` follows
+    ends the name too: `@x.`, `@x/` and `@x./y` name `x`, because a forge
+    that finds a mention by a pattern ends the name in front of such a
+    character. The line is compared two times: with each backslash taken
+    out, and as it stands, where a backslash is no name character. So
+    `@x\\y` names `x`, and so does a name with a backslash inside it. No
+    pattern runs on the text of a file. Each path of the forge is read, not
+    only the first file that the forge would use. No file at each path
+    passes.
+
+    It refuses where it cannot say: a forge with no paths here, a login
+    outside `[A-Za-z0-9._/-]` (an empty login, an account id in braces), a
+    read that raises, an answer that is no text, and a line that is no
+    comment line and has a character outside printable ASCII, a tab and a
+    carriage return. A forge can fold a letter outside ASCII onto an ASCII
+    letter, and the rule does not know each such fold.
+
+    What it does not read: a team or a group is not compared (`@org/team`,
+    and a group with no `/` where a forge has one), because the file does not
+    name the members; a role (`@@maintainer` on one kind of forge) is not
+    compared; an email is not compared, because the broker has no email of
+    its account. It refuses more, and never less, in three forms: a name
+    behind a `#` later in a line counts; a name in a line with a blank in
+    front of its `#` counts; the local part and the domain of an email count
+    where they are the login.
+
+    Nothing calls this yet. The gate does not read the unattended permit
+    (`credential_proxy.profile_vcs_refusal`), so no credential reaches a write
+    under it; the change that makes the gate read the permit asks this for
+    the repository that the write names, with a reader for that ref.
+    """
+    paths = getattr(forge, "codeowners_paths", None)
+    if (
+        type(forge) not in AVAILABLE
+        or not isinstance(paths, tuple)
+        or not paths
+        or not all(isinstance(path, str) and path for path in paths)
+    ):
+        return UNATTENDED_WRITE_CODEOWNERS_KIND_REFUSAL
+    spelled = _AUTOMATION_MARKING.sub("", login.strip()) if isinstance(login, str) else ""
+    if not _CODEOWNERS_LOGIN.fullmatch(spelled):
+        return UNATTENDED_WRITE_CODEOWNERS_LOGIN_REFUSAL
+    key = _login_key(login)
+    for path in paths:
+        try:
+            text = read_file(path)
+        except Exception:
+            return UNATTENDED_WRITE_CODEOWNERS_UNREAD_REFUSAL.format(path=path)
+        if text is None:
+            continue
+        if not isinstance(text, str):
+            return UNATTENDED_WRITE_CODEOWNERS_UNREAD_REFUSAL.format(path=path)
+        refusal = _codeowners_text_refusal(text, key)
+        if refusal is not None:
+            return refusal.format(path=path)
     return None
 
 
@@ -1564,8 +1807,12 @@ class VcsBroker:
         an omission. `git bundle create` in a shallow repository succeeds and
         writes a bundle whose boundary revisions name parents the bundle does
         not carry; cloning it fails with "remote did not send all necessary
-        objects". Naming a `branch` is the size control that does work, because
-        it makes the clone single-branch.
+        objects". Naming a `branch` makes the broker's own clone single-branch,
+        which is what the clone ceiling measures. It does not make the bundle
+        smaller: the bundle holds `HEAD` and one branch either way, the named
+        one, else the pinned base, else the remote's default. Nothing in a
+        request brings that history under the bundle ceiling, so
+        `BUNDLE_TOO_LARGE` names the setting that raises it.
 
         With no `branch` named, a repository with a pinned base is checked out
         on that base rather than on the remote's default: the copy is what a
@@ -1634,9 +1881,12 @@ class VcsBroker:
             size = bundle.stat().st_size
             if size > self.max_bundle_bytes:
                 raise WorkspaceError(
-                    f"{bound.repo}'s history is {size} bytes, over the "
-                    f"{self.max_bundle_bytes}-byte ceiling. Name a `branch` to "
-                    "fetch one line of development.",
+                    f"{bound.repo}'s history on {branch} is {size} bytes, over "
+                    f"the {self.max_bundle_bytes}-byte ceiling for a working "
+                    "copy. An admin can raise the ceiling: set "
+                    f"{MAX_BUNDLE_BYTES_ENV} in spec.deployment.env of the "
+                    "PlatformAgent (the chart value "
+                    "platformAgent.deployment.env).",
                     status=413,
                     code="BUNDLE_TOO_LARGE",
                 )
