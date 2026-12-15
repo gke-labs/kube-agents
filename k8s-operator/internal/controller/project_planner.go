@@ -17,6 +17,8 @@ limitations under the License.
 package controller
 
 import (
+	"encoding/json"
+	"slices"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -101,9 +103,42 @@ func withGatewayProjectRecall(agent *agentv1alpha1.PlatformAgent, spec *corev1.P
 				{Key: gitopsStateManagedReposKey, Path: gitopsStateManagedReposKey},
 				{Key: gitopsStateProjectReposKey, Path: gitopsStateProjectReposKey},
 				{Key: gitopsStateGitHubHostKey, Path: gitopsStateGitHubHostKey},
+				{Key: gitopsStateServedForgesKey, Path: gitopsStateServedForgesKey},
 			},
 			DefaultMode: ptr.To(int32(0444)),
 			Optional:    ptr.To(true),
 		}},
 	})
+}
+
+// declaredServedForges is the served_forges value and whether the key is
+// written: only while the gateway runs the project recall, the one reader.
+func declaredServedForges(agent *agentv1alpha1.PlatformAgent) (string, bool) {
+	if !gatewayAsksProjectMemory(agent) {
+		return "", false
+	}
+	return servedForgesJSON(brokerForges(agent)), true
+}
+
+// servedForgesJSON is the "<provider>:<host>" of each forge the broker is
+// handed, sorted and without repeats: the providers.registry's forge name
+// and hosts[0] for that configuration, which prefix every key its gate
+// matches. No configuration (nil) is the broker's GitHub-only default,
+// github.com. Provider and host are lower-cased and trimmed as the
+// registry's loader does; BrokerForges has already folded each provider's
+// host spellings to its canonical host.
+func servedForgesJSON(forges []agentv1alpha1.BrokerForge) string {
+	served := []string{agentv1alpha1.GitProviderGitHub + ":" + agentv1alpha1.DefaultGitHubHost}
+	if forges != nil {
+		served = served[:0]
+		for _, f := range forges {
+			entry := strings.ToLower(strings.TrimSpace(f.Provider)) + ":" + strings.ToLower(strings.TrimSpace(f.Host))
+			if !slices.Contains(served, entry) {
+				served = append(served, entry)
+			}
+		}
+	}
+	slices.Sort(served)
+	document, _ := json.Marshal(served)
+	return string(document)
 }

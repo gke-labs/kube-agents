@@ -71,7 +71,9 @@ func RequestProjectQuery(ctx context.Context, nc *nats.Conn, req ProjectQueryReq
 // reads: typed exactly github, a url brokerGitHubSlug reads, on an install
 // whose GitHub host is github.com. Any other entry is left out, as the broker
 // leaves it out, so the gateway never counts a repository visible that the
-// broker would not let the planner read.
+// broker would not let the planner read. When the broker serves no GitHub
+// forge at github.com (configuredServedForges), no entry counts; a
+// served_forges value that can't be read is an error.
 func ConfiguredProjectRepos() ([]string, error) {
 	_, _, projectPath := gitopsStateFilePaths()
 	raw, err := readFileViaRoot(projectPath)
@@ -81,7 +83,19 @@ func ConfiguredProjectRepos() ([]string, error) {
 		}
 		return nil, err
 	}
-	return parseProjectReposStrict(raw, configuredGitHubHost())
+	host := configuredGitHubHost()
+	slugs, err := parseProjectReposStrict(raw, host)
+	if err != nil || len(slugs) == 0 {
+		return slugs, err
+	}
+	served, err := configuredServedForges(host)
+	if err != nil {
+		return nil, err
+	}
+	if !served[githubRepoType+":"+githubCanonicalHost] {
+		return nil, nil
+	}
+	return slugs, nil
 }
 
 // errProjectReposShape and errManagedReposShape are a list value that isn't
@@ -159,7 +173,10 @@ func parseProjectReposStrict(raw []byte, installHost string) ([]string, error) {
 // a list in that shape, it returns each entry's key as the broker's
 // managed-repository gate keys it, "<type>:<host>/<path>" (brokerRepoKey),
 // each once, for the forge of each entry and the install's GitHub host. An
-// entry the broker skips is left out.
+// entry the broker skips is left out, and so is a key whose "<type>:<host>"
+// is no forge the broker serves (configuredServedForges), which the gate
+// keys but never matches. A served_forges value that can't be read is an
+// error.
 func ConfiguredManagedRepos() ([]string, error) {
 	managedPath, _, _ := gitopsStateFilePaths()
 	raw, err := readFileViaRoot(managedPath)
@@ -169,7 +186,16 @@ func ConfiguredManagedRepos() ([]string, error) {
 		}
 		return nil, err
 	}
-	return parseManagedReposStrict(raw, configuredGitHubHost())
+	host := configuredGitHubHost()
+	keys, err := parseManagedReposStrict(raw, host)
+	if err != nil || len(keys) == 0 {
+		return keys, err
+	}
+	served, err := configuredServedForges(host)
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(keys, func(key string) bool { return !served[repoKeyForge(key)] }), nil
 }
 
 // parseManagedReposStrict is the broker key of each entry, each once, or

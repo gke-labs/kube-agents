@@ -1827,6 +1827,65 @@ MUTATIONS: list[Mutation] = [
         "the broker skips every one",
     ),
     Mutation(
+        "A3-managed-key-unserved-forge-counted",
+        "a2a/memory/project_query_client.go",
+        ("\treturn slices.DeleteFunc(keys, func(key string) bool { return !served[repoKeyForge(key)] }), nil", "\treturn keys, nil"),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "count every managed key, whatever forge it names -- an entry typed "
+        "for a forge the install doesn't serve, or at a host its forge isn't "
+        "served at, counts, though the broker's gate matches it for nothing",
+    ),
+    Mutation(
+        "A3-project-list-without-github-counted",
+        "a2a/memory/project_query_client.go",
+        ("\tif !served[githubRepoType+\":\"+githubCanonicalHost] {\n\t\treturn nil, nil\n\t}\n", ""),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "count the project list while the broker serves no GitHub at "
+        "github.com, where it lets the planner read none of it",
+    ),
+    Mutation(
+        "A3-served-forges-unreadable-read-as-absent",
+        "a2a/memory/served_forges.go",
+        ("\t\tif errors.Is(err, fs.ErrNotExist) {\n", "\t\tif err != nil {\n"),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "read a served_forges value that can't be read as no key -- the "
+        "gateway then counts GitHub at the install's host on a guess, rather "
+        "than refusing every repository source",
+    ),
+    Mutation(
+        "A3-served-forges-shape-ignored",
+        "a2a/memory/served_forges.go",
+        ("\t\tif !servedForgeRE.MatchString(entry) {\n\t\t\treturn nil, errServedForgesShape\n\t\t}\n", ""),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "take any string in served_forges as a forge -- a hand-edited value "
+        "outside the operator's shape is then read, not refused",
+    ),
+    Mutation(
+        "A3-served-forges-not-mounted",
+        "k8s-operator/internal/controller/project_planner.go",
+        ("\t\t\t\t{Key: gitopsStateServedForgesKey, Path: gitopsStateServedForgesKey},\n", ""),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "leave served_forges out of the gateway's mount -- the gateway then "
+        "counts GitHub alone, and no other forge's repository attaches",
+    ),
+    Mutation(
+        "A3-served-forges-admin-edit-kept",
+        "k8s-operator/internal/controller/platformagent_controller.go",
+        ("present != wantForgesPresent || haveForges != wantForges {", "present != wantForgesPresent {"),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "keep an administrator's edit of served_forges -- a widened list then "
+        "counts repositories of forges the broker isn't handed",
+    ),
+    Mutation(
+        "A3-served-forges-from-another-source",
+        "k8s-operator/internal/controller/project_planner.go",
+        ("return servedForgesJSON(brokerForges(agent)), true", "return servedForgesJSON(nil), true"),
+        "test_A3_project_records_need_a_source_the_asker_can_see",
+        "write served_forges from something other than the broker's forge "
+        "configuration -- the gateway then counts by a list the broker "
+        "doesn't build from",
+    ),
+    Mutation(
         "A3-project-list-ignores-type",
         "a2a/memory/project_query_client.go",
         ("if repoType != githubRepoType || installHost != githubCanonicalHost {", "if installHost != githubCanonicalHost {"),

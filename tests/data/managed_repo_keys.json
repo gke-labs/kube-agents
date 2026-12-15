@@ -1,8 +1,8 @@
 {
   "_comment": [
     "How the credential broker's managed-repository gate (gitops_workspace._parse_repos_json, then _repository_keys) and the gateway (a2a/memory brokerRepoKey) key one managed_repos entry, on an install whose GitHub host is github_host.",
-    "broker is the key the broker gives the entry, or null when it skips it. gateway is the key the gateway counts, or null.",
-    "The gateway never counts an entry the broker skips, and never keys one differently. It is narrower on purpose: a null gateway beside a broker key is an entry it leaves out (another scheme, an scp remote, userinfo, a port, a query, padding, non-ASCII, or a key no forge ever asks for), which fails closed.",
+    "broker is the key the broker gives the entry, or null when it skips it. gateway is the key the gateway gives it, or null. Whether either key admits anything depends on the forges the install serves, which tests/data/served_forge_keys.json covers.",
+    "The gateway never counts an entry the broker skips, and never keys one differently. It is narrower on purpose: a null gateway beside a broker key is an entry it leaves out (another scheme, an scp remote, userinfo, a port, a query, padding, non-ASCII, a type that is github in another case, a GitHub owner that spells github.com, or a name ending in .git), which fails closed.",
     "agents/platform/scripts/test_gitops_workspace.py checks the broker column and a2a/memory/broker_github_slug_test.go the gateway column."
   ],
   "cases": [
@@ -232,9 +232,9 @@
     },
     {
       "type": "gitlab",
-      "url": "https://gİtlab.example.com/acme/app",
+      "url": "https://g\u0130tlab.example.com/acme/app",
       "github_host": "github.com",
-      "broker": "gitlab:gi̇tlab.example.com/acme/app",
+      "broker": "gitlab:gi\u0307tlab.example.com/acme/app",
       "gateway": null
     },
     {
@@ -313,6 +313,48 @@
       "github_host": "github.com",
       "broker": "gitlab:gitlab.example.com/acme/app.git",
       "gateway": null
+    },
+    {
+      "type": "GitLab",
+      "url": "https://gitlab.com/acme/cased",
+      "github_host": "github.com",
+      "broker": "GitLab:gitlab.com/acme/cased",
+      "gateway": "GitLab:gitlab.com/acme/cased"
+    },
+    {
+      "type": "nosuchforge",
+      "url": "https://x.example.com/acme/app",
+      "github_host": "github.com",
+      "broker": "nosuchforge:x.example.com/acme/app",
+      "gateway": "nosuchforge:x.example.com/acme/app"
+    },
+    {
+      "type": "gitlab",
+      "url": "https://www.gitlab.com/acme/www",
+      "github_host": "github.com",
+      "broker": "gitlab:www.gitlab.com/acme/www",
+      "gateway": "gitlab:www.gitlab.com/acme/www"
+    },
+    {
+      "type": "bitbucket",
+      "url": "https://www.bitbucket.org/acme/www",
+      "github_host": "github.com",
+      "broker": "bitbucket:www.bitbucket.org/acme/www",
+      "gateway": "bitbucket:www.bitbucket.org/acme/www"
+    },
+    {
+      "type": "gitlab",
+      "url": "https://github.com./acme/dot",
+      "github_host": "github.com",
+      "broker": "gitlab:github.com./acme/dot",
+      "gateway": "gitlab:github.com./acme/dot"
+    },
+    {
+      "type": "gitlab",
+      "url": "https://gitlab.com./acme/dot",
+      "github_host": "github.com",
+      "broker": "gitlab:gitlab.com./acme/dot",
+      "gateway": "gitlab:gitlab.com./acme/dot"
     }
   ]
 }

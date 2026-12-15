@@ -162,17 +162,62 @@ func TestConfiguredManagedRepos(t *testing.T) {
 	write(defaultManagedReposFile, `[{"type":"github","url":"https://github.com/Acme/App"},{"type":"github","url":"acme/app"},`+
 		`{"type":"gitlab","url":"https://gitlab.example.com/Acme/Infra"},{"type":"github","url":"https://ghe.example.com/acme/web"},`+
 		`{"type":"gitlab","url":"https://gitlab.com/acme"},{"type":"gitlab","url":"https://github.com/acme/mistyped"}]`)
+	// No served_forges key, as from an operator that predates it: GitHub at
+	// the install's host alone, so the GitLab entry doesn't count.
 	got, err := ConfiguredManagedRepos()
+	if want := []string{"github:github.com/acme/app"}; err != nil || !slices.Equal(got, want) {
+		t.Fatalf("a github.com install with no served forges key: %v %v, want %v", got, err, want)
+	}
+	write(servedForgesStateKey, `["github:github.com","gitlab:gitlab.example.com"]`)
+	got, err = ConfiguredManagedRepos()
 	if want := []string{"github:github.com/acme/app", "gitlab:gitlab.example.com/acme/infra"}; err != nil || !slices.Equal(got, want) {
 		t.Fatalf("a github.com install: %v %v, want %v", got, err, want)
+	}
+	// A forge the broker isn't handed admits nothing, so its entries don't count.
+	write(servedForgesStateKey, `["github:github.com","gitlab:gitlab.com"]`)
+	got, err = ConfiguredManagedRepos()
+	if want := []string{"github:github.com/acme/app"}; err != nil || !slices.Equal(got, want) {
+		t.Fatalf("GitLab served at another host: %v %v, want %v", got, err, want)
 	}
 	// On a GitHub Enterprise install, the broker keys the enterprise host's
 	// entries and skips every github.com one.
 	write(githubHostStateKey, "ghe.example.com\n")
+	write(servedForgesStateKey, `["github:ghe.example.com","gitlab:gitlab.example.com"]`)
 	got, err = ConfiguredManagedRepos()
 	if want := []string{"gitlab:gitlab.example.com/acme/infra", "github:ghe.example.com/acme/web"}; err != nil || !slices.Equal(got, want) {
 		t.Fatalf("an enterprise install: %v %v, want %v", got, err, want)
 	}
+	if err := os.Remove(filepath.Join(dir, servedForgesStateKey)); err != nil {
+		t.Fatal(err)
+	}
+	got, err = ConfiguredManagedRepos()
+	if want := []string{"github:ghe.example.com/acme/web"}; err != nil || !slices.Equal(got, want) {
+		t.Fatalf("an enterprise install with no served forges key: %v %v, want %v", got, err, want)
+	}
+	// A served_forges value outside the operator's shape makes the list
+	// unreadable, rather than counting against a guess.
+	for name, v := range map[string]string{
+		"broken JSON":         `["github:ghe.example.com"`,
+		"null":                `null`,
+		"an object":           `{"github":"ghe.example.com"}`,
+		"a non-string":        `["github:ghe.example.com",1]`,
+		"upper case":          `["GitHub:ghe.example.com"]`,
+		"no host":             `["github"]`,
+		"a path":              `["github:ghe.example.com/acme"]`,
+		"a port":              `["github:ghe.example.com:8443"]`,
+		"spaces":              `[" github:ghe.example.com"]`,
+		"a trailing dot host": `["github:ghe.example.com."]`,
+	} {
+		write(servedForgesStateKey, v)
+		if got, err := ConfiguredManagedRepos(); err == nil {
+			t.Errorf("served forges %s: read as %v, want an error", name, got)
+		}
+	}
+	write(servedForgesStateKey, `[]`)
+	if got, err := ConfiguredManagedRepos(); err != nil || len(got) != 0 {
+		t.Errorf("no forge served: %v %v, want an empty list", got, err)
+	}
+	write(servedForgesStateKey, `["github:ghe.example.com","gitlab:gitlab.example.com"]`)
 	for name, v := range map[string]string{
 		"bare strings":          `["acme/app","https://github.com/acme/web"]`,
 		"a bare string beside":  `[{"type":"github","url":"https://github.com/acme/app"},"acme/web"]`,
@@ -215,6 +260,30 @@ func TestConfiguredProjectRepos(t *testing.T) {
 	got, err := ConfiguredProjectRepos()
 	if err != nil || !slices.Equal(got, []string{"acme/plans", "acme/roadmap"}) {
 		t.Fatalf("list: %v %v", got, err)
+	}
+	// The project list counts only while the broker serves GitHub at
+	// github.com, and is unreadable while served_forges is.
+	served := filepath.Join(dir, servedForgesStateKey)
+	for v, want := range map[string][]string{
+		`["github:github.com","gitlab:gitlab.com"]`: {"acme/plans", "acme/roadmap"},
+		`["gitlab:gitlab.com"]`:                     nil,
+		`[]`:                                        nil,
+	} {
+		if err := os.WriteFile(served, []byte(v), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := ConfiguredProjectRepos(); err != nil || !slices.Equal(got, want) {
+			t.Errorf("served forges %s: %v %v, want %v", v, got, err, want)
+		}
+	}
+	if err := os.WriteFile(served, []byte(`"github:github.com"`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := ConfiguredProjectRepos(); err == nil {
+		t.Errorf("a served forges value outside its shape: read as %v, want an error", got)
+	}
+	if err := os.Remove(served); err != nil {
+		t.Fatal(err)
 	}
 	for name, v := range map[string]string{
 		"bare strings":          `["acme/plans","https://github.com/acme/other"]`,

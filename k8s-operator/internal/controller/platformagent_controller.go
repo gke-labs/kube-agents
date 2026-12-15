@@ -102,6 +102,14 @@ const (
 	// it is a GitHub Enterprise Server host. The agent reads it, with
 	// github.com as the default, so a github.com install carries no key.
 	gitopsStateGitHubHostKey = "github_host"
+	// gitopsStateServedForgesKey is the forges the credential broker serves,
+	// as a sorted JSON array of "<provider>:<host>", the prefix of every
+	// managed-repository key the broker's gate can match. The gateway's
+	// project recall reads it to count only repositories some forge serves.
+	// The operator writes it from the forge configuration the broker is
+	// handed (servedForgesJSON), only while the gateway runs that recall, and
+	// removes it otherwise.
+	gitopsStateServedForgesKey = "served_forges"
 	// gitopsStateGitOpsRepoKey is the repository with role gitops, as one
 	// managed_repos entry ({"type", "url"}). The operator writes it only when
 	// exactly one repository has that role, and removes it when none has or
@@ -2781,6 +2789,24 @@ func (r *PlatformAgentReconciler) reconcileGitopsStateConfigMap(ctx context.Cont
 			}
 			updated = true
 		}
+	}
+	// The served-forges key is the operator's alone too, and has no
+	// unresolved case: brokerForges is nil when the declaration does not
+	// resolve, and the broker is then handed no forge configuration, which it
+	// reads as github.com alone. An administrator's edit of it is put back
+	// here, on the ConfigMap event the edit itself raises.
+	wantForges, wantForgesPresent := declaredServedForges(agent)
+	if haveForges, present := found.Data[gitopsStateServedForgesKey]; present != wantForgesPresent || haveForges != wantForges {
+		if found.Data == nil {
+			found.Data = map[string]string{}
+		}
+		if wantForgesPresent {
+			found.Data[gitopsStateServedForgesKey] = wantForges
+		} else {
+			delete(found.Data, gitopsStateServedForgesKey)
+		}
+		logger.Info("updating the served forges key in the gitops state ConfigMap", "present", wantForgesPresent)
+		updated = true
 	}
 	// The GitOps repository key is the operator's alone too: written from
 	// the declaration, and removed when no repository has role gitops. A

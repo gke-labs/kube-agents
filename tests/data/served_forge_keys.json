@@ -1,0 +1,263 @@
+{
+  "_comment": [
+    "Which managed repositories the credential broker's gate admits on an install, and which the gateway's project recall counts.",
+    "forges is the broker's forge configuration (vcs-forges.json, null for none). served is the gitops-state served_forges value the operator writes for it, or null for an operator that predates the key, which leaves it absent. entries is managed_repos.",
+    "broker is the keys the gate matches: agents/platform/scripts/test_gitops_workspace.py builds the forges with providers.registry and keeps the keys whose <type>:<host> is a built forge's name and hosts[0]. gateway is the keys a2a/memory ConfiguredManagedRepos returns (a2a/memory/served_forges_test.go). k8s-operator/internal/controller holds servedForgesJSON to served.",
+    "With served present the two columns are equal. Without it the gateway counts GitHub at the install's GitHub host alone, a subset."
+  ],
+  "cases": [
+    {
+      "name": "no forge configuration: GitHub at github.com alone",
+      "forges": null,
+      "github_host": "github.com",
+      "served": ["github:github.com"],
+      "entries": [
+        {
+          "type": "github",
+          "url": "https://github.com/acme/app"
+        },
+        {
+          "type": "gitlab",
+          "url": "https://gitlab.com/acme/infra"
+        },
+        {
+          "type": "GitLab",
+          "url": "https://gitlab.com/acme/cased"
+        }
+      ],
+      "broker": ["github:github.com/acme/app"],
+      "gateway": ["github:github.com/acme/app"]
+    },
+    {
+      "name": "GitHub and gitlab.com",
+      "forges": [
+        {
+          "provider": "github",
+          "host": "github.com"
+        },
+        {
+          "provider": "gitlab",
+          "host": "gitlab.com",
+          "tokenPath": "/var/run/forge-credentials/gitlab/token",
+          "allowedPaths": ["acme", "group"]
+        }
+      ],
+      "github_host": "github.com",
+      "served": ["github:github.com", "gitlab:gitlab.com"],
+      "entries": [
+        {
+          "type": "github",
+          "url": "https://github.com/acme/app"
+        },
+        {
+          "type": "gitlab",
+          "url": "https://gitlab.com/acme/infra"
+        },
+        {
+          "type": "gitlab",
+          "url": "https://www.gitlab.com/acme/www"
+        },
+        {
+          "type": "GitLab",
+          "url": "https://gitlab.com/acme/cased"
+        },
+        {
+          "type": "nosuchforge",
+          "url": "https://x.example.com/acme/app"
+        },
+        {
+          "type": "gitlab",
+          "url": "https://gitlab.example.com/acme/self"
+        },
+        {
+          "type": "gitlab",
+          "url": "https://github.com./acme/dot"
+        },
+        {
+          "type": "gitlab",
+          "url": "https://gitlab.com./acme/dot"
+        },
+        {
+          "type": "bitbucket",
+          "url": "https://bitbucket.org/acme/bb"
+        }
+      ],
+      "broker": ["github:github.com/acme/app", "gitlab:gitlab.com/acme/infra"],
+      "gateway": ["github:github.com/acme/app", "gitlab:gitlab.com/acme/infra"]
+    },
+    {
+      "name": "a self-managed GitLab",
+      "forges": [
+        {
+          "provider": "github",
+          "host": "github.com"
+        },
+        {
+          "provider": "gitlab",
+          "host": "gitlab.example.com",
+          "tokenPath": "/var/run/forge-credentials/gitlab/token",
+          "allowedPaths": ["acme", "group"]
+        }
+      ],
+      "github_host": "github.com",
+      "served": ["github:github.com", "gitlab:gitlab.example.com"],
+      "entries": [
+        {
+          "type": "gitlab",
+          "url": "https://gitlab.com/acme/infra"
+        },
+        {
+          "type": "gitlab",
+          "url": "https://gitlab.example.com/acme/self"
+        },
+        {
+          "type": "gitlab",
+          "url": "https://gitlab.example.com/group/sub/proj"
+        },
+        {
+          "type": "gitlab",
+          "url": "https://gitlab2.example.com/acme/self"
+        }
+      ],
+      "broker": [
+        "gitlab:gitlab.example.com/acme/self",
+        "gitlab:gitlab.example.com/group/sub/proj"
+      ],
+      "gateway": [
+        "gitlab:gitlab.example.com/acme/self",
+        "gitlab:gitlab.example.com/group/sub/proj"
+      ]
+    },
+    {
+      "name": "GitHub Enterprise beside Gitea and both Bitbuckets",
+      "forges": [
+        {
+          "provider": "github",
+          "host": "ghe.example.com"
+        },
+        {
+          "provider": "gitea",
+          "host": "git.example.com",
+          "tokenPath": "/var/run/forge-credentials/gitea/token",
+          "allowedPaths": ["acme", "group"]
+        },
+        {
+          "provider": "bitbucket",
+          "host": "bitbucket.org",
+          "tokenPath": "/var/run/forge-credentials/bitbucket/token",
+          "allowedPaths": ["acme", "group"]
+        },
+        {
+          "provider": "bitbucket-datacenter",
+          "host": "bb.example.com",
+          "tokenPath": "/var/run/forge-credentials/bitbucket-datacenter/token",
+          "allowedPaths": ["ACME", "group"]
+        }
+      ],
+      "github_host": "ghe.example.com",
+      "served": [
+        "bitbucket-datacenter:bb.example.com",
+        "bitbucket:bitbucket.org",
+        "gitea:git.example.com",
+        "github:ghe.example.com"
+      ],
+      "entries": [
+        {
+          "type": "github",
+          "url": "https://ghe.example.com/acme/web"
+        },
+        {
+          "type": "github",
+          "url": "https://github.com/acme/app"
+        },
+        {
+          "type": "gitea",
+          "url": "https://git.example.com/acme/tool"
+        },
+        {
+          "type": "bitbucket",
+          "url": "https://bitbucket.org/acme/bb"
+        },
+        {
+          "type": "bitbucket-datacenter",
+          "url": "https://bb.example.com/ACME/repo"
+        },
+        {
+          "type": "gitlab",
+          "url": "https://gitlab.com/acme/x"
+        },
+        {
+          "type": "gitea",
+          "url": "https://gitea.example.com/acme/tool"
+        }
+      ],
+      "broker": [
+        "bitbucket-datacenter:bb.example.com/acme/repo",
+        "bitbucket:bitbucket.org/acme/bb",
+        "gitea:git.example.com/acme/tool",
+        "github:ghe.example.com/acme/web"
+      ],
+      "gateway": [
+        "bitbucket-datacenter:bb.example.com/acme/repo",
+        "bitbucket:bitbucket.org/acme/bb",
+        "gitea:git.example.com/acme/tool",
+        "github:ghe.example.com/acme/web"
+      ]
+    },
+    {
+      "name": "an operator without the key, on a self-managed GitLab install: GitHub alone counts",
+      "forges": [
+        {
+          "provider": "github",
+          "host": "github.com"
+        },
+        {
+          "provider": "gitlab",
+          "host": "gitlab.example.com",
+          "tokenPath": "/var/run/forge-credentials/gitlab/token",
+          "allowedPaths": ["acme", "group"]
+        }
+      ],
+      "github_host": "github.com",
+      "served": null,
+      "entries": [
+        {
+          "type": "github",
+          "url": "https://github.com/acme/app"
+        },
+        {
+          "type": "gitlab",
+          "url": "https://gitlab.example.com/acme/self"
+        }
+      ],
+      "broker": [
+        "github:github.com/acme/app",
+        "gitlab:gitlab.example.com/acme/self"
+      ],
+      "gateway": ["github:github.com/acme/app"]
+    },
+    {
+      "name": "an operator without the key, on an enterprise install",
+      "forges": [
+        {
+          "provider": "github",
+          "host": "ghe.example.com"
+        }
+      ],
+      "github_host": "ghe.example.com",
+      "served": null,
+      "entries": [
+        {
+          "type": "github",
+          "url": "https://ghe.example.com/acme/web"
+        },
+        {
+          "type": "github",
+          "url": "https://github.com/acme/app"
+        }
+      ],
+      "broker": ["github:ghe.example.com/acme/web"],
+      "gateway": ["github:ghe.example.com/acme/web"]
+    }
+  ]
+}

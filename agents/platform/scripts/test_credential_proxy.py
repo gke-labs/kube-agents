@@ -8469,6 +8469,47 @@ class ManagedRepositoryGateTest(unittest.TestCase):
             self.assertFalse(credential_proxy.repository_is_managed("acme/secret", github))
             self.assertFalse(credential_proxy.repository_is_managed("acme/other", github))
 
+    def test_the_gate_admits_the_broker_column_of_the_served_forges_table(self):
+        # tests/data/served_forge_keys.json: the forges built from each row's
+        # configuration, and the managed list read through the gate. The
+        # gateway is held to the gateway column of the same rows
+        # (a2a/memory/served_forges_test.go) and the operator's served_forges
+        # value to served, so a forge the broker isn't handed is a repository
+        # neither side counts.
+        import gitops_workspace
+
+        path = Path(__file__).resolve().parents[3] / "tests" / "data" / "served_forge_keys.json"
+        cases = json.loads(path.read_text(encoding="utf-8"))["cases"]
+        self.assertGreaterEqual(len(cases), 6)
+        for case in cases:
+            with self.subTest(case["name"]), tempfile.TemporaryDirectory() as tmp:
+                environment = {}
+                if case["forges"] is not None:
+                    config = Path(tmp) / "vcs-forges.json"
+                    config.write_text(json.dumps({"forges": case["forges"]}), encoding="utf-8")
+                    environment["VCS_FORGES_CONFIG"] = str(config)
+                with mock.patch.dict(os.environ, environment):
+                    if case["forges"] is None:
+                        os.environ.pop("VCS_FORGES_CONFIG", None)
+                    registry = credential_proxy.providers.Registry()
+                served = sorted({f"{forge.name}:{forge.hosts[0]}" for forge in registry.forges})
+                if case["served"] is not None:
+                    self.assertEqual(case["served"], served)
+                with mock.patch.object(gitops_workspace, "get_managed_repo_entries", return_value=case["entries"]), \
+                        mock.patch.object(gitops_workspace, "github_host", return_value=case["github_host"]), \
+                        mock.patch.object(credential_proxy, "_managed_repository_cache", None), \
+                        mock.patch.object(credential_proxy, "forge_registry", return_value=registry), \
+                        self.assertNoLogs(credential_proxy.LOGGER, level="ERROR"):
+                    listed = credential_proxy.managed_repositories()
+                    paths = {key.split("/", 1)[1] for key in listed if "/" in key}
+                    admitted = sorted(
+                        credential_proxy._repository_key(repo, forge)
+                        for forge in registry.forges
+                        for repo in paths
+                        if credential_proxy.repository_is_managed(repo, forge)
+                    )
+                self.assertEqual(case["broker"], admitted)
+
     def test_a_provider_this_install_did_not_build_is_refused_not_defaulted(self):
         # Review finding: an unknown provider used to fall back to the one
         # forge's list.

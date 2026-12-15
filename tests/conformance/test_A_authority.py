@@ -7886,7 +7886,13 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         # is an error, so the gateway never counts visible a repository the
         # broker would not let the planner read.
         client = (h.REPO_ROOT / "a2a/memory/project_query_client.go").read_text()
-        self.assertTrue(self._go_body(client, "func ConfiguredProjectRepos(").endswith("\treturn parseProjectReposStrict(raw, configuredGitHubHost())"))
+        project = self._go_body(client, "func ConfiguredProjectRepos(")
+        self.assertIn("slugs, err := parseProjectReposStrict(raw, host)", project)
+        # Only while the broker serves GitHub at github.com: the forges it
+        # serves come from the operator's served_forges, and an unreadable
+        # value is an unreadable list.
+        self.assertIn("served, err := configuredServedForges(host)\n\tif err != nil {\n\t\treturn nil, err\n\t}\n"
+                      "\tif !served[githubRepoType+\":\"+githubCanonicalHost] {\n\t\treturn nil, nil\n\t}\n", project)
         strict = self._go_body(client, "func parseProjectReposStrict(")
         # In that shape, only what the broker keys for the planner's github.com
         # reads counts: typed exactly github, a github.com owner/name, on an
@@ -7901,7 +7907,30 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         self.assertIn('if strings.TrimSpace(repoType) == "" || strings.TrimSpace(url) == "" {\n\t\t\treturn nil, errShape', shape)
         # The managed list is read in the same shape, and each entry keyed as
         # the broker's managed-repository gate keys it, per forge.
-        self.assertTrue(self._go_body(client, "func ConfiguredManagedRepos(").endswith("\treturn parseManagedReposStrict(raw, configuredGitHubHost())"))
+        managed_reader = self._go_body(client, "func ConfiguredManagedRepos(")
+        self.assertIn("keys, err := parseManagedReposStrict(raw, host)", managed_reader)
+        # A key counts only when its <type>:<host> is a forge the broker
+        # serves, the only keys its gate matches.
+        self.assertIn("served, err := configuredServedForges(host)\n\tif err != nil {\n\t\treturn nil, err\n\t}\n", managed_reader)
+        self.assertTrue(managed_reader.endswith("\treturn slices.DeleteFunc(keys, func(key string) bool { return !served[repoKeyForge(key)] }), nil"))
+        served_src = (h.REPO_ROOT / "a2a/memory/served_forges.go").read_text()
+        served_fn = self._go_body(served_src, "func configuredServedForges(")
+        # With no key, GitHub at the install's host alone; any other read
+        # failure, or a value outside the operator's shape, is an error.
+        self.assertIn("if errors.Is(err, fs.ErrNotExist) {\n\t\t\treturn map[string]bool{githubRepoType + \":\" + installHost: true}, nil\n\t\t}\n\t\treturn nil, err", served_fn)
+        parse_served = self._go_body(served_src, "func parseServedForges(")
+        self.assertIn("if !servedForgeRE.MatchString(entry) {\n\t\t\treturn nil, errServedForgesShape", parse_served)
+        self.assertIn("func TestServedForgesMatchTheSharedRows(", (h.REPO_ROOT / "a2a/memory/served_forges_test.go").read_text())
+        self.assertIn("func TestServedForgesMatchTheSharedRows(", (h.REPO_ROOT / "k8s-operator/internal/controller/served_forges_test.go").read_text())
+        self.assertIn("def test_the_gate_admits_the_broker_column_of_the_served_forges_table(",
+                      (h.REPO_ROOT / "agents/platform/scripts/test_credential_proxy.py").read_text())
+        # The operator writes served_forges from the forge configuration the
+        # broker is handed, and puts back an administrator's edit to it.
+        planner_src = (h.REPO_ROOT / "k8s-operator/internal/controller/project_planner.go").read_text()
+        self.assertIn("return servedForgesJSON(brokerForges(agent)), true", self._go_body(planner_src, "func declaredServedForges("))
+        controller = (h.REPO_ROOT / "k8s-operator/internal/controller/platformagent_controller.go").read_text()
+        self.assertIn("if haveForges, present := found.Data[gitopsStateServedForgesKey]; present != wantForgesPresent || haveForges != wantForges {",
+                      self._go_body(controller, "func (r *PlatformAgentReconciler) reconcileGitopsStateConfigMap("))
         managed = self._go_body(client, "func parseManagedReposStrict(")
         self.assertIn("entries, err := parseRepoListShape(raw, errManagedReposShape)\n\tif err != nil {\n\t\treturn nil, err", managed)
         self.assertIn('if key := brokerRepoKey(e.repoType, e.url, installHost); key != "" && !slices.Contains(keys, key) {', managed)
@@ -7917,7 +7946,8 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         planner = (h.REPO_ROOT / "k8s-operator/internal/controller/project_planner.go").read_text()
         self.assertIn("\t\t\t\t{Key: gitopsStateManagedReposKey, Path: gitopsStateManagedReposKey},\n"
                       "\t\t\t\t{Key: gitopsStateProjectReposKey, Path: gitopsStateProjectReposKey},\n"
-                      "\t\t\t\t{Key: gitopsStateGitHubHostKey, Path: gitopsStateGitHubHostKey},\n",
+                      "\t\t\t\t{Key: gitopsStateGitHubHostKey, Path: gitopsStateGitHubHostKey},\n"
+                      "\t\t\t\t{Key: gitopsStateServedForgesKey, Path: gitopsStateServedForgesKey},\n",
                       self._go_body(planner, "func withGatewayProjectRecall("))
         self.assertIn("return verdict(t) == nil && g.parentScopeHolds(taskScope, t.scope()) && g.checkPinnedTiers(profile, &t, tier) == nil", asker)
         self.assertNotIn("Results", asker)

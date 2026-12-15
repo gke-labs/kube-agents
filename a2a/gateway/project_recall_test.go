@@ -706,17 +706,42 @@ func TestAManagedListIsKeyedPerForge(t *testing.T) {
 	r.g.managedReposFn = nil
 	r.g.projectReposFn = nil
 	app := srcs(memory.RecordSource{Type: memory.SourceTypeIssue, Ref: "acme/app#3"})
-	for name, c := range map[string]struct{ host, list, want string }{
-		"github.com":                   {"", `[{"type":"github","url":"https://github.com/acme/app"}]`, ""},
-		"a GitLab repository":          {"", `[{"type":"gitlab","url":"https://gitlab.example.com/acme/app"}]`, ""},
-		"an enterprise repository":     {"ghe.example.com", `[{"type":"github","url":"https://ghe.example.com/acme/app"}]`, ""},
-		"github.com on an enterprise":  {"ghe.example.com", `[{"type":"github","url":"https://github.com/acme/app"}]`, projectSourceRepoNotListed},
-		"GitLab typed on github.com":   {"", `[{"type":"gitlab","url":"https://github.com/acme/app"}]`, projectSourceRepoNotListed},
-		"GitHub and GitLab, one path":  {"", `[{"type":"github","url":"https://github.com/acme/app"},{"type":"gitlab","url":"https://gitlab.com/acme/app"}]`, projectSourceRepoAmbiguous},
-		"one repository spelled twice": {"", `[{"type":"github","url":"https://github.com/acme/app"},{"type":"github","url":"Acme/App"}]`, ""},
+	const (
+		gitHubOnly   = `["github:github.com"]`
+		withGitLab   = `["github:github.com","gitlab:gitlab.com"]`
+		selfManaged  = `["github:github.com","gitlab:gitlab.example.com"]`
+		enterprise   = `["github:ghe.example.com"]`
+		noServedKeys = ""
+	)
+	for name, c := range map[string]struct{ host, served, list, want string }{
+		"github.com":                   {"", gitHubOnly, `[{"type":"github","url":"https://github.com/acme/app"}]`, ""},
+		"a GitLab repository":          {"", selfManaged, `[{"type":"gitlab","url":"https://gitlab.example.com/acme/app"}]`, ""},
+		"an enterprise repository":     {"ghe.example.com", enterprise, `[{"type":"github","url":"https://ghe.example.com/acme/app"}]`, ""},
+		"github.com on an enterprise":  {"ghe.example.com", enterprise, `[{"type":"github","url":"https://github.com/acme/app"}]`, projectSourceRepoNotListed},
+		"GitLab typed on github.com":   {"", withGitLab, `[{"type":"gitlab","url":"https://github.com/acme/app"}]`, projectSourceRepoNotListed},
+		"GitHub and GitLab, one path":  {"", withGitLab, `[{"type":"github","url":"https://github.com/acme/app"},{"type":"gitlab","url":"https://gitlab.com/acme/app"}]`, projectSourceRepoAmbiguous},
+		"one repository spelled twice": {"", gitHubOnly, `[{"type":"github","url":"https://github.com/acme/app"},{"type":"github","url":"Acme/App"}]`, ""},
+		// The broker's gate matches no forge it wasn't handed, so neither does
+		// the gateway: not by its type, and not at another host.
+		"GitLab on a GitHub-only install":  {"", gitHubOnly, `[{"type":"gitlab","url":"https://gitlab.com/acme/app"}]`, projectSourceRepoNotListed},
+		"GitLab served at another host":    {"", withGitLab, `[{"type":"gitlab","url":"https://gitlab.example.com/acme/app"}]`, projectSourceRepoNotListed},
+		"GitLab in another case":           {"", withGitLab, `[{"type":"GitLab","url":"https://gitlab.com/acme/app"}]`, projectSourceRepoNotListed},
+		"a www. host":                      {"", withGitLab, `[{"type":"gitlab","url":"https://www.gitlab.com/acme/app"}]`, projectSourceRepoNotListed},
+		"an unserved twin isn't a second":  {"", gitHubOnly, `[{"type":"github","url":"https://github.com/acme/app"},{"type":"gitlab","url":"https://gitlab.com/acme/app"}]`, ""},
+		"no served forges key, GitLab":     {"", noServedKeys, `[{"type":"gitlab","url":"https://gitlab.example.com/acme/app"}]`, projectSourceRepoNotListed},
+		"no served forges key, github.com": {"", noServedKeys, `[{"type":"github","url":"https://github.com/acme/app"}]`, ""},
+		"no served forges key, enterprise": {"ghe.example.com", noServedKeys, `[{"type":"github","url":"https://ghe.example.com/acme/app"}]`, ""},
+		"served forges unreadable":         {"", `github:github.com`, `[{"type":"github","url":"https://github.com/acme/app"}]`, projectSourceRepoListUnreadable},
 	} {
-		for file, v := range map[string]string{"managed_repos": c.list, "github_host": c.host} {
-			if err := os.WriteFile(filepath.Join(dir, file), []byte(v), 0o600); err != nil {
+		for file, v := range map[string]string{"managed_repos": c.list, "github_host": c.host, "served_forges": c.served} {
+			path := filepath.Join(dir, file)
+			if file == "served_forges" && v == noServedKeys {
+				if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+					t.Fatal(err)
+				}
+				continue
+			}
+			if err := os.WriteFile(path, []byte(v), 0o600); err != nil {
 				t.Fatal(err)
 			}
 		}
