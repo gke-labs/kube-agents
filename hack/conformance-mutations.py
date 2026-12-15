@@ -6128,8 +6128,8 @@ Mutation(
     Mutation(
         "A3-run-claims-trigger-grant-assigned",
         "a2a/gateway/trigger_ingress.go",
-        ("\treturn capability.NewMinter(g.client.JetStream()).Mint(ctx, taskID, e)\n",
-         "\te.Interactive = true\n\treturn capability.NewMinter(g.client.JetStream()).Mint(ctx, taskID, e)\n"),
+        ("\treturn g.capMinter().Mint(ctx, taskID, e)\n",
+         "\te.Interactive = true\n\treturn g.capMinter().Mint(ctx, taskID, e)\n"),
         "test_A3_only_a_profile_tasks_grant_names_run_claims",
         "set the interactive claim on a trigger's grant by assignment rather "
         "than in its literal",
