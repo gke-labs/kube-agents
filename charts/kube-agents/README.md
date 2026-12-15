@@ -744,8 +744,10 @@ by default `kubectl port-forward` is the only way in. `webConsole.gateway` is
 the one other way: it opens the console to an ingress gateway the install runs.
 The block takes `hosts` (the names the console answers through the ingress
 gateway, four at most), `ingressFrom` (the namespaces the ingress gateway's
-pods run in, four at most) and `gatewayAuthenticates: true`, all required, and
-an optional `identityToken`. With it the NetworkPolicy admits pods in the named
+pods run in, four at most) and `gatewayAuthenticates: true`, all required, an
+optional `identityToken`, and an optional `signOutUrl` (a path or `https://`
+URL with no `$`, which the page's "Sign out" link opens, carried as
+`GATEWAY_SIGN_OUT_URL`). With the block the NetworkPolicy admits pods in the named
 namespaces that carry the label `kubeagents.x-k8s.io/console-ingress: "true"`
 on port 8080, the Deployment carries the hosts as `GATEWAY_HOSTS` and the
 `identityToken` block as `GATEWAY_IDENTITY_TOKEN`, its strategy is `Recreate`,

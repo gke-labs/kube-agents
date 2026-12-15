@@ -2732,6 +2732,12 @@ webConsole:
   #     - namespace: istio-ingress
   #   # States that the ingress gateway signs every person in. Required.
   #   gatewayAuthenticates: true
+  #   # Optional. Where the page's "Sign out" link goes to end the ingress
+  #   # gateway's session: a path that starts with one slash, or an https URL.
+  #   # A dollar sign is refused, because Kubernetes expands $(NAME) in a
+  #   # container's environment; write it as %24.
+  #   # Unset, the page shows no link; on a port-forward it never does.
+  #   signOutUrl: /oauth2/sign_out
   #   # Optional. The console checks the ingress gateway's signed login token
   #   # on each request to a listed host itself, and refuses a request without
   #   # a valid one. The ingress gateway must pass the token on in the named

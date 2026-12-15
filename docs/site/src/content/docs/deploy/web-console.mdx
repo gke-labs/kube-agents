@@ -264,6 +264,22 @@ Set `requiredClaims` when the issuer is a general login system that signs a toke
 
 A refused token is HTTP 403 with the error `identity_token_refused`. When the console could not read the issuer's keys, the answer is HTTP 503 with `identity_token_unchecked`. Both messages name the setting, and the console never serves a listed host without the check.
 
+### Add a sign-out link
+
+`signOutUrl` is optional. With it, the console's header ends with a **Sign out** link to the address where your ingress gateway ends a person's session:
+
+```yaml
+webConsole:
+  gateway:
+    signOutUrl: /oauth2/sign_out
+```
+
+The value is a path that starts with one `/`, or an `https://` URL without user information, 2048 characters at most, with no space, backslash, `$` or non-ASCII character. The chart refuses anything else, and the console does not start on it. A `$` is refused because Kubernetes expands `$(NAME)` in a container's environment; write it as `%24`.
+
+In an `https://` URL the host is a host name or an IPv4 address with no trailing dot. Each of its labels is at most 63 letters, digits and `-`, and neither starts nor ends with `-`. A port, if there is one, is 1 to 65535 with no leading zero.
+
+The link is not shown on a port-forward, which has no session to end. The console holds no session of its own, so the link only opens that address.
+
 ### What to expect
 
 The console writes one log line for each request on a listed host: the method, the path, the host, the status and the peer address, and with `identityToken` the token's subject. Each refusal is logged with its reason. Without `identityToken` the console does not know who a request is from, so your ingress gateway's logs are the record of who used it. Port-forward requests are not logged.

@@ -293,6 +293,9 @@ type config struct {
 	// (webConsole.gateway.hosts); empty leaves the console port-forward
 	// only. See gateway.go.
 	GatewayHosts map[string]bool
+	// SignOutURL is where the page's "Sign out" link goes
+	// (webConsole.gateway.signOutUrl); empty shows no link. See gateway.go.
+	SignOutURL string
 }
 
 func loadConfig() config {
@@ -697,6 +700,7 @@ type statusResponse struct {
 	Project      string         `json:"project"`
 	Location     string         `json:"location"`
 	ChatPlatform string         `json:"chat_platform,omitempty"`
+	SignOutURL   string         `json:"sign_out_url,omitempty"`
 	Agent        upstreamStatus `json:"agent"`
 }
 
@@ -718,6 +722,7 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		Project:      s.cfg.ProjectID,
 		Location:     s.cfg.Location,
 		ChatPlatform: s.cfg.ChatPlatform,
+		SignOutURL:   s.cfg.SignOutURL,
 		Agent:        agent,
 	})
 }
@@ -1584,6 +1589,11 @@ func main() {
 		log.Fatalf(logPrefix+"refusing to start: %v", err)
 	}
 	cfg.GatewayHosts = gatewayHosts
+	signOutURL, err := parseGatewaySignOutURL(os.Getenv(envGatewaySignOutURL))
+	if err != nil {
+		log.Fatalf(logPrefix+"refusing to start: %v", err)
+	}
+	cfg.SignOutURL = signOutURL
 	if cfg.APIServerKey == "" {
 		log.Printf(logPrefix + "API_SERVER_KEY is empty; the agent gateway will refuse every turn")
 	}

@@ -2,9 +2,11 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"regexp"
 	"strings"
 	"testing"
@@ -362,5 +364,279 @@ func TestPageReloadsForTheLoginOffLoopbackOnly(t *testing.T) {
 		if !strings.HasPrefix(call[1], "/api/") {
 			t.Errorf("the page fetches %q, outside %s", call[1], "/api/")
 		}
+	}
+}
+
+// The sign-out addresses each layer accepts and refuses; the chart's test
+// (tests/test_chart_web_console.py) holds the same lists.
+var (
+	signOutURLsAccepted = []string{
+		"/",
+		"/oauth2/sign_out",
+		"/oauth2/sign_out?rd=https%3A%2F%2Flogin.example.com%2Flogout",
+		"https://login.example.com",
+		"https://login.example.com/logout",
+		"https://login.example.com:8443/logout?client_id=console#done",
+		// The percent-encoded dollar sign holds no "$", so nothing expands it.
+		"/oauth2/sign_out?rd=%24(PORT)",
+		"https://login.example.com/logout?next=%24%24#%24",
+		// The host is DNS labels in either case: one label, an IPv4 address
+		// and a label of 63 characters pass.
+		"https://LOGIN.Example.COM/logout",
+		"https://login/logout",
+		"https://192.0.2.10/logout",
+		"https://a-b.example.com/logout",
+		"https://" + strings.Repeat("a", 63) + ".example.com/logout",
+		// The port is 1 to 65535.
+		"https://login.example.com:1/logout",
+		"https://login.example.com:443/logout",
+		"https://login.example.com:65535/logout",
+		"/" + strings.Repeat("a", gatewaySignOutURLMax-1),
+	}
+	signOutURLsRefused = []string{
+		"javascript:alert(1)",
+		"data:text/html,x",
+		"http://login.example.com/logout",
+		"//login.example.com/logout",
+		`/\login.example.com`,
+		`/a\b`,
+		`https://login.example.com\@other.example`,
+		"https://user:pw@login.example.com/",
+		"https:///logout",
+		"HTTPS://login.example.com/logout",
+		"sign_out",
+		"/sign out",
+		"/sign\tout",
+		"/sign\nout",
+		" /sign_out",
+		"/sign_out\x7f",
+		"/sign_out\x00",
+		"/café",
+		// Kubernetes expands $(NAME) and turns $$ into $ in a container's env
+		// value, so no "$" is accepted anywhere.
+		"$",
+		"/$",
+		"/sign_out$",
+		"/$(PORT)",
+		"/oauth2/sign_out?rd=$(HERMES_URL)",
+		"/oauth2/sign_out#$(PORT)",
+		"/a$$b",
+		"/$$(PORT)",
+		"https://login.example.com$",
+		"https://$(PORT)/logout",
+		"https://login.example.com:$(PORT)/logout",
+		"https://login.example.com/$(PORT)",
+		"https://login.example.com/logout?rd=$(HERMES_URL)",
+		"https://login.example.com/logout#$(PORT)",
+		"https://login.example.com/logout?next=$$",
+		// A host that is not DNS labels.
+		"https://./x",
+		"https://-/x",
+		"https://a..b/x",
+		"https://.example.com/x",
+		"https://-a.example.com/x",
+		"https://a-.example.com/x",
+		"https://login.example.com./x",
+		"https://login_1.example.com/x",
+		"https://[::1]/x",
+		"https://" + strings.Repeat("a", 64) + ".example.com/x",
+		// A port outside 1 to 65535, with a leading zero, or empty.
+		"https://login.example.com:0/x",
+		"https://login.example.com:65536/x",
+		"https://login.example.com:70000/x",
+		"https://login.example.com:99999/x",
+		"https://login.example.com:100000/x",
+		"https://login.example.com:0443/x",
+		"https://login.example.com:00443/x",
+		"https://login.example.com:/x",
+		"/" + strings.Repeat("a", gatewaySignOutURLMax),
+	}
+)
+
+// signOutCharacterTaken is the set the pattern's two character classes take:
+// printable ASCII without the dollar sign and the backslash, and without the
+// slash as the first character after the path's own.
+func signOutCharacterTaken(c rune, first bool) bool {
+	return c > ' ' && c < 0x7f && c != '$' && c != '\\' && (c != '/' || !first)
+}
+
+// signOutCharacterProbes puts every ASCII code point, and some beyond, as the
+// first character after the slash and as a later one, in both forms.
+func signOutCharacterProbes() (values []string, want []bool) {
+	points := []rune{0xa0, 0xe9, 0x2028, 0xfffd, 0x1f600}
+	for c := rune(0); c < 0x80; c++ {
+		points = append(points, c)
+	}
+	for _, c := range points {
+		for prefix, first := range map[string]bool{
+			"/":                          true,
+			"/a":                         false,
+			"/a/":                        false,
+			"https://login.example.com/": false,
+			"https://login.example.com?": false,
+			"https://login.example.com#": false,
+		} {
+			values = append(values, prefix+string(c), prefix+string(c)+"z")
+			want = append(want, signOutCharacterTaken(c, first), signOutCharacterTaken(c, first))
+		}
+	}
+	return values, want
+}
+
+func TestParseGatewaySignOutURL(t *testing.T) {
+	if got, err := parseGatewaySignOutURL(""); got != "" || err != nil {
+		t.Errorf("unset: got %q, %v; want none and no error", got, err)
+	}
+	for _, good := range signOutURLsAccepted {
+		if got, err := parseGatewaySignOutURL(good); got != good || err != nil {
+			t.Errorf("%q: got %q, %v; want it unchanged", good, got, err)
+		}
+	}
+	for _, bad := range signOutURLsRefused {
+		got, err := parseGatewaySignOutURL(bad)
+		if err == nil || got != "" {
+			t.Errorf("%q: accepted as %q, want a refusal", bad, got)
+			continue
+		}
+		if msg := err.Error(); !strings.HasPrefix(msg, envGatewaySignOutURL+`="`) || strings.ContainsAny(msg, "\n\t\x00") || len(msg) > 2*refusedValueLogMax+len(envGatewaySignOutURL)+120 {
+			t.Errorf("%q: the refusal is not one bounded, quoted line: %q", bad, msg)
+		}
+	}
+}
+
+// A "$" is refused at every place in an address that is accepted without it,
+// and the refusal names the character.
+func TestParseGatewaySignOutURLRefusesADollarSignAnywhere(t *testing.T) {
+	for _, good := range signOutURLsAccepted {
+		if len(good) == gatewaySignOutURLMax {
+			continue // one more character is refused for its length
+		}
+		for i := 0; i <= len(good); i++ {
+			bad := good[:i] + "$" + good[i:]
+			if got, err := parseGatewaySignOutURL(bad); err == nil {
+				t.Errorf("%q: accepted as %q, want a refusal", bad, got)
+				break
+			}
+		}
+	}
+	_, err := parseGatewaySignOutURL("/oauth2/sign_out?rd=$(PORT)")
+	if err == nil || !strings.HasSuffix(err.Error(), " and with no $") {
+		t.Errorf("the refusal does not name the dollar sign: %v", err)
+	}
+}
+
+// The classes name each punctuation character; this holds the set they take,
+// one code point at a time, for the server and for the page.
+func TestSignOutURLTakesPrintableASCIIWithoutDollarAndBackslash(t *testing.T) {
+	values, want := signOutCharacterProbes()
+	for i, value := range values {
+		if _, err := parseGatewaySignOutURL(value); (err == nil) != want[i] {
+			t.Errorf("server: %q accepted=%v, want %v", value, err == nil, want[i])
+		}
+	}
+	probes, _ := json.Marshal(values)
+	script := pageJS(t, "LOOPBACK_HOSTNAMES", "SIGN_OUT_URL_MAX", "SIGN_OUT_URL_PATTERN", "signOutHref") + `
+console.log(JSON.stringify(` + string(probes) + `.map((v) => signOutHref(v, "console.agents.internal.example") === v)));`
+	var got []bool
+	if err := json.Unmarshal([]byte(runPageJS(t, script)), &got); err != nil || len(got) != len(want) {
+		t.Fatalf("page: %d answers, %v; want %d", len(got), err, len(want))
+	}
+	for i, value := range values {
+		if got[i] != want[i] {
+			t.Errorf("page: %q accepted=%v, want %v", value, got[i], want[i])
+		}
+	}
+}
+
+// main() refuses to start on a sign-out address the page may not link to, as
+// it does on a bad host list. No test runs main(), so this reads main.go.
+func TestMainRefusesToStartOnABadSignOutURL(t *testing.T) {
+	raw, err := os.ReadFile(mainSourceFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := strings.Join(strings.Fields(string(raw)), " ")
+	want := `signOutURL, err := parseGatewaySignOutURL(os.Getenv(envGatewaySignOutURL)) if err != nil { log.Fatalf(logPrefix+"refusing to start: %v", err) } cfg.SignOutURL = signOutURL`
+	if strings.Count(source, want) != 1 {
+		t.Errorf("%s does not hold, once: %s", mainSourceFile, want)
+	}
+	if strings.Count(source, "parseGatewaySignOutURL(") != 1 {
+		t.Errorf("%s reads the sign-out address in more than one place", mainSourceFile)
+	}
+}
+
+// The sign-out address travels from the configuration to /api/status; unset,
+// the answer carries no such field.
+func TestStatusCarriesTheSignOutURL(t *testing.T) {
+	for _, want := range []string{"/oauth2/sign_out", "https://login.example.com/logout", ""} {
+		_, s := setupServer(t)
+		s.cfg.SignOutURL = want
+		rec := serve(s.routes(), httptest.NewRequest(http.MethodGet, "http://localhost:8080/api/status", nil))
+		var body map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		got, present := body["sign_out_url"]
+		if want == "" {
+			if present {
+				t.Errorf("unset: status carries sign_out_url %v, want no field", got)
+			}
+			continue
+		}
+		if got != want {
+			t.Errorf("status sign_out_url = %v, want %q", got, want)
+		}
+	}
+}
+
+// The page checks the address again, shows the link last in the header off a
+// loopback name only, and builds it without innerHTML.
+func TestPageShowsSignOutOffLoopbackForAnAcceptedAddressOnly(t *testing.T) {
+	accepted, _ := json.Marshal(signOutURLsAccepted)
+	refused, _ := json.Marshal(signOutURLsRefused)
+	script := `const made = [];
+const header = { children: [], appendChild(el) { this.children.push(el); } };
+const document = {
+  createElement(tag) {
+    const el = { tag, style: {}, attrs: {}, setAttribute(k, v) { this.attrs[k] = v; },
+      remove() { header.children = header.children.filter((c) => c !== this); },
+      set innerHTML(_) { throw new Error("innerHTML is set"); } };
+    made.push(el);
+    return el;
+  },
+  querySelector(sel) { if (sel !== ".header-actions") throw new Error(sel); return header; },
+};
+const $ = (id) => header.children.find((c) => c.id === id) || null;
+const window = { location: { hostname: "console.agents.internal.example" } };
+` + pageJS(t, "LOOPBACK_HOSTNAMES", "SIGN_OUT_URL_MAX", "SIGN_OUT_URL_PATTERN", "signOutHref", "showSignOut") + `
+const out = [];
+const host = window.location.hostname;
+for (const good of ` + string(accepted) + `) if (signOutHref(good, host) !== good) out.push("refused " + JSON.stringify(good));
+for (const bad of ` + string(refused) + `.concat([undefined, null, 7, "", {}])) if (signOutHref(bad, host) !== "") out.push("accepted " + JSON.stringify(bad));
+for (const loopback of LOOPBACK_HOSTNAMES) if (signOutHref("/oauth2/sign_out", loopback) !== "") out.push("shown on " + loopback);
+header.children.push({ id: "btn-about" });
+showSignOut("javascript:alert(1)");
+showSignOut(undefined);
+if (made.length !== 0) out.push("a link was built for a refused address");
+showSignOut("/oauth2/sign_out");
+showSignOut("/oauth2/sign_out");
+const link = header.children[header.children.length - 1];
+if (made.length !== 1 || header.children.length !== 2) out.push("want one link, last in the header; built " + made.length);
+if (link.tag !== "a" || link.attrs.href !== "/oauth2/sign_out" || link.textContent !== "Sign out" || link.rel !== "noopener noreferrer" || "target" in link)
+  out.push("link is " + JSON.stringify(link));
+showSignOut("https://login.example.com/logout");
+if (link.attrs.href !== "https://login.example.com/logout" || made.length !== 1) out.push("the address did not follow the status");
+showSignOut("");
+if (header.children.length !== 1) out.push("the link stayed after the address was removed");
+window.location.hostname = "localhost";
+showSignOut("/oauth2/sign_out");
+if (header.children.length !== 1) out.push("a link is shown on a port-forward");
+console.log(out.join("\n") || "ok");`
+	if got := runPageJS(t, script); got != "ok" {
+		t.Errorf("page sign-out link:\n%s", got)
+	}
+	page := strings.Join(strings.Fields(pageSource(t)), " ")
+	if want := "showSignOut(data.sign_out_url);"; strings.Count(page, want) != 1 {
+		t.Errorf("index.html does not call %q once, from the status poll", want)
 	}
 }
