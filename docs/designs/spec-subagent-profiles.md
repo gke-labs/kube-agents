@@ -485,7 +485,7 @@ What the operator renders per profile, as built (amended 10/6):
     profile, or a repository-read one, below), so it reaches no version-control verb unless its
     profile sets `spec.repositoryReads` or the broker lists its schedule; and `submit-suggestion` deletes a spent branch with
     `branch-delete`, so on a profile worker that one path is refused.
-  - A report credential (no target, the `unattended` tier and a trigger; #5619) is refused on
+  - A report credential (no target, a tier in unattended mode and a trigger; #5619) is refused on
     `/v1/exec` and the MCP relay before any of this runs.
   - A repository-read credential (no target, `repo_read`; #8290) is refused on every route but
     seven version-control read verbs, `/v1/exec` and the MCP relay included, before any of this

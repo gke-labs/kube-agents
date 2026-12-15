@@ -164,6 +164,38 @@ func TestABuiltinRunWithNoClusterGoesAtAnUnattendedModeTierResource(t *testing.T
 	}
 }
 
+// A script run is the exception: the worker re-verifies its credential with
+// no tier table, so a script run at a Tier resource of the unattended mode
+// that names no cluster is still refused, and nothing is submitted. At the
+// built-in tier it goes as before.
+func TestAScriptRunWithNoClusterAtAnUnattendedModeTierResourceIsRefused(t *testing.T) {
+	for _, tc := range []struct {
+		tier   string
+		refuse bool
+	}{{tier: "nightly", refuse: true}, {tier: "unattended", refuse: false}} {
+		t.Run(tc.tier, func(t *testing.T) {
+			loadModeTiers(t)
+			tr := startTriggerRig(t, nil)
+			tr.g.profiles.put("fleet-audit", &lib.AgentCard{Name: "fleet-audit", Tiers: []string{tc.tier}, Delegates: true, Scripts: []string{"compliance-audit"}})
+			s := goodScheduleSubmit()
+			s.Trigger.Script = "compliance-audit"
+			reply := tr.submit(t, "schedule", s)
+			if !tc.refuse {
+				if reply.Refused != nil {
+					t.Fatalf("reply = %+v, want the script run started at the built-in tier", reply)
+				}
+				return
+			}
+			if reply.Refused == nil || reply.Refused.Reason != lib.TriggerRefusedTierNotAllowed || !strings.Contains(reply.Refused.Detail, "script run at tier nightly must name a cluster") {
+				t.Fatalf("reply = %+v, want the script run refused for naming no cluster", reply)
+			}
+			if n := len(tr.submissions()); n != 0 {
+				t.Fatalf("%d submissions, want none", n)
+			}
+		})
+	}
+}
+
 // delegateFromScheduledParent has parent, a running scheduled task, ask for
 // one child, and returns the child's submission, or the parent's delegation
 // end on the record under key when nothing was minted.

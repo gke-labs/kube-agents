@@ -478,7 +478,9 @@ leave open:
   trigger as dropped. The tier is any unattended-mode tier: the built-in `unattended`, or a Tier
   resource of that mode. The dispatcher passes taskcred its own answer for the tier's mode, and the
   broker reads the mode again from its tiers file (`tier_modes.py`), so a tier unknown to it gets
-  no report credential. When the submission's
+  no report credential. A script run is the exception: the worker re-verifies its credential with
+  no tier table, so the gateway starts a script run that names no cluster at the built-in tier alone.
+  When the submission's
   `taskParameters.changeRequested` is true, the `proxyToken` also carries
   `permits: ["vcs:proposal-create"]`, which admits the worker's version-control writes at the
   broker (#3993). A permit-carrying task runs in its own one-pod Job, never on a pool pod, at
