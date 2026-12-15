@@ -217,6 +217,13 @@ AGENT_BRANCH_PREFIX = "platform-agent/"
 # (`schedule_label_refusal`). No gate accepts the unattended permit yet, so
 # today every profile task is refused.
 SCHEDULE_BRANCH_NAMESPACE = AGENT_BRANCH_PREFIX + "schedule"
+# A schedule's report stream, the `<stream>` of that name: the schedule's own
+# name, a label as the credential's verifiers hold it (`task_credential._is_label`):
+# lower-case letters, digits and hyphens, a letter or a digit at each end, 63
+# characters at most. Row 7 asks for a check of the stream name's characters
+# and names no set; this is the set that the mint and the verifiers hold a
+# stream to.
+SCHEDULE_STREAM_NAME_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 # Why `schedule_label_refusal` holds a label back, as the label verbs answer it.
 SCHEDULE_HEAD_LABEL_REASON = (
     f"the proposal's head branch is under {SCHEDULE_BRANCH_NAMESPACE}, a schedule's "
@@ -339,6 +346,23 @@ CLOSED_PROPOSAL_STATE = "closed"
 
 # The neutral state of a proposal still open, the same adapters' spelling.
 OPEN_PROPOSAL_STATE = "open"
+# The verb that answers the kept listing of the install's open proposals, its
+# one optional field, the longest age that field may name (a week), and the
+# refusal of a broker that keeps no listing.
+PROPOSAL_LISTING_VERB = "proposal-listing"
+PROPOSAL_LISTING_MAX_AGE_FIELD = "maxAge"
+# The field that names the one repository a `proposal-listing` request asks for.
+PROPOSAL_LISTING_REPOSITORY_FIELD = "repository"
+PROPOSAL_LISTING_MAX_AGE_SECONDS = 7 * 24 * 3600
+PROPOSAL_LISTING_UNAVAILABLE_CODE = "PROPOSAL_LISTING_UNAVAILABLE"
+PROPOSAL_LISTING_UNAVAILABLE_STATUS = 503
+# What the refusal says: the broker's role keeps no listing, or the install
+# has it off (`switch` is the environment variable that turns it on).
+PROPOSAL_LISTING_NOT_KEPT_MESSAGE = "the listing of open proposals is not kept on this broker"
+PROPOSAL_LISTING_OFF_MESSAGE = (
+    "the listing of open proposals is off on this install (set {switch}=on to turn it on), "
+    "so no open proposals are listed and nothing is refreshed"
+)
 
 # `proposal-claim`'s forge check: the proposal the claim names must have been
 # created at most CLAIM_WINDOW_SECONDS ago, the life of the claim token the
@@ -919,6 +943,47 @@ def schedule_branch_reserved(ref: str) -> bool:
     return name == SCHEDULE_BRANCH_NAMESPACE or name.startswith(SCHEDULE_BRANCH_NAMESPACE + "/")
 
 
+def under_schedule_stream(ref: Any, stream: Any) -> bool:
+    """Whether a ref names a branch under `SCHEDULE_BRANCH_NAMESPACE/<stream>/`.
+
+    The half of row 7 that admits (docs/designs/unattended-write-permit.md):
+    an unattended write of the schedule whose report stream is `stream`
+    reaches these branches and no other. The row's normal form: one leading
+    `refs/heads/` is removed, a ref with `..` is under no prefix, and `stream`
+    is held to `SCHEDULE_STREAM_NAME_RE`.
+
+    Every doubt answers False. The name is compared as written, letter case
+    included. A ref with white space around it, with an empty part (`//`) or
+    a `.` part, or with nothing below the stream is under no prefix, and so
+    is one that still has a ref prefix in front after the one `refs/heads/`
+    (`refs/heads/` again, `heads/`, `refs/tags/`). Every ref this admits is
+    one that `schedule_branch_reserved` reserves.
+
+    Two things are the caller's. True for `refs/heads/<name>` answers for the
+    branch `<name>`: `publish` pushes `refs/heads/<text>` with the text as
+    given, so a verb that writes the text asks with the bare name, as
+    `_canonical_branch` returns it. And the characters of the name below the
+    stream are not checked here: `validate_branch` holds a request's branch
+    name to them, and a proposal's head branch is the name the forge gives.
+
+    Nothing calls this yet. The gate does not read the unattended permit
+    (`credential_proxy.profile_vcs_refusal`); the change that makes the gate
+    read the permit asks this for the branch of a `publish` and for the head
+    branch of a proposal, with the stream of the task's trigger.
+    """
+    if not isinstance(ref, str) or not isinstance(stream, str):
+        return False
+    if SCHEDULE_STREAM_NAME_RE.fullmatch(stream) is None:
+        return False
+    if ref != ref.strip() or ".." in ref:
+        return False
+    stream_prefix = f"{SCHEDULE_BRANCH_NAMESPACE}/{stream}/"
+    branch = short_branch(ref)
+    if not branch.startswith(stream_prefix):
+        return False
+    return all(part not in ("", ".") for part in branch[len(stream_prefix):].split("/"))
+
+
 def schedule_label_refusal(proposal: Mapping[str, Any]) -> str | None:
     """Why a proposal gets no reserved auto-merge label for its head branch, or None.
 
@@ -990,9 +1055,10 @@ def unattended_write_codeowners_refusal(
     `forge` is the forge of the repository. Its class must be exactly one of
     the adapters of this image (`providers.AVAILABLE`), as
     `credential_proxy.unattended_write_forge_refusal` asks: a stub of the
-    registry, a subclass and a stand-in are refused. Its `codeowners_paths`
-    are the paths that this reads: a tuple of texts that is not empty. `login`
-    is the login that the install's credential acts as.
+    registry, a subclass and a stand-in are refused. This function compares
+    the class by identity. Its `codeowners_paths` are the paths that this
+    reads: a tuple of texts that is not empty. `login` is the login that the
+    install's credential acts as.
 
     `read_file` reads one path of the repository. It returns the text of the
     file, decoded as strict UTF-8. It returns None only where it has shown
@@ -1048,7 +1114,7 @@ def unattended_write_codeowners_refusal(
     """
     paths = getattr(forge, "codeowners_paths", None)
     if (
-        type(forge) not in AVAILABLE
+        not any(type(forge) is cls for cls in AVAILABLE)
         or not isinstance(paths, tuple)
         or not paths
         or not all(isinstance(path, str) and path for path in paths)
@@ -1495,6 +1561,13 @@ class VcsBroker:
         # The one count of forge API calls (`forge_budget`). Every transport
         # this broker builds is counted by it; None counts nothing.
         self.forge_budget = budget
+        # The kept listings of the install's open proposals
+        # (`proposal_listing.ProposalListing`), set by whoever starts the
+        # refresh; None serves no `proposal-listing`.
+        self.proposal_listings: Any = None
+        # The environment variable that turns the listing on, set while the
+        # listing is off; "" otherwise (`credential_proxy.start_proposal_listing`).
+        self.proposal_listings_off: str = ""
         self.on_decision_memory_check = on_decision_memory_check
         self._allowed_commit_emails = allowed_commit_emails
         self._auto_label_risk = bool(auto_label_risk)
@@ -4066,6 +4139,7 @@ class VcsBroker:
                                 prop["labels"] = list(risk_res["applied_labels"])
                 if self._track_record_reader is not None:
                     self._best_effort_track_record(self._bind(send_payload), send_payload, prop)
+                self._note_opened(send_payload, prop)
         if not_a_draft is not None:
             # Raised only now: the proposal is open on the forge, so it has
             # had its risk verdict and track record like any other.
@@ -4164,6 +4238,45 @@ class VcsBroker:
         refusal = ProposalOpenedNotDraft(f"{DRAFT_NOT_MADE_LEAD} {where} {DRAFT_NOT_MADE_NEXT}", status=409, **fields)
         refusal.created = created
         return refusal
+
+    def _note_opened(self, payload: dict[str, Any], proposal: dict[str, Any]) -> None:
+        """Add a proposal this broker just opened to the kept listing, so its readers see it before the next refresh."""
+        if self.proposal_listings is None:
+            return
+        try:
+            bound = self._bind(payload)
+            self.proposal_listings.opened(bound.forge, bound.repo, proposal)
+        except Exception as exc:  # noqa: BLE001 -- the proposal is open; the next refresh lists it
+            LOGGER.warning("proposal listing: an opened proposal was not added type=%s", type(exc).__name__)
+
+    def proposal_listing(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """The kept listing of the install's open proposals, read from memory; no forge call.
+
+        `repository` answers that one repository, and without it every managed
+        one. `maxAge` is the oldest listing, in seconds, the caller accepts: a
+        repository read longer ago, or never since the broker started, is
+        answered `unknown` with no rows (`proposal_listing.ProposalListing.read`).
+        """
+        if self.proposal_listings is None:
+            raise WorkspaceError(
+                PROPOSAL_LISTING_OFF_MESSAGE.format(switch=self.proposal_listings_off)
+                if self.proposal_listings_off
+                else PROPOSAL_LISTING_NOT_KEPT_MESSAGE,
+                status=PROPOSAL_LISTING_UNAVAILABLE_STATUS,
+                code=PROPOSAL_LISTING_UNAVAILABLE_CODE,
+            )
+        max_age = payload.get(PROPOSAL_LISTING_MAX_AGE_FIELD)
+        if max_age is not None and (
+            isinstance(max_age, bool) or not isinstance(max_age, (int, float)) or not 0 <= max_age <= PROPOSAL_LISTING_MAX_AGE_SECONDS
+        ):
+            raise WorkspaceError(
+                f"{PROPOSAL_LISTING_MAX_AGE_FIELD} must be a number of seconds from 0 to {PROPOSAL_LISTING_MAX_AGE_SECONDS}"
+            )
+        scope = None
+        if payload.get(PROPOSAL_LISTING_REPOSITORY_FIELD):
+            forge, repo = self.registry.resolve(payload.get(PROPOSAL_LISTING_REPOSITORY_FIELD))
+            scope = self.proposal_listings.scope(forge, repo)
+        return self.proposal_listings.read(max_age=max_age, scope=scope)
 
     def proposal_claim(self, payload: dict[str, Any]) -> dict[str, Any]:
         """`{url, number, title, state, draft}` when the forge says this install just opened the proposal.
@@ -7008,6 +7121,7 @@ VCS_VERBS = frozenset(
         "publish",
         "proposal-create",
         "proposal-list",
+        PROPOSAL_LISTING_VERB,
         "proposal-view",
         "proposal-comment",
         "issue-create",
@@ -7051,6 +7165,7 @@ def route_table(broker: VcsBroker) -> dict[str, Callable[[dict], dict]]:
         "publish": broker.publish,
         "proposal-create": broker.proposal_create,
         "proposal-list": broker.proposal_list,
+        PROPOSAL_LISTING_VERB: broker.proposal_listing,
         "proposal-view": broker.proposal_view,
         "proposal-comment": broker.proposal_comment,
         "issue-create": broker.issue_create,
@@ -7098,6 +7213,7 @@ __all__ = [
     "batch_repositories",
     "PROPOSE_VERBS",
     "PROPOSAL_DRAFT_ENV",
+    "PROPOSAL_LISTING_VERB",
     "WRITE_MODE_ENV",
     "WRITE_MODE_NONE",
     "WRITE_MODE_PROPOSE",

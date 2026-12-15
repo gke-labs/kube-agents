@@ -1298,6 +1298,12 @@ func TestAFrameOverTheLimitClosesTheSocketUnread(t *testing.T) {
 	if r.br.eventCount() != 0 {
 		t.Fatal("something from the oversize frame reached the broker")
 	}
+	// The peer sees the socket close before the server logs why (#9861): the
+	// WebSocket library sends its close frame inside the read that fails,
+	// and readSocket logs the cause after that read returns. socketEnded,
+	// which runs after the log line, counts the close, so once the close is
+	// counted the line is written.
+	r.eventually("the socket's close counted", func() bool { return r.metric(`socket_closes_total{code="none",geo="amer"}`) == 1 })
 	if !strings.Contains(r.logs.String(), "a frame is larger than this receiver accepts") {
 		t.Fatalf("the log does not name the frame limit:\n%s", r.logs.String())
 	}

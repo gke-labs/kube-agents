@@ -714,7 +714,9 @@ func (p *pushedReports) byRootOrStored(conversation, root string) (string, bool)
 // on the platform route the executor's own lookup reads the report stored
 // for the thread: the alert's triage, in an alert's thread (a session pod
 // has no lookup). An incident option's click that finds a task running
-// opens no turn: it is refused (routeTurn).
+// opens no turn: it is refused (routeTurn). So is one whose turn would run
+// on a session pod with no report kept as its message
+// (unreportedOptionClick): that turn would carry the option reply alone.
 //
 // A thread on the session-pod route (rec.SessionRouted) is under its newest
 // report within reportRetention on every typed turn (current), and the

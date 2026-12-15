@@ -2344,7 +2344,7 @@ func (a *adapter) publishActivity(ctx context.Context, ev Event) {
 	}
 	fields := map[string]any{
 		"tool":  ev.Tool,
-		"title": a.scrub(activityTitleScrubbed(ev.Tool, ev.Input, a.scrub)),
+		"title": a.publishedActivityTitle(ev.Tool, ev.Input),
 	}
 	if activityCallID.MatchString(ev.CallID) {
 		fields["callId"] = ev.CallID
@@ -2821,8 +2821,23 @@ func (a *adapter) terminalEnvelope(state lib.TaskState, reason, evidence string)
 
 // scrub is what of a model-written text this task publishes: the task's seen
 // values exact-matched out, then the shape rules (answerscrub.Scrub), one
-// shared implementation for the bridge and session paths.
+// shared implementation for the bridge and session paths. Then the step for
+// a text that is not scrubbed again (answerscrub.ScrubMarkerBracketRuns).
 func (a *adapter) scrub(text string) string {
+	return answerscrub.ScrubMarkerBracketRuns(a.scrubFirst(text))
+}
+
+// publishedActivityTitle is a tool call's title as publishActivity carries
+// it: activityTitleScrubbed with the task's seen values, then scrub on the
+// whole title.
+func (a *adapter) publishedActivityTitle(tool string, input json.RawMessage) string {
+	return a.scrub(activityTitleScrubbed(tool, input, a.scrubFirst))
+}
+
+// scrubFirst is scrub with no ScrubMarkerBracketRuns step, for a text that
+// scrub reads again
+// (the file name in an activity title).
+func (a *adapter) scrubFirst(text string) string {
 	if text == "" {
 		return ""
 	}

@@ -147,10 +147,18 @@ had moved back on the older image, over stores the newer one wrote. When the pod
 revision aren't the top ordinals, no partition keeps every pod where it is; the operator holds them
 all and says so. A frozen bus is read on every reconcile. The partition goes back to 0 only once
 every server answers and the image is safe for each, and only a partition the operator set is
-released. The freeze can't hold an OnDelete StatefulSet, and the operator says so.
-Known limits: after an image is set back by hand while frozen, a pod that had moved sits on a
-revision that is neither the current nor the update one, so the operator holds every pod but a
-recreated moved pod comes back on the image set back; and servers added by a scale-up while frozen start
+released. The freeze can't hold an OnDelete StatefulSet, and a hold's message says so.
+Known limits: after an image is set back by hand while frozen, or set to a third image that still
+moves a server unsafely, a pod that had moved sits on a revision that is neither the current nor the
+update one. No partition keeps it there: the StatefulSet controller rolls every pod at or above the
+partition onto the update revision, so a partition at its ordinal would roll it onto the newest
+image now. The operator keeps the partition above every such pod (the replicas when no pod is on the
+update revision), which leaves it running what it ran, and the hold names each such pod, its image
+and the current revision's image, which a recreate brings back (amended 12/14, #9300). A moved pod
+that is gone or terminating by then is recreated on the StatefulSet's image, not the one it ran, and
+the hold's "comes back on the revision it ran" holds only while the image isn't changed again. A
+safe image releases the freeze as usual. The OnDelete note goes only into a hold: it freezes
+nothing, so a pass with no hold doesn't report `RollPaused` (#9301). And servers added by a scale-up while frozen start
 on the new revision. A freeze that takes over a partition a person set records it (annotation
 `kubeagents.x-k8s.io/a2a-bus-roll-prior-partition`) and restores it on release, not 0. The partition is
 written with its own field manager, never the operator's apply, so an operator from before this
@@ -648,8 +656,9 @@ Eleven KV buckets ride the same JetStream deployment:
   what a record holds (`lib.LeaseRecord`).
 - `SCHEDULED_REPORTS` - one record per finished run of a schedule trigger, keyed
   `<jobKey>.<taskID>`: the report, its delivery status, and where it was posted. The gateway
-  writes it before any post and is its only writer by grant, with STREAM.INFO and DIRECT.GET
-  on `KV_SCHEDULED_REPORTS` and no consumer verb. A 90-day max age (`--ttl=2160h`), a
+  writes it before any post and is its only writer by grant, with STREAM.INFO, DIRECT.GET,
+  and CONSUMER.CREATE and CONSUMER.DELETE on `KV_SCHEDULED_REPORTS`; the consumer verbs are
+  the console's `#scheduled` read, which lists the keys by their headers. A 90-day max age (`--ttl=2160h`), a
   256KiB value cap (the gateway cuts a report at 24KiB) and a 256MiB bucket cap: it is the
   durable record later readers enumerate, and without the age a full bucket would refuse
   every later run's record. Provision and seed hold CREATE and INFO on it for the
@@ -682,8 +691,8 @@ Eleven KV buckets ride the same JetStream deployment:
   a separate bucket because both are discard=new: a burst of event runs fills this one and
   refuses its own later records, never a schedule's; full, it keeps its oldest records until they
   age out. The gateway is its only reader and
-  writer by grant, with STREAM.INFO and DIRECT.GET on `KV_EVENT_REPORTS` and no consumer
-  verb yet. A 14-day max age (`--ttl=336h`), a 256KiB value cap and a 64MiB bucket cap.
+  writer by grant, with STREAM.INFO, DIRECT.GET, and CONSUMER.CREATE and CONSUMER.DELETE on
+  `KV_EVENT_REPORTS`, for the console's `#alerts` read. A 14-day max age (`--ttl=336h`), a 256KiB value cap and a 64MiB bucket cap.
   Provision and seed hold CREATE and INFO on it for the info-then-add guard.
 
 ## Accounts and connection-time authorization
