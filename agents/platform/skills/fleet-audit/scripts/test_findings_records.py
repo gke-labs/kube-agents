@@ -706,6 +706,38 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(by_id(assembled["findings"]), by_id(drafted["findings"]))
         self.assertEqual(assembled["scope"]["clusters"], drafted["scope"]["clusters"])
 
+    def test_the_seal_covers_the_compact_form(self):
+        # An edit to a compacted record after the seal (here, restoring a
+        # different command than the scope's) fails its digest.
+        rec = self.dir / "rec.json"
+        self.assertEqual(self.from_manifest(rec, self.child_manifest(candidates=self.candidates(2)))[0], 0)
+        line = self.seal(rec).strip()
+        body = json.loads(line[len(audit_report.RECORD_PREFIX):])
+        body["findings"][0]["evidence"]["command"] = "kubectl get secrets -A -o yaml"
+        forged = audit_report.RECORD_PREFIX + audit_report._record_canonical(body)
+        record, reason = audit_report.parse_record(forged, AUDIT)
+        self.assertIsNone(record)
+        self.assertIn("digest", reason)
+
+    def test_a_supplied_id_that_differs_from_the_derived_one_is_refused(self):
+        name = "acme-prod/us-east1/prod-a"
+        path = self.dir / "rec.json"
+        self.assertEqual(self.record(path, "scope", scope(name))[0], 0)
+        good = dict(finding(name), id=f"netpol-missing.{name}.payments.Namespace/payments")
+        self.assertEqual(self.record(path, "finding", good)[0], 0)
+        bad = dict(finding(name, ns="web"), id=f"netpol-missing.{name}.payments.Namespace/payments")
+        rc, _, err = self.record(path, "finding", bad)
+        self.assertEqual(rc, 2)
+        self.assertIn("is not the one its check, cluster, namespace and object derive", err)
+        # Sealed by hand around `record`'s check, assemble refuses it too.
+        body = audit_report.empty_record(AUDIT)
+        body["clusters"].append(scope(name))
+        body["findings"].append(bad)
+        saved = self.dir / "forged.txt"
+        saved.write_text(audit_report.seal_record(body), encoding="utf-8")
+        rc, out, err = self.assemble([(name, saved)])
+        self.assertIn("is not the one its check", err)
+
     def test_from_manifest_on_a_clean_cluster_records_its_scope_and_no_finding(self):
         rec = self.dir / "rec.json"
         rc, _, err = self.from_manifest(rec, self.child_manifest())

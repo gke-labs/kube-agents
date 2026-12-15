@@ -23992,6 +23992,15 @@ def validate_record(record: dict, audit_id: str) -> None:
     if record["clusters"]:
         # Each finding, declared and resolved entry names a cluster the record
         # covers: a child's record speaks for its own cluster, never a sibling's.
+        # A finding's id, when it carries one, is the one its fields derive:
+        # the parent restores a left-out id from them, so a supplied id that
+        # differs could stand for another finding than its fields describe.
+        for i, finding in enumerate(record["findings"]):
+            if isinstance(finding, dict) and "id" in finding and finding["id"] != _draft_finding_id(finding):
+                raise ValidationError(
+                    f"findings[{i}]: id {str(finding['id'])[:120]!r} is not the one its check, cluster, namespace and "
+                    "object derive; leave the id out, or give that one"
+                )
         for part in RECORD_BOUND_PARTS:
             for i, entry in enumerate(record[part]):
                 cluster = entry.get("cluster") if isinstance(entry, dict) else None
