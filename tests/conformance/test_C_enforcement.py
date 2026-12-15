@@ -307,6 +307,66 @@ class C1IsolationIsStructural(unittest.TestCase):
             with self.subTest(fixture=fixture):
                 self.assertNotIn(self._GATEWAY_MASTER_KEY_SECRET, json.dumps(documents))
 
+    _EXTERNAL_MCP_SECRET = "datadog-mcp"
+    _EXTERNAL_MCP_READER = ("platformagent-credential-proxy", "envoy-credential-proxy")
+    _EXTERNAL_MCP_LIST_ENV = "EXTERNAL_MCP_SERVERS_CONFIG"
+    _EXEC_TIER = "platformagent-credential-proxy-exec-tier"
+
+    def test_C1_an_external_mcp_credential_reaches_only_the_stateful_broker(self) -> None:
+        """The credential of an external MCP server is sent to a host outside
+        the cluster by the broker's relay, so its Secret is read by the
+        stateful broker's container alone, as one key. The fixture renders the
+        exec tier too: that tier is a copy of the broker and serves no relay,
+        so it gets no credential and no list of the servers that are on."""
+        documents = h.yaml_documents("golden_external_mcp")
+        deployments = {d["metadata"]["name"]: d for d in h.objects_of_kind(documents, "Deployment")}
+        self.assertIn(self._EXEC_TIER, deployments, "the fixture renders no exec tier to compare")
+        self.assertEqual(
+            self._secret_readers(documents, self._EXTERNAL_MCP_SECRET),
+            {self._EXTERNAL_MCP_READER},
+        )
+        broker = deployments[self._EXTERNAL_MCP_READER[0]]
+        volumes = [
+            v for v in broker["spec"]["template"]["spec"]["volumes"]
+            if (v.get("secret") or {}).get("secretName") == self._EXTERNAL_MCP_SECRET
+        ]
+        self.assertEqual(len(volumes), 1)
+        self.assertEqual(
+            volumes[0]["secret"].get("items"),
+            [{"key": "service-access-token", "path": "credential"}],
+            "the broker mounts more of the Secret than the named key",
+        )
+        holders = set()
+        for kind in self._POD_WORKLOAD_KINDS:
+            for workload in h.objects_of_kind(documents, kind):
+                for container in h.containers_of(workload):
+                    if any(e["name"] == self._EXTERNAL_MCP_LIST_ENV for e in container.get("env") or []):
+                        holders.add((workload["metadata"]["name"], container["name"]))
+        self.assertEqual(holders, {self._EXTERNAL_MCP_READER})
+
+    def test_C1_the_operator_refuses_a_cr_reference_to_an_external_mcp_credential(self) -> None:
+        """A volume or an env reference that the CR writes for the Secret would
+        put the credential in the agent's pod. The operator refuses it at
+        admission and at reconcile with the checks it has for a forge
+        credential: both ask one list, which holds the Secrets of the forges
+        and of the external MCP servers, and the volume name prefix is
+        reserved with the forge prefixes."""
+        api = h.text("external_mcp_api_go")
+        self.assertIn("in.ExternalMCPCredentialSecretNames()", _go_code(api, "BrokerCredentialSecretNames"))
+        self.assertIn("in.ForgeCredentialSecretNames()", _go_code(api, "BrokerCredentialSecretNames"))
+        self.assertIn("in.BrokerCredentialSecretNames()", _go_code(api, "BrokerCredentialRoutes"))
+        webhook = h.text("operator_webhook_go")
+        self.assertIn(".BrokerCredentialRoutes(vol)", _go_code(webhook, "validateForgeCredentialSource"))
+        for function in ("validateForgeCredentialEnvVars", "validateForgeCredentialContainerEnv"):
+            self.assertIn(".BrokerCredentialSecretNames()", _go_code(webhook, function), function)
+        render = _go_code(h.text("broker_manifests_go"), "validateExtraVolumeMounts")
+        self.assertIn(".BrokerCredentialSecretNames()", render)
+        self.assertIn(".BrokerCredentialRoutes(vol)", render)
+        self.assertRegex(
+            h.text("operator_bus_api"),
+            r"var ReservedVolumePrefixes = \[\]string\{[^}]*\bExternalMCPCredentialVolumePrefix,",
+        )
+
     def test_C1_the_watcher_cluster_read_never_relays_a_client_credential(self) -> None:
         """A GKE clusters.get answer carries masterAuth's client certificate and key
         on a cluster with issuance on: a credential for that API server, wider
@@ -1186,6 +1246,41 @@ class C1IsolationIsStructural(unittest.TestCase):
             }],
             "the dispatcher's fence admits more than the collector, to more than the metrics port",
         )
+
+    def test_C1_the_a2a_gateway_reaches_the_span_collector_on_one_port_in_one_namespace(self) -> None:
+        """The gateway's span rule reaches one namespace, on the OTLP/HTTP port, and
+        nothing else; with export off the policy has no such rule.
+
+        The gateway's egress policy is default-deny. Task spans (#6674) add one
+        rule to it, to the collector the operator resolved. A rule with an
+        ipBlock, a pod selector across namespaces, an empty peer or a second port
+        would widen what the gateway can reach far beyond the collector.
+
+        The rule's shape is read from its builder, since no golden renders the
+        gateway beside a collector; the settled golden, whose install exports
+        nothing, shows the policy without it.
+        """
+        spans_src = h.text("a2a_spans_go")
+        port = re.search(r"a2aSpanCollectorPort = (\d+)", spans_src)
+        self.assertIsNotNone(port, "the span collector port constant is gone")
+        self.assertEqual(port.group(1), "4318", "the span rule's port is not OTLP/HTTP's")
+        rule = _go_code(spans_src, "otlpSpanEgressRule")
+        self.assertRegex(rule, r'if collectorNamespace == "" \{\s*return nil', "the rule is rendered with no namespace to name")
+        self.assertEqual(rule.count("tcpPort("), 1, "the span rule names more than one port")
+        self.assertIn("tcpPort(a2aSpanCollectorPort)", rule)
+        self.assertEqual(rule.count("NetworkPolicyPeer{{"), 1, "the span rule names more than one peer")
+        for widening in ("IPBlock", "PodSelector", "MatchExpressions"):
+            self.assertNotIn(widening, rule, "the span rule's peer carries %s" % widening)
+        self.assertRegex(rule, r"MatchLabels: map\[string\]string\{\w+: collectorNamespace\}",
+                         "the span rule's peer is not the collector's namespace alone")
+        builder = _go_code(h.text("a2a_gateway_egress_go"), "buildA2AGatewayEgressPolicyWithCollector")
+        self.assertEqual(builder.count("otlpSpanEgressRule("), 1)
+
+        documents = h.yaml_documents("golden_settled")
+        policies = [p for p in h.objects_of_kind(documents, "NetworkPolicy") if p["metadata"]["name"].endswith("-a2a-gateway-egress")]
+        self.assertEqual(len(policies), 1, "the settled golden no longer renders the gateway's egress policy")
+        ports = {p.get("port") for r in policies[0]["spec"].get("egress") or [] for p in r.get("ports") or []}
+        self.assertNotIn(4318, ports, "the gateway reaches a collector on an install that exports nothing")
 
     def test_C1_kube_proxy_admits_the_collector_and_the_operator_to_its_metrics_port_and_nobody_else(self) -> None:
         """kube-proxy's metrics port admits the collector and the operator's pods,
@@ -2259,7 +2354,7 @@ class C1IsolationIsStructural(unittest.TestCase):
             with self.subTest(role=role, relayed="no body"):
                 sent, body = answer_for(role, proxy.ApiRelayResponse(status=204, content_type="text/html", body=b""))
                 self.assertEqual((None, 204, b""), (sent["refused"], sent["status"], body))
-        # Each other role gets the answer as it came: the shell is the role that the route admits.
+        # Each other role gets the answer as it came: of those roles the route admits the shell.
         for content_type in ("text/plain", ""):
             with self.subTest(role=proxy.CALLER_ROLE_SHELL, content_type=content_type):
                 sent, body = answer_for(
@@ -2327,9 +2422,9 @@ class C1IsolationIsStructural(unittest.TestCase):
 
         The mapping holds the relay's own refusal (`refused`: its status and
         payload) or the relayed status and headers; the bytes are the body.
-        ROUTE_ROLES admits neither role of REDACTED_OUTPUT_ROLES on the relay:
-        the handler is called as the route would call it once a role is
-        admitted.
+        Of REDACTED_OUTPUT_ROLES, ROUTE_ROLES admits the profile role on the
+        relay and not the session role: the handler is called as the route
+        would call it.
         """
         import email.message
         import types

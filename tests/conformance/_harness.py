@@ -58,6 +58,7 @@ if str(_SCRIPTS_DIR) not in sys.path:
 # invisible precondition that turns into a skipped test later.
 import cluster_metadata_scope  # noqa: E402
 import config_connector_metadata  # noqa: E402
+import container_metadata  # noqa: E402
 import instance_metadata  # noqa: E402
 import command_policy  # noqa: E402
 import credential_proxy  # noqa: E402
@@ -79,6 +80,8 @@ SLACK_UX_CLICKS_MODULE_NAME = "kube_agents_slack_ux_clicks"
 
 # The same, for the image build's config merge.
 MERGE_CONFIGS_MODULE_NAME = "kube_agents_merge_configs"
+# The name findings_key.py is imported under: it needs the standard library only.
+FINDINGS_KEY_MODULE_NAME = "kube_agents_findings_key"
 
 # The published site's content tree. A directory rather than a file, so it is
 # not a Source: D2's assertion is about every page, and a registry would need
@@ -89,6 +92,11 @@ SITE_CONTENT_DIR = "docs/site/src/content/docs"
 # .mdx too: the site's index, the GKE quickstart and four section indexes are
 # MDX, and an escape hatch documented there is documented.
 SITE_PAGE_SUFFIXES = (".md", ".mdx")
+
+# The package that holds each forge adapter and the transports that each
+# forge call under the install's credential passes. A directory, for the reason the site tree is one: a new
+# adapter is a new module, and a registry would need editing for each.
+FORGE_ADAPTERS_DIR = "agents/platform/scripts/providers"
 
 
 @dataclass(frozen=True)
@@ -180,6 +188,12 @@ SOURCES: dict[str, Source] = {
         "deploy/shared/docker-entrypoint.sh",
         ("session_kv_server",),
     ),
+    # The findings key (#6669): the key the findings listener forwards with,
+    # which Session KV takes on the findings routes alone.
+    "findings_key": Source(
+        "agents/platform/scripts/findings_key.py",
+        ("def derive(", "LABEL ="),
+    ),
     # --- the image --------------------------------------------------------
     "dockerfile": Source(
         "deploy/docker/Dockerfile",
@@ -207,6 +221,16 @@ SOURCES: dict[str, Source] = {
             "func egressRuleReachesMetadata(",
             "metadataServerAddresses",
         ),
+    ),
+    # The task spans' egress rule on the A2A gateway (#6674): its builder,
+    # and the gateway egress policy that calls it.
+    "a2a_spans_go": Source(
+        "k8s-operator/internal/controller/platformagent_a2a_spans.go",
+        ("func otlpSpanEgressRule(", "a2aSpanCollectorPort ="),
+    ),
+    "a2a_gateway_egress_go": Source(
+        "k8s-operator/internal/controller/platformagent_a2a_gateway_egress.go",
+        ("func buildA2AGatewayEgressPolicyWithCollector(", "otlpSpanEgressRule(collectorNamespace)"),
     ),
     "broker_split_go": Source(
         "k8s-operator/internal/controller/platformagent_broker_split.go",
@@ -432,6 +456,38 @@ SOURCES: dict[str, Source] = {
         "k8s-operator/internal/testing/testdata/platform/expected/"
         "platformagent-tagged.yaml",
         ("kind: Deployment",),
+    ),
+    # One external MCP server on, beside the exec tier. Not in _GOLDEN_KEYS: a
+    # test that wants it reads it by name. The anchors are the server's Secret
+    # volume, the variable that names the list of the servers that are on, and
+    # the exec tier's Deployment: without one of them C1's row on the
+    # server's credential compares nothing.
+    "golden_external_mcp": Source(
+        "k8s-operator/internal/testing/testdata/platform/expected/"
+        "platformagent-external-mcp.yaml",
+        (
+            "secretName: datadog-mcp",
+            "name: EXTERNAL_MCP_SERVERS_CONFIG",
+            "name: platformagent-credential-proxy-exec-tier",
+        ),
+    ),
+    # The refusal of a CR reference to a Secret that only the broker's pod
+    # mounts: the list of those Secrets, and the two places that ask it
+    # (admission, and the check before the render).
+    "external_mcp_api_go": Source(
+        "k8s-operator/api/v1alpha1/external_mcp.go",
+        (
+            "func (in *PlatformAgentIntegrationSpec) BrokerCredentialSecretNames()",
+            "func (in *PlatformAgentIntegrationSpec) BrokerCredentialRoutes(",
+        ),
+    ),
+    "operator_webhook_go": Source(
+        "k8s-operator/internal/webhook/platformagent_webhook.go",
+        ("func validateForgeCredentialSource(", "func validateForgeCredentialEnvVars("),
+    ),
+    "broker_manifests_go": Source(
+        "k8s-operator/internal/controller/credential_proxy_manifests.go",
+        ("func validateExtraVolumeMounts(",),
     ),
     # The CR that asks for availability.replicas: 3. The operator caps the
     # gateway at one replica, so this renders the single-replica shape: the
@@ -1174,6 +1230,14 @@ SOURCES: dict[str, Source] = {
         ".github/workflows/autopush-deploy.yml",
         ("workflow_run", "head_branch"),
     ),
+    # One module of the forge adapters. The A3 pin of the state of today (no
+    # merge, no approving review) reads every module that
+    # forge_adapter_modules() finds and requires this one to be among them,
+    # which ties that directory walk to a registered file.
+    "forge_adapter_github": Source(
+        f"{FORGE_ADAPTERS_DIR}/github/forge.py",
+        ("class GitHubForge(Forge):", 'api("POST", f"repos/{repo}/pulls", body=body)'),
+    ),
     # --- the published site ----------------------------------------------
     # The page AGENTS.md names as the home of what the agent may and may not
     # do. D2 requires it to be among the pages site_pages() finds, which is
@@ -1238,6 +1302,21 @@ def site_pages() -> list[Path]:
     if not pages:
         raise AssertionError(f"no {SITE_PAGE_SUFFIXES} page under {root}; the site is empty")
     return pages
+
+
+def forge_adapter_modules() -> list[Path]:
+    """Every Python module of the forge adapters' package, which is never empty.
+
+    Raises rather than returning [] for the reason site_pages() does: an
+    assertion that no adapter module sends something is true of no modules.
+    """
+    root = REPO_ROOT / FORGE_ADAPTERS_DIR
+    if not root.is_dir():
+        raise AssertionError(f"the forge adapters' package is missing: {root}")
+    modules = sorted(root.rglob("*.py"))
+    if not modules:
+        raise AssertionError(f"no Python module under {root}; the forge adapters are gone")
+    return modules
 
 
 _HELM_DIRECTIVE = re.compile(r"^\s*\{\{-?.*-?\}\}\s*$")
@@ -1385,6 +1464,16 @@ def skill_overlay_module():
     import importlib.util
 
     spec = importlib.util.spec_from_file_location(SKILL_OVERLAY_MODULE_NAME, path_of("skill_sync"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def findings_key_module():
+    """The findings-key derivation Session KV calls, imported by path."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(FINDINGS_KEY_MODULE_NAME, path_of("findings_key"))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module

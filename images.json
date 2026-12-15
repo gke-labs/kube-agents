@@ -231,6 +231,7 @@
       "repository": "docker.io/library/nats",
       "tag": "2.11.17-alpine@sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00",
       "override": "A2A_NATS_HOP_IMAGES",
+      "lineHeld": "A bus upgrade steps through this version, so the pin stays on this release line: a refresh takes a newer patch or digest, never a newer line.",
       "pulledBy": "The NATS StatefulSet the operator renders, during a bus upgrade that steps through this version. A one-server bus also runs its `stale-cluster-meta` init step on this image, which needs a shell with `du` and `cut`: mirror an `-alpine` tag, not the scratch-based `nats` tags. Keep the version at the start of the tag, as for nats: the operator reads a running hop's version from it.",
       "description": "A NATS server version the bus upgrade steps through on its way to the nats pin, so a mirrored install has every hop before an upgrade needs it. The chart lists the hop images in one env var, `version=image` pairs from a2aBus.hopImages, under global.thirdPartyImageRegistry when that is set. The operator walks the bus through them, in order, to the nats pin (#8031)."
     },
@@ -240,6 +241,7 @@
       "repository": "docker.io/library/nats",
       "tag": "2.12.15-alpine@sha256:b270f5e2428354c0335612694d7dd2fb588148e567a5757fdff325ef9c9332e6",
       "override": "A2A_NATS_HOP_IMAGES",
+      "lineHeld": "A bus upgrade steps through this version, so the pin stays on this release line: a refresh takes a newer patch or digest, never a newer line.",
       "pulledBy": "The NATS StatefulSet the operator renders, during a bus upgrade that steps through this version. A one-server bus also runs its `stale-cluster-meta` init step on this image, which needs a shell with `du` and `cut`: mirror an `-alpine` tag, not the scratch-based `nats` tags. Keep the version at the start of the tag, as for nats: the operator reads a running hop's version from it.",
       "description": "A NATS server version the bus upgrade steps through on its way to the nats pin, so a mirrored install has every hop before an upgrade needs it. The chart lists the hop images in one env var, `version=image` pairs from a2aBus.hopImages, under global.thirdPartyImageRegistry when that is set. The operator walks the bus through them, in order, to the nats pin (#8031)."
     },
@@ -249,6 +251,7 @@
       "repository": "docker.io/library/nats",
       "tag": "2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e",
       "override": "A2A_NATS_HOP_IMAGES",
+      "lineHeld": "A bus upgrade steps through this version, so the pin stays on this release line: a refresh takes a newer patch or digest, never a newer line.",
       "pulledBy": "The NATS StatefulSet the operator renders, during a bus upgrade that steps through this version. A one-server bus also runs its `stale-cluster-meta` init step on this image, which needs a shell with `du` and `cut`: mirror an `-alpine` tag, not the scratch-based `nats` tags. Keep the version at the start of the tag, as for nats: the operator reads a running hop's version from it.",
       "description": "A NATS server version the bus upgrade steps through on its way to the nats pin, so a mirrored install has every hop before an upgrade needs it. The chart lists the hop images in one env var, `version=image` pairs from a2aBus.hopImages, under global.thirdPartyImageRegistry when that is set. The operator walks the bus through them, in order, to the nats pin (#8031)."
     },
@@ -292,7 +295,7 @@
       "name": "hindsight-api",
       "origin": "third-party",
       "repository": "ghcr.io/vectorize-io/hindsight-api",
-      "tag": "0.10.3@sha256:f80f304db313cbc8775acd601fda7d094f5854ebf9bc252d8134eb9276d56b40",
+      "tag": "1.3.2@sha256:d0b69080da1ac67179a7646803ffa5a35b6d88a160c4b01cb33104fe4a1de35a",
       "override": "HINDSIGHT_API_IMAGE",
       "pulledBy": "The chart, when the memory provider uses Hindsight (make deploy-hindsight for the kustomize dev path).",
       "description": "Serves the agents' long-term memory. Pinned by digest as well as tag; a mirrored install pulls the copy by tag, because that is what 'make mirror-images' pushes."

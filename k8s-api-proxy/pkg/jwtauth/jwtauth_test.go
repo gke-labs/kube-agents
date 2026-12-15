@@ -19,6 +19,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -335,6 +337,87 @@ func TestAuthenticatorRefusesAnHMACToken(t *testing.T) {
 	}
 	if id, err := a.AuthenticateRequest(bearer(token)); err == nil {
 		t.Fatalf("HS256 token accepted as %+v", id)
+	}
+}
+
+// With SignatureAlgorithms unset a token signed with either default algorithm is accepted;
+// set, exactly the listed algorithms are. A token signed with another is refused as an
+// unknown token is, before any key set fetch: its issuer is not contacted.
+func TestAuthenticatorAcceptsOnlyTheConfiguredAlgorithms(t *testing.T) {
+	is := newIssuer(t)
+	is.addEC("ec-1")
+	kids := map[jose.SignatureAlgorithm]string{jose.RS256: testKeyID, jose.ES256: "ec-1"}
+	both := []jose.SignatureAlgorithm{jose.RS256, jose.ES256}
+
+	for _, tc := range []struct {
+		name       string
+		configured []jose.SignatureAlgorithm
+		want       []jose.SignatureAlgorithm
+	}{
+		{"unset", nil, both},
+		{"empty", []jose.SignatureAlgorithm{}, both},
+		{"RS256", []jose.SignatureAlgorithm{jose.RS256}, []jose.SignatureAlgorithm{jose.RS256}},
+		{"ES256", []jose.SignatureAlgorithm{jose.ES256}, []jose.SignatureAlgorithm{jose.ES256}},
+		{"RS256 and ES256", []jose.SignatureAlgorithm{jose.RS256, jose.ES256}, both},
+		{"neither of the issuer's", []jose.SignatureAlgorithm{jose.PS256, jose.ES384}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := is.config()
+			cfg.SignatureAlgorithms = tc.configured
+			a := newAuth(t, cfg)
+
+			// The refusals first, while the authenticator holds no key set.
+			served := is.served.Load()
+			for _, alg := range both {
+				if slices.Contains(tc.want, alg) {
+					continue
+				}
+				id, err := a.AuthenticateRequest(bearer(is.sign(kids[alg], alg, nil)))
+				if err == nil {
+					t.Fatalf("%s token accepted as %+v", alg, id)
+				}
+				if errors.Is(err, k8sapiproxy.ErrAuthenticationUnavailable) {
+					t.Errorf("%s token: err = %v, want a refusal, not unavailable", alg, err)
+				}
+			}
+			if got := is.served.Load(); got != served {
+				t.Errorf("the key set was fetched %d times for tokens signed with an algorithm that is not accepted, want none", got-served)
+			}
+			for _, alg := range tc.want {
+				if _, err := a.AuthenticateRequest(bearer(is.sign(kids[alg], alg, nil))); err != nil {
+					t.Errorf("%s token: %v", alg, err)
+				}
+			}
+		})
+	}
+}
+
+func TestParseSignatureAlgorithm(t *testing.T) {
+	for _, alg := range []jose.SignatureAlgorithm{
+		jose.RS256, jose.RS384, jose.RS512, jose.PS256, jose.PS384, jose.PS512, jose.ES256, jose.ES384, jose.ES512,
+	} {
+		got, err := ParseSignatureAlgorithm(string(alg))
+		if err != nil || got != alg {
+			t.Errorf("ParseSignatureAlgorithm(%q) = %q, %v; want the algorithm", alg, got, err)
+		}
+		// Every name it returns is one NewAuthenticator takes.
+		cfg := Config{Issuer: testIssuer, KeySetURL: "https://issuer.test/keys", Audiences: []string{testAudience}, SignatureAlgorithms: []jose.SignatureAlgorithm{got}}
+		if _, err := NewAuthenticator(cfg); err != nil {
+			t.Errorf("NewAuthenticator with %q: %v", alg, err)
+		}
+	}
+	for _, name := range []string{"", " ", "none", "None", "HS256", "HS384", "HS512", "rs256", " RS256", "RS257", "EdDSA", "ES256K", "RS256,ES256"} {
+		got, err := ParseSignatureAlgorithm(name)
+		if err == nil {
+			t.Errorf("ParseSignatureAlgorithm(%q) = %q, want an error", name, got)
+			continue
+		}
+		if got != "" {
+			t.Errorf("ParseSignatureAlgorithm(%q) returned %q with its error", name, got)
+		}
+		if !strings.Contains(err.Error(), strconv.Quote(name)) {
+			t.Errorf("ParseSignatureAlgorithm(%q): err = %q, want it to name the value", name, err)
+		}
 	}
 }
 

@@ -58,9 +58,10 @@ Three rules follow from that work. The design of the queue holds each of them:
 
 ## What a profile can reach today
 
-The credential broker gives the profile role four routes (`ROUTE_ROLES` in
+The credential broker gives the profile role five routes (`ROUTE_ROLES` in
 `agents/platform/scripts/credential_proxy.py`): `/v1/exec` for `kubectl` and `gcloud`, the MCP
-relay, `/v1/vcs/`, and `/v1/audit-reports`. The last one is the only state route:
+relay, `/v1/vcs/`, six reads of the Cloud API relay, and `/v1/audit-reports`. The last one is the
+only state route:
 
 - The store is a tree on the agent's volume. A listener of its own
   (`agents/platform/scripts/audit_report_store.py`, port 8700, in the `agent-api-auth` container of
@@ -78,8 +79,9 @@ relay, `/v1/vcs/`, and `/v1/audit-reports`. The last one is the only state route
   write-permit design adds a named set of version-control verbs for a run that holds the permit.
 
 Session KV (`agents/platform/scripts/session_kv_server.py`) listens on loopback of the agent's pod.
-One bearer key admits each of its routes but `/healthz`. No profile reaches it, and this design does
-not change that.
+One bearer key admits each of its routes but `/healthz`. The ten routes under `/v1/findings` also
+admit a second key, which is derived from that key (`findings_key.py`) and admitted by no other
+route. No profile reaches the server, and this design does not change that.
 
 ## The direction that is already written
 

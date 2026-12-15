@@ -386,11 +386,12 @@ What the operator renders per profile, as built (amended 10/6):
   worker's `kubectl` and `gcloud` a role of its own, `profile`, by the audience `kubeagents-credential-proxy-profile`: the exec
   route, `kubectl` and `gcloud` only, with the session pods' `kubectl` flag allowlist; with a
   task credential, the MCP relay for Developer Knowledge's two document reads alone
-  (`mcp_policy.PROFILE_SERVER_TOOLS`); the version-control routes under the permit rule
+  (`mcp_policy.PROFILE_SERVER_TOOLS`); the Cloud API relay for the Monitoring, Trace and Logging
+  reads on the project of the task (`PROFILE_API_RELAY_RULES`); the version-control routes under the permit rule
   below; and the audit-report store's `/v1/audit-reports` routes under the reports allowlist,
   the own-stream rule (#5622) and the builtin-schedule write rule (#5619,
   [`scheduling-on-profiles.md`](scheduling-on-profiles.md) §1 item 4).
-  What the exec route, the MCP relay, the audit-report reads and the forge-text
+  What the exec route, the MCP relay, the Cloud API relay, the audit-report reads and the forge-text
   version-control reads return to this role, and to the session role, has every credential
   shape replaced with `[REDACTED]` first (`REDACTED_OUTPUT_ROLES`;
   [`credential-isolation-design.md`](../credential-isolation-design.md#cli-commands)).
@@ -475,8 +476,9 @@ What the operator renders per profile, as built (amended 10/6):
     name: `refs/heads/...` and `heads/...` are refused, because `publish` pushes the name as
     given. A credential that cannot name its login is refused where a login is compared: on
     `proposal-update`, and on a `publish` onto a branch that carries open proposals.
-    The shell keeps its own, weaker `advance` bar. Every other verb is refused: `snapshot` and
-    `capabilities`, which skip the managed list, and every other write, `branch-delete`
+    The shell keeps its own, weaker `advance` bar. Every other verb is refused: `snapshot`,
+    which reads repositories that the install does not manage, `capabilities`, which is not in
+    the profile's set, and every other write, `branch-delete`
     among them. The shim sends the credential on these calls as it does on an exec. Known
     limits: a task that names no cluster gets no targeted `proxyToken` (at most a report
     credential, which the broker refuses here unless its table lists the run's schedule on its

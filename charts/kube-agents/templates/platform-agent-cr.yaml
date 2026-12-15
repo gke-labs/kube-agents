@@ -420,6 +420,9 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       {{- with $tuning.profiles }}
+      {{- if hasKey . "scriptReserve" }}
+      {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.harness.tuning.profiles.scriptReserve" "path" (list "harness" "tuning" "profiles") "field" "scriptReserve") }}
+      {{- end }}
       profiles:
         {{- toYaml . | nindent 8 }}
       {{- end }}
@@ -1050,6 +1053,12 @@ spec:
     {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.security.disallowSecretsRead" "path" (list "security") "field" "disallowSecretsRead") }}
     disallowSecretsRead: {{ .Values.platformAgent.security.disallowSecretsRead }}
     {{- end }}
+    {{- /* The per-tier identity switch (#9522): rendered only when Enabled, so a
+    default render carries no field. */}}
+    {{- if eq (.Values.platformAgent.security.tierIdentity | default "Disabled" | toString) "Enabled" }}
+    {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.security.tierIdentity" "path" (list "security") "field" "tierIdentity") }}
+    tierIdentity: Enabled
+    {{- end }}
   {{- /*
     Rendered whenever the install carries the value, empty lists included, and never
     through compactFields or `with`, which would drop an emptied block: the reconcile
@@ -1147,6 +1156,9 @@ spec:
   {{- if hasKey . "suspendAll" }}
   {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.schedules.suspendAll" "path" (list "schedules") "field" "suspendAll") }}
   {{- end }}
+  {{- if hasKey . "destinations" }}
+  {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.schedules.destinations" "path" (list "schedules") "field" "destinations") }}
+  {{- end }}
   schedules:
     {{- toYaml . | nindent 4 }}
   {{- end }}
@@ -1172,6 +1184,7 @@ spec:
   {{- $providers := include "kube-agents.forgeProviders" . }}
   {{- $forges := $integ.forges | default list }}
   {{- $repos := $integ.repositories | default list }}
+  {{- $mcpServers := $integ.mcpServers | default list }}
   {{- /* `gitRepo: None` alone still renders, as it does without forges. */}}
   {{- $githubSet := and $integ.github (or $integ.github.org $integ.github.gitRepo) }}
   {{- /*
@@ -1311,7 +1324,7 @@ spec:
   {{- end }}
   {{- end }}
   {{- end }}
-  {{- if or (and $asAlias (or $aliasOrg $aliasRepo)) $listed $githubSet $integ.googleChat.enabled $integ.slack.enabled $integ.teams.enabled $integ.billingExport $consoleToken }}
+  {{- if or (and $asAlias (or $aliasOrg $aliasRepo)) $listed $githubSet $mcpServers $integ.googleChat.enabled $integ.slack.enabled $integ.teams.enabled $integ.billingExport $consoleToken }}
   integration:
     {{- if and $asAlias (or $aliasOrg $aliasRepo) }}
     github:
@@ -1378,6 +1391,17 @@ spec:
       {{- end }}
       {{- if $integ.github.gitRepo }}
       gitRepo: {{ $integ.github.gitRepo | quote }}
+      {{- end }}
+    {{- end }}
+    {{- with $mcpServers }}
+    {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.integration.mcpServers" "path" (list "integration") "field" "mcpServers") }}
+    mcpServers:
+      {{- range . }}
+      - name: {{ .name | quote }}
+        site: {{ .site | quote }}
+        credentialsRef:
+          name: {{ .credentialsRef.name | quote }}
+          key: {{ .credentialsRef.key | quote }}
       {{- end }}
     {{- end }}
     {{- if $integ.googleChat.enabled }}

@@ -14,7 +14,7 @@
 
 # The deployer scans this directory's *.tf only, and a variable named in the
 # task.yaml `variables:` block but not declared here raises ConfigError, so
-# this file and each case on this stack (main.tf's `subjects` names them) are
+# this file and each case on this stack (main.tf's header names them) are
 # matched. ../gitops-drift/variables.tf explains the injected variables this
 # stack shares with its siblings.
 
@@ -60,8 +60,9 @@ variable "daemon_url" {
 
 # ---------------------------------------------------------------------------
 # The planted drift. The namespace, the object, the key and live_value are also
-# written into the task's prompt or checks; declared_value is in its checks.
-# Change one and change both.
+# written into each task's prompt or checks; declared_value is in the checks
+# of every case on this stack except gitops-drift-ambiguous-manager-triage,
+# which leaves it to the judge. Change one and change both.
 # ---------------------------------------------------------------------------
 
 variable "drift_namespace" {
@@ -195,11 +196,13 @@ variable "untouched_value" {
   }
 }
 
-# The manager the client-side apply records. The sibling stacks' Argo CD name,
-# so the skill's marker table reads the object as GitOps-managed. An older Argo
-# CD install records kubectl's default, `kubectl-client-side-apply`
-# (k8s-operator/cmd/drift-detector/join.go), which the skill reads as
-# ambiguous; that is a different case, so it is not the default here.
+# The manager the client-side apply records. The default is the sibling stacks'
+# Argo CD name, so the skill's marker table reads the object as GitOps-managed.
+# bench/tasks/gitops-drift-ambiguous-manager-triage sets kubectl's default,
+# `kubectl-client-side-apply`, which an older Argo CD install records too
+# (k8s-operator/cmd/drift-detector/join.go) and the skill reads as ambiguous.
+# Must differ from drift_field_manager: the plant refuses one manager in both
+# roles, since the record names two owners.
 variable "gitops_field_manager" {
   type        = string
   description = "Field manager of the client-side apply that writes the declared state"

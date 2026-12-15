@@ -484,16 +484,7 @@ func TestADelegationsAnswerComesFromTheWakeTask(t *testing.T) {
 func TestAFollowedTaskTooLargeToReadIsReadOnce(t *testing.T) {
 	url, js := bigBus(t)
 	runFakeGateway(t, url, js, gatewayScenario{delegate: true, bigChild: true})
-	var reads atomic.Int32
-	sub, err := js.Conn().Subscribe("$JS.API.CONSUMER.CREATE.>", func(m *nats.Msg) {
-		if strings.Contains(string(m.Data), "task-deleg1") {
-			reads.Add(1)
-		}
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = sub.Unsubscribe() }()
+	creates := watchConsumerCreates(t, js.Conn())
 	b := dial(t, url)
 	convs := NewConversations()
 	s := mustServer(t, SendMessageTool(b, convs))
@@ -501,7 +492,7 @@ func TestAFollowedTaskTooLargeToReadIsReadOnce(t *testing.T) {
 	if res.IsError {
 		t.Fatalf("send_message failed: %s", res.Content[0].Text)
 	}
-	if n := reads.Load(); n != 1 {
+	if n := creates.count(t, "task-deleg1"); n != 1 {
 		t.Errorf("read the over-budget task %d times in a 3s wait; want once", n)
 	}
 	// The turn leaves that task as the conversation's running one, and the
@@ -1552,16 +1543,7 @@ func TestAwaitRunningTurnClearsFinishedStreamedTurn(t *testing.T) {
 func TestStreamingStepsFollowedTaskTooLargeToReadIsReadOnceAndSettles(t *testing.T) {
 	url, js := bigBus(t)
 	runFakeGateway(t, url, js, gatewayScenario{delegate: true, bigChild: true})
-	var reads atomic.Int32
-	sub, err := js.Conn().Subscribe("$JS.API.CONSUMER.CREATE.>", func(m *nats.Msg) {
-		if strings.Contains(string(m.Data), "task-deleg1") {
-			reads.Add(1)
-		}
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = sub.Unsubscribe() }()
+	creates := watchConsumerCreates(t, js.Conn())
 
 	b := dial(t, url)
 	convs := NewConversations().WithEvents(b.Events())
@@ -1605,7 +1587,7 @@ func TestStreamingStepsFollowedTaskTooLargeToReadIsReadOnceAndSettles(t *testing
 		t.Fatalf("expected chain to settle, got still-running result:\n%s", env.Result)
 	}
 	mustContain(t, env.Result, "cluster-a/task-deleg1", "not read")
-	if n := reads.Load(); n != 1 {
+	if n := creates.count(t, "task-deleg1"); n != 1 {
 		t.Errorf("read the over-budget child task %d times during step streaming; want once", n)
 	}
 }
@@ -2629,16 +2611,7 @@ func TestWaitForTurnStepReusesTaskWatchAcrossPollsWithReapDelay(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var created atomic.Int32
-	sub, err := js.Conn().Subscribe("$JS.API.CONSUMER.CREATE.>", func(m *nats.Msg) {
-		if strings.Contains(string(m.Data), rootID) {
-			created.Add(1)
-		}
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = sub.Unsubscribe() }()
+	creates := watchConsumerCreates(t, js.Conn())
 
 	b := dial(t, url)
 	// Use the production 5s reapDelay so releasing a reader on every poll would
@@ -2676,7 +2649,7 @@ func TestWaitForTurnStepReusesTaskWatchAcrossPollsWithReapDelay(t *testing.T) {
 	if stepOut.StillRunning {
 		t.Fatal("expected turn to finish after completed status")
 	}
-	if n := created.Load(); n != 1 {
+	if n := creates.count(t, rootID); n != 1 {
 		t.Errorf("created %d JetStream consumers across 13 polls, want 1", n)
 	}
 }
@@ -3276,19 +3249,7 @@ func TestATooLargeReadOnThePullAStreamedPollsWindowEndsOnIsKept(t *testing.T) {
 
 	root := TaskRef{Addressee: fakeAddressee, TaskID: "task-window-root"}
 	child := TaskRef{Addressee: "cluster-a", TaskID: "task-window-child"}
-	var reads atomic.Int32
-	sub, err := js.Conn().Subscribe("$JS.API.CONSUMER.CREATE.>", func(m *nats.Msg) {
-		if strings.Contains(string(m.Data), child.TaskID) {
-			reads.Add(1)
-		}
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = sub.Unsubscribe() }()
-	if err := js.Conn().Flush(); err != nil {
-		t.Fatal(err)
-	}
+	creates := watchConsumerCreates(t, js.Conn())
 
 	publishSubmission(t, js, fakeAddressee, root.TaskID, "console:window", "delegate", "")
 	publishRun(t, js, fakeAddressee, root.TaskID, "", false)
@@ -3350,10 +3311,7 @@ func TestATooLargeReadOnThePullAStreamedPollsWindowEndsOnIsKept(t *testing.T) {
 	if f := out.Outcome.Followed; len(f) != 1 || f[0].Ref != child || !tooLargeToRead(f[0].Err) {
 		t.Errorf("the settled chain followed %+v; want %s, too large to read", f, child)
 	}
-	if err := js.Conn().Flush(); err != nil {
-		t.Fatal(err)
-	}
-	if n := reads.Load(); n != 1 {
+	if n := creates.count(t, child.TaskID); n != 1 {
 		t.Errorf("read the over-budget child task %d times across the polls; want once", n)
 	}
 }
@@ -3663,4 +3621,56 @@ func TestAnAddressedTurnSkipsAnotherTurnsStatusLine(t *testing.T) {
 	}
 	mustContain(t, res.Content[0].Text, "Task `cluster/task-root1`: **completed**", answerText)
 	mustNotContain(t, res.Content[0].Text, "task-stray", forgedAnswer)
+}
+
+// consumerCreates counts the reads (JetStream consumer creates) a test makes,
+// on a synchronous subscription flushed both ways, as #8616's fix does. The
+// flush when it subscribes has the server hold the interest before the code
+// under test makes its first read, and the flush in count has every create
+// the server routed before it queued on the subscription, so draining it
+// counts them all. A callback subscription without the flushes could miss a
+// read made right after subscribing, or count one after the assertion ran.
+type consumerCreates struct {
+	nc  *nats.Conn
+	sub *nats.Subscription
+}
+
+func watchConsumerCreates(t *testing.T, nc *nats.Conn) *consumerCreates {
+	t.Helper()
+	sub, err := nc.SubscribeSync("$JS.API.CONSUMER.CREATE.>")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sub.Unsubscribe() })
+	if err := nc.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	return &consumerCreates{nc: nc, sub: sub}
+}
+
+// count drains every create routed so far and returns how many of their
+// requests name id. It consumes what it drains, so call it once, after the
+// code under test.
+func (c *consumerCreates) count(t *testing.T, id string) int {
+	t.Helper()
+	if err := c.nc.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for {
+		pending, _, err := c.sub.Pending()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pending == 0 {
+			return n
+		}
+		m, err := c.sub.NextMsg(time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(m.Data), id) {
+			n++
+		}
+	}
 }

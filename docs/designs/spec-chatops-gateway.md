@@ -935,7 +935,7 @@ leaves the record as it was:
    the dispatcher as its delegate, because the dispatcher is the one verifier caller for a
    profile task. The tier is the authors' (the requester, the thread's writers and the task's
    steer authors), each mapped by the PlatformAgent's `spec.tiers.membership` or else `read`;
-   authors at different tiers are refused, and so is a tier that isn't loaded and interactive,
+   authors at different tiers are refused (with `A2A_TIER_IDENTITY=true`, a session turn too, #9519), and so is a tier that isn't loaded and interactive,
    or one wider than the gateway's own authority tier besides `profile.run` (#3659). The
    console is `read`, and a requester with no identity is refused. The one path that mints
    `unattended` is the trigger ingress (`trigger_ingress.go`, scheduling-on-profiles.md §3), which
@@ -1754,6 +1754,10 @@ not be silent about it.
   beside the inject notify route, for an armed door alone. No other door or route can produce
   a planted report.
 
+A turn through the door carries no click mark and names no clicked message. A proposal for a
+turn that the door delivers as a click on a planted report is
+[`inject-door-click.md`](inject-door-click.md).
+
 All five adapter operations are implemented rather than a subset the session manager has to
 special-case. The session key is `inject:<key>`, `Kind` is `dm`, `Roster` is the requester alone
 with `complete: true` - a synthetic conversation has one participant and no membership API to be
@@ -1790,7 +1794,7 @@ terminal status message the bridge and the worker adapter write as `reason: <tok
 because a failed terminal is not always the persona's failure: the harness reads the token and
 classifies the executors' own reasons (`bridge-shutdown`, `bridge-queue-overflow`,
 `bus-publish-failed`, `spawn-failed`, `bridge-died-without-terminal-event`, `hermes-rate-limited`,
-`hermes-api-unreachable`, `hermes-api-refused`, `session-busy`, `internal-panic`, `worker-evicted`, `bus-subscribe-failed`), a `rejected` terminal and a `canceled-before-start` as infrastructure,
+`hermes-provider-error`, `hermes-api-unreachable`, `hermes-api-refused`, `session-busy`, `internal-panic`, `worker-evicted`, `bus-subscribe-failed`), a `rejected` terminal and a `canceled-before-start` as infrastructure,
 and grades the persona's (`hermes-exited-nonzero`, `deadline-exceeded`, `hermes-api-failed`,
 `hermes-api-unreadable`, `hermes-api-read-failed`, `hermes-api-oversize`, `hermes-cli-oversize`, `hermes-unstructured-reasoning`) and any reason it does not
 know; a `canceled` after the harness's own cancel is the graded timeout. An eval install's bridge
@@ -3046,7 +3050,9 @@ edit. The mark rides in the button, so any press can carry it,
 and it is never authority. It only sends the press to the gateway as the presser's text, where
 the gateway's own checks decide: who may answer, a prompt still open, a reply it recognises.
 A message's choices are all the gateway's or none (`chatmsg.GatewayOwned`), so a mixed one
-isn't drawn. Only the gateway's own messages set it: `Validate` refuses it on a carried message.
+isn't drawn. Only the gateway's own messages set it: `Validate` refuses it on a carried message. A gateway-owned press also names the message it was made on (`InboundMessage.GatewayPressOn`), and Google Chat's names its clicker (`Viewer`) for a private notice.
+
+**A press of a confirm card (scheduling section 6).** A message reading `Confirm proposal <id>` or `Cancel proposal <id>` (the card's buttons' replies), or the short typed form a text-only card asks for, is the gateway's and never a turn. It is answered after the sender is verified and before the session record is read: a press neither starts a session nor writes one, so a press on a card after `/new` does not bring back the record `/new` removed, and a conversation with a turn waiting at the session cap still has its press answered once. The stored proposal decides whether it counts: only its requester's press, on its own card, before it lapses. A stop withdraws the stopper's own open proposal, and `/new` withdraws every open proposal in the conversation.
 
 **Every armed backend in one gateway process.** Config lists the armed backends
 (`Backends()`: gchat, slack, teams and discord, in that order) and refuses only half a Slack
@@ -3759,7 +3765,10 @@ own notices back as `{"messageId","text","edit"}` on
 `a2a.submit`. A top-level profile task's line also names the inbound frame whose turn started it
 (`inReplyTo`), and a client takes only the line that answers its own frame as its turn's task. A
 delegated child's line has `taskId` and `addressee` but no `inReplyTo` (#9238), so a client can tie
-the child's line and its edits to the child and never takes it for the turn's own task. (The
+the child's line and its edits to the child and never takes it for the turn's own task. It names
+the task that delegated it instead (`parentTaskId`, #9395), so a client walks from its turn's task
+down to each child and grandchild. An older client ignores the field, and a gateway that predates
+it sends a child's line without one. (The
 browser page that read `.out` was removed in #8861; the MCP server is the console client today.)
 Outside `a2a.>` on purpose: this is chat transport, not bus protocol, and the payload spec's agreement rules do not apply to it. Each task's end goes out
 on `.out` too (added 10/22), as every observer is told it (`observeTaskTerminal`): once per
@@ -4123,8 +4132,9 @@ with neither door armed; it renders on every install now so that it is not (deci
 bus's client port, the broker's port, the Kubernetes API server, and TCP 443 except to private,
 link-local and shared addresses, for Slack, Discord and the A2A door's token check, and, on an
 install whose memory provider is Hindsight-backed, hindsight-api's port, for the per-user memory
-the gateway recalls and retains for the session route. Google Chat reaches Google through the
-broker's relay.
+the gateway recalls and retains for the session route, and TCP 4318 to the namespace of an
+in-cluster OpenTelemetry collector, for its task spans ([`profile-pod-telemetry.md`](profile-pod-telemetry.md),
+"Task spans"). Google Chat reaches Google through the broker's relay.
 
 `/readyz` is the kubelet's: the operator's readinessProbe reads it every 5 seconds. It answers 200
 once the gateway has bound its event relay and 503 until then, with the reason as the body

@@ -88,6 +88,11 @@ without `ok-to-test` wait unless `SMOKE_TRIGGER_ALLOW_EXTERNAL=true` (set only
 after the posting App is added to Prow's `trusted_apps`). Trigger config errors
 or missing `SMOKE_TRIGGER_TOKEN` disable only the smoke trigger for that run
 and exit non-zero without blocking auto-merge or dequeue.
+
+`smoke-trigger-test` is a hand-started check that the narrow token can post:
+it posts one test comment, which is not a command, on one open pull request
+whose author started the run (`smoke_trigger.post_test_comment`), and makes no
+other write.
 """
 
 import argparse
@@ -120,6 +125,8 @@ NOT_BEFORE_ENV = "SMOKE_PIN_NOT_BEFORE"
 SMOKE_TRIGGER_TOKEN_ENV = "SMOKE_TRIGGER_TOKEN"
 #: Repository variable (`true`/`false`, default `false`) enabling approval triggers on external PRs lacking `ok-to-test`.
 SMOKE_TRIGGER_EXTERNAL_ENV = "SMOKE_TRIGGER_ALLOW_EXTERNAL"
+#: The subcommand that posts one test comment with the narrow token (module docstring).
+SMOKE_TRIGGER_TEST_COMMAND = "smoke-trigger-test"
 ENV_TRUE = "true"
 ENV_FALSE = "false"
 PR_STATE_OPEN = "open"
@@ -921,6 +928,12 @@ def _parse_args(argv):
     sweep_ = sub.add_parser("sweep", help="refresh statuses and reconcile auto-merge for every pull request on a base")
     sweep_.add_argument("--base", default=BASE, choices=BASES)
     sweep_.add_argument("--actor", default=SWEEP_ACTOR, help="the login ENQUEUE_TOKEN acts as: the App's slug")
+    trigger_test = sub.add_parser(
+        SMOKE_TRIGGER_TEST_COMMAND,
+        help=f"post one test comment with {SMOKE_TRIGGER_TOKEN_ENV}; exit 1 unless it was posted",
+    )
+    trigger_test.add_argument("--number", required=True, help="an open pull request the --actor wrote")
+    trigger_test.add_argument("--actor", required=True, help="the login that started the run")
     return parser.parse_args(argv)
 
 
@@ -947,6 +960,13 @@ def main(argv=None):
     elif args.command == "group":
         passed, line = cmd_group(api, args.ref, args.gate, not_before=not_before)
         lines, failures = [line], 0 if passed else 1
+    elif args.command == SMOKE_TRIGGER_TEST_COMMAND:
+        import smoke_trigger  # lazy: smoke_trigger imports merge_gate at module load
+
+        smoke_token = (os.environ.get(SMOKE_TRIGGER_TOKEN_ENV) or "").strip()
+        poster = GitHubAPI(args.repo, smoke_token, user_agent=USER_AGENT) if smoke_token else None
+        line, posted = smoke_trigger.post_test_comment(api, poster, args.number, args.actor, dry_run=args.dry_run)
+        lines, failures = [line], 0 if posted else 1
     else:
         enqueue_token = os.environ.get("ENQUEUE_TOKEN")
         if not enqueue_token and not args.dry_run:
