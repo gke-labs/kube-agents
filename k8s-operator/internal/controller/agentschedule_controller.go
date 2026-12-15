@@ -1312,7 +1312,7 @@ func (r *AgentScheduleReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			r.Stopper = bus
 		}
 	}
-	return ctrl.NewControllerManagedBy(mgr).
+	bld := ctrl.NewControllerManagedBy(mgr).
 		For(&agentv1alpha1.AgentSchedule{}).
 		// Only spec changes matter here (a profile's tiers, an install
 		// appearing): status writes, which the operator makes often, don't
@@ -1325,9 +1325,20 @@ func (r *AgentScheduleReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		// one created, deleted, adopted (annotated) or re-timed re-queues the
 		// others. Status writes change none of these, so they don't fan out.
 		Watches(&agentv1alpha1.AgentSchedule{}, handler.EnqueueRequestsFromMapFunc(r.userSchedulesInNamespace),
-			builder.WithPredicates(predicate.Or(predicate.GenerationChangedPredicate{}, predicate.AnnotationChangedPredicate{}, predicate.LabelChangedPredicate{}))).
-		Named("agentschedule").
-		Complete(r)
+			builder.WithPredicates(predicate.Or(predicate.GenerationChangedPredicate{}, predicate.AnnotationChangedPredicate{}, predicate.LabelChangedPredicate{})))
+	// A built-in schedule is accepted by its profile's unattended-mode tier,
+	// read from the Tiers (renderedUnattendedTier, #9769): a Tier created,
+	// edited or deleted re-queues the schedules in its namespace, as it
+	// re-reconciles the profiles there. Registered under the AgentProfile
+	// controller's conditions: the role can read Tiers and the CRD is served.
+	tierGVK := agentv1alpha1.GroupVersion.WithKind("Tier")
+	if !r.TiersUnreadable && mgr.GetRESTMapper() != nil {
+		if _, err := mgr.GetRESTMapper().RESTMapping(tierGVK.GroupKind(), tierGVK.Version); err == nil {
+			bld = bld.Watches(&agentv1alpha1.Tier{}, handler.EnqueueRequestsFromMapFunc(r.schedulesInNamespace),
+				builder.WithPredicates(predicate.GenerationChangedPredicate{}))
+		}
+	}
+	return bld.Named("agentschedule").Complete(r)
 }
 
 // maxUserSchedules and userScheduleMinInterval are design section 6's limits
@@ -1353,16 +1364,6 @@ var (
 	shortestIntervalCache    sync.Map // expression -> time.Duration
 )
 
-// userScheduleProblem is a user schedule's Accepted reason and message:
-// NeedsAdoption with no creator in the gateway's form, UserLimitExceeded past the floor,
-// ProfileNotFound with no profile, CreatorPolicyMissing without the creator
-// admission policy in place, NeedsAdoption with a creator not written under
-// it (its provenance), UserLimitExceeded past the cap, and otherwise
-// admitted, which still reads UserSchedulesDeferred: the run's tier
-// is its creator's, resolved by the gateway when it fires, so no tier is
-// checked here, and the operator doesn't submit user schedules yet (the
-// gateway takes them since #5624's fire path). The checks before the cap make the schedule fully
-// admissible, so the cap compares it only with schedules as admissible.
 // renderedUnattendedTier is the unattended-mode tier the operator renders for
 // p, "" for none. A profile as stored carries no tier modes: p is narrowed as
 // its renderers narrow it (renderableAgentProfiles), against the Tier
@@ -1376,6 +1377,16 @@ func (r *AgentScheduleReconciler) renderedUnattendedTier(ctx context.Context, ag
 	return unattendedTierOf(&narrowed[0]), nil
 }
 
+// userScheduleProblem is a user schedule's Accepted reason and message:
+// NeedsAdoption with no creator in the gateway's form, UserLimitExceeded past the floor,
+// ProfileNotFound with no profile, CreatorPolicyMissing without the creator
+// admission policy in place, NeedsAdoption with a creator not written under
+// it (its provenance), UserLimitExceeded past the cap, and otherwise
+// admitted, which still reads UserSchedulesDeferred: the run's tier
+// is its creator's, resolved by the gateway when it fires, so no tier is
+// checked here, and the operator doesn't submit user schedules yet (the
+// gateway takes them since #5624's fire path). The checks before the cap make the schedule fully
+// admissible, so the cap compares it only with schedules as admissible.
 func (r *AgentScheduleReconciler) userScheduleProblem(ctx context.Context, sched *agentv1alpha1.AgentSchedule,
 	agent *agentv1alpha1.PlatformAgent, cronSched cron.Schedule) (string, string, error) {
 	if !hasUserScheduleCreator(sched) {
