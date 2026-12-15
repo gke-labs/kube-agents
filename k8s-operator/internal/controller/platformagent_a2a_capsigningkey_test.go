@@ -278,6 +278,14 @@ func TestTheVerifierListsTheSecondKeyTheSecretHolds(t *testing.T) {
 		return p
 	}
 	previous, next := pub(), pub()
+	user, err := nkeys.CreateUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	userPub, err := user.PublicKey()
+	if err != nil {
+		t.Fatal(err)
+	}
 	verifierList := func() string {
 		t.Helper()
 		if _, err := r.Reconcile(ctx, req); err != nil {
@@ -321,6 +329,8 @@ func TestTheVerifierListsTheSecondKeyTheSecretHolds(t *testing.T) {
 		{"a key being retired", map[string]string{a2aCapSigningPreviousPubKey: previous}, previous + "," + active.Public},
 		{"both slots, which nothing writes", map[string]string{a2aCapSigningPreviousPubKey: previous, a2aCapSigningNextPubKey: next}, previous + "," + active.Public},
 		{"a slot that is not a public cluster key", map[string]string{a2aCapSigningNextPubKey: "not-a-key"}, active.Public},
+		{"a previous slot that is not a public cluster key", map[string]string{a2aCapSigningPreviousPubKey: "not-a-key"}, active.Public},
+		{"a slot holding a user key, which the verifier refuses", map[string]string{a2aCapSigningPreviousPubKey: userPub, a2aCapSigningNextPubKey: userPub}, active.Public},
 		{"a slot repeating the active key", map[string]string{a2aCapSigningPreviousPubKey: active.Public}, active.Public},
 		{"no second key", nil, active.Public},
 	} {

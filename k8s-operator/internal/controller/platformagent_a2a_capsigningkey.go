@@ -38,7 +38,8 @@ import (
 // A2A_CAP_SIGNING_SEED_FILE, read afresh on every mint. The volume's mode is
 // 0400; under the pod's FSGroup the kubelet adds group read, so the file is
 // 0440. The verifier gets the public half as a plain value in
-// A2A_CAP_SIGNING_PUBLIC_KEYS.
+// A2A_CAP_SIGNING_PUBLIC_KEYS, with a second public key beside it while the
+// Secret holds one (below).
 //
 // Rotation is by deleting the Secret. The operator doesn't watch Secrets, so
 // it generates a new key on its next pass, up to the resync interval later.
@@ -53,7 +54,9 @@ import (
 // slot when it holds one (a2aCapSigningKeyList), so a rotation can overlap
 // two keys. Nothing writes those slots yet: a later release adds the
 // rotation that does, and an operator rolled back to this one from it still
-// lists both keys.
+// lists both keys. A Secret whose seed has to be repaired is replaced whole
+// (ensureA2AClusterKeySecret), which clears both slots: as with deleting the
+// Secret, the new key is then the only one listed.
 const (
 	// a2aCapSigningSeedKey and a2aCapSigningPubKey are the Secret's data
 	// keys: the seed (SC...), and its public half (C...) for a human reading

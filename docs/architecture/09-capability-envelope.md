@@ -518,7 +518,8 @@ The verifier takes at most two keys, so a rotation can overlap the current key w
 replaces. The operator lists a second key when the Secret holds one in its previous or next slot
 (`cap-signing-previous-public`, `cap-signing-next-public`), in the order previous, current, next.
 Nothing writes those slots yet; the rotation that does comes in a later release, so an operator
-rolled back from it still lists both keys.
+rolled back from it still lists both keys. Repairing a Secret whose seed is corrupt replaces it
+whole and clears both slots, so the new key is then the only one listed, as after deleting it.
 
 Rotation today is by deleting the Secret: the operator generates a new
 key on its next pass, the verifier rolls with the new public half, and the gateway's mounted file
