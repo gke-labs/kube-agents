@@ -1171,3 +1171,24 @@ func TestAChildOfAnEndedProfileParentStillPosts(t *testing.T) {
 		return false
 	})
 }
+
+// Only a delegated child routed to a profile names its parent on its status
+// line (#9395, #9762): a top-level profile task, a wake, and a child routed to
+// the platform agent or a session name none.
+func TestOnlyAProfileChildsLineNamesItsParent(t *testing.T) {
+	route := &profileRoute{Profile: "prod-east", Kind: lib.SubmitKindChild}
+	for _, tc := range []struct {
+		name string
+		ts   taskStart
+		want string
+	}{
+		{"a profile child", taskStart{Route: route, Role: taskRoleChild, ParentTaskID: "task-p"}, "task-p"},
+		{"a child routed to the platform agent or a session", taskStart{Role: taskRoleChild, ParentTaskID: "task-p"}, ""},
+		{"a top-level profile task", taskStart{Route: &profileRoute{Profile: "prod-east", Kind: lib.SubmitKindTop}, ParentTaskID: "task-p"}, ""},
+		{"a wake on a profile route", taskStart{Route: route, Role: taskRoleWake, ParentTaskID: "task-p"}, ""},
+	} {
+		if got := lineParent(tc.ts); got != tc.want {
+			t.Errorf("%s: lineParent = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
