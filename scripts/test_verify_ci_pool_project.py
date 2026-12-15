@@ -4708,9 +4708,16 @@ class IamGrantsTest(unittest.TestCase):
                 for finding_id in ids:
                     self.assertIn(finding_id, checker.LEASE_SILENT_FINDINGS)
                 for finding, member in zip(result.findings, members):
-                    create, bind = finding.repair.split("\n")
-                    self.assertTrue(create.startswith(f"gcloud iam roles create {checker.RUNNER_NETWORK_ROLE_ID} --project={project} "), create)
-                    self.assertIn(f"--permissions={','.join(sorted(checker.RUNNER_NETWORK_PERMISSIONS))} ", create)
+                    ensure, bind = finding.repair.split("\n")
+                    role_id = checker.RUNNER_NETWORK_ROLE_ID
+                    permissions = ",".join(sorted(checker.RUNNER_NETWORK_PERMISSIONS))
+                    undelete, describe_or_create, update = ensure.split("; ")
+                    self.assertTrue(undelete.startswith(f"gcloud iam roles undelete {role_id} --project={project} "), undelete)
+                    self.assertTrue(describe_or_create.startswith(f"gcloud iam roles describe {role_id} --project={project} "), describe_or_create)
+                    self.assertIn(f"|| gcloud iam roles create {role_id} --project={project} ", describe_or_create)
+                    self.assertIn(f"--permissions={permissions} ", describe_or_create)
+                    self.assertTrue(update.startswith(f"gcloud iam roles update {role_id} --project={project} "), update)
+                    self.assertIn(f"--permissions={permissions} ", update)
                     self.assertEqual(bind, checker._project_binding(project, member, role))
 
     def test_the_network_planter_role_must_be_this_projects_own_and_not_conditional(self):
@@ -4718,8 +4725,13 @@ class IamGrantsTest(unittest.TestCase):
         both = [checker.PROW_RUNNER_MEMBER, checker.NIGHTLY_RUNNER_MEMBER]
         foreign = {"role": f"projects/kube-agents-evals-4/roles/{checker.RUNNER_NETWORK_ROLE_ID}", "members": both}
         wide = {"role": "roles/compute.networkAdmin", "members": both}
+        conditional = {
+            "role": checker.RUNNER_NETWORK_ROLE_TEMPLATE.format(project_id=project),
+            "members": both,
+            "condition": {"title": "expires", "expression": "request.time < timestamp('2020-01-01T00:00:00Z')"},
+        }
         result = self._run_iam(
-            _ok(self._project_policy(network_role_holders=[], extra_bindings=(foreign, wide)))
+            _ok(self._project_policy(network_role_holders=[], extra_bindings=(foreign, wide, conditional)))
         )
         self.assertEqual(result.status, "FAIL")
         self.assertEqual(
@@ -6025,10 +6037,17 @@ class RunnerNetworkRoleMatchesGrantersTest(unittest.TestCase):
 
     def test_matches_the_repair_block_on_the_prerequisites_page(self):
         page = (checker._ROOT / "docs" / "ci-pool-projects.md").read_text()
-        create = re.search(rf"gcloud iam roles create {checker.RUNNER_NETWORK_ROLE_ID} (.*?)\n\s*```", page, re.S)
+        create = re.search(rf"gcloud iam roles undelete {checker.RUNNER_NETWORK_ROLE_ID} (.*?)\n\s*```", page, re.S)
         self.assertIsNotNone(create, "the hand repair in docs/ci-pool-projects.md section 3")
         block = create.group(1)
-        self.assertEqual(set(re.search(r"--permissions=([\w.,]+)", block).group(1).split(",")), checker.RUNNER_NETWORK_PERMISSIONS)
+        for verb in ("describe", "create", "update"):
+            self.assertIn(f"gcloud iam roles {verb} {checker.RUNNER_NETWORK_ROLE_ID} ", block)
+        granted = re.findall(r"--permissions=([\w.,]+)", block)
+        self.assertEqual(len(granted), 2, "one on create, one on update")
+        for each in granted:
+            self.assertEqual(set(each.split(",")), checker.RUNNER_NETWORK_PERMISSIONS)
+        self.assertIn('for member in "${PROW_RUNNER_SA}" "${NIGHTLY_RUNNER_SA}"; do', block)
+        self.assertIn('--member="${member}"', block)
         self.assertIn(f'--title="{checker.RUNNER_NETWORK_ROLE_TITLE}"', block)
         self.assertIn(f"--stage={checker.RUNNER_NETWORK_ROLE_STAGE}", block)
         self.assertIn(f'--role="projects/${{PROJECT_ID}}/roles/{checker.RUNNER_NETWORK_ROLE_ID}"', block)
@@ -6037,7 +6056,7 @@ class RunnerNetworkRoleMatchesGrantersTest(unittest.TestCase):
         self.assertEqual(
             checker.RUNNER_NETWORK_PERMISSIONS,
             {f"compute.{kind}.{verb}" for kind in ("networks", "subnetworks", "routers") for verb in ("create", "delete", "get", "use")}
-            | {"compute.addresses.createInternal", "compute.addresses.delete"}
+            | {"compute.addresses.createInternal", "compute.addresses.delete", "compute.addresses.deleteInternal"}
             | {"compute.regionOperations.get", "compute.globalOperations.get"},
         )
 

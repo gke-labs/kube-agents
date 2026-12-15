@@ -39,7 +39,7 @@
 #     silent.
 #
 # The default network, as prebuilt/node-nf-conntrack-table-saturation: the lane's
-# runner holds no Compute network role. The node service account holds no project
+# stack needs no network of its own and predates the runners' network planter role. The node service account holds no project
 # role, and no project IAM is edited (bench/README.md fixture rules 2 and 3).
 #
 # Names are derived from the run's cluster_name so two runs never collide on a

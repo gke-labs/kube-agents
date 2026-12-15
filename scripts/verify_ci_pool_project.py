@@ -1191,13 +1191,14 @@ RUNNERS = (
 # The runners by the short name a finding id carries (`iam/prow-runner/missing/<role>`).
 RUNNER_SLUGS = {PROW_RUNNER_MEMBER: "prow-runner", NIGHTLY_RUNNER_MEMBER: "nightly-runner"}
 
-# What a stack case needs to plant its own VPC network, subnetwork and Cloud
-# Router (and an internal address) in the leased project:
-# bench/tf/prebuilt/subnet-range-exhaustion. Both runners
-# hold it as one project-level custom role. It is custom because
-# roles/compute.networkAdmin holds almost a thousand permissions. What it
-# creates the plant sweep deletes (COMPUTE_SWEEP_PERMISSIONS, below), by the
-# plant description prefix. The runners already hold roles/viewer, so the gets
+# What a stack case needs to plant its own VPC network, subnetwork and internal
+# address in the leased project (bench/tf/prebuilt/subnet-range-exhaustion), and
+# the Cloud Router the planned Cloud NAT stack adds; that stack brings
+# routers.update. Both runners hold it as one project-level custom role. It is
+# custom because roles/compute.networkAdmin holds almost a thousand
+# permissions. What it creates the plant sweep deletes (COMPUTE_SWEEP_PERMISSIONS,
+# below, once the sweeper's Cloud Router deletion has landed), by the plant
+# description prefix. The runners already hold roles/viewer, so the gets
 # are redundant; they are listed so the role is the whole of what a plant needs
 # read. A project without the grant fails only a case that plants a network, so
 # the check names the commands that add it; the provisioning script must not be
@@ -1223,10 +1224,13 @@ RUNNER_NETWORK_PERMISSIONS = frozenset({
     "compute.routers.delete",
     "compute.routers.get",
     "compute.routers.use",
-    # The plant's addresses are INTERNAL, and GCP checks createInternal to
-    # create one. No addresses.get: roles/viewer carries it.
+    # The plant's addresses are INTERNAL: GCP checks createInternal to create
+    # one, and addresses.delete accepts delete or deleteInternal, which is what
+    # an internal address needs (as in COMPUTE_SWEEP_PERMISSIONS). No
+    # addresses.get: roles/viewer carries it.
     "compute.addresses.createInternal",
     "compute.addresses.delete",
+    "compute.addresses.deleteInternal",
     # gcloud and the provider wait on each create and delete operation.
     "compute.globalOperations.get",
     "compute.regionOperations.get",
@@ -1505,14 +1509,19 @@ def _compute_sweep_repair(project_id: str) -> str:
 
 
 def _runner_network_repair(project_id: str, member: str) -> str:
-    """The two commands that give one runner the network planter role on one project."""
-    create = (
-        f"gcloud iam roles create {RUNNER_NETWORK_ROLE_ID} --project={project_id} "
-        f'--title="{RUNNER_NETWORK_ROLE_TITLE}" --permissions={",".join(sorted(RUNNER_NETWORK_PERMISSIONS))} '
-        f"--stage={RUNNER_NETWORK_ROLE_STAGE}"
+    """The commands that give one runner the network planter role on one project; re-runnable."""
+    permissions = ",".join(sorted(RUNNER_NETWORK_PERMISSIONS))
+    role_id = RUNNER_NETWORK_ROLE_ID
+    stage = RUNNER_NETWORK_ROLE_STAGE
+    ensure = (
+        f"gcloud iam roles undelete {role_id} --project={project_id} >/dev/null 2>&1; "
+        f"gcloud iam roles describe {role_id} --project={project_id} >/dev/null 2>&1 "
+        f"|| gcloud iam roles create {role_id} --project={project_id} "
+        f'--title="{RUNNER_NETWORK_ROLE_TITLE}" --permissions={permissions} --stage={stage}; '
+        f"gcloud iam roles update {role_id} --project={project_id} --stage={stage} --permissions={permissions} >/dev/null"
     )
     role = RUNNER_NETWORK_ROLE_TEMPLATE.format(project_id=project_id)
-    return f"{create}\n{_project_binding(project_id, member, role)}"
+    return f"{ensure}\n{_project_binding(project_id, member, role)}"
 
 
 def run_cmd(
@@ -2180,7 +2189,7 @@ def check_iam_and_service_accounts(project_id: str, project_number: str) -> Chec
             f"Failed reading the IAM policy for {project_id}: {err.strip()[:160]}",
             f"Could not read the project IAM policy on {project_id}, so both runners' fourteen roles, "
             "the seeded-fleet reconciler's roles, the Compute plant sweeper's role, "
-            "the platform agent GSA's read-only set and any public binding were not checked",
+            "both runners' network planter role, the platform agent GSA's read-only set and any public binding were not checked",
             details,
             warnings,
         ):
@@ -2258,8 +2267,7 @@ def check_iam_and_service_accounts(project_id: str, project_number: str) -> Chec
                         f"{label} ({member.split(':', 1)[1]}) lacks {network_role} on {project_id}. "
                         "A presubmit passes without it; a case whose stack plants a network, a subnetwork "
                         "or a Cloud Router fails at its apply. Grant it without re-running the provisioning "
-                        "script (docs/ci-pool-projects.md section 3); if the role exists, run "
-                        "`gcloud iam roles update` with the same flags in place of `create`",
+                        "script (docs/ci-pool-projects.md section 3)",
                         _runner_network_repair(project_id, member),
                     )
 
