@@ -108,6 +108,28 @@ def test_a_heredoc_body_is_not_read_for_operands() -> None:
     assert _flags([_shell(command)]) == [(f"{SCRATCH}/pr_7_reply.md", True)]
 
 
+@pytest.mark.parametrize(
+    "opener",
+    ["x=$((1 << 2))", "cat <<< 'foo'", "echo $((n<<1))"],
+)
+def test_a_shift_or_here_string_is_not_a_heredoc(opener: str) -> None:
+    """Nothing after it is blanked: the later write still counts."""
+    command = f"{opener}\necho x > {SCRATCH}/a.json\ncat {SCRATCH}/a.json"
+    assert _flags([_shell(command)]) == [(f"{SCRATCH}/a.json", True)]
+
+
+def test_a_python_program_has_no_heredocs() -> None:
+    program = f"mask = 1 << 4\nopen('{SCRATCH}/a.json', 'w').write('x')\nprint(open('{SCRATCH}/b.json').read())"
+    assert _flags([_call("execute_code", {"code": program})]) == [(f"{SCRATCH}/b.json", False)]
+
+
+@pytest.mark.parametrize("opener", ["<<\\EOF", "<<'END-OF-FILE'", "<<-EOF"])
+def test_other_heredoc_spellings_are_blanked(opener: str) -> None:
+    word = "END-OF-FILE" if "END" in opener else "EOF"
+    command = f"cat > {SCRATCH}/r.md {opener}\ncites {SCRATCH}/other.json\n{word}\ncat {SCRATCH}/r.md"
+    assert _flags([_shell(command)]) == [(f"{SCRATCH}/r.md", True)]
+
+
 def test_an_assignment_prefix_is_neither_the_verb_nor_an_operand() -> None:
     """The SOUL's patch-posture command: the scratch directory as an
     environment value, the output by redirect."""

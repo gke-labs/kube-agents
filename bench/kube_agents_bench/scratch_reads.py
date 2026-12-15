@@ -52,8 +52,14 @@ A heredoc's body is not read for operands, a leading ``NAME=value`` word is not
 an operand, and a clipped file-tool call is read from the path arguments the
 clip kept.
 
-Not seen: a path reached through ``cd`` and a relative name, a quoted path with
-a space in it, or a Python write that names its path through a variable.
+Known gaps, each of which can record a write as a read (``false``): a ``|`` or
+``;`` inside quotes is taken for a separator; a wrapper or keyword before the
+verb (``timeout``, ``env``, ``then``) is taken for the verb; a script's own
+output flag (``inspect_repository.py clone --into``) or a write the command line
+does not name (``audit_report.py draft``) is not seen. Not seen at all: a path
+reached through ``cd`` and a relative name, a quoted path with a space in it,
+or a Python write that names its path through a variable. ``written_in_run`` is
+a reading of the command text, not of the directory.
 
 Calls are taken in time order (their ``at``) when every call that names a
 scratch path carries one, and in capture order otherwise; ``ordered_by`` says
@@ -99,6 +105,8 @@ READ_TOOLS = frozenset(
 WRITE_TOOLS = frozenset({"write_file", "patch", "Write", "Edit"})
 #: The argument keys a file tool names its paths by.
 PATH_KEYS = frozenset({"path", "paths", "file_path", "dir_path", "directory", "filename"})
+#: The harness's code tool that runs a Python program, not a shell command.
+_EXECUTE_CODE_TOOL = "execute_code"
 #: A worker's shell tools other than the harness's code tools, and the key
 #: their command is under (core-agent's and Claude Code's names).
 BASH_TOOLS = frozenset({"bash", "Bash"})
@@ -129,7 +137,10 @@ _PY_WRITE_RES = (
     ),
 )
 #: A heredoc's opener (``<<EOF``, ``<<-'EOF'``, ``<< "END"``) and its word.
-_HEREDOC_RE = re.compile(r"<<-?\s*(['\"]?)(?P<word>\w+)\1")
+#: Only a ``<<`` that is not part of ``<<<`` (a here-string) and whose word
+#: starts with a letter or underscore, so a shift (``1 << 2``) is not one;
+#: ``<<\EOF`` and dashed words (``END-OF-FILE``) are.
+_HEREDOC_RE = re.compile(r"(?<!<)<<(?!<)-?[ \t]*(['\"]?)\\?(?P<word>[A-Za-z_][A-Za-z0-9_.-]*)\1")
 #: A leading ``NAME=value`` word of a command: an assignment, not an operand.
 _ASSIGNMENT_RE = re.compile(r"[A-Za-z_]\w*=\S*")
 #: The ops a read is.
@@ -215,9 +226,12 @@ def _blank_heredocs(text: str) -> str:
     return "".join(out)
 
 
-def _shell_events(command: str) -> list[tuple[str, str]]:
-    """The command's scratch paths in order, each ``("read", path)`` or ``("write", path)``."""
-    text = _blank_heredocs(_expand(command))
+def _shell_events(command: str, *, heredocs: bool = True) -> list[tuple[str, str]]:
+    """The command's scratch paths in order, each ``("read", path)`` or
+    ``("write", path)``. ``heredocs`` is False for a Python program, which has
+    none, so a ``<<`` in it is never taken for one."""
+    expanded = _expand(command)
+    text = _blank_heredocs(expanded) if heredocs else expanded
     py_writes = {m.start("path") for regex in _PY_WRITE_RES for m in regex.finditer(text)}
     events: list[tuple[str, str]] = []
     spans: list[tuple[int, int]] = []
@@ -306,7 +320,7 @@ def _events(entry: dict[str, Any]) -> list[tuple[str, str]] | None:
     name = entry.get("name")
     if name in _CODE_TOOLS or name in BASH_TOOLS:
         command = _shell_command(entry)
-        return _shell_events(command) if command else []
+        return _shell_events(command, heredocs=name != _EXECUTE_CODE_TOOL) if command else []
     if name in READ_TOOLS:
         return [("read", p) for p in _arg_paths(entry)]
     if name in WRITE_TOOLS:
