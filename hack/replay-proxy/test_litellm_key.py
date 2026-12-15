@@ -302,6 +302,10 @@ class ImageTest(unittest.TestCase):
              "ghcr.io/berriai/litellm:nightly-2026-12-15" + digest),
             ("registry:5000/litellm:v1" + digest, "registry:5000/litellm:v1" + digest),
             ("ghcr.io/berriai/litellm:stable" + digest, "ghcr.io/berriai/litellm:stable" + digest),
+            # Pre-release tags keep the digest too.
+            ("ghcr.io/berriai/litellm:v1.108.18-nightly" + digest, "ghcr.io/berriai/litellm:v1.108.18-nightly" + digest),
+            ("ghcr.io/berriai/litellm:v1.108.18.rc.1" + digest, "ghcr.io/berriai/litellm:v1.108.18.rc.1" + digest),
+            ("ghcr.io/berriai/litellm:v1.108.18-dev" + digest, "ghcr.io/berriai/litellm:v1.108.18-dev" + digest),
             ("ghcr.io/berriai/litellm" + digest, "ghcr.io/berriai/litellm" + digest),
             ("registry:5000/litellm" + digest, "registry:5000/litellm" + digest),
             ("ghcr.io/berriai/litellm:v1@sha256:short", "ghcr.io/berriai/litellm:v1@sha256:short"),

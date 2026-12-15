@@ -66,11 +66,12 @@ IMAGE_DIGEST_SEPARATOR = "@"
 IMAGE_DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
 IMAGE_PATH_SEPARATOR = "/"
 IMAGE_TAG_SEPARATOR = ":"
-# A tag the digest may be dropped for: one that starts as a release version
-# (`1.2`, `v1.108.18`, `v1.108.18-stable`), assumed never to move. Any other tag
-# keeps the digest in the key, those that move by design (`latest`, `main`,
-# `main-*`, `nightly*`) among them, since none starts with a version.
-RELEASE_TAG_RE = re.compile(r"v?\d+\.\d+")
+# A tag the digest may be dropped for: a whole release version, optionally
+# `-stable` (`1.2`, `v1.108.18`, `v1.108.18-stable`), assumed never to move.
+# Any other tag keeps the digest in the key: those that move by design
+# (`latest`, `main`, `main-*`, `nightly*`) and pre-releases (`-nightly`, `.rc.N`,
+# `-dev`) among them.
+RELEASE_TAG_RE = re.compile(r"v?\d+\.\d+(?:\.\d+)?(?:-stable)?")
 
 CONFIG_FILE = "config.yaml"
 REDACTION_HOOK_FILE = "litellm_redaction_callback.py"
@@ -228,7 +229,7 @@ def image_without_digest(image: str) -> str:
     repository, colon, tag = last.partition(IMAGE_TAG_SEPARATOR)
     if not colon or not tag or not repository:
         return image
-    if not RELEASE_TAG_RE.match(tag):
+    if not RELEASE_TAG_RE.fullmatch(tag):
         return image
     return name
 

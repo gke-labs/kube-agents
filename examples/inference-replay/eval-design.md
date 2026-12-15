@@ -714,10 +714,10 @@ the `litellm-config` ConfigMap itself (`hack/replay-proxy/litellm_key.py`) and k
   `redaction.yaml` through the redaction component while the hook is on and by their bytes
   otherwise, and the trace logger's rule file by its bytes. A test fails if a keyed hook's source
   ever names them;
-- the image without its digest when its tag names a release (`v?<major>.<minor>…`). The version tag
+- the image without its digest when its tag is a whole release version (`v?<major>.<minor>[.<patch>]`, optionally `-stable`). The version tag
   stays in, since a LiteLLM release can translate a request to Gemini differently, and release tags
   are assumed never to move. A reference with no tag, a tag that moves by design (`latest`, `main`,
-  `main-*`, `nightly*`) or any other tag keeps its digest, and with no image at all the key falls
+  `main-*`, `nightly*`), a pre-release (`-nightly`, `.rc.N`, `-dev`) or any other tag keeps its digest, and with no image at all the key falls
   back to the full one;
 - redaction. While the redaction hook is off the key says `none`. While it is on, every request keys
   on a hash of the hook, `redactor.py`, `redaction.yaml` and the hook's place among the callbacks,
