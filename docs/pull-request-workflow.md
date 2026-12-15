@@ -932,8 +932,8 @@ Every workflow behind one of those checks, bar `Smoke gate` and `Merge labels`, 
 pull request whose base is a `release/` branch, and `tests/test_merge_group_triggers.py` fails if one is filtered back to `main`.
 A backport pull request branches from `upstream/release/<X.Y>` and targets it; the release runbook
 in `scripts/release/README.md` ("Patch releases from a release line") is what happens after it
-merges. A `release/` branch requires the same contexts bar `Smoke gate`, `Merge labels`,
-`Security invariants` (required on `main` only) and `Run k8s-api-proxy Tests` (no line carries it yet; see `scripts/release/README.md`), also
+merges. A `release/` branch requires the same contexts bar `Smoke gate`, `Merge labels` and
+`Run k8s-api-proxy Tests` (no line carries it yet; see `scripts/release/README.md`), also
 through a ruleset; its branch protection rule has no `required_status_checks` at all. No queue
 runs on a `release/` branch and Tide no longer merges in this repository, so nothing merges a
 backport yet. How one merges is still open, and `scripts/release/README.md` still describes Tide. Read a line's
