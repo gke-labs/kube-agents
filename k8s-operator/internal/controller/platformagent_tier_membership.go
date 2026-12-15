@@ -19,7 +19,20 @@ import (
 const (
 	gchatMemberBackend = "gchat"
 	entraMemberBackend = "a2a-entra"
+	// consoleMemberBackend names a person the gateway verified by the
+	// console's login token (#9346).
+	consoleMemberBackend = "console"
 )
+
+// consoleMemberIssuer is the issuer a console member's subject is under:
+// the console login check's, the one issuer the gateway accepts tokens from,
+// or "" when the PlatformAgent sets no console login check.
+func consoleMemberIssuer(agent *agentv1alpha1.PlatformAgent) string {
+	if agent.Spec.Integration == nil || agent.Spec.Integration.Console == nil || agent.Spec.Integration.Console.IdentityToken == nil {
+		return ""
+	}
+	return agent.Spec.Integration.Console.IdentityToken.Issuer
+}
 
 // ValidateTierMembership checks spec.tiers.membership at admission (#3659):
 //   - a member's tier mustn't be unattended, the built-in or a Tier of that

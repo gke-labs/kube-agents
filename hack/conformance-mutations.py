@@ -7262,6 +7262,31 @@ Mutation(
         "transcript",
     ),
     Mutation(
+        "A3-console-person-before-the-check",
+        "a2a/gateway/console.go",
+        ("\t\tsubject, err := a.identity.Verify(ctx, f.Token)\n",
+         "\t\tsubject, err := a.identity.Verify(ctx, f.Token)\n\t\tmsg.ConsolePerson = consolePersonID(a.identity.Issuer(), subject)\n"),
+        "test_A3_a_console_person_is_named_only_after_the_gateway_verifies_the_token",
+        "name the person as soon as the token is read, since a refused one returns "
+        "anyway -- until a code path between the two uses the unverified subject",
+    ),
+    Mutation(
+        "A3-console-member-keyed-without-a-check",
+        "a2a/gateway/tier_membership.go",
+        ("\t\t\tif consoleIssuer == \"\" {\n\t\t\t\tcontinue\n\t\t\t}\n", ""),
+        "test_A3_a_console_member_is_keyed_under_the_login_checks_issuer_or_not_at_all",
+        "key console members with no login check, since no turn verifies anyway "
+        "-- the key then names an issuer-less person a later check could match",
+    ),
+    Mutation(
+        "A3-console-member-keyed-on-sub-alone",
+        "a2a/gateway/tier_membership.go",
+        ("id = consolePersonPrefix + consolePersonID(consoleIssuer, strings.TrimSpace(id))", "id = consolePersonPrefix + strings.TrimSpace(id)"),
+        "test_A3_a_console_member_is_keyed_under_the_login_checks_issuer_or_not_at_all",
+        "key a console member by subject alone, since one issuer is configured "
+        "-- the same subject from another issuer is then the same person",
+    ),
+    Mutation(
         "A3-console-alerts-before-the-token-check",
         "a2a/gateway/console_read.go",
         ("\tsubject, err := identity.Verify(ctx, ask.Token)\n",

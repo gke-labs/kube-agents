@@ -335,6 +335,11 @@ type jwsHeader struct {
 
 // Verify checks a token, with or without a leading "Bearer ", and returns its
 // subject. Every failure is an ErrRefused or an ErrUnchecked.
+// Issuer is the one issuer this verifier accepts tokens from. A token's
+// subject is unique only within its issuer, so a caller that keys a person
+// on the subject keys them on this pair.
+func (v *Verifier) Issuer() string { return v.cfg.Issuer }
+
 func (v *Verifier) Verify(ctx context.Context, value string) (string, error) {
 	token := strings.TrimSpace(value)
 	if len(token) >= len(bearerScheme) && strings.EqualFold(token[:len(bearerScheme)], bearerScheme) {

@@ -18,6 +18,17 @@ import (
 // The rig verifies two senders, 1001 and 1002.
 func startTierRig(t *testing.T, oncall ...string) *rig {
 	t.Helper()
+	var members []TierMember
+	for _, u := range oncall {
+		members = append(members, TierMember{Backend: discordBackend, User: u, Tier: "oncall"})
+	}
+	return startTierRigWith(t, members)
+}
+
+// startTierRigWith is startTierRig with its membership given whole, and
+// optionally a console login check.
+func startTierRigWith(t *testing.T, members []TierMember, console ...*ConsoleIdentityConfig) *rig {
+	t.Helper()
 	t.Cleanup(func() { capability.LoadTiers(nil) })
 	capability.LoadTiers([]capability.TierDefinition{{Name: "oncall", Mode: capability.TierModeInteractive}})
 	scope := filepath.Join(t.TempDir(), "scope.json")
@@ -28,8 +39,9 @@ func startTierRig(t *testing.T, oncall ...string) *rig {
 	r := startRigWithLogger(t, func(c *Config) {
 		c.ScopeFile = scope
 		c.Namespace = "kubeagents-system"
-		for _, u := range oncall {
-			c.TierMembership = append(c.TierMembership, TierMember{Backend: discordBackend, User: u, Tier: "oncall"})
+		c.TierMembership = append(c.TierMembership, members...)
+		if len(console) > 0 {
+			c.ConsoleIdentity = console[0]
 		}
 	}, slog.New(slog.NewTextHandler(io.MultiWriter(os.Stderr, logs), nil)))
 	r.logs = logs
@@ -138,5 +150,29 @@ func TestAMixedTierThreadIsRefused(t *testing.T) {
 	waitFor(t, "the notice", postedContaining(r, fmt.Sprintf(noticeProfileTiersDiffer, "oncall, read")))
 	if got := streamEnvelopes(t, r.url, lib.SubmitSubjectPrefix+"cluster.>"); len(got) != 0 {
 		t.Fatalf("a mixed-tier thread submitted %d tasks", len(got))
+	}
+}
+
+// #9346: a verified console person listed at a tier runs a profile task at
+// it; the same conversation's unverified frame, the shared console
+// principal, runs at read even with that entry configured.
+func TestAVerifiedConsolePersonsProfileTaskRunsAtTheirTier(t *testing.T) {
+	const iss = crIssuer
+	for _, tc := range []struct {
+		name, author, person, want string
+	}{
+		{"verified and listed", consolePersonPrefix + consolePersonID(iss, "alice"), consolePersonID(iss, "alice"), "oncall"},
+		{"verified, other issuer", consolePersonPrefix + consolePersonID("https://other.example.com", "alice"), consolePersonID("https://other.example.com", "alice"), "read"},
+		{"unverified", consoleAuthor, "", "read"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := startTierRigWith(t, []TierMember{{Backend: consoleBackend, User: "alice", Tier: "oncall"}}, newCRKeys(t).cfg)
+			turn := profileTurn("console:"+crTokenA, "cluster", targetParams("p1", "us-east1", "prod"))
+			turn.Backend, turn.Kind, turn.AuthorID, turn.ConsolePerson = consoleBackend, "dm", tc.author, tc.person
+			r.adapter.inbox <- turn
+			if got := submittedTier(t, r); got != tc.want {
+				t.Fatalf("submitted at %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

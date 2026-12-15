@@ -186,8 +186,8 @@ func teamBindingOf(b teamBindingDocument, ps *Pseudonymizer) (teamBinding, error
 	}
 	members := make([]TierMember, 0, len(b.Members))
 	for _, m := range b.Members {
-		if !slices.Contains(tierMemberBackends, m.Backend) {
-			return teamBinding{}, fmt.Errorf("%s: a member names backend %q; want one of %s", b.Name, m.Backend, strings.Join(tierMemberBackends, ", "))
+		if !slices.Contains(teamBindingBackends, m.Backend) {
+			return teamBinding{}, fmt.Errorf("%s: a member names backend %q; want one of %s", b.Name, m.Backend, strings.Join(teamBindingBackends, ", "))
 		}
 		if strings.TrimSpace(m.User) == "" {
 			return teamBinding{}, fmt.Errorf("%s: a member on %s has no user", b.Name, m.Backend)
@@ -205,7 +205,7 @@ func teamBindingOf(b teamBindingDocument, ps *Pseudonymizer) (teamBinding, error
 			return teamBinding{}, fmt.Errorf("%s: cluster %s has no namespaces or an empty one", b.Name, c.Name)
 		}
 	}
-	keyed := buildTierMembers(members, ps)
+	keyed := buildTierMembers(members, ps, "")
 	out := teamBinding{Name: b.Name, Clusters: b.Clusters, members: make(map[TaskRequester]bool, len(keyed))}
 	for requester := range keyed {
 		out.members[requester] = true

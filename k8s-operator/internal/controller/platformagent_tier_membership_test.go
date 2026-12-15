@@ -145,6 +145,30 @@ func TestTheMembershipRenderDropsARepeat(t *testing.T) {
 	}
 }
 
+// A console member renders as the login token's subject, which the gateway
+// keys under its login check's issuer (#9346), and only while that check is set:
+// with none, no console turn can be verified, so the entry is left out and
+// the rest of the list renders as before.
+func TestAConsoleMemberRendersUnderTheConsoleLoginsIssuer(t *testing.T) {
+	members := []agentv1alpha1.TierMember{
+		{Backend: "gchat", User: "alice@x.com", Tier: "oncall"},
+		{Backend: "console", User: "alice", Tier: "oncall"},
+	}
+	agent := withMembers(a2aTestAgent(), members...)
+	if env := a2aTierMembershipEnv(agent); len(env) != 1 || env[0].Value != "gchat:alice@x.com=oncall" {
+		t.Fatalf("with no console login check: env = %+v", env)
+	}
+	if env := a2aTierMembershipEnv(withMembers(a2aTestAgent(), members[1])); env != nil {
+		t.Fatalf("a console-only list with no console login check renders %+v; want nothing", env)
+	}
+	agent.Spec.Integration = &agentv1alpha1.PlatformAgentIntegrationSpec{Console: &agentv1alpha1.ConsoleIntegrationSpec{
+		IdentityToken: &agentv1alpha1.ConsoleIdentityTokenSpec{Issuer: "https://login.example.com", Audiences: []string{"kube-agents"}},
+	}}
+	if env := a2aTierMembershipEnv(agent); len(env) != 1 || env[0].Value != "gchat:alice@x.com=oncall,console:alice=oncall" {
+		t.Fatalf("with a console login check: env = %+v", env)
+	}
+}
+
 // The largest list the schema admits (MaxItems 200, user 128, tier 63, the
 // longest backend) renders well under the kernel's limit on one environment
 // string (MAX_ARG_STRLEN, 128 KiB): past it the gateway can't start.

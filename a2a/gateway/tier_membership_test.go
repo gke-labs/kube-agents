@@ -15,7 +15,7 @@ func TestParseTierMembership(t *testing.T) {
 	if err != nil || len(got) != 4 || got[0] != (TierMember{Backend: "gchat", User: "a@x.com", Tier: "oncall"}) || got[3].Backend != a2aEntraBackend {
 		t.Fatalf("parse = %+v, %v", got, err)
 	}
-	for _, bad := range []string{"gchat:u", "gchat=read", "teams:u=read", "console:x=read", "a2a:svc=read", "gchat:u=on.call", "gchat:u=read,gchat:u=oncall", "gchat:Alice=read,gchat:alice=oncall", "gchat:=read", "a2a-entra:1A2B3C4D-5E6F-4A7B-8C9D-0E1F2A3B4C5D=read,a2a-entra:1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d=oncall"} {
+	for _, bad := range []string{"gchat:u", "gchat=read", "teams:u=read", "console:alice bob=read", "console:alice=read,console:alice=oncall", "a2a:svc=read", "gchat:u=on.call", "gchat:u=read,gchat:u=oncall", "gchat:Alice=read,gchat:alice=oncall", "gchat:=read", "a2a-entra:1A2B3C4D-5E6F-4A7B-8C9D-0E1F2A3B4C5D=read,a2a-entra:1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d=oncall"} {
 		if _, err := parseTierMembership(bad); err == nil {
 			t.Errorf("parse(%q) accepted a bad list", bad)
 		}
@@ -34,7 +34,7 @@ func tierGateway(t *testing.T) (*Gateway, TaskRequester, TaskRequester, TaskRequ
 	capability.LoadTiers([]capability.TierDefinition{{Name: "oncall", Mode: capability.TierModeInteractive}, {Name: "nightly", Mode: capability.TierModeUnattended}})
 	ps := NewPseudonymizer([]byte("salt"))
 	members := []TierMember{{"gchat", "alice", "oncall"}, {"gchat", "carol", "nightly"}, {"gchat", "dave", "ghost"}}
-	g := &Gateway{cfg: &Config{AuthorityTier: capability.TierDeveloperTeam}, tierMembers: buildTierMembers(members, ps), log: slog.New(slog.DiscardHandler)}
+	g := &Gateway{cfg: &Config{AuthorityTier: capability.TierDeveloperTeam}, tierMembers: buildTierMembers(members, ps, ""), log: slog.New(slog.DiscardHandler)}
 	who := func(backend, id string) TaskRequester {
 		return TaskRequester{Backend: backend, Subject: requesterSubject(ps, backend, id)}
 	}
@@ -122,7 +122,7 @@ func TestTierForRefusesAnUnknownAuthorListWithMembership(t *testing.T) {
 // a2a-entra object id as the door's caller for it (a2aEntraCaller).
 func TestTierMembersAreKeyedAsTheirTurns(t *testing.T) {
 	ps := NewPseudonymizer([]byte("salt"))
-	got := buildTierMembers([]TierMember{{gchatBackend, "Alice@X.com", "oncall"}, {a2aGoogleBackend, "bob@x.com", "oncall"}, {a2aEntraBackend, entraTestObjectID, "oncall"}}, ps)
+	got := buildTierMembers([]TierMember{{gchatBackend, "Alice@X.com", "oncall"}, {a2aGoogleBackend, "bob@x.com", "oncall"}, {a2aEntraBackend, entraTestObjectID, "oncall"}}, ps, "")
 	for _, r := range []TaskRequester{
 		{Backend: gchatBackend, Subject: requesterSubject(ps, gchatBackend, "alice@x.com")},
 		{Backend: a2aGoogleBackend, Subject: requesterSubject(ps, a2aGoogleBackend, a2aGoogleCaller("bob@x.com"))},
@@ -130,6 +130,56 @@ func TestTierMembersAreKeyedAsTheirTurns(t *testing.T) {
 	} {
 		if got[r] != "oncall" {
 			t.Errorf("%s's turn doesn't find its member: %v", r.Backend, got)
+		}
+	}
+}
+
+// A console entry names a verified person by the login token's subject, and
+// is keyed as a verified console turn carries it: under the issuer of the
+// gateway's own login check (#9346). With no check, it's left out.
+func TestAConsoleMemberIsKeyedUnderTheLoginChecksIssuer(t *testing.T) {
+	got, err := parseTierMembership("console:alice=oncall")
+	if err != nil || len(got) != 1 || got[0] != (TierMember{Backend: consoleBackend, User: "alice", Tier: "oncall"}) {
+		t.Fatalf("parse = %+v, %v", got, err)
+	}
+	ps := NewPseudonymizer([]byte("salt"))
+	if keyed := buildTierMembers(got, ps, ""); len(keyed) != 0 {
+		t.Fatalf("with no login check, console members are keyed: %v", keyed)
+	}
+}
+
+// On the console, only a verified person an entry names gets a tier: the
+// same subject from another issuer is someone else, and the shared console
+// principal, an unverified frame's, is read whatever is listed. With no
+// console members at all, every console turn is read.
+func TestOnlyAListedVerifiedConsolePersonGetsATier(t *testing.T) {
+	ps := NewPseudonymizer([]byte("salt"))
+	person := func(issuer, sub string) TaskRequester {
+		return TaskRequester{Backend: consoleBackend, Subject: requesterSubject(ps, consoleBackend, consolePersonPrefix+consolePersonID(issuer, sub))}
+	}
+	shared := TaskRequester{Backend: consoleBackend, Subject: requesterSubject(ps, consoleBackend, consoleAuthor)}
+	const iss = "https://login.example.com"
+
+	none := &Gateway{tierMembers: buildTierMembers(nil, ps, iss)}
+	for _, r := range []TaskRequester{person(iss, "alice"), shared} {
+		if got := none.tierOf(r); got != capability.TierRead {
+			t.Errorf("with no console members, %+v is %s, want read", r, got)
+		}
+	}
+
+	g := &Gateway{tierMembers: buildTierMembers([]TierMember{{consoleBackend, "alice", "oncall"}}, ps, iss)}
+	for name, c := range map[string]struct {
+		r    TaskRequester
+		want capability.Tier
+	}{
+		"the listed person":              {person(iss, "alice"), "oncall"},
+		"an unlisted person":             {person(iss, "bob"), capability.TierRead},
+		"the same subject, other issuer": {person("https://other.example.com", "alice"), capability.TierRead},
+		"the shared console principal":   {shared, capability.TierRead},
+		"a chat person named alice":      {TaskRequester{Backend: gchatBackend, Subject: requesterSubject(ps, gchatBackend, "alice")}, capability.TierRead},
+	} {
+		if got := g.tierOf(c.r); got != c.want {
+			t.Errorf("%s: tier %s, want %s", name, got, c.want)
 		}
 	}
 }

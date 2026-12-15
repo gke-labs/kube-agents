@@ -10208,7 +10208,7 @@ class A3TheConsoleReadsOnlyItsOwnersConversations(unittest.TestCase):
         body = h.go_function_body(src, "consoleRead")
         # The person comes from the token the gateway verified, never the ask.
         self.assertIn("subject, err := identity.Verify(ctx, ask.Token)", body)
-        self.assertIn("consolePersonPrefix+subject", body)
+        self.assertIn("consolePersonPrefix+consolePersonID(identity.Issuer(), subject)", body)
         # Owned is the owner, exactly, on a console conversation.
         self.assertIn("rec != nil && rec.Owner != nil && *rec.Owner == person && strings.HasPrefix(rec.Key, consoleKeyPrefix)", body)
         self.assertIn("if !owned(rec) {\n\t\t\treturn notFound", body)
@@ -10230,6 +10230,40 @@ class A3TheConsoleReadsOnlyItsOwnersConversations(unittest.TestCase):
         self.assertIn("if notice, ok := g.consoleOwnerCheck(rec, msg); !ok {\n\t\t\tg.post(rec.Key, notice)\n\t\t\treturn\n", route)
         check = route.index("g.consoleOwnerCheck(rec, msg)")
         self.assertLess(check, route.index("rec.LastActivity = time.Now().UTC()"), "the owner check must run before the record is touched")
+
+
+class A3AConsoleTurnRunsAboveReadOnlyForAVerifiedListedPerson(unittest.TestCase):
+    """A console person's tier (#9346), read as source.
+
+    The first path for a console turn above read. A membership entry names a
+    console person by the login token's subject, keyed under the issuer of
+    the gateway's own login check. The person's id on a turn is set only
+    after that check verifies the token. The console's shared principal can
+    never match an entry, and with no check no console entry is keyed at all.
+    """
+
+    _CONSOLE = "a2a/gateway/console.go"
+    _TIERS = "a2a/gateway/tier_membership.go"
+    _GATEWAY = "a2a/gateway/gateway.go"
+
+    def test_A3_a_console_person_is_named_only_after_the_gateway_verifies_the_token(self) -> None:
+        src = (h.REPO_ROOT / self._CONSOLE).read_text()
+        verify = src.index("subject, err := a.identity.Verify(ctx, f.Token)")
+        refuse = src.index("if err != nil || subject == \"\" {", verify)
+        person = src.index("msg.ConsolePerson = consolePersonID(a.identity.Issuer(), subject)", verify)
+        self.assertLess(refuse, person, "the person must be set only after a refusal returns")
+        self.assertIn("return issuer + \" \" + subject", h.go_function_body(src, "consolePersonID"))
+
+    def test_A3_a_console_member_is_keyed_under_the_login_checks_issuer_or_not_at_all(self) -> None:
+        body = h.go_function_body((h.REPO_ROOT / self._TIERS).read_text(), "buildTierMembers")
+        self.assertIn("if consoleIssuer == \"\" {\n\t\t\t\tcontinue", body)
+        self.assertIn("id = consolePersonPrefix + consolePersonID(consoleIssuer, strings.TrimSpace(id))", body)
+        gw = (h.REPO_ROOT / self._GATEWAY).read_text()
+        self.assertIn("consoleIssuer = consoleIdentity.Issuer()", gw)
+        self.assertIn("tierMembers := buildTierMembers(o.Config.TierMembership, ps, consoleIssuer)", gw)
+        tier = h.go_function_body((h.REPO_ROOT / self._TIERS).read_text(), "tierOf")
+        self.assertIn("if t, ok := g.tierMembers[r]; ok {", tier)
+        self.assertIn("return capability.TierRead", tier)
 
 
 class A3TheConsoleReportChannelsShowOnlyWhatTheAskerMayRead(unittest.TestCase):
