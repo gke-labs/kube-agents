@@ -74,6 +74,11 @@ const (
 	// childResultsScrubbedName counts the child results the gateway's own
 	// scrub changed on their way to a parent (#9807), by path.
 	childResultsScrubbedName = "child_results_scrubbed_total"
+	// scrubPathChildResult and scrubPathWake are the scrub counter's path
+	// label: a profile parent's .in (publishChildResult) and a session
+	// parent's wake (wakeSession).
+	scrubPathChildResult = "child_result"
+	scrubPathWake        = "wake"
 	// messagesInboundName counts the chat messages the gateway accepted as
 	// turns, by platform: the next-mode half of status.usage's
 	// chatMessagesInboundTotal, which the chat_metrics plugin counts for the
@@ -276,6 +281,7 @@ var (
 	metricsRatings         = []string{FeedbackUp, FeedbackDown}
 	metricsAnswers         = []string{answerReply, answerCard}
 	metricsPostKinds       = []string{postKindAlert, postKindReport}
+	metricsScrubPaths      = []string{scrubPathChildResult, scrubPathWake}
 	// metricsRatedPlatforms are the backends that draw rating controls on
 	// the posts the agent makes on its own, each given a zero
 	// post_feedback_total series per rating and kind;
@@ -664,6 +670,9 @@ func NewMetrics() *Metrics {
 	m.registry.MustRegister(m.taskTerminals, m.gchatEventsReceived, m.gchatPulls, m.gchatAPIDuration, m.gchatRateLimited, m.teamsEventsReceived, m.teamsPulls, m.teamsAPIDuration, m.teamsRateLimited, m.teamsIngressLag, m.chatMessages, m.notifyMarksDropped, m.childResultsScrubbed, m.messagesInbound, m.answerFeedback, m.postFeedback, m.sessions, m.slackIngressLag, m.slackAPIDuration, m.slackFirstAckSecs, m.slackRateLimited, m.processStart, people, slackGauges, gate)
 	for _, outcome := range metricsChatOutcomes {
 		m.chatMessages.WithLabelValues(outcome)
+	}
+	for _, path := range metricsScrubPaths {
+		m.childResultsScrubbed.WithLabelValues(path)
 	}
 	for _, platform := range append(append([]string(nil), metricsPlatforms...), metricsLabelOther) {
 		m.messagesInbound.WithLabelValues(platform)

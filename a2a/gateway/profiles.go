@@ -1096,7 +1096,7 @@ func (g *Gateway) publishChildResult(ctx context.Context, rec *SessionRecord, pa
 	if scrubbed {
 		g.log.Warn("child result scrubbed at the gateway: the executor's own scrub let a credential shape through",
 			"child", child.ID, "profile", child.Addressee, "parent", parent.ID, "state", string(state))
-		g.metrics.childResultScrubbed("child_result")
+		g.metrics.childResultScrubbed(scrubPathChildResult)
 	}
 	if g.childResultFails != nil && g.childResultFails() {
 		return errors.New("publish: failed by the test hook")
@@ -1158,33 +1158,50 @@ func childResultTextWith(text string, scrub func(string) string) (string, bool) 
 }
 
 // wakeChildTexts is a child's result, reason and earlier turns' answers as a
-// session parent's wake carries them, and whether any changed: each scrubbed
+// session parent's wake carries them, and whether any the wake carries
+// changed: each scrubbed
 // as childResultTextWith scrubs a child's result, over lib.DelegateTextCap,
 // the most of it a wake can carry, plus childResultScrubMargin. A piece the
 // window cut loses the window's last childResultScrubMargin bytes and ends in
 // wakeTruncatedNote; fenceWakeBody cuts the rest to the wake's own budget.
-func wakeChildTexts(result, reason string, turns []string) (string, string, []string, bool) {
-	scrubbed := false
-	piece := func(text string) string {
+func wakeChildTexts(state lib.TaskState, result, reason string, turns []string) (string, string, []string, bool) {
+	piece := func(text string) (string, bool) {
 		window := truncateBytes(text, lib.DelegateTextCap+childResultScrubMargin)
 		out := answerscrub.ScrubInline(window)
-		if out != window {
-			scrubbed = true
-		}
+		changed := out != window
 		if len(window) < len(text) {
 			out = truncateBytes(out, max(0, len(out)-childResultScrubMargin)) + wakeTruncatedNote
 		}
-		return out
+		return out, changed
 	}
-	result, reason = piece(result), piece(reason)
+	// Both are scrubbed, but only the one wakeText carries counts: the
+	// other never reaches the parent, so a change to it is no signal.
+	result, resultChanged := piece(result)
+	reason, reasonChanged := piece(reason)
+	scrubbed := resultChanged
+	if wakeCarriesReason(state) {
+		scrubbed = reasonChanged
+	}
 	if len(turns) > 0 {
 		out := make([]string, len(turns))
 		for i, t := range turns {
-			out[i] = piece(t)
+			var changed bool
+			out[i], changed = piece(t)
+			scrubbed = scrubbed || changed
 		}
 		turns = out
 	}
 	return result, reason, turns, scrubbed
+}
+
+// wakeCarriesReason is whether a wake for a child that ended in state
+// carries the child's reason rather than its result, as wakeText chooses.
+func wakeCarriesReason(state lib.TaskState) bool {
+	switch state {
+	case lib.StateFailed, lib.StateCanceled, lib.StateRejected:
+		return true
+	}
+	return false
 }
 
 // truncateBytes cuts s to at most n bytes without splitting a UTF-8 rune.

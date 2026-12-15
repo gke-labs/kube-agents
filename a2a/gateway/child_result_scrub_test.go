@@ -207,11 +207,11 @@ func TestAWakePieceTheWindowCutEndsInTheTruncatedNote(t *testing.T) {
 	for b.Len() < lib.DelegateTextCap+childResultScrubMargin+4096 {
 		b.WriteString("pod restarted\n")
 	}
-	result, _, _, scrubbed := wakeChildTexts(b.String(), "", nil)
+	result, _, _, scrubbed := wakeChildTexts(lib.StateCompleted, b.String(), "", nil)
 	if !scrubbed || !strings.HasSuffix(result, wakeTruncatedNote) || strings.Contains(result, "eyJhbGci") {
 		t.Fatalf("len %d, scrubbed %v, note %v", len(result), scrubbed, strings.HasSuffix(result, wakeTruncatedNote))
 	}
-	if plain, _, _, s := wakeChildTexts("fleet is green", "", []string{"first answer"}); s || plain != "fleet is green" {
+	if plain, _, _, s := wakeChildTexts(lib.StateCompleted, "fleet is green", "", []string{"first answer"}); s || plain != "fleet is green" {
 		t.Fatalf("plain = %q (scrubbed %v)", plain, s)
 	}
 }
@@ -241,6 +241,59 @@ func TestTheGatewaysScrubIsIdempotent(t *testing.T) {
 		once := answerscrub.ScrubInline(text)
 		if twice := answerscrub.ScrubInline(once); twice != once {
 			t.Errorf("%s: a second pass changed the text:\n once %q\ntwice %q", id, once, twice)
+		}
+	}
+}
+
+// TestTheScrubCounterStartsAtZeroOnEveryPath: a rate() over a path that has
+// never scrubbed reads 0, not no data, as the spec promises every counter.
+func TestTheScrubCounterStartsAtZeroOnEveryPath(t *testing.T) {
+	m := NewMetrics()
+	if n := seriesCount(t, m, "kubeagents_a2a_gateway_"+childResultsScrubbedName); n != len(metricsScrubPaths) {
+		t.Fatalf("series at start: got %d, want one per path (%d)", n, len(metricsScrubPaths))
+	}
+}
+
+// TestAWakeCountsOnlyTheFieldItCarries: the wake carries the result for a
+// completed child and the reason for one that failed, was canceled or was
+// rejected; a credential shape in the other field is scrubbed but not counted,
+// since the parent never reads it.
+func TestAWakeCountsOnlyTheFieldItCarries(t *testing.T) {
+	planted := "see " + childTestToken
+	for _, tc := range []struct {
+		state          lib.TaskState
+		result, reason string
+		want           bool
+	}{
+		{lib.StateCompleted, "fleet is green", planted, false},
+		{lib.StateCompleted, planted, "done", true},
+		{lib.StateFailed, planted, "it broke", false},
+		{lib.StateFailed, "partial", planted, true},
+		{lib.StateCanceled, planted, "stopped", false},
+		{lib.StateRejected, "x", planted, true},
+	} {
+		result, reason, _, scrubbed := wakeChildTexts(tc.state, tc.result, tc.reason, nil)
+		if scrubbed != tc.want {
+			t.Errorf("%s: scrubbed = %v, want %v", tc.state, scrubbed, tc.want)
+		}
+		if strings.Contains(result+reason, childTestToken) {
+			t.Errorf("%s: a field kept the token", tc.state)
+		}
+	}
+}
+
+// TestWakeCarriesReasonAgreesWithWakeText: the field the scrub counts is the
+// one wakeText puts in the wake, for every state a wake can carry.
+func TestWakeCarriesReasonAgreesWithWakeText(t *testing.T) {
+	for _, state := range []lib.TaskState{lib.StateCompleted, lib.StateFailed, lib.StateCanceled, lib.StateRejected, lib.StateInputRequired} {
+		text := wakeText(state, "child-1", "", nil, "RESULTMARK", "REASONMARK", wakeAudience(0), false, false)
+		carriesReason := strings.Contains(text, "REASONMARK") && !strings.Contains(text, "RESULTMARK")
+		carriesResult := strings.Contains(text, "RESULTMARK") && !strings.Contains(text, "REASONMARK")
+		if carriesReason == carriesResult {
+			t.Fatalf("%s: wake carries neither or both: %q", state, text)
+		}
+		if got := wakeCarriesReason(state); got != carriesReason {
+			t.Errorf("%s: wakeCarriesReason = %v, wakeText carries the reason = %v", state, got, carriesReason)
 		}
 	}
 }
