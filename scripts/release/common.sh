@@ -2404,11 +2404,13 @@ verify_release_image_digests() {
 }
 
 # Validates if a release tag commit is either directly the candidate commit
-# or a single-parent stamped child commit derived from the candidate.
+# or a single-parent stamped child commit derived from the candidate, in
+# repo_dir (the working directory when not given).
 is_valid_stamped_or_direct_release_commit() {
   local candidate_sha="${1:-}"
   local tag_commit="${2:-}"
   local version="${3:-}"
+  local repo_dir="${4:-.}"
 
   if [ -z "${candidate_sha}" ] || [ -z "${tag_commit}" ] || [ -z "${version}" ]; then
     echo "❌ ERROR: candidate_sha, tag_commit, and version are all required for is_valid_stamped_or_direct_release_commit." >&2
@@ -2422,13 +2424,13 @@ is_valid_stamped_or_direct_release_commit() {
 
   # Case 2: Direct single-parent stamped child
   local parent_sha
-  if ! parent_sha="$(git rev-parse --verify "${tag_commit}^1" 2>/dev/null)"; then
+  if ! parent_sha="$(git -C "${repo_dir}" rev-parse --verify "${tag_commit}^1" 2>/dev/null)"; then
     echo "⚠️ Tag commit ${tag_commit:0:7} has no resolvable parent commit in repository." >&2
     return 1
   fi
 
   # Reject merge commits (must have no second parent)
-  if git rev-parse --verify "${tag_commit}^2" >/dev/null 2>&1; then
+  if git -C "${repo_dir}" rev-parse --verify "${tag_commit}^2" >/dev/null 2>&1; then
     echo "⚠️ Tag commit ${tag_commit:0:7} is a merge commit; expected single-parent stamped release commit." >&2
     return 1
   fi
@@ -2439,7 +2441,7 @@ is_valid_stamped_or_direct_release_commit() {
   fi
 
   local commit_subject
-  commit_subject="$(git log -1 --format=%s "${tag_commit}" 2>/dev/null || echo "")"
+  commit_subject="$(git -C "${repo_dir}" log -1 --format=%s "${tag_commit}" 2>/dev/null || echo "")"
   local expected_subject="${RELEASE_STAMP_SUBJECT_PREFIX} ${version}"
   if [ "${commit_subject}" != "${expected_subject}" ]; then
     echo "⚠️ Tag commit ${tag_commit:0:7} subject '${commit_subject}' does not match expected stamped subject '${expected_subject}'." >&2
@@ -2463,13 +2465,13 @@ create_stamped_release_commit() {
   # Idempotency check: if release tag already exists and is a valid release commit for target_sha, reuse it
   local existing_tag_sha
   if existing_tag_sha="$(git -C "${repo_dir}" rev-parse --verify "refs/tags/${version}^{commit}" 2>/dev/null)"; then
-    if is_valid_stamped_or_direct_release_commit "${target_sha}" "${existing_tag_sha}" "${version}"; then
+    if is_valid_stamped_or_direct_release_commit "${target_sha}" "${existing_tag_sha}" "${version}" "${repo_dir}"; then
       # A tag cut without the digest file (before the stamp recorded them, or
       # placed on the candidate directly) would be promoted and then fail the
       # verify step on every re-run. Stop here, before anything is pushed.
       local digests_reason
       if [ "${RELEASE_STAMP_IMAGE_DIGESTS:-}" = "true" ] && ! digests_reason="$(release_digests_at "${existing_tag_sha}" "${version}" "${repo_dir}" 2>&1 >/dev/null)"; then
-        echo "❌ ERROR: Release tag '${version}' is a stale tag: ${digests_reason}. Its profile images would ship unpinned and fail the digest verify step on every re-run. Release the next version instead: deleting the tag does not move the release line it was pushed with, and any Go module tag pushed for it is permanent." >&2
+        echo "❌ ERROR: Release tag '${version}' is a stale tag: ${digests_reason}. Its profile images would ship unpinned and fail the digest verify step on every re-run. Release the next version from a new commit on its line instead: the eligibility check refuses this candidate under any other version, since it is already published as ${version}; deleting the tag does not move the release line it was pushed with; and any Go module tag pushed for it is permanent." >&2
         return 1
       fi
       echo "ℹ️ Release tag '${version}' already exists on valid release commit ${existing_tag_sha:0:7}. Reusing existing release commit." >&2
@@ -2505,7 +2507,13 @@ create_stamped_release_commit() {
   orig_ref="$(git -C "${repo_dir}" symbolic-ref --short -q HEAD 2>/dev/null || git -C "${repo_dir}" rev-parse HEAD 2>/dev/null || echo "")"
   if [ -n "${orig_ref}" ]; then
     # shellcheck disable=SC2064,SC2154 # expand now on purpose; f is the trap's own loop variable
-    trap "for f in \"\${candidate_files[@]}\"; do git -C '${repo_dir}' checkout -- \"\$f\" >/dev/null 2>&1 || true; done; git -C '${repo_dir}' checkout '${orig_ref}' >/dev/null 2>&1 || true" RETURN
+    # Each file goes back to HEAD's tree, index and working copy both, so a
+    # stamp staged before a failed commit can't ride back onto orig_ref. A file
+    # HEAD's tree lacks (the digest file, new to every stamp) is unstaged and
+    # removed: the dirty check above refused to start over any of these files,
+    # so one HEAD lacks is this run's. On success HEAD is the release commit,
+    # and this changes nothing.
+    trap "for f in \"\${candidate_files[@]}\"; do if git -C '${repo_dir}' cat-file -e HEAD:\"\$f\" 2>/dev/null; then git -C '${repo_dir}' checkout HEAD -- \"\$f\" >/dev/null 2>&1 || true; else git -C '${repo_dir}' rm -q --cached --ignore-unmatch -- \"\$f\" >/dev/null 2>&1 || true; rm -f -- '${repo_dir}'/\"\$f\"; fi; done; git -C '${repo_dir}' checkout '${orig_ref}' >/dev/null 2>&1 || true" RETURN
   fi
 
   # 1. Checkout detached HEAD at candidate commit
@@ -2536,8 +2544,17 @@ create_stamped_release_commit() {
   if [ ${#modified_files[@]} -gt 0 ]; then
     echo "📝 Stamping release version '${version}' in release tag commit..." >&2
     setup_git_bot_user
-    git -C "${repo_dir}" add "${modified_files[@]}"
-    git -C "${repo_dir}" commit -m "${RELEASE_STAMP_SUBJECT_PREFIX} ${version}" >/dev/null
+    # Checked, not left to errexit: the tagger calls this in a command
+    # substitution, where errexit is off, so a failed commit would otherwise
+    # hand back the unstamped candidate to be tagged.
+    if ! git -C "${repo_dir}" add "${modified_files[@]}"; then
+      echo "❌ ERROR: Failed to stage the stamped release files." >&2
+      return 1
+    fi
+    if ! git -C "${repo_dir}" commit -m "${RELEASE_STAMP_SUBJECT_PREFIX} ${version}" >/dev/null; then
+      echo "❌ ERROR: Failed to commit the stamped release files." >&2
+      return 1
+    fi
     git -C "${repo_dir}" rev-parse HEAD
   else
     echo "${target_sha}"

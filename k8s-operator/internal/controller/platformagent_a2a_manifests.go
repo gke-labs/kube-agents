@@ -8769,11 +8769,16 @@ func (r *PlatformAgentReconciler) reconcileA2ANetworkFences(ctx context.Context,
 	// be a window in which deleting the fence sticks. Keyed on the
 	// dispatcher's Deployment, read from the cache (an Owns() kind); on the
 	// first render it is absent here and reconcileA2ADispatcherHolding writes
-	// the fence ahead of the Deployment, only when this pass did not.
-	if err := r.Get(ctx, types.NamespacedName{Name: a2aDispatcherName(agent), Namespace: agent.Namespace}, &appsv1.Deployment{}); err == nil {
+	// the fence ahead of the Deployment, only when this pass did not. Only a
+	// dispatcher this agent controls, as for the gateway: fencing a Deployment
+	// of this name another agent controls would confine its pods with this
+	// one's dispatcher policy.
+	dispatcherDep := &appsv1.Deployment{}
+	switch err := r.Get(ctx, types.NamespacedName{Name: a2aDispatcherName(agent), Namespace: agent.Namespace}, dispatcherDep); {
+	case err == nil && metav1.IsControlledBy(dispatcherDep, agent):
 		fences = append(fences, buildA2ADispatcherNetworkPolicy(agent))
 		dispatcherFenced = true
-	} else if !errors.IsNotFound(err) {
+	case err != nil && !errors.IsNotFound(err):
 		return false, false, false, err
 	}
 	for _, np := range fences {
