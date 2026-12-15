@@ -3644,7 +3644,8 @@ def unattended_write_forge_refusal(forge: Any) -> str | None:
     (``providers.AVAILABLE``), the list that the registry holds a configured
     provider to. So the class of ``forge`` must be one of them, exactly: a
     stub for a host that the install has no credential for, a stand-in, a
-    subclass and no forge at all are refused. The rule is necessary because a
+    subclass and no forge at all are refused. The class is compared by
+    identity. The rule is necessary because a
     stub has the base class's answer to the next one. It comes first so that
     an object with no such attribute gets a refusal and not an AttributeError.
 
@@ -3662,7 +3663,7 @@ def unattended_write_forge_refusal(forge: Any) -> str | None:
     change that makes the gate read the permit asks this for the forge of the
     repository that the write names.
     """
-    if type(forge) not in providers.AVAILABLE:
+    if not any(type(forge) is cls for cls in providers.AVAILABLE):
         return UNATTENDED_WRITE_UNKNOWN_FORGE_REFUSAL
     if forge.text_sets_labels is not False:
         return UNATTENDED_WRITE_LABEL_TEXT_REFUSAL
@@ -3797,6 +3798,57 @@ def unattended_write_pinned_base_refusal(target: Any, pinned_base: Any) -> str |
         return UNATTENDED_WRITE_TARGET_NOT_BASE_REFUSAL
     if named != pinned_base:
         return UNATTENDED_WRITE_TARGET_NOT_BASE_REFUSAL
+    return None
+
+
+FINDINGS_QUEUE_WRITE_NO_STREAM_REFUSAL = (
+    "the broker reads no one stream from this credential's trigger, "
+    "so it cannot tell that a write to the findings queue is no canary's"
+)
+FINDINGS_QUEUE_WRITE_CANARY_REFUSAL = (
+    f"a stream whose name ends in {UNATTENDED_WRITE_CANARY_SUFFIX} is a canary's, "
+    "and a canary writes nothing to the findings queue"
+)
+
+
+def findings_queue_write_canary_refusal(trigger: Any) -> str | None:
+    """Why ``trigger`` may not write the findings queue under the suffix rule, or None.
+
+    docs/designs/platform-as-profile-state-homes.md, "What holds a shadow
+    run": the stream of a canary row is the row's own name, which ends in
+    ``-canary``, and the broker refuses each queue write of such a stream,
+    whatever the table says. So this reads the trigger of the verified task
+    credential and nothing else: no table of streams. A stream is the
+    schedule's own name, so it is the part of the trigger's name after
+    ``schedule/``, and a stream that ends in the suffix refuses. A trigger
+    from which this reads no one stream is refused too, as
+    ``unattended_write_canary_refusal`` refuses it and for its reason. This is
+    a second copy of that function's read of the trigger; a test holds the two
+    to one class of answer.
+
+    None is no admit. It says only that the suffix rule does not refuse. The
+    rest of "Who may write" in that design stays with the write route, and
+    this reads none of it: the allowlist of profiles; the trigger's origin
+    ``builtin``; a bound stream that is not empty, as for a report write (this
+    passes a trigger that binds none); and a row for the stream in the table
+    of streams that names the verb.
+
+    Nothing calls this yet. The broker has no route to the findings queue; the
+    change that adds the write route asks this ahead of the table of streams.
+    """
+    name = getattr(trigger, "name", None)
+    bound = getattr(trigger, "stream", "")
+    source, _, stream = name.partition("/") if isinstance(name, str) else ("", "", "")
+    if (
+        source != REPORT_TRIGGER_SCHEDULE_SOURCE
+        or not re.fullmatch(_REPORT_AUDIT_ID, stream)
+        or len(stream) > UNATTENDED_WRITE_SCHEDULE_NAME_MAX
+        or not isinstance(bound, str)
+        or (bound and bound != stream)
+    ):
+        return FINDINGS_QUEUE_WRITE_NO_STREAM_REFUSAL
+    if stream.endswith(UNATTENDED_WRITE_CANARY_SUFFIX):
+        return FINDINGS_QUEUE_WRITE_CANARY_REFUSAL
     return None
 
 
@@ -5792,6 +5844,30 @@ def _repository_key(repository: str, forge: providers.Forge | None) -> str:
     # The path and host compare case-insensitively; the provider does not,
     # because `gitops_workspace` keeps an entry's `type` exactly as written.
     return f"{forge.name}:" + f"{forge.hosts[0]}/{repository}".lower()
+
+
+# gitops_workspace's list keys, named here for `minter_repository_name`'s callers
+# without importing that module at load.
+MANAGED_REPOS_LIST = "managed_repos"
+CONTEXT_REPOS_LIST = "context_repos"
+PROJECT_REPOS_LIST = "project_repos"
+
+
+def minter_repository_name(repository: str, forge: providers.Forge, lists: tuple[str, ...]) -> str:
+    """`repository` named as its entry in `lists` registers it, for a mint helper's argument.
+
+    The GitHub minter reads its policy at `/etc/minty/<org>/<repo>.yaml`. The
+    operator writes the `<repo>.yaml` key from the entry, and `<org>` is the
+    organization the minter is bound to, so every mint names the repository as
+    registered, with its owner as bound (`gitops_workspace.registered_github_names`).
+    A repository no GitHub entry of those lists names is returned as it came:
+    another forge's, which names nothing to the minter.
+    """
+    import gitops_workspace
+
+    return gitops_workspace.registered_github_names(*lists).get(
+        _repository_key(repository, forge), repository
+    )
 
 
 def repository_is_managed(repository: str, forge: providers.Forge | None = None) -> bool:
@@ -17133,7 +17209,11 @@ class CommandExecutor:
                     ) from exc
             try:
                 result = self._run_forge_helper(
-                    provider, helper, [repository], "credential refresh", log_success=True
+                    provider,
+                    helper,
+                    [minter_repository_name(repository, _provider_forge(provider), (MANAGED_REPOS_LIST,))],
+                    "credential refresh",
+                    log_success=True,
                 )
             except Exception as e:
                 # The helper may have replaced the slot before it failed; a
@@ -17239,7 +17319,10 @@ class CommandExecutor:
         # A vcs `snapshot`'s reservation covers the helper, as it covers the
         # write mint; an uncovered caller takes a transient one (`_execute`).
         result = self._run_forge_helper(
-            provider, helper, [FORGE_READ_ONLY_FLAG, repository], "read-only credential mint"
+            provider,
+            helper,
+            [FORGE_READ_ONLY_FLAG, minter_repository_name(repository, _provider_forge(provider), (CONTEXT_REPOS_LIST, PROJECT_REPOS_LIST))],
+            "read-only credential mint",
         )
         token = result.stdout.strip()
         if not token:
@@ -17288,7 +17371,10 @@ class CommandExecutor:
             # can afford.
             with self.reserve_child_memory():
                 result = self._run_forge_helper(
-                    provider, helper, [FORGE_SWEEP_FLAG, repository], "sweep credential mint"
+                    provider,
+                    helper,
+                    [FORGE_SWEEP_FLAG, minter_repository_name(repository, forge, (MANAGED_REPOS_LIST,))],
+                    "sweep credential mint",
                 )
             token = result.stdout.strip()
             if not token:
@@ -17339,7 +17425,7 @@ class CommandExecutor:
             token = cached()
             if token:
                 return token
-            arguments = [FORGE_WRITE_MINT_FLAG, FORGE_HOST_FLAG, host, repository]
+            arguments = [FORGE_WRITE_MINT_FLAG, FORGE_HOST_FLAG, host, minter_repository_name(repository, forge, (MANAGED_REPOS_LIST,))]
             # A vcs verb's reservation covers the helper, as it covers a
             # refresh; an uncovered caller takes a transient one (`_execute`).
             try:

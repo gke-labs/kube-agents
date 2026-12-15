@@ -384,6 +384,7 @@ class ChecksumTest(unittest.TestCase):
             f"config.yaml {K.sha256_hex(CONFIG[:-1].encode())}\n"
             f"litellm_thinking_replay_callback.py {digest['litellm_thinking_replay_callback.py']}\n"
             f"litellm_cache_control_strip_callback.py {digest['litellm_cache_control_strip_callback.py']}\n"
+            f"litellm_call_log_callback.py {empty}\n"
             f"litellm_caller_auth.py {digest['litellm_caller_auth.py']}\n"
             f"redaction.yaml {K.sha256_hex(REDACTION_CONFIG[:-1].encode())}\n"
             f"trace-redaction.yaml {empty}\n"

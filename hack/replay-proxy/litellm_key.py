@@ -89,7 +89,7 @@ NEUTRAL_FILE_SHA256 = {
     # general_settings.custom_auth: decides who may call, and never edits a request.
     CALLER_AUTH_FILE: "cd2e1fc88b8d003221de0bedc519b9fc02b2ffc4447d51983ea1f07492fec4f8",
     # A success/failure logger: writes a trace file after the call.
-    TRACE_LOGGER_FILE: "88cad7439301f959e9849dedb6960fccbc800bf39a3f11a048d3e2ce8dbf5e0f",
+    TRACE_LOGGER_FILE: "64356c1649191f0ff51307c01b4362b3c60fd25fd6a20d3673e09a2e00468872",
 }
 NEUTRAL_FILES = tuple(NEUTRAL_FILE_SHA256)
 # ConfigMap files known to be keyed, named only so the startup line can tell
@@ -104,6 +104,7 @@ KEYED_FILES = (
     TRACE_REDACTION_CONFIG_FILE,
     "litellm_thinking_replay_callback.py",
     "litellm_cache_control_strip_callback.py",
+    "litellm_call_log_callback.py",
     "litellm_oauth2_callback.py",
     "litellm_session_affinity_callback.py",
 )
@@ -118,6 +119,7 @@ CHECKSUM_ORDER = (
     CONFIG_FILE,
     "litellm_thinking_replay_callback.py",
     "litellm_cache_control_strip_callback.py",
+    "litellm_call_log_callback.py",
     CALLER_AUTH_FILE,
     REDACTION_CONFIG_FILE,
     TRACE_REDACTION_CONFIG_FILE,

@@ -487,6 +487,12 @@ class WriteMintTest(unittest.TestCase):
     """The executor's in-memory write mint: managed only, cached per repository."""
 
     def setUp(self):
+        # Every mint names its repository as an entry registers it
+        # (credential_proxy.minter_repository_name); nothing is registered here, so
+        # each is named as it came.
+        registered = mock.patch("gitops_workspace.registered_github_names", return_value={})
+        registered.start()
+        self.addCleanup(registered.stop)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.executor = credential_proxy.CommandExecutor(
@@ -519,6 +525,16 @@ class WriteMintTest(unittest.TestCase):
         self.assertEqual(TOKEN, self.executor.mint_write_credential("github", "acme/infra"))
         self.assertEqual(TOKEN, self.executor.mint_write_credential("github", "acme/infra"))
         self.assertEqual([[credential_proxy.FORGE_WRITE_MINT_FLAG, credential_proxy.FORGE_HOST_FLAG, HOST, "acme/infra"]],
+                         self.runs)
+        self.assertEqual({("github", HOST, "acme/infra")}, set(self.executor._write_tokens))
+
+    def test_the_mint_names_the_repository_as_registered(self):
+        # The helper is handed the name as registered, and the token is cached
+        # under the repository's key.
+        registered = {f"github:{HOST}/acme/infra": "Acme/Infra"}
+        with mock.patch("gitops_workspace.registered_github_names", return_value=registered):
+            self.assertEqual(TOKEN, self.executor.mint_write_credential("github", "ACME/infra"))
+        self.assertEqual([[credential_proxy.FORGE_WRITE_MINT_FLAG, credential_proxy.FORGE_HOST_FLAG, HOST, "Acme/Infra"]],
                          self.runs)
         self.assertEqual({("github", HOST, "acme/infra")}, set(self.executor._write_tokens))
 

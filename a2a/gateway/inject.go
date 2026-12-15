@@ -1374,7 +1374,7 @@ func (a *InjectAdapter) answerDuplicate(ctx context.Context, w http.ResponseWrit
 	}
 	entries, _, _ := a.snapshot(key, 0, "")
 	a.log.Info("inject: duplicate message id answered from the first submission",
-		"conversation", key, "messageId", messageID, "taskId", taskID)
+		"conversation", key, "messageId", messageID, lib.LogKeyTask, taskID)
 	writeJSON(w, http.StatusOK, injectResponse{
 		Conversation:           key,
 		TaskID:                 taskID,

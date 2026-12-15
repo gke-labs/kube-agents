@@ -277,6 +277,13 @@ class MinterChartMountCouplingTest(unittest.TestCase):
             deploy_template,
             "deployment.yaml.template must set CONFIGS_DIR to `/etc/minty`",
         )
+        # As the chart does: a ref git refuses, so minty reads no repository's
+        # or organization's own policy file.
+        self.assertIn(
+            '- name: REF\n              value: "no-repository-policy.."',
+            deploy_template,
+            "deployment.yaml.template must set REF to the chart's ref",
+        )
 
 
 if __name__ == "__main__":

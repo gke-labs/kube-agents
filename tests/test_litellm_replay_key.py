@@ -129,6 +129,7 @@ _REDACTION_REFERENCE_RE = re.compile(r"redactor|redaction\.yaml|trace-redaction|
 _KEYED_CALLBACKS = {
     "litellm_thinking_replay_callback.proxy_handler_instance",
     "litellm_cache_control_strip_callback.proxy_handler_instance",
+    "litellm_call_log_callback.proxy_handler_instance",
     "litellm_oauth2_callback.proxy_handler_instance",
     "litellm_session_affinity_callback.proxy_handler_instance",
 }
