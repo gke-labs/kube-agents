@@ -278,7 +278,10 @@ questions 3 to 7, 9 and 10 are open. Each open question takes "yes", "no" or "la
 recommendation follows it. Question 7 is the exception: another design owns it.
 
 1. Each profile may call `capabilities`, held to the managed list. Decided: yes, with the
-   condition that question 2 states.
+   condition that question 2 states. Our reading of the code at present: "each profile" does not
+   include a task that runs with a repository-read credential, such as a read-tier task of the
+   project planner with `spec.repositoryReads` set. The broker admits that credential to the
+   seven reads of `REPO_READ_VCS_VERBS` and refuses it on `capabilities` (#9773).
 2. Each profile may call `snapshot` for a managed repository. Decided: yes, with the same
    condition. The condition holds for both verbs
    ([the answer](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7560592123)):

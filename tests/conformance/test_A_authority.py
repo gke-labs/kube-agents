@@ -3789,6 +3789,64 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                 with self.subTest(pin=pin, target=repr(target)):
                     self.assertEqual(confirmed(target, pin), refusal(target, pin) is None)
 
+    def test_A3_the_suffix_rule_refuses_a_findings_queue_write_for_a_canary_stream(self) -> None:
+        # docs/designs/platform-as-profile-state-homes.md, "What holds a shadow
+        # run": the stream of a canary row is the row's own name, which ends in
+        # the canary suffix, and the broker refuses each queue write of such a
+        # stream, whatever the table says. The rule is one function on the
+        # trigger of the verified credential. The broker has no route to the
+        # findings queue yet, so no request reaches the function: this row
+        # holds the function and no refused write. The change that adds the
+        # write route owes the row at the route.
+        import inspect
+
+        cp = h.credential_proxy
+        refusal = cp.findings_queue_write_canary_refusal
+        # "Whatever the table says": the trigger is all the rule is given.
+        parameters = inspect.signature(refusal).parameters
+        self.assertEqual(["trigger"], list(parameters))
+        self.assertEqual(inspect.Parameter.POSITIONAL_OR_KEYWORD, parameters["trigger"].kind)
+        go = (h.REPO_ROOT / "k8s-operator" / "internal" / "controller" / "platformagent_builtin_schedules.go").read_text()
+        self.assertIn('const builtinCanarySuffix = "-canary"', go)
+
+        def trigger(name: str, stream: str | None = None) -> types.SimpleNamespace:
+            schedule = name.partition("/")[2]
+            return types.SimpleNamespace(name=name, origin="builtin", stream=schedule if stream is None else stream)
+
+        for name in ("schedule/compliance-audit-canary", "schedule/x-canary", "schedule/canary-canary"):
+            for stream in (None, ""):
+                with self.subTest(name=name, stream=stream):
+                    self.assertEqual(cp.FINDINGS_QUEUE_WRITE_CANARY_REFUSAL, refusal(trigger(name, stream)))
+        # The control: a stream that is no canary's passes this rule.
+        for name in ("schedule/compliance-audit", "schedule/canary", "schedule/canary-audit", "schedule/audit-canary2"):
+            for stream in (None, ""):
+                with self.subTest(name=name, stream=stream):
+                    self.assertIsNone(refusal(trigger(name, stream)))
+        # A trigger from which the rule reads no one stream: it cannot say
+        # that the stream is no canary's, so it refuses. A stream that is
+        # there and is not the name after schedule/ is in this class, with
+        # the suffix or with another form of it. A name that is no label
+        # binds no stream here, so the read of the name alone refuses it.
+        unreadable = {
+            "no trigger": None,
+            "a bare source": trigger("collector"),
+            "another source": trigger("collector/compliance-audit"),
+            "an empty name": trigger("schedule/"),
+            "a name in capitals": trigger("schedule/Compliance-Audit-CANARY", ""),
+            "a space after the suffix": trigger("schedule/compliance-audit-canary ", ""),
+            "a line end after the suffix": trigger("schedule/compliance-audit-canary\n", ""),
+            "a second slash": trigger("schedule/compliance-audit-canary/x", ""),
+            "a name longer than a label": trigger("schedule/" + "a" * 64, ""),
+            "a name that is no text": types.SimpleNamespace(name=None, origin="builtin", stream=""),
+            "a stream that is no text": types.SimpleNamespace(name="schedule/compliance-audit", origin="builtin", stream=None),
+            "a canary stream under another name": trigger("schedule/compliance-audit", "compliance-audit-canary"),
+            "a canary stream in capitals": trigger("schedule/compliance-audit", "compliance-audit-CANARY"),
+            "another stream": trigger("schedule/compliance-audit", "drift-audit"),
+        }
+        for label, value in unreadable.items():
+            with self.subTest(trigger=label):
+                self.assertEqual(cp.FINDINGS_QUEUE_WRITE_NO_STREAM_REFUSAL, refusal(value))
+
     def test_A3_a_namespace_credential_reaches_the_documentation_relay_alone(self) -> None:
         # A credential whose target has a namespace
         # (docs/designs/profile-namespace-bound.md, "Each other route"): no
@@ -4009,6 +4067,27 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                 self.assertEqual(cp.UNATTENDED_WRITE_UNKNOWN_FORGE_REFUSAL, refusal(quiet.__new__(quiet)))
         for forge in (None, object(), providers.Forge.__new__(providers.Forge)):
             self.assertEqual(cp.UNATTENDED_WRITE_UNKNOWN_FORGE_REFUSAL, refusal(forge), repr(forge))
+        # The class test is by identity: a class that is none of the adapter
+        # classes is refused, whatever it has in common with one.
+        for cls in providers.AVAILABLE:
+            kind = type(
+                "Kind",
+                (type,),
+                {"__eq__": lambda one, two: True, "__hash__": lambda one, cls=cls: hash(cls)},
+            )
+            other = kind(
+                cls.__name__,
+                (),
+                {
+                    "name": cls.name,
+                    "text_sets_labels": False,
+                    "__module__": cls.__module__,
+                    "__qualname__": cls.__qualname__,
+                },
+            )
+            self.assertIn(other, providers.AVAILABLE)
+            self.assertIn(other, frozenset(providers.AVAILABLE))
+            self.assertEqual(cp.UNATTENDED_WRITE_UNKNOWN_FORGE_REFUSAL, refusal(other()), cls.name)
         # The control: each adapter of the image is a kind that the rule knows.
         for cls in providers.AVAILABLE:
             self.assertNotEqual(cp.UNATTENDED_WRITE_UNKNOWN_FORGE_REFUSAL, refusal(cls.__new__(cls)), cls.name)
@@ -4114,6 +4193,31 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         stand_in = types.SimpleNamespace(codeowners_paths=("CODEOWNERS",))
         for forge in (None, object(), stub, providers.Forge.__new__(providers.Forge), subclass.__new__(subclass), stand_in):
             self.assertEqual(vcs.UNATTENDED_WRITE_CODEOWNERS_KIND_REFUSAL, refusal(forge, login, reader({})), repr(forge))
+        # The class test is by identity: a class that is none of the adapter
+        # classes is refused, whatever it has in common with one.
+        for cls in providers.AVAILABLE:
+            kind = type(
+                "Kind",
+                (type,),
+                {"__eq__": lambda one, two: True, "__hash__": lambda one, cls=cls: hash(cls)},
+            )
+            other = kind(
+                cls.__name__,
+                (),
+                {
+                    "name": cls.name,
+                    "codeowners_paths": cls.codeowners_paths,
+                    "__module__": cls.__module__,
+                    "__qualname__": cls.__qualname__,
+                },
+            )
+            self.assertIn(other, providers.AVAILABLE)
+            self.assertIn(other, frozenset(providers.AVAILABLE))
+            self.assertEqual(vcs.UNATTENDED_WRITE_CODEOWNERS_KIND_REFUSAL, refusal(other(), login, reader({})), cls.name)
+            # An object of the base class of the adapters, with the adapter's paths.
+            base = providers.Forge.__new__(providers.Forge)
+            base.codeowners_paths = cls.codeowners_paths
+            self.assertEqual(vcs.UNATTENDED_WRITE_CODEOWNERS_KIND_REFUSAL, refusal(base, login, reader({})), cls.name)
 
     def test_A3_today_no_broker_verb_and_no_adapter_call_merges_or_sends_an_approving_review(self) -> None:
         # A pin of the state of today, for "never send an approving review or
@@ -5923,7 +6027,7 @@ class A3ConfigConnectorKubectlReadsReturnNoNodeMetadataValues(unittest.TestCase)
         self.assertEqual("redacted", outcome)
         self.assertNotIn(self.PLANTED, got)
         unknown = dict(instance, kind="ComputeNewThing")
-        self.assertEqual((ccm.WITHHELD_KUBECTL_OUTPUT, "withheld"),
+        self.assertEqual((ccm.WITHHELD_KUBECTL_GROUP_OUTPUT, "withheld"),
                          ccm.kubectl_redact_output(argv, json.dumps(unknown), False))
         # A label column is judged after the printer columns, in the order asked:
         # it can't stand in for a printer column the CRD adds later.
@@ -8370,11 +8474,11 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         # A child below a schedule asks nothing; a schedule's own run is its
         # chain's root and asks.
         gw = (h.REPO_ROOT / "a2a/gateway/gateway.go").read_text()
-        self.assertIn("g.projectRecallParts(ctx, taskID, ts.Route.Profile, ts.Route.Scope, ts.Route.Tier, ts.Text, capRef != nil, ts.scheduledChild())", gw)
+        self.assertIn("g.projectRecallParts(ctx, taskID, correlationID, ts.Route.Profile, ts.Route.Scope, ts.Route.Tier, ts.Text, capRef != nil, ts.scheduledChild())", gw)
         self.assertIn('return ts.ParentTaskID != "" && (ts.Scheduled || ts.ScheduledRun != "")',
                       self._go_body(gw, "func (ts taskStart) scheduledChild("))
         trig = (h.REPO_ROOT / "a2a/gateway/trigger_ingress.go").read_text()
-        self.assertIn("g.projectRecallParts(ctx, taskID, route.Profile, route.Scope, tier, s.Prompt, run.Capability != nil, false)", trig)
+        self.assertIn("g.projectRecallParts(ctx, taskID, run.CorrelationID, route.Profile, route.Scope, tier, s.Prompt, run.Capability != nil, false)", trig)
         # Nothing else in the gateway asks.
         callers = [p.name for p in (h.REPO_ROOT / "a2a/gateway").glob("*.go")
                    if not p.name.endswith("_test.go") and "memory.RequestProjectQuery(" in p.read_text()]

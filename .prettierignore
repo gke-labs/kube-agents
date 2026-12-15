@@ -77,3 +77,7 @@ bench/scale/harness-limits.json
 # tests/test_chart_helpers_script_paths_policy.py compares the render against what is on disk, so a
 # prettier pass would make that test fail. CI's prettier job reads this file.
 k8s-operator/internal/controller/testdata/helpers-script-paths-policy-*.yaml
+
+# The operator writes this fixture (TestTheTiersFileIsUnchangedByPermissions, -update) and
+# compares it byte for byte with its render, so it keeps Go's json.MarshalIndent layout.
+agents/platform/scripts/testdata/operator-tier-permissions.json
