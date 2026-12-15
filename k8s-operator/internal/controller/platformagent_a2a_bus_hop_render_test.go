@@ -84,7 +84,7 @@ func TestAHopImageWithAnUnknownServerIsKept(t *testing.T) {
 	}
 }
 
-// A hop list that names other versions is ignored for the operator's own:
+// A hop list that names other versions is ignored:
 // a Warning says so once, and a stuck step's message names it and why.
 func TestARejectedHopListIsReportedOnceAndNamedWhenStuck(t *testing.T) {
 	rig := newWalkRig(t, 3, "2.11.17", busWalkImage21117, recJSON("2.11.17"))
@@ -96,7 +96,7 @@ func TestARejectedHopListIsReportedOnceAndNamedWhenStuck(t *testing.T) {
 	if g.version.reason != a2aBusVersionReasonHopStuck {
 		t.Fatalf("guard = %+v, want HopStuck", g)
 	}
-	for _, want := range []string{a2aNATSHopImagesEnvVar, "was ignored", "lists 2 versions", "a step's running image is kept"} {
+	for _, want := range []string{a2aNATSHopImagesEnvVar, "was ignored", "lists 2 versions", "the image the StatefulSet names for a step is kept"} {
 		if !strings.Contains(g.version.message, want) {
 			t.Errorf("HopStuck message lacks %q: %s", want, g.version.message)
 		}
@@ -272,26 +272,50 @@ func TestAnIgnoredHopListDoesntRespellARunningMirroredStep(t *testing.T) {
 	}
 }
 
-// With the list ignored, a step the bus doesn't run yet still renders the
-// operator's own hop, as before: there is no running image to keep.
+// With the list ignored, a step the StatefulSet doesn't name yet (it still
+// names the previous version mid-roll) takes the operator's own hop, as
+// before: there is no image of that version to keep.
 func TestAnIgnoredHopListStillRendersTheOperatorsHopForANewStep(t *testing.T) {
 	running := "mirror.example/x/nats-hop-2-11-17:2.11.17-alpine"
-	rig := newWalkRig(t, 3, "2.11.17", running, recJSON("2.11.17"))
+	rig := newWalkRig(t, 3, "2.11.17", running, recJSON("2.12.15"))
 	t.Setenv(a2aNATSImageEnvVar, hopRenderMirrorPin)
 	t.Setenv(a2aNATSHopImagesEnvVar, "2.11.17="+running)
-	var g a2aBusGuard
-	for i := 0; i < 4; i++ {
-		g = rig.reconcile()
-	}
-	if g.image != busWalkImage21215 {
+	if g := rig.reconcile(); g.image != busWalkImage21215 {
 		t.Fatalf("guard = %+v, want the operator's own 2.12.15 hop %s", g, busWalkImage21215)
+	}
+}
+
+// An ignored list keeps only a running image the list itself, or the
+// operator's own registry, names: one edited onto the StatefulSet from
+// elsewhere is replaced, as with a list that reads.
+func TestAnIgnoredHopListDoesntKeepAForeignStepImage(t *testing.T) {
+	foreign := "evil.example/nats:2.12.15-alpine"
+	rig := newWalkRig(t, 3, "2.12.15", foreign, recJSON("2.12.15"))
+	t.Setenv(a2aNATSImageEnvVar, hopRenderMirrorPin)
+	t.Setenv(a2aNATSHopImagesEnvVar, "2.11.17=mirror.example/x/nats-hop-2-11-17:2.11.17-alpine,2.14.10=mirror.example/x/nats-hop-2-14-10:2.14.10-alpine")
+	if g := rig.reconcile(); g.image == foreign {
+		t.Fatalf("guard = %+v, want the foreign %s replaced", g, foreign)
+	}
+}
+
+// The last step renders the operator's own image: an ignored list doesn't
+// make the walk keep another image of that version.
+func TestAnIgnoredHopListDoesntKeepAnImageOnTheLastStep(t *testing.T) {
+	other := "mirror.example/x/nats-hop-2-14-10:2.14.10-alpine"
+	rig := newWalkRig(t, 3, "2.14.10", other, recJSON("2.14.10"))
+	t.Setenv(a2aNATSImageEnvVar, hopRenderMirrorPin)
+	t.Setenv(a2aNATSHopImagesEnvVar, "2.11.17=mirror.example/x/nats-hop-2-11-17:2.11.17-alpine,2.14.10="+other)
+	v, _ := parseA2ABusServerVersion("2.14.10")
+	rig.poller.r.busWalkProgress.Store(rig.agent().UID, &a2aBusWalkProgress{Hop: v, Stepped: true, StepAt: rig.clock})
+	if g := rig.reconcile(); g.image == other {
+		t.Fatalf("guard = %+v, want the operator's own image, not %s", g, other)
 	}
 }
 
 // The ignored-list Warning says running step images are kept.
 func TestTheIgnoredHopListNoteSaysRunningImagesAreKept(t *testing.T) {
-	if msg := a2aBusHopsIgnoredNote(errors.New("x")); !strings.Contains(msg, "a step's running image is kept") {
-		t.Errorf("note = %q, want it to say a step's running image is kept", msg)
+	if msg := a2aBusHopsIgnoredNote(errors.New("x")); !strings.Contains(msg, "the image the StatefulSet names for a step is kept when the list or the operator's registry names its repository") {
+		t.Errorf("note = %q, want it to say which running image is kept", msg)
 	}
 }
 

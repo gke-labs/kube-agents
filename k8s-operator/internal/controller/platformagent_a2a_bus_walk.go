@@ -71,7 +71,7 @@ func parseA2ABusHops(s string) ([]a2aBusHop, error) {
 var a2aBusHopsLogOnce sync.Once
 
 // a2aBusHopImagesIgnoredReason is the Warning sent when A2A_NATS_HOP_IMAGES
-// is ignored for the operator's own hops.
+// is ignored.
 const a2aBusHopImagesIgnoredReason = "A2ABusHopImagesIgnored"
 
 // a2aBusHops is the hop table: A2A_NATS_HOP_IMAGES when it reads, else the
@@ -96,7 +96,7 @@ func a2aBusHopsRead() ([]a2aBusHop, error) {
 	}
 	if err != nil {
 		a2aBusHopsLogOnce.Do(func() {
-			logf.Log.Error(err, "the A2A bus hop images can't be read; using the operator's own")
+			logf.Log.Error(err, "the A2A bus hop images can't be read; the walk uses the operator's own, keeping a step image it already renders from the list's or the operator's registry path")
 		})
 		return defaultA2ANATSHopImages, err
 	}
@@ -107,7 +107,7 @@ func a2aBusHopsRead() ([]a2aBusHop, error) {
 // while A2A_NATS_HOP_IMAGES is ignored, naming why: on an install that can't
 // reach the operator's own images, it is why a step won't pull.
 func a2aBusHopsIgnoredNote(err error) string {
-	return fmt.Sprintf("%s (a2aBus.hopImages) was ignored, so a step's running image is kept and a step the bus doesn't run yet takes the operator's own hop, which a mirrored install may not be able to pull: %v.", a2aNATSHopImagesEnvVar, err)
+	return fmt.Sprintf("%s (a2aBus.hopImages) was ignored, so the image the StatefulSet names for a step is kept when the list or the operator's registry names its repository, and a step it doesn't name yet takes the operator's own hop, which a mirrored install may not be able to pull: %v.", a2aNATSHopImagesEnvVar, err)
 }
 
 // warnA2ABusHopsIgnored sends a Warning when A2A_NATS_HOP_IMAGES is ignored,
