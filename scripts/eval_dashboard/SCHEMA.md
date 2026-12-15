@@ -223,8 +223,7 @@ layout and are collected from the moment they start running.
 from the report: […]`, `… absent from <surface>: […]`), with the quoted
       check slugs in a ledger surface. A case can expect storm wording, which
       is not a storm. Everything else stays, so a reply relaying a model's 429,
-      quoted by a verifier, still counts. Other verifiers' expectation
-      wording is not covered yet (#9885).
+      quoted by a verifier, still counts. Other verifiers' expectation wording is not covered.
     - `reason` — the free text after the first space-padded `--` separator
       (later separators belong to the reason — fail reasons contain the
       delimiter themselves), with the trailing `[OutcomeScore=…]` metrics
