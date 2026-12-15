@@ -29,6 +29,7 @@ JOB = "ci-kube-agents-validated-capabilities-1"
 OTHER_JOB = "ci-kube-agents-validated-capabilities-2"
 COMMIT = "6d63ce74a94acc04ad0606c71a96d2679a62d0c9"
 RC_COMMIT = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c"
+NOT_A_RELEASE = ["", " ", "v1.0.0-rc.1", "1.0.0-rc.1\n", "1.0", "latest"]
 NOT_A_FULL_SHA = ["rc", COMMIT[:7], COMMIT.upper(), COMMIT + "0", " " + COMMIT]
 RELEASE = "0.47.0"
 OLDER_RELEASE = "0.46.0"
@@ -944,6 +945,28 @@ class CliTest(unittest.TestCase):
                     release_file.write_text(json.dumps({"release": release, "registry": "ghcr.io/gke-labs/kube-agents"}))
                 self.assertEqual(self.write(release), 1)
                 self.assertFalse(self.out.exists())
+
+    def test_a_release_that_is_not_a_release_tag_writes_nothing_when_grading_another_release(self):
+        self.lane.build(1, release=OLDER_RELEASE, cases={"a": passes(10)})
+        for release in NOT_A_RELEASE:
+            with self.subTest(release=release):
+                self.assertEqual(self.write(release, "--graded-release", OLDER_RELEASE, "--commit", RC_COMMIT), 1)
+                self.assertFalse(self.out.exists())
+
+    def test_a_release_that_is_not_a_release_tag_writes_nothing_even_when_the_builds_name_it(self):
+        for build, release in enumerate(NOT_A_RELEASE, start=1):
+            with self.subTest(release=release):
+                self.lane.build(build, release=release, cases={"a": passes(10)})
+                self.assertEqual(self.write(release, "--commit", COMMIT), 1)
+                self.assertFalse(self.out.exists())
+
+    def test_release_tags_with_and_without_an_rc_suffix_are_written(self):
+        for build, release in enumerate(["0.60.0", "1.0.0-rc.10"], start=1):
+            with self.subTest(release=release):
+                self.lane.build(build, release=release, cases={"a": passes(10)})
+                self.assertEqual(self.write(release, "--commit", COMMIT), 0)
+                self.assertEqual(json.loads(self.out.read_text())["release"], release)
+                self.out.unlink()
 
     def test_a_good_write_leaves_only_the_file(self):
         self.lane.build(1, cases={"a": passes(10)})
