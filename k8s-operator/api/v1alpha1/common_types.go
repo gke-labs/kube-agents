@@ -4477,14 +4477,14 @@ type SessionWorkerSpec struct {
 
 // HermesCronStatus is the agent image's Hermes cron, as the operator last saw it.
 type HermesCronStatus struct {
-	// LastImage is the last platform agent image this agent ran that carries
-	// Hermes cron. The release that removes Hermes cron holds the agent on it
+	// LastImage is the platform agent image the operator last rendered for
+	// this agent while that image carried Hermes cron. The release that removes Hermes cron holds the agent on it
 	// while jobs still run there.
 	// +optional
 	LastImage string `json:"lastImage,omitempty"`
 
 	// OffSinceGeneration is the generation at which spec.schedules.hermesCron
-	// Off took effect, cleared when it is On or removed.
+	// Disabled took effect, cleared when it is Enabled or removed.
 	// +optional
 	OffSinceGeneration int64 `json:"offSinceGeneration,omitempty"`
 

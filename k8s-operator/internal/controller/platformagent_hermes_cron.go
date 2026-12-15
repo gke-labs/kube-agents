@@ -36,22 +36,25 @@ import (
 )
 
 // The agent image's Hermes cron, turned off job by job (#5625, design in the
-// issue's thread). spec.schedules.hermesCron Off, once in effect, makes every
+// issue's thread). spec.schedules.hermesCron Disabled, once in effect, makes every
 // Hermes cron job that a live built-in AgentSchedule replaces yield to it: the
 // operator renders the yielding job ids into a ConfigMap the agent mounts, and
 // the image's cron patch skips them. Every other job keeps running on Hermes
 // cron, so nothing is left running nowhere.
 //
-// Off is refused until this release replaces the roster (hermesCronGates) and
+// Disabled is refused until this release replaces the roster (hermesCronGates) and
 // this install runs the replacements; once in effect it stays in effect, and a
 // replacement that is lost drops back out of the yield list (ReplacementLost).
 const (
 	hermesCronConditionType = "HermesCron"
-	hermesCronOff           = "Off"
+	// hermesCronOff is spec.schedules.hermesCron's value that turns Hermes
+	// cron off ("Disabled": not "Off", which YAML 1.1 reads as a boolean).
+	hermesCronOff = "Disabled"
 
 	reasonHermesCronGatesUnmet       = "GatesUnmet"
 	reasonHermesCronInstallNotReady  = "InstallNotReady"
 	reasonHermesCronReplacementLost  = "ReplacementLost"
+	reasonHermesCronYieldNotApplied  = "YieldNotApplied"
 	reasonHermesCronOff              = "Off"
 	hermesCronMaxNamed               = 5
 	hermesCronYieldConfigMapSuffix   = "-hermes-cron-yield"
@@ -230,11 +233,11 @@ func decideHermesCron(wasInEffect bool, unmet, installMissing, yield, lost []str
 	}
 	if len(unmet) > 0 {
 		return hermesCronVerdict{status: metav1.ConditionFalse, reason: reasonHermesCronGatesUnmet,
-			message: "spec.schedules.hermesCron Off can't take effect in this release; it needs: " + namedList(unmet) + "; nothing has changed"}
+			message: "spec.schedules.hermesCron Disabled can't take effect in this release; it needs: " + namedList(unmet) + "; nothing has changed"}
 	}
 	if len(installMissing) > 0 {
 		return hermesCronVerdict{status: metav1.ConditionFalse, reason: reasonHermesCronInstallNotReady,
-			message: "spec.schedules.hermesCron Off can't take effect on this install yet: " + namedList(installMissing) + "; nothing has changed"}
+			message: "spec.schedules.hermesCron Disabled can't take effect on this install yet: " + namedList(installMissing) + "; nothing has changed"}
 	}
 	return hermesCronVerdict{status: metav1.ConditionTrue, reason: reasonHermesCronOff, inEffect: true, yield: yield,
 		message: fmt.Sprintf("Hermes cron is off for %d jobs, which yield to their built-in AgentSchedules; every other job keeps running on Hermes cron", len(yield))}
@@ -329,7 +332,12 @@ func (r *PlatformAgentReconciler) reconcileHermesCron(ctx context.Context, agent
 		schedules := map[string]*agentv1alpha1.AgentSchedule{}
 		var installMissing []string
 		var list agentv1alpha1.AgentScheduleList
-		if err := r.List(ctx, &list, client.InNamespace(agent.Namespace)); err != nil {
+		// A role that can't read AgentSchedules, or a cluster without the CRD,
+		// gets no list call: one would wait on an informer that never syncs
+		// (schedulesUnreadable). Nothing then yields.
+		if r.schedulesUnreadable {
+			installMissing = append(installMissing, "the operator can't read AgentSchedules (the CRD is missing or the role can't list them)")
+		} else if err := r.List(ctx, &list, client.InNamespace(agent.Namespace)); err != nil {
 			installMissing = append(installMissing, "the operator can't list AgentSchedules: "+err.Error())
 		} else {
 			for i := range list.Items {
@@ -338,7 +346,7 @@ func (r *PlatformAgentReconciler) reconcileHermesCron(ctx context.Context, agent
 		}
 		yielding, lost := hermesCronYield(agent, rows, schedules)
 		if !runClaimsDecide(agent).on {
-			installMissing = append(installMissing, "run claims (spec.harness.tuning.runClaims Enabled), so migrated user schedules can run")
+			installMissing = append(installMissing, "run claims (spec.harness.tuning.runClaims true, and the RunClaims condition Enabled), so migrated user schedules can run")
 		}
 		for _, name := range lost {
 			installMissing = append(installMissing, "the built-in AgentSchedule "+name)
@@ -361,9 +369,25 @@ func (r *PlatformAgentReconciler) reconcileHermesCron(ctx context.Context, agent
 	agent.Status.HermesCron = st
 	wasInEffect := before.HermesCron != nil && before.HermesCron.OffSinceGeneration > 0
 	if err := r.syncHermesCronYield(ctx, agent, yield, wasInEffect); err != nil {
-		log.Error(err, "Hermes cron: can't apply the yield list; leaving the status as it was")
-		agent.Status = *before
-		return nil
+		if !wasInEffect || !hermesCronInEffect(agent) {
+			// Not yet in effect (or leaving it): leave the status as it was, so
+			// nothing renders a switch whose list wasn't applied.
+			log.Error(err, "Hermes cron: can't apply the yield list; leaving the status as it was")
+			agent.Status = *before
+			return nil
+		}
+		// In effect: the list the agent mounts may be stale, so a job whose
+		// replacement was lost may still yield and run nowhere. Say so,
+		// loudly, naming the jobs the list should hold.
+		msg := fmt.Sprintf("the yield list can't be updated (%v); the agent may still skip a job whose built-in AgentSchedule was lost; it should yield exactly: %s", err, namedList(yield))
+		prior := apimeta.FindStatusCondition(before.Conditions, hermesCronConditionType)
+		if prior == nil || prior.Reason != reasonHermesCronYieldNotApplied {
+			r.recordEvent(agent, corev1.EventTypeWarning, reasonHermesCronYieldNotApplied, msg)
+		}
+		apimeta.SetStatusCondition(&agent.Status.Conditions, metav1.Condition{
+			Type: hermesCronConditionType, Status: metav1.ConditionFalse, Reason: reasonHermesCronYieldNotApplied,
+			Message: truncateForCondition(msg, 1024), ObservedGeneration: agent.Generation,
+		})
 	}
 	if hermesCronStatusEqual(before, &agent.Status) {
 		return nil

@@ -32,6 +32,7 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
@@ -116,8 +117,13 @@ func TestHermesCronYieldAndDecide(t *testing.T) {
 		// the Hermes cron job.
 		"post-merge-check": {ObjectMeta: metav1.ObjectMeta{Name: "post-merge-check", Namespace: owner.Namespace}},
 	}
+	// A schedule being deleted doesn't yield either.
+	deleting := ownedBuiltin(owner, "upgrade-retrospective", "fleet-audit", false)
+	deleting.DeletionTimestamp = &metav1.Time{}
+	scheds["upgrade-retrospective"] = deleting
+	rows = append(rows, liveRow("upgrade-retrospective"))
 	yield, lost := hermesCronYield(owner, rows, scheds)
-	if !slices.Equal(yield, []string{"compliance-audit"}) || !slices.Equal(lost, []string{"post-merge-check", "stall-watch"}) {
+	if !slices.Equal(yield, []string{"compliance-audit"}) || !slices.Equal(lost, []string{"post-merge-check", "stall-watch", "upgrade-retrospective"}) {
 		t.Fatalf("yield %v lost %v", yield, lost)
 	}
 	for _, tc := range []struct {
@@ -146,7 +152,7 @@ func TestHermesCronRendersOnlyInEffect(t *testing.T) {
 	for name, agent := range map[string]*agentv1alpha1.PlatformAgent{
 		"unset":          a2aTestAgent(),
 		"Off, not yet":   hermesCronAgent(hermesCronOff, 0),
-		"On after Off":   hermesCronAgent("On", 4),
+		"On after Off":   hermesCronAgent("Enabled", 4),
 		"Off, in effect": hermesCronAgent(hermesCronOff, 4),
 	} {
 		want := name == "Off, in effect"
@@ -279,7 +285,7 @@ func TestReconcileHermesCron(t *testing.T) {
 	}
 
 	// On: the condition and the list go, history kept.
-	setSpec("On")
+	setSpec("Enabled")
 	if err := r.reconcileHermesCron(ctx, agent, "img:1"); err != nil {
 		t.Fatal(err)
 	}
@@ -290,4 +296,114 @@ func TestReconcileHermesCron(t *testing.T) {
 	if _, ok := yieldFile(); ok {
 		t.Fatalf("On: the yield list remains")
 	}
+}
+
+// The paths that must not fail the reconcile or render a stale switch: an
+// unreadable AgentSchedule API makes no list call and yields nothing; a yield
+// write that fails while in effect says so loudly; a pass that changes nothing
+// writes nothing.
+func TestReconcileHermesCronEdges(t *testing.T) {
+	ctx := context.Background()
+	savedRoster, savedMig := hermesCronRoster, hermesCronMigrationInRelease
+	t.Cleanup(func() { hermesCronRoster, hermesCronMigrationInRelease = savedRoster, savedMig })
+	hermesCronRoster, hermesCronMigrationInRelease = []string{"compliance-audit"}, true
+	runClaimsTestEnv(t, runClaimsTestOperator)
+	scheme := setupScheme()
+	rows := func(*agentv1alpha1.PlatformAgent) []builtinSchedule {
+		return []builtinSchedule{liveRow("compliance-audit")}
+	}
+	newAgent := func() *agentv1alpha1.PlatformAgent {
+		a := hermesCronAgent(hermesCronOff, 0)
+		a.Spec.Harness = &agentv1alpha1.HarnessSpec{Tuning: &agentv1alpha1.TuningSpec{RunClaims: ptr.To(true)}}
+		return a
+	}
+
+	t.Run("unreadable schedules", func(t *testing.T) {
+		agent := newAgent()
+		lists := 0
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent).WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
+			WithInterceptorFuncs(interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, l client.ObjectList, o ...client.ListOption) error {
+				if _, ok := l.(*agentv1alpha1.AgentScheduleList); ok {
+					lists++
+				}
+				return c.List(ctx, l, o...)
+			}}).Build()
+		r := &PlatformAgentReconciler{Client: cl, Scheme: scheme, Recorder: record.NewFakeRecorder(4), BuiltinSchedules: rows, schedulesUnreadable: true}
+		if err := r.reconcileHermesCron(ctx, agent, "img:1"); err != nil {
+			t.Fatal(err)
+		}
+		c := apimeta.FindStatusCondition(agent.Status.Conditions, hermesCronConditionType)
+		if lists != 0 || c == nil || c.Reason != reasonHermesCronInstallNotReady || hermesCronInEffect(agent) {
+			t.Fatalf("lists %d, condition %+v", lists, c)
+		}
+	})
+
+	t.Run("yield write fails while in effect", func(t *testing.T) {
+		agent := newAgent()
+		agent.Status.HermesCron = &agentv1alpha1.HermesCronStatus{OffSinceGeneration: 2}
+		rec := record.NewFakeRecorder(4)
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent, ownedBuiltin(agent, "compliance-audit", "fleet-audit", false)).
+			WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
+			WithInterceptorFuncs(interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, o client.Object, p client.Patch, opts ...client.PatchOption) error {
+				if _, ok := o.(*corev1.ConfigMap); ok {
+					return apierrors.NewServiceUnavailable("down")
+				}
+				return c.Patch(ctx, o, p, opts...)
+			}}).Build()
+		r := &PlatformAgentReconciler{Client: cl, Scheme: scheme, Recorder: rec, BuiltinSchedules: rows}
+		if err := r.reconcileHermesCron(ctx, agent, "img:1"); err != nil {
+			t.Fatal(err)
+		}
+		c := apimeta.FindStatusCondition(agent.Status.Conditions, hermesCronConditionType)
+		if c == nil || c.Reason != reasonHermesCronYieldNotApplied || !strings.Contains(c.Message, "compliance-audit") || !hermesCronInEffect(agent) {
+			t.Fatalf("condition %+v", c)
+		}
+		select {
+		case e := <-rec.Events:
+			if !strings.Contains(e, reasonHermesCronYieldNotApplied) {
+				t.Errorf("event %q", e)
+			}
+		default:
+			t.Errorf("no Warning event")
+		}
+	})
+
+	t.Run("a failed write before it takes effect renders nothing", func(t *testing.T) {
+		agent := newAgent()
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent, ownedBuiltin(agent, "compliance-audit", "fleet-audit", false)).
+			WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
+			WithInterceptorFuncs(interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, o client.Object, p client.Patch, opts ...client.PatchOption) error {
+				if _, ok := o.(*corev1.ConfigMap); ok {
+					return apierrors.NewServiceUnavailable("down")
+				}
+				return c.Patch(ctx, o, p, opts...)
+			}}).Build()
+		r := &PlatformAgentReconciler{Client: cl, Scheme: scheme, Recorder: record.NewFakeRecorder(4), BuiltinSchedules: rows}
+		if err := r.reconcileHermesCron(ctx, agent, "img:1"); err != nil {
+			t.Fatal(err)
+		}
+		if hermesCronInEffect(agent) || hermesCronEnv(agent) != nil {
+			t.Fatalf("an unapplied list took effect: %+v", agent.Status.HermesCron)
+		}
+	})
+
+	t.Run("no write when nothing changed", func(t *testing.T) {
+		agent := a2aTestAgent()
+		agent.UID = "agent-uid"
+		writes := 0
+		cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(agent).WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
+			WithInterceptorFuncs(interceptor.Funcs{SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, o client.Object, opts ...client.SubResourceUpdateOption) error {
+				writes++
+				return c.SubResource(sub).Update(ctx, o, opts...)
+			}}).Build()
+		r := &PlatformAgentReconciler{Client: cl, Scheme: scheme, Recorder: record.NewFakeRecorder(4), BuiltinSchedules: rows}
+		for range 3 {
+			if err := r.reconcileHermesCron(ctx, agent, "img:1"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if writes != 1 {
+			t.Errorf("status writes over three unchanged passes = %d, want 1", writes)
+		}
+	})
 }
