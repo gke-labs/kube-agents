@@ -269,7 +269,7 @@ type TierMember struct {
 	// re-points every console entry at the new issuer's subjects.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=128
-	// +kubebuilder:validation:Pattern=`^[^,=\s\v\x85\p{Z}]+$`
+	// +kubebuilder:validation:Pattern=`^[^,=\s\v\x85\p{Z}\p{Cc}]+$`
 	// +required
 	User string `json:"user"`
 

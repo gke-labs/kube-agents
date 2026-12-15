@@ -72,7 +72,11 @@ func parseTierMembership(raw string) ([]TierMember, error) {
 		if !lib.ValidSubjectToken(tier) {
 			return nil, fmt.Errorf("%s: entry %q names tier %q, which isn't a subject token", EnvTierMembership, entry, tier)
 		}
-		if strings.Contains(tier, "=") || (backend == consoleBackend && strings.ContainsAny(user, " \t\r\n")) {
+		// A console subject is held to the login check's own rule
+		// (consoleSubjectUsable), so an entry no verified token could
+		// match fails here, at boot, instead of leaving its person at
+		// read.
+		if backend == consoleBackend && !consoleSubjectUsable(user) {
 			return nil, fmt.Errorf("%s: entry %q names a console person as %q; want the login token's subject", EnvTierMembership, entry, user)
 		}
 		// The key a turn is matched on (requesterSubject): a Google Chat id

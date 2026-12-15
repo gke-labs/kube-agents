@@ -8125,7 +8125,7 @@ spec:
                               re-points every console entry at the new issuer's subjects.
                             maxLength: 128
                             minLength: 1
-                            pattern: ^[^,=\s\v\x85\p{Z}]+$
+                            pattern: ^[^,=\s\v\x85\p{Z}\p{Cc}]+$
                             type: string
                         required:
                           - backend

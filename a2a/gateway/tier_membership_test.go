@@ -15,7 +15,7 @@ func TestParseTierMembership(t *testing.T) {
 	if err != nil || len(got) != 4 || got[0] != (TierMember{Backend: "gchat", User: "a@x.com", Tier: "oncall"}) || got[3].Backend != a2aEntraBackend {
 		t.Fatalf("parse = %+v, %v", got, err)
 	}
-	for _, bad := range []string{"gchat:u", "gchat=read", "teams:u=read", "gchat:a=b=oncall", "console:alice bob=read", "console:alice=read,console:alice=oncall", "a2a:svc=read", "gchat:u=on.call", "gchat:u=read,gchat:u=oncall", "gchat:Alice=read,gchat:alice=oncall", "gchat:=read", "a2a-entra:1A2B3C4D-5E6F-4A7B-8C9D-0E1F2A3B4C5D=read,a2a-entra:1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d=oncall"} {
+	for _, bad := range []string{"gchat:u", "gchat=read", "teams:u=read", "gchat:a=b=oncall", "console:alice bob=read", "console:al\x01ice=read", "console:alice\u00a0=read", "console:alice=read,console:alice=oncall", "a2a:svc=read", "gchat:u=on.call", "gchat:u=read,gchat:u=oncall", "gchat:Alice=read,gchat:alice=oncall", "gchat:=read", "a2a-entra:1A2B3C4D-5E6F-4A7B-8C9D-0E1F2A3B4C5D=read,a2a-entra:1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d=oncall"} {
 		if _, err := parseTierMembership(bad); err == nil {
 			t.Errorf("parse(%q) accepted a bad list", bad)
 		}
