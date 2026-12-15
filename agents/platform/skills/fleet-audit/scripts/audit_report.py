@@ -23814,6 +23814,18 @@ RECORD_REASON_CHARS = 300
 RECORD_MISSING_REASON = "no usable findings record came back from its child task"
 # A cluster `--record-file` names twice: neither result is used.
 RECORD_CONTESTED_TEXT = "--record-file names {cluster!r} more than once, so neither result was used"
+# A project in scope whose clusters the delegate tool's page didn't list: the
+# page names it among the projects listed elsewhere, as it names every project
+# when the resolved scope has no cluster map (its count unknown: #9649). None
+# of its clusters was delegated. `assemble --listing-unavailable` gives it a
+# `project/<id>` scope entry with this as its limitation, which `finish`
+# publishes as a coverage gap, so the report names why rather than carrying a
+# generic limitation.
+CLUSTER_LISTING_UNAVAILABLE = (
+    "cluster listing unavailable: the delegate tool listed none of this project's clusters, "
+    "so none was delegated or audited"
+)
+_PROJECT_ID = re.compile(r"\A[a-z][a-z0-9-]{4,28}[a-z0-9]\Z")
 # `--record-file`'s cluster, spelled as the child's scope entry names it
 # (`<project>/<location>/<cluster>`, the delegate call's parameters), as
 # fleet_drift.py's --vote-records and upgrade_retrospective.py's
@@ -24090,6 +24102,21 @@ def assemble_document(
     return document, refused
 
 
+def add_listing_unavailable(document: dict, projects: list[str]) -> None:
+    """Give each project the delegate tool's page didn't list its clusters for
+    a `project/<id>` scope entry carrying CLUSTER_LISTING_UNAVAILABLE, in place."""
+    scope = document.setdefault("scope", {})
+    clusters = scope.setdefault("clusters", [])
+    named = {str(e.get("name")) for e in clusters if isinstance(e, dict)}
+    for project in projects:
+        name = f"project/{project}"
+        if name in named:
+            continue
+        clusters.append({"name": name, "project": project, "location": "global", "checks_run": [],
+                         "limitations": CLUSTER_LISTING_UNAVAILABLE})
+        named.add(name)
+
+
 def merge_own_record(document: dict, own: dict) -> list[str]:
     """Add the parent's own record to `document`, in place: its skipped
     clusters, and its declared and resolved entries for clusters the document
@@ -24265,6 +24292,12 @@ def handle_assemble(args: argparse.Namespace) -> None:
     if own is not None and (own["clusters"] or own["findings"]):
         raise ValidationError("--own-records: the parent's own record must carry no scope entry or finding; those come from the children's records")
     pairs = parse_record_file_pairs(args.record_file) if args.record_file else []
+    unlisted = list(dict.fromkeys(args.listing_unavailable or []))
+    for project in unlisted:
+        if not _PROJECT_ID.match(project):
+            raise ValidationError(f"--listing-unavailable takes a project id, not {project[:100]!r}")
+    if not (pairs or args.manifest_file or unlisted):
+        raise ValidationError("assemble: give --record-file pairs, --manifest-file, or --listing-unavailable")
     out = Path(args.out or findings_path_for(audit_id))
     if not args.overwrite and _assembled_has_fills(out):
         raise SystemExit(
@@ -24285,6 +24318,7 @@ def handle_assemble(args: argparse.Namespace) -> None:
             except (OSError, UnicodeDecodeError) as exc:
                 results.append((target, path, f"(unreadable: {exc})"))
         document, refused = assemble_document(results, own, audit_id)
+    add_listing_unavailable(document, unlisted)
     for line in refused:
         log(f"assemble: {line}" if line.startswith("--own-records") else f"assemble: refused {line}")
     validate_findings(_with_pending_recommendations(document), audit_id)
@@ -29940,9 +29974,17 @@ def build_parser() -> argparse.ArgumentParser:
         "it with its digest beside it for `fill` and `finish --assembled`.",
     )
     assemble_parser.add_argument("--audit", required=True, help="Audit id.")
-    assemble_source = assemble_parser.add_mutually_exclusive_group(required=True)
+    assemble_source = assemble_parser.add_mutually_exclusive_group()
     assemble_source.add_argument("--record-file", action="append", metavar="PROJECT/LOCATION/CLUSTER=PATH", help="A cluster the parent delegated and its child's saved result (the delivery's `Saved verbatim to` path); the record must cover that cluster, and a delegated cluster with no usable record is listed as skipped. Repeat per delegated cluster, a failed child's included.")
     assemble_source.add_argument("--manifest-file", metavar="PATH", help="A collector manifest, drafted as `draft` does.")
+    assemble_parser.add_argument(
+        "--listing-unavailable",
+        action="append",
+        metavar="PROJECT",
+        help="A project in scope whose clusters the delegate tool's page didn't list: one it names among the projects "
+        "listed elsewhere. Each gets a scope entry naming the gap, `cluster listing unavailable`. Repeat per project; with "
+        "--record-file or --manifest-file, or alone when no cluster was listed.",
+    )
     assemble_parser.add_argument("--own-records", metavar="PATH", help="The parent's own working record (skipped, declared, resolved, searched), built with `record`.")
     assemble_parser.add_argument("--out", default=None, help="Write here rather than to the run's findings path.")
     assemble_parser.add_argument("--overwrite", action="store_true", help="Replace an assembled document whose recommendations `fill` already wrote.")

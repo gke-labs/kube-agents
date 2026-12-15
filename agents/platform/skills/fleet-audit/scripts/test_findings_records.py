@@ -572,6 +572,42 @@ class RecordsTest(unittest.TestCase):
         self.assertIn("has no scope entry in this record", err)
         self.assertEqual(json.loads(out.read_text())["findings"], [])
 
+    # assemble --listing-unavailable
+
+    def test_listing_unavailable_alone_names_the_gap_per_project(self):
+        out = self.dir / "findings.json"
+        rc, _, err = self.run_cmd(["assemble", "--audit", AUDIT, "--out", str(out),
+                                   "--listing-unavailable", "acme-prod", "--listing-unavailable", "acme-dev", "--listing-unavailable", "acme-prod"])
+        self.assertEqual(rc, 0, err)
+        document = json.loads(out.read_text())
+        self.assertEqual([c["name"] for c in document["scope"]["clusters"]], ["project/acme-prod", "project/acme-dev"])
+        for entry in document["scope"]["clusters"]:
+            self.assertEqual(entry["limitations"], audit_report.CLUSTER_LISTING_UNAVAILABLE)
+        audit_report.validate_findings(document, AUDIT)
+        gaps = audit_report.coverage_gaps(document)
+        self.assertTrue(all(audit_report.CLUSTER_LISTING_UNAVAILABLE in g for g in gaps), gaps)
+
+    def test_listing_unavailable_beside_the_records_keeps_both(self):
+        a = self.child_result("acme-prod/us-east1/prod-a", [finding("acme-prod/us-east1/prod-a")])
+        out = self.dir / "findings.json"
+        rc, _, err = self.run_cmd(["assemble", "--audit", AUDIT, "--out", str(out),
+                                   "--record-file", f"acme-prod/us-east1/prod-a={a}", "--listing-unavailable", "acme-dev"])
+        self.assertEqual(rc, 0, err)
+        names = [c["name"] for c in json.loads(out.read_text())["scope"]["clusters"]]
+        self.assertEqual(names, ["acme-prod/us-east1/prod-a", "project/acme-dev"])
+
+    def test_listing_unavailable_takes_only_a_project_id(self):
+        for bad in ("Acme", "acme/us-east1/prod", "x", "acme prod"):
+            with self.subTest(bad):
+                rc, _, err = self.run_cmd(["assemble", "--audit", AUDIT, "--out", str(self.dir / "f.json"), "--listing-unavailable", bad])
+                self.assertEqual(rc, 2)
+                self.assertIn("--listing-unavailable takes a project id", err)
+
+    def test_assemble_with_no_source_is_refused(self):
+        rc, _, err = self.run_cmd(["assemble", "--audit", AUDIT, "--out", str(self.dir / "f.json")])
+        self.assertEqual(rc, 2)
+        self.assertIn("give --record-file pairs, --manifest-file, or --listing-unavailable", err)
+
     # record --from-manifest
 
     def child_manifest(self, name="acme-prod/us-east1/prod-a", candidates=None, not_applicable=(), outcome="collected", **extra):

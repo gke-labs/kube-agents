@@ -212,6 +212,7 @@ func TestTheFleetAuditPersonaBuildsItsDocumentByAssembleAndFill(t *testing.T) {
 		"with nothing after the `=`",
 		"assemble --audit <audit id> --out <path> --manifest-file <manifest path>",
 		"never run `assemble` again to get round a refusal",
+		"`--listing-unavailable <project id>` for each project the delegate tool names among the \"Projects in scope whose clusters are listed elsewhere\"",
 		"fill --audit <audit id> --findings-file <path> --finding <id>",
 		"one call per finding",
 		"finish --audit <audit id> --findings-file <path> --assembled --store-only",

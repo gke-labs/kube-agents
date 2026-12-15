@@ -942,6 +942,7 @@ func assertTheRecordRoute(t *testing.T, label, prompt, audit, source, finishFlag
 	for _, part := range []string{
 		path,
 		"`assemble --audit " + audit + " --out <that path> " + source + "` once",
+		"`--listing-unavailable <project id>` for each project the delegate tool names among the projects whose clusters are listed elsewhere",
 		"`fill --audit " + audit + " --findings-file <that path> --finding <id>",
 		"once for each finding it lists",
 		"`finish --audit " + audit + " --findings-file <that path> --assembled " + finishFlag + "`",
@@ -989,7 +990,7 @@ func TestTheCollectorCanariesRunTheRecordRoute(t *testing.T) {
 				t.Errorf("the %s canary's prompt doesn't say %q", audit, part)
 			}
 		}
-		assertTheRecordRoute(t, audit, prompt, audit, "--record-file <project>/<location>/<cluster>=<that child's saved path> ...", "--no-collector-manifest")
+		assertTheRecordRoute(t, audit, prompt, audit, "--record-file <project>/<location>/<cluster>=<that child's saved path> ...", collectorRecordWaiver)
 	}
 }
 

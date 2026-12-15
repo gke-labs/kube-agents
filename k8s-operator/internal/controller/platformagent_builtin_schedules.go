@@ -107,11 +107,15 @@ const fleetAuditScripts = "/opt/kube-agents/scripts/fleet-audit/"
 // flag finish takes.
 func fleetAuditFinishSteps(audit, source, finishFlag string) string {
 	return "Then build the findings document with the skill's `audit_report.py`, on one findings path, `/tmp/findings-" + audit + ".json`: " +
-		"run `assemble --audit " + audit + " --out <that path> " + source + "` once; " +
+		"run `assemble --audit " + audit + " --out <that path> " + source + "` once, adding `--listing-unavailable <project id>` for each project the delegate tool names among the projects whose clusters are listed elsewhere; " +
 		"run `fill --audit " + audit + " --findings-file <that path> --finding <id> --action ... --rationale ... --risk ...` once for each finding it lists; " +
 		"and finish with `finish --audit " + audit + " --findings-file <that path> --assembled " + finishFlag + "`. " +
 		"Never write the document by hand or copy a child's text into it."
 }
+
+// collectorRecordWaiver is the collector canaries' finish flag: the parent holds no collector
+// manifest of its own, so it waives one, which publishes the run as partial, as on main.
+const collectorRecordWaiver = "--no-collector-manifest \"the cluster tasks ran the collector; each collection reached this run as its child's sealed record\""
 
 // collectorChildRecordSteps is the record route for an audit whose collector, collect.py, reads
 // one cluster (#9572). Each child collects its own cluster and returns its collection as a
@@ -129,7 +133,7 @@ func collectorChildRecordSteps(audit string) string {
 		"Give `assemble` one `--record-file` pair for each cluster you delegated; a cluster whose report has no `Saved verbatim to` line, or no report, gets its pair with nothing after the `=`. " +
 		fleetAuditFinishSteps(audit,
 			"--record-file <project>/<location>/<cluster>=<that child's saved path> ...",
-			"--no-collector-manifest \"the cluster tasks ran the collector; each collection reached this run as its child's sealed record\"") +
+			collectorRecordWaiver) +
 		" If `assemble` refuses a record, that cluster is not inspected: never edit a saved file or run `assemble` again."
 }
 
