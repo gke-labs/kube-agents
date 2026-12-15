@@ -4352,10 +4352,10 @@ def _incident_branch(session_id: str, payload: Dict[str, Any]) -> str:
     """
     if payload.get("kind") == INJECT_KIND_STALL:
         coords = (
+            _stall_field(payload, "project"),
+            _stall_field(payload, "location"),
             _stall_field(payload, "cluster"),
             _stall_field(payload, "namespace"),
-            STALL_LEDGER_OBJECT_KIND,
-            ",".join(_stall_object_names(_stall_rows(payload))),
             STALL_LEDGER_REASON,
         )
     else:

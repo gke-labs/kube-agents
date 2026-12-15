@@ -15433,6 +15433,8 @@ class TestIncidentTriagePullRequestLimit(unittest.TestCase):
     def test_controller_stall_participates_in_open_pr_opt_in_and_limit(self):
         stall_payload = {
             "kind": session_kv_server.INJECT_KIND_STALL,
+            "project": "proj-a",
+            "location": "us-central1",
             "cluster": "prod",
             "namespace": "ate-system",
             "objects": [{"object": "Deployment/ate-controller", "heuristic": "rollout-stalled", "stalled_for": "2h"}],
@@ -15444,6 +15446,23 @@ class TestIncidentTriagePullRequestLimit(unittest.TestCase):
         expected_branch = session_kv_server._incident_branch("k8s-evt-stall-1", stall_payload)
         self.assertTrue(expected_branch.startswith(self.PREFIX))
         self.assertEqual(self.reservations(), {(expected_branch, "k8s-evt-stall-1")})
+
+        # Same stalled namespace with a changed object set keeps the same branch so
+        # subsequent episodes revise the open PR rather than opening a duplicate.
+        stall_more_objects = dict(
+            stall_payload,
+            objects=stall_payload["objects"] + [{"object": "StatefulSet/valkey", "heuristic": "rollout-stalled", "stalled_for": "1h"}],
+        )
+        self.assertEqual(
+            session_kv_server._incident_branch("k8s-evt-stall-2", stall_more_objects),
+            expected_branch,
+        )
+
+        # Same bare cluster name in another project or location gets a distinct branch.
+        other_project = dict(stall_payload, project="proj-b")
+        other_location = dict(stall_payload, location="europe-west1")
+        self.assertNotEqual(session_kv_server._incident_branch("k8s-evt-stall-3", other_project), expected_branch)
+        self.assertNotEqual(session_kv_server._incident_branch("k8s-evt-stall-4", other_location), expected_branch)
 
         # Query emits two kanban_create calls (diagnosis + Open GitOps PR) when open_pull_request=True.
         query_pr = session_kv_server._build_agent_query(stall_payload, "k8s-evt-stall-1", open_pull_request=True)
