@@ -1028,13 +1028,49 @@ NO_PROXY_ENV = "NO_PROXY"
 NO_PROXY_ENV_LOWER = "no_proxy"
 NO_PROXY_SEPARATOR = ","
 NO_PROXY_CIDR_SEPARATOR = "/"
+NO_PROXY_ALL_WILDCARD = "*"
+NO_PROXY_WILDCARD_PREFIX = "*."
+NO_PROXY_DOT_PREFIX = "."
+NO_PROXY_PORT_SEPARATOR = ":"
+MAX_TCP_PORT = 65535
 IPV6_HOST_BRACKETS = "[]"
+IPV6_HOST_OPEN = "["
+IPV6_HOST_CLOSE = "]"
 HTTPS_PROXY_SCHEME_SEPARATOR = "://"
 HTTPS_PROXY_DEFAULT_SCHEME = "http"
+HTTPS_PROXY_TLS_SCHEME = "https"
+HTTPS_PROXY_TUNNEL_HOST_HEADER = "Host"
 HTTPS_PROXY_DEFAULT_PORT_BY_SCHEME: dict[str, int] = {
     "http": 80,
-    "https": 443,
 }
+API_RELAY_PROXIED_ATTR = "_kube_agents_via_proxy"
+# The Cloud API relay verifies upstream Google API certificates against the
+# image's public roots only, never against SSL_CERT_FILE (spec.proxy.caBundleRef),
+# unless the operator explicitly opts it in via CLOUD_API_RELAY_CA_BUNDLE_ENV
+# (rendered only when spec.proxy.trustCABundleForCloudAPIRelay is true).
+SYSTEM_CA_BUNDLE_PATH = "/etc/ssl/certs/ca-certificates.crt"
+CLOUD_API_RELAY_CA_BUNDLE_ENV = "CREDENTIAL_PROXY_CLOUD_API_RELAY_CA_BUNDLE"
+API_RELAY_TLS_VERIFY_FAILED_CODE = "UPSTREAM_TLS_VERIFY_FAILED"
+API_RELAY_OPT_IN_FIELD = "spec.proxy.trustCABundleForCloudAPIRelay"
+API_RELAY_EXEMPT_WILDCARD = "*.googleapis.com"
+# OpenSSL X509_V_ERR_* verify codes indicating an unknown/rejected CA issuer
+# chain (distinct from hostname/IP mismatch 62/64 or certificate expiry 9/10).
+X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT = 2
+X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT = 18
+X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN = 19
+X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY = 20
+X509_V_ERR_UNABLE_TO_VERIFY_LEAF_SIGNATURE = 21
+X509_V_ERR_CERT_UNTRUSTED = 27
+X509_V_ERR_CERT_REJECTED = 28
+API_RELAY_UNKNOWN_ISSUER_VERIFY_CODES = frozenset({
+    X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT,
+    X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT,
+    X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN,
+    X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY,
+    X509_V_ERR_UNABLE_TO_VERIFY_LEAF_SIGNATURE,
+    X509_V_ERR_CERT_UNTRUSTED,
+    X509_V_ERR_CERT_REJECTED,
+})
 # The method the MCP relay forwards with, and the Cloud API relay for a route
 # with a body check (api_policy.API_BODY_METHOD).
 API_RELAY_POST = "POST"
@@ -11328,6 +11364,44 @@ class ApiRelayConnectTimeout(OSError):
     """
 
 
+class ApiRelayProxyTLSInspectionError(ssl.SSLError):
+    """TLS verification failed against public roots inside an HTTPS proxy tunnel.
+
+    Raised when the Cloud API relay connects through an HTTPS proxy without the
+    explicit spec.proxy.trustCABundleForCloudAPIRelay opt-in and OpenSSL rejects
+    the certificate chain's issuer, which happens when the proxy re-signs TLS.
+    """
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self._message = message
+
+    def __str__(self) -> str:
+        return self._message
+
+
+def _public_roots_ssl_context() -> ssl.SSLContext:
+    """Build a verified TLS client context using system public roots only.
+
+    OpenSSL's load_default_certs() reads SSL_CERT_FILE and SSL_CERT_DIR, which
+    carry spec.proxy.caBundleRef when a proxy CA bundle is configured. Loading
+    the compiled-in OpenSSL or OS public CA bundle directly keeps the Cloud API
+    relay verifying against public roots alone unless the admin opts in.
+    """
+    paths = ssl.get_default_verify_paths()
+    for candidate in (paths.openssl_cafile, SYSTEM_CA_BUNDLE_PATH):
+        if candidate and os.path.isfile(candidate):
+            return ssl.create_default_context(cafile=candidate)
+    if paths.openssl_capath and os.path.isdir(paths.openssl_capath):
+        return ssl.create_default_context(capath=paths.openssl_capath)
+    # Fail closed with an empty verified store rather than reading SSL_CERT_FILE.
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.verify_mode = ssl.CERT_REQUIRED
+    context.check_hostname = True
+    context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN | ssl.VERIFY_X509_STRICT
+    return context
+
+
 def _https_proxy_url() -> str:
     """Return the configured HTTPS proxy URL, or '' when none is set."""
     if HTTPS_PROXY_ENV_LOWER in os.environ:
@@ -11335,28 +11409,95 @@ def _https_proxy_url() -> str:
     return os.environ.get(HTTPS_PROXY_ENV, "").strip()
 
 
-def _proxy_bypass(host: str) -> bool:
-    """Return True when `host` matches NO_PROXY / no_proxy (including CIDR entries)."""
-    if urllib.request.proxy_bypass(host):
-        return True
+def _tls_inspection_exempt_pattern(host: str) -> str:
+    """Return the wildcard domain to exempt from TLS inspection for `host`."""
+    cleaned = host.strip().rstrip(NO_PROXY_DOT_PREFIX).lower()
+    if NO_PROXY_DOT_PREFIX in cleaned:
+        _, _, parent = cleaned.partition(NO_PROXY_DOT_PREFIX)
+        if parent:
+            return f"{NO_PROXY_WILDCARD_PREFIX}{parent}"
+    return cleaned or API_RELAY_EXEMPT_WILDCARD
+
+
+def _parse_no_proxy_entry(entry: str) -> tuple[str, int | None] | None:
+    """Split a NO_PROXY entry into `(host_pattern, port)`, or `None` if malformed."""
+    if entry.startswith(IPV6_HOST_OPEN):
+        end = entry.find(IPV6_HOST_CLOSE)
+        if end <= 1:
+            return None
+        host_part = entry[1:end]
+        rest = entry[end + 1 :]
+        if not rest:
+            return host_part, None
+        if not rest.startswith(NO_PROXY_PORT_SEPARATOR):
+            return None
+        port_text = rest[len(NO_PROXY_PORT_SEPARATOR) :]
+        if not (port_text.isascii() and port_text.isdigit()):
+            return None
+        parsed_port = int(port_text)
+        if parsed_port < 1 or parsed_port > MAX_TCP_PORT:
+            return None
+        return host_part, parsed_port
+    if entry.count(NO_PROXY_PORT_SEPARATOR) == 1:
+        host_part, port_text = entry.split(NO_PROXY_PORT_SEPARATOR, 1)
+        if not host_part or not (port_text.isascii() and port_text.isdigit()):
+            return None
+        parsed_port = int(port_text)
+        if parsed_port < 1 or parsed_port > MAX_TCP_PORT:
+            return None
+        return host_part, parsed_port
+    return entry, None
+
+
+def _proxy_bypass(host: str, port: int | None = None) -> bool:
+    """Return True when `(host, port)` matches NO_PROXY / no_proxy (wildcard, DNS, IP, or CIDR)."""
     raw = os.environ.get(NO_PROXY_ENV_LOWER)
     if raw is None:
         raw = os.environ.get(NO_PROXY_ENV, "")
     if not raw:
         return False
-    try:
-        address = ipaddress.ip_address(host.strip(IPV6_HOST_BRACKETS))
-    except ValueError:
+    stripped_host = host.strip(IPV6_HOST_BRACKETS).rstrip(NO_PROXY_DOT_PREFIX).lower()
+    if not stripped_host:
         return False
+    try:
+        address: ipaddress.IPv4Address | ipaddress.IPv6Address | None = ipaddress.ip_address(stripped_host)
+    except ValueError:
+        address = None
     for entry in raw.split(NO_PROXY_SEPARATOR):
         candidate = entry.strip()
-        if NO_PROXY_CIDR_SEPARATOR not in candidate:
+        if not candidate:
             continue
-        try:
-            if address in ipaddress.ip_network(candidate, strict=False):
-                return True
-        except ValueError:
+        if candidate == NO_PROXY_ALL_WILDCARD:
+            return True
+        if NO_PROXY_CIDR_SEPARATOR in candidate:
+            if address is not None:
+                try:
+                    if address in ipaddress.ip_network(candidate, strict=False):
+                        return True
+                except ValueError:
+                    continue
             continue
+        parsed_entry = _parse_no_proxy_entry(candidate)
+        if parsed_entry is None:
+            continue
+        entry_host, entry_port = parsed_entry
+        if entry_port is not None and (port is None or entry_port != port):
+            continue
+        if address is not None:
+            try:
+                if address == ipaddress.ip_address(entry_host):
+                    return True
+            except ValueError:
+                continue
+            continue
+        dns_candidate = entry_host.strip().lower()
+        if dns_candidate.startswith(NO_PROXY_WILDCARD_PREFIX):
+            dns_candidate = dns_candidate[len(NO_PROXY_WILDCARD_PREFIX) - 1 :]
+        bare = dns_candidate.strip(NO_PROXY_DOT_PREFIX)
+        if not bare:
+            continue
+        if stripped_host == bare or stripped_host.endswith(f"{NO_PROXY_DOT_PREFIX}{bare}"):
+            return True
     return False
 
 
@@ -11369,14 +11510,21 @@ def _https_connection_via_proxy(
 ) -> http.client.HTTPSConnection:
     """Open an HTTPSConnection to `host:port`, tunneling via HTTPS_PROXY when configured."""
     proxy_url = _https_proxy_url()
-    if proxy_url and not _proxy_bypass(host):
+    if proxy_url and not _proxy_bypass(host, port):
         candidate = (
             proxy_url
             if HTTPS_PROXY_SCHEME_SEPARATOR in proxy_url
             else f"{HTTPS_PROXY_DEFAULT_SCHEME}{HTTPS_PROXY_SCHEME_SEPARATOR}{proxy_url}"
         )
-        parsed = urllib.parse.urlsplit(candidate)
+        try:
+            parsed = urllib.parse.urlsplit(candidate)
+        except ValueError as exc:
+            raise http.client.HTTPException("HTTPS_PROXY is not a valid URL") from exc
         scheme = parsed.scheme.lower()
+        if scheme == HTTPS_PROXY_TLS_SCHEME:
+            raise http.client.HTTPException(
+                "HTTPS_PROXY with https scheme is not supported for HTTP CONNECT tunneling"
+            )
         if scheme not in HTTPS_PROXY_DEFAULT_PORT_BY_SCHEME:
             raise http.client.HTTPException("HTTPS_PROXY has an unsupported scheme")
         proxy_host = parsed.hostname
@@ -11394,9 +11542,20 @@ def _https_connection_via_proxy(
             timeout=timeout,
             context=context,
         )
-        conn.set_tunnel(host, port)
+        tunnel_headers: dict[str, str] | None = None
+        bare_host = host.strip(IPV6_HOST_BRACKETS)
+        if NO_PROXY_PORT_SEPARATOR in bare_host:
+            tunnel_headers = {
+                HTTPS_PROXY_TUNNEL_HOST_HEADER: (
+                    f"{IPV6_HOST_OPEN}{bare_host}{IPV6_HOST_CLOSE}{NO_PROXY_PORT_SEPARATOR}{port}"
+                )
+            }
+        conn.set_tunnel(host, port, headers=tunnel_headers)
+        setattr(conn, API_RELAY_PROXIED_ATTR, True)
         return conn
-    return http.client.HTTPSConnection(host, port, timeout=timeout, context=context)
+    conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=context)
+    setattr(conn, API_RELAY_PROXIED_ATTR, False)
+    return conn
 
 
 class GoogleApiRelay:
@@ -11426,9 +11585,29 @@ class GoogleApiRelay:
         self._credentials: Any = None
         self._project_id = ""
         self._lock = threading.Lock()
-        # Built once: create_default_context loads the CA bundle, and a
-        # context is safe to share across connections.
-        self._tls_context = ssl.create_default_context()
+        # Built once and shared across connections. By default, verify against
+        # the system public roots only (ignoring SSL_CERT_FILE so
+        # spec.proxy.caBundleRef never silently intercepts the Cloud API relay).
+        # Opt into the combined proxy CA bundle only when the operator renders
+        # CLOUD_API_RELAY_CA_BUNDLE_ENV from spec.proxy.trustCABundleForCloudAPIRelay.
+        resolved_ca_file = os.environ.get(CLOUD_API_RELAY_CA_BUNDLE_ENV, "").strip()
+        self._uses_proxy_ca_bundle = False
+        if resolved_ca_file:
+            try:
+                self._tls_context = ssl.create_default_context(cafile=resolved_ca_file)
+                self._uses_proxy_ca_bundle = True
+            except (OSError, ssl.SSLError) as exc:
+                # Never crash the broker at startup on a malformed or missing
+                # spec.proxy.caBundleRef Secret; fail closed to public roots
+                # only so other routes stay up while TLS-inspected Google calls
+                # fail closed.
+                LOGGER.warning(
+                    "Cloud API relay CA bundle could not be loaded (%s); falling back to public roots only",
+                    type(exc).__name__,
+                )
+                self._tls_context = _public_roots_ssl_context()
+        else:
+            self._tls_context = _public_roots_ssl_context()
 
     def authorization_header(self) -> str:
         """`Bearer <token>` for the broker's identity, refreshed if it has lapsed."""
@@ -11539,6 +11718,21 @@ class GoogleApiRelay:
                 raise ApiRelayConnectTimeout(
                     f"connect to {host} did not complete in {API_RELAY_CONNECT_TIMEOUT_S}s"
                 ) from exc
+            except ssl.SSLCertVerificationError as exc:
+                if (
+                    getattr(connection, API_RELAY_PROXIED_ATTR, False)
+                    and not self._uses_proxy_ca_bundle
+                    and exc.verify_code in API_RELAY_UNKNOWN_ISSUER_VERIFY_CODES
+                ):
+                    exempt = _tls_inspection_exempt_pattern(host)
+                    raise ApiRelayProxyTLSInspectionError(
+                        f"TLS certificate verification for {host} failed against the public roots "
+                        f"through the HTTPS proxy; the proxy appears to be re-signing TLS traffic. "
+                        f"Exempt {exempt} from TLS inspection at the proxy, or set "
+                        f"{API_RELAY_OPT_IN_FIELD}: true to trust spec.proxy.caBundleRef for the "
+                        f"Cloud API relay (which lets the proxy read the relay's access token)."
+                    ) from exc
+                raise
             # http.client's timeout is per socket operation, not total. The
             # deadline is applied by re-arming the socket before each read
             # with whatever is left of it. The reference is taken once:
@@ -24023,6 +24217,20 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 },
             )
             return None
+        except ApiRelayProxyTLSInspectionError as exc:
+            LOGGER.warning(
+                "%s upstream TLS verification failed request_id=%s host=%s reason=%s",
+                label,
+                request_id,
+                host,
+                exc,
+                extra=failed,
+            )
+            self._json(
+                HTTPStatus.BAD_GATEWAY,
+                {"error": str(exc), "code": API_RELAY_TLS_VERIFY_FAILED_CODE},
+            )
+            return None
         except (OSError, http.client.HTTPException) as exc:
             LOGGER.warning(
                 "%s upstream unreachable request_id=%s host=%s type=%s",
@@ -24519,6 +24727,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                         else {}
                     ),
                 )
+            except ApiRelayProxyTLSInspectionError:
+                raise
             except ApiRelayConnectTimeout as exc:
                 raise billing_export.UpstreamFailure(type(exc).__name__) from exc
             except TimeoutError as exc:
@@ -24532,10 +24742,13 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 parsed = None
             return billing_export.Response(upstream.status, parsed, upstream.over_cap)
 
-        if rule_id == api_policy.BILLING_QUERY_RULE:
-            finish(runner.run_query(json.loads(checked_body), call))
-        else:
-            finish(runner.read_results(segments[-1], results_query, call))
+        try:
+            if rule_id == api_policy.BILLING_QUERY_RULE:
+                finish(runner.run_query(json.loads(checked_body), call))
+            else:
+                finish(runner.read_results(segments[-1], results_query, call))
+        except ApiRelayProxyTLSInspectionError as exc:
+            refused(HTTPStatus.BAD_GATEWAY, API_RELAY_TLS_VERIFY_FAILED_CODE, str(exc))
 
     def _api_relay_body(
         self, request_id: str, rule_id: str, audit: Callable[..., dict[str, Any]]
