@@ -303,6 +303,16 @@ RUN cd /opt/kube-agents/scripts/fleet-audit \
     && PYTHONDONTWRITEBYTECODE=1 python3 fleet_drift.py --help | grep -q -- --vote-records \
     && PYTHONDONTWRITEBYTECODE=1 python3 upgrade_retrospective.py --help | grep -q -- --merge-reviews \
     && su node -s /bin/sh -c 'cd /opt/kube-agents/scripts/fleet-audit && PYTHONDONTWRITEBYTECODE=1 python3 -c "import sys; sys.path[:0] = [\".\"]; import collect; assert collect._upgrade_readiness() is not None"'
+# A helper script's client for its delegate socket (SW-1,
+# a2a/worker-adapter/scriptdelegate.go): a script run on a scriptsOnly profile
+# that delegates imports delegate_client from here to ask for script children
+# and wait for them. Under the script root, root-owned and read-only to the
+# worker's user like the scripts that import it; standard library only, which
+# the import below, as the worker's user, checks. The directory first, so it
+# is 0755 (the fleet-audit block above says why).
+RUN mkdir -p /opt/kube-agents/scripts/lib
+COPY --chmod=0644 agents/platform/scripts/delegate_client.py /opt/kube-agents/scripts/lib/delegate_client.py
+RUN su node -s /bin/sh -c 'cd / && PYTHONDONTWRITEBYTECODE=1 python3 -I -c "import sys; sys.path.insert(0, \"/opt/kube-agents/scripts/lib\"); import delegate_client"'
 # git for that skill's local half: the working copy `clone` unpacks from a
 # bundle, and `commit` and `publish` on it. It holds no credential; the profile
 # namespace's NetworkPolicy bounds the pod's egress. deploy/shared/worker-gitconfig,
