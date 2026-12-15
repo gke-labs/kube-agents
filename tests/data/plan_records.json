@@ -359,6 +359,24 @@
       "valid": false,
       "project": true,
       "text": "---\ntype: plan\nid: PLN-2026-014\nphases: [\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "unquoted dates as the title, intent and a phase name",
+      "valid": true,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: 2026-12-12\nstatus: active\ndate: '2026-12-12'\nintent: 2026-12-12T10:00:00Z\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: 2026-1-5\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 7\n    cites: acme/gitops#301\n- name: prod\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "two phase names that are one date spelled two ways",
+      "valid": true,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: active\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: 2026-1-5\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 7\n    cites: acme/gitops#301\n- name: 2026-01-05\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
+    },
+    {
+      "name": "quiet-for days past float's range",
+      "valid": false,
+      "project": true,
+      "text": "---\ntype: plan\nid: PLN-2026-014\ntitle: Roll the checkout-api liveness fix to prod\nstatus: active\ndate: '2026-12-12'\nintent: Stop checkout-api's warm-up crash loop in prod without a second outage.\nsources:\n- type: pr\n  ref: acme/gitops#297\n- type: issue\n  ref: acme/gitops#301\nphases:\n- name: staging\n  approved: true\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#310\n  - kind: quiet-for\n    days: 9999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999\n    cites: acme/gitops#301\n- name: prod\n  approved: false\n  gate:\n  - kind: pr-merged\n    ref: acme/gitops#311\n---\n\nWhy the phases are ordered this way, the rollback, and what done means.\n"
     }
   ]
 }

@@ -203,6 +203,49 @@ func planKeyNoun(allowed map[string]bool) string {
 	return "gate item"
 }
 
+// planIndexLines renders a plan's intent and phases for the index, so a
+// recalled plan carries its goal, what is approved and each gate. A value
+// of the wrong shape is left out; only a valid plan is indexed.
+// decision_memory.py's render_for_index writes the same lines.
+func planIndexLines(m RecordMeta) []string {
+	var lines []string
+	if intent, ok := m.Intent.(string); ok && strings.TrimSpace(intent) != "" {
+		lines = append(lines, "Intent: "+strings.TrimSpace(intent))
+	}
+	phases, _ := m.Phases.([]any)
+	for i, p := range phases {
+		phase, ok := p.(map[string]any)
+		if !ok {
+			continue
+		}
+		name, _ := phase["name"].(string)
+		state := "not approved"
+		if ok, _ := phase["approved"].(bool); ok {
+			state = "approved"
+		}
+		var gates []string
+		items, _ := phase["gate"].([]any)
+		for _, it := range items {
+			item, ok := it.(map[string]any)
+			if !ok {
+				continue
+			}
+			kind, _ := item["kind"].(string)
+			kind = strings.TrimSpace(kind)
+			if kind == PlanGateQuietFor {
+				days, _ := item["days"].(float64)
+				cites, _ := item["cites"].(string)
+				gates = append(gates, fmt.Sprintf("%s %g days, cites %s", kind, days, strings.TrimSpace(cites)))
+				continue
+			}
+			ref, _ := item["ref"].(string)
+			gates = append(gates, kind+" "+strings.TrimSpace(ref))
+		}
+		lines = append(lines, fmt.Sprintf("Phase %d, %s (%s): %s", i+1, strings.TrimSpace(name), state, strings.Join(gates, "; ")))
+	}
+	return lines
+}
+
 // planRecordDirs gives <root>/plan and <root>/plans for each knowledge
 // root, with a trailing decision or lesson leaf dropped, cleaned and each
 // once. A directory with a segment starting with a dot is left out: the
