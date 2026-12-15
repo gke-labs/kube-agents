@@ -319,3 +319,20 @@ func TestTheReadingsSweepSwitchReachesTheBrokerFromTheCR(t *testing.T) {
 		t.Errorf("CREDENTIAL_PROXY_VCS_READINGS rendered %d times, want 1", n)
 	}
 }
+
+// An install turns the broker's shared proposal listing on the same way, so
+// its name has to stay out of the reserved set too.
+func TestTheProposalListingSwitchReachesTheBrokerFromTheCR(t *testing.T) {
+	const name = "CREDENTIAL_PROXY_VCS_PROPOSAL_LISTING"
+	agent := a2aTestAgent()
+	agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{
+		Env: []corev1.EnvVar{{Name: name, Value: "on"}},
+	}
+	env := buildCredentialProxyEnvForPlugins(agent, nil, allBrokerCallersOwned, credentialProxyProfileConfig{})
+	if got, ok := brokerEnvValue(env, name); !ok || got != "on" {
+		t.Errorf("%s = %q (present %v), want on from spec.deployment.env", name, got, ok)
+	}
+	if n := brokerEnvCount(env, name); n != 1 {
+		t.Errorf("%s rendered %d times, want 1", name, n)
+	}
+}

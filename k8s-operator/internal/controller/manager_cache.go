@@ -79,9 +79,11 @@ import (
 func ManagerCacheOptions() cache.Options {
 	return cache.Options{
 		// managedFields is the largest part of most cached objects and
-		// nothing in this operator reads it: the one consumer of a
-		// managedFields ownership claim is the drift detector
-		// (cmd/drift-detector), a separate process with its own live client.
+		// nothing in this operator reads it from the cache. The drift
+		// detector (cmd/drift-detector) is a separate process with its own
+		// live client, and the foreign pod-template field report
+		// (foreign_template_fields.go) reads it only from the object an apply
+		// returns and from the uncached reader, never from this store.
 		// Stripping it on the way into the store is upstream's own
 		// suggestion for this, and it is safe for the read-modify-write
 		// paths here because ObjectMeta.ManagedFields is omitempty: a nil

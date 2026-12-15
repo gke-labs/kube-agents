@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -91,85 +92,99 @@ func TestAContainerDroppedForItsNameIsNotNamedTwice(t *testing.T) {
 // A CR volume whose source is an inference key Secret, directly or as a
 // projected source, is left out of the rendered Pod with every mount naming
 // it, on the agent container, init containers and sidecars, and
-// VolumesDropped names it under InferenceKeySourceDropped. A volume beside it
-// is kept, with its mounts.
+// VolumesDropped names it under InferenceKeySourceDropped, on either volume
+// list. A volume beside it is kept, with its mounts.
 func TestAVolumeSourcingAnInferenceKeyIsLeftOut(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		source corev1.VolumeSource
-		secret string
-	}{
-		{"a secret volume of a class's key", corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "test-agent-inference-key-curator"}},
-			"test-agent-inference-key-curator"},
-		{"a projected source of the caller-key map", corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{Sources: []corev1.VolumeProjection{
-			{ConfigMap: &corev1.ConfigMapProjection{LocalObjectReference: corev1.LocalObjectReference{Name: "settings"}}},
-			{Secret: &corev1.SecretProjection{LocalObjectReference: corev1.LocalObjectReference{Name: agentv1alpha1.InferenceCallerKeysSecretName}}},
-		}}}, agentv1alpha1.InferenceCallerKeysSecretName},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			mounts := []corev1.VolumeMount{{Name: "keys", MountPath: "/keys"}, {Name: "scratch", MountPath: "/scratch"}}
-			agent := brokerPodAgent()
-			agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{
-				SidecarVolumes:    []corev1.Volume{{Name: "keys", VolumeSource: tc.source}},
-				ExtraVolumes:      []corev1.Volume{{Name: "scratch", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}},
-				ExtraVolumeMounts: mounts,
-				Sidecars:          []corev1.Container{{Name: "reader", Image: "example.com/reader:1", VolumeMounts: mounts}},
-				InitContainers:    []corev1.Container{{Name: "prep", Image: "example.com/prep:1", VolumeMounts: mounts}},
-			}
-			pod := renderHostPathPod(t, agent)
-			if podHasSecretSource(pod, tc.secret) {
-				t.Errorf("a volume sourcing Secret %s is in the Pod", tc.secret)
-			}
-			if !hasVolume(pod.Volumes, "scratch") {
-				t.Error("the volume beside it is not in the Pod")
-			}
-			seen := map[string]bool{}
-			for _, c := range append(append([]corev1.Container{}, pod.InitContainers...), pod.Containers...) {
-				switch c.Name {
-				case "platform-agent", "reader", "prep":
-					seen[c.Name] = true
-				default:
-					continue
+	for _, list := range []string{"sidecarVolumes", "extraVolumes"} {
+		for _, tc := range []struct {
+			name   string
+			source corev1.VolumeSource
+			secret string
+		}{
+			{"a secret volume of a class's key", corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "test-agent-inference-key-curator"}},
+				"test-agent-inference-key-curator"},
+			// The rule reads the form of the name, for a PlatformAgent of any name
+			// (agentv1alpha1.IsInferenceKeySecretName).
+			{"a secret volume with the key form and another name in front", corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "other-agent-inference-key-agent"}},
+				"other-agent-inference-key-agent"},
+			{"a projected source of the caller-key map", corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{Sources: []corev1.VolumeProjection{
+				{ConfigMap: &corev1.ConfigMapProjection{LocalObjectReference: corev1.LocalObjectReference{Name: "settings"}}},
+				{Secret: &corev1.SecretProjection{LocalObjectReference: corev1.LocalObjectReference{Name: agentv1alpha1.InferenceCallerKeysSecretName}}},
+			}}}, agentv1alpha1.InferenceCallerKeysSecretName},
+		} {
+			t.Run(tc.name+" on "+list, func(t *testing.T) {
+				mounts := []corev1.VolumeMount{{Name: "keys", MountPath: "/keys"}, {Name: "scratch", MountPath: "/scratch"}}
+				keys := corev1.Volume{Name: "keys", VolumeSource: tc.source}
+				scratch := corev1.Volume{Name: "scratch", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}
+				agent := brokerPodAgent()
+				agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{
+					ExtraVolumeMounts: mounts,
+					Sidecars:          []corev1.Container{{Name: "reader", Image: "example.com/reader:1", VolumeMounts: mounts}},
+					InitContainers:    []corev1.Container{{Name: "prep", Image: "example.com/prep:1", VolumeMounts: mounts}},
 				}
-				var names []string
-				for _, m := range c.VolumeMounts {
-					names = append(names, m.Name)
+				if list == "extraVolumes" {
+					agent.Spec.Deployment.ExtraVolumes = []corev1.Volume{keys, scratch}
+				} else {
+					agent.Spec.Deployment.SidecarVolumes = []corev1.Volume{keys}
+					agent.Spec.Deployment.ExtraVolumes = []corev1.Volume{scratch}
 				}
-				joined := "," + strings.Join(names, ",") + ","
-				if strings.Contains(joined, ",keys,") {
-					t.Errorf("container %s still mounts the left-out volume", c.Name)
+				pod := renderHostPathPod(t, agent)
+				if podHasSecretSource(pod, tc.secret) {
+					t.Errorf("a volume sourcing Secret %s is in the Pod", tc.secret)
 				}
-				if !strings.Contains(joined, ",scratch,") {
-					t.Errorf("container %s lost its mount of the kept volume", c.Name)
+				if !hasVolume(pod.Volumes, "scratch") {
+					t.Error("the volume beside it is not in the Pod")
 				}
-			}
-			for _, name := range []string{"platform-agent", "reader", "prep"} {
-				if !seen[name] {
-					t.Errorf("container %s is not in the Pod", name)
+				seen := map[string]bool{}
+				for _, c := range append(append([]corev1.Container{}, pod.InitContainers...), pod.Containers...) {
+					switch c.Name {
+					case "platform-agent", "reader", "prep":
+						seen[c.Name] = true
+					default:
+						continue
+					}
+					var names []string
+					for _, m := range c.VolumeMounts {
+						names = append(names, m.Name)
+					}
+					joined := "," + strings.Join(names, ",") + ","
+					if strings.Contains(joined, ",keys,") {
+						t.Errorf("container %s still mounts the left-out volume", c.Name)
+					}
+					if !strings.Contains(joined, ",scratch,") {
+						t.Errorf("container %s lost its mount of the kept volume", c.Name)
+					}
 				}
-			}
-			msg := hostPathDroppedMessage(agent, false, pluginVolumes{known: true})
-			want := `spec.deployment.sidecarVolumes[0] "keys" (Secret ` + tc.secret + `)`
-			if !strings.Contains(msg, want) {
-				t.Errorf("VolumesDropped message %q does not name %s", msg, want)
-			}
-			if got := volumesDroppedReason(agent, pluginVolumes{known: true}); got != inferenceKeySourceDroppedReason {
-				t.Errorf("reason %q, want %q", got, inferenceKeySourceDroppedReason)
-			}
-		})
+				for _, name := range []string{"platform-agent", "reader", "prep"} {
+					if !seen[name] {
+						t.Errorf("container %s is not in the Pod", name)
+					}
+				}
+				msg := hostPathDroppedMessage(agent, false, pluginVolumes{known: true})
+				want := `spec.deployment.` + list + `[0] "keys" (Secret ` + tc.secret + `)`
+				if !strings.Contains(msg, want) {
+					t.Errorf("VolumesDropped message %q does not name %s", msg, want)
+				}
+				if got := volumesDroppedReason(agent, pluginVolumes{known: true}); got != inferenceKeySourceDroppedReason {
+					t.Errorf("reason %q, want %q", got, inferenceKeySourceDroppedReason)
+				}
+			})
+		}
 	}
 }
 
-// A Secret volume of another agent's key, or of a Secret merely named like
-// one, is not an inference key source here, and is kept.
+// A Secret volume of a Secret merely named like an inference key (no class
+// after the infix), or of a Secret with another name, is not an inference
+// key source, and is kept. A name with the whole form is left out for a
+// PlatformAgent of any name (TestAVolumeSourcingAnInferenceKeyIsLeftOut).
 func TestAnotherSecretVolumeIsKept(t *testing.T) {
 	agent := brokerPodAgent()
 	agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{ExtraVolumes: []corev1.Volume{
-		{Name: "other-agent", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "other-agent-inference-key-agent"}}},
+		{Name: "other-secret", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "other-agent-settings"}}},
 		{Name: "bare-infix", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: "test-agent-inference-key-"}}},
 	}}
 	pod := renderHostPathPod(t, agent)
-	for _, name := range []string{"other-agent", "bare-infix"} {
+	for _, name := range []string{"other-secret", "bare-infix"} {
 		if !hasVolume(pod.Volumes, name) {
 			t.Errorf("volume %s is not in the Pod", name)
 		}
@@ -231,6 +246,54 @@ func TestAStagedBridgeWithARefusedSecurityContextSaysTheOperatorReplacesIt(t *te
 			agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{Sidecars: []corev1.Container{c}}
 			if msg := containersDroppedMessage(agent, ps); !strings.Contains(msg, tc.want) {
 				t.Errorf("message %q, want it to say %q", msg, tc.want)
+			}
+		})
+	}
+}
+
+// A declared bridge whose securityContext the operator refuses is left out
+// of the rendered Pod, and the operator renders its own bridge in its place,
+// once: by name, by BRIDGE_CONCURRENCY, or by image. The condition's text
+// says so (TestAStagedBridgeWithARefusedSecurityContextSaysTheOperatorReplacesIt);
+// this pins the Pod.
+func TestAPrivilegedDeclaredBridgeIsReplacedByTheOperatorsBridge(t *testing.T) {
+	const crImage = "example.com/" + a2aBridgeImageName + ":cr"
+	for _, tc := range []struct {
+		name   string
+		bridge corev1.Container
+	}{
+		{"by name", corev1.Container{Name: a2aBridgeContainerName, Image: "example.com/cr-bridge:1"}},
+		{"by BRIDGE_CONCURRENCY", corev1.Container{Name: "my-bridge", Image: "example.com/cr-bridge:1",
+			Env: []corev1.EnvVar{{Name: "BRIDGE_CONCURRENCY", Value: "2"}}}},
+		{"by image", corev1.Container{Name: "my-bridge", Image: crImage}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := tc.bridge
+			c.SecurityContext = &corev1.SecurityContext{Privileged: ptr.To(true)}
+			if !a2aIsBridgeSidecar(c) {
+				t.Fatal("the sidecar is not taken as a bridge; the case can't stand")
+			}
+			agent := a2aTestAgent()
+			agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{Sidecars: []corev1.Container{c}}
+			if a2aBridgeDeclared(agent) {
+				t.Error("a bridge left out for its securityContext counts as the declared bridge")
+			}
+			spec := buildPodTemplateSpec(agent, "h", "h", "h", "h", nil, renderOptions{imageVolumeSupported: true}).Spec
+			assertNoDuplicateContainerName(t, spec)
+			bridges := 0
+			for _, pc := range append(slices.Clone(spec.InitContainers), spec.Containers...) {
+				if pc.Image == c.Image || pc.Name == "my-bridge" {
+					t.Errorf("the Pod carries the declared bridge %q (%s)", pc.Name, pc.Image)
+				}
+				if pc.Name == a2aBridgeContainerName {
+					bridges++
+					if pc.SecurityContext != nil && pc.SecurityContext.Privileged != nil && *pc.SecurityContext.Privileged {
+						t.Error("the bridge in the Pod is privileged")
+					}
+				}
+			}
+			if bridges != 1 {
+				t.Errorf("the Pod has %d containers named %q, want the operator's one; it has %v", bridges, a2aBridgeContainerName, podContainerNames(spec))
 			}
 		})
 	}

@@ -725,11 +725,13 @@ func buildDispatchJobBudget(agent *agentv1alpha1.PlatformAgent, tmpl *corev1.Pod
 			// count the expected pods and refuses evictions only by
 			// failing closed. MaxProfileCeiling bounds every install
 			// ceiling, and the ceiling bounds every pod the dispatcher
-			// holds, every kind and tier counted, so the healthy count
-			// never reaches it and disruptionsAllowed stays 0. A
+			// holds, every kind and tier counted, but for the script
+			// share's runs (#9351), which sit outside it and which
+			// MaxProfileScriptReserve bounds. So the healthy count never
+			// reaches their sum and disruptionsAllowed stays 0. A
 			// profile's concurrency is no bound: it caps each kind of
 			// task (top-level, children) on its own.
-			MinAvailable: ptr.To(intstr.FromInt32(agentv1alpha1.MaxProfileCeiling)),
+			MinAvailable: ptr.To(intstr.FromInt32(agentv1alpha1.MaxProfileCeiling + agentv1alpha1.MaxProfileScriptReserve)),
 			// A pod that isn't Ready isn't running a task (it hasn't
 			// started one, or it is failing), so a drain may evict it:
 			// the budget holds only pods doing work.

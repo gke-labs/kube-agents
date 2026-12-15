@@ -201,6 +201,9 @@ var credentialProxyExecTierEnvDropped = map[string]bool{
 	credentialProxySessionRevocationsEnvVar: true,
 	credentialProxyNATSURLEnvVar:            true,
 	a2aNATSCAFileEnv:                        true,
+	// The external MCP server list: the relay is the stateful broker's, and
+	// an exec pod mounts no credential of a server.
+	externalMCPServersEnv: true,
 }
 
 func credentialProxyExecTierName(agent *agentv1alpha1.PlatformAgent) string {
@@ -454,7 +457,9 @@ func buildCredentialProxyExecTierDeployment(agent *agentv1alpha1.PlatformAgent, 
 		c.EnvFrom = envFrom
 		mounts := c.VolumeMounts[:0]
 		for _, m := range c.VolumeMounts {
-			if !dropped[m.Name] && !forgeMounts[m.MountPath] {
+			// The external MCP server list is a SubPath of the policy volume
+			// too; its credentials are Secret volumes, dropped by source.
+			if !dropped[m.Name] && !forgeMounts[m.MountPath] && m.MountPath != externalMCPServersMountPath {
 				mounts = append(mounts, m)
 			}
 		}

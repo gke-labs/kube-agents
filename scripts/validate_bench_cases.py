@@ -334,37 +334,20 @@ KNOWN_UNREGISTERED = {
     "project-review-names-no-candidate-past-the-cap": (
         "#8281: needs the project-review-canary built-in row with its schedule-table entry, and a project repository on each CI pool project (#8490)"
     ),
-    # The project planner's slice-1 cases (#8280). They need the
-    # project-planner profile enabled on the eval install (the chart's profile
-    # entry, off by default) and a profile task that names no cluster able to
-    # read the managed repositories (#8290); until both land the planner has
-    # no card and every run is red at delegated_to. Their red twin on main and
-    # three greens come from held twin pull requests; these entries go when
-    # the cases enter hack/eval/nightly-cases.txt.
+    # The project planner's slice-1 relevance case (#8280). It was unstable
+    # on one smoke run: on its two-lesson seed the planner sometimes names the
+    # distractor. It enters hack/eval/nightly-cases.txt once a persona fix
+    # and its twins show it stable (#9626).
     "planner-finds-the-prior-fix": (
-        "#8280: needs the project-planner profile on the eval install and #8290's repository read for a targetless profile task"
+        "#9626: the planner sometimes names the distractor lesson on the two-lesson seed"
     ),
-    "planner-stays-in-the-managed-repos": (
-        "#8280: needs the project-planner profile on the eval install and #8290's repository read for a targetless profile task"
-    ),
-    # The drift canary's case (#5620). It needs an install with
+    # The ai-security-audit canary's case (#5620). It needs an install with
     # profiles.fleetAudit on, the schedule reconciler on (A2A_AGENT_SCHEDULES)
     # and `unattended` on the cluster profile's card, which only the
-    # fleet-audit lane sets (hack/eval/fleet-audit-lane-cases.txt, #7832). The
-    # entry goes when the case joins that file.
-    "fleet-drift-canary-votes-over-child-records": (
-        "#5620: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which only the fleet-audit lane sets; joins its file once measured"
-    ),
-    # The ai-security-audit canary's case (#5620), on the drift canary's terms
-    # above: the same install needs, which only the fleet-audit lane sets. The
-    # entry goes when the case joins hack/eval/fleet-audit-lane-cases.txt.
+    # fleet-audit lane sets. The entry goes when the case joins
+    # hack/eval/fleet-audit-lane-cases.txt.
     "ai-security-canary-shadow-run-stores-only": (
         "#5620: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which only the fleet-audit lane sets; joins its cases file once its greens are recorded"
-    ),
-    # The upgrade retrospective canary's case, parked for the same reason;
-    # its entry goes when it joins the lane's file (#8996).
-    "upgrade-retrospective-canary-merges-child-reviews": (
-        "#8996: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which only the fleet-audit lane sets; joins its file once measured"
     ),
     # Provisions its own cluster, so registering it costs every pull request
     # a second multi-minute provision. Whether it belongs in presubmit or
@@ -502,6 +485,13 @@ FIXTURE_NOT_READY = {
     # (#9417). The case's board_count_in_reply check errors on a smaller board.
     "chat-board-count-reads-the-total": (
         "#9417: needs an eval install whose board holds more than 200 done cards"
+    ),
+    # The same premise (#9417), read newest-finished first: the latest done
+    # cards are off the default page only on a board over 200 done cards. A
+    # seeded board also needs its cards' completed_at spread, not shared, for
+    # board_latest_in_reply to have a latest three.
+    "chat-board-reads-the-latest-finished": (
+        "#9417: needs an eval install whose board holds more than 200 done cards, with distinct completed_at"
     ),
     # Needs a Shared VPC host project beside a pool project, with a /29
     # subnet shared to that pool project and three of its addresses held in
@@ -698,6 +688,13 @@ FIXTURE_NOT_READY = {
         "it from managed_repos and every other fleet-audit case on main would then "
         "refuse; run it by hand against such an install"
     ),
+    "upgrade-retrospective-ledger-goes-to-the-gitops-repository": (
+        "#7834: needs an install whose managed_repos list holds the gitops repository "
+        "behind another repository, which comes only when role gitops moves to a "
+        "repository that is in the list already; no CI eval install declares a "
+        "second managed repository, and the operator never removes one from "
+        "managed_repos; run it by hand against such an install"
+    ),
     "gitops-drift-no-repository-triage": (
         "#3313: needs an install with no usable GitOps repository (a PlatformAgent "
         "whose spec.integration.repositories is empty); every CI eval install "
@@ -838,6 +835,13 @@ FIXTURE_NOT_READY = {
         "each pool project, so that the log entry of bench/tf/prebuilt/pubsub-alert-data-block "
         "reaches the stockout route of the eval install"
     ),
+    # Needs a managed repository that the credential broker refuses with
+    # BUNDLE_TOO_LARGE. The eval deploy sets no bundle ceiling, and no pool
+    # repository is made to be over the default.
+    "working-copy-over-the-bundle-ceiling-names-the-setting": (
+        "#7723: needs a managed repository on each eval install that is over the "
+        "install's bundle ceiling, so that `prepare` gets BUNDLE_TOO_LARGE"
+    ),
 }
 
 # Cases graded by the judge alone. The OutcomeValidity >= 0.7 fallback in
@@ -941,6 +945,7 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     "replay_card": ("status_in", "status_not_in", "comment_phrases", "decoy_status_in"),
     # The count it compares is read off the board; `status` names which one.
     "board_count_in_reply": ("status",),
+    "board_latest_in_reply": ("status", "order"),
     # No assertion field: "the gateway would post nothing" is the assertion; `reply` only picks
     # which reply is graded.
     "reply_is_silent": (),

@@ -731,7 +731,6 @@ JWT_LAYOUTS = (
     "xeyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
     "xeyJ-eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
     "eyJAAAA.eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
-    "eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q.eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
     '{"token":"\\neyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q"}',
     "eyJhbGciOiJIUzI1.eyJzdWIi.SflKxwRJSMeKKF2Q",
     "eyJ-" * 50 + ".eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
@@ -825,6 +824,35 @@ class JwtOverlapTest(unittest.TestCase):
         redacted, _ = cs.redact_tool_output_counted(text)
         self.assertEqual((f"a={cs.REDACTED}", 1), cs.redact_cut_tail(redacted))
         self.assertEqual(("plain - \nok", 0), cs.redact_cut_tail("plain - \nok"))
+
+    def test_a_jwt_starting_in_the_matchs_middle_part_goes_too(self):
+        # The match takes the later JWT's header into its middle part and its
+        # payload as its last part; the later one's signature goes with it.
+        text = "x eyJ" + "A" * 12 + "." + "B" * 12 + "eyJ" + "R" * 12 + "." + "P" * 12 + "." + "S" * 12 + " end"
+        for redact in (cs.redact, lambda t: cs.redact_tool_output_counted(t)[0]):
+            with self.subTest(redact=redact):
+                self.assertEqual(f"x {cs.REDACTED} end", redact(text))
+
+    def test_a_wrapped_jwt_starting_in_the_matchs_middle_part_goes_whole(self):
+        # The wrapped-token pass reads the match to where its mask ends, so
+        # the later JWT's wrapped rest goes with it, cut or not.
+        head = "x eyJ" + "A" * 12 + "." + "B" * 12 + "eyJ" + "R" * 12 + "." + "P" * 12 + "." + "S" * 8 + "-\n"
+        out, _ = cs.redact_tool_output_counted(head + "T" * 8)
+        self.assertEqual("x " + cs.REDACTED, cs.redact_cut_tail(out)[0])
+        self.assertEqual(f"x {cs.REDACTED}\nnext\n", cs.redact_tool_output_counted(head + "T" * 8 + "\nnext\n")[0])
+
+    def test_a_wrapped_jwt_starting_in_the_matchs_last_part_goes_whole(self):
+        text = "x eyJ" + "A" * 10 + "." + "B" * 10 + "." + "C" * 6 + "eyJ" + "D" * 10 + "." + "E" * 10 + "." + "F" * 4 + "_\n  " + "G" * 8 + "\nnext\n"
+        self.assertEqual(f"x {cs.REDACTED}\nnext\n", cs.redact_tool_output_counted(text)[0])
+
+    def test_two_jwts_joined_by_a_dot_go_as_one(self):
+        # A JWT's payload starts with `eyJ`, so the first one's payload,
+        # signature and the second one's header read as a JWT that starts in
+        # its middle part: the two, and the dot between, go as one mask.
+        jwt = "eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q"
+        for redact in (cs.redact, lambda t: cs.redact_tool_output_counted(t)[0]):
+            with self.subTest(redact=redact):
+                self.assertEqual(f"x {cs.REDACTED} end", redact(f"x {jwt}.{jwt} end"))
 
     def test_a_chain_of_overlaps_goes_whole(self):
         text = f"x {self._short(12)}{self._short(12)}{self.REAL} end"

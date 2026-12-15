@@ -45,7 +45,8 @@ a **harness**, with the model chosen through LiteLLM (`harness.model`). Models g
 LiteLLM only (#2922).
 
 **Harness-agnostic.** Nothing may require one harness's specific functionality. Claude Code
-is the design center. Antigravity is the alternative and has to keep working.
+is the design center. Antigravity is experimental and internal only, off unless its
+existing gates are set.
 
 ### Persona format
 
@@ -65,8 +66,8 @@ mcp.yaml                MCP servers the persona needs, by reference to brokered 
 A thin **adapter** per harness runs at task start, in the worker, and writes that harness's
 own configuration into a **per-task configuration directory outside the task's workspace**, so
 the agent, which can write its working directory, can't change the configuration it runs
-under. Claude Code and Antigravity get the first
-two adapters. An adapter only maps: anything a harness can't express is dropped with a
+under. Antigravity, which is experimental and internal only, has no
+adapter. An adapter only maps: anything a harness can't express is dropped with a
 warning, never a hard failure, so no persona can depend on one harness's feature. Task
 parameters (for example the target cluster) reach the agent as a preamble the dispatcher
 renders into the first message, so the persona stays static and harness-neutral.
@@ -359,7 +360,15 @@ paths:
   The gateway stamps the depth onto the submission's authority block from its own record of
   the chain, never from anything the submitting task sends, and a submission without one (an
   older gateway's) reads as depth 1. A user schedule's chain counts too: its run's block, like
-  every trigger run's, names the `trigger` backend. When admission stalls over a cap, the
+  every trigger run's, names the `trigger` backend. Amended 12/11 (#9351): a script share (`scriptReserve`) sits outside the ceiling, for top-level script runs only (a
+  trigger naming a profile script, which runs no model). While it is above 0 a script run waits
+  for the share and never takes a ceiling slot, and no other task takes the share; a script
+  child is a child, placed on the ceiling. It defaults to 2 when a bound profile declares
+  `spec.scripts`, and 0 otherwise, which keeps script runs on the shared slots as before. A
+  script run the dispatcher re-adopts after a restart goes back into the share when its lease
+  record says it held a slot there; a record from an older dispatcher puts it on the ceiling.
+  Under Job mode the profile namespace's Job pod quota is twice the ceiling and the share
+  together. When admission stalls over a cap, the
   dispatcher's warning names the cap and counts the tasks holding slots by kind and side.
   Amended 12/11 (#9356): the interactive reserve is `max(1, ceiling / 3)` rounded to the
   nearest, not up. Rounded up, both reserves took a slot at ceilings 7, 10, 13 and so on, so
@@ -377,7 +386,7 @@ leave open:
 
 - **Settings.** The operator renders a dispatch ConfigMap, `<agent>-a2a-dispatch`, from
   `spec.harness.tuning.profiles` and the bound profiles, every value resolved, and the
-  dispatcher watches it. It carries the ceiling and both reserves, each profile's tiers,
+  dispatcher watches it. It carries the ceiling, both reserves and the script share, each profile's tiers,
   concurrency, queue timeout and deadline (the dispatcher derives each profile's durables from
   its tiers and draining tiers, and the config is written compact; #5479), and four intervals: `leaseSeconds`
   (default 90), `renewSeconds` (20; a lease is at least three renewals),
@@ -434,7 +443,7 @@ leave open:
   `proxyToken` with no cluster that carries the trigger. The broker admits a report credential to
   the audit-report routes and refuses it on every other route, `/v1/exec` included (#5619). The one exception is the seven
   version-control read verbs, for a schedule the broker's table (`REPORT_VCS_READ_SCHEDULES`) lists on its profile; the table
-  ships empty. The worker sends a report credential only on the audit-report routes and those read verbs, so its other calls
+  ships empty. The worker sends a report credential only on the audit-report routes, on those read verbs and on the three proposal write verbs (`publish`, `proposal-create`, `proposal-update`), which the broker refuses for it today, so its other calls
   go as a task with no `proxyToken`'s do.
   Both verifiers, the broker and the kube-proxy gate also read one more `proxyToken` with no
   cluster, a claims-only credential: `requester` and `interactive`, no permit, trigger or
@@ -464,8 +473,8 @@ leave open:
   session-signing key never verifies a profile worker's, the callout's or the kube-proxy gate's.
   The gateway mints with it, behind `A2A_MINT_RUN_CLAIMS` (off by default), for a person's own
   session turn ([spec-a2a-payloads.md](spec-a2a-payloads.md), "Session turn credential").
-  The [unattended write permit](unattended-write-permit.md) design proposes named version-control
-  routes on both lists for a run that holds its permit; the lists are as stated here until then.
+  The [unattended write permit](unattended-write-permit.md) design names version-control
+  routes on both lists for a run that holds its permit. The worker's list has them already; the broker's list is as stated here until its gate reads the permit.
   Any other task with a trigger and no cluster gets no `proxyToken`, and the dispatcher logs the
   trigger as dropped. The tier must be `unattended` exactly, because that's the only tier a grant
   binds a trigger at. When the submission's
