@@ -820,6 +820,16 @@ MUTATIONS: list[Mutation] = [
         "which admits a caller with no role on every route",
     ),
     Mutation(
+        "A3-session-reaches-the-api-relay",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    (API_RELAY_PREFIX, (CALLER_ROLE_SHELL, CALLER_ROLE_PROFILE)),\n",
+         "    (API_RELAY_PREFIX, (CALLER_ROLE_SHELL, CALLER_ROLE_PROFILE, CALLER_ROLE_SESSION)),\n"),
+        "test_A3_the_session_role_does_not_reach_the_api_relay",
+        "let a session pod read through the Cloud API relay too, since it "
+        "already reaches the exec route -- the relay's profile check passes "
+        "each role but the profile role, so no task target holds that read",
+    ),
+    Mutation(
         "A3-role-verbs-as-a-string",
         "agents/platform/scripts/credential_proxy.py",
         ('        if not isinstance(verbs, frozenset):\n            raise TypeError(\n',

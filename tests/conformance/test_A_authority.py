@@ -1977,6 +1977,43 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                     with open(stored, encoding="utf-8") as level:
                         self.assertEqual(broker.DIAL_PROPOSE, level.read().strip())
 
+    def test_A3_the_session_role_does_not_reach_the_api_relay(self) -> None:
+        # The route row holds the routes of the profile role, the Cloud API
+        # relay among them. This row holds the relay for the session role. The
+        # table does not name the role on the relay, and the handler's
+        # authentication step refuses a session caller on the relay's prefix
+        # and on four reads under it. The relay's profile check answers None
+        # for each role but the profile role (profile_api_relay_refusal), so it
+        # does not hold a session caller that the table admits. The exec route,
+        # which the table gives the session role, is the control.
+        cp = h.credential_proxy
+        session = cp.CALLER_ROLE_SESSION
+        self.assertNotIn(session, dict(cp.ROUTE_ROLES)[cp.API_RELAY_PREFIX])
+        principal = cp.Principal(workload="w", uid="u", role=session, pod="p", pod_uid="u")
+
+        def authenticated(method: str, path: str) -> tuple[object, list]:
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.authenticator = types.SimpleNamespace(authenticate=lambda headers: principal)
+            handler.headers = email.message.Message()
+            handler.command, handler.path = method, path
+            replies: list = []
+            handler._json = lambda status, payload: replies.append((int(status), payload))
+            return handler._authenticated(), replies
+
+        admitted, replies = authenticated("POST", "/v1/exec")
+        self.assertIs(principal, admitted, replies)
+        for method, path in (
+            ("GET", cp.API_RELAY_PREFIX),
+            ("GET", cp.API_RELAY_PREFIX + "monitoring.googleapis.com/v3/projects/proj-a/timeSeries"),
+            ("GET", cp.API_RELAY_PREFIX + "monitoring.googleapis.com/v3/projects/proj-a/timeSeries?pageSize=5"),
+            ("GET", cp.API_RELAY_PREFIX + "container.googleapis.com/v1/projects/proj-a/locations/-/clusters"),
+            ("POST", cp.API_RELAY_PREFIX + "logging.googleapis.com/v2/entries:list"),
+        ):
+            with self.subTest(method=method, refused=path):
+                admitted, replies = authenticated(method, path)
+                self.assertIsNone(admitted)
+                self.assertEqual((403, "CALLER_ROLE_FORBIDDEN"), (replies[0][0], replies[0][1]["code"]), replies)
+
     def test_A3_the_vcs_dispatch_refuses_a_profile_caller_ahead_of_the_body(self) -> None:
         # The permit row calls profile_vcs_refusal. This one drives the
         # dispatch, so a dispatch that stops asking the verb set or the permit
