@@ -1,0 +1,76 @@
+name: Config Connector Instance Metadata Sweep
+
+# Each month, re-run the Config Connector instance metadata sweep
+# (hack/kcc-instance-metadata-sweep.py) against the CRDs of the latest Config
+# Connector release, as docs/designs/config-connector-node-metadata.md asks.
+# `scripts/kcc_sweep_latest_release.py` holds the rules.
+#
+# The run is red when the release has something the reviewed record
+# (k8s-api-proxy/pkg/k8sapiproxy/testdata/kcc-instance-metadata.json) doesn't
+# account for, and it then opens or updates one tracking issue with the
+# release tag and the sweep's lines. A release that only lacks kinds the record
+# already has is green. The run reads public files of github.com only: no
+# cluster, and no credential beyond the job's own token.
+#
+# The job writes with its own GITHUB_TOKEN. An issue that GITHUB_TOKEN opens
+# starts no other workflow, so this cannot start a loop. A dispatch is a dry
+# run unless `dry_run` is turned off; the monthly run writes.
+
+on:
+  schedule:
+    - cron: "23 7 3 * *" # the 3rd of each month
+  #checkov:skip=CKV_GHA_7:One boolean, passed through env to a shell test. No input goes into a shell line
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Print what the run would write to the tracking issue and write nothing
+        type: boolean
+        default: true
+
+# One run at a time, so two runs never read the issues together and open the
+# tracking issue twice.
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  sweep:
+    name: Sweep the latest Config Connector release
+    # The guard keeps the monthly run off a fork, where nobody reads it.
+    if: github.repository == 'gke-labs/kube-agents'
+    runs-on: ubuntu-latest
+    # A backstop: a run downloads about 900 files (19 MB at v1.163.0).
+    timeout-minutes: 30
+    permissions:
+      contents: read # check out the sweep and the record
+      issues: write # open or update the tracking issue
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: ".agent-python-version"
+
+      # The sweep reads CRDs with PyYAML. The hashed lock is the conformance
+      # suite's, the one lock of the repository that pins it.
+      - name: Install dependencies
+        run: |
+          python -m pip install --disable-pip-version-check --require-hashes --only-binary :all: \
+            -r tests/conformance/requirements.txt
+
+      - name: Sweep the latest release
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: |
+          if [ "${DRY_RUN}" = "true" ]; then
+            python scripts/kcc_sweep_latest_release.py --report --dry-run
+          else
+            python scripts/kcc_sweep_latest_release.py --report
+          fi

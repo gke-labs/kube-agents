@@ -147,6 +147,12 @@ broker's word list doesn't derive. The broker's tables
 Re-run `hack/kcc-instance-metadata-sweep.py --check` against the latest Config Connector release
 monthly, and on any Config Connector bump. Customers' Config Connector versions move without us, and
 a bare short name a newer release adds is only caught by this re-run outside JSON and YAML output.
+`.github/workflows/kcc-instance-metadata-sweep.yml` does the monthly re-run
+(`scripts/kcc_sweep_latest_release.py`). It is red, and opens or updates one tracking issue, when the
+release has something the record doesn't account for. A release can lag the commit the record was
+taken from, and a line that only says the release lacks a kind the record has fails nothing. The
+job reads releases only: the broker reads an unlisted word in a covered group as one of the table's
+kinds, so a kind added upstream is held to the table's read forms until it's reviewed.
 
 ## Where it applies
 
