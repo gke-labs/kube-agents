@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/yaml"
@@ -177,6 +179,9 @@ func TestEachTierRendersAClusterRoleAndNoBinding(t *testing.T) {
 		if role.Kind != "ClusterRole" || role.Name != wantName {
 			t.Errorf("%s.yaml is %s %s, want ClusterRole %s", e.Name, role.Kind, role.Name, wantName)
 		}
+		if role.Labels[tierPermissionsTierLabel] != e.Name {
+			t.Errorf("%s's ClusterRole tier label = %q, want %q", e.Name, role.Labels[tierPermissionsTierLabel], e.Name)
+		}
 		if role.Annotations[tierPermissionsHashAnnotation] != e.Hash {
 			t.Errorf("%s's ClusterRole hash = %q, want %q", e.Name, role.Annotations[tierPermissionsHashAnnotation], e.Hash)
 		}
@@ -238,8 +243,17 @@ func TestTiersPastTheBudgetRenderDenyAll(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := bundle.Data["e.yaml"]; ok || len(bundle.Data) != 4 {
-		t.Errorf("bundle keys = %d (e.yaml present: %v), want a-d only", len(bundle.Data), ok)
+	// The deny-all tier keeps its key, as a ClusterRole with no rules, so a
+	// bundle applied without pruning overwrites a role applied earlier.
+	if len(bundle.Data) != 5 {
+		t.Errorf("bundle keys = %d, want a-e", len(bundle.Data))
+	}
+	var denyRole rbacv1.ClusterRole
+	if err := yaml.UnmarshalStrict([]byte(bundle.Data["e.yaml"]), &denyRole); err != nil {
+		t.Fatal(err)
+	}
+	if denyRole.Name != "kubeagents-tier."+agent.Namespace+".e" || len(denyRole.Rules) != 0 || denyRole.Annotations[tierPermissionsHashAnnotation] != last.Hash {
+		t.Errorf("e's ClusterRole = %s with %d rules and hash %q, want the same name with no rules and the deny-all hash", denyRole.Name, len(denyRole.Rules), denyRole.Annotations[tierPermissionsHashAnnotation])
 	}
 	for _, cm := range []*corev1.ConfigMap{perms, bundle} {
 		size := 0
@@ -436,5 +450,65 @@ func TestTheTierPermissionsFileHasACap(t *testing.T) {
 	}
 	if _, err := buildA2ATierPermissionsConfigMap(agent, entries[:100]); err != nil {
 		t.Errorf("a file under the cap: %v", err)
+	}
+}
+
+// A rule given twice is one rule in the file, with the hash of one: rules are
+// listType=atomic, so the CRD lets a tier repeat one.
+func TestARepeatedRuleRendersOnce(t *testing.T) {
+	agent := a2aTestAgent()
+	rule := agentv1alpha1.TierRule{APIGroups: []string{""}, Resources: []string{"pods"}, Verbs: []string{"get"}}
+	once, _ := tierPermissionsEntries(agent.Namespace, []agentv1alpha1.Tier{tierWithPermissions("sre", rule)})
+	twice, _ := tierPermissionsEntries(agent.Namespace, []agentv1alpha1.Tier{tierWithPermissions("sre", rule, rule)})
+	if len(twice[0].Kubernetes.Rules) != 1 {
+		t.Errorf("a rule given twice renders %d rules, want 1", len(twice[0].Kubernetes.Rules))
+	}
+	if twice[0].Hash != once[0].Hash {
+		t.Errorf("a rule given twice hashes %s, want %s as given once", twice[0].Hash, once[0].Hash)
+	}
+}
+
+// failsOnConfigMap refuses writes of the ConfigMap called name.
+type failsOnConfigMap struct {
+	client.Client
+	name string
+}
+
+func (c *failsOnConfigMap) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+	if _, ok := obj.(*corev1.ConfigMap); ok && obj.GetName() == c.name {
+		return apierrors.NewForbidden(schema.GroupResource{Resource: "configmaps"}, c.name, errors.New("refused by a test webhook"))
+	}
+	return c.Client.Patch(ctx, obj, patch, opts...)
+}
+
+func (c *failsOnConfigMap) Create(ctx context.Context, obj client.Object, opts ...client.CreateOption) error {
+	if _, ok := obj.(*corev1.ConfigMap); ok && obj.GetName() == c.name {
+		return apierrors.NewForbidden(schema.GroupResource{Resource: "configmaps"}, c.name, errors.New("refused by a test webhook"))
+	}
+	return c.Client.Create(ctx, obj, opts...)
+}
+
+// A tier permissions render that fails stays inside tier permissions: the
+// tiers file is still applied, the pass goes on (no error), and the condition
+// is False/RenderFailed with the cause.
+func TestAFailedTierPermissionsRenderDoesNotStopTheReconcile(t *testing.T) {
+	agent := a2aTestAgent()
+	r, c, _ := a2aGateTestReconciler(t, agent)
+	ctx := context.Background()
+	for _, tier := range fixtureTiers() {
+		tier := tier
+		mustCreate(ctx, t, c, &tier)
+	}
+	r.Client = &failsOnConfigMap{Client: c, name: a2aTierPermissionsName(agent)}
+	outcome, err := r.applyA2ATiers(ctx, agent, nil)
+	if err != nil {
+		t.Fatalf("a refused tier permissions write failed the pass: %v", err)
+	}
+	if !outcome.decided || outcome.condition == nil || outcome.condition.Status != metav1.ConditionFalse ||
+		outcome.condition.Reason != tierPermissionsRenderFailed || !strings.Contains(outcome.condition.Message, "refused by a test webhook") {
+		t.Errorf("outcome = %+v, want a decided False RenderFailed condition naming the cause", outcome)
+	}
+	if err := c.Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: a2aTiersName(agent)}, &corev1.ConfigMap{}); err != nil {
+		t.Errorf("the tiers file wasn't applied: %v", err)
 	}
 }

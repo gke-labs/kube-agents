@@ -4855,10 +4855,11 @@ fi
   echo "TASKS holds max_consumers=${live_consumers} but this PlatformAgent needs ${required_consumers}:" >&2
   echo "  ` + sessionsIs + `, each session ` + perSessionWhat + `," >&2
 ` + warmNote + `  echo "  plus ` + reserve + ` reserved for the standing durables, the web rail and tasks/get replays." >&2
-` + bridgeNote + `  echo "Provisioning does not change this limit on an existing stream, and it could not be" >&2
-  echo "edited anyway: nats-server refuses a max_consumers change on a stream that exists," >&2
+` + bridgeNote + `  echo "Provisioning does not change this limit on an existing stream. A nats-server before 2.12" >&2
+  echo "  refuses any max_consumers change on a stream that exists:" >&2
   echo "  \"stream configuration update can not change MaxConsumers\"" >&2
-  echo "and the bus this operator renders is pinned to nats:2.11, where that refusal holds." >&2
+  echo "On a bus whose servers all run 2.12 or later the change is accepted, but provisioning" >&2
+  echo "  does not make it yet." >&2
 ` + fitsInRefusal + workersFit + `  if [ "${fits}" -ge 1 ]; then
     echo "So either lower spec.harness.tuning.maxSessions to at most ${fits} - the most a" >&2
     echo "  stream holding ${live_consumers} consumers has room for, with ` + reserve + ` of them reserved and" >&2
@@ -8532,7 +8533,10 @@ type a2aProvisionState struct {
 	// reconcile has to look again: the next publisher run, or the moment
 	// the document goes stale, whichever is first; zero for no deadline.
 	scopeCondition *metav1.Condition
-	scopeRequeue   time.Duration
+	// scopeClustersCondition is the ScopeClustersListed condition
+	// (scopeClustersListedCondition), nil without an ok document.
+	scopeClustersCondition *metav1.Condition
+	scopeRequeue           time.Duration
 	// tierPermissions is the TierPermissionsRendered condition applyA2ATiers
 	// decided; the status writers carry it (tierPermissionsConditionCurrent,
 	// setTierPermissionsCondition). Undecided when Tiers couldn't be read.
@@ -8705,14 +8709,20 @@ func (r *PlatformAgentReconciler) reconcileA2ANetworkFences(ctx context.Context,
 	// renders a fence that the held path removes, or that fences the gateway
 	// the render path then creates; a stale miss skips it for one pass on the
 	// refusal path only (on the render path reconcileA2A picks it up).
-	if err := r.Get(ctx, types.NamespacedName{Name: a2aGatewayName(agent), Namespace: agent.Namespace}, &appsv1.Deployment{}); err == nil {
+	// Only a gateway this agent controls: another agent's Deployment can have
+	// this name (an agent named "<this>-a2a" renders "<this>-a2a-gateway" as
+	// its own agent Deployment), and fencing it would confine that agent's
+	// pods with this one's gateway policy.
+	gatewayDep := &appsv1.Deployment{}
+	switch err := r.Get(ctx, types.NamespacedName{Name: a2aGatewayName(agent), Namespace: agent.Namespace}, gatewayDep); {
+	case err == nil && metav1.IsControlledBy(gatewayDep, agent):
 		fences = append(fences,
 			a2aGatewayFencePolicyWithOperatorPeer(agent, r.OperatorNamespace),
 			// Its egress policy goes with it, on the same terms (#6553).
 			r.a2aGatewayEgressPolicy(ctx, agent, dnsClusterIPs),
 		)
 		gatewayFenced = true
-	} else if !errors.IsNotFound(err) {
+	case err != nil && !errors.IsNotFound(err):
 		return false, false, false, err
 	}
 	// The dispatcher's fence, on the gateway's terms: its metrics listener
@@ -9130,6 +9140,7 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 		return state, err
 	}
 	state.scopeCondition = scopeOutcome.condition
+	state.scopeClustersCondition = scopeOutcome.clustersCondition
 	state.scopeRequeue = scopeOutcome.requeue
 
 	// The built-in AgentSchedules (platformagent_builtin_schedules.go).
@@ -9350,13 +9361,19 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 				// so it goes out only on the refusal it fixes; the pod
 				// log still says what happened either way.
 				//
-				// No way out it names is a stream edit, because
+				// No way out it names is a stream edit. Before 2.12,
 				// max_consumers is the one limit nats-server will not
-				// change on a stream that exists — an update carrying
-				// a different MaxConsumers comes back "stream
-				// configuration update can not change MaxConsumers",
-				// and the bus this operator renders is pinned to
-				// nats:2.11, where that holds. What is left is
+				// change on a stream that exists (an update carrying a
+				// different MaxConsumers comes back "stream
+				// configuration update can not change MaxConsumers");
+				// a bus whose servers all run 2.12 or later takes the
+				// change (the controller package's
+				// TestAMaxConsumersChangeOnAnExistingStreamFollowsTheServerVersion
+				// pins both, single-server and R3; on a mixed bus a
+				// 2.11 replica keeps the old width), but provisioning
+				// does not make it yet (#9620), and an edit by hand
+				// needs bus credentials most installs don't hand out.
+				// What is left is
 				// lowering maxSessions until the budget fits the
 				// stream — or, where the CR declares a bridge sidecar
 				// with more workers than the bridge's default, its
@@ -9546,6 +9563,7 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	// applied (calloutGeneration, below) its only error direction is a false
 	// negative that gatewayHeld's requeue clears.
 	dep := buildA2AGatewayDeployment(agent)
+	withA2ASpanExportEnv(&dep.Spec.Template.Spec, a2aGatewayContainerName, a2aSpanExportEnv(agent, a2aGatewaySpanServiceSuffix, r.resolveA2ASpanCollector(ctx, agent)))
 	if err := ctrl.SetControllerReference(agent, dep, r.Scheme); err != nil {
 		return state, err
 	}

@@ -45,8 +45,8 @@ import (
 // Size: a ConfigMap holds 1 MiB, and one Tier at the CRD's limits renders to
 // more than that. Tiers are taken in name order until tierPermissionsBudget
 // is spent; each one after that renders deny-all (no rules, and an error),
-// which kube-proxy refuses every request, and is left out of
-// the ClusterRole bundle. The TierPermissionsRendered condition names them.
+// which kube-proxy refuses every request, and its ClusterRole in the bundle
+// has no rules. The TierPermissionsRendered condition names them.
 const (
 	a2aTierPermissionsKey = "tier-permissions.json"
 	// tierPermissionsHashAnnotation is on each rendered ClusterRole: the
@@ -67,15 +67,20 @@ const (
 	tierPermissionsBudget = 700 * 1024
 	// tierPermissionsFileCap is the most tier-permissions.json may take with
 	// the deny-all entries past the budget, which the budget doesn't count.
-	// Past it the pass fails with an error naming the count, rather than at
+	// Past it the render fails with an error naming the count (RenderFailed), rather than at
 	// the ConfigMap's own 1 MiB limit with an opaque apply error.
 	tierPermissionsFileCap = 960 * 1024
 
-	tierPermissionsRenderedCondition = "TierPermissionsRendered"
-	tierPermissionsAllRendered       = "AllRendered"
-	tierPermissionsOverBudget        = "OverBudget"
-	tierPermissionsAllRenderedFormat = "%d tier(s) with permissions rendered"
-	tierPermissionsOverBudgetFormat  = "tier(s) %s render deny-all: their rules don't fit the space left for tier permissions (about %d KiB), so they render with no rules; shorten those tiers' rules"
+	tierPermissionsRenderedCondition  = "TierPermissionsRendered"
+	tierPermissionsAllRendered        = "AllRendered"
+	tierPermissionsOverBudget         = "OverBudget"
+	tierPermissionsRenderFailed       = "RenderFailed"
+	tierPermissionsAllRenderedFormat  = "%d tier(s) with permissions rendered"
+	tierPermissionsRenderFailedFormat = "tier permissions not rendered, so the last rendered files stay in place: %v"
+	// tierPermissionsMessageLimit keeps a failure's message well inside a
+	// condition message's 32768 characters.
+	tierPermissionsMessageLimit     = 1024
+	tierPermissionsOverBudgetFormat = "tier(s) %s render deny-all: their rules don't fit the space left for tier permissions (about %d KiB), so they render with no rules; shorten those tiers' rules"
 )
 
 func a2aTierPermissionsName(agent *agentv1alpha1.PlatformAgent) string {
@@ -285,15 +290,16 @@ func buildA2ATierPermissionsConfigMap(agent *agentv1alpha1.PlatformAgent, entrie
 	}, nil
 }
 
-// buildTierRBACConfigMap renders each tier with rules into <agent>-tier-rbac,
-// one key per tier (<tier>.yaml, its ClusterRole). A deny-all tier gets no
-// ClusterRole. It returns nil when no tier has one.
+// buildTierRBACConfigMap renders each tier that sets permissions into
+// <agent>-tier-rbac, one key per tier (<tier>.yaml, its ClusterRole). A
+// deny-all tier keeps its key, as a ClusterRole with no rules under the same
+// name: a consumer that applies the bundle without pruning then overwrites a
+// role it applied earlier, rather than keeping its old rules. (A deleted
+// Tier's key is gone, so removing its role takes a pruning consumer.) It
+// returns nil when no tier sets permissions.
 func buildTierRBACConfigMap(agent *agentv1alpha1.PlatformAgent, entries []a2aTierPermissionsEntry) (*corev1.ConfigMap, error) {
 	data := map[string]string{}
 	for _, e := range entries {
-		if e.Error != "" {
-			continue
-		}
 		raw, err := yaml.Marshal(tierClusterRole(agent.Namespace, e))
 		if err != nil {
 			return nil, err
@@ -374,6 +380,23 @@ func wantTierPermissionsCondition(agent *agentv1alpha1.PlatformAgent, rendered i
 		c.Message = fmt.Sprintf(tierPermissionsOverBudgetFormat, strings.Join(denied, ", "), tierPermissionsBudget/1024)
 	}
 	return c
+}
+
+// tierPermissionsFailedCondition is the condition for a pass whose render
+// failed (the file over its cap, a ConfigMap write refused): the last files
+// rendered stay in place.
+func tierPermissionsFailedCondition(agent *agentv1alpha1.PlatformAgent, err error) *metav1.Condition {
+	msg := fmt.Sprintf(tierPermissionsRenderFailedFormat, err)
+	if len(msg) > tierPermissionsMessageLimit {
+		msg = strings.ToValidUTF8(msg[:tierPermissionsMessageLimit], "")
+	}
+	return &metav1.Condition{
+		Type:               tierPermissionsRenderedCondition,
+		Status:             metav1.ConditionFalse,
+		Reason:             tierPermissionsRenderFailed,
+		Message:            msg,
+		ObservedGeneration: agent.Generation,
+	}
 }
 
 // tierPermissionsOutcome is what a pass decided about TierPermissionsRendered.

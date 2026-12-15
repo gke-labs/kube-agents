@@ -878,6 +878,8 @@ func TestCheckTargetKeys(t *testing.T) {
 		"a location and no cluster":     {map[string]any{"project": "p", "location": "l"}, false},
 		"a cluster and no location":     {map[string]any{"project": "p", "cluster": "c"}, false},
 		"an empty location and cluster": {map[string]any{"project": "p", "location": "", "cluster": ""}, false},
+		"an empty location, a cluster":  {map[string]any{"project": "p", "location": "", "cluster": "c"}, false},
+		"a location, an empty cluster":  {map[string]any{"project": "p", "location": "l", "cluster": ""}, false},
 		"a null cluster":                {map[string]any{"project": "p", "location": "l", "cluster": nil}, false},
 	} {
 		nats := map[string]interface{}{}

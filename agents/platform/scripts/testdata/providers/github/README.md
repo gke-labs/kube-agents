@@ -59,6 +59,10 @@ ways and never regenerated wholesale:
   forge drops; `proposal-closer.json` closes, reopens and closes again, so the
   last close decides. `proposal-commits.json` carries one commit linked to an
   App and one the install made under an address GitHub links to nobody.
+- **The batch listing.** `batch-list.json` is keyed by shape, each with the
+  `query` the forge is handed and the one response it reads. Not recorded
+  anew: the rows are the ones in `issue-list.json`, `proposal-list.json` and
+  `proposal-commits.json`, in the order the forge asks for them.
 - **Three endpoints for one conversation.** `proposal-view.json` carries the
   conversation, the inline review comments and the review summaries as three
   responses, in the order the translation asks for them, with one empty-bodied

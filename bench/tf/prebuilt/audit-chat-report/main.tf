@@ -63,6 +63,11 @@
 #
 # The teardown pauses the job again where that is still owed, removes the
 # state file, and restores or deletes the renamed files as above.
+#
+# `ai_model_defects: true` first plants prebuilt/ai-model-defects' workload on
+# the host cluster, in `ai_model_defects_namespace`, for a case whose audit
+# has no seeded-fleet defect to find; destroy deletes that namespace after
+# the teardown above.
 
 terraform {
   required_version = ">= 1.5.0"
@@ -87,7 +92,24 @@ locals {
   pod_wait = 5
 }
 
+# One case turns this on (`ai_model_defects`): the plant goes in before the
+# fire, and Terraform destroys it after the resource below, so that
+# resource's teardown runs first and the namespace goes last, as in
+# prebuilt/ai-security-canary-run-now.
+module "ai_model_defects" {
+  source                = "../ai-model-defects"
+  count                 = var.ai_model_defects ? 1 : 0
+  host_cluster_name     = var.host_cluster_name
+  host_cluster_location = var.host_cluster_location
+  project_id            = var.project_id
+  prow_build_id         = var.prow_build_id
+  prow_pull_number      = var.prow_pull_number
+  defect_namespace      = var.ai_model_defects_namespace
+}
+
 resource "null_resource" "audit_chat_report" {
+  depends_on = [module.ai_model_defects]
+
   triggers = {
     host_cluster      = var.host_cluster_name
     host_location     = var.host_cluster_location

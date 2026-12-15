@@ -253,6 +253,8 @@ class ForgeBudget:
         # measures the broker's own intervals: the refill and a refusal hold.
         self._clock = clock
         self._monotonic = monotonic
+        # Calls per DEFAULT_WINDOW_SECONDS (an hour), scaled to a quota's own
+        # window in `_scope`.
         self._calls_per_window = max(1, int(calls_per_window))
         self._lock = threading.Lock()
         self._scopes: dict[QuotaKey, _Scope] = {}
@@ -401,7 +403,11 @@ class ForgeBudget:
     def _scope(self, key: QuotaKey, provider: str, window: float | None, tick: float) -> _Scope:
         scope = self._scopes.get(key)
         if scope is None:
-            scope = _Scope(provider, window if window and window > 0 else DEFAULT_WINDOW_SECONDS, self._calls_per_window, tick)
+            length = window if window and window > 0 else DEFAULT_WINDOW_SECONDS
+            # Until the forge reports a limit, the assumed figure is calls an
+            # hour whatever the window: a shorter window gets its part of it.
+            assumed = max(1, round(self._calls_per_window * length / DEFAULT_WINDOW_SECONDS))
+            scope = _Scope(provider, length, assumed, tick)
             # A broker that just started has a full saving: the reserve and
             # the forge's own count are what stop it overspending.
             for priority in HELD_PRIORITIES:
@@ -590,6 +596,11 @@ class MeteredTransport:
     def whoami(self) -> str:
         return self._metered(self._key_for(self._whoami_path()), self._inner.whoami)
 
+    def graphql(self, query: str, variables: Mapping[str, Any] | None = None) -> Any:
+        return self._metered(
+            self._key_for(self._own_path("graphql_path")), lambda: self._inner.graphql(query, variables)
+        )
+
     def quota(self) -> Any:
         return self._inner.quota()
 
@@ -619,8 +630,12 @@ class MeteredTransport:
 
     def _whoami_path(self) -> str | None:
         """The route `whoami` asks on, when the transport says it is one of its own."""
+        return self._own_path("whoami_path")
+
+    def _own_path(self, reader: str) -> str | None:
+        """The route the transport's `reader` names for a call that takes no path."""
         try:
-            read = getattr(self._inner, "whoami_path", None)
+            read = getattr(self._inner, reader, None)
             path = read() if callable(read) else None
         except Exception:  # noqa: BLE001 -- an unknown route spends the main quota
             return None

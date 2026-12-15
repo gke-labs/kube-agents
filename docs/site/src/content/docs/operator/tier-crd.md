@@ -51,7 +51,7 @@ spec:
 The operator renders each tier that sets `permissions` into two ConfigMaps, from the same rules:
 
 - **`<agent>-a2a-tier-permissions`**, key `tier-permissions.json`. It lists each such tier with its rules in a fixed order and a `sha256:` hash of them. A tier being deleted, or one reported `Accepted=False`, isn't listed: its narrowing ends with it, even while a profile still drains it. It's separate from `<agent>-a2a-tiers`, whose `tiers.json` doesn't change. kube-proxy and the credential broker read it (see below).
-- **`<agent>-tier-rbac`**, with one key per tier (`<tier>.yaml`). Each holds a ClusterRole named `kubeagents-tier.<namespace>.<tier>` with those rules and the hash in the `kubeagents.x-k8s.io/tier-permissions-hash` annotation. It's there for your own per-cluster provisioning (Config Sync, Terraform, GitOps) to apply to the clusters agents work on. The operator doesn't apply it anywhere, and it renders no binding yet: the ServiceAccount a tier runs as on each cluster comes with a later change.
+- **`<agent>-tier-rbac`**, with one key per tier (`<tier>.yaml`). Each holds a ClusterRole named `kubeagents-tier.<namespace>.<tier>` with those rules and the hash in the `kubeagents.x-k8s.io/tier-permissions-hash` annotation. It's there for your own per-cluster provisioning (Config Sync, Terraform, GitOps) to apply to the clusters agents work on. A tier rendered deny-all keeps its key, as a ClusterRole with no rules, so applying the bundle overwrites a role applied earlier. A deleted tier's key is gone, so removing its role from a cluster takes a consumer that prunes. The operator doesn't apply it anywhere, and it renders no binding yet: the ServiceAccount a tier runs as on each cluster comes with a later change.
 
 Both are removed once no tier sets permissions. A tier without `permissions` keeps the install's default read policy.
 
@@ -67,7 +67,17 @@ A tier's rules don't cover Cloud Logging. A task can still read container logs t
 
 If `<agent>-a2a-tier-permissions` is deleted, every tier goes back to the default read policy until the operator renders it again. That's never wider than what tasks could already read, and kube-proxy and the broker each log it once. While the file is there but can't be read, both refuse every profile task's Kubernetes reads. A file read earlier stays in effect instead, if there is one.
 
-**Large permission sets.** A ConfigMap holds 1 MiB. Tiers are taken in name order until about 700 KiB of each ConfigMap is used. Any tier past that renders with no rules and an error, so kube-proxy refuses its tasks every request, and it gets no ClusterRole. The PlatformAgent's `TierPermissionsRendered` condition is `False` with reason `OverBudget` and names those tiers. If `tier-permissions.json` would still pass 960 KiB, the reconcile fails with an error naming the number of tiers: reduce how many set permissions.
+**Large permission sets.** A ConfigMap holds 1 MiB. Tiers are taken in name order until about 700 KiB of each ConfigMap is used. Any tier past that renders with no rules and an error, and its ClusterRole has no rules. kube-proxy refuses such a tier's tasks every request. The PlatformAgent's `TierPermissionsRendered` condition is `False` with reason `OverBudget` and names those tiers.
+
+If `tier-permissions.json` would still pass 960 KiB, nothing is rendered and the condition is `False` with reason `RenderFailed`, naming the number of tiers: reduce how many set permissions. A refused ConfigMap write does the same. Either way the last rendered files stay in place, and the rest of the reconcile goes on.
+
+### The built-in tiers
+
+The chart's built-in `read` and `unattended` tiers carry no `permissions` by default. The preview switch `platformAgent.security.tierIdentity: Enabled` gives them the rules in `charts/kube-agents/files/builtin-tier-read-rules.yaml`. It isn't for production yet, and it's only partly wired.
+
+Those rules allow get, list and watch on every built-in Kubernetes resource but Secrets. They also cover metrics, kube-agents' own resources, and the Argo CD, Flux and Config Sync resources it reads. Other CustomResourceDefinitions aren't listed. Once tier identity is wired, a task at a built-in tier can't read them until you add their groups in `platformAgent.security.builtinTierExtraReadRules`.
+
+With the switch on, installing, upgrading, rolling back or uninstalling the chart writes or deletes tiers that have permissions. So does any upgrade that changes the rules list. Whatever applies the chart (helm, Config Sync, Argo CD) needs `escalate` on clusterroles for those, as a cluster administrator has.
 
 The rules are written out in the tier. There's no way to point at an existing ClusterRole by name, since an edit to that role would change the tier without anyone touching it. The API server refuses a rule that:
 

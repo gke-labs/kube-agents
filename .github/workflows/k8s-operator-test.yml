@@ -70,6 +70,9 @@ on:
       # a2a/capability reads the first, and kube-proxy and the broker read the second.
       - "a2a/capability/testdata/**"
       - "agents/platform/scripts/testdata/operator-tier-permissions.json"
+      # platformagent_a2a_cap_bucket_setting_test.go holds the operator's cap
+      # bucket settings to the capability verifier's config check here.
+      - "a2a/cmd/verifier/capbucket.go"
       # kube_proxy_profiles_test.go holds the operator's render of kube-proxy's
       # task credential gate to this fixture, which the kube-proxy binary's
       # startup test reads too (kube-proxy-test.yml runs on kube-proxy/**).
@@ -77,6 +80,12 @@ on:
       # kwok-seed's payload_test.go holds the scale lane's profile files to
       # the shapes the seeder documents (smoke-heavy is smoke plus a payload).
       - "tests/scale/kwok/profiles/**"
+      # `make manifests` trims the CRDs from gen_crd_docs.go's field model
+      # (cmd/crd-trim), and cmd/crd-trim's kinds test reads generate_docs.py's
+      # list of documented kinds, so a change to either must run the manifests
+      # gate and that test.
+      - "scripts/gen_crd_docs.go"
+      - "scripts/generate_docs.py"
       - ".github/workflows/k8s-operator-test.yml"
   workflow_dispatch:
 
@@ -140,8 +149,11 @@ jobs:
               - "a2a/dispatch/testdata/**"
               - "a2a/capability/testdata/**"
               - "agents/platform/scripts/testdata/operator-tier-permissions.json"
+              - "a2a/cmd/verifier/capbucket.go"
               - "kube-proxy/testdata/**"
               - "tests/scale/kwok/profiles/**"
+              - "scripts/gen_crd_docs.go"
+              - "scripts/generate_docs.py"
               - ".github/workflows/k8s-operator-test.yml"
 
       - name: Set up Go
