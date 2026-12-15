@@ -33,8 +33,10 @@ const (
 	// scopeClustersDataKey is the cluster listings' one binaryData key in
 	// their own ConfigMap (#9662): the gzip JSON map clustersRef points to.
 	scopeClustersDataKey = "scope-clusters.json.gz"
-	// scopeClustersMaxBytes bounds what the gateway inflates from that key:
-	// past one ConfigMap, uncompressed, with room for JSON's spacing.
+	// scopeClustersMaxBytes bounds what the gateway inflates from that key.
+	// The publisher writes no listing whose JSON passes it
+	// (scope_publisher.LISTING_MAX_JSON_BYTES, held equal by its tests): it
+	// marks clustersListingOverflow instead.
 	scopeClustersMaxBytes = 16 << 20
 	// resolvedScopeStateOK is the only document state that admits a target.
 	resolvedScopeStateOK = "ok"
@@ -379,6 +381,11 @@ type configMapResolvedScope struct {
 	clustersName string
 	log          *slog.Logger
 	warnedFor    string
+	// The last listing read and verified, by its digest: the document is
+	// re-read every resolvedScopeCacheTTL, but its listing changes only when
+	// a publisher run does, so the same digest is not fetched again.
+	verifiedSHA string
+	verified    json.RawMessage
 }
 
 // clustersOf is resolvedClustersOf(doc), parsed once per document read.
@@ -411,6 +418,11 @@ func (s *configMapResolvedScope) listingFor(doc *resolvedScope) (map[string]reso
 	if json.Unmarshal(doc.ClustersRef, &ref) != nil || ref.Name != s.clustersName || ref.ResolvedAt != doc.ResolvedAt || ref.SHA256 == "" {
 		return resolvedClustersOf(doc)
 	}
+	if ref.SHA256 == s.verifiedSHA && s.verified != nil {
+		listed := *doc
+		listed.Clusters = s.verified
+		return resolvedClustersOf(&listed)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), resolvedScopeReadTimeout)
 	defer cancel()
 	raw, err := s.readListing(ctx, ref.SHA256)
@@ -421,6 +433,7 @@ func (s *configMapResolvedScope) listingFor(doc *resolvedScope) (map[string]reso
 		}
 		return resolvedClustersOf(doc)
 	}
+	s.verifiedSHA, s.verified = ref.SHA256, raw
 	listed := *doc
 	listed.Clusters = raw
 	return resolvedClustersOf(&listed)

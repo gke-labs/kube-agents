@@ -645,6 +645,14 @@ class KubeApiTest(unittest.TestCase):
             with self._urlopen(refusal):
                 self.assertIsNone(pub.read_listing("kube-agents", "pa-scope-clusters", ref))
 
+    def test_the_previous_pointer_must_name_the_listing_object_and_the_run(self):
+        ref = {"name": "pa-scope-clusters", "resolvedAt": PREVIOUS_TIME, "sha256": "x"}
+        for doc_ref, want in ((ref, ref), ({**ref, "name": "somebody-else"}, None),
+                              ({**ref, "resolvedAt": "2026-01-01T00:00:00Z"}, None), ("not a dict", None)):
+            answer = {"data": {pub.DATA_KEY: json.dumps({"resolvedAt": PREVIOUS_TIME, pub.DOC_CLUSTERS_REF: doc_ref})}}
+            with self._urlopen(answer):
+                self.assertEqual(pub.previous_ref("kube-agents", "pa-resolved-scope", "pa-scope-clusters"), want, doc_ref)
+
     def test_the_listing_write_merge_patches_its_one_binary_key(self):
         with self._urlopen({}):
             pub.write_listing("kube-agents", "pa-scope-clusters", b"\x1f\x8b-gzip")
@@ -1732,6 +1740,22 @@ class ListingObjectTest(unittest.TestCase):
         self.assertEqual(json.loads(pub.encode_document(document))["state"], pub.STATE_OK,
                          "the rows still publish")
 
+    def test_a_listing_past_the_readers_inflate_bound_is_an_overflow(self):
+        # The gateway inflates no more than LISTING_MAX_JSON_BYTES; a listing that would pass
+        # it is marked like one over the gzip budget, not written for readers to refuse.
+        document = self._document()
+        with mock.patch.object(pub, "LISTING_MAX_JSON_BYTES", 10), mock.patch.object(pub, "write_listing") as write, \
+                mock.patch.object(pub, "log"):
+            pub.attach_listing(document, "kube-agents", "pa-scope-clusters")
+        write.assert_not_called()
+        self.assertNotIn(pub.DOC_CLUSTERS_REF, document)
+        self.assertEqual(document[pub.DOC_CLUSTERS_OVERFLOW], 2)
+
+    def test_the_inflate_bound_is_the_gateways(self):
+        source = (Path(__file__).resolve().parents[3] / "a2a" / "gateway" / "resolved_scope.go").read_text()
+        self.assertIn("scopeClustersMaxBytes = 16 << 20", source)
+        self.assertEqual(pub.LISTING_MAX_JSON_BYTES, 16 << 20)
+
     def test_no_listing_object_without_its_name_or_its_map(self):
         for document, name in ((self._document(), None), ({**self._document(), "clusters": {}}, "pa-scope-clusters"),
                                ({**self._document(), "state": pub.STATE_ERROR}, "pa-scope-clusters")):
@@ -1771,6 +1795,7 @@ class ListingObjectTest(unittest.TestCase):
                 mock.patch.object(pub, "read_previous", return_value=(previous, "42")), \
                 mock.patch.object(pub, "previous_ref", return_value=ref), \
                 mock.patch.object(pub, "read_listing", side_effect=lambda ns, name, r: pub.decode_listing(listing, r)) as read, \
+                mock.patch.object(pub, "read_listing_bytes", return_value=listing), \
                 mock.patch.object(pub, "write_listing") as wrote_listing, \
                 mock.patch.object(pub, "write_document") as written, \
                 mock.patch.object(pub, "broker_run", broker), \
@@ -1781,6 +1806,42 @@ class ListingObjectTest(unittest.TestCase):
         self.assertEqual(document["clusters"]["team-a"], self.CLUSTERS["team-a"])
         self.assertTrue(wrote_listing.called)
         self.assertEqual(document[pub.DOC_CLUSTERS_REF]["resolvedAt"], document["resolvedAt"])
+
+
+    def _main_with_failing_document_write(self, prior):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        scope_file = Path(tmp.name) / "scope.json"
+        scope_file.write_text(json.dumps(_scope(folders=["111111111111"])))
+        env = {"POD_NAMESPACE": "kube-agents", "KUBEAGENTS_RESOLVED_SCOPE_CONFIGMAP": "pa-resolved-scope",
+               "KUBEAGENTS_SCOPE_CLUSTERS_CONFIGMAP": "pa-scope-clusters",
+               "KUBEAGENTS_SCOPE_FILE": str(scope_file), "KUBEAGENTS_MANAGEMENT_PROJECT": MANAGEMENT}
+        broker = FakeBroker(assets={FOLDER_A: ["team-a"]})
+        conflict = urllib.error.HTTPError("u", 409, "Conflict", {}, None)
+        self.addCleanup(conflict.close)
+        with mock.patch.dict(pub.os.environ, env, clear=True), \
+                mock.patch.object(pub, "read_previous", return_value=(None, "42")), \
+                mock.patch.object(pub, "read_listing_bytes", return_value=prior), \
+                mock.patch.object(pub, "write_listing") as wrote_listing, \
+                mock.patch.object(pub, "write_document", side_effect=conflict), \
+                mock.patch.object(pub, "broker_run", broker), \
+                mock.patch.object(rec, "log"), mock.patch.object(pub, "log"), mock.patch.object(rec, "COMMAND_RUNNER", None):
+            self.assertEqual(pub.main(), pub.EXIT_NOT_WRITTEN)
+        return [c.args[2] for c in wrote_listing.call_args_list]
+
+    def test_a_failed_document_write_puts_the_previous_listing_back(self):
+        # The run wrote its listing, then lost its document write: the published document
+        # still points to the previous bytes, so they go back rather than leave a pointer
+        # that names bytes no longer stored (#9662 self-review).
+        prior = pub.encode_listing(self.CLUSTERS)
+        writes = self._main_with_failing_document_write(prior)
+        self.assertEqual(len(writes), 2, "this run's listing, then the previous one")
+        self.assertNotEqual(writes[0], prior)
+        self.assertEqual(writes[1], prior)
+
+    def test_with_no_previous_listing_there_is_nothing_to_put_back(self):
+        writes = self._main_with_failing_document_write(None)
+        self.assertEqual(len(writes), 1, "only this run's listing; no document pointed anywhere before")
 
 
 class ListingFixtureTest(unittest.TestCase):

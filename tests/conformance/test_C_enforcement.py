@@ -5366,7 +5366,8 @@ class C5PrivilegedControllersAreBounded(unittest.TestCase):
         Deployment by name (the ownerReference UID); its own PlatformAgent by
         name (/feedback summary); the home-channel ConfigMap by name
         (get/patch); its own election Lease by name (get/update, created by
-        the operator); the resolved-scope ConfigMap by name (get). A seventh,
+        the operator); the resolved-scope ConfigMap and its cluster listings'
+        ConfigMap by name (get; #9662). A seventh,
         AgentSchedules get/list/watch in the namespace, rides with the
         schedule check the operator arms while AgentSchedules are on: it is
         the one rule the set may hold besides, and only in exactly that
@@ -5395,7 +5396,7 @@ class C5PrivilegedControllersAreBounded(unittest.TestCase):
                     {"apiGroups": ["kubeagents.x-k8s.io"], "resources": ["platformagents"], "resourceNames": [agent], "verbs": ["get"]},
                     {"apiGroups": [""], "resources": ["configmaps"], "resourceNames": [f"{agent}-home-channel"], "verbs": ["get", "patch"]},
                     {"apiGroups": ["coordination.k8s.io"], "resources": ["leases"], "resourceNames": [name], "verbs": ["get", "update"]},
-                    {"apiGroups": [""], "resources": ["configmaps"], "resourceNames": [f"{agent}-resolved-scope"], "verbs": ["get"]},
+                    {"apiGroups": [""], "resources": ["configmaps"], "resourceNames": [f"{agent}-resolved-scope", f"{agent}-scope-clusters"], "verbs": ["get"]},
                 )
             )
             got = sorted(self._rule_shape(rule) for rule in role.get("rules") or [])

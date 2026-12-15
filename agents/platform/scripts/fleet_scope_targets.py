@@ -53,8 +53,10 @@ from __future__ import annotations
 import fnmatch
 import gzip
 import hashlib
+import io
 import json
 import os
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -514,6 +516,9 @@ RESOLVED_SCOPE_FILE_ENV = "KUBEAGENTS_RESOLVED_SCOPE_FILE"
 # falls back to the document's map, so an unreadable listing never reads as "no clusters".
 SCOPE_CLUSTERS_FILE_ENV = "KUBEAGENTS_SCOPE_CLUSTERS_FILE"
 RESOLVED_CLUSTERS_REF_KEY = "clustersRef"
+# What the listing file may inflate to: scope_publisher.LISTING_MAX_JSON_BYTES, the gateway's
+# scopeClustersMaxBytes (not imported, for the reason below).
+LISTING_MAX_JSON_BYTES = 16 * 1024 * 1024
 PROFILES_DIR = "profiles"
 # The resolved scope's wire keys (scope_publisher.py owns them; it is not
 # imported here, because it imports the reconcile, whose import has side effects).
@@ -665,22 +670,38 @@ def _read_resolved(path: str) -> tuple[dict | None, list, str | None]:
 def _listing_map(document: dict) -> dict | None:
     """The clusters map from the listing file the document points to, or None to use the
     document's own map: no pointer, no file, another run's or another object's bytes, or
-    bytes that aren't the gzip JSON object the publisher writes."""
+    bytes that aren't the gzip JSON object the publisher writes.
+
+    `document` is already an ok document of this version (_read_resolved). The pointer's
+    name isn't checked: the file is the operator's one listing ConfigMap, mounted, and the
+    digest says whether its bytes are this document's. A pointer this reader can't follow
+    (unreadable, another digest, not gzip, past the inflate bound) is said on stderr, as
+    the gateway logs it; no file named (an older operator) or another run's pointer is not.
+    """
     ref = document.get(RESOLVED_CLUSTERS_REF_KEY)
     path = os.environ.get(SCOPE_CLUSTERS_FILE_ENV, "").strip()
     if not path or not isinstance(ref, dict) or ref.get("resolvedAt") != document.get("resolvedAt"):
         return None
     try:
         data = Path(path).read_bytes()
-    except OSError:
-        return None
+    except OSError as e:
+        return _listing_unusable(path, f"cannot be read ({e.strerror or e})")
     if hashlib.sha256(data).hexdigest() != ref.get("sha256"):
-        return None
+        return _listing_unusable(path, "is not the resolved scope's (digest mismatch)")
     try:
-        value = json.loads(gzip.decompress(data).decode("utf-8"))
+        with gzip.GzipFile(fileobj=io.BytesIO(data)) as stream:
+            text = stream.read(LISTING_MAX_JSON_BYTES + 1)
+        if len(text) > LISTING_MAX_JSON_BYTES:
+            return _listing_unusable(path, "inflates past its bound")
+        value = json.loads(text.decode("utf-8"))
     except (OSError, ValueError, EOFError):
-        return None
-    return value if isinstance(value, dict) else None
+        return _listing_unusable(path, "is not gzip JSON")
+    return value if isinstance(value, dict) else _listing_unusable(path, "is not a JSON object")
+
+
+def _listing_unusable(path: str, problem: str) -> None:
+    print(f"scope cluster listings at {path} {problem}; using the resolved scope's own map", file=sys.stderr)
+    return None
 
 
 def _listed_entry(project: str, entry: object, excluded: set) -> ProjectClusters | None:

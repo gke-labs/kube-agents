@@ -123,10 +123,16 @@ REF_NAME = "name"
 REF_RESOLVED_AT = "resolvedAt"
 REF_SHA256 = "sha256"
 CLUSTERS_DATA_KEY = "scope-clusters.json.gz"
-# A ConfigMap holds at most 1 MiB. The API server counts binaryData's raw bytes, so this is
-# conservative on purpose (the base64 form the object is stored in is 4/3 of it): about
-# 30,000 clusters at one per project, about 55,000 at three (#9662). Don't raise it to 1 MiB.
+# A ConfigMap holds at most 1 MiB, and the API server counts binaryData's raw bytes against
+# it, so 700 KiB of gzip is conservative on purpose: room for the object's metadata and a
+# margin under the limit. Measured on synthetic listings: about 22 bytes of gzip per cluster
+# at one cluster per project, about 13 at three, so about 30,000 or 55,000 clusters (#9662).
+# Don't raise it to 1 MiB.
 LISTING_BUDGET = 700 * 1024
+# The most uncompressed JSON a listing may carry: the A2A gateway inflates no more than this
+# (scopeClustersMaxBytes in a2a/gateway/resolved_scope.go), so a listing past it would read
+# there as unusable. Kept equal to it; a listing over either bound is an overflow.
+LISTING_MAX_JSON_BYTES = 16 * 1024 * 1024
 CLUSTERS_AT = "at"
 CLUSTERS_LIST = "clusters"
 ROW_NUMBER = rec.NUMBER_KEY
@@ -482,16 +488,19 @@ def read_previous(namespace: str, name: str) -> tuple[dict | None, str | None]:
     return parse_document(data.get(DATA_KEY)), metadata.get("resourceVersion")
 
 
-def previous_ref(namespace: str, name: str) -> dict | None:
-    """The current document's `clustersRef`, or None. parse_document keeps only the fields
-    a new document is built from, so the pointer is read from the raw document."""
+def previous_ref(namespace: str, name: str, clusters_name: str) -> dict | None:
+    """The current document's `clustersRef` when it names clusters_name and this document's
+    run, or None. parse_document keeps only the fields a new document is built from, so the
+    pointer is read from the raw document."""
     try:
         configmap = _kube_request("GET", namespace, name)
         raw = json.loads(((configmap.get("data") or {}).get(DATA_KEY)) or "{}")
     except Exception:  # noqa: BLE001 - no pointer to read is no pointer
         return None
     ref = raw.get(DOC_CLUSTERS_REF) if isinstance(raw, dict) else None
-    return ref if isinstance(ref, dict) and ref.get(REF_RESOLVED_AT) == raw.get(DOC_RESOLVED_AT) else None
+    if not isinstance(ref, dict) or ref.get(REF_NAME) != clusters_name:
+        return None
+    return ref if ref.get(REF_RESOLVED_AT) == raw.get(DOC_RESOLVED_AT) else None
 
 
 def write_document(namespace: str, name: str, text: str, resource_version: str | None) -> None:
@@ -506,11 +515,15 @@ def write_document(namespace: str, name: str, text: str, resource_version: str |
     _kube_request("PATCH", namespace, name, body)
 
 
+def listing_json(clusters: dict) -> bytes:
+    """The clusters map as the listing's JSON: compact, with sorted keys."""
+    return json.dumps(clusters, separators=(",", ":"), ensure_ascii=False, sort_keys=True).encode("utf-8")
+
+
 def encode_listing(clusters: dict) -> bytes:
-    """The clusters map as the listing object's gzip bytes: compact JSON with sorted keys and a
-    zero gzip timestamp, so the same map always gives the same bytes and the same digest."""
-    text = json.dumps(clusters, separators=(",", ":"), ensure_ascii=False, sort_keys=True)
-    return gzip.compress(text.encode("utf-8"), compresslevel=9, mtime=0)
+    """The clusters map as the listing object's gzip bytes: listing_json under a zero gzip
+    timestamp, so the same map always gives the same bytes and the same digest."""
+    return gzip.compress(listing_json(clusters), compresslevel=9, mtime=0)
 
 
 def decode_listing(data: bytes, ref: dict | None) -> dict | None:
@@ -536,16 +549,34 @@ def write_listing(namespace: str, name: str, data: bytes) -> None:
                   {"binaryData": {CLUSTERS_DATA_KEY: base64.b64encode(data).decode("ascii")}})
 
 
-def read_listing(namespace: str, name: str, ref: dict | None) -> dict | None:
-    """The listing object's clusters map when it matches `ref`, else None. Never raises: a
-    listing that can't be read (refused, missing, malformed) is no listing."""
+def read_listing_bytes(namespace: str, name: str) -> bytes | None:
+    """The listing object's gzip bytes as stored, or None. Never raises: a listing that can't
+    be read (refused, missing, malformed) is no listing."""
     try:
         configmap = _kube_request("GET", namespace, name)
         raw = (configmap.get("binaryData") or {}).get(CLUSTERS_DATA_KEY)
-        data = base64.b64decode(raw, validate=True) if isinstance(raw, str) else None
+        return base64.b64decode(raw, validate=True) if isinstance(raw, str) else None
     except Exception:  # noqa: BLE001 - any failure to read is "no listing"
         return None
-    return decode_listing(data, ref)
+
+
+def read_listing(namespace: str, name: str, ref: dict | None) -> dict | None:
+    """The listing object's clusters map when it matches `ref`, else None. Never raises."""
+    return decode_listing(read_listing_bytes(namespace, name), ref)
+
+
+def restore_listing(namespace: str, name: str, prior: bytes | None) -> None:
+    """Put back the listing bytes the current document points to, after this run wrote its
+    own but could not write its document: the published pointer then still matches, rather
+    than naming bytes this run replaced. Publisher Jobs run one at a time, so nothing else
+    wrote in between. Best effort: a failure costs the listing until the next run."""
+    if prior is None:
+        return
+    try:
+        write_listing(namespace, name, prior)
+    except Exception as e:  # noqa: BLE001 - logged; readers fall back to the document's map
+        log(f"could not restore the cluster listing in ConfigMap {namespace}/{name} ({e}); readers use "
+            "the document's own map until the next run.")
 
 
 def attach_listing(document: dict, namespace: str, name: str | None) -> None:
@@ -559,10 +590,12 @@ def attach_listing(document: dict, namespace: str, name: str | None) -> None:
     clusters = document.get(DOC_CLUSTERS)
     if not name or not clusters or document.get(DOC_STATE) != STATE_OK:
         return
-    data = encode_listing(clusters)
-    if len(data) > LISTING_BUDGET:
-        log(f"the cluster listing is {len(data)} bytes gzip, over the {LISTING_BUDGET}-byte budget of one "
-            f"object; writing no listing object for {len(clusters)} projects.")
+    text = listing_json(clusters)
+    data = gzip.compress(text, compresslevel=9, mtime=0)
+    if len(data) > LISTING_BUDGET or len(text) > LISTING_MAX_JSON_BYTES:
+        log(f"the cluster listing is {len(data)} bytes gzip ({len(text)} uncompressed), over the "
+            f"{LISTING_BUDGET}-byte budget of one object or the {LISTING_MAX_JSON_BYTES}-byte bound "
+            f"readers inflate to; writing no listing object for {len(clusters)} projects.")
         document[DOC_CLUSTERS_OVERFLOW] = len(clusters)
         return
     try:
@@ -900,7 +933,7 @@ def main() -> int:
     if clusters_name and previous is not None and DOC_CLUSTERS not in previous:
         # The previous document dropped its map for size: its listings, whose entries keep
         # each project's last good probe, are in the listing object it pointed to.
-        listing = read_listing(namespace, clusters_name, previous_ref(namespace, name))
+        listing = read_listing(namespace, clusters_name, previous_ref(namespace, name, clusters_name))
         if listing is not None:
             cleaned = _clean_clusters(listing)
             if cleaned:
@@ -912,12 +945,15 @@ def main() -> int:
     else:
         rec.COMMAND_RUNNER = broker_run
         document = build_document(declared, os.environ.get(MANAGEMENT_PROJECT_ENV, "").strip() or None, previous)
+    prior = read_listing_bytes(namespace, clusters_name) if clusters_name else None
     attach_listing(document, namespace, clusters_name)
     text = encode_document(document)
     try:
         write_document(namespace, name, text, resource_version)
     except Exception as e:  # noqa: BLE001 - any failure to write is "not written"
         log(f"could not write ConfigMap {namespace}/{name} ({e}); the next run publishes.")
+        if DOC_CLUSTERS_REF in document:
+            restore_listing(namespace, clusters_name, prior)
         return EXIT_NOT_WRITTEN
     published = json.loads(text)
     outcomes: dict[str, int] = {}

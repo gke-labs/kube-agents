@@ -421,7 +421,7 @@ to its own ConfigMap, `<agent>-scope-clusters`, as gzip JSON under one `binaryDa
 points to it with `clustersRef`: that object's name, the run's `resolvedAt`, and a sha256 of the gzip bytes. Readers (the gateway's
 `scopeClusters` page and `fleet_scope_targets.list_scope_clusters` through an optional mount) use the listing when its bytes and
 run match the pointer, and otherwise fall back to the document's own map, which this release still writes while it fits. A listing
-over about 700 KiB of gzip (some 30,000 clusters) is not written, and the document is marked `clustersListingOverflow` instead.
+over about 700 KiB of gzip (some 30,000 clusters at one per project), or that would inflate past the 16 MiB readers allow, is not written, and the document is marked `clustersListingOverflow` instead.
 The operator applies that ConfigMap empty and owns it. The operator starts
 it as a Job every 15 minutes, when the membership fields change, and at creation. The broker's
 `scope` caller role admits only the lookups' five argv shapes, each on an argument the broker's

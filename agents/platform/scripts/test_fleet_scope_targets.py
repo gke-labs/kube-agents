@@ -6,7 +6,9 @@ Run: python3 -m unittest discover -s agents/platform/scripts -p 'test_fleet_scop
 from __future__ import annotations
 
 import ast
+import contextlib
 import hashlib
+import io
 import json
 import os
 import pathlib
@@ -582,8 +584,11 @@ class ListScopeClustersTest(unittest.TestCase):
         # named: the document's own map answers, never "no clusters".
         own = {"member-a": {"at": "2026-11-10T12:00:00Z", "clusters": [["us-central1", "from-document"]]}}
         listing = {"member-a": {"at": "2026-11-10T12:00:00Z", "clusters": [["us-central1", "from-listing"]]}}
-        for case in ("another run's bytes", "another run's pointer", "no file", "no file named"):
+        said = {"another run's bytes": "digest mismatch", "another run's pointer": "", "no file": "cannot be read",
+                "no file named": "", "not gzip": "is not gzip JSON", "past the inflate bound": "inflates past its bound"}
+        for case in said:
             with self.subTest(case):
+                bound = fst.LISTING_MAX_JSON_BYTES
                 os.environ.pop(fst.SCOPE_CLUSTERS_FILE_ENV, None)
                 data = self._listing(listing)
                 document = _resolved([("member-a", "ok")], clusters=own)
@@ -594,11 +599,26 @@ class ListScopeClustersTest(unittest.TestCase):
                     ref["resolvedAt"] = "2026-11-09T12:00:00Z"
                 elif case == "no file":
                     os.environ[fst.SCOPE_CLUSTERS_FILE_ENV] = str(self.home / "absent.json.gz")
+                elif case == "not gzip":
+                    (self.home / "scope-clusters.json.gz").write_bytes(b"plain")
+                    ref["sha256"] = hashlib.sha256(b"plain").hexdigest()
+                elif case == "past the inflate bound":
+                    bound = 10
                 else:
                     os.environ.pop(fst.SCOPE_CLUSTERS_FILE_ENV, None)
                 document["clustersRef"] = ref
-                by = self._next(document).by_project()
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr), mock.patch.object(fst, "LISTING_MAX_JSON_BYTES", bound):
+                    by = self._next(document).by_project()
                 self.assertEqual(by["member-a"].clusters, (("member-a", "us-central1", "from-document"),))
+                if said[case]:
+                    self.assertIn(said[case], stderr.getvalue())
+                else:
+                    self.assertEqual(stderr.getvalue(), "", "an older operator or another run's pointer isn't news")
+
+    def test_the_helpers_inflate_bound_is_the_publishers(self):
+        import scope_publisher
+        self.assertEqual(fst.LISTING_MAX_JSON_BYTES, scope_publisher.LISTING_MAX_JSON_BYTES)
 
     def test_an_explicit_only_scopes_answer_does_not_depend_on_the_document(self):
         # #7106: the publisher now runs for a scope of explicit projects alone,

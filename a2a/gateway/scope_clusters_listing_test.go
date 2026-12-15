@@ -99,6 +99,39 @@ func TestTheListingConfigMapServesWhenItsBytesMatchThePointer(t *testing.T) {
 	}
 }
 
+// TestAVerifiedListingIsNotFetchedAgainForTheSameDigest: the document is
+// re-read every cache TTL, a fresh pointer each time; while its digest is
+// the one already verified, the listing ConfigMap is not read again.
+func TestAVerifiedListingIsNotFetchedAgainForTheSameDigest(t *testing.T) {
+	t.Parallel()
+	data, sha := listingGzip(t, map[string]resolvedClusters{"team-a": {At: listingTestResolveAt, Clusters: [][]string{{"us-east1", "listed-a"}}}})
+	client := k8sfake.NewSimpleClientset(&corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Namespace: listingTestNS, Name: listingTestClusters},
+		BinaryData: map[string][]byte{scopeClustersDataKey: data},
+	})
+	gets := 0
+	client.PrependReactor("get", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+		gets++
+		return false, nil, nil
+	})
+	s := listingSource(client, &lockedBuffer{})
+	for range 3 {
+		listing, known := s.clustersOf(listingDoc(t, listingTestClusters, listingTestResolveAt, sha))
+		if !known || strings.Join(clusterNames(listing, "team-a"), ",") != "listed-a" {
+			t.Fatalf("listing = %+v (known %v), want the listing ConfigMap's", listing, known)
+		}
+	}
+	if gets != 1 {
+		t.Fatalf("the listing ConfigMap was read %d times for one digest, want 1", gets)
+	}
+	// A new digest is read afresh, and a mismatch is not served from the cache.
+	_, other := listingGzip(t, map[string]resolvedClusters{"team-x": {At: listingTestResolveAt}})
+	listing, _ := s.clustersOf(listingDoc(t, listingTestClusters, listingTestResolveAt, other))
+	if gets != 2 || strings.Join(clusterNames(listing, "team-a"), ",") != "doc-cluster" {
+		t.Fatalf("a new digest: %d reads, team-a %v; want a second read and the document's own map", gets, clusterNames(listing, "team-a"))
+	}
+}
+
 // TestAListingThatCantBeTrustedFallsBackToTheDocumentsMap: a digest that
 // doesn't match, a pointer for another object or another run, no listing
 // name (an older operator), a ConfigMap that isn't there or is forbidden,

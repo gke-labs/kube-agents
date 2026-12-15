@@ -7358,10 +7358,12 @@ func buildA2AGatewayRole(agent *agentv1alpha1.PlatformAgent) *rbacv1.Role {
 			Verbs:     []string{"get", "list", "watch"},
 		})
 	}
-	// The resolved scope under mode next, one named ConfigMap, read only:
-	// the scope publisher writes it, for the gateway's admission check to
-	// read under the name in A2A_RESOLVED_SCOPE_CONFIGMAP. Rendered with the
-	// ConfigMap, so the grant never outlives the object it names.
+	// The resolved scope and its cluster listings under mode next, two
+	// named ConfigMaps, read only: the scope publisher writes both, the
+	// first for the gateway's admission check (A2A_RESOLVED_SCOPE_CONFIGMAP),
+	// the second for its scopeClusters page (A2A_SCOPE_CLUSTERS_CONFIGMAP,
+	// #9662). Rendered with the ConfigMaps, so the grant never outlives the
+	// objects it names.
 	if scopePublisherRendered(agent) {
 		role.Rules = append(role.Rules, rbacv1.PolicyRule{
 			APIGroups:     []string{""},
