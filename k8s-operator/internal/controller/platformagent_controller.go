@@ -1310,6 +1310,9 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// The pass's foreign pod-template fields, for the ForeignPodTemplateFields
 	// condition the status writers set (foreign_template_fields.go).
 	ctx = withForeignTemplateFields(ctx)
+	// The pass's held broker handoff, for the CredentialProxyHandoffHeld
+	// condition the status writers set (credential_proxy_handoff_currency.go).
+	ctx = withCredentialProxyHandoffHeld(ctx)
 	// A bus migration's Jobs and pods are not watched, so while one runs
 	// every return polls it (busMigrationRequeue), whichever branch it takes;
 	// a clean requeue and an error keep their own retry.
@@ -6323,6 +6326,10 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	r.recheckUnappliedForeignTemplateFields(ctx, agent)
 	foreignFieldsMsg := foreignTemplateFieldsFrom(ctx).message()
 	foreignFieldsUnchanged := foreignTemplateFieldsConditionCurrent(agent, foreignFieldsMsg, true)
+	// A held broker handoff, on the same terms: what this pass held, cleared
+	// by a full pass that held nothing.
+	handoffHeldMsg := credentialProxyHandoffHeldFrom(ctx).message()
+	handoffHeldUnchanged := credentialProxyHandoffHeldConditionCurrent(agent, handoffHeldMsg, true)
 
 	// The replica cap, the same class: present while the spec asks for more
 	// gateway replicas than the render runs, absent otherwise, and compared on
@@ -6473,6 +6480,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 		containersDroppedUnchanged &&
 		profileNamespaceUnchanged &&
 		foreignFieldsUnchanged &&
+		handoffHeldUnchanged &&
 		replicasLimitedUnchanged &&
 		minterNearLimitUnchanged &&
 		execReadyUnchanged &&
@@ -6564,6 +6572,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	setContainersDroppedCondition(agent, containersDroppedMsg, now, attachedStaging)
 	setProfileNamespaceCondition(agent, profileNamespaceMsg, true, now)
 	setForeignTemplateFieldsCondition(agent, foreignFieldsMsg, true, now)
+	setCredentialProxyHandoffHeldCondition(agent, handoffHeldMsg, true, now)
 	setReplicasLimitedCondition(agent, replicasLimitedMsg, now)
 	if minterNearLimitKnown {
 		setMinterPolicyNearLimitCondition(agent, minterNearLimitMsg, now)
@@ -7994,9 +8003,12 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	// Deployments' findings would replace the condition and drop the rest.
 	r.recheckUnappliedForeignTemplateFields(ctx, agent)
 	foreignFieldsMsg := foreignTemplateFieldsFrom(ctx).message()
+	// A held broker handoff, the same: a park writes it and never clears.
+	handoffHeldMsg := credentialProxyHandoffHeldFrom(ctx).message()
 	if degradedStatusCurrent(agent, reason, message, rendered, hostPathDroppedMsg, attachedPluginVols, containersDroppedMsg, attachedStaging, replicasLimitedMsg, dataVolumeMsg, dataVolumeKnown, execReady) &&
 		profileNamespaceConditionCurrent(agent, profileNamespaceMsg, false) &&
-		foreignTemplateFieldsConditionCurrent(agent, foreignFieldsMsg, false) {
+		foreignTemplateFieldsConditionCurrent(agent, foreignFieldsMsg, false) &&
+		credentialProxyHandoffHeldConditionCurrent(agent, handoffHeldMsg, false) {
 		return nil
 	}
 
@@ -8005,7 +8017,8 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	if r.liveAgentSatisfies(ctx, agent, func(live *agentv1alpha1.PlatformAgent) bool {
 		return degradedStatusCurrent(live, reason, message, rendered, hostPathDroppedMsg, attachedPluginVols, containersDroppedMsg, attachedStaging, replicasLimitedMsg, dataVolumeMsg, dataVolumeKnown, execReady) &&
 			profileNamespaceConditionCurrent(live, profileNamespaceMsg, false) &&
-			foreignTemplateFieldsConditionCurrent(live, foreignFieldsMsg, false)
+			foreignTemplateFieldsConditionCurrent(live, foreignFieldsMsg, false) &&
+			credentialProxyHandoffHeldConditionCurrent(live, handoffHeldMsg, false)
 	}) {
 		return nil
 	}
@@ -8033,6 +8046,7 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	setDataVolumeExpansionCondition(agent, dataVolumeMsg, dataVolumeKnown, now)
 	setProfileNamespaceCondition(agent, profileNamespaceMsg, false, now)
 	setForeignTemplateFieldsCondition(agent, foreignFieldsMsg, false, now)
+	setCredentialProxyHandoffHeldCondition(agent, handoffHeldMsg, false, now)
 	// Degraded is updateStatusReady's to rank, and a park returns before it
 	// runs; the poller-owned reasons (BusStreamsPresent / A2ABusStreamsMissing,
 	// SlackConnected / SlackConnectionFailed and A2ABusServersCurrent /
