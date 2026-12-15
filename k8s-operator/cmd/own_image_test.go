@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -25,6 +26,13 @@ func TestOwnContainerImageReadsTheManagersSpecAndStatus(t *testing.T) {
 	}
 	if image, id := ownContainerImage(pod); image != "op:v1" || id != "op@sha256:bbb" {
 		t.Errorf("got %q, %q; want the manager's op:v1, op@sha256:bbb", image, id)
+	}
+	// The same with the manager first, so neither the first nor the last
+	// entry passes without the name check.
+	slices.Reverse(pod.Spec.Containers)
+	slices.Reverse(pod.Status.ContainerStatuses)
+	if image, id := ownContainerImage(pod); image != "op:v1" || id != "op@sha256:bbb" {
+		t.Errorf("manager listed first: got %q, %q; want op:v1, op@sha256:bbb", image, id)
 	}
 	pod.Status.ContainerStatuses = nil
 	if image, id := ownContainerImage(pod); image != "op:v1" || id != "" {

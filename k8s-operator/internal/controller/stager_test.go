@@ -147,6 +147,14 @@ func TestThePluginCopierStagesWhatTheScriptDoes(t *testing.T) {
 			{Path: "files/link", Link: "plugin.yaml"},
 			{Path: "plugin.yaml", Body: "outside /files: not staged"},
 		}, common...),
+		// The script's [ -d ] follows a /files symlink, and so must the
+		// copier: staged are the link target's entries, not the root's.
+		"with /files a link to a directory": append([]stagecopytest.Entry{
+			{Path: "real/plugin.yaml", Body: "name: x"},
+			{Path: "real/skills/a/SKILL.md", Body: "a"},
+			{Path: "files", Link: "real"},
+			{Path: "plugin.yaml", Body: "outside /files: not staged"},
+		}, common...),
 		"without /files": append([]stagecopytest.Entry{
 			{Path: "plugin.yaml", Body: "name: x"},
 			{Path: "skills/a/SKILL.md", Body: "a"},

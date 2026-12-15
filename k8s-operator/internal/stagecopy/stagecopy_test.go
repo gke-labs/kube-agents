@@ -49,6 +49,23 @@ func TestPluginWithOnlySystemEntriesFails(t *testing.T) {
 	}
 }
 
+// The two plugin branches fail with their own reason: an empty /files is
+// not "no /files", and that text reaches the plugin's StagingFailed
+// condition.
+func TestAnEmptyFilesDirectoryIsNamedAsEmpty(t *testing.T) {
+	root := t.TempDir()
+	stagecopytest.Build(t, root, []entry{{Path: "files", Dir: true}, {Path: "plugin.yaml", Body: "beside /files, so not staged"}})
+	err := stagecopy.Plugin(root, filepath.Join(root, "opt", "p"))
+	if !errors.Is(err, stagecopy.ErrEmpty) || !strings.Contains(err.Error(), "/files is empty") || strings.Contains(err.Error(), "has no /files") {
+		t.Fatalf("got %v, want ErrEmpty saying /files is empty", err)
+	}
+	root = t.TempDir()
+	stagecopytest.Build(t, root, []entry{{Path: "etc/passwd", Body: "x"}})
+	if err := stagecopy.Plugin(root, filepath.Join(root, "opt", "p")); err == nil || !strings.Contains(err.Error(), "has no /files") {
+		t.Fatalf("got %v, want the no-/files reason", err)
+	}
+}
+
 func TestPayloadNeedsItsDirectory(t *testing.T) {
 	root := t.TempDir()
 	dst := t.TempDir()

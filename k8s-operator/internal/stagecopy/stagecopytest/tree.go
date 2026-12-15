@@ -15,9 +15,9 @@ import (
 	"time"
 )
 
-// Stamp is the modification time every fixture entry is given, far enough in
+// stamp is the modification time every fixture entry is given, far enough in
 // the past that a copy which failed to keep it stands out.
-var Stamp = time.Date(2024, 3, 9, 10, 11, 12, 0, time.UTC)
+var stamp = time.Date(2024, 3, 9, 10, 11, 12, 0, time.UTC)
 
 // Entry is one fixture entry: a directory (Dir), a symbolic link (Link set),
 // or a regular file holding Body.
@@ -30,7 +30,7 @@ type Entry struct {
 }
 
 // Build creates entries under root, then stamps every regular file and
-// directory with Stamp, deepest first, so filling a directory doesn't move
+// directory with stamp, deepest first, so filling a directory doesn't move
 // its time.
 func Build(t *testing.T, root string, entries []Entry) {
 	t.Helper()
@@ -84,7 +84,7 @@ func Build(t *testing.T, root string, entries []Entry) {
 				t.Fatal(err)
 			}
 		}
-		if err := os.Chtimes(p, Stamp, Stamp); err != nil {
+		if err := os.Chtimes(p, stamp, stamp); err != nil {
 			t.Fatal(err)
 		}
 	}
