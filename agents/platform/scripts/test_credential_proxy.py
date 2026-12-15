@@ -6054,6 +6054,101 @@ class VcsRouteTest(unittest.TestCase):
                     self.assertEqual("REPOSITORY_NOT_MANAGED", payload.get("code"))
         self.assertEqual([], refreshed)
 
+    def _batch(self, repositories, managed=("acme/managed", "acme/also-managed"), project=(), **fields):
+        """A batch listing through the route: the reply, and every payload that reached the verb."""
+        reached, refreshed = [], []
+        broker = self.broker(refresh=lambda provider, repository: refreshed.append(repository))
+        broker.batch_list = lambda payload: reached.append(payload) or {"shape": payload.get("shape"), "repositories": []}
+        with mock.patch.object(
+            credential_proxy, "managed_repositories",
+            return_value=frozenset(f"github:github.com/{name}" for name in managed),
+        ), mock.patch.object(
+            credential_proxy, "project_repositories",
+            return_value=frozenset(f"github:github.com/{name}" for name in project),
+        ):
+            body = {"shape": "head-revision", **fields}
+            if repositories is not None:
+                body["repositories"] = repositories
+            reply = self._handler("/v1/vcs/batch-list", body, broker)
+        self.assertEqual([], refreshed, "a credential was spent")
+        return reply, reached
+
+    def test_a_batch_listing_of_managed_repositories_reaches_the_verb(self):
+        named = ["https://github.com/acme/managed", "acme/also-managed"]
+        (status, payload), reached = self._batch(named)
+        self.assertEqual(HTTPStatus.OK, status)
+        self.assertEqual({"shape": "head-revision", "repositories": []}, payload)
+        self.assertEqual([{"shape": "head-revision", "repositories": named}], reached)
+
+    def test_a_batch_listing_refuses_a_repository_this_install_does_not_manage(self):
+        (status, payload), reached = self._batch(["https://github.com/acme/not-ours"])
+        self.assertEqual(HTTPStatus.FORBIDDEN, status)
+        self.assertEqual("REPOSITORY_NOT_MANAGED", payload.get("code"))
+        self.assertEqual([], reached)
+
+    def test_a_batch_listing_that_mixes_managed_and_unmanaged_is_refused_whole(self):
+        # One name that fails refuses the request, wherever it stands in the
+        # list: the verb is not entered, so the managed ones are not read either.
+        for named in (
+            ["acme/managed", "acme/not-ours"],
+            ["acme/not-ours", "acme/managed"],
+            ["acme/managed", "acme/also-managed", "acme/not-ours", "acme/managed"],
+        ):
+            with self.subTest(named=named):
+                (status, payload), reached = self._batch(named)
+                self.assertEqual(HTTPStatus.FORBIDDEN, status)
+                self.assertEqual("REPOSITORY_NOT_MANAGED", payload.get("code"))
+                self.assertEqual([], reached)
+
+    def test_a_batch_listing_refuses_a_project_repository_as_a_single_read_does(self):
+        # A project repository is read through `snapshot` and `clone` alone,
+        # and is never a managed one, whatever else lists it.
+        (status, payload), reached = self._batch(
+            ["acme/managed", "acme/plans"], managed=("acme/managed", "acme/plans"), project=("acme/plans",)
+        )
+        self.assertEqual(HTTPStatus.FORBIDDEN, status)
+        self.assertEqual("REPOSITORY_NOT_MANAGED", payload.get("code"))
+        self.assertEqual([], reached)
+
+    def test_a_batch_listing_refuses_a_host_this_install_serves_no_forge_for(self):
+        (status, payload), reached = self._batch(["acme/managed", "https://git.example.invalid/acme/infra"])
+        self.assertEqual(HTTPStatus.NOT_IMPLEMENTED, status)
+        self.assertEqual("FORGE_UNSUPPORTED", payload.get("code"))
+        self.assertEqual([], reached)
+
+    def test_a_batch_listing_that_names_no_repositories_is_refused_before_the_verb(self):
+        for named in (None, [], "acme/managed", ["acme/managed", 7], [""], {"acme/managed": True}):
+            with self.subTest(named=named):
+                (status, payload), reached = self._batch(named)
+                self.assertEqual(HTTPStatus.BAD_REQUEST, status)
+                self.assertIn("repositories", payload.get("error", ""))
+                self.assertEqual([], reached)
+        # `repository`, the field every other verb reads, names nothing here.
+        (status, _), reached = self._batch(None, repository="acme/managed")
+        self.assertEqual(HTTPStatus.BAD_REQUEST, status)
+        self.assertEqual([], reached)
+
+    def test_a_batch_listing_is_a_fault_when_the_managed_list_cannot_be_read(self):
+        reached = []
+        broker = self.broker()
+        broker.batch_list = lambda payload: reached.append(payload) or {}
+        handler_metrics = mock.Mock()
+        with mock.patch.object(credential_proxy, "managed_repositories", side_effect=RuntimeError("no list")), \
+                mock.patch.object(CredentialProxyHandler, "metrics", handler_metrics, create=True):
+            status, payload = self._handler(
+                "/v1/vcs/batch-list", {"shape": "head-revision", "repositories": ["acme/managed"]}, broker
+            )
+        self.assertEqual(HTTPStatus.SERVICE_UNAVAILABLE, status)
+        self.assertEqual("MANAGED_REPOSITORIES_UNAVAILABLE", payload.get("code"))
+        self.assertEqual([], reached)
+
+    def test_a_batch_listing_is_no_narrowed_roles_verb(self):
+        for role in credential_proxy.ROLE_VCS_VERBS:
+            with self.subTest(role=role):
+                self.assertFalse(credential_proxy.vcs_verb_permitted(role, "batch-list"))
+        self.assertTrue(credential_proxy.vcs_verb_permitted("", "batch-list"))
+        self.assertNotIn("batch-list", credential_proxy.PROJECT_READ_VERBS)
+
     def test_every_write_verb_is_covered_by_the_gate(self):
         # Named against the route table rather than a hand-written list, so a
         # verb added to the broker and not classified fails here instead of
@@ -6074,7 +6169,7 @@ class VcsRouteTest(unittest.TestCase):
             {"capabilities", "clone", "snapshot", "identity", "proposal-list", "proposal-view",
              "proposal-commits", "proposal-reviews", "proposal-closer", "proposal-claim",
              "proposal-classify-risk", "issue-list", "issue-view", "branch-view", "branch-protection",
-             "revision-contains"},
+             "revision-contains", "batch-list"},
             unclassified,
             "a new verb must be classified as a read or a write",
         )
@@ -9108,6 +9203,9 @@ class MCPVcsVerbGateTest(unittest.TestCase):
                         # A claim reaches its route only with a token a create minted.
                         url = "https://github.com/acme/infra/pull/7"
                         body = {"url": url, "claim": tokens.mint(url, self.PAYLOAD["repository"], 7)}
+                    if verb == credential_proxy.providers.BATCH_VERB:
+                        # The one verb that names its repositories in a list.
+                        body = {"repositories": [self.PAYLOAD["repository"]], "shape": "head-revision"}
                     handler = self._handler(verb, role, body)
                     handler.claim_tokens = tokens
                     route = mock.Mock(return_value={})

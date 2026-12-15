@@ -191,7 +191,7 @@ func (g *Gateway) mintTaskCapability(ctx context.Context, taskID, addressee stri
 	if route == nil {
 		return g.mintCapability(ctx, taskID, addressee)
 	}
-	ref, err := capability.NewMinter(g.client.JetStream()).Mint(ctx, taskID, capability.Entry{
+	ref, err := g.capMinter().Mint(ctx, taskID, capability.Entry{
 		Tier:         route.Tier,
 		Scope:        route.Scope,
 		Profile:      route.Profile,
@@ -265,6 +265,17 @@ func topInReplyTo(ts taskStart) string {
 		return ""
 	}
 	return ts.MessageID
+}
+
+// lineParent is the task that delegated a profile child, for its status
+// line (OutMessage.ParentTaskID, #9395), and "" for any other task: a
+// top-level task, a wake, or a child routed to the platform agent or a
+// session, whose line names no profile.
+func lineParent(ts taskStart) string {
+	if ts.Route == nil || ts.Role != taskRoleChild {
+		return ""
+	}
+	return ts.ParentTaskID
 }
 
 // submissionSubject is where a new task is published: a profile's submission

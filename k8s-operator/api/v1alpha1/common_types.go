@@ -62,6 +62,7 @@ const (
 
 	a2aTaskSigningKeySuffix    = "-a2a-task-signing-key"
 	a2aSessionSigningKeySuffix = "-a2a-session-signing-key"
+	a2aCapSigningKeySuffix     = "-a2a-cap-signing-key"
 
 	// DefaultUniverseDomain is Google Cloud's commercial API universe domain.
 	DefaultUniverseDomain = "googleapis.com"
@@ -157,6 +158,14 @@ func A2ASessionSigningKeySecretName(agentName string) string {
 	return agentName + a2aSessionSigningKeySuffix
 }
 
+// A2ACapSigningKeySecretName is the Secret holding the capability-signing
+// key (#9150): the A2A gateway signs the capability entries it mints with
+// its seed, and the verifier checks those signatures against its public
+// half. The gateway alone mounts it.
+func A2ACapSigningKeySecretName(agentName string) string {
+	return agentName + a2aCapSigningKeySuffix
+}
+
 // A2ANATSTLSSecretName is the Secret holding the bus's serving certificate
 // and key, which the NATS pod mounts for its client listener.
 func A2ANATSTLSSecretName(agentName string) string {
@@ -190,6 +199,9 @@ func A2ACredentialSecretNames(agentName string) []string {
 		// The session-signing seed: with a session pod's own token, it signs
 		// a claims-only credential for that pod's turn.
 		A2ASessionSigningKeySecretName(agentName),
+		// The capability-signing seed: it signs a capability entry the
+		// verifier accepts.
+		A2ACapSigningKeySecretName(agentName),
 	}
 }
 
@@ -293,6 +305,10 @@ var SensitiveEnvVars = map[string]struct{}{
 	"NATS_USER":         {},
 	"NATS_PASSWORD":     {},
 	"VCS_FORGES_CONFIG": {},
+	// EXTERNAL_MCP_SERVERS_CONFIG names the file with the external MCP
+	// servers that are on (spec.integration.mcpServers). An override would
+	// point the broker at a list the operator did not render.
+	"EXTERNAL_MCP_SERVERS_CONFIG": {},
 	// Universe-domain variables decide which Google API host receives the
 	// credential proxy's cloud-platform access token and which universe the
 	// watchers and relays address. Only spec.harness.universeDomain (or the
@@ -425,10 +441,12 @@ func A2ANATSCAMountPathOverlaps(p string) bool {
 }
 
 // ReservedVolumePrefixes lists volume name prefixes reserved for operator-managed
-// forge credential and CA projections (`vcs-forge-credentials-*`, `vcs-forge-ca-*`).
+// forge credential and CA projections (`vcs-forge-credentials-*`, `vcs-forge-ca-*`)
+// and external MCP server credential projections (`external-mcp-credentials-*`).
 var ReservedVolumePrefixes = []string{
 	ForgeCredentialVolumePrefix,
 	ForgeCAVolumePrefix,
+	ExternalMCPCredentialVolumePrefix,
 }
 
 // BusCredentialRouteKind says which of the two sources a user-authored volume
@@ -478,15 +496,15 @@ const BusCredentialRouteVolumeSource = -1
 // ServiceAccount, so the name on the volume changes nothing about what the
 // callout sees. The Secrets in A2ACredentialSecretNames need no token minting
 // at all and are the cheaper route; a check on the audience alone would narrow
-// the expensive route and advertise the cheap one. There are seven of them:
+// the expensive route and advertise the cheap one. There are eight of them:
 // the creds Secret holds the static passwords (`bridge-password` among them),
 // the nats-config Secret holds nats.conf with every one of those passwords
 // inline, the callout-keys Secret holds the issuer seed that signs every
 // identity the bus accepts, which is worth more than any password in the
 // others, and the two TLS Secrets hold the keys that let a pod pass as the
 // bus: the serving key, and the CA key that can mint another. The sixth holds
-// the dispatcher's task-signing seed, and the seventh the gateway's
-// session-signing seed.
+// the dispatcher's task-signing seed, the seventh the gateway's
+// session-signing seed, and the eighth the gateway's capability-signing seed.
 //
 // Volume shapes only. A `secret` volume and a projected `secret` source are
 // the two volume shapes that put a Secret's data in the container; the other
@@ -1181,8 +1199,10 @@ type TuningSpec struct {
 	// the bridge runs more workers than its default of 2, where fewer is
 	// offered too (the operator's A2A_BRIDGE_CONCURRENCY for the bridge it
 	// renders, BRIDGE_CONCURRENCY for a bridge sidecar the CR declares) -
-	// and none is a stream edit, because max_consumers is the one limit
-	// nats-server will not change on a stream that already exists: lower
+	// and none is a stream edit: a nats-server before 2.12 will not change
+	// max_consumers on a stream that already exists, and on a bus whose
+	// servers all run 2.12 or later, where it would, provisioning does not
+	// make that change yet: lower
 	// this number (or that worker count) until it fits the stream, or
 	// delete TASKS and let provisioning recreate it at the width this
 	// number asks for, paying the task history the stream was holding.
@@ -1392,7 +1412,8 @@ type TuningSpec struct {
 // +kubebuilder:validation:XValidation:rule="(has(self.restartGraceSeconds) ? self.restartGraceSeconds : 60) >= 2 * (has(self.renewSeconds) ? self.renewSeconds : 20)",message="restartGraceSeconds must be at least two renewSeconds (defaults 60 and 20), so a live worker renews at least twice inside a restarted dispatcher's grace"
 type ProfileTuning struct {
 	// Ceiling is the most profile tasks running at once across every profile
-	// on the install, of every kind. The dispatcher keeps two disjoint
+	// on the install, of every kind but the script share's runs
+	// (ScriptReserve), which sit outside it. The dispatcher keeps two disjoint
 	// reserves in it, ChildReserve for child tasks (so waiting parents can't
 	// hold every slot) and max(1, Ceiling/3 rounded to the nearest) for
 	// interactive tiers (so unattended work can't starve people), trimmed
@@ -1416,6 +1437,20 @@ type ProfileTuning struct {
 	// +kubebuilder:validation:Maximum=999
 	// +optional
 	ChildReserve *int `json:"childReserve,omitempty"`
+
+	// ScriptReserve is the script share: slots outside Ceiling that only
+	// helper script runs take (a schedule's or trigger's run of a profile
+	// script, which runs no model). While it is above 0 a script run waits
+	// for the share and never takes a ceiling slot, so helper scripts can't
+	// crowd out scheduled model runs; a script child still counts as a child
+	// on Ceiling. The profile namespace's Job pod quota grows by twice it
+	// under Job mode, where script runs run. Absent means 2 when any bound profile
+	// declares spec.scripts, 0 otherwise. 0 puts script runs back on the
+	// ceiling's shared slots.
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=100
+	// +optional
+	ScriptReserve *int `json:"scriptReserve,omitempty"`
 
 	// LeaseSeconds is how long a task's liveness lease lasts without a
 	// renewal before the dispatcher fails the task (it is never re-run).
@@ -1499,6 +1534,14 @@ const MaxProfileWarmReplicas = 100
 // MaxProfileCeiling is ProfileTuning.Ceiling's maximum, which the ceiling
 // also holds to when it defaults to maxInProgress.
 const MaxProfileCeiling = 1000
+
+// MaxProfileScriptReserve is ProfileTuning.ScriptReserve's maximum, the
+// dispatcher's own bound on its script share.
+const MaxProfileScriptReserve = 100
+
+// DefaultProfileScriptReserve is ProfileTuning.ScriptReserve's value when
+// it is absent and some bound profile declares spec.scripts.
+const DefaultProfileScriptReserve = 2
 
 // The ProfileTuning defaults. The ceiling's is maxInProgress's resolved
 // value, which the controller owns, and ChildReserve's is derived from the
@@ -1758,7 +1801,7 @@ type DeploymentSpec struct {
 	// to one of the Secrets the operator renders bus credentials into
 	// (<agent>-a2a-nats-creds, <agent>-a2a-nats-config, <agent>-a2a-callout-keys,
 	// <agent>-a2a-nats-tls, <agent>-a2a-nats-ca, <agent>-a2a-task-signing-key,
-	// <agent>-a2a-session-signing-key), as either a secret volume or a projected secret source. The refusal is on
+	// <agent>-a2a-session-signing-key, <agent>-a2a-cap-signing-key), as either a secret volume or a projected secret source. The refusal is on
 	// the name and the shape of the source, not on what a given Secret happens to
 	// hold at the time. Reading those Secrets through env is not refused here. On
 	// an install running the A2A surface the same entries are dropped from the
@@ -1776,7 +1819,8 @@ type DeploymentSpec struct {
 	// at admission -- a ServiceAccount token projection for the "a2a-bus"
 	// audience, or a reference to <agent>-a2a-nats-creds, <agent>-a2a-nats-config,
 	// <agent>-a2a-callout-keys, <agent>-a2a-nats-tls, <agent>-a2a-nats-ca,
-	// <agent>-a2a-task-signing-key or <agent>-a2a-session-signing-key -- and
+	// <agent>-a2a-task-signing-key, <agent>-a2a-session-signing-key or
+	// <agent>-a2a-cap-signing-key -- and
 	// dropped from the render on an install
 	// running the A2A surface.
 	// +listType=map

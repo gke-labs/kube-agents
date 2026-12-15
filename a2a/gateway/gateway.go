@@ -26,6 +26,7 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/memory"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // sessionProfile is the AgentProfile a /session conversation runs as - the
@@ -240,6 +241,8 @@ func (g *Gateway) startFresh(ctx context.Context, rec *SessionRecord, promptID s
 	if err := g.reg.DropDoorTasks(ctx, rec); err != nil {
 		g.log.Warn("fresh conversation: door task index cleanup failed", "conversation", rec.Key, "err", err)
 	}
+	// A fresh conversation withdraws any change still waiting for a confirm.
+	g.voidProposals(ctx, rec.Key, nil)
 	// A detached task's routing goes with the record, as the reaper drops it:
 	// its stragglers would find no record to land on.
 	if rec.ActiveTask != nil {
@@ -529,6 +532,13 @@ type Gateway struct {
 	// landed in, for a reply there to be answered with it
 	// (schedule_threads.go); nil keeps nothing.
 	reportIncidents reportIncidentWriter
+	// proposals is the registered kinds of a change a person confirms
+	// first (confirm.go), proposalKV the proposals bucket when a test
+	// sets it (else bound per call), and proposalClock what a proposal's
+	// expiry is read against: time.Now, unless a test steps it.
+	proposals     proposalKinds
+	proposalKV    jetstream.KeyValue
+	proposalClock func() time.Time
 	// reportStore reads a builtin audit run's report from the report store
 	// through the broker (report_store.go); nil reads nothing, and every
 	// report is the run's result.
@@ -544,6 +554,10 @@ type Gateway struct {
 	// resolvedScope reads the scope publisher's ConfigMap (SetResolvedScope);
 	// nil when none is configured.
 	resolvedScope resolvedScopeSource
+	// clustersOmittedWarned is the resolvedAt of the last resolved scope
+	// warnClustersOmitted warned about, so it warns once per document.
+	clustersOmittedMu     sync.Mutex
+	clustersOmittedWarned string
 	// projectQueryFn, managedReposFn and projectReposFn stand in for the
 	// curator round trip and the two repository lists in tests
 	// (project_recall.go); nil uses the bus, /etc/gitops/managed_repos and
@@ -1935,17 +1949,29 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	if g.spawner != nil && parksAtCap(backend) && !g.unpostableTrigger(msg.Conversation) {
 		ctx = withParkableTurn(ctx, msg)
 	}
+	// A press of a proposal's Confirm or Cancel (confirm.go) is the
+	// gateway's whatever the conversation is doing, and never a turn: the
+	// stored proposal decides who may answer and what is applied, and the
+	// session record is neither read nor written, so a press on a card
+	// after "/new" does not bring back the record "/new" removed. Answered
+	// before the session-cap line, which would otherwise queue it.
+	if id, confirm, ok := parseProposalAnswer(msg.Text); ok && msg.Intent == "" {
+		presser := TaskRequester{Backend: backend, Subject: requesterSubject(g.ps, backend, msg.AuthorID)}
+		g.answerProposal(ctx, msg.Conversation, presser, msg, backend, id, confirm)
+		return
+	}
 	rec, err := g.reg.Get(ctx, msg.Conversation)
 	if err != nil {
 		g.log.Error("session lookup failed", "conversation", msg.Conversation, "err", err)
 		return
 	}
 	// A press on a choice the gateway owns answers the prompt it was drawn
-	// on, and the "/new" prompt is the only such prompt. With none open (it
-	// was answered, lapsed, set aside, or its record went with a fresh
-	// start), the press is dropped: nobody typed it, so it is no turn, and a
-	// double click or a late press must not start a task reading "yes".
-	if msg.GatewayPress && (rec == nil || rec.FreshPrompt == nil) {
+	// on, and past a confirm card's (answered above) the "/new" prompt is
+	// the only such prompt. With none open (it was answered, lapsed, set
+	// aside, or its record went with a fresh start), the press is dropped:
+	// nobody typed it, so it is no turn, and a double click or a late press
+	// must not start a task reading "yes".
+	if msg.GatewayPressOn != "" && (rec == nil || rec.FreshPrompt == nil) {
 		g.log.Info("dropping a press on a gateway prompt that is no longer open", "conversation", msg.Conversation, "backend", backend)
 		return
 	}
@@ -2107,6 +2133,10 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	// A conversation with a turn waiting at the session cap: what a later
 	// message does waits behind that turn, but a stop or a status ask is
 	// answered now (routeParked).
+	if stopping {
+		// The stopper's own change still waiting for a confirm is withdrawn.
+		g.voidProposals(ctx, rec.Key, &TaskRequester{Backend: backend, Subject: requesterSubject(g.ps, backend, msg.AuthorID)})
+	}
 	// A click on an incident option (isOptionClick) is never a
 	// follow-up: with a task running here, or a turn of this conversation
 	// waiting at the session cap (which the click would be replayed into as
@@ -2125,7 +2155,7 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	// the prompt when it is replayed, unless a task it meets has set it aside.
 	answersFresh := msg.Intent == "" && rec.FreshPrompt != nil && rec.SessionRouted &&
 		(active == nil || active.Detached) && freshAnswer(msg.Text) != 0
-	dropPress := msg.GatewayPress && !answersFresh
+	dropPress := msg.GatewayPressOn != "" && !answersFresh
 	// An option click whose turn would run on a session pod with no report
 	// kept for the clicked message is refused as well (unreportedOptionClick):
 	// no turn runs, nothing is queued, and the clicked message keeps its
@@ -3882,7 +3912,7 @@ var (
 // collects as public. It reads two shapes:
 //   - The token error_during_execution (core-agent's, and agy's) with its
 //     error on the reason line: core-models' cut stream gives
-//     "incomplete-stream" (a core-models release after v0.16.1 adds it),
+//     "incomplete-stream" (core-models v0.17.0 and later),
 //     a genai.APIError gives "api-error-<status>", and an expired
 //     deadline or core-models' header timeout gives "timeout". So that a
 //     late failure in a long turn names its kind (#7966), these come first:
@@ -4735,7 +4765,7 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// (unpostableTrigger), for a child or a wake started on its record.
 	if !lineless && !g.unpostableTrigger(rec.Key) {
 		var err error
-		statusMsgID, err = g.adapter.PostMessage(rec.Key, OutMessage{Text: withLineNote("⏳ submitted…", ts.LineNote), Stop: taskID, Profile: lineProfile(ts.Route), InReplyTo: topInReplyTo(ts)})
+		statusMsgID, err = g.adapter.PostMessage(rec.Key, OutMessage{Text: withLineNote("⏳ submitted…", ts.LineNote), Stop: taskID, Profile: lineProfile(ts.Route), InReplyTo: topInReplyTo(ts), ParentTaskID: lineParent(ts)})
 		if err != nil {
 			g.log.Error("placeholder post failed", "conversation", rec.Key, "err", err)
 		}
@@ -4880,7 +4910,15 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// per-subject cap, and past that cap a worker scanning the subject
 	// cannot tell the evicted submission's replacement from the real thing
 	// (lib.EnvOriginSeq).
-	originSeq, err := g.client.PublishSeq(ctx, submissionSubject(addressee, taskID, ts.Route), env)
+	pubCtx := ctx
+	var submitSpan trace.Span
+	if ts.Route != nil {
+		pubCtx, submitSpan = startSubmitSpan(ctx, env, ts.Route.Profile, string(ts.Route.Tier), ts.Route.Kind)
+	}
+	originSeq, err := g.client.PublishSeq(pubCtx, submissionSubject(addressee, taskID, ts.Route), env)
+	if submitSpan != nil {
+		endSubmitSpan(submitSpan, err)
+	}
 	if err != nil {
 		g.log.Error("task publish failed", "taskId", taskID, "err", err)
 		if statusMsgID != "" {
