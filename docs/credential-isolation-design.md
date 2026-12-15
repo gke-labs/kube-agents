@@ -190,7 +190,8 @@ The ServiceAccount does not tell the gateway from the sandbox. The broker authen
 every caller of its credentialed listener with a `TokenReview` over an audience-bound
 projected token (on port 8766, [Architecture](#architecture), `/metrics` serves counters
 unauthenticated while `/control/*` requires bearer auth against `<name>-credential-proxy-control`
-under `sizingProfile: auto` in-cluster and returns `404` otherwise), and
+under `sizingProfile: auto` in-cluster or while `spec.security.tierIdentity` is set, and returns
+`404` when neither applies), and
 `CREDENTIAL_PROXY_ALLOWED_CALLERS` names every calling ServiceAccount without varying on
 which one presented it; what does vary the policy is the audience the token was minted for
 and the route table it feeds
@@ -257,7 +258,7 @@ through Envoy's health listener on 8768 instead (below), and the broker's
 NetworkPolicy opens the port to no pod, so only a kubelet probe reaches it. The second listener on port 8766 (`CREDENTIAL_PROXY_METRICS_PORT`,
 set by the operator) serves Prometheus series whose label values are
 static enums and closed vocabularies on `/metrics` (unauthenticated) plus, under
-`sizingProfile: auto` in-cluster, bearer-authenticated active-standby handoff endpoints (`/control/status`, `/control/activate`, `/control/drain`, authenticated against `CREDENTIAL_PROXY_CONTROL_FILE`; `404` otherwise), holds no workload route or upstream credential,
+`sizingProfile: auto` in-cluster or while `spec.security.tierIdentity` is set, bearer-authenticated control endpoints (`/control/status`, `/control/activate`, `/control/drain`, authenticated against `CREDENTIAL_PROXY_CONTROL_FILE`; `404` when neither applies), holds no workload route or upstream credential,
 answers at most sixteen connections at a time and cuts each off ten seconds
 after it opened whatever the peer sends (the credentialed handler shares the
 process, so a peer that reaches the port cannot spend its threads), and is
