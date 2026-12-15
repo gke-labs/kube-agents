@@ -73,6 +73,43 @@ func TestABuiltinRunGoesAtTheProfilesUnattendedModeTier(t *testing.T) {
 	}
 }
 
+// A pin caps its cluster by tier name for a run there (#9769): a task runs
+// with its tier's identity, so a pin that lists the built-in unattended tier
+// doesn't admit a run at a Tier resource of the same mode, and one that lists
+// that Tier resource does.
+func TestAPinnedClusterTakesARunAtAnUnattendedModeTierResourceByName(t *testing.T) {
+	prodTarget := clusterTarget{Project: "p1", Location: "us-east1", Cluster: "prod"}
+	for _, tc := range []struct {
+		name  string
+		tiers []string
+		ok    bool
+	}{
+		{name: "a pin listing the Tier resource", tiers: []string{"read", "nightly"}, ok: true},
+		{name: "a pin listing the built-in tier alone", tiers: []string{"read", "unattended"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			loadModeTiers(t)
+			tr := startTriggerRig(t, nil)
+			tr.g.profiles.put("cluster", &lib.AgentCard{Name: "cluster", Tiers: []string{"read", "nightly"}, Parameters: clusterParams})
+			tr.g.profiles.put("prod-east", &lib.AgentCard{Name: "prod-east", Tiers: tc.tiers, ClusterRef: &lib.ClusterRef{ProjectID: "p1", Location: "us-east1", Cluster: "prod"}})
+			reply := tr.submit(t, "schedule", clusterSchedule())
+			if tc.ok {
+				if reply.Refused != nil {
+					t.Fatalf("refused: %+v", reply.Refused)
+				}
+				return
+			}
+			want := fmt.Sprintf(noticePinnedTier, prodTarget, "prod-east", "nightly")
+			if reply.Refused == nil || !strings.Contains(reply.Refused.Detail, want) {
+				t.Fatalf("reply = %+v, want a refusal naming %q", reply, want)
+			}
+			if n := len(tr.submissions()); n != 0 {
+				t.Fatalf("%d submissions, want none", n)
+			}
+		})
+	}
+}
+
 // A built-in run is refused, and nothing submitted, when its profile lists no
 // tier of the unattended mode: one that lists only an interactive Tier
 // resource beside read, or a tier the table doesn't hold. A run at a Tier

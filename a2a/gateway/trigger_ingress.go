@@ -1236,16 +1236,6 @@ func cardUnattendedTier(card lib.AgentCard) capability.Tier {
 // the unattended mode.
 func cardListsUnattendedMode(card lib.AgentCard) bool { return cardUnattendedTier(card) != "" }
 
-// cardAllowsTierOrMode is cardAllowsTier, except that an unattended-mode
-// tier is met by any tier of that mode the card lists: the bus carries a
-// profile's own name for it, which another profile's card needn't share.
-func cardAllowsTierOrMode(card lib.AgentCard, tier capability.Tier) bool {
-	if cardAllowsTier(card, tier) {
-		return true
-	}
-	return capability.IsUnattendedProfileTier(tier) && cardListsUnattendedMode(card)
-}
-
 // triggerLimiter is the gateway's per-trigger rate cap, made on first use.
 func (g *Gateway) triggerLimiter() *triggerRateLimiter {
 	g.triggerLimiterOnce.Do(func() {

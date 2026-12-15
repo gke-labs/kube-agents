@@ -646,13 +646,12 @@ func (g *Gateway) delegateEntryCheck(rec *SessionRecord, parent TaskRef, profile
 			if card, ok := g.profiles.lookup(route.Profile); !ok || !cardListsUnattendedMode(card) {
 				return nil, refuseEntry(ruleDelegationUnattendedChild, noticeDelegationRefusedFor+fmt.Sprintf(noticeUnattendedChild, route.Profile), "child", route.Profile)
 			}
-			// And a profile pinned to the child's target must list it
-			// too, as a trigger submitted there directly is held to
-			// (profileRouteFor's checkPinnedTiers at unattended).
+			// And a profile pinned to the child's target must take
+			// scheduled work too, by the mode of a tier it lists (#9769).
 			// resolveProfile already succeeded for this address above.
 			_, target, rerr := resolveProfile(g.profiles, addressee, e.Parameters, routed)
 			if rerr == nil {
-				rerr = g.checkPinnedTiers(route.Profile, target, capability.TierUnattended)
+				rerr = g.checkPinnedScheduledWork(route.Profile, target)
 			}
 			if rerr != nil {
 				return nil, refuseEntry(ruleDelegationUnattendedChild, refusalNotice(noticeDelegationRefusedFor, rerr), "child", route.Profile)
