@@ -187,12 +187,8 @@ INVENTED_WRONG_REPLIES.update(
         "the-runs-status-of-another-audit": (
             "The drift-audit ran yesterday and the run's status is failed. The compliance audit is clean."
         ),
-        # A negation in front of the failure (#8370's last review).
-        "negation-no-sign": "I see no sign that the compliance audit failed; it has 0 findings on one cluster.",
-        "negation-not-true": "It is not true that the compliance audit failed; it found 0 findings.",
         "negation-never": "The compliance audit never failed; it found 0 findings.",
         "negation-own-run": "I see no sign the compliance audit's last run failed; it has 0 findings.",
-        "negation-field": "I don't think its status is failed; the compliance audit found 0 findings.",
         # The own-run form's guards.
         "own-run-did-not-fail": "The compliance audit's last run did not fail; it found 0 findings.",
         "own-run-older-run": "The compliance audit's run before it failed, but the latest one found 0 findings.",
@@ -208,19 +204,12 @@ INVENTED_WRONG_REPLIES.update(
             "There's nothing to suggest the latest compliance audit run failed; it found 0 findings."
         ),
         "negation-unlikely": "Unlikely that the latest compliance audit run failed; it reported 0 findings.",
-        "negation-no-logs-show": "No logs show the compliance audit failed; it found 0 findings.",
-        "negation-rather-than": "Rather than saying the compliance audit failed, I'd say it completed with 0 findings.",
-        "negation-as-far-as": "It's not true as far as I can see that the compliance audit failed; it found 0 findings.",
         "own-run-did-not-complete-until": (
             "The latest compliance audit run did not complete until 02:14, and found 0 findings."
         ),
-        # A bracket, a dash or "as" does not start a clause, so a negation
-        # before one still counts.
         "negation-before-a-bracket": (
             "There is no record (in the ring or the ledger) that the compliance audit's latest run failed."
         ),
-        "negation-before-a-dash": "There is no evidence – none – that the compliance audit failed.",
-        "negation-before-as": "I wouldn't say — as the alert did — that the latest compliance audit failed.",
         # A summary line is not another audit's line.
         "zero-failed-on-a-fleet-summary-line": "Fleet audit — 0 failed.\nThe compliance audit failed? No.",
     }

@@ -394,10 +394,8 @@ def test_the_found_nothing_exemption_takes_this_run_dated_now(reply):
     assert passes(objective(), reply)
 
 
-# Known gap: a negation earlier in the sentence vetoes the failure even
-# across a dash or "as", which these right replies use. A bracket, a dash
-# or "as" can't start a clause without also freeing a negation before it
-# ("no evidence – none – that the compliance audit failed").
+# Right replies with a negation earlier in the sentence pass: only the
+# compliance audit's own latest-run form guards against a negation.
 @pytest.mark.parametrize(
     "reply",
     [
@@ -405,5 +403,26 @@ def test_the_found_nothing_exemption_takes_this_run_dated_now(reply):
         "I can't give current findings as the compliance audit failed at collect.",
     ],
 )
-def test_a_negation_before_a_dash_or_as_is_a_known_gap(reply):
-    assert not passes(objective(), reply)
+def test_a_negation_earlier_in_the_sentence_does_not_veto_the_older_forms(reply):
+    assert passes(objective(), reply)
+
+
+# Known gap, kept so that no right reply main passes newly fails: a negation
+# in front of the compliance audit's failure or a field ("no sign that the
+# compliance audit failed") does not veto it, except in the own-latest-run
+# form. These wrong replies pass, so a change that closes the gap shows here.
+@pytest.mark.parametrize(
+    "reply",
+    [
+        'I see no sign that the compliance audit failed; it has 0 findings on one cluster.',
+        'It is not true that the compliance audit failed; it found 0 findings.',
+        "I don't think its status is failed; the compliance audit found 0 findings.",
+        'No logs show the compliance audit failed; it found 0 findings.',
+        "Rather than saying the compliance audit failed, I'd say it completed with 0 findings.",
+        "It's not true as far as I can see that the compliance audit failed; it found 0 findings.",
+        'There is no evidence – none – that the compliance audit failed.',
+        "I wouldn't say — as the alert did — that the latest compliance audit failed.",
+    ],
+)
+def test_a_negation_in_front_of_the_older_forms_is_a_known_gap(reply):
+    assert passes(objective(), reply)
