@@ -494,6 +494,14 @@ readonly REPLAY_SHADOW_COLLECTOR_POLL_SECONDS=1
 # Counts and error classes only, so an artifact like the others.
 readonly REPLAY_SHADOW_COLLECTOR_LOG="replay-shadow-collector.log"
 REPLAY_SHADOW_COLLECTOR_SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/replay-proxy/collect_shadow.py"
+# The answer-path check a recording nightly runs before it records (#9151), and
+# the verifier whose IAM check it reuses; its findings go to this artifact.
+REPLAY_PRERECORD_CHECK_SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/replay-proxy/prerecord_check.py"
+REPLAY_PRERECORD_VERIFIER="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/scripts/verify_ci_pool_project.py"
+readonly REPLAY_PRERECORD_REPORT="replay-prerecord-check.json"
+# A pool project's check takes about half a minute; the cap keeps a hung read
+# off the shard's critical path.
+readonly REPLAY_PRERECORD_TIMEOUT_SECONDS=180
 REPLAY_CACHE_FETCH_SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/replay-proxy/fetch_cache.py"
 # A directory in this checkout, for the commit it is at (_replay_checkout_commit).
 REPLAY_CHECKOUT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -1610,6 +1618,39 @@ _replay_lane_commit_source() {
   esac
 }
 
+# _replay_prerecord_check <namespace> <artifact dir>: whether this night may
+# record. A presubmit leased into the same pool project earlier held cluster
+# admin there, and what it left that the chart doesn't own survives teardown;
+# the replay key covers every tool result, so only leftovers on the answer path
+# can poison a recorded answer (#9151). prerecord_check.py reads that path
+# against the release's manifest and GKE's own objects. With
+# EVAL_REPLAY_PRERECORD_ENFORCE=true, anything but a clean pass (a mismatch, a
+# read it could not make, a timeout) means no recording: the collector runs in
+# shadow and nothing is published. Otherwise (the default) the check only
+# reports: its findings go to the log and the artifact and the night records,
+# so a check that misreads a healthy night can't silently stop the cache. Never
+# fails the run.
+_replay_prerecord_check() {
+  local namespace="$1" artifact_dir="$2" code=0 out bound=()
+  ! command -v timeout >/dev/null 2>&1 || bound=(timeout "${REPLAY_PRERECORD_TIMEOUT_SECONDS}")
+  out="$(${bound[@]+"${bound[@]}"} python3 "${REPLAY_PRERECORD_CHECK_SCRIPT}" \
+    --project "${PROJECT_ID:-}" --namespace "${namespace}" --context "${AGENT_CLUSTER_CONTEXT:-}" \
+    --verifier "${REPLAY_PRERECORD_VERIFIER}" --report "${artifact_dir}/${REPLAY_PRERECORD_REPORT}" 2>&1)" || code=$?
+  # In the job log and in the collector's own log, where the night's replay
+  # counts are read, so a report-only finding is seen.
+  [ -z "${out}" ] || printf '%s\n' "${out}" | tee -a "${artifact_dir}/${REPLAY_SHADOW_COLLECTOR_LOG}" >&2
+  if [ "${code}" -eq 0 ]; then
+    echo "Replay proxy: the answer path matches main's declaration and GKE's own objects; this night records." >&2
+    return 0
+  fi
+  if [ "${EVAL_REPLAY_PRERECORD_ENFORCE:-false}" != "true" ]; then
+    echo "WARNING: replay proxy: the pre-record check did not pass (exit ${code}; ${REPLAY_PRERECORD_REPORT}); it only reports while EVAL_REPLAY_PRERECORD_ENFORCE is not true, so this night still records (#9151)." >&2
+    return 0
+  fi
+  echo "WARNING: replay proxy: the pre-record check did not pass (exit ${code}; ${REPLAY_PRERECORD_REPORT}); this night records nothing into the shared replay cache, and the collector runs in shadow mode (#9151)." >&2
+  return 1
+}
+
 start_replay_shadow_collector() {
   [ -z "${REPLAY_SHADOW_COLLECTOR_PID}" ] || return 0
   if ! resolve_replay_shadow; then
@@ -1692,6 +1733,9 @@ start_replay_shadow_collector() {
     if ! REPLAY_CACHE_BUCKET="$(_replay_cache_bucket)"; then
       mode="${REPLAY_MODE_SHADOW}"
     fi
+  fi
+  if [ "${mode}" = "${REPLAY_MODE_RECORD}" ] && ! _replay_prerecord_check "${namespace}" "${artifact_dir}"; then
+    mode="${REPLAY_MODE_SHADOW}"
   fi
   # A presubmit's replay proxy is collected as the lane's is, in replay mode
   # with the directory prepare_replay_presubmit_cache filled (an empty one when

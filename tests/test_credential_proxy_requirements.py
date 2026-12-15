@@ -50,6 +50,8 @@ ENTRY_MODULES = (
     "credential_proxy",
     "wif_credentials",
     "audit_report_store",
+    "findings_key",
+    "findings_listener",
     "github_token_refresh",
     "git_credential_token_file",
 )

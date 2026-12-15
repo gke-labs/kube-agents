@@ -1918,7 +1918,7 @@ func (c *Config) sessionResources() corev1.ResourceRequirements {
 const envSessionHarness = "A2A_SESSION_HARNESS"
 
 // sessionHarnesses are the harnesses the gateway spawns session pods for.
-// Antigravity joins when its worker isolation lands.
+// Antigravity is experimental and internal only, and is not a session harness.
 var sessionHarnesses = map[string]bool{string(persona.CoreAgent): true}
 
 // clampDelegationRounds is the DelegationRoundsMax New keeps: unset is one, a

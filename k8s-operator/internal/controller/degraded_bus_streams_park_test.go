@@ -214,8 +214,8 @@ func TestAParkedPassHandsDegradedBackToTheRBACCheck(t *testing.T) {
 // The reasons a park keeps over the streams are the ones updateStatusReady's
 // chain checks before them. A reason added ahead of the streams in the chain
 // goes ahead of them in degradedConditionReasons too, and this list with it.
-func TestTheReasonsRankedAboveTheStreamsAreTheChainsFirstThree(t *testing.T) {
-	want := []string{conditionReasonInvalidGitRepoURL, conditionReasonCorruptManagedRepos, conditionReasonMinterPruningHeld}
+func TestTheReasonsRankedAboveTheStreamsAreTheChainsFirstFour(t *testing.T) {
+	want := []string{conditionReasonInvalidGitRepoURL, conditionReasonCorruptManagedRepos, conditionReasonMinterPruningHeld, conditionReasonMinterPolicyOverLimit}
 	var got []string
 	for _, reason := range degradedConditionReasons {
 		if degradedRanksAbove(reason, conditionReasonA2ABusStreamsMissing) {
