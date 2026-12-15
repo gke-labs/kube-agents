@@ -115,6 +115,12 @@ func main() {
 			os.Exit(code)
 		case "bus-hash":
 			os.Exit(busmigrate.HashMain(os.Args[2:], os.Stderr))
+		case "cap-raise":
+			// The cap bucket's age raise (#8958), a one-shot Job.
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			code := busmigrate.CapRaiseMain(ctx, os.Args[2:], os.Stderr)
+			stop()
+			os.Exit(code)
 		case "kv-compact":
 			// The session-state compact's Job (#7600), on the same binary.
 			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

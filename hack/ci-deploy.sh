@@ -2328,7 +2328,7 @@ A2A_OPERATOR_ENV_ARGS=(
   # profile's worker never pulls. The cluster, tse and project-planner
   # profiles run this build's personas and worker. The project planner is on
   # in every eval install (the helm install below) for its record-proposal
-  # case (#8281); it renders no schedule of its own.
+  # and plan cases (#8281, #9515); it renders no schedule of its own.
   --set-string "profiles.cluster.persona.image.repository=${A2A_IMAGE_PREFIX}/${PERSONA_CLUSTER_IMAGE_NAME}"
   --set-string "profiles.cluster.persona.image.tag=${TAG}"
   --set-string "profiles.cluster.harness.image.repository=${A2A_IMAGE_PREFIX}/${A2A_WORKER_IMAGE_NAME}"
@@ -3066,8 +3066,8 @@ fi
 # Deliberately not a check that records are arriving. A project without the
 # ingress reaches the marker and then fails its pulls, and failing the deploy
 # for that would red the whole matrix over a gap only a drift case cares
-# about. Section 3 of docs/ci-pool-projects.md says which projects those are;
-# it is not every older one, and the set is not re-checked between leases.
+# about. The verifier's drift_audit_ingress check, in the hourly pool-state
+# scan, names those projects (docs/ci-pool-projects.md, section 3).
 # The CR's phase and Ready condition on one log line; its full status in the
 # artifacts under platformagent-status-<label>.yaml (see DEPLOY_ARTIFACT_DIR).
 report_cr_status() {

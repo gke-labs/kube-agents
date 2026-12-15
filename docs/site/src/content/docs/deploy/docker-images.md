@@ -25,6 +25,8 @@ release and a mirrored install pulls them from the mirror. A `PlatformAgent`'s o
 `A2A_CALLOUT_IMAGE`, `A2A_VERIFIER_IMAGE`, `A2A_TOOLS_IMAGE`, `A2A_DISPATCHER_IMAGE` and
 `A2A_TEAMS_INBOUND_IMAGE` on the operator override one at a time.
 
+The `cap` bucket's one-shot age raise Job runs the operator image, resolved as the session-state compact's is. `A2A_CAP_RAISE_IMAGE` on the operator overrides it, as a dev and test override; the chart leaves it unset.
+
 The AgentProfile dispatcher runs by default, from the release set's image, which on a mirror is the mirror's copy. `A2A_DISPATCHER_IMAGE` overrides the image, and the chart's `operator.profileDispatcher.enabled: false` switches the dispatcher off.
 
 The Hermes bridge sidecar the operator renders into the agent pod calls the agent container,
