@@ -283,6 +283,7 @@ class CarryTest(unittest.TestCase):
             {**PUBLISHED, "cases": "a"},
             {**PUBLISHED, "cases": ["a", ""]},
             {**PUBLISHED, "cases": ["a", 7]},
+            {**PUBLISHED, "cases": ["a", "b", "a"]},
             {k: v for k, v in PUBLISHED.items() if k != "cases"},
             [PUBLISHED],
             '{"schema": 1, "rel',
