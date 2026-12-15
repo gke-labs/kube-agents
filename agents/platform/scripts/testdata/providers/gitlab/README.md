@@ -23,3 +23,5 @@ GitLab specifics the files pin:
 - a draft merge request's title carries the `Draft:` prefix;
 - label colours carry a `#`;
 - a merge request's commits arrive newest first.
+
+`batch-list.json` is keyed by shape, each with the `query` the forge is handed and the GraphQL `data` of the one combined request it sends. The field layout is the one gitlab.com's GraphQL API answered for the same request on public projects; the values are those of `issue-list.json`, `proposal-list.json` and `proposal-commits.json`.

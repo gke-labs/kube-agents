@@ -68,11 +68,15 @@ DISPATCHER_PREFIX = "a2a-dispatcher-"
 RESULTS_PATTERN = re.compile(r"\Aresults_.+_rep\d+\.json\Z")
 
 MSG_INGRESS = "ingress"
+# The key of the task id on the gateway's ingress line, and the key that a
+# gateway from before the rename wrote, so its recordings stay readable.
+KEY_TASK = "task"
+KEY_TASK_BEFORE_RENAME = "taskId"
 MSG_CONFIRMED = "task confirmed to a worker"
 MSG_HEALTH = "dispatcher health"
 KIND_CHILD = "child"
 # The dispatcher's admission refusals (a2a/dispatch/dispatcher.go, admit).
-CAP_REASONS = ("profile concurrency", "install ceiling", "the free slots are reserved for other kinds")
+CAP_REASONS = ("profile concurrency", "the script share", "install ceiling", "the free slots are reserved for other kinds")
 # A child that waited longer than this is counted on its own.
 LONG_WAIT_SECONDS = 600.0
 # A top-level task that waited longer than this from ingress to confirm counts as delayed.
@@ -153,8 +157,9 @@ class Gateway:
     def read(self, records: Iterable[Mapping[str, Any]]) -> None:
         for record in records:
             conversation = record.get("conversation")
-            if record.get("msg") == MSG_INGRESS and record.get("taskId"):
-                task = str(record["taskId"])
+            ingress_task = record.get(KEY_TASK) or record.get(KEY_TASK_BEFORE_RENAME)
+            if record.get("msg") == MSG_INGRESS and ingress_task:
+                task = str(ingress_task)
                 when = _when(record)
                 if when is not None:
                     self.ingress.setdefault(task, when)

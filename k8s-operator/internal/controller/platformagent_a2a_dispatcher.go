@@ -551,7 +551,7 @@ func buildA2ADispatcherPodsRoleBinding(agent *agentv1alpha1.PlatformAgent) *rbac
 // enforces. They are disjoint shares of the ceiling, and together leave at
 // least one slot reserved for neither, so top-level unattended work can always
 // run. The child reserve comes first, because without it waiting parents can
-// deadlock the ceiling; the interactive reserve, max(1, ceil(ceiling/3)), gets
+// deadlock the ceiling; the interactive reserve (wantInteractiveReserve) gets
 // what is left. A ceiling of 1 reserves nothing: every task runs alone, and a
 // parent there can never start a child.
 func dispatchReserves(agent *agentv1alpha1.PlatformAgent, ceiling int) (child, interactive int) {
@@ -560,13 +560,28 @@ func dispatchReserves(agent *agentv1alpha1.PlatformAgent, ceiling int) (child, i
 	}
 	// From the ceiling given, not the agent's: the shortfall advice asks
 	// what other ceilings would do.
-	wantChild := max(1, (ceiling+2)/3)
-	if t := profileTuning(agent); t != nil && t.ChildReserve != nil {
-		wantChild = *t.ChildReserve
-	}
-	child = min(wantChild, ceiling-1)
-	interactive = min(max(1, (ceiling+2)/3), ceiling-1-child)
+	child = min(wantChildReserve(agent, ceiling), ceiling-1)
+	interactive = min(wantInteractiveReserve(ceiling), ceiling-1-child)
 	return child, interactive
+}
+
+// wantChildReserve is the child reserve a ceiling asks for before trimming:
+// the CR's childReserve, else max(1, ceil(ceiling/3)).
+func wantChildReserve(agent *agentv1alpha1.PlatformAgent, ceiling int) int {
+	if t := profileTuning(agent); t != nil && t.ChildReserve != nil {
+		return *t.ChildReserve
+	}
+	return max(1, (ceiling+2)/3)
+}
+
+// wantInteractiveReserve is the interactive reserve a ceiling asks for before
+// trimming: max(1, ceiling/3 rounded to the nearest). Rounded rather than up,
+// as the child reserve is, so the two reserves together never grow faster
+// than the ceiling: raising the ceiling never lowers the shared slots left
+// for top-level unattended work (#9356). Rounded up, both took a slot at
+// 7, 10, 13 and so on, and a ceiling of 7 left fewer shared slots than 6.
+func wantInteractiveReserve(ceiling int) int {
+	return max(1, (ceiling+1)/3)
 }
 
 // reasonProfileDeadlineCapped is the Warning Event on the PlatformAgent when a
@@ -590,15 +605,12 @@ func cappedTaskDeadline(agent *agentv1alpha1.PlatformAgent, p *agentv1alpha1.Age
 const reasonProfileReservesShort = "ProfileReservesShort"
 
 // dispatchReservesShortfall says which reserve the ceiling can't honour in
-// full, or "". Each reserve's promise is max(1, ceil(ceiling/3)) unless the
-// CR sets childReserve; dispatchReserves trims them to leave a slot for
-// top-level unattended work, child first.
+// full, or "". The promises are wantChildReserve and wantInteractiveReserve;
+// dispatchReserves trims them to leave a slot for top-level unattended work,
+// child first.
 func dispatchReservesShortfall(agent *agentv1alpha1.PlatformAgent, ceiling, child, interactive int) string {
-	promised := max(1, (ceiling+2)/3)
-	wantChild := promised
-	if t := profileTuning(agent); t != nil && t.ChildReserve != nil {
-		wantChild = *t.ChildReserve
-	}
+	promised := wantInteractiveReserve(ceiling)
+	wantChild := wantChildReserve(agent, ceiling)
 	var short []string
 	if child < wantChild {
 		short = append(short, fmt.Sprintf("the child reserve is %d of %d", child, wantChild))
@@ -619,8 +631,8 @@ func dispatchReservesShortfall(agent *agentv1alpha1.PlatformAgent, ceiling, chil
 
 // smallestHonouringCeiling is the smallest ceiling above this one at which
 // dispatchReserves honours both reserves in full, or 0 if none up to the
-// CRD's maximum does. Not monotonic in general (the default reserves are
-// honoured at 3 but not at 4), so it searches.
+// CRD's maximum does. It searches rather than solving, so it stays right if
+// either promise changes shape.
 func smallestHonouringCeiling(agent *agentv1alpha1.PlatformAgent, ceiling int) int {
 	for c := ceiling + 1; c <= 1000; c++ {
 		child, interactive := dispatchReserves(agent, c)
@@ -634,12 +646,7 @@ func smallestHonouringCeiling(agent *agentv1alpha1.PlatformAgent, ceiling int) i
 // dispatchReservesShortfall0 reports whether both reserves are honoured in
 // full at ceiling, without building the message.
 func dispatchReservesShortfall0(agent *agentv1alpha1.PlatformAgent, ceiling, child, interactive int) bool {
-	promised := max(1, (ceiling+2)/3)
-	wantChild := promised
-	if t := profileTuning(agent); t != nil && t.ChildReserve != nil {
-		wantChild = *t.ChildReserve
-	}
-	return child >= wantChild && interactive >= promised
+	return child >= wantChildReserve(agent, ceiling) && interactive >= wantInteractiveReserve(ceiling)
 }
 
 // dispatcherGrantNames are the profiles the dispatch config lists and every
@@ -671,16 +678,20 @@ func dispatcherGrantNamesErr(agent *agentv1alpha1.PlatformAgent, profiles []agen
 // a2aDispatchConfig is lib.DispatchConfig as this module renders it; the
 // dispatch-config test decodes the render into lib's type.
 type a2aDispatchConfig struct {
-	Version              string `json:"version"`
-	Namespace            string `json:"namespace"`
-	ProfileNamespace     string `json:"profileNamespace"`
-	Ceiling              int    `json:"ceiling"`
-	InteractiveReserve   int    `json:"interactiveReserve"`
-	ChildReserve         int    `json:"childReserve"`
-	LeaseSeconds         int    `json:"leaseSeconds"`
-	RenewSeconds         int    `json:"renewSeconds"`
-	RestartGraceSeconds  int    `json:"restartGraceSeconds"`
-	AcceptTimeoutSeconds int    `json:"acceptTimeoutSeconds"`
+	Version            string `json:"version"`
+	Namespace          string `json:"namespace"`
+	ProfileNamespace   string `json:"profileNamespace"`
+	Ceiling            int    `json:"ceiling"`
+	InteractiveReserve int    `json:"interactiveReserve"`
+	ChildReserve       int    `json:"childReserve"`
+	// ScriptReserve is lib.DispatchConfig's (#9351): the script share,
+	// resolveProfileScriptReserve. 0 is left out, as an older operator's
+	// config has it, which keeps script runs on the shared slots.
+	ScriptReserve        int `json:"scriptReserve,omitempty"`
+	LeaseSeconds         int `json:"leaseSeconds"`
+	RenewSeconds         int `json:"renewSeconds"`
+	RestartGraceSeconds  int `json:"restartGraceSeconds"`
+	AcceptTimeoutSeconds int `json:"acceptTimeoutSeconds"`
 	// SubmitRetentionSeconds is lib.DispatchConfig's: PROFILE_SUBMITS' max
 	// age, the longer of the constant the provision script creates it with
 	// and the live stream's as its Job reports it (dispatchSubmitRetentionSeconds).
@@ -830,6 +841,7 @@ func desiredDispatchConfigDraining(agent *agentv1alpha1.PlatformAgent, profiles 
 // nothing new is dispatched for it.
 func desiredDispatchConfigWith(agent *agentv1alpha1.PlatformAgent, profiles []agentv1alpha1.AgentProfile, jobTemplates map[string]profileJobTemplates, draining []a2aDispatchProfile) (a2aDispatchConfig, error) {
 	cfg := dispatchConfigHeader(agent)
+	cfg.ScriptReserve = resolveProfileScriptReserve(agent, profiles)
 	resolved := resolveAgentProfileIdentities(agent, profiles)
 	for i := range profiles {
 		p := &profiles[i]
@@ -1453,6 +1465,7 @@ func (r *PlatformAgentReconciler) reconcileA2ADispatcherHolding(ctx context.Cont
 		}
 	}
 	dispatcher := buildA2ADispatcherDeployment(agent)
+	withA2ASpanExportEnv(&dispatcher.Spec.Template.Spec, a2aDispatcherContainerName, a2aSpanExportEnv(agent, a2aDispatcherSpanServiceSuffix, r.resolveA2ASpanCollector(ctx, agent)))
 	// The seed is a file mount, so a repaired key wouldn't reach a running
 	// dispatcher. A hash of its public half on the pod template rolls the
 	// dispatcher when the key changes, as the callout rolls on its env.

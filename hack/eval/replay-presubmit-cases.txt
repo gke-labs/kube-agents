@@ -17,3 +17,13 @@
 # List only read-only cases: ones that write nothing to GitHub or a cluster.
 # The cross-project tampering gap (hack/replay-proxy/README.md, "Replay in
 # presubmits") is accepted for those alone; nothing checks this automatically.
+#
+# The first cases (examples/inference-replay/eval-design.md, Rollout step 3):
+# five read-only cases. Chosen, in order, for being read-only, for covering the
+# delegation path every case uses (agent-kanban-smoke), for passing steadily on
+# the nightly in the 30 days before 2026-12-11, and only then for what they save.
+agent-kanban-smoke
+capacity-pinned-pool-probe
+obtainability-remediation-proposal
+reliability-pdb-probe
+security-overgrant-probe

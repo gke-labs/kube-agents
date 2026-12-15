@@ -402,8 +402,8 @@ member with its `via`, its probe `outcome`, and `confirmedAt`, the last run in w
 listed it and its probe answered `ok`. Explicit projects and the management project have no rows.
 A failed source carries its members' rows forward with their outcome and `confirmedAt`, and two
 fields the gateway does not read carry the rest of what the reconcile's own snapshot carries: the
-number-to-ID memo and the members counted against the cap that have no row. A third field the
-operator does not read, `clusters` (added 11/11, #5621), keeps what each member's probe listed,
+number-to-ID memo and the members counted against the cap that have no row. A third field,
+`clusters` (added 11/11, #5621), keeps what each member's probe listed,
 `{"<project>": {"at": <when>, "clusters": [[location, name], ...]}}`. Its readers are the agent's
 helper scripts (`fleet_scope_targets.list_scope_clusters`;
 [`scheduling-on-profiles.md`](scheduling-on-profiles.md), section 8) and the A2A gateway's
@@ -414,7 +414,9 @@ the management project and the explicit projects the reconcile keeps (not exclud
 cap): the publisher lists those after every member probe, for the map alone, and they still get
 no row. A probe that fails keeps the previous entry, `at` included, and never writes an empty list
 for a project it could not read. The `projects` rows don't change with it. The map counts toward the 900 KiB budget, but it is
-dropped first: a document whose rows fit is published without it rather than as `too-large`. The operator starts
+dropped first: a document whose rows fit is published without it rather than as `too-large`, marked `clustersOmitted` with
+the number of projects whose listings went (#9649). The operator reads only whether the map is present and that mark, for its
+`ScopeClustersListed` condition (`False`/`TooLarge` on a drop); the gateway logs the drop too. The operator starts
 it as a Job every 15 minutes, when the membership fields change, and at creation. The broker's
 `scope` caller role admits only the lookups' five argv shapes, each on an argument the broker's
 own copy of `scope.json` declares or an earlier lookup returned. The read-only

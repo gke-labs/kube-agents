@@ -3,13 +3,18 @@ package controller
 import (
 	"regexp"
 	"strconv"
+	"strings"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
 
 // renderLeftOutField matches a field path under one entry of a spec list the
 // render filters: the list, the entry's index, and the field below it.
-var renderLeftOutField = regexp.MustCompile(`^spec\.deployment\.(extraVolumes|sidecarVolumes|storages|env)\[(\d+)\]((?:\..*)?)$`)
+var renderLeftOutField = regexp.MustCompile(`^spec\.deployment\.(extraVolumes|sidecarVolumes|storages|env|initContainers|sidecars)\[(\d+)\]((?:\..*)?)$`)
+
+// projectedSecretSourceField matches the field of a projected volume's Secret
+// source: its index.
+var projectedSecretSourceField = regexp.MustCompile(`^\.projected\.sources\[(\d+)\]\.secret\.name$`)
 
 // RenderLeavesOut says whether field, a webhook refusal's field path, is the
 // refusal of a drop rule that leaves its spec entry out of the agent Pod,
@@ -21,10 +26,16 @@ var renderLeftOutField = regexp.MustCompile(`^spec\.deployment\.(extraVolumes|si
 //   - extraVolumes[i].name or sidecarVolumes[i].name, on an entry under one of
 //     the gateway pod's operator volume names (GatewayVolumeNameReserved,
 //     stripGatewayReservedVolumes);
+//   - extraVolumes[i].secret.secretName or .projected.sources[j].secret.name
+//     (and the same on sidecarVolumes), on a source naming an inference key
+//     Secret (InferenceKeySources, which leaves the volume out);
 //   - storages[i].name, on a storage whose volume or claim name the API
 //     server would refuse (StorageDropped);
 //   - env[i].name, on a spec.deployment.env entry under a sensitive name
-//     (agentv1alpha1.IsSensitiveEnvVar, which the env merge drops).
+//     (agentv1alpha1.IsSensitiveEnvVar, which the env merge drops);
+//   - initContainers[i].securityContext.<setting> or the same on sidecars,
+//     on a setting ContainerSecurityRefusals names (which leaves the
+//     container out).
 //
 // The webhook admits an update that leaves the spec unchanged when every
 // refusal is on such an entry (gke-labs/kube-agents#9279): the entry never
@@ -56,6 +67,32 @@ func RenderLeavesOut(agent *agentv1alpha1.PlatformAgent, field string) bool {
 			return vols[i].HostPath != nil
 		case ".name":
 			return GatewayVolumeNameReserved(agent, vols[i].Name)
+		}
+		source := -2
+		if sub == ".secret.secretName" {
+			source = -1
+		} else if pm := projectedSecretSourceField.FindStringSubmatch(sub); pm != nil {
+			if j, err := strconv.Atoi(pm[1]); err == nil {
+				source = j
+			}
+		}
+		for _, src := range InferenceKeySources(vols[i]) {
+			if src.Source == source {
+				return true
+			}
+		}
+	case "initContainers", "sidecars":
+		containers := dep.InitContainers
+		if m[1] == "sidecars" {
+			containers = dep.Sidecars
+		}
+		if i >= len(containers) {
+			return false
+		}
+		for _, r := range ContainerSecurityRefusals(containers[i].SecurityContext) {
+			if sub == ".securityContext."+strings.Join(r.Field, ".") {
+				return true
+			}
 		}
 	case "storages":
 		return sub == ".name" && i < len(dep.Storages) && StorageDropped(agent, dep.Storages[i].Name)

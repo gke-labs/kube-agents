@@ -46,6 +46,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
+	apivalidation "k8s.io/apimachinery/pkg/api/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -58,6 +59,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
@@ -572,6 +574,17 @@ const (
 	// sync cannot read holds every tracked policy, so a repository removed
 	// from the lists keeps its write policy until the entry is fixed.
 	conditionReasonMinterPruningHeld = "MinterPruningHeld"
+	// conditionReasonMinterPolicyOverLimit: the minter policy ConfigMap
+	// would pass the API server's size limits with every active repository's
+	// policy, so the repositories it does not hold yet get none
+	// (planMinterPolicySync) and cannot be minted for.
+	conditionReasonMinterPolicyOverLimit = "MinterPolicyOverLimit"
+	// minterPolicyNearLimitConditionType is present while the minter policy
+	// ConfigMap, with every active repository's policy, is past
+	// minterPolicyNearLimitPercent of a size limit, and absent otherwise.
+	minterPolicyNearLimitConditionType = "MinterPolicyNearLimit"
+	minterPolicyNearLimitReason        = "ConfigMapSize"
+	minterPolicyNearLimitPercent       = 75
 	// agentRepoRefMaxLength is repo_ref.py's MAX_REPO_LENGTH: the agent
 	// refuses a managed_repos value longer than this before parsing it.
 	agentRepoRefMaxLength = 256
@@ -586,6 +599,9 @@ const (
 	// ServiceAccount the operator creates for another workload. See
 	// ReservedServiceAccountOverride.
 	reasonReservedServiceAccount = "ReservedServiceAccountName"
+	// reasonRestrictedServiceAccount: spec.security.serviceAccountName is a
+	// name the broker may not run as. See RestrictedServiceAccountOverride.
+	reasonRestrictedServiceAccount = "RestrictedServiceAccountName"
 )
 
 var (
@@ -631,6 +647,9 @@ type PlatformAgentReconciler struct {
 	// busWalkProgress is the bus version walk's memory per PlatformAgent UID
 	// (*a2aBusWalkProgress): the hop it is on and its passing reads.
 	busWalkProgress sync.Map
+	// busHopsIgnoredWarned is, per PlatformAgent UID, the reason
+	// A2A_NATS_HOP_IMAGES was last reported ignored (warnA2ABusHopsIgnored).
+	busHopsIgnoredWarned sync.Map
 	// busServersSeen is each PlatformAgent's bus pods (UID, start time,
 	// image, phase, restart count) at the last read of their /varz, so a
 	// steady bus is read again only when a pod changes (a2aBusPodsChanged).
@@ -663,6 +682,13 @@ type PlatformAgentReconciler struct {
 	// goes once per request and kind of reason, not once per pass. Keyed by
 	// ObjectKey, value "<nonce>/<kind>".
 	busReshapeRefused sync.Map
+	// gatewayScaleHeld records, per CR, the gateway Deployment generation a
+	// switch to Recreate is waiting on and when the wait began
+	// (a2aGatewayScaleHold), so a kube-controller-manager that never
+	// observes the scale is logged once past a2aGatewayScaleSettleWarnAfter
+	// rather than looking like an operator hang. Keyed by ObjectKey. A
+	// restart starts the clock again.
+	gatewayScaleHeld sync.Map
 	// prunedBusMigrationStatus records, per CR, that a status write carrying
 	// status.busMigration came back without it: the served CRD predates the
 	// field. A run the API server drops is gone by the next pass, which would
@@ -808,6 +834,12 @@ type PlatformAgentReconciler struct {
 	// undersized and cleared when the CR is deleted.
 	dataVolumeUndersizedWarned sync.Map
 
+	// foreignFieldMemory holds, per CR, which foreign pod-template fields
+	// reportForeignTemplateFields has written an Event for while they stay.
+	// Keyed by the CR's ObjectKey, value *foreignFieldMemory; cleared when the
+	// CR is deleted.
+	foreignFieldMemory sync.Map
+
 	// gatewayLeaseSeen records each A2A gateway Lease this process has seen
 	// exist, and gatewayLeaseGoneAt when it first saw a seen one missing:
 	// a deletion's recreate is held back from then (ensureA2AGatewayLease).
@@ -875,6 +907,10 @@ type PlatformAgentReconciler struct {
 	// BrokerControlClient overrides the HTTP client used to query
 	// credential-proxy /control/* and /metrics listeners in tests.
 	BrokerControlClient *http.Client
+	// TierIdentityResults reads the broker's tier-identity probe results;
+	// nil reads them from the broker's control listener. Tests inject a fake.
+	TierIdentityResults tierIdentityResultsSource
+	tierIdentityReads   tierIdentityCache
 
 	// UtilizationReader overrides live PodMetrics + broker /metrics collection
 	// for proactive auto-sizing in tests.
@@ -882,6 +918,12 @@ type PlatformAgentReconciler struct {
 
 	// nowFn overrides wall-clock time for deterministic soak/cooldown tests.
 	nowFn func() time.Time
+
+	// parkedSince is when this operator process first saw each parked agent
+	// (platformagent_park.go), by UID. In memory: a restart starts the
+	// settle period again, which only delays a wind-down.
+	parkedMu    sync.Mutex
+	parkedSince map[types.UID]time.Time
 
 	// busConfigLoadTime stands in for reading a bus server's config_load_time
 	// from its /varz (a2aBusReadVarz), in tests. Nil reads it.
@@ -1265,6 +1307,12 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// The pass's profile-namespace failures, for the ProfileNamespaceReady
 	// condition the status writers set (profile_namespace_condition.go).
 	ctx = withProfileNamespaceFailures(ctx)
+	// The pass's foreign pod-template fields, for the ForeignPodTemplateFields
+	// condition the status writers set (foreign_template_fields.go).
+	ctx = withForeignTemplateFields(ctx)
+	// The pass's held broker handoff, for the CredentialProxyHandoffHeld
+	// condition the status writers set (credential_proxy_handoff_currency.go).
+	ctx = withCredentialProxyHandoffHeld(ctx)
 	// A bus migration's Jobs and pods are not watched, so while one runs
 	// every return polls it (busMigrationRequeue), whichever branch it takes;
 	// a clean requeue and an error keep their own retry.
@@ -1318,6 +1366,7 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// 1. Intercept Deletion
 	if !instance.ObjectMeta.DeletionTimestamp.IsZero() {
 		r.forgetA2ABusWalk(instance)
+		r.forgetParked(instance.UID)
 		return r.handleDeletion(ctx, instance)
 	}
 
@@ -1420,16 +1469,31 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		exitWrite(dispatcherJobModeCondition, r.syncDispatcherJobMode(ctx, instance, dispatcherJobMode))
 	}()
 
+	// 2y. One PlatformAgent per namespace (platformagent_park.go): a newer
+	// agent in a namespace that holds an older one is parked. It renders
+	// nothing below, winds down what it already runs, and acts on nothing
+	// of the active agent's. After 2a (the namespace's ScheduleRunners lists
+	// only the active agent's gateway) and the status steps above, before
+	// any refusal or render.
+	if parked, res, err := r.parkIfNotActive(ctx, instance); parked {
+		return res, err
+	}
+
 	// 2z. Refuse an override that names one of the operator's own
 	// ServiceAccounts, before step 3 writes it with the broker's Workload
 	// Identity annotation. The webhook refuses it at admission, but the chart
 	// ships the webhook off and it fails open, so this is the check that holds.
 	// The same rescue as the volume refusal below: keep the guardrails, render
-	// no workload.
-	if msg := ReservedServiceAccountOverride(instance); msg != "" {
+	// no workload. A restricted name (RestrictedServiceAccountName) is refused
+	// the same way, under its own reason.
+	saReason, msg := reasonReservedServiceAccount, ReservedServiceAccountOverride(instance)
+	if msg == "" {
+		saReason, msg = reasonRestrictedServiceAccount, RestrictedServiceAccountOverride(instance)
+	}
+	if msg != "" {
 		log.Info(msg)
 		guardrailErr := r.reconcileAgentNetworkGuardrails(ctx, instance)
-		if statusErr := r.updateStatusDegraded(ctx, instance, reasonReservedServiceAccount, msg, brokerNotReconciled); statusErr != nil {
+		if statusErr := r.updateStatusDegraded(ctx, instance, saReason, msg, brokerNotReconciled); statusErr != nil {
 			return ctrl.Result{}, statusErr
 		}
 		if guardrailErr != nil {
@@ -1613,6 +1677,12 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, err
 	}
 
+	// The per-tier identity switch, before the render copy: the gateway, broker
+	// and kube-proxy builders read the activation it records
+	// (platformagent_tier_identity.go).
+	if err := r.reconcileTierIdentity(ctx, instance); err != nil {
+		return ctrl.Result{}, err
+	}
 	// Stamp the resolved universe domain onto a render copy so every manifest
 	// builder sees metadata-discovered custom universes even when
 	// spec.harness.universeDomain is omitted, while keeping instance.Status
@@ -2253,6 +2323,14 @@ func (r *PlatformAgentReconciler) handleDeletion(ctx context.Context, agent *age
 		if err := r.cleanupAgentRBAC(ctx, agent, true); err != nil {
 			return ctrl.Result{}, err
 		}
+		// With another agent in the namespace, this one's profile fence goes
+		// too, once that agent's own profile fence is in place: it selects
+		// every pod in the profile namespace, so left behind it widens the
+		// remaining agent's fence (platformagent_park.go). A lone agent's is
+		// left for the chart's uninstall (removeProfileQuotaOnDeletion).
+		if err := r.deleteProfileFenceBesideAnotherAgent(ctx, agent); err != nil {
+			return ctrl.Result{}, err
+		}
 
 		// The auth callout's ClusterRoleBinding, which nothing else reclaims.
 		//
@@ -2378,6 +2456,7 @@ func (r *PlatformAgentReconciler) handleDeletion(ctx context.Context, agent *age
 		r.replicasLimitedLogged.Delete(client.ObjectKeyFromObject(agent))
 		r.forgetDataVolumeExpansion(agent)
 		r.forgetA2AGatewayLease(agent)
+		r.forgetForeignTemplateFields(agent)
 		controllerutil.RemoveFinalizer(agent, platformAgentFinalizer)
 		if err := r.Update(ctx, agent); err != nil {
 			return ctrl.Result{}, err
@@ -2392,9 +2471,19 @@ func (r *PlatformAgentReconciler) handleDeletion(ctx context.Context, agent *age
 // resource cannot reach the cluster unlabelled. Owner references are still set
 // by the caller: the cluster-scoped RBAC objects deliberately have none,
 // because a namespaced owner cannot own a cluster-scoped resource.
+//
+// A Deployment then has the pod-template fields another manager added
+// reported (reportForeignTemplateFields): the apply takes back what the
+// render sets but leaves what another manager added.
 func (r *PlatformAgentReconciler) applyManaged(ctx context.Context, agent *agentv1alpha1.PlatformAgent, obj client.Object) error {
 	withCommonLabels(obj, agent)
-	return r.Patch(ctx, obj, client.Apply, client.ForceOwnership, client.FieldOwner(fieldOwner))
+	if err := r.Patch(ctx, obj, client.Apply, client.ForceOwnership, client.FieldOwner(fieldOwner)); err != nil {
+		return err
+	}
+	if dep, ok := obj.(*appsv1.Deployment); ok {
+		r.reportForeignTemplateFields(ctx, agent, dep)
+	}
+	return nil
 }
 
 func (r *PlatformAgentReconciler) reconcileServiceAccount(ctx context.Context, agent *agentv1alpha1.PlatformAgent) error {
@@ -3307,6 +3396,100 @@ func minterHeldMessage(cmName string, held []string) string {
 	return fmt.Sprintf("GitHub repository entries in ConfigMap %s cannot be read (%s); no minter policy is pruned, so a repository removed from the lists keeps its write policy, until they are corrected or removed", cmName, shown)
 }
 
+// minterPolicyPlanForStatus is the plan the next minter policy sync makes,
+// for MinterPolicyNearLimit and MinterPolicyOverLimit. ok is false where the
+// sync would not run, as minterHeldEntries' nil.
+func (r *PlatformAgentReconciler) minterPolicyPlanForStatus(ctx context.Context, agent *agentv1alpha1.PlatformAgent, managedReposStr, contextReposStr, projectReposStr string) (minterPolicyPlan, bool) {
+	minterCM := &corev1.ConfigMap{}
+	if err := r.Get(ctx, client.ObjectKey{Name: minterConfigMapName, Namespace: agent.Namespace}, minterCM); err != nil {
+		return minterPolicyPlan{}, false
+	}
+	return planMinterPolicySync(logr.Discard(), agent, minterCM, managedReposStr, contextReposStr, projectReposStr)
+}
+
+// minterPolicyOverLimitMessage is the Degraded message for
+// MinterPolicyOverLimit: counts and sizes only, no repository names.
+func minterPolicyOverLimitMessage(plan minterPolicyPlan) string {
+	held := ""
+	if plan.rewritesHeld {
+		held = "; the policies it holds keep their current content, since rewriting them from default.yaml would not fit either, and only removals are written"
+	}
+	return fmt.Sprintf("ConfigMap %s would hold %d bytes of data and %d bytes of annotations with a policy for each of the %d active GitHub repositories, past the API server's limits (%d and %d); "+
+		"%d of them have no minter policy and cannot be minted for until repositories are removed from the lists%s",
+		minterConfigMapName, plan.dataBytes, plan.annotationBytes, plan.repositories, corev1.MaxSecretSize, apivalidation.TotalAnnotationSizeLimitB, plan.withheld, held)
+}
+
+// minterPolicyNearLimitMessage is the MinterPolicyNearLimit condition's
+// message, or "" when the condition is to be absent: at or below
+// minterPolicyNearLimitPercent of both limits, or no sync to plan.
+func minterPolicyNearLimitMessage(plan minterPolicyPlan, ok bool) string {
+	if !ok {
+		return ""
+	}
+	dataNear := plan.dataBytes*100 > corev1.MaxSecretSize*minterPolicyNearLimitPercent
+	annotationNear := plan.annotationBytes*100 > apivalidation.TotalAnnotationSizeLimitB*minterPolicyNearLimitPercent
+	if !dataNear && !annotationNear {
+		return ""
+	}
+	return fmt.Sprintf("ConfigMap %s holds %d bytes of data (limit %d) and %d bytes of annotations (limit %d) for %d active GitHub repositories, past %d%% of a limit; "+
+		"past the limit, new repositories get no minter policy",
+		minterConfigMapName, plan.dataBytes, corev1.MaxSecretSize, plan.annotationBytes, apivalidation.TotalAnnotationSizeLimitB, plan.repositories, minterPolicyNearLimitPercent)
+}
+
+// minterPolicyNearLimitStatus is the MinterPolicyNearLimit message for this
+// pass, and whether the pass could tell. With a sync to plan it measures the
+// plan. With none (a git integration or repository list that cannot be read,
+// or no list at all) it measures the minter policy ConfigMap as it stands,
+// counting the policies the operator tracks in it, and an absent ConfigMap
+// holds nothing. Only a failed read of that ConfigMap leaves the condition as
+// it was.
+func (r *PlatformAgentReconciler) minterPolicyNearLimitStatus(ctx context.Context, agent *agentv1alpha1.PlatformAgent, plan minterPolicyPlan, ok bool) (string, bool) {
+	if ok {
+		return minterPolicyNearLimitMessage(plan, true), true
+	}
+	cm := &corev1.ConfigMap{}
+	if err := r.Get(ctx, client.ObjectKey{Name: minterConfigMapName, Namespace: agent.Namespace}, cm); err != nil {
+		if errors.IsNotFound(err) {
+			return "", true
+		}
+		return "", false
+	}
+	current := minterPolicyPlan{
+		dataBytes:       minterConfigMapDataBytes(cm),
+		annotationBytes: minterConfigMapAnnotationBytes(cm),
+		repositories:    len(parseManagedKeysAnnotation(cm.Annotations[AnnotationManagedMinterKeys])),
+	}
+	return minterPolicyNearLimitMessage(current, true), true
+}
+
+// minterPolicyNearLimitConditionCurrent reports whether the
+// MinterPolicyNearLimit condition already says msg, where "" means absent.
+func minterPolicyNearLimitConditionCurrent(agent *agentv1alpha1.PlatformAgent, msg string) bool {
+	existing := meta.FindStatusCondition(agent.Status.Conditions, minterPolicyNearLimitConditionType)
+	if msg == "" {
+		return existing == nil
+	}
+	return existing != nil && existing.Status == metav1.ConditionTrue &&
+		existing.Reason == minterPolicyNearLimitReason && existing.Message == msg
+}
+
+// setMinterPolicyNearLimitCondition writes the MinterPolicyNearLimit
+// condition, or removes it when msg is "". The caller does the API write.
+func setMinterPolicyNearLimitCondition(agent *agentv1alpha1.PlatformAgent, msg string, now metav1.Time) {
+	if msg == "" {
+		meta.RemoveStatusCondition(&agent.Status.Conditions, minterPolicyNearLimitConditionType)
+		return
+	}
+	meta.SetStatusCondition(&agent.Status.Conditions, metav1.Condition{
+		Type:               minterPolicyNearLimitConditionType,
+		Status:             metav1.ConditionTrue,
+		Reason:             minterPolicyNearLimitReason,
+		Message:            msg,
+		ObservedGeneration: agent.Generation,
+		LastTransitionTime: now,
+	})
+}
+
 // syncGithubTokenMinterConfigMap ensures that for every repository in managed_repos that belongs
 // to the primary GitHub organization (minterPrimaryOrg, from the declaration), a corresponding <repo>.yaml
 // entry exists in github-token-minter-config ConfigMap, and that every same-organization
@@ -3348,14 +3531,99 @@ func (r *PlatformAgentReconciler) syncGithubTokenMinterConfigMap(ctx context.Con
 		}
 		return err
 	}
-
-	if minterCM.Data == nil {
+	plan, ok := planMinterPolicySync(logger, agent, minterCM, managedReposStr, contextReposStr, projectReposStr)
+	if !ok {
 		return nil
+	}
+	if plan.withheld > 0 || plan.rewritesHeld {
+		logger.Info("withholding minter policy writes: the ConfigMap would pass the API server's size limits",
+			"configMap", minterConfigMapName, "dataBytes", plan.dataBytes, "annotationBytes", plan.annotationBytes,
+			"repositories", plan.repositories, "withheld", plan.withheld, "rewritesHeld", plan.rewritesHeld)
+	}
+	if !plan.updated {
+		return nil
+	}
+	minterCM.Data = plan.object.Data
+	minterCM.Annotations = plan.object.Annotations
+	return r.Update(ctx, minterCM)
+}
+
+// minterPolicyPlan is what one minter policy sync writes, worked out without
+// writing it: the sync applies it, and the status pass reads its sizes for
+// MinterPolicyNearLimit and MinterPolicyOverLimit.
+type minterPolicyPlan struct {
+	// object is a copy of the ConfigMap as the sync would leave it; nil
+	// only if even the prune-only plan does not fit, which a stored object
+	// the API server accepted cannot reach.
+	object *corev1.ConfigMap
+	// updated is whether object differs from what is stored.
+	updated bool
+	// dataBytes and annotationBytes are the sizes the API server's
+	// validation counts (the values of data, and the keys and values of the
+	// annotations) for the object with every active repository's policy,
+	// whether or not it fits.
+	dataBytes       int
+	annotationBytes int
+	// repositories is how many active repositories should have a policy.
+	repositories int
+	// withheld is how many of them get no policy, because adding theirs would
+	// take the object past a limit. Zero while everything fits.
+	withheld int
+	// rewritesHeld is set when even the held policies, rewritten from the
+	// base template, would not fit: they keep their current content, and
+	// only prunes are written.
+	rewritesHeld bool
+}
+
+// minterConfigMapDataBytes is the size the API server holds a ConfigMap's
+// data to (corev1.MaxSecretSize): the values of data and binaryData, keys
+// not counted.
+func minterConfigMapDataBytes(cm *corev1.ConfigMap) int {
+	total := 0
+	for _, v := range cm.Data {
+		total += len(v)
+	}
+	for _, v := range cm.BinaryData {
+		total += len(v)
+	}
+	return total
+}
+
+// minterConfigMapAnnotationBytes is the size the API server holds an
+// object's annotations to (apivalidation.TotalAnnotationSizeLimitB).
+func minterConfigMapAnnotationBytes(cm *corev1.ConfigMap) int {
+	total := 0
+	for k, v := range cm.Annotations {
+		total += len(k) + len(v)
+	}
+	return total
+}
+
+func minterConfigMapFits(cm *corev1.ConfigMap) bool {
+	return minterConfigMapDataBytes(cm) <= corev1.MaxSecretSize &&
+		minterConfigMapAnnotationBytes(cm) <= apivalidation.TotalAnnotationSizeLimitB
+}
+
+// planMinterPolicySync works out the sync for minterCM, which it does not
+// modify. ok is false where the sync does not run (no base template, nothing
+// tracked and nothing listed, the organisation unresolved, a list that does
+// not parse).
+//
+// Where every active repository's policy fits the API server's limits, the
+// plan writes them all. Where it does not, the plan withholds the policies
+// the ConfigMap does not hold yet and still rewrites and prunes the ones it
+// does, so a repository removed from the lists loses its policy as before;
+// an Update the API server would refuse would hold the prune too. Where even
+// that does not fit (a base template grown past the limit), the held
+// policies keep their current content and only prunes are written.
+func planMinterPolicySync(logger logr.Logger, agent *agentv1alpha1.PlatformAgent, minterCM *corev1.ConfigMap, managedReposStr, contextReposStr, projectReposStr string) (minterPolicyPlan, bool) {
+	if minterCM.Data == nil {
+		return minterPolicyPlan{}, false
 	}
 
 	baseTemplate, ok := minterCM.Data[minterBaseTemplateKey]
 	if !ok || strings.TrimSpace(baseTemplate) == "" {
-		return nil
+		return minterPolicyPlan{}, false
 	}
 
 	managedReposStr = strings.TrimSpace(managedReposStr)
@@ -3371,13 +3639,13 @@ func (r *PlatformAgentReconciler) syncGithubTokenMinterConfigMap(ctx context.Con
 
 	// If every list is empty and no keys are tracked as operator-managed, no-op to avoid touching unmanaged keys.
 	if managedReposStr == "" && contextReposStr == "" && projectReposStr == "" && len(operatorManagedKeys) == 0 {
-		return nil
+		return minterPolicyPlan{}, false
 	}
 
 	primaryOrg, skip := minterPrimaryOrg(agent)
 	if skip != "" {
 		logger.Info("skipping minter policy sync: " + skip)
-		return nil
+		return minterPolicyPlan{}, false
 	}
 
 	// Every list is parsed before anything is computed from any: an
@@ -3388,17 +3656,17 @@ func (r *PlatformAgentReconciler) syncGithubTokenMinterConfigMap(ctx context.Con
 	allBareRepos, unreadableManaged, err := minterBareRepos(logger, managedReposStr, primaryOrg, githubHost, gitopsStateManagedReposKey)
 	if err != nil {
 		logger.Error(err, "skipping minter policy sync due to unparseable repository list in ConfigMap", "list", gitopsStateManagedReposKey)
-		return nil
+		return minterPolicyPlan{}, false
 	}
 	contextCandidates, unreadableContext, err := minterBareRepos(logger, contextReposStr, primaryOrg, githubHost, gitopsStateContextReposKey)
 	if err != nil {
 		logger.Error(err, "skipping minter policy sync due to unparseable repository list in ConfigMap", "list", gitopsStateContextReposKey)
-		return nil
+		return minterPolicyPlan{}, false
 	}
 	projectCandidates, unreadableProject, err := minterBareRepos(logger, projectReposStr, primaryOrg, githubHost, gitopsStateProjectReposKey)
 	if err != nil {
 		logger.Error(err, "skipping minter policy sync due to unparseable repository list in ConfigMap", "list", gitopsStateProjectReposKey)
-		return nil
+		return minterPolicyPlan{}, false
 	}
 	unreadable := slices.Concat(unreadableManaged, unreadableContext, unreadableProject)
 	// A project repository is never managed, whatever else lists it, in any
@@ -3435,6 +3703,53 @@ func (r *PlatformAgentReconciler) syncGithubTokenMinterConfigMap(ctx context.Con
 		expected[bareRepo+minterPolicyKeySuffix] = readContent
 	}
 
+	full := minterCM.DeepCopy()
+	fullUpdated := applyMinterPolicies(logger, full, expected, unreadable)
+	plan := minterPolicyPlan{
+		dataBytes:       minterConfigMapDataBytes(full),
+		annotationBytes: minterConfigMapAnnotationBytes(full),
+		repositories:    len(expected),
+	}
+	if minterConfigMapFits(full) {
+		plan.object, plan.updated = full, fullUpdated
+		return plan, true
+	}
+	held := make(map[string]string, len(expected))
+	for key, content := range expected {
+		if _, exists := minterCM.Data[key]; exists {
+			held[key] = content
+		}
+	}
+	plan.withheld = len(expected) - len(held)
+	reduced := minterCM.DeepCopy()
+	reducedUpdated := applyMinterPolicies(logger, reduced, held, unreadable)
+	if minterConfigMapFits(reduced) {
+		plan.object, plan.updated = reduced, reducedUpdated
+		return plan, true
+	}
+	// Even the held policies, rewritten, do not fit (a base template grown
+	// past the limit). Prune all the same: every held key keeps the bytes it
+	// has, so the plan only removes, and the stored object, which the API
+	// server accepted, can only shrink. A revocation never waits on a rewrite.
+	plan.rewritesHeld = true
+	current := make(map[string]string, len(held))
+	for key := range held {
+		current[key] = minterCM.Data[key]
+	}
+	pruned := minterCM.DeepCopy()
+	prunedUpdated := applyMinterPolicies(logger, pruned, current, unreadable)
+	if minterConfigMapFits(pruned) {
+		plan.object, plan.updated = pruned, prunedUpdated
+	}
+	return plan, true
+}
+
+// applyMinterPolicies writes expected (key to policy) into minterCM and
+// prunes the operator's keys that are no longer active, unless unreadable
+// holds pruning, keeping the managed-keys annotation in step. It reports
+// whether anything changed.
+func applyMinterPolicies(logger logr.Logger, minterCM *corev1.ConfigMap, expected map[string]string, unreadable []string) bool {
+	operatorManagedKeys := parseManagedKeysAnnotation(minterCM.Annotations[AnnotationManagedMinterKeys])
 	updated := false
 
 	// Ensure every active repository has its policy entry. The operator claims and owns every
@@ -3475,9 +3790,8 @@ func (r *PlatformAgentReconciler) syncGithubTokenMinterConfigMap(ctx context.Con
 			minterCM.Annotations = make(map[string]string)
 		}
 		minterCM.Annotations[AnnotationManagedMinterKeys] = serializeManagedKeysAnnotation(operatorManagedKeys)
-		return r.Update(ctx, minterCM)
 	}
-	return nil
+	return updated
 }
 
 func (r *PlatformAgentReconciler) reconcileCredentialProxyPolicyConfigMap(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (string, error) {
@@ -4197,7 +4511,11 @@ func (r *PlatformAgentReconciler) awaitStatefulSetGone(ctx context.Context, key 
 // (credentialProxyProfileConfigFor), which kube-proxy's gate rendered from too.
 // A failed reading is returned here, before the broker's Deployment renders.
 func (r *PlatformAgentReconciler) reconcileCredentialProxy(ctx context.Context, agent *agentv1alpha1.PlatformAgent, policyHash string, agentPlugins []*agentv1alpha1.AgentPlugin, owned brokerCallerOwnership, profileRead credentialProxyProfileRead) (time.Duration, error) {
-	if credentialProxyActiveStandby(agent) && r.canControlBroker() {
+	// The control Secret, for standby's handoff where the operator can reach the
+	// broker, and whenever the tier-identity switch is set: the broker then
+	// mounts it (credentialProxyControlMounted), and the operator reads its
+	// tier-identity results behind it.
+	if credentialProxyControlSecretWanted(agent, r.canControlBroker()) {
 		if err := r.ensureCredentialProxyControlSecret(ctx, agent); err != nil {
 			return 0, fmt.Errorf("failed to ensure credential proxy control Secret: %w", err)
 		}
@@ -5466,6 +5784,7 @@ func (r *PlatformAgentReconciler) syncA2AConditions(ctx context.Context, agent *
 		a2aBusMetaConditionCurrent(agent, a2a.busMeta) &&
 		a2aIdentityMapAppliedConditionCurrent(agent, a2a.calloutMap) &&
 		scopeResolvedConditionCurrent(agent, a2a.scopeCondition) &&
+		scopeClustersListedConditionCurrent(agent, a2a.scopeClustersCondition) &&
 		builtinSchedulesConditionCurrent(agent, a2a.builtinSchedulesCondition) &&
 		r.busReplicasStatusCurrent(agent, a2a.busReplicasPersisted) &&
 		gatewayElectedConditionCurrent(agent, gatewayElectedImage(agent, a2a.gatewayElected)) {
@@ -5488,6 +5807,7 @@ func (r *PlatformAgentReconciler) syncA2AConditions(ctx context.Context, agent *
 			a2aBusMetaConditionCurrent(live, a2a.busMeta) &&
 			a2aIdentityMapAppliedConditionCurrent(live, a2a.calloutMap) &&
 			scopeResolvedConditionCurrent(live, a2a.scopeCondition) &&
+			scopeClustersListedConditionCurrent(live, a2a.scopeClustersCondition) &&
 			builtinSchedulesConditionCurrent(live, a2a.builtinSchedulesCondition) &&
 			(r.busReplicasStatusPruned(agent) || live.Status.BusReplicas == agent.Status.BusReplicas) &&
 			gatewayElectedConditionCurrent(live, gatewayElectedImage(live, a2a.gatewayElected))
@@ -5512,6 +5832,7 @@ func (r *PlatformAgentReconciler) syncA2AConditions(ctx context.Context, agent *
 	setA2ABusMetaCondition(agent, a2a.busMeta, now)
 	setA2AIdentityMapAppliedCondition(agent, a2a.calloutMap, now)
 	setScopeResolvedCondition(agent, a2a.scopeCondition, now)
+	setScopeClustersListedCondition(agent, a2a.scopeClustersCondition, now)
 	setBuiltinSchedulesCondition(agent, a2a.builtinSchedulesCondition, now)
 	setGatewayElectedCondition(agent, gatewayElectedImage(agent, a2a.gatewayElected), now)
 	writtenBusReplicas, wroteBusMigration := agent.Status.BusReplicas, agent.Status.BusMigration != nil
@@ -5822,6 +6143,8 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 
 	managedReposErr := error(nil)
 	var minterHeld []string
+	var minterPlan minterPolicyPlan
+	minterPlanOK := false
 	if gitRepoErr == nil {
 		cmName := agent.Name + gitopsStateConfigMapSuffix
 		cm := &corev1.ConfigMap{}
@@ -5833,6 +6156,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 			}
 			if managedReposErr == nil {
 				minterHeld = r.minterHeldEntries(ctx, agent, cm.Data[gitopsStateManagedReposKey], cm.Data[gitopsStateContextReposKey], cm.Data[gitopsStateProjectReposKey])
+				minterPlan, minterPlanOK = r.minterPolicyPlanForStatus(ctx, agent, cm.Data[gitopsStateManagedReposKey], cm.Data[gitopsStateContextReposKey], cm.Data[gitopsStateProjectReposKey])
 			}
 		}
 	}
@@ -5893,6 +6217,13 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 		degradedStatus = metav1.ConditionTrue
 		degradedReason = conditionReasonMinterPruningHeld
 		degradedMsg = minterHeldMessage(agent.Name+gitopsStateConfigMapSuffix, minterHeld)
+	} else if minterPlanOK && (minterPlan.withheld > 0 || minterPlan.rewritesHeld) {
+		// Degraded only, as the held minter entry above: every repository
+		// that has a policy still mints, and the ones withheld cannot, which
+		// is lost function, so it ranks with the held entries, below them.
+		degradedStatus = metav1.ConditionTrue
+		degradedReason = conditionReasonMinterPolicyOverLimit
+		degradedMsg = minterPolicyOverLimitMessage(minterPlan)
 	} else if busStreams := busStreamsMissingCondition(agent); busStreams != nil {
 		// Degraded only, as the held minter entry above: the bus-stream
 		// poller owns BusStreamsPresent and the recovery
@@ -5989,12 +6320,27 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	// A full pass: no failure means a clean one, so the condition goes.
 	profileNamespaceMsg := profileNamespaceFailuresFrom(ctx).message()
 	profileNamespaceUnchanged := profileNamespaceConditionCurrent(agent, profileNamespaceMsg, true)
+	// Foreign pod-template fields, on the same terms: what this pass found,
+	// cleared by a full pass that found none. A Deployment the pass didn't
+	// apply is looked at again first, so its fields aren't cleared unseen.
+	r.recheckUnappliedForeignTemplateFields(ctx, agent)
+	foreignFieldsMsg := foreignTemplateFieldsFrom(ctx).message()
+	foreignFieldsUnchanged := foreignTemplateFieldsConditionCurrent(agent, foreignFieldsMsg, true)
+	// A held broker handoff, on the same terms: what this pass held, cleared
+	// by a full pass that held nothing.
+	handoffHeldMsg := credentialProxyHandoffHeldFrom(ctx).message()
+	handoffHeldUnchanged := credentialProxyHandoffHeldConditionCurrent(agent, handoffHeldMsg, true)
 
 	// The replica cap, the same class: present while the spec asks for more
 	// gateway replicas than the render runs, absent otherwise, and compared on
 	// its message so a changed count is one write.
 	replicasLimitedMsg := replicasLimitedMessage(agent)
 	replicasLimitedUnchanged := replicasLimitedConditionCurrent(agent, replicasLimitedMsg)
+	// MinterPolicyNearLimit, the same class: present while the minter policy
+	// ConfigMap is near a size limit, compared on its message.
+	// A pass that cannot read the minter policy ConfigMap leaves it as it is.
+	minterNearLimitMsg, minterNearLimitKnown := r.minterPolicyNearLimitStatus(ctx, agent, minterPlan, minterPlanOK)
+	minterNearLimitUnchanged := !minterNearLimitKnown || minterPolicyNearLimitConditionCurrent(agent, minterNearLimitMsg)
 	execReady := r.readCredentialProxyExecReady(ctx, agent)
 	execReadyUnchanged := credentialProxyExecReadyCurrent(agent, execReady)
 
@@ -6046,7 +6392,8 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	a2aProvisionRetryingUnchanged := a2aProvisionRetryingConditionCurrent(agent, a2a.provisionRetrying)
 	a2aBusMetaUnchanged := a2aBusMetaConditionCurrent(agent, a2a.busMeta)
 	identityMapAppliedUnchanged := a2aIdentityMapAppliedConditionCurrent(agent, a2a.calloutMap)
-	scopeResolvedUnchanged := scopeResolvedConditionCurrent(agent, a2a.scopeCondition)
+	scopeResolvedUnchanged := scopeResolvedConditionCurrent(agent, a2a.scopeCondition) &&
+		scopeClustersListedConditionCurrent(agent, a2a.scopeClustersCondition)
 	builtinSchedulesUnchanged := builtinSchedulesConditionCurrent(agent, a2a.builtinSchedulesCondition)
 	gatewayElected := gatewayElectedImage(agent, a2a.gatewayElected)
 	gatewayElectedUnchanged := gatewayElectedConditionCurrent(agent, gatewayElected)
@@ -6132,7 +6479,10 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 		hostPathDroppedUnchanged &&
 		containersDroppedUnchanged &&
 		profileNamespaceUnchanged &&
+		foreignFieldsUnchanged &&
+		handoffHeldUnchanged &&
 		replicasLimitedUnchanged &&
+		minterNearLimitUnchanged &&
 		execReadyUnchanged &&
 		a2aGatewayUnchanged &&
 		busProvisionedUnchanged && profileSupervisorFormUnchanged &&
@@ -6221,7 +6571,12 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	setHostPathDroppedCondition(agent, hostPathDroppedMsg, now, attachedPluginVols)
 	setContainersDroppedCondition(agent, containersDroppedMsg, now, attachedStaging)
 	setProfileNamespaceCondition(agent, profileNamespaceMsg, true, now)
+	setForeignTemplateFieldsCondition(agent, foreignFieldsMsg, true, now)
+	setCredentialProxyHandoffHeldCondition(agent, handoffHeldMsg, true, now)
 	setReplicasLimitedCondition(agent, replicasLimitedMsg, now)
+	if minterNearLimitKnown {
+		setMinterPolicyNearLimitCondition(agent, minterNearLimitMsg, now)
+	}
 	setCredentialProxyExecReadyCondition(agent, execReady, now)
 
 	setA2AGatewayCondition(agent, a2aGatewayMsg, now)
@@ -6236,6 +6591,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	setA2ABusMetaCondition(agent, a2a.busMeta, now)
 	setA2AIdentityMapAppliedCondition(agent, a2a.calloutMap, now)
 	setScopeResolvedCondition(agent, a2a.scopeCondition, now)
+	setScopeClustersListedCondition(agent, a2a.scopeClustersCondition, now)
 	setBuiltinSchedulesCondition(agent, a2a.builtinSchedulesCondition, now)
 	setGatewayElectedCondition(agent, gatewayElected, now)
 	setDataVolumeExpansionCondition(agent, dataVolumeMsg, dataVolumeKnown, now)
@@ -6395,6 +6751,7 @@ func (r *PlatformAgentReconciler) forgetUsageStatus(agent *agentv1alpha1.Platfor
 	r.steppedBackAt.Delete(client.ObjectKeyFromObject(agent))
 	r.heldBusMigrationWarned.Delete(client.ObjectKeyFromObject(agent))
 	r.busReshapeRefused.Delete(client.ObjectKeyFromObject(agent))
+	r.gatewayScaleHeld.Delete(client.ObjectKeyFromObject(agent))
 	r.a2aKVCompactForeignLogged.Delete(client.ObjectKeyFromObject(agent))
 	r.a2aKVCompactFailureLogged.Range(func(uid, owner any) bool {
 		if owner == client.ObjectKeyFromObject(agent) {
@@ -6633,7 +6990,9 @@ func setHomeChannelUnsetCondition(agent *agentv1alpha1.PlatformAgent, msg string
 // entries the render strips: HostPathVolumeDropped whenever a hostPath volume
 // is among them, WatcherTokenVolumeDropped when a watcher-token volume or
 // mount is and no hostPath is, A2ACABundleEntryDropped when entries
-// shadowing the bus CA bundle are among them, ManagedClaimEntryDropped
+// shadowing the bus CA bundle are among them, InferenceKeySourceDropped
+// when volumes sourcing an inference key Secret are and none of those is,
+// ManagedClaimEntryDropped
 // when entries naming a managed claim are and none of those is,
 // OperatorVolumeEntryDropped when the entries gatewayVolumeDroppedEntries
 // names are, StorageEntryDropped when storages are and none of those is,
@@ -6647,6 +7006,9 @@ func volumesDroppedReason(agent *agentv1alpha1.PlatformAgent, pv pluginVolumes) 
 	}
 	if len(caBundleDroppedEntries(agent)) > 0 {
 		return caBundleDroppedReason
+	}
+	if len(inferenceKeySourceDroppedEntries(agent)) > 0 {
+		return inferenceKeySourceDroppedReason
 	}
 	if len(managedClaimDroppedEntries(agent)) > 0 {
 		return managedClaimDroppedReason
@@ -6830,6 +7192,9 @@ func hostPathDroppedMessage(agent *agentv1alpha1.PlatformAgent, oldPods oldPodsP
 	}
 	if entries := caBundleDroppedEntries(agent); len(entries) > 0 {
 		parts = append(parts, fmt.Sprintf(caBundleDroppedMessageFormat, hostPathDroppedEntryList(entries)))
+	}
+	if entries := inferenceKeySourceDroppedEntries(agent); len(entries) > 0 {
+		parts = append(parts, fmt.Sprintf(inferenceKeySourceDroppedMessageFormat, hostPathDroppedEntryList(entries)))
 	}
 	if entries := gatewayVolumeDroppedEntries(agent); len(entries) > 0 {
 		parts = append(parts, fmt.Sprintf(gatewayVolumeDroppedMessageFormat, hostPathDroppedEntryList(entries)))
@@ -7481,10 +7846,10 @@ func requestedRuntimeClasses(agent *agentv1alpha1.PlatformAgent) []string {
 type workloadRenderState int
 
 const (
-	// brokerNotReconciled is the four refusals above reconcileCredentialProxy,
+	// brokerNotReconciled is the refusals above reconcileCredentialProxy,
 	// which return with the broker and its exec tier untouched:
-	// ReservedServiceAccountName, ForbiddenVolumeMount,
-	// ShellSandboxCannotBeDisabled, RuntimeClassNotFound.
+	// ReservedServiceAccountName, RestrictedServiceAccountName, ForbiddenVolumeMount,
+	// ShellSandboxCannotBeDisabled, RuntimeClassNotFound, UniverseDomainMismatch.
 	brokerNotReconciled workloadRenderState = iota
 	// workloadNotRendered is the refusals between the broker's reconcile and
 	// the render, which return with the workload untouched:
@@ -7614,7 +7979,7 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	}
 	// DataVolumeNotExpanded rides along on every park, rendered or not:
 	// reconcilePVC grows the agent's claim before every refusal but the
-	// reserved-ServiceAccount one, and on that one the record is the previous
+	// reserved- and restricted-ServiceAccount ones, and on those the record is the previous
 	// pass's, which still describes the claims. An unknown state (no claim
 	// read by this process yet) leaves the condition as it stands.
 	dataVolumeMsg, dataVolumeKnown := r.dataVolumeExpansionMessage(agent)
@@ -7631,8 +7996,19 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	// A park reached few of the profile-namespace sites, so it writes a
 	// failure it hit and never clears one.
 	profileNamespaceMsg := profileNamespaceFailuresFrom(ctx).message()
+	// Foreign pod-template fields, on the same terms: a park writes what it
+	// found and never clears. A park stops partway, so every Deployment the
+	// pass didn't reach is looked at again first (from the API server, with
+	// its remembered scope): without that, a message holding only the early
+	// Deployments' findings would replace the condition and drop the rest.
+	r.recheckUnappliedForeignTemplateFields(ctx, agent)
+	foreignFieldsMsg := foreignTemplateFieldsFrom(ctx).message()
+	// A held broker handoff, the same: a park writes it and never clears.
+	handoffHeldMsg := credentialProxyHandoffHeldFrom(ctx).message()
 	if degradedStatusCurrent(agent, reason, message, rendered, hostPathDroppedMsg, attachedPluginVols, containersDroppedMsg, attachedStaging, replicasLimitedMsg, dataVolumeMsg, dataVolumeKnown, execReady) &&
-		profileNamespaceConditionCurrent(agent, profileNamespaceMsg, false) {
+		profileNamespaceConditionCurrent(agent, profileNamespaceMsg, false) &&
+		foreignTemplateFieldsConditionCurrent(agent, foreignFieldsMsg, false) &&
+		credentialProxyHandoffHeldConditionCurrent(agent, handoffHeldMsg, false) {
 		return nil
 	}
 
@@ -7640,7 +8016,9 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	// check the live object before attempting an Update that would conflict (409).
 	if r.liveAgentSatisfies(ctx, agent, func(live *agentv1alpha1.PlatformAgent) bool {
 		return degradedStatusCurrent(live, reason, message, rendered, hostPathDroppedMsg, attachedPluginVols, containersDroppedMsg, attachedStaging, replicasLimitedMsg, dataVolumeMsg, dataVolumeKnown, execReady) &&
-			profileNamespaceConditionCurrent(live, profileNamespaceMsg, false)
+			profileNamespaceConditionCurrent(live, profileNamespaceMsg, false) &&
+			foreignTemplateFieldsConditionCurrent(live, foreignFieldsMsg, false) &&
+			credentialProxyHandoffHeldConditionCurrent(live, handoffHeldMsg, false)
 	}) {
 		return nil
 	}
@@ -7667,6 +8045,8 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	setCredentialProxyExecReadyCondition(agent, execReady, now)
 	setDataVolumeExpansionCondition(agent, dataVolumeMsg, dataVolumeKnown, now)
 	setProfileNamespaceCondition(agent, profileNamespaceMsg, false, now)
+	setForeignTemplateFieldsCondition(agent, foreignFieldsMsg, false, now)
+	setCredentialProxyHandoffHeldCondition(agent, handoffHeldMsg, false, now)
 	// Degraded is updateStatusReady's to rank, and a park returns before it
 	// runs; the poller-owned reasons (BusStreamsPresent / A2ABusStreamsMissing,
 	// SlackConnected / SlackConnectionFailed and A2ABusServersCurrent /
@@ -7692,6 +8072,14 @@ const conditionReasonIntegrationWarning = "IntegrationWarning"
 func (r *PlatformAgentReconciler) recordIntegrationWarnings(agent *agentv1alpha1.PlatformAgent) {
 	if agent.Spec.Integration == nil {
 		return
+	}
+	// An external MCP server item that the operator does not give to the
+	// broker: an item that the Go list does not know, or one whose
+	// credentialsRef names a Secret with a name form of the operator's
+	// credential Secrets or the Secret of a forge's credentialsRef, which only
+	// the webhook refuses at admission.
+	for _, warning := range agent.Spec.Integration.ExternalMCPServerWarnings() {
+		r.recordEvent(agent, corev1.EventTypeWarning, conditionReasonIntegrationWarning, warning)
 	}
 	resolved, err := agent.Spec.Integration.ResolveGit()
 	if err != nil {
@@ -7794,6 +8182,28 @@ func (r *PlatformAgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		}
 		return reqs
 	}
+
+	// A PlatformAgent's deletion promotes the next oldest agent in its
+	// namespace, which is parked until then (platformagent_park.go): enqueue
+	// the others so that one renders without waiting for its park requeue.
+	bld = bld.Watches(
+		&agentv1alpha1.PlatformAgent{},
+		handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, obj client.Object) []reconcile.Request {
+			var others []reconcile.Request
+			for _, req := range enqueueAgentsInNamespace(ctx, obj.GetNamespace()) {
+				if req.Name != obj.GetName() {
+					others = append(others, req)
+				}
+			}
+			return others
+		}),
+		builder.WithPredicates(predicate.Funcs{
+			CreateFunc:  func(event.CreateEvent) bool { return false },
+			UpdateFunc:  func(event.UpdateEvent) bool { return false },
+			DeleteFunc:  func(event.DeleteEvent) bool { return true },
+			GenericFunc: func(event.GenericEvent) bool { return false },
+		}),
+	)
 
 	// Only register AgentPlugin watch if CRD exists in cluster RESTMapper
 	gvk := agentv1alpha1.GroupVersion.WithKind("AgentPlugin")

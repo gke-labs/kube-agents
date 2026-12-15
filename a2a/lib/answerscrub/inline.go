@@ -108,6 +108,18 @@ var (
 	yamlBlockEntryPattern         = regexp.MustCompile(`^([ \t]+[-A-Za-z0-9_./]+[ \t]*:[ \t]*)([^\r\n#]+?)([ \t]*(?:#.*)?)$`)
 )
 
+// inlineKVSecretAtStartPattern is inlineKVSecretPattern at the start of the
+// text only, with the same groups.
+var inlineKVSecretAtStartPattern = regexp.MustCompile(`^(?:` + inlineKVSecretPattern.String() + `)`)
+
+// pairValueEndBytes end the first word of an unquoted value that
+// pairValueSpan reads; quotedPairValueEndBytes end it behind an opening
+// quote.
+const (
+	pairValueEndBytes       = " \t\r\n\f\"',)}]>;"
+	quotedPairValueEndBytes = " \t\r\n\f\"'"
+)
+
 var (
 	// A key is secret-looking when one of the words is a whole component of
 	// it (access_token, AWS_SECRET_ACCESS_KEY, api-key, private_key, and in camelCase
@@ -700,7 +712,8 @@ type inlineScrubRule struct {
 	fn   func(s string, sink secretSink) string
 }
 
-// inlineScrubRules are ScrubInline's steps, in the order they run.
+// inlineScrubRules are ScrubInline's steps, in the order they run; the
+// listing rule (scrubTextListings) runs after them, from scrubInlineTo.
 // The names are for tests and the evidence tooling, which attribute a
 // redaction to the step that made it.
 var inlineScrubRules = []inlineScrubRule{
@@ -835,6 +848,41 @@ func scrubMarkerTails(s string) string {
 		return s
 	}
 	b.WriteString(s[last:])
+	return b.String()
+}
+
+// ScrubMarkerBracketRuns reads out, the output of Scrub or ScrubInline, for
+// this package's marker with a "]" straight after it (markerWithBracket).
+// Where a token-shaped run of letters and digits is glued onto that "]",
+// the marker takes the "]" and the run. The step changes nothing else.
+//
+// It is a step for a text that is not scrubbed again: a caller that scrubs
+// a text, changes it and scrubs it again calls the step after its last
+// scrub only. Each byte is read a bounded number of times.
+func ScrubMarkerBracketRuns(out string) string {
+	var b strings.Builder
+	last := 0
+	for i := 0; i < len(out); {
+		j := strings.Index(out[i:], markerWithBracket)
+		if j < 0 {
+			break
+		}
+		bracket := i + j + len(Redacted)
+		end := bracket + 1
+		for end < len(out) && isWordByte(out[end]) {
+			end++
+		}
+		i = end
+		if !valueTokenShaped(out[bracket+1 : end]) {
+			continue
+		}
+		b.WriteString(out[last:bracket])
+		last = end
+	}
+	if last == 0 {
+		return out
+	}
+	b.WriteString(out[last:])
 	return b.String()
 }
 
@@ -1530,6 +1578,29 @@ func scrubInlineTo(s string, sink secretSink) string {
 	if s == "" || s == Redacted {
 		return s
 	}
+	s = scrubInlineRules(s, sink)
+	if sink != nil {
+		// A sink takes the values and its caller drops the text (the
+		// tool-result collector): the listing rule tracks no value, so it
+		// has nothing to add there.
+		return s
+	}
+	// The listing rule reads the text the rules above have finished, so
+	// each of their results stands. When it changes the text, they read it
+	// once more, and then it does: a second scrub must change nothing.
+	for round := 0; round < textListingRounds; round++ {
+		listed := scrubTextListings(s)
+		if listed == s {
+			break
+		}
+		s = scrubInlineRules(listed, nil)
+	}
+	return s
+}
+
+// scrubInlineRules runs inlineScrubRules over s, handing the values they
+// redact to sink.
+func scrubInlineRules(s string, sink secretSink) string {
 	// When the marker step changes the text, the rules read it once more: a
 	// value it cut away from a marker can leave a word that an earlier rule
 	// then takes whole ("--password abc[REDACTED]<value>"), and a second
@@ -2148,8 +2219,93 @@ func keyValueOwnsProseLabel(label string) bool {
 	return m != nil && inlineSecretKey(strings.TrimRight(m[1], "_"))
 }
 
+// pairKeyAt reads the text at lo in n as the key of a pair: a key, a = or :
+// and the pair's value. For a prose value n[lo:hi] it holds that the value
+// ends at or before the pair's value, or has only the backslash of the pair
+// value's escaped opening quote. It returns the key and where the pair's
+// value starts.
+func pairKeyAt(n string, lo, hi int) (key string, valueAt int, ok bool) {
+	loc := inlineKVSecretAtStartPattern.FindStringSubmatchIndex(n[lo:])
+	if loc == nil {
+		return "", 0, false
+	}
+	valueAt = lo + loc[1]
+	if valueAt < hi && !(valueAt+1 == hi && escapedQuoteLen(n[valueAt:]) > 0) {
+		return "", 0, false
+	}
+	return strings.TrimRight(n[lo+loc[4]:lo+loc[5]], "_"), valueAt, true
+}
+
+// escapedQuoteLen is the length of the escaped quote that s starts with, a
+// backslash and " or ', or 0.
+func escapedQuoteLen(s string) int {
+	if strings.HasPrefix(s, `\"`) || strings.HasPrefix(s, `\'`) {
+		return len(`\"`)
+	}
+	return 0
+}
+
+// pairValueSpan is the span of the first word of the value that starts at
+// at in s: behind the value's opening quote, plain or escaped, the run up
+// to a blank, a line end or a quote; with no quote, the run up to a byte of
+// pairValueEndBytes. The backslash of an escaped quote behind the run is no
+// part of it.
+func pairValueSpan(s string, at int) (lo, hi int) {
+	ends := pairValueEndBytes
+	if q := escapedQuoteLen(s[at:]); q > 0 {
+		at, ends = at+q, quotedPairValueEndBytes
+	} else if at < len(s) && (s[at] == '"' || s[at] == '\'') {
+		at, ends = at+1, quotedPairValueEndBytes
+	}
+	end := strings.IndexAny(s[at:], ends)
+	if end < 0 {
+		end = len(s) - at
+	}
+	if end > 0 && s[at+end-1] == '\\' && escapedQuoteLen(s[at+end-1:]) > 0 {
+		end--
+	}
+	return at, at + end
+}
+
+// leadingEscapesLen is the length of the backslash escapes of a line break,
+// a carriage return or a tab that s starts with, each with the backslashes
+// in front of its own (the escapes that escapesWrittenOut writes out), or 0.
+func leadingEscapesLen(s string) int {
+	at := 0
+	for {
+		i := at
+		for i < len(s) && s[i] == '\\' {
+			i++
+		}
+		if _, ok := escapeAt(s, i); i == at || !ok {
+			return at
+		}
+		at = i + 1
+	}
+}
+
+// scrubProseSecrets also reads the pair at its value. A prose value can be
+// the key of a pair ("the token is API_TOKEN='x'", "the password is:" and
+// "password: x" on the next line):
+//
+//   - Each pair of the key/value rule whose key a span of this rule reaches
+//     is redacted here, as that rule redacts it in the text
+//     (kvSpansBehind).
+//   - Where a redacted prose value is a key that is no secret key
+//     (pairKeyAt), also straight after the backslash escape of a
+//     line break or a tab, the first word of the pair's value is redacted
+//     when it is token-shaped (valueTokenShaped), unless it starts a pair
+//     with a secret key, which stays whole for the key/value rule.
 func scrubProseSecrets(s string, sink secretSink) string {
 	return scrubNormalized(s, sink, func(n string, code [][2]int, rec func(lo, hi int, named bool)) {
+		// The spans that this rule redacts in n, in the order of the text:
+		// the prose values, and the first words of the pairs' values.
+		var taken, values, words [][2]int
+		take := func(lo, hi int, named bool) {
+			taken = append(taken, [2]int{lo, hi})
+			values = append(values, [2]int{lo, hi})
+			rec(lo, hi, named)
+		}
 		for _, m := range proseSecretPattern.FindAllStringSubmatchIndex(n, -1) {
 			lo, hi := m[4], m[5]
 			if strings.HasPrefix(n[lo:], Redacted) {
@@ -2165,7 +2321,7 @@ func scrubProseSecrets(s string, sink secretSink) string {
 				// reads as the value (#9090).
 				if end, ok := codeSpanEnd(code, lo); !ok || strings.EqualFold(n[lo:end], Redacted) {
 					if g := lo + markerGluedEnd(n[lo:]); g > lo+len(Redacted) && proseValueRedacted(n[lo+len(Redacted):g]) {
-						rec(lo, g, clearSecretNounPattern.MatchString(n[m[2]:m[3]]))
+						take(lo, g, clearSecretNounPattern.MatchString(n[m[2]:m[3]]))
 					}
 					continue
 				}
@@ -2176,11 +2332,127 @@ func scrubProseSecrets(s string, sink secretSink) string {
 			if keyValueOwnsProseLabel(n[m[2]:m[3]]) {
 				continue
 			}
-			if n[lo:hi] != Redacted && proseValueRedacted(n[lo:hi]) {
-				rec(lo, hi, clearSecretNounPattern.MatchString(n[m[2]:m[3]]))
+			if n[lo:hi] == Redacted || !proseValueRedacted(n[lo:hi]) {
+				continue
+			}
+			named := clearSecretNounPattern.MatchString(n[m[2]:m[3]])
+			take(lo, hi, named)
+			key, valueAt, ok := pairKeyAt(n, lo+leadingEscapesLen(n[lo:hi]), hi)
+			if !ok || inlineSecretKey(key) {
+				continue
+			}
+			vlo, vhi := pairValueSpan(n, valueAt)
+			if inner, _, ok := pairKeyAt(n, vlo, vlo); ok && inlineSecretKey(inner) {
+				continue
+			}
+			if valueTokenShaped(n[vlo:vhi]) {
+				taken = append(taken, [2]int{vlo, vhi})
+				words = append(words, [2]int{vlo, vhi})
+				rec(vlo, vhi, named)
 			}
 		}
+		if len(taken) > 0 {
+			kvSpansBehind(n, code, taken, values, words, rec)
+		}
 	})
+}
+
+// kvSpan is a span that the key/value rule redacts, and whether its key
+// names a credential outright.
+type kvSpan struct {
+	lo, hi int
+	named  bool
+}
+
+// kvSpansBehind reports, through rec, the spans of the key/value rule for
+// the pairs that the spans of the prose rule reach. taken is each span of
+// the prose rule: its values, and the first words of pairs' values (words).
+// It reads n two times:
+//
+//   - As it is: the spans of each pair whose key a span of taken reaches.
+//     The key of a pair is the text from where the pair starts to its first
+//     span.
+//   - With the prose values written over (proseValuesMasked): the spans of
+//     each pair that an added span reaches, a first word or a span of the
+//     first read, and of each pair that such a span reaches in turn. A pair
+//     in the value of the first one ("b: x" in "a: b: x") is read here under
+//     its own key.
+func kvSpansBehind(n string, code [][2]int, taken, values, words [][2]int, rec func(lo, hi int, named bool)) {
+	reported := map[kvSpan]bool{}
+	report := func(span kvSpan) {
+		if !reported[span] {
+			reported[span] = true
+			rec(span.lo, span.hi, span.named)
+		}
+	}
+	added := slices.Clone(words)
+	starts, spansOf := kvPairsOf(n, code)
+	sort.Slice(taken, func(i, j int) bool { return taken[i][0] < taken[j][0] })
+	next := 0 // the first span of taken that can reach a key
+	for _, start := range starts {
+		spans := spansOf[start]
+		for next < len(taken) && taken[next][1] <= start {
+			next++
+		}
+		if next == len(taken) || taken[next][0] >= spans[0].lo {
+			continue
+		}
+		for _, span := range spans {
+			added = append(added, [2]int{span.lo, span.hi})
+			report(span)
+		}
+	}
+	if len(added) == 0 {
+		return
+	}
+	added = mergeSpans(added)
+	starts, spansOf = kvPairsOf(proseValuesMasked(n, values), code)
+	next, reach := 0, 0 // the first span of added that can reach a pair; where the reported spans end
+	for _, start := range starts {
+		spans := spansOf[start]
+		end := start
+		for _, span := range spans {
+			end = max(end, span.hi)
+		}
+		for next < len(added) && added[next][1] <= start {
+			next++
+		}
+		if reach <= start && (next == len(added) || added[next][0] >= end) {
+			continue
+		}
+		for _, span := range spans {
+			reach = max(reach, span.hi)
+			report(span)
+		}
+	}
+}
+
+// kvPairsOf is the pairs that the key/value rule redacts in n: where each
+// pair starts, in the order of the text, and its spans.
+func kvPairsOf(n string, code [][2]int) (starts []int, spansOf map[int][]kvSpan) {
+	spansOf = map[int][]kvSpan{}
+	kvPairSecretSpans(n, code, func(pairStart, lo, hi int, named bool) {
+		if _, known := spansOf[pairStart]; !known {
+			starts = append(starts, pairStart)
+		}
+		spansOf[pairStart] = append(spansOf[pairStart], kvSpan{lo, hi, named})
+	})
+	sort.Ints(starts)
+	return starts, spansOf
+}
+
+// proseValuesMasked is n with each byte of each span of values written
+// over with the marker's closing bracket, so that the text keeps its
+// length. A span that is written over holds no key.
+func proseValuesMasked(n string, values [][2]int) string {
+	masked := []byte(n)
+	closing := Redacted[len(Redacted)-1]
+	for _, value := range values {
+		for i := value[0]; i < value[1]; i++ {
+			masked[i] = closing
+		}
+	}
+	return string(masked)
 }
 
 // scrubInlineKVSecrets redacts the value after a credential key and a = or
@@ -2220,12 +2492,29 @@ func scrubInlineKVSecrets(s string, sink secretSink) string {
 			sink.emit(s[lo:hi])
 		}
 	}
-	kvSecretSpans(n, code, nil, rec)
-	if written, ok := escapesWrittenOut(n); ok {
-		afterEscape := func(at int) bool { return at > 0 && written[at-1] != n[at-1] }
-		kvSecretSpans(written, code, afterEscape, rec)
-	}
+	kvPairSecretSpans(n, code, func(_, lo, hi int, named bool) { rec(lo, hi, named) })
 	return redactSpans(s, mergeSpans(spans))
+}
+
+// kvPairSecretSpans runs the two reads of scrubInlineKVSecrets on n, the
+// second one for the keys after an escape only, and reports each span that
+// kvSecretSpans finds with the place where its pair starts: its key, an
+// opening quote included.
+func kvPairSecretSpans(n string, code [][2]int, report func(pairStart, lo, hi int, named bool)) {
+	// kvSecretSpans asks only for each pair before it reports the pair's
+	// spans, so pairStart is the start of the pair that a span belongs to.
+	pairStart := 0
+	rec := func(lo, hi int, named bool) { report(pairStart, lo, hi, named) }
+	kvSecretSpans(n, code, func(at int) bool {
+		pairStart = at
+		return true
+	}, rec)
+	if written, ok := escapesWrittenOut(n); ok {
+		kvSecretSpans(written, code, func(at int) bool {
+			pairStart = at
+			return at > 0 && written[at-1] != n[at-1]
+		}, rec)
+	}
 }
 
 // escapesWrittenOut is s with each backslash escape of a line break, a
@@ -2780,81 +3069,12 @@ func mergeSpans(spans [][2]int) [][2]int {
 // with rows split as markdownTableCells does under codeAware.
 func markdownTableSpans(s string, sink secretSink, codeAware bool) [][2]int {
 	var spans [][2]int
-	type row struct{ cells [][2]int }
-	var block []row
+	var block [][][2]int
 	flush := func() {
-		if len(block) == 0 {
-			return
-		}
-		cols := map[int]secretKeyClass{}
-		start, firstCellKeys := 0, true
-		var valueCols []int // nil: every cell after the first
-		if len(block) >= 2 && markdownDelimiterRow(s, block[1].cells) {
-			for c, cell := range block[0].cells {
-				if class, ok := tableSecretKeyClass(s[cell[0]:cell[1]]); ok {
-					cols[c] = class
-				}
-			}
-			if h := block[0].cells; kubectlSecretListingHeader(s, h) && kubectlSecretListingRows(s, func() (cells [][][2]int) {
-				for _, r := range block[2:] {
-					cells = append(cells, r.cells)
-				}
-				return cells
-			}()) {
-				// `kubectl get secrets` as a table lists Secrets, never their
-				// values: its DATA is a key count. Only when every row reads
-				// as kubectl's own, so the header alone can't carry a value
-				// past the scrub.
-				block = block[:0]
-				return
-			}
-			if h := block[0].cells; len(h) >= 2 {
-				hasValue := false
-				for c := 1; c < len(h); c++ {
-					switch {
-					case tableHeaderIsValue(s, h[c]):
-						hasValue = true
-						valueCols = append(valueCols, c)
-					case !tableHeaderIsListing(s, h[c]):
-						valueCols = append(valueCols, c)
-					}
-				}
-				if !hasValue {
-					firstCellKeys = !tableHeaderIsListing(s, h[1])
-				}
-			}
-			start = 2
-		}
-		for _, r := range block[start:] {
-			if markdownDelimiterRow(s, r.cells) {
-				continue
-			}
-			if len(r.cells) >= 2 && firstCellKeys {
-				if class, ok := tableSecretKeyClass(s[r.cells[0][0]:r.cells[0][1]]); ok {
-					named := tableKeyNamed(s, r.cells[0])
-					cols := valueCols
-					if cols == nil {
-						for c := 1; c < len(r.cells); c++ {
-							cols = append(cols, c)
-						}
-					}
-					short := true
-					for _, c := range cols {
-						if c < len(r.cells) {
-							short = false
-							spans = append(spans, tableCellSpans(s, r.cells[c], class, named, sink)...)
-						}
-					}
-					if short { // a row shorter than its header: its last cell
-						spans = append(spans, tableCellSpans(s, r.cells[len(r.cells)-1], class, named, sink)...)
-					}
-				}
-			}
-			for c, class := range cols {
-				if c < len(r.cells) {
-					spans = append(spans, tableCellSpans(s, r.cells[c], class, tableKeyNamed(s, block[0].cells[c]), sink)...)
-				}
-			}
+		if len(block) >= 2 && markdownDelimiterRow(s, block[1]) {
+			spans = append(spans, tableBlockSpans(s, block[0], block[2:], true, sink)...)
+		} else if len(block) > 0 {
+			spans = append(spans, tableBlockSpans(s, nil, block, true, sink)...)
 		}
 		block = block[:0]
 	}
@@ -2866,13 +3086,120 @@ func markdownTableSpans(s string, sink secretSink, codeAware bool) [][2]int {
 			lineEnd += lineStart
 		}
 		if cells := markdownTableCells(s, lineStart, lineEnd, codeAware); cells != nil {
-			block = append(block, row{cells})
+			block = append(block, cells)
 		} else {
 			flush()
 		}
 		lineStart = lineEnd + 1
 	}
 	flush()
+	return spans
+}
+
+// tableBlockSpans is the value-cell spans of one table, by the rule
+// scrubMarkdownTables describes: header is the cells of its header row, or
+// nil for a table with none, and rows are the cells of each row below it.
+// A row of delimiter cells is passed over. keyRows says whether a row whose
+// first cell is a credential key is read by that cell; sink gets each
+// tracked value. The markdown-table rule and the listing rule
+// (scrubTextListings) call it. Each header cell is read a fixed number of
+// times for the table (tableColumnsOf), not for each row, and each row cell
+// a bounded number of times, so the cost is linear in the cells.
+func tableBlockSpans(s string, header [][2]int, rows [][][2]int, keyRows bool, sink secretSink) [][2]int {
+	if header != nil && kubectlSecretListingHeader(s, header) && kubectlSecretListingRows(s, rows) {
+		// `kubectl get secrets` as a table lists Secrets, never their
+		// values: its DATA is a key count. Only when every row reads
+		// as kubectl's own, so the header alone can't carry a value
+		// past the scrub.
+		return nil
+	}
+	t := tableColumnsOf(s, header, keyRows)
+	var spans [][2]int
+	for _, r := range rows {
+		spans = append(spans, t.rowSpans(s, r, sink)...)
+	}
+	return spans
+}
+
+// tableColumns is what the header of a table says of its columns: the
+// columns under a credential header (credential, with the value policy of
+// the key and whether the key names a secret), whether a row whose first
+// cell is a credential key is read by that cell (firstCellKeys), and the
+// columns the values of such a row stand in (valueCols; nil: every cell
+// after the first).
+type tableColumns struct {
+	credential    map[int]tableCredentialColumn
+	firstCellKeys bool
+	valueCols     []int
+}
+
+type tableCredentialColumn struct {
+	class secretKeyClass
+	named bool
+}
+
+// tableColumnsOf reads header, the cells of a table's header row or nil
+// for a table with none, as tableBlockSpans says. It reads each header cell
+// a fixed number of times.
+func tableColumnsOf(s string, header [][2]int, keyRows bool) tableColumns {
+	t := tableColumns{credential: map[int]tableCredentialColumn{}, firstCellKeys: keyRows}
+	for c, cell := range header {
+		if class, ok := tableSecretKeyClass(s[cell[0]:cell[1]]); ok {
+			t.credential[c] = tableCredentialColumn{class, tableKeyNamed(s, cell)}
+		}
+	}
+	if h := header; len(h) >= 2 {
+		hasValue := false
+		for c := 1; c < len(h); c++ {
+			switch {
+			case tableHeaderIsValue(s, h[c]):
+				hasValue = true
+				t.valueCols = append(t.valueCols, c)
+			case !tableHeaderIsListing(s, h[c]):
+				t.valueCols = append(t.valueCols, c)
+			}
+		}
+		if !hasValue {
+			t.firstCellKeys = keyRows && !tableHeaderIsListing(s, h[1])
+		}
+	}
+	return t
+}
+
+// rowSpans is the value-cell spans of r, the cells of one row of the
+// table, by the rule of tableBlockSpans. A row of delimiter cells has none.
+func (t tableColumns) rowSpans(s string, r [][2]int, sink secretSink) [][2]int {
+	if markdownDelimiterRow(s, r) {
+		return nil
+	}
+	var spans [][2]int
+	if len(r) >= 2 && t.firstCellKeys {
+		if class, ok := tableSecretKeyClass(s[r[0][0]:r[0][1]]); ok {
+			named := tableKeyNamed(s, r[0])
+			cols := t.valueCols
+			if cols == nil {
+				for c := 1; c < len(r); c++ {
+					cols = append(cols, c)
+				}
+			}
+			short := true
+			for _, c := range cols {
+				if c >= len(r) { // cols is in rising order
+					break
+				}
+				short = false
+				spans = append(spans, tableCellSpans(s, r[c], class, named, sink)...)
+			}
+			if short { // a row shorter than its header: its last cell
+				spans = append(spans, tableCellSpans(s, r[len(r)-1], class, named, sink)...)
+			}
+		}
+	}
+	for c := range r {
+		if col, ok := t.credential[c]; ok {
+			spans = append(spans, tableCellSpans(s, r[c], col.class, col.named, sink)...)
+		}
+	}
 	return spans
 }
 
@@ -3436,7 +3763,7 @@ func isWordByte(c byte) bool {
 
 // scrubNormalized runs find over s with its markdown normalised away
 // (normalizeMarkdown) and redacts each span find reports in s itself, so
-// the markdown around a redacted value stays.
+// the markdown around a redacted value stays. Spans that overlap are joined.
 func scrubNormalized(s string, sink secretSink, find func(n string, code [][2]int, rec func(lo, hi int, named bool))) string {
 	n, idx, code := normalizeMarkdownSpans(s)
 	var spans [][2]int
@@ -3452,7 +3779,7 @@ func scrubNormalized(s string, sink secretSink, find func(n string, code [][2]in
 			sink.emit(s[lo:hi])
 		}
 	})
-	return redactSpans(s, spans)
+	return redactSpans(s, mergeSpans(spans))
 }
 
 // redactSpans replaces each span of s with the marker, a span that
@@ -3614,6 +3941,9 @@ const (
 	// glueAuthorizationRounds bounds how many times the glued Authorization
 	// step reads the rules and the credentials again.
 	glueAuthorizationRounds = 3
+	// markerWithBracket is this package's marker with a "]" straight after
+	// it, which ScrubMarkerBracketRuns reads for.
+	markerWithBracket = Redacted + "]"
 	// lastStepPieceCreds and lastStepPieceWindow bound the credentials, and
 	// the bytes from a marker, that redactPartPiecesAtMarkers reads for a
 	// credential's piece.

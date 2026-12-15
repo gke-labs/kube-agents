@@ -175,7 +175,7 @@ This line is the trail of the telemetry design, and the adapter copies no activi
 stderr.
 
 What the drivers get. The core-agent driver and the adapter have it; the
-Antigravity driver does not have it today:
+Antigravity driver, an experimental and internal-only path, does not have it:
 
 - The core-agent driver reads the call's id on the tool call, and the same id, the tool's name
   and a failed flag on the tool result. The result event carries them to the adapter. Its skill
@@ -186,12 +186,12 @@ Antigravity driver does not have it today:
   and never its text. A profile task runs on that harness type.
 - The adapter measures the duration between the two events. The core-agent driver reads no
   duration for one tool.
-- An Antigravity driver gets the same from its stream. A tool step has a step index (today it
-  only removes a duplicate), an end state of DONE or ERROR with an error type and message, and a
-  duration. The driver maps the two end states to one event today and reads none of these
-  fields. Until it reads the end state, each end line under that driver would say `status: ok`,
-  also for a step that ends in ERROR. A denied call is a step that ends in ERROR, and it is also
-  in the list of denied actions at the end. Antigravity cannot run a profile task today.
+- Antigravity's stream carries the same. A tool step has a step index, an end state of DONE or
+  ERROR with an error type and message, and a duration. The driver uses the step index only to
+  remove a duplicate, maps the two end states to one event and reads none of the other fields,
+  so each end line under that driver would say `status: ok`, also for a step that ends in
+  ERROR. A denied call is a step that ends in ERROR, and it is also
+  in the list of denied actions at the end. Antigravity cannot run a profile task.
 
 Limits of the record:
 
@@ -248,8 +248,9 @@ Limits of the record:
   no free text. A gate refusal that wraps no sentinel error, such as core-agent's scope denial,
   is `other` until core-agent gives it one.
 - The metric reads the skill's name from the arguments of the Hermes tool `skill_view` today.
-  For a profile task, a log-based metric in Cloud Logging will count the `skill` key of the
-  adapter's line. Decided by the approver on 2026-12-11
+  For a profile task, a log-based metric in Cloud Logging counts the `skill` key of the
+  adapter's line: the full-install composition creates it
+  (`google_logging_metric.profile_skill_calls`). Decided by the approver on 2026-12-11
   ([the answer of 2026-12-11](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7629509104)):
   this is way (a) of item 3 of the list; way (b) was a count at the A2A gateway from the activity
   entry on the bus, with no cloud resource. That metric is part of this group.
@@ -318,8 +319,7 @@ decides each.
 - The broker's relay rows and verbs, apart from row 7 (#6670).
 - The `fleet_scope` read: its home is #6667 (blocker 4).
 - A delegate tool for a profile worker (#6789).
-- A persona adapter for Antigravity. When one exists, rows 2 and 9 need its driver work, as
-  [The per-tool record](#the-per-tool-record) says.
+- A persona adapter for Antigravity, which is experimental and internal only.
 - Hooks and gates outside the five plugins. The inventory has five such rows, and none needs a
   hook in a profile worker. The `bootstrap_onboarding` plugin (a `pre_llm_call` hook on the
   first turn of a person) and the `chat_message_audit` and `chat_feedback_reactions` hooks are
