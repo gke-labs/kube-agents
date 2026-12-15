@@ -205,7 +205,10 @@ if [ "$notices_for" = "$NOTICES_FOR_TOOL" ]; then
     for file in "$saved_dir"/*; do
       [ -f "$file" ] || continue
       name=$(basename "$file")
-      if printf '%s\n' "$name" | LC_ALL=C grep -i -E "$LICENSE_FILE_NAME" | LC_ALL=C grep -q -v -i -E "$NOT_TEXT_SUFFIX"; then
+      # The name, when it is a license name and not one of the other suffixes.
+      # No quiet grep at the end of the pipe: tests/test_no_pipe_into_quiet_grep.py.
+      license_name=$(printf '%s\n' "$name" | LC_ALL=C grep -i -E "$LICENSE_FILE_NAME" | LC_ALL=C grep -v -i -E "$NOT_TEXT_SUFFIX") || license_name=""
+      if [ -n "$license_name" ]; then
         printf '%s\n' "$file" >> "$tmp/$KEPT_FILE"
       fi
     done
