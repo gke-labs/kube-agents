@@ -539,7 +539,8 @@ class Forge:
     # The paths at which this kind of forge reads a CODEOWNERS file, by the
     # forge's own documentation. Empty for a kind that the broker has no
     # paths for, which `vcs_broker.unattended_write_codeowners_refusal`
-    # refuses.
+    # refuses. That rule reads this attribute of the class; it does not
+    # read a value that one object sets.
     codeowners_paths: tuple[str, ...] = ()
 
     def __init__(self) -> None:

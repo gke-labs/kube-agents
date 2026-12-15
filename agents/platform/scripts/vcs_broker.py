@@ -920,9 +920,11 @@ def unattended_write_codeowners_refusal(
     the adapters of this image (`providers.AVAILABLE`), as
     `credential_proxy.unattended_write_forge_refusal` asks: a stub of the
     registry, a subclass and a stand-in are refused. This function compares
-    the class by identity. Its `codeowners_paths` are the paths that this
-    reads: a tuple of texts that is not empty. `login` is the login that the
-    install's credential acts as.
+    the class by identity, and that test comes first: this reads no
+    attribute of an object of another class. The paths that this reads are
+    the `codeowners_paths` of that class, not of the object: a tuple of
+    texts that is not empty. `login` is the login that the install's
+    credential acts as.
 
     `read_file` reads one path of the repository. It returns the text of the
     file, decoded as strict UTF-8. It returns None only where it has shown
@@ -976,10 +978,12 @@ def unattended_write_codeowners_refusal(
     under it; the change that makes the gate read the permit asks this for
     the repository that the write names, with a reader for that ref.
     """
-    paths = getattr(forge, "codeowners_paths", None)
+    forge_class = type(forge)
+    if not any(forge_class is cls for cls in AVAILABLE):
+        return UNATTENDED_WRITE_CODEOWNERS_KIND_REFUSAL
+    paths = forge_class.codeowners_paths
     if (
-        not any(type(forge) is cls for cls in AVAILABLE)
-        or not isinstance(paths, tuple)
+        not isinstance(paths, tuple)
         or not paths
         or not all(isinstance(path, str) and path for path in paths)
     ):
