@@ -520,6 +520,11 @@ REASON_HERMES_API_UNREACHABLE = "hermes-api-unreachable"
 # bridge's retry ran out: it answers before any agent runs, so the prompt
 # never reached the persona.
 REASON_HERMES_API_REFUSED = "hermes-api-refused"
+# The hermes turn ran and the model provider failed it with its own server
+# error once Hermes's retries ran out: the API server's X-Hermes-Failure-Reason
+# header named server_error (a 500 or 502) or overloaded (a 503 or 529). The
+# provider broke, not the persona: there is no answer to grade (#9785).
+REASON_HERMES_PROVIDER_ERROR = "hermes-provider-error"
 # The task waited out its deadline behind an earlier turn in the same session
 # and was never sent: the persona never saw the prompt.
 REASON_SESSION_BUSY = "session-busy"
@@ -536,6 +541,7 @@ INFRASTRUCTURE_REASONS = frozenset(
         REASON_WORKER_EVICTED,
         REASON_BUS_SUBSCRIBE_FAILED,
         REASON_HERMES_RATE_LIMITED,
+        REASON_HERMES_PROVIDER_ERROR,
         REASON_HERMES_API_UNREACHABLE,
         REASON_HERMES_API_REFUSED,
         REASON_SESSION_BUSY,
