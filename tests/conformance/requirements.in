@@ -18,5 +18,5 @@
 # change the version here, then add --upgrade and --exclude-newer <seven days
 # ago> to that command. Dependabot bumps both files (.github/dependabot.yml
 # lists this directory).
-cryptography==51.0.0
+cryptography==51.0.1
 pyyaml==6.0.4

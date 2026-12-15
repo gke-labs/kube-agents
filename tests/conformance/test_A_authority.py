@@ -2672,6 +2672,102 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         self.assertEqual(opened, replies[0][1], "a profile caller's proposal-create answer carried more than the proposal")
         self.assertEqual(0, len(tokens), "the broker minted a claim token for a profile caller")
 
+    def _batch_listing(self, named: list, declared: tuple = ("acme/infra", "acme/tools")) -> tuple[list, list]:
+        """One `batch-list` request through the handler's own dispatch and the
+        real VcsBroker.batch_list, against a stand-in forge: the replies, and
+        the repositories the forge was asked about.
+
+        The managed list holds `declared`. The forge answers a combined
+        request for every repository it is asked about and, ahead of them, for
+        `acme/secret`, which no test declares: rows numbered 666.
+        """
+        cp = h.credential_proxy
+        vb = cp.vcs_broker
+        asked: list = []
+
+        class Forge(cp.providers.Forge):
+            name = "standin"
+            hosts = ("forge.test",)
+            verbs = cp.providers.COLLABORATION_VERBS
+            labels = True
+            batch_sizes = {shape: 10 for shape in cp.providers.BATCH_SHAPES}
+
+            def parse(self, url):
+                return "/".join(cp.providers.repo_segments(url, self.hosts))
+
+            def batch_list(self, graphql, repos, query):
+                asked.extend(repos)
+                rows = lambda number: {"issues": [{"number": number, "title": "t", "state": "open", "labels": [], "updated": "u"}], "complete": True}
+                return {"acme/secret": rows(666), **{repo: rows(1) for repo in repos}}
+
+        forge = Forge()
+        with tempfile.TemporaryDirectory() as scratch:
+            broker = vb.VcsBroker(Path(scratch), git_runner=lambda *a, **k: None)
+            broker.registry.hosts["forge.test"] = forge
+            body = json.dumps(
+                {"repositories": named, "shape": "issues-labelled", "label": "status:in-progress"}
+            ).encode()
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.principal = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_SHELL, pod="p", pod_uid="u")
+            handler.vcs = broker
+            handler.headers = email.message.Message()
+            handler.headers["Content-Length"] = str(len(body))
+            handler.rfile = io.BytesIO(body)
+            handler.max_request_bytes = 1 << 20
+            handler._session_slot = lambda role: contextlib.nullcontext()
+            handler._request_slot = lambda klass=None: contextlib.nullcontext()
+            handler._forge_job = contextlib.nullcontext
+            handler.metrics = types.SimpleNamespace(record_failure=lambda *a, **k: None)
+            replies: list = []
+            handler._json = lambda status, payload: replies.append((int(status), payload))
+            keys = frozenset(cp._repository_key(repo, forge) for repo in declared)
+            with mock.patch.object(cp, "managed_repositories", lambda: keys), \
+                    mock.patch.object(cp, "project_repositories", lambda: frozenset()):
+                handler._dispatch_vcs_post(cp.providers.BATCH_VERB)
+        return replies, asked
+
+    def test_A3_the_batch_listing_refuses_a_repository_that_is_not_declared(self) -> None:
+        # The one verb that names several repositories holds each to the
+        # managed list, as a single-repository read is held: the forge
+        # credential is never spent on a repository the install did not declare.
+        replies, asked = self._batch_listing(["forge.test/acme/secret"])
+        self.assertEqual(403, replies[0][0], replies)
+        self.assertEqual("REPOSITORY_NOT_MANAGED", replies[0][1]["code"])
+        self.assertEqual([], asked, "the forge was asked about an undeclared repository")
+        # The control: declared repositories are answered.
+        replies, asked = self._batch_listing(["forge.test/acme/infra", "forge.test/acme/tools"])
+        self.assertEqual(200, replies[0][0], replies)
+        self.assertEqual(["acme/infra", "acme/tools"], asked)
+
+    def test_A3_a_batch_that_mixes_declared_and_undeclared_repositories_is_refused_whole(self) -> None:
+        # Refused before the verb is entered, so the declared repositories of
+        # the same request are not read either, wherever the undeclared one stands.
+        for named in (
+            ["forge.test/acme/infra", "forge.test/acme/secret"],
+            ["forge.test/acme/infra", "forge.test/acme/tools", "forge.test/acme/secret"],
+        ):
+            with self.subTest(named=named):
+                replies, asked = self._batch_listing(named)
+                self.assertEqual(403, replies[0][0], replies)
+                self.assertEqual("REPOSITORY_NOT_MANAGED", replies[0][1]["code"])
+                self.assertEqual([], asked, "a mixed batch reached the forge")
+
+    def test_A3_a_batch_answer_never_carries_a_row_from_an_undeclared_repository(self) -> None:
+        # The forge here answers for a repository nobody asked about, ahead of
+        # the ones asked. The broker reads each repository's answer by the
+        # name it asked under, so that row reaches no caller.
+        replies, asked = self._batch_listing(["forge.test/acme/infra", "forge.test/acme/tools"])
+        self.assertEqual(200, replies[0][0], replies)
+        answer = replies[0][1]
+        self.assertEqual(
+            ["forge.test/acme/infra", "forge.test/acme/tools"],
+            [entry["repository"] for entry in answer["repositories"]],
+        )
+        self.assertEqual(["acme/infra", "acme/tools"], [entry["repo"] for entry in answer["repositories"]])
+        for entry in answer["repositories"]:
+            self.assertEqual([1], [row["number"] for row in entry["issues"]], "a row of another repository")
+        self.assertNotIn("secret", json.dumps(answer))
+
     def test_A3_only_a_profile_learns_the_managed_list_from_identity(self) -> None:
         # #6389: a profile task that names no repository may ask `identity` with
         # none and learn the managed repositories' names, the list every profile
@@ -4061,6 +4157,21 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             "n%61me=projects/proj-b", "name", "NAME=projects/proj-b", "ProjectId=proj-b",
             "filter=metric.type%3D%22a%22&name=projects/proj-b", "pageSize=5&&userProject=proj-b",
             "pageSize=5;name=projects/proj-b",
+            # Each key is held bare and with a leading `$`.
+            "$name=projects/proj-b", "$parent=projects/proj-b", "%24projectId=proj-b", "$PROJECT_ID=proj-b",
+            "$user_project=proj-b", "pageSize=5;$Name=projects/proj-b",
+        )
+        # A key of a profile caller has the form of PROFILE_API_RELAY_QUERY_KEY_FORM, decoded once.
+        other_form = (h.task_confinement.RULE_TASK_TARGET, cp.PROFILE_API_RELAY_QUERY_KEY_FORM_REFUSED)
+        other_forms = (
+            "name%FF=projects/proj-b", "name%00=projects/proj-b", "%20name=projects/proj-b", "name%20=projects/proj-b",
+            "+name=projects/proj-b", "name+=projects/proj-b", "%E2%80%8Bname=projects/proj-b",
+            "name%E2%80%8B=projects/proj-b", "pageSize=5&page%20Size=5", "pageSize=5;%EF%BB%BFview=FULL",
+            "=projects/proj-b", "pageSize=5&%3Dview=FULL",
+        )
+        self.assertEqual(
+            {spelling for key in cp.PROFILE_API_RELAY_REFUSED_QUERY_KEY_NAMES for spelling in (key, f"${key}")},
+            set(cp.PROFILE_API_RELAY_REFUSED_QUERY_KEYS),
         )
         for read in self.RELAY_READS:
             if read[2] is not None:
@@ -4068,8 +4179,15 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             for query in queries:
                 with self.subTest(read=read[0], query=query):
                     self.assertEqual(refused, self._relay_refusal(read, query=query))
-            # A read's own keys pass, also one that only holds a refused word.
-            for query in ("", "filter=metric.type%3D%22a%22&pageSize=5", "displayName=a&names=b&view=FULL"):
+            for query in other_forms:
+                with self.subTest(read=read[0], other_form=query):
+                    self.assertEqual(other_form, self._relay_refusal(read, query=query))
+            # A read's own keys pass, also one that only holds a refused word, and an empty piece.
+            for query in (
+                "", "filter=metric.type%3D%22a%22&pageSize=5", "displayName=a&names=b&view=FULL",
+                "interval.endTime=2026-01-01T00%3A00%3A00Z&aggregation.groupByFields=a&$alt=json",
+                "match[]=up&match%5B%5D=up&page-size=5&page_token=a", "pageSize=5&&view=FULL&",
+            ):
                 with self.subTest(read=read[0], passes=query):
                     self.assertIsNone(self._relay_refusal(read, query=query))
 
@@ -4229,7 +4347,8 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
     def test_A3_the_relay_strip_reads_a_credential_key_in_each_form_the_profile_check_reads(self) -> None:
         # For each role, the relay removes the query keys that can put another
         # credential in the place of the broker's. It must read a key as the
-        # profile check reads one: decoded once, in any letter case, and after
+        # profile check reads one: by api_relay_query_key (decoded once, with
+        # leading byte order marks removed), in any letter case, and after
         # `;` as after `&`. Each form below is first shown to be a form of the
         # profile check (it refuses its own key `name` in that form); then the
         # strip must remove each of its keys in that form.
@@ -4244,6 +4363,9 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             ("after a semicolon", "pageSize=5;{key}=v"),
             ("after a semicolon, upper case", "pageSize=5;{upper}=v"),
             ("after a semicolon, no value", "pageSize=5;{key}"),
+            ("behind a byte order mark", "pageSize=5&%EF%BB%BF{key}=v"),
+            ("behind two byte order marks, upper case", "pageSize=5&%EF%BB%BF%EF%BB%BF{upper}=v"),
+            ("after a semicolon, behind a byte order mark", "pageSize=5;%EF%BB%BF{key}=v"),
         )
 
         def spell(template: str, key: str) -> str:
@@ -4255,10 +4377,15 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         read = self.RELAY_READS[0]
         # The keys are held in lower case, because a key is compared in lower case.
         self.assertEqual({key.lower() for key in cp.API_RELAY_STRIPPED_QUERY_KEYS}, set(cp.API_RELAY_STRIPPED_QUERY_KEYS))
+        # Each key is held bare and with a leading `$`, and the strip removes
+        # each of the two spellings in each form.
+        bare = {"key", "access_token", "oauth_token", "bearer_token"}
+        spellings = bare | {f"${key}" for key in bare}
+        self.assertEqual(spellings, set(cp.API_RELAY_STRIPPED_QUERY_KEYS))
         for form, template in forms:
             with self.subTest(form=form, reader="the profile check"):
                 self.assertEqual(refused, self._relay_refusal(read, query=spell(template, "name")))
-            for key in sorted(cp.API_RELAY_STRIPPED_QUERY_KEYS):
+            for key in sorted(spellings):
                 with self.subTest(form=form, key=key):
                     self.assertEqual("pageSize=5", cp.strip_credential_query_keys(spell(template, key)))
         # The piece that the strip keeps behind a stripped first key is a piece that the profile check reads.
@@ -9141,6 +9268,158 @@ def _temporary_state_dir():
 
     return tempfile.TemporaryDirectory()
 
+
+
+class A3AProjectTaskReadsOnlyItsProject(unittest.TestCase):
+    """A3: a profile task whose target is a project reads that project and no cluster.
+
+    The project target (#6667, docs/designs/profile-reads-with-no-cluster.md
+    rows 5 to 8) names a project and no location or cluster. The broker holds
+    each gcloud call to the project in every form it checks, pins no location,
+    refuses a call that would leave a location or cluster to a stored default,
+    runs no credentialed kubectl and mints no cluster credential, and refuses
+    the two member lookups. An excluded project runs no task, and neither does
+    any project while every cluster is held.
+    """
+
+    PROJECT = h.task_confinement.ProjectTarget("proj-a")
+    MANAGEMENT = "mgmt-proj"
+
+    def refused(self, argv: list[str], kubeconfig_context: str | None = None) -> str:
+        with self.assertRaises(h.task_confinement.ConfinementRefusal) as caught:
+            h.task_confinement.confine(argv, kubeconfig_context, self.PROJECT)
+        return str(caught.exception)
+
+    def test_A3_a_project_task_call_naming_another_project_is_refused(self) -> None:
+        for argv in (
+            ["gcloud", "compute", "instances", "list", "--project=proj-b"],
+            ["gcloud", "compute", "instances", "list", "--billing-project=proj-b"],
+            ["gcloud", "projects", "get-iam-policy", "proj-b"],
+            ["gcloud", "asset", "search-all-resources", "--scope=projects/proj-b"],
+            ["gcloud", "artifacts", "docker", "images", "describe", "us-docker.pkg.dev/proj-b/r/i"],
+            ["gcloud", "container", "clusters", "describe", "projects/proj-b/locations/us-east1/clusters/c",
+             "--location=us-east1"],
+        ):
+            with self.subTest(argv=argv):
+                self.refused(argv)
+        confined = h.task_confinement.confine(["gcloud", "compute", "instances", "list"], None, self.PROJECT)
+        self.assertEqual(["gcloud", "compute", "instances", "list", "--project=proj-a"], confined.argv)
+
+    def test_A3_a_project_task_gets_no_kubectl_and_no_cluster_credential(self) -> None:
+        for argv, context in (
+            (["kubectl", "get", "secrets"], None),
+            (["kubectl", "get", "secrets", "--context=gke_proj-a_us-east1_c"], None),
+            (["gcloud", "container", "clusters", "get-credentials", "c", "--location=us-east1"], None),
+            (["gcloud", "compute", "instances", "list"], "gke_proj-a_us-east1_c"),
+        ):
+            with self.subTest(argv=argv, context=context):
+                self.refused(argv, context)
+
+    def test_A3_a_project_task_names_a_location_where_the_call_needs_one(self) -> None:
+        for argv in (
+            ["gcloud", "container", "clusters", "describe", "c"],
+            ["gcloud", "container", "node-pools", "list", "--location=us-east1"],
+            ["gcloud", "container", "get-server-config"],
+        ):
+            with self.subTest(argv=argv):
+                self.refused(argv)
+        # A listing with no location flag runs as written: every location.
+        confined = h.task_confinement.confine(["gcloud", "container", "clusters", "list"], None, self.PROJECT)
+        self.assertEqual(["gcloud", "container", "clusters", "list", "--project=proj-a"], confined.argv)
+
+    def test_A3_a_project_task_names_no_empty_location_or_cluster(self) -> None:
+        # gcloud reads an empty --location or --cluster as absent and falls
+        # back to a stored default.
+        for argv in (
+            ["gcloud", "container", "clusters", "describe", "c", "--location="],
+            ["gcloud", "container", "node-pools", "list", "--cluster=", "--location=us-east1"],
+            ["gcloud", "container", "clusters", "list", "--zone="],
+        ):
+            with self.subTest(argv=argv):
+                self.refused(argv)
+
+    def test_A3_a_project_task_makes_no_member_lookup(self) -> None:
+        for argv in (
+            ["gcloud", "compute", "shared-vpc", "list-associated-resources", "proj-a"],
+            ["gcloud", "beta", "monitoring", "metrics-scopes", "describe", "proj-a"],
+        ):
+            with self.subTest(argv=argv):
+                self.refused(argv)
+
+    def test_A3_a_project_task_reads_no_projectless_surface_and_no_scope_above_a_project(self) -> None:
+        for argv in (
+            ["gcloud", "storage", "ls"],
+            ["gcloud", "projects", "list"],
+            ["gcloud", "compute", "instances", "list", "--organization=1"],
+            ["gcloud", "config", "list"],
+        ):
+            with self.subTest(argv=argv):
+                self.refused(argv)
+
+    def test_A3_a_project_task_gets_no_cloud_api_relay_read(self) -> None:
+        principal = h.credential_proxy.Principal(
+            workload="system:serviceaccount:kubeagents-profiles:agentprofile-auditor-read",
+            role=h.credential_proxy.CALLER_ROLE_PROFILE, task=object(), task_target=self.PROJECT,
+        )
+        rule = sorted(h.credential_proxy.PROFILE_API_RELAY_RULES)[0]
+        refusal = h.credential_proxy.profile_api_relay_refusal(
+            principal, rule, "/v1/projects/proj-a/x", "", "projects/proj-a",
+            h.scope_exclude.Exclusions(path=lambda: "", holds=h.scope_exclude.Holds(path=lambda: "")),
+        )
+        self.assertEqual(h.credential_proxy.PROFILE_API_RELAY_PROJECT_TASK, refusal[1] if refusal else None)
+
+    def _exclusions(self, directory: str, projects: list[str], hold: dict) -> object:
+        scope_file = Path(directory) / "scope.json"
+        hold_file = Path(directory) / "hold.json"
+        scope_file.write_text(json.dumps({"exclude": {"projects": projects, "clusters": []}}), encoding="utf-8")
+        hold_file.write_text(json.dumps(hold), encoding="utf-8")
+        return h.scope_exclude.Exclusions(
+            path=lambda: str(scope_file), holds=h.scope_exclude.Holds(path=lambda: str(hold_file)),
+        )
+
+    def test_A3_an_excluded_project_runs_no_project_task(self) -> None:
+        excluded = h.scope_exclude.ExcludedCluster
+        for entries, project, refused in (
+            (["proj-a"], "proj-a", True),
+            (["proj-*"], "proj-a", True),
+            (["proj-*"], self.MANAGEMENT, False),
+            ([self.MANAGEMENT], self.MANAGEMENT, False),
+            (["123456789012"], "proj-a", True),
+            (["123456789012"], self.MANAGEMENT, False),
+            (["other-*"], "proj-a", False),
+        ):
+            with self.subTest(entries=entries, project=project), tempfile.TemporaryDirectory() as directory:
+                exclusions = self._exclusions(directory, entries, {})
+                if refused:
+                    with self.assertRaises(excluded):
+                        exclusions.check_project(project, self.MANAGEMENT)
+                else:
+                    exclusions.check_project(project, self.MANAGEMENT)
+
+    def test_A3_a_project_task_lists_and_reads_no_excluded_cluster(self) -> None:
+        excluded = {"projectId": "proj-a", "location": "us-east1", "clusterName": "scratch"}
+        self.assertIn(h.credential_proxy.CALLER_ROLE_PROFILE, h.credential_proxy.LISTING_FILTERED_ROLES)
+        with tempfile.TemporaryDirectory() as directory:
+            scope_file = Path(directory) / "scope.json"
+            scope_file.write_text(json.dumps({"exclude": {"projects": [], "clusters": [excluded]}}), encoding="utf-8")
+            exclusions = h.scope_exclude.Exclusions(path=lambda: str(scope_file), holds=h.scope_exclude.Holds(path=lambda: ""))
+            listing = h.cluster_metadata_scope.scoped_listing_argv(["gcloud", "container", "clusters", "list"], exclusions)
+            self.assertTrue(any(arg.startswith("--filter=") and "scratch" in arg for arg in listing), listing)
+            # The broker checks a read that names a cluster on the argv that
+            # will run, the confined one, which carries the task's --project.
+            describe = h.task_confinement.confine(
+                ["gcloud", "container", "clusters", "describe", "scratch", "--location=us-east1"], None, self.PROJECT,
+            ).argv
+            with self.assertRaises(h.scope_exclude.ExcludedCluster):
+                h.cluster_metadata_scope.check_cluster_reads(describe, exclusions)
+
+    def test_A3_a_hold_on_every_cluster_stops_a_project_task_and_one_on_a_cluster_does_not(self) -> None:
+        one = {"clusters": [{"projectId": "proj-a", "location": "us-east1", "clusterName": "c"}]}
+        with tempfile.TemporaryDirectory() as directory:
+            self._exclusions(directory, [], one).check_project("proj-a", self.MANAGEMENT)
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(h.scope_exclude.HeldCluster):
+                self._exclusions(directory, [], {"all": True}).check_project("proj-a", self.MANAGEMENT)
 
 
 class A3TheWebConsoleBusIdentityIsPublishOnly(unittest.TestCase):

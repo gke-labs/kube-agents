@@ -28,11 +28,16 @@ from urllib.parse import quote
 import repo_ref
 
 from ..base import (
+    BATCH_HEAD_REVISION,
+    BATCH_ISSUES_UPDATED,
+    BATCH_PROPOSALS_OPEN,
     COLLABORATION_VERBS,
     Forge,
     QUOTA_RESOURCE_CORE,
     QuotaReading,
     WorkspaceError,
+    batch_answer,
+    empty_repository,
     listing,
     quota_reading,
     TALLY_TOTAL,
@@ -118,6 +123,9 @@ ISSUE_STATE_ALL = "all"
 ISSUE_TYPE_QUALIFIER = "is:issue"
 TOTAL_COUNT_KEY = "total_count"
 SEARCH_UNQUOTABLE_LABEL_CHARS = ('"', "\\")
+# The order a batch listing asks the issue and pull request listings in: most
+# recently updated first.
+BATCH_ORDER = {"sort": "updated", "direction": "desc"}
 # The search answer's flag for a query that timed out before it matched
 # everything: its items and its count may both be short.
 INCOMPLETE_RESULTS = "incomplete_results"
@@ -849,6 +857,37 @@ class GitHubForge(Forge):
             answer["truncated"] = True
             answer["incomplete"] = True
         return answer
+
+    # -- the batch listing, one call per repository ------------------------------
+
+    def batch_rows(self, api: Callable, repo: str, query: Mapping[str, Any]) -> dict[str, Any]:
+        shape = query["shape"]
+        if shape == BATCH_HEAD_REVISION:
+            # The commit listing starts at the head of the default branch. An
+            # empty repository is refused, not answered with no row.
+            try:
+                nodes = api("GET", f"repos/{repo}/commits", params={"per_page": 1}) or []
+            except WorkspaceError as refused:
+                if not empty_repository(refused):
+                    raise
+                nodes = []
+            head = nodes[0] if nodes and isinstance(nodes[0], dict) else {}
+            return {"revision": str(head.get("sha") or "")}
+        rows = query["rows"]
+        params: dict[str, Any] = {**BATCH_ORDER, "per_page": rows}
+        if shape == BATCH_PROPOSALS_OPEN:
+            # This listing takes no author filter: the broker compares the author.
+            nodes = api("GET", f"repos/{repo}/pulls", params={**params, "state": "open"}) or []
+            return batch_answer(shape, [translate.proposal(node) for node in nodes], rows)
+        if shape == BATCH_ISSUES_UPDATED:
+            params.update({"state": "all", "since": query["since"]})
+        else:
+            params.update({"state": "open", "labels": query["label"]})
+        nodes = api("GET", f"repos/{repo}/issues", params=params) or []
+        # The issue listing carries pull requests too. `complete` is judged on
+        # what GitHub sent, as `listing` judges `truncated`.
+        issues = [translate.issue(node) for node in nodes if "pull_request" not in node]
+        return batch_answer(shape, issues, rows, returned=len(nodes))
 
     def proposal_tally(self, api: Callable, repo: str, payload: dict) -> dict[str, Any]:
         query = self._author_query(repo, payload)

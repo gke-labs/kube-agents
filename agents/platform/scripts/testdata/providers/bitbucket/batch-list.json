@@ -1,0 +1,550 @@
+{
+  "proposals-open": {
+    "query": {
+      "shape": "proposals-open",
+      "rows": 5,
+      "author": "platform-agent"
+    },
+    "responses": [
+      {
+        "pagelen": 30,
+        "size": 3,
+        "page": 1,
+        "values": [
+          {
+            "comment_count": 1,
+            "task_count": 0,
+            "type": "pullrequest",
+            "id": 11,
+            "title": "Raise the replica floor to two",
+            "description": "Two replicas survive one eviction.",
+            "state": "OPEN",
+            "draft": true,
+            "merge_commit": null,
+            "close_source_branch": false,
+            "closed_by": null,
+            "author": {
+              "type": "app_user",
+              "links": {
+                "avatar": {
+                  "href": "https://bitbucket.org/account/example/avatar/"
+                }
+              },
+              "created_on": "2026-11-02T15:08:55.432081+00:00",
+              "display_name": "kube-agents",
+              "uuid": "{4b1c9e2a-7d3f-4a6b-9c8e-1f2a3b4c5d6e}",
+              "account_id": "712020:00000000-0000-0000-0000-000000000001",
+              "account_status": "active",
+              "kind": "repository_access_token"
+            },
+            "reason": "",
+            "created_on": "2026-11-02T18:33:16.036861+00:00",
+            "updated_on": "2026-11-02T18:33:20.906820+00:00",
+            "destination": {
+              "branch": {
+                "name": "main"
+              },
+              "commit": {
+                "hash": "d613b799d16e",
+                "links": {
+                  "self": {
+                    "href": "https://api.bitbucket.org/2.0/repositories/acme/infra/commit/d613b799d16e"
+                  },
+                  "html": {
+                    "href": "https://bitbucket.org/acme/infra/commits/d613b799d16e"
+                  }
+                },
+                "type": "commit"
+              },
+              "repository": {
+                "type": "repository",
+                "full_name": "acme/infra",
+                "links": {
+                  "self": {
+                    "href": "https://api.bitbucket.org/2.0/repositories/acme/infra"
+                  },
+                  "html": {
+                    "href": "https://bitbucket.org/acme/infra"
+                  },
+                  "avatar": {
+                    "href": "https://bitbucket.org/account/example/avatar/"
+                  }
+                },
+                "name": "infra",
+                "uuid": "{fe192881-dd56-4eaa-a161-acf404666c59}"
+              }
+            },
+            "source": {
+              "branch": {
+                "name": "platform-agent/replicas-1793644373",
+                "links": {}
+              },
+              "commit": {
+                "hash": "5615ea33d336",
+                "links": {
+                  "self": {
+                    "href": "https://api.bitbucket.org/2.0/repositories/acme/infra/commit/5615ea33d336"
+                  },
+                  "html": {
+                    "href": "https://bitbucket.org/acme/infra/commits/5615ea33d336"
+                  }
+                },
+                "type": "commit"
+              },
+              "repository": {
+                "type": "repository",
+                "full_name": "acme/infra",
+                "links": {
+                  "self": {
+                    "href": "https://api.bitbucket.org/2.0/repositories/acme/infra"
+                  },
+                  "html": {
+                    "href": "https://bitbucket.org/acme/infra"
+                  },
+                  "avatar": {
+                    "href": "https://bitbucket.org/account/example/avatar/"
+                  }
+                },
+                "name": "infra",
+                "uuid": "{fe192881-dd56-4eaa-a161-acf404666c59}"
+              }
+            },
+            "links": {
+              "self": {
+                "href": "https://api.bitbucket.org/2.0/repositories/acme/infra/pullrequests/11"
+              },
+              "html": {
+                "href": "https://bitbucket.org/acme/infra/pull-requests/11"
+              },
+              "commits": {
+                "href": "https://api.bitbucket.org/2.0/repositories/acme/infra/pullrequests/11/commits"
+              },
+              "approve": {
+                "href": "https://api.bitbucket.org/2.0/repositories/acme/infra/pullrequests/11/approve"
+              },
+              "request-changes": {
+                "href": "https://api.bitbucket.org/2.0/repositories/acme/infra/pullrequests/11/request-changes"
+              },
+              "diff": {
+                "href": "https://api.bitbucket.org/2.0/repositories/acme/infra/diff/acme/infra:5615ea33d336%0Dd613b799d16e?from_pullrequest_id=11&topic=true"
+              },
+              "diffstat": {
+                "href": "https://api.bitbucket.org/2.0/repositories/acme/infra/diffstat/acme/infra:5615ea33d336%0Dd613b799d16e?from_pullrequest_id=11&topic=true"
+              },
+              "comments": {
+                "href": "https://api.bitbucket.org/2.0/repositories/acme/infra/pullrequests/11/comments"
+              },
+              "activity": {
+                "href": "https://api.bitbucket.org/2.0/repositories/acme/infra/pullrequests/11/activity"
+              },
+              "merge": {
+                "href": "https://api.bitbucket.org/2.0/repositories/acme/infra/pullrequests/11/merge"
+              },
+              "decline": {
+                "href": "https://api.bitbucket.org/2.0/repositories/acme/infra/pullrequests/11/decline"
+              },
+              "statuses": {
+                "href": "https://api.bitbucket.org/2.0/repositories/acme/infra/pullrequests/11/statuses"
+              },
+              "mergeability_checks": {
+                "href": "https://api.bitbucket.org/2.0/repositories/acme/infra/pullrequests/11/mergeability/checks"
+              }
+            },
+            "summary": {
+              "type": "rendered",
+              "raw": "Two replicas survive one eviction.",
+              "markup": "markdown",
+              "html": "<p>Two replicas survive one eviction.</p>"
+            },
+            "queued": false
+          },
+          {
+            "comment_count": 0,
+            "task_count": 0,
+            "type": "pullrequest",
+            "id": 4,
+            "title": "Open check acme-open-1793639646",
+            "description": "Left open by the live check.",
+            "state": "OPEN",
+            "draft": false,
+            "merge_commit": null,
+            "close_source_branch": false,
+            "closed_by": null,
+            "author": {
+              "type": "app_user",
+              "links": {
+                "avatar": {
+                  "href": "https://bitbucket.org/account/example/avatar/"
+                }
+              },
+              "created_on": "2026-11-02T15:08:55.432081+00:00",
+              "display_name": "kube-agents",
+              "uuid": "{4b1c9e2a-7d3f-4a6b-9c8e-1f2a3b4c5d6e}",
+              "account_id": "712020:00000000-0000-0000-0000-000000000001",
+              "account_status": "active",
+              "kind": "repository_access_token"
+            },
+            "reason": "",
+            "created_on": "2026-11-02T17:14:23.553545+00:00",
+            "updated_on": "2026-11-02T17:49:34.393889+00:00",
+            "destination": {
+              "branch": {
+                "name": "main"
+              },
+              "commit": {
+                "hash": "d613b799d16e",
+                "links": {
+                  "self": {
+                    "href": "https://api.bitbucket.org/2.0/repositories/acme/infra/commit/d613b799d16e"
+                  },
+                  "html": {
+                    "href": "https://bitbucket.org/acme/infra/commits/d613b799d16e"
+                  }
+                },
+                "type": "commit"
+              },
+              "repository": {
+                "type": "repository",
+                "full_name": "acme/infra",
+                "links": {
+                  "self": {
+                    "href": "https://api.bitbucket.org/2.0/repositories/acme/infra"
+                  },
+                  "html": {
+                    "href": "https://bitbucket.org/acme/infra"
+                  },
+                  "avatar": {
+                    "href": "https://bitbucket.org/account/example/avatar/"
+                  }
+                },
+                "name": "infra",
+                "uuid": "{fe192881-dd56-4eaa-a161-acf404666c59}"
+              }
+            },
+            "source": {
+              "branch": {
+                "name": "acme-open-1793639646",
+                "links": {}
+              },
+              "commit": {
+                "hash": "cdc726073b0a",
+                "links": {
+                  "self": {
+                    "href": "https://api.bitbucket.org/2.0/repositories/acme/infra/commit/cdc726073b0a"
+                  },
+                  "html": {
+                    "href": "https://bitbucket.org/acme/infra/commits/cdc726073b0a"
+                  }
+                },
+                "type": "commit"
+              },
+              "repository": {
+                "type": "repository",
+                "full_name": "acme/infra",
+                "links": {
+                  "self": {
+                    "href": "https://api.bitbucket.org/2.0/repositories/acme/infra"
+                  },
+                  "html": {
+                    "href": "https://bitbucket.org/acme/infra"
+                  },
+                  "avatar": {
+                    "href": "https://bitbucket.org/account/example/avatar/"
+                  }
+                },
+                "name": "infra",
+                "uuid": "{fe192881-dd56-4eaa-a161-acf404666c59}"
+              }
+            },
+            "links": {
+              "self": {
+                "href": "https://api.bitbucket.org/2.0/repositories/acme/infra/pullrequests/4"
+              },
+              "html": {
+                "href": "https://bitbucket.org/acme/infra/pull-requests/4"
+              },
+              "commits": {
+                "href": "https://api.bitbucket.org/2.0/repositories/acme/infra/pullrequests/4/commits"
+              },
+              "approve": {
+                "href": "https://api.bitbucket.org/2.0/repositories/acme/infra/pullrequests/4/approve"
+              },
+              "request-changes": {
+                "href": "https://api.bitbucket.org/2.0/repositories/acme/infra/pullrequests/4/request-changes"
+              },
+              "diff": {
+                "href": "https://api.bitbucket.org/2.0/repositories/acme/infra/diff/acme/infra:cdc726073b0a%0Dd613b799d16e?from_pullrequest_id=4&topic=true"
+              },
+              "diffstat": {
+                "href": "https://api.bitbucket.org/2.0/repositories/acme/infra/diffstat/acme/infra:cdc726073b0a%0Dd613b799d16e?from_pullrequest_id=4&topic=true"
+              },
+              "comments": {
+                "href": "https://api.bitbucket.org/2.0/repositories/acme/infra/pullrequests/4/comments"
+              },
+              "activity": {
+                "href": "https://api.bitbucket.org/2.0/repositories/acme/infra/pullrequests/4/activity"
+              },
+              "merge": {
+                "href": "https://api.bitbucket.org/2.0/repositories/acme/infra/pullrequests/4/merge"
+              },
+              "decline": {
+                "href": "https://api.bitbucket.org/2.0/repositories/acme/infra/pullrequests/4/decline"
+              },
+              "statuses": {
+                "href": "https://api.bitbucket.org/2.0/repositories/acme/infra/pullrequests/4/statuses"
+              },
+              "mergeability_checks": {
+                "href": "https://api.bitbucket.org/2.0/repositories/acme/infra/pullrequests/4/mergeability/checks"
+              }
+            },
+            "summary": {
+              "type": "rendered",
+              "raw": "Left open by the live check.",
+              "markup": "markdown",
+              "html": "<p>Left open by the live check.</p>"
+            },
+            "queued": false
+          },
+          {
+            "comment_count": 1,
+            "task_count": 0,
+            "type": "pullrequest",
+            "id": 9,
+            "title": "Data 5",
+            "description": "Readings data 5.",
+            "state": "OPEN",
+            "draft": false,
+            "merge_commit": null,
+            "close_source_branch": false,
+            "closed_by": null,
+            "author": {
+              "type": "app_user",
+              "links": {
+                "avatar": {
+                  "href": "https://bitbucket.org/account/example/avatar/"
+                }
+              },
+              "created_on": "2026-11-02T15:08:55.432081+00:00",
+              "display_name": "kube-agents",
+              "uuid": "{4b1c9e2a-7d3f-4a6b-9c8e-1f2a3b4c5d6e}",
+              "account_id": "712020:00000000-0000-0000-0000-000000000001",
+              "account_status": "active",
+              "kind": "repository_access_token"
+            },
+            "reason": "",
+            "created_on": "2026-11-02T17:32:48.259155+00:00",
+            "updated_on": "2026-11-02T17:49:32.313557+00:00",
+            "destination": {
+              "branch": {
+                "name": "main"
+              },
+              "commit": {
+                "hash": "d613b799d16e",
+                "links": {
+                  "self": {
+                    "href": "https://api.bitbucket.org/2.0/repositories/acme/infra/commit/d613b799d16e"
+                  },
+                  "html": {
+                    "href": "https://bitbucket.org/acme/infra/commits/d613b799d16e"
+                  }
+                },
+                "type": "commit"
+              },
+              "repository": {
+                "type": "repository",
+                "full_name": "acme/infra",
+                "links": {
+                  "self": {
+                    "href": "https://api.bitbucket.org/2.0/repositories/acme/infra"
+                  },
+                  "html": {
+                    "href": "https://bitbucket.org/acme/infra"
+                  },
+                  "avatar": {
+                    "href": "https://bitbucket.org/account/example/avatar/"
+                  }
+                },
+                "name": "infra",
+                "uuid": "{fe192881-dd56-4eaa-a161-acf404666c59}"
+              }
+            },
+            "source": {
+              "branch": {
+                "name": "acme-data-5-1793640712",
+                "links": {}
+              },
+              "commit": {
+                "hash": "4ff96700dcc7",
+                "links": {
+                  "self": {
+                    "href": "https://api.bitbucket.org/2.0/repositories/acme/infra/commit/4ff96700dcc7"
+                  },
+                  "html": {
+                    "href": "https://bitbucket.org/acme/infra/commits/4ff96700dcc7"
+                  }
+                },
+                "type": "commit"
+              },
+              "repository": {
+                "type": "repository",
+                "full_name": "acme/infra",
+                "links": {
+                  "self": {
+                    "href": "https://api.bitbucket.org/2.0/repositories/acme/infra"
+                  },
+                  "html": {
+                    "href": "https://bitbucket.org/acme/infra"
+                  },
+                  "avatar": {
+                    "href": "https://bitbucket.org/account/example/avatar/"
+                  }
+                },
+                "name": "infra",
+                "uuid": "{fe192881-dd56-4eaa-a161-acf404666c59}"
+              }
+            },
+            "links": {
+              "self": {
+                "href": "https://api.bitbucket.org/2.0/repositories/acme/infra/pullrequests/9"
+              },
+              "html": {
+                "href": "https://bitbucket.org/acme/infra/pull-requests/9"
+              },
+              "commits": {
+                "href": "https://api.bitbucket.org/2.0/repositories/acme/infra/pullrequests/9/commits"
+              },
+              "approve": {
+                "href": "https://api.bitbucket.org/2.0/repositories/acme/infra/pullrequests/9/approve"
+              },
+              "request-changes": {
+                "href": "https://api.bitbucket.org/2.0/repositories/acme/infra/pullrequests/9/request-changes"
+              },
+              "diff": {
+                "href": "https://api.bitbucket.org/2.0/repositories/acme/infra/diff/acme/infra:4ff96700dcc7%0Dd613b799d16e?from_pullrequest_id=9&topic=true"
+              },
+              "diffstat": {
+                "href": "https://api.bitbucket.org/2.0/repositories/acme/infra/diffstat/acme/infra:4ff96700dcc7%0Dd613b799d16e?from_pullrequest_id=9&topic=true"
+              },
+              "comments": {
+                "href": "https://api.bitbucket.org/2.0/repositories/acme/infra/pullrequests/9/comments"
+              },
+              "activity": {
+                "href": "https://api.bitbucket.org/2.0/repositories/acme/infra/pullrequests/9/activity"
+              },
+              "merge": {
+                "href": "https://api.bitbucket.org/2.0/repositories/acme/infra/pullrequests/9/merge"
+              },
+              "decline": {
+                "href": "https://api.bitbucket.org/2.0/repositories/acme/infra/pullrequests/9/decline"
+              },
+              "statuses": {
+                "href": "https://api.bitbucket.org/2.0/repositories/acme/infra/pullrequests/9/statuses"
+              },
+              "mergeability_checks": {
+                "href": "https://api.bitbucket.org/2.0/repositories/acme/infra/pullrequests/9/mergeability/checks"
+              }
+            },
+            "summary": {
+              "type": "rendered",
+              "raw": "Readings data 5.",
+              "markup": "markdown",
+              "html": "<p>Readings data 5.</p>"
+            },
+            "queued": false
+          }
+        ]
+      }
+    ]
+  },
+  "head-revision": {
+    "query": {
+      "shape": "head-revision"
+    },
+    "responses": [
+      {
+        "type": "commit",
+        "hash": "5615ea33d336d318f1891b7fed5dcac0a819884f",
+        "date": "2026-11-02T18:33:01+00:00",
+        "author": {
+          "type": "author",
+          "raw": "kube-agents <kube-agents@bots.bitbucket.org>",
+          "user": {
+            "type": "app_user",
+            "links": {
+              "avatar": {
+                "href": "https://bitbucket.org/account/example/avatar/"
+              }
+            },
+            "created_on": "2026-11-02T15:08:55.432081+00:00",
+            "display_name": "kube-agents",
+            "uuid": "{4b1c9e2a-7d3f-4a6b-9c8e-1f2a3b4c5d6e}",
+            "account_id": "712020:00000000-0000-0000-0000-000000000001",
+            "account_status": "active",
+            "kind": "repository_access_token"
+          }
+        },
+        "message": "Keep one replica through an eviction\n",
+        "summary": {
+          "type": "rendered",
+          "raw": "Keep one replica through an eviction\n",
+          "markup": "markdown",
+          "html": "<p>Keep one replica through an eviction</p>"
+        },
+        "links": {
+          "self": {
+            "href": "https://api.bitbucket.org/2.0/repositories/acme/infra/commit/5615ea33d336d318f1891b7fed5dcac0a819884f"
+          },
+          "html": {
+            "href": "https://bitbucket.org/acme/infra/commits/5615ea33d336d318f1891b7fed5dcac0a819884f"
+          },
+          "diff": {
+            "href": "https://api.bitbucket.org/2.0/repositories/acme/infra/diff/5615ea33d336d318f1891b7fed5dcac0a819884f"
+          },
+          "approve": {
+            "href": "https://api.bitbucket.org/2.0/repositories/acme/infra/commit/5615ea33d336d318f1891b7fed5dcac0a819884f/approve"
+          },
+          "comments": {
+            "href": "https://api.bitbucket.org/2.0/repositories/acme/infra/commit/5615ea33d336d318f1891b7fed5dcac0a819884f/comments"
+          },
+          "statuses": {
+            "href": "https://api.bitbucket.org/2.0/repositories/acme/infra/commit/5615ea33d336d318f1891b7fed5dcac0a819884f/statuses"
+          },
+          "patch": {
+            "href": "https://api.bitbucket.org/2.0/repositories/acme/infra/patch/5615ea33d336d318f1891b7fed5dcac0a819884f"
+          }
+        },
+        "parents": [
+          {
+            "hash": "a2469319b1eaeaec4ac27c63a4f08363d2641265",
+            "links": {
+              "self": {
+                "href": "https://api.bitbucket.org/2.0/repositories/acme/infra/commit/a2469319b1eaeaec4ac27c63a4f08363d2641265"
+              },
+              "html": {
+                "href": "https://bitbucket.org/acme/infra/commits/a2469319b1eaeaec4ac27c63a4f08363d2641265"
+              }
+            },
+            "type": "commit"
+          }
+        ],
+        "repository": {
+          "type": "repository",
+          "full_name": "acme/infra",
+          "links": {
+            "self": {
+              "href": "https://api.bitbucket.org/2.0/repositories/acme/infra"
+            },
+            "html": {
+              "href": "https://bitbucket.org/acme/infra"
+            },
+            "avatar": {
+              "href": "https://bitbucket.org/account/example/avatar/"
+            }
+          },
+          "name": "infra",
+          "uuid": "{fe192881-dd56-4eaa-a161-acf404666c59}"
+        }
+      }
+    ]
+  }
+}

@@ -877,7 +877,7 @@ func TestAStaleRecordUnderAnUnversionedTagWithAnUnreadableServerAdvisesNoImage(t
 		return inner(ctx, a, pod)
 	}
 	g := rig.reconcile()
-	if g.image != "" || g.message == "" || strings.Contains(g.message, "set the bus") || strings.Contains(g.message, "newer than NATS server") || !strings.Contains(g.message, "set its image back by hand") {
+	if g.image != "" || g.message == "" || strings.Contains(g.message, "set the bus") || strings.Contains(g.message, "newer than NATS server") || !strings.Contains(g.message, "spec.updateStrategy.rollingUpdate.partition") || !strings.Contains(g.message, "never started") {
 		t.Fatalf("guard = %+v; want the bus held, no image advised, and no claim the tag is newer", g)
 	}
 }

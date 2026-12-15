@@ -1694,7 +1694,11 @@ create or update that sets, changes or removes a `Tier`'s `spec.permissions`,
 or a delete of a tier that has them, unless the requester may `escalate`
 clusterroles. A delete in a namespace that is being deleted isn't checked, so
 the namespace controller can empty it. The limits on the rules themselves are in
-the `Tier` CRD and hold without it.
+the `Tier` CRD and hold without it. With the preview
+`platformAgent.security.tierIdentity: Enabled`, the chart's own `read` and
+`unattended` tiers carry read rules, so whatever applies the chart needs
+`escalate` on clusterroles to install, roll back or uninstall it, or to upgrade
+it with changed rules.
 
 Another, `kube-agents-web-console-cr`, is generated from
 `k8s-operator/config/admission/web-console-cr-policy.yaml` and renders where the
