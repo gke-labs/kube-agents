@@ -344,8 +344,8 @@ KNOWN_UNREGISTERED = {
     # The ai-security-audit canary's case (#5620). It needs an install with
     # profiles.fleetAudit on, the schedule reconciler on (A2A_AGENT_SCHEDULES)
     # and `unattended` on the cluster profile's card, which only the
-    # fleet-audit lane sets. The
-    # entry goes when the case joins hack/eval/fleet-audit-lane-cases.txt.
+    # fleet-audit lane sets. The entry goes when the case joins
+    # hack/eval/fleet-audit-lane-cases.txt.
     "ai-security-canary-shadow-run-stores-only": (
         "#5620: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which only the fleet-audit lane sets; joins its cases file once its greens are recorded"
     ),

@@ -4906,8 +4906,9 @@ infra_lock_exempt() { # <task-name>
     # likewise waits out the canary's whole scheduled run in its stack's apply
     # (prebuilt/builtin-schedule-run-now, run_wait past the longest hold), as
     # do upgrade-retrospective-canary-merges-child-reviews (#8996) and
-    # fleet-drift-canary-votes-over-child-records (#8845) on the same stack. The stack fires one built-in AgentSchedule in the install and
-    # reads it back and touches no task cluster. Its one state file is shared
+    # fleet-drift-canary-votes-over-child-records (#8845) on the same stack.
+    # The stack fires one built-in AgentSchedule in the install and reads it
+    # back and touches no task cluster. Its one state file is shared
     # by every case on the stack or on a stack that calls it as a module,
     # which its state lock (unit_state_lock) keeps to one unit at a time.
     oobe-first-run-audits | autoops-warning-event-no-action-triage | fleet-audit-scheduled-run-files-the-finding | fleet-audit-scheduled-drift-run-files-the-finding | fleet-audit-scheduled-obtainability-run-files-the-finding | fleet-audit-scheduled-stockout-prevention-run-files-the-finding | fleet-audit-scheduled-networking-run-files-the-finding | fleet-audit-scheduled-patch-run-files-the-finding | fleet-audit-scheduled-cost-run-files-the-finding | fleet-audit-scheduled-gce-compute-run-files-the-finding | fleet-audit-scheduled-ai-security-run-files-the-finding | fleet-audit-canary-shadow-run-stores-only | upgrade-retrospective-canary-merges-child-reviews | fleet-drift-canary-votes-over-child-records) return 0 ;;
@@ -5696,7 +5697,9 @@ unit_cost_hint() {
     # canary's built-in schedule and waits out the delegated run, its
     # children included. Its repetitions took 951 to 1253s on the held twins
     # of #7825 and #8099. Off the infra lock, priced so it launches early on
-    # main-c, as its scheduled siblings are.
+    # main-c, as its scheduled siblings are. The retrospective (#8996) and
+    # drift (#8845) canaries' cases run on the same stack and are priced
+    # alike; neither is measured on the lane yet.
     fleet-audit-canary-shadow-run-stores-only | upgrade-retrospective-canary-merges-child-reviews | fleet-drift-canary-votes-over-child-records) echo 1200 ;;
     # The same stack firing the weekly drift job instead, over the same full
     # audit; the scheduled drift run is unmeasured on the lane (the requested
