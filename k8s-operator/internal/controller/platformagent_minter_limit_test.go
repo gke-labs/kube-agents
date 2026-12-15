@@ -31,6 +31,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
@@ -523,5 +524,133 @@ func TestTheStatusPassReportsTheMinterPolicyLimits(t *testing.T) {
 	}
 	if d := meta.FindStatusCondition(got.Status.Conditions, degradedConditionType); d != nil && d.Reason == conditionReasonMinterPolicyOverLimit && d.Status == metav1.ConditionTrue {
 		t.Fatalf("under the limit, Degraded still reads %s", d.Reason)
+	}
+}
+
+// The near-limit line is 75% of each limit, exclusive: a ConfigMap at the
+// line is not near it, and one byte past it is.
+func TestTheMinterPolicyNearLimitLineIsThreeQuartersOfEachLimit(t *testing.T) {
+	dataLine := corev1.MaxSecretSize * 3 / 4
+	annotationLine := apivalidation.TotalAnnotationSizeLimitB * 3 / 4
+	for _, tc := range []struct {
+		name        string
+		data, annot int
+		near        bool
+	}{
+		{"data at the line", dataLine, 0, false},
+		{"data one byte past the line", dataLine + 1, 0, true},
+		{"annotations at the line", 0, annotationLine, false},
+		{"annotations one byte past the line", 0, annotationLine + 1, true},
+	} {
+		msg := minterPolicyNearLimitMessage(minterPolicyPlan{dataBytes: tc.data, annotationBytes: tc.annot, repositories: 1}, true)
+		if (msg != "") != tc.near {
+			t.Errorf("%s: near=%v, want %v", tc.name, msg != "", tc.near)
+		}
+	}
+}
+
+// A ready pass that cannot plan the sync measures the ConfigMap as it
+// stands: a corrupt repository list keeps the warning, and a deleted
+// ConfigMap clears it. A pass that cannot read the ConfigMap leaves the
+// condition as it was.
+func TestTheMinterPolicyNearLimitConditionSurvivesAPassThatCannotPlan(t *testing.T) {
+	policy := chartMinterDefaultPolicy(t)
+	agent := sizedAgent("")
+	agent.Spec.Integration = &agentv1alpha1.PlatformAgentIntegrationSpec{
+		IntegrationSpec: agentv1alpha1.IntegrationSpec{GitHub: &agentv1alpha1.GitHubSpec{Org: minterLimitOrg}},
+	}
+	held := minterLimitRepos(0, 1200, 0)
+	state := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: agent.Name + gitopsStateConfigMapSuffix, Namespace: agent.Namespace},
+		Data:       map[string]string{gitopsStateManagedReposKey: minterLimitList(t, held)},
+	}
+	start := minterLimitSync(t, minterLimitBase(policy), held)
+	start.ResourceVersion = ""
+	r, cl := sizeFixture(t, agent, state, start)
+	ctx := context.Background()
+
+	pass := func(list string) *agentv1alpha1.PlatformAgent {
+		t.Helper()
+		cm := &corev1.ConfigMap{}
+		if err := cl.Get(ctx, client.ObjectKeyFromObject(state), cm); err != nil {
+			t.Fatalf("get state: %v", err)
+		}
+		cm.Data[gitopsStateManagedReposKey] = list
+		if err := cl.Update(ctx, cm); err != nil {
+			t.Fatalf("update state: %v", err)
+		}
+		got := &agentv1alpha1.PlatformAgent{}
+		if err := cl.Get(ctx, client.ObjectKeyFromObject(agent), got); err != nil {
+			t.Fatalf("get agent: %v", err)
+		}
+		if _, _, err := r.updateStatusReady(ctx, got, "", otlpSourceNone, r.resolveNetpolProfile(ctx, got), a2aStateFrom(t, ctx, r, got)); err != nil {
+			t.Fatalf("updateStatusReady: %v", err)
+		}
+		if err := cl.Get(ctx, client.ObjectKeyFromObject(agent), got); err != nil {
+			t.Fatalf("get agent: %v", err)
+		}
+		return got
+	}
+	present := func(a *agentv1alpha1.PlatformAgent) bool {
+		c := meta.FindStatusCondition(a.Status.Conditions, minterPolicyNearLimitConditionType)
+		return c != nil && c.Status == metav1.ConditionTrue
+	}
+
+	if !present(pass(minterLimitList(t, held))) {
+		t.Fatalf("near the limit, %s is absent", minterPolicyNearLimitConditionType)
+	}
+	if !present(pass("not a repository list")) {
+		t.Fatalf("a corrupt repository list cleared %s while the ConfigMap is still near the limit", minterPolicyNearLimitConditionType)
+	}
+
+	// A pass whose read of the minter policy ConfigMap fails knows nothing
+	// of its size: the condition stays, even where the pass writes other
+	// status (the corrupt list read as JSON, then a valid one).
+	if !present(pass(minterLimitList(t, held))) {
+		t.Fatalf("near the limit again, %s is absent", minterPolicyNearLimitConditionType)
+	}
+	failingClient := interceptor.NewClient(cl.(client.WithWatch), interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, isCM := obj.(*corev1.ConfigMap); isCM && key.Name == minterConfigMapName {
+				return fmt.Errorf("injected read failure")
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+	failing := &PlatformAgentReconciler{Client: failingClient, APIReader: failingClient, Scheme: r.Scheme, Recorder: r.Recorder}
+	if _, known := failing.minterPolicyNearLimitStatus(ctx, agent, minterPolicyPlan{}, false); known {
+		t.Fatalf("a failed read of the minter policy ConfigMap counts as knowing its size")
+	}
+	stateCM := &corev1.ConfigMap{}
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(state), stateCM); err != nil {
+		t.Fatalf("get state: %v", err)
+	}
+	stateCM.Data[gitopsStateManagedReposKey] = "not a repository list"
+	if err := cl.Update(ctx, stateCM); err != nil {
+		t.Fatalf("update state: %v", err)
+	}
+	got := &agentv1alpha1.PlatformAgent{}
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(agent), got); err != nil {
+		t.Fatalf("get agent: %v", err)
+	}
+	before := got.ResourceVersion
+	if _, _, err := failing.updateStatusReady(ctx, got, "", otlpSourceNone, failing.resolveNetpolProfile(ctx, got), a2aStateFrom(t, ctx, failing, got)); err != nil {
+		t.Fatalf("updateStatusReady with a failing read: %v", err)
+	}
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(agent), got); err != nil {
+		t.Fatalf("get agent: %v", err)
+	}
+	if got.ResourceVersion == before {
+		t.Fatalf("fixture: the pass with a failing read wrote no status, so it cannot show the condition kept")
+	}
+	if !present(got) {
+		t.Fatalf("a pass that could not read the minter policy ConfigMap cleared %s", minterPolicyNearLimitConditionType)
+	}
+
+	if err := cl.Delete(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: minterConfigMapName, Namespace: agent.Namespace}}); err != nil {
+		t.Fatalf("delete minter ConfigMap: %v", err)
+	}
+	if present(pass("not a repository list")) {
+		t.Fatalf("with no minter policy ConfigMap, %s is still present", minterPolicyNearLimitConditionType)
 	}
 }

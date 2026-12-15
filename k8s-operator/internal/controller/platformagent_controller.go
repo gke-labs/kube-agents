@@ -3420,6 +3420,32 @@ func minterPolicyNearLimitMessage(plan minterPolicyPlan, ok bool) string {
 		minterConfigMapName, plan.dataBytes, corev1.MaxSecretSize, plan.annotationBytes, apivalidation.TotalAnnotationSizeLimitB, plan.repositories, minterPolicyNearLimitPercent)
 }
 
+// minterPolicyNearLimitStatus is the MinterPolicyNearLimit message for this
+// pass, and whether the pass could tell. With a sync to plan it measures the
+// plan. With none (a git integration or repository list that cannot be read,
+// or no list at all) it measures the minter policy ConfigMap as it stands,
+// counting the policies the operator tracks in it, and an absent ConfigMap
+// holds nothing. Only a failed read of that ConfigMap leaves the condition as
+// it was.
+func (r *PlatformAgentReconciler) minterPolicyNearLimitStatus(ctx context.Context, agent *agentv1alpha1.PlatformAgent, plan minterPolicyPlan, ok bool) (string, bool) {
+	if ok {
+		return minterPolicyNearLimitMessage(plan, true), true
+	}
+	cm := &corev1.ConfigMap{}
+	if err := r.Get(ctx, client.ObjectKey{Name: minterConfigMapName, Namespace: agent.Namespace}, cm); err != nil {
+		if errors.IsNotFound(err) {
+			return "", true
+		}
+		return "", false
+	}
+	current := minterPolicyPlan{
+		dataBytes:       minterConfigMapDataBytes(cm),
+		annotationBytes: minterConfigMapAnnotationBytes(cm),
+		repositories:    len(parseManagedKeysAnnotation(cm.Annotations[AnnotationManagedMinterKeys])),
+	}
+	return minterPolicyNearLimitMessage(current, true), true
+}
+
 // minterPolicyNearLimitConditionCurrent reports whether the
 // MinterPolicyNearLimit condition already says msg, where "" means absent.
 func minterPolicyNearLimitConditionCurrent(agent *agentv1alpha1.PlatformAgent, msg string) bool {
@@ -6288,8 +6314,9 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	replicasLimitedUnchanged := replicasLimitedConditionCurrent(agent, replicasLimitedMsg)
 	// MinterPolicyNearLimit, the same class: present while the minter policy
 	// ConfigMap is near a size limit, compared on its message.
-	minterNearLimitMsg := minterPolicyNearLimitMessage(minterPlan, minterPlanOK)
-	minterNearLimitUnchanged := minterPolicyNearLimitConditionCurrent(agent, minterNearLimitMsg)
+	// A pass that cannot read the minter policy ConfigMap leaves it as it is.
+	minterNearLimitMsg, minterNearLimitKnown := r.minterPolicyNearLimitStatus(ctx, agent, minterPlan, minterPlanOK)
+	minterNearLimitUnchanged := !minterNearLimitKnown || minterPolicyNearLimitConditionCurrent(agent, minterNearLimitMsg)
 	execReady := r.readCredentialProxyExecReady(ctx, agent)
 	execReadyUnchanged := credentialProxyExecReadyCurrent(agent, execReady)
 
@@ -6521,7 +6548,9 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	setProfileNamespaceCondition(agent, profileNamespaceMsg, true, now)
 	setForeignTemplateFieldsCondition(agent, foreignFieldsMsg, true, now)
 	setReplicasLimitedCondition(agent, replicasLimitedMsg, now)
-	setMinterPolicyNearLimitCondition(agent, minterNearLimitMsg, now)
+	if minterNearLimitKnown {
+		setMinterPolicyNearLimitCondition(agent, minterNearLimitMsg, now)
+	}
 	setCredentialProxyExecReadyCondition(agent, execReady, now)
 
 	setA2AGatewayCondition(agent, a2aGatewayMsg, now)
