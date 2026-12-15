@@ -56,6 +56,7 @@ const (
 	maxTurnsMax          = 1000
 	objectMaxBytes       = 24 << 10
 	scheduleMaxLen       = 128
+	clipMax              = 64
 	deliverLocal         = "local"
 	scheduleKindCron     = "cron"
 	hermesStateCompleted = "completed"
@@ -160,6 +161,9 @@ type Inputs struct {
 	Timezones map[string]string
 }
 
+// CapReason is the skip for a job past the install's cap.
+var CapReason = fmt.Sprintf("the install already has %d user schedules, the most it admits", controller.MaxUserSchedules)
+
 // Outcome is one job's result: the schedule to create, or why not.
 type Outcome struct {
 	Profile  string
@@ -185,15 +189,15 @@ type File struct {
 }
 
 // Plan maps every job in files to an Outcome, in profile order then file
-// order, applying the cap across the install. It never fails on a job or a
-// file: a bad file or job is an Outcome with a reason.
+// order. It never fails on a job or a file: a bad file or job is an Outcome
+// with a reason. The install's cap is Run's to apply, since only a create
+// that lands takes a place under it (CapReason).
 func Plan(files []File, in Inputs) []Outcome {
 	builtins := builtinJobs()
 	profiles := map[string]bool{}
 	for _, p := range in.Profiles {
 		profiles[p] = true
 	}
-	room := controller.MaxUserSchedules - in.LiveUserSchedules
 	sorted := slices.Clone(files)
 	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].Profile < sorted[j].Profile })
 
@@ -209,16 +213,7 @@ func Plan(files []File, in Inputs) []Outcome {
 		}
 		seen := map[string]bool{}
 		for i, raw := range jobs {
-			o := planJob(f.Profile, i, raw, in, profiles, builtins, seen)
-			if o.Schedule != nil {
-				if room <= 0 {
-					o = Outcome{Profile: o.Profile, JobID: o.JobID,
-						Skipped: fmt.Sprintf("the install already has %d user schedules, the most it admits", controller.MaxUserSchedules)}
-				} else {
-					room--
-				}
-			}
-			out = append(out, o)
+			out = append(out, planJob(f.Profile, i, raw, in, profiles, builtins, seen))
 		}
 	}
 	return out
@@ -410,11 +405,10 @@ func jobSkills(j hermesJob) ([]string, bool) {
 
 // clip shortens an agent-written value for a log line.
 func clip(s string) string {
-	const max = 64
-	if len(s) <= max {
+	if len(s) <= clipMax {
 		return s
 	}
-	return s[:max] + "…"
+	return s[:clipMax] + "…"
 }
 
 // firstDuplicate is the first name that appears twice, or "".

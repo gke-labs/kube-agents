@@ -23,6 +23,7 @@ import (
 	"sigs.k8s.io/yaml"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
+	"github.com/gke-labs/kube-agents/k8s-operator/internal/controller"
 )
 
 // The operator binary's subcommand, and the files it reads under the
@@ -131,6 +132,10 @@ func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creato
 	}
 	in.Timezones = timezones
 	code := 0
+	// The cap counts schedules that are there after the create: made now
+	// or before. An object the API server refuses takes no place, so the
+	// next job gets it.
+	room := controller.MaxUserSchedules - in.LiveUserSchedules
 	for _, o := range Plan(files, in) {
 		// The profile and job id are the agent's to write: quoted, so a
 		// newline in one cannot forge a line of this log.
@@ -146,11 +151,18 @@ func Run(ctx context.Context, dir string, in Inputs, defaultTZ string, cr Creato
 			fmt.Fprintf(w, "skipped %s: %q\n", where, o.Skipped)
 			continue
 		}
+		if room <= 0 {
+			res.Skipped++
+			fmt.Fprintf(w, "skipped %s: %q\n", where, CapReason)
+			continue
+		}
 		switch err := cr.Create(ctx, o.Schedule); {
 		case err == nil:
+			room--
 			res.Created++
 			fmt.Fprintf(w, "created %s from %s (suspended, needs adoption)\n", o.Schedule.Name, where)
 		case apierrors.IsAlreadyExists(err):
+			room--
 			res.Existed++
 			fmt.Fprintf(w, "exists %s from %s (left as it is)\n", o.Schedule.Name, where)
 			continue

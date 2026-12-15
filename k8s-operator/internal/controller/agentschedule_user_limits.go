@@ -16,7 +16,7 @@ const (
 
 // ErrScheduleNeverFires is a schedule that matches no date (30 February,
 // say): the reconciler never admits one (userScheduleAdmissible).
-var ErrScheduleNeverFires = errors.New("it matches no date, so it would never fire")
+var ErrScheduleNeverFires = errors.New("matches no date, so it would never fire")
 
 // UserScheduleInterval reads expr as the reconciler reads a schedule
 // (parseAgentSchedule) and returns its shortest gap between fire times

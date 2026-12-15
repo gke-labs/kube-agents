@@ -161,7 +161,7 @@ func TestJobsTheImportCannotCreateAreSkipped(t *testing.T) {
 		"built-in id":          {builtinByID, "ops", "built-in"},
 		"retired built-in":     {withField(userJob, "id", `"blueprint-sync"`), "ops", "built-in"},
 		"duplicate skill":      {withField(userJob, "skills", `["x","y","x"]`), "ops", "twice"},
-		"never fires":          {withField(userJob, "schedule", `"0 0 30 2 *"`), "ops", "no date"},
+		"never fires":          {withField(userJob, "schedule", `"0 0 30 2 *"`), "ops", "its schedule matches no date"},
 		"script":               {withField(userJob, "script", `"report.py"`), "ops", "script"},
 		"no agent":             {withField(userJob, "no_agent", `true`), "ops", "script"},
 		"one-shot that ran":    {withField(userJob, "state", `"completed"`), "ops", "already ran"},
@@ -271,27 +271,37 @@ func TestFilesAndDuplicates(t *testing.T) {
 }
 
 // The import creates at most the install's cap minus the user schedules it
-// already has, in profile then file order, and skips the rest.
+// already has, in profile then file order, and skips the rest; a schedule
+// the API server refuses takes no place, so the next job gets it.
 func TestTheCapLimitsWhatIsCreated(t *testing.T) {
 	var jobs []string
 	for i := 0; i < 5; i++ {
 		jobs = append(jobs, withField(userJob, "id", fmt.Sprintf(`"job-%d"`, i)))
 	}
+	dir := t.TempDir()
+	writeProfile(t, dir, "ops", string(jobsFileOf(jobs...)))
 	for live, want := range map[int]int{0: 5, controller.MaxUserSchedules - 2: 2, controller.MaxUserSchedules: 0, controller.MaxUserSchedules + 3: 0} {
-		created := 0
-		for i, o := range Plan([]File{{Profile: "ops", Data: jobsFileOf(jobs...)}}, inputs(live)) {
-			if o.Schedule != nil {
-				created++
-				if i >= want {
-					t.Errorf("live %d: job %d created out of file order", live, i)
-				}
-			} else if !strings.Contains(o.Skipped, "most it admits") {
-				t.Errorf("live %d: %s", live, o.Skipped)
+		cr := &fakeCreator{made: map[string]bool{}}
+		var out bytes.Buffer
+		if code, res := Run(context.Background(), dir, inputs(live), "", cr, &out); code != 0 || res.Created != want || res.Skipped != 5-want {
+			t.Errorf("live %d: code %d, %+v, want %d created:\n%s", live, code, res, want, out.String())
+		}
+		for i := 0; i < want; i++ {
+			if !cr.made[scheduleName("ops", fmt.Sprintf("job-%d", i))] {
+				t.Errorf("live %d: job %d not created (out of file order)", live, i)
 			}
 		}
-		if created != want {
-			t.Errorf("live %d: created %d, want %d", live, created, want)
+		if want < 5 && !strings.Contains(out.String(), CapReason) {
+			t.Errorf("live %d: no cap skip logged:\n%s", live, out.String())
 		}
+	}
+	// One place left, and the first job is refused by the API server: the
+	// second job takes the place.
+	cr := &fakeCreator{made: map[string]bool{}, invalid: scheduleName("ops", "job-0")}
+	var out bytes.Buffer
+	_, res := Run(context.Background(), dir, inputs(controller.MaxUserSchedules-1), "", cr, &out)
+	if res.Created != 1 || !cr.made[scheduleName("ops", "job-1")] {
+		t.Errorf("a refused object kept its place: %+v:\n%s", res, out.String())
 	}
 }
 
