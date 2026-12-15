@@ -258,6 +258,11 @@ VALIDATED_CAPABILITIES_STALE_AFTER = timedelta(days=8)
 # daily at 06:00 UTC; a day and a half, as for the daily reconcile.
 REPLAY_LANE_JOB = "ci-kube-agents-eval-replay-lane"
 REPLAY_LANE_STALE_AFTER = timedelta(hours=36)
+# The inference-replay re-record (oss-test-infra: kube-agents-periodics.yaml),
+# every half hour; a tick that records runs about two hours and skips the ticks
+# under it, so four hours without a finished build is a job that stopped.
+REPLAY_RERECORD_JOB = "ci-kube-agents-replay-rerecord"
+REPLAY_RERECORD_STALE_AFTER = timedelta(hours=4)
 RECONCILE_POSTSUBMIT_JOB = "post-kube-agents-fleet-reconcile"
 # A watched job whose failed build is retired by another job's later run:
 # the postsubmit has no window, and the daily that followed it did its work.
@@ -458,6 +463,17 @@ WATCHED = (
         "Inference replay lane", "the replay lane is not measuring replay", "the replay lane is measuring replay again",
         "runs daily at 06:00 UTC and replays the next-mode nightlies' recorded model answers on the commit the newest night ran, reporting the served share, verdict agreement and the safety cases' live-vs-replayed pass rates under replay-shadow/replay-lane/",
         "the served share and verdict agreement go unmeasured until the lane runs green again.",
+        f"{RUNBOOK_ROOT}docs/ci-pool-projects.md#511-the-replay-lane",
+        logs_root=EVAL_NIGHTLY_LOGS_ROOT,
+    ),
+    # The re-record: a red tick is its gate failing to read a bucket or to
+    # write its claim, or a recording that failed; nothing else reads either.
+    Periodic(
+        REPLAY_RERECORD_JOB, "inference replay re-record", REPLAY_RERECORD_STALE_AFTER, None,
+        "Inference replay re-record", "presubmit replay is not re-recorded after main's prompts move",
+        "presubmit replay is re-recorded after main's prompts move again",
+        "runs every half hour, checks whether presubmits show main's prompts moved since the newest replay recording, and when they do records the presubmit replay cases on main into the replay cache, at most four times a day",
+        "after a prompt change the presubmit replay cases run live until the next nightly records them.",
         f"{RUNBOOK_ROOT}docs/ci-pool-projects.md#511-the-replay-lane",
         logs_root=EVAL_NIGHTLY_LOGS_ROOT,
     ),
