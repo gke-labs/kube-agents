@@ -635,6 +635,9 @@ type PlatformAgentReconciler struct {
 	// busWalkProgress is the bus version walk's memory per PlatformAgent UID
 	// (*a2aBusWalkProgress): the hop it is on and its passing reads.
 	busWalkProgress sync.Map
+	// busHopsIgnoredWarned is, per PlatformAgent UID, the reason
+	// A2A_NATS_HOP_IMAGES was last reported ignored (warnA2ABusHopsIgnored).
+	busHopsIgnoredWarned sync.Map
 	// busServersSeen is each PlatformAgent's bus pods (UID, start time,
 	// image, phase, restart count) at the last read of their /varz, so a
 	// steady bus is read again only when a pod changes (a2aBusPodsChanged).
