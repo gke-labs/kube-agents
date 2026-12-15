@@ -1,0 +1,385 @@
+"""Unit tests for hack/licenses/cargo_notices.py and cargo-notice-exceptions.txt."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import pathlib
+import re
+import sys
+import tarfile
+import tempfile
+import unittest
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+LICENSES_DIR = REPO_ROOT / "hack" / "licenses"
+sys.path.insert(0, str(LICENSES_DIR))
+
+import cargo_notices
+
+
+def make_crate(
+    root: pathlib.Path,
+    name: str,
+    version: str,
+    files: dict[str, bytes],
+    *,
+    raw_members: dict[str, bytes] | None = None,
+) -> tuple[pathlib.Path, str]:
+    """Create a `.crate` gzipped tarball under `root/{name}/{name}-{version}.crate` and return (path, sha256)."""
+    crate_dir = root / name
+    crate_dir.mkdir(parents=True, exist_ok=True)
+    crate_path = crate_dir / f"{name}-{version}.crate"
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for rel, content in files.items():
+            info = tarfile.TarInfo(name=f"{name}-{version}/{rel}")
+            info.size = len(content)
+            tf.addfile(info, io.BytesIO(content))
+        for raw_name, content in (raw_members or {}).items():
+            info = tarfile.TarInfo(name=raw_name)
+            info.size = len(content)
+            tf.addfile(info, io.BytesIO(content))
+    raw = buf.getvalue()
+    crate_path.write_bytes(raw)
+    return crate_path, hashlib.sha256(raw).hexdigest()
+
+
+class CargoNoticesSpdxTest(unittest.TestCase):
+    def test_license_classification(self):
+        self.assertEqual(cargo_notices.classify_license("MIT OR Apache-2.0"), "permissive")
+        self.assertEqual(cargo_notices.classify_license("MIT/Apache-2.0"), "permissive")
+        self.assertEqual(cargo_notices.classify_license("MIT OR Apache-2.0 OR LGPL-2.1-or-later"), "permissive")
+        self.assertEqual(cargo_notices.classify_license("(MIT OR Apache-2.0) AND Unicode-3.0"), "permissive")
+        self.assertEqual(cargo_notices.classify_license("Apache-2.0 WITH LLVM-exception"), "permissive")
+        self.assertEqual(cargo_notices.classify_license("MPL-2.0"), "reciprocal")
+        self.assertEqual(cargo_notices.classify_license("LGPL-3.0-or-later OR MPL-2.0"), "reciprocal")
+        self.assertEqual(cargo_notices.classify_license("MIT AND MPL-2.0"), "reciprocal")
+        self.assertEqual(cargo_notices.classify_license("GPL-3.0-only"), "disallowed")
+        self.assertEqual(cargo_notices.classify_license("MIT AND LGPL-3.0-only"), "disallowed")
+        self.assertEqual(cargo_notices.classify_license(""), "disallowed")
+
+    def test_malformed_spdx_raises(self):
+        with self.assertRaises(cargo_notices.NoticesError):
+            cargo_notices.classify_license("(MIT OR Apache-2.0")
+        with self.assertRaises(cargo_notices.NoticesError):
+            cargo_notices.classify_license("MIT OR")
+
+
+class CargoNoticesEndToEndTest(unittest.TestCase):
+    def test_save_collects_notices_exceptions_and_reciprocal_sources(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            mirror = base / "crates"
+            url_template = f"file://{mirror}/{{name}}/{{name}}-{{version}}.crate"
+
+            _, perm_sha = make_crate(
+                mirror,
+                "alpha",
+                "1.0.0",
+                {
+                    "Cargo.toml": b'[package]\nname = "alpha"\nversion = "1.0.0"\nlicense = "MIT OR Apache-2.0"\nlicense-file = "docs/CUSTOM-LIC"\n',
+                    "docs/CUSTOM-LIC": b"Custom MIT text\n",
+                    "NOTICE": b"Alpha notice\n",
+                },
+            )
+            _, recip_sha = make_crate(
+                mirror,
+                "beta",
+                "2.1.0",
+                {
+                    "Cargo.toml": b'[package]\nname = "beta"\nversion = "2.1.0"\nlicense = "LGPL-3.0-or-later OR MPL-2.0"\n',
+                    "AUTHORS": b"Beta Authors\n",
+                },
+            )
+            _, bench_sha = make_crate(
+                mirror,
+                "bench-only",
+                "0.1.0",
+                {
+                    "Cargo.toml": b'[package]\nname = "bench-only"\nversion = "0.1.0"\nlicense = "GPL-3.0-only"\n',
+                    "LICENSE": b"GPL\n",
+                },
+            )
+
+            lock = base / "Cargo.lock"
+            lock.write_text(
+                f"""
+[[package]]
+name = "uv"
+version = "0.13.13"
+dependencies = ["alpha 1.0.0", "beta 2.1.0"]
+
+[[package]]
+name = "uv-bench"
+version = "0.13.13"
+dependencies = ["bench-only 0.1.0"]
+
+[[package]]
+name = "alpha"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "{perm_sha}"
+
+[[package]]
+name = "beta"
+version = "2.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "{recip_sha}"
+
+[[package]]
+name = "bench-only"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "{bench_sha}"
+""",
+                encoding="utf-8",
+            )
+
+            exc_text = base / "MPL-2.0.txt"
+            exc_text.write_text("Mozilla Public License 2.0\n", encoding="utf-8")
+            exc_file = base / "exceptions.txt"
+            exc_file.write_text(f"beta==2.1.0 {exc_text}\n", encoding="utf-8")
+
+            out_dir = base / "out_lic"
+            src_dir = base / "out_src"
+            # Pre-seed a stale file in reciprocal_src_dir to prove clean replacement.
+            src_dir.mkdir(parents=True)
+            (src_dir / "stale-0.0.1.crate").write_bytes(b"stale")
+
+            rc = cargo_notices.main(
+                [
+                    "save",
+                    str(lock),
+                    str(out_dir),
+                    "--root-package",
+                    "uv",
+                    "--exceptions",
+                    str(exc_file),
+                    "--strict",
+                    "--reciprocal-src-dir",
+                    str(src_dir),
+                    "--crate-url-template",
+                    url_template,
+                ]
+            )
+            self.assertEqual(rc, 0)
+            self.assertTrue((out_dir / "third_party" / "alpha-1.0.0" / "CUSTOM-LIC").is_file())
+            self.assertTrue((out_dir / "third_party" / "alpha-1.0.0" / "NOTICE").is_file())
+            self.assertTrue((out_dir / "third_party" / "beta-2.1.0" / "AUTHORS").is_file())
+            self.assertTrue((out_dir / "third_party" / "beta-2.1.0" / "MPL-2.0.txt").is_file())
+            self.assertFalse((out_dir / "third_party" / "bench-only-0.1.0").exists())
+            self.assertFalse((src_dir / "stale-0.0.1.crate").exists())
+            self.assertTrue((src_dir / "beta-2.1.0.crate").is_file())
+            self.assertEqual(hashlib.sha256((src_dir / "beta-2.1.0.crate").read_bytes()).hexdigest(), recip_sha)
+            self.assertIn("beta 2.1.0", (src_dir / "README").read_text(encoding="utf-8"))
+
+            # --strict without --exceptions must fail cleanly via CLI.
+            self.assertEqual(
+                cargo_notices.main(
+                    ["save", str(lock), str(base / "out_strict_err"), "--strict", "--crate-url-template", url_template]
+                ),
+                1,
+            )
+
+            # Omitting --reciprocal-src-dir must fail without writing partial output.
+            out_no_src = base / "out_no_src"
+            with self.assertRaises(cargo_notices.NoticesError):
+                cargo_notices.save_notices(
+                    lock,
+                    out_no_src,
+                    root_package="uv",
+                    exceptions_path=exc_file,
+                    strict=True,
+                    reciprocal_src_dir=None,
+                    url_template=url_template,
+                )
+            self.assertFalse(out_no_src.exists())
+
+            # Including bench-only (no root_package filter) must fail on GPL-3.0-only.
+            with self.assertRaises(cargo_notices.NoticesError):
+                cargo_notices.save_notices(
+                    lock,
+                    base / "out_all",
+                    root_package=None,
+                    exceptions_path=exc_file,
+                    strict=False,
+                    reciprocal_src_dir=base / "src_all",
+                    url_template=url_template,
+                )
+
+            # Stale exception version for an installed crate must fail without writing output.
+            stale_exc = base / "stale.txt"
+            stale_exc.write_text(f"beta==2.1.0 {exc_text}\nalpha==0.9.0 {exc_text}\n", encoding="utf-8")
+            out_stale = base / "out_stale"
+            with self.assertRaises(cargo_notices.NoticesError):
+                cargo_notices.save_notices(
+                    lock,
+                    out_stale,
+                    root_package="uv",
+                    exceptions_path=stale_exc,
+                    strict=False,
+                    reciprocal_src_dir=base / "src_stale",
+                    url_template=url_template,
+                )
+            self.assertFalse(out_stale.exists())
+
+            # Basename collision between crate notice (AUTHORS) and exception file fails.
+            authors_exc_file = base / "AUTHORS"
+            authors_exc_file.write_text("collision\n", encoding="utf-8")
+            coll_exc = base / "collision.txt"
+            coll_exc.write_text(f"beta==2.1.0 {authors_exc_file}\n", encoding="utf-8")
+            with self.assertRaisesRegex(cargo_notices.NoticesError, "filename collision"):
+                cargo_notices.save_notices(
+                    lock,
+                    base / "out_coll",
+                    root_package="uv",
+                    exceptions_path=coll_exc,
+                    strict=True,
+                    reciprocal_src_dir=base / "src_coll",
+                    url_template=url_template,
+                )
+
+            # Tampering with checksum must fail verification.
+            bad_lock = base / "Cargo.bad.lock"
+            bad_lock.write_text(lock.read_text(encoding="utf-8").replace(perm_sha, "0" * 64), encoding="utf-8")
+            with self.assertRaises(cargo_notices.NoticesError):
+                cargo_notices.save_notices(
+                    bad_lock,
+                    base / "out_bad",
+                    root_package="uv",
+                    exceptions_path=exc_file,
+                    strict=True,
+                    reciprocal_src_dir=base / "src_bad",
+                    url_template=url_template,
+                )
+
+            # Redundant exception for a crate carrying its own license must fail.
+            redundant_exc = base / "redundant.txt"
+            redundant_exc.write_text(f"beta==2.1.0 {exc_text}\nalpha==1.0.0 {exc_text}\n", encoding="utf-8")
+            with self.assertRaises(cargo_notices.NoticesError):
+                cargo_notices.save_notices(
+                    lock,
+                    base / "out_red",
+                    root_package="uv",
+                    exceptions_path=redundant_exc,
+                    strict=True,
+                    reciprocal_src_dir=base / "src_red",
+                    url_template=url_template,
+                )
+
+            # Unused exception under --strict must fail.
+            unused_exc = base / "unused.txt"
+            unused_exc.write_text(f"beta==2.1.0 {exc_text}\nghost==9.9.9 {exc_text}\n", encoding="utf-8")
+            with self.assertRaises(cargo_notices.NoticesError):
+                cargo_notices.save_notices(
+                    lock,
+                    base / "out_unused",
+                    root_package="uv",
+                    exceptions_path=unused_exc,
+                    strict=True,
+                    reciprocal_src_dir=base / "src_unused",
+                    url_template=url_template,
+                )
+
+    def test_rejects_git_source_missing_checksum_traversal_and_whitespace_license(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            mirror = base / "crates"
+            url_template = f"file://{mirror}/{{name}}/{{name}}-{{version}}.crate"
+
+            # Non-registry git source rejected.
+            git_lock = base / "git.lock"
+            git_lock.write_text(
+                '[[package]]\nname = "g"\nversion = "0.1.0"\nsource = "git+https://example.com/g.git"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(cargo_notices.NoticesError, "non-registry"):
+                cargo_notices.load_reachable_crates(git_lock, None)
+
+            # Missing checksum rejected.
+            nocheck_lock = base / "nocheck.lock"
+            nocheck_lock.write_text(
+                '[[package]]\nname = "n"\nversion = "0.1.0"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(cargo_notices.NoticesError, "no checksum"):
+                cargo_notices.load_reachable_crates(nocheck_lock, None)
+
+            # Whitespace-only LICENSE and path-traversal member are ignored (so crate fails missing license).
+            _, ws_sha = make_crate(
+                mirror,
+                "blank",
+                "0.1.0",
+                {
+                    "Cargo.toml": b'[package]\nname = "blank"\nversion = "0.1.0"\nlicense = "MIT"\n',
+                    "LICENSE": b"   \n\t\n",
+                },
+                raw_members={"blank-0.1.0/../LICENSE": b"MIT traversal\n"},
+            )
+            ws_lock = base / "ws.lock"
+            ws_lock.write_text(
+                f'[[package]]\nname = "blank"\nversion = "0.1.0"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "{ws_sha}"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(cargo_notices.NoticesError, "no license text file"):
+                cargo_notices.save_notices(
+                    ws_lock,
+                    base / "out_ws",
+                    root_package=None,
+                    exceptions_path=None,
+                    strict=False,
+                    reciprocal_src_dir=None,
+                    url_template=url_template,
+                )
+
+    def test_committed_cargo_exceptions_file_loads_cleanly(self):
+        exc_path = LICENSES_DIR / "cargo-notice-exceptions.txt"
+        loaded = cargo_notices.load_exceptions(exc_path)
+        self.assertGreaterEqual(len(loaded), 15)
+        self.assertIn(("priority-queue", "2.7.0"), loaded)
+        self.assertIn(("tracing-durations-export", "0.3.5"), loaded)
+        # Ensure tracing-durations-export points at Cargo.toml (which states its license).
+        tde_files = loaded[("tracing-durations-export", "0.3.5")]
+        self.assertEqual([p.name for p in tde_files], ["Cargo.toml"])
+        self.assertIn("MIT OR Apache-2.0", tde_files[0].read_text(encoding="utf-8"))
+
+    def test_each_vendored_cargo_exception_text_matches_its_sha256_comment(self):
+        exc_path = LICENSES_DIR / "cargo-notice-exceptions.txt"
+        sha_re = re.compile(r"^#\s*sha256\s+([0-9a-f]{64})\s*$")
+        stanzas: list[tuple[list[str], list[str]]] = []
+        comments: list[str] = []
+        entries: list[str] = []
+        for raw in exc_path.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line:
+                if entries:
+                    stanzas.append((comments, entries))
+                    comments, entries = [], []
+                else:
+                    comments = []
+                continue
+            if line.startswith("#"):
+                comments.append(line)
+            else:
+                entries.append(line)
+        if entries:
+            stanzas.append((comments, entries))
+
+        self.assertTrue(stanzas)
+        for stanza_comments, stanza_entries in stanzas:
+            unique_rel_paths: list[str] = []
+            for entry in stanza_entries:
+                rel = entry.split(None, 1)[1]
+                if rel not in unique_rel_paths:
+                    unique_rel_paths.append(rel)
+            digests = [m.group(1) for c in stanza_comments if (m := sha_re.match(c))]
+            urls = [c for c in stanza_comments if "https://" in c]
+            with self.subTest(files=unique_rel_paths):
+                self.assertEqual(len(urls), len(unique_rel_paths), "each vendored text needs an upstream source URL")
+                actual_digests = [hashlib.sha256((LICENSES_DIR / rel).read_bytes()).hexdigest() for rel in unique_rel_paths]
+                self.assertEqual(digests, actual_digests, "vendored text bytes must match pinned # sha256 comments")
+
+
+if __name__ == "__main__":
+    unittest.main()

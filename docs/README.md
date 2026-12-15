@@ -175,7 +175,7 @@ CI enforcement: `make docs-check` runs the same checks as
   from a code or configuration file (Python, Go, shell, Dockerfiles, YAML,
   Terraform, TypeScript) must resolve too. The
   same script holds the **reachability rule**: every tracked `.md`/`.mdx`
-  outside a root-level dot-directory, the skill overlays' `append.md` fragments aside, must be reachable from where a reader
+  outside a root-level dot-directory, aside from the skill overlays' `append.md` fragments and the verbatim upstream license/notice texts under `hack/licenses/envoy/` and `hack/licenses/texts/`, must be reachable from where a reader
   starts. The starting points are files at the repository root, any
   `README.md` (its directory reaches it), the tooling under the root
   dot-directories, the site pages Starlight's sidebar lists (read from

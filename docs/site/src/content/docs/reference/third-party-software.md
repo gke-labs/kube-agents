@@ -21,7 +21,7 @@ The row for `platform-agent` describes an image built on the Hermes agent base i
 
 In `platform-agent`, Node.js is not from Debian and not from the Hermes image. It is the release binary from nodejs.org at `/usr/local/bin/node` and is not in the package list. Its license text is at `/usr/share/licenses/node/LICENSE`. `uv` is the release binary of its project at `/usr/local/bin/uv`.
 
-`credential-proxy` also has software from outside Debian. `google-cloud-cli` and `google-cloud-cli-gke-gcloud-auth-plugin` come from the Google Cloud package repository (packages.cloud.google.com), and `gh` comes from its project's releases as a package; these three appear in its package list with their own maintainers. The `gh` package has no `copyright` file: the license of `gh` is at `/usr/share/licenses/gh/LICENSE`. `kubectl` is the release binary from dl.k8s.io at `/usr/local/bin/kubectl` and is not in the package list. Its Python packages are in `/usr/local/lib/python3.<minor>/site-packages`, where `<minor>` is the minor version of the Python in the image. Envoy is a file copied from the `envoyproxy/envoy` image to `/usr/local/bin/envoy`.
+`credential-proxy` also has software from outside Debian. `google-cloud-cli` and `google-cloud-cli-gke-gcloud-auth-plugin` come from the Google Cloud package repository (packages.cloud.google.com), and `gh` comes from its project's releases as a package; these three appear in its package list with their own maintainers. The `gh` package has no `copyright` file: its license and transitive Go module notices are under `/usr/share/licenses/gh/`, and the source archive of its MPL-2.0 Go module dependency is under `/usr/share/src/gh/`. `kubectl` is the release binary from dl.k8s.io at `/usr/local/bin/kubectl` and is not in the package list. Its Python packages are in `/usr/local/lib/python3.<minor>/site-packages`, where `<minor>` is the minor version of the Python in the image. Envoy is a file copied from the `envoyproxy/envoy` image to `/usr/local/bin/envoy`.
 
 `agent-sandbox` also has tools from outside Debian. `kubectl` is the release binary from dl.k8s.io. The image build compiles `yq`, `helm`, `leeway` and `tofu` from the source of their releases. They are not in the package list.
 
@@ -29,7 +29,7 @@ In `platform-agent`, Node.js is not from Debian and not from the Hermes image. I
 
 ## Software from outside the package manager
 
-Some images install software that is not a Debian package. The image build puts the license and notice files of that software into the image. The table gives the path for each. Root owns each file under `/usr/share/licenses`, and any user can read it.
+Some images install software that is not a Debian package. The image build puts the license and notice files of that software into the image. The table gives the path for each. Root owns each file under `/usr/share/licenses` and `/usr/share/src`, and any user can read it.
 
 | Software                                             | Images                                                                | License and notice files in the image                                                         |
 | ---------------------------------------------------- | --------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
@@ -37,7 +37,7 @@ Some images install software that is not a Debian package. The image build puts 
 | Python, from the `python` base image                 | `replay-proxy`, `agent-sandbox`, `credential-proxy`                   | `/usr/local/lib/python3.<minor>/LICENSE.txt`                                                  |
 | `kubectl`                                            | `a2a-worker`, `agent-sandbox`, `credential-proxy`                     | `/usr/share/licenses/kubectl/`                                                                |
 | `helm`, `yq`, `leeway`, `tofu` (OpenTofu)            | `agent-sandbox`                                                       | `/usr/share/licenses/<tool>/LICENSE`                                                          |
-| `gh`                                                 | `credential-proxy`                                                    | `/usr/share/licenses/gh/LICENSE`                                                              |
+| `gh`                                                 | `credential-proxy`                                                    | `/usr/share/licenses/gh/`                                                                     |
 | Envoy                                                | `credential-proxy`                                                    | `/usr/share/licenses/envoy/`                                                                  |
 | Node.js                                              | `platform-agent`                                                      | `/usr/share/licenses/node/LICENSE`                                                            |
 | `uv`                                                 | `platform-agent`                                                      | `/usr/share/licenses/uv/`                                                                     |
@@ -51,7 +51,13 @@ Each directory under `python-packages` holds the files that the installed distri
 
 In `platform-agent`, the Python packages are the packages of the Hermes agent's environment, and the Python interpreter is a Debian package. The npm packages are the packages that `mcp-remote` loads, and the packages that its build includes in its own files.
 
-The `kubectl` directory holds the `LICENSES` tree of the Kubernetes release: the license of Kubernetes, and under `vendor/` and `third_party/` the license of each module that Kubernetes includes. For `helm`, `yq`, `leeway`, `tofu`, `gh`, `uv` and Envoy, the image has the license of the project itself, and for Envoy its `NOTICE` file too. The `uv` directory has the two license files of the project: `LICENSE-APACHE` and `LICENSE-MIT`. Those projects do not publish the license files of the modules and libraries that their binaries include. The same applies to a Python package that includes compiled libraries: the image has the files that the package carries.
+The `kubectl` directory holds the `LICENSES` tree of the Kubernetes release: the license of Kubernetes, and under `vendor/` and `third_party/` the license of each module that Kubernetes includes. For `gh`, `/usr/share/licenses/gh/` holds `LICENSE`, a `README`, and `third_party/` with the license and notice files of every Go module linked into `gh` plus Go itself; `/usr/share/src/gh/` bundles the verified module source archives for its MPL-2.0 dependencies (listed in `/usr/share/src/gh/README`).
+
+For Envoy, `/usr/share/licenses/envoy/` holds `LICENSE`, `NOTICE`, a `README`, and `third_party/` with the license and notice files of the runtime C++ libraries linked into the Envoy release binary.
+
+For `uv`, `/usr/share/licenses/uv/` holds `LICENSE-APACHE`, `LICENSE-MIT`, a `README`, and `third_party/` with the license and notice files of every external crates.io crate resolved for `uv`. Where a published `.crate` archive omits its license text, the directory holds the upstream license file, README, or `Cargo.toml` manifest pinned in the build. `/usr/share/src/uv/` bundles the verified `.crate` source archives of `uv`'s MPL-2.0 crate dependencies.
+
+For `helm`, `yq`, `leeway` and `tofu`, the image has the license of the project itself. The same applies to a Python package that includes compiled libraries: the image has the files that the package carries.
 
 The Hermes agent files in `platform-agent` include JavaScript that the Hermes build made: the dashboard (`/opt/hermes/hermes_cli/web_dist`) and the terminal interface (`/opt/hermes/ui-tui/dist`). Each includes npm packages. The Hermes build does not record which packages, so the image has no license files for them.
 
@@ -64,11 +70,11 @@ The Google Cloud CLI packages in `credential-proxy` are Debian packages from Goo
 ## Where the source code is
 
 - **Debian packages:** the current version of each package's source is at <https://sources.debian.org>. Versions it no longer carries, as an older image may contain, are in the snapshot archive at <https://snapshot.debian.org>. Use the package names and versions from the image's package list above.
-- **Packages from outside Debian** (in `credential-proxy`): the Google Cloud CLI packages are published by Google (<https://cloud.google.com/sdk>), `kubectl`'s source is at <https://github.com/kubernetes/kubernetes>, `gh`'s at <https://github.com/cli/cli>, and Envoy's at <https://github.com/envoyproxy/envoy>.
+- **Packages from outside Debian** (in `credential-proxy`): the Google Cloud CLI packages are published by Google (<https://cloud.google.com/sdk>), `kubectl`'s source is at <https://github.com/kubernetes/kubernetes>, `gh`'s at <https://github.com/cli/cli> (with its MPL-2.0 Go module source archive also bundled under `/usr/share/src/gh/`), and Envoy's at <https://github.com/envoyproxy/envoy>.
 - **Tools in `agent-sandbox`:** `kubectl`'s source is at <https://github.com/kubernetes/kubernetes>, `helm`'s at <https://github.com/helm/helm>, `yq`'s at <https://github.com/mikefarah/yq>, `leeway`'s at <https://github.com/go-steer/leeway>, and OpenTofu's at <https://github.com/opentofu/opentofu>. Each is at the tag of the version that the tool prints. `a2a-worker` has the same `kubectl`.
 - **Python and npm packages:** the source of each Python package is on PyPI (<https://pypi.org>), or in the repository that its PyPI page names. The source of each npm package is in the npm registry (<https://www.npmjs.com>). Use the name and the version of the package's directory under `/usr/share/licenses/python-packages/` or `/usr/share/licenses/npm-packages/`.
 - **Node.js** (in `platform-agent`): the source of each release is at <https://github.com/nodejs/node>, under the tag of the version that `node --version` prints.
-- **`uv`** (in `platform-agent`): the source of each release is at <https://github.com/astral-sh/uv>, under the tag of the version that `uv --version` prints.
+- **`uv`** (in `platform-agent`): the source of each release is at <https://github.com/astral-sh/uv>, under the tag of the version that `uv --version` prints. The verified `.crate` source archives of its MPL-2.0 crate dependencies are also bundled inside the image under `/usr/share/src/uv/`.
 - **distroless:** the base image's build definitions are at <https://github.com/GoogleContainerTools/distroless>. Its few packages are Debian packages, with source in the Debian archives above.
 - **kube-agents itself:** the source of every image's own code is this repository, <https://github.com/gke-labs/kube-agents>, at the commit an image is tagged with.
 

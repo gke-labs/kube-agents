@@ -1,0 +1,607 @@
+{
+  "dependencies": {
+    "abseil_cpp": {
+      "files": {
+        "third_party/abseil_cpp/AUTHORS": "1fd39030c119b4c97014f59e0ad0ed65f23475bbdf55a52740f31eb82b34b4ee",
+        "third_party/abseil_cpp/LICENSE": "c79a7fea0e3cac04cd43f20e7b648e5a0ff8fa5344e644b0ee09ca1162b62747"
+      },
+      "license": "Apache-2.0",
+      "tarball_sha256": "4314e2a7cbac89cac25a2f2322870f343d81579756ceff7f431803c2c9090195",
+      "version": "20260107.1"
+    },
+    "boost": {
+      "files": {
+        "third_party/boost/LICENSE_1_0.txt": "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566"
+      },
+      "license": "Boost",
+      "tarball_sha256": "9de758db755e8330a01d995b0a24d09798048400ac25c03fc5ea9be364b13c93",
+      "version": "1.89.0"
+    },
+    "boringssl": {
+      "files": {
+        "third_party/boringssl/AUTHORS": "6e5283f25977ae2fbbf5fd8a840b7184b2b48915279c10bf01107263d3f26936",
+        "third_party/boringssl/LICENSE": "827c8d8fc207c2392794eef9e00fe246f9f61fdcc132556c275be3dd8c3cd97f"
+      },
+      "license": "Mixed",
+      "tarball_sha256": "04da9ba0664e0a7f028e961c38d604f2cc6dac852a84ca0e51dc1fa051d4c8fe",
+      "version": "0.20260929.0"
+    },
+    "brotli": {
+      "files": {
+        "third_party/brotli/LICENSE": "3d180008e36922a4e8daec11c34c7af264fed5962d07924aea928c38e8663c94"
+      },
+      "license": "MIT",
+      "tarball_sha256": "aae3527bd1eeb596d1dbc994e3eb45b4df6d1c59666438400f09073b761fe913",
+      "version": "42a2ed4355bc6287da6bb6319f090b499cba4550"
+    },
+    "c_ares": {
+      "files": {
+        "third_party/c_ares/AUTHORS": "10274d04e1aa59b340e84dbef26550bfc9827fc70908f78bfa755e1a8729939b",
+        "third_party/c_ares/LICENSE.md": "460f5e768fda3752ca2169a95df062578a10fb126bfd65f3b9b1a1bed2f84807"
+      },
+      "license": "c-ares",
+      "tarball_sha256": "912dd7cc3b3e8a79c52fd7fb9c0f4ecf0aaa73e45efda880266a2d6e26b84ef5",
+      "version": "1.34.6"
+    },
+    "cel_cpp": {
+      "files": {
+        "third_party/cel_cpp/LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      },
+      "license": "Apache-2.0",
+      "tarball_sha256": "0a4f9a1c0bcc83629eb30d1c278883d32dec0f701efcdabd7bebf33fef8dab71",
+      "version": "0.14.0"
+    },
+    "cel_spec": {
+      "files": {
+        "third_party/cel_spec/LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      },
+      "license": "Apache-2.0",
+      "tarball_sha256": "13583c5a312861648449845b709722676a3c9b43396b6b8e9cbe4538feb74ad2",
+      "version": "0.25.1"
+    },
+    "colm": {
+      "files": {
+        "third_party/colm/COPYING": "6cf2d5d26d52772ded8a5f0813f49f83dfa76006c5f398713be3854fe7bc4c7e"
+      },
+      "license": "MIT",
+      "tarball_sha256": "f11e62f0e7fd8b26f75a9034af43fd4622a0829b29a7cfb70c0742959bd9cfec",
+      "version": "2d8ba76ddaf6634f285d0a81ee42d5ee77d084cf"
+    },
+    "com_envoyproxy_protoc_gen_validate": {
+      "files": {
+        "third_party/com_envoyproxy_protoc_gen_validate/LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      },
+      "license": "Apache-2.0",
+      "tarball_sha256": "20da84f8efe8f53c10cbde79d2cdd1e63365b0ae1ad9de22af56aa1a49d59330",
+      "version": "1.3.3"
+    },
+    "com_github_grpc_grpc": {
+      "files": {
+        "third_party/com_github_grpc_grpc/AUTHORS": "4e895e83e48ed74dae412f03fcf20dd5183960f40be10f2c064f088ebca22ddb",
+        "third_party/com_github_grpc_grpc/LICENSE": "58c86a3f2b5cca0ebdf9ed3e7f4e6dc38e3b38796d8c3dc92064c62a4e39d0dd",
+        "third_party/com_github_grpc_grpc/NOTICE.txt": "693ff28ec216d5112ac1bbfe64ef539005867d1c7bd427b57d579683293b947f"
+      },
+      "license": "Apache-2.0",
+      "tarball_sha256": "48ae0d05f87206112d9e9144a923191ee1e482141a70686ec58dc86d0b40fddc",
+      "version": "1.81.1"
+    },
+    "com_google_googleapis": {
+      "files": {
+        "third_party/com_google_googleapis/LICENSE": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+      },
+      "license": "Apache-2.0",
+      "tarball_sha256": "97fc354dddfd3ea03e7bf2ad74129291ed6fad7ff39d3bd8daec738a3672eb8a",
+      "version": "fd52b5754b2b268bc3a22a10f29844f206abb327"
+    },
+    "com_google_protobuf": {
+      "files": {
+        "third_party/com_google_protobuf/LICENSE": "6e5e117324afd944dcf67f36cf329843bc1a92229a8cd9bb573d7a83130fea7d"
+      },
+      "license": "Protocol Buffers",
+      "tarball_sha256": "f0b6838e7522a8da96126d487068c959bc624926368f3024ac8fd03abd0a1ac4",
+      "version": "35.1"
+    },
+    "cpp2sky": {
+      "files": {
+        "third_party/cpp2sky/LICENSE": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+      },
+      "license": "Apache-2.0",
+      "tarball_sha256": "d7e52f517de5a1dc7d927dd63a2e5aa5cf8c2dcfd8fcf6b64e179978daf1c3ed",
+      "version": "0.6.0"
+    },
+    "dd_trace_cpp": {
+      "files": {
+        "third_party/dd_trace_cpp/LICENSE-3rdparty.csv": "ef473c143cd46cd1165efb413f916d0ba865b469d5b9ae3ec778d818b0cb4c80",
+        "third_party/dd_trace_cpp/LICENSE.md": "7dc0b59325e0a735cbdd089dc802c7e68e3796b36468c72e4b640ac0c0f0557c",
+        "third_party/dd_trace_cpp/NOTICE": "c84bf595ba244d6f49daee86ea03510dc69c1b2fc410089a1f4a155209d25162"
+      },
+      "license": "Apache-2.0",
+      "tarball_sha256": "8152fb69e61518a5b55ecb96edcbb19585f8950b6f070ac98ebd0b6dd6177492",
+      "version": "2.1.0"
+    },
+    "dev_cel": {
+      "files": {
+        "third_party/dev_cel/LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      },
+      "license": "Apache-2.0",
+      "tarball_sha256": "13583c5a312861648449845b709722676a3c9b43396b6b8e9cbe4538feb74ad2",
+      "version": "0.25.1"
+    },
+    "dragonbox": {
+      "files": {
+        "third_party/dragonbox/LICENSE-Apache2-LLVM": "9e45e856bedccee9f67254082ca11851d954de2fed7448c4bed19ad9aab99a91",
+        "third_party/dragonbox/LICENSE-Boost": "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566"
+      },
+      "license": "Apache-2.0 WITH LLVM-exception OR BSL-1.0",
+      "tarball_sha256": "2f10448d665355b41f599e869ac78803f82f13b070ce7ef5ae7b5cceb8a178f3",
+      "version": "6c7c925b571d54486b9ffae8d9d18a822801cbda"
+    },
+    "fast_float": {
+      "files": {
+        "third_party/fast_float/AUTHORS": "ed249424bce4e318fa190dd6d8becf60cfc37287132ad3f89e16e0f28d878dcf",
+        "third_party/fast_float/LICENSE-APACHE": "097a889aa954d04e088b790b10a4014d6189561d0a6013935a73ce3d4ddaaf06",
+        "third_party/fast_float/LICENSE-BOOST": "8d8291caf1cee26d23acf3eb67c9f9a2d58f1c681b16a4fbe8cbfb9e3c0b5a9b",
+        "third_party/fast_float/LICENSE-MIT": "e562f3f974ced7e69dd1db77b820b36bcf8f30377f1aa105723fba449c53c4e6"
+      },
+      "license": "Apache-2.0 OR MIT OR BSL-1.0",
+      "tarball_sha256": "d2a08e722f461fe699ba61392cd29e6b23be013d0f56e50c7786d0954bffcb17",
+      "version": "7.0.0"
+    },
+    "flatbuffers": {
+      "files": {
+        "third_party/flatbuffers/LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      },
+      "license": "Apache-2.0",
+      "tarball_sha256": "f81c3162b1046fe8b84b9a0dbdd383e24fdbcf88583b9cb6028f90d04d90696a",
+      "version": "25.12.19"
+    },
+    "fmt": {
+      "files": {
+        "third_party/fmt/LICENSE": "07580f2a3b35709ce703d523f447b242f6dfec7582a8c0df102c7fa2849375f8"
+      },
+      "license": "fmt",
+      "tarball_sha256": "695fd197fa5aff8fc67b5f2bbc110490a875cdf7a41686ac8512fb480fa8ada7",
+      "version": "12.1.0"
+    },
+    "fp16": {
+      "files": {
+        "third_party/fp16/LICENSE": "17e4f539024be2749ee729d1e2f01d24cef12ece8c9bf18e91a4349be29c80bf"
+      },
+      "license": "MIT",
+      "tarball_sha256": "e2da4f41bae8869f8dee56f4c104e699e7de3a483b5e451fda8e76fbcc66c59a",
+      "version": "3d2de1816307bac63c16a297e8c4dc501b4076df"
+    },
+    "googleurl": {
+      "files": {
+        "third_party/googleurl/AUTHORS": "bc2d3e173074fe28c0884f415bf0bfcca717c2b59e321dce8e46cbb96255a2ef",
+        "third_party/googleurl/LICENSE": "368cca1106be99d39ecd32a38d8305585d802a475effb66380b91ffc9bcf709b"
+      },
+      "license": "BSD-3-Clause",
+      "tarball_sha256": "4ffa45a827646692e7b26e2a8c0dcbc1b1763a26def2fbbd82362970962a2fcf",
+      "version": "dd4080fec0b443296c0ed0036e1e776df8813aa7"
+    },
+    "gperftools": {
+      "files": {
+        "third_party/gperftools/AUTHORS": "04abf9869a0f42db6ee88fb89643b25f0dcedbbcdebd3c3aa2e4839a3a0945bc",
+        "third_party/gperftools/COPYING": "81ebf38708899097aacaac9723679b3ffa17640c14cd3193c46b75197de18b2c"
+      },
+      "license": "BSD-3-Clause",
+      "tarball_sha256": "d18d919175f9e4d740ace6b52f0f4f91284160c454e91b36ffd6456282a02206",
+      "version": "2.18.1"
+    },
+    "grpc_httpjson_transcoding": {
+      "files": {
+        "third_party/grpc_httpjson_transcoding/LICENSE": "9e8a88e412ca5066d9153138133c99c6c0af74d3dc60c85de9fe8ed900b2bb0c"
+      },
+      "license": "Apache-2.0",
+      "tarball_sha256": "45dc1a630f518df21b4e044e32b27c7b02ae77ef401b48a20e5ffde0f070113f",
+      "version": "a6e226f9a2e656a973df3ad48f0ee5efacce1a28"
+    },
+    "hessian2_codec": {
+      "files": {
+        "third_party/hessian2_codec/LICENSE": "43070e2d4e532684de521b885f385d0841030efa2b1a20bafb76133a5e1379c1",
+        "third_party/hessian2_codec/NOTICE": "88aa66b28df0d7f1c81d8eb77c611c8b4d7b0afbd7486e3b7e6f194fc50da7bb"
+      },
+      "license": "Apache-2.0",
+      "tarball_sha256": "bb4c4af6a7e3031160bf38dfa957b0ee950e2d8de47d4ba14c7a658c3a2c74d1",
+      "version": "6f5a64770f0374a761eece13c8863b80dc5adcd8"
+    },
+    "highway": {
+      "files": {
+        "third_party/highway/LICENSE": "43070e2d4e532684de521b885f385d0841030efa2b1a20bafb76133a5e1379c1",
+        "third_party/highway/LICENSE-BSD3": "d25e82e26acd42ca3ccc9993622631163425b869b9e16284226d534cff6470f2"
+      },
+      "license": "Apache-2.0 OR BSD-3-Clause",
+      "tarball_sha256": "7e0be78b8318e8bdbf6fa545d2ecb4c90f947df03f7aadc42c1967f019e63343",
+      "version": "1.2.0"
+    },
+    "hyperscan": {
+      "files": {
+        "third_party/hyperscan/COPYING": "cad07d35860e91606cf704740b2de0c12a3007f74178aec8d35bccf3474ac0b9",
+        "third_party/hyperscan/LICENSE": "2977f329afc50e6586657059ee25ab38bb1dd6eee1837ccc2f31a3660436ac70"
+      },
+      "license": "BSD-3-Clause",
+      "tarball_sha256": "32b0f24b3113bbc46b6bfaa05cf7cf45840b6b59333d078cc1f624e4c40b2b99",
+      "version": "5.4.2"
+    },
+    "icu": {
+      "files": {
+        "third_party/icu/LICENSE": "93679f4389d53b6835d89843f251844fb9bc455b35bab036d3c8e7abe497a47a"
+      },
+      "license": "ICU",
+      "tarball_sha256": "af38c3d4904e47e1bc2dd7587922ee2aec312fefa677804582e3fecca3edb272",
+      "version": "78.2"
+    },
+    "ipp_crypto": {
+      "files": {
+        "third_party/ipp_crypto/LICENSE": "30452bdf81f0c9aa4d9d797b3946c79d220b69478e4655966eb2b519e3e0b32c"
+      },
+      "license": "Apache-2.0",
+      "tarball_sha256": "a1d87cb3b90fe4718609e4e9dd8343fd4531bb815e69bad901ac6b46f98b3b53",
+      "version": "1.3.0"
+    },
+    "jemalloc": {
+      "files": {
+        "third_party/jemalloc/COPYING": "94aa2caa98c25d942f58b956c71dba6a99ff98fc3a31cbc669fe2a4cd0268b53"
+      },
+      "license": "BSD-2-Clause",
+      "tarball_sha256": "2db82d1e7119df3e71b7640219b6dfe84789bc0537983c3b7ac4f7189aecfeaa",
+      "version": "5.3.0"
+    },
+    "libcircllhist": {
+      "files": {
+        "third_party/libcircllhist/LICENSE": "8b8abeb3ee2503375148b6fff895c6e244d86accce226dbe174b45a604872d9c"
+      },
+      "license": "Apache-2.0",
+      "tarball_sha256": "6dfbd649fde380f7a2256def43b9c6374c6d6fe768178b09e39eedf874b139f4",
+      "version": "0.3.2"
+    },
+    "libevent": {
+      "files": {
+        "third_party/libevent/LICENSE": "75092d5ecfeefefacc0f345b6f0172234ca580c279c537de7229597cfbfd71e7"
+      },
+      "license": "BSD-3-Clause",
+      "tarball_sha256": "4c80e5fe044ce5f8055b20a2f141ee32ec2614000f3e95d2aa81611a4c8f5213",
+      "version": "62c152d9a7cd264b993dad730c4163c6ede2e0a3"
+    },
+    "libmaxminddb": {
+      "files": {
+        "third_party/libmaxminddb/LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+        "third_party/libmaxminddb/NOTICE": "b02b9fd5de5e187a48511e0da3935f209c1731b60efd3ac0db6b92713fece669"
+      },
+      "license": "Apache-2.0",
+      "tarball_sha256": "a66502ea76eadbe17f2cd6fd708946777253972d2ae8157dee1b23a2fb528171",
+      "version": "1.13.3"
+    },
+    "libsxg": {
+      "files": {
+        "third_party/libsxg/LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      },
+      "license": "Apache-2.0",
+      "tarball_sha256": "082bf844047a9aeec0d388283d5edc68bd22bcf4d32eb5a566654ae89956ad1f",
+      "version": "beaa3939b76f8644f6833267e9f2462760838f18"
+    },
+    "luajit": {
+      "files": {
+        "third_party/luajit/COPYRIGHT": "5b79fb4754728487cf43d55b213bb68369912484f2dd7ab68380435e994bce39"
+      },
+      "license": "MIT",
+      "tarball_sha256": "ab3f16d82df6946543565cfb0d2810d387d79a3a43e0431695b03466188e2680",
+      "version": "871db2c84ecefd70a850e03a6c340214a81739f0"
+    },
+    "msgpack_cxx": {
+      "files": {
+        "third_party/msgpack_cxx/COPYING": "664550b43996452a5a2c7471bb0ff77185a58c69ccafa60f983dc4c162e1ee22",
+        "third_party/msgpack_cxx/LICENSE_1_0.txt": "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566",
+        "third_party/msgpack_cxx/NOTICE": "10514de451bfef1eee4885ce1da8d0e3fdfe36f58357d9199ed0201cdae0334e"
+      },
+      "license": "Boost",
+      "tarball_sha256": "7504b7af7e7b9002ce529d4f941e1b7fb1fb435768780ce7da4abaac79bb156f",
+      "version": "7.0.0"
+    },
+    "nghttp2": {
+      "files": {
+        "third_party/nghttp2/AUTHORS": "1f77dd42d0e45f3d200b327a70faf86a918ed510ce4cb41f417428315018dc3c",
+        "third_party/nghttp2/COPYING": "6b94f3abc1aabd0c72a7c7d92a77f79dda7c8a0cb3df839a97890b4116a2de2a"
+      },
+      "license": "MIT",
+      "tarball_sha256": "e178687730c207f3a659730096df192b52d3752786c068b8e5ee7aeb8edae05a",
+      "version": "1.66.0"
+    },
+    "nlohmann_json": {
+      "files": {
+        "third_party/nlohmann_json/LICENSE.MIT": "46a65cffd1ea955132d95a8dd921640714a8d6b537d2e4e482d31145ae95b603"
+      },
+      "license": "MIT",
+      "tarball_sha256": "4b92eb0c06d10683f7447ce9406cb97cd4b453be18d7279320f7b2f025c10187",
+      "version": "3.12.0"
+    },
+    "ocp": {
+      "files": {
+        "third_party/ocp/LICENSE": "37d6189a1973d5d81a89f34d6e3939a0c61aa3fb5bef6c1bbb9d00b33aa01658"
+      },
+      "license": "Apache-2.0",
+      "tarball_sha256": "b83b8ea7a937ce7f5d6870421be8f9a5343e8c2de2bd2e269452981d67da1509",
+      "version": "e965ac0ac6db6686169678e2a6c77ede904fa82c"
+    },
+    "opentelemetry_cpp": {
+      "files": {
+        "third_party/opentelemetry_cpp/LICENSE": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+      },
+      "license": "Apache-2.0",
+      "tarball_sha256": "8a878777a18a013e0ee6604629d1b5f29b162354c14489ad1dccd370f14ac372",
+      "version": "1.26.0"
+    },
+    "opentelemetry_proto": {
+      "files": {
+        "third_party/opentelemetry_proto/LICENSE": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+      },
+      "license": "Apache-2.0",
+      "tarball_sha256": "52c85df79badc45da7e6a8735e8090b05a961b0208756187e1492a40db2d1f5f",
+      "version": "1.10.0"
+    },
+    "perfetto": {
+      "fallback_urls": [
+        "https://raw.githubusercontent.com/google/perfetto/v54.0/LICENSE"
+      ],
+      "files": {
+        "third_party/perfetto/LICENSE": "df3384bec476fac3525c723d0c10da9ac9820ef56cbb065ec035d32e9b55bd7a"
+      },
+      "license": "Apache-2.0",
+      "tarball_sha256": "57cd976ca0b5474b1d617d1a97450ad55a208aaaff918265db3513275bf51d34",
+      "version": "54.0"
+    },
+    "prometheus_metrics_model": {
+      "files": {
+        "third_party/prometheus_metrics_model/LICENSE": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+        "third_party/prometheus_metrics_model/NOTICE": "6c79faa15168885fb88a316ae0df18f486deafddefdc16826cdc56dfbd421e24"
+      },
+      "license": "Apache-2.0",
+      "tarball_sha256": "47c5ea7949f68e7f7b344350c59b6bd31eeb921f0eec6c3a566e27cf1951470c",
+      "version": "0.6.2"
+    },
+    "proto_converter": {
+      "files": {
+        "third_party/proto_converter/LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      },
+      "license": "Apache-2.0",
+      "tarball_sha256": "9555d9cf7bd541ea5fdb67d7d6b72ea44da77df3e27b960b4155dc0c6b81d476",
+      "version": "1db76535b86b80aa97489a1edcc7009e18b67ab7"
+    },
+    "proto_field_extraction": {
+      "files": {
+        "third_party/proto_field_extraction/LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      },
+      "license": "Apache-2.0",
+      "tarball_sha256": "cba864db90806515afa553aaa2fb3683df2859a7535e53a32cb9619da9cebc59",
+      "version": "d5d39f0373e9b6691c32c85929838b1006bcb3fb"
+    },
+    "proto_processing": {
+      "files": {
+        "third_party/proto_processing/LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      },
+      "license": "Apache-2.0",
+      "tarball_sha256": "bac7a0d02fd8533cd5ce6d0f39dc324fc0565702d85a9ee3b65b0be8e7cbdd8d",
+      "version": "279353cfab372ac7f268ae529df29c4d546ca18d"
+    },
+    "proxy_wasm_cpp_host": {
+      "files": {
+        "third_party/proxy_wasm_cpp_host/LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      },
+      "license": "Apache-2.0",
+      "tarball_sha256": "34dac5bcebf0b156e435bf8dd9bdac5be60b95f967c420c680578d73af28c604",
+      "version": "f2db56af443571e92a31c0b877106d9ea96e19ef"
+    },
+    "proxy_wasm_cpp_sdk": {
+      "files": {
+        "third_party/proxy_wasm_cpp_sdk/LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      },
+      "license": "Apache-2.0",
+      "tarball_sha256": "b560a1da27a0d3ab374527e9c7dfa4fe6493887299945be2762a0518ce35570e",
+      "version": "e5256b0c5463ea9961965ad5de3e379e00486640"
+    },
+    "quiche": {
+      "files": {
+        "third_party/quiche/LICENSE": "845022e0c1db1abb41a6ba4cd3c4b674ec290f3359d9d3c78ae558d4c0ed9308"
+      },
+      "license": "BSD-3-Clause",
+      "tarball_sha256": "f694414b20cabbc495b61c797e44f276226f9a9da9955fd1c07c7aff9d159f68",
+      "version": "02cb2a7d57669ee66cffaefb5f57a2410b755205"
+    },
+    "ragel": {
+      "files": {
+        "third_party/ragel/COPYING": "6cf2d5d26d52772ded8a5f0813f49f83dfa76006c5f398713be3854fe7bc4c7e"
+      },
+      "license": "MIT",
+      "tarball_sha256": "fa3474d50da9c870b79b51ad43f8d11cdf05268f5ec05a602ecd5b1b5f5febb0",
+      "version": "d4577c924451b331c73c8ed0af04f6efd35ac0b4"
+    },
+    "re2": {
+      "files": {
+        "third_party/re2/LICENSE": "6040cda75d90b1738292a631d89934c411ef7ffd543c4d6a1b7edfc8edf29449"
+      },
+      "license": "BSD-3-Clause",
+      "tarball_sha256": "a835fe55fbdcd8e80f38584ab22d0840662c67f2feb36bd679402da9641dc71e",
+      "version": "2024-07-02"
+    },
+    "simdutf": {
+      "fallback_urls": [
+        "https://raw.githubusercontent.com/simdutf/simdutf/v8.1.0/LICENSE-APACHE",
+        "https://raw.githubusercontent.com/simdutf/simdutf/v8.1.0/LICENSE-MIT"
+      ],
+      "files": {
+        "third_party/simdutf/LICENSE-APACHE": "3d34610fc6b5e1b0bfe4e2f36171c2d62c28ef05cb8d704f5a0073be41a43b3d",
+        "third_party/simdutf/LICENSE-MIT": "fc8dbc04e03ad4efc08a647ffe7f995b811a95bc04c0e85a56d5277c6593fa5f"
+      },
+      "license": "Apache-2.0 OR MIT",
+      "tarball_sha256": "c3565a8567b21d0096d0366654db473597ea6e5408e464198dce0897be71e4d0",
+      "version": "8.1.0"
+    },
+    "skywalking_data_collect_protocol": {
+      "fallback_urls": [
+        "https://raw.githubusercontent.com/apache/skywalking/v10.4.0/LICENSE",
+        "https://raw.githubusercontent.com/apache/skywalking-data-collect-protocol/v10.4.0/README.md"
+      ],
+      "files": {
+        "third_party/skywalking_data_collect_protocol/LICENSE": "65502332e13374ba80fef53501e2f19f2b4119b82ce2ebe1c5cdf21d7d23e021",
+        "third_party/skywalking_data_collect_protocol/README.md": "75569198c474ce03b1d5a6e19013b1f5c2665e300ac35402e6df46caf3ce31e5"
+      },
+      "license": "Apache-2.0",
+      "tarball_sha256": "70e63dd30d9dfdcf0a0ef0976e19c7e21fa1411af13ec31452bd1da37e578e35",
+      "version": "10.4.0"
+    },
+    "spdlog": {
+      "files": {
+        "third_party/spdlog/LICENSE": "d678c20826e1392578508e1c78649a1e3c31bda05ef4388d967dbd654461b140"
+      },
+      "license": "MIT",
+      "tarball_sha256": "d8862955c6d74e5846b3f580b1605d2428b11d97a410d86e2fb13e857cd3a744",
+      "version": "1.17.0"
+    },
+    "sql_parser": {
+      "files": {
+        "third_party/sql_parser/LICENSE": "78d6aae5a0b19bb74746864066ab6829530b0c015b8319f89579d4f6cce6bc76"
+      },
+      "license": "MIT",
+      "tarball_sha256": "96c10c8e950a141a32034f19b19cdeb1da48fe859cf96ae5e19f894f36c62c71",
+      "version": "3b40ba2d106587bdf053a292f7e3bb17e818a57f"
+    },
+    "tcmalloc": {
+      "files": {
+        "third_party/tcmalloc/LICENSE": "aac73b3148f6d1d7111dbca32099f68d26c644c6813ae1e4f05f6579aa2663fe"
+      },
+      "license": "Apache-2.0",
+      "tarball_sha256": "2a6bef88f8cccda4a63a2f4bb09e655b3ee5ea0a2ce68d16e6ea2d5f5c4be9c1",
+      "version": "12f255231938d30493186b0a037feedd70f5a1c1"
+    },
+    "v8": {
+      "files": {
+        "third_party/v8/AUTHORS": "6dbda9fed0db41d067a91b8a85fde9479cd1007c417bbe8271f641ced0927a62",
+        "third_party/v8/LICENSE": "6ab33af8774a0f396ee3aeeb761e3229057682d6f9fa7f572e390c2cb3a6e509",
+        "third_party/v8/LICENSE.fdlibm": "e7115e18444dae09d17f361ddc365fb1d342640fe500796209c63f7c80dfae10",
+        "third_party/v8/LICENSE.strongtalk": "6a585a9f466654abc8fc0829d56b1bc987e3a073d31faa03bba37d33640a23cd",
+        "third_party/v8/LICENSE.v8": "4af93c12062c58058378de2397dc1c92bbff9ddfb1d583a01c84127557ce97ca"
+      },
+      "license": "BSD-3-Clause",
+      "tarball_sha256": "09c3d9f796a671fb9630c7190032f00171ce99effd7c80c7aaeba148a7bcbc1b",
+      "version": "14.6.202.10"
+    },
+    "vectorscan": {
+      "files": {
+        "third_party/vectorscan/COPYING": "127e3f146f9c5b5a5b8b4959015291255a6b8fcc8864315014051e99517d4dbc",
+        "third_party/vectorscan/LICENSE": "ce972331c2b92ecbaec53b92d3a27fb2f0276d0b8005e1baad347691635922a3"
+      },
+      "license": "BSD-3-Clause",
+      "tarball_sha256": "905f76ad1fa9e4ae0eb28232cac98afdb96c479666202c5a4c27871fb30a2711",
+      "version": "5.4.11"
+    },
+    "wamr": {
+      "files": {
+        "third_party/wamr/LICENSE": "0a274df3755e61b169266fba62d842489378bc9a6e9a63fe24f02ee6f5de419f"
+      },
+      "license": "Apache-2.0",
+      "tarball_sha256": "03ad51037f06235577b765ee042a462326d8919300107af4546719c35525b298",
+      "version": "WAMR-2.4.4"
+    },
+    "wasmtime": {
+      "files": {
+        "third_party/wasmtime/LICENSE": "268872b9816f90fd8e85db5a28d33f8150ebb8dd016653fb39ef1f94f2686bc5"
+      },
+      "license": "Apache-2.0",
+      "tarball_sha256": "a95cf57008b87dbe1cdaba220ea58b75bb0b53369e166fe21e729011bd25e9e8",
+      "version": "45.0.2"
+    },
+    "wuffs": {
+      "files": {
+        "third_party/wuffs/LICENSE": "f8ac2c75e7f629a87565c80d61ff9fe5aa15cdea0bda997d52a4dc13fdbd19cb",
+        "third_party/wuffs/LICENSE-APACHE": "0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594",
+        "third_party/wuffs/LICENSE-MIT": "bb811a4b485eac3caeb8bdc58bbafb355fbcb6116010a7ea9179e5c70b0bc878"
+      },
+      "license": "Apache-2.0",
+      "tarball_sha256": "9ca4f5401a76be244362de8b39138f01f2456c444b03584703a9f1db90491ba6",
+      "version": "0.4.0-alpha.9"
+    },
+    "xds": {
+      "files": {
+        "third_party/xds/LICENSE": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+      },
+      "license": "Apache-2.0",
+      "tarball_sha256": "82363065ca2c978398d2307fe960c301a0b6655d55981fac017783bba22771d9",
+      "version": "8bfbf64dc13ee1a570be4fbdcfccbdd8532463f0"
+    },
+    "xxhash": {
+      "files": {
+        "third_party/xxhash/LICENSE": "6ffedbc0f7878612d2b23589f1ff2ab15633e1df7963a5d9fc750ec5500c7e7a"
+      },
+      "license": "BSD-2-Clause",
+      "tarball_sha256": "aae608dfe8213dfd05d909a57718ef82f30722c392344583d3f39050c7f29a80",
+      "version": "0.8.3"
+    },
+    "yaml_cpp": {
+      "files": {
+        "third_party/yaml_cpp/LICENSE": "aa6fcc27be034e41e21dd832f9175bfe694a48491d9e14ff0fa278e19ad14f1b"
+      },
+      "license": "MIT",
+      "tarball_sha256": "25cb043240f828a8c51beb830569634bc7ac603978e0f69d6b63558dadefd49a",
+      "version": "0.9.0"
+    },
+    "zipkin_api": {
+      "files": {
+        "third_party/zipkin_api/LICENSE": "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1"
+      },
+      "license": "Apache-2.0",
+      "tarball_sha256": "6c8ee2014cf0746ba452e5f2c01f038df60e85eb2d910b226f9aa27ddc0e44cf",
+      "version": "1.0.0"
+    },
+    "zlib_ng": {
+      "files": {
+        "third_party/zlib_ng/LICENSE.md": "6c9f0d975b41afaa34d22f55bb8986ce69e5cb7ad327cb2b28820cd425edf5ee"
+      },
+      "license": "zlib",
+      "tarball_sha256": "6a0561b50b8f5f6434a6a9e667a67026f2b2064a1ffa959c6b2dae320161c2a8",
+      "version": "2.3.2"
+    },
+    "zstd": {
+      "files": {
+        "third_party/zstd/LICENSE": "7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8"
+      },
+      "license": "BSD-3-Clause (elected over dual GPL-2.0)",
+      "tarball_sha256": "37d7284556b20954e56e1ca85b80226768902e2edabd3b649e9e72c0c9012ee3",
+      "version": "1.5.7"
+    }
+  },
+  "envoy_version": "v1.39.6",
+  "excluded_non_compiled": {
+    "aws_lc": "Alternate crypto backend; official envoyproxy/envoy release builds with BoringSSL.",
+    "bazel_skylib": "Bazel build ruleset in api/bazel/deps.yaml, not linked into Envoy.",
+    "com_github_chrusty_protoc_gen_jsonschema": "Build-time protoc plugin in api/bazel/deps.yaml, not linked into Envoy.",
+    "confluentinc_librdkafka": "Optional Kafka contrib extension; not enabled in standard Envoy release.",
+    "dlb": "Hardware-specific Intel DLB contrib extension; not enabled in standard Envoy release.",
+    "elfutils": "LGPL/GPL optional extension; not enabled in standard non-contrib Envoy release.",
+    "intel_ittapi": "Intel VTune profiler instrumentation; disabled in release builds and absent from repository_locations.bzl.",
+    "kafka_source": "Optional Kafka contrib protocol fixtures; not enabled in standard Envoy release.",
+    "libbpf": "LGPL/BSD optional eBPF extension; not enabled in standard non-contrib Envoy release.",
+    "liburing": "Optional io_uring backend; disabled in standard Envoy release.",
+    "lz4": "Optional contrib compressor; not linked in standard Envoy release.",
+    "numactl": "LGPL optional NUMA/DLB extension; not enabled in standard non-contrib Envoy release.",
+    "openssl": "Alternate crypto backend; official envoyproxy/envoy release builds with BoringSSL.",
+    "qat_zstd": "Hardware-specific Intel QAT contrib extension; not enabled in standard Envoy release.",
+    "qatlib": "Hardware-specific Intel QAT contrib extension; not enabled in standard Envoy release.",
+    "qatzip": "Hardware-specific Intel QAT contrib extension; not enabled in standard Envoy release.",
+    "rules_buf": "Bazel build ruleset in api/bazel/deps.yaml, not linked into Envoy.",
+    "rules_jvm_external": "Bazel build ruleset in api/bazel/deps.yaml, not linked into Envoy.",
+    "rules_proto": "Bazel build ruleset in api/bazel/deps.yaml, not linked into Envoy.",
+    "rules_proto_grpc": "Bazel build ruleset, not linked into the Envoy binary.",
+    "rules_rust": "Bazel build ruleset, not linked into the Envoy binary.",
+    "su_exec": "Container entrypoint helper binary, not linked into /usr/local/bin/envoy.",
+    "tclap": "Command-line parser used by benchmark/helper tools, not linked into /usr/local/bin/envoy.",
+    "uadk": "Hardware-specific UADK contrib extension; not enabled in standard Envoy release.",
+    "vpp_vcl": "Optional VPP contrib transport; not enabled in standard Envoy release."
+  },
+  "sources": {
+    "api/bazel/deps.yaml": "d2e6fd1eeac680f3e0f3aabad850bf1a1802eca2315092c71df9a4ddb31c95c9",
+    "api/bazel/repository_locations.bzl": "bd6f4933e9c1854edbe69a95643428051f851aeb8c7a1a7f51e4cb3578cd00ac",
+    "bazel/deps.yaml": "2498b8e18d978a539022051cdb28966de66d3a666d09bb28b2852144b828c467",
+    "bazel/repository_locations.bzl": "75fe5929c38f1f686ad138d9ea56932239f4bf74f3ef36fc8a4b016687da6c4a"
+  }
+}

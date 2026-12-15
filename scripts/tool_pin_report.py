@@ -2,12 +2,13 @@
 """Report a newer release of the tool pins of the image Dockerfiles, with a patch file.
 
 The tools are helm, yq and tofu (`deploy/sandbox/Dockerfile`) and gh
-(`deploy/docker/Dockerfile`). gh has three `ARG` lines: a version and the
-sha256 of its download for amd64 and for arm64, plus a fourth: the sha256 of
-the license text that the image ships, which the build reads from the source
-repository at the tag of the version. helm, yq and tofu have two: a version and
-the sum of their Go module (the `h1:` hash of a go.sum line), because the image
-build downloads and compiles each from its Go module. Those four are the
+(`deploy/docker/Dockerfile`). gh has five `ARG` lines: a version, the sha256
+of its download for amd64 and for arm64, the sha256 of its license text read
+from the source repository at the tag of the version, and the sum of its Go
+module (`GH_MODULE_SUM`, the `h1:` hash of a go.sum line) used by `gh-notices`
+to collect transitive Go notices. helm, yq and tofu have two: a version and
+the sum of their Go module, because the image build downloads and compiles
+each from its Go module. Those four are the
 tools of the patch. node (`NODE_VERSION` in `deploy/docker/Dockerfile`) and
 kubectl (`KUBECTL_VERSION` in `deploy/sandbox/Dockerfile`) are in the report
 and never in the patch: a person bumps them. The script reads their version
@@ -36,13 +37,14 @@ Before a pin goes into the patch, the script downloads the release file of each
 arch, computes its sha256, and requires that sum in the checksum file that the
 release publishes. A checksum file has the same origin as its download, so this
 shows a broken download and not a bad release; the cooldown and the person who
-reads the patch are the defence against a bad release. The modules of helm, yq and tofu work the same way: the script downloads the zip
+reads the patch are the defence against a bad release. The modules of helm, yq,
+tofu and gh work the same way: the script downloads the zip
 file of the module from the Go module proxy, which is the address that the
 build reads, computes the module sum as Go does, and requires that sum in the
 answer of the Go checksum database for the module at that version. `yq-builder`
-does not read that database (this read, when a yq pin moves, is the one
-comparison with it), while `helm-builder` and `tofu-builder` also read it when
-updating patched dependencies via `go get`. The script looks for the line of
+and `gh-notices` do not read that database (this read, when a yq or gh pin
+moves, is the one comparison with it), while `helm-builder` and `tofu-builder`
+also read it when updating patched dependencies via `go get`. The script looks for the line of
 the module in that answer and does not verify the signed tree that follows the
 lines, so the comparison trusts the host and the https transport. A license
 text has no published checksum: its sum is the sum of the text at the tag of
@@ -108,8 +110,9 @@ GITHUB_LICENSE_URL = "https://raw.githubusercontent.com/{repo}/v{version}/LICENS
 # The tools, in the order of the report. `repo` names the release list; `arg` is
 # the prefix of the ARG names; `file` and `url` are the download of the `curl`
 # line of the Dockerfile; `checksums` is the checksum file that the release
-# publishes, at the same `url` form. A tool that the image build compiles has
-# `module` in place of those three: the path of its Go module. `license`,
+# publishes, at the same `url` form. A tool whose Go module is pinned (either
+# compiled from source or inspected for transitive notices, like gh) carries
+# `module`: the path of its Go module, alongside or instead of those three. `license`,
 # where a tool has it, is the ARG name of the sha256 of its license text and the
 # address of that text. A tool with no `file` and no `module` is a bump by hand:
 # the report shows a newer release of it, reads its version line only, downloads
@@ -146,6 +149,7 @@ TOOLS = (
         "file": "gh_{version}_linux_{arch}.deb",
         "url": GITHUB_DOWNLOAD_URL,
         "checksums": "gh_{version}_checksums.txt",
+        "module": "github.com/cli/cli/v2",
         "license": {"arg": "GH_LICENSE_SHA256", "url": GITHUB_LICENSE_URL},
     },
     # A release of the same major keeps the module ABI, so the line of node is its major.
@@ -272,11 +276,16 @@ def in_patch(tool):
 
 
 def sum_keys(tool):
-    """The keys of the sums of a tool: each arch, or MODULE_KEY alone for a tool with a Go
-    module. Empty for a tool that is a bump by hand: the script reads no sum of it."""
+    """The keys of the sums of a tool: each arch when it downloads release files,
+    MODULE_KEY when it pins a Go module, or both (gh). Empty for a bump by hand."""
     if not in_patch(tool):
         return ()
-    return (MODULE_KEY,) if MODULE_KEY in tool else ARCHES
+    keys = []
+    if FILE_KEY in tool:
+        keys.extend(ARCHES)
+    if MODULE_KEY in tool:
+        keys.append(MODULE_KEY)
+    return tuple(keys)
 
 
 def arg_names(tool):
@@ -284,9 +293,12 @@ def arg_names(tool):
     version = VERSION_ARG.format(arg=tool["arg"])
     if not in_patch(tool):
         return version, []
+    names = []
+    if FILE_KEY in tool:
+        names.extend(SHA256_ARG.format(arg=tool["arg"], arch=arch.upper()) for arch in ARCHES)
     if MODULE_KEY in tool:
-        return version, [MODULE_SUM_ARG.format(arg=tool["arg"])]
-    return version, [SHA256_ARG.format(arg=tool["arg"], arch=arch.upper()) for arch in ARCHES]
+        names.append(MODULE_SUM_ARG.format(arg=tool["arg"]))
+    return version, names
 
 
 def license_arg(tool):
@@ -444,32 +456,34 @@ def _escaped_module(module):
 
 
 def verified_sums(tool, version, fetch):
-    """The sha256 of the download of each arch, computed here from the download and found in
-    the checksum file of the release. A download that fails or a sum that is not there raises.
-    For a tool with a Go module it is the one sum of that module, by MODULE_KEY: computed
-    here from the zip file of the module proxy and found in the answer of the checksum database.
-    The signed tree of that answer is not verified: the host and the transport are trusted."""
+    """The sha256 of the download of each arch (when FILE_KEY is set), computed here from the
+    download and found in the checksum file of the release, and/or the Go module sum by
+    MODULE_KEY (when MODULE_KEY is set), computed from the zip file of the module proxy and
+    found in the answer of the checksum database. A download that fails or a sum that is not
+    there raises. The signed tree of the checksum database answer is not verified: the host
+    and the transport are trusted."""
+    sums = {}
+    if FILE_KEY in tool:
+        # The text of each checksum file by its address: tofu and gh publish one file for the
+        # two arches, and it is fetched one time.
+        published = {}
+        for arch in ARCHES:
+            file_name = tool["file"].format(version=version, arch=arch)
+            checksums = tool["checksums"].format(version=version, file=file_name)
+            computed = hashlib.sha256(fetch(tool["url"].format(repo=tool["repo"], version=version, file=file_name))).hexdigest()
+            checksums_url = tool["url"].format(repo=tool["repo"], version=version, file=checksums)
+            if checksums_url not in published:
+                published[checksums_url] = fetch(checksums_url).decode("utf-8")
+            if computed not in published_sums(published[checksums_url], file_name):
+                raise ValueError(f"the sha256 of {file_name} ({computed}) is not in the published {checksums}")
+            sums[arch] = computed
     if MODULE_KEY in tool:
         module = tool[MODULE_KEY]
         computed = module_sum(fetch(GO_MODULE_ZIP_URL.format(module=_escaped_module(module), version=version)))
         known = fetch(GO_SUM_LOOKUP_URL.format(module=_escaped_module(module), version=version)).decode("utf-8")
         if GO_SUM_LINE.format(module=module, version=version, sum=computed) not in known.splitlines():
             raise ValueError(f"the sum of {module} v{version} ({computed}) is not in the answer of the Go checksum database")
-        return {MODULE_KEY: computed}
-    sums = {}
-    # The text of each checksum file by its address: tofu and gh publish one file for the
-    # two arches, and it is fetched one time.
-    published = {}
-    for arch in ARCHES:
-        file_name = tool["file"].format(version=version, arch=arch)
-        checksums = tool["checksums"].format(version=version, file=file_name)
-        computed = hashlib.sha256(fetch(tool["url"].format(repo=tool["repo"], version=version, file=file_name))).hexdigest()
-        checksums_url = tool["url"].format(repo=tool["repo"], version=version, file=checksums)
-        if checksums_url not in published:
-            published[checksums_url] = fetch(checksums_url).decode("utf-8")
-        if computed not in published_sums(published[checksums_url], file_name):
-            raise ValueError(f"the sha256 of {file_name} ({computed}) is not in the published {checksums}")
-        sums[arch] = computed
+        sums[MODULE_KEY] = computed
     return sums
 
 
@@ -669,7 +683,7 @@ def render(rows, skip_cooldown, patch_name):
         "",
         "This report changes no pin. A pin moves only to a newer release on its own line; a newer line "
         f"is for a person. {cooldown} Each sha256 in the patch is computed from the download and is in "
-        "the checksum file of the release; the sum of a Go module (helm, yq, tofu) is computed from the zip file of "
+        "the checksum file of the release; the sum of a Go module (helm, yq, tofu, gh) is computed from the zip file of "
         "the Go module proxy and is in the answer of the Go checksum database. These tools are never in "
         f'the patch: {by_hand}. A newer release on the line of such a pin shows with "{BY_HAND}", and a '
         "person bumps it. The steps are in "

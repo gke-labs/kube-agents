@@ -295,9 +295,7 @@ digest. So: bump the pin in
 version before opening the pull request. A bump of a tag reads its digest again with
 `crane digest <repository>:<tag>`: `make images-check` holds the form of a pin and does not compare
 the digest with the tag, so a new tag beside the old digest passes it. The weekly pin report
-(below) reads the digest of each tag from its registry and marks a pin whose tag has another one. An Envoy bump that changes its `LICENSE` or `NOTICE` fails
-the `credential-proxy` build until `ENVOY_LICENSE_SHA256` or `ENVOY_NOTICE_SHA256` in
-`deploy/docker/Dockerfile` moves.
+(below) reads the digest of each tag from its registry and marks a pin whose tag has another one. Any Envoy tag bump fails the `credential-proxy` build until `hack/licenses/envoy/` is regenerated with `python3 hack/licenses/envoy_notices.py generate --version <tag> --out hack/licenses/envoy` (digest-only refreshes of the same tag pass with the existing notices); if Envoy's own `LICENSE` or `NOTICE` also changed, move `ENVOY_LICENSE_SHA256` or `ENVOY_NOTICE_SHA256` in `deploy/docker/Dockerfile` too.
 
 **Refresh cadence.** The owners of the area "Container images and runtime assets" in
 [`ownership.md`](ownership.md) set the refresh cadence for the `third-party` and `build-time` pins
@@ -351,10 +349,12 @@ the issue.
 Dockerfiles: helm, yq and tofu in `deploy/sandbox/Dockerfile`, and gh in `deploy/docker/Dockerfile`.
 The report also has a row for Node and a row for kubectl, which stay a bump by hand; the next
 paragraph has their rules, and the rest of this one is about the four tools above.
-gh pins a version and the sha256 of the download for amd64 and for arm64, plus the sha256 of the
-license text that the image ships (`GH_LICENSE_SHA256`), read from the source repository at the tag
-of the version. helm, yq and tofu are compiled from their Go modules in builder stages, so each
-pins a version and one module sum (`HELM_MODULE_SUM`, `YQ_MODULE_SUM`, `OPENTOFU_MODULE_SUM`).
+gh pins a version, the sha256 of its `.deb` download for amd64 and for arm64, the sha256 of its
+license text (`GH_LICENSE_SHA256`, read from the source repository at the tag of the version), and
+its Go module sum (`GH_MODULE_SUM`, verified against `proxy.golang.org` and `sum.golang.org` for
+the `gh-notices` stage that collects transitive Go notices). helm, yq and tofu are compiled from
+their Go modules in builder stages, so each pins a version and one module sum (`HELM_MODULE_SUM`,
+`YQ_MODULE_SUM`, `OPENTOFU_MODULE_SUM`).
 That sum is the `h1:` hash of the module in a `go.sum` line. Each builder stage stops unless the
 module it downloads has that sum, and the image ships the license text of that same module.
 [`scripts/tool_pin_report.py`](../scripts/tool_pin_report.py) holds the rules. The job changes no
@@ -363,10 +363,9 @@ moves only to a patch release on the line of the pin (`3.22.1` to `3.22.2`). A n
 is in the table for a person, who decides that bump. The cooldown is 7 days: a pin moves to a
 release only when its publish time on GitHub is 7 days old or more. That is the same number as the
 `cooldown` of Dependabot in `.github/dependabot.yml`; `scripts/test_tool_pin_report.py` holds the
-two equal. A younger release is in the table with the day on which it leaves the cooldown. Before
-a pin moves for gh, the job downloads the release file of each arch, computes its sha256, and
+two equal. A younger release is in the table with the day on which it leaves the cooldown. Before a pin moves for gh, the job downloads the release file of each arch, computes its sha256, and
 requires that sum in the checksum file of the release; a tool with a failed read shows as not
-checked. For helm, yq and tofu, the job downloads the zip file of the module from `proxy.golang.org`,
+checked. For helm, yq, tofu and gh, the job also downloads the zip file of the module from `proxy.golang.org`,
 computes the module sum, and requires that sum in the answer of the Go checksum database
 (`sum.golang.org`). The job does not verify the signed tree of that answer: the comparison trusts
 that host and the HTTPS transport. To get the sum by hand, run
