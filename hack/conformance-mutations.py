@@ -6751,6 +6751,40 @@ Mutation(
         "install, to the counter",
     ),
     Mutation(
+        "C1-span-egress-every-address",
+        "k8s-operator/internal/controller/platformagent_a2a_spans.go",
+        ("			NamespaceSelector: &metav1.LabelSelector{\n",
+         "			IPBlock: &networkingv1.IPBlock{CIDR: \"0.0.0.0/0\"},\n			NamespaceSelector: &metav1.LabelSelector{\n"),
+        "test_C1_the_a2a_gateway_reaches_the_span_collector_on_one_port_in_one_namespace",
+        "give the gateway's span rule an ipBlock for every address, which "
+        "opens the gateway's egress to the internet on the collector port",
+    ),
+    Mutation(
+        "C1-span-egress-second-port",
+        "k8s-operator/internal/controller/platformagent_a2a_spans.go",
+        ("Ports: []networkingv1.NetworkPolicyPort{tcpPort(a2aSpanCollectorPort)},",
+         "Ports: []networkingv1.NetworkPolicyPort{tcpPort(a2aSpanCollectorPort), tcpPort(apiServerHTTPSPort)},"),
+        "test_C1_the_a2a_gateway_reaches_the_span_collector_on_one_port_in_one_namespace",
+        "add a second port to the gateway's span rule, so the collector's "
+        "namespace is reachable on more than OTLP/HTTP",
+    ),
+    Mutation(
+        "C1-span-egress-without-a-namespace",
+        "k8s-operator/internal/controller/platformagent_a2a_spans.go",
+        ("	if collectorNamespace == \"\" {\n		return nil\n	}\n", ""),
+        "test_C1_the_a2a_gateway_reaches_the_span_collector_on_one_port_in_one_namespace",
+        "render the span rule with no namespace to name, an empty selector "
+        "that admits every namespace's pods on the collector port",
+    ),
+    Mutation(
+        "C1-span-egress-export-off-still-rendered",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent-settled.yaml",
+        ("  name: platformagent-a2a-gateway-egress\n", "  name: platformagent-a2a-gateway-egress-gone\n"),
+        "test_C1_the_a2a_gateway_reaches_the_span_collector_on_one_port_in_one_namespace",
+        "rename the gateway's egress policy in the settled golden, so the "
+        "export-off check reads no policy at all",
+    ),
+    Mutation(
         "C1-kube-proxy-proxy-port-admits-every-pod",
         "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
         ("              app: platformagent-shell\n      ports:\n        - port: 8443\n",
