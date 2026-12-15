@@ -355,6 +355,22 @@ func TestGatewayJetStreamGrantOnARealServer(t *testing.T) {
 	_, err = proposals.Update(ctx, proposalKey, []byte(`{"state":"used"}`), prev)
 	allowed("$KV.SCHEDULE_PROPOSALS compare-and-set update", err)
 
+	// An event trigger's finished run: bound, created, and read back after
+	// a create that met its own record, the verbs the gateway's best-effort
+	// writer uses.
+	events, err := js.KeyValue(ctx, a2aEventReportsBucket)
+	allowed("STREAM.INFO KV_EVENT_REPORTS (bind)", err)
+	const eventKey = "k8s-event.task-0123456789abcdef"
+	_, err = events.Create(ctx, eventKey, []byte(`{"status":"local"}`))
+	allowed("$KV.EVENT_REPORTS create", err)
+	_, err = events.Create(ctx, eventKey, []byte(`{"status":"local"}`))
+	if errors.Is(err, jetstream.ErrKeyExists) {
+		err = nil
+	}
+	allowed("$KV.EVENT_REPORTS create over its own record", err)
+	_, err = events.Get(ctx, eventKey)
+	allowed("DIRECT.GET KV_EVENT_REPORTS (read back)", err)
+
 	if v := log.publishViolations("gateway"); len(v) != 0 {
 		t.Errorf("the gateway's own operations tripped %d publish violations; each is a grant a2aGatewayJetStreamGrants is missing:\n%s",
 			len(v), strings.Join(v, "\n"))

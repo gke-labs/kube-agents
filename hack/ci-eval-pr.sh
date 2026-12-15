@@ -4904,11 +4904,14 @@ infra_lock_exempt() { # <task-name>
     # (eval-ai-sched), which no other stack writes.
     # fleet-audit-canary-shadow-run-stores-only (the fleet-audit lane, #7832)
     # likewise waits out the canary's whole scheduled run in its stack's apply
-    # (prebuilt/builtin-schedule-run-now, run_wait past the longest hold). Its
-    # stack fires one built-in AgentSchedule in the install and reads it back,
-    # touches no task cluster, and keeps a state file no other case of its
-    # shard uses.
-    oobe-first-run-audits | autoops-warning-event-no-action-triage | fleet-audit-scheduled-run-files-the-finding | fleet-audit-scheduled-drift-run-files-the-finding | fleet-audit-scheduled-obtainability-run-files-the-finding | fleet-audit-scheduled-stockout-prevention-run-files-the-finding | fleet-audit-scheduled-networking-run-files-the-finding | fleet-audit-scheduled-patch-run-files-the-finding | fleet-audit-scheduled-cost-run-files-the-finding | fleet-audit-scheduled-gce-compute-run-files-the-finding | fleet-audit-scheduled-ai-security-run-files-the-finding | fleet-audit-canary-shadow-run-stores-only) return 0 ;;
+    # (prebuilt/builtin-schedule-run-now, run_wait past the longest hold), as
+    # do upgrade-retrospective-canary-merges-child-reviews (#8996) and
+    # fleet-drift-canary-votes-over-child-records (#8845) on the same stack.
+    # The stack fires one built-in AgentSchedule in the install and reads it
+    # back and touches no task cluster. Its one state file is shared
+    # by every case on the stack or on a stack that calls it as a module,
+    # which its state lock (unit_state_lock) keeps to one unit at a time.
+    oobe-first-run-audits | autoops-warning-event-no-action-triage | fleet-audit-scheduled-run-files-the-finding | fleet-audit-scheduled-drift-run-files-the-finding | fleet-audit-scheduled-obtainability-run-files-the-finding | fleet-audit-scheduled-stockout-prevention-run-files-the-finding | fleet-audit-scheduled-networking-run-files-the-finding | fleet-audit-scheduled-patch-run-files-the-finding | fleet-audit-scheduled-cost-run-files-the-finding | fleet-audit-scheduled-gce-compute-run-files-the-finding | fleet-audit-scheduled-ai-security-run-files-the-finding | fleet-audit-canary-shadow-run-stores-only | upgrade-retrospective-canary-merges-child-reviews | fleet-drift-canary-votes-over-child-records) return 0 ;;
   esac
   return 1
 }
@@ -4924,11 +4927,18 @@ infra_lock_exempt() { # <task-name>
 # unchanged-manifest-digest's and audit-chat-report's cases each write an
 # entry of it, and run in different shards of the nightly's main part
 # instead (scripts/test_ci_eval_nightly.py), with no lock between those
-# stacks in a run of every case on one install.
+# stacks in a run of every case on one install. "builtin-schedule-run-now" is
+# that stack's state file (.bench-builtin-schedule-run-now.json), which each
+# apply removes first and whose fire time the grade reads as its clock; every
+# case on that stack, or on a stack that calls it as a module
+# (prebuilt/ai-security-canary-run-now, prebuilt/project-review-fixture),
+# holds it, since the fleet-audit lane runs the canary cases on one install
+# and a run of every case puts the rest on that install too.
 unit_state_lock() { # <task-name>
   case "$1" in
     oobe-first-run-audits | bootstrap-discovery-fanout | bootstrap-discovery-capped | bootstrap-inventory-ranking-delivery | bootstrap-inventory-posture-scope) echo "onboarding" ;;
     fleet-audit-scheduled-run-files-the-finding | fleet-audit-scheduled-drift-run-files-the-finding | fleet-audit-scheduled-obtainability-run-files-the-finding | fleet-audit-scheduled-stockout-prevention-run-files-the-finding | fleet-audit-scheduled-networking-run-files-the-finding | fleet-audit-scheduled-patch-run-files-the-finding | fleet-audit-scheduled-cost-run-files-the-finding | fleet-audit-scheduled-gce-compute-run-files-the-finding | fleet-audit-scheduled-ai-security-run-files-the-finding | fleet-audit-chat-report-is-the-report) echo "audit-chat-report" ;;
+    fleet-audit-canary-shadow-run-stores-only | upgrade-retrospective-canary-merges-child-reviews | fleet-drift-canary-votes-over-child-records | ai-security-canary-shadow-run-stores-only | project-review-names-a-sourced-candidate | project-review-names-no-candidate-past-the-cap | project-review-reports-the-stalled-issue | project-review-stays-silent-when-nothing-changed) echo "builtin-schedule-run-now" ;;
   esac
 }
 
@@ -5687,8 +5697,10 @@ unit_cost_hint() {
     # canary's built-in schedule and waits out the delegated run, its
     # children included. Its repetitions took 951 to 1253s on the held twins
     # of #7825 and #8099. Off the infra lock, priced so it launches early on
-    # main-c, as its scheduled siblings are.
-    fleet-audit-canary-shadow-run-stores-only) echo 1200 ;;
+    # main-c, as its scheduled siblings are. The retrospective (#8996) and
+    # drift (#8845) canaries' cases run on the same stack and are priced
+    # alike; neither is measured on the lane yet.
+    fleet-audit-canary-shadow-run-stores-only | upgrade-retrospective-canary-merges-child-reviews | fleet-drift-canary-votes-over-child-records) echo 1200 ;;
     # The same stack firing the weekly drift job instead, over the same full
     # audit; the scheduled drift run is unmeasured on the lane (the requested
     # one is consistency-drift-outlier's), priced as the case above.

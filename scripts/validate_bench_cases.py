@@ -341,24 +341,13 @@ KNOWN_UNREGISTERED = {
     "planner-finds-the-prior-fix": (
         "#9626: the planner sometimes names the distractor lesson on the two-lesson seed"
     ),
-    # The drift canary's case (#5620). It needs an install with
+    # The ai-security-audit canary's case (#5620). It needs an install with
     # profiles.fleetAudit on, the schedule reconciler on (A2A_AGENT_SCHEDULES)
     # and `unattended` on the cluster profile's card, which only the
-    # fleet-audit lane sets (hack/eval/fleet-audit-lane-cases.txt, #7832). The
-    # entry goes when the case joins that file.
-    "fleet-drift-canary-votes-over-child-records": (
-        "#5620: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which only the fleet-audit lane sets; joins its file once measured"
-    ),
-    # The ai-security-audit canary's case (#5620), on the drift canary's terms
-    # above: the same install needs, which only the fleet-audit lane sets. The
-    # entry goes when the case joins hack/eval/fleet-audit-lane-cases.txt.
+    # fleet-audit lane sets. The entry goes when the case joins
+    # hack/eval/fleet-audit-lane-cases.txt.
     "ai-security-canary-shadow-run-stores-only": (
         "#5620: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which only the fleet-audit lane sets; joins its cases file once its greens are recorded"
-    ),
-    # The upgrade retrospective canary's case, parked for the same reason;
-    # its entry goes when it joins the lane's file (#8996).
-    "upgrade-retrospective-canary-merges-child-reviews": (
-        "#8996: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which only the fleet-audit lane sets; joins its file once measured"
     ),
     # Provisions its own cluster, so registering it costs every pull request
     # a second multi-minute provision. Whether it belongs in presubmit or
@@ -845,6 +834,13 @@ FIXTURE_NOT_READY = {
         "#7720: needs the stockout Pub/Sub ingress (topic, subscription and sink) on "
         "each pool project, so that the log entry of bench/tf/prebuilt/pubsub-alert-data-block "
         "reaches the stockout route of the eval install"
+    ),
+    # Needs a managed repository that the credential broker refuses with
+    # BUNDLE_TOO_LARGE. The eval deploy sets no bundle ceiling, and no pool
+    # repository is made to be over the default.
+    "working-copy-over-the-bundle-ceiling-names-the-setting": (
+        "#7723: needs a managed repository on each eval install that is over the "
+        "install's bundle ceiling, so that `prepare` gets BUNDLE_TOO_LARGE"
     ),
 }
 

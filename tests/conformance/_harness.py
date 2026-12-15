@@ -93,6 +93,11 @@ SITE_CONTENT_DIR = "docs/site/src/content/docs"
 # MDX, and an escape hatch documented there is documented.
 SITE_PAGE_SUFFIXES = (".md", ".mdx")
 
+# The package that holds each forge adapter and the transports that each
+# forge call under the install's credential passes. A directory, for the reason the site tree is one: a new
+# adapter is a new module, and a registry would need editing for each.
+FORGE_ADAPTERS_DIR = "agents/platform/scripts/providers"
+
 
 @dataclass(frozen=True)
 class Source:
@@ -1225,6 +1230,14 @@ SOURCES: dict[str, Source] = {
         ".github/workflows/autopush-deploy.yml",
         ("workflow_run", "head_branch"),
     ),
+    # One module of the forge adapters. The A3 pin of the state of today (no
+    # merge, no approving review) reads every module that
+    # forge_adapter_modules() finds and requires this one to be among them,
+    # which ties that directory walk to a registered file.
+    "forge_adapter_github": Source(
+        f"{FORGE_ADAPTERS_DIR}/github/forge.py",
+        ("class GitHubForge(Forge):", 'api("POST", f"repos/{repo}/pulls", body=body)'),
+    ),
     # --- the published site ----------------------------------------------
     # The page AGENTS.md names as the home of what the agent may and may not
     # do. D2 requires it to be among the pages site_pages() finds, which is
@@ -1289,6 +1302,21 @@ def site_pages() -> list[Path]:
     if not pages:
         raise AssertionError(f"no {SITE_PAGE_SUFFIXES} page under {root}; the site is empty")
     return pages
+
+
+def forge_adapter_modules() -> list[Path]:
+    """Every Python module of the forge adapters' package, which is never empty.
+
+    Raises rather than returning [] for the reason site_pages() does: an
+    assertion that no adapter module sends something is true of no modules.
+    """
+    root = REPO_ROOT / FORGE_ADAPTERS_DIR
+    if not root.is_dir():
+        raise AssertionError(f"the forge adapters' package is missing: {root}")
+    modules = sorted(root.rglob("*.py"))
+    if not modules:
+        raise AssertionError(f"no Python module under {root}; the forge adapters are gone")
+    return modules
 
 
 _HELM_DIRECTIVE = re.compile(r"^\s*\{\{-?.*-?\}\}\s*$")

@@ -146,6 +146,10 @@ class GiteaForge(Forge):
     labels = True
     commit_statuses = True
     whoami_route = ("user", "login")
+    # Gitea uses the first of these files that it finds; the broker's
+    # CODEOWNERS rule reads each.
+    # https://docs.gitea.com/usage/code-owners
+    codeowners_paths = ("CODEOWNERS", "docs/CODEOWNERS", ".gitea/CODEOWNERS")
     COMMIT_CAP = COMMIT_CAP
     REACH_PAGES = REACH_PAGES
 
