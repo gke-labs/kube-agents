@@ -1065,7 +1065,7 @@ when the task ends, however it ends. A warm or restarted worker removes a file l
 it waits. A task with neither the part nor a fetched credential runs with no file, and its harness
 isn't told the variable, so it runs exactly as before. Today's broker client sends a credential with no target only on the
 audit-report routes, or on the version-control read verbs when it claims `repo_read` or is a
-report credential (the `unattended` tier with a trigger). So it sends none of these yet; the route that reads one will make it.
+report credential (the `unattended` tier with a trigger), or on the verbs of an unattended write when it is a report credential. So it sends none of these yet; the route that reads one will make it.
 
 - The token is one compact JWT (three base64url segments) of at most 8192 bytes, the broker's own
   ceiling on a task credential. The part's object holds only `sessionTurnCredential`, and that
@@ -1129,10 +1129,12 @@ can't be read, gets an empty page with a known `count` of 0.
 - `unknown` is set when the document has no `clusters` map to count from: no document, one that
   isn't `ok`, or one the publisher wrote without the map (it drops the map first when the document
   would pass its 900 KiB budget, and writes none when it has nothing listed). `count` is then only
-  the clusters the gateway knows of, and `truncated` is always set. The map's entries are read one by
-  one, as the publisher reads a previous document's: an entry that isn't whole (an `at` not in the
-  publisher's time format, a pair that isn't two strings) is left out, and its project reads as one
-  no probe has listed.
+  the clusters the gateway knows of, and `truncated` is always set. A dropped map is marked in the
+  document as `clustersOmitted`, the number of projects whose listings went (#9649). The operator
+  reports it as `ScopeClustersListed=False/TooLarge`, and the gateway logs it once per document. The
+  map's entries are read one by one, as the publisher reads a previous document's: an entry that
+  isn't whole (an `at` not in the publisher's time format, a pair that isn't two strings) is left
+  out, and its project reads as one no probe has listed.
 - `unlistedProjects` names the projects in scope whose clusters no map entry carries, "listed
   elsewhere": a member no probe has listed yet, and, from a publisher that predates #7107, an
   explicitly declared project and the management project, which it never probes (from #7107 the

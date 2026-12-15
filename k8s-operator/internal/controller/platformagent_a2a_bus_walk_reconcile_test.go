@@ -218,6 +218,57 @@ func TestAHopThatNeverPassesIsReportedStuckAfter15Minutes(t *testing.T) {
 			t.Errorf("message lacks %q: %s", want, g.version.message)
 		}
 	}
+	checkHopStuckFixUp(t, g.version.message)
+}
+
+// The HopStuck advice for a step image that won't pull says what the walk
+// renders: a changed a2aBus.hopImages entry only from another repository, a
+// same-repository correction set on the StatefulSet by hand, a list naming
+// another version ignored, and the stuck pod deleted once the StatefulSet
+// names the new reference. That isn't the pinned-image fix-up A2ABusImageHeld
+// gives: no partition step, no image set back.
+func checkHopStuckFixUp(t *testing.T, msg string) {
+	t.Helper()
+	for _, want := range []string{"a2aBus.hopImages", a2aNATSHopImagesEnvVar, "same version", "the running image's repository is neither the bus image's", "a partition above its ordinal", "by hand", "is ignored", "Once the StatefulSet names the new reference, delete the pod", "no partition step", a2aBusImageHeldConditionType} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("message lacks %q: %s", want, msg)
+		}
+	}
+	for _, bad := range []string{"rollingUpdate.partition", "set the partition", "set the StatefulSet's server image back"} {
+		if strings.Contains(msg, bad) {
+			t.Errorf("message gives the pinned-image fix-up (%q): %s", bad, msg)
+		}
+	}
+}
+
+// What the HopStuck advice tells a person about a step image that won't pull
+// is what a2aBusHopImage renders.
+func TestAHopImageFixGoesThroughTheRepositoryRule(t *testing.T) {
+	v, _ := parseA2ABusServerVersion("2.12.15")
+	target := "mirror.example/x/nats:2.14.10-alpine"
+	bad := "mirror.example/x/nats-hop-2-12-15:2.12.15-alpine@sha256:" + strings.Repeat("a", 64)
+	fixed := "mirror.example/x/nats-hop-2-12-15:2.12.15-alpine@sha256:" + strings.Repeat("b", 64)
+	other := "registry.example/y/nats:2.12.15-alpine"
+	hopsWith := func(img string) []a2aBusHop { return []a2aBusHop{{Version: v, Image: img}} }
+	// A corrected digest in the same repository, through the entry, isn't
+	// rendered: the running image of that version from that repository is kept.
+	if got := a2aBusHopImage(v, bad, target, hopsWith(fixed)); got != bad {
+		t.Errorf("same-repository entry: renders %s, want the running %s kept", got, bad)
+	}
+	// An entry in another repository is rendered.
+	if got := a2aBusHopImage(v, bad, target, hopsWith(other)); got != other {
+		t.Errorf("another repository: renders %s, want %s", got, other)
+	}
+	// The same correction set on the StatefulSet by hand is kept.
+	if got := a2aBusHopImage(v, fixed, target, hopsWith(bad)); got != fixed {
+		t.Errorf("hand-set correction: renders %s, want %s kept", got, fixed)
+	}
+	// On a Docker Hub install the running hop and the bus image share a
+	// repository, so an entry moved to a mirror isn't rendered either.
+	hub := "nats:2.12.15-alpine@sha256:" + strings.Repeat("c", 64)
+	if got := a2aBusHopImage(v, hub, defaultA2ANATSImage, hopsWith(other)); got != hub {
+		t.Errorf("Docker Hub install, mirrored entry: renders %s, want the running %s kept", got, hub)
+	}
 }
 
 func TestAMirroredHopIsRenderedAndNotRefused(t *testing.T) {
@@ -877,7 +928,7 @@ func TestAStaleRecordUnderAnUnversionedTagWithAnUnreadableServerAdvisesNoImage(t
 		return inner(ctx, a, pod)
 	}
 	g := rig.reconcile()
-	if g.image != "" || g.message == "" || strings.Contains(g.message, "set the bus") || strings.Contains(g.message, "newer than NATS server") || !strings.Contains(g.message, "set its image back by hand") {
+	if g.image != "" || g.message == "" || strings.Contains(g.message, "set the bus") || strings.Contains(g.message, "newer than NATS server") || !strings.Contains(g.message, "spec.updateStrategy.rollingUpdate.partition") || !strings.Contains(g.message, "never started") {
 		t.Fatalf("guard = %+v; want the bus held, no image advised, and no claim the tag is newer", g)
 	}
 }
