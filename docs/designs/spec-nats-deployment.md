@@ -77,12 +77,12 @@ config change and a version step never share a roll; the next step waits for the
 is reported stuck (`A2ABusServerVersion` False, `HopStuck`, with `Degraded` and a Warning
 event), and the bus stays on it: every hop is a version upstream supports, so the operator never
 rolls back, and takes the next step itself once the hop passes. For a hop image that won't
-pull, the message says how to use another reference at the same version: a changed
-`a2aBus.hopImages` entry is rendered only when the running image's repository is neither the bus
-image's nor the new entry's, since the walk keeps a running image of the step's version from either
-(so on a Docker Hub install no entry change is); a
-same-repository correction goes on the StatefulSet by hand; and the stuck pod is deleted once the
-StatefulSet names the new reference. An image set in
+pull, a changed `a2aBus.hopImages` entry at the same version is rendered while no server has
+started the image the step renders, since nothing runs it; the stuck pod is then deleted by hand
+and comes back on the new reference. A server that started on the old image keeps it (the walk
+never respells an image a server runs), so a correction then goes on the StatefulSet by hand. A
+hop list that is ignored for the operator's own hops is reported with an `A2ABusHopImagesIgnored`
+Warning event and, while the walk steps, in `A2ABusServerVersion`'s message. An image set in
 `A2A_NATS_IMAGE` (the chart sets it from `a2aBus.images.nats`) at a version other than the
 pin's (a mirror of the pin isn't one) is pinned: rendered as set without stepping, still
 guarded, reported as `Pinned`, or `BelowSupportedFloor` under 2.11. A hop list that leaves out
@@ -1506,16 +1506,16 @@ ServiceAccount, so any container in that pod presenting a token for this audienc
 authenticates as `agent` - and `spec.deployment.sidecarVolumes` and `.extraVolumes` are
 copied into the pod verbatim. The operator therefore refuses and strips user-authored
 volumes by SOURCE as well as by name: a projection of this audience under any name, and a
-`secret` volume or projected `secret` source naming one of the seven Secrets the bus renders
+`secret` volume or projected `secret` source naming one of the eight Secrets the bus renders
 with a credential or key in it. (Those two source fields only - the ones that mount the
 Secret into the container. `csi.nodePublishSecretRef` and the storage drivers' `secretRef`
 hand it to a node plugin instead, and are not matched.) The first three are
 `<agent>-a2a-nats-creds`, which holds the static users' passwords;
 `<agent>-a2a-nats-config`, whose `nats.conf` interpolates every one of those passwords in
 clear text; and `<agent>-a2a-callout-keys`, which signs the bus's own tokens. The other
-four are `<agent>-a2a-nats-tls` and `<agent>-a2a-nats-ca`, the bus's serving key and the CA
+five are `<agent>-a2a-nats-tls` and `<agent>-a2a-nats-ca`, the bus's serving key and the CA
 key that can mint another, `<agent>-a2a-task-signing-key`, the dispatcher's task-signing
-seed (#3889), and `<agent>-a2a-session-signing-key`, the gateway's session-signing seed (#5624). The Secrets are cheaper than the projection, because reading one needs no
+seed (#3889), `<agent>-a2a-session-signing-key`, the gateway's session-signing seed (#5624), and `<agent>-a2a-cap-signing-key`, the gateway's capability-signing seed (#9150). The Secrets are cheaper than the projection, because reading one needs no
 token at all. All of them are closed together, because closing one narrows the expensive
 route, leaves the cheap ones, and names the class while doing it.
 
