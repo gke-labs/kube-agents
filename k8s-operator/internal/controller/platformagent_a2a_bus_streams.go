@@ -536,8 +536,14 @@ func (p *BusStreamPoller) pollOnce(ctx context.Context) {
 		return
 	}
 	live := map[types.UID]bool{}
+	// A parked agent (a newer one in a namespace with an older, #9261) runs
+	// no bus to check: its servers are scaled to zero.
+	active := activeAgentKeys(list.Items)
 	for i := range list.Items {
 		agent := &list.Items[i]
+		if !active[client.ObjectKeyFromObject(agent)] {
+			continue
+		}
 		live[agent.UID] = true
 		if err := p.pollAgent(ctx, agent); err != nil {
 			log.Error(err, "bus stream check failed", "platformagent", client.ObjectKeyFromObject(agent))

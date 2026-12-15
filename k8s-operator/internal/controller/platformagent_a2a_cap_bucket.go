@@ -114,6 +114,18 @@ const (
 	// verifier refuses every entry they put in the bucket (and every read
 	// while the bucket itself has one), so the condition says which.
 	capBucketReasonUnprovisionedRoute = "UnprovisionedRoute"
+	// capBucketReasonSettingDrift: the bucket has lost one of the fixed
+	// settings the provision Job gives it and the capability verifier checks
+	// (capBucketSettingDrift). The verifier refuses every capability
+	// meanwhile and reports not ready; this names the setting on the CR.
+	capBucketReasonSettingDrift = "SettingDrift"
+
+	// capBucketDiscardNew is the discard policy the provision Job gives the
+	// cap bucket, as the stream report writes it.
+	capBucketDiscardNew = "new"
+
+	// capBucketSubjects is the cap bucket's one subject filter.
+	capBucketSubjects = "$KV." + a2aCapBucket + ".>"
 	// capBucketRouteTextMax caps each route's text in the message.
 	capBucketRouteTextMax = 120
 	// a2aCapBucketNearFullPercent is the fill the condition turns False at.
@@ -150,6 +162,9 @@ func (p *BusStreamPoller) pollCapBucketFill(ctx context.Context, agent *agentv1a
 	}
 	if routes := capBucketRoutes(streams); len(routes) != 0 {
 		return p.setCondition(ctx, agent, capBucketRouteCondition(routes, capBucketAges(bucket.MaxAge, bound, driver)))
+	}
+	if drift := capBucketSettingDrift(bucket, capBucketRenderedMaxBytes(agent)); len(drift) != 0 {
+		return p.setCondition(ctx, agent, capBucketSettingDriftCondition(drift, capBucketAges(bucket.MaxAge, bound, driver)))
 	}
 	return p.setCondition(ctx, agent, capBucketCondition(held, limit, bucket.MaxAge, bound, driver))
 }
@@ -239,7 +254,7 @@ func capBucketRoutes(streams map[string]a2aBusStream) []string {
 			continue
 		}
 		dest := streams[name].RePublishDest
-		if dest != "" && subjectsOverlap(dest, "$KV."+a2aCapBucket+".>") {
+		if dest != "" && subjectsOverlap(dest, capBucketSubjects) {
 			routes = append(routes, fmt.Sprintf("stream %q republishes onto %q", capBucketRouteText(name), capBucketRouteText(dest)))
 		}
 		if slices.Contains(streams[name].Origins, capStream) {
@@ -285,6 +300,64 @@ func capBucketRouteCondition(routes []string, ages string) metav1.Condition {
 			"The capability verifier refuses every entry such a route puts in the bucket, and refuses every capability while the bucket's own config has such a route. "+
 			"A stream that copies the bucket answers some of its reads, and the verifier refuses each of those. "+
 			"Remove the route from the named stream's config. %s", strings.Join(routes, "; "), ages)}
+}
+
+// capBucketSettingDrift names each fixed setting the cap bucket's config no
+// longer holds, by the capability verifier's names and in its order
+// (capBucketDrift in a2a/cmd/verifier/capbucket.go, which
+// TestTheCapBucketSettingsAreTheVerifiers holds this to): deletes denied,
+// new entries refused rather than old ones dropped when full, the bucket's
+// one subject, one value per key, a byte limit not below the render's, and
+// not sealed. The verifier's other settings (a subject transform, republish,
+// sources, a mirror) are routes, which capBucketRoutes names. Nil when the
+// server reported no config: nothing to judge.
+func capBucketSettingDrift(b a2aBusStream, minBytes int64) []string {
+	c := b.Settings
+	if c == nil {
+		return nil
+	}
+	var drift []string
+	if !c.DenyDelete {
+		drift = append(drift, "deny_delete")
+	}
+	if c.Discard != capBucketDiscardNew {
+		drift = append(drift, "discard")
+	}
+	if len(c.Subjects) != 1 || c.Subjects[0] != capBucketSubjects {
+		drift = append(drift, "subjects")
+	}
+	if c.MaxMsgsPerSubject != 1 {
+		drift = append(drift, "max_msgs_per_subject")
+	}
+	if c.MaxBytes != -1 && c.MaxBytes < minBytes {
+		drift = append(drift, "max_bytes")
+	}
+	if c.Sealed {
+		drift = append(drift, "sealed")
+	}
+	return drift
+}
+
+// capBucketRenderedMaxBytes is the byte limit the provision Job creates the
+// cap bucket with, from the policy table held to the script.
+func capBucketRenderedMaxBytes(agent *agentv1alpha1.PlatformAgent) int64 {
+	for _, p := range a2aStreamPolicies(agent, 1) {
+		if p.Name == "KV_"+a2aCapBucket {
+			return p.MaxBytes
+		}
+	}
+	return 0
+}
+
+// capBucketSettingDriftCondition is A2ACapBucketHealthy while the bucket has
+// lost a fixed setting. It comes after a route (which the verifier also
+// refuses over, and which can put entries in the bucket) and before the
+// fill.
+func capBucketSettingDriftCondition(drift []string, ages string) metav1.Condition {
+	return metav1.Condition{Type: capBucketConditionType, Status: metav1.ConditionFalse, Reason: capBucketReasonSettingDrift,
+		Message: fmt.Sprintf("The cap bucket's config has lost settings the provision Job gives it: %s. "+
+			"The capability verifier refuses every capability while it has, and reports not ready. "+
+			"Set them back on the KV_%s stream. %s", strings.Join(drift, ", "), a2aCapBucket, ages)}
 }
 
 // capBucketFill is the fullest reading of the cap bucket among servers that
