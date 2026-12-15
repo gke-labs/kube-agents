@@ -807,6 +807,19 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(self.left_out_count(record["clusters"][0]), 0)
         self.seal(rec)
 
+    def test_an_over_cap_excerpt_is_redacted_before_it_is_cut(self):
+        # A private key whose END line falls past the cut: redacted first, so
+        # no fragment of the block survives the cut.
+        key = "-----BEGIN PRIVATE KEY-----\n" + ("MIIEvQIBADANBgkqhkiG9w0BAQEFAASC" * 400) + "\n-----END PRIVATE KEY-----"
+        big = self.candidates(1, severity="critical")
+        big[0]["excerpt"] = key
+        rec = self.dir / "rec.json"
+        rc, _, err = self.from_manifest(rec, self.child_manifest(candidates=big))
+        self.assertEqual(rc, 0, err)
+        excerpt = audit_report.load_record_file(str(rec), AUDIT)["findings"][0]["evidence"]["excerpt"]
+        self.assertIn("redacted by audit_report.py", excerpt)
+        self.assertNotIn("MIIEvQIBADANBgkqhkiG9w0BAQEFAASC", excerpt)
+
     def test_a_cluster_that_fits_carries_no_left_out_note(self):
         rec = self.dir / "rec.json"
         self.assertEqual(self.from_manifest(rec, self.child_manifest(candidates=self.candidates(5)))[0], 0)

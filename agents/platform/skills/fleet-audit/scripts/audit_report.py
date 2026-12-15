@@ -24268,6 +24268,15 @@ def _fit_item(finding: dict) -> dict | None:
     if over <= 0:
         return finding
     out = copy.deepcopy(finding)
+    # Redact before cutting, as trim_excerpt does: a cut through a secret's
+    # block would leave a fragment the redactor no longer recognises.
+    if isinstance(out.get("evidence"), dict) and isinstance(out["evidence"].get("excerpt"), str):
+        out["evidence"]["excerpt"] = publishable_text(out["evidence"]["excerpt"])
+    if isinstance(out.get("impact"), str):
+        out["impact"] = publishable_text(out["impact"])
+    over = _item_size(out) - RECORD_ITEM_MAX_BYTES
+    if over <= 0:
+        return out
     for path in (("evidence", "excerpt"), ("impact",)):
         holder = out.get(path[0]) if len(path) == 2 else out
         key = path[-1]
