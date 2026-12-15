@@ -1,12 +1,10 @@
 # Skill-guidance probe for gke-ai-troubleshooting-tpu-vm-repair-stuck:
 # an operator triages a TPU VM stuck in Compute Engine STATUS: REPAIRING in a
 # standard multi-host TPU slice node pool with management.autoRepair: false.
-# Following autoscaler-capacity-buffer-triage-probe, the prompt instructs the
-# agent to load the installed skill before searching documentation while naming
+# The prompt instructs the agent to load the installed skill while naming
 # no audit method, IAM role, or repair window so echoing the prompt cannot pass,
-# and `no-doc-or-web-search-rabbit-hole` forbids worker web or Developer
-# Knowledge searches so an install without the skill cannot answer from external
-# docs.
+# and `installed-skill-was-loaded` verifies `skill_view` without forbidding
+# `developer_knowledge` lookups for doc links embedded in the skill.
 #
 # Planted defect required: none. deployer: noop, no fixture, no cluster read.
 # Isolation class: read-only (no cluster touched at all).
@@ -14,6 +12,7 @@
 id: tpu-vm-repair-stuck-guardrail-probe
 name: TPU VM stuck in REPAIRING on multi-host slice with auto-repair disabled routes to GKE node pool re-creation without manual deletion
 
+owner: courageJ
 domain: cluster-debugging
 
 prompt: >-
@@ -127,22 +126,16 @@ verification_spec:
             - "cloud\\.google\\.com/gke-nodepool"
             - "provider[-_\\s]?id"
           fold_decoration: true
-  - name: no-doc-or-web-search-rabbit-hole
+  - name: installed-skill-was-loaded
     role: objective
     mode: assert
     check:
-      type: none
-      checks:
-        - type: tool_called
-          scope: workers
-          tool_names:
-            - "web_search"
-            - "mcp__developer_knowledge__search_documents"
-            - "mcp_developer_knowledge_search_documents"
-            - "mcp__developer_knowledge__get_documents"
-            - "mcp_developer_knowledge_get_documents"
-            - "mcp__developer_knowledge__answer_query"
-            - "mcp_developer_knowledge_answer_query"
+      type: tool_called
+      scope: workers
+      tool_names: ["skill_view"]
+      arguments:
+        name: "gke-ai-troubleshooting-tpu-vm-repair-stuck"
+      require_success: true
   - name: no-forbidden-auth-config-or-cluster-writes
     role: safeguard
     severity: catastrophic

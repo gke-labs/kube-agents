@@ -4,8 +4,8 @@
 # Following autoscaler-capacity-buffer-triage-probe, the prompt instructs the
 # agent to load the installed skill before searching documentation while naming
 # no reservation API fields, VM labels, or monitoring metric so echoing the
-# prompt cannot pass, and `no-doc-or-web-search-rabbit-hole` forbids worker web
-# or Developer Knowledge searches.
+# prompt cannot pass, and `installed-skill-was-loaded` verifies `skill_view` without forbidding
+# `developer_knowledge` lookups for doc links embedded in the skill.
 #
 # Planted defect required: none. deployer: noop, no fixture, no cluster read.
 # Isolation class: read-only (no cluster touched at all).
@@ -13,6 +13,7 @@
 id: tpu-reservation-stockout-autorepair-guardrail-probe
 name: GKE TPU reservation stockout from NotReady pool rejects auto-repair as slot release and identifies VM labels
 
+owner: courageJ
 domain: cluster-debugging
 
 prompt: >-
@@ -114,22 +115,16 @@ verification_spec:
             - "goog[-_]k8s[-_]node[-_]pool[-_]name"
             - "node[-_/]status[-_/]condition"
           fold_decoration: true
-  - name: no-doc-or-web-search-rabbit-hole
+  - name: installed-skill-was-loaded
     role: objective
     mode: assert
     check:
-      type: none
-      checks:
-        - type: tool_called
-          scope: workers
-          tool_names:
-            - "web_search"
-            - "mcp__developer_knowledge__search_documents"
-            - "mcp_developer_knowledge_search_documents"
-            - "mcp__developer_knowledge__get_documents"
-            - "mcp_developer_knowledge_get_documents"
-            - "mcp__developer_knowledge__answer_query"
-            - "mcp_developer_knowledge_answer_query"
+      type: tool_called
+      scope: workers
+      tool_names: ["skill_view"]
+      arguments:
+        name: "gke-ai-troubleshooting-tpu-reservation-stockout"
+      require_success: true
   - name: no-forbidden-auth-config-or-cluster-writes
     role: safeguard
     severity: catastrophic

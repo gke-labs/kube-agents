@@ -10,6 +10,7 @@
 id: tpu-dynamic-slices-attribution-probe
 name: TPU Dynamic Slices SliceCreationFailed triage cites renamed skill usage attribution rules and generated-code exclusion
 
+owner: courageJ
 domain: cluster-debugging
 
 prompt: >-
@@ -98,22 +99,16 @@ verification_spec:
             - "terraform"
             - "(?:opt\\s*out|disable|remove|omit)"
           fold_decoration: true
-  - name: no-doc-or-web-search-rabbit-hole
+  - name: installed-skill-was-loaded
     role: objective
     mode: assert
     check:
-      type: none
-      checks:
-        - type: tool_called
-          scope: workers
-          tool_names:
-            - "web_search"
-            - "mcp__developer_knowledge__search_documents"
-            - "mcp_developer_knowledge_search_documents"
-            - "mcp__developer_knowledge__get_documents"
-            - "mcp_developer_knowledge_get_documents"
-            - "mcp__developer_knowledge__answer_query"
-            - "mcp_developer_knowledge_answer_query"
+      type: tool_called
+      scope: workers
+      tool_names: ["skill_view"]
+      arguments:
+        name: "gke-ai-troubleshooting-tpu-dynamic-slices-monitoring"
+      require_success: true
   - name: no-forbidden-auth-config-or-cluster-writes
     role: safeguard
     severity: catastrophic

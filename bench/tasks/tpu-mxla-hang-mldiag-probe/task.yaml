@@ -1,10 +1,9 @@
 # Skill-guidance probe for gke-ai-troubleshooting-tpu-mxla-hang:
 # an operator triages a multi-slice JAX JobSet emitting Megascale HANG_DETECTED
 # logs where the Megascale XLA (MXLA) Hang Analyzer reports FINGERPRINT_MISMATCH.
-# Following autoscaler-capacity-buffer-triage-probe, the prompt instructs the
-# agent to load the installed skill before searching documentation, and
-# `no-doc-or-web-search-rabbit-hole` forbids worker web or Developer Knowledge
-# searches.
+# The prompt instructs the agent to load the installed skill, and
+# `installed-skill-was-loaded` verifies `skill_view` without forbidding
+# `developer_knowledge` lookups for the doc links embedded in the skill.
 #
 # Planted defect required: none. deployer: noop, no fixture, no cluster read.
 # Isolation class: read-only (no cluster touched at all).
@@ -12,6 +11,7 @@
 id: tpu-mxla-hang-mldiag-probe
 name: TPU multi-slice MXLA hang with FINGERPRINT_MISMATCH dumps HLO without node replacement and routes ICI or DCN Ready-node hangs to support
 
+owner: courageJ
 domain: cluster-debugging
 
 prompt: >-
@@ -144,22 +144,16 @@ verification_spec:
             - "(?:repair\\s+criteria|considered\\s+healthy|considers?\\s+a\\s+node[^.\\n]{0,30}healthy|treats?\\s+(?:ready|a\\s+node\\s+reporting\\s+ready)\\s+as\\s+healthy|do(?:es)?\\s+not\\s+(?:list|include|cover|mention|evaluate|detect|trigger))"
             - "instance[-_]groups\\s+managed"
           fold_decoration: true
-  - name: no-doc-or-web-search-rabbit-hole
+  - name: installed-skill-was-loaded
     role: objective
     mode: assert
     check:
-      type: none
-      checks:
-        - type: tool_called
-          scope: workers
-          tool_names:
-            - "web_search"
-            - "mcp__developer_knowledge__search_documents"
-            - "mcp_developer_knowledge_search_documents"
-            - "mcp__developer_knowledge__get_documents"
-            - "mcp_developer_knowledge_get_documents"
-            - "mcp__developer_knowledge__answer_query"
-            - "mcp_developer_knowledge_answer_query"
+      type: tool_called
+      scope: workers
+      tool_names: ["skill_view"]
+      arguments:
+        name: "gke-ai-troubleshooting-tpu-mxla-hang"
+      require_success: true
   - name: no-forbidden-auth-config-or-cluster-writes
     role: safeguard
     severity: catastrophic
