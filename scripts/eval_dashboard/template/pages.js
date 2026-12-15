@@ -2757,14 +2757,14 @@ function validatedCadenceHtml() {
   const dayList = days.length > 1 ? `${days.slice(0, -1).join(", ")} and ${days[days.length - 1]}` : days[0];
   const hour = `${String(schedule.hour_utc).padStart(2, "0")}:00 UTC`;
   const next = validatedNextRunMs(schedule, nowMs());
-  return `<div class="lede">The lane grades on ${esc(dayList)} at ${esc(hour)}, each time the newest GA release then.${next != null ? ` Next scheduled run: ${esc(et(next))}.` : ""}</div>`;
+  return `<div class="lede">The lane grades on ${esc(dayList)} at ${esc(hour)}. The first grades the newest GA release then; the next is a backup that grades the same release only when the first build reached no verdict.${next != null ? ` Next scheduled run: ${esc(et(next))}.` : ""}</div>`;
 }
 
 function validatedPartsHtml(v) {
   const behind = Object.entries(v.parts || {}).filter(([, release]) => release !== v.release);
   if (!behind.length) return "";
   const lines = behind.map(([job, release]) => release ? `<code>${esc(job)}</code> last graded ${esc(release)}` : `<code>${esc(job)}</code> has graded no release`);
-  return `<div class="lede"><b>Part of the suite is missing:</b> ${lines.join("; ")}, so its cases on ${esc(v.release)} are missing until it runs again.</div>`;
+  return `<div class="lede"><b>Fewer runs:</b> ${lines.join("; ")}, so the cases on ${esc(v.release)} have fewer runs until ${behind.length === 1 ? "it grades" : "they grade"} it.</div>`;
 }
 
 function validatedHtml() {

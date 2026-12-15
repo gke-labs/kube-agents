@@ -52,18 +52,18 @@ GSUTIL_TIMEOUT_SECONDS = 60
 
 def _gsutil_ls(prefix: str) -> list[str]:
     try:
-        result = subprocess.run(["gsutil", "ls", prefix], capture_output=True, text=True, check=False, timeout=GSUTIL_TIMEOUT_SECONDS)
-    except subprocess.TimeoutExpired:
+        result = subprocess.run(["gsutil", "ls", prefix], capture_output=True, check=False, timeout=GSUTIL_TIMEOUT_SECONDS)
+    except (OSError, subprocess.TimeoutExpired):
         return []
-    return result.stdout.splitlines() if result.returncode == 0 else []
+    return result.stdout.decode(errors="replace").splitlines() if result.returncode == 0 else []
 
 
 def _gsutil_cat(url: str) -> str | None:
     try:
-        result = subprocess.run(["gsutil", "cat", url], capture_output=True, text=True, check=False, timeout=GSUTIL_TIMEOUT_SECONDS)
-    except subprocess.TimeoutExpired:
+        result = subprocess.run(["gsutil", "cat", url], capture_output=True, check=False, timeout=GSUTIL_TIMEOUT_SECONDS)
+    except (OSError, subprocess.TimeoutExpired):
         return None
-    return result.stdout if result.returncode == 0 else None
+    return result.stdout.decode(errors="replace") if result.returncode == 0 else None
 
 
 def _json_object(text: str | None) -> dict | None:
@@ -80,7 +80,10 @@ def _started_at(doc: dict | None) -> datetime | None:
     stamp = (doc or {}).get(STARTED_KEY_TIMESTAMP)
     if isinstance(stamp, bool) or not isinstance(stamp, (int, float)):
         return None
-    return datetime.fromtimestamp(stamp, tz=timezone.utc)
+    try:
+        return datetime.fromtimestamp(stamp, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
 
 
 def decide(newest_ga, job, build, now, *, logs_root=LOGS_ROOT, ls=None, cat=None) -> tuple:

@@ -7409,10 +7409,13 @@ SCOPE_TOTAL=$(( (${#SCOPE_EXCLUDE_LINES[@]} + ${#SCOPE_HOLD_LINES[@]}) * EVAL_RE
 # its first unit: the time, the cases in the matrix and the repetitions each. The
 # marker only informs a reader of the build, so it is best effort: with no artifact
 # directory it writes nothing, and a failed write is a warning, never a stopped eval.
+# awk prints the repetitions as JSON's plain integer for every spelling the
+# EVAL_REPETITIONS check accepts (02, +3).
 write_grading_started() {
   [ -n "${ARTIFACT_DIR:-}" ] && [ -n "${EVAL_GRADING_STARTED_FILE:-}" ] || return 0
   printf '{"started_at": "%s", "cases": %s, "repetitions": %s}\n' \
-    "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" "${#TASK_NAMES[@]}" "${EVAL_REPETITIONS}" \
+    "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" "${#TASK_NAMES[@]}" \
+    "$(awk -v r="${EVAL_REPETITIONS}" 'BEGIN { printf "%d", r }')" \
     > "${ARTIFACT_DIR}/${EVAL_GRADING_STARTED_FILE}" \
     || echo "WARNING: could not write ${ARTIFACT_DIR}/${EVAL_GRADING_STARTED_FILE}" >&2
 }
