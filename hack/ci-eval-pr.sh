@@ -7405,20 +7405,24 @@ while IFS= read -r SCOPE_LINE; do
 done <<<"${SCOPE_HOLD_CASES:-}"
 SCOPE_TOTAL=$(( (${#SCOPE_EXCLUDE_LINES[@]} + ${#SCOPE_HOLD_LINES[@]}) * EVAL_REPETITIONS ))
 
-# write_grading_started: EVAL_GRADING_STARTED_FILE, when the fan-out launches its
-# first unit: the time, the cases in the matrix and the repetitions each.
+# write_grading_started: EVAL_GRADING_STARTED_FILE, just before the fan-out launches
+# its first unit: the time, the cases in the matrix and the repetitions each. The
+# marker only informs a reader of the build, so it is best effort: with no artifact
+# directory it writes nothing, and a failed write is a warning, never a stopped eval.
 write_grading_started() {
+  [ -n "${ARTIFACT_DIR:-}" ] && [ -n "${EVAL_GRADING_STARTED_FILE:-}" ] || return 0
   printf '{"started_at": "%s", "cases": %s, "repetitions": %s}\n' \
     "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" "${#TASK_NAMES[@]}" "${EVAL_REPETITIONS}" \
-    > "${ARTIFACT_DIR}/${EVAL_GRADING_STARTED_FILE}"
+    > "${ARTIFACT_DIR}/${EVAL_GRADING_STARTED_FILE}" \
+    || echo "WARNING: could not write ${ARTIFACT_DIR}/${EVAL_GRADING_STARTED_FILE}" >&2
 }
 
 profile_begin "task fan-out: $((LIVE_TOTAL + UNIT_TOTAL + WRITER_TOTAL + SCOPE_TOTAL + CLUSTER_TOTAL + DEFERRED_TOTAL)) units, parallelism=${EVAL_TASK_PARALLELISM}${DEFERRED_CASES:+, deferred until the first-run stage of the install is done: ${DEFERRED_CASES}}"
+write_grading_started
 # The cards fence_live_cards may archive are the ones filed from here on (the
 # board's created_at, which the gateway pod stamps); the install's own earlier
 # cards are left alone.
 EVAL_FANOUT_STARTED_EPOCH="$(date -u +%s)"
-write_grading_started
 run_replay_lane_live_arm
 # The deferred units number themselves past every unit the main shell launches (run_deferred_units).
 DEFERRED_UNIT_SEQ_BASE=$((${UNIT_SEQ:-0} + UNIT_TOTAL + WRITER_TOTAL + SCOPE_TOTAL + CLUSTER_TOTAL))
