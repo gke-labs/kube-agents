@@ -298,6 +298,23 @@ CLOSED_PROPOSAL_STATE = "closed"
 
 # The neutral state of a proposal still open, the same adapters' spelling.
 OPEN_PROPOSAL_STATE = "open"
+# The verb that answers the kept listing of the install's open proposals, its
+# one optional field, the longest age that field may name (a week), and the
+# refusal of a broker that keeps no listing.
+PROPOSAL_LISTING_VERB = "proposal-listing"
+PROPOSAL_LISTING_MAX_AGE_FIELD = "maxAge"
+# The field that names the one repository a `proposal-listing` request asks for.
+PROPOSAL_LISTING_REPOSITORY_FIELD = "repository"
+PROPOSAL_LISTING_MAX_AGE_SECONDS = 7 * 24 * 3600
+PROPOSAL_LISTING_UNAVAILABLE_CODE = "PROPOSAL_LISTING_UNAVAILABLE"
+PROPOSAL_LISTING_UNAVAILABLE_STATUS = 503
+# What the refusal says: the broker's role keeps no listing, or the install
+# has it off (`switch` is the environment variable that turns it on).
+PROPOSAL_LISTING_NOT_KEPT_MESSAGE = "the listing of open proposals is not kept on this broker"
+PROPOSAL_LISTING_OFF_MESSAGE = (
+    "the listing of open proposals is off on this install (set {switch}=on to turn it on), "
+    "so no open proposals are listed and nothing is refreshed"
+)
 
 # `proposal-claim`'s forge check: the proposal the claim names must have been
 # created at most CLAIM_WINDOW_SECONDS ago, the life of the claim token the
@@ -1404,6 +1421,13 @@ class VcsBroker:
         # The one count of forge API calls (`forge_budget`). Every transport
         # this broker builds is counted by it; None counts nothing.
         self.forge_budget = budget
+        # The kept listings of the install's open proposals
+        # (`proposal_listing.ProposalListing`), set by whoever starts the
+        # refresh; None serves no `proposal-listing`.
+        self.proposal_listings: Any = None
+        # The environment variable that turns the listing on, set while the
+        # listing is off; "" otherwise (`credential_proxy.start_proposal_listing`).
+        self.proposal_listings_off: str = ""
         self.on_decision_memory_check = on_decision_memory_check
         self._allowed_commit_emails = allowed_commit_emails
         self._auto_label_risk = bool(auto_label_risk)
@@ -3920,6 +3944,7 @@ class VcsBroker:
                                 prop["labels"] = list(risk_res["applied_labels"])
                 if self._track_record_reader is not None:
                     self._best_effort_track_record(self._bind(send_payload), send_payload, prop)
+                self._note_opened(send_payload, prop)
         if not_a_draft is not None:
             # Raised only now: the proposal is open on the forge, so it has
             # had its risk verdict and track record like any other.
@@ -4018,6 +4043,45 @@ class VcsBroker:
         refusal = ProposalOpenedNotDraft(f"{DRAFT_NOT_MADE_LEAD} {where} {DRAFT_NOT_MADE_NEXT}", status=409, **fields)
         refusal.created = created
         return refusal
+
+    def _note_opened(self, payload: dict[str, Any], proposal: dict[str, Any]) -> None:
+        """Add a proposal this broker just opened to the kept listing, so its readers see it before the next refresh."""
+        if self.proposal_listings is None:
+            return
+        try:
+            bound = self._bind(payload)
+            self.proposal_listings.opened(bound.forge, bound.repo, proposal)
+        except Exception as exc:  # noqa: BLE001 -- the proposal is open; the next refresh lists it
+            LOGGER.warning("proposal listing: an opened proposal was not added type=%s", type(exc).__name__)
+
+    def proposal_listing(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """The kept listing of the install's open proposals, read from memory; no forge call.
+
+        `repository` answers that one repository, and without it every managed
+        one. `maxAge` is the oldest listing, in seconds, the caller accepts: a
+        repository read longer ago, or never since the broker started, is
+        answered `unknown` with no rows (`proposal_listing.ProposalListing.read`).
+        """
+        if self.proposal_listings is None:
+            raise WorkspaceError(
+                PROPOSAL_LISTING_OFF_MESSAGE.format(switch=self.proposal_listings_off)
+                if self.proposal_listings_off
+                else PROPOSAL_LISTING_NOT_KEPT_MESSAGE,
+                status=PROPOSAL_LISTING_UNAVAILABLE_STATUS,
+                code=PROPOSAL_LISTING_UNAVAILABLE_CODE,
+            )
+        max_age = payload.get(PROPOSAL_LISTING_MAX_AGE_FIELD)
+        if max_age is not None and (
+            isinstance(max_age, bool) or not isinstance(max_age, (int, float)) or not 0 <= max_age <= PROPOSAL_LISTING_MAX_AGE_SECONDS
+        ):
+            raise WorkspaceError(
+                f"{PROPOSAL_LISTING_MAX_AGE_FIELD} must be a number of seconds from 0 to {PROPOSAL_LISTING_MAX_AGE_SECONDS}"
+            )
+        scope = None
+        if payload.get(PROPOSAL_LISTING_REPOSITORY_FIELD):
+            forge, repo = self.registry.resolve(payload.get(PROPOSAL_LISTING_REPOSITORY_FIELD))
+            scope = self.proposal_listings.scope(forge, repo)
+        return self.proposal_listings.read(max_age=max_age, scope=scope)
 
     def proposal_claim(self, payload: dict[str, Any]) -> dict[str, Any]:
         """`{url, number, title, state, draft}` when the forge says this install just opened the proposal.
@@ -6862,6 +6926,7 @@ VCS_VERBS = frozenset(
         "publish",
         "proposal-create",
         "proposal-list",
+        PROPOSAL_LISTING_VERB,
         "proposal-view",
         "proposal-comment",
         "issue-create",
@@ -6905,6 +6970,7 @@ def route_table(broker: VcsBroker) -> dict[str, Callable[[dict], dict]]:
         "publish": broker.publish,
         "proposal-create": broker.proposal_create,
         "proposal-list": broker.proposal_list,
+        PROPOSAL_LISTING_VERB: broker.proposal_listing,
         "proposal-view": broker.proposal_view,
         "proposal-comment": broker.proposal_comment,
         "issue-create": broker.issue_create,
@@ -6951,6 +7017,7 @@ __all__ = [
     "batch_repositories",
     "PROPOSE_VERBS",
     "PROPOSAL_DRAFT_ENV",
+    "PROPOSAL_LISTING_VERB",
     "WRITE_MODE_ENV",
     "WRITE_MODE_NONE",
     "WRITE_MODE_PROPOSE",

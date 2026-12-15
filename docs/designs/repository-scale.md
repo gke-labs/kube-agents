@@ -1,7 +1,8 @@
 # Repositories at Scale: a Higher Limit and One Forge-Call Budget
 
-**Status:** proposed 2026-12-09. Issue: gke-labs/kube-agents#6363. Section 5's budget is built,
-less the parts section 15 lists; nothing else in this document is. It extends section 6 of [`version-control-support.md`](version-control-support.md), which
+**Status:** proposed 2026-12-09. Issue: gke-labs/kube-agents#6363. Section 5's budget and section
+6.4's shared listing are built, each less the parts section 15 lists; nothing else in this document
+is. It extends section 6 of [`version-control-support.md`](version-control-support.md), which
 owns the `forges` and `repositories` lists, and it changes five statements of
 [`proposal-outcome-readings.md`](proposal-outcome-readings.md), listed in section 6.4.
 
@@ -533,11 +534,23 @@ The first statement exists because the sweep's readings are all-or-nothing and m
 which is right for a dashboard and wrong to decide from. The shared listing has its own contract:
 
 - it is kept per repository, each with its own read time, never all-or-nothing;
-- an answer served from it carries, for each repository, the time its rows were read;
-- a caller may state the oldest age it accepts, and a repository older than that, or never read
-  since the broker started, is answered "unknown", never with rows passed off as current;
+- an answer served from it carries, for each repository, the time its rows were read: the time
+  the listing of that repository began, however long it took;
+- a caller may state the oldest age it accepts, and a repository older than that, not read yet since
+  the broker started (`never_listed`), with no listing because the refreshes tried so far failed
+  (`read_failed`, with their count), refused by the forge as missing or not readable, or holding more
+  open pull requests than a refresh reads to their end, is answered "unknown" with the reason, never
+  with rows passed off as current;
 - the readings sweep reads it only as the signal above and keeps its own rule for withholding a
   reading.
+
+**Switch.** The listing is off unless `CREDENTIAL_PROXY_VCS_PROPOSAL_LISTING=on` (or `true`, `1`,
+`yes`) is set in `spec.deployment.env`, because no job reads it yet and its refresh would spend
+forge quota for nothing. Off, the broker starts no refresh, makes no forge or identity call for it,
+and refuses `proposal-listing` with 503 `PROPOSAL_LISTING_UNAVAILABLE` and a message that names the
+switch. Unset or `off` leaves it off, and so does any other value, with a warning. The change that
+adds the first reader turns it on by default; installs that share one App installation, as the eval
+lanes do, then set it off as they set the readings sweep's switch.
 
 Where step 1 is an ordinary API call this removes the largest single spender of section 3. On GitHub
 it takes the same load off the search quota.
@@ -603,25 +616,46 @@ repository that has a listing was listed after the reservation was made. Without
 listing could miss the reservation's pull request at the moment the reservation is dropped.
 
 An old listing can over-count, by a pull request a person merged or closed since. It under-counts
-only by a pull request reopened since the listing, until the next refresh. So the install's limit
-holds on a slow forge and under a hold.
+in two ways, each until the next refresh. One is a pull request reopened since the listing. The
+other is only in a repository with more than one page of open pull requests: the pages are read by
+number with no snapshot, so a pull request merged or closed between two page reads moves the rows
+after it up by one, and the open pull request that crosses the page boundary is skipped by that
+refresh. A listing that a hold stops between two pages goes on from the next page when the hold
+ends, so the time between its page reads, and with it the chance of a skipped row, grows by the
+hold. So the install's limit holds on a slow forge and under a hold, except by such a skipped row
+for one refresh.
 
-A refresh is one call for one repository's open proposals. It ends in one of four ways:
+A refresh is one call for one repository's open proposals, or one call a page where a repository
+has more than a page of them. The first refresh for each credential after a start also makes one
+identity call, to learn the login whose proposals are the install's. It ends in one of four ways:
 
-| The call's outcome                                                                                               | What the broker does                                                                                                      |
-| ---------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| The forge returns the list                                                                                       | Stores it as the repository's listing and clears its count of failures                                                    |
-| No usable answer: a timeout, a connection error, a server error from the forge, or an answer that cannot be read | A failed refresh. A repository that has a listing keeps it; one never listed since the start has one more failure counted |
-| The forge refuses the repository as missing or not readable                                                      | Not a failure: the repository counts as holding none at once                                                              |
-| The forge refuses for rate limit, or the broker holds the call                                                   | Not a failure: the repository stays as it was and is tried again                                                          |
+| The call's outcome                                                                                               | What the broker does                                                                                                                                |
+| ---------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The forge returns the list                                                                                       | Stores it as the repository's listing and clears its count of failures                                                                              |
+| No usable answer: a timeout, a connection error, a server error from the forge, or an answer that cannot be read | A failed refresh. A repository that has a listing keeps it; one never listed since the start has one more failure counted and answers `read_failed` |
+| The forge refuses the repository as missing or not readable                                                      | Not a failure: the repository counts as holding none at once                                                                                        |
+| The forge refuses for rate limit, or the broker holds the call                                                   | Not a failure: the repository stays as it was and is tried again                                                                                    |
+
+One failed refresh has its own reason, `too_many_open`: the repository holds more open pull requests
+than a refresh reads to their end. The Gitea adapter reads 20 pages of 50 and needs an empty page to
+know the list ended, so it reads a repository to its end up to 950 open pull requests, and fewer on a
+Gitea whose pages are smaller than 50; the `limit` it reports is 1000 either way. On every forge the
+refresh itself stops after 100 pages of 100. The forge answered, so this is not counted as a
+failure and the repository never counts as holding none for it. The broker logs one warning when it
+starts and one when the repository is listed again. What the repository answers depends on whether it
+had a listing before. With none, or with one older than the caller accepts, the answer is "unknown"
+with that reason, the number of rows the refresh reads and a sentence saying so. With a listing from
+before that the caller still accepts, the answer stays "listed" with those rows and their read time,
+and carries the same reason and number with a sentence saying the rows are from the last listing
+before and are not refreshed.
 
 Three cases have no usable listing:
 
 - after a broker start no repository has been listed yet. The first refresh of each repository after
   a start runs as priority 1 while the forge reports more quota left than the reserve, and as
   priority 2 otherwise. So the pass never spends the reserve, and a broker that keeps restarting
-  cannot either. The pass is one call a repository on the per-repository path and takes a few
-  minutes at 800. Until a repository is listed the count is unknown, so a restart when the quota is
+  cannot either. The pass is one call a repository on the per-repository path, and one identity
+  call for each credential, and takes a few minutes at 800. Until a repository is listed the count is unknown, so a restart when the quota is
   already at the reserve leaves the count unknown until the reset. That is the one case in this
   design where an incident's pull request waits on the quota;
 - a repository the forge refuses as missing or not readable, by the provider's error code and not
@@ -940,9 +974,42 @@ and the build pull request that depends on one settles it and reports the result
   into the broker.
 - How large the kept folder gets at 800 repositories, in particular for repositories with no
   intent file, whose whole tree the search reads today.
-- The exact metric names and label sets of the lag, listing-age and incident-count series
-  (section 9), in the style of the existing `kubeagents_vcs_*` series.
+- The exact metric name and label set of the incident-count series (section 9), in the style of
+  the existing `kubeagents_vcs_*` series. The lag and listing-age series are built:
+  `kubeagents_vcs_forge_job_lag_seconds{job}` and
+  `kubeagents_vcs_forge_proposal_listing_oldest_age_seconds`.
 - `post_merge_check.py` and `chat_delivery_watch.py` were not traced for per-repository loops.
+
+### What the shared listing does not do yet
+
+The shared listing of section 6.4 is built on its own (`agents/platform/scripts/proposal_listing.py`):
+the broker, on an install that turns it on, refreshes it every 10 minutes as `proposal-listing` and answers it through the
+`proposal-listing` verb, for one repository or for every repository it keeps a listing for (the
+managed list less the project repositories), with each repository's read time and the "unknown"
+answer.
+
+A refresh that the budget holds, or that the forge refuses for rate limit, stops the pass ("What a
+job does when it is held"). A listing stopped between two pages keeps the pages it has read and
+goes on from the next one, so every call the budget allows moves it forward. When the pass goes on,
+the broker reads the managed list again and reads no repository that has left it. A forge refusal
+that names no wait is tried again after 60 seconds, and each such refusal in a row doubles the
+wait, up to one hour.
+
+These parts come with later changes:
+
+- No job reads it. The conversation sweep, the incident count and the readings sweep's step 1 each
+  move onto it in their own change.
+- Every forge takes the per-repository path. The batch verb of section 6.1 is built, and the
+  refresh does not call it yet.
+- The listing call sends no tag (section 6.2), so an unchanged listing still costs a call.
+- The author is compared in the broker on every forge.
+- A first refresh is priority 1 only while the forge has reported, for that repository's quota (its
+  host and scope), a count above the reserve in a window that has not ended. It is priority 2 on a
+  forge that reports no count, for the first call on each quota after a start, and again once a
+  reported window has ended, until a call reports the next one.
+- The broker keeps no list of repositories counted as holding none. A repository the forge refuses,
+  and one with no listing whose refresh failed, from the first failure, is answered "unknown". The
+  list, its warnings, its metric and its bound (sections 7 and 9) come with the incident count.
 
 ### What the budget does not do until a job is moved onto it
 
@@ -952,8 +1019,9 @@ job. The request path on GitHub reports its reading: `gh api --include` prints t
 before the body, and the CLI transport reads the quota from them and hands on the body alone. These
 parts of section 5 come with the work that moves a job onto it:
 
-- No caller names its job, the broker's readings sweep included. Every call is priority 1, so
-  nothing is held and the held series stays at 0. Each job names itself in the change that moves it.
+- Only the refresh of the shared listing names its job (`proposal-listing`). Every other call is
+  priority 1, the broker's readings sweep included. Each job names itself in the change that moves
+  it.
 - The budget keeps one count and one window for each quota. A second limit on the same calls, as
   gitlab.com's minute beside its hour, is not kept. Every window is an hour except GitHub's search
   quota and GitLab's quota, which are a minute: the limit GitLab's answers report is the limit of
