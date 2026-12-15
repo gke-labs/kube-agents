@@ -9192,6 +9192,66 @@ class MCPVcsVerbGateTest(unittest.TestCase):
             self.assertEqual(HTTPStatus.FORBIDDEN, refused.replies[0][0])
             self.assertEqual("CALLER_VERB_FORBIDDEN", refused.replies[0][1]["code"])
 
+    def test_curator_snapshot_keeps_its_two_refusals_word_for_word(self):
+        # The dispatch asks vcs_snapshot_is_managed_only for the curator's
+        # `snapshot`. Its two refusals are the ones the role had before that
+        # function: the same status, code and text.
+        body = {"repository": "acme/infra", "paths": ["knowledge"]}
+        route = mock.Mock(return_value={"archiveBase64": ""})
+
+        # A source outside the host table, read with no credential: refused
+        # before the registry and the managed list are asked.
+        outside = self._handler("snapshot", credential_proxy.CALLER_ROLE_CURATOR, body)
+        outside.vcs.snapshot_source.side_effect = lambda repository: (
+            repository,
+            ("git.example.com", "acme/infra", "https://git.example.com/acme/infra.git"),
+        )
+        with mock.patch.object(
+            credential_proxy.vcs_broker, "route_table", return_value={"snapshot": route}
+        ), mock.patch.object(
+            credential_proxy, "repository_is_managed", side_effect=AssertionError("managed list read")
+        ):
+            outside._handle_vcs_post()
+        self.assertEqual(
+            [
+                (
+                    HTTPStatus.FORBIDDEN,
+                    {
+                        "error": "the curator caller may snapshot only managed repositories",
+                        "code": "REPOSITORY_NOT_MANAGED",
+                    },
+                )
+            ],
+            outside.replies,
+        )
+        outside.vcs.registry.resolve.assert_not_called()
+
+        # A repository on a host of the table that is not on the managed list:
+        # the managed list's own refusal.
+        unmanaged = self._handler("snapshot", credential_proxy.CALLER_ROLE_CURATOR, body)
+        with mock.patch.object(
+            credential_proxy.vcs_broker, "route_table", return_value={"snapshot": route}
+        ), mock.patch.object(credential_proxy, "repository_is_managed", return_value=False), \
+                self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
+            unmanaged._handle_vcs_post()
+        self.assertEqual(
+            [
+                (
+                    HTTPStatus.FORBIDDEN,
+                    {
+                        "error": (
+                            "this repository is not one the agent manages; register it "
+                            "in the gitops-state ConfigMap first"
+                        ),
+                        "code": "REPOSITORY_NOT_MANAGED",
+                    },
+                )
+            ],
+            unmanaged.replies,
+        )
+        unmanaged.vcs.registry.resolve.assert_called_once_with("acme/infra")
+        route.assert_not_called()
+
     def test_the_shell_and_the_roleless_principal_still_reach_every_verb(self):
         for role in (credential_proxy.CALLER_ROLE_SHELL, ""):
             for verb in sorted(vcs_broker.VCS_VERBS):

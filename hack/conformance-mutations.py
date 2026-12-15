@@ -698,8 +698,8 @@ MUTATIONS: list[Mutation] = [
         ('        if unlisted:\n            raise ValueError(\n',
          '        if False:\n            raise ValueError(\n'),
         "test_A3_the_import_checks_refuse_a_table_that_widens_the_profile_role",
-        "let snapshot into the profile verb set, and snapshot or capabilities "
-        "into the MCP one, since both are reads",
+        "let snapshot or capabilities into the MCP verb set, since both are "
+        "reads",
     ),
     Mutation(
         "A3-profile-ungated-verb-needs-no-hold",
@@ -713,6 +713,17 @@ MUTATIONS: list[Mutation] = [
         "function says no",
     ),
     Mutation(
+        "A3-profile-role-selected-verb-needs-no-hold",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    if unheld_selected:\n        raise ValueError(\n',
+         '    if False:\n        raise ValueError(\n'),
+        "test_A3_the_import_checks_refuse_a_table_that_widens_the_profile_role",
+        "stop asking at import whether vcs_snapshot_is_managed_only says yes "
+        "for a role-selected verb of the profile set, since the dispatch has "
+        "its own row -- snapshot can then be in the profile set after the "
+        "function says no",
+    ),
+    Mutation(
         "A3-profile-capabilities-skips-the-managed-list",
         "agents/platform/scripts/credential_proxy.py",
         ('                resolves = vcs_verb_asks_managed_list(role, verb) and outside is None and not batch\n',
@@ -722,6 +733,17 @@ MUTATIONS: list[Mutation] = [
         "did before, since capabilities spends no credential -- with the verb "
         "in the profile set, a profile task then learns what the install "
         "serves for any repository the registry knows",
+    ),
+    Mutation(
+        "A3-profile-snapshot-reads-a-repository-nobody-registered",
+        "agents/platform/scripts/credential_proxy.py",
+        ('                managed_only = vcs_snapshot_is_managed_only(role, verb)\n',
+         '                managed_only = verb == SNAPSHOT_VERB and role == CALLER_ROLE_CURATOR\n'),
+        "test_A3_a_profile_callers_snapshot_is_held_to_a_managed_repository",
+        "hold snapshot for the curator alone again, as the dispatch did "
+        "before, since snapshot is a read -- with the verb in the profile "
+        "set, a profile task then reads a repository that nobody registered, "
+        "and one outside the host table",
     ),
     Mutation(
         "A3-route-roles-as-a-string",
