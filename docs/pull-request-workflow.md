@@ -331,10 +331,10 @@ replaces its text and adds a comment when another pin becomes due. The run close
 pin is due; if a person closes it while a pin is due, the next run opens it again. The report cannot
 say whether some pins are due: a pin that is older than the cadence and whose registry read failed,
 a `build-time` pin by digest whose digest read failed, and a pin whose age git did not give. Such a pin is listed as not checked: it opens no issue, and it
-keeps an open issue open. Nothing writes until a maintainer starts it: a run by hand is a dry run
-that prints the action and sends only reads, a run by hand with `dry_run` off writes, and the weekly
-run writes only while the repository variable `IMAGE_PIN_TRACKING` is `on`. A run that writes
-refuses a ref that is not `main`.
+keeps an open issue open. Nothing writes until a maintainer starts it: a run by hand with `dry_run`
+left on prints the action for the tracking issue and sends only reads for it, a run by hand with
+`dry_run` off writes, and the weekly run writes only while the repository variable
+`IMAGE_PIN_TRACKING` is `on`. A run that writes refuses a ref that is not `main`.
 [`scripts/image_pin_tracking.py`](../scripts/image_pin_tracking.py) holds the rules and the text of
 the issue.
 
@@ -368,6 +368,26 @@ root, and open a pull request with the change. A Critical or High security fix d
 the weekly run or for the cooldown: bump the pin by hand at once. A run by hand with `skip_cooldown`
 on, and `dry_run` left on, gives the patch for a release that is younger than 7 days. That patch
 holds each of those four tools with a newer patch release; remove the part of a tool that must wait.
+
+The same run can file one issue for each of helm, yq and gh whose pin can move, so that a
+contributor opens the pull request. The issue has the label `ci:tool-pin` and no assignee. A
+contributor finds it by that label and claims it as
+[`agents/contributor/AGENTS.md`](../agents/contributor/AGENTS.md#claiming) says: it assigns itself.
+The text of the issue holds the `ARG` lines with their old and new values, the release, and where
+each sum comes from. A run opens at most one issue for a tool. It closes an issue as completed when
+its values are on `main`, also when the issue has an assignee or the label `needs-human`. It leaves
+each other issue that has an assignee or the label `needs-human`, and opens no issue for that tool.
+It closes an issue as not planned when the report finds another change for the tool, or none. It
+opens no second issue for a change whose issue is closed. tofu gets no issue:
+`hack/install-opentofu.sh` holds a second copy of its version, with two sums of the release
+archives that the report does not compute. Nothing writes until a maintainer starts it: a run by
+hand with `tool_pin_issues` set to `dry-run` prints each action and each text and sends only reads,
+a run by hand with `write` writes, and the weekly run writes only while the repository variable
+`TOOL_PIN_ISSUES` is `on`. A run that writes refuses a ref that is not `main`. A run with
+`skip_cooldown` on files no issue and prints no dry run of the issues. A person can still do the
+bump by hand, with the patch file or without it; the next run closes the issue of that bump.
+[`scripts/tool_pin_issues.py`](../scripts/tool_pin_issues.py) holds the rules and the text of the
+issue.
 
 Node, kubectl, leeway and gcloud stay a bump by hand. The report has a row for Node (`NODE_VERSION`
 in `deploy/docker/Dockerfile`) and a row for kubectl (`KUBECTL_VERSION` in
