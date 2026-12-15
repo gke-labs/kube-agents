@@ -613,6 +613,11 @@ shared cache:
   design turn down running evals after every merge (`docs/designs/eval-scorer.md`, "Why nightly and
   not per-merge"). It also keeps the cache fresh: right after a prompt change merges, that pull
   request's answers already use the new prompt.
+- **The re-record.** A periodic on `main` that runs the nightly's record path for only the cases
+  presubmits replay, as `eval-baseline-recorder`, when presubmits show `main`'s prompts moved since
+  the newest recording (Rollout, step 3). It is the nightly in every respect that matters for trust:
+  `main`'s code, the recorder's account, graded runs only. The presubmit lines that decide whether it
+  runs are pull-request data, so they decide only whether to spend a run, never what is served.
 
 A pull request can also **reuse its own answers** when it's re-run (a `/retest`, or a new push that
 doesn't touch a case). Lots of the 150–290 presubmit builds a weekday are re-runs of the same pull
@@ -643,12 +648,14 @@ too, but all the grant lets it do is read.
 flowchart LR
     subgraph trusted["Trusted writers (outside the eval cluster)"]
         nightly["Nightly run<br/>(saves graded runs, never replays)"]
+        rerecord["Re-record on main<br/>(the nightly's path, listed cases)"]
         copy["Merge copy job<br/>(copies a merged PR's answers)"]
     end
     pre["Pull request run<br/>(uses the pull request's code)"]
     own[("That PR's own saved answers<br/>only its own builds can write")]
     cache[("Shared replay cache<br/>bucket in kube-agents-prow")]
     nightly -- "upload" --> cache
+    rerecord -- "upload" --> cache
     pre -- "save" --> own
     own -- "on merge" --> copy
     copy -- "upload" --> cache
@@ -904,6 +911,9 @@ already run the affected cases on the new prompt, so its answers go into the cac
 merges, and the pull requests after it get hits. The nightly fills in cases no recent pull request
 ran. Until the merge copy exists, the lane keeps a run on the newest night's recorded chain when two
 nights' prompts differ, rather than drawing an older night's answer that leads off it.
+Meanwhile the re-record (Rollout, step 3) records the cases presubmits replay again on `main` once
+presubmits show a prompt change, so those cases hit from a couple of hours after the change rather
+than the next morning.
 
 ### How we keep testing the model's randomness
 
@@ -1098,6 +1108,19 @@ before stage 3 of the rollout (turning replay on):
    #1730 is fixed (or they're happy with stripping the recent-work section from the key).
    The switch a presubmit job turns it on with, case by case, is `EVAL_REPLAY_PRESUBMIT`
    ([Replay in presubmits](../../hack/replay-proxy/README.md#replay-in-presubmits)).
+
+   **The re-record.** A prompt, tool or LiteLLM change merged during the day changes every
+   key of the agents it touches, so until the next night every presubmit runs the listed cases live.
+   A periodic on `main` checks every half hour whether that happened: it reads the cache's newest
+   trusted recordings and the presubmits' shadow lines since, and triggers when runs of at least two
+   different pull requests show a front-door or platform conversation root no recording has. On a
+   trigger it runs the listed cases three times each in record mode, as the recorder, and publishes
+   as the nightly does; its build is a night of one job, so the replay lane and presubmit fetches
+   pool it as `uncompared` beside the nightly and don't anchor on it while a night of most shards
+   is in the window. It records at most four times a day and never from four hours before the
+   nightly's checkout to two hours after it. The mechanics are in
+   [Re-recording after main's prompts move](../../hack/replay-proxy/README.md#re-recording-after-mains-prompts-move).
+
 4. **Look at polling.** If shadow mode shows most of the remaining misses come from the `sleep 60`
    polling loop, fix the polling rather than the cache.
 

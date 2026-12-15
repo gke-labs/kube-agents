@@ -899,6 +899,10 @@ publish_eval_dashboard() {
     echo "eval-dashboard publish skipped: EVAL_REPLAY_LANE=true: replayed runs repeat the nightly's recordings, which is not main's live history"
     return 0
   fi
+  if [ "${EVAL_REPLAY_RERECORD:-}" = "true" ]; then
+    echo "eval-dashboard publish skipped: EVAL_REPLAY_RERECORD=true: a re-record runs five cases for the replay cache, not main's nightly history"
+    return 0
+  fi
   if [ "${EVAL_FRONT_DOOR:-platform}" = "session" ]; then
     echo "eval-dashboard publish skipped: EVAL_FRONT_DOOR=session: a front-door A/B run's record is its comparison with a platform run (scripts/eval_front_door_ab.py), not main's nightly history"
     return 0
@@ -1572,6 +1576,8 @@ prepare_replay_presubmit_cache
 # Under EVAL_REPLAY_SHADOW=true, the shadow proxy's lines and stored text go
 # to the private bucket from here on, while the eval runs (hack/ci-env.sh).
 [ "${EVAL_REPLAY_LANE:-}" = "true" ] || start_replay_shadow_collector
+# A re-record that would publish nothing stops here, before any case (hack/ci-env.sh).
+require_replay_rerecord_recording || exit 1
 export AGENT_SERVICE_NAME="platform-agent"
 export AGENT_NAMESPACE="${TARGET_NAMESPACE}"
 
@@ -4330,6 +4336,62 @@ case "${EVAL_REPLAY_LANE:-false}" in
     ;;
 esac
 
+# ─── The re-record (hack/replay-proxy/README.md, "Re-recording after main's prompts move") ───
+# EVAL_REPLAY_RERECORD=true replaces the matrix with the cases presubmits
+# replay (REPLAY_PRESUBMIT_CASES_FILE, read from this checkout, which
+# check_replay_rerecord_checkout holds to main's history), at the presubmit
+# tier's repetitions, so a recording of main's moved prompts reaches the cache
+# before the next night. The deploy installed the proxy in record mode
+# (resolve_replay_shadow refuses anything else), and the collector publishes as
+# the nightly's does. Like the lane it appends nothing to the evidence store
+# and publishes no dashboard: five cases recorded at an hour of their own would
+# skew the nightly's rates.
+case "${EVAL_REPLAY_RERECORD:-false}" in
+  false) ;;
+  true)
+    if [ "${EVAL_TIER}" != "presubmit" ] || [ -n "${LANE_CASES_FILE}" ] || [ "${EVAL_REPLAY_LANE:-false}" = "true" ] \
+      || [ "${EVAL_REPLAY_PRESUBMIT:-false}" = "true" ] || [ "${EVAL_FLEET_AUDIT_LANE:-false}" = "true" ] \
+      || [ "${EVAL_NIGHTLY_PART:-all}" != "all" ] || [ -n "${EVAL_REASONING_EFFORT:-}" ]; then
+      echo "ERROR: EVAL_REPLAY_RERECORD=true runs its own roster on GitHub at the default effort; unset EVAL_TIER (${EVAL_TIER}), EVAL_FORGE (${EVAL_FORGE}), EVAL_REPLAY_LANE, EVAL_REPLAY_PRESUBMIT, EVAL_FLEET_AUDIT_LANE, EVAL_NIGHTLY_PART and EVAL_REASONING_EFFORT." >&2
+      exit 1
+    fi
+    if [ "${JOB_TYPE:-}" != "periodic" ]; then
+      echo "ERROR: EVAL_REPLAY_RERECORD=true runs only as a periodic on main, not with JOB_TYPE='${JOB_TYPE:-}'." >&2
+      exit 1
+    fi
+    check_replay_rerecord_checkout "${SCRIPT_DIR}/.." || exit 1
+    RERECORD_CASES_PATH="${SCRIPT_DIR}/../${REPLAY_PRESUBMIT_CASES_FILE}"
+    RERECORD_TASKS=()
+    while IFS= read -r ENTRY; do
+      [ -n "${ENTRY}" ] || continue
+      if ! [[ "${ENTRY}" =~ ${REPLAY_PRESUBMIT_CASE_RE} ]]; then
+        echo "ERROR: ${REPLAY_PRESUBMIT_CASES_FILE}: '${ENTRY}' is not a case id." >&2
+        exit 1
+      fi
+      ENTRY="./tasks/${ENTRY}/task.yaml"
+      if ! list_has_line "${PRESUBMIT_ENTRIES}" "${ENTRY}"; then
+        echo "ERROR: ${REPLAY_PRESUBMIT_CASES_FILE}: '${ENTRY}' is not in ${EVAL_PRESUBMIT_CASES_FILE}; only a case presubmits replay is re-recorded." >&2
+        exit 1
+      fi
+      if [ "${#RERECORD_TASKS[@]}" -gt 0 ] && list_has_line "$(printf '%s\n' "${RERECORD_TASKS[@]}")" "${ENTRY}"; then
+        echo "ERROR: ${REPLAY_PRESUBMIT_CASES_FILE}: '${ENTRY}' is listed twice." >&2
+        exit 1
+      fi
+      RERECORD_TASKS+=("${ENTRY}")
+    done <<< "$(roster_entries "${RERECORD_CASES_PATH}")"
+    if [ "${#RERECORD_TASKS[@]}" -eq 0 ]; then
+      echo "ERROR: ${REPLAY_PRESUBMIT_CASES_FILE} names no case; the re-record would record nothing." >&2
+      exit 1
+    fi
+    TASKS=("${RERECORD_TASKS[@]}")
+    echo "EVAL_REPLAY_RERECORD=true: re-recording ${#TASKS[@]} case(s) ${REPLAY_PRESUBMIT_CASES_FILE} lists, ${EVAL_REPETITIONS:-3} repetition(s) each; nothing is appended to the evidence store"
+    ;;
+  *)
+    echo "ERROR: EVAL_REPLAY_RERECORD must be 'true' or 'false', got '${EVAL_REPLAY_RERECORD}'." >&2
+    exit 1
+    ;;
+esac
+
 # ─── The fleet-audit lane (#7832) ─────────────────────────────────────────────
 # EVAL_FLEET_AUDIT_LANE=true appends the cases in
 # hack/eval/fleet-audit-lane-cases.txt, the scheduled-audit canaries, to this
@@ -5360,6 +5422,10 @@ fi
 if [ "${EVAL_REPLAY_LANE:-}" = "true" ]; then
   echo "EVAL_REPLAY_LANE=true: rung 4 is disarmed on the replay lane, which gates nothing."
 fi
+# Nor on a re-record, whose verdict is only whether it recorded.
+if [ "${EVAL_REPLAY_RERECORD:-}" = "true" ]; then
+  echo "EVAL_REPLAY_RERECORD=true: rung 4 is disarmed on the re-record, which gates nothing."
+fi
 # Set when the inject lane's exclusion list drops a ROSTER case: what the
 # every-roster-case-excluded guard below tests, since an empty
 # BLOCKING_ROSTER_ON_LANE has a second cause on the GitLab lane.
@@ -5371,6 +5437,9 @@ while IFS= read -r NAME; do
     exit 1
   fi
   if [ "${EVAL_REPLAY_LANE:-}" = "true" ]; then
+    continue
+  fi
+  if [ "${EVAL_REPLAY_RERECORD:-}" = "true" ]; then
     continue
   fi
   # A roster case the exclusion step dropped from the matrix
@@ -5493,6 +5562,12 @@ fi
 # passed, so its passes would inflate the very rates the gate admits on
 # (examples/inference-replay/eval-design.md, "A replay lane that gates nothing").
 if [ "${EVAL_REPLAY_LANE:-}" = "true" ]; then
+  EVAL_IS_MAIN_RUN="false"
+fi
+# Nor does a re-record: five cases run again at an hour of their own would
+# weigh those cases' rates toward one commit (hack/replay-proxy/README.md,
+# "Re-recording after main's prompts move").
+if [ "${EVAL_REPLAY_RERECORD:-}" = "true" ]; then
   EVAL_IS_MAIN_RUN="false"
 fi
 # The validated-capabilities lane never appends either: its record is the logs

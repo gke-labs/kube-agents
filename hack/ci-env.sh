@@ -479,6 +479,18 @@ readonly REPLAY_PRESUBMIT_BASE_SCRIPTS_DIR="hack/replay-proxy"
 # serves only requests whose eval run tag names one of these cases, and every
 # other request goes live (miss role case_not_served).
 readonly REPLAY_PRESUBMIT_SERVE_CASES_VALUE="litellm.replayShadow.serveCases"
+# EVAL_REPLAY_RERECORD=true (default false) is the re-record job's run
+# (hack/replay-proxy/README.md, "Re-recording after main's prompts move"): the
+# nightly's record path, for only the cases REPLAY_PRESUBMIT_CASES_FILE lists,
+# so a prompt change merged during the day reaches the cache before the next
+# night. Every refusal is an error, since a job that sets it asked to spend a
+# lease and model calls on a recording: a periodic only, with no pull-request
+# ref, never beside the lane or presubmit replay, and it must resolve to record
+# mode (_resolve_replay_rerecord). check_replay_rerecord_checkout holds the
+# checkout to main's history, fetched from REPLAY_RERECORD_MAIN_URL.
+readonly REPLAY_RERECORD_DEFAULT="false"
+readonly REPLAY_RERECORD_MAIN_URL="https://github.com/gke-labs/kube-agents.git"
+readonly REPLAY_RERECORD_MAIN_REF="refs/heads/main"
 # A bucket name of 3-63 characters (dotted names past 63 are not accepted),
 # and the shapes of the tags that become object paths.
 readonly REPLAY_SHADOW_BUCKET_RE='^[a-z0-9][a-z0-9_.-]{1,61}[a-z0-9]$'
@@ -986,6 +998,8 @@ print("credential-proxy rate-limit extract: collected=%s refusals=%d covered=%s"
 #   unless EVAL_REPLAY_RECORD=false. Anything else stays in shadow mode with a
 #   note; EVAL_REPLAY_RECORD=true makes that an error instead. A postsubmit or
 #   a presubmit never records, and a batch run gets no proxy at all.
+#   EVAL_REPLAY_RERECORD=true (_resolve_replay_rerecord) records the same way
+#   and makes every path that would not record an error.
 # - shadow, otherwise. EVAL_REPLAY_PRESUBMIT=true on a pull request's run
 #   (_resolve_replay_presubmit, every refusal an error) sets
 #   REPLAY_PRESUBMIT_ACTIVE and leaves the mode shadow here:
@@ -1174,6 +1188,79 @@ _resolve_replay_presubmit() {
   return 0
 }
 
+# The re-record switch's half of resolve_replay_shadow: what
+# EVAL_REPLAY_RERECORD=true needs before the nightly's own checks run, every
+# refusal an error. resolve_replay_shadow then refuses any run that does not
+# resolve to record mode (an untrusted identity, an override), rather than
+# letting it fall back to shadow with a note.
+_resolve_replay_rerecord() {
+  local ref
+  if [ "${EVAL_REPLAY_PRESUBMIT:-${REPLAY_PRESUBMIT_DEFAULT}}" = "true" ]; then
+    echo "ERROR: EVAL_REPLAY_RERECORD=true with EVAL_REPLAY_PRESUBMIT=true: a re-record writes the shared replay cache, and a pull request's run never does." >&2
+    return 1
+  fi
+  if [ "${EVAL_REPLAY_LANE:-false}" = "true" ]; then
+    echo "ERROR: EVAL_REPLAY_RERECORD=true with EVAL_REPLAY_LANE=true: the lane replays, a re-record records; set one." >&2
+    return 1
+  fi
+  if [ "${EVAL_REPLAY_RECORD:-}" = "false" ] || [ "${EVAL_REPLAY_SHADOW:-}" = "false" ]; then
+    echo "ERROR: EVAL_REPLAY_RERECORD=true records through the proxy, which EVAL_REPLAY_RECORD=false or EVAL_REPLAY_SHADOW=false turns off." >&2
+    return 1
+  fi
+  if [ "${EVAL_FRONT_DOOR:-platform}" = "session" ]; then
+    echo "ERROR: EVAL_REPLAY_RERECORD=true with EVAL_FRONT_DOOR=session: a front-door A/B run never records into the shared replay cache." >&2
+    return 1
+  fi
+  if [ -n "${RC_COMMIT_SHA:-}" ]; then
+    echo "ERROR: EVAL_REPLAY_RERECORD=true on a release-candidate run (RC_COMMIT_SHA is set): that path builds no proxy image." >&2
+    return 1
+  fi
+  if [ "${JOB_TYPE:-}" != "${REPLAY_RECORD_JOB_TYPE}" ]; then
+    echo "ERROR: EVAL_REPLAY_RERECORD=true runs only as a ${REPLAY_RECORD_JOB_TYPE} on main, not with JOB_TYPE='${JOB_TYPE:-}'." >&2
+    return 1
+  fi
+  for ref in "${REPLAY_SHADOW_PULL_REFS[@]}"; do
+    if [ -n "${!ref:-}" ]; then
+      echo "ERROR: EVAL_REPLAY_RERECORD=true with ${ref} set: a re-record writes the shared replay cache, so it runs main's code, never a pull request's." >&2
+      return 1
+    fi
+  done
+  return 0
+}
+
+# check_replay_rerecord_checkout <repo>: under EVAL_REPLAY_RERECORD=true, that
+# the checkout's HEAD is main or an ancestor of it (main may have moved since
+# the clone), against main fetched from REPLAY_RERECORD_MAIN_URL, never the
+# checkout's own remotes or branch names. A no-op otherwise. Returns 1, with
+# the reason, when HEAD is off main's history or main cannot be fetched.
+check_replay_rerecord_checkout() {
+  [ "${EVAL_REPLAY_RERECORD:-${REPLAY_RERECORD_DEFAULT}}" = "true" ] || return 0
+  local repo="$1" head tip
+  head="$(git -C "${repo}" rev-parse --verify --quiet "HEAD^{commit}" 2>/dev/null)" || head=""
+  if ! [[ "${head}" =~ ${REPLAY_COMMIT_RE} ]]; then
+    echo "ERROR: EVAL_REPLAY_RERECORD=true: git names no commit for the checkout at '${repo}'." >&2
+    return 1
+  fi
+  tip="$(_replay_rerecord_main_tip "${repo}")" || tip=""
+  if ! [[ "${tip}" =~ ${REPLAY_COMMIT_RE} ]]; then
+    echo "ERROR: EVAL_REPLAY_RERECORD=true: could not fetch ${REPLAY_RERECORD_MAIN_REF} from ${REPLAY_RERECORD_MAIN_URL}, so the checkout ${head} cannot be shown to be main's." >&2
+    return 1
+  fi
+  if ! git -C "${repo}" merge-base --is-ancestor "${head}" "${tip}" 2>/dev/null; then
+    echo "ERROR: EVAL_REPLAY_RERECORD=true: the checkout ${head} is not on main's history (main is ${tip}); a re-record records main's code only." >&2
+    return 1
+  fi
+  echo "Re-record: the checkout ${head} is on main's history (main is ${tip})."
+  return 0
+}
+
+# Fetches REPLAY_RERECORD_MAIN_REF from REPLAY_RERECORD_MAIN_URL into the
+# repository at $1 and prints the commit it names; returns 1 when the fetch fails.
+_replay_rerecord_main_tip() {
+  git -C "$1" fetch --quiet --no-tags "${REPLAY_RERECORD_MAIN_URL}" "${REPLAY_RERECORD_MAIN_REF}" >/dev/null 2>&1 || return 1
+  git -C "$1" rev-parse --verify --quiet "FETCH_HEAD^{commit}"
+}
+
 # The kind hack/ci-deploy.sh stamped on the proxy (REPLAY_SHADOW_PROXY_KIND_VAR on
 # REPLAY_SHADOW_DEPLOYMENT), or nothing when it can't be read.
 _replay_shadow_deployed_kind() {
@@ -1197,6 +1284,19 @@ resolve_replay_shadow() {
   true | false) ;;
   *)
     echo "ERROR: EVAL_REPLAY_LANE='${EVAL_REPLAY_LANE}' must be true or false." >&2
+    return 1
+    ;;
+  esac
+  # A re-record asked for the proxy by name: every path that would go without
+  # it (a missing tag) is an error, as under EVAL_REPLAY_SHADOW=true.
+  case "${EVAL_REPLAY_RERECORD:-${REPLAY_RERECORD_DEFAULT}}" in
+  false) ;;
+  true)
+    _resolve_replay_rerecord || return 1
+    REPLAY_SHADOW_EXPLICIT="true"
+    ;;
+  *)
+    echo "ERROR: EVAL_REPLAY_RERECORD='${EVAL_REPLAY_RERECORD}' must be true or false." >&2
     return 1
     ;;
   esac
@@ -1341,6 +1441,10 @@ resolve_replay_shadow() {
     echo "Replay proxy: shadow mode, not record: an untrusted nightly never records into the shared replay cache." >&2
   elif [ "${kind}" != "${REPLAY_SHADOW_KIND_NIGHTLY}" ] && [ "${EVAL_REPLAY_RECORD:-}" = "true" ]; then
     echo "ERROR: EVAL_REPLAY_RECORD=true on a ${kind} run: only a trusted nightly records; a pull request's run never writes the shared replay cache." >&2
+    return 1
+  fi
+  if [ "${EVAL_REPLAY_RERECORD:-${REPLAY_RERECORD_DEFAULT}}" = "true" ] && [ "${mode}" != "${REPLAY_MODE_RECORD}" ]; then
+    echo "ERROR: EVAL_REPLAY_RERECORD=true, but this ${kind} run resolves to ${mode} mode (the line above says why); only ${REPLAY_SHADOW_NIGHTLY_RECORDER}, uploading as itself, records, and a re-record that records nothing would spend its lease for nothing." >&2
     return 1
   fi
   REPLAY_SHADOW_ACTIVE="true"
@@ -1589,6 +1693,8 @@ eval_run_tags_helm_args() {
 # report names.
 REPLAY_SHADOW_COLLECTOR_PID=""
 REPLAY_SHADOW_COLLECTOR_WAIT_SECONDS=""
+# The mode the started collector runs in, which require_replay_rerecord_recording reads.
+REPLAY_SHADOW_COLLECTOR_MODE=""
 REPLAY_KEEP_DIR=""
 REPLAY_LANE_SEED_DIR=""
 REPLAY_LANE_NIGHTLY_RUNS=""
@@ -1797,8 +1903,23 @@ start_replay_shadow_collector() {
   python3 "${REPLAY_SHADOW_COLLECTOR_SCRIPT}" "${args[@]}" \
     >> "${artifact_dir}/${REPLAY_SHADOW_COLLECTOR_LOG}" 2>&1 < /dev/null &
   REPLAY_SHADOW_COLLECTOR_PID="$!"
+  REPLAY_SHADOW_COLLECTOR_MODE="${mode}"
   disown "${REPLAY_SHADOW_COLLECTOR_PID}" 2>/dev/null || true
   echo "Shadow proxy collector started (${REPLAY_SHADOW_KIND}, ${mode} mode, build ${REPLAY_SHADOW_BUILD}); its counts go to ${REPLAY_SHADOW_COLLECTOR_LOG}"
+  return 0
+}
+
+# Under EVAL_REPLAY_RERECORD=true, that start_replay_shadow_collector started a
+# collector in record mode: a re-record whose collector runs in shadow (the
+# pre-record check enforced, a proxy installed in another mode, a missing tool)
+# publishes nothing, so the run stops before its cases rather than spend them.
+# A no-op otherwise. Returns 1, with the reason.
+require_replay_rerecord_recording() {
+  [ "${EVAL_REPLAY_RERECORD:-${REPLAY_RERECORD_DEFAULT}}" = "true" ] || return 0
+  if [ -z "${REPLAY_SHADOW_COLLECTOR_PID}" ] || [ "${REPLAY_SHADOW_COLLECTOR_MODE}" != "${REPLAY_MODE_RECORD}" ]; then
+    echo "ERROR: EVAL_REPLAY_RERECORD=true, but no collector runs in ${REPLAY_MODE_RECORD} mode (started: '${REPLAY_SHADOW_COLLECTOR_PID:+yes}', mode '${REPLAY_SHADOW_COLLECTOR_MODE}'; the lines above say why), so nothing would be published; stopping before any case." >&2
+    return 1
+  fi
   return 0
 }
 
