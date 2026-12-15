@@ -878,5 +878,38 @@ class JwtOverlapTest(unittest.TestCase):
                 self.assertTrue(finishes_within(8.0, shape.subn, cs.REDACTED, text), "not linear")
 
 
+class CutUrlSchemeThroughAMaskTest(unittest.TestCase):
+    """A cut URL whose scheme a JWT's mask came before, or took the start of."""
+
+    RUN = "eyJ" + "A" * 8 + "." + "B" * 8 + "." + "C" * 8
+
+    def test_a_cut_password_after_a_masked_scheme_goes_from_the_mask(self) -> None:
+        cases = {
+            "spaced": ("DSN= " + self.RUN + "://u:hunter2", "DSN= " + cs.REDACTED),
+            "after a joiner": ("DSN=x-" + self.RUN + "://u:hunter2", "DSN=" + cs.REDACTED),
+            "in an escape": ("DSN= " + self.RUN + "://u:hunter2\\u00", "DSN= " + cs.REDACTED),
+            "a cut run after the password": (
+                '{"d":" ' + self.RUN + "://u:hunter2-eyJabcdef",
+                '{"d":" ' + cs.REDACTED,
+            ),
+        }
+        for name, (text, want) in cases.items():
+            with self.subTest(name):
+                redacted, _ = cs.redact_tool_output_counted(text)
+                self.assertEqual(want, cs.redact_cut_tail(redacted)[0])
+
+    def test_the_characters_before_a_mask_start_with_a_letter_as_a_scheme_does(self) -> None:
+        # A joiner or a broken escape's digits before the mask aren't a
+        # scheme's start; the match opens on the mask.
+        for lead in ("9-", "\\u004-"):
+            with self.subTest(lead=lead):
+                redacted, _ = cs.redact_tool_output_counted(lead + self.RUN + "://u:hunter2")
+                self.assertEqual(lead + cs.REDACTED, cs.redact_cut_tail(redacted)[0])
+
+    def test_a_mask_before_a_scheme_with_no_password_is_left(self) -> None:
+        text = "see " + cs.REDACTED + "://example.com/path"
+        self.assertEqual((text, 0), cs.redact_cut_tail(text))
+
+
 if __name__ == "__main__":
     unittest.main()

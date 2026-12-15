@@ -395,7 +395,24 @@ TOOL_OUTPUT_SHAPES: tuple[Any, ...] = tuple(
 CUT_TAIL_WINDOW_CHARS = 4096
 CUT_BODY_MIN_CHARS = 4
 _CUT_BODY = "{" + str(CUT_BODY_MIN_CHARS) + ",}"
-CUT_PREFIX_SHAPES: tuple[re.Pattern[str], ...] = tuple(
+CUT_PREFIX_SHAPES: tuple[re.Pattern[str], ...] = (
+    # A URL's scheme with a mask in it or before it: a JWT-shaped run just
+    # before the scheme, or on it, is masked whole by the tool-output pass and
+    # may take the scheme's first characters, which leaves the scheme grammar
+    # nothing to read. So the scheme is read through the mask, with the user
+    # (through any mask in it too) and the cut password after it. The
+    # characters on each side of a mask are bounded as the scheme is; with
+    # none before it, the match opens on the mask itself, which no word
+    # boundary precedes. First, as the earliest start: a shape later in this
+    # list can only match inside its span.
+    re.compile(
+        "(?:" + JSON_ESCAPE_BOUNDARY + r"[a-zA-Z][a-zA-Z0-9+.-]{0,30}|(?=" + re.escape(REDACTED) + "))"
+        + "(?:" + re.escape(REDACTED) + r"[a-zA-Z0-9+.-]{0,31})+" + "://"
+        + _URL_USER + "(?:" + re.escape(REDACTED) + _URL_USER + ")*"
+        + ":" + "(?:" + _URL_PASSWORD_CHAR + "|" + re.escape(REDACTED) + ")*"
+        + r"(?:\\(?:u[0-9a-fA-F]{0,3})?)?\Z"
+    ),
+) + tuple(
     _tool_output_form(re.compile(source))
     for source in (
         r"gh[pousr]_[A-Za-z0-9]" + _CUT_BODY + r"\Z",
