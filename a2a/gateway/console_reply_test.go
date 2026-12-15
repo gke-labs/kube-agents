@@ -1,11 +1,13 @@
 package gateway
 
 import (
+	"context"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/lib"
 )
 
@@ -245,8 +247,10 @@ func TestATurnsAnswerReachesItsReplySubject(t *testing.T) {
 }
 
 // An admitted turn on an owned conversation that names no reply subject
-// clears the last one; on an unowned conversation the gateway takes none.
-func TestTheGatewayClearsOrWithholdsTheReplySubject(t *testing.T) {
+// clears the last one. A turn with no login token, the shared read-tier
+// principal on an unowned conversation (a port-forward, #9208), gets its
+// reply subject taken, so its answer reaches it.
+func TestTheGatewayClearsOrTakesTheReplySubject(t *testing.T) {
 	t.Parallel()
 	r := startRig(t)
 	sink := &recordingReplySink{}
@@ -266,8 +270,16 @@ func TestTheGatewayClearsOrWithholdsTheReplySubject(t *testing.T) {
 	r.adapter.inbox <- InboundMessage{Conversation: unowned, Backend: consoleBackend, Kind: "dm",
 		AuthorID: consoleAuthor, MessageID: "u1", Text: "hi", ConsoleReplySubject: sub}
 	waitFor(t, "the unowned turn handled", func() bool { g := sink.got(); return len(g) == 3 })
-	if g := sink.got(); g[2] != unowned+" " {
-		t.Fatalf("an unowned conversation's turn set %q; want its output on .out alone", g[2])
+	if g := sink.got(); g[2] != unowned+" "+sub {
+		t.Fatalf("a no-token turn on an unowned conversation set %q; want its reply subject", g[2])
+	}
+	// It ran as the shared principal, at read.
+	rec, err := r.g.reg.Get(context.Background(), unowned)
+	if err != nil || rec == nil || rec.Owner != nil {
+		t.Fatalf("the unowned conversation = %+v, %v; want no owner", rec, err)
+	}
+	if tier := r.g.tierOf(TaskRequester{Backend: consoleBackend, Subject: requesterSubject(r.g.ps, consoleBackend, consoleAuthor)}); tier != capability.TierRead {
+		t.Fatalf("the shared console principal runs at %s, want read", tier)
 	}
 }
 
