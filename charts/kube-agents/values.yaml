@@ -2130,15 +2130,18 @@ platformAgent:
     #   with `KUBE_PROXY_REDACT_SECRETS=true`).
     disallowSecretsRead: null
     # PREVIEW, not for production yet: the per-tier identity switch (#9489),
-    # `Disabled` (the default) or `Enabled`. Only partly wired until #9522
-    # lands: today it only gives the chart's built-in `read` and `unattended`
-    # Tiers their read rules (files/builtin-tier-read-rules.yaml). It renders no
-    # PlatformAgent field, and the broker, kube-proxy and gateway don't read
-    # it yet. Once tier identity is wired, a task at a built-in tier reads only
-    # the resources those rules name: every built-in Kubernetes resource but
-    # Secrets, plus metrics, kube-agents' own resources and the Argo CD, Flux
-    # and Config Sync resources; a cluster's other CustomResourceDefinitions
-    # only once added below. With it Enabled, whatever applies the chart
+    # `Disabled` (the default) or `Enabled`. Enabled gives the chart's built-in
+    # `read` and `unattended` Tiers their read rules
+    # (files/builtin-tier-read-rules.yaml) and sets the PlatformAgent's
+    # spec.security.tierIdentity. The operator turns tier identity on only in a
+    # release that carries every piece it needs (#9520, #9521, #9693), and only
+    # once the TierIdentityReady condition is True; until then the condition
+    # says what is missing and nothing changes. Once tier identity is on, a
+    # task at a built-in tier reads only the resources those rules name:
+    # every built-in Kubernetes resource but Secrets, plus metrics,
+    # kube-agents' own resources and the Argo CD, Flux and Config Sync
+    # resources; a cluster's other CustomResourceDefinitions only once added
+    # below. With it Enabled, whatever applies the chart
     # (helm, Config Sync, Argo CD) needs escalate on clusterroles, on every
     # install, rollback and uninstall, and every upgrade that changes the rules.
     tierIdentity: Disabled
