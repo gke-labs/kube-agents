@@ -394,6 +394,17 @@ def verb_label_ensure(arguments) -> dict:
 
 
 def verb_identity(arguments) -> dict:
+    if arguments.managed:
+        # Which repositories this install manages, whatever is cloned: the
+        # request names no repository, which the broker answers with the
+        # managed list on a profile worker only (#6389). A caller that needs
+        # the list (planner_state.py) asks for it by name, so a clone never
+        # turns the answer into one repository's identity.
+        if arguments.repo or arguments.login or arguments.bot:
+            raise VcsError("identity --managed takes no --repo, --login or --bot: it asks which repositories this install manages")
+        if not credential_proxy_client.task_mode():
+            raise VcsError("identity --managed works on a profile worker only; elsewhere the broker has no managed-repositories answer")
+        return client.call("identity", {})
     payload = {"login": arguments.login, "bot": True if arguments.bot else None}
     if not arguments.repo and credential_proxy_client.task_mode() and not client.all_sessions():
         # A profile worker with nothing named and nothing cloned: ask with no
@@ -661,6 +672,10 @@ def build_parser() -> argparse.ArgumentParser:
     identity.add_argument(
         "--bot", action="store_true",
         help="the login is an automation's, as `view --comments` reported it; ask about its App account",
+    )
+    identity.add_argument(
+        "--managed", action="store_true",
+        help="on a profile worker, which repositories this install manages, whatever is cloned",
     )
     repo_option(identity).set_defaults(run=verb_identity)
 

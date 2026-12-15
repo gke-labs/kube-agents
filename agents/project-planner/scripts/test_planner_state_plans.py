@@ -577,6 +577,64 @@ class TheForgeRead(unittest.TestCase):
         self.assertEqual(Path(ps.VCS_SCRIPT).parent.parent.name, "version-control")
 
 
+class TheManagedListWithAClonePresent(unittest.TestCase):
+    """Forge.managed against the real vcs.py, after the review has cloned.
+
+    vcs.py runs as the review runs it, a subprocess, with its broker call
+    replaced by one that answers as the broker does: the managed list for an
+    identity request that names no repository, one repository's identity
+    otherwise. A plain `identity` with a working copy present names that copy's
+    repository, so only `identity --managed` gets the list.
+    """
+
+    VCS = HERE.parent / "persona" / "skills" / "version-control" / "scripts" / "vcs.py"
+    PLATFORM_SCRIPTS = HERE.parents[1] / "platform" / "scripts"
+
+    def wrapper(self, tmp: Path, task_mode: bool = True) -> str:
+        root = tmp / "vcs-root"
+        sessions = root / ".sessions"
+        sessions.mkdir(parents=True)
+        # A working copy is present, as after the review's clone step.
+        (sessions / "github.com__acme__gitops__main.json").write_text(json.dumps(
+            {"spec": "github.com/acme/gitops", "path": str(tmp / "copy"), "branch": "main"}))
+        calls = tmp / "calls.jsonl"
+        script = tmp / "vcs_wrapper.py"
+        script.write_text(
+            "import importlib.util, json, os, sys\n"
+            "from pathlib import Path\n"
+            f"sys.path.insert(0, {str(self.PLATFORM_SCRIPTS)!r})\n"
+            + ("os.environ['CREDENTIAL_PROXY_TASK_TOKEN_FILE'] = '/var/run/task/token'\n" if task_mode
+               else "os.environ.pop('CREDENTIAL_PROXY_TASK_TOKEN_FILE', None)\n")
+            + f"spec = importlib.util.spec_from_file_location('vcs_under_test', {str(self.VCS)!r})\n"
+            "vcs = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(vcs)\n"
+            f"vcs.client.ROOT = Path({str(root)!r})\n"
+            f"vcs.client.SESSIONS = Path({str(sessions)!r})\n"
+            "def call(verb, payload, target=None, job=''):\n"
+            f"    with open({str(calls)!r}, 'a') as f:\n"
+            "        f.write(json.dumps([verb, payload]) + '\\n')\n"
+            "    if verb == 'identity' and not payload.get('repository'):\n"
+            "        return {'login': 'bot', 'managedRepositories': ['github.com/acme/gitops', 'github.com/acme/app']}\n"
+            "    return {'login': 'bot', 'repository': payload.get('repository')}\n"
+            "vcs.client.call = call\n"
+            "sys.exit(vcs.main(sys.argv[1:]))\n")
+        return str(script)
+
+    def test_the_review_reads_the_managed_list_after_cloning(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            forge = ps.Forge(self.wrapper(Path(tmp)))
+            self.assertEqual(forge.managed(), ["acme/gitops", "acme/app"])
+            sent = [json.loads(line) for line in (Path(tmp) / "calls.jsonl").read_text().splitlines()]
+            self.assertEqual(sent, [["identity", {}]])
+
+    def test_off_a_profile_worker_it_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            forge = ps.Forge(self.wrapper(Path(tmp), task_mode=False))
+            with self.assertRaises(ps.ManagedUnreadable):
+                forge.managed()
+            self.assertFalse((Path(tmp) / "calls.jsonl").exists())
+
+
 class TheValidatorAgrees(unittest.TestCase):
     def test_a_plan_is_checked_exactly_when_the_curator_would_index_it(self):
         rows = json.loads(PLAN_ROWS.read_text(encoding="utf-8"))["cases"]
@@ -770,7 +828,7 @@ class TheIdentityRead(unittest.TestCase):
             return ps.Forge(str(vcs)).managed()
 
     def test_the_host_is_dropped_and_other_shapes_are_left_out(self):
-        script = ("import json, sys\nassert sys.argv[1:] == ['identity'], sys.argv\n"
+        script = ("import json, sys\nassert sys.argv[1:] == ['identity', '--managed'], sys.argv\n"
                   "print(json.dumps({'managedRepositories': ['github.com/acme/gitops', 'gitlab.example.com/g/sub/p', 'github.com/acme/other']}))\n")
         self.assertEqual(self.managed(script), ["acme/gitops", "acme/other"])
 

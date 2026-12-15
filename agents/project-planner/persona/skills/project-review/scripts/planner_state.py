@@ -876,7 +876,10 @@ class Forge:
         self.vcs = vcs
 
     def managed(self, timeout: float = 60) -> list[str]:
-        """The managed repositories as `owner/name`, from `vcs.py identity`'s `managedRepositories`.
+        """The managed repositories as `owner/name`, from `vcs.py identity --managed`'s `managedRepositories`.
+
+        `--managed`, because the review has cloned by now: a plain `identity` with a clone present
+        names that clone's repository, and the broker answers its identity, not the managed list.
 
         The broker answers each as `host/owner/name`; gate refs name `owner/name`, so the host is
         dropped, and a name of any other shape can't be a gate ref's repository. The model never
@@ -887,7 +890,7 @@ class Forge:
         import subprocess  # noqa: PLC0415 -- only the plan reads call the forge
 
         try:
-            done = subprocess.run([sys.executable, self.vcs, "identity"], capture_output=True,
+            done = subprocess.run([sys.executable, self.vcs, "identity", "--managed"], capture_output=True,
                                   stdin=subprocess.DEVNULL, text=True, check=False, timeout=timeout)
         except (OSError, subprocess.SubprocessError) as exc:
             raise ManagedUnreadable(f"vcs.py identity didn't run: {type(exc).__name__}") from None
