@@ -67,6 +67,10 @@ readonly OPERATOR_RBAC_VAP_SRC=k8s-operator/config/admission/operator-rbac-polic
 readonly OPERATOR_RBAC_VAP_TPL=charts/kube-agents/templates/operator-rbac-admission-policy.yaml
 readonly SCHEDULE_PROVENANCE_VAP_SRC=k8s-operator/config/admission/agentschedule-provenance-policy.yaml
 readonly SCHEDULE_PROVENANCE_VAP_TPL=charts/kube-agents/templates/agentschedule-provenance-admission-policy.yaml
+# The operator identity the provenance policy's source exempts (the kustomize path's), and the
+# release's that the chart's copy exempts instead.
+readonly SCHEDULE_PROVENANCE_OPERATOR_SRC="'system:serviceaccount:kubeagents-system:kubeagents-controller'"
+readonly SCHEDULE_PROVENANCE_OPERATOR_TPL="'system:serviceaccount:{{ .Release.Namespace }}:{{ .Release.Name }}-operator-sa'"
 readonly SCHEDULE_CREATOR_VAP_SRC=k8s-operator/config/admission/agentschedule-creator-policy.yaml
 readonly SCHEDULE_CREATOR_VAP_TPL=charts/kube-agents/templates/agentschedule-creator-admission-policy.yaml
 readonly TEAMBINDING_VAP_SRC=k8s-operator/config/admission/teambinding-policy.yaml
@@ -297,8 +301,7 @@ tmp=$(mktemp)
   echo '# where ValidatingAdmissionPolicy is not v1 yet, installable.'
   # Exactly one replacement, or fail: a reworded source must not leave the chart exempting the
   # kustomize path's operator, which the release's operator isn't.
-  awk -v from="'system:serviceaccount:kubeagents-system:kubeagents-controller'" \
-      -v to="'system:serviceaccount:{{ .Release.Namespace }}:{{ .Release.Name }}-operator-sa'" '
+  awk -v from="$SCHEDULE_PROVENANCE_OPERATOR_SRC" -v to="$SCHEDULE_PROVENANCE_OPERATOR_TPL" '
     { n = index($0, from); if (n) { $0 = substr($0, 1, n - 1) to substr($0, n + length(from)); replaced++ } print }
     END { if (replaced != 1) exit 1 }
   ' "$SCHEDULE_PROVENANCE_VAP_SRC" || { rm -f "$tmp"; fail "the operator identity is not on exactly one line of $SCHEDULE_PROVENANCE_VAP_SRC"; }
