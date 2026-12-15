@@ -1989,24 +1989,12 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 		}
 	}
 	if backend == consoleBackend {
+		hadOwner := rec.Owner != nil
 		if notice, ok := g.consoleOwnerCheck(rec, msg); !ok {
 			g.post(rec.Key, notice)
 			return
 		}
-		// Admitted: the turn's output also goes where it asked (#9346),
-		// and a turn that names no reply subject stops the last one's. On
-		// an owned conversation only the owner gets here, so no one else
-		// can redirect the owner's output. An unowned one is the shared
-		// read-tier principal's, whose output any console reader already
-		// sees on .out; a reply subject there is a mirror, .out still gets
-		// every frame, so it hides nothing, and it is what a turn with no
-		// login token (a port-forward) gets its answer on. A turn retried
-		// from the session cap's line named its subject when it first
-		// arrived, and a turn admitted since may have named a newer one, so
-		// a retry leaves it be.
-		if g.consoleReplies != nil && msg.capRetry == 0 {
-			g.consoleReplies.AcceptReply(rec.Key, msg.ConsoleReplySubject)
-		}
+		g.takeConsoleReply(rec, msg, !hadOwner && rec.Owner != nil)
 	}
 	rec.LastActivity = time.Now().UTC()
 	rec.LastUserMessage = rec.LastActivity
@@ -5490,6 +5478,28 @@ func randHex(n int) string {
 // (ConsoleAdapter.AcceptReply).
 type ConsoleReplySink interface {
 	AcceptReply(conversation, subject string)
+}
+
+// takeConsoleReply hands an admitted console turn's reply subject to the
+// console adapter (#9346): the turn's output also goes where it asked, and a
+// turn that names no reply subject stops the last one's. On an owned
+// conversation only the owner gets here, so no one else can redirect the
+// owner's output. An unowned one is the shared read-tier principal's, whose
+// output any console reader already sees on .out; a reply subject there is a
+// mirror, .out still gets every frame, so it hides nothing, and it is what a
+// turn with no login token (a port-forward) gets its answer on.
+//
+// A turn retried from the session cap's line named its subject when it first
+// arrived, and a turn admitted since may have named a newer one, so a retry
+// leaves it be, unless the retry just made the conversation its own
+// (claimed): then whatever an unowned conversation's later message named is
+// replaced by the owner's, so a subject set before the claim never carries
+// over into the owned conversation.
+func (g *Gateway) takeConsoleReply(rec *SessionRecord, msg InboundMessage, claimed bool) {
+	if g.consoleReplies == nil || (msg.capRetry != 0 && !claimed) {
+		return
+	}
+	g.consoleReplies.AcceptReply(rec.Key, msg.ConsoleReplySubject)
 }
 
 // SetConsoleReplySink wires the console adapter that mirrors a turn's

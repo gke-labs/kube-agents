@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"log/slog"
 	"strings"
 	"sync"
 	"testing"
@@ -302,5 +303,45 @@ func TestATerminalFrameNamesTheFrameItAnswers(t *testing.T) {
 	const want = `{"messageId":"r-task-1-completed","text":"all green","kind":"result","state":"completed","addressee":"platform","taskId":"task-1","inReplyTo":"m1"}`
 	if string(m.Data) != want {
 		t.Fatalf("frame = %s, want %s", m.Data, want)
+	}
+}
+
+// A message on a conversation whose opening turn waits in the session cap's
+// line is taken (the conversation has no owner yet), and its reply subject
+// with it. When the opener's retry then claims the conversation, the
+// opener's subject replaces it, so a subject named before the claim never
+// carries over into the owned conversation. An ordinary retry leaves the
+// mapping be.
+func TestARetryThatClaimsTheConversationRetakesItsReplySubject(t *testing.T) {
+	key := "console:" + crTokenA
+	g := &Gateway{ps: crPS, log: slog.Default()}
+	sink := &recordingReplySink{}
+	g.SetConsoleReplySink(sink)
+	g.capQueue = []*capWaiter{{key: key}}
+	const aliceReply, bobReply = "a2a.console.reply.0123456789abcdef0123456789abcdef", "a2a.console.reply.fedcba9876543210fedcba9876543210"
+	turn := func(sub string, retry uint64, reply string) InboundMessage {
+		return InboundMessage{Backend: consoleBackend, ConsolePerson: sub, AuthorID: consolePersonPrefix + sub, capRetry: retry, ConsoleReplySubject: reply}
+	}
+	rec := &SessionRecord{Key: key}
+	admit := func(m InboundMessage) {
+		had := rec.Owner != nil
+		if _, ok := g.consoleOwnerCheck(rec, m); !ok {
+			t.Fatalf("%s refused", m.ConsolePerson)
+		}
+		g.takeConsoleReply(rec, m, !had && rec.Owner != nil)
+	}
+	admit(turn("bob", 0, bobReply))
+	admit(turn("alice", 1, aliceReply))
+	if rec.Owner == nil || *rec.Owner != *crPerson("alice") {
+		t.Fatalf("owner = %v, want alice", rec.Owner)
+	}
+	got := sink.got()
+	if len(got) != 2 || got[1] != key+" "+aliceReply {
+		t.Fatalf("sink = %v; want alice's subject last", got)
+	}
+	// A retry that claims nothing leaves the mapping alone.
+	admit(turn("alice", 2, ""))
+	if g := sink.got(); len(g) != 2 {
+		t.Fatalf("an ordinary retry changed the mapping: %v", g)
 	}
 }
