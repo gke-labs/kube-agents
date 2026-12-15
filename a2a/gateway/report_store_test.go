@@ -202,7 +202,7 @@ func TestOnlyABuiltinScheduleRunReadsTheStore(t *testing.T) {
 		"an entry with no stream": {TriggerOrigin: lib.TriggerOriginBuiltin, StartedAt: started, ID: goodRunTask},
 		"an entry with no origin": {TriggerStream: "compliance-audit", StartedAt: started, ID: goodRunTask},
 	} {
-		if got := g.storedReportFor(context.Background(), ref, nil); got != nil {
+		if got, _ := g.storedReportFor(context.Background(), ref, nil); got != nil {
 			t.Errorf("%s: read %+v from the store", name, got)
 		}
 	}
@@ -210,11 +210,11 @@ func TestOnlyABuiltinScheduleRunReadsTheStore(t *testing.T) {
 		t.Fatalf("asked the store for %q", asked)
 	}
 	builtin := TaskRef{TriggerOrigin: lib.TriggerOriginBuiltin, TriggerStream: "compliance-audit", StartedAt: started, ID: goodRunTask}
-	if got := g.storedReportFor(context.Background(), builtin, nil); got == nil || string(got.Card) != storedCard {
+	if got, _ := g.storedReportFor(context.Background(), builtin, nil); got == nil || string(got.Card) != storedCard {
 		t.Fatalf("builtin run read %+v, want the stored report", got)
 	}
 	g.reportStore = nil
-	if got := g.storedReportFor(context.Background(), builtin, nil); got != nil {
+	if got, _ := g.storedReportFor(context.Background(), builtin, nil); got != nil {
 		t.Fatalf("no reader read %+v", got)
 	}
 }
@@ -228,7 +228,7 @@ func TestAStoredCardOverItsCapPostsTheTextAlone(t *testing.T) {
 	g.reportStore = &fakeReportStore{answer: func(id string) (*reportEnvelope, error) {
 		return storedEnvelope(t, id, time.Now().UTC(), `"report":{"schema":"kube-agents.report/v1","card":`+big+`,"text":"Two findings."}`), nil
 	}}
-	got := g.storedReportFor(context.Background(), TaskRef{TriggerOrigin: lib.TriggerOriginBuiltin, TriggerStream: "compliance-audit", StartedAt: time.Now().Add(-time.Minute), ID: goodRunTask}, nil)
+	got, _ := g.storedReportFor(context.Background(), TaskRef{TriggerOrigin: lib.TriggerOriginBuiltin, TriggerStream: "compliance-audit", StartedAt: time.Now().Add(-time.Minute), ID: goodRunTask}, nil)
 	if got == nil || got.Text != "Two findings." || len(got.Card) != 0 {
 		t.Fatalf("read %+v, want the text with no card", got)
 	}
@@ -331,7 +331,7 @@ func TestASilentStoredReportNeedsNoText(t *testing.T) {
 	g.reportStore = &fakeReportStore{answer: func(id string) (*reportEnvelope, error) {
 		return storedEnvelope(t, id, time.Now().UTC(), `"report":{"schema":"kube-agents.report/v1","card":null,"text":"","silent":true}`), nil
 	}}
-	got := g.storedReportFor(context.Background(), TaskRef{TriggerOrigin: lib.TriggerOriginBuiltin, TriggerStream: "compliance-audit", StartedAt: time.Now().Add(-time.Minute), ID: goodRunTask}, nil)
+	got, _ := g.storedReportFor(context.Background(), TaskRef{TriggerOrigin: lib.TriggerOriginBuiltin, TriggerStream: "compliance-audit", StartedAt: time.Now().Add(-time.Minute), ID: goodRunTask}, nil)
 	if got == nil || !got.Silent || got.Text != scheduledSilentMarker || len(got.Card) != 0 {
 		t.Fatalf("read %+v, want a silent report with no card", got)
 	}
@@ -674,14 +674,20 @@ func TestAShadowCanarysStoredReportIsItsRunsOnlyFromItsOwnCanarySchedule(t *test
 			store := &fakeReportStore{answer: func(string) (*reportEnvelope, error) { return c.env, nil }}
 			g := &Gateway{reportStore: store, schedules: c.schedules, scheduleClock: time.Now, log: slog.New(slog.NewTextHandler(io.Discard, nil))}
 			ref := TaskRef{TriggerOrigin: lib.TriggerOriginBuiltin, TriggerStream: c.stream, StartedAt: time.Now().Add(-time.Minute), ID: goodRunTask}
-			why := g.envelopeMismatch(c.env, ref)
+			// Either check's refusal is why the store read posts the result
+			// text: the run didn't write the envelope, or it carries no
+			// usable report.
+			why := g.envelopeNotTheRuns(c.env, ref)
+			if why == "" {
+				why = envelopeReportUnusable(c.env)
+			}
 			if c.why == "" && why != "" {
 				t.Fatalf("refused: %s", why)
 			}
 			if c.why != "" && !strings.Contains(why, c.why) {
 				t.Fatalf("why = %q, want it to say %q", why, c.why)
 			}
-			got := g.storedReportFor(context.Background(), ref, nil)
+			got, _ := g.storedReportFor(context.Background(), ref, nil)
 			if (got != nil) != (c.why == "") {
 				t.Fatalf("storedReportFor = %+v, want a report %t", got, c.why == "")
 			}
@@ -708,7 +714,7 @@ func TestACanaryRunReadsItsOwnStreamNotItsAudits(t *testing.T) {
 	}}
 	g := &Gateway{reportStore: store, schedules: canaryWatch(canaryScheduleView()), scheduleClock: time.Now, log: slog.New(slog.NewTextHandler(io.Discard, nil))}
 	ref := TaskRef{TriggerOrigin: lib.TriggerOriginBuiltin, TriggerStream: canaryStream, StartedAt: time.Now().Add(-time.Minute), ID: goodRunTask}
-	got := g.storedReportFor(context.Background(), ref, nil)
+	got, _ := g.storedReportFor(context.Background(), ref, nil)
 	if got == nil || got.Text != "Canary: clean." {
 		t.Fatalf("read %+v, want the canary's own report", got)
 	}

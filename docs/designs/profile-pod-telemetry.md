@@ -1,8 +1,8 @@
 # Telemetry and Log Shipping for Profile Pods
 
-> **STATUS: draft for a decision.** Two parts here ship: the adapter's per-tool line, with the
-> task id as its one task key ("The activity of a task"), and the log read rule of "Who can read
-> these lines". This is the telemetry design for the epic
+> **STATUS: draft for a decision.** Three parts here ship: the adapter's per-tool line, with the
+> task id as its one task key ("The activity of a task"), the log read rule of "Who can read
+> these lines", the dispatcher's task counter ("The dispatcher's metrics port"), and the task spans of the gateway and the dispatcher ("Task spans"). This is the telemetry design for the epic
 > [#6526](https://github.com/gke-labs/kube-agents/issues/6526), for its group
 > [#6674](https://github.com/gke-labs/kube-agents/issues/6674). Each network rule, port and record
 > below needs the decision of the security approver before any code, and the approver confirms
@@ -20,7 +20,7 @@ Checked in the code on `main` at `be60d590d`, by the author and by a second read
 context: each statement about today's code in this document. Not checked: a running install,
 apart from the reads of "The open fact"; the code of the `hermes_otel` plugin, which is not in
 this repository; the collector that GKE manages; whether the harness can write to the stderr of
-its container; and the network policy of the dispatcher.
+its container.
 
 ## What the platform agent's pod ships today
 
@@ -41,13 +41,13 @@ or a trace.
 | ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | The pod                   | One container, `worker`, and init containers on some installs, in the namespace `<agent namespace>-profiles`. No sidecar. Its one port serves `/readyz` and `/healthz`.                                                                                                                                                                                                                                                                                                                                                                                                                |
 | The network               | The NetworkPolicy of the namespace permits no ingress. It permits egress only to DNS, the bus, the inference gateway and the broker, and to `kube-proxy` once it admits profile workers.                                                                                                                                                                                                                                                                                                                                                                                               |
-| Log lines of the worker   | The worker adapter writes JSON lines on stderr. Most lines for a task have the key `task`. A script run writes one line with the script, the exit code and the time. Of the harness's stderr, the adapter keeps the last 2048 bytes, for a failure reason. Of the harness's stdout, the adapter logs the first 200 characters of each line that it cannot decode, under the key `line`.                                                                                                                                                                                                |
+| Log lines of the worker   | The worker adapter writes JSON lines on stderr. Most lines for a task have the key `task`. A script run writes one line with the script, the exit code and the time. Of the harness's stderr, the adapter keeps the last 2048 bytes, for a failure reason, and logs only three fixed-shape lines: a refused tool call, a model call sent again after a cut, and a model stream that ended in an error, with counts of what it had yielded. Of the harness's stdout, the adapter logs the first 200 characters of each line that it cannot decode, under the key `line`.                |
 | Log lines of other parts  | The dispatcher writes a line for each task with `profile`, `tier`, `kind` and `task`. The A2A gateway (below: the gateway) writes an ingress line and a task-end line with `taskId`. The key for the bus task has two names today: `task` (the adapter, the dispatcher) and `taskId` (the gateway, and two lines of the adapter). The `task_id` of the platform's tool records is the id of Hermes, not the bus task.                                                                                                                                                                  |
 | Tool calls                | The adapter publishes the tool and its input as an `activity` artifact on the bus, at the start of a call, best effort. The bus gets no end event, no result and no duration. A script run publishes none. The gateway, the relay and the swarm tools read it.                                                                                                                                                                                                                                                                                                                         |
 | How long the bus keeps it | The stream `TASKS` keeps at most 72 hours, 8 GiB and 4096 messages for each subject.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| The join key              | Each envelope has a `correlationId`, which the gateway makes once and each hop copies. [`spec-a2a-payloads.md`](spec-a2a-payloads.md) calls it authoritative. The envelope's `traceparent` is optional, and no caller sets it.                                                                                                                                                                                                                                                                                                                                                         |
-| Traces                    | None from the pod: the `a2a` module has no OpenTelemetry dependency, and the Claude harness runs with its own telemetry off. The inference gateway has metrics for each model call, and spans only where `litellm.otel` is on (off by default in the chart).                                                                                                                                                                                                                                                                                                                           |
-| Metrics                   | None on the pod. The dispatcher has no metrics port. The schedule controller counts runs and skips for each schedule. The gateway's task counter counts a delegation chain one time, under its root, so a delegated profile task has no count of its own.                                                                                                                                                                                                                                                                                                                              |
+| The join key              | Each envelope has a `correlationId`, which the gateway makes once and each hop copies. [`spec-a2a-payloads.md`](spec-a2a-payloads.md) calls it authoritative. The envelope's `traceparent` carries W3C trace context: the gateway sets it on a profile task's submission ("Task spans").                                                                                                                                                                                                                                                                                               |
+| Traces                    | None from the pod (no worker imports the span package); the gateway and the dispatcher export task spans ("Task spans"), and the Claude harness runs with its own telemetry off. The inference gateway has metrics for each model call, and spans only where `litellm.otel` is on (off by default in the chart).                                                                                                                                                                                                                                                                       |
+| Metrics                   | None on the pod. The dispatcher's task counter is on its metrics port ("The dispatcher's metrics port"). The schedule controller counts runs and skips for each schedule. The gateway's task counter counts a delegation chain one time, under its root, so a delegated profile task has no count of its own.                                                                                                                                                                                                                                                                          |
 | Credentialed calls        | The profile role reaches four broker routes. Only the exec route writes an audit record: the tool, a label for the subcommand, the result status and the caller, never the arguments. The version-control route writes a metric and no record. The MCP relay writes two plain lines. The audit-report store writes one plain line. The Cloud API relay and the feedback route also write the record, but the profile role does not reach them. The task id and the `jti` of the credential are inside the text of `principal`; the profile shows only through the ServiceAccount name. |
 
 ## What a profile pod can forge
@@ -89,11 +89,11 @@ This document adds only that the content is the publisher's word.
 - **C. One exporter on the bus.** A consumer of the `TASKS` stream, outside the profile namespace,
   turns the activity artifacts into records.
 
-Our recommendation is A. Each rule in the profile namespace is a grant that a prompt injection
+A is the design (question 1). Each rule in the profile namespace is a grant that a prompt injection
 can use, and A adds none. C adds a reader of the bus that inherits the limits of the stream (72
 hours, 4096 messages, best effort) and writes what a pod can forge or flood into a second log. B
-gives the most detail, and it is the form to take only if the approver wants spans from inside
-the worker. A's cost is the list in "What the platform has and this proposal does not give". A
+gives the most detail, and it is the form for spans from inside the worker, which question 2 does
+not take. A's cost is the list in "What the platform has and this proposal does not give". A
 needs the node log agent to ship the worker's stderr; "The open fact" has the answer, yes, and
 its limits.
 
@@ -103,23 +103,29 @@ B is the option that declares it for each profile.
 
 ## The proposal, signal by signal
 
-| Signal                 | Proposed counterpart                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | Grant that it needs                                                                                                                                                                                     | What changes                                          |
-| ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
-| Log lines              | The adapter's stderr through the node log agent, with no sidecar. The platform's sidecar exists only because Hermes writes files. Each line gets the run keys.                                                                                                                                                                                                                                                                                                                                      | None.                                                                                                                                                                                                   | The adapter's logger.                                 |
-| The harness's stderr   | Stays a 2048-byte tail in the failure reason. It can hold tenant text.                                                                                                                                                                                                                                                                                                                                                                                                                              | None.                                                                                                                                                                                                   | Nothing.                                              |
-| Credentialed calls     | The broker's audit record, on each route that the profile role reaches: also the version-control route, the MCP relay and the audit-report store. It gets keys of its own for the profile, the task and the trigger, from the verified credential.                                                                                                                                                                                                                                                  | None.                                                                                                                                                                                                   | The broker's audit record.                            |
-| The activity of a task | The adapter writes the per-tool line of the hooks design, at the start of a tool call and at its result. It is a trail of what the worker says it did, with the limits of "What a profile pod can forge". See the next section.                                                                                                                                                                                                                                                                     | None.                                                                                                                                                                                                   | The adapter.                                          |
-| Messages               | No new record. The task's messages stay on the bus, and the delivery of a result has its own records.                                                                                                                                                                                                                                                                                                                                                                                               | None.                                                                                                                                                                                                   | Nothing.                                              |
-| The join of one task   | The task id and the `correlationId` in each log line of the adapter, the dispatcher and the gateway. This needs no exporter. The broker record carries the task id; see "The task keys" for its join.                                                                                                                                                                                                                                                                                               | None.                                                                                                                                                                                                   | The adapter, the dispatcher, the gateway, the broker. |
-| Spans                  | Spans for a task and its hops, from the gateway and the dispatcher. No span from inside the worker (question 2).                                                                                                                                                                                                                                                                                                                                                                                    | An egress rule for those two to the collector in the cluster. The gateway's egress policy has none today. The operator renders no policy that selects the dispatcher's pods; the chart was not checked. | The gateway, the dispatcher, the operator's policies. |
-| Metrics                | A counter and a duration at the dispatcher, by profile, tier, kind and end. The dispatcher knows the ends that it writes itself (failed by deadline or lease, canceled, rejected) and "finished" from the last renewal of the worker, which has no state. A split of finished into completed and failed needs a state field on that renewal or a read of `.events`. The dispatcher gets a metrics port and a PodMonitoring. No scrape of profile pods, and no change of the gateway's task counter. | A scrape of the dispatcher. For the split: a field on the renewal, or a read of `.events` for the dispatcher (question 6).                                                                              | The dispatcher, the chart's monitoring template.      |
-| Health rules           | One rule from the dispatcher's counter: the share of task ends that the dispatcher failed, for each profile.                                                                                                                                                                                                                                                                                                                                                                                        | None.                                                                                                                                                                                                   | The chart's health rules.                             |
+| Signal                 | Proposed counterpart                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | Grant that it needs                                                                                                                     | What changes                                                  |
+| ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
+| Log lines              | The adapter's stderr through the node log agent, with no sidecar. The platform's sidecar exists only because Hermes writes files. Each line gets the run keys.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | None.                                                                                                                                   | The adapter's logger.                                         |
+| The harness's stderr   | Stays a 2048-byte tail in the failure reason. It can hold tenant text.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | None.                                                                                                                                   | Nothing.                                                      |
+| Credentialed calls     | The broker's audit record, on each route that the profile role reaches: also the version-control route, the MCP relay and the audit-report store. It gets keys of its own for the profile, the task and the trigger, from the verified credential.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | None.                                                                                                                                   | The broker's audit record.                                    |
+| The activity of a task | The adapter writes the per-tool line of the hooks design, at the start of a tool call and at its result. It is a trail of what the worker says it did, with the limits of "What a profile pod can forge". See the next section.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | None.                                                                                                                                   | The adapter.                                                  |
+| Messages               | No new record. The task's messages stay on the bus, and the delivery of a result has its own records.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | None.                                                                                                                                   | Nothing.                                                      |
+| The join of one task   | The task id and the `correlationId` in each log line of the adapter, the dispatcher and the gateway. This needs no exporter. The broker record carries the task id; see "The task keys" for its join.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | None.                                                                                                                                   | The adapter, the dispatcher, the gateway, the broker.         |
+| Spans                  | Spans for a task and its hops, from the gateway and the dispatcher. No span from inside the worker (question 2).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | An egress rule for the gateway to the collector in the cluster ("Task spans"). The dispatcher's egress is not fenced, so it needs none. | The gateway, the dispatcher, the operator's policies.         |
+| Metrics                | A counter and a duration at the dispatcher, by profile, tier, kind and end. The dispatcher knows the ends that it writes itself (failed by deadline or lease, canceled, rejected) and "finished" from the last renewal of the worker, which had no state. The split of finished into completed and failed is by a new state field on that renewal. Three rules hold for the split: it is labelled as the worker's own word; no alert and no gate reads it; the new field is optional in both directions. The approver's words: "the completed/failed split is the worker's own word. Label it that way, and keep alerts and gates off it. The new field is optional in both directions." ([the answer](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7560592123)). The dispatcher gets a metrics port and a PodMonitoring. No scrape of profile pods, and no change of the gateway's task counter. | A scrape of the dispatcher. For the split: a field on the renewal (question 6).                                                         | The dispatcher, the adapter, the chart's monitoring template. |
+| Health rules           | One rule from the dispatcher's counter: the share of task ends that the dispatcher failed, for each profile.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | None.                                                                                                                                   | The chart's health rules.                                     |
 
 The gateway's task counter does not change, for two reasons: its series come from closed lists,
 and the usage poller of the operator reads it. The dispatcher's counter feeds the health rule
-only; no usage reading takes it.
+only; no usage reading takes it. The health rule does not read the split of finished into completed
+and failed.
 
 ### The task keys
+
+Decided by bnaylor
+([the answer of 2026-12-11](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7629509104)):
+the keys of this section are the right set, and the trigger's name can be a key of a log line
+(question 7).
 
 A person who looks for one task must find it in each signal. We propose that each log line and
 each record of a task carries the task id and the `correlationId`, each under one name, with the
@@ -131,7 +137,7 @@ from a value that the pod sends.
 The task credential carries the task, the profile, the tier and the trigger today, not the
 `correlationId`. So the broker record carries the task id and the `jti`, and a reader joins
 through the mint line of the dispatcher, which has the `jti`. A `correlationId` claim is a change
-of `a2a/taskcred` and of both verifiers (question 7).
+of `a2a/taskcred` and of both verifiers, and the credential gets none now (question 7).
 
 The write-permit design ([`unattended-write-permit.md`](unattended-write-permit.md)) has a row for
 the broker's line of an admitted unattended write. That line and the record of this document must
@@ -155,7 +161,7 @@ Rows 2 and 3 of the hooks design give the line, which that design calls the per-
 adapter writes it at the start of a tool call and at its result, with the task id, a call id, the
 tool's name, the status, the duration that the adapter measures, and the skill's name when the tool
 is the harness's skill tool. The line holds no result, and no tool input apart from that skill's
-name. It ships as each adapter line does: stderr and the node log agent, with the keys of "The task
+name and, for a failed `read_file`, the path it asked for when it lies under the persona or the workspace (`other` elsewhere) and the failure's class. It ships as each adapter line does: stderr and the node log agent, with the keys of "The task
 keys".
 
 The activity entry stays on the bus, and this design does not change it.
@@ -164,6 +170,9 @@ What the trail is and is not:
 
 - It is the worker's own word. It has the trust of the platform's tool record, and it is not an
   audit record. It does not use the `audit_event` key, so no reader takes it for one.
+- The answer of bnaylor to question 4 has a condition: "It's the worker's own word, so label it
+  that way and keep alerts and gates off it."
+  ([the answer of 2026-12-11](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7629509104)).
 - Its source, a result and an event from a hook are questions of the hooks group
   ([#6671](https://github.com/gke-labs/kube-agents/issues/6671)), not of this document.
 - A script run has its own line and no activity entry.
@@ -203,10 +212,62 @@ also.
 - A record for each message.
 - A record for each approval request and answer.
 
-[`spec-nats-deployment.md`](spec-nats-deployment.md) says that the bus client library makes a
-publish and a consume span with the trace context. That is not built. In a worker it also needs an
-exporter and an egress rule, so it is part of question 2. If the answer is no span from inside
-the worker, that paragraph of the spec needs an edit.
+Spans come from the gateway and the dispatcher only ("Task spans"), not from the bus client
+library and not from inside a worker, as question 2 decided; [`spec-nats-deployment.md`](spec-nats-deployment.md)
+says so.
+
+### The dispatcher's metrics port
+
+The dispatcher serves its task counter and duration on a metrics-only listener, port 9098
+(container port `metrics`, `A2A_DISPATCHER_METRICS_PORT`), beside its probes on 8080. The chart
+scrapes it with `<name>-a2a-dispatcher-monitoring` (and `<name>-dispatch-metrics` for the
+Prometheus and VictoriaMetrics operators). The listener binds every interface, so the operator
+renders a fence on the dispatcher's pods, `<name>-a2a-dispatcher`: ingress from `gke-gmp-system`
+on 9098 and nothing else, as the A2A gateway's own fence does for its metrics port. It renders
+wherever the dispatcher's Deployment does, a refused or Degraded PlatformAgent included. With
+`monitoringScraperNamespace`, the chart's `<name>-disp-mon-netpol` admits that namespace on 9098
+too. Egress is not fenced.
+
+The counter is `kubeagents_a2a_dispatcher_task_ends_total` by `profile`, `tier`, `kind` and `end`.
+`end` is `finished` for the worker's final renewal, and for the ends the dispatcher writes,
+`failed_deadline`, `failed_lease`, `failed_no_worker`, `failed_queue_timeout` (no slot or ready worker
+took it before its queue timeout), `failed_other`, `canceled` and `rejected`.
+The health rule, `KubeAgentsProfileTasksFailing`, reads the `failed_` ends over every end, for each
+profile. The split of `finished` is `kubeagents_a2a_dispatcher_task_worker_states_total`, by
+`worker_state`: the state field (`state`) the worker sets on its final renewal, the worker's own
+word. The field is optional in both directions, a final renewal without it counts as `unstated`, and
+no alert, gate or breaker reads it.
+
+### Task spans
+
+The A2A gateway and the dispatcher export spans over OTLP/HTTP to the collector that the agent's
+own pod exports to: the operator resolves it with the same ladder and sets
+`OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf` on both pods, or
+`OTEL_SDK_DISABLED=true` when the cluster has no collector, with `OTEL_SERVICE_NAME`
+`<name>-a2a-gateway` and `<name>-a2a-dispatcher`, the names their spans are found under. No profile
+worker exports a span.
+
+- The gateway's span, `a2a.gateway.submit`, is its publish of a profile task's submission. It writes
+  its W3C trace context into the envelope's `traceparent`.
+- The dispatcher's span, `a2a.dispatch.delivery`, is the first delivery of that submission, from the
+  take to the offer, the hold, or a queued or refused answer. It continues the gateway's trace. A
+  queued submission comes back every retry delay; a later delivery records a span only when it ends
+  the task. Any end the dispatcher writes before a worker holds the task is on a delivery span.
+- The dispatcher's span `a2a.dispatch.task` is a held task's run, from its worker's confirm (or
+  first renewal) to its end, under the delivery that handed it off.
+
+Each span carries the profile, the tier and the submission kind (`kubeagents.profile`,
+`kubeagents.tier`, `kubeagents.kind`), and a span that ends a task carries its end
+(`kubeagents.end`, the counter's values). No span carries the task id, the `correlationId` or the
+trigger's name: those keys reach spans in a later change.
+
+The egress rule is a rule of the gateway's egress policy, `<name>-a2a-gateway-egress`: TCP 4318 to
+the pods of the collector's namespace, the namespace the operator reads from the endpoint's host
+(the second label of `<service>.<namespace>`, the form the agent's own collector rule reads). When
+export is off, or the host has no in-cluster form, the policy has no such rule. Only the HTTP port
+is opened, since the exporters speak OTLP/HTTP alone; a collector whose pods serve OTLP/HTTP on
+another port gets no spans, as for the agent's rule. The dispatcher needs no rule: its egress is not
+fenced ("The dispatcher's metrics port").
 
 ## The open fact
 
@@ -252,31 +313,40 @@ no profile worker pod ran there in the two days of the read.
 
 For the security approver:
 
-Each question has our recommendation after it. Two more points were open for the decider in the
-text. bnaylor decided both on 2026-11-26
+bnaylor decided questions 1, 2, 3 and 6 on 2026-12-09
+([the answer](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7560592123))
+and questions 4 and 7 on 2026-12-11
+([the answer of 2026-12-11](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7629509104)).
+Each of the six states its result. Questions 5 and 8 are open, and each has our recommendation
+after it. Two more points were open for the decider in the text. bnaylor decided both on 2026-11-26
 ([#7308](https://github.com/gke-labs/kube-agents/issues/7308)): one line for a tool call ("The
 activity of a task"), and the scope of log reads ("Who can read these lines").
 
-1. The issue asks for telemetry that the operator declares for each profile. Is option A accepted
-   in place of that, with the losses of "What the platform has and this proposal does not give"?
-   Recommendation: yes.
-2. Spans (open question 6 of the inventory): none, spans from the gateway and the dispatcher with
-   one egress rule for them, or also spans from inside the worker with an exporter and an egress
-   rule in the profile namespace? Recommendation: the gateway and the dispatcher.
-3. Is the broker's record the record of authority for profile work, and does it get a record on
-   the version-control route, the MCP relay and the audit-report store? Recommendation: yes.
-4. Is the per-tool line wanted as the trail on stderr, given that it is the worker's own word?
+1. The issue asks for telemetry that the operator declares for each profile. Option A is the
+   design in place of that: no new network rule, exporter or scrape in the profile namespace, with
+   the losses of "What the platform has and this proposal does not give".
+2. Spans (open question 6 of the inventory): spans come from the gateway and the dispatcher only,
+   with one egress rule from those two to the collector (the gateway's alone in the end: the
+   dispatcher's egress is not fenced, "Task spans"). The two other choices are not taken: no
+   spans, and spans from inside the worker with an exporter and an egress rule in the profile
+   namespace.
+3. The broker's record is the record of authority for profile work, and it also gets a record
+   on the version-control route, the MCP relay and the audit-report store. The keys of that
+   record are question 7.
+4. The per-tool line is the trail on stderr, and it is the worker's own word. The answer of
+   bnaylor: "yes, with the same condition as last time. It's the worker's own word, so label it that
+   way and keep alerts and gates off it."
+   ([the answer of 2026-12-11](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7629509104)).
    The decision on one line for a tool call makes it the only trail, and row 2 of the hooks design
    is the same question. The other choices are no trail outside the bus, or an exporter on the bus
-   (option C). Recommendation: yes.
+   (option C).
 5. Does the Admin Console show profile work in this group? Recommendation: no; later, from the
    broker's record.
-6. Is a scrape of the dispatcher right, or must a profile pod have a scrape target of its own?
-   Is the split of "finished" into completed and failed wanted? Recommendation: the dispatcher,
-   and the split by a state field on the last renewal, which is the worker's own word.
-7. Are the keys of "The task keys" the right set, may the trigger's name be a key of a log line,
-   and does the task credential get a `correlationId` claim? Recommendation: yes, yes, and no
-   claim now: the `jti` joins.
+6. The scrape is a scrape of the dispatcher, which gets a metrics port; a profile pod gets no
+   scrape target. The split of "finished" into completed and failed is by a state field on the
+   last renewal. The row "Metrics" of the proposal has the rules of the split.
+7. The keys of "The task keys" are the right set, and the trigger's name can be a key of a log
+   line. The task credential gets no `correlationId` claim now: the `jti` joins.
 8. Is the retention of the log bucket sufficient for a line of profile work, with no rule of our
    own? Recommendation: yes.
 
@@ -294,18 +364,17 @@ For #6674:
 - A call of a profile task on each broker route that the profile role reaches has a broker audit
   record with keys for the profile and the task, with a test.
 - The adapter writes the per-tool line of the hooks design with the task keys, and copies no
-  activity entry to stderr, with a test; or the approver's "no" to question 4 is recorded here.
+  activity entry to stderr, with a test. No alert and no gate reads the line.
 - The gateway and the dispatcher export a span for a task and its hops, and their egress rule is
-  named here; or the approver's "none" to question 2 is recorded here.
+  named here.
 - The dispatcher exports a task counter by profile, tier, kind and end, and one health rule reads
-  it.
-- The NetworkPolicy of the profile namespace has no new rule, or each new rule is named here with
-  the approver's decision and has a conformance row.
+  it. No alert and no gate reads the split of finished into completed and failed.
+- The NetworkPolicy of the profile namespace has no new rule.
 - The open fact has an answer from an install where a profile worker pod ran.
 - A log read by the profile role does not return the container logs of the profile namespace or
   of the platform namespace, with a conformance row.
 
 What these lines need from other work: the broker lines and the log-read line change
-`credential_proxy.py`, so they take their turn in the order of work on that file. The per-tool line
+`credential_proxy.py`. The per-tool line
 of the hooks design ([`profile-worker-hooks.md`](profile-worker-hooks.md)) is in the adapter with
-the task id; its other task keys wait for "The task keys".
+the task id; its other task keys follow "The task keys" (question 7).

@@ -42,8 +42,17 @@ const (
 	// agentScheduleRunNowAnnotation asks for one run now; its value is the
 	// token a run-now's idempotency key ends in.
 	agentScheduleRunNowAnnotation = "kubeagents.x-k8s.io/run-now"
-	agentScheduleOwnerKind        = "PlatformAgent"
-	agentScheduleOwnerAPIGroup    = "kubeagents.x-k8s.io"
+	// agentScheduleStoredReportAnnotation, at agentScheduleStoredReportRequired,
+	// says the schedule's runs store their report in the report store, so a
+	// completed run with none failed (scheduled_reports.go,
+	// scheduledCauseNoStoredReport). The operator stamps it on the built-in rows
+	// that store one and reasserts it; the gateway honours it on a built-in
+	// only (scheduleView.StoredReportRequired) and ignores it on a user
+	// schedule, so it is not a user-facing knob.
+	agentScheduleStoredReportAnnotation = "kubeagents.x-k8s.io/stored-report"
+	agentScheduleStoredReportRequired   = "required"
+	agentScheduleOwnerKind              = "PlatformAgent"
+	agentScheduleOwnerAPIGroup          = "kubeagents.x-k8s.io"
 	// scheduleRunNowKeyPrefix begins a run-now's idempotency key
 	// (run-now/<ns>/<name>/<token>); a slot's begins schedule/.
 	scheduleRunNowKeyPrefix = "run-now/"
@@ -71,14 +80,18 @@ const scheduleMissesMax = 4096
 
 // scheduleView is what the check reads of one AgentSchedule.
 type scheduleView struct {
-	Name       string
-	Builtin    bool // the origin label says builtin and a PlatformAgent controls it
-	Profile    string
-	Prompt     string
-	Script     string
-	Skills     []string
-	Parameters map[string]string
-	Suspend    bool
+	Name    string
+	Builtin bool // the origin label says builtin and a PlatformAgent controls it
+	// StoredReportRequired is a built-in's stored-report annotation
+	// (agentScheduleStoredReportAnnotation): its runs store their report.
+	// Always false on a user schedule, whatever it is annotated.
+	StoredReportRequired bool
+	Profile              string
+	Prompt               string
+	Script               string
+	Skills               []string
+	Parameters           map[string]string
+	Suspend              bool
 	// Delivery is the spec's, before the operator's defaults.
 	Delivery lib.ScheduleDelivery
 	// ActiveDeadlineSeconds and MaxTurns are the spec's, zero when unset.
@@ -391,6 +404,7 @@ func scheduleViewOf(u *unstructured.Unstructured) (scheduleView, bool) {
 		CreatedByBackend: u.GetAnnotations()[agentScheduleCreatedByBackendAnnotation],
 		CreatedBySubject: u.GetAnnotations()[agentScheduleCreatedBySubjectAnnotation],
 	}
+	v.StoredReportRequired = v.Builtin && u.GetAnnotations()[agentScheduleStoredReportAnnotation] == agentScheduleStoredReportRequired
 	if d := o.Spec.ActiveDeadlineSeconds; d != nil {
 		v.ActiveDeadlineSeconds = *d
 	}

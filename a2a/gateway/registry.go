@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -179,6 +180,13 @@ type SessionRecord struct {
 	// session-routed addressees rotate per incarnation. Bounded; the
 	// stream's retention is the real horizon.
 	Tasks []TaskRef `json:"tasks,omitempty"`
+	// Owner is the person a console conversation belongs to (#9208): the
+	// verified requester of its first turn, written once and never changed.
+	// Only the owner's turns are taken on it, and only the owner reads it
+	// through the console read route. Nil on every other conversation and
+	// on a console conversation opened without a verified login, which the
+	// read route lists to nobody.
+	Owner *TaskRequester `json:"owner,omitempty"`
 	// SessionAuthors is everyone whose text was published to the
 	// incarnation SessionAuthorsFor names: each turn's requester and each
 	// steer author, stored as TaskRequester (hashed, never the id),
@@ -202,6 +210,10 @@ type SessionRecord struct {
 	// serializes nothing, steers nothing, is no status ask's subject, and
 	// never counts as a task the conversation ran.
 	CardStop *CardStopRun `json:"cardStop,omitempty"`
+	// FreshPrompt is the "/new" prompt waiting for its asker's yes or no on
+	// the session route, nil when none is (startFresh). An older gateway
+	// reads the record without it, and a yes there is an ordinary turn.
+	FreshPrompt *FreshPrompt `json:"freshPrompt,omitempty"`
 	// RetiredCardStops are the last controls that ended, newest last, at most
 	// cardStopRetiredKept, kept so a late event for one is dropped even when
 	// its task index outlived the route's retirement (a failed DropTask):
@@ -268,6 +280,11 @@ type TriggerRun struct {
 	// the field existed, which have no Request either and are not
 	// published again.
 	Trigger *capability.Trigger `json:"trigger,omitempty"`
+	// Delivery is the first submission's delivery, pinned like Trigger: a
+	// pending run is published again with it, whatever delivery the retry
+	// carries. Nil on runs recorded before the field existed, whose retry
+	// takes ingress's delivery checks and publishes its own.
+	Delivery *lib.ScheduleDelivery `json:"delivery,omitempty"`
 	// Request is what the first submission asked for, and the route its
 	// grant was minted for, pinned like Trigger: a pending run is published
 	// again with them, so the task, and the record that holds its children
@@ -426,6 +443,15 @@ func (rec *SessionRecord) seedSessionAuthors(authors []TaskRequester, unknown bo
 type TaskRequester struct {
 	Backend string `json:"backend"`
 	Subject string `json:"subject"`
+}
+
+// FreshPrompt is an open "/new" prompt: who sent the command (only their
+// answer counts), when (it lapses after freshPromptTTL), and the prompt's
+// message, edited in place to the outcome.
+type FreshPrompt struct {
+	Requester TaskRequester `json:"requester"`
+	At        time.Time     `json:"at"`
+	MessageID string        `json:"messageId,omitempty"`
 }
 
 // TaskRef names one historical task and the authority it ran under: the
@@ -702,13 +728,16 @@ type TaskRef struct {
 	// what bounds an older ask's hold on the Agent Session (sessionMark).
 	NotifyKeys []string  `json:"notifyKeys,omitempty"`
 	MarkedAt   time.Time `json:"markedAt,omitzero"`
-	// CardsPending, on a console chain's root entry, records that a task of
-	// the chain handed work to kanban cards (lib.ArtifactHandoff) and the
-	// chain's end has not been framed yet: the end's terminal frame tells the
-	// console client to wait for the cards' reports (consoleFrame), and
-	// takes the mark. On the record, beside CardsAnswer, so several children
-	// can set it, the chain's end takes it once, and a gateway restarted in
-	// between still frames the end with it. False otherwise.
+	// CardsPending, on the root entry of a console chain or of one whose
+	// backend takes the mark (HandOffObserver, the inject door), records
+	// that a task of the chain handed work to kanban cards
+	// (lib.ArtifactHandoff) and the chain's end has not been told yet: the
+	// console's terminal frame tells its client to wait for the cards'
+	// reports (consoleFrame), the inject door marks the terminal entry
+	// (observeTaskTerminal), and either takes the mark. On the record,
+	// beside CardsAnswer, so several children can set it, the chain's end
+	// takes it once, and a gateway restarted in between still tells the end
+	// with it. False otherwise.
 	CardsPending bool `json:"cardsPending,omitempty"`
 	// BatchSize, on a turn whose delegate request was a batch of two or
 	// more, is how many children the batch asked for. It is written in one
@@ -963,7 +992,8 @@ func (ref *TaskRef) clearBatchText() {
 	ref.BatchEnd = &end
 }
 
-// markCardsPending marks a console chain's root (CardsPending).
+// markCardsPending marks a chain's root (CardsPending): a console chain's,
+// or one whose backend takes the mark (Gateway.observesHandOffs).
 func (rec *SessionRecord) markCardsPending(rootID string) {
 	for i := range rec.Tasks {
 		if rec.Tasks[i].ID == rootID {
@@ -1056,6 +1086,47 @@ func (rec *SessionRecord) handOffEnd(taskID string, state lib.TaskState) (lib.Ta
 	}
 	return lib.StateFailed, ref.DelegationEnd, true
 }
+
+// handOffOnly reports whether a completed turn's result is only its hand-off
+// line, already said elsewhere in the room: the turn minted children, each
+// child has a status line in the room (which names the delegation, "(delegated
+// to platform)"), and the turn's text is what the worker writes when a turn
+// ends on a delegation ("delegated to <addressee>", or "delegated N tasks to
+// …" for a batch). The room doesn't get that line as an answer (#8908). A
+// turn that wrote anything else keeps its post, and so does one with a child
+// that has no line: a Lineless child (a backend that shows task status itself
+// gives it none) is minted with no line id, and so is one whose placeholder
+// post failed; there the hand-off line is the room's only sign of the
+// delegation.
+func (rec *SessionRecord) handOffOnly(taskID, result string) bool {
+	ref, ok := rec.TaskRefFor(taskID)
+	if !ok || ref.Tier != "" || len(ref.Children) == 0 || !handOffLine.MatchString(strings.TrimSpace(result)) {
+		return false
+	}
+	for _, id := range ref.Children {
+		child, ok := rec.TaskRefFor(id)
+		if !ok {
+			return false
+		}
+		// The child's line id: the active task's for a single child, the
+		// child's own entry's for a batch child (started KeepActive, which
+		// never holds the active slot). None means its placeholder post failed
+		// or the child gave up the slot before this terminal, so the room may
+		// have seen nothing of it, and the hand-off line posts.
+		line := child.StatusMsgID
+		if rec.ActiveTask != nil && rec.ActiveTask.TaskID == id {
+			line = rec.ActiveTask.StatusMsgID
+		}
+		if line == "" {
+			return false
+		}
+	}
+	return true
+}
+
+// handOffLine is the worker's hand-off text exactly (worker-adapter
+// delegatedTo): one addressee, or a count and the distinct addressees.
+var handOffLine = regexp.MustCompile(`^delegated (?:to [A-Za-z0-9._-]+|[0-9]+ tasks to [A-Za-z0-9._-]+(?:, [A-Za-z0-9._-]+)*)$`)
 
 // markDelegationEnd records why the task's delegate request minted no child,
 // keeping the first reason recorded.
@@ -2079,6 +2150,45 @@ func (r *Registry) DropWarmClaim(ctx context.Context, pod string) error {
 // Returning false halts the scan early without error.
 type SessionCallback func(rec *SessionRecord) (bool, error)
 
+// listSessionKeys reads every session record's key (listKeysDrained).
+func listSessionKeys(ctx context.Context, kv jetstream.KeyValue) ([]string, error) {
+	return listKeysDrained(ctx, func(lctx context.Context) (jetstream.KeyLister, error) {
+		return kv.ListKeysFiltered(lctx, sessionRecordKeys)
+	})
+}
+
+// listKeysDrained reads every key list starts listing. The listing runs under
+// a child context, cancelled when the read stops, and the channel is drained
+// to its close. The bucket's key lister checks the context before each send on
+// its buffered channel (256), but not during the send, so a read that stopped
+// with more keys to come than the channel holds would leave that goroutine
+// blocked on the send for the life of the process (#8810). Stop only
+// unsubscribes the watcher, so it does not free it. listReportKeys does the
+// same for the report prune's capped read.
+func listKeysDrained(ctx context.Context, list func(context.Context) (jetstream.KeyLister, error)) ([]string, error) {
+	lctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	lister, err := list(lctx)
+	if err != nil {
+		return nil, err
+	}
+	var keys []string
+	for key := range lister.Keys() {
+		if ctx.Err() != nil {
+			break
+		}
+		keys = append(keys, key)
+	}
+	cancel()
+	_ = lister.Stop()
+	for range lister.Keys() {
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return keys, nil
+}
+
 // ScanSessions streams session records via a callback, starting from the given cursor.
 // It supports cursor resumption across passes: keys are sorted lexicographically,
 // and when cursor is non-empty, records with keys <= cursor are skipped.
@@ -2090,20 +2200,12 @@ func (r *Registry) ScanSessions(ctx context.Context, cursor string, cb SessionCa
 	if err != nil {
 		return "", false, err
 	}
-	lister, err := kv.ListKeysFiltered(ctx, "sessions.>")
+	keys, err := listSessionKeys(ctx, kv)
 	if err != nil {
-		return "", false, err
-	}
-	defer func() {
-		_ = lister.Stop()
-	}()
-
-	var keys []string
-	for key := range lister.Keys() {
 		if ctx.Err() != nil {
 			return cursor, false, ctx.Err()
 		}
-		keys = append(keys, key)
+		return "", false, err
 	}
 	sort.Strings(keys)
 

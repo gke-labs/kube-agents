@@ -279,6 +279,7 @@ NUMBER_WORDS = {
             "thirty-three",
             "thirty-four",
             "thirty-five",
+            "thirty-six",
         )
     )
 }
@@ -13693,6 +13694,31 @@ class TestOpenRemediationPr(HarnessTestCase):
         with self.assertRaises(audit_report.ForgeError):
             self.open_it()
 
+    def test_a_draft_mode_refusal_is_not_adopted_as_a_remediation_pr(self):
+        # Draft mode on, and the forge opened the pull request ready for review:
+        # the broker refuses, and the lookup by branch would find the pull
+        # request this very create opened.
+        self.harness.replies = {
+            f"proposal-list source={self.branch}": proposals_view([pr(8, self.branch)]),
+        }
+        real_forge = audit_report.forge
+
+        def refusing(verb, repo, payload, target=None):
+            if verb != "proposal-create":
+                return real_forge(verb, repo, payload, target)
+            audit_report._LAST_REFUSAL[repo] = audit_report.DRAFT_NOT_MADE_CODE
+            raise audit_report.ForgeError(
+                "proposal-create on acme/fleet failed [DRAFT_NOT_MADE]: Proposal 8 is open and is not a draft. "
+                "It is at https://github.com/acme/fleet/pull/8."
+            )
+
+        self.patch_attr("forge", refusing)
+        with self.assertRaises(audit_report.ForgeError) as caught:
+            self.open_it()
+        self.assertIn("https://github.com/acme/fleet/pull/8", str(caught.exception))
+        self.assertEqual(self.harness.forge_calls("proposal-update", number=8), [])
+        self.assertEqual(self.harness.forge_calls("proposal-list"), [])
+
 
 class TestOpenRefreshIsUnreachable(BaseTestCase):
     """Why `sync_remediation_labels` alone could not have fixed anything.
@@ -18048,6 +18074,179 @@ class TestRemediationPrPaging(HarnessTestCase):
         )
         self.assertEqual(len(listed), len(prs))
         self.assertEqual(len({p["number"] for p in listed}), len(prs))
+
+    def test_closed_historical_prs_at_cap_do_not_brick_audit_when_open_backlog_is_small(self):
+        shared_open = pr(10, f"platform-agent/fix-{AUDIT}-shared", state="OPEN")
+        closed_prs = [shared_open] + [
+            pr(i + 11, f"platform-agent/fix-{AUDIT}-{i}", state="CLOSED")
+            for i in range(audit_report.MAX_PR_PAGE - 1)
+        ]
+        older_open = pr(1, f"platform-agent/fix-{AUDIT}-open-1", state="OPEN")
+        self.harness.replies = {
+            "proposal-list state=all": proposals_view(closed_prs),
+            "proposal-list state=open": proposals_view([shared_open, older_open]),
+        }
+        listed = audit_report.list_remediation_prs("acme/fleet", AUDIT)
+        nums = [p["number"] for p in listed]
+        self.assertEqual(len(nums), len(set(nums)))
+        self.assertIn(1, nums)
+        self.assertIn(10, nums)
+        self.assertEqual(len(nums), audit_report.MAX_PR_PAGE + 1)
+
+    def test_unlabelled_forge_historical_closed_prs_warn_and_open_backlog_raises(self):
+        audit_report._CAPABILITIES.clear()
+        audit_report._LABELS.clear()
+        audit_report._VIEWER_LOGINS.clear()
+        marker = audit_report.remediation_stream_marker(AUDIT)
+        author = Recorder.VIEWER.removesuffix("[bot]")
+        closed_proposals = [
+            {
+                "number": i + 1,
+                "source": f"platform-agent/fix-{AUDIT}-{i}",
+                "target": "main",
+                "state": "closed",
+                "url": f"https://example.invalid/pull/{i + 1}",
+                "body": f"fix\n{marker}",
+                "author": author,
+                "sourceRepo": "acme/fleet",
+                "labels": [],
+            }
+            for i in range(audit_report.MAX_PR_PAGE)
+        ]
+        self.harness.replies = {
+            "capabilities": NO_ISSUES_NO_LABELS,
+            "proposal-list": {
+                "proposals": closed_proposals,
+                "count": len(closed_proposals),
+                "truncated": False,
+            },
+        }
+        listed = audit_report.list_remediation_prs("acme/fleet", AUDIT)
+        self.assertEqual(len(listed), audit_report.MAX_PR_PAGE)
+
+        open_proposals = [
+            {
+                "number": i + 1,
+                "source": f"platform-agent/fix-{AUDIT}-{i}",
+                "target": "main",
+                "state": "open",
+                "url": f"https://example.invalid/pull/{i + 1}",
+                "body": f"fix\n{marker}",
+                "author": author,
+                "sourceRepo": "acme/fleet",
+                "labels": [],
+            }
+            for i in range(audit_report.MAX_PR_PAGE)
+        ]
+        self.harness.replies["proposal-list"] = {
+            "proposals": open_proposals,
+            "count": len(open_proposals),
+            "truncated": False,
+        }
+        with self.assertRaises(audit_report.GitHubLookupError):
+            audit_report.list_remediation_prs("acme/fleet", AUDIT)
+
+    def test_human_closed_pr_outside_newest_window_blocks_repromotion_via_branch_fallback(self):
+        # An older human-rejected PR outside the newest MAX_PR_PAGE historical
+        # window must still be discovered via per-branch `source` lookup so
+        # `promotion_candidates` does not re-open a fix a human already closed.
+        finding = make_finding(
+            fid="f-rejected",
+            check="no-memory-limits",
+            obj="Deployment/web",
+            remediation={"kind": "manifest", "path": "clusters/c1/web.yaml"},
+        )
+        branch = audit_report.group_branch_for(AUDIT, [finding])
+        old_human_closed = pr(5, branch, state="CLOSED")
+        newer_closed_prs = [
+            pr(i + 100, f"platform-agent/fix-{AUDIT}-other-{i}", state="CLOSED")
+            for i in range(audit_report.MAX_PR_PAGE)
+        ]
+        self.harness.replies = {
+            f"proposal-list source={branch}": proposals_view([old_human_closed]),
+            "proposal-list state=all": proposals_view(newer_closed_prs, truncated=True),
+            "proposal-list state=open": proposals_view([]),
+        }
+        listed = audit_report.list_remediation_prs("acme/fleet", AUDIT, findings=[finding])
+        # Page bound stops the truncated `state=all` scan once MAX_PR_PAGE is reached.
+        all_calls = [
+            p
+            for call, p in zip(self.harness.calls, self.harness.payloads)
+            if call == ["forge", "proposal-list"]
+            and p.get("state") == "all"
+            and "source" not in p
+        ]
+        self.assertEqual(len(all_calls), 1)
+        pr_by_finding, _ = audit_report.reconcile_remediation_prs(AUDIT, [finding], listed)
+        self.assertIsNotNone(pr_by_finding["f-rejected"])
+        self.assertEqual(pr_by_finding["f-rejected"]["number"], 5)
+        plan = audit_report.promotion_candidates([finding], pr_by_finding)
+        self.assertEqual(plan.promote, [])
+
+    def test_generated_pdb_human_closed_pr_outside_newest_window_blocks_repromotion(self):
+        # A declared `no-pdb` finding starts `manual` before `write_generated_fixes`
+        # turns it into `manifest`. Running the per-branch fallback after generated
+        # fixes are written ensures an older human-closed PR for that PDB outside
+        # the newest MAX_PR_PAGE window is still found and blocks re-promotion.
+        stream = DECLARING_AUDIT
+        declaration = "clusters/prod-us-east/payments/checkout-gateway.yaml"
+        generated_path = "clusters/prod-us-east/payments/checkout-gateway-pdb.yaml"
+        finding = make_finding(
+            fid="checkout-gateway",
+            check="no-pdb",
+            severity="major",
+            obj="Deployment/checkout-gateway",
+            remediation={"kind": "manual", "note": "Let finish write the budget."},
+        )
+        fid = derived_id(check="no-pdb", obj="Deployment/checkout-gateway")
+        pdb_branch = audit_report.group_branch_for(
+            stream, [{"id": fid, "remediation": {"kind": "manifest", "path": generated_path}}]
+        )
+        old_human_closed = pr(5, pdb_branch, state="CLOSED")
+        newer_closed_prs = [
+            pr(i + 100, f"platform-agent/fix-{stream}-other-{i}", state="CLOSED")
+            for i in range(audit_report.MAX_PR_PAGE)
+        ]
+        candidate = {
+            "check": "no-pdb",
+            "cluster": "prod-us-east",
+            "namespace": "payments",
+            "object": "Deployment/checkout-gateway",
+            "severity": "major",
+            "excerpt": "replicas=2, no PodDisruptionBudget",
+            "impact": "x",
+            "needs_triage": None,
+            "declaration": {"path": declaration, "directory": "clusters/prod-us-east/payments"},
+            "pod_selector": {"matchLabels": {"app": "checkout-gateway"}},
+        }
+        manifest_path = self.tmp_path / "manifest.json"
+        manifest_path.write_text(
+            json.dumps(_full_manifest(candidates=[candidate], audit=stream)),
+            encoding="utf-8",
+        )
+        self.harness.replies = {
+            "issue-list": self.issue_list(),
+            f"proposal-list source={pdb_branch}": proposals_view([old_human_closed]),
+            "proposal-list state=all": proposals_view(newer_closed_prs, truncated=True),
+            "proposal-list state=open": proposals_view([]),
+            "proposal-create": created("proposal", "https://github.com/acme/fleet/pull/9999"),
+        }
+        self.record_run(audit=stream, context=["acme/fleet"])
+        doc = searched_doc(findings=[finding])
+        with patch.dict(os.environ, {"KUBEAGENTS_AUDIT_AUTO_PROMOTE": "true"}):
+            rc = self.run_finish(doc, ("--manifest-file", str(manifest_path)), audit=stream)
+        self.assertEqual(rc, 0, self.err)
+        stream_tree = self.workspace.parent.parent / stream / self.workspace.name
+        self.assertTrue((stream_tree / generated_path).is_file())
+        branch_calls = [
+            p
+            for call, p in zip(self.harness.calls, self.harness.payloads)
+            if call == ["forge", "proposal-list"]
+            and p.get("source") == pdb_branch
+            and p.get("state") == "all"
+        ]
+        self.assertEqual(len(branch_calls), 1)
+        self.assertEqual(self.harness.forge_calls("proposal-create"), [])
 
 
 # --------------------------------------------------------------------------- #
@@ -36506,11 +36705,11 @@ class TestSecondFinishInOneRun(HarnessTestCase):
         listing = audit_report.list_remediation_prs
         calls = []
 
-        def broker_drops_after_the_sweep(repo, audit_id):
+        def broker_drops_after_the_sweep(repo, audit_id, findings=None):
             calls.append(repo)
             if len(calls) == 2:
                 raise audit_report.BrokerUnavailable("the broker did not answer")
-            return listing(repo, audit_id)
+            return listing(repo, audit_id, findings=findings)
 
         with patch.object(audit_report, "list_remediation_prs", broker_drops_after_the_sweep):
             self.assertEqual(self.run_finish(doc), 2)

@@ -16,11 +16,12 @@ import (
 )
 
 // A script run (#8282) is a trigger run whose submission names a script
-// (`spec.script`). The gateway takes its delegation exactly as a prompt run's:
-// the task record is the same, and no delegation check reads the script. The
-// worker adapter is what lets a script delegate; these cases hold that,
+// (`spec.script`). The gateway takes a model child from it exactly as from a
+// prompt run's: the task record is the same, and these cases hold that,
 // whichever worker sends the request, a script parent gets no check a prompt
-// parent doesn't and skips none it does.
+// parent doesn't and skips none it does. The script matters only for a
+// script child, which only a script run may ask for (#9052) and
+// delegation_script_child_test.go covers.
 
 // scriptParentOutcome is what one delegation came to: how the parent's
 // delegation ended and each child minted, as `profile/tier/trigger`.
@@ -185,6 +186,13 @@ func TestAScriptParentsDelegationMeetsTheChecksAPromptParentsDoes(t *testing.T) 
 		{name: "a profile that doesn't delegate is refused",
 			cards:     []*lib.AgentCard{{Name: "fleet-audit", Tiers: []string{"read", "unattended"}}},
 			artifacts: one(scriptChildTask("p1", "us-east1", "prod")), wantNotice: "isn't set up to hand tasks on"},
+		// helpers-cluster's card lists unattended beside read, so a
+		// scheduled run's child passes the unattended-card rule; scriptsOnly
+		// still refuses a child that runs a prompt.
+		{name: "a prompt child to a scripts-only profile that takes scheduled work is refused",
+			cards:      []*lib.AgentCard{{Name: "helpers-cluster", Tiers: []string{"read", "unattended"}, ScriptsOnly: true, Parameters: clusterParams}},
+			artifacts:  one(lib.DelegateTask{Addressee: "helpers-cluster", Text: "read it", Parameters: targetParams("p1", "us-east1", "prod")}),
+			wantNotice: fmt.Sprintf(noticeProfileScriptsOnly, "helpers-cluster")},
 		{name: "a child whose profile takes no scheduled work is refused",
 			artifacts: one(lib.DelegateTask{Addressee: "readonly", Text: "look"}), wantNotice: fmt.Sprintf(noticeUnattendedChild, "readonly")},
 		{name: "a batch wider than the width is refused whole",

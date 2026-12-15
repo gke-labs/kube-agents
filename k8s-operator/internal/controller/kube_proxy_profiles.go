@@ -54,8 +54,9 @@ import (
 //     profile identity, or a withheld gate), so kube-proxy admits no worker.
 //   - Keep: anything not settled or transient (an unreadable profile
 //     configuration, no fence yet, a failed write in the profile namespace,
-//     kube-proxy still rolling, which it does on every profile change, or a
-//     pass that never reached kube-proxy). Each object keeps what its live
+//     kube-proxy still rolling (on a change to the gate's settings, or on any
+//     map change in rollout fallback), a replica not yet reporting the map,
+//     or a pass that never reached kube-proxy). Each object keeps what its live
 //     copy has, so a fault neither rolls the warm pools nor closes the path.
 //
 // A routed worker pod gets KUBE_PROXY_URL, the CA copy's mount and the
@@ -146,13 +147,15 @@ var kubeProxyWorkerUser = regexp.MustCompile(`\Asystem:serviceaccount:[a-z0-9]([
 // applied kube-proxy's objects in the profile namespace, the CA copy a worker
 // mounts among them (reconcileKubeProxyProfileObjects), and rolledOut that
 // kube-proxy's Deployment runs the gate on every replica
-// (kubeProxyGateRolledOut).
+// (kubeProxyGateRolledOut) and every replica holds the map the pass wrote
+// (kubeProxyHoldsProfileMap), whose answer is mapHeld when it was asked.
 type kubeProxyProfileState struct {
 	gate      credentialProxyProfileConfig
 	read      bool
 	fenced    bool
 	objects   bool
 	rolledOut bool
+	mapHeld   *proxyProfileMapHeld
 }
 
 // profileKubeProxyRoute is one answer to "is this routed through kube-proxy":
@@ -456,7 +459,7 @@ func (r *PlatformAgentReconciler) profileFenceKubeProxyEgress(ctx context.Contex
 // caller list here. The gate's log read rule also reads the platform namespace,
 // which every kube-proxy render carries (kubeProxyPlatformNamespaceEnv).
 func kubeProxyProfileEnv(gate credentialProxyProfileConfig) []corev1.EnvVar {
-	return credentialProxyProfileEnv(gate)
+	return profileRoleEnv(gate, gate.Rollout[proxyNameKubeProxy])
 }
 
 // kubeProxyProfileGateProblem says why the kube-proxy binary would refuse to

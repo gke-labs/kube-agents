@@ -2,19 +2,22 @@ name: Image Pin Report
 
 # Each week, list each third-party and build-time pin of images.json with its
 # age, a newer tag upstream and a tag that has a new digest, and name the pins
-# that are due for a refresh. `scripts/image_pin_report.py` holds the rules;
-# the report is the job summary.
+# that are due for a refresh: older than the cadence with something newer
+# upstream, or a build-time pin whose tag has a new digest, at any age.
+# `scripts/image_pin_report.py` holds the rules; the report is the job summary.
 #
 # The report is not a gate. It changes no pin and opens no pull request. An
 # old pin does not make it red, and a registry read that fails shows as "not
 # checked". It is on no pull request and in no required check.
 #
 # The job `tools` reports the tool pins of the image Dockerfiles (helm, yq,
-# tofu, gh): a newer patch release on the line of each pin, and a newer line
-# for a person. `scripts/tool_pin_report.py` holds the rules. This job also
-# changes no pin and opens no pull request. Its report is the job summary. The
-# pins that can move are a patch file, kept as an artifact, that a person
-# applies. A pin moves only to a release that is 7 days old or more: the
+# tofu, gh, node, kubectl): a newer release on the line of each pin, and
+# a newer line for a person. `scripts/tool_pin_report.py` holds the rules. This
+# job also changes no pin and opens no pull request. Its report is the job
+# summary. The pins of helm, yq, tofu and gh that can move are a patch file,
+# kept as an artifact, that a person applies. node and kubectl are never in
+# the patch: the report shows a newer release, and a person bumps the pin by
+# hand. A pin moves only to a release that is 7 days old or more: the
 # cooldown, the same number as in .github/dependabot.yml. A dispatch with
 # `skip_cooldown` turns the cooldown off, for a security fix. The weekly run
 # always keeps it.
@@ -115,8 +118,10 @@ jobs:
     if: github.repository == 'gke-labs/kube-agents'
     runs-on: ubuntu-latest
     # A backstop. A run takes some minutes: the release lists and, for each pin
-    # that can move, the release file and the checksum file of each arch. A
-    # read that fails shows as "not checked" in the report. A host that hangs
+    # that can move, the release file and the checksum file of each arch (for
+    # yq, the zip file of its Go module and the answer of the Go checksum
+    # database). A read that fails shows as "not
+    # checked" in the report. A host that hangs
     # on many reads ends the job here, and that run is red.
     timeout-minutes: 30
     permissions:
@@ -128,7 +133,7 @@ jobs:
           persist-credentials: false
 
       # The only `run:` step of this job that gets the token. The token of this
-      # job can only read contents. It goes to four fixed `gh api` calls, each
+      # job can only read contents. It goes to six fixed `gh api` calls, each
       # a read of the public release list of one tool. The GraphQL API takes
       # no call without a token. The Python script below gets no token.
       #
@@ -164,9 +169,12 @@ jobs:
           read_releases yq mikefarah/yq
           read_releases tofu opentofu/opentofu
           read_releases gh cli/cli
+          read_releases node nodejs/node
+          read_releases kubectl kubernetes/kubernetes
 
       # The script needs the standard library only. It calls no GitHub API and
-      # gets no token; its downloads from the release hosts are anonymous. The
+      # gets no token; its downloads from the release hosts, the Go module
+      # proxy and the Go checksum database are anonymous. The
       # weekly run always keeps the cooldown: only a dispatch has the input.
       # The input reaches the script through the environment and a shell test,
       # and never as text of the shell line.

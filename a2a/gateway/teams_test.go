@@ -92,7 +92,14 @@ func TestTeamsServiceURLAllowed(t *testing.T) {
 		"http://smba.trafficmanager.net/teams/":         false,
 		"https://evil.example/smba.trafficmanager.net/": false,
 		"https://smba.trafficmanager.net/?x=1":          false,
-		"":                                              false,
+		// An IP literal is not a name under the domain, whatever its zone
+		// or its text ends with.
+		"https://[::1%25.botframework.com]/":                 false,
+		"https://[fe80::1%25x.botframework.com]:8443/teams/": false,
+		"https://[v1.botframework.com]/":                     false,
+		"https://[::1]/":                                     false,
+		"https://amer%25.botframework.com/":                  false,
+		"":                                                   false,
 	} {
 		if got := teamsServiceURLAllowed(url); got != want {
 			t.Errorf("%q: got %v, want %v", url, got, want)

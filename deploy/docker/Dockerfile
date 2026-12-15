@@ -55,14 +55,14 @@
 # The defaults are the upstream references, so an ordinary build is unchanged.
 ARG HERMES_AGENT_TAG
 ARG HERMES_AGENT_IMAGE=nousresearch/hermes-agent
-ARG ENVOY_VERSION=v1.39.6
+ARG ENVOY_VERSION=v1.39.6@sha256:1fde8efee875e4e4f6a39a90fe49d9338e1caacce5762034ef9fb4bbb9ad6aed
 ARG ENVOY_IMAGE=envoyproxy/envoy
 ARG GOLANG_IMAGE=golang
-ARG GOLANG_VERSION=1.27-alpine
+ARG GOLANG_VERSION=1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1
 # The credential-proxy image's base: the Python the inventory already pins for
 # the shell sandbox, not the Hermes image. See the proxy-tools stage.
 ARG PYTHON_IMAGE=python
-ARG PYTHON_VERSION=3.14-slim
+ARG PYTHON_VERSION=3.14-slim@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e
 # Declared here as well as in the `platform` stage that consumes it, so the
 # credential-proxy build -- which shares deploy/docker/cloudbuild.yaml and is
 # therefore handed the same --build-arg -- does not warn about an argument no
@@ -160,15 +160,19 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} \
     go build -ldflags="-w -s" -o /workspace/bin/curator ./cmd/curator/
 # The binaries' third-party license notices, Go's own and this repository's
 # LICENSE (hack/licenses/notices.sh); the build fails on a dependency whose
-# license is not on hack/licenses/allowed-licenses.txt.
+# license is not on hack/licenses/allowed-licenses.txt. Two sets: the agent
+# image ships both binaries, and credential-proxy ships a2a alone, so its set
+# names a2a alone and holds no module that only curator links.
 COPY hack/licenses/notices.sh hack/licenses/allowed-licenses.txt /licenses/
 COPY LICENSE /licenses/LICENSE
 RUN GOARCH=${TARGETARCH:-amd64} GO_LICENSES_BIN=/usr/local/bin/go-licenses LICENSE_FILE=/licenses/LICENSE \
-    /licenses/notices.sh save . /workspace/licenses ./cmd/a2a ./cmd/curator
+    /licenses/notices.sh save . /workspace/licenses ./cmd/a2a ./cmd/curator && \
+    GOARCH=${TARGETARCH:-amd64} GO_LICENSES_BIN=/usr/local/bin/go-licenses LICENSE_FILE=/licenses/LICENSE \
+    /licenses/notices.sh save . /workspace/licenses-a2a ./cmd/a2a
 
 # The Hermes image as published. Nothing ships FROM it: agent-base copies its
-# files instead, because the copy leaves things out: two packages for their
-# licences, GSAP and python-telegram-bot (below), the Playwright Chromium,
+# files instead, because the copy leaves things out: three packages for their
+# licences, GSAP, python-telegram-bot and pillow-heif (below), the Playwright Chromium,
 # root's npm and uv caches and the node_modules trees only Hermes' build used
 # (the hermes-cleaned comment says which), and it reads a tree that
 # hermes-cleaned has upgraded and stripped of what these images do not run. Hermes' dashboard workspace installs GSAP
@@ -193,6 +197,21 @@ RUN GOARCH=${TARGETARCH:-amd64} GO_LICENSES_BIN=/usr/local/bin/go-licenses LICEN
 # out the whole of /root/.cache as well, which takes the two cache places with
 # it; their own exclusions stay as a second guard, for a build that keeps the
 # cache again.
+#
+# pillow-heif is the third. Hermes' venv installs it to decode HEIC and HEIF
+# images, and its wheel carries the decoders with it: libx265 under
+# GPL-2.0-or-later, libheif and libde265 under LGPL-3.0-or-later, in
+# site-packages/pillow_heif.libs. Hermes imports the package in two places,
+# tools/vision_tools_image_prep.py and agent/image_routing.py, each behind a
+# guard, and nothing else in the venv imports it; Pillow reads AVIF on its own.
+# So the copy leaves out the package (the pillow_heif directory and the
+# _pillow_heif extension module beside it), its libraries and its dist-info,
+# and an image in one of those two formats is no longer converted:
+# vision_analyze returns Hermes' "no HEIF decoder is available" message, and an
+# attachment goes to the model without the image. Unlike python-telegram-bot it is a core
+# requirement of hermes-agent and not an extra, so agent-base's install would
+# resolve it again; python-excluded-packages.txt says how that is stopped. It
+# has no entry in Hermes' lazy-install table.
 FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 
 # The copy is made with tar from a read-only mount of the upstream tree into
@@ -223,7 +242,12 @@ FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 # archive-v0/*/telegram cannot reach a `telegram` directory nested inside some
 # other cached package. Its check is wider too: any entry named for the
 # distribution, and the package's own telegram/ext/_application.py wherever a
-# copy lands. File capabilities are the only extended
+# copy lands. For pillow-heif the exclusions name its four places in
+# site-packages, and the check is any entry with the package's name in its own
+# or named for one of the three libraries, anywhere in the tree, so a second
+# copy of a library that another wheel or a Debian package brings fails the
+# build too.
+# File capabilities are the only extended
 # attribute carried; the pinned image has none, and copying every attribute
 # would also try to copy a builder's SELinux labels. The mount is on /mnt and
 # the last `touch` sets /etc's time to the same day so that this stage's own
@@ -295,6 +319,20 @@ FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 # the programs and the browser directory again, since a later `apt-get install`
 # in that stage could bring one back.
 #
+# The first purge also takes python3-venv. That package brings the standard
+# library's ensurepip and, under /usr/share/python-wheels, the pip and
+# setuptools wheels that `python3 -m venv` copies into a new environment
+# (python3-pip-whl and python3-setuptools-whl). A scanner reports the pip in
+# that wheel, and Debian has no fixed package for trixie: its tracker marks the
+# finding a minor issue. Nothing here runs it: uv made Hermes'
+# venv and does every install of the agent image's stages, no environment has a pip, and
+# nothing in the image calls `python3 -m venv` or ensurepip. uv and uvx make an
+# environment without either. After the purge `python3 -m venv` stops with
+# Debian's "ensurepip is not available" message, and `--without-pip` still
+# makes one. The checks fail the build if one of the three packages survives or
+# a pip or setuptools wheel is left under /usr, and the last RUN of `platform`
+# looks again.
+#
 # Last, four bumps for fixes that Hermes' pins do not have yet. uv is a tool
 # the image keeps (the build below uses it, and a configured MCP server may
 # start through uvx). npm is build-only: the mcp-remote-builder stage builds
@@ -341,12 +379,15 @@ FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 # The Python packages are the ones in python-security-overrides.txt; that file
 # says how it is read and which of them Hermes pins, and
 # patches/apply_python_overrides.py holds the rules, each with its tests. A line
-# names a package Hermes' venv holds and is only ever an upgrade: a name the
-# venv does not hold fails the build, and so does a line Hermes has reached or
-# passed, so a Hermes bump cannot be moved back to an older package by a line
-# nobody dropped. Versions are compared as Python versions, not as text. The
-# install may move the file's packages and no other; a dependency it would pull
-# forward needs a line of its own. No line at all installs nothing.
+# raises a package Hermes' venv holds, or names a dependency that a raised
+# package adds: a line Hermes
+# has reached or passed fails the build, so a Hermes bump cannot be moved back
+# to an older package by a line nobody dropped. Versions are compared as Python
+# versions, not as text. The install may move the file's packages and no other;
+# a dependency it would pull forward needs a line of its own, and so does one
+# it would add. The build installs no line by name for a package the venv does
+# not hold, and fails if no raised package brought it. No line at all installs
+# nothing.
 #
 # Hermes sets a release-age filter for uv (`exclude-newer` in its
 # pyproject.toml), and uv obeys it in this build. `overrides unfiltered` takes
@@ -367,7 +408,10 @@ FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 # and fails on a pin of a raised package anywhere else in Hermes' Python. The
 # imports after it are every module the raised packages install, read from
 # their metadata, and Hermes' own entry modules, so a bump that breaks one
-# fails here. agent-base runs the last checks on the finished environment,
+# fails here. The opentelemetry modules are named there too: the packages share
+# one namespace with no code of its own, so the import of the top-level name
+# loads nothing, and Hermes and its plugin load these modules only when they
+# export. agent-base runs the last checks on the finished environment,
 # after its own install.
 #
 # The copy then leaves out what only Hermes' build used: uv's cache under
@@ -439,7 +483,7 @@ RUN --mount=type=bind,source=deploy/docker/python-security-overrides.txt,target=
     printf 'Types: deb\nURIs: %s/debian/%s\nSuites: trixie trixie-updates\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.pgp\n\nTypes: deb\nURIs: %s/debian-security/%s\nSuites: trixie-security\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.pgp\n' "${DEBIAN_SNAPSHOT_URL}" "${DEBIAN_SNAPSHOT}" "${DEBIAN_SNAPSHOT_URL}" "${DEBIAN_SNAPSHOT}" > /tmp/snapshot.sources; \
     printf 'Dir::Etc::sourcelist "/tmp/snapshot.sources";\nDir::Etc::sourceparts "/dev/null";\nAcquire::Check-Valid-Until "false";\nAcquire::Retries "8";\n' > "${apt_config}"; \
     apt-mark manual libolm3 >/dev/null; \
-    apt-get purge -y --auto-remove ffmpeg gcc g++ make cmake python3-dev libffi-dev libolm-dev; \
+    apt-get purge -y --auto-remove ffmpeg gcc g++ make cmake python3-dev python3-venv libffi-dev libolm-dev; \
     apt-get purge -y --auto-remove docker-cli xvfb xfonts-scalable \
       fonts-freefont-ttf fonts-ipafont-gothic fonts-liberation fonts-noto-color-emoji fonts-tlwg-loma-otf fonts-unifont fonts-wqy-zenhei \
       libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64 libcairo2 libcups2t64 libdbus-1-3 libdrm2 libfontconfig1 libfreetype6 libgbm1 \
@@ -450,7 +494,7 @@ RUN --mount=type=bind,source=deploy/docker/python-security-overrides.txt,target=
     test -z "$(apt-mark showhold)"; \
     simulated="$(apt-get -s dist-upgrade)"; \
     if printf '%s\n' "${simulated}" | grep -q '^Inst'; then echo "the upgrade kept a package back" >&2; exit 1; fi; \
-    for package in ffmpeg linux-libc-dev libc6-dev binutils cpp gcc g++ make cmake docker-cli xvfb libnss3 libgbm1 libllvm19 libx11-6 libcups2t64; do \
+    for package in ffmpeg linux-libc-dev libc6-dev binutils cpp gcc g++ make cmake docker-cli xvfb libnss3 libgbm1 libllvm19 libx11-6 libcups2t64 python3-venv python3-pip-whl python3-setuptools-whl; do \
       if dpkg-query -W -f='${db:Status-Abbrev}' "${package}" 2>/dev/null | grep -q '^.i'; then \
         echo "still installed after the purge: ${package}" >&2; exit 1; \
       fi; \
@@ -460,7 +504,10 @@ RUN --mount=type=bind,source=deploy/docker/python-security-overrides.txt,target=
         echo "still on PATH after the purge: ${program}" >&2; exit 1; \
       fi; \
     done; \
-    for package in python3 python3-venv python-is-python3 ca-certificates curl iputils-ping ripgrep libatomic1 libolm3 procps openssh-client xz-utils; do \
+    test ! -e /usr/share/python-wheels; \
+    test -z "$(find /usr \( -iname 'pip-*.whl' -o -iname 'setuptools-*.whl' \) -print -quit)"; \
+    if python3 -m ensurepip --version >/dev/null 2>&1; then echo "ensurepip still runs after the purge" >&2; exit 1; fi; \
+    for package in python3 python-is-python3 ca-certificates curl iputils-ping ripgrep libatomic1 libolm3 procps openssh-client xz-utils; do \
       dpkg-query -W -f='${db:Status-Abbrev}' "${package}" | grep -q '^ii' \
         || { echo "the purge took a package the image needs: ${package}" >&2; exit 1; }; \
     done; \
@@ -522,7 +569,9 @@ RUN --mount=type=bind,source=deploy/docker/python-security-overrides.txt,target=
     /usr/local/bin/uv pip freeze --no-cache --python /opt/hermes/.venv/bin/python > /tmp/python-after.txt; \
     overrides closed /tmp/python-security-overrides.txt /tmp/python-before.txt /tmp/python-after.txt; \
     overrides pins /tmp/python-security-overrides.txt /opt/hermes; \
-    overrides imports /tmp/python-security-overrides.txt /opt/hermes run_agent model_tools gateway.run hermes_cli.main tools.mcp_tool; \
+    overrides imports /tmp/python-security-overrides.txt /opt/hermes run_agent model_tools gateway.run hermes_cli.main tools.mcp_tool \
+      opentelemetry.trace opentelemetry.sdk.trace.export opentelemetry.sdk._logs.export \
+      opentelemetry.exporter.otlp.proto.http.trace_exporter opentelemetry.exporter.otlp.proto.http._log_exporter opentelemetry.exporter.otlp.proto.http.metric_exporter; \
     rm -f /tmp/python-before.txt /tmp/python-after.txt /tmp/python-present.txt; \
     rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb /var/cache/apt/*.bin /var/log/apt /var/log/dpkg.log /var/log/alternatives.log /var/cache/ldconfig/aux-cache /var/cache/debconf/*-old /var/lib/dpkg/*-old /tmp/snapshot.sources "${APT_CONFIG}"; \
     rm -rf /tmp/node-compile-cache; \
@@ -535,10 +584,14 @@ RUN --mount=type=bind,from=hermes-cleaned,source=/,target=/mnt \
     snapshot_time="$(echo "${DEBIAN_SNAPSHOT}" | sed -E 's/^([0-9]{4})([0-9]{2})([0-9]{2})T([0-9]{2})([0-9]{2})([0-9]{2})Z$/\1-\2-\3 \4:\5:\6 UTC/')" && \
     date -u -d "${snapshot_time}" >/dev/null && \
     mkdir /out && \
-    bash -o pipefail -c "tar -C /mnt --numeric-owner --xattrs --xattrs-include=security.capability --exclude=./opt/hermes/.playwright --exclude=./root/.npm --exclude=./root/.cache --exclude=./usr/local/lib/node_modules/npm --exclude=./usr/local/lib/node_modules/corepack --exclude=./usr/local/bin/npm --exclude=./usr/local/bin/npx --exclude=./usr/local/bin/corepack --exclude=./opt/hermes/node_modules --exclude=./opt/hermes/ui-tui/node_modules --exclude=./opt/hermes/web/node_modules --exclude=./opt/hermes/plugins/platforms/photon/sidecar/node_modules --exclude=node_modules/gsap --no-wildcards-match-slash --exclude='python_telegram_bot-*.dist-info' --exclude=site-packages/telegram --exclude='archive-v0/*/telegram' --exclude=wheels-v6/pypi/python-telegram-bot --exclude=./opt/hermes/pyproject.toml --exclude=./opt/hermes/uv.lock --exclude=package-lock.json --exclude=pnpm-lock.yaml --exclude=yarn.lock --exclude=__tests__ --exclude='*.test.ts' --exclude='*.test.tsx' --exclude='*.test.mjs' --exclude=./opt/hermes/tests-js --exclude=./opt/hermes/scripts/tests --exclude='./opt/hermes/optional-skills/*/*/tests' --exclude='./opt/hermes/plugins/*/tests' --exclude='./opt/hermes/evals/*/tests' --exclude='./opt/hermes/evals/*/test_*.py' -cf - . | tar -C /out --numeric-owner --xattrs --xattrs-include=security.capability -xpf -" && \
+    bash -o pipefail -c "tar -C /mnt --numeric-owner --xattrs --xattrs-include=security.capability --exclude=./opt/hermes/.playwright --exclude=./root/.npm --exclude=./root/.cache --exclude=./usr/local/lib/node_modules/npm --exclude=./usr/local/lib/node_modules/corepack --exclude=./usr/local/bin/npm --exclude=./usr/local/bin/npx --exclude=./usr/local/bin/corepack --exclude=./opt/hermes/node_modules --exclude=./opt/hermes/ui-tui/node_modules --exclude=./opt/hermes/web/node_modules --exclude=./opt/hermes/web/package.json --exclude=./opt/hermes/plugins/platforms/photon/sidecar/node_modules --exclude=node_modules/gsap --no-wildcards-match-slash --exclude='python_telegram_bot-*.dist-info' --exclude=site-packages/telegram --exclude='archive-v0/*/telegram' --exclude=wheels-v6/pypi/python-telegram-bot --exclude='pillow_heif-*.dist-info' --exclude=site-packages/pillow_heif --exclude=site-packages/pillow_heif.libs --exclude='site-packages/_pillow_heif.*' --exclude=./opt/hermes/pyproject.toml --exclude=./opt/hermes/uv.lock --exclude=package-lock.json --exclude=pnpm-lock.yaml --exclude=yarn.lock --exclude=__tests__ --exclude='*.test.ts' --exclude='*.test.tsx' --exclude='*.test.mjs' --exclude=./opt/hermes/tests-js --exclude=./opt/hermes/scripts/tests --exclude='./opt/hermes/optional-skills/*/*/tests' --exclude='./opt/hermes/plugins/*/tests' --exclude='./opt/hermes/evals/*/tests' --exclude='./opt/hermes/evals/*/test_*.py' -cf - . | tar -C /out --numeric-owner --xattrs --xattrs-include=security.capability -xpf -" && \
+    python3 -c 'import json, pathlib; p = pathlib.Path("/out/opt/hermes/ui-tui/package.json"); d = json.loads(p.read_text()); p.write_text(json.dumps({k: d[k] for k in ("name", "version", "private", "type") if k in d}, indent=2) + "\n")' && \
+    test ! -e /out/opt/hermes/web/package.json && \
+    python3 -c 'import json, pathlib; d = json.loads(pathlib.Path("/out/opt/hermes/ui-tui/package.json").read_text()); assert d.get("type") == "module" and "dependencies" not in d and "devDependencies" not in d' && \
     test -z "$(find /out \( -path '*/node_modules/gsap*' -o -path '*/node_modules/@gsap' \) -print -quit)" && \
     { grep -rqE 'gsapVersions|GreenSock' /out/opt/hermes/hermes_cli/web_dist /out/opt/hermes/ui-tui/dist /out/opt/hermes/plugins; test $? -eq 1; } && \
     test -z "$(find /out \( -iname 'python_telegram_bot*' -o -iname 'python-telegram-bot*' -o -path '*/telegram/ext/_application.py' \) -print -quit)" && \
+    test -z "$(find /out \( -iname '*pillow_heif*' -o -iname '*pillow-heif*' -o -name 'libx265*' -o -name 'libheif*' -o -name 'libde265*' \) -print -quit)" && \
     test -x /out/usr/bin/python3 && \
     test -x /out/usr/local/bin/node && \
     for program in npm npx corepack; do { test ! -e "/out/usr/local/bin/${program}" && test ! -L "/out/usr/local/bin/${program}"; } || exit 1; done && \
@@ -593,8 +646,25 @@ RUN mkdir /hermes-config && \
 # as `node dist/proxy.js`, and node reads none of them. test/ and the
 # *.test.ts files beside the sources are the fork's tests, and the bundle in
 # dist/ holds no test. A package under node_modules keeps what it ships.
+#
+# The stage also writes /out/npm-notices, which agent-base copies to
+# /usr/share/licenses/npm-packages: the license files of each npm package
+# whose code ships with mcp-remote (hack/licenses/npm_notices.py). That is two
+# sets, so the script runs twice. tsup bundles the development dependencies
+# the sources import into dist/ (the MCP SDK and what it needs), and
+# `npm prune` then removes those packages, so the first run reads the bundle's
+# module comments while they are still on disk. The second run, after the
+# prune, takes every package left in node_modules, which is what `node` loads
+# at run time. The build fails on a package with no license text. For a
+# package of node_modules, a line of hack/licenses/npm-notice-exceptions.txt
+# names the file to ship instead; `--strict` also fails the build on a line of
+# that list for a package or a version that node_modules no longer has. Each
+# bundled package carries its own text today, so the first run takes no list;
+# one that carries none needs a list of its own, because `--strict` would
+# refuse its line in the second run.
 FROM hermes-cleaned AS mcp-remote-builder
 RUN --mount=type=bind,source=deploy/docker/patches/apply_mcp_remote_forward_errors.py,target=/tmp/apply_mcp_remote_forward_errors.py \
+    --mount=type=bind,source=hack/licenses,target=/tmp/licenses \
     --mount=type=bind,source=deploy/docker/patches/apply_mcp_remote_bearer_file.py,target=/tmp/apply_mcp_remote_bearer_file.py \
     --mount=type=bind,source=deploy/docker/patches/patchlib.py,target=/tmp/patchlib.py \
     apt-get update && apt-get install -y --no-install-recommends git && \
@@ -608,7 +678,9 @@ RUN --mount=type=bind,source=deploy/docker/patches/apply_mcp_remote_forward_erro
     npm run build && \
     grep -q 'Failed to forward message to remote server' dist/*.js && \
     grep -q 'MCP_REMOTE_BEARER_FILE' dist/*.js && \
+    /opt/hermes/.venv/bin/python3 -B /tmp/licenses/npm_notices.py save /out/npm-notices $(printf ' --bundle %s' dist/*.js) && \
     npm prune --production && \
+    /opt/hermes/.venv/bin/python3 -B /tmp/licenses/npm_notices.py save /out/npm-notices --exceptions /tmp/licenses/npm-notice-exceptions.txt --strict --tree node_modules && \
     rm -rf .git test package-lock.json pnpm-lock.yaml node_modules/.package-lock.json && \
     find src -type f -name '*.test.*' -delete && \
     test -z "$(find /opt/mcp-remote \( -name uv.lock -o -name package-lock.json -o -name .package-lock.json -o -name npm-shrinkwrap.json -o -name pnpm-lock.yaml -o -name yarn.lock \) -print -quit)" && \
@@ -638,11 +710,13 @@ USER root
 RUN --mount=type=bind,from=hermes-upstream-config,source=/hermes-config,target=/mnt \
     test -z "$(find / -xdev \( -path '*/node_modules/gsap*' -o -path '*/node_modules/@gsap' \) -print -quit)" && \
     test -z "$(find / -xdev \( -iname 'python_telegram_bot*' -o -iname 'python-telegram-bot*' -o -path '*/telegram/ext/_application.py' \) -print -quit)" && \
+    test -z "$(find / -xdev \( -iname '*pillow_heif*' -o -iname '*pillow-heif*' -o -name 'libx265*' -o -name 'libheif*' -o -name 'libde265*' \) -print -quit)" && \
     env | grep -vE '^(HOSTNAME|PWD|OLDPWD|SHLVL|_|TRACEPARENT|TRACESTATE)=' | sort | diff /mnt/env - && \
     pwd | diff /mnt/workdir - && \
     test ! -e "${PLAYWRIGHT_BROWSERS_PATH}" && \
     scratch="$(mktemp -d)" && \
     HERMES_HOME="${scratch}" /opt/hermes/.venv/bin/python3 -c "from tools import browser_tool_install as b; assert b._chromium_installed() is False, 'a Chromium is on disk'; assert b.check_browser_requirements() is False, 'Hermes would offer the browser tools'" && \
+    HERMES_HOME="${scratch}" /opt/hermes/.venv/bin/python3 -c "import importlib.util; assert importlib.util.find_spec('pillow_heif') is None, 'pillow-heif is importable'; from PIL import features; assert features.check('avif'), 'Pillow does not read AVIF on its own'; from agent import image_routing; from tools import vision_tools_image_prep; assert image_routing._transcode_to_png((24).to_bytes(4, 'big') + b'ftypheic' + bytes(12)) is None, 'the attachment path did not return None for a HEIC header'" && \
     rm -rf "${scratch}"
 
 # Licensing: configuring Telegram does not fetch python-telegram-bot. The copy
@@ -717,6 +791,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # installed feature as missing; and the Google Chat sign-in helper finds its
 # packages.
 #
+# The install also takes python-excluded-packages.txt as `--excludes`. Hermes
+# requires pillow-heif and the copy this stage starts from leaves it out, so
+# without the option uv resolves `hermes-agent[...]` and installs the newest
+# release of it. `gates` reads that file too: a package of it that is installed
+# fails the build, and `uv pip check` reports each as a requirement of
+# hermes-agent that is not installed, which is the one such report the build
+# expects.
+#
 # The install runs with `--directory /mnt`, a mount of hermes-upstream-config,
 # because uv takes Hermes' release-age filter and dependency overrides from the
 # pyproject.toml of its working directory and the copy this stage starts from
@@ -734,11 +816,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # the filter to each package: that needs a package newer than the filter,
 # which no build can count on.
 RUN --mount=type=bind,source=deploy/docker/python-security-overrides.txt,target=/tmp/python-security-overrides.txt \
+    --mount=type=bind,source=deploy/docker/python-excluded-packages.txt,target=/tmp/python-excluded-packages.txt \
     --mount=type=bind,source=deploy/docker/patches/apply_python_overrides.py,target=/tmp/apply_python_overrides.py \
     --mount=type=bind,from=hermes-upstream-config,source=/hermes-config,target=/mnt \
     /usr/local/bin/uv pip install --no-cache --python /opt/hermes/.venv/bin/python \
     --directory /mnt \
     --override /tmp/python-security-overrides.txt \
+    --excludes /tmp/python-excluded-packages.txt \
     $(/opt/hermes/.venv/bin/python3 -B /tmp/apply_python_overrides.py unfiltered /tmp/python-security-overrides.txt) \
     ddgs \
     google-api-python-client \
@@ -752,13 +836,14 @@ RUN --mount=type=bind,source=deploy/docker/python-security-overrides.txt,target=
     opentelemetry-exporter-otlp-proto-http \
     pysocks && \
     test -s /mnt/pyproject.toml && test ! -e /opt/hermes/pyproject.toml && \
-    uv_settings="$(/usr/local/bin/uv pip install --show-settings --no-cache --python /opt/hermes/.venv/bin/python --directory /mnt --override /tmp/python-security-overrides.txt $(/opt/hermes/.venv/bin/python3 -B /tmp/apply_python_overrides.py unfiltered /tmp/python-security-overrides.txt) ddgs)" && \
+    uv_settings="$(/usr/local/bin/uv pip install --show-settings --no-cache --python /opt/hermes/.venv/bin/python --directory /mnt --override /tmp/python-security-overrides.txt --excludes /tmp/python-excluded-packages.txt $(/opt/hermes/.venv/bin/python3 -B /tmp/apply_python_overrides.py unfiltered /tmp/python-security-overrides.txt) ddgs)" && \
     { printf '%s\n' "${uv_settings}" | grep -A1 'exclude_newer: ExcludeNewer {' | grep -q 'global: Some(' || { echo "uv did not take Hermes' release-age filter from /mnt/pyproject.toml" >&2; exit 1; }; } && \
     { printf '%s\n' "${uv_settings}" | grep -q 'overrides_from_workspace: \[$' || { echo "uv did not take Hermes' dependency overrides from /mnt/pyproject.toml" >&2; exit 1; }; } && \
     /usr/local/bin/uv pip freeze --no-cache --python /opt/hermes/.venv/bin/python > /tmp/python-installed.txt && \
     { /usr/local/bin/uv pip check --no-cache --python /opt/hermes/.venv/bin/python > /tmp/python-check.txt 2>&1 || true; } && \
     /opt/hermes/.venv/bin/python3 -B /tmp/apply_python_overrides.py gates \
-      /tmp/python-security-overrides.txt /opt/hermes /tmp/python-check.txt /tmp/python-installed.txt && \
+      /tmp/python-security-overrides.txt /opt/hermes /tmp/python-check.txt /tmp/python-installed.txt \
+      /tmp/python-excluded-packages.txt && \
     rm -f /tmp/python-installed.txt /tmp/python-check.txt && \
     /opt/hermes/.venv/bin/python3 -c "import httplib2; \
 assert httplib2.socks is not None, 'httplib2 has no proxy support: PySocks is not importable'; \
@@ -1958,8 +2043,19 @@ RUN install -m 0644 /tmp/kanban-scheduling/kanban_priority.py /opt/hermes/hermes
 # 1800s read timeout and no non-stream stale detector, and always local-server
 # probes the gateway 404s and an uncached /models fetch. Kubernetes service DNS
 # (.svc, .cluster.local) now classifies as a cloud endpoint; a real .local host
-# stays local. The configs' providers.custom block sets the timeouts. See the module docstring in
+# stays local. The configs' providers.custom block sets the timeouts. The
+# patch's second edit stops the persistent context-length cache returning a
+# window for service DNS: Hermes re-probes a cached window only for a local
+# endpoint, so a window cached under the gateway alias outlived a switch of the
+# install's model and kept workers from starting. See the module docstring in
 # deploy/docker/patches/apply_cluster_dns_not_local.py.
+#
+# shutdown_diag_names rides it too: on a shutdown signal the gateway writes a
+# process listing (ps auxf) to gateway-shutdown-diag.log and the parent's
+# command line to its log files, all under $HERMES_HOME/logs on the data
+# volume, so command lines persist on the data volume. The listing now prints
+# process names, and the parent's summary carries its process name. See
+# the module docstring in deploy/docker/patches/apply_shutdown_diag_names.py.
 #
 # cgroup_memory_sample rides it too: sample_memory() read the node's
 # /proc/meminfo, so the kanban dispatcher's memory guard limited fan-out to one
@@ -2019,6 +2115,8 @@ COPY deploy/docker/patches/apply_kanban_guardrail_exit.py \
      deploy/docker/patches/verify_ssh_shared_master.py \
      deploy/docker/patches/apply_cluster_dns_not_local.py \
      deploy/docker/patches/verify_cluster_dns_not_local.py \
+     deploy/docker/patches/apply_shutdown_diag_names.py \
+     deploy/docker/patches/verify_shutdown_diag_names.py \
      deploy/docker/patches/apply_cgroup_memory_sample.py \
      deploy/docker/patches/verify_cgroup_memory_sample.py \
      deploy/docker/patches/verify_policy_refusal_hint.py \
@@ -2039,6 +2137,7 @@ RUN /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_state_db_sync
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_api_failure_reason_header.py /opt/hermes && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_ssh_shared_master.py /opt/hermes && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_cluster_dns_not_local.py /opt/hermes && \
+    /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_shutdown_diag_names.py /opt/hermes && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_cgroup_memory_sample.py /opt/hermes && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_permission_refusal_stop.py /opt/hermes && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_reasoning_not_reply.py /opt/hermes && \
@@ -2074,6 +2173,7 @@ RUN /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_state_db_sync
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/verify_api_failure_reason_header.py && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/verify_ssh_shared_master.py && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/verify_cluster_dns_not_local.py && \
+    /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/verify_shutdown_diag_names.py && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/verify_cgroup_memory_sample.py && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/verify_policy_refusal_hint.py && \
     /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/verify_permission_refusal_stop.py && \
@@ -2134,6 +2234,21 @@ RUN /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_state_db_sync
 # Order-independent w.r.t. the other kanban_tools.py patches -- it shares no line
 # with any of them; it rides in this group only for the layer budget below.
 # See the module docstring in deploy/docker/patches/kanban_comment_status.py.
+#
+# kanban_list's reply carries `total`, the cards matching its filters, and
+# `by_status` with no status filter, ahead of `tasks`. Upstream's `count` is
+# the page (200 rows at most), so a large board's count was unreadable, and a
+# full page spills to a file the front door has no tool to open (#9361). Own
+# COUNT with list_tasks' WHERE, on the handler's connection; order-independent
+# w.r.t. the other kanban_tools.py patches. See
+# deploy/docker/patches/kanban_list_total.py.
+#
+# kanban_list takes an optional `order`: `newest` (filed) or
+# `recently-finished` (completed) first; the default stays upstream's priority
+# then oldest first. Past 200 matching cards the newest were on no page (#9369).
+# Passes order_by to list_tasks, adding a completed_at sort upstream lacks; its
+# anchors (the list_tasks call, the `limit` parameter) share no line with the
+# total patch's. See deploy/docker/patches/kanban_list_order.py.
 #
 # Hotfix: the notifier delivered at-MOST-once. `claim_unseen_events_for_sub`
 # committed the subscription's cursor (now in `_Collector._claim_for_sub`,
@@ -2334,6 +2449,13 @@ RUN /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_state_db_sync
 # kanban_scheduling repair never releases such a follow-up early.
 # See the module docstring in deploy/docker/patches/kanban_self_copy.py.
 #
+# kanban_spillover_guard: kanban_create refuses a card whose title or body
+# names a saved tool result (`cache/spillover/` or a `<persisted-output>`
+# block). The file exists only where the creator's tool ran, so the worker
+# can't read it: a front door handed a worker its own saved board listing,
+# and the card blocked asking the person for a task ID (#9314).
+# See the module docstring in deploy/docker/patches/kanban_spillover_guard.py.
+#
 # kanban_unknown_assignee: kanban_create refuses a card whose assignee is not
 # a profile the dispatcher can run. No worker claims a card for a name that is
 # no profile, so it waits in `ready` and the card that created it waits for
@@ -2378,6 +2500,12 @@ COPY deploy/docker/patches/kanban_wake_nudge.py \
      deploy/docker/patches/kanban_comment_status.py \
      deploy/docker/patches/apply_kanban_comment_status.py \
      deploy/docker/patches/verify_kanban_comment_status.py \
+     deploy/docker/patches/kanban_list_total.py \
+     deploy/docker/patches/apply_kanban_list_total.py \
+     deploy/docker/patches/verify_kanban_list_total.py \
+     deploy/docker/patches/kanban_list_order.py \
+     deploy/docker/patches/apply_kanban_list_order.py \
+     deploy/docker/patches/verify_kanban_list_order.py \
      deploy/docker/patches/kanban_notify_delivery.py \
      deploy/docker/patches/apply_kanban_notify_delivery.py \
      deploy/docker/patches/verify_kanban_notify_delivery.py \
@@ -2422,6 +2550,9 @@ COPY deploy/docker/patches/kanban_wake_nudge.py \
      deploy/docker/patches/kanban_self_copy.py \
      deploy/docker/patches/apply_kanban_self_copy.py \
      deploy/docker/patches/verify_kanban_self_copy.py \
+     deploy/docker/patches/kanban_spillover_guard.py \
+     deploy/docker/patches/apply_kanban_spillover_guard.py \
+     deploy/docker/patches/verify_kanban_spillover_guard.py \
      deploy/docker/patches/kanban_unknown_assignee.py \
      deploy/docker/patches/apply_kanban_unknown_assignee.py \
      deploy/docker/patches/verify_kanban_unknown_assignee.py \
@@ -2449,6 +2580,8 @@ COPY deploy/docker/patches/kanban_wake_nudge.py \
 RUN install -m 0644 /tmp/latency-patches/kanban_wake_nudge.py /opt/hermes/hermes_cli/kanban_wake_nudge.py && \
     cp /tmp/latency-patches/kanban_auto_subscribe.py /opt/hermes/tools/kanban_auto_subscribe.py && \
     cp /tmp/latency-patches/kanban_comment_status.py /opt/hermes/tools/kanban_comment_status.py && \
+    cp /tmp/latency-patches/kanban_list_total.py /opt/hermes/tools/kanban_list_total.py && \
+    cp /tmp/latency-patches/kanban_list_order.py /opt/hermes/tools/kanban_list_order.py && \
     cp /tmp/latency-patches/kanban_notify_delivery.py /opt/hermes/gateway/kanban_notify_delivery.py && \
     cp /tmp/latency-patches/kanban_chat_notify.py /opt/hermes/gateway/kanban_chat_notify.py && \
     cp /tmp/latency-patches/kanban_event_routing.py /opt/hermes/tools/kanban_event_routing.py && \
@@ -2474,6 +2607,14 @@ RUN install -m 0644 /tmp/latency-patches/kanban_wake_nudge.py /opt/hermes/hermes
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/apply_kanban_comment_status.py /opt/hermes && \
     grep -qF '**_comment_delivery_fields(kb, conn, tid)' /opt/hermes/tools/kanban_tools.py && \
     grep -q "from tools.kanban_comment_status import" /opt/hermes/tools/kanban_tools.py && \
+    /opt/hermes/.venv/bin/python3 /tmp/latency-patches/apply_kanban_list_total.py /opt/hermes && \
+    grep -qF '**_kanban_list_totals(' /opt/hermes/tools/kanban_tools.py && \
+    grep -q "from tools.kanban_list_total import" /opt/hermes/tools/kanban_tools.py && \
+    grep -qF 'read `total`.' /opt/hermes/tools/kanban_tools_schemas.py && \
+    /opt/hermes/.venv/bin/python3 /tmp/latency-patches/apply_kanban_list_order.py /opt/hermes && \
+    grep -qF 'order_by=_kanban_list_order_by(' /opt/hermes/tools/kanban_tools.py && \
+    grep -q "from tools.kanban_list_order import" /opt/hermes/tools/kanban_tools.py && \
+    grep -qF '"enum": ["priority", "newest", "recently-finished"]' /opt/hermes/tools/kanban_tools_schemas.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/apply_kanban_event_routing.py /opt/hermes && \
     grep -qF 'platform, chat_id, thread_id = _kanban_event_route(' /opt/hermes/tools/kanban_tools.py && \
     grep -q "from tools.kanban_event_routing import" /opt/hermes/tools/kanban_tools.py && \
@@ -2537,6 +2678,9 @@ RUN install -m 0644 /tmp/latency-patches/kanban_wake_nudge.py /opt/hermes/hermes
     cp /tmp/latency-patches/kanban_self_copy.py /opt/hermes/tools/kanban_self_copy.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/apply_kanban_self_copy.py /opt/hermes && \
     test "$(grep -c '_kanban_refuse_self_copy(self_task, assignee, parents)' /opt/hermes/tools/kanban_tools.py)" = "1" && \
+    cp /tmp/latency-patches/kanban_spillover_guard.py /opt/hermes/tools/kanban_spillover_guard.py && \
+    /opt/hermes/.venv/bin/python3 /tmp/latency-patches/apply_kanban_spillover_guard.py /opt/hermes && \
+    test "$(grep -c '_kanban_refuse_spillover_reference(title, args.get("body"))' /opt/hermes/tools/kanban_tools.py)" = "1" && \
     cp /tmp/latency-patches/kanban_unknown_assignee.py /opt/hermes/tools/kanban_unknown_assignee.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/apply_kanban_unknown_assignee.py /opt/hermes && \
     test "$(grep -c '_kanban_refuse_unknown_assignee(assignee)' /opt/hermes/tools/kanban_tools.py)" = "1" && \
@@ -2559,6 +2703,8 @@ RUN install -m 0644 /tmp/latency-patches/kanban_wake_nudge.py /opt/hermes/hermes
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_wake_nudge.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_auto_subscribe.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_comment_status.py && \
+    /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_list_total.py && \
+    /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_list_order.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_notify_delivery.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_chat_notify.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_event_routing.py && \
@@ -2573,6 +2719,7 @@ RUN install -m 0644 /tmp/latency-patches/kanban_wake_nudge.py /opt/hermes/hermes
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_eval_run_tag.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_ended_run.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_self_copy.py && \
+    /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_spillover_guard.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_unknown_assignee.py && \
     KUBE_AGENTS_REDACTOR_MODULE=/tmp/latency-patches/redactor.py \
       /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_credential_redaction.py && \
@@ -2607,6 +2754,7 @@ RUN install -m 0644 /tmp/latency-patches/kanban_wake_nudge.py /opt/hermes/hermes
 # fails the build rather than shipping a child that would try ADC. Both greps
 # run in mcp-remote-builder.
 COPY --from=mcp-remote-builder /opt/mcp-remote /opt/mcp-remote
+COPY --from=mcp-remote-builder /out/npm-notices/ /usr/share/licenses/npm-packages/
 
 # 5. Create base defaults directory and copy shared defaults
 RUN apt-get update && apt-get install -y --no-install-recommends git && \
@@ -2786,6 +2934,54 @@ COPY --from=watcher-builder /workspace/licenses/ /usr/share/licenses/kube-agents
 # safe).
 COPY --from=a2a-builder --chmod=0755 /workspace/bin/a2a /workspace/bin/curator /usr/local/bin/
 COPY --from=a2a-builder /workspace/licenses/ /usr/share/licenses/kube-agents/a2a/
+
+# The license files of the software from outside Debian that is not built from
+# this repository. Node's are in /usr/share/licenses/node (hermes-cleaned) and
+# mcp-remote's npm packages' in /usr/share/licenses/npm-packages (above).
+# hermes-cleaned writes Node's only when it replaces Hermes' binary, so the
+# check here fails the build on a Hermes whose own Node meets the NODE_VERSION
+# floor: that binary would ship with no license file. Move NODE_VERSION and
+# its digests past it.
+#
+# The Python packages of the Hermes venv go to
+# /usr/share/licenses/python-packages (hack/licenses/python_notices.py): the
+# files each installed distribution carries, or, for the few that carry none,
+# the text hack/licenses/python-notice-exceptions.txt names. The build fails on
+# a distribution with neither, and (`--strict`) on a line of that list for a
+# distribution or a version the venv no longer has. It runs here, after this stage's last install
+# into the venv; `platform` installs nothing, which
+# tests/test_image_python_notices.py holds.
+#
+# uv's two license files are the files at the release tag of its repository,
+# each checked against a digest here. The tag is the version of the uv that
+# ships, read from the binary: UV_VERSION in hermes-cleaned is a floor, and a
+# Hermes with a newer uv keeps its own. A release that changes either text
+# fails the check until the digest moves. uv publishes no license files for
+# the Rust crates it links.
+#
+# Three more are where their projects put them, and the checks hold them
+# there: Hermes' own license, mcp-remote's, and the hermes-otel plugin's.
+#
+# The script comes from a mount on /mnt, a directory the image already has, so
+# nothing of it is in the layer. The `chmod` names uv's directory only: the
+# script sets the modes of what it writes, and a `chmod` of the whole of
+# /usr/share/licenses would copy the notices of the earlier layers into this
+# one.
+ARG UV_LICENSE_APACHE_SHA256=c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4
+ARG UV_LICENSE_MIT_SHA256=1cc45f0d9906624c92d834f7890c75f1f6fc6e5216743a8a26cb089dd0ca72b3
+RUN --mount=type=bind,source=hack/licenses,target=/mnt \
+    /opt/hermes/.venv/bin/python3 -B /mnt/python_notices.py save /usr/share/licenses/python-packages --exceptions /mnt/python-notice-exceptions.txt --strict && \
+    uv_version="$(/usr/local/bin/uv --version | cut -d' ' -f2)" && \
+    mkdir -p /usr/share/licenses/uv && \
+    curl -fsSL --retry 8 --retry-all-errors -o /usr/share/licenses/uv/LICENSE-APACHE "https://raw.githubusercontent.com/astral-sh/uv/${uv_version}/LICENSE-APACHE" && \
+    echo "${UV_LICENSE_APACHE_SHA256}  /usr/share/licenses/uv/LICENSE-APACHE" | sha256sum -c - && \
+    curl -fsSL --retry 8 --retry-all-errors -o /usr/share/licenses/uv/LICENSE-MIT "https://raw.githubusercontent.com/astral-sh/uv/${uv_version}/LICENSE-MIT" && \
+    echo "${UV_LICENSE_MIT_SHA256}  /usr/share/licenses/uv/LICENSE-MIT" | sha256sum -c - && \
+    chmod -R u=rwX,go=rX /usr/share/licenses/uv && \
+    test -s /usr/share/licenses/uv/LICENSE-APACHE && test -s /usr/share/licenses/uv/LICENSE-MIT && \
+    test -s /usr/share/licenses/node/LICENSE && \
+    test -s /usr/share/licenses/npm-packages/README && test -s /usr/share/licenses/python-packages/README && \
+    test -s /opt/hermes/LICENSE && test -s /opt/mcp-remote/LICENSE && test -s /opt/defaults/plugins/hermes_otel/LICENSE
 
 # 6. Expose ports shared by all agent gateways
 EXPOSE 8642
@@ -3006,6 +3202,11 @@ COPY --chown=hermes:hermes agents/tse/ /opt/tse-template/
 # too. The module loads the bench's shell reader when it is imported, and the
 # assert fails the build when that reader is not the copy in
 # /opt/defaults/scripts.
+#
+# The masked_log.py run rides along for the layer budget too. It starts a
+# child the way the entrypoint starts the session store's server, and fails the
+# build if the child's output reaches the log without the real redactor's
+# masking, or does not reach it at all.
 COPY deploy/shared/defaults/config.yaml /tmp/platform-config/base.yaml
 COPY agents/platform/config.yaml \
      deploy/docker/merge_configs.py \
@@ -3030,6 +3231,10 @@ assert cfg.get('agent', {}).get('max_turns') == 150, 'worker iteration budget lo
     cd /opt/hermes && PYTHONPATH=/opt/defaults/scripts /opt/hermes/.venv/bin/python3 -c "\
 import worker_transcript as w; \
 assert w.SHELL_READER_PATH == '/opt/defaults/scripts/shell_words.py', 'shell reader loaded from %r' % w.SHELL_READER_PATH" && \
+    cd /opt/hermes && PYTHONPATH=/opt/defaults/scripts /opt/hermes/.venv/bin/python3 /opt/defaults/scripts/masked_log.py /tmp/platform-config/masked.log -- \
+        /opt/hermes/.venv/bin/python3 -c "print('token ya29.' + 'A' * 40 + ' masked-log-check')" && \
+    grep -q 'masked-log-check' /tmp/platform-config/masked.log && \
+    ! grep -qE 'ya29\.[A-Za-z0-9_.-]{20,}' /tmp/platform-config/masked.log && \
     rm -rf /tmp/platform-config
 
 # Plugins land in the shared plugin root regardless of which profile owns them —
@@ -3299,13 +3504,16 @@ RUN set -eu; \
 # tree is back anywhere: hermes-pruned leaves them out of the copy agent-base
 # starts from, and a later install could bring them back.
 #
+# It fails the build if python3-venv or one of the two wheel packages it brings
+# is installed again, or /usr/share/python-wheels is there: hermes-cleaned
+# purges them, and a later `apt-get install` could bring them back.
+#
 # It fails the build on a lockfile anywhere in the image, and on a test under
 # /opt outside the venv, mcp-remote's packages and the document skills' suites,
 # which stay. The comment above hermes-cleaned says why neither ships and where
 # each is left out; this is the check that sees this repository's own trees,
-# where a pattern dropped from .dockerignore would show. A `testdata` directory
-# is not a test here: this repository's fixtures ship, because an eval case has
-# the agent read one from the image.
+# where a pattern dropped from .dockerignore would show. A `testdata` or
+# `fixtures` directory is not a test here: their files ship.
 #
 # The same --build-check also reads the terminal tool's default call timeout out
 # of this Hermes (TERMINAL_TIMEOUT in tools/terminal_tool.py) and fails the build
@@ -3324,6 +3532,10 @@ RUN set -eu; \
       if dpkg-query -W -f='${db:Status-Abbrev}' "${package}" 2>/dev/null | grep -q '^ii'; then echo "a package brought ${package} back; it came only with dnsutils" >&2; exit 1; fi; \
     done; \
     test ! -e /opt/hermes/.playwright; \
+    for package in python3-venv python3-pip-whl python3-setuptools-whl; do \
+      if dpkg-query -W -f='${db:Status-Abbrev}' "${package}" 2>/dev/null | grep -q '^.i'; then echo "purged in hermes-cleaned and back in the image: ${package}" >&2; exit 1; fi; \
+    done; \
+    test ! -e /usr/share/python-wheels; \
     test ! -e /root/.cache; test ! -e /root/.npm; \
     for program in npm npx corepack; do \
       if command -v "${program}" >/dev/null 2>&1; then echo "left out of agent-base and back in the image: ${program}" >&2; exit 1; fi; \
@@ -3335,6 +3547,8 @@ RUN set -eu; \
     test -z "${leftover}" || { echo "a test is in the image: ${leftover}" >&2; exit 1; }; \
     test -z "$(find / -xdev \( -iname 'python_telegram_bot*' -o -iname 'python-telegram-bot*' -o -path '*/telegram/ext/_application.py' \) -print -quit)"; \
     /opt/hermes/.venv/bin/python3 -c "import importlib.util; assert importlib.util.find_spec('telegram') is None, 'python-telegram-bot is importable'"; \
+    test -z "$(find / -xdev \( -iname '*pillow_heif*' -o -iname '*pillow-heif*' -o -name 'libx265*' -o -name 'libheif*' -o -name 'libde265*' \) -print -quit)"; \
+    /opt/hermes/.venv/bin/python3 -c "import importlib.util; assert importlib.util.find_spec('pillow_heif') is None, 'pillow-heif is importable'"; \
     if [ -e /opt/credential-proxy ]; then \
       echo "credential-proxy shims are back in the agent image: /opt/credential-proxy exists" >&2; \
       exit 1; \
@@ -3467,8 +3681,10 @@ ENV PYTHONUNBUFFERED=1 \
 # prove, the second for `gcloud storage`. Only gsutil's tree is touched:
 # elsewhere in the SDK a directory named `test` is a command group
 # (`gcloud firebase test`). What goes is each directory and file that carries
-# a test name. A vendored library's single module named `test.py` (chardet,
-# crcmod, fasteners) stays, because no name here is `test.py`.
+# a test name, plus vendored `requirements*.txt` manifests that scanners report
+# against unused legacy pins (`boto` `requests`/`rsa`, `pyasn1-modules`). A
+# vendored library's single module named `test.py` (chardet, crcmod, fasteners)
+# stays, because no name here is `test.py`.
 ARG GCLOUD_VERSION=595.0.0
 ARG KUBECTL_VERSION=1.36.8
 ARG KUBECTL_SHA256_AMD64=ce77dd448bc306a1dee7b5913fa805b2dd1d6039340b8032b17be1b1c0c79f4d
@@ -3476,6 +3692,28 @@ ARG KUBECTL_SHA256_ARM64=3ad73beb978d0457a1f5368c79dd8bbc0b2205bce24ed74c7a14c30
 ARG GH_VERSION=2.106.1
 ARG GH_SHA256_AMD64=a59bff59fb9652db1047e4574d0cdfb8be907fbc46921edea60555b3a43abcf8
 ARG GH_SHA256_ARM64=082b4873a77da76115128a6e5ee1682bfdf18514068ab9023fd45cd1452e839a
+# The license files of the software here that no Debian package brings, under
+# /usr/share/licenses/<name>. kubectl's are the LICENSES tree of
+# kubernetes.tar.gz, the small archive of the same release on dl.k8s.io, as in
+# the shell sandbox (tests/test_image_tool_notices.py holds the images' digests
+# equal). gh's .deb has no copyright file and the envoy image has no license
+# file, so each is the file at the release's tag in the project's repository:
+# gh's LICENSE, and Envoy's LICENSE and NOTICE. Each download is checked
+# against a digest here; none differs by architecture. KUBERNETES_TAR_SHA256
+# moves with every kubectl version. The digests of gh and Envoy move only when
+# a release changes the text, and a bump that does so fails the build until
+# the digest moves. Neither project publishes the license files of what its binary
+# links (gh's Go modules, Envoy's C++ libraries), so the image has the
+# project's own only. google-cloud-cli is a Debian package with its own
+# copyright file, and carries the license files of what it bundles inside
+# /usr/lib/google-cloud-sdk.
+# ENVOY_VERSION pins the image by tag and digest (v1.2.3@sha256:...); the tag
+# half is the release the two files are read from.
+ARG ENVOY_VERSION
+ARG KUBERNETES_TAR_SHA256=bb8a1a397e444de470f559a0e4089bd73f0357ae2bf89331d34878133d3e007e
+ARG GH_LICENSE_SHA256=6da4adc42392c8485e40b4251c7e332fc3352df1947c9ffade71dd60b14a7a4f
+ARG ENVOY_LICENSE_SHA256=cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30
+ARG ENVOY_NOTICE_SHA256=329d90738f1ee3633da8e7439ea6f9624ec6274a9cbd72437aafa0e8df9de32e
 # `apt-get upgrade` because `install` leaves a package the python base already
 # holds at the base's version, even when Debian has published a security
 # update for it (openssl, for one). It runs on the same `apt-get update` as the
@@ -3511,7 +3749,7 @@ RUN : "Debian packages as the archive has them, layer rebuilt when DEBIAN_SNAPSH
     GSUTIL=/usr/lib/google-cloud-sdk/platform/gsutil && \
     test -f "${GSUTIL}/gslib/commands/test.py" && test -d "${GSUTIL}/gslib/tests" && \
     find "${GSUTIL}" -type d \( -name tests -o -name test -o -name tests_async -o -name system_tests -o -name testdata \) -prune -exec rm -rf {} + && \
-    find "${GSUTIL}" -type f \( -name 'test_*.py' -o -name '*_test.py' -o -name conftest.py -o -name 'test_*.pyc' -o -name '*_test.*.pyc' \) -delete && \
+    find "${GSUTIL}" -type f \( -name 'test_*.py' -o -name '*_test.py' -o -name conftest.py -o -name 'test_*.pyc' -o -name '*_test.*.pyc' -o -name 'requirements*.txt' \) -delete && \
     rm -f "${GSUTIL}/gslib/commands/test.py" "${GSUTIL}"/gslib/commands/__pycache__/test.*.pyc && \
     scratch="$(mktemp -d)" && \
     HOME="${scratch}" CLOUDSDK_CONFIG="${scratch}/gcloud" gsutil version -l >/dev/null && \
@@ -3531,6 +3769,21 @@ RUN : "Debian packages as the archive has them, layer rebuilt when DEBIAN_SNAPSH
     dpkg -i /tmp/gh.deb && \
     rm -f /tmp/gh.deb && \
     gh api --help | grep -q -- --allow-escape-sequences && \
+    install -d -m 0755 /usr/share/licenses/kubectl /usr/share/licenses/gh /usr/share/licenses/envoy && \
+    curl -fsSL --retry 8 --retry-all-errors -o /tmp/kubernetes.tar.gz "https://dl.k8s.io/v${KUBECTL_VERSION}/kubernetes.tar.gz" && \
+    echo "${KUBERNETES_TAR_SHA256}  /tmp/kubernetes.tar.gz" | sha256sum -c - && \
+    tar -xzf /tmp/kubernetes.tar.gz --no-same-owner --strip-components=2 -C /usr/share/licenses/kubectl kubernetes/LICENSES && \
+    rm -f /tmp/kubernetes.tar.gz /usr/share/licenses/kubectl/OWNERS && \
+    curl -fsSL --retry 8 --retry-all-errors -o /usr/share/licenses/gh/LICENSE "https://raw.githubusercontent.com/cli/cli/v${GH_VERSION}/LICENSE" && \
+    echo "${GH_LICENSE_SHA256}  /usr/share/licenses/gh/LICENSE" | sha256sum -c - && \
+    curl -fsSL --retry 8 --retry-all-errors -o /usr/share/licenses/envoy/LICENSE "https://raw.githubusercontent.com/envoyproxy/envoy/${ENVOY_VERSION%%@*}/LICENSE" && \
+    echo "${ENVOY_LICENSE_SHA256}  /usr/share/licenses/envoy/LICENSE" | sha256sum -c - && \
+    curl -fsSL --retry 8 --retry-all-errors -o /usr/share/licenses/envoy/NOTICE "https://raw.githubusercontent.com/envoyproxy/envoy/${ENVOY_VERSION%%@*}/NOTICE" && \
+    echo "${ENVOY_NOTICE_SHA256}  /usr/share/licenses/envoy/NOTICE" | sha256sum -c - && \
+    chmod -R u=rwX,go=rX /usr/share/licenses/kubectl /usr/share/licenses/gh /usr/share/licenses/envoy && \
+    test -s /usr/share/licenses/kubectl/LICENSE && test -d /usr/share/licenses/kubectl/vendor && \
+    test -s /usr/share/licenses/gh/LICENSE && \
+    test -s /usr/share/licenses/envoy/LICENSE && test -s /usr/share/licenses/envoy/NOTICE && \
     rm -rf /var/lib/apt/lists/* && \
     mkdir -p /etc/envoy
 
@@ -3567,8 +3820,15 @@ RUN : "Debian packages as the archive has them, layer rebuilt when DEBIAN_SNAPSH
 #
 # Last, the package the Hermes copy leaves out for its licence (see the
 # no-telegram block in agent-base) is not here either.
+#
+# Between the two, the license files of each distribution the lock installed
+# go to /usr/share/licenses/python-packages (hack/licenses/python_notices.py),
+# and the build fails on a distribution that carries none. It runs once pip is
+# gone, so the directory lists what ships. The script comes from a mount on
+# /mnt, a directory the base image has, so nothing of it is in the layer.
 COPY deploy/docker/credential-proxy-requirements.txt /tmp/credential-proxy-requirements.txt
-RUN python3 -m pip install --no-cache-dir --disable-pip-version-check --require-hashes --only-binary :all: \
+RUN --mount=type=bind,source=hack/licenses,target=/mnt \
+    python3 -m pip install --no-cache-dir --disable-pip-version-check --require-hashes --only-binary :all: \
       -r /tmp/credential-proxy-requirements.txt && \
     rm -f /tmp/credential-proxy-requirements.txt && \
     python3 -m pip check && \
@@ -3577,6 +3837,7 @@ RUN python3 -m pip install --no-cache-dir --disable-pip-version-check --require-
     test -z "$(find /usr/local -xdev -iname 'pip-*.whl' -print -quit)" && \
     ! python3 -c "import pip" 2>/dev/null && \
     ! python3 -m ensurepip >/dev/null 2>&1 && \
+    python3 -B /mnt/python_notices.py save /usr/share/licenses/python-packages && \
     python3 -c "import httplib2; \
 assert httplib2.socks is not None, 'httplib2 has no proxy support: PySocks is not importable'; \
 assert httplib2.ProxyInfo(httplib2.socks.PROXY_TYPE_HTTP, 'proxy.invalid', 3128).isgood(), 'httplib2 would ignore a configured proxy'" && \
@@ -3620,12 +3881,17 @@ COPY --from=envoy-bin --chmod=0755 /usr/local/bin/envoy /usr/local/bin/envoy
 # the gateway pod's agent-api-auth container. Static binaries; the agent image
 # carries the same two from the same builder stage.
 COPY --from=watcher-builder --chmod=0755 /workspace/k8s-event-watcher /workspace/drift-detector /usr/local/bin/
+COPY --from=watcher-builder /workspace/licenses/ /usr/share/licenses/kube-agents/k8s-operator/
 # The a2a CLI, from the stage that builds it for the agent image: the broker's
 # side of the A2A bus runs it from start-services. A static binary. Not
 # curator, which nothing here runs.
 # tests/test_credential_proxy_requirements.py holds every /usr/local/bin
 # program start-services runs to an instruction in these stages.
+# Each builder's license notices come with its binaries, to the paths the agent
+# image has them at. The a2a stage collects a set for a2a alone, which is the
+# one here: its README names the one binary this image has.
 COPY --from=a2a-builder --chmod=0755 /workspace/bin/a2a /usr/local/bin/a2a
+COPY --from=a2a-builder /workspace/licenses-a2a/ /usr/share/licenses/kube-agents/a2a/
 COPY --chmod=0644 deploy/shared/envoy-credential-proxy.yaml /etc/envoy/envoy-credential-proxy.yaml
 COPY --chmod=0755 deploy/shared/start-services.sh /usr/local/bin/start-services
 # The kubectl cost gate's classifier and table: the shell sandbox's own
@@ -3684,11 +3950,11 @@ COPY --chown=root:root --chmod=0755 \
      deploy/shared/terminal_env_pin.py \
      /opt/defaults/scripts/
 
-# No lockfile ships, and no test of this repository or of gsutil, as in the
-# agent image (the comment above hermes-cleaned says why). .dockerignore keeps
-# this repository's tests out of the COPY above, and proxy-tools removes
-# gsutil's; this fails the build if either is back. It writes nothing, so the
-# layer is empty. The lockfile search is the whole filesystem. The test
+# No lockfile ships, and no test of this repository or test/`requirements*.txt`
+# of gsutil, as in the agent image (the comment above hermes-cleaned says why).
+# .dockerignore keeps this repository's tests out of the COPY above, and
+# proxy-tools removes gsutil's tests and vendored `requirements*.txt`; this
+# fails the build if any are back. It writes nothing, so the layer is empty. The lockfile search is the whole filesystem. The test
 # searches are the two trees, each with its own names, because a `test`
 # directory elsewhere in the SDK or in the interpreter is not a test, and a
 # `testdata` directory under /opt/defaults holds this repository's fixtures,
@@ -3697,8 +3963,8 @@ RUN leftover="$(find / -xdev \( -name uv.lock -o -name package-lock.json -o -nam
     { test -z "${leftover}" || { echo "a lockfile is in the image: ${leftover}" >&2; exit 1; }; } && \
     leftover="$(find /opt/defaults \( -type d \( -name tests -o -name __tests__ \) -o -type f \( -name 'test_*.py' -o -name conftest.py \) \) -print | head -n 5)" && \
     { test -z "${leftover}" || { echo "a test of this repository is in the image: ${leftover}" >&2; exit 1; }; } && \
-    leftover="$(find /usr/lib/google-cloud-sdk/platform/gsutil \( -type d \( -name tests -o -name test -o -name testdata -o -name tests_async -o -name system_tests \) -o -type f \( -name 'test_*.py' -o -name '*_test.py' -o -name conftest.py \) \) -print | head -n 5)" && \
-    { test -z "${leftover}" || { echo "a test of gsutil is in the image: ${leftover}" >&2; exit 1; }; } && \
+    leftover="$(find /usr/lib/google-cloud-sdk/platform/gsutil \( -type d \( -name tests -o -name test -o -name testdata -o -name tests_async -o -name system_tests \) -o -type f \( -name 'test_*.py' -o -name '*_test.py' -o -name conftest.py -o -name 'requirements*.txt' \) \) -print | head -n 5)" && \
+    { test -z "${leftover}" || { echo "a test or requirements file of gsutil is in the image: ${leftover}" >&2; exit 1; }; } && \
     test ! -e /usr/lib/google-cloud-sdk/platform/gsutil/gslib/commands/test.py
 
 USER 10000:10000

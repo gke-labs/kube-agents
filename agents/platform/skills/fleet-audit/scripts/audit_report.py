@@ -373,6 +373,7 @@ AUDITS: dict[str, AuditSpec] = {
             "fluentbit-cpu-throttling-backpressure",
             "hostpath-mount-propagation",
             "pid-exhaustion",
+            "heavy-list-caller",
         ),
         # §4a of the SOP: the four checks that judge a posture rather than a
         # fault, and so the only four a repository declaration may keep off the
@@ -1470,6 +1471,7 @@ CHECK_PHRASES = {
     "fluentbit-cpu-throttling-backpressure": "{object} is throttled at its CPU limit",
     "hostpath-mount-propagation": "{object} mounts a host path with mount propagation",
     "pid-exhaustion": "{object} starts processes on a pool with no pod PID limit",
+    "heavy-list-caller": "{object} lists a whole type across the cluster again and again",
     # Fleet Waste Audit
     "overrequest": "{object} requests far more than it uses",
     "orphan-pv": "{object} is a volume nothing uses",
@@ -1669,6 +1671,9 @@ CAPABILITY_VERBS_KEY = "verbs"
 CAPABILITY_LABELS_KEY = "labels"
 # The broker's refusal of a label field on a forge with no labels.
 LABELS_UNSUPPORTED_CODE = "LABELS_UNSUPPORTED"
+# The broker's refusal of a `proposal-create` in draft mode whose proposal the
+# forge opened ready for review (`vcs_broker.DRAFT_NOT_MADE_CODE`).
+DRAFT_NOT_MADE_CODE = "DRAFT_NOT_MADE"
 # The JSON line's and the envelope's key for why a store-ledger run could not
 # list its remediation proposals, and so ran with remediation off.
 REMEDIATION_REFUSED_KEY = "remediation_refused"
@@ -1987,12 +1992,13 @@ MAX_EXCERPT_CHARS = 2000
 MAX_COMMAND_CHARS = 2000
 MAX_TEXT_CHARS = 1500
 MAX_NOTE_CHARS = 2000
-# A target's `notes`: what the collector read but could not show, written for
-# the reader and never counted as a coverage gap (`scope_notes`): the GCE
+# A target's `notes`: what the collector read but could not show, or set aside
+# for a lasting reason, written for the reader and never counted as a coverage
+# gap (`scope_notes`): the GCE
 # collector's rotated serial consoles and what its conntrack check could not
 # see, and the networking collector's unmeasured host ranges and undecided
-# `firewall-orphaned-service-rule` rules
-# (docs/designs/fleet-audit-collector-manifest.md).
+# `firewall-orphaned-service-rule` rules, and the compliance collector's
+# §2.14 set aside by a group grant (docs/designs/fleet-audit-collector-manifest.md).
 SCOPE_NOTES_KEY = "notes"
 # The key on `finish`'s JSON line that holds the targets' notes as
 # `{target, note}` objects (`notes_payload`). It is on the line only when a
@@ -2883,10 +2889,21 @@ CLONE_LEASE_SUFFIX = "-declared-intent"
 CLONE_MODE_CONTENT = "content"
 CLONE_MODE_DIRECTORY = "directory"
 
-# The most remediation pull requests one stream may have. Past it the listing
-# stops reading, and a branch that reads as "no pull request exists" is one the
-# harness will force-push over. Detect it and stop.
+# The most open remediation pull requests one stream may have before the run
+# aborts, and the newest-first historical page bound for `state="all"` scans.
+# An open backlog at this ceiling risks missing open branches and force-pushing
+# over them, so it aborts. Once closed historical pull requests reach it while
+# open pull requests stay below it, the run keeps every open pull request, the
+# newest `MAX_PR_PAGE` historical entries, and fetches any live finding group's
+# missing branch by exact `source` lookup so older human-closed and merged pull
+# requests stay visible to the promotion guard.
 MAX_PR_PAGE = 1000
+PR_LIST_STATE_ALL = "all"
+PR_LIST_STATE_OPEN = "open"
+PR_RECORD_STATE_OPEN = "OPEN"
+PROPOSAL_LIST_VERB = "proposal-list"
+REMEDIATION_LABEL = "audit:remediation"
+LOOKUP_ERROR_DETAIL_LIMIT = 200
 # On a forge with no labels the listing cannot be narrowed to one stream, so it
 # reads every proposal on the repository and keeps this stream's. The most it
 # reads before it refuses, for the reason `MAX_PR_PAGE` gives.
@@ -3359,9 +3376,10 @@ UNCORROBORATED_FINDINGS_KEY = "uncorroborated_findings"
 # one-file pull request, for a person who knows to add the selector to it.
 #
 # The stockout collector also sets `reserved-pool` on a §3.10(d) finding, a
-# node pool whose named reservation is in none of its zones. Each fix creates
+# node pool whose named reservation is in none of its zones, and on a §3.11
+# finding for `scale.up.error.reservation.not.found`. Each fix creates
 # a reservation, which is billed from the moment it exists, or replaces the
-# pool. The SOP has that finding published as `manual`, and the marker keeps a
+# pool. The SOP has each finding published as `manual`, and the marker keeps a
 # `manifest` the model wrote anyway out of the sweep.
 #
 # The cost collector sets `autopilot-bumped` on a sizing finding (§3.1, §3.12)
@@ -17389,9 +17407,11 @@ def refresh_coverage_ledger(
 ) -> str | None:
     """Rewrite the title and body of an open coverage ledger from this run.
 
-    Returns the body that the forge accepted, or None when this did not
-    rewrite the body. The caller stores the body that the issue really shows,
-    so it must know which one that is (the store's `body_untouched` rule).
+    Returns the body it sent, or None when this did not rewrite the body. The
+    caller stores the body the issue shows, so it must know which one that is
+    (the store's `body_untouched` rule). On GitLab the forge posts a line that
+    starts with `/` one space in; the store matches on the hidden id block, so
+    that space doesn't matter to it.
 
     A clean run with a coverage gap keeps its ledger open. Before this
     function, it only added a comment, so a ledger that a coverage gap opened
@@ -17601,8 +17621,90 @@ def post_pr_comment(repo: str, number: int, text: str, *, what: str) -> None:
 # --------------------------------------------------------------------------- #
 
 
-def list_remediation_prs(repo: str, audit_id: str) -> list[dict]:
-    """Every remediation pull request this audit has ever opened.
+def _list_labelled_remediation_prs_by_state(
+    repo: str, audit_id: str, state: str, *, source: str | None = None
+) -> list[dict]:
+    prs: list[dict] = []
+    page = 1
+    while True:
+        payload: dict[str, Any] = {
+            "labels": [f"audit:{audit_id}", REMEDIATION_LABEL],
+            "state": state,
+            "limit": MAX_PAGE,
+            "page": page,
+        }
+        if source is not None:
+            payload["source"] = source
+        try:
+            answer = forge(PROPOSAL_LIST_VERB, repo, payload)
+        except ForgeError as exc:
+            raise GitHubLookupError(
+                f"could not list remediation pull requests for audit:{audit_id} "
+                f"in {repo}: {str(exc)[:LOOKUP_ERROR_DETAIL_LIMIT]}"
+            ) from exc
+        prs += [pr_record(p) for p in answer.get("proposals") or [] if isinstance(p, dict)]
+        if not answer.get("truncated") or len(prs) >= MAX_PR_PAGE:
+            break
+        page += 1
+    return prs
+
+
+class _RemediationPRList(list):
+    """`list[dict]` carrying whether the labelled `state="all"` scan hit `MAX_PR_PAGE`."""
+
+    def __init__(self, items: Iterable[dict] = (), *, truncated: bool = False) -> None:
+        super().__init__(items)
+        self.truncated = truncated
+
+
+def _missing_remediation_branches(
+    audit_id: str, findings: list[dict], loaded_prs: list[dict]
+) -> set[str]:
+    """Branch names of live finding groups absent from `loaded_prs`."""
+    missing: set[str] = set()
+    for group in remediation_groups(findings):
+        primary = group_branch_for(audit_id, group)
+        alternate = scoped_group_branch_for(audit_id, group)
+        if _select_pr_by_head(loaded_prs, primary, alternate) is None:
+            if primary:
+                missing.add(primary)
+            if alternate:
+                missing.add(alternate)
+    return missing
+
+
+def _fill_missing_remediation_prs(
+    repo: str,
+    audit_id: str,
+    findings: list[dict],
+    remediation_prs: list[dict],
+) -> list[dict]:
+    """Fetch per-branch historical pull requests for live finding groups absent from a truncated listing."""
+    if not getattr(remediation_prs, "truncated", False) or not findings:
+        return remediation_prs
+    missing_branches = _missing_remediation_branches(audit_id, findings, remediation_prs)
+    if not missing_branches:
+        return remediation_prs
+    merged_by_num: dict[int, dict] = {
+        p["number"]: p for p in remediation_prs if p.get("number") is not None
+    }
+    scope = ledger_scope()
+    for branch in sorted(missing_branches):
+        for branch_pr in _list_labelled_remediation_prs_by_state(
+            repo, audit_id, PR_LIST_STATE_ALL, source=branch
+        ):
+            if not belongs_to_scope(branch_pr.get("labels"), scope):
+                continue
+            num = branch_pr.get("number")
+            if num is not None:
+                merged_by_num[num] = branch_pr
+    return _RemediationPRList(merged_by_num.values(), truncated=True)
+
+
+def list_remediation_prs(
+    repo: str, audit_id: str, findings: list[dict] | None = None
+) -> list[dict]:
+    """Open remediation pull requests plus historical closed/merged ones.
 
     `--state all` on purpose: a merged pull request whose finding still
     reproduces is a state the report has to be able to show, and a closed one
@@ -17618,54 +17720,54 @@ def list_remediation_prs(repo: str, audit_id: str) -> list[dict]:
     closed pull request claims (`_pr_covers`). All of them come back as
     `pr_record` names them.
 
-    Read to the last page. A page that is missing reads as "no pull request"
-    for every finding it would have covered, so a lookup that fails partway
-    raises rather than returning what it had.
+    Read to the last page up to `MAX_PR_PAGE`. A lookup that fails partway
+    raises rather than returning partial data. When total historical
+    closed/merged pull requests reach `MAX_PR_PAGE`, fetch `state="open"`
+    separately so an accumulated closed history never bricks future audits:
+    every open pull request is retained alongside the newest `MAX_PR_PAGE`
+    historical entries, and when `findings` is supplied, every live finding
+    group not found in that window is queried directly by branch (`source`,
+    `state="all"`) so older human-closed and merged pull requests stay visible
+    to the promotion guard. Only an open backlog at `MAX_PR_PAGE` aborts.
 
     A forge with no labels is read by `_list_unlabelled_remediation_prs`.
     """
     if not forge_has_labels(repo):
         return _list_unlabelled_remediation_prs(repo, audit_id)
-    prs: list[dict] = []
-    page = 1
-    while True:
-        try:
-            answer = forge(
-                "proposal-list",
-                repo,
-                {
-                    "labels": [f"audit:{audit_id}", "audit:remediation"],
-                    "state": "all",
-                    "limit": MAX_PAGE,
-                    "page": page,
-                },
-            )
-        except ForgeError as exc:
+    prs = _list_labelled_remediation_prs_by_state(repo, audit_id, PR_LIST_STATE_ALL)
+    truncated = len(prs) >= MAX_PR_PAGE
+    if truncated:
+        # Check whether the open backlog itself reached the ceiling. Closing or
+        # merging pull requests never reduces a `state="all"` listing, so only
+        # an open backlog at MAX_PR_PAGE should abort the run.
+        open_prs = _list_labelled_remediation_prs_by_state(repo, audit_id, PR_LIST_STATE_OPEN)
+        if len(open_prs) >= MAX_PR_PAGE:
             raise GitHubLookupError(
-                f"could not list remediation pull requests for audit:{audit_id} "
-                f"in {repo}: {str(exc)[:200]}"
-            ) from exc
-        prs += [pr_record(p) for p in answer.get("proposals") or [] if isinstance(p, dict)]
-        if not answer.get("truncated") or len(prs) >= MAX_PR_PAGE:
-            break
-        page += 1
-    if len(prs) >= MAX_PR_PAGE:
-        # A silently truncated page is the worst possible answer here: the
-        # missing pull requests read as "no pull request", so the harness
-        # re-opens fixes that already exist and re-closes ones already closed.
-        # Refuse instead — a stream with a thousand remediation pull requests
-        # needs a human, not another cron run.
-        raise GitHubLookupError(
-            f"audit:{audit_id} has at least {MAX_PR_PAGE} remediation pull "
-            "requests, so this listing is truncated and the finding-to-PR "
-            "mapping cannot be trusted. Merge or close the backlog before the "
-            "audit runs again."
+                f"audit:{audit_id} has at least {MAX_PR_PAGE} open remediation pull "
+                "requests, so this listing is truncated and the finding-to-PR "
+                "mapping cannot be trusted. Merge or close the backlog before the "
+                "audit runs again."
+            )
+        merged_by_num: dict[int, dict] = {p["number"]: p for p in prs if p.get("number") is not None}
+        for open_pr in open_prs:
+            num = open_pr.get("number")
+            if num is not None:
+                merged_by_num[num] = open_pr
+        log(
+            f"WARNING: audit:{audit_id} in {repo} reached {MAX_PR_PAGE} total historical "
+            f"remediation pull requests ({len(open_prs)} open); carrying all open pull "
+            f"requests plus the newest {len(prs)} historical entries."
         )
+        prs = list(merged_by_num.values())
     # Another install's fixes are not this one's to refresh or retire: a
     # clean run here would otherwise close them as stale over a fleet it never
     # read. One with no scope label is from before scopes, and stays.
     scope = ledger_scope()
-    return [pr for pr in prs if belongs_to_scope(pr.get("labels"), scope)]
+    scoped = _RemediationPRList(
+        (pr for pr in prs if belongs_to_scope(pr.get("labels"), scope)),
+        truncated=truncated,
+    )
+    return _fill_missing_remediation_prs(repo, audit_id, findings or [], scoped)
 
 
 def _list_unlabelled_remediation_prs(repo: str, audit_id: str) -> list[dict]:
@@ -17736,10 +17838,19 @@ def _list_unlabelled_remediation_prs(repo: str, audit_id: str) -> list[dict]:
             )
         page += 1
     if len(prs) >= MAX_PR_PAGE:
-        raise GitHubLookupError(
-            f"audit:{audit_id} has at least {MAX_PR_PAGE} remediation pull "
-            "requests, so the finding-to-PR mapping cannot be trusted. Merge or "
-            "close the backlog before the audit runs again."
+        open_count = sum(
+            1 for p in prs if str(p.get("state") or "").upper() == PR_RECORD_STATE_OPEN
+        )
+        if open_count >= MAX_PR_PAGE:
+            raise GitHubLookupError(
+                f"audit:{audit_id} has at least {MAX_PR_PAGE} open remediation pull "
+                "requests, so the finding-to-PR mapping cannot be trusted. Merge or "
+                "close the backlog before the audit runs again."
+            )
+        log(
+            f"WARNING: audit:{audit_id} in {repo} reached {MAX_PR_PAGE} total historical "
+            f"remediation pull requests ({open_count} open) on an unlabelled forge; "
+            f"carrying all {len(prs)} historical entries."
         )
     return prs
 
@@ -18553,6 +18664,11 @@ def open_remediation_pr(
             # without this every later run is refused the same way. Adopt it --
             # but only one this install opened: a person who opened their own
             # pull request from the branch wrote its title and description.
+            # Never the one the broker's draft-mode refusal just reported: this
+            # create opened it, and adopting it would pass the refusal off as a
+            # remediation pull request.
+            if _LAST_REFUSAL.get(repo) == DRAFT_NOT_MADE_CODE:
+                raise
             existing = open_proposal_on(repo, branch)
             if existing is None:
                 raise
@@ -23646,6 +23762,512 @@ def _draft_would_erase(path: Path, fresh: str) -> bool:
         return bool(existing.strip())
 
 
+# Findings records (#9572). On the fleet-audit profile the parent used to
+# compose the whole findings document in its own model calls, and a long
+# enough call outlasts the gateway proxy's idle bound and is cut (#9058).
+# These commands take that job away from the model: each `cluster` child
+# builds its part one small item per call (`record`) and prints it sealed
+# (`record --seal`) as its result; the parent merges the results the worker
+# saved verbatim, by path (`assemble`), writes one finding's recommendation
+# per call (`fill`), and `finish --assembled` refuses a document they did not
+# produce. This generalises the upgrade retrospective's sealed reviews
+# (`upgrade_retrospective.py --cluster-review`, `--merge-reviews`) to the
+# findings document itself. Nothing uses these until the persona does.
+RECORD_KIND = "fleet-audit-findings-record"
+RECORD_VERSION = 1
+RECORD_PREFIX = "FLEET_AUDIT_RECORD "
+# One item per call: past this the call is the shape the commands exist to
+# end, so it is refused with how to split it, never cut.
+RECORD_ITEM_MAX_BYTES = 8 * 1024
+# A sealed record travels in the child's result, which the child types as
+# its reply and the worker cuts at lib.ChildResultTextCap (64 KiB). Held well
+# under it, so the reply stays a short call.
+RECORD_MAX_BYTES = 24 * 1024
+# The document parts a record carries, in the order the document lists them.
+RECORD_PARTS = ("clusters", "skipped", "findings", "declared", "resolved_because", "declared_intent_searched")
+RECORD_KEYS = frozenset({"kind", "version", "audit", *RECORD_PARTS})
+# `record`'s item flags, each naming the part its item goes to.
+RECORD_ITEM_PARTS = {
+    "scope": "clusters",
+    "skipped": "skipped",
+    "finding": "findings",
+    "declared": "declared",
+    "resolved": "resolved_because",
+    "searched": "declared_intent_searched",
+}
+# The scope-entry lists a second `record --scope` for the same cluster extends.
+RECORD_SCOPE_LISTS = ("checks_run", "checks_not_applicable")
+# The parts whose entries name a cluster, which validation holds to the
+# record's scope entry.
+RECORD_BOUND_PARTS = ("findings", "declared", "resolved_because")
+# Beside the assembled document: its sha256, which `fill` keeps current and
+# `finish --assembled` checks.
+ASSEMBLED_SUFFIX = ".assembled"
+FILL_FIELDS = ("action", "rationale", "risk")
+# Stands in for a recommendation field `fill` has not written yet, only while
+# a record or an assembled document is validated: everything else in it must
+# already pass.
+RECORD_PENDING_TEXT = "pending: the parent fills this recommendation with audit_report.py fill"
+RECORD_REASON_CHARS = 300
+# A delegated cluster no usable record covered. Which result was meant for it
+# isn't known when its record is refused, so the refusals are logged apart.
+RECORD_MISSING_REASON = "no usable findings record came back from its child task"
+# A cluster more than one child's record named: neither is used.
+RECORD_CONTESTED_TEXT = "more than one child's record named {cluster!r}, so neither was used"
+RECORD_SPLIT_HINT = (
+    "Split it: give a long scope entry's checks_run over more `record --scope` calls for the same "
+    "cluster (each extends the last), and keep each finding's excerpt to what shows the problem."
+)
+
+
+def _record_canonical(value: object) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+def _record_digest(body: dict) -> str:
+    return hashlib.sha256(_record_canonical({k: v for k, v in body.items() if k != "digest"}).encode()).hexdigest()
+
+
+def empty_record(audit_id: str) -> dict:
+    return {"kind": RECORD_KIND, "version": RECORD_VERSION, "audit": audit_id, **{part: [] for part in RECORD_PARTS}}
+
+
+def _record_shape_problem(body: object, audit_id: str) -> str:
+    if not isinstance(body, dict) or set(body) != RECORD_KEYS:
+        return "its keys are not a findings record's"
+    if body["kind"] != RECORD_KIND or body["version"] != RECORD_VERSION:
+        return f"it is not a version-{RECORD_VERSION} findings record"
+    if body["audit"] != audit_id:
+        return f"it is a record of {str(body['audit'])[:80]!r}, not {audit_id!r}"
+    for part in RECORD_PARTS:
+        if not isinstance(body[part], list):
+            return f"its {part} is not a list"
+    return ""
+
+
+def load_record_file(path: str, audit_id: str) -> dict:
+    """The working record at `path`, or an empty one when there is none yet."""
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return empty_record(audit_id)
+    try:
+        body = json.loads(text)
+    except ValueError as exc:
+        raise ValidationError(f"--file: {path} is not a findings record ({exc}); remove it and record again") from exc
+    problem = _record_shape_problem(body, audit_id)
+    if problem:
+        raise ValidationError(f"--file: {path}: {problem}; remove it and record again")
+    return body
+
+
+def _record_as_document(record: dict) -> dict:
+    return {
+        "audit": record["audit"],
+        "scope": {"clusters": record["clusters"], "skipped": record["skipped"]},
+        "findings": record["findings"],
+        "declared": record["declared"],
+        "resolved_because": record["resolved_because"],
+        "declared_intent_searched": record["declared_intent_searched"],
+    }
+
+
+def _with_pending_recommendations(document: dict) -> dict:
+    """A copy of `document` whose empty recommendation fields read as pending,
+    so validating it holds everything but what `fill` will write."""
+    out = copy.deepcopy(document)
+    for finding in out.get("findings") or []:
+        if not isinstance(finding, dict):
+            continue
+        recommendation = finding.setdefault("recommendation", {})
+        if isinstance(recommendation, dict):
+            for field in FILL_FIELDS:
+                if recommendation.get(field, "") == "":
+                    recommendation[field] = RECORD_PENDING_TEXT
+        finding.setdefault("remediation", dict(DRAFT_REMEDIATION))
+    return out
+
+
+def _skipped_problem(entry: object, where: str) -> str:
+    if not isinstance(entry, dict) or set(entry) != {"cluster", "reason"}:
+        return f"{where}: expected an object with 'cluster' and 'reason'"
+    if not all(isinstance(entry[k], str) and entry[k].strip() for k in ("cluster", "reason")):
+        return f"{where}: 'cluster' and 'reason' must be non-empty strings"
+    return ""
+
+
+def validate_record(record: dict, audit_id: str) -> None:
+    """Raise ValidationError unless `record` would pass as part of a findings
+    document, its recommendations aside. A record with no scope entry carries
+    only skipped clusters, or the parent's own parts, which `assemble` checks
+    in the whole document."""
+    in_scope = {e.get("name") for e in record["clusters"] if isinstance(e, dict)}
+    named: set[str] = set()
+    for i, entry in enumerate(record["skipped"]):
+        problem = _skipped_problem(entry, f"skipped[{i}]")
+        if problem:
+            raise ValidationError(problem)
+        if entry["cluster"] in named or entry["cluster"] in in_scope:
+            raise ValidationError(f"skipped[{i}]: {entry['cluster']!r} is already in this record; a cluster is listed once")
+        named.add(entry["cluster"])
+    if record["clusters"]:
+        validate_findings(_with_pending_recommendations(_record_as_document(record)), audit_id)
+    elif record["findings"]:
+        raise ValidationError("a finding needs its cluster's scope entry first: record it with --scope")
+
+
+def add_record_item(record: dict, part: str, item: object) -> dict:
+    """A copy of `record` with `item` added to `part`. A scope entry for a
+    cluster already recorded extends that entry's check lists instead."""
+    out = copy.deepcopy(record)
+    if part == "declared_intent_searched":
+        if not isinstance(item, str) or not item.strip():
+            raise ValidationError("--searched: expected a JSON string, a repository at the commit searched")
+        if item not in out[part]:
+            out[part].append(item)
+        return out
+    if not isinstance(item, dict):
+        raise ValidationError(f"the item is a JSON {type(item).__name__}, not an object")
+    if part == "clusters":
+        for entry in out["clusters"]:
+            if isinstance(entry, dict) and entry.get("name") == item.get("name"):
+                for key, value in item.items():
+                    if key in RECORD_SCOPE_LISTS:
+                        if not isinstance(value, list):
+                            raise ValidationError(f"scope entry {key}: expected a list")
+                        entry.setdefault(key, []).extend(value)
+                    elif key not in entry:
+                        entry[key] = value
+                    elif entry[key] != value:
+                        raise ValidationError(
+                            f"scope entry {item.get('name')!r}: {key} differs from the one already recorded; "
+                            "a later call for the same cluster may only add checks"
+                        )
+                return out
+    out[part].append(item)
+    return out
+
+
+def seal_record(record: dict) -> str:
+    """The record as one line to print as the child's result."""
+    body = {**record, "digest": _record_digest(record)}
+    line = RECORD_PREFIX + _record_canonical(body)
+    size = len(line.encode("utf-8"))
+    if size > RECORD_MAX_BYTES:
+        raise ValidationError(
+            f"the sealed record is {size} bytes, over the {RECORD_MAX_BYTES}-byte cap a child's result carries. "
+            "Shorten excerpts and notes to what shows each problem, then seal again."
+        )
+    return line
+
+
+def parse_record(text: str, audit_id: str) -> tuple[dict | None, str]:
+    """A child's saved result's sealed record, or why it is refused. Nothing
+    in the text raises out of here: a shape not foreseen refuses the record."""
+    try:
+        return _parse_record(text, audit_id)
+    except Exception as exc:  # noqa: BLE001 - any shape refuses its own record
+        return None, f"the record could not be read ({type(exc).__name__})"
+
+
+def _parse_record(text: str, audit_id: str) -> tuple[dict | None, str]:
+    lines = [line.strip()[len(RECORD_PREFIX):] for line in text.splitlines() if line.strip().startswith(RECORD_PREFIX)]
+    if not lines:
+        return None, "the child's result carried no findings record"
+    if len(lines) > 1:
+        return None, f"the child's result carried {len(lines)} findings records, not one"
+    if len(lines[0].encode("utf-8")) > RECORD_MAX_BYTES:
+        return None, "the record is over the size cap"
+    try:
+        body = json.loads(lines[0])
+    except (ValueError, RecursionError):
+        return None, "the record is not JSON (cut short on the way?)"
+    if not isinstance(body, dict) or "digest" not in body:
+        return None, "the record carries no digest"
+    if body["digest"] != _record_digest(body):
+        return None, "the record failed its digest check (changed or cut short on the way)"
+    record = {k: v for k, v in body.items() if k != "digest"}
+    problem = _record_shape_problem(record, audit_id)
+    if problem:
+        return None, f"the record is refused: {problem}"
+    return record, ""
+
+
+def _record_clusters(record: dict) -> list[str]:
+    names = [str(e.get("name")) for e in record["clusters"] if isinstance(e, dict)]
+    return names + [str(e.get("cluster")) for e in record["skipped"] if isinstance(e, dict)]
+
+
+def assemble_document(
+    results: list[tuple[str, str]], own: dict | None, audit_id: str, expected: list[str]
+) -> tuple[dict, list[str]]:
+    """The findings document merged from the children's saved results
+    (`(path, text)` pairs) and the parent's own record, plus one line per
+    record refused or entry dropped.
+
+    Each record covers the one cluster its child was delegated, and only a
+    cluster in `expected`. A record is bound to no path, since the parent
+    can't tell the worker's files apart by cluster, so a cluster two records
+    name is taken from neither: a child that names a sibling's cluster can
+    leave it uninspected, which the report says, but can't stand in for it.
+    A refused record adds nothing, and every expected cluster no record
+    covers goes to `scope.skipped` with the reason."""
+    merged = empty_record(audit_id)
+    refused: list[str] = []
+    accepted: list[tuple[str, str, dict]] = []
+    for path, text in results:
+        record, reason = parse_record(text, audit_id)
+        if record is not None:
+            try:
+                validate_record(record, audit_id)
+            except ValidationError as exc:
+                record, reason = None, f"the record is refused: {str(exc).splitlines()[0]}"
+        if record is not None:
+            names = _record_clusters(record)
+            if len(names) != 1:
+                record, reason = None, f"the record names {len(names)} clusters, not the one its child was delegated"
+            elif not record["clusters"] and any(record[part] for part in RECORD_BOUND_PARTS):
+                # Validation binds these to the record's scope entry; a record
+                # with none could name any cluster in them.
+                record, reason = None, "the record skips its cluster but carries findings, declared or resolved entries"
+            elif names[0] not in expected:
+                record, reason = None, f"the record names {names[0][:80]!r}, which was not delegated"
+        if record is None:
+            refused.append(f"{path}: {reason[:RECORD_REASON_CHARS]}")
+            continue
+        accepted.append((path, names[0], record))
+    claims: dict[str, int] = {}
+    for _, name, _ in accepted:
+        claims[name] = claims.get(name, 0) + 1
+    contested: set[str] = set()
+    for path, name, record in accepted:
+        if claims[name] > 1:
+            refused.append(f"{path}: {RECORD_CONTESTED_TEXT.format(cluster=name[:80])}")
+            contested.add(name)
+            continue
+        for part in RECORD_PARTS:
+            merged[part].extend(record[part])
+    covered = {name for _, name, _ in accepted if name not in contested}
+    own_skipped = {e["cluster"] for e in own["skipped"]} if own is not None else set()
+    for name in expected:
+        if name in contested:
+            merged["skipped"].append({"cluster": name, "reason": RECORD_CONTESTED_TEXT.format(cluster=name)})
+        elif name not in covered and name not in own_skipped:
+            merged["skipped"].append({"cluster": name, "reason": RECORD_MISSING_REASON})
+    for finding in merged["findings"]:
+        finding.setdefault("recommendation", dict(DRAFT_RECOMMENDATION))
+        finding.setdefault("remediation", dict(DRAFT_REMEDIATION))
+    document = _record_as_document(merged)
+    if own is not None:
+        refused += merge_own_record(document, own)
+    return document, refused
+
+
+def merge_own_record(document: dict, own: dict) -> list[str]:
+    """Add the parent's own record to `document`, in place: its skipped
+    clusters, and its declared and resolved entries for clusters the document
+    covers. What it can't add is dropped, one line each, rather than failing
+    the document: a child's refused record must cost its cluster, not the run."""
+    dropped: list[str] = []
+    scope = document["scope"]
+    listed = {str(e.get("name")) for e in scope["clusters"] if isinstance(e, dict)}
+    accepted = set(listed)
+    listed |= {str(e.get("cluster")) for e in scope.get("skipped") or [] if isinstance(e, dict)}
+    scope["skipped"] = list(scope.get("skipped") or [])
+    for entry in own["skipped"]:
+        if entry["cluster"] in listed:
+            dropped.append(f"--own-records: skipped {entry['cluster']!r} dropped: the document already lists it")
+            continue
+        scope["skipped"].append(entry)
+        listed.add(entry["cluster"])
+    for part in ("declared", "resolved_because"):
+        document[part] = list(document.get(part) or [])
+        for entry in own[part]:
+            cluster = entry.get("cluster") if isinstance(entry, dict) else None
+            if cluster in accepted:
+                document[part].append(entry)
+            else:
+                dropped.append(f"--own-records: a {part} entry for {str(cluster)[:80]!r} dropped: no accepted record covers that cluster")
+    document["declared_intent_searched"] = list(document.get("declared_intent_searched") or [])
+    for repo in own["declared_intent_searched"]:
+        if repo not in document["declared_intent_searched"]:
+            document["declared_intent_searched"].append(repo)
+    return dropped
+
+
+def _finding_fill_ids(finding: dict) -> tuple[str, str]:
+    full = derive_finding_id(finding)
+    return full, _shorten_id(full)
+
+
+def _pending_fills(document: dict) -> list[str]:
+    out = []
+    for finding in document.get("findings") or []:
+        recommendation = finding.get("recommendation") or {}
+        if any(not str(recommendation.get(field, "")).strip() for field in FILL_FIELDS):
+            out.append(_finding_fill_ids(finding)[1])
+    return out
+
+
+def _file_sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _write_assembled(path: Path, document: dict) -> None:
+    """Write `document` to `path` and its digest beside it, each through a
+    temporary file so a reader never sees half of either."""
+    text = json.dumps(document, indent=2) + "\n"
+    for target, content in ((path, text), (Path(str(path) + ASSEMBLED_SUFFIX), None)):
+        if content is None:
+            content = json.dumps({"sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}) + "\n"
+        tmp = target.with_name(target.name + ".tmp")
+        tmp.write_text(content, encoding="utf-8")
+        os.replace(tmp, target)
+
+
+def _assembled_has_fills(path: Path) -> bool:
+    """Whether `path` is an assembled document with any recommendation written."""
+    try:
+        check_assembled(str(path))
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (ValidationError, OSError, ValueError):
+        return False
+    return any(
+        str((f.get("recommendation") or {}).get(field, "")).strip()
+        for f in document.get("findings") or []
+        if isinstance(f, dict)
+        for field in FILL_FIELDS
+    )
+
+
+def check_assembled(path: str) -> None:
+    """Refuse a findings document that `assemble` and `fill` did not write."""
+    doc = Path(path)
+    side = Path(path + ASSEMBLED_SUFFIX)
+    how = (
+        "On the fleet-audit profile the document is built only by `audit_report.py assemble` over the "
+        "children's saved results, then `fill` once per finding; write nothing into it by hand."
+    )
+    try:
+        recorded = json.loads(side.read_text(encoding="utf-8")).get("sha256")
+    except (OSError, ValueError, AttributeError):
+        raise ValidationError(f"--assembled: {path} was not written by `assemble` (no {side.name} beside it). {how}") from None
+    try:
+        actual = _file_sha256(doc)
+    except OSError as exc:
+        raise ValidationError(f"--assembled: {path} can't be read: {exc}") from exc
+    if recorded != actual:
+        raise ValidationError(f"--assembled: {path} changed after `assemble` or `fill` wrote it. {how}")
+
+
+def _read_stdin_item(flag: str) -> object:
+    raw = sys.stdin.buffer.read(RECORD_ITEM_MAX_BYTES + 1)
+    if len(raw) > RECORD_ITEM_MAX_BYTES:
+        raise ValidationError(f"--{flag}: one item is at most {RECORD_ITEM_MAX_BYTES} bytes. {RECORD_SPLIT_HINT}")
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise ValidationError(f"--{flag}: the item on stdin is not JSON: {exc}") from exc
+
+
+def handle_record(args: argparse.Namespace) -> None:
+    """Add one item to a working findings record, or print it sealed."""
+    audit_id = validate_audit_id(args.audit)
+    record = load_record_file(args.file, audit_id)
+    if args.seal:
+        validate_record(record, audit_id)
+        if len(_record_clusters(record)) != 1:
+            raise ValidationError(
+                "--seal: a child's record covers the one cluster it was delegated: its --scope entry, "
+                f"or --skipped with why; this one names {len(_record_clusters(record))}"
+            )
+        sys.stdout.write(seal_record(record) + "\n")
+        return
+    flag = next(flag for flag in RECORD_ITEM_PARTS if getattr(args, flag))
+    updated = add_record_item(record, RECORD_ITEM_PARTS[flag], _read_stdin_item(flag))
+    validate_record(updated, audit_id)
+    target = Path(args.file)
+    tmp = target.with_name(target.name + ".tmp")
+    tmp.write_text(json.dumps(updated, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, target)
+    counts = ", ".join(f"{len(updated[p])} {p}" for p in RECORD_PARTS if updated[p])
+    log(f"record: {args.file} holds {counts}.")
+
+
+def handle_assemble(args: argparse.Namespace) -> None:
+    """Write the findings document from the children's sealed records, or
+    from a collector manifest, and its digest beside it."""
+    audit_id = validate_audit_id(args.audit)
+    own = load_record_file(args.own_records, audit_id) if args.own_records else None
+    if own is not None and (own["clusters"] or own["findings"]):
+        raise ValidationError("--own-records: the parent's own record must carry no scope entry or finding; those come from the children's records")
+    if args.manifest_file and args.expect_cluster:
+        raise ValidationError("--expect-cluster: only with --record-file; a manifest names its own clusters")
+    if args.record_file and not args.expect_cluster:
+        raise ValidationError("--expect-cluster: required with --record-file, once per cluster a child was delegated")
+    out = Path(args.out or findings_path_for(audit_id))
+    if not args.overwrite and _assembled_has_fills(out):
+        raise SystemExit(
+            f"assemble: {out} holds recommendations `fill` wrote, which a second assemble would erase. "
+            "Go on with `fill` and `finish --assembled`, or pass --overwrite to start the document again."
+        )
+    if args.manifest_file:
+        document = draft_findings(load_manifest(args.manifest_file, audit_id, command="draft"), audit_id)
+        refused = merge_own_record(document, own) if own is not None else []
+    else:
+        results = []
+        for path in args.record_file or []:
+            try:
+                results.append((path, Path(path).read_text(encoding="utf-8")))
+            except (OSError, UnicodeDecodeError) as exc:
+                results.append((path, f"(unreadable: {exc})"))
+        document, refused = assemble_document(results, own, audit_id, list(args.expect_cluster or []))
+    for line in refused:
+        log(f"assemble: {line}" if line.startswith("--own-records") else f"assemble: refused {line}")
+    validate_findings(_with_pending_recommendations(document), audit_id)
+    _write_assembled(out, document)
+    pending = _pending_fills(document)
+    log(
+        f"assemble: wrote {out}: {len(document['scope']['clusters'])} clusters, "
+        f"{len(document['scope']['skipped'])} skipped, {len(document['findings'])} findings. "
+        + (f"Fill each with `fill --finding <id>`: {', '.join(pending)}" if pending else "Nothing to fill; run `finish --assembled`.")
+    )
+
+
+def handle_fill(args: argparse.Namespace) -> None:
+    """Write one finding's recommendation, and its remediation if given, into the assembled document."""
+    audit_id = validate_audit_id(args.audit)
+    path = args.findings_file or findings_path_for(audit_id)
+    check_assembled(path)
+    document = json.loads(Path(path).read_text(encoding="utf-8"))
+    matches = [f for f in document.get("findings") or [] if args.finding in _finding_fill_ids(f)]
+    if len(matches) != 1:
+        pending = _pending_fills(document)
+        raise ValidationError(
+            f"--finding: {args.finding!r} names {'no' if not matches else 'more than one'} finding in {path}. "
+            + (f"Still to fill: {', '.join(pending)}" if pending else "Every finding is filled.")
+        )
+    finding = matches[0]
+    recommendation = finding.setdefault("recommendation", dict(DRAFT_RECOMMENDATION))
+    for field in FILL_FIELDS:
+        value = getattr(args, field)
+        if not value.strip():
+            raise ValidationError(f"--{field}: required, a non-empty sentence")
+        if len(value) > MAX_TEXT_CHARS:
+            raise ValidationError(f"--{field}: at most {MAX_TEXT_CHARS} characters, got {len(value)}")
+        recommendation[field] = value
+    remediation = finding.setdefault("remediation", dict(DRAFT_REMEDIATION))
+    for field, value in (("kind", args.remediation_kind), ("path", args.remediation_path), ("note", args.remediation_note)):
+        if value is not None:
+            if len(value) > MAX_NOTE_CHARS:
+                raise ValidationError(f"--remediation-{field}: at most {MAX_NOTE_CHARS} characters")
+            remediation[field] = value
+    validate_findings(_with_pending_recommendations(document), audit_id)
+    _write_assembled(Path(path), document)
+    pending = _pending_fills(document)
+    log(f"fill: {args.finding} filled. " + (f"Still to fill: {', '.join(pending)}" if pending else "Every finding is filled; run `finish --assembled`."))
+
+
 def handle_grep(args: argparse.Namespace) -> None:
     """Search inside the files of a snapshot of the repository, content mode only.
 
@@ -24450,6 +25072,8 @@ def handle_remediate(args: argparse.Namespace) -> None:
     ensure_labels(repo, audit_id, noun=noun)
     # Read here only when a budget is to be planned, which needs it; otherwise
     # after the refusals, as before, so a refused request makes no listing.
+    # Per-branch fallback runs below after `write_generated_fixes` turns
+    # planned budgets into `manifest` findings.
     remediation_prs = list_remediation_prs(repo, audit_id) if generated else None
 
     # A declared budget the worker left `manual`: written by the planner
@@ -24568,7 +25192,11 @@ def handle_remediate(args: argparse.Namespace) -> None:
     if issue_number is None and on_forge:
         issue_number, _, _, _ = find_existing_issue(repo, audit_id)
 
-    listed = remediation_prs if remediation_prs is not None else list_remediation_prs(repo, audit_id)
+    listed = (
+        _fill_missing_remediation_prs(repo, audit_id, findings, remediation_prs)
+        if remediation_prs is not None
+        else list_remediation_prs(repo, audit_id, findings=findings)
+    )
     pr_by_finding, _ = reconcile_remediation_prs(audit_id, findings, listed)
     # Routed through the same gate as every other promotion, so an explicit
     # request cannot force-push over a pull request someone is reviewing.
@@ -25569,6 +26197,20 @@ def _plan_remediation_files(
         )
     finally:
         probe.close()
+    # Run the per-branch historical fallback after `write_generated_fixes` so
+    # generated PodDisruptionBudget findings (which start `manual` and turn
+    # `manifest` above) have their branches checked against older human-closed
+    # and merged pull requests too.
+    if listing_refusal is None:
+        try:
+            remediation_prs = _fill_missing_remediation_prs(repo, audit_id, findings, remediation_prs)
+        except GitHubLookupError as exc:
+            if not listing_may_refuse:
+                raise
+            listing_refusal = str(exc)
+            log(f"WARNING: {listing_refusal}; this run opens, syncs and closes no proposal.")
+            remediation_prs = []
+            sweep_on = False
     # After every pass that changes a remediation, so the notes describe the
     # remediation that is published, on both ledgers. A fix that `finish`
     # wrote, that the worker declined, or that an open pull request carries
@@ -26016,7 +26658,7 @@ def _finish_store_ledger(
     )
     if prs_opened:
         pr_by_finding, _ = reconcile_remediation_prs(
-            audit_id, findings, list_remediation_prs(repo, audit_id)
+            audit_id, findings, list_remediation_prs(repo, audit_id, findings=findings)
         )
     claimed, pr_urls = claimed_prs(pr_by_finding)
     prs_still_open = [
@@ -26935,6 +27577,8 @@ def _finish(args: argparse.Namespace, audit_id: str) -> dict | None:
     # Read before the checks below tie this run to its `start`: a later
     # `start` can rewrite the run record while this run publishes.
     run_started = run_started_iso(audit_id, datetime.now(timezone.utc))
+    if getattr(args, "assembled", False):
+        check_assembled(args.findings_file)
     data = load_findings(args.findings_file, audit_id, command="finish", expiry_day=run_start_day(audit_id))
     stale_since = findings_predate_run(args.findings_file, audit_id)
     if stale_since:
@@ -28684,7 +29328,7 @@ def _finish(args: argparse.Namespace, audit_id: str) -> dict | None:
     if prs_opened:
         # The ledger was written before those pull requests existed, so it does
         # not yet link them, and neither would the acknowledgement below.
-        refreshed = list_remediation_prs(repo, audit_id)
+        refreshed = list_remediation_prs(repo, audit_id, findings=findings)
         pr_by_finding, _ = reconcile_remediation_prs(
             audit_id, findings, refreshed
         )
@@ -29104,6 +29748,14 @@ def build_parser() -> argparse.ArgumentParser:
             "only a REASON carrying that pull request's URL is taken. Repeat for more than one."
         ),
     )
+    finish_parser.add_argument(
+        "--assembled",
+        action="store_true",
+        help=(
+            "The document was built by `assemble` and `fill` (#9572): refuse it if it changed "
+            "after they wrote it. For the fleet-audit profile's record path."
+        ),
+    )
     # One or the other, never both: a waiver says the collector produced no
     # manifest, and a manifest beside it would make that sentence false.
     collector = finish_parser.add_mutually_exclusive_group()
@@ -29194,6 +29846,51 @@ def build_parser() -> argparse.ArgumentParser:
     draft_parser.add_argument(
         "--overwrite", action="store_true", help="Replace a findings document that differs from a fresh draft."
     )
+
+    record_parser = subparsers.add_parser(
+        "record",
+        help="A cluster child's findings record (#9572): add one item, read as JSON on stdin, to the "
+        "working record --file, or print the record sealed with --seal as the task's result.",
+    )
+    record_parser.add_argument("--audit", required=True, help="Audit id.")
+    record_parser.add_argument("--file", required=True, help="The working record, created on the first item.")
+    record_item = record_parser.add_mutually_exclusive_group(required=True)
+    record_item.add_argument("--scope", action="store_true", help="One cluster's scope entry; a second for the same cluster adds checks.")
+    record_item.add_argument("--finding", action="store_true", help="One finding, after its cluster's scope entry.")
+    record_item.add_argument("--skipped", action="store_true", help='A cluster not inspected: {"cluster": ..., "reason": ...}.')
+    record_item.add_argument("--declared", action="store_true", help="One declared posture.")
+    record_item.add_argument("--resolved", action="store_true", help="One resolved_because entry.")
+    record_item.add_argument("--searched", action="store_true", help="One declared_intent_searched repository, as a JSON string.")
+    record_item.add_argument("--seal", action="store_true", help="Print the record as one sealed line, the task's result.")
+
+    assemble_parser = subparsers.add_parser(
+        "assemble",
+        help="The profile parent's findings document (#9572): merge the children's sealed records from "
+        "the files the worker saved their results to, or draft it from a collector manifest, and write "
+        "it with its digest beside it for `fill` and `finish --assembled`.",
+    )
+    assemble_parser.add_argument("--audit", required=True, help="Audit id.")
+    assemble_source = assemble_parser.add_mutually_exclusive_group(required=True)
+    assemble_source.add_argument("--record-file", action="append", metavar="PATH", help="A child's saved result (the delivery's `Saved verbatim to` path). Repeat per child.")
+    assemble_source.add_argument("--manifest-file", metavar="PATH", help="A collector manifest, drafted as `draft` does.")
+    assemble_parser.add_argument("--expect-cluster", action="append", metavar="NAME", help="A cluster a child was delegated, spelled exactly as its scope entry names it; one no usable record covers is listed as skipped. Repeat per cluster. Required with --record-file.")
+    assemble_parser.add_argument("--own-records", metavar="PATH", help="The parent's own working record (skipped, declared, resolved, searched), built with `record`.")
+    assemble_parser.add_argument("--out", default=None, help="Write here rather than to the run's findings path.")
+    assemble_parser.add_argument("--overwrite", action="store_true", help="Replace an assembled document whose recommendations `fill` already wrote.")
+
+    fill_parser = subparsers.add_parser(
+        "fill",
+        help="Write one finding's recommendation (and remediation, if given) into the assembled document (#9572).",
+    )
+    fill_parser.add_argument("--audit", required=True, help="Audit id.")
+    fill_parser.add_argument("--finding", required=True, help="The finding's id, as `assemble` listed it.")
+    fill_parser.add_argument("--action", required=True)
+    fill_parser.add_argument("--rationale", required=True)
+    fill_parser.add_argument("--risk", required=True)
+    fill_parser.add_argument("--remediation-kind", choices=REMEDIATION_KINDS, default=None)
+    fill_parser.add_argument("--remediation-path", default=None)
+    fill_parser.add_argument("--remediation-note", default=None)
+    fill_parser.add_argument("--findings-file", default=None, help="The assembled document, if not at the run's findings path.")
 
     list_parser = subparsers.add_parser(
         "list",
@@ -29309,6 +30006,12 @@ def main(argv: list[str] | None = None) -> int:
             handle_grep(args)
         elif args.subcommand == "draft":
             handle_draft(args)
+        elif args.subcommand == "record":
+            handle_record(args)
+        elif args.subcommand == "assemble":
+            handle_assemble(args)
+        elif args.subcommand == "fill":
+            handle_fill(args)
         elif args.subcommand == "precheck":
             handle_precheck(args)
         elif args.subcommand == "remediate":

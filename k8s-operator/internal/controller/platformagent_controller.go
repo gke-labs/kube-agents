@@ -369,6 +369,9 @@ const (
 	watcherTokenDroppedReason    = "WatcherTokenVolumeDropped" // #nosec G101 -- Condition reason, not a credential
 	caBundleDroppedReason        = "A2ACABundleEntryDropped"
 	gatewayVolumeDroppedReason   = "OperatorVolumeEntryDropped"
+	managedClaimDroppedReason    = "ManagedClaimEntryDropped"
+	storageDroppedReason         = "StorageEntryDropped"
+	pluginVolumeDroppedReason    = "PluginVolumeEntryDropped"
 	// hostPathDroppedEntryFormat renders one dropped entry as the author would
 	// find it in the spec: field, index, name, and the host path it asked for.
 	hostPathDroppedEntryFormat = "%s[%d] %q (hostPath %s)"
@@ -446,6 +449,46 @@ const (
 		"own containers, and by the declared bridge sidecar for the two the rendered bridge carries (" +
 		agentCredentialProxyTokenVolume + ", " + shellSandboxClientKeyVolume + "). A container that mounts any other " +
 		"operator volume by name gets the operator's volume. Remove the entries from the spec to clear this condition."
+	// managedClaimDroppedMessageFormat is the same condition's report of the
+	// volume sources the render leaves out for naming a claim the operator
+	// or the chart manages for another component, and the mounts of their
+	// volumes. The webhook refuses a new one and admits a stored one, so a
+	// CR reaches the drop when admission did not run or for an entry the
+	// stored object already had.
+	managedClaimDroppedEntryFormat   = "%s[%d] %q (claim %q)"
+	managedClaimDroppedMessageFormat = "Volume sources that name a claim the operator or the chart manages for another " +
+		"component are left out of the Pod template the operator renders, along with every volumeMount naming their " +
+		"volumes: %s. A PlatformAgent volume source may name the agent's own claims (<name>-data and system-metadata) " +
+		"and claims of its own, not those. Remove the entries from the spec to clear this condition."
+	// storageDroppedMessageFormat is the same condition's report of the
+	// storages StorageDropped leaves out (#9045), each with why. The webhook
+	// refuses them, so a CR reaches this only when admission did not run.
+	storageDroppedMessageFormat = "Storages whose volume or claim the API server would refuse are left out of the Pod " +
+		"template the operator renders, with their mount, and the mounts of an invalid name's volume on the spec's " +
+		"containers: %s. No claim is created for them; one an earlier operator created stays until the PlatformAgent is " +
+		"deleted. Each storage renders a volume named after it with \"" + storageVolumeNameSuffix + "\" appended, and a " +
+		"claim named after it. The volume name must not be one the operator renders into the agent Pod, and must be a " +
+		"valid volume name: lowercase letters, digits and '-', starting with a letter or digit, at most 63 characters, so " +
+		"a storage name of at most 59. The claim name must also end with a letter or digit. Rename or remove the storage " +
+		"to clear this condition."
+	// storageDroppedEntryFormat names one dropped storage, its volume name and
+	// why; storageClaimDroppedEntryFormat one dropped for its claim name.
+	storageDroppedEntryFormat      = "%s[%d] %q (volume %q %s)"
+	storageClaimDroppedEntryFormat = "%s[%d] %q (claim %q is not a valid claim name)"
+	storageCollidesWhy             = "is an operator volume"
+	storageInvalidWhy              = "is not a valid volume name"
+	// pluginVolumeDroppedMessageFormat is the same condition's report of the
+	// entries the render drops for an attached plugin's volume name (#9034).
+	// The webhook cannot refuse them: plugins attach through their own
+	// spec.agentRef, so the collision exists only once one is attached.
+	// A storage is named with the volume it renders, since that is the name
+	// that collides; its claim is still created.
+	pluginVolumeDroppedEntryFormat   = "%s[%d] %q (volume of AgentPlugin %q)"
+	pluginStorageDroppedEntryFormat  = "%s[%d] %q (volume %q of AgentPlugin %q)"
+	pluginVolumeDroppedMessageFormat = "Entries under the volume name of an attached AgentPlugin are left out of the " +
+		"Pod template the operator renders, along with every volumeMount naming them: %s. The plugin's volume " +
+		"keeps the name, and a second volume under it is refused by the API server. A storage keeps its claim. " +
+		"Rename the volumes or storages, and the mounts naming them, to clear this condition."
 	hostPathDroppedEntrySeparator = ", "
 	// hostPathDroppedEntryBudget bounds the joined entries, and
 	// hostPathDroppedOverflowFormat counts whatever did not fit. Volume names
@@ -543,6 +586,9 @@ const (
 	// ServiceAccount the operator creates for another workload. See
 	// ReservedServiceAccountOverride.
 	reasonReservedServiceAccount = "ReservedServiceAccountName"
+	// reasonRestrictedServiceAccount: spec.security.serviceAccountName is a
+	// name the broker may not run as. See RestrictedServiceAccountOverride.
+	reasonRestrictedServiceAccount = "RestrictedServiceAccountName"
 )
 
 var (
@@ -620,6 +666,13 @@ type PlatformAgentReconciler struct {
 	// goes once per request and kind of reason, not once per pass. Keyed by
 	// ObjectKey, value "<nonce>/<kind>".
 	busReshapeRefused sync.Map
+	// gatewayScaleHeld records, per CR, the gateway Deployment generation a
+	// switch to Recreate is waiting on and when the wait began
+	// (a2aGatewayScaleHold), so a kube-controller-manager that never
+	// observes the scale is logged once past a2aGatewayScaleSettleWarnAfter
+	// rather than looking like an operator hang. Keyed by ObjectKey. A
+	// restart starts the clock again.
+	gatewayScaleHeld sync.Map
 	// prunedBusMigrationStatus records, per CR, that a status write carrying
 	// status.busMigration came back without it: the served CRD predates the
 	// field. A run the API server drops is gone by the next pass, which would
@@ -765,6 +818,12 @@ type PlatformAgentReconciler struct {
 	// undersized and cleared when the CR is deleted.
 	dataVolumeUndersizedWarned sync.Map
 
+	// foreignFieldMemory holds, per CR, which foreign pod-template fields
+	// reportForeignTemplateFields has written an Event for while they stay.
+	// Keyed by the CR's ObjectKey, value *foreignFieldMemory; cleared when the
+	// CR is deleted.
+	foreignFieldMemory sync.Map
+
 	// gatewayLeaseSeen records each A2A gateway Lease this process has seen
 	// exist, and gatewayLeaseGoneAt when it first saw a seen one missing:
 	// a deletion's recreate is held back from then (ensureA2AGatewayLease).
@@ -773,6 +832,10 @@ type PlatformAgentReconciler struct {
 	gatewayLeaseGoneAt sync.Map
 	// gatewayLeaseHold overrides a2aGatewayLeaseRecreateHold; tests only.
 	gatewayLeaseHold time.Duration
+	// profileHoldNow is the clock the dispatch config's absent-namespace
+	// hold reads (profileNamespaceAbsentSinceAnnotation); nil is time.Now.
+	// Tests only.
+	profileHoldNow func() time.Time
 
 	// APIReader reads straight from the API server, bypassing the manager's cache.
 	// Collector discovery looks at Services in namespaces this operator otherwise never
@@ -844,6 +907,13 @@ type PlatformAgentReconciler struct {
 	// answers a fixed start, and for the version read
 	// (a2aBusRunningVersionOf), which busConfigLoadTime doesn't serve.
 	busVarz func(ctx context.Context, agent *agentv1alpha1.PlatformAgent, pod *corev1.Pod) (a2aBusVarz, error)
+	// proxyGeneration stands in for reading a proxy replica's loaded profile
+	// map generation from its metrics port (readProxyGeneration), in tests.
+	proxyGeneration proxyGenerationReader
+	// profileIdentitiesWrittenAt stands in for reading when the identities
+	// Secret was written (a2aBusConfigWrittenAt), in tests: the fake client
+	// keeps no managedFields.
+	profileIdentitiesWrittenAt func(live *corev1.Secret) (time.Time, bool)
 	// busConfigWrittenAt stands in for reading when the live bus config
 	// Secret was written (a2aBusConfigWrittenAt), in tests: the fake client
 	// keeps no managedFields.
@@ -1211,6 +1281,9 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// The pass's profile-namespace failures, for the ProfileNamespaceReady
 	// condition the status writers set (profile_namespace_condition.go).
 	ctx = withProfileNamespaceFailures(ctx)
+	// The pass's foreign pod-template fields, for the ForeignPodTemplateFields
+	// condition the status writers set (foreign_template_fields.go).
+	ctx = withForeignTemplateFields(ctx)
 	// A bus migration's Jobs and pods are not watched, so while one runs
 	// every return polls it (busMigrationRequeue), whichever branch it takes;
 	// a clean requeue and an error keep their own retry.
@@ -1295,6 +1368,14 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, nil
 	}
 
+	// 2a. The AgentSchedule creator policy's param in this namespace
+	// (schedule_runners.go), before any step that can fail or park the pass:
+	// a schedule reconcile reads it, and must not find a list that left out a
+	// gateway, or kept one whose agent is gone.
+	if err := r.reconcileScheduleRunners(ctx, instance.Namespace); err != nil {
+		return ctrl.Result{}, err
+	}
+
 	// 2c. Say on the status when the ClusterRole is behind this image, before
 	// any step that could fail on it: a reconcile that errors below never
 	// reaches updateStatusReady, and without this the only trace of the skew
@@ -1326,7 +1407,7 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// the dispatcher step's verdict (syncDispatcherJobMode). A pass that did
 	// not reach it leaves it as it was.
 	busCredsMapVersion := ""
-	var dispatcherJobMode, dispatcherCeiling, inferenceKeysServed *metav1.Condition
+	var dispatcherJobMode, dispatcherCeiling, inferenceKeysServed, proxyProfileMapLoaded *metav1.Condition
 	exitWrite := func(condition string, err error) {
 		if err == nil {
 			return
@@ -1352,6 +1433,7 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		exitWrite(runClaimsCondition, r.syncRunClaims(ctx, instance))
 		exitWrite(a2aConsoleCondition, r.clearRetiredA2AConsoleCondition(ctx, instance))
 		exitWrite(inferenceKeysServedCondition, r.syncInferenceKeysServed(ctx, instance, inferenceKeysServed))
+		exitWrite(proxyProfileMapLoadedCondition, r.syncProxyProfileMapLoaded(ctx, instance, proxyProfileMapLoaded))
 		// Last, so it outlives every status writer of its pass
 		// (TestDispatcherJobModeOutlivesTheStatusWritersOfItsPass).
 		exitWrite(dispatcherJobModeCondition, r.syncDispatcherJobMode(ctx, instance, dispatcherJobMode))
@@ -1362,11 +1444,16 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// Identity annotation. The webhook refuses it at admission, but the chart
 	// ships the webhook off and it fails open, so this is the check that holds.
 	// The same rescue as the volume refusal below: keep the guardrails, render
-	// no workload.
-	if msg := ReservedServiceAccountOverride(instance); msg != "" {
+	// no workload. A restricted name (RestrictedServiceAccountName) is refused
+	// the same way, under its own reason.
+	saReason, msg := reasonReservedServiceAccount, ReservedServiceAccountOverride(instance)
+	if msg == "" {
+		saReason, msg = reasonRestrictedServiceAccount, RestrictedServiceAccountOverride(instance)
+	}
+	if msg != "" {
 		log.Info(msg)
 		guardrailErr := r.reconcileAgentNetworkGuardrails(ctx, instance)
-		if statusErr := r.updateStatusDegraded(ctx, instance, reasonReservedServiceAccount, msg, brokerNotReconciled); statusErr != nil {
+		if statusErr := r.updateStatusDegraded(ctx, instance, saReason, msg, brokerNotReconciled); statusErr != nil {
 			return ctrl.Result{}, statusErr
 		}
 		if guardrailErr != nil {
@@ -1398,6 +1485,13 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	// The same list, for the status writers' report of the CR volumes the
+	// render drops under a plugin's volume name (#9034).
+	ctx = withAttachedPlugins(ctx, agentPlugins)
+	// And the image-volume answer, resolved once here for the render and the
+	// status writers both, so the writers report the staging-name drop the
+	// render made (#9120).
+	ctx = withImageVolumeSupport(ctx, r.imageVolumeSupported(instance))
 
 	// 5b. Which callers send their inference gateway key on this pass, read
 	// once, before the first render that depends on it (the managed config
@@ -1585,9 +1679,11 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// A failed write is a failed read: kube-proxy keeps the gate it runs
 	// with, and the broker step returns it.
 	if brokerProfiles.err == nil {
-		if err := r.ensureProfileIdentitiesSecret(ctx, renderAgent, brokerProfiles.config); err != nil {
+		rollout, err := r.ensureProfileIdentitiesSecret(ctx, renderAgent, brokerProfiles.config)
+		if err != nil {
 			brokerProfiles.err = err
 		}
+		brokerProfiles.config.Rollout = rollout
 	}
 	// kube-proxy's objects in the profile namespace reconcile with it, here,
 	// so every pass that reconciles kube-proxy keeps them in step: a pass
@@ -1643,8 +1739,23 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	// 11a. Whether every kube-proxy, broker and exec-tier replica holds the
+	// map this pass wrote (proxy_profile_confirm.go). When they all do, the
+	// map's profiles are recorded as confirmed, which releases a newly bound
+	// one to dispatch and its card below; ProxyProfileMapLoaded names a
+	// replica that holds it up, and is written on the way out.
+	// A failed read holds the new profiles one more recheck and nothing
+	// else: the rest of the pass goes on.
+	proxyProfileMap, err := r.reconcileProxyProfileMap(ctx, renderAgent, brokerProfiles, kubeProxyProfiles, time.Now())
+	if err != nil {
+		log.Info("the proxies' loaded profile map could not be read or recorded; newly bound profiles stay held",
+			"name", instance.Name, "namespace", instance.Namespace, "error", err.Error())
+		proxyProfileMap = proxyProfileMapPass{requeue: proxyProfileMapRecheck}
+	}
+	proxyProfileMapLoaded = proxyProfileMap.verdict
 	earlyRequeue := func(base time.Duration) time.Duration {
 		d := minPositive(base, handoffRequeue)
+		d = minPositive(d, proxyProfileMap.requeue)
 		d = minPositive(d, r.sizingStepBackRequeue(instance))
 		return minPositive(d, r.sizingAutoRequeue(instance))
 	}
@@ -2079,6 +2190,10 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	if a2aState.profileHoldRequeue > 0 {
 		requeueAfter = min(requeueAfter, a2aState.profileHoldRequeue)
 	}
+	// A proxy replica not yet on the map: its reload moves nothing watched.
+	if proxyProfileMap.requeue > 0 {
+		requeueAfter = min(requeueAfter, proxyProfileMap.requeue)
+	}
 	// A tier drain ending: its teardown is the pass after its end.
 	if a2aState.drainEndRequeue > 0 {
 		requeueAfter = min(requeueAfter, a2aState.drainEndRequeue)
@@ -2134,6 +2249,12 @@ func pluginStatusNeedsRecheck(plugins []*agentv1alpha1.AgentPlugin, agentReady b
 
 func (r *PlatformAgentReconciler) handleDeletion(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (ctrl.Result, error) {
 	if controllerutil.ContainsFinalizer(agent, platformAgentFinalizer) {
+		// Drop this agent's gateway from the namespace's ScheduleRunners
+		// first (its deletion timestamp leaves it out), so no run-now
+		// exemption outlives the agent; the last agent's pass deletes it.
+		if err := r.reconcileScheduleRunners(ctx, agent.Namespace); err != nil {
+			return ctrl.Result{}, err
+		}
 		// The self-check stops probing this agent's namespace and its profile
 		// namespace: once the agent is gone their RoleBindings may go too, and
 		// that must not stand as a denial on the agents that remain.
@@ -2281,6 +2402,7 @@ func (r *PlatformAgentReconciler) handleDeletion(ctx context.Context, agent *age
 		r.replicasLimitedLogged.Delete(client.ObjectKeyFromObject(agent))
 		r.forgetDataVolumeExpansion(agent)
 		r.forgetA2AGatewayLease(agent)
+		r.forgetForeignTemplateFields(agent)
 		controllerutil.RemoveFinalizer(agent, platformAgentFinalizer)
 		if err := r.Update(ctx, agent); err != nil {
 			return ctrl.Result{}, err
@@ -2295,9 +2417,19 @@ func (r *PlatformAgentReconciler) handleDeletion(ctx context.Context, agent *age
 // resource cannot reach the cluster unlabelled. Owner references are still set
 // by the caller: the cluster-scoped RBAC objects deliberately have none,
 // because a namespaced owner cannot own a cluster-scoped resource.
+//
+// A Deployment then has the pod-template fields another manager added
+// reported (reportForeignTemplateFields): the apply takes back what the
+// render sets but leaves what another manager added.
 func (r *PlatformAgentReconciler) applyManaged(ctx context.Context, agent *agentv1alpha1.PlatformAgent, obj client.Object) error {
 	withCommonLabels(obj, agent)
-	return r.Patch(ctx, obj, client.Apply, client.ForceOwnership, client.FieldOwner(fieldOwner))
+	if err := r.Patch(ctx, obj, client.Apply, client.ForceOwnership, client.FieldOwner(fieldOwner)); err != nil {
+		return err
+	}
+	if dep, ok := obj.(*appsv1.Deployment); ok {
+		r.reportForeignTemplateFields(ctx, agent, dep)
+	}
+	return nil
 }
 
 func (r *PlatformAgentReconciler) reconcileServiceAccount(ctx context.Context, agent *agentv1alpha1.PlatformAgent) error {
@@ -3403,7 +3535,10 @@ func (r *PlatformAgentReconciler) reconcileEventWatcherAlertExcludeConfigMap(ctx
 }
 
 func (r *PlatformAgentReconciler) reconcileWorkload(ctx context.Context, agent *agentv1alpha1.PlatformAgent, configHash, fluentBitHash, settingsHash, policyHash string, agentPlugins []*agentv1alpha1.AgentPlugin, otlpEndpoint string, otlpDisabled bool) error {
-	imageVolumeSupported := r.imageVolumeSupported(agent)
+	imageVolumeSupported, ok := imageVolumeSupportFrom(ctx)
+	if !ok {
+		imageVolumeSupported = r.imageVolumeSupported(agent)
+	}
 	r.updatePluginStatuses(ctx, agent, agentPlugins, imageVolumeSupported)
 
 	opts := renderOptions{imageVolumeSupported: imageVolumeSupported, otlpEndpoint: otlpEndpoint, otlpDisabled: otlpDisabled,
@@ -4406,7 +4541,7 @@ func (r *PlatformAgentReconciler) reconcileAgentNetworkGuardrails(ctx context.Co
 	// No server count is resolved here: this path does not reconcile the
 	// bus, so it must not write status.busReplicas or announce a
 	// conversion, and the bus fence does not depend on the count.
-	if _, _, err := r.reconcileA2ANetworkFences(ctx, guardrailAgent); err != nil {
+	if _, _, _, err := r.reconcileA2ANetworkFencesNow(ctx, guardrailAgent); err != nil {
 		var pnErr *profileNamespaceError
 		if goerrors.As(err, &pnErr) {
 			r.profileNamespaceFailure(ctx, guardrailAgent, "fence", pnErr.err)
@@ -5878,11 +6013,23 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	// CR says. workloadRollIncomplete rides in the same string, so the
 	// comparison covers it without a term of its own -- a roll finishing is
 	// one status write, not a write per pass (#1392).
-	hostPathDroppedMsg := hostPathDroppedMessage(agent, workloadRollIncomplete)
-	hostPathDroppedUnchanged := hostPathDroppedConditionCurrent(agent, hostPathDroppedMsg)
+	attachedPluginVols := attachedPluginVolumesFrom(ctx)
+	hostPathDroppedMsg := hostPathDroppedMessage(agent, workloadRollIncomplete, attachedPluginVols)
+	hostPathDroppedUnchanged := hostPathDroppedConditionCurrent(agent, hostPathDroppedMsg, attachedPluginVols)
+	// ContainersDropped, on the same terms: the CR containers the render left
+	// out under an operator container's name (#9120).
+	attachedStaging := attachedPluginStagingFrom(ctx)
+	containersDroppedMsg := containersDroppedMessage(agent, attachedStaging)
+	containersDroppedUnchanged := containersDroppedConditionCurrent(agent, containersDroppedMsg, attachedStaging)
 	// A full pass: no failure means a clean one, so the condition goes.
 	profileNamespaceMsg := profileNamespaceFailuresFrom(ctx).message()
 	profileNamespaceUnchanged := profileNamespaceConditionCurrent(agent, profileNamespaceMsg, true)
+	// Foreign pod-template fields, on the same terms: what this pass found,
+	// cleared by a full pass that found none. A Deployment the pass didn't
+	// apply is looked at again first, so its fields aren't cleared unseen.
+	r.recheckUnappliedForeignTemplateFields(ctx, agent)
+	foreignFieldsMsg := foreignTemplateFieldsFrom(ctx).message()
+	foreignFieldsUnchanged := foreignTemplateFieldsConditionCurrent(agent, foreignFieldsMsg, true)
 
 	// The replica cap, the same class: present while the spec asks for more
 	// gateway replicas than the render runs, absent otherwise, and compared on
@@ -6024,7 +6171,9 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 		noChatPlatformUnchanged &&
 		sandboxPinnedUnchanged &&
 		hostPathDroppedUnchanged &&
+		containersDroppedUnchanged &&
 		profileNamespaceUnchanged &&
+		foreignFieldsUnchanged &&
 		replicasLimitedUnchanged &&
 		execReadyUnchanged &&
 		a2aGatewayUnchanged &&
@@ -6111,8 +6260,10 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	setBusMigratingCondition(agent, now)
 	setNoChatPlatformCondition(agent, noChatPlatformMsgNow, now)
 	setShellSandboxImagePinnedCondition(agent, sandboxPinnedMsg, now)
-	setHostPathDroppedCondition(agent, hostPathDroppedMsg, now)
+	setHostPathDroppedCondition(agent, hostPathDroppedMsg, now, attachedPluginVols)
+	setContainersDroppedCondition(agent, containersDroppedMsg, now, attachedStaging)
 	setProfileNamespaceCondition(agent, profileNamespaceMsg, true, now)
+	setForeignTemplateFieldsCondition(agent, foreignFieldsMsg, true, now)
 	setReplicasLimitedCondition(agent, replicasLimitedMsg, now)
 	setCredentialProxyExecReadyCondition(agent, execReady, now)
 
@@ -6287,6 +6438,7 @@ func (r *PlatformAgentReconciler) forgetUsageStatus(agent *agentv1alpha1.Platfor
 	r.steppedBackAt.Delete(client.ObjectKeyFromObject(agent))
 	r.heldBusMigrationWarned.Delete(client.ObjectKeyFromObject(agent))
 	r.busReshapeRefused.Delete(client.ObjectKeyFromObject(agent))
+	r.gatewayScaleHeld.Delete(client.ObjectKeyFromObject(agent))
 	r.a2aKVCompactForeignLogged.Delete(client.ObjectKeyFromObject(agent))
 	r.a2aKVCompactFailureLogged.Range(func(uid, owner any) bool {
 		if owner == client.ObjectKeyFromObject(agent) {
@@ -6525,9 +6677,14 @@ func setHomeChannelUnsetCondition(agent *agentv1alpha1.PlatformAgent, msg string
 // entries the render strips: HostPathVolumeDropped whenever a hostPath volume
 // is among them, WatcherTokenVolumeDropped when a watcher-token volume or
 // mount is and no hostPath is, A2ACABundleEntryDropped when entries
-// shadowing the bus CA bundle are among them, and OperatorVolumeEntryDropped
-// when only the entries gatewayVolumeDroppedEntries names are.
-func volumesDroppedReason(agent *agentv1alpha1.PlatformAgent) string {
+// shadowing the bus CA bundle are among them, InferenceKeySourceDropped
+// when volumes sourcing an inference key Secret are and none of those is,
+// ManagedClaimEntryDropped
+// when entries naming a managed claim are and none of those is,
+// OperatorVolumeEntryDropped when the entries gatewayVolumeDroppedEntries
+// names are, StorageEntryDropped when storages are and none of those is,
+// and PluginVolumeEntryDropped when only plugin-volume entries are.
+func volumesDroppedReason(agent *agentv1alpha1.PlatformAgent, pv pluginVolumes) string {
 	if len(hostPathVolumes(agent)) > 0 {
 		return hostPathDroppedReason
 	}
@@ -6537,7 +6694,19 @@ func volumesDroppedReason(agent *agentv1alpha1.PlatformAgent) string {
 	if len(caBundleDroppedEntries(agent)) > 0 {
 		return caBundleDroppedReason
 	}
-	return gatewayVolumeDroppedReason
+	if len(inferenceKeySourceDroppedEntries(agent)) > 0 {
+		return inferenceKeySourceDroppedReason
+	}
+	if len(managedClaimDroppedEntries(agent)) > 0 {
+		return managedClaimDroppedReason
+	}
+	if len(gatewayVolumeDroppedEntries(agent)) > 0 {
+		return gatewayVolumeDroppedReason
+	}
+	if len(storageDroppedEntries(agent)) == 0 && len(pluginVolumeDroppedEntries(agent, pv)) > 0 {
+		return pluginVolumeDroppedReason
+	}
+	return storageDroppedReason
 }
 
 // hostPathDroppedConditionCurrent reports whether the VolumesDropped condition
@@ -6546,19 +6715,32 @@ func volumesDroppedReason(agent *agentv1alpha1.PlatformAgent) string {
 // passes that rendered, which are the only ones it may write the condition on
 // at all -- because a condition rewritten on every pass re-enqueues the CR
 // through the unfiltered watch (see updateStatusDegraded for what that costs).
-func hostPathDroppedConditionCurrent(agent *agentv1alpha1.PlatformAgent, msg string) bool {
+//
+// With pv unknown and a spec the plugin list could change the answer for
+// (pluginVolumeStatusUnknown), the condition as it stands is current: the
+// caller cannot say a plugin-volume drop went away.
+func hostPathDroppedConditionCurrent(agent *agentv1alpha1.PlatformAgent, msg string, pv pluginVolumes) bool {
+	if pluginVolumeStatusUnknown(agent, pv) {
+		return true
+	}
 	existing := meta.FindStatusCondition(agent.Status.Conditions, hostPathDroppedConditionType)
 	if msg == "" {
 		return existing == nil
 	}
 	return existing != nil && existing.Status == metav1.ConditionTrue &&
-		existing.Reason == volumesDroppedReason(agent) && existing.Message == msg
+		existing.Reason == volumesDroppedReason(agent, pv) && existing.Message == msg
 }
 
 // setHostPathDroppedCondition writes the VolumesDropped condition, or removes
 // it when msg is "" because the spec carries no dropped volumes or mounts any
 // more. The caller does the API write.
-func setHostPathDroppedCondition(agent *agentv1alpha1.PlatformAgent, msg string, now metav1.Time) {
+//
+// With pv unknown it leaves the condition alone, on the terms
+// hostPathDroppedConditionCurrent gives.
+func setHostPathDroppedCondition(agent *agentv1alpha1.PlatformAgent, msg string, now metav1.Time, pv pluginVolumes) {
+	if pluginVolumeStatusUnknown(agent, pv) {
+		return
+	}
 	if msg == "" {
 		meta.RemoveStatusCondition(&agent.Status.Conditions, hostPathDroppedConditionType)
 		return
@@ -6566,7 +6748,7 @@ func setHostPathDroppedCondition(agent *agentv1alpha1.PlatformAgent, msg string,
 	meta.SetStatusCondition(&agent.Status.Conditions, metav1.Condition{
 		Type:               hostPathDroppedConditionType,
 		Status:             metav1.ConditionTrue,
-		Reason:             volumesDroppedReason(agent),
+		Reason:             volumesDroppedReason(agent, pv),
 		Message:            msg,
 		ObservedGeneration: agent.Generation,
 		LastTransitionTime: now,
@@ -6679,7 +6861,7 @@ func (r *PlatformAgentReconciler) gatewayRollIncomplete(ctx context.Context, age
 // hostPathDroppedMessage is the VolumesDropped condition's message for the
 // hostPath entries the render left out of the Pod template, or "" when the
 // spec carries none and the condition is to be absent.
-func hostPathDroppedMessage(agent *agentv1alpha1.PlatformAgent, oldPods oldPodsPossible) string {
+func hostPathDroppedMessage(agent *agentv1alpha1.PlatformAgent, oldPods oldPodsPossible, pv pluginVolumes) string {
 	var parts []string
 	if dropped := hostPathVolumes(agent); len(dropped) > 0 {
 		entries := make([]string, 0, len(dropped))
@@ -6698,10 +6880,49 @@ func hostPathDroppedMessage(agent *agentv1alpha1.PlatformAgent, oldPods oldPodsP
 	if entries := caBundleDroppedEntries(agent); len(entries) > 0 {
 		parts = append(parts, fmt.Sprintf(caBundleDroppedMessageFormat, hostPathDroppedEntryList(entries)))
 	}
+	if entries := inferenceKeySourceDroppedEntries(agent); len(entries) > 0 {
+		parts = append(parts, fmt.Sprintf(inferenceKeySourceDroppedMessageFormat, hostPathDroppedEntryList(entries)))
+	}
 	if entries := gatewayVolumeDroppedEntries(agent); len(entries) > 0 {
 		parts = append(parts, fmt.Sprintf(gatewayVolumeDroppedMessageFormat, hostPathDroppedEntryList(entries)))
 	}
+	if entries := managedClaimDroppedEntries(agent); len(entries) > 0 {
+		parts = append(parts, fmt.Sprintf(managedClaimDroppedMessageFormat, hostPathDroppedEntryList(entries)))
+	}
+	if entries := storageDroppedEntries(agent); len(entries) > 0 {
+		parts = append(parts, fmt.Sprintf(storageDroppedMessageFormat, hostPathDroppedEntryList(entries)))
+	}
+	if entries := pluginVolumeDroppedEntries(agent, pv); len(entries) > 0 {
+		parts = append(parts, fmt.Sprintf(pluginVolumeDroppedMessageFormat, hostPathDroppedEntryList(entries)))
+	}
 	return strings.Join(parts, " ")
+}
+
+// storageDroppedEntries names, field and index, each storage StorageDropped
+// leaves out, with its volume or claim name and why, then each mount of an
+// invalid name's volume on the spec's containers. The same predicates as
+// renderedStorages and the render's mount strip, read back against the spec.
+func storageDroppedEntries(agent *agentv1alpha1.PlatformAgent) []string {
+	if agent.Spec.Deployment == nil {
+		return nil
+	}
+	var entries []string
+	for i, st := range agent.Spec.Deployment.Storages {
+		switch {
+		case StorageVolumeNameInvalid(st.Name):
+			entries = append(entries, fmt.Sprintf(storageDroppedEntryFormat, storagesField, i, st.Name, StorageVolumeName(st.Name), storageInvalidWhy))
+		case StorageClaimNameInvalid(st.Name):
+			entries = append(entries, fmt.Sprintf(storageClaimDroppedEntryFormat, storagesField, i, st.Name, st.Name))
+		case StorageVolumeNameCollides(agent, st.Name):
+			entries = append(entries, fmt.Sprintf(storageDroppedEntryFormat, storagesField, i, st.Name, StorageVolumeName(st.Name), storageCollidesWhy))
+		}
+	}
+	// A mount the managed-claim part already names is not named again.
+	mounts := storageDroppedVolumeNames(agent)
+	for name := range managedClaimVolumeNames(agent) {
+		delete(mounts, name)
+	}
+	return append(entries, volumeMountDroppedEntries(agent, mounts)...)
 }
 
 // caBundleDroppedEntries names, field and index, each user entry the render
@@ -7312,10 +7533,10 @@ func requestedRuntimeClasses(agent *agentv1alpha1.PlatformAgent) []string {
 type workloadRenderState int
 
 const (
-	// brokerNotReconciled is the four refusals above reconcileCredentialProxy,
+	// brokerNotReconciled is the refusals above reconcileCredentialProxy,
 	// which return with the broker and its exec tier untouched:
-	// ReservedServiceAccountName, ForbiddenVolumeMount,
-	// ShellSandboxCannotBeDisabled, RuntimeClassNotFound.
+	// ReservedServiceAccountName, RestrictedServiceAccountName, ForbiddenVolumeMount,
+	// ShellSandboxCannotBeDisabled, RuntimeClassNotFound, UniverseDomainMismatch.
 	brokerNotReconciled workloadRenderState = iota
 	// workloadNotRendered is the refusals between the broker's reconcile and
 	// the render, which return with the workload untouched:
@@ -7331,10 +7552,10 @@ const (
 // degradedStatusCurrent reports whether the given PlatformAgent's status matches
 // what updateStatusDegraded would write. The comparison is keyed on phase, the Ready
 // condition's status, reason, message, and observedGeneration, plus the rendered-gated
-// VolumesDropped and ReplicasLimited conditions, the DataVolumeNotExpanded condition,
+// VolumesDropped, ContainersDropped and ReplicasLimited conditions, the DataVolumeNotExpanded condition,
 // which is not gated, and the CredentialProxyExecReady condition, which execReady
 // leaves out (known false) on a pass that did not reconcile the broker.
-func degradedStatusCurrent(agent *agentv1alpha1.PlatformAgent, reason, message string, rendered workloadRenderState, hostPathDroppedMsg, replicasLimitedMsg, dataVolumeMsg string, dataVolumeKnown bool, execReady credentialProxyExecReadyRead) bool {
+func degradedStatusCurrent(agent *agentv1alpha1.PlatformAgent, reason, message string, rendered workloadRenderState, hostPathDroppedMsg string, pv pluginVolumes, containersDroppedMsg string, ps pluginStaging, replicasLimitedMsg, dataVolumeMsg string, dataVolumeKnown bool, execReady credentialProxyExecReadyRead) bool {
 	existing := meta.FindStatusCondition(agent.Status.Conditions, "Ready")
 	if existing == nil ||
 		agent.Status.Phase != "Degraded" ||
@@ -7356,7 +7577,8 @@ func degradedStatusCurrent(agent *agentv1alpha1.PlatformAgent, reason, message s
 	if rendered != workloadRendered {
 		return true
 	}
-	return hostPathDroppedConditionCurrent(agent, hostPathDroppedMsg) &&
+	return hostPathDroppedConditionCurrent(agent, hostPathDroppedMsg, pv) &&
+		containersDroppedConditionCurrent(agent, containersDroppedMsg, ps) &&
 		replicasLimitedConditionCurrent(agent, replicasLimitedMsg)
 }
 
@@ -7407,6 +7629,7 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	// same reason: a term no write can satisfy would make every requeue tick a
 	// status write (#1392).
 	hostPathDroppedMsg := ""
+	attachedPluginVols := attachedPluginVolumesFrom(ctx)
 	if rendered == workloadRendered {
 		// Qualified the same way updateStatusReady qualifies it. That function
 		// reads the roll off the gateway workload it fetches anyway; this one
@@ -7426,7 +7649,14 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 		if len(hostPathVolumes(agent)) > 0 {
 			oldPods = r.gatewayRollIncomplete(ctx, agent)
 		}
-		hostPathDroppedMsg = hostPathDroppedMessage(agent, oldPods)
+		hostPathDroppedMsg = hostPathDroppedMessage(agent, oldPods, attachedPluginVols)
+	}
+	// ContainersDropped rides along on the same terms as VolumesDropped: the
+	// drop happens at render (#9120).
+	containersDroppedMsg := ""
+	attachedStaging := attachedPluginStagingFrom(ctx)
+	if rendered == workloadRendered {
+		containersDroppedMsg = containersDroppedMessage(agent, attachedStaging)
 	}
 	// ReplicasLimited rides along on the same terms as VolumesDropped: the cap
 	// happens at render, so only a pass that rendered writes or clears it.
@@ -7436,7 +7666,7 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	}
 	// DataVolumeNotExpanded rides along on every park, rendered or not:
 	// reconcilePVC grows the agent's claim before every refusal but the
-	// reserved-ServiceAccount one, and on that one the record is the previous
+	// reserved- and restricted-ServiceAccount ones, and on those the record is the previous
 	// pass's, which still describes the claims. An unknown state (no claim
 	// read by this process yet) leaves the condition as it stands.
 	dataVolumeMsg, dataVolumeKnown := r.dataVolumeExpansionMessage(agent)
@@ -7453,16 +7683,25 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	// A park reached few of the profile-namespace sites, so it writes a
 	// failure it hit and never clears one.
 	profileNamespaceMsg := profileNamespaceFailuresFrom(ctx).message()
-	if degradedStatusCurrent(agent, reason, message, rendered, hostPathDroppedMsg, replicasLimitedMsg, dataVolumeMsg, dataVolumeKnown, execReady) &&
-		profileNamespaceConditionCurrent(agent, profileNamespaceMsg, false) {
+	// Foreign pod-template fields, on the same terms: a park writes what it
+	// found and never clears. A park stops partway, so every Deployment the
+	// pass didn't reach is looked at again first (from the API server, with
+	// its remembered scope): without that, a message holding only the early
+	// Deployments' findings would replace the condition and drop the rest.
+	r.recheckUnappliedForeignTemplateFields(ctx, agent)
+	foreignFieldsMsg := foreignTemplateFieldsFrom(ctx).message()
+	if degradedStatusCurrent(agent, reason, message, rendered, hostPathDroppedMsg, attachedPluginVols, containersDroppedMsg, attachedStaging, replicasLimitedMsg, dataVolumeMsg, dataVolumeKnown, execReady) &&
+		profileNamespaceConditionCurrent(agent, profileNamespaceMsg, false) &&
+		foreignTemplateFieldsConditionCurrent(agent, foreignFieldsMsg, false) {
 		return nil
 	}
 
 	// If the cached agent missed the status condition due to watch event lag,
 	// check the live object before attempting an Update that would conflict (409).
 	if r.liveAgentSatisfies(ctx, agent, func(live *agentv1alpha1.PlatformAgent) bool {
-		return degradedStatusCurrent(live, reason, message, rendered, hostPathDroppedMsg, replicasLimitedMsg, dataVolumeMsg, dataVolumeKnown, execReady) &&
-			profileNamespaceConditionCurrent(live, profileNamespaceMsg, false)
+		return degradedStatusCurrent(live, reason, message, rendered, hostPathDroppedMsg, attachedPluginVols, containersDroppedMsg, attachedStaging, replicasLimitedMsg, dataVolumeMsg, dataVolumeKnown, execReady) &&
+			profileNamespaceConditionCurrent(live, profileNamespaceMsg, false) &&
+			foreignTemplateFieldsConditionCurrent(live, foreignFieldsMsg, false)
 	}) {
 		return nil
 	}
@@ -7482,12 +7721,14 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	}
 	meta.SetStatusCondition(&agent.Status.Conditions, condition)
 	if rendered == workloadRendered {
-		setHostPathDroppedCondition(agent, hostPathDroppedMsg, now)
+		setHostPathDroppedCondition(agent, hostPathDroppedMsg, now, attachedPluginVols)
+		setContainersDroppedCondition(agent, containersDroppedMsg, now, attachedStaging)
 		setReplicasLimitedCondition(agent, replicasLimitedMsg, now)
 	}
 	setCredentialProxyExecReadyCondition(agent, execReady, now)
 	setDataVolumeExpansionCondition(agent, dataVolumeMsg, dataVolumeKnown, now)
 	setProfileNamespaceCondition(agent, profileNamespaceMsg, false, now)
+	setForeignTemplateFieldsCondition(agent, foreignFieldsMsg, false, now)
 	// Degraded is updateStatusReady's to rank, and a park returns before it
 	// runs; the poller-owned reasons (BusStreamsPresent / A2ABusStreamsMissing,
 	// SlackConnected / SlackConnectionFailed and A2ABusServersCurrent /
@@ -7513,6 +7754,14 @@ const conditionReasonIntegrationWarning = "IntegrationWarning"
 func (r *PlatformAgentReconciler) recordIntegrationWarnings(agent *agentv1alpha1.PlatformAgent) {
 	if agent.Spec.Integration == nil {
 		return
+	}
+	// An external MCP server item that the operator does not give to the
+	// broker: an item that the Go list does not know, or one whose
+	// credentialsRef names a Secret with a name form of the operator's
+	// credential Secrets or the Secret of a forge's credentialsRef, which only
+	// the webhook refuses at admission.
+	for _, warning := range agent.Spec.Integration.ExternalMCPServerWarnings() {
+		r.recordEvent(agent, corev1.EventTypeWarning, conditionReasonIntegrationWarning, warning)
 	}
 	resolved, err := agent.Spec.Integration.ResolveGit()
 	if err != nil {
@@ -7689,6 +7938,18 @@ func (r *PlatformAgentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			r.schedulesUnreadable = true
 			logf.Log.WithName("platformagent-controller").Info(
 				"The AgentSchedule CRD isn't installed; rendering no built-in schedules. Restart the operator after applying the chart's CRDs.")
+		}
+	}
+
+	// A namespace's ScheduleRunners list (schedule_runners.go) is put back
+	// by its agents' next pass: an edit or a deletion requeues every agent
+	// that owns it. Registered only when the CRD is served and the role reads
+	// it, like the AgentSchedule watch above.
+	runnersGVK := agentv1alpha1.GroupVersion.WithKind("ScheduleRunners")
+	if mgr != nil && mgr.GetRESTMapper() != nil && len(ScheduleRunnersReadDenied(r.RBAC)) == 0 {
+		if _, err := mgr.GetRESTMapper().RESTMapping(runnersGVK.GroupKind(), runnersGVK.Version); err == nil {
+			bld = bld.Watches(&agentv1alpha1.ScheduleRunners{},
+				handler.EnqueueRequestForOwner(mgr.GetScheme(), mgr.GetRESTMapper(), &agentv1alpha1.PlatformAgent{}))
 		}
 	}
 
@@ -8254,10 +8515,21 @@ func (r *PlatformAgentReconciler) detectPluginFailures(ctx context.Context, agen
 		if !pod.DeletionTimestamp.IsZero() {
 			continue
 		}
-		// 1. Check init container statuses for staging failures or image pull issues
+		// 1. Check init container statuses for staging failures or image pull
+		// issues: only those of the staging containers the operator rendered
+		// in this pod. A CR init container under a staging name is not the
+		// plugin's, and its failure is not the plugin's either (#9120).
+		staging := map[string]bool{}
+		for _, c := range pod.Spec.InitContainers {
+			for _, plugin := range plugins {
+				if isOperatorStagingContainer(c, plugin) {
+					staging[c.Name] = true
+				}
+			}
+		}
 		for _, cs := range pod.Status.InitContainerStatuses {
 			for _, plugin := range plugins {
-				if cs.Name != buildPluginStagingContainerName(plugin.Name) {
+				if cs.Name != buildPluginStagingContainerName(plugin.Name) || !staging[cs.Name] {
 					continue
 				}
 				if w := cs.State.Waiting; w != nil {

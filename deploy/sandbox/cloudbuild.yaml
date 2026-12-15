@@ -2,9 +2,13 @@
 #
 # Separate from deploy/docker/cloudbuild.yaml rather than a substitution on it:
 # that file hard-codes `--target $_TARGET` and passes HERMES_AGENT_TAG, and the
-# sandbox is a single-stage build from a different Dockerfile that declares
+# sandbox is built to the last stage of a different Dockerfile that declares
 # neither. Threading both through as optional substitutions would mean an empty
 # `--target ""`, which docker build rejects outright.
+#
+# DOCKER_BUILDKIT=1 is required, not a preference: the Dockerfile's yq-builder
+# stage is `FROM --platform=$BUILDPLATFORM`, which the legacy builder cannot
+# resolve.
 steps:
   - name: "gcr.io/cloud-builders/docker"
     entrypoint: "bash"

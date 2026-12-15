@@ -68,8 +68,8 @@ func TestCredentialProxyProfileEnvIsRendered(t *testing.T) {
 		t.Errorf("A2A_TASK_SIGNING_PUBLIC_KEYS = %q, want the task-signing public key", got)
 	}
 	// The map is in the Secret the broker mounts, at the path the variable
-	// names; the variable beside it is the map's hash, which rolls the broker
-	// on a binding.
+	// names. The map's hash is rendered only for a broker in rollout
+	// fallback, where it rolls the broker on a binding.
 	if _, ok := brokerEnvValue(env, credentialProxyProfileIdentitiesEnvVar); ok {
 		t.Errorf("%s is rendered: the map is the Secret's", credentialProxyProfileIdentitiesEnvVar)
 	}
@@ -77,8 +77,19 @@ func TestCredentialProxyProfileEnvIsRendered(t *testing.T) {
 		t.Errorf("%s = %q, want %q", credentialProxyProfileIdentitiesFileEnvVar, got, profileIdentitiesFilePath())
 	}
 	raw := profileBrokerConfig().identitiesJSON()
-	if got, _ := brokerEnvValue(env, credentialProxyProfileIdentitiesSHA256EnvVar); got != profileIdentitiesSHA256(profileBrokerConfig()) || len(got) != 64 {
-		t.Errorf("%s = %q, want the map's hex SHA-256", credentialProxyProfileIdentitiesSHA256EnvVar, got)
+	if got, ok := brokerEnvValue(env, credentialProxyProfileIdentitiesSHA256EnvVar); ok {
+		t.Errorf("%s = %q on a broker the operator confirms from its replicas; a binding would roll it", credentialProxyProfileIdentitiesSHA256EnvVar, got)
+	}
+	pinned := profileBrokerConfig()
+	pinned.Rollout = map[string]bool{proxyNameCredentialProxy: true}
+	pinnedEnv := buildCredentialProxyEnvForPlugins(agent, nil, allBrokerCallersOwned, pinned)
+	if got, _ := brokerEnvValue(pinnedEnv, credentialProxyProfileIdentitiesSHA256EnvVar); got != profileIdentitiesSHA256(pinned) || len(got) != 64 {
+		t.Errorf("in rollout fallback, %s = %q, want the map's hex SHA-256", credentialProxyProfileIdentitiesSHA256EnvVar, got)
+	}
+	kubeProxyOnly := profileBrokerConfig()
+	kubeProxyOnly.Rollout = map[string]bool{proxyNameKubeProxy: true}
+	if got, ok := brokerEnvValue(buildCredentialProxyEnvForPlugins(agent, nil, allBrokerCallersOwned, kubeProxyOnly), credentialProxyProfileIdentitiesSHA256EnvVar); ok {
+		t.Errorf("with only kube-proxy in rollout fallback, the broker renders %s = %q", credentialProxyProfileIdentitiesSHA256EnvVar, got)
 	}
 	var identities map[string]map[string]string
 	if err := json.Unmarshal([]byte(raw), &identities); err != nil {

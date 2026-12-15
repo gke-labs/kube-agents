@@ -22,16 +22,21 @@ The tier is the largest row any metric lands in. The thresholds are modeled: the
 column is where the measured fleet sat, and the `medium` band is where the defaults start to
 need the raises below.
 
-| Metric                                                              | `small` (chart default) | `medium`         | `fleet`                     |
-| ------------------------------------------------------------------- | ----------------------- | ---------------- | --------------------------- |
-| Registered clusters                                                 | under 10                | 10 to 24         | 25 or more (to 2,500)       |
-| Fleet nodes                                                         | under 1,000             | 1,000 to 14,999  | 15,000 or more (to 250,000) |
-| Fleet controllers (Deployments, StatefulSets, DaemonSets, CronJobs) | under 500               | 500 to 2,999     | 3,000 or more               |
-| Fleet pods                                                          | under 5,000             | 5,000 to 29,999  | 30,000 or more              |
-| Pods in the largest single cluster                                  | under 2,500             | 2,500 to 7,499   | 7,500 or more               |
-| Objects in the host cluster                                         | under 15,000            | 15,000 to 49,999 | 50,000 or more              |
+| Metric                                                              | `small` (chart default) | `medium`         | `fleet`        |
+| ------------------------------------------------------------------- | ----------------------- | ---------------- | -------------- |
+| Registered clusters                                                 | under 10                | 10 to 24         | 25 or more     |
+| Fleet nodes                                                         | under 1,000             | 1,000 to 14,999  | 15,000 or more |
+| Fleet controllers (Deployments, StatefulSets, DaemonSets, CronJobs) | under 500               | 500 to 2,999     | 3,000 or more  |
+| Fleet pods                                                          | under 5,000             | 5,000 to 29,999  | 30,000 or more |
+| Pods in the largest single cluster                                  | under 2,500             | 2,500 to 7,499   | 7,500 or more  |
+| Objects in the host cluster                                         | under 15,000            | 15,000 to 49,999 | 50,000 or more |
 
 (`charts/kube-agents/values.yaml` defaults an omitted `sizingProfile` to `small`; `install.sh` and `upgrade.sh` default `PLATFORM_AGENT_SIZING_PROFILE`, and Terraform defaults `platform_agent_sizing_profile`, to `auto`, which begins at `small` below 10 clusters and steps up automatically at the 10- and 25-cluster thresholds above.)
+
+The `fleet` column has no upper bound, and the page's figures are not sized for every fleet in
+it. The measured fleet had 29 clusters. [A fleet of 60 clusters](#a-fleet-of-60-clusters) works
+a shape with more clusters through the page; that the shape fits is modeled, not measured. Past
+the measured fleet on any row, measure on your own install before you rely on a figure here.
 
 The host-cluster row is the one that sizes the operator. The manager caches every Deployment,
 StatefulSet, Service, ConfigMap, ServiceAccount, PersistentVolumeClaim, NetworkPolicy,
@@ -156,6 +161,33 @@ Two more stacks add to the total:
   consumer count, and past that it nears its 192 MiB limit. The same ceiling holds on an
   Autopilot cluster without Pod bursting, where the limits become the 50m and 96 MiB requests:
   there, CPU runs out first, and past about 2,500 consumers a scrape outlasts the interval.
+
+## A fleet of 60 clusters
+
+A fleet of 60 clusters, 3,000 nodes, 3,900 controllers and 30,000 pods is on the `fleet` tier.
+The cluster, controller and pod counts each land in that column, the pod count on its lower
+edge. The node count alone is `medium`, and at about 500 pods a cluster the largest-cluster row
+is `small`.
+
+Under `sizingProfile: auto`, the installer's default, the operator moves to its own `fleet`
+row at 25 clusters. The [`sizingProfile` table](/kube-agents/operator/platformagent-crd/#specdeployment)
+has that row. It is not the example values file's column in
+[the pod table](#what-each-pod-needs): the credential proxy is the same, the sidecar's memory
+limit is 8 GiB and the shell's is 4 GiB.
+
+The row raises memory limits on the sidecar and the shell and leaves their requests alone. On
+GKE Autopilot without Pod bursting, where a limit follows its request, the sidecar therefore
+keeps its 384 MiB request and the shell its 512 MiB request at this fleet size. Set
+`requests.memory` on
+[`agentAPIAuth.resources`](/kube-agents/operator/platformagent-crd/#specdeployment) and
+[`shellSandbox.resources`](/kube-agents/operator/platformagent-crd/#shellsandbox) there; each
+key merges over the row. The example file's `agentAPIAuth` block does that with a 2 GiB
+request, and its 4 GiB limit replaces the row's 8 GiB. On Standard, or with bursting, the row
+needs no override.
+
+The data volume needs no raise: [the formula](#the-data-volume) gives 32Gi for 60 profiles,
+under the 50Gi default. The host cluster is either option below, sized for the proxy's 4 vCPU
+request.
 
 ## The host cluster
 

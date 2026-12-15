@@ -38,7 +38,8 @@ A `--help` query reads nothing and passes.
 
 Every caller's `logging read`, and every Logging read through the broker's
 relay, also gets COMPUTE_AUDIT_CLAUSE: Compute Engine audit entries come back
-only for KEPT_COMPUTE_METHODS, whose requests carry no metadata
+only for KEPT_COMPUTE_METHODS, and GKE audit entries only for
+KEPT_CONTAINER_METHODS, whose requests carry no metadata
 (without_compute_audit_entries, filter_without_compute_audit_entries,
 with_compute_audit_clause). A filter the clause can't go on safely is refused
 with RULE_METADATA_LOG_READ. Every other command is unchanged.
@@ -59,13 +60,23 @@ RULE_METADATA_FORMAT = "gcp.instance-metadata-format"
 INSTANCE_DESCRIBE = ("compute", "instances", "describe")
 INSTANCE_LIST = ("compute", "instances", "list")
 PROJECT_INFO_DESCRIBE = ("compute", "project-info", "describe")
-# A managed instance group's allInstancesConfig.properties.metadata.
+# A managed instance group's allInstancesConfig.properties.metadata, and
+# per-instance preservedStateFromConfig/preservedStateFromPolicy metadata.
 MIG_DESCRIBE = ("compute", "instance-groups", "managed", "describe")
 MIG_LIST = ("compute", "instance-groups", "managed", "list")
+MIG_LIST_INSTANCES = ("compute", "instance-groups", "managed", "list-instances")
 # An instance template's properties.metadata: the networking audit's §2.9
 # names this read for a dead cluster's node tag.
 TEMPLATE_LIST = ("compute", "instance-templates", "list")
-METADATA_READS = (INSTANCE_DESCRIBE, INSTANCE_LIST, PROJECT_INFO_DESCRIBE, MIG_DESCRIBE, MIG_LIST, TEMPLATE_LIST)
+METADATA_READS = (
+    INSTANCE_DESCRIBE,
+    INSTANCE_LIST,
+    PROJECT_INFO_DESCRIBE,
+    MIG_DESCRIBE,
+    MIG_LIST,
+    MIG_LIST_INSTANCES,
+    TEMPLATE_LIST,
+)
 
 FORMAT_FLAG = "--format"
 FLATTEN_FLAG = "--flatten"
@@ -83,13 +94,16 @@ FORCED_FIELDS = (
     "name", "id", "kind", "zone", "status", "statusMessage", "machineType", "labels",
     "networkInterfaces", "creationTimestamp", "lastStartTimestamp", "lastStopTimestamp",
     "selfLink", "description", "tags", "disks", "serviceAccounts", "scheduling", "cpuPlatform",
-    "minCpuPlatform", "deletionProtection", "guestAccelerators", "hostname", "metadata.items[].key",
+    "minCpuPlatform", "deletionProtection", "guestAccelerators", "hostname",
+    "reservationAffinity", "resourceStatus", "metadata.items[].key",
     # Project.
     "quotas", "defaultServiceAccount", "defaultNetworkTier", "xpnProjectStatus",
     "commonInstanceMetadata.items[].key",
     # Managed instance group (not allInstancesConfig, which holds metadata).
     "region", "baseInstanceName", "instanceTemplate", "instanceGroup", "targetSize",
     "currentActions", "versions", "autoscaler", "updatePolicy", "namedPorts",
+    # Managed instance (not preservedStateFromConfig/Policy, which hold metadata).
+    "instance", "instanceStatus", "currentAction", "instanceHealth", "version", "lastAttempt",
     # Instance template (not properties.metadata values).
     "properties.machineType", "properties.tags", "properties.metadata.items[].key",
 )
@@ -348,13 +362,22 @@ def redact_stderr(argv: list[str], stderr: str) -> tuple[str, int]:
     command or an empty stderr."""
     if not stderr or output_format(argv) is None:
         return stderr, 0
+    if kept_stderr(stderr):
+        return stderr, 0
+    return WITHHELD_STDERR, 1
+
+
+def kept_stderr(stderr: str) -> bool:
+    """Whether stderr is gcloud's own error lines: STDERR_ERROR_HEAD or
+    STDERR_PARTIAL_HEAD first, then error heads, empty lines or STDERR_DETAIL
+    lines, the whole under STDERR_KEPT_MAX."""
     head, *rest = stderr.split("\n")
     kept_head = STDERR_ERROR_HEAD.fullmatch(head) or STDERR_PARTIAL_HEAD.fullmatch(head)
     if len(stderr) <= STDERR_KEPT_MAX and kept_head and all(
         not line or STDERR_ERROR_HEAD.fullmatch(line) or STDERR_DETAIL.fullmatch(line) for line in rest
     ):
-        return stderr, 0
-    return WITHHELD_STDERR, 1
+        return True
+    return False
 
 
 def redact_output(argv: list[str], stdout: str, cut: bool) -> tuple[str, int]:
@@ -383,7 +406,11 @@ def redact_output(argv: list[str], stdout: str, cut: bool) -> tuple[str, int]:
 # are untouched. Each method's request, from the Compute Engine REST reference
 # (v1): instances.start, .stop, .reset and .delete say "The request body must
 # be empty"; instances.setLabels takes only labels and labelFingerprint, and
-# instances.setTags only items and fingerprint. Matched on the
+# instances.setTags only items and fingerprint; instances.hostError,
+# .preempted, .automaticRestart, .guestTerminate and
+# .terminateOnHostMaintenance are GCE system events with no caller request;
+# and instances.reportHostAsFaulty takes only disruptionSchedule and
+# faultReasons (no metadata). Matched on the
 # method's last two segments ([.] rather than an escape, which the filter
 # string would also read). An empty list leaves out every compute entry.
 RULE_METADATA_LOG_READ = "gcp.instance-metadata-log-read"
@@ -394,6 +421,12 @@ KEPT_COMPUTE_METHODS = (
     "instances.delete",
     "instances.setLabels",
     "instances.setTags",
+    "instances.hostError",
+    "instances.preempted",
+    "instances.automaticRestart",
+    "instances.guestTerminate",
+    "instances.terminateOnHostMaintenance",
+    "instances.reportHostAsFaulty",
 )
 COMPUTE_SERVICE_TERM = 'protoPayload.serviceName="compute.googleapis.com"'
 
@@ -406,14 +439,47 @@ def _compute_audit_clause(kept: tuple[str, ...]) -> str:
     return f'NOT ({COMPUTE_SERVICE_TERM} AND NOT protoPayload.methodName=~"[.]({methods})$")'
 
 
-COMPUTE_AUDIT_CLAUSE = _compute_audit_clause(KEPT_COMPUTE_METHODS)
+# GKE's audit entries (protoPayload.serviceName "container.googleapis.com")
+# carry a cluster's or a node pool's create or update request, whose node
+# config holds the node metadata container_metadata takes out of reads. They
+# are left out the same way, but for KEPT_CONTAINER_METHODS. From the GKE REST
+# reference (v1): clusters.delete, nodePools.delete and
+# nodePools.completeUpgrade say "The request body must be empty";
+# nodePools.setSize takes only nodeCount, and nodePools.rollback only
+# respectPdb, beside the deprecated project, zone, cluster and pool names.
+# The audit log names them by their RPC (`google.container.v1.ClusterManager.
+# DeleteCluster`), matched on the last segment. Kubernetes API audit entries
+# (serviceName "k8s.io") and GKE's own non-audit logs are untouched.
+KEPT_CONTAINER_METHODS = (
+    "DeleteCluster",
+    "DeleteNodePool",
+    "CompleteNodePoolUpgrade",
+    "SetNodePoolSize",
+    "RollbackNodePoolUpgrade",
+)
+CONTAINER_SERVICE_TERM = 'protoPayload.serviceName="container.googleapis.com"'
+
+
+def _container_audit_clause(kept: tuple[str, ...]) -> str:
+    """The clause that leaves out every GKE audit entry whose method isn't kept."""
+    if not kept:
+        return f"NOT {CONTAINER_SERVICE_TERM}"
+    methods = "|".join(kept)
+    return f'NOT ({CONTAINER_SERVICE_TERM} AND NOT protoPayload.methodName=~"[.]({methods})$")'
+
+
+# Both services' clauses, ANDed: what every logging read gets. The name is
+# the one #8496 gave it, kept for its callers; it covers GKE too.
+COMPUTE_AUDIT_CLAUSE = (
+    f"{_compute_audit_clause(KEPT_COMPUTE_METHODS)} AND {_container_audit_clause(KEPT_CONTAINER_METHODS)}"
+)
 UNREADABLE_LOG_COMMAND = (
-    "a logging read leaves out Compute Engine audit entries other than"
+    "a logging read leaves out Compute Engine and GKE audit entries other than"
     " a short list of methods whose request carries no metadata, and the broker can't read this command's flags to"
     " add that clause"
 )
 UNREADABLE_LOG_FILTER = (
-    "a logging read leaves out Compute Engine audit entries other than"
+    "a logging read leaves out Compute Engine and GKE audit entries other than"
     " a short list of methods whose request carries no metadata, and the broker can't add that clause to this filter"
     " safely (an open string, a single quote, a -- comment, unbalanced parentheses or a second filter);"
     " fix the filter"

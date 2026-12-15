@@ -378,8 +378,10 @@ class DailyTotalTest(unittest.TestCase):
             (Response(HTTPStatus.FORBIDDEN, {"error": {}}), billing_export.JobListDenied),
             (Response(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": {}}), billing_export.UpstreamFailure),
             (Response(HTTPStatus.OK, None), billing_export.UpstreamFailure),
+            # A location the list could not reach: the jobs it holds are not counted.
+            (Response(HTTPStatus.OK, {"jobs": [], "unreachable": ["us-east1"]}), billing_export.JobListIncomplete),
         ):
-            with self.subTest(status=answer.status):
+            with self.subTest(status=answer.status, body=answer.body):
                 self.bigquery.listed = answer
                 with self.assertRaises(failure):
                     self.total.read(self.setting, self.bigquery, NOW, 5.0)
@@ -506,6 +508,19 @@ class RunQueryTest(unittest.TestCase):
         self.assertEqual(billing_export.CODE_PERMISSION, outcome.code)
         self.assertIn(billing_export.ROLE_JOBS, outcome.payload["message"])
         self.assertEqual(["list"], self.bigquery.kinds())
+
+    def test_a_job_list_that_skipped_a_location_refuses_before_the_dry_run(self):
+        self.bigquery.listed = Response(HTTPStatus.OK, {"jobs": [], "unreachable": ["us-east1"]})
+        outcome = self.run_query()
+        self.assertEqual(HTTPStatus.BAD_GATEWAY, outcome.status)
+        self.assertEqual(billing_export.CODE_UPSTREAM, outcome.code)
+        self.assertEqual(billing_export.MESSAGE_JOB_LIST_INCOMPLETE, outcome.payload["message"])
+        self.assertIn("job list skipped a location", outcome.steps)
+        self.assertEqual(["list"], self.bigquery.kinds())
+
+    def test_a_job_list_with_an_empty_unreachable_list_counts_as_read(self):
+        self.bigquery.listed = Response(HTTPStatus.OK, {"jobs": [], "unreachable": []})
+        self.assertEqual(HTTPStatus.OK, self.run_query().status)
 
     def test_a_wait_that_gets_no_answer_asks_bigquery_to_stop_the_job(self):
         self.bigquery.fail["page"] = billing_export.UpstreamFailure("no answer")

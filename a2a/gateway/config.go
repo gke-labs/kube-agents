@@ -221,7 +221,10 @@ const (
 	// envTriggerEventKinds lists the event triggers the trigger ingress
 	// admits (Config.TriggerEventKinds).
 	envTriggerEventKinds = "A2A_TRIGGER_EVENT_KINDS"
-	imagePullRefSep      = ","
+	// envTriggerThreadSources lists the trigger sources a delivery.mode
+	// thread is taken from (Config.TriggerThreadSources).
+	envTriggerThreadSources = "A2A_TRIGGER_THREAD_SOURCES"
+	imagePullRefSep         = ","
 )
 
 // defaultInjectPrincipalMapPath is where the operator mounts the inject
@@ -350,6 +353,12 @@ type Config struct {
 	// GchatTokenPath is the projected ServiceAccount token (a2a-chat audience)
 	// the adapter authenticates to the relay with.
 	GchatTokenPath string
+	// TriggerThreadSources are the trigger sources whose submissions may
+	// name a thread delivery (lib.ScheduleDeliveryThread): the result posts
+	// into an existing thread the gateway opened (notify_threads.go).
+	// A2A_TRIGGER_THREAD_SOURCES, comma-separated; empty, the default,
+	// refuses the mode from every source.
+	TriggerThreadSources []string
 	// GchatAllowedUsers is the ingress allowlist for the gchat backend —
 	// the same gate the legacy path enforces as GOOGLE_CHAT_ALLOWED_USERS.
 	// gchat has no mapping table (the Google-asserted email IS the
@@ -521,6 +530,22 @@ type Config struct {
 	// the doors it is not a backend in the one-real-backend sense: it
 	// consumes nothing and competes for nothing.
 	ConsoleDoor bool
+
+	// ConsoleRead (A2A_CONSOLE_READ=true) serves the console read route
+	// (#9208): the web console server's asks for one person's
+	// conversations, a conversation and its transcript. It needs
+	// ConsoleIdentity; without it every ask is refused.
+	ConsoleRead bool
+
+	// ConsoleIdentity (A2A_CONSOLE_IDENTITY_TOKEN, the identityToken setting
+	// less its header, as JSON, plus maxLifetimeSeconds) is how the gateway
+	// checks the ingress login token the web console forwards on a read ask
+	// and a console turn. Nil checks none: reads are refused and console
+	// turns stay the shared principal's.
+	ConsoleIdentity *ConsoleIdentityConfig
+	// ConsoleIdentityErr is why A2A_CONSOLE_IDENTITY_TOKEN was refused, when
+	// it was: the gateway then checks no console login.
+	ConsoleIdentityErr error
 
 	// A2ADoorToken is the bearer token the door requires on every RPC
 	// request (A2A_DOOR_TOKEN); the agent card is the one unauthenticated
@@ -1018,6 +1043,12 @@ type Config struct {
 	// reaches. Empty leaves such a target unconfirmed.
 	ResolvedScopeConfigMap string
 
+	// ProjectPlannerProfile is the profile the project memory recall serves
+	// (A2A_PROJECT_PLANNER_PROFILE, stripped): a task the gateway submits to
+	// exactly this profile gets the project records its question recalls.
+	// Empty serves none.
+	ProjectPlannerProfile string
+
 	// ScheduleCheck arms the schedule check (A2A_SCHEDULE_CHECK, which the
 	// operator sets with the Role's AgentSchedules read): the trigger
 	// ingress holds each schedule submission to the AgentSchedule it names,
@@ -1208,6 +1239,7 @@ func FromEnv() (*Config, error) {
 		ResolvedScopeConfigMap: os.Getenv("A2A_RESOLVED_SCOPE_CONFIGMAP"),
 		ScheduleCheck:          strings.EqualFold(strings.TrimSpace(os.Getenv("A2A_SCHEDULE_CHECK")), "true"),
 	}
+	cfg.ProjectPlannerProfile = strings.TrimSpace(os.Getenv("A2A_PROJECT_PLANNER_PROFILE"))
 	cfg.GchatRelayURL = os.Getenv("A2A_GCHAT_RELAY_URL")
 	cfg.GchatTokenPath = envOr("A2A_GCHAT_TOKEN_PATH", defaultGchatTokenPath)
 	for _, u := range strings.Split(os.Getenv("A2A_GCHAT_ALLOWED_USERS"), ",") {
@@ -1216,6 +1248,11 @@ func FromEnv() (*Config, error) {
 		}
 	}
 	cfg.GchatAllowAllUsers = os.Getenv("A2A_GCHAT_ALLOW_ALL_USERS") == "true"
+	for _, src := range strings.Split(os.Getenv(envTriggerThreadSources), ",") {
+		if src = strings.TrimSpace(src); src != "" {
+			cfg.TriggerThreadSources = append(cfg.TriggerThreadSources, src)
+		}
+	}
 	for _, kind := range strings.Split(os.Getenv(envTriggerEventKinds), ",") {
 		if kind = strings.TrimSpace(kind); kind != "" {
 			cfg.TriggerEventKinds = append(cfg.TriggerEventKinds, kind)
@@ -1304,6 +1341,13 @@ func FromEnv() (*Config, error) {
 	}
 	cfg.A2ADoorListen = strings.TrimSpace(os.Getenv("A2A_DOOR_LISTEN"))
 	cfg.ConsoleDoor = os.Getenv("A2A_CONSOLE_DOOR") == "true"
+	cfg.ConsoleRead = os.Getenv("A2A_CONSOLE_READ") == "true"
+	if raw := strings.TrimSpace(os.Getenv("A2A_CONSOLE_IDENTITY_TOKEN")); raw != "" {
+		// A setting the gateway can't use fails closed and doesn't stop the
+		// gateway: every chat backend rides on it, the console's login is
+		// one feature (ConsoleIdentityErr is logged at start).
+		cfg.ConsoleIdentity, cfg.ConsoleIdentityErr = parseConsoleIdentity(raw)
+	}
 	cfg.A2ADoorToken = strings.TrimSpace(os.Getenv("A2A_DOOR_TOKEN"))
 	cfg.A2ADoorPrincipalMapPath = envOr("A2A_DOOR_PRINCIPAL_MAP", defaultA2ADoorPrincipalMapPath)
 	cfg.A2ADoorPublicURL = strings.TrimSpace(os.Getenv("A2A_DOOR_PUBLIC_URL"))

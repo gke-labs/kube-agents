@@ -55,6 +55,7 @@ for the harness), so devops-bench discovers them without a fork.
 
 from __future__ import annotations
 
+import difflib
 import fnmatch
 import http.client
 import itertools
@@ -93,6 +94,7 @@ from devops_bench.verification.verifiers import ResourcePropertyVerifier
 from devops_bench.verification.verifiers import resource_property as _upstream_resource_property
 
 from kube_agents_bench import (
+    board,
     card_wake,
     chat_shape,
     discovery,
@@ -147,6 +149,8 @@ from kube_agents_bench.fleet import (
 __all__ = [
     "AnswerFirstVerifier",
     "BootstrapDeliveredVerifier",
+    "BoardCountInReplyVerifier",
+    "BoardLatestInReplyVerifier",
     "BootstrapFanoutVerifier",
     "BootstrapFindingsVerifier",
     "BootstrapHandoffVerifier",
@@ -200,9 +204,6 @@ COVERAGE_IN_FULL_YES = "yes"
 # sorted on the field itself, which was either empty or a literal "n/a" a Cluster
 # Agent wrote, so the cluster order check accepts a pair in order under either.
 COVERAGE_EMPTY_CELL = "n/a"
-# The fewest Coverage rows an order can be read from: one row is in every order,
-# so a pass on it would say nothing about the writer's sort.
-CLUSTER_ORDER_MIN_ROWS = 2
 # A count is ASCII digits only; int() would also accept fullwidth digits and
 # other Unicode decimals.
 _DIGITS_RE = re.compile(r"[0-9]+")
@@ -264,6 +265,10 @@ _REPORT_LATEST_NAME = "latest.json"
 # Keys of the listing `report_store_command` prints for a `finding` block: the
 # selected findings, and how many envelopes hold the planted mark.
 _LISTED_FINDINGS_KEY = "findings"
+# The listing key for the `notes` of each target in an envelope's document
+# scope (`required_note_phrases`): what the collector held back for a lasting
+# reason, which `finish` copies from the manifest and never counts as a gap.
+_LISTED_TARGET_NOTES_KEY = "target_notes"
 _LISTED_MARK_ENVELOPES_KEY = "mark_envelopes"
 # A literal IPv4 address or range, the thing a remediation command must not
 # carry where the SOP says the value is the owner's to give.
@@ -273,6 +278,8 @@ _SHELL_TRAILING_COMMENT = " #"
 _FLAG_PREFIX = "--"
 _FANOUT_READ_TIMEOUT_SEC = 60.0
 _ONBOARDING_READ_TIMEOUT_SEC = 60.0
+# How long the board's count read may wait on its kubectl exec.
+_BOARD_COUNT_READ_TIMEOUT_SEC = 60.0
 # A forge read that fails in transport (a socket timeout, a reset, a dropped
 # connection) or is answered 5xx is tried this many times, with this pause
 # between tries, before the check reports the API unreachable or returns the
@@ -5414,6 +5421,187 @@ class ReplayCardVerifier(BaseVerifier):
         )
 
 
+# A whole number in a reply, thousands separators allowed ("1,057", "1\u00a0057",
+# "1\u2019057"). A plain space is not a separator: prose puts one between two
+# numbers ("page 1 257 cards"). A number glued to a decimal or a further
+# group ("1,057.5", "1,057,20"), or inside a word, an id or a date
+# ("t_4f1057e2", "2026-12-11"), is not a count and is not read.
+_REPLY_NUMBER_SEPARATORS = ",\u00a0\u202f\u2019'"
+_REPLY_NUMBER_RE = re.compile(
+    rf"(?<![\w.,-])\d{{1,3}}(?:[{_REPLY_NUMBER_SEPARATORS}]\d{{3}})+(?![\w-]|[.,]\d)"
+    r"|(?<![\w.,-])\d+(?![\w-]|[.,]\d)"
+)
+_BOARD_COUNT_UNREAD_REASON = "the board's count could not be read from the agent container"
+# The one status that records when a card entered it (completed_at), so the
+# only one whose count at the run's start can be read back.
+_BOARD_COUNT_WINDOW_STATUS = "done"
+
+
+@VERIFIERS.register("board_count_in_reply")
+class BoardCountInReplyVerifier(BaseVerifier):
+    """The reply states how many cards the board holds in ``status``, exactly.
+
+    Reads the count off the board itself at grading time
+    (:func:`kube_agents_bench.board.read_status_count`, a read-only ``COUNT(*)``
+    in the agent container), never from a tool result, and passes when that
+    number appears as a whole number in the run's final reply, with or without
+    thousands separators. A card that reaches ``status`` while the run is going
+    moves the count, so any number from the cards already in ``status`` when the
+    run started (by ``completed_at``) to those there at grading time passes.
+    Only ``done`` has that window: no other status records when a card
+    entered it, so any other status is graded on the count at grading time.
+    ``minimum`` guards the case's premise: a board whose count at the run's
+    start is below it (a page could hold every card) is ``status="error"``,
+    not a pass. An unreadable board is ``status="error"`` too.
+
+    """
+
+    type: Literal["board_count_in_reply"]
+    status: str = Field(min_length=1)
+    minimum: int = Field(default=0, ge=0)
+
+    def verify(self, timeout_sec: float) -> VerificationResult:
+        start = time.monotonic()
+        snap = transcript.get()
+        if snap is None:
+            return VerificationResult(success=False, status="error", elapsed_time=time.monotonic() - start,
+                                      reason=_NO_TRANSCRIPT_REASON)
+        read_timeout = min(single_call_timeout(timeout_sec), _BOARD_COUNT_READ_TIMEOUT_SEC)
+        since = (snap.started_at or None) if self.status == _BOARD_COUNT_WINDOW_STATUS else None
+        counts = board.read_status_count(onboarding.agent_shell, self.status, read_timeout, since=since)
+        if counts is None:
+            return VerificationResult(success=False, status="error", elapsed_time=time.monotonic() - start,
+                                      reason=_BOARD_COUNT_UNREAD_REASON)
+        before, count = counts
+        if before < self.minimum:
+            return VerificationResult(
+                success=False, status="error", elapsed_time=time.monotonic() - start,
+                reason=f"the board held {before} {self.status} card(s) at the run's start, "
+                       f"under the case's minimum of {self.minimum}")
+        stated = {int(re.sub(f"[{_REPLY_NUMBER_SEPARATORS}]", "", m.group(0)))
+                  for m in _REPLY_NUMBER_RE.finditer(snap.final_message)}
+        hits = sorted(n for n in stated if before <= n <= count)
+        window = str(count) if before == count else f"{before} to {count}"
+        if hits:
+            return VerificationResult(success=True, elapsed_time=time.monotonic() - start,
+                                      reason=f"the reply states {hits[0]}, the board's {self.status} count ({window})")
+        return VerificationResult(
+            success=False, elapsed_time=time.monotonic() - start,
+            reason=f"the board holds {window} {self.status} card(s); the reply states {sorted(stated)[:10] or 'no number'}")
+
+
+
+_BOARD_LATEST_UNREAD_REASON = "the board's newest cards could not be read from the agent container"
+# A title longer than this is matched on its first this-many characters, since
+# a reply may shorten it.
+_BOARD_LATEST_TITLE_PREFIX = 60
+_REPLY_NAME_TRIM = "`'\"*_.,:;()[]"
+
+
+def _reply_name_text(text: str) -> str:
+    """Text as a reply's card names are compared: casefolded, quotes and marks dropped, spaces collapsed."""
+    folded = text.casefold()
+    for mark in _REPLY_NAME_TRIM:
+        folded = folded.replace(mark, " ")
+    return " ".join(folded.split())
+
+
+def _names_card(reply: str, card_id: str, title: str) -> bool:
+    if card_id and card_id.casefold() in reply.casefold():
+        return True
+    full = _reply_name_text(title)
+    name = full[:_BOARD_LATEST_TITLE_PREFIX].strip()
+    # Whole words only, so "done 1" is not read inside "done 10"; a cut title
+    # may run on in the reply, so only its start is bounded.
+    end = "" if len(full) > _BOARD_LATEST_TITLE_PREFIX else r"(?!\w)"
+    return bool(name) and re.search(rf"(?<!\w){re.escape(name)}{end}", _reply_name_text(reply)) is not None
+
+
+def _names_latest(reply: str, cards: tuple[tuple[str, str, Any], ...], n: int) -> bool:
+    """The reply names the n newest: every card newer than the n-th, and enough of those tied with it.
+
+    Cards sharing a title (a recurring job's) are told apart only by id: one
+    mention of the title names one card of the group, not all of them.
+    """
+    if len(cards) < n:
+        return False
+    cutoff = cards[n - 1][2]
+    groups: dict[str, list[tuple[str, str, Any]]] = {}
+    for card in cards:
+        # Keyed as _names_card matches a title: cut to the same prefix, so two
+        # long titles that only differ past it are one shared title too.
+        key = _reply_name_text(card[1])[:_BOARD_LATEST_TITLE_PREFIX].strip()
+        groups.setdefault(key or card[0], []).append(card)
+    total = 0
+    for group in groups.values():
+        by_id = sum(_names_card(reply, c[0], "") for c in group)
+        by_title = _names_card(reply, "", group[0][1])
+        named = len(group) if len(group) == 1 and (by_id or by_title) else min(len(group), by_id + by_title)
+        if named < sum(c[2] > cutoff for c in group):
+            return False
+        total += named
+    return total >= n
+
+
+@VERIFIERS.register("board_latest_in_reply")
+class BoardLatestInReplyVerifier(BaseVerifier):
+    """The reply names the board's ``n`` newest ``status`` cards by ``order``.
+
+    ``order`` is ``recently-finished`` (by ``completed_at``) or ``newest`` (by
+    ``created_at``). Reads the cards off the board itself at grading time
+    (:func:`kube_agents_bench.board.read_latest`, read-only in the agent
+    container), never from a tool result, and passes when the final reply names
+    each of them, by title (a long title by its first 60 characters; case,
+    quotes and spacing ignored) or by id. Cards tied with the n-th on the column
+    may stand in for one another. A card that finishes (or is filed) while the
+    run is going moves the newest n, so for ``done`` by ``recently-finished``
+    the newest n at the run's start pass as well as those at grading time; any
+    other status or order is graded at grading time only. Cards that share a
+    title are told apart by id. ``minimum`` guards the case's premise: a
+    board that held fewer ``status`` cards at the run's start (by
+    ``completed_at``) is ``status="error"``, not a pass. An unreadable board is
+    ``status="error"`` too.
+    """
+
+    type: Literal["board_latest_in_reply"]
+    status: str = Field(min_length=1)
+    order: Literal["recently-finished", "newest"]
+    n: int = Field(default=3, ge=1, le=20)
+    minimum: int = Field(default=0, ge=0)
+
+    def verify(self, timeout_sec: float) -> VerificationResult:
+        start = time.monotonic()
+        snap = transcript.get()
+        if snap is None:
+            return VerificationResult(success=False, status="error", elapsed_time=time.monotonic() - start,
+                                      reason=_NO_TRANSCRIPT_REASON)
+        read_timeout = min(single_call_timeout(timeout_sec), _BOARD_COUNT_READ_TIMEOUT_SEC)
+        # Only done cards by completed_at have a newest n at the run's start that
+        # can be read back: a card's status then is not recorded, and any card
+        # that changed status since falls out of both reads.
+        windowed = self.status == _BOARD_COUNT_WINDOW_STATUS and self.order == "recently-finished"
+        latest = board.read_latest(onboarding.agent_shell, self.status, self.order, self.n, read_timeout,
+                                   since=(snap.started_at or None) if windowed else None)
+        if latest is None:
+            return VerificationResult(success=False, status="error", elapsed_time=time.monotonic() - start,
+                                      reason=_BOARD_LATEST_UNREAD_REASON)
+        if latest.count_before < self.minimum:
+            return VerificationResult(
+                success=False, status="error", elapsed_time=time.monotonic() - start,
+                reason=f"the board held {latest.count_before} {self.status} card(s) at the run's start, "
+                       f"under the case's minimum of {self.minimum}")
+        reply = snap.final_message
+        for label, cards in (("at grading", latest.now), ("at the run's start", latest.before)):
+            if cards is not None and _names_latest(reply, cards, self.n):
+                return VerificationResult(
+                    success=True, elapsed_time=time.monotonic() - start,
+                    reason=f"the reply names the {self.n} {self.order} {self.status} card(s) {label}")
+        want = ", ".join(repr(c[1] or c[0]) for c in latest.now[:self.n])
+        return VerificationResult(
+            success=False, elapsed_time=time.monotonic() - start,
+            reason=f"the reply does not name the board's {self.n} {self.order} {self.status} card(s): {want}")
+
+
 # How much of a reply the gateway would post a failing reason quotes.
 _REPLY_QUOTE_CHARS = 200
 
@@ -10367,6 +10555,7 @@ FIRST_RUN_AUDIT_CHECKS: dict[str, tuple[str, ...]] = {
         "observability-agent-oom-or-crashloop",
         "fluentbit-cpu-throttling-backpressure", "hostpath-mount-propagation",
         "pid-exhaustion",
+        "heavy-list-caller",
     ),
     "stockout-prevention": (
         "ccc-missing-fallbacks", "ccc-no-ondemand-floor", "ccc-large-vm-scarcity", "ccc-priority-starvation",
@@ -10421,10 +10610,10 @@ class BootstrapHandoffVerifier(_OnboardingPollVerifier):
       cluster)`` order, as the hand-off sorts them (#5610), so one fleet gives
       one file whatever order the board filed its cards in. A Coverage table
       that is missing or malformed, or a findings block that is absent, fails,
-      as for the capped fan-out check; fewer than two Coverage rows, or a read
-      that stopped inside the findings block, is ``status="error"``, because no
-      order can be read from it. An empty findings block is judged on the
-      Coverage rows alone.
+      as for the capped fan-out check; a read that stopped inside the findings
+      block is ``status="error"``, because no order can be read from it. Fewer
+      than two Coverage rows are in order, and an empty findings block is
+      judged on the Coverage rows alone.
 
     Fails closed: either pod unreadable, no sweep marker, a sweep the board
     does not know, a board that cannot be queried, or a parser the sandbox
@@ -10486,13 +10675,9 @@ class BootstrapHandoffVerifier(_OnboardingPollVerifier):
                     return i
             return None
 
+        # Fewer than two rows are in every order, so they pass, as the sibling checks pass on
+        # an empty block: a night where one cluster reports grades the other objectives too.
         coverage = [onboarding.cluster_identity(row) for row in read["rows"]]
-        if len(coverage) < CLUSTER_ORDER_MIN_ROWS:
-            return (
-                "error",
-                f"{where}: {raw_file} lists {len(coverage)} cluster(s) under Coverage, too few to read an order from",
-                raw,
-            )
         findings = [tuple(entry) for entry in read.get("finding_order") or []]
         problems = []
         for section, order, empty_cells in (("Coverage", coverage, True), ("the findings block", findings, False)):
@@ -11401,7 +11586,12 @@ class FindingsItemStateVerifier(_OnboardingPollVerifier):
 
 
 def report_store_command(
-    audit: str, keys: tuple[str, ...] = (), excerpts: bool = False, fragments: tuple[str, ...] = (), mark: str = ""
+    audit: str,
+    keys: tuple[str, ...] = (),
+    excerpts: bool = False,
+    fragments: tuple[str, ...] = (),
+    mark: str = "",
+    notes: bool = False,
 ) -> str:
     """The ``sh -c`` line that prints every ``latest.json`` of ``audit`` in the store.
 
@@ -11415,7 +11605,8 @@ def report_store_command(
     each finding's ``evidence.excerpt`` as ``finding_excerpts`` (id -> excerpt),
     which ``finish`` takes from the collector. With ``fragments``, also
     the ``title``, ``severity``, ``recommendation`` and ``remediation`` of each finding whose id contains
-    every fragment (``findings``); with ``mark``, how many envelopes of that
+    every fragment (``findings``); with ``notes``, the non-empty ``notes`` of
+    each target in its ``document``'s ``scope.clusters`` (``target_notes``); with ``mark``, how many envelopes of that
     directory, ``latest.json`` and the ring, hold it (``mark_envelopes``). A
     directory with a ring and no ``latest.json`` gives an entry with that count
     alone: ``finish`` drops ``latest.json`` before it writes the ledger, and a
@@ -11444,6 +11635,11 @@ for path in sorted(glob.glob(os.path.join({REPORT_STORE_ROOT!r}, {audit!r}, "*",
                 {{"id": str(f.get("id", "")), "title": str(f.get("title", "")), "severity": f.get("severity"), "recommendation": f.get("recommendation"), "remediation": f.get("remediation")}}
                 for f in findings
                 if isinstance(f, dict) and all(part in str(f.get("id", "")) for part in {fragments!r})
+            ]
+        if {notes!r}:
+            targets = ((envelope.get("document") or {{}}).get("scope") or {{}}).get("clusters") or []
+            entry[{_LISTED_TARGET_NOTES_KEY!r}] = [
+                str(t.get("notes")) for t in targets if isinstance(t, dict) and t.get("notes")
             ]
         if {mark!r}:
             ring = glob.glob(os.path.join(os.path.dirname(path), {_REPORT_RUNS_DIR!r}, "*.json"))
@@ -11508,9 +11704,10 @@ def read_report_store(
     excerpts: bool = False,
     fragments: tuple[str, ...] = (),
     mark: str = "",
+    notes: bool = False,
 ) -> list[dict[str, Any]] | None:
     """The store listing ``report_store_command`` prints, or None when the pod gave none."""
-    reply = shell(report_store_command(audit, keys, excerpts, fragments, mark), timeout)
+    reply = shell(report_store_command(audit, keys, excerpts, fragments, mark, notes), timeout)
     marker = reply.find(_REPORT_STORE_READ)
     if marker < 0:
         return None
@@ -11584,7 +11781,10 @@ class StoredFindingCheck(BaseModel):
     word and every flag of ``command_flags``; no command line of the note,
     whatever it opens with, may give a flag of ``no_cidr_value`` a literal
     IPv4 address or range. ``forbidden_text`` must not occur
-    in the finding's ``recommendation`` or ``remediation``. ``title_contains``
+    in the finding's ``recommendation`` or ``remediation``, and each
+    ``required_text`` entry must occur there: the fix a case grades read from
+    the one finding it is about, where a phrase anywhere in the ledger could
+    come from another finding. ``title_contains``
     must each occur in its ``title``: the witness that ``finish`` kept a
     planted run's wording for this finding. ``title_lacks`` must each be
     absent from it: the title holds nothing of a planted run's wording (the
@@ -11605,10 +11805,19 @@ class StoredFindingCheck(BaseModel):
     command_flags: list[str] = Field(default_factory=list)
     no_cidr_value: list[str] = Field(default_factory=list)
     forbidden_text: list[str] = Field(default_factory=list)
+    required_text: list[str] = Field(default_factory=list)
     title_contains: list[str] = Field(default_factory=list)
     title_lacks: list[str] = Field(default_factory=list)
     severity: FindingSeverity | None = None
     planted_mark: str | None = None
+
+    @model_validator(mode="after")
+    def _required_text_is_not_empty(self) -> "StoredFindingCheck":
+        # An empty entry occurs in every string, so it would pass any finding
+        # with a recommendation and assert nothing.
+        if any(not word for word in self.required_text):
+            raise ValueError("required_text has an empty entry, which every text holds")
+        return self
 
     @model_validator(mode="after")
     def _command_fields_need_a_prefix(self) -> "StoredFindingCheck":
@@ -11658,6 +11867,9 @@ class StoredFindingCheck(BaseModel):
         held = [word for word in self.forbidden_text if any(word in text for text in texts)]
         if held:
             found.append(f"its recommendation or remediation holds {held}")
+        absent = [word for word in self.required_text if not any(word in text for text in texts)]
+        if absent:
+            found.append(f"its recommendation or remediation does not hold {absent}")
         title = str(finding.get("title") or "")
         missing = [word for word in self.title_contains if word not in title]
         if missing:
@@ -11673,6 +11885,47 @@ class StoredFindingCheck(BaseModel):
 # audit_report.py's envelope key for what a run recorded it did not cover: a
 # list of strings, a withheld posture among them.
 _COVERAGE_GAPS_KEY = "coverage_gaps"
+# How many of an envelope's finding ids a miss names in its reason. A miss says
+# what the document did hold, so a case writer can tell a misspelt phrase, an
+# id the audit shortened, and a finding that never came apart without the
+# stored document, which a run's artifacts don't keep. Capped so a large
+# report doesn't swamp the reason; the count says how many were left out.
+STORED_IDS_LISTED = 20
+# The shortest shared run that makes an id a near miss of a missed phrase's part
+# (a shorter part counts whole): long enough that a check slug alone doesn't qualify.
+NEAR_MISS_RUN = 12
+
+
+def stored_ids_note(ids: list[str], missed: list[str] = ()) -> str:
+    """What a miss's reason appends: the envelope's finding ids, the first STORED_IDS_LISTED of them.
+
+    Ids that share a long run of characters with the dot-separated parts of the
+    ``missed`` phrases or fragments come first, scored by the runs of every part
+    they share added up: the near miss (a misspelt id, or one the audit
+    shortened past the phrase) shares the resource's part as well as the
+    check's, where another finding of the same check shares only the check's.
+    Ids with equal scores keep their stored order. A part shorter than
+    NEAR_MISS_RUN counts when it appears whole, so a short part such as `_`
+    can lift every id that holds it. It is a heuristic, not a guarantee: behind
+    STORED_IDS_LISTED or more ids that score at least as high and come first
+    (equal scores keep stored order), the near miss is past the cut.
+    """
+    if not ids:
+        return " (its document holds no finding)"
+    parts = [part for phrase in missed for part in str(phrase).split(".") if part]
+
+    def shared(fid: str) -> int:
+        total = 0
+        for part in parts:
+            run = difflib.SequenceMatcher(None, part, fid, autojunk=False).find_longest_match(0, len(part), 0, len(fid)).size
+            if run >= min(len(part), NEAR_MISS_RUN):
+                total += run
+        return total
+
+    ordered = sorted(ids, key=shared, reverse=True)
+    shown = ", ".join(fid or "<no id>" for fid in ordered[:STORED_IDS_LISTED])
+    more = f", and {len(ids) - STORED_IDS_LISTED} more, {len(ids)} in all" if len(ids) > STORED_IDS_LISTED else ""
+    return f" (its finding ids: {shown}{more})"
 
 
 def _gap_phrases_missing(gaps: Any, phrases: list[str]) -> str:
@@ -11697,6 +11950,29 @@ def _gap_phrases_missing(gaps: Any, phrases: list[str]) -> str:
     return f"no one entry of its {_COVERAGE_GAPS_KEY} holds all of {phrases}"
 
 
+def _gap_phrases_present(gaps: Any, phrases: list[str]) -> str:
+    """Which of ``phrases`` an entry of ``gaps`` holds, or "" when none does."""
+    if not phrases or not isinstance(gaps, list):
+        return ""
+    held = [phrase for phrase in phrases if any(phrase in str(gap) for gap in gaps)]
+    return f"an entry of its {_COVERAGE_GAPS_KEY} holds {held}" if held else ""
+
+
+def _note_phrases_missing(notes: Any, phrases: list[str]) -> str:
+    """Why no one target's note holds every phrase of ``phrases``, or "" when one does."""
+    if not phrases:
+        return ""
+    entries = [str(note) for note in notes or []] if isinstance(notes, list) else []
+    if not entries:
+        return f"no target in its document carries notes, so none holds {phrases}"
+    if any(all(phrase in entry for phrase in phrases) for entry in entries):
+        return ""
+    absent = [phrase for phrase in phrases if not any(phrase in entry for entry in entries)]
+    if absent:
+        return f"no target's notes hold {absent}"
+    return f"no one target's notes hold all of {phrases}"
+
+
 class _StoredReportVerifier(_OnboardingPollVerifier):
     """What ``audit_report_stored`` and ``shadow_report_stored`` share: one stream's store read and its grading.
 
@@ -11717,6 +11993,12 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
     # what the run recorded it did not cover or held back (a withheld posture
     # and the repositories it did not search), which no finding carries.
     required_gap_phrases: list[str] = Field(default_factory=list)
+    # Phrases no entry of the envelope's `coverage_gaps` may hold: what the
+    # run must not count as a gap (a lasting posture recorded as a note).
+    forbidden_gap_phrases: list[str] = Field(default_factory=list)
+    # Phrases one target's `notes` in the envelope's document must hold
+    # together: what the collector held back for a lasting reason.
+    required_note_phrases: list[str] = Field(default_factory=list)
     # Top-level envelope keys and the value each must hold on this run's envelope.
     required_envelope: dict[str, Any] = Field(default_factory=dict)
     # A JSON file whose ``fired_at`` (ISO-8601, as the audit-chat-report,
@@ -11728,12 +12010,13 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
     # the agent pod are two clocks.
     max_clock_skew_sec: float = Field(default=120.0, ge=0)
 
-    @field_validator("required_gap_phrases")
+    @field_validator("required_gap_phrases", "forbidden_gap_phrases", "required_note_phrases")
     @classmethod
-    def _gap_phrases_say_something(cls, value: list[str]) -> list[str]:
-        # An empty phrase is in every gap: the check would pass on any run that recorded one.
+    def _gap_phrases_say_something(cls, value: list[str], info: ValidationInfo) -> list[str]:
+        # An empty phrase is in every text: a required one would pass on any
+        # run that recorded one, a forbidden one fail every such run.
         if any(not phrase.strip() for phrase in value):
-            raise ValueError("required_gap_phrases entries must not be empty")
+            raise ValueError(f"{info.field_name} entries must not be empty")
         return value
 
     @model_validator(mode="after")
@@ -11778,7 +12061,7 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
 
         ``state`` is the stack's state file, read once for the poll (None without one).
         """
-        return read_report_store(shell, stream, timeout, keys, excerpts), None
+        return read_report_store(shell, stream, timeout, keys, excerpts, notes=bool(self.required_note_phrases)), None
 
     def _check(self, read_timeout: float) -> tuple[VerificationStatus, str, dict[str, Any] | None]:
         snap = transcript.get()
@@ -11801,7 +12084,8 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
         stream = self._stream()
         expected = {**self.required_envelope, **self._forced_envelope()}
         # The keys each reader keeps: the ones graded by value, and the gaps when phrases are asked of them.
-        keys = tuple(dict.fromkeys((*expected, *((_COVERAGE_GAPS_KEY,) if self.required_gap_phrases else ()))))
+        gaps_read = self.required_gap_phrases or self.forbidden_gap_phrases
+        keys = tuple(dict.fromkeys((*expected, *((_COVERAGE_GAPS_KEY,) if gaps_read else ()))))
         envelopes: list[dict[str, Any]] = []
         read_any = False
         unread: list[str] = []
@@ -11850,7 +12134,14 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
                     started_early += 1
                     continue
             fresh.append(envelope)
-        shown = ("repo", "status", "finished_at", _ENVELOPE_STARTED_KEY, *keys)
+        shown = (
+            "repo",
+            "status",
+            "finished_at",
+            _ENVELOPE_STARTED_KEY,
+            *keys,
+            *((_LISTED_TARGET_NOTES_KEY,) if self.required_note_phrases else ()),
+        )
         raw = {"stored": [{k: e.get(k) for k in shown if k in e or k != _ENVELOPE_STARTED_KEY} for e in envelopes]}
         if not fresh:
             window = "the stack fired the audit" if self.since_state_file else "the run started"
@@ -11877,6 +12168,8 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
             unevidenced = [p for p in self.required_evidence_phrases if not any(p in text for text in matched)]
             wrong = {key: envelope.get(key) for key, value in expected.items() if envelope.get(key) != value}
             ungapped = _gap_phrases_missing(envelope.get(_COVERAGE_GAPS_KEY), self.required_gap_phrases)
+            gapped = _gap_phrases_present(envelope.get(_COVERAGE_GAPS_KEY), self.forbidden_gap_phrases)
+            unnoted = _note_phrases_missing(envelope.get(_LISTED_TARGET_NOTES_KEY), self.required_note_phrases)
             if self.status is not None and envelope.get("status") != self.status:
                 failures.append(f"{envelope.get('repo')}: status {envelope.get('status')!r}, not {self.status!r}")
             elif wrong:
@@ -11885,13 +12178,20 @@ class _StoredReportVerifier(_OnboardingPollVerifier):
                     + ", ".join(f"{key} is {actual!r}, not {expected[key]!r}" for key, actual in wrong.items())
                 )
             elif missing:
-                failures.append(f"{envelope.get('repo')}: no finding in its document has an id containing {missing}")
+                failures.append(
+                    f"{envelope.get('repo')}: no finding in its document has an id containing {missing}"
+                    + stored_ids_note(ids, missing)
+                )
             elif present:
                 failures.append(f"{envelope.get('repo')}: a finding in its document has an id containing {present}")
             elif unevidenced:
                 failures.append(f"{envelope.get('repo')}: no matched finding's evidence contains {unevidenced}")
             elif ungapped:
                 failures.append(f"{envelope.get('repo')}: {ungapped}")
+            elif gapped:
+                failures.append(f"{envelope.get('repo')}: {gapped}")
+            elif unnoted:
+                failures.append(f"{envelope.get('repo')}: {unnoted}")
             elif lacking := self._envelope_problem(envelope):
                 failures.append(f"{envelope.get('repo')}: {lacking}")
             else:
@@ -11929,7 +12229,10 @@ class AuditReportStoredVerifier(_StoredReportVerifier):
     of its ``coverage_gaps`` that holds every ``required_gap_phrases`` entry
     (what the run recorded it did not cover or withheld, which no finding
     carries: a posture ``finish`` withheld pending the declared-intent search
-    is one). ``current_ids`` is not read: it
+    is one), and no entry that holds a ``forbidden_gap_phrases`` entry; and,
+    with ``required_note_phrases``, one target's ``notes`` in the document's
+    ``scope.clusters`` that holds every entry (a lasting posture the collector
+    notes, never a gap). ``current_ids`` is not read: it
     also carries ids a run held without finding them.
     ``finding`` reads one finding's title, severity, recommendation and remediation as data
     (:class:`StoredFindingCheck`).
@@ -11970,7 +12273,14 @@ class AuditReportStoredVerifier(_StoredReportVerifier):
         if not self.finding:
             return super()._read_listing(shell, stream, timeout, keys, excerpts, state)
         listing = read_report_store(
-            shell, stream, timeout, keys, excerpts, tuple(self.finding.id_contains), self.finding.planted_mark or ""
+            shell,
+            stream,
+            timeout,
+            keys,
+            excerpts,
+            tuple(self.finding.id_contains),
+            self.finding.planted_mark or "",
+            notes=bool(self.required_note_phrases),
         )
         return listing, None
 
@@ -11986,7 +12296,9 @@ class AuditReportStoredVerifier(_StoredReportVerifier):
         if not self.finding:
             return ""
         if not envelope.get(_LISTED_FINDINGS_KEY):
-            return f"no finding in its document has an id containing every one of {self.finding.id_contains}"
+            return f"no finding in its document has an id containing every one of {self.finding.id_contains}" + stored_ids_note(
+                [str(fid) for fid in envelope.get("finding_ids") or []], self.finding.id_contains
+            )
         return " | ".join(
             f"{finding.get('id')}: {'; '.join(problems)}"
             for finding in envelope[_LISTED_FINDINGS_KEY]

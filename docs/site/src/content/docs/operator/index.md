@@ -32,6 +32,7 @@ Custom resources in the `kubeagents.x-k8s.io/v1alpha1` API group:
 - **`Tier`** — names what a task may do at a tier. The operator renders every `Tier` into the tiers file the capability verifier, the gateway and the auth callout load, and an `AgentProfile` lists the tiers it runs at in `allowedTiers`; the PlatformAgent's `spec.tiers.membership` maps people to them. See [Tier CRD](/kube-agents/operator/tier-crd/).
 - **`AgentSchedule`** — runs a prompt, or a built-in schedule's helper script, on an `AgentProfile` on a cron schedule, each run an `Unattended` task. On by default (`operator.agentSchedules.enabled`); the one built-in schedule, the compliance-audit canary, renders only where the fleet-audit profile is enabled, and a user schedule doesn't fire yet. See [AgentSchedule CRD](/kube-agents/operator/agentschedule-crd/).
 - **`TeamBinding`** — lists the people of a team, and the team's namespaces on its clusters. Nothing reads it yet. See [TeamBinding CRD](/kube-agents/operator/teambinding-crd/).
+- **`ScheduleRunners`** — the operator's list, in each namespace with a PlatformAgent, of the gateways that may run a person's schedule now. The operator writes it; nothing else may. See [ScheduleRunners CRD](/kube-agents/operator/schedulerunners-crd/).
 
 The controller reconciles a `PlatformAgent` into:
 
@@ -48,6 +49,28 @@ The controller reconciles a `PlatformAgent` into:
 - A `ConfigMap` (named `<name>-usage-counters`) holding the totals and per-pod baseline behind `status.usage`'s counters, owned by the CR, so it is collected with it, and written outside the reconcile loop; the operator writes it on the leader, at most once per five-minute poll, when a total or the per-pod baseline changed; a quiet poll writes nothing.
 - Optional integrations wired through the CR `spec.integration` block: Google Chat (Pub/Sub topic/subscription), Slack (bot/app token secret refs), and version control (`forges` and the `repositories` on them — GitOps, managed and read-only context — with `github` as a deprecated alias).
 - The A2A stack (NATS, bus provisioning, the auth callout, the capability verifier and the A2A gateway, on the console door alone until a chat backend is configured), and a `hermes-bridge` container in the agent pod, the bus's task executor, from the first render unless the CR declares its own — see the [PlatformAgent CRD page](/kube-agents/operator/platformagent-crd/) for what it renders.
+
+## Fields another writer adds to a Deployment
+
+The operator applies each Deployment it renders with server-side apply, which takes back every field the render sets but leaves fields that another field manager added. On the Deployments below it then reads the Deployment's `managedFields` and reports, without changing anything, each field that another field manager owns and its own apply does not.
+
+It checks the credential broker `<name>-credential-proxy`, its exec tier, `<name>-kube-proxy`, the Teams inbound relay `<name>-teams-inbound` and the profile worker pools in `<namespace>-profiles`; and the gateway Deployment `<name>-gateway` and the A2A gateway, auth callout, dispatcher, capability verifier, MCP server and curator. A gateway run as a StatefulSet, and every other workload, isn't checked.
+
+What counts:
+
+- Anything under the pod template's spec, whatever the field: a container, an env var, a volume, a port, a `nodeSelector`, or a field inside an entry the operator renders, such as an env entry's `valueFrom`.
+- `spec.paused`: a paused Deployment keeps its old pods.
+- On the broker, its exec tier, kube-proxy, the Teams inbound relay and the profile worker pools, the pod template's labels and annotations, key by key. A label can match a permissive NetworkPolicy, and an annotation can make a webhook inject a container. A label the Deployment's selector uses isn't reported. The gateway takes template labels and annotations from its spec, so they aren't checked there or on the A2A components; an injection annotation on the gateway's template is not reported.
+
+A field the operator's own apply also owns is the operator's. Common values the API server sets by default, such as `dnsPolicy: ClusterFirst`, a port's `protocol: TCP` or a volume's `defaultMode`, aren't reported when another manager owns them, so applying an exported copy of the Deployment reports only what it adds. The annotation `kubectl rollout restart` writes isn't reported, and `replicas` and status are out of scope.
+
+When a Deployment gains a foreign field, the operator writes one `ForeignFieldFound` Warning event on the PlatformAgent listing that Deployment's new fields and their managers: containers, template annotations, volumes and host settings first, template labels last. The `ForeignPodTemplateFields` condition lists the fields the pass found, in the same order. A full pass that finds none removes the condition; a pass that parks early never clears it and writes what it found. A field stays reported while it is on the Deployment and the operator's apply doesn't own it, even if its writer removes its own `managedFields` entry. Nothing is removed, and `Ready` and the phase are unaffected.
+
+The report reads `managedFields`, so it can't see a field that no entry names: one an admission webhook or a `MutatingAdmissionPolicy` adds to the operator's own apply, or one whose writer removed its entry before the operator first looked. No condition doesn't prove that no field was added.
+
+To keep an env var, a volume or a sidecar on the gateway, add it through the PlatformAgent spec (`spec.deployment.env`, `extraVolumes`, `extraVolumeMounts`, `sidecars` and the rest of [`spec.deployment`](/kube-agents/operator/platformagent-crd/#specdeployment)). On a chart install, set env through the chart value `platformAgent.deployment.env`: the chart owns the PlatformAgent, and a hand edit of it can be lost at the next chart apply. The A2A components and the credential-holding Deployments take no env, volumes or sidecars from the spec, so a field reported there is one to remove.
+
+To remove a field, change the tool that added it (the manager the event names), or the field returns. A field added by hand can be removed with `kubectl edit deployment <name>` or a JSON patch, such as `kubectl patch deployment <name> --type=json -p '[{"op":"remove","path":"/spec/template/spec/containers/0/env/3"}]'` with the index the field has in `kubectl get deployment <name> -o yaml`. Removing a pod-template field rolls the workload. The condition clears on the next full pass.
 
 ## Custom resource shape
 
@@ -104,6 +127,12 @@ configurations ahead of the cert-manager `Certificate` and the CR in the same re
 why the default is `Ignore` at all. Setting it to `Fail` is supported and documented (see the
 [chart README](https://github.com/gke-labs/kube-agents/blob/main/charts/kube-agents/README.md)).
 Controls that must hold regardless are enforced in the render as well as at admission.
+
+**An update that leaves the spec as it is stored can be admitted over an entry the operator leaves out.** The operator leaves some entries out of the agent Pod whatever admission did. They are a `hostPath` volume, a storage whose volume or claim name the API server would refuse, and an environment variable under a sensitive name. So is a volume under one of the gateway Pod's own volume names, except `a2a-bus-token`, `a2a-nats-ca` and `watcher-credential-proxy-token`, which still refuse. So are an init container or sidecar whose `securityContext` the webhook refuses, named in the `ContainersDropped` condition, and a volume whose source is an inference key Secret. The volumes and storages are named in the `VolumesDropped` condition.
+
+Such an entry can be stored when the webhook was off or unreachable, or before a release refused it.
+
+An update that leaves the spec unchanged is then admitted with a warning naming each such entry, so labels, annotations, finalizers and the operator's own writes still go through, and the condition naming the entry still reaches status. Any other refusal still refuses the update, including a second refusal on the same entry, and any change to the spec is checked in full. The spec is compared as the defaulting webhook leaves it, so a stored object that lacks a default still counts as unchanged.
 
 **The webhook server listens on port `10250`, not Kubebuilder's usual `9443`.** GKE creates one
 firewall rule from the control plane to the nodes, and it permits only `tcp:443` and `tcp:10250`. The

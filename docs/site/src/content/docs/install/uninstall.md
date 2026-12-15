@@ -88,7 +88,7 @@ A cluster the install created is deleted with everything in it. On a cluster it 
 
 ```bash
 kubectl delete namespace kubeagents-system
-kubectl delete crd platformagents.kubeagents.x-k8s.io agentplugins.kubeagents.x-k8s.io agentprofiles.kubeagents.x-k8s.io tiers.kubeagents.x-k8s.io agentschedules.kubeagents.x-k8s.io teambindings.kubeagents.x-k8s.io
+kubectl delete crd platformagents.kubeagents.x-k8s.io agentplugins.kubeagents.x-k8s.io agentprofiles.kubeagents.x-k8s.io tiers.kubeagents.x-k8s.io agentschedules.kubeagents.x-k8s.io teambindings.kubeagents.x-k8s.io schedulerunners.kubeagents.x-k8s.io
 ```
 
 To keep the namespace and remove only the GitLab or Bitbucket Secrets, use this command. It reads the Secret names and the namespace from the install's `install.env`, the same way the installer reads that file:
@@ -136,6 +136,8 @@ kubectl delete pvc data-platform-agent-a2a-nats-0 data-platform-agent-a2a-nats-1
 ```
 
 The bus StatefulSet is marked for deletion before the volumes. A volume deleted while the StatefulSet still runs is recreated with its server and left behind, and a later install can then fail to place that server.
+
+With the preview `platformAgent.security.tierIdentity: Enabled`, the chart's built-in `Tier` resources carry read rules, and deleting them needs `escalate` on clusterroles. A cluster administrator has it.
 
 ## Where to go next
 

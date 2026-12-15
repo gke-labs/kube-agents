@@ -106,7 +106,9 @@ var cutRetryBackoff = 2 * time.Second
 // proxy cut it for silence before it yielded anything (#9058). The proxy
 // cuts an answer that sends nothing for its idle bound, and the harness reads
 // the cut as an unexpected EOF; core-agent's own retry takes only a
-// provider's rate-limit or overload status, so the turn failed.
+// provider's rate-limit or overload status (and, since core-models v0.17.0, a
+// stream cut after content, which it cannot send again once content was
+// yielded), so the turn failed.
 //
 // The proxy breaks the connection the same way for an answer that carries an
 // error or ends short (gatewayproxy_answercheck.go), and those must not be
@@ -120,7 +122,9 @@ var cutRetryBackoff = 2 * time.Second
 // nothing. A call that yielded anything, or failed any other way, ends as it
 // did; and there is one retry, not a loop, so a model that is silent every
 // time still fails the turn, one idle bound later. Each retry writes one line
-// to stderr (coreagentwire.ModelCutRetryLogPrefix), which the worker logs.
+// to stderr (coreagentwire.ModelCutRetryLogPrefix), which the worker logs, and
+// every attempt that ends in an error writes one more first, with what it had
+// yielded (coreagentwire.ModelStreamErrorLogPrefix, streamTally): counts only.
 type cutRetry struct {
 	adkmodel.LLM
 	minCut time.Duration
@@ -134,12 +138,17 @@ func (m cutRetry) GenerateContent(ctx context.Context, req *adkmodel.LLMRequest,
 		start := time.Now()
 		yielded := false
 		var cut error
+		tally := streamTally{start: start}
 		for resp, err := range m.LLM.GenerateContent(ctx, req, stream) {
+			if err != nil && ctx.Err() == nil {
+				tally.logError()
+			}
 			if err != nil && !yielded && m.idleCut(err, time.Since(start)) && ctx.Err() == nil {
 				cut = err
 				break
 			}
 			yielded = true
+			tally.see(resp)
 			if !yield(resp, err) {
 				return
 			}
@@ -156,12 +165,62 @@ func (m cutRetry) GenerateContent(ctx context.Context, req *adkmodel.LLMRequest,
 			return
 		case <-t.C:
 		}
+		retry := streamTally{start: time.Now()}
 		for resp, err := range m.LLM.GenerateContent(ctx, req, stream) {
+			if err != nil && ctx.Err() == nil {
+				retry.logError()
+			}
+			retry.see(resp)
 			if !yield(resp, err) {
 				return
 			}
 		}
 	}
+}
+
+// streamTally counts what one attempt at a streamed model call yielded, for
+// the line it writes if the attempt ends in an error (#9504): bytes of
+// visible text and of thought, whether a function-call part began, and when
+// the last piece came. Counts only, never the text.
+type streamTally struct {
+	start, last   time.Time
+	text, thought int
+	functionCall  bool
+}
+
+func (t *streamTally) see(resp *adkmodel.LLMResponse) {
+	if resp == nil {
+		return
+	}
+	t.last = time.Now()
+	if resp.Content == nil {
+		return
+	}
+	for _, p := range resp.Content.Parts {
+		if p == nil {
+			continue
+		}
+		if p.FunctionCall != nil {
+			t.functionCall = true
+		}
+		if p.Text != "" {
+			if p.Thought {
+				t.thought += len(p.Text)
+			} else {
+				t.text += len(p.Text)
+			}
+		}
+	}
+}
+
+func (t *streamTally) logError() {
+	since := t.start
+	if !t.last.IsZero() {
+		since = t.last
+	}
+	fmt.Fprintf(refusalLog, "%s%d ms; text %d B, thought %d B, function call %t, silent %d ms\n",
+		coreagentwire.ModelStreamErrorLogPrefix, time.Since(t.start).Milliseconds(),
+		t.text, t.thought, t.functionCall, time.Since(since).Milliseconds())
 }
 
 // idleCut reports whether err, after elapsed, is the proxy's idle cut: an

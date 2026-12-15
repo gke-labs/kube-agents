@@ -225,16 +225,59 @@ class ForcedJsonTest(unittest.TestCase):
                     self.assertLessEqual(set(fmt[len("json("):-1].split(",")), set(instance_metadata.FORCED_FIELDS))
 
     def test_every_admitted_compute_read_that_carries_metadata_is_registered(self):
-        # `instance-templates list` is admitted, so it is on METADATA_READS
-        # and its fields are in the projection.
+        # `instance-templates list` and `instance-groups managed list-instances`
+        # are admitted, so both are on METADATA_READS and their non-metadata
+        # fields are in the projection.
         import command_policy
 
         self.assertTrue(command_policy.evaluate(["gcloud", "compute", "instance-templates", "list"]).allowed)
         self.assertIn(("compute", "instance-templates", "list"), instance_metadata.METADATA_READS)
-        for field in ("name", "creationTimestamp", "properties.machineType", "properties.tags",
-                      "properties.metadata.items[].key"):
+        self.assertTrue(
+            command_policy.evaluate(
+                ["gcloud", "compute", "instance-groups", "managed", "list-instances", "g", "--zone=z"]
+            ).allowed
+        )
+        self.assertIn(("compute", "instance-groups", "managed", "list-instances"), instance_metadata.METADATA_READS)
+        for field in (
+            "name",
+            "creationTimestamp",
+            "reservationAffinity",
+            "resourceStatus",
+            "instance",
+            "instanceStatus",
+            "currentAction",
+            "instanceHealth",
+            "version",
+            "lastAttempt",
+            "properties.machineType",
+            "properties.tags",
+            "properties.metadata.items[].key",
+        ):
             with self.subTest(field=field):
                 self.assertIn(field, instance_metadata.FORCED_FIELDS)
+        for excluded in ("preservedStateFromConfig", "preservedStateFromPolicy", "allInstancesConfig"):
+            with self.subTest(excluded=excluded):
+                self.assertNotIn(excluded, instance_metadata.FORCED_FIELDS)
+
+    def test_mig_list_instances_redacts_preserved_state_metadata_and_refuses_filter(self):
+        argv = ["gcloud", "compute", "instance-groups", "managed", "list-instances", "g", "--zone=z"]
+        with self.assertRaises(MetadataRefusal):
+            instance_metadata.check_argv(argv + ["--filter=instanceStatus=RUNNING"])
+        out = json.dumps([{
+            "instance": "https://www.googleapis.com/compute/v1/projects/p/zones/z/instances/vm-1",
+            "instanceStatus": "RUNNING",
+            "currentAction": "RECREATING",
+            "preservedStateFromConfig": {"metadata": {"startup-script": "secret-config-val"}},
+            "preservedStateFromPolicy": {"metadata": {"user-data": "secret-policy-val"}},
+        }])
+        got, count = instance_metadata.redact_output(argv, out, False)
+        self.assertEqual(2, count)
+        self.assertNotIn("secret-config-val", got)
+        self.assertNotIn("secret-policy-val", got)
+        parsed = json.loads(got)[0]
+        self.assertEqual("RECREATING", parsed["currentAction"])
+        self.assertEqual(instance_metadata.REDACTED, parsed["preservedStateFromConfig"]["metadata"]["startup-script"])
+        self.assertEqual(instance_metadata.REDACTED, parsed["preservedStateFromPolicy"]["metadata"]["user-data"])
 
     def test_the_other_compute_reads_that_carry_metadata_stay_refused_by_the_read_only_policy(self):
         # These return metadata too, and METADATA_READS doesn't cover them,
@@ -387,8 +430,10 @@ class ComputeAuditClauseTest(unittest.TestCase):
     def test_only_listed_compute_methods_come_back(self):
         service = instance_metadata.COMPUTE_SERVICE_TERM
         prefix = f"NOT ({service} AND NOT protoPayload.methodName=~"
-        self.assertTrue(self.CLAUSE.startswith(prefix), self.CLAUSE)
-        pattern = self.CLAUSE[len(prefix):].removesuffix(")").strip('"')
+        compute = instance_metadata._compute_audit_clause(instance_metadata.KEPT_COMPUTE_METHODS)
+        self.assertTrue(self.CLAUSE.startswith(f"{compute} AND "), self.CLAUSE)
+        self.assertTrue(compute.startswith(prefix), compute)
+        pattern = compute[len(prefix):].removesuffix(")").strip('"')
         for method in instance_metadata.KEPT_COMPUTE_METHODS:
             with self.subTest(method=method):
                 self.assertRegex(f"v1.compute.{method}", pattern)
@@ -398,9 +443,32 @@ class ComputeAuditClauseTest(unittest.TestCase):
                        "v1.compute.instanceGroupManagers.createInstances",
                        "v1.compute.regionInstanceGroupManagers.resize", "v1.compute.instanceGroupManagers.resize",
                        "v1.compute.instances.setLabelsX",
-                       "v1.compute.instances.aMethodAddedLater", "compute.instances.preempted", ""):
+                       "v1.compute.instances.aMethodAddedLater", "compute.instances.update", ""):
             with self.subTest(method=method):
                 self.assertNotRegex(method, pattern)
+
+    def test_only_listed_container_methods_come_back(self):
+        service = instance_metadata.CONTAINER_SERVICE_TERM
+        prefix = f"NOT ({service} AND NOT protoPayload.methodName=~"
+        container = instance_metadata._container_audit_clause(instance_metadata.KEPT_CONTAINER_METHODS)
+        self.assertTrue(self.CLAUSE.endswith(f" AND {container}"), self.CLAUSE)
+        self.assertTrue(container.startswith(prefix), container)
+        pattern = container[len(prefix):].removesuffix(")").strip('"')
+        for method in instance_metadata.KEPT_CONTAINER_METHODS:
+            with self.subTest(method=method):
+                self.assertRegex(f"google.container.v1.ClusterManager.{method}", pattern)
+                self.assertRegex(f"google.container.v1beta1.ClusterManager.{method}", pattern)
+        for method in ("google.container.v1.ClusterManager.CreateCluster",
+                       "google.container.v1.ClusterManager.CreateNodePool",
+                       "google.container.v1.ClusterManager.UpdateCluster",
+                       "google.container.v1.ClusterManager.UpdateNodePool",
+                       "google.container.v1.ClusterManager.SetNodePoolSizeX",
+                       "google.container.v1.ClusterManager.AMethodAddedLater", ""):
+            with self.subTest(method=method):
+                self.assertNotRegex(method, pattern)
+
+    def test_an_empty_container_list_leaves_out_every_container_entry(self):
+        self.assertEqual(f"NOT {instance_metadata.CONTAINER_SERVICE_TERM}", instance_metadata._container_audit_clause(()))
 
     def test_an_empty_list_leaves_out_every_compute_entry(self):
         self.assertEqual(f"NOT {instance_metadata.COMPUTE_SERVICE_TERM}", instance_metadata._compute_audit_clause(()))

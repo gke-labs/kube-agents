@@ -47,6 +47,10 @@ type teamsPress struct {
 	Choice *int   `json:"choice"`
 	Label  string `json:"label"`
 	Next   bool   `json:"next"`
+	// Gateway is a gateway-owned choice's press (chatmsg.Choice.Gateway):
+	// the presser's message alone, and never authority, since the press
+	// carries it.
+	Gateway bool `json:"gateway"`
 	// Verb, Row and Tasks are a board row press's: the action, the row's
 	// index among its message's rows, and the row's card ids
 	// (teams_board.go).

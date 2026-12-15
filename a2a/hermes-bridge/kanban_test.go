@@ -434,6 +434,53 @@ func TestSynthesizeCardAnswer_CapsPromptOnUTF8Boundary(t *testing.T) {
 	}
 }
 
+// A synthesis turn the server refused at its concurrent-run cap is sent
+// again with the same Idempotency-Key, and the answer is the synthesis once
+// the cap admits it, not the cards' joined reports.
+func TestSynthesizeCardAnswer_RunCapRefusalIsRetried(t *testing.T) {
+	var attempts atomic.Int32
+	stub := newAPIStub(t, func(w http.ResponseWriter, _ *http.Request, c apiCall) {
+		if attempts.Add(1) == 1 {
+			refuseAtRunCap(w, "1")
+			return
+		}
+		writeCompletion(w, c.sessionID, "synthesized fleet summary")
+	})
+	b := &Bridge{
+		cfg: Config{
+			APIURL:         stub.srv.URL + "/v1/chat/completions",
+			APIKey:         testAPIKey,
+			APIModel:       DefaultAPIModel,
+			APIRunCapRetry: time.Minute,
+		},
+		apiClient: stub.srv.Client(),
+		// New's cap, which sendTurn's read of the refusal takes.
+		responseCap: apiResponseCap,
+	}
+	run := &taskRun{
+		origin: &lib.Envelope{TaskID: "task-synth-runcap", ContextID: "ctx-synth-runcap"},
+		state:  stateRunning,
+	}
+	cards := []kanbanCardRow{
+		{ID: "t_1", Title: "Cluster 1", Status: "done", Result: "Nodes Ready"},
+		{ID: "t_2", Title: "Cluster 2", Status: "done", Result: "Pods Healthy"},
+	}
+
+	got := b.synthesizeCardAnswer(run, context.Background(), "a2a-ctx-synth-runcap", 1, "ack", cards, []string{"Nodes Ready", "Pods Healthy"})
+	if got != "synthesized fleet summary" {
+		t.Fatalf("synthesizeCardAnswer = %q, want the synthesis the cap admitted on the second attempt", got)
+	}
+	calls := stub.seen()
+	if len(calls) != 2 {
+		t.Fatalf("synthesis requests = %d, want 2: the refusal, then the admitted attempt", len(calls))
+	}
+	for i, c := range calls {
+		if c.idempotency != "task-synth-runcap/synth-1" {
+			t.Errorf("request %d Idempotency-Key = %q, want task-synth-runcap/synth-1 on every attempt", i, c.idempotency)
+		}
+	}
+}
+
 func TestSynthesizeCardAnswer_CancelStopsHermesTurn(t *testing.T) {
 	reqArrived := make(chan struct{})
 	stopCalled := make(chan string, 1)

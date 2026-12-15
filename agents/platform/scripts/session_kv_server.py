@@ -25,6 +25,7 @@ import urllib.error
 import urllib.request
 import uuid
 from datetime import datetime, timedelta, timezone
+from http import HTTPStatus
 from typing import Any, Callable, Dict, NamedTuple, Optional, Sequence, Set
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout, wait as futures_wait
 from contextlib import ExitStack, asynccontextmanager, closing, nullcontext
@@ -39,6 +40,7 @@ import board_snapshot
 import chat_notify
 import clean_merges
 import dial_state
+import findings_key
 from fix_recipes import registry as fix_recipes_registry
 import cron_schedule
 import findings_nudge_card
@@ -866,6 +868,30 @@ def verify_api_key(
         raise HTTPException(status_code=401, detail="invalid or missing API key")
 
 
+def _is_findings_key(authorization: str, x_api_key: str) -> bool:
+    return findings_key.matches(_presented_api_key(authorization, x_api_key), _expected_api_key())
+
+
+def verify_findings_key(
+    authorization: str = Header(default=""),
+    x_api_key: str = Header(default=""),
+) -> None:
+    """Admit the pod's session-KV key, or the findings key, on the findings routes.
+
+    The findings key (``findings_key.derive``) is the key the planned findings
+    listener in agent-api-auth is to forward with, and only the routes under
+    ``/v1/findings`` take it, so a path check in front of it is not the only
+    limit of what the key reaches. Fails closed as :func:`verify_api_key`
+    does: with the session-KV key unset there is no findings key, and every
+    request is refused.
+    """
+    try:
+        verify_api_key(authorization, x_api_key)
+    except HTTPException as refused:
+        if refused.status_code != HTTPStatus.UNAUTHORIZED or not _is_findings_key(authorization, x_api_key):
+            raise
+
+
 # Identity fields that predate pseudonymisation. `user_id` is only plaintext on
 # Google Chat, where it *is* the address, so it is matched on content rather
 # than dropped outright — a Slack member id is opaque and stays.
@@ -1199,6 +1225,9 @@ FIX_PR_REMINDER_SEND_TIMEOUT_S = 30.0
 INCIDENT_APPLY_CARD_WINDOW_S = 1800
 # How many of a thread's most recent `apply`s are read for their fix cards.
 INCIDENT_APPLIES_SCANNED = 5
+# incident_applies' columns for the fix card's own subscription, when the
+# apply came through the A2A gateway (record_incident_apply, #4381).
+INCIDENT_APPLY_CARD_COLUMNS = ("card_chat_id", "card_thread_id")
 
 # The `kind` a drift record carries, set by the drift detector
 # (`injectKindDrift` in k8s-operator/cmd/drift-detector/inject.go). It is the
@@ -1831,6 +1860,27 @@ def init_db() -> None:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_incident_applies_thread ON incident_applies (chat_id, thread_id, applied_at)"
             )
+            # The subscription the `apply`'s fix card carries, when it is not
+            # the incident's thread: an A2A gateway turn's card is subscribed
+            # to its session and conversation key (kanban_event_routing
+            # ._conversation_route), which the hermes-bridge sends (#4381).
+            # Nullable and added in place, so a row the hook wrote, and every
+            # row from before the columns, still matches on the thread alone.
+            # Each ALTER TABLE stays a string literal so check_sqlite_query_plans.py
+            # does not count it as an unreadable dynamic statement.
+            apply_columns = {row[1] for row in conn.execute("PRAGMA table_info(incident_applies)")}
+            if "card_chat_id" not in apply_columns:
+                try:
+                    conn.execute("ALTER TABLE incident_applies ADD COLUMN card_chat_id TEXT")
+                except sqlite3.OperationalError as exc:
+                    if _SQLITE_DUPLICATE_COLUMN_SUBSTR not in str(exc).lower():
+                        raise
+            if "card_thread_id" not in apply_columns:
+                try:
+                    conn.execute("ALTER TABLE incident_applies ADD COLUMN card_thread_id TEXT")
+                except sqlite3.OperationalError as exc:
+                    if _SQLITE_DUPLICATE_COLUMN_SUBSTR not in str(exc).lower():
+                        raise
             # Every event the watcher forwards, whether or not it was announced
             # in chat. This is the only durable record of one: the watcher's
             # dedup snapshot is a rolling window of *active* incidents keyed by
@@ -2483,9 +2533,11 @@ class FixPullRequest(NamedTuple):
     url: str
 
 
-def _incident_apply_times(session_id: str) -> tuple[str, str, list[float]]:
-    """The incident's thread (chat_id, thread_id) and its most recent `apply` times, newest first.
+def _incident_apply_times(session_id: str) -> tuple[str, str, list[tuple[float, Optional[str], Optional[str]]]]:
+    """The incident's thread (chat_id, thread_id) and its most recent `apply`s, newest first.
 
+    Each `apply` is its time and the fix card's own subscription, (None, None)
+    unless the A2A gateway's bridge recorded one (INCIDENT_APPLY_CARD_COLUMNS).
     Empty when the session has no thread or the thread no `apply`.
     Best-effort, as _incident_pull_request_urls is.
     """
@@ -2495,14 +2547,14 @@ def _incident_apply_times(session_id: str) -> tuple[str, str, list[float]]:
     try:
         with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=INCIDENT_FOLD_DB_TIMEOUT_S)) as conn:
             rows = conn.execute(
-                "SELECT applied_at FROM incident_applies WHERE chat_id = ? AND thread_id = ? "
-                "ORDER BY applied_at DESC LIMIT ?",
+                "SELECT applied_at, card_chat_id, card_thread_id FROM incident_applies "
+                "WHERE chat_id = ? AND thread_id = ? ORDER BY applied_at DESC LIMIT ?",
                 (chat_id, thread_id, INCIDENT_APPLIES_SCANNED),
             ).fetchall()
     except Exception as exc:
         logger.warning(f"Could not read session {session_id}'s applies: {exc!r}")
         return chat_id, thread_id, []
-    return chat_id, thread_id, [float(applied_at) for (applied_at,) in rows]
+    return chat_id, thread_id, [(float(at), card_chat, card_thread) for (at, card_chat, card_thread) in rows]
 
 
 def _incident_pull_request_urls(session_id: str) -> list[str]:
@@ -2528,9 +2580,12 @@ def _incident_pull_request_urls(session_id: str) -> list[str]:
         "SELECT e.payload FROM task_events e JOIN tasks t ON t.id = e.task_id "
         "WHERE e.kind = ? AND t.session_id = ? ORDER BY e.created_at DESC, e.id DESC"
     )
+    # The card carries the incident's thread (the Hermes gateway's front door)
+    # or, for an `apply` through the A2A gateway, the subscription its bridge
+    # recorded with it; a row with no card address matches the thread alone.
     apply_card_sql = (
         "SELECT t.id FROM tasks t JOIN kanban_notify_subs s ON s.task_id = t.id "
-        "WHERE s.chat_id = ? AND s.thread_id = ? AND t.assignee = ? "
+        "WHERE ((s.chat_id = ? AND s.thread_id = ?) OR (s.chat_id = ? AND s.thread_id = ?)) AND t.assignee = ? "
         "AND t.created_at >= ? AND t.created_at <= ? ORDER BY t.created_at, t.id LIMIT 1"
     )
     card_sql = (
@@ -2544,10 +2599,11 @@ def _incident_pull_request_urls(session_id: str) -> list[str]:
             # Its own guard, so a board this read cannot use still answers
             # with the incident session's cards above.
             try:
-                for applied_at in applied:
+                for applied_at, card_chat_id, card_thread_id in applied:
                     card = conn.execute(
                         apply_card_sql,
-                        (chat_id, thread_id, INCIDENT_PR_ASSIGNEE, applied_at, applied_at + INCIDENT_APPLY_CARD_WINDOW_S),
+                        (chat_id, thread_id, card_chat_id, card_thread_id,
+                         INCIDENT_PR_ASSIGNEE, applied_at, applied_at + INCIDENT_APPLY_CARD_WINDOW_S),
                     ).fetchone()
                     if card:
                         payloads += [row[0] for row in conn.execute(card_sql, (PR_OPENED_EVENT_KIND, card[0])).fetchall()]
@@ -9633,6 +9689,11 @@ def record_incident_apply(body: Dict[str, Any]) -> Dict[str, str]:
     chat_id, thread_id = body.get("chat_id"), body.get("thread_id")
     if not (chat_id and thread_id):
         raise HTTPException(status_code=400, detail="chat_id, thread_id required")
+    # The fix card's own subscription, sent by the hermes-bridge for a turn on
+    # the A2A gateway; both or neither, so the hold never matches half an address.
+    card_chat_id, card_thread_id = body.get("card_chat_id") or None, body.get("card_thread_id") or None
+    if (card_chat_id is None) != (card_thread_id is None):
+        raise HTTPException(status_code=400, detail="card_chat_id and card_thread_id go together")
     with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=INCIDENT_FOLD_DB_TIMEOUT_S)) as conn:
         with conn:
             if not conn.execute(
@@ -9640,8 +9701,9 @@ def record_incident_apply(body: Dict[str, Any]) -> Dict[str, str]:
             ).fetchone():
                 raise HTTPException(status_code=404, detail="no incident for thread")
             conn.execute(
-                "INSERT INTO incident_applies (chat_id, thread_id, applied_at) VALUES (?, ?, ?)",
-                (chat_id, thread_id, time.time()),
+                "INSERT INTO incident_applies (chat_id, thread_id, applied_at, card_chat_id, card_thread_id) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (chat_id, thread_id, time.time(), card_chat_id, card_thread_id),
             )
     return {"status": "recorded"}
 
@@ -12128,7 +12190,7 @@ def _findings_write(operation, *args, **kwargs) -> Any:
         raise HTTPException(status_code=503, detail=f"the findings queue is busy: {exc}") from None
 
 
-@app.post("/v1/findings", dependencies=[Depends(verify_api_key)])
+@app.post("/v1/findings", dependencies=[Depends(verify_findings_key)])
 def register_findings(body: Dict[str, Any]) -> Dict[str, Any]:
     """Upsert a batch of findings under §5.2's per-state rules.
 
@@ -12193,13 +12255,13 @@ def get_clean_merges(repo: str = "") -> Dict[str, Any]:
         raise HTTPException(status_code=503, detail=f"the post-merge records could not be read: {exc}") from None
 
 
-@app.get("/v1/findings/ranked", dependencies=[Depends(verify_api_key)])
+@app.get("/v1/findings/ranked", dependencies=[Depends(verify_findings_key)])
 def get_ranked_findings() -> Dict[str, Any]:
     with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=5.0)) as conn:
         return {"findings": findings_queue.ranked_findings(conn)}
 
 
-@app.get("/v1/findings", dependencies=[Depends(verify_api_key)])
+@app.get("/v1/findings", dependencies=[Depends(verify_findings_key)])
 def get_findings(
     cluster: str = "", state: str = "", severity: str = "", limit: int = 200, project: str = "", check_prefix: str = ""
 ) -> Dict[str, Any]:
@@ -12211,7 +12273,7 @@ def get_findings(
     return {"findings": findings}
 
 
-@app.post("/v1/findings/{finding_id}/surfaced", dependencies=[Depends(verify_api_key)])
+@app.post("/v1/findings/{finding_id}/surfaced", dependencies=[Depends(verify_findings_key)])
 def mark_finding_surfaced(finding_id: str, body: Dict[str, Any] | None = None) -> Dict[str, Any]:
     """After the send. `publisher`, `added_class` and `run` are sent by a paced publisher alone (§7.2).
 
@@ -12230,7 +12292,7 @@ def mark_finding_surfaced(finding_id: str, body: Dict[str, Any] | None = None) -
     )
 
 
-@app.get("/v1/findings/additions", dependencies=[Depends(verify_api_key)])
+@app.get("/v1/findings/additions", dependencies=[Depends(verify_findings_key)])
 def get_finding_additions(day: str = "") -> Dict[str, Any]:
     """Items added on a UTC day (default today) by class, and the line of each, across every state (§7.2)."""
     day = day or datetime.now(timezone.utc).date().isoformat()
@@ -12241,19 +12303,19 @@ def get_finding_additions(day: str = "") -> Dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from None
 
 
-@app.patch("/v1/findings/{finding_id}", dependencies=[Depends(verify_api_key)])
+@app.patch("/v1/findings/{finding_id}", dependencies=[Depends(verify_findings_key)])
 def patch_finding(finding_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
     """The three human transitions (§3.2), the early end of a snooze, and PR reconciliation."""
     return _findings_write(findings_queue.patch_finding, finding_id, body)
 
 
-@app.post("/v1/findings/expire-snoozes", dependencies=[Depends(verify_api_key)])
+@app.post("/v1/findings/expire-snoozes", dependencies=[Depends(verify_findings_key)])
 def expire_finding_snoozes() -> Dict[str, Any]:
     """Return every finding whose `snoozed_until` has lapsed to `surfaced` (§3.2)."""
     return {"expired": _findings_write(findings_queue.expire_snoozes)}
 
 
-@app.post("/v1/findings/{finding_id}/verified", dependencies=[Depends(verify_api_key)])
+@app.post("/v1/findings/{finding_id}/verified", dependencies=[Depends(verify_findings_key)])
 def record_finding_verification(finding_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
     """§7.4's three outcomes: still_failing, resolved, unverifiable."""
     return _findings_write(
@@ -12266,7 +12328,7 @@ def record_finding_verification(finding_id: str, body: Dict[str, Any]) -> Dict[s
     )
 
 
-@app.get("/v1/findings/publication/{publisher}", dependencies=[Depends(verify_api_key)])
+@app.get("/v1/findings/publication/{publisher}", dependencies=[Depends(verify_findings_key)])
 def get_queue_publication(publisher: str) -> Dict[str, Any]:
     with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=5.0)) as conn:
         row = findings_queue.get_publication(conn, publisher)
@@ -12275,7 +12337,7 @@ def get_queue_publication(publisher: str) -> Dict[str, Any]:
     return row
 
 
-@app.put("/v1/findings/publication/{publisher}", dependencies=[Depends(verify_api_key)])
+@app.put("/v1/findings/publication/{publisher}", dependencies=[Depends(verify_findings_key)])
 def put_queue_publication(publisher: str, body: Dict[str, Any]) -> Dict[str, Any]:
     return _findings_write(findings_queue.put_publication, publisher, body)
 

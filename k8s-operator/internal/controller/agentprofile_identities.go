@@ -183,6 +183,7 @@ func reservedProfileServiceAccounts(agent *agentv1alpha1.PlatformAgent) map[stri
 		scopePublisherName(agent):             "the scope publisher's ServiceAccount, the broker's scope caller",
 		a2aDispatcherName(agent):              "the profile dispatcher's ServiceAccount, which carries its bus principal and Jobs RBAC",
 		teamsInboundName(agent):               "the Teams inbound receiver's ServiceAccount, the broker's teams-inbound caller",
+		webConsoleServiceAccountName(agent):   "the web console's ServiceAccount, which carries its bus principal",
 	}
 }
 
@@ -251,6 +252,25 @@ func sortedOldestFirst(profiles []agentv1alpha1.AgentProfile) []agentv1alpha1.Ag
 	return sorted
 }
 
+// boundProfileUnattendedTier is the first tier of the unattended mode that p,
+// a narrowed copy with spec.targetShape, lists; "" for a profile with no mark
+// or with no such tier. It reads each listed tier, not only the one that
+// renders: decideTiers leaves out two such tiers that conflict, and the
+// profile that lists them is refused all the same.
+func boundProfileUnattendedTier(p *agentv1alpha1.AgentProfile) string {
+	if p.Spec.TargetShape == "" {
+		return ""
+	}
+	tier, _, _ := strings.Cut(p.Annotations[listedUnattendedTiersAnnotation], ",")
+	return tier
+}
+
+// boundProfileTierRefusal refuses a profile with spec.targetShape that lists
+// tier, a tier of the unattended mode.
+func boundProfileTierRefusal(tier string) agentProfileResolution {
+	return agentProfileResolution{refused: fmt.Errorf("spec.targetShape is set, and allowedTiers lists %q, a tier of the unattended mode: a profile with spec.targetShape takes no unattended-mode tier", tier), reason: reasonAgentProfileInvalid}
+}
+
 // resolveOneAgentProfile decides one profile's identities, recording each
 // ServiceAccount it claims in claimedBy, so a later profile naming one is
 // refused. A profile is refused whole: one tier it can't render leaves the
@@ -269,6 +289,14 @@ func resolveOneAgentProfile(p *agentv1alpha1.AgentProfile, agent *agentv1alpha1.
 		// available (renderableHarness), every profile is refused here and
 		// dispatch has nothing to send it.
 		return agentProfileResolution{refused: agentProfileHarnessRefusal(p.Spec.Harness.Type), reason: reasonAgentProfileHarnessNotSupported}
+	case boundProfileUnattendedTier(p) != "":
+		// The CRD refuses the tier name unattended for a profile with
+		// spec.targetShape. It reads the name only, so a Tier of the
+		// unattended mode under another name is refused here, and so is the
+		// built-in name that an edited CRD admitted
+		// (docs/designs/profile-namespace-bound.md, "The profile and the
+		// binding").
+		return boundProfileTierRefusal(boundProfileUnattendedTier(p))
 	case malformedTopicGrant(p) != "":
 		return agentProfileResolution{refused: fmt.Errorf("topic grant %q is not shared.{topic} or agent.{agent}.{topic}", malformedTopicGrant(p)), reason: reasonAgentProfileInvalid}
 	case foreignPublishTopic(p) != "":
@@ -464,6 +492,38 @@ func ReservedServiceAccountOverride(agent *agentv1alpha1.PlatformAgent) string {
 		}
 	}
 	return ""
+}
+
+// restrictedServiceAccountNames are ServiceAccount names the broker may not
+// run as: the names of the cluster's own highest-privilege identities.
+var restrictedServiceAccountNames = map[string]bool{
+	"cluster-admin": true,
+	"system:admin":  true,
+}
+
+// RestrictedServiceAccountName reports whether spec.security.serviceAccountName
+// may not be name. One rule for both: the webhook refuses such a name at
+// admission, and RestrictedServiceAccountOverride parks the reconcile before
+// any ServiceAccount is written, as ReservedServiceAccountOverride does. It is
+// a name check, not RBAC enforcement.
+func RestrictedServiceAccountName(name string) bool {
+	return restrictedServiceAccountNames[name]
+}
+
+// RestrictedServiceAccountMessage is the refusal for a restricted name, the
+// same text from the webhook and the controller.
+func RestrictedServiceAccountMessage(name string) string {
+	return fmt.Sprintf("binding to privileged service account %q is forbidden", name)
+}
+
+// RestrictedServiceAccountOverride returns why spec.security.serviceAccountName
+// names a ServiceAccount the broker may not run as (RestrictedServiceAccountName),
+// or "" when it does not.
+func RestrictedServiceAccountOverride(agent *agentv1alpha1.PlatformAgent) string {
+	if agent.Spec.Security == nil || !RestrictedServiceAccountName(agent.Spec.Security.ServiceAccountName) {
+		return ""
+	}
+	return RestrictedServiceAccountMessage(agent.Spec.Security.ServiceAccountName)
 }
 
 // operatorServiceAccountNames are the ServiceAccounts the operator mints for its

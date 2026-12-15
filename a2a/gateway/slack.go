@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/chatmsg"
 	"github.com/slack-go/slack"
 	"github.com/slack-go/slack/slackevents"
 	"github.com/slack-go/slack/socketmode"
@@ -1022,8 +1023,8 @@ func (s *SlackAdapter) EditNotifyMessage(channel, thread, messageID string, m Ou
 	return s.EditMessage(slackConversationID(slackChannelTypeChannel, channel, thread), messageID, m)
 }
 
-// slackIsHomeChannelID is lib.SlackIsHomeChannelID, the shape the Hermes
-// bridge holds a schedule destination to as well: a public ("C...") or
+// slackIsHomeChannelID is lib.SlackIsHomeChannelID, the shape a schedule
+// destination is held to as well, by this gateway and by the Hermes bridge: a public ("C...") or
 // private ("G...") channel id. A DM ("D...") is not a home channel.
 func slackIsHomeChannelID(id string) bool { return lib.SlackIsHomeChannelID(id) }
 
@@ -1164,7 +1165,8 @@ func (s *SlackAdapter) editMessage(channel, conversation, messageID string, m Ou
 	} else {
 		opts, err = slackMessageOptions(m)
 	}
-	if line := s.answeredLine(channel, messageID); line != "" && (m.Chat == nil || !asksQuestion(m.Chat.Choices)) {
+	if line := s.answeredLine(channel, messageID); line != "" && (m.Chat == nil || !asksQuestion(m.Chat.Choices)) &&
+		!chatmsg.MessageGatewayOwned(m.Chat) {
 		// An answered question edited again without its choices (the card
 		// settling it on the notify route, laid out or as text) keeps the
 		// line that names who answered.

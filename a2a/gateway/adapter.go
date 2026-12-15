@@ -30,6 +30,11 @@ type InboundMessage struct {
 	Kind string
 	// AuthorID is the sender id in the backend's own identity vocabulary.
 	AuthorID string
+	// ConsolePerson is the subject of the ingress login token a console
+	// frame carried, as the gateway verified it (#9208); empty when the frame
+	// carried none or the gateway checks none. AuthorID is then
+	// consolePersonPrefix plus it, so the turn's requester is that person.
+	ConsolePerson string
 	// MessageID is the backend-native message id, recorded against the
 	// correlationId in the ingress log so the audit chain runs chat message ->
 	// correlationId -> every hop -> change.
@@ -110,6 +115,18 @@ type InboundMessage struct {
 	// False for a typed message, and for every backend but Slack, Google
 	// Chat and Teams.
 	Click bool
+	// GatewayPress marks a Click on a choice the gateway owns
+	// (chatmsg.Choice.Gateway, #8959): the gateway, not the adapter, settles
+	// the message it was pressed on, and a press it finds no open prompt
+	// for is dropped rather than read as a turn, since nobody typed it.
+	// Set by the three adapters that draw such choices; never authority.
+	GatewayPress bool
+	// Clicked, beside Click, is the id of the message the clicked button is
+	// on, as the adapter's post of that message returned it. A click that
+	// opens a turn in a chat thread is under the report the notify route
+	// posted as that message and no other, whatever the thread's newest is
+	// (relayedReport). Empty on every message that is not a choice click.
+	Clicked string
 	// Answer marks a typed message that answers a question the conversation
 	// has open (one the adapter laid out with choices). Like a click, it
 	// continues that ask's work rather than starting an ask of its own, so
@@ -269,10 +286,17 @@ type MarkObserver interface {
 // it goes on as a turn) or was dropped. A backend that has to act on the
 // message itself -- the Slack adapter rewriting a clicked question to say
 // who answered, or titling the thread -- must not act for a sender the
-// gateway drops, and only the gateway holds the principal map. Called once
-// per message, on the conversation's inbox worker before the session lock
-// is taken: record and return. A shortcut's turn is told to a
-// ShortcutVerifiedObserver instead, when the adapter is one.
+// gateway drops, and only the gateway holds the principal map. A verified
+// click on an incident option that the gateway refuses (a task is running,
+// a turn waits at the session cap, or the cap refuses the click's own turn)
+// is reported as dropped too: no turn
+// runs, so the clicked message must keep its buttons. Called once per
+// message, and again for each retry of a turn from the session cap's line,
+// on the conversation's inbox worker: before the session lock is
+// taken, but for a verified option click, whose word waits until routeTurn
+// has decided, under the lock (optionClickVerdict). Record and return. A
+// shortcut's turn is told to a ShortcutVerifiedObserver instead, when the
+// adapter is one.
 type VerifiedObserver interface {
 	InboundVerified(conversation, messageID string, verified bool)
 }
@@ -357,6 +381,21 @@ type WholeLineAnswerer interface {
 	AnswersWholeOnLine(conversation string) bool
 }
 
+// HandOffObserver is the optional extension an Adapter implements when its
+// caller is a program that grades a turn's answer: the inject door. It is told,
+// just ahead of the chain's terminal (TaskObserver.TaskTerminal), that the
+// chain's turn handed the ask to cards, so the turn's own result is the
+// hand-off acknowledgement and a card's report is the answer. Every chat
+// backend shows the acknowledgement as it always has and implements none.
+// Asked per conversation, so a wrapper (the mux, the side door) forwards it
+// to the backend that owns the conversation, and to nothing else.
+type HandOffObserver interface {
+	// ObservesHandOffs is whether conversation's backend takes the mark,
+	// so the relay keeps it on the chain's root only where it is read.
+	ObservesHandOffs(conversation string) bool
+	TaskHandedOff(conversation, taskID string)
+}
+
 // PieceSizer names the most bytes one post or edit to conversation carries
 // A backend that does not implement it takes discordChunk, Discord's cap,
 // which every other backend fits under; one whose cap is far above it
@@ -375,6 +414,16 @@ func pieceSizeOf(a any, conversation string) int {
 		}
 	}
 	return discordChunk
+}
+
+// ContinuationPoster is the optional extension an Adapter implements to be
+// told which posts continue the message before them: the chunks after the
+// first of one long message (chatChunks). The inject door records it, so an
+// eval reading its transcript joins a message's chunks as one and keeps
+// separate messages apart (#9076). A backend that shows each post as its own
+// message has no use for it.
+type ContinuationPoster interface {
+	PostContinuation(conversation, text string) (string, error)
 }
 
 // OutMessage is one post or edit as a value: the text, and the chat message
@@ -404,16 +453,23 @@ type OutMessage struct {
 	// this message, naming that task, and an edit without Stop takes it
 	// off, which is the terminal edit; every other backend ignores it.
 	Stop string
-	// Profile, on a top-level profile task's status line (Stop set), is the
-	// AgentProfile the task was published to. A console client cannot see
-	// a profile's submission (a2a.submit is not on its account), so the
-	// console door names the task and its profile on the frame for it to
-	// follow; every other backend ignores it.
+	// Profile, on a profile task's status line (Stop set), top-level or a
+	// delegated child, is the AgentProfile the task was published to. A
+	// console client cannot see a profile's submission (a2a.submit is not on
+	// its account), so the console door names the task and its profile on
+	// the frame for it to follow (#9238); every other backend ignores it.
 	Profile string
-	// InReplyTo, on that same line, is the backend message id of the turn
-	// that started the task, so a console client takes the task its own turn
-	// started and not another turn's on the same conversation.
+	// InReplyTo, on a top-level profile task's line only, is the backend
+	// message id of the turn that started the task, so a console client takes
+	// the task its own turn started and not another turn's on the same
+	// conversation. A child's line has none, which is how a client tells it
+	// from the turn's own.
 	InReplyTo string
+	// Continues says the text continues the message posted just before it:
+	// a chunk after the first of one long message (chatChunks). Only a
+	// backend that records it (ContinuationPoster) reads it; every other
+	// backend posts the text as it always has.
+	Continues bool
 }
 
 // ErrTextOnly is a backend's answer to a message value with a chat message

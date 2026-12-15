@@ -4,8 +4,8 @@ The PlatformAgent CR gains one volume projecting `redaction.yaml` out of the
 `litellm-config` ConfigMap and one read-only mount of it at the fixed path the agent
 image looks for (`DEFAULT_RULE_FILE` in `deploy/docker/patches/credential_redaction.py`).
 The file's presence is the switch: the operator admits no path-valued variable through
-`spec.deployment.env`, so there is no env entry. Off, the default, the CR carries neither,
-so the render is what it was.
+`spec.deployment.env`, so there is no env entry. On by default (#8467); set off, the CR carries
+neither.
 
 Run: python3 -m unittest discover -s tests -p 'test_chart_disk_redaction.py' -v
 """
@@ -53,8 +53,12 @@ def _render(*overrides: str) -> dict:
 
 @unittest.skipUnless(_HELM, "helm not on PATH")
 class DiskRedactionRenderTest(unittest.TestCase):
-    def test_off_by_default_the_cr_carries_none_of_it(self):
-        deployment = _render()["spec"]["deployment"]
+    def test_on_by_default(self):
+        # #8467: the default render projects the rule file, as an explicit true does.
+        self.assertEqual(_render()["spec"]["deployment"], _render("litellm.redaction.enabled=true")["spec"]["deployment"])
+
+    def test_explicitly_off_the_cr_carries_none_of_it(self):
+        deployment = _render("litellm.redaction.enabled=false")["spec"]["deployment"]
         self.assertNotIn("env", deployment)
         self.assertNotIn("extraVolumes", deployment)
         self.assertNotIn("extraVolumeMounts", deployment)

@@ -135,7 +135,8 @@ type a2aAgentCard struct {
 	// order, and nothing else of an entry (no path, no timeout).
 	Scripts []string `json:"scripts,omitempty"`
 	// Concurrency is lib.AgentCard.Concurrency, from spec.concurrency: the
-	// most of the profile's tasks that run at once.
+	// most of the profile's tasks of one kind (top-level or delegated) that
+	// run at once.
 	Concurrency int32 `json:"concurrency,omitempty"`
 }
 

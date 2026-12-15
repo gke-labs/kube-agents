@@ -184,8 +184,11 @@ type gatewayScenario struct {
 	// another profile (a delegate artifact) and then finishes with its own
 	// result, as a profile parent does once its children end.
 	profileDelegates bool
-	decoys           bool      // before the root: another conversation's turn, a delegated child here, an earlier turn's late submission, and a cancel here
-	frames           *frameLog // when set, every frame the gateway reads is recorded
+	// profileHeld, on an addressed turn: nothing reaches the root's stream,
+	// as for a profile task held in its queue.
+	profileHeld bool
+	decoys      bool      // before the root: another conversation's turn, a delegated child here, an earlier turn's late submission, and a cancel here
+	frames      *frameLog // when set, every frame the gateway reads is recorded
 	// after, when set, runs once the turn's tasks are published, on its
 	// own goroutine, with the gateway's connection: a card's posts come
 	// from there (publishNotify).
@@ -201,6 +204,10 @@ type gatewayScenario struct {
 	// gateway publishes on can produce. A delay inside noticeSettle is the
 	// notice the window exists to catch; past it, the notice is dropped.
 	lateNotice time.Duration
+	// ack, when set, is the acknowledgement notice posted for every turn in
+	// place of "Working on it…": with root giving turns one task, the same
+	// words each time, as a steer's acknowledgement is.
+	ack string
 	// refuseProfiles maps an addressee to the reason the gateway refuses a
 	// turn naming it (an unknown profile, a tier it doesn't run at, a
 	// target out of scope): a notice and no task, as the console door's
@@ -304,6 +311,9 @@ func runFakeGateway(t *testing.T, url string, js jetstream.JetStream, sc gateway
 				publishStatus(t, js, addressed.Addressee, root, lib.StateCompleted, true)
 				return
 			}
+			if sc.profileHeld {
+				return
+			}
 			publishRun(t, js, addressed.Addressee, root, answerText, sc.finish)
 			return
 		}
@@ -326,8 +336,12 @@ func runFakeGateway(t *testing.T, url string, js jetstream.JetStream, sc gateway
 		// console relay does (kind "result"), is not a notice about this
 		// turn and must not be taken for one.
 		_ = nc.Publish(fmt.Sprintf(consoleOutSubject, token), mustJSON(t, ConsoleOutFrame{MessageID: "r-task-earlier", Text: "an earlier answer", Kind: "result"}))
+		ack := "Working on it…"
+		if sc.ack != "" {
+			ack = sc.ack
+		}
 		if sc.lateNotice == 0 {
-			notice("Working on it…")
+			notice(ack)
 		}
 		root, finish := fmt.Sprintf("task-root%d", i), sc.finish
 		if sc.root != nil {
@@ -347,7 +361,7 @@ func runFakeGateway(t *testing.T, url string, js jetstream.JetStream, sc gateway
 		publishSubmission(t, js, fakeAddressee, root, conv, text, "")
 		if sc.lateNotice > 0 {
 			time.Sleep(sc.lateNotice)
-			notice("Working on it…")
+			notice(ack)
 		}
 		switch {
 		case sc.delegate:
@@ -470,16 +484,7 @@ func TestADelegationsAnswerComesFromTheWakeTask(t *testing.T) {
 func TestAFollowedTaskTooLargeToReadIsReadOnce(t *testing.T) {
 	url, js := bigBus(t)
 	runFakeGateway(t, url, js, gatewayScenario{delegate: true, bigChild: true})
-	var reads atomic.Int32
-	sub, err := js.Conn().Subscribe("$JS.API.CONSUMER.CREATE.>", func(m *nats.Msg) {
-		if strings.Contains(string(m.Data), "task-deleg1") {
-			reads.Add(1)
-		}
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = sub.Unsubscribe() }()
+	creates := watchConsumerCreates(t, js.Conn())
 	b := dial(t, url)
 	convs := NewConversations()
 	s := mustServer(t, SendMessageTool(b, convs))
@@ -487,7 +492,7 @@ func TestAFollowedTaskTooLargeToReadIsReadOnce(t *testing.T) {
 	if res.IsError {
 		t.Fatalf("send_message failed: %s", res.Content[0].Text)
 	}
-	if n := reads.Load(); n != 1 {
+	if n := creates.count(t, "task-deleg1"); n != 1 {
 		t.Errorf("read the over-budget task %d times in a 3s wait; want once", n)
 	}
 	// The turn leaves that task as the conversation's running one, and the
@@ -878,6 +883,7 @@ func TestTurnFate(t *testing.T) {
 		"/feedback":                 {true, nil},
 		"/feedback the bot is slow": {false, []string{"/feedback the bot is slow"}},
 		"/feedback summary":         {true, nil},
+		"/new":                      {false, []string{"/new"}},
 	} {
 		settled, texts := turnFate(text)
 		if settled != want.settled || strings.Join(texts, "|") != strings.Join(want.texts, "|") {
@@ -1537,16 +1543,7 @@ func TestAwaitRunningTurnClearsFinishedStreamedTurn(t *testing.T) {
 func TestStreamingStepsFollowedTaskTooLargeToReadIsReadOnceAndSettles(t *testing.T) {
 	url, js := bigBus(t)
 	runFakeGateway(t, url, js, gatewayScenario{delegate: true, bigChild: true})
-	var reads atomic.Int32
-	sub, err := js.Conn().Subscribe("$JS.API.CONSUMER.CREATE.>", func(m *nats.Msg) {
-		if strings.Contains(string(m.Data), "task-deleg1") {
-			reads.Add(1)
-		}
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = sub.Unsubscribe() }()
+	creates := watchConsumerCreates(t, js.Conn())
 
 	b := dial(t, url)
 	convs := NewConversations().WithEvents(b.Events())
@@ -1590,7 +1587,7 @@ func TestStreamingStepsFollowedTaskTooLargeToReadIsReadOnceAndSettles(t *testing
 		t.Fatalf("expected chain to settle, got still-running result:\n%s", env.Result)
 	}
 	mustContain(t, env.Result, "cluster-a/task-deleg1", "not read")
-	if n := reads.Load(); n != 1 {
+	if n := creates.count(t, "task-deleg1"); n != 1 {
 		t.Errorf("read the over-budget child task %d times during step streaming; want once", n)
 	}
 }
@@ -2614,16 +2611,7 @@ func TestWaitForTurnStepReusesTaskWatchAcrossPollsWithReapDelay(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var created atomic.Int32
-	sub, err := js.Conn().Subscribe("$JS.API.CONSUMER.CREATE.>", func(m *nats.Msg) {
-		if strings.Contains(string(m.Data), rootID) {
-			created.Add(1)
-		}
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = sub.Unsubscribe() }()
+	creates := watchConsumerCreates(t, js.Conn())
 
 	b := dial(t, url)
 	// Use the production 5s reapDelay so releasing a reader on every poll would
@@ -2661,7 +2649,7 @@ func TestWaitForTurnStepReusesTaskWatchAcrossPollsWithReapDelay(t *testing.T) {
 	if stepOut.StillRunning {
 		t.Fatal("expected turn to finish after completed status")
 	}
-	if n := created.Load(); n != 1 {
+	if n := creates.count(t, rootID); n != 1 {
 		t.Errorf("created %d JetStream consumers across 13 polls, want 1", n)
 	}
 }
@@ -3261,19 +3249,7 @@ func TestATooLargeReadOnThePullAStreamedPollsWindowEndsOnIsKept(t *testing.T) {
 
 	root := TaskRef{Addressee: fakeAddressee, TaskID: "task-window-root"}
 	child := TaskRef{Addressee: "cluster-a", TaskID: "task-window-child"}
-	var reads atomic.Int32
-	sub, err := js.Conn().Subscribe("$JS.API.CONSUMER.CREATE.>", func(m *nats.Msg) {
-		if strings.Contains(string(m.Data), child.TaskID) {
-			reads.Add(1)
-		}
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = sub.Unsubscribe() }()
-	if err := js.Conn().Flush(); err != nil {
-		t.Fatal(err)
-	}
+	creates := watchConsumerCreates(t, js.Conn())
 
 	publishSubmission(t, js, fakeAddressee, root.TaskID, "console:window", "delegate", "")
 	publishRun(t, js, fakeAddressee, root.TaskID, "", false)
@@ -3335,10 +3311,7 @@ func TestATooLargeReadOnThePullAStreamedPollsWindowEndsOnIsKept(t *testing.T) {
 	if f := out.Outcome.Followed; len(f) != 1 || f[0].Ref != child || !tooLargeToRead(f[0].Err) {
 		t.Errorf("the settled chain followed %+v; want %s, too large to read", f, child)
 	}
-	if err := js.Conn().Flush(); err != nil {
-		t.Fatal(err)
-	}
-	if n := reads.Load(); n != 1 {
+	if n := creates.count(t, child.TaskID); n != 1 {
 		t.Errorf("read the over-budget child task %d times across the polls; want once", n)
 	}
 }
@@ -3648,4 +3621,56 @@ func TestAnAddressedTurnSkipsAnotherTurnsStatusLine(t *testing.T) {
 	}
 	mustContain(t, res.Content[0].Text, "Task `cluster/task-root1`: **completed**", answerText)
 	mustNotContain(t, res.Content[0].Text, "task-stray", forgedAnswer)
+}
+
+// consumerCreates counts the reads (JetStream consumer creates) a test makes,
+// on a synchronous subscription flushed both ways, as #8616's fix does. The
+// flush when it subscribes has the server hold the interest before the code
+// under test makes its first read, and the flush in count has every create
+// the server routed before it queued on the subscription, so draining it
+// counts them all. A callback subscription without the flushes could miss a
+// read made right after subscribing, or count one after the assertion ran.
+type consumerCreates struct {
+	nc  *nats.Conn
+	sub *nats.Subscription
+}
+
+func watchConsumerCreates(t *testing.T, nc *nats.Conn) *consumerCreates {
+	t.Helper()
+	sub, err := nc.SubscribeSync("$JS.API.CONSUMER.CREATE.>")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sub.Unsubscribe() })
+	if err := nc.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	return &consumerCreates{nc: nc, sub: sub}
+}
+
+// count drains every create routed so far and returns how many of their
+// requests name id. It consumes what it drains, so call it once, after the
+// code under test.
+func (c *consumerCreates) count(t *testing.T, id string) int {
+	t.Helper()
+	if err := c.nc.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for {
+		pending, _, err := c.sub.Pending()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pending == 0 {
+			return n
+		}
+		m, err := c.sub.NextMsg(time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(m.Data), id) {
+			n++
+		}
+	}
 }

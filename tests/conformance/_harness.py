@@ -57,6 +57,8 @@ if str(_SCRIPTS_DIR) not in sys.path:
 # above has already run, and import order inside a module is exactly the kind of
 # invisible precondition that turns into a skipped test later.
 import cluster_metadata_scope  # noqa: E402
+import config_connector_metadata  # noqa: E402
+import container_metadata  # noqa: E402
 import instance_metadata  # noqa: E402
 import command_policy  # noqa: E402
 import credential_proxy  # noqa: E402
@@ -78,6 +80,8 @@ SLACK_UX_CLICKS_MODULE_NAME = "kube_agents_slack_ux_clicks"
 
 # The same, for the image build's config merge.
 MERGE_CONFIGS_MODULE_NAME = "kube_agents_merge_configs"
+# The name findings_key.py is imported under: it needs the standard library only.
+FINDINGS_KEY_MODULE_NAME = "kube_agents_findings_key"
 
 # The published site's content tree. A directory rather than a file, so it is
 # not a Source: D2's assertion is about every page, and a registry would need
@@ -179,6 +183,12 @@ SOURCES: dict[str, Source] = {
         "deploy/shared/docker-entrypoint.sh",
         ("session_kv_server",),
     ),
+    # The findings key (#6669): the key the findings listener forwards with,
+    # which Session KV takes on the findings routes alone.
+    "findings_key": Source(
+        "agents/platform/scripts/findings_key.py",
+        ("def derive(", "LABEL ="),
+    ),
     # --- the image --------------------------------------------------------
     "dockerfile": Source(
         "deploy/docker/Dockerfile",
@@ -206,6 +216,16 @@ SOURCES: dict[str, Source] = {
             "func egressRuleReachesMetadata(",
             "metadataServerAddresses",
         ),
+    ),
+    # The task spans' egress rule on the A2A gateway (#6674): its builder,
+    # and the gateway egress policy that calls it.
+    "a2a_spans_go": Source(
+        "k8s-operator/internal/controller/platformagent_a2a_spans.go",
+        ("func otlpSpanEgressRule(", "a2aSpanCollectorPort ="),
+    ),
+    "a2a_gateway_egress_go": Source(
+        "k8s-operator/internal/controller/platformagent_a2a_gateway_egress.go",
+        ("func buildA2AGatewayEgressPolicyWithCollector(", "otlpSpanEgressRule(collectorNamespace)"),
     ),
     "broker_split_go": Source(
         "k8s-operator/internal/controller/platformagent_broker_split.go",
@@ -238,6 +258,22 @@ SOURCES: dict[str, Source] = {
     "task_confinement": Source(
         "agents/platform/scripts/task_confinement.py",
         ("RULE_TASK_TARGET", "RULE_PROFILE_LOG_READ", "def confine(", "class ConfinementRefusal("),
+    ),
+    # A3 reads kube-proxy's Config Connector node metadata redaction for its
+    # wiring; the suite runs no Go, so the redaction's behaviour is in
+    # k8s-api-proxy/pkg/k8sapiproxy/nodemetadata_test.go.
+    "k8s_api_proxy_nodemetadata_go": Source(
+        "k8s-api-proxy/pkg/k8sapiproxy/nodemetadata.go",
+        ("func isKCCNodeMetadataResource(", "func redactKCCObject(", "func redactAnnotations(",
+         "func redactNodeMetadataObject("),
+    ),
+    "k8s_api_proxy_handler_go": Source(
+        "k8s-api-proxy/pkg/k8sapiproxy/handler.go",
+        ("baseRoundTrip := func(", "return cache.roundTrip(req, baseRoundTrip)"),
+    ),
+    "k8s_api_proxy_policy_go": Source(
+        "k8s-api-proxy/pkg/k8sapiproxy/policy.go",
+        ("func (p Policy) Evaluate(",),
     ),
     "k8s_api_proxy_server_go": Source(
         "k8s-api-proxy/pkg/proxyserver/server.go",
@@ -274,6 +310,10 @@ SOURCES: dict[str, Source] = {
         "k8s-operator/config/rbac/leader_election_role.yaml",
         ("kind: Role", "leader-election-role"),
     ),
+    "operator_schedule_runners": Source(
+        "k8s-operator/internal/controller/schedule_runners.go",
+        ("func scheduleRunnersUsername", "func a2aGatewayRendered"),
+    ),
     "chart_operator_rbac": Source(
         "charts/kube-agents/templates/operator-rbac.yaml",
         # The end marker bounds the generated block. The leader-election Role
@@ -299,6 +339,17 @@ SOURCES: dict[str, Source] = {
     "chart_gateway_pod_policy": Source(
         "charts/kube-agents/templates/a2a-gateway-pod-admission-policy.yaml",
         ("kube-agents.a2aGatewayPodPolicyEnabled", "policyName"),
+    ),
+    # C3 reads the AgentProfile CRD's rule holding the chart's helper
+    # profiles to scriptsOnly when they list unattended, in the generated CRD
+    # and the chart's copy.
+    "agentprofile_crd": Source(
+        "k8s-operator/config/crd/bases/kubeagents.x-k8s.io_agentprofiles.yaml",
+        ("may list the unattended", "optionalOldSelf"),
+    ),
+    "chart_agentprofile_crd": Source(
+        "charts/kube-agents/crds/kubeagents.x-k8s.io_agentprofiles.yaml",
+        ("may list the unattended", "optionalOldSelf"),
     ),
     # C1 reads the guard on the hindsight-postgresql NetworkPolicy, the only
     # thing between a passwordless Postgres and the namespace. The template
@@ -400,6 +451,38 @@ SOURCES: dict[str, Source] = {
         "k8s-operator/internal/testing/testdata/platform/expected/"
         "platformagent-tagged.yaml",
         ("kind: Deployment",),
+    ),
+    # One external MCP server on, beside the exec tier. Not in _GOLDEN_KEYS: a
+    # test that wants it reads it by name. The anchors are the server's Secret
+    # volume, the variable that names the list of the servers that are on, and
+    # the exec tier's Deployment: without one of them C1's row on the
+    # server's credential compares nothing.
+    "golden_external_mcp": Source(
+        "k8s-operator/internal/testing/testdata/platform/expected/"
+        "platformagent-external-mcp.yaml",
+        (
+            "secretName: datadog-mcp",
+            "name: EXTERNAL_MCP_SERVERS_CONFIG",
+            "name: platformagent-credential-proxy-exec-tier",
+        ),
+    ),
+    # The refusal of a CR reference to a Secret that only the broker's pod
+    # mounts: the list of those Secrets, and the two places that ask it
+    # (admission, and the check before the render).
+    "external_mcp_api_go": Source(
+        "k8s-operator/api/v1alpha1/external_mcp.go",
+        (
+            "func (in *PlatformAgentIntegrationSpec) BrokerCredentialSecretNames()",
+            "func (in *PlatformAgentIntegrationSpec) BrokerCredentialRoutes(",
+        ),
+    ),
+    "operator_webhook_go": Source(
+        "k8s-operator/internal/webhook/platformagent_webhook.go",
+        ("func validateForgeCredentialSource(", "func validateForgeCredentialEnvVars("),
+    ),
+    "broker_manifests_go": Source(
+        "k8s-operator/internal/controller/credential_proxy_manifests.go",
+        ("func validateExtraVolumeMounts(",),
     ),
     # The CR that asks for availability.replicas: 3. The operator caps the
     # gateway at one replica, so this renders the single-replica shape: the
@@ -785,6 +868,18 @@ SOURCES: dict[str, Source] = {
             "a2aBridgeUser",
         ),
     ),
+    # The broker's one bus identity is built in its own file too: the session
+    # revocation process and the schedule relay (cron epic #4685, piece 4)
+    # share it, since the callout allows one identity per ServiceAccount.
+    "a2a_session_revocations": Source(
+        "k8s-operator/internal/controller/credential_proxy_session_revocations.go",
+        (
+            "func sessionRevocationsIdentity(",
+            "a2aSessionRevocationsUser",
+            "a2aScheduleAskWildcard",
+            "a2aScheduleReplyWildcard",
+        ),
+    ),
     # The AgentProfile dispatcher's identity is built in its own file, from the
     # profiles and durables the authmap lists, and joins the identity map
     # beside the rows above. A writer set read from the identities file alone
@@ -925,7 +1020,7 @@ SOURCES: dict[str, Source] = {
     # ask becomes the reserved artifact on the bus.
     "a2a_worker_adapter": Source(
         "a2a/worker-adapter/adapter.go",
-        ("func (a *adapter) publishDelegate(", "func (a *adapter) publishArtifactPart(", "func (a *adapter) resultParts("),
+        ("func (a *adapter) publishDelegate(", "func (a *adapter) publishArtifactPart(", "func (a *adapter) resultParts(", "env = withDelegateTaskDirEnv(env, taskDir)"),
     ),
     # A delegated child's verbatim collector record (#5620) and the parent's
     # saved copy of a child's end (#8359): C1's "a child's verbatim record
@@ -961,7 +1056,15 @@ SOURCES: dict[str, Source] = {
     # test can hold them equal.
     "a2a_worker_adapter_mcp": Source(
         "a2a/worker-adapter/mcp.go",
-        ("func delegateToolSchema(", 'required := []string{"addressee", "text"}'),
+        ("func delegateToolSchema(", 'required := []string{"addressee"}', "req, read, err := expandDelegateCall(p.Arguments, delegateTaskDir())"),
+    ),
+    # A delegate call's text_file (#9058): the one file the delegate tool
+    # reads, so a call can name a collector's task file and not some other
+    # file the pod can read. A4: it adds nothing the model could not have
+    # put in the call itself.
+    "a2a_worker_adapter_delegatetaskfile": Source(
+        "a2a/worker-adapter/delegatetaskfile.go",
+        ("func readDelegateTaskFile(", "func expandDelegateCall(", "var delegateTaskFileName = regexp.MustCompile(", "func turnDelegateTaskDir("),
     ),
     # The gateway's side of the delegate artifact: the switch that routes it
     # off the ordinary chat-rendering path, and the gateway's own copy of the
@@ -994,7 +1097,8 @@ SOURCES: dict[str, Source] = {
         "a2a/gateway/report_store.go",
         (
             "func (g *Gateway) storedReportFor(",
-            "func (g *Gateway) envelopeMismatch(",
+            "func (g *Gateway) envelopeNotTheRuns(",
+            "func envelopeReportUnusable(",
             "func (g *Gateway) shadowCanaryMismatch(",
             "reportStoreCanarySuffix = ",
             "reportStoreDryRunParameter = ",
@@ -1332,6 +1436,16 @@ def skill_overlay_module():
     import importlib.util
 
     spec = importlib.util.spec_from_file_location(SKILL_OVERLAY_MODULE_NAME, path_of("skill_sync"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def findings_key_module():
+    """The findings-key derivation Session KV calls, imported by path."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(FINDINGS_KEY_MODULE_NAME, path_of("findings_key"))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
