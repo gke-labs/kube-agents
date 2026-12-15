@@ -18,10 +18,9 @@ package controller
 
 import (
 	"context"
+	"time"
 
-	"github.com/nats-io/nkeys"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
@@ -41,22 +40,21 @@ import (
 // A2A_CAP_SIGNING_PUBLIC_KEYS, with a second public key beside it while the
 // Secret holds one (below).
 //
-// Rotation is by deleting the Secret. The operator doesn't watch Secrets, so
-// it generates a new key on its next pass, up to the resync interval later.
-// The verifier's environment changes and it rolls; the gateway's mounted
-// file follows the Secret. The seed volume is not optional, so a gateway pod
-// scheduled in that window waits on the mount until the new Secret exists.
-// Until both hold the new key, an entry signed with one key and checked
-// against the other is refused, and so is an entry the old key signed once
-// the verifier has rolled.
+// Rotation overlaps the keys (platformagent_a2a_keyrotation.go): set the
+// rotate annotation on the Secret to a new value, and the verifier lists the
+// new key beside the old one before the gateway signs with it, and drops the
+// old one once every entry it signed has aged out of the cap bucket
+// (a2aCapSigningDrain). Nothing in flight is refused.
 //
-// The verifier also lists the public key in the Secret's previous or next
-// slot when it holds one (a2aCapSigningKeyList), so a rotation can overlap
-// two keys. Nothing writes those slots yet: a later release adds the
-// rotation that does, and an operator rolled back to this one from it still
-// lists both keys. A Secret whose seed has to be repaired is replaced whole
-// (ensureA2AClusterKeySecret), which clears both slots: as with deleting the
-// Secret, the new key is then the only one listed.
+// Deleting the Secret is the immediate cut, for a key that may be
+// compromised. The operator doesn't watch Secrets, so it generates a new key
+// on its next pass, up to the resync interval later. The verifier's
+// environment changes and it rolls; the gateway's mounted file follows the
+// Secret. The seed volume is not optional, so a gateway pod scheduled in that
+// window waits on the mount until the new Secret exists. Until both hold the
+// new key, an entry signed with one key and checked against the other is
+// refused, and so is every entry the old key signed once the verifier has
+// rolled.
 const (
 	// a2aCapSigningSeedKey and a2aCapSigningPubKey are the Secret's data
 	// keys: the seed (SC...), and its public half (C...) for a human reading
@@ -67,7 +65,8 @@ const (
 
 	// a2aCapSigningPreviousPubKey and a2aCapSigningNextPubKey are the
 	// public halves of the key a rotation is retiring and the one it has
-	// staged. The verifier lists whichever is present beside the active key.
+	// staged (a2aKeyRotation.dataKey names them; these pin the names). The
+	// verifier lists whichever is present beside the active key.
 	a2aCapSigningPreviousPubKey = "cap-signing-previous-public"
 	a2aCapSigningNextPubKey     = "cap-signing-next-public"
 
@@ -90,6 +89,44 @@ var a2aCapSigningKeySecret = a2aClusterKeySecret{
 	publicKey: a2aCapSigningPubKey,
 	component: "cap-signing-key",
 	what:      "capability-signing key",
+}
+
+// a2aCapSigningRotation is the capability-signing key's rotation: the
+// verifier reads what the gateway signs.
+var a2aCapSigningRotation = a2aKeyRotation{
+	key:     a2aCapSigningKeySecret,
+	readers: []a2aKeyReader{{deployment: a2aVerifierName, container: a2aVerifierContainerName}},
+	env:     a2aCapSigningKeysEnvVar,
+	drain:   a2aCapSigningDrain,
+}
+
+// a2aCapSigningDrain: an entry lives in the cap bucket for the bucket's max
+// age, so the previous key can go that long after the gateway stopped
+// signing with it. The age is the larger of the operator's bound and the
+// bucket's own max_age from the bus's stream report (/jsz), read only once
+// the bound has passed: a bucket raised to the bound during the drain keeps
+// its entries that long. A bucket with no max age, or whose age can't be
+// read, holds the drain, since an entry in it may never age out.
+func a2aCapSigningDrain(ctx context.Context, r *PlatformAgentReconciler, agent *agentv1alpha1.PlatformAgent, from time.Time) (time.Time, string, error) {
+	bound, _, err := r.a2aCapBucketAgeFor(ctx, agent)
+	if err != nil {
+		return time.Time{}, "", err
+	}
+	if r.clockNow().Before(from.Add(bound)) {
+		return from.Add(bound), "", nil
+	}
+	streams, err := r.a2aBusStreamState(ctx, agent)
+	if err != nil {
+		return time.Time{}, "the cap bucket's max age can't be read from the bus's stream report", nil
+	}
+	bucket, listed := streams["KV_"+a2aCapBucket]
+	if !listed {
+		return time.Time{}, "the bus's stream report doesn't list the cap bucket", nil
+	}
+	if bucket.MaxAge <= 0 {
+		return time.Time{}, "the cap bucket has no max age, so an entry the old key signed may never age out", nil
+	}
+	return from.Add(max(bound, bucket.MaxAge)), "", nil
 }
 
 // a2aCapSigningKeyName is the Secret holding the capability-signing key.
@@ -146,35 +183,4 @@ func withA2ACapSigningPublicKeys(spec *corev1.PodSpec, container, public string)
 			spec.Containers[i].Env = append(spec.Containers[i].Env, corev1.EnvVar{Name: a2aCapSigningKeysEnvVar, Value: public})
 		}
 	}
-}
-
-// a2aCapSigningKeyList is the verifier's key list: the previous slot's
-// public key, the active one, and the next slot's, each when the Secret
-// holds a valid one, in that order, so the list is the same string while a
-// key is staged and after it is promoted. At most two: with both slots
-// filled, which nothing writes, the previous one is kept, since what it
-// signed may still be read and the next key signs nothing yet.
-func a2aCapSigningKeyList(secret *corev1.Secret, active string) string {
-	previous := string(secret.Data[a2aCapSigningPreviousPubKey])
-	next := string(secret.Data[a2aCapSigningNextPubKey])
-	switch {
-	case nkeys.IsValidPublicClusterKey(previous) && previous != active:
-		return previous + "," + active
-	case nkeys.IsValidPublicClusterKey(next) && next != active:
-		return active + "," + next
-	}
-	return active
-}
-
-// a2aCapSigningVerifierKeys ensures the key and returns the verifier's list.
-func (r *PlatformAgentReconciler) a2aCapSigningVerifierKeys(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (string, error) {
-	active, err := r.ensureA2ACapSigningKeySecret(ctx, agent)
-	if err != nil {
-		return "", err
-	}
-	secret := &corev1.Secret{}
-	if err := r.a2aReader().Get(ctx, types.NamespacedName{Name: a2aCapSigningKeyName(agent), Namespace: agent.Namespace}, secret); err != nil {
-		return "", err
-	}
-	return a2aCapSigningKeyList(secret, active.Public), nil
 }

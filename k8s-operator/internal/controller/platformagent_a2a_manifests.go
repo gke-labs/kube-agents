@@ -8536,6 +8536,10 @@ type a2aProvisionState struct {
 	// for, and busWalkRequeue how soon it reads its gate again (#8031).
 	busVersion     a2aBusVersionState
 	busWalkRequeue time.Duration
+	// keyRotation is the capability-signing key's rotation, for
+	// A2AKeyRotating and the requeue: its message is empty when none is in
+	// flight.
+	keyRotation a2aKeyRotationState
 	// provisionRetrying is the A2AProvisionRetrying message while the
 	// current provision Job has failed pods and has neither completed nor
 	// given up, "" otherwise. The Job retries up to its backoffLimit before
@@ -8874,12 +8878,13 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 		return state, fmt.Errorf("failed to ensure the A2A session-signing key: %w", err)
 	}
 	// Before the gateway, which mounts its seed, and the verifier, which is
-	// rendered with its public half (and a rotation's second key, when the
-	// Secret holds one).
-	capSigningKeys, err := r.a2aCapSigningVerifierKeys(ctx, agent)
+	// rendered with its public half, or both halves while a rotation
+	// overlaps two keys (platformagent_a2a_keyrotation.go).
+	capSigning, err := r.reconcileA2AKeyRotation(ctx, agent, a2aCapSigningRotation)
 	if err != nil {
 		return state, fmt.Errorf("failed to ensure the A2A capability-signing key: %w", err)
 	}
+	state.keyRotation = capSigning
 
 	// Before the config and every client: the server mounts the serving pair
 	// and each client mounts the bundle, and a pod started against a Secret
@@ -9132,7 +9137,7 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	// carries the reasoning. Applied before the Job rather than after it because
 	// ordering inside one reconcile buys nothing here: the Job takes seconds
 	// to schedule and complete either way.
-	if err := r.reconcileA2AVerifier(ctx, agent, capSigningKeys); err != nil {
+	if err := r.reconcileA2AVerifier(ctx, agent, capSigning.list); err != nil {
 		return state, err
 	}
 

@@ -2004,6 +2004,7 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			return
 		}
 		result.RequeueAfter = requeueNoLaterThan(result.RequeueAfter, a2aState.busWalkRequeue)
+		result.RequeueAfter = requeueNoLaterThan(result.RequeueAfter, a2aState.keyRotation.requeue)
 	}()
 	// The record travelled into the render (the projection) and travels on
 	// the state to every status writer below, the failed and parked paths
@@ -5836,6 +5837,7 @@ func (r *PlatformAgentReconciler) syncA2AConditions(ctx context.Context, agent *
 		a2aBusImageHeldConditionCurrent(agent, a2a.busImageHeld) &&
 		a2aBusVersionConditionCurrent(agent, a2a.busVersion) &&
 		a2aProvisionRetryingConditionCurrent(agent, a2a.provisionRetrying) &&
+		a2aKeyRotatingConditionCurrent(agent, a2a.keyRotation) &&
 		a2aBusMetaConditionCurrent(agent, a2a.busMeta) &&
 		a2aIdentityMapAppliedConditionCurrent(agent, a2a.calloutMap) &&
 		scopeResolvedConditionCurrent(agent, a2a.scopeCondition) &&
@@ -5860,6 +5862,7 @@ func (r *PlatformAgentReconciler) syncA2AConditions(ctx context.Context, agent *
 			a2aBusImageHeldConditionCurrent(live, a2a.busImageHeld) &&
 			a2aBusVersionConditionCurrent(live, a2a.busVersion) &&
 			a2aProvisionRetryingConditionCurrent(live, a2a.provisionRetrying) &&
+			a2aKeyRotatingConditionCurrent(live, a2a.keyRotation) &&
 			a2aBusMetaConditionCurrent(live, a2a.busMeta) &&
 			a2aIdentityMapAppliedConditionCurrent(live, a2a.calloutMap) &&
 			scopeResolvedConditionCurrent(live, a2a.scopeCondition) &&
@@ -5886,6 +5889,7 @@ func (r *PlatformAgentReconciler) syncA2AConditions(ctx context.Context, agent *
 	setA2ABusImageHeldCondition(agent, a2a.busImageHeld, now)
 	setA2ABusVersionCondition(agent, a2a.busVersion, now)
 	retryingRose := setA2AProvisionRetryingCondition(agent, a2a.provisionRetrying, now)
+	setA2AKeyRotatingCondition(agent, a2a.keyRotation, now)
 	setA2ABusMetaCondition(agent, a2a.busMeta, now)
 	setA2AIdentityMapAppliedCondition(agent, a2a.calloutMap, now)
 	setScopeResolvedCondition(agent, a2a.scopeCondition, now)
@@ -6451,6 +6455,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	a2aBusImageHeldUnchanged := a2aBusImageHeldConditionCurrent(agent, a2a.busImageHeld)
 	a2aBusVersionUnchanged := a2aBusVersionConditionCurrent(agent, a2a.busVersion)
 	a2aProvisionRetryingUnchanged := a2aProvisionRetryingConditionCurrent(agent, a2a.provisionRetrying)
+	a2aKeyRotatingUnchanged := a2aKeyRotatingConditionCurrent(agent, a2a.keyRotation)
 	a2aBusMetaUnchanged := a2aBusMetaConditionCurrent(agent, a2a.busMeta)
 	identityMapAppliedUnchanged := a2aIdentityMapAppliedConditionCurrent(agent, a2a.calloutMap)
 	scopeResolvedUnchanged := scopeResolvedConditionCurrent(agent, a2a.scopeCondition) &&
@@ -6550,7 +6555,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 		a2aGatewayUnchanged &&
 		busProvisionedUnchanged && profileSupervisorFormUnchanged &&
 		r.busReplicasStatusCurrent(agent, a2a.busReplicasPersisted) &&
-		a2aVerifierUnchanged && a2aMCPServerUnchanged && a2aCalloutStalledUnchanged && a2aBusImageHeldUnchanged && a2aBusVersionUnchanged && a2aProvisionRetryingUnchanged && a2aBusMetaUnchanged && identityMapAppliedUnchanged && scopeResolvedUnchanged && tierPermissionsUnchanged && builtinSchedulesUnchanged &&
+		a2aVerifierUnchanged && a2aMCPServerUnchanged && a2aCalloutStalledUnchanged && a2aBusImageHeldUnchanged && a2aBusVersionUnchanged && a2aProvisionRetryingUnchanged && a2aKeyRotatingUnchanged && a2aBusMetaUnchanged && identityMapAppliedUnchanged && scopeResolvedUnchanged && tierPermissionsUnchanged && builtinSchedulesUnchanged &&
 		gatewayElectedUnchanged &&
 		dataVolumeExpansionUnchanged &&
 		existingCond != nil && existingCond.Status == condStatus && existingCond.Reason == condReason && existingCond.Message == condMsg &&
@@ -6652,6 +6657,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	setA2ABusImageHeldCondition(agent, a2a.busImageHeld, now)
 	setA2ABusVersionCondition(agent, a2a.busVersion, now)
 	retryingRose := setA2AProvisionRetryingCondition(agent, a2a.provisionRetrying, now)
+	setA2AKeyRotatingCondition(agent, a2a.keyRotation, now)
 	setA2ABusMetaCondition(agent, a2a.busMeta, now)
 	setA2AIdentityMapAppliedCondition(agent, a2a.calloutMap, now)
 	setScopeResolvedCondition(agent, a2a.scopeCondition, now)
