@@ -19,6 +19,9 @@ hands over the clusters `spec.scope.exclude.clusters` names, which the collector
 that list clusters leave out (#3081): the scope is otherwise per project, so without them an
 excluded cluster in a swept project is read like any other. An install that declares no scope has drawn
 no boundary; the answer is None there, and the audit keeps the listing it had.
+On a profile worker an unset render is not that answer: no worker is handed
+one, so a task there that names none is refused (ScopeRequired) rather than
+widened to the listing.
 With no snapshot yet, or one that does not parse, the operator's render answers
 instead: a present block is the management project alone, partial, until the
 reconcile writes the resolved set.
@@ -121,9 +124,10 @@ class ScopeRenderUnreadable(Exception):
 
 
 class ScopeRequired(ScopeRenderUnreadable):
-    """A profile's script task named no scope render. Its environment is
-    cleared to the script runner's own (a2a/worker-adapter/script.go), so an
-    unset KUBEAGENTS_SCOPE_FILE there says nothing about what the install
+    """A task on a profile worker named no scope render. A script task's
+    environment is cleared to the script runner's own
+    (a2a/worker-adapter/script.go), and no profile worker is handed the render,
+    so an unset KUBEAGENTS_SCOPE_FILE there says nothing about what the install
     declared; reading it as "no scope" would widen the run to every project
     and cluster. A ScopeRenderUnreadable, so callers that already stop on an
     unreadable render stop here too."""
@@ -171,8 +175,10 @@ BOUNDARY_KEY = "boundary"
 # render may have gained a block since that tick. It says whether a block is
 # present; the resolved set is the reconcile's to write.
 SCOPE_FILE_ENV = "KUBEAGENTS_SCOPE_FILE"
-# Set only on a profile worker, for a script task (the worker's script runner
-# hands it on): where an unset render isn't evidence of an undeclared scope.
+# Set on every profile worker (k8s-operator/internal/controller/
+# agentprofile_pool.go) and handed to its script tasks and its model tasks'
+# tool children, never on the agent pod: where an unset render isn't evidence
+# of an undeclared scope.
 SCRIPT_MODE_ENV = "CREDENTIAL_PROXY_TASK_TOKEN_FILE"
 RENDER_PRESENT_KEY = "present"
 # Where the management project's id is read when the render alone answers: the
@@ -341,10 +347,10 @@ def management_project_id(agent_home: str | os.PathLike | None = None) -> str | 
 
 
 def _require_scope_in_script_mode() -> None:
-    """Raise ScopeRequired in a profile's script task that names no render.
+    """Raise ScopeRequired in a profile worker's task that names no render.
     Elsewhere (the agent pod, a checkout) an unset render keeps its meaning."""
     if (os.environ.get(SCRIPT_MODE_ENV) or "").strip() and not os.environ.get(SCOPE_FILE_ENV):
-        raise ScopeRequired(f"a script task needs {SCOPE_FILE_ENV}; it names no scope render")
+        raise ScopeRequired(f"a profile worker's task needs {SCOPE_FILE_ENV}; it names no scope render")
 
 
 def _read_render() -> dict | None:
@@ -352,7 +358,7 @@ def _read_render() -> dict | None:
     checkout, an image ahead of its operator). A named render that cannot be
     read or parsed raises: answering "no scope" there would send the SOPs'
     manual path to the listing on an install that may well declare one. A
-    script task that names none raises ScopeRequired."""
+    profile worker's task that names none raises ScopeRequired."""
     render = os.environ.get(SCOPE_FILE_ENV)
     if not render:
         _require_scope_in_script_mode()
@@ -430,7 +436,7 @@ def declared_scope_targets(agent_home: str | os.PathLike | None = None) -> Scope
     no scope, in which case the caller enumerates as it did before this module
     existed. With no snapshot, or a file that is not one, the operator's render
     answers (see `_from_render`); a named render that cannot be read raises,
-    and so does a script task that names none (ScopeRequired)."""
+    and so does a profile worker's task that names none (ScopeRequired)."""
     _require_scope_in_script_mode()
     path = snapshot_path(agent_home)
     try:
@@ -774,7 +780,7 @@ def list_scope_clusters(agent_home: str | os.PathLike | None = None, management_
     explicit projects LIST_LIVE, spec.scope.exclude.clusters left out. A
     named scope render that cannot be read raises ScopeRenderUnreadable.
     Otherwise the Cluster Agent profiles answer, as the scripts read them
-    before (`profile_identities`). A script task that names no scope render
+    before (`profile_identities`). A profile worker's task that names no scope render
     raises ScopeRequired."""
     _require_scope_in_script_mode()
     path = resolved_scope_file()

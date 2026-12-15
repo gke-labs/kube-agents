@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -44,6 +45,21 @@ FAILED_MIXED_LINE = (
 )
 # The simulated leeway's start-up and report assembly per call.
 SIM_STARTUP_SECONDS = 10.0
+
+
+# fleet_scope_targets refuses a profile worker's task that names no scope
+# render, and a worker's shell carries the variable that marks one; these
+# tests read the scope as the agent pod does, so run them without it.
+_NOT_ON_A_PROFILE_WORKER = unittest.mock.patch.dict(os.environ)
+
+
+def setUpModule():
+    _NOT_ON_A_PROFILE_WORKER.start()
+    os.environ.pop("CREDENTIAL_PROXY_TASK_TOKEN_FILE", None)
+
+
+def tearDownModule():
+    _NOT_ON_A_PROFILE_WORKER.stop()
 
 
 def make_topology_finding(

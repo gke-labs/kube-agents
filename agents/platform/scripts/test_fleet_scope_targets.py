@@ -465,8 +465,9 @@ class DeclaredScopeTargetsTest(unittest.TestCase):
 
 
 class ScriptTaskScopeTest(unittest.TestCase):
-    """A profile's script task gets a cleared environment, so an unset render
-    there is no evidence that the install declared no scope."""
+    """A profile worker is never handed the render, and a script task there
+    gets a cleared environment, so an unset render there is no evidence that
+    the install declared no scope."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -514,6 +515,15 @@ class ScriptTaskScopeTest(unittest.TestCase):
         # The agent pod and a checkout: unchanged.
         self.assertIsNone(fst.declared_scope_targets(self.home))
         self.assertEqual(fst.list_scope_clusters(self.home).source, fst.SOURCE_PROFILES_WALK)
+
+    def test_the_render_reader_refuses_too(self):
+        # Behind the entry points' own check: any later reader of the render
+        # stops as well.
+        self.script_task()
+        with self.assertRaises(fst.ScopeRequired):
+            fst._read_render()
+        os.environ.pop(fst.SCRIPT_MODE_ENV)
+        self.assertIsNone(fst._read_render())
 
     def test_a_blank_task_token_variable_is_not_a_script_task(self):
         os.environ[fst.SCRIPT_MODE_ENV] = "  "

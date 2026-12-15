@@ -2714,6 +2714,8 @@ the reconcile a declaration the agent authored. Its readers are `agents/platform
 - the `sa-role-watch` job, which reads the IAM policy of each project in the resolved scope for the install's Google service accounts;
 - the onboarding inventory scan (`agents/chat/scripts/bootstrap_scan_gate.py`), which leaves the declaration's excluded clusters out of the sweep it files.
 
+On a profile worker, which is never handed the render, `fleet_scope_targets.py` refuses a task that names none rather than reading that as an install with no declared scope.
+
 The fifth is `RECONCILE_PROJECT=`, pinned empty. The reconcile reads that variable as the management
 project ahead of the metadata server, and a management project that changes identity retires the
 old one's profiles, so a line the agent wrote into the PVC `.env` could otherwise re-point it and
