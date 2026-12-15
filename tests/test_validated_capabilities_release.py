@@ -1,9 +1,10 @@
 """Which release a Validated Capabilities lane build grades, and whether a Sunday build skips.
 
 Saturday's build grades the newest GA release. Sunday's build is its backup: it grades the
-release Saturday graded, even when a newer GA was cut overnight, and it skips when a Saturday
-build of that release reached a full verdict, red or green. Any other day (a Rerun) grades the
-newest GA.
+release Saturday graded, even when a newer GA was cut overnight, and it skips only when that
+Saturday build is the job's latest build before this one, ran to its end, and reached a full
+verdict, red or green. A later build (a Rerun) is what the CI health watch reads, so a skip
+naming an older build would hide it. Any other day (a Rerun) grades the newest GA.
 
 Run:
   python3 -m unittest discover -s tests -p 'test_validated_capabilities_release.py' -v
@@ -46,6 +47,11 @@ PARTIAL = {"outcome": "red", "partial": True}
 MAX_READ_SECONDS = 300
 # bench-gate writes a full verdict with this outcome when infrastructure lost every repetition.
 NOT_EVALUATED = {"outcome": "not_evaluated"}
+# Prow's finished.json result for a build that ran to its end, and for one that was stopped.
+RAN_TO_ITS_END = "SUCCESS"
+ABORTED = "ABORTED"
+# Bucket.build's default: a build that started has finished, green.
+_FINISHED_DEFAULT = object()
 # Bytes that are not UTF-8, as a corrupt or binary object in the bucket returns them.
 NOT_UTF8 = b"\xff\xfe{\x80"
 # A stand-in for gsutil on PATH: `ls PREFIX` lists the child directories of PREFIX
@@ -76,11 +82,17 @@ class Bucket:
         self.objects: dict[str, str] = {}
         self.reads = 0
 
-    def build(self, build, *, started=None, release=None, verdict=None, job=JOB, raw=None):
+    def build(self, build, *, started=None, release=None, verdict=None, job=JOB, raw=None, finished=_FINISHED_DEFAULT):
+        """A build's objects. A build given `started` has a finished.json with result SUCCESS
+        unless `finished` names another result, or is None for a build still running."""
         root = f"{LOGS_ROOT}/{job}/{build}"
         if started is not None:
             stamp = started if isinstance(started, str) else str(int(started.timestamp()))
             self.objects[f"{root}/started.json"] = stamp if isinstance(started, str) else json.dumps({"timestamp": int(stamp)})
+        if finished is _FINISHED_DEFAULT:
+            finished = RAN_TO_ITS_END if started is not None else None
+        if finished is not None:
+            self.objects[f"{root}/finished.json"] = json.dumps({"timestamp": 0, "passed": finished == RAN_TO_ITS_END, "result": finished})
         if release is not None:
             self.objects[f"{root}/artifacts/release-under-test.json"] = json.dumps({"release": release, "commit": "abc"})
         if verdict is not None:
@@ -166,13 +178,46 @@ class DecideTest(unittest.TestCase):
         )
         self.assertEqual(self.decide(bucket), ("grade", OLD_GA))
 
-    def test_any_saturday_build_of_saturdays_release_with_a_full_verdict_skips(self):
+    def test_an_older_saturday_verdict_behind_a_newer_saturday_build_grades_saturdays_release(self):
         later = SATURDAY_AFTERNOON.replace(hour=20)
         bucket = (
             Bucket()
             .build("8000", started=SATURDAY_AFTERNOON, release=OLD_GA, verdict=FULL_RED)
             .build("8001", started=later, release=OLD_GA, verdict=PARTIAL)
         )
+        self.assertEqual(self.decide(bucket), ("grade", OLD_GA))
+
+    def test_a_saturday_rerun_with_no_verdict_after_a_full_verdict_grades(self):
+        # The rerun is what the CI health watch reads; a skip naming 8000 would hide its red.
+        later = SATURDAY_AFTERNOON.replace(hour=20)
+        bucket = (
+            Bucket()
+            .build("8000", started=SATURDAY_AFTERNOON, release=OLD_GA, verdict=FULL_GREEN)
+            .build("8001", started=later, release=OLD_GA, finished="FAILURE")
+        )
+        self.assertEqual(self.decide(bucket), ("grade", OLD_GA))
+
+    def test_a_sunday_rerun_before_this_build_after_a_full_saturday_verdict_grades(self):
+        # A Rerun started on Sunday, before this build, that died before writing its release.
+        bucket = (
+            Bucket()
+            .build("8000", started=SATURDAY_AFTERNOON, release=OLD_GA, verdict=FULL_GREEN)
+            .build("8001", started=SUNDAY_MIDNIGHT, finished="FAILURE")
+        )
+        self.assertEqual(self.decide(bucket), ("grade", OLD_GA))
+
+    def test_a_saturday_build_that_did_not_run_to_its_end_does_not_skip(self):
+        for name, finished in (("aborted", ABORTED), ("still running, no finished.json", None)):
+            with self.subTest(name):
+                bucket = Bucket().build("8000", started=SATURDAY_AFTERNOON, release=OLD_GA, verdict=FULL_GREEN, finished=finished)
+                self.assertEqual(self.decide(bucket), ("grade", OLD_GA))
+        with self.subTest("finished.json unreadable"):
+            bucket = Bucket().build("8000", started=SATURDAY_AFTERNOON, release=OLD_GA, verdict=FULL_GREEN, raw={"finished.json": "{not json"})
+            self.assertEqual(self.decide(bucket), ("grade", OLD_GA))
+
+    def test_a_failed_saturday_build_with_a_full_verdict_still_skips(self):
+        # FAILURE is a build that ran to its end red; its verdict stands.
+        bucket = Bucket().build("8000", started=SATURDAY_AFTERNOON, release=OLD_GA, verdict=FULL_RED, finished="FAILURE")
         self.assertEqual(self.decide(bucket), ("skip", OLD_GA, "8000"))
 
     def test_a_full_verdict_on_another_release_does_not_skip(self):
@@ -261,6 +306,7 @@ class GsutilReadTest(unittest.TestCase):
 
     def saturday_build(self, build="8000", verdict=FULL_GREEN):
         self.put(build, "started.json", json.dumps({"timestamp": int(SATURDAY_AFTERNOON.timestamp())}))
+        self.put(build, "finished.json", json.dumps({"timestamp": 0, "passed": True, "result": RAN_TO_ITS_END}))
         self.put(build, "artifacts/release-under-test.json", json.dumps({"release": OLD_GA}))
         if verdict is not None:
             self.put(build, "artifacts/eval-verdict.json", verdict if isinstance(verdict, bytes) else json.dumps(verdict))
@@ -309,7 +355,7 @@ class TimestampOutOfRangeTest(unittest.TestCase):
     def setUpClass(cls):
         cls.mod = load()
 
-    def test_the_build_is_passed_over_and_an_older_saturday_build_still_decides(self):
+    def test_the_build_is_passed_over_and_the_older_saturday_build_is_the_newest_readable(self):
         for stamp in ("NaN", "Infinity", "-Infinity", "1e30", "-1e30"):
             with self.subTest(timestamp=stamp):
                 bucket = (
