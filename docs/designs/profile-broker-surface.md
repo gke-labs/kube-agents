@@ -266,8 +266,10 @@ Not checked:
 ## Open Questions
 
 The security approver decided questions 1, 2 and 11 on 2026-12-09
-([the answer](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7560592123));
-questions 3 to 10 are open. Each open question takes "yes", "no" or "later", and our
+([the answer](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7560592123))
+and question 8 on 2026-12-14
+([the answer](https://github.com/gke-labs/kube-agents/pull/9116#issuecomment-7715419026));
+questions 3 to 7, 9 and 10 are open. Each open question takes "yes", "no" or "later", and our
 recommendation follows it. Question 7 is the exception: another design owns it.
 
 1. Each profile may call `capabilities`, held to the managed list. Decided: yes, with the
@@ -300,8 +302,10 @@ recommendation follows it. Question 7 is the exception: another design owns it.
 8. Monitoring, Trace and Logging through the relay are held to the task's project and not to its
    cluster, as `gcloud logging read` is today. A task whose target is excluded or held gets no
    read, and a Monitoring read on the scoping project of a metrics scope can also return the
-   series of the monitored projects (not checked here). Acceptable? Recommendation: yes; the
-   site page names the metrics-scope reach with the grant.
+   series of the monitored projects (not checked here). Decided: yes
+   ([the answer](https://github.com/gke-labs/kube-agents/pull/9116#issuecomment-7715419026)):
+   "bnaylor accepts this review as the decision". The site page names the metrics-scope reach
+   with the grant.
 9. Does a profile file feedback? Recommendation: no; it stays with the session.
 10. Do the six control-plane tools of the `gke` server get a grant? Recommendation: later; gcloud
     gives a profile each of those reads but one.
