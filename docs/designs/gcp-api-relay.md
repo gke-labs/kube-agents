@@ -159,19 +159,20 @@ it saw must be what is forwarded; the query check is also what keeps a byte`http
    no body goes to such a caller with no `Content-Type`. What the
    broker answers on its own account, each with a `code` the caller can branch on:
 
-   | Condition                                                                         | Status | `code`                         |
-   | --------------------------------------------------------------------------------- | ------ | ------------------------------ |
-   | Upstream body over `API_RELAY_MAX_RESPONSE_BYTES`                                 | 502    | `UPSTREAM_RESPONSE_TOO_LARGE`  |
-   | Upstream answered 3xx (redirects are never followed)                              | 502    | `UPSTREAM_REDIRECTED`          |
-   | A body in a content coding, for a caller of `REDACTED_OUTPUT_ROLES`               | 502    | `UPSTREAM_UNEXPECTED`          |
-   | A body of a type other than JSON, for a caller of `REDACTED_OUTPUT_ROLES`         | 502    | `UPSTREAM_UNEXPECTED`          |
-   | Upstream unreachable, the connect or TLS handshake failed, or the exchange failed | 502    | `UPSTREAM_UNAVAILABLE`         |
-   | Upstream closed before delivering the bytes its `Content-Length` announced        | 502    | `UPSTREAM_TRUNCATED`           |
-   | `API_RELAY_DEADLINE_S` passed after the connect                                   | 504    | `UPSTREAM_TIMEOUT`             |
-   | The broker could not obtain its own credential                                    | 503    | `RELAY_CREDENTIAL_UNAVAILABLE` |
-   | No relay armed on the handler (only a test reaches this)                          | 503    | `API_RELAY_DISABLED`           |
-   | A projected route's 2xx body the projection cannot read                           | 502    | `UPSTREAM_UNEXPECTED`          |
-   | A body that `redact_reply_body` cannot process                                    | 502    | `UPSTREAM_UNEXPECTED`          |
+   | Condition                                                                              | Status | `code`                         |
+   | -------------------------------------------------------------------------------------- | ------ | ------------------------------ |
+   | Upstream body over `API_RELAY_MAX_RESPONSE_BYTES`                                      | 502    | `UPSTREAM_RESPONSE_TOO_LARGE`  |
+   | Upstream answered 3xx (redirects are never followed)                                   | 502    | `UPSTREAM_REDIRECTED`          |
+   | A body in a content coding, for a caller of `REDACTED_OUTPUT_ROLES`                    | 502    | `UPSTREAM_UNEXPECTED`          |
+   | A body of a type other than JSON, for a caller of `REDACTED_OUTPUT_ROLES`              | 502    | `UPSTREAM_UNEXPECTED`          |
+   | Upstream unreachable, the connect or TLS handshake failed, or the exchange failed      | 502    | `UPSTREAM_UNAVAILABLE`         |
+   | Proxied TLS verification failed against public roots (re-signing proxy without opt-in) | 502    | `UPSTREAM_TLS_VERIFY_FAILED`   |
+   | Upstream closed before delivering the bytes its `Content-Length` announced             | 502    | `UPSTREAM_TRUNCATED`           |
+   | `API_RELAY_DEADLINE_S` passed after the connect                                        | 504    | `UPSTREAM_TIMEOUT`             |
+   | The broker could not obtain its own credential                                         | 503    | `RELAY_CREDENTIAL_UNAVAILABLE` |
+   | No relay armed on the handler (only a test reaches this)                               | 503    | `API_RELAY_DISABLED`           |
+   | A projected route's 2xx body the projection cannot read                                | 502    | `UPSTREAM_UNEXPECTED`          |
+   | A body that `redact_reply_body` cannot process                                         | 502    | `UPSTREAM_UNEXPECTED`          |
 
    The over-cap remedy is a smaller `pageSize`, which every listed endpoint supports; the
    message says so.
@@ -204,7 +205,9 @@ it saw must be what is forwarded; the query check is also what keeps a byte`http
    that line: its resource is in no line. The `audit` mapping does not carry the resource,
    and the `api body checked` line carries no `audit` mapping. The upstream
    failure cases in the table above are the verdict line in their case, naming the condition,
-   and the exception type where there is one, never its message; the disabled-relay 503
+   and the exception type where there is one, never its message (except `UPSTREAM_TLS_VERIFY_FAILED`,
+   which logs the broker-authored guidance naming the host and TLS-inspection exemption, never the
+   proxy URL); the disabled-relay 503
    writes `api disabled request_id=%s rule=%s`. Each of these records also carries the
    `audit` mapping the exec route attaches to its records (the site's
    [observability page](../site/src/content/docs/concepts/observability.md#cloud-logging)), so
@@ -221,21 +224,23 @@ it saw must be what is forwarded; the query check is also what keeps a byte`http
 
 Named constants, declared at the top of `credential_proxy.py` per the engineering rules:
 
-| Name                            | Value         | Why this value                                                                                                                                                                                                                                                                                                      |
-| ------------------------------- | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `API_RELAY_PREFIX`              | `/v1/gcp/`    | The route. Declared in `credential_proxy_client.py`, which both sides import, and re-exported by the broker so the two cannot spell it differently                                                                                                                                                                  |
-| `API_RELAY_CONNECT_TIMEOUT_S`   | `10`          | Matches `BROKER_CONNECT_TIMEOUT_SECONDS` on the client                                                                                                                                                                                                                                                              |
-| `API_RELAY_DEADLINE_S`          | `120`         | A week of per-pod series for a large cluster at the API's maximum page size is the slowest read the table admits, and such a page takes tens of seconds to assemble                                                                                                                                                 |
-| `API_RELAY_MAX_RESPONSE_BYTES`  | `8 MiB`       | A full `timeSeries` page at the API's maximum `pageSize` is under 4 MiB                                                                                                                                                                                                                                             |
-| `API_RELAY_READ_CHUNK_BYTES`    | `64 KiB`      | The body is read in chunks up to the cap, so the cap bounds memory as well as the wire                                                                                                                                                                                                                              |
-| `API_RELAY_STRIPPED_QUERY_KEYS` | see above     | Credential substitution; `bearer_token` is the deprecated spelling; each key is held bare and with a leading `$`                                                                                                                                                                                                    |
-| `API_RELAY_FIELDS_QUERY_KEY`    | `fields`      | Google API partial-response parameter enforced upstream on projected routes (`API_RELAY_FIELDS_QUERY_KEYS` also strips `$fields`, `API_RELAY_FIELDS_QUERY_SAFE_CHARS` preserves `, / ( )`)                                                                                                                          |
-| `API_RELAY_QUERY_KEY_BOM`       | U+FEFF        | The byte order mark that `api_relay_query_key` removes in front of a key                                                                                                                                                                                                                                            |
-| `API_RELAY_ACCEPT`              | see above     | The second of the two headers                                                                                                                                                                                                                                                                                       |
-| `API_RELAY_UPSTREAM_PORT`       | `443`         | TLS only; the host segment cannot carry a port                                                                                                                                                                                                                                                                      |
-| `API_RELAY_QUERY_SHAPE`         | URL query set | What the query may contain, checked before the policy so nothing the upstream request line cannot carry reaches `http.client`: RFC 3986's query characters plus `[` and `]`, per `http.client`'s own rule rather than the RFC's gen-delims split, because `match[]=` and `[5m]` are what the Prometheus routes take |
-| `API_RELAY_MAX_QUERY_BYTES`     | `8 KiB`       | Google's front end answers a longer URL with a 414 and `Connection: close`; a `timeSeries` filter with an aggregation and several groupBy fields is under 2 KiB                                                                                                                                                     |
-| `API_RELAY_MAX_BODY_BYTES`      | `16 KiB`      | The body of a `POST` read; `gcloud`'s own `entries:list` bodies are a few kilobytes                                                                                                                                                                                                                                 |
+| Name                               | Value                                        | Why this value                                                                                                                                                                                                                                                                                                      |
+| ---------------------------------- | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `API_RELAY_PREFIX`                 | `/v1/gcp/`                                   | The route. Declared in `credential_proxy_client.py`, which both sides import, and re-exported by the broker so the two cannot spell it differently                                                                                                                                                                  |
+| `API_RELAY_CONNECT_TIMEOUT_S`      | `10`                                         | Matches `BROKER_CONNECT_TIMEOUT_SECONDS` on the client                                                                                                                                                                                                                                                              |
+| `API_RELAY_DEADLINE_S`             | `120`                                        | A week of per-pod series for a large cluster at the API's maximum page size is the slowest read the table admits, and such a page takes tens of seconds to assemble                                                                                                                                                 |
+| `API_RELAY_MAX_RESPONSE_BYTES`     | `8 MiB`                                      | A full `timeSeries` page at the API's maximum `pageSize` is under 4 MiB                                                                                                                                                                                                                                             |
+| `API_RELAY_READ_CHUNK_BYTES`       | `64 KiB`                                     | The body is read in chunks up to the cap, so the cap bounds memory as well as the wire                                                                                                                                                                                                                              |
+| `API_RELAY_STRIPPED_QUERY_KEYS`    | see above                                    | Credential substitution; `bearer_token` is the deprecated spelling; each key is held bare and with a leading `$`                                                                                                                                                                                                    |
+| `API_RELAY_FIELDS_QUERY_KEY`       | `fields`                                     | Google API partial-response parameter enforced upstream on projected routes (`API_RELAY_FIELDS_QUERY_KEYS` also strips `$fields`, `API_RELAY_FIELDS_QUERY_SAFE_CHARS` preserves `, / ( )`)                                                                                                                          |
+| `API_RELAY_QUERY_KEY_BOM`          | U+FEFF                                       | The byte order mark that `api_relay_query_key` removes in front of a key                                                                                                                                                                                                                                            |
+| `API_RELAY_ACCEPT`                 | see above                                    | The second of the two headers                                                                                                                                                                                                                                                                                       |
+| `API_RELAY_UPSTREAM_PORT`          | `443`                                        | TLS only; the host segment cannot carry a port                                                                                                                                                                                                                                                                      |
+| `API_RELAY_QUERY_SHAPE`            | URL query set                                | What the query may contain, checked before the policy so nothing the upstream request line cannot carry reaches `http.client`: RFC 3986's query characters plus `[` and `]`, per `http.client`'s own rule rather than the RFC's gen-delims split, because `match[]=` and `[5m]` are what the Prometheus routes take |
+| `API_RELAY_MAX_QUERY_BYTES`        | `8 KiB`                                      | Google's front end answers a longer URL with a 414 and `Connection: close`; a `timeSeries` filter with an aggregation and several groupBy fields is under 2 KiB                                                                                                                                                     |
+| `API_RELAY_MAX_BODY_BYTES`         | `16 KiB`                                     | The body of a `POST` read; `gcloud`'s own `entries:list` bodies are a few kilobytes                                                                                                                                                                                                                                 |
+| `CLOUD_API_RELAY_CA_BUNDLE_ENV`    | `CREDENTIAL_PROXY_CLOUD_API_RELAY_CA_BUNDLE` | Set by the operator only when `spec.proxy.trustCABundleForCloudAPIRelay: true`; otherwise `GoogleApiRelay` verifies against public roots (`SYSTEM_CA_BUNDLE_PATH` / OpenSSL defaults) only                                                                                                                          |
+| `API_RELAY_TLS_VERIFY_FAILED_CODE` | `UPSTREAM_TLS_VERIFY_FAILED`                 | Returned as 502 when a proxied TLS handshake fails unknown-issuer verification against public roots without the opt-in                                                                                                                                                                                              |
 
 The host shape is `api_policy.HOST_SHAPE`, one regex the table validator and the handler share.
 
@@ -435,9 +440,11 @@ credentials object, and lets `google-auth` refresh it through
 imports nothing, so a broker without the cloud libraries starts as before and the route
 answers 503 `RELAY_CREDENTIAL_UNAVAILABLE` instead. `AuthorizedSession` is deliberately not
 used, because the upstream call is built by hand (`GoogleApiRelay.fetch`, on
-`http.client.HTTPSConnection`) so that no caller header can leak into it; `connection()` is
+`http.client.HTTPSConnection`, tunneling via HTTP `CONNECT` when an `http://` `HTTPS_PROXY` applies
+and `NO_PROXY` does not match) so that no caller header can leak into it; `connection()` is
 the seam a test replaces with a plain connection to a fake upstream (its TLS context is built
-once per relay), and everything above it —
+once per relay against system public roots only, or `CREDENTIAL_PROXY_CLOUD_API_RELAY_CA_BUNDLE`
+when opted in, falling back to public roots if unloadable), and everything above it —
 the header set, the deadline, the cap — then runs for real. The body is read with
 `HTTPResponse.read1`, one `recv` per call with the socket timeout re-armed to what is left of
 the deadline before each, so a trickling upstream cannot outlive the deadline a chunk at a
@@ -510,8 +517,11 @@ records it as its `limitations` string for a cluster gives the model something i
 ### What does not change
 
 - **The operator.** The route lives in the broker image; the sandbox already carries the URL
-  and the token. No CRD field, no new env, no new NetworkPolicy rule: the broker's egress to
-  `googleapis.com` on 443 is what `gcloud` already uses.
+  and the token. No new NetworkPolicy rule is needed: the broker's egress to `googleapis.com` on
+  443 is what `gcloud` already uses. Behind a re-signing proxy (`spec.proxy.caBundleRef`), the
+  operator adds `spec.proxy.trustCABundleForCloudAPIRelay` (default `false`), which renders
+  `CREDENTIAL_PROXY_CLOUD_API_RELAY_CA_BUNDLE` (reserved in `SensitiveEnvVars` and
+  `mergeCredentialProxyEnv`) onto the broker and its exec tier only when `true`.
 - **IAM, for the Monitoring routes.** `roles/monitoring.viewer` is already granted and was shown
   sufficient. The Cloud Trace routes that followed are the exception: they need
   `roles/cloudtrace.user`, which the composition now binds beside it.
