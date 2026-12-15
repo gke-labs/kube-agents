@@ -812,6 +812,16 @@ class UrlPasswordBeforeJwtTest(unittest.TestCase):
                 with self.subTest(redact=redact, case=name):
                     self.assertEqual(want, redact(text))
 
+    def test_a_url_never_opens_inside_a_jwt_that_runs_on_from_an_earlier_one(self) -> None:
+        # The second JWT starts inside the first one's last part and runs on
+        # into the scheme; the run is both, through to the second one's end.
+        first = "eyJ" + "A" * 8 + "." + "B" * 8 + "." + "C" * 4
+        second = "eyJ" + "D" * 8 + "." + "E" * 8 + "." + "F" * 8
+        text = "x " + first + second + "+https://user:pw@host end"
+        for redact in (cs.redact, lambda t: cs.redact_tool_output_counted(t)[0]):
+            with self.subTest(redact=redact):
+                self.assertEqual(f"x {cs.REDACTED}host end", redact(text))
+
     def test_a_url_after_a_whole_jwt_and_a_space_keeps_both_masks_apart(self) -> None:
         run = "eyJ" + "A" * 8 + "." + "B" * 8 + "." + "C" * 8
         text = "x " + run + " https://user:pw@host end"
