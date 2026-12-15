@@ -594,6 +594,25 @@ def plan_refusals(meta: dict, managed: frozenset[str] | None = None) -> list[str
     return errs
 
 
+def load_plan_frontmatter(frontmatter: str) -> Any:
+    """A plan's frontmatter as the record readers take it.
+
+    YAML's timestamp resolver is off, so an unquoted date in a title, intent or
+    phase name stays the text written: the curator reads it through JSON as
+    that string, and decision_memory.py's parse_record reads it the same way.
+    """
+    import yaml  # noqa: PLC0415 -- the worker ships python3-yaml; only the plan readers need it
+
+    class TextTimestampLoader(yaml.SafeLoader):
+        pass
+
+    TextTimestampLoader.yaml_implicit_resolvers = {
+        ch: [(tag, rx) for tag, rx in resolvers if tag != "tag:yaml.org,2002:timestamp"]
+        for ch, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+    }
+    return yaml.load(frontmatter, Loader=TextTimestampLoader)  # noqa: S506 -- a SafeLoader subclass
+
+
 def plan_proposal(plan_id: str, title: str, intent: str, sources: list[dict], phases: Any, managed: list[str],
                   project_repo: str, branch: str, body: str, today: str) -> dict:
     """The drafted plan file, its path and the new-file link.
