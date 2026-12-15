@@ -8551,10 +8551,13 @@ Mutation(
     Mutation(
         "harness-fixture-emptied",
         "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
-        ("\nkind: StatefulSet\n", "\nkind: StatefulSetXX\n"),
+        # Anchored on the shell's own labels, so it corrupts the shell
+        # StatefulSet whatever order the fixture renders its StatefulSets in.
+        ("\nkind: StatefulSet\nmetadata:\n  labels:\n    app: platformagent-shell\n",
+         "\nkind: StatefulSetXX\nmetadata:\n  labels:\n    app: platformagent-shell\n"),
         "test_the_golden_fixtures_render_more_than_a_stub",
-        "corrupt a fixture's object kinds, which would turn every assertion "
-        "that iterates it vacuously green",
+        "corrupt the shell StatefulSet's kind in a fixture, which would turn every "
+        "assertion that iterates it vacuously green",
     ),
     Mutation(
         "A3-kcc-kubectl-group-as-substring",
