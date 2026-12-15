@@ -23780,9 +23780,13 @@ RECORD_PREFIX = "FLEET_AUDIT_RECORD "
 # end, so it is refused with how to split it, never cut.
 RECORD_ITEM_MAX_BYTES = 8 * 1024
 # A sealed record travels in the child's result, which the child types as
-# its reply and the worker cuts at lib.ChildResultTextCap (64 KiB). Held well
-# under it, so the reply stays a short call.
-RECORD_MAX_BYTES = 24 * 1024
+# its reply and the worker cuts at lib.ChildResultTextCap (64 KiB). Held
+# under it with room for the reply's other lines. A real CI cluster (30-39
+# candidates, about 550 bytes a finding after compaction, an 8 KiB scope
+# entry) needs about 27 KiB; a busier one fills by severity and counts the
+# rest. Carrying records through the store, not the reply, is the fix that
+# scales (#9572).
+RECORD_MAX_BYTES = 48 * 1024
 # The document parts a record carries, in the order the document lists them.
 RECORD_PARTS = ("clusters", "skipped", "findings", "declared", "resolved_because", "declared_intent_searched")
 RECORD_KEYS = frozenset({"kind", "version", "audit", *RECORD_PARTS})

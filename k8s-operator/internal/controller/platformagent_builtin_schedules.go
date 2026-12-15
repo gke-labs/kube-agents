@@ -122,13 +122,15 @@ const collectorRecordWaiver = "--no-collector-manifest \"the cluster tasks ran t
 // sealed record (`record --from-manifest`, then `--seal`), which carries the audit's check
 // roster, so neither prompt has to. The parent merges the records by the saved paths, each
 // bound to the cluster it delegated. It has no collector manifest of its own, so it finishes
-// with the waiver, as a parent without one always has.
+// with the waiver, as a parent without one always has. The sealed record goes back as the
+// child's reply text, which streams; a tool call's arguments don't stream on the worker route,
+// so a long one can sit past the gateway's idle bound (#9058).
 func collectorChildRecordSteps(audit string) string {
 	return "Each cluster task's text: run `d=$(mktemp -d /tmp/audit.XXXXXX); python3 " + fleetAuditScripts + "collect.py " + audit +
 		" --project <project> --cluster <location>/<cluster> --scope-projects <project> --out \"$d/manifest.json\"; " +
 		"python3 " + fleetAuditScripts + "audit_report.py record --audit " + audit + " --file \"$d/record.json\" --from-manifest \"$d/manifest.json\" --cluster <project>/<location>/<cluster> && " +
 		"python3 " + fleetAuditScripts + "audit_report.py record --audit " + audit + " --file \"$d/record.json\" --seal`, " +
-		"and return the line it prints, starting FLEET_AUDIT_RECORD, exactly as printed: unchanged, whole, on one line.\n\n" +
+		"and return the line it prints, starting FLEET_AUDIT_RECORD, as your reply's own text, never inside a tool call's arguments, exactly as printed: unchanged, whole, on one line.\n\n" +
 		"When every result is in, each child's report has a line `Saved verbatim to <path>`, the file its result was saved to. Never copy a child's quoted text into a file yourself. " +
 		"Give `assemble` one `--record-file` pair for each cluster you delegated; a cluster whose report has no `Saved verbatim to` line, or no report, gets its pair with nothing after the `=`. " +
 		fleetAuditFinishSteps(audit,
