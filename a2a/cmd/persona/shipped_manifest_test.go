@@ -1,12 +1,16 @@
 package main
 
 import (
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
+
+	"sigs.k8s.io/yaml"
 
 	"github.com/gke-labs/kube-agents/a2a/lib/persona"
 )
@@ -27,6 +31,37 @@ const (
 	// docs-generate also runs.
 	regenerate = "make persona-manifests (or make docs-generate)"
 )
+
+// shippedPersonasMayUseOptional is the bootstrap guard for persona.yaml's
+// optional block (#9071). A worker from before the block refuses a persona
+// that has one, as an unknown top-level key, so no shipped persona may use it
+// until every worker a release can roll back to reads it: a release that
+// carries the block's loader has shipped, and one more after it (N to N+1,
+// and N+1 back to N). The pull request that flips this names the first
+// release tag that carried the loader and a later one.
+const shippedPersonasMayUseOptional = false
+
+// No shipped persona carries an optional block until the guard above is
+// flipped: an image built from one would stop a worker from before #9071.
+func TestShippedPersonasDoNotUseTheOptionalBlockYet(t *testing.T) {
+	if shippedPersonasMayUseOptional {
+		t.Skip("the optional block's bootstrap is over")
+	}
+	for _, dir := range shippedPersonaDirs(t) {
+		data, err := os.ReadFile(filepath.Join(dir, persona.ManifestFile))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var top map[string]any
+		if err := yaml.Unmarshal(data, &top); err != nil {
+			t.Fatalf("%s: %v", dir, err)
+		}
+		// The decoder reads a key in any case, so Optional is the block too.
+		if slices.ContainsFunc(slices.Collect(maps.Keys(top)), func(k string) bool { return strings.EqualFold(k, "optional") }) {
+			t.Errorf("%s: %s has an optional block, which a worker from before #9071 refuses; it may ship once shippedPersonasMayUseOptional is flipped, a release after the loader that reads it", dir, persona.ManifestFile)
+		}
+	}
+}
 
 // Every shipped persona carries a content manifest that matches it, so the
 // image built from it (COPY . /files/) is verified by the profile worker at
@@ -54,7 +89,7 @@ func TestShippedPersonasCarryAMatchingManifest(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		p, err := persona.LoadWithOptions(image, persona.Options{RequireIntegrity: true})
+		p, err := persona.LoadWithOptions(image, persona.Options{RequireIntegrity: true, StrictOptional: true})
 		if err != nil {
 			t.Errorf("%s: %v\nregenerate the shipped personas' manifests from the repository root: %s", dir, err, regenerate)
 			continue
@@ -302,5 +337,33 @@ func TestManifestCommandFromGitRefusesAPersonaThatDoesNotLoad(t *testing.T) {
 	var out, errb strings.Builder
 	if code := run([]string{"manifest", "--git", "--in", dir}, &out, &errb); code == 0 {
 		t.Fatal("manifest --git accepted a persona whose persona.yaml doesn't parse")
+	}
+}
+
+// manifest --git checks the optional block strictly too, as every authoring
+// command does (#9071).
+func TestManifestCommandFromGitRefusesAnUnknownOptionalKey(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
+	repo := t.TempDir()
+	dir := filepath.Join(repo, "persona")
+	if err := os.Rename(copyDir(t, "../../lib/persona/testdata/example"), dir); err != nil {
+		t.Fatal(err)
+	}
+	manifest := filepath.Join(dir, "persona.yaml")
+	data, err := os.ReadFile(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(manifest, append(data, []byte("optional:\n  laterField: 1\n")...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "-C", repo, "init", "-q").CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v\n%s", err, out)
+	}
+	var out, errb strings.Builder
+	if code := run([]string{"manifest", "--git", "--in", dir}, &out, &errb); code == 0 || !strings.Contains(errb.String(), "optional.laterField: is not a known optional field") {
+		t.Fatalf("manifest --git: exit %d, stderr %q; want an unknown optional key refused", code, errb.String())
 	}
 }

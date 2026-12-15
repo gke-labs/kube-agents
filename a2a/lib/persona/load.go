@@ -12,6 +12,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"sort"
@@ -116,9 +117,13 @@ func (l *loader) load() *Persona {
 		// grants, never the persona. It is decoded beside the manifest,
 		// from the file as written, so the rest is still checked and every
 		// other error keeps its place in the file.
+		// The optional block is decoded beside it too, and read key by key
+		// (optional), so an unknown key there is a persona ahead of its
+		// worker rather than a refusal.
 		var m struct {
 			Manifest
-			Tier json.RawMessage `json:"tier"`
+			Tier     json.RawMessage            `json:"tier"`
+			Optional map[string]json.RawMessage `json:"optional"`
 		}
 		if err := yaml.UnmarshalStrict(data, &m); err != nil {
 			l.add(ManifestFile, "", "%v", err)
@@ -127,6 +132,7 @@ func (l *loader) load() *Persona {
 		if m.Tier != nil {
 			l.add(ManifestFile, "tier", "is not a persona field: which tiers a profile may run is decided by its AgentProfile, not its persona")
 		}
+		p.Manifest.Optional, p.IgnoredOptional = l.optional(m.Optional)
 	}
 	if data, ok := l.read(MCPFile, false); ok {
 		p.MCP = l.mcp(data)
@@ -407,6 +413,72 @@ func (l *loader) mcp(data []byte) MCP {
 		}
 	}
 	return m
+}
+
+// optional reads the manifest's optional block key by key. A key that names
+// a top-level manifest field, or tier, is refused whatever the mode: a field
+// that grants or limits authority is never optional, and one an older worker
+// knows at the top level must stay there, where that worker checks it. A key
+// outside OptionalKeys is refused under StrictOptional and otherwise ignored,
+// as a persona ahead of its worker. It returns the block and the keys this
+// worker doesn't act on, sorted.
+func (l *loader) optional(raw map[string]json.RawMessage) (Optional, []string) {
+	var o Optional
+	var ignored []string
+	top := manifestKeys()
+	for _, key := range sortedKeys(raw) {
+		field := "optional." + key
+		// The decoder matches a field's name by Unicode case folding (Tools
+		// is tools), so the check does too.
+		if reservedOptionalKey(key, top) {
+			l.add(ManifestFile, field, "is not an optional field: a persona field that grants or limits authority, and every field a worker checks at the top level, is set at the top level, never under optional")
+			continue
+		}
+		if !slices.Contains(OptionalKeys, key) {
+			if l.opts.StrictOptional {
+				l.add(ManifestFile, field, "is not a known optional field (%s); adding one is a deliberate change to persona.OptionalKeys",
+					strings.Join(OptionalKeys, ", "))
+			} else {
+				ignored = append(ignored, key)
+			}
+			continue
+		}
+		switch key {
+		case "maxOutputTokens":
+			var n int
+			if err := json.Unmarshal(raw[key], &n); err != nil || n < 1 {
+				l.add(ManifestFile, field, "is not a positive whole number")
+				continue
+			}
+			o.MaxOutputTokens = &n
+		}
+		if !slices.Contains(HonouredOptionalKeys, key) {
+			ignored = append(ignored, key)
+		}
+	}
+	return o, ignored
+}
+
+// reservedOptionalKey reports whether key names tier or a top-level manifest
+// field, under the decoder's own match: Unicode case folding
+// (strings.EqualFold), as encoding/json matches a key to a field.
+func reservedOptionalKey(key string, top []string) bool {
+	return strings.EqualFold(key, "tier") || slices.ContainsFunc(top, func(name string) bool { return strings.EqualFold(key, name) })
+}
+
+// manifestKeys are the top-level keys of persona.yaml, from Manifest's JSON
+// names, so a field added there is refused under optional with no list to
+// keep in step.
+func manifestKeys() []string {
+	var keys []string
+	t := reflect.TypeOf(Manifest{})
+	for i := range t.NumField() {
+		name, _, _ := strings.Cut(t.Field(i).Tag.Get("json"), ",")
+		if name != "" && name != "-" {
+			keys = append(keys, name)
+		}
+	}
+	return keys
 }
 
 func (l *loader) validateMCP(m MCP) {

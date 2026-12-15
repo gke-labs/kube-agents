@@ -3332,7 +3332,7 @@ apiVersion: v1
 data:
   identities.json: |
     {
-      "version": "f80756fd206ca0e6",
+      "version": "151624f0f662d484",
       "shard": 0,
       "shards": 1,
       "identities": [
@@ -3494,6 +3494,7 @@ data:
               "_INBOX.web-console.>"
             ],
             "subscribe": [
+              "a2a.console.reply.>",
               "_INBOX.web-console.>"
             ]
           }
@@ -3553,7 +3554,8 @@ data:
               "$JS.API.DIRECT.GET.DIRECTORY.a2a.agents.*",
               "$JS.ACK.TASKS.>",
               "$JS.FC.>",
-              "_INBOX.gateway.>"
+              "_INBOX.gateway.>",
+              "a2a.console.reply.>"
             ],
             "subscribe": [
               "a2a.tasks.*.*.events",
@@ -3566,6 +3568,7 @@ data:
               "$KV.people.>",
               "chat.console.*.in",
               "chat.console.*.confirm",
+              "a2a.console.read.>",
               "chat.notify.gchat",
               "chat.notify.slack",
               "chat.notify.teams",
@@ -3630,7 +3633,7 @@ metadata:
   annotations:
     kubeagents.x-k8s.io/a2a-authmap-shard: "0"
     kubeagents.x-k8s.io/a2a-authmap-shards: "1"
-    kubeagents.x-k8s.io/a2a-authmap-version: f80756fd206ca0e6
+    kubeagents.x-k8s.io/a2a-authmap-version: 151624f0f662d484
   labels:
     app.kubernetes.io/instance: kubeagents-system-platformagent
     app.kubernetes.io/managed-by: platformagent-controller
@@ -4182,10 +4185,12 @@ stringData:
           { stream: "chat.console.*.out", accounts: [ CONSOLE ] }
           { stream: "_INBOX.console.>", accounts: [ CONSOLE ] }
           { stream: "_INBOX.console-mcp.>", accounts: [ CONSOLE ] }
+          { stream: "a2a.console.reply.>", accounts: [ CONSOLE ] }
         ]
         imports [
           { stream: { account: CONSOLE, subject: "chat.console.*.in" } }
           { stream: { account: CONSOLE, subject: "chat.console.*.confirm" } }
+          { stream: { account: CONSOLE, subject: "a2a.console.read.>" } }
           { stream: { account: APP, subject: "a2a.dispatch.*.*.*.accept" } }
           { stream: { account: APP, subject: "a2a.dispatch.*.*.*.lease" } }
           { stream: { account: APP, subject: "a2a.cap.verify.*" } }
@@ -4275,7 +4280,8 @@ stringData:
                   "$JS.API.DIRECT.GET.DIRECTORY.a2a.agents.*",
                   "$JS.ACK.TASKS.>",
                   "$JS.FC.>",
-                  "_INBOX.gateway.>"
+                  "_INBOX.gateway.>",
+                  "a2a.console.reply.>"
                 ]
                 deny = [
                   "$JS.API.*.*.KV_cap",
@@ -4304,6 +4310,7 @@ stringData:
                   "$KV.people.>",
                   "chat.console.*.in",
                   "chat.console.*.confirm",
+                  "a2a.console.read.>",
                   "chat.notify.gchat",
                   "chat.notify.slack",
                   "chat.notify.teams",
@@ -4401,6 +4408,7 @@ stringData:
         exports [
           { stream: "chat.console.*.in", accounts: [ TRUSTED ] }
           { stream: "chat.console.*.confirm", accounts: [ TRUSTED ] }
+          { stream: "a2a.console.read.>", accounts: [ TRUSTED ] }
         ]
         imports [
           { service: { account: TRUSTED, subject: "$JS.API.INFO" } }
@@ -4419,6 +4427,7 @@ stringData:
           { stream: { account: TRUSTED, subject: "chat.console.*.out" } }
           { stream: { account: TRUSTED, subject: "_INBOX.console.>" } }
           { stream: { account: TRUSTED, subject: "_INBOX.console-mcp.>" } }
+          { stream: { account: TRUSTED, subject: "a2a.console.reply.>" } }
         ]
         users [
           # the MCP server (a2a/cmd/mcp): console's read surface and chat.console.*.in,
@@ -4471,7 +4480,7 @@ stringData:
                   "a2a.cap.>",
                   "a2a.dispatch.>",
                   "a2a.stop.>",
-                  "a2a.console.read.>"
+                  "a2a.console.>"
                 ]
               }
             }
@@ -4635,7 +4644,7 @@ stringData:
                   "a2a.cap.>",
                   "a2a.dispatch.>",
                   "a2a.stop.>",
-                  "a2a.console.read.>"
+                  "a2a.console.>"
                 ]
               }
             }
@@ -5945,6 +5954,10 @@ spec:
               value: /etc/a2a-tiers/tiers.json
             - name: A2A_DISPATCHER_METRICS_PORT
               value: "9098"
+            - name: OTEL_SERVICE_NAME
+              value: platformagent-a2a-dispatcher
+            - name: OTEL_SDK_DISABLED
+              value: "true"
           image: ghcr.io/gke-labs/kube-agents/a2a-dispatcher:latest
           livenessProbe:
             failureThreshold: 6
@@ -6526,6 +6539,10 @@ spec:
               value: /var/run/kube-agents/session-signing/seed
             - name: A2A_TASK_CREDENTIAL_MAX_LIFETIME
               value: 6h0m0s
+            - name: OTEL_SERVICE_NAME
+              value: platformagent-a2a-gateway
+            - name: OTEL_SDK_DISABLED
+              value: "true"
           image: ghcr.io/gke-labs/kube-agents/a2a-gateway:latest
           name: gateway
           ports:
@@ -6669,7 +6686,7 @@ metadata:
     app.kubernetes.io/name: platform-agent
     app.kubernetes.io/part-of: a2a-next
     kubeagents.x-k8s.io/a2a-component: provision
-  name: platformagent-a2a-provision-1c0e48fe
+  name: platformagent-a2a-provision-c85be1a4
   namespace: kubeagents-system
   ownerReferences:
     - apiVersion: kubeagents.x-k8s.io/v1alpha1
@@ -7174,21 +7191,21 @@ spec:
               >&2\n  echo \"  (the replay share of that reserve is sized for 10 bridge
               workers: the operator renders the bridge, at the\" >&2\n  echo \"  A2A_BRIDGE_CONCURRENCY
               in its own environment, or 10 when that is unset, 2 when it is not a count).\"
-              >&2\n  echo \"Provisioning does not change this limit on an existing stream,
-              and it could not be\" >&2\n  echo \"edited anyway: nats-server refuses a
-              max_consumers change on a stream that exists,\" >&2\n  echo \"  \\\"stream
-              configuration update can not change MaxConsumers\\\"\" >&2\n  echo \"and
-              the bus this operator renders is pinned to nats:2.11, where that refusal
-              holds.\" >&2\n  fits=$(( (live_consumers - 80) / 3 ))\n  workers_fit=$((
-              (live_consumers - 30 - 20) / 6 ))\n  if [ \"${fits}\" -ge 1 ]; then\n    echo
-              \"So either lower spec.harness.tuning.maxSessions to at most ${fits} - the
-              most a\" >&2\n    echo \"  stream holding ${live_consumers} consumers has
-              room for, with 80 of them reserved and\" >&2\n    echo \"  the rest going
-              3 to a session - or delete the TASKS stream and provision again.\" >&2\n
-              \ else\n    echo \"Lowering spec.harness.tuning.maxSessions will not fit
-              it either: the field's\" >&2\n    echo \"  minimum is 1, and one session
-              still needs 83 at 10 bridge workers, more than this stream holds.\" >&2\n
-              \ fi\n  if [ \"${workers_fit}\" -ge 1 ]; then\n    echo \"Or keep spec.harness.tuning.maxSessions
+              >&2\n  echo \"Provisioning does not change this limit on an existing stream.
+              A nats-server before 2.12\" >&2\n  echo \"  refuses any max_consumers change
+              on a stream that exists:\" >&2\n  echo \"  \\\"stream configuration update
+              can not change MaxConsumers\\\"\" >&2\n  echo \"On a bus whose servers all
+              run 2.12 or later the change is accepted, but provisioning\" >&2\n  echo
+              \"  does not make it yet.\" >&2\n  fits=$(( (live_consumers - 80) / 3 ))\n
+              \ workers_fit=$(( (live_consumers - 30 - 20) / 6 ))\n  if [ \"${fits}\"
+              -ge 1 ]; then\n    echo \"So either lower spec.harness.tuning.maxSessions
+              to at most ${fits} - the most a\" >&2\n    echo \"  stream holding ${live_consumers}
+              consumers has room for, with 80 of them reserved and\" >&2\n    echo \"
+              \ the rest going 3 to a session - or delete the TASKS stream and provision
+              again.\" >&2\n  else\n    echo \"Lowering spec.harness.tuning.maxSessions
+              will not fit it either: the field's\" >&2\n    echo \"  minimum is 1, and
+              one session still needs 83 at 10 bridge workers, more than this stream holds.\"
+              >&2\n  fi\n  if [ \"${workers_fit}\" -ge 1 ]; then\n    echo \"Or keep spec.harness.tuning.maxSessions
               at 10 and set the operator's A2A_BRIDGE_CONCURRENCY to at most ${workers_fit}\"
               >&2\n    echo \"  - the operator renders the bridge; unset, it runs 10 -
               which is\" >&2\n    echo \"  the most this stream has room for beside those

@@ -10,6 +10,11 @@ For each `third-party` and `build-time` entry, the report shows:
   NATS hop (LINE_HELD_OVERRIDES) holds its line, so it gets no newer line;
 - for a pin by digest, whether the tag has another digest now.
 
+A pin is due for a refresh when it is older than the cadence and upstream has a
+newer version or digest. A `build-time` pin (DUE_AT_ONCE_ORIGINS) whose tag has
+another digest is due at any age: upstream built the base again, and no image
+build gets that build until the pin moves.
+
 It is a report and not a gate. It changes no file of the repository, and an
 old pin does not make it fail. A registry read that fails does not make it fail either: that
 pin shows as "not checked" with the reason. The exit code is 0 unless the
@@ -48,6 +53,13 @@ INVENTORY = "images.json"
 # cadence"); scripts/test_image_pin_report.py holds the two in step.
 MAX_AGE_DAYS = 30
 REPORTED_ORIGINS = ("third-party", "build-time")
+# The origins whose pin is due as soon as its tag has another digest, with no
+# wait for the cadence. A build-time entry is a base or a builder of the images
+# this repository builds: upstream builds its tag again for fixes of its
+# packages, and the digest pin holds each image build to the old build.
+DUE_AT_ONCE_ORIGINS = ("build-time",)
+# Those origins as they stand in the text of the report.
+DUE_AT_ONCE_TEXT = " or ".join(f"`{origin}`" for origin in DUE_AT_ONCE_ORIGINS)
 # Entries whose line is held on purpose: a NATS hop pins the version a bus
 # upgrade steps through, so a refresh may take a newer patch or digest but
 # never a newer line. Their newer line is not read, so it never makes them due.
@@ -135,6 +147,7 @@ def load_pins(root):
         pins.append(
             {
                 "name": image["name"],
+                "origin": image["origin"],
                 "repository": image["repository"],
                 "tag": tag,
                 "digest": digest,
@@ -190,6 +203,7 @@ def assess(pin, age_days, registry, max_age_days):
     """One row of the report. A registry fault goes into the row and never out of this function."""
     row = {
         "name": pin["name"],
+        "origin": pin.get("origin"),
         "pin": pin["tag"],
         "digest_pinned": bool(pin["digest"]),
         "age_days": age_days,
@@ -218,17 +232,28 @@ def assess(pin, age_days, registry, max_age_days):
     return row
 
 
+def due_at_once(origin):
+    """A new digest of the tag makes a pin of this origin due at any age."""
+    return origin in DUE_AT_ONCE_ORIGINS
+
+
 def is_due(row):
-    """Due for a refresh: older than the cadence, with a newer version or digest upstream.
+    """Due for a refresh: older than the cadence, with a newer version or digest upstream,
+    or at any age a pin of DUE_AT_ONCE_ORIGINS whose tag has another digest.
     Age alone asks for no work: a pin with nothing newer upstream is current."""
+    if due_at_once(row["origin"]) and row["digest_moved"]:
+        return True
     return bool(row["over_cadence"] and (row["newer_patch"] or row["newer_line"] or row["digest_moved"]))
 
 
 def cannot_say(row):
     """The report cannot say whether the pin is due: git gave no age and something is newer
-    upstream or a read failed, or the pin is older than the cadence and a read failed."""
+    upstream or a read failed, the pin is older than the cadence and a read failed, or the
+    digest read failed on a pin by digest of DUE_AT_ONCE_ORIGINS."""
     if is_due(row):
         return False
+    if due_at_once(row["origin"]) and row["digest_pinned"] and row["digest_moved"] is None:
+        return True
     if row["age_days"] is None:
         return bool(row["newer_patch"] or row["newer_line"] or row["digest_moved"] or row["not_checked"])
     return bool(row["over_cadence"] and row["not_checked"])
@@ -287,8 +312,8 @@ def render(rows, max_age_days):
         "",
         f"{len(rows)} third-party and build-time pins of `{INVENTORY}`: {counts}.",
         "",
-        f"Due for a refresh (older than {max_age_days} days, with a newer version or digest upstream): "
-        f"{', '.join(due) or 'none'}.",
+        f"Due for a refresh (a {DUE_AT_ONCE_TEXT} pin whose tag has a new digest, at any age; a pin older than "
+        f"{max_age_days} days, with a newer version or digest upstream): {', '.join(due) or 'none'}.",
         "",
         "This report changes no pin. It does not read the release date of a tag, so it also shows a "
         "release that is only some days old. The refresh cadence and the steps of a refresh are in "

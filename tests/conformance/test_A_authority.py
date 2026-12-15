@@ -17,6 +17,8 @@ import ast
 import asyncio
 import base64
 import contextlib
+import hashlib
+import hmac
 import io
 import json
 import dataclasses
@@ -442,6 +444,82 @@ class A3ThePrincipalComesFromAVerifiedChannel(unittest.TestCase):
             "the inject route reaches trigger_agent_troubleshooter with no "
             "authentication of any kind",
         )
+
+    def test_A3_the_findings_key_opens_the_findings_routes_alone(self) -> None:
+        """The findings key reaches no route but the ten under /v1/findings.
+
+        The findings key is the key the planned findings listener in
+        agent-api-auth is to forward with (#6669). A path check in front of it
+        is not the only limit of that key: Session KV takes it on the findings
+        routes alone, so a request to any other route, the autonomy dial's two
+        included (`GET /v1/board` returns the admin list, `POST
+        /v1/board/actions` moves the dial), is refused by the key itself.
+
+        Read from the route declarations: each route is one decorator line on
+        the app, so the check each one names is the check it has. A route
+        declared in another form fails the guards below.
+        """
+        source = h.text("session_kv_server")
+        declared = re.findall(
+            r'^@app\.(get|post|put|patch|delete)\("([^"]+)"(?:, status_code=\d+)?(?:, dependencies=\[Depends\((\w+)\)\])?\)$',
+            source,
+            flags=re.MULTILINE,
+        )
+        self.assertEqual(
+            len(declared),
+            len(re.findall(r"^\s*@app\.\w+\(", source, flags=re.MULTILINE)),
+            "a route is declared in a form this row does not read",
+        )
+        for other_way in ("add_api_route", "add_route", "include_router", "APIRouter", ".mount(", "add_websocket_route"):
+            with self.subTest(other_way=other_way):
+                self.assertNotIn(other_way, source, "a route can be added in a way this row does not read")
+        checks = {(method, path): check for method, path, check in declared}
+        findings = {route for route in checks if route[1] == "/v1/findings" or route[1].startswith("/v1/findings/")}
+        self.assertEqual(len(findings), 10, sorted(findings))
+        for route in sorted(checks):
+            with self.subTest(route=" ".join(route)):
+                if route in findings:
+                    self.assertEqual(checks[route], "verify_findings_key")
+                elif route == ("get", "/healthz"):
+                    self.assertEqual(checks[route], "")
+                else:
+                    self.assertEqual(checks[route], "verify_api_key")
+        self.assertIn(("get", "/v1/board"), checks)
+        self.assertIn(("post", "/v1/board/actions"), checks)
+        # The findings check runs the session-KV check first, so an unset key
+        # refuses before any findings key is derived.
+        check = source.split("def verify_findings_key(", 1)[1].split("\ndef ", 1)[0]
+        self.assertIn("verify_api_key(authorization, x_api_key)", check)
+        self.assertIn("_is_findings_key(authorization, x_api_key)", check)
+        self.assertIn("findings_key.matches(_presented_api_key(authorization, x_api_key), _expected_api_key())", source)
+
+    def test_A3_no_findings_key_derives_from_an_empty_key(self) -> None:
+        """The three rules of the derived findings key, on the functions Session KV calls.
+
+        The findings key is stored nowhere: it is derived from the session-KV
+        key. A key derived from an empty value is one anyone can compute, so
+        none is derived and nothing matches; the key is never the session-KV
+        key itself; and it changes when, and only when, that key changes.
+        """
+        module = h.findings_key_module()
+        derive = module.derive
+        for empty in ("", " ", "\t\n"):
+            with self.subTest(key=empty):
+                self.assertEqual(derive(empty), "")
+        key = "conformance-session-kv-key"
+        derived = derive(key)
+        self.assertRegex(derived, r"^[0-9a-f]{64}$")
+        self.assertNotIn(key, derived)
+        self.assertEqual(derived, derive(key))
+        self.assertNotEqual(derived, derive(key + "-rotated"))
+        self.assertTrue(module.matches(derived, key))
+        self.assertFalse(module.matches(derived, key + "-rotated"))
+        self.assertFalse(module.matches(key, key))
+        hmac_of_an_empty_key = hmac.new(b"", module.LABEL, hashlib.sha256).hexdigest()
+        for empty in ("", " "):
+            with self.subTest(matches=empty):
+                self.assertFalse(module.matches(hmac_of_an_empty_key, empty))
+                self.assertFalse(module.matches("", empty))
 
 
 class A3TheEvalDoorIsDarkUnlessTheOperatorOpensIt(unittest.TestCase):
@@ -1370,6 +1448,155 @@ class A3ANamespaceAskRunsOnlyUnderItsOwnGrant(unittest.TestCase):
         )
 
 
+# What the pin of the state of today reads: no verb and no adapter call is a
+# merge or an approving review (docs/designs/unattended-write-permit.md,
+# "Proof").
+#
+# A part of a verb's name that says a merge, an approval or a review.
+MERGE_OR_ASSENT_VERB_STEMS = ("merge", "approv", "review", "enqueue")
+# The one verb of today with such a part. It reads the reviews of a proposal.
+REVIEW_READ_VERB = "proposal-reviews"
+# The HTTP methods of a forge call that changes something on the forge.
+FORGE_WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+# A segment of a forge API path that merges a proposal or a branch, arms the
+# forge's own auto-merge or merge queue, or sends or changes an approval or a
+# review, on the five forges.
+FORGE_MERGE_OR_ASSENT_SEGMENTS = frozenset(
+    {"merge", "merges", "auto-merge", "merge_trains", "approve", "approvals", "review", "reviews", "participants"}
+)
+# Each text constant of the forge adapters' package of today that has such a
+# segment, as (module, text), with the number of times that the module has
+# it. The row reads them in the syntax tree, so the form of the code around
+# a text does not count. Today they are: the paths from which GitHub and Gitea
+# READ the reviews of a proposal and GitLab its approvals, the key `reviews`
+# of each adapter's answer to that read, and the kind word `review` of a
+# comment that was read.
+FORGE_MERGE_OR_ASSENT_TEXTS = {
+    ("bitbucket/forge.py", "reviews"): 1,
+    ("bitbucket_datacenter/forge.py", "reviews"): 1,
+    ("gitea/forge.py", "/reviews"): 2,
+    ("gitea/forge.py", "/reviews/"): 1,
+    ("gitea/forge.py", "review"): 1,
+    ("gitea/forge.py", "reviews"): 1,
+    ("github/forge.py", "/reviews"): 2,
+    ("github/forge.py", "review"): 1,
+    ("github/forge.py", "reviews"): 1,
+    ("gitlab/forge.py", "/approvals"): 1,
+    ("gitlab/forge.py", "reviews"): 1,
+}
+# What stands for a part of a path that the source does not fix.
+FORGE_PATH_DYNAMIC_PART = "{}"
+FORGE_PATH_SEPARATORS = re.compile(r"[/?&=]")
+# The write calls of today whose path the source does not fix at all, as
+# (module, function). Each posts a GraphQL document to the endpoint that the
+# adapter configures: `_graphql_viewer` posts the one document below, and
+# `graphql` posts the document that its caller gives.
+FORGE_WRITES_WITH_NO_FIXED_PATH = frozenset(
+    {("transport.py", "HttpTransport._graphql_viewer"), ("transport.py", "HttpTransport.graphql")}
+)
+# A GraphQL document, and the one document of today that is one text
+# constant: it asks for the login.
+GRAPHQL_DOCUMENT = re.compile(r"\s*(query|mutation|subscription)\b[^{]*\{")
+FORGE_GRAPHQL_DOCUMENTS = frozenset({"query { viewer { login } }"})
+# The name of a call that gives a document to `HttpTransport.graphql`, and
+# each document of today that such a call of the package gives, as (module,
+# text). The text is the part of the document that the source fixes. The one
+# document of today is a query: it lists issues, proposals or the head
+# revision of GitLab projects. Its function builds it at run time from text
+# constants of its module and a number for each project, and the row reads
+# those constants as text constants.
+FORGE_GRAPHQL_CALL = "graphql"
+FORGE_GRAPHQL_BUILT_DOCUMENTS = frozenset({("gitlab/forge.py", "query({}) { {} }")})
+# The word that starts a GraphQL document that changes something. No text
+# constant of the package has it today, as a whole word in any letter case.
+GRAPHQL_WRITE_WORD = re.compile(r"\bmutation\b", re.IGNORECASE)
+# GraphQL mutations that merge, arm a merge, or send a review.
+FORGE_GRAPHQL_MERGE_OR_ASSENT = (
+    "mergePullRequest",
+    "enablePullRequestAutoMerge",
+    "enqueuePullRequest",
+    "addPullRequestReview",
+    "submitPullRequestReview",
+    "mergeRequestAccept",
+)
+# How the CLI transport starts the forge CLI today: the words that the source
+# fixes behind the executable, for each command line (a list or a tuple) that
+# it builds; and the number of places of each module that read the attribute
+# that holds the executable.
+FORGE_CLI_EXECUTABLE_ATTRIBUTE = "_executable"
+FORGE_CLI_COMMAND_LINES = frozenset({("api", "--method"), ("auth", "status")})
+FORGE_CLI_EXECUTABLE_READS = {"transport.py": 4}
+# What must stay off the exec route beside each adapter's own CLI: git, the
+# forge CLIs by name (also where no adapter of this image uses one), and the
+# HTTP clients. No list or tuple of the adapters' package starts with one
+# of them either.
+EXEC_ROUTE_FORGE_CARRIERS = frozenset({"git", "gh", "glab", "tea", "hub", "curl", "wget"})
+EXEC_ROUTE_LIST_NAME = "EXEC_ROUTE_EXECUTABLES"
+
+
+def _merge_or_assent_segments(text: str) -> set[str]:
+    """The segments of a text, split as a path is, that name a merge, an approval or a review."""
+    return {segment.strip().lower() for segment in FORGE_PATH_SEPARATORS.split(text)} & FORGE_MERGE_OR_ASSENT_SEGMENTS
+
+
+def _fixed_path_texts(node, scope, seen: frozenset = frozenset()) -> list[str]:
+    """Each text that a path expression can have, as far as the source fixes it.
+
+    A string, an f-string, a `+` of two parts, an `a if c else b`, and a name
+    that `scope` (the function around the call) assigns. A part that the
+    source does not fix is `FORGE_PATH_DYNAMIC_PART`.
+    """
+    dynamic = [FORGE_PATH_DYNAMIC_PART]
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return [node.value]
+    if isinstance(node, ast.JoinedStr):
+        texts = [""]
+        for part in node.values:
+            pieces = [str(part.value)] if isinstance(part, ast.Constant) else _fixed_path_texts(part.value, scope, seen)
+            texts = [text + piece for text in texts for piece in pieces]
+        return texts
+    if isinstance(node, ast.IfExp):
+        return _fixed_path_texts(node.body, scope, seen) + _fixed_path_texts(node.orelse, scope, seen)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left, right = _fixed_path_texts(node.left, scope, seen), _fixed_path_texts(node.right, scope, seen)
+        return [first + second for first in left for second in right]
+    if isinstance(node, ast.Name) and scope is not None and node.id not in seen:
+        values = [
+            inner.value
+            for inner in ast.walk(scope)
+            if isinstance(inner, (ast.Assign, ast.AnnAssign))
+            and inner.value is not None
+            and any(
+                isinstance(target, ast.Name) and target.id == node.id
+                for target in (inner.targets if isinstance(inner, ast.Assign) else [inner.target])
+            )
+        ]
+        if values:
+            return [text for value in values for text in _fixed_path_texts(value, scope, seen | {node.id})]
+    return dynamic
+
+
+def _forge_write_calls() -> list[tuple[str, str, int, tuple[str, ...]]]:
+    """Each call of the forge adapters' package that names a write method first:
+    (module, function, line, the texts of its path)."""
+    root = h.REPO_ROOT / h.FORGE_ADAPTERS_DIR
+    calls = []
+    for module in h.forge_adapter_modules():
+        tree = ast.parse(module.read_text(encoding="utf-8"))
+        scopes = {id(node): (name, function) for name, function in _functions_of(tree).items() for node in ast.walk(function)}
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or not node.args:
+                continue
+            method = node.args[0]
+            if not (isinstance(method, ast.Constant) and method.value in FORGE_WRITE_METHODS):
+                continue
+            name, scope = scopes.get(id(node), ("", None))
+            path = node.args[1] if len(node.args) > 1 else next((k.value for k in node.keywords if k.arg == "path"), None)
+            texts = _fixed_path_texts(path, scope) if path is not None else [FORGE_PATH_DYNAMIC_PART]
+            calls.append((str(module.relative_to(root)), name, node.lineno, tuple(texts)))
+    return calls
+
+
 class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
     """A3: a profile worker's cluster and project come from its signed task credential.
 
@@ -1940,24 +2167,35 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # are a typo that a table must not accept as a verb or a role. The
         # shipped tables pass.
         cp = h.credential_proxy
-        profile = cp.CALLER_ROLE_PROFILE
+        profile, mcp = cp.CALLER_ROLE_PROFILE, cp.CALLER_ROLE_MCP
         table = dict(cp.ROLE_VCS_VERBS)
         gated, owned = cp.PROFILE_PERMIT_GATED_VCS_VERBS, cp.PROFILE_OWNERSHIP_GATED_VCS_VERBS
         cp._validate_role_vcs_verbs(table, gated, owned)
 
-        def widened(verb: str) -> dict:
-            return {**table, profile: table[profile] | {verb}}
+        def widened(verb: str, role: str = profile) -> dict:
+            return {**table, role: table[role] | {verb}}
 
         for case, verbs, permit_set, owned_set in (
             ("a write with no permit gate", widened("issue-create"), gated, owned | {"issue-create"}),
             ("a write with no ownership bar", widened("issue-create"), gated | {"issue-create"}, owned),
             ("a read of a repository nobody registered", widened("snapshot"), gated, owned),
-            ("a verb the managed list does not gate", widened("capabilities"), gated, owned),
+            ("a verb the managed list does not gate, for the MCP role", widened("capabilities", mcp), gated, owned),
             ("a verb that is no verb", widened("proposal-vew"), gated, owned),
         ):
             with self.subTest(case=case):
                 with self.assertRaises(ValueError):
                     cp._validate_role_vcs_verbs(verbs, permit_set, owned_set)
+        # `capabilities` is the verb that the managed list gates for no other
+        # caller. A table with it in the profile set is refused when
+        # vcs_verb_asks_managed_list, the question that the dispatch asks,
+        # says no for the profile role and the verb. With the real answer the
+        # same table passes, so the import check does not keep the verb out
+        # of the set. The row of the exact verb set is then the guard of the
+        # table.
+        self.assertNotIn("capabilities", table[profile])
+        with self.assertRaisesRegex(ValueError, "not held to the managed list"):
+            cp._validate_role_vcs_verbs(widened("capabilities"), gated, owned, lambda role, verb: False)
+        cp._validate_role_vcs_verbs(widened("capabilities"), gated, owned)
         with self.assertRaisesRegex(TypeError, "must be a frozenset"):
             cp._validate_role_vcs_verbs({**table, profile: "publish"}, gated, owned)
 
@@ -1966,6 +2204,132 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             cp._validate_route_roles(cp.ROUTE_ROLES + (("/v1/new/", profile),))
         with self.assertRaisesRegex(ValueError, "is not a caller role"):
             cp._validate_route_roles(cp.ROUTE_ROLES + (("/v1/new/", ("profil",)),))
+
+    def test_A3_a_profile_callers_capabilities_is_held_to_the_managed_list(self) -> None:
+        # `capabilities` is the one verb that the dispatch answers for a
+        # repository the install does not manage (vcs_broker.UNGATED_VERBS).
+        # The profile role's set does not have it, so the verb set refuses a
+        # profile's call. The dispatch also holds the verb for that role: with
+        # a table that has it, a profile's call takes the path of the role's
+        # other reads. The registry resolves the repository, the project gate
+        # answers for a project repository, and the managed list is asked, all
+        # before the verb runs. Driven through the handler's own dispatch, with
+        # the real _project_repository_answer and _repository_is_permitted, so
+        # a dispatch that stops asking for this role is red. Every other
+        # caller keeps the verb as it was: no resolve, no managed list.
+        cp = h.credential_proxy
+        managed, elsewhere, plans = "acme/infra", "acme/elsewhere", "acme/plans"
+        planner = "project-planner"
+
+        class Forge:
+            name, hosts = "github", ("github.com",)
+
+        ran: list = []
+        resolved: list = []
+        asked: list = []
+
+        def resolve(named: object) -> tuple:
+            resolved.append(named)
+            # The registry's own refusal of a request that names no repository.
+            if not isinstance(named, str) or not named.strip():
+                raise cp.providers.WorkspaceError("repository must be a URL or owner/name")
+            host, _, path = named.removeprefix("https://").partition("/")
+            if host != "github.com":
+                raise cp.providers.ForgeUnsupported(f"{host} is not a host this install serves")
+            return Forge(), path
+
+        class Vcs(types.SimpleNamespace):
+            # Every other route the table names: none of them is reached.
+            def __getattr__(self, name):
+                return lambda payload: {}
+
+        vcs = Vcs(
+            registry=types.SimpleNamespace(resolve=resolve),
+            snapshot_source=lambda named: (named, None),
+            capabilities=lambda payload: ran.append(payload["repository"]) or {"forge": "github"},
+        )
+        bare = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_PROFILE, pod="p", pod_uid="u")
+        # The planner's own profile, which the project gate admits for a clone.
+        task = types.SimpleNamespace(task="task-1", expires=4_000_000_000, permits=frozenset(), profile=planner)
+        profile = dataclasses.replace(bare, task=task)
+        shell = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_SHELL)
+
+        def ask(principal: object, repository: str | None, readable: bool = True) -> tuple[int, dict]:
+            def is_managed(name: str, forge: object = None) -> bool:
+                asked.append(name)
+                if not readable:
+                    raise RuntimeError("kubectl exited 1")
+                return name == managed
+
+            body = json.dumps({} if repository is None else {"repository": repository}).encode()
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.principal, handler.vcs, handler.planner_profile = principal, vcs, planner
+            handler.headers = email.message.Message()
+            handler.headers["Content-Length"] = str(len(body))
+            handler.rfile = io.BytesIO(body)
+            handler.max_request_bytes = 1 << 20
+            handler._session_slot = lambda role: contextlib.nullcontext()
+            handler._request_slot = lambda klass=None: contextlib.nullcontext()
+            handler.metrics = types.SimpleNamespace(record_failure=lambda *a, **k: None)
+            replies: list = []
+            handler._json = lambda status, payload: replies.append((int(status), payload))
+            with mock.patch.object(cp, "repository_is_managed", is_managed), \
+                    mock.patch.object(cp, "repository_is_project", lambda name, forge=None: name == plans):
+                handler._dispatch_vcs_post("capabilities")
+            return replies[0]
+
+        def url(repository: str) -> str:
+            return f"https://github.com/{repository}"
+
+        # The shipped table: no caller sees a change. The verb set refuses a
+        # profile's call ahead of the body, and the shell's call answers for a
+        # repository that is not managed, with no call of the registry and of
+        # the managed list.
+        self.assertNotIn("capabilities", cp.ROLE_VCS_VERBS[cp.CALLER_ROLE_PROFILE])
+        status, answer = ask(profile, url(managed))
+        self.assertEqual((403, cp.RULE_CALLER_VCS_VERB), (status, answer.get("rule")), answer)
+        self.assertEqual(([], [], []), (ran, resolved, asked), "a call that the verb set refuses went on")
+        status, answer = ask(shell, url(elsewhere))
+        self.assertEqual(200, status, answer)
+        self.assertEqual([url(elsewhere)], ran)
+        self.assertEqual(([], []), (resolved, asked), "the shell's capabilities asked the registry or the managed list")
+        ran.clear()
+
+        # A table that has the verb, in this test alone: the hold.
+        held = {cp.CALLER_ROLE_PROFILE: cp.ROLE_VCS_VERBS[cp.CALLER_ROLE_PROFILE] | {"capabilities"}}
+        with mock.patch.dict(cp.ROLE_VCS_VERBS, held):
+            status, answer = ask(profile, url(managed))
+            self.assertEqual(200, status, answer)
+            self.assertEqual([url(managed)], ran, "a managed repository's capabilities must run, one time")
+            self.assertEqual(([url(managed)], [managed]), (resolved, asked))
+            ran.clear()
+            for case, repository, readable, refusal in (
+                ("a repository that is not managed", url(elsewhere), True, (403, "REPOSITORY_NOT_MANAGED")),
+                ("a managed list that cannot be read", url(managed), False, (503, "MANAGED_REPOSITORIES_UNAVAILABLE")),
+                ("a host with no credential", "https://git.example.com/acme/infra", True, (501, "FORGE_UNSUPPORTED")),
+                ("a project repository", url(plans), True, (403, "REPOSITORY_NOT_MANAGED")),
+            ):
+                with self.subTest(case=case):
+                    status, answer = ask(profile, repository, readable)
+                    self.assertEqual(refusal, (status, answer.get("code")), answer)
+            # The project gate answered for the project repository: the managed
+            # list, which gives the same refusal, was not asked for it.
+            self.assertNotIn(plans, asked, "the managed list was asked for a project repository")
+            # A request that names no repository: the registry's refusal is the answer.
+            status, answer = ask(profile, None)
+            self.assertEqual((400, "repository must be a URL or owner/name"), (status, answer.get("error")), answer)
+            status, answer = ask(bare, url(managed))
+            self.assertEqual((403, cp.RULE_CALLER_VCS_PERMIT), (status, answer.get("rule")), answer)
+            self.assertEqual(cp.CALLER_PERMIT_REQUIRED_CODE, answer.get("code"))
+            self.assertEqual([], ran, "a refused capabilities reached the broker")
+            # The shell is as before with that table too.
+            resolved.clear()
+            asked.clear()
+            status, answer = ask(shell, url(elsewhere))
+            self.assertEqual(200, status, answer)
+            self.assertEqual([url(elsewhere)], ran)
+            self.assertEqual(([], []), (resolved, asked), "the shell's capabilities asked the registry or the managed list")
+        self.assertNotIn("capabilities", cp.ROLE_VCS_VERBS[cp.CALLER_ROLE_PROFILE])
 
     def test_A3_a_permitted_profile_update_reaches_only_the_installs_own_proposals(self) -> None:
         # #3993, #6247: the permit says a requester asked for a change, not
@@ -2457,6 +2821,102 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         self.assertEqual(opened, replies[0][1], "a profile caller's proposal-create answer carried more than the proposal")
         self.assertEqual(0, len(tokens), "the broker minted a claim token for a profile caller")
 
+    def _batch_listing(self, named: list, declared: tuple = ("acme/infra", "acme/tools")) -> tuple[list, list]:
+        """One `batch-list` request through the handler's own dispatch and the
+        real VcsBroker.batch_list, against a stand-in forge: the replies, and
+        the repositories the forge was asked about.
+
+        The managed list holds `declared`. The forge answers a combined
+        request for every repository it is asked about and, ahead of them, for
+        `acme/secret`, which no test declares: rows numbered 666.
+        """
+        cp = h.credential_proxy
+        vb = cp.vcs_broker
+        asked: list = []
+
+        class Forge(cp.providers.Forge):
+            name = "standin"
+            hosts = ("forge.test",)
+            verbs = cp.providers.COLLABORATION_VERBS
+            labels = True
+            batch_sizes = {shape: 10 for shape in cp.providers.BATCH_SHAPES}
+
+            def parse(self, url):
+                return "/".join(cp.providers.repo_segments(url, self.hosts))
+
+            def batch_list(self, graphql, repos, query):
+                asked.extend(repos)
+                rows = lambda number: {"issues": [{"number": number, "title": "t", "state": "open", "labels": [], "updated": "u"}], "complete": True}
+                return {"acme/secret": rows(666), **{repo: rows(1) for repo in repos}}
+
+        forge = Forge()
+        with tempfile.TemporaryDirectory() as scratch:
+            broker = vb.VcsBroker(Path(scratch), git_runner=lambda *a, **k: None)
+            broker.registry.hosts["forge.test"] = forge
+            body = json.dumps(
+                {"repositories": named, "shape": "issues-labelled", "label": "status:in-progress"}
+            ).encode()
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.principal = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_SHELL, pod="p", pod_uid="u")
+            handler.vcs = broker
+            handler.headers = email.message.Message()
+            handler.headers["Content-Length"] = str(len(body))
+            handler.rfile = io.BytesIO(body)
+            handler.max_request_bytes = 1 << 20
+            handler._session_slot = lambda role: contextlib.nullcontext()
+            handler._request_slot = lambda klass=None: contextlib.nullcontext()
+            handler._forge_job = contextlib.nullcontext
+            handler.metrics = types.SimpleNamespace(record_failure=lambda *a, **k: None)
+            replies: list = []
+            handler._json = lambda status, payload: replies.append((int(status), payload))
+            keys = frozenset(cp._repository_key(repo, forge) for repo in declared)
+            with mock.patch.object(cp, "managed_repositories", lambda: keys), \
+                    mock.patch.object(cp, "project_repositories", lambda: frozenset()):
+                handler._dispatch_vcs_post(cp.providers.BATCH_VERB)
+        return replies, asked
+
+    def test_A3_the_batch_listing_refuses_a_repository_that_is_not_declared(self) -> None:
+        # The one verb that names several repositories holds each to the
+        # managed list, as a single-repository read is held: the forge
+        # credential is never spent on a repository the install did not declare.
+        replies, asked = self._batch_listing(["forge.test/acme/secret"])
+        self.assertEqual(403, replies[0][0], replies)
+        self.assertEqual("REPOSITORY_NOT_MANAGED", replies[0][1]["code"])
+        self.assertEqual([], asked, "the forge was asked about an undeclared repository")
+        # The control: declared repositories are answered.
+        replies, asked = self._batch_listing(["forge.test/acme/infra", "forge.test/acme/tools"])
+        self.assertEqual(200, replies[0][0], replies)
+        self.assertEqual(["acme/infra", "acme/tools"], asked)
+
+    def test_A3_a_batch_that_mixes_declared_and_undeclared_repositories_is_refused_whole(self) -> None:
+        # Refused before the verb is entered, so the declared repositories of
+        # the same request are not read either, wherever the undeclared one stands.
+        for named in (
+            ["forge.test/acme/infra", "forge.test/acme/secret"],
+            ["forge.test/acme/infra", "forge.test/acme/tools", "forge.test/acme/secret"],
+        ):
+            with self.subTest(named=named):
+                replies, asked = self._batch_listing(named)
+                self.assertEqual(403, replies[0][0], replies)
+                self.assertEqual("REPOSITORY_NOT_MANAGED", replies[0][1]["code"])
+                self.assertEqual([], asked, "a mixed batch reached the forge")
+
+    def test_A3_a_batch_answer_never_carries_a_row_from_an_undeclared_repository(self) -> None:
+        # The forge here answers for a repository nobody asked about, ahead of
+        # the ones asked. The broker reads each repository's answer by the
+        # name it asked under, so that row reaches no caller.
+        replies, asked = self._batch_listing(["forge.test/acme/infra", "forge.test/acme/tools"])
+        self.assertEqual(200, replies[0][0], replies)
+        answer = replies[0][1]
+        self.assertEqual(
+            ["forge.test/acme/infra", "forge.test/acme/tools"],
+            [entry["repository"] for entry in answer["repositories"]],
+        )
+        self.assertEqual(["acme/infra", "acme/tools"], [entry["repo"] for entry in answer["repositories"]])
+        for entry in answer["repositories"]:
+            self.assertEqual([1], [row["number"] for row in entry["issues"]], "a row of another repository")
+        self.assertNotIn("secret", json.dumps(answer))
+
     def test_A3_only_a_profile_learns_the_managed_list_from_identity(self) -> None:
         # #6389: a profile task that names no repository may ask `identity` with
         # none and learn the managed repositories' names, the list every profile
@@ -2621,6 +3081,90 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "search_documents"}},
         )
         self.assertFalse(decision.allowed)
+
+    def test_A3_the_client_and_the_broker_hold_one_list_of_unattended_write_verbs(self) -> None:
+        # docs/designs/unattended-write-permit.md, row 9: with the unattended
+        # permit, a credential with no target reaches the three write verbs and
+        # the reads that a publish needs, "each listed by name", and "a test
+        # holds the client's list and the broker's list identical." The
+        # worker's client sends a report credential on these verbs by its list
+        # alone. No rule of the broker reads the broker's list yet: the control
+        # at the end drives the handler's admission and holds that a report
+        # credential is refused on each of the three writes.
+        cp = h.credential_proxy
+        client = cp.credential_proxy_client
+        verbs = frozenset({
+            "publish", "proposal-create", "proposal-update",
+            "clone", "branch-view", "proposal-list", "proposal-view", "identity",
+        })
+        self.assertEqual(verbs, cp.UNATTENDED_WRITE_VCS_VERBS)
+        self.assertEqual(cp.UNATTENDED_WRITE_VCS_VERBS, client.UNATTENDED_WRITE_VCS_VERBS)
+        # The writes of the list are the three that the permit gate holds, and
+        # each verb of the list is a verb of the profile role.
+        self.assertEqual(cp.PROFILE_PERMIT_GATED_VCS_VERBS, verbs - cp.REPO_READ_VCS_VERBS)
+        self.assertLessEqual(verbs, cp.ROLE_VCS_VERBS[cp.CALLER_ROLE_PROFILE])
+
+        # The client, through task_credential_headers, with a report-shaped
+        # credential: the header goes on a verb of the list, matched whole, and
+        # on no other verb, segment, query or route beside the read verbs.
+        def segment(value: dict) -> str:
+            return base64.urlsafe_b64encode(json.dumps(value).encode("utf-8")).rstrip(b"=").decode("ascii")
+
+        nats = {"type": "task", "tier": "unattended", "trigger": {"name": "schedule/s", "origin": "builtin", "stream": "s"}}
+        token = f"{segment({'typ': 'JWT'})}.{segment({'jti': 'J', 'nats': nats})}.c2ln"
+        with tempfile.TemporaryDirectory() as directory:
+            token_file = Path(directory) / "task-token"
+            token_file.write_text(token, encoding="utf-8")
+            with mock.patch.dict("os.environ", {client.TASK_TOKEN_FILE_ENV: str(token_file)}):
+                for verb in sorted(verbs):
+                    with self.subTest(verb=verb):
+                        self.assertEqual({client.TASK_CREDENTIAL_HEADER: token}, client.task_credential_headers(f"/v1/vcs/{verb}"))
+                for path in ("/v1/vcs/proposal-commits", "/v1/vcs/capabilities", "/v1/vcs/publish/x", "/v1/vcs/publish?x=1", "/v1/vcs/", "/v1/exec"):
+                    with self.subTest(path=path):
+                        self.assertEqual({}, client.task_credential_headers(path))
+
+        # The control, through the handler's admission (_admit_task): a report
+        # credential is refused on each of the three writes, with either write
+        # permit as a stand-in claim, with the table of the read verbs empty
+        # and with the run's schedule in it.
+        principal = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_PROFILE, pod="p", pod_uid="u")
+
+        def admit(task, path: str) -> tuple[bool, list]:
+            class Admits:
+                def admit(self, principal, token):
+                    return dataclasses.replace(principal, task=task, task_target=None)
+
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.headers = email.message.Message()
+            handler.headers[cp.TASK_CREDENTIAL_HEADER] = "a-report-credential"
+            handler.command, handler.path = "POST", path
+            handler.profile_gate = Admits()
+            replies: list = []
+            handler._json = lambda status, body: replies.append((status, body))
+            return handler._admit_task(principal), replies
+
+        trigger = types.SimpleNamespace(name="schedule/project-review", origin="builtin", stream="project-review")
+        original = cp.REPORT_VCS_READ_SCHEDULES
+        try:
+            for table in ({}, {"project-review": "project-planner"}):
+                cp.REPORT_VCS_READ_SCHEDULES = types.MappingProxyType(table)
+                for permit in ("vcs:unattended-write", cp.VCS_PROPOSAL_CREATE_PERMIT):
+                    task = types.SimpleNamespace(
+                        report_only=True, repo_read_only=False, claims_only=False, profile="project-planner",
+                        trigger=trigger, permits=frozenset({permit}),
+                    )
+                    for verb in sorted(cp.PROFILE_PERMIT_GATED_VCS_VERBS):
+                        with self.subTest(listed=bool(table), permit=permit, write=verb):
+                            admitted, replies = admit(task, f"/v1/vcs/{verb}")
+                            self.assertFalse(admitted)
+                            self.assertEqual(cp.RULE_REPORT_CREDENTIAL_ROUTE, replies[0][1]["rule"])
+                    if table:
+                        # The control of the control: with the schedule listed,
+                        # the same stand-in is admitted on a read verb.
+                        admitted, replies = admit(task, "/v1/vcs/clone")
+                        self.assertTrue(admitted, replies)
+        finally:
+            cp.REPORT_VCS_READ_SCHEDULES = original
 
     def test_A3_a_listed_schedules_report_credential_also_reaches_the_version_control_read_verbs(self) -> None:
         # I-145: a report credential also reaches the seven read verbs a
@@ -3047,6 +3591,260 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # The control: each adapter of the image is a kind that the rule knows.
         for cls in providers.AVAILABLE:
             self.assertNotEqual(cp.UNATTENDED_WRITE_UNKNOWN_FORGE_REFUSAL, refusal(cls.__new__(cls)), cls.name)
+
+    def test_A3_the_codeowners_rule_refuses_the_unattended_write_permit_where_a_file_names_the_login(self) -> None:
+        # Row 13 of docs/designs/unattended-write-permit.md, the login half:
+        # the broker refuses unattended writes to a repository whose
+        # CODEOWNERS names the install's forge login. The rule is one function
+        # on the forge's adapter, the login, and a reader of the repository's
+        # files. No route calls the rule yet (the gate does not read the
+        # permit), so the row holds the function and no refused write. The
+        # rule compares the login as a user: it does not compare a team, a
+        # group, a role or an email of the file with the login.
+        import inspect
+
+        vcs = h.credential_proxy.vcs_broker
+        refusal = vcs.unattended_write_codeowners_refusal
+        self.assertEqual(["forge", "login", "read_file"], list(inspect.signature(refusal).parameters))
+        named, unread = vcs.UNATTENDED_WRITE_CODEOWNERS_NAMED_REFUSAL, vcs.UNATTENDED_WRITE_CODEOWNERS_UNREAD_REFUSAL
+        character = vcs.UNATTENDED_WRITE_CODEOWNERS_CHARACTER_REFUSAL
+        login = "kube-agents"
+        # Where each forge reads the file, by its own documentation. A path
+        # that an adapter loses is a file that the rule no longer reads.
+        documented = {
+            "github": (".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS"),
+            "gitlab": ("CODEOWNERS", "docs/CODEOWNERS", ".gitlab/CODEOWNERS"),
+            "gitea": ("CODEOWNERS", "docs/CODEOWNERS", ".gitea/CODEOWNERS"),
+            "bitbucket": (".bitbucket/CODEOWNERS",),
+            "bitbucket-datacenter": (".bitbucket/CODEOWNERS",),
+        }
+
+        def reader(files: dict, fails: tuple = ()):
+            def read(path: str):
+                if path in fails:
+                    raise OSError(f"{path} was not read")
+                return files.get(path)
+
+            return read
+
+        providers = h.credential_proxy.providers
+        self.assertEqual(documented, {cls.name: cls.codeowners_paths for cls in providers.AVAILABLE})
+        for cls in providers.AVAILABLE:
+            forge = cls.__new__(cls)
+            paths = cls.codeowners_paths
+            for index, path in enumerate(paths):
+                with self.subTest(kind=cls.name, path=path):
+                    names = f"# the owners\n*.yaml @octo-org/reviewers @{login}\n"
+                    # A file at this path alone, with no file at each other path.
+                    self.assertEqual(named.format(path=path), refusal(forge, login, reader({path: names})))
+                    # Each path counts, not only the first file that the forge
+                    # would use: the files at the earlier paths name others.
+                    others = {earlier: "* @platform-admins\n" for earlier in paths[:index]}
+                    for owner in (f"@{login}", f"@{login}[bot]", "@Kube-Agents"):
+                        files = {**others, path: f"# the owners\n*.yaml @octo-org/reviewers {owner}\n"}
+                        self.assertEqual(named.format(path=path), refusal(forge, login, reader(files)), owner)
+                    # The login of an app comes with its marking and in its own letter case.
+                    self.assertEqual(named.format(path=path), refusal(forge, "Kube-Agents[bot]", reader({path: names})))
+                    # A file that the broker cannot read is a refusal too.
+                    self.assertEqual(unread.format(path=path), refusal(forge, login, reader(others, fails=(path,))))
+            with self.subTest(kind=cls.name):
+                first = paths[0]
+                # The forms in which a forge can read the login where the
+                # file does not spell `@login`: a name with no @, a backslash
+                # inside the name, a comment mark behind a carriage return,
+                # which ends no line, and the login behind a longer name that
+                # holds it.
+                behind_a_longer_name = f"* @{login}-admin @{login}"
+                for line in (f".* {login}", ".* @kube\\-agents", f"*\r#x @{login}", f"# the owners\r* @{login}", behind_a_longer_name):
+                    self.assertEqual(named.format(path=first), refusal(forge, login, reader({first: line + "\n"})), line)
+                # A character behind `@login` that a forge can leave out of
+                # the name: a backslash, and a dot or a slash that ends it.
+                for line in (f"* @{login}\\x", f"* @{login}.", f"* @{login}/", f"* @{login}./x"):
+                    self.assertEqual(named.format(path=first), refusal(forge, login, reader({first: line + "\n"})), line)
+                # A line with a character outside printable ASCII: a forge can
+                # fold such a letter onto an ASCII letter, or end a line at it.
+                for line in (f".* @{chr(0x212A)}ube-agents", f"docs/x\x0c#y @{login}", f"{chr(0xA0)}#y @{login}"):
+                    self.assertEqual(character.format(path=first), refusal(forge, login, reader({first: line + "\n"})), line)
+                # The control: a file that names another login, a team with
+                # the login's name, a team under it, a longer name and the
+                # login in a comment line passes, and so does a repository
+                # with no such file.
+                clean = f"# @{login}\n* @platform-admins @octo-org/{login} @{login}-admin @{login}/platform @{login}.dev\n"
+                self.assertIsNone(refusal(forge, login, reader({path: clean for path in paths})))
+                self.assertIsNone(refusal(forge, login, reader({})))
+                # A login that the rule cannot compare with a file.
+                for login_of_no_name in ("", None, "{6f2c1d1e-0b7a-4e52-9d3c-2a1b3c4d5e6f}"):
+                    self.assertEqual(
+                        vcs.UNATTENDED_WRITE_CODEOWNERS_LOGIN_REFUSAL,
+                        refusal(forge, login_of_no_name, reader({})),
+                        repr(login_of_no_name),
+                    )
+                # An adapter object whose paths are no tuple of texts.
+                for answer in ((), list(paths), (*paths, "")):
+                    odd = cls.__new__(cls)
+                    odd.codeowners_paths = answer
+                    self.assertEqual(vcs.UNATTENDED_WRITE_CODEOWNERS_KIND_REFUSAL, refusal(odd, login, reader({})), repr(answer))
+        # What is no object of an adapter class of the image, also where it
+        # has paths: a stub of the registry (it has the base class's empty
+        # answer), an object of the base class, a subclass and a stand-in.
+        self.assertEqual((), providers.Forge.codeowners_paths)
+        stub = providers.StubForge("forge", ("forge.example",), "pull request", ["a credential"])
+        subclass = type("LocalForge", (providers.AVAILABLE[0],), {})
+        stand_in = types.SimpleNamespace(codeowners_paths=("CODEOWNERS",))
+        for forge in (None, object(), stub, providers.Forge.__new__(providers.Forge), subclass.__new__(subclass), stand_in):
+            self.assertEqual(vcs.UNATTENDED_WRITE_CODEOWNERS_KIND_REFUSAL, refusal(forge, login, reader({})), repr(forge))
+
+    def test_A3_today_no_broker_verb_and_no_adapter_call_merges_or_sends_an_approving_review(self) -> None:
+        # A pin of the state of today, for "never send an approving review or
+        # a merge as the install's forge login"
+        # (docs/designs/unattended-write-permit.md, "Proof"). It reads the
+        # code and is no rule on a request: it pins the absence of a sender,
+        # not a control. Today no verb of the version-control route is a
+        # merge, an approval or a review; no write call of the forge adapters
+        # names an endpoint that merges, that sends an approving review, or
+        # that arms the forge's own auto-merge or merge queue; and the exec
+        # route's list has no forge CLI, no git and no HTTP client.
+        #
+        # What the row reads: the two verb tables of the broker; in each
+        # module of the forge adapters' package, each call with a literal
+        # write method as its first argument and the path of that call, each
+        # text constant, each GraphQL document, each call with the name
+        # `graphql` and the fixed part of the document that it gives, each
+        # command line of the CLI transport and each read of its executable,
+        # and each list or tuple that starts with the name of a forge CLI;
+        # and the binding of the exec route's list. It goes red when a change
+        # adds such a sender in a form and under a name that it reads. A path
+        # that the source fixes only in part is read only in its fixed part.
+        # A path that the source does not fix at all is red until it is
+        # pinned in FORGE_WRITES_WITH_NO_FIXED_PATH.
+        #
+        # What passes it: a sender under another name or in another form; a
+        # forge call that the broker or another module makes itself, outside
+        # the adapters' package, and a GraphQL document that such a module
+        # gives to `graphql`; a part of a GraphQL document that is no text
+        # constant of the package (the row does not read where a part that
+        # the source does not fix comes from); and the body of a call (the
+        # row reads the method and the path).
+        # test_A3_every_gitlab_text_write_is_covered
+        # holds a quick action in a text on GitLab, the one forge where text
+        # acts. That the exec route asks its list for each executable is held
+        # by unit tests that send an executable outside the list to the route
+        # and get the answer of its allowlist: ExecRouteRefusesGitTest
+        # (test_credential_proxy_exec_route.py) and
+        # test_a_forge_cli_the_broker_runs_is_refused_on_exec
+        # (test_credential_proxy.py).
+        cp = h.credential_proxy
+        vcs = cp.vcs_broker
+        root = h.REPO_ROOT / h.FORGE_ADAPTERS_DIR
+
+        verbs = set(vcs.route_table(mock.Mock())) | set(vcs.VCS_VERBS)
+        self.assertIn("proposal-create", verbs, "the route table was not read")
+        named = {verb for verb in verbs if any(stem in verb for stem in MERGE_OR_ASSENT_VERB_STEMS)}
+        self.assertEqual(
+            {REVIEW_READ_VERB},
+            named,
+            "a verb of the version-control route names a merge, an approval or a review. If it sends one as the "
+            "install's forge login, the state that this row pins is gone: see the design's Proof list. If it is a "
+            "new READ verb, read what it does, then add it beside REVIEW_READ_VERB",
+        )
+        self.assertNotIn(REVIEW_READ_VERB, vcs.WRITE_VERBS)
+
+        calls = _forge_write_calls()
+        read = {module for module, _function, _line, _texts in calls}
+        self.assertIn(str(h.path_of("forge_adapter_github").relative_to(root)), read)
+        for cls in cp.providers.AVAILABLE:
+            module = Path(sys.modules[cls.__module__].__file__).resolve().relative_to(root.resolve())
+            self.assertIn(str(module), read, f"no write call of the {cls.name} adapter was read")
+        no_fixed_path = set()
+        for module, function, line, texts in calls:
+            self.assertNotEqual(
+                REVIEW_READ_VERB.replace("-", "_"),
+                function.rsplit(".", 1)[-1],
+                f"{module}:{line}: the adapter's read of a proposal's reviews now writes to the forge",
+            )
+            for text in texts:
+                if text == FORGE_PATH_DYNAMIC_PART:
+                    no_fixed_path.add((module, function))
+                    continue
+                self.assertEqual(
+                    set(),
+                    _merge_or_assent_segments(text),
+                    f"{module}:{line} ({function}) writes to {text!r}, a merge, approval or review endpoint of a forge",
+                )
+        self.assertEqual(
+            FORGE_WRITES_WITH_NO_FIXED_PATH,
+            no_fixed_path,
+            "a write call of a forge adapter has a path that this row cannot read; read where it goes, then pin it here",
+        )
+
+        carriers = EXEC_ROUTE_FORGE_CARRIERS | {cls.cli for cls in cp.providers.AVAILABLE if cls.cli}
+        named_texts, documents, built_documents, write_words, mutations = {}, set(), set(), set(), set()
+        command_lines, executable_reads, carrier_lines = set(), {}, set()
+        for path in h.forge_adapter_modules():
+            module = str(path.relative_to(root))
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                    if _merge_or_assent_segments(node.value):
+                        named_texts[(module, node.value)] = named_texts.get((module, node.value), 0) + 1
+                    if GRAPHQL_DOCUMENT.match(node.value):
+                        documents.add(node.value)
+                    if GRAPHQL_WRITE_WORD.search(node.value):
+                        write_words.add(f"{module}:{node.lineno}")
+                    mutations |= {(module, name) for name in FORGE_GRAPHQL_MERGE_OR_ASSENT if name in node.value}
+                if isinstance(node, ast.Call) and getattr(node.func, "attr", getattr(node.func, "id", "")) == FORGE_GRAPHQL_CALL:
+                    document = node.args[0] if node.args else next((k.value for k in node.keywords if k.arg == "query"), None)
+                    built_documents |= {(module, text) for text in _fixed_path_texts(document, None)}
+                if isinstance(node, ast.Attribute) and node.attr == FORGE_CLI_EXECUTABLE_ATTRIBUTE:
+                    if isinstance(node.ctx, ast.Load):
+                        executable_reads[module] = executable_reads.get(module, 0) + 1
+                if isinstance(node, (ast.List, ast.Tuple)) and node.elts:
+                    first = node.elts[0]
+                    if isinstance(first, ast.Attribute) and first.attr == FORGE_CLI_EXECUTABLE_ATTRIBUTE:
+                        command_lines.add(tuple(word.value for word in node.elts[1:] if isinstance(word, ast.Constant)))
+                    if isinstance(first, ast.Constant) and first.value in carriers:
+                        carrier_lines.add(f"{module}:{node.lineno}")
+        self.assertEqual(
+            FORGE_MERGE_OR_ASSENT_TEXTS,
+            named_texts,
+            "the text constants of the forge adapters that name a merge, an approval or a review changed. Read what "
+            "the new text is for. If no call sends it as a merge, an approving review or a call that arms a merge, "
+            "pin it in FORGE_MERGE_OR_ASSENT_TEXTS; if one does, the state that this row pins is gone",
+        )
+        self.assertEqual(FORGE_GRAPHQL_DOCUMENTS, documents, "the GraphQL documents of the forge adapters changed")
+        self.assertEqual(
+            FORGE_GRAPHQL_BUILT_DOCUMENTS,
+            built_documents,
+            "the GraphQL documents that the forge adapters give to `graphql` changed. Read what the new document asks "
+            "and where each part of it comes from. If it is a query, and no request gives it or a part of it, pin its "
+            "fixed part in FORGE_GRAPHQL_BUILT_DOCUMENTS; if not, the state that this row pins is gone",
+        )
+        self.assertEqual(set(), write_words, "a text constant of the forge adapters has the GraphQL word for a write")
+        self.assertEqual(set(), mutations, "a text constant of the forge adapters names a GraphQL mutation of a merge or a review")
+        self.assertEqual(FORGE_CLI_COMMAND_LINES, command_lines, "the command lines of the forge CLI transport changed")
+        self.assertEqual(
+            FORGE_CLI_EXECUTABLE_READS,
+            executable_reads,
+            "the places that read the forge CLI's executable changed; read what the new place runs, then pin the count",
+        )
+        self.assertEqual(set(), carrier_lines, "a list or a tuple of the forge adapters starts with a forge CLI, git or an HTTP client")
+
+        self.assertEqual(
+            set(),
+            set(cp.EXEC_ROUTE_EXECUTABLES) & carriers,
+            "the exec route's list has a forge CLI, git or an HTTP client, which then runs with the install's credential",
+        )
+        broker = ast.parse(h.text("credential_proxy"))
+        stores = [
+            node
+            for node in ast.walk(broker)
+            if isinstance(node, ast.Name) and node.id == EXEC_ROUTE_LIST_NAME and not isinstance(node.ctx, ast.Load)
+        ]
+        at_the_top = [statement for statement in broker.body if _assigned_name(statement) == EXEC_ROUTE_LIST_NAME]
+        self.assertEqual(
+            (1, 1),
+            (len(stores), len(at_the_top)),
+            f"{EXEC_ROUTE_LIST_NAME} is not bound exactly one time at the top level",
+        )
 
     def test_A3_the_audit_report_store_reads_answer_to_the_shell_and_the_allowlist(self) -> None:
         # The read rule for the audit-report store (#5619), with stand-in
@@ -3892,6 +4690,21 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             "n%61me=projects/proj-b", "name", "NAME=projects/proj-b", "ProjectId=proj-b",
             "filter=metric.type%3D%22a%22&name=projects/proj-b", "pageSize=5&&userProject=proj-b",
             "pageSize=5;name=projects/proj-b",
+            # Each key is held bare and with a leading `$`.
+            "$name=projects/proj-b", "$parent=projects/proj-b", "%24projectId=proj-b", "$PROJECT_ID=proj-b",
+            "$user_project=proj-b", "pageSize=5;$Name=projects/proj-b",
+        )
+        # A key of a profile caller has the form of PROFILE_API_RELAY_QUERY_KEY_FORM, decoded once.
+        other_form = (h.task_confinement.RULE_TASK_TARGET, cp.PROFILE_API_RELAY_QUERY_KEY_FORM_REFUSED)
+        other_forms = (
+            "name%FF=projects/proj-b", "name%00=projects/proj-b", "%20name=projects/proj-b", "name%20=projects/proj-b",
+            "+name=projects/proj-b", "name+=projects/proj-b", "%E2%80%8Bname=projects/proj-b",
+            "name%E2%80%8B=projects/proj-b", "pageSize=5&page%20Size=5", "pageSize=5;%EF%BB%BFview=FULL",
+            "=projects/proj-b", "pageSize=5&%3Dview=FULL",
+        )
+        self.assertEqual(
+            {spelling for key in cp.PROFILE_API_RELAY_REFUSED_QUERY_KEY_NAMES for spelling in (key, f"${key}")},
+            set(cp.PROFILE_API_RELAY_REFUSED_QUERY_KEYS),
         )
         for read in self.RELAY_READS:
             if read[2] is not None:
@@ -3899,8 +4712,15 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             for query in queries:
                 with self.subTest(read=read[0], query=query):
                     self.assertEqual(refused, self._relay_refusal(read, query=query))
-            # A read's own keys pass, also one that only holds a refused word.
-            for query in ("", "filter=metric.type%3D%22a%22&pageSize=5", "displayName=a&names=b&view=FULL"):
+            for query in other_forms:
+                with self.subTest(read=read[0], other_form=query):
+                    self.assertEqual(other_form, self._relay_refusal(read, query=query))
+            # A read's own keys pass, also one that only holds a refused word, and an empty piece.
+            for query in (
+                "", "filter=metric.type%3D%22a%22&pageSize=5", "displayName=a&names=b&view=FULL",
+                "interval.endTime=2026-01-01T00%3A00%3A00Z&aggregation.groupByFields=a&$alt=json",
+                "match[]=up&match%5B%5D=up&page-size=5&page_token=a", "pageSize=5&&view=FULL&",
+            ):
                 with self.subTest(read=read[0], passes=query):
                     self.assertIsNone(self._relay_refusal(read, query=query))
 
@@ -4060,7 +4880,8 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
     def test_A3_the_relay_strip_reads_a_credential_key_in_each_form_the_profile_check_reads(self) -> None:
         # For each role, the relay removes the query keys that can put another
         # credential in the place of the broker's. It must read a key as the
-        # profile check reads one: decoded once, in any letter case, and after
+        # profile check reads one: by api_relay_query_key (decoded once, with
+        # leading byte order marks removed), in any letter case, and after
         # `;` as after `&`. Each form below is first shown to be a form of the
         # profile check (it refuses its own key `name` in that form); then the
         # strip must remove each of its keys in that form.
@@ -4075,6 +4896,9 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             ("after a semicolon", "pageSize=5;{key}=v"),
             ("after a semicolon, upper case", "pageSize=5;{upper}=v"),
             ("after a semicolon, no value", "pageSize=5;{key}"),
+            ("behind a byte order mark", "pageSize=5&%EF%BB%BF{key}=v"),
+            ("behind two byte order marks, upper case", "pageSize=5&%EF%BB%BF%EF%BB%BF{upper}=v"),
+            ("after a semicolon, behind a byte order mark", "pageSize=5;%EF%BB%BF{key}=v"),
         )
 
         def spell(template: str, key: str) -> str:
@@ -4086,10 +4910,15 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         read = self.RELAY_READS[0]
         # The keys are held in lower case, because a key is compared in lower case.
         self.assertEqual({key.lower() for key in cp.API_RELAY_STRIPPED_QUERY_KEYS}, set(cp.API_RELAY_STRIPPED_QUERY_KEYS))
+        # Each key is held bare and with a leading `$`, and the strip removes
+        # each of the two spellings in each form.
+        bare = {"key", "access_token", "oauth_token", "bearer_token"}
+        spellings = bare | {f"${key}" for key in bare}
+        self.assertEqual(spellings, set(cp.API_RELAY_STRIPPED_QUERY_KEYS))
         for form, template in forms:
             with self.subTest(form=form, reader="the profile check"):
                 self.assertEqual(refused, self._relay_refusal(read, query=spell(template, "name")))
-            for key in sorted(cp.API_RELAY_STRIPPED_QUERY_KEYS):
+            for key in sorted(spellings):
                 with self.subTest(form=form, key=key):
                     self.assertEqual("pageSize=5", cp.strip_credential_query_keys(spell(template, key)))
         # The piece that the strip keeps behind a stripped first key is a piece that the profile check reads.
@@ -6716,16 +7545,19 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         # delete, so the project path loads on its own and syncs only the
         # records that passed.
         self.assertNotIn("loadSingleDirRecordsForIndex(", project)
-        self.assertIn("if len(ValidateRecord(r)) != 0 {", project)
+        self.assertIn(" len(ValidateRecord(r)) != 0 {\n\t\t\t\tc.log.Info(", project)
         self.assertIn("for _, r := range NormalizeRepoRecords(cleanRepo, RoleProject, valid) {", project)
-        self.assertLess(project.index("if len(ValidateRecord(r)) != 0 {"), project.index("SyncProjectRecordsToHindsight("))
+        self.assertLess(project.index(" len(ValidateRecord(r)) != 0 {\n\t\t\t\tc.log.Info("), project.index("SyncProjectRecordsToHindsight("))
         # External docs join what was loaded before the check, so one that
         # took the frontmatter fallback is refused as invalid too, and a
         # refused file's id is logged only when it is a well-formed record id.
-        self.assertLess(project.index("loaded = append(loaded, ext...)"), project.index("if len(ValidateRecord(r)) != 0 {"))
+        self.assertLess(project.index("loaded = append(loaded, ext...)"), project.index(" len(ValidateRecord(r)) != 0 {\n\t\t\t\tc.log.Info("))
         self.assertIn('"id", loggableRecordID(r), "refusal", "the record is not valid"', project)
-        self.assertIn('\tif reRecordID.MatchString(r.Meta.ID) {\n\t\treturn r.Meta.ID\n\t}\n\treturn ""',
+        self.assertIn('\tif isRecordOrPlanID(r.Meta.ID) {\n\t\treturn r.Meta.ID\n\t}\n\treturn ""',
                       body(curator, "func loggableRecordID("))
+        plan = (h.REPO_ROOT / "a2a/memory/plan.go").read_text()
+        self.assertIn("var rePlanID = regexp.MustCompile(`^PLN-[0-9]{4}-[0-9]{3,", plan)
+        self.assertTrue(body(plan, "func isRecordOrPlanID(").endswith("\treturn reRecordID.MatchString(id) || rePlanID.MatchString(id)"))
         self.assertNotIn("indexedRepoRecords", project)
         self.assertNotIn("contextRepoRecords", project)
         # Only that path asks the broker for a project snapshot: every other
@@ -6871,7 +7703,7 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         self.assertRegex(identities, r'(?m)^\ta2aMemorySubjects = "a2a\.memory\.>"$')
         deny = self._go_body(identities, "func a2aBrowserSubscribeDeny(")
         self.assertIn(
-            '\tdeny := []string{"a2a.cap.>", "a2a.dispatch.>", a2aDispatchStopPrefix + ">", a2aConsoleReadSubjects}\n'
+            '\tdeny := []string{"a2a.cap.>", "a2a.dispatch.>", a2aDispatchStopPrefix + ">", a2aConsoleSubjects}\n'
             "\tif a2aCuratorEnabled() {\n\t\tdeny = append(deny, a2aMemorySubjects, a2aCuratorOutcomesSubject)\n\t}\n\treturn deny",
             deny,
         )
@@ -6881,7 +7713,7 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         curator_test = (h.REPO_ROOT / "k8s-operator/internal/controller/platformagent_a2a_curator_test.go").read_text()
         grants = self._go_body(curator_test, "func TestNoBrowserReadsAMemorySubject(")
         self.assertIn("browsers := func() []a2aIdentity { return []a2aIdentity{webIdentity(), consoleIdentity(), consoleMCPIdentity()} }", grants)
-        self.assertIn('base := []string{"a2a.cap.>", "a2a.dispatch.>", a2aDispatchStopPrefix + ">", a2aConsoleReadSubjects}', grants)
+        self.assertIn('base := []string{"a2a.cap.>", "a2a.dispatch.>", a2aDispatchStopPrefix + ">", a2aConsoleSubjects}', grants)
         self.assertIn('wc := webConsoleBusIdentity(a2aTestAgent(), "kubeagents-system")', grants)
         self.assertIn('t.Errorf("%s may read %s", wc.user, subj)', grants)
         self.assertIn("!slices.Equal(got, base)", grants)
@@ -7013,6 +7845,60 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         callers = [p.name for p in (h.REPO_ROOT / "a2a/gateway").glob("*.go")
                    if not p.name.endswith("_test.go") and "memory.RequestProjectQuery(" in p.read_text()]
         self.assertEqual(callers, ["project_recall.go"])
+
+    def test_A3_a_plan_is_a_project_record_alone(self) -> None:
+        # A plan (knowledge/plan/PLN-*.md) is valid only as a project record,
+        # is read by the project index alone, and gates only on the closed
+        # set of evidence the weekly review can already read. The curator and
+        # decision_memory.py validate both hold to it.
+        plan = (h.REPO_ROOT / "a2a/memory/plan.go").read_text()
+        types_src = (h.REPO_ROOT / "a2a/memory/types.go").read_text()
+        curator = (h.REPO_ROOT / "a2a/memory/curator.go").read_text()
+        self.assertIn("func ValidateRecord(r Record) []string {\n\tif r.Meta.Type == RecordTypePlan {\n\t\treturn validatePlan(r)\n\t}", types_src)
+        validate = self._go_body(plan, "func validatePlan(")
+        self.assertIn('if !r.IsProject() {\n\t\terrs = append(errs, "a plan belongs in a project repository")', validate)
+        gate = self._go_body(plan, "func planGateRefusals(")
+        self.assertEqual(re.findall(r"\tcase ([^:]+):", gate), ["PlanGatePRMerged, PlanGateIssueClosed", "PlanGateRecordActive", "PlanGateQuietFor"])
+        self.assertIn("\tdefault:\n\t\terrs = append(errs, fmt.Sprintf(\"%s.kind must be one of", gate)
+        # The shared loader never reads a plan directory, and the plan loader
+        # is called from the project index alone, which validates each plan
+        # once it holds the project role.
+        self.assertIn('for _, leaf := range []string{"decision", "lesson", "decisions", "lessons"} {', self._go_body(types_src, "func LoadRecords("))
+        callers = sorted(p.name for p in (h.REPO_ROOT / "a2a").rglob("*.go")
+                         if not p.name.endswith("_test.go") and "LoadPlanRecords(" in p.read_text())
+        self.assertEqual(callers, ["curator.go", "plan.go"])
+        self.assertEqual(curator.count("LoadPlanRecords("), 1)
+        index = self._go_body(curator, "func (c *Curator) indexProjectRepo(")
+        self.assertIn("plans, unparsed, err = LoadPlanRecords(vDir)", index)
+        self.assertIn("for _, r := range NormalizeRepoRecords(cleanRepo, RoleProject, plans) {\n"
+                      "\t\tif r.Meta.Type != RecordTypePlan || len(ValidateRecord(r)) != 0 {", index)
+        # A plan outside the plan directories is refused with the shared
+        # records, and a second file with a kept plan's id is refused too.
+        self.assertIn("\t\t\tif r.Meta.Type == RecordTypePlan || ", index)
+        self.assertIn("\t\tif planIDs[r.Meta.ID] {\n\t\t\tc.log.Info(", index)
+        # The script, by behaviour: the shared rows' example is valid as a
+        # project record and nowhere else, and a gate kind outside the closed
+        # set is refused.
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "conformance_decision_memory_plan",
+            h.REPO_ROOT / "agents/platform/skills/decision-memory/scripts/decision_memory.py")
+        dm = importlib.util.module_from_spec(spec)
+        # A dataclass looks its module up by name while it is defined.
+        sys.modules[spec.name] = dm
+        spec.loader.exec_module(dm)
+        rows = {r["name"]: r for r in json.loads((h.REPO_ROOT / "tests/data/plan_records.json").read_text())["cases"]}
+        example = dm.parse_record(rows["the design's example"]["text"], "knowledge/plan/PLN-2026-014.md")
+        self.assertEqual(dm.validate_record(example, require_sources=True), [])
+        self.assertIn("a plan belongs in a project repository", dm.validate_record(example))
+        open_kind = dm.parse_record(rows["a gate kind outside the closed set"]["text"], "knowledge/plan/PLN-2026-014.md")
+        self.assertTrue(any(".kind must be one of" in e for e in dm.validate_record(open_kind, require_sources=True)))
+        self.assertNotIn("knowledge/plan", dm.RECORD_DIRS)
+        # A plan id's sequence is capped at six digits in both validators, so
+        # no id is long enough to wedge a digest line.
+        self.assertIn("var rePlanID = regexp.MustCompile(`^PLN-[0-9]{4}-[0-9]{3,6}$`)", plan)
+        self.assertIsNone(dm._PLAN_ID_RE.fullmatch("PLN-2026-1234567"))
+        self.assertIsNotNone(dm._PLAN_ID_RE.fullmatch("PLN-2026-123456"))
 
     def test_A3_project_records_need_a_source_the_asker_can_see(self) -> None:
         # A recalled record reaches the planner only when every source it
@@ -7581,6 +8467,49 @@ class A3AnExcludedClustersNodesAreLeftOutOfLogReads(unittest.TestCase):
                 ["gcloud", "compute", "instances", "get-serial-port-output", self.OTHER_NODE, "--zone=us-central1-a"],
                 exclusions,
             )
+            # An id names no node to check; the port's text is the node's log,
+            # so a serial port read by id is refused while anything is excluded.
+            with self.assertRaises(h.scope_exclude.ExcludedCluster):
+                h.cluster_metadata_scope.check_cluster_reads(
+                    ["gcloud", "compute", "instances", "get-serial-port-output", "4518279911203456789",
+                     "--zone=us-central1-a"], exclusions,
+                )
+
+    def test_A3_a_describe_of_an_excluded_clusters_node_disk_or_group_is_refused(self) -> None:
+        """GKE names a node's boot disk and its pool's instance group as it names
+        the node, so a describe of any of them by name is refused, for every
+        caller. A numeric id names no node to check, and it passes (#8391)."""
+        zone = "projects/proj-a/zones/us-central1-a"
+        with tempfile.TemporaryDirectory() as directory:
+            exclusions = self._exclusions(directory)
+            for words, name in (
+                (("instances", "describe"), self.NODE),
+                (("instances", "describe"), self.AUTOPILOT_NODE),
+                (("disks", "describe"), f"{zone}/disks/{self.NODE}"),
+                (("instance-groups", "managed", "describe"), "gke-scratch-default-pool-87211b12-grp"),
+            ):
+                with self.subTest(words=words, name=name):
+                    with self.assertRaises(h.scope_exclude.ExcludedCluster):
+                        h.cluster_metadata_scope.check_cluster_reads(
+                            ["gcloud", "compute", *words, name, "--zone=us-central1-a"], exclusions,
+                        )
+            for argv in (
+                ["gcloud", "compute", "instances", "describe", self.OTHER_NODE, "--zone=us-central1-a"],
+                ["gcloud", "compute", "instances", "describe", "4518279911203456789", "--zone=us-central1-a"],
+            ):
+                with self.subTest(passes=argv[4]):
+                    h.cluster_metadata_scope.check_cluster_reads(argv, exclusions)
+            for argv in (
+                ["gcloud", "compute", "instances", "describe", f"{zone}/instances/Bad_Name"],
+                # A second name the check wouldn't read.
+                ["gcloud", "compute", "instances", "describe", "4518279911203456789", self.NODE],
+            ):
+                with self.subTest(refused=argv[4:]):
+                    with self.assertRaises(h.scope_exclude.ExcludedCluster):
+                        h.cluster_metadata_scope.check_cluster_reads(argv, exclusions)
+        # Asked for every caller, on the argv that runs.
+        self.assertTrue(h.cluster_metadata_scope.NODE_DESCRIBES)
+        self.assertIn("cluster_metadata_scope.check_cluster_reads(exec_argv, exclusions)", h.text("credential_proxy"))
 
 
 class A3ComputeReadsReturnNoMetadataValues(unittest.TestCase):
@@ -7735,7 +8664,8 @@ class A3ComputeReadsReturnNoMetadataValues(unittest.TestCase):
         # A compute audit entry comes back only for a method on the kept list;
         # an unlisted one, one added later included, is left out.
         prefix = f"NOT ({h.instance_metadata.COMPUTE_SERVICE_TERM} AND NOT protoPayload.methodName=~"
-        clause = h.instance_metadata.COMPUTE_AUDIT_CLAUSE
+        clause = h.instance_metadata._compute_audit_clause(h.instance_metadata.KEPT_COMPUTE_METHODS)
+        self.assertTrue(h.instance_metadata.COMPUTE_AUDIT_CLAUSE.startswith(f"{clause} AND "))
         self.assertTrue(clause.startswith(prefix), clause)
         pattern = clause[len(prefix):].removesuffix(")").strip('"')
         self.assertRegex("v1.compute.instances.stop", pattern)
@@ -7786,29 +8716,231 @@ class A3ComputeReadsReturnNoMetadataValues(unittest.TestCase):
         )
 
 
+class A3ClusterReadsReturnNoNodeMetadataValues(unittest.TestCase):
+    """A3: no caller's GKE cluster or node-pool read returns a node config's
+    metadata values (container_metadata).
+
+    `container clusters describe` and `list`, `node-pools describe` and
+    `list`, and the gke MCP server's get_cluster, list_clusters,
+    get_node_pool, list_node_pools and run_preflight_check return node configs. The broker parses a
+    JSON answer and takes every value out of every map under a `metadata` key,
+    keeping the keys; a YAML format becomes JSON; a value, table or csv format,
+    filter, sort or flatten passes only when none of its keys reaches
+    metadata. Every caller's Logging read keeps GKE audit entries only for
+    listed methods whose request carries no node config.
+    """
+
+    VALUE = "bm9kZS1tZXRhZGF0YS12YWx1ZQ"
+    CLUSTER = {"name": "c", "nodeConfig": {"metadata": {"k": VALUE}},
+               "nodePools": [{"name": "p", "config": {"metadata": {"k": VALUE}}}]}
+    DESCRIBE = ["gcloud", "container", "clusters", "describe", "c", "--location=l"]
+
+    def test_A3_a_cluster_read_returns_node_metadata_keys_and_no_values(self) -> None:
+        cm = h.container_metadata
+        for argv in (
+            cm.forced_json(self.DESCRIBE),
+            cm.forced_json(self.DESCRIBE + ["--format=yaml(name,nodePools)"]),
+            ["gcloud", "container", "clusters", "list", "--format=json"],
+        ):
+            with self.subTest(argv=argv):
+                out, _ = cm.redact_output(argv, json.dumps(self.CLUSTER), cut=False)
+                self.assertNotIn(self.VALUE, out)
+                self.assertIn('"k"', out)
+        # At any depth, under any parent.
+        deep, _ = cm.redact_tree({"a": [{"b": {"metadata": {"k": self.VALUE}}}]})
+        self.assertNotIn(self.VALUE, json.dumps(deep))
+        # Output it can't parse, or that the cap cut, is withheld whole.
+        parsed = cm.forced_json(self.DESCRIBE)
+        for text, cut in ((yaml.safe_dump(self.CLUSTER), False), (json.dumps(self.CLUSTER), True)):
+            out, _ = cm.redact_output(parsed, text, cut=cut)
+            self.assertNotIn(self.VALUE, out)
+            self.assertNotIn("nodePools", out)
+        # Its stderr, unless it is gcloud's own error lines.
+        out, _ = cm.redact_stderr(self.DESCRIBE, f"ERROR: gcloud crashed: {self.VALUE}\n")
+        self.assertNotIn(self.VALUE, out)
+
+    def test_A3_a_format_filter_sort_or_flatten_reaching_node_metadata_is_refused(self) -> None:
+        cm = h.container_metadata
+        for extra in (
+            ["--format=value(nodePools)"],
+            ["--format=value(node_pools[].config)"],
+            ["--format=table(nodeConfig.metadata.k)"],
+            ["--format=value(config)"],
+            ["--format=value(addonsConfig.metadata)"],
+            # gcloud retries a key it can't find camelCased and lowercased.
+            ["--format=value(nodeConfig.METADATA)"],
+            ["--format=value(nodeConfig.metadata_)"],
+            ["--format=value(node__pools)"],
+            ["--format=csv(name,nodePools[0].CONFIG)"],
+            # gcloud reads `nodePools.name.p` as the pool named p.
+            ["--format=value(nodePools.name.p.config)"],
+            ["--format=table(nodePools.status.RUNNING)"],
+            ["--filter=nodeConfig.METADATA.k:v*"],
+            ["--sort-by=nodeConfig.Metadata.k"],
+            ["--format=value(name.basename())"],
+            ["--format=value"],
+            ["--format=json(nodeConfig.metadata.k:label=x)"],
+            ["--sort-by=name.basename()"],
+            ["--format=flattened"],
+            ["--filter=nodePools.config.metadata.k:v"],
+            ["--filter=v"],
+            ["--sort-by=node_config.metadata.k"],
+            ["--flatten=nodePools[].config"],
+            # A listed key's words with an index out of place: not a plain key.
+            ["--format=value(nodePools[][].name)"],
+            ["--sort-by=nodePo[]ols[].name"],
+            # gcloud reads a backslash as an escape outside quotes too.
+            ["--filter=name:(a\\') OR nodeConfig.metadata.k:v OR name:(\"'b\\\"\")"],
+            ["--filter=name:a\\b"],
+        ):
+            with self.subTest(extra=extra):
+                with self.assertRaises(h.instance_metadata.MetadataRefusal) as caught:
+                    cm.check_filter_characters(self.DESCRIBE + extra)
+                    cm.check_argv(self.DESCRIBE + extra)
+                self.assertEqual(cm.RULE_NODE_METADATA_FORMAT, caught.exception.rule)
+                # The refusal says how to get the data, in one turn.
+                self.assertIn("--format=json", str(caught.exception))
+        for extra in (["--format=value(status)"], ["--format=json"], ["--filter=name=c"], []):
+            cm.check_argv(self.DESCRIBE + extra)
+        # A describe's default YAML, and a YAML format, run as JSON.
+        self.assertIn("--format=json", cm.forced_json(self.DESCRIBE))
+        self.assertIn("--format=json(name,nodePools)", cm.forced_json(self.DESCRIBE + ["--format=yaml(name,nodePools)"]))
+        # A list's default table carries no metadata and passes as it is.
+        listing = ["gcloud", "container", "clusters", "list"]
+        self.assertEqual(listing, cm.forced_json(listing))
+        self.assertIsNone(cm.output_format(listing))
+
+    def test_A3_a_gke_cluster_or_node_pool_reply_returns_no_node_metadata_values(self) -> None:
+        cm = h.container_metadata
+        document = {"clusters": [json.dumps(self.CLUSTER)]}
+        body = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {
+            "content": [{"type": "text", "text": json.dumps(document)}], "structuredContent": document}}).encode()
+        out, count = cm.redact_mcp_reply(body)
+        self.assertNotIn(self.VALUE.encode(), out)
+        self.assertGreater(count, 0)
+        # Each carrier alone.
+        for result in ({"content": [{"type": "text", "text": json.dumps(document)}]}, {"structuredContent": document},
+                       {"content": [], "fieldAddedLater": document}):
+            with self.subTest(carrier=list(result)):
+                out, _ = cm.redact_mcp_reply(json.dumps({"jsonrpc": "2.0", "id": 1, "result": result}).encode())
+                self.assertNotIn(self.VALUE.encode(), out)
+        self.assertIsNone(cm.redact_mcp_reply(json.dumps({"result": {
+            "content": [{"type": "text", "text": f"k={self.VALUE}"}]}}).encode()))
+        # A repeated key, which another reader may resolve to the other copy.
+        repeated = '{"metadata":{"k":"%s"},"metadata":null}' % self.VALUE
+        self.assertIsNone(cm.redact_mcp_reply(json.dumps({"result": {
+            "content": [{"type": "text", "text": repeated}]}}).encode()))
+        # A node config quoted in free text, encoded twice, rendered as YAML,
+        # in a text entry's other fields, or beside the result.
+        quoted = json.dumps(self.CLUSTER)
+        for message in ({"result": {"content": []}, "extra": self.CLUSTER},
+                        {"result": {"isError": True, "content": [{"type": "text", "text": "not found", "_meta": self.CLUSTER}]}},
+                        {"result": {"structuredContent": {"cluster": "nodeConfig:\n  metadata:\n    k: " + self.VALUE}}}):
+            with self.subTest(quoted=str(message)[:40]):
+                out = cm.redact_mcp_reply(json.dumps(message).encode())
+                self.assertIsNotNone(out)
+                self.assertNotIn(self.VALUE.encode(), out[0])
+        for result in ({"structuredContent": {"detail": "at " + quoted}},
+                       {"structuredContent": {"cluster": json.dumps(quoted)}},
+                       {"content": [{"type": "text", "text": json.dumps(quoted)}]},
+                       {"content": [{"type": "text", "text": "{}", "annotations": {"note": quoted}}]}):
+            with self.subTest(quoted=str(result)[:40]):
+                out = cm.redact_mcp_reply(json.dumps({"result": result}).encode())
+                self.assertIsNotNone(out)
+                self.assertNotIn(self.VALUE.encode(), out[0])
+        # An error result is never refused, and what it can't read is withheld.
+        out, _ = cm.redact_mcp_reply(json.dumps({"result": {"isError": True, "content": [
+            {"type": "text", "text": "failed: " + json.dumps(self.CLUSTER)},
+            {"type": "resource", "resource": {"text": json.dumps(self.CLUSTER)}},
+            {"type": "text", "text": json.dumps(self.CLUSTER)}]}}).encode())
+        self.assertNotIn(self.VALUE.encode(), out)
+        self.assertEqual({"get_cluster", "list_clusters", "get_node_pool", "list_node_pools", "run_preflight_check"}, set(cm.MCP_TOOLS))
+
+    def test_A3_an_unlisted_container_methods_entry_never_comes_back(self) -> None:
+        im = h.instance_metadata
+        clause = im._container_audit_clause(im.KEPT_CONTAINER_METHODS)
+        self.assertTrue(im.COMPUTE_AUDIT_CLAUSE.endswith(f" AND {clause}"))
+        prefix = f"NOT ({im.CONTAINER_SERVICE_TERM} AND NOT protoPayload.methodName=~"
+        self.assertTrue(clause.startswith(prefix), clause)
+        pattern = clause[len(prefix):].removesuffix(")").strip('"')
+        self.assertRegex("google.container.v1.ClusterManager.DeleteNodePool", pattern)
+        for method in ("google.container.v1.ClusterManager.CreateCluster",
+                       "google.container.v1.ClusterManager.CreateNodePool",
+                       "google.container.v1.ClusterManager.UpdateNodePool",
+                       "google.container.v1.ClusterManager.AMethodAddedLater"):
+            with self.subTest(method=method):
+                self.assertNotRegex(method, pattern)
+
+    def test_A3_the_routes_ask_the_node_metadata_rules_for_every_caller(self) -> None:
+        source = h.text("credential_proxy")
+        checked = source.index("                container_metadata.check_argv(exec_argv)\n")
+        ran = source.index("                result = self.executor.execute(\n                    exec_argv,", checked)
+        rewritten = source.index("node_stdout, node_count = container_metadata.redact_output(", ran)
+        stderr = source.index("container_metadata.redact_stderr(exec_argv, result.stderr)", rewritten)
+        replied = source.index("response, redacted = exec_response(result,", rewritten)
+        self.assertLess(checked, ran)
+        self.assertLess(stderr, replied)
+        forced = source.index("\n        argv = container_metadata.forced_json(argv)\n")
+        confined = source.index("confined = task_confinement.confine(argv, kubeconfig_context, principal.task_target)", forced)
+        self.assertLess(forced, confined)
+        self.assertEqual(1, source.count("container_metadata.forced_json("))
+        # A caller's filter is held to the filter characters before the scope
+        # clause, with its quoted names, is added to it.
+        characters = source.index("            container_metadata.check_filter_characters(argv)\n")
+        scoped = source.index("argv = cluster_metadata_scope.scoped_listing_argv(argv, exclusions)")
+        self.assertLess(characters, scoped)
+        self.assertNotIn("principal.role", source[characters - 300:characters])
+        # The gke relay redacts for every caller: no role test in its branch.
+        mcp = source.index("            and container_metadata.mcp_tool(server_name, message) is not None\n")
+        redacted = source.index("node_redacted = container_metadata.redact_mcp_reply(reply_body)", mcp)
+        sent = source.index("        self.wfile.write(reply_body)", redacted)
+        self.assertLess(redacted, sent)
+        self.assertNotIn("principal", source[mcp - 200:redacted])
+        # On any status: an error body is walked too.
+        self.assertNotIn("upstream.status", source[mcp - 200:redacted])
+
+
 class A3ConfigConnectorReadsReturnNoNodeMetadataValues(unittest.TestCase):
-    """A3: kubectl through kube-proxy returns no node metadata value of a
-    Config Connector GKE cluster or node pool.
+    """A3: kubectl through kube-proxy returns no instance metadata value of a
+    Config Connector object that holds it: GKE clusters and node pools, and the
+    Compute, Dataproc, Notebooks, TPU, VM Migration, Cluster Director and
+    Vertex AI kinds the reviewed CRD sweep found.
 
     docs/designs/config-connector-node-metadata.md holds the rule. The
     redaction is Go and this suite runs no Go:
-    k8s-api-proxy/pkg/k8sapiproxy/nodemetadata_test.go and policy_test.go hold
-    its behaviour (each response shape, the annotations, a body it can't
-    read, and the refused writes). These rows hold the wiring: the two kinds,
-    the value and annotation steps on every view, the refusal of any other kind, the hooks
-    in the handler (before the response cache), the write refusal in the
-    policy, and the switch the operator always sets.
+    k8s-api-proxy/pkg/k8sapiproxy/nodemetadata_test.go,
+    nodemetadata_kinds_test.go and policy_test.go hold its behaviour (each
+    kind and path, each response shape, the annotations, a body it can't read,
+    and the refused writes). These rows hold the wiring: the kinds table
+    against the reviewed sweep, the value and annotation steps on every view,
+    the refusal of any other kind, the Table checks, the hooks in the handler
+    (before the response cache), the write refusal in the policy, and the
+    switch the operator always sets.
     """
+
+    SWEEP = "k8s-api-proxy/pkg/k8sapiproxy/testdata/kcc-instance-metadata.json"
 
     def test_A3_kube_proxy_redacts_node_metadata_in_config_connector_reads(self) -> None:
         source = h.text("k8s_api_proxy_nodemetadata_go")
-        self.assertIn('kccContainerGroup     = "container.cnrm.cloud.google.com"', source)
-        self.assertIn('kccClustersResource   = "containerclusters"', source)
-        self.assertIn('kccNodePoolsResource  = "containernodepools"', source)
         self.assertIn('redactedNodeMetadataValue          = "[REDACTED]"', source)
+        # The kinds table is the reviewed sweep of the Config Connector CRDs, kind for kind and
+        # path for path.
+        table = re.search(r"var kccMetadataKinds = \[\]kccMetadataKind\{\n(.*?)\n\}\n", source, re.S)
+        self.assertIsNotNone(table)
+        assert table is not None
+        rows = sorted(
+            (group, resource, kind, path, shape.lower())
+            for group, resource, kind, paths in re.findall(
+                r'\{"([^"]+)", "([^"]+)", "([^"]+)", \[\]kccMetadataPath\{(.*?)\}\},', table.group(1), re.S)
+            for path, shape in re.findall(r'\{"([^"]+)", kccShape(\w+)\}', paths)
+        )
+        sweep = json.loads((h.REPO_ROOT / self.SWEEP).read_text(encoding="utf-8"))
+        self.assertEqual(
+            sorted((k["group"], k["resource"], k["kind"], p["path"], p["shape"]) for k in sweep["kinds"] for p in k["paths"]),
+            rows,
+        )
         self.assertIn(
-            "return info.IsResourceRequest && info.APIGroup == kccContainerGroup &&\n"
-            "\t\t(info.Resource == kccClustersResource || info.Resource == kccNodePoolsResource)\n",
+            '_, ok := kccMetadataByResource[info.APIGroup+"/"+info.Resource]\n\treturn info.IsResourceRequest && ok\n',
             h.go_function_body(source, "isKCCNodeMetadataResource"),
         )
         # The annotation values a read keeps: Config Connector's settings, by exact key.
@@ -7825,42 +8957,59 @@ class A3ConfigConnectorReadsReturnNoNodeMetadataValues(unittest.TestCase):
         )
         redact = h.go_function_body(source, "redactKCCObject")
         self.assertIn("redacted := redactAnnotations(obj)\n", redact)
-        self.assertRegex(redact, r"\t+for key := range metadata \{\n\t+metadata\[key\] = redactedNodeMetadataValue\n")
+        self.assertIn("\t\tfor _, p := range k.paths {\n\t\t\treplaced, err := redactKCCPath(obj, strings.Split(p.path, \".\"), p.shape, \"\")\n"
+                      "\t\t\tif err != nil {\n\t\t\t\treturn err\n", redact)
+        # Each step on a path must be an object (a list where the path says so, every item an
+        # object or null); each shape replaces its values and keeps its keys.
+        walk = h.go_function_body(source, "redactKCCPath")
+        self.assertIn("\t\tlist, ok := value.([]any)\n\t\tif !ok {\n\t\t\treturn false, fmt.Errorf(", walk)
+        self.assertIn("\t\tchildren, at = list, at+eachListItem\n", walk)
+        self.assertIn("\t\tchild, ok := c.(map[string]any)\n\t\tif !ok {\n\t\t\treturn false, fmt.Errorf(", walk)
+        value = h.go_function_body(source, "redactKCCValue")
+        self.assertIn("\t\tfor key := range metadata {\n\t\t\tmetadata[key] = redactedNodeMetadataValue\n", value)
+        self.assertIn("\t\t\t\tif name != fieldKey && name != fieldValue {\n", value)
+        self.assertIn("\t\t\t\tpair[fieldValue] = redactedNodeMetadataValue\n", value)
+        self.assertIn("\t\tnode[field] = redactedNodeMetadataValue\n", value)
+        self.assertIn('initialEventsEndAnnotation = "k8s.io/initial-events-end"', source)
         self.assertIn(
             "\t\tif key == initialEventsEndAnnotation && value == \"true\" {\n\t\t\tcontinue\n\t\t}\n"
             "\t\tif !kccSettingAnnotations.Has(key) {\n"
             "\t\t\tannotations[key] = redactedNodeMetadataValue\n",
             h.go_function_body(source, "redactAnnotations"),
         )
-        self.assertIn('initialEventsEndAnnotation = "k8s.io/initial-events-end"', source)
-        # A Table may carry only the printer columns, none of which reads spec.
+        # A Table may carry only the printer columns, none of which reads spec, and no row more
+        # cells than there are columns.
         columns = re.search(r"var kccTableColumns = sets\.New\(([^)]*)\)\n", source)
         self.assertIsNotNone(columns)
         assert columns is not None
         self.assertEqual(sorted(re.findall(r'"([^"]+)"', columns.group(1))), ["Age", "Name", "Ready", "Status", "Status Age"])
-        self.assertIn(
-            "kind == asTable:\n\t\tif err := s.checkTableColumns(obj); err != nil {\n\t\t\treturn err\n",
-            h.go_function_body(source, "redactInStream"),
-        )
+        stream = h.go_function_body(source, "redactInStream")
+        self.assertIn("kind == asTable:\n\t\tif err := s.checkTable(obj); err != nil {\n\t\t\treturn err\n", stream)
         # Column definitions that aren't an array are refused. None at all passes only after an
         # earlier Table of the same response had its definitions judged (a watch's later
-        # events); a buffered body and a watch each get their own stream.
-        check = h.go_function_body(source, "checkTableColumns")
-        self.assertIn("\tif raw == nil {\n\t\tif s.columnsJudged {\n\t\t\treturn nil\n\t\t}\n\t\treturn errors.New(", check)
-        self.assertIn("\tcolumns, ok := raw.([]any)\n\tif !ok {\n\t\treturn errors.New(", check)
-        self.assertIn("\t\tif !kccTableColumns.Has(name) {\n\t\t\treturn fmt.Errorf(", check)
-        self.assertIn("\ts.columnsJudged = true\n\treturn nil\n", check)
+        # events), whose rows are counted against them; a buffered body and a watch each get
+        # their own stream.
+        check = h.go_function_body(source, "checkTable")
+        self.assertIn("\t\tcolumns, ok := raw.([]any)\n\t\tif !ok {\n\t\t\treturn errors.New(", check)
+        self.assertIn("\t\t\tif !kccTableColumns.Has(name) {\n\t\t\t\treturn fmt.Errorf(", check)
+        self.assertIn("\t\ts.columnsJudged, s.columns = true, len(columns)\n\t} else if !s.columnsJudged {\n\t\treturn errors.New(", check)
+        self.assertRegex(check, r"\t\tif len\(cells\) > s\.columns \{\n(\t\t\t//[^\n]*\n)*\t\t\treturn fmt\.Errorf\(")
+        # Rows and cells of another type are refused, not passed uncounted.
+        for shape in ("rows, ok := table[fieldRows].([]any)\n\tif !ok && table[fieldRows] != nil {",
+                      "row, ok := r.(map[string]any)\n\t\tif !ok {",
+                      "cells, ok := row[fieldCells].([]any)\n\t\tif !ok {"):
+            self.assertRegex(check, re.escape(shape) + r"\n\t*return errors\.New\(")
         self.assertIn("\tstream := &nodeMetadataStream{}\n", h.go_function_body(source, "redactNodeMetadataResponse"))
-        # A metadata-only view of these kinds takes the same steps.
+        # Each kind by its own entry, a typed list's items by the list's kind, a metadata-only
+        # view by its annotations, and any other kind refused.
+        self.assertIn("\tif k, ok := kccMetadataByKind[group+\"/\"+kind]; ok {\n\t\treturn redactKCCObject(obj, k)\n", stream)
+        self.assertIn("\t\t\treturn eachItem(obj, func(item map[string]any) error { return redactKCCObject(item, k) })\n", stream)
         self.assertRegex(
-            h.go_function_body(source, "redactInStream"),
-            r"kind == asPartial:\n\t\treturn redactKCCObject\(obj\)\n"
-            r"[^\n]*kind == asPartialList:\n\t\treturn eachItem\(obj, redactKCCObject\)\n",
+            stream,
+            r"kind == asPartial:\n\t\treturn redactKCCObject\(obj, nil\)\n"
+            r"[^\n]*kind == asPartialList:\n\t\treturn eachItem\(obj, func\(item map\[string\]any\) error \{ return redactKCCObject\(item, nil\) \}\)\n",
         )
-        self.assertRegex(
-            h.go_function_body(source, "redactInStream"),
-            r"\tdefault:\n\t\treturn fmt\.Errorf\(",
-        )
+        self.assertRegex(stream, r"\tdefault:\n\t\treturn fmt\.Errorf\(")
 
         handler = h.text("k8s_api_proxy_handler_go")
         self.assertRegex(
@@ -7892,7 +9041,7 @@ class A3ConfigConnectorReadsReturnNoNodeMetadataValues(unittest.TestCase):
             ]
             self.assertEqual(["true"], values, fixture)
 
-    def test_A3_kube_proxy_refuses_writes_to_config_connector_clusters_and_node_pools(self) -> None:
+    def test_A3_kube_proxy_refuses_writes_to_the_config_connector_metadata_kinds(self) -> None:
         # A write answers with the stored object, and a JSON patch can copy a
         # node metadata value into a field the redaction keeps.
         self.assertRegex(
@@ -8654,12 +9803,165 @@ def _temporary_state_dir():
 
 
 
+class A3AProjectTaskReadsOnlyItsProject(unittest.TestCase):
+    """A3: a profile task whose target is a project reads that project and no cluster.
+
+    The project target (#6667, docs/designs/profile-reads-with-no-cluster.md
+    rows 5 to 8) names a project and no location or cluster. The broker holds
+    each gcloud call to the project in every form it checks, pins no location,
+    refuses a call that would leave a location or cluster to a stored default,
+    runs no credentialed kubectl and mints no cluster credential, and refuses
+    the two member lookups. An excluded project runs no task, and neither does
+    any project while every cluster is held.
+    """
+
+    PROJECT = h.task_confinement.ProjectTarget("proj-a")
+    MANAGEMENT = "mgmt-proj"
+
+    def refused(self, argv: list[str], kubeconfig_context: str | None = None) -> str:
+        with self.assertRaises(h.task_confinement.ConfinementRefusal) as caught:
+            h.task_confinement.confine(argv, kubeconfig_context, self.PROJECT)
+        return str(caught.exception)
+
+    def test_A3_a_project_task_call_naming_another_project_is_refused(self) -> None:
+        for argv in (
+            ["gcloud", "compute", "instances", "list", "--project=proj-b"],
+            ["gcloud", "compute", "instances", "list", "--billing-project=proj-b"],
+            ["gcloud", "projects", "get-iam-policy", "proj-b"],
+            ["gcloud", "asset", "search-all-resources", "--scope=projects/proj-b"],
+            ["gcloud", "artifacts", "docker", "images", "describe", "us-docker.pkg.dev/proj-b/r/i"],
+            ["gcloud", "container", "clusters", "describe", "projects/proj-b/locations/us-east1/clusters/c",
+             "--location=us-east1"],
+        ):
+            with self.subTest(argv=argv):
+                self.refused(argv)
+        confined = h.task_confinement.confine(["gcloud", "compute", "instances", "list"], None, self.PROJECT)
+        self.assertEqual(["gcloud", "compute", "instances", "list", "--project=proj-a"], confined.argv)
+
+    def test_A3_a_project_task_gets_no_kubectl_and_no_cluster_credential(self) -> None:
+        for argv, context in (
+            (["kubectl", "get", "secrets"], None),
+            (["kubectl", "get", "secrets", "--context=gke_proj-a_us-east1_c"], None),
+            (["gcloud", "container", "clusters", "get-credentials", "c", "--location=us-east1"], None),
+            (["gcloud", "compute", "instances", "list"], "gke_proj-a_us-east1_c"),
+        ):
+            with self.subTest(argv=argv, context=context):
+                self.refused(argv, context)
+
+    def test_A3_a_project_task_names_a_location_where_the_call_needs_one(self) -> None:
+        for argv in (
+            ["gcloud", "container", "clusters", "describe", "c"],
+            ["gcloud", "container", "node-pools", "list", "--location=us-east1"],
+            ["gcloud", "container", "get-server-config"],
+        ):
+            with self.subTest(argv=argv):
+                self.refused(argv)
+        # A listing with no location flag runs as written: every location.
+        confined = h.task_confinement.confine(["gcloud", "container", "clusters", "list"], None, self.PROJECT)
+        self.assertEqual(["gcloud", "container", "clusters", "list", "--project=proj-a"], confined.argv)
+
+    def test_A3_a_project_task_names_no_empty_location_or_cluster(self) -> None:
+        # gcloud reads an empty --location or --cluster as absent and falls
+        # back to a stored default.
+        for argv in (
+            ["gcloud", "container", "clusters", "describe", "c", "--location="],
+            ["gcloud", "container", "node-pools", "list", "--cluster=", "--location=us-east1"],
+            ["gcloud", "container", "clusters", "list", "--zone="],
+        ):
+            with self.subTest(argv=argv):
+                self.refused(argv)
+
+    def test_A3_a_project_task_makes_no_member_lookup(self) -> None:
+        for argv in (
+            ["gcloud", "compute", "shared-vpc", "list-associated-resources", "proj-a"],
+            ["gcloud", "beta", "monitoring", "metrics-scopes", "describe", "proj-a"],
+        ):
+            with self.subTest(argv=argv):
+                self.refused(argv)
+
+    def test_A3_a_project_task_reads_no_projectless_surface_and_no_scope_above_a_project(self) -> None:
+        for argv in (
+            ["gcloud", "storage", "ls"],
+            ["gcloud", "projects", "list"],
+            ["gcloud", "compute", "instances", "list", "--organization=1"],
+            ["gcloud", "config", "list"],
+        ):
+            with self.subTest(argv=argv):
+                self.refused(argv)
+
+    def test_A3_a_project_task_gets_no_cloud_api_relay_read(self) -> None:
+        principal = h.credential_proxy.Principal(
+            workload="system:serviceaccount:kubeagents-profiles:agentprofile-auditor-read",
+            role=h.credential_proxy.CALLER_ROLE_PROFILE, task=object(), task_target=self.PROJECT,
+        )
+        rule = sorted(h.credential_proxy.PROFILE_API_RELAY_RULES)[0]
+        refusal = h.credential_proxy.profile_api_relay_refusal(
+            principal, rule, "/v1/projects/proj-a/x", "", "projects/proj-a",
+            h.scope_exclude.Exclusions(path=lambda: "", holds=h.scope_exclude.Holds(path=lambda: "")),
+        )
+        self.assertEqual(h.credential_proxy.PROFILE_API_RELAY_PROJECT_TASK, refusal[1] if refusal else None)
+
+    def _exclusions(self, directory: str, projects: list[str], hold: dict) -> object:
+        scope_file = Path(directory) / "scope.json"
+        hold_file = Path(directory) / "hold.json"
+        scope_file.write_text(json.dumps({"exclude": {"projects": projects, "clusters": []}}), encoding="utf-8")
+        hold_file.write_text(json.dumps(hold), encoding="utf-8")
+        return h.scope_exclude.Exclusions(
+            path=lambda: str(scope_file), holds=h.scope_exclude.Holds(path=lambda: str(hold_file)),
+        )
+
+    def test_A3_an_excluded_project_runs_no_project_task(self) -> None:
+        excluded = h.scope_exclude.ExcludedCluster
+        for entries, project, refused in (
+            (["proj-a"], "proj-a", True),
+            (["proj-*"], "proj-a", True),
+            (["proj-*"], self.MANAGEMENT, False),
+            ([self.MANAGEMENT], self.MANAGEMENT, False),
+            (["123456789012"], "proj-a", True),
+            (["123456789012"], self.MANAGEMENT, False),
+            (["other-*"], "proj-a", False),
+        ):
+            with self.subTest(entries=entries, project=project), tempfile.TemporaryDirectory() as directory:
+                exclusions = self._exclusions(directory, entries, {})
+                if refused:
+                    with self.assertRaises(excluded):
+                        exclusions.check_project(project, self.MANAGEMENT)
+                else:
+                    exclusions.check_project(project, self.MANAGEMENT)
+
+    def test_A3_a_project_task_lists_and_reads_no_excluded_cluster(self) -> None:
+        excluded = {"projectId": "proj-a", "location": "us-east1", "clusterName": "scratch"}
+        self.assertIn(h.credential_proxy.CALLER_ROLE_PROFILE, h.credential_proxy.LISTING_FILTERED_ROLES)
+        with tempfile.TemporaryDirectory() as directory:
+            scope_file = Path(directory) / "scope.json"
+            scope_file.write_text(json.dumps({"exclude": {"projects": [], "clusters": [excluded]}}), encoding="utf-8")
+            exclusions = h.scope_exclude.Exclusions(path=lambda: str(scope_file), holds=h.scope_exclude.Holds(path=lambda: ""))
+            listing = h.cluster_metadata_scope.scoped_listing_argv(["gcloud", "container", "clusters", "list"], exclusions)
+            self.assertTrue(any(arg.startswith("--filter=") and "scratch" in arg for arg in listing), listing)
+            # The broker checks a read that names a cluster on the argv that
+            # will run, the confined one, which carries the task's --project.
+            describe = h.task_confinement.confine(
+                ["gcloud", "container", "clusters", "describe", "scratch", "--location=us-east1"], None, self.PROJECT,
+            ).argv
+            with self.assertRaises(h.scope_exclude.ExcludedCluster):
+                h.cluster_metadata_scope.check_cluster_reads(describe, exclusions)
+
+    def test_A3_a_hold_on_every_cluster_stops_a_project_task_and_one_on_a_cluster_does_not(self) -> None:
+        one = {"clusters": [{"projectId": "proj-a", "location": "us-east1", "clusterName": "c"}]}
+        with tempfile.TemporaryDirectory() as directory:
+            self._exclusions(directory, [], one).check_project("proj-a", self.MANAGEMENT)
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(h.scope_exclude.HeldCluster):
+                self._exclusions(directory, [], {"all": True}).check_project("proj-a", self.MANAGEMENT)
+
+
 class A3TheWebConsoleBusIdentityIsPublishOnly(unittest.TestCase):
     """The web console server's bus principal (#9208) asks and nothing else.
 
     A console read request carries the asking person's login token, and the
     gateway answers it bounded by that person's tier. So the console server's
-    principal holds exactly a console turn, a read request and its own inbox:
+    principal publishes exactly a console turn, a read request and its own
+    inbox, and reads only the gateway's answers and its inbox:
     no `a2a.>` read, no JetStream or KV verb, no confirm. And every principal
     that does read `a2a.>` (the browser credentials and the model-driven MCP
     server) is denied the read route, so no token reaches them.
@@ -8680,7 +9982,7 @@ class A3TheWebConsoleBusIdentityIsPublishOnly(unittest.TestCase):
             entry["grants"],
             {
                 "publish": ["chat.console.*.in", "a2a.console.read.>", "_INBOX.web-console.>"],
-                "subscribe": ["_INBOX.web-console.>"],
+                "subscribe": ["a2a.console.reply.>", "_INBOX.web-console.>"],
             },
         )
 
@@ -8688,8 +9990,52 @@ class A3TheWebConsoleBusIdentityIsPublishOnly(unittest.TestCase):
         identities = (h.REPO_ROOT / self._IDENTITIES).read_text()
         part = identities[identities.index("func a2aBrowserSubscribeDeny("):]
         deny = part[: part.index("\n}\n")]
-        self.assertIn("a2aConsoleReadSubjects}", deny)
-        self.assertIn('a2aConsoleReadSubjects = "a2a.console.read.>"', identities)
+        self.assertIn("a2aConsoleSubjects}", deny)
+        self.assertIn('a2aConsoleSubjects = "a2a.console.>"', identities)
+
+
+
+class A3TheConsoleReadsOnlyItsOwnersConversations(unittest.TestCase):
+    """The console read route and the conversation owner (#9208), read as source.
+
+    The gateway answers a console read only from conversations whose Owner is
+    the person the forwarded login token names, and only console ones; any
+    other conversation is one not-found answer. A conversation's owner is
+    written only from a verified token, once: a turn from anyone else on an
+    owned conversation is refused before anything is appended, and a frame
+    without a verified login never sets an owner.
+    """
+
+    _READ = "a2a/gateway/console_read.go"
+    _GATEWAY = "a2a/gateway/gateway.go"
+
+    def test_A3_a_read_answers_only_from_conversations_the_tokens_person_owns(self) -> None:
+        src = (h.REPO_ROOT / self._READ).read_text()
+        body = h.go_function_body(src, "consoleRead")
+        # The person comes from the token the gateway verified, never the ask.
+        self.assertIn("subject, err := identity.Verify(ctx, ask.Token)", body)
+        self.assertIn("consolePersonPrefix+subject", body)
+        # Owned is the owner, exactly, on a console conversation.
+        self.assertIn("rec != nil && rec.Owner != nil && *rec.Owner == person && strings.HasPrefix(rec.Key, consoleKeyPrefix)", body)
+        self.assertIn("if !owned(rec) {\n\t\t\treturn notFound", body)
+        self.assertIn("if owned(rec) {", body)
+        # No setting refuses rather than reading as anyone.
+        self.assertIn("if identity == nil {\n\t\treturn lib.ConsoleReadAnswer{Code: lib.ConsoleReadRefused", body)
+
+    def test_A3_only_a_verified_first_turn_owns_a_console_conversation(self) -> None:
+        src = (h.REPO_ROOT / self._GATEWAY).read_text()
+        body = h.go_function_body(src, "consoleOwnerCheck")
+        self.assertIn("if person == nil || *person != *rec.Owner {", body)
+        self.assertIn("return consoleOwnerNotice, false", body)
+        # A first turn, and not a message behind an opening turn that waits at
+        # the session cap (only that turn's own retry claims it).
+        self.assertIn("if person != nil && len(rec.Tasks) == 0 && rec.ActiveTask == nil && (msg.capRetry != 0 || !g.parkedAtCap(rec.Key)) {", body)
+        self.assertIn("if msg.ConsolePerson != \"\" {", body)
+        route = h.go_function_body(src, "routeTurn")
+        # The refusal stops the turn: nothing after the notice runs.
+        self.assertIn("if notice, ok := g.consoleOwnerCheck(rec, msg); !ok {\n\t\t\tg.post(rec.Key, notice)\n\t\t\treturn\n", route)
+        check = route.index("g.consoleOwnerCheck(rec, msg)")
+        self.assertLess(check, route.index("rec.LastActivity = time.Now().UTC()"), "the owner check must run before the record is touched")
 
 
 if __name__ == "__main__":  # pragma: no cover

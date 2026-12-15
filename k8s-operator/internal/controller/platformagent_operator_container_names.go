@@ -57,7 +57,11 @@ const (
 	// (keptCRSidecars), so the operator renders no bridge of its own, and the
 	// agent runs without one until the sidecar is renamed.
 	containersDroppedStagingBridgeEntryFormat = "%s[%d] %q (the staging init container of AgentPlugin %q; it is the declared bridge, so the agent Pod runs without a bridge)"
-	containersDroppedMessageFormat            = "Entries under the name of a container the operator renders into the agent Pod " +
+	// containersDroppedStagingReplacedBridgeEntryFormat is that entry when
+	// its securityContext is refused as well: the bridge readers drop it for
+	// that (keptCRSidecars), so the operator renders its own bridge.
+	containersDroppedStagingReplacedBridgeEntryFormat = "%s[%d] %q (the staging init container of AgentPlugin %q; it is the declared bridge, and its securityContext is refused, so the operator renders its own bridge in its place)"
+	containersDroppedMessageFormat                    = "Entries under the name of a container the operator renders into the agent Pod " +
 		"are left out of the Pod template it renders: %s. A second container under one of those names is refused by " +
 		"the API server. Rename them to clear this condition."
 )
@@ -169,9 +173,17 @@ func operatorContainerRendered(agent *agentv1alpha1.PlatformAgent, name string, 
 }
 
 // crContainerDropped reports whether the render leaves out this CR container:
-// under a fixed operator name the operator renders for this agent, or under
-// the staging name of a plugin it stages.
+// under a fixed operator name the operator renders for this agent, under the
+// staging name of a plugin it stages, or with a securityContext the operator
+// refuses (containerSecurityDropped, platformagent_container_security.go).
 func crContainerDropped(agent *agentv1alpha1.PlatformAgent, c corev1.Container, sidecar bool, ps pluginStaging) bool {
+	return crContainerNameDropped(agent, c, sidecar, ps) || containerSecurityDropped(c)
+}
+
+// crContainerNameDropped is crContainerDropped's name half: under a fixed
+// operator name the operator renders for this agent, or under the staging
+// name of a plugin it stages.
+func crContainerNameDropped(agent *agentv1alpha1.PlatformAgent, c corev1.Container, sidecar bool, ps pluginStaging) bool {
 	if operatorContainerRendered(agent, c.Name, sidecar) {
 		return true
 	}
@@ -227,6 +239,11 @@ func containersDroppedEntries(agent *agentv1alpha1.PlatformAgent, ps pluginStagi
 				format := containersDroppedStagingEntryFormat
 				if list.sidecar && a2aIsBridgeSidecar(c) {
 					format = containersDroppedStagingBridgeEntryFormat
+					if containerSecurityDropped(c) {
+						// The bridge readers drop it too, for its
+						// securityContext, so the operator renders its own.
+						format = containersDroppedStagingReplacedBridgeEntryFormat
+					}
 				}
 				entries = append(entries, fmt.Sprintf(format, list.field, i, c.Name, plugin))
 			}
@@ -237,13 +254,28 @@ func containersDroppedEntries(agent *agentv1alpha1.PlatformAgent, ps pluginStagi
 
 // containersDroppedMessage is the ContainersDropped condition's message, or
 // "" when the render leaves no CR container out and the condition is to be
-// absent.
+// absent: the entries under an operator container name, then those left out
+// for their securityContext.
 func containersDroppedMessage(agent *agentv1alpha1.PlatformAgent, ps pluginStaging) string {
-	entries := containersDroppedEntries(agent, ps)
-	if len(entries) == 0 {
-		return ""
+	var parts []string
+	if entries := containersDroppedEntries(agent, ps); len(entries) > 0 {
+		parts = append(parts, fmt.Sprintf(containersDroppedMessageFormat, hostPathDroppedEntryList(entries)))
 	}
-	return fmt.Sprintf(containersDroppedMessageFormat, hostPathDroppedEntryList(entries))
+	if entries := containerSecurityDroppedEntries(agent, ps); len(entries) > 0 {
+		parts = append(parts, fmt.Sprintf(containerSecurityDroppedMessageFormat, hostPathDroppedEntryList(entries)))
+	}
+	return strings.Join(parts, " ")
+}
+
+// containersDroppedReasonFor is the ContainersDropped condition's Reason:
+// OperatorContainerEntryDropped whenever an entry under an operator container
+// name is among those left out, ContainerSecurityContextDropped when only
+// entries left out for their securityContext are.
+func containersDroppedReasonFor(agent *agentv1alpha1.PlatformAgent, ps pluginStaging) string {
+	if len(containersDroppedEntries(agent, ps)) == 0 && len(containerSecurityDroppedEntries(agent, ps)) > 0 {
+		return containerSecurityDroppedReason
+	}
+	return containersDroppedReason
 }
 
 // containersDroppedStatusUnknown reports whether ContainersDropped cannot be
@@ -277,7 +309,7 @@ func containersDroppedConditionCurrent(agent *agentv1alpha1.PlatformAgent, msg s
 		return existing == nil
 	}
 	return existing != nil && existing.Status == metav1.ConditionTrue &&
-		existing.Reason == containersDroppedReason && existing.Message == msg
+		existing.Reason == containersDroppedReasonFor(agent, ps) && existing.Message == msg
 }
 
 // setContainersDroppedCondition writes the ContainersDropped condition, or
@@ -295,7 +327,7 @@ func setContainersDroppedCondition(agent *agentv1alpha1.PlatformAgent, msg strin
 	meta.SetStatusCondition(&agent.Status.Conditions, metav1.Condition{
 		Type:               containersDroppedConditionType,
 		Status:             metav1.ConditionTrue,
-		Reason:             containersDroppedReason,
+		Reason:             containersDroppedReasonFor(agent, ps),
 		Message:            msg,
 		ObservedGeneration: agent.Generation,
 		LastTransitionTime: now,

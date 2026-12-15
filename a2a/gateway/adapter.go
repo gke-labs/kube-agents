@@ -30,6 +30,11 @@ type InboundMessage struct {
 	Kind string
 	// AuthorID is the sender id in the backend's own identity vocabulary.
 	AuthorID string
+	// ConsolePerson is the subject of the ingress login token a console
+	// frame carried, as the gateway verified it (#9208); empty when the frame
+	// carried none or the gateway checks none. AuthorID is then
+	// consolePersonPrefix plus it, so the turn's requester is that person.
+	ConsolePerson string
 	// MessageID is the backend-native message id, recorded against the
 	// correlationId in the ingress log so the audit chain runs chat message ->
 	// correlationId -> every hop -> change.
@@ -460,6 +465,11 @@ type OutMessage struct {
 	// conversation. A child's line has none, which is how a client tells it
 	// from the turn's own.
 	InReplyTo string
+	// ParentTaskID, on a delegated profile child's line only, is the task
+	// that delegated it, so a console client can link the child to the turn
+	// it follows (#9395): the client walks from the turn's own task down
+	// through the lines that name a parent. A top-level task's line has none.
+	ParentTaskID string
 	// Continues says the text continues the message posted just before it:
 	// a chunk after the first of one long message (chatChunks). Only a
 	// backend that records it (ContinuationPoster) reads it; every other
