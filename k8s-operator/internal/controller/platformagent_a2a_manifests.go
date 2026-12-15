@@ -8533,7 +8533,10 @@ type a2aProvisionState struct {
 	// reconcile has to look again: the next publisher run, or the moment
 	// the document goes stale, whichever is first; zero for no deadline.
 	scopeCondition *metav1.Condition
-	scopeRequeue   time.Duration
+	// scopeClustersCondition is the ScopeClustersListed condition
+	// (scopeClustersListedCondition), nil without an ok document.
+	scopeClustersCondition *metav1.Condition
+	scopeRequeue           time.Duration
 	// builtinSchedulesCondition is the BuiltinSchedules condition
 	// reconcileBuiltinSchedules computed, nil when there's nothing to say;
 	// builtinSchedulesRequeue is how soon the renderer wants to look again
@@ -8702,14 +8705,20 @@ func (r *PlatformAgentReconciler) reconcileA2ANetworkFences(ctx context.Context,
 	// renders a fence that the held path removes, or that fences the gateway
 	// the render path then creates; a stale miss skips it for one pass on the
 	// refusal path only (on the render path reconcileA2A picks it up).
-	if err := r.Get(ctx, types.NamespacedName{Name: a2aGatewayName(agent), Namespace: agent.Namespace}, &appsv1.Deployment{}); err == nil {
+	// Only a gateway this agent controls: another agent's Deployment can have
+	// this name (an agent named "<this>-a2a" renders "<this>-a2a-gateway" as
+	// its own agent Deployment), and fencing it would confine that agent's
+	// pods with this one's gateway policy.
+	gatewayDep := &appsv1.Deployment{}
+	switch err := r.Get(ctx, types.NamespacedName{Name: a2aGatewayName(agent), Namespace: agent.Namespace}, gatewayDep); {
+	case err == nil && metav1.IsControlledBy(gatewayDep, agent):
 		fences = append(fences,
 			a2aGatewayFencePolicyWithOperatorPeer(agent, r.OperatorNamespace),
 			// Its egress policy goes with it, on the same terms (#6553).
 			r.a2aGatewayEgressPolicy(ctx, agent, dnsClusterIPs),
 		)
 		gatewayFenced = true
-	} else if !errors.IsNotFound(err) {
+	case err != nil && !errors.IsNotFound(err):
 		return false, false, false, err
 	}
 	// The dispatcher's fence, on the gateway's terms: its metrics listener
@@ -9125,6 +9134,7 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 		return state, err
 	}
 	state.scopeCondition = scopeOutcome.condition
+	state.scopeClustersCondition = scopeOutcome.clustersCondition
 	state.scopeRequeue = scopeOutcome.requeue
 
 	// The built-in AgentSchedules (platformagent_builtin_schedules.go).
