@@ -3862,9 +3862,13 @@ func (g *Gateway) consoleFrame(rec *SessionRecord, taskID string, state lib.Task
 	// A backend that takes no frames (errNoTerminalFrames, the test rig's
 	// default) is told nothing, as MarkChanged is told nothing by one
 	// without a mark; only a frame that failed to go out is logged.
+	// The inbound frame the chain answers: the root's ask, as the gateway
+	// recorded it from the frame it received (startTaskWith).
+	root, _ := rec.TaskRefFor(taskID)
 	if err := poster.PostTerminal(rec.Key, ConsoleTerminal{
 		TaskID: taskID, Addressee: rec.AddresseeFor(taskID), State: state, Text: text,
 		CardsPending: cardsPending && state == lib.StateCompleted,
+		InReplyTo:    root.AskMessageID,
 	}); err != nil && !errors.Is(err, errNoTerminalFrames) {
 		g.log.Error("console terminal frame failed", "conversation", rec.Key, "taskId", taskID, "err", err)
 	}

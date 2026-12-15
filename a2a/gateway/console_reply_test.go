@@ -270,3 +270,25 @@ func TestTheGatewayClearsOrWithholdsTheReplySubject(t *testing.T) {
 		t.Fatalf("an unowned conversation's turn set %q; want its output on .out alone", g[2])
 	}
 }
+
+// A terminal frame names the inbound frame its chain answers, on the wire
+// as inReplyTo, as a profile task's status line does.
+func TestATerminalFrameNamesTheFrameItAnswers(t *testing.T) {
+	r := startConsoleRig(t)
+	sub, err := r.browser.SubscribeSync("chat.console.tab-i.out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = r.browser.Flush()
+	if err := r.adapter.PostTerminal("console:tab-i", ConsoleTerminal{TaskID: "task-1", Addressee: "platform", State: lib.StateCompleted, Text: "all green", InReplyTo: "m1"}); err != nil {
+		t.Fatal(err)
+	}
+	m, err := sub.NextMsg(5 * time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = `{"messageId":"r-task-1-completed","text":"all green","kind":"result","state":"completed","addressee":"platform","taskId":"task-1","inReplyTo":"m1"}`
+	if string(m.Data) != want {
+		t.Fatalf("frame = %s, want %s", m.Data, want)
+	}
+}

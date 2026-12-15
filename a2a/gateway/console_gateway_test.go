@@ -370,7 +370,7 @@ func TestAConsoleAnswerIsATerminalFrame(t *testing.T) {
 	}
 	waitFor(t, "the terminal frame", func() bool { return len(r.adapter.terminalPosts()) > 0 })
 	got := r.adapter.terminalPosts()
-	want := fakeTerminal{"console:tab-9", ConsoleTerminal{TaskID: origin.TaskID, Addressee: "platform", State: lib.StateCompleted, Text: answer}}
+	want := fakeTerminal{"console:tab-9", ConsoleTerminal{TaskID: origin.TaskID, Addressee: "platform", State: lib.StateCompleted, Text: answer, InReplyTo: "m1"}}
 	if len(got) != 1 || got[0] != want {
 		t.Fatalf("terminal frames = %+v, want exactly %+v", got, want)
 	}
@@ -402,8 +402,8 @@ func TestAConsoleTurnThatFiledCardsSaysSoOnItsFrame(t *testing.T) {
 	}
 	completeTask(t, exec, "checking the fleet.")
 	waitFor(t, "the terminal frame", func() bool { return len(r.adapter.terminalPosts()) > 0 })
-	if got := r.adapter.terminalPosts()[0]; !got.CardsPending || got.TaskID != origin.TaskID {
-		t.Fatalf("terminal frame = %+v, want cardsPending for %s", got, origin.TaskID)
+	if got := r.adapter.terminalPosts(); len(got) != 1 || !got[0].CardsPending || got[0].TaskID != origin.TaskID || got[0].InReplyTo != "m1" {
+		t.Fatalf("terminal frames = %+v, want one, cardsPending for %s, answering m1", got, origin.TaskID)
 	}
 }
 
@@ -425,7 +425,7 @@ func TestAConsoleFailureIsATerminalFrame(t *testing.T) {
 	}
 	waitFor(t, "the terminal frame", func() bool { return len(r.adapter.terminalPosts()) > 0 })
 	got := r.adapter.terminalPosts()
-	want := fakeTerminal{"console:tab-10", ConsoleTerminal{TaskID: origin.TaskID, Addressee: "platform", State: lib.StateFailed, Text: "❌ the task failed"}}
+	want := fakeTerminal{"console:tab-10", ConsoleTerminal{TaskID: origin.TaskID, Addressee: "platform", State: lib.StateFailed, Text: "❌ the task failed", InReplyTo: "m1"}}
 	if len(got) != 1 || got[0] != want {
 		t.Fatalf("terminal frames = %+v, want exactly %+v", got, want)
 	}
@@ -485,7 +485,18 @@ func TestAConsoleDelegationChainEndsInOneFrame(t *testing.T) {
 	completeTask(t, r.execFor(t, wake, wakeSession), "the fleet is green, all three clusters")
 	waitFor(t, "the chain's frame", func() bool { return len(r.adapter.terminalPosts()) > 0 })
 	got := r.adapter.terminalPosts()
-	want := fakeTerminal{conv, ConsoleTerminal{TaskID: origin.TaskID, Addressee: session, State: lib.StateCompleted, Text: "the fleet is green, all three clusters"}}
+	// The one frame names the inbound frame that started the chain, as the
+	// gateway recorded it on the root (#9346): not the child's, not the
+	// wake's, which carry none.
+	rec, err := r.g.reg.Get(context.Background(), conv)
+	if err != nil || rec == nil {
+		t.Fatal(err)
+	}
+	root, _ := rec.TaskRefFor(origin.TaskID)
+	if root.AskMessageID == "" {
+		t.Fatal("the chain's root recorded no inbound frame")
+	}
+	want := fakeTerminal{conv, ConsoleTerminal{TaskID: origin.TaskID, Addressee: session, State: lib.StateCompleted, Text: "the fleet is green, all three clusters", InReplyTo: root.AskMessageID}}
 	if len(got) != 1 || got[0] != want {
 		t.Fatalf("terminal frames = %+v, want exactly %+v", got, want)
 	}

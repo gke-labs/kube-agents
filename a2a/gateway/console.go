@@ -277,6 +277,13 @@ type ConsoleTerminal struct {
 	State        lib.TaskState
 	Text         string
 	CardsPending bool
+	// InReplyTo is the messageId of the inbound frame whose turn started the
+	// chain (#9346): its root's AskMessageID, which the gateway took from
+	// the frame it received. One chain, one terminal frame, so a client
+	// takes the one result frame that answers its own frame, whatever the
+	// chain's shape (a delegation, a wake, cards). Empty when the root's
+	// entry has none (a click that continued no ask, an evicted root).
+	InReplyTo string
 }
 
 // consoleResultStash carries a completed task's deliverable from the
@@ -771,6 +778,7 @@ func (a *ConsoleAdapter) PostTerminal(conversation string, t ConsoleTerminal) er
 		Addressee:    t.Addressee,
 		TaskID:       t.TaskID,
 		CardsPending: t.CardsPending,
+		InReplyTo:    t.InReplyTo,
 	})
 }
 
