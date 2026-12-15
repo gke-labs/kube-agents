@@ -109,6 +109,7 @@ class ParkedTriagePool:
 def park_triage_starts():
     pool = ParkedTriagePool()
     session_kv_server._TRIAGE_START_POOL = pool
+    session_kv_server.UNFILED_TRIAGE_RETRY_SECONDS = 0
     return pool
 
 
@@ -16618,6 +16619,129 @@ class TestCleanMergesRoute(unittest.TestCase):
         resp = self.client.get("/v1/post-merge/clean-merges")
         self.assertEqual(resp.status_code, 503, resp.text)
         self.assertIn("human_edited", resp.json()["detail"])
+
+
+class TestUnfiledTriageAutoRetry(unittest.TestCase):
+    def _start(self, session_id="k8s-evt-deadbeef", notice=None, attempt=0):
+        return session_kv_server._TriageStart(
+            session_id,
+            {"kind": "k8s-event", "cluster": "demo", "namespace": "default", "name": "api-0", "reason": "BackOff"},
+            42,
+            notice,
+            time.monotonic(),
+            attempt,
+        )
+
+    def test_no_retry_when_card_exists_or_board_unreadable(self):
+        for card_val in ("t_abc123", session_kv_server.BOARD_UNREADABLE):
+            with self.subTest(card_val=card_val), patch.object(
+                session_kv_server, "_card_for_alert_session", return_value=card_val
+            ), patch.object(session_kv_server, "_triage_start_pool") as pool_fn:
+                session_kv_server._check_unfiled_triage(self._start())
+                pool_fn.assert_not_called()
+
+    def test_requeues_headless_unfiled_session_up_to_limit(self):
+        pool = MagicMock()
+        with patch.object(session_kv_server, "_card_for_alert_session", return_value=None), patch.object(
+            session_kv_server, "_triage_start_pool", return_value=pool
+        ), patch.object(session_kv_server, "UNFILED_TRIAGE_MAX_RETRIES", 2):
+            session_kv_server._check_unfiled_triage(self._start(attempt=0))
+        pool.submit.assert_called_once()
+        fn, retry_start = pool.submit.call_args.args
+        self.assertIs(fn, session_kv_server._run_triage_start)
+        self.assertEqual(retry_start.session_id, "k8s-evt-deadbeef")
+        self.assertEqual(retry_start.unfiled_attempt, 1)
+
+    def test_exhausted_retries_abort_and_release_reservation(self):
+        with patch.object(session_kv_server, "_card_for_alert_session", return_value=None), patch.object(
+            session_kv_server, "_triage_start_pool"
+        ) as pool_fn, patch.object(
+            session_kv_server, "mark_triage_state"
+        ) as mark_state, patch.object(
+            session_kv_server, "mark_triage_not_started"
+        ) as mark_not_started, patch.object(
+            session_kv_server, "_release_triage_pull_request"
+        ) as release_pr, patch.object(
+            session_kv_server, "UNFILED_TRIAGE_MAX_RETRIES", 2
+        ):
+            session_kv_server._check_unfiled_triage(self._start(attempt=2))
+        pool_fn.assert_not_called()
+        mark_state.assert_called_once_with(42, session_kv_server.TRIAGE_STATE_ABORTED)
+        mark_not_started.assert_called_once_with(42)
+        release_pr.assert_called_once_with("k8s-evt-deadbeef")
+
+    def test_no_retry_when_chat_thread_already_has_report(self):
+        notice = session_kv_server._TriageNotice("slack", "1700000000.000100", "")
+        with patch.object(session_kv_server, "_card_for_alert_session", return_value=None), patch.object(
+            session_kv_server, "_thread_chat_id", return_value="C12345"
+        ), patch.object(
+            session_kv_server, "_thread_has_report", return_value=True
+        ) as has_report, patch.object(session_kv_server, "_triage_start_pool") as pool_fn:
+            session_kv_server._check_unfiled_triage(self._start(notice=notice))
+        has_report.assert_called_once_with("C12345", "1700000000.000100")
+        pool_fn.assert_not_called()
+
+    def test_schedule_arms_daemon_timer_and_respects_disabled_guards(self):
+        start = self._start()
+        with patch.object(session_kv_server.threading, "Timer") as timer_cls:
+            with patch.object(session_kv_server, "UNFILED_TRIAGE_RETRY_SECONDS", 0), patch.object(
+                session_kv_server, "UNFILED_TRIAGE_MAX_RETRIES", 2
+            ):
+                session_kv_server._schedule_unfiled_triage_check(start)
+            with patch.object(session_kv_server, "UNFILED_TRIAGE_RETRY_SECONDS", 300), patch.object(
+                session_kv_server, "UNFILED_TRIAGE_MAX_RETRIES", 0
+            ):
+                session_kv_server._schedule_unfiled_triage_check(start)
+            timer_cls.assert_not_called()
+
+            with patch.object(session_kv_server, "UNFILED_TRIAGE_RETRY_SECONDS", 300), patch.object(
+                session_kv_server, "UNFILED_TRIAGE_MAX_RETRIES", 2
+            ):
+                session_kv_server._schedule_unfiled_triage_check(start)
+            timer_cls.assert_called_once_with(300, session_kv_server._check_unfiled_triage, args=(start,))
+            self.assertIs(timer_cls.return_value.daemon, True)
+            timer_cls.return_value.start.assert_called_once()
+
+    def test_attempt_triage_start_preserves_pr_decision_across_retries_and_arms_check(self):
+        start0 = self._start(attempt=0)
+        with patch.object(
+            session_kv_server, "_triage_pull_request_decision", return_value=(False, "limit reached")
+        ) as decide, patch.object(
+            session_kv_server, "_create_gateway_session", return_value=STARTED
+        ), patch.object(
+            session_kv_server, "_start_agent_turn", return_value=STARTED
+        ), patch.object(
+            session_kv_server, "_post_triage_pull_request_note"
+        ) as post_note, patch.object(
+            session_kv_server, "_schedule_unfiled_triage_check"
+        ) as arm_check, patch.object(session_kv_server, "mark_dispatched"), patch.object(
+            session_kv_server, "mark_triage_state"
+        ):
+            session_kv_server._attempt_triage_start(start0)
+        decide.assert_called_once()
+        post_note.assert_called_once()
+        armed_start = arm_check.call_args.args[0]
+        self.assertIs(armed_start.open_pull_request, False)
+
+        start1 = armed_start._replace(unfiled_attempt=1)
+        with patch.object(session_kv_server, "_triage_pull_request_decision") as decide_retry, patch.object(
+            session_kv_server, "_build_agent_query", return_value="q"
+        ) as build_q, patch.object(
+            session_kv_server, "_create_gateway_session", return_value=STARTED
+        ), patch.object(
+            session_kv_server, "_start_agent_turn", return_value=session_kv_server._GatewayAttempt(session_kv_server.START_UNKNOWN)
+        ), patch.object(
+            session_kv_server, "_post_triage_pull_request_note"
+        ) as post_note_retry, patch.object(
+            session_kv_server, "_schedule_unfiled_triage_check"
+        ) as arm_check_retry, patch.object(session_kv_server, "mark_dispatched"), patch.object(
+            session_kv_server, "mark_triage_state"
+        ):
+            session_kv_server._attempt_triage_start(start1)
+        decide_retry.assert_not_called()
+        post_note_retry.assert_not_called()
+        self.assertIs(build_q.call_args.kwargs["open_pull_request"], False)
+        arm_check_retry.assert_called_once_with(start1)
 
 
 if __name__ == "__main__":

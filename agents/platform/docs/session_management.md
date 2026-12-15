@@ -267,6 +267,15 @@ back): if an hour on the session has filed no card and no report has been stored
 says so there, stating those two facts and no cause. A board it cannot read is unknown and keeps it
 quiet. An in-process timer, so a daemon restart inside the hour drops it for the alerts before it.
 
+Before that hour elapses — and on headless / Web Console installs where no chat thread exists —
+`_attempt_triage_start` also arms `_schedule_unfiled_triage_check` (`UNFILED_TRIAGE_RETRY_SECONDS`,
+default 300; `UNFILED_TRIAGE_MAX_RETRIES`, default 2) whenever a turn ends `START_OK` or
+`START_UNKNOWN`. If the kanban board answers cleanly with no card for the session (and no chat
+report is stored), `_check_unfiled_triage` re-queues the turn on `_triage_start_pool` up to the
+retry limit, covering dropped turns and turn-1 malformed tool calls. Once retries are exhausted
+with no card filed, it marks the triage `aborted`, releases the fold anchor, and drops any
+triage PR reservation.
+
 ---
 
 ## End-to-End Workflow

@@ -1330,6 +1330,10 @@ SECONDS_PER_MINUTE = 60
 # taking the whole server down with it.
 DEFAULT_TRIAGE_WATCHDOG_SECONDS = 3600
 TRIAGE_WATCHDOG_SECONDS = _alert_daily_limit("TRIAGE_WATCHDOG_SECONDS", DEFAULT_TRIAGE_WATCHDOG_SECONDS)
+DEFAULT_UNFILED_TRIAGE_RETRY_SECONDS = 300
+UNFILED_TRIAGE_RETRY_SECONDS = _alert_daily_limit("UNFILED_TRIAGE_RETRY_SECONDS", DEFAULT_UNFILED_TRIAGE_RETRY_SECONDS)
+DEFAULT_UNFILED_TRIAGE_MAX_RETRIES = 2
+UNFILED_TRIAGE_MAX_RETRIES = _alert_daily_limit("UNFILED_TRIAGE_MAX_RETRIES", DEFAULT_UNFILED_TRIAGE_MAX_RETRIES)
 # How long a quiet follow-up with no chat thread keeps waiting for the alert's
 # card, or for a board that would not answer, counted from the daemon's first
 # attempt (a 503 the watcher retries each sweep) before it is answered
@@ -5305,6 +5309,8 @@ class _TriageStart(NamedTuple):
     event_row_id: Optional[int]
     notice: Optional[_TriageNotice]
     queued_at: float
+    unfiled_attempt: int = 0
+    open_pull_request: Optional[bool] = None
 
 
 class _TriageStartPool:
@@ -5397,7 +5403,11 @@ def _attempt_triage_start(start: _TriageStart) -> None:
     api_url = os.environ.get("PLATFORM_API_URL", PLATFORM_API_URL_DEFAULT)
     # The session lands on the default profile — the front door — which
     # delegates it to the failing cluster's own agent; see _build_agent_query.
-    open_pull_request, limit_note = _triage_pull_request_decision(start)
+    if start.unfiled_attempt == 0:
+        open_pull_request, limit_note = _triage_pull_request_decision(start)
+        start = start._replace(open_pull_request=open_pull_request)
+    else:
+        open_pull_request, limit_note = start.open_pull_request, None
     agent_query = _build_agent_query(start.payload, session_id, open_pull_request=open_pull_request)
     need_session = True
     recreated = False
@@ -5415,12 +5425,15 @@ def _attempt_triage_start(start: _TriageStart) -> None:
             need_session = False
             attempt = _start_agent_turn(api_url, session_id, agent_query, headers)
             if attempt.outcome in (START_OK, START_UNKNOWN):
-                # UNKNOWN: `/chat` was sent and not answered; the turn may be
-                # running, so it is neither retried nor reported as not started.
+                # UNKNOWN: `/chat` was sent and not answered; the turn may still
+                # be running, so it is not retried immediately in this loop nor
+                # reported as not started. `_schedule_unfiled_triage_check`
+                # re-queues it later if no kanban card is filed.
                 mark_triage_state(start.event_row_id, TRIAGE_STATE_STARTED)
                 logger.info(f"TRIAGE_STARTED session={session_id} answer={attempt.outcome} {attempt.detail}".rstrip())
                 if limit_note:
                     _post_triage_pull_request_note(start, limit_note)
+                _schedule_unfiled_triage_check(start)
                 return
             if attempt.detail == GATEWAY_SESSION_LOST:
                 if recreated:
@@ -8979,6 +8992,47 @@ def _schedule_triage_watchdog(session_id: str, platform: str, chat_id: str, thre
     if TRIAGE_WATCHDOG_SECONDS <= 0 or not thread_id:
         return
     timer = threading.Timer(TRIAGE_WATCHDOG_SECONDS, _triage_watchdog, args=(session_id, platform, chat_id, thread_id))
+    timer.daemon = True
+    timer.start()
+
+
+def _check_unfiled_triage(start: _TriageStart) -> None:
+    """Re-queue an alert turn that started but filed no kanban card and posted no report.
+
+    Covers both dropped `/chat` turns (`START_UNKNOWN` on gateway restart/timeout)
+    and turn-1 malformed tool-call errors (`HTTP 200` with no `kanban_create`),
+    on headless/Web Console installs as well as chat-routed installs.
+    """
+    session_id = start.session_id
+    if _card_for_alert_session(session_id) is not None:
+        return
+    if start.notice and start.notice.thread_id:
+        chat_id = _thread_chat_id(start.notice.platform, start.notice.thread_id)
+        if _thread_has_report(chat_id, start.notice.thread_id):
+            return
+    if start.unfiled_attempt >= UNFILED_TRIAGE_MAX_RETRIES:
+        logger.error(
+            f"TRIAGE_UNFILED_EXHAUSTED session={session_id} attempts={start.unfiled_attempt}; "
+            "no kanban card was filed after bounded retries"
+        )
+        mark_triage_state(start.event_row_id, TRIAGE_STATE_ABORTED)
+        mark_triage_not_started(start.event_row_id)
+        _release_triage_pull_request(session_id)
+        return
+    next_attempt = start.unfiled_attempt + 1
+    logger.warning(
+        f"TRIAGE_UNFILED_RETRY session={session_id} attempt={next_attempt}/{UNFILED_TRIAGE_MAX_RETRIES} "
+        "no kanban card filed; re-queueing alert turn"
+    )
+    retry_start = start._replace(queued_at=time.monotonic(), unfiled_attempt=next_attempt)
+    _triage_start_pool().submit(_run_triage_start, retry_start)
+
+
+def _schedule_unfiled_triage_check(start: _TriageStart) -> None:
+    """Arm `_check_unfiled_triage` after a triage turn starts, including on headless installs."""
+    if UNFILED_TRIAGE_RETRY_SECONDS <= 0 or UNFILED_TRIAGE_MAX_RETRIES <= 0:
+        return
+    timer = threading.Timer(UNFILED_TRIAGE_RETRY_SECONDS, _check_unfiled_triage, args=(start,))
     timer.daemon = True
     timer.start()
 
