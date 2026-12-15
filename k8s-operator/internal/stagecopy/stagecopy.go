@@ -218,15 +218,23 @@ func (c *copier) entry(src, dst string) error {
 		if err := os.MkdirAll(dst, 0o700); err != nil {
 			return err
 		}
+		// The setgid bit the kernel gave the new directory from its parent
+		// (an fsGroup volume sets it), kept through both chmods as cp -a
+		// keeps it: without it, files nested below get the copier's primary
+		// group rather than the volume's.
+		inherited, err := inheritedSetgid(dst)
+		if err != nil {
+			return err
+		}
 		// Writable for the copy, whatever the source's mode.
-		if err := os.Chmod(dst, 0o700); err != nil { // #nosec G302 -- a directory, owner-only while it is filled; its source's mode is set after
+		if err := os.Chmod(dst, 0o700|inherited); err != nil { // #nosec G302 -- a directory, owner-only while it is filled; its source's mode is set after
 			return err
 		}
 		if err := c.entries(src, dst, func(string) bool { return true }); err != nil {
 			return err
 		}
 		keepOwner(dst, fi, false)
-		if err := os.Chmod(dst, permBits(mode)); err != nil {
+		if err := os.Chmod(dst, permBits(mode)|inherited); err != nil {
 			return err
 		}
 		return os.Chtimes(dst, time.Now(), fi.ModTime())
@@ -297,6 +305,16 @@ func removeIfPresent(dst string) error {
 		return os.RemoveAll(dst)
 	}
 	return os.Remove(dst)
+}
+
+// inheritedSetgid is fs.ModeSetgid when the directory dst has it, as a
+// directory created under a setgid parent does, and 0 otherwise.
+func inheritedSetgid(dst string) (fs.FileMode, error) {
+	fi, err := os.Lstat(dst)
+	if err != nil {
+		return 0, err
+	}
+	return fi.Mode() & fs.ModeSetgid, nil
 }
 
 // permBits is the mode a copy is given: permission and sticky bits, without

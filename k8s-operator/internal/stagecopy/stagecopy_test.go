@@ -205,3 +205,35 @@ func TestASymlinkIsCopiedAsALink(t *testing.T) {
 		}
 	}
 }
+
+// Under a setgid destination (what an fsGroup volume is), each directory the
+// copy creates keeps the setgid bit the kernel gives it, as cp -a does, so
+// files nested below get the volume's group (#9370 review). A source
+// directory's own setgid is still dropped where the parent has none
+// (TestACopyDropsSetuidAndKeepsTheRest).
+func TestNewDirectoriesKeepTheSetgidBitTheirParentGives(t *testing.T) {
+	root := t.TempDir()
+	stagecopytest.Build(t, root, []entry{
+		{Path: "files/skills/a/SKILL.md", Body: "a"},
+		{Path: "files/plugin.yaml", Body: "name: x"},
+	})
+	vol := t.TempDir()
+	if err := os.Chmod(vol, 0o775|os.ModeSetgid); err != nil {
+		t.Fatal(err)
+	}
+	if fi, _ := os.Stat(vol); fi.Mode()&os.ModeSetgid == 0 {
+		t.Skip("this filesystem doesn't keep setgid on a directory the test owns")
+	}
+	if err := stagecopy.Payload(filepath.Join(root, "files"), vol); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{"skills", "skills/a"} {
+		fi, err := os.Stat(filepath.Join(vol, dir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode()&os.ModeSetgid == 0 {
+			t.Errorf("%s: mode %v, want the setgid bit its parent gave it", dir, fi.Mode())
+		}
+	}
+}
