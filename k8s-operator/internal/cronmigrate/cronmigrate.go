@@ -447,7 +447,7 @@ func cronExpr(raw json.RawMessage) (string, string) {
 		return "", "its schedule is neither a cron expression nor a schedule object"
 	}
 	if kind := strings.TrimSpace(obj.Kind); kind != "" && kind != scheduleKindCron {
-		return "", "its schedule is a " + strconv.Quote(kind) + " schedule, which an AgentSchedule cannot hold"
+		return "", "its schedule is of kind " + strconv.Quote(kind) + ", which an AgentSchedule cannot hold"
 	}
 	return checkExpr(obj.Expr)
 }
