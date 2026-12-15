@@ -1737,20 +1737,22 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         confined = branch.index("confined = task_confinement.confine(argv, kubeconfig_context, principal.task_target)")
         self.assertLess(held, confined)
 
-    def test_A3_the_profile_role_reaches_exec_mcp_vcs_and_the_audit_reports_alone(self) -> None:
+    def test_A3_the_profile_role_reaches_exec_mcp_vcs_the_api_relay_and_the_audit_reports_alone(self) -> None:
         # The MCP relay narrows a profile caller to PROFILE_SERVER_TOOLS inside
         # its handler (#3658), the version-control routes to the reads and the
         # permit-gated writes (the next row, #3993), and the audit-report routes
         # (#5619) to the report rules (the row after) inside theirs. The
         # schedule tool's route, matched whole under the MCP relay's prefix,
         # answers every verb with SCHEDULE_NOT_AVAILABLE and reads nothing
-        # (schedule_tool, scheduling-on-profiles.md §6).
+        # (schedule_tool, scheduling-on-profiles.md §6). The Cloud API relay
+        # holds a profile caller to PROFILE_API_RELAY_RULES on the project of
+        # its task (the relay rows below).
         profile = h.credential_proxy.CALLER_ROLE_PROFILE
         reached = sorted(prefix for prefix, roles in h.credential_proxy.ROUTE_ROLES if profile in roles)
         self.assertEqual(
             sorted([
                 "/v1/exec", h.mcp_policy.MCP_RELAY_PREFIX + "schedule", h.mcp_policy.MCP_RELAY_PREFIX, "/v1/vcs/",
-                h.credential_proxy.AUDIT_REPORTS_PREFIX,
+                h.credential_proxy.AUDIT_REPORTS_PREFIX, h.credential_proxy.API_RELAY_PREFIX,
             ]),
             reached,
         )
@@ -1827,13 +1829,16 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             handler._json = lambda status, payload: replies.append((int(status), payload))
             return handler._authenticated(), replies
 
-        for path in ("/v1/exec", "/v1/vcs/clone", h.mcp_policy.MCP_RELAY_PREFIX + "developer_knowledge"):
+        for path in (
+            "/v1/exec", "/v1/vcs/clone", h.mcp_policy.MCP_RELAY_PREFIX + "developer_knowledge",
+            cp.API_RELAY_PREFIX + "monitoring.googleapis.com/v3/projects/p/timeSeries",
+        ):
             with self.subTest(reached=path):
                 admitted, replies = authenticated(path)
                 self.assertIs(principal, admitted, replies)
         for path in (
             "/v1/forge/refresh", "/v1/github/refresh", "/v1/feedback/submit", cp.ADMISSION_PATH,
-            cp.API_RELAY_PREFIX + "monitoring.googleapis.com/v3/projects/p/timeSeries", cp.DIAL_PATH, "/v1/chat/api",
+            cp.DIAL_PATH, "/v1/chat/api",
         ):
             with self.subTest(refused=path):
                 admitted, replies = authenticated(path)
@@ -2120,6 +2125,43 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                     self.assertEqual(broker.DIAL_PROPOSE, broker.dial_level())
                     with open(stored, encoding="utf-8") as level:
                         self.assertEqual(broker.DIAL_PROPOSE, level.read().strip())
+
+    def test_A3_the_session_role_does_not_reach_the_api_relay(self) -> None:
+        # The route row holds the routes of the profile role, the Cloud API
+        # relay among them. This row holds the relay for the session role. The
+        # table does not name the role on the relay, and the handler's
+        # authentication step refuses a session caller on the relay's prefix
+        # and on four reads under it. The relay's profile check answers None
+        # for each role but the profile role (profile_api_relay_refusal), so it
+        # does not hold a session caller that the table admits. The exec route,
+        # which the table gives the session role, is the control.
+        cp = h.credential_proxy
+        session = cp.CALLER_ROLE_SESSION
+        self.assertNotIn(session, dict(cp.ROUTE_ROLES)[cp.API_RELAY_PREFIX])
+        principal = cp.Principal(workload="w", uid="u", role=session, pod="p", pod_uid="u")
+
+        def authenticated(method: str, path: str) -> tuple[object, list]:
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.authenticator = types.SimpleNamespace(authenticate=lambda headers: principal)
+            handler.headers = email.message.Message()
+            handler.command, handler.path = method, path
+            replies: list = []
+            handler._json = lambda status, payload: replies.append((int(status), payload))
+            return handler._authenticated(), replies
+
+        admitted, replies = authenticated("POST", "/v1/exec")
+        self.assertIs(principal, admitted, replies)
+        for method, path in (
+            ("GET", cp.API_RELAY_PREFIX),
+            ("GET", cp.API_RELAY_PREFIX + "monitoring.googleapis.com/v3/projects/proj-a/timeSeries"),
+            ("GET", cp.API_RELAY_PREFIX + "monitoring.googleapis.com/v3/projects/proj-a/timeSeries?pageSize=5"),
+            ("GET", cp.API_RELAY_PREFIX + "container.googleapis.com/v1/projects/proj-a/locations/-/clusters"),
+            ("POST", cp.API_RELAY_PREFIX + "logging.googleapis.com/v2/entries:list"),
+        ):
+            with self.subTest(method=method, refused=path):
+                admitted, replies = authenticated(method, path)
+                self.assertIsNone(admitted)
+                self.assertEqual((403, "CALLER_ROLE_FORBIDDEN"), (replies[0][0], replies[0][1]["code"]), replies)
 
     def test_A3_the_vcs_dispatch_refuses_a_profile_caller_ahead_of_the_body(self) -> None:
         # The permit row calls profile_vcs_refusal. This one drives the
@@ -3321,6 +3363,81 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         for label, value in unreadable.items():
             with self.subTest(trigger=label):
                 self.assertEqual(cp.UNATTENDED_WRITE_NO_SCHEDULE_REFUSAL, refusal(value))
+
+    def test_A3_the_pinned_base_rule_refuses_an_unattended_proposal_create_off_the_pinned_base(self) -> None:
+        # docs/designs/unattended-write-permit.md, row 16: "an unattended
+        # `proposal-create` targets only the pinned base branch, and is
+        # refused where none is pinned." The rule is one function on the
+        # target of the request and the base that the install pins for its
+        # repository. The gate does not read the permit yet, so no request
+        # reaches the function: this row holds the function and no refused
+        # write, as the row of the canary rule does. The change that makes the
+        # gate read the permit owes the row at the route.
+        import inspect
+
+        cp = h.credential_proxy
+        refusal = cp.unattended_write_pinned_base_refusal
+        # The target and the pin are all the rule is given.
+        parameters = inspect.signature(refusal).parameters
+        self.assertEqual(["target", "pinned_base"], list(parameters))
+        no_pin, not_base = cp.UNATTENDED_WRITE_NO_PINNED_BASE_REFUSAL, cp.UNATTENDED_WRITE_TARGET_NOT_BASE_REFUSAL
+        self.assertNotEqual(no_pin, not_base)
+
+        the_base = ("main", "refs/heads/main", " main ")
+        other_branches = (
+            "develop",
+            "main2",
+            "main/x",
+            "main/",
+            "main.git",
+            "origin/main",
+            "refs/remotes/upstream/main",
+            "release/1.2",
+            "platform-agent/schedule/compliance-audit/x",
+        )
+        # The control: the pinned base passes, with one refs/heads/ in front
+        # too, and with white space around it.
+        for target in the_base:
+            with self.subTest(target=target):
+                self.assertIsNone(refusal(target, "main"))
+        # "Targets only the pinned base branch."
+        for target in other_branches:
+            with self.subTest(target=target):
+                self.assertEqual(not_base, refusal(target, "main"))
+        # "And is refused where none is pinned": for the base of another
+        # install too, and for each form of no pin.
+        for pin in (None, "", 0, False, b"main", ["main"]):
+            for target in (*the_base, *other_branches, None):
+                with self.subTest(pin=repr(pin), target=target):
+                    self.assertEqual(no_pin, refusal(target, pin))
+        # The row does not name a request with no target. A target that is
+        # absent, or that is no branch name, is not the pinned base.
+        for target in (None, "", " ", 0, True, b"main", ["main"], "-main", "main..x", "HEAD", "ma in"):
+            with self.subTest(target=repr(target)):
+                self.assertEqual(not_base, refusal(target, "main"))
+        # The row does not say how the two names are compared. The compare is
+        # the one of the confirmed path: a name in another letter case, or
+        # with `heads/` in front, is another branch.
+        for target in ("Main", "MAIN", "heads/main", "refs/heads/Main", "refs/heads/refs/heads/main"):
+            with self.subTest(target=target):
+                self.assertEqual(not_base, refusal(target, "main"))
+
+        def confirmed(target: object, pin: str) -> bool:
+            broker = mock.Mock(spec=cp.vcs_broker.VcsBroker)
+            broker._pinned_base.return_value = pin
+            try:
+                return cp.vcs_broker.VcsBroker._refuse_off_base(broker, mock.Mock(), "acme/infra", target) == pin
+            except cp.providers.WorkspaceError:
+                return False
+
+        # With a pin, this rule admits each of these targets exactly where the
+        # confirmed path admits it. The two compares are two copies; this
+        # holds them equal on the targets of the list, and on no other.
+        targets = (*the_base, *other_branches, "Main", "heads/main", "refs/heads/Main", "refs/heads/refs/heads/main", None, "", "HEAD", 0)
+        for pin in ("main", "Main", "release/1.2"):
+            for target in (*targets, pin, f"refs/heads/{pin}"):
+                with self.subTest(pin=pin, target=repr(target)):
+                    self.assertEqual(confirmed(target, pin), refusal(target, pin) is None)
 
     def test_A3_a_namespace_credential_reaches_the_documentation_relay_alone(self) -> None:
         # A credential whose target has a namespace
@@ -4535,9 +4652,9 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # The chat role keeps the table's whole offer.
         self.assertIsNone(cp.mcp_relay_decision(chat, "gke", call("get_cluster"))[1])
 
-    # The Cloud API relay's holds for a profile caller. The route table still
-    # refuses the role on the relay (the route row above); these rows hold the
-    # checks that a grant of the route rests on. The last row holds the log
+    # The Cloud API relay's holds for a profile caller. The route table admits
+    # the role on the relay (the route row above); these rows hold the checks
+    # that the grant of the route rests on. The last row holds the log
     # rule of the profile and platform namespaces on the relay's body step.
     #: (rule id, path, the body's resource name), with `{project}` for the project.
     RELAY_READS = (
@@ -4587,8 +4704,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
 
     def test_A3_the_profile_check_passes_its_listed_relay_entries_and_no_other(self) -> None:
         # The entries are spelled here, not read from the broker's set: an entry
-        # added to that set becomes a grant to every profile of the install when
-        # the route opens.
+        # added to that set is a grant to every profile of the install.
         cp = h.credential_proxy
         listed = frozenset(rule for rule, _, _ in self.RELAY_READS)
         self.assertEqual(listed, cp.PROFILE_API_RELAY_RULES)
@@ -4747,7 +4863,8 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             )],
             asked_with,
         )
-        # And the check is ahead of the broker's credential and of the upstream call.
+        # And the check is ahead of the billing export queries, of the broker's credential
+        # and of the upstream call.
         source = h.text("credential_proxy")
         handler = source[source.index("def _handle_api_relay"):]
         handler = handler[: handler.index("\n    def ", 1)]
@@ -4757,6 +4874,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         )
         self.assertLess(asked, handler.index('self._relay_authorization("api"'))
         self.assertLess(asked, handler.index("self._relay_fetch("))
+        self.assertLess(asked, handler.index("self._billing_export("))
 
     def test_A3_the_relay_handler_redacts_the_answer_for_a_caller_whose_model_reads_it(self) -> None:
         # The C1 rows hold redact_reply_body itself: the roles it redacts for,
@@ -4764,9 +4882,9 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # a redaction that stand in, so a handler that stops passing its answer
         # through the function, or does not send what the function returns, is
         # red, and an edit of the function itself is those rows'. ROUTE_ROLES
-        # admits neither the profile role (the route row above) nor the session
-        # role on the relay: the handler is called as the route would call it
-        # once a role is admitted.
+        # admits the profile role on the relay (the route row above) and not
+        # the session role: the handler is called directly, as the route calls
+        # it for a role that it admits.
         cp = h.credential_proxy
         page = json.dumps({"timeSeries": [{"metric": {"labels": {"note": "as the upstream wrote it"}}}]}).encode()
         # Shorter than the upstream's body, so a length of the wrong body is seen.
@@ -5041,15 +5159,15 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
 
 
 class A3ConfigConnectorMcpReadsReturnNoNodeMetadataValues(unittest.TestCase):
-    """A3: a gke MCP read of a Config Connector GKE cluster or node pool
-    returns no node metadata value, for every caller.
+    """A3: a gke MCP read of a Config Connector kind that carries VM metadata
+    returns no metadata value, for every caller.
 
     docs/designs/config-connector-node-metadata.md holds the rule, which
     kube-proxy applies to kubectl. The broker applies it to the gke server's
     get_k8s_resource and describe_k8s_resource (config_connector_metadata).
-    These rows hold the spellings that reach the two kinds, the refused
-    forms, each reply shape, a reply it can't read, and the two hooks in the
-    MCP relay.
+    These rows hold the spellings that reach the kinds, the refused forms,
+    each reply shape, a reply it can't read, and the two hooks in the MCP
+    relay.
     """
 
     PLANTED = "planted-node-metadata-value"
@@ -5136,6 +5254,22 @@ class A3ConfigConnectorMcpReadsReturnNoNodeMetadataValues(unittest.TestCase):
         assert out is not None
         self.assertNotIn(self.PLANTED.encode(), out[0])
 
+    def test_A3_only_an_error_about_a_reviewed_other_kind_passes(self) -> None:
+        # An error answering a call that names only reviewed other kinds of the
+        # groups is the API server's not found or forbidden message: it passes.
+        # Any other error in a reply that names a group stays withheld.
+        ccm = h.config_connector_metadata
+        text = 'computenetworks.compute.cnrm.cloud.google.com "' + self.PLANTED + '" not found'
+        for word, passes in (("computenetworks", True), ("gcpcomputenetwork/x", True),
+                             ("computenetworkz", False), ("computenetworks,unknown-alias", False),
+                             ("computenetwork.v1beta1.compute.cnrm.cloud.google.com", False)):
+            with self.subTest(word=word):
+                out = ccm.redact_reply("gke", self._call(resourceType=word, outputFormat="json"),
+                                       self._reply({"output": "", "errors": [{"code": 5, "message": text}]}))
+                self.assertIsNotNone(out)
+                assert out is not None
+                self.assertEqual(passes, self.PLANTED.encode() in out[0])
+
     def test_A3_a_reply_the_rule_cant_vouch_for_is_refused(self) -> None:
         ccm = h.config_connector_metadata
         for message, response in (
@@ -5151,6 +5285,10 @@ class A3ConfigConnectorMcpReadsReturnNoNodeMetadataValues(unittest.TestCase):
                  "spec": {"nodeConfig": {"metadata": {"k": self.PLANTED}}}})[:-1] + ', "apiVersion": "v1"}'}),
             (self._call("describe_k8s_resource", resourceType="unknown-alias"), {"description":
                 "API Version:  container.cnrm.cloud.google.com/v1beta1\nKind:         ContainerCluster\n" + self.PLANTED}),
+            # YAML cut inside a list's items, which sort before its kind: a document that names no kind.
+            (self._call(resourceType="containercluster", outputFormat="yaml"), {"output": "apiVersion: v1\nitems:\n" + "\n".join(
+                "  " + line if i else "- " + line for i, line in enumerate(
+                    json.dumps(self._object("ContainerCluster"), indent=1).splitlines())) + "\n"}),
         ):
             with self.subTest(message=message):
                 self.assertIsNone(ccm.redact_reply("gke", message, self._reply(response)))
@@ -5181,12 +5319,12 @@ class A3ConfigConnectorMcpReadsReturnNoNodeMetadataValues(unittest.TestCase):
         # Neither step is held to a role.
         self.assertIn(
             "        if decision.allowed:\n"
-            "            # A Config Connector cluster or node pool read in a form the broker\n",
+            "            # A read of the Config Connector kinds that carry VM metadata in a form\n",
             handler,
         )
         self.assertIn(
             "        if refused is None:\n"
-            "            # A gke Kubernetes read that reaches Config Connector clusters or\n",
+            "            # A gke Kubernetes read that reaches the Config Connector kinds that\n",
             handler,
         )
 
@@ -5258,14 +5396,14 @@ class A3TheScheduleRunnersListIsTheOperatorsAlone(unittest.TestCase):
 
 
 class A3ConfigConnectorKubectlReadsReturnNoNodeMetadataValues(unittest.TestCase):
-    """A3: a kubectl read the broker runs of a Config Connector GKE cluster
-    or node pool returns no node metadata value, for every caller.
+    """A3: a kubectl read the broker runs of a Config Connector kind that
+    carries VM metadata returns no metadata value, for every caller.
 
     The broker's kubectl is a profile worker's when the operator has not
     routed it through kube-proxy (the rollback switch, or a keep pass whose
     live object is unrouted). config_connector_metadata applies the rule of
     docs/designs/config-connector-node-metadata.md to its get, describe and
-    wait. These rows hold the spellings that reach the two kinds, the refused
+    wait. These rows hold the spellings that reach the kinds, the refused
     forms, each output shape, output it can't read, and the three hooks in the
     exec route.
     """
@@ -5364,6 +5502,9 @@ class A3ConfigConnectorKubectlReadsReturnNoNodeMetadataValues(unittest.TestCase)
             (["kubectl", "get", "containerclusters", "-o", "yaml"], "spec: [" + self.PLANTED, False),
             (["kubectl", "get", "containerclusters", "-o", "yaml"], yaml.safe_dump(self._object("ContainerCluster")), True),
             (["kubectl", "get", "--raw", self.RAW], json.dumps({"items": [self._object("ContainerCluster")]}), False),
+            # A row of a kind of the groups the record doesn't list is judged as the kinds' rows are.
+            (["kubectl", "get", "computefuture.compute.cnrm.cloud.google.com", "--show-kind"],
+             "NAME   STARTUP\ncomputefuture.compute.cnrm.cloud.google.com/x   " + self.PLANTED + "\n", False),
             # YAML cut inside a list's items, which kubectl prints before its kind.
             (["kubectl", "get", "containerclusters,pods", "-o", "yaml"],
              "apiVersion: v1\nitems:\n" + "\n".join("  " + line if i else "- " + line for i, line in enumerate(
@@ -5371,6 +5512,85 @@ class A3ConfigConnectorKubectlReadsReturnNoNodeMetadataValues(unittest.TestCase)
         ):
             with self.subTest(argv=argv, cut=cut):
                 self.assertEqual(withheld, ccm.kubectl_redact_output(argv, out, cut))
+
+    def test_A3_every_kind_of_the_table_reaches_the_rule_and_the_other_kinds_of_their_groups_pass(self) -> None:
+        ccm = h.config_connector_metadata
+        jsonpath = "jsonpath={.items[*].metadata.name}"
+        for (group, kind), (plural, _paths) in ccm.METADATA_KINDS.items():
+            for word in (plural, "gcp" + kind.lower(), f"{plural}.{group}"):
+                with self.subTest(word=word):
+                    self.assertEqual(ccm.REFUSED_KUBECTL_FORMAT, ccm.kubectl_refusal(["kubectl", "get", word, "-o", jsonpath]))
+        for group, kinds in ccm.UNCOVERED_KINDS.items():
+            for _kind, plural, _short in kinds:
+                with self.subTest(word=f"{plural}.{group}"):
+                    self.assertIsNone(ccm.kubectl_refusal(["kubectl", "get", f"{plural}.{group}", "-A", "-o", jsonpath]))
+        # A word in one of the groups that names no kind the review saw counts
+        # as one of the kinds, and so does a raw path kubectl would clean, and
+        # a read from a file.
+        for argv in (["kubectl", "get", "computenewthings.compute.cnrm.cloud.google.com", "-o", jsonpath],
+                     ["kubectl", "get", "--raw", "/apis/compute.cnrm.cloud.google.com/v1beta1/computedisks/../computeinstances"],
+                     ["kubectl", "get", "-f", "objects.yaml", "-o", jsonpath]):
+            with self.subTest(argv=argv):
+                self.assertTrue(ccm.kubectl_reaches(argv))
+        # A flag's value is not a resource word.
+        for argv in (["kubectl", "get", "pods", "-n", "gcp", "-o", jsonpath],
+                     ["kubectl", "get", "namespace", "gcp", "-o", "name"]):
+            with self.subTest(argv=argv):
+                self.assertIsNone(ccm.kubectl_refusal(argv))
+        self.assertFalse(ccm.kubectl_reaches(["kubectl", "get", "pods", "-n", "gcp", "-o", jsonpath]))
+
+    def test_A3_every_path_of_every_kind_comes_back_redacted(self) -> None:
+        ccm = h.config_connector_metadata
+        for (group, kind), (plural, paths) in ccm.METADATA_KINDS.items():
+            obj: dict = {"apiVersion": f"{group}/v1beta1", "kind": kind, "metadata": {"name": "o"}}
+            for path, shape in paths:
+                node = obj
+                steps = path.split(".")
+                for step in steps[:-1]:
+                    if step.endswith(ccm.EACH_ITEM):
+                        item: dict = {}
+                        node.setdefault(step[: -len(ccm.EACH_ITEM)], []).append(item)
+                        node = item
+                    else:
+                        node = node.setdefault(step, {})
+                node[steps[-1]] = {
+                    ccm.SHAPE_MAP: {"k": self.PLANTED}, ccm.SHAPE_PAIRS: [{"key": "k", "value": self.PLANTED}],
+                    ccm.SHAPE_STRING: self.PLANTED, ccm.SHAPE_STRINGS: [self.PLANTED, self.PLANTED],
+                }[shape]
+            with self.subTest(kind=kind):
+                got, outcome = ccm.kubectl_redact_output(["kubectl", "get", plural, "-o", "json"], json.dumps(obj), False)
+                self.assertEqual("redacted", outcome)
+                self.assertNotIn(self.PLANTED, got)
+
+    def test_A3_json_or_yaml_that_names_a_group_of_the_kinds_is_redacted_whatever_the_word(self) -> None:
+        ccm = h.config_connector_metadata
+        instance = {"apiVersion": "compute.cnrm.cloud.google.com/v1beta1", "kind": "ComputeInstance",
+                    "metadata": {"name": "vm"}, "spec": {"metadata": [{"key": "k", "value": self.PLANTED}],
+                                                         "metadataStartupScript": self.PLANTED}}
+        argv = ["kubectl", "get", "gcpci", "-o", "json"]
+        self.assertFalse(ccm.kubectl_reaches(argv))
+        got, outcome = ccm.kubectl_redact_output(argv, json.dumps(instance), False)
+        self.assertEqual("redacted", outcome)
+        self.assertNotIn(self.PLANTED, got)
+        unknown = dict(instance, kind="ComputeNewThing")
+        self.assertEqual((ccm.WITHHELD_KUBECTL_OUTPUT, "withheld"),
+                         ccm.kubectl_redact_output(argv, json.dumps(unknown), False))
+        # A label column is judged after the printer columns, in the order asked:
+        # it can't stand in for a printer column the CRD adds later.
+        labels = ["kubectl", "get", "containerclusters", "-L", "startup", "--show-kind"]
+
+        def printed(header: list[str], row: list[str]) -> str:
+            # As kubectl's printer pads it: each column as wide as its widest cell, three spaces apart.
+            widths = [max(len(a), len(b)) for a, b in zip(header, row)]
+            return "".join("   ".join(cell.ljust(w) for cell, w in zip(line, widths)).rstrip() + "\n" for line in (header, row))
+
+        name = "containercluster.container.cnrm.cloud.google.com/x"
+        in_place = printed(["NAME", "AGE", "READY", "STATUS", "STATUS AGE", "STARTUP"],
+                           [name, "5m", "True", "UpToDate", "5m", "v"])
+        self.assertEqual((in_place, "kept"), ccm.kubectl_redact_output(labels, in_place, False))
+        moved = printed(["NAME", "STARTUP", "AGE", "READY", "STATUS", "STATUS AGE", "STARTUP"],
+                        [name, self.PLANTED, "5m", "True", "UpToDate", "5m", "v"])
+        self.assertEqual((ccm.WITHHELD_KUBECTL_OUTPUT, "withheld"), ccm.kubectl_redact_output(labels, moved, False))
 
     def test_A3_the_exec_route_applies_the_rule_for_every_caller(self) -> None:
         source = h.text("credential_proxy")
@@ -5394,8 +5614,18 @@ class A3ConfigConnectorKubectlReadsReturnNoNodeMetadataValues(unittest.TestCase)
         step = route.index("                node_stdout, node_outcome = config_connector_metadata.kubectl_redact_output(\n")
         self.assertGreater(step, route.index("                result = self.executor.execute(\n"))
         self.assertIn(
-            "                if node_outcome is not None and node_stdout is not result.stdout:\n"
-            "                    result = replace(result, stdout=node_stdout, stdout_cut_at=None)\n",
+            "                if node_outcome is not None and node_stdout is not result.stdout:\n",
+            route,
+        )
+        # bytesWritten is the length of what goes back, not of the output before the redaction.
+        self.assertIn(
+            "                        result, stdout=node_stdout, stdout_cut_at=None, stdout_bytes=len(node_stdout.encode(\"utf-8\")),\n",
+            route,
+        )
+        # So is the gcloud metadata path's, ahead of it.
+        self.assertIn(
+            "                        result, stdout=metadata_stdout, stdout_cut_at=None,\n"
+            "                        stdout_bytes=len(metadata_stdout.encode(\"utf-8\")),\n",
             route,
         )
         # Output the drain or a signal cut short counts as cut.
@@ -8914,6 +9144,16 @@ class A3ConfigConnectorReadsReturnNoNodeMetadataValues(unittest.TestCase):
         self.assertIn(
             '_, ok := kccMetadataByResource[info.APIGroup+"/"+info.Resource]\n\treturn info.IsResourceRequest && ok\n',
             h.go_function_body(source, "isKCCNodeMetadataResource"),
+        )
+        # A list of scripts: each item replaced, any item that isn't a string refused.
+        self.assertIn(
+            "\t\tfor i, it := range items {\n"
+            "\t\t\tif _, ok := it.(string); !ok {\n"
+            '\t\t\t\treturn false, fmt.Errorf("%s holds an item that is not a string", at)\n'
+            "\t\t\t}\n"
+            "\t\t\titems[i] = redactedNodeMetadataValue\n"
+            "\t\t}\n",
+            h.go_function_body(source, "redactKCCValue"),
         )
         # The annotation values a read keeps: Config Connector's settings, by exact key.
         kept = re.search(r"var kccSettingAnnotations = sets\.New\(\n(.*?)\n\)\n", source, re.S)
