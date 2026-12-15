@@ -238,6 +238,24 @@ class ActiveStandbyLifecycleTest(unittest.TestCase):
         self.assertEqual((503, credential_proxy.HEALTHZ_DRAINING_PAYLOAD), _request(proxy_port, "GET", "/healthz"))
         self.assertEqual((503, credential_proxy.HEALTHZ_DRAINING_PAYLOAD), _request(health_port, "GET", "/healthz"))
 
+    def test_without_standby_the_control_credential_opens_no_handoff_route(self) -> None:
+        # With tier identity set and standby off, the control file is mounted for
+        # the operator's tier-identity reads (#9522); activating or draining the
+        # only broker stays refused, with or without the bearer.
+        lifecycle = BrokerLifecycle(enabled=False, control_file=self.token_path)
+        CredentialProxyHandler.lifecycle = lifecycle
+        metrics_server = MetricsServer(("127.0.0.1", 0), MetricsHandler)
+        threading.Thread(target=metrics_server.serve_forever, daemon=True).start()
+        self.addCleanup(metrics_server.shutdown)
+        self.addCleanup(metrics_server.server_close)
+        port = metrics_server.server_address[1]
+        auth = {"Authorization": f"Bearer {self.token_value}"}
+        for method, path in (("GET", "/control/status"), ("POST", "/control/activate"), ("POST", "/control/drain")):
+            for headers in (auth, {}):
+                status, _ = _request(port, method, path, headers)
+                self.assertEqual(HTTPStatus.NOT_FOUND, status, (method, path, bool(headers)))
+        self.assertEqual(BROKER_STATE_ACTIVE, lifecycle.snapshot()["state"])
+
     def test_handoff_draining_and_drained_refusals_set_expected_retry_after_headers(self) -> None:
         self.assertEqual(30.0, credential_proxy.HANDOFF_DRAIN_SECONDS)
         self.assertEqual(18, credential_proxy.HANDOFF_DRAINING_RETRY_AFTER_SECONDS)

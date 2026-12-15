@@ -48,7 +48,7 @@ spec:
           verbs: ["get", "list", "watch"]
 ```
 
-The operator renders each tier that sets `permissions` into two ConfigMaps, from the same rules:
+The operator's `TierIdentityReady` check reads this field. The operator renders each tier that sets `permissions` into two ConfigMaps, from the same rules:
 
 - **`<agent>-a2a-tier-permissions`**, key `tier-permissions.json`. It lists each such tier with its rules in a fixed order and a `sha256:` hash of them. A tier being deleted, or one reported `Accepted=False`, isn't listed: its narrowing ends with it, even while a profile still drains it. It's separate from `<agent>-a2a-tiers`, whose `tiers.json` doesn't change. kube-proxy and the credential broker read it (see below).
 - **`<agent>-tier-rbac`**, with one key per tier (`<tier>.yaml`). Each holds a ClusterRole named `kubeagents-tier.<namespace>.<tier>` with those rules and the hash in the `kubeagents.x-k8s.io/tier-permissions-hash` annotation. It's there for your own per-cluster provisioning (Config Sync, Terraform, GitOps) to apply to the clusters agents work on. A tier rendered deny-all keeps its key, as a ClusterRole with no rules, so applying the bundle overwrites a role applied earlier. A deleted tier's key is gone, so removing its role from a cluster takes a consumer that prunes. The operator doesn't apply it anywhere, and it renders no binding yet: the ServiceAccount a tier runs as on each cluster comes with a later change.

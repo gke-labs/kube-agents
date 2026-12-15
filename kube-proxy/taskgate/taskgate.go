@@ -366,6 +366,8 @@ func ParseWorkerLimit(env, raw string, fallback int) (int, error) {
 
 // ParseSigningKeys reads the task-signing public key list as the broker does
 // (task_credential.py's parse_trusted_keys): taskcred.ParseTrustedKeys, and no key twice.
+// The broker is stricter on the key type: it refuses an ML-DSA cluster key, which
+// taskcred.ValidPublicKey accepts.
 func ParseSigningKeys(raw string) ([]string, error) {
 	keys, err := taskcred.ParseTrustedKeys(raw)
 	if err != nil {

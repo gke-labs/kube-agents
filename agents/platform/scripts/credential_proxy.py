@@ -3144,7 +3144,8 @@ CALLER_ROLES = (
 # `redact_tool_output` before answering: the callers whose model reads the
 # answer with nothing between it and the broker. The Cloud API relay's
 # handler has the same step for them (`_handle_api_relay`); the route table
-# admits neither role on that relay (ROUTE_ROLES). The shell is not one: its
+# admits the profile role on that relay and not the session role
+# (ROUTE_ROLES). The shell is not one: its
 # commands run for the gateway's Hermes runtime, whose terminal-output
 # redaction, with the patterns deploy/docker/patches/credential_redaction.py
 # adds, masks them before the model reads them. The scope Job's answers feed
@@ -3393,8 +3394,9 @@ def vcs_verb_asks_managed_list(role: str, verb: str) -> bool:
 
 # The entries of the Cloud API relay that the profile check passes
 # (docs/designs/profile-broker-surface.md): the Monitoring reads, the Logging
-# read and the Trace reads. The route table does not admit the role on the
-# relay yet (ROUTE_ROLES). The two GKE cluster entries stay the shell's.
+# read and the Trace reads. The route table admits the role on the relay
+# (ROUTE_ROLES), and this set is all that a profile caller gets there. The
+# two GKE cluster entries stay the shell's.
 PROFILE_API_RELAY_RULES = frozenset({
     "gcp.api.monitoring.timeseries-list",
     "gcp.api.monitoring.metricdescriptors-list",
@@ -3734,6 +3736,62 @@ def unattended_write_canary_refusal(trigger: Any) -> str | None:
         return UNATTENDED_WRITE_NO_SCHEDULE_REFUSAL
     if schedule.endswith(UNATTENDED_WRITE_CANARY_SUFFIX):
         return UNATTENDED_WRITE_CANARY_REFUSAL
+    return None
+
+
+UNATTENDED_WRITE_NO_PINNED_BASE_REFUSAL = (
+    "a proposal under the unattended write permit targets only the base branch that this "
+    "install pins for the repository, and it pins none for this repository"
+)
+UNATTENDED_WRITE_TARGET_NOT_BASE_REFUSAL = (
+    "a proposal under the unattended write permit targets only the base branch that this "
+    "install pins for the repository, and the target of this request is not that branch"
+)
+
+
+def unattended_write_pinned_base_refusal(target: Any, pinned_base: Any) -> str | None:
+    """Why an unattended ``proposal-create`` onto ``target`` is refused under the pinned base rule, or None.
+
+    Row 16 of docs/designs/unattended-write-permit.md: "an unattended
+    `proposal-create` targets only the pinned base branch, and is refused
+    where none is pinned." So this reads the target of the request and the
+    base that the install pins for the repository of the request, and nothing
+    else: no table, no trigger, no forge. ``pinned_base`` is the pin as the
+    broker stores it (``providers.pinned_base``), or None; where the pin is
+    kept and who reads it for the request is the caller's. The pin is
+    compared as it is given: ``parse_pinned_bases`` holds a stored pin to its
+    one spelling at boot, and this rule does not.
+
+    Where none is pinned the write is refused, whatever the target is: a pin
+    that is None, that is no text, or that is empty. A confirmed write is
+    different there: with no pin it is held to no branch, and the target of
+    the request stands (``VcsBroker._refuse_off_base`` answers None).
+
+    The row does not say how the two names are compared, and it does not name
+    a request with no target. Two picks:
+
+    * The compare is the one of the confirmed path
+      (``VcsBroker._refuse_off_base``): the target is held to a branch name,
+      with the white space around it removed, one leading ``refs/heads/`` is
+      removed, and what is left is compared with the pin exactly. ``Main`` is
+      another branch than ``main``, and so is ``heads/main``.
+    * A target that is absent, or that is no acceptable branch name, is not
+      the pinned base, so it is refused. This rule puts no target in for the
+      request.
+
+    Nothing calls this yet. The gate does not read the unattended permit
+    (``profile_vcs_refusal``), so no credential reaches a write under it; the
+    change that makes the gate read the permit asks this for the target of a
+    ``proposal-create`` and the pin of its repository.
+    """
+    if not isinstance(pinned_base, str) or not pinned_base:
+        return UNATTENDED_WRITE_NO_PINNED_BASE_REFUSAL
+    try:
+        named = providers.short_branch(providers.validate_branch(target))
+    except providers.WorkspaceError:
+        return UNATTENDED_WRITE_TARGET_NOT_BASE_REFUSAL
+    if named != pinned_base:
+        return UNATTENDED_WRITE_TARGET_NOT_BASE_REFUSAL
     return None
 
 
@@ -4163,8 +4221,8 @@ ROUTE_ROLES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # here and falls back to four (broker_admission.sweep_width).
     (ADMISSION_PATH, (CALLER_ROLE_SHELL,)),
     # The profile role reaches this route, the MCP relay's profile set, the
-    # version-control routes (#4458) and the audit-report store: the Cloud API
-    # relay, the watcher and Pub/Sub routes all stay closed to it.
+    # version-control routes (#4458), the audit-report store and the Cloud API
+    # relay's profile set: the watcher and Pub/Sub routes stay closed to it.
     # The scope role reaches it alone too (scope_policy).
     ("/v1/exec", (CALLER_ROLE_SHELL, CALLER_ROLE_SESSION, CALLER_ROLE_PROFILE, CALLER_ROLE_SCOPE)),
     # The feedback form verb: the sandbox's one way to file a report about
@@ -4174,8 +4232,10 @@ ROUTE_ROLES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("/v1/forge/", (CALLER_ROLE_SHELL,)),
     # The constant, not a literal: required_roles() answers () on a miss and
     # _role_permits then admits every role, so a prefix spelled twice is a
-    # rename away from opening the relay to the gateway.
-    (API_RELAY_PREFIX, (CALLER_ROLE_SHELL,)),
+    # rename away from opening the relay to the gateway. A profile worker
+    # reaches the entries of PROFILE_API_RELAY_RULES alone, for the project of
+    # the task in hand (profile_api_relay_refusal).
+    (API_RELAY_PREFIX, (CALLER_ROLE_SHELL, CALLER_ROLE_PROFILE)),
     # The remote MCP relay belongs to the gateway, where Hermes runs the
     # mcp-remote children; the sandbox has no MCP client. Session pods are not
     # admitted here yet: that is a new read path for them, argued in the change
@@ -12493,8 +12553,9 @@ def exec_response(result: ExecutionResult, role: str | None) -> tuple[dict[str, 
     a cut (`_withheld_exec_stream`, its shapes in the count); every other role
     gets the command's text as it was
     captured. Nothing else in the reply changes: the exit code, the flags, and
-    `bytesWritten`, which counts the command's own stdout bytes the cap kept,
-    not the length of the redacted text or of the note.
+    `bytesWritten`, which counts the command's own stdout bytes the cap kept
+    (after the Config Connector or gcloud metadata redaction, when one ran),
+    not the length of the tool-output redactor's text or of the note.
     """
     stdout, stderr, redacted = result.stdout, result.stderr, 0
     if role in REDACTED_OUTPUT_ROLES:
@@ -20096,9 +20157,17 @@ class MetricsHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _control_authorized(self, *, drain_on_reject: bool = False) -> BrokerLifecycle | None:
+    def _control_authorized(self, *, drain_on_reject: bool = False, handoff: bool = True) -> BrokerLifecycle | None:
+        """Return the lifecycle when the request carries the control credential.
+
+        handoff marks the active-standby routes (/control/status, /activate,
+        /drain): they answer only with standby on. The control file is also
+        mounted without standby, so the operator can read the tier-identity
+        probe's results (#9522); there, draining or activating the only broker
+        stays refused, as it was with no control file at all.
+        """
         lifecycle = CredentialProxyHandler.lifecycle
-        if lifecycle is None or lifecycle.control_file is None:
+        if lifecycle is None or lifecycle.control_file is None or (handoff and not lifecycle.enabled):
             if drain_on_reject:
                 drain_request_body(self, CONTROL_MAX_REQUEST_BYTES)
             self.send_error(HTTPStatus.NOT_FOUND)
@@ -21992,8 +22061,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         # same keys in JSON, so its node metadata can be read and redacted
         # (container_metadata.forced_json).
         argv = container_metadata.forced_json(argv)
-        # A table read of Config Connector clusters or node pools runs with
-        # each row's kind and its header, so their rows can be told and their
+        # A table read of the Config Connector kinds that carry VM metadata runs
+        # with each row's kind and its header, so their rows can be told and their
         # columns judged, for every caller (config_connector_metadata.kubectl_argv);
         # also before confinement. The header goes after, when the caller
         # asked for none.
@@ -22272,8 +22341,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             except instance_metadata.MetadataRefusal as exc:
                 self._refuse_instance_metadata(exc, request_id, audit, count)
                 return
-            # A kubectl read of Config Connector clusters or node pools in a
-            # form whose node metadata values can't be taken out (describe, a
+            # A kubectl read of the Config Connector kinds that carry VM metadata
+            # in a form whose metadata values can't be taken out (describe, a
             # template, a watch, a sort on a value), for every caller
             # (config_connector_metadata); kube-proxy applies the same rule to
             # a profile worker's kubectl when it is routed there.
@@ -22373,10 +22442,14 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     exec_argv, result.stdout, result.stdout_truncated or result.timed_out,
                 )
                 if metadata_count:
-                    result = replace(result, stdout=metadata_stdout, stdout_cut_at=None)
+                    # bytesWritten counts what goes back, as below.
+                    result = replace(
+                        result, stdout=metadata_stdout, stdout_cut_at=None,
+                        stdout_bytes=len(metadata_stdout.encode("utf-8")),
+                    )
                     LOGGER.info("command metadata values redacted request_id=%s values=%d", request_id, metadata_count)
-                # A Config Connector cluster or node pool read's node metadata
-                # values go here, for every caller (config_connector_metadata).
+                # The VM metadata values of a Config Connector read go here, for
+                # every caller (config_connector_metadata).
                 node_stdout, node_outcome = config_connector_metadata.kubectl_redact_output(
                     exec_argv, result.stdout,
                     # Cut by the cap, a timeout, the drain stopping it, or a
@@ -22385,7 +22458,11 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     node_drop_headers,
                 )
                 if node_outcome is not None and node_stdout is not result.stdout:
-                    result = replace(result, stdout=node_stdout, stdout_cut_at=None)
+                    # bytesWritten counts what goes back, so it can't tell the
+                    # length of a value it replaced.
+                    result = replace(
+                        result, stdout=node_stdout, stdout_cut_at=None, stdout_bytes=len(node_stdout.encode("utf-8")),
+                    )
                 if node_outcome in ("redacted", "withheld"):
                     LOGGER.info("command config connector output %s request_id=%s", node_outcome, request_id)
                 # Its stderr too: gcloud prints an answer it could not decode
@@ -22973,8 +23050,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             relay_exclusions = getattr(self, "exclusions", None)
             if (decision.rule_id == api_policy.GKE_CLUSTER_LIST_RULE and relay_exclusions is not None
                     and CALLER_ROLE_SHELL in LISTING_FILTERED_ROLES):
-                # The relay is the shell's: its listing drops excluded clusters
-                # only when the shell is among the filtered callers (#7031).
+                # The cluster listing is the shell's (the profile check refuses
+                # the entry): it drops excluded clusters only when the shell is
+                # among the filtered callers (#7031).
                 # The route's pattern fixes the path: v1/projects/<project>/...
                 try:
                     upstream = replace(upstream, body=cluster_metadata_scope.filtered_cluster_list(
@@ -23437,8 +23515,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         if decision.allowed:
             decision = self._mcp_exclusion_decision(server_name, message) or decision
         if decision.allowed:
-            # A Config Connector cluster or node pool read in a form the broker
-            # can't redact, for every caller (config_connector_metadata).
+            # A read of the Config Connector kinds that carry VM metadata in a form
+            # the broker can't redact, for every caller (config_connector_metadata).
             node_refusal = config_connector_metadata.check_call(server_name, message)
             if node_refusal is not None:
                 decision = command_policy.Decision(allowed=False, rule_id=node_refusal[0], message=node_refusal[1])
@@ -23561,8 +23639,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 if node_count:
                     LOGGER.info("mcp node metadata values redacted request_id=%s values=%d", request_id, node_count)
         if refused is None:
-            # A gke Kubernetes read that reaches Config Connector clusters or
-            # node pools loses their node metadata values, for every caller; a
+            # A gke Kubernetes read that reaches the Config Connector kinds that
+            # carry VM metadata loses those values, for every caller; a
             # reply the broker can't redact is refused (config_connector_metadata,
             # docs/designs/config-connector-node-metadata.md).
             node_reply = config_connector_metadata.redact_reply(server_name, message, reply_body)
@@ -25700,8 +25778,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
     def _refuse_config_connector(
         self, refusal: tuple[str, str], request_id: str, audit: Callable, count: Callable,
     ) -> None:
-        """Answer a kubectl read of Config Connector clusters or node pools in a
-        form whose node metadata values the broker can't take out
+        """Answer a kubectl read of the Config Connector kinds that carry VM
+        metadata in a form whose metadata values the broker can't take out
         (config_connector_metadata.kubectl_refusal). The message is the
         module's own text; it never echoes the caller's argv."""
         rule, message = refusal

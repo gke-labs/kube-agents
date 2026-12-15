@@ -70,6 +70,9 @@ A field under `optional` can be set in the release that adds it.
   `optional`, every loader refuses `tier` and any key that names a
   top-level field, so such a field stays at the top level, where an older
   worker refuses the persona instead of ignoring the field.
+- The block doesn't nest. Validating refuses an `optional` key inside
+  it, in any case. A worker ignores and logs one, as it does any key it
+  doesn't know, and reads nothing inside it.
 - Only a field whose absence costs reliability or quality belongs under
   `optional`, never one whose absence weakens safety.
 - The block tolerates keys a worker doesn't know, not values it rejects.
@@ -81,8 +84,8 @@ The allowed keys are:
 
 - `maxOutputTokens`: a positive whole number as YAML reads it, the most
   output tokens one model response may produce. `1e3` is 1000 and `0x10`
-  is 16, and a leading zero reads as octal, so `017` is 15. No worker
-  honours it yet.
+  is 16. A leading zero reads as octal only when every digit is below 8:
+  `017` is 15, while `018` is 18. No worker honours it yet.
 
 Workers from before the block refuse `optional` itself, as an unknown
 top-level key. So no shipped persona uses it until a release that reads it
