@@ -32,7 +32,7 @@ table; "not read" is a cluster whose first kubectl read failed (the script
 lists it under ``errors`` and grades it ``unknown`` for want of that read;
 ``unread_row``) or that the run returned nothing for; a row the second, webhook
 read wrote (``read: webhooks``) is a graded ``unknown``, not an unread member,
-and is listed apart; and a ``blocked`` verdict stands whatever the kubectl read did. A tick with nothing due prints nothing.
+and is listed apart; and a ``blocked`` verdict stands whatever the kubectl read did. A tick with nothing due prints only ``[SILENT]``.
 
 Which clusters. The projects come from this pod, not from the sandbox:
 ``UPGRADE_READINESS_PROJECTS`` when set, otherwise the management project
@@ -119,7 +119,7 @@ then the lines about reads that failed, then the notices. Every line has a
 technical twin (``*_LOG_LINE``): the pending clusters, the
 reasons and remedies per project, and the report's path on the gateway pod,
 written to ``logs/upgrade_readiness_watch.log`` under the agent home, and to
-stderr for a person running the watch by hand. A quiet tick prints nothing,
+stderr for a person running the watch by hand. A quiet tick prints only ``[SILENT]``,
 and nothing reaches chat. A failed tick's line says what happens next and
 the detail goes to the same log. Exit code is 0 on every path, a ledger or report that cannot be written included: a
 non-zero exit made the scheduler post its own failure line in place of the
@@ -2802,19 +2802,22 @@ def announce_failure_once(detail: str, key: str | None = None) -> bool:
     return True
 
 
-# What a scheduled run prints when it has nothing to say: the gateway posts a
-# script run's result unless its trim is exactly this marker
-# (a2a/gateway/scheduled_reports.go), and Hermes' chat relay drops it too.
+# What a scheduled run prints when it has nothing to say. Hermes drops it
+# (an empty no_agent result too). The gateway drops it only on a schedule with
+# delivery.silentWhenClean set, or a local one, and otherwise posts it
+# (a2a/gateway/scheduled_reports.go); it posts an empty result as a placeholder.
 SILENT_MARKER = "[SILENT]"
 # The script-run parameter that makes a run a dry run. A script run gets no
-# arguments, only KA_PARAM_<NAME> (a2a/worker-adapter/script.go).
+# arguments, only KA_PARAM_<NAME> (a2a/worker-adapter/script.go). It fails
+# closed: any value but an explicit no is a dry run, so a spelling this list
+# lacks never turns a canary into a second real writer beside the Hermes job.
 DRY_RUN_PARAMETER = "KA_PARAM_DRY_RUN"
-DRY_RUN_PARAMETER_TRUE = ("1", "true", "yes")
+DRY_RUN_PARAMETER_FALSE = ("", "0", "false", "no", "off")
 
 
 def dry_run_parameter() -> bool:
-    """Whether the script-run parameter asks for a dry run."""
-    return os.environ.get(DRY_RUN_PARAMETER, "").strip().lower() in DRY_RUN_PARAMETER_TRUE
+    """Whether the script-run parameter asks for a dry run: set to anything but an explicit no."""
+    return os.environ.get(DRY_RUN_PARAMETER, "").strip().lower() not in DRY_RUN_PARAMETER_FALSE
 
 
 def emit(lines: list[str], separator: str, quiet_out: bool) -> None:
@@ -2822,7 +2825,9 @@ def emit(lines: list[str], separator: str, quiet_out: bool) -> None:
 
     With ``quiet_out`` (a dry run asked for by parameter, a canary beside the
     Hermes job), the text goes to stderr and stdout carries only the marker,
-    so the run posts nothing."""
+    so the run posts nothing. A failure is never quiet: the script runner keeps
+    no stderr, so callers pass ``quiet_out=False`` for a failure line, or a
+    canary could not tell a broken run from a quiet day."""
     text = separator.join(lines)
     if quiet_out:
         if text:
@@ -2858,7 +2863,7 @@ def main(argv: list[str] | None = None) -> int:
         if not args.dry_run:
             script_log.append(WATCH_LOG_FILE, [failed_line])
         if args.dry_run or announce_failure_once(detail, key):
-            emit([(FAILED_WRITE_LINE if write else FAILED_TICK_LINE).format(reason=reason, next=next_attempt(needs_admin(exc)))], CHAT_ITEM_SEPARATOR, quiet_out)
+            emit([(FAILED_WRITE_LINE if write else FAILED_TICK_LINE).format(reason=reason, next=next_attempt(needs_admin(exc)))], CHAT_ITEM_SEPARATOR, quiet_out=False)
             print(failed_line, file=sys.stderr)
         else:
             print(SILENT_MARKER)

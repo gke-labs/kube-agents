@@ -162,6 +162,11 @@ class DocumentTests(unittest.TestCase):
             "Ask me how to fix any of these. If they're still open, I'll post them again on or after 2026-12-07.",
         )
 
+    def test_a_no_agent_script_that_printed_the_silence_marker_is_silent_not_printed(self):
+        document = PRINTED_NO_AGENT.split("---\n", 1)[0] + "---\n\n[SILENT]\n"
+        doc = cron_runs.read_document(document)
+        self.assertEqual((doc["kind"], doc["source"], doc["text"]), (cron_runs.KIND_SILENT, cron_runs.SOURCE_SCRIPT, ""))
+
     def test_an_agent_document_returns_its_final_message_not_its_prompt(self):
         doc = cron_runs.read_document(AGENT_JOB)
         self.assertEqual((doc["kind"], doc["source"]), (cron_runs.KIND_PRINTED, cron_runs.SOURCE_FINAL_MESSAGE))

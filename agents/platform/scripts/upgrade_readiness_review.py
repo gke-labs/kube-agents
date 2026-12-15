@@ -54,7 +54,7 @@ kept. A copy of ``latest.md`` and ``latest.json`` is placed in the sandbox at
 ``SANDBOX_COPY_DIR`` by the terminal login, so the agent can read the report
 when a user asks for it; the copy is a copy, the record is on this side.
 
-Stdout is the chat message (``deliver: "chat"``) and is empty on success: the
+Stdout is the chat message (``deliver: "chat"``) and is only ``[SILENT]`` on success: the
 brief speaks for the week, and the queue speaks for every finding. A run that
 read some projects and not others prints one line naming the projects it did
 not read, since the brief's counts cannot show them; a run whose findings the
@@ -72,6 +72,9 @@ line in place of these, and that line promises a retry the disk will not
 grant. A record that cannot be written is said every time it happens, since
 the marker that holds a failure back sits beside it. ``--dry-run`` runs the
 reports and prints the summary without registering or writing anything.
+The script-run parameter ``dry_run`` (``KA_PARAM_DRY_RUN``) is the same dry
+run with the summary on stderr and only ``[SILENT]`` on stdout; a failed run
+still prints its line on stdout.
 
 ``UPGRADE_READINESS_PROJECTS``, ``UPGRADE_READINESS_WATCH_HOME``,
 ``SESSION_KV_ENDPOINT`` and ``SESSION_KV_API_KEY`` are read as the watch and the
@@ -1626,7 +1629,7 @@ def main(argv: list[str] | None = None) -> int:
             script_log.append(REVIEW_LOG_FILE, [failed])
         if args.dry_run or announce_failure_once(detail, exc.failures if isinstance(exc, ProjectsFailed) else None):
             admin = exc.needs_admin if isinstance(exc, ProjectsFailed) else watch.needs_admin(exc)
-            watch.emit([FAILED_LINE.format(reason=failure_reason(exc), next=watch.FAILED_NEEDS_ADMIN if admin else watch.FAILED_NEXT_UNKNOWN)], watch.CHAT_ITEM_SEPARATOR, quiet_out)
+            watch.emit([FAILED_LINE.format(reason=failure_reason(exc), next=watch.FAILED_NEEDS_ADMIN if admin else watch.FAILED_NEXT_UNKNOWN)], watch.CHAT_ITEM_SEPARATOR, quiet_out=False)
             print(failed, file=sys.stderr)
         else:
             print(watch.SILENT_MARKER)

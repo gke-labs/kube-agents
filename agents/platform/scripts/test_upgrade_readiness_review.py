@@ -20,7 +20,7 @@ import findings_queue as fq  # noqa: E402
 import upgrade_readiness_review as review  # noqa: E402
 import upgrade_readiness_watch as watch  # noqa: E402
 
-SILENT = "[SILENT]"  # the wire marker the gateway relay swallows; pinned literally, not read from the script
+SILENT = "[SILENT]"  # the silence marker the schedulers read; pinned literally, not read from the script
 QUIET = SILENT + "\n"
 ROSTER = Path(__file__).resolve().parents[1] / "cron" / "jobs.json"
 SOP = Path(__file__).resolve().parents[1] / "governance" / "upgrade_readiness_brief_sop.md"
@@ -983,13 +983,14 @@ class TheTick(unittest.TestCase):
         self.assertIn(review.DRY_RUN_HEADER, out)
         self.assertNotIn(SILENT, out)
 
-    def test_a_parameter_dry_run_that_fails_logs_the_line_and_posts_nothing(self):
+    def test_a_parameter_dry_run_that_fails_says_so_on_stdout(self):
         with mock.patch.dict(os.environ, {"KA_PARAM_DRY_RUN": "1"}), mock.patch.object(
             watch, "run_report", side_effect=RuntimeError("sandbox exited 255 without a report")
         ):
-            code, out, err = self.run_main_split()
-        self.assertEqual((code, out), (0, QUIET))
-        self.assertIn("didn't run.", err)
+            code, out, _ = self.run_main_split()
+        self.assertEqual(code, 0)
+        self.assertIn("didn't run.", out)
+        self.assertNotIn(SILENT, out)
 
     def test_a_failure_is_said_once_then_the_recovery(self):
         with mock.patch.object(watch, "run_report", side_effect=RuntimeError("sandbox exited 255 without a report")):

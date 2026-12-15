@@ -22,7 +22,7 @@ import fleet_scope_args  # noqa: E402
 import fleet_scope_targets  # noqa: E402
 import upgrade_readiness_watch as watch  # noqa: E402
 
-SILENT = "[SILENT]"  # the wire marker the gateway relay swallows; pinned literally, not read from the script
+SILENT = "[SILENT]"  # the silence marker the schedulers read; pinned literally, not read from the script
 QUIET = SILENT + "\n"
 ROSTER = Path(__file__).resolve().parents[1] / "cron" / "jobs.json"
 NOW = datetime(2026, 10, 8, 7, 10, tzinfo=timezone.utc)
@@ -1271,17 +1271,23 @@ class DryRun(Base):
         self.assertEqual(sandbox.kinds(), ["versions"])
         self.assertFalse((self.home / watch.LEDGER_FILE_NAME).exists())
 
-    def test_the_script_parameter_reads_its_truthy_spellings_and_nothing_else(self) -> None:
-        for value, dry in (("1", True), ("true", True), (" YES ", True), ("0", False), ("false", False), ("", False), ("on", False)):
+    def test_the_script_parameter_fails_closed_so_only_an_explicit_no_is_a_real_run(self) -> None:
+        for value, dry in (("1", True), ("true", True), (" YES ", True), ("on", True), ("y", True), ("0", False), ("false", False), (" No ", False), ("off", False), ("", False)):
             with self.subTest(value=value), mock.patch.dict(os.environ, {"KA_PARAM_DRY_RUN": value}):
                 self.assertEqual(watch.dry_run_parameter(), dry)
 
-    def test_a_parameter_dry_run_that_fails_logs_the_line_and_posts_nothing(self) -> None:
+    def test_a_parameter_dry_run_that_fails_says_so_on_stdout(self) -> None:
         with mock.patch.dict(os.environ, {"KA_PARAM_DRY_RUN": "true"}), mock.patch.object(watch, "decide", side_effect=RuntimeError("boom")):
-            code, out, err = run_main_split(FakeSandbox(envelope([member("a", "lagging")])))
-        self.assertEqual((code, out), (0, QUIET))
-        self.assertIn("didn't run today", err)
+            code, out, _ = run_main_split(FakeSandbox(envelope([member("a", "lagging")])))
+        self.assertEqual(code, 0)
+        self.assertIn("didn't run today", out, "the script runner keeps no stderr, so a failure a canary hid would look like a quiet day")
+        self.assertNotIn(SILENT, out)
         self.assertFalse(self.marker().exists(), "a dry run writes no failure marker")
+
+    def test_the_parameter_unset_is_a_real_run(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("KA_PARAM_DRY_RUN", None)
+            self.assertFalse(watch.dry_run_parameter())
 
 
 class Failures(Base):

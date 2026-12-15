@@ -138,7 +138,7 @@ def read_document(document: str) -> dict:
     """What a run document says: `kind`, `source`, `text` and, on a failure, `status`.
 
     `printed`: a no_agent script's output, or an agent run's final message. `silent`: the scheduler
-    treated the run as silence, so nothing was posted. `failed`: a status the scheduler writes for a
+    treated the run as silence, so nothing was posted (a script that printed only `[SILENT]` too). `failed`: a status the scheduler writes for a
     run that did not finish (a script that failed, a blocked prompt), with the text after it; or an
     agent run that raised, whose document is its prompt and an error: neither is returned, since the
     prompt is not output and the execution ledger has the error; or a run refused before it started
@@ -160,6 +160,9 @@ def read_document(document: str) -> dict:
         }
     if any(line.startswith(NO_AGENT_MARKER) for line in header):
         text = _after_line(document, lambda line: line.strip() == SEPARATOR_LINE)
+        if is_silent_response(text):
+            # A script that prints [SILENT] is saved as printed output, but the scheduler delivers nothing.
+            return {"kind": KIND_SILENT, "source": SOURCE_SCRIPT, "text": ""}
         return {"kind": KIND_PRINTED, "source": SOURCE_SCRIPT, "text": text}
     if title.startswith(TITLE_PREFIX) and title.rstrip().endswith(FAILED_TITLE_SUFFIX):
         return {"kind": KIND_FAILED, "source": SOURCE_FINAL_MESSAGE, "text": "", "status": FAILED_TITLE_SUFFIX.strip("()").lower()}
