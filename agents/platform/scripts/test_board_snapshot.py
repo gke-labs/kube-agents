@@ -321,6 +321,21 @@ class BoardSnapshotTest(unittest.TestCase):
         # zoneless and non-numeric runs are skipped.
         self.assertEqual((got["name"], got["finished_at"], got["issue"]), ("ring-stamp", "2026-10-16T10:24:00+00:00", 0))
 
+    def test_a_failed_run_is_never_the_last_audit(self):
+        """A helper's stored failure (#5622) is not a finished audit, even with counts on it."""
+        failed = {"finished_at": "2026-10-17T10:24:00+00:00", "findings": 0, "critical": 0, "outcome": "failed"}
+        good = {"finished_at": "2026-10-16T10:24:00+00:00", "findings": 3, "outcome": "ok"}
+        projection = {
+            "streams": {
+                "helper": {"repos": {"a/b": {"latest": failed}}},
+                "fleet-waste": {"repos": {"a/b": {"latest": good}}},
+            }
+        }
+        got = board_snapshot.last_audit(projection, str)
+        self.assertEqual((got["name"], got["findings"]), ("fleet-waste", 3))
+        only_failed = {"streams": {"helper": {"repos": {"a/b": {"latest": failed}}}}}
+        self.assertIsNone(board_snapshot.last_audit(only_failed, str))
+
     def test_the_audit_lands_on_the_board(self):
         audit = {"name": "n", "findings": 0, "critical": 0, "issue_url": "", "issue": 0, "finished_at": "2026-10-16T10:24:00+00:00"}
         self.assertEqual(self.snap(audit=lambda: audit)["audit"], audit)

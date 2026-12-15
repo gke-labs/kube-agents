@@ -935,7 +935,7 @@ leaves the record as it was:
    the dispatcher as its delegate, because the dispatcher is the one verifier caller for a
    profile task. The tier is the authors' (the requester, the thread's writers and the task's
    steer authors), each mapped by the PlatformAgent's `spec.tiers.membership` or else `read`;
-   authors at different tiers are refused (with `A2A_TIER_IDENTITY=true`, a session turn too, #9519), and so is a tier that isn't loaded and interactive,
+   authors at different tiers are refused (with `A2A_TIER_IDENTITY=true`, a session turn too, #9519, and a session pod is reused only at the tier its turns ran at, #9693), and so is a tier that isn't loaded and interactive,
    or one wider than the gateway's own authority tier besides `profile.run` (#3659). The
    console is `read`, and a requester with no identity is refused. The one path that mints
    `unattended` is the trigger ingress (`trigger_ingress.go`, scheduling-on-profiles.md §3), which
@@ -1104,7 +1104,9 @@ died), the pod was spawned without the flag (an older gateway's, which exits aft
 one-shot Delegate's off the session route), a stopped task is still finishing on it, its last task
 never started, its lifetime has no room left for a whole task, it runs another harness than the
 gateway's (its `a2a.kubeagents.dev/session-harness` stamp; a pod with none counts as
-`claude-code`), or the read that checks all this fails. The old pod is retired as before. `A2A_SESSION_REUSE=false` on the gateway turns reuse off,
+`claude-code`), the read that checks all this fails, or, with `A2A_TIER_IDENTITY=true`, the turn
+would run at another tier than the one the pod's turns ran at, or the pod has no such stamp (#9693).
+The old pod is retired as before. `A2A_SESSION_REUSE=false` on the gateway turns reuse off,
 for running pods too, and every turn spawns.
 
 The session pod's harness follows the PlatformAgent's `spec.harness.sessionWorker.type`. The
@@ -1794,7 +1796,7 @@ terminal status message the bridge and the worker adapter write as `reason: <tok
 because a failed terminal is not always the persona's failure: the harness reads the token and
 classifies the executors' own reasons (`bridge-shutdown`, `bridge-queue-overflow`,
 `bus-publish-failed`, `spawn-failed`, `bridge-died-without-terminal-event`, `hermes-rate-limited`,
-`hermes-api-unreachable`, `hermes-api-refused`, `session-busy`, `internal-panic`, `worker-evicted`, `bus-subscribe-failed`), a `rejected` terminal and a `canceled-before-start` as infrastructure,
+`hermes-provider-error`, `hermes-api-unreachable`, `hermes-api-refused`, `session-busy`, `internal-panic`, `worker-evicted`, `bus-subscribe-failed`), a `rejected` terminal and a `canceled-before-start` as infrastructure,
 and grades the persona's (`hermes-exited-nonzero`, `deadline-exceeded`, `hermes-api-failed`,
 `hermes-api-unreadable`, `hermes-api-read-failed`, `hermes-api-oversize`, `hermes-cli-oversize`, `hermes-unstructured-reasoning`) and any reason it does not
 know; a `canceled` after the harness's own cancel is the graded timeout. An eval install's bridge
@@ -2452,7 +2454,21 @@ submission is on the bus the gateway forgets that report and the
 older ones, and a newer one stays; with no report kept as that message (an alert's triage, which the route does not
 keep; a report a turn already took; a restart) the click carries none, the thread's kept reports
 stay for the next typed turn, and the bridge's own lookup reads the report stored for the thread,
-which for an alert's thread is the alert's triage, the one its option buttons are on; a click whose
+which for an alert's thread is the alert's triage, the one its option buttons are on; that lookup is
+the platform route's, and a session pod has none, so where the click's turn would run on a session
+pod (a thread that `/session` moved to the session route, an install whose default route is
+`session`, or a record from before the default route changed, which the turn would move there) a
+click whose reply is a fixed option reply, with no report kept as its message, opens no turn: the
+gateway answers
+`⚠️ not started: this button does not work in this thread; say what to apply in your own words`,
+queues nothing, takes no session slot, and the clicked message keeps its buttons; the route keeps
+no triage of an alert, so on the session route a click on an alert's option is expected to get this
+answer, and one whose report is kept as its message opens its turn;
+it comes ahead of the running-task refusal and of the session cap's decision, both below, and the
+retry of a click from the session cap's line whose report is gone when its turn comes is refused
+on its queued notice, with the same words
+(`🚦 not started — this button does not work in this thread; say what to apply in your own words`),
+so the thread gets no second line; a click whose
 reply is a fixed option reply is never a follow-up: with a task running in the
 conversation, or a turn of it waiting at the session cap, the gateway refuses the click with
 `⚠️ not started: a task is still running here; click the option again once it has finished`, runs
@@ -2466,13 +2482,14 @@ if the line later gives the turn up; the retry of such a click that finds a task
 refused on its queued notice, which names the reply to type
 (``🚦 not started — a task is still running here; reply `apply Option B` once it has finished``),
 since its buttons are gone; a click on a stopped task whose terminal event has not
-arrived (a detached task) is not refused and opens its own turn; a message
+arrived (a detached task) is not refused for that task and opens its own turn, unless the session
+route refuses it for its report, as above; a message
 steered into the thread's running task empties the thread's kept reports once the steer is on the
 bus (the session at work there answers it; a report kept since that task opened is not carried
 either), so the next opening turn there is not under a report it was not about (the executor's
 session keeps what that turn was shown, and the next turn is as likely to be about the next report,
 or the alert the thread hangs under, as about this one; the bridge's own lookup serves it, as it did
-before); a turn naming none anywhere else carries nothing. A thread on its own session pod is the exception: every opening typed turn there carries the thread's newest report within 14 days, neither a turn nor a steer forgets it, and the pod frames a report it was already shown only once; a click there carries the report kept as its message, or none, as on the platform route, and forgets nothing. The gateway reads its memory alone for a click on either route, since a stored report names no message. The turn's submission gets it as a
+before); a turn naming none anywhere else carries nothing. A thread on its own session pod is the exception: every opening typed turn there carries the thread's newest report within 14 days, neither a turn nor a steer forgets it, and the pod frames a report it was already shown only once; a click there carries the report kept as its message and forgets nothing; with none kept, a click on an incident option opens no turn there, as above, and any other click carries none, as on the platform route. The gateway reads its memory alone for a click on either route, since a stored report names no message. The turn's submission gets it as a
 `pushedReport` part (`spec-a2a-payloads.md`), which the hermes-bridge frames ahead of the words on
 the platform route, the install's default, and the a2a-worker frames the same way on the session
 route (`lib.FrameReport`). Memory is the first read; each report is also

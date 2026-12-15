@@ -1172,6 +1172,85 @@ def test_an_executors_own_failure_is_infrastructure(
     assert result.output == ""
 
 
+# The bridge's own terminals, verbatim in shape (a2a/hermes-bridge/api.go):
+# a model provider's 500 once Hermes's retries ran out (#9785), today's
+# dropped connection, and a turn the agent itself failed.
+_PROVIDER_ERROR_TERMINAL = (
+    "reason: hermes-provider-error - HTTP 200, turn failed; session: a2a-ctx-1; "
+    "error: HTTP 500: Internal error encountered."
+)
+_UNREACHABLE_TERMINAL = (
+    "reason: hermes-api-unreachable - Post \"http://127.0.0.1:8642/v1/chat/completions\": EOF; session: a2a-ctx-1"
+)
+_AGENT_FAILED_TERMINAL = "reason: hermes-api-failed - HTTP 200, turn failed; session: a2a-ctx-1; error: tool error"
+
+
+def _suite_of_one_case(
+    stub_gateway: _StubGatewayServer, make_run: Any, write_task: Any, terminal: str
+) -> scoring.SuiteVerdict:
+    """Every repetition of one admitted case ends on ``terminal``: the
+    harness's real result for it, through the real case and suite verdicts."""
+    from kube_agents_bench.cases import load_case
+
+    stub_gateway.entries = [
+        entry(1, inject.ENTRY_TASK, taskId=stub_gateway.task_id),
+        entry(2, inject.ENTRY_POST, text=PLACEHOLDER, messageId=PLACEHOLDER_ID),
+        entry(3, inject.ENTRY_POST, text="❌ failed — detail here", messageId=RESULT_ID),
+        entry(4, inject.ENTRY_TERMINAL, taskId=stub_gateway.task_id, state="failed",
+              source=inject.TERMINAL_SOURCE_EXECUTOR, reason=terminal),
+    ]
+    result = KubeAgentsHarness().run("go")
+
+    def as_recorded(rec: dict[str, Any]) -> None:
+        # What results.json carries for this repetition: the harness's
+        # errors and output, with the judge's 0.0 for the empty answer.
+        rec["errors"] = list(result.errors)
+        rec["actual_output"] = result.output
+        for metric in rec["scores"]:
+            rec["scores"][metric] = 0.0
+
+    spec = load_case(write_task("case-a", {
+        "id": "case-a",
+        "name": "Case A",
+        "domain": "obtainability",
+        "infrastructure": {"deployer": "tofu"},
+        "verification_spec": [{"report_contains": {"phrases": ["x"]}}],
+    }))
+    case = scoring.grade_case(spec, [make_run(mutate=as_recorded) for _ in range(3)], admitted=True)
+    return scoring.grade_suite([case.to_dict()])
+
+
+def test_a_case_lost_to_provider_errors_is_not_evaluated_like_one_lost_to_the_dropped_connection(
+    stub_gateway: _StubGatewayServer, make_run: Any, write_task: Any
+) -> None:
+    """A model provider's 500 used to drop the connection (hermes-api-unreachable);
+    it now ends hermes-provider-error. A case whose every repetition ends that
+    way is NOT EVALUATED and not green, so it blocks the smoke exactly as the
+    dropped connection did: never passed, never skipped."""
+    provider = _suite_of_one_case(stub_gateway, make_run, write_task, _PROVIDER_ERROR_TERMINAL)
+    dropped = _suite_of_one_case(stub_gateway, make_run, write_task, _UNREACHABLE_TERMINAL)
+
+    assert provider.outcome == scoring.SUITE_OUTCOME_NOT_EVALUATED
+    assert not provider.green
+    assert provider.not_evaluated == ["case-a"]
+    assert any("evaluated nothing" in r for r in provider.reasons)
+    assert (provider.outcome, provider.green, provider.not_evaluated, provider.reasons) == (
+        dropped.outcome, dropped.green, dropped.not_evaluated, dropped.reasons
+    )
+
+
+def test_a_case_the_agent_failed_on_every_repetition_is_graded_not_excused(
+    stub_gateway: _StubGatewayServer, make_run: Any, write_task: Any
+) -> None:
+    """hermes-api-failed is the agent's own failure: the case is graded and
+    red, not lost to infrastructure, and the suite is not excused."""
+    verdict = _suite_of_one_case(stub_gateway, make_run, write_task, _AGENT_FAILED_TERMINAL)
+
+    assert verdict.outcome == scoring.SUITE_OUTCOME_RED
+    assert verdict.not_evaluated == []
+    assert not any("infrastructure" in r for r in verdict.reasons), verdict.reasons
+
+
 @pytest.mark.parametrize(
     ("state", "reason"),
     [
@@ -2953,6 +3032,28 @@ def test_each_reason_class_is_named(state: str, reason: str, infrastructure: boo
     assert fold.reason_token == inject.parse_reason(reason)
 
 
+@pytest.mark.parametrize(
+    ("reason", "infrastructure"),
+    [
+        # The bridge's terminal for a model provider's 500 once Hermes's
+        # retries ran out (#9785): the provider broke, so the rep is not graded.
+        ("reason: hermes-provider-error - HTTP 200, turn failed; session: a2a-ctx-1; "
+         "error: HTTP 500: Internal error encountered.", True),
+        ("reason: hermes-provider-error - HTTP 502; session: a2a-ctx-1; body tail: overloaded", True),
+        # A turn the agent itself failed stays the persona's, graded.
+        ("reason: hermes-api-failed - HTTP 200, turn failed; session: a2a-ctx-1; error: tool error", False),
+        ("reason: hermes-api-failed - HTTP 500; session: a2a-ctx-1; body tail: boom", False),
+    ],
+)
+def test_a_provider_server_error_is_infrastructure_and_an_agent_failure_is_graded(
+    reason: str, infrastructure: bool
+) -> None:
+    fold = inject.Fold("task-1")
+    fold.apply(entry(1, inject.ENTRY_TERMINAL, taskId="task-1", state="failed",
+                     source=inject.TERMINAL_SOURCE_EXECUTOR, reason=reason))
+    assert bool(fold.infrastructure_terminal) is infrastructure
+
+
 def test_the_infrastructure_reasons_are_the_executors_own() -> None:
     """The set is the bridge's and the worker adapter's own reasons, named
     against their definitions; the persona's are not in it."""
@@ -2965,6 +3066,7 @@ def test_the_infrastructure_reasons_are_the_executors_own() -> None:
         "worker-evicted",
         "bus-subscribe-failed",
         "hermes-rate-limited",
+        "hermes-provider-error",
         "hermes-api-unreachable",
         "hermes-api-refused",
         "session-busy",

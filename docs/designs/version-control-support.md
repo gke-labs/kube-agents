@@ -993,7 +993,7 @@ it; `ROLE_VCS_VERBS` refuses it to the `mcp` role.
 | `proposal-create`                    | `{repository, source, target, title, body?, draft?}`                 | `{proposal, forge, repo, claim?}`                                                        |
 | `proposal-claim`                     | `{claim, url}`                                                       | `{url, number, title, state, draft}`                                                     |
 | `proposal-practice-label`            | `{repository, number}`                                               | `{labelled, label, switch, reason, checks}`                                              |
-| `proposal-list`                      | `{repository, state?, limit?, page?, labels?, source?, target?}`     | `{proposals, count, truncated}`                                                          |
+| `proposal-list`                      | `{repository, state?, limit?, page?, labels?, source?, target?}`     | `{proposals, count, truncated, listCap?}`                                                |
 | `issue-list`                         | `{repository, state?, limit?, labels?, excludeLabels?, query?}`      | `{issues, count, truncated}`                                                             |
 | `proposal-view` / `issue-view`       | `{repository, number, comments?, diff?, limit?}`                     | `{proposal\|issue, comments?, commentCount?, commentsTruncated?, diff?}`                 |
 | `proposal-comment` / `issue-comment` | `{repository, number, body}`                                         | `{comment}`                                                                              |
@@ -1003,6 +1003,7 @@ it; `ROLE_VCS_VERBS` refuses it to the `mcp` role.
 | `proposal-commits`                   | `{repository, number, limit?, page?}`                                | `{commits, count, truncated}`                                                            |
 | `proposal-reviews`                   | `{repository, number, limit?}`                                       | `{reviews, count, truncated}` (library callers only)                                     |
 | `proposal-closer`                    | `{repository, number}`                                               | `{actor, bot}` (library callers only)                                                    |
+| `proposal-listing`                   | `{repository?, maxAge?}`                                             | `{interval, repositories}` (library callers only)                                        |
 | `proposal-acknowledge`               | `{repository, number, comment: {id, kind}}`                          | `{acknowledged}`                                                                         |
 | `label-ensure`                       | `{repository, name, color?, description?}`                           | `{label}`                                                                                |
 | `identity`                           | `{repository, login?, bot?}`                                         | `{identity: {login, subject, canWrite}}`                                                 |
@@ -1039,11 +1040,11 @@ thing, and the contract test holds them together. The issue verbs come as one
 group in the same way, all or none.
 
 The rows down to `issue-create` except `snapshot`, `proposal-claim` and `proposal-practice-label`, and the two branch rows, are the
-version-control skill's. `snapshot`, `branch-protection`, `proposal-claim`, `revision-contains`, `proposal-practice-label`, `proposal-classify-risk`, `proposal-risk-label`, `proposal-reviews`, `proposal-closer` and `batch-list` are the library verbs (`LIBRARY_VERBS` in
+version-control skill's. `snapshot`, `branch-protection`, `proposal-claim`, `revision-contains`, `proposal-practice-label`, `proposal-classify-risk`, `proposal-risk-label`, `proposal-reviews`, `proposal-closer`, `proposal-listing` and `batch-list` are the library verbs (`LIBRARY_VERBS` in
 `providers/base.py`), which `capabilities` leaves out of `verbs`. `snapshot` is served to library callers
 (`vcs_client.snapshot`), which `inspect-repository` is. `proposal-claim` is served to the `pr_opened` plugin,
 which presents the token from a proposal record line. `revision-contains` is for the
-post-merge check, which asks whether a reconciler's applied commit contains a fix's merge commit. `proposal-reviews`, every submitted review with its state, is for the post-merge check too: a change request makes a merged fix not clean. `proposal-closer` returns who closed an unmerged proposal for the Decision Memory sweep's closer authority check. `proposal-practice-label` is served to fleet-audit's
+post-merge check, which asks whether a reconciler's applied commit contains a fix's merge commit. `proposal-reviews`, every submitted review with its state, is for the post-merge check too: a change request makes a merged fix not clean. `proposal-closer` returns who closed an unmerged proposal for the Decision Memory sweep's closer authority check. `proposal-listing` answers the install's open proposals from the listing the broker keeps and calls no forge ([Repository scale, section 6.4](repository-scale.md#64-jobs-that-ask-the-same-question-share-one-answer)): each repository with the time it was read, or `unknown` with no rows and a `reason` in five cases: no refresh has been tried on it since the broker started (`never_listed`), it has no listing because the refreshes tried so far failed (`read_failed`, with their count in `failures`), it was read longer ago than `maxAge` seconds (`too_old`), the forge refused it as missing or not readable (`not_found`), or it holds more open pull requests than a refresh reads to their end (`too_many_open`, with the `limit` a refresh reads). `never_listed`, `read_failed` and `too_many_open` carry a `detail` sentence. A repository that grew past that limit after it was listed keeps answering its last listing while `maxAge` allows, with `reason: too_many_open`, `limit` and a `detail` beside the rows, because no refresh replaces them. Without `repository` it answers every repository the broker keeps a listing for, which is the managed list less the project repositories; a `repository` that is managed and also a project repository is refused with 403 `REPOSITORY_NOT_MANAGED`, as one the install does not manage is. It refuses with 503 `PROPOSAL_LISTING_UNAVAILABLE` on a broker that keeps no listing, as on an install that has not turned the listing on (`CREDENTIAL_PROXY_VCS_PROPOSAL_LISTING=on`, which the message names), with 503 `MANAGED_REPOSITORIES_UNAVAILABLE` while the managed list cannot be read, and with 400 for a `maxAge` that is not a number of seconds from 0 to 604800 (seven days). `proposal-practice-label` is served to fleet-audit's
 `audit_report.py` after it opens a disruption-budget fix: the broker judges the proposal from its own reads
 and adds or removes the reserved `kube-agents:would-auto-merge` or `kube-agents:auto-merge` label
 ([automation rules](../site/src/content/docs/reference/automation-rules.md) says when), and every other
@@ -1057,7 +1058,9 @@ requires. `issue-list`'s `query?` is free text each forge composes into
 its own search grammar (plain words only for the profile role, above), and its `excludeLabels?` is what a sweep that must skip
 its own claim marker asks with. `proposal-list` filters on the branches instead
 — `source?` and `target?` — because "is there already a proposal for this
-branch" is the question every write flow opens with. A comment carries `id` and
+branch" is the question every write flow opens with. Gitea's answer also carries
+`listCap`, the most rows one listing reads, when its walk stopped at its page cap
+and so cannot reach the listing's end. A comment carries `id` and
 `kind` (`issue`, `review_comment`, `review`) because a proposal's discussion
 spans three places on GitHub and the kind decides whether it can be
 acknowledged; `capabilities` answers `acknowledge` for whether the forge

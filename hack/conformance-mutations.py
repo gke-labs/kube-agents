@@ -414,6 +414,43 @@ MUTATIONS: list[Mutation] = [
         "without letter case -- so `Main` passes for a pin of `main`",
     ),
     Mutation(
+        "A3-findings-queue-write-for-a-canary-stream",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if stream.endswith(UNATTENDED_WRITE_CANARY_SUFFIX):\n",
+         "    if False:\n"),
+        "test_A3_the_suffix_rule_refuses_a_findings_queue_write_for_a_canary_stream",
+        "leave a canary to the table of streams, which is to have no canary row, "
+        "so the broker has no rule of its own on the stream's name",
+    ),
+    Mutation(
+        "A3-findings-queue-write-stream-not-held",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        or (bound and bound != stream)\n    ):\n",
+         "    ):\n"),
+        "test_A3_the_suffix_rule_refuses_a_findings_queue_write_for_a_canary_stream",
+        "read the stream from the trigger's name alone, since the verifier holds "
+        "a stream equal to it -- so a trigger that names two streams passes on one",
+    ),
+    Mutation(
+        "A3-findings-queue-write-unreadable-stream",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        or not re.fullmatch(_REPORT_AUDIT_ID, stream)\n",
+         "        or not stream\n"),
+        "test_A3_the_suffix_rule_refuses_a_findings_queue_write_for_a_canary_stream",
+        "pass each stream that is not empty to the suffix check, "
+        "trusting the verifier to have held the name to a label",
+    ),
+    Mutation(
+        "A3-findings-queue-write-long-stream",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        or not re.fullmatch(_REPORT_AUDIT_ID, stream)\n"
+         "        or len(stream) > UNATTENDED_WRITE_SCHEDULE_NAME_MAX\n",
+         "        or not re.fullmatch(_REPORT_AUDIT_ID, stream)\n"),
+        "test_A3_the_suffix_rule_refuses_a_findings_queue_write_for_a_canary_stream",
+        "drop the length of a label from the stream, since the "
+        "characters are held already",
+    ),
+    Mutation(
         "A3-profile-write-without-permit",
         "agents/platform/scripts/credential_proxy.py",
         ("    if verb in PROFILE_PERMIT_GATED_VCS_VERBS and VCS_PROPOSAL_CREATE_PERMIT not in",
@@ -569,6 +606,42 @@ MUTATIONS: list[Mutation] = [
         "branch, though a merge writes the target",
     ),
     Mutation(
+        "A3-unattended-branch-of-another-stream",
+        "agents/platform/scripts/vcs_broker.py",
+        ("    stream_prefix = f\"{SCHEDULE_BRANCH_NAMESPACE}/{stream}/\"\n",
+         "    stream_prefix = f\"{SCHEDULE_BRANCH_NAMESPACE}/\"\n"),
+        "test_A3_the_branch_rule_admits_an_unattended_write_only_under_its_own_streams_prefix",
+        "match the schedule namespace alone, since the permit gate is to "
+        "hold the trigger to a listed schedule",
+    ),
+    Mutation(
+        "A3-unattended-branch-of-a-longer-stream-name",
+        "agents/platform/scripts/vcs_broker.py",
+        ("    stream_prefix = f\"{SCHEDULE_BRANCH_NAMESPACE}/{stream}/\"\n",
+         "    stream_prefix = f\"{SCHEDULE_BRANCH_NAMESPACE}/{stream}\"\n"),
+        "test_A3_the_branch_rule_admits_an_unattended_write_only_under_its_own_streams_prefix",
+        "match the stream as the start of the name, so the branches of "
+        "drift-audit are the drift schedule's too",
+    ),
+    Mutation(
+        "A3-unattended-branch-with-two-dots",
+        "agents/platform/scripts/vcs_broker.py",
+        ("    if ref != ref.strip() or \"..\" in ref:\n",
+         "    if ref != ref.strip():\n"),
+        "test_A3_the_branch_rule_admits_an_unattended_write_only_under_its_own_streams_prefix",
+        "leave a name with .. to git, which refuses the refspec today, though "
+        "the prefix then matches a name that reads as another stream's",
+    ),
+    Mutation(
+        "A3-unattended-branch-of-a-stream-that-is-no-name",
+        "agents/platform/scripts/vcs_broker.py",
+        ("    if SCHEDULE_STREAM_NAME_RE.fullmatch(stream) is None:\n",
+         "    if not stream:\n"),
+        "test_A3_the_branch_rule_admits_an_unattended_write_only_under_its_own_streams_prefix",
+        "trust the verifier to have held the stream to a label, so a stream "
+        "with a slash takes a prefix two parts deep",
+    ),
+    Mutation(
         "A3-profile-create-claim-token",
         "agents/platform/scripts/credential_proxy.py",
         ("    return verb == PROPOSAL_CREATE_VERB and role != CALLER_ROLE_PROFILE\n",
@@ -675,6 +748,24 @@ MUTATIONS: list[Mutation] = [
         "the name each was asked under, so an entry for another repository is handed to a caller",
     ),
     Mutation(
+        "A3-proposal-listing-skips-the-managed-list-when-named",
+        "agents/platform/scripts/credential_proxy.py",
+        ('                every_managed = verb == vcs_broker.PROPOSAL_LISTING_VERB and not payload.get(vcs_broker.PROPOSAL_LISTING_REPOSITORY_FIELD)\n',
+         '                every_managed = verb == vcs_broker.PROPOSAL_LISTING_VERB\n'),
+        "test_A3_the_proposal_listing_refuses_a_named_repository_that_is_not_declared",
+        "treat the kept listing as memory the broker may always answer from, named "
+        "repository or not, so rows kept for a repository no longer declared are served",
+    ),
+    Mutation(
+        "A3-proposal-listing-answers-every-kept-repository",
+        "agents/platform/scripts/proposal_listing.py",
+        ('        tick = self._monotonic()\n        answers = []\n        with self._lock:\n            for key in managed:\n',
+         '        tick = self._monotonic()\n        answers = []\n        with self._lock:\n            for key in sorted(self._entries):\n'),
+        "test_A3_the_proposal_listing_with_no_repository_answers_only_declared_repositories",
+        "answer every repository the broker keeps a listing for, not the managed "
+        "list read now, so a repository taken off the list is still served until its next refresh",
+    ),
+    Mutation(
         "A3-profile-write-needs-no-permit-gate",
         "agents/platform/scripts/credential_proxy.py",
         ('    if ungated:\n        raise ValueError(\n',
@@ -715,8 +806,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-profile-capabilities-skips-the-managed-list",
         "agents/platform/scripts/credential_proxy.py",
-        ('                resolves = vcs_verb_asks_managed_list(role, verb) and outside is None and not batch\n',
-         '                resolves = verb not in vcs_broker.UNGATED_VERBS and outside is None and not batch\n'),
+        ('                resolves = vcs_verb_asks_managed_list(role, verb) and outside is None and not batch and not every_managed\n',
+         '                resolves = verb not in vcs_broker.UNGATED_VERBS and outside is None and not batch and not every_managed\n'),
         "test_A3_a_profile_callers_capabilities_is_held_to_the_managed_list",
         "decide the resolve from the ungated set alone again, as the dispatch "
         "did before, since capabilities spends no credential -- with the verb "
@@ -762,7 +853,7 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-unattended-permit-for-an-unknown-forge-kind",
         "agents/platform/scripts/credential_proxy.py",
-        ("    if type(forge) not in providers.AVAILABLE:\n", "    if False:\n"),
+        ("    if not any(type(forge) is cls for cls in providers.AVAILABLE):\n", "    if False:\n"),
         "test_A3_the_forge_rule_refuses_the_unattended_write_permit_for_a_forge_kind_it_does_not_know",
         "leave the kind of the forge to the label question alone. A stub for a "
         "host with no credential has the base class's answer to it, and passes",
@@ -770,11 +861,21 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-unattended-permit-for-a-subclass-of-a-known-forge",
         "agents/platform/scripts/credential_proxy.py",
-        ("    if type(forge) not in providers.AVAILABLE:\n", "    if not isinstance(forge, providers.AVAILABLE):\n"),
+        ("    if not any(type(forge) is cls for cls in providers.AVAILABLE):\n",
+         "    if not isinstance(forge, providers.AVAILABLE):\n"),
         "test_A3_the_forge_rule_refuses_the_unattended_write_permit_for_a_forge_kind_it_does_not_know",
         "test the forge with isinstance, the usual form of a class test. A "
         "subclass of an adapter then counts as the adapter, with its own answer "
         "to the label question",
+    ),
+    Mutation(
+        "A3-unattended-permit-forge-class-compared-with-in",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if not any(type(forge) is cls for cls in providers.AVAILABLE):\n",
+         "    if type(forge) not in providers.AVAILABLE:\n"),
+        "test_A3_the_forge_rule_refuses_the_unattended_write_permit_for_a_forge_kind_it_does_not_know",
+        "compare the class of the forge with `in`, the short form of a "
+        "membership test, where the rule compares by identity",
     ),
     Mutation(
         "A3-unattended-permit-codeowners-names-the-login",
@@ -3395,14 +3496,36 @@ MUTATIONS: list[Mutation] = [
         "agents/platform/scripts/findings_key.py",
         ('    if not key:\n        return ""\n', ''),
         "test_A3_no_findings_key_derives_from_an_empty_key",
-        "derive a findings key from an empty session-KV key: a fixed value anyone can compute",
+        "derive a findings key from an empty session-KV key: a fixed value anyone can compute. "
+        "NOISY by construction against the listener-start row, which holds that an empty key "
+        "gives the listener no environment",
     ),
     Mutation(
         "A3-findings-key-is-the-session-kv-key",
         "agents/platform/scripts/findings_key.py",
         ('return hmac.new(key.encode(TEXT_ENCODING), LABEL, hashlib.sha256).hexdigest()', 'return key'),
         "test_A3_no_findings_key_derives_from_an_empty_key",
-        "make the findings key the session-KV key itself, which every route takes",
+        "make the findings key the session-KV key itself, which every route takes. "
+        "NOISY by construction against the listener-start row, which holds that the findings key "
+        "in the listener's environment is not the session-KV key",
+    ),
+    Mutation(
+        "A3-findings-listener-forwards-a-delete",
+        "agents/platform/scripts/findings_listener.py",
+        ('    Route("PUT", ("publication", None), body=True),\n)',
+         '    Route("PUT", ("publication", None), body=True),\n    Route("DELETE", (None,)),\n)'),
+        "test_A3_the_findings_listener_forwards_the_findings_routes_alone",
+        "add a delete of one finding to the listener's allowlist, a route Session KV does not "
+        "declare -- the allowlist is then wider than the findings routes",
+    ),
+    Mutation(
+        "A3-findings-listener-forwards-the-callers-path",
+        "agents/platform/scripts/findings_listener.py",
+        ('            return route, FINDINGS_PREFIX + "".join("/" + segment for segment in segments)\n',
+         '            return route, raw_path.decode("ascii").split("?", 1)[0]\n'),
+        "test_A3_the_findings_listener_forwards_the_findings_routes_alone",
+        "forward the path as the caller wrote it, since its segments passed the check -- the path "
+        "that goes to Session KV is then the caller's text and not one built from the findings prefix",
     ),
     Mutation(
         "A3-impersonation-flags",
@@ -7262,6 +7385,48 @@ Mutation(
         "transcript",
     ),
     Mutation(
+        "A3-console-alerts-before-the-token-check",
+        "a2a/gateway/console_read.go",
+        ("\tsubject, err := identity.Verify(ctx, ask.Token)\n",
+         "\tif op == lib.ConsoleReadAlerts {\n\t\treturn consoleReports(ctx, r, TaskRequester{}, op, ask.Limit)\n\t}\n\tsubject, err := identity.Verify(ctx, ask.Token)\n"),
+        "test_A3_the_report_reads_take_the_routes_token_check",
+        "answer #alerts before checking the login, since every admitted person "
+        "reads it anyway -- anyone on the bus then reads every event run's report",
+    ),
+    Mutation(
+        "A3-console-reports-any-user-schedule",
+        "a2a/gateway/console_reports.go",
+        ("\t\tif *r.Creator == person {\n\t\t\treturn true", "\t\tif true {\n\t\t\treturn true"),
+        "test_A3_a_user_schedules_report_reaches_only_its_creator_or_an_explicit_tier",
+        "show a user schedule's reports to everyone admitted, since the console "
+        "checked the login -- every person then reads every private schedule's output",
+    ),
+    Mutation(
+        "A3-console-reports-default-tier-matches",
+        "a2a/gateway/console_reports.go",
+        (' && r.Tier != string(capability.TierRead)', ''),
+        "test_A3_a_user_schedules_report_reaches_only_its_creator_or_an_explicit_tier",
+        "match a record at the default tier like any other, since the reader "
+        "was listed explicitly -- a person pinned at read then reads every "
+        "unlisted creator's reports",
+    ),
+    Mutation(
+        "A3-console-reports-old-records-shown",
+        "a2a/gateway/console_reports.go",
+        ("\tdefault:\n\t\treturn false", "\tdefault:\n\t\treturn true"),
+        "test_A3_a_user_schedules_report_reaches_only_its_creator_or_an_explicit_tier",
+        "show records from before the origin field, since most were built-in "
+        "-- an older user schedule's reports then reach everyone",
+    ),
+    Mutation(
+        "A3-console-reports-name-the-creator",
+        "a2a/gateway/console_reports.go",
+        ("\t\tText: text, Truncated: cut,\n", "\t\tText: text + \" (\" + r.Tier + \")\", Truncated: cut,\n"),
+        "test_A3_a_report_page_never_names_a_creator_or_a_tier",
+        "say who made a report, since it helps the reader -- the creator's "
+        "pseudonym and tier then leave the gateway",
+    ),
+    Mutation(
         "A3-console-owner-claimed-behind-a-parked-turn",
         "a2a/gateway/gateway.go",
         (" && (msg.capRetry != 0 || !g.parkedAtCap(rec.Key)) {", " {"),
@@ -7370,6 +7535,103 @@ Mutation(
         "test_C1_the_report_store_listener_reads_only_reserved_env",
         "let an install point the JWKS fetch at a proxy -- a CR then points it at "
         "a server of its own, hands it the pod's token, and signs broker tokens",
+    ),
+    Mutation(
+        "C1-findings-listener-switch-unreserved",
+        "k8s-operator/internal/controller/findings_listener.go",
+        ("var findingsListenerEnvNames = []string{\n\tfindingsListenerEnabledEnv,\n",
+         "var findingsListenerEnvNames = []string{\n"),
+        "test_C1_the_findings_listener_is_off_and_its_names_are_reserved",
+        "leave the switch off the reserved list since the operator does not render it -- "
+        "spec.deployment.env can then start the listener",
+    ),
+    Mutation(
+        "C1-findings-listener-names-not-merged-as-reserved",
+        "k8s-operator/internal/controller/platformagent_manifests.go",
+        ("\tfor _, name := range findingsListenerEnvNames {\n\t\treserved[name] = struct{}{}\n\t}\n", ""),
+        "test_C1_the_findings_listener_is_off_and_its_names_are_reserved",
+        "drop the loop that reserves the listener's names, since the operator sets none of them -- "
+        "each of them then passes from spec.deployment.env to agent-api-auth",
+    ),
+    Mutation(
+        "C1-findings-listener-starts-without-its-switch",
+        "deploy/shared/start-services.sh",
+        ('  [[ "${FINDINGS_LISTENER_ENABLED:-}" == "1" ]] || return 0\n\n  if [ -z "${FINDINGS_LISTENER_ALLOWED_SUBJECT:-}" ]',
+         '  if [ -z "${FINDINGS_LISTENER_ALLOWED_SUBJECT:-}" ]'),
+        "test_C1_the_findings_listener_is_off_and_its_names_are_reserved",
+        "start the listener on each install and let its caller check refuse -- the listener then "
+        "runs where the operator did not turn it on",
+    ),
+    Mutation(
+        "C1-findings-listener-switch-rendered",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("            - name: AUDIT_REPORT_STORE_ENABLED\n              value: \"1\"\n",
+         "            - name: AUDIT_REPORT_STORE_ENABLED\n              value: \"1\"\n"
+         "            - name: FINDINGS_LISTENER_ENABLED\n              value: \"1\"\n"),
+        "test_C1_the_findings_listener_is_off_and_its_names_are_reserved",
+        "render the listener's switch beside the store's, so that the listener is ready for its first caller -- "
+        "the listener then runs on each install",
+    ),
+    Mutation(
+        "C1-findings-listener-reads-the-session-kv-key",
+        "agents/platform/scripts/findings_listener.py",
+        ('findings_api_key = os.environ.get(LISTENER_KEY_ENV, "").strip()',
+         'findings_api_key = (os.environ.get(LISTENER_KEY_ENV, "") or os.environ.get("SESSION_KV_API_KEY", "")).strip()'),
+        "test_C1_the_findings_listener_reads_only_reserved_env",
+        "fall back to the Session KV key when the listener has no findings key -- the listener "
+        "then forwards with the key that every route of Session KV takes",
+    ),
+    Mutation(
+        "C1-findings-listener-pod-prefix-unreserved",
+        "k8s-operator/internal/controller/findings_listener.go",
+        ("\tfindingsListenerAllowedSubjectEnv,\n\tfindingsListenerAllowedPodPrefixEnv,\n",
+         "\tfindingsListenerAllowedSubjectEnv,\n"),
+        "test_C1_the_findings_listener_reads_only_reserved_env",
+        "leave the pod-prefix name off the reserved list since nothing renders it -- "
+        "spec.deployment.env can then name the pod-name prefix the listener accepts",
+    ),
+    Mutation(
+        "C1-findings-listener-session-kv-address-from-env",
+        "agents/platform/scripts/findings_listener.py",
+        ('SESSION_KV_URL = "http://127.0.0.1:8699"\n',
+         'SESSION_KV_URL = os.environ.get("SESSION_KV_URL", "http://127.0.0.1:8699")\n'),
+        "test_C1_the_findings_listener_reads_only_reserved_env",
+        "let an install move Session KV -- a CR then points the listener at a server of its "
+        "own, and each forward sends that server the findings key",
+    ),
+    Mutation(
+        "C1-findings-listener-started-directly",
+        "deploy/shared/start-services.sh",
+        ('"${PROXY_PYTHON}" "${FINDINGS_KEY_SCRIPT}" "${PROXY_PYTHON}" "${FINDINGS_LISTENER_SCRIPT}" || status=$?',
+         '"${PROXY_PYTHON}" "${FINDINGS_LISTENER_SCRIPT}" || status=$?'),
+        "test_C1_the_findings_listener_starts_without_the_session_kv_key",
+        "start the listener's script directly, one program less -- its process then has the "
+        "container's environment, the Session KV key included",
+    ),
+    Mutation(
+        "C1-findings-listener-environment-keeps-the-session-kv-key",
+        "agents/platform/scripts/findings_key.py",
+        ("child = {name: value for name, value in environ.items() if name != SESSION_KV_AUTH_ENV}",
+         "child = dict(environ)"),
+        "test_C1_the_findings_listener_starts_without_the_session_kv_key",
+        "copy the whole environment for the listener and add the findings key -- the listener's "
+        "process then holds the Session KV key as well",
+    ),
+    Mutation(
+        "C1-findings-listener-environment-for-an-empty-key",
+        "agents/platform/scripts/findings_key.py",
+        ("    if not findings_api_key:\n        return None\n    child =", "    child ="),
+        "test_C1_the_findings_listener_starts_without_the_session_kv_key",
+        "give the listener an environment when there is no findings key and let it refuse each "
+        "request itself -- the start then runs a listener for an empty Session KV key",
+    ),
+    Mutation(
+        "C1-findings-listener-start-passes-its-own-environment",
+        "agents/platform/scripts/findings_key.py",
+        ("os.execvpe(command[0], command, child)", "os.execvpe(command[0], command, dict(os.environ))"),
+        "test_C1_the_findings_listener_starts_without_the_session_kv_key",
+        "run the command in the key program's own environment -- the listener's process then "
+        "holds the Session KV key and no findings key",
     ),
     Mutation(
         "C1-session-pod-gets-a-second-token",
@@ -8551,10 +8813,13 @@ Mutation(
     Mutation(
         "harness-fixture-emptied",
         "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
-        ("\nkind: StatefulSet\n", "\nkind: StatefulSetXX\n"),
+        # Anchored on the shell's own labels, so it corrupts the shell
+        # StatefulSet whatever order the fixture renders its StatefulSets in.
+        ("\nkind: StatefulSet\nmetadata:\n  labels:\n    app: platformagent-shell\n",
+         "\nkind: StatefulSetXX\nmetadata:\n  labels:\n    app: platformagent-shell\n"),
         "test_the_golden_fixtures_render_more_than_a_stub",
-        "corrupt a fixture's object kinds, which would turn every assertion "
-        "that iterates it vacuously green",
+        "corrupt the shell StatefulSet's kind in a fixture, which would turn every "
+        "assertion that iterates it vacuously green",
     ),
     Mutation(
         "A3-kcc-kubectl-group-as-substring",

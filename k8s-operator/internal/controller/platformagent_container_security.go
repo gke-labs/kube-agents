@@ -12,8 +12,9 @@ import (
 // User container securityContext and inference key volume sources.
 //
 // The webhook refuses a CR init container or sidecar whose securityContext
-// asks for privilege, and a CR volume whose source is one of the Secrets the
-// operator writes the inference gateway's caller keys into. The render applies
+// asks for privilege, and a CR volume whose source has the name of a Secret
+// that the operator writes the inference gateway's caller keys into
+// (agentv1alpha1.IsInferenceKeySecretName). The render applies
 // the same rules: it leaves such a container, or such a volume and every mount
 // naming it, out of the Pod template, and ContainersDropped or VolumesDropped
 // names the entry, as for a hostPath volume. One rule each, read by both.
@@ -75,17 +76,18 @@ type InferenceKeySource struct {
 	Secret string
 }
 
-// InferenceKeySources lists vol's Secret sources that name one of the
-// inference key Secrets of the PlatformAgent named agentName. The webhook
-// refuses each; the render leaves out a volume with any.
-func InferenceKeySources(agentName string, vol corev1.Volume) []InferenceKeySource {
+// InferenceKeySources lists vol's Secret sources that have the name of an
+// inference key Secret, by the form of the name and for a PlatformAgent of
+// any name (agentv1alpha1.IsInferenceKeySecretName). The webhook refuses
+// each; the render leaves out a volume with any.
+func InferenceKeySources(vol corev1.Volume) []InferenceKeySource {
 	var sources []InferenceKeySource
-	if vol.Secret != nil && agentv1alpha1.IsInferenceKeySecretName(agentName, vol.Secret.SecretName) {
+	if vol.Secret != nil && agentv1alpha1.IsInferenceKeySecretName(vol.Secret.SecretName) {
 		sources = append(sources, InferenceKeySource{Source: -1, Secret: vol.Secret.SecretName})
 	}
 	if vol.Projected != nil {
 		for i, src := range vol.Projected.Sources {
-			if src.Secret != nil && agentv1alpha1.IsInferenceKeySecretName(agentName, src.Secret.Name) {
+			if src.Secret != nil && agentv1alpha1.IsInferenceKeySecretName(src.Secret.Name) {
 				sources = append(sources, InferenceKeySource{Source: i, Secret: src.Secret.Name})
 			}
 		}
@@ -96,7 +98,7 @@ func InferenceKeySources(agentName string, vol corev1.Volume) []InferenceKeySour
 // inferenceKeyVolumeDropped reports whether the render leaves out this CR
 // volume for an inference key source.
 func inferenceKeyVolumeDropped(agent *agentv1alpha1.PlatformAgent, vol corev1.Volume) bool {
-	return len(InferenceKeySources(agent.Name, vol)) > 0
+	return len(InferenceKeySources(vol)) > 0
 }
 
 // inferenceKeyVolumeNames is the set of names of the CR volumes, on either
@@ -125,7 +127,7 @@ const (
 	// inferenceKeySourceDroppedEntryFormat names one volume: field, index,
 	// name, and the Secrets it named.
 	inferenceKeySourceDroppedEntryFormat   = "%s[%d] %q (Secret %s)"
-	inferenceKeySourceDroppedMessageFormat = "Volumes whose source is a Secret the operator writes inference gateway caller keys into " +
+	inferenceKeySourceDroppedMessageFormat = "Volumes whose source is a Secret with the name of one that the operator writes inference gateway caller keys into " +
 		"are left out of the Pod template it renders, along with every volumeMount naming them: %s. " +
 		"The operator gives each caller its own class's key. Remove the entries to clear this condition."
 
@@ -157,7 +159,7 @@ func inferenceKeySourceDroppedEntries(agent *agentv1alpha1.PlatformAgent) []stri
 		{hostPathSidecarVolumesField, agent.Spec.Deployment.SidecarVolumes},
 	} {
 		for i, v := range list.volumes {
-			sources := InferenceKeySources(agent.Name, v)
+			sources := InferenceKeySources(v)
 			if len(sources) == 0 {
 				continue
 			}
