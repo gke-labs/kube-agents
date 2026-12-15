@@ -37,15 +37,16 @@ const (
 	migratedFromLabel      = "kubeagents.x-k8s.io/migrated-from"
 	migratedJobIDAnno      = "kubeagents.x-k8s.io/migrated-job-id"
 	provenanceImportSA     = "kube-agents-cron-migrate"
-	provenanceCreateRefuse = "may create an AgentSchedule carrying kubeagents.x-k8s.io/migrated-from"
+	provenanceCreateRefuse = "only the operator may create an AgentSchedule carrying kubeagents.x-k8s.io/migrated-from"
 	provenanceUpdateRefuse = "are fixed when it is created"
 )
 
 // TestTheProvenancePolicyKeepsAMigratedSchedulesMarksFixed runs the shipped
 // provenance policy in a real API server (#5624). The marks that name the
 // Hermes cron job a schedule came from may be set on create only by the
-// operator, or by the import Job's ServiceAccount for a schedule that names no
-// creator (a migrated schedule runs at its profile's unattended tier); no update, the operator's included, may add, remove or
+// operator: a creatorless schedule carrying them runs at its profile's
+// unattended tier, and a ServiceAccount named like the import's is trusted for
+// nothing; no update, the operator's included, may add, remove or
 // change them. A schedule without the marks is untouched.
 func TestTheProvenancePolicyKeepsAMigratedSchedulesMarksFixed(t *testing.T) {
 	cfg, scheme := startEnvtestConfig(t)
@@ -145,23 +146,21 @@ func TestTheProvenancePolicyKeepsAMigratedSchedulesMarksFixed(t *testing.T) {
 	refused(writer.Create(ctx, schedule("w-anno", nil, jobAnno, true)), provenanceCreateRefuse, "another writer's create with the annotation")
 	allowed(writer.Create(ctx, schedule("w-plain", nil, nil, false)), "another writer's create with no marks")
 
-	// The import Job: only a schedule with no creator, running or not, and
-	// only in its own namespace.
+	// A ServiceAccount named like the import's, in this namespace or another,
+	// is just another writer: anyone who can run a pod under that name would
+	// be it.
 	l, a := both()
-	allowed(importJob.Create(ctx, schedule("j-ok", l, a, false)), "the import Job's running, creatorless create")
+	refused(importJob.Create(ctx, schedule("j-named", l, a, false)), provenanceCreateRefuse, "a ServiceAccount named like the import's")
 	l, a = both()
-	allowed(importJob.Create(ctx, schedule("j-paused", l, a, true)), "the import Job's suspended, creatorless create")
-	for _, k := range []string{agentv1alpha1.AgentScheduleCreatedByBackendAnnotation, agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation, agentv1alpha1.AgentScheduleCreatedUnderPolicyAnnotation} {
-		l, a = both()
-		a[k] = "x"
-		refused(importJob.Create(ctx, schedule("j-creator-"+k[strings.LastIndex(k, "-")+1:], l, a, true)), provenanceCreateRefuse, "the import Job's create naming a creator ("+k+")")
-	}
+	refused(importJob.Create(ctx, schedule("j-named-paused", l, a, true)), provenanceCreateRefuse, "a ServiceAccount named like the import's, suspended and creatorless")
 	l, a = both()
-	refused(otherImportJob.Create(ctx, schedule("j-other-ns", l, a, true)), provenanceCreateRefuse, "another namespace's import Job")
+	refused(otherImportJob.Create(ctx, schedule("j-other-ns", l, a, true)), provenanceCreateRefuse, "another namespace's ServiceAccount named like the import's")
 
 	// The operator may create with the marks.
 	l, a = both()
 	allowed(operator.Create(ctx, schedule("o-ok", l, a, false)), "the operator's create with the marks")
+	l, a = both()
+	allowed(operator.Create(ctx, schedule("j-ok", l, a, false)), "the operator's second create with the marks")
 
 	// Update: nobody, the operator included, adds, removes or changes a mark.
 	get := func(c client.Client, name string) *agentv1alpha1.AgentSchedule {

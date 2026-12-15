@@ -11,17 +11,17 @@
 # annotation `kubeagents.x-k8s.io/migrated-job-id` (with spec.profileRef). Retiring Hermes cron
 # job by job stops a job's Hermes copy once a schedule carries its marks (docs/designs/
 # scheduling-on-profiles.md, section 6). So whoever can write those marks could stop a Hermes job
-# by naming it. Only the writers that make migrated schedules may set them, and nobody may change
-# them afterwards. Decided on #5624 (2026-12-15).
+# by naming it, and a creatorless schedule carrying them runs at its profile's unattended tier
+# (decided on #5624, 2026-12-15). So only the operator may set them, and nobody may change them
+# afterwards.
 #
 # WHAT IT CHECKS, for a CREATE or UPDATE of an AgentSchedule:
 #
-#   1. A create that carries either mark comes from the operator's ServiceAccount, or from the
-#      import Job's ServiceAccount in the schedule's own namespace (`kube-agents-cron-migrate`, a
-#      fixed name the operator creates) for a schedule that names no creator (no
-#      created-by-backend, created-by-subject or created-under-policy annotation): a migrated
-#      schedule runs at its profile's unattended tier, never at a person's, until someone adopts
-#      it (decided on #5624, 2026-12-15).
+#   1. A create that carries either mark comes from the operator's ServiceAccount. The import
+#      reads the agent's volume in a Job with no API access, and the operator itself creates
+#      the schedules from what it read. No other identity is trusted with the marks: a
+#      ServiceAccount is only a name in a namespace, and anyone who can run a pod there under
+#      that name would be it.
 #   2. An update neither adds, removes nor changes either mark, whoever writes it, the operator
 #      included: a schedule's origin is fixed when it is made.
 #
@@ -76,18 +76,10 @@ spec:
       expression: >-
         request.userInfo.username in [
           'system:serviceaccount:kubeagents-system:kubeagents-controller']
-    - name: isImportJob
-      expression: >-
-        request.userInfo.username == 'system:serviceaccount:' + object.metadata.namespace + ':kube-agents-cron-migrate'
-    - name: creatorless
-      expression: >-
-        ['kubeagents.x-k8s.io/created-by-backend', 'kubeagents.x-k8s.io/created-by-subject',
-          'kubeagents.x-k8s.io/created-under-policy'].all(k, !(k in variables.newAnnotations))
   validations:
     - expression: >-
-        request.operation != 'CREATE' || !variables.marked || variables.isOperator ||
-          (variables.isImportJob && variables.creatorless)
-      message: "only the operator, or the Hermes cron import for a schedule that names no creator, may create an AgentSchedule carrying kubeagents.x-k8s.io/migrated-from or migrated-job-id"
+        request.operation != 'CREATE' || !variables.marked || variables.isOperator
+      message: "only the operator may create an AgentSchedule carrying kubeagents.x-k8s.io/migrated-from or migrated-job-id"
       reason: Forbidden
     - expression: >-
         request.operation != 'UPDATE' ||
