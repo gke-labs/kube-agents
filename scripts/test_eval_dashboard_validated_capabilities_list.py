@@ -205,6 +205,16 @@ class FileTest(unittest.TestCase):
         self.lane.build(2, release="0.45.0-rc.1", cases={"b": passes(10)})
         self.assertEqual(vcl.validated_list(vcl.read_lane(self.lane.root), "0.45.0-rc.1")["cases"], ["b"])
 
+    def test_a_release_is_matched_exactly_not_by_prefix(self):
+        # A release candidate shares its prefix with a later candidate and with its own GA.
+        self.lane.build(1, release="1.0.0-rc.1", cases={"a": passes(10)})
+        self.lane.build(2, release="1.0.0-rc.10", cases={"b": passes(10)})
+        self.lane.build(3, release="1.0.0", cases={"c": passes(10)})
+        builds = vcl.read_lane(self.lane.root)
+        self.assertEqual(vcl.validated_list(builds, "1.0.0-rc.1")["cases"], ["a"])
+        self.assertEqual(vcl.validated_list(builds, "1.0.0")["cases"], ["c"])
+        self.assertEqual(vcl.validated_list(builds, "1.0.0", graded_release="1.0.0-rc.1", commit=COMMIT)["cases"], ["a"])
+
     def test_the_file_carries_identifiers_only(self):
         self.lane.build(1, cases={"a": passes(10), "b": fails(10)})
         doc = vcl.validated_list(vcl.read_lane(self.lane.root), RELEASE)
