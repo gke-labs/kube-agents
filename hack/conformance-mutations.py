@@ -414,6 +414,43 @@ MUTATIONS: list[Mutation] = [
         "without letter case -- so `Main` passes for a pin of `main`",
     ),
     Mutation(
+        "A3-findings-queue-write-for-a-canary-stream",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if stream.endswith(UNATTENDED_WRITE_CANARY_SUFFIX):\n",
+         "    if False:\n"),
+        "test_A3_the_suffix_rule_refuses_a_findings_queue_write_for_a_canary_stream",
+        "leave a canary to the table of streams, which is to have no canary row, "
+        "so the broker has no rule of its own on the stream's name",
+    ),
+    Mutation(
+        "A3-findings-queue-write-stream-not-held",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        or (bound and bound != stream)\n    ):\n",
+         "    ):\n"),
+        "test_A3_the_suffix_rule_refuses_a_findings_queue_write_for_a_canary_stream",
+        "read the stream from the trigger's name alone, since the verifier holds "
+        "a stream equal to it -- so a trigger that names two streams passes on one",
+    ),
+    Mutation(
+        "A3-findings-queue-write-unreadable-stream",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        or not re.fullmatch(_REPORT_AUDIT_ID, stream)\n",
+         "        or not stream\n"),
+        "test_A3_the_suffix_rule_refuses_a_findings_queue_write_for_a_canary_stream",
+        "pass each stream that is not empty to the suffix check, "
+        "trusting the verifier to have held the name to a label",
+    ),
+    Mutation(
+        "A3-findings-queue-write-long-stream",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        or not re.fullmatch(_REPORT_AUDIT_ID, stream)\n"
+         "        or len(stream) > UNATTENDED_WRITE_SCHEDULE_NAME_MAX\n",
+         "        or not re.fullmatch(_REPORT_AUDIT_ID, stream)\n"),
+        "test_A3_the_suffix_rule_refuses_a_findings_queue_write_for_a_canary_stream",
+        "drop the length of a label from the stream, since the "
+        "characters are held already",
+    ),
+    Mutation(
         "A3-profile-write-without-permit",
         "agents/platform/scripts/credential_proxy.py",
         ("    if verb in PROFILE_PERMIT_GATED_VCS_VERBS and VCS_PROPOSAL_CREATE_PERMIT not in",
