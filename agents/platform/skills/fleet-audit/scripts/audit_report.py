@@ -23797,7 +23797,7 @@ RECORD_ITEM_PARTS = {
 }
 # The scope-entry lists a second `record --scope` for the same cluster extends.
 RECORD_SCOPE_LISTS = ("checks_run", "checks_not_applicable")
-# The parts whose entries name a cluster, which validation holds to the
+# The parts whose entries name a cluster, which validate_record holds to the
 # record's scope entry.
 RECORD_BOUND_PARTS = ("findings", "declared", "resolved_because")
 # Beside the assembled document: its sha256, which `fill` keeps current and
@@ -23917,6 +23917,16 @@ def validate_record(record: dict, audit_id: str) -> None:
             raise ValidationError(f"skipped[{i}]: {entry['cluster']!r} is already in this record; a cluster is listed once")
         named.add(entry["cluster"])
     if record["clusters"]:
+        # Each finding, declared and resolved entry names a cluster the record
+        # covers: a child's record speaks for its own cluster, never a sibling's.
+        for part in RECORD_BOUND_PARTS:
+            for i, entry in enumerate(record[part]):
+                cluster = entry.get("cluster") if isinstance(entry, dict) else None
+                if cluster not in in_scope:
+                    raise ValidationError(
+                        f"{part}[{i}]: names cluster {str(cluster)[:80]!r}, which has no scope entry in this record; "
+                        "a record's entries are for the cluster it covers"
+                    )
         validate_findings(_with_pending_recommendations(_record_as_document(record)), audit_id)
     elif record["findings"]:
         raise ValidationError("a finding needs its cluster's scope entry first: record it with --scope")
@@ -24187,10 +24197,42 @@ def _read_stdin_item(flag: str) -> object:
         raise ValidationError(f"--{flag}: the item on stdin is not JSON: {exc}") from exc
 
 
+def record_from_manifest(record: dict, manifest: dict, cluster: str, audit_id: str) -> dict:
+    """A copy of `record` with what the collector found on `cluster`, drafted
+    as `draft` drafts it: its scope entry and one finding per candidate, each
+    recommendation left for the parent's `fill`, or the cluster as skipped
+    with the collector's error. The manifest's other entries (a one-cluster
+    collection lists its project's other clusters as not read) are left out,
+    since a child's record covers the one cluster it was delegated."""
+    entries = [e for e in _manifest_clusters(manifest) if str(e.get("name") or "") == cluster]
+    if len(entries) != 1:
+        names = [str(e.get("name") or "")[:80] for e in _manifest_clusters(manifest)][:5]
+        raise ValidationError(
+            f"--from-manifest: the manifest holds {'no' if not entries else len(entries)} entries for {cluster[:80]!r}, "
+            f"not one (it names {names}). Pass the manifest of the collector run that read your cluster, and "
+            "--cluster spelled <project>/<location>/<cluster> as the collector names it."
+        )
+    document = draft_findings({**manifest, "clusters": entries}, audit_id)
+    out = record
+    for part, items in (("clusters", document["scope"]["clusters"]), ("skipped", document["scope"]["skipped"]),
+                        ("findings", document["findings"])):
+        for item in items:
+            size = len(json.dumps(item).encode("utf-8"))
+            if size > RECORD_ITEM_MAX_BYTES:
+                raise ValidationError(
+                    f"--from-manifest: a {part} item is {size} bytes, over the {RECORD_ITEM_MAX_BYTES}-byte cap on one item. "
+                    f"{RECORD_SPLIT_HINT}"
+                )
+            out = add_record_item(out, part, item)
+    return out
+
+
 def handle_record(args: argparse.Namespace) -> None:
     """Add one item to a working findings record, or print it sealed."""
     audit_id = validate_audit_id(args.audit)
     record = load_record_file(args.file, audit_id)
+    if bool(args.from_manifest) != bool(args.cluster):
+        raise ValidationError("--from-manifest and --cluster go together: the manifest, and the cluster you were delegated")
     if args.seal:
         validate_record(record, audit_id)
         if len(_record_clusters(record)) != 1:
@@ -24200,8 +24242,12 @@ def handle_record(args: argparse.Namespace) -> None:
             )
         sys.stdout.write(seal_record(record) + "\n")
         return
-    flag = next(flag for flag in RECORD_ITEM_PARTS if getattr(args, flag))
-    updated = add_record_item(record, RECORD_ITEM_PARTS[flag], _read_stdin_item(flag))
+    if args.from_manifest:
+        manifest = load_manifest(args.from_manifest, audit_id, command="record")
+        updated = record_from_manifest(record, manifest, args.cluster, audit_id)
+    else:
+        flag = next(flag for flag in RECORD_ITEM_PARTS if getattr(args, flag))
+        updated = add_record_item(record, RECORD_ITEM_PARTS[flag], _read_stdin_item(flag))
     validate_record(updated, audit_id)
     target = Path(args.file)
     tmp = target.with_name(target.name + ".tmp")
@@ -29879,6 +29925,13 @@ def build_parser() -> argparse.ArgumentParser:
     record_item.add_argument("--resolved", action="store_true", help="One resolved_because entry.")
     record_item.add_argument("--searched", action="store_true", help="One declared_intent_searched repository, as a JSON string.")
     record_item.add_argument("--seal", action="store_true", help="Print the record as one sealed line, the task's result.")
+    record_item.add_argument(
+        "--from-manifest",
+        metavar="PATH",
+        help="Add what the collector found on --cluster, from the manifest it wrote: the scope entry and one finding "
+        "per candidate, drafted as `draft` does, each recommendation left for the parent's `fill`.",
+    )
+    record_parser.add_argument("--cluster", metavar="PROJECT/LOCATION/CLUSTER", help="With --from-manifest: the cluster you were delegated.")
 
     assemble_parser = subparsers.add_parser(
         "assemble",

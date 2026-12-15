@@ -551,6 +551,159 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(refused.exception.code, 2)
         self.assertIn("not allowed with argument", err.getvalue())
 
+    def test_a_finding_for_another_cluster_is_refused_at_record_time(self):
+        path = self.dir / "rec.json"
+        self.assertEqual(self.record(path, "scope", scope("acme-prod/us-east1/prod-a"))[0], 0)
+        rc, _, err = self.record(path, "finding", finding("acme-prod/us-east1/prod-b"))
+        self.assertEqual(rc, 2)
+        self.assertIn("has no scope entry in this record", err)
+        self.assertEqual(audit_report.load_record_file(str(path), AUDIT)["findings"], [])
+
+    def test_a_hand_sealed_record_with_a_siblings_finding_is_refused_at_assemble(self):
+        # Sealed by hand around `record`'s check: assemble validates it again.
+        body = audit_report.empty_record(AUDIT)
+        body["clusters"].append(scope("acme-prod/us-east1/prod-a"))
+        body["findings"].append(finding("acme-prod/us-east1/prod-b"))
+        saved = self.dir / "forged.txt"
+        saved.write_text(audit_report.seal_record(body), encoding="utf-8")
+        b = self.child_result("acme-prod/us-east1/prod-b")
+        rc, out, err = self.assemble([("acme-prod/us-east1/prod-a", saved), ("acme-prod/us-east1/prod-b", b)])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("has no scope entry in this record", err)
+        self.assertEqual(json.loads(out.read_text())["findings"], [])
+
+    # record --from-manifest
+
+    def child_manifest(self, name="acme-prod/us-east1/prod-a", candidates=None, not_applicable=(), outcome="collected", **extra):
+        """A one-cluster collection's manifest: the delegated cluster, and its
+        project's other cluster as not read, as collect.py --cluster lists it."""
+        entry = {"name": name, "outcome": outcome}
+        if outcome == "collected":
+            entry["commands"] = [
+                {"check": c, "command": f"kubectl get {c} -A -o json", "rc": 0}
+                for c in audit_report.audit_checks(AUDIT) if c not in not_applicable
+            ]
+            entry["candidates"] = [] if candidates is None else candidates
+            if not_applicable:
+                entry["checks_not_applicable"] = [{"check": c, "reason": "no such objects on an Autopilot cluster"} for c in not_applicable]
+        else:
+            entry["error"] = "API server unreachable"
+        manifest = {"version": 1, "audit": AUDIT,
+                    "clusters": [entry, {"name": "acme-prod/us-east1/prod-other", "outcome": "not-read", "error": "not read here"}],
+                    **extra}
+        path = self.dir / f"manifest-{name.replace('/', '_')}.json"
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        return path
+
+    def from_manifest(self, rec, manifest, cluster="acme-prod/us-east1/prod-a"):
+        return self.run_cmd(["record", "--audit", AUDIT, "--file", str(rec), "--from-manifest", str(manifest), "--cluster", cluster])
+
+    def seal(self, rec):
+        rc, out, err = self.run_cmd(["record", "--audit", AUDIT, "--file", str(rec), "--seal"])
+        self.assertEqual(rc, 0, err)
+        return out
+
+    def test_from_manifest_records_the_clusters_findings_for_the_parent_to_fill(self):
+        name = "acme-prod/us-east1/prod-a"
+        cand = {"check": "netpol-missing", "cluster": name, "namespace": "payments", "object": "Namespace/payments",
+                "severity": "critical", "excerpt": "zero NetworkPolicies in payments",
+                "impact": "All pod-to-pod traffic in payments is unrestricted."}
+        rec = self.dir / "rec.json"
+        rc, _, err = self.from_manifest(rec, self.child_manifest(candidates=[cand]))
+        self.assertEqual(rc, 0, err)
+        record = audit_report.load_record_file(str(rec), AUDIT)
+        # The delegated cluster alone: the project's other, not read here, is left out.
+        self.assertEqual([c["name"] for c in record["clusters"]], [name])
+        self.assertEqual(record["skipped"], [])
+        self.assertEqual([f["object"] for f in record["findings"]], ["Namespace/payments"])
+        self.assertEqual(record["findings"][0]["recommendation"], audit_report.DRAFT_RECOMMENDATION)
+        # Sealed, assembled and filled, it finishes.
+        saved = self.dir / "result.txt"
+        saved.write_text("Collected.\n" + self.seal(rec), encoding="utf-8")
+        rc, out, err = self.assemble([(name, saved)])
+        self.assertEqual(rc, 0, err)
+        fid = audit_report._shorten_id(audit_report.derive_finding_id(json.loads(out.read_text())["findings"][0]))
+        self.assertEqual(self.fill(out, fid)[0], 0)
+        audit_report.validate_findings(json.loads(out.read_text()), AUDIT)
+        audit_report.check_assembled(str(out))
+
+    def test_from_manifest_on_a_clean_cluster_records_its_scope_and_no_finding(self):
+        rec = self.dir / "rec.json"
+        rc, _, err = self.from_manifest(rec, self.child_manifest())
+        self.assertEqual(rc, 0, err)
+        record = audit_report.load_record_file(str(rec), AUDIT)
+        self.assertEqual(len(record["clusters"]), 1)
+        self.assertEqual(record["findings"], [])
+        self.assertEqual(sorted(c["check"] for c in record["clusters"][0]["checks_run"]), sorted(audit_report.audit_checks(AUDIT)))
+        self.assertTrue(self.seal(rec).startswith(audit_report.RECORD_PREFIX))
+
+    def test_from_manifest_keeps_the_checks_found_not_applicable(self):
+        na = list(audit_report.audit_checks(AUDIT))[:2]
+        rec = self.dir / "rec.json"
+        rc, _, err = self.from_manifest(rec, self.child_manifest(not_applicable=na))
+        self.assertEqual(rc, 0, err)
+        entry = audit_report.load_record_file(str(rec), AUDIT)["clusters"][0]
+        self.assertEqual([e["check"] for e in entry["checks_not_applicable"]], na)
+        self.assertFalse(set(na) & {c["check"] for c in entry["checks_run"]})
+        self.seal(rec)
+
+    def test_from_manifest_on_a_cluster_not_collected_records_it_skipped(self):
+        rec = self.dir / "rec.json"
+        rc, _, err = self.from_manifest(rec, self.child_manifest(outcome="gate-failed"))
+        self.assertEqual(rc, 0, err)
+        record = audit_report.load_record_file(str(rec), AUDIT)
+        self.assertEqual(record["skipped"], [{"cluster": "acme-prod/us-east1/prod-a", "reason": "API server unreachable"}])
+        self.seal(rec)
+
+    def test_from_manifest_refuses_a_mis_shaped_manifest(self):
+        good = self.child_manifest()
+        cases = {
+            "not JSON": ("{not json", "is not valid JSON"),
+            "a findings document": (json.dumps({"audit": AUDIT, "scope": {"clusters": []}, "findings": []}), "is a findings document"),
+            "another audit's": (json.dumps({**json.loads(good.read_text()), "audit": "obtainability-audit"}), "was written for audit 'obtainability-audit'"),
+            "clusters not a list": (json.dumps({"audit": AUDIT, "clusters": {"x": 1}}), "`clusters` must be a list"),
+            "a scoped run's": (json.dumps({**json.loads(good.read_text()), "scoped": True}), "carries scoped: true"),
+        }
+        for label, (text, want) in cases.items():
+            with self.subTest(label):
+                bad = self.dir / "bad.json"
+                bad.write_text(text, encoding="utf-8")
+                rec = self.dir / f"rec-{label.replace(' ', '-')}.json"
+                rc, _, err = self.from_manifest(rec, bad)
+                self.assertEqual(rc, 2)
+                self.assertIn(want, err)
+                self.assertFalse(rec.exists())
+
+    def test_from_manifest_refuses_a_manifest_without_the_delegated_cluster(self):
+        rec = self.dir / "rec.json"
+        rc, _, err = self.from_manifest(rec, self.child_manifest(), cluster="acme-prod/us-east1/prod-b")
+        self.assertEqual(rc, 2)
+        self.assertIn("holds no entries for 'acme-prod/us-east1/prod-b'", err)
+        # Two entries for it, as a hand-edited manifest might hold: refused too.
+        path = self.child_manifest()
+        manifest = json.loads(path.read_text())
+        manifest["clusters"].append(dict(manifest["clusters"][0]))
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        rc, _, err = self.from_manifest(rec, path)
+        self.assertEqual(rc, 2)
+        self.assertIn("holds 2 entries", err)
+
+    def test_from_manifest_refuses_a_candidate_on_another_cluster(self):
+        # An edited candidate naming a sibling's cluster: validation binds
+        # each finding to the record's scope entry.
+        cand = {"check": "netpol-missing", "cluster": "acme-prod/us-east1/prod-b", "namespace": "payments",
+                "object": "Namespace/payments", "severity": "critical", "excerpt": "zero NetworkPolicies",
+                "impact": "All pod-to-pod traffic in payments is unrestricted."}
+        rec = self.dir / "rec.json"
+        rc, _, err = self.from_manifest(rec, self.child_manifest(candidates=[cand]))
+        self.assertEqual(rc, 2, err)
+        self.assertFalse(rec.exists())
+
+    def test_from_manifest_needs_its_cluster(self):
+        rc, _, err = self.run_cmd(["record", "--audit", AUDIT, "--file", str(self.dir / "r.json"), "--from-manifest", str(self.child_manifest())])
+        self.assertEqual(rc, 2)
+        self.assertIn("--from-manifest and --cluster go together", err)
+
 
 if __name__ == "__main__":
     unittest.main()
