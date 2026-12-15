@@ -28,6 +28,8 @@ from eval_dashboard import validated_capabilities_list as vcl
 JOB = "ci-kube-agents-validated-capabilities-1"
 OTHER_JOB = "ci-kube-agents-validated-capabilities-2"
 COMMIT = "6d63ce74a94acc04ad0606c71a96d2679a62d0c9"
+RC_COMMIT = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c"
+NOT_A_FULL_SHA = ["rc", COMMIT[:7], COMMIT.upper(), COMMIT + "0", " " + COMMIT]
 RELEASE = "0.47.0"
 OLDER_RELEASE = "0.46.0"
 
@@ -890,10 +892,10 @@ class CliTest(unittest.TestCase):
     def test_write_grades_another_releases_builds_under_the_release_named(self):
         self.lane.build(1, release=OLDER_RELEASE, cases={"a": passes(10)})
         # The release's own build would list "b"; it is not the one graded.
-        self.lane.build(2, release=RELEASE, commit="rc", cases={"b": passes(10)})
-        self.assertEqual(self.write(RELEASE, "--graded-release", OLDER_RELEASE, "--commit", "rc"), 0)
+        self.lane.build(2, release=RELEASE, commit=RC_COMMIT, cases={"b": passes(10)})
+        self.assertEqual(self.write(RELEASE, "--graded-release", OLDER_RELEASE, "--commit", RC_COMMIT), 0)
         doc = json.loads(self.out.read_text())
-        self.assertEqual(doc, {"schema": 1, "release": RELEASE, "commit": "rc", "graded_release": OLDER_RELEASE, "cases": ["a"]})
+        self.assertEqual(doc, {"schema": 1, "release": RELEASE, "commit": RC_COMMIT, "graded_release": OLDER_RELEASE, "cases": ["a"]})
 
     def test_grading_another_releases_builds_without_a_commit_writes_nothing(self):
         # The builds carry the graded release's commit, not the named release's.
@@ -913,9 +915,23 @@ class CliTest(unittest.TestCase):
 
     def test_a_commit_other_than_the_graded_builds_writes_nothing(self):
         self.lane.build(1, cases={"a": passes(10)})
-        for extra in (["--commit", "elsewhere"], ["--graded-release", RELEASE, "--commit", "elsewhere"]):
+        for extra in (["--commit", RC_COMMIT], ["--graded-release", RELEASE, "--commit", RC_COMMIT]):
             with self.subTest(extra=extra):
                 self.assertEqual(self.write(RELEASE, *extra), 1)
+                self.assertFalse(self.out.exists())
+
+    def test_a_commit_that_is_not_a_full_lowercase_sha_writes_nothing_when_grading_another_release(self):
+        self.lane.build(1, release=OLDER_RELEASE, cases={"a": passes(10)})
+        for commit in NOT_A_FULL_SHA:
+            with self.subTest(commit=commit):
+                self.assertEqual(self.write(RELEASE, "--graded-release", OLDER_RELEASE, "--commit", commit), 1)
+                self.assertFalse(self.out.exists())
+
+    def test_a_commit_that_is_not_a_full_lowercase_sha_writes_nothing_even_when_the_builds_name_it(self):
+        for build, commit in enumerate(NOT_A_FULL_SHA, start=1):
+            with self.subTest(commit=commit):
+                self.lane.build(build, release=f"0.{build}.0", commit=commit, cases={"a": passes(10)})
+                self.assertEqual(self.write(f"0.{build}.0", "--commit", commit), 1)
                 self.assertFalse(self.out.exists())
 
     def test_a_good_write_leaves_only_the_file(self):
