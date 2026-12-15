@@ -4363,6 +4363,13 @@ class TaskKeysOnTheAuditRecordTest(unittest.TestCase):
 
     def setUp(self):
         ProfileRouteTest.setUp(self)
+        self.addCleanup(
+            self._restore, "universe_domain", "universe_domain" in CredentialProxyHandler.__dict__,
+            CredentialProxyHandler.__dict__.get("universe_domain"),
+        )
+        # Not from the environment of the machine that runs the test: the
+        # relay's policy reads it.
+        CredentialProxyHandler.universe_domain = credential_proxy.credential_proxy_client.DEFAULT_UNIVERSE_DOMAIN
         self.audits = audit_records(self)
 
     def send(self, route, token, forged=False):
