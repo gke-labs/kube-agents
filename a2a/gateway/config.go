@@ -815,6 +815,15 @@ type Config struct {
 	// earlier and in one place.
 	SessionServiceAccount string
 
+	// TierIdentity is the tier-identity switch (A2A_TIER_IDENTITY, #9489):
+	// on, each tier gets its own ServiceAccount, selected from the tier a
+	// credential carries, and a session thread runs at one tier, as a
+	// profile task's does (sessionTierRefusal). "true" is on; anything else,
+	// unset included, is off: the parsing the broker and kube-proxy will use
+	// for the same name, which the operator will render from the
+	// PlatformAgent's tier-identity setting. No operator renders it yet.
+	TierIdentity bool
+
 	// SessionClusterView gives spawned session pods the temporary read-only
 	// cluster view: a projected token for the credential broker's session
 	// audience, the broker's URL, and Bash in the worker. Rendered by the
@@ -1231,6 +1240,7 @@ func FromEnv() (*Config, error) {
 		SessionServiceAccount:  os.Getenv("A2A_SESSION_SERVICE_ACCOUNT"),
 		StrictEventsWriter:     os.Getenv("A2A_STRICT_EVENTS_WRITER") == "true",
 		SessionClusterView:     os.Getenv("A2A_SESSION_CLUSTER_VIEW") == "true",
+		TierIdentity:           os.Getenv("A2A_TIER_IDENTITY") == "true",
 		CredentialProxyURL:     os.Getenv("A2A_CREDENTIAL_PROXY_URL"),
 		CredentialProxyExecURL: os.Getenv("A2A_CREDENTIAL_PROXY_EXEC_URL"),
 		ReportStoreURL:         os.Getenv("A2A_REPORT_STORE_URL"),

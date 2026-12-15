@@ -72,7 +72,7 @@ func (d *Dispatcher) runJob(ctx context.Context, log *slog.Logger, del lib.Deliv
 	// deleted and its submission tombstoned before the terminal, as for any
 	// task no worker held; the breaker doesn't count it (#6134).
 	tierEndedJob := func() (lib.LeaseRecord, string, bool, error) {
-		log.Info("an administrator ended this tier's drain while its Job was starting; ending the task", "tier", h.tier)
+		log.Info("an administrator ended this tier's drain while its Job was starting; ending the task")
 		if err := d.jobs.Delete(ctx, h.profile, h.tier, h.kind, h.taskID); err != nil {
 			log.Warn("delete the task's Job", "err", err)
 		}
@@ -240,7 +240,7 @@ func (d *Dispatcher) dropUnconfirmedJob(ctx context.Context, log *slog.Logger, h
 	if d.jobs == nil || !d.mayHaveJob(hk) {
 		return
 	}
-	_, _, found, err := d.findLease(ctx, hk.profile, hk.tier, hk.taskID)
+	_, _, found, err := d.findLease(ctx, log, hk.profile, hk.tier, hk.taskID)
 	if err != nil {
 		log.Warn("could not read the task's lease; its Job, if any, stays", "err", err)
 		return

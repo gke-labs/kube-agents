@@ -1737,20 +1737,22 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         confined = branch.index("confined = task_confinement.confine(argv, kubeconfig_context, principal.task_target)")
         self.assertLess(held, confined)
 
-    def test_A3_the_profile_role_reaches_exec_mcp_vcs_and_the_audit_reports_alone(self) -> None:
+    def test_A3_the_profile_role_reaches_exec_mcp_vcs_the_api_relay_and_the_audit_reports_alone(self) -> None:
         # The MCP relay narrows a profile caller to PROFILE_SERVER_TOOLS inside
         # its handler (#3658), the version-control routes to the reads and the
         # permit-gated writes (the next row, #3993), and the audit-report routes
         # (#5619) to the report rules (the row after) inside theirs. The
         # schedule tool's route, matched whole under the MCP relay's prefix,
         # answers every verb with SCHEDULE_NOT_AVAILABLE and reads nothing
-        # (schedule_tool, scheduling-on-profiles.md §6).
+        # (schedule_tool, scheduling-on-profiles.md §6). The Cloud API relay
+        # holds a profile caller to PROFILE_API_RELAY_RULES on the project of
+        # its task (the relay rows below).
         profile = h.credential_proxy.CALLER_ROLE_PROFILE
         reached = sorted(prefix for prefix, roles in h.credential_proxy.ROUTE_ROLES if profile in roles)
         self.assertEqual(
             sorted([
                 "/v1/exec", h.mcp_policy.MCP_RELAY_PREFIX + "schedule", h.mcp_policy.MCP_RELAY_PREFIX, "/v1/vcs/",
-                h.credential_proxy.AUDIT_REPORTS_PREFIX,
+                h.credential_proxy.AUDIT_REPORTS_PREFIX, h.credential_proxy.API_RELAY_PREFIX,
             ]),
             reached,
         )
@@ -1827,13 +1829,16 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             handler._json = lambda status, payload: replies.append((int(status), payload))
             return handler._authenticated(), replies
 
-        for path in ("/v1/exec", "/v1/vcs/clone", h.mcp_policy.MCP_RELAY_PREFIX + "developer_knowledge"):
+        for path in (
+            "/v1/exec", "/v1/vcs/clone", h.mcp_policy.MCP_RELAY_PREFIX + "developer_knowledge",
+            cp.API_RELAY_PREFIX + "monitoring.googleapis.com/v3/projects/p/timeSeries",
+        ):
             with self.subTest(reached=path):
                 admitted, replies = authenticated(path)
                 self.assertIs(principal, admitted, replies)
         for path in (
             "/v1/forge/refresh", "/v1/github/refresh", "/v1/feedback/submit", cp.ADMISSION_PATH,
-            cp.API_RELAY_PREFIX + "monitoring.googleapis.com/v3/projects/p/timeSeries", cp.DIAL_PATH, "/v1/chat/api",
+            cp.DIAL_PATH, "/v1/chat/api",
         ):
             with self.subTest(refused=path):
                 admitted, replies = authenticated(path)
@@ -2120,6 +2125,43 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
                     self.assertEqual(broker.DIAL_PROPOSE, broker.dial_level())
                     with open(stored, encoding="utf-8") as level:
                         self.assertEqual(broker.DIAL_PROPOSE, level.read().strip())
+
+    def test_A3_the_session_role_does_not_reach_the_api_relay(self) -> None:
+        # The route row holds the routes of the profile role, the Cloud API
+        # relay among them. This row holds the relay for the session role. The
+        # table does not name the role on the relay, and the handler's
+        # authentication step refuses a session caller on the relay's prefix
+        # and on four reads under it. The relay's profile check answers None
+        # for each role but the profile role (profile_api_relay_refusal), so it
+        # does not hold a session caller that the table admits. The exec route,
+        # which the table gives the session role, is the control.
+        cp = h.credential_proxy
+        session = cp.CALLER_ROLE_SESSION
+        self.assertNotIn(session, dict(cp.ROUTE_ROLES)[cp.API_RELAY_PREFIX])
+        principal = cp.Principal(workload="w", uid="u", role=session, pod="p", pod_uid="u")
+
+        def authenticated(method: str, path: str) -> tuple[object, list]:
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.authenticator = types.SimpleNamespace(authenticate=lambda headers: principal)
+            handler.headers = email.message.Message()
+            handler.command, handler.path = method, path
+            replies: list = []
+            handler._json = lambda status, payload: replies.append((int(status), payload))
+            return handler._authenticated(), replies
+
+        admitted, replies = authenticated("POST", "/v1/exec")
+        self.assertIs(principal, admitted, replies)
+        for method, path in (
+            ("GET", cp.API_RELAY_PREFIX),
+            ("GET", cp.API_RELAY_PREFIX + "monitoring.googleapis.com/v3/projects/proj-a/timeSeries"),
+            ("GET", cp.API_RELAY_PREFIX + "monitoring.googleapis.com/v3/projects/proj-a/timeSeries?pageSize=5"),
+            ("GET", cp.API_RELAY_PREFIX + "container.googleapis.com/v1/projects/proj-a/locations/-/clusters"),
+            ("POST", cp.API_RELAY_PREFIX + "logging.googleapis.com/v2/entries:list"),
+        ):
+            with self.subTest(method=method, refused=path):
+                admitted, replies = authenticated(method, path)
+                self.assertIsNone(admitted)
+                self.assertEqual((403, "CALLER_ROLE_FORBIDDEN"), (replies[0][0], replies[0][1]["code"]), replies)
 
     def test_A3_the_vcs_dispatch_refuses_a_profile_caller_ahead_of_the_body(self) -> None:
         # The permit row calls profile_vcs_refusal. This one drives the
@@ -3321,6 +3363,81 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         for label, value in unreadable.items():
             with self.subTest(trigger=label):
                 self.assertEqual(cp.UNATTENDED_WRITE_NO_SCHEDULE_REFUSAL, refusal(value))
+
+    def test_A3_the_pinned_base_rule_refuses_an_unattended_proposal_create_off_the_pinned_base(self) -> None:
+        # docs/designs/unattended-write-permit.md, row 16: "an unattended
+        # `proposal-create` targets only the pinned base branch, and is
+        # refused where none is pinned." The rule is one function on the
+        # target of the request and the base that the install pins for its
+        # repository. The gate does not read the permit yet, so no request
+        # reaches the function: this row holds the function and no refused
+        # write, as the row of the canary rule does. The change that makes the
+        # gate read the permit owes the row at the route.
+        import inspect
+
+        cp = h.credential_proxy
+        refusal = cp.unattended_write_pinned_base_refusal
+        # The target and the pin are all the rule is given.
+        parameters = inspect.signature(refusal).parameters
+        self.assertEqual(["target", "pinned_base"], list(parameters))
+        no_pin, not_base = cp.UNATTENDED_WRITE_NO_PINNED_BASE_REFUSAL, cp.UNATTENDED_WRITE_TARGET_NOT_BASE_REFUSAL
+        self.assertNotEqual(no_pin, not_base)
+
+        the_base = ("main", "refs/heads/main", " main ")
+        other_branches = (
+            "develop",
+            "main2",
+            "main/x",
+            "main/",
+            "main.git",
+            "origin/main",
+            "refs/remotes/upstream/main",
+            "release/1.2",
+            "platform-agent/schedule/compliance-audit/x",
+        )
+        # The control: the pinned base passes, with one refs/heads/ in front
+        # too, and with white space around it.
+        for target in the_base:
+            with self.subTest(target=target):
+                self.assertIsNone(refusal(target, "main"))
+        # "Targets only the pinned base branch."
+        for target in other_branches:
+            with self.subTest(target=target):
+                self.assertEqual(not_base, refusal(target, "main"))
+        # "And is refused where none is pinned": for the base of another
+        # install too, and for each form of no pin.
+        for pin in (None, "", 0, False, b"main", ["main"]):
+            for target in (*the_base, *other_branches, None):
+                with self.subTest(pin=repr(pin), target=target):
+                    self.assertEqual(no_pin, refusal(target, pin))
+        # The row does not name a request with no target. A target that is
+        # absent, or that is no branch name, is not the pinned base.
+        for target in (None, "", " ", 0, True, b"main", ["main"], "-main", "main..x", "HEAD", "ma in"):
+            with self.subTest(target=repr(target)):
+                self.assertEqual(not_base, refusal(target, "main"))
+        # The row does not say how the two names are compared. The compare is
+        # the one of the confirmed path: a name in another letter case, or
+        # with `heads/` in front, is another branch.
+        for target in ("Main", "MAIN", "heads/main", "refs/heads/Main", "refs/heads/refs/heads/main"):
+            with self.subTest(target=target):
+                self.assertEqual(not_base, refusal(target, "main"))
+
+        def confirmed(target: object, pin: str) -> bool:
+            broker = mock.Mock(spec=cp.vcs_broker.VcsBroker)
+            broker._pinned_base.return_value = pin
+            try:
+                return cp.vcs_broker.VcsBroker._refuse_off_base(broker, mock.Mock(), "acme/infra", target) == pin
+            except cp.providers.WorkspaceError:
+                return False
+
+        # With a pin, this rule admits each of these targets exactly where the
+        # confirmed path admits it. The two compares are two copies; this
+        # holds them equal on the targets of the list, and on no other.
+        targets = (*the_base, *other_branches, "Main", "heads/main", "refs/heads/Main", "refs/heads/refs/heads/main", None, "", "HEAD", 0)
+        for pin in ("main", "Main", "release/1.2"):
+            for target in (*targets, pin, f"refs/heads/{pin}"):
+                with self.subTest(pin=pin, target=repr(target)):
+                    self.assertEqual(confirmed(target, pin), refusal(target, pin) is None)
 
     def test_A3_a_namespace_credential_reaches_the_documentation_relay_alone(self) -> None:
         # A credential whose target has a namespace
@@ -4535,9 +4652,9 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # The chat role keeps the table's whole offer.
         self.assertIsNone(cp.mcp_relay_decision(chat, "gke", call("get_cluster"))[1])
 
-    # The Cloud API relay's holds for a profile caller. The route table still
-    # refuses the role on the relay (the route row above); these rows hold the
-    # checks that a grant of the route rests on. The last row holds the log
+    # The Cloud API relay's holds for a profile caller. The route table admits
+    # the role on the relay (the route row above); these rows hold the checks
+    # that the grant of the route rests on. The last row holds the log
     # rule of the profile and platform namespaces on the relay's body step.
     #: (rule id, path, the body's resource name), with `{project}` for the project.
     RELAY_READS = (
@@ -4587,8 +4704,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
 
     def test_A3_the_profile_check_passes_its_listed_relay_entries_and_no_other(self) -> None:
         # The entries are spelled here, not read from the broker's set: an entry
-        # added to that set becomes a grant to every profile of the install when
-        # the route opens.
+        # added to that set is a grant to every profile of the install.
         cp = h.credential_proxy
         listed = frozenset(rule for rule, _, _ in self.RELAY_READS)
         self.assertEqual(listed, cp.PROFILE_API_RELAY_RULES)
@@ -4747,7 +4863,8 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             )],
             asked_with,
         )
-        # And the check is ahead of the broker's credential and of the upstream call.
+        # And the check is ahead of the billing export queries, of the broker's credential
+        # and of the upstream call.
         source = h.text("credential_proxy")
         handler = source[source.index("def _handle_api_relay"):]
         handler = handler[: handler.index("\n    def ", 1)]
@@ -4757,6 +4874,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         )
         self.assertLess(asked, handler.index('self._relay_authorization("api"'))
         self.assertLess(asked, handler.index("self._relay_fetch("))
+        self.assertLess(asked, handler.index("self._billing_export("))
 
     def test_A3_the_relay_handler_redacts_the_answer_for_a_caller_whose_model_reads_it(self) -> None:
         # The C1 rows hold redact_reply_body itself: the roles it redacts for,
@@ -4764,9 +4882,9 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # a redaction that stand in, so a handler that stops passing its answer
         # through the function, or does not send what the function returns, is
         # red, and an edit of the function itself is those rows'. ROUTE_ROLES
-        # admits neither the profile role (the route row above) nor the session
-        # role on the relay: the handler is called as the route would call it
-        # once a role is admitted.
+        # admits the profile role on the relay (the route row above) and not
+        # the session role: the handler is called directly, as the route calls
+        # it for a role that it admits.
         cp = h.credential_proxy
         page = json.dumps({"timeSeries": [{"metric": {"labels": {"note": "as the upstream wrote it"}}}]}).encode()
         # Shorter than the upstream's body, so a length of the wrong body is seen.
@@ -10112,6 +10230,43 @@ class A3TheConsoleReadsOnlyItsOwnersConversations(unittest.TestCase):
         self.assertIn("if notice, ok := g.consoleOwnerCheck(rec, msg); !ok {\n\t\t\tg.post(rec.Key, notice)\n\t\t\treturn\n", route)
         check = route.index("g.consoleOwnerCheck(rec, msg)")
         self.assertLess(check, route.index("rec.LastActivity = time.Now().UTC()"), "the owner check must run before the record is touched")
+
+
+class A3TheConsoleReportChannelsShowOnlyWhatTheAskerMayRead(unittest.TestCase):
+    """The console's report channels (#9345), read as source.
+
+    The scheduled and alerts reads sit behind the read route's token check.
+    A user schedule's report is shown only to its creator, or to a person an
+    explicit membership entry lists at the creator's tier; the default tier
+    doesn't count, and a record with no origin is shown to no one. No answer
+    carries a creator or a tier.
+    """
+
+    _READ = "a2a/gateway/console_read.go"
+    _REPORTS = "a2a/gateway/console_reports.go"
+
+    def test_A3_the_report_reads_take_the_routes_token_check(self) -> None:
+        body = h.go_function_body((h.REPO_ROOT / self._READ).read_text(), "consoleRead")
+        verify = body.index("subject, err := identity.Verify(ctx, ask.Token)")
+        reports = body.index("return consoleReports(ctx, r, person, op, ask.Limit)")
+        self.assertLess(verify, reports, "the report reads must come after the token check")
+        self.assertEqual(body.count("consoleReports("), 1, "one report read, after the token check")
+
+    def test_A3_a_user_schedules_report_reaches_only_its_creator_or_an_explicit_tier(self) -> None:
+        src = (h.REPO_ROOT / self._REPORTS).read_text()
+        body = h.go_function_body(src, "scheduledReportVisible")
+        self.assertIn("if *r.Creator == person {\n\t\t\treturn true", body)
+        self.assertIn("return tier != \"\" && tier == r.Tier && r.Tier != string(capability.TierRead)", body)
+        self.assertIn("if r.Creator == nil || r.Creator.Subject == \"\" {\n\t\t\treturn false", body)
+        # No origin: shown to no one.
+        self.assertIn("default:\n\t\treturn false", body)
+        tier = h.go_function_body(src, "ExplicitTier")
+        self.assertIn("return string(s.g.tierMembers[person])", tier)
+
+    def test_A3_a_report_page_never_names_a_creator_or_a_tier(self) -> None:
+        body = h.go_function_body((h.REPO_ROOT / self._REPORTS).read_text(), "consoleReportOf")
+        self.assertNotIn("Creator", body)
+        self.assertNotIn("Tier", body)
 
 
 if __name__ == "__main__":  # pragma: no cover
