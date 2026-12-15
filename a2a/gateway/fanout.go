@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/answerscrub"
 	"github.com/gke-labs/kube-agents/a2a/lib/chatmsg"
 )
 
@@ -154,7 +155,10 @@ func batchWakeText(ask string, kids []TaskRef, audience wakeAudience, cards, may
 			end = *k.BatchEnd
 		}
 		asked = asked || end.State == lib.StateInputRequired
-		body := end.Text
+		// Scrubbed again, uncounted: an end a gateway from before #9807
+		// recorded holds its text raw. One this gateway recorded was
+		// scrubbed before its cut, and a second pass changes nothing.
+		body := answerscrub.ScrubInline(end.Text)
 		if strings.TrimSpace(body) == "" {
 			body = wakeBatchNoText
 		}

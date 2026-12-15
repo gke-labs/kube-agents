@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -387,5 +388,65 @@ func TestAPrimedChildsFailureReasonIsScrubbed(t *testing.T) {
 	}
 	if plain := primerTurnEnd(failed); !strings.Contains(plain, "ghp_") {
 		t.Fatalf("unscrubbed reason = %q: the test no longer puts a token fragment at the cut", plain)
+	}
+}
+
+// TestAFanOutWakeScrubsAnEndAnOlderGatewayRecorded: an end a gateway from
+// before the scrub recorded holds its text raw; the wake scrubs it again.
+func TestAFanOutWakeScrubsAnEndAnOlderGatewayRecorded(t *testing.T) {
+	kids := []TaskRef{
+		{ID: "k1", BatchIndex: 0, Addressee: targetPlatform, BatchEnd: &BatchEnd{State: lib.StateCompleted, Text: "the deploy log shows " + childTestToken}},
+		{ID: "k2", BatchIndex: 1, Addressee: targetPlatform, BatchEnd: &BatchEnd{State: lib.StateCompleted, Text: "all green"}},
+	}
+	got := batchWakeText("how is it?", kids, wakeAudience(0), false, false)
+	if strings.Contains(got, childTestToken) || !strings.Contains(got, answerscrub.Redacted) || !strings.Contains(got, "all green") {
+		t.Fatalf("wake = %q, want the raw end masked", got)
+	}
+}
+
+// TestAFanOutChildsTokenAtItsShareEdgeIsMaskedWhole: the scrub runs before the
+// cut to the batch's share, so a token the cut would split is masked whole.
+func TestAFanOutChildsTokenAtItsShareEdgeIsMaskedWhole(t *testing.T) {
+	t.Parallel()
+	r, spawn := startBatchRig(t, 2)
+	f := fanOut(t, r, spawn, "discord:g1/t-fanout-edge", platformTask("one"), platformTask("two"))
+	edge := strings.Repeat("x", batchShare(2)-len(fmt.Sprintf(wakeBatchCutNote, 2))-12) + " " + childTestToken + strings.Repeat(" y", 64)
+	completeTask(t, r.execFor(t, f.envs[0], targetPlatform), edge)
+	completeTask(t, r.execFor(t, f.envs[1], targetPlatform), "all green")
+	waitFor(t, "wake spawn", func() bool { return len(spawn.calls()) == 2 })
+	got := envText(t, r.awaitTask(t, spawn.calls()[1].Session))
+	if strings.Contains(got, "ghp_") {
+		t.Fatalf("a token fragment at the share edge reached the wake: %q", got[max(0, len(got)-600):])
+	}
+}
+
+// TestTheRehydrationPrimerReplaysAFailedChildsReasonScrubbed: a failed
+// child's reason, as the primer replays it, is scrubbed.
+func TestTheRehydrationPrimerReplaysAFailedChildsReasonScrubbed(t *testing.T) {
+	t.Parallel()
+	r := startRig(t)
+	conv := "discord:g1/primer-reason-scrub"
+	r.adapter.inbox <- InboundMessage{
+		Conversation: conv, Kind: "group", AuthorID: "1001",
+		MessageID: "d-primer-reason-1", Text: "check the deploy",
+	}
+	origin := r.awaitTask(t, "platform")
+	publishFinal(t, r, origin, "platform", lib.StateFailed, "reason: the log shows "+childTestToken)
+	ctx := context.Background()
+	someone := TaskRequester{Backend: "discord", Subject: "someone-hash"}
+	rec := &SessionRecord{
+		Key: conv, ContextID: origin.ContextID, Addressee: "platform",
+		Tasks: []TaskRef{
+			{ID: origin.TaskID, Addressee: "platform", Role: taskRoleChild, Requester: &someone},
+			{ID: "task-now", Addressee: "platform", Request: "and now?", Requester: &someone},
+		},
+	}
+	var primer string
+	waitFor(t, "the child's end on the stream", func() bool {
+		primer, _, _, _ = r.g.buildRehydrationPrimer(ctx, rec, "task-now")
+		return strings.Contains(primer, "failed")
+	})
+	if strings.Contains(primer, childTestToken) || !strings.Contains(primer, answerscrub.Redacted) {
+		t.Fatalf("primer = %q, want the failed child's reason masked", primer)
 	}
 }

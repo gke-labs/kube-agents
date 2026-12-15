@@ -594,7 +594,7 @@ func NewMetrics() *Metrics {
 			Namespace: metricsNamespace,
 			Subsystem: metricsSubsystem,
 			Name:      childResultsScrubbedName,
-			Help:      "Child results the gateway's scrub changed on their way to a parent, by path: child_result (a profile parent's .in) or wake (a session parent's wake). Each is something an executor's own scrub let through, or a scrub rule the two sides disagree on.",
+			Help:      "Times the gateway's scrub changed a child's text on its way to a parent, by path: child_result (a profile parent's .in), wake (a session parent's wake), fanout (a fan-out's wake) or primer (a re-spawned parent's rehydration primer). Each scrub counts, so a resend, a heal or a replay of the same text counts again; a non-zero rate means an executor's own scrub let something through, or the two sides disagree on a rule.",
 		}, []string{"path"}),
 		messagesInbound: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: metricsNamespace,
