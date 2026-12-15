@@ -597,7 +597,9 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(names, ["acme-prod/us-east1/prod-a", "project/acme-dev"])
 
     def test_listing_unavailable_takes_only_a_project_id(self):
-        for bad in ("Acme", "acme/us-east1/prod", "x", "acme prod"):
+        rc, out, err = self.run_cmd(["assemble", "--audit", AUDIT, "--out", str(self.dir / "ok.json"), "--listing-unavailable", "example.com:acme-prod"])
+        self.assertEqual(rc, 0, err)
+        for bad in ("Acme", "acme/us-east1/prod", "x", "acme prod", ":acme-prod"):
             with self.subTest(bad):
                 rc, _, err = self.run_cmd(["assemble", "--audit", AUDIT, "--out", str(self.dir / "f.json"), "--listing-unavailable", bad])
                 self.assertEqual(rc, 2)
@@ -734,6 +736,71 @@ class RecordsTest(unittest.TestCase):
         rc, _, err = self.from_manifest(rec, self.child_manifest(candidates=[cand]))
         self.assertEqual(rc, 2, err)
         self.assertFalse(rec.exists())
+
+    def candidates(self, n, check="netpol-missing", severity="minor", excerpt_len=250):
+        name = "acme-prod/us-east1/prod-a"
+        return [{"check": check, "cluster": name, "namespace": f"ns-{check}-{i}", "object": f"Namespace/ns-{check}-{i}",
+                 "severity": severity, "excerpt": "e" * excerpt_len, "impact": "i" * 150} for i in range(n)]
+
+    def left_out_count(self, entry):
+        import re
+        m = re.search(r"(\d+) findings were left out", entry.get("limitations", ""))
+        return int(m.group(1)) if m else 0
+
+    def test_a_busy_cluster_seals_its_most_severe_findings_and_counts_the_rest(self):
+        cands = self.candidates(30, "netpol-missing", "minor") + self.candidates(10, "cluster-admin-binding", "critical")
+        rec = self.dir / "rec.json"
+        rc, _, err = self.from_manifest(rec, self.child_manifest(candidates=cands))
+        self.assertEqual(rc, 0, err)
+        record = audit_report.load_record_file(str(rec), AUDIT)
+        line = self.seal(rec)
+        self.assertLessEqual(len(line.strip().encode()), audit_report.RECORD_MAX_BYTES)
+        kept = [f["check"] for f in record["findings"]]
+        # Every critical one is kept; the minor ones fill what is left.
+        self.assertEqual(kept.count("cluster-admin-binding"), 10)
+        entry = record["clusters"][0]
+        self.assertEqual(len(kept) + self.left_out_count(entry), 40)
+        self.assertIn("by check: netpol-missing", entry["limitations"])
+        # finish reads the count as a coverage gap.
+        document = {"audit": AUDIT, "scope": {"clusters": record["clusters"], "skipped": []}, "findings": record["findings"]}
+        self.assertTrue(any("left out of this cluster's findings record" in g
+                            for g in audit_report.coverage_gaps(audit_report._with_pending_recommendations(document))))
+
+    def test_hundreds_of_resources_on_one_check_still_seal_and_are_all_counted(self):
+        rec = self.dir / "rec.json"
+        rc, _, err = self.from_manifest(rec, self.child_manifest(candidates=self.candidates(500)))
+        self.assertEqual(rc, 0, err)
+        record = audit_report.load_record_file(str(rec), AUDIT)
+        self.seal(rec)
+        self.assertGreater(len(record["findings"]), 0)
+        self.assertEqual(len(record["findings"]) + self.left_out_count(record["clusters"][0]), 500)
+
+    def test_a_candidate_over_the_item_cap_is_counted_not_cut(self):
+        big = self.candidates(1, excerpt_len=audit_report.RECORD_ITEM_MAX_BYTES)
+        rec = self.dir / "rec.json"
+        rc, _, err = self.from_manifest(rec, self.child_manifest(candidates=big + self.candidates(2, "wildcard-rbac")))
+        self.assertEqual(rc, 0, err)
+        record = audit_report.load_record_file(str(rec), AUDIT)
+        self.assertEqual([f["check"] for f in record["findings"]], ["wildcard-rbac", "wildcard-rbac"])
+        self.assertEqual(self.left_out_count(record["clusters"][0]), 1)
+        self.seal(rec)
+
+    def test_a_cluster_that_fits_carries_no_left_out_note(self):
+        rec = self.dir / "rec.json"
+        self.assertEqual(self.from_manifest(rec, self.child_manifest(candidates=self.candidates(5)))[0], 0)
+        self.assertNotIn("left out", audit_report.load_record_file(str(rec), AUDIT)["clusters"][0].get("limitations", ""))
+
+    def test_a_failed_project_listing_records_the_cluster_skipped_with_its_error(self):
+        path = self.dir / "manifest.json"
+        path.write_text(json.dumps({"version": 1, "audit": AUDIT, "clusters": [
+            {"name": "project/acme-prod", "outcome": "gate-failed", "error": "permission denied listing clusters"}]}), encoding="utf-8")
+        rec = self.dir / "rec.json"
+        rc, _, err = self.from_manifest(rec, path)
+        self.assertEqual(rc, 0, err)
+        record = audit_report.load_record_file(str(rec), AUDIT)
+        self.assertEqual(record["skipped"], [{"cluster": "acme-prod/us-east1/prod-a",
+                                              "reason": "its project's listing failed: permission denied listing clusters"}])
+        self.seal(rec)
 
     def test_from_manifest_needs_its_cluster(self):
         rc, _, err = self.run_cmd(["record", "--audit", AUDIT, "--file", str(self.dir / "r.json"), "--from-manifest", str(self.child_manifest())])

@@ -109,7 +109,7 @@ func fleetAuditFinishSteps(audit, source, finishFlag string) string {
 	return "Then build the findings document with the skill's `audit_report.py`, on one findings path, `/tmp/findings-" + audit + ".json`: " +
 		"run `assemble --audit " + audit + " --out <that path> " + source + "` once, adding `--listing-unavailable <project id>` for each project the delegate tool names among the projects whose clusters are listed elsewhere; " +
 		"run `fill --audit " + audit + " --findings-file <that path> --finding <id> --action ... --rationale ... --risk ...` once for each finding it lists; " +
-		"and finish with `finish --audit " + audit + " --findings-file <that path> --assembled " + finishFlag + "`. " +
+		"and finish with `finish --audit " + audit + " --findings-file <that path> --assembled " + finishFlag + " --store-only`. " +
 		"Never write the document by hand or copy a child's text into it."
 }
 

@@ -945,7 +945,7 @@ func assertTheRecordRoute(t *testing.T, label, prompt, audit, source, finishFlag
 		"`--listing-unavailable <project id>` for each project the delegate tool names among the projects whose clusters are listed elsewhere",
 		"`fill --audit " + audit + " --findings-file <that path> --finding <id>",
 		"once for each finding it lists",
-		"`finish --audit " + audit + " --findings-file <that path> --assembled " + finishFlag + "`",
+		"`finish --audit " + audit + " --findings-file <that path> --assembled " + finishFlag + " --store-only`",
 		"Never write the document by hand",
 	} {
 		if !strings.Contains(prompt, part) {

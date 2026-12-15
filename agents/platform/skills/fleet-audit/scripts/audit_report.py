@@ -23825,13 +23825,21 @@ CLUSTER_LISTING_UNAVAILABLE = (
     "cluster listing unavailable: the delegate tool listed none of this project's clusters, "
     "so none was delegated or audited"
 )
-_PROJECT_ID = re.compile(r"\A[a-z][a-z0-9-]{4,28}[a-z0-9]\Z")
+# A project id, domain-scoped ones (`example.com:proj`) included.
+_PROJECT_ID = re.compile(r"\A(?:[a-z0-9][a-z0-9.-]*[a-z0-9]:)?[a-z][a-z0-9-]{4,28}[a-z0-9]\Z")
 # `--record-file`'s cluster, spelled as the child's scope entry names it
 # (`<project>/<location>/<cluster>`, the delegate call's parameters), as
 # fleet_drift.py's --vote-records and upgrade_retrospective.py's
 # --merge-reviews take theirs.
 _RECORD_FILE_LABEL = r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?"
 RECORD_FILE_TARGET = re.compile(rf"\A{_RECORD_FILE_LABEL}/{_RECORD_FILE_LABEL}/{_RECORD_FILE_LABEL}\Z")
+# A busy cluster's candidates past the sealed record's cap: `record
+# --from-manifest` leaves the least severe out and names how many, by check,
+# in the cluster's limitations; the reserve keeps room for that line.
+RECORD_LEFT_OUT_TEXT = (
+    "{count} findings were left out of this cluster's findings record, over its size cap (by check: {checks})"
+)
+RECORD_LEFT_OUT_RESERVE = 2 * 1024
 RECORD_SPLIT_HINT = (
     "Split it: give a long scope entry's checks_run over more `record --scope` calls for the same "
     "cluster (each extends the last), and keep each finding's excerpt to what shows the problem."
@@ -24224,14 +24232,36 @@ def _read_stdin_item(flag: str) -> object:
         raise ValidationError(f"--{flag}: the item on stdin is not JSON: {exc}") from exc
 
 
+def _sealed_size(record: dict) -> int:
+    """The bytes `seal_record` would print for `record`, without refusing."""
+    body = {**record, "digest": _record_digest(record)}
+    return len((RECORD_PREFIX + _record_canonical(body)).encode("utf-8"))
+
+
 def record_from_manifest(record: dict, manifest: dict, cluster: str, audit_id: str) -> dict:
     """A copy of `record` with what the collector found on `cluster`, drafted
     as `draft` drafts it: its scope entry and one finding per candidate, each
     recommendation left for the parent's `fill`, or the cluster as skipped
     with the collector's error. The manifest's other entries (a one-cluster
     collection lists its project's other clusters as not read) are left out,
-    since a child's record covers the one cluster it was delegated."""
+    since a child's record covers the one cluster it was delegated.
+
+    A busy cluster's candidates can outgrow the sealed record's cap. Then the
+    findings go in by severity until the next would pass it, and a candidate
+    over the one-item cap is left out rather than cut; every finding left out
+    is counted, by check, in the scope entry's limitations, which `finish`
+    publishes as a coverage gap. So the record always seals, and no candidate
+    is lost without a count."""
     entries = [e for e in _manifest_clusters(manifest) if str(e.get("name") or "") == cluster]
+    if not entries:
+        # A project listing that failed leaves only the project's own entry,
+        # with the error that kept the cluster from being read.
+        project = cluster.split("/", 1)[0]
+        failed = [e for e in _manifest_clusters(manifest)
+                  if str(e.get("name") or "") == f"project/{project}" and e.get("outcome") != MANIFEST_OUTCOME_COLLECTED]
+        if len(failed) == 1:
+            reason = str(failed[0].get("error") or failed[0].get("outcome") or "not collected")
+            return add_record_item(record, "skipped", {"cluster": cluster, "reason": f"its project's listing failed: {reason}"[:RECORD_REASON_CHARS]})
     if len(entries) != 1:
         names = [str(e.get("name") or "")[:80] for e in _manifest_clusters(manifest)][:5]
         raise ValidationError(
@@ -24241,16 +24271,33 @@ def record_from_manifest(record: dict, manifest: dict, cluster: str, audit_id: s
         )
     document = draft_findings({**manifest, "clusters": entries}, audit_id)
     out = record
-    for part, items in (("clusters", document["scope"]["clusters"]), ("skipped", document["scope"]["skipped"]),
-                        ("findings", document["findings"])):
+    for part, items in (("clusters", document["scope"]["clusters"]), ("skipped", document["scope"]["skipped"])):
         for item in items:
-            size = len(json.dumps(item).encode("utf-8"))
-            if size > RECORD_ITEM_MAX_BYTES:
-                raise ValidationError(
-                    f"--from-manifest: a {part} item is {size} bytes, over the {RECORD_ITEM_MAX_BYTES}-byte cap on one item. "
-                    f"{RECORD_SPLIT_HINT}"
-                )
             out = add_record_item(out, part, item)
+    if _sealed_size(out) > RECORD_MAX_BYTES:
+        raise ValidationError(
+            f"--from-manifest: {cluster[:80]!r}'s scope entry alone is over the {RECORD_MAX_BYTES}-byte sealed record cap"
+        )
+    findings = sorted(document["findings"], key=lambda f: SEVERITY_RANK.get(str(f.get("severity")), len(SEVERITIES)))
+    left_out: dict[str, int] = {}
+    # Room for the limitation that counts what is left out.
+    budget = RECORD_MAX_BYTES - RECORD_LEFT_OUT_RESERVE
+    for finding in findings:
+        if len(json.dumps(finding).encode("utf-8")) > RECORD_ITEM_MAX_BYTES:
+            left_out[finding["check"]] = left_out.get(finding["check"], 0) + 1
+            continue
+        trial = add_record_item(out, "findings", finding)
+        if _sealed_size(trial) > budget:
+            left_out[finding["check"]] = left_out.get(finding["check"], 0) + 1
+            continue
+        out = trial
+    if left_out and out["clusters"]:
+        entry = out["clusters"][-1]
+        note = RECORD_LEFT_OUT_TEXT.format(
+            count=sum(left_out.values()),
+            checks=", ".join(f"{check} {n}" for check, n in sorted(left_out.items(), key=lambda kv: (-kv[1], kv[0]))),
+        )
+        entry["limitations"] = "; ".join(part for part in (str(entry.get("limitations") or "").strip(), note) if part)
     return out
 
 
