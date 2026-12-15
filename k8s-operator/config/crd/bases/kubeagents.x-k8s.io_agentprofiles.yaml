@@ -209,8 +209,13 @@ spec:
                       description: |-
                         ServiceAccountName is an existing ServiceAccount in the profile
                         namespace (<namespace>-profiles), and it serves the profile's one
-                        allowed tier. Naming one hands this profile's pods whatever RBAC it
-                        holds; absent, the operator creates a ServiceAccount per tier with none.
+                        allowed tier; absent, the operator creates a ServiceAccount per tier
+                        with no RBAC bindings. The pods' token for it authenticates them to the
+                        bus and the credential broker. It never authorizes a cluster call:
+                        those go through the broker and kube-proxy on a per-task credential,
+                        as the broker's shared identity, or, with spec.security.tierIdentity
+                        active, as the tier's own ServiceAccount on the target cluster. RBAC
+                        bound to this ServiceAccount is therefore not used for them.
                       maxLength: 253
                       pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
                       type: string
@@ -250,8 +255,8 @@ spec:
                     the gateway and the dispatcher need them without reading the persona
                     image: the gateway routes cluster work to a profile that declares
                     project, location and cluster, and the dispatcher refuses a submission
-                    missing a required one. The worker checks this list against the
-                    persona's at start and refuses to run a task when they differ.
+                    missing a required one. Nothing compares this list with the persona's,
+                    so keep the two the same.
                   items:
                     description: |-
                       AgentProfileParameter is one declared task parameter. The name is the
