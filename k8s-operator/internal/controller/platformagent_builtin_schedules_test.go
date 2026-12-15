@@ -582,12 +582,12 @@ func TestAnOverrideNamingAShippedBuiltinIsNotReportedWhileSchedulesAreOff(t *tes
 		agentv1alpha1.AgentScheduleOverride{Name: "onboarding", Suspend: false},
 	)
 	shipped := []string{"compliance-audit-canary", "onboarding"}
-	if cond := builtinSchedulesCondition(agent, nil, nil, nil, shipped); cond != nil {
+	if cond := builtinSchedulesCondition(agent, nil, nil, nil, shipped, scheduleDestinationProblems{}); cond != nil {
 		t.Fatalf("condition for shipped names with schedules off = %+v", cond)
 	}
 	agent.Spec.Schedules.Overrides = append(agent.Spec.Schedules.Overrides,
 		agentv1alpha1.AgentScheduleOverride{Name: "onbording", Suspend: true})
-	cond := builtinSchedulesCondition(agent, nil, nil, nil, shipped)
+	cond := builtinSchedulesCondition(agent, nil, nil, nil, shipped, scheduleDestinationProblems{})
 	if cond == nil || cond.Reason != builtinSchedulesReasonOverrideUnknown ||
 		!strings.Contains(cond.Message, "onbording") || strings.Contains(cond.Message, "onboarding") ||
 		strings.Contains(cond.Message, "compliance-audit-canary") {
@@ -631,15 +631,15 @@ func TestTheOtherReasonsOutrankAnOverrideNamingNothing(t *testing.T) {
 	)
 	rows := []builtinSchedule{row}
 	shipped := builtinScheduleNames(rows)
-	cond := builtinSchedulesCondition(agent, rows, nil, nil, shipped)
+	cond := builtinSchedulesCondition(agent, rows, nil, nil, shipped, scheduleDestinationProblems{})
 	if cond == nil || cond.Reason != builtinSchedulesReasonOverrideRefused ||
 		!strings.Contains(cond.Message, "run-now-only schedule(s) onboarding") || !strings.Contains(cond.Message, "onbording") {
 		t.Fatalf("condition = %+v", cond)
 	}
-	if cond := builtinSchedulesCondition(agent, rows, []string{"onboarding"}, nil, shipped); cond == nil || cond.Reason != builtinSchedulesReasonReplaced {
+	if cond := builtinSchedulesCondition(agent, rows, []string{"onboarding"}, nil, shipped, scheduleDestinationProblems{}); cond == nil || cond.Reason != builtinSchedulesReasonReplaced {
 		t.Fatalf("condition with a replaced squatter = %+v", cond)
 	}
-	if cond := builtinSchedulesCondition(agent, rows, []string{"onboarding"}, []string{"create onboarding (refused)"}, shipped); cond == nil || cond.Reason != builtinSchedulesReasonForbidden {
+	if cond := builtinSchedulesCondition(agent, rows, []string{"onboarding"}, []string{"create onboarding (refused)"}, shipped, scheduleDestinationProblems{}); cond == nil || cond.Reason != builtinSchedulesReasonForbidden {
 		t.Fatalf("condition with a refused write = %+v", cond)
 	}
 }
@@ -918,6 +918,20 @@ func TestTheDriftCanaryRunsTheRecordAndTheVote(t *testing.T) {
 		if !strings.Contains(fleetDriftCanaryPrompt, part) {
 			t.Errorf("the drift canary's prompt doesn't name %q", part)
 		}
+	}
+}
+
+// With the schedule reconciler off (A2A_AGENT_SCHEDULES=false; it's on by default), the shipped
+// table renders nothing.
+func TestTheShippedTableRendersNothingWithSchedulesOff(t *testing.T) {
+	t.Setenv(AgentSchedulesEnvVar, "false")
+	r := &PlatformAgentReconciler{}
+	if rows := r.builtinScheduleRows(builtinTestAgent()); len(rows) != 0 {
+		t.Errorf("with schedules off, rows %v", builtinScheduleNames(rows))
+	}
+	t.Setenv(AgentSchedulesEnvVar, "true")
+	if names := builtinScheduleNames(r.builtinScheduleRows(builtinTestAgent())); !slices.Contains(names, "compliance-audit-canary") {
+		t.Errorf("with schedules on, rows %v, want compliance-audit-canary among them", names)
 	}
 }
 

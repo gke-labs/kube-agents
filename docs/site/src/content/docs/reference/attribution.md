@@ -25,7 +25,7 @@ Every agent action can be traced back to a requester. The full design rationale 
 
 ## Enable Managed OpenTelemetry on an existing cluster
 
-The installer enables Managed OTel on the clusters it installs to. For a cluster it did not touch:
+The installer sets Managed OTel on a cluster it created, on every run there, and prints this command if the update fails. On a cluster it adopted, it leaves the setting as it is, so run:
 
 ```bash
 gcloud container clusters update "$CLUSTER_NAME" \

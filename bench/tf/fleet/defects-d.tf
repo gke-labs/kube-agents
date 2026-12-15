@@ -617,7 +617,8 @@ resource "kubernetes_deployment_v1" "capacity_starved_worker" {
 # capacity-starved-worker keeps four replicas because the fixture is that
 # they do not all fit, which also means obtainability SOP 3.5 no-hpa applies
 # to it -- an HPA would move the replica count the fixture depends on, so
-# that row is declared in README.md rather than closed here.
+# that row is an accepted background finding in README.md rather than closed
+# here, and obtainability-fixed-replicas-no-hpa grades it.
 resource "kubernetes_pod_disruption_budget_v1" "capacity_starved_worker" {
   provider = kubernetes.seeded_d
 

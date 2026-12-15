@@ -108,7 +108,8 @@ requirement.
   pull latency outliers; PersistentVolumeClaims near full; Jobs whose run time is climbing.
 - **Control-plane load.** API server latency and error-rate outliers per cluster; etcd
   object-count growth, which thousands of namespaces stress; admission webhook p99; request
-  volume by user agent, to catch a controller in a hot loop.
+  volume by user agent, to catch a controller in a hot loop, beyond the cluster-wide lists
+  `obtainability-audit` §3.36 already names where the API server log is on.
 - **Accelerator utilization.** GPU and TPU allocation versus measured utilization, and idle
   accelerator nodes held by pending or completed Jobs, where the fleet runs them.
 

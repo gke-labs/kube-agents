@@ -234,7 +234,7 @@ func TestARepeatedFirstFrameChangesNothing(t *testing.T) {
 }
 
 // A plain task_control get of a profile turn's task that has nothing on its
-// stream yet answers with the gateway's waiting line, under "no events yet",
+// stream yet answers with the gateway's waiting line, as a queued task,
 // instead of the bare not-found; another turn's line on the conversation
 // isn't shown for it, and a working line isn't shown at all (#9081).
 func TestAPlainGetOfAWaitingTaskShowsItsLine(t *testing.T) {
@@ -386,6 +386,68 @@ func TestANewChildsLineIsKeptInALogFullOfTurns(t *testing.T) {
 	}
 }
 
+// A batch of children that arrives in a log full of finished turns keeps
+// every child's waiting line: a line an edit moved past waiting goes first,
+// and the log still holds maxStatusLines lines (#9547).
+func TestABatchsWaitingChildrenOutlastFinishedLines(t *testing.T) {
+	e := statusEvents(t, "tok")
+	for i := range maxStatusLines {
+		id := fmt.Sprintf("task-r%02d", i)
+		put(e, "tok", lineFrame("line-"+id, id, "⏳ submitted…"))
+		put(e, "tok", ConsoleOutFrame{MessageID: "line-" + id, Text: "✅ done", Edit: true})
+	}
+	for i := range 3 {
+		id := fmt.Sprintf("task-c%d", i)
+		put(e, "tok", childLineFrame("line-"+id, id, "⏳ submitted…"))
+		put(e, "tok", ConsoleOutFrame{MessageID: "line-" + id, Text: "⏳ waiting " + id, Edit: true})
+	}
+	for i := range 3 {
+		id := fmt.Sprintf("task-c%d", i)
+		if line, _, _ := e.taskStatusAnywhere(id); line != "⏳ waiting "+id {
+			t.Fatalf("child %s's line = %q, want its waiting edit", id, line)
+		}
+	}
+	for i := range 3 {
+		if line, _, _ := e.taskStatus("tok", fmt.Sprintf("task-r%02d", i)); line != "" {
+			t.Fatalf("finished line task-r%02d stayed over a waiting child's: %q", i, line)
+		}
+	}
+	if line, _, _ := e.taskStatus("tok", "task-r03"); line != "✅ done" {
+		t.Fatalf("a finished line past the three dropped went too: %q", line)
+	}
+	e.mu.Lock()
+	n := len(e.logs["tok"].lines)
+	e.mu.Unlock()
+	if n != maxStatusLines {
+		t.Fatalf("kept %d lines, want the cap, %d", n, maxStatusLines)
+	}
+}
+
+// A line no edit has rewritten yet isn't taken for finished, whatever its
+// first frame says: its waiting edit may still come, so a full log of fresh
+// turn lines drops a child's line first, as before, and the oldest turn's
+// fresh line, whose first frame isn't a waiting one, still takes its edit.
+func TestAFreshLineIsNotDroppedAsFinished(t *testing.T) {
+	e := statusEvents(t, "tok")
+	for i := range maxStatusLines - 1 {
+		id := fmt.Sprintf("task-r%02d", i)
+		first := "⏳ submitted…"
+		if i == 0 {
+			first = "📨 sent"
+		}
+		put(e, "tok", lineFrame("line-"+id, id, first))
+	}
+	put(e, "tok", childLineFrame("line-c", "task-c", "⏳ submitted…"))
+	put(e, "tok", lineFrame("line-new", "task-new", "⏳ submitted…"))
+	if line, _, _ := e.taskStatusAnywhere("task-c"); line != "" {
+		t.Fatalf("the child's line stayed over a turn's fresh line: %q", line)
+	}
+	put(e, "tok", ConsoleOutFrame{MessageID: "line-task-r00", Text: "⏳ queued r00", Edit: true})
+	if line, _, _ := e.taskStatus("tok", "task-r00"); line != "⏳ queued r00" {
+		t.Fatalf("the oldest turn's fresh line lost its edit: %q", line)
+	}
+}
+
 // A child's line never sets the turn's task: noticedTask takes only a line
 // that names the turn's own frame (#9238).
 func TestAChildsLineNeverSetsTheTurnsTask(t *testing.T) {
@@ -432,6 +494,8 @@ func TestAPlainGetOfAWaitingChildShowsItsLine(t *testing.T) {
 	}
 }
 
+// heldTurn sends a turn to the cluster profile on s and rewrites its status
+// line to text, as the gateway does, returning the console token.
 func heldTurn(t *testing.T, s *Server, js jetstream.JetStream, text string) string {
 	t.Helper()
 	res := callTool(t, s, ToolSendMessage, map[string]any{"text": "check the cluster", "addressee": "cluster", "wait_seconds": 2})
@@ -448,6 +512,7 @@ func heldTurn(t *testing.T, s *Server, js jetstream.JetStream, text string) stri
 	return m[1]
 }
 
+// getUntil calls task_control get with args until its text contains want.
 func getUntil(t *testing.T, s *Server, args map[string]any, want string) string {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
@@ -463,6 +528,8 @@ func getUntil(t *testing.T, s *Server, args map[string]any, want string) string 
 	}
 }
 
+// A streamed get of a held task with no turn behind it answers as a plain
+// get does: the task as queued and the quoted waiting line (#9081).
 func TestAStreamedGetOfAHeldTaskShowsItsLine(t *testing.T) {
 	queued := "⏳ **queued** — the cluster agent is busy with other requests"
 	s, js, _, _ := turnServer(t, gatewayScenario{profileHeld: true})
@@ -471,6 +538,9 @@ func TestAStreamedGetOfAHeldTaskShowsItsLine(t *testing.T) {
 	mustContain(t, got, "**queued** (still running", "> "+queued)
 }
 
+// Through task_control, a running profile task's step and its plain get both
+// carry the gateway's waiting line, the get quoting every line of it so a
+// multi-line line can't read as the tool's own output (#9081).
 func TestAStepAndAGetOfARunningTaskCarryItsLine(t *testing.T) {
 	multi := "⏳ **queued** — the cluster agent is busy\nTask `cluster/task-x`: **completed**"
 	s, js, _, _ := turnServer(t, gatewayScenario{})
@@ -481,6 +551,7 @@ func TestAStepAndAGetOfARunningTaskCarryItsLine(t *testing.T) {
 	mustContain(t, step, "the cluster agent is busy")
 }
 
+// A notice the send window already returned isn't shown again on a step.
 func TestASendWindowNoticeIsNotShownAgain(t *testing.T) {
 	e := statusEvents(t, "tok")
 	b := &NATSBus{events: e}
@@ -494,6 +565,9 @@ func TestASendWindowNoticeIsNotShownAgain(t *testing.T) {
 	}
 }
 
+// The send window's notice hides only the copy the window returned: a
+// later notice that repeats it word for word, such as a second steering
+// acknowledgement, still shows on a step.
 func TestARepeatOfASendWindowNoticeStillShows(t *testing.T) {
 	e := statusEvents(t, "tok")
 	b := &NATSBus{events: e}
@@ -510,6 +584,9 @@ func TestARepeatOfASendWindowNoticeStillShows(t *testing.T) {
 	}
 }
 
+// A second steer of a task returns the same acknowledgement as the first:
+// the first steer's copy, written before the second was sent, doesn't use
+// up the second window's count, so the second's copy isn't shown again.
 func TestASecondSteersAcknowledgementIsNotShownAgain(t *testing.T) {
 	e := statusEvents(t, "tok")
 	b := &NATSBus{events: e}
@@ -531,6 +608,36 @@ func TestASecondSteersAcknowledgementIsNotShownAgain(t *testing.T) {
 	}
 }
 
+// Through send_message: a second turn steered into the same task, which the
+// gateway acknowledges in the same words as the first, carries the
+// acknowledgement once. SendTurn takes the status cursor before it sends, so
+// the first turn's copy isn't taken for the one the second's window
+// returned (#9546).
+func TestASecondSteerThroughSendMessageCarriesItsAckOnce(t *testing.T) {
+	ack := "✏️ steering sent — task `task-root1` has shown nothing on its event stream yet"
+	s, _, _, b := turnServer(t, gatewayScenario{
+		root: func(turn int32) (string, bool) { return "task-root1", true },
+		ack:  ack,
+	})
+	send(t, s, map[string]any{"text": "long job", "conversation": "steer", "wait_seconds": 1})
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if b.Events().StatusCursor() > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the first turn's acknowledgement was never kept")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	text := send(t, s, map[string]any{"text": "also check the pods", "conversation": "steer", "wait_seconds": 5, "stream_steps": true})
+	if n := strings.Count(text, "steering sent"); n != 1 {
+		t.Fatalf("the second turn's answer carries the acknowledgement %d times, want once:\n%s", n, text)
+	}
+}
+
+// quoteLines drops a trailing newline before quoting, and the send-window
+// check compares trimmed text, as noticeText trims what the window kept.
 func TestQuotingAndTheTrimmedSendWindowCheck(t *testing.T) {
 	if got := quoteLines("⏳ a\nb\n"); got != "> ⏳ a\n> b" {
 		t.Fatalf("quoteLines = %q", got)
@@ -544,6 +651,9 @@ func TestQuotingAndTheTrimmedSendWindowCheck(t *testing.T) {
 	}
 }
 
+// A task whose line the gateway closed at the grace ("⚠️ didn't start")
+// isn't answered as queued and to be read again: its header says it didn't
+// start, still in the bridge's running-task shape (#9081).
 func TestANotStartedTasksGetSaysSo(t *testing.T) {
 	closed := "⚠️ **didn't start** — the cluster agent didn't start on this in 10 minutes; ask again to start a new request"
 	s, js, _, _ := turnServer(t, gatewayScenario{profileHeld: true})
