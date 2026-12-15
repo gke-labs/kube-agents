@@ -2017,7 +2017,21 @@ class ProfileRouteTableTest(unittest.TestCase):
                 )
         with self.assertRaisesRegex(ValueError, "does not manage"):
             credential_proxy._validate_role_vcs_verbs(
-                {credential_proxy.CALLER_ROLE_PROFILE: frozenset({"proposal-view", "snapshot"})}
+                {credential_proxy.CALLER_ROLE_MCP: frozenset({"proposal-view", "snapshot"})}
+            )
+        # `snapshot` passes for the profile role only while
+        # vcs_snapshot_is_managed_only, the question that the dispatch asks
+        # before it reads a snapshot's source, says yes for the role and the
+        # verb: with an answer of no, it is refused.
+        selected = {credential_proxy.CALLER_ROLE_PROFILE: frozenset({"proposal-view", "snapshot"})}
+        credential_proxy._validate_role_vcs_verbs(selected)
+        with self.assertRaisesRegex(ValueError, "not held to a managed repository"):
+            credential_proxy._validate_role_vcs_verbs(selected, managed_only=lambda role, verb: False)
+        # The check asks for the profile role: an answer of yes for each other
+        # role is no hold of this one.
+        with self.assertRaisesRegex(ValueError, "not held to a managed repository"):
+            credential_proxy._validate_role_vcs_verbs(
+                selected, managed_only=lambda role, verb: role != credential_proxy.CALLER_ROLE_PROFILE
             )
         # `capabilities` passes only while vcs_verb_asks_managed_list, the
         # question that the dispatch asks, says yes for the profile role and the
@@ -2026,6 +2040,42 @@ class ProfileRouteTableTest(unittest.TestCase):
         credential_proxy._validate_role_vcs_verbs(ungated)
         with self.assertRaisesRegex(ValueError, "not held to the managed list"):
             credential_proxy._validate_role_vcs_verbs(ungated, asks_managed_list=lambda role, verb: False)
+        credential_proxy._validate_role_vcs_verbs(credential_proxy.ROLE_VCS_VERBS)
+
+    def test_the_snapshot_hold_names_one_verb_and_two_roles(self):
+        # vcs_snapshot_is_managed_only says yes for `snapshot` and for the
+        # curator and the profile role, and for no other pair of a role and a
+        # verb. The shipped profile set holds no role-selected verb.
+        held = {
+            (role, verb)
+            for role in (*sorted(credential_proxy.CALLER_ROLES), "")
+            for verb in sorted(vcs_broker.VCS_VERBS)
+            if credential_proxy.vcs_snapshot_is_managed_only(role, verb)
+        }
+        self.assertEqual(
+            {(credential_proxy.CALLER_ROLE_CURATOR, "snapshot"), (credential_proxy.CALLER_ROLE_PROFILE, "snapshot")},
+            held,
+        )
+        self.assertEqual(frozenset({"snapshot"}), vcs_broker.ROLE_SELECTED_VERBS)
+        self.assertEqual(
+            frozenset(),
+            credential_proxy.ROLE_VCS_VERBS[credential_proxy.CALLER_ROLE_PROFILE] & vcs_broker.ROLE_SELECTED_VERBS,
+        )
+        self.assertEqual(
+            {credential_proxy.CALLER_ROLE_CURATOR, credential_proxy.CALLER_ROLE_PROFILE},
+            set(credential_proxy.SNAPSHOT_MANAGED_ONLY_REFUSALS),
+        )
+
+    def test_a_role_selected_verb_that_is_added_later_is_refused_for_the_profile_role_at_import(self):
+        # The hold names `snapshot`. A verb that becomes role-selected later is
+        # not held by it, so the import check refuses the verb in the profile
+        # role's set until the dispatch holds it too. `clone` stands in for
+        # such a verb: it is in the shipped profile set.
+        self.assertIn("clone", credential_proxy.ROLE_VCS_VERBS[credential_proxy.CALLER_ROLE_PROFILE])
+        later = vcs_broker.ROLE_SELECTED_VERBS | {"clone"}
+        with mock.patch.object(vcs_broker, "ROLE_SELECTED_VERBS", later):
+            with self.assertRaisesRegex(ValueError, "clone is not held to a managed repository"):
+                credential_proxy._validate_role_vcs_verbs(credential_proxy.ROLE_VCS_VERBS)
         credential_proxy._validate_role_vcs_verbs(credential_proxy.ROLE_VCS_VERBS)
 
     def test_a_profile_write_outside_the_ownership_check_is_refused_at_import(self):

@@ -2289,7 +2289,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         for case, verbs, permit_set, owned_set in (
             ("a write with no permit gate", widened("issue-create"), gated, owned | {"issue-create"}),
             ("a write with no ownership bar", widened("issue-create"), gated | {"issue-create"}, owned),
-            ("a read of a repository nobody registered", widened("snapshot"), gated, owned),
+            ("a read of a repository nobody registered, for the MCP role", widened("snapshot", mcp), gated, owned),
             ("a verb the managed list does not gate, for the MCP role", widened("capabilities", mcp), gated, owned),
             ("a verb that is no verb", widened("proposal-vew"), gated, owned),
         ):
@@ -2307,6 +2307,17 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not held to the managed list"):
             cp._validate_role_vcs_verbs(widened("capabilities"), gated, owned, lambda role, verb: False)
         cp._validate_role_vcs_verbs(widened("capabilities"), gated, owned)
+        # `snapshot` is the role-selected verb: for the shell it reads a
+        # repository that nobody registered. A table with it in the profile
+        # set is refused when vcs_snapshot_is_managed_only, the question that
+        # the dispatch asks before it reads a snapshot's source, says no for
+        # the profile role and the verb. With the real answer the same table
+        # passes, so here too the row of the exact verb set is the guard of
+        # the table.
+        self.assertNotIn("snapshot", table[profile])
+        with self.assertRaisesRegex(ValueError, "not held to a managed repository"):
+            cp._validate_role_vcs_verbs(widened("snapshot"), gated, owned, managed_only=lambda role, verb: False)
+        cp._validate_role_vcs_verbs(widened("snapshot"), gated, owned)
         with self.assertRaisesRegex(TypeError, "must be a frozenset"):
             cp._validate_role_vcs_verbs({**table, profile: "publish"}, gated, owned)
 
@@ -2441,6 +2452,186 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
             self.assertEqual([url(elsewhere)], ran)
             self.assertEqual(([], []), (resolved, asked), "the shell's capabilities asked the registry or the managed list")
         self.assertNotIn("capabilities", cp.ROLE_VCS_VERBS[cp.CALLER_ROLE_PROFILE])
+
+    def test_A3_a_profile_callers_snapshot_is_held_to_a_managed_repository(self) -> None:
+        # `snapshot` is the one role-selected verb (vcs_broker.ROLE_SELECTED_VERBS):
+        # for the shell the dispatch reads a repository that nobody registered,
+        # and a source outside the host table with no resolve at all. The
+        # profile role's set does not have the verb, so the verb set refuses a
+        # profile's call. The dispatch also holds the verb for that role
+        # (vcs_snapshot_is_managed_only): with a table that has it, a source
+        # outside the host table is refused, and each other repository takes
+        # the path of the role's other reads. The registry resolves it, the
+        # project gate answers for a project repository, and the managed list
+        # is asked, all before the verb runs. Driven through the handler's own
+        # dispatch, with the real _project_repository_answer and
+        # _repository_is_permitted, so a dispatch that stops holding the verb
+        # for this role is red. The curator's rule and the shell's reads are
+        # as they were.
+        cp = h.credential_proxy
+        managed, elsewhere, plans = "acme/infra", "acme/elsewhere", "acme/plans"
+        planner = "project-planner"
+        # A bare name that the broker reads from a host outside the table, with
+        # no credential: `snapshot_source` gives the read and no name to resolve.
+        bare_name = "tools"
+        outside_read = ("git.example.com", "acme/tools", "https://git.example.com/acme/tools.git")
+
+        class Forge:
+            name, hosts = "github", ("github.com",)
+
+        ran: list = []
+        resolved: list = []
+        asked: list = []
+
+        def resolve(named: object) -> tuple:
+            resolved.append(named)
+            # The registry's own refusal of a request that names no repository.
+            if not isinstance(named, str) or not named.strip():
+                raise cp.providers.WorkspaceError("repository must be a URL or owner/name")
+            host, _, path = named.removeprefix("https://").partition("/")
+            if host != "github.com":
+                raise cp.providers.ForgeUnsupported(f"{host} is not a host this install serves")
+            return Forge(), path
+
+        class Vcs(types.SimpleNamespace):
+            # Every other route the table names: none of them is reached.
+            def __getattr__(self, name):
+                return lambda payload: {}
+
+        vcs = Vcs(
+            registry=types.SimpleNamespace(resolve=resolve),
+            snapshot_source=lambda named: (named, outside_read if named == bare_name else None),
+            snapshot=lambda payload: ran.append(payload["repository"]) or {"archiveBase64": ""},
+        )
+        bare = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_PROFILE, pod="p", pod_uid="u")
+
+        def task_of(name: str) -> object:
+            return types.SimpleNamespace(task="task-1", expires=4_000_000_000, permits=frozenset(), profile=name)
+
+        # The planner's own profile, which the project gate admits for a read,
+        # and another profile, which it does not.
+        profile = dataclasses.replace(bare, task=task_of(planner))
+        other = dataclasses.replace(bare, task=task_of("cluster-a"))
+        shell = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_SHELL)
+        curator = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_CURATOR)
+
+        def ask(principal: object, repository: str | None, readable: bool = True) -> tuple[int, dict]:
+            def is_managed(name: str, forge: object = None) -> bool:
+                asked.append(name)
+                if not readable:
+                    raise RuntimeError("kubectl exited 1")
+                return name == managed
+
+            body = json.dumps({} if repository is None else {"repository": repository}).encode()
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.principal, handler.vcs, handler.planner_profile = principal, vcs, planner
+            handler.headers = email.message.Message()
+            handler.headers["Content-Length"] = str(len(body))
+            handler.rfile = io.BytesIO(body)
+            handler.max_request_bytes = 1 << 20
+            handler._session_slot = lambda role: contextlib.nullcontext()
+            handler._request_slot = lambda klass=None: contextlib.nullcontext()
+            handler.metrics = types.SimpleNamespace(record_failure=lambda *a, **k: None)
+            replies: list = []
+            handler._json = lambda status, payload: replies.append((int(status), payload))
+            with mock.patch.object(cp, "repository_is_managed", is_managed), \
+                    mock.patch.object(cp, "repository_is_project", lambda name, forge=None: name == plans):
+                handler._dispatch_vcs_post("snapshot")
+            return replies[0]
+
+        def url(repository: str) -> str:
+            return f"https://github.com/{repository}"
+
+        def reset() -> None:
+            ran.clear()
+            resolved.clear()
+            asked.clear()
+
+        # The shipped table: no caller sees a change. The verb set refuses a
+        # profile's call ahead of the body. The shell reads a repository that
+        # is not managed with no call of the managed list, and a source outside
+        # the host table with no call of the registry. The curator's two
+        # refusals have the text that they had.
+        self.assertNotIn("snapshot", cp.ROLE_VCS_VERBS[cp.CALLER_ROLE_PROFILE])
+        status, answer = ask(profile, url(managed))
+        self.assertEqual((403, cp.RULE_CALLER_VCS_VERB), (status, answer.get("rule")), answer)
+        self.assertEqual(([], [], []), (ran, resolved, asked), "a call that the verb set refuses went on")
+
+        def the_shell_and_the_curator_are_as_before() -> None:
+            reset()
+            status, answer = ask(shell, url(elsewhere))
+            self.assertEqual(200, status, answer)
+            self.assertEqual(([url(elsewhere)], [url(elsewhere)], []), (ran, resolved, asked))
+            reset()
+            status, answer = ask(shell, bare_name)
+            self.assertEqual(200, status, answer)
+            self.assertEqual(([bare_name], [], []), (ran, resolved, asked))
+            reset()
+            status, answer = ask(curator, url(managed))
+            self.assertEqual(200, status, answer)
+            self.assertEqual(([url(managed)], [url(managed)], [managed]), (ran, resolved, asked))
+            reset()
+            status, answer = ask(curator, bare_name)
+            self.assertEqual(
+                (403, {"error": "the curator caller may snapshot only managed repositories", "code": "REPOSITORY_NOT_MANAGED"}),
+                (status, answer),
+            )
+            status, answer = ask(curator, url(elsewhere))
+            self.assertEqual((403, "REPOSITORY_NOT_MANAGED"), (status, answer.get("code")), answer)
+            self.assertEqual([], ran, "a refused snapshot of the curator reached the broker")
+            reset()
+
+        the_shell_and_the_curator_are_as_before()
+
+        # A table that has the verb, in this test alone: the hold.
+        held = {cp.CALLER_ROLE_PROFILE: cp.ROLE_VCS_VERBS[cp.CALLER_ROLE_PROFILE] | {"snapshot"}}
+        with mock.patch.dict(cp.ROLE_VCS_VERBS, held):
+            status, answer = ask(profile, url(managed))
+            self.assertEqual(200, status, answer)
+            self.assertEqual([url(managed)], ran, "a managed repository's snapshot must run, one time")
+            self.assertEqual(([url(managed)], [managed]), (resolved, asked))
+            reset()
+            for case, repository, readable, refusal in (
+                ("a repository that is not managed", url(elsewhere), True, (403, "REPOSITORY_NOT_MANAGED")),
+                ("a managed list that cannot be read", url(managed), False, (503, "MANAGED_REPOSITORIES_UNAVAILABLE")),
+                ("a host with no credential", "https://git.example.com/acme/infra", True, (501, "FORGE_UNSUPPORTED")),
+            ):
+                with self.subTest(case=case):
+                    status, answer = ask(profile, repository, readable)
+                    self.assertEqual(refusal, (status, answer.get("code")), answer)
+            # A source outside the host table: refused with the role's own text,
+            # before the registry and the managed list are asked.
+            reset()
+            status, answer = ask(profile, bare_name)
+            self.assertEqual(
+                (403, {"error": "a profile caller may snapshot only managed repositories", "code": "REPOSITORY_NOT_MANAGED"}),
+                (status, answer),
+            )
+            self.assertEqual(([], []), (resolved, asked), "a source outside the host table was resolved")
+            # A project repository: the project gate answers, and the managed
+            # list is not asked for it. It admits the profile that the install
+            # names as its planner, as for that profile's `clone`
+            # (project_read_refusal), and it refuses each other profile with
+            # the answer of a repository that is not managed.
+            reset()
+            status, answer = ask(other, url(plans))
+            self.assertEqual((403, "REPOSITORY_NOT_MANAGED"), (status, answer.get("code")), answer)
+            self.assertEqual([], ran, "a refused snapshot reached the broker")
+            status, answer = ask(profile, url(plans))
+            self.assertEqual(200, status, answer)
+            self.assertEqual([url(plans)], ran)
+            self.assertNotIn(plans, asked, "the managed list was asked for a project repository")
+            reset()
+            # A request that names no repository: the registry's refusal is the answer.
+            status, answer = ask(profile, None)
+            self.assertEqual((400, "repository must be a URL or owner/name"), (status, answer.get("error")), answer)
+            status, answer = ask(bare, url(managed))
+            self.assertEqual((403, cp.RULE_CALLER_VCS_PERMIT), (status, answer.get("rule")), answer)
+            self.assertEqual(cp.CALLER_PERMIT_REQUIRED_CODE, answer.get("code"))
+            self.assertEqual([], ran, "a refused snapshot reached the broker")
+            # The shell and the curator are as before with that table too.
+            the_shell_and_the_curator_are_as_before()
+        self.assertNotIn("snapshot", cp.ROLE_VCS_VERBS[cp.CALLER_ROLE_PROFILE])
 
     def test_A3_a_permitted_profile_update_reaches_only_the_installs_own_proposals(self) -> None:
         # #3993, #6247: the permit says a requester asked for a change, not
