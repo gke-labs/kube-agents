@@ -4067,9 +4067,12 @@ func TestGatewayHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 		"$JS.API.DIRECT.GET." + kvPeople + ".>":              true,
 		"$JS.API.CONSUMER.CREATE." + kvPeople + ".>":         true,
 		"$JS.API.CONSUMER.DELETE." + kvPeople + ".*":         true,
-		// A schedule's runs: bind and read back, no consumer.
-		"$JS.API.STREAM.INFO." + a2aKVStreamPrefix + a2aScheduledReportsBucket:       true,
-		"$JS.API.DIRECT.GET." + a2aKVStreamPrefix + a2aScheduledReportsBucket + ".>": true,
+		// A schedule's runs: bind, read back, and the console's #scheduled
+		// watcher over the keys' headers.
+		"$JS.API.STREAM.INFO." + a2aKVStreamPrefix + a2aScheduledReportsBucket:            true,
+		"$JS.API.DIRECT.GET." + a2aKVStreamPrefix + a2aScheduledReportsBucket + ".>":      true,
+		"$JS.API.CONSUMER.CREATE." + a2aKVStreamPrefix + a2aScheduledReportsBucket + ".>": true,
+		"$JS.API.CONSUMER.DELETE." + a2aKVStreamPrefix + a2aScheduledReportsBucket + ".*": true,
 		// A schedule's thread for the day: the same.
 		"$JS.API.STREAM.INFO." + a2aKVStreamPrefix + a2aScheduleThreadsBucket:       true,
 		"$JS.API.DIRECT.GET." + a2aKVStreamPrefix + a2aScheduleThreadsBucket + ".>": true,
@@ -4079,9 +4082,12 @@ func TestGatewayHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 		// A conversation's open schedule proposal: the same.
 		"$JS.API.STREAM.INFO." + a2aKVStreamPrefix + a2aScheduleProposalsBucket:       true,
 		"$JS.API.DIRECT.GET." + a2aKVStreamPrefix + a2aScheduleProposalsBucket + ".>": true,
-		// An event trigger's finished runs: the same.
-		"$JS.API.STREAM.INFO." + a2aKVStreamPrefix + a2aEventReportsBucket:       true,
-		"$JS.API.DIRECT.GET." + a2aKVStreamPrefix + a2aEventReportsBucket + ".>": true,
+		// An event trigger's finished runs: the same as a schedule's, for
+		// #alerts.
+		"$JS.API.STREAM.INFO." + a2aKVStreamPrefix + a2aEventReportsBucket:            true,
+		"$JS.API.DIRECT.GET." + a2aKVStreamPrefix + a2aEventReportsBucket + ".>":      true,
+		"$JS.API.CONSUMER.CREATE." + a2aKVStreamPrefix + a2aEventReportsBucket + ".>": true,
+		"$JS.API.CONSUMER.DELETE." + a2aKVStreamPrefix + a2aEventReportsBucket + ".*": true,
 		// The bind on its own pre-created relay (#4173), by exact name.
 		"$JS.API.CONSUMER.INFO." + a2aTasksStream + ".gateway-relay": true,
 	}
@@ -4148,6 +4154,11 @@ func TestGatewayGrantCoversEveryJetStreamSubjectItsCallersEmit(t *testing.T) {
 		{"readDirectory GetLastMsgForSubject", "$JS.API.DIRECT.GET." + a2aDirectoryStream + ".a2a.agents.cluster"},
 		{"ExportFeedback ListKeys watcher", "$JS.API.CONSUMER.CREATE." + a2aKVStreamPrefix + a2aFeedbackBucket + "." + kvWatcherName},
 		{"ExportFeedback watcher Stop", "$JS.API.CONSUMER.DELETE." + a2aKVStreamPrefix + a2aFeedbackBucket + "." + kvWatcherName},
+		// the console's report channels, over the report buckets' headers.
+		{"consoleReports WatchAll (scheduled)", "$JS.API.CONSUMER.CREATE." + a2aKVStreamPrefix + a2aScheduledReportsBucket + "." + kvWatcherName},
+		{"consoleReports watcher Stop (scheduled)", "$JS.API.CONSUMER.DELETE." + a2aKVStreamPrefix + a2aScheduledReportsBucket + "." + kvWatcherName},
+		{"consoleReports WatchAll (alerts)", "$JS.API.CONSUMER.CREATE." + a2aKVStreamPrefix + a2aEventReportsBucket + "." + kvWatcherName},
+		{"consoleReports watcher Stop (alerts)", "$JS.API.CONSUMER.DELETE." + a2aKVStreamPrefix + a2aEventReportsBucket + "." + kvWatcherName},
 		// gateway people count, over the people bucket.
 		{"tryPeople js.KeyValue", "$JS.API.STREAM.INFO." + a2aKVStreamPrefix + a2aPeopleBucket},
 		{"peopleDesk.follow WatchAll", "$JS.API.CONSUMER.CREATE." + a2aKVStreamPrefix + a2aPeopleBucket + "." + kvWatcherName},
@@ -4719,17 +4730,17 @@ func TestEveryNATSUserGrantIsEnumeratedAndStreamScoped(t *testing.T) {
 				a2aKVStreamPrefix + a2aFeedbackBucket: {"KV", "STREAM.INFO", "DIRECT.GET", "CONSUMER.CREATE", "CONSUMER.DELETE"},
 				// The people count: the same four verbs (a2aGatewayJetStreamGrants).
 				a2aKVStreamPrefix + a2aPeopleBucket: {"KV", "STREAM.INFO", "DIRECT.GET", "CONSUMER.CREATE", "CONSUMER.DELETE"},
-				// A schedule's runs: bind, read back, write; no consumer
-				// (a2aGatewayJetStreamGrants).
-				a2aKVStreamPrefix + a2aScheduledReportsBucket: {"KV", "STREAM.INFO", "DIRECT.GET"},
+				// A schedule's runs: bind, read back, write, and the
+				// console's headers-only watch (a2aGatewayJetStreamGrants).
+				a2aKVStreamPrefix + a2aScheduledReportsBucket: {"KV", "STREAM.INFO", "DIRECT.GET", "CONSUMER.CREATE", "CONSUMER.DELETE"},
 				// A schedule's thread for the day: the same three.
 				a2aKVStreamPrefix + a2aScheduleThreadsBucket: {"KV", "STREAM.INFO", "DIRECT.GET"},
 				// The threads its keyed notify posts opened: the same three.
 				a2aKVStreamPrefix + a2aNotifyThreadsBucket: {"KV", "STREAM.INFO", "DIRECT.GET"},
 				// A conversation's open schedule proposal: the same three.
 				a2aKVStreamPrefix + a2aScheduleProposalsBucket: {"KV", "STREAM.INFO", "DIRECT.GET"},
-				// An event trigger's finished runs: the same three.
-				a2aKVStreamPrefix + a2aEventReportsBucket: {"KV", "STREAM.INFO", "DIRECT.GET"},
+				// An event trigger's finished runs: the same five.
+				a2aKVStreamPrefix + a2aEventReportsBucket: {"KV", "STREAM.INFO", "DIRECT.GET", "CONSUMER.CREATE", "CONSUMER.DELETE"},
 				// Minting, and only minting. The grant is
 				// `$KV.cap.root.*` -- the root namespace, one token
 				// deep, so one request id and no reach into the hop

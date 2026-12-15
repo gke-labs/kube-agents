@@ -1,5 +1,5 @@
 {
-  "version": "83b7fda7278bd889",
+  "version": "d0360bda2344d4cf",
   "shard": 0,
   "shards": 1,
   "identities": [
@@ -237,6 +237,8 @@
           "$JS.API.CONSUMER.DELETE.KV_people.*",
           "$JS.API.STREAM.INFO.KV_SCHEDULED_REPORTS",
           "$JS.API.DIRECT.GET.KV_SCHEDULED_REPORTS.>",
+          "$JS.API.CONSUMER.CREATE.KV_SCHEDULED_REPORTS.>",
+          "$JS.API.CONSUMER.DELETE.KV_SCHEDULED_REPORTS.*",
           "$JS.API.STREAM.INFO.KV_SCHEDULE_THREADS",
           "$JS.API.DIRECT.GET.KV_SCHEDULE_THREADS.>",
           "$JS.API.STREAM.INFO.KV_NOTIFY_THREADS",
@@ -245,6 +247,8 @@
           "$JS.API.DIRECT.GET.KV_SCHEDULE_PROPOSALS.>",
           "$JS.API.STREAM.INFO.KV_EVENT_REPORTS",
           "$JS.API.DIRECT.GET.KV_EVENT_REPORTS.>",
+          "$JS.API.CONSUMER.CREATE.KV_EVENT_REPORTS.>",
+          "$JS.API.CONSUMER.DELETE.KV_EVENT_REPORTS.*",
           "$JS.API.STREAM.INFO.DIRECTORY",
           "$JS.API.DIRECT.GET.DIRECTORY.a2a.agents.*",
           "$JS.ACK.TASKS.>",
