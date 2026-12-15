@@ -167,6 +167,12 @@ func TestAConsoleMemberRendersUnderTheConsoleLoginsIssuer(t *testing.T) {
 	if env := a2aTierMembershipEnv(agent); len(env) != 1 || env[0].Value != "gchat:alice@x.com=oncall,console:alice=oncall" {
 		t.Fatalf("with a console login check: env = %+v", env)
 	}
+	// A user the CRD admits but no verified token could carry (a control
+	// character) is left out, not handed to the gateway to refuse at boot.
+	agent.Spec.Tiers.Membership = append(agent.Spec.Tiers.Membership, agentv1alpha1.TierMember{Backend: "console", User: "bo\x01b", Tier: "oncall"})
+	if env := a2aTierMembershipEnv(agent); len(env) != 1 || env[0].Value != "gchat:alice@x.com=oncall,console:alice=oncall" {
+		t.Fatalf("with an unusable console user: env = %+v", env)
+	}
 }
 
 // The largest list the schema admits (MaxItems 200, user 128, tier 63, the

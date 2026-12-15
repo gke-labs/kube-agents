@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"unicode"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/util/validation/field"
@@ -23,6 +24,20 @@ const (
 	// console's login token (#9346).
 	consoleMemberBackend = "console"
 )
+
+// consoleMemberUsable reports whether a console member's user can name a
+// person the gateway verifies: no control character, the one rune class the
+// CRD's user pattern lets through that the gateway's login check refuses
+// (consoleSubjectUsable). An entry that fails is left out of the render
+// rather than refused by the gateway at boot.
+func consoleMemberUsable(user string) bool {
+	for _, r := range user {
+		if unicode.IsControl(r) {
+			return false
+		}
+	}
+	return user != ""
+}
 
 // consoleMemberIssuer is the issuer a console member's subject is under:
 // the console login check's, the one issuer the gateway accepts tokens from,

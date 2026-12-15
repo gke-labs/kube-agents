@@ -1882,7 +1882,7 @@ func a2aTierMembershipEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
 		// A console person is the login token's subject, which the gateway
 		// keys under its login check's issuer (#9346). With no check, no
 		// console turn is verified as anyone, so the entry is left out.
-		if m.Backend == consoleMemberBackend && !consoleLoginChecked {
+		if m.Backend == consoleMemberBackend && (!consoleLoginChecked || !consoleMemberUsable(m.User)) {
 			continue
 		}
 		entries = append(entries, m.Backend+":"+m.User+"="+m.Tier)
