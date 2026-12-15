@@ -7012,16 +7012,19 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         # delete, so the project path loads on its own and syncs only the
         # records that passed.
         self.assertNotIn("loadSingleDirRecordsForIndex(", project)
-        self.assertIn("if len(ValidateRecord(r)) != 0 {", project)
+        self.assertIn(" len(ValidateRecord(r)) != 0 {\n\t\t\t\tc.log.Info(", project)
         self.assertIn("for _, r := range NormalizeRepoRecords(cleanRepo, RoleProject, valid) {", project)
-        self.assertLess(project.index("if len(ValidateRecord(r)) != 0 {"), project.index("SyncProjectRecordsToHindsight("))
+        self.assertLess(project.index(" len(ValidateRecord(r)) != 0 {\n\t\t\t\tc.log.Info("), project.index("SyncProjectRecordsToHindsight("))
         # External docs join what was loaded before the check, so one that
         # took the frontmatter fallback is refused as invalid too, and a
         # refused file's id is logged only when it is a well-formed record id.
-        self.assertLess(project.index("loaded = append(loaded, ext...)"), project.index("if len(ValidateRecord(r)) != 0 {"))
+        self.assertLess(project.index("loaded = append(loaded, ext...)"), project.index(" len(ValidateRecord(r)) != 0 {\n\t\t\t\tc.log.Info("))
         self.assertIn('"id", loggableRecordID(r), "refusal", "the record is not valid"', project)
-        self.assertIn('\tif reRecordID.MatchString(r.Meta.ID) {\n\t\treturn r.Meta.ID\n\t}\n\treturn ""',
+        self.assertIn('\tif isRecordOrPlanID(r.Meta.ID) {\n\t\treturn r.Meta.ID\n\t}\n\treturn ""',
                       body(curator, "func loggableRecordID("))
+        plan = (h.REPO_ROOT / "a2a/memory/plan.go").read_text()
+        self.assertIn("var rePlanID = regexp.MustCompile(`^PLN-[0-9]{4}-[0-9]{3,", plan)
+        self.assertTrue(body(plan, "func isRecordOrPlanID(").endswith("\treturn reRecordID.MatchString(id) || rePlanID.MatchString(id)"))
         self.assertNotIn("indexedRepoRecords", project)
         self.assertNotIn("contextRepoRecords", project)
         # Only that path asks the broker for a project snapshot: every other
@@ -7309,6 +7312,60 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         callers = [p.name for p in (h.REPO_ROOT / "a2a/gateway").glob("*.go")
                    if not p.name.endswith("_test.go") and "memory.RequestProjectQuery(" in p.read_text()]
         self.assertEqual(callers, ["project_recall.go"])
+
+    def test_A3_a_plan_is_a_project_record_alone(self) -> None:
+        # A plan (knowledge/plan/PLN-*.md) is valid only as a project record,
+        # is read by the project index alone, and gates only on the closed
+        # set of evidence the weekly review can already read. The curator and
+        # decision_memory.py validate both hold to it.
+        plan = (h.REPO_ROOT / "a2a/memory/plan.go").read_text()
+        types_src = (h.REPO_ROOT / "a2a/memory/types.go").read_text()
+        curator = (h.REPO_ROOT / "a2a/memory/curator.go").read_text()
+        self.assertIn("func ValidateRecord(r Record) []string {\n\tif r.Meta.Type == RecordTypePlan {\n\t\treturn validatePlan(r)\n\t}", types_src)
+        validate = self._go_body(plan, "func validatePlan(")
+        self.assertIn('if !r.IsProject() {\n\t\terrs = append(errs, "a plan belongs in a project repository")', validate)
+        gate = self._go_body(plan, "func planGateRefusals(")
+        self.assertEqual(re.findall(r"\tcase ([^:]+):", gate), ["PlanGatePRMerged, PlanGateIssueClosed", "PlanGateRecordActive", "PlanGateQuietFor"])
+        self.assertIn("\tdefault:\n\t\terrs = append(errs, fmt.Sprintf(\"%s.kind must be one of", gate)
+        # The shared loader never reads a plan directory, and the plan loader
+        # is called from the project index alone, which validates each plan
+        # once it holds the project role.
+        self.assertIn('for _, leaf := range []string{"decision", "lesson", "decisions", "lessons"} {', self._go_body(types_src, "func LoadRecords("))
+        callers = sorted(p.name for p in (h.REPO_ROOT / "a2a").rglob("*.go")
+                         if not p.name.endswith("_test.go") and "LoadPlanRecords(" in p.read_text())
+        self.assertEqual(callers, ["curator.go", "plan.go"])
+        self.assertEqual(curator.count("LoadPlanRecords("), 1)
+        index = self._go_body(curator, "func (c *Curator) indexProjectRepo(")
+        self.assertIn("plans, unparsed, err = LoadPlanRecords(vDir)", index)
+        self.assertIn("for _, r := range NormalizeRepoRecords(cleanRepo, RoleProject, plans) {\n"
+                      "\t\tif r.Meta.Type != RecordTypePlan || len(ValidateRecord(r)) != 0 {", index)
+        # A plan outside the plan directories is refused with the shared
+        # records, and a second file with a kept plan's id is refused too.
+        self.assertIn("\t\t\tif r.Meta.Type == RecordTypePlan || ", index)
+        self.assertIn("\t\tif planIDs[r.Meta.ID] {\n\t\t\tc.log.Info(", index)
+        # The script, by behaviour: the shared rows' example is valid as a
+        # project record and nowhere else, and a gate kind outside the closed
+        # set is refused.
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "conformance_decision_memory_plan",
+            h.REPO_ROOT / "agents/platform/skills/decision-memory/scripts/decision_memory.py")
+        dm = importlib.util.module_from_spec(spec)
+        # A dataclass looks its module up by name while it is defined.
+        sys.modules[spec.name] = dm
+        spec.loader.exec_module(dm)
+        rows = {r["name"]: r for r in json.loads((h.REPO_ROOT / "tests/data/plan_records.json").read_text())["cases"]}
+        example = dm.parse_record(rows["the design's example"]["text"], "knowledge/plan/PLN-2026-014.md")
+        self.assertEqual(dm.validate_record(example, require_sources=True), [])
+        self.assertIn("a plan belongs in a project repository", dm.validate_record(example))
+        open_kind = dm.parse_record(rows["a gate kind outside the closed set"]["text"], "knowledge/plan/PLN-2026-014.md")
+        self.assertTrue(any(".kind must be one of" in e for e in dm.validate_record(open_kind, require_sources=True)))
+        self.assertNotIn("knowledge/plan", dm.RECORD_DIRS)
+        # A plan id's sequence is capped at six digits in both validators, so
+        # no id is long enough to wedge a digest line.
+        self.assertIn("var rePlanID = regexp.MustCompile(`^PLN-[0-9]{4}-[0-9]{3,6}$`)", plan)
+        self.assertIsNone(dm._PLAN_ID_RE.fullmatch("PLN-2026-1234567"))
+        self.assertIsNotNone(dm._PLAN_ID_RE.fullmatch("PLN-2026-123456"))
 
     def test_A3_project_records_need_a_source_the_asker_can_see(self) -> None:
         # A recalled record reaches the planner only when every source it
