@@ -149,7 +149,8 @@ Three steps, in three releases:
    for a write. A conformance row holds that a broker that accepts the permit refuses each
    broker case of the [Proof](#proof) list. A later change of the broker's rule is a new permit
    name or a new table version, not a change of this one.
-2. The opt-in and the mint (rows 3 to 5), one release after step 1. The upgrade table gets one
+2. The table and the mint (rows 4 and 5), one release after step 1. The opt-in list (row 3) can
+   be in an earlier release. The upgrade table gets one
    row: upgrade through the release that has step 1 first. The mint stays off while no schedule
    opts in, so this step changes no credential by itself. A condition of this step
    ([the answer](https://github.com/gke-labs/kube-agents/issues/6526#issuecomment-7560592123)):
@@ -180,7 +181,8 @@ Other pairs, each of which refuses the write:
   write (row 4).
 - An operator that is rolled back to before step 2 while the table is still mounted: the older
   dispatcher mints no permit. The opt-in is in a list of its own (row 3): an override entry stays
-  `{name, suspend}` with `suspend` required, and the older operator does not know the list. Not
+  `{name, suspend}` with `suspend` required, and the older operator, one from before the change
+  that adds the list, does not know the list. That change can merge before step 1 is released. Not
   proven yet: that the older operator ignores the list. A newer-to-older test shows it, and it holds the
   condition of row 3: after the rollback, a built-in that the default of its row, `suspendAll`
   or a direct edit holds off stays off. The test is on `main`:
@@ -268,7 +270,7 @@ For the group issue of this design:
    and the worker's client, with parity fixtures, a conformance row for each broker refusal, a
    test that holds the client's route list and the broker's identical, and Go tests for the mint
    (a pool pod, a child of an opted-in run).
-3. Step 2 is released one release later: the opt-in, the table and the mint.
+3. Step 2 is released one release later: the table and the mint.
 4. One built-in row has a ceiling, and a run that its schedule starts opens a proposal on a
    nightly lane in 3 consecutive nightly runs.
 5. A canary row, a child and a schedule with no opt-in are each shown to be refused in that lane,
