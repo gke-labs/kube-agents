@@ -2050,11 +2050,20 @@ records in the GitOps repository, cites what it finds, and reads no cluster.
 Its persona is the `persona-project-planner` image, built from
 `agents/project-planner/persona`.
 `profiles.projectPlanner.{description,persona.image,harness,allowedTiers,repositoryReads,lifecycle,concurrency,resources}`
-control its spec. Its default tier is `read`, so it is a delegate target of chat
-sessions. `repositoryReads: true` gives its `read` tasks a credential for the
+control its spec. Its default tiers are `read`, so it is a delegate target of
+chat sessions, and `unattended`, the tier a scheduled run takes, for the
+weekly project review's two schedules below. It takes one optional parameter,
+`dry_run`, which marks the canary's run. `repositoryReads: true` gives its `read` tasks a credential for the
 version-control read verbs alone, and never a write. Set to `false`, the
-planner can read no repository and says so, as it does on a task at any
-other tier. The rendered field needs the
+planner can read no repository and says so, and neither weekly review
+schedule renders: their runs read through the broker's schedule table, which
+lists them on this profile for the same read verbs, never a write. The live review (`project-review`) ships
+suspended; turn it on with
+`platformAgent.schedules.overrides: [{name: project-review, suspend: false}]`.
+Its canary (`project-review-canary`) runs while the profile is installed and
+schedules are on. Once the live review is on, suspend the canary with an
+override too, or both run every Monday. A run-now annotation runs either once
+while it is suspended. The rendered field needs the
 current AgentProfile CRD: `helm upgrade` does not apply `crds/`, so the chart
 refuses to render it over an older CRD.
 

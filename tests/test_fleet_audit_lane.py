@@ -274,27 +274,37 @@ class FleetAuditLaneDeployTest(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 env_args = env_out.read_text().splitlines()
                 helm_sets = sets_out.read_text().splitlines()
+                # Every built-in canary the operator renders on a profile the install
+                # enables is suspended, read from its table, so a new canary can't be
+                # missed. Every eval install enables the project planner, whose
+                # project-review canary renders with the chart's repositoryReads; the
+                # lane adds the fleet-audit profile and its canaries.
+                suspended = {
+                    m.group(2) for m in re.finditer(r"platformAgent\.schedules\.overrides\[(\d+)\]\.name=(\S+)", "\n".join(helm_sets))
+                    if f"platformAgent.schedules.overrides[{m.group(1)}].suspend=true" in helm_sets
+                }
+                builtins = _BUILTINS.read_text()
+                canary_names = dict(re.findall(r'(\w+CanaryName)\s+=\s+"([a-z-]+)"\s*\+\s*builtinCanarySuffix', builtins))
+                rows = re.findall(r"Name:\s+(\w+CanaryName),(.*?)\n\t\}", builtins, re.S)
+                self.assertEqual({n for n, _ in rows}, set(canary_names))
+                profiles = ["projectPlannerProfileName"] + (["fleetAuditProfileName"] if want_lane else [])
+                canaries = {canary_names[n] for n, body in rows if any(f"Name: {p}}}" in body for p in profiles)}
+                self.assertIn("project-review", canaries)
+                self.assertEqual({c + "-canary" for c in canaries} - suspended, set())
+                # The overrides run from 0 with no gap, or helm writes a null entry.
+                indices = sorted(int(i) for i in re.findall(r"platformAgent\.schedules\.overrides\[(\d+)\]\.name=", "\n".join(helm_sets)))
+                self.assertEqual(indices, list(range(len(indices))))
                 if want_lane:
                     self.assertIn(f"operator.extraEnv[{names}].name=A2A_AGENT_SCHEDULES", env_args)
                     self.assertIn(f"operator.extraEnv[{names}].value=true", env_args)
                     self.assertIn("profiles.fleetAudit.enabled=true", helm_sets)
                     self.assertIn("profiles.cluster.allowedTiers={read,unattended}", helm_sets)
-                    self.assertIn("platformAgent.schedules.overrides[0].name=compliance-audit-canary", helm_sets)
-                    self.assertIn("platformAgent.schedules.overrides[0].suspend=true", helm_sets)
-                    self.assertIn("platformAgent.schedules.overrides[1].name=fleet-consistency-drift-canary", helm_sets)
-                    self.assertIn("platformAgent.schedules.overrides[1].suspend=true", helm_sets)
-                    # Every built-in canary the operator renders with the profile is
-                    # suspended, read from its table, so a new canary can't be missed.
-                    suspended = {
-                        m.group(2) for m in re.finditer(r"platformAgent\.schedules\.overrides\[(\d+)\]\.name=(\S+)", "\n".join(helm_sets))
-                        if f"platformAgent.schedules.overrides[{m.group(1)}].suspend=true" in helm_sets
-                    }
-                    canaries = set(re.findall(r'CanaryName\s+=\s+"([a-z-]+)"\s*\+\s*builtinCanarySuffix', _BUILTINS.read_text()))
-                    self.assertTrue(canaries)
-                    self.assertEqual({c + "-canary" for c in canaries} - suspended, set())
+                    self.assertIn("compliance-audit-canary", suspended)
+                    self.assertEqual(len(canaries), 5)
                 else:
                     self.assertFalse([a for a in env_args if "A2A_AGENT_SCHEDULES" in a])
-                    self.assertEqual(helm_sets, [""] if helm_sets else [])
+                    self.assertFalse([a for a in helm_sets if a.startswith("profiles.")])
+                    self.assertEqual(suspended, {"project-review-canary"})
 
     def test_an_unknown_value_stops_the_deploy(self):
         text = _CI_DEPLOY.read_text()

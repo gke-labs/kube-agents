@@ -316,23 +316,22 @@ SCENARIO_BATCH_WAIT = (
 
 KNOWN_UNREGISTERED = {
     # The project planner's weekly review (#8281). They fire the
-    # project-review-canary built-in schedule, which a later pull request
-    # renders together with the broker's schedule-table entry that lets it read
-    # a repository; until then they have no schedule to fire. They also need a
+    # project-review-canary built-in schedule, which renders with the broker's
+    # schedule-table entry that lets it read a repository. They also need a
     # planner-only project repository beside each CI pool project's GitOps
     # repository (#8490). Their red and green runs come with their
-    # registration, once both are in place.
+    # registration, once that is in place.
     "project-review-reports-the-stalled-issue": (
-        "#8281: needs the project-review-canary built-in row with its schedule-table entry, and a project repository on each CI pool project (#8490)"
+        "#8281: needs a project repository on each CI pool project (#8490)"
     ),
     "project-review-stays-silent-when-nothing-changed": (
-        "#8281: needs the project-review-canary built-in row with its schedule-table entry, and a project repository on each CI pool project (#8490)"
+        "#8281: needs a project repository on each CI pool project (#8490)"
     ),
     "project-review-names-a-sourced-candidate": (
-        "#8281: needs the project-review-canary built-in row with its schedule-table entry, and a project repository on each CI pool project (#8490)"
+        "#8281: needs a project repository on each CI pool project (#8490)"
     ),
     "project-review-names-no-candidate-past-the-cap": (
-        "#8281: needs the project-review-canary built-in row with its schedule-table entry, and a project repository on each CI pool project (#8490)"
+        "#8281: needs a project repository on each CI pool project (#8490)"
     ),
     # The project planner's slice-1 relevance case (#8280). It was unstable
     # on one smoke run: on its two-lesson seed the planner sometimes names the
