@@ -20,6 +20,7 @@ for two windows --
 import gzip
 import json
 import pathlib
+import re
 import unittest
 from datetime import datetime, timedelta, timezone
 
@@ -1297,7 +1298,8 @@ class StormFromHarnessTextTest(unittest.TestCase):
     def test_a_check_name_a_trim_cut_before_its_colon_is_dropped(self):
         whole = self.P + "c1: required phrases absent from the report: ['0123456789']; apiserver-429-rate-limit: required phrases absent from the report: ['x']"
         self.assertEqual(self.kind(whole), "fail")
-        self.assertEqual(self.kind(whole[:128]), "fail")
+        for cut in (128, 129, 130):
+            self.assertEqual(self.kind(whole[:cut]), "fail", whole[:cut][-30:])
 
     def test_an_ungraded_reason_is_read_whole(self):
         harness = "the agent's model call hit 'rate limit' (HTTP 429) before it answered"
@@ -1305,18 +1307,22 @@ class StormFromHarnessTextTest(unittest.TestCase):
 
 
 class StormTextParityTest(unittest.TestCase):
-    """classify.py and health.py carry the same storm reading; they must not drift apart (#9554)."""
+    """classify.py and health.py read storm wording with one shared copy (storm_text.py), so they can't drift (#9554)."""
 
-    def test_both_readers_hold_the_same_code(self):
+    def test_both_readers_use_the_shared_reader_and_define_none_of_their_own(self):
         import inspect
 
-        from eval_dashboard import health
+        from eval_dashboard import health, storm_text
 
-        for name in ("_literal_end", "_next_clause", "_expectation_spans", "_drop_expectations", "storm_text"):
-            self.assertEqual(inspect.getsource(getattr(classify, name)), inspect.getsource(getattr(health, name)), name)
-        for name in ("GRADED_REASON_RE", "CHECK_NAME_RE", "STORED_IDS_NOTE_RE"):
-            self.assertEqual(getattr(classify, name).pattern, getattr(health, name).pattern, name)
-        self.assertEqual(classify.EXPECTATION_LABELS, health.EXPECTATION_LABELS)
+        shared = [n for n, v in vars(storm_text).items() if not n.startswith("__") and (inspect.isfunction(v) or isinstance(v, (re.Pattern, tuple, dict)))]
+        self.assertIn("storm_text", shared)
+        for module in (classify, health):
+            for name in shared:
+                if hasattr(module, name):
+                    self.assertIs(getattr(module, name), getattr(storm_text, name), f"{module.__name__}.{name}")
+            self.assertIs(module.storm_text, storm_text.storm_text)
+            own = [n for n, v in vars(module).items() if inspect.isfunction(v) and v.__module__ == module.__name__ and n in ("storm_text", "_drop_expectations", "_expectation_spans", "_next_clause", "_opens_literal", "_literal_end")]
+            self.assertEqual(own, [], module.__name__)
 
 
 if __name__ == "__main__":

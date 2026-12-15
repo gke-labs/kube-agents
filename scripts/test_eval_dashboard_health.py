@@ -3972,7 +3972,8 @@ class StormFromHarnessTextTest(unittest.TestCase):
     def test_a_check_name_a_trim_cut_before_its_colon_is_dropped(self):
         whole = self.P + "c1: required phrases absent from the report: ['0123456789']; apiserver-429-rate-limit: required phrases absent from the report: ['x']"
         self.assertEqual(self.kind(whole), "fail")
-        self.assertEqual(self.kind(whole[:128]), "fail")
+        for cut in (128, 129, 130):
+            self.assertEqual(self.kind(whole[:cut]), "fail", whole[:cut][-30:])
 
     def test_an_ungraded_reason_is_read_whole(self):
         harness = "the agent's model call hit 'rate limit' (HTTP 429) before it answered"
