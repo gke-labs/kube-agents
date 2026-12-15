@@ -1178,6 +1178,66 @@ func isAllowedVerifiedArchivePath(rawName string) (string, bool) {
 	return "", false
 }
 
+// snapshotPlanDirs gives the plan directories of a snapshot, from its own
+// .kube-agents/intent.yaml (the last such entry, as unpacking writes the
+// last), so the unpacked tree holds the plans LoadPlanRecords reads there.
+func snapshotPlanDirs(tarBytes []byte) map[string]bool {
+	var intent []byte
+	tr := tar.NewReader(bytes.NewReader(tarBytes))
+	for {
+		hdr, err := tr.Next()
+		if err != nil {
+			break
+		}
+		if (hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA) || hdr.Linkname != "" || hdr.Size < 0 || hdr.Size > maxRecordFileBytes {
+			continue
+		}
+		if rel, ok := isAllowedVerifiedArchivePath(hdr.Name); !ok || rel != ".kube-agents/intent.yaml" {
+			continue
+		}
+		data, rErr := io.ReadAll(io.LimitReader(tr, maxRecordFileBytes+1))
+		if rErr != nil || int64(len(data)) > maxRecordFileBytes {
+			continue
+		}
+		intent = data
+	}
+	roots := []string{"knowledge"}
+	if intent != nil {
+		roots = intentRootsFromYAML(intent)
+	}
+	dirs := map[string]bool{}
+	for _, d := range planRecordDirs(roots) {
+		dirs[d] = true
+	}
+	return dirs
+}
+
+// isAllowedVerifiedPlanPath admits a .md file directly in one of the
+// snapshot's plan directories, which may sit outside knowledge/.
+func isAllowedVerifiedPlanPath(rawName string, planDirs map[string]bool) (string, bool) {
+	rawSlash := filepath.ToSlash(strings.TrimLeft(rawName, "/"))
+	for _, seg := range strings.Split(rawSlash, "/") {
+		if seg == ".." || seg == ".git" {
+			return "", false
+		}
+	}
+	rel := filepath.ToSlash(filepath.Clean(rawSlash))
+	if hasDotSegment(rel) || strings.ToLower(filepath.Ext(rel)) != ".md" || !planDirs[filepath.ToSlash(filepath.Dir(rel))] {
+		return "", false
+	}
+	return rel, true
+}
+
+// hasDotSegment reports a slash path with a segment starting with a dot.
+func hasDotSegment(p string) bool {
+	for _, seg := range strings.Split(p, "/") {
+		if strings.HasPrefix(seg, ".") {
+			return true
+		}
+	}
+	return false
+}
+
 func unpackVerifiedSnapshotArchive(stagingRoot, vDir, repoID string, tarBytes []byte, writeRepoID bool) error {
 	if vDir == "" {
 		return nil
@@ -1224,6 +1284,7 @@ func unpackVerifiedSnapshotArchive(stagingRoot, vDir, repoID string, tarBytes []
 	}
 	var totalBytes int64
 	if len(tarBytes) > 0 {
+		planDirs := snapshotPlanDirs(tarBytes)
 		tr := tar.NewReader(bytes.NewReader(tarBytes))
 		for {
 			hdr, tErr := tr.Next()
@@ -1241,6 +1302,9 @@ func unpackVerifiedSnapshotArchive(stagingRoot, vDir, repoID string, tarBytes []
 				continue
 			}
 			rel, ok := isAllowedVerifiedArchivePath(hdr.Name)
+			if !ok {
+				rel, ok = isAllowedVerifiedPlanPath(hdr.Name, planDirs)
+			}
 			if !ok {
 				continue
 			}
@@ -4276,7 +4340,9 @@ func (c *Curator) indexProjectRepo(ctx context.Context, repoID, listEntry string
 			loaded = append(loaded, ext...)
 		}
 		for _, r := range loaded {
-			if len(ValidateRecord(r)) != 0 {
+			// A plan is read from a plan directory alone (below), so one
+			// found anywhere else is refused, role: project or not.
+			if r.Meta.Type == RecordTypePlan || len(ValidateRecord(r)) != 0 {
 				c.log.Info("curator: project record not indexed", "repo", cleanRepo, "id", loggableRecordID(r), "refusal", "the record is not valid")
 				continue
 			}
@@ -4291,6 +4357,40 @@ func (c *Curator) indexProjectRepo(ctx context.Context, repoID, listEntry string
 		}
 		kept = append(kept, r)
 	}
+	// Plans are read from their own directories, and only here: a plan is
+	// a project record and nothing else loads one. A plan is checked after
+	// it takes the project role, which ValidateRecord requires of it, so its
+	// sources are checked there too. A file there that isn't a plan, or
+	// doesn't parse, is refused like an invalid record, by id alone.
+	var plans []Record
+	unparsed := 0
+	if st, sErr := os.Stat(vDir); sErr == nil && st.IsDir() {
+		plans, unparsed, err = LoadPlanRecords(vDir)
+		if err != nil {
+			resp := refuse("the project snapshot could not be read")
+			resp.Revision = rev
+			return resp
+		}
+		for range unparsed {
+			c.log.Info("curator: project record not indexed", "repo", cleanRepo, "id", "", "refusal", "the record is not valid")
+		}
+	}
+	planIDs := map[string]bool{}
+	for _, r := range NormalizeRepoRecords(cleanRepo, RoleProject, plans) {
+		if r.Meta.Type != RecordTypePlan || len(ValidateRecord(r)) != 0 {
+			c.log.Info("curator: project record not indexed", "repo", cleanRepo, "id", loggableRecordID(r), "refusal", "the record is not valid")
+			continue
+		}
+		// Two files with one plan id: the first by path is kept, as
+		// decision_memory.py validate refuses the second.
+		if planIDs[r.Meta.ID] {
+			c.log.Info("curator: project record not indexed", "repo", cleanRepo, "id", r.Meta.ID, "refusal", "the plan id repeats an earlier file")
+			continue
+		}
+		planIDs[r.Meta.ID] = true
+		kept = append(kept, r)
+	}
+	read := len(loaded) + len(plans) + unparsed
 	upserted, deleted, err := SyncProjectRecordsToHindsight(ctx, c.cfg.Hindsight, cleanRepo, kept)
 	if err != nil {
 		c.log.Warn("curator: project bank sync failed", "repo", cleanRepo, "upserted", len(upserted))
@@ -4298,7 +4398,7 @@ func (c *Curator) indexProjectRepo(ctx context.Context, repoID, listEntry string
 		resp.Revision = rev
 		return resp
 	}
-	c.log.Info("curator: project repository indexed", "repo", cleanRepo, "records", len(upserted), "deleted", len(deleted), "dropped", len(loaded)-len(kept))
+	c.log.Info("curator: project repository indexed", "repo", cleanRepo, "records", len(upserted), "deleted", len(deleted), "dropped", read-len(kept))
 	return MemoryQueryResponse{
 		Schema:   MemoryQueryReplySchema,
 		OK:       true,
@@ -4311,10 +4411,10 @@ func (c *Curator) indexProjectRepo(ctx context.Context, repoID, listEntry string
 	}
 }
 
-// loggableRecordID is r's id when it is a well-formed record id, and empty
+// loggableRecordID is r's id when it is a well-formed record or plan id, and empty
 // otherwise, so a refused file's free-text id never reaches a log.
 func loggableRecordID(r Record) string {
-	if reRecordID.MatchString(r.Meta.ID) {
+	if isRecordOrPlanID(r.Meta.ID) {
 		return r.Meta.ID
 	}
 	return ""

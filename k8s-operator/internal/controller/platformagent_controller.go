@@ -895,6 +895,10 @@ type PlatformAgentReconciler struct {
 	// BrokerControlClient overrides the HTTP client used to query
 	// credential-proxy /control/* and /metrics listeners in tests.
 	BrokerControlClient *http.Client
+	// TierIdentityResults reads the broker's tier-identity probe results;
+	// nil reads them from the broker's control listener. Tests inject a fake.
+	TierIdentityResults tierIdentityResultsSource
+	tierIdentityReads   tierIdentityCache
 
 	// UtilizationReader overrides live PodMetrics + broker /metrics collection
 	// for proactive auto-sizing in tests.
@@ -1658,6 +1662,12 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, err
 	}
 
+	// The per-tier identity switch, before the render copy: the gateway, broker
+	// and kube-proxy builders read the activation it records
+	// (platformagent_tier_identity.go).
+	if err := r.reconcileTierIdentity(ctx, instance); err != nil {
+		return ctrl.Result{}, err
+	}
 	// Stamp the resolved universe domain onto a render copy so every manifest
 	// builder sees metadata-discovered custom universes even when
 	// spec.harness.universeDomain is omitted, while keeping instance.Status
@@ -4261,7 +4271,11 @@ func (r *PlatformAgentReconciler) awaitStatefulSetGone(ctx context.Context, key 
 // (credentialProxyProfileConfigFor), which kube-proxy's gate rendered from too.
 // A failed reading is returned here, before the broker's Deployment renders.
 func (r *PlatformAgentReconciler) reconcileCredentialProxy(ctx context.Context, agent *agentv1alpha1.PlatformAgent, policyHash string, agentPlugins []*agentv1alpha1.AgentPlugin, owned brokerCallerOwnership, profileRead credentialProxyProfileRead) (time.Duration, error) {
-	if credentialProxyActiveStandby(agent) && r.canControlBroker() {
+	// The control Secret, for standby's handoff where the operator can reach the
+	// broker, and whenever the tier-identity switch is set: the broker then
+	// mounts it (credentialProxyControlMounted), and the operator reads its
+	// tier-identity results behind it.
+	if credentialProxyControlSecretWanted(agent, r.canControlBroker()) {
 		if err := r.ensureCredentialProxyControlSecret(ctx, agent); err != nil {
 			return 0, fmt.Errorf("failed to ensure credential proxy control Secret: %w", err)
 		}
@@ -5530,6 +5544,7 @@ func (r *PlatformAgentReconciler) syncA2AConditions(ctx context.Context, agent *
 		a2aBusMetaConditionCurrent(agent, a2a.busMeta) &&
 		a2aIdentityMapAppliedConditionCurrent(agent, a2a.calloutMap) &&
 		scopeResolvedConditionCurrent(agent, a2a.scopeCondition) &&
+		scopeClustersListedConditionCurrent(agent, a2a.scopeClustersCondition) &&
 		builtinSchedulesConditionCurrent(agent, a2a.builtinSchedulesCondition) &&
 		r.busReplicasStatusCurrent(agent, a2a.busReplicasPersisted) &&
 		gatewayElectedConditionCurrent(agent, gatewayElectedImage(agent, a2a.gatewayElected)) {
@@ -5552,6 +5567,7 @@ func (r *PlatformAgentReconciler) syncA2AConditions(ctx context.Context, agent *
 			a2aBusMetaConditionCurrent(live, a2a.busMeta) &&
 			a2aIdentityMapAppliedConditionCurrent(live, a2a.calloutMap) &&
 			scopeResolvedConditionCurrent(live, a2a.scopeCondition) &&
+			scopeClustersListedConditionCurrent(live, a2a.scopeClustersCondition) &&
 			builtinSchedulesConditionCurrent(live, a2a.builtinSchedulesCondition) &&
 			(r.busReplicasStatusPruned(agent) || live.Status.BusReplicas == agent.Status.BusReplicas) &&
 			gatewayElectedConditionCurrent(live, gatewayElectedImage(live, a2a.gatewayElected))
@@ -5576,6 +5592,7 @@ func (r *PlatformAgentReconciler) syncA2AConditions(ctx context.Context, agent *
 	setA2ABusMetaCondition(agent, a2a.busMeta, now)
 	setA2AIdentityMapAppliedCondition(agent, a2a.calloutMap, now)
 	setScopeResolvedCondition(agent, a2a.scopeCondition, now)
+	setScopeClustersListedCondition(agent, a2a.scopeClustersCondition, now)
 	setBuiltinSchedulesCondition(agent, a2a.builtinSchedulesCondition, now)
 	setGatewayElectedCondition(agent, gatewayElectedImage(agent, a2a.gatewayElected), now)
 	writtenBusReplicas, wroteBusMigration := agent.Status.BusReplicas, agent.Status.BusMigration != nil
@@ -6116,7 +6133,8 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	a2aProvisionRetryingUnchanged := a2aProvisionRetryingConditionCurrent(agent, a2a.provisionRetrying)
 	a2aBusMetaUnchanged := a2aBusMetaConditionCurrent(agent, a2a.busMeta)
 	identityMapAppliedUnchanged := a2aIdentityMapAppliedConditionCurrent(agent, a2a.calloutMap)
-	scopeResolvedUnchanged := scopeResolvedConditionCurrent(agent, a2a.scopeCondition)
+	scopeResolvedUnchanged := scopeResolvedConditionCurrent(agent, a2a.scopeCondition) &&
+		scopeClustersListedConditionCurrent(agent, a2a.scopeClustersCondition)
 	builtinSchedulesUnchanged := builtinSchedulesConditionCurrent(agent, a2a.builtinSchedulesCondition)
 	gatewayElected := gatewayElectedImage(agent, a2a.gatewayElected)
 	gatewayElectedUnchanged := gatewayElectedConditionCurrent(agent, gatewayElected)
@@ -6308,6 +6326,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	setA2ABusMetaCondition(agent, a2a.busMeta, now)
 	setA2AIdentityMapAppliedCondition(agent, a2a.calloutMap, now)
 	setScopeResolvedCondition(agent, a2a.scopeCondition, now)
+	setScopeClustersListedCondition(agent, a2a.scopeClustersCondition, now)
 	setBuiltinSchedulesCondition(agent, a2a.builtinSchedulesCondition, now)
 	setGatewayElectedCondition(agent, gatewayElected, now)
 	setDataVolumeExpansionCondition(agent, dataVolumeMsg, dataVolumeKnown, now)
