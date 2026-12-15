@@ -490,3 +490,74 @@ func TestAWrongTypedSettingLeavesTheOtherReadersWorking(t *testing.T) {
 		t.Errorf("KV_feedback settings %+v, want them read", f)
 	}
 }
+
+// A poll that can't read the cap bucket's settings (the server reported a
+// config the operator couldn't decode) leaves A2ACapBucketHealthy as it
+// stands, as a poll with no reading of the fill does. A SettingDrift the bucket
+// already has is not overwritten with Healthy or NearFull, since the settings
+// it names were never read. A route, which the main decode reads, is still
+// judged.
+func TestUnreadableCapBucketSettingsLeaveTheReasonAsItStands(t *testing.T) {
+	agent := busStreamsAgent(1)
+	rig := newBusStreamsRig(t, 1, busStreamsJob(agent, busStreamsTestNow.Add(-time.Hour), batchv1.JobComplete))
+	capBucket := a2aBusStream{MaxAge: a2aCapBucketMinAge, Settings: capBucketProvisionedSettings()}
+	rig.poller.r.busStreamState = func(context.Context, *agentv1alpha1.PlatformAgent) (map[string]a2aBusStream, error) {
+		cb := capBucket
+		if capBucket.Settings != nil {
+			s := *capBucket.Settings
+			cb.Settings = &s
+		}
+		return map[string]a2aBusStream{"KV_" + a2aCapBucket: cb}, nil
+	}
+	rig.serve(1, a2aProvisionedStreams...)
+	base := rig.source.bodies[busStreamsAddr(0)]
+	fill := func(used int) {
+		rig.source.bodies[busStreamsAddr(0)] = base + fmt.Sprintf("jetstream_stream_total_bytes{stream_name=\"KV_cap\"} %d\njetstream_stream_limit_bytes{stream_name=\"KV_cap\"} %d\n", used<<20, 100<<20)
+	}
+	poll := func() metav1.Condition {
+		t.Helper()
+		rig.poll()
+		c := meta.FindStatusCondition(rig.agent().Status.Conditions, capBucketConditionType)
+		if c == nil {
+			t.Fatal("no A2ACapBucketHealthy")
+		}
+		return *c
+	}
+	fill(10)
+	capBucket.Settings.DenyDelete = false
+	drifted := poll()
+	if drifted.Reason != capBucketReasonSettingDrift {
+		t.Fatalf("lost deny_delete: %+v, want SettingDrift", drifted)
+	}
+	capBucket.Settings, capBucket.SettingsUnread = nil, true
+	for _, used := range []int{10, 90} {
+		fill(used)
+		if got := poll(); got.Reason != drifted.Reason || got.Message != drifted.Message || got.Status != drifted.Status {
+			t.Fatalf("settings unreadable at %d%% full: %+v, want the SettingDrift as it stood: %+v", used, got, drifted)
+		}
+	}
+	capBucket.Mirror = true
+	if got := poll(); got.Reason != capBucketReasonUnprovisionedRoute {
+		t.Fatalf("a route with the settings unreadable: %+v, want UnprovisionedRoute", got)
+	}
+}
+
+// The decode marks a stream whose reported config it couldn't read, and only
+// that one: a stream reported without a config has no settings and no mark.
+func TestTheDecodeMarksOnlyAnUnreadableConfig(t *testing.T) {
+	got, err := decodeA2AJsz("jsz", strings.NewReader(`{"account_details":[{"stream_detail":[`+
+		`{"name":"KV_cap","config":{"name":"KV_cap","deny_delete":"yes"},"state":{"bytes":1}},`+
+		`{"name":"TASKS","state":{"bytes":1}},`+
+		`{"name":"EVENTS","config":{"name":"EVENTS","deny_delete":true},"state":{"bytes":1}}]}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]bool{"KV_cap": true, "TASKS": false, "EVENTS": false} {
+		if got[name].SettingsUnread != want {
+			t.Errorf("%s: SettingsUnread %v, want %v", name, got[name].SettingsUnread, want)
+		}
+	}
+	if got["EVENTS"].Settings == nil || got["KV_cap"].Settings != nil || got["TASKS"].Settings != nil {
+		t.Fatalf("settings: KV_cap %v, TASKS %v, EVENTS %v", got["KV_cap"].Settings, got["TASKS"].Settings, got["EVENTS"].Settings)
+	}
+}

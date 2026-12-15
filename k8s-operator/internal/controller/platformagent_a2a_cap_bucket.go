@@ -163,6 +163,12 @@ func (p *BusStreamPoller) pollCapBucketFill(ctx context.Context, agent *agentv1a
 	if routes := capBucketRoutes(streams); len(routes) != 0 {
 		return p.setCondition(ctx, agent, capBucketRouteCondition(routes, capBucketAges(bucket.MaxAge, bound, driver)))
 	}
+	if bucket.SettingsUnread {
+		// Settings unknown: a Healthy or NearFull here would overwrite a
+		// SettingDrift the bucket may still have.
+		logf.FromContext(ctx).V(1).Info("could not read the cap bucket's settings from the bus's stream report; A2ACapBucketHealthy stands until a later poll", "agent", agent.Name)
+		return nil
+	}
 	if drift := capBucketSettingDrift(bucket, capBucketRenderedMaxBytes(agent)); len(drift) != 0 {
 		return p.setCondition(ctx, agent, capBucketSettingDriftCondition(drift, capBucketAges(bucket.MaxAge, bound, driver)))
 	}
